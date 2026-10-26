@@ -8,6 +8,7 @@ import { describe, expect, it, vi } from "vitest";
 import { createHistoryFavoriteMatcher } from "./historyFavorites";
 import { createHistoryScopeMatcher } from "./historyScope";
 import { selectCurrentHistorySummaries } from "./codexRollout";
+import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 
 /** 提取真实 IPC 注册语句，在隔离依赖中执行，避免测试启动 Electron 或访问本机历史。 */
 function loadHistoryHandler(channel: string, dependencies: Record<string, unknown>) {
@@ -44,6 +45,7 @@ function createListHandler(indexed: boolean) {
     deriveGeminiProjectHashCandidatesFromPath: () => [],
     extractGeminiProjectHashFromPath: () => "",
     createHistoryScopeMatcher,
+    normalizeDirKeyScopeValue,
     createHistoryFavoriteMatcher,
     listHistoryFavorites: () => favorites,
     selectCurrentHistorySummaries,
@@ -56,10 +58,22 @@ function createListHandler(indexed: boolean) {
     getGrokRootCandidatesFastAsync: emptyRoots,
     perfLogger: { time: async (_label: string, action: () => Promise<unknown>) => action() },
   });
-  return { handler, listHistory };
+  return { handler, listHistory, sessions };
 }
 
 describe("历史收藏 IPC 集成", () => {
+  it.each([
+    ["/", "/"],
+    ["C:/workspace/project", "/mnt/c/workspace/project"],
+  ])("合法工作目录 %s 可通过真实列表入口精确找到会话", async (projectPath, dirKey) => {
+    const { handler, listHistory, sessions } = createListHandler(true);
+    sessions[0].dirKey = dirKey;
+    const result = await handler(null, { scope: "current_project", projectWslPath: projectPath, limit: 20 });
+    expect(result.ok).toBe(true);
+    expect(result.sessions.map((session: any) => session.id)).toEqual(["session-0"]);
+    expect(listHistory).not.toHaveBeenCalled();
+  });
+
   it.each([
     [true, "all_sessions"], [true, "current_project"], [true, "project_group"],
     [false, "all_sessions"], [false, "current_project"], [false, "project_group"],

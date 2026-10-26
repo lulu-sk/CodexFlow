@@ -4,10 +4,10 @@
 import { readCodexStateSnapshot } from "./codexStateSnapshot";
 
 /** 只读恢复官方摘要；异常时返回空结果，常规索引继续负责补齐。 */
-function main(task: { roots?: string[] }): void {
-  let entries: ReturnType<typeof readCodexStateSnapshot> = [];
+async function main(task: { roots?: string[] }): Promise<void> {
+  let entries: Awaited<ReturnType<typeof readCodexStateSnapshot>> = [];
   try {
-    entries = readCodexStateSnapshot(task.roots || []);
+    entries = await readCodexStateSnapshot(task.roots || []);
   } catch {}
   process.send?.({ entries }, () => { if (process.connected) process.disconnect(); });
 }

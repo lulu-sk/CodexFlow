@@ -238,6 +238,7 @@
     }
   },
   "notifications": {
+    "inputRequired": "Response or approval needed",
     "taskCompleted": "{tab} completed",
     "taskCompletedWithProject": "{tab} · {project}",
     "openTabHint": "Click to return to the agent tab.",

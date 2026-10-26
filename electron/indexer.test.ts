@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Compressor } from "zstd-napi";
 import { loadCodexStateSnapshot, type CodexStateSnapshotEntry } from "./codexStateSnapshot";
 
 vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () => []) }));
@@ -60,7 +61,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   };
 });
 
-import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
+import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
 import { stopHistoryReconciler } from "./historyReconciler";
 
 const originalCwd = process.cwd();
@@ -78,8 +79,8 @@ beforeEach(async () => {
   vi.mocked(loadCodexStateSnapshot).mockReset().mockResolvedValue([]);
   (global as any).__indexer = {
     retries: new Map(),
-    index: { version: "v21", files: {}, savedAt: 0 },
-    details: { version: "v21", files: {}, savedAt: 0 },
+    index: { version: "v23", files: {}, savedAt: 0 },
+    details: { version: "v23", files: {}, savedAt: 0 },
   };
 });
 
@@ -92,8 +93,8 @@ afterEach(async () => {
     vi.unstubAllEnvs();
     (global as any).__indexer = {
       retries: new Map(),
-      index: { version: "v21", files: {}, savedAt: 0 },
-      details: { version: "v21", files: {}, savedAt: 0 },
+      index: { version: "v23", files: {}, savedAt: 0 },
+      details: { version: "v23", files: {}, savedAt: 0 },
     };
     wslMockState.sessionRoots = [];
     userDataDir = "";
@@ -146,12 +147,67 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
     sig: { mtimeMs: stat.mtimeMs + mtimeDelta, size: stat.size + sizeDelta },
     summary: { ...entry.summary, title: "已解析摘要", date: stat.mtimeMs + mtimeDelta, codexHistoryResolved: resolved },
   };
-  await fsp.writeFile(path.join(userDataDir, "history.index.v21.json"), JSON.stringify({ version: "v21", files: { [key]: cached }, savedAt: 1 }), "utf8");
+  await fsp.writeFile(path.join(userDataDir, "history.index.v23.json"), JSON.stringify({ version: "v23", files: { [key]: cached }, savedAt: 1 }), "utf8");
   vi.mocked(loadCodexStateSnapshot).mockResolvedValue([entry]);
   return { key, entry, cached };
 }
 
 describe("electron/indexer Codex preview", () => {
+  it.each([
+    ["/", "/", false],
+    ["/", "/", true],
+    ["C:/workspace/client", "/mnt/c/workspace/client", false],
+    ["C:/workspace/client", "/mnt/c/workspace/client", true],
+  ])("合法工作目录 %s 保持归属 %s，压缩=%s", async (cwd, expected, compressed) => {
+    let filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "valid-cwd", cwd } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查 C:\\tools\\shell.exe 的输出" }] } },
+    ]);
+    if (compressed) {
+      const bytes = await fsp.readFile(filePath);
+      await fsp.writeFile(`${filePath}.zst`, new Compressor().compress(bytes));
+      await fsp.unlink(filePath);
+      filePath += ".zst";
+    }
+    await startAndRefreshCodexFile(filePath);
+    expect(getIndexedSummaries().find((item) => item.filePath === filePath)?.dirKey).toBe(expected);
+  });
+
+  it.each(["v20", "v22"])("从 %s 升级时仅清理旧缓存，重建正确归属并保留项目与收藏", async (version) => {
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "favorite-session", cwd: "/workspace/project" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "收藏请求" }] } },
+    ]);
+    const projects = JSON.stringify([{ id: "hidden-project", winPath: "C:\\workspace\\project" }]);
+    const dirTree = JSON.stringify({ version: 1, rootOrder: ["hidden-project"], parentById: { child: "hidden-project" } });
+    const favorites = JSON.stringify({ version: 1, items: [{ filePath, providerId: "codex", id: "old-index-id", addedAt: 1 }] });
+    const stat = await fsp.stat(filePath);
+    const key = filePath.replace(/\\/g, "/").toLowerCase();
+    const oldIndex = { version, savedAt: 1, files: { [key]: {
+      sig: { mtimeMs: stat.mtimeMs, size: stat.size },
+      summary: { providerId: "codex", id: "favorite-session", filePath, dirKey: "/mnt/c/tools/shell.exe", codexHistoryResolved: true },
+    } } };
+    await Promise.all([
+      fsp.writeFile(path.join(userDataDir, "projects.json"), projects, "utf8"),
+      fsp.writeFile(path.join(userDataDir, "dir-tree.json"), dirTree, "utf8"),
+      fsp.writeFile(path.join(userDataDir, "history.favorites.json"), favorites, "utf8"),
+      fsp.writeFile(path.join(userDataDir, `history.index.${version}.json`), JSON.stringify(oldIndex), "utf8"),
+      fsp.writeFile(path.join(userDataDir, `history.details.${version}.json`), "{}", "utf8"),
+    ]);
+
+    await startAndRefreshCodexFile(filePath);
+
+    const remaining = await fsp.readdir(userDataDir);
+    expect(remaining).not.toContain(`history.index.${version}.json`);
+    expect(remaining).not.toContain(`history.details.${version}.json`);
+    expect(await fsp.readFile(path.join(userDataDir, "projects.json"), "utf8")).toBe(projects);
+    expect(await fsp.readFile(path.join(userDataDir, "dir-tree.json"), "utf8")).toBe(dirTree);
+    expect(await fsp.readFile(path.join(userDataDir, "history.favorites.json"), "utf8")).toBe(favorites);
+    const { createHistoryFavoriteMatcher, listHistoryFavorites } = await import("./historyFavorites");
+    expect(getIndexedSummaries().filter(createHistoryFavoriteMatcher(listHistoryFavorites())))
+      .toMatchObject([{ id: "favorite-session", dirKey: "/workspace/project" }]);
+  });
+
   it.each(["v19", "v20"])("不再加载旧解析版本 %s 中由系统指令生成的 Claude 标题", async (version) => {
     await fsp.writeFile(path.join(userDataDir, `history.index.${version}.json`), JSON.stringify({
       version, savedAt: 1, files: {
@@ -237,7 +293,7 @@ describe("electron/indexer Codex preview", () => {
     expect(getIndexedSummaries()[0]).toMatchObject({ title: "最新摘要", rawDate: entry.summary.rawDate, dirKey: "/workspace/project", codexHistoryResolved: true });
     expect(send.mock.calls.filter((call) => call[0] === "history:index:invalidate")).toHaveLength(1);
     await stopHistoryIndexer();
-    const persisted = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v21.json"), "utf8"));
+    const persisted = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v23.json"), "utf8"));
     expect(persisted.files[key].summary.date).toBe(entry.summary.date);
   });
 
@@ -344,7 +400,7 @@ describe("electron/indexer Codex preview", () => {
     const filePath = path.join(parentDir, "session.jsonl");
     const key = filePath.replace(/\\/g, "/").toLowerCase();
     (global as any).__indexer.index = {
-      version: "v21",
+      version: "v23",
       files: {
         [key]: {
           sig: { mtimeMs: 1, size: 1 },
@@ -354,7 +410,7 @@ describe("electron/indexer Codex preview", () => {
       savedAt: 0,
     };
     (global as any).__indexer.details = {
-      version: "v21",
+      version: "v23",
       files: {
         [key]: { sig: { mtimeMs: 1, size: 1 }, details: { providerId: "codex", id: "session", filePath, messages: [] } },
       },
@@ -369,11 +425,31 @@ describe("electron/indexer Codex preview", () => {
     expect((global as any).__indexer.index.files[key]).toBeUndefined();
   });
 
+  it.each([false, true])("格式切换扫掉旧路径后补发当前摘要，恢复原文=%s", async (restore) => {
+    const plain = await createCodexSessionFile([{ type: "session_meta", payload: { id: "format-switch", cwd: "/workspace/project" } }]);
+    const bytes = await fsp.readFile(plain);
+    await fsp.writeFile(`${plain}.zst`, new Compressor().compress(bytes));
+    const oldPath = restore ? `${plain}.zst` : plain;
+    const newPath = restore ? plain : `${plain}.zst`;
+    if (restore) await fsp.unlink(plain);
+    const send = vi.fn();
+    await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));
+    expect(await reconcileIndexedHistoryFile(oldPath, "codex")).toBe("updated");
+    if (restore) await fsp.writeFile(plain, bytes);
+    await fsp.unlink(oldPath);
+    expect(await reconcileIndexedHistoryFile(newPath, "codex")).toBe("updated");
+    send.mockClear();
+    expect(commitIndexedHistoryFilesRemovedAfterSweep("codex", [oldPath])).toBe(1);
+    expect(getIndexedSummaries().find((item) => item.id === "format-switch")?.filePath).toBe(newPath);
+    expect(send.mock.calls.some(([channel, payload]) => channel === "history:index:update" && payload.item.filePath === newPath)).toBe(true);
+    expect(send.mock.calls.some(([channel]) => channel === "history:index:remove")).toBe(false);
+  });
+
   it("首次列表请求可直接加载持久化摘要索引", async () => {
     const cachedFilePath = path.join(os.tmpdir(), "codexflow-cached-session.jsonl");
     const cacheKey = cachedFilePath.replace(/\\/g, "/").toLowerCase();
-    await fsp.writeFile(path.join(userDataDir, "history.index.v21.json"), JSON.stringify({
-      version: "v21",
+    await fsp.writeFile(path.join(userDataDir, "history.index.v23.json"), JSON.stringify({
+      version: "v23",
       savedAt: Date.now(),
       files: {
         [cacheKey]: {
@@ -455,8 +531,8 @@ describe("electron/indexer Codex preview", () => {
     await startAndRefreshCodexFile(filePath);
     await stopHistoryIndexer();
 
-    const index = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v21.json"), "utf8"));
-    const details = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.details.v21.json"), "utf8"));
+    const index = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v23.json"), "utf8"));
+    const details = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.details.v23.json"), "utf8"));
     const detailEntry = Object.values(details.files as Record<string, any>)
       .find((entry: any) => entry?.details?.filePath === filePath) as any;
 
@@ -479,14 +555,14 @@ describe("electron/indexer Codex preview", () => {
 
     const cacheWritesBeforeStop = writeFileSpy.mock.calls.filter(([filePath]) => {
       const name = String(filePath || "");
-      return name.endsWith("history.index.v21.json") || name.endsWith("history.details.v21.json");
+      return name.endsWith("history.index.v23.json") || name.endsWith("history.details.v23.json");
     });
     expect(cacheWritesBeforeStop).toHaveLength(0);
 
     await stopHistoryIndexer();
     const cacheWritesAfterStop = writeFileSpy.mock.calls.filter(([filePath]) => {
       const name = String(filePath || "");
-      return name.endsWith("history.index.v21.json") || name.endsWith("history.details.v21.json");
+      return name.endsWith("history.index.v23.json") || name.endsWith("history.details.v23.json");
     });
     expect(cacheWritesAfterStop).toHaveLength(2);
   });

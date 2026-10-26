@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
+import { readStoredJson, writeStoredJson } from "./jsonFileStore";
 
 export type DirTreeStore = {
   version: 1;
+  /** 项目编号对应的稳定目录键，用于重新扫描后的编号迁移。 */
+  projectPathById?: Record<string, string>;
   /** 根级节点顺序（存 projectId）。 */
   rootOrder: string[];
   /** 子 -> 父（仅允许一层子级；父为空/缺失则视为根）。 */
@@ -28,35 +30,27 @@ function getStorePath(): string {
 }
 
 /**
- * 从磁盘读取目录树（失败则返回空结构）。
+ * 从磁盘读取目录树；读取或解析失败时交由调用方处理，避免空结构覆盖原数据。
  */
 export function loadDirTreeStore(): DirTreeStore {
-  try {
-    const fp = getStorePath();
-    if (!fs.existsSync(fp)) {
-      return { version: 1, rootOrder: [], parentById: {}, childOrderByParent: {}, expandedById: {}, labelById: {} };
-    }
-    const raw = fs.readFileSync(fp, "utf8");
-    const parsed = JSON.parse(raw || "{}") as Partial<DirTreeStore>;
-    return {
-      version: 1,
-      rootOrder: Array.isArray((parsed as any)?.rootOrder) ? ((parsed as any).rootOrder as any[]).map((x) => String(x || "")).filter(Boolean) : [],
-      parentById: (parsed as any)?.parentById && typeof (parsed as any).parentById === "object" ? ((parsed as any).parentById as any) : {},
-      childOrderByParent: (parsed as any)?.childOrderByParent && typeof (parsed as any).childOrderByParent === "object" ? ((parsed as any).childOrderByParent as any) : {},
-      expandedById: (parsed as any)?.expandedById && typeof (parsed as any).expandedById === "object" ? ((parsed as any).expandedById as any) : {},
-      labelById: (parsed as any)?.labelById && typeof (parsed as any).labelById === "object" ? ((parsed as any).labelById as any) : {},
-    };
-  } catch {
-    return { version: 1, rootOrder: [], parentById: {}, childOrderByParent: {}, expandedById: {}, labelById: {} };
-  }
+  const parsed = readStoredJson(getStorePath(), {}) as Partial<DirTreeStore>;
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed) || (parsed.version != null && parsed.version !== 1)) throw new Error("目录树数据格式或版本无效");
+  return {
+    ...parsed,
+    version: 1,
+    projectPathById: parsed.projectPathById && typeof parsed.projectPathById === "object" ? parsed.projectPathById : {},
+    rootOrder: Array.isArray((parsed as any)?.rootOrder) ? ((parsed as any).rootOrder as any[]).map((x) => String(x || "")).filter(Boolean) : [],
+    parentById: (parsed as any)?.parentById && typeof (parsed as any).parentById === "object" ? ((parsed as any).parentById as any) : {},
+    childOrderByParent: (parsed as any)?.childOrderByParent && typeof (parsed as any).childOrderByParent === "object" ? ((parsed as any).childOrderByParent as any) : {},
+    expandedById: (parsed as any)?.expandedById && typeof (parsed as any).expandedById === "object" ? ((parsed as any).expandedById as any) : {},
+    labelById: (parsed as any)?.labelById && typeof (parsed as any).labelById === "object" ? ((parsed as any).labelById as any) : {},
+  };
 }
 
 /**
- * 写回目录树（写入失败忽略，避免阻塞主流程）。
+ * 原子替换目录树，失败时保留原文件并交由调用方报告错误。
  */
 export function saveDirTreeStore(next: DirTreeStore): void {
-  try {
-    fs.writeFileSync(getStorePath(), JSON.stringify(next, null, 2), "utf8");
-  } catch {}
+  writeStoredJson(getStorePath(), next);
 }
 

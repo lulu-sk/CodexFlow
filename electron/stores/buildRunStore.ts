@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
 import { toFsPathAbs, toFsPathKey } from "../git/pathKey";
+import { readStoredJson, writeStoredJson } from "./jsonFileStore";
 
 export type BuildRunBackend =
   | { kind: "system" }
@@ -51,28 +51,20 @@ function getStorePath(): string {
 }
 
 /**
- * 从磁盘读取 Build/Run 配置（失败则返回空对象）。
+ * 兼容旧记录；读取失败或未知版本时停止回写，防止清空其他目录。
  */
 function loadStore(): StoreShape {
-  try {
-    const fp = getStorePath();
-    if (!fs.existsSync(fp)) return { version: 1, items: {} };
-    const raw = fs.readFileSync(fp, "utf8");
-    const parsed = JSON.parse(raw || "{}") as Partial<StoreShape>;
-    const items = parsed && typeof parsed === "object" && (parsed as any).items && typeof (parsed as any).items === "object" ? (parsed as any).items : {};
-    return { version: 1, items: items as any };
-  } catch {
-    return { version: 1, items: {} };
-  }
+  const parsed = readStoredJson(getStorePath(), { version: 1, items: {} }) as StoreShape;
+  if (!parsed || (parsed.version != null && parsed.version !== 1) || !parsed.items || typeof parsed.items !== "object" || Array.isArray(parsed.items))
+    throw new Error("构建运行配置格式或版本无效");
+  return { ...parsed, version: 1 };
 }
 
 /**
- * 将 Build/Run 配置写回磁盘（写入失败忽略，避免阻塞主流程）。
+ * 原子保存 Build/Run 配置，失败交由调用方报告。
  */
 function saveStore(next: StoreShape): void {
-  try {
-    fs.writeFileSync(getStorePath(), JSON.stringify(next, null, 2), "utf8");
-  } catch {}
+  writeStoredJson(getStorePath(), next);
 }
 
 /**

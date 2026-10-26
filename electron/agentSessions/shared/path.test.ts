@@ -39,6 +39,13 @@ describe("tidyPathCandidate", () => {
 });
 
 describe("dirKeyFromCwd", () => {
+  it("根目录键保留为斜杠，且不匹配其他项目", () => {
+    const rootKey = dirKeyFromCwd("/");
+    expect(rootKey).toBe("/");
+    expect(pathMatchesDirKeyScope(rootKey, "/")).toBe(true);
+    expect(pathMatchesDirKeyScope("/workspace/project", rootKey)).toBe(false);
+  });
+
   it("将 Windows 盘符根目录规范化为 /mnt/<drive>", () => {
     expect(dirKeyFromCwd("C:\\")).toBe("/mnt/c");
     expect(dirKeyFromCwd("C:")).toBe("/mnt/c");

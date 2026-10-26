@@ -13,6 +13,7 @@ import { resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSet
 import type { AppSettings } from "../settings";
 
 const REQUIRED_NOTIFICATION = "agent-turn-complete";
+const ATTENTION_NOTIFICATIONS = ["approval-requested", "plan-mode-prompt", "async-question"];
 const REQUIRED_NOTIFICATION_METHOD = "osc9";
 const NOTIFICATIONS_KEY = "notifications";
 const NOTIFICATION_METHOD_KEY = "notification_method";
@@ -960,10 +961,8 @@ function serializeTomlStringArray(values: string[]): string {
 /**
  * 中文说明：将通知列表规范化为“去重 + 保留顺序 + 确保包含 required”。
  */
-function normalizeTuiNotifications(values: string[]): string[] {
-  const deduped = dedupePreservingOrder(values || []);
-  if (!deduped.includes(REQUIRED_NOTIFICATION)) deduped.push(REQUIRED_NOTIFICATION);
-  return deduped;
+function normalizeTuiNotifications(values: string[], required: readonly string[]): string[] {
+  return dedupePreservingOrder([...(values || []), ...required]);
 }
 
 /**
@@ -1025,7 +1024,8 @@ function findTuiSectionBounds(lines: string[]): { start: number; end: number } {
   return { start, end };
 }
 
-function updateNotificationsSection(normalized: string): NormalizeResult {
+/** 合并所需原生通知，兼容表格式与点号式配置并保留用户选项。 */
+function updateNotificationsSection(normalized: string, required: readonly string[] = [REQUIRED_NOTIFICATION, ...ATTENTION_NOTIFICATIONS]): NormalizeResult {
   const lines = normalized.length > 0 ? normalized.split("\n") : [];
   let changed = false;
   let tuiFound = false;
@@ -1067,7 +1067,7 @@ function updateNotificationsSection(normalized: string): NormalizeResult {
       const parsed = parseTomlArrayAssignment(lines, i, /^(\s*)(tui\.notifications)(\s*=\s*)(.*)$/i);
       if (parsed) {
         const originalValues = parsed.hasArray ? extractArrayValues(parsed.rawValue) : [];
-        const merged = normalizeTuiNotifications([...notificationsValues, ...originalValues]);
+        const merged = normalizeTuiNotifications([...notificationsValues, ...originalValues], required);
         const serializedValues = serializeTomlStringArray(merged);
         const rendered = `${parsed.indent}${DOTTED_TUI_NOTIFICATIONS_KEY} = [${serializedValues}]${parsed.comment ? ` ${parsed.comment}` : ""}`;
 
@@ -1130,7 +1130,7 @@ function updateNotificationsSection(normalized: string): NormalizeResult {
     const needsBlankBeforeInsert = insertIndex > 0 && lines[insertIndex - 1].trim() !== "";
 
     if (!notificationsFound) {
-      const merged = normalizeTuiNotifications(notificationsValues);
+      const merged = normalizeTuiNotifications(notificationsValues, required);
       const rendered = `${rootIndent}${DOTTED_TUI_NOTIFICATIONS_KEY} = [${serializeTomlStringArray(merged)}]`;
       const toInsert = needsBlankBeforeInsert ? ["", rendered] : [rendered];
       lines.splice(insertIndex, 0, ...toInsert);
@@ -1208,7 +1208,7 @@ function updateNotificationsSection(normalized: string): NormalizeResult {
       notificationsFound = true;
 
       const originalValues = notificationsParsed.hasArray ? extractArrayValues(notificationsParsed.rawValue) : [];
-      const merged = normalizeTuiNotifications([...originalValues, ...(mergedFromRootDotted ? [] : dottedMergeFromRoot)]);
+      const merged = normalizeTuiNotifications([...originalValues, ...(mergedFromRootDotted ? [] : dottedMergeFromRoot)], required);
       mergedFromRootDotted = true;
 
       const serializedValues = serializeTomlStringArray(merged);
@@ -1244,7 +1244,7 @@ function updateNotificationsSection(normalized: string): NormalizeResult {
     if (needsLeadingBlank) lines.push("");
     lines.push("[tui]");
     lines.push(`${NOTIFICATION_METHOD_KEY} = "${REQUIRED_NOTIFICATION_METHOD}"`);
-    lines.push(`${NOTIFICATIONS_KEY} = ["${REQUIRED_NOTIFICATION}"]`);
+    lines.push(`${NOTIFICATIONS_KEY} = [${serializeTomlStringArray(required.slice())}]`);
     changed = true;
   } else if (!notificationsFound || !notificationMethodFound) {
     const { start, end } = findTuiSectionBounds(lines);
@@ -1265,7 +1265,7 @@ function updateNotificationsSection(normalized: string): NormalizeResult {
       const inserts: string[] = [];
       if (!notificationMethodFound) inserts.push(`${indent}${NOTIFICATION_METHOD_KEY} = "${REQUIRED_NOTIFICATION_METHOD}"`);
       if (!notificationsFound) {
-        const merged = normalizeTuiNotifications(dottedMergeFromRoot);
+        const merged = normalizeTuiNotifications(dottedMergeFromRoot, required);
         inserts.push(`${indent}${NOTIFICATIONS_KEY} = [${serializeTomlStringArray(merged)}]`);
       }
       if (inserts.length > 0) {
@@ -1864,6 +1864,9 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
         const notifyCleanup = removeCodexFlowRootNotifyCommand(updated);
         updated = notifyCleanup.updated;
         changed = changed || notifyCleanup.changed;
+        const tuiResult = updateNotificationsSection(updated, ATTENTION_NOTIFICATIONS);
+        updated = tuiResult.updated;
+        changed = changed || tuiResult.changed;
         if (hookSpec && hookScriptReady) {
           const hookResult = appendCodexLifecycleHookBlocks(updated, configPath, hookSpec, effectiveSupport);
           updated = hookResult.updated;

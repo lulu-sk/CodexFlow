@@ -1,0 +1,6 @@
+{
+  "extends": "./web/tsconfig.json",
+  "compilerOptions": { "noEmit": true, "rootDir": ".", "types": ["node", "vite/client"], "baseUrl": ".", "paths": { "@/*": ["web/src/*"] } },
+  "references": [],
+  "include": ["electron/history-detail/store.ts", "electron/history-detail/worker.ts"]
+}

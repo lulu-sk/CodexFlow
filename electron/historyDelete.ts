@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import path from "node:path";
+import { parseCodexRolloutFileName } from "./codexRollout";
+import { codexHistoryCandidates } from "./codexHistoryStorage";
 
 const ANTIGRAVITY_CONVERSATIONS_SEGMENT = "/.gemini/antigravity-cli/conversations/";
 const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
@@ -99,6 +101,11 @@ export function expandHistoryDeleteCandidates(
   const antigravityExpanded = expandAntigravityConversationDeleteCandidates(candidates);
   const output: string[] = [];
   for (const candidate of antigravityExpanded) {
+    if (parseCodexRolloutFileName(candidate)) {
+      for (const representation of codexHistoryCandidates(candidate))
+        if (!output.includes(representation)) output.push(representation);
+      continue;
+    }
     const target = resolveGrokSessionDirectory(candidate, grokSessionRoots) || candidate;
     if (target && !output.includes(target)) output.push(target);
   }

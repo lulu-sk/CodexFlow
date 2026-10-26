@@ -1675,6 +1675,7 @@ export default function PathChipsInput({
                   key={chipKey}
                   src={previewSrc}
                   fallbackSrc={resolveChipImageFallbackUrl(chip)}
+                  localPath={preferredPathText}
                   alt={chip.fileName || t('common:files.image')}
                   dialogTitle={labelText}
                   dialogDescription={undefined}

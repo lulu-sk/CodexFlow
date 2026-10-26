@@ -8,6 +8,55 @@ import {
 } from "./history-inline-images";
 
 describe("web/features/history/history-inline-images", () => {
+  it("大量非图片路径前后仍正确配对图片，不把普通文件尾部纳入图片路径", () => {
+    const nonImagePaths = Array.from({ length: 10_000 }, (_, index) => `/home/example/project/file-${index}.ts`).join(" ");
+    const localPath = "/home/example/project/screen shot.PNG";
+    const state = resolveHistoryInlineImageRenderState([{
+      messageKey: "long-message",
+      message: {
+        role: "assistant",
+        content: [
+          { type: "text", text: `${nonImagePaths}\r\n${localPath} ${nonImagePaths}` },
+          { type: "image", text: "图片", localPath, src: "data:image/png;base64,AAAA" },
+        ],
+      },
+    }]);
+    expect(state.matchesByTextItemKey.get("long-message:content:0")?.map((match) => match.path)).toEqual([localPath]);
+    expect([...state.hiddenImageItemKeys]).toEqual(["long-message:content:1"]);
+    expect(state.hiddenTextItemKeys.size).toBe(0);
+  });
+
+  it.each(["\n", "\r", "\"", "'", "`"])("图片识别保留分隔符 %j 两侧的路径与配对顺序", (separator) => {
+    const paths = ["/home/example/first image.jpeg", "\\\\server\\share\\second image.svg"];
+    const state = resolveHistoryInlineImageRenderState([{
+      messageKey: "separated-message",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: `前文 ${paths[0]}${separator}${paths[1]} 后文` },
+          ...paths.map((localPath) => ({ type: "image", text: "图片", localPath, src: "data:image/png;base64,AAAA" })),
+        ],
+      },
+    }]);
+    expect(state.matchesByTextItemKey.get("separated-message:content:0")?.map((match) => match.path)).toEqual(paths);
+  });
+
+  it("旧格式图片标签中的路径与外层标签重叠时只消费一张图片", () => {
+    const state = resolveHistoryInlineImageRenderState([{
+      messageKey: "legacy-message",
+      message: {
+        role: "user",
+        content: [
+          { type: "text", text: "<image name=[/home/example/first.png]>\n</image>\n[Image #2]" },
+          { type: "image", text: "图片一", src: "data:image/png;base64,AAAA" },
+          { type: "image", text: "图片二", src: "data:image/png;base64,BBBB" },
+        ],
+      },
+    }]);
+    expect(state.matchesByTextItemKey.get("legacy-message:content:0")?.map((match) => match.image.src))
+      .toEqual(["data:image/png;base64,AAAA", "data:image/png;base64,BBBB"]);
+  });
+
   it.each([1, 2, 4, 8])("多路径工具文本每段 %i 个反斜杠时，前端仍正确识别两张图片", (count) => {
     const separator = "\\".repeat(count);
     const text = `Get-Item -LiteralPath 'C:${separator}workspace${separator}fixtures${separator}notes.txt','C:${separator}workspace${separator}fixtures${separator}image-a.png','C:${separator}workspace${separator}fixtures${separator}image-b.png'`;
@@ -64,5 +113,41 @@ describe("web/features/history/history-inline-images", () => {
 
     expect(merged.src).toBe("file:///C:/workspace/fixtures/missing-image.png");
     expect(merged.fallbackSrc).toBe(dataUrl);
+  });
+
+  it.each([
+    "data:image/png;base64,QUFB",
+    "codexflow-history-image:embedded",
+    "codexflow-resource:" + "a".repeat(64),
+    "codexflow-history://capability/embedded",
+  ])("同一路径的首条图片没有内嵌数据时，复用后续带回退的图片（%s）", (fallbackSrc) => {
+    const localPath = "C:\\workspace\\fixtures\\missing-image.png";
+    const src = "file:///C:/workspace/fixtures/missing-image.png";
+    const state = resolveHistoryInlineImageRenderState([{
+      messageKey: "message",
+      message: { role: "user", content: [
+        { type: "text", text: `[Image #1]\n${localPath}\n${localPath}` },
+        { type: "image", text: "图片", localPath, src },
+        { type: "image", text: "图片", localPath, src, fallbackSrc },
+      ] },
+    }]);
+
+    const matches = state.matchesByTextItemKey.get("message:content:0")!;
+    expect(matches).toHaveLength(3);
+    expect(matches.map((match) => match.image.fallbackSrc)).toEqual([fallbackSrc, fallbackSrc, fallbackSrc]);
+    expect([...state.hiddenImageItemKeys].sort()).toEqual(["message:content:1", "message:content:2"]);
+  });
+
+  it.each(["data:image/png;base64,QUFB", "codexflow-history-image:embedded"])("同一路径的会话图片直接作为主图时仍优先使用（%s）", (src) => {
+    const localPath = "C:\\workspace\\fixtures\\missing-image.png";
+    const state = resolveHistoryInlineImageRenderState([{
+      messageKey: "message",
+      message: { role: "user", content: [
+        { type: "text", text: localPath },
+        { type: "image", text: "图片", localPath, src: "file:///C:/workspace/fixtures/missing-image.png" },
+        { type: "image", text: "图片", localPath, src },
+      ] },
+    }]);
+    expect(state.matchesByTextItemKey.get("message:content:0")?.[0].image.src).toBe(src);
   });
 });

@@ -6,12 +6,14 @@ import path from "node:path";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
+import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, type CodexHistorySource, type CodexHistoryDependency } from "./codexHistoryStorage";
 
 type RolloutSummary = { providerId?: string; id: string; filePath: string; date: number };
 type HistoryBase = { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number };
-type Segment = { filePath: string; end?: number; ordinalEnd?: number };
+type Segment = { source: CodexHistorySource; end?: number; ordinalEnd?: number };
+export type CodexHistoryStream = Readable & { codexHistoryDependencies: CodexHistoryDependency[]; codexHistoryStat: fs.Stats; codexHistoryFilePath: string };
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
-const ROLLOUT_NAME = new RegExp(`^rollout-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2})-(${UUID})(?:_(${UUID}))?\\.jsonl$`, "i");
+const ROLLOUT_NAME = new RegExp(`^rollout-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2})-(${UUID})(?:_(${UUID}))?\\.jsonl(?:\\.zst)?$`, "i");
 
 /** 提取文件的创建时间与物理记录编号；回退后的记录编号不同于会话编号。 */
 export function parseCodexRolloutFileName(filePath: string): { timestamp: string; rolloutId: string } | undefined {
@@ -23,6 +25,8 @@ export function parseCodexRolloutFileName(filePath: string): { timestamp: string
 export function isNewerCodexRollout(candidate: RolloutSummary, previous: RolloutSummary): boolean {
   const next = parseCodexRolloutFileName(candidate.filePath);
   const prev = parseCodexRolloutFileName(previous.filePath);
+  if (plainCodexHistoryPath(candidate.filePath) === plainCodexHistoryPath(previous.filePath)
+    && candidate.filePath !== previous.filePath) return !candidate.filePath.toLowerCase().endsWith(".zst");
   if (next && prev && next.timestamp !== prev.timestamp) return next.timestamp > prev.timestamp;
   return candidate.date > previous.date
     || (candidate.date === previous.date && candidate.filePath > previous.filePath);
@@ -42,16 +46,10 @@ export function selectCurrentHistorySummaries<T extends RolloutSummary>(items: r
 }
 
 /** 只读取第一条记录，避免为普通会话额外加载完整文件。 */
-async function readHeader(filePath: string): Promise<string> {
-  const input = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 16 * 1024 });
-  const lines = readline.createInterface({ input, crlfDelay: Infinity });
-  try {
-    for await (const line of lines) return line.replace(/^\uFEFF/, "");
-    return "";
-  } finally {
-    lines.close();
-    input.destroy();
-  }
+async function readHeader(source: CodexHistorySource, signal?: AbortSignal): Promise<string> {
+  const header = await source.prefix(1024 * 1024, true, signal);
+  if (header.length >= 1024 * 1024) throw new Error("Codex 会话头超过读取上限");
+  return header.toString("utf8").replace(/^\uFEFF/, "").replace(/\r$/, "");
 }
 
 /** 校验历史前缀边界，拒绝无法安全拼接的引用。 */
@@ -94,29 +92,28 @@ async function collectRolloutPaths(root: string, files: Map<string, string>): Pr
     if (entry.isDirectory() && !isHistoryDeleteStagingName(entry.name)) await collectRolloutPaths(filePath, files);
     else if (entry.isFile()) {
       const name = parseCodexRolloutFileName(entry.name);
-      if (name && !files.has(name.rolloutId)) files.set(name.rolloutId, filePath);
+      if (name && (!files.has(name.rolloutId) || !filePath.toLowerCase().endsWith(".zst"))) files.set(name.rolloutId, filePath);
     }
   }
 }
 
 /** 按字节与记录编号双重边界读取一段历史，省略继承文件自身的会话头。 */
-async function* readSegment(segment: Segment): AsyncGenerator<string> {
+async function* readSegment(segment: Segment, signal?: AbortSignal, maxBytes?: number): AsyncGenerator<Buffer> {
   if (segment.end === 0) return;
-  const input = fs.createReadStream(segment.filePath, {
-    encoding: "utf8", highWaterMark: 64 * 1024,
-    ...(segment.end === undefined ? {} : { end: segment.end - 1 }),
-  });
+  const input = Readable.from(segment.source.chunks({ end: segment.end, requireEnd: true, signal, maxBytes }), { objectMode: false });
   const lines = readline.createInterface({ input, crlfDelay: Infinity });
   let first = true;
+  let reachedOrdinalEnd = false;
   try {
     for await (const line of lines) {
       if (first) { first = false; continue; }
       if (segment.ordinalEnd !== undefined) {
         let ordinal: unknown;
         try { ordinal = JSON.parse(line).ordinal; } catch {}
-        if (typeof ordinal === "number" && ordinal >= segment.ordinalEnd) break;
+        if (typeof ordinal === "number" && ordinal >= segment.ordinalEnd) reachedOrdinalEnd = true;
       }
-      yield `${line}\n`;
+      if (reachedOrdinalEnd) continue;
+      yield Buffer.from(`${line}\n`);
     }
   } finally {
     lines.close();
@@ -125,31 +122,58 @@ async function* readSegment(segment: Segment): AsyncGenerator<string> {
 }
 
 /** 先输出当前会话头，再按顺序输出继承前缀和当前版本的记录。 */
-async function* readSegments(header: string, segments: Segment[]): AsyncGenerator<string> {
-  yield `${header}\n`;
-  for (const segment of segments) yield* readSegment(segment);
+async function* readSegments(header: string, segments: Segment[], signal?: AbortSignal, maxBytes?: number): AsyncGenerator<Buffer> {
+  yield Buffer.from(`${header}\n`);
+  for (const segment of segments) yield* readSegment(segment, signal, maxBytes);
 }
 
 /** 打开逻辑会话流，兼容回退与分叉的多层历史前缀；引用缺失时拒绝返回不完整详情。 */
-export async function openCodexHistoryStream(filePath: string, highWaterMark: number, opts?: { rawBytes?: boolean }): Promise<Readable> {
-  const header = await readHeader(filePath);
-  let base = readHistoryBase(header);
-  if (!base) return fs.createReadStream(filePath, { encoding: opts?.rawBytes ? undefined : "utf8", highWaterMark });
-  const paths = new Map<string, string>();
-  for (const root of historyRoots(filePath)) await collectRolloutPaths(root, paths);
-  const segments: Segment[] = [{ filePath }];
-  const visited = new Set<string>([path.resolve(filePath)]);
-  let ordinalEnd = Number.POSITIVE_INFINITY;
-  while (base) {
-    const basePath = paths.get(base.thread_id.toLowerCase());
-    if (!basePath) throw new Error(`Codex 历史前缀文件缺失：${base.thread_id}`);
-    if (visited.has(path.resolve(basePath)) || visited.size >= 128) throw new Error("Codex 历史前缀存在循环或层级过深");
-    visited.add(path.resolve(basePath));
-    const stat = await fsp.stat(basePath);
-    if (stat.size < base.end_byte_offset) throw new Error("Codex 历史前缀文件被截断");
-    ordinalEnd = Math.min(ordinalEnd, base.end_ordinal_exclusive);
-    segments.unshift({ filePath: basePath, end: base.end_byte_offset, ordinalEnd });
-    base = readHistoryBase(await readHeader(basePath));
-  }
-  return Readable.from(readSegments(header, segments), { encoding: "utf8", highWaterMark, objectMode: false });
+export async function openCodexHistoryStream(filePath: string, highWaterMark: number, opts?: { rawBytes?: boolean; signal?: AbortSignal; maxBytes?: number }): Promise<CodexHistoryStream> {
+  const source = await openCodexHistorySource(filePath, opts?.signal);
+  const sources = [source];
+  /** 结束时释放整条继承链，即使消费者从未开始读取也不会泄漏句柄。 */
+  const close = async () => { await Promise.all(sources.map((item) => item.close())); };
+  try {
+    const header = await readHeader(source, opts?.signal);
+    let base = readHistoryBase(header);
+    const paths = new Map<string, string>();
+    if (base) for (const root of historyRoots(source.filePath)) await collectRolloutPaths(root, paths);
+    const segments: Segment[] = [{ source }];
+    const visited = new Set<string>([path.resolve(plainCodexHistoryPath(source.filePath))]);
+    let ordinalEnd = Number.POSITIVE_INFINITY;
+    while (base) {
+      const basePath = paths.get(base.thread_id.toLowerCase());
+      if (!basePath) throw new Error(`Codex 历史前缀文件缺失：${base.thread_id}`);
+      const key = path.resolve(plainCodexHistoryPath(basePath));
+      if (visited.has(key) || visited.size >= 128) throw new Error("Codex 历史前缀存在循环或层级过深");
+      visited.add(key);
+      const parent = await openCodexHistorySource(basePath, opts?.signal);
+      sources.push(parent);
+      if (!parent.compressed && parent.stat.size < base.end_byte_offset) throw new Error("Codex 历史前缀文件被截断");
+      ordinalEnd = Math.min(ordinalEnd, base.end_ordinal_exclusive);
+      segments.unshift({ source: parent, end: base.end_byte_offset, ordinalEnd });
+      base = readHistoryBase(await readHeader(parent, opts?.signal));
+    }
+    const controller = new AbortController();
+    /** 普通会话保留原始字节，继承会话按序拼接；销毁和外部取消均中止解码。 */
+    async function* read(): AsyncGenerator<Buffer> {
+      let total = 0;
+      try {
+        const chunks = segments.length === 1 ? source.chunks({ ...opts, signal: controller.signal }) : readSegments(header, segments, controller.signal, opts?.maxBytes);
+        for await (const chunk of chunks) {
+          total += chunk.length;
+          if (total > (opts?.maxBytes ?? 1024 * 1024 * 1024)) throw new Error("Codex 历史解压后的读取量超过上限");
+          yield chunk;
+        }
+      } finally { await close(); }
+    }
+    const stream = Readable.from(read(), { highWaterMark, objectMode: false, signal: opts?.signal }) as CodexHistoryStream;
+    abortCodexHistoryReadOnDestroy(stream, controller);
+    stream.codexHistoryDependencies = sources.map((item) => item.dependency);
+    stream.codexHistoryStat = source.stat;
+    stream.codexHistoryFilePath = source.filePath;
+    if (!opts?.rawBytes) stream.setEncoding("utf8");
+    stream.once("close", () => { void close().catch(() => {}); });
+    return stream;
+  } catch (error) { await close(); throw error; }
 }

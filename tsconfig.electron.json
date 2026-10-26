@@ -6,7 +6,8 @@
     "rootDir": "electron",
     "types": ["node"]
   },
-  "include": ["electron/**/*", "web/src/types/**/*.d.ts"]
+  "include": ["electron/**/*", "web/src/types/**/*.d.ts"],
+  "exclude": ["electron/history-detail/store.ts", "electron/history-detail/worker.ts", "electron/history-detail/**/*.test.ts", "electron/history-detail/**/*.integration.ts"]
 }
 
 

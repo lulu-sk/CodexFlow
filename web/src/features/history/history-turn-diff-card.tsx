@@ -11,6 +11,8 @@ import HistoryTurnDiffReviewDialog from "./history-turn-diff-review-dialog";
 import { useHistoryDiffFileMenu } from "./history-diff-file-menu";
 import { formatHistoryDiffPath, parseHistoryTurnDiff } from "./turn-diff";
 import { historyDiffFileKey, resolveHistoryDiffPathBase, selectHistoryTurnDiffFiles, type HistoryDiffSource } from "./turn-diff-file-actions";
+import { useRetainedHistoryRow } from "./use-retained-history-row";
+import { useHistoryDiffRevertedFiles } from "./history-diff-state";
 
 
 
@@ -36,16 +38,18 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewFileRequest, setReviewFileRequest] = useState<{ path: string } | null>(null);
   const [patchAction, setPatchAction] = useState<"undo" | "reapply" | null>(null);
-  const [revertedFiles, setRevertedFiles] = useState<Set<string>>(() => new Set());
+  const [revertedFiles, setRevertedFiles, revertedStateReady, sharedOperation] = useHistoryDiffRevertedFiles(JSON.stringify([projectWinPath, cwd, diffText]));
   const patchActionLock = useRef(false);
   const [revertError, setRevertError] = useState("");
   const [showAllFiles, setShowAllFiles] = useState(false);
+  const retainedRowRef = useRef<HTMLDivElement | null>(null);
+  useRetainedHistoryRow(retainedRowRef, reviewOpen || patchAction !== null);
   const summaryFiles = parsed.summaryFiles.length > 0 ? parsed.summaryFiles : parsed.files;
   const visibleFiles = showAllFiles ? summaryFiles : summaryFiles.slice(0, 3);
   const hiddenFileCount = Math.max(0, summaryFiles.length - visibleFiles.length);
   const reverted = summaryFiles.length > 0 && summaryFiles.every((file) => revertedFiles.has(historyDiffFileKey(file.path)));
   const action = reverted ? "reapply" : "undo";
-  const canPatchAction = patchable && !!projectWinPath && !!diffText.trim() && summaryFiles.length > 0 && summaryFiles.every((file) => file.path !== "unknown") && patchAction === null && !!window.host?.history?.revertTurnDiff;
+  const canPatchAction = revertedStateReady && !sharedOperation.busy && patchable && !!projectWinPath && !!diffText.trim() && summaryFiles.length > 0 && summaryFiles.every((file) => file.path !== "unknown") && patchAction === null && !!window.host?.history?.revertTurnDiff;
   const gitLabel = String(t("git:workbench.misc.bottomTabs.git", "Git"));
   const title = summaryFiles.length === 1
     ? t("history:turnDiffEditedFile", { filename: formatHistoryDiffPath(summaryFiles[0]?.path || "", pathBase) })
@@ -53,7 +57,6 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
 
   useEffect(() => {
     currentPatchContext.current = patchContext;
-    setRevertedFiles(new Set());
     setRevertError("");
     setShowAllFiles(false);
     setReviewFileRequest(null);
@@ -71,6 +74,8 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
     const selectedDiffText = selectHistoryTurnDiffFiles(diffText, paths);
     if (!selectedDiffText.trim()) return;
     if (filePath && operation === "undo" && !window.confirm(String(t("history:turnDiffUndoFileConfirm", { filename: formatHistoryDiffPath(filePath, pathBase) })))) return;
+    const releaseOperation = sharedOperation.acquire();
+    if (!releaseOperation) return;
     patchActionLock.current = true;
     setPatchAction(operation);
     setRevertError("");
@@ -93,6 +98,7 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
       if (currentPatchContext.current === patchContext)
         setRevertError(String((error as Error)?.message || error || t(operation === "undo" ? "history:turnDiffRevertFailed" : "history:turnDiffReapplyFailed")));
     } finally {
+      releaseOperation();
       patchActionLock.current = false;
       setPatchAction(null);
     }
@@ -113,7 +119,7 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
 
   return (
     <>
-      <div className={cn("min-w-0 overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] shadow-apple-sm", className)}>
+      <div ref={retainedRowRef} className={cn("min-w-0 overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] shadow-apple-sm", className)}>
         <div className="flex min-w-0 flex-wrap items-center gap-3 px-3 py-2">
           <button
             type="button"

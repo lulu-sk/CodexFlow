@@ -4,6 +4,41 @@
 import { describe, expect, it, vi } from "vitest";
 import type { HistoryFavoriteEntry } from "../../types/host";
 import { applyHistoryFavoriteChange, createHistoryFavoriteMatcher, createHistoryFavoritesController } from "./favorites";
+import {
+  applyHistoryFavoriteChange as applyMainChange,
+  createHistoryFavoriteMatcher as createMainMatcher,
+} from "../../../../electron/historyFavorites";
+
+describe.each([
+  ["主进程", createMainMatcher, applyMainChange],
+  ["界面", createHistoryFavoriteMatcher, applyHistoryFavoriteChange],
+] as const)("%s 收藏升级兼容", (_name, createMatcher, applyChange) => {
+  it("重建索引改变编号时仍按路径匹配，并兼容普通与压缩文件切换", () => {
+    const entries = [{ filePath: "C:\\sessions\\a.jsonl", providerId: "codex", id: "old", addedAt: 1 }];
+    const target = { filePath: "c:/Sessions/A.jsonl.zst", providerId: "codex", id: "new" };
+    expect(createMatcher(entries)(target)).toBe(true);
+    expect(applyChange(entries, target, false)).toEqual([]);
+    expect(applyChange(entries, target, true)).toHaveLength(1);
+    expect(createMatcher([{ ...entries[0], filePath: target.filePath }])({ ...target, filePath: entries[0].filePath })).toBe(true);
+  });
+
+  it("旧记录缺少提供方时沿用 Codex 默认值，换路径后仍能匹配和取消收藏", () => {
+    const entries = [{ filePath: "/sessions/old.jsonl", id: "S-1", addedAt: 1 }];
+    const target = { filePath: "/sessions/new.jsonl", providerId: "codex", id: "s-1" };
+    expect(createMatcher(entries)(target)).toBe(true);
+    expect(createMatcher(entries)({ ...target, providerId: "claude" })).toBe(false);
+    expect(applyChange(entries, target, false)).toEqual([]);
+  });
+
+  it("换路径但保留会话编号时维持收藏，不误匹配其他会话或提供方", () => {
+    const entries = [{ filePath: "/sessions/old.jsonl", providerId: "codex", id: "session", addedAt: 1 }];
+    const target = { filePath: "/sessions/new.jsonl", providerId: "codex", id: "session" };
+    expect(createMatcher(entries)(target)).toBe(true);
+    expect(createMatcher(entries)({ ...target, id: "fork" })).toBe(false);
+    expect(createMatcher(entries)({ ...target, providerId: "claude" })).toBe(false);
+    expect(applyChange(entries, target, false)).toEqual([]);
+  });
+});
 
 /** 创建可由用例控制完成时机的异步结果。 */
 function deferred<T>() {

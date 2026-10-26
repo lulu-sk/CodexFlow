@@ -82,6 +82,7 @@ type PendingFile = {
 type DelayedRequest = {
   request: HistoryRefreshRequest;
   dueAt: number;
+  file?: PendingFile;
 };
 
 type DirectorySignature = {
@@ -134,6 +135,7 @@ type ActiveFileTask = {
   lane: SweepLane;
   providerId: ProviderId;
   filePath: string;
+  priority: PendingFile["priority"];
   rootKey: string;
   promise: Promise<HistoryReconcileResult>;
 };
@@ -428,7 +430,10 @@ function materializeDueRequests(): void {
   for (const [key, entry] of state.delayedRequests) {
     if (entry.dueAt > now) continue;
     state.delayedRequests.delete(key);
-    state.pendingRequests.set(key, entry.request);
+    if (entry.file)
+      enqueueFile(entry.file.providerId, entry.file.filePath, entry.file.retryMissing, entry.file.attempts, entry.file.priority);
+    else
+      state.pendingRequests.set(key, entry.request);
   }
   scheduleDelayedRequestTimer();
 }
@@ -682,11 +687,11 @@ function scheduleFileRetry(file: PendingFile): void {
   const attempts = file.attempts + 1;
   if (attempts > MAX_FILE_RETRIES) return;
   const delay = Math.min(30_000, timing.fileRetryBaseMs * 2 ** (attempts - 1));
-  requestHistoryRefreshAfter({
+  enqueueDelayedRequest({
     providerId: file.providerId,
     filePath: file.filePath,
     reason: `file-retry-${attempts}`,
-  }, delay);
+  }, delay, { ...file, attempts });
 }
 
 /**
@@ -764,6 +769,7 @@ function startFileTask(file: PendingFile): void {
     lane,
     providerId: file.providerId,
     filePath: file.filePath,
+    priority: file.priority,
     rootKey: taskRootKey,
     promise,
   });
@@ -1278,11 +1284,22 @@ export function requestHistoryFastRefresh(request: HistoryRefreshRequest): void 
  * 延迟入队一条刷新请求，用于文件仍在补写时的稳定重试。
  */
 export function requestHistoryRefreshAfter(request: HistoryRefreshRequest, delayMs: number): void {
+  enqueueDelayedRequest(request, delayMs);
+}
+
+/**
+ * 合并延迟请求，并保留文件重试的来源和次数；后台扫描不能升级成外部变更通知。
+ */
+function enqueueDelayedRequest(request: HistoryRefreshRequest, delayMs: number, file?: PendingFile): void {
   const normalized = { ...request, providerId: normalizeProviderId(request.providerId) };
   const key = requestKey(normalized);
   const dueAt = Date.now() + Math.max(0, Number(delayMs) || 0);
   const previous = state.delayedRequests.get(key);
-  if (!previous || dueAt < previous.dueAt) state.delayedRequests.set(key, { request: normalized, dueAt });
+  // 相同文件合并时保留通知优先级，避免扫描重试覆盖尚未处理的外部变更。
+  if (previous && file?.priority === "sweep" && previous.file?.priority !== "sweep")
+    previous.dueAt = Math.min(previous.dueAt, dueAt);
+  else
+    state.delayedRequests.set(key, { request: normalized, dueAt: Math.min(previous?.dueAt ?? dueAt, dueAt), file });
   scheduleDelayedRequestTimer();
 }
 
@@ -1306,17 +1323,18 @@ export function setHistoryReconcilerActiveTaskCount(count: number): void {
 }
 
 /**
- * 返回是否仍有外部 Codex 校对工作，供关系删除逻辑阻止读取旧快照。
+ * 只把外部 Codex 通知视为未同步的变更；例行扫描排队不代表关联关系发生变化。
+ * 删除入口仍会核对计划版本、目标文件签名及树外引用。
  */
 export function hasPendingCodexReconcileWork(): boolean {
   for (const request of state.pendingRequests.values())
     if (normalizeProviderId(request.providerId) === "codex") return true;
   for (const request of state.delayedRequests.values())
-    if (normalizeProviderId(request.request.providerId) === "codex") return true;
+    if (normalizeProviderId(request.request.providerId) === "codex" && request.file?.priority !== "sweep") return true;
   for (const file of state.pendingFiles.values())
-    if (file.providerId === "codex") return true;
+    if (file.providerId === "codex" && file.priority === "notification") return true;
   for (const task of state.activeFileTasks.values())
-    if (task.providerId === "codex" && task.generation === state.generation) return true;
+    if (task.providerId === "codex" && task.priority === "notification" && task.generation === state.generation) return true;
   return false;
 }
 

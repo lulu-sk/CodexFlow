@@ -7,6 +7,15 @@ type WorktreeManagementArgs = {
   gitInfoByProjectId: Record<string, GitDirInfo>;
 };
 
+/** 项目或 Git 信息尚未恢复完整时，禁止把复用选择判作失效并清空。 */
+export function canValidateWorktreeSelection(
+  args: Pick<WorktreeManagementArgs, "projectId" | "projects" | "gitInfoByProjectId">,
+  selectedIds: readonly string[],
+): boolean {
+  const ids = new Set(args.projects.map((project) => project.id));
+  return [args.projectId, ...selectedIds].every((id) => ids.has(id) && args.gitInfoByProjectId[id]?.exists && args.gitInfoByProjectId[id]?.isDirectory);
+}
+
 /**
  * 中文说明：将目录路径标准化为可稳定匹配的 Key（兼容 Windows 大小写不敏感）。
  */

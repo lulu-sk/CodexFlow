@@ -2,7 +2,16 @@ import { describe, expect, it } from "vitest";
 
 import type { DirTreeStore, GitDirInfo, Project } from "@/types/host";
 
-import { listManagedWorktreeChildIds, resolveWorktreeManagementParentProjectId } from "./worktree-management";
+import { canValidateWorktreeSelection, listManagedWorktreeChildIds, resolveWorktreeManagementParentProjectId } from "./worktree-management";
+
+it("项目或 Git 信息尚未加载时保留复用选择，加载后才允许校验", () => {
+  const projects = [createProject("main", "/workspace/main"), createProject("child", "/workspace/child")];
+  const gitInfoByProjectId = { main: createGitInfo("/workspace/main"), child: createGitInfo("/workspace/child") };
+  expect(canValidateWorktreeSelection({ projectId: "main", projects: [], gitInfoByProjectId }, ["child"])).toBe(false);
+  expect(canValidateWorktreeSelection({ projectId: "main", projects, gitInfoByProjectId: { main: gitInfoByProjectId.main } }, ["child"])).toBe(false);
+  expect(canValidateWorktreeSelection({ projectId: "main", projects, gitInfoByProjectId: { ...gitInfoByProjectId, child: { ...gitInfoByProjectId.child, exists: false } } }, ["child"])).toBe(false);
+  expect(canValidateWorktreeSelection({ projectId: "main", projects, gitInfoByProjectId }, ["child"])).toBe(true);
+});
 
 /**
  * 中文说明：构造目录树测试数据，减少各用例重复样板。

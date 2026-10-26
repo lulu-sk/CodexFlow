@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("../agentSessions/gemini/discovery", () => ({
@@ -84,5 +85,32 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
 
     expect(fs.readFileSync(settingsPath, "utf8")).toBe(originalSettings);
     expect(fs.readFileSync(scriptPath, "utf8")).toBe("user-owned-hook\n");
+  });
+
+  it("安装等待输入钩子保留用户配置，实际脚本发出独立通知并忽略其它事件", async () => {
+    const root = createTempDir("gemini-attention-");
+    tempDirs.push(root);
+    fs.mkdirSync(path.join(root, "tmp"));
+    const settingsPath = path.join(root, "settings.json");
+    const custom = { matcher: "ToolPermission", hooks: [{ type: "command", command: "custom-hook" }] };
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { Notification: [custom] } }), "utf8");
+    const mod = await loadGeminiNotificationsModule(root);
+    await mod.ensureAllGeminiNotifications();
+    const first = fs.readFileSync(settingsPath, "utf8");
+    await mod.ensureAllGeminiNotifications();
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
+    const config = JSON.parse(first);
+    expect(config.hooks.Notification[0]).toEqual(custom);
+    expect(config.hooks.Notification[1].matcher).toBe("ToolPermission");
+    for (const notificationType of ["ToolPermission", "Other"]) {
+      const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_after_agent_notify.js")], {
+        input: JSON.stringify({ hook_event_name: "Notification", notification_type: notificationType, message: "请选择环境", session_id: "session-example" }),
+        env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    }
+    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+    expect(event).toMatchObject({ notificationKind: "attention", tabId: "tab-example", preview: "请选择环境", sessionId: "session-example" });
   });
 });

@@ -13,14 +13,14 @@ type HistoryFavoriteTarget = {
  * 将历史文件路径归一化为大小写与分隔符无关的匹配键（与主进程规则保持一致）。
  */
 function toPathKey(filePath?: string): string {
-  return String(filePath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return String(filePath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase().replace(/\.jsonl\.zst$/, ".jsonl");
 }
 
 /**
  * 生成 provider + 会话 ID 的匹配键（与主进程规则保持一致）。
  */
 function toIdKey(providerId?: string, id?: string): string {
-  const pid = String(providerId || "").trim().toLowerCase();
+  const pid = String(providerId || "").trim().toLowerCase() || "codex";
   const sid = String(id || "").trim().toLowerCase();
   return pid && sid ? `${pid}:${sid}` : "";
 }

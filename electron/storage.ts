@@ -167,6 +167,7 @@ async function sleep(ms: number) {
   await new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/** 清理可重建缓存并落盘本地状态，完整清空由 prePurgeSessions 单独处理。 */
 async function flushElectronSessions() {
   const collected: Session[] = [];
   try {
@@ -189,11 +190,11 @@ async function flushElectronSessions() {
       if (typeof s.clearCache === 'function') await s.clearCache();
     } catch {}
     try {
-      const anySession = s as unknown as { clearCodeCaches?: () => Promise<void>; clearHostResolverCache?: () => Promise<void>; clearAuthCache?: (opts: any) => Promise<void>; clearStorageData?: (opts?: any) => Promise<void> };
+      const anySession = s as unknown as { clearCodeCaches?: () => Promise<void>; clearHostResolverCache?: () => Promise<void>; clearAuthCache?: (opts: any) => Promise<void>; flushStorageData?: () => void };
       if (typeof anySession.clearCodeCaches === 'function') await anySession.clearCodeCaches();
       if (typeof anySession.clearHostResolverCache === 'function') await anySession.clearHostResolverCache();
       if (typeof anySession.clearAuthCache === 'function') await anySession.clearAuthCache({});
-      if (typeof anySession.clearStorageData === 'function') await anySession.clearStorageData({});
+      if (typeof anySession.flushStorageData === 'function') await anySession.flushStorageData();
     } catch {}
   }
   if (collected.length > 0) {
@@ -763,6 +764,8 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   preserveNames.add('dir-tree.json');
   preserveNames.add('build-run.json');
   preserveNames.add('worktree-meta.json');
+  preserveNames.add('history.favorites.json');
+  preserveNames.add('Local Storage');
   preserveNames.add('debug.config.jsonc');
   if (options.preserveSettings !== false) {
     preserveNames.add(SETTINGS_FILE);

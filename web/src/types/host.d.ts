@@ -503,6 +503,8 @@ export interface ProjectsAPI {
 
 export type DirTreeStore = {
   version: 1;
+  /** 项目编号对应的稳定目录键，用于重新扫描后的编号迁移。 */
+  projectPathById?: Record<string, string>;
   rootOrder: string[];
   parentById: Record<string, string>;
   childOrderByParent: Record<string, string[]>;
@@ -834,6 +836,13 @@ export type HistoryFavoriteEntry = {
 };
 
 export interface HistoryAPI {
+  detailOpen(args: { filePath: string; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailSnapshot>>;
+  detailPreview(args: { filePath: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
+  detailQuery(args: { token: string; requestId: string; query: import("../../../electron/history-detail/contracts").DetailQuery }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailQueryResult>>;
+  detailPage(args: { token: string; queryId: string; indices: number[]; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
+  detailOutput(args: { token: string; action: "copy" | "export"; filter: Record<string, boolean>; header: string; filename: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<{ cancelled: boolean }>>;
+  detailCancel(args: { requestId: string }): Promise<{ ok: boolean }>;
+  detailClose(args: { token: string }): Promise<{ ok: boolean }>;
   list(args: {
     scope?: "current_project" | "project_group" | "all_sessions";
     projectWslPath?: string;
@@ -1130,8 +1139,8 @@ export interface NotificationsAPI {
   /** 同步任务栏角标状态；错误优先，其次完成数量，最后运行中提示。 */
   setTaskbarBadgeState?(state: { errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
   showAgentCompletion(payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
-  /** 监听主进程转发的外部完成通知（如 Codex/Gemini/Claude/Antigravity/Grok hook -> JSONL 桥接）。 */
-  onExternalAgentComplete?(handler: (payload: { providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; sqliteHome?: string }) => void): () => void;
+  /** 监听外部完成及等待输入通知，通过 notificationKind 区分，复用现有会话路由。 */
+  onExternalAgentComplete?(handler: (payload: { notificationKind?: "attention"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; sqliteHome?: string }) => void): () => void;
   onFocusTab?(handler: (payload: { tabId: string }) => void): () => void;
 }
 
@@ -1311,6 +1320,8 @@ export interface AppAPI {
   bootId: string;
   /** 当前渲染窗口的身份信息。 */
   window: AppWindowMeta;
+  /** 仅恢复当前前台窗口内页面的键盘焦点。 */
+  recoverInputFocus?(): Promise<{ ok: boolean }>;
   getVersion(): Promise<string>;
   getPaths(): Promise<{ licensePath?: string; noticePath?: string }>;
   /** 应用品牌资源，用于自绘标题栏。 */
