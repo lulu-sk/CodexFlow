@@ -216,6 +216,8 @@ contextBridge.exposeInMainWorld('host', {
       id: APP_WINDOW_ID || "main",
       mode: APP_WINDOW_MODE,
     },
+    /** 仅恢复当前前台窗口内页面的键盘焦点。 */
+    recoverInputFocus: (): Promise<{ ok: boolean }> => ipcRenderer.invoke("app.recoverInputFocus"),
     getVersion: async (): Promise<string> => {
       try { const res = await ipcRenderer.invoke('app.getVersion'); return (res && res.ok) ? String(res.version || '') : ''; } catch { return ''; }
     },
@@ -665,6 +667,20 @@ contextBridge.exposeInMainWorld('host', {
     read: async (args: { filePath: string; providerId?: "codex" | "claude" | "gemini" | "antigravity" | "grok"; forceParse?: boolean }) => {
       return await ipcRenderer.invoke('history.read', args);
     },
+    /** 打开独立历史服务，保留原完整读取接口的契约。 */
+    detailOpen: (args: unknown) => ipcRenderer.invoke("history.detailOpen", args),
+    /** 在完整索引完成前取得有界近期正文。 */
+    detailPreview: (args: unknown) => ipcRenderer.invoke("history.detailPreview", args),
+    /** 查询全局筛选、命中及轮次目录。 */
+    detailQuery: (args: unknown) => ipcRenderer.invoke("history.detailQuery", args),
+    /** 读取当前窗口所需的完整消息。 */
+    detailPage: (args: unknown) => ipcRenderer.invoke("history.detailPage", args),
+    /** 完整复制或导出，不经过界面已加载页拼接。 */
+    detailOutput: (args: unknown) => ipcRenderer.invoke("history.detailOutput", args),
+    /** 取消当前窗口发起的详情请求。 */
+    detailCancel: (args: unknown) => ipcRenderer.invoke("history.detailCancel", args),
+    /** 释放当前窗口的详情能力。 */
+    detailClose: (args: unknown) => ipcRenderer.invoke("history.detailClose", args),
     /** 通过主进程读取当前 profile 的收藏列表。 */
     listFavorites: async () => {
       return await ipcRenderer.invoke('history.listFavorites');
@@ -830,7 +846,7 @@ contextBridge.exposeInMainWorld('host', {
     showAgentCompletion: (payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
       ipcRenderer.send('notifications:agentComplete', payload);
     },
-    // 监听主进程转发的外部完成通知（Codex/Gemini/Claude/Antigravity/Grok hook -> JSONL 桥接）。
+    // 监听外部完成及等待输入通知（各引擎 hook -> JSONL 桥接）。
     onExternalAgentComplete: (handler: (payload: any) => void) => {
       const listener = (_: unknown, payload: any) => handler(payload);
       ipcRenderer.on('notifications:externalAgentComplete', listener);

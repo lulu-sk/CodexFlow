@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { canonicalFilterKey, keysOfItemCanonical } from "@/features/history/detail-query";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -11,6 +12,7 @@ import { retainPreviewUrl, releasePreviewUrl } from "@/lib/previewUrlRegistry";
 import { retainPastedImage, releasePastedImage, requestTrashWinPath } from "@/lib/imageResourceRegistry";
 import { isGeminiImageChip } from "@/lib/gemini-attachments";
 import { normalizePathScopeKey } from "@/lib/path-scope";
+import { projectPathKey } from "@/lib/project-identity";
 import { setActiveFileIndexRoot } from "@/lib/atSearch";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -88,7 +90,6 @@ import {
   type TerminalThemeDefinition,
 } from "@/lib/terminal-appearance";
 import { getCachedThemeSetting, useThemeController, writeThemeSettingCache, type ThemeMode, type ThemeSetting } from "@/lib/theme";
-import { loadHiddenProjectIds, loadShowHiddenProjects, saveHiddenProjectIds, saveShowHiddenProjects } from "@/lib/projects-hidden";
 import { loadConsoleSession, saveConsoleSession, type PersistedConsoleTab } from "@/lib/console-session";
 import type {
   AppSettings,
@@ -667,14 +668,47 @@ function canonicalizePath(p: string): string {
 
 /**
  * 归一化目录树持久化结构：
- * - 移除不存在的节点引用
+ * - 保留暂时缺席的节点，按目录迁移变化的项目编号
  * - 强制层级至多一级（子节点的父节点不能再有父节点）
  * - 去重并补齐 rootOrder/childOrder
  */
 function normalizeDirTreeStore(store: DirTreeStore, projects: Project[]): { next: DirTreeStore; changed: boolean } {
+  const originalStore = store;
   const ids = new Set(projects.map((p) => p.id));
+  const idByPath = new Map(projects.map((project): [string, string] => [projectPathKey(project), project.id]).filter(([key]) => !!key));
+  const oldPaths = store?.projectPathById || {};
+  /** 仅在旧编号缺席且目录完全相同时迁移，不按名称猜测归属。 */
+  const resolveId = (raw: unknown): string => {
+    const id = String(raw || "").trim();
+    return ids.has(id) ? id : idByPath.get(oldPaths[id]) || id;
+  };
+  /** 同步迁移节点键，使排序、父子关系、折叠和备注保持一致。 */
+  const remap = <T,>(values: Record<string, T> = {}): Record<string, T> => Object.fromEntries(
+    Object.entries(values).map(([id, value]) => [resolveId(id), value]),
+  );
+  store = {
+    ...store,
+    rootOrder: (store?.rootOrder || []).map(resolveId),
+    parentById: remap(Object.fromEntries(Object.entries(store?.parentById || {}).map(([child, parent]) => [child, resolveId(parent)]))),
+    childOrderByParent: remap(Object.fromEntries(Object.entries(store?.childOrderByParent || {}).map(([parent, children]) => [parent, Array.isArray(children) ? children.map(resolveId) : []]))),
+    expandedById: remap(store?.expandedById),
+    labelById: remap(store?.labelById),
+    projectPathById: remap(oldPaths),
+  };
+  for (const project of projects) {
+    const key = projectPathKey(project);
+    if (key) store.projectPathById![project.id] = key;
+  }
+  // 当前扫描结果不能证明项目已删除，所有已保存的节点仍属于有效状态。
+  for (const id of [
+    ...store.rootOrder, ...Object.keys(store.parentById), ...Object.values(store.parentById),
+    ...Object.keys(store.childOrderByParent), ...Object.values(store.childOrderByParent).flat(),
+    ...Object.keys(store.expandedById), ...Object.keys(store.labelById), ...Object.keys(store.projectPathById || {}),
+  ])
+    if (id) ids.add(id);
   const next: DirTreeStore = {
     version: 1,
+    projectPathById: store.projectPathById,
     rootOrder: Array.isArray(store?.rootOrder) ? store.rootOrder.map(String).filter((id) => ids.has(id)) : [],
     parentById: {},
     childOrderByParent: {},
@@ -764,11 +798,12 @@ function normalizeDirTreeStore(store: DirTreeStore, projects: Project[]): { next
   if (!changed) {
     try {
       const same =
-        JSON.stringify(store?.rootOrder || []) === JSON.stringify(next.rootOrder) &&
-        JSON.stringify(store?.parentById || {}) === JSON.stringify(next.parentById) &&
-        JSON.stringify(store?.childOrderByParent || {}) === JSON.stringify(next.childOrderByParent) &&
-        JSON.stringify(store?.expandedById || {}) === JSON.stringify(next.expandedById) &&
-        JSON.stringify(store?.labelById || {}) === JSON.stringify(next.labelById);
+        JSON.stringify(originalStore?.rootOrder || []) === JSON.stringify(next.rootOrder) &&
+        JSON.stringify(originalStore?.parentById || {}) === JSON.stringify(next.parentById) &&
+        JSON.stringify(originalStore?.childOrderByParent || {}) === JSON.stringify(next.childOrderByParent) &&
+        JSON.stringify(originalStore?.expandedById || {}) === JSON.stringify(next.expandedById) &&
+        JSON.stringify(originalStore?.labelById || {}) === JSON.stringify(next.labelById) &&
+        JSON.stringify(originalStore?.projectPathById || {}) === JSON.stringify(next.projectPathById || {});
       changed = !same;
     } catch {
       changed = true;
@@ -776,6 +811,30 @@ function normalizeDirTreeStore(store: DirTreeStore, projects: Project[]): { next
   }
 
   return { next, changed };
+}
+
+/** 用户明确删除项目条目时清理其布局，并将原来的子节点提升为根级。 */
+function removeDirTreeProject(store: DirTreeStore, projectId: string): DirTreeStore {
+  const next: DirTreeStore = {
+    ...store,
+    rootOrder: store.rootOrder.filter((id) => id !== projectId),
+    parentById: { ...store.parentById },
+    childOrderByParent: Object.fromEntries(Object.entries(store.childOrderByParent)
+      .filter(([id]) => id !== projectId).map(([id, children]) => [id, children.filter((child) => child !== projectId)])),
+    expandedById: { ...store.expandedById },
+    labelById: { ...store.labelById },
+    projectPathById: { ...store.projectPathById },
+  };
+  delete next.parentById[projectId];
+  delete next.expandedById[projectId];
+  delete next.labelById[projectId];
+  delete next.projectPathById![projectId];
+  for (const child of new Set([...(store.childOrderByParent[projectId] || []), ...Object.keys(next.parentById)])) {
+    if (next.parentById[child] !== projectId) continue;
+    delete next.parentById[child];
+    if (!next.rootOrder.includes(child)) next.rootOrder.push(child);
+  }
+  return next;
 }
 
 /**
@@ -1683,9 +1742,15 @@ function normalizeCompletionPrefs(raw?: Partial<CompletionPreferences> | null): 
   };
 }
 
+/** 识别引擎明确发出的等待回答或确认通知，不扫描普通终端正文。 */
+function isAgentAttentionMessage(message: string): boolean {
+  return /^(?:codexflow-attention:|approval requested(?::| by\b)|codex wants to edit\b|plan mode prompt:|question:|gemini cli needs your attention(?:\s*\||$))/i.test(message.trim());
+}
+
 /** 区分 OSC 完成通知、权限提醒和终端进度协议。 */
 function isAgentCompletionMessage(message: string): boolean {
   const normalized = message.trim();
+  if (isAgentAttentionMessage(normalized)) return false;
   // OSC 9;4 是进度协议；开启、更新、清除进度均不代表代理完成。
   if (/^4;[0-4](?:;[^\r\n]*)?$/u.test(normalized)) return false;
   // 中文说明：部分引擎会发出“空 payload”的 OSC 9; 通知（仅用于提示宿主“已完成”），这里也应视为完成事件。
@@ -1969,40 +2034,6 @@ function shouldDelayOscCompletionForExternalFallback(providerId: string): boolea
   return String(providerId || "").trim().toLowerCase() === "codex";
 }
 
-// 筛选键规范化：将等价的 tags 与 type 统一到一个"规范键"，用于去重显示与匹配
-function canonicalFilterKey(k?: string): string {
-  try {
-    const raw = String(k || "").toLowerCase().trim();
-    if (!raw) return "";
-    // 仅将"解释性子类型"做合并；不合并 message.input_text / message.output_text / message.text
-    // 统一"说明"键：session_meta.instructions / session_instructions / instructions / user_instructions / message.user_instructions / user instructions -> instructions
-    if (raw === 'session_meta.instructions' || raw === 'session_instructions' || raw === 'instructions' || raw === 'user_instructions' || raw === 'message.user_instructions' || raw === 'user instructions') return 'instructions';
-    // 统一"摘要"键：reasoning.summary / summary -> summary
-    if (raw === 'reasoning.summary' || raw === 'summary') return 'summary';
-    if (raw === "message.user_instructions" || raw === "user_instructions") return "user_instructions";
-    if (raw === "message.environment_context" || raw === "environment_context") return "environment_context";
-    // 其余保持原样：reasoning.summary / function_call / function_output / session_meta.* / state / git 等
-    return raw;
-  } catch { return String(k || "").toLowerCase(); }
-}
-
-// 从一条内容项提取规范键集合（包含 type 与 tags 的规范化结果）
-function keysOfItemCanonical(it: any): string[] {
-  const out: string[] = [];
-  try {
-    const ty = canonicalFilterKey(String((it?.type || "")));
-    if (ty) out.push(ty);
-  } catch {}
-  try {
-    const tags: string[] = Array.isArray(it?.tags) ? (it.tags as string[]) : [];
-    for (const t of tags) {
-      const k = canonicalFilterKey(t);
-      if (k) out.push(k);
-    }
-  } catch {}
-  return Array.from(new Set(out));
-}
-
 // ---------- UI Components ----------
 
 function StatusDot({ ok }: { ok: boolean }) {
@@ -2225,6 +2256,7 @@ export {
   toLocalDisplayTime,
   canonicalizePath,
   normalizeDirTreeStore,
+  removeDirTreeProject,
   formatBranchLabel,
   BranchChip,
   WorktreeControlPad,
@@ -2264,6 +2296,7 @@ export {
   normalizeResumeMode,
   normalizeCompletionPrefs,
   isAgentCompletionMessage,
+  isAgentAttentionMessage,
   normalizeCompletionPreview,
   normalizeCompletionPreviewForDedupe,
   normalizeDisplayedCompletionPreviewForDedupe,

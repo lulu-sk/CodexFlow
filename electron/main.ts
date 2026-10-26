@@ -16,6 +16,7 @@ import opentype from 'opentype.js';
 import iconv from 'iconv-lite';
 import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index";
 import history, { purgeHistoryCacheIfOutdated } from "./history";
+import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
@@ -31,6 +32,7 @@ import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiP
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
+import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
 import {
   cleanupDetachedHistoryPath,
@@ -39,6 +41,9 @@ import {
   type HistoryDeleteTarget,
 } from "./historyFastDelete";
 import { createHistoryScopeMatcher } from "./historyScope";
+import { isCodexHistoryFile, resolveCodexHistoryFileSync, plainCodexHistoryPath } from "./codexHistoryStorage";
+import { readEmptyCodexHistory } from "./codexHistoryCleanup";
+import { parseCodexRolloutFileName } from "./codexRollout";
 import { createHistoryFavoriteMatcher, listHistoryFavorites, setHistoryFavorite } from "./historyFavorites";
 import {
   buildCodexRelationDeletePlan,
@@ -90,6 +95,7 @@ import { getGitDirInfoBatchAsync, invalidateGitDirInfoCache } from "./git/status
 import * as repoWatch from "./git/repoWatch";
 import { initGitRepositoryAsync } from "./git/repoInit";
 import { activateWindowPreservingState } from "./windowActivation";
+import { installWindowInputFocusRecovery, recoverWindowInputFocus } from "./windowInputFocus";
 import { dispatchGitFeatureAction } from "./git/featureService";
 import { installMainEventLoopDiagnostics, installMainIpcTimingDiagnostics } from "./runtimeDiagnostics";
 import { autoCommitWorktreeIfDirtyAsync, createWorktreesAsync, listLocalBranchesAsync, recycleWorktreeAsync, removeWorktreeAsync } from "./git/worktreeOps";
@@ -2386,6 +2392,8 @@ function focusTabFromProtocol(rawUrl?: string | null) {
  * 中文说明：创建主窗口（支持恢复场景下复用原窗口几何状态）。
  */
 function createWindow(options?: CreateWindowOptions): void {
+  // 图片协议必须先于窗口注册，否则首次打开历史时 Chromium 会报未知协议。
+  getHistoryDetailService();
   const windowIcon = resolveAppIcon();
   const restored = normalizeRestoreBounds(options?.restoreBounds);
   const restoreTag = options?.recoveryReason ? ` recovery=${clampLogValue(options.recoveryReason, 80)}` : "";
@@ -2424,6 +2432,7 @@ function createWindow(options?: CreateWindowOptions): void {
   });
   appWindowMetaByWindow.set(win, { windowId, windowMode });
   if (isMainAppWindow) mainWindow = win;
+  installWindowInputFocusRecovery(win);
   try {
     win.on("maximize", () => sendWindowStateChanged(win));
     win.on("unmaximize", () => sendWindowStateChanged(win));
@@ -4567,7 +4576,7 @@ ipcMain.handle('history.list', async (_e, args: {
         }
         const m = s.match(/^([a-zA-Z]):\\(.*)$/);
         if (m) return (`/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`).replace(/\/+$/, '').toLowerCase();
-        return s.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+        return normalizeDirKeyScopeValue(s);
       } catch { return String(p || '').toLowerCase(); }
     };
     /**
@@ -5000,10 +5009,12 @@ function buildHistoryReadPathCandidates(filePath: string): string[] {
 /**
  * 中文说明：选择第一个当前进程可直接读取的历史文件路径。
  */
-function resolveHistoryReadFilePath(filePath: string): string {
+function resolveHistoryReadFilePath(filePath: string, providerHint?: string): string {
   const candidates = buildHistoryReadPathCandidates(filePath);
   for (const candidate of candidates) {
     try {
+      if (isCodexHistoryFile(candidate) && inferHistoryReadProviderId([candidate], providerHint) === "codex")
+        return resolveCodexHistoryFileSync(candidate).filePath;
       const stat = fs.statSync(candidate);
       if (stat.isFile()) return candidate;
     } catch {}
@@ -5058,9 +5069,54 @@ function inferHistoryReadProviderId(filePaths: string[], providerHint?: string):
   return normalizeHistoryReadProviderHint(providerHint) || "codex";
 }
 
+let historyDetailService: HistoryDetailService | undefined;
+const historyDetailOwners = new Set<number>();
+/** 窗口创建前登记详情协议，正文及图片进程仍按需启动。 */
+function getHistoryDetailService(): HistoryDetailService {
+  if (!historyDetailService) historyDetailService = new HistoryDetailService();
+  return historyDetailService;
+}
+app.on("before-quit", () => historyDetailService?.stop());
+
+/** 统一验证详情请求并返回可展示的错误，不把异常穿透界面。 */
+async function historyDetailReply(action: () => Promise<any>): Promise<any> {
+  try { return { ok: true, value: await action() }; }
+  catch (error) { return { ok: false, error: String((error as Error)?.message || error) }; }
+}
+ipcMain.handle("history.detailOpen", (event, args) => historyDetailReply(async () => {
+  if (!args || typeof args.filePath !== "string" || typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史详情参数无效");
+  const source = resolveHistoryReadFilePath(args.filePath, "codex");
+  if (!/\.jsonl(?:\.zst)?$/i.test(source)) throw new Error("不支持的 Codex 历史格式");
+  if (!historyDetailOwners.has(event.sender.id)) {
+    historyDetailOwners.add(event.sender.id);
+    const owner = event.sender.id;
+    event.sender.once("destroyed", () => { historyDetailOwners.delete(owner); historyDetailService?.closeOwner(owner); });
+  }
+  return getHistoryDetailService().open(event.sender.id, source, args.requestId);
+}));
+ipcMain.handle("history.detailPreview", (_event, args) => historyDetailReply(async () => {
+  if (!args || typeof args.filePath !== "string") throw new Error("历史预览参数无效");
+  return readHistoryDetailPreview(resolveHistoryReadFilePath(args.filePath, "codex"));
+}));
+ipcMain.handle("history.detailQuery", (event, args) => historyDetailReply(async () => {
+  if (typeof args?.token !== "string" || !args.query || typeof args.query.search !== "string" || args.query.search.length > 4096 || !["message", "occurrence"].includes(args.query.mode) || typeof args.query.filter !== "object" || !args.query.filter) throw new Error("历史查询参数无效");
+  if (typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史查询请求号无效");
+  return getHistoryDetailService().query(event.sender.id, args.token, args.query, args.requestId);
+}));
+ipcMain.handle("history.detailPage", (event, args) => historyDetailReply(async () => {
+  if (typeof args?.token !== "string" || typeof args.queryId !== "string" || typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史正文页参数无效");
+  return getHistoryDetailService().page(event.sender.id, args);
+}));
+ipcMain.handle("history.detailOutput", (event, args) => historyDetailReply(async () => {
+  if (typeof args?.token !== "string" || !["copy", "export"].includes(args.action) || typeof args.header !== "string" || args.header.length > 65536 || !args.filter || typeof args.filter !== "object") throw new Error("历史完整输出参数无效");
+  return getHistoryDetailService().output(event.sender.id, args);
+}));
+ipcMain.handle("history.detailCancel", (event, args) => { if (typeof args?.requestId === "string") historyDetailService?.cancel(event.sender.id, args.requestId); return { ok: true }; });
+ipcMain.handle("history.detailClose", (event, args) => { if (typeof args?.token === "string") historyDetailService?.close(event.sender.id, args.token); return { ok: true }; });
+
 ipcMain.handle('history.read', async (_e, args: { filePath: string; providerId?: string; forceParse?: boolean }) => {
   const requestedFilePath = String(args?.filePath || '').trim();
-  const filePath = resolveHistoryReadFilePath(requestedFilePath);
+  const filePath = resolveHistoryReadFilePath(requestedFilePath, args?.providerId);
   const lookupPaths = Array.from(new Set([requestedFilePath, filePath].filter(Boolean)));
   const providerHint = String(args?.providerId || '').trim().toLowerCase();
   const forceParse = !!args?.forceParse;
@@ -5100,7 +5156,7 @@ ipcMain.handle('history.read', async (_e, args: { filePath: string; providerId?:
   }
 
   const parsed = await history.readHistoryFile(filePath, { maxLines: 0 });
-  const withMeta = { ...(parsed as any), providerId: "codex", filePath: requestedFilePath || filePath };
+  const withMeta = { ...(parsed as any), providerId: "codex", filePath };
   cacheHistoryReadDetails(lookupPaths, withMeta as any);
   return historyImageTransport.prepareDetails(withMeta);
 });
@@ -5197,7 +5253,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
 
         const sizeBytes = Number((st as any)?.size ?? 0);
         const sizeKB = Math.max(0, Math.round(sizeBytes / 1024));
-        if (sizeBytes === 0) {
+        if (sizeBytes === 0 && providerId !== "codex") {
           candidates.push({ id, title, rawDate, date, filePath, sizeKB } as any);
           continue;
         }
@@ -5217,7 +5273,8 @@ ipcMain.handle('history.findEmptySessions', async () => {
           } else if (providerId === "grok") {
             parsed = await parseGrokSessionFile(resolvedPath, st, { summaryOnly: false, maxBytes: SAFE_MAX_BYTES });
           } else {
-            parsed = await history.readHistoryFile(resolvedPath, { maxLines: 80_000 });
+            parsed = await readEmptyCodexHistory(resolvedPath);
+            if (!parsed) continue;
           }
           messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
           skippedLines = Number(parsed?.skippedLines || 0);
@@ -5239,8 +5296,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
         // Antigravity DB 若解析过程出现跳过项，说明存在未知/损坏结构，安全起见不纳入清理候选。
         if (providerId === "antigravity" && skippedLines > 0) continue;
         if (providerId === "grok" && skippedLines > 0) continue;
-        // Codex：若文件明显不小，避免仅凭前若干行就判空（安全优先）
-        if (providerId === "codex" && sizeBytes > 256 * 1024) continue;
+        // Codex 已按解压后的字节限额完整核验，不能再以压缩文件体积判断是否可清理。
 
         candidates.push({ id, title, rawDate, date, filePath, sizeKB } as any);
       } catch {}
@@ -5329,6 +5385,24 @@ function enqueueHistoryDeleteMetadataCleanup(filePaths: readonly string[]): void
 async function trashHistoryFilesMany(filePaths: string[]) {
   try {
     const list = Array.isArray(filePaths) ? filePaths.slice() : [];
+    const codexTargets = list.filter((filePath) => !!parseCodexRolloutFileName(filePath));
+    if (codexTargets.length) {
+      await ensureHistoryIndexLoaded();
+      if (!isCodexRelationIndexReady()) return { ok: false, code: "stale_plan" };
+      // 归档会话不进入列表索引，但仍可能依赖待删文件的历史前缀。
+      const records = [...getIndexedCodexSessionRecords(), ...await collectCodexSessionRecords("archived")];
+      const plans = codexTargets.map((filePath) => buildCodexRelationDeletePlan(filePath, records, new Map())).filter((plan) => plan.supported);
+      const requestedKeys = new Set(codexTargets.map((filePath) => codexSessionPathKey(plainCodexHistoryPath(filePath))));
+      const items = plans.flatMap((plan) => selectCodexRelationDeleteItems(plan, "current"))
+        .filter((item) => requestedKeys.has(codexSessionPathKey(plainCodexHistoryPath(item.filePath))));
+      if (findCodexExternalReferenceIds(items, records).length) return { ok: false, code: "external_references" };
+      if (items.length && !(await verifyCodexRelationPlanFiles(plans[0], items)).ok) return { ok: false, code: "stale_plan" };
+      // 只删除调用方确认的物理记录；关联删除入口负责提前选出需要删除的全部版本。
+      const unique = new Map<string, string>();
+      for (const item of list)
+        unique.set(codexSessionPathKey(plainCodexHistoryPath(item)), item);
+      list.splice(0, list.length, ...unique.values());
+    }
     const needsGrokSessionRoots = list.some((filePath) => /(?:^|[\\/])\.grok[\\/].*summary\.json$/i.test(String(filePath || "")));
     const indexedGrokRoots = needsGrokSessionRoots ? getLastIndexerRootsByProvider("grok") : [];
     const grokSessionRoots = needsGrokSessionRoots
@@ -5526,7 +5600,7 @@ ipcMain.handle('history.codexRelationPlan', async (_e, args: { filePath?: string
 /**
  * 确认删除前复核计划版本，再删除当前会话或整棵主代理关联树。
  * 两种范围都使用已展示给用户的内存索引快照，并只复核实际删除目标的文件签名，
- * 避免点击确认后再次遍历全部 JSONL；索引器会在后台持续刷新关系快照。
+ * 活跃会话沿用后台索引；实际删除入口另行补查未进入列表索引的归档引用。
  */
 ipcMain.handle('history.deleteCodexRelation', async (_e, args: { filePath?: string; version?: string; mode?: "current" | "tree" }) => {
   try {
@@ -5537,10 +5611,10 @@ ipcMain.handle('history.deleteCodexRelation', async (_e, args: { filePath?: stri
     await ensureHistoryIndexLoaded();
     const records = getIndexedCodexSessionRecords();
     const plan = buildCodexRelationDeletePlan(filePath, records, buildCodexRelationTitleMap());
-    // 单文件会话沿用现有删除体验；多版本会话需要完整删除并检查前缀依赖。
+    // 当前会话的单文件和多版本都复核签名与前缀依赖。
     if (mode === "current") {
       const currentItems = plan.supported ? selectCodexRelationDeleteItems(plan, "current") : [];
-      if (currentItems.length > 1) {
+      if (currentItems.length > 0) {
         if (plan.version !== version || !isCodexRelationIndexReady())
           return { ok: false, code: "stale_plan", plan };
         if (findCodexExternalReferenceIds(currentItems, records).length > 0)
@@ -6029,6 +6103,10 @@ ipcMain.handle('images.copyToClipboard', async (_e, {
   fallbackSrc?: string;
 }) => {
   try {
+    if ([src, fallbackSrc].some((source) => /^codexflow-history:\/\//i.test(String(source || "")))) {
+      await getHistoryDetailService().copyImage(_e.sender.id, [src || "", fallbackSrc || ""]);
+      return { ok: true };
+    }
     return await images.copyImageToClipboard({
       localPath,
       src: historyImageTransport.resolveSource(src),
@@ -7152,6 +7230,16 @@ ipcMain.handle("app.getBrandAssets", async () => {
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e) } as const;
   }
+});
+
+// 仅允许应用页面恢复自身窗口的输入焦点。
+ipcMain.handle("app.recoverInputFocus", (event) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame)
+    return { ok: false };
+  const ok = recoverWindowInputFocus(win);
+  if (ok) perfLogger.logAlways(`[input-focus] recovered window=${getAppWindowMeta(win).windowId}`);
+  return { ok };
 });
 
 // 当前窗口状态，供无边框窗口初始化控制按钮图标

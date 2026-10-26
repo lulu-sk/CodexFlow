@@ -100,11 +100,51 @@ async function dispatchClick(target: HTMLElement): Promise<void> {
 
 afterEach(() => {
   vi.restoreAllMocks();
+  vi.unstubAllGlobals();
   delete (window as any).host;
   document.body.innerHTML = "";
 });
 
 describe("useHistoryImageContextMenu", () => {
+  it("目录定位复用宿主接口，方向键和 Escape 可操作菜单", async () => {
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { showInFolder } };
+    const mounted = createMountedRoot();
+    try {
+      await act(async () => mounted.root.render(<HistoryImageContextMenuHarness payload={{ localPath: "/workspace/images/example.png" }} />));
+      const trigger = mounted.host.querySelector<HTMLButtonElement>("button")!;
+      await dispatchContextMenu(trigger);
+      expect(document.activeElement?.textContent).toBe("history:copyImage");
+      await act(async () => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true })));
+      expect(document.activeElement?.textContent).toBe("history:openContaining");
+      await dispatchClick(document.activeElement as HTMLElement);
+      expect(showInFolder).toHaveBeenCalledWith("/workspace/images/example.png");
+      await dispatchContextMenu(trigger);
+      await act(async () => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      expect(document.activeElement).toBe(trigger);
+    } finally { mounted.unmount(); }
+  });
+
+  it("宿主复制路径失败后使用浏览器，全部失败时保留错误提示", async () => {
+    const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValue(new Error("clipboard unavailable"));
+    vi.stubGlobal("navigator", { clipboard: { writeText } });
+    (window as any).host = { utils: { copyText: vi.fn().mockResolvedValue({ ok: false }) } };
+    const mounted = createMountedRoot();
+    try {
+      await act(async () => mounted.root.render(<HistoryImageContextMenuHarness payload={{ localPath: "/workspace/images/example.png" }} />));
+      const trigger = mounted.host.querySelector<HTMLButtonElement>("button")!;
+      await dispatchContextMenu(trigger);
+      await dispatchClick(findButtonByText("history:copyPath")!);
+      expect(writeText).toHaveBeenCalledWith("/workspace/images/example.png");
+      expect(document.querySelector('[role="menu"]')).toBeNull();
+      await dispatchContextMenu(trigger);
+      await dispatchClick(findButtonByText("history:copyPath")!);
+      expect(document.querySelector('[role="menu"]')).not.toBeNull();
+      expect(document.querySelector('[role="alert"]')?.textContent).toBe("history:imageActionFailed");
+    } finally { mounted.unmount(); }
+  });
+
   it("右键缩略图后应显示复制图片菜单并调用宿主剪贴板接口", async () => {
     const copyToClipboard = vi.fn().mockResolvedValue({ ok: true });
     const copyText = vi.fn().mockResolvedValue({ ok: true });

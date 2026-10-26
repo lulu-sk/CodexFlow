@@ -11,8 +11,10 @@ vi.mock("electron", () => ({
 import {
   __testing,
   beginHistoryReconcilerInitialization,
+  hasPendingCodexReconcileWork,
   markHistoryReconcilerReady,
   requestHistoryFastRefresh,
+  requestHistoryRefreshAfter,
   requestHistoryReconcileNow,
 } from "./historyReconciler";
 
@@ -122,10 +124,108 @@ describe("electron/historyReconciler", () => {
     });
     const generation = await beginHistoryReconcilerInitialization();
     markHistoryReconcilerReady(generation);
-    await advance(10_000);
+    await advance(500);
+    expect(__testing.snapshot().pendingFiles).toBeGreaterThan(0);
+    expect(__testing.snapshot().activeFileTasks).toBeGreaterThan(0);
+    expect(hasPendingCodexReconcileWork()).toBe(false);
+    await advance(9_500);
     const paths = new Set(reconcileFile.mock.calls.map((call: unknown[]) => call[0]));
     expect(paths.size).toBe(600);
     expect(__testing.snapshot().pendingFiles).toBe(0);
+  });
+
+  it.each(["sweep", "notification"] as const)("%s 文件重试保留来源且达到上限后停止", async (priority) => {
+    const rootPath = "C:\\history";
+    const filePath = path.join(rootPath, "session.jsonl");
+    let snapshot = createSnapshot();
+    const reconcileFile = vi.fn(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 5));
+      return "retry" as const;
+    });
+    __testing.setIndexPort({
+      getSnapshot: () => snapshot,
+      reconcileFile,
+      normalizeFileAnchor: (_providerId, value) => value,
+      resolveAccessibleFilePath: (value) => value,
+      shouldIndexFile: () => true,
+    });
+    __testing.setFileSystemPort({
+      stat: async () => createDirectoryStat(),
+      opendir: async () => {
+        let read = false;
+        return {
+          read: async () => {
+            if (read || priority === "notification") return null;
+            read = true;
+            return createFileEntry("session.jsonl");
+          },
+          close: async () => {},
+        };
+      },
+    });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    await advance(1);
+    snapshot = createSnapshot({ rootsByProvider: { ...emptyRoots(), codex: [rootPath] } });
+    requestHistoryReconcileNow();
+    if (priority === "notification") {
+      requestHistoryFastRefresh({ providerId: "codex", filePath });
+      expect(hasPendingCodexReconcileWork()).toBe(true);
+    }
+    await advance(1);
+    expect(__testing.snapshot().activeFileTasks).toBe(1);
+    expect(hasPendingCodexReconcileWork()).toBe(priority === "notification");
+    await advance(5);
+    expect(__testing.snapshot().delayedRequests).toBe(1);
+    expect(hasPendingCodexReconcileWork()).toBe(priority === "notification");
+    await advance(20);
+    expect(reconcileFile).toHaveBeenCalledTimes(2);
+    expect(hasPendingCodexReconcileWork()).toBe(priority === "notification");
+    await advance(1_000);
+    expect(reconcileFile).toHaveBeenCalledTimes(6);
+    expect(__testing.snapshot().delayedRequests).toBe(0);
+    expect(hasPendingCodexReconcileWork()).toBe(false);
+  });
+
+  it("扫描重试不能覆盖同一文件的延迟外部通知", async () => {
+    const rootPath = "C:\\history";
+    const filePath = path.join(rootPath, "session.jsonl");
+    let snapshot = createSnapshot();
+    let read = false;
+    __testing.setIndexPort({
+      getSnapshot: () => snapshot,
+      reconcileFile: async () => {
+        await new Promise<void>((resolve) => setTimeout(resolve, 5));
+        return "retry";
+      },
+      normalizeFileAnchor: (_providerId, value) => value,
+      resolveAccessibleFilePath: (value) => value,
+      shouldIndexFile: () => true,
+    });
+    __testing.setFileSystemPort({
+      stat: async () => createDirectoryStat(),
+      opendir: async () => ({
+        read: async () => {
+          if (read) return null;
+          read = true;
+          return createFileEntry("session.jsonl");
+        },
+        close: async () => {},
+      }),
+    });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    await advance(1);
+    snapshot = createSnapshot({ rootsByProvider: { ...emptyRoots(), codex: [rootPath] } });
+    requestHistoryReconcileNow();
+    await advance(1);
+    expect(hasPendingCodexReconcileWork()).toBe(false);
+    requestHistoryRefreshAfter({ providerId: "codex", filePath }, 100);
+    await advance(5);
+    expect(__testing.snapshot().delayedRequests).toBe(1);
+    expect(hasPendingCodexReconcileWork()).toBe(true);
+    await advance(10);
+    expect(hasPendingCodexReconcileWork()).toBe(true);
   });
 
   it("保留初始化前到达的精确文件通知", async () => {

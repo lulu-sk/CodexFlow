@@ -111,6 +111,20 @@ afterEach(async () => {
 });
 
 describe("electron/history.listHistory", () => {
+  it.each([
+    ["/", "/"],
+    ["C:/workspace/client", "/mnt/c/workspace/client"],
+  ])("合法工作目录 %s 在扫描和缓存分页中保持正确归属", async (cwd, expected) => {
+    await createHistoryListJsonlFile([
+      { type: "session_meta", payload: { id: "valid-cwd", cwd } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "检查 C:\\tools\\shell.exe 的输出" }] } },
+    ]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sessions = await listHistory({ wslPath: expected });
+      expect(sessions.map((session) => session.dirKey)).toEqual([expected]);
+    }
+  });
+
   it("扫描和缓存分页都能匹配 Windows 的 new-chat 子目录", async () => {
     const cwd = "C:\\workspace\\daily\\new-chat";
     await createHistoryListJsonlFile([

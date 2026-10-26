@@ -9,6 +9,7 @@ import {
   areEquivalentCompletionPreviews,
   hasMeaningfulCompletionPreview,
   isAgentCompletionMessage,
+  isAgentAttentionMessage,
   normalizeCompletionPreview,
   normalizeDisplayedCompletionPreviewForDedupe,
   normalizeCompletionPreviewForDedupe,
@@ -19,6 +20,20 @@ import {
 } from "./app-shared";
 
 describe("app-shared（完成通知：识别与环境变量注入）", () => {
+  it.each([
+    "Approval requested: run test", "Approval requested by example-server", "Codex wants to edit example.ts",
+    "Plan mode prompt: Choose environment", "Question: Which option?",
+    "Gemini CLI needs your attention | Answer requested by agent | Choose environment",
+    "codexflow-attention: 请确认",
+  ])("等待输入通知不能被当作完成：%s", (message) => {
+    expect(isAgentAttentionMessage(message)).toBe(true);
+    expect(isAgentCompletionMessage(message)).toBe(false);
+  });
+
+  it.each(["已完成修改。", "The question: has been answered.", "Gemini CLI session complete | Run finished", "4;3;"])("普通完成或进度不得被当作提问：%s", (message) => {
+    expect(isAgentAttentionMessage(message)).toBe(false);
+  });
+
   it("isAgentCompletionMessage：空 payload 也视为完成事件", () => {
     expect(isAgentCompletionMessage("")).toBe(true);
     expect(isAgentCompletionMessage("   ")).toBe(true);

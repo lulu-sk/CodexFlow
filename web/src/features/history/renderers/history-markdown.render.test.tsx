@@ -66,6 +66,27 @@ afterEach(() => {
 });
 
 describe("HistoryMarkdown 渲染", () => {
+  it("高亮准备期间只显示占位，完成后直接呈现最终排版", async () => {
+    let finish!: () => void;
+    const pending = new Promise<void>((resolve) => { finish = resolve; });
+    /** 暂停真实渲染管线，以便检查用户看到的等待画面。 */
+    function waitForFormatting() { return () => pending; }
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    mountedRoot = createRoot(host);
+    await act(async () => mountedRoot?.render(<HistoryMarkdown text={"**最终标题**\n\n```ts\nconst ready = true;\n```"} rehypePlugins={[waitForFormatting]} />));
+    expect(host.querySelector('[aria-busy="true"]')).not.toBeNull();
+    expect(host.textContent).not.toContain("**最终标题**");
+    expect(host.textContent).not.toContain("const ready");
+    await act(async () => finish());
+    const deadline = Date.now() + 8000;
+    while (!host.querySelector("pre code") && Date.now() < deadline)
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(host.querySelector("strong")?.textContent).toBe("最终标题");
+    expect(host.querySelector("pre code")?.textContent).toContain("const ready = true;");
+    expect(host.querySelector('[aria-busy="true"]')).toBeNull();
+  });
+
   it("普通正文首帧就显示外链强调样式，外链走浏览器且不带文件菜单", async () => {
     const openExternalUrl = vi.fn().mockResolvedValue({ ok: true });
     (window as any).host = { utils: { openExternalUrl } };

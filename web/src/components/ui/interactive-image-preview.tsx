@@ -4,7 +4,13 @@
 import React, { useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { Button } from "@/components/ui/button";
+import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { cn } from "@/lib/utils";
+import { historyImageVariant, useHistoryImageResource } from "@/features/history/use-history-image-resource";
+import { useRetainedHistoryRow } from "@/features/history/use-retained-history-row";
+import { useTranslation } from "react-i18next";
+import { Check, Copy, FolderOpen, ImageOff, LoaderCircle } from "lucide-react";
 
 type InteractiveImagePreviewNaturalSize = {
   width: number;
@@ -96,12 +102,14 @@ type InteractiveImagePreviewRenderArgs = {
     onMouseLeave: () => void;
   };
   openDialog: () => void;
-  imageProps: React.ImgHTMLAttributes<HTMLImageElement>;
+  imageProps: React.ImgHTMLAttributes<HTMLImageElement> & { ref?: React.Ref<HTMLImageElement> };
+  thumbnailStatus: React.ReactNode;
 };
 
 type InteractiveImagePreviewProps = {
   src?: string;
   fallbackSrc?: string;
+  localPath?: string;
   alt: string;
   dialogTitle: string;
   dialogDescription?: string;
@@ -120,6 +128,7 @@ type InteractiveImagePreviewProps = {
 export default function InteractiveImagePreview({
   src,
   fallbackSrc,
+  localPath,
   alt,
   dialogTitle,
   dialogDescription,
@@ -128,8 +137,10 @@ export default function InteractiveImagePreview({
   dialogImageClassName,
   children,
 }: InteractiveImagePreviewProps) {
+  const { t } = useTranslation("history");
   const primarySrc = String(src || "").trim();
   const stableFallbackSrc = String(fallbackSrc || "").trim();
+  const { openContextMenu, contextMenuNode, runAction, busy, copyError, copied } = useHistoryImageContextMenu({ src: primarySrc, fallbackSrc: stableFallbackSrc, localPath });
   const [preparedPrimarySrc, setPreparedPrimarySrc] = useState<string>(() => (
     shouldMaterializeInteractiveImagePreviewSource(primarySrc) ? "" : primarySrc
   ));
@@ -149,6 +160,11 @@ export default function InteractiveImagePreview({
   });
   const [hoverRect, setHoverRect] = useState<DOMRect | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const thumbnail = useHistoryImageResource(resolvedSrc, "thumb", true, true);
+  const hoverImage = useHistoryImageResource(resolvedSrc, "preview", !!hoverRect);
+  const originalImage = useHistoryImageResource(resolvedSrc, "original", dialogOpen);
+  const [brokenSource, setBrokenSource] = useState("");
+  useRetainedHistoryRow(thumbnail.element, dialogOpen);
   const [naturalSize, setNaturalSize] = useState<InteractiveImagePreviewNaturalSize | null>(null);
   const [dialogZoom, setDialogZoom] = useState<number>(INTERACTIVE_IMAGE_PREVIEW_MIN_ZOOM);
   const [dialogPan, setDialogPan] = useState<InteractiveImagePreviewPanOffset>({ x: 0, y: 0 });
@@ -255,6 +271,21 @@ export default function InteractiveImagePreview({
   }, [resolvedSrc]);
 
   useEffect(() => {
+    if (!thumbnail.indexed || !thumbnail.src) return;
+    const controller = new AbortController();
+    void fetch(historyImageVariant(resolvedSrc, "thumb", true), { signal: controller.signal }).then((response) => response.json()).then((size) => {
+      if (!controller.signal.aborted && size.width > 0 && size.height > 0) setNaturalSize(size);
+    }).catch(() => {});
+    return () => controller.abort();
+  }, [resolvedSrc, thumbnail.indexed, thumbnail.src]);
+
+  useEffect(() => {
+    const error = thumbnail.error || hoverImage.error || originalImage.error;
+    if (error && preparedSourcesAreCurrent && resolvedSrc === preparedPrimarySrc && stableFallbackSrc && !fallbackRequested && primarySrc !== stableFallbackSrc)
+      setRequestedFallback({ primarySrc, fallbackSrc: stableFallbackSrc });
+  }, [thumbnail.error, hoverImage.error, originalImage.error, preparedSourcesAreCurrent, preparedPrimarySrc, resolvedSrc, fallbackRequested, primarySrc, stableFallbackSrc]);
+
+  useEffect(() => {
     dialogZoomRef.current = dialogZoom;
   }, [dialogZoom]);
 
@@ -268,9 +299,10 @@ export default function InteractiveImagePreview({
   const handleImageError = useCallback((event: React.SyntheticEvent<HTMLImageElement>) => {
     // 换图提交到预备状态更新之间，旧图片的错误不能触发新图片的回退。
     const expectedSrc = fallbackRequested ? preparedFallbackSrc : preparedPrimarySrc;
-    if (!preparedSourcesAreCurrent || !expectedSrc || resolvedSrc !== expectedSrc || event.currentTarget.getAttribute("src") !== expectedSrc)
+    if (!preparedSourcesAreCurrent || !expectedSrc || resolvedSrc !== expectedSrc || (!thumbnail.indexed && event.currentTarget.getAttribute("src") !== expectedSrc))
       return;
     const currentSrc = String(event.currentTarget.currentSrc || event.currentTarget.src || "");
+    if (thumbnail.indexed && ![thumbnail.src, hoverImage.src, originalImage.src].includes(currentSrc)) return;
     const canUseFallback = !!stableFallbackSrc && !fallbackRequested && primarySrc !== stableFallbackSrc
       && (!preparedFallbackSrc || resolvedSrc !== preparedFallbackSrc);
     logInteractiveImagePreview("error", {
@@ -290,8 +322,9 @@ export default function InteractiveImagePreview({
     }
     try {
       event.currentTarget.dataset.cfPreviewBroken = "1";
+      if (thumbnail.indexed) setBrokenSource(currentSrc);
     } catch {}
-  }, [alt, dialogTitle, fallbackRequested, logInteractiveImagePreview, preparedFallbackSrc, preparedPrimarySrc, preparedSourcesAreCurrent, primarySrc, resolvedSrc, stableFallbackSrc]);
+  }, [alt, dialogTitle, fallbackRequested, logInteractiveImagePreview, preparedFallbackSrc, preparedPrimarySrc, preparedSourcesAreCurrent, primarySrc, resolvedSrc, stableFallbackSrc, thumbnail.indexed, thumbnail.src, hoverImage.src, originalImage.src]);
 
   /**
    * 中文说明：记录触发元素位置，用于在视口中计算悬停预览浮层位置。
@@ -315,10 +348,11 @@ export default function InteractiveImagePreview({
    */
   const openDialog = useCallback(() => {
     if (!resolvedSrc) return;
+    if (thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src)) thumbnail.retry();
     hoverAnchorRef.current = null;
     setHoverRect(null);
     setDialogOpen(true);
-  }, [resolvedSrc]);
+  }, [resolvedSrc, thumbnail.error, thumbnail.src, thumbnail.retry, brokenSource]);
 
   /**
    * 中文说明：重置大图弹窗的缩放与位移状态，确保每次打开都从“适配视口”的初始状态开始。
@@ -364,6 +398,7 @@ export default function InteractiveImagePreview({
       });
     }
 
+    if (thumbnail.indexed && event.currentTarget !== dialogImageRef.current) return;
     setNaturalSize((previous) => {
       if (previous?.width === nextWidth && previous.height === nextHeight) return previous;
       return { width: nextWidth, height: nextHeight };
@@ -460,7 +495,7 @@ export default function InteractiveImagePreview({
   /**
    * 中文说明：处理滚轮缩放，优先保持鼠标所在区域尽量稳定，提升查看大图时的定位感。
    */
-  const handleDialogWheel = useCallback((event: React.WheelEvent<HTMLDivElement>) => {
+  const handleDialogWheel = useCallback((event: WheelEvent) => {
     if (!dialogOpen || !resolvedSrc) return;
     event.preventDefault();
 
@@ -492,6 +527,14 @@ export default function InteractiveImagePreview({
 
     commitDialogTransform(nextZoom, nextPan);
   }, [commitDialogTransform, dialogOpen, resolvedSrc]);
+
+  useEffect(() => {
+    const viewport = dialogViewportRef.current;
+    if (!dialogOpen || !viewport) return;
+    // 原生监听显式允许阻止默认滚动，缩放图片时不把滚轮传给背景列表。
+    viewport.addEventListener("wheel", handleDialogWheel, { passive: false });
+    return () => viewport.removeEventListener("wheel", handleDialogWheel);
+  }, [dialogOpen, handleDialogWheel]);
 
   /**
    * 中文说明：在放大状态下开始拖拽平移图片。
@@ -581,14 +624,26 @@ export default function InteractiveImagePreview({
     dialogDescription ? dialogDescription : "",
     isUsingFallback ? "会话内图片数据" : "",
   ].filter((item) => String(item || "").trim().length > 0);
-  const imageProps: React.ImgHTMLAttributes<HTMLImageElement> = {
-    src: resolvedSrc,
+  const imageProps: React.ImgHTMLAttributes<HTMLImageElement> & { ref?: React.Ref<HTMLImageElement> } = {
+    src: thumbnail.src,
+    title: thumbnail.error || undefined,
+    ref: thumbnail.indexed ? thumbnail.ref : undefined,
     alt,
-    loading: "lazy",
+    // 资源订阅已按可见性加载，取得二进制地址后直接显示。
+    loading: thumbnail.indexed ? "eager" : "lazy",
+    style: thumbnail.indexed && (!thumbnail.src || brokenSource === thumbnail.src) ? { visibility: "hidden" } : undefined,
     decoding: "async",
     onLoad: handleImageLoad,
     onError: handleImageError,
+    onContextMenu: openContextMenu,
   };
+  const thumbnailError = thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src ? t("detailImageFailed") : "");
+  const originalError = originalImage.error || (originalImage.src && brokenSource === originalImage.src ? t("detailImageFailed") : "");
+  const thumbnailStatus = thumbnail.indexed && (!thumbnail.src || thumbnailError) ? (
+    <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[var(--cf-text-secondary)]" role="status" aria-label={thumbnailError || t("detailImageLoading")} title={thumbnailError || t("detailImageLoading")}>
+      {thumbnailError ? <ImageOff className="h-3.5 w-3.5" aria-hidden="true" /> : <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
+    </span>
+  ) : null;
 
   return (
     <>
@@ -599,6 +654,7 @@ export default function InteractiveImagePreview({
         hoverTriggerProps,
         openDialog,
         imageProps,
+        thumbnailStatus,
       })}
       {hoverRect && resolvedSrc && typeof document !== "undefined"
         ? createPortal(
@@ -619,7 +675,8 @@ export default function InteractiveImagePreview({
                     preferBelow ? "translate-y-0" : "-translate-y-full",
                   )}>
                     <img
-                      src={resolvedSrc}
+                      src={hoverImage.src}
+                      style={hoverImage.indexed && (!hoverImage.src || brokenSource === hoverImage.src) ? { visibility: "hidden" } : undefined}
                       className={cn("block max-h-[28rem] max-w-[28rem] object-contain rounded-apple", hoverImageClassName)}
                       alt={alt}
                       loading="lazy"
@@ -634,7 +691,7 @@ export default function InteractiveImagePreview({
           )
         : null}
       <Dialog open={dialogOpen} onOpenChange={setDialogOpen}>
-        <DialogContent className="w-auto max-w-[calc(100vw-1rem)] overflow-visible rounded-none border-none bg-transparent p-0 shadow-none">
+        <DialogContent data-cf-dialog-enter-auto-confirm="false" className="w-auto max-w-[calc(100vw-1rem)] overflow-visible rounded-none border-none bg-transparent p-0 shadow-none">
           <DialogHeader className="sr-only">
             <DialogTitle>{dialogTitle}</DialogTitle>
             {dialogDescription ? <DialogDescription>{dialogDescription}</DialogDescription> : null}
@@ -648,14 +705,14 @@ export default function InteractiveImagePreview({
                   ? (dialogDragging ? "cursor-grabbing" : "cursor-grab")
                   : "cursor-zoom-in",
               )}
-              onWheel={handleDialogWheel}
               onPointerDown={handleDialogPointerDown}
               onPointerMove={handleDialogPointerMove}
               onPointerUp={handleDialogPointerUp}
               onPointerCancel={handleDialogPointerCancel}
               onLostPointerCapture={handleDialogPointerCancel}
+              onContextMenu={openContextMenu}
             >
-              <div className="flex max-h-[calc(100vh-8rem)] max-w-[calc(100vw-1rem)] items-center justify-center overflow-hidden rounded-[28px] bg-[var(--cf-surface-muted)]">
+              <div className="flex max-h-[calc(100vh-12rem)] max-w-[calc(100vw-1rem)] items-center justify-center overflow-hidden rounded-[28px] bg-[var(--cf-surface-muted)]">
                 <div
                   className="flex items-center justify-center will-change-transform"
                   style={{ transform: `translate3d(${dialogPan.x}px, ${dialogPan.y}px, 0)` }}
@@ -663,22 +720,33 @@ export default function InteractiveImagePreview({
                   {resolvedSrc ? (
                     <img
                       ref={dialogImageRef}
-                      src={resolvedSrc}
+                      src={originalImage.src}
                       className={cn(
-                        "block h-auto w-auto max-h-[calc(100vh-8rem)] max-w-[calc(100vw-1rem)] select-none object-contain will-change-transform",
+                        "block h-auto w-auto max-h-[calc(100vh-12rem)] max-w-[calc(100vw-1rem)] select-none object-contain will-change-transform",
                         dialogImageClassName,
                       )}
-                      style={{ transform: `scale(${dialogZoom})` }}
+                      style={{ transform: `scale(${dialogZoom})`, visibility: originalImage.indexed && (!originalImage.src || brokenSource === originalImage.src) ? "hidden" : undefined }}
                       alt={alt}
-                      loading="lazy"
+                      loading="eager"
                       decoding="async"
                       draggable={false}
                       onLoad={handleImageLoad}
                       onError={handleImageError}
                     />
                   ) : null}
+                  {originalImage.indexed && !originalImage.src && !originalError ? <LoaderCircle role="status" aria-label={t("detailImageLoading")} className="m-6 h-6 w-6 animate-spin" /> : null}
+                  {originalError ? <div role="alert" className="p-4 text-sm">{originalError}<button type="button" onClick={originalImage.retry} className="ml-2 underline">{t("detailRetry")}</button></div> : null}
                 </div>
               </div>
+            </div>
+            <div className="flex max-w-full flex-col items-center gap-1 rounded-apple-xl border border-[var(--cf-border)] bg-[var(--cf-surface)] p-2 shadow-apple-lg">
+              <div role="toolbar" aria-label={t("imageActions")} className="flex flex-wrap justify-center gap-1">
+                <Button size="xs" variant="ghost" disabled={busy || (!primarySrc && !stableFallbackSrc && !localPath)} onClick={() => void runAction("copyImage")}><Copy className="mr-1 h-3.5 w-3.5" />{t("copyImage")}</Button>
+                <Button size="xs" variant="ghost" disabled={busy || !localPath?.trim()} onClick={() => void runAction("copyPath")}><Copy className="mr-1 h-3.5 w-3.5" />{t("copyPath")}</Button>
+                <Button size="xs" variant="ghost" disabled={busy || !localPath?.trim()} onClick={() => void runAction("openContaining")}><FolderOpen className="mr-1 h-3.5 w-3.5" />{t("openContaining")}</Button>
+              </div>
+              {copied ? <span role="status" className="flex items-center gap-1 text-xs text-[var(--cf-text-secondary)]"><Check className="h-3.5 w-3.5" />{t("imageCopied")}</span> : null}
+              {copyError ? <div role="alert" className="max-w-72 break-words px-1 text-xs text-red-500">{copyError}</div> : null}
             </div>
             {(dialogTitle || compactMetaBadges.length > 0 || dialogMeta) ? (
               <div className="flex w-full justify-center px-3">
@@ -709,6 +777,7 @@ export default function InteractiveImagePreview({
           </div>
         </DialogContent>
       </Dialog>
+      {contextMenuNode}
     </>
   );
 }

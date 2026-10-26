@@ -118,6 +118,8 @@ function handleGlobalDialogKeydown(event: KeyboardEvent) {
     if ((event as any).isComposing) return;
 
     if (event.key === "Enter") {
+      // 没有确认动作的弹窗只让当前按钮自身响应 Enter。
+      if (topmost.dataset.cfDialogEnterAutoConfirm === "false") return;
       // 仅处理“纯 Enter”（不含 Ctrl/Alt/Meta/Shift），避免干扰既有快捷键
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.shiftKey) return;

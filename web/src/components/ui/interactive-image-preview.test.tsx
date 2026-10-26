@@ -5,6 +5,8 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import InteractiveImagePreview from "./interactive-image-preview";
 
+vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
 Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
 const primaryData = "data:image/png;base64,UFJJTUFSWQ==";
 const fallbackData = "data:image/png;base64,RkFMTEJBQ0s=";
@@ -12,10 +14,10 @@ const fallbackReference = "codexflow-history-image:fallback";
 let mountedRoot: Root | undefined;
 let mountedHost: HTMLDivElement | undefined;
 
-type PreviewHarnessProps = { src?: string; fallbackSrc?: string; title?: string; failOldImageOnLayout?: boolean };
+type PreviewHarnessProps = { src?: string; fallbackSrc?: string; localPath?: string; title?: string; failOldImageOnLayout?: boolean };
 
 /** 用真实预览组件输出缩略图和回退状态，保留生产中的事件处理。 */
-function PreviewHarness({ src, fallbackSrc, title = "图片", failOldImageOnLayout }: PreviewHarnessProps): React.ReactElement {
+function PreviewHarness({ src, fallbackSrc, localPath, title = "图片", failOldImageOnLayout }: PreviewHarnessProps): React.ReactElement {
   const previousSrc = useRef(src);
   useLayoutEffect(() => {
     if (failOldImageOnLayout && previousSrc.current !== src)
@@ -27,10 +29,10 @@ function PreviewHarness({ src, fallbackSrc, title = "图片", failOldImageOnLayo
     if (failOldImageOnLayout)
       mountedHost?.querySelector<HTMLImageElement>('[data-testid="thumbnail"]')?.dispatchEvent(new Event("error"));
   }, [failOldImageOnLayout, src]);
-  return <InteractiveImagePreview src={src} fallbackSrc={fallbackSrc} alt="预览图片" dialogTitle={title}>
-    {({ hasPreview, isUsingFallback, imageProps }) => (
+  return <InteractiveImagePreview src={src} fallbackSrc={fallbackSrc} localPath={localPath} alt="预览图片" dialogTitle={title}>
+    {({ hasPreview, isUsingFallback, imageProps, openDialog }) => (
       <div data-using-fallback={isUsingFallback}>
-        {hasPreview ? <img {...imageProps} data-testid="thumbnail" /> : null}
+        {hasPreview ? <img {...imageProps} onClick={openDialog} data-testid="thumbnail" /> : null}
       </div>
     )}
   </InteractiveImagePreview>;
@@ -57,6 +59,13 @@ function getThumbnail(): HTMLImageElement {
   const image = mountedHost?.querySelector<HTMLImageElement>('[data-testid="thumbnail"]');
   if (!image) throw new Error("预览缩略图不存在");
   return image;
+}
+
+/** 从大图工具栏取得按钮，确保测试走用户点击后的实际入口。 */
+function getPreviewAction(label: string): HTMLButtonElement {
+  const button = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="toolbar"] button')).find((item) => item.textContent === label);
+  if (!button) throw new Error(`大图操作不存在：${label}`);
+  return button;
 }
 
 /** 触发浏览器加载失败事件，等待按需回退完成。 */
@@ -189,6 +198,56 @@ describe.each(["http://localhost/", "file:///preview/index.html"])("InteractiveI
     await act(async () => { finishFallback?.({ ok: true, src: fallbackData }); });
     expect(perfLogCritical).toHaveBeenCalledTimes(previousLogs);
     expect(mountedHost?.querySelector("img")).toBeNull();
+  });
+});
+
+describe("大图图片操作", () => {
+  it.each([
+    { source: "blob:input-image", path: "/workspace/images/input.png" },
+    { source: "codexflow-history-image:original", path: "/workspace/images/history.png" },
+  ])("来源 $source 打开后可复制原图、复制路径并定位目录", async ({ source, path }) => {
+    installImageHost(vi.fn(async () => ({ ok: true, src: primaryData })));
+    const copyToClipboard = vi.fn().mockResolvedValue({ ok: true });
+    const copyText = vi.fn().mockResolvedValue({ ok: true });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    Object.assign(window.host.images!, { copyToClipboard });
+    Object.assign(window.host.utils, { copyText, showInFolder });
+    await renderPreview({ src: source, fallbackSrc: fallbackData, localPath: path });
+    await act(async () => getThumbnail().click());
+    expect(document.querySelector('[role="toolbar"]')).not.toBeNull();
+    await act(async () => document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true })));
+    expect(copyToClipboard).not.toHaveBeenCalled();
+    expect(showInFolder).not.toHaveBeenCalled();
+    await act(async () => getPreviewAction("copyImage").click());
+    expect(copyToClipboard).toHaveBeenCalledWith({ src: source, fallbackSrc: fallbackData, localPath: path });
+    expect(document.body.textContent).toContain("imageCopied");
+    await act(async () => getPreviewAction("copyPath").click());
+    expect(copyText).toHaveBeenCalledWith(path);
+    await act(async () => getPreviewAction("openContaining").click());
+    expect(showInFolder).toHaveBeenCalledWith(path);
+    const original = document.querySelector<HTMLImageElement>('[data-cf-dialog-content] img');
+    await act(async () => original?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })));
+    expect(document.querySelector('[role="menu"]')).not.toBeNull();
+    expect(document.querySelector('[role="menuitem"]')?.textContent).toContain("history:copyImage");
+    await act(async () => document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true })));
+    expect(document.querySelector('[role="menu"]')).toBeNull();
+    expect(document.querySelector('[data-cf-dialog-content] img')).not.toBeNull();
+  });
+
+  it("仅有会话图片数据时禁用路径操作，复制失败可见且允许重试", async () => {
+    installImageHost(vi.fn(async () => ({ ok: true, src: primaryData })));
+    const copyToClipboard = vi.fn().mockResolvedValueOnce({ ok: false, error: "原图读取失败" }).mockResolvedValue({ ok: true });
+    Object.assign(window.host.images!, { copyToClipboard });
+    await renderPreview({ src: primaryData });
+    await act(async () => getThumbnail().click());
+    expect(getPreviewAction("copyPath").disabled).toBe(true);
+    expect(getPreviewAction("openContaining").disabled).toBe(true);
+    await act(async () => getPreviewAction("copyImage").click());
+    expect(document.querySelector('[role="alert"]')?.textContent).toContain("原图读取失败");
+    expect(document.body.textContent).not.toContain("imageCopied");
+    await act(async () => getPreviewAction("copyImage").click());
+    expect(document.querySelector('[role="alert"]')).toBeNull();
+    expect(document.body.textContent).toContain("imageCopied");
   });
 });
 

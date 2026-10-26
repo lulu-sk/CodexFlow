@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "@/lib/providers/ids";
+import { projectPathKey } from "./project-identity";
 
 /**
  * worktree 创建面板（“从分支创建 worktree”）的轻量持久化。
@@ -42,6 +43,7 @@ type PersistedWorktreeCreatePrefsRoot = {
   version: typeof WORKTREE_CREATE_PREFS_VERSION;
   savedAt: number;
   byRepoProjectId: Record<string, WorktreeCreatePrefs>;
+  projectPathById?: Record<string, string>;
 };
 
 /**
@@ -162,17 +164,59 @@ export function loadWorktreeCreatePrefs(repoProjectId: string): WorktreeCreatePr
   const ls = getLocalStorageSafe();
   if (!ls) return null;
   try {
-    const raw = ls.getItem(WORKTREE_CREATE_PREFS_STORAGE_KEY);
-    if (!raw) return null;
-    const parsed = JSON.parse(raw) as any;
-    if (Number(parsed?.version) !== WORKTREE_CREATE_PREFS_VERSION) return null;
-    const by = (parsed?.byRepoProjectId && typeof parsed.byRepoProjectId === "object") ? parsed.byRepoProjectId : {};
-    const prefsRaw = by[repoId];
+    const prefsRaw = readPrefsRoot(ls).byRepoProjectId[repoId];
     if (!prefsRaw) return null;
     return normalizePrefs(prefsRaw);
   } catch {
     return null;
   }
+}
+
+/** 兼容旧版与 BOM；损坏或未知版本必须阻止后续覆盖。 */
+function readPrefsRoot(ls: Storage): PersistedWorktreeCreatePrefsRoot {
+  const raw = ls.getItem(WORKTREE_CREATE_PREFS_STORAGE_KEY);
+  if (raw === null) return { version: 1, savedAt: Date.now(), byRepoProjectId: {} };
+  const parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  if (!parsed || (parsed.version != null && Number(parsed.version) !== WORKTREE_CREATE_PREFS_VERSION)
+    || !parsed.byRepoProjectId || typeof parsed.byRepoProjectId !== "object" || Array.isArray(parsed.byRepoProjectId))
+    throw new Error("工作区创建偏好格式或版本无效");
+  return { ...parsed, version: 1 };
+}
+
+/** 按稳定目录迁移面板归属及复用工作区编号，缺席记录继续保留。 */
+export function reconcileWorktreeCreatePrefs(
+  projects: readonly { id: string; winPath?: string; wslPath?: string }[],
+  previousPaths: Record<string, string> = {},
+): void {
+  const ls = getLocalStorageSafe();
+  if (!ls) return;
+  try {
+    const root = readPrefsRoot(ls);
+    const before = JSON.stringify(root);
+    const paths = { ...previousPaths, ...root.projectPathById };
+    const currentIds = new Set(projects.map((project) => project.id));
+    const byPath = new Map(projects.map((project) => [projectPathKey(project), project.id]));
+    /** 只按完整目录迁移缺席编号，不按项目名称猜测。 */
+    const migratedId = (id: string): string => currentIds.has(id) ? id : byPath.get(paths[id]) || id;
+    const next: Record<string, WorktreeCreatePrefs> = {};
+    // 当前编号优先，避免旧编号的副本覆盖用户的新设置。
+    for (const [id, prefs] of Object.entries(root.byRepoProjectId).sort(([a], [b]) => Number(currentIds.has(a)) - Number(currentIds.has(b)))) {
+      next[migratedId(id)] = {
+        ...prefs,
+        selectedChildWorktreeIds: normalizeStringArray(prefs.selectedChildWorktreeIds).map(migratedId),
+      };
+    }
+    for (const project of projects) {
+      const key = projectPathKey(project);
+      if (key) paths[project.id] = key;
+    }
+    root.byRepoProjectId = next;
+    root.projectPathById = paths;
+    if (JSON.stringify(root) !== before) {
+      root.savedAt = Date.now();
+      ls.setItem(WORKTREE_CREATE_PREFS_STORAGE_KEY, JSON.stringify(root));
+    }
+  } catch (error) { console.warn("worktree prefs migration failed", error); }
 }
 
 /**
@@ -184,32 +228,11 @@ export function saveWorktreeCreatePrefs(repoProjectId: string, prefs: WorktreeCr
   const ls = getLocalStorageSafe();
   if (!ls) return;
   try {
-    let root: PersistedWorktreeCreatePrefsRoot = {
-      version: WORKTREE_CREATE_PREFS_VERSION,
-      savedAt: Date.now(),
-      byRepoProjectId: {},
-    };
-    try {
-      const raw = ls.getItem(WORKTREE_CREATE_PREFS_STORAGE_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as any;
-        if (Number(parsed?.version) === WORKTREE_CREATE_PREFS_VERSION && parsed?.byRepoProjectId && typeof parsed.byRepoProjectId === "object") {
-          root = {
-            version: WORKTREE_CREATE_PREFS_VERSION,
-            savedAt: Date.now(),
-            byRepoProjectId: parsed.byRepoProjectId as any,
-          };
-        }
-      }
-    } catch {
-      // ignore
-    }
+    const root = readPrefsRoot(ls);
     root.byRepoProjectId = { ...(root.byRepoProjectId || {}), [repoId]: normalizePrefs(prefs) };
     root.savedAt = Date.now();
     ls.setItem(WORKTREE_CREATE_PREFS_STORAGE_KEY, JSON.stringify(root));
-  } catch {
-    // ignore
-  }
+  } catch (error) { console.warn("worktree prefs save failed", error); }
 }
 
 /**

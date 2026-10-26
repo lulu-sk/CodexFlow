@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { resolveDirRowDropPosition } from "./dir-tree-dnd";
+import { mergeDirTreeRootOrder, resolveDirRowDropPosition } from "./dir-tree-dnd";
 
 describe("dir-tree-dnd（目录树拖拽落点计算）", () => {
   it("上下边缘优先判定为 before/after（用于提升为根级与根级排序）", () => {
@@ -28,3 +28,10 @@ describe("dir-tree-dnd（目录树拖拽落点计算）", () => {
   });
 });
 
+describe("隐藏节点的排序保留", () => {
+  it("可见项目重新排序时保留隐藏和暂时缺席的根节点位置", () => {
+    expect(mergeDirTreeRootOrder(["a", "hidden", "b", "absent"], ["b", "a", "new"]))
+      .toEqual(["b", "hidden", "a", "absent", "new"]);
+    expect(mergeDirTreeRootOrder(["hidden", "absent"], [])).toEqual(["hidden", "absent"]);
+  });
+});

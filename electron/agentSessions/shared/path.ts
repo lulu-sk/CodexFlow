@@ -160,7 +160,7 @@ export function dirKeyFromCwd(dirPath: string): string {
         d = rest ? `/mnt/${m[1].toLowerCase()}/${rest}` : `/mnt/${m[1].toLowerCase()}`;
       }
     }
-    return d.replace(/\\/g, "/").replace(/\/+/g, "/").replace(/\/+$/, "").toLowerCase();
+    return normalizeDirKeyScopeValue(d);
   } catch {
     return String(dirPath || "").replace(/\\/g, "/").toLowerCase();
   }

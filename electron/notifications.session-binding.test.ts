@@ -12,7 +12,10 @@ vi.mock("./historyReconciler", () => ({ requestHistoryFastRefresh: vi.fn() }));
 vi.mock("./log", () => ({ perfLogger: { log: vi.fn() } }));
 
 describe("通知文件到界面的会话编号", () => {
-  it.each(["claude", "gemini", "grok", "antigravity"] as const)("%s 完整转发会话编号供终端精确绑定", async (providerId) => {
+  it.each([
+    ["claude", false, "stop"], ["gemini", false, "stop"], ["grok", false, "stop"], ["antigravity", false, "stop"],
+    ["claude", true, "notification"], ["gemini", true, "notification"], ["grok", true, "notification"], ["grok", true, "pre_tool_use"],
+  ] as const)("%s 等待输入=%s 事件=%s 时完整转发通知类型及会话编号", async (providerId, attention, hookEventName) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-notification-"));
     const candidate = { exists: true, source: "windows" as const, kind: "local" as const };
     const send = vi.fn();
@@ -46,7 +49,7 @@ describe("通知文件到界面的会话编号", () => {
         stop = mod.stopAntigravityNotificationBridge;
         await mod.startAntigravityNotificationBridge(() => win);
       }
-      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview: "任务完成", hookEventName: "stop", reason: "end_turn", lastAssistantMessage: "任务完成" };
+      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview: "任务完成", hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: "任务完成", ...(attention ? { notificationKind: "attention" } : {}) };
       const line = providerId === "grok"
         ? ["v1", ...[event.tabId, "PowerShell", providerId, JSON.stringify(event)].map((text) => Buffer.from(text, "utf8").toString("base64"))].join("\t")
         : JSON.stringify(event);
@@ -55,6 +58,7 @@ describe("通知文件到界面的会话编号", () => {
 
       await vi.waitFor(() => expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({
         providerId, tabId: "tab-1", threadId: "session-1",
+        ...(attention ? { notificationKind: "attention" } : {}),
       })), { timeout: 4_000, interval: 50 });
     } finally {
       stop?.();

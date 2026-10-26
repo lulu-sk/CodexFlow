@@ -20,6 +20,22 @@ async function readReferenceLines(chunks: Buffer[]): Promise<string[]> {
 }
 
 describe("历史字节流读行", () => {
+  it.each([1, 2, 7, 64])("每块 %i 字节时返回可直接读取原始行的准确位置", async (size) => {
+    const bytes = Buffer.from("\uFEFF甲🙂\r\n\r\n乙\r丙\n末尾");
+    const actual: Array<{ line: string; offset: number; length: number }> = [];
+    await readBufferHistoryLines(Readable.from(splitChunks(bytes, size)), (line, location) => {
+      actual.push({ line, ...location }); return true;
+    });
+    expect(actual.map((entry) => entry.line)).toEqual(["\uFEFF甲🙂", "", "乙", "丙", "末尾"]);
+    for (const entry of actual) expect(bytes.subarray(entry.offset, entry.offset + entry.length).toString("utf8")).toBe(entry.line);
+    expect(actual.map((entry) => entry.offset)).toEqual([0, 12, 14, 18, 22]);
+  });
+
+  it("行预算在拼接大缓冲区前生效，按字节而非字符检查", async () => {
+    const input = Readable.from([Buffer.from("中"), Buffer.from("文\n")]);
+    await expect(readBufferHistoryLines(input, () => true, { maxLineBytes: 5 })).rejects.toThrow(/预算/);
+    expect(input.destroyed).toBe(true);
+  });
   it.each([1, 2, 3, 7, 64])("每块 %i 字节时保持中文、emoji 和各类换行的完整语义", async (size) => {
     const samples = ["甲🙂\r\n乙\n\n丙\r丁\r\n尾", "\r\r\n\n", "", "末尾\n", "\n\r\n末尾\r"];
     for (const sample of samples) {

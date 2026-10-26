@@ -24,6 +24,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
+import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
 import {
   extractCodexSessionRelationship,
   type CodexSessionRecord,
@@ -61,6 +62,7 @@ type Details = {
   resumeId?: string;
   runtimeShell?: RuntimeShell;
   codexRelationship?: CodexSessionRelationship;
+  codexHistoryDependencies?: CodexHistoryDependency[];
 };
 
 type PersistIndex = {
@@ -394,8 +396,8 @@ function stripDetailsForPersist(details: Details): Details {
   return { ...rest, messages: [] };
 }
 
-// 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
-const VERSION = "v21";
+// 工作目录识别规则变更后重建摘要与详情缓存，避免继续复用错误的项目归属。
+const VERSION = "v23";
 
 /**
  * 读取 Claude Code 的 Agent 历史开关（默认 false）。
@@ -620,7 +622,7 @@ function resolveProviderIdFromRoots(filePath: string, providerHint?: ProviderId)
 function shouldIndexProviderFile(providerId: ProviderId, filePath: string): boolean {
   try {
     const base = path.basename(String(filePath || "")).toLowerCase();
-    if (providerId === "codex") return base.endsWith(".jsonl");
+    if (providerId === "codex") return isCodexHistoryFile(base);
     if (providerId === "claude") {
       if (!getIndexedClaudeAgentHistorySetting() && base.startsWith("agent-") && base.endsWith(".jsonl")) return false;
       return base.endsWith(".jsonl") || base.endsWith(".ndjson");
@@ -736,7 +738,14 @@ function isSameFileSignature(left: FileSig | undefined, right: FileSig): boolean
  * 读取解析器实际依赖的全部文件签名。
  */
 async function observeHistoryFile(providerId: ProviderId, filePath: string): Promise<HistoryFileObservation | null> {
-  const anchor = normalizeHistoryFileAnchor(providerId, filePath);
+  let anchor = normalizeHistoryFileAnchor(providerId, filePath);
+  if (providerId === "codex") {
+    try { anchor = resolveCodexHistoryFileSync(anchor).filePath; }
+    catch (error) {
+      if (["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code))) return null;
+      throw error;
+    }
+  }
   if (!anchor || !shouldIndexProviderFile(providerId, anchor)) return null;
   const stat = await fsp.stat(anchor).catch(() => null as fs.Stats | null);
   if (!stat?.isFile()) return null;
@@ -806,7 +815,9 @@ async function upsertIndexedFile(
   const previousSummary = ix.files[k]?.summary;
   const needsHistoryBase = providerId === "codex" && !!previousSummary?.codexRelationship?.historyBaseThreadId
     && !previousSummary.codexHistoryResolved;
-  if (isSameFileSignature(prev, sig) && !needsHistoryBase) return "unchanged";
+  const dependencies = det.files[k]?.details.codexHistoryDependencies;
+  if (isSameFileSignature(prev, sig) && !needsHistoryBase
+    && (providerId !== "codex" || !dependencies || areCodexHistoryDependenciesCurrent(dependencies))) return "unchanged";
 
   if (providerId === "grok") {
     const visibility = await getGrokSessionVisibility(before.filePath);
@@ -830,7 +841,8 @@ async function upsertIndexedFile(
 
   const details = await parseDetailsForProvider(providerId, before.filePath, before.stat, before.effectiveMtimeMs);
   const after = await observeHistoryFile(providerId, before.filePath);
-  if (!after || !isSameFileSignature(before.signature, after.signature) || !isCurrent()) return "retry";
+  if (!after || after.filePath !== before.filePath || !isSameFileSignature(before.signature, after.signature) || !isCurrent()
+    || (providerId === "codex" && !areCodexHistoryDependenciesCurrent(details.codexHistoryDependencies))) return "retry";
   if (providerId === "claude" && shouldIgnoreClaudeSession(details as any, getIndexedClaudeAgentHistorySetting())) {
     const existed = !!ix.files[k] || !!det.files[k];
     try { getDetailsCache().delete(k); } catch {}
@@ -991,7 +1003,13 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
     delete det.files[key];
     if (existed) {
       removed++;
-      safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath }, { tag: "indexer", suppressMs: 1000 });
+      invalidateIndexedSummaryCache();
+      // 格式切换时先前的更新可能仍选中了旧表示，移除后补发当前表示，避免会话从界面消失。
+      const replacement = providerId === "codex" && summary
+        ? getIndexedSummaries().find((item) => item.providerId === "codex" && item.id === summary.id)
+        : undefined;
+      if (replacement) safeWindowSend(getIndexerWindow(), "history:index:update", { item: replacement }, { tag: "indexer", suppressMs: 1000 });
+      else safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath }, { tag: "indexer", suppressMs: 1000 });
     }
   }
   if (removed > 0) {
@@ -1032,6 +1050,10 @@ export function getCachedDetails(filePath: string): Details | null {
     const key = canonicalKey(filePath);
     const hit = cache.get(key);
     if (!hit) return null;
+    if (hit.providerId === "codex" && !areCodexHistoryDependenciesCurrent(hit.codexHistoryDependencies)) {
+      cache.delete(key);
+      return null;
+    }
     cache.delete(key);
     cache.set(key, hit);
     const shell = hit.runtimeShell && hit.runtimeShell !== "unknown" ? hit.runtimeShell : detectRuntimeShell(filePath);
@@ -1051,13 +1073,13 @@ function tidyPathCandidate(v?: string): string {
   }
 }
 
-// 粗略判定提取的文本是否“像路径”，用于过滤误命中的代码/注释
+/** 判断路径候选是否合法，兼容正反斜杠的 Windows 路径和 POSIX 根目录。 */
 function isLikelyPath(p?: string): boolean {
   try {
     const s = String(p || '').trim();
-    if (s.length < 2 || s.length > 512) return false;
+    if (!s || s.length > 512) return false;
     if (/[<>\{\};]/.test(s)) return false;
-    if (/^[a-zA-Z]:\\(?:[^\r\n\t"'<>{}|?*]+)?$/.test(s)) return true; // 盘符（含根目录 C:\）
+    if (/^[a-zA-Z]:[\\/](?:[^\r\n\t"'<>{}|?*]+)?$/.test(s)) return true; // 盘符（含根目录 C:\）
     if (/^\\\\[^\s"'\\]+\\[^\s"'\\]+/.test(s)) return true; // UNC
     if (/^\/mnt\/[a-zA-Z](?:\/.*)?$/.test(s)) return true; // /mnt/<drive>（含盘根目录）
     if (/^\/[\w._-]+\//.test(s)) return true; // 其他 POSIX 根
@@ -1112,7 +1134,7 @@ async function readPrefix(fp: string, maxBytes = 128 * 1024): Promise<string> {
 
 function titleFromFilename(filePath: string): string {
   try {
-    const base = path.basename(filePath).replace(/\.jsonl$/i, "");
+    const base = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, "");
     // 文件名示例：
     //  - rollout-2025-08-27T10-51-11-<uuid>.jsonl （旧格式）
     //  - rollout-2025-09-12T01-47-57-68647426-<uuid>.jsonl （新格式，秒后有额外序列段）
@@ -1124,7 +1146,7 @@ function titleFromFilename(filePath: string): string {
 
 async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnly?: boolean }): Promise<Details> {
   const summaryOnly = !!opts?.summaryOnly; // 索引阶段可跳过完整消息体，降低内存/GC 压力
-  let id = path.basename(fp).replace(/\.jsonl$/i, "");
+  let id = path.basename(fp).replace(/\.jsonl(?:\.zst)?$/i, "");
   let title = titleFromFilename(fp);
   const date = stat.mtimeMs || 0;
   const messages: Message[] = [];
@@ -1172,7 +1194,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
     if (rawRole.toLowerCase() === "user" && isSubagentNotificationOnlyContent(contentArr)) return "notification";
     return rawRole;
   };
-  return await new Promise<Details>((resolve) => {
+  return await new Promise<Details>((resolve, reject) => {
     try {
       const rs = historyStream;
       let lineIndex = 0;
@@ -1465,17 +1487,12 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         if (cwd) dirKey = dirKeyFromCwd(cwd); else dirKey = dirKeyOf(fp);
         if (runtimeShell === 'unknown') runtimeShell = detectRuntimeShell(fp);
         const finalResumeId = resumeId || id;
-        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship });
+        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexHistoryDependencies: historyStream.codexHistoryDependencies });
       });
-      rs.on('error', () => {
-        if (runtimeShell === 'unknown') runtimeShell = detectRuntimeShell(fp);
-        const finalResumeId = resumeId || id;
-        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship });
-      });
-    } catch {
-      if (runtimeShell === 'unknown') runtimeShell = detectRuntimeShell(fp);
-      const finalResumeId = resumeId || id;
-      resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship });
+      rs.on('error', reject);
+    } catch (error) {
+      historyStream.destroy();
+      reject(error);
     }
   });
 }
@@ -1532,6 +1549,7 @@ export function getIndexedDetails(filePath: string): Details | null {
   const k = canonicalKey(filePath);
   const v = det.files[k]?.details;
   if (!v || !Array.isArray(v.messages) || v.messages.length === 0) return null;
+  if (v.providerId === "codex" && !areCodexHistoryDependenciesCurrent(v.codexHistoryDependencies)) return null;
   const shell = v.runtimeShell && v.runtimeShell !== 'unknown' ? v.runtimeShell : detectRuntimeShell(filePath);
   const providerId: ProviderId = (v && typeof (v as any).providerId === "string") ? ((v as any).providerId as ProviderId) : "codex";
   const fp = (v && typeof (v as any).filePath === "string" && String((v as any).filePath).trim()) ? String((v as any).filePath) : filePath;

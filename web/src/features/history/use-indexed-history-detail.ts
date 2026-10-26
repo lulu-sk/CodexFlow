@@ -1,0 +1,87 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
+
+import { useEffect, useRef, useState } from "react";
+import type { DetailSnapshot, DetailQueryResult, DetailQuery } from "../../../../electron/history-detail/contracts";
+
+/** 管理详情来源；刷新同一来源时保留已读内容，过期请求不能写回新会话。 */
+export function useIndexedHistorySource(enabled: boolean, filePath: string, fingerprint: string) {
+  const [snapshot, setSnapshot] = useState<DetailSnapshot | null>(null);
+  const [snapshotPath, setSnapshotPath] = useState("");
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const [retryNonce, setRetryNonce] = useState(0);
+  const currentToken = useRef("");
+  const latestFingerprint = useRef(fingerprint);
+  latestFingerprint.current = fingerprint;
+  const refreshRef = useRef<() => void>(() => {});
+
+  useEffect(() => {
+    setSnapshot(null); setError("");
+    return () => {
+      const token = currentToken.current;
+      currentToken.current = "";
+      if (token) void window.host.history.detailClose({ token });
+    };
+  }, [enabled, filePath]);
+
+  useEffect(() => {
+    if (!enabled || !filePath) return;
+    let active = true;
+    let running = false;
+    let requestId = "";
+    let completedFingerprint: string | null = null;
+    /** 同源追加合并为串行刷新，保留当前索引进度，不让高频通知反复取消冷扫描。 */
+    const refresh = () => {
+      if (!active || running || completedFingerprint === latestFingerprint.current) return;
+      running = true; setLoading(true); setError("");
+      void (async () => {
+        while (active) {
+          const wanted = latestFingerprint.current;
+          requestId = crypto.randomUUID();
+          try {
+            const reply = await window.host.history.detailOpen({ filePath, requestId });
+            if (!reply.ok) throw new Error(reply.error);
+            if (!active) { void window.host.history.detailClose({ token: reply.value.token }); return; }
+            const previous = currentToken.current;
+            currentToken.current = reply.value.token;
+            setSnapshotPath(filePath); setSnapshot(reply.value);
+            if (previous && previous !== reply.value.token) void window.host.history.detailClose({ token: previous });
+            completedFingerprint = wanted;
+          } catch (reason) {
+            if (active && wanted === latestFingerprint.current) { setError(String((reason as Error)?.message || reason)); break; }
+          }
+          if (wanted === latestFingerprint.current) break;
+        }
+      })().finally(() => { running = false; if (active) setLoading(false); });
+    };
+    refreshRef.current = refresh;
+    refresh();
+    return () => { active = false; if (refreshRef.current === refresh) refreshRef.current = () => {}; if (requestId) void window.host.history.detailCancel({ requestId }); };
+  }, [enabled, filePath, retryNonce]);
+
+  useEffect(() => { refreshRef.current(); }, [fingerprint]);
+
+  return { snapshot: enabled && snapshotPath === filePath ? snapshot : null, error, loading, retry: () => setRetryNonce((value) => value + 1) };
+}
+
+/** 查询全历史的筛选、命中和图片绑定目录，正文仍通过独立页面接口按需取得。 */
+export function useIndexedHistoryQuery(snapshot: DetailSnapshot | null, query: DetailQuery) {
+  const [state, setState] = useState<{ token: string; key: string; result: DetailQueryResult } | null>(null);
+  const [error, setError] = useState("");
+  const [loading, setLoading] = useState(false);
+  const queryKey = JSON.stringify(query);
+  useEffect(() => {
+    if (!snapshot) { setState(null); setError(""); return; }
+    let active = true;
+    setLoading(true); setError("");
+    const requestId = crypto.randomUUID();
+    void window.host.history.detailQuery({ token: snapshot.token, requestId, query: JSON.parse(queryKey) }).then((reply) => {
+      if (!reply.ok) throw new Error(reply.error);
+      if (active) setState({ token: snapshot.token, key: queryKey, result: reply.value });
+    }).catch((reason) => { if (active) { setState(null); setError(String(reason?.message || reason)); } })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; void window.host.history.detailCancel({ requestId }); };
+  }, [snapshot?.token, snapshot?.version, queryKey]);
+  return { result: state?.token === snapshot?.token && state?.key === queryKey ? state.result : null, error, loading };
+}

@@ -83,6 +83,41 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     expect(fs.readFileSync(settingsPath, "utf8")).toBe(original);
   });
 
+  it("提问及权限钩子保留用户配置，重复安装不增加钩子，实际脚本只发等待通知", async () => {
+    const root = createTempDir("claude-attention-");
+    tempDirs.push(root);
+    const settingsPath = path.join(root, "settings.json");
+    const custom = { matcher: "Read", hooks: [{ type: "command", command: "custom-hook" }] };
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { PreToolUse: [custom] } }), "utf8");
+    const mod = await loadClaudeNotificationsModule(root);
+    await mod.ensureAllClaudeNotifications();
+    const first = fs.readFileSync(settingsPath, "utf8");
+    await mod.ensureAllClaudeNotifications();
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
+    const config = JSON.parse(first);
+    expect(config.hooks.PreToolUse[0]).toEqual(custom);
+    expect(config.hooks.PreToolUse[1].matcher).toBe("^AskUserQuestion$");
+    expect(config.hooks.Notification[0].matcher).toBe("^(permission_prompt|elicitation_dialog)$");
+    const events = [
+      { hook_event_name: "PreToolUse", tool_name: "AskUserQuestion", tool_input: { questions: [{ question: "请选择环境" }] } },
+      { hook_event_name: "Notification", notification_type: "permission_prompt", message: "请确认命令" },
+      { hook_event_name: "Notification", notification_type: "elicitation_dialog", message: "请补充信息" },
+      { hook_event_name: "Notification", notification_type: "idle_prompt", message: "不应通知" },
+      { hook_event_name: "PreToolUse", tool_name: "Read" },
+    ];
+    for (const event of events) {
+      const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
+        input: JSON.stringify({ ...event, session_id: "session-example" }),
+        env: { ...process.env, CLAUDE_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    }
+    const eventsWritten = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    expect(eventsWritten.map((event) => event.preview)).toEqual(["请选择环境", "请确认命令", "请补充信息"]);
+    expect(eventsWritten.every((event) => event.notificationKind === "attention" && event.tabId === "tab-example" && event.sessionId === "session-example")).toBe(true);
+  });
+
   it("真实执行 Stop 脚本：优先使用官方最后回复字段，且不阻止 goal 或其它钩子继续", async () => {
     const root = createTempDir("claude-notify-runtime-");
     tempDirs.push(root);

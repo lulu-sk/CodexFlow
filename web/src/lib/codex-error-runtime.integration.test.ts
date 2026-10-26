@@ -12,7 +12,8 @@ import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-tur
 import type { TerminalProgramStatus } from "./terminal-program-status";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
-import { shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
+import { isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
+import { oscBufferDefaults, trimOscBuffer } from "./oscNotificationBuffer";
 
 const ERROR = "unexpected status 502 Bad Gateway: upstream unavailable";
 const FINAL_SCREEN = `› continue\n■ ${ERROR}\n\n› Ask Codex to do anything`;
@@ -32,6 +33,8 @@ const RUNTIME_NAMES = new Set([
   "sendCodexAutoContinue", "sendCodexManualContinue", "scheduleCodexAutoContinue",
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
   "resolveExternalTabId", "handleExternalAgentCompletion",
+  "handleAgentAttention",
+  "processPtyNotificationChunk",
   "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer",
 ]);
 
@@ -293,6 +296,7 @@ describe("Claude 完成与 goal 续跑实际调用链", () => {
 
 /** 为真实应用闭包提供终端、通知、设置及 React 状态边界。 */
 function createRuntime(providerId = "codex") {
+  let foreground = false;
   let screen = FINAL_SCREEN;
   let programStatus: TerminalProgramStatus | null = null;
   let pendingOutput = false;
@@ -333,6 +337,10 @@ function createRuntime(providerId = "codex") {
     },
   };
   const bindings = {
+    isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, trimOscBuffer,
+    OSC_NOTIFICATION_PREFIX: oscBufferDefaults.prefix, OSC_TERMINATOR_BEL: "\u0007", OSC_TERMINATOR_ST: "\u001b\\",
+    MAX_OSC_BUFFER_LENGTH: oscBufferDefaults.maxLength, OSC_BUFFER_SOFT_LIMIT: oscBufferDefaults.maxLength * 0.75,
+    OSC_TAIL_WINDOW: oscBufferDefaults.tailWindow, ptyNotificationBuffersRef: { current: {} }, armPendingOscCompletion: vi.fn(),
     ...classifier, ...replay, ...settings, ...completion, isCodexHistoryBrowsingScreen, resolveAgentCompletionTab, inspectClaudeTurnState, inspectClaudeProgramStatus,
     claudeTurnProbeByTabRef: claudeProbes, claudeCompletionCandidateByTabRef: claudeCandidates,
     claudeFreshOutputByTabRef: claudeFreshOutput,
@@ -340,7 +348,7 @@ function createRuntime(providerId = "codex") {
     codexErrorScanByTabRef: scans, codexHandledErrorKeysByPtyRef: handled,
     codexErrorHandlingPrefsRef: prefs, agentTurnTimerByTabRef: timers,
     agentTurnHistoryByTabRef: histories, codexTurnCompletionProbeByTabRef: probes,
-    completionSnapshotRef: snapshots, hasWorkingAgentTimer: true,
+    completionSnapshotRef: snapshots, attentionSnapshotRef: { current: {} }, hasWorkingAgentTimer: true,
     tabsByProjectRef: tabs, agentSessionIdByTabRef: sessions,
     projectsRef: { current: [
       { id: "project", winPath: "", wslPath: "/workspace/work" },
@@ -364,7 +372,7 @@ function createRuntime(providerId = "codex") {
     resolveAgentTurnElapsedMs: () => 1000, formatElapsedClock: () => "1s",
     setAgentTurnTimerByTab: vi.fn(), setAgentTurnHistoryByTab: vi.fn(),
     notifyLog: vi.fn(), prefetchHistoryForTabSilently: vi.fn(), scheduleHistoryBindingRetry: vi.fn(),
-    clearPendingForTab: vi.fn(), isAppForeground: () => false, autoClearActiveTabIfForeground: vi.fn(),
+    clearPendingForTab: vi.fn(), isAppForeground: () => foreground, autoClearActiveTabIfForeground: vi.fn(),
     applyPending: vi.fn(), showCompletionNotification: notify, t: (key: string) => key,
     tm: {
       readTerminalProgramStatus: () => programStatus,
@@ -379,6 +387,7 @@ function createRuntime(providerId = "codex") {
   return {
     runtime, timers, histories, scans, handled, prefs, notify, send, probes, snapshots, chime, autoCommit, tabs, sessions, bindSession,
     claudeProbes, claudeCandidates, claudeFreshOutput,
+    setForeground: (value: boolean) => { foreground = value; },
     setScreen: (value: string) => { screen = value; },
     setProgramStatus: (state: TerminalProgramStatus["state"], message = "") => {
       programStatus = { state, app: "claude-code", id: "", message, receivedAt: Date.now() };
@@ -391,6 +400,42 @@ function createRuntime(providerId = "codex") {
 describe("Codex 报错处理实际调用链", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each(["codex", "claude", "gemini", "grok"])("%s 等待回答通知保持任务运行，重复事件不重复提示", (providerId) => {
+    const ctx = createRuntime(providerId);
+    const event = { providerId, tabId: "tab", notificationKind: "attention", preview: "请选择环境", timestamp: new Date().toISOString() };
+    ctx.runtime.handleExternalAgentCompletion(event);
+    ctx.runtime.handleExternalAgentCompletion(event);
+    expect(ctx.notify).toHaveBeenCalledTimes(1);
+    expect(ctx.notify).toHaveBeenCalledWith("tab", "请选择环境", true);
+    expect(ctx.chime).toHaveBeenCalledTimes(1);
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.snapshots.current).toEqual({});
+  });
+
+  it.each(["Plan mode prompt: 请选择环境", "Question: 请选择环境", "Approval requested: run test"])("Codex 原生分片通知进入等待输入通道：%s", (message) => {
+    const ctx = createRuntime();
+    ctx.runtime.processPtyNotificationChunk("pty", "\u001b]");
+    ctx.runtime.processPtyNotificationChunk("pty", `9;${message}`);
+    expect(ctx.notify).not.toHaveBeenCalled();
+    ctx.runtime.processPtyNotificationChunk("pty", "\u001b\\");
+    expect(ctx.notify).toHaveBeenCalledWith("tab", message, true);
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+  });
+
+  it("前台当前会话不打扰，切到后台后的新问题仍能提醒", () => {
+    const ctx = createRuntime("claude");
+    ctx.setForeground(true);
+    ctx.runtime.handleAgentAttention("tab", "请选择环境");
+    expect(ctx.notify).not.toHaveBeenCalled();
+    expect(ctx.chime).not.toHaveBeenCalled();
+    ctx.setForeground(false);
+    ctx.runtime.handleAgentAttention("tab", "请选择版本");
+    expect(ctx.notify).toHaveBeenCalledWith("tab", "请选择版本", true);
+  });
 
   it("发送长日志后，完成轮询、终端回显和旧错误过滤仍能闭环", async () => {
     const ctx = createRuntime();

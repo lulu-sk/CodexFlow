@@ -2,6 +2,7 @@ import { describe, it, expect, vi } from "vitest";
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
+import fs from "node:fs";
 import { execGitAsync } from "./exec";
 
 let userDataDir = "";
@@ -60,6 +61,40 @@ async function setupRepoFixtureAsync(prefix: string): Promise<{ sandbox: string;
 }
 
 describe("worktree 基分支落点解析", () => {
+  it("创建记录损坏时在执行 Git 创建前停止，保留已有文件", async () => {
+    const { sandbox, repo } = await setupRepoFixtureAsync("codexflow-wt-corrupt-meta-");
+    const fp = path.join(userDataDir, "worktree-meta.json");
+    try {
+      await fsp.writeFile(fp, "{broken", "utf8");
+      const result = await createWorktreesAsync({ repoDir: repo, baseBranch: "main", instances: [{ providerId: "codex", count: 1 }], copyRules: false });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("创建记录读取失败");
+      expect(await fsp.readFile(fp, "utf8")).toBe("{broken");
+      expect((await git(repo, ["worktree", "list", "--porcelain"])).match(/^worktree /gm)).toHaveLength(1);
+    } finally {
+      await fsp.rm(sandbox, { recursive: true, force: true });
+    }
+  }, { timeout: 120_000 });
+
+  it("创建后保存失败时保留旧记录，并返回已创建目录和明确警告", async () => {
+    const { sandbox, repo } = await setupRepoFixtureAsync("codexflow-wt-meta-write-");
+    const fp = path.join(userDataDir, "worktree-meta.json");
+    try {
+      setWorktreeMeta(repo, { repoMainPath: repo, baseBranch: "main", wtBranch: "main", createdAt: 1 });
+      const original = await fsp.readFile(fp, "utf8");
+      vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("rename failed"); });
+      const result = await createWorktreesAsync({ repoDir: repo, baseBranch: "main", instances: [{ providerId: "codex", count: 1 }], copyRules: false });
+      expect(result.ok).toBe(true);
+      expect(result.items).toHaveLength(1);
+      expect(result.items![0].warnings?.join("\n")).toContain("创建记录保存失败");
+      expect((await fsp.stat(result.items![0].worktreePath)).isDirectory()).toBe(true);
+      expect(await fsp.readFile(fp, "utf8")).toBe(original);
+    } finally {
+      vi.restoreAllMocks();
+      await fsp.rm(sandbox, { recursive: true, force: true });
+    }
+  }, { timeout: 120_000 });
+
   it(
     "create：当基分支由子 worktree 持有时，应写入该基 worktree 作为默认操作落点",
     async () => {

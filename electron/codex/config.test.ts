@@ -334,6 +334,8 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain("[[hooks.Stop]]");
       expect(body).toContain("[[hooks.SubagentStop]]");
+      expect(body).toContain('notifications = ["agent-turn-complete", "approval-requested", "plan-mode-prompt", "async-question"]');
+      expect(body).toContain('notification_method = "osc9"');
       expect(body).toContain("codexflow_lifecycle_notify.cjs");
       expect(body).toContain("[hooks.state.");
       expect(body).toContain("trusted_hash = \"sha256:");
@@ -541,7 +543,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain("[tui]");
       expect(body).toContain('notification_method = "osc9"');
-      expect(body).toContain('notifications = ["agent-turn-complete"]');
+      expect(body).toContain('notifications = ["agent-turn-complete", "approval-requested", "plan-mode-prompt", "async-question"]');
       expectRootNotifyCommand(body);
       expectNotifyScriptFileName(body);
       const script = readCodexNotifyScript(home);
@@ -567,7 +569,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).not.toContain("[tui]");
       expect(body).toContain('tui.notification_method = "osc9"');
-      expect(body).toContain('tui.notifications = ["foo", "agent-turn-complete"]');
+      expect(body).toContain('tui.notifications = ["foo", "agent-turn-complete", "approval-requested", "plan-mode-prompt", "async-question"]');
       expect((body.match(/tui\.notifications\s*=/g) || []).length).toBe(1);
       expect((body.match(/tui\.notification_method\s*=/g) || []).length).toBe(1);
     } finally {
@@ -615,7 +617,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain("[tui]");
       expect(body).toContain('notification_method = "osc9"');
-      expect(body).toContain('notifications = ["y", "x", "agent-turn-complete"]');
+      expect(body).toContain('notifications = ["y", "x", "agent-turn-complete", "approval-requested", "plan-mode-prompt", "async-question"]');
       expect(body).not.toContain("tui.notifications");
       expect(body).not.toContain("tui.notification_method");
       expect((body.match(/\bnotifications\s*=/g) || []).length).toBe(1);

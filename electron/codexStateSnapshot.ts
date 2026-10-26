@@ -9,6 +9,7 @@ import { dirKeyFromCwd } from "./agentSessions/shared/path";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
 import { extractCodexSessionRelationship } from "./codexSessionRelations";
 import type { HistorySummary } from "./history";
+import { resolveCodexHistoryFileSync, readCodexHistoryPrefix } from "./codexHistoryStorage";
 
 export type CodexStateSnapshotEntry = {
   summary: HistorySummary;
@@ -53,10 +54,10 @@ function resolveRootFilePath(filePath: string, root: string, physicalRoot: strin
 }
 
 /** 在后台进程只读查询官方摘要，并用真实文件头核对身份、项目和父子关系。 */
-export function readCodexStateSnapshot(
+export async function readCodexStateSnapshot(
   roots: readonly string[],
   Database = require("better-sqlite3") as new (filePath: string, options: object) => StateDb,
-): CodexStateSnapshotEntry[] {
+): Promise<CodexStateSnapshotEntry[]> {
   const result: CodexStateSnapshotEntry[] = [];
   const seen = new Set<string>();
   for (const root of roots) {
@@ -83,11 +84,14 @@ export function readCodexStateSnapshot(
             const rawFilePath = String(row.rollout_path || "");
             const normalizedFilePath = process.platform === "win32" ? normalizeWinPath(rawFilePath) : rawFilePath;
             if (!normalizedFilePath || isNetworkPath(normalizedFilePath)) continue;
-            const filePath = resolveRootFilePath(normalizedFilePath, root, physicalRoot);
+            const physicalFilePath = resolveCodexHistoryFileSync(normalizedFilePath).filePath;
+            const filePath = resolveRootFilePath(physicalFilePath, root, physicalRoot);
             if (!filePath || seen.has(filePath)) continue;
             const stat = fs.statSync(filePath);
             if (!stat.isFile() || !stat.size) continue;
-            const header = readSessionHeader(filePath);
+            const header = filePath.toLowerCase().endsWith(".zst")
+              ? JSON.parse(await readCodexHistoryPrefix(filePath, 256 * 1024, true))
+              : readSessionHeader(filePath);
             const modern = header?.type === "session_meta";
             const meta = modern ? header.payload : header;
             if (String(meta?.id || "") !== String(row.id || "")) continue;

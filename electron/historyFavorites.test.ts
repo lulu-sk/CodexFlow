@@ -63,9 +63,9 @@ describe("electron/historyFavorites", () => {
     expect(String(remove.mock.calls[0][0])).toContain("history.favorites.json.tmp-");
   });
 
-  it("损坏的收藏文件报错且禁止覆盖原数据", async () => {
+  it.each(["{invalid json", '{"version":2,"items":[]}', '{"version":1,"items":{}}'])("损坏或未知版本的收藏文件禁止覆盖原数据：%s", async (raw) => {
     vi.resetModules();
-    vi.spyOn(fs, "readFileSync").mockReturnValue("{invalid json");
+    vi.spyOn(fs, "readFileSync").mockReturnValue(raw);
     const write = vi.spyOn(fs, "writeFileSync").mockReturnValue(undefined);
     const store = await import("./historyFavorites");
     expect(() => store.setHistoryFavorite({ filePath: "/sessions/a.jsonl" }, true)).toThrow();

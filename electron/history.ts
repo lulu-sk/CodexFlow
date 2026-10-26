@@ -16,10 +16,11 @@ import { extractTaggedPrefix } from './agentSessions/shared/taggedPrefix';
 import { createHistoryImageContent, extractImagePathCandidatesFromText } from './agentSessions/shared/historyImage';
 import { deriveGeminiProjectHashCandidatesFromPath, extractGeminiProjectHashFromPath } from './agentSessions/gemini/parser';
 import { filterCodexHistoryPreviewText } from './agentSessions/shared/preview';
-import { pathMatchesDirKeyScope, tidyPathCandidate } from "./agentSessions/shared/path";
+import { normalizeDirKeyScopeValue, pathMatchesDirKeyScope, tidyPathCandidate } from "./agentSessions/shared/path";
 import { extractCodexSessionRelationship, type CodexSessionRelationship } from "./codexSessionRelations";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
-import { readBufferHistoryLines } from "./historyLineReader";
+import { isCodexHistoryFile, openCodexFileStream, openCodexHistorySource, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { readBufferHistoryLines, type HistoryLineLocation } from "./historyLineReader";
 
 /**
  * History 读取模块: 支持逐行解析 JSONL, list/read 接口
@@ -107,10 +108,7 @@ function toWslLikePathKey(input?: string): string {
       }
     }
 
-    let out = s.replace(/\\/g, "/");
-    out = out.replace(/\/+/g, "/");
-    out = out.replace(/\/+$/, "");
-    return out.toLowerCase();
+    return normalizeDirKeyScopeValue(s);
   } catch {
     return String(input || "").trim().toLowerCase();
   }
@@ -130,7 +128,7 @@ function canonicalizeHistoryPathForMatch(input?: string): string {
         return x.toLowerCase();
       }
     }
-    if (/^[a-zA-Z]:(?:\\|$)/.test(s)) {
+    if (/^[a-zA-Z]:(?:[\\/]|$)/.test(s)) {
       const x = toWslLikePathKey(s);
       if (x) return x;
     }
@@ -159,22 +157,12 @@ function shrinkSummaryCache(cache: Map<string, unknown>, limit = SUMMARY_CACHE_M
   } catch {}
 }
 
-async function readPrefixChunk(fp: string, maxBytes = SUMMARY_PREFIX_BYTES): Promise<string> {
-  return await new Promise((resolve) => {
-    try {
-      const rs = fs.createReadStream(fp, { encoding: 'utf8', start: 0, end: Math.max(0, maxBytes - 1) });
-      let buf = '';
-      rs.on('data', (c) => {
-        buf += c;
-        if (buf.length >= maxBytes) {
-          try { rs.close(); } catch {}
-          resolve(buf.slice(0, maxBytes));
-        }
-      });
-      rs.on('end', () => resolve(buf.slice(0, maxBytes)));
-      rs.on('error', () => resolve(''));
-    } catch { resolve(''); }
-  });
+/** 读取解压后的有限前缀，摘要缓存只保存实际可见文本。 */
+async function readPrefixChunk(fp: string, maxBytes = SUMMARY_PREFIX_BYTES): Promise<{ text: string; dependency: CodexHistoryDependency }> {
+  const source = await openCodexHistorySource(fp);
+  try {
+    return { text: (await source.prefix(maxBytes)).toString("utf8").replace(/^\uFEFF/, ""), dependency: source.dependency };
+  } finally { await source.close(); }
 }
 
 /**
@@ -302,7 +290,7 @@ function defaultHistoryRoot(): string {
 
 function titleFromFilename(filePath: string): string {
   try {
-    const base = path.basename(filePath).replace(/\.jsonl$/i, '');
+    const base = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, '');
     // 文件名示例：
     //  - rollout-2025-08-27T10-51-11-<uuid>.jsonl （旧格式）
     //  - rollout-2025-09-12T01-47-57-68647426-<uuid>.jsonl （新格式，秒后多一段随机数/序列）
@@ -497,10 +485,11 @@ function decodeJsonStringFragment(value: string): string {
  * 中文说明：在有限字节范围内流式查找 Codex 线程名，避免解析包含大图片的整行 JSON。
  */
 async function scanThreadNameFromFile(filePath: string, maxBytes = SUMMARY_THREAD_NAME_SCAN_BYTES): Promise<string> {
+  const input = await openCodexFileStream(filePath, { end: maxBytes, text: true });
   return await new Promise<string>((resolve) => {
     try {
       const marker = '"thread_name_updated"';
-      const rs = fs.createReadStream(filePath, { encoding: 'utf8', start: 0, end: Math.max(0, maxBytes - 1), highWaterMark: 64 * 1024 });
+      const rs = input;
       let carry = '';
       let eventBuffer = '';
       let markerSeen = false;
@@ -508,7 +497,7 @@ async function scanThreadNameFromFile(filePath: string, maxBytes = SUMMARY_THREA
       const finish = (value: string): void => {
         if (done) return;
         done = true;
-        try { rs.close(); } catch {}
+        rs.destroy();
         resolve(normalizeHistoryPreviewText(value));
       };
       const tryExtract = (): void => {
@@ -567,7 +556,7 @@ function deriveHistorySummaryText(
   if (title && !looksNumericOnly(title)) return { title, preview };
   // Fallback: directory or filename
   try {
-    const base = path.basename(filePath).replace(/\.jsonl$/i, '') || fallbackId;
+    const base = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, '') || fallbackId;
     return { title: `Session ${base}` };
   } catch {
     return { title: `Session ${fallbackId}` };
@@ -602,7 +591,7 @@ function deriveTitle(parsed: any, prefix: string, filePath: string, fallbackId: 
 // No timestamp parsing here; UI shows raw timestamp string, and ordering uses file mtime.
 
 // ---- Persistent cache for history list results (fast-path when roots unchanged) ----
-type RootSig = { root: string; latestDir?: string; latestFile?: string; mtimeMs?: number; size?: number };
+type RootSig = { root: string; latestDir?: string; latestFile?: string; mtimeMs?: number; size?: number; inventory?: string };
 type HistoryListCacheEntry = {
   key: string; // rootsKey || needlesKey
   roots: string[];
@@ -613,7 +602,7 @@ type HistoryListCacheEntry = {
 };
 
 // 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
-const PARSER_VERSION = 'v21';
+const PARSER_VERSION = 'v23';
 const CACHE_SCHEMA_VERSION = '2';
 
 /**
@@ -795,43 +784,36 @@ export function purgeHistoryCacheIfOutdated(): void {
   }
 }
 
+/** 汇总目录中的格式清单，旧日期文件发生压缩或恢复时也会使列表缓存失效。 */
 async function computeRootSig(root: string): Promise<RootSig> {
   const sig: RootSig = { root };
-  try {
-    const years = await fsp.readdir(root, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
-    if (years.length === 0) return sig;
-    const ySorted = years.slice().sort((a, b) => Number(b) - Number(a));
-    for (const y of ySorted) {
-      const ydir = path.join(root, y);
-      const months = await fsp.readdir(ydir, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
-      if (months.length === 0) continue;
-      const mSorted = months.slice().sort((a, b) => Number(b) - Number(a));
-      for (const m of mSorted) {
-        const mdir = path.join(ydir, m);
-        const days = await fsp.readdir(mdir, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
-        if (days.length === 0) continue;
-        const dSorted = days.slice().sort((a, b) => Number(b) - Number(a));
-        for (const d of dSorted) {
-          const ddir = path.join(mdir, d);
-          const files = await fsp.readdir(ddir).then((fsx) => fsx.filter((f) => f.endsWith('.jsonl'))).catch(() => [] as string[]);
-          if (files.length === 0) continue;
-          // choose file with max mtime
-          let best: { fp: string; mtimeMs: number; size: number } | null = null;
-          for (const f of files) {
-            const fp = path.join(ddir, f);
-            try {
-              const st = await fsp.stat(fp);
-              if (!best || st.mtimeMs > best.mtimeMs) best = { fp, mtimeMs: st.mtimeMs, size: st.size };
-            } catch {}
-          }
-          if (best) {
-            sig.latestDir = ddir; sig.latestFile = best.fp; sig.mtimeMs = best.mtimeMs; sig.size = best.size;
-            return sig;
+  const inventory = crypto.createHash('sha256');
+  const pending = [{ directory: root, depth: 0 }];
+  while (pending.length) {
+    const current = pending.pop()!;
+    const directoryStat = await fsp.stat(current.directory).catch(() => null);
+    inventory.update(`${current.directory}|${directoryStat?.mtimeMs}|${directoryStat?.ctimeMs}`);
+    const entries = await fsp.readdir(current.directory, { withFileTypes: true }).catch(() => []);
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+    for (const entry of entries) {
+      const fp = path.join(current.directory, entry.name);
+      if (entry.isDirectory() && current.depth < 3 && /^\d+$/.test(entry.name)) {
+        pending.push({ directory: fp, depth: current.depth + 1 });
+      } else if (entry.isFile() && isCodexHistoryFile(entry.name)) {
+        inventory.update(fp);
+        // 日期目录按逆序遍历；只检查最新非空日期的文件签名，旧目录只比较格式清单。
+        if (!sig.latestDir || sig.latestDir === current.directory) {
+          const st = await fsp.stat(fp).catch(() => null);
+          if (!st) continue;
+          inventory.update(`${st.size}|${st.mtimeMs}|${st.ctimeMs}`);
+          if (!sig.latestFile || st.mtimeMs > (sig.mtimeMs || 0)) {
+            sig.latestDir = current.directory; sig.latestFile = fp; sig.mtimeMs = st.mtimeMs; sig.size = st.size;
           }
         }
       }
     }
-  } catch {}
+  }
+  sig.inventory = inventory.digest('hex');
   return sig;
 }
 
@@ -842,6 +824,7 @@ function sigsEqual(a: RootSig[], b: RootSig[]): boolean {
   for (let i = 0; i < aa.length; i++) {
     const x = aa[i], y = bb[i];
     if (x.root !== y.root) return false;
+    if (x.inventory !== y.inventory) return false;
     if (String(x.latestFile || '') !== String(y.latestFile || '')) return false;
     if (Number(x.mtimeMs || 0) !== Number(y.mtimeMs || 0)) return false;
   }
@@ -872,6 +855,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
   type SumCache = {
     mtimeMs: number;
     size: number;
+    dependency?: CodexHistoryDependency;
     providerId: ProviderId;
     id: string;
     title: string;
@@ -1008,11 +992,12 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
       return false;
     }
     try {
+      const input = await openCodexFileStream(fp, { end: maxBytes, text: true });
       const found = await new Promise<boolean>((resolve) => {
-        const rs = fs.createReadStream(fp, { encoding: 'utf8', start: 0, end: Math.max(0, maxBytes - 1), highWaterMark: 32 * 1024 });
+        const rs = input;
         let acc = '';
         let done = false;
-        const finish = (v: boolean) => { if (!done) { done = true; try { rs.close(); } catch {} resolve(v); } };
+        const finish = (v: boolean) => { if (!done) { done = true; rs.destroy(); resolve(v); } };
         rs.on('data', (chunk) => {
           if (done) return;
           acc += chunk;
@@ -1035,7 +1020,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
   async function extractCwdFromFile(fp: string, opts?: { maxScanBytes?: number }): Promise<string> {
     const maxScan = Math.max(64 * 1024, Math.min(16 * 1024 * 1024, opts?.maxScanBytes ?? 2 * 1024 * 1024));
     try {
-      const rs = fs.createReadStream(fp, { encoding: 'utf8', highWaterMark: 64 * 1024 });
+      const rs = await openCodexFileStream(fp, { end: maxScan, text: true });
       let acc = '';
       let scanned = 0;
       const reCwdTag = /<cwd>\s*([^<]+?)\s*<\/cwd>/i;
@@ -1047,7 +1032,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
         } catch { return String(v || '').trim(); }
       };
       return await new Promise<string>((resolve) => {
-        const finish = (val: string) => { try { rs.close(); } catch {} resolve(val); };
+        const finish = (val: string) => { rs.destroy(); resolve(val); };
         rs.on('data', (chunk) => {
           scanned += chunk.length;
           acc += chunk;
@@ -1092,20 +1077,22 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
       const days = await fsp.readdir(mdir, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
       for (const d of days) {
         const ddir = path.join(mdir, d);
-        const files = await fsp.readdir(ddir).then((fs) => fs.filter((f) => f.endsWith('.jsonl'))).catch(() => [] as string[]);
+        const files = await fsp.readdir(ddir).then((fs) => fs.filter(isCodexHistoryFile)).catch(() => [] as string[]);
         for (const f of files) {
           const fp = path.join(ddir, f);
           const key = canonicalKey(fp).toLowerCase();
           try {
             // 读取 stat 与缓存摘要
             const stat = await fsp.stat(fp).catch(() => null as any);
-            let cached = (stat && summaryCache.get(fp) && summaryCache.get(fp)!.mtimeMs === stat.mtimeMs && summaryCache.get(fp)!.size === stat.size)
+            let cached = (stat && summaryCache.get(fp) && summaryCache.get(fp)!.mtimeMs === stat.mtimeMs && summaryCache.get(fp)!.size === stat.size
+              && summaryCache.get(fp)!.dependency
+              && areCodexHistoryDependenciesCurrent([summaryCache.get(fp)!.dependency!]))
               ? summaryCache.get(fp)!
               : undefined;
             let prefix: string = '';
             let firstLine = '';
             let parsed: any = null;
-            let id = f.replace(/\.jsonl$/, '');
+            let id = f.replace(/\.jsonl(?:\.zst)?$/i, '');
             let timestamp = 0;
             let rawDate: string | undefined = undefined;
             let title = titleFromFilename(fp);
@@ -1213,7 +1200,8 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
               }
             } else {
               // 读取文件前缀，尽量只解析首段，减少 IO
-              prefix = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
+              const snapshot = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
+              prefix = snapshot.text;
               prefix = trimPrefixForCache(prefix);
               firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
               try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
@@ -1250,6 +1238,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
                 const entry: SumCache = {
                   mtimeMs: stat.mtimeMs,
                   size: stat.size,
+                  dependency: snapshot.dependency,
                   providerId,
                   id,
                   title,
@@ -1368,6 +1357,7 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
   type SumCache = {
     mtimeMs: number;
     size: number;
+    dependency?: CodexHistoryDependency;
     providerId: ProviderId;
     id: string;
     title: string;
@@ -1395,18 +1385,20 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
         const days = await fsp.readdir(mdir, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
         for (const d of days) {
           const ddir = path.join(mdir, d);
-          const files = await fsp.readdir(ddir).then((fsx) => fsx.filter((f) => f.endsWith('.jsonl'))).catch(() => [] as string[]);
+          const files = await fsp.readdir(ddir).then((fsx) => fsx.filter(isCodexHistoryFile)).catch(() => [] as string[]);
           for (const f of files) {
             const fp = path.join(ddir, f);
             try {
               const stat = await fsp.stat(fp).catch(() => null as any);
-              let cached = (stat && summaryCache.get(fp) && summaryCache.get(fp)!.mtimeMs === stat.mtimeMs && summaryCache.get(fp)!.size === stat.size)
+              let cached = (stat && summaryCache.get(fp) && summaryCache.get(fp)!.mtimeMs === stat.mtimeMs && summaryCache.get(fp)!.size === stat.size
+                && summaryCache.get(fp)!.dependency
+                && areCodexHistoryDependenciesCurrent([summaryCache.get(fp)!.dependency!]))
                 ? summaryCache.get(fp)!
                 : undefined;
               let prefix: string = '';
               let firstLine = '';
               let parsed: any = null;
-              let id = f.replace(/\.jsonl$/, '');
+              let id = f.replace(/\.jsonl(?:\.zst)?$/i, '');
               let timestamp = 0;
               let rawDate: string | undefined = undefined;
               let title = titleFromFilename(fp);
@@ -1515,7 +1507,8 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
                   summaryCache.set(fp, entry);
                 }
               } else {
-                prefix = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
+                const snapshot = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
+                prefix = snapshot.text;
                 prefix = trimPrefixForCache(prefix);
                 firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
                 try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
@@ -1545,6 +1538,7 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
                   const entry: SumCache = {
                     mtimeMs: stat.mtimeMs,
                     size: stat.size,
+                    dependency: snapshot.dependency,
                     providerId,
                     id,
                     title,
@@ -1881,7 +1875,21 @@ function resolveCodexTurnId(record: any, source: any, activeTurnId = ''): string
   return '';
 }
 
-export async function readHistoryFile(filePath: string, opts?: { chunkSize?: number; maxLines?: number }): Promise<{ id: string; title: string; date: number; messages: Message[]; skippedLines: number }> {
+export type HistoryDetailReadOptions = {
+  chunkSize?: number; maxLines?: number; maxBytes?: number; signal?: AbortSignal;
+  /** 索引服务逐条替换大资源，普通读取不改变原解析语义。 */
+  mapRecord?: (record: any, location: HistoryLineLocation) => any;
+  /** 在消息进入轮次状态前将正文交由有界存储持有。 */
+  retainMessage?: (message: Message) => void;
+  /** 索引服务使用独立版本缓存，禁止污染旧详情缓存。 */
+  cache?: boolean;
+  maxLineBytes?: number;
+  /** 由索引服务重放已提交的轻量记录，仍使用同一完整协议解析器。 */
+  readLines?: (stream: import("./codexRollout").CodexHistoryStream, onLine: (line: string, location: HistoryLineLocation) => boolean) => Promise<void>;
+};
+
+/** 复用完整协议规则读取历史，索引服务可逐条外置资源和正文。 */
+export async function readHistoryFile(filePath: string, opts?: HistoryDetailReadOptions): Promise<{ id: string; title: string; date: number; messages: Message[]; skippedLines: number; complete?: boolean; codexHistoryDependencies?: CodexHistoryDependency[] }> {
   // 简单缓存：基于文件 mtimeMs + size，避免重复解析未变更文件。
   // 关键点：缓存需要感知“是否完整解析”，避免较小 maxLines 的截断结果污染后续完整详情读取。
   type CacheVal = {
@@ -1890,7 +1898,7 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
     size: number;
     complete: boolean;
     maxLines: number;
-    result: { id: string; title: string; date: number; messages: Message[]; skippedLines: number };
+    result: { id: string; title: string; date: number; messages: Message[]; skippedLines: number; complete?: boolean; codexHistoryDependencies?: CodexHistoryDependency[] };
   };
   const g: any = global as any;
   if (!g.__historyCache) g.__historyCache = new Map<string, CacheVal>();
@@ -1909,8 +1917,17 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
     return Math.max(1, Math.min(100000, Math.floor(opts.maxLines)));
   })();
   const messages: Message[] = [];
+  let retentionError: unknown;
+  if (opts?.retainMessage) Object.defineProperty(messages, 'push', {
+    /** 只改变内容的存储方式，保留原消息对象供轮次更新和排序使用。 */
+    value: (...items: Message[]) => {
+      try { for (const message of items) opts.retainMessage!(message); }
+      catch (error) { retentionError = error; throw error; }
+      return Array.prototype.push.apply(messages, items);
+    },
+  });
   let skipped = 0;
-  let id = path.basename(filePath).replace(/\.jsonl$/, '');
+  let id = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, '');
   let title = id;
   let date = 0;
   // 说明类去重：会话头 instructions 与用户 <user_instructions> 可能内容相同
@@ -2103,12 +2120,15 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
   }
 
   // 读取 stat 并检查缓存
-  let stat: fs.Stats | null = null;
-  try { stat = fs.statSync(filePath); } catch { stat = null; }
+  const historyStream = await openCodexHistoryStream(filePath, chunk, { rawBytes: true, signal: opts?.signal, maxBytes: opts?.maxBytes });
+  const stat = historyStream.codexHistoryStat;
+  filePath = historyStream.codexHistoryFilePath;
   if (stat) {
     const key = filePath;
     const prev = cache.get(key);
-    if (prev && prev.parserVersion === PARSER_VERSION && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size && (prev.complete || prev.maxLines >= maxLines)) {
+    if (opts?.cache !== false && !opts?.mapRecord && prev && prev.parserVersion === PARSER_VERSION && prev.mtimeMs === stat.mtimeMs && prev.size === stat.size && (prev.complete || prev.maxLines >= maxLines)
+      && areCodexHistoryDependenciesCurrent(prev.result.codexHistoryDependencies) && opts?.maxBytes === undefined) {
+      historyStream.destroy();
       return prev.result;
     }
   }
@@ -2459,10 +2479,11 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
     }
   }
 
-  function parseLine(line: string, lineIndex: number) {
+  function parseLine(line: string, lineIndex: number, location?: HistoryLineLocation) {
     if (!line.trim()) return lineIndex;
     try {
-      const obj = JSON.parse(line);
+      const decoded = JSON.parse(line.replace(/^\uFEFF/, ''));
+      const obj = opts?.mapRecord && location ? opts.mapRecord(decoded, location) : decoded;
       const source = obj.type === 'response_item' && obj.payload ? obj.payload : obj;
       currentMessageMetadata = {
         ...(typeof source.phase === 'string' ? { phase: source.phase } : {}),
@@ -2844,13 +2865,14 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
         messages.push({ role: String(obj.role || obj.type || 'unknown'), content: [{ type: String(obj.type || 'unknown'), text: pretty(obj) }] });
       }
     } catch (e) {
+      if (opts?.mapRecord && !(e instanceof SyntaxError)) throw e;
       skipped++;
     }
+    if (retentionError) throw retentionError;
     return lineIndex + 1;
   }
 
   // 改为统一使用 UNC/Windows 直读，不再通过 wsl 调用读取
-  const historyStream = stat ? await openCodexHistoryStream(filePath, chunk, { rawBytes: true }) : null;
 
   return new Promise((resolve, reject) => {
     try {
@@ -2865,9 +2887,9 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
         done = true;
         try { rl?.close(); } catch {}
         try { rs.destroy(); } catch {}
-        const result = { id, title, date: (stat?.mtimeMs || Date.now()), messages: finalizeTurnDiffMessageOrder(), skippedLines: skipped };
+        const result = { id, title, date: (stat?.mtimeMs || Date.now()), messages: finalizeTurnDiffMessageOrder(), skippedLines: skipped, complete: !hitLineLimit, codexHistoryDependencies: historyStream.codexHistoryDependencies };
         try {
-          if (stat) {
+          if (stat && opts?.cache !== false && !opts?.mapRecord) {
             const key = filePath;
             // 简单 LRU：超过 200 条时清理前 50 条
             if (cache.size > 200) {
@@ -2894,9 +2916,10 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
         reject(err);
       };
       if (!rs.readableEncoding) {
-        readBufferHistoryLines(rs, (line) => {
+        const readLines = opts?.readLines || ((stream, onLine) => readBufferHistoryLines(stream, onLine, { maxLineBytes: opts?.maxLineBytes }));
+        readLines(rs, (line, location) => {
           if (done) return false;
-          lineIndex = parseLine(line, lineIndex);
+          lineIndex = parseLine(line, lineIndex, location);
           if (Number.isFinite(maxLines) && lineIndex >= maxLines) {
             hitLineLimit = true;
             finish();
@@ -2929,26 +2952,8 @@ export async function readHistoryFile(filePath: string, opts?: { chunkSize?: num
         fail(err);
       });
     } catch (err) {
-      // fs 读取初始化失败，返回空结构
-      const result = { id, title, date: (stat?.mtimeMs || Date.now()), messages: finalizeTurnDiffMessageOrder(), skippedLines: skipped };
-      try {
-        if (stat) {
-          const key = filePath;
-          if (cache.size > 200) {
-            let i = 0;
-            for (const k of cache.keys()) { cache.delete(k); if (++i >= 50) break; }
-          }
-          cache.set(key, {
-            parserVersion: PARSER_VERSION,
-            mtimeMs: stat.mtimeMs,
-            size: stat.size,
-            complete: !Number.isFinite(maxLines),
-            maxLines,
-            result,
-          });
-        }
-      } catch {}
-      resolve(result);
+      historyStream.destroy();
+      reject(err);
     }
   });
 }

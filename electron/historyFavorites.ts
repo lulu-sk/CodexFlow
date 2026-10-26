@@ -33,14 +33,14 @@ function getUserDataDir(): string {
  * 将历史文件路径归一化为大小写与分隔符无关的匹配键。
  */
 export function normalizeHistoryFavoritePathKey(filePath?: string): string {
-  return String(filePath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  return String(filePath || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase().replace(/\.jsonl\.zst$/, ".jsonl");
 }
 
 /**
  * 生成 provider + 会话 ID 的匹配键，用于文件路径变化（如 Codex 新版本 rollout）后仍能识别收藏。
  */
 export function normalizeHistoryFavoriteIdKey(providerId?: string, id?: string): string {
-  const pid = String(providerId || "").trim().toLowerCase();
+  const pid = String(providerId || "").trim().toLowerCase() || "codex";
   const sid = String(id || "").trim().toLowerCase();
   return pid && sid ? `${pid}:${sid}` : "";
 }
@@ -131,7 +131,11 @@ export function listHistoryFavorites(): HistoryFavoriteEntry[] {
   let entries: HistoryFavoriteEntry[];
   try {
     const raw = fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "");
-    entries = normalizeHistoryFavoriteEntries(JSON.parse(raw || "[]"));
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed) && (!parsed || typeof parsed !== "object"
+      || (parsed.version != null && parsed.version !== 1) || !Array.isArray(parsed.items)))
+      throw new Error("历史收藏格式或版本无效");
+    entries = normalizeHistoryFavoriteEntries(parsed);
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") throw error;
     entries = [];

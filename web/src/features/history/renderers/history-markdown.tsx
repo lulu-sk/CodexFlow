@@ -12,6 +12,7 @@ import { Code2, ExternalLink, FileCode2, FileText, Folder } from "lucide-react";
 import type { Data as HastData } from "hast";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { cn } from "@/lib/utils";
+import { HistoryContentLoading } from "../history-content-loading";
 
 declare module "hast" {
   interface Data {
@@ -27,6 +28,10 @@ type HistoryMarkdownProps = {
   className?: string;
   /** 当前历史详情所属项目根目录（Windows 路径）。 */
   projectRootPath?: string;
+  /** 在完整 Markdown 语法树上补充图片等正文内容。 */
+  rehypePlugins?: React.ComponentProps<typeof Markdown>["rehypePlugins"];
+  /** 补充内容对应的渲染组件。 */
+  components?: Components;
 };
 
 type ResolvedHistoryLocalLink = {
@@ -756,7 +761,7 @@ const MARKDOWN_COMPONENTS: Components = {
  * - 默认使用 prose 排版，并通过 data-history-search-scope 标记可搜索内容区域。
  */
 export function HistoryMarkdown(props: HistoryMarkdownProps) {
-  const { text, className, projectRootPath } = props;
+  const { text, className, projectRootPath, rehypePlugins, components } = props;
   const { t } = useTranslation(["history"]);
   const [localPathMenu, setLocalPathMenu] = useState<HistoryMarkdownLocalPathMenuState>({
     open: false,
@@ -774,6 +779,8 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
 
   const processed = useMemo(() => preprocessHistoryMarkdown(text), [text]);
   const hasCodeBlock = useMemo(() => mayContainHistoryMarkdownCodeBlock(processed), [processed]);
+  const markdownComponents = useMemo(() => components ? { ...MARKDOWN_COMPONENTS, ...components } : MARKDOWN_COMPONENTS, [components]);
+  const highlightedPlugins = useMemo(() => [...(rehypePlugins || []), ...HISTORY_REHYPE_PLUGINS], [rehypePlugins]);
   const closeLocalPathMenu = useCallback(() => {
     setLocalPathMenu({ open: false, x: 0, y: 0, link: null });
   }, []);
@@ -988,19 +995,20 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
           className={cn("cf-history-markdown prose prose-sm min-w-0 max-w-none overflow-hidden break-words [overflow-wrap:anywhere] dark:prose-invert", className)}
         >
           {hasCodeBlock ? <MarkdownHooks
+            key={processed}
             remarkPlugins={HISTORY_REMARK_PLUGINS}
-            rehypePlugins={HISTORY_REHYPE_PLUGINS}
-            components={MARKDOWN_COMPONENTS}
+            rehypePlugins={highlightedPlugins}
+            components={markdownComponents}
             urlTransform={transformHistoryMarkdownUrl}
             fallback={
-              // 说明：异步高亮尚未完成时的兜底展示，尽量维持旧版“按换行展示”的直观效果。
-              <div className="min-w-0 whitespace-pre-wrap break-words [overflow-wrap:anywhere] text-[var(--cf-text-primary)]">{text}</div>
+              <HistoryContentLoading label={t("history:detailPageLoading")} />
             }
           >
             {processed}
           </MarkdownHooks> : <Markdown
             remarkPlugins={HISTORY_REMARK_PLUGINS}
-            components={MARKDOWN_COMPONENTS}
+            rehypePlugins={rehypePlugins}
+            components={markdownComponents}
             urlTransform={transformHistoryMarkdownUrl}
           >{processed}</Markdown>}
         </div>

@@ -3,8 +3,10 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { promises as fsp } from "node:fs";
+import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { Compressor } from "zstd-napi";
 
 let userDataDir = "";
 let sessionRoot = "";
@@ -41,15 +43,17 @@ beforeEach(async () => {
 });
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   await fsp.rm(userDataDir, { recursive: true, force: true });
 });
 
-/** 在临时会话目录中写入真实 JSONL 文件，供项目扫描使用。 */
-async function createSession(records: unknown[], withConversation = true): Promise<void> {
+/** 在临时目录写入普通或压缩会话，供真实项目扫描使用。 */
+async function createSession(records: unknown[], withConversation = true, compressed = false): Promise<void> {
   const dir = path.join(sessionRoot, "2026", "04", "29");
   await fsp.mkdir(dir, { recursive: true });
   const conversation = { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "测试请求" }] } };
-  await fsp.writeFile(path.join(dir, "rollout-test.jsonl"), [...records, ...(withConversation ? [conversation] : [])].map((record) => JSON.stringify(record)).join("\n") + "\n", "utf8");
+  const bytes = Buffer.from([...records, ...(withConversation ? [conversation] : [])].map((record) => JSON.stringify(record)).join("\n") + "\n");
+  await fsp.writeFile(path.join(dir, `rollout-test.jsonl${compressed ? ".zst" : ""}`), compressed ? new Compressor().compress(bytes) : bytes);
 }
 
 /** 创建实际存在的目录及缓存条目，模拟旧扫描和用户保留记录。 */
@@ -65,6 +69,82 @@ async function writeStore(projects: Project[]): Promise<void> {
 }
 
 describe("项目扫描与目录保留", () => {
+  it.each([false, true])("旧项目有 worktree 后置设置时，扫描缺项仍保留记录，目录离线=%s", async (offline) => {
+    const project = await createStoredProject("configured", { worktreePostSetup: { items: [], command: "npm ci", applyAfterReset: true } });
+    await writeStore([project]);
+    if (offline) await fsp.rm(project.winPath, { recursive: true });
+    expect(await scanProjectsAsync()).toMatchObject([{ id: project.id, worktreePostSetup: project.worktreePostSetup }]);
+    expect(listProjectsFromStore()[0].id).toBe(project.id);
+  });
+
+  it("主动添加的目录暂时不可访问时不移除项目编号", async () => {
+    const project = await createStoredProject("offline", { explicitlyAdded: true });
+    await writeStore([project]);
+    await fsp.rm(project.winPath, { recursive: true });
+    expect(await scanProjectsAsync()).toMatchObject([{ id: project.id, explicitlyAdded: true }]);
+  });
+
+  it("BOM 旧记录保留编号及 worktree 后置设置", async () => {
+    const project = await createStoredProject("manual", { explicitlyAdded: true, worktreePostSetup: { items: [], command: "npm ci", applyAfterReset: true } });
+    await fsp.writeFile(path.join(userDataDir, "projects.json"), `\uFEFF${JSON.stringify([project])}`, "utf8");
+    expect((await scanProjectsAsync())[0]).toMatchObject({ id: project.id, worktreePostSetup: project.worktreePostSetup });
+  });
+
+  it("损坏与读取失败时阻止扫描及添加覆盖，替换失败保留旧文件", async () => {
+    const fp = path.join(userDataDir, "projects.json");
+    await fsp.writeFile(fp, "{broken", "utf8");
+    await expect(scanProjectsAsync()).rejects.toThrow();
+    expect(addProjectByWinPath(path.join(userDataDir, "new"))).toBeNull();
+    expect(await fsp.readFile(fp, "utf8")).toBe("{broken");
+    await writeStore([]);
+    const read = vi.spyOn(fs, "readFileSync").mockImplementation(() => { throw Object.assign(new Error("denied"), { code: "EACCES" }); });
+    await expect(scanProjectsAsync()).rejects.toThrow("denied");
+    read.mockRestore();
+    vi.spyOn(fs, "renameSync").mockImplementation(() => { throw new Error("rename failed"); });
+    expect(addProjectByWinPath(path.join(userDataDir, "new"))).toBeNull();
+    expect(await fsp.readFile(fp, "utf8")).toBe("[]");
+  });
+  it("重新扫描不依赖历史索引，并按目录保留项目编号与使用时间", async () => {
+    const project = {
+      id: "existing", name: "project", winPath: "C:\\workspace\\project", wslPath: "/mnt/c/workspace/project",
+      hasDotCodex: false, hasBuiltInSessions: true, createdAt: 10, lastOpenedAt: 20,
+    };
+    await writeStore([project]);
+    await createSession([{ type: "session_meta", payload: { id: "session", cwd: "c:/workspace/project" } }]);
+    expect(await scanProjectsAsync()).toMatchObject([{ id: project.id, createdAt: 10, lastOpenedAt: 20 }]);
+    expect(listProjectsFromStore()).toMatchObject([{ id: project.id }]);
+  });
+
+  it.each([false, true])("没有数据库快照时仍能从压缩历史发现项目，WSL 根=%s", async (wslRoot) => {
+    const cwd = "C:\\workspace\\compressed-project";
+    await createSession([{ type: "session_meta", payload: { id: "compressed", cwd } }], true, true);
+    if (wslRoot) vi.mocked(getCodexRootsFastAsync).mockResolvedValueOnce({
+      windowsCodex: userDataDir, windowsSessions: path.join(userDataDir, "missing-sessions"),
+      wsl: [{ distro: "TestDistro", codexUNC: userDataDir, sessionsUNC: sessionRoot }],
+    });
+    expect((await scanProjectsAsync()).map((project) => project.winPath)).toEqual([cwd]);
+  });
+
+  it("普通和压缩表示内容不同时只从优先的普通表示发现项目", async () => {
+    await createSession([{ type: "session_meta", payload: { id: "session", cwd: "C:\\workspace\\compressed-project" } }], true, true);
+    const cwd = "C:\\workspace\\plain-project";
+    await createSession([{ type: "session_meta", payload: { id: "session", cwd } }]);
+    expect((await scanProjectsAsync()).map((project) => project.winPath)).toEqual([cwd]);
+  });
+
+  it("压缩历史的纯图片请求仍保留项目，自动注入上下文不会创建项目", async () => {
+    const cwd = "C:\\workspace\\compressed-image";
+    const header = { type: "session_meta", payload: { id: "image", cwd } };
+    await createSession([header, {
+      type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_image", image_url: "data:image/png;base64,aGVsbG8=" }] },
+    }], false, true);
+    expect((await scanProjectsAsync()).map((project) => project.winPath)).toEqual([cwd]);
+    await createSession([header, {
+      type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "<environment_context>环境信息</environment_context>" }] },
+    }], false, true);
+    expect(await scanProjectsAsync()).toEqual([]);
+  });
+
   it("只有会话头和自动注入上下文的项目不进入列表", async () => {
     const project = await createStoredProject("empty-auto");
     await writeStore([project]);

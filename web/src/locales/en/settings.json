@@ -291,19 +291,19 @@
     }
   },
   "notifications": {
-    "label": "Task completion alerts",
-    "help": "Get notified automatically when an agent finishes its task. Alerts only appear when you switch to another window or tab, so they won't interrupt your current work.",
+    "label": "Task and input alerts",
+    "help": "Get notified when an agent finishes or needs your response or approval. Input alerts appear while you view another window or tab; click to return to the session.",
     "badge": {
       "label": "Taskbar badge",
       "desc": "Show the number of finished tasks on the CodexFlow icon."
     },
     "system": {
       "label": "Desktop notification",
-      "desc": "Send a system notification whenever an agent completes its current task."
+      "desc": "Send a system notification when an agent finishes or needs your response or approval."
     },
     "sound": {
       "label": "Play chime",
-      "desc": "Play a short sound when a task completes."
+      "desc": "Play a short sound when an agent finishes or needs your response or approval."
     },
     "subagent": {
       "label": "Subagent completion alerts",

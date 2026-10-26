@@ -445,6 +445,9 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
   log(`开始创建 worktree\nrepoDir: ${repoDirAbs}\nbaseBranch: ${String(req.baseBranch || "").trim()}\n\n`);
   const preAbort = checkAborted();
   if (preAbort) return preAbort;
+  try { getWorktreeMeta(repoDirAbs); } catch (error) {
+    return { ok: false, error: `工作区创建记录读取失败：${String(error)}` };
+  }
 
   const top = await execGitAsync({ gitPath, argv: ["-C", repoDirAbs, "rev-parse", "--show-toplevel"], timeoutMs });
   if (!top.ok) {
@@ -797,7 +800,11 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
       wtBranch: plan.wtBranch,
       createdAt: Date.now(),
     };
-    setWorktreeMeta(plan.targetDir, meta);
+    try { setWorktreeMeta(plan.targetDir, meta); } catch (error) {
+      const warning = `工作区已创建，但创建记录保存失败：${String(error)}`;
+      warnings.push(warning);
+      log(`${warning}\n`);
+    }
 
     const item: CreatedWorktree = {
       providerId: plan.providerId,

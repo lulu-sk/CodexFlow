@@ -227,6 +227,7 @@ function VirtualizedMeasuredRow({ itemKey, top, onHeightChange, children }: Virt
   return (
     <div
       ref={rowRef}
+      data-history-virtual-key={itemKey}
       style={{
         position: "absolute",
         top,
@@ -257,6 +258,35 @@ function VirtualizedListInner<TItem>({
   const hostRef = useRef<HTMLDivElement | null>(null);
   const heightsRef = useRef<Record<string, number>>({});
   const [layoutVersion, setLayoutVersion] = useState(0);
+  const [retainedKeys, setRetainedKeys] = useState<Set<string>>(() => new Set());
+  useEffect(() => {
+    const host = hostRef.current;
+    if (!host) return;
+    const dialogs = new Map<string, number>();
+    /** 合并选区、焦点和查看器使用中的行，最多额外保留八行。 */
+    const update = () => {
+      const keys = new Set(dialogs.keys());
+      const selection = document.getSelection();
+      for (const node of [document.activeElement, selection?.anchorNode, selection?.focusNode]) {
+        const element = node instanceof Element ? node : node?.parentElement;
+        const row = element?.closest<HTMLElement>("[data-history-virtual-key]");
+        if (row && host.contains(row) && row.dataset.historyVirtualKey) keys.add(row.dataset.historyVirtualKey);
+      }
+      setRetainedKeys((current) => current.size === keys.size && [...keys].every((key) => current.has(key)) ? current : new Set([...keys].slice(0, 8)));
+    };
+    /** 查看器独立报告使用关系，行离屏时继续保留原组件和原图。 */
+    const retain = (event: Event) => {
+      const row = (event.target as Element)?.closest<HTMLElement>("[data-history-virtual-key]");
+      const key = row?.dataset.historyVirtualKey;
+      if (!key) return;
+      const count = (dialogs.get(key) || 0) + ((event as CustomEvent).detail?.retain ? 1 : -1);
+      if (count > 0) dialogs.set(key, count); else dialogs.delete(key);
+      update();
+    };
+    host.addEventListener("codexflow:history-row-retain", retain);
+    document.addEventListener("focusin", update); document.addEventListener("focusout", update); document.addEventListener("selectionchange", update);
+    return () => { host.removeEventListener("codexflow:history-row-retain", retain); document.removeEventListener("focusin", update); document.removeEventListener("focusout", update); document.removeEventListener("selectionchange", update); };
+  }, [viewportKey, items.length === 0]);
 
   useEffect(() => {
     const aliveKeys = new Set<string>();
@@ -296,11 +326,15 @@ function VirtualizedListInner<TItem>({
   const windowEnd = Math.max(0, viewportTopInList + viewport.height + overscanPx);
   const startIndex = items.length > 0 ? findVisibleStartIndex(layout.tops, layout.heights, windowStart) : 0;
   const endIndex = items.length > 0 ? Math.min(items.length - 1, findVisibleEndIndex(layout.tops, windowEnd)) : -1;
+  const indicesByKey = useMemo(() => new Map(items.map((item, index) => [getItemKey(item, index), index])), [items, getItemKey]);
 
   const visibleItems = useMemo(() => {
     if (items.length === 0 || endIndex < startIndex) return [] as Array<{ item: TItem; index: number; key: string; top: number }>;
     const out: Array<{ item: TItem; index: number; key: string; top: number }> = [];
-    for (let index = startIndex; index <= endIndex; index += 1) {
+    const indices = new Set<number>();
+    for (let index = startIndex; index <= endIndex; index++) indices.add(index);
+    for (const key of retainedKeys) { const index = indicesByKey.get(key); if (index !== undefined) indices.add(index); }
+    for (const index of [...indices].sort((a, b) => a - b)) {
       const item = items[index];
       out.push({
         item,
@@ -310,7 +344,7 @@ function VirtualizedListInner<TItem>({
       });
     }
     return out;
-  }, [items, startIndex, endIndex, getItemKey, layout.tops]);
+  }, [items, startIndex, endIndex, getItemKey, layout.tops, retainedKeys, indicesByKey]);
 
   /**
    * 中文说明：滚动到指定索引，优先复用已有滚动容器，避免额外的定位逻辑分叉。

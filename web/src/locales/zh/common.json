@@ -238,6 +238,7 @@
     }
   },
   "notifications": {
+    "inputRequired": "等待你回答或确认",
     "taskCompleted": "{tab} 已完成",
     "taskCompletedWithProject": "{tab} · {project} 已完成",
     "openTabHint": "点击查看对应的终端标签页。",

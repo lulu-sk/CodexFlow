@@ -6,6 +6,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getCodexRootsFastAsync, isUNCPath, uncToWsl, wslToUNC } from "./wsl";
+import { codexHistoryCandidates, plainCodexHistoryPath } from "./codexHistoryStorage";
 
 type SqliteRunResult = { changes: number };
 type SqliteScalarRow = { count: number };
@@ -131,15 +132,6 @@ export const __codexStateCleanupTestHooks = {
   accessPathFromKey,
 };
 
-/** 判断文件是否是可访问的普通文件。 */
-function isExistingFile(filePath: string): boolean {
-  try {
-    return fs.statSync(filePath).isFile();
-  } catch {
-    return false;
-  }
-}
-
 /** 判断路径是否是可访问的目录。 */
 function isExistingDirectory(dirPath: string): boolean {
   try {
@@ -151,7 +143,7 @@ function isExistingDirectory(dirPath: string): boolean {
 
 /** 从 rollout 文件名中提取 Codex thread UUID。 */
 function threadIdFromRolloutFileName(filePath: string): string | null {
-  const base = path.basename(filePath).replace(/\.jsonl$/i, "");
+  const base = path.basename(filePath).replace(/\.jsonl(?:\.zst)?$/i, "");
   const match = base.match(/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i);
   return match ? match[1].toLowerCase() : null;
 }
@@ -269,7 +261,7 @@ function resolveSqliteHomes(codexHome: string, distro?: string): string[] {
 /** 创建用于精确匹配已删除 rollout 的 matcher。 */
 function matcherFromHistoryPath(filePath: string, distro?: string): TargetMatcher {
   const ids = new Set<string>();
-  const pathKeys = equivalentPathKeys(filePath, distro);
+  const pathKeys = equivalentPathKeys(plainCodexHistoryPath(filePath), distro);
   const threadId = threadIdFromRolloutFileName(filePath);
   if (threadId) ids.add(threadId);
   return { ids, pathKeys };
@@ -394,16 +386,20 @@ function isPathUnderCodexSessions(rowPath: string, work: CodexHomeWork): boolean
 function isConfirmedMissingRollout(rowPath: string, work: CodexHomeWork): boolean {
   if (!isExistingDirectory(work.codexHome)) return false;
   if (!isPathUnderCodexSessions(rowPath, work)) return false;
-  const accessCandidates = Array.from(equivalentPathKeys(rowPath, work.distro)).map(accessPathFromKey);
-  return !accessCandidates.some(isExistingFile);
+  const accessCandidates = Array.from(equivalentPathKeys(rowPath, work.distro)).map(accessPathFromKey).flatMap(codexHistoryCandidates);
+  return accessCandidates.every((candidate) => {
+    try { fs.statSync(candidate); return false; }
+    catch (error) { return ["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code)); }
+  });
 }
 
 /** 判断 threads 行是否命中已删除文件或可安全补救的缺失文件。 */
 function shouldDeleteThreadRow(row: ThreadRow, work: CodexHomeWork, repairMissingRollouts: boolean): { delete: boolean; stale: boolean } {
-  const rowPathKeys = equivalentPathKeys(row.rolloutPath, work.distro);
+  const rowPathKeys = equivalentPathKeys(plainCodexHistoryPath(row.rolloutPath), work.distro);
   const targetPathMatched = Array.from(rowPathKeys).some((key) => work.matcher.pathKeys.has(key));
   const targetIdMatched = work.matcher.ids.has(row.id.toLowerCase());
-  if ((targetPathMatched || targetIdMatched) && isPathUnderCodexSessions(row.rolloutPath, work))
+  if ((targetPathMatched || targetIdMatched) && isPathUnderCodexSessions(row.rolloutPath, work)
+    && isConfirmedMissingRollout(row.rolloutPath, work))
     return { delete: true, stale: false };
   if (repairMissingRollouts && isConfirmedMissingRollout(row.rolloutPath, work))
     return { delete: true, stale: true };
@@ -498,7 +494,14 @@ function deleteFromAuxDb(db: SqliteDatabase, ids: string[]): number {
 
 /** 清理一个 sqlite home 下的 Codex state/goals/memories DB。 */
 async function cleanupSqliteHome(Database: SqliteCtor, work: CodexHomeWork, sqliteHome: string, options: Required<CleanupOptions>, result: CodexStateCleanupResult): Promise<void> {
-  const idsForAux = new Set<string>(Array.from(work.matcher.ids));
+  const idsForAux = new Set<string>();
+  const retainedIds = new Set<string>();
+  let stateScanComplete = true;
+  for (const key of work.matcher.pathKeys) {
+    const candidate = accessPathFromKey(key);
+    const id = threadIdFromRolloutFileName(candidate);
+    if (id && isConfirmedMissingRollout(candidate, work)) idsForAux.add(id);
+  }
   const stateDbs = await listRuntimeDbs(sqliteHome, "state");
   for (const dbPath of stateDbs) {
     result.scannedDbPaths.push(dbPath);
@@ -510,6 +513,7 @@ async function cleanupSqliteHome(Database: SqliteCtor, work: CodexHomeWork, sqli
       for (const row of readThreadRows(db)) {
         const decision = shouldDeleteThreadRow(row, work, options.repairMissingRollouts);
         if (!decision.delete) {
+          retainedIds.add(row.id.toLowerCase());
           result.skippedRows++;
           continue;
         }
@@ -524,6 +528,7 @@ async function cleanupSqliteHome(Database: SqliteCtor, work: CodexHomeWork, sqli
       result.repairedStaleRows += staleCount;
       for (const id of deadIds) result.deletedThreadIds.push(id);
     } catch (error) {
+      stateScanComplete = false;
       result.ok = false;
       result.errors.push(`${dbPath}: ${String(error)}`);
     } finally {
@@ -531,7 +536,9 @@ async function cleanupSqliteHome(Database: SqliteCtor, work: CodexHomeWork, sqli
     }
   }
 
-  const ids = Array.from(idsForAux).filter(Boolean);
+  // 旧物理版本已删除，不代表同一逻辑会话的当前版本也已删除。
+  if (!stateScanComplete) return;
+  const ids = Array.from(idsForAux).filter((id) => !!id && !retainedIds.has(id.toLowerCase()));
   if (ids.length === 0) return;
   for (const kind of ["goals", "memories"] as const) {
     const auxDbs = await listRuntimeDbs(sqliteHome, kind);

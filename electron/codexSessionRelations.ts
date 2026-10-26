@@ -7,6 +7,7 @@ import path from "node:path";
 import { getSessionsRootsFastAsync } from "./wsl";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
 import { isNewerCodexRollout, parseCodexRolloutFileName } from "./codexRollout";
+import { isCodexHistoryFile, openCodexHistorySource, plainCodexHistoryPath } from "./codexHistoryStorage";
 
 export type CodexSessionKind = "main" | "subagent" | "unknown";
 
@@ -136,29 +137,13 @@ export function extractCodexSessionRelationship(record: unknown): CodexSessionRe
 }
 
 /**
- * 读取 JSONL 文件首行；解析失败时返回 null，调用方必须采取保守策略。
- */
-async function readFirstJsonLine(filePath: string): Promise<unknown | null> {
-  let handle: Awaited<ReturnType<typeof fsp.open>> | null = null;
-  try {
-    handle = await fsp.open(filePath, "r");
-    const buffer = Buffer.alloc(FIRST_LINE_MAX_BYTES);
-    const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
-    const raw = buffer.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "");
-    const line = raw.split(/\r?\n/, 1)[0]?.trim();
-    return line ? JSON.parse(line) : null;
-  } catch {
-    return null;
-  } finally {
-    try { await handle?.close(); } catch {}
-  }
-}
-
-/**
  * 递归收集指定目录下的 JSONL 会话文件，并忽略符号链接以避免跳出 Codex 数据目录。
  */
 async function collectJsonlFiles(root: string, output: string[]): Promise<void> {
-  const entries = await fsp.readdir(root, { withFileTypes: true }).catch(() => []);
+  const entries = await fsp.readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
   for (const entry of entries) {
     const itemPath = path.join(root, entry.name);
     if (entry.isDirectory()) {
@@ -166,20 +151,20 @@ async function collectJsonlFiles(root: string, output: string[]): Promise<void> 
       await collectJsonlFiles(itemPath, output);
       continue;
     }
-    if (entry.isFile() && entry.name.toLowerCase().endsWith(".jsonl")) output.push(itemPath);
+    if (entry.isFile() && isCodexHistoryFile(entry.name)) output.push(itemPath);
   }
 }
 
 /**
- * 返回活跃和已归档的 Codex 会话根目录，便于完整判断父会话是否仍然存在。
+ * 返回指定范围的会话根目录；归档范围用于补充列表索引未覆盖的引用保护。
  */
-async function getCodexSessionRoots(): Promise<string[]> {
-  const activeRoots = await getSessionsRootsFastAsync().catch(() => [] as string[]);
+async function getCodexSessionRoots(scope: "all" | "archived"): Promise<string[]> {
+  const activeRoots = await getSessionsRootsFastAsync();
   const roots = new Set<string>();
   for (const activeRoot of activeRoots) {
     const normalized = String(activeRoot || "").trim();
     if (!normalized) continue;
-    roots.add(normalized);
+    if (scope === "all") roots.add(normalized);
     if (path.basename(normalized).toLowerCase() === "sessions")
       roots.add(path.join(path.dirname(normalized), "archived_sessions"));
   }
@@ -187,16 +172,18 @@ async function getCodexSessionRoots(): Promise<string[]> {
   for (const root of roots) {
     try {
       if ((await fsp.stat(root)).isDirectory()) existing.push(root);
-    } catch {}
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
   }
   return existing;
 }
 
 /**
- * 全量扫描当前可访问的 Codex 会话元数据；只保留稳定、可解析的现代 JSONL 文件。
+ * 扫描指定范围内稳定、可解析的会话元数据；默认包含活跃与归档记录。
  */
-export async function collectCodexSessionRecords(): Promise<CodexSessionRecord[]> {
-  const roots = await getCodexSessionRoots();
+export async function collectCodexSessionRecords(scope: "all" | "archived" = "all"): Promise<CodexSessionRecord[]> {
+  const roots = await getCodexSessionRoots(scope);
   const filePaths: string[] = [];
   for (const root of roots) await collectJsonlFiles(root, filePaths);
   const seenPaths = new Set<string>();
@@ -206,22 +193,32 @@ export async function collectCodexSessionRecords(): Promise<CodexSessionRecord[]
     if (!key || seenPaths.has(key)) continue;
     seenPaths.add(key);
     try {
-      const before = await fsp.stat(filePath);
-      if (!before.isFile()) continue;
-      const record = await readFirstJsonLine(filePath);
+      const source = await openCodexHistorySource(filePath);
+      const actualKey = pathKey(source.filePath);
+      if (actualKey !== key && seenPaths.has(actualKey)) { await source.close(); continue; }
+      seenPaths.add(actualKey);
+      let record: any;
+      try {
+        const header = await source.prefix(FIRST_LINE_MAX_BYTES, true);
+        if (header.length >= FIRST_LINE_MAX_BYTES) throw new Error("Codex 会话头超过关系扫描上限");
+        record = JSON.parse(header.toString("utf8").replace(/^\uFEFF/, ""));
+      } finally { await source.close(); }
+      const before = source.stat;
       const meta = getSessionMeta(record);
-      const id = normalizeId(meta?.id ?? meta?.session_id);
+      const id = normalizeId(meta?.id ?? meta?.session_id ?? record?.id ?? record?.session_id);
       if (!id) continue;
-      const after = await fsp.stat(filePath);
-      if (before.mtimeMs !== after.mtimeMs || before.size !== after.size) continue;
+      const after = await fsp.stat(source.filePath);
+      if (before.mtimeMs !== after.mtimeMs || before.size !== after.size) throw new Error("Codex 关系扫描期间文件发生变化，请重试");
       records.push({
         id,
-        filePath,
+        filePath: source.filePath,
         mtimeMs: after.mtimeMs,
         size: after.size,
         relationship: extractCodexSessionRelationship(record),
       });
-    } catch {}
+    } catch (error) {
+      throw new Error(`Codex 关系扫描不完整，无法确认会话引用：${String(error)}`);
+    }
   }
   return records;
 }
@@ -249,8 +246,8 @@ export function buildCodexRelationDeletePlan(
   titleById: ReadonlyMap<string, string>,
 ): CodexRelationDeletePlan {
   const uniqueRecords = uniqueRecordsById(records);
-  const targetKey = pathKey(targetFilePath);
-  const target = records.find((record) => pathKey(record.filePath) === targetKey);
+  const targetKey = pathKey(plainCodexHistoryPath(targetFilePath));
+  const target = records.find((record) => pathKey(plainCodexHistoryPath(record.filePath)) === targetKey);
   if (!target) return { supported: false, items: [], externalReferenceIds: [], reason: "not_found" };
   if (target.relationship.kind === "unknown")
     return { supported: false, items: [], externalReferenceIds: [], reason: "unrecognized" };
@@ -309,15 +306,16 @@ export function buildCodexRelationDeletePlan(
   };
 }
 
-/** 找出删除范围之外的历史依赖，同时区分逻辑会话编号与物理记录编号。 */
+/** 找出删除范围之外的历史依赖，包括同一逻辑会话中保留的物理版本。 */
 export function findCodexExternalReferenceIds(
   items: readonly CodexSessionRecord[],
   records: readonly CodexSessionRecord[],
 ): string[] {
   const plannedIds = new Set(items.map((item) => item.id));
+  const plannedPaths = new Set(items.map((item) => pathKey(plainCodexHistoryPath(item.filePath))));
   const plannedRolloutIds = new Set(items.map((item) => parseCodexRolloutFileName(item.filePath)?.rolloutId || item.id));
   return Array.from(new Set(records
-    .filter((record) => !plannedIds.has(record.id))
+    .filter((record) => !plannedPaths.has(pathKey(plainCodexHistoryPath(record.filePath))))
     .filter((record) => {
       const relation = record.relationship;
       return !!relation.forkedFromId && plannedIds.has(relation.forkedFromId)

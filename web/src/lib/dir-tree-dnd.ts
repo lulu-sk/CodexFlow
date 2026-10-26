@@ -1,5 +1,13 @@
 export type DirRowDropPosition = "before" | "after" | "asChild";
 
+/** 按当前可见顺序更新根节点，同时保留隐藏或暂时缺席节点原有的位置。 */
+export function mergeDirTreeRootOrder(stored: readonly string[], visible: readonly string[]): string[] {
+  const visibleIds = new Set(visible);
+  let index = 0;
+  const merged = stored.map((id) => visibleIds.has(id) ? visible[index++] : id);
+  return [...merged, ...visible.slice(index)];
+}
+
 export type ResolveDirRowDropPositionOptions = {
   /** 是否允许将源节点放置为目标节点的子级 */
   allowAsChild: boolean;

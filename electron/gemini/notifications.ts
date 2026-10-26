@@ -326,6 +326,14 @@ function writeOscToControllingTty(oscText) {
 
 const raw = safeReadStdin();
 const data = safeParseJson(raw) || {};
+if (data.hook_event_name === "Notification") {
+  if (data.notification_type === "ToolPermission") {
+    const preview = clip(stripControlChars(String(data.message || "Gemini needs your response or approval.")), 240);
+    appendNotifyLine({ ...buildNotifyPayload({ preview, sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "attention" });
+  }
+  try { process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true })); } catch {}
+  process.exit(0);
+}
 const response = typeof data.prompt_response === "string" ? data.prompt_response : "";
 const transcriptPath = typeof data.transcript_path === "string" ? data.transcript_path : "";
 logInfo("input bytes=" + raw.length + " responseLen=" + response.length + " transcript=" + (transcriptPath ? "1" : "0"));
@@ -456,9 +464,9 @@ function buildGeminiHookCommand(rootPath: string, candidate: SessionsRootCandida
 }
 
 /**
- * 中文说明：在 AfterAgent hook 列表中注入/更新 CodexFlow 的通知 hook。
+ * 按事件匹配条件维护 CodexFlow 通知钩子，保留用户自己的钩子。
  */
-function ensureGeminiAfterAgentHooks(groups: HookGroup[], command: string): { groups: HookGroup[]; changed: boolean } {
+function ensureGeminiHooks(groups: HookGroup[], command: string, matcher = "*"): { groups: HookGroup[]; changed: boolean } {
   const nextGroups: HookGroup[] = [];
   let changed = false;
   let found = false;
@@ -474,7 +482,7 @@ function ensureGeminiAfterAgentHooks(groups: HookGroup[], command: string): { gr
 
     for (const rawHook of rawHooks) {
       if (rawHook && typeof rawHook === "object" && isGeminiHookCommand(rawHook.command)) {
-        if (!found) {
+        if (!found && String(group.matcher || "*") === matcher) {
           const needsUpdate = rawHook.type !== "command" || rawHook.command !== command || rawHook.timeout !== GEMINI_HOOK_TIMEOUT_MS;
           const updated: HookItem = { ...rawHook, type: "command", command, timeout: GEMINI_HOOK_TIMEOUT_MS };
           nextHooks.push(updated);
@@ -502,7 +510,7 @@ function ensureGeminiAfterAgentHooks(groups: HookGroup[], command: string): { gr
 
   if (!found) {
     nextGroups.push({
-      matcher: "*",
+      matcher,
       hooks: [{ type: "command", command, timeout: GEMINI_HOOK_TIMEOUT_MS }],
     });
     changed = true;
@@ -577,7 +585,9 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
   }
 
   const afterGroups = Array.isArray(hooks.AfterAgent) ? hooks.AfterAgent as HookGroup[] : [];
-  const { groups: nextGroups, changed: hooksChanged } = ensureGeminiAfterAgentHooks(afterGroups, command);
+  const { groups: nextGroups, changed: hooksChanged } = ensureGeminiHooks(afterGroups, command);
+  const attentionHooks = ensureGeminiHooks(Array.isArray(hooks.Notification) ? hooks.Notification : [], command, "ToolPermission");
+  hooks.Notification = attentionHooks.groups;
 
   if (!Array.isArray(hooks.AfterAgent)) changed = true;
   hooks.AfterAgent = nextGroups;
@@ -590,7 +600,7 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
   base.hooksConfig = hooksConfig;
   base.hooks = hooks;
 
-  return { next: base, changed: changed || hooksChanged };
+  return { next: base, changed: changed || hooksChanged || attentionHooks.changed };
 }
 
 /**
@@ -678,6 +688,7 @@ export async function ensureAllGeminiNotifications(): Promise<void> {
 }
 
 type GeminiNotifyEntry = {
+  notificationKind?: "attention";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -817,6 +828,7 @@ async function readGeminiNotifyEntries(source: GeminiNotifySource): Promise<Gemi
  * 中文说明：将 Gemini 通知事件转发给渲染进程，并用 transcriptPath 触发精确历史刷新。
  */
 function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
+  if (entry.notificationKind === "attention" && !String(entry.tabId || "").trim()) return;
   const win = geminiNotifyWindowGetter ? geminiNotifyWindowGetter() : null;
   try {
     requestHistoryFastRefresh({
@@ -831,6 +843,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
   const providerId = String(entry.providerId || "gemini").toLowerCase();
   if (providerId && providerId !== "gemini") return;
   const payload: {
+    notificationKind?: "attention";
     providerId: "gemini";
     tabId: string;
     envLabel: string;
@@ -848,6 +861,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
   };
+  if (entry.notificationKind === "attention") payload.notificationKind = "attention";
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {

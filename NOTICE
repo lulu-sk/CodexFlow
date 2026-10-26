@@ -11,6 +11,7 @@ This distribution bundles components including (examples):
 - React (MIT)
 - node-pty (MIT)
 - xterm.js (MIT)
+- zstd-napi (Apache-2.0), bundling Zstandard (BSD-3-Clause)
 
 Git/VCS workbench attribution:
 

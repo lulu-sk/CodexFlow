@@ -16,7 +16,7 @@
   "main": "dist/electron/main.js",
   "type": "commonjs",
   "scripts": {
-    "native:electron": "electron-builder install-app-deps",
+    "native:electron": "cross-env npm_config_napi_build_version=8 electron-builder install-app-deps",
     "native:node": "cross-env npm_config_runtime=node npm rebuild better-sqlite3",
     "postinstall": "patch-package && npm run build:electron && npm run native:electron",
     "predev": "npm run native:electron",
@@ -27,9 +27,9 @@
     "predev:electron:dist": "npm run native:electron",
     "dev:electron:dist": "cross-env DEV_SERVER_URL=file://local electron .",
     "dev:dist": "npm run build:electron && npm run build:web && npm run dev:electron:dist",
-    "build:electron": "node scripts/clean-electron-dist.cjs && tsc -p tsconfig.electron.json",
+    "build:electron": "node scripts/clean-electron-dist.cjs && tsc -p tsconfig.electron.json && tsc -p tsconfig.history-worker.json && node scripts/build-history-worker.cjs",
     "build:web": "vite build --config web/vite.config.mts",
-    "build": "npm run build:electron && npm run build:web && electron-builder",
+    "build": "npm run build:electron && npm run build:web && cross-env npm_config_napi_build_version=8 electron-builder",
     "i18n:report": "node scripts/i18n-check.js STRICT=0",
     "i18n:check": "node scripts/i18n-check.js",
     "prepare": "husky install",
@@ -38,12 +38,14 @@
     "typecheck:web": "tsc -p web/tsconfig.typecheck.json"
   },
   "dependencies": {
-    "node-pty": "1.1.0",
     "better-sqlite3": "^11.10.0",
     "chokidar": "^3.6.0",
     "iconv-lite": "^0.6.3",
+    "node-pty": "1.1.0",
     "opentype.js": "^1.3.4",
-    "undici": "^6.18.2"
+    "sharp": "0.34.5",
+    "undici": "^6.18.2",
+    "zstd-napi": "0.0.13"
   },
   "devDependencies": {
     "@monaco-editor/react": "^4.7.0",
@@ -63,6 +65,7 @@
     "cross-env": "^7.0.3",
     "electron": "^29.1.0",
     "electron-builder": "^24.13.3",
+    "esbuild": "0.21.5",
     "fuzzysort": "^2.0.4",
     "husky": "^9.0.11",
     "i18next": "^23.11.5",
@@ -121,7 +124,9 @@
     "asarUnpack": [
       "node_modules/node-pty/build/Release/**",
       "node_modules/node-pty/prebuilds/**",
-      "node_modules/better-sqlite3/build/Release/**"
+      "node_modules/better-sqlite3/build/Release/**",
+      "node_modules/@img/**",
+      "node_modules/zstd-napi/build/Release/**"
     ],
     "extraResources": [
       {

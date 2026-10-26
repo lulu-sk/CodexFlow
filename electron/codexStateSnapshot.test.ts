@@ -6,6 +6,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { readCodexStateSnapshot as readStateSnapshot } from "./codexStateSnapshot";
+import { Compressor } from "zstd-napi";
 
 let fixtureRows: Array<Record<string, unknown>> = [];
 let fixtureColumns = ["id", "rollout_path", "cwd", "title", "first_user_message"];
@@ -66,6 +67,20 @@ async function createRollout(id: string, payload: Record<string, unknown> = {}, 
 }
 
 describe("官方 Codex 摘要快照", () => {
+  it("数据库保留旧路径时仍能恢复压缩会话，双格式并存优先普通文件", async () => {
+    const filePath = await createRollout("compressed");
+    await fsp.writeFile(`${filePath}.zst`, new Compressor().compress(await fsp.readFile(filePath)));
+    await fsp.unlink(filePath);
+    const db = createDb();
+    db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?)").run("compressed", filePath, "", "历史摘要", "有效请求");
+    db.close();
+    const compressed = await readCodexStateSnapshot([root]);
+    expect(compressed).toHaveLength(1);
+    expect(compressed[0].summary.filePath).toBe(`${filePath}.zst`);
+    await createRollout("compressed");
+    expect((await readCodexStateSnapshot([root]))[0].summary.filePath).toBe(filePath);
+  });
+
   it("目录联接的逻辑入口能恢复数据库里记录的物理路径", async () => {
     const filePath = await createRollout("junction");
     const alias = path.join(home, "linked-sessions");
@@ -73,7 +88,7 @@ describe("官方 Codex 摘要快照", () => {
     const db = createDb();
     db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?)").run("junction", filePath, "", "已有标题", "真实请求");
     db.close();
-    expect(readCodexStateSnapshot([alias])[0].summary.filePath).toBe(path.join(alias, path.basename(filePath)));
+    expect((await readCodexStateSnapshot([alias]))[0].summary.filePath).toBe(path.join(alias, path.basename(filePath)));
   });
 
   it.skipIf(process.platform !== "win32")("Windows 长路径前缀不会被误判成网络目录而漏收", async () => {
@@ -81,7 +96,7 @@ describe("官方 Codex 摘要快照", () => {
     const db = createDb();
     db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?)").run("extended", `\\\\?\\${filePath}`, "", "已有标题", "真实请求");
     db.close();
-    expect(readCodexStateSnapshot([root])[0].summary.filePath).toBe(filePath);
+    expect((await readCodexStateSnapshot([root]))[0].summary.filePath).toBe(filePath);
   });
 
   it("旧版顶层会话头同样能直接恢复摘要", async () => {
@@ -90,7 +105,7 @@ describe("官方 Codex 摘要快照", () => {
     const db = createDb();
     db.prepare("INSERT INTO threads VALUES (?, ?, ?, ?, ?)").run("legacy", filePath, "C:\\workspace\\legacy", "旧会话", "真实请求");
     db.close();
-    expect(readCodexStateSnapshot([root])[0].summary).toMatchObject({ id: "legacy", resumeMode: "legacy", dirKey: "/mnt/c/workspace/legacy" });
+    expect((await readCodexStateSnapshot([root]))[0].summary).toMatchObject({ id: "legacy", resumeMode: "legacy", dirKey: "/mnt/c/workspace/legacy" });
   });
 
   it("只读恢复项目、摘要和关系，读取量与聊天正文大小无关", async () => {
@@ -101,7 +116,7 @@ describe("官方 Codex 摘要快照", () => {
     const before = await fsp.readFile(path.join(home, "state_5.sqlite"));
     const readSpy = vi.spyOn(fs, "readSync");
 
-    const entries = readCodexStateSnapshot([root]);
+    const entries = await readCodexStateSnapshot([root]);
     expect(entries).toHaveLength(1);
     expect(entries[0].summary).toMatchObject({ id: "main", title: "真实标题", dirKey: "/mnt/c/workspace/daily/new-chat", codexRelationship: { kind: "main" } });
     expect(readSpy.mock.calls).toHaveLength(1);
@@ -120,7 +135,7 @@ describe("官方 Codex 摘要快照", () => {
     insert.run("wrong", mismatched, "", "错配", "请求");
     insert.run("inherited", inherited, "", "继承", "请求");
     db.close();
-    expect(readCodexStateSnapshot([root])).toEqual([]);
+    expect(await readCodexStateSnapshot([root])).toEqual([]);
   });
 
   it("保留子代理关系并拒绝数据库中的根目录外文件", async () => {
@@ -132,16 +147,16 @@ describe("官方 Codex 摘要快照", () => {
     insert.run("child", subagent, "", "研究", "研究请求");
     insert.run("child", outside, "", "外部", "请求");
     db.close();
-    const entries = readCodexStateSnapshot([root]);
+    const entries = await readCodexStateSnapshot([root]);
     expect(entries).toHaveLength(1);
     expect(entries[0].summary.codexRelationship).toMatchObject({ kind: "subagent", parentThreadId: "parent", agentNickname: "researcher" });
   });
 
-  it("数据库缺失或结构不兼容时回退为空快照", () => {
-    expect(readCodexStateSnapshot([root])).toEqual([]);
+  it("数据库缺失或结构不兼容时回退为空快照", async () => {
+    expect(await readCodexStateSnapshot([root])).toEqual([]);
     const db = new Database(path.join(home, "state_5.sqlite"));
     db.exec("CREATE TABLE threads (id TEXT)");
     db.close();
-    expect(readCodexStateSnapshot([root])).toEqual([]);
+    expect(await readCodexStateSnapshot([root])).toEqual([]);
   });
 });

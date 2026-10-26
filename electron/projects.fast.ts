@@ -16,9 +16,11 @@ import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { tidyPathCandidate } from "./agentSessions/shared/path";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { hasCodexConversation } from "./codexConversation";
+import { isCodexHistoryFile, readCodexHistoryPrefix } from "./codexHistoryStorage";
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
 import settings from "./settings";
+import { readStoredJson, writeStoredJson } from "./stores/jsonFileStore";
 import {
   mergeProjectWorktreePostSetup,
   normalizeProjectWorktreePostSetup,
@@ -178,9 +180,15 @@ function normalizeProjectWinPath(input: string): string {
 }
 
 function getStorePath() { const dir = app.getPath('userData'); return path.join(dir, 'projects.json'); }
-function loadStore(): Project[] { try { const p = getStorePath(); if (!fs.existsSync(p)) return []; return JSON.parse(fs.readFileSync(p, 'utf8')) as Project[]; } catch { return []; } }
-function saveStore(list: Project[]) { try { fs.writeFileSync(getStorePath(), JSON.stringify(list, null, 2), 'utf8'); } catch {} }
-async function saveStoreAsync(list: Project[]) { try { await fsp.writeFile(getStorePath(), JSON.stringify(list, null, 2), 'utf8'); } catch {} }
+/** 读取旧项目列表，读取失败时禁止生成新编号并覆盖原记录。 */
+function loadStore(): Project[] {
+  const parsed = readStoredJson(getStorePath(), []);
+  if (!Array.isArray(parsed) || parsed.some((item) => !item || typeof item !== "object" || !item.id))
+    throw new Error("项目列表数据格式无效");
+  return parsed as Project[];
+}
+/** 原子保存项目记录，避免写入中断破坏项目编号与后置设置。 */
+function saveStore(list: Project[]): void { writeStoredJson(getStorePath(), list); }
 async function pathExists(p: string): Promise<boolean> { try { await fsp.access(p); return true; } catch { return false; } }
 
 /**
@@ -270,9 +278,6 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
     try { const st = await fsp.stat(p); return st.isDirectory(); } catch { return false; }
   };
   const limit = (function pLimit(max: number) { let running = 0; const q: (() => void)[] = []; const next = () => { running--; const fn = q.shift(); if (fn) fn(); }; return function<T>(task: () => Promise<T>) { return new Promise<T>((resolve, reject) => { const run = () => { running++; task().then((v) => { next(); resolve(v); }).catch((e) => { next(); reject(e); }); }; if (running < max) run(); else q.push(run); }); }; })(8);
-  const readPrefix = async (fp: string) => await new Promise<string>((resolve) => {
-    try { const rs = fs.createReadStream(fp, { encoding: 'utf8', start: 0, end: 128 * 1024 - 1 }); let buf = ''; rs.on('data', (c) => { buf += c; if (buf.length >= 128 * 1024) { try { rs.close(); } catch {} resolve(buf); } }); rs.on('end', () => resolve(buf)); rs.on('error', () => resolve('')); } catch { resolve(''); }
-  });
   const ruleWinToWsl = (p: string): string => {
     try {
       const s = normalizeWinPath(p);
@@ -372,14 +377,14 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
             const days = await fsp.readdir(mdir, { withFileTypes: true }).then((ds) => ds.filter((d) => d.isDirectory()).map((d) => d.name)).catch(() => [] as string[]);
             for (const dday of days) {
               const ddir = path.join(mdir, dday);
-              const files = await fsp.readdir(ddir).then((fsx) => fsx.filter((f) => f.endsWith('.jsonl'))).catch(() => [] as string[]);
+              const files = await fsp.readdir(ddir).then((fsx) => fsx.filter(isCodexHistoryFile)).catch(() => [] as string[]);
               for (const f of files) {
                 const fp = path.join(ddir, f);
                 if (snapshotFiles.has(path.normalize(fp).toLowerCase())) continue;
                 try {
                   const agg = getAgg(root, distro);
                   agg.files++;
-                  const prefix = await readPrefix(fp);
+                  const prefix = await readCodexHistoryPrefix(fp, 128 * 1024);
                   const first = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
                   let raw = '';
                   let parsedCwd = false;
@@ -598,12 +603,11 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
       }));
     }
 
-    // 保留明确添加和自定义引擎记录的目录；旧版 add 产生的 false 标记也兼容保留。
+    // 用户目录与后置设置不能因历史缺项或磁盘暂时离线被清除；兼容旧版 add 的 false 标记。
     for (const s of currentStore) {
       try {
-        if (s.explicitlyAdded !== true && !hasCustomDirRecord(s) && s.hasBuiltInSessions !== false) continue;
+        if (s.explicitlyAdded !== true && !hasCustomDirRecord(s) && s.hasBuiltInSessions !== false && !normalizeProjectWorktreePostSetup(s.worktreePostSetup)) continue;
         const cleanWin = normalizeWinPath(s.winPath);
-        if (!(await ensureDirExists(cleanWin))) continue;
         const cleanWsl = s.wslPath ? normWsl(s.wslPath) : "";
         const k = canonKey(cleanWin, cleanWsl);
         if (!k || uniqueMap.has(k)) continue;
@@ -619,7 +623,7 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
       } catch {}
     }
     const unique = Array.from(uniqueMap.values());
-    try { await saveStoreAsync(unique); } catch {}
+    saveStore(unique);
     return unique;
   }
   })();
@@ -778,10 +782,13 @@ export function updateProjectWorktreePostSetupById(id: string, config: WorktreeP
   }
 }
 
+/** 更新打开时间，读取失败时保留原文件并避免未处理异常。 */
 export function touchProject(id: string) {
-  const store = loadStore();
-  const p = store.find((s) => s.id === id);
-  if (p) { p.lastOpenedAt = Date.now(); saveStore(store); }
+  try {
+    const store = loadStore();
+    const p = store.find((s) => s.id === id);
+    if (p) { p.lastOpenedAt = Date.now(); saveStore(store); }
+  } catch (error) { console.warn("projects.touch failed", error); }
 }
 
 export default { scanProjectsAsync, addProjectByWinPath, removeProjectDirRecordById, updateProjectWorktreePostSetupById, touchProject, listProjectsFromStore };

@@ -129,6 +129,51 @@ function createMemoriesDb(dbPath: string, threadId: string): void {
 }
 
 describe("codexStateCleanup", () => {
+  it("状态库读取失败时保留无法确认归属的目标与记忆", async () => {
+    const codexHome = await createCodexHome();
+    const threadId = "00000000-0000-0000-0000-000000000013";
+    const removed = path.join(codexHome, "sessions", "2026", "01", "02", `rollout-2026-01-02T01-00-00-${threadId}.jsonl`);
+    await fsp.writeFile(path.join(codexHome, "state_5.sqlite"), Buffer.from("invalid sqlite"));
+    createGoalsDb(path.join(codexHome, "goals_1.sqlite"), threadId);
+    createMemoriesDb(path.join(codexHome, "memories_1.sqlite"), threadId);
+
+    const result = await cleanupCodexStateForDeletedHistoryFiles([removed]);
+    expect(result.ok).toBe(false);
+    expect(result.errors).not.toHaveLength(0);
+    expect(result.deletedAuxRows).toBe(0);
+    const goals = openTestDb(path.join(codexHome, "goals_1.sqlite"));
+    const memories = openTestDb(path.join(codexHome, "memories_1.sqlite"));
+    try {
+      expect(countRows(goals, "thread_goals")).toBe(1);
+      expect(countRows(memories, "stage1_outputs")).toBe(1);
+    } finally { goals.close(); memories.close(); }
+  });
+
+  it("删除旧物理版本时保留仍有当前版本的会话目标与记忆", async () => {
+    const codexHome = await createCodexHome();
+    const threadId = "00000000-0000-0000-0000-000000000011";
+    const revisionId = "00000000-0000-0000-0000-000000000012";
+    const directory = path.join(codexHome, "sessions", "2026", "01", "02");
+    await fsp.mkdir(directory, { recursive: true });
+    const removed = path.join(directory, `rollout-2026-01-02T01-00-00-${threadId}.jsonl`);
+    const current = path.join(directory, `rollout-2026-01-02T02-00-00-${threadId}_${revisionId}.jsonl.zst`);
+    await fsp.writeFile(current, Buffer.from([1]));
+    createStateDb(path.join(codexHome, "state_5.sqlite"), [{ id: threadId, rolloutPath: current }]);
+    createGoalsDb(path.join(codexHome, "goals_1.sqlite"), threadId);
+    createMemoriesDb(path.join(codexHome, "memories_1.sqlite"), threadId);
+
+    const result = await cleanupCodexStateForDeletedHistoryFiles([removed]);
+    expect(result.ok).toBe(true);
+    expect(result.deletedThreadRows).toBe(0);
+    expect(result.deletedAuxRows).toBe(0);
+    const goals = openTestDb(path.join(codexHome, "goals_1.sqlite"));
+    const memories = openTestDb(path.join(codexHome, "memories_1.sqlite"));
+    try {
+      expect(countRows(goals, "thread_goals")).toBe(1);
+      expect(countRows(memories, "stage1_outputs")).toBe(1);
+    } finally { goals.close(); memories.close(); }
+  });
+
   it("路径 key 保留 WSL UNC 前缀用于正确推导 Codex home", () => {
     const threadId = "00000000-0000-0000-0000-000000000007";
     const uncPath = `\\\\wsl.localhost\\Ubuntu-24.04\\home\\tester\\.codex\\sessions\\2026\\06\\07\\rollout-2026-06-07T01-02-08-${threadId}.jsonl`;
@@ -262,6 +307,34 @@ describe("codexStateCleanup", () => {
     } finally {
       db.close();
     }
+  });
+
+  it("旧路径只剩压缩表示时保留数据库，恢复普通表示后仍不误清理", async () => {
+    const codexHome = await createCodexHome();
+    vi.spyOn(os, "homedir").mockReturnValue(path.dirname(codexHome));
+    const id = "00000000-0000-0000-0000-000000000008";
+    const sessionDir = path.join(codexHome, "sessions", "2026", "06", "07");
+    await fsp.mkdir(sessionDir, { recursive: true });
+    const plain = path.join(sessionDir, `rollout-2026-06-07T01-02-09-${id}.jsonl`);
+    // 清理仅判断文件存在；即使压缩文件损坏，也不能据此删除数据库记录。
+    await fsp.writeFile(`${plain}.zst`, "present", "utf8");
+    createStateDb(path.join(codexHome, "state_5.sqlite"), [{ id, rolloutPath: plain }]);
+    createGoalsDb(path.join(codexHome, "goals_1.sqlite"), id);
+    createMemoriesDb(path.join(codexHome, "memories_1.sqlite"), id);
+    wslMockState.roots = { windowsCodex: codexHome, windowsSessions: path.join(codexHome, "sessions"), wsl: [] };
+    expect((await repairMissingCodexRolloutRows()).repairedStaleRows).toBe(0);
+    expect((await cleanupCodexStateForDeletedHistoryFiles([plain])).deletedThreadRows).toBe(0);
+    const goals = openTestDb(path.join(codexHome, "goals_1.sqlite"));
+    const memories = openTestDb(path.join(codexHome, "memories_1.sqlite"));
+    try {
+      expect(countRows(goals, "thread_goals")).toBe(1);
+      expect(countRows(memories, "stage1_outputs")).toBe(1);
+    } finally { goals.close(); memories.close(); }
+    await fsp.writeFile(plain, "{}\n", "utf8");
+    await fsp.unlink(`${plain}.zst`);
+    expect((await cleanupCodexStateForDeletedHistoryFiles([`${plain}.zst`])).deletedThreadRows).toBe(0);
+    await fsp.unlink(plain);
+    expect((await cleanupCodexStateForDeletedHistoryFiles([`${plain}.zst`])).deletedThreadRows).toBe(1);
   });
 
   it("旧版缺少关联表时跳过不存在的表列并继续清理 threads", async () => {

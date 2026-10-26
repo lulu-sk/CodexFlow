@@ -69,6 +69,8 @@ describe("electron/grok/notifications", () => {
     expect(stopHandler).toEqual(subagentHandler);
     expect(stopHandler).toMatchObject({ type: "command", timeout: 5 });
     expect(stopHandler.command).toContain("codexflow-notify.ps1");
+    expect(config.hooks.Notification).toEqual([{ matcher: "^permission_prompt$", hooks: [stopHandler] }]);
+    expect(config.hooks.PreToolUse).toEqual([{ matcher: "^(ask_user_question|AskUserQuestion)$", hooks: [stopHandler] }]);
 
     const scriptBuffer = fs.readFileSync(path.join(grokHome, "hooks", "codexflow-notify.ps1"));
     expect([...scriptBuffer.subarray(0, 3)]).not.toEqual([0xef, 0xbb, 0xbf]);
