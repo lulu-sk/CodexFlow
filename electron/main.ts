@@ -2317,20 +2317,14 @@ function setupWindowsNotifications(): string | undefined {
   return appUserModelId;
 }
 
+/** 注册通知点击协议，开发模式使用实际应用路径，避免把调试参数误当入口。 */
 function registerProtocol(): void {
   try {
     let registered = false;
     if (app.isPackaged) {
       registered = app.setAsDefaultProtocolClient(PROTOCOL_SCHEME);
     } else {
-      const extra = (() => {
-        try {
-          const target = process.argv[1];
-          if (!target) return [];
-          return [path.resolve(target)];
-        } catch { return []; }
-      })();
-      registered = app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, extra);
+      registered = app.setAsDefaultProtocolClient(PROTOCOL_SCHEME, process.execPath, [app.getAppPath()]);
     }
     // 与通知模块的 toastXml 保持同一协议，避免后续改动导致 Windows Action Center 无法激活
     try { perfLogger.log(`[notifications] protocol ${PROTOCOL_SCHEME} registered=${registered}`); } catch {}
