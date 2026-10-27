@@ -146,6 +146,40 @@ describe("Codex 账号与额度协议", () => {
     await pending;
   });
 
+  it("异步输入断管只拒绝后台查询，后续查询可以重新启动", async () => {
+    respond = (message) => message.method === "account/read" ? { account: null } : {};
+    await bridge.getAccountInfo();
+    const previous = child;
+    const pipeError = Object.assign(new Error("write EPIPE"), { code: "EPIPE", syscall: "write" });
+    // 模拟检查输入管道后，对端在实际异步写入前关闭的竞态。
+    vi.spyOn(child.stdin, "_write").mockImplementation((_chunk, _encoding, callback) => {
+      setImmediate(() => callback(pipeError));
+    });
+    await expect(bridge.getRateLimit()).rejects.toThrow("write EPIPE");
+    expect(previous.kill).toHaveBeenCalled();
+    expect((bridge as any).requestTimers.size).toBe(0);
+
+    child = Object.assign(new EventEmitter(), {
+      stdout: new PassThrough(), stderr: new PassThrough(),
+      stdin: new Writable({
+        /** 让重启后的查询进程正常回应协议请求。 */
+        write(chunk, _encoding, callback) {
+          const message = JSON.parse(String(chunk));
+          const result = message.method === "account/rateLimits/read" ? { rateLimits: {} } : {};
+          if (message.id) child.stdout.write(JSON.stringify({ id: message.id, result }) + "\n");
+          callback();
+        },
+      }),
+      killed: false, kill: vi.fn(),
+    });
+    processMocks.spawn.mockReturnValue(child);
+    await expect(bridge.getRateLimit()).resolves.toMatchObject({ primary: null, secondary: null });
+    // 旧管道迟到的错误不能清理新启动的查询进程。
+    previous.stdin.emit("error", pipeError);
+    expect((bridge as any).proc).toBe(child);
+    expect(child.kill).not.toHaveBeenCalled();
+  });
+
   it("外部凭据文件变化时重新读取登录身份，内容不变时复用进程", async () => {
     respond = (message) => message.method === "account/read" ? { account: null } : {};
     await bridge.getAccountInfo();

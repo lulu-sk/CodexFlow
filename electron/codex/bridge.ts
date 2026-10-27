@@ -578,7 +578,8 @@ export class CodexBridge {
       });
     }
     this.proc = child;
-    this.proc.on("error", (err) => {
+    /** 将子进程及输入管道错误收敛到当前查询，避免异步断管拖垮整个应用。 */
+    const handleProcessError = (err: Error): void => {
       if (this.proc !== child) return;
       perfLogger.log(`[codex] process error: ${String(err)}`);
       this.pending.forEach(({ reject }) => reject(err));
@@ -588,7 +589,10 @@ export class CodexBridge {
       this.rl?.close();
       this.rl = null;
       this.initPromise = null;
-    });
+      try { child.kill(); } catch {}
+    };
+    child.on("error", handleProcessError);
+    child.stdin.on("error", handleProcessError);
     this.proc.on("exit", (code, signal) => {
       if (this.proc !== child) return;
       perfLogger.log(`[codex] process exit code=${code} signal=${signal ?? ""}`);
