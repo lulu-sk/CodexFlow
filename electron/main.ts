@@ -3066,8 +3066,14 @@ if (!gotLock) {
     void stopIndexerAndWait().finally(() => process.exit(0));
   });
   process.on('uncaughtException', (err) => {
+    const pipeError = err as NodeJS.ErrnoException;
+    // 对端关闭后的异步写入失败只影响该管道，不能连带关闭全部终端。
+    if (pipeError?.code === 'EPIPE' && pipeError.syscall === 'write') {
+      try { perfLogger.logAlways(`[PROC] brokenPipe.write ${String(err?.stack || err)}`); } catch {}
+      return;
+    }
     try { console.error('uncaughtException', err); } catch {}
-    if (DIAG) { try { perfLogger.log(`[PROC] uncaughtException ${String((err as any)?.stack || err)}`); } catch {} }
+    try { perfLogger.logAlways(`[PROC] uncaughtException ${String(err?.stack || err)}`); } catch {}
     stopSettingsMaintenance();
     disposeAllPtys();
     disposeCodexBridges();
