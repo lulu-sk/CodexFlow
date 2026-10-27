@@ -118,6 +118,32 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     expect(eventsWritten.every((event) => event.notificationKind === "attention" && event.tabId === "tab-example" && event.sessionId === "session-example")).toBe(true);
   });
 
+  it("提交钩子保留用户配置且重复安装稳定，实际脚本只记录主任务开始，不泄露请求正文", async () => {
+    const root = createTempDir("claude-start-");
+    tempDirs.push(root);
+    const settingsPath = path.join(root, "settings.json");
+    const custom = { hooks: [{ type: "command", command: "custom-submit" }] };
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { UserPromptSubmit: [custom] } }), "utf8");
+    const mod = await loadClaudeNotificationsModule(root);
+    await mod.ensureAllClaudeNotifications();
+    const first = fs.readFileSync(settingsPath, "utf8");
+    await mod.ensureAllClaudeNotifications();
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
+    expect(JSON.parse(first).hooks.UserPromptSubmit).toHaveLength(2);
+    expect(JSON.parse(first).hooks.UserPromptSubmit[0]).toEqual(custom);
+    for (const extra of [{}, { agent_id: "child" }, { agent_type: "worker" }]) {
+      const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
+        input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "session-example", prompt: "不应写入通知", ...extra }),
+        env: { ...process.env, CLAUDE_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    }
+    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+    expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
+    expect(event).not.toHaveProperty("prompt");
+  });
+
   it("真实执行 Stop 脚本：优先使用官方最后回复字段，且不阻止 goal 或其它钩子继续", async () => {
     const root = createTempDir("claude-notify-runtime-");
     tempDirs.push(root);

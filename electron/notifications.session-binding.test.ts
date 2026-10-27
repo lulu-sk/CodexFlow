@@ -13,9 +13,10 @@ vi.mock("./log", () => ({ perfLogger: { log: vi.fn() } }));
 
 describe("通知文件到界面的会话编号", () => {
   it.each([
-    ["claude", false, "stop"], ["gemini", false, "stop"], ["grok", false, "stop"], ["antigravity", false, "stop"],
-    ["claude", true, "notification"], ["gemini", true, "notification"], ["grok", true, "notification"], ["grok", true, "pre_tool_use"],
-  ] as const)("%s 等待输入=%s 事件=%s 时完整转发通知类型及会话编号", async (providerId, attention, hookEventName) => {
+    ["claude", undefined, "stop"], ["gemini", undefined, "stop"], ["grok", undefined, "stop"], ["antigravity", undefined, "stop"],
+    ["claude", "attention", "notification"], ["gemini", "attention", "notification"], ["grok", "attention", "notification"], ["grok", "attention", "pre_tool_use"],
+    ["claude", "started", "UserPromptSubmit"], ["gemini", "started", "BeforeAgent"], ["grok", "started", "user_prompt_submit"],
+  ] as const)("%s 通知类型=%s 事件=%s 时完整转发通知类型及会话编号", async (providerId, notificationKind, hookEventName) => {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-notification-"));
     const candidate = { exists: true, source: "windows" as const, kind: "local" as const };
     const send = vi.fn();
@@ -49,17 +50,22 @@ describe("通知文件到界面的会话编号", () => {
         stop = mod.stopAntigravityNotificationBridge;
         await mod.startAntigravityNotificationBridge(() => win);
       }
-      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview: "任务完成", hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: "任务完成", ...(attention ? { notificationKind: "attention" } : {}) };
+      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview: "任务完成", hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: "任务完成", ...(notificationKind ? { notificationKind } : {}) };
       const line = providerId === "grok"
         ? ["v1", ...[event.tabId, "PowerShell", providerId, JSON.stringify(event)].map((text) => Buffer.from(text, "utf8").toString("base64"))].join("\t")
         : JSON.stringify(event);
       fs.mkdirSync(path.dirname(notifyPath), { recursive: true });
+      if (providerId === "grok" && notificationKind === "started") {
+        const childLine = ["v1", ...[event.tabId, "PowerShell", providerId, JSON.stringify({ ...event, subagentType: "worker" })].map((text) => Buffer.from(text, "utf8").toString("base64"))].join("\t");
+        fs.appendFileSync(notifyPath, `${childLine}\n`, "utf8");
+      }
       fs.appendFileSync(notifyPath, `${line}\n`, "utf8");
 
       await vi.waitFor(() => expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({
         providerId, tabId: "tab-1", threadId: "session-1",
-        ...(attention ? { notificationKind: "attention" } : {}),
+        ...(notificationKind ? { notificationKind } : {}),
       })), { timeout: 4_000, interval: 50 });
+      expect(send).toHaveBeenCalledTimes(1);
     } finally {
       stop?.();
       fs.rmSync(root, { recursive: true, force: true });

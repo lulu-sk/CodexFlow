@@ -29,7 +29,9 @@ const CODEX_NOTIFY_ENV_TAB_ID = "CODEXFLOW_NOTIFY_TAB_ID";
 const CODEX_NOTIFY_ENV_ENV_LABEL = "CODEXFLOW_NOTIFY_ENV_LABEL";
 const CODEX_NOTIFY_ENV_PROVIDER_ID = "CODEXFLOW_NOTIFY_PROVIDER_ID";
 const CODEX_HOOK_MIN_STOP_VERSION = "0.116.0";
+const CODEX_HOOK_MIN_USER_PROMPT_SUBMIT_VERSION = "0.117.0";
 const CODEX_HOOK_MIN_SUBAGENT_STOP_VERSION = "0.133.0";
+const CODEX_LIFECYCLE_HOOK_EVENT_KEYS = { Stop: "stop", SubagentStop: "subagent_stop", UserPromptSubmit: "user_prompt_submit" } as const;
 const CODEX_HOOK_TIMEOUT_SECONDS = 5;
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 2500;
 const CODEX_VERSION_CACHE_TTL_MS = 60_000;
@@ -278,8 +280,13 @@ const CODEX_HOOK_JS_SCRIPT = [
   "const cwd = trimText(input.cwd);",
   "const agentType = trimText(input.agent_type || input.agentType);",
   "const agentId = trimText(input.agent_id || input.agentId);",
+  "const isStarted = hookEventName === 'UserPromptSubmit';",
+  "if (isStarted && (agentId || agentType)) {",
+  "  process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true }));",
+  "  process.exit(0);",
+  "}",
   "const message = trimText(input.last_assistant_message || input.lastAssistantMessage);",
-  "const preview = message || (isSubagent ? 'Subagent turn complete' : 'agent-turn-complete');",
+  "const preview = isStarted ? '' : message || (isSubagent ? 'Subagent turn complete' : 'agent-turn-complete');",
   "",
   "appendNotifyLine({",
   "  v: 2,",
@@ -295,6 +302,7 @@ const CODEX_HOOK_JS_SCRIPT = [
   "  previewEscapedWhitespace: false,",
   "  timestamp: new Date().toISOString(),",
   "  hookEventName,",
+  "  ...(isStarted ? { notificationKind: 'started' } : {}),",
   "  completionKind: isSubagent ? 'subagent' : 'agent',",
   "  agentType,",
   "  agentId,",
@@ -306,8 +314,9 @@ const CODEX_HOOK_JS_SCRIPT = [
 type NormalizeResult = { updated: string; changed: boolean };
 type CodexNotifyCommandSpec = { scriptPath: string; scriptBody: string; commandArgv: string[] };
 type CodexHookCommandSpec = { scriptPath: string; scriptBody: string; command: string; commandWindows?: string };
-type CodexCliHookSupport = { supportsStop: boolean; supportsSubagentStop: boolean; version?: string; source: string };
-type CodexLifecycleHookEventKey = "stop" | "subagent_stop";
+type CodexCliHookSupport = { supportsStop: boolean; supportsSubagentStop: boolean; supportsUserPromptSubmit: boolean; version?: string; source: string };
+type CodexLifecycleHookEventName = keyof typeof CODEX_LIFECYCLE_HOOK_EVENT_KEYS;
+type CodexLifecycleHookEventKey = typeof CODEX_LIFECYCLE_HOOK_EVENT_KEYS[CodexLifecycleHookEventName];
 type CodexLifecycleHookStateRef = { eventKey: CodexLifecycleHookEventKey; groupIndex: number };
 type ParsedCodexLifecycleHookStateKey = CodexLifecycleHookStateRef & { sourcePath: string };
 type CodexConfigTarget = {
@@ -795,9 +804,10 @@ function compareSemverCore(version: string, baseline: string): number {
  */
 function resolveCodexHookSupportFromVersion(version: string | null | undefined, source: string): CodexCliHookSupport {
   const normalized = String(version || "").trim();
-  if (!normalized) return { supportsStop: false, supportsSubagentStop: false, source };
+  if (!normalized) return { supportsStop: false, supportsSubagentStop: false, supportsUserPromptSubmit: false, source };
   return {
     supportsStop: compareSemverCore(normalized, CODEX_HOOK_MIN_STOP_VERSION) >= 0,
+    supportsUserPromptSubmit: compareSemverCore(normalized, CODEX_HOOK_MIN_USER_PROMPT_SUBMIT_VERSION) >= 0,
     supportsSubagentStop: compareSemverCore(normalized, CODEX_HOOK_MIN_SUBAGENT_STOP_VERSION) >= 0,
     version: normalized,
     source,
@@ -1517,13 +1527,14 @@ function isCodexFlowLifecycleHookBlock(block: string): boolean {
 /**
  * 中文说明：探测现有配置中 CodexFlow lifecycle hook 的安装状态。
  */
-function detectCodexFlowLifecycleHookSupport(normalized: string): Pick<CodexCliHookSupport, "supportsStop" | "supportsSubagentStop"> {
+function detectCodexFlowLifecycleHookSupport(normalized: string): Pick<CodexCliHookSupport, "supportsStop" | "supportsSubagentStop" | "supportsUserPromptSubmit"> {
   const lines = normalized.length > 0 ? normalized.split("\n") : [];
   let supportsStop = false;
   let supportsSubagentStop = false;
+  let supportsUserPromptSubmit = false;
   for (let i = 0; i < lines.length;) {
     const line = String(lines[i] || "");
-    const match = line.match(/^\s*\[\[hooks\.(Stop|SubagentStop)\]\]\s*(?:#.*)?$/);
+    const match = line.match(/^\s*\[\[hooks\.(Stop|SubagentStop|UserPromptSubmit)\]\]\s*(?:#.*)?$/);
     if (!match) {
       i += 1;
       continue;
@@ -1533,32 +1544,32 @@ function detectCodexFlowLifecycleHookSupport(normalized: string): Pick<CodexCliH
     while (end < lines.length) {
       const probe = String(lines[end] || "");
       if (/^\s*\[\[hooks\.[A-Za-z0-9_]+\]\]\s*(?:#.*)?$/.test(probe)) break;
-      if (/^\s*\[hooks(?:\.|])/.test(probe) && !/^\s*\[\[hooks\.(Stop|SubagentStop)\.hooks\]\]\s*(?:#.*)?$/.test(probe)) break;
+      if (/^\s*\[hooks(?:\.|])/.test(probe) && !/^\s*\[\[hooks\.(Stop|SubagentStop|UserPromptSubmit)\.hooks\]\]\s*(?:#.*)?$/.test(probe)) break;
       end += 1;
     }
 
     const block = lines.slice(i, end).join("\n");
     if (isCodexFlowLifecycleHookBlock(block)) {
       if (match[1] === "Stop") supportsStop = true;
-      else supportsSubagentStop = true;
+      else if (match[1] === "SubagentStop") supportsSubagentStop = true;
+      else supportsUserPromptSubmit = true;
     }
     i = end;
   }
-  return { supportsStop, supportsSubagentStop };
+  return { supportsStop, supportsSubagentStop, supportsUserPromptSubmit };
 }
 
 /**
- * 中文说明：移除 CodexFlow 自己写入的 Stop/SubagentStop hook 块，保留用户其它 hooks。
+ * 移除 CodexFlow 自己写入的生命周期钩子，保留用户其它钩子。
  */
 function removeCodexFlowLifecycleHookBlocks(lines: string[]): { lines: string[]; changed: boolean; stateRefs: CodexLifecycleHookStateRef[] } {
   const out: string[] = [];
   const stateRefs: CodexLifecycleHookStateRef[] = [];
   let changed = false;
-  let stopGroupIndex = 0;
-  let subagentGroupIndex = 0;
+  const groupIndices = { stop: 0, subagent_stop: 0, user_prompt_submit: 0 };
   for (let i = 0; i < lines.length;) {
     const line = String(lines[i] || "");
-    const match = line.match(/^\s*\[\[hooks\.(Stop|SubagentStop)\]\]\s*(?:#.*)?$/);
+    const match = line.match(/^\s*\[\[hooks\.(Stop|SubagentStop|UserPromptSubmit)\]\]\s*(?:#.*)?$/);
     if (!match) {
       out.push(lines[i]);
       i += 1;
@@ -1569,25 +1580,21 @@ function removeCodexFlowLifecycleHookBlocks(lines: string[]): { lines: string[];
     while (end < lines.length) {
       const probe = String(lines[end] || "");
       if (/^\s*\[\[hooks\.[A-Za-z0-9_]+\]\]\s*(?:#.*)?$/.test(probe)) break;
-      if (/^\s*\[hooks(?:\.|])/.test(probe) && !/^\s*\[\[hooks\.(Stop|SubagentStop)\.hooks\]\]\s*(?:#.*)?$/.test(probe)) break;
+      if (/^\s*\[hooks(?:\.|])/.test(probe) && !/^\s*\[\[hooks\.(Stop|SubagentStop|UserPromptSubmit)\.hooks\]\]\s*(?:#.*)?$/.test(probe)) break;
       end += 1;
     }
 
     const block = lines.slice(i, end).join("\n");
-    const eventKey: CodexLifecycleHookEventKey = match[1] === "Stop" ? "stop" : "subagent_stop";
-    const groupIndex = eventKey === "stop" ? stopGroupIndex : subagentGroupIndex;
+    const eventKey = CODEX_LIFECYCLE_HOOK_EVENT_KEYS[match[1] as CodexLifecycleHookEventName];
+    const groupIndex = groupIndices[eventKey]++;
     if (isCodexFlowLifecycleHookBlock(block)) {
       stateRefs.push({ eventKey, groupIndex });
       changed = true;
       i = end;
-      if (eventKey === "stop") stopGroupIndex += 1;
-      else subagentGroupIndex += 1;
       continue;
     }
     out.push(...lines.slice(i, end));
     i = end;
-    if (eventKey === "stop") stopGroupIndex += 1;
-    else subagentGroupIndex += 1;
   }
   return { lines: out, changed, stateRefs };
 }
@@ -1621,7 +1628,7 @@ function parseCodexHookStateTableKey(line: string): string | null {
  */
 function parseCodexLifecycleHookStateKey(key: string, sourcePaths: Set<string>): ParsedCodexLifecycleHookStateKey | null {
   for (const sourcePath of sourcePaths) {
-    const match = key.match(new RegExp(`^${escapeRegExp(sourcePath)}:(stop|subagent_stop):(\\d+):0$`));
+    const match = key.match(new RegExp(`^${escapeRegExp(sourcePath)}:(stop|subagent_stop|user_prompt_submit):(\\d+):0$`));
     if (match)
       return {
         sourcePath,
@@ -1677,7 +1684,7 @@ function removeCodexFlowLifecycleHookStateBlocks(lines: string[], configPath: st
     }
 
     if (remapped) {
-      const nextKey = codexHookStateKey(parsed.sourcePath, remapped.eventKey === "stop" ? "Stop" : "SubagentStop", remapped.groupIndex);
+      const nextKey = codexHookStateKey(parsed.sourcePath, remapped.eventKey, remapped.groupIndex);
       if (nextKey !== stateKey) {
         out.push(line.replace(/^(\s*\[hooks\.state\.)(.+)(\]\s*(?:#.*)?$)/, (_match, prefix, _rawKey, suffix) => `${prefix}${JSON.stringify(nextKey)}${suffix}`));
         changed = true;
@@ -1697,8 +1704,7 @@ function removeCodexFlowLifecycleHookStateBlocks(lines: string[], configPath: st
 /**
  * 中文说明：生成 Codex hook 信任状态 key。
  */
-function codexHookStateKey(configPath: string, eventName: "Stop" | "SubagentStop", groupIndex: number): string {
-  const eventKey = eventName === "Stop" ? "stop" : "subagent_stop";
+function codexHookStateKey(configPath: string, eventKey: CodexLifecycleHookEventKey, groupIndex: number): string {
   return `${configPath}:${eventKey}:${groupIndex}:0`;
 }
 
@@ -1732,9 +1738,9 @@ function stringifyCanonicalJson(value: unknown): string {
 /**
  * 中文说明：计算 Codex 新 hook 的 trusted_hash，与 Codex 当前 canonical JSON 逻辑保持一致。
  */
-function computeCodexLifecycleHookTrustedHash(eventName: "Stop" | "SubagentStop", spec: CodexHookCommandSpec): string {
+function computeCodexLifecycleHookTrustedHash(eventName: CodexLifecycleHookEventName, spec: CodexHookCommandSpec): string {
   const canonical = {
-    event_name: eventName === "Stop" ? "stop" : "subagent_stop",
+    event_name: CODEX_LIFECYCLE_HOOK_EVENT_KEYS[eventName],
     hooks: [
       {
         async: false,
@@ -1751,7 +1757,7 @@ function computeCodexLifecycleHookTrustedHash(eventName: "Stop" | "SubagentStop"
 /**
  * 中文说明：序列化单个 Codex lifecycle hook 块。
  */
-function renderCodexLifecycleHookBlock(eventName: "Stop" | "SubagentStop", spec: CodexHookCommandSpec): string[] {
+function renderCodexLifecycleHookBlock(eventName: CodexLifecycleHookEventName, spec: CodexHookCommandSpec): string[] {
   const lines = [
     `[[hooks.${eventName}]]`,
     `[[hooks.${eventName}.hooks]]`,
@@ -1779,27 +1785,21 @@ function appendCodexLifecycleHookBlocks(
   const lines = removedStates.lines;
   let changed = removedHooks.changed || removedStates.changed;
 
-  let stopGroupIndex = 0;
-  let subagentGroupIndex = 0;
+  const groupIndices = { stop: 0, subagent_stop: 0, user_prompt_submit: 0 };
   for (const line of lines) {
-    if (/^\s*\[\[hooks\.Stop\]\]\s*(?:#.*)?$/.test(String(line || ""))) stopGroupIndex += 1;
-    if (/^\s*\[\[hooks\.SubagentStop\]\]\s*(?:#.*)?$/.test(String(line || ""))) subagentGroupIndex += 1;
+    const match = String(line || "").match(/^\s*\[\[hooks\.(Stop|SubagentStop|UserPromptSubmit)\]\]\s*(?:#.*)?$/);
+    if (match) groupIndices[CODEX_LIFECYCLE_HOOK_EVENT_KEYS[match[1] as CodexLifecycleHookEventName]] += 1;
   }
 
   const blocks: string[] = [];
   const stateLines: string[] = [];
   const stateSourcePath = resolveCodexHookStateSourcePath(configPath);
-  if (support.supportsStop) {
-    const hash = computeCodexLifecycleHookTrustedHash("Stop", spec);
-    blocks.push(...renderCodexLifecycleHookBlock("Stop", spec), "");
-    stateLines.push(`[hooks.state.${JSON.stringify(codexHookStateKey(stateSourcePath, "Stop", stopGroupIndex))}]`);
-    stateLines.push(`trusted_hash = ${JSON.stringify(hash)}`);
-    stateLines.push("");
-  }
-  if (support.supportsSubagentStop) {
-    const hash = computeCodexLifecycleHookTrustedHash("SubagentStop", spec);
-    blocks.push(...renderCodexLifecycleHookBlock("SubagentStop", spec), "");
-    stateLines.push(`[hooks.state.${JSON.stringify(codexHookStateKey(stateSourcePath, "SubagentStop", subagentGroupIndex))}]`);
+  for (const [eventName, enabled] of [["Stop", support.supportsStop], ["SubagentStop", support.supportsSubagentStop], ["UserPromptSubmit", support.supportsUserPromptSubmit]] as const) {
+    if (!enabled) continue;
+    const eventKey = CODEX_LIFECYCLE_HOOK_EVENT_KEYS[eventName];
+    const hash = computeCodexLifecycleHookTrustedHash(eventName, spec);
+    blocks.push(...renderCodexLifecycleHookBlock(eventName, spec), "");
+    stateLines.push(`[hooks.state.${JSON.stringify(codexHookStateKey(stateSourcePath, eventKey, groupIndices[eventKey]))}]`);
     stateLines.push(`trusted_hash = ${JSON.stringify(hash)}`);
     stateLines.push("");
   }
@@ -1858,6 +1858,7 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
             ...support,
             supportsStop: true,
             supportsSubagentStop: installedLifecycleSupport.supportsSubagentStop,
+            supportsUserPromptSubmit: installedLifecycleSupport.supportsUserPromptSubmit,
           };
         const hookSpec = resolveCodexHookCommandSpec(configPath);
         const hookScriptReady = hookSpec ? await ensureCodexHookScript(hookSpec, source) : false;

@@ -632,7 +632,7 @@ type CompletionPreviewNormalizeOptions = {
 };
 
 type ExternalAgentCompletePayload = {
-  notificationKind?: "attention";
+  notificationKind?: "attention" | "started";
   providerId?: string;
   tabId?: string;
   envLabel?: string;
@@ -8800,7 +8800,7 @@ export default function CodexFlowManagerUI() {
     return () => { try { off && off(); } catch {} };
   }, [focusTabFromNotification]);
 
-  /** 核对外部完成事件归属后统一处理；会话编号与项目证据必须参与标签解析。 */
+  /** 核对外部生命周期事件归属后统一处理；会话编号与项目证据必须参与标签解析。 */
   function handleExternalAgentCompletion(payload: ExternalAgentCompletePayload): void {
     const providerId = String(payload?.providerId || "").trim().toLowerCase();
     if (providerId && providerId !== "codex" && providerId !== "gemini" && providerId !== "claude" && providerId !== "antigravity" && providerId !== "grok") return;
@@ -8827,6 +8827,20 @@ export default function CodexFlowManagerUI() {
     }
     const eventAt = Date.parse(payload?.timestamp || "");
     const currentTimer = agentTurnTimerByTabRef.current[resolvedTabId];
+    if (payload.notificationKind === "started") {
+      if (payload.completionKind === "subagent" || payload.agentId || payload.agentType) return;
+      if (Number.isFinite(eventAt) && currentTimer
+        && eventAt < (currentTimer.finishedAt || currentTimer.startedAt)) return;
+      clearPendingOscCompletion(resolvedTabId, "external-started");
+      delete resumeCompletionGuardByTabRef.current[resolvedTabId];
+      if (currentTimer?.status !== "working") {
+        delete completionSnapshotRef.current[resolvedTabId];
+        clearPendingForTab(resolvedTabId);
+        resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
+      }
+      startAgentTurnTimer(resolvedTabId);
+      return;
+    }
     if (providerId === "claude" && currentTimer?.status === "working" && Number.isFinite(eventAt)
       && eventAt < currentTimer.startedAt - 2000) {
       notifyLog(`externalCompletion skip tab=${resolvedTabId} reason=stale-claude-turn`);
@@ -8858,7 +8872,7 @@ export default function CodexFlowManagerUI() {
     handleAgentCompletion(resolvedTabId, preview, "external", normalizeOptions);
   }
 
-  // 监听主进程转发的外部完成通知（Codex/Gemini/Claude/Antigravity/Grok，JSONL 桥接）
+  // 监听主进程转发的开始、完成与等待输入事件（JSONL 桥接）。
   useEffect(() => {
     let off: (() => void) | undefined;
     try {

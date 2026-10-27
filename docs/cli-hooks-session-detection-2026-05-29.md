@@ -111,3 +111,19 @@ CodexFlow 当前 Gemini 逻辑写 `AfterAgent` hook 并监听 JSONL，是正确�
 - Gemini：使用 `AfterAgent` hook。
 - `SubagentStop` 通知默认关闭；开启后通知内容会明确标记“子代理”，并尽量带 `agent_type` / `agent_id`。
 - `SubagentStop` 不结束主任务计时、不增加主任务完成徽标、不触发自动提交。
+
+## 终端直接提交时的开始检测（2026-10-27 补充）
+
+直接在 CLI 终端输入请求，不会经过 CodexFlow 输入框的发送入口，因此需要准确的开始钩子来启动 working（工作中）计时。
+
+| 引擎 | 开始钩子 | 接入条件 |
+| --- | --- | --- |
+| Codex | `UserPromptSubmit` | CLI `>= 0.117.0`；旧版不新增，版本探测失败时只保留已安装的钩子 |
+| Claude Code | `UserPromptSubmit` | 用户提交请求；带子代理编号或类型的事件忽略 |
+| Gemini CLI | `BeforeAgent` | 一轮请求开始；不使用每次模型调用或工具调用事件 |
+| Grok | `UserPromptSubmit` | 接收 `user_prompt_submit`，忽略带子代理编号或类型的事件 |
+| Antigravity | 不新增 | 尚无足够证据确认准确的开始事件 |
+
+源码依据：Codex 的 `codex-rs/core/src/hook_runtime.rs`、`codex-rs/hooks/src/events/user_prompt_submit.rs` 与 `schema.rs`；Gemini 的 `docs/hooks/reference.md`、`packages/core/src/core/client.ts`；Claude 的 `plugins/plugin-dev/skills/hook-development/SKILL.md`；Grok 的 `crates/codegen/xai-grok-hooks/src/event.rs` 与 `xai-grok-shell/src/session/acp_session_impl/turn.rs`。Codex 的引入提交为 `6fef421654`，已确认 `rust-v0.117.0` 包含该事件。
+
+开始事件复用现有通知文件和跨进程通道，使用独立的 `notificationKind: "started"`，不记录请求正文，也不触发完成通知、铃声或自动提交。重复开始保留当前计时起点；上一轮已经结束时，清理旧错误、重试次数和完成标记后开始新一轮。会话启动、子代理启动与工具调用均不作为主任务开始依据。

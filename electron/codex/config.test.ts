@@ -334,6 +334,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain("[[hooks.Stop]]");
       expect(body).toContain("[[hooks.SubagentStop]]");
+      expect(body).toContain("[[hooks.UserPromptSubmit]]");
       expect(body).toContain('notifications = ["agent-turn-complete", "approval-requested", "plan-mode-prompt", "async-question"]');
       expect(body).toContain('notification_method = "osc9"');
       expect(body).toContain("codexflow_lifecycle_notify.cjs");
@@ -399,7 +400,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       await mod.ensureAllCodexNotifications();
 
       const body = readCodexConfigToml(home);
-      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(2);
+      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(3);
       expect((body.match(/:stop:0:0"/g) || []).length).toBe(1);
       expect((body.match(/:subagent_stop:0:0"/g) || []).length).toBe(1);
       expect(body).not.toContain("sha256:duplicate");
@@ -497,7 +498,57 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain("[[hooks.Stop]]");
       expect(body).not.toContain("[[hooks.SubagentStop]]");
+      expect(body).not.toContain("[[hooks.UserPromptSubmit]]");
       expect(body).not.toContain("notify = ");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("Codex 0.117 起注册提交钩子，重复维护保留用户钩子与信任状态，降级时清理自身钩子", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const configPath = path.join(home, ".codex", "config.toml");
+      const userState = `[hooks.state.${JSON.stringify(`${configPath}:user_prompt_submit:0:0`)}]`;
+      writeCodexConfigToml(home, [
+        "[[hooks.UserPromptSubmit]]", "[[hooks.UserPromptSubmit.hooks]]",
+        'type = "command"', 'command = "node user_submit.js"', "",
+        userState, 'trusted_hash = "sha256:user"', "",
+      ].join("\n"));
+      const mod = await loadConfigModule("codex 0.117.0");
+      await mod.ensureAllCodexNotifications();
+      const first = readCodexConfigToml(home);
+      await mod.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(first);
+      expect(first).toContain('command = "node user_submit.js"');
+      expect(first).toContain(userState);
+      expect(first).toContain('trusted_hash = "sha256:user"');
+      expect((first.match(/\[\[hooks\.UserPromptSubmit\]\]/g) || []).length).toBe(2);
+      expect((first.match(/:user_prompt_submit:1:0"/g) || []).length).toBe(1);
+
+      const scriptPath = path.join(home, ".codex", "codexflow_lifecycle_notify.cjs");
+      for (const extra of [{}, { agent_id: "child" }, { agent_type: "worker" }]) {
+        const result = spawnSync(process.execPath, [scriptPath], {
+          input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "session-example", turn_id: "turn-example", prompt: "不应写入通知", ...extra }),
+          env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+        });
+        expect(result.status).toBe(0);
+        expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+      }
+      const event = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+      expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", threadId: "session-example", turnId: "turn-example", preview: "" });
+      expect(event).not.toHaveProperty("prompt");
+
+      const unknown = await loadConfigModule("codex unknown");
+      await unknown.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(first);
+
+      const downgraded = await loadConfigModule("codex 0.116.0");
+      await downgraded.ensureAllCodexNotifications();
+      const body = readCodexConfigToml(home);
+      expect((body.match(/\[\[hooks\.UserPromptSubmit\]\]/g) || []).length).toBe(1);
+      expect(body).toContain(userState);
+      expect(body).not.toContain(":user_prompt_submit:1:0");
     } finally {
       cleanup();
     }
@@ -528,6 +579,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       expect(body).toContain("[[hooks.Stop]]");
       expect(body).toContain("[[hooks.SubagentStop]]");
       expect(body).toContain("codexflow_lifecycle_notify.cjs");
+      expect(body).not.toContain("[[hooks.UserPromptSubmit]]");
       expect(body).not.toContain("codexflow_after_agent_notify.ps1");
       expect(body).not.toContain("notify = ");
     } finally {
