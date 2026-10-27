@@ -298,6 +298,13 @@ function writeOscToControllingTty(oscText) {
 
 const raw = safeReadStdin();
 const data = safeParseJson(raw) || {};
+if (data.hook_event_name === "UserPromptSubmit") {
+  if (!data.agent_id && !data.agent_type) {
+    appendNotifyLine({ ...buildNotifyPayload({ sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "started" });
+  }
+  try { process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true })); } catch {}
+  process.exit(0);
+}
 if (data.hook_event_name === "Notification" || data.hook_event_name === "PreToolUse") {
   const isQuestion = data.hook_event_name === "PreToolUse" && data.tool_name === "AskUserQuestion";
   const isPrompt = data.hook_event_name === "Notification" && /^(permission_prompt|elicitation_dialog)$/.test(data.notification_type || "");
@@ -505,7 +512,7 @@ function ensureClaudeHooks(groups: HookGroup[], command: string, matcher = ""): 
 }
 
 /**
- * 中文说明：确保 Claude settings.json 含有 CodexFlow 的 Stop hook 配置。
+ * 确保 Claude 设置包含开始、完成与等待输入钩子。
  */
 function ensureClaudeSettings(raw: any, command: string): { next: any; changed: boolean } {
   const base = raw && typeof raw === "object" ? { ...raw } : {};
@@ -516,7 +523,7 @@ function ensureClaudeSettings(raw: any, command: string): { next: any; changed: 
   if (!Array.isArray(hooks.Stop)) hooks.Stop = [];
   hooks.Stop = nextGroups;
   let attentionChanged = false;
-  for (const [event, matcher] of [["PreToolUse", "^AskUserQuestion$"], ["Notification", "^(permission_prompt|elicitation_dialog)$"]]) {
+  for (const [event, matcher] of [["UserPromptSubmit", ""], ["PreToolUse", "^AskUserQuestion$"], ["Notification", "^(permission_prompt|elicitation_dialog)$"]]) {
     const result = ensureClaudeHooks(Array.isArray(hooks[event]) ? hooks[event] : [], command, matcher);
     hooks[event] = result.groups;
     attentionChanged = attentionChanged || result.changed;
@@ -576,7 +583,7 @@ export async function ensureAllClaudeNotifications(): Promise<void> {
 }
 
 type ClaudeNotifyEntry = {
-  notificationKind?: "attention";
+  notificationKind?: "attention" | "started";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -710,7 +717,7 @@ async function readClaudeNotifyEntries(source: ClaudeNotifySource): Promise<Clau
  * 中文说明：将 Claude 通知事件转发给渲染进程，并用 transcriptPath 触发精确历史刷新。
  */
 function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
-  if (entry.notificationKind === "attention" && !String(entry.tabId || "").trim()) return;
+  if (entry.notificationKind && !String(entry.tabId || "").trim()) return;
   const win = claudeNotifyWindowGetter ? claudeNotifyWindowGetter() : null;
   try {
     requestHistoryFastRefresh({
@@ -725,7 +732,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
   const providerId = String(entry.providerId || "claude").toLowerCase();
   if (providerId && providerId !== "claude") return;
   const payload: {
-    notificationKind?: "attention";
+    notificationKind?: "attention" | "started";
     providerId: "claude";
     tabId: string;
     envLabel: string;
@@ -744,6 +751,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
     threadId: String(entry.sessionId || "").trim(),
   };
   if (entry.notificationKind === "attention") payload.notificationKind = "attention";
+  if (entry.notificationKind === "started") payload.notificationKind = "started";
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {

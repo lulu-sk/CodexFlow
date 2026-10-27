@@ -179,6 +179,7 @@ function buildHookConfig(command: string): string {
   return `${JSON.stringify({
     hooks: {
       Stop: [{ hooks: [handler] }],
+      UserPromptSubmit: [{ hooks: [handler] }],
       SubagentStop: [{ hooks: [handler] }],
       Notification: [{ matcher: "^permission_prompt$", hooks: [handler] }],
       PreToolUse: [{ matcher: "^(ask_user_question|AskUserQuestion)$", hooks: [handler] }],
@@ -382,9 +383,11 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
   if (providerId !== "grok") return;
   const hookEventName = String(record.event.hookEventName || "").trim().toLowerCase();
   const completionKind = resolveGrokCompletionKind(record.event);
+  const started = hookEventName === "user_prompt_submit" || hookEventName === "userpromptsubmit";
+  if (started && (resolveGrokAgentType(record.event) || record.event.subagentId || record.event.agentId)) return;
   const attention = (hookEventName === "notification" && record.event.notificationType === "permission_prompt")
     || ((hookEventName === "pre_tool_use" || hookEventName === "pretooluse") && /^(ask_user_question|AskUserQuestion)$/.test(record.event.toolName || ""));
-  if (!completionKind && !attention) return;
+  if (!completionKind && !attention && !started) return;
 
   try {
     requestHistoryFastRefresh({
@@ -409,8 +412,9 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
     providerId: "grok" as const,
     tabId: String(record.tabId || ""),
     envLabel: String(record.envLabel || ""),
-    preview: normalizePreview(attention ? record.event.message || "Grok needs your response or approval." : record.event.lastAssistantMessage),
+    preview: started ? "" : normalizePreview(attention ? record.event.message || "Grok needs your response or approval." : record.event.lastAssistantMessage),
     ...(attention ? { notificationKind: "attention" as const } : {}),
+    ...(started ? { notificationKind: "started" as const } : {}),
     timestamp,
     eventId: `${sessionId || "grok"}-${hookEventName}-${timestamp}`,
     threadId: sessionId.trim(),

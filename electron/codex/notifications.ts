@@ -17,6 +17,7 @@ const CODEX_SUBAGENT_DUPLICATE_WINDOW_MS = 8_000;
 const CODEX_RECENT_SUBAGENT_MAX = 32;
 
 type CodexNotifyEntry = {
+  notificationKind?: "started";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -43,6 +44,7 @@ type CodexNotifySource = {
 };
 
 type CodexNotifyPayload = {
+  notificationKind?: "started";
   providerId: "codex";
   tabId: string;
   envLabel: string;
@@ -319,6 +321,13 @@ function buildCodexNotifyDispatch(entry: CodexNotifyEntry, now = Date.now(), sou
 
   if (stateDecision.dropReason)
     return { payload, dropReason: stateDecision.dropReason };
+
+  if (entry.notificationKind === "started" && hookEventName === "UserPromptSubmit") {
+    if (payload.completionKind === "subagent" || agentId || agentType)
+      return { payload, dropReason: "subagent-start" };
+    payload.notificationKind = "started";
+    return { payload };
+  }
 
   if (isLegacyNotify && isDuplicateRecentCodexSubagentNotify(payload, now))
     return { payload, dropReason: "duplicate-subagent-legacy" };

@@ -61,6 +61,30 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     expect(script).not.toContain('"CONOUT$"');
   });
 
+  it("开始钩子保留用户配置且重复安装稳定，实际脚本只发开始事件", async () => {
+    const root = createTempDir("gemini-start-");
+    tempDirs.push(root);
+    const settingsPath = path.join(root, "settings.json");
+    const custom = { hooks: [{ type: "command", command: "custom-before" }] };
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { BeforeAgent: [custom] } }), "utf8");
+    const mod = await loadGeminiNotificationsModule(root);
+    await mod.ensureAllGeminiNotifications();
+    const first = fs.readFileSync(settingsPath, "utf8");
+    await mod.ensureAllGeminiNotifications();
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
+    expect(JSON.parse(first).hooks.BeforeAgent).toHaveLength(2);
+    expect(JSON.parse(first).hooks.BeforeAgent[0]).toEqual(custom);
+    const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_after_agent_notify.js")], {
+      input: JSON.stringify({ hook_event_name: "BeforeAgent", session_id: "session-example", prompt: "不应写入通知" }),
+      env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+    });
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+    expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
+    expect(event).not.toHaveProperty("prompt");
+  });
+
   it("读取已有 hook 脚本失败时不应改写 settings.json", async () => {
     const root = createTempDir("gemini-notify-script-read-error-");
     tempDirs.push(root);

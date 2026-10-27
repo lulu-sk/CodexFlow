@@ -2,6 +2,13 @@ import { afterEach, describe, expect, it } from "vitest";
 import { __testing } from "./notifications";
 
 describe("electron/codex/notifications（子代理 legacy notify 防重）", () => {
+  it("提交事件完整转发开始类型，子代理提交不得启动主任务", () => {
+    const entry = { tabId: "tab-1", notificationKind: "started" as const, hookEventName: "UserPromptSubmit", threadId: "main-session", turnId: "turn-1" };
+    expect(__testing.buildCodexNotifyDispatch(entry).payload).toMatchObject({ notificationKind: "started", threadId: "main-session", turnId: "turn-1" });
+    expect(__testing.buildCodexNotifyDispatch({ ...entry, agentId: "child" }).dropReason).toBe("subagent-start");
+    __testing.setCodexNotifyStateDecisionReader(() => ({ completionKind: "subagent", agentId: "child" }));
+    expect(__testing.buildCodexNotifyDispatch(entry).dropReason).toBe("subagent-start");
+  });
   afterEach(() => {
     __testing.resetCodexNotifyDedupeState();
     __testing.setCodexNotifyStateDecisionReader();

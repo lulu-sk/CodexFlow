@@ -67,6 +67,7 @@ describe("electron/grok/notifications", () => {
     const stopHandler = config.hooks.Stop[0].hooks[0];
     const subagentHandler = config.hooks.SubagentStop[0].hooks[0];
     expect(stopHandler).toEqual(subagentHandler);
+    expect(config.hooks.UserPromptSubmit).toEqual([{ hooks: [stopHandler] }]);
     expect(stopHandler).toMatchObject({ type: "command", timeout: 5 });
     expect(stopHandler.command).toContain("codexflow-notify.ps1");
     expect(config.hooks.Notification).toEqual([{ matcher: "^permission_prompt$", hooks: [stopHandler] }]);

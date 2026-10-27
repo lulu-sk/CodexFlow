@@ -70,6 +70,58 @@ function readRuntimeSource(): string {
 
 const runtimeSource = readRuntimeSource();
 
+describe("外部开始钩子实际调用链", () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each(["codex", "claude", "gemini", "grok"])("%s 终端提交启动计时，重复事件保持起点且没有完成副作用", async (providerId) => {
+    const ctx = createRuntime(providerId);
+    delete ctx.timers.current.tab;
+    const event = { providerId, tabId: "tab", threadId: "work-session", notificationKind: "started", timestamp: new Date().toISOString() };
+    ctx.runtime.handleExternalAgentCompletion(event);
+    expect(ctx.timers.current.tab.status).toBe("working");
+    const startedAt = ctx.timers.current.tab.startedAt;
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.handleExternalAgentCompletion(event);
+    expect(ctx.timers.current.tab.startedAt).toBe(startedAt);
+    expect(ctx.notify).not.toHaveBeenCalled();
+    expect(ctx.chime).not.toHaveBeenCalled();
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+    expect(ctx.histories.current.tab).toBeUndefined();
+  });
+
+  it("已完成后可从终端开启新一轮，过期、子代理与无法归属的事件不启动计时", async () => {
+    const ctx = createRuntime();
+    ctx.runtime.completeAgentTurnTimer("tab");
+    const finished = ctx.timers.current.tab;
+    const event = { providerId: "codex", tabId: "tab", threadId: "work-session", notificationKind: "started" };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date(finished.startedAt - 1).toISOString() });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, completionKind: "subagent" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, agentId: "child" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, tabId: "missing", threadId: "missing-session" });
+    expect(ctx.timers.current.tab).toBe(finished);
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date().toISOString() });
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.timers.current.tab.startedAt).toBeGreaterThan(finished.finishedAt);
+    expect(ctx.histories.current.tab).toHaveLength(1);
+    expect(ctx.notify).not.toHaveBeenCalled();
+  });
+
+  it("失败后从终端重新提交，清除旧错误、重试次数和完成去重记录", () => {
+    const ctx = createRuntime();
+    ctx.timers.current.tab.status = "failed";
+    ctx.scans.current.tab.autoContinueAttempts = 3;
+    ctx.scans.current.tab.turnOutputText = ERROR;
+    ctx.snapshots.current.tab = { preview: "旧回复", ts: Date.now() - 1000 };
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", threadId: "work-session", notificationKind: "started" });
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.scans.current.tab).toMatchObject({ turn: 2, autoContinueAttempts: 0, turnOutputText: "", currentPrompt: "" });
+    expect(ctx.snapshots.current.tab).toBeUndefined();
+    expect(ctx.notify).not.toHaveBeenCalled();
+  });
+});
+
 describe("Claude 完成与 goal 续跑实际调用链", () => {
   const idle = "任务完成。\n────────────────\n❯ \n────────────────\n⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents";
   const busy = `${idle} · esc to interrupt`;
@@ -359,7 +411,7 @@ function createRuntime(providerId = "codex") {
     normalizeCompletionPreview: (value: string) => value.trim(),
     isEquivalentCompletionPreview: (a: string, b: string) => a === b,
     shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion,
-    clearPendingOscCompletion: vi.fn(), consumeResumeCompletionGuardIfNeeded: () => false,
+    clearPendingOscCompletion: vi.fn(), consumeResumeCompletionGuardIfNeeded: () => false, resumeCompletionGuardByTabRef: { current: {} },
     shouldEnableAgentTimerForProvider: () => true, notificationPrefsRef: { current: { sound: true } },
     playCompletionChime: chime, enqueueAutoCommit: autoCommit, tabProjectRef: { current: { tab: "project" } },
     emitCodexRateRefresh: vi.fn(), emitClaudeUsageRefresh: vi.fn(), emitGeminiUsageRefresh: vi.fn(),
