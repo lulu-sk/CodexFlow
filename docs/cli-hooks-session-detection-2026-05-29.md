@@ -122,8 +122,16 @@ CodexFlow 当前 Gemini 逻辑写 `AfterAgent` hook 并监听 JSONL，是正确�
 | Claude Code | `UserPromptSubmit` | 用户提交请求；带子代理编号或类型的事件忽略 |
 | Gemini CLI | `BeforeAgent` | 一轮请求开始；不使用每次模型调用或工具调用事件 |
 | Grok | `UserPromptSubmit` | 接收 `user_prompt_submit`，忽略带子代理编号或类型的事件 |
-| Antigravity | 不新增 | 尚无足够证据确认准确的开始事件 |
+| Antigravity | 不新增 | 官方已列出的事件中，没有准确的每轮用户提交事件；`SessionStart` 仅会话启动，`PreInvocation` 是每次模型调用前 |
 
 源码依据：Codex 的 `codex-rs/core/src/hook_runtime.rs`、`codex-rs/hooks/src/events/user_prompt_submit.rs` 与 `schema.rs`；Gemini 的 `docs/hooks/reference.md`、`packages/core/src/core/client.ts`；Claude 的 `plugins/plugin-dev/skills/hook-development/SKILL.md`；Grok 的 `crates/codegen/xai-grok-hooks/src/event.rs` 与 `xai-grok-shell/src/session/acp_session_impl/turn.rs`。Codex 的引入提交为 `6fef421654`，已确认 `rust-v0.117.0` 包含该事件。
 
 开始事件复用现有通知文件和跨进程通道，使用独立的 `notificationKind: "started"`，不记录请求正文，也不触发完成通知、铃声或自动提交。重复开始保留当前计时起点；上一轮已经结束时，清理旧错误、重试次数和完成标记后开始新一轮。会话启动、子代理启动与工具调用均不作为主任务开始依据。
+
+### Antigravity 官方文档核对
+
+截至本次核对，[官方 Hooks 文档](https://antigravity.google/docs/hooks/) 同时覆盖 App、CLI 和 IDE，列出的事件为 `SessionStart`、`PreToolUse`、`PostToolUse`、`PreInvocation`、`PostInvocation`、`Stop`，没有列出 `UserPromptSubmit` 或 `BeforeAgent`。
+
+`SessionStart` 明确只在新会话开始时触发一次，无法覆盖后续每轮请求。`PreInvocation` 在每次模型调用前触发，其 `invocationNum` 仅定义为从 0 开始的模型调用序号，未说明是否在每轮用户请求时归零；文档也未给出区分主任务与子代理的输入字段。因此不使用这些事件推断主任务开始，避免内部调用误触发工作中状态。
+
+CLI 全局配置位置是 `~/.gemini/config/hooks.json`；`~/.gemini/antigravity-cli/settings.json` 中的钩子不会加载。可用 [`/hooks` 命令](https://antigravity.google/docs/cli/reference/) 检查实际加载的钩子。[官方更新日志](https://antigravity.google/docs/changelog/) 还记录过 `/btw` 侧边提问误运行用户钩子的修复，说明实际触发范围仍需按版本验证。
