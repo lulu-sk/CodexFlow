@@ -12,6 +12,7 @@ import { requestHistoryFastRefresh } from "../historyReconciler";
 const CLAUDE_HOOK_FILENAME = "codexflow_stop_notify.js";
 const CLAUDE_HOOK_TIMEOUT_MS = 5000;
 const CLAUDE_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
+const CLAUDE_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const CLAUDE_NOTIFY_POLL_INTERVAL_MS = 1200;
 const CLAUDE_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 
@@ -92,14 +93,16 @@ function logInfo(message) {
  */
 function appendNotifyLine(payload) {
   try {
+    // 开始事件单独存放，避免共用配置的旧版程序将它误当作完成。
+    const notifyPath = payload.notificationKind === "started" ? path.join(__dirname, "${CLAUDE_START_NOTIFY_FILENAME}") : NOTIFY_PATH;
     const line = JSON.stringify(payload || {}) + "\n";
     try {
-      const st = fs.statSync(NOTIFY_PATH);
+      const st = fs.statSync(notifyPath);
       if (st && typeof st.size === "number" && st.size > NOTIFY_MAX_BYTES) {
-        fs.writeFileSync(NOTIFY_PATH, "", "utf8");
+        fs.writeFileSync(notifyPath, "", "utf8");
       }
     } catch {}
-    fs.appendFileSync(NOTIFY_PATH, line, "utf8");
+    fs.appendFileSync(notifyPath, line, "utf8");
     return true;
   } catch {
     return false;
@@ -615,7 +618,7 @@ let claudeNotifyBridgeGeneration = 0;
 async function listClaudeNotifyFiles(): Promise<string[]> {
   try {
     const roots = await getClaudeRootCandidatesFastAsync();
-    return roots.map((root) => path.join(root.path, "hooks", CLAUDE_NOTIFY_FILENAME));
+    return roots.flatMap((root) => [CLAUDE_NOTIFY_FILENAME, CLAUDE_START_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name)));
   } catch (error) {
     logClaudeNotification(`list notify files failed: ${String(error)}`);
     return [];

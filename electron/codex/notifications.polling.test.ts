@@ -46,6 +46,20 @@ async function appendCompletion(file: string, eventId: string): Promise<void> {
 }
 
 describe("Codex 通知来源独立轮询", () => {
+  it.each(["localFile", "remoteFile"] as const)("%s 的独立开始文件完整转发，完成文件继续兼容旧通知", async (source) => {
+    const bridge = await createBridge();
+    await startCodexNotificationBridge(() => bridge.window);
+    const startFile = path.join(path.dirname(bridge[source]), "codexflow_start_notify.jsonl");
+    await fs.appendFile(startFile, `${JSON.stringify({ tabId: "tab-1", eventId: "start", notificationKind: "started", hookEventName: "UserPromptSubmit", threadId: "session-1", turnId: "turn-1" })}\n`, "utf8");
+    await __testing.pollCodexNotifyFiles();
+    expect(bridge.send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "start", notificationKind: "started", threadId: "session-1", turnId: "turn-1" }));
+    expect(await fs.readFile(bridge[source], "utf8")).toBe("");
+    await appendCompletion(bridge[source], "complete");
+    await __testing.pollCodexNotifyFiles();
+    expect(bridge.send).toHaveBeenCalledTimes(2);
+    expect(bridge.send).toHaveBeenLastCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "complete", completionKind: "agent" }));
+  });
+
   it("远端根目录发现失败不能移除已经就绪的本地来源", async () => {
     const { localFile, send, window } = await createBridge();
     discovery.mockRejectedValueOnce(new Error("remote discovery unavailable"));

@@ -11,6 +11,7 @@ import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const GEMINI_HOOK_FILENAME = "codexflow_after_agent_notify.js";
 const GEMINI_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
+const GEMINI_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const GEMINI_HOOK_TIMEOUT_MS = 8000;
 const GEMINI_NOTIFY_POLL_INTERVAL_MS = 1200;
 const GEMINI_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
@@ -94,14 +95,16 @@ function logInfo(message) {
  */
 function appendNotifyLine(payload) {
   try {
+    // 开始事件单独存放，避免共用配置的旧版程序将它误当作完成。
+    const notifyPath = payload.notificationKind === "started" ? path.join(__dirname, "${GEMINI_START_NOTIFY_FILENAME}") : NOTIFY_PATH;
     const line = JSON.stringify(payload || {}) + "\n";
     try {
-      const st = fs.statSync(NOTIFY_PATH);
+      const st = fs.statSync(notifyPath);
       if (st && typeof st.size === "number" && st.size > NOTIFY_MAX_BYTES) {
-        fs.writeFileSync(NOTIFY_PATH, "", "utf8");
+        fs.writeFileSync(notifyPath, "", "utf8");
       }
     } catch {}
-    fs.appendFileSync(NOTIFY_PATH, line, "utf8");
+    fs.appendFileSync(notifyPath, line, "utf8");
     return true;
   } catch {
     return false;
@@ -733,7 +736,7 @@ async function listGeminiNotifyFiles(): Promise<string[]> {
       if (root) rootCandidates.push(root);
     }
     const roots = dedupeGeminiRoots(rootCandidates);
-    return roots.map((root) => path.join(root.path, "hooks", GEMINI_NOTIFY_FILENAME));
+    return roots.flatMap((root) => [GEMINI_NOTIFY_FILENAME, GEMINI_START_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name)));
   } catch (error) {
     logGeminiNotification(`list notify files failed: ${String(error)}`);
     return [];

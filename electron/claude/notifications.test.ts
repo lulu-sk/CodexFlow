@@ -139,7 +139,8 @@ describe("electron/claude/notifications（多行预览保真）", () => {
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
     }
-    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+    expect(fs.existsSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"))).toBe(false);
+    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), "utf8").trim());
     expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
     expect(event).not.toHaveProperty("prompt");
   });

@@ -11,6 +11,7 @@ import { requestHistoryFastRefresh } from "../historyReconciler";
 import { getCodexNotifyStateDecision, type CodexNotifyStateDecision, type CodexNotifyStateEntry } from "./notifyState";
 
 const CODEX_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
+const CODEX_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const CODEX_NOTIFY_POLL_INTERVAL_MS = 250;
 const CODEX_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 const CODEX_SUBAGENT_DUPLICATE_WINDOW_MS = 8_000;
@@ -109,11 +110,11 @@ async function listCodexNotifyFiles(): Promise<string[]> {
     const roots = await getCodexRootsFastAsync();
     const candidates: string[] = [];
     if (roots?.windowsCodex) {
-      candidates.push(path.join(roots.windowsCodex, CODEX_NOTIFY_FILENAME));
+      candidates.push(...[CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(roots.windowsCodex, name)));
     }
     for (const item of roots?.wsl || []) {
       if (!item?.codexUNC) continue;
-      candidates.push(path.join(item.codexUNC, CODEX_NOTIFY_FILENAME));
+      candidates.push(...[CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(item.codexUNC, name)));
     }
     return dedupePaths(candidates);
   } catch (error) {
@@ -445,7 +446,7 @@ async function pollCodexNotifyFiles(): Promise<void> {
  */
 export async function startCodexNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
   const generation = codexNotifyBridgeGeneration;
-  const localPath = path.join(os.homedir(), ".codex", CODEX_NOTIFY_FILENAME);
+  const localPaths = [CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(os.homedir(), ".codex", name));
   codexNotifyWindowGetter = getWindow;
   if (!codexNotifyTimer) {
     codexNotifyTimer = setInterval(() => {
@@ -455,10 +456,10 @@ export async function startCodexNotificationBridge(getWindow: () => BrowserWindo
   // 本地来源不依赖 WSL 探测；先保留现有来源并建立本地偏移，避免启动期间漏收。
   await syncCodexNotifySources(dedupePaths([
     ...Array.from(codexNotifySources.values(), (source) => source.filePath),
-    localPath,
+    ...localPaths,
   ]), generation);
   if (generation !== codexNotifyBridgeGeneration) return;
-  const paths = dedupePaths([localPath, ...await listCodexNotifyFiles()]);
+  const paths = dedupePaths([...localPaths, ...await listCodexNotifyFiles()]);
   if (generation !== codexNotifyBridgeGeneration) return;
   await syncCodexNotifySources(paths, generation);
   if (generation !== codexNotifyBridgeGeneration) return;

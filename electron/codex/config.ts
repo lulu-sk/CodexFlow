@@ -23,6 +23,7 @@ const DOTTED_TUI_NOTIFICATION_METHOD_KEY = "tui.notification_method";
 const CODEX_NOTIFY_SH_FILENAME = "codexflow_after_agent_notify.sh";
 const CODEX_NOTIFY_PS1_FILENAME = "codexflow_after_agent_notify.ps1";
 const CODEX_NOTIFY_JSONL_FILENAME = "codexflow_after_agent_notify.jsonl";
+const CODEX_START_NOTIFY_JSONL_FILENAME = "codexflow_start_notify.jsonl";
 const CODEX_HOOK_JS_FILENAME = "codexflow_lifecycle_notify.cjs";
 const CODEX_NOTIFY_FILE_MAX_BYTES = 512 * 1024;
 const CODEX_NOTIFY_ENV_TAB_ID = "CODEXFLOW_NOTIFY_TAB_ID";
@@ -229,7 +230,6 @@ const CODEX_HOOK_JS_SCRIPT = [
   "const path = require('node:path');",
   "",
   "const maxBytes = " + String(CODEX_NOTIFY_FILE_MAX_BYTES) + ";",
-  "const notifyPath = path.join(__dirname, '" + CODEX_NOTIFY_JSONL_FILENAME + "');",
   "const tabId = String(process.env." + CODEX_NOTIFY_ENV_TAB_ID + " || '');",
   "if (!tabId.trim()) {",
   "  try { fs.writeSync(1, JSON.stringify({ continue: true, suppressOutput: true })); } catch {}",
@@ -258,6 +258,8 @@ const CODEX_HOOK_JS_SCRIPT = [
   "}",
   "",
   "function appendNotifyLine(payload) {",
+  "  // 开始事件单独存放，避免共用配置的旧版程序将它误当作完成。",
+  "  const notifyPath = path.join(__dirname, payload.notificationKind === 'started' ? '" + CODEX_START_NOTIFY_JSONL_FILENAME + "' : '" + CODEX_NOTIFY_JSONL_FILENAME + "');",
   "  try {",
   "    if (fs.existsSync(notifyPath)) {",
   "      const stat = fs.statSync(notifyPath);",

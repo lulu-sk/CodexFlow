@@ -126,7 +126,9 @@ CodexFlow 当前 Gemini 逻辑写 `AfterAgent` hook 并监听 JSONL，是正确�
 
 源码依据：Codex 的 `codex-rs/core/src/hook_runtime.rs`、`codex-rs/hooks/src/events/user_prompt_submit.rs` 与 `schema.rs`；Gemini 的 `docs/hooks/reference.md`、`packages/core/src/core/client.ts`；Claude 的 `plugins/plugin-dev/skills/hook-development/SKILL.md`；Grok 的 `crates/codegen/xai-grok-hooks/src/event.rs` 与 `xai-grok-shell/src/session/acp_session_impl/turn.rs`。Codex 的引入提交为 `6fef421654`，已确认 `rust-v0.117.0` 包含该事件。
 
-开始事件复用现有通知文件和跨进程通道，使用独立的 `notificationKind: "started"`，不记录请求正文，也不触发完成通知、铃声或自动提交。重复开始保留当前计时起点；上一轮已经结束时，清理旧错误、重试次数和完成标记后开始新一轮。会话启动、子代理启动与工具调用均不作为主任务开始依据。
+开始事件复用现有跨进程通道，使用独立的 `notificationKind: "started"`，不记录请求正文，也不触发完成通知、铃声或自动提交。重复开始保留当前计时起点；上一轮已经结束时，清理旧错误、重试次数和完成标记后开始新一轮。会话启动、子代理启动与工具调用均不作为主任务开始依据。
+
+2026-10-29 修复新旧程序混用的兼容问题：Codex、Claude、Gemini 将开始事件写入独立的 `codexflow_start_notify.jsonl`，完成与等待输入事件继续使用原文件。旧程序不认识开始类型且会丢弃该字段，开始事件若进入旧文件，就会造成刚发送便显示完成。新程序同时监听两个文件，并兼容此前写在完成文件里的开始事件。Grok 的旧版桥接会拒绝未知事件，继续使用原文件。钩子脚本由多个版本共用，后续新增事件也必须检查旧版读取行为，不能只靠新字段隔离语义。
 
 ### Antigravity 官方文档核对
 

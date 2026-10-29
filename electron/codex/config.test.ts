@@ -552,9 +552,18 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
         expect(result.status).toBe(0);
         expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
       }
-      const event = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+      expect(fs.existsSync(path.join(home, ".codex", "codexflow_after_agent_notify.jsonl"))).toBe(false);
+      const event = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_start_notify.jsonl"), "utf8").trim());
       expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", threadId: "session-example", turnId: "turn-example", preview: "" });
       expect(event).not.toHaveProperty("prompt");
+      const stopped = spawnSync(process.execPath, [scriptPath], {
+        input: JSON.stringify({ hook_event_name: "Stop", session_id: "session-example", turn_id: "turn-example", last_assistant_message: "已完成检查" }),
+        env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(stopped.status).toBe(0);
+      const completion = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
+      expect(completion).toMatchObject({ hookEventName: "Stop", completionKind: "agent", preview: "已完成检查" });
+      expect(completion).not.toHaveProperty("notificationKind");
 
       const unknown = await loadConfigModule("codex unknown");
       await unknown.ensureAllCodexNotifications();
