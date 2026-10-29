@@ -8544,11 +8544,14 @@ export default function CodexFlowManagerUI() {
     applyPending(next);
   }, [acknowledgeAgentTurnFailure, activeTabId]);
 
-  useEffect(() => {
+  /** 同步终端绑定；全局已无标签页的终端必须关闭，转移到其他窗口的终端继续保留。 */
+  useEffect(function reconcileConsolePtyBindings() {
+    const allTabIds = new Set<string>();
     const visibleTabIds = new Set<string>();
     const hydrateEntries: Array<{ tabId: string; ptyId: string }> = [];
     for (const list of Object.values(tabsByProject || {})) {
       for (const tab of list || []) {
+        allTabIds.add(tab.id);
         if (!isTabOwnedByWindow(tab, currentWindowId)) continue;
         visibleTabIds.add(tab.id);
         const ptyId = ptyByTabRef.current[tab.id];
@@ -8557,13 +8560,35 @@ export default function CodexFlowManagerUI() {
       }
     }
     scheduleHydratedPtyBindings(hydrateEntries, "visible-tabs");
-    for (const tabId of Object.keys(ptyByTabRef.current || {})) {
+    const orphanTabIds: string[] = [];
+    for (const [tabId, ptyId] of Object.entries(ptyByTab)) {
       if (visibleTabIds.has(tabId)) continue;
-      const ptyId = ptyByTabRef.current[tabId];
-      try { unregisterPtyListener(ptyId); } catch {}
+      try { unregisterPtyListener(ptyId, { forgetCodexErrorHistory: !allTabIds.has(tabId) }); } catch {}
       try { tm.disposeTab(tabId, false); } catch {}
+      if (allTabIds.has(tabId)) continue;
+      try { window.host.pty.close(ptyId); } catch {}
+      delete ptyByTabRef.current[tabId];
+      delete ptyAliveRef.current[tabId];
+      delete tabExecEnvByTabRef.current[tabId];
+      delete geminiWindowsEditorReadyByTabRef.current[tabId];
+      delete geminiWslEditorReadyByTabRef.current[tabId];
+      delete geminiExternalEditorShortcutByTabRef.current[tabId];
+      clearPendingForTab(tabId);
+      unregisterTabProject(tabId);
+      orphanTabIds.push(tabId);
     }
-  }, [tabsByProject, currentWindowId, tm]);
+    if (orphanTabIds.length === 0) return;
+    setPtyByTab((current) => {
+      const next = { ...current };
+      for (const tabId of orphanTabIds) delete next[tabId];
+      return next;
+    });
+    setPtyAlive((current) => {
+      const next = { ...current };
+      for (const tabId of orphanTabIds) delete next[tabId];
+      return next;
+    });
+  }, [tabsByProject, ptyByTab, currentWindowId, tm]);
 
   useEffect(() => {
     const handleFocus = () => {
