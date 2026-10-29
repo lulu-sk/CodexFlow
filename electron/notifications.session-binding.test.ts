@@ -23,7 +23,7 @@ describe("通知文件到界面的会话编号", () => {
     const win = { webContents: { send }, isDestroyed: () => false } as unknown as BrowserWindow;
     let stop: (() => void) | undefined;
     try {
-      let notifyPath = path.join(root, "hooks", "codexflow_after_agent_notify.jsonl");
+      let notifyPath = path.join(root, "hooks", notificationKind === "started" ? "codexflow_start_notify.jsonl" : "codexflow_after_agent_notify.jsonl");
       if (providerId === "claude") {
         const discovery = await import("./agentSessions/claude/discovery");
         vi.mocked(discovery.getClaudeRootCandidatesFastAsync).mockResolvedValue([{ ...candidate, path: root }]);
