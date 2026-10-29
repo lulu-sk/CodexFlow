@@ -369,12 +369,15 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
-  it("新版 Codex：清理重复 lifecycle hook state，避免重复表头破坏 config.toml", async () => {
+  it.each(["双引号", "单引号", "混合引号"])("新版 Codex：清理%s重复 lifecycle hook state，避免重复表头破坏 config.toml", async (quoteStyle) => {
     const { home, cleanup } = createTempHome();
     try {
       const configPath = path.join(home, ".codex", "config.toml");
-      const stopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]`;
-      const subagentState = `[hooks.state.${JSON.stringify(`${configPath}:subagent_stop:0:0`)}]`;
+      const stopKey = `${configPath}:stop:0:0`;
+      const subagentKey = `${configPath}:subagent_stop:0:0`;
+      const stopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(stopKey) : `'${stopKey}'`}]`;
+      const subagentState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(subagentKey) : `'${subagentKey}'`}]`;
+      const pluginState = "[hooks.state.'plugin@example:hooks/hooks.json:stop:0:0']\ntrusted_hash = \"sha256:plugin\"\ntrusted_content_hash = \"sha256:content\"";
       writeCodexConfigToml(home, [
         "[tui]",
         'notifications = ["agent-turn-complete"]',
@@ -384,10 +387,17 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
         'type = "command"',
         'command = "node codexflow_lifecycle_notify.cjs"',
         "",
+        "[[hooks.SubagentStop]]",
+        "[[hooks.SubagentStop.hooks]]",
+        'type = "command"',
+        'command = "node codexflow_lifecycle_notify.cjs"',
+        "",
+        pluginState,
+        "",
         stopState,
         'trusted_hash = "sha256:old"',
         "",
-        stopState,
+        quoteStyle === "混合引号" ? `[hooks.state.${JSON.stringify(stopKey)}]` : stopState,
         'trusted_hash = "sha256:duplicate"',
         "",
         subagentState,
@@ -397,10 +407,13 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
 
       const mod = await loadConfigModule("codex 0.133.0");
       await mod.ensureAllCodexNotifications();
+      const first = readCodexConfigToml(home);
       await mod.ensureAllCodexNotifications();
 
       const body = readCodexConfigToml(home);
-      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(3);
+      expect(body).toBe(first);
+      expect(body).toContain(pluginState);
+      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(4);
       expect((body.match(/:stop:0:0"/g) || []).length).toBe(1);
       expect((body.match(/:subagent_stop:0:0"/g) || []).length).toBe(1);
       expect(body).not.toContain("sha256:duplicate");
@@ -409,12 +422,14 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
-  it("新版 Codex：清理 lifecycle hook state 时保留用户自定义 hook state", async () => {
+  it.each(["双引号", "单引号"])("新版 Codex：清理 lifecycle hook state 时保留%s用户自定义 hook state", async (quoteStyle) => {
     const { home, cleanup } = createTempHome();
     try {
       const configPath = path.join(home, ".codex", "config.toml");
-      const userStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]`;
-      const codexFlowStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:1:0`)}]`;
+      const userKey = `${configPath}:stop:0:0`;
+      const codexFlowKey = `${configPath}:stop:1:0`;
+      const userStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(userKey) : `'${userKey}'`}]`;
+      const codexFlowStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(codexFlowKey) : `'${codexFlowKey}'`}]`;
       writeCodexConfigToml(home, [
         "[[hooks.Stop]]",
         "[[hooks.Stop.hooks]]",
@@ -449,12 +464,14 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
-  it("新版 Codex：删除旧 lifecycle hook 后同步重排用户 hook state 索引", async () => {
+  it.each(["双引号", "单引号"])("新版 Codex：删除旧 lifecycle hook 后同步重排%s用户 hook state 索引", async (quoteStyle) => {
     const { home, cleanup } = createTempHome();
     try {
       const configPath = path.join(home, ".codex", "config.toml");
-      const codexFlowStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]`;
-      const userStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:1:0`)}]`;
+      const codexFlowKey = `${configPath}:stop:0:0`;
+      const userKey = `${configPath}:stop:1:0`;
+      const codexFlowStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(codexFlowKey) : `'${codexFlowKey}'`}]`;
+      const userStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(userKey) : `'${userKey}'`}]`;
       const remappedUserStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]`;
       writeCodexConfigToml(home, [
         "[[hooks.Stop]]",

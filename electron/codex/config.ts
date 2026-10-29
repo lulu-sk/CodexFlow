@@ -1607,12 +1607,14 @@ function escapeRegExp(value: string): string {
 }
 
 /**
- * 解析 hooks.state 表头中的 key。
+ * 解析 hooks.state 表头中的 key，兼容 TOML 单引号原样字符串和双引号字符串。
  */
 function parseCodexHookStateTableKey(line: string): string | null {
   const match = line.match(/^\s*\[hooks\.state\.(.+)\]\s*(?:#.*)?$/);
   if (!match) return null;
   const rawKey = String(match[1] || "").trim();
+  if (rawKey.startsWith("'") && rawKey.endsWith("'"))
+    return rawKey.slice(1, -1);
   if (rawKey.startsWith("\"")) {
     try {
       return JSON.parse(rawKey);
