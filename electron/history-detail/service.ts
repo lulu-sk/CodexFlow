@@ -144,7 +144,7 @@ export class HistoryDetailService {
         protectedDirectories.push(target);
         this.openingDirectories.set(target, (this.openingDirectories.get(target) || 0) + 1);
       }
-      release = await this.disk.reserve(512 * 1024 * 1024);
+      release = await this.disk.reserve(512 * 1024 * 1024, controller.signal);
       if (controller.signal.aborted) throw new Error("历史请求已取消");
       const handle: Handle = { token, owner, source, directory, controller, ready: Promise.resolve(null as any) };
       this.handles.set(token, handle);
@@ -245,7 +245,7 @@ export class HistoryDetailService {
             const now = new Date(); await fs.promises.utimes(file, now, now);
             return result;
           }
-          const releaseReservation = await this.disk.reserve(64 * 1024 * 1024);
+          const releaseReservation = await this.disk.reserve(64 * 1024 * 1024, taskSignal);
           try {
             return await this.imageWorker.call("image", { source: handle.source, locator, dependencies: localPath ? undefined : handle.snapshot!.dependencies, prefix: localPath ? undefined : handle.snapshot!.prefix, directory, id: cacheId, size }, taskSignal, 30000, true);
           } finally { releaseReservation(); }

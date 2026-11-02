@@ -90,6 +90,38 @@ it("取消打开与后台成功交错时仍显式关闭，确认前保护数据�
   expect((service as any).handles.size).toBe(0);
 });
 
+it("切走正在检查缓存的会话后停止扫描，结束当前批次前仍保留目录保护", async () => {
+  const source = path.join(runtime.directory, "rollout-test.jsonl"); await fs.writeFile(source, "", "utf8");
+  const service = new HistoryDetailService(); processes.push(service);
+  const internals = service as any;
+  const directory = path.join(runtime.directory, "history-detail-v1", "old"); await fs.mkdir(directory);
+  await Promise.all(Array.from({ length: 12 }, (_, index) => fs.writeFile(path.join(directory, `${index}.bin`), "cache", "utf8")));
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  const stat = fs.stat.bind(fs);
+  let scanning = 0;
+  vi.spyOn(fs, "stat").mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
+    if (path.dirname(String(args[0])) === directory) { scanning++; await gate; }
+    return stat(...args);
+  });
+  const read = vi.spyOn(internals.reader, "call");
+  const opening = service.open(1, source, "open-request");
+  const rejected = expect(opening).rejects.toThrow(/取消/);
+  try {
+    await vi.waitFor(() => expect(scanning).toBe(8));
+    service.cancel(1, "open-request");
+    expect(internals.openingDirectories.size).toBe(1);
+    expect(internals.jobs.size).toBe(1);
+    resume(); await rejected;
+    expect(scanning).toBe(8);
+    expect(read).not.toHaveBeenCalled();
+    expect(internals.openingDirectories.size).toBe(0);
+    expect(internals.jobs.size).toBe(0);
+    expect(internals.handles.size).toBe(0);
+    expect(internals.disk.reserved).toBe(0);
+  } finally { resume(); await opening.catch(() => {}); }
+});
+
 it("离屏取消后原生图片尚未结束时，保留单并发、磁盘预留和文件保护", async () => {
   const service = new HistoryDetailService(); processes.push(service);
   const internals = service as any;
@@ -112,6 +144,36 @@ it("离屏取消后原生图片尚未结束时，保留单并发、磁盘预留�
   await vi.waitFor(() => expect(child.messages.at(-1)?.command).toBe("image")); child.reply(child.messages.at(-1), {});
   (await next).release();
   expect(internals.disk.pinned.size).toBe(0); expect(internals.disk.reserved).toBe(0);
+});
+
+it("图片在检查缓存时取消会停止扫描，当前批次结束前不释放文件保护", async () => {
+  const source = path.join(runtime.directory, "image.bin"); await fs.writeFile(source, "image", "utf8");
+  const service = new HistoryDetailService(); processes.push(service);
+  const internals = service as any;
+  const directory = path.join(runtime.directory, "history-detail-v1", "old"); await fs.mkdir(directory);
+  await Promise.all(Array.from({ length: 12 }, (_, index) => fs.writeFile(path.join(directory, `${index}.bin`), "cache", "utf8")));
+  internals.handles.set("capability", { directory, source, snapshot: { dependencies: [] }, controller: new AbortController() });
+  let resume!: () => void;
+  const gate = new Promise<void>((resolve) => { resume = resolve; });
+  const stat = fs.stat.bind(fs);
+  let scanning = 0;
+  vi.spyOn(fs, "stat").mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
+    if (path.dirname(String(args[0])) === directory) { scanning++; await gate; }
+    return stat(...args);
+  });
+  const generate = vi.spyOn(internals.imageWorker, "call");
+  const controller = new AbortController();
+  const image = service.image("capability", "a".repeat(64), "thumb", controller.signal, source);
+  const rejected = expect(image).rejects.toThrow(/取消/);
+  try {
+    await vi.waitFor(() => expect(scanning).toBe(8));
+    controller.abort(); await rejected;
+    expect(internals.disk.pinned.size).toBe(3);
+    expect(internals.imageJobs.active).toBe(1);
+    resume(); await vi.waitFor(() => expect(internals.imageJobs.active).toBe(0));
+    expect(scanning).toBe(8); expect(generate).not.toHaveBeenCalled();
+    expect(internals.disk.pinned.size).toBe(0); expect(internals.disk.reserved).toBe(0);
+  } finally { resume(); await image.catch(() => {}); await vi.waitFor(() => expect(internals.imageJobs.active).toBe(0)); }
 });
 
 it("完整输出的临时文件删除失败也必须释放磁盘预留和使用关系", async () => {
