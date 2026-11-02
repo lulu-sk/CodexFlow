@@ -24,7 +24,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
-import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
 import {
   extractCodexSessionRelationship,
   type CodexSessionRecord,
@@ -1144,7 +1144,14 @@ function titleFromFilename(filePath: string): string {
   } catch { return path.basename(filePath); }
 }
 
+const oversizedCodexReads = new Map<string, { error: CodexHistoryReadLimitError; dependencies: CodexHistoryDependency[] }>();
+
+/** 解析摘要与详情；未变化的超限来源复用原错误，避免后台反复解压同一大文件。 */
 async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnly?: boolean }): Promise<Details> {
+  const failureKey = canonicalKey(fp);
+  const previousFailure = oversizedCodexReads.get(failureKey);
+  if (previousFailure && areCodexHistoryDependenciesCurrent(previousFailure.dependencies)) throw previousFailure.error;
+  oversizedCodexReads.delete(failureKey);
   const summaryOnly = !!opts?.summaryOnly; // 索引阶段可跳过完整消息体，降低内存/GC 压力
   let id = path.basename(fp).replace(/\.jsonl(?:\.zst)?$/i, "");
   let title = titleFromFilename(fp);
@@ -1434,19 +1441,19 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
       };
 
       rs.on('data', (c) => {
-        buf += c;
         prefixAcc += c;
         if (prefixAcc.length > 128 * 1024) prefixAcc = prefixAcc.slice(prefixAcc.length - 128 * 1024);
         if (runtimeShell === 'unknown') {
           const hint = detectRuntimeShellFromContent(undefined, prefixAcc);
           if (hint !== 'unknown') runtimeShell = hint;
         }
-        const i = buf.lastIndexOf('\n');
+        // buf 只含上一块的未结束行，重复搜索它会让大图片记录退化为平方级工作量。
+        const i = c.lastIndexOf('\n');
         if (i >= 0) {
-          const seg = buf.slice(0, i);
-          buf = buf.slice(i + 1);
+          const seg = buf + c.slice(0, i);
+          buf = c.slice(i + 1);
           flushLines(seg);
-        }
+        } else buf += c;
       });
       rs.on('end', () => {
         if (buf) flushLines(buf);
@@ -1489,7 +1496,13 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         const finalResumeId = resumeId || id;
         resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexHistoryDependencies: historyStream.codexHistoryDependencies });
       });
-      rs.on('error', reject);
+      rs.on('error', (error) => {
+        if (error instanceof CodexHistoryReadLimitError) {
+          oversizedCodexReads.set(failureKey, { error, dependencies: historyStream.codexHistoryDependencies });
+          if (oversizedCodexReads.size > 64) oversizedCodexReads.delete(oversizedCodexReads.keys().next().value!);
+        }
+        reject(error);
+      });
     } catch (error) {
       historyStream.destroy();
       reject(error);
