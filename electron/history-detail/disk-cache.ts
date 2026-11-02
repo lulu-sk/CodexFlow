@@ -25,36 +25,60 @@ export class HistoryDiskCache {
   }
 
   /** 串行预留本次最大写入空间，容量不足时先淘汰旧派生数据。 */
-  reserve(bytes: number): Promise<() => void> {
+  reserve(bytes: number, signal?: AbortSignal): Promise<() => void> {
+    /** 等当前文件操作完成后再响应取消，释放保护时不留下仍在运行的清理。 */
+    const checkCancelled = () => { if (signal?.aborted) throw new Error("历史请求已取消"); };
     const next = this.sequence.catch(() => {}).then(async () => {
-      const files: Array<{ file: string; bytes: number; time: number; active: boolean }> = [];
+      checkCancelled();
+      const files: Array<{ file: string; bytes: number; time: number }> = [];
       const directories: string[] = [];
+      const entryCounts = new Map<string, number>();
       const active = this.activeDirectories();
-      /** 只在应用专用缓存目录下枚举文件，不跟随符号链接。 */
-      const walk = async (directory: string): Promise<void> => {
-        const entries = await fs.readdir(directory, { withFileTypes: true });
-        for (const entry of entries) {
-          const file = path.join(directory, entry.name);
-          if (entry.isDirectory()) { await walk(file); directories.push(file); }
-          else if (entry.isFile()) {
+      const pending = [{ file: this.root, directory: true }];
+      // 文件操作最多八路并发，避免繁忙主进程为每个缓存文件分别等待一轮事件循环。
+      for (let cursor = 0; cursor < pending.length;) {
+        checkCancelled();
+        const batch = pending.slice(cursor, cursor + 8);
+        cursor += batch.length;
+        await Promise.all(batch.map(async ({ file, directory }) => {
+          if (directory) {
+            const entries = await fs.readdir(file, { withFileTypes: true });
+            entryCounts.set(file, entries.length);
+            for (const entry of entries) {
+              if (!entry.isDirectory() && !entry.isFile()) continue;
+              const child = path.join(file, entry.name);
+              pending.push({ file: child, directory: entry.isDirectory() });
+              if (entry.isDirectory()) directories.push(child);
+            }
+          } else {
             const stat = await fs.stat(file).catch((error) => { if (error.code === "ENOENT") return null; throw error; });
-            if (!stat) continue;
-            files.push({ file, bytes: stat.size, time: stat.mtimeMs, active: active.has(path.dirname(file)) });
+            if (stat) files.push({ file, bytes: stat.size, time: stat.mtimeMs });
           }
-        }
-      };
-      await walk(this.root);
+        }));
+      }
       let total = files.reduce((n, file) => n + file.bytes, 0);
       for (const file of files.sort((a, b) => a.time - b.time)) {
+        checkCancelled();
         if (total + this.reserved + bytes <= this.maxBytes) break;
-        if (file.active || this.pinned.has(file.file)) continue;
-        try { await fs.rm(file.file, { force: true }); total -= file.bytes; } catch {}
+        // 扫描或淘汰期间可能打开新会话，删除前必须同时检查最新保护关系。
+        const parent = path.dirname(file.file);
+        if (active.has(parent) || this.activeDirectories().has(parent) || this.pinned.has(file.file)) continue;
+        try {
+          await fs.rm(file.file, { force: true }); total -= file.bytes;
+          entryCounts.set(parent, (entryCounts.get(parent) || 1) - 1);
+        } catch {}
       }
-      for (const directory of directories) {
-        if (active.has(directory) || [...this.pinned.keys()].some((file) => path.dirname(file) === directory)) continue;
+      for (const directory of directories.reverse()) {
+        checkCancelled();
+        if (entryCounts.get(directory) || active.has(directory) || this.activeDirectories().has(directory) || [...this.pinned.keys()].some((file) => path.dirname(file) === directory)) continue;
         // 只移除空目录；并发写入或仍有派生文件时由系统拒绝删除。
-        await fs.rmdir(directory).catch(() => {});
+        try {
+          await fs.rmdir(directory);
+          const parent = path.dirname(directory);
+          entryCounts.set(parent, (entryCounts.get(parent) || 1) - 1);
+        } catch {}
       }
+      checkCancelled();
       if (total + this.reserved + bytes > this.maxBytes) throw new Error("历史派生缓存空间不足，请关闭其他历史详情后重试");
       this.reserved += bytes;
       let released = false;
