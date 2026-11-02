@@ -3,6 +3,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { Compressor } from "zstd-napi";
+import { CodexHistorySource } from "./codexHistoryStorage";
 import { loadCodexStateSnapshot, type CodexStateSnapshotEntry } from "./codexStateSnapshot";
 
 vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () => []) }));
@@ -153,6 +154,84 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
 }
 
 describe("electron/indexer Codex preview", () => {
+  it("超限文件不变时复用错误，文件改小后重新读取并恢复摘要", async () => {
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "oversized", cwd: "/workspace/project" } },
+      { type: "event_msg", payload: { type: "thread_name_updated", thread_name: "x".repeat(70 * 1024) } },
+    ]);
+    const chunks = CodexHistorySource.prototype.chunks;
+    const reads = vi.spyOn(CodexHistorySource.prototype, "chunks").mockImplementation(function (this: CodexHistorySource, options = {}) {
+      return chunks.call(this, { ...options, maxBytes: 32 * 1024 });
+    });
+    await expect(reconcileIndexedHistoryFile(filePath, "codex")).resolves.toBe("retry");
+    const count = reads.mock.calls.length;
+    expect(count).toBeGreaterThanOrEqual(2);
+    await expect(reconcileIndexedHistoryFile(filePath, "codex")).resolves.toBe("retry");
+    expect(reads).toHaveBeenCalledTimes(count);
+    await fsp.writeFile(filePath, JSON.stringify({ type: "session_meta", payload: { id: "recovered", cwd: "/workspace/project" } }), "utf8");
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(reads.mock.calls.length).toBeGreaterThan(count);
+    expect(getIndexedSummaries()[0]?.id).toBe("recovered");
+  });
+
+  it("临时读取错误不缓存，来源未变化仍允许下一次正常读取", async () => {
+    const filePath = await createCodexSessionFile([{ type: "session_meta", payload: { id: "transient", cwd: "/workspace/project" } }]);
+    vi.spyOn(CodexHistorySource.prototype, "chunks").mockImplementationOnce(async function* () {
+      throw new Error("临时读取失败");
+    });
+    await expect(reconcileIndexedHistoryFile(filePath, "codex")).resolves.toBe("retry");
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+  });
+
+  it("继承源发生变化时，即使当前会话未变也重新检查超限结果", async () => {
+    const parentId = "11111111-1111-4111-8111-111111111111";
+    const created = await createCodexSessionFile([
+      { ordinal: 0, type: "session_meta", payload: { id: parentId, cwd: "/workspace/project" } },
+      { ordinal: 1, type: "event_msg", payload: { type: "agent_message", message: "x".repeat(70 * 1024) } },
+    ]);
+    const parent = path.join(path.dirname(created), `rollout-2026-04-29T03-35-01-${parentId}.jsonl`);
+    await fsp.rename(created, parent);
+    const body = await fsp.readFile(parent, "utf8");
+    const child = path.join(path.dirname(parent), "rollout-2026-04-29T03-36-01-22222222-2222-4222-8222-222222222222.jsonl");
+    await fsp.writeFile(child, JSON.stringify({ type: "session_meta", payload: { id: "child", history_base: { thread_id: parentId, end_byte_offset: Buffer.byteLength(body), end_ordinal_exclusive: 2 } } }) + "\n", "utf8");
+    const chunks = CodexHistorySource.prototype.chunks;
+    const reads = vi.spyOn(CodexHistorySource.prototype, "chunks").mockImplementation(function (this: CodexHistorySource, options = {}) {
+      return chunks.call(this, { ...options, maxBytes: 32 * 1024 });
+    });
+    await expect(reconcileIndexedHistoryFile(child, "codex")).resolves.toBe("retry");
+    const count = reads.mock.calls.length;
+    expect(count).toBeGreaterThanOrEqual(3);
+    await expect(reconcileIndexedHistoryFile(child, "codex")).resolves.toBe("retry");
+    expect(reads).toHaveBeenCalledTimes(count);
+    await fsp.writeFile(parent, body.replace("x".repeat(70 * 1024), "y".repeat(70 * 1024)), "utf8");
+    await expect(reconcileIndexedHistoryFile(child, "codex")).resolves.toBe("retry");
+    expect(reads.mock.calls.length).toBeGreaterThan(count);
+  });
+
+  it.each([false, true])("大图片行跨块时只搜索新增片段，保留尾部标题，压缩=%s", async (compressed) => {
+    let filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "large-image", cwd: "/workspace/project" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_image", image_url: `data:image/png;base64,${"a".repeat(4 * 1024 * 1024)}` }] } },
+      { type: "event_msg", payload: { type: "thread_name_updated", thread_name: "长行之后的标题🙂" } },
+    ]);
+    const body = (await fsp.readFile(filePath, "utf8")).trimEnd();
+    if (compressed) {
+      await fsp.writeFile(`${filePath}.zst`, new Compressor().compress(Buffer.from(body)));
+      await fsp.unlink(filePath); filePath += ".zst";
+    } else await fsp.writeFile(filePath, body, "utf8");
+    const lastIndexOf = String.prototype.lastIndexOf;
+    let searchedCharacters = 0;
+    vi.spyOn(String.prototype, "lastIndexOf").mockImplementation(function (this: string, search: string, position?: number) {
+      if (search === "\n") searchedCharacters += this.length;
+      return lastIndexOf.call(this, search, position);
+    });
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(getIndexedSummaries().find((item) => item.filePath === filePath)).toMatchObject({
+      id: "large-image", title: "长行之后的标题🙂", dirKey: "/workspace/project",
+    });
+    expect(searchedCharacters).toBeLessThanOrEqual(body.length);
+  });
+
   it.each([
     ["/", "/", false],
     ["/", "/", true],

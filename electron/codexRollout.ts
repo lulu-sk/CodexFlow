@@ -6,7 +6,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
-import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, type CodexHistorySource, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, CodexHistoryReadLimitError, type CodexHistorySource, type CodexHistoryDependency } from "./codexHistoryStorage";
 
 type RolloutSummary = { providerId?: string; id: string; filePath: string; date: number };
 type HistoryBase = { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number };
@@ -162,7 +162,7 @@ export async function openCodexHistoryStream(filePath: string, highWaterMark: nu
         const chunks = segments.length === 1 ? source.chunks({ ...opts, signal: controller.signal }) : readSegments(header, segments, controller.signal, opts?.maxBytes);
         for await (const chunk of chunks) {
           total += chunk.length;
-          if (total > (opts?.maxBytes ?? 1024 * 1024 * 1024)) throw new Error("Codex 历史解压后的读取量超过上限");
+          if (total > (opts?.maxBytes ?? 1024 * 1024 * 1024)) throw new CodexHistoryReadLimitError("Codex 历史解压后的读取量超过上限");
           yield chunk;
         }
       } finally { await close(); }

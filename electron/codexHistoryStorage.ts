@@ -7,6 +7,11 @@ import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:time
 
 export type CodexHistoryDependency = { filePath: string; signature: string };
 export type CodexHistoryReadOptions = { end?: number; requireEnd?: boolean; maxBytes?: number; signal?: AbortSignal; text?: boolean };
+/** 明确区分固定读取预算超限与可重试的临时文件错误。 */
+export class CodexHistoryReadLimitError extends Error {
+  /** 保留既有错误文案，供索引器识别无变化文件的确定性失败。 */
+  constructor(message: string) { super(message); this.name = "CodexHistoryReadLimitError"; }
+}
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
 let activeDecoders = 0;
 const decoderWaiters: Array<() => void> = [];
@@ -125,7 +130,7 @@ export class CodexHistorySource {
         if (!bytesRead) break;
         sawInput = true;
         position += bytesRead;
-        if (position > Math.max(DEFAULT_MAX_BYTES, maxBytes)) throw new Error("Codex 历史输入读取量超过上限");
+        if (position > Math.max(DEFAULT_MAX_BYTES, maxBytes)) throw new CodexHistoryReadLimitError("Codex 历史输入读取量超过上限");
         let remaining = input.subarray(0, bytesRead);
         do {
           signal?.throwIfAborted();
@@ -143,7 +148,7 @@ export class CodexHistorySource {
           }
           const allowed = end === undefined ? output.length : Math.min(output.length, end - decodedBytes);
           decodedBytes += allowed;
-          if (decodedBytes > maxBytes) throw new Error("Codex 历史解压后的读取量超过上限");
+          if (decodedBytes > maxBytes) throw new CodexHistoryReadLimitError("Codex 历史解压后的读取量超过上限");
           if (allowed) yield output.subarray(0, allowed);
           if (end !== undefined && decodedBytes >= end) return;
           if (++steps % 8 === 0) await yieldToEventLoop(undefined, { signal });
