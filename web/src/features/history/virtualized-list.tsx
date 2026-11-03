@@ -93,7 +93,7 @@ export function findVisibleStartIndex(tops: number[], heights: number[], offset:
   while (left <= right) {
     const mid = (left + right) >> 1;
     const bottom = tops[mid] + heights[mid];
-    if (bottom >= offset) {
+    if (bottom > offset) {
       answer = mid;
       right = mid - 1;
     } else {
@@ -128,7 +128,7 @@ function findVisibleEndIndex(tops: number[], offset: number): number {
  */
 function useVirtualizedViewport(
   scrollContainerRef: React.RefObject<HTMLDivElement | null>,
-  syncSignal: number,
+  layout: VirtualizedLayout,
   viewportKey?: string,
 ): VirtualizedViewportController {
   const [viewport, setViewport] = useState<VirtualizedViewportState>({ scrollTop: 0, height: 0 });
@@ -190,7 +190,7 @@ function useVirtualizedViewport(
 
   useLayoutEffect(() => {
     syncViewport();
-  }, [syncSignal, syncViewport, viewportKey]);
+  }, [layout, syncViewport, viewportKey]);
 
   return { viewport, syncViewport };
 }
@@ -311,16 +311,30 @@ function VirtualizedListInner<TItem>({
     [items, estimateItemHeight, getEstimatedItemHeight, getItemKey, layoutVersion],
   );
 
+  const committedLayoutRef = useRef<{ layout: VirtualizedLayout; items: TItem[]; viewportKey?: string } | null>(null);
+  const previousLayout = committedLayoutRef.current;
+  const hostOffsetTop = Math.max(0, hostRef.current?.offsetTop || 0);
+  let anchoredScrollTop: number | null = null;
+  // 在 DOM 更新前记录真实阅读位置，避免列表缩短时浏览器先夹取 scrollTop 而丢失偏移。
+  if (previousLayout && previousLayout.layout !== layout && previousLayout.items === items
+    && previousLayout.viewportKey === viewportKey && items.length > 0 && scrollContainerRef.current) {
+    const scrollTop = scrollContainerRef.current.scrollTop;
+    const anchorIndex = findVisibleStartIndex(previousLayout.layout.tops, previousLayout.layout.heights, Math.max(0, scrollTop - hostOffsetTop));
+    const delta = layout.tops[anchorIndex] - previousLayout.layout.tops[anchorIndex];
+    anchoredScrollTop = scrollTop + delta;
+  }
+
   useLayoutEffect(() => {
+    committedLayoutRef.current = { layout, items, viewportKey };
     const container = scrollContainerRef.current;
     if (!container) return;
     const maxScrollTop = Math.max(0, container.scrollHeight - container.clientHeight);
-    if (container.scrollTop > maxScrollTop) container.scrollTop = maxScrollTop;
-  }, [layout.totalHeight, scrollContainerRef]);
+    const nextScrollTop = clampScrollTop(anchoredScrollTop ?? container.scrollTop, 0, maxScrollTop);
+    if (container.scrollTop !== nextScrollTop) container.scrollTop = nextScrollTop;
+  }, [layout, items, viewportKey, anchoredScrollTop, scrollContainerRef]);
 
-  const { viewport, syncViewport } = useVirtualizedViewport(scrollContainerRef, layout.totalHeight, viewportKey);
+  const { viewport, syncViewport } = useVirtualizedViewport(scrollContainerRef, layout, viewportKey);
   const overscanPx = Math.max(estimateItemHeight, overscan ?? estimateItemHeight * 4);
-  const hostOffsetTop = Math.max(0, hostRef.current?.offsetTop || 0);
   const viewportTopInList = Math.max(0, viewport.scrollTop - hostOffsetTop);
   const windowStart = Math.max(0, viewportTopInList - overscanPx);
   const windowEnd = Math.max(0, viewportTopInList + viewport.height + overscanPx);
@@ -391,8 +405,9 @@ function VirtualizedListInner<TItem>({
 
   if (items.length === 0) return null;
 
+  // 位移由列表统一补偿，禁用浏览器锚定以免同一次高度变化被重复校正。
   return (
-    <div ref={hostRef} style={{ position: "relative", minHeight: 0, minWidth: 0, height: layout.totalHeight }}>
+    <div ref={hostRef} style={{ position: "relative", minHeight: 0, minWidth: 0, height: layout.totalHeight, overflowAnchor: "none" }}>
       {visibleItems.map(({ item, index, key, top }) => (
         <VirtualizedMeasuredRow key={key} itemKey={key} top={top} onHeightChange={handleHeightChange}>
           {renderItem(item, index)}
