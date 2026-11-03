@@ -15,6 +15,25 @@ type VirtualizedListHarnessProps = {
   viewportKey?: string;
 };
 
+const measuredHeights = new Map<string, number>();
+const resizeCallbacks = new Map<Element, () => void>();
+
+/** 控制行尺寸通知，覆盖同一批中多行变高、变矮的情况。 */
+class TestResizeObserver {
+  private nodes = new Set<Element>();
+  /** 保存浏览器回调，不自动制造额外的测量。 */
+  constructor(private callback: ResizeObserverCallback) {}
+  /** 记录当前仍挂载的节点。 */
+  observe(node: Element) {
+    this.nodes.add(node);
+    resizeCallbacks.set(node, () => this.callback([], this as unknown as ResizeObserver));
+  }
+  /** 卸载后停止通知。 */
+  disconnect() {
+    for (const node of this.nodes) resizeCallbacks.delete(node);
+  }
+}
+
 /**
  * 构造带外部滚动容器的最小虚拟列表，验证程序化跳转后的视口同步。
  */
@@ -39,11 +58,61 @@ function VirtualizedListHarness({ listRef, viewportKey }: VirtualizedListHarness
 }
 
 afterEach(() => {
+  measuredHeights.clear();
+  resizeCallbacks.clear();
+  vi.unstubAllGlobals();
   vi.restoreAllMocks();
   document.body.innerHTML = "";
 });
 
 describe("history virtualized list viewport synchronization", () => {
+  it.each([
+    { label: "上方行变高", scrollTop: 250, changes: { "item-1": 160 }, expected: 310 },
+    { label: "上方行变矮", scrollTop: 250, changes: { "item-1": 40 }, expected: 190 },
+    { label: "总高度不变但上方行变高", scrollTop: 250, changes: { "item-1": 160, "item-3": 40 }, expected: 310 },
+    { label: "正好位于下一行起点", scrollTop: 200, changes: { "item-1": 160 }, expected: 260 },
+    { label: "当前行和下方行变高", scrollTop: 250, changes: { "item-2": 160, "item-3": 160 }, expected: 250 },
+    { label: "接近末尾时上方行变矮", scrollTop: 890, changes: { "item-7": 40 }, expected: 830 },
+    { label: "滚轮已移动但视口帧尚未同步", scrollTop: 250, manualTop: 340, changes: { "item-2": 160 }, expected: 400 },
+  ])("$label 时保留当前消息在视口中的位置", ({ scrollTop: initialTop, manualTop, changes, expected }) => {
+    vi.stubGlobal("ResizeObserver", TestResizeObserver);
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
+      return measuredHeights.get(this.dataset.historyVirtualKey || "") ?? 100;
+    });
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const listRef = createRef<VirtualizedListHandle>();
+    act(() => root.render(<VirtualizedListHarness listRef={listRef} />));
+    const viewport = container.querySelector<HTMLDivElement>("[data-testid='viewport']")!;
+    let scrollTop = 0;
+    Object.defineProperties(viewport, {
+      clientHeight: { configurable: true, get: () => 100 },
+      scrollHeight: { configurable: true, get: () => parseFloat((viewport.firstElementChild as HTMLElement).style.height) },
+      scrollTop: {
+        configurable: true,
+        // 浏览器会在列表缩短时自动夹取滚动位置。
+        get: () => Math.min(scrollTop, viewport.scrollHeight - viewport.clientHeight),
+        set: (value: number) => { scrollTop = Math.max(0, Math.min(value, viewport.scrollHeight - viewport.clientHeight)); },
+      },
+    });
+    act(() => { viewport.scrollTop = initialTop; listRef.current?.syncViewport(); });
+    if (manualTop !== undefined) viewport.scrollTop = manualTop;
+    try {
+      act(() => {
+        for (const [key, height] of Object.entries(changes)) {
+          measuredHeights.set(key, height);
+          const row = container.querySelector(`[data-history-virtual-key='${key}']`)!;
+          expect(row).not.toBeNull();
+          resizeCallbacks.get(row)!();
+        }
+      });
+      expect(viewport.scrollTop).toBe(expected);
+    } finally {
+      act(() => root.unmount());
+    }
+  });
+
   it("跳转到最后一项后立即切换到末尾渲染窗口", async () => {
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(100);
     const container = document.createElement("div");
