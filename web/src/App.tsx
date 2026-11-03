@@ -87,6 +87,9 @@ import { useScheduledMessages } from "@/features/scheduled-messages/use-schedule
 import type { ScheduledMessage, ScheduledMessageInput } from "@/types/host";
 import { oscBufferDefaults, trimOscBuffer } from "@/lib/oscNotificationBuffer";
 import { collectRetainedAgentTurnTabIds, pruneAgentTurnHistory, pruneAgentTurnTimers } from "@/lib/agent-turn-timer";
+import { createConsoleInputStore } from "@/lib/console-input-store";
+import { ConsoleTabInput } from "@/components/console-tab-input";
+import { AgentTurnClock } from "@/components/agent-turn-clock";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
 import { createCodexTurnCompletionProbe, inspectCodexTurnCompletion, observeCodexTurnCompletionBoundary, type CodexTurnCompletionProbe } from "@/lib/codex-turn-completion";
@@ -1985,7 +1988,6 @@ export default function CodexFlowManagerUI() {
   const historyFollowTabIdsRef = useRef<Set<string>>(new Set());
   const historyBindingRetryByTabRef = useRef<Map<string, HistoryBindingRetryState>>(new Map());
   const MAX_AGENT_TURN_HISTORY = 200;
-  const [agentTurnClockTick, setAgentTurnClockTick] = useState(0);
   const [agentTurnCtxMenu, setAgentTurnCtxMenu] = useState<{ show: boolean; x: number; y: number; tabId: string | null }>({
     show: false,
     x: 0,
@@ -2000,6 +2002,7 @@ export default function CodexFlowManagerUI() {
   const claudeCompletionCandidateByTabRef = useRef<Record<string, { preview: string; source: CompletionEventSource }>>({});
   const claudeFreshOutputByTabRef = useRef<Record<string, boolean>>({});
   const checkClaudeTurnStateRef = useRef<(() => void) | null>(null);
+  const checkCodexTurnCompletionsRef = useRef<(() => void) | null>(null);
   const pendingOscCompletionTimersRef = useRef<Record<string, number>>({});
   const pendingOscCompletionPreviewRef = useRef<Record<string, string>>({});
   const resumeCompletionGuardByTabRef = useRef<Record<string, number>>({});
@@ -3650,7 +3653,7 @@ export default function CodexFlowManagerUI() {
       return t("terminal:agentFailed", { elapsed, reason }) as string;
     }
     return t("terminal:agentDone", { elapsed }) as string;
-  }, [agentTurnClockTick, agentTurnTimerByTab, resolveCodexErrorKindLabel, t]);
+  }, [agentTurnTimerByTab, resolveCodexErrorKindLabel, t]);
 
   /**
    * 打开计时状态的右键菜单，提供“继续计时/取消计时”等操作入口。
@@ -3788,28 +3791,25 @@ export default function CodexFlowManagerUI() {
         </div>
       </div>
     );
-  }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, agentTurnClockTick, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, scheduleFocusForTab, selectedProjectId, setCenterMode, t]);
+  }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, scheduleFocusForTab, selectedProjectId, setCenterMode, t]);
+
+  /** 在状态栏内部更新秒表，避免牵动项目列表、历史列表和输入框。 */
+  function renderAgentTurnClock(tabId: string, wrapperClassName: string, historySessionId?: string) {
+    const state = agentTurnTimerByTab[tabId];
+    return <AgentTurnClock active={activeTabId === tabId} working={state?.status === "working"} scheduledAt={state?.autoContinueScheduledAt}>
+      {() => renderAgentTurnStatusBar(tabId, wrapperClassName, historySessionId)}
+    </AgentTurnClock>;
+  }
 
   /**
-   * 判断是否存在任意“进行中”计时；存在时驱动 1 秒一次的 UI 刷新。
+   * 判断是否需要继续检测运行中的会话；计时显示由状态栏独立刷新。
    */
   const hasWorkingAgentTimer = useMemo(() => {
-    const now = Date.now();
     for (const state of Object.values(agentTurnTimerByTab)) {
       if (state?.status === "working") return true;
-      if (state?.status === "failed" && Number(state.autoContinueScheduledAt || 0) > now) return true;
     }
     return false;
-  }, [agentTurnClockTick, agentTurnTimerByTab]);
-
-  /**
-   * 存在运行中计时或自动 continue 倒计时时，每秒更新一次渲染节拍以刷新显示。
-   */
-  useEffect(() => {
-    if (!hasWorkingAgentTimer) return;
-    const timer = window.setInterval(() => setAgentTurnClockTick((tick) => tick + 1), 1000);
-    return () => { window.clearInterval(timer); };
-  }, [hasWorkingAgentTimer]);
+  }, [agentTurnTimerByTab]);
 
   /** 在本轮完成画面稳定后补齐计时和通知，沿用统一完成事件处理。 */
   function checkCodexTurnCompletions(): void {
@@ -3847,9 +3847,13 @@ export default function CodexFlowManagerUI() {
     }
   }
 
+  checkCodexTurnCompletionsRef.current = checkCodexTurnCompletions;
   useEffect(() => {
-    checkCodexTurnCompletions();
-  }, [agentTurnClockTick, hasWorkingAgentTimer, handleAgentCompletion, notifyLog, resolveTabProviderId, tm]);
+    checkCodexTurnCompletionsRef.current?.();
+    if (!hasWorkingAgentTimer) return;
+    const timer = window.setInterval(() => checkCodexTurnCompletionsRef.current?.(), 1000);
+    return () => window.clearInterval(timer);
+  }, [hasWorkingAgentTimer]);
 
   /** 读取 Claude 当前画面，确认真正完成，并在 goal 自动续跑后开启下一段计时。 */
   function checkClaudeTurnState(): void {
@@ -8269,11 +8273,11 @@ export default function CodexFlowManagerUI() {
       (window as any).host?.app?.setTitleBarTheme?.({ mode: themeMode, source: themeSetting });
     } catch {}
   }, [themeMode, themeSetting]);
-  const [chipsByTab, setChipsByTab] = useState<Record<string, PathChip[]>>(() => restoredTabDraftState.chipsByTab);
-  const [draftByTab, setDraftByTab] = useState<Record<string, string>>(() => restoredTabDraftState.draftByTab);
+  const [inputValuesByTabRef] = useState(() => createConsoleInputStore(restoredTabDraftState));
+  const { setDraftByTab, setChipsByTab } = inputValuesByTabRef;
+  // 附件变化仍驱动资源回收；逐字输入只刷新所属标签。
+  const chipsByTab = React.useSyncExternalStore(inputValuesByTabRef.subscribe, () => inputValuesByTabRef.current.chipsByTab);
   const inputHistoryByTabRef = useRef(new Map<string, PathChipsHistory>());
-  const inputValuesByTabRef = useRef({ draftByTab, chipsByTab });
-  inputValuesByTabRef.current = { draftByTab, chipsByTab };
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
   const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), (task) => {
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
@@ -8375,12 +8379,10 @@ export default function CodexFlowManagerUI() {
   useEffect(() => {
     if (typeof window === "undefined") return;
     if (!appBootId) return;
-    if (rendererDraftRecoverySaveTimerRef.current) {
-      window.clearTimeout(rendererDraftRecoverySaveTimerRef.current);
-      rendererDraftRecoverySaveTimerRef.current = null;
-    }
-    rendererDraftRecoverySaveTimerRef.current = window.setTimeout(() => {
+    /** 保存时读取最新输入，避免使用父组件上次渲染留下的旧草稿。 */
+    const saveSnapshot = () => {
       try {
+        const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
         const knownTabIds = new Set<string>();
         for (const list of Object.values(tabsByProject || {})) {
           for (const tab of list || []) {
@@ -8427,8 +8429,17 @@ export default function CodexFlowManagerUI() {
           worktreeCreateDraftByRepoId,
         });
       } catch {}
-    }, 220);
+    };
+    /** 输入变化只重排保存任务，不刷新整个应用。 */
+    const scheduleSave = () => {
+      if (rendererDraftRecoverySaveTimerRef.current)
+        window.clearTimeout(rendererDraftRecoverySaveTimerRef.current);
+      rendererDraftRecoverySaveTimerRef.current = window.setTimeout(saveSnapshot, 220);
+    };
+    scheduleSave();
+    const unsubscribe = inputValuesByTabRef.subscribe(scheduleSave);
     return () => {
+      unsubscribe();
       if (rendererDraftRecoverySaveTimerRef.current) {
         window.clearTimeout(rendererDraftRecoverySaveTimerRef.current);
         rendererDraftRecoverySaveTimerRef.current = null;
@@ -8437,7 +8448,7 @@ export default function CodexFlowManagerUI() {
   }, [
     appBootId,
     chipsByTab,
-    draftByTab,
+    inputValuesByTabRef,
     tabsByProject,
     worktreeCreateDialog.baseBranch,
     worktreeCreateDialog.multiCounts,
@@ -9972,6 +9983,7 @@ export default function CodexFlowManagerUI() {
    * 收集 Grok 图片附件的绝对路径；官方 TUI 要求每张图片作为独立粘贴事件发送。
    */
   function collectGrokAttachmentPaths(tabId: string): string[] {
+    const { chipsByTab } = inputValuesByTabRef.current;
     const targetTab = tabs.find((tab) => tab.id === tabId) || null;
     if (targetTab?.providerId !== "grok") return [];
     const execEnv = getTabExecEnv(tabId, targetTab.providerId);
@@ -9987,6 +9999,7 @@ export default function CodexFlowManagerUI() {
    * 将当前标签页的路径 Chip 与草稿编译为发送正文。
    */
   function compileTextFromChipsAndDraft(tabId: string): string {
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const targetTab = tabs.find((tab) => tab.id === tabId) || null;
     const isGeminiTab = targetTab?.providerId === "gemini" || targetTab?.providerId === "antigravity";
     const isGrokTab = targetTab?.providerId === "grok";
@@ -10199,6 +10212,7 @@ export default function CodexFlowManagerUI() {
    * 将输入区内容发送到当前标签页终端，并在首条发送时启动“Working 计时”。
    */
   async function sendCommand(scheduled?: ScheduledMessage): Promise<boolean> {
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
       : activeTab;
@@ -10297,6 +10311,7 @@ export default function CodexFlowManagerUI() {
 
   /** 保存当前内容快照，或打开已有预约的时间编辑。 */
   function openScheduleDialog(tabId: string, task?: ScheduledMessage): void {
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     if (task) { setScheduleDialog({ input: task, id: task.id }); return; }
     const tab = tabs.find((item) => item.id === tabId);
     const ptyId = ptyByTabRef.current[tabId];
@@ -10400,6 +10415,7 @@ export default function CodexFlowManagerUI() {
    * 判断标签页输入框是否仍有未发送文本或任意 Chip。
    */
   function hasPendingPromptInputForTab(tabId: string): boolean {
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const draft = String(draftByTab[tabId] || "").trim();
     const chips = chipsByTab[tabId] || [];
     return draft.length > 0 || chips.length > 0 || scheduledMessageTasks.some((task) => task.tabId === tabId);
@@ -14451,7 +14467,7 @@ export default function CodexFlowManagerUI() {
             </div>
           </div>
         ) : null}
-          {tabs.map((tab) => {
+          {tabs.map((tab) => <ConsoleTabInput key={tab.id} store={inputValuesByTabRef} tabId={tab.id}>{({ draftByTab, chipsByTab }) => {
             if (tab.kind === "git") {
               return (
                 <TabsContent
@@ -14486,7 +14502,7 @@ export default function CodexFlowManagerUI() {
             );
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
-            const inputStatusBar = renderAgentTurnStatusBar(tab.id, "mb-0.5 px-1", tab.historySessionId);
+            const inputStatusBar = renderAgentTurnClock(tab.id, "mb-0.5 px-1", tab.historySessionId);
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
             const tabExecEnv = getTabExecEnv(tab.id, tab.providerId);
 
@@ -14526,7 +14542,7 @@ export default function CodexFlowManagerUI() {
                           className="relative flex flex-1 flex-col rounded-[26px] bg-[var(--cf-surface-solid)] shadow-apple-lg animate-[cfFullscreenPanelEnter_260ms_cubic-bezier(0.4,0,0.2,1)_both] data-[state=closing]:animate-[cfFullscreenPanelExit_220ms_cubic-bezier(0.4,0,0.2,1)_forwards]"
                           >
                             <div className="h-5 shrink-0">
-                              {renderAgentTurnStatusBar(tab.id, "px-4 pt-0.5 pb-0.5", tab.historySessionId)}
+                              {renderAgentTurnClock(tab.id, "px-4 pt-0.5 pb-0.5", tab.historySessionId)}
                             </div>
                             {scheduledList}
                             <PathChipsInput
@@ -14635,7 +14651,7 @@ export default function CodexFlowManagerUI() {
                 </Card>
               </TabsContent>
             );
-          })}
+          }}</ConsoleTabInput>)}
       </Tabs>
     </div>
   );

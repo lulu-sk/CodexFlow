@@ -43,7 +43,7 @@ function createSendHarness(send: () => Promise<boolean>) {
     currentWindowId: "main",
     isTabOwnedByWindow: (tab: { windowId: string }, windowId: string) => tab.windowId === windowId,
     pendingCommandSendByTabRef,
-    compileTextFromChipsAndDraft: () => draftByTab.example,
+    compileTextFromChipsAndDraft: () => drafts.example,
     collectGrokAttachmentPaths: () => [],
     ptyByTabRef: { current: { example: "pty-example" } },
     tabExecEnvByTabRef: { current: { example: { terminal: "pwsh" } } },
@@ -65,6 +65,7 @@ function createSendHarness(send: () => Promise<boolean>) {
     t: (key: string) => key,
     chipsByTab,
     draftByTab,
+    inputValuesByTabRef: { get current() { return { draftByTab: drafts, chipsByTab: chips }; } },
     setChipsByTab: vi.fn((update) => { chips = update(chips); }),
     setDraftByTab: vi.fn((update) => { drafts = update(drafts); }),
     setInputFullscreenState: vi.fn(),
@@ -95,6 +96,14 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(harness.readDraft()).toBe("待发送正文");
     expect(harness.deps.cancelAgentTurnTimer).toHaveBeenCalledWith("example", "paste-failed");
     expect(harness.write).not.toHaveBeenCalled();
+  });
+
+  it("父组件尚未刷新时，立即发送也使用最新输入并清空已发送的草稿", async () => {
+    const harness = createSendHarness(async () => true);
+    harness.editDraft("刚输入的最新正文");
+    await harness.sendCommand();
+    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", "刚输入的最新正文", expect.any(Object));
+    expect(harness.readDraft()).toBe("");
   });
 
   it("等待粘贴期间连续点击只发送一次，完成后保留新输入", async () => {

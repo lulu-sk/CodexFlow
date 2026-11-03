@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import PathChipsInput, { buildPathChipFromPath, mergePathChips, createPathChipsHistory, recordPathChipsHistoryChange, type PathChip, type PathChipsValueState } from "./path-chips-input";
 import { ScheduledMessageQueue, type ScheduledMessageResult, type ScheduledMessageRepeatEnd } from "../../../../electron/scheduledMessages";
+import { createConsoleInputStore } from "@/lib/console-input-store";
+import { ConsoleTabInput } from "@/components/console-tab-input";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -499,6 +501,40 @@ describe("PathChipsInput 撤回历史", () => {
     restoreRaf = null;
     try { cleanup?.(); } catch {}
     cleanup = null;
+  });
+
+  it("隔离父组件后，真实输入框仍可连续输入、撤销、重做和接收外部清空", async () => {
+    restoreRaf = installSyncRequestAnimationFrame();
+    const mounted = createMountedRoot();
+    cleanup = mounted.unmount;
+    const store = createConsoleInputStore({ draftByTab: {}, chipsByTab: {} });
+    const history = createPathChipsHistory();
+    let parentRenders = 0;
+    /** 使用应用相同的输入边界，验证真实输入组件不依赖父组件重渲染。 */
+    function IsolatedInput() {
+      parentRenders++;
+      return <ConsoleTabInput store={store} tabId="example">{({ draftByTab, chipsByTab }) => <PathChipsInput
+        history={history}
+        draft={draftByTab.example || ""}
+        chips={chipsByTab.example || []}
+        onDraftChange={(value) => store.setDraftByTab((current) => ({ ...current, example: value }))}
+        onChipsChange={(value) => store.setChipsByTab((current) => ({ ...current, example: value }))}
+      />}</ConsoleTabInput>;
+    }
+    await act(async () => mounted.root.render(<IsolatedInput />));
+    const editor = getEditor(mounted.host);
+    editor.focus();
+    await dispatchInput(editor, "新", "insertText");
+    await dispatchInput(editor, "新输入", "insertText");
+    expect(editor.value).toBe("新输入");
+    expect(store.current.draftByTab.example).toBe("新输入");
+    await dispatchKeyDown(editor, { key: "z", ctrlKey: true });
+    expect(editor.value).toBe("");
+    await dispatchKeyDown(editor, { key: "y", ctrlKey: true });
+    expect(editor.value).toBe("新输入");
+    await act(async () => store.setDraftByTab({ example: "" }));
+    expect(editor.value).toBe("");
+    expect(parentRenders).toBe(1);
   });
 
   it("Backspace 删除的 chip 可以通过 Ctrl+Z 撤回", async () => {
