@@ -68,13 +68,16 @@ afterEach(() => {
 describe("history virtualized list viewport synchronization", () => {
   it.each([
     { label: "上方行变高", scrollTop: 250, changes: { "item-1": 160 }, expected: 310 },
+    { label: "上方长正文加载后增高超过缓冲区", scrollTop: 250, changes: { "item-1": 2100 }, expected: 2250 },
+    { label: "上方长消息收缩超过缓冲区", scrollTop: 2250, initialHeights: { "item-1": 2100 }, changes: { "item-1": 100 }, expected: 250 },
     { label: "上方行变矮", scrollTop: 250, changes: { "item-1": 40 }, expected: 190 },
     { label: "总高度不变但上方行变高", scrollTop: 250, changes: { "item-1": 160, "item-3": 40 }, expected: 310 },
     { label: "正好位于下一行起点", scrollTop: 200, changes: { "item-1": 160 }, expected: 260 },
     { label: "当前行和下方行变高", scrollTop: 250, changes: { "item-2": 160, "item-3": 160 }, expected: 250 },
     { label: "接近末尾时上方行变矮", scrollTop: 890, changes: { "item-7": 40 }, expected: 830 },
     { label: "滚轮已移动但视口帧尚未同步", scrollTop: 250, manualTop: 340, changes: { "item-2": 160 }, expected: 400 },
-  ])("$label 时保留当前消息在视口中的位置", ({ scrollTop: initialTop, manualTop, changes, expected }) => {
+  ])("$label 时保留当前消息在视口中的位置", ({ scrollTop: initialTop, manualTop, initialHeights, changes, expected }) => {
+    for (const [key, height] of Object.entries(initialHeights || {})) measuredHeights.set(key, height);
     vi.stubGlobal("ResizeObserver", TestResizeObserver);
     vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockImplementation(function (this: HTMLElement) {
       return measuredHeights.get(this.dataset.historyVirtualKey || "") ?? 100;
@@ -98,6 +101,10 @@ describe("history virtualized list viewport synchronization", () => {
     });
     act(() => { viewport.scrollTop = initialTop; listRef.current?.syncViewport(); });
     if (manualTop !== undefined) viewport.scrollTop = manualTop;
+    const readingRow = Array.from(container.querySelectorAll<HTMLElement>("[data-history-virtual-key]"))
+      .find((row) => parseFloat(row.style.top) + row.offsetHeight > (manualTop ?? initialTop));
+    expect(readingRow).toBeDefined();
+    const readingKey = readingRow!.dataset.historyVirtualKey;
     try {
       act(() => {
         for (const [key, height] of Object.entries(changes)) {
@@ -108,6 +115,7 @@ describe("history virtualized list viewport synchronization", () => {
         }
       });
       expect(viewport.scrollTop).toBe(expected);
+      expect(container.querySelector(`[data-history-virtual-key='${readingKey}']`)).toBe(readingRow);
     } finally {
       act(() => root.unmount());
     }
