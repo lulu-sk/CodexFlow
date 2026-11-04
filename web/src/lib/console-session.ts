@@ -16,6 +16,8 @@ const CONSOLE_SESSION_VERSION = 1 as const;
 export type PersistedConsoleTab = {
   id: string;
   name: string;
+  /** 手动名称始终优先；旧快照缺失来源时保守保留。 */
+  nameSource?: "default" | "agent" | "manual";
   providerId: string;
   kind?: "terminal" | "git";
   windowId?: string;
@@ -147,7 +149,8 @@ function normalizeTabsByProject(input: unknown): Record<string, PersistedConsole
       const historySessionId = toNonEmptyString(obj.historySessionId) || undefined;
       const createdAtNum = Number(obj.createdAt);
       const createdAt = Number.isFinite(createdAtNum) ? createdAtNum : Date.now();
-      tabs.push({ id, name, providerId, kind, windowId, historySessionId, createdAt });
+      const nameSource = ["default", "agent", "manual"].includes(obj.nameSource) ? obj.nameSource : undefined;
+      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, createdAt });
     }
     out[projectId] = tabs;
   }

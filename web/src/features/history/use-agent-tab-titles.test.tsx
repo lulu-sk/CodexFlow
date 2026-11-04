@@ -1,0 +1,90 @@
+// @vitest-environment jsdom
+// SPDX-License-Identifier: Apache-2.0
+// Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
+
+import React, { act, useState } from "react";
+import { createRoot, type Root } from "react-dom/client";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { applyAgentSessionTitle, useAgentTabTitles } from "./use-agent-tab-titles";
+import { loadConsoleSession, saveConsoleSession, type PersistedConsoleTab } from "@/lib/console-session";
+
+(globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+const tab: PersistedConsoleTab = { id: "tab", name: "终端", nameSource: "default", providerId: "codex", historySessionId: "session", createdAt: 0 };
+const title = { providerId: "codex", sessionId: "session", title: "修复登录" };
+let root: Root;
+let container: HTMLDivElement;
+let setTabs: React.Dispatch<React.SetStateAction<Record<string, PersistedConsoleTab[]>>>;
+
+/** 挂载真实状态更新与轮询，用于覆盖异步改名竞态。 */
+function Harness({ editing = null }: { editing?: string | null }) {
+  const [tabs, update] = useState<Record<string, PersistedConsoleTab[]>>({ project: [tab] });
+  setTabs = update;
+  useAgentTabTitles(tabs, update, "main", editing);
+  return <span>{tabs.project[0].name}</span>;
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  container = document.createElement("div");
+  root = createRoot(container);
+  window.localStorage.clear();
+});
+afterEach(() => {
+  act(() => root.unmount());
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+});
+
+describe("标签自动标题", () => {
+  it("只接受相同引擎、相同会话且未手动命名的标签", () => {
+    expect(applyAgentSessionTitle(tab, title)).toMatchObject({ name: title.title, nameSource: "agent" });
+    for (const changed of [
+      { nameSource: "manual" as const }, { nameSource: undefined }, { kind: "git" as const },
+      { providerId: "claude" }, { historySessionId: "another" },
+    ]) {
+      const protectedTab = { ...tab, ...changed };
+      expect(applyAgentSessionTitle(protectedTab, title)).toBe(protectedTab);
+    }
+  });
+
+  it("保存、刷新和移动窗口后仍保留手动名称标记；旧快照不自动改名", () => {
+    saveConsoleSession({ version: 1, savedAt: 0, tabsByProject: { project: [
+      { ...tab, name: "我的标签", nameSource: "manual", windowId: "detached" },
+      { ...tab, id: "legacy", nameSource: undefined },
+    ] }, ptyByTab: {} });
+    const restored = loadConsoleSession()!.tabsByProject.project;
+    expect(restored[0]).toMatchObject({ name: "我的标签", nameSource: "manual", windowId: "detached", historySessionId: "session" });
+    expect(applyAgentSessionTitle(restored[0], title)).toBe(restored[0]);
+    expect(applyAgentSessionTitle(restored[1], title)).toBe(restored[1]);
+  });
+
+  it("晚到的标题通过轮询更新，后续检查不重复改名", async () => {
+    const titles = vi.fn().mockResolvedValueOnce({ ok: true, titles: [] }).mockResolvedValue({ ok: true, titles: [title] });
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness />); });
+    expect(container.textContent).toBe("终端");
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(container.textContent).toBe("修复登录");
+    await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
+    expect(titles.mock.calls.length).toBeLessThanOrEqual(4);
+  });
+
+  it("读取途中手动改名，旧响应也不能覆盖", async () => {
+    let resolve!: (value: unknown) => void;
+    const titles = vi.fn(() => new Promise((done) => { resolve = done; }));
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness />); });
+    await act(async () => { setTabs({ project: [{ ...tab, name: "自己写的", nameSource: "manual" }] }); });
+    await act(async () => { resolve({ ok: true, titles: [title] }); });
+    expect(container.textContent).toBe("自己写的");
+    await act(async () => { await vi.advanceTimersByTimeAsync(15000); });
+    expect(titles).toHaveBeenCalledTimes(1);
+  });
+
+  it("编辑中的标签不请求自动标题", async () => {
+    const titles = vi.fn();
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness editing="tab" />); });
+    expect(titles).not.toHaveBeenCalled();
+  });
+});

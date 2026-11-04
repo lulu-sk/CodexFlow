@@ -31,6 +31,7 @@ import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
+import { readAgentSessionTitles } from "./agentSessions/titles";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
@@ -4917,6 +4918,15 @@ ipcMain.handle('history.list', async (_e, args: {
     return { ok: true, sessions: paginate(fallback) };
   } catch (e: any) {
     return { ok: false, error: String(e) };
+  }
+});
+
+/** 标题查询只允许按已索引会话编号读取，避免暴露任意路径读取能力。 */
+ipcMain.handle("history.titles", async (_event, requests: unknown) => {
+  try {
+    return { ok: true, titles: await readAgentSessionTitles(requests, getIndexedSummaries()) };
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 });
 

@@ -836,6 +836,8 @@ export type HistoryFavoriteEntry = {
 };
 
 export interface HistoryAPI {
+  /** 只读取已索引会话的明确标题，不生成标题或接收文件路径。 */
+  titles(requests: import("../../../electron/agentSessions/titles").AgentTitleRequest[]): Promise<{ ok: boolean; titles?: import("../../../electron/agentSessions/titles").AgentSessionTitle[]; error?: string }>;
   detailOpen(args: { filePath: string; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailSnapshot>>;
   detailPreview(args: { filePath: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
   detailQuery(args: { token: string; requestId: string; query: import("../../../electron/history-detail/contracts").DetailQuery }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailQueryResult>>;
