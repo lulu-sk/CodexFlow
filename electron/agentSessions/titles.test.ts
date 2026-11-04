@@ -4,13 +4,13 @@
 import { promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { HistorySummary } from "../history";
 import { readAgentSessionTitles } from "./titles";
 
 let root: string;
 beforeEach(async () => { root = await fs.mkdtemp(path.join(os.tmpdir(), "agent-titles-")); });
-afterEach(async () => { await fs.rm(root, { recursive: true, force: true }); });
+afterEach(async () => { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); });
 
 /** 创建去标识化的已索引会话及其标题文件。 */
 async function fixture(providerId: HistorySummary["providerId"], content: string, extension = "jsonl"): Promise<HistorySummary> {
@@ -74,5 +74,64 @@ describe("明确会话标题读取", () => {
   it("拒绝非法请求和过大批次", async () => {
     await expect(readAgentSessionTitles([{ providerId: "unknown", sessionId: "id" }], [])).rejects.toThrow();
     await expect(readAgentSessionTitles(new Array(65).fill({ providerId: "codex", sessionId: "id" }), [])).rejects.toThrow();
+  });
+
+  it("活跃大文件只读取追加字节；未变文件不再打开", async () => {
+    const summary = await fixture("claude", `${"x".repeat(9 * 1024 * 1024)}\n{"type":"custom-title","customTitle":"手动会话名"}\n`);
+    expect((await read(summary))[0]?.title).toBe("手动会话名");
+    let bytesRead = 0;
+    const open = fs.open.bind(fs);
+    const opened = vi.spyOn(fs, "open").mockImplementation(async (...args) => {
+      const file = await open(...args);
+      const originalRead = file.read.bind(file);
+      vi.spyOn(file, "read").mockImplementation(async (...readArgs: any[]) => {
+        const result = await (originalRead as any)(...readArgs);
+        bytesRead += result.bytesRead;
+        return result;
+      });
+      return file;
+    });
+    await read(summary);
+    expect(opened).not.toHaveBeenCalled();
+    const appended = '{"type":"ai-title","aiTitle":"新自动标题"}\n';
+    await fs.appendFile(summary.filePath, appended, "utf8");
+    expect((await read(summary))[0]?.title).toBe("手动会话名");
+    expect(bytesRead).toBeLessThanOrEqual(Buffer.byteLength(appended) + 128);
+  });
+
+  it("跨轮次补齐半行和多字节字符，不遗漏后续改名", async () => {
+    const line = Buffer.from('{"type":"ai-title","aiTitle":"中文标题"}\n');
+    const split = line.indexOf(Buffer.from("中")) + 1;
+    const summary = await fixture("claude", "");
+    await fs.writeFile(summary.filePath, line.subarray(0, split));
+    expect(await read(summary)).toEqual([]);
+    await fs.appendFile(summary.filePath, line.subarray(split));
+    expect((await read(summary))[0]?.title).toBe("中文标题");
+  });
+
+  it("文件截断、同大小重写及替换后重新读取标题", async () => {
+    const summary = await fixture("claude", '{"type":"custom-title","customTitle":"旧手动会话名"}\n');
+    await read(summary);
+    await fs.writeFile(summary.filePath, '{"type":"ai-title","aiTitle":"新名"}\n', "utf8");
+    expect((await read(summary))[0]?.title).toBe("新名");
+    await fs.writeFile(summary.filePath, '{"type":"ai-title","aiTitle":"改名"}\n', "utf8");
+    await fs.utimes(summary.filePath, new Date(), new Date(Date.now() + 2000));
+    expect((await read(summary))[0]?.title).toBe("改名");
+    await fs.rename(summary.filePath, `${summary.filePath}.old`);
+    await fs.writeFile(summary.filePath, '{"type":"ai-title","aiTitle":"新文件的标题更长"}\n', "utf8");
+    expect((await read(summary))[0]?.title).toBe("新文件的标题更长");
+  });
+
+  it("同一批次和并发窗口共享一次 Codex 索引读取", async () => {
+    const first = await fixture("codex", '{"id":"session-id","thread_name":"一"}\n{"id":"second","thread_name":"二"}\n');
+    const summaries = [first, { ...first, id: "second", resumeId: "second" }];
+    const requests = summaries.map((summary) => ({ providerId: summary.providerId, sessionId: summary.resumeId }));
+    const opened = vi.spyOn(fs, "open");
+    const stat = vi.spyOn(fs, "stat");
+    const results = await Promise.all([readAgentSessionTitles(requests, summaries), readAgentSessionTitles(requests, summaries)]);
+    expect(results[0].map((item) => item.title)).toEqual(["一", "二"]);
+    expect(results[1]).toEqual(results[0]);
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(stat).toHaveBeenCalledTimes(1);
   });
 });

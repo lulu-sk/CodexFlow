@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { useEffect, type Dispatch, type SetStateAction } from "react";
+import { useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import type { AgentSessionTitle } from "../../../../electron/agentSessions/titles";
 import type { PersistedConsoleTab } from "@/lib/console-session";
 import { isTabOwnedByWindow } from "@/lib/tab-window";
@@ -21,22 +21,31 @@ export function useAgentTabTitles<T extends PersistedConsoleTab>(
   windowId: string,
   editingTabId: string | null,
 ): void {
-  useEffect(() => {
-    const tabs = Object.values(tabsByProject).flat().filter((tab) =>
+  const pendingRequest = useRef<Promise<unknown> | null>(null);
+  const requestsKey = useMemo(() => {
+    const requests = Object.values(tabsByProject).flat().filter((tab) =>
       tab.kind !== "git" && isTabOwnedByWindow(tab, windowId) && tab.id !== editingTabId
       && (tab.nameSource === "default" || tab.nameSource === "agent") && tab.historySessionId
-      && ["codex", "claude", "gemini", "grok"].includes(tab.providerId));
-    if (!tabs.length || !window.host?.history?.titles) return;
+      && ["codex", "claude", "gemini", "grok"].includes(tab.providerId))
+      .map((tab) => JSON.stringify({ providerId: tab.providerId, sessionId: tab.historySessionId! }));
+    return `[${[...new Set(requests)].sort().join(",")}]`;
+  }, [tabsByProject, windowId, editingTabId]);
+  useEffect(() => {
+    const requests = JSON.parse(requestsKey) as { providerId: string; sessionId: string }[];
+    if (!requests.length || !window.host?.history?.titles) return;
     let cancelled = false;
     let timer: ReturnType<typeof setTimeout> | undefined;
     /** 一次批量查询后再安排下一次，避免慢磁盘造成请求堆积。 */
     const refresh = async () => {
       try {
         const titles: AgentSessionTitle[] = [];
-        for (let offset = 0; offset < tabs.length && !cancelled; offset += 64) {
-          const reply = await window.host.history.titles(tabs.slice(offset, offset + 64).map((tab) => ({
-            providerId: tab.providerId, sessionId: tab.historySessionId!,
-          })));
+        for (let offset = 0; offset < requests.length && !cancelled; offset += 64) {
+          // 绑定变化不会取消主进程读取，等待旧请求结束，避免快速切换时堆积。
+          await pendingRequest.current?.catch(() => {});
+          if (cancelled) return;
+          const request = window.host.history.titles(requests.slice(offset, offset + 64));
+          pendingRequest.current = request;
+          const reply = await request;
           if (reply.ok && reply.titles) titles.push(...reply.titles);
         }
         if (cancelled || !titles.length) return;
@@ -63,5 +72,5 @@ export function useAgentTabTitles<T extends PersistedConsoleTab>(
     };
     void refresh();
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [tabsByProject, setTabsByProject, windowId, editingTabId]);
+  }, [requestsKey, setTabsByProject, windowId, editingTabId]);
 }

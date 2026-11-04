@@ -66,7 +66,7 @@ describe("标签自动标题", () => {
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(container.textContent).toBe("修复登录");
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
-    expect(titles.mock.calls.length).toBeLessThanOrEqual(4);
+    expect(titles).toHaveBeenCalledTimes(3);
   });
 
   it("读取途中手动改名，旧响应也不能覆盖", async () => {
@@ -86,5 +86,28 @@ describe("标签自动标题", () => {
     Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
     await act(async () => { root.render(<Harness editing="tab" />); });
     expect(titles).not.toHaveBeenCalled();
+  });
+
+  it("名称与无关标签状态变化不重启查询", async () => {
+    const titles = vi.fn().mockResolvedValue({ ok: true, titles: [title] });
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness />); });
+    expect(container.textContent).toBe(title.title);
+    expect(titles).toHaveBeenCalledTimes(1);
+    await act(async () => { setTabs((tabs) => ({ ...tabs, other: [{ ...tab, id: "git", kind: "git" }] })); });
+    expect(titles).toHaveBeenCalledTimes(1);
+  });
+
+  it("切换会话时等待旧请求完成，旧标题不写入新会话", async () => {
+    let resolve!: (value: unknown) => void;
+    const titles = vi.fn().mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockResolvedValue({ ok: true, titles: [{ ...title, sessionId: "next", title: "新会话标题" }] });
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness />); });
+    await act(async () => { setTabs({ project: [{ ...tab, historySessionId: "next" }] }); });
+    expect(titles).toHaveBeenCalledTimes(1);
+    await act(async () => { resolve({ ok: true, titles: [title] }); });
+    expect(titles).toHaveBeenCalledTimes(2);
+    expect(container.textContent).toBe("新会话标题");
   });
 });
