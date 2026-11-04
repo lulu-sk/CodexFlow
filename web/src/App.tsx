@@ -137,6 +137,7 @@ import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type Hist
 import { HistoryActivityDisclosure, useHistoryActivityScrollAnchor } from "@/features/history/history-activity-disclosure";
 import { useHistoryDetailBottomFollow } from "@/features/history/use-history-detail-bottom-follow";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab, shouldWaitForHistorySessionBinding } from "@/features/history/session-binding";
+import { useAgentTabTitles } from "@/features/history/use-agent-tab-titles";
 import { lookupHistoryWithStableContext } from "@/features/history/session-lookup";
 import { shouldMergeHistoryPrefetchIntoVisibleList } from "@/features/history/prefetch-visibility";
 import {
@@ -1866,6 +1867,7 @@ export default function CodexFlowManagerUI() {
       out[projectId] = list.map((tab) => ({
         id: tab.id,
         name: tab.name,
+        nameSource: tab.nameSource,
         kind: tab.kind === "git" ? "git" : "terminal",
         providerId: tab.providerId,
         windowId: resolveTabWindowId(tab),
@@ -1899,6 +1901,7 @@ export default function CodexFlowManagerUI() {
   });
   // 编辑标签名状态
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
+  useAgentTabTitles(tabsByProject, setTabsByProject, currentWindowId, editingTabId);
   const [renameDraft, setRenameDraft] = useState<string>("");
   const [renameWidth, setRenameWidth] = useState<number | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
@@ -2275,6 +2278,7 @@ export default function CodexFlowManagerUI() {
           nextTabsByProject[projectId] = (list || []).map((tab) => ({
             id: tab.id,
             name: tab.name,
+            nameSource: tab.nameSource,
             kind: tab.kind === "git" ? "git" : "terminal",
             providerId: tab.providerId,
             windowId: resolveTabWindowId(tab),
@@ -2320,9 +2324,11 @@ export default function CodexFlowManagerUI() {
             nextTabsByProject[projectId] = (list || []).map((tab) => ({
               id: tab.id,
               name: tab.name,
+              nameSource: tab.nameSource,
               kind: tab.kind === "git" ? "git" : "terminal",
               providerId: tab.providerId,
               windowId: resolveTabWindowId(tab),
+              historySessionId: tab.historySessionId,
               createdAt: tab.createdAt,
               logs: [],
             }));
@@ -2500,7 +2506,7 @@ export default function CodexFlowManagerUI() {
     const projKey = selectedProjectId;
     const newName = String(renameDraft || fallbackName).trim();
     setTabsByProject((m) => {
-      const list = (m[projKey] || []).map((x) => x.id === tabId ? { ...x, name: newName } : x);
+      const list = (m[projKey] || []).map((x) => x.id === tabId ? { ...x, name: newName, nameSource: "manual" as const } : x);
       return { ...m, [projKey]: list };
     });
     setEditingTabId(null);
@@ -9195,6 +9201,7 @@ export default function CodexFlowManagerUI() {
     const tab: ConsoleTab = {
       id: uid(),
       name: String(tabName),
+      nameSource: "default",
       providerId,
       windowId: currentWindowId,
       logs: [],
@@ -9232,7 +9239,7 @@ export default function CodexFlowManagerUI() {
         tab.name = nextName;
         const renamedTabsByProject = {
           ...tabsByProjectRef.current,
-          [project.id]: (tabsByProjectRef.current[project.id] || []).map((item) => item.id === tab.id ? { ...item, name: nextName } : item),
+          [project.id]: (tabsByProjectRef.current[project.id] || []).map((item) => item.id === tab.id && item.nameSource === "default" ? { ...item, name: nextName } : item),
         };
         tabsByProjectRef.current = renamedTabsByProject;
         setTabsByProject(renamedTabsByProject);
@@ -9322,6 +9329,7 @@ export default function CodexFlowManagerUI() {
       id: uid(),
       // 默认使用当前设置中的终端名称
       name: String(tabName),
+      nameSource: "default",
       providerId,
       windowId: currentWindowId,
       logs: [],
@@ -9361,7 +9369,7 @@ export default function CodexFlowManagerUI() {
         tab.name = nextName;
         const renamedTabsByProject = {
           ...tabsByProjectRef.current,
-          [project.id]: (tabsByProjectRef.current[project.id] || []).map((item) => item.id === tab.id ? { ...item, name: nextName } : item),
+          [project.id]: (tabsByProjectRef.current[project.id] || []).map((item) => item.id === tab.id && item.nameSource === "default" ? { ...item, name: nextName } : item),
         };
         tabsByProjectRef.current = renamedTabsByProject;
         setTabsByProject(renamedTabsByProject);
@@ -9641,6 +9649,7 @@ export default function CodexFlowManagerUI() {
     const tab: ConsoleTab = {
       id: uid(),
       name: String(args?.title || "").trim() || defaultTitle,
+      nameSource: "manual",
       kind: "terminal",
       providerId: activeProviderId,
       windowId: currentWindowId,
@@ -11343,6 +11352,7 @@ export default function CodexFlowManagerUI() {
     const tab: ConsoleTab = {
       id: uid(),
       name: String(tabName),
+      nameSource: "default",
       providerId,
       windowId: currentWindowId,
       logs: [],
@@ -14843,6 +14853,7 @@ export default function CodexFlowManagerUI() {
         const tab: ConsoleTab = {
           id: uid(),
           name: String(tabName),
+          nameSource: "default",
           providerId,
           windowId: currentWindowId,
           historySessionId: String(sessionId || session?.resumeId || session?.id || "").trim() || undefined,
@@ -19581,6 +19592,7 @@ function serializeConsoleTabsByProject(
     compactTabsByProject[projectId] = list.map((tab) => ({
       id: tab.id,
       name: tab.name,
+      nameSource: tab.nameSource,
       kind: tab.kind === "git" ? "git" : "terminal",
       providerId: tab.providerId,
       windowId: resolveTabWindowId(tab),

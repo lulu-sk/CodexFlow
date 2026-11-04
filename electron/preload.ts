@@ -644,6 +644,8 @@ contextBridge.exposeInMainWorld('host', {
     },
   },
   history: {
+    /** 批量读取已绑定会话的标题。 */
+    titles: (requests: unknown) => ipcRenderer.invoke("history.titles", requests),
     list: async (args: {
       scope?: "current_project" | "project_group" | "all_sessions";
       projectWslPath?: string;
