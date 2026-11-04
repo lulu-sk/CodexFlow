@@ -37,6 +37,7 @@ export type VirtualizedLayout = {
 type VirtualizedMeasuredRowProps = {
   itemKey: string;
   top: number;
+  height: number;
   onHeightChange: (itemKey: string, height: number) => void;
   children: React.ReactNode;
 };
@@ -198,7 +199,7 @@ function useVirtualizedViewport(
 /**
  * 中文说明：包装单个可见行，并在尺寸变化时回传真实高度。
  */
-function VirtualizedMeasuredRow({ itemKey, top, onHeightChange, children }: VirtualizedMeasuredRowProps) {
+function VirtualizedMeasuredRow({ itemKey, top, height, onHeightChange, children }: VirtualizedMeasuredRowProps) {
   const rowRef = useRef<HTMLDivElement | null>(null);
 
   useLayoutEffect(() => {
@@ -228,13 +229,16 @@ function VirtualizedMeasuredRow({ itemKey, top, onHeightChange, children }: Virt
     <div
       ref={rowRef}
       data-history-virtual-key={itemKey}
+      className="[&:has([data-history-content-loading])]:min-h-[var(--history-row-height)]"
       style={{
+        // 正文重载和 Markdown 排版期间保留行高，防止短占位覆盖已经测量的长消息。
+        "--history-row-height": `${height}px`,
         position: "absolute",
         top,
         left: 0,
         right: 0,
         paddingBottom: "0.5rem",
-      }}
+      } as React.CSSProperties}
     >
       {children}
     </div>
@@ -335,7 +339,8 @@ function VirtualizedListInner<TItem>({
 
   const { viewport, syncViewport } = useVirtualizedViewport(scrollContainerRef, layout, viewportKey);
   const overscanPx = Math.max(estimateItemHeight, overscan ?? estimateItemHeight * 4);
-  const viewportTopInList = Math.max(0, viewport.scrollTop - hostOffsetTop);
+  // 同一帧按补偿后的位置选取窗口，避免长行加载时把当前阅读行卸载再重载。
+  const viewportTopInList = Math.max(0, (anchoredScrollTop ?? viewport.scrollTop) - hostOffsetTop);
   const windowStart = Math.max(0, viewportTopInList - overscanPx);
   const windowEnd = Math.max(0, viewportTopInList + viewport.height + overscanPx);
   const startIndex = items.length > 0 ? findVisibleStartIndex(layout.tops, layout.heights, windowStart) : 0;
@@ -409,7 +414,7 @@ function VirtualizedListInner<TItem>({
   return (
     <div ref={hostRef} style={{ position: "relative", minHeight: 0, minWidth: 0, height: layout.totalHeight, overflowAnchor: "none" }}>
       {visibleItems.map(({ item, index, key, top }) => (
-        <VirtualizedMeasuredRow key={key} itemKey={key} top={top} onHeightChange={handleHeightChange}>
+        <VirtualizedMeasuredRow key={key} itemKey={key} top={top} height={layout.heights[index]} onHeightChange={handleHeightChange}>
           {renderItem(item, index)}
         </VirtualizedMeasuredRow>
       ))}
