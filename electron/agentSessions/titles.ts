@@ -9,7 +9,18 @@ export type AgentTitleRequest = { providerId: string; sessionId: string };
 export type AgentSessionTitle = AgentTitleRequest & { title: string };
 
 const MAX_BYTES = 8 * 1024 * 1024;
-const cache = new Map<string, { signature: string; titles: Map<string, string> }>();
+type TitleFileCache = {
+  signature: string;
+  identity: string;
+  size: number;
+  offset: number;
+  boundary: boolean;
+  checkpoint: Buffer;
+  titles: Map<string, string>;
+};
+const cache = new Map<string, TitleFileCache>();
+const pendingReads = new Map<string, Promise<Map<string, string>>>();
+const summaryLookups = new WeakMap<readonly HistorySummary[], Map<string, HistorySummary>>();
 
 /** 只接受短文本标题，去掉终端控制字符及换行。 */
 function cleanTitle(value: unknown): string {
@@ -22,6 +33,7 @@ function cleanTitle(value: unknown): string {
 function collectTitle(titles: Map<string, string>, providerId: string, record: any): void {
   if (!record || typeof record !== "object") return;
   if (providerId === "codex" && typeof record.id === "string" && typeof record.thread_name === "string") {
+    titles.delete(record.id);
     titles.set(record.id, cleanTitle(record.thread_name));
   } else if (providerId === "claude") {
     if (record.type === "custom-title") titles.set("custom", cleanTitle(record.customTitle));
@@ -34,24 +46,44 @@ function collectTitle(titles: Map<string, string>, providerId: string, record: a
   }
 }
 
-/** 按文件签名缓存标题；读取有上限，文件正写入或不可用时由调用方稍后重试。 */
+/** 合并多个窗口对同一标题文件的在途读取。 */
 async function readTitleFile(filePath: string, providerId: string): Promise<Map<string, string>> {
+  const key = `${providerId}:${filePath}`;
+  const pending = pendingReads.get(key);
+  if (pending) return pending;
+  const request = readChangedTitleFile(filePath, providerId, key);
+  pendingReads.set(key, request);
+  try { return await request; }
+  finally { pendingReads.delete(key); }
+}
+
+/** 未变文件只检查状态；JSONL 校验旧尾部后只读取新增部分，截断或替换则重新读取。 */
+async function readChangedTitleFile(filePath: string, providerId: string, key: string): Promise<Map<string, string>> {
+  const observed = await fs.stat(filePath);
+  const previous = cache.get(key);
+  if (previous?.signature === `${observed.size}:${observed.mtimeMs}:${observed.ctimeMs}`) return previous.titles;
   const file = await fs.open(filePath, "r");
   try {
     const stat = await file.stat();
     const signature = `${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
-    const key = `${providerId}:${filePath}`;
-    const previous = cache.get(key);
-    if (previous?.signature === signature) return previous.titles;
+    const identity = `${stat.dev}:${stat.ino}:${stat.birthtimeMs}`;
     const jsonl = /\.(jsonl|ndjson)$/i.test(filePath);
     if (!jsonl && stat.size > MAX_BYTES) return new Map();
-    // shortcut: 超大 JSONL 只检查末尾 8 MiB；标题落在更早位置时保持原标签，需支持时再做增量索引。
-    const start = jsonl ? Math.max(0, stat.size - MAX_BYTES) : 0;
-    const buffer = Buffer.alloc(Math.min(stat.size, MAX_BYTES));
+    let append = jsonl && !!previous && previous.identity === identity && stat.size > previous.size;
+    if (append && previous) {
+      const checkpoint = Buffer.alloc(previous.checkpoint.length);
+      await file.read(checkpoint, 0, checkpoint.length, previous.size - checkpoint.length);
+      append = checkpoint.equals(previous.checkpoint);
+    }
+    // shortcut: 首次读取或新增数据超过 8 MiB 时只检查末尾；范围外标题保持原名，需支持时再扩展扫描。
+    const start = jsonl ? Math.max(append ? previous!.offset : 0, stat.size - MAX_BYTES) : 0;
+    const boundary = start === 0 || (append && start === previous!.offset && previous!.boundary);
+    const buffer = Buffer.alloc(stat.size - start);
     const { bytesRead } = await file.read(buffer, 0, buffer.length, start);
+    if (bytesRead !== buffer.length) return new Map();
     let text = buffer.subarray(0, bytesRead).toString("utf8").replace(/^\uFEFF/, "");
-    if (start > 0) text = text.includes("\n") ? text.slice(text.indexOf("\n") + 1) : "";
-    const titles = new Map<string, string>();
+    if (!boundary) text = text.includes("\n") ? text.slice(text.indexOf("\n") + 1) : "";
+    const titles = new Map<string, string>(append ? previous!.titles : []);
     if (jsonl) {
       for (const line of text.split(/\r?\n/)) {
         if (!/"(?:thread_name|customTitle|aiTitle|summary)"\s*:/.test(line)) continue;
@@ -61,13 +93,33 @@ async function readTitleFile(filePath: string, providerId: string): Promise<Map<
       collectTitle(titles, providerId, JSON.parse(text));
     }
     const after = await file.stat();
-    if (after.size !== stat.size || after.mtimeMs !== stat.mtimeMs) return new Map();
+    // 允许读取期间继续追加，下次从本次快照末尾补读；重写中的 JSON 不缓存。
+    if (after.size < stat.size || (after.mtimeMs !== stat.mtimeMs && (!jsonl || after.size === stat.size))) return new Map();
+    const newline = buffer.lastIndexOf(10);
+    const offset = newline >= 0 ? start + newline + 1 : boundary ? start : stat.size;
+    const checkpoint = Buffer.alloc(Math.min(64, stat.size));
+    await file.read(checkpoint, 0, checkpoint.length, stat.size - checkpoint.length);
+    cache.delete(key);
     if (cache.size >= 128) cache.delete(cache.keys().next().value!);
-    cache.set(key, { signature, titles });
+    while (titles.size > 50_000) titles.delete(titles.keys().next().value!);
+    cache.set(key, { signature, identity, size: stat.size, offset, boundary: newline >= 0 || boundary, checkpoint, titles });
     return titles;
   } finally {
     await file.close();
   }
+}
+
+/** 同一索引快照只建立一次编号映射，后续查询不再遍历全部历史。 */
+function getSummaryLookup(summaries: readonly HistorySummary[]): Map<string, HistorySummary> {
+  const cached = summaryLookups.get(summaries);
+  if (cached) return cached;
+  const lookup = new Map<string, HistorySummary>();
+  for (const summary of summaries) {
+    const key = `${summary.providerId}:${summary.resumeId || summary.id}`;
+    if (!lookup.has(key)) lookup.set(key, summary);
+  }
+  summaryLookups.set(summaries, lookup);
+  return lookup;
 }
 
 /** 按已索引会话的精确编号读取标题，不接受渲染进程提供文件路径。 */
@@ -81,11 +133,12 @@ export async function readAgentSessionTitles(requests: unknown, summaries: reado
     wanted.set(`${item.providerId}:${item.sessionId}`, item);
   }
   const result: AgentSessionTitle[] = [];
-  for (const summary of summaries) {
-    if (!wanted.size) break;
-    const request = wanted.get(`${summary.providerId}:${summary.resumeId || summary.id}`);
-    if (!request) continue;
-    wanted.delete(`${request.providerId}:${request.sessionId}`);
+  if (!wanted.size) return result;
+  const lookup = getSummaryLookup(summaries);
+  const reads = new Map<string, Promise<Map<string, string>>>();
+  for (const [key, request] of wanted) {
+    const summary = lookup.get(key);
+    if (!summary) continue;
     try {
       let filePath = summary.filePath;
       if (request.providerId === "codex") {
@@ -93,7 +146,13 @@ export async function readAgentSessionTitles(requests: unknown, summaries: reado
         if (!home) continue;
         filePath = path.join(home, "session_index.jsonl");
       }
-      const titles = await readTitleFile(filePath, request.providerId);
+      const fileKey = `${request.providerId}:${filePath}`;
+      let read = reads.get(fileKey);
+      if (!read) {
+        read = readTitleFile(filePath, request.providerId);
+        reads.set(fileKey, read);
+      }
+      const titles = await read;
       const title = request.providerId === "codex"
         ? titles.get(request.sessionId)
         : titles.get("custom") || titles.get("auto");
