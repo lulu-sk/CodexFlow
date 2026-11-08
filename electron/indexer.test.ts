@@ -59,6 +59,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   return {
     ...actual,
     getAntigravityRootCandidatesFastAsync: vi.fn(async () => []),
+    getAntigravityHistoryRootCandidatesAsync: vi.fn(async () => []),
   };
 });
 

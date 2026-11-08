@@ -3,9 +3,10 @@
 
 import os from "node:os";
 import path from "node:path";
-import { promises as fsp } from "node:fs";
+import fs, { promises as fsp } from "node:fs";
 import type { SessionsRootCandidate } from "../../wsl";
 import { getDistroHomeSubPathUNCAsync, listDistrosAsync } from "../../wsl";
+import { isAntigravityAnchorShadowed, resolveAntigravityAnchor } from "./transcript";
 
 /**
  * 快速判断目录是否存在。
@@ -71,22 +72,90 @@ export async function getAntigravityRootCandidatesFastAsync(probeExists = true):
 }
 
 /**
- * 扫描 Antigravity CLI 会话 DB 文件。
+ * 按小写、正斜杠形式的路径判断是否属于 Antigravity 会话存储（CLI / IDE / cc-switch 私有目录）。
+ */
+export function isAntigravityHistoryPathKey(key: string): boolean {
+  return key.includes("/antigravity-cli/") || key.includes("/.gemini/antigravity/");
+}
+
+/**
+ * 列出本机 Antigravity CLI 数据目录（含 cc-switch 用 `--gemini_dir` 启动时的私有目录）。
+ */
+function listLocalAntigravityDataDirs(): string[] {
+  const dirs: string[] = [];
+  const envRoot = String(process.env.ANTIGRAVITY_HOME || "").trim();
+  if (envRoot) dirs.push(envRoot);
+  const geminiHome = String(process.env.GEMINI_HOME || "").trim();
+  if (geminiHome) dirs.push(path.join(geminiHome, "antigravity-cli"));
+  dirs.push(path.join(os.homedir(), ".gemini", "antigravity-cli"));
+  try {
+    const profilesRoot = path.join(os.homedir(), ".cc-switch", "agy");
+    for (const ent of fs.readdirSync(profilesRoot, { withFileTypes: true }))
+      if (ent.isDirectory()) dirs.push(path.join(profilesRoot, ent.name, "antigravity-cli"));
+  } catch {}
+  return dirs;
+}
+
+/**
+ * 本机历史扫描根：各数据目录的 conversations（旧版 DB）与 brain（新版 transcript），以及 IDE 的 conversations（加密 pb）。
+ */
+export function getAntigravityLocalHistoryRoots(): string[] {
+  const roots: string[] = [];
+  for (const dir of listLocalAntigravityDataDirs())
+    roots.push(path.join(dir, "conversations"), path.join(dir, "brain"));
+  roots.push(path.join(os.homedir(), ".gemini", "antigravity", "conversations"));
+  return Array.from(new Set(roots));
+}
+
+/**
+ * 获取历史索引用的 Antigravity 根路径候选（本机 + WSL UNC）。
+ * 与 `getAntigravityRootCandidatesFastAsync` 分开：后者还用于定位 hooks 配置根，不能混入 brain 等目录。
+ */
+export async function getAntigravityHistoryRootCandidatesAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+  const list: SessionsRootCandidate[] = [];
+  const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
+    list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
+  };
+  await Promise.all(getAntigravityLocalHistoryRoots().map((p) => push(p, "windows", "local")));
+  if (os.platform() === "win32") {
+    try {
+      const distros = await listDistrosAsync();
+      await Promise.all(distros.flatMap((d) => ["conversations", "brain"].map(async (sub) => {
+        const unc = await getDistroHomeSubPathUNCAsync(d.name, `.gemini/antigravity-cli/${sub}`);
+        if (unc) await push(unc, "wsl", "unc", d.name);
+      })));
+    } catch {}
+  }
+  return dedupeCandidates(list);
+}
+
+/**
+ * 扫描 Antigravity 会话锚点文件：conversations 下的 DB / pb，brain 下的 transcript_full.jsonl；
+ * 同一会话只保留优先级最高的锚点。
  */
 export async function discoverAntigravitySessionFiles(root: string): Promise<string[]> {
   const out: string[] = [];
   try {
     const baseRoot = String(root || "").trim();
     if (!baseRoot || !(await directoryExists(baseRoot))) return out;
-    const entries = await fsp.readdir(baseRoot, { withFileTypes: true }).catch(() => [] as import("node:fs").Dirent[]);
+    const entries = await fsp.readdir(baseRoot, { withFileTypes: true }).catch(() => [] as fs.Dirent[]);
+    const isBrain = path.basename(baseRoot).toLowerCase() === "brain";
     for (const ent of entries) {
-      if (!ent.isFile()) continue;
       const name = ent.name;
       const lower = name.toLowerCase();
-      if (!lower.endsWith(".db")) continue;
-      if (lower.endsWith(".db-wal") || lower.endsWith(".db-shm")) continue;
-      out.push(path.join(baseRoot, name));
+      if (isBrain) {
+        if (!ent.isDirectory()) continue;
+        const transcript = path.join(baseRoot, name, ".system_generated", "logs", "transcript_full.jsonl");
+        if (await fsp.stat(transcript).then((st) => st.isFile(), () => false)) out.push(transcript);
+        continue;
+      }
+      if (!ent.isFile()) continue;
+      if (lower.endsWith(".db") || lower.endsWith(".pb")) out.push(path.join(baseRoot, name));
     }
   } catch {}
-  return out;
+  const shadowed = await Promise.all(out.map(async (filePath) => {
+    const anchor = resolveAntigravityAnchor(filePath);
+    return !!anchor && await isAntigravityAnchorShadowed(anchor);
+  }));
+  return out.filter((_, index) => !shadowed[index]);
 }

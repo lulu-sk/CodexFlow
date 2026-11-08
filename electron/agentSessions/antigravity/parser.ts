@@ -9,6 +9,7 @@ import { detectRuntimeShell } from "../../history";
 import type { Message, RuntimeShell } from "../../history";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
+import { clampPreview, getSqliteDatabaseConstructor, parseAntigravityAnchorFile, readAntigravityIndexedCwd, resolveAntigravityAnchor } from "./transcript";
 
 export type AntigravityParseOptions = {
   /** 索引阶段仅提取 cwd/preview 等轻量信息，避免完整展开。 */
@@ -33,10 +34,11 @@ export type AntigravitySessionDetails = {
   preview?: string;
   resumeId?: string;
   runtimeShell?: RuntimeShell;
+  /** 同一会话已有更高优先级锚点，或没有任何可展示内容；索引时应跳过。 */
+  shadowed?: boolean;
 };
 
 type WireField = { field: number; wireType: number; value?: number; raw?: Buffer };
-type SqliteDatabaseConstructor = new (filePath: string, options?: Record<string, unknown>) => any;
 type StepRow = {
   idx: number;
   step_type: number;
@@ -84,16 +86,6 @@ const STEP_CONTENT_FIELD: Record<number, number> = {
   98: 111,
   101: 114,
 };
-
-/**
- * 读取 SQLite 构造器；测试可通过 global 注入，生产路径延迟加载 better-sqlite3。
- */
-function getSqliteDatabaseConstructor(): SqliteDatabaseConstructor {
-  const injected = (global as any).__antigravityDatabaseCtorForTest;
-  if (typeof injected === "function") return injected as SqliteDatabaseConstructor;
-  const mod = require("better-sqlite3");
-  return (mod.default || mod) as SqliteDatabaseConstructor;
-}
 
 /**
  * 对 buffer 做 SHA-256 哈希，并输出小写 hex。
@@ -716,18 +708,11 @@ function previewFromMessages(messages: Message[]): string | undefined {
 }
 
 /**
- * 将 preview 裁剪为单行短句。
- */
-function clampPreview(text: string, max = 96): string {
-  const s = String(text || "").replace(/[\r\n\t]+/g, " ").replace(/\s{2,}/g, " ").trim();
-  if (!s) return "";
-  return s.length > max ? `${s.slice(0, max - 1)}…` : s;
-}
-
-/**
- * 解析 Antigravity CLI SQLite 会话 DB。
+ * 解析 Antigravity 会话：SQLite DB 走本文件的 protobuf 解析，新版 transcript 与 IDE 加密 pb 交给 transcript 模块。
  */
 export async function parseAntigravitySessionFile(filePath: string, stat: Stats, opts?: AntigravityParseOptions): Promise<AntigravitySessionDetails> {
+  const anchor = resolveAntigravityAnchor(filePath);
+  if (anchor && anchor.kind !== "db") return await parseAntigravityAnchorFile(anchor, filePath, stat, opts);
   const summaryOnly = !!opts?.summaryOnly;
   const maxSteps = summaryOnly ? 80 : Math.max(0, Math.floor(Number(opts?.maxSteps || 0)));
   const date = Number(opts?.effectiveMtimeMs || stat?.mtimeMs || 0);
@@ -783,7 +768,10 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
     skippedLines += 1;
   }
 
-  if (!isStrongCwdCandidate(cwdCandidate))
+  // agy 索引记录的工作区最准确；没有索引时才用启发式结果与 history.jsonl 兜底。
+  const indexedCwd = anchor ? readAntigravityIndexedCwd(anchor) : "";
+  if (indexedCwd) cwd = indexedCwd;
+  else if (!isStrongCwdCandidate(cwdCandidate))
     updateCwdCandidate(await readAntigravityHistoryWorkspaceCandidate(filePath, conversationId, date, preview));
 
   if (runtimeShell === "unknown" && cwd) {

@@ -16,7 +16,7 @@ import settings from "./settings";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync } from "./agentSessions/gemini/discovery";
-import { getAntigravityRootCandidatesFastAsync } from "./agentSessions/antigravity/discovery";
+import { getAntigravityHistoryRootCandidatesAsync, getAntigravityLocalHistoryRoots, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
 import { getGrokRootCandidatesFastAsync, getGrokSessionVisibility } from "./agentSessions/grok/discovery";
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
@@ -610,7 +610,7 @@ function resolveProviderIdFromRoots(filePath: string, providerHint?: ProviderId)
     if (best) return best.providerId;
     if (f.includes("/.claude/")) return "claude";
     if (f.includes("/.grok/sessions/")) return "grok";
-    if (f.includes("/.gemini/antigravity-cli/")) return "antigravity";
+    if (isAntigravityHistoryPathKey(f)) return "antigravity";
     if (f.includes("/.gemini/")) return "gemini";
   } catch {}
   return "codex";
@@ -628,7 +628,8 @@ function shouldIndexProviderFile(providerId: ProviderId, filePath: string): bool
       return base.endsWith(".jsonl") || base.endsWith(".ndjson");
     }
     if (providerId === "gemini") return base.startsWith("session-") && (base.endsWith(".jsonl") || base.endsWith(".json"));
-    if (providerId === "antigravity") return base.endsWith(".db") && !base.endsWith(".db-wal") && !base.endsWith(".db-shm");
+    if (providerId === "antigravity") return base.endsWith(".db") || base === "transcript_full.jsonl"
+      || (base.endsWith(".pb") && path.basename(path.dirname(String(filePath))).toLowerCase() === "conversations");
     if (providerId === "grok") return base === "summary.json";
     return false;
   } catch {
@@ -843,7 +844,8 @@ async function upsertIndexedFile(
   const after = await observeHistoryFile(providerId, before.filePath);
   if (!after || after.filePath !== before.filePath || !isSameFileSignature(before.signature, after.signature) || !isCurrent()
     || (providerId === "codex" && !areCodexHistoryDependenciesCurrent(details.codexHistoryDependencies))) return "retry";
-  if (providerId === "claude" && shouldIgnoreClaudeSession(details as any, getIndexedClaudeAgentHistorySetting())) {
+  if ((providerId === "claude" && shouldIgnoreClaudeSession(details as any, getIndexedClaudeAgentHistorySetting()))
+    || (providerId === "antigravity" && (details as any).shadowed === true)) {
     const existed = !!ix.files[k] || !!det.files[k];
     try { getDetailsCache().delete(k); } catch {}
     if (ix.files[k]) delete ix.files[k];
@@ -1657,7 +1659,7 @@ function getHistoryRootDiscoveryTask(providerId: ProviderId): Promise<SessionsRo
     if (providerId === "codex") return getSessionsRootCandidatesFastAsync(false);
     if (providerId === "claude") return getClaudeRootCandidatesFastAsync(false);
     if (providerId === "gemini") return getGeminiRootCandidatesFastAsync(false);
-    if (providerId === "antigravity") return getAntigravityRootCandidatesFastAsync(false);
+    if (providerId === "antigravity") return getAntigravityHistoryRootCandidatesAsync(false);
     return getGrokRootCandidatesFastAsync(false);
   } catch (error) {
     return Promise.reject(error);
@@ -1686,11 +1688,7 @@ function getImmediateLocalHistoryRootCandidates(providerId: ProviderId): Session
     if (home) add(path.join(home, "tmp"));
     add(path.join(os.homedir(), ".gemini", "tmp"));
   } else if (providerId === "antigravity") {
-    const antigravityHome = String(process.env.ANTIGRAVITY_HOME || "").trim();
-    const geminiHome = String(process.env.GEMINI_HOME || "").trim();
-    if (antigravityHome) add(path.join(antigravityHome, "conversations"));
-    if (geminiHome) add(path.join(geminiHome, "antigravity-cli", "conversations"));
-    add(path.join(os.homedir(), ".gemini", "antigravity-cli", "conversations"));
+    for (const root of getAntigravityLocalHistoryRoots()) add(root);
   } else {
     const grokHome = String(process.env.GROK_HOME || "").trim();
     if (grokHome) add(path.join(grokHome, "sessions"));

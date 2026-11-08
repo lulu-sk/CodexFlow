@@ -25,7 +25,7 @@ import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type Hist
 import { getSessionsRootsFastAsync } from "./wsl";
 import { getClaudeRootCandidatesFastAsync, discoverClaudeSessionFiles } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync, discoverGeminiSessionFiles } from "./agentSessions/gemini/discovery";
-import { getAntigravityRootCandidatesFastAsync, discoverAntigravitySessionFiles } from "./agentSessions/antigravity/discovery";
+import { getAntigravityHistoryRootCandidatesAsync, discoverAntigravitySessionFiles, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
 import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agentSessions/grok/discovery";
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
@@ -34,7 +34,7 @@ import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
-import { expandHistoryDeleteCandidates } from "./historyDelete";
+import { expandHistoryDeleteCandidates, isAntigravityReadOnlyHistoryPath } from "./historyDelete";
 import {
   cleanupDetachedHistoryPath,
   detachHistoryPath,
@@ -83,6 +83,14 @@ import { ensureAllAntigravityNotifications, startAntigravityNotificationBridge, 
 import { ensureAllGrokNotifications, startGrokNotificationBridge, stopGrokNotificationBridge } from "./grok/notifications";
 import { getGrokUsageSnapshotAsync } from "./grok/usage";
 import { getAntigravityUsageSnapshotAsync } from "./antigravity/usage";
+import {
+  applyAntigravityKeyToLaunch,
+  listAntigravityKeyProfiles,
+  removeAntigravityKeyProfile,
+  saveAntigravityKeyProfile,
+  setActiveAntigravityKeyProfile,
+  type AntigravityKeyProfilesState,
+} from "./antigravity/keyProfiles";
 import geminiWindowsEditor from "./gemini/windowsEditor";
 import geminiWslEditor from "./gemini/wslEditor";
 import { resolveGeminiExternalEditorShortcut } from "./gemini/version";
@@ -3159,6 +3167,12 @@ ipcMain.handle('pty:open', async (_event, args: {
   // 中文说明：打开 PTY 是标签页点击热路径；这里不做 WSL 枚举/CLI 检测，直接按请求环境启动。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
   const requestedDistro = String(args?.distro || "").trim();
+  // Antigravity 启用 API Key 时由主进程注入，Key 不经过渲染进程。
+  const launch = applyAntigravityKeyToLaunch({
+    terminal: requestedTerminal || settings.getSettings().terminal || 'wsl',
+    startupCmd: args?.startupCmd ?? '',
+    env: args?.env,
+  });
   const opened = await ptyManager.openWSLConsole({
     terminal: requestedTerminal,
     distro: requestedDistro,
@@ -3166,8 +3180,8 @@ ipcMain.handle('pty:open', async (_event, args: {
     winPath: args?.winPath,
     cols: args?.cols ?? 80,
     rows: args?.rows ?? 24,
-    startupCmd: args?.startupCmd ?? '',
-    env: args?.env,
+    startupCmd: launch.startupCmd,
+    env: launch.env,
   });
   return {
     id: opened.id,
@@ -4808,7 +4822,7 @@ ipcMain.handle('history.list', async (_e, args: {
         : providerId === 'gemini'
           ? (await getGeminiRootCandidatesFastAsync()).filter((item) => item.exists).map((item) => item.path)
           : providerId === 'antigravity'
-            ? (await getAntigravityRootCandidatesFastAsync()).filter((item) => item.exists).map((item) => item.path)
+            ? (await getAntigravityHistoryRootCandidatesAsync()).filter((item) => item.exists).map((item) => item.path)
             : (await getGrokRootCandidatesFastAsync()).filter((item) => item.exists).map((item) => item.path);
       const files: string[] = [];
       for (const root of roots) {
@@ -4980,7 +4994,7 @@ function inferHistoryReadProviderFromPath(filePath?: string): HistoryReadProvide
   if (fp.includes("/.codex/")) return "codex";
   if (fp.includes("/.grok/sessions/")) return "grok";
   if (fp.includes("/.claude/")) return "claude";
-  if (fp.includes("/.gemini/antigravity-cli/")) return "antigravity";
+  if (isAntigravityHistoryPathKey(fp)) return "antigravity";
   if (fp.includes("/.gemini/")) return "gemini";
   if (base.endsWith(".ndjson")) return "claude";
   if (base.endsWith(".db") && !base.endsWith(".db-wal") && !base.endsWith(".db-shm")) return "antigravity";
@@ -5221,7 +5235,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
         const base = fp.split("/").pop() || "";
         if (fp.includes("/.grok/sessions/")) return "grok";
         if (fp.includes("/.claude/")) return "claude";
-        if (fp.includes("/.gemini/antigravity-cli/")) return "antigravity";
+        if (isAntigravityHistoryPathKey(fp)) return "antigravity";
         if (fp.includes("/.gemini/")) return "gemini";
         if (base.endsWith(".ndjson")) return "claude";
         if (base.endsWith(".db") && !base.endsWith(".db-wal") && !base.endsWith(".db-shm")) return "antigravity";
@@ -5238,7 +5252,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
 
         // 优先使用索引阶段生成的 preview：有 preview 说明至少存在有效用户输入
         const preview = typeof (s as any)?.preview === "string" ? String((s as any).preview).trim() : "";
-        if (preview) continue;
+        if (preview || isAntigravityReadOnlyHistoryPath(filePath)) continue;
 
         let title = String((s as any).title || "");
         let rawDate = (s as any).rawDate ? String((s as any).rawDate) : undefined;
@@ -5451,6 +5465,8 @@ async function trashHistoryFilesMany(filePaths: string[]) {
     // 单个文件删除逻辑（保持原候选顺序）：先摘除路径，再把内容交给后台清理。
     const handleOne = async (filePath: string) => {
       if (!filePath || typeof filePath !== 'string') return { filePath: String(filePath), ok: false, error: 'invalid filePath' };
+      if (isAntigravityReadOnlyHistoryPath(filePath))
+        return { filePath, ok: false, error: 'This Antigravity session is stored by Antigravity itself; delete it in Antigravity.' };
       const candidates: string[] = [];
       const push = (p?: string) => { if (p && !candidates.includes(p)) candidates.push(p); };
       const normSlashes = (p: string) => (process.platform === 'win32' ? p.replace(/\//g, '\\') : p);
@@ -7637,6 +7653,25 @@ ipcMain.handle("antigravity.usage", async () => {
   }
 });
 
+/**
+ * 包装 Antigravity Key 配置操作，统一返回 `{ ok, state }` / `{ ok, error }`。
+ */
+function runAntigravityKeyAction(action: () => AntigravityKeyProfilesState) {
+  try {
+    return { ok: true, state: action() };
+  } catch (e: any) {
+    return { ok: false, error: String(e?.message || e) };
+  }
+}
+
+ipcMain.handle("antigravity.keys.list", () => runAntigravityKeyAction(() => listAntigravityKeyProfiles()));
+ipcMain.handle("antigravity.keys.save", (_e, input: { id?: string; name?: string; apiKey?: string; baseUrl?: string; model?: string }) =>
+  runAntigravityKeyAction(() => saveAntigravityKeyProfile(input && typeof input === "object" ? input : {})));
+ipcMain.handle("antigravity.keys.remove", (_e, args: { id?: string }) =>
+  runAntigravityKeyAction(() => removeAntigravityKeyProfile(String(args?.id || ""))));
+ipcMain.handle("antigravity.keys.setActive", (_e, args: { id?: string }) =>
+  runAntigravityKeyAction(() => setActiveAntigravityKeyProfile(String(args?.id || ""))));
+
 ipcMain.handle("grok.usage", async () => {
   try {
     const env = resolveProviderRuntimeEnv("grok");
@@ -7830,7 +7865,7 @@ ipcMain.handle('settings.sessionRoots', async (_e, args: { providerId?: string }
       return { ok: true, roots: cands.filter((c) => c.exists).map((c) => c.path) };
     }
     if (id === 'antigravity') {
-      const cands = await getAntigravityRootCandidatesFastAsync();
+      const cands = await getAntigravityHistoryRootCandidatesAsync();
       return { ok: true, roots: cands.filter((c) => c.exists).map((c) => c.path) };
     }
     if (id === 'grok') {
