@@ -12,11 +12,12 @@ import { filterHistoryPreviewText } from "../shared/preview";
 import type { AntigravityParseOptions, AntigravitySessionDetails } from "./parser";
 
 /**
- * Antigravity 会话锚点：旧版 CLI 写 `conversations/<id>.db`，新版 CLI 写 `brain/<id>/.system_generated/logs/transcript_full.jsonl`，
+ * Antigravity 会话锚点：CLI 写 `conversations/<id>.db` 与 `brain/<id>/.system_generated/logs/transcript_full.jsonl`，
  * IDE 只有加密的 `conversations/<id>.pb`（正文不可读，仅能从 `conversation_summaries.db` 索引取摘要）。
+ * residual 指正文文件已不在、只剩索引记录和 `brain/<id>` 目录的残留会话，借目录里的 `transcript.jsonl` 定位，便于列出后清理。
  */
 export type AntigravityAnchor = {
-  kind: "db" | "pb" | "transcript";
+  kind: "db" | "pb" | "transcript" | "residual";
   /** 含 conversations / brain 的数据目录，例如 `~/.gemini/antigravity-cli`。 */
   dataDir: string;
   conversationId: string;
@@ -42,6 +43,7 @@ type TranscriptRecord = {
 };
 
 const TRANSCRIPT_FILE_NAME = "transcript_full.jsonl";
+const RESIDUAL_FILE_NAME = "transcript.jsonl";
 
 /**
  * 读取 SQLite 构造器；测试可通过 global 注入，生产路径延迟加载 better-sqlite3。
@@ -63,13 +65,13 @@ export function clampPreview(text: string, max = 96): string {
 }
 
 /**
- * 识别会话锚点文件；不是三种锚点之一时返回 null。
+ * 识别会话锚点文件；不是任何锚点时返回 null。
  */
 export function resolveAntigravityAnchor(filePath: string): AntigravityAnchor | null {
   const raw = String(filePath || "").trim();
   if (!raw) return null;
   const base = path.basename(raw).toLowerCase();
-  if (base === TRANSCRIPT_FILE_NAME) {
+  if (base === TRANSCRIPT_FILE_NAME || base === RESIDUAL_FILE_NAME) {
     const logsDir = path.dirname(raw);
     const systemDir = path.dirname(logsDir);
     const conversationDir = path.dirname(systemDir);
@@ -77,7 +79,7 @@ export function resolveAntigravityAnchor(filePath: string): AntigravityAnchor | 
     if (path.basename(logsDir).toLowerCase() !== "logs"
       || path.basename(systemDir).toLowerCase() !== ".system_generated"
       || path.basename(brainDir).toLowerCase() !== "brain") return null;
-    return { kind: "transcript", dataDir: path.dirname(brainDir), conversationId: path.basename(conversationDir) };
+    return { kind: base === TRANSCRIPT_FILE_NAME ? "transcript" : "residual", dataDir: path.dirname(brainDir), conversationId: path.basename(conversationDir) };
   }
   const kind = base.endsWith(".db") ? "db" : base.endsWith(".pb") ? "pb" : null;
   if (!kind || path.basename(path.dirname(raw)).toLowerCase() !== "conversations") return null;
@@ -85,11 +87,18 @@ export function resolveAntigravityAnchor(filePath: string): AntigravityAnchor | 
 }
 
 /**
+ * IDE 会话另登记在 IDE 自己的侧边栏索引里，CodexFlow 无法删干净，只能在 IDE 中删除。
+ */
+export function isAntigravityIdeAnchor(anchor: AntigravityAnchor | null): boolean {
+  return anchor?.kind === "pb" && path.basename(anchor.dataDir).toLowerCase() !== "antigravity-cli";
+}
+
+/**
  * 返回同一数据目录下指定类型锚点的路径。
  */
-function anchorPath(anchor: AntigravityAnchor, kind: AntigravityAnchor["kind"]): string {
-  if (kind === "transcript")
-    return path.join(anchor.dataDir, "brain", anchor.conversationId, ".system_generated", "logs", TRANSCRIPT_FILE_NAME);
+export function antigravityAnchorPath(anchor: AntigravityAnchor, kind: AntigravityAnchor["kind"]): string {
+  if (kind === "transcript" || kind === "residual")
+    return path.join(anchor.dataDir, "brain", anchor.conversationId, ".system_generated", "logs", kind === "transcript" ? TRANSCRIPT_FILE_NAME : RESIDUAL_FILE_NAME);
   return path.join(anchor.dataDir, "conversations", `${anchor.conversationId}.${kind}`);
 }
 
@@ -100,13 +109,15 @@ async function fileExists(filePath: string): Promise<boolean> {
   try { return (await fsp.stat(filePath)).isFile(); } catch { return false; }
 }
 
+const ANCHOR_PRIORITY: AntigravityAnchor["kind"][] = ["db", "transcript", "pb", "residual"];
+
 /**
- * 同一会话的锚点优先级为 db > transcript > pb；被更高优先级锚点覆盖时不再单独索引，保证列表不重复。
+ * 同一会话的锚点优先级为 db > transcript > pb > residual；被更高优先级锚点覆盖时不再单独索引，保证列表不重复。
  */
 export async function isAntigravityAnchorShadowed(anchor: AntigravityAnchor): Promise<boolean> {
-  if (anchor.kind === "db") return false;
-  if (await fileExists(anchorPath(anchor, "db"))) return true;
-  return anchor.kind === "pb" && await fileExists(anchorPath(anchor, "transcript"));
+  for (const kind of ANCHOR_PRIORITY.slice(0, ANCHOR_PRIORITY.indexOf(anchor.kind)))
+    if (await fileExists(antigravityAnchorPath(anchor, kind))) return true;
+  return false;
 }
 
 /**
@@ -246,7 +257,8 @@ async function readTranscriptRecords(filePath: string, summaryOnly: boolean): Pr
 }
 
 /**
- * 解析 transcript 或加密 pb 锚点；被更高优先级锚点覆盖、或既无正文也无索引摘要时标记 shadowed，由调用方跳过。
+ * 解析 transcript、加密 pb 与残留锚点；被更高优先级锚点覆盖、或 pb/残留不在 agy 索引里时标记 shadowed，由调用方跳过。
+ * 空会话与残留会话照常列出（无预览），交给“清理空会话”或手动删除处理。
  */
 export async function parseAntigravityAnchorFile(
   anchor: AntigravityAnchor,
@@ -279,16 +291,20 @@ export async function parseAntigravityAnchorFile(
     }
   }
 
-  // 空 transcript 且索引里也是空会话时，没有任何可展示或可继续的内容。
-  const hasContent = !!preview || (!!summary && summary.stepCount > 0);
-  if (!summaryOnly && anchor.kind === "pb" && summary) {
-    const lines = [`conversation_id: ${conversationId}`, summary.title && `title: ${summary.title}`, summary.preview && `preview: ${summary.preview}`]
-      .filter(Boolean)
-      .join("\n");
+  const indexed = anchor.kind === "pb" || anchor.kind === "residual";
+  if (!summaryOnly && indexed && summary) {
+    const lines = [
+      `conversation_id: ${conversationId}`,
+      summary.title && `title: ${summary.title}`,
+      summary.preview && `preview: ${summary.preview}`,
+      anchor.kind === "residual" ? "note: only the index record remains; the conversation content is no longer on disk" : "",
+    ].filter(Boolean).join("\n");
     messages.push({ role: "meta", content: [{ type: "session_meta", text: lines, tags: ["antigravity.session_meta", "antigravity.index_only"] }] });
   }
 
-  preview = preview || clampPreview(filterHistoryPreviewText(summary?.preview || ""));
+  // 只有真实存在的内容才作为预览；空会话与残留会话保持无预览，便于“清理空会话”识别。
+  if (!preview && anchor.kind === "pb" && summary && summary.stepCount > 0)
+    preview = clampPreview(filterHistoryPreviewText(summary.preview));
   const cwd = summary?.cwd || undefined;
   let runtimeShell: RuntimeShell = detectRuntimeShell(filePath);
   if (runtimeShell === "unknown" && cwd) runtimeShell = detectRuntimeShell(cwd);
@@ -296,8 +312,8 @@ export async function parseAntigravityAnchorFile(
   return {
     providerId: "antigravity",
     id: `antigravity:${conversationId}`,
-    title: summary?.title || preview || conversationId,
-    date: anchor.kind === "pb" ? summary?.lastModifiedMs || mtime : mtime,
+    title: summary?.title || preview || clampPreview(summary?.preview || "") || conversationId,
+    date: indexed ? summary?.lastModifiedMs || mtime : mtime,
     filePath,
     messages,
     skippedLines,
@@ -306,6 +322,7 @@ export async function parseAntigravityAnchorFile(
     preview: preview || undefined,
     resumeId: conversationId,
     runtimeShell,
-    shadowed: shadowedByAnchor || !hasContent,
+    // 不在 agy 索引里的 pb 与 brain 目录不是 agy 认识的会话（可能属于子代理），不列出也不清理。
+    shadowed: shadowedByAnchor || (indexed && !summary),
   };
 }

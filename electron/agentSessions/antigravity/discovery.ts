@@ -130,7 +130,7 @@ export async function getAntigravityHistoryRootCandidatesAsync(probeExists = tru
 }
 
 /**
- * 扫描 Antigravity 会话锚点文件：conversations 下的 DB / pb，brain 下的 transcript_full.jsonl；
+ * 扫描 Antigravity 会话锚点文件：conversations 下的 DB / pb，brain 下的 transcript_full.jsonl（没有时用残留的 transcript.jsonl）；
  * 同一会话只保留优先级最高的锚点。
  */
 export async function discoverAntigravitySessionFiles(root: string): Promise<string[]> {
@@ -145,8 +145,12 @@ export async function discoverAntigravitySessionFiles(root: string): Promise<str
       const lower = name.toLowerCase();
       if (isBrain) {
         if (!ent.isDirectory()) continue;
-        const transcript = path.join(baseRoot, name, ".system_generated", "logs", "transcript_full.jsonl");
-        if (await fsp.stat(transcript).then((st) => st.isFile(), () => false)) out.push(transcript);
+        for (const fileName of ["transcript_full.jsonl", "transcript.jsonl"]) {
+          const transcript = path.join(baseRoot, name, ".system_generated", "logs", fileName);
+          if (!(await fsp.stat(transcript).then((st) => st.isFile(), () => false))) continue;
+          out.push(transcript);
+          break;
+        }
         continue;
       }
       if (!ent.isFile()) continue;

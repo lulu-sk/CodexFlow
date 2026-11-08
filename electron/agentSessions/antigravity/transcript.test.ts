@@ -81,7 +81,7 @@ describe("Antigravity transcript 与索引会话", () => {
     expect(details.messages[2].content[0].text).toBe("quota exceeded");
   });
 
-  it("同一会话已有旧版 DB 时跳过 transcript；空 transcript 且索引无内容时跳过", async () => {
+  it("同一会话已有 DB 时跳过 transcript；空 transcript 照常列出且没有预览", async () => {
     const cli = path.join(home, ".gemini", "antigravity-cli");
     fs.mkdirSync(path.join(cli, "conversations"), { recursive: true });
     fs.writeFileSync(path.join(cli, "conversations", "conv-db.db"), "");
@@ -89,11 +89,39 @@ describe("Antigravity transcript 与索引会话", () => {
     const empty = writeTranscript(cli, "conv-empty", []);
 
     expect((await parse(shadowed, true)).shadowed).toBe(true);
-    expect((await parse(empty, true)).shadowed).toBe(true);
+    const emptyDetails = await parse(empty, true);
+    expect(emptyDetails.shadowed).toBe(false);
+    expect(emptyDetails.preview).toBeUndefined();
     expect(await discoverAntigravitySessionFiles(path.join(cli, "brain"))).toEqual([empty]);
   });
 
-  it("IDE 加密 pb 只用 antigravity-cli 索引里的摘要；无索引或空会话时跳过", async () => {
+  it("只剩索引记录的残留会话借 transcript.jsonl 列出；不在索引里或已有正文时不列", async () => {
+    const cli = path.join(home, ".gemini", "antigravity-cli");
+    writeSummaries(cli, [{ id: "gone", preview: "old question", steps: 6 }, { id: "alive", preview: "still here", steps: 2 }]);
+    /** 写入只含空 transcript.jsonl 的 brain 目录。 */
+    const residual = (id: string) => {
+      const logs = path.join(cli, "brain", id, ".system_generated", "logs");
+      fs.mkdirSync(logs, { recursive: true });
+      fs.writeFileSync(path.join(logs, "transcript.jsonl"), "");
+      return path.join(logs, "transcript.jsonl");
+    };
+    const gone = residual("gone");
+    const orphan = residual("orphan");
+    const alive = residual("alive");
+    writeTranscript(cli, "alive", [JSON.stringify({ step_index: 0, type: "USER_INPUT", content: "still here" })]);
+
+    const details = await parse(gone);
+    expect(details.shadowed).toBe(false);
+    expect(details.preview).toBeUndefined();
+    expect(details.title).toBe("old question");
+    expect(details.messages[0].content[0].text).toContain("only the index record remains");
+    expect((await parse(orphan, true)).shadowed).toBe(true);
+    expect((await parse(alive, true)).shadowed).toBe(true);
+    expect((await discoverAntigravitySessionFiles(path.join(cli, "brain"))).map((f) => path.basename(path.dirname(path.dirname(path.dirname(f))))).sort())
+      .toEqual(["alive", "gone", "orphan"]);
+  });
+
+  it("IDE 加密 pb 只用 antigravity-cli 索引里的摘要；空会话照常列出，不在索引里的跳过", async () => {
     const gemini = path.join(home, ".gemini");
     writeSummaries(path.join(gemini, "antigravity-cli"), [
       { id: "ide-1", preview: "refactor the parser", workspace: "file:///G:/proj/app", time: "2026-03-16 10:00:00+00:00", steps: 120 },
@@ -109,7 +137,9 @@ describe("Antigravity transcript 与索引会话", () => {
     expect(details.cwd).toBe("G:\\proj\\app");
     expect(details.date).toBe(Date.parse("2026-03-16T10:00:00Z"));
     expect(details.messages[0].content[0].text).toContain("conversation_id: ide-1");
-    expect((await parse(path.join(conversations, "ide-empty.pb"), true)).shadowed).toBe(true);
+    const empty = await parse(path.join(conversations, "ide-empty.pb"), true);
+    expect(empty.shadowed).toBe(false);
+    expect(empty.preview).toBeUndefined();
     expect((await parse(path.join(conversations, "ide-unknown.pb"), true)).shadowed).toBe(true);
   });
 });
