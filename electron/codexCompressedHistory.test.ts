@@ -13,7 +13,7 @@ import { readEmptyCodexHistory } from "./codexHistoryCleanup";
 import { collectCodexSessionRecords, buildCodexRelationDeletePlan, findCodexExternalReferenceIds, verifyCodexRelationPlanFiles } from "./codexSessionRelations";
 import { reconcileIndexedHistoryFile, getIndexedSummaries, getIndexedCodexSessionRecords, isCodexRelationIndexReady, stopHistoryIndexer } from "./indexer";
 import { __testing as reconcilerTesting, beginHistoryReconcilerInitialization, markHistoryReconcilerReady } from "./historyReconciler";
-import { expandHistoryDeleteCandidates } from "./historyDelete";
+import { expandHistoryDeleteCandidates, isAntigravityReadOnlyHistoryPath } from "./historyDelete";
 import * as codexRelations from "./codexSessionRelations";
 import { detachHistoryPath } from "./historyFastDelete";
 import { plainCodexHistoryPath } from "./codexHistoryStorage";
@@ -72,7 +72,7 @@ async function loadBatchDelete() {
   const declaration = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "trashHistoryFilesMany");
   if (!declaration) throw new Error("缺少批量历史删除入口");
   const context = {
-    ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, detachHistoryPath,
+    ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, isAntigravityReadOnlyHistoryPath, detachHistoryPath,
     ensureHistoryIndexLoaded: async () => {}, isCodexRelationIndexReady,
     getIndexedCodexSessionRecords, collectCodexSessionRecords: async () => [],
     codexSessionPathKey: (value: string) => value.trim().replace(/\\/g, "/").toLowerCase(),

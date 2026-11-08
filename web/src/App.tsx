@@ -14742,7 +14742,7 @@ export default function CodexFlowManagerUI() {
     if (providerId === "antigravity") {
       const conversationId = String(session?.resumeId || "").trim() || null;
       const providerCmd = resolveProvider(providerItemById["antigravity"] ?? { id: "antigravity" }).startupCmd || "agy";
-      const startupCmd = buildAntigravityResumeStartupCmd({ cmd: providerCmd, terminalMode: mode, conversationId });
+      const startupCmd = buildAntigravityResumeStartupCmd({ cmd: providerCmd, terminalMode: mode, conversationId, filePath });
       return { providerId: "antigravity", startupCmd, session, resumeLabel: conversationId || "agy" };
     }
 

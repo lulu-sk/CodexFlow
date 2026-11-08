@@ -4,6 +4,7 @@
 import path from "node:path";
 import { parseCodexRolloutFileName } from "./codexRollout";
 import { codexHistoryCandidates } from "./codexHistoryStorage";
+import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 
 const ANTIGRAVITY_CONVERSATIONS_SEGMENT = "/.gemini/antigravity-cli/conversations/";
 const SQLITE_SIDECAR_SUFFIXES = ["-wal", "-shm", "-journal"] as const;
@@ -21,6 +22,14 @@ export function isAntigravityConversationDbPath(filePath: string): boolean {
     && !baseName.endsWith(".db-wal")
     && !baseName.endsWith(".db-shm")
     && !baseName.endsWith(".db-journal");
+}
+
+/**
+ * Antigravity 新版 transcript 与 IDE 加密 pb 只是 agy 自身存储的一部分，单独删除会留下残缺会话，因此不允许在 CodexFlow 中删除。
+ */
+export function isAntigravityReadOnlyHistoryPath(filePath: string): boolean {
+  const kind = resolveAntigravityAnchor(filePath)?.kind;
+  return kind === "transcript" || kind === "pb";
 }
 
 /**

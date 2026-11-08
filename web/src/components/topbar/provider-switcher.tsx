@@ -13,6 +13,7 @@ import { CodexUsageHoverCard } from "@/components/topbar/codex-status";
 import { ClaudeUsageHoverCard } from "@/components/topbar/claude-status";
 import { GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
 import { AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
+import { AntigravityKeySwitcher } from "@/components/topbar/antigravity-key-switcher";
 import { GrokUsageHoverCard } from "@/components/topbar/grok-status";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
@@ -221,26 +222,29 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
               )
             ) : isAntigravity ? (
               selected ? (
-                <AntigravityUsageHoverCard
-                  loadPolicy="ifMissing"
-                  enableGlobalRefreshEvent={true}
-                  renderTrigger={({ percentLabel, usageState }) => (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                        usageState.error && "text-[var(--cf-red)]",
-                      )}
-                      title={label}
-                      aria-label={label}
-                      onClick={() => onChange(p.id)}
-                    >
-                      {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
-                    </Button>
-                  )}
-                />
+                <div className="flex items-center gap-1.5">
+                  <AntigravityUsageHoverCard
+                    loadPolicy="ifMissing"
+                    enableGlobalRefreshEvent={true}
+                    renderTrigger={({ percentLabel, usageState }) => (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        className={cn(
+                          "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
+                          usageState.error && "text-[var(--cf-red)]",
+                        )}
+                        title={label}
+                        aria-label={label}
+                        onClick={() => onChange(p.id)}
+                      >
+                        {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
+                        <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
+                      </Button>
+                    )}
+                  />
+                  <AntigravityKeySwitcher />
+                </div>
               ) : (
                 <Button
                   variant="ghost"

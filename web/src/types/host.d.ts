@@ -1126,8 +1126,32 @@ export interface GeminiAPI {
   getUsage(): Promise<{ ok: boolean; snapshot?: GeminiQuotaSnapshot; error?: string }>;
 }
 
+/** Antigravity API Key 配置（不含 Key 本身，只有掩码提示）。 */
+export type AntigravityKeyProfile = {
+  id: string;
+  name: string;
+  baseUrl: string;
+  model: string;
+  keyHint: string;
+};
+
+/** activeId 为空串表示使用 agy 的官方登录。 */
+export type AntigravityKeyProfilesState = {
+  activeId: string;
+  profiles: AntigravityKeyProfile[];
+};
+
+export type AntigravityKeyProfilesResult = { ok: boolean; state?: AntigravityKeyProfilesState; error?: string };
+
 export interface AntigravityAPI {
   getUsage(): Promise<{ ok: boolean; snapshot?: AntigravityUsageSnapshot; error?: string }>;
+  keys: {
+    list(): Promise<AntigravityKeyProfilesResult>;
+    /** 编辑时 apiKey 留空表示保留原 Key。 */
+    save(input: { id?: string; name: string; apiKey?: string; baseUrl?: string; model?: string }): Promise<AntigravityKeyProfilesResult>;
+    remove(args: { id: string }): Promise<AntigravityKeyProfilesResult>;
+    setActive(args: { id: string }): Promise<AntigravityKeyProfilesResult>;
+  };
 }
 
 export interface GrokAPI {

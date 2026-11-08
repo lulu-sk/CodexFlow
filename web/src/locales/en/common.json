@@ -189,6 +189,33 @@
       }
     }
   },
+  "antigravityKeys": {
+    "official": "Official sign-in",
+    "officialDetail": "Official sign-in (Google account)",
+    "triggerTitle": "Antigravity sign-in for new terminals: {name}",
+    "menuTitle": "New terminals use",
+    "manage": "Manage API keys…",
+    "dialogTitle": "Antigravity API Keys",
+    "dialogDesc": "After you switch in the top bar, new Antigravity terminals start with the selected key.",
+    "isolationHint": "The key is only passed to agy processes started by CodexFlow and is never written to Antigravity config files. Running agy in other terminals still uses the official sign-in. Terminals that are already open are not affected.",
+    "empty": "No API keys saved yet",
+    "inUse": "In use",
+    "officialEndpoint": "Google official endpoint",
+    "edit": "Edit",
+    "remove": "Delete",
+    "confirmRemove": "Delete the key \"{name}\"?",
+    "add": "Add key",
+    "done": "Done",
+    "fields": {
+      "name": "Name",
+      "namePlaceholder": "e.g. Relay A",
+      "keyKeep": "Leave empty to keep the current key",
+      "baseUrl": "Endpoint (optional)",
+      "baseUrlPlaceholder": "Leave empty to use the Google official endpoint",
+      "model": "Model (optional)",
+      "modelPlaceholder": "Name shown by /model in agy, e.g. Gemini 3.8 Flash (Low)"
+    }
+  },
   "grokUsage": {
     "loading": "Loading account usage…",
     "unavailable": "Account usage unavailable",

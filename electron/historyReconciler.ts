@@ -459,7 +459,7 @@ function scheduleDelayedRequestTimer(): void {
  */
 function isProviderRelatedFile(providerId: ProviderId, filePath: string): boolean {
   const lower = path.basename(String(filePath || "")).toLowerCase();
-  if (providerId === "antigravity") return lower.endsWith(".db") || lower.endsWith(".db-wal") || lower.endsWith(".db-shm");
+  if (providerId === "antigravity") return lower.endsWith(".db-wal") || lower.endsWith(".db-shm") || indexPort.shouldIndexFile(providerId, filePath);
   if (providerId === "grok") return lower === "summary.json" || lower === "updates.jsonl";
   return indexPort.shouldIndexFile(providerId, filePath);
 }
@@ -480,7 +480,8 @@ function shouldDescend(providerId: ProviderId, depth: number, name: string): boo
   if (providerId === "codex") return depth < 3;
   if (providerId === "claude") return depth < MAX_CLAUDE_DEPTH;
   if (providerId === "gemini") return depth === 0 || (depth === 1 && name.toLowerCase() === "chats");
-  if (providerId === "antigravity") return false;
+  // brain/<id>/.system_generated/logs/transcript_full.jsonl；conversations 根下没有子目录。
+  if (providerId === "antigravity") return depth === 0 || (depth === 1 && name.toLowerCase() === ".system_generated") || (depth === 2 && name.toLowerCase() === "logs");
   if (providerId === "grok") return depth < 2;
   return false;
 }

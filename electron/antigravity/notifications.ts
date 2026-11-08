@@ -811,16 +811,22 @@ async function emitAntigravityNotify(entry: AntigravityNotifyEntry, sourcePath?:
   if (generation !== antigravityNotifyBridgeGeneration) return;
   const providerId = String(entry.providerId || "antigravity").toLowerCase();
   if (providerId && providerId !== "antigravity") return;
-  const refreshPath = resolveAntigravityConversationDbPath(entry, sourcePath)
-    || String(entry.transcriptPath || "").trim();
-  try {
-    requestHistoryFastRefresh({
-      providerId: "antigravity",
-      filePath: refreshPath,
-      sourcePath,
-      sessionId: entry.sessionId,
-    });
-  } catch {}
+  const sessionId = sanitizeAntigravitySessionId(entry.sessionId);
+  const notifyRoot = resolveAntigravityRootFromNotifyPath(sourcePath);
+  // 旧版 agy 写 conversations/<id>.db，新版只写 brain 下的 transcript；两处都请求刷新，不存在的一方由索引器忽略。
+  const refreshPaths = [resolveAntigravityConversationDbPath(entry, sourcePath) || String(entry.transcriptPath || "").trim()];
+  if (sessionId && notifyRoot)
+    refreshPaths.push(path.join(notifyRoot, "brain", sessionId, ".system_generated", "logs", "transcript_full.jsonl"));
+  for (const refreshPath of refreshPaths) {
+    try {
+      requestHistoryFastRefresh({
+        providerId: "antigravity",
+        filePath: refreshPath,
+        sourcePath,
+        sessionId: entry.sessionId,
+      });
+    } catch {}
+  }
   entry = await hydrateAntigravityNotifyPreviewWithTimeout(entry, sourcePath);
   if (generation !== antigravityNotifyBridgeGeneration) return;
   const win = antigravityNotifyWindowGetter ? antigravityNotifyWindowGetter() : null;

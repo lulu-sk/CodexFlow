@@ -14,10 +14,10 @@ export function readStoredJson(filePath: string, initial: unknown): unknown {
 }
 
 /** 原子替换用户状态文件，写入失败时保留旧文件并报告错误。 */
-export function writeStoredJson(filePath: string, value: unknown): void {
+export function writeStoredJson(filePath: string, value: unknown, mode?: number): void {
   const tempPath = `${filePath}.tmp-${process.pid}-${Math.random().toString(36).slice(2)}`;
   try {
-    fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), "utf8");
+    fs.writeFileSync(tempPath, JSON.stringify(value, null, 2), { encoding: "utf8", mode });
     fs.renameSync(tempPath, filePath);
   } catch (error) {
     try { fs.rmSync(tempPath, { force: true }); } catch {}

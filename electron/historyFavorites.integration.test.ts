@@ -54,7 +54,7 @@ function createListHandler(indexed: boolean) {
     history: { listHistory },
     getClaudeRootCandidatesFastAsync: emptyRoots,
     getGeminiRootCandidatesFastAsync: emptyRoots,
-    getAntigravityRootCandidatesFastAsync: emptyRoots,
+    getAntigravityHistoryRootCandidatesAsync: emptyRoots,
     getGrokRootCandidatesFastAsync: emptyRoots,
     perfLogger: { time: async (_label: string, action: () => Promise<unknown>) => action() },
   });

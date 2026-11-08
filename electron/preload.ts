@@ -830,7 +830,13 @@ contextBridge.exposeInMainWorld('host', {
   , antigravity: {
     getUsage: async () => {
       return await ipcRenderer.invoke('antigravity.usage');
-    }
+    },
+    keys: {
+      list: async () => await ipcRenderer.invoke('antigravity.keys.list'),
+      save: async (input: { id?: string; name: string; apiKey?: string; baseUrl?: string; model?: string }) => await ipcRenderer.invoke('antigravity.keys.save', input),
+      remove: async (args: { id: string }) => await ipcRenderer.invoke('antigravity.keys.remove', args),
+      setActive: async (args: { id: string }) => await ipcRenderer.invoke('antigravity.keys.setActive', args),
+    },
   }
   , grok: {
     getUsage: async () => {
