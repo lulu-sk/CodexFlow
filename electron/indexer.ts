@@ -21,6 +21,7 @@ import { getGrokRootCandidatesFastAsync, getGrokSessionVisibility } from "./agen
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
+import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
@@ -628,8 +629,7 @@ function shouldIndexProviderFile(providerId: ProviderId, filePath: string): bool
       return base.endsWith(".jsonl") || base.endsWith(".ndjson");
     }
     if (providerId === "gemini") return base.startsWith("session-") && (base.endsWith(".jsonl") || base.endsWith(".json"));
-    if (providerId === "antigravity") return base.endsWith(".db") || base === "transcript_full.jsonl"
-      || (base.endsWith(".pb") && path.basename(path.dirname(String(filePath))).toLowerCase() === "conversations");
+    if (providerId === "antigravity") return base.endsWith(".db") || !!resolveAntigravityAnchor(String(filePath));
     if (providerId === "grok") return base === "summary.json";
     return false;
   } catch {
@@ -973,10 +973,13 @@ export function listIndexedHistoryFilesForRemovalAfterSweep(
   const ix: PersistIndex | undefined = g.__indexer?.index;
   if (!ix) return [];
   const parentKey = canonicalKey(parentDir).replace(/\/$/, "");
+  // Antigravity 的 transcript 嵌在 brain/<id>/ 下，整个会话目录被删后不会再遍历到，需在扫描 brain 根时一并复核。
+  const nested = providerId === "antigravity" && path.basename(parentKey) === "brain";
   return Object.values(ix.files || {}).filter((entry) => {
     const summary: any = entry.summary;
+    const key = canonicalKey(String(summary?.filePath || ""));
     return String(summary?.providerId || "codex") === providerId
-      && path.dirname(canonicalKey(String(summary?.filePath || ""))) === parentKey;
+      && (nested ? key.startsWith(`${parentKey}/`) : path.dirname(key) === parentKey);
   }).map((entry) => String((entry.summary as any)?.filePath || ""))
     .filter((filePath) => !!filePath && !observedFiles.has(canonicalKey(filePath)));
 }

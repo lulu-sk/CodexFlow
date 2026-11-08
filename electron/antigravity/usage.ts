@@ -427,7 +427,7 @@ function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, tim
         let data: any = null;
         try { data = raw ? JSON.parse(raw) : null; } catch {}
         if (res.statusCode !== 200) {
-          reject(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`));
+          reject(Object.assign(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`), { httpStatus: res.statusCode || 0 }));
           return;
         }
         resolve({ status: res.statusCode || 0, data, raw });
@@ -443,22 +443,26 @@ function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, tim
 }
 
 /**
- * 按优先级从一个端点读取用量快照。
+ * 按优先级从一个端点读取用量快照；responded 表示该端口确实按此协议返回了 HTTP 响应。
  */
-async function fetchSnapshotFromEndpointAsync(endpoint: LocalEndpoint, launched: boolean): Promise<AntigravityUsageSnapshot | null> {
+async function fetchSnapshotFromEndpointAsync(endpoint: LocalEndpoint, launched: boolean): Promise<{ snapshot: AntigravityUsageSnapshot | null; responded: boolean }> {
   const attempts: Array<{ path: string; rawSource: AntigravityUsageSnapshot["rawSource"] }> = [
     { path: QUOTA_SUMMARY_PATH, rawSource: "quota-summary" },
     { path: GET_USER_STATUS_PATH, rawSource: "user-status" },
     { path: COMMAND_MODEL_CONFIG_PATH, rawSource: "command-model-configs" },
   ];
+  let responded = false;
   for (const attempt of attempts) {
     try {
       const res = await requestLocalJsonAsync(endpoint, attempt.path);
+      responded = true;
       const parsed = parseAntigravityUsageResponse(res.data, attempt.rawSource, endpoint.candidate, launched);
-      if (parsed && parsed.windows.length > 0) return parsed;
-    } catch {}
+      if (parsed && parsed.windows.length > 0) return { snapshot: parsed, responded };
+    } catch (error) {
+      if ((error as any)?.httpStatus) responded = true;
+    }
   }
-  return null;
+  return { snapshot: null, responded };
 }
 
 /**
@@ -468,9 +472,13 @@ async function fetchFromRunningLocalServicesAsync(launched = false): Promise<Ant
   const candidates = await listProcessCandidatesAsync();
   for (const candidate of candidates) {
     const endpoints = await buildEndpointsForCandidateAsync(candidate);
+    // 端口已用 HTTPS 正常应答时不再改用 HTTP 试探：agy 会把这种明文请求记成 TLS handshake error 刷到用户终端里。
+    const httpsPorts = new Set<number>();
     for (const endpoint of endpoints) {
-      const snapshot = await fetchSnapshotFromEndpointAsync(endpoint, launched);
+      if (endpoint.protocol === "http" && httpsPorts.has(endpoint.port)) continue;
+      const { snapshot, responded } = await fetchSnapshotFromEndpointAsync(endpoint, launched);
       if (snapshot) return snapshot;
+      if (responded && endpoint.protocol === "https") httpsPorts.add(endpoint.port);
     }
   }
   return null;

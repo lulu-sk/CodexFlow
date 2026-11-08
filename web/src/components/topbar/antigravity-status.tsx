@@ -156,6 +156,8 @@ export type AntigravityUsageHoverCardProps = {
   panelAlign?: "start" | "end";
   loadPolicy?: AntigravityUsageLoadPolicy;
   enableGlobalRefreshEvent?: boolean;
+  /** 面板底部的附加内容（如登录方式切换）。 */
+  footer?: React.ReactNode;
 };
 
 function computeMaxUsedPercent(snapshot: AntigravityUsageSnapshot | null): number | null {
@@ -189,6 +191,7 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
   panelAlign = "start",
   loadPolicy = "ifMissing",
   enableGlobalRefreshEvent = true,
+  footer,
 }) => {
   const { t, i18n } = useTranslation(["common"]);
   const cacheKey = "default";
@@ -300,6 +303,8 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
               <div className="text-[var(--cf-text-secondary)]">{t("common:antigravityUsage.empty", "暂无用量信息")}</div>
             )}
           </div>
+
+          {footer ? <div className="mt-3 border-t border-[var(--cf-border)] pt-3">{footer}</div> : null}
 
           <div className="mt-3 flex justify-end">
             <Button

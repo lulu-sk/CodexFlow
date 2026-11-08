@@ -13,7 +13,7 @@ import { CodexUsageHoverCard } from "@/components/topbar/codex-status";
 import { ClaudeUsageHoverCard } from "@/components/topbar/claude-status";
 import { GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
 import { AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
-import { AntigravityKeySwitcher } from "@/components/topbar/antigravity-key-switcher";
+import { AntigravityKeyIndicator, AntigravityKeyManagerDialog, AntigravityKeySection } from "@/components/topbar/antigravity-key-switcher";
 import { GrokUsageHoverCard } from "@/components/topbar/grok-status";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
@@ -222,10 +222,11 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
               )
             ) : isAntigravity ? (
               selected ? (
-                <div className="flex items-center gap-1.5">
+                <>
                   <AntigravityUsageHoverCard
                     loadPolicy="ifMissing"
                     enableGlobalRefreshEvent={true}
+                    footer={<AntigravityKeySection />}
                     renderTrigger={({ percentLabel, usageState }) => (
                       <Button
                         variant="ghost"
@@ -240,11 +241,12 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                       >
                         {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
                         <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
+                        <AntigravityKeyIndicator />
                       </Button>
                     )}
                   />
-                  <AntigravityKeySwitcher />
-                </div>
+                  <AntigravityKeyManagerDialog />
+                </>
               ) : (
                 <Button
                   variant="ghost"

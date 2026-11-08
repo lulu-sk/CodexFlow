@@ -30,11 +30,13 @@ import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agen
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
+import { isAntigravityIdeAnchor, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
+import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
-import { expandHistoryDeleteCandidates, isAntigravityReadOnlyHistoryPath } from "./historyDelete";
+import { expandHistoryDeleteCandidates } from "./historyDelete";
 import {
   cleanupDetachedHistoryPath,
   detachHistoryPath,
@@ -4856,6 +4858,7 @@ ipcMain.handle('history.list', async (_e, args: {
                 : providerId === 'antigravity'
                   ? await parseAntigravitySessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true })
                   : await parseGrokSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true });
+            if ((parsed as any)?.shadowed) continue;
             const summary = normalizeHistorySummary(parsed);
             if (!belongsToScope(summary)) continue;
             results.push(summary);
@@ -5252,7 +5255,8 @@ ipcMain.handle('history.findEmptySessions', async () => {
 
         // 优先使用索引阶段生成的 preview：有 preview 说明至少存在有效用户输入
         const preview = typeof (s as any)?.preview === "string" ? String((s as any).preview).trim() : "";
-        if (preview || isAntigravityReadOnlyHistoryPath(filePath)) continue;
+        // Antigravity IDE 会话需在 IDE 中删除，不作为可清理候选。
+        if (preview || isAntigravityIdeAnchor(resolveAntigravityAnchor(filePath))) continue;
 
         let title = String((s as any).title || "");
         let rawDate = (s as any).rawDate ? String((s as any).rawDate) : undefined;
@@ -5465,8 +5469,15 @@ async function trashHistoryFilesMany(filePaths: string[]) {
     // 单个文件删除逻辑（保持原候选顺序）：先摘除路径，再把内容交给后台清理。
     const handleOne = async (filePath: string) => {
       if (!filePath || typeof filePath !== 'string') return { filePath: String(filePath), ok: false, error: 'invalid filePath' };
-      if (isAntigravityReadOnlyHistoryPath(filePath))
-        return { filePath, ok: false, error: 'This Antigravity session is stored by Antigravity itself; delete it in Antigravity.' };
+      // Antigravity 会话按 agy 自身的删除范围处理（索引记录 + brain 目录 + 会话库），不走通用的单文件删除。
+      const antigravityAnchor = resolveAntigravityAnchor(filePath);
+      if (antigravityAnchor) {
+        const deleted = await deleteAntigravityConversation(antigravityAnchor);
+        if (!deleted.ok) return { filePath, ok: false, error: deleted.error };
+        indexCleanupPaths.add(filePath);
+        removedNotificationPaths.add(filePath);
+        return { filePath, ok: true };
+      }
       const candidates: string[] = [];
       const push = (p?: string) => { if (p && !candidates.includes(p)) candidates.push(p); };
       const normSlashes = (p: string) => (process.platform === 'win32' ? p.replace(/\//g, '\\') : p);

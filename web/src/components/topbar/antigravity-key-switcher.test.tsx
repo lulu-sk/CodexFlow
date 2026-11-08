@@ -6,7 +6,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AntigravityKeySwitcher } from "./antigravity-key-switcher";
+import { AntigravityKeyIndicator, AntigravityKeyManagerDialog, AntigravityKeySection } from "./antigravity-key-switcher";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({ t: (key: string, options?: unknown) => (typeof options === "string" ? options : key) }),
@@ -20,25 +20,32 @@ let keys: Record<"list" | "save" | "remove" | "setActive", ReturnType<typeof vi.
 
 const relay = { id: "p1", name: "Relay", baseUrl: "", model: "", keyHint: "••••3456" };
 
-/** 按文本查找并点击按钮或菜单项（菜单与弹窗都渲染到 body）。 */
+/** 按文本查找并点击按钮（弹窗渲染到 body）。 */
 async function click(text: string) {
-  const el = Array.from(document.body.querySelectorAll<HTMLElement>("button, [data-dropdown-menu-content] > div")).find((node) => node.textContent?.trim() === text);
+  const el = Array.from(document.body.querySelectorAll<HTMLElement>("button")).find((node) => node.textContent?.trim() === text);
   if (!el) throw new Error(`not found: ${text}`);
   await act(async () => el.click());
 }
 
+/** 模拟用户输入，触发 React 受控输入框的 onChange。 */
+async function fill(input: HTMLInputElement, value: string) {
+  const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
+  await act(async () => { setter.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
+}
+
 beforeEach(async () => {
+  let activeId = "";
   keys = {
-    list: vi.fn(async () => ({ ok: true, state: { activeId: "", profiles: [relay] } })),
-    save: vi.fn(async () => ({ ok: true, state: { activeId: "", profiles: [relay] } })),
+    list: vi.fn(async () => ({ ok: true, state: { activeId, profiles: [relay] } })),
+    save: vi.fn(async () => ({ ok: true, state: { activeId, profiles: [relay] } })),
     remove: vi.fn(),
-    setActive: vi.fn(async ({ id }: { id: string }) => ({ ok: true, state: { activeId: id, profiles: [relay] } })),
+    setActive: vi.fn(async ({ id }: { id: string }) => { activeId = id; return { ok: true, state: { activeId, profiles: [relay] } }; }),
   };
   (window as any).host = { antigravity: { keys } };
   container = document.createElement("div");
   document.body.appendChild(container);
   root = createRoot(container);
-  await act(async () => root.render(<AntigravityKeySwitcher />));
+  await act(async () => root.render(<><span data-testid="indicator"><AntigravityKeyIndicator /></span><AntigravityKeySection /><AntigravityKeyManagerDialog /></>));
 });
 
 afterEach(async () => {
@@ -46,21 +53,18 @@ afterEach(async () => {
   document.body.innerHTML = "";
 });
 
-it("顶栏切换到某个 Key 后显示其名称，并可在弹窗中新增 Key", async () => {
-  expect(container.textContent).toContain("官方登录");
-  await click("官方登录");
+it("悬停面板里切换 Key 后顶栏显示钥匙标记，并可在管理弹窗中新增 Key", async () => {
+  const indicator = () => container.querySelector("[data-testid=indicator] svg");
+  expect(indicator()).toBeNull();
   await click("Relay••••3456");
   expect(keys.setActive).toHaveBeenCalledWith({ id: "p1" });
-  expect(container.textContent).toContain("Relay");
+  expect(indicator()).not.toBeNull();
+  await click("官方登录");
+  expect(indicator()).toBeNull();
 
-  await click("Relay");
-  await click("管理 API Key…");
+  await click("管理");
   await click("添加 Key");
   const inputs = document.body.querySelectorAll("input");
-  const fill = async (input: HTMLInputElement, value: string) => {
-    const setter = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!;
-    await act(async () => { setter.call(input, value); input.dispatchEvent(new Event("input", { bubbles: true })); });
-  };
   await fill(inputs[0] as HTMLInputElement, "New relay");
   await fill(inputs[1] as HTMLInputElement, "secret-key");
   await click("保存");
