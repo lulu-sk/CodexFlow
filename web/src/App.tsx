@@ -14414,13 +14414,13 @@ export default function CodexFlowManagerUI() {
                         <span id={`tab-label-${tab.id}`} className="truncate max-w-[8rem]">{tab.name}</span>
                         {isWorking ? (
                           <span
-                            className="cf-project-child-indicator-working ml-0.5 inline-flex h-1.5 w-1.5 rounded-full bg-[var(--cf-accent)] ring-1 ring-white/10 dark:ring-slate-900 shadow-sm"
+                            className="cf-project-child-indicator-working ml-0.5 inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cf-accent)] ring-1 ring-white/10 dark:ring-slate-900 shadow-sm"
                             title={t('common:notifications.workingTabHint', '该标签页代理正在工作中。') as string}
                           ></span>
                         ) : null}
                         {hasPending ? (
                           <span
-                            className="ml-0.5 inline-flex h-2 w-2 rounded-full bg-[var(--cf-red)] ring-2 ring-white dark:ring-slate-950 shadow-sm"
+                            className="ml-0.5 inline-flex h-2 w-2 shrink-0 rounded-full bg-[var(--cf-red)] ring-2 ring-white dark:ring-slate-950 shadow-sm"
                             title={t('common:notifications.openTabHint', '点击查看详情') as string}
                           ></span>
                         ) : null}
