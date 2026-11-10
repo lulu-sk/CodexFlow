@@ -8,7 +8,7 @@ import path from "node:path";
 import { BrowserWindow } from "electron";
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
-import { getSessionsRootCandidatesFastAsync, isUNCPath, uncToWsl, wslToUNC, type SessionsRootCandidate } from "./wsl";
+import { getSessionsRootCandidatesFastAsync, isUNCPath, uncToWsl, wslToUNC, type SessionsRootCandidate, type WslProbeFailure } from "./wsl";
 import { safeWindowSend } from "./ipcSafe";
 import { detectResumeInfo, detectRuntimeShell, detectRuntimeShellFromContent } from "./history";
 import type { HistorySummary, Message, MessageContent, RuntimeShell } from "./history";
@@ -204,6 +204,7 @@ type CodexRelationIndexState = {
 let historyReconcilerRuntimePort: HistoryReconcilerRuntimePort | null = null;
 let historyIndexerLifecycleGeneration = 0;
 let historyIndexerLifecycleQueue: Promise<void> = Promise.resolve();
+let historyRootDiscoveryRetryTimer: NodeJS.Timeout | undefined;
 
 /**
  * 注册历史协调器的同步窄端口，避免索引器与协调器形成静态循环依赖。
@@ -748,11 +749,8 @@ async function parseDetailsForProvider(
   }
   if (providerId === "antigravity")
     return await parseAntigravitySessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs } as any);
-  if (providerId === "grok") {
-    const parsed = await parseGrokSessionFile(filePath, stat, { summaryOnly: true } as any) as Details;
-    const date = Math.max(Number(parsed.date || 0), effectiveMtimeMs);
-    return { ...parsed, date };
-  }
+  if (providerId === "grok")
+    return await parseGrokSessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs });
   return await parseCodexDetails(filePath, stat, { summaryOnly: true });
 }
 
@@ -795,7 +793,7 @@ function isSameFileSignature(left: FileSig | undefined, right: FileSig): boolean
 /**
  * 读取解析器实际依赖的全部文件签名。
  */
-async function observeHistoryFile(providerId: ProviderId, filePath: string): Promise<HistoryFileObservation | null> {
+export async function observeHistoryFile(providerId: ProviderId, filePath: string): Promise<HistoryFileObservation | null> {
   let anchor = normalizeHistoryFileAnchor(providerId, filePath);
   if (providerId === "codex") {
     try { anchor = resolveCodexHistoryFileSync(anchor).filePath; }
@@ -1724,16 +1722,12 @@ async function loadGeminiHashToCwd(): Promise<Map<string, string>> {
 /**
  * 启动单个 Provider 的免存在性探测任务，避免 UNC stat 阻塞候选发布。
  */
-function getHistoryRootDiscoveryTask(providerId: ProviderId): Promise<SessionsRootCandidate[]> {
-  try {
-    if (providerId === "codex") return getSessionsRootCandidatesFastAsync(false);
-    if (providerId === "claude") return getClaudeRootCandidatesFastAsync(false);
-    if (providerId === "gemini") return getGeminiRootCandidatesFastAsync(false);
-    if (providerId === "antigravity") return getAntigravityHistoryRootCandidatesAsync(false);
-    return getGrokRootCandidatesFastAsync(false);
-  } catch (error) {
-    return Promise.reject(error);
-  }
+function getHistoryRootDiscoveryTask(providerId: ProviderId, onWslFailure: WslProbeFailure): Promise<SessionsRootCandidate[]> {
+  if (providerId === "codex") return getSessionsRootCandidatesFastAsync(false, onWslFailure);
+  if (providerId === "claude") return getClaudeRootCandidatesFastAsync(false, onWslFailure);
+  if (providerId === "gemini") return getGeminiRootCandidatesFastAsync(false, onWslFailure);
+  if (providerId === "antigravity") return getAntigravityHistoryRootCandidatesAsync(false, onWslFailure);
+  return getGrokRootCandidatesFastAsync(false, onWslFailure);
 }
 
 /**
@@ -1779,16 +1773,16 @@ function publishHistoryRootCandidates(
   providerId: ProviderId,
   candidates: readonly SessionsRootCandidate[],
   isCurrent: () => boolean,
-): void {
-  if (!isCurrent()) return;
+): boolean {
+  if (!isCurrent()) return false;
   const unique = (values: string[]) => Array.from(new Set(values.filter(Boolean)));
   const allRoots = copyProviderRoots(g.__indexer?.rootsByProvider);
   const existingRoots = copyProviderRoots(g.__indexer?.existingRootsByProvider);
   const missingRoots = copyProviderRoots(g.__indexer?.missingRootsByProvider);
+  if (candidates.every((candidate) => (candidate.exists ? existingRoots : missingRoots)[providerId].includes(candidate.path))) return false;
   allRoots[providerId] = unique([...allRoots[providerId], ...candidates.map((candidate) => candidate.path)]);
   existingRoots[providerId] = unique([...existingRoots[providerId], ...candidates.filter((candidate) => candidate.exists).map((candidate) => candidate.path)]);
   missingRoots[providerId] = unique([...missingRoots[providerId], ...candidates.filter((candidate) => !candidate.exists).map((candidate) => candidate.path)]);
-  if (!isCurrent()) return;
   g.__indexer.rootsByProvider = allRoots;
   g.__indexer.existingRootsByProvider = existingRoots;
   g.__indexer.missingRootsByProvider = missingRoots;
@@ -1798,6 +1792,7 @@ function publishHistoryRootCandidates(
     g.__indexer.missingRoots = missingRoots.codex.slice();
   }
   perfLogger.log(`[roots] ${providerId}.existing=${JSON.stringify(existingRoots[providerId])} ${providerId}.missing=${JSON.stringify(missingRoots[providerId])}`);
+  return true;
 }
 
 /**
@@ -1814,6 +1809,7 @@ function scheduleHistoryRootDiscovery(
   /** 在后台批量恢复官方摘要，分片合并以免大量记录占住主线程。 */
   const seedCodexRoots = async (candidates: readonly SessionsRootCandidate[]): Promise<void> => {
     const roots = candidates.map((candidate) => candidate.path).filter((root) => !seededRoots.has(root));
+    if (!roots.length) return;
     for (const root of roots) seededRoots.add(root);
     const entries = await loadCodexStateSnapshot(roots);
     const ix: PersistIndex | undefined = g.__indexer?.index;
@@ -1844,27 +1840,43 @@ function scheduleHistoryRootDiscovery(
     safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "codex-state-snapshot" }, { tag: "indexer", suppressMs: 1000 });
     perfLogger.log(`[indexer] codexStateSnapshot added=${added} updated=${updated}`);
   };
-  void Promise.all((["codex", "claude", "gemini", "antigravity", "grok"] as const).map(async (providerId) => {
-    try {
-      const immediate = getImmediateLocalHistoryRootCandidates(providerId);
-      publishHistoryRootCandidates(providerId, immediate, isCurrent);
-      const immediateSeed = providerId === "codex" ? seedCodexRoots(immediate).catch(() => {}) : undefined;
-      const candidates = await getHistoryRootDiscoveryTask(providerId);
-      if (!isCurrent()) return;
-      publishHistoryRootCandidates(providerId, candidates, isCurrent);
-      reconciler.requestHistoryReconcileNow(`roots-discovered:${providerId}`);
-      if (providerId === "codex") await Promise.all([immediateSeed, seedCodexRoots(candidates).catch(() => {})]);
-      return true;
-    } catch (error) {
-      if (isCurrent()) idxLog(`[roots] provider=${providerId} discovery failed error=${String(error)}`);
-      return false;
+  /** 本机与已成功发现的目录照常索引，只对失败的引擎退避重试。 */
+  const discover = async (providers: readonly ProviderId[], retryMs: number): Promise<void> => {
+    if (!isCurrent()) return;
+    const failed = (await Promise.all(providers.map(async (providerId) => {
+      let probeFailed = false;
+      /** 标记覆盖未确认，保留同一批探测已找到的目录。 */
+      const reportFailure = (error: unknown) => {
+        if (!probeFailed && isCurrent()) idxLog(`[roots] provider=${providerId} discovery failed error=${String(error)}`);
+        probeFailed = true;
+      };
+      try {
+        const immediate = getImmediateLocalHistoryRootCandidates(providerId);
+        if (publishHistoryRootCandidates(providerId, immediate, isCurrent))
+          reconciler.requestHistoryReconcileNow(`roots-discovered:${providerId}`);
+        const immediateSeed = providerId === "codex" ? seedCodexRoots(immediate).catch(() => {}) : undefined;
+        const candidates = await getHistoryRootDiscoveryTask(providerId, reportFailure);
+        if (!isCurrent()) return;
+        if (publishHistoryRootCandidates(providerId, candidates, isCurrent))
+          reconciler.requestHistoryReconcileNow(`roots-discovered:${providerId}`);
+        if (providerId === "codex") await Promise.all([immediateSeed, seedCodexRoots(candidates).catch(() => {})]);
+      } catch (error) { reportFailure(error); }
+      return probeFailed ? providerId : undefined;
+    }))).filter((id): id is ProviderId => id !== undefined);
+    if (!isCurrent()) return;
+    if (failed.length) {
+      historyRootDiscoveryRetryTimer = setTimeout(() => {
+        historyRootDiscoveryRetryTimer = undefined;
+        void discover(failed, Math.min(30_000, retryMs * 2));
+      }, retryMs);
+      historyRootDiscoveryRetryTimer.unref();
+      return;
     }
-  })).then((discovered) => {
-    if (!isCurrent() || !discovered.every(Boolean)) return;
     reconciler.markHistoryRootDiscoveryComplete(reconcilerGeneration, () => {
       safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "initial-sweep-complete" }, { tag: "indexer", suppressMs: 1000 });
     });
-  });
+  };
+  void discover(["codex", "claude", "gemini", "antigravity", "grok"], 2_000);
 }
 
 /**
@@ -1872,6 +1884,8 @@ function scheduleHistoryRootDiscovery(
  */
 export function startHistoryIndexer(getWindow: () => BrowserWindow | null): Promise<void> {
   const lifecycleGeneration = ++historyIndexerLifecycleGeneration;
+  clearTimeout(historyRootDiscoveryRetryTimer);
+  historyRootDiscoveryRetryTimer = undefined;
   const pauseTask = import("./historyReconciler")
     .then(async (reconciler) => await reconciler.pauseHistoryReconciler())
     .catch(() => 0);
@@ -1983,6 +1997,8 @@ export function removeFromIndex(filePath: string): boolean {
  */
 export function stopHistoryIndexer(): Promise<void> {
   const lifecycleGeneration = ++historyIndexerLifecycleGeneration;
+  clearTimeout(historyRootDiscoveryRetryTimer);
+  historyRootDiscoveryRetryTimer = undefined;
   const pauseTask = import("./historyReconciler")
     .then(async (reconciler) => await reconciler.pauseHistoryReconciler())
     .catch(() => 0);

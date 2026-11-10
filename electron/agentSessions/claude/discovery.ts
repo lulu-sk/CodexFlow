@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import type { SessionsRootCandidate } from "../../wsl";
+import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
 import { getDistroHomeSubPathUNCAsync, listDistrosAsync } from "../../wsl";
 import { isHistoryDeleteStagingName } from "../../historyFastDelete";
 
@@ -41,7 +41,7 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
 /**
  * 获取 Claude Code 的根路径候选（Windows 本地 + 所有 WSL 发行版 UNC）。
  */
-export async function getClaudeRootCandidatesFastAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+export async function getClaudeRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
@@ -68,13 +68,13 @@ export async function getClaudeRootCandidatesFastAsync(probeExists = true): Prom
   // 3) Windows 下聚合 WSL：\\wsl.localhost\<distro>\home\<user>\.claude
   if (os.platform() === "win32") {
     try {
-      const distros = await listDistrosAsync();
+      const distros = await listDistrosAsync(onWslFailure);
       await Promise.all(distros.map(async (d) => {
-        const unc = await getDistroHomeSubPathUNCAsync(d.name, ".claude");
+        const unc = await getDistroHomeSubPathUNCAsync(d.name, ".claude", onWslFailure);
         if (!unc) return;
         await push(unc, "wsl", "unc", d.name);
       }));
-    } catch {}
+    } catch (error) { onWslFailure?.(error); }
   }
 
   return dedupeCandidates(list);

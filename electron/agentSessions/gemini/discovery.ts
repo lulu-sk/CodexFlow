@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import type { SessionsRootCandidate } from "../../wsl";
+import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
 import { getDistroHomeSubPathUNCAsync, listDistrosAsync } from "../../wsl";
 
 /**
@@ -42,7 +42,7 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
  *
  * 参考：Agent Sessions (macOS) 的 discovery 约定为 `~/.gemini/tmp`。
  */
-export async function getGeminiRootCandidatesFastAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+export async function getGeminiRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
@@ -65,13 +65,13 @@ export async function getGeminiRootCandidatesFastAsync(probeExists = true): Prom
   // 3) Windows 下聚合 WSL：\\wsl.localhost\<distro>\home\<user>\.gemini\tmp
   if (os.platform() === "win32") {
     try {
-      const distros = await listDistrosAsync();
+      const distros = await listDistrosAsync(onWslFailure);
       await Promise.all(distros.map(async (d) => {
-        const unc = await getDistroHomeSubPathUNCAsync(d.name, ".gemini/tmp");
+        const unc = await getDistroHomeSubPathUNCAsync(d.name, ".gemini/tmp", onWslFailure);
         if (!unc) return;
         await push(unc, "wsl", "unc", d.name);
       }));
-    } catch {}
+    } catch (error) { onWslFailure?.(error); }
   }
 
   return dedupeCandidates(list);

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-/** 磁盘回退生成的边界，不能用尚未补齐的索引判定续页结束。 */
-export type HistoryPageCursor = { date: number; key: string; fallback?: true };
+/** 临时边界只用于显示缓存，续页前必须从头核对。 */
+export type HistoryPageCursor = { date: number; key: string; fallback?: true; provisional?: true };
 
 type HistoryPageSummary = { date: number; providerId?: string; filePath?: string; id: string };
 

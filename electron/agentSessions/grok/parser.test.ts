@@ -80,7 +80,7 @@ describe("parseGrokSessionFile", () => {
     expect(details.title).toBe("真实问题");
     expect(details.rawDate).toBe("2026-07-01T10:00:00.000Z");
     expect(details.date).toBe(Date.parse("2026-07-01T10:00:00.000Z"));
-    expect(await readGrokSummaryDate(summaryPath, stat.mtimeMs)).toBe(details.date);
+    expect(await readGrokSummaryDate(summaryPath, details.date - 1)).toBe(details.date);
     expect(details.dirKey).toBe("/workspace/project");
     expect(details.messages).toHaveLength(0);
   });

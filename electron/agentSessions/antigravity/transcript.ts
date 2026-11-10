@@ -143,16 +143,44 @@ function parseSummaryTime(value: unknown): number {
   return Number.isFinite(ms) && ms > 0 ? ms : 0;
 }
 
-/**
- * 只读查询 agy 自身维护的 `conversation_summaries.db` 索引；IDE 数据目录没有该库，回退到同级 antigravity-cli 的索引。
- */
-function readSummaryRow(anchor: AntigravityAnchor): SummaryRow | null {
-  const candidates = new Set([
+/** IDE 数据目录没有摘要库时，沿用同级 CLI 摘要库。 */
+function getSummaryDatabasePaths(anchor: AntigravityAnchor): Set<string> {
+  return new Set([
     path.join(anchor.dataDir, "conversation_summaries.db"),
     path.join(path.dirname(anchor.dataDir), "antigravity-cli", "conversation_summaries.db"),
   ]);
+}
+
+/** 磁盘分页每次只读取一次摘要库的活动时间，不打开加密会话正文。 */
+export function readAntigravityIndexedDate(filePath: string, cache: Map<string, Map<string, number>>): number {
+  const anchor = resolveAntigravityAnchor(filePath);
+  if (anchor?.kind !== "pb" && anchor?.kind !== "residual") return 0;
+  for (const dbPath of getSummaryDatabasePaths(anchor)) {
+    let dates = cache.get(dbPath);
+    if (!dates) {
+      dates = new Map();
+      cache.set(dbPath, dates);
+      let db: any = null;
+      try {
+        const Database = getSqliteDatabaseConstructor();
+        db = new Database(dbPath, { readonly: true, fileMustExist: true, timeout: 100 });
+        for (const row of db.prepare("SELECT conversation_id, last_modified_time FROM conversation_summaries").iterate())
+          if (!dates.has(row.conversation_id)) dates.set(row.conversation_id, parseSummaryTime(row.last_modified_time));
+      } catch {
+      } finally {
+        try { db?.close(); } catch {}
+      }
+    }
+    const date = dates.get(anchor.conversationId);
+    if (date !== undefined) return date;
+  }
+  return 0;
+}
+
+/** 只读查询 agy 自身维护的会话摘要。 */
+function readSummaryRow(anchor: AntigravityAnchor): SummaryRow | null {
   const Database = getSqliteDatabaseConstructor();
-  for (const dbPath of candidates) {
+  for (const dbPath of getSummaryDatabasePaths(anchor)) {
     let db: any = null;
     try {
       db = new Database(dbPath, { readonly: true, fileMustExist: true });

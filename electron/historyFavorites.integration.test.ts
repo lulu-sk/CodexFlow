@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
@@ -11,6 +12,10 @@ import { selectCurrentHistorySummaries } from "./codexRollout";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
 import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor } from "./agentSessions/shared/sessionPagination";
+import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
+import { getSqliteDatabaseConstructor, readAntigravityIndexedDate } from "./agentSessions/antigravity/transcript";
+import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
+import { observeHistoryFile } from "./indexer";
 
 /** 提取真实 IPC 注册语句，在隔离依赖中执行，避免测试启动 Electron 或访问本机历史。 */
 function loadHistoryHandler(channel: string, dependencies: Record<string, unknown>) {
@@ -31,7 +36,7 @@ function loadHistoryHandler(channel: string, dependencies: Record<string, unknow
 }
 
 /** 为真实列表处理器提供隔离的索引与历史扫描依赖。 */
-function createListHandler(indexed: boolean) {
+function createListHandler(indexed: boolean, overrides: Record<string, unknown> = {}) {
   const sessions = Array.from({ length: 700 }, (_, index) => ({
     providerId: "codex", id: `session-${index}`, filePath: `/sessions/${index}.jsonl`,
     title: `Session ${index}`, date: 1000 - index, dirKey: "/workspace/project",
@@ -74,6 +79,7 @@ function createListHandler(indexed: boolean) {
     getAntigravityHistoryRootCandidatesAsync: emptyRoots,
     getGrokRootCandidatesFastAsync: emptyRoots,
     perfLogger: { time: async (_label: string, action: () => Promise<unknown>) => action() },
+    ...overrides,
   });
   return { handler, listHistory, sessions, searchCcSwitchHistoryBodies,
     /** 模拟后台索引发布新的摘要快照。 */
@@ -126,30 +132,116 @@ describe("历史收藏 IPC 集成", () => {
     expect(third.nextCursor).toBeUndefined();
   });
 
-  it.each([20, 310])("只有 %s 条摘要时先显示索引首屏，用原游标从磁盘续页，补齐后切回索引", async (count) => {
+  it.each([20, 310])("只有 %s 条摘要时先显示缓存，续页前核对首屏，补齐后切回索引", async (count) => {
     const { handler, listHistory, sessions, publishIndex } = createListHandler(false);
     const args = { scope: "all_sessions", limit: 300 };
     publishIndex(sessions.slice(0, count));
     const first = await handler(null, args);
     expect(first.sessions).toHaveLength(Math.min(count, 300));
-    expect(first.nextCursor.fallback).toBe(true);
+    expect(first.nextCursor.provisional).toBe(true);
     expect(listHistory).not.toHaveBeenCalled();
     const search = await handler(null, { ...args, query: "session 1" });
     expect(search.summaryPending).toBe(true);
     expect(search.sessions[0].id).toBe("session-1");
     const refreshed = await handler(null, { ...args, limit: 500, verifyPage: true });
     expect(refreshed.sessions).toHaveLength(500);
-    const second = await handler(null, { ...args, after: first.nextCursor });
-    expect(second.sessions[0].id).toBe(`session-${first.sessions.length}`);
+    const second = await handler(null, { ...args, limit: 500, after: first.nextCursor });
+    expect(second.sessions.map((item: { id: string }) => item.id)).toEqual(sessions.slice(0, 500).map((item) => item.id));
+    expect(second.nextCursor.provisional).toBeUndefined();
     expect(listHistory).toHaveBeenCalledTimes(2);
     publishIndex(sessions, true);
     const third = await handler(null, { ...args, after: second.nextCursor });
-    const tail = third.nextCursor ? await handler(null, { ...args, after: third.nextCursor }) : third;
-    const pages = third === tail ? [first, second, third] : [first, second, third, tail];
-    expect(pages.flatMap((page) => page.sessions.map((item: { id: string }) => item.id))).toEqual(sessions.map((item) => item.id));
-    expect(tail.nextCursor).toBeUndefined();
+    expect([second, third].flatMap((page) => page.sessions.map((item: { id: string }) => item.id))).toEqual(sessions.map((item) => item.id));
+    expect(third.nextCursor).toBeUndefined();
     expect(listHistory).toHaveBeenCalledTimes(2);
     expect((await handler(null, { ...args, query: "session 1" })).summaryPending).toBe(false);
+  });
+
+  it.each([false, true])("稀疏缓存后首次续页不跳过缺口，续页前索引已补齐=%s", async (complete) => {
+    const { handler, listHistory, sessions, publishIndex } = createListHandler(false);
+    const args = { scope: "all_sessions", limit: 300 };
+    publishIndex([sessions[0], sessions[650]]);
+    const first = await handler(null, args);
+    expect(first.sessions.map((item: { id: string }) => item.id)).toEqual(["session-0", "session-650"]);
+    if (complete) publishIndex(sessions, true);
+    const verified = await handler(null, { ...args, limit: 500, after: first.nextCursor });
+    const tail = await handler(null, { ...args, after: verified.nextCursor });
+    expect([...verified.sessions, ...tail.sessions].map((item) => item.id)).toEqual(sessions.map((item) => item.id));
+    expect(tail.nextCursor).toBeUndefined();
+    expect(listHistory).toHaveBeenCalledTimes(complete ? 0 : 2);
+  });
+
+  it("Grok 消息日志更新后，磁盘第一页与索引续页仍使用同一个排序时间", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-history-order-"));
+    const filePath = path.join(root, "summary.json");
+    const updatesPath = path.join(root, "updates.jsonl");
+    try {
+      const activity = Date.parse("2025-01-01T00:00:00Z");
+      fs.writeFileSync(filePath, JSON.stringify({ last_active_at: new Date(activity).toISOString(), info: { id: "grok-example" } }));
+      fs.writeFileSync(updatesPath, "");
+      fs.utimesSync(filePath, new Date(activity), new Date(activity));
+      fs.utimesSync(updatesPath, new Date(activity + 20_000), new Date(activity + 20_000));
+      const observed = await observeHistoryFile("grok", filePath);
+      expect(observed?.effectiveMtimeMs).toBe(activity + 20_000);
+      const grok = await parseGrokSessionFile(filePath, observed!.stat, { summaryOnly: true, effectiveMtimeMs: observed!.effectiveMtimeMs });
+      const codex = { providerId: "codex", id: "codex-example", filePath: "/sessions/codex.jsonl", title: "Codex", date: activity + 10_000, dirKey: "/workspace/project" };
+      const { handler, publishIndex } = createListHandler(false, {
+        history: { listHistory: async () => [codex] },
+        getGrokRootCandidatesFastAsync: async () => [{ path: root, exists: true }],
+        discoverGrokSessionFiles: async () => [filePath],
+        observeHistoryFile,
+        readGrokSummaryDate,
+        parseGrokSessionFile,
+      });
+      const first = await handler(null, { scope: "all_sessions", limit: 1 });
+      expect(first.sessions).toMatchObject([{ id: grok.id, date: grok.date }]);
+      publishIndex([{ ...grok, dirKey: grok.dirKey || "" }, codex], true);
+      const second = await handler(null, { scope: "all_sessions", limit: 1, after: first.nextCursor });
+      expect(second.sessions).toMatchObject([{ id: codex.id }]);
+      expect(second.nextCursor).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it("Antigravity 加密会话的文件比游标新，摘要里的旧会话仍能从磁盘翻到", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-history-order-"));
+    const conversations = path.join(root, "antigravity", "conversations");
+    const cli = path.join(root, "antigravity-cli");
+    const filePath = path.join(conversations, "encrypted-example.pb");
+    try {
+      fs.mkdirSync(conversations, { recursive: true });
+      fs.mkdirSync(cli);
+      const activity = Date.parse("2025-01-01T00:00:00Z");
+      fs.writeFileSync(filePath, "encrypted");
+      fs.utimesSync(filePath, new Date(activity + 20_000), new Date(activity + 20_000));
+      const Database = getSqliteDatabaseConstructor();
+      const db = new Database(path.join(cli, "conversation_summaries.db"));
+      try {
+        db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT PRIMARY KEY, title TEXT, preview TEXT, workspace_uris TEXT, last_modified_time TEXT, step_count INTEGER)");
+        db.prepare("INSERT INTO conversation_summaries VALUES (?, ?, ?, ?, ?, ?)").run("encrypted-example", "Antigravity", "", "[]", new Date(activity).toISOString(), 1);
+      } finally {
+        db.close();
+      }
+      const codex = { providerId: "codex", id: "codex-example", filePath: "/sessions/codex.jsonl", title: "Codex", date: activity + 10_000, dirKey: "/workspace/project" };
+      const { handler } = createListHandler(false, {
+        history: { listHistory: async () => [codex] },
+        getAntigravityHistoryRootCandidatesAsync: async () => [{ path: conversations, exists: true }],
+        discoverAntigravitySessionFiles: async () => [filePath],
+        observeHistoryFile,
+        readAntigravityIndexedDate,
+        parseAntigravitySessionFile,
+      });
+      const args = { scope: "all_sessions", limit: 1 };
+      const first = await handler(null, args);
+      expect(first.sessions).toMatchObject([{ id: codex.id }]);
+      expect(first.nextCursor).toBeDefined();
+      const second = await handler(null, { ...args, after: first.nextCursor });
+      expect(second.sessions).toMatchObject([{ id: "antigravity:encrypted-example", date: activity }]);
+      expect(second.nextCursor).toBeUndefined();
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
   });
 
   it("已补齐的空范围不用重扫磁盘", async () => {
