@@ -6104,7 +6104,7 @@ export default function CodexFlowManagerUI() {
   };
   const [historySearchResult, setHistorySearchResult] = useState<HistorySearchResult | null>(null);
   const [historyBodySearchResult, setHistoryBodySearchResult] = useState<HistorySearchResult | null>(null);
-  const openedHistorySearchSessionRef = useRef<{ scopeKey: string; session: HistorySession } | null>(null);
+  const openedHistorySessionRef = useRef<{ scopeKey: string; session: HistorySession } | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedHistoryAgentTrees, setExpandedHistoryAgentTrees] = useState<Record<string, boolean>>({});
   const [historyCtxMenu, setHistoryCtxMenu] = useState<{ show: boolean; x: number; y: number; item: HistorySession | null; groupKey: string | null }>({ show: false, x: 0, y: 0, item: null, groupKey: null });
@@ -6215,7 +6215,7 @@ export default function CodexFlowManagerUI() {
     }
     mp.set(key, sessions.length > HISTORY_PAGE_INITIAL_LIMIT
       ? { sessions: sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT), nextCursor: {
-        ...historySessionPageCursor(sessions[HISTORY_PAGE_INITIAL_LIMIT - 1]), fallback: nextCursor?.fallback,
+        ...historySessionPageCursor(sessions[HISTORY_PAGE_INITIAL_LIMIT - 1]), fallback: nextCursor?.fallback, provisional: nextCursor?.provisional,
       } }
       : { sessions, nextCursor });
     while (mp.size > HISTORY_PROJECT_CACHE_MAX) {
@@ -6574,7 +6574,7 @@ export default function CodexFlowManagerUI() {
       const visible = sessions.slice(0, limit);
       const end = historySessionPageCursor(visible[visible.length - 1]);
       const nextCursor = !page.nextCursor || compareHistoryPageCursors(end, page.nextCursor) < 0
-        ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const }
+        ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const, provisional: page.nextCursor?.provisional }
         : page.nextCursor;
       return { sessions: visible, nextCursor };
     }
@@ -6850,8 +6850,8 @@ export default function CodexFlowManagerUI() {
     const revision = ++historyRemovalRevisionRef.current;
     if (historySearchRefreshOnIndexRef.current) setHistoryRemovalRevision(revision);
     clearHistoryCache();
-    if (openedHistorySearchSessionRef.current && wasDeleted(openedHistorySearchSessionRef.current.session))
-      openedHistorySearchSessionRef.current = null;
+    if (openedHistorySessionRef.current && wasDeleted(openedHistorySessionRef.current.session))
+      openedHistorySessionRef.current = null;
     /** 从已经显示的结果中立即移除记录。 */
     const prune = (result: HistorySearchResult | null) => {
       if (!result?.sessions.some(wasDeleted)) return result;
@@ -6972,7 +6972,7 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 将当前终端已绑定且仍有效的会话保留在可见列表中，避免较早发起的列表请求用旧快照覆盖它。
+   * 保留正在阅读或由终端绑定的会话，避免分页更新中断详情。
    */
   const retainBoundHistorySessionInList = useCallback((sessions: HistorySession[], scopeKey: string): HistorySession[] => {
     if (selectedHistoryCacheKeyRef.current !== scopeKey) return sessions;
@@ -6984,7 +6984,7 @@ export default function CodexFlowManagerUI() {
       ownerTabId,
       projectId,
     ).selectedHistoryId;
-    const opened = openedHistorySearchSessionRef.current;
+    const opened = openedHistorySessionRef.current;
     if (opened?.scopeKey === scopeKey && opened.session.id === selectedHistoryId && !sessions.some((item) => item.id === selectedHistoryId))
       sessions = mergeHistorySessions(sessions, [opened.session]);
     if (!ownerTabId) return sessions;
@@ -7253,7 +7253,7 @@ export default function CodexFlowManagerUI() {
     };
   }, [openHistoryForTab, prefetchHistoryForTab]);
   /**
-   * 加载当前历史范围的下一页记录，并同步缓存与分页状态。
+   * 续页前先核对临时首屏，避免把稀疏缓存当作完整的分页起点。
    */
   const loadMoreHistorySessions = useCallback(async (): Promise<number> => {
     const after = historyNextCursorRef.current;
@@ -7267,13 +7267,22 @@ export default function CodexFlowManagerUI() {
     setHistoryLoadingMore(true);
     setHistoryLoadMoreFailed(false);
     try {
-      const page = await fetchHistoryPage(descriptor, HISTORY_PAGE_SIZE, after);
+      const capacity = historyPageCapacityRef.current + HISTORY_PAGE_SIZE;
+      const page = await fetchHistoryPage(descriptor, after.provisional ? capacity : HISTORY_PAGE_SIZE, after);
       if (request !== historyPageRequestRef.current || targetProjectKey !== selectedHistoryCacheKeyRef.current) return 0;
+      historyPageCapacityRef.current = capacity;
+      if (after.provisional) {
+        const verified = applyHistoryIndexChanges({ sessions: page.sessions, nextCursor: page.nextCursor }, page.changes, capacity);
+        const sessions = retainBoundHistorySessionInList(verified.sessions, targetProjectKey);
+        setHistoryCache(targetProjectKey, verified);
+        setHistoryBrowsePage({ ...verified, sessions });
+        reconcileLatestHistorySelection(sessions, targetProjectKey);
+        return page.sessions.length;
+      }
       const sessions = page.sessions.flatMap((session) => {
         const current = page.changes.get(historySessionKey(session));
         return current === null ? [] : [current ?? session];
       });
-      historyPageCapacityRef.current += HISTORY_PAGE_SIZE;
       setHistoryBrowsePage((current) => {
         // 补录挤掉页尾时，仍须从新边界续页，不能跳过被挤掉的记录。
         if (current.nextCursor && compareHistoryPageCursors(current.nextCursor, after) < 0) return current;
@@ -7292,16 +7301,15 @@ export default function CodexFlowManagerUI() {
         setHistoryLoadingMore(false);
       }
     }
-  }, [fetchHistoryPage, HISTORY_PAGE_SIZE, mergeHistorySessions, setHistoryCache]);
+  }, [applyHistoryIndexChanges, fetchHistoryPage, HISTORY_PAGE_SIZE, mergeHistorySessions, reconcileLatestHistorySelection, retainBoundHistorySessionInList, setHistoryCache]);
 
-  /** 只保留实际打开的搜索结果，避免把整批搜索命中塞进浏览列表。 */
+  /** 记录正在打开的会话，避免分页或补录中断详情。 */
   const openHistorySidebarSession = useCallback((session: HistorySession, groupKey?: string) => {
     const bodyMatch = bodyMatchedHistorySessions.has(historySessionPageCursor(session).key);
     setHistoryDetailSearchRequest(bodyMatch ? { sessionId: session.id, query: historySearchText } : null);
-    if (historySearchText) {
-      openedHistorySearchSessionRef.current = { scopeKey: selectedHistoryCacheKeyRef.current, session };
+    openedHistorySessionRef.current = { scopeKey: selectedHistoryCacheKeyRef.current, session };
+    if (historySearchText)
       setHistorySessions((current) => mergeHistorySessions(current, [session]));
-    }
     void openHistorySession(session, groupKey);
   }, [bodyMatchedHistorySessions, historySearchText, mergeHistorySessions, openHistorySession]);
 
@@ -9988,17 +9996,20 @@ export default function CodexFlowManagerUI() {
         };
         setHistoryBodySearchResult((result) => result?.sessions.some(replaced)
           ? { ...result, sessions: result.sessions.filter((session) => !replaced(session)) } : result);
-        const opened = openedHistorySearchSessionRef.current;
-        if (opened?.scopeKey === cacheKey && replaced(opened.session)) {
-          const current = changes.get(historySessionKey(opened.session));
-          openedHistorySearchSessionRef.current = current ? { scopeKey: cacheKey, session: current } : null;
-        }
+      }
+      const opened = openedHistorySessionRef.current;
+      if (opened?.scopeKey === cacheKey) {
+        const current = changes.get(historySessionKey(opened.session));
+        if (current !== undefined)
+          openedHistorySessionRef.current = current ? { scopeKey: cacheKey, session: current } : null;
       }
       const capacity = historyPageCapacityRef.current + (historyLoadingMoreRef.current ? HISTORY_PAGE_SIZE : 0);
       setHistoryBrowsePage((current) => {
         const next = applyHistoryIndexChanges(current, changes, capacity);
-        if (next !== current) setHistoryCache(cacheKey, next);
-        return next;
+        if (next === current) return current;
+        setHistoryCache(cacheKey, next);
+        const sessions = retainBoundHistorySessionInList(next.sessions, cacheKey);
+        return sessions === next.sessions ? next : { ...next, sessions };
       });
     };
     /**
@@ -10089,7 +10100,7 @@ export default function CodexFlowManagerUI() {
       try { refreshPendingHistoryBindingsAfterInvalidation(); } catch {}
     }) || (() => {});
     return () => { try { unsubAdd(); } catch {}; try { unsubUpd(); } catch {}; try { unsubRem(); } catch {}; try { unsubInvalidate(); } catch {}; };
-  }, [applyHistoryIndexChanges, bindPendingHistoryFromIndexItems, clearHistoryBindingRetry, clearHistoryCache, HISTORY_PAGE_SIZE, historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.projectNeedles, historyScopeProjectIdSet, mapHistoryListItemToSession, pathStartsWithBoundary, prefetchHistoryForTabSilently, refreshHistorySearch, removeHistorySearchSessions, resolveHistoryProjectByDirKey, selectedHistoryId, setHistoryCache, setHistorySessions]);
+  }, [applyHistoryIndexChanges, bindPendingHistoryFromIndexItems, clearHistoryBindingRetry, clearHistoryCache, HISTORY_PAGE_SIZE, historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.projectNeedles, historyScopeProjectIdSet, mapHistoryListItemToSession, pathStartsWithBoundary, prefetchHistoryForTabSilently, refreshHistorySearch, removeHistorySearchSessions, resolveHistoryProjectByDirKey, retainBoundHistorySessionInList, selectedHistoryId, setHistoryCache, setHistorySessions]);
 
   // Subscribe to PTY exit/error events：标记退出并更新计数（不修改标签名）
   useEffect(() => {

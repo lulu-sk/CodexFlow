@@ -96,9 +96,9 @@ function execFilePromise(cmd: string, args: string[], opts?: ExecFilePromiseOpti
       const maxBuffer = Math.max(1024 * 1024, Math.min(64 * 1024 * 1024, Number(opts?.maxBuffer ?? DEFAULT_WSL_EXEC_MAX_BUFFER)));
       const windowsHide = opts?.windowsHide ?? true;
       execFile(cmd, args, { ...opts, windowsHide, timeout, maxBuffer }, (err, stdout, stderr) => {
-        if (err) return reject(err);
         const outBuf = Buffer.isBuffer(stdout) ? stdout : Buffer.from(stdout || '');
         const errBuf = Buffer.isBuffer(stderr) ? stderr : Buffer.from(stderr || '');
+        if (err) return reject(Object.assign(err, { stdout: outBuf, stderr: errBuf }));
         resolve({ stdout: outBuf, stderr: errBuf });
       });
     } catch (e) {
@@ -107,13 +107,26 @@ function execFilePromise(cmd: string, args: string[], opts?: ExecFilePromiseOpti
   });
 }
 
-export async function listDistrosAsync(): Promise<DistroInfo[]> {
+export type WslProbeFailure = (error: unknown) => void;
+
+/** 只把明确未安装 WSL 或没有发行版的情况视为正常空列表。 */
+function isWslListUnavailable(error: unknown): boolean {
+  const failure = error as { code?: string | number; stdout?: Buffer; stderr?: Buffer; killed?: boolean };
+  if (failure.killed) return false;
+  if (failure.code === "ENOENT" || (Number(failure.code) >>> 0) === 0x8007019e) return true;
+  const output = [String(error), failure.stdout, failure.stderr].join("\n").replace(/\0/g, "");
+  return /WSL_E_(?:WSL_OPTIONAL_COMPONENT_REQUIRED|WSL_NOT_INSTALLED|DISTRO_NOT_FOUND)\b|0x8007019e\b|has no installed distributions|没有已安装的分发版/i.test(output);
+}
+
+/** 列出发行版；历史索引可接收需要重试的探测错误。 */
+export async function listDistrosAsync(onFailure?: WslProbeFailure): Promise<DistroInfo[]> {
   if (os.platform() !== 'win32') return [];
   try {
     const { stdout } = await execFilePromise('wsl.exe', ['-l', '-v']);
     const out = decodeBuffer(stdout);
     return parseListDistrosOutput(out);
   } catch (e) {
+    if (onFailure && !isWslListUnavailable(e)) onFailure(e);
     return [];
   }
 }
@@ -496,78 +509,47 @@ export function normalizeUNC(p: string): string {
 }
 
 /** 获取单个发行版 $HOME/.codex 的 UNC 路径（通过 wslpath -w），失败返回空串 */
-export async function getDistroCodexUNCAsync(distro: string): Promise<string> {
-  if (os.platform() !== 'win32') return '';
-  try {
-    const args = ['-d', distro, '--', 'sh', '-lc', 'wslpath -w "$HOME/.codex"'];
-    const { stdout } = await (function execFilePromiseLocal() {
-      return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
-        try {
-          execFile('wsl.exe', args, { windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-            if (err) return reject(err);
-            resolve({ stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout || '')), stderr: Buffer.isBuffer(stderr) ? stderr : Buffer.from(String(stderr || '')) });
-          });
-        } catch (e) { reject(e); }
-      });
-    })();
-    const raw = decodeBuffer(stdout).trim();
-    if (!raw) return '';
-    return normalizeUNC(raw);
-  } catch {
-    return '';
-  }
+export async function getDistroCodexUNCAsync(distro: string, onFailure?: WslProbeFailure): Promise<string> {
+  return await getDistroHomeSubPathUNCAsync(distro, ".codex", onFailure);
 }
 
 /**
  * 获取单个发行版 `$HOME/<subPath>` 的 UNC 路径（通过 `wslpath -w`），失败返回空串。
  * - `subPath` 支持形如 `.claude`、`.gemini/tmp`、`.codex`
  */
-export async function getDistroHomeSubPathUNCAsync(distro: string, subPath: string): Promise<string> {
+export async function getDistroHomeSubPathUNCAsync(distro: string, subPath: string, onFailure?: WslProbeFailure): Promise<string> {
   if (os.platform() !== "win32") return "";
   try {
     const safeSub = String(subPath || "").trim().replace(/^\/+/, "");
     if (!safeSub) return "";
     const target = `$HOME/${safeSub}`;
     const args = ["-d", distro, "--", "sh", "-lc", `wslpath -w "${target}"`];
-    const { stdout } = await (function execFilePromiseLocal() {
-      return new Promise<{ stdout: Buffer; stderr: Buffer }>((resolve, reject) => {
-        try {
-          execFile("wsl.exe", args, { windowsHide: true, timeout: 5000, maxBuffer: 8 * 1024 * 1024 }, (err, stdout, stderr) => {
-            if (err) return reject(err);
-            resolve({
-              stdout: Buffer.isBuffer(stdout) ? stdout : Buffer.from(String(stdout || "")),
-              stderr: Buffer.isBuffer(stderr) ? stderr : Buffer.from(String(stderr || "")),
-            });
-          });
-        } catch (e) {
-          reject(e);
-        }
-      });
-    })();
+    const { stdout } = await execFilePromise("wsl.exe", args, { maxBuffer: 8 * 1024 * 1024 });
     const raw = decodeBuffer(stdout).trim();
-    if (!raw) return "";
+    if (!raw) throw new Error(`WSL 未返回 ${distro} 的历史目录`);
     return normalizeUNC(raw);
-  } catch {
+  } catch (error) {
+    onFailure?.(error);
     return "";
   }
 }
 
 /** 获取所有 Windows 本地与 WSL 发行版的 .codex/.sessions 根（无需扫描） */
-export async function getCodexRootsFastAsync(): Promise<{ windowsCodex: string; windowsSessions: string; wsl: { distro: string; codexUNC: string; sessionsUNC: string }[] }> {
+export async function getCodexRootsFastAsync(onFailure?: WslProbeFailure): Promise<{ windowsCodex: string; windowsSessions: string; wsl: { distro: string; codexUNC: string; sessionsUNC: string }[] }> {
   const windowsCodex = path.join(os.homedir(), '.codex');
   const windowsSessions = path.join(windowsCodex, 'sessions');
   const wslRoots: { distro: string; codexUNC: string; sessionsUNC: string }[] = [];
   if (os.platform() === 'win32') {
     try {
-      const ds = await listDistrosAsync();
+      const ds = await listDistrosAsync(onFailure);
       await Promise.all(ds.map(async (d) => {
-        const codexUNC = await getDistroCodexUNCAsync(d.name);
+        const codexUNC = await getDistroCodexUNCAsync(d.name, onFailure);
         if (codexUNC) {
           const sessionsUNC = path.join(codexUNC, 'sessions');
           wslRoots.push({ distro: d.name, codexUNC, sessionsUNC });
         }
       }));
-    } catch {}
+    } catch (error) { onFailure?.(error); }
   }
   return { windowsCodex, windowsSessions, wsl: wslRoots };
 }
@@ -603,10 +585,11 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
   return Array.from(seen.values());
 }
 
-export async function getSessionsRootCandidatesFastAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+/** 收集 Codex 根目录候选，返回已发现的路径并报告需要重试的 WSL 探测。 */
+export async function getSessionsRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   try {
-    const roots = await getCodexRootsFastAsync();
+    const roots = await getCodexRootsFastAsync(onWslFailure);
     if (roots.windowsSessions) {
       list.push({
         path: roots.windowsSessions,
@@ -625,7 +608,7 @@ export async function getSessionsRootCandidatesFastAsync(probeExists = true): Pr
         kind: 'unc',
       });
     }
-  } catch {}
+  } catch (error) { onWslFailure?.(error); }
   if (list.length === 0) {
     try {
       const fallback = path.join(os.homedir(), '.codex', 'sessions');

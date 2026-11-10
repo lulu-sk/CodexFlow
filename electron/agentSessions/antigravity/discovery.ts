@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import fs, { promises as fsp } from "node:fs";
-import type { SessionsRootCandidate } from "../../wsl";
+import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
 import { getDistroHomeSubPathUNCAsync, listDistrosAsync } from "../../wsl";
 import { isAntigravityAnchorShadowed, resolveAntigravityAnchor } from "./transcript";
 
@@ -111,7 +111,7 @@ export function getAntigravityLocalHistoryRoots(): string[] {
  * 获取历史索引用的 Antigravity 根路径候选（本机 + WSL UNC）。
  * 与 `getAntigravityRootCandidatesFastAsync` 分开：后者还用于定位 hooks 配置根，不能混入 brain 等目录。
  */
-export async function getAntigravityHistoryRootCandidatesAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+export async function getAntigravityHistoryRootCandidatesAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
@@ -119,12 +119,12 @@ export async function getAntigravityHistoryRootCandidatesAsync(probeExists = tru
   await Promise.all(getAntigravityLocalHistoryRoots().map((p) => push(p, "windows", "local")));
   if (os.platform() === "win32") {
     try {
-      const distros = await listDistrosAsync();
+      const distros = await listDistrosAsync(onWslFailure);
       await Promise.all(distros.flatMap((d) => ["conversations", "brain"].map(async (sub) => {
-        const unc = await getDistroHomeSubPathUNCAsync(d.name, `.gemini/antigravity-cli/${sub}`);
+        const unc = await getDistroHomeSubPathUNCAsync(d.name, `.gemini/antigravity-cli/${sub}`, onWslFailure);
         if (unc) await push(unc, "wsl", "unc", d.name);
       })));
-    } catch {}
+    } catch (error) { onWslFailure?.(error); }
   }
   return dedupeCandidates(list);
 }

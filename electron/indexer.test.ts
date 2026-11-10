@@ -64,7 +64,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
 });
 
 import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
-import { stopHistoryReconciler } from "./historyReconciler";
+import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
 
 const originalCwd = process.cwd();
 const tempDirs: string[] = [];
@@ -910,5 +910,28 @@ describe("electron/indexer Codex preview", () => {
 
     expect(isCodexRelationIndexReady()).toBe(false);
     expect(getLastIndexerRoots()).toEqual([]);
+  });
+
+  it("保留成功发现的目录，等失败的 WSL 探测重试后才确认覆盖", async () => {
+    const wsl = await import("./wsl");
+    const discovered = path.join(userDataDir, "available-history");
+    const recovered = path.join(userDataDir, "recovered-history");
+    const first = { path: discovered, exists: true, source: "windows", kind: "local" } as const;
+    const second = { path: recovered, exists: true, source: "wsl", kind: "unc", distro: "TestDistro" } as const;
+    vi.mocked(wsl.getSessionsRootCandidatesFastAsync)
+      .mockImplementationOnce(async (_probe, reportFailure) => {
+        reportFailure?.(new Error("模拟 WSL 探测超时"));
+        return [first];
+      })
+      .mockResolvedValueOnce([first, second]);
+
+    await startHistoryIndexer(() => null);
+    await vi.waitFor(() => expect(getLastIndexerRoots()).toContain(discovered));
+    expect(getLastIndexerRoots()).not.toContain(recovered);
+    expect(isHistoryInitialSweepComplete()).toBe(false);
+    await vi.waitFor(() => {
+      expect(getLastIndexerRoots()).toContain(recovered);
+      expect(isHistoryInitialSweepComplete()).toBe(true);
+    }, { timeout: 4_000 });
   });
 });

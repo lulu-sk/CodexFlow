@@ -14,6 +14,8 @@ import { filterHistoryPreviewText } from "../shared/preview";
 export type GrokParseOptions = {
   /** 索引阶段仅解析摘要和首条用户消息。 */
   summaryOnly?: boolean;
+  /** 历史列表排序计入消息日志最后写入时间。 */
+  effectiveMtimeMs?: number;
   /** `updates.jsonl` 最大读取字节数。 */
   maxBytes?: number;
   /** 最大解析行数。 */
@@ -409,10 +411,15 @@ function getGrokSummaryRawDate(summary: GrokSummary): string {
   return asNonEmptyString(summary.last_active_at) || asNonEmptyString(summary.updated_at) || asNonEmptyString(summary.created_at);
 }
 
+/** 统一索引和磁盘回退的排序时间，同时保留摘要内记录的活动时间。 */
+function getGrokHistoryDate(rawDate: string, effectiveMtimeMs: number): number {
+  return Math.max(parseTimestamp(rawDate) || 0, effectiveMtimeMs);
+}
+
 /** 回退分页只需读摘要来排序，入选后再读取消息日志。 */
-export async function readGrokSummaryDate(summaryPath: string, mtimeMs: number): Promise<number> {
+export async function readGrokSummaryDate(summaryPath: string, effectiveMtimeMs: number): Promise<number> {
   const summary = await readGrokSummary(summaryPath);
-  return (summary && parseTimestamp(getGrokSummaryRawDate(summary))) || mtimeMs;
+  return getGrokHistoryDate(summary ? getGrokSummaryRawDate(summary) : "", effectiveMtimeMs);
 }
 
 /**
@@ -435,7 +442,9 @@ export async function parseGrokSessionFile(filePath: string, stat: Stats, option
   const resumeId = asNonEmptyString(summary.info?.id) || path.basename(sessionDir);
   const cwd = asNonEmptyString(summary.info?.cwd);
   const rawDate = getGrokSummaryRawDate(summary);
-  const date = parseTimestamp(rawDate) || Number(stat?.mtimeMs || 0);
+  const date = options?.effectiveMtimeMs === undefined
+    ? parseTimestamp(rawDate) || Number(stat?.mtimeMs || 0)
+    : getGrokHistoryDate(rawDate, options.effectiveMtimeMs);
   const messages: Message[] = [];
   const liveUpdates: ParsedGrokUpdate[] = [];
   const promptStarts: number[] = [];

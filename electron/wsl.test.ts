@@ -1,6 +1,12 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import os from "node:os";
-import { isNetworkPath, isUNCPath, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
+import { getSessionsRootCandidatesFastAsync, isNetworkPath, isUNCPath, listDistrosAsync, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
+
+const execFile = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", async (importOriginal) => ({
+  ...await importOriginal<typeof import("node:child_process")>(),
+  execFile,
+}));
 
 describe("wsl 路径工具（UNC 兼容）", () => {
   afterEach(() => {
@@ -46,5 +52,38 @@ describe("wsl 路径工具（UNC 兼容）", () => {
     expect(normalizeWinPath("Microsoft.PowerShell.Core\\FileSystem::C:\\Users\\me\\proj")).toBe("C:\\Users\\me\\proj");
     expect(normalizeWinPath("\\\\?\\C:\\Users\\me\\proj")).toBe("C:\\Users\\me\\proj");
     expect(normalizeWinPath("\\\\?\\UNC\\wsl.localhost\\Ubuntu-24.04\\home\\me\\proj")).toBe("\\\\wsl.localhost\\Ubuntu-24.04\\home\\me\\proj");
+  });
+});
+
+describe("历史 WSL 根目录发现", () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+    execFile.mockReset();
+  });
+
+  it.each([
+    [{ code: "ENOENT" }, "", false],
+    [{ code: 1 }, "Error code: Wsl/WSL_E_DISTRO_NOT_FOUND", false],
+    [{ code: 1, killed: true }, "", true],
+  ])("只报告需要重试的发行版探测失败 %j", async (failure, output, retry) => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    execFile.mockImplementationOnce((_file, _args, _options, callback) =>
+      callback(Object.assign(new Error("WSL 探测失败"), failure), output, ""));
+    const report = vi.fn();
+    expect(await listDistrosAsync(report)).toEqual([]);
+    expect(report).toHaveBeenCalledTimes(retry ? 1 : 0);
+  });
+
+  it("一个发行版路径解析超时，不吞掉另一个发行版的目录", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    execFile.mockImplementation((_file, args, _options, callback) => {
+      if (args[0] === "-l") callback(null, "NAME  STATE  VERSION\nFirst  Running  2\nSecond  Running  2\n", "");
+      else if (args[1] === "First") callback(Object.assign(new Error("模拟路径探测超时"), { killed: true }), "", "");
+      else callback(null, "\\\\wsl.localhost\\Second\\home\\example\\.codex", "");
+    });
+    const report = vi.fn();
+    const roots = await getSessionsRootCandidatesFastAsync(false, report);
+    expect(roots.map((root) => root.distro)).toEqual([undefined, "Second"]);
+    expect(report).toHaveBeenCalledTimes(1);
   });
 });

@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import type { SessionsRootCandidate } from "../../wsl";
+import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
 import { execInWslAsync, getDistroHomeSubPathUNCAsync, listDistrosAsync, wslToUNC } from "../../wsl";
 import { isHistoryDeleteStagingName } from "../../historyFastDelete";
 
@@ -59,12 +59,13 @@ function dedupeCandidates(candidates: SessionsRootCandidate[]): SessionsRootCand
 /**
  * 读取指定 WSL 发行版自己的 GROK_HOME，并转换为会话目录 UNC 路径。
  */
-async function getWslConfiguredGrokSessionsRoot(distro: string): Promise<string> {
+async function getWslConfiguredGrokSessionsRoot(distro: string, onWslFailure?: WslProbeFailure): Promise<string> {
   const configuredHome = await execInWslAsync(
     distro,
     "printf '%s' \"${GROK_HOME:-}\"",
     { timeoutMs: 3_000 },
   );
+  if (configuredHome === null) onWslFailure?.(new Error(`WSL 无法读取 ${distro} 的 Grok 配置目录`));
   const normalizedHome = String(configuredHome || "").trim();
   if (!/^\/[^\r\n\\]*$/.test(normalizedHome)) return "";
   return wslToUNC(path.posix.join(normalizedHome, "sessions"), distro);
@@ -80,7 +81,7 @@ async function shouldIncludeGrokSummary(summaryPath: string): Promise<boolean> {
 /**
  * 获取 Grok Build 会话根候选（Windows 本地与所有 WSL 发行版）。
  */
-export async function getGrokRootCandidatesFastAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+export async function getGrokRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
   const candidates: SessionsRootCandidate[] = [];
   const push = async (targetPath: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     candidates.push({ path: targetPath, exists: probeExists ? await directoryExists(targetPath) : true, source, kind, distro });
@@ -97,18 +98,18 @@ export async function getGrokRootCandidatesFastAsync(probeExists = true): Promis
 
   if (os.platform() === "win32") {
     try {
-      const distros = await listDistrosAsync();
+      const distros = await listDistrosAsync(onWslFailure);
       await Promise.all(distros.map(async (distro) => {
         const [configuredPath, defaultPath] = await Promise.all([
-          getWslConfiguredGrokSessionsRoot(distro.name),
-          getDistroHomeSubPathUNCAsync(distro.name, ".grok/sessions"),
+          getWslConfiguredGrokSessionsRoot(distro.name, onWslFailure),
+          getDistroHomeSubPathUNCAsync(distro.name, ".grok/sessions", onWslFailure),
         ]);
         await Promise.all([
           configuredPath ? push(configuredPath, "wsl", "unc", distro.name) : Promise.resolve(),
           defaultPath ? push(defaultPath, "wsl", "unc", distro.name) : Promise.resolve(),
         ]);
       }));
-    } catch {}
+    } catch (error) { onWslFailure?.(error); }
   }
 
   return dedupeCandidates(candidates);

@@ -18,7 +18,7 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
@@ -30,7 +30,7 @@ import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agen
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
-import { isAntigravityIdeAnchor, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
+import { isAntigravityIdeAnchor, readAntigravityIndexedDate, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
@@ -4696,12 +4696,17 @@ ipcMain.handle('history.list', async (_e, args: {
     }
     const prefRoot = typeof args.historyRoot === 'string' && args.historyRoot.trim().length > 0 ? args.historyRoot : settings.getSettings().historyRoot;
     const includeClaudeAgentHistory = settings.getSettings().claudeCode?.readAgentHistory === true;
-    const after = args.after;
-    if (after !== undefined && (!after || !Number.isFinite(after.date) || typeof after.key !== "string" || !after.key || after.key.length > 32780
-      || (after.fallback !== undefined && after.fallback !== true)))
+    const requestedCursor = args.after;
+    if (requestedCursor !== undefined && (!requestedCursor || !Number.isFinite(requestedCursor.date)
+      || typeof requestedCursor.key !== "string" || !requestedCursor.key || requestedCursor.key.length > 32780
+      || (requestedCursor.fallback !== undefined && requestedCursor.fallback !== true)
+      || (requestedCursor.provisional !== undefined && requestedCursor.provisional !== true)))
       return { ok: false, error: "Invalid history page cursor" };
+    const verifyPage = args.verifyPage === true || requestedCursor?.provisional === true;
+    const after = requestedCursor?.provisional ? undefined : requestedCursor;
+    const requestedOffset = requestedCursor?.provisional ? 0 : Math.max(0, Number(args.offset || 0));
     const fallbackPageLimit = Math.max(1, Number(args.limit || 0) || 300);
-    const fallbackTargetCount = Math.max(1, Math.max(0, Number(args.offset || 0)) + fallbackPageLimit + 32);
+    const fallbackTargetCount = Math.max(1, requestedOffset + fallbackPageLimit + 32);
     type FallbackHistorySummary = {
       providerId: 'codex' | 'claude' | 'gemini' | 'antigravity' | 'grok';
       id: string;
@@ -4721,12 +4726,13 @@ ipcMain.handle('history.list', async (_e, args: {
       filePath: string;
       stat: fs.Stats;
       date: number;
+      effectiveMtimeMs: number;
     };
     /**
      * 中文说明：对回退路径的历史摘要统一分页，避免不同 scope 出现分页语义漂移。
      */
     const paginate = <T extends FallbackHistorySummary>(items: T[]) => {
-      const offset = after ? findHistoryPageStart(items, after) : Math.max(0, Number(args.offset || 0));
+      const offset = after ? findHistoryPageStart(items, after) : requestedOffset;
       const end = args.limit ? offset + Number(args.limit) : undefined;
       const sessions = items.slice(offset, end);
       const nextCursor = end !== undefined && end < items.length && sessions.length ? getHistoryPageCursor(sessions[sessions.length - 1]) : undefined;
@@ -4785,19 +4791,21 @@ ipcMain.handle('history.list', async (_e, args: {
       const unique = Array.from(new Set(files.map((item) => String(item || "").trim()).filter(Boolean)));
       if (unique.length === 0) return [];
       const results: DiscoveredHistoryFile[] = [];
+      const antigravityDates = new Map<string, Map<string, number>>();
       let cursor = 0;
       const workerCount = Math.min(8, Math.max(1, unique.length));
       const workers = Array.from({ length: workerCount }, async () => {
         while (true) {
           const index = cursor++;
           if (index >= unique.length) return;
-          const filePath = unique[index];
           try {
-            const stat = await fsp.stat(filePath);
-            if (!stat.isFile()) continue;
-            const mtimeMs = Number(stat.mtimeMs || 0);
-            const date = providerId === "grok" ? await readGrokSummaryDate(filePath, mtimeMs) : mtimeMs;
-            results.push({ filePath, stat, date });
+            const observed = await observeHistoryFile(providerId, unique[index]);
+            if (!observed) continue;
+            const { filePath, stat, effectiveMtimeMs } = observed;
+            let date = effectiveMtimeMs;
+            if (providerId === "grok") date = await readGrokSummaryDate(filePath, date);
+            if (providerId === "antigravity") date = readAntigravityIndexedDate(filePath, antigravityDates) || date;
+            results.push({ filePath, stat, date, effectiveMtimeMs });
           } catch {}
         }
       });
@@ -4872,8 +4880,8 @@ ipcMain.handle('history.list', async (_e, args: {
               : providerId === 'gemini'
                 ? await parseGeminiSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true })
                 : providerId === 'antigravity'
-                  ? await parseAntigravitySessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true })
-                  : await parseGrokSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true });
+                  ? await parseAntigravitySessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true, effectiveMtimeMs: currentFile.effectiveMtimeMs })
+                  : await parseGrokSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true, effectiveMtimeMs: currentFile.effectiveMtimeMs });
             if ((parsed as any)?.shadowed) continue;
             const summary = normalizeHistorySummary(parsed);
             if (!belongsToScope(summary)) continue;
@@ -4945,8 +4953,8 @@ ipcMain.handle('history.list', async (_e, args: {
     const dbg = () => { try { return !!getDebugConfig().history.debug; } catch { return false; } };
     const dbgFile = (() => { try { return String(getDebugConfig().history.filter || '').trim().toLowerCase(); } catch { return ''; } })();
     const indexedPage = paginate(filtered);
-    // 首屏可以先显示现有摘要；覆盖未确认时用同一边界从磁盘续页。
-    if (indexComplete || (!after && !args.offset && args.verifyPage !== true && indexedPage.sessions.length > 0)) {
+    // 首屏可以先显示现有摘要；稀疏索引不能给出安全的续页边界。
+    if (indexComplete || (!after && !requestedOffset && !verifyPage && indexedPage.sessions.length > 0)) {
       try {
         if (dbg()) {
           const foundIdx = dbgFile ? all.some((x: any) => String(x.filePath || '').toLowerCase().includes(dbgFile)) : false;
@@ -4971,7 +4979,7 @@ ipcMain.handle('history.list', async (_e, args: {
       }));
       const last = indexedPage.sessions[indexedPage.sessions.length - 1];
       const nextCursor = !indexComplete && args.limit && last
-        ? { ...getHistoryPageCursor(last), fallback: true as const }
+        ? { ...getHistoryPageCursor(last), fallback: true as const, provisional: true as const }
         : indexedPage.nextCursor;
       return { ok: true, sessions: mapped, matchedSession, nextCursor };
     }
