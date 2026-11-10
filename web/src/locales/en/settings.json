@@ -124,6 +124,10 @@
     "claudeCode": {
       "title": "Claude Code",
       "desc": "Controls the filtering rules when reading session history from ~/.claude.",
+      "disableNonessentialTraffic": {
+        "label": "Disable non-essential Claude Code traffic",
+        "desc": "On by default. Disables usage telemetry, error reporting, Remote Control, feedback commands (such as /feedback), and session quality surveys. Normal conversations still use the network, and CodexFlow runs updates separately. Applies only to new Claude Code sessions launched by CodexFlow. Uncheck to use your existing configuration on the next launch."
+      },
       "readAgentHistory": {
         "label": "Read Claude Code Agent history (not recommended)",
         "desc": "When enabled, CodexFlow will parse agent-*.jsonl and assistant-output-only sessions. This may add noise and impact performance."

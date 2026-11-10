@@ -62,10 +62,10 @@ import {
 import { perfLogger } from "./log";
 import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings, type IdeOpenSettings } from "./settings";
 import { getOnboardingState, updateOnboardingState, type OnboardingState } from "./onboarding";
-import { normalizeTerminal, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
-import { checkRuntimeCli, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
+import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
+import { checkRuntimeCli, extractRuntimeCliName, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
 import { isBuiltInAgentProviderId } from "./providers/ids";
-import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings } from "./providers/runtime";
+import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings, type ProviderRuntimeEnv } from "./providers/runtime";
 import i18n from "./i18n";
 import wsl from "./wsl";
 import fileIndex from "./fileIndex";
@@ -83,6 +83,9 @@ import { startCodexNotificationBridge, stopCodexNotificationBridge } from "./cod
 import type { CodexStateCleanupResult } from "./codexStateCleanup";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
+import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
+import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
+import { refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
 import { ensureAllAntigravityNotifications, startAntigravityNotificationBridge, stopAntigravityNotificationBridge } from "./antigravity/notifications";
 import { ensureAllGrokNotifications, startGrokNotificationBridge, stopGrokNotificationBridge } from "./grok/notifications";
@@ -1233,6 +1236,8 @@ type SpawnDetachedSafeOptions = {
   cwd?: string;
   /** 额外环境变量（会与当前进程 env 合并）。 */
   env?: NodeJS.ProcessEnv;
+  /** 已准备好的完整子进程环境。 */
+  environment?: NodeJS.ProcessEnv;
   minAliveMs?: number;
   acceptExit0BeforeMinAliveMs?: boolean;
 };
@@ -1248,7 +1253,7 @@ function spawnDetachedSafe(file: string, argv: string[], options?: SpawnDetached
   const detached = options?.detached ?? true;
   const windowsHide = options?.windowsHide ?? true;
   const cwd = typeof options?.cwd === "string" && options.cwd.trim().length > 0 ? options.cwd : undefined;
-  const env = options?.env ? { ...process.env, ...options.env } : undefined;
+  const env = options?.environment ?? (options?.env ? { ...process.env, ...options.env } : undefined);
   const minAliveMs = Math.max(0, Math.min(2000, Number(options?.minAliveMs ?? 200)));
   const acceptExit0BeforeMinAliveMs = options?.acceptExit0BeforeMinAliveMs ?? true;
   return new Promise<boolean>((resolve) => {
@@ -1848,14 +1853,50 @@ async function promiseWithTimeout<T>(promise: Promise<T>, timeoutMs: number): Pr
 
 async function detectSystemProxyUrl(): Promise<string | null> {
   try {
-    const s = session.defaultSession;
-    if (!s) return null;
-    const spec = await promiseWithTimeout(s.resolveProxy('https://chatgpt.com'), 1500);
+    const spec = await resolveSystemProxySpec('https://chatgpt.com');
     if (!spec) return null;
     const uri = chooseFromElectronProxyString(spec);
     return uri;
   } catch {
     return null;
+  }
+}
+
+/** 按实际目标解析系统代理，避免跨服务误用自动代理规则。 */
+async function resolveSystemProxySpec(url: string): Promise<string | null> {
+  try {
+    const s = session.defaultSession;
+    return s ? await promiseWithTimeout(s.resolveProxy(url), 1500) : null;
+  } catch {
+    return null;
+  }
+}
+
+const claudeUpdateRuntimes = new Map<string, ProviderRuntimeEnv>();
+const checkClaudeUpdate = createClaudeUpdateScheduler((runtime) =>
+  runClaudeUpdate(runtime, settings.getSettings().network, resolveSystemProxySpec));
+
+/** 只登记实际启动成功的 Claude 运行环境。 */
+function rememberClaudeRuntime(runtime: ProviderRuntimeEnv): void {
+  claudeUpdateRuntimes.set(getClaudeUpdateRuntimeKey(runtime), runtime);
+}
+
+/** 会话内置更新被隐私选项关闭时，才由应用在后台补上。 */
+async function tickClaudeUpdate(): Promise<void> {
+  const cfg = settings.getSettings();
+  if (cfg.claudeCode?.disableNonessentialTraffic === false) return;
+  // shortcut: 自定义启动器可能指向不同的安装；只有能确认其对应标准命令时才自动更新。
+  const cli = extractRuntimeCliName(resolveProviderStartupCmdFromSettings(cfg, "claude"));
+  const executable = process.platform === "win32" ? cli.toLowerCase() : cli;
+  if (executable !== "claude" && executable !== "claude.exe" && executable !== "claude.cmd") return;
+  const runtimes = claudeUpdateRuntimes.size
+    ? claudeUpdateRuntimes.values()
+    : resolveActiveProviderId(cfg) === "claude" ? [resolveProviderRuntimeEnvFromSettings(cfg, "claude")] : [];
+  for (const runtime of runtimes) {
+    if ((process.platform !== "win32" || runtime.terminal === "wsl") && cli !== "claude") continue;
+    const result = await checkClaudeUpdate({ ...runtime, executable });
+    if (result === "failed") perfLogger.log("[claude] background update failed; will retry");
+    if (result) return;
   }
 }
 
@@ -2890,6 +2931,9 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);
+    claudeUpdateTimer.unref();
+    app.once("will-quit", () => clearInterval(claudeUpdateTimer));
     // 加载统一调试配置并建立监听
     try { readDebugConfig(); applyDebugGlobalsFromConfig(); watchDebugConfig(); } catch {}
     try { installMainEventLoopDiagnostics(); } catch {}
@@ -3178,6 +3222,8 @@ ipcMain.handle('pty:open', async (_event, args: {
     startupCmd: args?.startupCmd ?? '',
     env: args?.env,
   });
+  const isClaude = launch.env?.CLAUDE_CODEXFLOW_PROVIDER_ID === "claude" && !!launch.startupCmd.trim();
+  const cfg = isClaude ? settings.getSettings() : undefined;
   const opened = await ptyManager.openWSLConsole({
     terminal: requestedTerminal,
     distro: requestedDistro,
@@ -3187,7 +3233,14 @@ ipcMain.handle('pty:open', async (_event, args: {
     rows: args?.rows ?? 24,
     startupCmd: launch.startupCmd,
     env: launch.env,
+    baseEnvironment: cfg ? restoreClaudeProxyEnvironment(process.env) : undefined,
+    prepareLaunch: cfg ? (terminal, env) => prepareClaudeLaunch({
+      command: launch.startupCmd, terminal, env,
+      network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
+      resolveSystemProxy: resolveSystemProxySpec,
+    }) : undefined,
   });
+  if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
     id: opened.id,
     terminal: opened.terminal || requestedTerminal,
@@ -3279,17 +3332,27 @@ ipcMain.handle('fileIndex.ensure', async (_e, { root, excludes }: { root: string
   }
 });
 
+/** 为外部终端准备 Claude 的单次启动，避免从当前引擎猜测恢复会话的类型。 */
+async function prepareExternalClaudeLaunch(command: string, terminal: TerminalMode, cfg: AppSettings) {
+  const base = restoreClaudeProxyEnvironment(process.env);
+  return await prepareClaudeLaunch({
+    command, terminal, env: terminal === "wsl" ? base : await refreshWindowsEnvironment(base),
+    network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
+    resolveSystemProxy: resolveSystemProxySpec,
+  });
+}
+
 // 打开外部控制台（根据设置选择 WSL 或 Windows 终端）
-ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string }) => {
+ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
   try {
     const platform = process.platform;
     const cfg = settings.getSettings();
-    const activeProviderId = resolveActiveProviderId(cfg);
+    const activeProviderId = typeof args?.providerId === "string" ? args.providerId : resolveActiveProviderId(cfg);
     const activeEnv = resolveProviderRuntimeEnvFromSettings(cfg, activeProviderId);
     const defaultStartupCmd = resolveProviderStartupCmdFromSettings(cfg, activeProviderId);
 
     const terminal = normalizeTerminal((args as any)?.terminal ?? activeEnv.terminal ?? cfg.terminal ?? "wsl");
-    const startupCmd = String((typeof args?.startupCmd === "string" ? args.startupCmd : defaultStartupCmd) ?? "").trim();
+    const rawStartupCmd = String((typeof args?.startupCmd === "string" ? args.startupCmd : defaultStartupCmd) ?? "").trim();
     const requestedDistro = (() => {
       const raw = (typeof args?.distro === "string" && args.distro.trim().length > 0)
         ? args.distro
@@ -3314,7 +3377,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
     try {
       const rawWin = String(args?.winPath ?? '');
       const rawWsl = String(args?.wslPath ?? '');
-      extLog(`[external] openExternalConsole req platform=${platform} terminal=${terminal} distro=${requestedDistro} title=${title} provider=${activeProviderId} winPath='${rawWin}' wslPath='${rawWsl}' startupLen=${startupCmd.length}`);
+      extLog(`[external] openExternalConsole req platform=${platform} terminal=${terminal} distro=${requestedDistro} title=${title} provider=${activeProviderId} winPath='${rawWin}' wslPath='${rawWsl}' startupLen=${rawStartupCmd.length}`);
     } catch {}
 
     const guardKey = [
@@ -3324,9 +3387,20 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       String(args?.wslPath || ''),
       String(args?.winPath || ''),
       title,
-      startupCmd,
+      rawStartupCmd,
     ].join("|");
     if (shouldSkipExternalConsoleLaunch(guardKey)) return { ok: true, skipped: true } as const;
+    const launch = activeProviderId === "claude" && rawStartupCmd
+      ? await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg) : undefined;
+    const startupCmd = launch?.startupCmd ?? rawStartupCmd;
+    const environment = launch?.env;
+    const wtOptions = environment ? { ...WT_VISIBLE_SPAWN_OPTS, environment } : WT_VISIBLE_SPAWN_OPTS;
+    let launchedDistro: string | undefined;
+    /** 仅在成功打开终端后，登记这一套 Claude 安装。 */
+    const opened = () => {
+      if (launch) rememberClaudeRuntime({ terminal, distro: launchedDistro });
+      return { ok: true } as const;
+    };
 
     if (platform === 'win32' && (terminal === 'windows' || terminal === 'pwsh' || terminal === 'cmd')) {
       // 计算工作目录：优先使用 winPath，其次从 wslPath 推导
@@ -3347,20 +3421,20 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
         const cmdArgs = hasStartupCmd ? ['/d', '/v:off', '/k', startupCmd] : ['/d', '/v:off'];
         const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...cmdArgs];
         {
-          const ok = await spawnDetachedSafe('wt.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+          const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
           extLog(`[external] launch wt.exe(cmd) ok=${ok ? 1 : 0}`);
-          if (ok) return { ok: true } as const;
+          if (ok) return opened();
         }
         {
-          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
           extLog(`[external] launch WindowsTerminal.exe(cmd) ok=${ok ? 1 : 0}`);
-          if (ok) return { ok: true } as const;
+          if (ok) return opened();
         }
         {
           const cmdExe = resolveSystemBinary('cmd.exe');
-          const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, ...cmdArgs], { windowsHide: false, cwd });
+          const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, ...cmdArgs], { windowsHide: false, cwd, environment });
           extLog(`[external] launch cmd.exe(start cmd.exe) ok=${ok ? 1 : 0}`);
-          if (ok) return { ok: true } as const;
+          if (ok) return opened();
         }
         return { ok: false, error: 'failed to launch external CMD console' } as const;
       }
@@ -3376,27 +3450,27 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, '-NoExit', '-NoProfile'];
       if (hasStartupCmd) wtArgs.push('-EncodedCommand', toPsEncoded(startupCmd));
       {
-        const ok = await spawnDetachedSafe('wt.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+        const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
         extLog(`[external] launch wt.exe ok=${ok ? 1 : 0}`);
-        if (ok) return { ok: true } as const;
+        if (ok) return opened();
       }
       {
-        const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+        const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
         extLog(`[external] launch WindowsTerminal.exe ok=${ok ? 1 : 0}`);
-        if (ok) return { ok: true } as const;
+        if (ok) return opened();
       }
       // 回退：cmd /c start 一个 PowerShell 窗口，使用 -EncodedCommand，先切换目录再执行
       const psScript = hasStartupCmd
-        ? `Set-Location -Path \"${cwd.replace(/"/g, '\\"')}\"; ${startupCmd}`
-        : `Set-Location -Path \"${cwd.replace(/"/g, '\\"')}\"`;
+        ? `Set-Location -LiteralPath '${cwd.replace(/'/g, "''")}'; ${startupCmd}`
+        : `Set-Location -LiteralPath '${cwd.replace(/'/g, "''")}'`;
       const psEncoded = toPsEncoded(psScript);
       // 注意：cmd 的 start 需要显式传入“窗口标题”参数；最稳妥的方式是传空标题 `""`，避免把第一个参数当作命令执行。
       // 例如：start Codex wsl.exe ... 会错误地执行 codex，并把后续参数（含 -d）传给 codex。
       {
         const cmdExe = resolveSystemBinary('cmd.exe');
-        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, '-NoExit', '-NoProfile', '-EncodedCommand', psEncoded], { windowsHide: false });
+        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, '-NoExit', '-NoProfile', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
         extLog(`[external] launch cmd.exe(start ${resolvedShell.command}) ok=${ok ? 1 : 0}`);
-        if (ok) return { ok: true } as const;
+        if (ok) return opened();
       }
       return { ok: false, error: 'failed to launch external Windows console' } as const;
     }
@@ -3442,8 +3516,9 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
 
     // 注意：避免在这里拼接 `;`，否则 Windows Terminal `wt.exe` 可能把 `;` 当作命令分隔符解析。
     // 同时：即使 `--cd` 未生效，也要通过 bash 内部再次 `cd`，避免落在应用工作目录。
-    const esc = (s: string) => String(s || "").replace(/\"/g, '\\\"');
-    const cdCmd = (wslCwd && wslCwd !== '~') ? `cd \"${esc(wslCwd)}\" 2>/dev/null || cd ~` : 'cd ~';
+    const cdCmd = (wslCwd && wslCwd !== '~')
+      ? `cd -- '${wslCwd.replace(/'/g, "'\\''")}' 2>/dev/null || cd ~`
+      : 'cd ~';
     // 关键：不要把 cd 放在 `(...)` 子 shell 中，否则目录切换不会影响后续命令
     // 使用换行分隔命令，避免引入 `;`（Windows Terminal 可能把 `;` 当作分隔符解析）
     const bashScript = startupCmd ? `${cdCmd}\n${startupCmd}\nexec bash` : `${cdCmd}\nexec bash`;
@@ -3451,6 +3526,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
 
     if (platform === 'win32') {
       const hasDistro = (() => { try { return wsl.distroExists(requestedDistro); } catch { return false; } })();
+      launchedDistro = hasDistro ? requestedDistro : undefined;
       const distroArgv = hasDistro ? ['-d', requestedDistro] as string[] : [];
       const canUseWt = !bashScript.includes(';');
       // 若 Windows 侧目录不存在，则不传 --cd，避免 WSL 输出 chdir failed 噪声；目录切换由 bashScript 兜底
@@ -3471,38 +3547,33 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--', wslExe, ...distroArgv, ...cdArgv, '--', 'bash', '-lic', bashScript];
       if (canUseWt) {
         {
-          const ok = await spawnDetachedSafe('wt.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+          const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
           extLog(`[external] launch wt.exe(wsl) ok=${ok ? 1 : 0}`);
-          if (ok) return { ok: true } as const;
+          if (ok) return opened();
         }
         {
-          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, WT_VISIBLE_SPAWN_OPTS);
+          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
           extLog(`[external] launch WindowsTerminal.exe(wsl) ok=${ok ? 1 : 0}`);
-          if (ok) return { ok: true } as const;
+          if (ok) return opened();
         }
       }
-      const psArgListParts = [
-        ...(hasDistro ? [`'-d'`, `'${requestedDistro.replace(/'/g, "''")}'`] : []),
-        ...(wslCwd && wslCwd !== "~" ? [`'--cd'`, `'${wslCwd.replace(/'/g, "''")}'`] : []),
-        `'--'`,
-        `'bash'`,
-        `'-lic'`,
-        `'${bashScript.replace(/'/g, "''")}'`
-      ];
+      const psArgumentLine = [...distroArgv, ...cdArgv, '--', 'bash', '-lic', bashScript]
+        .map(quoteWindowsNativeArgument).join(" ").replace(/'/g, "''");
       const wslExePs = wslExe.replace(/'/g, "''");
-      const psCmd = `Start-Process -FilePath '${wslExePs}' -ArgumentList @(${psArgListParts.join(',')}) -WindowStyle Normal`;
+      const psCmd = `Start-Process -FilePath '${wslExePs}' -ArgumentList '${psArgumentLine}' -WindowStyle Normal`;
       {
         const powershellExe = resolveSystemBinary('powershell.exe');
-        const ok = await spawnDetachedSafe(powershellExe, ['-NoProfile', '-NonInteractive', '-Command', psCmd], { windowsHide: false });
+        const psEncoded = Buffer.from(psCmd, 'utf16le').toString('base64');
+        const ok = await spawnDetachedSafe(powershellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
         extLog(`[external] launch powershell.exe(Start-Process wsl) ok=${ok ? 1 : 0}`);
-        if (ok) return { ok: true } as const;
+        if (ok) return opened();
       }
       // cmd start 同样需要显式传入空标题 `""`，避免把第一个参数当作命令执行
       {
         const cmdExe = resolveSystemBinary('cmd.exe');
-        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', wslExe, ...distroArgv, ...(wslCwd && wslCwd !== '~' ? ['--cd', wslCwd] : []), '--', 'bash', '-lic', bashScript], { windowsHide: false });
+        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', wslExe, ...distroArgv, ...(wslCwd && wslCwd !== '~' ? ['--cd', wslCwd] : []), '--', 'bash', '-lic', bashScript], { windowsHide: false, environment });
         extLog(`[external] launch cmd.exe(start wsl.exe) ok=${ok ? 1 : 0}`);
-        if (ok) return { ok: true } as const;
+        if (ok) return opened();
       }
       return { ok: false, error: 'failed to launch external WSL console' } as const;
     }
@@ -3514,7 +3585,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       { cmd: 'xterm', args: ['-e', 'bash', '-lc', bashScript] },
     ];
     for (const c of candidates) {
-      try { const child = spawn(c.cmd, c.args, { detached: true, stdio: 'ignore', cwd: process.env.HOME }); child.on('error', () => {}); child.unref(); return { ok: true } as const; } catch {}
+      if (await spawnDetachedSafe(c.cmd, c.args, { cwd: process.env.HOME, environment })) return opened();
     }
     return { ok: false, error: 'no terminal available' } as const;
   } catch (e: any) {
@@ -7692,8 +7763,9 @@ function resolveProviderRuntimeEnv(providerId: "claude" | "gemini" | "grok"): { 
 
 ipcMain.handle("claude.usage", async () => {
   try {
-    const env = resolveProviderRuntimeEnv("claude");
-    const snapshot = await getClaudeUsageSnapshotAsync(env);
+    const cfg = settings.getSettings();
+    const env = resolveProviderRuntimeEnvFromSettings(cfg, "claude");
+    const snapshot = await getClaudeUsageSnapshotAsync(env, (command) => prepareExternalClaudeLaunch(command, "wsl", cfg));
     return { ok: true, snapshot };
   } catch (e: any) {
     return { ok: false, error: String(e) };

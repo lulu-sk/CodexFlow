@@ -1015,7 +1015,7 @@ contextBridge.exposeInMainWorld('host', {
     openExternalUrl: async (url: string) => {
       return await ipcRenderer.invoke('utils.openExternalUrl', { url });
     },
-    openExternalConsole: async (args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string }) => {
+    openExternalConsole: async (args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
       return await ipcRenderer.invoke('utils.openExternalConsole', args);
     },
     // 兼容旧调用名

@@ -187,6 +187,7 @@ export type SettingsDialogProps = {
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
+    claudeCodeDisableNonessentialTraffic: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
   };
@@ -210,6 +211,7 @@ export type SettingsDialogProps = {
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
+    claudeCodeDisableNonessentialTraffic: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
   }) => void;
@@ -640,6 +642,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }));
   const [defaultIde, setDefaultIde] = useState<IdeOpenPrefs>(() => normalizeIdeOpenPrefs(values.defaultIde));
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(!!values.claudeCodeReadAgentHistory);
+  const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(values.claudeCodeDisableNonessentialTraffic);
   const [gitWorktreeGitPath, setGitWorktreeGitPath] = useState<string>(String(values.gitWorktree?.gitPath || ""));
   const [gitWorktreeExternalGitToolId, setGitWorktreeExternalGitToolId] = useState<ExternalGitToolId>(
     (values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider",
@@ -800,6 +803,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setCodexAccount({ recordEnabled: !!values.codexAccount?.recordEnabled });
     setDefaultIde(normalizeIdeOpenPrefs(values.defaultIde));
     setClaudeCodeReadAgentHistory(!!values.claudeCodeReadAgentHistory);
+    setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
     setGitWorktreeExternalGitToolCustomCommand(String(values.gitWorktree?.externalGitToolCustomCommand || ""));
@@ -2171,7 +2175,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               </div>
 
               {providerEditingId === "claude" && (
-                <div className="p-6 rounded-3xl border border-amber-200 dark:border-amber-500/20 bg-amber-50/30 dark:bg-amber-500/5">
+                <div className="space-y-4 p-6 rounded-3xl border border-amber-200 dark:border-amber-500/20 bg-amber-50/30 dark:bg-amber-500/5">
+                  <label className="flex items-start gap-4">
+                    <input
+                      type="checkbox"
+                      className="mt-1 h-4 w-4 shrink-0"
+                      checked={claudeCodeDisableNonessentialTraffic}
+                      onChange={(e) => setClaudeCodeDisableNonessentialTraffic(e.target.checked)}
+                    />
+                    <span>
+                      <span className="block text-sm font-bold">{t("settings:providers.claudeCode.disableNonessentialTraffic.label")}</span>
+                      <span className="mt-1 block text-xs leading-relaxed">{t("settings:providers.claudeCode.disableNonessentialTraffic.desc")}</span>
+                    </span>
+                  </label>
                   <div className="flex items-start gap-4">
                     <div className="mt-1 h-5 w-5 shrink-0 rounded border border-amber-300 dark:border-amber-500/40 bg-white dark:bg-black/20 flex items-center justify-center cursor-pointer" onClick={() => setClaudeCodeReadAgentHistory(!claudeCodeReadAgentHistory)}>
                       {claudeCodeReadAgentHistory && <Check className="h-3.5 w-3.5 text-amber-600" />}
@@ -3330,6 +3346,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	    triggerDarkIconPicker,
 	    getProviderItem,
 	    claudeCodeReadAgentHistory,
+      claudeCodeDisableNonessentialTraffic,
       gitWorktreeGitPath,
       gitWorktreeExternalGitToolId,
       gitWorktreeExternalGitToolCustomCommand,
@@ -3501,6 +3518,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        terminalTheme,
                           terminalCapabilities,
 	                        claudeCodeReadAgentHistory,
+                          claudeCodeDisableNonessentialTraffic,
 	                      });
                       onOpenChange(false);
                     }}
