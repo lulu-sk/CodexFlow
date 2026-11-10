@@ -12,7 +12,9 @@ import {
   __testing,
   beginHistoryReconcilerInitialization,
   hasPendingCodexReconcileWork,
+  isHistoryInitialSweepComplete,
   markHistoryReconcilerReady,
+  markHistoryRootDiscoveryComplete,
   requestHistoryFastRefresh,
   requestHistoryRefreshAfter,
   requestHistoryReconcileNow,
@@ -124,14 +126,60 @@ describe("electron/historyReconciler", () => {
     });
     const generation = await beginHistoryReconcilerInitialization();
     markHistoryReconcilerReady(generation);
+    const completed = vi.fn();
+    markHistoryRootDiscoveryComplete(generation, completed);
     await advance(500);
     expect(__testing.snapshot().pendingFiles).toBeGreaterThan(0);
     expect(__testing.snapshot().activeFileTasks).toBeGreaterThan(0);
     expect(hasPendingCodexReconcileWork()).toBe(false);
+    expect(isHistoryInitialSweepComplete()).toBe(false);
     await advance(9_500);
     const paths = new Set(reconcileFile.mock.calls.map((call: unknown[]) => call[0]));
     expect(paths.size).toBe(600);
     expect(__testing.snapshot().pendingFiles).toBe(0);
+    expect(isHistoryInitialSweepComplete()).toBe(true);
+    expect(completed).toHaveBeenCalledTimes(1);
+  });
+
+  it("根读取失败和文件等待重试时不算覆盖，换代后不接收旧完成信号", async () => {
+    const rootPath = path.join("history", "sessions");
+    let rootReadable = false;
+    const reconcileFile = vi.fn().mockResolvedValueOnce("retry").mockResolvedValue("updated");
+    __testing.setIndexPort({
+      getSnapshot: () => createSnapshot({ rootsByProvider: { ...emptyRoots(), codex: [rootPath] } }),
+      reconcileFile,
+      normalizeFileAnchor: (_providerId, filePath) => filePath,
+      listSweepRemovalCandidates: () => [],
+      shouldIndexFile: () => true,
+    });
+    __testing.setFileSystemPort({
+      stat: async (filePath) => {
+        if (filePath !== rootPath) throw Object.assign(new Error("missing"), { code: "ENOENT" });
+        if (!rootReadable) throw Object.assign(new Error("unavailable"), { code: "EACCES" });
+        return createDirectoryStat();
+      },
+      opendir: async () => {
+        const entries = [createFileEntry("session.jsonl")];
+        return { read: async () => entries.shift() ?? null, close: async () => {} };
+      },
+    });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    const completed = vi.fn();
+    markHistoryRootDiscoveryComplete(generation, completed);
+    await advance(2_500);
+    expect(completed).not.toHaveBeenCalled();
+    rootReadable = true;
+    requestHistoryReconcileNow();
+    await advance(1);
+    expect(__testing.snapshot().delayedRequests).toBe(1);
+    expect(completed).not.toHaveBeenCalled();
+    await advance(100);
+    expect(completed).toHaveBeenCalledTimes(1);
+    await beginHistoryReconcilerInitialization();
+    markHistoryRootDiscoveryComplete(generation, completed);
+    expect(isHistoryInitialSweepComplete()).toBe(false);
+    expect(completed).toHaveBeenCalledTimes(1);
   });
 
   it.each(["sweep", "notification"] as const)("%s 文件重试保留来源且达到上限后停止", async (priority) => {

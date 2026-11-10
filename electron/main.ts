@@ -20,7 +20,7 @@ import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
-import { pauseHistoryReconciler } from "./historyReconciler";
+import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
 import { getSessionsRootsFastAsync } from "./wsl";
 import { getClaudeRootCandidatesFastAsync, discoverClaudeSessionFiles } from "./agentSessions/claude/discovery";
@@ -32,7 +32,7 @@ import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiP
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
 import { isAntigravityIdeAnchor, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
-import { parseGrokSessionFile } from "./agentSessions/grok/parser";
+import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
@@ -48,6 +48,9 @@ import { isCodexHistoryFile, resolveCodexHistoryFileSync, plainCodexHistoryPath 
 import { readEmptyCodexHistory } from "./codexHistoryCleanup";
 import { parseCodexRolloutFileName } from "./codexRollout";
 import { createHistoryFavoriteMatcher, listHistoryFavorites, setHistoryFavorite } from "./historyFavorites";
+import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
+import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor, type HistoryPageCursor } from "./agentSessions/shared/sessionPagination";
+import { searchCcSwitchHistoryBodies } from "./historySessionSearch";
 import {
   buildCodexRelationDeletePlan,
   collectCodexSessionRecords,
@@ -4572,9 +4575,13 @@ ipcMain.handle('history.list', async (_e, args: {
   groupProjectWinPaths?: string[];
   limit?: number;
   offset?: number;
+  after?: HistoryPageCursor;
+  verifyPage?: boolean;
   historyRoot?: string;
   recoveryHint?: HistoryListRecoveryHint;
   favoritesOnly?: boolean;
+  query?: string;
+  contentSearch?: boolean;
 }) => {
   try {
     // 首次列表请求只等待持久化摘要索引，不等待后台目录扫描。
@@ -4689,6 +4696,10 @@ ipcMain.handle('history.list', async (_e, args: {
     }
     const prefRoot = typeof args.historyRoot === 'string' && args.historyRoot.trim().length > 0 ? args.historyRoot : settings.getSettings().historyRoot;
     const includeClaudeAgentHistory = settings.getSettings().claudeCode?.readAgentHistory === true;
+    const after = args.after;
+    if (after !== undefined && (!after || !Number.isFinite(after.date) || typeof after.key !== "string" || !after.key || after.key.length > 32780
+      || (after.fallback !== undefined && after.fallback !== true)))
+      return { ok: false, error: "Invalid history page cursor" };
     const fallbackPageLimit = Math.max(1, Number(args.limit || 0) || 300);
     const fallbackTargetCount = Math.max(1, Math.max(0, Number(args.offset || 0)) + fallbackPageLimit + 32);
     type FallbackHistorySummary = {
@@ -4714,10 +4725,12 @@ ipcMain.handle('history.list', async (_e, args: {
     /**
      * 中文说明：对回退路径的历史摘要统一分页，避免不同 scope 出现分页语义漂移。
      */
-    const paginate = <T,>(items: T[]): T[] => {
-      const offset = Math.max(0, Number(args.offset || 0));
+    const paginate = <T extends FallbackHistorySummary>(items: T[]) => {
+      const offset = after ? findHistoryPageStart(items, after) : Math.max(0, Number(args.offset || 0));
       const end = args.limit ? offset + Number(args.limit) : undefined;
-      return items.slice(offset, end);
+      const sessions = items.slice(offset, end);
+      const nextCursor = end !== undefined && end < items.length && sessions.length ? getHistoryPageCursor(sessions[sessions.length - 1]) : undefined;
+      return { sessions, nextCursor };
     };
     /**
      * 中文说明：将不同来源的历史摘要规整为渲染端一致使用的结构。
@@ -4766,9 +4779,9 @@ ipcMain.handle('history.list', async (_e, args: {
       return selectCurrentHistorySummaries(items);
     };
     /**
-     * 中文说明：为 fallback 扫描按 mtime 预排序文件，便于命中足够条目后提前停止解析。
+     * 按会话实际排序时间预排序文件，命中足够条目后可提前停止解析。
      */
-    const sortDiscoveredFilesByMtimeDesc = async (files: string[]): Promise<DiscoveredHistoryFile[]> => {
+    const sortDiscoveredHistoryFiles = async (files: string[], providerId: FallbackHistorySummary["providerId"]): Promise<DiscoveredHistoryFile[]> => {
       const unique = Array.from(new Set(files.map((item) => String(item || "").trim()).filter(Boolean)));
       if (unique.length === 0) return [];
       const results: DiscoveredHistoryFile[] = [];
@@ -4782,12 +4795,14 @@ ipcMain.handle('history.list', async (_e, args: {
           try {
             const stat = await fsp.stat(filePath);
             if (!stat.isFile()) continue;
-            results.push({ filePath, stat, date: Number(stat.mtimeMs || 0) });
+            const mtimeMs = Number(stat.mtimeMs || 0);
+            const date = providerId === "grok" ? await readGrokSummaryDate(filePath, mtimeMs) : mtimeMs;
+            results.push({ filePath, stat, date });
           } catch {}
         }
       });
       await Promise.all(workers);
-      return results.sort((a, b) => b.date - a.date);
+      return results.sort((a, b) => b.date - a.date || (a.filePath < b.filePath ? -1 : a.filePath > b.filePath ? 1 : 0));
     };
     /**
      * 中文说明：采集 Codex 的回退历史；按 scope 选择单次扫描策略，避免项目组/全部会话重复全量遍历。
@@ -4796,14 +4811,14 @@ ipcMain.handle('history.list', async (_e, args: {
       if (scope === 'all_sessions') {
         const allCodex = await history.listHistory(
           {},
-          { historyRoot: prefRoot, limit: favoriteMatcher ? undefined : fallbackTargetCount },
+          { historyRoot: prefRoot, limit: favoriteMatcher ? undefined : fallbackTargetCount, after },
         );
         return allCodex.map(normalizeHistorySummary).filter(belongsToScope).slice(0, fallbackTargetCount);
       }
       if (scope === 'project_group' && projectPairs.length > 0) {
         const allCodex = await history.listHistory(
           {},
-          { historyRoot: prefRoot },
+          { historyRoot: prefRoot, after },
         );
         return dedupeSortHistorySummaries(
           allCodex.map(normalizeHistorySummary).filter((item) => belongsToScope(item)),
@@ -4811,7 +4826,7 @@ ipcMain.handle('history.list', async (_e, args: {
       }
       const current = await history.listHistory(
         { wslPath: args.projectWslPath, winPath: args.projectWinPath },
-        { historyRoot: prefRoot, limit: favoriteMatcher ? undefined : fallbackTargetCount },
+        { historyRoot: prefRoot, limit: favoriteMatcher ? undefined : fallbackTargetCount, after },
       );
       return current.map(normalizeHistorySummary).filter(belongsToScope).slice(0, fallbackTargetCount);
     };
@@ -4839,7 +4854,7 @@ ipcMain.handle('history.list', async (_e, args: {
           files.push(...discovered);
         } catch {}
       }
-      const sortedFiles = await sortDiscoveredFilesByMtimeDesc(files);
+      const sortedFiles = await sortDiscoveredHistoryFiles(files, providerId);
       if (sortedFiles.length === 0) return [];
       const results: FallbackHistorySummary[] = [];
       let cursor = 0;
@@ -4850,6 +4865,7 @@ ipcMain.handle('history.list', async (_e, args: {
           if (index >= sortedFiles.length) return;
           if (results.length >= fallbackTargetCount) return;
           const currentFile = sortedFiles[index];
+          if (after && compareHistoryPageCursors(getHistoryPageCursor({ date: currentFile.date, filePath: currentFile.filePath, providerId, id: "" }), after) <= 0) continue;
           try {
             const parsed = providerId === 'claude'
               ? await parseClaudeSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true })
@@ -4861,6 +4877,7 @@ ipcMain.handle('history.list', async (_e, args: {
             if ((parsed as any)?.shadowed) continue;
             const summary = normalizeHistorySummary(parsed);
             if (!belongsToScope(summary)) continue;
+            if (after && compareHistoryPageCursors(getHistoryPageCursor(summary), after) <= 0) continue;
             results.push(summary);
             if (results.length >= fallbackTargetCount) return;
           } catch {}
@@ -4883,9 +4900,37 @@ ipcMain.handle('history.list', async (_e, args: {
       return dedupeSortHistorySummaries([...codexItems, ...claudeItems, ...geminiItems, ...antigravityItems, ...grokItems]).slice(0, fallbackTargetCount);
     };
     const all = getIndexedSummaries();
+    const indexComplete = isHistoryInitialSweepComplete();
     const filtered = scope === 'all_sessions' && !favoriteMatcher
       ? all
       : all.filter((summary) => belongsToScope(summary));
+    const query = typeof args?.query === "string" ? args.query.trim().slice(0, 512).toLowerCase() : "";
+    if (query) {
+      if (args.contentSearch === true) {
+        const body = filtered.length ? await searchCcSwitchHistoryBodies(path.join(os.homedir(), ".cc-switch", "session-index.db"), query,
+          filtered.map(({ providerId, filePath }) => ({ providerId, filePath }))) : undefined;
+        let matches = (body?.positions ?? []).map((position) => filtered[position]);
+        const latest = getIndexedSummaries();
+        // 正文核验期间，同一 Codex 会话可能已经换成另一份文件。
+        if (latest !== all && matches.length) {
+          const bySource = new Map(latest.map((session) => [getHistoryPageCursor(session).key, session]));
+          matches = matches.flatMap((match) => {
+            const session = bySource.get(getHistoryPageCursor(match).key);
+            return session && session.id === match.id && belongsToScope(session) ? [session] : [];
+          });
+        }
+        return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT),
+          searchLimited: indexComplete && body?.status === "ready" && matches.length > HISTORY_SESSION_SEARCH_LIMIT,
+          bodyStatus: body?.status ?? "unavailable" };
+      }
+      const matches = [];
+      for (const summary of filtered) {
+        if (matchesHistorySessionSummary(summary, query)) matches.push(summary);
+        if (matches.length > HISTORY_SESSION_SEARCH_LIMIT) break;
+      }
+      return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT), searchLimited: matches.length > HISTORY_SESSION_SEARCH_LIMIT,
+        summaryPending: !indexComplete };
+    }
     // 精确目标独立于列表分页返回，避免较旧会话已在索引中却永远落不到首屏。
     const matchedSession = scope === 'current_project'
       ? findIndexedHistoryRecoveryTarget(args?.recoveryHint, filtered)
@@ -4899,7 +4944,9 @@ ipcMain.handle('history.list', async (_e, args: {
     // Minimal probe logging (opt-in): only when CODEX_HISTORY_DEBUG=1
     const dbg = () => { try { return !!getDebugConfig().history.debug; } catch { return false; } };
     const dbgFile = (() => { try { return String(getDebugConfig().history.filter || '').trim().toLowerCase(); } catch { return ''; } })();
-    if (all && all.length > 0) {
+    const indexedPage = paginate(filtered);
+    // 首屏可以先显示现有摘要；覆盖未确认时用同一边界从磁盘续页。
+    if (indexComplete || (!after && !args.offset && args.verifyPage !== true && indexedPage.sessions.length > 0)) {
       try {
         if (dbg()) {
           const foundIdx = dbgFile ? all.some((x: any) => String(x.filePath || '').toLowerCase().includes(dbgFile)) : false;
@@ -4907,12 +4954,7 @@ ipcMain.handle('history.list', async (_e, args: {
           perfLogger.log(`[history:list:probe] needles=${JSON.stringify(needles)} all=${all.length} filtered=${filtered.length} foundIdx=${foundIdx} foundFiltered=${foundFiltered}`);
         }
       } catch {}
-      if ((scope !== 'all_sessions' || favoriteMatcher) && filtered.length === 0) {
-        // 索引范围空命中必须快速返回；带会话线索的请求已在后台提交定向恢复。
-        return { ok: true, sessions: [] };
-      }
-      const sliced = paginate(filtered);
-      const mapped = sliced.map((x) => ({
+      const mapped = indexedPage.sessions.map((x) => ({
         providerId: (x as any).providerId || "codex",
         id: x.id,
         title: x.title,
@@ -4927,12 +4969,17 @@ ipcMain.handle('history.list', async (_e, args: {
         runtimeShell: (x as any).runtimeShell,
         codexRelationship: (x as any).codexRelationship,
       }));
-      return { ok: true, sessions: mapped, matchedSession };
+      const last = indexedPage.sessions[indexedPage.sessions.length - 1];
+      const nextCursor = !indexComplete && args.limit && last
+        ? { ...getHistoryPageCursor(last), fallback: true as const }
+        : indexedPage.nextCursor;
+      return { ok: true, sessions: mapped, matchedSession, nextCursor };
     }
     // 终端绑定预取由协调器异步恢复，避免索引为空时在 IPC 内同步扫描全部历史目录。
     if (recoveryRequested) return { ok: true, sessions: [] };
     const fallback = await perfLogger.time('history.list.fallback', async () => await collectFallbackSummaries());
-    return { ok: true, sessions: paginate(fallback) };
+    const page = paginate(fallback);
+    return { ok: true, ...page, matchedSession, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }

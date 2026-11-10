@@ -13,6 +13,7 @@ import { VirtualizedList, type VirtualizedListHandle } from "@/features/history/
 type VirtualizedListHarnessProps = {
   listRef: React.RefObject<VirtualizedListHandle>;
   viewportKey?: string;
+  prepend?: number;
 };
 
 const measuredHeights = new Map<string, number>();
@@ -37,9 +38,9 @@ class TestResizeObserver {
 /**
  * 构造带外部滚动容器的最小虚拟列表，验证程序化跳转后的视口同步。
  */
-function VirtualizedListHarness({ listRef, viewportKey }: VirtualizedListHarnessProps) {
+function VirtualizedListHarness({ listRef, viewportKey, prepend = 0 }: VirtualizedListHarnessProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
-  const items = Array.from({ length: 10 }, (_, index) => ({ id: `item-${index}` }));
+  const items = Array.from({ length: 10 + prepend }, (_, index) => ({ id: `item-${index - prepend}` }));
 
   return (
     <div ref={scrollContainerRef} data-testid="viewport">
@@ -48,6 +49,7 @@ function VirtualizedListHarness({ listRef, viewportKey }: VirtualizedListHarness
         items={items}
         scrollContainerRef={scrollContainerRef}
         viewportKey={viewportKey}
+        preserveItemPosition
         estimateItemHeight={100}
         overscan={100}
         getItemKey={(item) => item.id}
@@ -163,6 +165,28 @@ describe("history virtualized list viewport synchronization", () => {
     act(() => {
       root.unmount();
     });
+  });
+
+  it.each([0, 250])("在滚动位置 %s 插入新会话时保留阅读位置，顶部仍显示新行", (initialTop) => {
+    vi.spyOn(HTMLElement.prototype, "offsetHeight", "get").mockReturnValue(100);
+    const container = document.createElement("div");
+    document.body.appendChild(container);
+    const root = createRoot(container);
+    const listRef = createRef<VirtualizedListHandle>();
+    act(() => root.render(<VirtualizedListHarness listRef={listRef} />));
+    const viewport = container.querySelector<HTMLDivElement>("[data-testid='viewport']")!;
+    Object.defineProperties(viewport, {
+      clientHeight: { get: () => 100 },
+      scrollHeight: { get: () => parseFloat((viewport.firstElementChild as HTMLElement).style.height) },
+    });
+    try {
+      act(() => { viewport.scrollTop = initialTop; listRef.current?.syncViewport(); });
+      act(() => root.render(<VirtualizedListHarness listRef={listRef} prepend={3} />));
+      expect(viewport.scrollTop).toBe(initialTop === 0 ? 0 : 550);
+      expect(container.querySelector(initialTop === 0 ? "[data-testid='item--3']" : "[data-testid='item-2']")).not.toBeNull();
+    } finally {
+      act(() => root.unmount());
+    }
   });
 
   it("标签页状态键切换后无需滚动事件也会同步真实视口", async () => {

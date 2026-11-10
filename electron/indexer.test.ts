@@ -356,7 +356,7 @@ describe("electron/indexer Codex preview", () => {
     const send = vi.fn();
     await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));
     await vi.waitFor(() => expect(getIndexedSummaries().find((item) => item.id === "snapshot")?.title).toBe("已有摘要"));
-    await vi.waitFor(() => expect(send.mock.calls.filter((call) => call[0] === "history:index:invalidate")).toHaveLength(1));
+    await vi.waitFor(() => expect(send.mock.calls.filter(([channel, payload]) => channel === "history:index:invalidate" && payload.reason === "codex-state-snapshot")).toHaveLength(1));
     expect(getIndexedCodexSessionRecords().find((item) => item.id === "snapshot")?.relationship.kind).toBe("main");
   });
 
@@ -371,7 +371,7 @@ describe("electron/indexer Codex preview", () => {
     expect(getIndexedSummaries()).not.toBe(oldList);
     expect((global as any).__indexer.index.files[key].sig).toEqual(entry.sig);
     expect(getIndexedSummaries()[0]).toMatchObject({ title: "最新摘要", rawDate: entry.summary.rawDate, dirKey: "/workspace/project", codexHistoryResolved: true });
-    expect(send.mock.calls.filter((call) => call[0] === "history:index:invalidate")).toHaveLength(1);
+    expect(send.mock.calls.filter(([channel, payload]) => channel === "history:index:invalidate" && payload.reason === "codex-state-snapshot")).toHaveLength(1);
     await stopHistoryIndexer();
     const persisted = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v23.json"), "utf8"));
     expect(persisted.files[key].summary.date).toBe(entry.summary.date);

@@ -6,6 +6,7 @@ import path from "node:path";
 import readline from "node:readline";
 import { Readable } from "node:stream";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
+import { compareHistorySummaryOrder } from "./agentSessions/shared/sessionPagination";
 import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, CodexHistoryReadLimitError, type CodexHistorySource, type CodexHistoryDependency } from "./codexHistoryStorage";
 
 type RolloutSummary = { providerId?: string; id: string; filePath: string; date: number };
@@ -42,7 +43,7 @@ export function selectCurrentHistorySummaries<T extends RolloutSummary>(items: r
     const previous = selected.get(key);
     if (!previous || (isCodex ? isNewerCodexRollout(item, previous) : item.date > previous.date)) selected.set(key, item);
   }
-  return Array.from(selected.values()).sort((a, b) => b.date - a.date);
+  return Array.from(selected.values()).sort(compareHistorySummaryOrder);
 }
 
 /** 只读取第一条记录，避免为普通会话额外加载完整文件。 */

@@ -654,6 +654,8 @@ contextBridge.exposeInMainWorld('host', {
       groupProjectWinPaths?: string[];
       limit?: number;
       offset?: number;
+      after?: import("./agentSessions/shared/sessionPagination").HistoryPageCursor;
+      verifyPage?: boolean;
       historyRoot?: string;
       recoveryHint?: {
         providerId?: string;
@@ -663,6 +665,8 @@ contextBridge.exposeInMainWorld('host', {
         startedAt?: number;
       };
       favoritesOnly?: boolean;
+      query?: string;
+      contentSearch?: boolean;
     }) => {
       return await ipcRenderer.invoke('history.list', args);
     },

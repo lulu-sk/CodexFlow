@@ -393,6 +393,28 @@ function appendUpdateMessage(messages: Message[], update: any, startNewUserMessa
   return false;
 }
 
+/** 读取会话摘要文件，格式错误时交给调用方按缺失处理。 */
+async function readGrokSummary(summaryPath: string): Promise<GrokSummary | undefined> {
+  try {
+    const raw = (await fsp.readFile(summaryPath, "utf8")).replace(/^\uFEFF/, "");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" ? parsed as GrokSummary : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/** 使用与解析会话相同的活动时间字段。 */
+function getGrokSummaryRawDate(summary: GrokSummary): string {
+  return asNonEmptyString(summary.last_active_at) || asNonEmptyString(summary.updated_at) || asNonEmptyString(summary.created_at);
+}
+
+/** 回退分页只需读摘要来排序，入选后再读取消息日志。 */
+export async function readGrokSummaryDate(summaryPath: string, mtimeMs: number): Promise<number> {
+  const summary = await readGrokSummary(summaryPath);
+  return (summary && parseTimestamp(getGrokSummaryRawDate(summary))) || mtimeMs;
+}
+
 /**
  * 解析 Grok Build 的 `summary.json + updates.jsonl` 会话。
  */
@@ -406,18 +428,13 @@ export async function parseGrokSessionFile(filePath: string, stat: Stats, option
   const maxLines = Math.max(1, Math.min(500_000, Number(options?.maxLines ?? (summaryOnly ? 2_000 : 100_000))));
   const maxLineChars = Math.max(8 * 1024, Math.min(4 * 1024 * 1024, Number(options?.maxLineChars ?? 2 * 1024 * 1024)));
 
-  let summary: GrokSummary = {};
-  let skippedLines = 0;
-  try {
-    const rawSummary = (await fsp.readFile(summaryPath, "utf8")).replace(/^\uFEFF/, "");
-    summary = JSON.parse(rawSummary) as GrokSummary;
-  } catch {
-    skippedLines += 1;
-  }
+  const loadedSummary = await readGrokSummary(summaryPath);
+  const summary = loadedSummary ?? {};
+  let skippedLines = loadedSummary ? 0 : 1;
 
   const resumeId = asNonEmptyString(summary.info?.id) || path.basename(sessionDir);
   const cwd = asNonEmptyString(summary.info?.cwd);
-  const rawDate = asNonEmptyString(summary.last_active_at) || asNonEmptyString(summary.updated_at) || asNonEmptyString(summary.created_at);
+  const rawDate = getGrokSummaryRawDate(summary);
   const date = parseTimestamp(rawDate) || Number(stat?.mtimeMs || 0);
   const messages: Message[] = [];
   const liveUpdates: ParsedGrokUpdate[] = [];

@@ -131,6 +131,8 @@ import { resolveDirRowDropPosition } from "@/lib/dir-tree-dnd";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { normalizeHistoryImageContent } from "../../electron/agentSessions/shared/historyImagePath";
+import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
+import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor } from "../../electron/agentSessions/shared/sessionPagination";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
 import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
@@ -182,7 +184,7 @@ import {
 import { VirtualizedList, type VirtualizedListHandle } from "@/features/history/virtualized-list";
 import { buildHistoryUserInputMessageKeys } from "@/features/history/user-input-anchors";
 import { applyHistoryFindHighlights, clearHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
-import { buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome } from "@/features/history/session-tree";
+import { buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, type HistorySessionTreeNode } from "@/features/history/session-tree";
 import { historySessionKey } from "@/features/history/session-key";
 import { toWSLForInsert } from "@/lib/wsl";
 import { probeWinPathKind, type WinPathProbeResult } from "@/lib/dragDrop";
@@ -966,6 +968,20 @@ function normalizeIdeOpenPrefs(value: unknown): IdeOpenPrefs {
     customCommand: String(raw.customCommand || ""),
   };
 }
+
+/** 用原始毫秒值还原分页边界，避免 ISO 转换截断小数。 */
+function historySessionPageCursor(session: HistorySession): HistoryPageCursor {
+  return getHistoryPageCursor({ providerId: session.providerId, id: session.id, filePath: session.filePath, date: session.pageDate ?? (Date.parse(session.date) || 0) });
+}
+
+/** 按列表接口的顺序合并本地页和搜索结果。 */
+function compareHistorySessions(a: HistorySession, b: HistorySession): number {
+  const dateOrder = (b.pageDate ?? (Date.parse(b.date) || 0)) - (a.pageDate ?? (Date.parse(a.date) || 0));
+  return dateOrder || compareHistoryPageCursors(historySessionPageCursor(a), historySessionPageCursor(b));
+}
+
+type HistoryBrowsePage = { sessions: HistorySession[]; nextCursor?: HistoryPageCursor };
+type HistoryIndexChanges = Map<string, HistorySession | null>;
 
 export default function CodexFlowManagerUI() {
   const { t, i18n } = useTranslation(["projects", "history", "terminal", "settings", "common", "about", "git"]);
@@ -5826,17 +5842,28 @@ export default function CodexFlowManagerUI() {
   }
 
   // History panel data (fixed sidebar)
-  const [historySessions, setHistorySessions] = useState<HistorySession[]>([]);
+  const [historyBrowsePage, setHistoryBrowsePage] = useState<HistoryBrowsePage>({ sessions: [] });
+  const { sessions: historySessions, nextCursor: historyNextCursor } = historyBrowsePage;
+  /** 详情绑定和删除只修改会话，不移动分页边界。 */
+  const setHistorySessions = useCallback((update: (sessions: HistorySession[]) => HistorySession[]) => {
+    setHistoryBrowsePage((page) => {
+      const sessions = update(page.sessions);
+      return sessions === page.sessions ? page : { ...page, sessions };
+    });
+  }, []);
   const historySessionsRef = useRef<HistorySession[]>(historySessions);
   const [historyLoading, setHistoryLoading] = useState(false);
   const [historyLoadingMore, setHistoryLoadingMore] = useState(false);
-  const [historyHasMore, setHistoryHasMore] = useState(false);
-  const [historyNextOffset, setHistoryNextOffset] = useState(0);
-  const historyHasMoreRef = useRef<boolean>(false);
-  const historyNextOffsetRef = useRef<number>(0);
+  const [historyLoadMoreFailed, setHistoryLoadMoreFailed] = useState(false);
+  const historyPageRequestRef = useRef(0);
+  const historyRefreshingRef = useRef(false);
+  const historyHasMore = !!historyNextCursor;
+  const historyNextCursorRef = useRef<HistoryPageCursor | undefined>(undefined);
+  useLayoutEffect(() => { historyNextCursorRef.current = historyNextCursor; }, [historyNextCursor]);
+  const historyPageChangesRef = useRef<{ scopeKey: string; items: HistoryIndexChanges } | null>(null);
+  const historyBodyFilesRef = useRef<Map<string, string> | null>(null);
+  const historyRemovalRevisionRef = useRef(0);
   const historyLoadingMoreRef = useRef<boolean>(false);
-  useEffect(() => { historyHasMoreRef.current = historyHasMore; }, [historyHasMore]);
-  useEffect(() => { historyNextOffsetRef.current = historyNextOffset; }, [historyNextOffset]);
   useEffect(() => { historyLoadingMoreRef.current = historyLoadingMore; }, [historyLoadingMore]);
   const rememberedHistoryTabId = activeTabByProject[selectedProjectId];
   const selectedProjectTabsForHistory = tabs;
@@ -6063,6 +6090,21 @@ export default function CodexFlowManagerUI() {
   }, [acknowledgeAgentTurnFailure, revealProjectRowInSidebar, selectedProjectId, setActiveTab, setCenterMode, setSelectedHistoryDir, setSelectedHistoryId, setSelectedProjectId]);
 
   const [historyQuery, setHistoryQuery] = useState("");
+  const [historyContentSearch, setHistoryContentSearch] = useState(false);
+  const [historySearchRevision, setHistorySearchRevision] = useState(0);
+  const [historyRemovalRevision, setHistoryRemovalRevision] = useState(0);
+  const [historyDetailSearchRequest, setHistoryDetailSearchRequest] = useState<{ sessionId: string; query: string } | null>(null);
+  type HistorySearchResult = {
+    key: string;
+    sessions: HistorySession[];
+    bodyStatus?: "ready" | "unavailable" | "partial";
+    summaryPending?: boolean;
+    searchLimited?: boolean;
+    error?: boolean;
+  };
+  const [historySearchResult, setHistorySearchResult] = useState<HistorySearchResult | null>(null);
+  const [historyBodySearchResult, setHistoryBodySearchResult] = useState<HistorySearchResult | null>(null);
+  const openedHistorySearchSessionRef = useRef<{ scopeKey: string; session: HistorySession } | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedHistoryAgentTrees, setExpandedHistoryAgentTrees] = useState<Record<string, boolean>>({});
   const [historyCtxMenu, setHistoryCtxMenu] = useState<{ show: boolean; x: number; y: number; item: HistorySession | null; groupKey: string | null }>({ show: false, x: 0, y: 0, item: null, groupKey: null });
@@ -6126,7 +6168,6 @@ export default function CodexFlowManagerUI() {
   type HoverHistoryShortcutContext = { item: HistorySession; groupKey: string };
   const hoveredProjectShortcutRef = useRef<HoverProjectShortcutContext | null>(null);
   const hoveredHistoryShortcutRef = useRef<HoverHistoryShortcutContext | null>(null);
-  type HistoryProjectCacheEntry = { sessions: HistorySession[]; hasMore: boolean; nextOffset: number };
   // 按设计要求：历史面板默认筛选保持为“当前项目”，待项目恢复后自动生效，不在初始化空档期改写为“全部会话”。
   const [historySearchScope, setHistorySearchScope] = useState<HistorySearchScope>("current_project");
   const [historyFavoritesOnly, setHistoryFavoritesOnly] = useState(false);
@@ -6142,11 +6183,13 @@ export default function CodexFlowManagerUI() {
   const HISTORY_PROJECT_CACHE_MAX = 6;
   const HISTORY_PAGE_INITIAL_LIMIT = 300;
   const HISTORY_PAGE_SIZE = 200;
-  const historyCacheRef = useRef<Map<string, HistoryProjectCacheEntry>>(new Map());
+  const historyPageCapacityRef = useRef(HISTORY_PAGE_INITIAL_LIMIT);
+  const historyLoadedScopeRef = useRef<string | null>(null);
+  const historyCacheRef = useRef<Map<string, HistoryBrowsePage>>(new Map());
   /**
    * 读取指定历史范围的缓存，并刷新 LRU 顺序。
    */
-  const getHistoryCache = useCallback((projectKey: string): HistoryProjectCacheEntry | undefined => {
+  const getHistoryCache = useCallback((projectKey: string): HistoryBrowsePage | undefined => {
     const key = String(projectKey || "").trim();
     if (!key) return undefined;
     const mp = historyCacheRef.current;
@@ -6159,18 +6202,28 @@ export default function CodexFlowManagerUI() {
   /**
    * 写入指定历史范围的缓存，并控制缓存项目数量上限。
    */
-  const setHistoryCache = useCallback((projectKey: string, entry: HistoryProjectCacheEntry): void => {
+  const setHistoryCache = useCallback((projectKey: string, entry: HistoryBrowsePage): void => {
     const key = String(projectKey || "").trim();
     if (!key) return;
     const mp = historyCacheRef.current;
     mp.delete(key);
-    mp.set(key, entry);
+    const { nextCursor } = entry;
+    const sessions = entry.sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT + 1);
+    if (nextCursor) {
+      const outside = sessions.findIndex((session) => compareHistoryPageCursors(historySessionPageCursor(session), nextCursor) > 0);
+      if (outside >= 0) sessions.length = outside;
+    }
+    mp.set(key, sessions.length > HISTORY_PAGE_INITIAL_LIMIT
+      ? { sessions: sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT), nextCursor: {
+        ...historySessionPageCursor(sessions[HISTORY_PAGE_INITIAL_LIMIT - 1]), fallback: nextCursor?.fallback,
+      } }
+      : { sessions, nextCursor });
     while (mp.size > HISTORY_PROJECT_CACHE_MAX) {
       const oldest = mp.keys().next().value;
       if (!oldest) break;
       mp.delete(String(oldest));
     }
-  }, []);
+  }, [HISTORY_PAGE_INITIAL_LIMIT]);
   /**
    * 清空全部历史范围缓存。
    */
@@ -6348,37 +6401,6 @@ export default function CodexFlowManagerUI() {
   }, [i18n.language]);
   const todayKey = new Date().toDateString();
   const historyNow = useMemo(() => new Date(), [historySessions, todayKey]);
-  const sessionMatchesQuery = useCallback(
-    (session: HistorySession, q: string) => {
-      if (!q) return true;
-      const titleSource = (session.title || '').toLowerCase();
-      const pathSource = (session.filePath || '').toLowerCase();
-      const previewSource = (session.preview || '').toLowerCase();
-      const agentNicknameSource = (session.codexRelationship?.agentNickname || '').toLowerCase();
-      const agentRoleSource = (session.codexRelationship?.agentRole || '').toLowerCase();
-      const normalizedQuery = q.replace(/\\/g, '/');
-      const relaxedQuery = normalizedQuery.replace(/\/+$/g, '');
-      const normalizedTitle = titleSource.replace(/\\/g, '/');
-      const normalizedPath = pathSource.replace(/\\/g, '/');
-      const normalizedPreview = previewSource.replace(/\\/g, '/');
-      return (
-        titleSource.includes(q) ||
-        pathSource.includes(q) ||
-        previewSource.includes(q) ||
-        agentNicknameSource.includes(q) ||
-        agentRoleSource.includes(q) ||
-        normalizedTitle.includes(normalizedQuery) ||
-        normalizedPath.includes(normalizedQuery) ||
-        normalizedPreview.includes(normalizedQuery) ||
-        (!!relaxedQuery && (
-          normalizedTitle.includes(relaxedQuery) ||
-          normalizedPath.includes(relaxedQuery) ||
-          normalizedPreview.includes(relaxedQuery)
-        ))
-      );
-    },
-    []
-  );
   useEffect(() => {
     let cancelled = false;
 
@@ -6456,17 +6478,6 @@ export default function CodexFlowManagerUI() {
   }, [historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.scopeProjects]);
 
   /**
-   * 更新历史分页状态，并同步 ref（供异步加载逻辑读取最新值）。
-   */
-  const applyHistoryPagination = useCallback((state: { hasMore: boolean; nextOffset: number }) => {
-    const nextHasMore = !!state.hasMore;
-    const nextOffset = Math.max(0, Number(state.nextOffset || 0));
-    historyHasMoreRef.current = nextHasMore;
-    historyNextOffsetRef.current = nextOffset;
-    setHistoryHasMore(nextHasMore);
-    setHistoryNextOffset(nextOffset);
-  }, []);
-  /**
    * 将后端 history.list 的单条记录映射为前端会话结构。
    */
   const mapHistoryListItemToSession = useCallback((it: any): HistorySession => {
@@ -6475,6 +6486,7 @@ export default function CodexFlowManagerUI() {
       id: String(it?.id || ""),
       title: typeof it?.rawDate === "string" ? String(it.rawDate) : String(it?.title || ""),
       date: normalizeMsToIso(it?.date),
+      pageDate: typeof it?.date === "number" ? it.date : undefined,
       rawDate: (typeof it?.rawDate === "string" ? it.rawDate : undefined),
       preview: (typeof it?.preview === "string" ? String(it.preview) : undefined),
       dirKey: (typeof it?.dirKey === "string" ? String(it.dirKey) : undefined),
@@ -6522,6 +6534,7 @@ export default function CodexFlowManagerUI() {
         && previous.id === it.id
         && previous.title === it.title
         && previous.date === it.date
+        && previous.pageDate === it.pageDate
         && previous.rawDate === it.rawDate
         && previous.preview === it.preview
         && previous.dirKey === it.dirKey
@@ -6540,8 +6553,33 @@ export default function CodexFlowManagerUI() {
       changed = true;
     }
     if (!changed) return base;
-    return Array.from(mp.values()).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
+    return Array.from(mp.values()).sort(compareHistorySessions);
   }, []);
+
+  /** 后台补录只填当前页窗口；溢出的历史由用户继续滚动时读取。 */
+  const applyHistoryIndexChanges = useCallback((page: HistoryBrowsePage, changes: HistoryIndexChanges, capacity: number): HistoryBrowsePage => {
+    if (!changes.size) return page;
+    const keys = new Set(page.sessions.map(historySessionKey));
+    const incoming: HistorySession[] = [];
+    for (const [key, session] of changes) {
+      if (session && (keys.has(key) || !page.nextCursor || compareHistoryPageCursors(historySessionPageCursor(session), page.nextCursor) <= 0))
+        incoming.push(session);
+    }
+    const base = page.sessions.some((session) => changes.get(historySessionKey(session)) === null)
+      ? page.sessions.filter((session) => changes.get(historySessionKey(session)) !== null) : page.sessions;
+    const sessions = mergeHistorySessions(base, incoming);
+    if (sessions === page.sessions) return page;
+    const limit = Math.max(capacity, page.sessions.length);
+    if (sessions.length > limit) {
+      const visible = sessions.slice(0, limit);
+      const end = historySessionPageCursor(visible[visible.length - 1]);
+      const nextCursor = !page.nextCursor || compareHistoryPageCursors(end, page.nextCursor) < 0
+        ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const }
+        : page.nextCursor;
+      return { sessions: visible, nextCursor };
+    }
+    return { ...page, sessions };
+  }, [mergeHistorySessions]);
   /**
    * 将项目实体转换为历史归属标签，供列表展示与动作路由复用。
    */
@@ -6636,13 +6674,6 @@ export default function CodexFlowManagerUI() {
     }
     return null;
   }, [createHistoryProjectMatch, historyScopeProjectIdSet, projectsById, resolveHistorySessionProjectMatchWithOwners, selectedProjectId, upsertProjectGeminiHashOwner]);
-  const historySessionProjectMetaMap = useMemo(() => {
-    const next = new Map<string, HistoryProjectMatch | null>();
-    for (const session of historySessions) {
-      next.set(String(session.filePath || session.id), resolveHistorySessionProjectMatch(session));
-    }
-    return next;
-  }, [historySessions, resolveHistorySessionProjectMatch]);
   /**
    * 按 filePath 或 id 在当前历史列表中定位单条会话，供同步/异步动作解析复用。
    */
@@ -6662,8 +6693,7 @@ export default function CodexFlowManagerUI() {
     options?: ResolveHistoryActionTargetOptions,
   ): HistoryActionTarget => {
     const session = findHistorySessionEntry(filePath, preferredSession);
-    const key = String(session?.filePath || session?.id || filePath || "");
-    const projectMatch = session ? (historySessionProjectMetaMap.get(key) ?? resolveHistorySessionProjectMatch(session)) : null;
+    const projectMatch = session ? resolveHistorySessionProjectMatch(session) : null;
     const fallbackProject = options?.allowSelectedProjectFallback
       ? ((selectedProjectId ? (projectsById.get(selectedProjectId) || null) : null) || selectedProject || null)
       : null;
@@ -6673,7 +6703,7 @@ export default function CodexFlowManagerUI() {
       project,
       projectMatch,
     };
-  }, [findHistorySessionEntry, historySessionProjectMetaMap, projectsById, resolveHistorySessionProjectMatch, selectedProject, selectedProjectId]);
+  }, [findHistorySessionEntry, projectsById, resolveHistorySessionProjectMatch, selectedProject, selectedProjectId]);
   /**
    * 为用户动作异步解析历史目标项目；同步命中失败时再按需补算 Gemini projectHash 归属。
    */
@@ -6683,8 +6713,7 @@ export default function CodexFlowManagerUI() {
     options?: ResolveHistoryActionTargetOptions,
   ): Promise<HistoryActionTarget> => {
     const session = findHistorySessionEntry(filePath, preferredSession);
-    const key = String(session?.filePath || session?.id || filePath || "");
-    let projectMatch = session ? (historySessionProjectMetaMap.get(key) ?? resolveHistorySessionProjectMatch(session)) : null;
+    let projectMatch = session ? resolveHistorySessionProjectMatch(session) : null;
     if (!projectMatch && session) {
       projectMatch = await resolveHistorySessionProjectMatchAsync(session);
     }
@@ -6697,7 +6726,7 @@ export default function CodexFlowManagerUI() {
       project,
       projectMatch,
     };
-  }, [findHistorySessionEntry, historySessionProjectMetaMap, projectsById, resolveHistorySessionProjectMatch, resolveHistorySessionProjectMatchAsync, selectedProject, selectedProjectId]);
+  }, [findHistorySessionEntry, projectsById, resolveHistorySessionProjectMatch, resolveHistorySessionProjectMatchAsync, selectedProject, selectedProjectId]);
   /**
    * 将侧栏项目选中态同步到历史会话的真实归属，供跨项目跳转与继续会话复用。
    */
@@ -6775,22 +6804,135 @@ export default function CodexFlowManagerUI() {
   /**
    * 拉取指定历史范围的一页记录。
    */
-  const fetchHistoryPage = useCallback(async (descriptor: HistoryScopeDescriptor, offset: number, limit: number): Promise<HistorySession[]> => {
-    const safeOffset = Math.max(0, Number(offset || 0));
-    const safeLimit = Math.max(1, Number(limit || 1));
-    const res: any = await window.host.history.list({
+  const fetchHistoryPage = useCallback(async (descriptor: HistoryScopeDescriptor, limit: number, after?: HistoryPageCursor, verifyPage = false) => {
+    const args = {
       scope: descriptor.effectiveScope,
       projectWslPath: descriptor.primaryProject?.wslPath,
       projectWinPath: descriptor.primaryProject?.winPath,
       groupProjectWslPaths: descriptor.scopeProjects.map((project) => String(project.wslPath || "").trim()),
       groupProjectWinPaths: descriptor.scopeProjects.map((project) => String(project.winPath || "").trim()),
-      limit: safeLimit,
-      offset: safeOffset,
+      limit,
+      after,
+      verifyPage,
       favoritesOnly: descriptor.favoritesOnly,
-    });
-    if (!(res && res.ok && Array.isArray(res.sessions))) throw new Error("history.list failed");
-    return res.sessions.map((h: any) => mapHistoryListItemToSession(h));
+    };
+    const changes = { scopeKey: descriptor.cacheKey, items: new Map<string, HistorySession | null>() };
+    historyPageChangesRef.current = changes;
+    try {
+      // 删除可能先于旧快照到达；用原边界重查，避免恢复已删项或跳过这一页。
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const revision = historyRemovalRevisionRef.current;
+        const res = await window.host.history.list(args);
+        if (revision !== historyRemovalRevisionRef.current) {
+          changes.items.clear();
+          continue;
+        }
+        if (!res?.ok || !Array.isArray(res.sessions)) break;
+        return { sessions: res.sessions.map(mapHistoryListItemToSession), nextCursor: res.nextCursor, changes: changes.items };
+      }
+      throw new Error("history.list failed");
+    } finally {
+      if (historyPageChangesRef.current === changes) historyPageChangesRef.current = null;
+    }
   }, [mapHistoryListItemToSession]);
+
+  const historySearchText = historyQuery.trim().slice(0, 512).toLowerCase();
+  const historySearchRefreshOnIndexRef = useRef(false);
+  const historySearchRefreshTimerRef = useRef<number | undefined>(undefined);
+  const historySearchKey = JSON.stringify([historyScopeDescriptor.cacheKey, historySearchText]);
+  const historyBodySearchKey = JSON.stringify([historySearchKey, historyInvalidateNonce, historyRemovalRevision]);
+  const activeHistorySearch = historySearchResult?.key === historySearchKey ? historySearchResult : null;
+  const activeHistoryBodySearch = historyContentSearch && historyBodySearchResult?.key === historyBodySearchKey ? historyBodySearchResult : null;
+  const bodyMatchedHistorySessions = useMemo(() => new Set(activeHistoryBodySearch?.sessions.map((session) => historySessionPageCursor(session).key)), [activeHistoryBodySearch]);
+
+  /** 删除先于异步响应生效，两路搜索都不能重新显示旧快照。 */
+  const removeHistorySearchSessions = useCallback((wasDeleted: (session: HistorySession) => boolean) => {
+    const revision = ++historyRemovalRevisionRef.current;
+    if (historySearchRefreshOnIndexRef.current) setHistoryRemovalRevision(revision);
+    clearHistoryCache();
+    if (openedHistorySearchSessionRef.current && wasDeleted(openedHistorySearchSessionRef.current.session))
+      openedHistorySearchSessionRef.current = null;
+    /** 从已经显示的结果中立即移除记录。 */
+    const prune = (result: HistorySearchResult | null) => {
+      if (!result?.sessions.some(wasDeleted)) return result;
+      return { ...result, sessions: result.sessions.filter((session) => !wasDeleted(session)) };
+    };
+    setHistorySearchResult(prune);
+    setHistoryBodySearchResult(prune);
+  }, [clearHistoryCache]);
+
+  useLayoutEffect(() => {
+    historySearchRefreshOnIndexRef.current = showHistoryPanel && !!historySearchText;
+  }, [showHistoryPanel, historySearchText]);
+  useEffect(() => () => {
+    window.clearTimeout(historySearchRefreshTimerRef.current);
+    historySearchRefreshTimerRef.current = undefined;
+  }, []);
+
+  /** 合并一批索引更新，切换选中行时仍会刷新正在看的摘要。 */
+  const refreshHistorySearch = useCallback(() => {
+    if (!historySearchRefreshOnIndexRef.current || historySearchRefreshTimerRef.current !== undefined) return;
+    historySearchRefreshTimerRef.current = window.setTimeout(() => {
+      historySearchRefreshTimerRef.current = undefined;
+      if (historySearchRefreshOnIndexRef.current) setHistorySearchRevision((value) => value + 1);
+    }, 800);
+  }, []);
+
+  /** 摘要与正文独立请求，索引更新只重查摘要。 */
+  const scheduleHistorySearch = useCallback((
+    contentSearch: boolean,
+    apply: (result: HistorySearchResult) => void,
+  ) => {
+    const descriptor = historyScopeDescriptorRef.current;
+    const revision = historyRemovalRevisionRef.current;
+    const key = contentSearch ? historyBodySearchKey : historySearchKey;
+    let cancelled = false;
+    const timer = window.setTimeout(async () => {
+      const files = contentSearch ? new Map<string, string>() : null;
+      if (files) historyBodyFilesRef.current = files;
+      try {
+        const result = await window.host.history.list({
+          scope: descriptor.effectiveScope,
+          projectWslPath: descriptor.primaryProject?.wslPath,
+          projectWinPath: descriptor.primaryProject?.winPath,
+          groupProjectWslPaths: descriptor.scopeProjects.map((project) => String(project.wslPath || "").trim()),
+          groupProjectWinPaths: descriptor.scopeProjects.map((project) => String(project.winPath || "").trim()),
+          favoritesOnly: descriptor.favoritesOnly,
+          query: historySearchText,
+          contentSearch,
+        });
+        if (cancelled || revision !== historyRemovalRevisionRef.current) return;
+        if (!result.ok || !result.sessions) throw new Error(result.error || "history search failed");
+        const sessions = result.sessions.map(mapHistoryListItemToSession).filter((session) => {
+          const currentFile = files?.get(historySessionKey(session));
+          return currentFile === undefined || currentFile === session.filePath;
+        });
+        apply({ key, bodyStatus: result.bodyStatus,
+          summaryPending: result.summaryPending, searchLimited: result.searchLimited,
+          sessions });
+      } catch {
+        if (!cancelled && revision === historyRemovalRevisionRef.current)
+          apply({ key, sessions: [], ...(contentSearch ? { bodyStatus: "unavailable" } : { error: true }) });
+      } finally {
+        if (files && historyBodyFilesRef.current === files) historyBodyFilesRef.current = null;
+      }
+    }, 220);
+    return () => { cancelled = true; window.clearTimeout(timer); };
+  }, [historySearchText, historySearchKey, historyBodySearchKey, mapHistoryListItemToSession]);
+
+  useEffect(() => {
+    if (!showHistoryPanel || !historySearchText) {
+      setHistorySearchResult(null);
+      return;
+    }
+    return scheduleHistorySearch(false, setHistorySearchResult);
+  }, [showHistoryPanel, historySearchText, historyInvalidateNonce, historyRemovalRevision, historySearchRevision, scheduleHistorySearch]);
+
+  useEffect(() => {
+    setHistoryBodySearchResult(null);
+    if (!showHistoryPanel || !historySearchText || !historyContentSearch) return;
+    return scheduleHistorySearch(true, setHistoryBodySearchResult);
+  }, [showHistoryPanel, historySearchText, historyContentSearch, scheduleHistorySearch]);
 
   /**
    * 解析终端标签的项目、引擎与线程信息，生成可用于校验预取缓存的稳定上下文。
@@ -6836,13 +6978,16 @@ export default function CodexFlowManagerUI() {
     if (selectedHistoryCacheKeyRef.current !== scopeKey) return sessions;
 
     const ownerTabId = historySelectionOwnerTabIdRef.current;
-    if (!ownerTabId) return sessions;
     const projectId = historySelectionProjectIdRef.current;
     const selectedHistoryId = getTabHistoryViewState(
       tabHistoryViewStateByKeyRef.current,
       ownerTabId,
       projectId,
     ).selectedHistoryId;
+    const opened = openedHistorySearchSessionRef.current;
+    if (opened?.scopeKey === scopeKey && opened.session.id === selectedHistoryId && !sessions.some((item) => item.id === selectedHistoryId))
+      sessions = mergeHistorySessions(sessions, [opened.session]);
+    if (!ownerTabId) return sessions;
     const context = resolveHistoryTabLookupContext(ownerTabId);
     const boundEntry = historyMatchByTabRef.current[ownerTabId];
     if (!context || !boundEntry || context.signature !== boundEntry.signature) return sessions;
@@ -7111,64 +7256,60 @@ export default function CodexFlowManagerUI() {
    * 加载当前历史范围的下一页记录，并同步缓存与分页状态。
    */
   const loadMoreHistorySessions = useCallback(async (): Promise<number> => {
-    if (!historyHasMoreRef.current) return 0;
-    if (historyLoadingMoreRef.current) return 0;
+    const after = historyNextCursorRef.current;
+    if (!after) return 0;
+    if (historyLoadingMoreRef.current || historyRefreshingRef.current) return 0;
     const descriptor = historyScopeDescriptorRef.current;
     const targetProjectKey = selectedHistoryCacheKeyRef.current;
     if (!descriptor || !targetProjectKey) return 0;
-    const offset = Math.max(0, Number(historyNextOffsetRef.current || 0));
+    const request = ++historyPageRequestRef.current;
     historyLoadingMoreRef.current = true;
     setHistoryLoadingMore(true);
+    setHistoryLoadMoreFailed(false);
     try {
-      const page = await fetchHistoryPage(descriptor, offset, HISTORY_PAGE_SIZE);
-      if (targetProjectKey !== selectedHistoryCacheKeyRef.current) return 0;
-      const loadedCount = page.length;
-      const nextOffset = offset + loadedCount;
-      const hasMore = loadedCount >= HISTORY_PAGE_SIZE;
-      applyHistoryPagination({ hasMore, nextOffset });
-      setHistorySessions((cur) => {
-        const merged = mergeHistorySessions(cur, page);
-        setHistoryCache(targetProjectKey, { sessions: merged, hasMore, nextOffset });
-        return merged;
+      const page = await fetchHistoryPage(descriptor, HISTORY_PAGE_SIZE, after);
+      if (request !== historyPageRequestRef.current || targetProjectKey !== selectedHistoryCacheKeyRef.current) return 0;
+      const sessions = page.sessions.flatMap((session) => {
+        const current = page.changes.get(historySessionKey(session));
+        return current === null ? [] : [current ?? session];
       });
-      return loadedCount;
+      historyPageCapacityRef.current += HISTORY_PAGE_SIZE;
+      setHistoryBrowsePage((current) => {
+        // 补录挤掉页尾时，仍须从新边界续页，不能跳过被挤掉的记录。
+        if (current.nextCursor && compareHistoryPageCursors(current.nextCursor, after) < 0) return current;
+        const next = { sessions: mergeHistorySessions(current.sessions, sessions), nextCursor: page.nextCursor };
+        setHistoryCache(targetProjectKey, next);
+        return next;
+      });
+      return page.sessions.length;
     } catch (e) {
       console.warn("history.loadMore failed", e);
+      if (request === historyPageRequestRef.current) setHistoryLoadMoreFailed(true);
       return 0;
     } finally {
-      historyLoadingMoreRef.current = false;
-      setHistoryLoadingMore(false);
+      if (request === historyPageRequestRef.current) {
+        historyLoadingMoreRef.current = false;
+        setHistoryLoadingMore(false);
+      }
     }
-  }, [fetchHistoryPage, HISTORY_PAGE_SIZE, applyHistoryPagination, mergeHistorySessions, setHistoryCache]);
-  /**
-   * 为查询补齐分页范围：当前无命中时继续加载，直到出现命中或无更多数据。
-   */
-  const ensureHistoryMatchLoaded = useCallback(async (query: string): Promise<void> => {
-    const q = String(query || "").trim().toLowerCase();
-    if (!q) return;
-    const maxRounds = 20;
-    for (let round = 0; round < maxRounds; round++) {
-      const hasMatch = historySessionsRef.current.some((s) => (!historyScopeDescriptorRef.current.favoritesOnly || historyFavoriteMatcherRef.current(s)) && sessionMatchesQuery(s, q));
-      if (hasMatch) return;
-      if (!historyHasMoreRef.current) return;
-      const loaded = await loadMoreHistorySessions();
-      if (loaded <= 0) return;
+  }, [fetchHistoryPage, HISTORY_PAGE_SIZE, mergeHistorySessions, setHistoryCache]);
+
+  /** 只保留实际打开的搜索结果，避免把整批搜索命中塞进浏览列表。 */
+  const openHistorySidebarSession = useCallback((session: HistorySession, groupKey?: string) => {
+    const bodyMatch = bodyMatchedHistorySessions.has(historySessionPageCursor(session).key);
+    setHistoryDetailSearchRequest(bodyMatch ? { sessionId: session.id, query: historySearchText } : null);
+    if (historySearchText) {
+      openedHistorySearchSessionRef.current = { scopeKey: selectedHistoryCacheKeyRef.current, session };
+      setHistorySessions((current) => mergeHistorySessions(current, [session]));
     }
-  }, [sessionMatchesQuery, loadMoreHistorySessions]);
-  /**
-   * 处理历史搜索回车：优先补齐可搜索分页，再定位到最新命中。
-   */
-  const handleHistorySearchEnter = useCallback(async (): Promise<void> => {
-    const q = historyQuery.trim().toLowerCase();
-    if (!q) return;
-    await ensureHistoryMatchLoaded(q);
-    const first = historySessionsRef.current
-      .filter((s) => (!historyScopeDescriptorRef.current.favoritesOnly || historyFavoriteMatcherRef.current(s)) && sessionMatchesQuery(s, q))
-      .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())[0];
-    if (!first) return;
-    const key = historyTimelineGroupKey(first, new Date());
-    await openHistorySession(first, key);
-  }, [ensureHistoryMatchLoaded, historyQuery, openHistorySession, sessionMatchesQuery]);
+    void openHistorySession(session, groupKey);
+  }, [bodyMatchedHistorySessions, historySearchText, mergeHistorySessions, openHistorySession]);
+
+  /** 滚到接近末尾时才续页；折叠分组导致列表无法滚动时仍接受向下操作。 */
+  const continueHistoryBrowsing = useCallback((element: HTMLDivElement) => {
+    if (historySearchText || historyLoadMoreFailed) return;
+    if (element.scrollHeight - element.scrollTop - element.clientHeight <= 160) void loadMoreHistorySessions();
+  }, [historySearchText, historyLoadMoreFailed, loadMoreHistorySessions]);
 
   // Auto-adjust history context menu position to stay within viewport (pre-paint to avoid visible jump)
   useLayoutEffect(() => {
@@ -9735,15 +9876,24 @@ export default function CodexFlowManagerUI() {
   // 当历史范围或项目上下文变更时，加载对应范围的历史记录
   useEffect(() => {
     let cancelled = false;
+    // 同范围刷新保留已加载的页和滚动锚点；切换范围才重置分页深度。
+    const descriptor = historyScopeDescriptorRef.current;
+    const projectKey = descriptor.cacheKey;
+    const sameScope = historyLoadedScopeRef.current === projectKey;
+    const keepVisible = sameScope && historySessionsRef.current.length > 0;
+    historyLoadedScopeRef.current = projectKey;
+    historyPageRequestRef.current++;
+    historyLoadingMoreRef.current = false;
+    historyRefreshingRef.current = true;
+    if (!sameScope) historyPageCapacityRef.current = HISTORY_PAGE_INITIAL_LIMIT;
+    const capacity = historyPageCapacityRef.current;
+    setHistoryLoadingMore(false);
+    setHistoryLoadMoreFailed(false);
 
     (async () => {
-      // 通过 ref 读取最新范围描述，避免“全部会话”下仅同步左侧项目时误触发整页历史重载。
-      const descriptor = historyScopeDescriptorRef.current;
       if (!descriptor.primaryProject && descriptor.effectiveScope !== "all_sessions") {
-        setHistorySessions([]);
-        applyHistoryPagination({ hasMore: false, nextOffset: 0 });
-        historyLoadingMoreRef.current = false;
-        setHistoryLoadingMore(false);
+        setHistoryBrowsePage({ sessions: [] });
+        historyRefreshingRef.current = false;
         setSelectedHistoryDir(null);
         setSelectedHistoryId(null);
         setHistoryLoading(false);
@@ -9751,49 +9901,21 @@ export default function CodexFlowManagerUI() {
       }
       // 如果是用户刚刚通过点击项目触发的切换，则抑制自动选中历史（保持控制台视图）
       const skipAuto = suppressAutoSelectRef.current;
-      const projectKey = descriptor.cacheKey;
-      // 先显示缓存
-      const cached = getHistoryCache(projectKey);
-      const cachedSessions = cached?.sessions || [];
-      const hasCache = cachedSessions.length > 0;
-      const visibleCachedSessions = retainBoundHistorySessionInList(cachedSessions, projectKey);
-      setHistoryLoading(!hasCache);
-      if (hasCache) {
-        setHistorySessions(visibleCachedSessions);
-        applyHistoryPagination({
-          hasMore: !!cached?.hasMore,
-          nextOffset: Math.max(0, Number(cached?.nextOffset || cachedSessions.length)),
-        });
-        // 使用最新选择校验缓存，避免异步请求闭包中的旧选择覆盖终端按钮刚打开的会话。
-        if (!skipAuto) reconcileLatestHistorySelection(visibleCachedSessions, projectKey);
-      } else {
-        setHistorySessions(visibleCachedSessions);
-        applyHistoryPagination({ hasMore: false, nextOffset: 0 });
-        // 无缓存只表示本轮列表尚未返回，不能据此清空当前详情选择。
-        // 否则索引失效与终端按钮并发时，会在匹配会话写入后再次出现空白详情。
+      if (!keepVisible) {
+        const cached = getHistoryCache(projectKey);
+        const cachedSessions = cached?.sessions || [];
+        const visibleCachedSessions = retainBoundHistorySessionInList(cachedSessions, projectKey);
+        setHistoryLoading(cachedSessions.length === 0);
+        setHistoryBrowsePage({ sessions: visibleCachedSessions, nextCursor: cached?.nextCursor });
+        if (cachedSessions.length && !skipAuto) reconcileLatestHistorySelection(visibleCachedSessions, projectKey);
       }
       try {
-        const mapped = await fetchHistoryPage(descriptor, 0, HISTORY_PAGE_INITIAL_LIMIT);
+        const result = await fetchHistoryPage(descriptor, capacity, undefined, keepVisible);
         if (cancelled) return;
-        const fetchedHasMore = mapped.length >= HISTORY_PAGE_INITIAL_LIMIT;
-        const fetchedNextOffset = mapped.length;
-        const shouldPreservePagedCache = hasCache && cachedSessions.length > mapped.length;
-        const fetchedSessions = shouldPreservePagedCache
-          ? mergeHistorySessions(cachedSessions, mapped)
-          : mapped;
-        const nextSessions = retainBoundHistorySessionInList(fetchedSessions, projectKey);
-        const nextHasMore = shouldPreservePagedCache
-          ? (!!cached?.hasMore || fetchedHasMore)
-          : fetchedHasMore;
-        const nextOffset = shouldPreservePagedCache
-          ? Math.max(
-              Math.max(0, Number(cached?.nextOffset || cachedSessions.length)),
-              fetchedNextOffset,
-            )
-          : fetchedNextOffset;
-        applyHistoryPagination({ hasMore: nextHasMore, nextOffset });
-        setHistorySessions(nextSessions as any);
-        setHistoryCache(projectKey, { sessions: fetchedSessions, hasMore: nextHasMore, nextOffset });
+        const page = applyHistoryIndexChanges({ sessions: result.sessions, nextCursor: result.nextCursor }, result.changes, capacity);
+        const nextSessions = retainBoundHistorySessionInList(page.sessions, projectKey);
+        setHistoryBrowsePage({ ...page, sessions: nextSessions });
+        setHistoryCache(projectKey, page);
         // 校验并修正当前选择，避免缓存残留导致的空白详情。
         if (!skipAuto) reconcileLatestHistorySelection(nextSessions, projectKey);
         // 如果抑制了自动选择，需要在处理完加载后重置抑制标志
@@ -9801,14 +9923,17 @@ export default function CodexFlowManagerUI() {
       } catch (e) {
         if (!cancelled) console.warn('history.list failed', e);
       } finally {
-        if (!cancelled) setHistoryLoading(false);
+        if (!cancelled) {
+          historyRefreshingRef.current = false;
+          setHistoryLoading(false);
+        }
       }
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyInvalidateNonce, getHistoryCache, fetchHistoryPage, HISTORY_PAGE_INITIAL_LIMIT, applyHistoryPagination, mergeHistorySessions, reconcileLatestHistorySelection, retainBoundHistorySessionInList, setHistoryCache]);
+  }, [historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyInvalidateNonce, getHistoryCache, fetchHistoryPage, HISTORY_PAGE_INITIAL_LIMIT, applyHistoryIndexChanges, reconcileLatestHistorySelection, retainBoundHistorySessionInList, setHistoryCache]);
 
   // 订阅索引器事件：新增/更新/删除时，若属于当前历史范围则立即更新 UI
   useEffect(() => {
@@ -9835,48 +9960,47 @@ export default function CodexFlowManagerUI() {
       } catch {}
       return false;
     };
+    /** 更新已加载的摘要，并让正文命中跟随当前会话文件。 */
     const upsertSessions = (items: any[]) => {
       if (!Array.isArray(items) || items.length === 0) return;
-      setHistorySessions((cur) => {
-        const mp = new Map<string, HistorySession>();
-        for (const s of cur) mp.set(historySessionKey(s), s);
-        let changed = mp.size !== cur.length;
-        for (const it of items) {
-          if (!belongsToSelected(it)) continue;
-          const s = mapHistoryListItemToSession(it);
-          const key = historySessionKey(s);
-          const prev = mp.get(key);
-          if (
-            !prev ||
-            prev.filePath !== s.filePath ||
-            prev.providerId !== s.providerId ||
-            prev.date !== s.date ||
-            prev.title !== s.title ||
-            prev.rawDate !== s.rawDate ||
-            prev.preview !== s.preview ||
-            prev.dirKey !== s.dirKey ||
-            prev.projectHash !== s.projectHash ||
-            prev.resumeMode !== s.resumeMode ||
-            prev.resumeId !== s.resumeId ||
-            prev.runtimeShell !== s.runtimeShell
-          ) {
-            mp.set(key, s);
-            changed = true;
-          }
+      refreshHistorySearch();
+      const changes: HistoryIndexChanges = new Map();
+      const codexFiles = new Map<string, string>();
+      const inFlight = historyPageChangesRef.current;
+      for (const item of items) {
+        const filePath = item?.filePath;
+        if (typeof filePath !== "string" || !filePath) continue;
+        const session = mapHistoryListItemToSession(item);
+        const key = historySessionKey(session);
+        const scoped = belongsToSelected(item) ? session : null;
+        changes.set(key, scoped);
+        if (inFlight?.scopeKey === cacheKey) inFlight.items.set(key, scoped);
+        if (session.providerId === "codex") {
+          codexFiles.set(key, filePath);
+          historyBodyFilesRef.current?.set(key, filePath);
         }
-        if (!changed) return cur;
-        const next = Array.from(mp.values()).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
-        try {
-          setHistoryCache(cacheKey, {
-            sessions: next,
-            hasMore: historyHasMoreRef.current,
-            nextOffset: historyNextOffsetRef.current,
-          });
-        } catch {}
+      }
+      if (codexFiles.size) {
+        /** 只清除被另一份文件替换的正文命中。 */
+        const replaced = (session: HistorySession) => {
+          const path = codexFiles.get(historySessionKey(session));
+          return path !== undefined && path !== session.filePath;
+        };
+        setHistoryBodySearchResult((result) => result?.sessions.some(replaced)
+          ? { ...result, sessions: result.sessions.filter((session) => !replaced(session)) } : result);
+        const opened = openedHistorySearchSessionRef.current;
+        if (opened?.scopeKey === cacheKey && replaced(opened.session)) {
+          const current = changes.get(historySessionKey(opened.session));
+          openedHistorySearchSessionRef.current = current ? { scopeKey: cacheKey, session: current } : null;
+        }
+      }
+      const capacity = historyPageCapacityRef.current + (historyLoadingMoreRef.current ? HISTORY_PAGE_SIZE : 0);
+      setHistoryBrowsePage((current) => {
+        const next = applyHistoryIndexChanges(current, changes, capacity);
+        if (next !== current) setHistoryCache(cacheKey, next);
         return next;
       });
     };
-    const updateOne = (it: any) => upsertSessions([it]);
     /**
      * 索引整体失效时限流刷新等待中的标签，作为缺少增量摘要时的兜底。
      */
@@ -9894,14 +10018,14 @@ export default function CodexFlowManagerUI() {
     };
     const removeOne = (filePath: string) => {
       if (!filePath) return;
+      removeHistorySearchSessions((session) => session.filePath === filePath);
       setHistorySessions((cur) => {
         const next = cur.filter((x) => (x.filePath || x.id) !== filePath);
         if (next.length === cur.length) return cur;
         try {
           setHistoryCache(cacheKey, {
             sessions: next,
-            hasMore: historyHasMoreRef.current,
-            nextOffset: historyNextOffsetRef.current,
+            nextCursor: historyNextCursorRef.current,
           });
         } catch {}
         // 若当前选中项被移除，选择同组最新一条
@@ -9938,7 +10062,7 @@ export default function CodexFlowManagerUI() {
     }) || (() => {});
     const unsubUpd = window.host.history.onIndexUpdate?.((payload: { item: any }) => {
       const item = payload?.item;
-      try { updateOne(item); } catch {}
+      try { upsertSessions([item]); } catch {}
       try {
         const itemId = String(item?.id || "").trim();
         const itemProvider = String(item?.providerId || "").trim().toLowerCase();
@@ -9957,6 +10081,7 @@ export default function CodexFlowManagerUI() {
       try { removeOne(String(payload?.filePath || '')); } catch {}
     }) || (() => {});
     const unsubInvalidate = window.host.history.onIndexInvalidate?.((_payload: { reason?: string }) => {
+      historyRemovalRevisionRef.current++;
       try {
         clearHistoryCache();
       } catch {}
@@ -9964,7 +10089,7 @@ export default function CodexFlowManagerUI() {
       try { refreshPendingHistoryBindingsAfterInvalidation(); } catch {}
     }) || (() => {});
     return () => { try { unsubAdd(); } catch {}; try { unsubUpd(); } catch {}; try { unsubRem(); } catch {}; try { unsubInvalidate(); } catch {}; };
-  }, [bindPendingHistoryFromIndexItems, clearHistoryBindingRetry, clearHistoryCache, historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.projectNeedles, historyScopeProjectIdSet, mapHistoryListItemToSession, pathStartsWithBoundary, prefetchHistoryForTabSilently, resolveHistoryProjectByDirKey, selectedHistoryId, setHistoryCache]);
+  }, [applyHistoryIndexChanges, bindPendingHistoryFromIndexItems, clearHistoryBindingRetry, clearHistoryCache, HISTORY_PAGE_SIZE, historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.projectNeedles, historyScopeProjectIdSet, mapHistoryListItemToSession, pathStartsWithBoundary, prefetchHistoryForTabSilently, refreshHistorySearch, removeHistorySearchSessions, resolveHistoryProjectByDirKey, selectedHistoryId, setHistoryCache, setHistorySessions]);
 
   // Subscribe to PTY exit/error events：标记退出并更新计数（不修改标签名）
   useEffect(() => {
@@ -13287,24 +13412,19 @@ export default function CodexFlowManagerUI() {
         .filter(Boolean),
     );
     if (deletedPathKeys.size === 0) return;
+    /** 统一判断批量删除返回的文件路径。 */
+    const wasDeleted = (session: HistorySession) => deletedPathKeys.has(String(session.filePath || "").replace(/\\/g, "/").toLowerCase());
+    removeHistorySearchSessions(wasDeleted);
     setHistorySessions((current) => {
-      const list = current.filter((session) => {
-        const key = String(session.filePath || "").replace(/\\/g, "/").toLowerCase();
-        return !key || !deletedPathKeys.has(key);
-      });
+      const list = current.filter((session) => !wasDeleted(session));
       const projectKey = historyScopeDescriptor.cacheKey;
       if (projectKey) {
         setHistoryCache(projectKey, {
           sessions: list,
-          hasMore: historyHasMoreRef.current,
-          nextOffset: historyNextOffsetRef.current,
+          nextCursor: historyNextCursorRef.current,
         });
       }
-      const selectedWasDeleted = current.some((session) => {
-        if (session.id !== selectedHistoryId) return false;
-        const key = String(session.filePath || "").replace(/\\/g, "/").toLowerCase();
-        return !!key && deletedPathKeys.has(key);
-      });
+      const selectedWasDeleted = current.some((session) => session.id === selectedHistoryId && wasDeleted(session));
       if (selectedWasDeleted || selectedHistoryId === fallbackItem.id && !list.some((session) => session.id === fallbackItem.id)) {
         const nowRef = new Date();
         const keyOf = (session?: HistorySession) => historyTimelineGroupKey(session, nowRef);
@@ -13326,7 +13446,7 @@ export default function CodexFlowManagerUI() {
       }
       return list;
     });
-  }, [historyScopeDescriptor.cacheKey, selectedHistoryId, setHistoryCache]);
+  }, [historyScopeDescriptor.cacheKey, removeHistorySearchSessions, selectedHistoryId, setHistoryCache]);
 
   /**
    * 执行普通单会话删除或带版本复核的 Codex 关联删除。
@@ -15049,12 +15169,30 @@ export default function CodexFlowManagerUI() {
     openGitWorkbenchTabForProjectId(projectId);
   }, [openGitWorkbenchTabForProjectId, selectedHistoryDetailProject?.id]);
 
-  // 仅看收藏时再做一次本地过滤：覆盖取消收藏后的即时移除，以及索引增量事件推入的非收藏项。
-  const visibleHistorySessions = useMemo(
-    () => (historyFavoritesOnly ? historySessions.filter((session) => isHistoryFavorite(session)) : historySessions),
-    [historyFavoritesOnly, historySessions, isHistoryFavorite],
+  const matchedHistorySessions = useMemo(
+    () => {
+      if (!historySearchText) return historySessions;
+      const summary = activeHistorySearch?.sessions || [];
+      const local = activeHistorySearch?.summaryPending
+        ? historySessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT).filter((item) => matchesHistorySessionSummary(item, historySearchText)) : [];
+      if (!activeHistoryBodySearch?.sessions.length && !local.length) return summary;
+      const matches = new Map<string, HistorySession>();
+      for (const session of activeHistoryBodySearch?.sessions || []) matches.set(historySessionKey(session), session);
+      for (const session of local) matches.set(historySessionKey(session), session);
+      for (const session of summary) matches.set(historySessionKey(session), session);
+      return Array.from(matches.values()).sort(compareHistorySessions);
+    },
+    [historySessions, historySearchText, activeHistorySearch, activeHistoryBodySearch, HISTORY_PAGE_INITIAL_LIMIT],
   );
-  const historySessionTree = useMemo(() => buildHistorySessionTree(visibleHistorySessions), [visibleHistorySessions]);
+  // 仅看收藏时再做一次本地过滤，覆盖取消收藏后的即时移除。
+  const visibleHistorySessions = useMemo(
+    () => {
+      const sessions = historyFavoritesOnly ? matchedHistorySessions.filter(isHistoryFavorite) : matchedHistorySessions;
+      return historySearchText ? sessions.slice(0, HISTORY_SESSION_SEARCH_LIMIT) : sessions;
+    },
+    [historyFavoritesOnly, matchedHistorySessions, historySearchText, isHistoryFavorite],
+  );
+  const historySessionTree = useMemo(() => buildHistorySessionTree(showHistoryPanel ? visibleHistorySessions : []), [showHistoryPanel, visibleHistorySessions]);
 
   const timelineGroups = useMemo<HistoryTimelineGroup[]>(() => {
     const baseNow = historyNow;
@@ -15106,18 +15244,6 @@ export default function CodexFlowManagerUI() {
     return sorted;
   }, [historySessionTree, todayKey, monthFormatter, t, historyNow]);
 
-  const filteredTimelineGroups = useMemo(() => {
-    const q = historyQuery.trim().toLowerCase();
-    if (!q) return timelineGroups;
-    return timelineGroups.filter((g) => {
-      if ((g.label || '').toLowerCase().includes(q)) return true;
-      if ((g.latestTitle || '').toLowerCase().includes(q)) return true;
-      return g.sessions.some((s) => {
-        const node = historySessionTree.byId.get(String(s.id || '').trim().toLowerCase());
-        return !!node && historySessionTreeSome(node, (session) => sessionMatchesQuery(session, q));
-      });
-    });
-  }, [timelineGroups, historyQuery, sessionMatchesQuery, historySessionTree]);
   const historySessionById = useMemo(() => {
     const sessions = new Map<string, HistorySession>();
     for (const session of historySessions) sessions.set(String(session.id || "").trim().toLowerCase(), session);
@@ -15144,6 +15270,38 @@ export default function CodexFlowManagerUI() {
   ]), [selectedProject, t]);
   const activeHistoryScopeOption = historyScopeOptions.find((item) => item.value === historyScopeControlValue) || historyScopeOptions[historyScopeOptions.length - 1];
 
+  type HistorySidebarRow = { key: string; group: HistoryTimelineGroup } & (
+    { kind: "group"; expanded: boolean } |
+    { kind: "session"; node: HistorySessionTreeNode<HistorySession>; depth: number; treeExpanded: boolean }
+  );
+  const historySidebarScrollRef = useRef<HTMLDivElement | null>(null);
+  useLayoutEffect(() => {
+    if (historySidebarScrollRef.current) historySidebarScrollRef.current.scrollTop = 0;
+  }, [historySearchKey, showHistoryPanel]);
+  /** 保持行键稳定，让离屏行卸载后仍能复用已测量的高度。 */
+  const getHistorySidebarRowKey = useCallback((row: HistorySidebarRow) => row.key, []);
+  /** 分组标题和会话行的基础高度不同。 */
+  const estimateHistorySidebarRowHeight = useCallback((row: HistorySidebarRow) => row.kind === "group" ? 54 : 34, []);
+  const historySidebarRows = useMemo(() => {
+    const rows: HistorySidebarRow[] = [];
+    for (const group of timelineGroups) {
+      const expanded = !!historySearchText || (expandedGroups[group.key] ?? selectedHistoryDir === group.key);
+      rows.push({ kind: "group", key: `group:${group.key}`, group, expanded });
+      if (!expanded) continue;
+      for (const session of group.sessions) {
+        const node = historySessionTree.byId.get(String(session.id || "").trim().toLowerCase());
+        if (!node) continue;
+        const treeKey = String(node.session.id || "").trim().toLowerCase();
+        const treeExpanded = !!historySearchText || (expandedHistoryAgentTrees[treeKey] ?? historySessionTreeSome(node, (child) => child.id === selectedHistoryId));
+        rows.push({ kind: "session", key: `row:${historySessionKey(node.session)}`, group, node, depth: 0, treeExpanded });
+        if (!treeExpanded) continue;
+        for (const { node: child, depth } of flattenHistorySessionDescendants(node))
+          rows.push({ kind: "session", key: `row:${historySessionKey(child.session)}`, group, node: child, depth, treeExpanded: false });
+      }
+    }
+    return rows;
+  }, [timelineGroups, historySearchText, expandedGroups, selectedHistoryDir, historySessionTree, expandedHistoryAgentTrees, selectedHistoryId]);
+
   const HistorySidebar = (
     <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60">
       {/* Header with enhanced modern styling */}
@@ -15160,15 +15318,15 @@ export default function CodexFlowManagerUI() {
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-[var(--cf-text-muted)]" />
           <Input
             value={historyQuery}
+            maxLength={512}
             onChange={(e: React.ChangeEvent<HTMLInputElement | HTMLTextAreaElement>) => setHistoryQuery((e.target as any).value)}
             placeholder={t('history:searchPlaceholder') as string}
             title={t('history:searchPlaceholderHint') as string}
             className="h-9 min-w-0 rounded-apple border-[var(--cf-border)] bg-[var(--cf-surface-solid)] pl-9 pr-9 text-[13px] transition-all hover:border-[var(--cf-border-strong)] focus:border-[var(--cf-accent)]/40 focus:ring-4 focus:ring-[var(--cf-accent)]/10 dark:bg-slate-800/40"
             data-cf-hover-shortcuts-ignore="true"
             onKeyDown={(e: React.KeyboardEvent<any>) => {
-              if (e.key === 'Enter') {
-                void handleHistorySearchEnter();
-              }
+              if (e.key === 'Enter' && !e.nativeEvent.isComposing && historySearchText && visibleHistorySessions[0])
+                openHistorySidebarSession(visibleHistorySessions[0]);
             }}
           />
           <div className="absolute right-1 top-1/2 -translate-y-1/2">
@@ -15236,207 +15394,221 @@ export default function CodexFlowManagerUI() {
                     {t("history:favoritesOnly")}
                   </div>
                 </DropdownMenuItem>
+                <DropdownMenuItem
+                  className="flex items-center gap-2 px-2 py-1.5 text-[12px]"
+                  role="menuitemcheckbox"
+                  aria-checked={historyContentSearch}
+                  tabIndex={0}
+                  onKeyDown={(event) => {
+                    if (event.key === "Enter" || event.key === " ") {
+                      event.preventDefault();
+                      event.currentTarget.click();
+                    }
+                  }}
+                  onClick={() => setHistoryContentSearch((value) => !value)}
+                >
+                  <span className="flex h-4 w-4 shrink-0 items-center justify-center">
+                    {historyContentSearch ? <Check className="h-3.5 w-3.5 text-[var(--cf-accent)]" /> : null}
+                  </span>
+                  {t("history:searchContent")}
+                </DropdownMenuItem>
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
         </div>
       </div>
-      <ScrollArea className="history-scroll-area h-full min-h-0 min-w-0 px-2 pb-2">
+      <ScrollArea ref={historySidebarScrollRef} className="history-scroll-area relative h-full min-h-0 min-w-0 px-2 pb-2"
+        tabIndex={0}
+        aria-label={t("history:panelTitle") as string}
+        onScroll={(event) => continueHistoryBrowsing(event.currentTarget)}
+        onWheel={(event) => { if (event.deltaY > 0) continueHistoryBrowsing(event.currentTarget); }}
+        onKeyDown={(event) => {
+          if (event.target === event.currentTarget && ["ArrowDown", "PageDown", "End"].includes(event.key)) continueHistoryBrowsing(event.currentTarget);
+        }}
+      >
         <div className="min-w-0 space-y-1 pt-2">
-          {filteredTimelineGroups.map((g) => {
-            const inGroup = g.sessions;
-            const q = historyQuery.trim().toLowerCase();
-            const rootNodes = inGroup.flatMap((session) => {
-              const node = historySessionTree.byId.get(String(session.id || '').trim().toLowerCase());
-              return node ? [node] : [];
-            });
-            const matchingRoot = q
-              ? rootNodes.find((node) => historySessionTreeSome(node, (session) => sessionMatchesQuery(session, q))) || null
-              : null;
-            const target = matchingRoot?.session || inGroup[0] || null;
-            const latestLabel = target ? toLocalDisplayTime(target) : '';
-            const defaultExpanded = (!!q && !!matchingRoot) || selectedHistoryDir === g.key;
-            const expanded = (expandedGroups[g.key] ?? defaultExpanded);
-            const queryMatchesGroupLabel = !!q && (g.label || '').toLowerCase().includes(q);
-            const displayRoots = q && !queryMatchesGroupLabel
-              ? rootNodes.filter((node) => historySessionTreeSome(node, (session) => sessionMatchesQuery(session, q)))
-              : rootNodes;
-            const displayRows = displayRoots.flatMap((root) => {
-              const rootNode = root!;
-              const treeKey = String(rootNode.session.id || '').trim().toLowerCase();
-              const hasSelectedDescendant = historySessionTreeSome(rootNode, (session) => session.id === selectedHistoryId);
-              const hasQueryMatch = !!q && historySessionTreeSome(rootNode, (session) => sessionMatchesQuery(session, q));
-              const defaultTreeExpanded = hasSelectedDescendant || hasQueryMatch;
-              const treeExpanded = expandedHistoryAgentTrees[treeKey] ?? defaultTreeExpanded;
-              return [
-                { node: rootNode, depth: 0, treeExpanded },
-                ...(treeExpanded
-                  ? flattenHistorySessionDescendants(rootNode).map(({ node, depth }) => ({ node, depth, treeExpanded: false }))
-                  : []),
-              ];
-            });
-            const isSelectedGroup = selectedHistoryDir === g.key;
-            const groupShellClass = `min-w-0 rounded-xl bg-transparent overflow-hidden`;
-            const headerButtonClass = `group sticky -top-1 z-20 flex min-w-0 items-center gap-2 overflow-hidden px-2 py-1.5 w-full text-left border border-transparent outline-none focus:outline-none transition-colors ${
-              isSelectedGroup
-                ? 'bg-slate-100 border-slate-200/60 text-[var(--cf-text-primary)] font-medium dark:bg-slate-800/80 dark:border-slate-700 dark:text-[var(--cf-text-primary)]'
-                : 'bg-transparent text-[var(--cf-text-secondary)] hover:bg-slate-100 hover:border-slate-200/40 dark:hover:bg-slate-800/60 dark:hover:border-slate-600/30'
-            } rounded-lg`;
+          {historySearchText && (
+            <div className="space-y-1 px-2 py-1 text-xs text-[var(--cf-text-muted)]" role="status">
+              {!activeHistorySearch ? <div>{t("history:searchPending")}</div> : null}
+              {activeHistorySearch?.summaryPending ? <div>{t("history:searchSummaryPending")}</div> : null}
+              {activeHistorySearch?.error ? <div>{t("history:searchFailed")}</div> : null}
+              {historyContentSearch ? (
+                <div>{t(`history:searchContentStatus.${activeHistoryBodySearch?.bodyStatus ?? "pending"}`)}</div>
+              ) : null}
+              {!activeHistorySearch?.summaryPending && (!historyContentSearch || (activeHistoryBodySearch && activeHistoryBodySearch.bodyStatus !== "partial"))
+                && (activeHistorySearch?.searchLimited || activeHistoryBodySearch?.searchLimited || matchedHistorySessions.length > HISTORY_SESSION_SEARCH_LIMIT)
+                ? <div>{t("history:searchLimited")}</div> : null}
+            </div>
+          )}
+          <div className="[&_[data-history-virtual-key]]:!pb-0.5">
+            <VirtualizedList items={historySidebarRows} scrollContainerRef={historySidebarScrollRef}
+              viewportKey={historySearchKey} preserveItemPosition getItemKey={getHistorySidebarRowKey} getEstimatedItemHeight={estimateHistorySidebarRowHeight}
+              estimateItemHeight={34} overscan={220} renderItem={(row) => {
+              const g = row.group;
+              if (row.kind === "group") {
+                const { expanded } = row;
+                const target = g.sessions[0] || null;
+                const latestLabel = target ? toLocalDisplayTime(target) : '';
+                const isSelectedGroup = selectedHistoryDir === g.key;
+                const headerButtonClass = `group flex min-w-0 items-center gap-2 overflow-hidden px-2 py-1.5 w-full text-left border border-transparent outline-none focus:outline-none transition-colors ${
+                isSelectedGroup
+                  ? 'bg-slate-100 border-slate-200/60 text-[var(--cf-text-primary)] font-medium dark:bg-slate-800/80 dark:border-slate-700 dark:text-[var(--cf-text-primary)]'
+                  : 'bg-transparent text-[var(--cf-text-secondary)] hover:bg-slate-100 hover:border-slate-200/40 dark:hover:bg-slate-800/60 dark:hover:border-slate-600/30'
+                } rounded-lg`;
 
-            return (
-              <div key={g.key} className={groupShellClass}>
-                <button
-                  className={headerButtonClass}
-                  onClick={() => {
-                    setExpandedGroups((m) => ({ ...m, [g.key]: !expanded }));
-                  }}
-                >
-                  <div
-                    className="h-5 w-5 flex items-center justify-center rounded hover:bg-slate-200/50 dark:hover:bg-slate-700/50 shrink-0"
-                    aria-label={expanded ? (t('history:collapse') as string) : (t('history:expand') as string)}
-                    onClick={(e) => {
-                      e.stopPropagation();
+                return (
+                  <button
+                    className={headerButtonClass}
+                    disabled={!!historySearchText}
+                    aria-expanded={expanded}
+                    onClick={() => {
                       setExpandedGroups((m) => ({ ...m, [g.key]: !expanded }));
                     }}
                   >
-                    {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="font-medium max-w-full truncate" title={g.label}>
-                      {clampText(g.label, HISTORY_TITLE_MAX_CHARS)}
+                    <div
+                      className="h-5 w-5 flex items-center justify-center rounded hover:bg-slate-200/50 dark:hover:bg-slate-700/50 shrink-0"
+                      aria-label={historySearchText ? undefined : t(expanded ? 'history:collapse' : 'history:expand') as string}
+                      onClick={(e) => {
+                        if (historySearchText) return;
+                        e.stopPropagation();
+                        setExpandedGroups((m) => ({ ...m, [g.key]: !expanded }));
+                      }}
+                    >
+                      {expanded ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
                     </div>
-                    <div className="mt-0 block max-w-full truncate text-[11px] text-slate-500" title={g.latestRaw || latestLabel}>{latestLabel}</div>
-                  </div>
+                    <div className="flex-1 min-w-0">
+                      <div className="font-medium max-w-full truncate" title={g.label}>
+                        {clampText(g.label, HISTORY_TITLE_MAX_CHARS)}
+                      </div>
+                      <div className="mt-0 block max-w-full truncate text-[11px] text-slate-500" title={g.latestRaw || latestLabel}>{latestLabel}</div>
+                    </div>
 
-                </button>
-                {expanded && displayRows.length > 0 && (
-                  <div className="mt-0.5 min-w-0 space-y-0.5 pb-1 pl-2 pr-2">
-                    {displayRows.map(({ node, depth, treeExpanded }) => {
-                      const s = node.session;
-                      const sessionKey = String(s.filePath || s.id);
-                      const projectMatch = historySessionProjectMetaMap.get(sessionKey) || null;
-                      const anchor = historySessionDate(s);
-                      const absoluteLabel = anchor ? formatAsLocal(anchor) : timeFromFilename(s.filePath);
-                      const active = selectedHistoryId === s.id;
-                      const previewSource = s.preview || s.title || s.filePath || '';
-                      const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
-                      const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
-                      const relationship = s.providerId === "codex" ? s.codexRelationship : undefined;
-                      const relationParts = relationship?.kind === "subagent"
-                        ? [t('history:subagent'), relationship.agentRole, relationship.agentNickname].filter(Boolean)
-                        : [];
-                      const parentId = String(relationship?.parentThreadId || "").trim().toLowerCase();
-                      const parentSession = parentId ? historySessionById.get(parentId) : undefined;
-                      const parentLabel = parentSession
-                        ? (parentSession.preview || parentSession.title || parentSession.id)
-                        : (parentId ? `…${parentId.slice(-8)}` : "");
-                      const fromParentText = depth === 0 && relationship?.kind === "subagent" && parentLabel
-                        ? String(t('history:fromParent', { parent: parentLabel }))
-                        : "";
-                      const tooltip = [absoluteLabel, projectMatch?.projectName, previewSource].filter(Boolean).join('  ');
-                      const itemClass = `min-w-0 flex-1 overflow-hidden rounded px-2 py-0.5 text-left text-xs border outline-none focus:outline-none ${
-                        active
-                          ? 'bg-slate-200 border-slate-300 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100'
-                          : 'bg-transparent border-transparent text-slate-800 dark:text-slate-200 hover:bg-slate-100 hover:border-slate-200 dark:hover:bg-slate-900/40 dark:hover:border-slate-700'
-                      }`;
-                      const canToggleTree = depth === 0 && node.descendantCount > 0;
-                      const treeLabel = treeExpanded ? (t('history:collapse') as string) : (t('history:expand') as string);
-                      return (
-                        <div
-                          key={s.filePath || s.id}
-                          className="flex min-w-0 items-start gap-px"
-                          style={{ paddingLeft: `${depth > 0 ? 13 + Math.min(depth - 1, 5) * 12 : 0}px` }}
+                  </button>
+                );
+              }
+              const { node, depth, treeExpanded } = row;
+              const s = node.session;
+              const projectMatch = resolveHistorySessionProjectMatch(s);
+              const anchor = historySessionDate(s);
+              const absoluteLabel = anchor ? formatAsLocal(anchor) : timeFromFilename(s.filePath);
+              const active = selectedHistoryId === s.id;
+              const previewSource = s.preview || s.title || s.filePath || '';
+              const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
+              const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
+              const relationship = s.providerId === "codex" ? s.codexRelationship : undefined;
+              const relationParts = relationship?.kind === "subagent"
+                ? [t('history:subagent'), relationship.agentRole, relationship.agentNickname].filter(Boolean)
+                : [];
+              const parentId = String(relationship?.parentThreadId || "").trim().toLowerCase();
+              const parentSession = parentId ? historySessionById.get(parentId) : undefined;
+              const parentLabel = parentSession
+                ? (parentSession.preview || parentSession.title || parentSession.id)
+                : (parentId ? `…${parentId.slice(-8)}` : "");
+              const fromParentText = depth === 0 && relationship?.kind === "subagent" && parentLabel
+                ? String(t('history:fromParent', { parent: parentLabel }))
+                : "";
+              const tooltip = [absoluteLabel, projectMatch?.projectName, previewSource].filter(Boolean).join('  ');
+              const itemClass = `min-w-0 flex-1 overflow-hidden rounded px-2 py-0.5 text-left text-xs border outline-none focus:outline-none ${
+                active
+                  ? 'bg-slate-200 border-slate-300 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100'
+                  : 'bg-transparent border-transparent text-slate-800 dark:text-slate-200 hover:bg-slate-100 hover:border-slate-200 dark:hover:bg-slate-900/40 dark:hover:border-slate-700'
+              }`;
+              const canToggleTree = !historySearchText && depth === 0 && node.descendantCount > 0;
+              const treeLabel = treeExpanded ? (t('history:collapse') as string) : (t('history:expand') as string);
+              return (
+                <div
+                  key={s.filePath || s.id}
+                  className="flex min-w-0 items-start gap-px pr-2"
+                  style={{ paddingLeft: `${8 + (depth > 0 ? 13 + Math.min(depth - 1, 5) * 12 : 0)}px` }}
+                >
+                  {canToggleTree ? (
+                    <button
+                      type="button"
+                      className="flex h-3 w-3 shrink-0 self-center items-center justify-center rounded p-0 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
+                      title={treeLabel}
+                      aria-label={treeLabel}
+                      aria-expanded={treeExpanded}
+                      onClick={() => {
+                        const key = String(s.id || '').trim().toLowerCase();
+                        setExpandedHistoryAgentTrees((current) => ({ ...current, [key]: !treeExpanded }));
+                      }}
+                    >
+                      {treeExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
+                    </button>
+                  ) : null}
+                  <button
+                  data-cf-history-row-id={s.id}
+                  data-cf-history-group-key={g.key}
+                  onClick={() => openHistorySidebarSession(s, g.key)}
+                  onContextMenu={(e) => { e.preventDefault(); setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
+                  onMouseEnter={() => { hoveredHistoryShortcutRef.current = { item: s, groupKey: g.key }; }}
+                  onMouseLeave={() => {
+                    const cur = hoveredHistoryShortcutRef.current;
+                    if (cur?.item?.id === s.id) hoveredHistoryShortcutRef.current = null;
+                  }}
+                  className={itemClass}
+                  title={tooltip}
+                >
+                  <div className="flex min-w-0 items-center justify-between gap-2 overflow-hidden">
+                    <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+                      {providerIconSrc ? <img src={providerIconSrc} className="h-3.5 w-3.5 shrink-0 opacity-90" alt={s.providerId} /> : null}
+                      <div className="min-w-0 flex-1">
+                        <span
+                          className={`block min-w-0 truncate text-sm leading-5 ${active ? 'text-slate-900 dark:text-slate-50 font-medium' : 'text-slate-800 dark:text-slate-200'}`}
+                          title={previewSource || absoluteLabel || '--'}
                         >
-                          {canToggleTree ? (
-                            <button
-                              type="button"
-                              className="flex h-3 w-3 shrink-0 self-center items-center justify-center rounded p-0 text-slate-500 transition-colors hover:bg-slate-100 hover:text-slate-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                              title={treeLabel}
-                              aria-label={treeLabel}
-                              aria-expanded={treeExpanded}
-                              onClick={() => {
-                                const key = String(s.id || '').trim().toLowerCase();
-                                setExpandedHistoryAgentTrees((current) => ({ ...current, [key]: !treeExpanded }));
-                              }}
-                            >
-                              {treeExpanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
-                            </button>
-                          ) : null}
-                          <button
-                          data-cf-history-row-id={s.id}
-                          data-cf-history-group-key={g.key}
-                          onClick={() => { void openHistorySession(s, g.key); }}
-                          onContextMenu={(e) => { e.preventDefault(); setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
-                          onMouseEnter={() => { hoveredHistoryShortcutRef.current = { item: s, groupKey: g.key }; }}
-                          onMouseLeave={() => {
-                            const cur = hoveredHistoryShortcutRef.current;
-                            if (cur?.item?.id === s.id) hoveredHistoryShortcutRef.current = null;
-                          }}
-                          className={itemClass}
-                          title={tooltip}
-                        >
-                          <div className="flex min-w-0 items-center justify-between gap-2 overflow-hidden">
-                            <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                              {providerIconSrc ? <img src={providerIconSrc} className="h-3.5 w-3.5 shrink-0 opacity-90" alt={s.providerId} /> : null}
-                              <div className="min-w-0 flex-1">
-                                <span
-                                  className={`block min-w-0 truncate text-sm leading-5 ${active ? 'text-slate-900 dark:text-slate-50 font-medium' : 'text-slate-800 dark:text-slate-200'}`}
-                                  title={previewSource || absoluteLabel || '--'}
-                                >
-                                  {previewSource || absoluteLabel || '--'}
-                                </span>
-                                {relationParts.length > 0 && (
-                                  <span className="mt-0.5 inline-block max-w-full truncate rounded border border-slate-200 bg-slate-50 px-1 text-[10px] leading-4 text-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-400">
-                                    {relationParts.join(' · ')}
-                                  </span>
-                                )}
-                                {relationship?.kind === "subagent" && fromParentText ? (
-                                  <span className="block min-w-0 truncate text-[10px] leading-4 text-slate-500 dark:text-slate-400" title={fromParentText}>
-                                    {fromParentText}
-                                  </span>
-                                ) : null}
-                                {shouldShowHistoryProjectLabel && projectMatch?.projectName ? (
-                                  <span
-                                    className={`block min-w-0 truncate text-[10px] leading-4 ${active ? 'text-slate-600 dark:text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}
-                                    title={projectMatch.projectName}
-                                  >
-                                    {projectMatch.projectName}
-                                  </span>
-                                ) : null}
-                              </div>
-                            </div>
-                            {isHistoryFavorite(s) ? (
-                              <Star className="h-3 w-3 shrink-0 fill-current text-slate-400 dark:text-slate-500" aria-label={t('history:favorited') as string} />
-                            ) : null}
-                            <span
-                              className={`max-w-[4.75rem] shrink-0 truncate text-right text-[11px] ${active ? 'text-slate-600 dark:text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}
-                              title={relativeLabel}
-                            >
-                              {relativeLabel}
-                            </span>
-                          </div>
-                        </button>
-                        </div>
-                      );
-                    })}
+                          {previewSource || absoluteLabel || '--'}
+                        </span>
+                        {relationParts.length > 0 && (
+                          <span className="mt-0.5 inline-block max-w-full truncate rounded border border-slate-200 bg-slate-50 px-1 text-[10px] leading-4 text-slate-500 dark:border-slate-600 dark:bg-slate-800 dark:text-slate-400">
+                            {relationParts.join(' · ')}
+                          </span>
+                        )}
+                        {relationship?.kind === "subagent" && fromParentText ? (
+                          <span className="block min-w-0 truncate text-[10px] leading-4 text-slate-500 dark:text-slate-400" title={fromParentText}>
+                            {fromParentText}
+                          </span>
+                        ) : null}
+                        {shouldShowHistoryProjectLabel && projectMatch?.projectName ? (
+                          <span
+                            className={`block min-w-0 truncate text-[10px] leading-4 ${active ? 'text-slate-600 dark:text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}
+                            title={projectMatch.projectName}
+                          >
+                            {projectMatch.projectName}
+                          </span>
+                        ) : null}
+                        {bodyMatchedHistorySessions.has(historySessionPageCursor(s).key) ? (
+                          <span className="block truncate text-[10px] leading-4 text-[var(--cf-accent)]">{t("history:searchContentMatch")}</span>
+                        ) : null}
+                      </div>
+                    </div>
+                    {isHistoryFavorite(s) ? (
+                      <Star className="h-3 w-3 shrink-0 fill-current text-slate-400 dark:text-slate-500" aria-label={t('history:favorited') as string} />
+                    ) : null}
+                    <span
+                      className={`max-w-[4.75rem] shrink-0 truncate text-right text-[11px] ${active ? 'text-slate-600 dark:text-slate-400' : 'text-slate-500 dark:text-slate-400'}`}
+                      title={relativeLabel}
+                    >
+                      {relativeLabel}
+                    </span>
                   </div>
-                )}
-              </div>
-            );
-          })}
-          {historySessions.length > 0 && historyHasMore && (
+                </button>
+                </div>
+              );
+            }} />
+          </div>
+          {!historySearchText && historyHasMore && (
             <div className="px-2 py-1">
-              <Button
-                variant="outline"
-                className="w-full h-8 text-xs"
-                disabled={historyLoadingMore}
-                onClick={() => { void loadMoreHistorySessions(); }}
-              >
-                {historyLoadingMore ? (t("history:loading", "加载中…") as string) : (t("history:loadMore", "加载更多历史") as string)}
-              </Button>
+              {historyLoadMoreFailed ? (
+                <Button variant="outline" className="w-full h-8 text-xs" onClick={() => { void loadMoreHistorySessions(); }}>
+                  {t("history:retryLoadMore")}
+                </Button>
+              ) : <div role="status" className="py-1 text-center text-xs text-[var(--cf-text-muted)]">
+                {t(historyLoadingMore ? "history:loading" : "history:scrollForMore")}
+              </div>}
             </div>
           )}
-          {visibleHistorySessions.length === 0 && !historyLoading && (
+          {!historySearchText && visibleHistorySessions.length === 0 && !historyLoading && (
             <div className="px-4 py-8 text-center">
               <div className="mb-3 flex justify-center">
                 <div className="p-3 rounded-xl bg-slate-100/60 dark:bg-slate-800/60">
@@ -15452,7 +15624,8 @@ export default function CodexFlowManagerUI() {
               ) : null}
             </div>
           )}
-          {visibleHistorySessions.length > 0 && historyQuery.trim().length > 0 && filteredTimelineGroups.length === 0 && (
+          {historySearchText && activeHistorySearch && !activeHistorySearch.error && !activeHistorySearch.summaryPending
+            && (!historyContentSearch || (activeHistoryBodySearch && activeHistoryBodySearch.bodyStatus !== "partial")) && visibleHistorySessions.length === 0 && (
             <div className="px-4 py-8 text-center">
               <div className="mb-3 flex justify-center">
                 <div className="p-3 rounded-xl bg-slate-100/60 dark:bg-slate-800/60">
@@ -15460,18 +15633,6 @@ export default function CodexFlowManagerUI() {
                 </div>
               </div>
               <div className="text-sm text-[var(--cf-text-muted)] font-apple-medium">{t('history:noMatch')}</div>
-              {historyHasMore && (
-                <div className="mt-3">
-                  <Button
-                    variant="outline"
-                    className="h-8 text-xs"
-                    disabled={historyLoadingMore}
-                    onClick={() => { void ensureHistoryMatchLoaded(historyQuery); }}
-                  >
-                    {historyLoadingMore ? (t("history:loading", "加载中…") as string) : (t("history:loadMoreAndSearch", "继续加载并搜索") as string)}
-                  </Button>
-                </div>
-              )}
             </div>
           )}
         </div>
@@ -15668,6 +15829,7 @@ export default function CodexFlowManagerUI() {
                     <HistoryDetail
                       sessions={historySessions}
                       selectedHistoryId={selectedHistoryId}
+                      searchRequest={historyDetailSearchRequest}
                       historyDetailRefreshNonce={historyDetailRefreshNonce}
                       projectWinPath={selectedHistoryDetailProject?.winPath}
                       onOpenGit={selectedHistoryDetailProject ? openSelectedHistoryGitWorkbench : undefined}
@@ -19664,9 +19826,10 @@ function mergeHistoryTypeFilterSelection(current: Record<string, boolean>, defau
   return next;
 }
 
-function HistoryDetail({ sessions, selectedHistoryId, historyDetailRefreshNonce, projectWinPath, onOpenGit, layoutMode, canSplitLayout, onLayoutModeChange, scrollStateKey, scrollProgress, onScrollProgressChange, scrollToBottomRequest, onScrollToBottomRequestHandled, onBack, onResume, onResumeExternal, getResumeShellLabel }: {
+function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDetailRefreshNonce, projectWinPath, onOpenGit, layoutMode, canSplitLayout, onLayoutModeChange, scrollStateKey, scrollProgress, onScrollProgressChange, scrollToBottomRequest, onScrollToBottomRequestHandled, onBack, onResume, onResumeExternal, getResumeShellLabel }: {
   sessions: HistorySession[];
   selectedHistoryId: string | null;
+  searchRequest?: { sessionId: string; query: string } | null;
   historyDetailRefreshNonce: number;
   projectWinPath?: string;
   onOpenGit?: () => void;
@@ -19747,6 +19910,9 @@ function HistoryDetail({ sessions, selectedHistoryId, historyDetailRefreshNonce,
     setExpandedActivityIds(new Set());
     setTypeFilter({});
   }, [selectedHistoryId]);
+  useEffect(() => {
+    if (searchRequest && searchRequest.sessionId === selectedHistoryId) setDetailSearchInput(searchRequest.query);
+  }, [searchRequest, selectedHistoryId]);
 
   const detailSession = selectedLocalSession || selectedSession;
   const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === "codex");

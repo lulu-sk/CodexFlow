@@ -17,6 +17,7 @@ import { createHistoryImageContent, extractImagePathCandidatesFromText } from '.
 import { deriveGeminiProjectHashCandidatesFromPath, extractGeminiProjectHashFromPath } from './agentSessions/gemini/parser';
 import { filterCodexHistoryPreviewText } from './agentSessions/shared/preview';
 import { normalizeDirKeyScopeValue, pathMatchesDirKeyScope, tidyPathCandidate } from "./agentSessions/shared/path";
+import { findHistoryPageStart, type HistoryPageCursor } from "./agentSessions/shared/sessionPagination";
 import { extractCodexSessionRelationship, type CodexSessionRelationship } from "./codexSessionRelations";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
 import { isCodexHistoryFile, openCodexFileStream, openCodexHistorySource, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
@@ -844,7 +845,7 @@ export async function computeHistoryRoots(_historyRoot?: string): Promise<string
 /**
  * 中文说明：列出归属于当前项目的 Codex 历史摘要，并生成可搜索的标题/预览。
  */
-export async function listHistory(project: { wslPath?: string; winPath?: string }, opts?: { historyRoot?: string; limit?: number; offset?: number }): Promise<HistorySummary[]> {
+export async function listHistory(project: { wslPath?: string; winPath?: string }, opts?: { historyRoot?: string; limit?: number; offset?: number; after?: HistoryPageCursor }): Promise<HistorySummary[]> {
   const projectWslPath = project.wslPath || '';
   const projectWinPath = project.winPath || '';
   const rootOriginal = opts?.historyRoot || defaultHistoryRoot();
@@ -922,9 +923,8 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
           logDebug(`cache-pruned removed=${hit.list.length - pruned.length}`);
         } catch {}
       }
-      const sliced = (opts?.offset || opts?.limit)
-        ? pruned.slice(opts.offset || 0, (opts.offset || 0) + (opts.limit || pruned.length))
-        : pruned.slice();
+      const offset = opts?.after ? findHistoryPageStart(pruned, opts.after) : opts?.offset || 0;
+      const sliced = pruned.slice(offset, opts?.limit ? offset + opts.limit : undefined);
       return sliced.map((entry) => {
         const shell = entry.runtimeShell && entry.runtimeShell !== 'unknown' ? entry.runtimeShell : detectRuntimeShell(entry.filePath);
         return { ...entry, runtimeShell: shell };
@@ -1326,7 +1326,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
     }
   }
   const finalList = selectCurrentHistorySummaries(summaries);
-  const off = opts?.offset || 0;
+  const off = opts?.after ? findHistoryPageStart(finalList, opts.after) : opts?.offset || 0;
   const end = opts?.limit ? off + (opts!.limit) : undefined;
   const sliced = finalList.slice(off, end);
   // Save cache for fast-path next time
