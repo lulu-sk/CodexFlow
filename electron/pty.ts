@@ -513,13 +513,17 @@ export class PTYManager {
    * 打开一个 PTY 会话。
    * - 允许通过 opts.terminal 覆盖全局 settings.terminal，用于实现 Provider 级别环境隔离。
    */
-  async openWSLConsole(opts: { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string> }): Promise<PtyOpenResult> {
+  async openWSLConsole(opts: {
+    terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
+    startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
+    prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
+  }): Promise<PtyOpenResult> {
     const distro = opts.distro || 'Ubuntu-22.04';
     const wslPath = opts.wslPath || '~';
     const winPath = String(opts.winPath || '').trim();
     const cols = opts.cols || 80;
     const rows = opts.rows || 24;
-    const startupCmd = opts.startupCmd || '';
+    let startupCmd = opts.startupCmd || '';
     const preferBundledConpty = String(opts.env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
     let startupNotice = "";
     let fallbackReason: string | undefined;
@@ -535,17 +539,19 @@ export class PTYManager {
     /**
      * 在刷新系统环境后应用会话覆盖、代理开关与终端能力，回退终端也遵循同一规则。
      */
-    const prepareEnvironment = (base: NodeJS.ProcessEnv): Record<string, string> => {
-      const clean = sanitizeInheritedTerminalColorEnvironment(base as Record<string, string>);
+    const prepareEnvironment = async (base: NodeJS.ProcessEnv, terminal: TerminalMode): Promise<Record<string, string>> => {
+      const launch = opts.prepareLaunch ? await opts.prepareLaunch(terminal, base) : undefined;
+      if (launch) startupCmd = launch.startupCmd;
+      const clean = sanitizeInheritedTerminalColorEnvironment((launch?.env ?? base) as Record<string, string>);
       const merged = mergeExtraEnv(clean, opts.env);
       const filtered = terminalProxyEnabled ? merged : stripTerminalProxyEnvironment(merged);
       return applyTerminalCapabilityEnvironment(filtered, terminalCapabilities);
     };
     let termMode = (opts.terminal || settings.getSettings().terminal || 'wsl');
-    let baseEnvironment = { ...process.env };
+    let baseEnvironment = { ...(opts.baseEnvironment ?? process.env) };
     if (os.platform() === 'win32' && (termMode === 'windows' || termMode === 'pwsh' || termMode === 'cmd'))
       baseEnvironment = await refreshWindowsEnvironment(baseEnvironment);
-    let env = prepareEnvironment(baseEnvironment);
+    let env = await prepareEnvironment(baseEnvironment, termMode);
     const capabilityEnvKeys: string[] = [];
     if (terminalCapabilities.normalizeTerm && String(env.TERM || "").trim())
       capabilityEnvKeys.push("TERM");
@@ -620,7 +626,7 @@ export class PTYManager {
         proc = wslPty;
         dlog(`[pty] WSL ConPTY backend=${wslPty.backend} host=isolated`);
       } catch (error: any) {
-        env = prepareEnvironment(await refreshWindowsEnvironment({ ...process.env }));
+        env = await prepareEnvironment(await refreshWindowsEnvironment({ ...(opts.baseEnvironment ?? process.env) }), 'windows');
         const resolved = resolveWindowsShell('windows');
         termMode = 'windows';
         fallbackReason = 'wsl_spawn_failed';

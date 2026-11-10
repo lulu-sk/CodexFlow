@@ -7432,6 +7432,7 @@ export default function CodexFlowManagerUI() {
   const [codexCmd, setCodexCmd] = useState("codex");
   // Claude Code：是否读取 agent-*.jsonl 等不推荐历史（仅影响历史索引/预览）。
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(false);
+  const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   // 网络代理设置（用于设置对话框初始值与回显）
   const [networkPrefs, setNetworkPrefs] = useState<NetworkPrefs>({ proxyEnabled: true, terminalProxyEnabled: true, proxyMode: "system", proxyUrl: "", noProxy: "" });
   // ChatGPT/Codex：是否启用“记录账号”（用于自动备份与快速切换）
@@ -8856,6 +8857,7 @@ export default function CodexFlowManagerUI() {
             trueColor: (s as any)?.terminalCapabilities?.trueColor === true,
           });
           setClaudeCodeReadAgentHistory(!!(s as any)?.claudeCode?.readAgentHistory);
+          setClaudeCodeDisableNonessentialTraffic(s.claudeCode?.disableNonessentialTraffic !== false);
           setMultiInstanceEnabled(!!(s as any)?.experimental?.multiInstanceEnabled);
           // git worktree：默认开启自动提交与规则文件复制
           try { setGitWorktreeAutoCommitEnabled(((s as any)?.gitWorktree?.autoCommitEnabled) !== false); } catch {}
@@ -15065,6 +15067,7 @@ export default function CodexFlowManagerUI() {
 	        distro: visibleExecEnv.distro,
 	        startupCmd,
 	        title: getProviderLabel(providerId),
+	        providerId,
 	      });
 	      if (!(res && res.ok)) throw new Error(res?.error || 'failed');
       return true;
@@ -16161,6 +16164,7 @@ export default function CodexFlowManagerUI() {
 	                        distro: prepared.env.distro,
 	                        startupCmd: prepared.startupCmd,
 	                        title: getProviderLabel(activeProviderId),
+	                        providerId: activeProviderId,
 	                      });
 	                      if (!(res && res.ok)) throw new Error(res?.error || 'failed');
 	                    } catch (e) {
@@ -18732,6 +18736,7 @@ export default function CodexFlowManagerUI() {
           terminalTheme,
           terminalCapabilities,
           claudeCodeReadAgentHistory,
+          claudeCodeDisableNonessentialTraffic,
           gitWorktree: {
             gitPath: gitWorktreeGitPath,
             externalGitToolId: gitWorktreeExternalGitToolId,
@@ -18806,7 +18811,10 @@ export default function CodexFlowManagerUI() {
               terminalFontFamily: nextFontFamily,
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
-              claudeCode: { readAgentHistory: nextClaudeAgentHistory },
+              claudeCode: {
+                readAgentHistory: nextClaudeAgentHistory,
+                disableNonessentialTraffic: v.claudeCodeDisableNonessentialTraffic,
+              },
             });
           } catch (e) { console.warn('settings.update failed', e); }
           try {
@@ -18842,6 +18850,7 @@ export default function CodexFlowManagerUI() {
           setTerminalTheme(nextTerminalTheme);
           setTerminalCapabilities(nextTerminalCapabilities);
           setClaudeCodeReadAgentHistory(nextClaudeAgentHistory);
+          setClaudeCodeDisableNonessentialTraffic(v.claudeCodeDisableNonessentialTraffic);
           setGitWorktreeAutoCommitEnabled(nextGitWorktreeAutoCommitEnabled);
           setGitWorktreeCopyRulesOnCreate(nextGitWorktreeCopyRulesOnCreate);
           setGitWorktreeGitPath(nextGitWorktreeGitPath);

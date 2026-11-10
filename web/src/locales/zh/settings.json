@@ -124,6 +124,10 @@
     "claudeCode": {
       "title": "Claude Code",
       "desc": "控制从 ~/.claude 读取会话历史的过滤规则。",
+      "disableNonessentialTraffic": {
+        "label": "关闭 Claude Code 的非必要联网",
+        "desc": "默认开启。关闭使用统计、错误上报、远程控制、反馈命令（如 /feedback）和会话体验问卷。正常对话仍会联网，CodexFlow 会单独检查并安装更新。仅对本应用新启动的 Claude Code 会话生效；取消勾选后，下一次启动沿用原有配置。"
+      },
       "readAgentHistory": {
         "label": "读取 ClaudeCode Agent 历史记录（不推荐）",
         "desc": "启用后将解析 agent-*.jsonl 等文件以及仅包含助手输出的记录；可能带来噪声并影响性能。"

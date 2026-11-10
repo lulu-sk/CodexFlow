@@ -21,6 +21,12 @@ export function normalizeTerminal(raw: unknown): TerminalMode {
   return "wsl";
 }
 
+/** 为 Windows 原生进程保留参数边界；普通选项不能强制加引号。 */
+export function quoteWindowsNativeArgument(value: string): string {
+  if (value && !/[\s"]/.test(value)) return value;
+  return '"' + value.replace(/(\\*)"/g, '$1$1\\"').replace(/\\+$/, '$&$&') + '"';
+}
+
 const PWSH_CACHE_TTL_MS = 10_000;
 const PWSH_CANDIDATES = [
   "pwsh.exe",

@@ -66,12 +66,13 @@ function execWslWithTimeoutAsync(
   args: string[],
   timeoutMs: number,
   allowErrorOutput = false,
+  env?: NodeJS.ProcessEnv,
 ): Promise<{ stdout: string; stderr: string }> {
   return new Promise((resolve, reject) => {
     execFile(
       "wsl.exe",
       args,
-      { windowsHide: true, timeout: Math.max(1000, timeoutMs), maxBuffer: 16 * 1024 * 1024 },
+      { env, windowsHide: true, timeout: Math.max(1000, timeoutMs), maxBuffer: 16 * 1024 * 1024 },
       (err, stdout, stderr) => {
         if (err && (!allowErrorOutput || !String(stdout ?? "").trim())) return reject(err);
         resolve({
@@ -163,9 +164,12 @@ function resolveBundledClaudeCaptureScriptPath(): string | null {
   return null;
 }
 
+type PrepareUsageLaunch = (command: string) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
+
 /** 在当前 WSL 发行版启动独立终端会话并抓取官方用量界面。 */
 async function runClaudeUsageCaptureWslAsync(
   distro?: string,
+  prepareLaunch?: PrepareUsageLaunch,
   timeoutMs = 30_000,
 ): Promise<ClaudeUsageSnapshot | null> {
   if (os.platform() !== "win32") return null;
@@ -184,9 +188,9 @@ async function runClaudeUsageCaptureWslAsync(
     `bash ${shEscape(scriptWsl)}`,
   ].join(" ");
 
-  const args = distro ? ["-d", distro, "--", "sh", "-lc", cmd] : ["--", "sh", "-lc", cmd];
-
-  const { stdout } = await execWslWithTimeoutAsync(args, timeoutMs, true);
+  const launch = await prepareLaunch?.(cmd);
+  const args = [...(distro ? ["-d", distro] : []), "--", launch ? "bash" : "sh", "-lc", launch?.startupCmd ?? cmd];
+  const { stdout } = await execWslWithTimeoutAsync(args, timeoutMs, true, launch?.env);
   const text = String(stdout ?? "").trim();
   if (!text) return null;
   const obj = JSON.parse(text) as any;
@@ -233,7 +237,7 @@ async function runClaudeUsageCaptureWslAsync(
 /**
  * 优先读取官方实时用量，仅复用相同凭据的短时成功缓存；WSL 下保留终端抓取兜底。
  */
-export async function getClaudeUsageSnapshotAsync(env: ProviderRuntimeEnv): Promise<ClaudeUsageSnapshot> {
+export async function getClaudeUsageSnapshotAsync(env: ProviderRuntimeEnv, prepareLaunch?: PrepareUsageLaunch): Promise<ClaudeUsageSnapshot> {
   return perfLogger.time("[claude] usage snapshot", async () => {
     const terminal = env.terminal;
     let apiError: unknown = null;
@@ -258,7 +262,7 @@ export async function getClaudeUsageSnapshotAsync(env: ProviderRuntimeEnv): Prom
       }
     } else lastVerifiedUsage = null;
     if (terminal === "wsl") {
-      const viaScript = await runClaudeUsageCaptureWslAsync(env.distro).catch((e) => {
+      const viaScript = await runClaudeUsageCaptureWslAsync(env.distro, prepareLaunch).catch((e) => {
         // 脚本错误直接向上抛（用于 UI 显示）
         throw e;
       });

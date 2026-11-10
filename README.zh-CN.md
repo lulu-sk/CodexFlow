@@ -87,6 +87,8 @@
 ### 6) 设置与引擎（Codex、Claude、Gemini、Antigravity CLI、Grok Build、自定义引擎）
 ![设置与引擎](assets/screenshots/settings-engines.png)
 
+Claude Code 默认关闭由 CodexFlow 启动的会话的非必要联网。这个选项可在 Claude Code 引擎设置中取消，不会改动外部终端的配置。启用时，CodexFlow 会在 Claude Code 空闲时用原安装渠道后台更新；如果和外部终端共用一套安装，下次启动都会使用更新后的版本。
+
 ---
 
 ## 🚀 快速开始

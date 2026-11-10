@@ -115,6 +115,8 @@ export type ProviderId = string;
 export type ClaudeCodeSettings = {
   /** 是否读取 Claude Code 的 Agent 历史（agent-*.jsonl 等，不推荐）。 */
   readAgentHistory?: boolean;
+  /** 是否关闭由 CodexFlow 启动的会话的非必要联网。 */
+  disableNonessentialTraffic?: boolean;
 };
 
 export type ProviderItem = {
@@ -284,6 +286,7 @@ const LEGACY_CODEX_AUTO_CONTINUE_ERROR_KINDS_V2: Required<CodexErrorHandlingSett
 ];
 const DEFAULT_CLAUDE_CODE: ClaudeCodeSettings = {
   readAgentHistory: false,
+  disableNonessentialTraffic: true,
 };
 const DEFAULT_THEME: ThemeSetting = 'system';
 const DEFAULT_TERMINAL_THEME: TerminalThemeId = 'campbell';
@@ -520,6 +523,7 @@ function normalizeClaudeCodeSettings(raw: unknown): ClaudeCodeSettings {
     const obj = raw && typeof raw === 'object' ? (raw as any) : {};
     return {
       readAgentHistory: obj.readAgentHistory === true,
+      disableNonessentialTraffic: obj.disableNonessentialTraffic !== false,
     };
   } catch {
     return { ...DEFAULT_CLAUDE_CODE };
@@ -799,6 +803,8 @@ export function updateSettings(partial: Partial<AppSettings>) {
       if (patch && typeof patch === "object")
         (mergedRaw as any).terminalCapabilities = { ...current, ...patch };
     } catch {}
+    if (partial.claudeCode && typeof partial.claudeCode === "object")
+      mergedRaw.claudeCode = { ...cur.claudeCode, ...partial.claudeCode };
     // 对 network 做浅层合并，避免只更新一个代理开关时覆盖其它网络偏好。
     try {
       const curNetwork = (cur as any)?.network && typeof (cur as any).network === "object" ? (cur as any).network : {};
