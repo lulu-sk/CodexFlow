@@ -24,7 +24,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
-import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
+import { isNewerCodexRollout, openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
 import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
 import {
   extractCodexSessionRelationship,
@@ -71,6 +71,63 @@ type PersistIndex = {
   files: Record<string, { sig: FileSig; summary: IndexSummary }>; // filePath -> summary
   savedAt: number;
 };
+
+const codexFileKeysByIndex = new WeakMap<PersistIndex, Map<string, string | Set<string>>>();
+
+/** 使用与列表去重一致的会话编号，兼容旧摘要没有引擎字段的情况。 */
+function codexIndexId(summary?: IndexSummary): string {
+  return summary && (!summary.providerId || summary.providerId === "codex")
+    ? String(summary.id || "").trim().toLowerCase() : "";
+}
+
+/** 普通会话只保存一个路径键，有多个记录版本时才分配集合。 */
+function addCodexFileKey(keys: Map<string, string | Set<string>>, id: string, key: string): void {
+  const previous = keys.get(id);
+  if (previous instanceof Set) previous.add(key);
+  else keys.set(id, previous && previous !== key ? new Set([previous, key]) : key);
+}
+
+/** 同步维护文件记录和已建立的 Codex 编号映射。 */
+function writeIndexedFile(ix: PersistIndex, key: string, entry?: PersistIndex["files"][string]): void {
+  const keys = codexFileKeysByIndex.get(ix);
+  if (keys) {
+    const before = codexIndexId(ix.files[key]?.summary);
+    const after = codexIndexId(entry?.summary);
+    if (before !== after) {
+      const previous = keys.get(before);
+      if (previous instanceof Set) {
+        previous.delete(key);
+        if (previous.size === 1) keys.set(before, previous.values().next().value!);
+      } else if (previous === key) keys.delete(before);
+      if (after) addCodexFileKey(keys, after, key);
+    }
+  }
+  if (entry) ix.files[key] = entry;
+  else delete ix.files[key];
+}
+
+/** 增量事件只查该会话的记录版本，列表真正被读取时再全量排序。 */
+function getCurrentIndexedCodexSummary(ix: PersistIndex, id: string): IndexSummary | undefined {
+  const normalizedId = String(id || "").trim().toLowerCase();
+  if (!normalizedId) return undefined;
+  let keys = codexFileKeysByIndex.get(ix);
+  if (!keys) {
+    keys = new Map();
+    for (const key of Object.keys(ix.files)) {
+      const indexedId = codexIndexId(ix.files[key]?.summary);
+      if (indexedId) addCodexFileKey(keys, indexedId, key);
+    }
+    codexFileKeysByIndex.set(ix, keys);
+  }
+  const matches = keys.get(normalizedId);
+  let current: IndexSummary | undefined;
+  if (typeof matches === "string") current = ix.files[matches]?.summary;
+  else if (matches) for (const key of matches) {
+    const summary = ix.files[key]?.summary;
+    if (summary && (!current || isNewerCodexRollout(summary, current))) current = summary;
+  }
+  return current && normalizeIndexedSummary(current);
+}
 
 type PersistDetails = {
   version: string;
@@ -748,13 +805,13 @@ async function observeHistoryFile(providerId: ProviderId, filePath: string): Pro
     }
   }
   if (!anchor || !shouldIndexProviderFile(providerId, anchor)) return null;
-  const stat = await fsp.stat(anchor).catch(() => null as fs.Stats | null);
+  const stat = await statOptionalHistoryFile(anchor);
   if (!stat?.isFile()) return null;
   let auxMtimeMs = 0;
   let auxSize = 0;
   if (providerId === "antigravity" || providerId === "grok") {
     const auxPath = providerId === "antigravity" ? `${anchor}-wal` : path.join(path.dirname(anchor), "updates.jsonl");
-    const auxStat = await fsp.stat(auxPath).catch(() => null as fs.Stats | null);
+    const auxStat = await statOptionalHistoryFile(auxPath);
     if (auxStat?.isFile()) {
       auxMtimeMs = Number(auxStat.mtimeMs || 0);
       auxSize = Number(auxStat.size || 0);
@@ -771,6 +828,15 @@ async function observeHistoryFile(providerId: ProviderId, filePath: string): Pro
     },
     effectiveMtimeMs: Math.max(Number(stat.mtimeMs || 0), auxMtimeMs),
   };
+}
+
+/** 权限和网络错误需要重试，不能当成文件不存在。 */
+async function statOptionalHistoryFile(filePath: string): Promise<fs.Stats | null> {
+  try { return await fsp.stat(filePath); }
+  catch (error) {
+    if (["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code))) return null;
+    throw error;
+  }
 }
 
 /**
@@ -827,7 +893,7 @@ async function upsertIndexedFile(
       if (!isCurrent()) return "retry";
       const existed = !!ix.files[k] || !!det.files[k];
       try { getDetailsCache().delete(k); } catch {}
-      delete ix.files[k];
+      writeIndexedFile(ix, k);
       delete det.files[k];
       if (existed) {
         ix.savedAt = Date.now();
@@ -848,7 +914,7 @@ async function upsertIndexedFile(
     || (providerId === "antigravity" && (details as any).shadowed === true)) {
     const existed = !!ix.files[k] || !!det.files[k];
     try { getDetailsCache().delete(k); } catch {}
-    if (ix.files[k]) delete ix.files[k];
+    writeIndexedFile(ix, k);
     if (det.files[k]) delete det.files[k];
     if (existed) {
       ix.savedAt = Date.now();
@@ -863,15 +929,16 @@ async function upsertIndexedFile(
   const slimDetails = stripDetailsForPersist(details);
   try { getDetailsCache().delete(k); } catch {}
   det.files[k] = { sig, details: slimDetails };
-  ix.files[k] = { sig, summary: buildIndexSummary(providerId, before.filePath, details) };
-  if (providerId === "codex") ix.files[k].summary.codexHistoryResolved = true;
+  const summary = buildIndexSummary(providerId, before.filePath, details);
+  if (providerId === "codex") summary.codexHistoryResolved = true;
+  writeIndexedFile(ix, k, { sig, summary });
   ix.savedAt = Date.now();
   det.savedAt = Date.now();
   saveIndex(ix);
   saveDetails(det);
   const item = providerId === "codex"
-    ? getIndexedSummaries().find((summary) => summary.providerId === "codex" && summary.id === details.id)
-    : ix.files[k].summary;
+    ? getCurrentIndexedCodexSummary(ix, details.id) ?? summary
+    : summary;
   if (item) safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
   return "updated";
 }
@@ -941,17 +1008,20 @@ export function getHistoryReconcileSnapshot(): {
   const roots = readRoots(g.__indexer?.rootsByProvider);
   const existingRoots = readRoots(g.__indexer?.existingRootsByProvider);
   const ix: PersistIndex = g.__indexer?.index || { version: VERSION, files: {}, savedAt: 0 };
-  const files = Object.values(ix.files || {}).map((entry) => ({
-    providerId: String((entry.summary as any)?.providerId || "codex") as ProviderId,
-    id: String((entry.summary as any)?.id || ""),
-    filePath: String((entry.summary as any)?.filePath || ""),
-    mtimeMs: Number(entry.sig?.mtimeMs || 0),
-  })).filter((entry) => entry.filePath);
+  let files: ReturnType<typeof getHistoryReconcileSnapshot>["files"] | undefined;
   return {
     ready: getCodexRelationIndexState().ready,
     rootsByProvider: roots,
     existingRootsByProvider: existingRoots,
-    files,
+    /** 只有缺少文件路径的精确查找需要遍历索引。 */
+    get files() {
+      return files ??= Object.values(ix.files).map(({ sig, summary }) => ({
+        providerId: summary?.providerId || "codex",
+        id: String(summary?.id || ""),
+        filePath: String(summary?.filePath || ""),
+        mtimeMs: Number(sig?.mtimeMs || 0),
+      })).filter((entry) => entry.filePath);
+    },
   };
 }
 
@@ -1004,14 +1074,13 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
     if (String(summary?.providerId || "codex") !== providerId) continue;
     const existed = !!ix.files[key] || !!det.files[key];
     try { getDetailsCache().delete(key); } catch {}
-    delete ix.files[key];
+    writeIndexedFile(ix, key);
     delete det.files[key];
     if (existed) {
       removed++;
-      invalidateIndexedSummaryCache();
       // 格式切换时先前的更新可能仍选中了旧表示，移除后补发当前表示，避免会话从界面消失。
       const replacement = providerId === "codex" && summary
-        ? getIndexedSummaries().find((item) => item.providerId === "codex" && item.id === summary.id)
+        ? getCurrentIndexedCodexSummary(ix, summary.id)
         : undefined;
       if (replacement) safeWindowSend(getIndexerWindow(), "history:index:update", { item: replacement }, { tag: "indexer", suppressMs: 1000 });
       else safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath }, { tag: "indexer", suppressMs: 1000 });
@@ -1517,21 +1586,19 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
 
 // 全局索引状态在文件头部初始化
 
+/** 统一列表与增量通知里的引擎和运行环境。 */
+function normalizeIndexedSummary(summary: IndexSummary): IndexSummary {
+  const providerId = typeof summary.providerId === "string" ? summary.providerId : "codex";
+  const runtimeShell = summary.runtimeShell && summary.runtimeShell !== "unknown" ? summary.runtimeShell : detectRuntimeShell(summary.filePath);
+  return { ...summary, providerId, runtimeShell };
+}
+
 export function getIndexedSummaries(): IndexSummary[] {
   const ix: PersistIndex = g.__indexer.index || { version: VERSION, files: {}, savedAt: 0 };
   const cached = g.__indexer.indexedSummaryCache as IndexedSummaryCache | undefined;
   if (cached?.index === ix) return cached.summaries;
 
-  const summaries = selectCurrentHistorySummaries(Object.values(ix.files)
-    .map((x) => {
-      const summary = x.summary as any;
-      const providerId: ProviderId = (summary && typeof summary.providerId === "string")
-        ? (summary.providerId as ProviderId)
-        : "codex";
-      const shell = summary.runtimeShell && summary.runtimeShell !== 'unknown' ? summary.runtimeShell : detectRuntimeShell(summary.filePath);
-      return { ...summary, providerId, runtimeShell: shell } as IndexSummary;
-    })
-  );
+  const summaries = selectCurrentHistorySummaries(Object.values(ix.files).map((entry) => normalizeIndexedSummary(entry.summary)));
   g.__indexer.indexedSummaryCache = { index: ix, summaries } as IndexedSummaryCache;
   return summaries;
 }
@@ -1610,7 +1677,7 @@ function purgeIgnoredClaudeHistory(isCurrent: () => boolean): void {
       const base = filePath ? path.basename(filePath) : "";
       const assistantOnly = !preview && !!base && (!title || title === base);
       if (!isClaudeAgentHistoryFilePath(filePath) && !assistantOnly) continue;
-      delete ix.files[key];
+      writeIndexedFile(ix, key);
       delete det.files[key];
       removed++;
     }
@@ -1765,7 +1832,7 @@ function scheduleHistoryRootDiscovery(
             || (sameMtime && previous.sig.size > entry.sig.size)
             || (sameMtime && previous.sig.size === entry.sig.size && previous.summary.codexHistoryResolved)) continue;
         }
-        ix.files[key] = { sig: entry.sig, summary: { ...entry.summary, dirKey: entry.summary.dirKey || "", codexHistoryResolved: true } };
+        writeIndexedFile(ix, key, { sig: entry.sig, summary: { ...entry.summary, dirKey: entry.summary.dirKey || "", codexHistoryResolved: true } });
         if (previous) updated++;
         else added++;
       }
@@ -1777,18 +1844,27 @@ function scheduleHistoryRootDiscovery(
     safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "codex-state-snapshot" }, { tag: "indexer", suppressMs: 1000 });
     perfLogger.log(`[indexer] codexStateSnapshot added=${added} updated=${updated}`);
   };
-  for (const providerId of ["codex", "claude", "gemini", "antigravity", "grok"] as ProviderId[]) {
-    const immediate = getImmediateLocalHistoryRootCandidates(providerId);
-    publishHistoryRootCandidates(providerId, immediate, isCurrent);
-    if (providerId === "codex") void seedCodexRoots(immediate).catch(() => {});
-    void getHistoryRootDiscoveryTask(providerId).then((candidates) => {
+  void Promise.all((["codex", "claude", "gemini", "antigravity", "grok"] as const).map(async (providerId) => {
+    try {
+      const immediate = getImmediateLocalHistoryRootCandidates(providerId);
+      publishHistoryRootCandidates(providerId, immediate, isCurrent);
+      const immediateSeed = providerId === "codex" ? seedCodexRoots(immediate).catch(() => {}) : undefined;
+      const candidates = await getHistoryRootDiscoveryTask(providerId);
+      if (!isCurrent()) return;
       publishHistoryRootCandidates(providerId, candidates, isCurrent);
-      if (providerId === "codex" && isCurrent()) void seedCodexRoots(candidates).catch(() => {});
-      if (isCurrent()) reconciler.requestHistoryReconcileNow(`roots-discovered:${providerId}`);
-    }).catch((error) => {
+      reconciler.requestHistoryReconcileNow(`roots-discovered:${providerId}`);
+      if (providerId === "codex") await Promise.all([immediateSeed, seedCodexRoots(candidates).catch(() => {})]);
+      return true;
+    } catch (error) {
       if (isCurrent()) idxLog(`[roots] provider=${providerId} discovery failed error=${String(error)}`);
+      return false;
+    }
+  })).then((discovered) => {
+    if (!isCurrent() || !discovered.every(Boolean)) return;
+    reconciler.markHistoryRootDiscoveryComplete(reconcilerGeneration, () => {
+      safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "initial-sweep-complete" }, { tag: "indexer", suppressMs: 1000 });
     });
-  }
+  });
 }
 
 /**
@@ -1883,7 +1959,7 @@ export function removeFromIndexMany(filePaths: readonly string[]): number {
     for (const k of keys) {
       const existed = !!ix.files[k] || !!det.files[k];
       try { getDetailsCache().delete(k); } catch {}
-      if (ix.files[k]) delete ix.files[k];
+      writeIndexedFile(ix, k);
       if (det.files[k]) delete det.files[k];
       if (existed) removed++;
     }

@@ -2,7 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { parseGrokSessionFile } from "./parser";
+import { parseGrokSessionFile, readGrokSummaryDate } from "./parser";
 
 const tempDirs: string[] = [];
 
@@ -80,6 +80,7 @@ describe("parseGrokSessionFile", () => {
     expect(details.title).toBe("真实问题");
     expect(details.rawDate).toBe("2026-07-01T10:00:00.000Z");
     expect(details.date).toBe(Date.parse("2026-07-01T10:00:00.000Z"));
+    expect(await readGrokSummaryDate(summaryPath, stat.mtimeMs)).toBe(details.date);
     expect(details.dirKey).toBe("/workspace/project");
     expect(details.messages).toHaveLength(0);
   });

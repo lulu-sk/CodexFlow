@@ -118,6 +118,7 @@ type RootSweepState = {
   removalReview: SweepRemovalReview | null;
   processing: boolean;
   closeWhenIdle: boolean;
+  sweepIncomplete: boolean;
   failureCount: number;
   backoffUntil: number;
 };
@@ -143,6 +144,9 @@ type ActiveFileTask = {
 type ReconcilerState = {
   generation: number;
   ready: boolean;
+  initialSweepComplete: boolean;
+  onInitialSweepComplete: (() => void) | null;
+  initialFileWorkLost: boolean;
   activeTaskCount: number;
   runningDrain: boolean;
   rerunDrain: boolean;
@@ -221,6 +225,9 @@ function createReconcilerState(): ReconcilerState {
   return {
     generation: 0,
     ready: false,
+    initialSweepComplete: false,
+    onInitialSweepComplete: null,
+    initialFileWorkLost: false,
     activeTaskCount: 0,
     runningDrain: false,
     rerunDrain: false,
@@ -385,6 +392,9 @@ async function discardSweepStates(): Promise<void> {
 async function invalidateGeneration(): Promise<number> {
   state.generation++;
   state.ready = false;
+  state.initialSweepComplete = false;
+  state.onInitialSweepComplete = null;
+  state.initialFileWorkLost = false;
   state.rerunDrain = false;
   clearRuntimeTimers();
   await discardSweepStates();
@@ -535,6 +545,7 @@ function ensureRootState(providerId: ProviderId, rootPath: string): RootSweepSta
     removalReview: null,
     processing: false,
     closeWhenIdle: false,
+    sweepIncomplete: false,
     failureCount: 0,
     backoffUntil: 0,
   };
@@ -548,7 +559,8 @@ function ensureRootState(providerId: ProviderId, rootPath: string): RootSweepSta
 function enqueueRootSweep(providerId: ProviderId, rootPath: string): void {
   const root = ensureRootState(providerId, rootPath);
   if (!root) return;
-  if (root.cursor || root.pendingDirectories.length > 0) return;
+  if (hasRootSweepWork(root)) return;
+  root.sweepIncomplete = false;
   root.queuedDirectories.clear();
   enqueueDirectory(root, { directoryPath: root.rootPath, depth: 0 });
   scheduleSweepLane(root.lane, 0);
@@ -596,7 +608,10 @@ function enqueueFile(
   }
   if (state.pendingFiles.size >= MAX_PENDING_FILES) {
     const first = state.pendingFiles.keys().next().value as string | undefined;
-    if (first) state.pendingFiles.delete(first);
+    if (first) {
+      if (!state.initialSweepComplete) state.initialFileWorkLost = true;
+      state.pendingFiles.delete(first);
+    }
   }
   state.pendingFiles.set(key, { providerId, filePath: anchor, retryMissing, attempts, priority });
 }
@@ -634,6 +649,8 @@ function enqueueProviderRoots(snapshot: HistorySnapshot, providerId: ProviderId,
 function materializeRequest(request: HistoryRefreshRequest, snapshot: HistorySnapshot): void {
   const providerId = normalizeProviderId(request.providerId);
   if (!providerId) {
+    // 丢失过文件任务时，必须从头再扫一轮才能确认覆盖。
+    if (state.initialFileWorkLost && !hasInitialSweepWork()) state.initialFileWorkLost = false;
     // 启动恢复先补最近会话；普通周期校对保持原有任务量，避免反复读取日期目录。
     const prioritizeRecentCodex = shouldPrioritizeRecentCodexDirectories(request);
     for (const id of PROVIDERS)
@@ -686,7 +703,10 @@ function isGenerationCurrent(generation: number): boolean {
  */
 function scheduleFileRetry(file: PendingFile): void {
   const attempts = file.attempts + 1;
-  if (attempts > MAX_FILE_RETRIES) return;
+  if (attempts > MAX_FILE_RETRIES) {
+    if (!state.initialSweepComplete) state.initialFileWorkLost = true;
+    return;
+  }
   const delay = Math.min(30_000, timing.fileRetryBaseMs * 2 ** (attempts - 1));
   enqueueDelayedRequest({
     providerId: file.providerId,
@@ -713,6 +733,29 @@ function currentGenerationFileTaskCount(): number {
   for (const task of state.activeFileTasks.values())
     if (task.generation === state.generation) count++;
   return count;
+}
+
+/** 目录游标、待扫子目录和删除复核都属于同一轮扫描。 */
+function hasRootSweepWork(root: RootSweepState): boolean {
+  return root.processing || !!root.cursor || !!root.removalReview || root.pendingDirectories.length > 0;
+}
+
+/** 根发现结束后，还要等已派发的目录和文件任务全部处理完。 */
+function hasInitialSweepWork(): boolean {
+  if (state.pendingRequests.size || state.pendingFiles.size || currentGenerationFileTaskCount()) return true;
+  for (const request of state.delayedRequests.values()) if (request.file) return true;
+  for (const root of state.roots.values()) if (hasRootSweepWork(root)) return true;
+  return false;
+}
+
+/** 首次成功覆盖后只通知一次，之后的例行校对不把索引改回补录中。 */
+function finishInitialSweepIfCovered(): void {
+  if (!state.ready || !state.onInitialSweepComplete || state.runningDrain || state.initialFileWorkLost || hasInitialSweepWork()) return;
+  for (const root of state.roots.values()) if (root.sweepIncomplete) return;
+  const notify = state.onInitialSweepComplete;
+  state.onInitialSweepComplete = null;
+  state.initialSweepComplete = true;
+  notify();
 }
 
 /**
@@ -881,6 +924,7 @@ async function drainRequests(): Promise<void> {
     scheduleSweepLane("local", 0);
     scheduleSweepLane("unc", 0);
   } catch (error) {
+    if (!state.initialSweepComplete && isGenerationCurrent(generation)) state.initialFileWorkLost = true;
     logReconciler(`drain failed error=${String(error)}`);
   } finally {
     state.runningDrain = false;
@@ -888,6 +932,7 @@ async function drainRequests(): Promise<void> {
     state.rerunDrain = false;
     if (state.ready && (rerun || state.pendingRequests.size > 0)) scheduleDrain(0);
     else schedulePendingFileDrain();
+    finishInitialSweepIfCovered();
   }
 }
 
@@ -895,6 +940,7 @@ async function drainRequests(): Promise<void> {
  * 计算指定根发生 I/O 失败后的退避截止时间。
  */
 function applyRootBackoff(root: RootSweepState, timeout: boolean): void {
+  root.sweepIncomplete = true;
   root.failureCount = Math.min(root.failureCount + 1, 6);
   const base = root.lane === "unc" ? (timeout ? 30_000 : 10_000) : 2_000;
   root.backoffUntil = Date.now() + Math.min(5 * 60_000, base * 2 ** (root.failureCount - 1));
@@ -1088,7 +1134,11 @@ async function finishDirectory(root: RootSweepState, generation: number): Promis
     return;
   }
   const after = toDirectorySignature(afterResult.value);
-  if (!isSameDirectorySignature(cursor.before, after) || !isGenerationCurrent(generation)) return;
+  if (!isSameDirectorySignature(cursor.before, after)) {
+    root.sweepIncomplete = true;
+    return;
+  }
+  if (!isGenerationCurrent(generation)) return;
   const candidates = indexPort.listSweepRemovalCandidates(
     root.providerId,
     cursor.directoryPath,
@@ -1184,6 +1234,7 @@ async function processRootSlice(root: RootSweepState, generation: number): Promi
       }
       if (readResult.status === "error") {
         cursor.incomplete = true;
+        root.sweepIncomplete = true;
         if (!isMissingError(readResult.error)) applyRootBackoff(root, false);
         await abandonCursor(root);
         return;
@@ -1225,6 +1276,7 @@ async function runSweepLane(lane: SweepLane): Promise<void> {
     const interval = lane === "unc" ? timing.uncDirectorySliceIntervalMs : timing.localDirectorySliceIntervalMs;
     state.laneNextAt[lane] = Date.now() + interval;
     if (state.ready && generation === state.generation) scheduleSweepLane(lane, interval);
+    finishInitialSweepIfCovered();
   }
 }
 
@@ -1251,6 +1303,18 @@ export function markHistoryReconcilerReady(generation: number): boolean {
   requestHistoryReconcileNow("indexer-ready");
   schedulePeriodicReconcile();
   return true;
+}
+
+/** 根已发布、摘要已导入；待最后一批扫描与解析完成时通知界面。 */
+export function markHistoryRootDiscoveryComplete(generation: number, notify: () => void): void {
+  if (!isGenerationCurrent(generation) || state.initialSweepComplete) return;
+  state.onInitialSweepComplete = notify;
+  finishInitialSweepIfCovered();
+}
+
+/** 列表只在本代次确认首次覆盖后，用索引判定尾页。 */
+export function isHistoryInitialSweepComplete(): boolean {
+  return state.initialSweepComplete;
 }
 
 /**

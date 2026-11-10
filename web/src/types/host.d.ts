@@ -853,6 +853,9 @@ export interface HistoryAPI {
     groupProjectWinPaths?: string[];
     limit?: number;
     offset?: number;
+    after?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
+    /** 后台刷新已显示的列表时，未补齐的索引需用磁盘复核。 */
+    verifyPage?: boolean;
     historyRoot?: string;
     recoveryHint?: {
       providerId?: string;
@@ -863,7 +866,13 @@ export interface HistoryAPI {
     };
     /** 仅返回已收藏的历史（在分页前过滤）。 */
     favoritesOnly?: boolean;
-  }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary; error?: string }>;
+    /** 非空时搜索整个已索引范围，最多返回最近 300 个匹配。 */
+    query?: string;
+    /** 正文独立查询，摘要结果无需等待外部索引。 */
+    contentSearch?: boolean;
+  }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary;
+    nextCursor?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
+    searchLimited?: boolean; summaryPending?: boolean; bodyStatus?: "ready" | "unavailable" | "partial"; error?: string }>;
   /** 读取历史收藏列表。 */
   listFavorites(): Promise<{ ok: boolean; items?: HistoryFavoriteEntry[]; error?: string }>;
   /** 收藏或取消收藏一条历史，返回最新收藏列表。 */

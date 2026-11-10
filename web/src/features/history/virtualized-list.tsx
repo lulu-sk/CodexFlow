@@ -4,6 +4,7 @@ type VirtualizedListProps<TItem> = {
   items: TItem[];
   scrollContainerRef: React.RefObject<HTMLDivElement | null>;
   viewportKey?: string;
+  preserveItemPosition?: boolean;
   estimateItemHeight?: number;
   getEstimatedItemHeight?: (item: TItem, index: number) => number;
   overscan?: number;
@@ -253,6 +254,7 @@ function VirtualizedListInner<TItem>({
   items,
   scrollContainerRef,
   viewportKey,
+  preserveItemPosition,
   estimateItemHeight = 240,
   getEstimatedItemHeight,
   overscan,
@@ -315,17 +317,19 @@ function VirtualizedListInner<TItem>({
     [items, estimateItemHeight, getEstimatedItemHeight, getItemKey, layoutVersion],
   );
 
+  const indicesByKey = useMemo(() => new Map(items.map((item, index) => [getItemKey(item, index), index])), [items, getItemKey]);
   const committedLayoutRef = useRef<{ layout: VirtualizedLayout; items: TItem[]; viewportKey?: string } | null>(null);
   const previousLayout = committedLayoutRef.current;
   const hostOffsetTop = Math.max(0, hostRef.current?.offsetTop || 0);
   let anchoredScrollTop: number | null = null;
   // 在 DOM 更新前记录真实阅读位置，避免列表缩短时浏览器先夹取 scrollTop 而丢失偏移。
-  if (previousLayout && previousLayout.layout !== layout && previousLayout.items === items
-    && previousLayout.viewportKey === viewportKey && items.length > 0 && scrollContainerRef.current) {
+  if (previousLayout && previousLayout.layout !== layout && (previousLayout.items === items || preserveItemPosition)
+    && previousLayout.viewportKey === viewportKey && previousLayout.items.length > 0 && items.length > 0 && scrollContainerRef.current) {
     const scrollTop = scrollContainerRef.current.scrollTop;
     const anchorIndex = findVisibleStartIndex(previousLayout.layout.tops, previousLayout.layout.heights, Math.max(0, scrollTop - hostOffsetTop));
-    const delta = layout.tops[anchorIndex] - previousLayout.layout.tops[anchorIndex];
-    anchoredScrollTop = scrollTop + delta;
+    const nextIndex = previousLayout.items === items ? anchorIndex : scrollTop > hostOffsetTop
+      ? indicesByKey.get(getItemKey(previousLayout.items[anchorIndex], anchorIndex)) : undefined;
+    if (nextIndex !== undefined) anchoredScrollTop = scrollTop + layout.tops[nextIndex] - previousLayout.layout.tops[anchorIndex];
   }
 
   useLayoutEffect(() => {
@@ -345,7 +349,6 @@ function VirtualizedListInner<TItem>({
   const windowEnd = Math.max(0, viewportTopInList + viewport.height + overscanPx);
   const startIndex = items.length > 0 ? findVisibleStartIndex(layout.tops, layout.heights, windowStart) : 0;
   const endIndex = items.length > 0 ? Math.min(items.length - 1, findVisibleEndIndex(layout.tops, windowEnd)) : -1;
-  const indicesByKey = useMemo(() => new Map(items.map((item, index) => [getItemKey(item, index), index])), [items, getItemKey]);
 
   const visibleItems = useMemo(() => {
     if (items.length === 0 || endIndex < startIndex) return [] as Array<{ item: TItem; index: number; key: string; top: number }>;

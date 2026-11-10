@@ -508,6 +508,7 @@ type HistorySession = {
   id: string;
   title: string;
   date: string; // ISO
+  pageDate?: number; // 分页保留文件时间的小数精度
   rawDate?: string; // original string from log, if any
   preview?: string; // optional preview text extracted by indexer
   dirKey?: string;
