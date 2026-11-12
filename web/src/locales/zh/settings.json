@@ -93,7 +93,7 @@
   },
   "providers": {
     "defaultYolo": {
-      "label": "为新增内置引擎默认开启 YOLO",
+      "label": "新引擎默认 YOLO",
       "detail": "新加入的内置引擎会跳过权限确认，可能执行你未预期的操作。已配置的引擎保持原样。"
     },
     "active": {
