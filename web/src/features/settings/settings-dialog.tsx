@@ -1901,21 +1901,31 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           content: (
             <div className="space-y-4 animate-in fade-in duration-500">
               {/* Engine Selector Tiles */}
-              <label className="flex items-start gap-3 rounded-apple-lg border border-[var(--cf-border)] p-4">
-                <input
-                  type="checkbox"
-                  className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--cf-accent)]"
-                  checked={defaultYoloForNewEngines === true}
-                  onChange={(event) => setDefaultYoloForNewEngines(event.currentTarget.checked)}
-                />
-                <span>
-                  <span className="block text-sm font-semibold">{t("settings:providers.defaultYolo.label")}</span>
-                  <span className="mt-1 block text-xs leading-relaxed text-[var(--cf-text-secondary)]">{t("settings:providers.defaultYolo.detail")}</span>
-                </span>
-              </label>
               <div className="space-y-4">
-                <div className="flex items-center justify-between">
-                  <h3 className="text-sm font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">{t("settings:providers.listTitle")}</h3>
+                <div className="flex items-center gap-2">
+                  <h3 className="mr-auto text-sm font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">{t("settings:providers.listTitle")}</h3>
+                  {/* 新增内置引擎默认 YOLO：紧凑胶囊开关，说明放入悬停提示以节省纵向空间 */}
+                  <button
+                    type="button"
+                    role="switch"
+                    aria-checked={defaultYoloForNewEngines === true}
+                    title={t("settings:providers.defaultYolo.detail") as string}
+                    onClick={() => setDefaultYoloForNewEngines(defaultYoloForNewEngines !== true)}
+                    className={cn(
+                      "flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
+                      defaultYoloForNewEngines === true
+                        ? "border-[var(--cf-accent)]/40 bg-[var(--cf-accent)]/10 text-[var(--cf-accent)] dark:text-white"
+                        : "border-slate-200 text-slate-500 hover:border-slate-300 dark:border-white/15 dark:text-slate-400 dark:hover:bg-white/5"
+                    )}
+                  >
+                    <span className={cn(
+                      "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border",
+                      defaultYoloForNewEngines === true ? "border-[var(--cf-accent)] bg-[var(--cf-accent)] text-white" : "border-slate-300 dark:border-white/25"
+                    )}>
+                      {defaultYoloForNewEngines === true && <Check className="h-2.5 w-2.5" />}
+                    </span>
+                    {t("settings:providers.defaultYolo.label")}
+                  </button>
                   <Button variant="outline" size="sm" onClick={addCustomProvider} className="h-8 rounded-full border-dashed px-3 dark:border-white/20 dark:hover:bg-white/5">
                     <Plus className="mr-1.5 h-3.5 w-3.5" />
                     {t("settings:providers.add")}

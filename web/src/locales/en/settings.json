@@ -93,7 +93,7 @@
   },
   "providers": {
     "defaultYolo": {
-      "label": "Enable YOLO by default for new built-in engines",
+      "label": "YOLO for new engines",
       "detail": "New built-in engines skip permission prompts and may take actions you did not expect. Configured engines keep their current settings."
     },
     "active": {
