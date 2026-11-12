@@ -80,6 +80,46 @@ async function getOperationStateAsync(userDataPath: string, repo: string): Promi
 }
 
 describe("featureService interactive rebase", () => {
+  it.each(["squashCommits", "deleteCommit", "deleteNonTip", "editMessage"])(
+    "日志操作 %s 不覆盖与旧提交同名的本地忽略文件",
+    async (operation) => {
+      const fixture = await createRepoFixture("codexflow-rewrite-ignored");
+      try {
+        await appendCommitAsync(fixture.repo, "local.txt", "previous tracked file\n", "tracked");
+        await fsp.unlink(path.join(fixture.repo, "local.txt"));
+        await writeFileAsync(fixture.repo, ".gitignore", "local.txt\n");
+        await gitAsync(fixture.repo, ["add", "-A"]);
+        await gitAsync(fixture.repo, ["commit", "-m", "remove and ignore"]);
+        const earlier = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+        const head = await appendCommitAsync(fixture.repo, "other.txt", "new commit\n", "later");
+        await writeFileAsync(fixture.repo, "local.txt", "unsaved local file\n");
+
+        const res = await dispatchGitFeatureAction({
+          action: "log.action",
+          payload: {
+            repoPath: fixture.repo,
+            action: operation === "deleteNonTip" ? "deleteCommit" : operation,
+            hashes: operation === "deleteNonTip" || operation === "editMessage" ? [earlier] : [head, earlier],
+            hash: earlier,
+            message: "rewritten message",
+          },
+          userDataPath: fixture.userDataPath,
+        });
+
+        expect(await fsp.readFile(path.join(fixture.repo, "local.txt"), "utf8")).toBe("unsaved local file\n");
+        expect(res.ok, res.error).toBe(operation === "squashCommits");
+        if (operation === "squashCommits") {
+          expect((await gitAsync(fixture.repo, ["log", "-1", "--format=%s"])).trim()).toBe("rewritten message");
+          expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD^{tree}"])).trim()).toBe((await gitAsync(fixture.repo, ["rev-parse", `${head}^{tree}`])).trim());
+        } else {
+          expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim()).toBe(head);
+        }
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    { timeout: 120_000 },
+  );
   it(
     "log.rebasePlan.get 应按 oldest -> newest 返回 first-parent 线性计划",
     async () => {

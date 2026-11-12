@@ -413,7 +413,7 @@ function resolveConflictCheckoutFlag(
 }
 
 /**
- * 批量采用 ours/theirs 并重新加入索引，补齐接近 IDEA `GitConflictResolver` 的快速处理动作。
+ * 批量采用选定的冲突版本，并将对应文件标记为已解决。
  */
 export async function applyConflictResolverSideAsync(args: {
   runtime: GitCommitPanelConflictResolverRuntime;
@@ -425,14 +425,14 @@ export async function applyConflictResolverSideAsync(args: {
   const relPaths = Array.from(new Set(args.relPaths.map((one) => normalizeConflictPath(one)).filter(Boolean)));
   if (relPaths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
   const checkoutFlag = resolveConflictCheckoutFlag(args.side, args.reverse === true);
-  const checkoutRes = await args.runtime.runGitSpawnAsync(["checkout", checkoutFlag, "--", ...relPaths], 120_000);
+  const checkoutRes = await args.runtime.runGitSpawnAsync(["--literal-pathspecs", "checkout", checkoutFlag, "--", ...relPaths], 120_000);
   if (!checkoutRes.ok) {
     return {
       ok: false,
       error: String(checkoutRes.stderr || checkoutRes.error || `采用 ${args.side} 失败`).trim() || `采用 ${args.side} 失败`,
     };
   }
-  const addRes = await args.runtime.runGitSpawnAsync(["add", "--", ...relPaths], 120_000);
+  const addRes = await args.runtime.runGitSpawnAsync(["--literal-pathspecs", "add", "--", ...relPaths], 120_000);
   if (!addRes.ok) {
     return {
       ok: false,

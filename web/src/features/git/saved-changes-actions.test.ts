@@ -337,6 +337,7 @@ describe("saved changes actions", () => {
     expect(applyStashAsync).toHaveBeenCalledWith("/repo", "stash@{0}", false, {
       reinstateIndex: true,
       branchName: undefined,
+      hash: createStashItem().hash,
     });
   });
 
@@ -362,6 +363,7 @@ describe("saved changes actions", () => {
     expect(applyStashAsync).toHaveBeenCalledWith("/repo", "stash@{0}", false, {
       reinstateIndex: false,
       branchName: "feature/from-stash",
+      hash: createStashItem().hash,
     });
   });
 });

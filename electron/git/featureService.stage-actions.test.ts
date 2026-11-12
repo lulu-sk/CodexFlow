@@ -314,6 +314,28 @@ describe("featureService stage actions", () => {
     { timeout: 90_000 },
   );
 
+  it("按原名保存所选文件，并拒绝操作已经移位的暂存记录", async () => {
+    const fixture = await createRepoFixture("codexflow-stash-selected");
+    try {
+      await writeFileAsync(fixture.repo, "file[1].txt", "selected\n");
+      await writeFileAsync(fixture.repo, "file1.txt", "keep outside stash\n");
+      const call = (action: string, payload: Record<string, unknown>) => dispatchGitFeatureAction({
+        action, payload: { repoPath: fixture.repo, ...payload }, userDataPath: fixture.userDataPath,
+      });
+      expect(await call("stash.create", { files: ["file[1].txt"], includeUntracked: true })).toMatchObject({ ok: true });
+      const hash = (await gitAsync(fixture.repo, ["rev-parse", "refs/stash"])).trim();
+      expect(await fsp.readFile(path.join(fixture.repo, "file1.txt"), "utf8")).toBe("keep outside stash\n");
+      await expect(fsp.stat(path.join(fixture.repo, "file[1].txt"))).rejects.toMatchObject({ code: "ENOENT" });
+      await gitAsync(fixture.repo, ["stash", "push", "-u", "-m", "unrelated"]);
+      const before = await gitAsync(fixture.repo, ["stash", "list", "--format=%H"]);
+      expect(await call("stash.apply", { ref: "stash@{0}", hash, pop: true })).toMatchObject({ ok: false });
+      expect(await call("stash.drop", { ref: "stash@{0}", hash })).toMatchObject({ ok: false });
+      expect(await gitAsync(fixture.repo, ["stash", "list", "--format=%H"])).toBe(before);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 30_000);
+
   it(
     "stash.apply 传入 branchName 时应走 stash branch 语义并切换到新分支",
     async () => {

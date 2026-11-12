@@ -89,6 +89,7 @@ export type GitUpdateSuccessOptions = {
 export type GitSavedLocalChanges = {
   repoRoot?: string;
   ref: string;
+  stashHash?: string;
   message: string;
   saveChangesPolicy: GitUpdateSaveChangesPolicy;
   displayName: string;

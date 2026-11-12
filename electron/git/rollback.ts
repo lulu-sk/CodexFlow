@@ -3,6 +3,7 @@
 
 import path from "node:path";
 import { promises as fsp } from "node:fs";
+import type { Stats } from "node:fs";
 import type { GitExecResult } from "./exec";
 
 export type GitRollbackChange = {
@@ -86,7 +87,7 @@ export function hasReversibleRollbackChanges(changesInput: GitRollbackChange[]):
  * 执行一次 `git rm --cached -f`，用于 NEW/MOVED 场景下把目标从索引中移除。
  */
 async function unindexPathAsync(runtime: GitRollbackRuntime, repoRoot: string, filePath: string): Promise<void> {
-  const res = await runtime.runGitSpawnAsync(repoRoot, ["rm", "--cached", "-f", "--", filePath], 120_000);
+  const res = await runtime.runGitSpawnAsync(repoRoot, ["--literal-pathspecs", "rm", "--cached", "-f", "--", filePath], 120_000);
   if (!res.ok) throw new Error(runtime.toGitErrorMessage(res, `从索引移除 ${filePath} 失败`));
 }
 
@@ -94,22 +95,44 @@ async function unindexPathAsync(runtime: GitRollbackRuntime, repoRoot: string, f
  * 把指定路径恢复到 `HEAD` 版本，同时覆盖索引与工作区。
  */
 async function restorePathFromHeadAsync(runtime: GitRollbackRuntime, repoRoot: string, filePath: string): Promise<void> {
-  const res = await runtime.runGitSpawnAsync(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree", "--", filePath], 120_000);
+  const res = await runtime.runGitSpawnAsync(repoRoot, ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", filePath], 120_000);
   if (!res.ok) throw new Error(runtime.toGitErrorMessage(res, `恢复 ${filePath} 失败`));
 }
 
 /**
- * 在 MOVED 场景下删除新路径工作区文件，保持最终树回到 rename 前状态。
+ * 检查重命名两端的文件状态，防止通过已替换的父目录操作其他文件。
  */
-async function deleteWorkingPathIfExistsAsync(repoRoot: string, filePath: string): Promise<void> {
-  const absolutePath = path.join(repoRoot, filePath);
+async function readRollbackMovePathAsync(repoRoot: string, filePath: string): Promise<Stats | null> {
+  const root = await fsp.realpath(repoRoot);
+  const target = path.resolve(root, filePath);
+  const relative = path.relative(root, target);
+  if (!relative || path.isAbsolute(relative) || relative === ".." || relative.startsWith(`..${path.sep}`))
+    throw new Error(`无法回滚仓库外路径：${filePath}`);
   try {
-    await fsp.rm(absolutePath, { recursive: true, force: true });
-  } catch {}
+    const parent = path.dirname(target);
+    if (path.relative(parent, await fsp.realpath(parent)))
+      throw new Error(`路径的父目录已变更，无法回滚：${filePath}`);
+    return await fsp.lstat(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
 }
 
 /**
- * 按 IDEA GitRollbackEnvironment 的四类 change type 执行真实回滚。
+ * 只删除重命名目标本身；如果它已变成目录，保留其中的本地文件。
+ */
+async function deleteWorkingPathIfExistsAsync(repoRoot: string, filePath: string): Promise<void> {
+  if (!await readRollbackMovePathAsync(repoRoot, filePath)) return;
+  try {
+    await fsp.unlink(path.join(repoRoot, filePath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+}
+
+/**
+ * 按变更类型回滚，保留未纳入本次选择的本地文件。
  * - `NEW`：从索引移除，保留为未跟踪文件；
  * - `MOVED`：移除新路径索引与工作区文件，并恢复旧路径；
  * - `MODIFICATION/DELETED`：直接恢复到 `HEAD`。
@@ -133,9 +156,20 @@ export async function executeRollbackChangesAsync(
         continue;
       }
       if (kind === "moved") {
+        const oldPath = change.oldPath!;
+        const [target, source] = await Promise.all([
+          readRollbackMovePathAsync(repoRoot, change.path),
+          readRollbackMovePathAsync(repoRoot, oldPath),
+        ]);
+        if (target?.isDirectory())
+          throw new Error(`重命名目标已被目录占用，无法回滚：${change.path}`);
+        const sameCaseOnlyPath = target && source && oldPath.toLowerCase() === change.path.toLowerCase()
+          && target.dev === source.dev && target.ino === source.ino;
+        if (source && !sameCaseOnlyPath)
+          throw new Error(`重命名前的路径已被本地文件占用，无法回滚：${oldPath}`);
         await unindexPathAsync(runtime, repoRoot, change.path);
         await deleteWorkingPathIfExistsAsync(repoRoot, change.path);
-        await restorePathFromHeadAsync(runtime, repoRoot, String(change.oldPath || "").trim() || change.path);
+        await restorePathFromHeadAsync(runtime, repoRoot, oldPath);
         continue;
       }
       await restorePathFromHeadAsync(runtime, repoRoot, change.path);

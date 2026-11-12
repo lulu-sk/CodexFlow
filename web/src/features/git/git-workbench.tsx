@@ -318,6 +318,7 @@ import type {
   GitPushRejectedAction,
   GitPushRejectedDecision,
   GitPushPreview,
+  GitPushTargetIdentity,
   GitPullCapabilities,
   GitPullOptions,
   GitShelfItem,
@@ -583,6 +584,7 @@ import {
   shouldShowWorktreeNewBadge,
   shouldShowWorktreeTab,
 } from "./worktree-tab-state";
+import { createWorkingFileWriteQueue } from "./working-file-write-queue";
 
 const MonacoGitDiff = React.lazy(async () => await import("./monaco-git-diff"));
 // 冲突对话框和三栏比对也必须按需加载，否则其静态依赖会在打开 Git 面板时提前初始化 Monaco。
@@ -1281,6 +1283,7 @@ type GitDeletedTagRecoveryInfo = {
 
 type PushExecutionPayload = {
   targetHash?: string;
+  expectedTarget?: GitPushTargetIdentity;
   forceWithLease?: boolean;
   forcePush?: boolean;
   force?: boolean;
@@ -2986,7 +2989,7 @@ function parseLogDecorationRefs(
   const remoteSet = new Set<string>();
   const tagSet = new Set<string>();
   const rows = String(decorationsRaw || "")
-    .split(",")
+    .split(decorationsRaw.includes("refs/") ? ", " : ",")
     .map((one) => String(one || "").trim())
     .filter(Boolean);
 
@@ -3003,12 +3006,22 @@ function parseLogDecorationRefs(
   for (const row of rows) {
     if (!row || row === "HEAD") continue;
     if (row.startsWith("tag:")) {
-      const tagName = row.slice("tag:".length).trim();
+      const tagName = row.slice("tag:".length).trim().replace(/^refs\/tags\//, "");
       pushUnique(tags, tagSet, tagName);
       continue;
     }
     const name = row.startsWith("HEAD ->") ? row.slice("HEAD ->".length).trim() : row;
     if (!name) continue;
+    if (name.startsWith("refs/heads/")) {
+      const branch = name.slice("refs/heads/".length);
+      if (branch !== current) pushUnique(localBranches, localSet, branch);
+      continue;
+    }
+    if (name.startsWith("refs/remotes/")) {
+      pushUnique(remoteBranches, remoteSet, name.slice("refs/remotes/".length));
+      continue;
+    }
+    if (name.startsWith("refs/")) continue;
     if (localKnown.has(name)) {
       if (name !== current) pushUnique(localBranches, localSet, name);
       continue;
@@ -3585,7 +3598,15 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const gitNoticeTimersRef = useRef<Map<number, number>>(new Map());
   const updateSessionTimersRef = useRef<Map<number, number>>(new Map());
   const branchSyncRefreshTimerRef = useRef<number | null>(null);
-  const workingWriteTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const workingFileWrites = useMemo(() => createWorkingFileWriteQueue(async (targetRepoRoot, file, content) => {
+    try {
+      const res = await writeWorkingFileAsync(targetRepoRoot, file, content);
+      if (res.ok) return;
+      setError(toErrorText(res.error, gitWorkbenchText("workbench.stageThreeWay.writeWorkingFileFailed", "写入工作区文件失败")));
+    } catch (error) {
+      setError(toErrorText(error, gitWorkbenchText("workbench.stageThreeWay.writeWorkingFileFailed", "写入工作区文件失败")));
+    }
+  }), []);
   const updateRuntimeScopeContinueRef = useRef<((payloadPatch: Record<string, any>) => Promise<void>) | null>(null);
   const rebaseWarningRetryRef = useRef<((payloadPatch: Record<string, any>) => Promise<void>) | null>(null);
   const operationProblemRetryRef = useRef<((payloadPatch: Record<string, any>) => Promise<void>) | null>(null);
@@ -3593,7 +3614,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const trackedBranchRetryRef = useRef<((payloadPatch: Record<string, any>) => Promise<void>) | null>(null);
   const trackedBranchAfterSuccessRef = useRef<(() => Promise<void>) | null>(null);
   const pushRejectedPayloadRef = useRef<PushExecutionPayload | null>(null);
-  const workingWritePayloadRef = useRef<{ path: string; content: string } | null>(null);
   const pendingCommitTreeStateRef = useRef<ReturnType<typeof createCommitTreeStateSnapshot> | null>(null);
   const autoExpandedCommitSelectionSignatureRef = useRef<string>("");
   const commitAmendLoadSeqRef = useRef<number>(0);
@@ -5621,7 +5641,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 同步缓存当前右侧已展示的 Diff 请求签名，避免自动预览反复打开同一内容。
    */
   useEffect(() => {
-    loadedDiffRequestSignatureRef.current = buildCommitDiffSnapshotSignature(diff);
+    loadedDiffRequestSignatureRef.current = diff ? `${diff.repoRoot || ""}\0${buildCommitDiffSnapshotSignature(diff)}` : "";
   }, [diff]);
 
   /**
@@ -6108,12 +6128,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    */
   const pushRepoRoute = useMemo<{ source: string; target: string }>(() => {
     const source = String(pushPreview?.branch || "").trim() || "HEAD";
-    const upstream = String(pushPreview?.upstream || "").trim();
     const remote = String(pushPreview?.remote || "").trim();
     const remoteBranch = String(pushPreview?.remoteBranch || "").trim();
-    const target = upstream || (remote && remoteBranch ? `${remote}/${remoteBranch}` : gitWorkbenchText("workbench.branchFilter.noRemote", "未配置远端"));
+    const target = remote && remoteBranch ? `${remote}/${remoteBranch}` : gitWorkbenchText("workbench.branchFilter.noRemote", "未配置远端");
     return { source, target };
-  }, [pushPreview?.branch, pushPreview?.remote, pushPreview?.remoteBranch, pushPreview?.upstream]);
+  }, [pushPreview?.branch, pushPreview?.remote, pushPreview?.remoteBranch]);
   /**
    * 判断 Push 对话框当前是否选中了仓库总览节点；未选提交时展示全部文件并集。
    */
@@ -6442,7 +6461,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     for (const item of logItems) {
       const hash = String(item.hash || "").trim();
       if (!hash) continue;
-      const decorations = String(item.decorations || "");
+      const decorations = String(item.fullDecorations || item.decorations || "");
       const cached = cache.map.get(hash);
       if (cached && cached.decorations === decorations) {
         nextMap.set(hash, cached);
@@ -8042,7 +8061,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     async (request: CommitDiffOpenRequest, repoRootOverride?: string): Promise<void> => {
       const targetRepoRoot = String(repoRootOverride || repoRoot || "").trim();
       if (!targetRepoRoot || !request.path) return;
-      const requestSignature = buildCommitDiffRequestSignature(request);
+      const requestSignature = `${targetRepoRoot}\0${buildCommitDiffRequestSignature(request)}`;
       if (loadedDiffRequestSignatureRef.current === requestSignature) return;
       if (pendingDiffRequestRef.current?.signature === requestSignature) return;
       const requestId = diffRequestSeqRef.current + 1;
@@ -8050,6 +8069,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       pendingDiffRequestRef.current = { requestId, signature: requestSignature };
       const normalizedHashes = Array.from(new Set((request.hashes || []).map((one) => String(one || "").trim()).filter(Boolean)));
       try {
+        await workingFileWrites.flush(targetRepoRoot, request.path);
+        if (requestId !== diffRequestSeqRef.current) return;
         const res = await getDiffAsync(targetRepoRoot, {
           path: request.path,
           oldPath: request.oldPath,
@@ -8069,14 +8090,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           hashes: normalizedHashes,
         });
         loadedDiffRequestSignatureRef.current = nextDiff ? requestSignature : "";
-        setDiff(nextDiff);
+        setDiff(nextDiff ? { ...nextDiff, repoRoot: targetRepoRoot } : null);
         setDiffActiveLine(-1);
       } finally {
         if (pendingDiffRequestRef.current?.requestId === requestId)
           pendingDiffRequestRef.current = null;
       }
     },
-    [repoRoot],
+    [repoRoot, workingFileWrites],
   );
 
   /**
@@ -8086,12 +8107,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     request: CommitDiffOpenRequest,
     repoRootOverride?: string,
   ): Promise<void> => {
-    const requestSignature = buildCommitDiffRequestSignature(request);
+    const requestSignature = `${String(repoRootOverride || repoRoot || "").trim()}\0${buildCommitDiffRequestSignature(request)}`;
     await openDiffRequestAsync(request, repoRootOverride);
     if (loadedDiffRequestSignatureRef.current !== requestSignature) return;
     setDiffPinned(true);
     setDiffFullscreen(true);
-  }, [openDiffRequestAsync]);
+  }, [openDiffRequestAsync, repoRoot]);
 
   /**
    * 兼容旧调用方式的 Diff 打开入口；无显式组选区时自动退化为单文件快照。
@@ -8183,7 +8204,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       selectionKind: "single",
       selectionIndex: 0,
     };
-    const requestSignature = buildCommitDiffRequestSignature(request);
+    const requestSignature = `${String(repoRoot || "").trim()}\0${buildCommitDiffRequestSignature(request)}`;
     captureRollbackDiffOverlayRestoreSnapshot();
     await openDiffRequestAsync(request);
     if (loadedDiffRequestSignatureRef.current !== requestSignature) {
@@ -8193,7 +8214,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     setDiffFullscreen(false);
     setDiffPinned(false);
     setRollbackDiffOverlayOpen(true);
-  }, [captureRollbackDiffOverlayRestoreSnapshot, localChangesConfig, openDiffRequestAsync]);
+  }, [captureRollbackDiffOverlayRestoreSnapshot, localChangesConfig, openDiffRequestAsync, repoRoot]);
 
   /**
    * 按提交树当前 lead node 构建真正的 Diff 请求；amend helper 节点需切到 commit diff 并绑定目标提交哈希。
@@ -8289,27 +8310,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       await openSourceInIdeAsync(entry.path);
     }
   }, [buildLeadCommitDiffRequest, openDiffRequestAsync, openSourceInIdeAsync, viewOptions]);
-
-  /**
-   * 可编辑 Diff 的工作区文本变更回写（防抖写盘，避免频繁 I/O）。
-   */
-  const scheduleWriteWorkingFile = useCallback((pathText: string, content: string): void => {
-    if (!repoRoot) return;
-    const cleanPath = String(pathText || "").trim();
-    if (!cleanPath) return;
-    workingWritePayloadRef.current = { path: cleanPath, content: String(content ?? "") };
-    if (workingWriteTimerRef.current) clearTimeout(workingWriteTimerRef.current);
-    workingWriteTimerRef.current = setTimeout(() => {
-      const payload = workingWritePayloadRef.current;
-      workingWriteTimerRef.current = null;
-      workingWritePayloadRef.current = null;
-      if (!payload) return;
-      void (async () => {
-        const res = await writeWorkingFileAsync(repoRoot, payload.path, payload.content);
-        if (!res.ok) setError(toErrorText(res.error, gt("workbench.stageThreeWay.writeWorkingFileFailed", "写入工作区文件失败")));
-      })();
-    }, 180);
-  }, [repoRoot]);
 
   /**
    * 关闭统一冲突解决入口对话框，不影响已打开的单文件 merge 对话框。
@@ -9784,11 +9784,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 执行推送对话框确认动作（普通推送/强制推送）。
    */
   const submitPushDialogAsync = useCallback(async (forceWithLease: boolean): Promise<void> => {
-    if (!repoRoot) return;
+    if (!repoRoot || !pushPreview?.expectedTarget) return;
     setError("");
     setPushDialogSubmitting(true);
     const pushPayload = {
       targetHash: pushDialogTargetHash || undefined,
+      expectedTarget: pushPreview.expectedTarget,
       forceWithLease,
       pushTags: pushDialogPushTags,
       pushTagMode: pushDialogPushTags ? pushDialogTagMode : undefined,
@@ -9805,7 +9806,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setPushRejectedDecision(null);
       setPushRejectedDialogOpen(false);
     }
-  }, [pushDialogPushTags, pushDialogRunHooks, pushDialogTagMode, pushDialogTargetHash, pushDialogUpdateIfRejected, pushPreview?.upstream, repoRoot, runPushExecutionAsync]);
+  }, [pushDialogPushTags, pushDialogRunHooks, pushDialogTagMode, pushDialogTargetHash, pushDialogUpdateIfRejected, pushPreview, repoRoot, runPushExecutionAsync]);
 
   /**
    * 关闭 Push Rejected 决策对话框，并保留原推送对话框供用户继续调整。
@@ -13716,12 +13717,25 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         | "push",
       target?: string,
       targetRepoRoot?: string,
+      targetKind?: "local" | "remote" | "tag",
     ): Promise<void> => {
       const actionRepoRoot = String(targetRepoRoot || selectedBranchRepository?.repoRoot || branchSelectedRepoRoot || repoRoot || "").trim();
-      const actionCurrentBranch = String(selectedBranchRepository?.currentBranch || repoBranch || "").trim();
-      const actionDetached = selectedBranchRepository?.detached ?? repoDetached;
-      const actionKnownRemoteNames = selectedBranchKnownRemoteNames.length > 0 ? selectedBranchKnownRemoteNames : knownRemoteNames;
       if (!actionRepoRoot) return;
+      const actionRepository = targetRepoRoot
+        ? branchPopup?.repositories?.find((item) => item.repoRoot === actionRepoRoot)
+        : selectedBranchRepository;
+      const isLogRepository = actionRepoRoot === repoRoot;
+      const actionCurrentBranch = String(actionRepository?.currentBranch || (isLogRepository ? repoBranch : "")).trim();
+      const actionDetached = actionRepository?.detached ?? (isLogRepository ? repoDetached : true);
+      const actionKnownRemoteNames = actionRepository?.remotes?.map((item) => item.name)
+        ?? (isLogRepository ? knownRemoteNames : []);
+      const refKind = targetKind ?? (actionRepository?.groups?.local?.some((item) => item.name === target) ? "local"
+        : actionRepository?.groups?.remote?.some((item) => item.name === target) ? "remote" : undefined);
+      const targetRef = !target ? "" : refKind === "local" ? `refs/heads/${target}`
+        : refKind === "tag" ? `refs/tags/${target}`
+        : refKind !== "remote" || target.startsWith("refs/remotes/") ? target
+        : target.startsWith("remotes/") && !actionKnownRemoteNames.includes("remotes") ? `refs/${target}`
+        : `refs/remotes/${target}`;
       if (action === "configureRemotes") {
         openBranchRemoteManagerDialog(actionRepoRoot);
         return;
@@ -13735,12 +13749,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
       if (action === "checkout" && target) {
-        const res = await switchBranchAsync(actionRepoRoot, target);
+        const checkoutRef = refKind === "remote" || refKind === "tag" ? targetRef : target;
+        const res = await switchBranchAsync(actionRepoRoot, checkoutRef);
         if (!res.ok) {
           const nextOperationProblem = extractOperationProblem(res.data);
           if (nextOperationProblem) {
             openOperationProblemDialog(nextOperationProblem, async (payloadPatch) => {
-              await retryCheckoutBranchAsync(target, {}, payloadPatch, actionCurrentBranch, actionRepoRoot);
+              await retryCheckoutBranchAsync(checkoutRef, {}, payloadPatch, actionCurrentBranch, actionRepoRoot);
             });
             return;
           }
@@ -13867,7 +13882,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           description: buildGitDialogText("actionDialogs.branch.fromRefDescription", "基于 {{target}} 创建新分支", { target }),
         }));
         if (!form) return;
-        const res = await runBranchActionAsync(actionRepoRoot, { action: "new", name: form.name, startPoint: target });
+        const res = await runBranchActionAsync(actionRepoRoot, { action: "new", name: form.name, startPoint: targetRef });
         if (!res.ok) setError(getErrorText(res.error, "workbench.branch.createFailed", "新建分支失败"));
         else await refreshAllAsync({ keepLog: false });
         return;
@@ -13906,7 +13921,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         });
         if (!form) return;
         await runBranchPullLikeActionAsync(
-          { action: "checkoutRebaseToBranch", name: target, onto: baseBranch },
+          { action: "checkoutRebaseToBranch", name: refKind === "remote" ? targetRef : target, onto: `refs/heads/${baseBranch}` },
           {
             branchName: target,
             fallbackMessage: gt("actionDialogs.checkoutRebaseCurrent.failed", "签出并变基失败"),
@@ -13949,7 +13964,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         });
         if (!form) return;
         await runBranchPullLikeActionAsync(
-          { action: "rebaseBranchTo", base: baseBranch, target },
+          { action: "rebaseBranchTo", base: baseBranch, target: targetRef },
           {
             branchName: baseBranch,
             fallbackMessage: gt("actionDialogs.rebaseCurrentToTarget.failed", "变基失败"),
@@ -13972,7 +13987,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         });
         if (!form) return;
         await runBranchPullLikeActionAsync(
-          { action: "mergeIntoBranch", base: baseBranch, source: target },
+          { action: "mergeIntoBranch", base: baseBranch, source: targetRef },
           {
             branchName: baseBranch,
             fallbackMessage: gt("actionDialogs.mergeTargetToCurrent.failed", "合并失败"),
@@ -14077,7 +14092,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         }
       }
     },
-    [branchSelectedRepoRoot, buildDeletedBranchRecoveryNoticeActions, createWorktreeFromRefAsync, finalizeGitNotice, finishBranchCheckoutAsync, handlePullLikeResultAsync, knownRemoteNames, openActionDialogAsync, openBranchCompareCommits, openBranchCompareFilesDialogAsync, openBranchRemoteEditorAsync, openBranchRemoteManagerDialog, openOperationProblemDialog, openProjectAtPathAsync, pushFlowFeedbackNotice, refreshAllAsync, removeBranchRemoteAsync, repoDetached, repoBranch, repoRoot, retryCheckoutBranchAsync, retryCheckoutUpdateAsync, retryUpdateBranchAsync, runArbitraryBranchCompareAsync, runBranchPullLikeActionAsync, selectedBranchKnownRemoteNames, selectedBranchRepository?.currentBranch, selectedBranchRepository?.detached, selectedBranchRepository?.repoRoot, worktreeItems],
+    [branchPopup?.repositories, branchSelectedRepoRoot, buildDeletedBranchRecoveryNoticeActions, createWorktreeFromRefAsync, finalizeGitNotice, finishBranchCheckoutAsync, handlePullLikeResultAsync, knownRemoteNames, openActionDialogAsync, openBranchCompareCommits, openBranchCompareFilesDialogAsync, openBranchRemoteEditorAsync, openBranchRemoteManagerDialog, openOperationProblemDialog, openProjectAtPathAsync, pushFlowFeedbackNotice, refreshAllAsync, removeBranchRemoteAsync, repoDetached, repoBranch, repoRoot, retryCheckoutBranchAsync, retryCheckoutUpdateAsync, retryUpdateBranchAsync, runArbitraryBranchCompareAsync, runBranchPullLikeActionAsync, selectedBranchRepository, worktreeItems],
   );
 
   /**
@@ -14111,6 +14126,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         | "deleteTag"
         | "pushTag",
       target: string,
+      targetKind?: "local" | "remote" | "tag",
     ): Promise<void> => {
       if (!repoRoot) return;
       const refName = String(target || "").trim();
@@ -14176,7 +14192,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         else await refreshAllAsync({ keepLog: true });
         return;
       }
-      await runBranchTreeActionAsync(action as Exclude<typeof action, "deleteTag" | "pushTag">, refName);
+      await runBranchTreeActionAsync(action, refName, repoRoot, targetKind);
     },
     [
       branchPopup?.groups?.remote,
@@ -14938,12 +14954,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [diff, diffFullscreen, diffPinned]);
 
   useEffect(() => {
-    return () => {
-      if (workingWriteTimerRef.current) clearTimeout(workingWriteTimerRef.current);
-      workingWriteTimerRef.current = null;
-      workingWritePayloadRef.current = null;
-    };
-  }, []);
+    return () => workingFileWrites.flushAll();
+  }, [workingFileWrites]);
 
   /**
    * 监听上半区容器尺寸，为左侧提交面板与提交输入区的自适应提供基准。
@@ -17872,14 +17884,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 sideBySide={diffMode === "side"}
                 ignoreWhitespace={ignoreWhitespace}
                 collapseUnchanged={collapseUnchanged}
-                modifiedEditable={diff?.mode === "working"}
+                modifiedEditable={diff.mode === "working" && !!diff.repoRoot}
                 lineDecorations={partialCommitVisible ? diffPartialCommitLineDecorations : null}
                 partialCommitControls={partialCommitVisible ? diffPartialCommitControls : null}
                 onPartialCommitBlockToggle={partialCommitVisible ? toggleDiffPartialLineGroupSelection : undefined}
                 onPartialCommitLineToggle={partialCommitVisible ? toggleDiffPartialSingleLineSelection : undefined}
                 onModifiedContentChange={(content) => {
-                  if (!diff || diff.mode !== "working") return;
-                  scheduleWriteWorkingFile(diff.path, content);
+                  if (diff.mode !== "working" || !diff.repoRoot) return;
+                  workingFileWrites.schedule(diff.repoRoot, diff.path, content);
                 }}
                 onSelectionChange={setDiffEditorSelection}
                 activeLine={diffActiveLine}
@@ -18342,7 +18354,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       const pushActionShortcut = isHeadCommit ? "Ctrl+Shift+K" : undefined;
       const localBranchByName = new Map((branchPopup?.groups?.local || []).map((one) => [String(one.name || "").trim(), one] as const).filter((one) => !!one[0]));
       const parsedRefs = single
-        ? parseLogDecorationRefs(String(currentItem?.decorations || ""), branchPopup, String(repoBranch || ""))
+        ? parseLogDecorationRefs(String(currentItem?.fullDecorations || currentItem?.decorations || ""), branchPopup, String(repoBranch || ""))
         : { localBranches: [], remoteBranches: [], tags: [] };
       const branchRefs = [
         ...parsedRefs.localBranches.map((name) => ({ kind: "local" as const, name })),
@@ -18375,14 +18387,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           <ContextMenuSubmenu label={gt("workbench.branches.context.trackingBranch", "跟踪分支 '{{branch}}'", { branch: trackingRemoteRef })}>
             {renderContextMenuSections([
               [
-                <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", trackingRemoteRef); }} />,
-                <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: trackingRemoteRef })} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("newFrom", trackingRemoteRef); }} />,
+                <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", trackingRemoteRef, "remote"); }} />,
+                <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: trackingRemoteRef })} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("newFrom", trackingRemoteRef, "remote"); }} />,
                 <ContextMenuItem
                   key="checkoutRebaseCurrent"
                   label={gt("workbench.branches.context.checkoutAndRebaseToCurrent", "签出并变基到 '{{branch}}'", { branch: currentBranchLabel })}
                   disabled={!canCurrentBranchBasedOperation}
                   title={canCurrentBranchBasedOperation ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkoutRebaseCurrent", trackingRemoteRef); }}
+                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkoutRebaseCurrent", trackingRemoteRef, "remote"); }}
                 />,
               ],
               [
@@ -18403,14 +18415,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                   label={gt("workbench.branches.context.rebaseCurrentToTarget", "将 '{{branch}}' 变基到 '{{target}}'", { branch: currentBranchLabel, target: trackingRemoteRef })}
                   disabled={!canCurrentBranchBasedOperation}
                   title={canCurrentBranchBasedOperation ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("rebaseCurrentToTarget", trackingRemoteRef); }}
+                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("rebaseCurrentToTarget", trackingRemoteRef, "remote"); }}
                 />,
                 <ContextMenuItem
                   key="mergeTargetToCurrent"
                   label={gt("workbench.branches.context.mergeTargetToCurrent", "将 '{{target}}' 合并到 '{{branch}}' 中", { target: trackingRemoteRef, branch: currentBranchLabel })}
                   disabled={!canCurrentBranchBasedOperation}
                   title={canCurrentBranchBasedOperation ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", trackingRemoteRef); }}
+                  onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", trackingRemoteRef, "remote"); }}
                 />,
                 <ContextMenuItem key="createWorktree" label={gt("workbench.branches.context.createWorktree", "创建新工作树...")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("createWorktree", trackingRemoteRef); }} />,
               ],
@@ -18490,7 +18502,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 label={gt("workbench.branches.context.checkout", "签出")}
                 disabled={!canCheckout}
                 title={branchCheckedOutInOtherWorktreePath ? gt("workbench.branches.context.checkedOutInOtherWorktree", "已在其他 Worktree 签出：{{path}}", { path: branchCheckedOutInOtherWorktreePath }) : undefined}
-                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", refName); }}
+                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", refName, ref.kind); }}
               />
             ) : null,
             isLocal ? (
@@ -18511,14 +18523,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkoutUpdate", refName); }}
               />
             ) : null,
-            <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: refName })} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("newFrom", refName); }} />,
+            <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: refName })} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("newFrom", refName, ref.kind); }} />,
             !isCurrentBranchTarget ? (
               <ContextMenuItem
                 key="checkoutRebaseCurrent"
                 label={gt("workbench.branches.context.checkoutAndRebaseToCurrent", "签出并变基到 '{{branch}}'", { branch: currentBranchLabel })}
                 disabled={!hasCurrentBranch}
                 title={hasCurrentBranch ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkoutRebaseCurrent", refName); }}
+                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkoutRebaseCurrent", refName, ref.kind); }}
               />
             ) : null,
           ],
@@ -18543,7 +18555,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 label={gt("workbench.branches.context.rebaseCurrentToTarget", "将 '{{branch}}' 变基到 '{{target}}'", { branch: currentBranchLabel, target: refName })}
                 disabled={!hasCurrentBranch}
                 title={hasCurrentBranch ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("rebaseCurrentToTarget", refName); }}
+                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("rebaseCurrentToTarget", refName, ref.kind); }}
               />
             ) : null,
             !isCurrentBranchTarget ? (
@@ -18552,7 +18564,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 label={gt("workbench.branches.context.mergeTargetToCurrent", "将 '{{target}}' 合并到 '{{branch}}' 中", { target: refName, branch: currentBranchLabel })}
                 disabled={!hasCurrentBranch}
                 title={hasCurrentBranch ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", refName); }}
+                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", refName, ref.kind); }}
               />
             ) : null,
             <ContextMenuItem key="createWorktree" label={gt("workbench.branches.context.createWorktree", "创建新工作树...")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("createWorktree", refName); }} />,
@@ -18640,7 +18652,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         const sections: Array<Array<React.ReactNode | null | false>> = [
           [
             !isCurrentTagTarget ? (
-              <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", cleanName); }} />
+              <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} onClick={() => { setMenu(null); void runLogRefMenuActionAsync("checkout", cleanName, "tag"); }} />
             ) : null,
           ],
           [
@@ -18651,7 +18663,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 label={gt("workbench.branches.context.mergeTargetToCurrent", "将 '{{target}}' 合并到 '{{branch}}' 中", { target: cleanName, branch: currentBranchLabel })}
                 disabled={!hasCurrentBranch}
                 title={hasCurrentBranch ? undefined : gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持")}
-                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", cleanName); }}
+                onClick={() => { setMenu(null); void runLogRefMenuActionAsync("mergeTargetToCurrent", cleanName, "tag"); }}
               />
             ) : null,
           ],
@@ -19104,9 +19116,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               <ContextMenuSubmenu label={gt("workbench.branches.context.trackingBranch", "跟踪分支 '{{branch}}'", { branch: trackingRemoteRef })}>
                 {renderContextMenuSections([
                   [
-                    <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("checkout", trackingRemoteRef); }} />,
-                    <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: trackingRemoteRef })} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("newFrom", trackingRemoteRef); }} />,
-                    <ContextMenuItem key="checkoutRebaseCurrent" label={gt("workbench.branches.context.checkoutAndRebaseToCurrent", "签出并变基到 '{{branch}}'", { branch: currentBranchLabel })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("checkoutRebaseCurrent", trackingRemoteRef); }} />,
+                    <ContextMenuItem key="checkout" label={gt("workbench.branches.context.checkout", "签出")} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("checkout", trackingRemoteRef, undefined, "remote"); }} />,
+                    <ContextMenuItem key="newFrom" label={gt("workbench.branches.context.newBranchFrom", "从 '{{target}}' 新建分支...", { target: trackingRemoteRef })} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("newFrom", trackingRemoteRef, undefined, "remote"); }} />,
+                    <ContextMenuItem key="checkoutRebaseCurrent" label={gt("workbench.branches.context.checkoutAndRebaseToCurrent", "签出并变基到 '{{branch}}'", { branch: currentBranchLabel })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("checkoutRebaseCurrent", trackingRemoteRef, undefined, "remote"); }} />,
                   ],
                   [
                     <ContextMenuItem key="compareCurrent" label={gt("workbench.branches.context.compareWithCurrent", "与 '{{branch}}' 比较", { branch: currentBranchLabel })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("compareCurrent", trackingRemoteRef); }} />,
@@ -19115,8 +19127,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                     <ContextMenuItem key="compareAnyFiles" label={gt("workbench.branches.context.compareFilesWithAnyBranch", "与任意分支比较文件...")} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("compareAnyFiles", trackingRemoteRef); }} />,
                   ],
                   [
-                    <ContextMenuItem key="rebaseCurrentToTarget" label={gt("workbench.branches.context.rebaseCurrentToTarget", "将 '{{branch}}' 变基到 '{{target}}'", { branch: currentBranchLabel, target: trackingRemoteRef })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("rebaseCurrentToTarget", trackingRemoteRef); }} />,
-                    <ContextMenuItem key="mergeTargetToCurrent" label={gt("workbench.branches.context.mergeTargetToCurrent", "将 '{{target}}' 合并到 '{{branch}}' 中", { branch: currentBranchLabel, target: trackingRemoteRef })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("mergeTargetToCurrent", trackingRemoteRef); }} />,
+                    <ContextMenuItem key="rebaseCurrentToTarget" label={gt("workbench.branches.context.rebaseCurrentToTarget", "将 '{{branch}}' 变基到 '{{target}}'", { branch: currentBranchLabel, target: trackingRemoteRef })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("rebaseCurrentToTarget", trackingRemoteRef, undefined, "remote"); }} />,
+                    <ContextMenuItem key="mergeTargetToCurrent" label={gt("workbench.branches.context.mergeTargetToCurrent", "将 '{{target}}' 合并到 '{{branch}}' 中", { branch: currentBranchLabel, target: trackingRemoteRef })} disabled={!canCurrentBranchBasedOperation} title={!canCurrentBranchBasedOperation ? gt("workbench.branches.context.detachedHeadUnsupported", "游离 HEAD 状态下不支持") : undefined} onClick={() => { setMenu(null); void runBranchTreeActionAsync("mergeTargetToCurrent", trackingRemoteRef, undefined, "remote"); }} />,
                     <ContextMenuItem key="createWorktree" label={gt("workbench.branches.context.createWorktree", "创建新工作树...")} disabled={!trackingRemoteRef} onClick={() => { setMenu(null); void runBranchTreeActionAsync("createWorktree", trackingRemoteRef); }} />,
                   ],
                   [

@@ -9,8 +9,8 @@ import path from "node:path";
 import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { parseWorktreeListPorcelain } from "./worktreeList";
-import { pickRepoMainPathFromSnapshot, readWorktreeListSnapshotAsync, resolveRepoMainPathForBranchAsync, resolveRepoMainPathFromWorktreeAsync, resolveWorktreeBranchNameAsync } from "./worktreeMetaResolve";
-import { buildRestoreCommandsForWorktreeStateSnapshot, cleanupWorktreeStateSnapshotAsync, createWorktreeStateSnapshotAsync, restoreWorktreeStateSnapshotAsync, type WorktreeStateSnapshot } from "./worktreeStateSnapshot";
+import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
+import { cleanupWorktreeStateSnapshotAsync, createWorktreeStateSnapshotAsync, type WorktreeStateSnapshot } from "./worktreeStateSnapshot";
 import { estimateWorktreeTimeoutAsync, formatWorktreeTimeoutEstimate, type WorktreeTimeoutEstimate } from "./worktreeTimeout";
 import { applyWorktreePostSetupAsync, type WorktreePostSetupConfig } from "./worktreePostSetup";
 import { buildNextWorktreeMeta, deleteWorktreeMeta, getWorktreeMeta, setWorktreeMeta, type WorktreeMeta } from "../stores/worktreeMetaStore";
@@ -207,18 +207,6 @@ async function runExclusiveInRepoAsync<T>(repoKey: string, task: () => Promise<T
 }
 
 /**
- * best-effort 删除 worktree 目录（避免 `git worktree remove` 在文件占用/权限问题下残留目录）。
- * - 仅作为兜底：失败不抛错。
- */
-async function removeWorktreeDirBestEffortAsync(worktreePath: string): Promise<void> {
-  const wt = toFsPathAbs(worktreePath);
-  if (!wt) return;
-  try {
-    await fsp.rm(wt, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 } as any);
-  } catch {}
-}
-
-/**
  * 删除前检查 worktree 是否存在未提交修改或未跟踪文件。
  * - 用途：在真正执行 `git worktree remove` 之前，将“需要强制删除”的风险一次性返回给前端；
  * - 判定：只要 `git status --porcelain` 有输出，就视为需要 `--force`。
@@ -276,7 +264,7 @@ async function verifyGitCommitRefForRemoveAsync(args: {
 /**
  * 检查指定路径是否仍登记在 `git worktree list` 中。
  * - 用途：兼容 `git worktree remove` 已完成解绑，但目录清理因“Directory not empty”失败的场景；
- * - 返回 `registered=false` 时，可继续执行分支删除与兜底目录清理，而不再把该错误视为整体失败。
+ * - 已解绑时可继续执行分支删除；残留目录由用户检查后处理。
  */
 async function isWorktreeRegisteredAsync(args: {
   repoDir: string;
@@ -464,14 +452,14 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
    */
   const baseRefAtCreate = await execGitAsync({
     gitPath,
-    argv: ["-C", repoRoot, "rev-parse", "-q", "--verify", `${baseBranch}^{commit}`],
+    argv: ["-C", repoRoot, "rev-parse", "-q", "--verify", `refs/heads/${baseBranch}^{commit}`],
     timeoutMs: 8000,
   });
   const baseRefAtCreateSha = baseRefAtCreate.ok ? String(baseRefAtCreate.stdout || "").trim() : "";
 
   if (!baseRefAtCreate.ok) {
-    const current = await execGitAsync({ gitPath, argv: ["-C", repoRoot, "symbolic-ref", "--short", "-q", "HEAD"], timeoutMs: 8000 });
-    if (current.ok && String(current.stdout || "").trim() === baseBranch) {
+    const current = await execGitAsync({ gitPath, argv: ["-C", repoRoot, "symbolic-ref", "-q", "HEAD"], timeoutMs: 8000 });
+    if (current.ok && String(current.stdout || "").trim() === `refs/heads/${baseBranch}`) {
       const head = await execGitAsync({ gitPath, argv: ["-C", repoRoot, "rev-parse", "-q", "--verify", "HEAD^{commit}"], timeoutMs: 8000 });
       if (!head.ok) {
         const msg = "Initial commit required before creating a worktree";
@@ -697,7 +685,7 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
       const abortedBeforeRun = checkAborted();
       if (abortedBeforeRun) return abortedBeforeRun;
 
-      const worktreeAddArgs = ["-C", repoRoot, "worktree", "add", "-b", plan.wtBranch, plan.targetDir, baseBranch];
+      const worktreeAddArgs = ["-C", repoRoot, "worktree", "add", "-b", plan.wtBranch, plan.targetDir, baseRefAtCreateSha];
       log(`\n[${plan.providerId}#${plan.index}] $ git -C "${repoRoot}" worktree add -b "${plan.wtBranch}" "${plan.targetDir}" "${baseBranch}"\n`);
       const add = await spawnGitAsync({
         gitPath,
@@ -708,9 +696,9 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
         onStderr: (chunk) => log(`[${plan.providerId}#${plan.index}] ${chunk}`),
         signal,
       });
+      if (add.ok) return { ok: true };
       const abortedAfterRun = checkAborted();
       if (abortedAfterRun) return abortedAfterRun;
-      if (add.ok) return { ok: true };
 
       const failureMessage = formatGitFailure(add, "git worktree add failed");
       if (attempt < maxAttempts && isRetryableWorktreeAddError(failureMessage)) {
@@ -791,7 +779,7 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
     }
 
     reportProgress("正在应用保留项与初始化设置");
-    const warnings = await applyPostSetupIfNeeded(plan.targetDir, reportProgress);
+    const warnings = signal?.aborted ? [] : await applyPostSetupIfNeeded(plan.targetDir, reportProgress);
     reportProgress("正在写入 worktree 元数据");
     const meta: WorktreeMeta = {
       repoMainPath: baseRepoMainPath,
@@ -1168,8 +1156,8 @@ async function readBaseOriginalRefAsync(args: { repoMainPath: string; gitPath?: 
   const repoMainPath = toFsPathAbs(args.repoMainPath);
   const gitPath = args.gitPath;
 
-  const br = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "symbolic-ref", "--short", "-q", "HEAD"], timeoutMs: 8000 });
-  const branch = String(br.stdout || "").trim();
+  const br = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "symbolic-ref", "-q", "HEAD"], timeoutMs: 8000 });
+  const branch = String(br.stdout || "").trim().replace(/^refs\/heads\//, "");
   if (br.ok && branch) return { ok: true, ref: { kind: "branch", name: branch } };
   if (!br.ok && isGitLockedFailure(br)) return { ok: false, locked: true, stderr: String(br.stderr || ""), stdout: String(br.stdout || ""), error: br.error };
 
@@ -1193,8 +1181,8 @@ async function switchBaseToOriginalRefAsync(args: {
   const ref = args.ref;
   const argv =
     ref.kind === "branch"
-      ? ["-C", repoMainPath, "switch", ref.name]
-      : ["-C", repoMainPath, "switch", "--detach", ref.sha];
+      ? ["-C", repoMainPath, "switch", "--no-overwrite-ignore", "--no-guess", "--", ref.name]
+      : ["-C", repoMainPath, "switch", "--no-overwrite-ignore", "--detach", ref.sha];
   const res = await execGitAsync({ gitPath, argv, timeoutMs: 12_000 });
   if (res.ok) return { ok: true, locked: false, stderr: "", stdout: "" };
   return { ok: false, locked: isGitLockedFailure(res), stderr: String(res.stderr || ""), stdout: String(res.stdout || ""), error: res.error };
@@ -1482,7 +1470,7 @@ async function resolveForkBaseShaAsync(args: {
   if (canUseMeta) {
     const sha = await resolveCommitSha(String(meta?.baseRefAtCreate || ""));
     if (sha) {
-      const anc = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", sha, wtBranch], timeoutMs: 12_000 });
+      const anc = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", sha, `refs/heads/${wtBranch}`], timeoutMs: 12_000 });
       // merge-base --is-ancestor：0=是祖先（可用），1=否，其它=错误
       if (anc.exitCode === 0) return { ok: true, sha, source: "meta" };
       if (anc.exitCode === 1) log("提示：创建记录中的分叉点已不再是源分支的祖先，回退使用 merge-base 推断。\n");
@@ -1494,7 +1482,7 @@ async function resolveForkBaseShaAsync(args: {
     log("提示：当前选择的基分支/源分支与创建记录不一致，改用 merge-base 推断分叉点。\n");
   }
 
-  const mb = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", baseBranch, wtBranch], timeoutMs: 12_000 });
+  const mb = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", `refs/heads/${baseBranch}`, `refs/heads/${wtBranch}`], timeoutMs: 12_000 });
   if (!mb.ok) {
     const msg = pickGitFailureText(mb) || "git merge-base failed";
     return { ok: false, error: msg };
@@ -1528,6 +1516,8 @@ async function recycleWorktreeCoreAsync(args: {
   const repoMainPath = toFsPathAbs(args.repoMainPath);
   const baseBranch = String(args.baseBranch || "").trim();
   const wtBranch = String(args.wtBranch || "").trim();
+  const baseRef = `refs/heads/${baseBranch}`;
+  const wtRef = `refs/heads/${wtBranch}`;
   const gitPath = args.gitPath;
   const log = (text: string) => {
     try { args.onLog?.(String(text ?? "")); } catch {}
@@ -1546,7 +1536,7 @@ async function recycleWorktreeCoreAsync(args: {
   const rollbackTimeoutMs = 5 * 60_000;
 
   if (args.mode === "squash") {
-    const sw = await runGit(["-C", repoMainPath, "switch", baseBranch], 12_000);
+    const sw = await runGit(["-C", repoMainPath, "switch", "--no-overwrite-ignore", "--no-guess", "--", baseBranch], 12_000);
     if (!sw.ok) return { ok: false, errorCode: isGitLockedFailure(sw) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(sw.stderr || ""), stdout: String(sw.stdout || ""), error: sw.error };
 
     if (args.range === "since_fork") {
@@ -1560,7 +1550,7 @@ async function recycleWorktreeCoreAsync(args: {
       );
       try {
         log(`\n$ git -C "${repoMainPath}" diff --binary ${forkBaseSha} ${wtBranch} > "${patchFile}"\n`);
-        const diff = await spawnGitStdoutToFileAsync({ gitPath, argv: ["-C", repoMainPath, "diff", "--binary", forkBaseSha, wtBranch], timeoutMs: diffTimeoutMs, outFile: patchFile });
+        const diff = await spawnGitStdoutToFileAsync({ gitPath, argv: ["-C", repoMainPath, "diff", "--binary", forkBaseSha, wtRef, "--"], timeoutMs: diffTimeoutMs, outFile: patchFile });
         if (!diff.ok) {
           return {
             ok: false,
@@ -1586,16 +1576,14 @@ async function recycleWorktreeCoreAsync(args: {
           const isUnknown3way = /unknown option.*--3way|unknown option.*3way|unrecognized option.*--3way/i.test(msg);
           if (!isUnknown3way) {
             log("提示：补丁应用失败，正在回滚目标 worktree 到干净状态。\n");
-            try { await runGit(["-C", repoMainPath, "reset", "--hard"], rollbackTimeoutMs); } catch {}
-            try { await runGit(["-C", repoMainPath, "clean", "-fd"], rollbackTimeoutMs); } catch {}
+            try { await runGit(["-C", repoMainPath, "reset", "--merge"], rollbackTimeoutMs); } catch {}
             return { ok: false, errorCode: isGitLockedFailure(try1) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(try1.stderr || ""), stdout: String(try1.stdout || ""), error: try1.error || msg || "git apply failed" };
           }
 
           const try2 = await runGit([...baseArgv, patchFile], applyTimeoutMs);
           if (!try2.ok) {
             log("提示：补丁应用失败，正在回滚目标 worktree 到干净状态。\n");
-            try { await runGit(["-C", repoMainPath, "reset", "--hard"], rollbackTimeoutMs); } catch {}
-            try { await runGit(["-C", repoMainPath, "clean", "-fd"], rollbackTimeoutMs); } catch {}
+            try { await runGit(["-C", repoMainPath, "reset", "--merge"], rollbackTimeoutMs); } catch {}
             return { ok: false, errorCode: isGitLockedFailure(try2) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(try2.stderr || ""), stdout: String(try2.stdout || ""), error: try2.error || "git apply failed" };
           }
         }
@@ -1621,7 +1609,7 @@ async function recycleWorktreeCoreAsync(args: {
     }
 
     // 完整回收：沿用原有 squash 流程
-    const merge = await runGit(["-C", repoMainPath, "merge", "--squash", wtBranch], mergeTimeoutMs);
+    const merge = await runGit(["-C", repoMainPath, "merge", "--squash", "--no-overwrite-ignore", wtRef], mergeTimeoutMs);
     if (!merge.ok) return { ok: false, errorCode: isGitLockedFailure(merge) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(merge.stderr || ""), stdout: String(merge.stdout || ""), error: merge.error };
 
     const st2 = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "status", "--porcelain"], timeoutMs: 8000 });
@@ -1641,30 +1629,54 @@ async function recycleWorktreeCoreAsync(args: {
   }
 
   // rebase 模式：在 worktree 上 rebase，然后在目标 worktree fast-forward
-  const wtDirty = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain"], timeoutMs: 8000 });
-  if (wtDirty.ok && String(wtDirty.stdout || "").trim().length > 0) {
+  const wtDirty = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain", "--untracked-files=normal"], timeoutMs: 8000 });
+  if (!wtDirty.ok || String(wtDirty.stdout || "").trim().length > 0) {
     return { ok: false, errorCode: "WORKTREE_DIRTY", stderr: "", stdout: "" };
   }
 
-  const swWt = await runGit(["-C", wt, "switch", wtBranch], 12_000);
+  const swWt = await runGit(["-C", wt, "switch", "--no-overwrite-ignore", "--no-guess", "--", wtBranch], 12_000);
   if (!swWt.ok) return { ok: false, errorCode: isGitLockedFailure(swWt) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(swWt.stderr || ""), stdout: String(swWt.stdout || ""), error: swWt.error };
+
+  const ignored = await execGitAsync({ gitPath, argv: ["-C", wt, "ls-files", "--others", "--ignored", "--exclude-standard", "-z"], timeoutMs: 12_000 });
+  if (!ignored.ok) return { ok: false, stderr: ignored.stderr, stdout: "", error: "无法检查工作树中的忽略文件" };
+  if (ignored.stdout) {
+    // 变基没有保护忽略文件的参数，需检查新基线和重放过程会写入的路径。
+    const ranges = [`${baseRef}...${wtRef}`, ...(args.forkBaseSha ? [`${args.forkBaseSha}..${wtRef}`] : [])];
+    const results = await Promise.all(ranges.map((range) => execGitAsync({ gitPath, argv: ["-C", wt, "log", "--format=", "--name-only", "-z", range, "--"], timeoutMs: 60_000 })));
+    const failure = results.find((result) => !result.ok);
+    if (failure) return { ok: false, stderr: failure.stderr, stdout: "", error: "无法检查变基可能覆盖的文件" };
+    const paths = new Set(results.flatMap((result) => result.stdout.split("\0").filter(Boolean).map((entry) => toFsPathKey(path.join(wt, entry)))));
+    const parents = new Set<string>();
+    for (const changed of paths) {
+      for (let pos = changed.lastIndexOf("/"); pos > 0; pos = changed.lastIndexOf("/", pos - 1)) parents.add(changed.slice(0, pos));
+    }
+    const collision = ignored.stdout.split("\0").filter(Boolean).find((entry) => {
+      const key = toFsPathKey(path.join(wt, entry));
+      if (parents.has(key) || paths.has(key)) return true;
+      for (let pos = key.lastIndexOf("/"); pos > 0; pos = key.lastIndexOf("/", pos - 1)) {
+        if (paths.has(key.slice(0, pos))) return true;
+      }
+      return false;
+    });
+    if (collision) return { ok: false, stderr: "", stdout: "", error: `变基可能覆盖本地忽略文件：${collision}` };
+  }
 
   const rebase =
     args.range === "since_fork"
       ? (() => {
           const forkBaseSha = String(args.forkBaseSha || "").trim();
           if (!forkBaseSha) return null;
-          return runGit(["-C", wt, "rebase", "--onto", baseBranch, forkBaseSha, wtBranch], rebaseTimeoutMs);
+          return runGit(["-C", wt, "rebase", "--onto", baseRef, forkBaseSha], rebaseTimeoutMs);
         })()
-      : runGit(["-C", wt, "rebase", baseBranch], rebaseTimeoutMs);
+      : runGit(["-C", wt, "rebase", baseRef], rebaseTimeoutMs);
   if (!rebase) return { ok: false, errorCode: "INVALID_ARGS", stderr: "", stdout: "", error: "缺少 forkBaseSha" };
   const rebaseRes = await rebase;
   if (!rebaseRes.ok) return { ok: false, errorCode: isGitLockedFailure(rebaseRes) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(rebaseRes.stderr || ""), stdout: String(rebaseRes.stdout || ""), error: rebaseRes.error };
 
-  const swMain = await runGit(["-C", repoMainPath, "switch", baseBranch], 12_000);
+  const swMain = await runGit(["-C", repoMainPath, "switch", "--no-overwrite-ignore", "--no-guess", "--", baseBranch], 12_000);
   if (!swMain.ok) return { ok: false, errorCode: isGitLockedFailure(swMain) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(swMain.stderr || ""), stdout: String(swMain.stdout || ""), error: swMain.error };
 
-  const ff = await runGit(["-C", repoMainPath, "merge", "--ff-only", wtBranch], ffTimeoutMs);
+  const ff = await runGit(["-C", repoMainPath, "merge", "--ff-only", "--no-overwrite-ignore", wtRef], ffTimeoutMs);
   if (!ff.ok) return { ok: false, errorCode: isGitLockedFailure(ff) ? "BASE_WORKTREE_LOCKED" : undefined, stderr: String(ff.stderr || ""), stdout: String(ff.stdout || ""), error: ff.error };
   return { ok: true };
 }
@@ -1687,18 +1699,11 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
   const wtBranch = String(req.wtBranch || "").trim();
   if (!baseBranch || !wtBranch) return { ok: false, errorCode: "INVALID_ARGS", details: { repoMainPath: undefined, baseBranch, wtBranch } };
 
-  // 1) 解析 repoMainPath：优先使用创建记录；缺失则尝试从 git worktree 信息推断
+  // 1) 从登记的工作树中选择基分支所在目录。
+  const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
+  if (!linked.ok) return { ok: false, errorCode: "META_MISSING", details: { baseBranch, wtBranch, error: linked.error } };
   let meta: WorktreeMeta | null = getWorktreeMeta(wt);
-  let repoMainPath = toFsPathAbs(String(meta?.repoMainPath || ""));
-  const preferredRepoMain = await resolveRepoMainPathForBranchAsync({ dir: wt, branch: baseBranch, fallbackPath: repoMainPath, gitPath, timeoutMs: 12_000 });
-  if (preferredRepoMain.ok) repoMainPath = preferredRepoMain.repoMainPath;
-  if (!repoMainPath) {
-    const inferred = await resolveRepoMainPathFromWorktreeAsync({ worktreePath: wt, gitPath, timeoutMs: 12_000 });
-    if (!inferred.ok) {
-      return { ok: false, errorCode: "META_MISSING", details: { repoMainPath: undefined, error: preferredRepoMain.ok ? inferred.error : preferredRepoMain.error } };
-    }
-    repoMainPath = inferred.repoMainPath;
-  }
+  const { repoMainPath } = pickRepoMainPathFromSnapshot({ snapshot: linked.snapshot, branch: baseBranch, fallbackPath: meta?.repoMainPath });
 
   // 2) 记录/更新 base/wt 选择（用于下次默认值，以及 delete/reset 等后续操作）
   try {
@@ -1733,7 +1738,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
     }
 
     // 目标 worktree 是否干净
-    const mainStatus = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "status", "--porcelain"], timeoutMs: 8000 });
+    const mainStatus = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "status", "--porcelain", "--untracked-files=normal"], timeoutMs: 8000 });
     if (!mainStatus.ok) {
       const code: RecycleWorktreeErrorCode = isGitLockedFailure(mainStatus) ? "BASE_WORKTREE_LOCKED" : "UNKNOWN";
       return { ok: false, errorCode: code, details: { repoMainPath, baseBranch, wtBranch, stderr: String(mainStatus.stderr || ""), stdout: String(mainStatus.stdout || ""), error: mainStatus.error } };
@@ -1747,7 +1752,42 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
       return { ok: false, errorCode: "BASE_WORKTREE_DIRTY", details: { repoMainPath, baseBranch, wtBranch } };
     }
 
-    // B/C) 自动 stash（仅当目标 worktree 脏且用户确认继续）
+    // 先验证分叉点，避免参数无效时已经移走本地改动。
+    // 当选择“仅分叉点之后”时，不做“失败即自动回退完整回收”，避免误扩大回收范围。
+    const requestedRange = req.range === "full" ? "full" : "since_fork";
+    let forkBaseSha: string | undefined = undefined;
+
+    if (requestedRange === "since_fork") {
+      const manualRef = String(req.forkBaseRef || "").trim();
+
+      // 1) 手动分叉点：优先使用，并做严格校验（必须为源分支祖先）
+      if (manualRef) {
+        const rp = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "rev-parse", "--verify", `${manualRef}^{commit}`], timeoutMs: 12_000 });
+        if (!rp.ok) {
+          return { ok: false, errorCode: "FORK_POINT_INVALID", details: { repoMainPath, baseBranch, wtBranch, error: pickGitFailureText(rp) || "分叉点提交号无效" } };
+        }
+        const sha = String(rp.stdout || "").trim();
+        const anc = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", sha, `refs/heads/${wtBranch}`], timeoutMs: 12_000 });
+        // merge-base --is-ancestor：0=是祖先（可用），1=否，其它=错误
+        if (anc.exitCode !== 0) {
+          const msg = anc.exitCode === 1 ? "分叉点不是源分支的祖先" : (pickGitFailureText(anc) || "校验分叉点失败");
+          return { ok: false, errorCode: "FORK_POINT_INVALID", details: { repoMainPath, baseBranch, wtBranch, error: msg } };
+        }
+        forkBaseSha = sha;
+        log(`分叉点边界：${forkBaseSha}（来源：手动指定）。\n`);
+      } else {
+        // 2) 自动分叉点：优先创建记录，否则 merge-base
+        const fork = await resolveForkBaseShaAsync({ repoMainPath, gitPath, baseBranch, wtBranch, meta, onLog: req.onLog });
+        if (!fork.ok) {
+          return { ok: false, errorCode: "FORK_POINT_UNAVAILABLE", details: { repoMainPath, baseBranch, wtBranch, error: fork.error } };
+        }
+        forkBaseSha = fork.sha;
+        const sourceLabel = fork.source === "meta" ? "创建记录" : "merge-base";
+        log(`分叉点边界：${forkBaseSha}（来源：${sourceLabel}）。\n`);
+      }
+    }
+
+    // 自动 stash（仅当目标工作树有改动且用户确认继续）。
     const willAutoStash = isMainDirty && req.autoStashBaseWorktree === true;
     let originalRef: RecycleWorktreeDetails["originalRef"] | undefined = undefined;
     let stashes: RecycleBaseWorktreeStash[] = [];
@@ -1776,7 +1816,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
       stashes = [{ kind, sha: baseSnapshot.stashSha, message: baseSnapshot.stashMessage }];
 
       // 复验：stash 完毕后目标 worktree 必须干净，否则中止并提示外部处理（stash 已创建，避免用户担心丢改动）
-      const st2 = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "status", "--porcelain"], timeoutMs: 8000 });
+      const st2 = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "status", "--porcelain", "--untracked-files=normal"], timeoutMs: 8000 });
       if (!st2.ok) {
         const code: RecycleWorktreeErrorCode = isGitLockedFailure(st2) ? "BASE_WORKTREE_LOCKED" : "UNKNOWN";
         return {
@@ -1788,7 +1828,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
             wtBranch,
             originalRef,
             stashes,
-            suggestedRestoreCommand: baseSnapshot ? buildRestoreCommandsForWorktreeStateSnapshot(baseSnapshot) : buildRestoreCommandsForStashes(stashes),
+            suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes),
             stderr: String(st2.stderr || ""),
             stdout: String(st2.stdout || ""),
             error: st2.error,
@@ -1799,43 +1839,8 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
         return {
           ok: false,
           errorCode: "BASE_WORKTREE_DIRTY_AFTER_STASH",
-          details: { repoMainPath, baseBranch, wtBranch, originalRef, stashes, suggestedRestoreCommand: baseSnapshot ? buildRestoreCommandsForWorktreeStateSnapshot(baseSnapshot) : buildRestoreCommandsForStashes(stashes) },
+          details: { repoMainPath, baseBranch, wtBranch, originalRef, stashes, suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes) },
         };
-      }
-    }
-
-    // D) 执行回收（复用既有 squash/rebase 流程）
-    // 当选择“仅分叉点之后”时，不做“失败即自动回退完整回收”，避免误扩大回收范围。
-    const requestedRange = req.range === "full" ? "full" : "since_fork";
-    let forkBaseSha: string | undefined = undefined;
-
-    if (requestedRange === "since_fork") {
-      const manualRef = String(req.forkBaseRef || "").trim();
-
-      // 1) 手动分叉点：优先使用，并做严格校验（必须为源分支祖先）
-      if (manualRef) {
-        const rp = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "rev-parse", "--verify", `${manualRef}^{commit}`], timeoutMs: 12_000 });
-        if (!rp.ok) {
-          return { ok: false, errorCode: "FORK_POINT_INVALID", details: { repoMainPath, baseBranch, wtBranch, error: pickGitFailureText(rp) || "分叉点提交号无效" } };
-        }
-        const sha = String(rp.stdout || "").trim();
-        const anc = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", sha, wtBranch], timeoutMs: 12_000 });
-        // merge-base --is-ancestor：0=是祖先（可用），1=否，其它=错误
-        if (anc.exitCode !== 0) {
-          const msg = anc.exitCode === 1 ? "分叉点不是源分支的祖先" : (pickGitFailureText(anc) || "校验分叉点失败");
-          return { ok: false, errorCode: "FORK_POINT_INVALID", details: { repoMainPath, baseBranch, wtBranch, error: msg } };
-        }
-        forkBaseSha = sha;
-        log(`分叉点边界：${forkBaseSha}（来源：手动指定）。\n`);
-      } else {
-        // 2) 自动分叉点：优先创建记录，否则 merge-base
-        const fork = await resolveForkBaseShaAsync({ repoMainPath, gitPath, baseBranch, wtBranch, meta, onLog: req.onLog });
-        if (!fork.ok) {
-          return { ok: false, errorCode: "FORK_POINT_UNAVAILABLE", details: { repoMainPath, baseBranch, wtBranch, error: fork.error } };
-        }
-        forkBaseSha = fork.sha;
-        const sourceLabel = fork.source === "meta" ? "创建记录" : "merge-base";
-        log(`分叉点边界：${forkBaseSha}（来源：${sourceLabel}）。\n`);
       }
     }
 
@@ -1853,7 +1858,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
             wtBranch,
             originalRef,
             stashes,
-            suggestedRestoreCommand: baseSnapshot ? buildRestoreCommandsForWorktreeStateSnapshot(baseSnapshot) : buildRestoreCommandsForStashes(stashes),
+            suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes),
             stderr: core.stderr,
             stdout: core.stdout,
             error: core.error,
@@ -1867,7 +1872,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
     // 未启用 stash：整体成功
     if (stashes.length === 0) return { ok: true };
 
-    // E) 回收成功后自动恢复（强恢复 + drop）
+    // E) 回收成功后恢复本地改动，确认应用成功后才移除备份。
     if (originalRef) {
       log("回收完成：正在切回目标 worktree 原始位置。\n");
       const back = await switchBaseToOriginalRefAsync({ repoMainPath, gitPath, ref: originalRef });
@@ -1881,7 +1886,7 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
             wtBranch,
             originalRef,
             stashes,
-            suggestedRestoreCommand: baseSnapshot ? buildRestoreCommandsForWorktreeStateSnapshot(baseSnapshot) : buildRestoreCommandsForStashes(stashes),
+            suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes),
             stderr: back.stderr,
             stdout: back.stdout,
             error: back.error,
@@ -1890,13 +1895,16 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
       }
     }
 
-    const stagedStash = stashes.find((s) => s.kind === "staged");
-    const unstagedStash = stashes.find((s) => s.kind === "unstaged");
-
-    // 新策略：强恢复（工作区快照 + index 字节快照）——只覆盖，不做 apply/merge
-    if (baseSnapshot) {
-      log(`正在强恢复目标 worktree（stash: ${baseSnapshot.stashSha}）。\n`);
-      const restore = await restoreWorktreeStateSnapshotAsync({ repoMainPath, gitPath, snapshot: baseSnapshot, onLog: req.onLog });
+    for (const stash of stashes) {
+      log(`正在恢复工作树的本地改动（stash: ${stash.sha}）。\n`);
+      // 在新的基线上应用原改动，避免用旧索引和旧工作树覆盖刚合入的内容。
+      const restore = await spawnGitAsync({
+        gitPath,
+        argv: ["-C", repoMainPath, "stash", "apply", "--index", stash.sha],
+        timeoutMs: 10 * 60_000,
+        onStdout: log,
+        onStderr: log,
+      });
       if (!restore.ok) {
         const unmerged = await hasUnmergedFilesAsync({ repoMainPath, gitPath });
         const isConflict = unmerged.ok && unmerged.has;
@@ -1909,20 +1917,13 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
             wtBranch,
             originalRef,
             stashes,
-            suggestedRestoreCommand: baseSnapshot ? buildRestoreCommandsForWorktreeStateSnapshot(baseSnapshot) : buildRestoreCommandsForStashes(stashes),
+            suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes),
             stderr: restore.stderr,
             stdout: restore.stdout,
             error: restore.error,
           },
         };
       }
-    } else if (unstagedStash?.sha || stagedStash?.sha) {
-      // 兜底：理论上不会进入（willAutoStash=true 时一定会有 baseSnapshot）
-      return {
-        ok: true,
-        warningCode: "BASE_WORKTREE_RESTORE_FAILED",
-        details: { repoMainPath, baseBranch, wtBranch, originalRef, stashes, suggestedRestoreCommand: buildRestoreCommandsForStashes(stashes), stderr: "", stdout: "", error: "缺少快照信息，无法自动恢复" },
-      };
     }
 
     const dropCmd = stashes.map((s) => (s?.sha ? `git stash drop ${s.sha}` : "")).filter(Boolean).join("\n");
@@ -1962,45 +1963,18 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
   const task = (async (): Promise<RemoveWorktreeResult> => {
     const gitPath = req.gitPath;
     const meta = getWorktreeMeta(wt);
-    let repoMainPath = toFsPathAbs(String(meta?.repoMainPath || ""));
-    const preferredRepoMain = await resolveRepoMainPathForBranchAsync({
-      dir: wt,
-      branch: String(meta?.baseBranch || "").trim(),
-      fallbackPath: repoMainPath,
-      gitPath,
-      timeoutMs: 12_000,
+    const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
+    if (!linked.ok) return { ok: false, removedWorktree: false, removedBranch: false, error: linked.error };
+    const { repoMainPath } = pickRepoMainPathFromSnapshot({
+      snapshot: linked.snapshot, branch: meta?.baseBranch, fallbackPath: meta?.repoMainPath,
     });
-    if (preferredRepoMain.ok) repoMainPath = preferredRepoMain.repoMainPath;
-    if (!repoMainPath) {
-      const inferred = await resolveRepoMainPathFromWorktreeAsync({ worktreePath: wt, gitPath, timeoutMs: 12_000 });
-      if (!inferred.ok) {
-        return {
-          ok: false,
-          removedWorktree: false,
-          removedBranch: false,
-          error: inferred.error || (!preferredRepoMain.ok ? preferredRepoMain.error : "missing repoMainPath"),
-        };
-      }
-      repoMainPath = inferred.repoMainPath;
-    }
 
-    // deleteBranch=true 时需要的关键信息尽量在 remove 之前解析（避免目录被移除后无法读取）。
-    // - 优先读取 worktree 当前真实分支，兼容用户在创建后手动改名导致元数据过期的场景；
-    // - 若当前为 detached HEAD 或解析失败，再回退到创建记录中的 wtBranch。
-    let resolvedWtBranch = String(meta?.wtBranch || "").trim();
-    if (req.deleteBranch) {
-      const inferred = await resolveWorktreeBranchNameAsync({ repoDir: repoMainPath, worktreePath: wt, gitPath, timeoutMs: 12_000 });
-      if (inferred.ok && !inferred.detached) {
-        const inferredBranch = String(inferred.branch || "").trim();
-        if (inferredBranch) resolvedWtBranch = inferredBranch;
-      }
-    }
-
-    let baseRefForMergedCheck = String(meta?.baseBranch || "").trim();
-    if (req.deleteBranch && !baseRefForMergedCheck) {
-      const cur = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "symbolic-ref", "--short", "-q", "HEAD"], timeoutMs: 8000 });
-      baseRefForMergedCheck = String(cur.stdout || "").trim() || "HEAD";
-    }
+    // 删除前只采用 Git 当前登记的分支，避免分离状态误删元数据里的旧分支。
+    const entry = linked.snapshot.worktrees.find((item) => toFsPathKey(item.worktree) === key);
+    const wtRef = String(entry?.branch || "");
+    const resolvedWtBranch = wtRef.startsWith("refs/heads/") ? wtRef.slice("refs/heads/".length) : "";
+    const baseBranch = String(meta?.baseBranch || "").trim();
+    const baseRefForMergedCheck = baseBranch ? `refs/heads/${baseBranch}` : "HEAD";
 
     let isMergedWithBaseRef: boolean | null = null;
     const wtBranchForDelete = String(resolvedWtBranch || "").trim();
@@ -2013,7 +1987,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (!baseRefValid.valid) {
         isMergedWithBaseRef = false;
       } else {
-        const merged = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", wtBranchForDelete, baseRef], timeoutMs: 10_000 });
+        const merged = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", wtRef, baseRef], timeoutMs: 10_000 });
         // merge-base --is-ancestor：0=是祖先（已合并），1=否，其它=错误
         if (merged.exitCode !== 0 && merged.exitCode !== 1) {
           return { ok: false, removedWorktree: false, removedBranch: false, error: merged.error || merged.stderr.trim() || "git merge-base failed" };
@@ -2054,7 +2028,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (!req.forceRemoveWorktree && /not clean|contains modified|modified files/i.test(msg)) {
         return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, error: msg };
       }
-      // 若 worktree 已被移除/不再登记（包括目录未完全清理），则继续执行分支删除与兜底清理逻辑。
+      // 若工作树已解绑，只继续处理分支，避免误删留在原路径的其他文件。
       const alreadyGone = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
       const maybeCleanupOnlyFailure = /Directory not empty|failed to delete/i.test(msg);
       if (alreadyGone || maybeCleanupOnlyFailure) {
@@ -2099,8 +2073,6 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
 
     // 2) 清理元数据：无论是否删除分支，只要 worktree 已删除就应移除映射
     try { if (removedWorktree) deleteWorktreeMeta(wt); } catch {}
-    // 3) 兜底：强制删除目录（避免残留阻塞后续创建/删除）
-    try { if (removedWorktree) await removeWorktreeDirBestEffortAsync(wt); } catch {}
     return { ok: true, removedWorktree, removedBranch };
   })();
 

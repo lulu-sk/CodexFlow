@@ -961,6 +961,46 @@ describe("featureService operation control", () => {
     },
     { timeout: 90_000 },
   );
+
+  it(
+    "changes.restoreFromRevision 先确认再覆盖同名未跟踪或已忽略文件",
+    async () => {
+      const fixture = await createRepoFixture("codexflow-restore-untracked-revision");
+      try {
+        const files = ["new.txt", "ignored/item.txt"];
+        await writeFileAsync(fixture.repo, ".gitignore", "ignored/\n");
+        for (const file of files) await writeFileAsync(fixture.repo, file, "historical\n");
+        await gitAsync(fixture.repo, ["add", "-f", "--", ".gitignore", ...files]);
+        await gitAsync(fixture.repo, ["commit", "-m", "historical files"]);
+        await gitAsync(fixture.repo, ["rm", "--", ...files]);
+        await gitAsync(fixture.repo, ["commit", "-m", "remove historical files"]);
+        for (const file of files) await writeFileAsync(fixture.repo, file, "uncommitted\n");
+
+        const request = {
+          action: "changes.restoreFromRevision",
+          payload: { repoPath: fixture.repo, files, revision: "HEAD^" },
+          userDataPath: fixture.userDataPath,
+        };
+        const firstRes = await dispatchGitFeatureAction(request);
+        expect(firstRes.ok).toBe(false);
+        expect(firstRes.data?.operationProblem?.kind).toBe("local-changes-overwritten");
+        expect(firstRes.data?.operationProblem?.files).toEqual(expect.arrayContaining(files));
+        for (const file of files)
+          expect(await fsp.readFile(path.join(fixture.repo, file), "utf8")).toBe("uncommitted\n");
+
+        const retryRes = await dispatchGitFeatureAction({
+          ...request,
+          payload: { ...request.payload, overwriteModified: true },
+        });
+        expect(retryRes.ok).toBe(true);
+        for (const file of files)
+          expect((await fsp.readFile(path.join(fixture.repo, file), "utf8")).replace(/\r\n/g, "\n")).toBe("historical\n");
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    { timeout: 90_000 },
+  );
 });
 
 describe("featureService branch pull-like actions", () => {

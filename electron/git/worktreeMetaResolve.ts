@@ -80,6 +80,24 @@ export async function readWorktreeListSnapshotAsync(args: {
   return { ok: true, snapshot: { repoRoot: toFsPathAbs(repoRoot), worktrees, mainWorktree } };
 }
 
+/**
+ * 破坏性操作只接受 Git 仍登记的独立工作树根目录，防止过期路径落到主仓或其他目录。
+ */
+export async function readLinkedWorktreeSnapshotAsync(args: {
+  dir: string;
+  gitPath?: string;
+  timeoutMs?: number;
+}): Promise<ReadWorktreeListSnapshotResult> {
+  const result = await readWorktreeListSnapshotAsync(args);
+  if (!result.ok) return result;
+  const { snapshot } = result;
+  const key = toFsPathKey(args.dir);
+  if (key === toFsPathKey(snapshot.repoRoot) && snapshot.worktrees.slice(1).some((entry) => (
+    toFsPathKey(resolveWorktreeEntryPath(snapshot, entry)) === key
+  ))) return result;
+  return { ok: false, error: "目标已不是登记的独立工作树，请刷新后重试" };
+}
+
 export type ResolveRepoMainPathResult =
   | { ok: true; repoMainPath: string; repoRoot: string; source: "worktree-list" | "repo-root" }
   | { ok: false; error: string };

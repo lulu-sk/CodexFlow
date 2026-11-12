@@ -4,7 +4,7 @@
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
-import { doSystemUnshelveAsync } from "./vcsShelveUtils";
+import { doSystemUnshelveAsync, listApplicableShelfPatchPathsAsync } from "./vcsShelveUtils";
 import type {
   GitShelfManagerRuntime,
   GitShelveRestoreOptions,
@@ -193,21 +193,60 @@ async function writeGitTextOutputToFileAsync(
 }
 
 /**
- * 读取指定补丁命令涉及的路径集合，供 partial unshelve 精准筛选 index/worktree 补丁目标。
+ * 核对要清理的改动确实都写进了补丁；无法确认时保留工作区。
  */
-async function listGitPatchPathsAsync(
-  runtime: Pick<GitShelfManagerRuntime, "runGitExecAsync">,
+async function verifyShelvedPatchAsync(
+  runtime: Pick<GitShelfManagerRuntime, "runGitExecAsync" | "toGitErrorMessage">,
   repoRoot: string,
-  argv: string[],
-): Promise<string[]> {
-  const res = await runtime.runGitExecAsync(repoRoot, argv, 10_000);
-  if (!res.ok) return [];
-  return Array.from(new Set(
-    String(res.stdout || "")
-      .split(/\r?\n/)
-      .map((item) => String(item || "").trim().replace(/\\/g, "/"))
-      .filter(Boolean),
-  ));
+  diffArgs: string[],
+  patchPath: string,
+  hasPatch: boolean,
+): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+  const res = await runtime.runGitExecAsync(repoRoot, diffArgs, 30_000);
+  if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, "确认搁置补丁路径失败") };
+  const paths = Array.from(new Set(res.stdout.split("\0").filter(Boolean)));
+  if (!hasPatch && paths.length === 0) return { ok: true, paths };
+
+  const parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath);
+  if (!parsed.ok) return parsed;
+  if (parsed.paths.size !== paths.length
+      || paths.some((item) => item !== item.trim().replace(/\\/g, "/") || !parsed.paths.has(item))) {
+    return { ok: false, error: "搁置补丁没有包含全部改动，已保留工作区" };
+  }
+  return { ok: true, paths };
+}
+
+/**
+ * 工作区内容经清洗过滤器处理后可能无法从补丁还原，遇到这类文件时停止清理。
+ */
+async function checkShelveFiltersAsync(
+  runtime: GitShelfManagerRuntime,
+  repoRoot: string,
+  paths: string[],
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  if (paths.length === 0) return { ok: true };
+  const config = await runtime.runGitExecAsync(repoRoot, ["config", "--null", "--get-regexp", "^filter\\..*\\.(clean|process)$"], 10_000);
+  if (config.exitCode === 1) return { ok: true };
+  if (!config.ok) return { ok: false, error: runtime.toGitErrorMessage(config, "检查搁置文件的过滤器失败") };
+
+  const commands = new Map<string, string>();
+  for (const entry of config.stdout.split("\0").filter(Boolean)) {
+    const separator = entry.indexOf("\n");
+    if (separator >= 0) commands.set(entry.slice(0, separator), entry.slice(separator + 1));
+  }
+  const filters = new Set(Array.from(commands)
+    .filter(([, command]) => command.trim())
+    .map(([key]) => key.slice("filter.".length, key.lastIndexOf("."))));
+  if (filters.size === 0) return { ok: true };
+
+  const attributes = await runtime.runGitExecAsync(repoRoot, ["check-attr", "-z", "filter", "--", ...paths], 30_000);
+  if (!attributes.ok) return { ok: false, error: runtime.toGitErrorMessage(attributes, "读取搁置文件的过滤器失败") };
+  const fields = attributes.stdout.split("\0");
+  for (let index = 0; index + 2 < fields.length; index += 3) {
+    if (filters.has(fields[index + 2]!))
+      return { ok: false, error: `无法确认过滤后的补丁能还原 ${fields[index]}，已保留工作区` };
+  }
+  return { ok: true };
 }
 
 /**
@@ -237,14 +276,14 @@ export function getShelvedRootDirectory(
  * 为指定 root 写入 index/worktree 补丁文件；路径为空时创建空文件占位，便于后续统一流程处理。
  */
 async function writeRootPatchFilesAsync(
-  runtime: Pick<GitShelfManagerRuntime, "runGitStdoutToFileAsync" | "toGitErrorMessage">,
+  runtime: GitShelfManagerRuntime,
   repoRoot: string,
   rootDir: string,
   paths: string[],
 ): Promise<{
   ok: true;
-  hasIndexPatch: boolean;
-  hasWorktreePatch: boolean;
+  indexPaths: string[];
+  worktreePaths: string[];
 } | {
   ok: false;
   error: string;
@@ -261,20 +300,28 @@ async function writeRootPatchFilesAsync(
     await fsp.writeFile(worktreePatchPath, "", "utf8");
     return {
       ok: true,
-      hasIndexPatch: false,
-      hasWorktreePatch: false,
+      indexPaths: [],
+      worktreePaths: [],
     };
   }
+  const diffArgs = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short"];
+  const patchArgs = ["--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--", ...normalizedPaths];
   const [indexRes, worktreeRes] = await Promise.all([
-    writeGitTextOutputToFileAsync(runtime, repoRoot, ["diff", "--cached", "--binary", "--full-index", "--", ...normalizedPaths], indexPatchPath, "生成已暂存改动补丁失败"),
-    writeGitTextOutputToFileAsync(runtime, repoRoot, ["diff", "--binary", "--full-index", "--", ...normalizedPaths], worktreePatchPath, "生成工作区改动补丁失败"),
+    writeGitTextOutputToFileAsync(runtime, repoRoot, [...diffArgs, "--cached", ...patchArgs], indexPatchPath, "生成已暂存改动补丁失败"),
+    writeGitTextOutputToFileAsync(runtime, repoRoot, [...diffArgs, ...patchArgs], worktreePatchPath, "生成工作区改动补丁失败"),
   ]);
   if (!indexRes.ok) return indexRes;
   if (!worktreeRes.ok) return worktreeRes;
+  const [indexPaths, worktreePaths] = await Promise.all([
+    verifyShelvedPatchAsync(runtime, repoRoot, [...diffArgs, "--cached", "--name-only", "-z", "--", ...normalizedPaths], indexPatchPath, indexRes.hasContent),
+    verifyShelvedPatchAsync(runtime, repoRoot, [...diffArgs, "--name-only", "-z", "--", ...normalizedPaths], worktreePatchPath, worktreeRes.hasContent),
+  ]);
+  if (!indexPaths.ok) return indexPaths;
+  if (!worktreePaths.ok) return worktreePaths;
   return {
     ok: true,
-    hasIndexPatch: indexRes.hasContent,
-    hasWorktreePatch: worktreeRes.hasContent,
+    indexPaths: indexPaths.paths,
+    worktreePaths: worktreePaths.paths,
   };
 }
 
@@ -282,13 +329,18 @@ async function writeRootPatchFilesAsync(
  * 把未跟踪文件复制进 shelf 目录，并返回恢复时所需的文件清单。
  */
 async function copyUntrackedPathToShelfAsync(sourcePath: string, targetPath: string): Promise<void> {
-  const sourceStat = await fsp.stat(sourcePath);
   await ensureDirectoryAsync(path.dirname(targetPath));
-  if (sourceStat.isDirectory()) {
-    await fsp.cp(sourcePath, targetPath, { recursive: true, force: false, errorOnExist: true });
-    return;
-  }
-  await fsp.copyFile(sourcePath, targetPath);
+  await fsp.cp(sourcePath, targetPath, {
+    recursive: true,
+    force: false,
+    errorOnExist: true,
+    /** 检查每一项，避免把目录里的链接当成已备份的文件。 */
+    async filter(currentPath) {
+      if ((await fsp.lstat(currentPath)).isSymbolicLink())
+        throw new Error(`无法安全搁置未跟踪的符号链接 ${path.basename(currentPath)}，已保留工作区`);
+      return true;
+    },
+  });
 }
 
 /**
@@ -334,28 +386,28 @@ async function createShelvedRootEntryAsync(
       .map((item) => String(item || "").trim().replace(/\\/g, "/"))
       .filter(Boolean),
   ));
+  const untracked = new Set(untrackedPaths);
+  const filters = await checkShelveFiltersAsync(runtime, repoRoot, savedPaths.filter((item) => !untracked.has(item)));
+  if (!filters.ok) return filters;
   const rootDir = path.join(shelfDir, "roots", buildRootDirectoryName(repoRoot));
   await ensureDirectoryAsync(rootDir);
   const patchRes = await writeRootPatchFilesAsync(runtime, repoRoot, rootDir, savedPaths);
   if (!patchRes.ok) return patchRes;
-  const [indexPaths, worktreePaths] = await Promise.all([
-    savedPaths.length > 0
-      ? listGitPatchPathsAsync(runtime, repoRoot, ["diff", "--cached", "--name-only", "--", ...savedPaths])
-      : Promise.resolve([]),
-    savedPaths.length > 0
-      ? listGitPatchPathsAsync(runtime, repoRoot, ["diff", "--name-only", "--", ...savedPaths])
-      : Promise.resolve([]),
-  ]);
-  const storedUntrackedFiles = await snapshotUntrackedFilesAsync(repoRoot, rootDir, untrackedPaths);
+  let storedUntrackedFiles: GitShelvedRootEntry["untrackedFiles"];
+  try {
+    storedUntrackedFiles = await snapshotUntrackedFilesAsync(repoRoot, rootDir, untrackedPaths);
+  } catch (error) {
+    return { ok: false, error: String((error as Error)?.message || "保存未跟踪文件失败，已保留工作区") };
+  }
   return {
     ok: true,
     entry: {
       repoRoot,
       savedPaths,
-      indexPaths,
-      worktreePaths,
-      hasIndexPatch: patchRes.hasIndexPatch,
-      hasWorktreePatch: patchRes.hasWorktreePatch,
+      indexPaths: patchRes.indexPaths,
+      worktreePaths: patchRes.worktreePaths,
+      hasIndexPatch: patchRes.indexPaths.length > 0,
+      hasWorktreePatch: patchRes.worktreePaths.length > 0,
       untrackedFiles: storedUntrackedFiles,
     },
   };
@@ -528,22 +580,21 @@ function hasRestorableShelfContent(metadata: GitShelvedChangeListMetadata): bool
 }
 
 /**
- * 按本次已恢复路径裁剪剩余 shelf 元数据，支撑 partial unshelve 与“仅移除已成功应用文件”策略。
+ * 按各层实际恢复的路径裁剪元数据，保留未应用的补丁和文件。
  */
 function removeAppliedPathsFromMetadata(
   metadata: GitShelvedChangeListMetadata,
-  appliedPathsByRepoRoot: Record<string, string[]>,
+  repoProgress: NonNullable<GitShelvedChangeListMetadata["restoreProgress"]>["repoProgress"],
 ): GitShelvedChangeListMetadata {
   const nextRoots = metadata.roots.map((rootEntry) => {
-    const appliedPathSet = new Set(
-      (appliedPathsByRepoRoot[rootEntry.repoRoot] || [])
-        .map((item) => String(item || "").trim().replace(/\\/g, "/"))
-        .filter(Boolean),
-    );
-    if (appliedPathSet.size <= 0) return rootEntry;
-    const indexPaths = rootEntry.indexPaths.filter((item) => !appliedPathSet.has(item));
-    const worktreePaths = rootEntry.worktreePaths.filter((item) => !appliedPathSet.has(item));
-    const untrackedFiles = rootEntry.untrackedFiles.filter((item) => !appliedPathSet.has(String(item.relativePath || "").trim().replace(/\\/g, "/")));
+    const progress = repoProgress?.[rootEntry.repoRoot];
+    if (!progress) return rootEntry;
+    const restoredIndex = new Set(progress.indexPaths);
+    const restoredWorktree = new Set(progress.worktreePaths);
+    const restoredUntracked = new Set(progress.untrackedPaths);
+    const indexPaths = rootEntry.indexPaths.filter((item) => !restoredIndex.has(item));
+    const worktreePaths = rootEntry.worktreePaths.filter((item) => !restoredWorktree.has(item));
+    const untrackedFiles = rootEntry.untrackedFiles.filter((item) => !restoredUntracked.has(item.relativePath));
     const savedPaths = Array.from(new Set([
       ...indexPaths,
       ...worktreePaths,
@@ -872,7 +923,7 @@ export class ShelveChangesManager {
       });
       return { ok: true };
     }
-    const nextMetadata = removeAppliedPathsFromMetadata(currentMetadata, restoreRes.appliedPathsByRepoRoot);
+    const nextMetadata = removeAppliedPathsFromMetadata(currentMetadata, restoreRes.restoreProgress.repoProgress);
     if (!hasRestorableShelfContent(nextMetadata)) {
       await fsp.rm(shelfDir, { recursive: true, force: true });
       emitShelfManagerChange(this.runtime, {

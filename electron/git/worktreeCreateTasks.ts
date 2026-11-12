@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { promises as fsp } from "node:fs";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { execGitAsync, spawnGitAsync } from "./exec";
 import { createWorktreesAsync, type CreatedWorktree } from "./worktreeOps";
+import { readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
 import type { WorktreePostSetupConfig } from "./worktreePostSetup";
 import { estimateWorktreeTimeoutAsync, type WorktreeTimeoutEstimate } from "./worktreeTimeout";
 import { deleteWorktreeMeta } from "../stores/worktreeMetaStore";
@@ -57,8 +57,6 @@ type WorktreeCreateTaskState = WorktreeCreateTaskSnapshot & {
   abortController: AbortController;
   /** 中文说明：已成功创建的 worktree 列表（用于取消时回滚清理）。 */
   createdSoFar: CreatedWorktree[];
-  /** 中文说明：本任务已规划过的 worktree（用于取消时清理全部目标目录/分支）。 */
-  plannedSoFar: Array<{ worktreePath: string; wtBranch: string }>;
   /** 中文说明：创建任务使用的 gitPath（用于取消时清理）。 */
   gitPath?: string;
   /** 创建后应用的项目级保留项与命令。 */
@@ -141,7 +139,6 @@ export class WorktreeCreateTaskManager {
       cancelRequested: false,
       abortController: new AbortController(),
       createdSoFar: [],
-      plannedSoFar: [],
       gitPath: typeof args?.gitPath === "string" ? String(args.gitPath || "").trim() || undefined : undefined,
       postSetup: args?.postSetup,
     };
@@ -348,11 +345,6 @@ export class WorktreeCreateTaskManager {
         },
         onWorktreePlanned: (p) => {
           const planned = { worktreePath: String(p?.worktreePath || "").trim(), wtBranch: String(p?.wtBranch || "").trim() };
-          if (planned.worktreePath) {
-            const plannedKey = toFsPathKey(planned.worktreePath) || planned.worktreePath;
-            const existed = t.plannedSoFar.some((item) => (toFsPathKey(item.worktreePath) || item.worktreePath) === plannedKey);
-            if (!existed) t.plannedSoFar.push(planned);
-          }
           this.upsertWorktreeState(taskId, {
             providerId: p.providerId,
             worktreePath: planned.worktreePath,
@@ -414,8 +406,7 @@ export class WorktreeCreateTaskManager {
   }
 
   /**
-   * 中文说明：将任务标记为已取消，并执行回滚清理。
-   * - 清理内容：worktree 目录、worktree 记录、meta 映射、以及已创建/已尝试创建的 worktree 分支。
+   * 将任务标记为已取消，并清理本次已确认创建的工作树与分支。
    */
   private async finishAsCanceledAsync(taskId: string): Promise<void> {
     const t = this.tasks.get(taskId);
@@ -432,14 +423,12 @@ export class WorktreeCreateTaskManager {
       repoDir: t.repoDir,
       gitPath: t.gitPath,
       created: t.createdSoFar,
-      planned: t.plannedSoFar,
       onLog: append,
     });
 
     t.status = "canceled";
     t.updatedAt = Date.now();
     t.logSize = t.log.length;
-    t.plannedSoFar = [];
     t.createdSoFar = [];
     this.settleUnfinishedStates(taskId, "canceled");
 
@@ -450,13 +439,12 @@ export class WorktreeCreateTaskManager {
   }
 
   /**
-   * 中文说明：回滚清理已创建/已尝试创建的 worktree 资源（best-effort）。
+   * 只清理本次创建且仍登记在原仓库的工作树；创建计划不能作为删除依据。
    */
   private async cleanupCreatedResourcesAsync(args: {
     repoDir: string;
     gitPath?: string;
     created: CreatedWorktree[];
-    planned?: Array<{ worktreePath: string; wtBranch: string }>;
     onLog: (text: string) => void;
   }): Promise<{ ok: boolean; error?: string }> {
     const repoDirAbs = toFsPathAbs(args.repoDir);
@@ -465,130 +453,59 @@ export class WorktreeCreateTaskManager {
       try { args.onLog(String(text ?? "")); } catch {}
     };
 
-    /**
-     * 中文说明：判断一次 `git worktree remove` 失败是否由 “worktree 被锁定” 导致。
-     * - 常见于：取消发生在 `worktree add` 初始化阶段，Git 会留下 lock（lock reason: initializing）。
-     */
-    const isLockedWorktreeRemoveError = (msg: string): boolean => {
-      const text = String(msg || "");
-      return /cannot remove a locked working tree|lock reason:/i.test(text);
-    };
-
-    /**
-     * 中文说明：构建 `git worktree remove` 的 argv，并支持不同强制级别。
-     * - forceLevel=0：不加 -f
-     * - forceLevel=1：加 -f（--force）
-     * - forceLevel=2：加 -f -f（用于覆盖 locked worktree）
-     */
-    const buildWorktreeRemoveArgv = (worktreePath: string, forceLevel: 0 | 1 | 2): string[] => {
-      const wt = String(worktreePath || "").trim();
-      const forceArgs = forceLevel <= 0 ? [] : forceLevel === 1 ? ["-f"] : ["-f", "-f"];
-      return ["-C", repoDirAbs, "worktree", "remove", ...forceArgs, wt];
-    };
-
-    const targets = new Map<string, { worktreePath: string; wtBranch?: string }>();
-    for (const it of Array.isArray(args.created) ? args.created : []) {
-      const p = String(it?.worktreePath || "").trim();
-      if (!p) continue;
-      const key = toFsPathKey(p);
-      if (!key || targets.has(key)) continue;
-      targets.set(key, { worktreePath: p, wtBranch: String(it?.wtBranch || "").trim() || undefined });
-    }
-    for (const planned of Array.isArray(args.planned) ? args.planned : []) {
-      const p = String(planned?.worktreePath || "").trim();
-      if (!p) continue;
-      const key = toFsPathKey(p);
-      if (key && !targets.has(key)) {
-        targets.set(key, { worktreePath: p, wtBranch: String(planned?.wtBranch || "").trim() || undefined });
-      }
-    }
-
-    if (targets.size === 0) {
-      log("\n取消完成：本次未创建任何 worktree。\n");
+    if (args.created.length === 0) {
+      log("\n取消完成：本次没有确认创建成功的工作树。\n");
       return { ok: true };
     }
 
     const failures: string[] = [];
-    log(`\n开始清理（共 ${targets.size} 项）…\n`);
+    log(`\n开始清理（共 ${args.created.length} 项）…\n`);
     const cleanupTimeoutEstimate = await estimateWorktreeTimeoutAsync({
       repoRoot: repoDirAbs,
       gitPath,
-      worktreeCount: targets.size,
+      worktreeCount: args.created.length,
       maxParallel: 1,
     });
     const removeTimeoutMs = cleanupTimeoutEstimate.perWorktreeAddTimeoutMs;
 
-    for (const { worktreePath, wtBranch } of targets.values()) {
+    for (const { worktreePath, wtBranch } of args.created) {
       const wt = toFsPathAbs(worktreePath);
       log(`\n[清理] worktree: ${wt}\n`);
 
-      // 1) 先尝试移除 worktree 登记（目录可能很大，给更长超时）
       try {
-        let rm = await spawnGitAsync({
+        const current = await readWorktreeListSnapshotAsync({ dir: repoDirAbs, gitPath });
+        if (!current.ok || !current.snapshot.worktrees.slice(1).some((entry) => (
+          toFsPathKey(entry.worktree) === toFsPathKey(wt) && entry.branch === `refs/heads/${wtBranch}`
+        ))) {
+          failures.push(`工作树已变更，已保留：${wt}`);
+          continue;
+        }
+        const status = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain", "--ignored=matching", "--untracked-files=normal"], timeoutMs: 12_000 });
+        if (!status.ok || status.stdout.trim()) {
+          failures.push(`工作树中有本地文件或无法确认状态，已保留：${wt}`);
+          continue;
+        }
+        const rm = await spawnGitAsync({
           gitPath,
-          argv: buildWorktreeRemoveArgv(wt, 1),
+          argv: ["-C", repoDirAbs, "worktree", "remove", wt],
           timeoutMs: removeTimeoutMs,
           allowLongTimeout: true,
           onStdout: log,
           onStderr: log,
         });
 
-        // locked worktree：尝试升级到 `-f -f` 强制移除（Git 建议做法）
         if (!rm.ok) {
-          const msg1 = String(rm.stderr || rm.error || "").trim();
-          if (isLockedWorktreeRemoveError(msg1)) {
-            log("[清理] 检测到 worktree 被锁定（可能仍处于初始化），尝试使用 -f -f 强制移除…\n");
-            rm = await spawnGitAsync({
-              gitPath,
-              argv: buildWorktreeRemoveArgv(wt, 2),
-              timeoutMs: removeTimeoutMs,
-              allowLongTimeout: true,
-              onStdout: log,
-              onStderr: log,
-            });
-          }
+          failures.push(`移除工作树失败：${wt}：${rm.stderr || rm.error || "未知错误"}`);
+          continue;
         }
 
-        if (!rm.ok) {
-          const msg = String(rm.stderr || rm.error || "").trim();
-          const ign = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
-          if (!ign) failures.push(`worktree remove 失败：${wt}：${msg || "unknown error"}`);
-        }
+        deleteWorktreeMeta(wt);
+        const del = await execGitAsync({ gitPath, argv: ["-C", repoDirAbs, "branch", "-d", "--", wtBranch], timeoutMs: 12_000 });
+        if (!del.ok) failures.push(`删除分支失败：${wtBranch}：${del.stderr || del.error || "未知错误"}`);
       } catch (e: any) {
-        failures.push(`worktree remove 异常：${wt}：${String(e?.message || e)}`);
-      }
-
-      // 2) 删除分支（强制；若不存在则忽略）
-      if (wtBranch) {
-        try {
-          const del = await execGitAsync({ gitPath, argv: ["-C", repoDirAbs, "branch", "-D", wtBranch], timeoutMs: 12_000 });
-          if (!del.ok) {
-            const msg = String(del.stderr || del.error || "").trim();
-            const ign = /not found|branch .* not found|不存在|unknown revision|ambiguous argument/i.test(msg);
-            if (!ign) failures.push(`删除分支失败：${wtBranch}：${msg || "unknown error"}`);
-          }
-        } catch (e: any) {
-          failures.push(`删除分支异常：${wtBranch}：${String(e?.message || e)}`);
-        }
-      }
-
-      // 3) 删除 meta（无论是否成功移除 worktree，都应清理）
-      try { deleteWorktreeMeta(wt); } catch {}
-
-      // 4) 兜底：强制删除目录（避免残留阻塞后续创建）
-      try {
-        await fsp.rm(wt, { recursive: true, force: true, maxRetries: 3, retryDelay: 200 } as any);
-      } catch (e: any) {
-        const msg = String(e?.message || e);
-        // 目录不存在不算失败
-        if (!/ENOENT|no such file|not found|不存在/i.test(msg)) failures.push(`删除目录失败：${wt}：${msg}`);
+        failures.push(`清理工作树失败：${wt}：${String(e?.message || e)}`);
       }
     }
-
-    // 5) 兜底：清理 stale worktree 记录（避免“已删目录但仍登记”）
-    try {
-      await execGitAsync({ gitPath, argv: ["-C", repoDirAbs, "worktree", "prune"], timeoutMs: 60_000 });
-    } catch {}
 
     if (failures.length > 0) {
       const msg = `已取消，但部分清理失败（可能存在文件占用/权限问题）。\n${failures.slice(0, 8).join("\n")}${failures.length > 8 ? `\n…以及另外 ${failures.length - 8} 条` : ""}`;

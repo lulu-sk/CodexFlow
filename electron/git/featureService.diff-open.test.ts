@@ -54,6 +54,25 @@ async function writeFileAsync(repo: string, relativePath: string, content: strin
 }
 
 describe("featureService diff.openPath", () => {
+  it("编辑窗口不能把非 UTF-8 本地文件改写成带替代字符的文本", async () => {
+    const fixture = await createRepoFixture("codexflow-git-diff-original-bytes");
+    try {
+      const localPath = path.join(fixture.repo, "legacy.txt");
+      const original = Buffer.from([0x63, 0x61, 0x66, 0xe9, 0x0a]);
+      await fsp.writeFile(localPath, original);
+
+      const result = await dispatchGitFeatureAction({
+        action: "changes.writeWorkingFile",
+        payload: { repoPath: fixture.repo, path: "legacy.txt", content: "caf\uFFFD changed\n" },
+        userDataPath: fixture.userDataPath,
+      });
+
+      expect(result.ok).toBe(false);
+      expect(await fsp.readFile(localPath)).toEqual(original);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
   it("commit 模式应把右侧修订版落成临时文件后返回", async () => {
     const fixture = await createRepoFixture("codexflow-diff-open-commit");
     try {
