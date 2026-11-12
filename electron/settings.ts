@@ -183,6 +183,8 @@ export type AppSettings = {
   terminalFontFamily?: string;
   /** Claude Code 本地会话读取策略（仅影响索引/预览，不影响 CLI 本身）。 */
   claudeCode?: ClaudeCodeSettings;
+  /** 已确认的启动选项标识；选项影响范围扩大时使用新的标识。 */
+  confirmedStartupOptions?: string[];
   /** 拖拽/粘贴等输入相关偏好 */
   dragDrop?: DragDropSettings;
   /** 实验性功能开关（注意：该字段不随 profile 隔离；由主进程统一维护） */
@@ -739,6 +741,9 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.providers = normalizeProviders(merged, distros);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);
+  merged.confirmedStartupOptions = Array.isArray(raw?.confirmedStartupOptions)
+    ? [...new Set(raw.confirmedStartupOptions.filter((id) => typeof id === 'string' && /^[a-z][a-zA-Z0-9]{0,63}$/.test(id)))]
+    : [];
   merged.gitWorktree = normalizeGitWorktreeSettings((raw as any)?.gitWorktree);
   merged.ideOpen = normalizeIdeOpenSettings((raw as any)?.ideOpen);
 
@@ -805,6 +810,11 @@ export function updateSettings(partial: Partial<AppSettings>) {
     } catch {}
     if (partial.claudeCode && typeof partial.claudeCode === "object")
       mergedRaw.claudeCode = { ...cur.claudeCode, ...partial.claudeCode };
+    if (partial.confirmedStartupOptions !== undefined)
+      mergedRaw.confirmedStartupOptions = [
+        ...(cur.confirmedStartupOptions ?? []),
+        ...(Array.isArray(partial.confirmedStartupOptions) ? partial.confirmedStartupOptions : []),
+      ];
     // 对 network 做浅层合并，避免只更新一个代理开关时覆盖其它网络偏好。
     try {
       const curNetwork = (cur as any)?.network && typeof (cur as any).network === "object" ? (cur as any).network : {};
