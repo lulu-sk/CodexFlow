@@ -376,6 +376,60 @@ describe("update flow alignment", () => {
     { timeout: 120_000 },
   );
 
+  it.each([["相同", 2], ["不同", 3]] as const)(
+    "变基拉取遇到重新出现且内容%s的暂存新增文件时，按内容决定恢复或保留搁置",
+    async (_label, lastByte) => {
+      const base = "remote base\nkeep\nlocal base\n";
+      const ctx = await createTrackedClonePairAsync("rebase-shelve-existing", {
+        initialFiles: [{ path: "shared.txt", content: base }],
+      });
+      try {
+        const expectedBinary = Buffer.from([0, 1, 2]);
+        await fsp.writeFile(path.join(ctx.localRepo, "new.bin"), expectedBinary);
+        await fsp.writeFile(path.join(ctx.localRepo, "staged.txt"), "staged\n", "utf8");
+        await gitAsync(ctx.localRepo, ["add", "--", "new.bin", "staged.txt"]);
+        await fsp.writeFile(path.join(ctx.localRepo, "shared.txt"), base.replace("local base", "local edit"), "utf8");
+        const upstream = await writeAndCommitAsync(ctx.otherRepo, "shared.txt", base.replace("remote base", "remote edit"), "remote: edit");
+        await gitAsync(ctx.otherRepo, ["push"]);
+
+        // 模拟检出时，外部工具在工作区重新生成同名文件。
+        await gitAsync(ctx.localRepo, ["config", "core.hooksPath", ".git/test-hooks"]);
+        const hooksPath = path.join(ctx.localRepo, ".git", "test-hooks");
+        await fsp.mkdir(hooksPath);
+        await fsp.writeFile(path.join(hooksPath, "post-checkout"), `#!/bin/sh\nprintf '\\000\\001\\00${lastByte}' > new.bin\n`, { mode: 0o755 });
+
+        const res = await dispatchAsync(ctx.userDataPath, "branch.action", ctx.localRepo, {
+          action: "pullRemote",
+          ref: "origin/main",
+          mode: "rebase",
+          saveChangesPolicy: "shelve",
+        });
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(upstream);
+        expect(res.ok).toBe(true);
+        if (lastByte === 3) {
+          expect(res.data?.preservingState?.status).toBe("restore-failed");
+          const savedRef = res.data?.preservingState?.savedLocalChangesRef;
+          expect(savedRef).toMatch(/^shelf@\{/);
+          expect(await fsp.readFile(path.join(ctx.localRepo, "new.bin"))).toEqual(Buffer.from([0, 1, 3]));
+          expect(await gitAsync(ctx.localRepo, ["diff", "--cached", "--name-only"])).toBe("");
+
+          await fsp.writeFile(path.join(ctx.localRepo, "new.bin"), expectedBinary);
+          const restored = await dispatchAsync(ctx.userDataPath, "shelf.restore", ctx.localRepo, { ref: savedRef });
+          expect(restored.ok, restored.error).toBe(true);
+        } else {
+          expect(res.data?.preservingState?.status).toBe("restored");
+        }
+        expect(await fsp.readFile(path.join(ctx.localRepo, "new.bin"))).toEqual(expectedBinary);
+        expect((await gitAsync(ctx.localRepo, ["diff", "--cached", "--name-only"])).trim().split(/\r?\n/)).toEqual(["new.bin", "staged.txt"]);
+        expect((await gitAsync(ctx.localRepo, ["diff", "--name-only"])).trim()).toBe("shared.txt");
+        expect(await readFileAsync(ctx.localRepo, "shared.txt")).toBe("remote edit\nkeep\nlocal edit\n");
+      } finally {
+        await cleanupAsync(ctx.cleanupPaths);
+      }
+    },
+    { timeout: 120_000 },
+  );
+
   it(
     "Reset 更新应直接保留非冲突本地改动",
     async () => {
