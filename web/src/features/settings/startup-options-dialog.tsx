@@ -56,22 +56,25 @@ export function StartupOptionsDialog({ options, onSave, onDefer }: {
           (event.shiftKey ? last : first)?.focus();
         }}
       >
-        <DialogHeader>
-          <div className="mb-3 flex h-9 w-9 items-center justify-center rounded-apple bg-[var(--cf-surface-hover)] text-[var(--cf-text-secondary)]">
-            <SlidersHorizontal className="h-4 w-4" aria-hidden="true" />
+        {/* 图标与标题横排，减少纵向留白 */}
+        <DialogHeader className="mb-5 flex items-start gap-3.5">
+          <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-apple-lg bg-[var(--cf-accent)]/10 text-[var(--cf-accent)]">
+            <SlidersHorizontal className="h-[18px] w-[18px]" aria-hidden="true" />
           </div>
-          <DialogTitle id={`${id}-title`}>
-            {options.confirmed.size ? t("startupOptions.updateTitle") : t("startupOptions.title")}
-          </DialogTitle>
-          <DialogDescription id={`${id}-description`}>{t("startupOptions.description")}</DialogDescription>
+          <div className="min-w-0 pt-0.5">
+            <DialogTitle id={`${id}-title`} className="mb-1 text-lg font-apple-semibold text-[var(--cf-text-primary)]">
+              {options.confirmed.size ? t("startupOptions.updateTitle") : t("startupOptions.title")}
+            </DialogTitle>
+            <DialogDescription id={`${id}-description`}>{t("startupOptions.description")}</DialogDescription>
+          </div>
         </DialogHeader>
-        <div className="divide-y divide-[var(--cf-border)] rounded-apple-lg border border-[var(--cf-border)]">
+        <div className="overflow-hidden rounded-apple-lg border border-[var(--cf-border)] divide-y divide-[var(--cf-border)]">
           {(Object.keys(options.values) as StartupOptionId[]).map((key, index) => (
-            <label key={key} className="flex cursor-pointer items-center gap-4 rounded-apple px-3.5 py-3 transition-colors hover:bg-[var(--cf-surface-hover)]">
+            <label key={key} className="flex cursor-pointer items-center gap-5 px-4 py-3.5 transition-colors hover:bg-[var(--cf-surface-hover)]">
               <span className="min-w-0 flex-1">
-                <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium" id={`${id}-${key}-label`}>
+                <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium text-[var(--cf-text-primary)]" id={`${id}-${key}-label`}>
                   {t(`startupOptions.${key}.label`)}
-                  <span className="rounded-md bg-[var(--cf-surface-hover)] px-1.5 py-0.5 text-xs font-normal text-[var(--cf-text-secondary)]">
+                  <span className="rounded-full bg-[var(--cf-accent)]/10 px-2 py-px text-[11px] font-medium leading-4 text-[var(--cf-accent)]">
                     {t("startupOptions.recommended")}
                   </span>
                 </span>
@@ -79,16 +82,27 @@ export function StartupOptionsDialog({ options, onSave, onDefer }: {
                   {key === "yolo" && !options.applyYoloToExisting ? t("startupOptions.yolo.futureDetail") : t(`startupOptions.${key}.detail`)}
                 </span>
               </span>
-              <input
-                type="checkbox"
-                autoFocus={index === 0}
-                className="h-4 w-4 shrink-0 accent-[var(--cf-accent)]"
-                checked={values[key] === true}
-                disabled={saving}
-                aria-labelledby={`${id}-${key}-label`}
-                aria-describedby={`${id}-${key}-detail`}
-                onChange={(event) => setValues({ ...values, [key]: event.currentTarget.checked })}
-              />
+              {/* 保留原生复选框以维持可访问性与键盘操作，视觉上呈现为开关 */}
+              <span className="relative inline-flex shrink-0">
+                <input
+                  type="checkbox"
+                  autoFocus={index === 0}
+                  className="peer sr-only"
+                  checked={values[key] === true}
+                  disabled={saving}
+                  aria-labelledby={`${id}-${key}-label`}
+                  aria-describedby={`${id}-${key}-detail`}
+                  onChange={(event) => setValues({ ...values, [key]: event.currentTarget.checked })}
+                />
+                <span
+                  aria-hidden="true"
+                  className="h-5 w-9 rounded-full bg-slate-300 dark:bg-white/20 transition-colors peer-checked:bg-[var(--cf-accent)] peer-focus-visible:ring-2 peer-focus-visible:ring-[var(--cf-accent)]/40 peer-focus-visible:ring-offset-2 peer-disabled:opacity-50"
+                />
+                <span
+                  aria-hidden="true"
+                  className="pointer-events-none absolute left-0.5 top-0.5 h-4 w-4 rounded-full bg-white shadow-sm transition-transform peer-checked:translate-x-4"
+                />
+              </span>
             </label>
           ))}
         </div>
