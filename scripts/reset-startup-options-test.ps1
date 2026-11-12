@@ -1,8 +1,6 @@
 ﻿# SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-param([switch]$ResetOnly)
-
 $ErrorActionPreference = 'Stop'
 $OutputEncoding = [Console]::InputEncoding = [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
 $repo = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
@@ -37,6 +35,13 @@ $tempRoot = Join-Path $repo '.tmp'
 $testData = Join-Path $tempRoot 'startup-options-test'
 Assert-LocalPath $tempRoot
 Assert-LocalPath $testData
+$electronEntry = Join-Path $repo 'dist/electron/main.js'
+$webEntry = Join-Path $repo 'web/dist/index.html'
+if (-not (Test-Path -LiteralPath $electronEntry -PathType Leaf) -or
+    -not (Test-Path -LiteralPath $webEntry -PathType Leaf) -or
+    -not (Select-String -LiteralPath $electronEntry -Pattern 'CODEXFLOW_STARTUP_OPTIONS_TEST' -SimpleMatch -Quiet -Encoding UTF8)) {
+    throw '没有支持引导测试的构建产物。请先在工作区运行 npm run build:electron 和 npm run build:web。'
+}
 [void][System.IO.Directory]::CreateDirectory($testData)
 $lockPath = Join-Path $testData 'test-launch.lock'
 Assert-LocalPath $lockPath
@@ -61,15 +66,14 @@ try {
     }
     if (Test-Path -LiteralPath $legacyPath -PathType Leaf) { Remove-Item -LiteralPath $legacyPath }
     Write-TestJson $flagsPath '{"multiInstanceEnabled":true}'
-    Write-Host '已清除测试版的引导确认记录。'
-    if ($ResetOnly) { return }
+    Write-Host '已清除测试版的引导确认记录，正在使用现有构建启动。'
 
     $env:CODEXFLOW_BASE_USERDATA = $testData
     $env:CODEXFLOW_PROFILE = 'default'
     $env:CODEXFLOW_STARTUP_OPTIONS_TEST = '1'
     Push-Location -LiteralPath $repo
     try {
-        & npm.cmd run dev:dist
+        & npm.cmd run dev:electron:dist
         if ($LASTEXITCODE -ne 0) { throw "测试版启动失败（退出码 $LASTEXITCODE）。" }
     } finally {
         Pop-Location
