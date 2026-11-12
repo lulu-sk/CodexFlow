@@ -206,7 +206,6 @@ import { resolveProvider } from "@/lib/providers/resolve";
 import {
   isYoloPresetEnabled,
   resolveStartupCmdWithYolo,
-  shouldPromptAntigravityYoloInheritance,
 } from "@/lib/providers/yolo";
 import { injectCodexTraceEnv } from "@/providers/codex/commands";
 import { buildClaudeResumeStartupCmd } from "@/providers/claude/commands";
@@ -7423,6 +7422,7 @@ export default function CodexFlowManagerUI() {
   // Claude Code：是否读取 agent-*.jsonl 等不推荐历史（仅影响历史索引/预览）。
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(false);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
+  const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
   // 网络代理设置（用于设置对话框初始值与回显）
   const [networkPrefs, setNetworkPrefs] = useState<NetworkPrefs>({ proxyEnabled: true, terminalProxyEnabled: true, proxyMode: "system", proxyUrl: "", noProxy: "" });
   // ChatGPT/Codex：是否启用“记录账号”（用于自动备份与快速切换）
@@ -7447,7 +7447,6 @@ export default function CodexFlowManagerUI() {
   const startupOptionsRef = useRef<StartupOptions | null>(null);
   const confirmedStartupOptionsRef = useRef<string[] | null>(null);
   const startupOptionsCheckedRef = useRef(false);
-  const pendingAntigravityLaunchesRef = useRef<Array<(items: ProviderItem[]) => void>>([]);
   const [startupChecksComplete, setStartupChecksComplete] = useState(false);
 
   const themeMode = useThemeController(themeSetting);
@@ -7478,48 +7477,50 @@ export default function CodexFlowManagerUI() {
     } catch {}
   }, []);
 
-  /** 复用当前弹窗，避免启动检查与 Antigravity 启动重复弹出。 */
+  /** 根据已保存的选择，只打开一个启动选项弹窗。 */
   const openStartupOptions = useCallback((legacy: OnboardingSettings | undefined) => {
     if (startupOptionsRef.current) return startupOptionsRef.current;
     const confirmed = confirmedStartupOptionsRef.current;
     if (!confirmed) return null;
-    const pending = getStartupOptions(confirmed, legacy, providerItemsRef.current, claudeCodeDisableNonessentialTraffic);
+    const pending = getStartupOptions(confirmed, legacy, providerItemsRef.current, claudeCodeDisableNonessentialTraffic, defaultYoloForNewEngines);
     if (!Object.keys(pending.values).length) return null;
     startupOptionsRef.current = pending;
     setStartupOptions(pending);
     return pending;
-  }, [claudeCodeDisableNonessentialTraffic]);
+  }, [claudeCodeDisableNonessentialTraffic, defaultYoloForNewEngines]);
 
-  /** 关闭弹窗并恢复等待中的启动；保存失败时可以沿用现有设置。 */
-  const closeStartupOptions = useCallback((items = providerItemsRef.current): void => {
+  /** 关闭弹窗；保存失败时也可先沿用现有设置。 */
+  const closeStartupOptions = useCallback((): void => {
     startupOptionsCheckedRef.current = true;
     startupOptionsRef.current = null;
     setStartupOptions(null);
-    for (const resolve of pendingAntigravityLaunchesRef.current.splice(0)) resolve(items);
   }, []);
 
-  /** 将选择和确认标识一起保存，再让等待确认的启动流程继续。 */
+  /** 将选择和确认标识一起保存。 */
   const saveStartupOptions = useCallback(async (values: StartupOptionValues): Promise<void> => {
     const pending = startupOptionsRef.current;
     if (!pending) return;
     await providerSettingsPersistQueueRef.current;
     const currentItems = providerItemsRef.current;
-    const { items, confirmedStartupOptions } = applyStartupOptions(pending, values, currentItems);
+    const { items, confirmedStartupOptions, defaultYoloForNewEngines } = applyStartupOptions(pending, values, currentItems);
     const patch: Partial<AppSettings> = { confirmedStartupOptions };
     if (values.claudeNonessentialTraffic !== undefined)
       patch.claudeCode = { disableNonessentialTraffic: values.claudeNonessentialTraffic };
+    if (defaultYoloForNewEngines !== undefined)
+      patch.defaultYoloForNewEngines = defaultYoloForNewEngines;
     if (items !== currentItems)
       patch.providers = { activeId: activeProviderIdRef.current, items, env: providerEnvByIdRef.current };
 
     const saved = await window.host.settings.update(patch);
     if (!confirmedStartupOptions.every((id) => saved.confirmedStartupOptions?.includes(id))
       || (patch.claudeCode && saved.claudeCode?.disableNonessentialTraffic !== values.claudeNonessentialTraffic)
-      || (values.yolo && !BUILT_IN_AGENT_PROVIDER_IDS.every((id) => isYoloPresetEnabled(id, saved.providers?.items.find((item) => item.id === id)?.startupCmd)))
-      || (values.antigravityYolo && !isYoloPresetEnabled("antigravity", saved.providers?.items.find((item) => item.id === "antigravity")?.startupCmd))) {
+      || (defaultYoloForNewEngines !== undefined && saved.defaultYoloForNewEngines !== defaultYoloForNewEngines)
+      || (patch.providers && !BUILT_IN_AGENT_PROVIDER_IDS.every((id) => isYoloPresetEnabled(id, saved.providers?.items.find((item) => item.id === id)?.startupCmd)))) {
       throw new Error("启动选项未保存");
     }
 
     confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
+    setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
     if (values.claudeNonessentialTraffic !== undefined)
       setClaudeCodeDisableNonessentialTraffic(values.claudeNonessentialTraffic);
     const nextItems = patch.providers ? saved.providers?.items ?? items : currentItems;
@@ -7528,7 +7529,7 @@ export default function CodexFlowManagerUI() {
       setProviderItems(nextItems);
       setCodexCmd(saved.codexCmd);
     }
-    closeStartupOptions(nextItems);
+    closeStartupOptions();
   }, [closeStartupOptions]);
 
   /**
@@ -7549,19 +7550,6 @@ export default function CodexFlowManagerUI() {
       console.warn("settings.update providers failed", e);
     }
   }, [wslDistro]);
-
-  /** 在启动检查弹窗之前点开 Antigravity 时，也走同一个确认入口。 */
-  const ensureAntigravityYoloChoiceBeforeLaunch = useCallback(async (providerId: string): Promise<ProviderItem[]> => {
-    if (providerId !== "antigravity" || isDetachedTabWindow
-      || confirmedStartupOptionsRef.current?.includes("antigravityYolo")
-      || !shouldPromptAntigravityYoloInheritance(providerItemsRef.current)) return providerItemsRef.current;
-    try {
-      const legacy = await window.host.onboarding.get();
-      if (legacy.ok && openStartupOptions(legacy.state)?.values.antigravityYolo !== undefined)
-        return new Promise((resolve) => pendingAntigravityLaunchesRef.current.push(resolve));
-    } catch {}
-    return providerItemsRef.current;
-  }, [isDetachedTabWindow, openStartupOptions]);
 
   /**
    * 排队持久化当前 Provider 状态，避免快速切换时旧写入覆盖新选择。
@@ -8757,6 +8745,7 @@ export default function CodexFlowManagerUI() {
         const s = await window.host.settings.get();
         if (s) {
           confirmedStartupOptionsRef.current = s.confirmedStartupOptions ?? [];
+          setDefaultYoloForNewEngines(s.defaultYoloForNewEngines);
           const legacyTerminal = normalizeTerminalMode((s as any).terminal);
           const legacyDistro = String(s.distro || wslDistro);
           const legacyCodexCmd = String(s.codexCmd || codexCmd);
@@ -9278,10 +9267,9 @@ export default function CodexFlowManagerUI() {
   async function openConsoleForProject(project: Project) {
     if (!project) return;
     const providerId = activeProviderId;
-    const launchProviderItems = await ensureAntigravityYoloChoiceBeforeLaunch(providerId);
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
     const env = getProviderEnv(providerId);
-    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, launchProviderItems);
+    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current);
     const tabName = buildConsoleTabNameForEnv(env, project.id);
     const tab: ConsoleTab = {
       id: uid(),
@@ -9404,10 +9392,9 @@ export default function CodexFlowManagerUI() {
     const project = selectedProject;
     if (!project) return;
     const providerId = activeProviderId;
-    const launchProviderItems = await ensureAntigravityYoloChoiceBeforeLaunch(providerId);
     // 普通新增标签页优先保证按钮响应，避免启动前环境/CLI 检测阻塞交互。
     const env = getProviderEnv(providerId);
-    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, launchProviderItems);
+    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current);
     const tabName = buildConsoleTabNameForEnv(env, project.id);
     const tab: ConsoleTab = {
       id: uid(),
@@ -11393,12 +11380,6 @@ export default function CodexFlowManagerUI() {
   const closeWorktreeCreateDialog = useCallback(() => {
     setWorktreeCreatePromptFullscreenOpen(false);
     setWorktreeCreateDialog((prev) => ({ ...prev, open: false, creating: false, error: undefined }));
-  }, []);
-
-  useEffect(() => {
-    return () => {
-      for (const resolve of pendingAntigravityLaunchesRef.current.splice(0)) resolve(providerItemsRef.current);
-    };
   }, []);
 
   /**
@@ -18559,6 +18540,7 @@ export default function CodexFlowManagerUI() {
           terminalCapabilities,
           claudeCodeReadAgentHistory,
           claudeCodeDisableNonessentialTraffic,
+          defaultYoloForNewEngines,
           gitWorktree: {
             gitPath: gitWorktreeGitPath,
             externalGitToolId: gitWorktreeExternalGitToolId,
@@ -18603,7 +18585,7 @@ export default function CodexFlowManagerUI() {
             const codexItem = Array.isArray(nextProviders?.items) ? nextProviders.items.find((x: any) => x && x.id === "codex") : null;
             const codexResolved = resolveProvider(codexItem ?? { id: "codex" });
             const codexEnv = (nextProviders?.env && nextProviders.env.codex) ? nextProviders.env.codex : (providerEnvById.codex || { terminal: "wsl", distro: wslDistro });
-            await window.host.settings.update({
+            const saved = await window.host.settings.update({
               providers: nextProviders,
               terminal: codexEnv.terminal,
               distro: codexEnv.distro,
@@ -18633,11 +18615,15 @@ export default function CodexFlowManagerUI() {
               terminalFontFamily: nextFontFamily,
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
+              defaultYoloForNewEngines: v.defaultYoloForNewEngines,
+              ...(v.defaultYoloForNewEngines !== defaultYoloForNewEngines ? { confirmedStartupOptions: ["yolo"] } : {}),
               claudeCode: {
                 readAgentHistory: nextClaudeAgentHistory,
                 disableNonessentialTraffic: v.claudeCodeDisableNonessentialTraffic,
               },
             });
+            confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
+            setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
           } catch (e) { console.warn('settings.update failed', e); }
           try {
             const legacyTerminal = normalizeTerminalMode((nextProviders as any)?.env?.codex?.terminal ?? providerEnvById.codex?.terminal ?? terminalMode);

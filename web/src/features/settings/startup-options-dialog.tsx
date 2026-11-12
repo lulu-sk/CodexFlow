@@ -76,7 +76,7 @@ export function StartupOptionsDialog({ options, onSave, onDefer }: {
                   </span>
                 </span>
                 <span className="mt-1 block text-xs leading-relaxed text-[var(--cf-text-secondary)]" id={`${id}-${key}-detail`}>
-                  {t(`startupOptions.${key}.detail`)}
+                  {key === "yolo" && !options.applyYoloToExisting ? t("startupOptions.yolo.futureDetail") : t(`startupOptions.${key}.detail`)}
                 </span>
               </span>
               <input

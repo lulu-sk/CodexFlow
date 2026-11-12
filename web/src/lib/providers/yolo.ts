@@ -2,6 +2,9 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./ids";
+import { getYoloPresetStartupCmd, isYoloPresetEnabled } from "../../../../electron/providers/yolo-presets";
+
+export { getYoloPresetStartupCmd, isYoloPresetEnabled };
 
 export type YoloProviderId = BuiltInAgentProviderId;
 
@@ -17,23 +20,6 @@ export type ProviderStartupItem = {
  */
 export function isYoloSupportedProviderId(providerId: string): providerId is YoloProviderId {
   return isBuiltInAgentProviderId(providerId);
-}
-
-/**
- * 获取内置代理引擎的 YOLO 预设启动命令。
- * - Codex：codex --yolo
- * - Claude：claude --dangerously-skip-permissions
- * - Gemini：gemini --yolo
- * - Antigravity：agy --dangerously-skip-permissions
- * - Grok：grok --yolo
- */
-export function getYoloPresetStartupCmd(providerId: string): string | null {
-  if (providerId === "codex") return "codex --yolo";
-  if (providerId === "claude") return "claude --dangerously-skip-permissions";
-  if (providerId === "gemini") return "gemini --yolo";
-  if (providerId === "antigravity") return "agy --dangerously-skip-permissions";
-  if (providerId === "grok") return "grok --yolo";
-  return null;
 }
 
 /**
@@ -61,17 +47,6 @@ export function normalizeCliCommandForCompare(cmd: string): string {
 }
 
 /**
- * 判断当前 startupCmd 是否等于该 Provider 的 YOLO 预设命令。
- */
-export function isYoloPresetEnabled(providerId: string, startupCmd: string | null | undefined): boolean {
-  if (!isYoloSupportedProviderId(providerId)) return false;
-  const preset = getYoloPresetStartupCmd(providerId);
-  if (!preset) return false;
-  const cur = normalizeCliCommandForCompare(String(startupCmd || ""));
-  return cur.length > 0 && cur === normalizeCliCommandForCompare(preset);
-}
-
-/**
  * 判断内置代理引擎中是否已有任意一个启用 YOLO 预设。
  */
 export function isAnyBuiltInYoloPresetEnabled(items: readonly ProviderStartupItem[] | null | undefined): boolean {
@@ -80,29 +55,6 @@ export function isAnyBuiltInYoloPresetEnabled(items: readonly ProviderStartupIte
     const item = list.find((it) => String(it?.id || "").trim() === providerId);
     return isYoloPresetEnabled(providerId, item?.startupCmd);
   });
-}
-
-/**
- * 判断除指定 Provider 外，是否已有其它内置代理引擎启用 YOLO 预设。
- */
-export function isAnyOtherBuiltInYoloPresetEnabled(items: readonly ProviderStartupItem[] | null | undefined, excludedProviderId: string): boolean {
-  const excluded = String(excludedProviderId || "").trim();
-  const list = Array.isArray(items) ? items : [];
-  return BUILT_IN_YOLO_PROVIDER_IDS.some((providerId) => {
-    if (providerId === excluded) return false;
-    const item = list.find((it) => String(it?.id || "").trim() === providerId);
-    return isYoloPresetEnabled(providerId, item?.startupCmd);
-  });
-}
-
-/**
- * 判断 Antigravity 是否需要单独确认继承其它内置引擎的 YOLO 预设。
- */
-export function shouldPromptAntigravityYoloInheritance(items: readonly ProviderStartupItem[] | null | undefined): boolean {
-  const list = Array.isArray(items) ? items : [];
-  const antigravityItem = list.find((item) => String(item?.id || "").trim() === "antigravity");
-  if (isYoloPresetEnabled("antigravity", antigravityItem?.startupCmd)) return false;
-  return isAnyOtherBuiltInYoloPresetEnabled(list, "antigravity");
 }
 
 /**
@@ -128,26 +80,6 @@ export function enableBuiltInYoloPresetItems<T extends ProviderStartupItem>(item
     next.push({ id: providerId, startupCmd: preset } as T);
   }
 
-  return next;
-}
-
-/**
- * 只为单个内置代理引擎启用 YOLO 预设，保留其它 Provider 配置。
- */
-export function enableYoloPresetForProvider<T extends ProviderStartupItem>(items: readonly T[] | null | undefined, targetProviderId: string): T[] {
-  const providerId = String(targetProviderId || "").trim();
-  const preset = getYoloPresetStartupCmd(providerId);
-  const source = Array.isArray(items) ? items : [];
-  const next = source.map((item) => ({ ...item })) as T[];
-  if (!preset) return next;
-
-  const existing = next.find((item) => String(item?.id || "").trim() === providerId);
-  if (existing) {
-    existing.startupCmd = preset;
-    return next;
-  }
-
-  next.push({ id: providerId, startupCmd: preset } as T);
   return next;
 }
 
