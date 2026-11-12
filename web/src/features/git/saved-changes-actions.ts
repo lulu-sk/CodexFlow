@@ -95,9 +95,10 @@ type RunStashEntryActionArgs = {
     options?: {
       reinstateIndex?: boolean;
       branchName?: string;
+      hash?: string;
     },
   ): Promise<GitFeatureResponse>;
-  dropStashAsync(repoRoot: string, ref: string): Promise<GitFeatureResponse>;
+  dropStashAsync(repoRoot: string, ref: string, hash?: string): Promise<GitFeatureResponse>;
   refreshAllAsync(options: { keepLog: boolean }): Promise<void>;
   openConflictResolverDialog(payload: { title: string; description: string; reverseMerge?: boolean }): void;
   isLikelyConflictErrorText(error: string | undefined): boolean;
@@ -295,7 +296,7 @@ export async function runShelfEntryActionAsync(args: RunShelfEntryActionArgs): P
 export async function runStashEntryActionAsync(args: RunStashEntryActionArgs): Promise<void> {
   const gt = args.translate;
   if (args.action === "drop") {
-    const res = await args.dropStashAsync(args.repoRoot, args.stash.ref);
+    const res = await args.dropStashAsync(args.repoRoot, args.stash.ref, args.stash.hash);
     if (!res.ok) {
       args.setError(args.formatError(res.error, gt ? gt("savedChanges.errors.deleteStashFailed", "删除暂存失败") : "删除暂存失败"));
       return;
@@ -312,6 +313,7 @@ export async function runStashEntryActionAsync(args: RunStashEntryActionArgs): P
   const restoreRes = await args.applyStashAsync(args.repoRoot, args.stash.ref, pop, {
     reinstateIndex,
     branchName: branchName || undefined,
+    hash: args.stash.hash,
   });
   const fallbackError = branchName
     ? (gt ? gt("savedChanges.errors.branchRestoreStashFailed", "以分支恢复暂存失败") : "以分支恢复暂存失败")

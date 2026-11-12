@@ -3,7 +3,7 @@
 
 import { execGitAsync, spawnGitAsync } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
-import { resolveRepoMainPathForBranchAsync, resolveRepoMainPathFromWorktreeAsync } from "./worktreeMetaResolve";
+import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, resolveRepoMainPathForBranchAsync, resolveRepoMainPathFromWorktreeAsync } from "./worktreeMetaResolve";
 import { buildNextWorktreeMeta, getWorktreeMeta, setWorktreeMeta, type WorktreeMeta } from "../stores/worktreeMetaStore";
 
 export type ResetWorktreeResult =
@@ -49,8 +49,7 @@ async function resolveResetBaseBranchAsync(args: {
  *
  * 行为约定：
  * - 以 targetRef 为“目标基线”；若未提供 targetRef，则默认使用基 worktree 的 `HEAD` 提交号（更符合“当前签出的修订版”语义）。
- * - 将 worktree 分支（wtBranch）强制 reset 到 targetRef，并执行 `git clean -fd` 清理未跟踪文件（保留 ignored）。
- * - 若 worktree 有未提交修改且未传 force，则返回 needsForce=true，等待 UI 二次确认。
+ * - 默认保护本地文件；确认强制重置后才清理未提交和未跟踪的文件。
  * - 若已与目标基线对齐且工作区干净，则直接返回 ok=true + alreadyAligned=true（避免重复执行重置）。
  * - 若 targetRef 指向本地分支，则会同步把 meta.baseBranch / repoMainPath 更新到新的目标分支语义。
  * - 成功后会把 meta.baseRefAtCreate 更新为 targetRef 的最新提交号，确保后续“按分叉点回收”边界正确。
@@ -70,24 +69,21 @@ export async function resetWorktreeAsync(req: {
 
   const task = (async (): Promise<ResetWorktreeResult> => {
     const gitPath = req.gitPath;
+    const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
+    if (!linked.ok) return { ok: false, needsForce: false, error: linked.error };
 
     // 1) 读取创建记录；缺失时通过 git worktree 信息推断 repoMainPath/baseBranch/wtBranch
     const existingMeta = getWorktreeMeta(wt);
     const metaWtBranch = String(existingMeta?.wtBranch || "").trim();
     const metaBaseBranch = String(existingMeta?.baseBranch || "").trim();
-    let repoMainPath = toFsPathAbs(String(existingMeta?.repoMainPath || ""));
-    const preferredRepoMain = await resolveRepoMainPathForBranchAsync({ dir: wt, branch: metaBaseBranch, fallbackPath: repoMainPath, gitPath, timeoutMs: 12_000 });
-    if (preferredRepoMain.ok) repoMainPath = preferredRepoMain.repoMainPath;
-    if (!repoMainPath) {
-      const inferred = await resolveRepoMainPathFromWorktreeAsync({ worktreePath: wt, gitPath, timeoutMs: 12_000 });
-      if (!inferred.ok) return { ok: false, needsForce: false, error: inferred.error || "missing repoMainPath" };
-      repoMainPath = inferred.repoMainPath;
-    }
+    let { repoMainPath } = pickRepoMainPathFromSnapshot({
+      snapshot: linked.snapshot, branch: metaBaseBranch, fallbackPath: existingMeta?.repoMainPath,
+    });
 
     // worktree 分支：优先以 worktree 当前分支为准；仅在 detached 时回退到元数据（并做 refs/heads 校验，避免元数据异常导致 reset 失败）。
     let wtBranch = "";
-    const cur = await execGitAsync({ gitPath, argv: ["-C", wt, "symbolic-ref", "--short", "-q", "HEAD"], timeoutMs: 8000 });
-    wtBranch = cur.ok ? String(cur.stdout || "").trim() : "";
+    const cur = await execGitAsync({ gitPath, argv: ["-C", wt, "symbolic-ref", "-q", "HEAD"], timeoutMs: 8000 });
+    wtBranch = cur.ok ? String(cur.stdout || "").trim().replace(/^refs\/heads\//, "") : "";
     if (!wtBranch && metaWtBranch) {
       const verify = await execGitAsync({ gitPath, argv: ["-C", wt, "rev-parse", "--verify", `refs/heads/${metaWtBranch}`], timeoutMs: 8000 });
       if (verify.ok) wtBranch = metaWtBranch;
@@ -98,8 +94,8 @@ export async function resetWorktreeAsync(req: {
     const reqTargetRef = String(req.targetRef || "").trim();
     let baseBranchFromMain = "";
     try {
-      const br = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "symbolic-ref", "--short", "-q", "HEAD"], timeoutMs: 8000 });
-      baseBranchFromMain = br.ok ? String(br.stdout || "").trim() : "";
+      const br = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "symbolic-ref", "-q", "HEAD"], timeoutMs: 8000 });
+      baseBranchFromMain = br.ok ? String(br.stdout || "").trim().replace(/^refs\/heads\//, "") : "";
     } catch {}
 
     let targetRef = reqTargetRef;
@@ -112,14 +108,16 @@ export async function resetWorktreeAsync(req: {
       targetRef = String(baseBranchFromMain || metaBaseBranch).trim();
     }
     if (!targetRef) return { ok: false, needsForce: false, error: "无法确定目标基线（请手动指定 targetRef）" };
-    const targetShaRes = await execGitAsync({ gitPath, argv: ["-C", wt, "rev-parse", targetRef], timeoutMs: 12_000 });
-    const targetSha = targetShaRes.ok ? String(targetShaRes.stdout || "").trim() : "";
     const nextBaseBranch = await resolveResetBaseBranchAsync({
       repoMainPath,
       gitPath,
       targetRef: reqTargetRef,
       fallbackBaseBranch: String(baseBranchFromMain || metaBaseBranch).trim(),
     });
+    if (targetRef === nextBaseBranch) targetRef = `refs/heads/${nextBaseBranch}`;
+    const targetShaRes = await execGitAsync({ gitPath, argv: ["-C", wt, "rev-parse", "--verify", "--end-of-options", `${targetRef}^{commit}`], timeoutMs: 12_000 });
+    const targetSha = targetShaRes.ok ? String(targetShaRes.stdout || "").trim() : "";
+    if (!targetSha) return { ok: false, needsForce: false, error: "无法解析目标提交" };
     if (nextBaseBranch) {
       const resolvedRepoMain = await resolveRepoMainPathForBranchAsync({
         dir: wt,
@@ -136,7 +134,7 @@ export async function resetWorktreeAsync(req: {
     try { setWorktreeMeta(wt, meta); } catch {}
 
     // 1) 检查 worktree 是否有未提交修改（未确认 force 则拒绝）
-    const st = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain"], timeoutMs: 8000 });
+    const st = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain", "--untracked-files=normal"], timeoutMs: 8000 });
     if (!st.ok) return { ok: false, needsForce: false, error: String(st.stderr || st.error || st.stdout || "git status failed").trim() || "git status failed" };
     const isDirty = String(st.stdout || "").trim().length > 0;
     if (!isDirty && targetSha) {
@@ -150,19 +148,16 @@ export async function resetWorktreeAsync(req: {
     }
     if (isDirty && req.force !== true) return { ok: false, needsForce: true, error: "检测到未提交修改" };
 
-    // 2) 切回 worktree 分支并对齐到目标基线
-    const switchRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "switch", wtBranch], timeoutMs: 12_000 });
-    if (!switchRes.ok) return { ok: false, needsForce: false, error: String(switchRes.stderr || switchRes.stdout || switchRes.error || "git switch failed").trim() || "git switch failed" };
-
-    // 中文说明：大仓库 reset/clean 可能较慢，给更宽松超时。
+    // 只有确认强制重置后，才允许清理普通未跟踪文件并放弃跟踪文件的改动。
     const resetTimeoutMs = 15 * 60_000;
-    const cleanTimeoutMs = 15 * 60_000;
-
-    const resetRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "reset", "--hard", targetRef], timeoutMs: resetTimeoutMs });
-    if (!resetRes.ok) return { ok: false, needsForce: false, error: String(resetRes.stderr || resetRes.stdout || resetRes.error || "git reset --hard failed").trim() || "git reset --hard failed" };
-
-    const cleanRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "clean", "-fd"], timeoutMs: cleanTimeoutMs });
-    if (!cleanRes.ok) return { ok: false, needsForce: false, error: String(cleanRes.stderr || cleanRes.stdout || cleanRes.error || "git clean -fd failed").trim() || "git clean -fd failed" };
+    if (req.force === true) {
+      const cleanRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "clean", "-fd"], timeoutMs: resetTimeoutMs });
+      if (!cleanRes.ok) return { ok: false, needsForce: false, error: String(cleanRes.stderr || cleanRes.stdout || cleanRes.error || "git clean -fd failed").trim() || "git clean -fd failed" };
+      const restoreRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "restore", "--source=HEAD", "--staged", "--worktree", "--", ":/"], timeoutMs: resetTimeoutMs });
+      if (!restoreRes.ok) return { ok: false, needsForce: false, error: String(restoreRes.stderr || restoreRes.stdout || restoreRes.error || "git restore failed").trim() };
+    }
+    const resetRes = await spawnGitAsync({ gitPath, argv: ["-C", wt, "checkout", "--no-overwrite-ignore", "-B", wtBranch, targetSha], timeoutMs: resetTimeoutMs });
+    if (!resetRes.ok) return { ok: false, needsForce: false, error: String(resetRes.stderr || resetRes.stdout || resetRes.error || "git checkout failed").trim() };
 
     // 3) 更新创建基线（用于后续回收默认边界）
     const sha = targetSha || "";

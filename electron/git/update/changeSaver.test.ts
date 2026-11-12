@@ -117,6 +117,9 @@ describe("git change saver", () => {
     }));
     expect((await gitMustAsync(repoA, ["stash", "list"])).trim()).toContain("stash@{0}");
     expect((await gitMustAsync(repoB, ["stash", "list"])).trim()).toContain("stash@{0}");
+    await fsp.writeFile(path.join(repoA, "unrelated.txt"), "another stash\n", "utf8");
+    await gitMustAsync(repoA, ["stash", "push", "-u", "-m", "unrelated stash"]);
+    const unrelatedHash = (await gitMustAsync(repoA, ["rev-parse", "refs/stash"])).trim();
 
     const loadRes = await saver.load();
     expect(loadRes.ok).toBe(true);
@@ -125,7 +128,7 @@ describe("git change saver", () => {
     expect(await readFileAsync(repoB, "tracked.txt")).toContain("repo-b: changed");
     expect(await readFileAsync(repoA, "untracked-a.txt")).toContain("untracked a");
     expect(await readFileAsync(repoB, "untracked-b.txt")).toContain("untracked b");
-    expect((await gitMustAsync(repoA, ["stash", "list"])).trim()).toBe("");
+    expect((await gitMustAsync(repoA, ["stash", "list", "--format=%H"])).trim()).toBe(unrelatedHash);
     expect((await gitMustAsync(repoB, ["stash", "list"])).trim()).toBe("");
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 

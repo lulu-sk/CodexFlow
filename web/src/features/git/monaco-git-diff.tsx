@@ -510,12 +510,13 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
   const modified = useMemo(() => String(diff?.rightText || ""), [diff?.rightText]);
   const editorKey = useMemo(() => {
     return [
+      String(diff?.repoRoot || ""),
       String(diff?.mode || ""),
       String(diff?.path || ""),
       String(diff?.hash || ""),
       Array.isArray(diff?.hashes) ? diff?.hashes.join("|") : "",
     ].join("::");
-  }, [diff?.hash, diff?.hashes, diff?.mode, diff?.path]);
+  }, [diff?.hash, diff?.hashes, diff?.mode, diff?.path, diff?.repoRoot]);
   const modelPaths = useMemo(() => buildDiffModelPaths(editorKey), [editorKey]);
   const theme = useMonacoTheme();
 
@@ -684,9 +685,10 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
     bindSelectionListeners();
     bindPartialCommitOverlayListeners();
     contentListenerRef.current?.dispose();
-    contentListenerRef.current = editor.getModifiedEditor().onDidChangeModelContent(() => {
-      if (!onModifiedContentChange) return;
-      onModifiedContentChange(editor.getModifiedEditor().getValue());
+    const modifiedEditor = editor.getModifiedEditor();
+    contentListenerRef.current = modifiedEditor.onDidChangeModelContent((event) => {
+      if (event.isFlush || modifiedEditor.getModel()?.uri.toString() !== modelPaths.modified) return;
+      onModifiedContentChange?.(modifiedEditor.getValue());
     });
   }, [
     bindDiffLineListener,
@@ -761,11 +763,12 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
     const editor = diffEditorRef.current;
     if (!editor) return;
     contentListenerRef.current?.dispose();
-    contentListenerRef.current = editor.getModifiedEditor().onDidChangeModelContent(() => {
-      if (!onModifiedContentChange) return;
-      onModifiedContentChange(editor.getModifiedEditor().getValue());
+    const modifiedEditor = editor.getModifiedEditor();
+    contentListenerRef.current = modifiedEditor.onDidChangeModelContent((event) => {
+      if (event.isFlush || modifiedEditor.getModel()?.uri.toString() !== modelPaths.modified) return;
+      onModifiedContentChange?.(modifiedEditor.getValue());
     });
-  }, [onModifiedContentChange]);
+  }, [modelPaths.modified, onModifiedContentChange]);
 
   /**
    * 把已排除的 changed line 渲染成显式 muted 装饰，帮助用户识别 line 级 partial 状态。

@@ -4,7 +4,7 @@ import { promises as fsp } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { ChangeListManagerEx } from "../changelists";
 import { execGitAsync, spawnGitStdoutToFileAsync, type GitExecResult } from "../exec";
-import { ShelveChangesManager } from "./manager";
+import { getShelvedRootDirectory, ShelveChangesManager } from "./manager";
 import type { GitShelfManagerRuntime } from "./types";
 import { VcsShelveChangesSaver } from "./vcsShelveChangesSaver";
 
@@ -147,6 +147,42 @@ describe("统一搁置平台", () => {
 
     await saver.load();
     expect(await fsp.readFile(untrackedFilePath, "utf8")).toBe("demo\n");
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("未跟踪的链接不能被当作普通目录备份后清理", async () => {
+    const ctx = await initRepoAsync("untracked-link");
+    const runtime = createShelfRuntime(ctx.repoRoot, ctx.userDataPath);
+    const saver = new VcsShelveChangesSaver(runtime, "system shelf", "system");
+    const linkPath = path.join(ctx.repoRoot, "shortcut");
+    const linkTarget = path.join(ctx.userDataPath, "target");
+    await fsp.mkdir(linkTarget);
+    await fsp.writeFile(path.join(linkTarget, "local.txt"), "local\n", "utf8");
+    await fsp.symlink(linkTarget, linkPath, process.platform === "win32" ? "junction" : "dir");
+    await fsp.writeFile(path.join(ctx.repoRoot, "tracked.txt"), "base\nlocal\n", "utf8");
+
+    await expect(saver.save([ctx.repoRoot])).rejects.toThrow("无法安全搁置未跟踪的符号链接");
+    expect((await fsp.lstat(linkPath)).isSymbolicLink()).toBe(true);
+    expect(await fsp.readFile(path.join(ctx.repoRoot, "tracked.txt"), "utf8")).toBe("base\nlocal\n");
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("已有链接即使指向相同内容，也不能算作已恢复的未跟踪目录", async () => {
+    const ctx = await initRepoAsync("restore-over-link");
+    const runtime = createShelfRuntime(ctx.repoRoot, ctx.userDataPath);
+    const manager = new ShelveChangesManager(runtime);
+    const saver = new VcsShelveChangesSaver(runtime, "system shelf", "system");
+    const notesPath = path.join(ctx.repoRoot, "notes");
+    const target = path.join(ctx.userDataPath, "target");
+    await fsp.mkdir(notesPath);
+    await fsp.mkdir(target);
+    await fsp.writeFile(path.join(notesPath, "local.txt"), "local\n", "utf8");
+    await fsp.writeFile(path.join(target, "local.txt"), "local\n", "utf8");
+    await saver.save([ctx.repoRoot]);
+    const [saved] = await manager.listShelvedChangeListsAsync();
+    await fsp.symlink(target, notesPath, process.platform === "win32" ? "junction" : "dir");
+
+    expect((await manager.unshelveChangeListAsync(saved!.ref)).ok).toBe(false);
+    expect((await fsp.lstat(notesPath)).isSymbolicLink()).toBe(true);
+    expect(await manager.listShelvedChangeListsAsync()).toMatchObject([{ ref: saved!.ref, state: "restore-failed" }]);
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 
   it("手动搁置与系统搁置应共用同一平台层存储，并可按 source 区分读取", async () => {
@@ -335,6 +371,112 @@ describe("统一搁置平台", () => {
     expect(restoreRemainingRes.ok).toBe(true);
     expect((await fsp.readFile(path.join(ctx.repoRoot, "feature.txt"), "utf8")).replace(/\r\n/g, "\n")).toContain("feature partial");
     expect(await manager.listShelvedChangeListsAsync({ source: "manual" })).toHaveLength(0);
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("仓库的差异显示配置不能让搁置补丁遗漏改动", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("diff-config");
+    const runtime = createShelfRuntime(repoRoot, userDataPath);
+    const manager = new ShelveChangesManager(runtime);
+    const saver = new VcsShelveChangesSaver(runtime, "backup", "manual");
+    const binaryPath = path.join(repoRoot, "document.bin");
+    const nestedPath = path.join(repoRoot, "nested", "note.txt");
+    await fsp.mkdir(path.dirname(nestedPath));
+    await fsp.writeFile(path.join(repoRoot, ".gitattributes"), "*.bin diff=document\n");
+    await fsp.writeFile(binaryPath, Buffer.from([0, 1, 2]));
+    await fsp.writeFile(nestedPath, "base\n");
+    await gitMustAsync(repoRoot, ["add", ".gitattributes", "document.bin", "nested/note.txt"]);
+    await gitMustAsync(repoRoot, ["commit", "-m", "add files"]);
+    await gitMustAsync(repoRoot, ["config", "diff.noprefix", "true"]);
+    await gitMustAsync(repoRoot, ["config", "diff.document.textconv", "git --version"]);
+    await fsp.writeFile(binaryPath, Buffer.from([0, 3, 4]));
+    await fsp.writeFile(nestedPath, "local edit\n");
+
+    await saver.saveSelection(repoRoot, { selectedPaths: ["document.bin", "nested/note.txt"] });
+    const [saved] = await manager.listShelvedChangeListsAsync();
+    expect(saved?.paths).toEqual(expect.arrayContaining(["document.bin", "nested/note.txt"]));
+    expect(await fsp.readFile(binaryPath)).toEqual(Buffer.from([0, 1, 2]));
+    expect(await manager.unshelveChangeListAsync(saved!.ref)).toEqual({ ok: true });
+    expect(await fsp.readFile(binaryPath)).toEqual(Buffer.from([0, 3, 4]));
+    expect(await fsp.readFile(nestedPath, "utf8")).toContain("local edit");
+    expect(await manager.listShelvedChangeListsAsync()).toHaveLength(0);
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("清洗过滤器会丢弃工作区内容时，搁置必须在清理之前停止", async () => {
+    const ctx = await initRepoAsync("lossy-filter");
+    const runtime = createShelfRuntime(ctx.repoRoot, ctx.userDataPath);
+    const saver = new VcsShelveChangesSaver(runtime, "manual shelf", "manual");
+    const trackedPath = path.join(ctx.repoRoot, "tracked.txt");
+    const content = "base\nmodified\nprivate line\n";
+    await fsp.writeFile(path.join(ctx.repoRoot, ".gitattributes"), "tracked.txt filter=strip\n", "utf8");
+    await gitMustAsync(ctx.repoRoot, ["config", "filter.strip.clean", "sed /^private/d"]);
+    await fsp.writeFile(trackedPath, content, "utf8");
+    const gitDiff = await gitMustAsync(ctx.repoRoot, ["diff", "--no-ext-diff", "--no-textconv", "--", "tracked.txt"]);
+    expect(gitDiff).toContain("+modified");
+    expect(gitDiff).not.toContain("private line");
+
+    await expect(saver.saveSelection(ctx.repoRoot, { selectedPaths: ["tracked.txt"] })).rejects.toThrow("已保留工作区");
+    expect(await fsp.readFile(trackedPath, "utf8")).toBe(content);
+    await gitMustAsync(ctx.repoRoot, ["config", "--unset", "filter.strip.clean"]);
+    await expect(saver.saveSelection(ctx.repoRoot, { selectedPaths: ["tracked.txt"] })).resolves.toBeUndefined();
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("旧补丁未匹配到任何文件时，不得报成功或删除唯一备份", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("old-patch-no-match");
+    const runtime = createShelfRuntime(repoRoot, userDataPath);
+    const manager = new ShelveChangesManager(runtime);
+    const saver = new VcsShelveChangesSaver(runtime, "backup", "manual");
+    const nestedPath = path.join(repoRoot, "nested", "note.txt");
+    await fsp.mkdir(path.dirname(nestedPath));
+    await fsp.writeFile(nestedPath, "base\n");
+    await gitMustAsync(repoRoot, ["add", "nested/note.txt"]);
+    await gitMustAsync(repoRoot, ["commit", "-m", "add file"]);
+    await fsp.writeFile(nestedPath, "local edit\n");
+    const oldPatch = await gitMustAsync(repoRoot, ["diff", "--no-prefix", "--binary", "--", "nested/note.txt"]);
+
+    await saver.saveSelection(repoRoot, { selectedPaths: ["nested/note.txt"] });
+    const [saved] = await manager.listShelvedChangeListsAsync();
+    const patchPath = path.join(getShelvedRootDirectory(userDataPath, saved!.ref, repoRoot), "worktree.patch");
+    await fsp.writeFile(patchPath, oldPatch, "utf8");
+
+    expect((await manager.unshelveChangeListAsync(saved!.ref)).ok).toBe(false);
+    expect((await manager.listShelvedChangeListsAsync())[0]?.state).toBe("restore-failed");
+    expect(await fsp.readFile(patchPath, "utf8")).toBe(oldPatch);
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("部分恢复失败后更换选择，仍应恢复新选文件的两层改动", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("partial-retry");
+    const runtime = createShelfRuntime(repoRoot, userDataPath);
+    const manager = new ShelveChangesManager(runtime);
+    const saver = new VcsShelveChangesSaver(runtime, "backup", "manual");
+    const layeredPath = path.join(repoRoot, "layered.txt");
+    const collisionPath = path.join(repoRoot, "collision.txt");
+    const base = "top\n1\n2\n3\n4\n5\n6\n7\n8\nbottom\n";
+    const staged = base.replace("top", "staged top");
+    const worktree = staged.replace("bottom", "working bottom");
+    await fsp.writeFile(layeredPath, base);
+    await gitMustAsync(repoRoot, ["add", "layered.txt"]);
+    await gitMustAsync(repoRoot, ["commit", "-m", "add layered"]);
+    await fsp.writeFile(path.join(repoRoot, "tracked.txt"), "staged A\n");
+    await fsp.writeFile(layeredPath, staged);
+    await gitMustAsync(repoRoot, ["add", "tracked.txt", "layered.txt"]);
+    await fsp.writeFile(layeredPath, worktree);
+    await fsp.writeFile(collisionPath, "saved C\n");
+
+    await saver.saveSelection(repoRoot, { selectedPaths: ["tracked.txt", "layered.txt", "collision.txt"] });
+    const [saved] = await manager.listShelvedChangeListsAsync();
+    await fsp.writeFile(collisionPath, "other C\n");
+    const first = await manager.unshelveChangeListAsync(saved!.ref, { selectedPaths: ["tracked.txt", "collision.txt"] });
+    expect(first.ok).toBe(false);
+    expect(await gitMustAsync(repoRoot, ["show", ":tracked.txt"])).toBe("staged A\n");
+    expect(await gitMustAsync(repoRoot, ["show", ":layered.txt"])).toBe(base);
+
+    await fsp.unlink(collisionPath);
+    const retry = await manager.unshelveChangeListAsync(saved!.ref, { selectedPaths: ["layered.txt", "collision.txt"] });
+    expect(retry).toEqual({ ok: true });
+    expect(await gitMustAsync(repoRoot, ["show", ":layered.txt"])).toBe(staged);
+    expect((await fsp.readFile(layeredPath, "utf8")).replace(/\r\n/g, "\n")).toBe(worktree);
+    expect(await fsp.readFile(collisionPath, "utf8")).toBe("saved C\n");
+    expect(await manager.listShelvedChangeListsAsync()).toHaveLength(0);
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 
   it("应支持重命名、回收、恢复归档与彻底删除，并通过 includeHidden 暴露隐藏状态", async () => {

@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { createHash } from "node:crypto";
-import { promises as fsp } from "node:fs";
+import { constants as fsConstants, promises as fsp } from "node:fs";
 import path from "node:path";
 import { ChangeListManagerEx } from "../changelists";
 import type {
@@ -16,14 +16,12 @@ export type GitSystemUnshelveResult =
   | {
       ok: true;
       restoreProgress: NonNullable<GitShelvedChangeListMetadata["restoreProgress"]>;
-      appliedPathsByRepoRoot: Record<string, string[]>;
     }
   | {
       ok: false;
       error: string;
       conflictRepoRoots?: string[];
       restoreProgress: NonNullable<GitShelvedChangeListMetadata["restoreProgress"]>;
-      appliedPathsByRepoRoot: Record<string, string[]>;
     };
 
 /**
@@ -38,19 +36,36 @@ async function ensureDirectoryAsync(targetPath: string): Promise<void> {
  */
 async function pathExistsAsync(targetPath: string): Promise<boolean> {
   try {
-    await fsp.access(targetPath);
+    await fsp.lstat(targetPath);
     return true;
-  } catch {
-    return false;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+    throw error;
   }
 }
 
 /**
- * 比较 shelf 存档文件与目标路径内容是否完全一致；仅当两端都是常规文件且字节全等时返回 `true`。
+ * 检查工作区里的上级目录，避免把备份恢复到链接指向的其他位置。
+ */
+async function checkUntrackedTargetParentsAsync(repoRoot: string, targetPath: string): Promise<void> {
+  const root = path.resolve(repoRoot);
+  let parent = path.dirname(path.resolve(targetPath));
+  while (parent !== root && parent !== path.dirname(parent)) {
+    const entry = await fsp.lstat(parent).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+      return undefined;
+    });
+    if (entry && !entry.isDirectory()) throw new Error("上级路径不是普通目录，已保留搁置记录");
+    parent = path.dirname(parent);
+  }
+}
+
+/**
+ * 比较搁置和工作区的普通文件及目录内容，不跟随链接。
  */
 async function hasSameStoredPathContentAsync(sourcePath: string, targetPath: string): Promise<boolean> {
   try {
-    const [sourceStat, targetStat] = await Promise.all([fsp.stat(sourcePath), fsp.stat(targetPath)]);
+    const [sourceStat, targetStat] = await Promise.all([fsp.lstat(sourcePath), fsp.lstat(targetPath)]);
     if (sourceStat.isDirectory() || targetStat.isDirectory()) {
       if (!sourceStat.isDirectory() || !targetStat.isDirectory()) return false;
       const [sourceEntries, targetEntries] = await Promise.all([
@@ -83,13 +98,15 @@ async function hasSameStoredPathContentAsync(sourcePath: string, targetPath: str
  * 把 shelf 中保存的未跟踪文件或目录复制回工作区，统一兼容普通文件与目录快照。
  */
 async function restoreStoredUntrackedPathAsync(sourcePath: string, targetPath: string): Promise<void> {
-  const sourceStat = await fsp.stat(sourcePath);
+  const sourceStat = await fsp.lstat(sourcePath);
+  if (!sourceStat.isDirectory() && !sourceStat.isFile())
+    throw new Error("无法确认搁置中的链接可以安全恢复，已保留搁置记录");
   await ensureDirectoryAsync(path.dirname(targetPath));
   if (sourceStat.isDirectory()) {
-    await fsp.cp(sourcePath, targetPath, { recursive: true, force: false, errorOnExist: true });
+    await fsp.cp(sourcePath, targetPath, { recursive: true, force: false, errorOnExist: true, verbatimSymlinks: true });
     return;
   }
-  await fsp.copyFile(sourcePath, targetPath);
+  await fsp.copyFile(sourcePath, targetPath, fsConstants.COPYFILE_EXCL);
 }
 
 /**
@@ -123,6 +140,14 @@ function normalizeRestoreSelectedPaths(selectedPaths?: string[]): Set<string> {
       .map((item) => String(item || "").trim().replace(/\\/g, "/"))
       .filter(Boolean),
   );
+}
+
+/**
+ * 仅处理当前选中且本层尚未恢复的路径，避免一次部分恢复影响其余文件。
+ */
+function selectPendingShelfPaths(paths: string[], selected: Set<string>, applied?: string[]): string[] {
+  const alreadyApplied = new Set(applied);
+  return paths.filter((item) => (selected.size === 0 || selected.has(item)) && !alreadyApplied.has(item));
 }
 
 /**
@@ -160,6 +185,23 @@ function patchIncludeArg(filePath: string): string {
 }
 
 /**
+ * 读取 Git 实际识别到的补丁路径，区分未匹配与成功应用。
+ */
+export async function listApplicableShelfPatchPathsAsync(
+  runtime: Pick<GitShelfManagerRuntime, "runGitExecAsync" | "toGitErrorMessage">,
+  repoRoot: string,
+  patchPath: string,
+  includedPaths: string[] = [],
+): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
+  const res = await runtime.runGitExecAsync(
+    repoRoot, ["apply", "--numstat", "-z", ...includedPaths.map(patchIncludeArg), patchPath], 30_000,
+  );
+  if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, "读取搁置补丁路径失败") };
+  const paths = res.stdout.split("\0").filter(Boolean).map((line) => line.replace(/^[^\t]+\t[^\t]+\t/, ""));
+  return { ok: true, paths: new Set(paths) };
+}
+
+/**
  * 分别恢复暂存区与工作区补丁，保持原有的暂存状态。
  */
 async function applyShelvedPatchAsync(
@@ -176,6 +218,10 @@ async function applyShelvedPatchAsync(
       .filter(Boolean),
   ));
   if (normalizedIncludedPaths.length <= 0) return { ok: true };
+  const parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, normalizedIncludedPaths);
+  if (!parsed.ok) return parsed;
+  if (parsed.paths.size !== normalizedIncludedPaths.length || normalizedIncludedPaths.some((item) => !parsed.paths.has(item)))
+    return { ok: false, error: `${fallback}：补丁与文件清单不一致，已保留搁置记录` };
   const applyArgs = ["--whitespace=nowarn", ...normalizedIncludedPaths.map(patchIncludeArg), patchPath];
   if (withIndex) {
     const alreadyPresent = await findAlreadyPresentPatchPathsAsync(runtime, repoRoot, patchPath, normalizedIncludedPaths);
@@ -231,15 +277,16 @@ async function restoreShelvedUntrackedFilesAsync(
       continue;
     const sourcePath = path.join(rootDir, file.storagePath);
     const targetPath = path.join(repoRoot, relativePath);
-    if (await pathExistsAsync(targetPath)) {
-      if (await hasSameStoredPathContentAsync(sourcePath, targetPath))
-        continue;
-      return {
-        ok: false,
-        error: `恢复 ${relativePath} 失败：目标路径已存在同名文件，且内容不同`,
-      };
+    try {
+      await checkUntrackedTargetParentsAsync(repoRoot, targetPath);
+      if (await pathExistsAsync(targetPath)) {
+        if (await hasSameStoredPathContentAsync(sourcePath, targetPath)) continue;
+        return { ok: false, error: `恢复 ${relativePath} 失败：目标路径已存在同名文件，且内容不同` };
+      }
+      await restoreStoredUntrackedPathAsync(sourcePath, targetPath);
+    } catch (error) {
+      return { ok: false, error: `恢复 ${relativePath} 失败：${String((error as Error)?.message || error)}` };
     }
-    await restoreStoredUntrackedPathAsync(sourcePath, targetPath);
   }
   return { ok: true };
 }
@@ -266,30 +313,27 @@ export async function doSystemUnshelveAsync(
   options?: GitShelveRestoreOptions,
 ): Promise<GitSystemUnshelveResult> {
   const repoProgress = { ...(metadata.restoreProgress?.repoProgress || {}) };
-  const appliedPathsByRepoRoot: Record<string, string[]> = {};
+  let targetPaths: string[] = [];
   const selectedPathSet = normalizeRestoreSelectedPaths(options?.selectedPaths);
 
   for (const rootEntry of metadata.roots) {
     const rootDir = path.join(shelfDir, "roots", buildRootDirectoryName(rootEntry.repoRoot));
     const currentRootProgress = { ...(repoProgress[rootEntry.repoRoot] || {}) };
-    const targetedIndexPaths = selectedPathSet.size > 0
-      ? rootEntry.indexPaths.filter((item) => selectedPathSet.has(item))
-      : rootEntry.indexPaths;
-    const targetedWorktreePaths = selectedPathSet.size > 0
-      ? rootEntry.worktreePaths.filter((item) => selectedPathSet.has(item))
-      : rootEntry.worktreePaths;
-    const targetedUntrackedPaths = selectedPathSet.size > 0
-      ? rootEntry.untrackedFiles
-        .map((item) => String(item.relativePath || "").trim().replace(/\\/g, "/"))
-        .filter((item) => selectedPathSet.has(item))
-      : rootEntry.untrackedFiles.map((item) => String(item.relativePath || "").trim().replace(/\\/g, "/")).filter(Boolean);
-    const appliedPathSet = new Set(
-      (appliedPathsByRepoRoot[rootEntry.repoRoot] || [])
-        .map((item) => String(item || "").trim().replace(/\\/g, "/"))
-        .filter(Boolean),
+    if (rootEntry.hasIndexPatch !== (rootEntry.indexPaths.length > 0)
+        || rootEntry.hasWorktreePatch !== (rootEntry.worktreePaths.length > 0)) {
+      return {
+        ok: false,
+        error: "搁置补丁与文件清单不一致，已保留搁置记录",
+        restoreProgress: { repoProgress },
+      };
+    }
+    const targetedIndexPaths = selectPendingShelfPaths(rootEntry.indexPaths, selectedPathSet, currentRootProgress.indexPaths);
+    const targetedWorktreePaths = selectPendingShelfPaths(rootEntry.worktreePaths, selectedPathSet, currentRootProgress.worktreePaths);
+    const targetedUntrackedPaths = selectPendingShelfPaths(
+      rootEntry.untrackedFiles.map((item) => item.relativePath), selectedPathSet, currentRootProgress.untrackedPaths,
     );
 
-    if (rootEntry.hasIndexPatch && currentRootProgress.indexApplied !== true && targetedIndexPaths.length > 0) {
+    if (targetedIndexPaths.length > 0) {
       const applyRes = await applyShelvedPatchAsync(
         runtime,
         rootEntry.repoRoot,
@@ -310,15 +354,13 @@ export async function doSystemUnshelveAsync(
             ...(metadata.restoreProgress || {}),
             repoProgress,
           },
-          appliedPathsByRepoRoot,
         };
       }
-      currentRootProgress.indexApplied = true;
+      currentRootProgress.indexPaths = [...(currentRootProgress.indexPaths || []), ...targetedIndexPaths];
       repoProgress[rootEntry.repoRoot] = currentRootProgress;
-      targetedIndexPaths.forEach((item) => appliedPathSet.add(item));
     }
 
-    if (rootEntry.hasWorktreePatch && currentRootProgress.worktreeApplied !== true && targetedWorktreePaths.length > 0) {
+    if (targetedWorktreePaths.length > 0) {
       const applyRes = await applyShelvedPatchAsync(
         runtime,
         rootEntry.repoRoot,
@@ -339,16 +381,14 @@ export async function doSystemUnshelveAsync(
             ...(metadata.restoreProgress || {}),
             repoProgress,
           },
-          appliedPathsByRepoRoot,
         };
       }
-      currentRootProgress.worktreeApplied = true;
+      currentRootProgress.worktreePaths = [...(currentRootProgress.worktreePaths || []), ...targetedWorktreePaths];
       repoProgress[rootEntry.repoRoot] = currentRootProgress;
-      targetedWorktreePaths.forEach((item) => appliedPathSet.add(item));
     }
 
-    if (rootEntry.untrackedFiles.length > 0 && currentRootProgress.untrackedApplied !== true && targetedUntrackedPaths.length > 0) {
-      const untrackedRes = await restoreShelvedUntrackedFilesAsync(rootEntry.repoRoot, rootDir, rootEntry, selectedPathSet);
+    if (targetedUntrackedPaths.length > 0) {
+      const untrackedRes = await restoreShelvedUntrackedFilesAsync(rootEntry.repoRoot, rootDir, rootEntry, new Set(targetedUntrackedPaths));
       if (!untrackedRes.ok) {
         return {
           ok: false,
@@ -357,23 +397,24 @@ export async function doSystemUnshelveAsync(
             ...(metadata.restoreProgress || {}),
             repoProgress,
           },
-          appliedPathsByRepoRoot,
         };
       }
-      currentRootProgress.untrackedApplied = true;
+      currentRootProgress.untrackedPaths = [...(currentRootProgress.untrackedPaths || []), ...targetedUntrackedPaths];
       repoProgress[rootEntry.repoRoot] = currentRootProgress;
-      targetedUntrackedPaths.forEach((item) => appliedPathSet.add(item));
     }
 
-    if (appliedPathSet.size > 0) {
-      appliedPathsByRepoRoot[rootEntry.repoRoot] = Array.from(appliedPathSet);
+    if (rootEntry.repoRoot === runtime.repoRoot) {
+      targetPaths = Array.from(new Set([
+        ...(currentRootProgress.indexPaths || []),
+        ...(currentRootProgress.worktreePaths || []),
+        ...(currentRootProgress.untrackedPaths || []),
+      ])).filter((item) => selectedPathSet.size === 0 || selectedPathSet.has(item));
     }
   }
 
   restoreChangeListSnapshots(metadata.changeListSnapshots, userDataPath);
   const targetChangeListId = String(options?.targetChangeListId || "").trim();
   if (targetChangeListId) {
-    const targetPaths = appliedPathsByRepoRoot[runtime.repoRoot] || [];
     if (targetPaths.length > 0) {
       new ChangeListManagerEx({ userDataPath, repoRoot: runtime.repoRoot }).moveFilesToChangeList(targetPaths, targetChangeListId);
     }
@@ -384,6 +425,5 @@ export async function doSystemUnshelveAsync(
       repoProgress,
       changeListsRestored: true,
     },
-    appliedPathsByRepoRoot,
   };
 }

@@ -68,9 +68,11 @@ import {
 } from "./shelf/diffPreview";
 import {
   applyCommitDetailsSelectionPatchAsync,
+  applyHistoryRewriteHeadAsync,
   getCommitDetailsActionAvailabilityAsync,
   openCommitDetailsRepositoryVersionAsync,
   runCommitDetailsHistoryRewriteAsync,
+  withTemporaryWorktreeAsync,
 } from "./commitDetailsActions";
 import {
   executeRollbackChangesAsync,
@@ -981,8 +983,8 @@ function resolveConsoleRepoPath(repoPathInput: string): string {
  * 读取当前分支与 HEAD 信息。
  */
 async function getHeadInfoAsync(ctx: GitFeatureContext, repoRoot: string): Promise<{ branch?: string; detached: boolean; headSha?: string }> {
-  const branchRes = await runGitExecQuietAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 5000);
-  const branch = decodeGitEscapedText(String(branchRes.stdout || "").trim());
+  const branchRes = await runGitExecQuietAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 5000);
+  const branch = decodeGitEscapedText(String(branchRes.stdout || "").trim().replace(/^refs\/heads\//, ""));
   const detached = !branch;
   const shaRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 5000);
   const headSha = shaRes.ok ? String(shaRes.stdout || "").trim() : undefined;
@@ -1607,7 +1609,7 @@ async function buildBranchPopupRepositorySnapshotAsync(
     runGitExecAsync(
       ctx,
       repoRoot,
-      ["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
+      ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
       8_000,
     ),
   ]);
@@ -1624,7 +1626,7 @@ async function buildBranchPopupRepositorySnapshotAsync(
   const recentRes = await runGitExecAsync(
     ctx,
     repoRoot,
-    ["for-each-ref", "--sort=-committerdate", "--count=10", "--format=%(refname:short)", "refs/heads"],
+    ["for-each-ref", "--sort=-committerdate", "--count=10", "--format=%(refname:lstrip=2)", "refs/heads"],
     8_000,
   );
 
@@ -1864,7 +1866,7 @@ async function resolveRemoteCheckoutLocalBranchAsync(
   const localRes = await runGitExecQuietAsync(
     ctx,
     repoRoot,
-    ["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
+    ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
     8_000,
   );
   if (!localRes.ok) return "";
@@ -1894,9 +1896,10 @@ async function executeRemoteBranchSwitchAttemptAsync(
     return await executeDirectSwitchRefAttemptAsync(ctx, repoRoot, localBranch, forceCheckout);
   }
 
+  const fullRemoteRef = `refs/remotes/${remoteRef}`;
   const switchTrackArgv = forceCheckout
-    ? ["switch", "--discard-changes", "--track", remoteRef]
-    : ["switch", "--track", remoteRef];
+    ? ["switch", "--discard-changes", "--track", fullRemoteRef]
+    : ["switch", "--track", fullRemoteRef];
   const switchTrackRes = await runGitSpawnAsync(ctx, repoRoot, switchTrackArgv, 120_000);
   if (switchTrackRes.ok) {
     return {
@@ -1910,8 +1913,8 @@ async function executeRemoteBranchSwitchAttemptAsync(
   }
 
   const checkoutTrackArgv = forceCheckout
-    ? ["checkout", "-f", "--track", remoteRef]
-    : ["checkout", "--track", remoteRef];
+    ? ["checkout", "-f", "--track", fullRemoteRef]
+    : ["checkout", "--track", fullRemoteRef];
   const checkoutTrackRes = await runGitSpawnAsync(ctx, repoRoot, checkoutTrackArgv, 120_000);
   if (checkoutTrackRes.ok) {
     return {
@@ -1941,10 +1944,19 @@ async function executeSwitchRefAttemptAsync(
 ): Promise<GitBranchSwitchAttemptResult> {
   const target = String(ref || "").trim();
   if (target.includes("/")) {
-    const remoteNames = await readRemoteNamesAsync(ctx, repoRoot);
-    const parsedRemote = parseUpstreamRef(target, remoteNames);
-    if (parsedRemote?.remote && parsedRemote.branch && parsedRemote.branch !== "HEAD") {
-      return await executeRemoteBranchSwitchAttemptAsync(ctx, repoRoot, target, forceCheckout, remoteNames);
+    const explicitRemote = target.startsWith("refs/remotes/");
+    const local = explicitRemote ? null : await runGitExecQuietAsync(ctx, repoRoot, ["show-ref", "--verify", "--quiet", `refs/heads/${target}`], 8_000);
+    if (!local?.ok) {
+      const resolved = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--symbolic-full-name", "--verify", "--end-of-options", target], 8_000);
+      const fullRef = resolved.ok ? String(resolved.stdout || "").trim() : "";
+      if (fullRef.startsWith("refs/remotes/")) {
+        const remoteRef = fullRef.slice("refs/remotes/".length);
+        const remoteNames = await readRemoteNamesAsync(ctx, repoRoot);
+        const parsedRemote = parseUpstreamRef(remoteRef, remoteNames);
+        if (parsedRemote && remoteNames.includes(parsedRemote.remote) && parsedRemote.branch !== "HEAD") {
+          return await executeRemoteBranchSwitchAttemptAsync(ctx, repoRoot, remoteRef, forceCheckout, remoteNames);
+        }
+      }
     }
   }
   return await executeDirectSwitchRefAttemptAsync(ctx, repoRoot, target, forceCheckout);
@@ -2498,11 +2510,11 @@ async function moveFilesToChangeList(
     entryStateByPath,
     {
       addUntrackedPathsAsync: async (onePaths) => {
-        const res = await runGitSpawnAsync(ctx, repoRoot, ["add", "--", ...onePaths], 120_000);
+        const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--", ...onePaths], 120_000);
         return res.ok ? { ok: true } : { ok: false, error: toGitErrorMessage(res, "添加未跟踪文件失败") };
       },
       forceAddIgnoredPathsAsync: async (onePaths) => {
-        const res = await runGitSpawnAsync(ctx, repoRoot, ["add", "-f", "--", ...onePaths], 120_000);
+        const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-f", "--", ...onePaths], 120_000);
         return res.ok ? { ok: true } : { ok: false, error: toGitErrorMessage(res, "添加已忽略文件失败") };
       },
     },
@@ -2597,6 +2609,7 @@ async function resolvePostCommitPushResultAsync(
   const preferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
   let hasProtectedTarget = false;
   let shouldPreviewBecauseCannotPush = false;
+  const expectedTargets = new Map<string, GitPushTargetIdentity>();
   for (const entry of pushAfterCommitContext.commitHashes) {
     const previewRes = await getPushPreviewAsync(ctx, entry.repoRoot, { targetHash: entry.commitHash });
     if (!previewRes.ok || !previewRes.data) {
@@ -2605,6 +2618,7 @@ async function resolvePostCommitPushResultAsync(
     }
     if (previewRes.data.protectedTarget === true) hasProtectedTarget = true;
     if (previewRes.data.canPush !== true) shouldPreviewBecauseCannotPush = true;
+    if (previewRes.data.expectedTarget) expectedTargets.set(entry.repoRoot, previewRes.data.expectedTarget);
   }
 
   const shouldPreview = shouldPreviewBecauseCannotPush
@@ -2633,7 +2647,10 @@ async function resolvePostCommitPushResultAsync(
     upstream?: string;
   }> = [];
   for (const entry of pushAfterCommitContext.commitHashes) {
-    const pushRes = await executePushAsync(ctx, entry.repoRoot, { targetHash: entry.commitHash });
+    const pushRes = await executePushAsync(ctx, entry.repoRoot, {
+      targetHash: entry.commitHash,
+      expectedTarget: expectedTargets.get(entry.repoRoot),
+    });
     if (!pushRes.ok) {
       return {
         ok: false,
@@ -2849,14 +2866,14 @@ async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload
   if (files.length === 0) return { ok: false, error: "未选择需要优选的文件" };
   const mode = String(payload?.mode || "content").trim();
   if (mode === "intentToAdd") {
-    const intentToAddRes = await runGitSpawnAsync(ctx, repoRoot, ["add", "--intent-to-add", "--", ...files], 120_000);
+    const intentToAddRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--intent-to-add", "--", ...files], 120_000);
     if (!intentToAddRes.ok) return { ok: false, error: toGitErrorMessage(intentToAddRes, "暂存但不添加内容失败") };
     invalidateCommitPanelResolvedConflictHolder(repoRoot);
     return { ok: true };
   }
-  const addRes = await runGitSpawnAsync(ctx, repoRoot, ["add", "--", ...files], 120_000);
+  const addRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--", ...files], 120_000);
   if (!addRes.ok) {
-    const forceAddRes = await runGitSpawnAsync(ctx, repoRoot, ["add", "-f", "--", ...files], 120_000);
+    const forceAddRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-f", "--", ...files], 120_000);
     if (!forceAddRes.ok) return { ok: false, error: toGitErrorMessage(forceAddRes, "优选失败") };
   }
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
@@ -2869,7 +2886,7 @@ async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload
 async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const files = normalizeRepoPaths(repoRoot, payload?.files);
   if (files.length === 0) return { ok: false, error: "未选择需要从暂存区移除的文件" };
-  const res = await runGitSpawnAsync(ctx, repoRoot, ["restore", "--staged", "--", ...files], 120_000);
+  const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "restore", "--staged", "--", ...files], 120_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "从暂存区移除失败") };
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
   return { ok: true };
@@ -2881,45 +2898,44 @@ async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, paylo
 async function revertUnstagedFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const files = normalizeRepoPaths(repoRoot, payload?.files);
   if (files.length === 0) return { ok: false, error: "未选择需要还原的未暂存文件" };
-  const res = await runGitSpawnAsync(ctx, repoRoot, ["restore", "--worktree", "--", ...files], 120_000);
+  const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "restore", "--worktree", "--", ...files], 120_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "还原未暂存更改失败") };
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
   return { ok: true };
 }
 
 /**
- * 按上游 `ReplaceFileConfirmationDialog` 语义，筛出“从修订中获取”前需要确认的本地已修改目标文件。
+ * 找出会被修订内容覆盖的本地改动，包括未跟踪和已忽略的文件。
  */
 async function collectRestoreFromRevisionModifiedFilesAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
   files: string[],
-): Promise<string[]> {
-  if (files.length === 0) return [];
+): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+  const statusRes = await runGitExecAsync(
+    ctx,
+    repoRoot,
+    ["--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored=traditional", "--", ...files],
+    12_000,
+  );
+  if (!statusRes.ok) return { ok: false, error: toGitErrorMessage(statusRes, "检查本地改动失败") };
 
-  const statusRes = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z", "--", ...files], 12_000);
-  if (!statusRes.ok) return [];
-
-  const statusEntries = parseCommitPanelStatusPorcelainV2Z(statusRes.stdout);
-  const candidateSet = new Set(files.map((filePath) => String(filePath || "").trim().replace(/\\/g, "/")).filter(Boolean));
   const modified = new Set<string>();
-
-  for (const entry of statusEntries) {
-    if (entry.ignored || entry.untracked) continue;
-
-    const matchedTargets = [
-      String(entry.path || "").trim().replace(/\\/g, "/"),
-      String(entry.oldPath || "").trim().replace(/\\/g, "/"),
-    ].filter((filePath) => candidateSet.has(filePath));
-
-    for (const targetPath of matchedTargets) {
-      if (!targetPath) continue;
-      if (!fs.existsSync(path.join(repoRoot, targetPath))) continue;
-      modified.add(targetPath);
+  for (const entry of parseCommitPanelStatusPorcelainV2Z(statusRes.stdout)) {
+    for (const entryPath of [entry.path, entry.oldPath]) {
+      if (!entryPath) continue;
+      const target = path.join(repoRoot, entryPath);
+      try {
+        await fsp.lstat(target);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        return { ok: false, error: `检查本地文件失败：${entryPath}：${String((error as Error).message || error)}` };
+      }
+      modified.add(entryPath);
     }
   }
 
-  return files.filter((filePath) => modified.has(filePath));
+  return { ok: true, paths: [...modified] };
 }
 
 /**
@@ -2959,10 +2975,11 @@ async function restoreFilesFromRevisionAsync(ctx: GitFeatureContext, repoRoot: s
   const overwriteModified = payload?.overwriteModified === true;
   if (files.length === 0) return { ok: false, error: "未选择需要恢复的文件" };
   if (!overwriteModified) {
-    const modifiedFiles = await collectRestoreFromRevisionModifiedFilesAsync(ctx, repoRoot, files);
-    if (modifiedFiles.length > 0) return buildRestoreFromRevisionOverwriteProblem(repoRoot, modifiedFiles);
+    const status = await collectRestoreFromRevisionModifiedFilesAsync(ctx, repoRoot, files);
+    if (!status.ok) return status;
+    if (status.paths.length > 0) return buildRestoreFromRevisionOverwriteProblem(repoRoot, status.paths);
   }
-  const checkoutRes = await runGitSpawnAsync(ctx, repoRoot, ["checkout", revision, "--", ...files], 120_000);
+  const checkoutRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "checkout", revision, "--", ...files], 120_000);
   if (!checkoutRes.ok) return { ok: false, error: toGitErrorMessage(checkoutRes, "从修订恢复失败") };
   return { ok: true };
 }
@@ -2973,14 +2990,38 @@ async function restoreFilesFromRevisionAsync(ctx: GitFeatureContext, repoRoot: s
 async function writeWorkingFileAsync(repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const relPath = String(payload?.path || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
   if (!relPath) return { ok: false, error: "缺少文件路径" };
-  const targetAbs = path.resolve(repoRoot, relPath);
-  const repoAbs = path.resolve(repoRoot);
-  const rel = path.relative(repoAbs, targetAbs).replace(/\\/g, "/");
-  if (!rel || rel.startsWith("../") || rel === "..")
-    return { ok: false, error: "非法文件路径" };
   try {
+    const repoAbs = await fsp.realpath(repoRoot);
+    const targetAbs = path.resolve(repoAbs, relPath);
+    const rel = path.relative(repoAbs, targetAbs);
+    if (!rel || path.isAbsolute(rel) || rel === ".." || rel.startsWith(`..${path.sep}`))
+      return { ok: false, error: "非法文件路径" };
+
+    for (let parent = path.dirname(targetAbs); ; parent = path.dirname(parent)) {
+      try {
+        if (path.relative(parent, await fsp.realpath(parent)))
+          return { ok: false, error: "文件所在目录已变更，请重新打开差异" };
+        break;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT" || parent === repoAbs) throw error;
+      }
+    }
+
+    let content = String(payload?.content ?? "");
+    try {
+      const stat = await fsp.lstat(targetAbs);
+      if (!stat.isFile() || stat.size > 2 * 1024 * 1024)
+        return { ok: false, error: "此文件不支持在差异窗口写入" };
+      const original = await fsp.readFile(targetAbs);
+      const text = original.toString("utf8");
+      if (original.includes(0) || !Buffer.from(text).equals(original))
+        return { ok: false, error: "此文件不是可直接编辑的 UTF-8 文本，请用外部编辑器保存" };
+      if (text.startsWith("\uFEFF") && !content.startsWith("\uFEFF")) content = `\uFEFF${content}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
-    await fsp.writeFile(targetAbs, String(payload?.content ?? ""), "utf8");
+    await fsp.writeFile(targetAbs, content, "utf8");
     return { ok: true };
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e || "写入文件失败") };
@@ -3244,11 +3285,13 @@ async function readWorkingTextAsync(
 ): Promise<{ ok: boolean; text: string; tooLarge?: boolean; isBinary?: boolean }> {
   const abs = path.join(repoRoot, relPath);
   try {
-    const st = await fsp.stat(abs);
+    const st = await fsp.lstat(abs);
+    if (!st.isFile()) return { ok: false, text: "", isBinary: true };
     if (st.size > 2 * 1024 * 1024) return { ok: false, text: "", tooLarge: true };
     const buf = await fsp.readFile(abs);
-    if (buf.includes(0)) return { ok: false, text: "", isBinary: true };
-    return { ok: true, text: buf.toString("utf8") };
+    const text = buf.toString("utf8");
+    if (buf.includes(0) || !Buffer.from(text).equals(buf)) return { ok: false, text: "", isBinary: true };
+    return { ok: true, text };
   } catch {
     return { ok: false, text: "" };
   }
@@ -3407,7 +3450,8 @@ function toGitLogListItem(entry: Omit<GitStructuredLogEntry, "files"> & { histor
     authorEmail: entry.authorEmail,
     authorDate: entry.authorDate,
     subject: entry.subject,
-    decorations: entry.decorations,
+    decorations: entry.decorations.replace(/(^|, )(HEAD -> |tag: )?refs\/(?:heads|remotes|tags)\//g, "$1$2"),
+    fullDecorations: entry.decorations,
   };
   const historyPath = normalizeGitRelativePath(entry.historyPath || "");
   if (historyPath) item.historyPath = historyPath;
@@ -4792,7 +4836,7 @@ function buildLogQueryArgv(args: {
     "--date-order",
     "--date=iso-strict",
     "--pretty=format:%H%x00%P%x00%an%x00%ae%x00%ad%x00%s%x00%D%x1e",
-    "--decorate=short",
+    "--decorate=full",
     "--max-count",
     String(Math.max(1, Math.floor(Number(args.take) || 0))),
     "--skip",
@@ -5180,6 +5224,36 @@ async function hasLocalChangesAsync(ctx: GitFeatureContext, repoRoot: string): P
   const res = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain"], 10_000);
   if (!res.ok) return false;
   return String(res.stdout || "").trim().length > 0;
+}
+
+/**
+ * 变基可能先检出旧版本，再重放提交；提前保护这些版本会覆盖的未跟踪文件。
+ */
+async function checkHistoryRewriteUntrackedFilesAsync(
+  ctx: GitFeatureContext,
+  repoRoot: string,
+  range: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const localRes = await runGitExecAsync(ctx, repoRoot, ["ls-files", "--others", "-z"], 30_000);
+  if (!localRes.ok) return { ok: false, error: toGitErrorMessage(localRes, "检查未跟踪文件失败") };
+  if (!localRes.stdout) return { ok: true };
+  const touchedRes = await runGitExecAsync(ctx, repoRoot, ["log", "--first-parent", "--format=", "--name-only", "--no-renames", "-z", range, "--"], 30_000);
+  if (!touchedRes.ok) return { ok: false, error: toGitErrorMessage(touchedRes, "检查历史改写涉及的文件失败") };
+  const foldCase = process.platform === "win32";
+  const touched = new Set((foldCase ? touchedRes.stdout.toLowerCase() : touchedRes.stdout).split("\0").filter(Boolean));
+  const touchedParents = new Set<string>();
+  for (const file of touched) {
+    for (let dir = path.posix.dirname(file); dir !== "."; dir = path.posix.dirname(dir))
+      touchedParents.add(dir);
+  }
+  for (const file of localRes.stdout.split("\0").filter(Boolean)) {
+    const key = foldCase ? file.toLowerCase() : file;
+    if (touchedParents.has(key)) return { ok: false, error: `历史改写会覆盖本地文件，请先移开：${file}` };
+    for (let candidate = key; candidate !== "."; candidate = path.posix.dirname(candidate)) {
+      if (touched.has(candidate)) return { ok: false, error: `历史改写会覆盖本地文件，请先移开：${file}` };
+    }
+  }
+  return { ok: true };
 }
 
 /**
@@ -6118,6 +6192,13 @@ type GitResolvedPushTarget = {
   comparisonRef?: string;
 };
 
+type GitPushTargetIdentity = {
+  repoRoot: string;
+  branch: string;
+  remote: string;
+  remoteBranch: string;
+};
+
 /**
  * 检查本地是否已存在对应的远端跟踪引用，用于推送预览比较区间。
  */
@@ -6166,7 +6247,7 @@ async function resolveBranchPushTargetAsync(
     ? trackedRemote.branch
     : branch;
   const comparisonRef = remote && remoteBranch && await hasRemoteTrackingRefAsync(ctx, repoRoot, remote, remoteBranch)
-    ? `${remote}/${remoteBranch}`
+    ? `refs/remotes/${remote}/${remoteBranch}`
     : undefined;
   const shouldSetUpstream = !!remote && (!trackedRemote || trackedRemote.remote !== remote || trackedRemote.branch !== remoteBranch);
   return {
@@ -7317,8 +7398,8 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
   const targetHashInput = String(payload?.targetHash || "").trim();
   const headRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 10_000);
   const headHash = headRes.ok ? String(headRes.stdout || "").trim() : "";
-  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-  const branch = branchRes.ok ? String(branchRes.stdout || "").trim() : "";
+  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+  const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
   const detached = !branch;
   const pushTarget = branch
     ? await resolveBranchPushTargetAsync(ctx, repoRoot, branch)
@@ -7399,7 +7480,7 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
 
   const pushRef = detached
     ? "Detached HEAD（不可直接推送）"
-    : `${branch || "HEAD"} → ${upstream || `${preferredRemote || "remote"} : ${remoteBranch || (branch || "HEAD")}`}`;
+    : `${branch || "HEAD"} → ${preferredRemote || "remote"}/${remoteBranch || branch}`;
 
   if (commits.length === 0) {
     canPush = false;
@@ -7416,6 +7497,9 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
       upstream: upstream || undefined,
       remote: preferredRemote || undefined,
       remoteBranch: remoteBranch || undefined,
+      expectedTarget: branch && preferredRemote && remoteBranch
+        ? { repoRoot, branch, remote: preferredRemote, remoteBranch }
+        : undefined,
       protectedTarget,
       canPush,
       disabledReason: disabledReason || undefined,
@@ -7439,8 +7523,8 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const updateIfRejected = canAutoUpdateAfterPushReject(payload);
   const targetHash = String(payload?.targetHash || "").trim();
   emitGitFeatureProgress(ctx, repoRoot, "正在解析推送目标");
-  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-  const branch = branchRes.ok ? String(branchRes.stdout || "").trim() : "";
+  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+  const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
   if (!branch) return { ok: false, error: "Detached HEAD 状态下不支持该推送操作" };
 
   const pushTarget = await resolveBranchPushTargetAsync(ctx, repoRoot, branch);
@@ -7448,10 +7532,22 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const remote = String(pushTarget.remote || "").trim();
   const remoteBranch = String(pushTarget.remoteBranch || "").trim() || branch;
   if (!remote) return { ok: false, error: "未配置远程仓库，无法推送" };
+  const expectedTarget: GitPushTargetIdentity | undefined = payload?.expectedTarget;
+  if (expectedTarget && (
+    toFsPathKey(expectedTarget.repoRoot) !== toFsPathKey(repoRoot)
+    || expectedTarget.branch !== branch
+    || expectedTarget.remote !== remote
+    || expectedTarget.remoteBranch !== remoteBranch
+  )) {
+    return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
+  }
 
   const argv: string[] = ["push"];
-  if (forceWithLease) argv.push("--force-with-lease");
-  else if (forcePush) argv.push("--force");
+  const targetRef = `refs/heads/${remoteBranch}`;
+  if (forceWithLease) {
+    const lease = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", "-q", `refs/remotes/${remote}/${remoteBranch}`], 10_000);
+    argv.push(`--force-with-lease=${targetRef}:${lease.ok ? lease.stdout.trim() : ""}`);
+  }
   if (pushTags) {
     if (pushTagMode === "follow") argv.push("--follow-tags");
     else argv.push("--tags");
@@ -7459,7 +7555,8 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   if (skipHook) argv.push("--no-verify");
   const upstreamSet = payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream;
   if (upstreamSet) argv.push("-u");
-  argv.push(remote, `${targetHash || "HEAD"}:${remoteBranch}`);
+  // 强制更新只作用于明确选择的分支，附带推送的标签仍受普通保护。
+  argv.push("--", remote, `${forcePush && !forceWithLease ? "+" : ""}${targetHash || `refs/heads/${branch}`}:${targetRef}`);
   emitGitFeatureProgress(ctx, repoRoot, `正在推送到 ${remote}/${remoteBranch}`, targetHash || branch);
   const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000);
   if (res.ok) {
@@ -7476,10 +7573,11 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
       },
     };
   }
-  if (updateIfRejected && upstream && isPushRejectedNoFastForward(res)) {
+  const targetDisplay = `${remote}/${remoteBranch}`;
+  if (updateIfRejected && isPushRejectedNoFastForward(res)) {
     return {
       ok: false,
-      error: `推送被拒绝：远端 ${upstream} 已领先于当前分支`,
+      error: `推送被拒绝：远端 ${targetDisplay} 已领先于当前分支`,
       data: {
         pushRejected: buildPushRejectedDecisionData({
           type: "no-fast-forward",
@@ -7487,7 +7585,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
           upstream,
           remote,
           remoteBranch,
-          allowUpdateActions: true,
+          allowUpdateActions: upstream === targetDisplay,
           forceWithLeaseAttempted: forceWithLease,
           errorText: extractPushRejectedDetailText(res),
         }),
@@ -9302,6 +9400,11 @@ async function runInteractiveRebasePlanActionAsync(
     });
   }
 
+  const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, plan.rootMode ? "HEAD" : `${plan.baseHash}..HEAD`);
+  if (!safety.ok) return buildHistoryRewriteFailure({
+    action: "interactive-rebase", title: "无法执行交互式变基", message: safety.error, completed: false,
+  });
+
   const todoRows = normalizedEntries.map((entry) => {
     const subject = String(entry.subject || "").replace(/\r?\n/g, " ").trim() || "(无标题)";
     return `${entry.action} ${entry.hash} ${subject}`;
@@ -9448,6 +9551,8 @@ async function createInteractiveRebaseTerminalPlanAsync(
 
   const parentRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", `${commitHash}^`], 10_000);
   const hasParent = parentRes.ok && !!String(parentRes.stdout || "").trim();
+  const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, hasParent ? `${parentRes.stdout.trim()}..HEAD` : "HEAD");
+  if (!safety.ok) return safety;
   const startupCmd = hasParent ? `git rebase -i ${commitHash}^` : "git rebase -i --root";
   const title = hasParent ? `Git Rebase -i ${commitHash.slice(0, 8)}` : "Git Rebase -i --root";
 
@@ -9591,8 +9696,9 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
     }
     const headRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 10_000);
     if (!headRes.ok || !String(headRes.stdout || "").trim()) return { ok: false, error: toGitErrorMessage(headRes, "读取 HEAD 失败") };
-    const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-    if (!branchRes.ok || !String(branchRes.stdout || "").trim()) return { ok: false, error: "当前处于 Detached HEAD，无法执行该操作" };
+    const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+    const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
+    if (!branch) return { ok: false, error: "当前处于 Detached HEAD，无法执行该操作" };
     const headNodes = await getHeadFirstParentNodesAsync(ctx, repoRoot);
     const chain = headNodes.map((one) => one.hash);
     if (chain.length === 0) return { ok: false, error: "读取提交链失败" };
@@ -9628,30 +9734,23 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
       message = buildPrettySquashMessage(messages);
     }
     if (!message) message = "squash commits";
-    const resetRes = await runGitSpawnAsync(ctx, repoRoot, ["reset", "--hard", parentHash], 120_000);
-    if (!resetRes.ok) return { ok: false, error: toGitErrorMessage(resetRes, "压缩提交失败（reset）") };
-    const pickRangeRes = await runGitSpawnAsync(ctx, repoRoot, ["cherry-pick", "--no-commit", `${oldest}^..${newest}`], 300_000);
-    if (!pickRangeRes.ok) {
-      void runGitSpawnAsync(ctx, repoRoot, ["cherry-pick", "--abort"], 30_000);
-      return { ok: false, error: toGitErrorMessage(pickRangeRes, "压缩提交失败（cherry-pick）") };
-    }
-    const commitRes = await runGitSpawnAsync(ctx, repoRoot, ["commit", "-m", message], 120_000);
-    if (!commitRes.ok) return { ok: false, error: toGitErrorMessage(commitRes, "压缩提交失败（commit）") };
-    if (minIndex > 0) {
-      const replayHashes: string[] = [];
-      for (let idx = minIndex - 1; idx >= 0; idx -= 1) {
-        const replayHash = chain[idx];
-        if (replayHash) replayHashes.push(replayHash);
+    const runtime = createCommitDetailsRuntime(ctx, repoRoot);
+    const rewriteRes = await withTemporaryWorktreeAsync(runtime, repoRoot, parentHash, async (temporaryRoot) => {
+      const pickRangeRes = await runGitSpawnAsync(ctx, temporaryRoot, ["cherry-pick", "--no-commit", `${oldest}^..${newest}`], 300_000);
+      if (!pickRangeRes.ok) return { ok: false as const, error: toGitErrorMessage(pickRangeRes, "压缩提交失败（cherry-pick）") };
+      const commitRes = await runGitSpawnAsync(ctx, temporaryRoot, ["commit", "-m", message], 120_000);
+      if (!commitRes.ok) return { ok: false as const, error: toGitErrorMessage(commitRes, "压缩提交失败（commit）") };
+      if (minIndex > 0) {
+        const replayRes = await runGitSpawnAsync(ctx, temporaryRoot, ["cherry-pick", ...chain.slice(0, minIndex).reverse()], 300_000);
+        if (!replayRes.ok) return { ok: false as const, error: toGitErrorMessage(replayRes, "压缩提交失败（重放后续提交）") };
       }
-      if (replayHashes.length > 0) {
-        const replayRes = await runGitSpawnAsync(ctx, repoRoot, ["cherry-pick", ...replayHashes], 300_000);
-        if (!replayRes.ok) {
-          void runGitSpawnAsync(ctx, repoRoot, ["cherry-pick", "--abort"], 30_000);
-          return { ok: false, error: toGitErrorMessage(replayRes, "压缩提交失败（重放后续提交）") };
-        }
-      }
-    }
-    return { ok: true };
+      const newHead = await runGitExecAsync(ctx, temporaryRoot, ["rev-parse", "HEAD"], 10_000);
+      return newHead.ok
+        ? { ok: true as const, hash: newHead.stdout.trim() }
+        : { ok: false as const, error: toGitErrorMessage(newHead, "读取压缩后的提交失败") };
+    });
+    if (!rewriteRes.ok) return rewriteRes;
+    return await applyHistoryRewriteHeadAsync(runtime, repoRoot, branch, headRes.stdout.trim(), rewriteRes.hash);
   }
   if (action === "interactiveRebase") {
     const plan = await createInteractiveRebaseTerminalPlanAsync(ctx, repoRoot, hash || "");
@@ -9835,6 +9934,10 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
         completed: false,
       });
     }
+    const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, targetParents.length ? `${targetParents[0]}..HEAD` : "HEAD");
+    if (!safety.ok) return buildHistoryRewriteFailure({
+      action: "edit-message", title: "无法编辑提交消息", message: safety.error, completed: false,
+    });
     let artifacts: GitRewordEditorArtifacts | null = null;
     try {
       artifacts = await createGitRewordEditorArtifactsAsync(ctx, message, target);
@@ -9948,8 +10051,9 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
         savedLocalChanges,
       });
     }
-    const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-    if (!branchRes.ok || !String(branchRes.stdout || "").trim()) {
+    const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+    const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
+    if (!branch) {
       return await finalizeDeleteCommitFailureAsync({
         ctx,
         repoRoot,
@@ -10009,6 +10113,12 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
         savedLocalChanges,
       });
     }
+    if (ranges.some((range) => range.start > 0)) {
+      const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, `${chain[maxSelectedIndex]}^..HEAD`);
+      if (!safety.ok) return await finalizeDeleteCommitFailureAsync({
+        ctx, repoRoot, title: "无法删除提交", message: safety.error, completed: false, savedLocalChanges,
+      });
+    }
     for (const range of ranges) {
       const newest = chain[range.start];
       const oldest = chain[range.end];
@@ -10045,13 +10155,13 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
         });
       }
       if (range.start === 0) {
-        const resetRes = await runGitSpawnAsync(ctx, repoRoot, ["reset", "--hard", parentHash], 120_000);
+        const resetRes = await applyHistoryRewriteHeadAsync(createCommitDetailsRuntime(ctx, repoRoot), repoRoot, branch, headHash, parentHash);
         if (!resetRes.ok) {
           return await finalizeDeleteCommitFailureAsync({
             ctx,
             repoRoot,
             title: "删除提交失败",
-            message: toGitErrorMessage(resetRes, "删除提交失败"),
+            message: resetRes.error,
             completed: false,
             savedLocalChanges,
           });
@@ -10385,10 +10495,12 @@ async function createStashAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const includeUntracked = payload?.includeUntracked === true;
   const keepIndex = payload?.keepIndex === true;
   const files = normalizeRepoPaths(repoRoot, payload?.files);
+  if (Array.isArray(payload?.files) && payload.files.length > 0 && files.length === 0)
+    return { ok: false, error: "没有可保存的所选文件" };
   const gitCapabilityState = await getGitCapabilityStateAsync(ctx, repoRoot);
   if (files.length > 0 && !gitCapabilityState.stashPushPathspecSupported)
     return { ok: false, error: "当前 Git 版本不支持按路径创建 Stash（需要 Git 2.13+）" };
-  const argv = ["stash", "push"];
+  const argv = files.length > 0 ? ["--literal-pathspecs", "stash", "push"] : ["stash", "push"];
   if (keepIndex) argv.push("--keep-index");
   if (includeUntracked) argv.push("--include-untracked");
   if (message) argv.push("-m", message);
@@ -10410,12 +10522,21 @@ async function createStashAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   };
 }
 
+/** 列表位置可能变化，执行前核对操作的仍是用户选中的记录。 */
+async function matchesSelectedStashAsync(ctx: GitFeatureContext, repoRoot: string, ref: string, hash: unknown): Promise<boolean> {
+  if (typeof hash !== "string" || !hash) return true;
+  const current = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], 10_000);
+  return current.ok && String(current.stdout || "").trim() === hash;
+}
+
 /**
  * 应用或弹出 stash；冲突时回传结构化仓库列表供前端直接拉起冲突处理入口。
  */
 async function applyStashAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const ref = String(payload?.ref || "").trim();
   if (!ref) return { ok: false, error: "缺少 stash 引用" };
+  if (!await matchesSelectedStashAsync(ctx, repoRoot, ref, payload?.hash))
+    return { ok: false, error: "暂存列表已变化，请刷新后重试" };
   const pop = payload?.pop === true;
   const reinstateIndex = payload?.reinstateIndex === true;
   const branchName = String(payload?.branchName || "").trim();
@@ -10445,6 +10566,8 @@ async function applyStashAsync(ctx: GitFeatureContext, repoRoot: string, payload
 async function dropStashAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const ref = String(payload?.ref || "").trim();
   if (!ref) return { ok: false, error: "缺少 stash 引用" };
+  if (!await matchesSelectedStashAsync(ctx, repoRoot, ref, payload?.hash))
+    return { ok: false, error: "暂存列表已变化，请刷新后重试" };
   const res = await runGitSpawnAsync(ctx, repoRoot, ["stash", "drop", ref], 60_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "删除暂存失败") };
   return { ok: true };
@@ -10592,7 +10715,7 @@ async function listLocalBranchUpstreamsAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
 ): Promise<Array<{ branch: string; upstream: string }>> {
-  const res = await runGitExecAsync(ctx, repoRoot, ["for-each-ref", "--format=%(refname:short)%00%(upstream:short)", "refs/heads"], 10_000);
+  const res = await runGitExecAsync(ctx, repoRoot, ["for-each-ref", "--format=%(refname:lstrip=2)%00%(upstream:short)", "refs/heads"], 10_000);
   if (!res.ok) return [];
   return String(res.stdout || "")
     .split(/\r?\n/)
@@ -10623,11 +10746,12 @@ async function buildDeletedBranchRecoveryInfoAsync(
 }> {
   const cleanBranchName = String(branchName || "").trim();
   const tipRes = cleanBranchName
-    ? await runGitExecAsync(ctx, repoRoot, ["rev-parse", cleanBranchName], 10_000)
+    ? await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", `refs/heads/${cleanBranchName}`], 10_000)
     : null;
-  const currentBranchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
+  const currentBranchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
   const deletedTipHash = tipRes?.ok ? String(tipRes.stdout || "").trim() : "";
-  const baseBranch = currentBranchRes.ok ? String(currentBranchRes.stdout || "").trim() : "";
+  const baseRef = currentBranchRes.ok ? String(currentBranchRes.stdout || "").trim() : "";
+  const baseBranch = baseRef.replace(/^refs\/heads\//, "");
   const trackedRemote = cleanBranchName
     ? await resolveBranchTrackedRemoteAsync(ctx, repoRoot, cleanBranchName)
     : null;
@@ -10643,7 +10767,7 @@ async function buildDeletedBranchRecoveryInfoAsync(
     deletedBranchName: cleanBranchName,
     deletedTipHash: deletedTipHash || undefined,
     baseBranch: baseBranch || undefined,
-    viewRevision: deletedTipHash ? (baseBranch ? `${baseBranch}..${deletedTipHash}` : deletedTipHash) : undefined,
+    viewRevision: deletedTipHash ? (baseRef ? `${baseRef}..${deletedTipHash}` : deletedTipHash) : undefined,
     trackedRemoteRef: trackedRemoteRef || undefined,
     canDeleteTrackedBranch,
   };
@@ -10826,6 +10950,7 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
     if (!isBranchNotFullyMergedError(safeDeleteRes)) {
       return { ok: false, error: toGitErrorMessage(safeDeleteRes, "删除分支失败") };
     }
+    if (!recoveryInfo.deletedTipHash) return { ok: false, error: "无法读取分支恢复点，已取消删除" };
     const forceDeleteRes = await runGitSpawnAsync(ctx, repoRoot, ["branch", "-D", name], 60_000);
     if (!forceDeleteRes.ok) return { ok: false, error: toGitErrorMessage(forceDeleteRes, "删除分支失败") };
     return {
@@ -10982,7 +11107,7 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
     const refPair = parseUpstreamRef(remoteRef, remoteNames);
     if (!refPair?.remote || !refPair?.branch) return { ok: false, error: "远端分支格式应为 remote/branch" };
     if (refPair.branch === "HEAD") return { ok: false, error: "不支持删除远端 HEAD 引用" };
-    const res = await runGitSpawnAsync(ctx, repoRoot, ["push", refPair.remote, "--delete", refPair.branch], 300_000);
+    const res = await runGitSpawnAsync(ctx, repoRoot, ["push", "--delete", "--", refPair.remote, `refs/heads/${refPair.branch}`], 300_000);
     if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "删除远端分支失败") };
     return { ok: true };
   }
@@ -11041,8 +11166,8 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
   if (action === "pushBranch") {
     const name = String(payload?.name || "").trim();
     if (!name) return { ok: false, error: "分支名不能为空" };
-    const currentBranchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-    const currentBranch = currentBranchRes.ok ? String(currentBranchRes.stdout || "").trim() : "";
+    const currentBranchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+    const currentBranch = currentBranchRes.ok ? currentBranchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
     if (currentBranch && currentBranch === name) {
       return await executePushAsync(ctx, repoRoot, {
         updateIfRejected: payload?.updateIfRejected !== false,
@@ -11058,7 +11183,7 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
     const remoteBranch = String(pushTarget.remoteBranch || "").trim() || name;
     const argv = ["push"];
     if (!pushTarget.upstream || pushTarget.shouldSetUpstream) argv.push("--set-upstream");
-    argv.push(remote, `${name}:${remoteBranch}`);
+    argv.push("--", remote, `refs/heads/${name}:refs/heads/${remoteBranch}`);
     const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000);
     if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "推送失败") };
     return {

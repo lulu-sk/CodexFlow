@@ -19,7 +19,9 @@ vi.mock("./exec", async () => {
 });
 
 import { execGitAsync, spawnGitAsync } from "./exec";
-import { removeWorktreeAsync } from "./worktreeOps";
+import { recycleWorktreeAsync, removeWorktreeAsync } from "./worktreeOps";
+import { WorktreeCreateTaskManager } from "./worktreeCreateTasks";
+import { resetWorktreeAsync } from "./worktreeReset";
 import { setWorktreeMeta } from "../stores/worktreeMetaStore";
 
 /**
@@ -90,6 +92,107 @@ afterEach(async () => {
 });
 
 describe("removeWorktreeAsync（删除预检与兜底）", () => {
+  it("取消创建时保留尚未登记的目录和已有文件", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-cancel-protect-");
+    const manager = new WorktreeCreateTaskManager();
+    const actual = await vi.importActual<typeof import("./exec")>("./exec");
+    let protectedFile = "";
+    mockedSpawnGitAsync.mockImplementation(async (options) => {
+      const argv = options.argv || [];
+      const add = argv.indexOf("add");
+      if (argv[add - 1] !== "worktree") return await actual.spawnGitAsync(options);
+      const dir = String(argv[add + 3]);
+      await fsp.mkdir(dir, { recursive: true });
+      protectedFile = path.join(dir, "only-copy.txt");
+      await fsp.writeFile(protectedFile, "created outside Git", "utf8");
+      if (!options.signal?.aborted) await new Promise<void>((resolve) => options.signal?.addEventListener("abort", () => resolve(), { once: true }));
+      return { ok: false, stdout: "", stderr: "", error: "canceled", exitCode: 1 };
+    });
+
+    const start = manager.startOrReuse({ repoDir: fixture.repo, baseBranch: "main", instances: [{ providerId: "codex", count: 1 }] });
+    const taskId = start.taskId || "";
+    try {
+      expect(start.ok).toBe(true);
+      await expect.poll(async () => protectedFile ? await fsp.readFile(protectedFile, "utf8").catch(() => "") : "").toBe("created outside Git");
+      expect(manager.cancel({ taskId }).ok).toBe(true);
+      await expect.poll(() => manager.get({ taskId }).task?.status).toBe("canceled");
+      expect(await fsp.readFile(protectedFile, "utf8")).toBe("created outside Git");
+    } finally {
+      manager.cancel({ taskId });
+      if (protectedFile) {
+        const dir = path.dirname(protectedFile);
+        await fsp.rm(protectedFile, { force: true });
+        await fsp.rmdir(dir).catch(() => {});
+        await fsp.rmdir(path.dirname(dir)).catch(() => {});
+      }
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("重置会保护主工作树和 Git 忽略的本地文件", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-reset-protect-");
+    try {
+      await fsp.writeFile(path.join(fixture.repo, ".gitignore"), "local.txt\n", "utf8");
+      await fsp.writeFile(path.join(fixture.repo, "local.txt"), "main\n", "utf8");
+      await git(fixture.repo, ["add", "-f", ".gitignore", "local.txt"]);
+      await git(fixture.repo, ["commit", "-m", "add ignored name to branch"]);
+      const exclude = (await git(fixture.wtDir, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])).trim();
+      await fsp.appendFile(exclude, "\nlocal.txt\n", "utf8");
+      await fsp.writeFile(path.join(fixture.wtDir, "local.txt"), "only local copy\n", "utf8");
+      const before = await git(fixture.wtDir, ["rev-parse", "HEAD"]);
+
+      expect(await resetWorktreeAsync({ worktreePath: fixture.repo, targetRef: "wt", force: true })).toMatchObject({ ok: false });
+      expect(await resetWorktreeAsync({ worktreePath: fixture.wtDir, targetRef: "main" })).toMatchObject({ ok: false });
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(before);
+      expect(await fsp.readFile(path.join(fixture.wtDir, "local.txt"), "utf8")).toBe("only local copy\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "local.txt"), "utf8")).toBe("main\n");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("回收后只恢复本地改动，保留刚合入的文件和原暂存状态", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-recycle-restore-");
+    try {
+      await fsp.writeFile(path.join(fixture.wtDir, "incoming.txt"), "from worktree\n", "utf8");
+      await git(fixture.wtDir, ["add", "incoming.txt"]);
+      await git(fixture.wtDir, ["commit", "-m", "add incoming file"]);
+      await git(fixture.repo, ["tag", "wt", "HEAD"]);
+      await fsp.writeFile(path.join(fixture.repo, "a.txt"), "staged\n", "utf8");
+      await git(fixture.repo, ["add", "a.txt"]);
+      await fsp.writeFile(path.join(fixture.repo, "a.txt"), "unstaged\n", "utf8");
+
+      const result = await recycleWorktreeAsync({ worktreePath: fixture.wtDir, baseBranch: "main", wtBranch: "wt", range: "full", mode: "rebase", autoStashBaseWorktree: true });
+      expect(result).toEqual({ ok: true });
+      expect(await git(fixture.repo, ["status", "--porcelain"])).toBe("MM a.txt\n");
+      expect(await git(fixture.repo, ["show", ":a.txt"])).toBe("staged\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "a.txt"), "utf8")).toBe("unstaged\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "incoming.txt"), "utf8")).toBe("from worktree\n");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("回收变基不会覆盖源工作树中同名的忽略文件", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-rebase-protect-");
+    try {
+      const exclude = (await git(fixture.wtDir, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])).trim();
+      await fsp.appendFile(exclude, "\nlocal.txt\n", "utf8");
+      await fsp.writeFile(path.join(fixture.repo, "local.txt"), "incoming\n", "utf8");
+      await git(fixture.repo, ["add", "-f", "local.txt"]);
+      await git(fixture.repo, ["commit", "-m", "incoming local path"]);
+      await fsp.writeFile(path.join(fixture.wtDir, "local.txt"), "only local copy\n", "utf8");
+      const before = await git(fixture.wtDir, ["rev-parse", "HEAD"]);
+
+      const result = await recycleWorktreeAsync({ worktreePath: fixture.wtDir, baseBranch: "main", wtBranch: "wt", range: "full", mode: "rebase" });
+      expect(result).toMatchObject({ ok: false, details: { error: expect.stringContaining("local.txt") } });
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(before);
+      expect(await fsp.readFile(path.join(fixture.wtDir, "local.txt"), "utf8")).toBe("only local copy\n");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
   it(
     "会一次性返回 dirty worktree 与未合并分支两个强制确认标记",
     async () => {
@@ -199,6 +302,8 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
 
         const real = await actual.spawnGitAsync(opts);
         expect(real.ok, `expected real git worktree remove to succeed: ${real.stderr || real.error || real.stdout}`).toBe(true);
+        await fsp.mkdir(fixture.wtDir, { recursive: true });
+        await fsp.writeFile(path.join(fixture.wtDir, "keep.txt"), "not owned by Git\n", "utf8");
         return {
           ok: false,
           stdout: String(real.stdout || ""),
@@ -222,6 +327,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
 
         const ref = await gitTry(fixture.repo, ["show-ref", "--verify", "refs/heads/wt"]);
         expect(ref.ok).toBe(false);
+        expect(await fsp.readFile(path.join(fixture.wtDir, "keep.txt"), "utf8")).toBe("not owned by Git\n");
       } finally {
         await cleanupFixtureAsync(fixture);
       }

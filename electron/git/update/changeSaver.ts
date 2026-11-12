@@ -47,12 +47,14 @@ function buildUpdatePreservingMessage(reason: string): string {
 }
 
 /**
- * 读取指定仓库当前栈顶 stash 引用；不存在时返回空字符串。
+ * 用本次保存说明辨认记录，避免把其他客户端刚加的栈顶条目当成本次备份。
  */
-async function getTopStashRefAsync(runtime: GitChangesSaverRuntime, repoRoot: string): Promise<string> {
-  const res = await runtime.runGitExecAsync(repoRoot, ["stash", "list", "-n", "1", "--format=%gd"], 10_000);
-  if (!res.ok) return "";
-  return String(res.stdout || "").trim().split(/\r?\n/)[0] || "";
+async function findSavedStashEntryAsync(runtime: GitChangesSaverRuntime, repoRoot: string, message: string): Promise<{ ref: string; stashHash: string } | null> {
+  const res = await runtime.runGitExecAsync(repoRoot, ["stash", "list", "--format=%gd%x00%H%x00%gs"], 10_000);
+  if (!res.ok) return null;
+  const [ref, stashHash] = String(res.stdout || "").trim().split(/\r?\n/).map((row) => row.split("\x00"))
+    .find(([, , subject]) => subject?.endsWith(`: ${message}`)) || [];
+  return ref && stashHash ? { ref, stashHash } : null;
 }
 
 /**
@@ -466,15 +468,15 @@ class GitStashChangesSaver extends GitChangesSaver {
       const output = `${String(res.stdout || "")}\n${String(res.stderr || "")}`.toLowerCase();
       if (output.includes("no local changes to save") || output.includes("no local changes"))
         continue;
-      const ref = await getTopStashRefAsync(this.runtime, repoRoot);
-      if (!ref)
+      const entry = await findSavedStashEntryAsync(this.runtime, repoRoot, this.stashMessage);
+      if (!entry)
         return { ok: false, error: "已保存本地改动，但未能确认临时保存记录" };
       savedItems.push({
         repoRoot,
-        ref,
+        ...entry,
         message: this.stashMessage,
         saveChangesPolicy: "stash",
-        displayName: buildSavedLocalChangesDisplayName({ ref, saveChangesPolicy: "stash" }),
+        displayName: buildSavedLocalChangesDisplayName({ ref: entry.ref, saveChangesPolicy: "stash" }),
       });
     }
     return {
@@ -484,7 +486,7 @@ class GitStashChangesSaver extends GitChangesSaver {
   }
 
   /**
-   * 按 root -> stash ref 映射执行 `git stash pop --index` 恢复先前保存的本地改动。
+   * 按保存时的提交号恢复内容；仅在恢复成功且记录仍可确认时移除备份。
    */
   async loadSavedLocalChangesAsync(savedItems: GitSavedLocalChanges[]): GitChangesSaverLoadResult {
     const failedRoots: string[] = [];
@@ -493,7 +495,11 @@ class GitStashChangesSaver extends GitChangesSaver {
       const repoRoot = String(saved.repoRoot || "").trim();
       if (!repoRoot) continue;
       this.runtime.emitProgress?.(repoRoot, "正在恢复本地改动", saved.displayName || saved.ref);
-      const restoreRes = await this.runtime.runGitSpawnAsync(repoRoot, ["stash", "pop", "--index", saved.ref], 180_000);
+      const current = await findSavedStashEntryAsync(this.runtime, repoRoot, saved.message);
+      if (!saved.stashHash || current?.stashHash !== saved.stashHash)
+        return { ok: false, error: "未找到原来的暂存记录，已保留其他暂存", failedRoots: [repoRoot], restoredRoots };
+      saved.ref = current.ref;
+      const restoreRes = await this.runtime.runGitSpawnAsync(repoRoot, ["stash", "apply", "--index", saved.stashHash], 180_000);
       if (!restoreRes.ok) {
         failedRoots.push(repoRoot);
         const conflictRoots = (await listUnmergedPathsAsync(this.runtime, repoRoot)).length > 0 ? [repoRoot] : undefined;
@@ -506,6 +512,12 @@ class GitStashChangesSaver extends GitChangesSaver {
         };
       }
       restoredRoots.push(repoRoot);
+      const restored = await findSavedStashEntryAsync(this.runtime, repoRoot, saved.message);
+      if (restored?.stashHash === saved.stashHash) {
+        const verified = await this.runtime.runGitExecAsync(repoRoot, ["rev-parse", "--verify", restored.ref], 10_000);
+        if (verified.ok && String(verified.stdout || "").trim() === saved.stashHash)
+          await this.runtime.runGitSpawnAsync(repoRoot, ["stash", "drop", restored.ref], 60_000);
+      }
     }
     return { ok: true, restoredRoots };
   }

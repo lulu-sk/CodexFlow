@@ -721,6 +721,7 @@ export type GitDiffLineDecorations = {
 
 export type GitDiffSnapshot = {
   path: string;
+  repoRoot?: string;
   oldPath?: string;
   mode: GitDiffMode;
   isBinary: boolean;
@@ -866,6 +867,7 @@ export type GitLogItem = {
   authorDate: string;
   subject: string;
   decorations: string;
+  fullDecorations?: string;
   containedInCurrentBranch?: boolean;
   historyPath?: string;
 };
@@ -1106,6 +1108,13 @@ export type GitPushCommit = {
   files?: GitChangedFile[];
 };
 
+export type GitPushTargetIdentity = {
+  repoRoot: string;
+  branch: string;
+  remote: string;
+  remoteBranch: string;
+};
+
 export type GitPushPreview = {
   headHash?: string;
   targetHash?: string;
@@ -1114,6 +1123,7 @@ export type GitPushPreview = {
   upstream?: string;
   remote?: string;
   remoteBranch?: string;
+  expectedTarget?: GitPushTargetIdentity;
   protectedTarget?: boolean;
   canPush: boolean;
   disabledReason?: string;

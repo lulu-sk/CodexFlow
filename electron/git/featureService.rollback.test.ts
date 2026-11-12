@@ -63,6 +63,65 @@ async function createRepoFixture(prefix: string): Promise<RepoFixture> {
 }
 
 describe("featureService rollback action", () => {
+  it.each(["目录占用新路径", "文件占用旧路径"])(
+    "changes.rollback 遇到%s时保留重命名和未跟踪内容",
+    async (caseName) => {
+      const fixture = await createRepoFixture("codexflow-rollback-occupied");
+      try {
+        await gitAsync(fixture.repo, ["mv", "rename.txt", "renamed.txt"]);
+        let localPath = "rename.txt";
+        if (caseName === "目录占用新路径") {
+          await fsp.unlink(path.join(fixture.repo, "renamed.txt"));
+          localPath = "renamed.txt/local.txt";
+        }
+        await writeFileAsync(fixture.repo, localPath, "local work\n");
+        const before = await gitAsync(fixture.repo, ["status", "--porcelain=v2"]);
+        expect(before).toMatch(/^2 R[.D] /m);
+
+        const res = await dispatchGitFeatureAction({
+          action: "changes.rollback",
+          payload: { repoPath: fixture.repo, files: ["renamed.txt"] },
+          userDataPath: fixture.userDataPath,
+        });
+
+        expect(res.ok).toBe(false);
+        expect(await fsp.readFile(path.join(fixture.repo, localPath), "utf8")).toBe("local work\n");
+        expect(await gitAsync(fixture.repo, ["status", "--porcelain=v2"])).toBe(before);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    { timeout: 90_000 },
+  );
+
+  it.each(["changes.rollback", "changes.revertUnstaged"])(
+    "%s 应保留与所选路径通配匹配的其他文件",
+    async (action) => {
+      const fixture = await createRepoFixture("codexflow-rollback-literal");
+      try {
+        await writeFileAsync(fixture.repo, "v[1].txt", "selected base\n");
+        await writeFileAsync(fixture.repo, "v1.txt", "other base\n");
+        await gitAsync(fixture.repo, ["add", "-A"]);
+        await gitAsync(fixture.repo, ["commit", "-m", "literal paths"]);
+        await writeFileAsync(fixture.repo, "v[1].txt", "selected edit\n");
+        await writeFileAsync(fixture.repo, "v1.txt", "other edit\n");
+
+        const res = await dispatchGitFeatureAction({
+          action,
+          payload: { repoPath: fixture.repo, files: ["v[1].txt"] },
+          userDataPath: fixture.userDataPath,
+        });
+
+        expect(res.ok).toBe(true);
+        expect((await fsp.readFile(path.join(fixture.repo, "v[1].txt"), "utf8")).replace(/\r\n/g, "\n")).toBe("selected base\n");
+        expect(await fsp.readFile(path.join(fixture.repo, "v1.txt"), "utf8")).toBe("other edit\n");
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    { timeout: 90_000 },
+  );
+
   it(
     "changes.rollback 应把 NEW 文件从索引移除，但保留为未跟踪文件",
     async () => {

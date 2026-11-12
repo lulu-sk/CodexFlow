@@ -63,6 +63,43 @@ async function createRepoWithRemoteAsync(prefix: string): Promise<{
 }
 
 describe("commit panel integration", () => {
+  it.each(["index-info", "reset-add"])(
+    "只提交选中的字面文件名，并按 %s 保留其他文件的原始暂存内容",
+    async (stagedSaverStrategy) => {
+      const repo = await createRepoAsync("codexflow-commit-literal-path-");
+      const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-commit-literal-user-"));
+      const selected = "v[1].txt";
+      const untouched = "v1.txt";
+      const kept = " keep.txt";
+      try {
+        for (const file of [selected, untouched, kept]) await fsp.writeFile(path.join(repo, file), "base\n");
+        await gitAsync(repo, ["add", "-A"]);
+        await gitAsync(repo, ["commit", "-m", "base"]);
+        await fsp.writeFile(path.join(repo, selected), "selected edit\n");
+        await fsp.writeFile(path.join(repo, untouched), "other edit\n");
+        await fsp.writeFile(path.join(repo, kept), "index edit\n");
+        await gitAsync(repo, ["add", "--", kept]);
+        await fsp.writeFile(path.join(repo, kept), "working edit\n");
+
+        const res = await dispatchGitFeatureAction({
+          action: "commit.create",
+          payload: { repoPath: repo, message: "selected only", files: [selected], stagedSaverStrategy },
+          userDataPath,
+        });
+
+        expect(res.ok, res.error).toBe(true);
+        expect(await gitAsync(repo, ["show", `HEAD:${selected}`])).toBe("selected edit\n");
+        expect(await gitAsync(repo, ["show", `HEAD:${untouched}`])).toBe("base\n");
+        expect(await gitAsync(repo, ["show", `HEAD:${kept}`])).toBe("base\n");
+        expect(await gitAsync(repo, ["show", `:${kept}`])).toBe("index edit\n");
+        expect(await fsp.readFile(path.join(repo, kept), "utf8")).toBe("working edit\n");
+      } finally {
+        try { await fsp.rm(repo, { recursive: true, force: true }); } catch {}
+        try { await fsp.rm(userDataPath, { recursive: true, force: true }); } catch {}
+      }
+    },
+    { timeout: 90_000 },
+  );
   it(
     "worktree 发生 merge 冲突时，status.get 与 conflictResolver.get 应仍按独立仓根返回冲突状态",
     async () => {
@@ -1086,25 +1123,24 @@ describe("commit panel integration", () => {
   );
 
   it(
-    "changes.conflictResolver.apply 应支持批量采用 ours 并把冲突标记为 resolved",
+    "changes.conflictResolver.apply 批量采用所选版本时保留未选文件的冲突",
     async () => {
       const repo = await createRepoAsync("codexflow-commit-panel-");
       const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-commit-panel-user-"));
+      const selected = ["v[1].txt", "b.txt"];
+      const all = [...selected, "v1.txt"];
       try {
-        await fsp.writeFile(path.join(repo, "a.txt"), "base-a\n", "utf8");
-        await fsp.writeFile(path.join(repo, "b.txt"), "base-b\n", "utf8");
-        await gitAsync(repo, ["add", "a.txt", "b.txt"]);
+        for (const file of all) await fsp.writeFile(path.join(repo, file), "base\n", "utf8");
+        await gitAsync(repo, ["add", "-A"]);
         await gitAsync(repo, ["commit", "-m", "init"]);
         const defaultBranch = (await gitAsync(repo, ["branch", "--show-current"])).trim() || "master";
 
         await gitAsync(repo, ["checkout", "-b", "feature/conflict-batch"]);
-        await fsp.writeFile(path.join(repo, "a.txt"), "feature-a\n", "utf8");
-        await fsp.writeFile(path.join(repo, "b.txt"), "feature-b\n", "utf8");
+        for (const file of all) await fsp.writeFile(path.join(repo, file), "feature\n", "utf8");
         await gitAsync(repo, ["commit", "-am", "feature change"]);
 
         await gitAsync(repo, ["checkout", defaultBranch]);
-        await fsp.writeFile(path.join(repo, "a.txt"), "main-a\n", "utf8");
-        await fsp.writeFile(path.join(repo, "b.txt"), "main-b\n", "utf8");
+        for (const file of all) await fsp.writeFile(path.join(repo, file), "main\n", "utf8");
         await gitAsync(repo, ["commit", "-am", "main change"]);
 
         const mergeRes = await execGitAsync({
@@ -1115,14 +1151,14 @@ describe("commit panel integration", () => {
 
         const applyRes = await dispatchGitFeatureAction({
           action: "changes.conflictResolver.apply",
-          payload: { repoPath: repo, paths: ["a.txt", "b.txt"], side: "ours" },
+          payload: { repoPath: repo, paths: selected, side: "ours" },
           userDataPath,
         });
         expect(applyRes.ok).toBe(true);
-        expect(applyRes.data?.appliedPaths).toEqual(["a.txt", "b.txt"]);
+        expect(applyRes.data?.appliedPaths).toEqual(selected);
 
-        expect(await fsp.readFile(path.join(repo, "a.txt"), "utf8")).toBe("main-a\n");
-        expect(await fsp.readFile(path.join(repo, "b.txt"), "utf8")).toBe("main-b\n");
+        for (const file of selected) expect(await fsp.readFile(path.join(repo, file), "utf8")).toBe("main\n");
+        expect(await fsp.readFile(path.join(repo, "v1.txt"), "utf8")).toContain("<<<<<<<");
 
         const statusRes = await dispatchGitFeatureAction({
           action: "status.get",
@@ -1130,8 +1166,8 @@ describe("commit panel integration", () => {
           userDataPath,
         });
         expect(statusRes.ok).toBe(true);
-        expect(statusRes.data?.entries?.find((entry: { path: string }) => entry.path === "a.txt")?.conflictState).toBe("resolved");
-        expect(statusRes.data?.entries?.find((entry: { path: string }) => entry.path === "b.txt")?.conflictState).toBe("resolved");
+        for (const file of selected)
+          expect(statusRes.data?.entries?.find((entry: { path: string }) => entry.path === file)?.conflictState).toBe("resolved");
       } finally {
         try { await execGitAsync({ argv: ["-C", repo, "merge", "--abort"], timeoutMs: 10_000 }); } catch {}
         try { await fsp.rm(repo, { recursive: true, force: true }); } catch {}

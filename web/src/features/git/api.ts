@@ -28,6 +28,7 @@ import type {
   GitMoveFilesToChangeListEntryState,
   GitPullOptions,
   GitPushPreview,
+  GitPushTargetIdentity,
   GitConsoleEntry,
   GitManualShelveSelection,
   GitPostCommitPushResult,
@@ -1166,7 +1167,7 @@ export async function getPushPreviewAsync(repoPath: string, payload?: { targetHa
  */
 export async function executePushAsync(
   repoPath: string,
-  payload?: { targetHash?: string; forceWithLease?: boolean; forcePush?: boolean; force?: boolean; pushTags?: boolean; pushTagMode?: "all" | "follow"; setUpstream?: boolean; updateIfRejected?: boolean; skipHook?: boolean; skipHooks?: boolean },
+  payload?: { targetHash?: string; expectedTarget?: GitPushTargetIdentity; forceWithLease?: boolean; forcePush?: boolean; force?: boolean; pushTags?: boolean; pushTagMode?: "all" | "follow"; setUpstream?: boolean; updateIfRejected?: boolean; skipHook?: boolean; skipHooks?: boolean },
 ): Promise<GitFeatureResponse> {
   return await callGitFeatureAsync("push.execute", { repoPath, ...(payload || {}) });
 }
@@ -1203,6 +1204,7 @@ export async function applyStashAsync(
   options?: {
     reinstateIndex?: boolean;
     branchName?: string;
+    hash?: string;
   },
 ): Promise<GitFeatureResponse> {
   return await callGitFeatureAsync("stash.apply", { repoPath, ref, pop, ...(options || {}) });
@@ -1211,8 +1213,8 @@ export async function applyStashAsync(
 /**
  * 删除暂存。
  */
-export async function dropStashAsync(repoPath: string, ref: string): Promise<GitFeatureResponse> {
-  return await callGitFeatureAsync("stash.drop", { repoPath, ref });
+export async function dropStashAsync(repoPath: string, ref: string, hash?: string): Promise<GitFeatureResponse> {
+  return await callGitFeatureAsync("stash.drop", { repoPath, ref, hash });
 }
 
 /**

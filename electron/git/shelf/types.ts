@@ -58,6 +58,12 @@ export type GitShelveChangeListDescriptor = {
   changeListSnapshots?: RepoChangeListSnapshot[];
 };
 
+export type GitShelveRootRestoreProgress = {
+  indexPaths?: string[];
+  worktreePaths?: string[];
+  untrackedPaths?: string[];
+};
+
 export type GitShelvedChangeListMetadata = {
   version: 2;
   id: string;
@@ -75,11 +81,7 @@ export type GitShelvedChangeListMetadata = {
   changeListSnapshots?: RepoChangeListSnapshot[];
   lastError?: string;
   restoreProgress?: {
-    repoProgress?: Record<string, {
-      indexApplied?: boolean;
-      worktreeApplied?: boolean;
-      untrackedApplied?: boolean;
-    }>;
+    repoProgress?: Record<string, GitShelveRootRestoreProgress>;
     changeListsRestored?: boolean;
   };
 };

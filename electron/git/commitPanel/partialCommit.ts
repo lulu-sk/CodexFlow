@@ -4,7 +4,6 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { decodeGitEscapedText } from "./statusModel";
 import { normalizeRepoPaths } from "./pathUtils";
 import { toFsPathKey } from "../pathKey";
 import type { GitStagedSaverStrategy } from "./stagedSaverStrategy";
@@ -55,7 +54,6 @@ export type NormalizedCommitSelectionItem = {
 };
 
 export type PreparedCommitIndexState = {
-  strategy: GitStagedSaverStrategy;
   originalStagedChanges: SavedStagedChange[];
   successRestoreStagedChanges: SavedStagedChange[];
   touchedTrackedPaths: string[];
@@ -222,7 +220,7 @@ function splitFullSelectionAddGroups(items: NormalizedCommitSelectionItem[]): Fu
  * 按固定大小切分路径列表，避免单次命令行参数过长。
  */
 function chunkPathList(paths: string[], chunkSize: number = 160): string[][] {
-  const clean = Array.from(new Set(paths.map((one) => String(one || "").trim()).filter(Boolean)));
+  const clean = Array.from(new Set(paths.filter(Boolean)));
   if (clean.length === 0) return [];
   const size = Math.max(20, Math.floor(chunkSize));
   const out: string[][] = [];
@@ -296,16 +294,16 @@ function parseSavedStagedStatusRecords(stdout: string): ParsedStagedStatusRecord
   for (const line of parts) {
     if (!line) continue;
     if (line.startsWith("u ")) {
-      const match = line.match(/^u\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/);
-      const filePath = decodeGitEscapedText(match?.[1] || "");
+      const match = line.match(/^u (?:\S+ ){9}([\s\S]+)$/);
+      const filePath = match?.[1] || "";
       if (filePath) out.push({ kind: "unmerged", path: filePath });
       continue;
     }
     if (!line.startsWith("1 ")) continue;
-    const match = line.match(/^1\s+(\S\S)\s+(\S+)\s+(\S+)\s+(\S+)\s+\S+\s+(\S+)\s+(\S+)\s+(.+)$/);
+    const match = line.match(/^1 (\S\S) (\S+) (\S+) (\S+) \S+ (\S+) (\S+) ([\s\S]+)$/);
     const stagedCode = String(match?.[1] || "..")[0] || ".";
     if (stagedCode === ".") continue;
-    const filePath = decodeGitEscapedText(match?.[7] || "");
+    const filePath = match?.[7] || "";
     if (!filePath) continue;
     out.push({
       kind: "staged",
@@ -368,11 +366,11 @@ function buildTouchedCommitPaths(selections: NormalizedCommitSelectionItem[]): {
 }
 
 /**
- * 把一条 staged 快照转成 `git update-index --index-info` 可直接消费的输入行。
+ * 把一条暂存快照转成索引记录，保留文件名中的空格和换行。
  */
 function buildUpdateIndexInfoLine(change: SavedStagedChange, target: "head" | "staged"): string {
-  const hash = target === "head" ? change.headHash : change.stagedHash;
-  if (!hash || hash === NULL_GIT_HASH) return `0 ${NULL_GIT_HASH}\t${change.path}`;
+  const hash = (target === "head" ? change.headHash : change.stagedHash) || NULL_GIT_HASH;
+  if (/^0+$/.test(hash)) return `0 ${hash}\t${change.path}`;
   const mode = (target === "head" ? change.headMode : change.stagedMode).trim();
   return `${mode} ${hash} 0\t${change.path}`;
 }
@@ -389,9 +387,8 @@ async function applySavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: 
   fallback: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   for (const chunk of chunkCommitItems(changes, 120)) {
-    const stdin = chunk.map((change) => buildUpdateIndexInfoLine(change, target)).join("\n").trim();
-    if (!stdin) continue;
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["update-index", "--index-info"], 120_000, undefined, `${stdin}\n`);
+    const stdin = chunk.map((change) => `${buildUpdateIndexInfoLine(change, target)}\0`).join("");
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["update-index", "-z", "--index-info"], 120_000, undefined, stdin);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
   }
   return { ok: true };
@@ -403,7 +400,7 @@ async function applySavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: 
 function collectSavedStagedChangePaths(changes: SavedStagedChange[]): string[] {
   return Array.from(new Set(
     (changes || [])
-      .map((change) => String(change.path || "").trim())
+      .map((change) => change.path)
       .filter(Boolean),
   ));
 }
@@ -420,25 +417,7 @@ async function resetSavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: 
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const paths = collectSavedStagedChangePaths(changes);
   for (const chunk of chunkPathList(paths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["reset", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
-  }
-  return { ok: true };
-}
-
-/**
- * reset-add 策略下，通过 `git add -A -f` 重新暂存原本应保留的路径集合。
- */
-async function restageSavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: boolean; stdout?: string; stderr?: string; error?: string }>(
-  ctx: GitCtx,
-  repoRoot: string,
-  changes: SavedStagedChange[],
-  dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
-  fallback: string,
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const paths = collectSavedStagedChangePaths(changes);
-  for (const chunk of chunkPathList(paths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["add", "-A", "-f", "--", ...chunk], 120_000);
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "reset", "--", ...chunk], 120_000);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
   }
   return { ok: true };
@@ -454,7 +433,7 @@ async function resetTouchedTrackedPathsAsync<GitCtx, GitExecResult extends { ok:
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   for (const chunk of chunkPathList(trackedPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["reset", "HEAD", "--", ...chunk], 120_000);
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "reset", "HEAD", "--", ...chunk], 120_000);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
   }
   return { ok: true };
@@ -470,7 +449,7 @@ async function unstageTouchedAddedPathsAsync<GitCtx, GitExecResult extends { ok:
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   for (const chunk of chunkPathList(addedPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["rm", "--cached", "--ignore-unmatch", "--", ...chunk], 120_000);
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", ...chunk], 120_000);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
   }
   return { ok: true };
@@ -512,11 +491,11 @@ async function stageFullSelectionsAsync<GitCtx, GitExecResult extends { ok: bool
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const { addPaths, removePaths } = splitFullSelectionAddGroups(fullSelections);
   for (const chunk of chunkPathList(removePaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["rm", "--cached", "--ignore-unmatch", "-r", "--", ...chunk], 120_000);
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "-r", "--", ...chunk], 120_000);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "暂存待删除路径失败") };
   }
   for (const chunk of chunkPathList(addPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["add", "-A", "-f", "--", ...chunk], 120_000);
+    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-A", "-f", "--", ...chunk], 120_000);
     if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "暂存文件失败") };
   }
   return { ok: true };
@@ -578,7 +557,6 @@ export async function prepareCommitIndexAsync<GitCtx, GitExecResult extends { ok
   const successRestoreStagedChanges = originalStagedChanges.filter((change) => partialPathSet.has(change.path) || !fullPathSet.has(change.path));
   const touchedPaths = buildTouchedCommitPaths(selections);
   const preparedState: PreparedCommitIndexState = {
-    strategy,
     originalStagedChanges,
     successRestoreStagedChanges,
     touchedTrackedPaths: touchedPaths.trackedPaths,
@@ -604,8 +582,9 @@ export async function prepareCommitIndexAsync<GitCtx, GitExecResult extends { ok
           "准备提交时重置暂存区失败",
         );
     if (!excludeRes.ok) {
+      const restoreRes = await applySavedStagedChangesAsync(ctx, repoRoot, successRestoreStagedChanges, "staged", dependencies, "恢复暂存区失败");
       await cleanupTempFilesBestEffortAsync(cleanupFiles);
-      return excludeRes;
+      return { ok: false, error: mergeCommitIndexFailureMessage(excludeRes.error, restoreRes.ok ? "" : restoreRes.error) };
     }
 
     const stageFullRes = await stageFullSelectionsAsync(ctx, repoRoot, fullSelections, dependencies);
@@ -641,8 +620,8 @@ export async function prepareCommitIndexAsync<GitCtx, GitExecResult extends { ok
 
 /**
  * 按提交结果恢复 staged 状态。
- * - 成功时只恢复“本次未提交但原本已 staged”的那部分；
- * - 失败时先撤掉本次尝试写入 index 的变更，再完整恢复原始 staged 快照。
+ * - 成功时只恢复本次未提交的原始暂存内容；
+ * - 失败时撤销本次写入，恢复完整的原始暂存快照。
  */
 export async function restorePreparedCommitIndexAsync<GitCtx, GitExecResult extends { ok: boolean; stdout?: string; stderr?: string; error?: string }>(
   ctx: GitCtx,
@@ -652,44 +631,14 @@ export async function restorePreparedCommitIndexAsync<GitCtx, GitExecResult exte
   result: "success" | "failure",
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   if (result === "success") {
-    return state.strategy === "reset-add"
-      ? await restageSavedStagedChangesAsync(
-          ctx,
-          repoRoot,
-          state.successRestoreStagedChanges,
-          dependencies,
-          "恢复暂存区失败",
-        )
-      : await applySavedStagedChangesAsync(
-          ctx,
-          repoRoot,
-          state.successRestoreStagedChanges,
-          "staged",
-          dependencies,
-          "恢复暂存区失败",
-        );
+    return await applySavedStagedChangesAsync(ctx, repoRoot, state.successRestoreStagedChanges, "staged", dependencies, "恢复暂存区失败");
   }
 
   const resetTrackedRes = await resetTouchedTrackedPathsAsync(ctx, repoRoot, state.touchedTrackedPaths, dependencies);
   if (!resetTrackedRes.ok) return resetTrackedRes;
   const unstageAddedRes = await unstageTouchedAddedPathsAsync(ctx, repoRoot, state.touchedAddedPaths, dependencies);
   if (!unstageAddedRes.ok) return unstageAddedRes;
-  return state.strategy === "reset-add"
-    ? await restageSavedStagedChangesAsync(
-        ctx,
-        repoRoot,
-        state.originalStagedChanges,
-        dependencies,
-        "恢复暂存区失败",
-      )
-    : await applySavedStagedChangesAsync(
-        ctx,
-        repoRoot,
-        state.originalStagedChanges,
-        "staged",
-        dependencies,
-        "恢复暂存区失败",
-      );
+  return await applySavedStagedChangesAsync(ctx, repoRoot, state.originalStagedChanges, "staged", dependencies, "恢复暂存区失败");
 }
 
 /**

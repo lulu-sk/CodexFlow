@@ -205,8 +205,8 @@ function buildAvailabilityItem(visible: boolean, enabled: boolean, reason?: stri
  * 读取当前分支名；为空时表示 Detached HEAD。
  */
 async function readCurrentBranchAsync(runtime: GitCommitDetailsRuntime, repoRoot: string): Promise<string> {
-  const res = await runtime.runGitExecAsync(repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-  return res.ok ? String(res.stdout || "").trim() : "";
+  const res = await runtime.runGitExecAsync(repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+  return res.ok ? res.stdout.trim().replace(/^refs\/heads\//, "") : "";
 }
 
 /**
@@ -272,6 +272,7 @@ async function buildCommitPatchAsync(
   pathspecs?: string[],
 ): Promise<{ ok: true; patch: string } | { ok: false; error: string }> {
   const argv = [
+    "--literal-pathspecs",
     "diff",
     "--binary",
     "--find-renames",
@@ -457,9 +458,9 @@ async function replayHistoryAsync(
 }
 
 /**
- * 创建一次隔离的临时 worktree，让细粒度历史重写不会污染用户当前工作树。
+ * 在隔离的临时工作树中重放提交，避免碰到用户当前的文件。
  */
-async function withTemporaryWorktreeAsync<T>(
+export async function withTemporaryWorktreeAsync<T>(
   runtime: GitCommitDetailsRuntime,
   repoRoot: string,
   startHash: string,
@@ -483,6 +484,27 @@ async function withTemporaryWorktreeAsync<T>(
       await fsp.rm(tempRepoRoot, { recursive: true, force: true });
     } catch {}
   }
+}
+
+/**
+ * 仅当分支和起始提交仍一致时回写，并让 Git 保护与目标树冲突的本地文件。
+ */
+export async function applyHistoryRewriteHeadAsync(
+  runtime: GitCommitDetailsRuntime,
+  repoRoot: string,
+  branch: string,
+  originalHead: string,
+  newHead: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const [currentBranch, headRes] = await Promise.all([
+    readCurrentBranchAsync(runtime, repoRoot),
+    runtime.runGitExecAsync(repoRoot, ["rev-parse", "HEAD"], 10_000),
+  ]);
+  if (currentBranch !== branch || !headRes.ok || headRes.stdout.trim() !== originalHead)
+    return { ok: false, error: "当前分支或提交已变更，请重新选择要改写的提交" };
+  const result = await runtime.runGitSpawnAsync(repoRoot, ["checkout", "--no-overwrite-ignore", "-B", branch, newHead], 180_000);
+  if (!result.ok) return { ok: false, error: runtime.toGitErrorMessage(result, "更新当前分支失败") };
+  return { ok: true };
 }
 
 /**
@@ -673,9 +695,8 @@ export async function runCommitDetailsHistoryRewriteAsync(
       );
     });
     if (!replayRes.ok) return replayRes;
-    const resetRes = await runtime.runGitSpawnAsync(repoRoot, ["reset", "--hard", replayRes.newHead], 180_000);
-    if (!resetRes.ok)
-      return { ok: false, error: runtime.toGitErrorMessage(resetRes, "更新当前分支失败") };
+    const applyRes = await applyHistoryRewriteHeadAsync(runtime, repoRoot, currentBranch, headNodes[0]!.hash, replayRes.newHead);
+    if (!applyRes.ok) return applyRes;
     return replayRes;
   } catch (error) {
     return {

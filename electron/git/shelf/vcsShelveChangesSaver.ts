@@ -343,14 +343,14 @@ export class VcsShelveChangesSaver {
   }
 
   /**
-   * 执行 change/changelist 级回滚，对齐 IDEA `VcsShelveChangesSaver#doRollback` 的职责边界。
+   * 只清理已备份的跟踪改动和未跟踪文件。
    */
   protected async doRollbackAsync(rollbackPlans: RootRollbackPlan[]): Promise<{ ok: true } | { ok: false; error: string }> {
     for (const plan of rollbackPlans) {
       if (plan.trackedPaths.length > 0) {
         const restoreRes = await this.runtime.runGitSpawnAsync(
           plan.repoRoot,
-          ["restore", "--source=HEAD", "--staged", "--worktree", "--", ...plan.trackedPaths],
+          ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", ...plan.trackedPaths],
           180_000,
         );
         if (!restoreRes.ok) {
