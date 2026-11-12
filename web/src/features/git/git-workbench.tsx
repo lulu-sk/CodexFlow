@@ -4403,6 +4403,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     requestId?: number;
     data?: any;
     branchName?: string;
+    actions?: GitNoticeActionItem[];
   }): void => {
     const feedback = buildFlowFeedback(args.action, args.data, { branchName: args.branchName });
     if (!feedback) return;
@@ -4425,6 +4426,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       tone: feedback.tone,
       message: feedback.message,
       updateNotification,
+      actions: args.actions,
     });
   }, [finalizeGitNotice, finalizeUpdateSessionNotice]);
 
@@ -10166,6 +10168,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       requestId: res.meta?.requestId,
       data: res.data,
       branchName: options?.branchName,
+      actions: action === "updateBranch" ? buildPreservingNoticeActions(res.data) : undefined,
     });
     if (options?.onSuccess) {
       const continueAsync = options.onSuccess;
@@ -10175,7 +10178,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       trackedBranchAfterSuccessRef.current = null;
     }
     return true;
-  }, [finalizeGitNotice, finalizeUpdateSessionNotice, openOperationProblemDialog, openTrackedBranchFixDialogAsync, pushFlowFeedbackNotice, refreshAllAsync]);
+  }, [buildPreservingNoticeActions, finalizeGitNotice, finalizeUpdateSessionNotice, openOperationProblemDialog, openTrackedBranchFixDialogAsync, pushFlowFeedbackNotice, refreshAllAsync]);
 
   /**
    * 关闭本次 Update Project 运行期范围对话框，并清理挂起的继续回调。

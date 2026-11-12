@@ -126,7 +126,41 @@ function normalizeRestoreSelectedPaths(selectedPaths?: string[]): Set<string> {
 }
 
 /**
- * 执行 `git apply` 恢复指定补丁文件，并把失败转换为统一错误文本。
+ * 找出内容已和补丁一致的未跟踪文件，供恢复暂存区时保留现有文件。
+ */
+async function findAlreadyPresentPatchPathsAsync(
+  runtime: GitShelfManagerRuntime,
+  repoRoot: string,
+  patchPath: string,
+  includedPaths: string[],
+): Promise<Set<string>> {
+  const untracked = await runtime.runGitExecAsync(
+    repoRoot,
+    ["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...includedPaths],
+    30_000,
+  );
+  const untrackedPaths = new Set(untracked.ok ? untracked.stdout.split("\0") : []);
+  const alreadyPresent = new Set<string>();
+  for (const filePath of includedPaths) {
+    if (!untrackedPaths.has(filePath)) continue;
+    const args = ["--whitespace=nowarn", patchIncludeArg(filePath), patchPath];
+    const reverseCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--reverse", "--check", ...args], 180_000);
+    if (!reverseCheck.ok) continue;
+    const indexCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--cached", "--check", ...args], 180_000);
+    if (indexCheck.ok) alreadyPresent.add(filePath);
+  }
+  return alreadyPresent;
+}
+
+/**
+ * 转义补丁筛选参数里的通配符，确保只匹配选中的文件。
+ */
+function patchIncludeArg(filePath: string): string {
+  return `--include=${filePath.replace(/[*?\[\\]/g, "\\$&")}`;
+}
+
+/**
+ * 分别恢复暂存区与工作区补丁，保持原有的暂存状态。
  */
 async function applyShelvedPatchAsync(
   runtime: GitShelfManagerRuntime,
@@ -142,23 +176,41 @@ async function applyShelvedPatchAsync(
       .filter(Boolean),
   ));
   if (normalizedIncludedPaths.length <= 0) return { ok: true };
-  const primaryArgv = withIndex
-    ? ["apply", "--3way", "--index", "--whitespace=nowarn", ...normalizedIncludedPaths.map((item) => `--include=${item}`), patchPath]
-    : ["apply", "--3way", "--whitespace=nowarn", ...normalizedIncludedPaths.map((item) => `--include=${item}`), patchPath];
-  const res = await runtime.runGitSpawnAsync(repoRoot, primaryArgv, 180_000);
-  if (!res.ok && !withIndex) {
-    const fallbackRes = await runtime.runGitSpawnAsync(
+  const applyArgs = ["--whitespace=nowarn", ...normalizedIncludedPaths.map(patchIncludeArg), patchPath];
+  if (withIndex) {
+    const alreadyPresent = await findAlreadyPresentPatchPathsAsync(runtime, repoRoot, patchPath, normalizedIncludedPaths);
+    const remaining = normalizedIncludedPaths.filter((item) => !alreadyPresent.has(item));
+    if (remaining.length > 0) {
+      const res = await runtime.runGitSpawnAsync(
+        repoRoot,
+        ["apply", "--3way", "--index", "--whitespace=nowarn", ...remaining.map(patchIncludeArg), patchPath],
+        180_000,
+      );
+      if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, fallback) };
+    }
+    if (alreadyPresent.size > 0) {
+      const res = await runtime.runGitSpawnAsync(
+        repoRoot,
+        ["apply", "--cached", "--whitespace=nowarn", ...Array.from(alreadyPresent, patchIncludeArg), patchPath],
+        180_000,
+      );
+      if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, fallback) };
+    }
+  } else {
+    const direct = await runtime.runGitSpawnAsync(repoRoot, ["apply", ...applyArgs], 180_000);
+    if (direct.ok) return { ok: true };
+
+    // 三方应用会写入暂存区；按路径重置暂存内容，避免触发检出钩子。
+    const indexTree = await runtime.runGitSpawnAsync(repoRoot, ["write-tree"], 180_000);
+    if (!indexTree.ok) return { ok: false, error: runtime.toGitErrorMessage(indexTree, fallback) };
+    const merged = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--3way", ...applyArgs], 180_000);
+    if (!merged.ok) return { ok: false, error: runtime.toGitErrorMessage(merged, fallback) };
+    const restoredIndex = await runtime.runGitSpawnAsync(
       repoRoot,
-      ["apply", "--whitespace=nowarn", ...normalizedIncludedPaths.map((item) => `--include=${item}`), patchPath],
+      ["--literal-pathspecs", "reset", "--quiet", indexTree.stdout.trim(), "--", ...normalizedIncludedPaths],
       180_000,
     );
-    if (fallbackRes.ok) return { ok: true };
-  }
-  if (!res.ok) {
-    return {
-      ok: false,
-      error: runtime.toGitErrorMessage(res, fallback),
-    };
+    if (!restoredIndex.ok) return { ok: false, error: runtime.toGitErrorMessage(restoredIndex, fallback) };
   }
   return { ok: true };
 }
