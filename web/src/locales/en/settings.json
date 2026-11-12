@@ -73,6 +73,27 @@
       "desc": "Copy AGENTS/CLAUDE/GEMINI into new worktrees when they exist in the source and are git-ignored."
     }
   },
+  "startupOptions": {
+    "title": "Startup options",
+    "updateTitle": "Review new options",
+    "description": "Confirm once. You can make changes anytime in Settings → Custom Engine.",
+    "recommended": "Recommended",
+    "save": "Save and continue",
+    "defer": "Try later",
+    "saveError": "Could not save your startup options. Please try again.",
+    "claudeNonessentialTraffic": {
+      "label": "Disable non-essential Claude Code traffic",
+      "detail": "Turns off telemetry, error reporting, Remote Control, and feedback. Conversations still use the network. Applies to new Claude Code sessions started by CodexFlow."
+    },
+    "yolo": {
+      "label": "Enable YOLO permission mode",
+      "detail": "Switches Codex, Claude, Gemini, Antigravity, and Grok to YOLO startup presets. They skip permission prompts and may take actions you did not expect."
+    },
+    "antigravityYolo": {
+      "label": "Enable YOLO for Antigravity",
+      "detail": "Lets Antigravity skip permission prompts. It may take actions you did not expect. Leave unchecked to keep your current configuration."
+    }
+  },
   "providers": {
     "active": {
       "label": "Default engine",
@@ -97,18 +118,6 @@
       "startupCmdHelpTerminal": "Terminal does not support a startup command (always opens a shell).",
       "yolo": "YOLO",
       "yoloHelp": "When enabled, the startup command is locked to a preset (dangerous); disabling restores the default command.",
-      "yoloPrompt": {
-        "title": "Enable YOLO permission mode?",
-        "desc": "We recommend enabling this before using agents so they can run smoothly without permission prompts. This lowers the safety boundary and carries a risk of mistakes or overreach. We will enable YOLO for Codex, Claude, Gemini, and Antigravity, ask only once, and you can change it later in Settings.",
-        "primary": "Enable and continue",
-        "secondary": "Not now"
-      },
-      "antigravityYoloPrompt": {
-        "title": "Enable YOLO for Antigravity?",
-        "desc": "You already enabled YOLO for another built-in engine. Antigravity is new, so this dangerous permission needs a separate confirmation and will not be enabled automatically.",
-        "primary": "Enable for Antigravity",
-        "secondary": "Keep off"
-      },
       "icon": "Icon",
       "iconLight": "Light icon",
       "iconDark": "Dark icon",

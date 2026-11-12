@@ -73,6 +73,27 @@
       "desc": "当源目录存在 AGENTS/CLAUDE/GEMINI 且被 git ignore 时复制到新 worktree。"
     }
   },
+  "startupOptions": {
+    "title": "启动选项",
+    "updateTitle": "确认新选项",
+    "description": "确认后不再询问。随时可在「设置 → 自定义引擎」修改。",
+    "recommended": "推荐",
+    "save": "保存并继续",
+    "defer": "稍后再试",
+    "saveError": "未能保存启动选项，请重试。",
+    "claudeNonessentialTraffic": {
+      "label": "关闭 Claude Code 的非必要联网",
+      "detail": "关闭使用统计、错误上报、远程控制和反馈。正常对话仍会联网，仅影响 CodexFlow 新开的 Claude Code 会话。"
+    },
+    "yolo": {
+      "label": "开启 YOLO 权限模式",
+      "detail": "将 Codex、Claude、Gemini、Antigravity 和 Grok 的启动命令切换为 YOLO 预设，跳过权限确认，可能执行你未预期的操作。"
+    },
+    "antigravityYolo": {
+      "label": "为 Antigravity 开启 YOLO",
+      "detail": "为 Antigravity 单独开启跳过权限确认。它可能执行你未预期的操作；不勾选则保留现有配置。"
+    }
+  },
   "providers": {
     "active": {
       "label": "默认引擎",
@@ -97,18 +118,6 @@
       "startupCmdHelpTerminal": "Terminal 不支持启动命令（始终仅打开 shell）。",
       "yolo": "YOLO",
       "yoloHelp": "启用后将锁定启动命令为预设（危险）；取消则恢复默认命令。",
-      "yoloPrompt": {
-        "title": "开启 YOLO 权限模式？",
-        "desc": "推荐开启后再使用 agent，可以更顺畅地运行而不被权限询问打断。请注意，这会降低安全边界，存在误操作与越权风险。我们会同时为 Codex、Claude、Gemini、Antigravity 开启 YOLO，并且仅提醒一次，后续可在设置中修改。",
-        "primary": "开启并继续",
-        "secondary": "暂不启用"
-      },
-      "antigravityYoloPrompt": {
-        "title": "为 Antigravity 开启 YOLO？",
-        "desc": "你已经为其它内置引擎开启过 YOLO。Antigravity 是新增引擎，危险权限需要你单独确认，不会自动开启。",
-        "primary": "为 Antigravity 开启",
-        "secondary": "保持关闭"
-      },
       "icon": "图标",
       "iconLight": "亮色图标",
       "iconDark": "暗色图标",

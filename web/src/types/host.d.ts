@@ -102,6 +102,8 @@ export type AppSettings = {
   codexCmd: string;
   providers?: ProvidersSettings;
   claudeCode?: ClaudeCodeSettings;
+  /** 当前配置已确认的启动选项标识。 */
+  confirmedStartupOptions?: string[];
   historyRoot: string;
   sendMode?: 'write_only' | 'write_and_enter';
   locale?: string;

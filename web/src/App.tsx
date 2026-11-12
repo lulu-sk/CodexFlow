@@ -204,9 +204,6 @@ import { isBuiltInSessionProviderId, openaiIconUrl, openaiDarkIconUrl, claudeIco
 import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import { resolveProvider } from "@/lib/providers/resolve";
 import {
-  enableBuiltInYoloPresetItems,
-  enableYoloPresetForProvider,
-  isAnyBuiltInYoloPresetEnabled,
   isYoloPresetEnabled,
   resolveStartupCmdWithYolo,
   shouldPromptAntigravityYoloInheritance,
@@ -224,6 +221,8 @@ import {
 } from "@/lib/engine-rules";
 import { bashSingleQuote, buildCmdCall, buildPowerShellCall, isCmdTerminal, powerShellArgToken, splitCommandLineToArgv } from "@/lib/shell";
 import SettingsDialog from "@/features/settings/settings-dialog";
+import { StartupOptionsDialog } from "@/features/settings/startup-options-dialog";
+import { applyStartupOptions, getStartupOptions, type StartupOptionValues, type StartupOptions } from "@/features/settings/startup-options";
 import {
   DEFAULT_TERMINAL_FONT_FAMILY,
   DEFAULT_TERMINAL_THEME_ID,
@@ -305,6 +304,7 @@ import {
 } from "@/features/git/git-workbench-bridge";
 import type {
   AppSettings,
+  OnboardingSettings,
   BuiltinIdeId,
   BuildRunCommandConfig,
   DirBuildRunConfig,
@@ -661,16 +661,6 @@ type CompletionSnapshot = {
   ts: number;
   source: CompletionEventSource;
 };
-
-type YoloPromptDialogState = {
-  open: boolean;
-  loading: boolean;
-  handled: boolean;
-};
-
-type AntigravityYoloPromptChoice = "enabled" | "disabled";
-
-type AntigravityYoloPromptResolver = (choice: AntigravityYoloPromptChoice) => void;
 
 type TabPointerDragState = {
   pointerId: number;
@@ -7453,9 +7443,11 @@ export default function CodexFlowManagerUI() {
   const [legacyResumeLoading, setLegacyResumeLoading] = useState(false);
   const pendingResumeRequestKeysRef = useRef<Set<string>>(new Set());
   const [blockingNotice, setBlockingNotice] = useState<BlockingNotice | null>(null);
-  const [yoloPromptDialog, setYoloPromptDialog] = useState<YoloPromptDialogState>(() => ({ open: false, loading: false, handled: false }));
-  const [antigravityYoloPromptDialog, setAntigravityYoloPromptDialog] = useState<YoloPromptDialogState>(() => ({ open: false, loading: false, handled: false }));
-  const antigravityYoloPromptResolversRef = useRef<AntigravityYoloPromptResolver[]>([]);
+  const [startupOptions, setStartupOptions] = useState<StartupOptions | null>(null);
+  const startupOptionsRef = useRef<StartupOptions | null>(null);
+  const confirmedStartupOptionsRef = useRef<string[] | null>(null);
+  const startupOptionsCheckedRef = useRef(false);
+  const pendingAntigravityLaunchesRef = useRef<Array<(items: ProviderItem[]) => void>>([]);
   const [startupChecksComplete, setStartupChecksComplete] = useState(false);
 
   const themeMode = useThemeController(themeSetting);
@@ -7486,49 +7478,58 @@ export default function CodexFlowManagerUI() {
     } catch {}
   }, []);
 
-  /**
-   * 统一写入 YOLO 启用结果：将内置代理引擎切换到预设命令，并持久化“一次性提示”状态。
-   */
-  const applyBuiltInYoloPresetAndPersist = useCallback(async (): Promise<boolean> => {
-    try {
-      const nextItems = enableBuiltInYoloPresetItems(providerItems);
-      const codexItem = nextItems.find((x) => x.id === "codex");
-      const codexResolved = resolveProvider(codexItem ?? { id: "codex" });
-      const codexEnv = providerEnvById.codex || { terminal: "wsl", distro: wslDistro };
-      const nextEnvById = { ...providerEnvById };
-      if (!nextEnvById.codex) nextEnvById.codex = { terminal: codexEnv.terminal, distro: codexEnv.distro };
-      if (!nextEnvById.claude) nextEnvById.claude = { terminal: codexEnv.terminal, distro: codexEnv.distro };
-      if (!nextEnvById.gemini) nextEnvById.gemini = { terminal: codexEnv.terminal, distro: codexEnv.distro };
-      if (!nextEnvById.antigravity) nextEnvById.antigravity = { terminal: codexEnv.terminal, distro: codexEnv.distro };
-      if (!nextEnvById.grok) nextEnvById.grok = { terminal: codexEnv.terminal, distro: codexEnv.distro };
-      const nextProviders = { activeId: activeProviderId, items: nextItems, env: nextEnvById };
-      await window.host.settings.update({
-        providers: nextProviders as any,
-        terminal: codexEnv.terminal,
-        distro: codexEnv.distro,
-        codexCmd: codexResolved.startupCmd || "codex",
-      } as any);
-      setProviderItems(nextItems);
-      setProviderEnvById(nextEnvById);
-      setCodexCmd(codexResolved.startupCmd || "codex");
-      await window.host.onboarding.update({ yoloPromptHandled: true, yoloPreference: "enabled" });
-      setYoloPromptDialog({ open: false, loading: false, handled: true });
-      return true;
-    } catch (e) {
-      console.warn("applyBuiltInYoloPresetAndPersist failed", e);
-      return false;
-    }
-  }, [activeProviderId, providerEnvById, providerItems, wslDistro]);
+  /** 复用当前弹窗，避免启动检查与 Antigravity 启动重复弹出。 */
+  const openStartupOptions = useCallback((legacy: OnboardingSettings | undefined) => {
+    if (startupOptionsRef.current) return startupOptionsRef.current;
+    const confirmed = confirmedStartupOptionsRef.current;
+    if (!confirmed) return null;
+    const pending = getStartupOptions(confirmed, legacy, providerItemsRef.current, claudeCodeDisableNonessentialTraffic);
+    if (!Object.keys(pending.values).length) return null;
+    startupOptionsRef.current = pending;
+    setStartupOptions(pending);
+    return pending;
+  }, [claudeCodeDisableNonessentialTraffic]);
 
-  /**
-   * 记录 YOLO 引导已被处理；用于用户手动选择“暂不启用”时避免重复打扰。
-   */
-  const dismissYoloPrompt = useCallback(async (): Promise<void> => {
-    try {
-      await window.host.onboarding.update({ yoloPromptHandled: true, yoloPreference: "disabled" });
-    } catch {}
-    setYoloPromptDialog({ open: false, loading: false, handled: true });
+  /** 关闭弹窗并恢复等待中的启动；保存失败时可以沿用现有设置。 */
+  const closeStartupOptions = useCallback((items = providerItemsRef.current): void => {
+    startupOptionsCheckedRef.current = true;
+    startupOptionsRef.current = null;
+    setStartupOptions(null);
+    for (const resolve of pendingAntigravityLaunchesRef.current.splice(0)) resolve(items);
   }, []);
+
+  /** 将选择和确认标识一起保存，再让等待确认的启动流程继续。 */
+  const saveStartupOptions = useCallback(async (values: StartupOptionValues): Promise<void> => {
+    const pending = startupOptionsRef.current;
+    if (!pending) return;
+    await providerSettingsPersistQueueRef.current;
+    const currentItems = providerItemsRef.current;
+    const { items, confirmedStartupOptions } = applyStartupOptions(pending, values, currentItems);
+    const patch: Partial<AppSettings> = { confirmedStartupOptions };
+    if (values.claudeNonessentialTraffic !== undefined)
+      patch.claudeCode = { disableNonessentialTraffic: values.claudeNonessentialTraffic };
+    if (items !== currentItems)
+      patch.providers = { activeId: activeProviderIdRef.current, items, env: providerEnvByIdRef.current };
+
+    const saved = await window.host.settings.update(patch);
+    if (!confirmedStartupOptions.every((id) => saved.confirmedStartupOptions?.includes(id))
+      || (patch.claudeCode && saved.claudeCode?.disableNonessentialTraffic !== values.claudeNonessentialTraffic)
+      || (values.yolo && !BUILT_IN_AGENT_PROVIDER_IDS.every((id) => isYoloPresetEnabled(id, saved.providers?.items.find((item) => item.id === id)?.startupCmd)))
+      || (values.antigravityYolo && !isYoloPresetEnabled("antigravity", saved.providers?.items.find((item) => item.id === "antigravity")?.startupCmd))) {
+      throw new Error("启动选项未保存");
+    }
+
+    confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
+    if (values.claudeNonessentialTraffic !== undefined)
+      setClaudeCodeDisableNonessentialTraffic(values.claudeNonessentialTraffic);
+    const nextItems = patch.providers ? saved.providers?.items ?? items : currentItems;
+    if (nextItems !== currentItems) {
+      providerItemsRef.current = nextItems;
+      setProviderItems(nextItems);
+      setCodexCmd(saved.codexCmd);
+    }
+    closeStartupOptions(nextItems);
+  }, [closeStartupOptions]);
 
   /**
    * 统一写入 Provider 设置（同时对 codex 做 legacy 字段双写，保持旧逻辑兼容）。
@@ -7549,85 +7550,18 @@ export default function CodexFlowManagerUI() {
     }
   }, [wslDistro]);
 
-  /**
-   * 仅为 Antigravity 写入 YOLO 预设，并记录这次危险权限继承确认已处理。
-   */
-  const enableAntigravityYoloPresetAndPersist = useCallback(async (): Promise<boolean> => {
+  /** 在启动检查弹窗之前点开 Antigravity 时，也走同一个确认入口。 */
+  const ensureAntigravityYoloChoiceBeforeLaunch = useCallback(async (providerId: string): Promise<ProviderItem[]> => {
+    if (providerId !== "antigravity" || isDetachedTabWindow
+      || confirmedStartupOptionsRef.current?.includes("antigravityYolo")
+      || !shouldPromptAntigravityYoloInheritance(providerItemsRef.current)) return providerItemsRef.current;
     try {
-      const nextItems = enableYoloPresetForProvider(providerItems, "antigravity");
-      const codexItem = nextItems.find((x) => x.id === "codex");
-      const codexResolved = resolveProvider(codexItem ?? { id: "codex" });
-      const codexEnv = providerEnvById.codex || { terminal: "wsl", distro: wslDistro };
-      const nextProviders = { activeId: activeProviderId, items: nextItems, env: providerEnvById };
-      await window.host.settings.update({
-        providers: nextProviders as any,
-        terminal: codexEnv.terminal,
-        distro: codexEnv.distro,
-        codexCmd: codexResolved.startupCmd || "codex",
-      } as any);
-      setProviderItems(nextItems);
-      await window.host.onboarding.update({
-        antigravityYoloPromptHandled: true,
-      });
-      setAntigravityYoloPromptDialog({ open: false, loading: false, handled: true });
-      return true;
-    } catch (e) {
-      console.warn("enableAntigravityYoloPresetAndPersist failed", e);
-      return false;
-    }
-  }, [activeProviderId, providerEnvById, providerItems, wslDistro]);
-
-  /**
-   * 唤醒所有等待 Antigravity YOLO 确认结果的启动流程。
-   */
-  const resolvePendingAntigravityYoloPrompts = useCallback((choice: AntigravityYoloPromptChoice): void => {
-    const resolvers = antigravityYoloPromptResolversRef.current.splice(0);
-    for (const resolve of resolvers) {
-      try { resolve(choice); } catch {}
-    }
-  }, []);
-
-  /**
-   * 记录 Antigravity YOLO 继承提示已被用户处理，避免升级后反复打扰。
-   */
-  const dismissAntigravityYoloPrompt = useCallback(async (): Promise<void> => {
-    try {
-      await window.host.onboarding.update({ antigravityYoloPromptHandled: true });
+      const legacy = await window.host.onboarding.get();
+      if (legacy.ok && openStartupOptions(legacy.state)?.values.antigravityYolo !== undefined)
+        return new Promise((resolve) => pendingAntigravityLaunchesRef.current.push(resolve));
     } catch {}
-    setAntigravityYoloPromptDialog({ open: false, loading: false, handled: true });
-    resolvePendingAntigravityYoloPrompts("disabled");
-  }, [resolvePendingAntigravityYoloPrompts]);
-
-  /**
-   * 启动 Antigravity 前确认是否继承其它引擎已开启的 YOLO 预设。
-   *
-   * @returns 用户选择后应使用的 provider 配置；无需提示或选择关闭时返回当前配置。
-   */
-  const ensureAntigravityYoloChoiceBeforeLaunch = useCallback(async (providerId: string): Promise<ProviderItem[] | null> => {
-    if (String(providerId || "").trim().toLowerCase() !== "antigravity") return providerItemsRef.current;
-    if (antigravityYoloPromptDialog.loading) return null;
-    const items = Array.isArray(providerItemsRef.current) ? providerItemsRef.current : [];
-    if (!shouldPromptAntigravityYoloInheritance(items)) return items;
-
-    try {
-      const stateRes = await window.host.onboarding.get();
-      if (stateRes?.ok && stateRes.state?.antigravityYoloPromptHandled) {
-        setAntigravityYoloPromptDialog({ open: false, loading: false, handled: true });
-        return providerItemsRef.current;
-      }
-    } catch {}
-
-    const latestItems = Array.isArray(providerItemsRef.current) ? providerItemsRef.current : [];
-    if (!shouldPromptAntigravityYoloInheritance(latestItems)) return latestItems;
-
-    const choice = await new Promise<AntigravityYoloPromptChoice>((resolve) => {
-      antigravityYoloPromptResolversRef.current.push(resolve);
-      setAntigravityYoloPromptDialog({ open: true, loading: false, handled: false });
-    });
-
-    if (choice !== "enabled") return providerItemsRef.current;
-    return enableYoloPresetForProvider(providerItemsRef.current, "antigravity");
-  }, [antigravityYoloPromptDialog.loading]);
+    return providerItemsRef.current;
+  }, [isDetachedTabWindow, openStartupOptions]);
 
   /**
    * 排队持久化当前 Provider 状态，避免快速切换时旧写入覆盖新选择。
@@ -8822,6 +8756,7 @@ export default function CodexFlowManagerUI() {
       try {
         const s = await window.host.settings.get();
         if (s) {
+          confirmedStartupOptionsRef.current = s.confirmedStartupOptions ?? [];
           const legacyTerminal = normalizeTerminalMode((s as any).terminal);
           const legacyDistro = String(s.distro || wslDistro);
           const legacyCodexCmd = String(s.codexCmd || codexCmd);
@@ -9344,7 +9279,6 @@ export default function CodexFlowManagerUI() {
     if (!project) return;
     const providerId = activeProviderId;
     const launchProviderItems = await ensureAntigravityYoloChoiceBeforeLaunch(providerId);
-    if (!launchProviderItems) return;
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
     const env = getProviderEnv(providerId);
     const startupCmd = buildProviderStartupCmdFromItems(providerId, env, launchProviderItems);
@@ -9471,7 +9405,6 @@ export default function CodexFlowManagerUI() {
     if (!project) return;
     const providerId = activeProviderId;
     const launchProviderItems = await ensureAntigravityYoloChoiceBeforeLaunch(providerId);
-    if (!launchProviderItems) return;
     // 普通新增标签页优先保证按钮响应，避免启动前环境/CLI 检测阻塞交互。
     const env = getProviderEnv(providerId);
     const startupCmd = buildProviderStartupCmdFromItems(providerId, env, launchProviderItems);
@@ -11464,10 +11397,7 @@ export default function CodexFlowManagerUI() {
 
   useEffect(() => {
     return () => {
-      const resolvers = antigravityYoloPromptResolversRef.current.splice(0);
-      for (const resolve of resolvers) {
-        try { resolve("disabled"); } catch {}
-      }
+      for (const resolve of pendingAntigravityLaunchesRef.current.splice(0)) resolve(providerItemsRef.current);
     };
   }, []);
 
@@ -14122,132 +14052,24 @@ export default function CodexFlowManagerUI() {
         return t("about:updateError.unknown");
     }
   }, [t, updateErrorDialog.reason, updateErrorDialog.show]);
-  const yoloPromptTitle = t("settings:providers.fields.yoloPrompt.title", "开启 YOLO 权限模式？");
-  const yoloPromptDescription = t(
-    "settings:providers.fields.yoloPrompt.desc",
-    "推荐开启后再使用 agent，可以更顺畅地运行而不被权限询问打断。请注意，这会降低安全边界，存在误操作与越权风险。我们会同时为 Codex、Claude、Gemini、Antigravity 开启 YOLO，并且仅提醒一次，后续可在设置中修改。",
-  );
-  const yoloPromptPrimary = t("settings:providers.fields.yoloPrompt.primary", "开启并继续");
-  const yoloPromptSecondary = t("settings:providers.fields.yoloPrompt.secondary", "暂不启用");
-  const antigravityYoloPromptTitle = t("settings:providers.fields.antigravityYoloPrompt.title", "为 Antigravity 开启 YOLO？");
-  const antigravityYoloPromptDescription = t(
-    "settings:providers.fields.antigravityYoloPrompt.desc",
-    "你已经为其它内置引擎开启过 YOLO。Antigravity 是新增引擎，危险权限需要你单独确认，不会自动开启。",
-  );
-  const antigravityYoloPromptPrimary = t("settings:providers.fields.antigravityYoloPrompt.primary", "为 Antigravity 开启");
-  const antigravityYoloPromptSecondary = t("settings:providers.fields.antigravityYoloPrompt.secondary", "保持关闭");
-
-  /**
-   * 启动后一次性展示 YOLO 推荐提示：
-   * - 仅在未被询问过、且内置代理引擎都未开启 YOLO 时出现；
-   * - 避开 detached-tab 窗口，防止多窗口重复提示；
-   * - 不与更新提示同时抢位。
-   */
+  /** 等主窗口和更新检查就绪后，将未确认的重要选项集中展示一次。 */
   useEffect(() => {
+    if (isDetachedTabWindow || !startupChecksComplete || startupOptionsCheckedRef.current || startupOptionsRef.current
+      || settingsOpen || updateDialog.show || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          if (cancelled) return;
-          if (isDetachedTabWindow) return;
-          if (!startupChecksComplete) return;
-          if (updateDialog.show || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
-          if (yoloPromptDialog.open || yoloPromptDialog.loading || yoloPromptDialog.handled) return;
-          if (antigravityYoloPromptDialog.open || antigravityYoloPromptDialog.loading) return;
-          const stateRes = await window.host.onboarding.get();
-          if (!stateRes?.ok) return;
-          if (cancelled) return;
-          if (stateRes.state?.yoloPromptHandled) {
-            setYoloPromptDialog({ open: false, loading: false, handled: true });
-            return;
-          }
-          const items = Array.isArray(providerItems) ? providerItems : [];
-          if (isAnyBuiltInYoloPresetEnabled(items)) {
-            await window.host.onboarding.update({ yoloPromptHandled: true, yoloPreference: "enabled" });
-            setYoloPromptDialog({ open: false, loading: false, handled: true });
-            return;
-          }
-          setYoloPromptDialog({ open: true, loading: false, handled: false });
-        } catch {}
-      })();
+      void window.host?.onboarding?.get().then((legacy) => {
+        if (cancelled || !legacy.ok || !confirmedStartupOptionsRef.current) return;
+        startupOptionsCheckedRef.current = true;
+        openStartupOptions(legacy.state);
+      }).catch(() => {});
     }, 1800);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [
-    blockingNotice,
-    isDetachedTabWindow,
-    legacyResumePrompt,
-    noUpdateDialog,
-    startupChecksComplete,
-    providerItems,
-    antigravityYoloPromptDialog.loading,
-    antigravityYoloPromptDialog.open,
-    updateDialog.show,
-    updateErrorDialog.show,
-    yoloPromptDialog.handled,
-    yoloPromptDialog.loading,
-    yoloPromptDialog.open,
-  ]);
-
-  /**
-   * 升级后 Antigravity 继承 YOLO 的一次性确认：
-   * - 只有其它内置代理已经使用 YOLO，且 Antigravity 还未启用 YOLO 时才提示；
-   * - 仅在用户选择 Antigravity 或打开设置页时触发，避免升级后无关打扰；
-   * - 危险权限不静默扩大到新增引擎，必须由用户确认。
-   */
-  useEffect(() => {
-    let cancelled = false;
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        try {
-          if (cancelled) return;
-          if (isDetachedTabWindow) return;
-          if (!startupChecksComplete) return;
-          if (activeProviderId !== "antigravity" && !settingsOpen) return;
-          if (updateDialog.show || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
-          if (yoloPromptDialog.open || yoloPromptDialog.loading) return;
-          if (antigravityYoloPromptDialog.open || antigravityYoloPromptDialog.loading || antigravityYoloPromptDialog.handled) return;
-          const stateRes = await window.host.onboarding.get();
-          if (!stateRes?.ok) return;
-          if (cancelled) return;
-          if (stateRes.state?.antigravityYoloPromptHandled) {
-            setAntigravityYoloPromptDialog({ open: false, loading: false, handled: true });
-            return;
-          }
-          const items = Array.isArray(providerItems) ? providerItems : [];
-          if (isYoloPresetEnabled("antigravity", items.find((item) => item.id === "antigravity")?.startupCmd)) {
-            await window.host.onboarding.update({ antigravityYoloPromptHandled: true });
-            setAntigravityYoloPromptDialog({ open: false, loading: false, handled: true });
-            return;
-          }
-          if (!shouldPromptAntigravityYoloInheritance(items)) return;
-          setAntigravityYoloPromptDialog({ open: true, loading: false, handled: false });
-        } catch {}
-      })();
-    }, 2200);
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timer);
-    };
-  }, [
-    activeProviderId,
-    antigravityYoloPromptDialog.handled,
-    antigravityYoloPromptDialog.loading,
-    antigravityYoloPromptDialog.open,
-    blockingNotice,
-    isDetachedTabWindow,
-    legacyResumePrompt,
-    noUpdateDialog,
-    providerItems,
-    settingsOpen,
-    startupChecksComplete,
-    updateDialog.show,
-    updateErrorDialog.show,
-    yoloPromptDialog.loading,
-    yoloPromptDialog.open,
-  ]);
+  }, [blockingNotice, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
+    startupChecksComplete, startupOptions, updateDialog.show, updateErrorDialog.show]);
 
   const closeTabLabel = t('common:close') as string;
   const closeTabConfirmKind = closeWorkingTabConfirm.isWorking
@@ -18954,102 +18776,7 @@ export default function CodexFlowManagerUI() {
         </DialogContent>
       </Dialog>
 
-      <Dialog
-        open={yoloPromptDialog.open}
-        onOpenChange={(open) => {
-          if (open) return;
-          if (yoloPromptDialog.loading) return;
-          void dismissYoloPrompt();
-        }}
-      >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{yoloPromptTitle}</DialogTitle>
-            <DialogDescription>{yoloPromptDescription}</DialogDescription>
-          </DialogHeader>
-          <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-slate-700 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-50">
-            <div className="flex items-start gap-2">
-              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-              <span>{t("settings:providers.fields.yoloHelp", "启用后将锁定启动命令为预设（危险）；取消则恢复默认命令。")}</span>
-            </div>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              variant="outline"
-              data-cf-dialog-cancel="true"
-              onClick={() => void dismissYoloPrompt()}
-              disabled={yoloPromptDialog.loading}
-            >
-              {yoloPromptSecondary}
-            </Button>
-            <Button
-              data-cf-dialog-primary="true"
-              disabled={yoloPromptDialog.loading}
-              onClick={async () => {
-                setYoloPromptDialog((prev) => ({ ...prev, loading: true }));
-                const ok = await applyBuiltInYoloPresetAndPersist();
-                if (!ok)
-                  setYoloPromptDialog((prev) => ({ ...prev, loading: false }));
-              }}
-            >
-              {yoloPromptDialog.loading ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : null}
-              {yoloPromptPrimary}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      <Dialog
-        open={antigravityYoloPromptDialog.open}
-        onOpenChange={(open) => {
-          if (open) return;
-          if (antigravityYoloPromptDialog.loading) return;
-          void dismissAntigravityYoloPrompt();
-        }}
-      >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{antigravityYoloPromptTitle}</DialogTitle>
-            <DialogDescription>{antigravityYoloPromptDescription}</DialogDescription>
-          </DialogHeader>
-          <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-slate-700 dark:border-amber-400/30 dark:bg-amber-500/10 dark:text-amber-50">
-            <div className="flex items-start gap-2">
-              <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-600 dark:text-amber-300" />
-              <span>{t("settings:providers.fields.yoloHelp", "启用后将锁定启动命令为预设（危险）；取消则恢复默认命令。")}</span>
-            </div>
-          </div>
-          <div className="flex justify-end gap-2 pt-2">
-            <Button
-              variant="outline"
-              data-cf-dialog-cancel="true"
-              onClick={() => void dismissAntigravityYoloPrompt()}
-              disabled={antigravityYoloPromptDialog.loading}
-            >
-              {antigravityYoloPromptSecondary}
-            </Button>
-            <Button
-              data-cf-dialog-primary="true"
-              disabled={antigravityYoloPromptDialog.loading}
-              onClick={async () => {
-                setAntigravityYoloPromptDialog((prev) => ({ ...prev, loading: true }));
-                const ok = await enableAntigravityYoloPresetAndPersist();
-                if (ok) {
-                  resolvePendingAntigravityYoloPrompts("enabled");
-                } else {
-                  setAntigravityYoloPromptDialog((prev) => ({ ...prev, loading: false }));
-                }
-              }}
-            >
-              {antigravityYoloPromptDialog.loading ? (
-                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-              ) : null}
-              {antigravityYoloPromptPrimary}
-            </Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      {startupOptions ? <StartupOptionsDialog options={startupOptions} onSave={saveStartupOptions} onDefer={closeStartupOptions} /> : null}
 
       {blockingNotice ? (
         <Dialog
