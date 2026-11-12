@@ -20,20 +20,24 @@ describe("启动选项", () => {
 
     const saved = applyStartupOptions(options, { claudeNonessentialTraffic: true, yolo: false }, items);
     expect(saved.items).toBe(items);
+    expect(saved.defaultYoloForNewEngines).toBe(false);
     expect(getStartupOptions(saved.confirmedStartupOptions, undefined, items, true).values).toEqual({});
   });
 
-  it("升级保留旧 YOLO 决定和已关闭的联网限制；Antigravity 需要主动授权", () => {
+  it("升级保留旧 YOLO 决定和已关闭的联网限制，不再单独询问 Antigravity", () => {
     const items = [{ id: "codex", startupCmd: "codex --yolo" }, { id: "antigravity", startupCmd: "agy" }];
     const options = getStartupOptions([], { yoloPromptHandled: true }, items, false);
-    expect(options.values).toEqual({ claudeNonessentialTraffic: false, antigravityYolo: false });
+    expect(options.values).toEqual({ claudeNonessentialTraffic: false });
     expect(applyStartupOptions(options, options.values, items).items).toBe(items);
-    const granted = applyStartupOptions(options, { ...options.values, antigravityYolo: true }, items);
-    expect(granted.items[0]).toEqual(items[0]);
-    expect(granted.items[1].startupCmd).toBe("agy --dangerously-skip-permissions");
-    expect(getStartupOptions(granted.confirmedStartupOptions, undefined, items, false).values).toEqual({});
-    expect(getStartupOptions([], { yoloPromptHandled: true, antigravityYoloPromptHandled: true }, items, true).values)
-      .toEqual({ claudeNonessentialTraffic: true });
+  });
+
+  it("清除引导后回显已保存的全局默认值，确认时保留单个引擎的设置", () => {
+    const items = [{ id: "codex", startupCmd: "codex --yolo" }, { id: "antigravity", startupCmd: "agy" }];
+    const options = getStartupOptions([], undefined, items, true, true);
+    expect(options.values).toEqual({ claudeNonessentialTraffic: true, yolo: true });
+    const saved = applyStartupOptions(options, { ...options.values, yolo: false }, items);
+    expect(saved.defaultYoloForNewEngines).toBe(false);
+    expect(saved.items).toBe(items);
   });
 
   it("不会预勾选覆盖内置引擎自定义启动命令的 YOLO 选项", () => {

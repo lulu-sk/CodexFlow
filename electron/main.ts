@@ -1715,7 +1715,7 @@ async function maybeAutoBackupCodexAuthJsonOnAccountRefresh(info: any, runtime: 
  * 合并设置变更后的后台维护请求，避免连续保存设置时重复探测 WSL 和重启索引器。
  */
 function scheduleSettingsMaintenance(request: Partial<SettingsMaintenanceRequest> = {}): void {
-  if (settingsMaintenanceStopping) return;
+  if (settingsMaintenanceStopping || startupOptionsTestMode) return;
   const previous = pendingSettingsMaintenance || {
     configureProxy: false,
     notifications: false,
@@ -2847,6 +2847,7 @@ function installGpuProcessRecoveryHooks(userDataDir: string): void {
 }
 
 // Single instance lock
+const startupOptionsTestMode = !app.isPackaged && process.env.CODEXFLOW_STARTUP_OPTIONS_TEST === '1';
 const instanceProfile = applyInstanceProfile();
 const gotLock = app.requestSingleInstanceLock({ profileId: instanceProfile.profileId } as any);
 try { perfLogger.log(`[INSTANCE] pid=${process.pid} profile=${instanceProfile.profileId} userData=${instanceProfile.userDataDir} gotLock=${gotLock ? 1 : 0}`); } catch {}
@@ -2976,6 +2977,8 @@ if (!gotLock) {
     focusTabFromProtocol(extractProtocolUrl(process.argv));
     // 启动时的耗时初始化放到后台执行：避免新实例因外部命令/代理探测阻塞而“无窗口常驻后台”
     void (async () => {
+      // 引导测试只使用隔离的数据目录，不注册通知协议，也不写入真实引擎配置。
+      if (startupOptionsTestMode) return;
       try { perfLogger.log(`[BOOT] background init start pid=${process.pid}`); } catch {}
       // 一次性迁移：旧版 settings.json 中的 codexTraceEnabled -> debug.config.jsonc.codex.tuiTrace
       try {

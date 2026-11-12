@@ -7,6 +7,8 @@ import { app } from 'electron';
 import os from 'node:os';
 import { getSessionsRootsFastAsync, listDistros } from './wsl.js';
 import { hasPwsh, normalizeTerminal, type TerminalMode } from './shells.js';
+import { getOnboardingState } from './onboarding';
+import { BUILT_IN_AGENT_PROVIDER_IDS, getYoloPresetStartupCmd, isYoloPresetEnabled } from './providers/yolo-presets';
 import type { TerminalThemeId } from '@/types/terminal-theme';
 import type { DistroInfo } from './wsl';
 import {
@@ -185,6 +187,8 @@ export type AppSettings = {
   claudeCode?: ClaudeCodeSettings;
   /** 已确认的启动选项标识；选项影响范围扩大时使用新的标识。 */
   confirmedStartupOptions?: string[];
+  /** 未配置过的内置引擎是否默认使用 YOLO。 */
+  defaultYoloForNewEngines?: boolean;
   /** 拖拽/粘贴等输入相关偏好 */
   dragDrop?: DragDropSettings;
   /** 实验性功能开关（注意：该字段不随 profile 隔离；由主进程统一维护） */
@@ -583,17 +587,15 @@ function pickPreferredDistro(preferred: unknown, distros: DistroInfo[]): string 
   return normalized || DEFAULT_WSL_DISTRO;
 }
 
-/**
- * 生成内置 Provider 列表（仅用于默认值与迁移兜底；渲染层会基于 i18n 决定展示文案）。
- */
-function defaultProviderItems(): ProviderItem[] {
-  return [
-    { id: 'codex' },
-    { id: 'claude' },
-    { id: 'gemini' },
-    { id: 'antigravity' },
-    { id: 'grok' },
-  ];
+/** 只有旧版已确认且已配置的内置引擎全部使用 YOLO，才继承为全局默认。 */
+function resolveDefaultYoloForNewEngines(raw: Partial<AppSettings>): boolean | undefined {
+  if (typeof raw.defaultYoloForNewEngines === 'boolean') return raw.defaultYoloForNewEngines;
+  const items = Array.isArray(raw.providers?.items) ? raw.providers.items : [];
+  const builtIns = items.filter((item) => item && getYoloPresetStartupCmd(item.id));
+  const allEnabled = builtIns.length > 1 && builtIns.every((item) => isYoloPresetEnabled(item.id, item.startupCmd));
+  if (Array.isArray(raw.confirmedStartupOptions) && raw.confirmedStartupOptions.includes('yolo')) return allEnabled;
+  if (allEnabled && getOnboardingState().yoloPreference === 'enabled') return true;
+  return undefined;
 }
 
 /**
@@ -628,10 +630,10 @@ function normalizeProviders(raw: Partial<AppSettings>, distros: DistroInfo[]): P
       startupCmd: typeof (it as any)?.startupCmd === 'string' ? String((it as any).startupCmd).trim() : undefined,
     });
   }
-  for (const builtIn of defaultProviderItems()) {
-    if (seen.has(builtIn.id)) continue;
-    seen.add(builtIn.id);
-    items.push(builtIn);
+  for (const id of BUILT_IN_AGENT_PROVIDER_IDS) {
+    if (seen.has(id)) continue;
+    const useDefaultYolo = raw.defaultYoloForNewEngines && (id !== 'codex' || legacyCodexCmd === 'codex');
+    items.push({ id, startupCmd: useDefaultYolo ? getYoloPresetStartupCmd(id) ?? undefined : undefined });
   }
 
   const envInput = (input && typeof input.env === 'object' && input.env) ? (input.env as any) : {};
@@ -673,7 +675,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
     codexCmd: 'codex',
     providers: {
       activeId: DEFAULT_PROVIDER_ACTIVE_ID,
-      items: defaultProviderItems(),
+      items: [],
       env: {},
     },
     historyRoot: path.join(os.homedir(), '.codex', 'sessions'),
@@ -739,6 +741,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
   merged.theme = normalizeTheme((raw as any)?.theme ?? merged.theme);
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
+  merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
   merged.providers = normalizeProviders(merged, distros);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);
   merged.confirmedStartupOptions = Array.isArray(raw?.confirmedStartupOptions)

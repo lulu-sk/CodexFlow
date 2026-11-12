@@ -87,14 +87,15 @@
     },
     "yolo": {
       "label": "Enable YOLO permission mode",
-      "detail": "Switches Codex, Claude, Gemini, Antigravity, and Grok to YOLO startup presets. They skip permission prompts and may take actions you did not expect."
-    },
-    "antigravityYolo": {
-      "label": "Enable YOLO for Antigravity",
-      "detail": "Lets Antigravity skip permission prompts. It may take actions you did not expect. Leave unchecked to keep your current configuration."
+      "detail": "Current and future built-in engines skip permission prompts by default and may take actions you did not expect. You can turn it off for individual engines.",
+      "futureDetail": "New built-in engines skip permission prompts and may take actions you did not expect. Configured engines keep their current settings."
     }
   },
   "providers": {
+    "defaultYolo": {
+      "label": "Enable YOLO by default for new built-in engines",
+      "detail": "New built-in engines skip permission prompts and may take actions you did not expect. Configured engines keep their current settings."
+    },
     "active": {
       "label": "Default engine",
       "help": "Used for subsequent new consoles / launches."

@@ -104,6 +104,8 @@ export type AppSettings = {
   claudeCode?: ClaudeCodeSettings;
   /** 当前配置已确认的启动选项标识。 */
   confirmedStartupOptions?: string[];
+  /** 未配置过的内置引擎是否默认使用 YOLO。 */
+  defaultYoloForNewEngines?: boolean;
   historyRoot: string;
   sendMode?: 'write_only' | 'write_and_enter';
   locale?: string;

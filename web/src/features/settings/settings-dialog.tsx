@@ -188,6 +188,7 @@ export type SettingsDialogProps = {
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
+    defaultYoloForNewEngines?: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
   };
@@ -212,6 +213,7 @@ export type SettingsDialogProps = {
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
+    defaultYoloForNewEngines?: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
   }) => void;
@@ -643,6 +645,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [defaultIde, setDefaultIde] = useState<IdeOpenPrefs>(() => normalizeIdeOpenPrefs(values.defaultIde));
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(!!values.claudeCodeReadAgentHistory);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(values.claudeCodeDisableNonessentialTraffic);
+  const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState(values.defaultYoloForNewEngines);
   const [gitWorktreeGitPath, setGitWorktreeGitPath] = useState<string>(String(values.gitWorktree?.gitPath || ""));
   const [gitWorktreeExternalGitToolId, setGitWorktreeExternalGitToolId] = useState<ExternalGitToolId>(
     (values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider",
@@ -804,6 +807,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setDefaultIde(normalizeIdeOpenPrefs(values.defaultIde));
     setClaudeCodeReadAgentHistory(!!values.claudeCodeReadAgentHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
+    setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
     setGitWorktreeExternalGitToolCustomCommand(String(values.gitWorktree?.externalGitToolCustomCommand || ""));
@@ -1897,6 +1901,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           content: (
             <div className="space-y-4 animate-in fade-in duration-500">
               {/* Engine Selector Tiles */}
+              <label className="flex items-start gap-3 rounded-apple-lg border border-[var(--cf-border)] p-4">
+                <input
+                  type="checkbox"
+                  className="mt-0.5 h-4 w-4 shrink-0 accent-[var(--cf-accent)]"
+                  checked={defaultYoloForNewEngines === true}
+                  onChange={(event) => setDefaultYoloForNewEngines(event.currentTarget.checked)}
+                />
+                <span>
+                  <span className="block text-sm font-semibold">{t("settings:providers.defaultYolo.label")}</span>
+                  <span className="mt-1 block text-xs leading-relaxed text-[var(--cf-text-secondary)]">{t("settings:providers.defaultYolo.detail")}</span>
+                </span>
+              </label>
               <div className="space-y-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">{t("settings:providers.listTitle")}</h3>
@@ -3347,6 +3363,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	    getProviderItem,
 	    claudeCodeReadAgentHistory,
       claudeCodeDisableNonessentialTraffic,
+      defaultYoloForNewEngines,
       gitWorktreeGitPath,
       gitWorktreeExternalGitToolId,
       gitWorktreeExternalGitToolCustomCommand,
@@ -3519,6 +3536,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           terminalCapabilities,
 	                        claudeCodeReadAgentHistory,
                           claudeCodeDisableNonessentialTraffic,
+                          defaultYoloForNewEngines,
 	                      });
                       onOpenChange(false);
                     }}

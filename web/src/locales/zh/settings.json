@@ -87,14 +87,15 @@
     },
     "yolo": {
       "label": "开启 YOLO 权限模式",
-      "detail": "将 Codex、Claude、Gemini、Antigravity 和 Grok 的启动命令切换为 YOLO 预设，跳过权限确认，可能执行你未预期的操作。"
-    },
-    "antigravityYolo": {
-      "label": "为 Antigravity 开启 YOLO",
-      "detail": "为 Antigravity 单独开启跳过权限确认。它可能执行你未预期的操作；不勾选则保留现有配置。"
+      "detail": "让现有和以后新增的内置引擎默认跳过权限确认，可能执行你未预期的操作。可为单个引擎关闭。",
+      "futureDetail": "以后新增的内置引擎会跳过权限确认，可能执行你未预期的操作。已配置的引擎保持原样。"
     }
   },
   "providers": {
+    "defaultYolo": {
+      "label": "为新增内置引擎默认开启 YOLO",
+      "detail": "新加入的内置引擎会跳过权限确认，可能执行你未预期的操作。已配置的引擎保持原样。"
+    },
     "active": {
       "label": "默认引擎",
       "help": "决定后续新建控制台/启动时使用的引擎。"
