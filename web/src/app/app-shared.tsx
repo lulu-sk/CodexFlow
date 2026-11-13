@@ -115,8 +115,8 @@ type TerminalMode = NonNullable<AppSettings["terminal"]>;
 type ConsoleTab = {
   id: string;
   name: string;
-  /** 用户手动名称不被代理生成的标题覆盖。 */
-  nameSource?: "default" | "agent" | "manual";
+  /** 标签名称来源，决定是否跟随历史标题或代理标题。 */
+  nameSource?: PersistedConsoleTab["nameSource"];
   /** 标签类型：terminal=控制台，git=Git 工具窗。 */
   kind?: "terminal" | "git";
   /** 创建该标签页时使用的引擎（Provider）id，用于标签图标等展示。 */
@@ -539,7 +539,7 @@ type HistoryTimelineGroup = {
 };
 
 type ResumeExecutionMode = 'internal' | 'external';
-type LegacyResumePrompt = { filePath: string; mode: ResumeExecutionMode };
+type LegacyResumePrompt = { session: HistorySession; mode: ResumeExecutionMode };
 type ShellLabel = 'PowerShell' | 'PowerShell 7' | 'CMD' | 'WSL';
 type BlockingNotice =
   | { type: 'shell-mismatch'; expected: ShellLabel; current: ShellLabel }

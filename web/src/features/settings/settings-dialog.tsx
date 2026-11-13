@@ -26,6 +26,7 @@ import {
   type BuiltInRuleProviderId,
 } from "@/lib/engine-rules";
 import { cn, formatBytes } from "@/lib/utils";
+import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, changeAppLanguage } from "@/i18n/setup";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
 import { CodexAuthSwitch } from "./codex-auth-switch";
@@ -174,6 +175,7 @@ export type SettingsDialogProps = {
       env: Record<string, { terminal?: TerminalMode; distro?: string }>;
     };
     sendMode: SendMode;
+    messageSendShortcut: MessageSendShortcut;
     locale: string;
     projectPathStyle: PathStyle;
     dragDropWarnOutsideProject: boolean;
@@ -199,6 +201,7 @@ export type SettingsDialogProps = {
       env: Record<string, { terminal?: TerminalMode; distro?: string }>;
     };
     sendMode: SendMode;
+    messageSendShortcut: MessageSendShortcut;
     locale: string;
     projectPathStyle: PathStyle;
     dragDropWarnOutsideProject: boolean;
@@ -628,6 +631,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [providerEditingId, readFileAsDataUrl, updateProviderItem]);
 
   const [sendMode, setSendMode] = useState<SendMode>(values.sendMode);
+  const [messageSendShortcut, setMessageSendShortcut] = useState(values.messageSendShortcut);
   const [pathStyle, setPathStyle] = useState<PathStyle>(values.projectPathStyle || "absolute");
   const [dragDropWarnOutsideProject, setDragDropWarnOutsideProject] = useState<boolean>(values.dragDropWarnOutsideProject ?? true);
   const [notifications, setNotifications] = useState<NotificationPrefs>(() => normalizeNotificationPrefs(values.notifications));
@@ -789,6 +793,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setShowDarkIconOverride(false);
 
     setSendMode(values.sendMode || "write_and_enter");
+    setMessageSendShortcut(values.messageSendShortcut);
     setPathStyle(values.projectPathStyle || "absolute");
     setDragDropWarnOutsideProject(values.dragDropWarnOutsideProject ?? true);
     setLang(values.locale || "en");
@@ -2522,6 +2527,23 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             <div className="space-y-6">
               <Card>
                 <CardHeader>
+                  <CardTitle>{t("settings:messageSendShortcut.label")}</CardTitle>
+                </CardHeader>
+                <CardContent className="space-y-3">
+                  <p className="text-sm text-slate-500">{t("settings:messageSendShortcut.help")}</p>
+                  <div className="max-w-xs">
+                    <Select value={messageSendShortcut} onValueChange={(value) => setMessageSendShortcut(value === "enter" ? "enter" : "ctrl_enter")}>
+                      <SelectTrigger aria-label={t("settings:messageSendShortcut.label")}><SelectValue /></SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="ctrl_enter">{t("settings:messageSendShortcut.ctrl_enter")}</SelectItem>
+                        <SelectItem value="enter">{t("settings:messageSendShortcut.enter")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+                </CardContent>
+              </Card>
+              <Card>
+                <CardHeader>
                   <CardTitle>{t("settings:sendMode.label")}</CardTitle>
                 </CardHeader>
                 <CardContent className="space-y-3">
@@ -3326,6 +3348,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     codexAccount,
     defaultIde,
     sendMode,
+    messageSendShortcut,
     showDarkIconOverride,
     storageInfo,
     storageLoading,
@@ -3518,6 +3541,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                          env: providerEnvMap,
 	                        },
 	                        sendMode,
+	                        messageSendShortcut,
 	                        locale: lang,
 	                        projectPathStyle: pathStyle,
 	                        dragDropWarnOutsideProject,

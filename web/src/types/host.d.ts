@@ -13,6 +13,7 @@ export type ThemeSetting = 'light' | 'dark' | 'system';
 export type ProviderId = string;
 
 export type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
+export type MessageSendShortcut = "enter" | "ctrl_enter";
 
 export type ProviderItem = {
   id: ProviderId;
@@ -108,6 +109,7 @@ export type AppSettings = {
   defaultYoloForNewEngines?: boolean;
   historyRoot: string;
   sendMode?: 'write_only' | 'write_and_enter';
+  messageSendShortcut?: MessageSendShortcut;
   locale?: string;
   projectPathStyle?: 'absolute' | 'relative';
   theme?: ThemeSetting;

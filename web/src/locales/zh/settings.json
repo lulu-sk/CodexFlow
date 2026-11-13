@@ -285,11 +285,17 @@
     "toggle": "启用 codex_tui trace 日志",
     "note": "WSL 与 PowerShell 均支持，如不需要详细日志可关闭。"
   },
+  "messageSendShortcut": {
+    "label": "消息发送快捷键",
+    "help": "选择消息输入框的发送键。使用 Enter 发送时，按 Shift+Enter 换行。",
+    "ctrl_enter": "Ctrl+Enter（macOS 也支持 ⌘+Enter）",
+    "enter": "Enter"
+  },
   "sendMode": {
-    "label": "发送键行为",
+    "label": "终端接收方式",
     "write_only": "仅发送",
     "write_and_enter": "发送并确认",
-    "help": "决定按下 Enter 时仅发送还是发送并回车。"
+    "help": "选择发送时只将消息填入终端，还是填入后自动按回车提交。"
   },
   "projectPathStyle": {
     "label": "消息路径格式",

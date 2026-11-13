@@ -258,6 +258,20 @@ describe("bindHistorySessionIdToTabs", () => {
     expect(result.changed).toBe(false);
     expect(result.tabsByProject).toBe(source);
   });
+
+  it("切换会话时清除旧历史名称，保留手动名称", () => {
+    const source = {
+      project: [
+        { id: "history", historySessionId: "old", name: "旧历史标题", nameSource: "history" as const },
+        { id: "manual", historySessionId: "old", name: "手动标题", nameSource: "manual" as const },
+      ],
+    };
+    expect(bindHistorySessionIdToTabs(source, "history", "OLD", "project", "PowerShell").tabsByProject).toBe(source);
+    const changed = bindHistorySessionIdToTabs(source, "history", "new", "project", "PowerShell");
+    expect(changed.tabsByProject.project[0]).toMatchObject({ historySessionId: "new", name: "PowerShell", nameSource: "default" });
+    const manual = bindHistorySessionIdToTabs(changed.tabsByProject, "manual", "new", "project", "PowerShell");
+    expect(manual.tabsByProject.project[1]).toMatchObject({ historySessionId: "new", name: "手动标题", nameSource: "manual" });
+  });
 });
 
 describe("shouldWaitForHistorySessionBinding", () => {

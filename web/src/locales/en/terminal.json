@@ -1,7 +1,11 @@
 {
   "dirMissing": "Directory missing, unable to create console",
   "newConsole": "New Agent",
-  "inputPlaceholder": "Type a message to send (paste images, @ search files, @/ search folders, drag & drop files), press Ctrl+Enter to send",
+  "inputPlaceholder": "Type a message (paste images, @ search files, @/ search folders, drag & drop files).",
+  "inputSendHint": {
+    "ctrl_enter": "Ctrl+Enter to send, Enter for a new line.",
+    "enter": "Enter to send, Shift+Enter for a new line."
+  },
   "send": "Send",
   "schedule": {
     "title": "Schedule send",
