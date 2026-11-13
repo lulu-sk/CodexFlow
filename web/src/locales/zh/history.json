@@ -1,6 +1,11 @@
 {
   "showPanel": "显示历史",
   "hidePanel": "隐藏历史",
+  "resizeColumn": "调整项目历史列宽（双击恢复默认）",
+  "renameSession": "重命名会话",
+  "sessionTitle": "会话标题",
+  "restoreAutomaticTitle": "恢复自动标题",
+  "renameSessionFailed": "无法保存会话标题，请重试。",
   "detailTitle": "历史详情",
   "detailIndexing": "正在准备历史详情…",
   "detailPageLoading": "正在加载消息…",

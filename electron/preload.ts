@@ -691,6 +691,8 @@ contextBridge.exposeInMainWorld('host', {
     listFavorites: async () => {
       return await ipcRenderer.invoke('history.listFavorites');
     },
+    listCustomTitles: () => ipcRenderer.invoke("history.listCustomTitles"),
+    renameSession: (args: { providerId: string; id: string; title: string }) => ipcRenderer.invoke("history.renameSession", args),
     /** 通过主进程保存收藏开关并返回确认后的列表。 */
     setFavorite: async (args: { filePath: string; providerId?: string; id?: string; favorite: boolean }) => {
       return await ipcRenderer.invoke('history.setFavorite', args);

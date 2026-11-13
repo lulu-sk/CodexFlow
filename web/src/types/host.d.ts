@@ -880,6 +880,10 @@ export interface HistoryAPI {
     searchLimited?: boolean; summaryPending?: boolean; bodyStatus?: "ready" | "unavailable" | "partial"; error?: string }>;
   /** 读取历史收藏列表。 */
   listFavorites(): Promise<{ ok: boolean; items?: HistoryFavoriteEntry[]; error?: string }>;
+  /** 读取本应用内的会话别名。 */
+  listCustomTitles(): Promise<{ ok: boolean; items?: [string, string][]; error?: string }>;
+  /** 保存会话别名，空字符串恢复自动标题。 */
+  renameSession(args: { providerId: string; id: string; title: string }): Promise<{ ok: boolean; key?: string; title?: string; error?: string }>;
   /** 收藏或取消收藏一条历史，返回最新收藏列表。 */
   setFavorite(args: { filePath: string; providerId?: string; id?: string; favorite: boolean }): Promise<{ ok: boolean; items?: HistoryFavoriteEntry[]; error?: string }>;
   read(args: { filePath: string; providerId?: "codex" | "claude" | "gemini" | "antigravity" | "grok"; forceParse?: boolean }): Promise<{ id: string; title: string; date: number; messages: HistoryMessage[]; skippedLines: number; providerId?: "codex" | "claude" | "gemini" | "antigravity" | "grok" }>;

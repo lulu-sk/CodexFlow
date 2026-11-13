@@ -111,6 +111,19 @@ afterEach(async () => {
 });
 
 describe("electron/history.listHistory", () => {
+  it("启动上下文超过常规前缀时仍找到用户标题，缓存分页也保留", async () => {
+    await createHistoryListJsonlFile([
+      { timestamp: "2026-04-29T03:35:01.000Z", type: "session_meta", payload: { id: "long-preamble", cwd: "/workspace/project" } },
+      { type: "response_item", payload: { type: "message", role: "developer", content: [{ type: "input_text", text: "x".repeat(96 * 1024) }] } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "这是真实请求" }] } },
+    ]);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const sessions = await listHistory({ wslPath: "/workspace/project" });
+      expect(sessions).toHaveLength(1);
+      expect(sessions[0]).toMatchObject({ title: "这是真实请求", preview: "这是真实请求", rawDate: "2026-04-29T03:35:01.000Z" });
+    }
+  });
+
   it.each([
     ["/", "/"],
     ["C:/workspace/client", "/mnt/c/workspace/client"],

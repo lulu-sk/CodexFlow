@@ -1,6 +1,11 @@
 {
   "showPanel": "Show History",
   "hidePanel": "Hide History",
+  "resizeColumn": "Resize project history (double-click to reset)",
+  "renameSession": "Rename session",
+  "sessionTitle": "Session title",
+  "restoreAutomaticTitle": "Restore automatic title",
+  "renameSessionFailed": "Could not save the session title. Please try again.",
   "detailTitle": "History Detail",
   "detailIndexing": "Preparing history…",
   "detailPageLoading": "Loading message…",

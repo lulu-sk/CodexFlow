@@ -77,6 +77,7 @@ export type Message = {
 
 // 历史摘要前缀与缓存上限（控制内存占用）
 const SUMMARY_PREFIX_BYTES = 48 * 1024; // 仅保留文件头 48KB，用于提取 metadata / cwd 提示
+const SUMMARY_REQUEST_PREFIX_BYTES = 256 * 1024;
 const SUMMARY_THREAD_NAME_SCAN_BYTES = 8 * 1024 * 1024; // 额外扫描上限，仅用于定位 Codex thread_name_updated
 const SUMMARY_CACHE_MAX_ENTRIES = 800;
 
@@ -456,13 +457,13 @@ function extractTitleFromPrefix(prefix: string): PrefixTitleParts {
         const threadName = extractThreadNameFromRecord(obj);
         if (threadName && !out.threadName) out.threadName = threadName;
         const msg = extractMessageTextFromRecord(obj);
-        if (msg) {
+        if (msg?.role === 'user' || msg?.role === 'assistant') {
           const cand = msg.role === 'user'
             ? extractCodexRequestText(msg.text)
             : normalizeHistoryPreviewText(msg.text);
           if (!cand || looksNumericOnly(cand)) continue;
           if (msg.role === 'user' && !out.user) out.user = cand;
-          else if (!out.assistant) out.assistant = cand;
+          else if (msg.role === 'assistant' && !out.assistant) out.assistant = cand;
         }
         if (out.threadName && out.user && out.assistant) break;
       } catch { continue; }
@@ -574,10 +575,15 @@ async function resolveHistorySummaryText(
   fallbackId: string,
   providerId: ProviderId
 ): Promise<{ title: string; preview?: string }> {
-  const prefixParts = extractTitleFromPrefix(prefix);
+  let prefixParts = extractTitleFromPrefix(prefix);
   let threadName = prefixParts.threadName || '';
   if (!threadName && providerId === 'codex') {
     threadName = await scanThreadNameFromFile(filePath);
+    // shortcut: 只补读到 256 KiB；超过范围的标题等后台完整索引补齐。
+    if (!threadName && !prefixParts.user && Buffer.byteLength(prefix) >= SUMMARY_PREFIX_BYTES - 3) {
+      const extended = await readPrefixChunk(filePath, SUMMARY_REQUEST_PREFIX_BYTES).catch(() => undefined);
+      if (extended) prefixParts = extractTitleFromPrefix(extended.text);
+    }
   }
   return deriveHistorySummaryText(parsed, prefix, filePath, fallbackId, { threadName, prefixParts });
 }
@@ -604,7 +610,7 @@ type HistoryListCacheEntry = {
 
 // 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
 const PARSER_VERSION = 'v23';
-const CACHE_SCHEMA_VERSION = '2';
+const CACHE_SCHEMA_VERSION = '3';
 
 /**
  * 中文说明：按路径特征推断历史文件所属 Provider，供回退扫描阶段补齐基础元数据。

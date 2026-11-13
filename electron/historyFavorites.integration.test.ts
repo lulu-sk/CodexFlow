@@ -16,6 +16,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { getSqliteDatabaseConstructor, readAntigravityIndexedDate } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { observeHistoryFile } from "./indexer";
+import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
 
 /** 提取真实 IPC 注册语句，在隔离依赖中执行，避免测试启动 Electron 或访问本机历史。 */
 function loadHistoryHandler(channel: string, dependencies: Record<string, unknown>) {
@@ -53,6 +54,10 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
   const handler = loadHistoryHandler("history.list", {
     ensureHistoryIndexLoaded: async () => {},
     getIndexedSummaries: () => indexedSessions,
+    getIndexedCodexDisplaySummary: (item: typeof sessions[number]) => indexedSessions.find((indexed) =>
+      indexed.filePath === item.filePath && indexed.id === item.id && indexed.date === item.date),
+    historyCustomTitleKey,
+    historyCustomTitles: { read: async () => new Map() },
     isHistoryInitialSweepComplete: () => indexComplete,
     projects: { listProjectsFromStore: () => [{ wslPath: "/workspace/project" }] },
     settings: { getSettings: () => ({}) },
@@ -118,6 +123,29 @@ describe("历史收藏 IPC 集成", () => {
     const result = await handler(null, { scope: "all_sessions", limit: 1 });
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-0"]);
     expect(listHistory.mock.calls[0][1].limit).toBe(33);
+  });
+
+  it("回退补页用同版本索引标题，仍保持原分页顺序和边界", async () => {
+    const { handler, sessions, publishIndex } = createListHandler(false);
+    publishIndex([
+      { ...sessions[0], title: "完整标题", preview: "完整摘要" },
+      { ...sessions[1], title: "旧版本标题", date: sessions[1].date - 1 },
+    ] as typeof sessions, false);
+    const result = await handler(null, { scope: "all_sessions", verifyPage: true, limit: 2 });
+    expect(result.sessions.map((item: any) => item.title)).toEqual(["完整标题", sessions[1].title]);
+    expect(result.sessions[0].preview).toBe("完整摘要");
+    expect(result.nextCursor).toEqual({ ...getHistoryPageCursor(sessions[1]), fallback: true });
+  });
+
+  it("能用自定义标题搜索未翻到的会话，同时保留自动标题搜索", async () => {
+    const { handler, sessions, listHistory } = createListHandler(true, {
+      historyCustomTitles: { read: async () => new Map([["codex:session-680", "手动标题"]]) },
+    });
+    for (const query of ["手动标题", "session 680"]) {
+      const result = await handler(null, { scope: "all_sessions", query });
+      expect(result.sessions).toEqual([sessions[680]]);
+    }
+    expect(listHistory).not.toHaveBeenCalled();
   });
 
   it("冷启动分页不会被刚写入部分记录的后台索引截断", async () => {

@@ -1601,6 +1601,13 @@ export function getIndexedSummaries(): IndexSummary[] {
   return summaries;
 }
 
+/** 回退列表只复用同一物理文件和版本的完整摘要，不跨 Codex 回退版本借标题。 */
+export function getIndexedCodexDisplaySummary(item: { filePath: string; id: string; date: number }): IndexSummary | undefined {
+  const index: PersistIndex | undefined = g.__indexer?.index;
+  const summary = index?.files[canonicalKey(item.filePath)]?.summary;
+  return summary?.providerId === "codex" && summary.id === item.id && summary.date === item.date && summary.preview ? summary : undefined;
+}
+
 /**
  * 从内存索引生成 Codex 会话关系快照，避免打开删除确认时重新遍历全部 JSONL 文件。
  */
