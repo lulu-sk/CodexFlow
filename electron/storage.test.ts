@@ -23,8 +23,8 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(userDataDir, { recursive: true, force: true }); });
 
 describe("普通清缓存保护用户状态", () => {
-  it.each([true, false])("清缓存保留收藏、布局、工作区配置及浏览器本地数据，保留设置=%s", async (preserveSettings) => {
-    const names = ["projects.json", "dir-tree.json", "worktree-meta.json", "build-run.json", "history.favorites.json"];
+  it.each([true, false])("清缓存保留收藏、改名、布局、工作区配置及浏览器本地数据，保留设置=%s", async (preserveSettings) => {
+    const names = ["projects.json", "dir-tree.json", "worktree-meta.json", "build-run.json", "history.favorites.json", "history.custom-titles.json"];
     for (const name of [...names, "settings.json", "history.index.v1.json"])
       fs.writeFileSync(path.join(userDataDir, name), `fixture:${name}`, "utf8");
     fs.mkdirSync(path.join(userDataDir, "Local Storage"));

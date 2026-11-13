@@ -1,5 +1,6 @@
 {
   "searchPlaceholder": "Search projects…",
+  "resizeColumn": "Resize project list (double-click to reset)",
   "openProject": "Open Project",
   "ctxShowInExplorer": "Show in File Manager",
   "ctxReferenceInSession": "Reference in Session",

@@ -18,7 +18,7 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
@@ -34,6 +34,8 @@ import { isAntigravityIdeAnchor, readAntigravityIndexedDate, resolveAntigravityA
 import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
+import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
+import { createHistoryCustomTitleStore, HISTORY_CUSTOM_TITLES_FILE } from "./historyCustomTitles";
 import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
@@ -4641,6 +4643,8 @@ ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string }) => 
 });
 
 // History API
+const historyCustomTitles = createHistoryCustomTitleStore(path.join(app.getPath("userData"), HISTORY_CUSTOM_TITLES_FILE));
+
 ipcMain.handle('history.list', async (_e, args: {
   scope?: 'current_project' | 'project_group' | 'all_sessions';
   projectWslPath?: string;
@@ -5005,9 +5009,11 @@ ipcMain.handle('history.list', async (_e, args: {
           searchLimited: indexComplete && body?.status === "ready" && matches.length > HISTORY_SESSION_SEARCH_LIMIT,
           bodyStatus: body?.status ?? "unavailable" };
       }
+      const customTitles = await historyCustomTitles.read().catch(() => undefined);
       const matches = [];
       for (const summary of filtered) {
-        if (matchesHistorySessionSummary(summary, query)) matches.push(summary);
+        const customTitle = customTitles?.size ? customTitles.get(historyCustomTitleKey(summary)) : undefined;
+        if (matchesHistorySessionSummary(summary, query, customTitle)) matches.push(summary);
         if (matches.length > HISTORY_SESSION_SEARCH_LIMIT) break;
       }
       return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT), searchLimited: matches.length > HISTORY_SESSION_SEARCH_LIMIT,
@@ -5061,9 +5067,32 @@ ipcMain.handle('history.list', async (_e, args: {
     if (recoveryRequested) return { ok: true, sessions: [] };
     const fallback = await perfLogger.time('history.list.fallback', async () => await collectFallbackSummaries());
     const page = paginate(fallback);
-    return { ok: true, ...page, matchedSession, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
+    // 磁盘补页只读取有限的前缀；同一文件版本已有完整摘要时，保留它的标题和预览。
+    const sessions = page.sessions.map((item) => {
+      const indexed = item.providerId === "codex" ? getIndexedCodexDisplaySummary(item) : undefined;
+      return indexed ? { ...item, title: indexed.title, preview: indexed.preview } : item;
+    });
+    return { ok: true, sessions, matchedSession, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
   } catch (e: any) {
     return { ok: false, error: String(e) };
+  }
+});
+
+/** 读取本应用的历史别名，不访问会话文件。 */
+ipcMain.handle("history.listCustomTitles", async () => {
+  try {
+    return { ok: true, items: Array.from(await historyCustomTitles.read()) };
+  } catch (error) {
+    return { ok: false, error: String(error) };
+  }
+});
+
+/** 仅更新当前实例自己的历史别名文件。 */
+ipcMain.handle("history.renameSession", async (_event, args: Parameters<typeof historyCustomTitles.rename>[0]) => {
+  try {
+    return { ok: true, ...await historyCustomTitles.rename(args) };
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 });
 

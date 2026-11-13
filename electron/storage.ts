@@ -9,6 +9,7 @@ import { spawn } from 'node:child_process';
 import { app, session, BrowserWindow, webContents } from 'electron';
 import type { Session } from 'electron';
 import { getBaseUserDataDir } from './featureFlags';
+import { HISTORY_CUSTOM_TITLES_FILE } from './historyCustomTitles';
 
 type AppDataInfo = {
   ok: boolean;
@@ -765,6 +766,7 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   preserveNames.add('build-run.json');
   preserveNames.add('worktree-meta.json');
   preserveNames.add('history.favorites.json');
+  preserveNames.add(HISTORY_CUSTOM_TITLES_FILE);
   preserveNames.add('Local Storage');
   preserveNames.add('debug.config.jsonc');
   if (options.preserveSettings !== false) {

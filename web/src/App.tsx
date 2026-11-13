@@ -5,6 +5,8 @@ import { filterHistoryMessages as filterIndexedHistoryMessages } from "@/feature
 import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/history/use-indexed-history-detail";
 import { IndexedHistoryBodyProvider, IndexedHistoryRow } from "@/features/history/indexed-history-body";
 import { HistoryContentLoading } from "@/features/history/history-content-loading";
+import { AppSidebarColumn } from "@/components/app-sidebar-column";
+import { HistoryRenameDialog } from "@/components/history/history-rename-dialog";
 import { readHistoryReadingAnchor, saveHistoryReadingAnchor } from "@/features/history/reading-anchor";
 import { HistoryDiffStateProvider } from "@/features/history/history-diff-state";
 import React, { useCallback, useDeferredValue, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -132,6 +134,7 @@ import HistoryCopyButton from "@/components/history/history-copy-button";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { normalizeHistoryImageContent } from "../../electron/agentSessions/shared/historyImagePath";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
+import { historyCustomTitleKey, historySessionLabel } from "../../electron/agentSessions/shared/sessionLabel";
 import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor } from "../../electron/agentSessions/shared/sessionPagination";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
@@ -6097,6 +6100,29 @@ export default function CodexFlowManagerUI() {
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [expandedHistoryAgentTrees, setExpandedHistoryAgentTrees] = useState<Record<string, boolean>>({});
   const [historyCtxMenu, setHistoryCtxMenu] = useState<{ show: boolean; x: number; y: number; item: HistorySession | null; groupKey: string | null }>({ show: false, x: 0, y: 0, item: null, groupKey: null });
+  const [historyRenameTarget, setHistoryRenameTarget] = useState<HistorySession | null>(null);
+  const [historyCustomTitles, setHistoryCustomTitles] = useState<ReadonlyMap<string, string>>(() => new Map());
+  useEffect(() => {
+    let cancelled = false;
+    void window.host.history.listCustomTitles?.().then((result) => {
+      if (!cancelled && result.ok && result.items) setHistoryCustomTitles(new Map(result.items));
+    }).catch((error) => console.warn("history custom titles failed", error));
+    return () => { cancelled = true; };
+  }, []);
+
+  /** 保存后只更新当前别名和摘要搜索，避免重载分页、正文或虚拟列表。 */
+  const renameHistorySession = async (session: HistorySession, title: string): Promise<void> => {
+    const result = await window.host.history.renameSession({ providerId: session.providerId, id: session.id, title });
+    if (!result.ok || !result.key || result.title === undefined) throw new Error(result.error || "history rename failed");
+    const { key, title: savedTitle } = result;
+    setHistoryCustomTitles((current) => {
+      const next = new Map(current);
+      if (savedTitle) next.set(key, savedTitle);
+      else next.delete(key);
+      return next;
+    });
+    setHistorySearchRevision((revision) => revision + 1);
+  };
   const historyCtxMenuRef = useRef<HTMLDivElement | null>(null);
   // 历史删除确认（应用内对话框，替代 window.confirm，避免同步阻塞导致的焦点/指针异常）
   const [confirmDelete, setConfirmDelete] = useState<{
@@ -6473,7 +6499,7 @@ export default function CodexFlowManagerUI() {
     return {
       providerId: (it?.providerId === "claude" || it?.providerId === "gemini" || it?.providerId === "antigravity" || it?.providerId === "grok") ? it.providerId : "codex",
       id: String(it?.id || ""),
-      title: typeof it?.rawDate === "string" ? String(it.rawDate) : String(it?.title || ""),
+      title: typeof it?.title === "string" ? it.title : "",
       date: normalizeMsToIso(it?.date),
       pageDate: typeof it?.date === "number" ? it.date : undefined,
       rawDate: (typeof it?.rawDate === "string" ? it.rawDate : undefined),
@@ -14991,7 +15017,7 @@ export default function CodexFlowManagerUI() {
       if (!historySearchText) return historySessions;
       const summary = activeHistorySearch?.sessions || [];
       const local = activeHistorySearch?.summaryPending
-        ? historySessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT).filter((item) => matchesHistorySessionSummary(item, historySearchText)) : [];
+        ? historySessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT).filter((item) => matchesHistorySessionSummary(item, historySearchText, historyCustomTitles.get(historyCustomTitleKey(item)))) : [];
       if (!activeHistoryBodySearch?.sessions.length && !local.length) return summary;
       const matches = new Map<string, HistorySession>();
       for (const session of activeHistoryBodySearch?.sessions || []) matches.set(historySessionKey(session), session);
@@ -14999,7 +15025,7 @@ export default function CodexFlowManagerUI() {
       for (const session of summary) matches.set(historySessionKey(session), session);
       return Array.from(matches.values()).sort(compareHistorySessions);
     },
-    [historySessions, historySearchText, activeHistorySearch, activeHistoryBodySearch, HISTORY_PAGE_INITIAL_LIMIT],
+    [historySessions, historySearchText, activeHistorySearch, activeHistoryBodySearch, HISTORY_PAGE_INITIAL_LIMIT, historyCustomTitles],
   );
   // 仅看收藏时再做一次本地过滤，覆盖取消收藏后的即时移除。
   const visibleHistorySessions = useMemo(
@@ -15122,7 +15148,7 @@ export default function CodexFlowManagerUI() {
   const HistorySidebar = (
     <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60">
       {/* Header with enhanced modern styling */}
-      <div className="flex min-w-0 items-center justify-between border-b border-slate-100 px-3 pb-5 pt-3 dark:border-slate-700/50">
+      <div className="flex min-w-0 items-center justify-between border-b border-slate-100 pl-3 pr-16 pb-5 pt-3 dark:border-slate-700/50">
         <div className="flex min-w-0 items-center gap-2 font-medium">
           <HistoryIcon className="h-4 w-4 shrink-0" />
           <span className="truncate">{t('history:panelTitle')}</span>
@@ -15309,7 +15335,7 @@ export default function CodexFlowManagerUI() {
               const anchor = historySessionDate(s);
               const absoluteLabel = anchor ? formatAsLocal(anchor) : timeFromFilename(s.filePath);
               const active = selectedHistoryId === s.id;
-              const previewSource = s.preview || s.title || s.filePath || '';
+              const previewSource = historySessionLabel(s, historyCustomTitles.get(historyCustomTitleKey(s))) || s.filePath || '';
               const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
               const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
               const relationship = s.providerId === "codex" ? s.codexRelationship : undefined;
@@ -15319,13 +15345,13 @@ export default function CodexFlowManagerUI() {
               const parentId = String(relationship?.parentThreadId || "").trim().toLowerCase();
               const parentSession = parentId ? historySessionById.get(parentId) : undefined;
               const parentLabel = parentSession
-                ? (parentSession.preview || parentSession.title || parentSession.id)
+                ? (historySessionLabel(parentSession, historyCustomTitles.get(historyCustomTitleKey(parentSession))) || parentSession.id)
                 : (parentId ? `…${parentId.slice(-8)}` : "");
               const fromParentText = depth === 0 && relationship?.kind === "subagent" && parentLabel
                 ? String(t('history:fromParent', { parent: parentLabel }))
                 : "";
               const tooltip = [absoluteLabel, projectMatch?.projectName, previewSource].filter(Boolean).join('  ');
-              const itemClass = `min-w-0 flex-1 overflow-hidden rounded px-2 py-0.5 text-left text-xs border outline-none focus:outline-none ${
+              const itemClass = `min-w-0 flex-1 overflow-hidden rounded px-2 py-0.5 text-left text-xs border outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)] ${
                 active
                   ? 'bg-slate-200 border-slate-300 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100'
                   : 'bg-transparent border-transparent text-slate-800 dark:text-slate-200 hover:bg-slate-100 hover:border-slate-200 dark:hover:bg-slate-900/40 dark:hover:border-slate-700'
@@ -15357,6 +15383,11 @@ export default function CodexFlowManagerUI() {
                   data-cf-history-row-id={s.id}
                   data-cf-history-group-key={g.key}
                   onClick={() => openHistorySidebarSession(s, g.key)}
+                  onKeyDown={(e) => {
+                    if (e.key !== "F2" || e.repeat) return;
+                    e.preventDefault();
+                    setHistoryRenameTarget(s);
+                  }}
                   onContextMenu={(e) => { e.preventDefault(); setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
                   onMouseEnter={() => { hoveredHistoryShortcutRef.current = { item: s, groupKey: g.key }; }}
                   onMouseLeave={() => {
@@ -15614,6 +15645,12 @@ export default function CodexFlowManagerUI() {
 
   return (
     <TooltipProvider>
+      {historyRenameTarget && <HistoryRenameDialog
+        currentTitle={historyCustomTitles.get(historyCustomTitleKey(historyRenameTarget))}
+        automaticTitle={historySessionLabel(historyRenameTarget)}
+        onClose={() => setHistoryRenameTarget(null)}
+        onSave={(title) => renameHistorySession(historyRenameTarget, title)}
+      />}
       {scheduleDialog && <ScheduleMessageDialog key={scheduleDialog.id || scheduleDialog.input.tabId} input={scheduleDialog.input} editing={!!scheduleDialog.id} onClose={() => setScheduleDialog(null)} onSubmit={saveScheduledMessage} />}
       {isDetachedTabWindow ? (
         <div className="grid h-screen min-h-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-white/60 dark:bg-slate-900/40 dark:text-slate-100">
@@ -15624,8 +15661,8 @@ export default function CodexFlowManagerUI() {
         </div>
       ) : (
         <>
-          <div className={`grid h-screen min-h-0 grid-rows-[minmax(0,1fr)] overflow-hidden ${showHistoryPanel ? 'grid-cols-[222px_minmax(0,1fr)_240px]' : 'grid-cols-[222px_minmax(0,1fr)]'}`}>
-            {Sidebar}
+          <div className={`grid h-screen min-h-0 grid-rows-[minmax(0,1fr)] overflow-hidden ${showHistoryPanel ? 'grid-cols-[auto_minmax(0,1fr)_auto]' : 'grid-cols-[auto_minmax(0,1fr)]'}`}>
+            <AppSidebarColumn side="left" label={String(t("projects:resizeColumn"))}>{Sidebar}</AppSidebarColumn>
             <div className="grid h-full min-w-0 grid-rows-[auto_1fr] bg-white/60 min-h-0 overflow-hidden dark:bg-slate-900/40 dark:text-slate-100">
               {TopBar}
               {selectedProject || centerMode === 'history' ? (
@@ -15698,7 +15735,7 @@ export default function CodexFlowManagerUI() {
                 <EmptyState onCreate={() => { try { openProjectPicker(); } catch {} }} />
               )}
             </div>
-            {showHistoryPanel && HistorySidebar}
+            {showHistoryPanel && <AppSidebarColumn side="right" label={String(t("history:resizeColumn"))}>{HistorySidebar}</AppSidebarColumn>}
           </div>
 
           <div className="fixed right-4 top-3 z-40">
@@ -15777,6 +15814,15 @@ export default function CodexFlowManagerUI() {
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={() => {
+                    setHistoryRenameTarget(historyCtxMenu.item);
+                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
+                  }}
+                >
+                  <FilePenLine className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("history:renameSession")} (F2)
+                </button>
+                <button
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
+                  onClick={() => {
                     const it = historyCtxMenu.item;
                     setHistoryCtxMenu((m) => ({ ...m, show: false }));
                     void toggleHistoryFavorite(it);
@@ -15846,7 +15892,7 @@ export default function CodexFlowManagerUI() {
                 openHistoryDeleteConfirm(it, key);
               }}
             >
-              <Trash2 className="h-4 w-4" /> {t('history:deleteToTrash')} (D)
+              <Trash2 className="h-4 w-4" /> {t('history:deleteToTrash')} (DEL)
             </button>
           </div>
         </div>

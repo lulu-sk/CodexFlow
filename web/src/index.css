@@ -1524,6 +1524,40 @@ body {
   background: linear-gradient(180deg, color-mix(in oklab, var(--cf-git-panel-elevated) 98%, transparent) 0%, color-mix(in oklab, var(--cf-git-panel) 94%, transparent) 100%);
 }
 
+.cf-app-column-handle::after {
+  position: absolute;
+  inset-block: 0;
+  left: 50%;
+  width: 1px;
+  content: "";
+  background: var(--cf-border-strong);
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.cf-app-column-handle:is(:hover, :focus-visible, [data-dragging])::after {
+  opacity: 1;
+}
+
+.cf-app-column-handle[data-dragging]::after {
+  background: color-mix(in oklab, var(--cf-border-strong) 85%, var(--cf-text-primary));
+  transition: none;
+}
+
+.cf-app-column-handle:focus-visible:not([data-dragging])::after {
+  inset-block: calc(50% - 16px);
+  left: calc(50% - 1px);
+  width: 2px;
+  border-radius: 1px;
+  background: var(--cf-text-secondary);
+}
+
+body:has(.cf-app-column-handle[data-dragging]),
+body:has(.cf-app-column-handle[data-dragging]) * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
 .cf-git-splitter > div {
   background: var(--cf-git-panel-line);
 }

@@ -7,9 +7,9 @@ export const HISTORY_SESSION_SEARCH_LIMIT = 300;
 export function matchesHistorySessionSummary(session: {
   title: string; filePath?: string; preview?: string; rawDate?: string;
   codexRelationship?: { agentNickname?: string; agentRole?: string };
-}, query: string): boolean {
+}, query: string, customTitle?: string): boolean {
   const pathQuery = query.replace(/\\/g, "/").replace(/\/+$/, "");
-  return [session.title, session.filePath, session.preview, session.rawDate].some((field) => {
+  return [customTitle, session.title, session.filePath, session.preview, session.rawDate].some((field) => {
     const text = (field || "").toLowerCase();
     return text.includes(query) || (!!pathQuery && text.replace(/\\/g, "/").includes(pathQuery));
   }) || [session.codexRelationship?.agentNickname, session.codexRelationship?.agentRole]

@@ -1,5 +1,6 @@
 {
   "searchPlaceholder": "搜索项目…",
+  "resizeColumn": "调整项目列表列宽（双击恢复默认）",
   "openProject": "打开项目",
   "ctxShowInExplorer": "在文件管理器中显示",
   "ctxReferenceInSession": "在会话中引用",
