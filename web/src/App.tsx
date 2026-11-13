@@ -86,7 +86,7 @@ import { TerminalPasteError, isGeminiLikeProvider, isGeminiProvider, writeBracke
 import { ScheduleMessageDialog } from "@/features/scheduled-messages/schedule-message-dialog";
 import { ScheduledMessageList } from "@/features/scheduled-messages/scheduled-message-list";
 import { useScheduledMessages } from "@/features/scheduled-messages/use-scheduled-messages";
-import type { ScheduledMessage, ScheduledMessageInput } from "@/types/host";
+import type { MessageSendShortcut, ScheduledMessage, ScheduledMessageInput } from "@/types/host";
 import { oscBufferDefaults, trimOscBuffer } from "@/lib/oscNotificationBuffer";
 import { collectRetainedAgentTurnTabIds, pruneAgentTurnHistory, pruneAgentTurnTimers } from "@/lib/agent-turn-timer";
 import { createConsoleInputStore } from "@/lib/console-input-store";
@@ -142,7 +142,7 @@ import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type Hist
 import { HistoryActivityDisclosure, useHistoryActivityScrollAnchor } from "@/features/history/history-activity-disclosure";
 import { useHistoryDetailBottomFollow } from "@/features/history/use-history-detail-bottom-follow";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab, shouldWaitForHistorySessionBinding } from "@/features/history/session-binding";
-import { useAgentTabTitles } from "@/features/history/use-agent-tab-titles";
+import { applyHistoryTabTitle, historyTabTitle, useAgentTabTitles } from "@/features/history/use-agent-tab-titles";
 import { lookupHistoryWithStableContext } from "@/features/history/session-lookup";
 import { shouldMergeHistoryPrefetchIntoVisibleList } from "@/features/history/prefetch-visibility";
 import {
@@ -257,6 +257,7 @@ import {
 } from "@/lib/tab-window";
 
 const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
+const MESSAGE_SEND_SHORTCUT_STORAGE_KEY = "codexflow.messageSendShortcut";
 const HISTORY_DETAIL_LAYOUT_STORAGE_KEY = "codexflow.historyDetailLayout.v1";
 import {
   clearRendererDraftRecovery,
@@ -2056,11 +2057,13 @@ export default function CodexFlowManagerUI() {
       delete historyMatchByTabRef.current[safeTabId];
     }
     agentSessionIdByTabRef.current[safeTabId] = safeSessionId;
+    const env = tabExecEnvByTabRef.current[safeTabId];
     const result = bindHistorySessionIdToTabs(
       tabsByProjectRef.current,
       safeTabId,
       safeSessionId,
       tabProjectRef.current[safeTabId],
+      env?.terminal === "wsl" && env.distro ? env.distro : toShellLabel(env?.terminal ?? "wsl"),
     );
     if (!result.projectId) return false;
     tabProjectRef.current[safeTabId] = result.projectId;
@@ -6102,10 +6105,14 @@ export default function CodexFlowManagerUI() {
   const [historyCtxMenu, setHistoryCtxMenu] = useState<{ show: boolean; x: number; y: number; item: HistorySession | null; groupKey: string | null }>({ show: false, x: 0, y: 0, item: null, groupKey: null });
   const [historyRenameTarget, setHistoryRenameTarget] = useState<HistorySession | null>(null);
   const [historyCustomTitles, setHistoryCustomTitles] = useState<ReadonlyMap<string, string>>(() => new Map());
+  const historyCustomTitlesRef = useRef(historyCustomTitles);
   useEffect(() => {
     let cancelled = false;
     void window.host.history.listCustomTitles?.().then((result) => {
-      if (!cancelled && result.ok && result.items) setHistoryCustomTitles(new Map(result.items));
+      if (!cancelled && result.ok && result.items) {
+        historyCustomTitlesRef.current = new Map(result.items);
+        setHistoryCustomTitles(historyCustomTitlesRef.current);
+      }
     }).catch((error) => console.warn("history custom titles failed", error));
     return () => { cancelled = true; };
   }, []);
@@ -6115,10 +6122,21 @@ export default function CodexFlowManagerUI() {
     const result = await window.host.history.renameSession({ providerId: session.providerId, id: session.id, title });
     if (!result.ok || !result.key || result.title === undefined) throw new Error(result.error || "history rename failed");
     const { key, title: savedTitle } = result;
-    setHistoryCustomTitles((current) => {
-      const next = new Map(current);
-      if (savedTitle) next.set(key, savedTitle);
-      else next.delete(key);
+    const titles = new Map(historyCustomTitlesRef.current);
+    if (savedTitle) titles.set(key, savedTitle);
+    else titles.delete(key);
+    historyCustomTitlesRef.current = titles;
+    setHistoryCustomTitles(titles);
+    const tabTitle = historyTabTitle(session, savedTitle);
+    setTabsByProject((current) => {
+      let next = current;
+      for (const [projectId, list] of Object.entries(current)) {
+        const updated = list.map((tab) => applyHistoryTabTitle(tab, session, tabTitle));
+        if (updated.some((tab, index) => tab !== list[index])) {
+          if (next === current) next = { ...current };
+          next[projectId] = updated;
+        }
+      }
       return next;
     });
     setHistorySearchRevision((revision) => revision + 1);
@@ -7458,6 +7476,16 @@ export default function CodexFlowManagerUI() {
   // 实验性：是否允许多实例（Profile）（需要重启后生效）
   const [multiInstanceEnabled, setMultiInstanceEnabled] = useState<boolean>(false);
   const [sendMode, setSendMode] = useState<'write_only' | 'write_and_enter'>("write_and_enter");
+  const [messageSendShortcut, setMessageSendShortcut] = useState<MessageSendShortcut>("ctrl_enter");
+  useEffect(() => {
+    /** 已分离的终端窗口也要立即使用同一套发送按键。 */
+    const syncShortcut = (event: StorageEvent) => {
+      if (event.key === MESSAGE_SEND_SHORTCUT_STORAGE_KEY)
+        setMessageSendShortcut(event.newValue === "enter" ? "enter" : "ctrl_enter");
+    };
+    window.addEventListener("storage", syncShortcut);
+    return () => window.removeEventListener("storage", syncShortcut);
+  }, []);
   // 项目内路径样式：absolute=全路径；relative=相对路径（默认全路径）
   const [projectPathStyle, setProjectPathStyle] = useState<'absolute' | 'relative'>('absolute');
   // 拖拽：目录外资源提醒（默认开启）
@@ -8793,6 +8821,7 @@ export default function CodexFlowManagerUI() {
           setCodexCmd(codexResolved.startupCmd || legacyCodexCmd);
           void notifyRuntimeEnvRepair((s as any)._runtimeEnvRepair);
           setSendMode(s.sendMode || 'write_and_enter');
+          setMessageSendShortcut(s.messageSendShortcut ?? "ctrl_enter");
           setProjectPathStyle((s as any).projectPathStyle || 'absolute');
           setDragDropWarnOutsideProject(((s as any)?.dragDrop?.warnOutsideProject) !== false);
           const nextThemeSetting = normalizeThemeSetting((s as any).theme);
@@ -14322,6 +14351,7 @@ export default function CodexFlowManagerUI() {
                 >
                   <TabsTrigger
                     value={tab.id}
+                    title={editingTabId === tab.id ? undefined : tab.name}
                     compact
                     className="flex-1 min-w-0 items-center gap-2 px-2 pr-6"
                     onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); startEditTab(tab.id, tab.name); }}
@@ -14465,7 +14495,7 @@ export default function CodexFlowManagerUI() {
             const isInputClosing = !!inputFullscreenClosingTabs[tab.id];
             const showFullscreenInput = isInputFullscreen || isInputClosing;
             const fullscreenState = isInputClosing ? "closing" : "open";
-            const inputPlaceholder = t('terminal:inputPlaceholder') as string;
+            const inputPlaceholder = `${t("terminal:inputPlaceholder")} ${t(`terminal:inputSendHint.${messageSendShortcut}`)}`;
             const sendLabel = t('terminal:send') as string;
             const scheduleButton = (
               <Button variant="secondary" size="icon" aria-label={t("terminal:schedule.title")} title={t("terminal:schedule.title")} disabled={!(draftByTab[tab.id] || "").trim() && !(chipsByTab[tab.id] || []).length || !ptyByTab[tab.id]} onClick={() => openScheduleDialog(tab.id)} className="h-8 w-8 rounded-full shadow-sm">
@@ -14534,7 +14564,8 @@ export default function CodexFlowManagerUI() {
                               onWarnOutsideProjectDropChange={updateWarnOutsideProjectDrop}
                               runEnv={tabExecEnv.terminal}
                               multiline
-                              onKeyDown={(e: any) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { void sendCommand(); e.preventDefault(); } }}
+                               submitShortcut={messageSendShortcut}
+                               onSubmitShortcut={() => { void sendCommand(); }}
                               className="flex flex-1 flex-col min-h-[24rem] overflow-auto h-full"
                               balancedScrollbarGutter
                               draftInputClassName="flex-1 min-h-[18rem]"
@@ -14589,7 +14620,8 @@ export default function CodexFlowManagerUI() {
                             onWarnOutsideProjectDropChange={updateWarnOutsideProjectDrop}
                             runEnv={tabExecEnv.terminal}
                             multiline
-                            onKeyDown={(e: any) => { if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { void sendCommand(); e.preventDefault(); } }}
+                             submitShortcut={messageSendShortcut}
+                             onSubmitShortcut={() => { void sendCommand(); }}
                             stableLayout
                             className="flex flex-1 min-h-0 flex-col overflow-hidden"
                           />
@@ -14628,13 +14660,6 @@ export default function CodexFlowManagerUI() {
     </div>
   );
 
-	  const findSessionForFile = (filePath?: string): HistorySession | undefined => {
-	    if (!filePath) return undefined;
-	    const direct = historySessions.find((x) => x.filePath === filePath);
-	    if (direct) return direct;
-	    return historySessions.find((x) => x.id === filePath);
-	  };
-
 	  /**
 	   * 从历史会话中解析出稳定的 ProviderId（避免脏数据导致分支异常）。
 	   */
@@ -14648,18 +14673,15 @@ export default function CodexFlowManagerUI() {
 	   * 获取“继续对话”应使用的执行环境：始终以该会话所属 Provider 的记忆环境为准。
 	   * 说明：这里不读取当前 activeProviderId / terminalMode，避免切换引擎后误用环境。
 	   */
-	  const resolveResumeEnv = (filePath?: string, preferredSession?: HistorySession | null): { session?: HistorySession; providerId: HistorySession["providerId"]; env: Required<ProviderEnv> } => {
-	    const session = preferredSession ?? findSessionForFile(filePath);
-	    const providerId = resolveHistoryProviderId(session ?? null);
-	    return { session: session ?? undefined, providerId, env: getProviderEnv(providerId) };
+	  const resolveResumeEnv = (session?: HistorySession | null): Required<ProviderEnv> => {
+	    return getProviderEnv(resolveHistoryProviderId(session));
 	  };
 
 	  /**
 	   * 获取“继续对话（外部）”按钮显示用的环境文案（保证与实际执行环境一致）。
 	   */
-	  const resolveResumeShellLabel = (filePath?: string, preferredSession?: HistorySession | null): ShellLabel => {
-	    const { env } = resolveResumeEnv(filePath, preferredSession);
-	    return toShellLabel(env.terminal as any);
+	  const resolveResumeShellLabel = (session?: HistorySession | null): ShellLabel => {
+	    return toShellLabel(resolveResumeEnv(session).terminal);
 	  };
 
 	  /**
@@ -14670,9 +14692,8 @@ export default function CodexFlowManagerUI() {
 	   * - Antigravity：优先 --conversation <conversationId>
 	   * - Grok：优先 --resume <sessionId>，缺失则 --continue
 	   */
-	  const buildResumeStartup = (filePath: string, mode: TerminalMode, options?: { forceLegacyCli?: boolean }): ResumeStartup => {
-	    const session = findSessionForFile(filePath);
-	    const providerId = resolveHistoryProviderId(session ?? null);
+	  const buildResumeStartup = (session: HistorySession, filePath: string, mode: TerminalMode, options?: { forceLegacyCli?: boolean }): ResumeStartup => {
+	    const providerId = resolveHistoryProviderId(session);
 
 	    // ---- Claude ----
 	    if (providerId === "claude") {
@@ -14689,7 +14710,7 @@ export default function CodexFlowManagerUI() {
       const sessionId = String(session?.resumeId || baseName || "").trim() || null;
       const providerCmd = resolveProvider(providerItemById["claude"] ?? { id: "claude" }).startupCmd || "claude";
       const startupCmd = buildClaudeResumeStartupCmd({ cmd: providerCmd, terminalMode: mode, sessionId });
-      return { providerId: "claude", startupCmd, session, resumeLabel: sessionId || "continue" };
+      return { providerId: "claude", startupCmd, session, sessionId, resumeLabel: sessionId || "continue" };
     }
 
     // ---- Gemini ----
@@ -14777,30 +14798,23 @@ export default function CodexFlowManagerUI() {
 	    return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
 	  };
 
-  const isLegacyHistory = (filePath?: string): boolean => {
-    if (!filePath) return false;
-    const session = findSessionForFile(filePath);
-	    return (session?.resumeMode || 'unknown') === 'legacy';
-	  };
-
 	  /**
 	   * 执行“继续对话”。注意：执行环境必须由调用方显式传入（通常来自会话所属 Provider 的记忆环境）。
 	   */
-	  const executeResume = async (filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project): Promise<boolean> => {
+	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project): Promise<boolean> => {
 	    try {
 	      if (!filePath || !targetProject) return false;
         const requestedExecEnv: Required<ProviderEnv> = {
           terminal: normalizeTerminalMode(execEnv.terminal),
           distro: String(execEnv.distro || wslDistro || "").trim(),
         };
-        const resumeSession = findSessionForFile(filePath);
-        const resumeProviderId = resolveHistoryProviderId(resumeSession ?? null);
+        const resumeProviderId = resolveHistoryProviderId(session);
         const visibleExecEnv = await resolveVisibleProviderEnv(resumeProviderId, requestedExecEnv, { persist: true });
         const envChanged = visibleExecEnv.terminal !== requestedExecEnv.terminal
           || String(visibleExecEnv.distro || "").toLowerCase() !== String(requestedExecEnv.distro || "").toLowerCase();
         if (envChanged)
           await notifyRuntimeEnvFallback({ providerId: resumeProviderId, from: requestedExecEnv, to: visibleExecEnv, source: "historyResume" });
-	      const { providerId, startupCmd, session, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(filePath, visibleExecEnv.terminal as any, { forceLegacyCli });
+	      const { providerId, startupCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
         const cliReady = await checkProviderCliBeforeLaunch(providerId, visibleExecEnv, buildProviderBaseStartupCmd(providerId));
         if (!cliReady) return false;
 	      try {
@@ -14811,10 +14825,9 @@ export default function CodexFlowManagerUI() {
 	        await (window as any).host?.utils?.perfLog?.(`${base}${extra}`);
 	      } catch {}
 	      if (mode === 'internal') {
-	        const tabName = buildConsoleTabNameForEnv(visibleExecEnv, targetProject.id);
         const tab: ConsoleTab = {
           id: uid(),
-          name: String(tabName),
+          name: buildConsoleTabNameForEnv(visibleExecEnv, targetProject.id),
           nameSource: "default",
           providerId,
           windowId: currentWindowId,
@@ -14857,6 +14870,12 @@ export default function CodexFlowManagerUI() {
           console.warn('executeResume failed', err);
           alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
           return false;
+        }
+        // 保留发给 CLI 的环境标签，只给界面上的标签页赋历史名称。
+        const historyTitle = historyTabTitle(session, historyCustomTitlesRef.current.get(historyCustomTitleKey(session)));
+        if (historyTitle) {
+          tab.name = historyTitle;
+          tab.nameSource = "history";
         }
         if (tab.historySessionId) agentSessionIdByTabRef.current[tab.id] = tab.historySessionId;
         registerTabProject(tab.id, targetProject.id);
@@ -14910,17 +14929,18 @@ export default function CodexFlowManagerUI() {
     }
 	  };
 
-	  const requestResume = async (filePath?: string, mode: ResumeExecutionMode = 'internal', options?: { skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'prompt' | 'ok' | 'blocked-shell' | 'error'> => {
+	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'prompt' | 'ok' | 'blocked-shell' | 'error'> => {
+	    const filePath = session.filePath;
 	    if (!filePath) return 'error';
       const resumeRequestKey = `${mode}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
       if (pendingResumeRequestKeysRef.current.has(resumeRequestKey))
         return 'ok';
       pendingResumeRequestKeysRef.current.add(resumeRequestKey);
       try {
-	    const { session, env } = resolveResumeEnv(filePath);
-	    const sessionMode = session?.resumeMode || 'unknown';
+	    const env = resolveResumeEnv(session);
+	    const isLegacy = session.resumeMode === 'legacy';
 	    const allowSelectedProjectFallback = historyScopeDescriptor.effectiveScope === 'current_project';
-	    const enforceShell = sessionMode !== 'legacy' && !options?.forceLegacyCli;
+	    const enforceShell = !isLegacy && !options?.forceLegacyCli;
 	    if (enforceShell) {
 	      const sessionShell = session?.runtimeShell === 'windows' ? 'windows' : (session?.runtimeShell === 'wsl' ? 'wsl' : null);
 	      if (sessionShell) {
@@ -14933,12 +14953,12 @@ export default function CodexFlowManagerUI() {
 	        }
 	      }
 	    }
-	    const needPrompt = !options?.forceLegacyCli && !options?.skipPrompt && isLegacyHistory(filePath);
+	    const needPrompt = !options?.forceLegacyCli && !options?.skipPrompt && isLegacy;
 	    if (needPrompt) {
-	      setLegacyResumePrompt({ filePath, mode });
+	      setLegacyResumePrompt({ session, mode });
 	      return 'prompt';
 		    }
-	      const { project, projectMatch } = await resolveHistoryActionTargetAsync(filePath, session ?? null, {
+	      const { project, projectMatch } = await resolveHistoryActionTargetAsync(filePath, session, {
 	        allowSelectedProjectFallback,
 	      });
 	      if (!project) {
@@ -14950,8 +14970,8 @@ export default function CodexFlowManagerUI() {
 	        return 'error';
 	      }
 	      if (projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
-	    const useLegacy = !!options?.forceLegacyCli || isLegacyHistory(filePath);
-	    const ok = await executeResume(filePath, mode, env, useLegacy, project);
+	    const useLegacy = !!options?.forceLegacyCli || isLegacy;
+	    const ok = await executeResume(session, filePath, mode, env, useLegacy, project);
 	    return ok ? 'ok' : 'error';
       } finally {
         pendingResumeRequestKeysRef.current.delete(resumeRequestKey);
@@ -14968,11 +14988,11 @@ export default function CodexFlowManagerUI() {
     const payload = legacyResumePrompt;
     setLegacyResumeLoading(true);
     try {
-      const status = await requestResume(payload.filePath, payload.mode, { skipPrompt: true, forceLegacyCli: true });
+      const status = await requestResume(payload.session, payload.mode, { skipPrompt: true, forceLegacyCli: true });
       if (status === 'blocked-shell') return;
 	      if (status === 'error') {
 	        if (payload.mode === 'external') {
-	          const env = resolveResumeShellLabel(payload.filePath);
+	          const env = resolveResumeShellLabel(payload.session);
 	          setBlockingNotice({ type: 'external-console', env });
 	        } else {
 	          console.warn('legacy resume failed');
@@ -15715,12 +15735,11 @@ export default function CodexFlowManagerUI() {
                       dumpOverlayDiagnostics('onBack.afterFocus');
                     });
                   } catch {}
-	                }} onResume={(fp) => requestResume(fp, 'internal')} getResumeShellLabel={resolveResumeShellLabel} onResumeExternal={async (filePath?: string) => {
+	                }} onResume={(session) => requestResume(session, 'internal')} getResumeShellLabel={resolveResumeShellLabel} onResumeExternal={async (session) => {
 	                  try {
-	                    if (!filePath) return;
-	                    const status = await requestResume(filePath, 'external');
+	                    const status = await requestResume(session, 'external');
 	                    if (status === 'error') {
-	                      const env = resolveResumeShellLabel(filePath);
+	                      const env = resolveResumeShellLabel(session);
 	                      setBlockingNotice({ type: 'external-console', env });
 	                    }
 	                  } catch (e) {
@@ -15766,29 +15785,27 @@ export default function CodexFlowManagerUI() {
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={async () => {
                     const it = historyCtxMenu.item;
-                    const filePath = it?.filePath;
                     setHistoryCtxMenu((m) => ({ ...m, show: false }));
-                    if (!filePath) return;
+                    if (!it?.filePath) return;
                     try {
-                      await requestResume(filePath, 'internal');
+                      await requestResume(it, 'internal');
                     } catch (err) {
                       console.warn('resume session failed', err);
                     }
                   }}
                 >
-                  {t('history:continueConversation')}
+                  <Play aria-hidden="true" className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:continueConversation')}
                 </button>
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={async () => {
                     const it = historyCtxMenu.item;
-                    const filePath = it?.filePath;
                     setHistoryCtxMenu((m) => ({ ...m, show: false }));
-                    if (!filePath) return;
+                    if (!it?.filePath) return;
                     try {
-	                      const status = await requestResume(filePath, 'external');
+	                      const status = await requestResume(it, 'external');
 	                      if (status === 'error') {
-	                        const env = resolveResumeShellLabel(filePath, it);
+	                        const env = resolveResumeShellLabel(it);
 	                        setBlockingNotice({ type: 'external-console', env });
 	                      }
 	                    } catch (e) {
@@ -15796,7 +15813,7 @@ export default function CodexFlowManagerUI() {
                     }
                   }}
 	                >
-	                  <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:continueExternalWith', { env: resolveResumeShellLabel(historyCtxMenu.item?.filePath, historyCtxMenu.item) })}
+	                  <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:continueExternalWith', { env: resolveResumeShellLabel(historyCtxMenu.item) })}
 	                </button>
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
@@ -17138,14 +17155,9 @@ export default function CodexFlowManagerUI() {
                   </div>
                   <div className="relative w-full">
                     <PathChipsInput
-                      placeholder={t("terminal:inputPlaceholder") as string}
+                      placeholder={`${t("terminal:inputPlaceholder")} ${t("terminal:inputSendHint.ctrl_enter")}`}
                       multiline
-                      onKeyDown={(e: any) => {
-                        if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                          void submit();
-                          e.preventDefault();
-                        }
-                      }}
+                      onSubmitShortcut={() => { void submit(); }}
                       chips={worktreeCreateDialog.promptChips}
                       onChipsChange={(next) => setDialog({ promptChips: next })}
                       draft={worktreeCreateDialog.promptDraft}
@@ -17225,14 +17237,9 @@ export default function CodexFlowManagerUI() {
                       <div className="flex flex-1 min-h-0 p-4">
                         <div className="relative flex flex-1 min-h-0">
                           <PathChipsInput
-                            placeholder={t("terminal:inputPlaceholder") as string}
+                            placeholder={`${t("terminal:inputPlaceholder")} ${t("terminal:inputSendHint.ctrl_enter")}`}
                             multiline
-                            onKeyDown={(e: any) => {
-                              if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) {
-                                void submit();
-                                e.preventDefault();
-                              }
-                            }}
+                            onSubmitShortcut={() => { void submit(); }}
                             chips={worktreeCreateDialog.promptChips}
                             onChipsChange={(next) => setDialog({ promptChips: next })}
                             draft={worktreeCreateDialog.promptDraft}
@@ -18571,6 +18578,7 @@ export default function CodexFlowManagerUI() {
         values={{
           providers: { activeId: activeProviderId, items: providerItems, env: providerEnvById },
           sendMode,
+          messageSendShortcut,
           locale,
           projectPathStyle,
           dragDropWarnOutsideProject,
@@ -18637,6 +18645,7 @@ export default function CodexFlowManagerUI() {
               distro: codexEnv.distro,
               codexCmd: codexResolved.startupCmd || "codex",
               sendMode: nextSend,
+              messageSendShortcut: v.messageSendShortcut,
               projectPathStyle: nextStyle,
               dragDrop: { warnOutsideProject: nextWarnOutsideProjectDrop },
               theme: nextTheme,
@@ -18670,6 +18679,9 @@ export default function CodexFlowManagerUI() {
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
+            const savedShortcut = saved.messageSendShortcut ?? "ctrl_enter";
+            setMessageSendShortcut(savedShortcut);
+            try { window.localStorage.setItem(MESSAGE_SEND_SHORTCUT_STORAGE_KEY, savedShortcut); } catch {}
           } catch (e) { console.warn('settings.update failed', e); }
           try {
             const legacyTerminal = normalizeTerminalMode((nextProviders as any)?.env?.codex?.terminal ?? providerEnvById.codex?.terminal ?? terminalMode);
@@ -18869,7 +18881,7 @@ export default function CodexFlowManagerUI() {
             <div className="rounded bg-slate-100 px-3 py-2 font-mono text-xs text-slate-700">npx --yes @openai/codex@0.31.0</div>
 	            <p>
 	              {legacyResumePrompt?.mode === 'external'
-	                ? t('history:legacyResumeExternalHint', { env: resolveResumeShellLabel(legacyResumePrompt?.filePath) })
+	                ? t('history:legacyResumeExternalHint', { env: resolveResumeShellLabel(legacyResumePrompt?.session) })
 	                : t('history:legacyResumeInternalHint')}
 	            </p>
 	          </div>
@@ -19621,9 +19633,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   scrollToBottomRequest: HistoryDetailBottomRequest | null;
   onScrollToBottomRequestHandled: (requestId: number) => void;
   onBack?: () => void;
-  onResume?: (filePath?: string) => void;
-  onResumeExternal?: (filePath?: string) => void;
-  getResumeShellLabel: (filePath?: string) => ShellLabel;
+  onResume?: (session: HistorySession) => void;
+  onResumeExternal?: (session: HistorySession) => void;
+  getResumeShellLabel: (session: HistorySession) => ShellLabel;
 }) {
   const { t } = useTranslation(['history', 'common']);
   const MAX_HISTORY_MESSAGE_CACHE = 5;
@@ -20799,33 +20811,22 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
                 className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
                 title={t('history:continueConversation') as string}
                 aria-label={t('history:continueConversation') as string}
-                onClick={() => {
-                try {
-                  if (!selectedHistoryId) return;
-                  const s = localSessions.find((x) => x.id === selectedHistoryId);
-                  if (!s || !s.filePath) return;
-                  onResume?.(s.filePath);
-                } catch {}
-              }}>
-                {layoutMode === "split" ? <Play className="h-4 w-4" /> : t('history:continueConversation')}
+                onClick={() => onResume?.(detailSession)}
+              >
+                <Play aria-hidden="true" className="h-4 w-4" />
+                {layoutMode === "split" ? null : t('history:continueConversation')}
               </Button>
               <Button
                 size={layoutMode === "split" ? "icon-sm" : "sm"}
                 variant="secondary"
                 className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
-                title={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession?.filePath) }) as string}
-                aria-label={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession?.filePath) }) as string}
-                onClick={() => {
-                try {
-                  if (!selectedHistoryId) return;
-                  const s = localSessions.find((x) => x.id === selectedHistoryId);
-                  if (!s || !s.filePath) return;
-                  onResumeExternal?.(s.filePath);
-                } catch {}
-              }}>
+                title={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) }) as string}
+                aria-label={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) }) as string}
+                onClick={() => onResumeExternal?.(detailSession)}
+              >
                 {layoutMode === "split"
                   ? <ExternalLink className="h-4 w-4" />
-                  : t('history:continueExternalWith', { env: getResumeShellLabel(detailSession?.filePath) })}
+                  : t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) })}
               </Button>
             </>
           ) : null}

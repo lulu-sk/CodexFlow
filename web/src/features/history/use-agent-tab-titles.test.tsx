@@ -5,7 +5,7 @@
 import React, { act, useState } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { applyAgentSessionTitle, useAgentTabTitles } from "./use-agent-tab-titles";
+import { applyAgentSessionTitle, applyHistoryTabTitle, historyTabTitle, useAgentTabTitles } from "./use-agent-tab-titles";
 import { loadConsoleSession, saveConsoleSession, type PersistedConsoleTab } from "@/lib/console-session";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -39,12 +39,29 @@ describe("标签自动标题", () => {
   it("只接受相同引擎、相同会话且未手动命名的标签", () => {
     expect(applyAgentSessionTitle(tab, title)).toMatchObject({ name: title.title, nameSource: "agent" });
     for (const changed of [
-      { nameSource: "manual" as const }, { nameSource: undefined }, { kind: "git" as const },
+      { nameSource: "manual" as const }, { nameSource: "history" as const }, { nameSource: undefined }, { kind: "git" as const },
       { providerId: "claude" }, { historySessionId: "another" },
     ]) {
       const protectedTab = { ...tab, ...changed };
       expect(applyAgentSessionTitle(protectedTab, title)).toBe(protectedTab);
     }
+  });
+
+  it("恢复标签沿用历史显示名，改名和清除别名只影响匹配的恢复标签", () => {
+    const session = { providerId: "codex", id: "summary", resumeId: "SESSION", title: "自动标题", preview: "首条消息\n下一行" };
+    const renamed = historyTabTitle(session, "历史别名");
+    expect(renamed).toBe("历史别名");
+    saveConsoleSession({ version: 1, savedAt: 0, tabsByProject: { project: [
+      { ...tab, name: renamed, nameSource: "history", windowId: "detached" },
+    ] }, ptyByTab: {} });
+    const [restored] = loadConsoleSession()!.tabsByProject.project;
+    expect(restored).toMatchObject({ name: renamed, nameSource: "history", windowId: "detached" });
+    expect(applyAgentSessionTitle(restored, title)).toBe(restored);
+
+    const automatic = historyTabTitle(session, "");
+    expect(applyHistoryTabTitle(restored, session, automatic).name).toBe("首条消息 下一行");
+    for (const other of [{ ...restored, nameSource: "manual" as const }, { ...restored, historySessionId: "other" }, { ...restored, providerId: "claude" }])
+      expect(applyHistoryTabTitle(other, session, automatic)).toBe(other);
   });
 
   it("保存、刷新和移动窗口后仍保留手动名称标记；旧快照不自动改名", () => {

@@ -85,11 +85,17 @@
     }
   },
   "loading": "Loading…",
+  "messageSendShortcut": {
+    "label": "Message send shortcut",
+    "help": "Choose how to send a message. When Enter sends, use Shift+Enter for a new line.",
+    "ctrl_enter": "Ctrl+Enter (also ⌘+Enter on macOS)",
+    "enter": "Enter"
+  },
   "sendMode": {
-    "label": "Send key behavior",
+    "label": "Terminal send behavior",
     "write_only": "Send only",
     "write_and_enter": "Send and confirm",
-    "help": "Decide whether pressing Enter sends the text immediately."
+    "help": "Choose whether to insert the message into the terminal or also press Enter to submit it."
   },
   "projectPathStyle": {
     "label": "Message path format",

@@ -372,6 +372,47 @@ describe("PathChipsInput 固定布局", () => {
   });
 });
 
+describe("PathChipsInput（发送快捷键）", () => {
+  it.each([
+    { shortcut: "enter", send: {}, newline: { shiftKey: true }, other: { ctrlKey: true } },
+    { shortcut: "ctrl_enter", send: { ctrlKey: true }, newline: {}, other: { altKey: true } },
+  ] as const)("$shortcut 模式只用选中的按键发送，输入法确认和长按不会发送", async ({ shortcut, send, newline, other }) => {
+    const mounted = createMountedRoot();
+    const onSubmitShortcut = vi.fn();
+    try {
+      await act(async () => mounted.root.render(<PathChipsInput multiline draft="草稿" chips={[]} onDraftChange={() => {}} onChipsChange={() => {}} submitShortcut={shortcut} onSubmitShortcut={onSubmitShortcut} />));
+      const editor = getEditor(mounted.host);
+      const key = { key: "Enter", bubbles: true, cancelable: true };
+      expect(editor.dispatchEvent(new KeyboardEvent("keydown", { ...key, ...newline }))).toBe(true);
+      expect(editor.dispatchEvent(new KeyboardEvent("keydown", { ...key, ...other }))).toBe(true);
+      expect(editor.dispatchEvent(new KeyboardEvent("keydown", { ...key, ...send, isComposing: true }))).toBe(true);
+      expect(editor.dispatchEvent(new KeyboardEvent("keydown", { ...key, ...send, repeat: true }))).toBe(false);
+      expect(onSubmitShortcut).not.toHaveBeenCalled();
+      expect(editor.dispatchEvent(new KeyboardEvent("keydown", { ...key, ...send }))).toBe(false);
+      expect(onSubmitShortcut).toHaveBeenCalledOnce();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("打开 @ 文件选择时，Enter 不发送草稿", async () => {
+    const mounted = createMountedRoot();
+    const restoreRaf = installSyncRequestAnimationFrame();
+    const onSubmitShortcut = vi.fn();
+    try {
+      await act(async () => mounted.root.render(<PathChipsInput multiline draft="@" chips={[]} onDraftChange={() => {}} onChipsChange={() => {}} submitShortcut="enter" onSubmitShortcut={onSubmitShortcut} />));
+      const editor = getEditor(mounted.host);
+      editor.setSelectionRange(1, 1);
+      await dispatchKeyDown(editor, { key: "@" });
+      await dispatchKeyDown(editor, { key: "Enter" });
+      expect(onSubmitShortcut).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+      restoreRaf();
+    }
+  });
+});
+
 describe("PathChipsInput（复制名称按钮）", () => {
   let cleanup: (() => void) | null = null;
 

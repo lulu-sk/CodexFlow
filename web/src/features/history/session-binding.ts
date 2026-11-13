@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import type { PersistedConsoleTab } from "@/lib/console-session";
+
 const DEFAULT_SESSION_START_TOLERANCE_MS = 20 * 60_000;
 const DEFAULT_ACTIVE_SESSION_START_TOLERANCE_MS = 2_000;
 
@@ -27,6 +29,7 @@ export type HistorySessionBindingContext = {
 export type HistorySessionBindableTab = {
   id: string;
   historySessionId?: string;
+  nameSource?: PersistedConsoleTab["nameSource"];
 };
 
 export type HistorySessionTabBindingResult<T extends HistorySessionBindableTab> = {
@@ -79,6 +82,7 @@ export function bindHistorySessionIdToTabs<T extends HistorySessionBindableTab>(
   tabId: string,
   sessionId: string,
   projectIdHint?: string,
+  fallbackTabName?: string,
 ): HistorySessionTabBindingResult<T> {
   const safeTabId = String(tabId || "").trim();
   const safeSessionId = String(sessionId || "").trim();
@@ -98,7 +102,11 @@ export function bindHistorySessionIdToTabs<T extends HistorySessionBindableTab>(
     if (normalizeSessionBindingId(currentTab.historySessionId) === normalizeSessionBindingId(safeSessionId))
       return { tabsByProject, projectId, changed: false };
     const nextTabs = [...tabs];
-    nextTabs[tabIndex] = { ...currentTab, historySessionId: safeSessionId };
+    const boundTab = { ...currentTab, historySessionId: safeSessionId };
+    // 切换到另一个会话后，原历史标题不再描述当前标签。
+    nextTabs[tabIndex] = currentTab.nameSource === "history" && fallbackTabName
+      ? { ...boundTab, name: fallbackTabName, nameSource: "default" }
+      : boundTab;
     return {
       tabsByProject: { ...tabsByProject, [projectId]: nextTabs },
       projectId,

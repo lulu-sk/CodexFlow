@@ -125,7 +125,8 @@ export default function AtCommandPalette(props: AtCommandPaletteProps) {
   useEffect(() => {
     if (!open) return;
     const onKey = (e: KeyboardEvent) => {
-      if (!open) return;
+      if (!open || e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+      if (e.key === "Enter" && (e.repeat || e.shiftKey || e.altKey || e.ctrlKey || e.metaKey)) return;
       if (level === "categories") {
         if (e.key === "ArrowDown") { e.preventDefault(); setHiCat((i) => Math.min(i + 1, AT_CATEGORIES.length - 1)); return; }
         if (e.key === "ArrowUp") { e.preventDefault(); setHiCat((i) => Math.max(i - 1, 0)); return; }

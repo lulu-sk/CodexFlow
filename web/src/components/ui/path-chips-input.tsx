@@ -9,6 +9,7 @@ import { copyTextCrossPlatform } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import AtCommandPalette, { type PaletteLevel } from "@/components/at-mention-new/AtCommandPalette";
 import type { AtCategoryId, AtItem, SearchScope } from "@/types/at";
+import type { MessageSendShortcut } from "@/types/host";
 import { getCaretViewportPosition } from "@/components/at-mention-new/caret";
 import { toWSLForInsert, joinWinAbs, toWslRelOrAbsForProject, toWindowsRelOrAbsForProject, isWinPathUnderRoot } from "@/lib/wsl";
 import { extractWinPathsFromDataTransfer, probeWinPathKind, preferExistingWinPathCandidate, type WinPathProbeResult } from "@/lib/dragDrop";
@@ -54,6 +55,9 @@ export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTML
   projectPathStyle?: 'absolute' | 'relative';
   /** 是否渲染为“多行区域”的外观与高度（保持原 UI 习惯） */
   multiline?: boolean;
+  /** 发送回调启用后，默认保留 Ctrl+Enter 提交。 */
+  submitShortcut?: MessageSendShortcut;
+  onSubmitShortcut?: () => void;
   /** 运行环境：决定鼠标悬停时 title 显示路径风格（默认 windows） */
   runEnv?: 'wsl' | 'windows' | 'pwsh' | 'cmd';
   /** 当前输入框所属 Provider；仅 Gemini 会启用专用图片保存策略 */
@@ -600,6 +604,8 @@ export default function PathChipsInput({
   projectName,
   projectPathStyle = 'absolute',
   multiline,
+  submitShortcut = "ctrl_enter",
+  onSubmitShortcut,
   runEnv = 'windows',
   providerId,
   distro,
@@ -1295,8 +1301,17 @@ export default function PathChipsInput({
     return ok;
   }, [applyValueChange, buildMergedChips, logLayoutDiagnostic, projectPathStyle, readCurrentValueState, runEnv, t, winRoot]);
 
+  /** 先处理输入法和发送快捷键，再处理编辑器自身的按键。 */
   const onKeyDown = (e: React.KeyboardEvent<any>) => {
     if (historyRef.current.busy) { e.preventDefault(); return; }
+    // 输入法确认和 @ 面板选项优先处理回车。
+    if (e.key === "Enter" && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) return;
+    if (!e.defaultPrevented && onSubmitShortcut && !open && e.key === "Enter" && !e.shiftKey && !e.altKey
+      && (e.ctrlKey || e.metaKey) === (submitShortcut === "ctrl_enter")) {
+      e.preventDefault();
+      if (!e.repeat) onSubmitShortcut();
+      return;
+    }
     try { externalOnKeyDown && externalOnKeyDown(e); } catch {}
     if (e.defaultPrevented) return;
     if (isUndoShortcut(e)) {

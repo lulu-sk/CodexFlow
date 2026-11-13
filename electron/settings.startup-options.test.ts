@@ -10,6 +10,22 @@ import { getSettings, updateSettings } from "./settings";
 
 vi.mock("./wsl.js", () => ({ listDistros: () => [] }));
 
+it("保存发送快捷键，旧设置或无效值沿用 Ctrl+Enter", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-message-shortcut-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    expect(getSettings().messageSendShortcut).toBe("ctrl_enter");
+    updateSettings({ messageSendShortcut: "enter" });
+    updateSettings({ sendMode: "write_only" });
+    expect(getSettings()).toMatchObject({ messageSendShortcut: "enter", sendMode: "write_only" });
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ messageSendShortcut: "invalid" }), "utf8");
+    expect(getSettings().messageSendShortcut).toBe("ctrl_enter");
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("启动选项与设置一起保存，后续修改和新增确认不丢失旧确认", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-startup-options-"));
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);

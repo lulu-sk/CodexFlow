@@ -10,6 +10,7 @@ import { hasPwsh, normalizeTerminal, type TerminalMode } from './shells.js';
 import { getOnboardingState } from './onboarding';
 import { BUILT_IN_AGENT_PROVIDER_IDS, getYoloPresetStartupCmd, isYoloPresetEnabled } from './providers/yolo-presets';
 import type { TerminalThemeId } from '@/types/terminal-theme';
+import type { MessageSendShortcut } from '@/types/host';
 import type { DistroInfo } from './wsl';
 import {
   DEFAULT_TERMINAL_CAPABILITIES,
@@ -167,6 +168,7 @@ export type AppSettings = {
   historyRoot: string;
   /** 发送行为：仅写入(write_only) 或 写入并回车(write_and_enter) */
   sendMode?: 'write_only' | 'write_and_enter';
+  messageSendShortcut?: MessageSendShortcut;
   /** 用户首选语言（可选；为空时按系统语言） */
   locale?: string;
   /** 项目内文件路径样式：absolute=全路径；relative=相对路径（相对项目根） */
@@ -693,6 +695,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
     ideOpen: { ...DEFAULT_IDE_OPEN },
   };
   const merged = Object.assign({}, defaults, raw);
+  merged.messageSendShortcut = raw.messageSendShortcut === "enter" ? "enter" : "ctrl_enter";
   // experimental 由主进程统一维护（全局共享），不写入/不读取 profile settings.json，避免各 profile 状态不一致。
   try { delete (merged as any).experimental; } catch {}
   merged.terminal = normalizeTerminal((raw as any)?.terminal ?? merged.terminal);

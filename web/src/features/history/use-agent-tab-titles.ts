@@ -3,8 +3,24 @@
 
 import { useEffect, useMemo, useRef, type Dispatch, type SetStateAction } from "react";
 import type { AgentSessionTitle } from "../../../../electron/agentSessions/titles";
+import { historyCustomTitleKey, historySessionLabel } from "../../../../electron/agentSessions/shared/sessionLabel";
 import type { PersistedConsoleTab } from "@/lib/console-session";
 import { isTabOwnedByWindow } from "@/lib/tab-window";
+
+/** 复用历史列表的显示名，并将多行预览压成单行。 */
+export function historyTabTitle(session: Parameters<typeof historySessionLabel>[0], customTitle?: string): string {
+  return historySessionLabel(session, customTitle).replace(/\s+/g, " ").trim();
+}
+
+/** 历史改名只同步仍绑定该会话、且采用历史名称的标签。 */
+export function applyHistoryTabTitle<T extends PersistedConsoleTab>(tab: T, session: { providerId: string; id: string; resumeId?: string }, title: string): T {
+  if (tab.kind === "git" || tab.nameSource !== "history" || tab.providerId !== session.providerId
+    || !tab.historySessionId || !title || tab.name === title) return tab;
+  const key = historyCustomTitleKey({ providerId: tab.providerId, id: tab.historySessionId });
+  if (key !== historyCustomTitleKey(session)
+    && (!session.resumeId || key !== historyCustomTitleKey({ providerId: session.providerId, id: session.resumeId }))) return tab;
+  return { ...tab, name: title };
+}
 
 /** 仅更新自动命名且会话仍匹配的标签；旧版未记录来源的名称也保守保留。 */
 export function applyAgentSessionTitle<T extends PersistedConsoleTab>(tab: T, title: AgentSessionTitle): T {
