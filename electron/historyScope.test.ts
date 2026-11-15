@@ -143,4 +143,20 @@ describe("electron/historyScope.historyItemBelongsToScope", () => {
     expect(matcher({ providerId: "codex", dirKey: TEST_CODEX_CHILD_PROJECT })).toBe(true);
     expect(matcher({ providerId: "codex", dirKey: TEST_PARENT_PROJECT })).toBe(false);
   });
+
+  it("按目录边界匹配最近父级，根目录只匹配自身", () => {
+    const matcher = createHistoryScopeMatcher({
+      scope: "project_group",
+      currentProjectNeedles: ["Q:/repo", "Q:/", "/"],
+      allProjectNeedles: ["/mnt/q/repo/other"],
+      geminiHashNeedles: new Set(["hash-demo"]),
+    });
+
+    expect(matcher({ dirKey: "/mnt/q/repo/src/sub" })).toBe(true);
+    expect(matcher({ dirKey: "/mnt/q/repo-sibling" })).toBe(false);
+    expect(matcher({ providerId: "gemini", dirKey: "/mnt/q/repo/other/src", projectHash: "hash-demo" })).toBe(false);
+    expect(matcher({ dirKey: "/mnt/q" })).toBe(true);
+    expect(matcher({ dirKey: "/" })).toBe(true);
+    expect(matcher({ dirKey: "/elsewhere" })).toBe(false);
+  });
 });

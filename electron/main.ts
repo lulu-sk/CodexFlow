@@ -4655,6 +4655,7 @@ ipcMain.handle('history.list', async (_e, args: {
   offset?: number;
   after?: HistoryPageCursor;
   verifyPage?: boolean;
+  preferIndex?: boolean;
   historyRoot?: string;
   recoveryHint?: HistoryListRecoveryHint;
   favoritesOnly?: boolean;
@@ -5033,8 +5034,8 @@ ipcMain.handle('history.list', async (_e, args: {
     const dbg = () => { try { return !!getDebugConfig().history.debug; } catch { return false; } };
     const dbgFile = (() => { try { return String(getDebugConfig().history.filter || '').trim().toLowerCase(); } catch { return ''; } })();
     const indexedPage = paginate(filtered);
-    // 首屏可以先显示现有摘要；稀疏索引不能给出安全的续页边界。
-    if (indexComplete || (!after && !requestedOffset && !verifyPage && indexedPage.sessions.length > 0)) {
+    // 被动浏览只读索引，避免切换项目时和后台索引器重复扫描历史源。
+    if (indexComplete || (!after && !requestedOffset && !verifyPage && (args.preferIndex === true || indexedPage.sessions.length > 0))) {
       try {
         if (dbg()) {
           const foundIdx = dbgFile ? all.some((x: any) => String(x.filePath || '').toLowerCase().includes(dbgFile)) : false;
@@ -5061,7 +5062,7 @@ ipcMain.handle('history.list', async (_e, args: {
       const nextCursor = !indexComplete && args.limit && last
         ? { ...getHistoryPageCursor(last), fallback: true as const, provisional: true as const }
         : indexedPage.nextCursor;
-      return { ok: true, sessions: mapped, matchedSession, nextCursor };
+      return { ok: true, sessions: mapped, matchedSession, nextCursor, summaryPending: !indexComplete };
     }
     // 终端绑定预取由协调器异步恢复，避免索引为空时在 IPC 内同步扫描全部历史目录。
     if (recoveryRequested) return { ok: true, sessions: [] };

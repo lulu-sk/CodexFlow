@@ -27,11 +27,6 @@ export type HistoryScopeFilterOptions = {
 
 export type HistoryScopeMatcher = (item: HistoryScopeFilterItem) => boolean;
 
-type CompiledHistoryProjectScope = {
-  key: string;
-  current: boolean;
-};
-
 /**
  * 中文说明：解析候选历史路径命中的“最具体项目 scope”。
  */
@@ -50,20 +45,20 @@ export function createHistoryScopeMatcher(options: HistoryScopeFilterOptions): H
   const currentScopes = new Set(
     options.currentProjectNeedles.map((item) => normalizeDirKeyScopeValue(item)).filter(Boolean),
   );
-  const allScopes = new Set(
-    [...options.allProjectNeedles, ...options.currentProjectNeedles]
-      .map((item) => normalizeDirKeyScopeValue(item))
-      .filter(Boolean),
-  );
-  const projectScopes: CompiledHistoryProjectScope[] = Array.from(allScopes)
-    .map((key) => ({ key, current: currentScopes.has(key) }))
-    .sort((left, right) => right.key.length - left.key.length);
+  const projectScopes = new Set(currentScopes);
+  for (const raw of options.allProjectNeedles) {
+    const key = normalizeDirKeyScopeValue(raw);
+    if (key) projectScopes.add(key);
+  }
 
   return (item: HistoryScopeFilterItem): boolean => {
     const dirKey = normalizeDirKeyScopeValue(String(item.dirKey || ""));
-    if (dirKey) {
-      const owner = projectScopes.find((scope) => pathMatchesNormalizedDirKeyScope(dirKey, scope.key));
-      if (owner) return owner.current;
+    if (projectScopes.has(dirKey)) return currentScopes.has(dirKey);
+    // 由近到远查父目录，避免每条会话都遍历项目列表。
+    for (let end = dirKey.lastIndexOf("/"); end > 0; end = dirKey.lastIndexOf("/", end - 1)) {
+      const parent = dirKey.slice(0, end);
+      if (projectScopes.has(parent) && pathMatchesNormalizedDirKeyScope(dirKey, parent))
+        return currentScopes.has(parent);
     }
 
     const providerId = String(item.providerId || "").trim().toLowerCase();

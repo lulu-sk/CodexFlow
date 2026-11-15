@@ -656,6 +656,7 @@ contextBridge.exposeInMainWorld('host', {
       offset?: number;
       after?: import("./agentSessions/shared/sessionPagination").HistoryPageCursor;
       verifyPage?: boolean;
+      preferIndex?: boolean;
       historyRoot?: string;
       recoveryHint?: {
         providerId?: string;

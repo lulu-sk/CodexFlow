@@ -124,6 +124,7 @@
   "searchFailed": "History search failed. Edit the query to try again.",
   "searchLimited": "Showing the 300 most recent matches. Narrow the scope or enter a more specific query.",
   "scrollForMore": "Scroll down to load more history",
+  "loadHistoryNow": "Load history now",
   "retryLoadMore": "Retry loading more history",
   "scopeHint": "Choose history search scope",
   "scopeCurrentProject": "Current project",
