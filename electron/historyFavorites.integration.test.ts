@@ -125,6 +125,27 @@ describe("历史收藏 IPC 集成", () => {
     expect(listHistory.mock.calls[0][1].limit).toBe(33);
   });
 
+  it("切换到尚未补录的项目不扫描磁盘，手动加载仍可复核", async () => {
+    const { handler, listHistory, sessions, publishIndex } = createListHandler(false);
+    publishIndex([{ ...sessions[0], dirKey: "/workspace/other" }]);
+    const args = { scope: "current_project", projectWslPath: "/workspace/project", limit: 20 };
+
+    expect(await handler(null, { ...args, preferIndex: true })).toMatchObject({
+      ok: true, sessions: [], summaryPending: true,
+    });
+    expect(listHistory).not.toHaveBeenCalled();
+
+    const verified = await handler(null, { ...args, verifyPage: true });
+    expect(verified.sessions).toHaveLength(20);
+    expect(listHistory).toHaveBeenCalledTimes(1);
+
+    publishIndex(sessions, true);
+    const complete = await handler(null, { ...args, preferIndex: true });
+    expect(complete.sessions).toEqual(verified.sessions);
+    expect(complete.summaryPending).toBeFalsy();
+    expect(listHistory).toHaveBeenCalledTimes(1);
+  });
+
   it("回退补页用同版本索引标题，仍保持原分页顺序和边界", async () => {
     const { handler, sessions, publishIndex } = createListHandler(false);
     publishIndex([

@@ -863,6 +863,8 @@ export interface HistoryAPI {
     after?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
     /** 后台刷新已显示的列表时，未补齐的索引需用磁盘复核。 */
     verifyPage?: boolean;
+    /** 首屏可提前返回未补齐的索引，避免被动浏览触发磁盘扫描。 */
+    preferIndex?: boolean;
     historyRoot?: string;
     recoveryHint?: {
       providerId?: string;

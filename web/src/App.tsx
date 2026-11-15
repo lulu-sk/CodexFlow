@@ -973,7 +973,7 @@ function compareHistorySessions(a: HistorySession, b: HistorySession): number {
   return dateOrder || compareHistoryPageCursors(historySessionPageCursor(a), historySessionPageCursor(b));
 }
 
-type HistoryBrowsePage = { sessions: HistorySession[]; nextCursor?: HistoryPageCursor };
+type HistoryBrowsePage = { sessions: HistorySession[]; nextCursor?: HistoryPageCursor; summaryPending?: boolean };
 type HistoryIndexChanges = Map<string, HistorySession | null>;
 
 export default function CodexFlowManagerUI() {
@@ -5838,7 +5838,9 @@ export default function CodexFlowManagerUI() {
 
   // History panel data (fixed sidebar)
   const [historyBrowsePage, setHistoryBrowsePage] = useState<HistoryBrowsePage>({ sessions: [] });
-  const { sessions: historySessions, nextCursor: historyNextCursor } = historyBrowsePage;
+  const { sessions: historySessions, nextCursor: historyNextCursor, summaryPending: historySummaryPending } = historyBrowsePage;
+  const historyBrowsePageRef = useRef(historyBrowsePage);
+  useLayoutEffect(() => { historyBrowsePageRef.current = historyBrowsePage; }, [historyBrowsePage]);
   /** 详情绑定和删除只修改会话，不移动分页边界。 */
   const setHistorySessions = useCallback((update: (sessions: HistorySession[]) => HistorySession[]) => {
     setHistoryBrowsePage((page) => {
@@ -5853,8 +5855,6 @@ export default function CodexFlowManagerUI() {
   const historyPageRequestRef = useRef(0);
   const historyRefreshingRef = useRef(false);
   const historyHasMore = !!historyNextCursor;
-  const historyNextCursorRef = useRef<HistoryPageCursor | undefined>(undefined);
-  useLayoutEffect(() => { historyNextCursorRef.current = historyNextCursor; }, [historyNextCursor]);
   const historyPageChangesRef = useRef<{ scopeKey: string; items: HistoryIndexChanges } | null>(null);
   const historyBodyFilesRef = useRef<Map<string, string> | null>(null);
   const historyRemovalRevisionRef = useRef(0);
@@ -6247,10 +6247,10 @@ export default function CodexFlowManagerUI() {
       if (outside >= 0) sessions.length = outside;
     }
     mp.set(key, sessions.length > HISTORY_PAGE_INITIAL_LIMIT
-      ? { sessions: sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT), nextCursor: {
+      ? { ...entry, sessions: sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT), nextCursor: {
         ...historySessionPageCursor(sessions[HISTORY_PAGE_INITIAL_LIMIT - 1]), fallback: nextCursor?.fallback, provisional: nextCursor?.provisional,
       } }
-      : { sessions, nextCursor });
+      : { ...entry, sessions });
     while (mp.size > HISTORY_PROJECT_CACHE_MAX) {
       const oldest = mp.keys().next().value;
       if (!oldest) break;
@@ -6607,9 +6607,9 @@ export default function CodexFlowManagerUI() {
       const visible = sessions.slice(0, limit);
       const end = historySessionPageCursor(visible[visible.length - 1]);
       const nextCursor = !page.nextCursor || compareHistoryPageCursors(end, page.nextCursor) < 0
-        ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const, provisional: page.nextCursor?.provisional }
+        ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const, provisional: page.nextCursor?.provisional ?? (page.summaryPending ? true as const : undefined) }
         : page.nextCursor;
-      return { sessions: visible, nextCursor };
+      return { ...page, sessions: visible, nextCursor };
     }
     return { ...page, sessions };
   }, [mergeHistorySessions]);
@@ -6847,6 +6847,7 @@ export default function CodexFlowManagerUI() {
       limit,
       after,
       verifyPage,
+      preferIndex: !after && !verifyPage,
       favoritesOnly: descriptor.favoritesOnly,
     };
     const changes = { scopeKey: descriptor.cacheKey, items: new Map<string, HistorySession | null>() };
@@ -6861,7 +6862,12 @@ export default function CodexFlowManagerUI() {
           continue;
         }
         if (!res?.ok || !Array.isArray(res.sessions)) break;
-        return { sessions: res.sessions.map(mapHistoryListItemToSession), nextCursor: res.nextCursor, changes: changes.items };
+        const page: HistoryBrowsePage = {
+          sessions: res.sessions.map(mapHistoryListItemToSession),
+          nextCursor: res.nextCursor,
+          summaryPending: res.summaryPending,
+        };
+        return { page, changes: changes.items };
       }
       throw new Error("history.list failed");
     } finally {
@@ -7289,23 +7295,24 @@ export default function CodexFlowManagerUI() {
    * 续页前先核对临时首屏，避免把稀疏缓存当作完整的分页起点。
    */
   const loadMoreHistorySessions = useCallback(async (): Promise<number> => {
-    const after = historyNextCursorRef.current;
-    if (!after) return 0;
+    const { nextCursor: after, summaryPending } = historyBrowsePageRef.current;
+    if (!after && !summaryPending) return 0;
     if (historyLoadingMoreRef.current || historyRefreshingRef.current) return 0;
     const descriptor = historyScopeDescriptorRef.current;
     const targetProjectKey = selectedHistoryCacheKeyRef.current;
-    if (!descriptor || !targetProjectKey) return 0;
+    if (!targetProjectKey || targetProjectKey !== historyLoadedScopeRef.current) return 0;
     const request = ++historyPageRequestRef.current;
     historyLoadingMoreRef.current = true;
     setHistoryLoadingMore(true);
     setHistoryLoadMoreFailed(false);
     try {
-      const capacity = historyPageCapacityRef.current + HISTORY_PAGE_SIZE;
-      const page = await fetchHistoryPage(descriptor, after.provisional ? capacity : HISTORY_PAGE_SIZE, after);
+      const capacity = historyPageCapacityRef.current + (after ? HISTORY_PAGE_SIZE : 0);
+      const verifyPage = !after || after.provisional === true;
+      const { page, changes } = await fetchHistoryPage(descriptor, verifyPage ? capacity : HISTORY_PAGE_SIZE, after, verifyPage);
       if (request !== historyPageRequestRef.current || targetProjectKey !== selectedHistoryCacheKeyRef.current) return 0;
       historyPageCapacityRef.current = capacity;
-      if (after.provisional) {
-        const verified = applyHistoryIndexChanges({ sessions: page.sessions, nextCursor: page.nextCursor }, page.changes, capacity);
+      if (verifyPage) {
+        const verified = applyHistoryIndexChanges(page, changes, capacity);
         const sessions = retainBoundHistorySessionInList(verified.sessions, targetProjectKey);
         setHistoryCache(targetProjectKey, verified);
         setHistoryBrowsePage({ ...verified, sessions });
@@ -7313,13 +7320,13 @@ export default function CodexFlowManagerUI() {
         return page.sessions.length;
       }
       const sessions = page.sessions.flatMap((session) => {
-        const current = page.changes.get(historySessionKey(session));
+        const current = changes.get(historySessionKey(session));
         return current === null ? [] : [current ?? session];
       });
       setHistoryBrowsePage((current) => {
         // 补录挤掉页尾时，仍须从新边界续页，不能跳过被挤掉的记录。
         if (current.nextCursor && compareHistoryPageCursors(current.nextCursor, after) < 0) return current;
-        const next = { sessions: mergeHistorySessions(current.sessions, sessions), nextCursor: page.nextCursor };
+        const next = { ...page, sessions: mergeHistorySessions(current.sessions, sessions) };
         setHistoryCache(targetProjectKey, next);
         return next;
       });
@@ -7348,7 +7355,7 @@ export default function CodexFlowManagerUI() {
 
   /** 滚到接近末尾时才续页；折叠分组导致列表无法滚动时仍接受向下操作。 */
   const continueHistoryBrowsing = useCallback((element: HTMLDivElement) => {
-    if (historySearchText || historyLoadMoreFailed) return;
+    if (historySearchText || historyLoadMoreFailed || !historyBrowsePageRef.current.nextCursor) return;
     if (element.scrollHeight - element.scrollTop - element.clientHeight <= 160) void loadMoreHistorySessions();
   }, [historySearchText, historyLoadMoreFailed, loadMoreHistorySessions]);
 
@@ -9865,7 +9872,8 @@ export default function CodexFlowManagerUI() {
     const descriptor = historyScopeDescriptorRef.current;
     const projectKey = descriptor.cacheKey;
     const sameScope = historyLoadedScopeRef.current === projectKey;
-    const keepVisible = sameScope && historySessionsRef.current.length > 0;
+    const previousPage = historyBrowsePageRef.current;
+    const keepVisible = sameScope && previousPage.sessions.length > 0;
     historyLoadedScopeRef.current = projectKey;
     historyPageRequestRef.current++;
     historyLoadingMoreRef.current = false;
@@ -9886,25 +9894,26 @@ export default function CodexFlowManagerUI() {
       }
       // 如果是用户刚刚通过点击项目触发的切换，则抑制自动选中历史（保持控制台视图）
       const skipAuto = suppressAutoSelectRef.current;
+      const cached = keepVisible ? undefined : getHistoryCache(projectKey);
       if (!keepVisible) {
-        const cached = getHistoryCache(projectKey);
         const cachedSessions = cached?.sessions || [];
         const visibleCachedSessions = retainBoundHistorySessionInList(cachedSessions, projectKey);
         setHistoryLoading(cachedSessions.length === 0);
-        setHistoryBrowsePage({ sessions: visibleCachedSessions, nextCursor: cached?.nextCursor });
+        setHistoryBrowsePage({ ...cached, sessions: visibleCachedSessions });
         if (cachedSessions.length && !skipAuto) reconcileLatestHistorySelection(visibleCachedSessions, projectKey);
       }
       try {
-        const result = await fetchHistoryPage(descriptor, capacity, undefined, keepVisible);
-        if (cancelled) return;
-        const page = applyHistoryIndexChanges({ sessions: result.sessions, nextCursor: result.nextCursor }, result.changes, capacity);
+        const { page: result, changes } = await fetchHistoryPage(descriptor, capacity, undefined, keepVisible && !previousPage.summaryPending);
+        if (cancelled || projectKey !== selectedHistoryCacheKeyRef.current) return;
+        if (skipAuto) suppressAutoSelectRef.current = false;
+        // 后台补录时，不用不完整的内存摘要覆盖已经核对过的磁盘页。
+        if (cached && !cached.summaryPending && result.summaryPending) return;
+        const page = applyHistoryIndexChanges(result, changes, capacity);
         const nextSessions = retainBoundHistorySessionInList(page.sessions, projectKey);
         setHistoryBrowsePage({ ...page, sessions: nextSessions });
         setHistoryCache(projectKey, page);
         // 校验并修正当前选择，避免缓存残留导致的空白详情。
         if (!skipAuto) reconcileLatestHistorySelection(nextSessions, projectKey);
-        // 如果抑制了自动选择，需要在处理完加载后重置抑制标志
-        if (skipAuto) suppressAutoSelectRef.current = false;
       } catch (e) {
         if (!cancelled) console.warn('history.list failed', e);
       } finally {
@@ -10011,10 +10020,7 @@ export default function CodexFlowManagerUI() {
         const next = cur.filter((x) => (x.filePath || x.id) !== filePath);
         if (next.length === cur.length) return cur;
         try {
-          setHistoryCache(cacheKey, {
-            sessions: next,
-            nextCursor: historyNextCursorRef.current,
-          });
+          setHistoryCache(cacheKey, { ...historyBrowsePageRef.current, sessions: next });
         } catch {}
         // 若当前选中项被移除，选择同组最新一条
         if (selectedHistoryId && !next.some((x) => x.id === selectedHistoryId)) {
@@ -13398,10 +13404,7 @@ export default function CodexFlowManagerUI() {
       const list = current.filter((session) => !wasDeleted(session));
       const projectKey = historyScopeDescriptor.cacheKey;
       if (projectKey) {
-        setHistoryCache(projectKey, {
-          sessions: list,
-          nextCursor: historyNextCursorRef.current,
-        });
+        setHistoryCache(projectKey, { ...historyBrowsePageRef.current, sessions: list });
       }
       const selectedWasDeleted = current.some((session) => session.id === selectedHistoryId && wasDeleted(session));
       if (selectedWasDeleted || selectedHistoryId === fallbackItem.id && !list.some((session) => session.id === fallbackItem.id)) {
@@ -15283,7 +15286,10 @@ export default function CodexFlowManagerUI() {
       <ScrollArea ref={historySidebarScrollRef} className="history-scroll-area relative h-full min-h-0 min-w-0 px-2 pb-2"
         tabIndex={0}
         aria-label={t("history:panelTitle") as string}
-        onScroll={(event) => continueHistoryBrowsing(event.currentTarget)}
+        onScroll={(event) => {
+          // 切换范围时重置滚动条，不代表用户请求复核磁盘。
+          if (!historySummaryPending) continueHistoryBrowsing(event.currentTarget);
+        }}
         onWheel={(event) => { if (event.deltaY > 0) continueHistoryBrowsing(event.currentTarget); }}
         onKeyDown={(event) => {
           if (event.target === event.currentTarget && ["ArrowDown", "PageDown", "End"].includes(event.key)) continueHistoryBrowsing(event.currentTarget);
@@ -15465,18 +15471,21 @@ export default function CodexFlowManagerUI() {
               );
             }} />
           </div>
-          {!historySearchText && historyHasMore && (
+          {!historySearchText && (historyHasMore || historySummaryPending) && (
             <div className="px-2 py-1">
-              {historyLoadMoreFailed ? (
+              {historySummaryPending && !historyHasMore && !historyLoadingMore ? (
+                <div role="status" className="py-1 text-xs text-[var(--cf-text-muted)]">{t("history:searchSummaryPending")}</div>
+              ) : null}
+              {!historyLoadingMore && (historyLoadMoreFailed || historySummaryPending) ? (
                 <Button variant="outline" className="w-full h-8 text-xs" onClick={() => { void loadMoreHistorySessions(); }}>
-                  {t("history:retryLoadMore")}
+                  {t(historyLoadMoreFailed ? "history:retryLoadMore" : "history:loadHistoryNow")}
                 </Button>
               ) : <div role="status" className="py-1 text-center text-xs text-[var(--cf-text-muted)]">
                 {t(historyLoadingMore ? "history:loading" : "history:scrollForMore")}
               </div>}
             </div>
           )}
-          {!historySearchText && visibleHistorySessions.length === 0 && !historyLoading && (
+          {!historySearchText && visibleHistorySessions.length === 0 && !historyLoading && !historySummaryPending && (
             <div className="px-4 py-8 text-center">
               <div className="mb-3 flex justify-center">
                 <div className="p-3 rounded-xl bg-slate-100/60 dark:bg-slate-800/60">

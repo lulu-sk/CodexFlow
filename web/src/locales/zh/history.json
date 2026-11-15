@@ -124,6 +124,7 @@
   "searchFailed": "历史搜索失败，请修改搜索词后重试。",
   "searchLimited": "已显示最近 300 条匹配；可缩小范围或使用更具体的搜索词。",
   "scrollForMore": "向下滚动加载更多历史",
+  "loadHistoryNow": "立即加载历史",
   "retryLoadMore": "重试加载更多历史",
   "scopeHint": "选择历史搜索范围",
   "scopeCurrentProject": "当前项目",
