@@ -11,6 +11,7 @@ import type { GitInteractiveRebasePlan } from "./types";
 const PLAN_FIXTURE: GitInteractiveRebasePlan = {
   targetHash: "1111111",
   headHash: "2222222",
+  branchRef: "refs/heads/main",
   baseHash: "0000000",
   rootMode: false,
   warnings: [

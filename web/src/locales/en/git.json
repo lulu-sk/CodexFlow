@@ -570,6 +570,7 @@
         "resolveWithPending": "{{changes}} unresolved blocks remain, including {{conflicts}} conflicts. Continuing writes the current result back to disk and runs git add. Continue?",
         "acceptSourceWithLabel": "The current result has been modified. Continue to replace the full result with {{label}} and close the merge viewer?",
         "discardResult": "Discard the unapplied merge result?",
+        "staleSnapshot": "The conflict has changed. Reload it before applying your result.",
         "acceptSource": "The current result has been modified. Continue to replace the full result with that side and close the merge viewer?"
       },
       "summary": {

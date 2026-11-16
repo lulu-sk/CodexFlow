@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { promises as fsp } from "node:fs";
+import { createHash } from "node:crypto";
 import path from "node:path";
 import type { GitExecResult } from "../exec";
 import { buildConflictMergeMetadata } from "./conflictMergeMetadata";
@@ -28,6 +29,7 @@ export type GitCommitPanelConflictRevision = {
 export type GitCommitPanelConflictMergeSnapshot = {
   path: string;
   reverseSides?: boolean;
+  validationToken?: string;
   base: GitCommitPanelConflictRevision;
   ours: GitCommitPanelConflictRevision;
   theirs: GitCommitPanelConflictRevision;
@@ -258,11 +260,13 @@ async function readConflictStageTextAsync(
 async function readWorkingConflictTextAsync(
   repoRoot: string,
   relPath: string,
-): Promise<GitCommitPanelConflictRevision> {
+  includeDigest = false,
+): Promise<GitCommitPanelConflictRevision & { contentDigest?: string }> {
   const targetAbs = resolveRepoFileAbsolutePath(repoRoot, relPath);
   if (!targetAbs) return createUnavailableConflictRevision("结果");
   try {
-    const stats = await fsp.stat(targetAbs);
+    const stats = includeDigest ? await fsp.lstat(targetAbs) : await fsp.stat(targetAbs);
+    if (includeDigest && !stats.isFile()) return createUnavailableConflictRevision("结果");
     if (stats.size > MAX_CONFLICT_TEXT_BYTES) {
       return createUnavailableConflictRevision("结果", { tooLarge: true });
     }
@@ -278,9 +282,13 @@ async function readWorkingConflictTextAsync(
       label: "结果",
       text,
       available: true,
+      contentDigest: includeDigest ? createHash("sha256").update(buffer).digest("hex") : undefined,
     };
-  } catch {
-    return createUnavailableConflictRevision("结果");
+  } catch (error) {
+    return {
+      ...createUnavailableConflictRevision("结果"),
+      contentDigest: includeDigest && (error as NodeJS.ErrnoException).code === "ENOENT" ? "missing" : undefined,
+    };
   }
 }
 
@@ -292,17 +300,18 @@ async function readConflictMergeRevisionsAsync(args: {
   repoRoot: string;
   relPath: string;
   reverse: boolean;
+  includeWorkingDigest?: boolean;
 }): Promise<{
   base: GitCommitPanelConflictRevision;
   ours: GitCommitPanelConflictRevision;
   theirs: GitCommitPanelConflictRevision;
-  working: GitCommitPanelConflictRevision;
+  working: GitCommitPanelConflictRevision & { contentDigest?: string };
 }> {
   const [base, ours, theirs, working] = await Promise.all([
     readConflictStageTextAsync(args.runtime, args.relPath, 1, args.reverse),
     readConflictStageTextAsync(args.runtime, args.relPath, 2, args.reverse),
     readConflictStageTextAsync(args.runtime, args.relPath, 3, args.reverse),
-    readWorkingConflictTextAsync(args.repoRoot, args.relPath),
+    readWorkingConflictTextAsync(args.repoRoot, args.relPath, args.includeWorkingDigest),
   ]);
   return {
     base,
@@ -316,24 +325,24 @@ async function readConflictMergeRevisionsAsync(args: {
 async function readRequestedConflictStagesAsync(
   runtime: GitCommitPanelConflictRuntime,
   relPaths: string[],
-): Promise<{ ok: true; stages: Map<string, Set<string>> } | { ok: false; error: string }> {
+): Promise<{ ok: true; stages: Map<string, Map<string, string>> } | { ok: false; error: string }> {
   const index = await runtime.runGitExecAsync(["ls-files", "--unmerged", "-z"], 30_000);
   if (!index.ok) return { ok: false, error: index.stderr || index.error || "读取冲突文件索引失败" };
   const requested = new Set(relPaths);
-  const stages = new Map<string, Set<string>>();
+  const stages = new Map<string, Map<string, string>>();
   for (const entry of String(index.stdout || "").split("\0")) {
-    const match = entry.match(/^\d+ [a-f0-9]+ ([123])\t([\s\S]+)$/i);
+    const match = entry.match(/^(\d+ [a-f0-9]+) ([123])\t([\s\S]+)$/i);
     if (!match) continue;
-    const stage = match[1]!;
-    const indexPath = match[2]!;
+    const stage = match[2]!;
+    const indexPath = match[3]!;
     if (!requested.has(indexPath)) {
       if (requested.has(normalizeConflictPath(indexPath))) {
         return { ok: false, error: "冲突文件名与其他路径容易混淆，请使用 Git 处理该冲突" };
       }
       continue;
     }
-    const fileStages = stages.get(indexPath) ?? new Set<string>();
-    fileStages.add(stage);
+    const fileStages = stages.get(indexPath) ?? new Map<string, string>();
+    fileStages.set(stage, match[1]!);
     stages.set(indexPath, fileStages);
   }
   if (relPaths.some((filePath) => !stages.has(filePath))) {
@@ -350,6 +359,7 @@ export async function getConflictMergeSnapshotAsync(args: {
   repoRoot: string;
   relPath: string;
   reverse?: boolean;
+  operationState?: string;
 }): Promise<{ ok: true; snapshot: GitCommitPanelConflictMergeSnapshot } | { ok: false; error: string }> {
   const relPath = normalizeConflictPath(args.relPath);
   if (!relPath) return { ok: false, error: "缺少冲突文件路径" };
@@ -362,12 +372,13 @@ export async function getConflictMergeSnapshotAsync(args: {
     base,
     ours,
     theirs,
-    working,
+    working: { contentDigest, ...working },
   } = await readConflictMergeRevisionsAsync({
     runtime: args.runtime,
     repoRoot: args.repoRoot,
     relPath,
     reverse,
+    includeWorkingDigest: true,
   });
   const merge = buildConflictMergeMetadata({
     path: relPath,
@@ -381,6 +392,10 @@ export async function getConflictMergeSnapshotAsync(args: {
     snapshot: {
       path: relPath,
       reverseSides: reverse,
+      validationToken: contentDigest ? createHash("sha256").update(JSON.stringify([
+        args.repoRoot, relPath, args.operationState, reverse,
+        Array.from(unmerged.stages.get(relPath) ?? []), base, ours, theirs, contentDigest,
+      ])).digest("hex") : undefined,
       base,
       ours,
       theirs,

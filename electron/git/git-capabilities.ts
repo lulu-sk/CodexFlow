@@ -11,6 +11,7 @@ export type GitCapabilityState = {
   stashPushPathspecSupported: boolean;
   pathspecFromFileSupported: boolean;
   configuredHooksSupported: boolean;
+  pushUrlOverrideSupported?: boolean;
 };
 
 /**
@@ -48,5 +49,6 @@ export function buildGitCapabilityState(versionText: string): GitCapabilityState
     stashPushPathspecSupported: isGitVersionAtLeast(version, { major: 2, minor: 13, patch: 0 }),
     pathspecFromFileSupported: isGitVersionAtLeast(version, { major: 2, minor: 26, patch: 0 }),
     configuredHooksSupported: isGitVersionAtLeast(version, { major: 2, minor: 54, patch: 0 }),
+    pushUrlOverrideSupported: version ? isGitVersionAtLeast(version, { major: 2, minor: 46, patch: 0 }) : undefined,
   };
 }

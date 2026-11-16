@@ -838,6 +838,14 @@ export async function getConflictMergeSnapshotAsync(
   });
 }
 
+/** 校验单文件冲突快照后应用手工结果或整侧版本。 */
+export async function applyConflictMergeSnapshotAsync(
+  repoPath: string,
+  payload: { path: string; validationToken: string; reverse?: boolean } & ({ resultText: string } | { side: "ours" | "theirs" }),
+): Promise<GitFeatureResponse> {
+  return await callGitFeatureAsync("changes.conflictMerge.apply", { repoPath, ...payload });
+}
+
 /**
  * 读取统一冲突 resolver 列表所需的条目元数据，补齐批量采用 ours/theirs 前的可视状态。
  */
@@ -980,6 +988,7 @@ export async function runInteractiveRebasePlanAsync(
   payload: {
     targetHash: string;
     headHash: string;
+    branchRef: string;
     entries: Array<{ hash: string; action: GitInteractiveRebaseAction; message?: string }>;
   },
 ): Promise<GitFeatureResponse<{ shouldRefresh?: boolean; operationState?: string; completed?: boolean }>> {

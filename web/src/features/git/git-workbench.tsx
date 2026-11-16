@@ -62,6 +62,7 @@ import {
   abortRepositoryOperationAsync,
   applyUpdateTrackedBranchSelectionsAsync,
   applyConflictResolverSideAsync as applyConflictResolverSideApiAsync,
+  applyConflictMergeSnapshotAsync,
   applyStashAsync,
   cancelGitFeatureRequestAsync,
   clearGitConsoleAsync,
@@ -4921,6 +4922,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const changeListDraftScope = repoRoot && activeChangeListId && status?.repoRoot === repoRoot
     ? JSON.stringify([repoRoot, activeChangeListId])
     : "";
+  const liveCommitDraft = { repoPath, repoRoot, changeListDraftScope, currentCommitComposerDraft, commitAmendEnabled, commitAdvancedOptionsState };
+  const liveCommitDraftRef = useRef(liveCommitDraft);
+  liveCommitDraftRef.current = liveCommitDraft;
   useEffect(() => {
     if (commitAmendEnabled) return;
     if (!repoRoot) return;
@@ -5075,7 +5079,19 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     restoredChangeListDraftScope,
   ]);
 
-  /** 同一列表按输入顺序保存，切换前也等待已经开始的写入。 */
+  /** 让同一列表的写入按顺序进行，提交后的清空也遵守顺序。 */
+  const queueChangeListDraftWriteAsync = useCallback(async (scope: string, save: () => Promise<void>): Promise<void> => {
+    const saving = savingChangeListDraftsRef.current;
+    const write = (saving.get(scope) ?? Promise.resolve()).then(save);
+    saving.set(scope, write);
+    try {
+      await write;
+    } finally {
+      if (saving.get(scope) === write) saving.delete(scope);
+    }
+  }, []);
+
+  /** 切换前把等待中的草稿发出，并等待该列表已开始的写入。 */
   const flushPendingChangeListDraftAsync = useCallback(async (scope?: string): Promise<void> => {
     const pending = pendingChangeListDraftRef.current;
     const saving = savingChangeListDraftsRef.current;
@@ -5086,14 +5102,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
     pendingChangeListDraftRef.current = null;
     window.clearTimeout(pending.timer);
-    const write = (saving.get(pending.scope) ?? Promise.resolve()).then(pending.save);
-    saving.set(pending.scope, write);
-    try {
-      await write;
-    } finally {
-      if (saving.get(pending.scope) === write) saving.delete(pending.scope);
-    }
-  }, []);
+    await queueChangeListDraftWriteAsync(pending.scope, pending.save);
+  }, [queueChangeListDraftWriteAsync]);
   useEffect(() => () => {
     void flushPendingChangeListDraftAsync(changeListDraftScope);
   }, [changeListDraftScope, flushPendingChangeListDraftAsync]);
@@ -9542,6 +9552,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const resolveConflictMergeAsync = useCallback(async (result: { resultText: string } | { side: "ours" | "theirs" }): Promise<void> => {
     if (!conflictMergeDialogState?.snapshot) return;
     const snapshot = conflictMergeDialogState.snapshot;
+    if (!snapshot.validationToken) {
+      setError(gt("dialogs.conflictMerge.prompts.staleSnapshot", "冲突内容已变化，请重新读取后再应用"));
+      return;
+    }
     const targetRepoRoot = normalizeCommitRepoRoot(conflictMergeDialogState.repoRoot);
     setConflictMergeDialogState((prev) => {
       if (!prev) return prev;
@@ -9550,30 +9564,21 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         saving: true,
       };
     });
-    const writeRes = "side" in result
-      ? await applyConflictResolverSideApiAsync(conflictMergeDialogState.repoRoot, {
-        paths: [snapshot.path],
-        side: result.side,
-        reverse: snapshot.reverseSides === true,
-      })
-      : await writeWorkingFileAsync(conflictMergeDialogState.repoRoot, snapshot.path, result.resultText);
+    const writeRes = await applyConflictMergeSnapshotAsync(conflictMergeDialogState.repoRoot, {
+      ...result,
+      path: snapshot.path,
+      validationToken: snapshot.validationToken,
+      reverse: conflictMergeDialogState.reverse,
+    });
     if (!writeRes.ok) {
       setConflictMergeDialogState((prev) => prev ? { ...prev, saving: false } : prev);
       setError(getErrorText(writeRes.error, "workbench.misc.conflicts.writeResultFailed", "写入冲突结果失败"));
       return;
     }
-    if ("resultText" in result) {
-      const stageRes = await stageFilesAsync(conflictMergeDialogState.repoRoot, [snapshot.path]);
-      if (!stageRes.ok) {
-        setConflictMergeDialogState((prev) => prev ? { ...prev, saving: false } : prev);
-        setError(getErrorText(stageRes.error, "workbench.misc.conflicts.markResolvedFailed", "标记冲突为已解决失败"));
-        return;
-      }
-    }
     closeConflictMergeDialog();
     if (!targetRepoRoot) return;
     await continueResolvedOperationAsync(targetRepoRoot);
-  }, [closeConflictMergeDialog, conflictMergeDialogState, continueResolvedOperationAsync]);
+  }, [closeConflictMergeDialog, conflictMergeDialogState, continueResolvedOperationAsync, gt]);
 
   /**
    * 在 Diff 中定位到上一个/下一个变更行。
@@ -12013,48 +12018,63 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [clearCommitAmendRuntimeState, commitHooksAvailability.runByDefault]);
 
   /**
-   * 提交成功后清空当前 changelist 的消息草稿，但保留 author/authorDate/rename 选项以便后续继续复用。
+   * 只清理本次提交消耗的草稿，保留等待期间输入的内容或切换后的列表。
    */
-  const clearActiveChangeListDraftMessageAsync = useCallback(async (): Promise<void> => {
-    if (!repoRoot || !activeChangeListId || !activeChangeList || activeChangeList.readOnly) return;
-    if (!localChangesConfig.changeListsEnabled || localChangesConfig.stagingAreaEnabled) return;
-    await flushPendingChangeListDraftAsync(changeListDraftScope);
-    const patch = buildChangeListCommitDraftPatch(activeChangeList, {
-      ...currentCommitComposerDraft,
-      message: "",
-    });
-    const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, patch);
-    if (!res.ok) {
-      setError(getErrorText(res.error, "workbench.changelist.clearCommitDraftsFailed", "清理更改列表提交草稿失败"));
+  const clearSubmittedCommitDraftAsync = useCallback(async (submittedMessage: string): Promise<void> => {
+    /** 判断编辑器是否仍显示此次提交使用的草稿。 */
+    const stillShowsSubmittedDraft = (): boolean => {
+      const current = liveCommitDraftRef.current;
+      return current.repoPath === repoPath && current.repoRoot === repoRoot
+        && current.changeListDraftScope === changeListDraftScope && current.commitAmendEnabled === commitAmendEnabled
+        && current.commitAdvancedOptionsState === commitAdvancedOptionsState
+        && areChangeListCommitDraftsEqual(current.currentCommitComposerDraft, currentCommitComposerDraft);
+    };
+    if (submittedMessage.trim() !== currentCommitComposerDraft.message.trim() || !stillShowsSubmittedDraft()) return;
+    if (repoRoot && changeListDraftScope && activeChangeListId && activeChangeList && !activeChangeList.readOnly
+      && localChangesConfig.changeListsEnabled && !localChangesConfig.stagingAreaEnabled) {
+      await flushPendingChangeListDraftAsync(changeListDraftScope);
+      if (!stillShowsSubmittedDraft()) return;
+      const patch = buildChangeListCommitDraftPatch(activeChangeList, { ...currentCommitComposerDraft, message: "" });
+      await queueChangeListDraftWriteAsync(changeListDraftScope, async () => {
+        if (!stillShowsSubmittedDraft()) return;
+        const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, patch);
+        if (!res.ok) {
+          setError(getErrorText(res.error, "workbench.changelist.clearCommitDraftsFailed", "清理更改列表提交草稿失败"));
+          return;
+        }
+        if (!stillShowsSubmittedDraft()) return;
+        localChangeListDraftsRef.current.delete(changeListDraftScope);
+        setStatus((prev) => {
+          if (!prev || prev.repoRoot !== repoRoot || !stillShowsSubmittedDraft()) return prev;
+          return {
+            ...prev,
+            changeLists: {
+              ...prev.changeLists,
+              lists: (prev.changeLists?.lists || []).map((item) => String(item.id || "").trim() === activeChangeListId
+                ? { ...item, comment: patch.comment, data: patch.data }
+                : item),
+            },
+          };
+        });
+        resetCommitComposerState({ preserveChangeListDraftOptions: true });
+      });
       return;
     }
-    localChangeListDraftsRef.current.delete(changeListDraftScope);
-    setStatus((prev) => {
-      if (!prev || prev.repoRoot !== repoRoot) return prev;
-      return {
-        ...prev,
-        changeLists: {
-          ...prev.changeLists,
-          lists: (prev.changeLists?.lists || []).map((item) => {
-            if (String(item.id || "").trim() !== activeChangeListId) return item;
-            return {
-              ...item,
-              comment: patch.comment,
-              data: patch.data,
-            };
-          }),
-        },
-      };
-    });
+    resetCommitComposerState({ preserveChangeListDraftOptions: true });
   }, [
     activeChangeList,
     activeChangeListId,
     changeListDraftScope,
+    commitAdvancedOptionsState,
+    commitAmendEnabled,
     currentCommitComposerDraft,
     flushPendingChangeListDraftAsync,
     localChangesConfig.changeListsEnabled,
     localChangesConfig.stagingAreaEnabled,
+    queueChangeListDraftWriteAsync,
+    repoPath,
     repoRoot,
+    resetCommitComposerState,
   ]);
 
   /**
@@ -12137,8 +12157,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         });
       }
       if (res.data?.commitSucceeded === true) {
-        await clearActiveChangeListDraftMessageAsync();
-        resetCommitComposerState({ preserveChangeListDraftOptions: true });
+        await clearSubmittedCommitDraftAsync(args.message);
         await refreshAllAsync({ keepLog: false });
       } else if (args.amend) {
         clearCommitAmendRuntimeState(true);
@@ -12152,8 +12171,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const pushAfterCommit = postCommitPush?.mode === "preview"
       ? postCommitPush.context
       : res.data?.pushAfterCommit;
-    await clearActiveChangeListDraftMessageAsync();
-    resetCommitComposerState({ preserveChangeListDraftOptions: true });
+    await clearSubmittedCommitDraftAsync(args.message);
     const successState = finalizeGitCommitWorkflowSuccess({
       message: workflowRes.workflow.message,
       cleanupMessage: sanitizedOptions.cleanupMessage,
@@ -12178,7 +12196,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
     return true;
   }, [
-    clearActiveChangeListDraftMessageAsync,
+    clearSubmittedCommitDraftAsync,
     clearCommitAmendRuntimeState,
     commitAdvancedOptionsState,
     confirmCommitWarningChecksAsync,
@@ -12190,7 +12208,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     openPushAfterCommitAsync,
     refreshAllAsync,
     repoRoot,
-    resetCommitComposerState,
     resolveCommitWorkflowPayloadAsync,
   ]);
 
@@ -13162,7 +13179,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
     },
-    [applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, clearActiveChangeListDraftMessageAsync, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resetCommitComposerState, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, selectedRollbackEntries, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, trackedStageOperationBatches],
+    [applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, selectedRollbackEntries, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, trackedStageOperationBatches],
   );
 
   /**

@@ -46,9 +46,10 @@ function createConflictRuntime(state?: ConflictStageRuntimeState): {
   return {
     async runGitExecAsync(argv: string[]) {
       if (argv[0] === "ls-files" && argv[1] === "--unmerged") {
+        const stdout = state?.lsFilesStdout ?? "100644 0000000000000000000000000000000000000000 1\tsrc/conflict.ts\n";
         return {
           ok: true,
-          stdout: state?.lsFilesStdout ?? "100644 0000000000000000000000000000000000000000 1\tsrc/conflict.ts\n",
+          stdout: argv.includes("-z") ? stdout.replace(/\n/g, "\0") : stdout,
           stderr: "",
           exitCode: 0,
         };

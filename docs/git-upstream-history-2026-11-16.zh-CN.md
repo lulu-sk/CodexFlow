@@ -1,6 +1,6 @@
 # 上游 Git 相关提交完整清单
 
-下一轮对标起点：`7ec36ef88397e8b4f8a0f3c3c87f4623675360ea`（2027.1 EAP 开发快照，2026-11-16 UTC）。以后用这个提交和新的 `origin/master` 确定比较区间。
+下一轮对标起点：`36dd5f72226c464335d7c4e7427efe2ec074af18`（2027.1 EAP 开发快照，2026-11-16 UTC）。本次重新拉取后比 `7ec36ef88397` 多 4 个提交，改动属于 C++、Markdown 和 Groovy，未触及下列审查路径。历史清单仍保留原终点，数量不变。
 
 ## 推荐跟进（本轮已处理）
 
@@ -18,6 +18,20 @@
 | 静默认证、版本探测可重试、提示去装饰线 | [2b1177425ed2](https://github.com/JetBrains/intellij-community/commit/2b1177425ed2)：`GitHandlerAuthenticationManager`；[354edab2e774](https://github.com/JetBrains/intellij-community/commit/354edab2e774)：`GitExecutableFileTester`；[45b15fcf89c1](https://github.com/JetBrains/intellij-community/commit/45b15fcf89c1)：`GitCommandResult` | [Git 执行器](../electron/git/exec.ts)、[能力检测和错误提示](../electron/git/featureService.ts) |
 
 复审补充：推送预览只接受当前请求的结果，定向获取不改动已有的获取记录，固定提交分叉时不提供无效的合并或变基。重置只处理已确认的仓库、分支和上游，并保护同名的忽略文件。普通和强制移除都核对确认前读到的工作树身份。变基把普通交互和定点编辑分开，原生清单中的分支更新指令不会被内置编辑器覆盖。冲突路径有歧义时拒绝写入，草稿按顺序保存，钩子开关沿用 Git 原生的“跳过提交验证”范围。
+
+## 额外三轮复审
+
+每轮都重新覆盖上表 8 组。第一轮以最新远端的源码和历史为准，第二轮验证旧确认和并发操作，第三轮从面板入口跟到实际 Git 命令和回归用例。
+
+1. **上游对照。** 重查推送、冲突、变基、重置、提交与草稿、工作树、提交号与批量路径、静默探测。发现“从修订中获取”的覆盖预检仍会把大量路径塞进一条命令，改为分批读取状态，再统一问一次是否覆盖。实际测试用 375 个长路径，首尾两批都被检查，未选文件不变。同时先验证输入的修订并解析成完整树对象号，标签和 `HEAD~1`（上一提交）仍可用，直接输入 Git 选项会被拒绝。两边证据：[批量路径改动 `ba5c1d26d79d`](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d)、[按版本对象读取文件的 GetVersionAction](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/platform/vcs-impl/src/com/intellij/openapi/vcs/history/actions/GetVersionAction.java#L103)、[恢复预检和批量检出](../electron/git/featureService.ts)里的 `collectRestoreFromRevisionModifiedFilesAsync`、`restoreFilesFromRevisionAsync`。
+2. **旧确认与并发。** 在两个具有相同远端提交的裸仓中复现：强推预览看的是原来的仓库，执行前改配置却推到另一个仓库。强推现在用命令级配置固定已确认的推送地址，并保留原生钩子收到的远端名。另复现切到相同提交的另一分支时，旧变基计划仍能执行；现在同时核对当前分支与提交。重置、工作树删除、提交防重、冲突选边与静默认证也按同样思路核对。两边证据：[推送租约 `9ae196806526`](https://github.com/JetBrains/intellij-community/commit/9ae196806526)、[上游变基计划](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/plugins/git4idea/backend/src/rebase/log/GitInteractiveRebaseEntriesProvider.kt)里的 `currentRevision` 和 `LOG_NOT_UP_TO_DATE`、[强推和变基执行](../electron/git/featureService.ts)里的 `executePushAsync`、`runInteractiveRebasePlanActionAsync`。分支身份和推送地址的额外核对是本应用的保护。
+3. **入口和回归。** 再从面板检查上述每组命令和错误返回。单文件冲突的旧窗口曾能覆盖外部已暂存的结果；现在手工保存和整侧选择都要核对原冲突两侧、索引、当前操作和工作文件。真实仓库验证了 204 个带方括号的长冲突路径，批量操作没有改动未选冲突。SHA-256 仓库的固定提交推送同时验证 40 位前缀被拒绝、64 位完整提交可推送。两边证据：[冲突两侧 `36f365c052f9`](https://github.com/JetBrains/intellij-community/commit/36f365c052f9)、[按仓库读取提交号长度 `be868014cf87`](https://github.com/JetBrains/intellij-community/commit/be868014cf87)、[冲突快照](../electron/git/commitPanel/conflictMerge.ts)和[实际推送和冲突写入](../electron/git/featureService.ts)。单文件写前的快照核验是本地补充。
+
+复审提交草稿时另确认：等待提交完成期间继续输入或切换列表，旧成功回调会误清当前草稿。现在只在仓库、列表和原输入都没变时清理，清空和新草稿按顺序落盘。两边证据：[按关联列表更新草稿 `e287c8611fda`](https://github.com/JetBrains/intellij-community/commit/e287c8611fda)、[工作台清理入口](../web/src/features/git/git-workbench.tsx)的 `clearSubmittedCommitDraftAsync`。等待后台请求期间的核对是本地补充。
+
+验证：后端和前端 Git 全套 134 个测试文件、897 项通过；修订校验和草稿收尾后，相关 5 个文件、84 项再跑通过。前端、主进程类型检查和国际化检查均通过。
+
+已知范围：固定推送地址需要 Git 2.46 或更高；已知不支持的版本不显示强推，普通推送仍可用。最后一次核对后若其他进程恰好写入 Git 地址重写规则，或连接遭遇网络、服务器重定向，应用层无法把这些动作和 Git 推送锁在一起。变基和冲突也有写入前最后一次核验与实际 Git 操作之间的窗口。另有一个已证实的通用路径问题：文件名 ` a.txt` 和 `a.txt` 同时存在时，现有选择模型和部分后端入口会移除前导空格，暂存或恢复可能指错文件。这涉及[前端选择](../web/src/features/git/commit-panel/selection-model.ts)和[后端路径解析](../electron/git/featureService.ts)，本轮的批量参数改动未覆盖通用路径身份。本次验证覆盖 Git 自动回归和临时仓库，未做桌面逐按钮验收。
 
 ## 不推荐跟进
 

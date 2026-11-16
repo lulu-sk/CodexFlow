@@ -570,6 +570,7 @@
         "resolveWithPending": "当前仍有 {{changes}} 个未处理块，其中 {{conflicts}} 个是冲突。继续应用会按当前结果写回文件并执行 git add，是否继续？",
         "acceptSourceWithLabel": "当前结果已经修改。继续将直接整份采用{{label}}并关闭合并器，是否继续？",
         "discardResult": "将丢弃尚未应用的合并结果，确定继续吗？",
+        "staleSnapshot": "冲突内容已变化，请重新读取后再应用",
         "acceptSource": "当前结果已经修改。继续将直接整份采用该侧内容并关闭合并器，是否继续？"
       },
       "summary": {

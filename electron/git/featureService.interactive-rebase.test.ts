@@ -174,6 +174,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: firstHash,
             headHash,
+            branchRef: "refs/heads/master",
             entries: [{ hash: firstHash, action: "reword", message: "changed" }, { hash: headHash, action: "pick" }],
           },
           userDataPath: fixture.userDataPath,
@@ -216,7 +217,7 @@ describe("featureService interactive rebase", () => {
       const result = await dispatchGitFeatureAction({
         action: "log.rebasePlan.run",
         payload: {
-          repoPath: fixture.repo, targetHash: first, headHash: head,
+          repoPath: fixture.repo, targetHash: first, headHash: head, branchRef: "refs/heads/master",
           entries: [{ hash: first, action: "reword", message: "changed" }, { hash: head, action: "pick" }],
         },
         userDataPath: fixture.userDataPath,
@@ -350,6 +351,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: planRes.data?.targetHash,
             headHash: planRes.data?.headHash,
+            branchRef: planRes.data?.branchRef,
             entries: [
               { hash: entries[1]?.hash, action: "pick" },
               { hash: entries[0]?.hash, action: "reword", message: "one rewritten" },
@@ -399,6 +401,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: planRes.data?.targetHash,
             headHash: planRes.data?.headHash,
+            branchRef: planRes.data?.branchRef,
             entries: [
               { hash: entries[0]?.hash, action: "pick" },
               { hash: entries[1]?.hash, action: "squash", message: "combined history" },
@@ -441,6 +444,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: planRes.data?.targetHash,
             headHash: planRes.data?.headHash,
+            branchRef: planRes.data?.branchRef,
             entries: [
               { hash: entries[0]?.hash, action: "edit" },
               { hash: entries[1]?.hash, action: "pick" },
@@ -495,6 +499,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: planRes.data?.targetHash,
             headHash: "deadbeef",
+            branchRef: planRes.data?.branchRef,
             entries: planRes.data?.entries?.map((entry: { hash: string }) => ({ hash: entry.hash, action: "pick" })),
           },
           userDataPath: fixture.userDataPath,
@@ -514,6 +519,32 @@ describe("featureService interactive rebase", () => {
     },
     { timeout: 90_000 },
   );
+
+  it("切换到提交号相同的另一分支后，不执行旧分支的变基计划", async () => {
+    const fixture = await createRepoFixture("codexflow-rebase-branch-change");
+    try {
+      const target = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
+      const head = await appendCommitAsync(fixture.repo, "two.txt", "two\n", "two");
+      const plan = await dispatchGitFeatureAction({
+        action: "log.rebasePlan.get", payload: { repoPath: fixture.repo, targetHash: target }, userDataPath: fixture.userDataPath,
+      });
+      expect(plan.data?.branchRef).toBe("refs/heads/master");
+      await gitAsync(fixture.repo, ["switch", "-c", "review"]);
+      const result = await dispatchGitFeatureAction({
+        action: "log.rebasePlan.run",
+        payload: {
+          repoPath: fixture.repo, targetHash: target, headHash: head, branchRef: plan.data?.branchRef,
+          entries: [{ hash: target, action: "reword", message: "rewritten" }, { hash: head, action: "pick" }],
+        },
+        userDataPath: fixture.userDataPath,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("当前分支已变化");
+      expect((await gitAsync(fixture.repo, ["rev-parse", "refs/heads/master", "refs/heads/review"])).trim().split(/\r?\n/)).toEqual([head, head]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
 
   it(
     "log.rebasePlan.run 缺失计划条目应返回 unresolved-hash 反馈",
@@ -536,6 +567,7 @@ describe("featureService interactive rebase", () => {
             repoPath: fixture.repo,
             targetHash: planRes.data?.targetHash,
             headHash: planRes.data?.headHash,
+            branchRef: planRes.data?.branchRef,
             entries: [{ hash: planRes.data?.entries?.[0]?.hash, action: "pick" }],
           },
           userDataPath: fixture.userDataPath,
