@@ -81,7 +81,7 @@ type GitDetailsBrowserProps = {
   onMoveSpeedSearchMatch(direction: "next" | "previous"): void;
   onResetSpeedSearch(options?: { restoreFocus?: boolean }): void;
   onSelectNode(nodeKey: string, event: React.MouseEvent<HTMLButtonElement>): void;
-  onToggleExpanded(nodeKey: string): void;
+  onToggleExpanded(nodeKey: string, recursive: boolean): void;
   onEnsureSelected(nodeKey: string): void;
   onOpenDiff(path: string, hash: string, hashes?: string[]): void;
   onOpenLocation?(target: GitFileLocationTarget): void;
@@ -431,9 +431,9 @@ export function GitDetailsBrowser(props: GitDetailsBrowserProps): JSX.Element {
                         if (node.isFile && !event.ctrlKey && !event.metaKey && !event.shiftKey && nodePrimaryHash)
                           onOpenDiff(node.fullPath, nodePrimaryHash, nodeCommitHashes.length > 1 ? nodeCommitHashes : undefined);
                       }}
-                      onDoubleClick={() => {
+                      onDoubleClick={(event) => {
                         if (!node.isFile) {
-                          onToggleExpanded(node.key);
+                          onToggleExpanded(node.key, event.altKey);
                           return;
                         }
                         if (nodePrimaryHash)
@@ -468,7 +468,7 @@ export function GitDetailsBrowser(props: GitDetailsBrowserProps): JSX.Element {
                             onClick={(event) => {
                               event.preventDefault();
                               event.stopPropagation();
-                              onToggleExpanded(node.key);
+                              onToggleExpanded(node.key, event.altKey);
                             }}
                             title={expanded ? gt("details.browser.tree.collapse", "收起") : gt("details.browser.tree.expand", "展开")}
                           >

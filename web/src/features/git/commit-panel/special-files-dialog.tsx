@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { resolveGitTextWith } from "../git-i18n";
+import { setDirectoryExpansion } from "../tree-expansion";
 import type { GitStatusEntry, GitViewOptions } from "../types";
 import { useVirtualWindow } from "../use-virtual-window";
 import { resolveSpecialFilesActionGroups } from "./action-groups";
@@ -344,13 +345,10 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
   /**
    * 切换某个目录节点的展开状态；未命中过往状态时回落到默认展开策略而不是“全部展开”。
    */
-  const toggleExpanded = (nodeKey: string): void => {
-    const nextExpanded = !isBrowseNodeExpanded(nodeKey, currentState.expanded, defaultExpanded);
+  const toggleExpanded = (node: (typeof treeNodes)[number], recursive = false): void => {
+    const nextExpanded = !isBrowseNodeExpanded(node.key, currentState.expanded, defaultExpanded);
     patchBrowseState({
-      expanded: {
-        ...currentState.expanded,
-        [nodeKey]: nextExpanded,
-      },
+      expanded: setDirectoryExpansion(currentState.expanded, [node], nextExpanded, recursive),
     });
   };
 
@@ -445,7 +443,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
   /**
    * 按当前选中结果执行 Browse 动作集；open 成功后关闭对话框，保持与参考实现一致的 Browse 行为。
    */
-  const runCurrentActionAsync = async (action: "open" | "stage" | "ignore" | "delete"): Promise<void> => {
+  const runCurrentActionAsync = async (action: "open" | "stage" | "ignore" | "delete", recursive = false): Promise<void> => {
     const selectedNode = treeRows.find((row) => row.node.key === leadSelectedNodeKey)?.node || null;
     const selectedEntry = selectedNode ? (entryByPath.get(selectedNode.filePaths[0] || "") || null) : null;
     const effectiveSelectedPaths = selectedPaths;
@@ -456,7 +454,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
       return;
     }
     if (action === "open" && selectedNode && !selectedNode.isFile) {
-      toggleExpanded(selectedNode.key);
+      toggleExpanded(selectedNode, recursive);
       return;
     }
     if (effectiveSelectedPaths.length === 0) return;
@@ -648,7 +646,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 variant="secondary"
                 data-action-group={actionGroups.toolbarActionGroupId}
                 disabled={selectedPaths.length === 0}
-                onClick={() => void runCurrentActionAsync("open")}
+                onClick={(event) => void runCurrentActionAsync("open", event.altKey)}
               >
                 {gt("specialFilesDialog.actions.resolveSelectedConflicts", "解决选中冲突")}
               </Button>
@@ -748,14 +746,14 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 const currentNode = treeRows[currentIndex]?.node;
                 if (!currentNode || currentNode.isFile) return;
                 event.preventDefault();
-                if (!isBrowseNodeExpanded(currentNode.key, currentState.expanded, defaultExpanded)) toggleExpanded(currentNode.key);
+                if (!isBrowseNodeExpanded(currentNode.key, currentState.expanded, defaultExpanded)) toggleExpanded(currentNode, event.altKey);
                 return;
               }
               if (event.key === "ArrowLeft") {
                 const currentNode = treeRows[currentIndex]?.node;
                 if (!currentNode || currentNode.isFile) return;
                 event.preventDefault();
-                if (isBrowseNodeExpanded(currentNode.key, currentState.expanded, defaultExpanded)) toggleExpanded(currentNode.key);
+                if (isBrowseNodeExpanded(currentNode.key, currentState.expanded, defaultExpanded)) toggleExpanded(currentNode, event.altKey);
                 return;
               }
               if (event.key === "F4") {
@@ -768,7 +766,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
               }
               if (event.key === "Enter") {
                 event.preventDefault();
-                void runCurrentActionAsync("open");
+                void runCurrentActionAsync("open", event.altKey);
               }
             }}
           >
@@ -842,7 +840,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                         const target = event.target as HTMLElement | null;
                         if (target?.closest("button")) return;
                         if (!row.node.isFile) {
-                          toggleExpanded(row.node.key);
+                          toggleExpanded(row.node, event.altKey);
                           return;
                         }
                         if (!entry) return;
@@ -873,7 +871,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                             className="inline-flex h-3.5 w-3.5 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
                             onClick={(event) => {
                               event.stopPropagation();
-                              toggleExpanded(row.node.key);
+                              toggleExpanded(row.node, event.altKey);
                             }}
                           >
                             {expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -940,9 +938,9 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 type="button"
                 disabled={selectedPaths.length === 0}
                 className="flex w-full items-center rounded-apple-sm px-2 py-1 text-left text-xs hover:bg-[var(--cf-surface-hover)]"
-                onClick={() => {
+                onClick={(event) => {
                   setActionMenuState(null);
-                  void runCurrentActionAsync("open");
+                  void runCurrentActionAsync("open", event.altKey);
                 }}
               >
                 {gt("specialFilesDialog.actions.resolveSelectedConflicts", "解决选中冲突")}

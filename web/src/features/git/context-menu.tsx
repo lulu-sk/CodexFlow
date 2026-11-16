@@ -76,7 +76,7 @@ export type ContextMenuItemProps = {
   dimmed?: boolean;
   tone?: "default" | "danger";
   title?: string;
-  onClick?(): void;
+  onClick?(event: React.MouseEvent<HTMLButtonElement>): void;
 };
 
 /**

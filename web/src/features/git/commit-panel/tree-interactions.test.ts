@@ -72,7 +72,7 @@ describe("commit tree interactions", () => {
       rows,
       currentRowKey: "node:dir",
       key: "ArrowRight",
-      isExpanded: () => false,
+      isExpanded: (rowKey) => rowKey !== "node:dir",
       findParentRowKey: () => "group:default",
     })).toEqual({
       focusRowKey: "node:dir",

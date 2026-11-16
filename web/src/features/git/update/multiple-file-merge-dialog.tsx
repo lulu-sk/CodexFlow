@@ -23,6 +23,7 @@ import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
 import { interpolateI18nText } from "@/lib/translate";
+import { setDirectoryExpansion } from "../tree-expansion";
 import type {
   GitConflictMergeSessionEntry,
   GitConflictMergeSessionSnapshot,
@@ -311,16 +312,6 @@ export function MultipleFileMergeDialog(props: MultipleFileMergeDialogProps): Re
     });
   }, [props.groupByDirectory, props.selectedPath, props.showResolved, snapshot]);
 
-  /**
-   * 切换目录节点展开态，未显式折叠的节点默认视为展开，与提交面板保持一致。
-   */
-  const toggleDirectoryNodeExpanded = (nodeKey: string): void => {
-    setTreeExpanded((prev) => ({
-      ...prev,
-      [nodeKey]: prev[nodeKey] === false,
-    }));
-  };
-
   return (
     <Dialog open={props.open} onOpenChange={props.onOpenChange}>
       <DialogContent className="h-[min(88vh,820px)] w-[min(1180px,calc(100vw-24px))] max-w-[1180px] overflow-hidden p-0">
@@ -431,7 +422,10 @@ export function MultipleFileMergeDialog(props: MultipleFileMergeDialogProps): Re
                                 className="flex min-w-0 items-center gap-2 text-left"
                                 style={{ paddingLeft: `${row.depth * 18}px` }}
                                 data-testid={`conflict-resolver-directory-${node.key}`}
-                                onClick={() => toggleDirectoryNodeExpanded(node.key)}
+                                onClick={(event) => {
+                                  const recursive = event.altKey;
+                                  setTreeExpanded((prev) => setDirectoryExpansion(prev, [node], prev[node.key] === false, recursive));
+                                }}
                               >
                                 <span className="inline-flex h-4 w-4 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]">
                                   {expanded ? <ChevronDown className="h-3.5 w-3.5 text-[var(--cf-text-secondary)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--cf-text-secondary)]" />}

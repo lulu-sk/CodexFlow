@@ -227,6 +227,7 @@ import {
 } from "./git-workbench-utils";
 import { toErrorText as formatRawGitErrorText } from "./error-text";
 import { resolveGitUpdateMethodLabel } from "./git-i18n";
+import { setDirectoryExpansion, setTreeRowExpansion } from "./tree-expansion";
 import {
   buildCommitDetailsContextMenuGroups,
   buildCommitDetailsSelectionChanges,
@@ -14325,21 +14326,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       for (const group of commitTreeGroups) next[group.key] = true;
       return next;
     });
-    setCommitTreeExpanded((prev) => {
-      const next = { ...prev };
-      const walk = (nodes: CommitPanelTreeNode[]) => {
-        for (const node of nodes) {
-          if (node.isFile) continue;
-          if (!canCommitTreeNodeExpandSafely(node.fileCount || node.count || 0)) continue;
-          next[node.key] = true;
-          walk(node.children);
-        }
-      };
-      for (const group of commitTreeGroups) {
-        walk(group.treeNodes);
-      }
-      return next;
-    });
+    setCommitTreeExpanded((prev) => setDirectoryExpansion(
+      prev, commitTreeGroups.flatMap((group) => group.treeNodes), true, true,
+      (node) => canCommitTreeNodeExpandSafely(node.fileCount || node.count || 0),
+    ));
   }, [commitTreeGroups]);
 
   /**
@@ -14351,66 +14341,44 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       for (const group of commitTreeGroups) next[group.key] = false;
       return next;
     });
-    setCommitTreeExpanded((prev) => {
-      const next = { ...prev };
-      const walk = (nodes: CommitPanelTreeNode[]) => {
-        for (const node of nodes) {
-          if (node.isFile) continue;
-          next[node.key] = false;
-          walk(node.children);
-        }
-      };
-      for (const group of commitTreeGroups) {
-        walk(group.treeNodes);
-      }
-      return next;
-    });
+    setCommitTreeExpanded((prev) => setDirectoryExpansion(prev, commitTreeGroups.flatMap((group) => group.treeNodes), false, true));
   }, [commitTreeGroups]);
 
   /**
    * 详情面板一键展开所有目录节点。
    */
   const expandAllDetailTree = useCallback((): void => {
-    setDetailTreeExpanded((prev) => {
-      const next = { ...prev };
-      const walk = (nodes: DetailTreeNode[]) => {
-        for (const node of nodes) {
-          if (node.isFile) continue;
-          next[node.key] = true;
-          walk(node.children);
-        }
-      };
-      walk(detailFileTree);
-      return next;
-    });
+    setDetailTreeExpanded((prev) => setDirectoryExpansion(prev, detailFileTree, true, true));
   }, [detailFileTree]);
 
   /**
    * 详情面板一键收起所有目录节点。
    */
   const collapseAllDetailTree = useCallback((): void => {
-    setDetailTreeExpanded((prev) => {
-      const next = { ...prev };
-      const walk = (nodes: DetailTreeNode[]) => {
-        for (const node of nodes) {
-          if (node.isFile) continue;
-          next[node.key] = false;
-          walk(node.children);
-        }
-      };
-      walk(detailFileTree);
-      return next;
-    });
+    setDetailTreeExpanded((prev) => setDirectoryExpansion(prev, detailFileTree, false, true));
   }, [detailFileTree]);
+
+  /**
+   * 切换详情文件夹，Alt 手势一并更新其下级目录。
+   */
+  const toggleDetailTreeExpanded = (nodeKey: string, recursive: boolean): void => {
+    const node = detailNodeByKey.get(nodeKey);
+    if (!node) return;
+    setDetailTreeExpanded((prev) => setDirectoryExpansion(prev, [node], prev[nodeKey] === false, recursive));
+  };
 
   /**
    * 切换 Worktree 树节点展开状态，默认展开。
    */
-  const toggleWorktreeTreeExpanded = useCallback((nodeKey: string): void => {
-    const key = String(nodeKey || "").trim();
-    if (!key) return;
-    setWorktreeTreeExpanded((prev) => ({ ...prev, [key]: prev[key] === false }));
-  }, []);
+  const toggleWorktreeTreeExpanded = (row: WorktreeTreeRow, recursive: boolean): void => {
+    const fullRows = recursive && row.kind === "group" ? buildWorktreeTreeRows(repoRoot, displayWorktreeItems, {}) : null;
+    setWorktreeTreeExpanded((prev) => {
+      const expanded = prev[row.key] === false;
+      return fullRows
+        ? setTreeRowExpansion(prev, fullRows, row.key, expanded, (child) => child.canExpand)
+        : { ...prev, [row.key]: expanded };
+    });
+  };
 
   /**
    * 应用日志日期筛选预设；自定义范围通过对话框录入。
@@ -15864,11 +15832,25 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               onPerformStageOperation={async (entries, action) => {
                 await runCommitTreeStageOperationAsync(entries, action);
               }}
-              onToggleGroupExpanded={(groupKey) => {
-                setCommitGroupExpanded((prev) => ({ ...prev, [groupKey]: prev[groupKey] === false }));
+              onToggleGroupExpanded={(groupKey, recursive) => {
+                const group = commitTreeGroups.find((item) => item.key === groupKey);
+                if (!group || group.manyFiles) return;
+                const expanded = commitGroupExpanded[groupKey] === false;
+                setCommitGroupExpanded((prev) => ({ ...prev, [groupKey]: expanded }));
+                if (recursive) {
+                  setCommitTreeExpanded((prev) => setDirectoryExpansion(
+                    prev, group.treeNodes, expanded, true,
+                    (node) => canCommitTreeNodeExpandSafely(node.fileCount || node.count || 0),
+                  ));
+                }
               }}
-              onToggleTreeExpanded={(nodeKey) => {
-                setCommitTreeExpanded((prev) => ({ ...prev, [nodeKey]: prev[nodeKey] === false }));
+              onToggleTreeExpanded={(nodeKey, recursive) => {
+                const node = commitNodeByKey.get(nodeKey);
+                if (!node) return;
+                setCommitTreeExpanded((prev) => setDirectoryExpansion(
+                  prev, [node], prev[nodeKey] === false, recursive,
+                  recursive ? (child) => canCommitTreeNodeExpandSafely(child.fileCount || child.count || 0) : undefined,
+                ));
               }}
               onToggleInclusion={(itemIds, included, repoRoots) => {
                 setCommitInclusionState((prev) => setCommitInclusionForItemIds(prev, itemIds, included, repoRoots));
@@ -16509,9 +16491,18 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                               setBranchPanelFocusedRowKey(row.key);
                               branchPanelContainerRef.current?.focus();
                             }}
-                            onClick={() => {
+                            onClick={(event) => {
+                              if (event.altKey && branchPanelGroupByDirectory) {
+                                const fullRows = buildBranchPanelRows(
+                                  branchPopup, branchSelectedRepoRoot, { favorites: true, local: true, remote: true }, true, {}, gt,
+                                );
+                                setBranchDirectoryOpen((prev) => setTreeRowExpansion(
+                                  prev, fullRows, row.key, !expanded,
+                                  (child) => child.kind === "group" && !!child.directoryPath,
+                                ));
+                              }
                               if (isDirectoryGroup) {
-                                setBranchDirectoryOpen((prev) => ({ ...prev, [row.key]: prev[row.key] === false }));
+                                if (!event.altKey) setBranchDirectoryOpen((prev) => ({ ...prev, [row.key]: prev[row.key] === false }));
                                 return;
                               }
                               setBranchGroupOpen((prev) => ({
@@ -17140,9 +17131,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 }}
                 onResetSpeedSearch={resetDetailSpeedSearch}
                 onSelectNode={selectDetailNode}
-                onToggleExpanded={(nodeKey) => {
-                  setDetailTreeExpanded((prev) => ({ ...prev, [nodeKey]: !(prev[nodeKey] !== false) }));
-                }}
+                onToggleExpanded={toggleDetailTreeExpanded}
                 onEnsureSelected={(nodeKey) => {
                   setActiveSelectionScope("detail");
                   if (!selectedDetailNodeKeys.includes(nodeKey)) setSelectedDetailNodeKeys([nodeKey]);
@@ -17494,7 +17483,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                         {row.canExpand ? (
                           <button
                             className="rounded-apple-sm p-[1px] hover:bg-[var(--cf-surface-hover)]"
-                            onClick={() => toggleWorktreeTreeExpanded(row.key)}
+                            onClick={(event) => toggleWorktreeTreeExpanded(row, event.altKey)}
                             title={row.expanded ? gt("workbench.details.context.collapse", "折叠") : gt("workbench.details.context.expand", "展开")}
                           >
                             {row.expanded ? <ChevronDown className="h-3.5 w-3.5" /> : <ChevronRight className="h-3.5 w-3.5" />}
@@ -19056,10 +19045,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         <ContextMenu menu={menu} onClose={() => setMenu(null)}>
           {!targetIsFile ? (
             <>
-              <ContextMenuItem label={expanded ? gt("workbench.details.context.collapse", "折叠") : gt("workbench.details.context.expand", "展开")} disabled={disabled} onClick={() => {
+              <ContextMenuItem label={expanded ? gt("workbench.details.context.collapse", "折叠") : gt("workbench.details.context.expand", "展开")} disabled={disabled} onClick={(event) => {
                 setMenu(null);
-                if (!targetNodeKey) return;
-                setDetailTreeExpanded((prev) => ({ ...prev, [targetNodeKey]: !expanded }));
+                toggleDetailTreeExpanded(targetNodeKey, event.altKey);
               }} />
               <ContextMenuItem label={gt("workbench.details.context.copyPath", "复制路径")} disabled={disabled} onClick={async () => {
                 setMenu(null);
@@ -19366,7 +19354,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                               {!node.isFile ? (
                                 <button
                                   className="flex h-4 w-4 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
-                                  onClick={() => setPushFileTreeExpanded((prev) => ({ ...prev, [node.key]: !expanded }))}
+                                  onClick={(event) => {
+                                    const recursive = event.altKey;
+                                    setPushFileTreeExpanded((prev) => setDirectoryExpansion(prev, [node], prev[node.key] === false, recursive));
+                                  }}
                                   title={expanded ? gt("workbench.misc.push.collapse", "收起") : gt("workbench.misc.push.expand", "展开")}
                                 >
                                   {expanded ? <ChevronDown className="h-3 w-3" /> : <ChevronRight className="h-3 w-3" />}
@@ -20093,9 +20084,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                           ? `${node.fullPath}\n${gt("dialogs.branchCompareFiles.fromPath", "来自 {{path}}", { path: node.oldPath })}`
                           : node.fullPath)
                         : node.fullPath}
-                      onClick={() => {
+                      onClick={(event) => {
                         if (!node.isFile) {
-                          setBranchCompareFilesTreeExpanded((prev) => ({ ...prev, [node.key]: !expanded }));
+                          const recursive = event.altKey;
+                          setBranchCompareFilesTreeExpanded((prev) => setDirectoryExpansion(prev, [node], prev[node.key] === false, recursive));
                           return;
                         }
                         void openDiffAsync(
@@ -20121,11 +20113,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                         <>
                           <span
                             className="inline-flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              setBranchCompareFilesTreeExpanded((prev) => ({ ...prev, [node.key]: !expanded }));
-                            }}
                             title={expanded ? gt("details.browser.tree.collapse", "收起") : gt("details.browser.tree.expand", "展开")}
                           >
                             {expanded ? <ChevronDown className="h-3.5 w-3.5 text-[var(--cf-text-secondary)]" /> : <ChevronRight className="h-3.5 w-3.5 text-[var(--cf-text-secondary)]" />}

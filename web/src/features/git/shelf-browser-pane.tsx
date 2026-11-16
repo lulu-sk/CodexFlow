@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { resolveGitTextWith } from "./git-i18n";
+import { setTreeRowExpansion } from "./tree-expansion";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -256,11 +257,13 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
   /**
    * 切换目录/shelf/tag 节点展开态；未显式记录的节点默认视为展开，保持与参考实现一致的初始展开语义。
    */
-  const toggleExpanded = (rowKey: string): void => {
-    setExpandedRows((prev) => ({
-      ...prev,
-      [rowKey]: prev[rowKey] === false,
-    }));
+  const toggleExpanded = (rowKey: string, recursive: boolean): void => {
+    setExpandedRows((prev) => {
+      const expanded = prev[rowKey] === false;
+      return recursive
+        ? setTreeRowExpansion(prev, fullyExpandedRows, rowKey, expanded, isExpandableShelfRow)
+        : { ...prev, [rowKey]: expanded };
+    });
   };
 
   /**
@@ -494,8 +497,8 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                       <button
                         type="button"
                         className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
-                        onClick={() => {
-                          toggleExpanded(row.key);
+                        onClick={(event) => {
+                          toggleExpanded(row.key, event.altKey);
                         }}
                       >
                         {row.expanded ? (
@@ -510,8 +513,8 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                         onClick={() => {
                           setActiveRowKey(row.key);
                         }}
-                        onDoubleClick={() => {
-                          toggleExpanded(row.key);
+                        onDoubleClick={(event) => {
+                          toggleExpanded(row.key, event.altKey);
                         }}
                       >
                         <div className="truncate text-[11px] font-apple-medium uppercase tracking-[0.08em] text-[var(--cf-text-secondary)]">
@@ -539,8 +542,8 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                         type="button"
                         className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
                         style={{ marginLeft: `${row.depth * 16}px` }}
-                        onClick={() => {
-                          toggleExpanded(row.key);
+                        onClick={(event) => {
+                          toggleExpanded(row.key, event.altKey);
                         }}
                       >
                         {row.expanded ? (
@@ -555,8 +558,8 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                         onClick={() => {
                           setActiveRowKey(row.key);
                         }}
-                        onDoubleClick={() => {
-                          toggleExpanded(row.key);
+                        onDoubleClick={(event) => {
+                          toggleExpanded(row.key, event.altKey);
                         }}
                         title={row.label}
                       >
@@ -594,8 +597,8 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                           type="button"
                           className="mt-0.5 inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
                           style={{ marginLeft: `${row.depth * 16}px` }}
-                          onClick={() => {
-                            toggleExpanded(row.key);
+                          onClick={(event) => {
+                            toggleExpanded(row.key, event.altKey);
                           }}
                         >
                           {row.expanded ? (
