@@ -110,6 +110,80 @@ describe("featureService stage actions", () => {
     }
   }, { timeout: 90_000 });
 
+  it("从修订批量获取长路径时，一次核对并确认所有会覆盖的本地改动", async () => {
+    const fixture = await createRepoFixture("codexflow-restore-many-paths");
+    try {
+      await gitAsync(fixture.repo, ["config", "core.autocrlf", "false"]);
+      await gitAsync(fixture.repo, ["config", "core.eol", "lf"]);
+      const files = Array.from({ length: 375 }, (_, index) => `cases/${index}-${"a".repeat(100)} [文件].txt`);
+      const modified = [files[0]!, files.at(-1)!];
+      await Promise.all(files.map((file) => writeFileAsync(fixture.repo, file, "older\n")));
+      await gitAsync(fixture.repo, ["add", "--", "cases"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "older version"]);
+      const revision = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+      await Promise.all(files.map((file) => writeFileAsync(fixture.repo, file, "newer\n")));
+      await gitAsync(fixture.repo, ["commit", "-am", "newer version"]);
+      await Promise.all([...modified, "keep.txt"].map((file) => writeFileAsync(fixture.repo, file, "local change\n")));
+
+      const action = "changes.restoreFromRevision";
+      const payload = { repoPath: fixture.repo, files, revision };
+      const blocked = await dispatchGitFeatureAction({ action, payload, userDataPath: fixture.userDataPath });
+      expect(blocked.ok).toBe(false);
+      expect(blocked.data?.operationProblem, blocked.error).toBeDefined();
+      expect(new Set(blocked.data?.operationProblem?.files)).toEqual(new Set(modified));
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("");
+      expect(await fsp.readFile(path.join(fixture.repo, modified[0]!), "utf8")).toBe("local change\n");
+
+      const restored = await dispatchGitFeatureAction({
+        action, payload: { ...payload, overwriteModified: true }, userDataPath: fixture.userDataPath,
+      });
+      expect(restored.ok, restored.error).toBe(true);
+      const staged = await gitAsync(fixture.repo, ["diff", "--cached", "--name-only", "-z"]);
+      expect(new Set(staged.split("\0").filter(Boolean))).toEqual(new Set(files));
+      expect(await fsp.readFile(path.join(fixture.repo, modified[1]!), "utf8")).toBe("older\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "keep.txt"), "utf8")).toBe("local change\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, { timeout: 90_000 });
+
+  it("从修订获取先验证版本，拒绝无效输入并正常接受标签和相对修订", async () => {
+    const fixture = await createRepoFixture("codexflow-restore-revision");
+    try {
+      await gitAsync(fixture.repo, ["config", "core.autocrlf", "false"]);
+      await gitAsync(fixture.repo, ["config", "core.eol", "lf"]);
+      await gitAsync(fixture.repo, ["tag", "restore-base"]);
+      await writeFileAsync(fixture.repo, "tracked.txt", "new tracked\n");
+      await writeFileAsync(fixture.repo, "keep.txt", "new keep\n");
+      await gitAsync(fixture.repo, ["commit", "-am", "newer versions"]);
+      await writeFileAsync(fixture.repo, "tracked.txt", "unsaved change\n");
+
+      const request = { action: "changes.restoreFromRevision", userDataPath: fixture.userDataPath };
+      const payload = { repoPath: fixture.repo, files: ["tracked.txt"] };
+      const invalid = await dispatchGitFeatureAction({
+        ...request, payload: { ...payload, revision: "--not-a-revision" },
+      });
+      expect(invalid.ok).toBe(false);
+      expect(invalid.error).toContain("无法读取修订");
+      expect(invalid.data?.operationProblem).toBeUndefined();
+      expect(await fsp.readFile(path.join(fixture.repo, "tracked.txt"), "utf8")).toBe("unsaved change\n");
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("");
+
+      const fromTag = await dispatchGitFeatureAction({
+        ...request, payload: { ...payload, files: ["keep.txt"], revision: "restore-base" },
+      });
+      expect(fromTag.ok, fromTag.error).toBe(true);
+      expect(await fsp.readFile(path.join(fixture.repo, "keep.txt"), "utf8")).toBe("keep\n");
+      const fromParent = await dispatchGitFeatureAction({
+        ...request, payload: { ...payload, revision: "HEAD~1", overwriteModified: true },
+      });
+      expect(fromParent.ok, fromParent.error).toBe(true);
+      expect(await fsp.readFile(path.join(fixture.repo, "tracked.txt"), "utf8")).toBe("base\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, { timeout: 90_000 });
+
   it("SHA-256 日志按完整提交号搜索，并立即显示 Git 外部切换的分支", async () => {
     const fixture = await createRepoFixture("codexflow-sha256-log", "sha256");
     try {

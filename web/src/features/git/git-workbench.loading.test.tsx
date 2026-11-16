@@ -388,6 +388,107 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it.each(["继续输入", "切换活动列表", "切换仓库", "清空请求等待期间输入", "原草稿未变"])("提交成功只清理原稿：%s", async (scenario) => {
+    const previousHost = window.host;
+    let releaseCommit!: () => void;
+    let releaseClear!: () => void;
+    const commitReady = new Promise<void>((resolve) => { releaseCommit = resolve; });
+    const clearReady = new Promise<void>((resolve) => { releaseClear = resolve; });
+    const drafts = new Map([["/commit-repo", "本次提交"], ["/next-repo", "另一个草稿"]]);
+    let activeListId = "default";
+    const call = vi.fn(async ({ action, payload }: { action: string; payload?: { repoPath?: string; id?: string; comment?: string; message?: string } }) => {
+      const repo = payload?.repoPath || "";
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot: repo, branch: "main" } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot: repo, branch: "main", ignoredEntries: [], defaultCommitAuthor: "Test <test@example.com>",
+        entries: [{ path: "sample.txt", x: " ", y: "M", staged: false, unstaged: true, untracked: false,
+          ignored: false, renamed: false, deleted: false, statusText: "M", changeListId: "default" }],
+        localChanges: { changeListsEnabled: true, stagingAreaEnabled: false },
+        changeLists: { activeListId, lists: [
+          { id: "default", name: "Default", isDefault: activeListId === "default", comment: drafts.get(repo) },
+          { id: "next", name: "下一列表", isDefault: activeListId === "next", comment: "另一列表草稿" },
+        ] },
+      } };
+      if (action === "commit.create") {
+        await commitReady;
+        return { ok: true, data: { commitHash: "a".repeat(40) } };
+      }
+      if (action === "changelist.updateData") {
+        if (payload?.comment === "") await clearReady;
+        drafts.set(repo, payload?.comment || "");
+        return { ok: true, data: {} };
+      }
+      if (action === "changelist.setActive") {
+        activeListId = payload?.id || "default";
+        return { ok: true, data: {} };
+      }
+      if (action === "log.get") return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 在当前编辑器输入下一次提交的草稿。 */
+    const enterNextDraftAsync = async (): Promise<void> => {
+      const editor = host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input");
+      expect(editor).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "下一次提交");
+        editor?.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/commit-repo" active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      const checkbox = host.querySelector<HTMLInputElement>('[data-testid^="commit-node-"][title="sample.txt"] input[type="checkbox"]');
+      expect(checkbox).not.toBeNull();
+      if (!checkbox?.checked) await act(async () => { checkbox?.click(); });
+      const editor = host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input");
+      const footer = editor?.closest(".cf-git-pane-footer");
+      const commit = Array.from(footer?.querySelectorAll("button") || []).find((button) => /^(全部提交|提交)$/.test(button.textContent?.trim() || ""));
+      expect(commit?.disabled).toBe(false);
+      expect(editor?.value).toBe("本次提交");
+      await act(async () => { commit?.click(); });
+      expect(call.mock.calls.find(([request]) => request.action === "commit.create")?.[0], host.textContent || "")
+        .toMatchObject({ payload: { message: "本次提交" } });
+
+      if (scenario === "继续输入") await enterNextDraftAsync();
+      if (scenario === "切换仓库") await act(async () => { root.render(<GitWorkbench repoPath="/next-repo" active />); });
+      if (scenario === "切换活动列表") {
+        const group = host.querySelector('[data-testid="commit-group-cl:next"]');
+        expect(group).not.toBeNull();
+        await act(async () => { group?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+        const activate = Array.from(document.querySelectorAll("button")).find((button) => button.textContent?.includes("设为活动更改列表"));
+        expect(activate).toBeDefined();
+        await act(async () => { activate?.click(); await vi.advanceTimersByTimeAsync(300); });
+        expect(activeListId).toBe("next");
+      }
+      await act(async () => { releaseCommit(); });
+      if (scenario === "清空请求等待期间输入") {
+        expect(call.mock.calls.some(([request]) => request.action === "changelist.updateData" && request.payload?.comment === "")).toBe(true);
+        await enterNextDraftAsync();
+        await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+        expect(drafts.get("/commit-repo")).toBe("本次提交");
+      }
+      await act(async () => { releaseClear(); await vi.advanceTimersByTimeAsync(300); });
+      const expected = scenario === "原草稿未变" ? "" : scenario === "切换仓库" ? "另一个草稿"
+        : scenario === "切换活动列表" ? "另一列表草稿" : "下一次提交";
+      const currentRepo = scenario === "切换仓库" ? "/next-repo" : "/commit-repo";
+      expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe(expected);
+      expect(drafts.get(currentRepo)).toBe(scenario === "切换活动列表" ? "本次提交" : expected);
+    } finally {
+      releaseCommit();
+      releaseClear();
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("提交面板和提交详情支持 Alt 展开与收起下级目录，普通点击保留下级状态", async () => {
     const previousHost = window.host;
     const files = ["src/root.ts", "src/nested/child.ts", "other/sibling.ts"].map((path) => ({ path, status: "M" }));

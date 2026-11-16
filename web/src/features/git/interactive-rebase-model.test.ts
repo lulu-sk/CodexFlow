@@ -18,6 +18,7 @@ import {
 const PLAN_FIXTURE: GitInteractiveRebasePlan = {
   targetHash: "1111111",
   headHash: "3333333",
+  branchRef: "refs/heads/main",
   baseHash: "0000000",
   rootMode: false,
   entries: [
@@ -76,6 +77,7 @@ describe("interactive-rebase-model", () => {
     expect(payload).toEqual({
       targetHash: "1111111",
       headHash: "3333333",
+      branchRef: "refs/heads/main",
       entries: [
         { hash: "2222222", action: "reword", message: "second rewritten" },
         { hash: "1111111", action: "pick", message: undefined },

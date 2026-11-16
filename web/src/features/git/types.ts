@@ -803,6 +803,7 @@ export type GitConflictMergeMetadata = {
 export type GitConflictMergeSnapshot = {
   path: string;
   reverseSides?: boolean;
+  validationToken?: string;
   base: GitConflictMergeRevision;
   ours: GitConflictMergeRevision;
   theirs: GitConflictMergeRevision;
@@ -1029,6 +1030,7 @@ export type GitInteractiveRebaseEntry = {
 export type GitInteractiveRebasePlan = {
   targetHash: string;
   headHash: string;
+  branchRef: string;
   baseHash?: string;
   rootMode: boolean;
   entries: GitInteractiveRebaseEntry[];

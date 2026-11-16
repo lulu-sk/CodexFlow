@@ -372,6 +372,7 @@ type GitInteractiveRebasePlanFailureResult = {
 type GitInteractiveRebasePlanSnapshot = {
   targetHash: string;
   headHash: string;
+  branchRef: string;
   baseHash?: string;
   rootMode: boolean;
   entries: GitInteractiveRebasePlanEntry[];
@@ -2323,40 +2324,44 @@ async function getGitCapabilityStateAsync(ctx: GitFeatureContext, repoRoot: stri
   return nextState;
 }
 
-/**
- * 批量传递字面路径；旧 Git 按参数长度拆分，避免撞上 Windows 命令行上限。
- */
-async function runGitForPathsAsync(
-  ctx: GitFeatureContext, repoRoot: string, argv: string[], paths: string[], timeoutMs = 120_000,
-): Promise<GitExecResult> {
-  const success = { ok: true, stdout: "", stderr: "", exitCode: 0 };
-  if (!paths.length) return success;
-  if (paths.some((filePath) => filePath.includes("\0"))) {
-    return { ...success, ok: false, exitCode: -1, error: "文件路径包含非法空字节" };
-  }
-  const base = ["--literal-pathspecs", ...argv];
-  /** 估算 UTF-8 与 Windows 参数引用所需空间，取两者较大值。 */
-  const widthOf = (filePath: string) => Math.max(Buffer.byteLength(filePath), filePath.length * 2) + 3;
-  if (paths.reduce((sum, filePath) => sum + widthOf(filePath), 0) <= 20_000) {
-    return runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...paths], timeoutMs);
-  }
-  if ((await getGitCapabilityStateAsync(ctx, repoRoot)).pathspecFromFileSupported) {
-    return runGitSpawnAsync(ctx, repoRoot, [...base, "--pathspec-from-file=-", "--pathspec-file-nul"], timeoutMs, undefined, `${paths.join("\0")}\0`);
-  }
+/** 按 UTF-8 和 Windows 命令行引用的较大宽度分批传递路径。 */
+function splitGitPathArgs(paths: string[]): string[][] {
+  const batches: string[][] = [];
   let batch: string[] = [];
   let width = 0;
   for (const filePath of paths) {
-    const next = widthOf(filePath);
+    const next = Math.max(Buffer.byteLength(filePath), filePath.length * 2) + 3;
     if (batch.length && width + next > 20_000) {
-      const res = await runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...batch], timeoutMs);
-      if (!res.ok) return res;
+      batches.push(batch);
       batch = [];
       width = 0;
     }
     batch.push(filePath);
     width += next;
   }
-  return runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...batch], timeoutMs);
+  if (batch.length) batches.push(batch);
+  return batches;
+}
+
+/** 批量传递字面路径；旧 Git 按参数长度拆分，避免撞上 Windows 命令行上限。 */
+async function runGitForPathsAsync(
+  ctx: GitFeatureContext, repoRoot: string, argv: string[], paths: string[], timeoutMs = 120_000,
+): Promise<GitExecResult> {
+  let res: GitExecResult = { ok: true, stdout: "", stderr: "", exitCode: 0 };
+  if (!paths.length) return res;
+  if (paths.some((filePath) => filePath.includes("\0"))) {
+    return { ...res, ok: false, exitCode: -1, error: "文件路径包含非法空字节" };
+  }
+  const base = ["--literal-pathspecs", ...argv];
+  const batches = splitGitPathArgs(paths);
+  if (batches.length > 1 && (await getGitCapabilityStateAsync(ctx, repoRoot)).pathspecFromFileSupported) {
+    return runGitSpawnAsync(ctx, repoRoot, [...base, "--pathspec-from-file=-", "--pathspec-file-nul"], timeoutMs, undefined, `${paths.join("\0")}\0`);
+  }
+  for (const batch of batches) {
+    res = await runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...batch], timeoutMs);
+    if (!res.ok) return res;
+  }
+  return res;
 }
 
 /**
@@ -2972,26 +2977,27 @@ async function collectRestoreFromRevisionModifiedFilesAsync(
   repoRoot: string,
   files: string[],
 ): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
-  const statusRes = await runGitExecAsync(
-    ctx,
-    repoRoot,
-    ["--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored=traditional", "--", ...files],
-    12_000,
-  );
-  if (!statusRes.ok) return { ok: false, error: toGitErrorMessage(statusRes, "检查本地改动失败") };
-
   const modified = new Set<string>();
-  for (const entry of parseCommitPanelStatusPorcelainV2Z(statusRes.stdout)) {
-    for (const entryPath of [entry.path, entry.oldPath]) {
-      if (!entryPath) continue;
-      const target = path.join(repoRoot, entryPath);
-      try {
-        await fsp.lstat(target);
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
-        return { ok: false, error: `检查本地文件失败：${entryPath}：${String((error as Error).message || error)}` };
+  for (const batch of splitGitPathArgs(files)) {
+    const statusRes = await runGitExecAsync(
+      ctx,
+      repoRoot,
+      ["--literal-pathspecs", "status", "--porcelain=v2", "-z", "--untracked-files=all", "--ignored=traditional", "--", ...batch],
+      12_000,
+    );
+    if (!statusRes.ok) return { ok: false, error: toGitErrorMessage(statusRes, "检查本地改动失败") };
+    for (const entry of parseCommitPanelStatusPorcelainV2Z(statusRes.stdout)) {
+      for (const entryPath of [entry.path, entry.oldPath]) {
+        if (!entryPath || modified.has(entryPath)) continue;
+        const target = path.join(repoRoot, entryPath);
+        try {
+          await fsp.lstat(target);
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+          return { ok: false, error: `检查本地文件失败：${entryPath}：${String((error as Error).message || error)}` };
+        }
+        modified.add(entryPath);
       }
-      modified.add(entryPath);
     }
   }
 
@@ -3034,12 +3040,16 @@ async function restoreFilesFromRevisionAsync(ctx: GitFeatureContext, repoRoot: s
   const revision = String(payload?.revision || payload?.hash || "").trim() || "HEAD";
   const overwriteModified = payload?.overwriteModified === true;
   if (files.length === 0) return { ok: false, error: "未选择需要恢复的文件" };
+  const treeResult = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", "--end-of-options", `${revision}^{tree}`], 10_000);
+  if (!treeResult.ok) return { ok: false, error: `无法读取修订：${toGitErrorMessage(treeResult, "未找到有效的文件版本")}` };
+  const tree = treeResult.stdout.trim();
+  if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(tree)) return { ok: false, error: "无法读取修订：未取得有效的树对象" };
   if (!overwriteModified) {
     const status = await collectRestoreFromRevisionModifiedFilesAsync(ctx, repoRoot, files);
     if (!status.ok) return status;
     if (status.paths.length > 0) return buildRestoreFromRevisionOverwriteProblem(repoRoot, status.paths);
   }
-  const checkoutRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "checkout", revision, "--", ...files], 120_000);
+  const checkoutRes = await runGitForPathsAsync(ctx, repoRoot, ["checkout", tree], files);
   if (!checkoutRes.ok) return { ok: false, error: toGitErrorMessage(checkoutRes, "从修订恢复失败") };
   return { ok: true };
 }
@@ -3140,6 +3150,7 @@ async function getConflictMergeSnapshotActionAsync(
     repoRoot,
     relPath,
     reverse: payload?.reverse === true || operationState === "rebasing",
+    operationState,
   });
   if (!result.ok) {
     return {
@@ -3147,10 +3158,35 @@ async function getConflictMergeSnapshotActionAsync(
       error: result.error,
     };
   }
+  if (!result.snapshot.validationToken) return { ok: false, error: "当前工作区文件无法安全读取，请使用外部工具处理该冲突" };
   return {
     ok: true,
     data: result.snapshot,
   };
+}
+
+/** 在同一次后端调用中核对旧快照，再写入手工结果或让 Git 采用整侧。 */
+async function applyConflictMergeSnapshotActionAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
+  const validationToken = payload?.validationToken;
+  const side = payload?.side === "ours" || payload?.side === "theirs" ? payload.side : undefined;
+  if (typeof validationToken !== "string" || !/^[a-f0-9]{64}$/.test(validationToken)) {
+    return { ok: false, error: "请重新读取冲突内容后再应用" };
+  }
+  if (!side && typeof payload?.resultText !== "string") return { ok: false, error: "缺少冲突处理结果" };
+  const current = await getConflictMergeSnapshotActionAsync(ctx, repoRoot, payload);
+  if (!current.ok || current.data?.validationToken !== validationToken) {
+    return { ok: false, error: "冲突内容已变化，请重新读取后再应用" };
+  }
+  const filePath = current.data.path as string;
+  if (side) {
+    return await applyConflictResolverSideActionAsync(ctx, repoRoot, { paths: [filePath], side }, current.data.reverseSides === true);
+  }
+  const written = await writeWorkingFileAsync(repoRoot, { path: filePath, content: payload.resultText });
+  if (!written.ok) return written;
+  const staged = await runGitForPathsAsync(ctx, repoRoot, ["add"], [filePath]);
+  if (!staged.ok) return { ok: false, error: toGitErrorMessage(staged, "已写入文件，但标记冲突为已解决失败") };
+  invalidateCommitPanelResolvedConflictHolder(repoRoot);
+  return { ok: true };
 }
 
 /**
@@ -3197,6 +3233,7 @@ async function applyConflictResolverSideActionAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
   payload: any,
+  verifiedReverse?: boolean,
 ): Promise<GitFeatureActionResult> {
   const requestedPaths: unknown[] = Array.isArray(payload?.paths) ? payload.paths : [];
   const paths = normalizeRepoPaths(repoRoot, requestedPaths);
@@ -3207,7 +3244,7 @@ async function applyConflictResolverSideActionAsync(
   const side = String(payload?.side || "").trim();
   if (side !== "ours" && side !== "theirs") return { ok: false, error: "不支持的冲突处理动作" };
   if (paths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
-  const operationState = await getRepositoryOperationStateAsync(ctx, repoRoot);
+  const reverse = verifiedReverse ?? (payload?.reverse === true || await getRepositoryOperationStateAsync(ctx, repoRoot) === "rebasing");
   const result = await applyCommitPanelConflictResolverSideAsync({
     runtime: {
       runGitExecAsync: async (argv, timeoutMs) => {
@@ -3220,7 +3257,7 @@ async function applyConflictResolverSideActionAsync(
     repoRoot,
     relPaths: paths,
     side,
-    reverse: payload?.reverse === true || operationState === "rebasing",
+    reverse,
   });
   if (!result.ok) return result;
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
@@ -4173,9 +4210,9 @@ async function resolveInteractiveRebasePlanAsync(
   const requestedHash = String(targetHashInput || "").trim();
   if (!requestedHash) return buildInteractiveRebasePlanFailure("missing-hash", "缺少提交哈希");
 
-  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 10_000);
-  const branchName = branchRes.ok ? String(branchRes.stdout || "").trim() : "";
-  if (!branchName) return buildInteractiveRebasePlanFailure("detached-head", "当前处于 Detached HEAD，无法执行交互式变基");
+  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
+  const branchRef = branchRes.ok ? branchRes.stdout.trim() : "";
+  if (!branchRef.startsWith("refs/heads/")) return buildInteractiveRebasePlanFailure("detached-head", "当前处于 Detached HEAD，无法执行交互式变基");
 
   const commitRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", `${requestedHash}^{commit}`], 10_000);
   if (!commitRes.ok) return buildInteractiveRebasePlanFailure("commit-not-found", toGitErrorMessage(commitRes, "读取提交信息失败"));
@@ -4267,6 +4304,7 @@ async function resolveInteractiveRebasePlanAsync(
     data: {
       targetHash,
       headHash,
+      branchRef,
       baseHash: baseHash || undefined,
       rootMode,
       entries: parsedEntries,
@@ -7520,9 +7558,11 @@ async function getPushPreviewAsync(
   ctx: GitFeatureContext, repoRoot: string, payload: any, allowAuthentication = false,
 ): Promise<GitFeatureActionResult> {
   const commitPanelPreferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
-  const targetHashInput = String(payload?.targetHash || "").trim();
+  const targetHashInput = String(payload?.targetHash || "").trim().toLowerCase();
   const headRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 10_000);
   const headHash = headRes.ok ? String(headRes.stdout || "").trim() : "";
+  if (targetHashInput && (!GIT_PUSH_OID.test(targetHashInput) || targetHashInput.length !== headHash.length))
+    return { ok: false, error: "推送目标必须是完整的提交哈希" };
   const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
   const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
   const detached = !branch;
@@ -7558,7 +7598,8 @@ async function getPushPreviewAsync(
     : undefined;
   const remoteState = remoteTip === undefined ? "unknown" : remoteTip && !divergence
     ? "needs-fetch" : divergence?.remote ? "diverged" : "ready";
-  const canForcePush = canPush && !protectedTarget && !!remoteTip && (divergence?.local ?? 0) > 0;
+  const canForcePush = canPush && !protectedTarget && !!remoteTip && (divergence?.local ?? 0) > 0
+    && (await getGitCapabilityStateAsync(ctx, repoRoot)).pushUrlOverrideSupported !== false;
   const commits: GitPushCommit[] = [];
   if (targetHash) {
     const comparisonRef = divergence ? remoteTip : String(pushTarget.comparisonRef || "").trim();
@@ -7684,7 +7725,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const pushTags = payload?.pushTags === true || pushTagMode === "all" || pushTagMode === "follow";
   const skipHook = payload?.skipHook === true || payload?.skipHooks === true;
   const updateIfRejected = canAutoUpdateAfterPushReject(payload);
-  const targetHash = String(payload?.targetHash || "").trim();
+  const targetHash = String(payload?.targetHash || "").trim().toLowerCase();
   if (targetHash && !GIT_PUSH_OID.test(targetHash))
     return { ok: false, error: "推送目标必须是完整的提交哈希" };
   emitGitFeatureProgress(ctx, repoRoot, "正在解析推送目标");
@@ -7704,6 +7745,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   }
 
   const argv: string[] = ["push"];
+  let pushEnv: NodeJS.ProcessEnv | undefined;
   const targetRef = `refs/heads/${remoteBranch}`;
   let source = targetHash || `refs/heads/${branch}`;
   if (targetHash || forceWithLease) {
@@ -7711,6 +7753,8 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     source = sourceRes.stdout.trim();
     if (!sourceRes.ok || !GIT_PUSH_OID.test(source))
       return { ok: false, error: "未能确认待推送的提交" };
+    if (targetHash && source !== targetHash)
+      return { ok: false, error: "推送目标必须是完整的提交哈希" };
   }
   if (forceWithLease) {
     const preferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
@@ -7724,6 +7768,13 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     const divergence = await countPushDivergenceAsync(ctx, repoRoot, leaseTip, source);
     if (!divergence) return { ok: false, error: "请先获取并确认远端提交后再强制推送" };
     if (divergence.local === 0) return { ok: false, error: "没有需要推送的本地提交" };
+    // 通过命令级配置固定推送地址，保留钩子收到的远端名；地址改写规则仍由 Git 读取。
+    pushEnv = { CODEXFLOW_GIT_CONFIRMED_PUSH_URL: endpoints.url };
+    const pushConfig = ["-c", `remote.${remote}.pushurl=`, `--config-env=remote.${remote}.pushurl=CODEXFLOW_GIT_CONFIRMED_PUSH_URL`];
+    const pinned = await runGitExecQuietAsync(ctx, repoRoot, [...pushConfig, "remote", "get-url", "--push", "--all", "--", remote], 8_000, pushEnv);
+    if (!pinned.ok || pinned.stdout.replace(/\r?\n$/, "") !== endpoints.url)
+      return { ok: false, error: "无法固定本次强推的地址，请确认 Git 版本为 2.46 或更高，并检查远端地址配置" };
+    argv.unshift(...pushConfig);
     argv.push(`--force-with-lease=${targetRef}:${leaseTip}`);
   }
   if (pushTags) {
@@ -7763,7 +7814,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     if (!divergence || divergence.remote > 0) return await rejectDivergenceAsync();
   }
   emitGitFeatureProgress(ctx, repoRoot, `正在推送到 ${remote}/${remoteBranch}`, targetHash || branch);
-  const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000);
+  const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000, pushEnv);
   if (res.ok) {
     return {
       ok: true,
@@ -9494,8 +9545,17 @@ async function runInteractiveRebasePlanActionAsync(
   }
   const plan = planResult.data;
 
+  if (payload?.branchRef !== plan.branchRef) {
+    return buildHistoryRewriteFailure({
+      action: "interactive-rebase",
+      title: "交互式变基计划已失效",
+      message: "当前分支已变化，请重新打开交互式变基对话框",
+      reasonCode: "unexpected-hash",
+      completed: false,
+    });
+  }
   const expectedHeadHash = String(payload?.headHash || "").trim();
-  if (expectedHeadHash && expectedHeadHash !== plan.headHash) {
+  if (expectedHeadHash !== plan.headHash) {
     return buildHistoryRewriteFailure({
       action: "interactive-rebase",
       title: "交互式变基计划已失效",
@@ -11609,6 +11669,7 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     if (action === "changes.restoreFromRevision") return await restoreFilesFromRevisionAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.writeWorkingFile") return await writeWorkingFileAsync(repoRoot, args.payload || {});
     if (action === "changes.conflictMerge.get") return await getConflictMergeSnapshotActionAsync(ctx, repoRoot, args.payload || {});
+    if (action === "changes.conflictMerge.apply") return await applyConflictMergeSnapshotActionAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.conflictResolver.get") return await getConflictResolverEntriesActionAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.conflictResolver.apply") return await applyConflictResolverSideActionAsync(ctx, repoRoot, args.payload || {});
 

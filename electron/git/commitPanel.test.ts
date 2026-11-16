@@ -1283,6 +1283,78 @@ describe("commit panel integration", () => {
   );
 
   it(
+    "单文件冲突应用拒绝旧工作内容、索引阶段、选边方向或已经解决的快照",
+    async () => {
+      const repo = await createRepoAsync("codexflow-conflict-snapshot-");
+      const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-conflict-snapshot-user-"));
+      const file = "clash.txt";
+      const workingPath = path.join(repo, file);
+      /** 获取单文件冲突及其后端校验串。 */
+      const open = async (): Promise<string> => {
+        const snapshot = await dispatchGitFeatureAction({
+          action: "changes.conflictMerge.get", payload: { repoPath: repo, path: file }, userDataPath,
+        });
+        expect(snapshot.ok, snapshot.error).toBe(true);
+        expect(snapshot.data?.validationToken).toMatch(/^[a-f0-9]{64}$/);
+        return snapshot.data.validationToken;
+      };
+      /** 模拟编辑器应用手工结果或选择整侧。 */
+      const apply = (validationToken: string, result: { resultText: string } | { side: "ours"; reverse?: boolean }) =>
+        dispatchGitFeatureAction({
+          action: "changes.conflictMerge.apply", payload: { repoPath: repo, path: file, validationToken, ...result }, userDataPath,
+        });
+      try {
+        await fsp.writeFile(workingPath, "base\n", "utf8");
+        await gitAsync(repo, ["add", file]);
+        await gitAsync(repo, ["commit", "-m", "base"]);
+        const baseBlob = (await gitAsync(repo, ["rev-parse", `HEAD:${file}`])).trim();
+        const defaultBranch = (await gitAsync(repo, ["branch", "--show-current"])).trim();
+        await gitAsync(repo, ["checkout", "-b", "topic"]);
+        await fsp.writeFile(workingPath, "topic\n", "utf8");
+        await gitAsync(repo, ["commit", "-am", "topic change"]);
+        await gitAsync(repo, ["checkout", defaultBranch]);
+        await fsp.writeFile(workingPath, "main\n", "utf8");
+        await gitAsync(repo, ["commit", "-am", "main change"]);
+        const merge = await execGitAsync({ argv: ["-C", repo, "merge", "topic"], timeoutMs: 20_000 });
+        expect(merge.exitCode).toBe(1);
+
+        const initial = await open();
+        await fsp.writeFile(workingPath, "外部编辑\n", "utf8");
+        expect(await apply(initial, { resultText: "会覆盖外部编辑" })).toMatchObject({ ok: false, error: expect.stringContaining("冲突内容已变化") });
+        expect(await apply(initial, { side: "ours" })).toMatchObject({ ok: false });
+        expect(await fsp.readFile(workingPath, "utf8")).toBe("外部编辑\n");
+
+        const edited = await open();
+        const changedStage = await execGitAsync({
+          argv: ["-C", repo, "update-index", "--index-info"],
+          stdin: `100644 ${baseBlob} 2\t${file}\n`, timeoutMs: 10_000,
+        });
+        expect(changedStage.ok, changedStage.stderr).toBe(true);
+        expect(await apply(edited, { side: "ours" })).toMatchObject({ ok: false });
+        const changedIndex = await open();
+        expect(await apply(changedIndex, { side: "ours", reverse: true })).toMatchObject({ ok: false });
+
+        await gitAsync(repo, ["add", file]);
+        expect(await apply(changedIndex, { resultText: "会覆盖已经解决的结果" })).toMatchObject({ ok: false });
+        expect(await fsp.readFile(workingPath, "utf8")).toBe("外部编辑\n");
+        expect(await gitAsync(repo, ["show", `:${file}`])).toBe("外部编辑\n");
+
+        await gitAsync(repo, ["checkout", "-m", "--", file]);
+        expect(await apply(await open(), { side: "ours" })).toMatchObject({ ok: true });
+        expect(await gitAsync(repo, ["show", `:${file}`])).toBe("base\n");
+        await gitAsync(repo, ["checkout", "-m", "--", file]);
+        const fresh = await open();
+        expect(await apply(fresh, { resultText: "新合并结果\n" })).toMatchObject({ ok: true });
+        expect(await gitAsync(repo, ["show", `:${file}`])).toBe("新合并结果\n");
+      } finally {
+        await fsp.rm(repo, { recursive: true, force: true });
+        await fsp.rm(userDataPath, { recursive: true, force: true });
+      }
+    },
+    { timeout: 60_000 },
+  );
+
+  it(
     "changes.conflictResolver.get 应通过统一 resolved holder 同时返回 unresolved 与 resolved 条目",
     async () => {
       const repo = await createRepoAsync("codexflow-commit-panel-");

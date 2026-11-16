@@ -361,11 +361,13 @@ export function buildInteractiveRebaseRunPayload(
 ): {
   targetHash: string;
   headHash: string;
+  branchRef: string;
   entries: Array<{ hash: string; action: GitInteractiveRebaseAction; message?: string }>;
 } {
   return {
     targetHash: plan.targetHash,
     headHash: plan.headHash,
+    branchRef: plan.branchRef,
     entries: entries.map((entry) => {
       const trimmedMessage = String(entry.message || "").trim();
       return {
