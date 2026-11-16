@@ -10,6 +10,7 @@ export type CommitTreeSharedMenuActionId =
   | "showDiff"
   | "showStandaloneDiff"
   | "editSource"
+  | "openFileLocation"
   | "delete"
   | "addToVcs"
   | "ignore"
@@ -128,6 +129,7 @@ export function buildCommitTreeSharedMenuSections(args: {
   showAddToVcs?: boolean;
   showDelete?: boolean;
   showEditSource?: boolean;
+  showFileLocation?: boolean;
 }): CommitTreeSharedMenuNode[][] {
   const { selection, singleSelection } = args;
   const canShowHistory = selection.canShowHistory && singleSelection;
@@ -154,6 +156,7 @@ export function buildCommitTreeSharedMenuSections(args: {
       ...(showEditSource
         ? [createActionNode("editSource", { disabled: !selection.canOpenSource, shortcut: "F4" })]
         : []),
+      ...(args.showFileLocation ? [createActionNode("openFileLocation")] : []),
     ],
     [
       ...(showDelete

@@ -210,6 +210,7 @@ describe("commit panel tree view model", () => {
     expect(tree.map((node) => node.kind)).toEqual(["repository", "repository"]);
     expect(rootNode?.children[0]?.textPresentation).toBe("Client\\Assets\\Art");
     expect(libNode?.children[0]?.textPresentation).toBe("src");
+    expect(libNode?.children[0]?.workspaceRelativePath).toBe("modules/lib/src");
   });
 
   it("节点索引应覆盖被折叠的隐藏子节点，供选择恢复与 Select In 使用", () => {
