@@ -165,8 +165,8 @@ describe("CommitOptionsPopover", () => {
       );
     });
 
-    expect(document.body.textContent).toContain("运行 Git Hooks");
-    expect(document.body.textContent).toContain("当前已启用全局禁用策略");
+    expect(document.body.textContent).toContain("运行提交验证钩子");
+    expect(document.body.textContent).toContain("准备提交说明等其他钩子仍按 Git 规则执行");
     const checkbox = Array.from(document.querySelectorAll('input[type="checkbox"]'))
       .find((item) => (item as HTMLInputElement).disabled) as HTMLInputElement | undefined;
     expect(checkbox).toBeTruthy();

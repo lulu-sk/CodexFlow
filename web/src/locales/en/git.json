@@ -188,7 +188,7 @@
     },
     "removeWorktree": {
       "title": "Remove Worktree",
-      "description": "Remove: {{path}}",
+      "description": "Delete the worktree directory {{path}}, including files ignored by Git.",
       "confirm": "Remove",
       "strategyLabel": "Removal strategy",
       "safeLabel": "Safe remove",
@@ -840,7 +840,7 @@
     },
     "updateReset": {
       "title": "Reset to Remote Tracking Branch",
-      "description": "This action updates the current repository through the Reset path and may overwrite working tree content. Confirm before continuing.",
+      "description": "Reset aligns the current branch with its remote tracking branch and drops commits that exist only on the current branch.",
       "currentBranch": "Current branch: {{branch}}",
       "upstreamBranch": "Remote tracking branch: {{branch}}",
       "unconfigured": "Not configured",
@@ -1911,6 +1911,7 @@
     "updateReset": {
       "loadFailed": "Failed to load the Reset preview",
       "detachedHeadUnsupported": "Reset-based update is unavailable in detached HEAD state",
+      "noUpstream": "Reset is unavailable because the current branch has no remote tracking branch",
       "failed": "Reset update failed"
     },
     "updateResult": {
@@ -2661,8 +2662,8 @@
     "description": "Saved live into the current commit flow.",
     "close": "Close",
     "signOff": "Append sign-off after commit (`--signoff`)",
-    "runHooks": "Run Git hooks",
-    "runHooksDisabled": "Global hook disabling is enabled, so this commit will automatically append `--no-verify`.",
+    "runHooks": "Run commit verification hooks",
+    "runHooksDisabled": "Commit verification hooks are skipped globally, so this commit uses `--no-verify`. Other hooks, such as the one that prepares the commit message, still follow Git's rules.",
     "cleanupMessage": "Clean commit message comments and blank lines (`--cleanup=strip`)",
     "commitRenamesSeparately": "Commit file moves separately (split rename/move changes before the main commit)",
     "authorLabel": "Author",
@@ -2678,8 +2679,8 @@
     "reset": "Reset",
     "summary": {
       "signOff": "Sign-off",
-      "hooksDisabled": "Hooks disabled globally",
-      "hooksDisabledLocal": "Do not run hooks",
+      "hooksDisabled": "Skip commit verification hooks globally",
+      "hooksDisabledLocal": "Skip commit verification hooks",
       "author": "Author: {{value}}",
       "authorDate": "Author date",
       "cleanupMessage": "Clean message",

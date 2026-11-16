@@ -82,6 +82,70 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it("快速切回仓库时保留正在保存的草稿，并在旧写入完成后保存新输入", async () => {
+    const previousHost = window.host;
+    let releaseFirstSave!: () => void;
+    const firstSave = new Promise<void>((resolve) => { releaseFirstSave = resolve; });
+    const call = vi.fn(async ({ action, payload }: { action: string; payload?: { repoPath?: string; comment?: string } }) => {
+      if (action === "repo.detect")
+        return { ok: true, data: { isRepo: true, repoRoot: payload?.repoPath, branch: "main" } };
+      if (action === "status.get")
+        return { ok: true, data: {
+          repoRoot: payload?.repoPath, branch: "main", entries: [], ignoredEntries: [],
+          localChanges: { changeListsEnabled: true, stagingAreaEnabled: false },
+          changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true, comment: "旧状态" }] },
+        } };
+      if (action === "changelist.updateData") {
+        if (payload?.comment === "第一版") await firstSave;
+        return { ok: true, data: {} };
+      }
+      if (action === "log.get")
+        return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 模拟用户在当前仓库输入提交草稿。 */
+    const typeDraft = async (text: string): Promise<void> => {
+      await act(async () => {
+        const editor = host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input");
+        expect(editor).not.toBeNull();
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, text);
+        editor?.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+    };
+    /** 读取已发给主进程的草稿写入，区分等待中和真正开始的请求。 */
+    const savedDrafts = (): Array<string | undefined> => call.mock.calls
+      .filter(([request]) => request.action === "changelist.updateData")
+      .map(([request]) => request.payload?.comment);
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/first-repo" active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      await typeDraft("第一版");
+      await act(async () => { root.render(<GitWorkbench repoPath="/second-repo" active />); });
+      expect(savedDrafts()).toEqual(["第一版"]);
+      await act(async () => { root.render(<GitWorkbench repoPath="/first-repo" active />); });
+      expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe("第一版");
+
+      await typeDraft("第二版");
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(savedDrafts()).toEqual(["第一版"]);
+      await act(async () => { releaseFirstSave(); });
+      expect(savedDrafts()).toEqual(["第一版", "第二版"]);
+      expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe("第二版");
+    } finally {
+      releaseFirstSave();
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("切换项目后应立即加载新仓库，并丢弃旧仓库的检测结果", async () => {
     const previousHost = window.host;
     let releaseDetect!: () => void;
@@ -111,6 +175,81 @@ describe("Git 工作台首次加载", () => {
     } finally {
       releaseDetect();
       await act(async () => root.unmount());
+      host.remove();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
+  it("推送只能提交当前预览，并忽略已关闭、被替代或切仓前的请求", async () => {
+    const previousHost = window.host;
+    const releasePreview: Array<(subject: string) => void> = [];
+    const call = vi.fn(async ({ action, payload }: { action: string; payload?: { repoPath?: string } }) => {
+      const repoRoot = payload?.repoPath;
+      if (action === "repo.detect")
+        return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
+      if (action === "status.get")
+        return { ok: true, data: { repoRoot, branch: "main", entries: [], ignoredEntries: [] } };
+      if (action === "log.get")
+        return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      if (action === "push.preview" || action === "push.fetchTarget") {
+        const subject = await new Promise<string>((resolve) => { releasePreview.push(resolve); });
+        const hash = "a".repeat(40);
+        return { ok: true, data: {
+          branch: "main", remote: "origin", remoteBranch: "main", canPush: true, canFetchTarget: true,
+          remoteState: "unknown", commitCount: 1, files: [],
+          expectedTarget: { repoRoot, branch: "main", remote: "origin", remoteBranch: "main", sourceTip: hash },
+          commits: [{ hash, shortHash: "aaaaaaa", subject, parents: [], files: [] }],
+        } };
+      }
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 点击工作台工具栏或门户中的弹窗按钮，并等待界面更新。 */
+    const click = async (button: HTMLButtonElement | null | undefined): Promise<void> => {
+      expect(button).toBeDefined();
+      expect(button).not.toBeNull();
+      await act(async () => { button?.click(); });
+    };
+    const toolbar = 'button[title="推送到远端"]';
+    const primary = 'button[data-cf-dialog-primary="true"]';
+    const cancel = 'button[data-cf-dialog-cancel="true"]';
+    const dialog = '[data-cf-dialog-content="true"]';
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/first-repo" active />); });
+      await click(host.querySelector<HTMLButtonElement>(toolbar));
+      await act(async () => { releasePreview[0]("最初的预览"); });
+      expect(document.querySelector(dialog)?.textContent).toContain("最初的预览");
+      const fetchButton = Array.from(document.querySelectorAll<HTMLButtonElement>(`${dialog} button`))
+        .find((button) => button.textContent?.trim() === "获取远端并刷新预览");
+      await click(fetchButton);
+      const submit = document.querySelector<HTMLButtonElement>(`${dialog} ${primary}`);
+      expect(submit?.disabled).toBe(true);
+      await click(submit);
+      expect(call.mock.calls.some(([request]) => request.action === "push.execute")).toBe(false);
+      await click(document.querySelector<HTMLButtonElement>(`${dialog} ${cancel}`));
+      await act(async () => { releasePreview[1]("关闭后的过期结果"); });
+      expect(document.querySelector(dialog)).toBeNull();
+
+      await click(host.querySelector<HTMLButtonElement>(toolbar));
+      await click(host.querySelector<HTMLButtonElement>(toolbar));
+      await act(async () => { releasePreview[3]("第二次打开的预览"); });
+      await act(async () => { releasePreview[2]("第一次打开的过期结果"); });
+      expect(document.querySelector(dialog)?.textContent).toContain("第二次打开的预览");
+      expect(document.querySelector(dialog)?.textContent).not.toContain("第一次打开的过期结果");
+
+      await click(host.querySelector<HTMLButtonElement>(toolbar));
+      await act(async () => { root.render(<GitWorkbench repoPath="/second-repo" active />); });
+      await click(host.querySelector<HTMLButtonElement>(toolbar));
+      await act(async () => { releasePreview[5]("新仓库的预览"); });
+      await act(async () => { releasePreview[4]("旧仓库的过期结果"); });
+      expect(document.querySelector(dialog)?.textContent).toContain("新仓库的预览");
+      expect(document.querySelector(dialog)?.textContent).not.toContain("旧仓库的过期结果");
+    } finally {
+      await act(async () => { releasePreview.forEach((resolve) => resolve("")); root.unmount(); });
       host.remove();
       window.host = previousHost;
       localStorage.clear();

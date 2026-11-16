@@ -4,7 +4,7 @@
 
 ## 推荐跟进（本轮已处理）
 
-必须跟进的是可能覆盖提交、丢工作成果或判断错误的操作：强推、冲突选边、变基、显式 Reset（重置）、重复提交、草稿保存，以及工作树的快进和删除。兼容性和提示这轮也一起处理：Git 配置式钩子、64 位对象编号、大批路径传参、静默探测、版本探测重试和错误提示清理。
+必须跟进的是可能覆盖提交、丢工作成果或判断错误的操作：强推、冲突选边、变基、显式 Reset（重置）、重复提交、草稿保存，以及工作树的快进和删除。兼容性和提示这轮也一起处理：Git 配置式钩子、SHA-256 的 64 字符提交号、大批路径传参、静默探测、版本探测重试和错误提示清理。
 
 | 行为 | 上游证据 | CodexFlow 入口 |
 |---|---|---|
@@ -14,8 +14,10 @@
 | 本地领先时也能执行显式 Reset（重置）；比较失败单独报错 | [1825a5b32e72](https://github.com/JetBrains/intellij-community/commit/1825a5b32e72)：`GitResetUpdater.hasRemoteChanges` | [更新编排](../electron/git/update/orchestrator.ts)：先选策略，再走 `checkUpdateNeededAsync` |
 | 同一工作树防重复提交；切换前按当前变更列表保存草稿；识别配置式钩子 | [7ea363442d69](https://github.com/JetBrains/intellij-community/commit/7ea363442d69)：`AbstractCommitWorkflowHandler`；[0f00071a1b8f](https://github.com/JetBrains/intellij-community/commit/0f00071a1b8f)、[e287c8611fda](https://github.com/JetBrains/intellij-community/commit/e287c8611fda)：`AbstractCommitMessagePolicy`；[3ae132886ad8](https://github.com/JetBrains/intellij-community/commit/3ae132886ad8)：`GitConfig` | [提交防重](../electron/git/featureService.ts)：`commitSelectedFilesAsync`；[草稿保存](../web/src/features/git/git-workbench.tsx)：`flushPendingChangeListDraftAsync`；[钩子检测](../electron/git/commitPanel/preferences.ts)：`detectCommitHooksAvailableAsync` |
 | 识别失效工作树、在目标工作树原地快进、删除防重并校验旧确认 | [c2b6a57ddd3d](https://github.com/JetBrains/intellij-community/commit/c2b6a57ddd3d)：`OpenWorkingTreeAction`；[20fc2b5a0c26](https://github.com/JetBrains/intellij-community/commit/20fc2b5a0c26)：`GitBranchActionsUtil`；[9b3c93d45702](https://github.com/JetBrains/intellij-community/commit/9b3c93d45702)：`GitWorkingTreesService` | [工作树列表](../electron/git/worktreeList.ts)、[目标工作树快进](../electron/git/featureService.ts)、[删除校验](../electron/git/worktreeOps.ts) |
-| 64 位对象编号和大批路径传参 | [be868014cf87](https://github.com/JetBrains/intellij-community/commit/be868014cf87)：`GitLogProvider`；[ba5c1d26d79d](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d)：`GitFileUtils` | [日志与批量动作](../electron/git/featureService.ts)、[搁置预览](../electron/git/shelf/diffPreview.ts)、[部分提交](../electron/git/commitPanel/partialCommit.ts) |
+| SHA-256 的 64 字符提交号和大批路径传参 | [be868014cf87](https://github.com/JetBrains/intellij-community/commit/be868014cf87)：`GitLogProvider`；[ba5c1d26d79d](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d)：`GitFileUtils` | [日志与批量动作](../electron/git/featureService.ts)、[搁置预览](../electron/git/shelf/diffPreview.ts)、[部分提交](../electron/git/commitPanel/partialCommit.ts) |
 | 静默认证、版本探测可重试、提示去装饰线 | [2b1177425ed2](https://github.com/JetBrains/intellij-community/commit/2b1177425ed2)：`GitHandlerAuthenticationManager`；[354edab2e774](https://github.com/JetBrains/intellij-community/commit/354edab2e774)：`GitExecutableFileTester`；[45b15fcf89c1](https://github.com/JetBrains/intellij-community/commit/45b15fcf89c1)：`GitCommandResult` | [Git 执行器](../electron/git/exec.ts)、[能力检测和错误提示](../electron/git/featureService.ts) |
+
+复审补充：推送预览只接受当前请求的结果，定向获取不改动已有的获取记录，固定提交分叉时不提供无效的合并或变基。重置只处理已确认的仓库、分支和上游，并保护同名的忽略文件。普通和强制移除都核对确认前读到的工作树身份。变基把普通交互和定点编辑分开，原生清单中的分支更新指令不会被内置编辑器覆盖。冲突路径有歧义时拒绝写入，草稿按顺序保存，钩子开关沿用 Git 原生的“跳过提交验证”范围。
 
 ## 不推荐跟进
 

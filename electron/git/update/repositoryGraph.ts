@@ -349,6 +349,14 @@ export async function buildRepositoryGraphAsync(
   payload: any,
 ): Promise<GitUpdateRepositoryGraph> {
   const requestedRepoRoot = toFsPathAbs(runtime.repoRoot);
+  if (payload?.currentRepoOnly === true) {
+    const headState = await resolveHeadStateAsync(runtime, requestedRepoRoot);
+    return {
+      requestedRepoRoot,
+      roots: [{ repoRoot: requestedRepoRoot, rootName: toRootName(requestedRepoRoot), kind: "repository", depth: 0, ...headState }],
+      discoveredRepoRoots: [requestedRepoRoot],
+    };
+  }
   const includeNestedRoots = payload?.includeDiscoveredNestedRoots === true || payload?.includeNestedRoots === true;
   const maxDepth = Math.max(0, Math.min(12, Math.floor(Number(payload?.rootScanMaxDepth) || 8)));
   const seedRoots = await resolveDiscoverySeedRootsAsync(runtime, requestedRepoRoot, payload);

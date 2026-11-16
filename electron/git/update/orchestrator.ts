@@ -549,7 +549,7 @@ async function prepareRootUpdateContextAsync(
   }
 
   recordRootPhase(session, runtime.repoRoot, "tracked-branch-config", "running", "正在解析 tracked branch 配置", { runtime });
-  const trackedRemote = preflight.trackedSource === "override"
+  const trackedRemote = preflight.trackedSource === "override" || payload?.expectedResetTarget
     ? {
         upstream: preflight.upstream,
         remote: preflight.upstreamPair?.remote || "",
@@ -720,6 +720,14 @@ function buildExecutedDetachedSubmoduleResult(
   };
 }
 
+/** 为重置使用完整的远端跟踪引用，避免提交比较或重置误用同名标签。 */
+function getBranchUpdateTargetRef(context: GitPreparedRootContext, method: GitPlannedExecutableUpdateKind): string | undefined {
+  const trackedRemote = context.trackedRemote;
+  return method === "reset" && trackedRemote
+    ? `refs/remotes/${trackedRemote.remote}/${trackedRemote.branch}`
+    : context.upstreamRef;
+}
+
 /**
  * 为普通 root 规划 updater，统一产出“直接结果”或“待执行 core updater”。
  */
@@ -732,7 +740,6 @@ async function planPreparedBranchRootUpdateAsync(
   const runtime = context.runtime;
   const trackedRemote = context.trackedRemote!;
   const upstreamRef = context.upstreamRef!;
-  const updatedRangeStart = await resolveMergeBaseCommitAsync(runtime, `refs/heads/${context.branch || ""}`, upstreamRef);
 
   if (!(await runtime.hasRemoteTrackingRefAsync(trackedRemote.remote, trackedRemote.branch))) {
     return {
@@ -757,8 +764,27 @@ async function planPreparedBranchRootUpdateAsync(
 
   const methodResolution = await runtime.resolvePullUpdateMethodAsync(payload);
   const updateMethod = methodResolution.resolvedMethod;
+  const targetRef = getBranchUpdateTargetRef(context, updateMethod) || upstreamRef;
+  if (updateMethod === "reset" && payload?.expectedResetTarget) {
+    const verified = await runtime.prepareUpdateProjectContextAsync(payload);
+    if (!verified.ok) {
+      return {
+        type: "result",
+        result: {
+          repoRoot: runtime.repoRoot,
+          ok: false,
+          resultCode: "NOT_READY",
+          branch: context.branch,
+          upstream: upstreamRef,
+          error: verified.error,
+          failureCode: verified.code,
+          fetchResult: context.fetchResult,
+        },
+      };
+    }
+  }
   runtime.emitProgress(updateMethod === "reset" ? "正在比较本地与远端提交" : "正在检查是否存在远端新提交", upstreamRef);
-  const updateCheck = await runtime.checkUpdateNeededAsync(upstreamRef, updateMethod);
+  const updateCheck = await runtime.checkUpdateNeededAsync(targetRef, updateMethod);
   if (updateCheck.ok && !updateCheck.needed) {
     return {
       type: "result",
@@ -811,6 +837,7 @@ async function planPreparedBranchRootUpdateAsync(
     };
   }
 
+  const updatedRangeStart = await resolveMergeBaseCommitAsync(runtime, `refs/heads/${context.branch || ""}`, targetRef);
   recordRootPhase(session, runtime.repoRoot, "updater-selection", "running", "正在选择 updater 策略", { runtime });
   recordRootPhase(
     session,
@@ -864,7 +891,7 @@ async function planPreparedBranchRootUpdateAsync(
       updateKind: "reset",
       methodResolution,
       updatedRangeStart,
-      runAsync: async () => await runResetUpdateCoreAsync(resetRuntime, context.branch!, upstreamRef, methodResolution.saveChangesPolicy),
+      runAsync: async () => await runResetUpdateCoreAsync(resetRuntime, context.branch!, targetRef, methodResolution.saveChangesPolicy),
     };
   }
 
@@ -982,7 +1009,7 @@ async function executePlannedRootUpdateAsync(
     ? context.kind === "branch"
       ? buildUpdatedCommitRange(
           plan.updatedRangeStart,
-          await resolveMergeBaseCommitAsync(context.runtime, `refs/heads/${context.branch || ""}`, context.upstreamRef),
+          await resolveMergeBaseCommitAsync(context.runtime, `refs/heads/${context.branch || ""}`, getBranchUpdateTargetRef(context, plan.updateKind)),
         )
       : buildUpdatedCommitRange(beforeHead, afterHead)
     : undefined;

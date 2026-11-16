@@ -91,6 +91,7 @@ const SILENT_GIT_ACTIVITY_ACTIONS = new Set<string>([
   "request.cancel",
   "update.options.get",
   "update.options.set",
+  "worktree.removePreview",
 ]);
 const STALE_CANCEL_GIT_ACTIONS = new Set<string>([
   "branch.popup",
@@ -1240,13 +1241,16 @@ export async function addWorktreeAsync(repoPath: string, payload: { path: string
   return await callGitFeatureAsync("worktree.add", { repoPath, ...payload });
 }
 
-/**
- * 移除 Worktree。
- */
+/** 在显示移除确认前读取当前工作树的身份。 */
+export async function previewWorktreeRemovalAsync(repoPath: string, path: string): Promise<GitFeatureResponse<{ worktreeIdentity: string }>> {
+  return await callGitFeatureAsync("worktree.removePreview", { repoPath, path });
+}
+
+/** 移除已确认的工作树。 */
 export async function removeWorktreeAsync(
   repoPath: string,
-  payload: { path: string; force?: boolean; forceIdentity?: string },
-): Promise<GitFeatureResponse<{ needsForceRemoveWorktree?: boolean; forceIdentity?: string }>> {
+  payload: { path: string; force?: boolean; worktreeIdentity: string },
+): Promise<GitFeatureResponse<{ needsForceRemoveWorktree?: boolean }>> {
   return await callGitFeatureAsync("worktree.remove", { repoPath, ...payload });
 }
 

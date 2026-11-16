@@ -562,16 +562,17 @@ async function listRemoteNamesAsync(runtime: GitUpdateConfigRuntime, repoRoot: s
 }
 
 /**
- * 读取指定本地分支的上游引用（如 `origin/main`），未配置则返回空字符串。
+ * 从完整引用提取远端上游名称，避免同名标签改变缩写结果。
  */
 async function getBranchUpstreamRefAsync(runtime: GitUpdateConfigRuntime, repoRoot: string, branchName: string): Promise<string> {
   const branch = String(branchName || "").trim();
   if (!branch) return "";
   const ref = `refs/heads/${branch}`;
-  const res = await runtime.runGitExecAsync(repoRoot, ["for-each-ref", "--format=%(upstream:short)", ref], 10_000);
+  const res = await runtime.runGitExecAsync(repoRoot, ["for-each-ref", "--format=%(upstream)", ref], 10_000);
   if (!res.ok) return "";
-  const text = String(res.stdout || "").split(/\r?\n/)[0] || "";
-  return String(text).trim();
+  const upstream = res.stdout.split(/\r?\n/)[0].trim();
+  const prefix = "refs/remotes/";
+  return upstream.startsWith(prefix) ? upstream.slice(prefix.length) : "";
 }
 
 /**

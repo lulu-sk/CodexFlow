@@ -98,20 +98,25 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
     try {
       const untracked = path.join(fixture.wtDir, "notes.txt");
       await fsp.writeFile(untracked, "keep until confirmed", "utf8");
-      const protectedResult = await dispatchGitFeatureAction({
-        action: "worktree.remove",
+      const request = {
         userDataPath: fixture.userData,
         payload: { repoPath: fixture.repo, path: fixture.wtDir },
+      };
+      const preview = await dispatchGitFeatureAction({ ...request, action: "worktree.removePreview" });
+      expect(preview).toMatchObject({ ok: true, data: { worktreeIdentity: expect.any(String) } });
+      const protectedResult = await dispatchGitFeatureAction({
+        ...request,
+        action: "worktree.remove",
+        payload: { ...request.payload, worktreeIdentity: preview.data?.worktreeIdentity },
       });
       expect(protectedResult.ok).toBe(false);
       expect(protectedResult.data?.needsForceRemoveWorktree).toBe(true);
-      expect(protectedResult.data?.forceIdentity).toEqual(expect.any(String));
       expect(await fsp.readFile(untracked, "utf8")).toBe("keep until confirmed");
 
       const removeArgs = {
         action: "worktree.remove",
         userDataPath: fixture.userData,
-        payload: { repoPath: fixture.repo, path: fixture.wtDir, force: true, forceIdentity: protectedResult.data?.forceIdentity },
+        payload: { ...request.payload, force: true, worktreeIdentity: preview.data?.worktreeIdentity },
       };
       const results = await Promise.all([dispatchGitFeatureAction(removeArgs), dispatchGitFeatureAction(removeArgs)]);
       expect(results.map((result) => result.ok)).toEqual([true, true]);
@@ -124,7 +129,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
     }
   }, 30_000);
 
-  it("Git 面板的旧确认不能强制移除同路径、同分支重新创建的工作树", async () => {
+  it("Git 面板的旧确认不能普通或强制移除同路径、同分支重新创建的工作树", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-replaced-");
     try {
       const notes = path.join(fixture.wtDir, "notes.txt");
@@ -134,20 +139,25 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
         payload: { repoPath: fixture.repo, path: fixture.wtDir },
       };
       await fsp.writeFile(notes, "original worktree", "utf8");
-      const preview = await dispatchGitFeatureAction(request);
-      expect(preview).toMatchObject({ ok: false, data: { needsForceRemoveWorktree: true, forceIdentity: expect.any(String) } });
+      const preview = await dispatchGitFeatureAction({ ...request, action: "worktree.removePreview" });
+      expect(preview).toMatchObject({ ok: true, data: { worktreeIdentity: expect.any(String) } });
+      const confirmedPayload = { ...request.payload, worktreeIdentity: preview.data?.worktreeIdentity };
+      const dirty = await dispatchGitFeatureAction({ ...request, payload: confirmedPayload });
+      expect(dirty).toMatchObject({ ok: false, data: { needsForceRemoveWorktree: true } });
 
       const withoutConfirmation = await dispatchGitFeatureAction({ ...request, payload: { ...request.payload, force: true } });
       expect(withoutConfirmation.ok).toBe(false);
       await git(fixture.repo, ["worktree", "remove", "--force", fixture.wtDir]);
       await git(fixture.repo, ["worktree", "add", fixture.wtDir, "wt"]);
+      const exclude = (await git(fixture.wtDir, ["rev-parse", "--path-format=absolute", "--git-path", "info/exclude"])).trim();
+      await fsp.appendFile(exclude, "\nnotes.txt\n", "utf8");
       await fsp.writeFile(notes, "replacement worktree", "utf8");
+      expect(await git(fixture.wtDir, ["status", "--porcelain"])).toBe("");
 
-      const staleConfirmation = await dispatchGitFeatureAction({
-        ...request,
-        payload: { ...request.payload, force: true, forceIdentity: preview.data?.forceIdentity },
-      });
-      expect(staleConfirmation).toMatchObject({ ok: false, error: expect.stringContaining("重新确认") });
+      for (const force of [false, true]) {
+        const staleConfirmation = await dispatchGitFeatureAction({ ...request, payload: { ...confirmedPayload, force } });
+        expect(staleConfirmation).toMatchObject({ ok: false, error: expect.stringContaining("重新确认") });
+      }
       expect(await fsp.readFile(notes, "utf8")).toBe("replacement worktree");
     } finally {
       await cleanupFixtureAsync(fixture);

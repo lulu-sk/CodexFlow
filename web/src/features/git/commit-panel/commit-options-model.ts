@@ -198,8 +198,8 @@ export function buildCommitAdvancedOptionsSummary(
   if (normalized.signOff) labels.push(gt ? gt("commitOptions.summary.signOff", "Sign-off") : "Sign-off");
   if (normalized.skipHooks)
     labels.push(hooksAvailability?.disabledByPolicy === true
-      ? (gt ? gt("commitOptions.summary.hooksDisabled", "Hooks 已全局禁用") : "Hooks 已全局禁用")
-      : (gt ? gt("commitOptions.summary.hooksDisabledLocal", "不运行 Hooks") : "不运行 Hooks"));
+      ? (gt ? gt("commitOptions.summary.hooksDisabled", "全局跳过提交验证钩子") : "全局跳过提交验证钩子")
+      : (gt ? gt("commitOptions.summary.hooksDisabledLocal", "跳过提交验证钩子") : "跳过提交验证钩子"));
   if (normalized.author) labels.push(gt ? gt("commitOptions.summary.author", "作者：{{value}}", { value: normalized.author }) : `作者：${normalized.author}`);
   if (normalized.authorDate) labels.push(gt ? gt("commitOptions.summary.authorDate", "作者时间") : "作者时间");
   if (normalized.cleanupMessage) labels.push(gt ? gt("commitOptions.summary.cleanupMessage", "清理消息") : "清理消息");

@@ -70,7 +70,7 @@ describe("commit advanced options model", () => {
     expect(hasCommitAdvancedOptions(state, hooksAvailability)).toBe(true);
     expect(buildCommitAdvancedOptionsSummary(state, hooksAvailability)).toEqual([
       "Sign-off",
-      "不运行 Hooks",
+      "跳过提交验证钩子",
       "作者：Alice <alice@example.com>",
       "作者时间",
       "清理消息",
@@ -111,7 +111,7 @@ describe("commit advanced options model", () => {
     }, {
       available: true,
       disabledByPolicy: true,
-    })).toEqual(["Hooks 已全局禁用"]);
+    })).toEqual(["全局跳过提交验证钩子"]);
   });
 
   it("缺失的 hooks 可用性快照应回退为稳定默认值", () => {

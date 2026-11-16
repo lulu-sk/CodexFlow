@@ -216,12 +216,12 @@ export function CommitOptionsPopover(props: CommitOptionsPopoverProps): React.Re
                 onChange(patchCommitAdvancedOptionsState(value, { runHooks: event.target.checked }));
               }}
             />
-            {gt("commitOptions.runHooks", "运行 Git Hooks")}
+            {gt("commitOptions.runHooks", "运行提交验证钩子")}
           </label>
         ) : null}
         {commitHooks?.available && commitHooks.disabledByPolicy ? (
           <div className="text-[10px] leading-4 text-[var(--cf-text-secondary)]">
-            {gt("commitOptions.runHooksDisabled", "当前已启用全局禁用策略，本次提交将自动追加 `--no-verify`。")}
+            {gt("commitOptions.runHooksDisabled", "已设置全局跳过提交验证钩子，本次提交会使用 `--no-verify`。准备提交说明等其他钩子仍按 Git 规则执行。")}
           </div>
         ) : null}
         <label className="flex items-center gap-2 text-[11px] text-[var(--cf-text-primary)]">

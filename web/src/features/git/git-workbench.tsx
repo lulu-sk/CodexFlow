@@ -109,6 +109,7 @@ import {
   moveFilesToChangeListAsync,
   recycleShelveAsync,
   removeWorktreeAsync,
+  previewWorktreeRemovalAsync,
   renameChangeListAsync,
   renameShelveAsync,
   restoreArchivedShelveAsync,
@@ -3552,6 +3553,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const [pushRejectedSubmitting, setPushRejectedSubmitting] = useState<boolean>(false);
   const [pushPreview, setPushPreview] = useState<GitPushPreview | null>(null);
   const [pushPreviewError, setPushPreviewError] = useState("");
+  const pushPreviewRequestSeqRef = useRef(0);
   const [pushSelectedCommitHash, setPushSelectedCommitHash] = useState<string>("");
   const [pushRepoCommitsExpanded, setPushRepoCommitsExpanded] = useState<boolean>(true);
   const [pushFileTreeExpanded, setPushFileTreeExpanded] = useState<Record<string, boolean>>({});
@@ -3631,6 +3633,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const statusRef = useRef<GitStatusSnapshot | null>(null);
   const pendingCommitWorkflowActivationResetRef = useRef<CommitWorkflowActivationResetRequest | null>(null);
   const pendingChangeListDraftRef = useRef<{ scope: string; timer: number; save: () => Promise<void> } | null>(null);
+  const savingChangeListDraftsRef = useRef(new Map<string, Promise<void>>());
+  const localChangeListDraftsRef = useRef(new Map<string, GitChangeListCommitDraft>());
   const [restoredChangeListDraftScope, setRestoredChangeListDraftScope] = useState("");
   const requestCommitSelectionVisibleRef = useRef<boolean>(false);
   const loadedDiffRequestSignatureRef = useRef<string>("");
@@ -5054,18 +5058,16 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (commitAmendEnabled) return;
     if (!localChangesConfig.changeListsEnabled || localChangesConfig.stagingAreaEnabled) return;
     if (!changeListDraftScope || restoredChangeListDraftScope === changeListDraftScope) return;
+    const draft = localChangeListDraftsRef.current.get(changeListDraftScope) ?? activeChangeListDraft;
     setRestoredChangeListDraftScope(changeListDraftScope);
-    setCommitMessage(activeChangeListDraft.message);
+    setCommitMessage(draft.message);
     setCommitAdvancedOptionsState((prev) => patchCommitAdvancedOptionsState(prev, {
-      author: activeChangeListDraft.author,
-      authorDate: activeChangeListDraft.authorDate,
-      commitRenamesSeparately: activeChangeListDraft.commitRenamesSeparately,
+      author: draft.author,
+      authorDate: draft.authorDate,
+      commitRenamesSeparately: draft.commitRenamesSeparately,
     }));
   }, [
-    activeChangeListDraft.author,
-    activeChangeListDraft.authorDate,
-    activeChangeListDraft.commitRenamesSeparately,
-    activeChangeListDraft.message,
+    activeChangeListDraft,
     changeListDraftScope,
     commitAmendEnabled,
     localChangesConfig.changeListsEnabled,
@@ -5073,13 +5075,24 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     restoredChangeListDraftScope,
   ]);
 
-  /** 切换前把仍在等待的草稿写回原仓库和原列表。 */
+  /** 同一列表按输入顺序保存，切换前也等待已经开始的写入。 */
   const flushPendingChangeListDraftAsync = useCallback(async (scope?: string): Promise<void> => {
     const pending = pendingChangeListDraftRef.current;
-    if (!pending || (scope !== undefined && pending.scope !== scope)) return;
+    const saving = savingChangeListDraftsRef.current;
+    if (!pending || (scope !== undefined && pending.scope !== scope)) {
+      if (scope !== undefined) await saving.get(scope);
+      else await Promise.all(saving.values());
+      return;
+    }
     pendingChangeListDraftRef.current = null;
     window.clearTimeout(pending.timer);
-    await pending.save();
+    const write = (saving.get(pending.scope) ?? Promise.resolve()).then(pending.save);
+    saving.set(pending.scope, write);
+    try {
+      await write;
+    } finally {
+      if (saving.get(pending.scope) === write) saving.delete(pending.scope);
+    }
   }, []);
   useEffect(() => () => {
     void flushPendingChangeListDraftAsync(changeListDraftScope);
@@ -5093,11 +5106,20 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!changeListDraftScope || restoredChangeListDraftScope !== changeListDraftScope) return;
     if (!repoRoot || !activeChangeListId || !activeChangeList || activeChangeList.readOnly) return;
     if (!localChangesConfig.changeListsEnabled || localChangesConfig.stagingAreaEnabled) return;
+    const local = localChangeListDraftsRef.current;
+    const latest = local.get(changeListDraftScope);
+    const matchesStored = areChangeListCommitDraftsEqual(activeChangeListDraft, currentCommitComposerDraft);
+    if (latest && areChangeListCommitDraftsEqual(latest, currentCommitComposerDraft)) {
+      if (matchesStored && pendingChangeListDraftRef.current?.scope !== changeListDraftScope
+        && !savingChangeListDraftsRef.current.has(changeListDraftScope)) local.delete(changeListDraftScope);
+      return;
+    }
     if (pendingChangeListDraftRef.current?.scope === changeListDraftScope) {
       window.clearTimeout(pendingChangeListDraftRef.current.timer);
       pendingChangeListDraftRef.current = null;
     }
-    if (areChangeListCommitDraftsEqual(activeChangeListDraft, currentCommitComposerDraft)) return;
+    if (!latest && matchesStored) return;
+    local.set(changeListDraftScope, currentCommitComposerDraft);
     const patch = buildChangeListCommitDraftPatch(activeChangeList, currentCommitComposerDraft);
     pendingChangeListDraftRef.current = {
       scope: changeListDraftScope,
@@ -5110,7 +5132,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           return;
         }
         setStatus((prev) => {
-          if (!prev || prev.repoRoot !== repoRoot) return prev;
+          if (!prev || prev.repoRoot !== repoRoot || local.get(changeListDraftScope) !== currentCommitComposerDraft) return prev;
           return {
             ...prev,
             changeLists: {
@@ -9615,6 +9637,25 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     });
   }, [diff, exportPatchTextAsync, repoRoot, selectedCommitHashes]);
 
+  /** 关闭推送对话框，并丢弃尚未返回的预览。 */
+  const closePushDialog = useCallback((): void => {
+    pushPreviewRequestSeqRef.current += 1;
+    setPushDialogOpen(false);
+    setPushDialogLoading(false);
+    setPushDialogSubmitting(false);
+    setPushForceMenuOpen(false);
+    setPushPreview(null);
+  }, []);
+
+  /** 切仓时关闭旧预览和拒绝决策，避免沿用旧仓库的待执行动作。 */
+  useEffect(() => {
+    closePushDialog();
+    setPushRejectedDialogOpen(false);
+    setPushRejectedDecision(null);
+    setPushRejectedSubmitting(false);
+    pushRejectedPayloadRef.current = null;
+  }, [closePushDialog, refreshScope, repoRoot]);
+
   /**
    * 打开推送预览对话框，展示待推送提交与文件。
    */
@@ -9622,13 +9663,15 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     targetHash?: string,
     fetchTarget?: { expectedTarget?: GitPushTargetIdentity },
   ): Promise<void> => {
-    if (!repoRoot) return;
+    if (!repoRoot || refreshScopeRef.current !== refreshScope) return;
+    const requestId = ++pushPreviewRequestSeqRef.current;
     setPushDialogOpen(true);
     setPushDialogLoading(true);
     setPushDialogSubmitting(false);
     setPushPreviewError("");
     setPushForceMenuOpen(false);
     if (!fetchTarget) {
+      setPushPreview(null);
       setPushDialogPushTags(false);
       setPushDialogTagMode("all");
       setPushDialogRunHooks(true);
@@ -9645,6 +9688,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const res = fetchTarget
       ? await fetchPushTargetAsync(repoRoot, { targetHash: normalizedTarget || undefined, expectedTarget: fetchTarget.expectedTarget })
       : await getPushPreviewAsync(repoRoot, normalizedTarget ? { targetHash: normalizedTarget } : {});
+    if (refreshScopeRef.current !== refreshScope || requestId !== pushPreviewRequestSeqRef.current) return;
     setPushDialogLoading(false);
     if (!res.ok || !res.data) {
       if (!fetchTarget) {
@@ -9659,7 +9703,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const data = res.data;
     setPushPreview(data);
     setPushSelectedCommitHash(data.commits[0]?.hash || "");
-  }, [repoRoot]);
+  }, [getErrorText, refreshScope, repoRoot]);
 
   /**
    * 消费跨仓 push-after-commit 请求，确保切仓后仍能自动续上目标仓库的 push 预览。
@@ -9762,8 +9806,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       successMessageOverride?: string;
     },
   ): Promise<boolean> => {
-    if (!repoRoot) return false;
+    if (!repoRoot || refreshScopeRef.current !== refreshScope) return false;
+    const requestId = pushPreviewRequestSeqRef.current;
     const res = await executePushAsync(repoRoot, pushPayload);
+    if (refreshScopeRef.current !== refreshScope || requestId !== pushPreviewRequestSeqRef.current) return false;
     const pushRejected = extractPushRejectedDecision(res.data);
     if (pushRejected) {
       pushRejectedPayloadRef.current = pushPayload;
@@ -9795,7 +9841,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     setPushRejectedSubmitting(false);
     setPushForceMenuOpen(false);
     if (options?.closePushDialogOnSuccess !== false) {
-      setPushDialogOpen(false);
+      closePushDialog();
     }
     await refreshAllAsync({ keepLog: false });
     if (options?.successMessageOverride) {
@@ -9813,7 +9859,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       });
     }
     return true;
-  }, [finalizeGitNotice, pushFlowFeedbackNotice, refreshAllAsync, repoRoot]);
+  }, [closePushDialog, finalizeGitNotice, gt, pushFlowFeedbackNotice, refreshAllAsync, refreshScope, repoRoot]);
 
   /**
    * 把 Push Rejected 对话框里用户明确选择的更新方式写回 Update Project 偏好；失败时提示但不阻断本次操作。
@@ -9835,12 +9881,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 执行推送对话框确认动作（普通推送/强制推送）。
    */
   const submitPushDialogAsync = useCallback(async (forceWithLease: boolean): Promise<void> => {
-    if (!repoRoot || !pushPreview?.expectedTarget) return;
+    if (!repoRoot || pushDialogLoading || pushDialogSubmitting || !pushPreview?.expectedTarget) return;
+    if (!forceWithLease && !pushPreview.canPush && pushPreview.remoteState !== "diverged") return;
     if (forceWithLease && (!pushPreview.canForcePush || !window.confirm(gt(
       "workbench.misc.push.confirmForceWithLease",
       "确定按当前预览强制推送吗？这可能覆盖远端独有的 {{count}} 个提交。",
       { count: pushPreview.remoteCommitCount ?? 0 },
     )))) return;
+    const requestId = pushPreviewRequestSeqRef.current;
     setError("");
     setPushDialogSubmitting(true);
     const pushPayload = {
@@ -9858,12 +9906,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       closePushDialogOnSuccess: true,
       fallbackErrorMessage: gt("workbench.push.failed", "推送失败"),
     });
+    if (requestId !== pushPreviewRequestSeqRef.current) return;
     setPushDialogSubmitting(false);
     if (pushSucceeded) {
       setPushRejectedDecision(null);
       setPushRejectedDialogOpen(false);
     }
-  }, [pushDialogPushTags, pushDialogRunHooks, pushDialogTagMode, pushDialogTargetHash, pushDialogUpdateIfRejected, pushPreview, repoRoot, runPushExecutionAsync]);
+  }, [gt, pushDialogLoading, pushDialogPushTags, pushDialogRunHooks, pushDialogSubmitting, pushDialogTagMode, pushDialogTargetHash, pushDialogUpdateIfRejected, pushPreview, repoRoot, runPushExecutionAsync]);
 
   /**
    * 关闭 Push Rejected 决策对话框，并保留原推送对话框供用户继续调整。
@@ -11159,7 +11208,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [repoRoot]);
 
   /**
-   * 读取 Reset 独立入口所需上下文；Detached HEAD 仍直接阻断，其余情况统一复用后端修复链路。
+   * 读取重置确认要展示的本地分支和上游分支。
    */
   const openUpdateResetDialogAsync = useCallback(async (): Promise<void> => {
     if (!repoRoot) return;
@@ -11171,6 +11220,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const branchName = String(res.data.methodResolution.currentBranch || "").trim();
     if (!branchName) {
       setError(gt("workbench.updateReset.detachedHeadUnsupported", "当前处于游离 HEAD，无法执行重置更新"));
+      return;
+    }
+    if (!res.data.methodResolution.currentUpstream) {
+      setError(gt("workbench.updateReset.noUpstream", "当前分支未配置远端跟踪分支，无法重置"));
       return;
     }
     setUpdateResetSnapshot(res.data);
@@ -11190,26 +11243,34 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 按独立危险动作执行 Reset 更新，并复用正式 Update Project 的结果处理链路。
    */
   const submitUpdateResetDialogAsync = useCallback(async (): Promise<void> => {
-    if (!repoRoot) return;
-    const basePayload = { updateMethod: "reset" };
+    if (!repoRoot || !updateResetSnapshot) return;
+    const payload = {
+      updateMethod: "reset",
+      expectedResetTarget: {
+        repoRoot: updateResetSnapshot.scopePreview.requestedRepoRoot,
+        branch: updateResetSnapshot.methodResolution.currentBranch,
+        upstream: updateResetSnapshot.methodResolution.currentUpstream,
+      },
+    };
     setUpdateResetSubmitting(true);
     setUpdateResetDialogOpen(false);
     setUpdateResetSnapshot(null);
-    await continueUpdateWithRuntimeScopeAsync(repoRoot, basePayload, async (runtimePayload) => {
-      const res = await runFlowAsync(repoRoot, "pull", runtimePayload);
+    try {
+      const res = await runFlowAsync(repoRoot, "pull", payload);
       await handlePullLikeResultAsync("pull", res, {
         fallbackMessage: gt("workbench.updateReset.failed", "重置更新失败"),
         retryAsync: async (payloadPatch) => {
-          await retryPullUpdateAsync(runtimePayload, {
+          await retryPullUpdateAsync(payload, {
             ...(payloadPatch || {}),
             updateMethod: "reset",
           });
         },
         trackedBranchContinueMode: "reset",
       });
-    });
-    setUpdateResetSubmitting(false);
-  }, [continueUpdateWithRuntimeScopeAsync, handlePullLikeResultAsync, repoRoot, retryPullUpdateAsync]);
+    } finally {
+      setUpdateResetSubmitting(false);
+    }
+  }, [handlePullLikeResultAsync, repoRoot, retryPullUpdateAsync, updateResetSnapshot]);
 
   /**
    * 保存 Update Options 正式配置，并在顶部提示本次持久化结果。
@@ -11967,8 +12028,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setError(getErrorText(res.error, "workbench.changelist.clearCommitDraftsFailed", "清理更改列表提交草稿失败"));
       return;
     }
+    localChangeListDraftsRef.current.delete(changeListDraftScope);
     setStatus((prev) => {
-      if (!prev) return prev;
+      if (!prev || prev.repoRoot !== repoRoot) return prev;
       return {
         ...prev,
         changeLists: {
@@ -13473,21 +13535,28 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!openRes?.ok) setError(getErrorText(openRes?.error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
   }, [markWorktreeCapabilityUsed, onOpenProjectInApp]);
 
-  /** 先普通移除；仅当有本地改动时，再要求确认强制移除。 */
+  /** 先确认具体工作树，必要时再确认强制移除。 */
   const removeWorktreeFromPanelAsync = useCallback(async (item: GitWorktreeItem): Promise<void> => {
     if (!repoRoot || !item.path || item.prunable || removingWorktree) return;
     setRemovingWorktree(true);
     try {
+      const preview = await previewWorktreeRemovalAsync(repoRoot, item.path);
+      const worktreeIdentity = preview.data?.worktreeIdentity;
+      if (!preview.ok || !worktreeIdentity) {
+        setError(getErrorText(preview.error, "actionDialogs.removeWorktree.failed", "移除工作树失败"));
+        return;
+      }
+      const target = { path: item.path, worktreeIdentity };
       const form = await openActionDialogAsync({
         title: gt("actionDialogs.removeWorktree.title", "移除工作树"),
-        description: gt("actionDialogs.removeWorktree.description", "将移除：{{path}}", { path: item.path }),
+        description: gt("actionDialogs.removeWorktree.description", "将删除工作树目录 {{path}}，包括其中被 Git 忽略的文件。", { path: item.path }),
         confirmText: gt("actionDialogs.removeWorktree.confirm", "移除"),
         fields: [],
       });
       if (!form) return;
       markWorktreeCapabilityUsed();
       setError("");
-      let res = await removeWorktreeAsync(repoRoot, { path: item.path });
+      let res = await removeWorktreeAsync(repoRoot, target);
       if (res.data?.needsForceRemoveWorktree) {
         const confirmed = await openActionDialogAsync({
           title: gt("actionDialogs.removeWorktree.forceLabel", "强制移除"),
@@ -13497,7 +13566,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           fields: [],
         });
         if (!confirmed) return;
-        res = await removeWorktreeAsync(repoRoot, { path: item.path, force: true, forceIdentity: res.data.forceIdentity });
+        res = await removeWorktreeAsync(repoRoot, { ...target, force: true });
       }
       if (!res.ok) setError(getErrorText(res.error, "actionDialogs.removeWorktree.failed", "移除工作树失败"));
       else await refreshAllAsync({ keepLog: true });
@@ -19210,10 +19279,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!pushDialogOpen) return null;
     return (
       <Dialog open={pushDialogOpen} onOpenChange={(next) => {
-        if (!next) {
-          setPushDialogOpen(false);
-          setPushForceMenuOpen(false);
-        }
+        if (!next) closePushDialog();
       }}>
         <DialogContent className="cf-git-dialog-panel w-[820px] max-w-[calc(100vw-4rem)] overflow-hidden p-0">
           <div className={`grid min-h-0 ${pushPreviewHasContent ? "h-[min(560px,calc(100vh-5rem))] grid-rows-[minmax(160px,190px)_minmax(0,1fr)] lg:grid-cols-[250px_minmax(0,1fr)] lg:grid-rows-none" : "h-[420px] grid-rows-[150px_minmax(0,1fr)] lg:grid-cols-[240px_minmax(0,1fr)] lg:grid-rows-none"}`}>
@@ -19516,16 +19582,16 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                   </div>
                   <div className="flex items-center justify-end gap-2">
                     {pushPreview?.canFetchTarget && pushPreview.remoteState !== "ready" ? (
-                      <Button size="xs" variant="secondary" disabled={pushDialogSubmitting}
+                      <Button size="xs" variant="secondary" disabled={pushDialogLoading || pushDialogSubmitting}
                         onClick={() => void openPushDialogAsync(pushDialogTargetHash, { expectedTarget: pushPreview.expectedTarget })}>
                         {gt("dialogs.pushRejected.actions.fetchPreview", "获取远端并刷新预览")}
                       </Button>
                     ) : null}
-                      <Button size="xs" variant="secondary" onClick={() => setPushDialogOpen(false)} data-cf-dialog-cancel="true">
+                      <Button size="xs" variant="secondary" onClick={closePushDialog} data-cf-dialog-cancel="true">
                       {gt("workbench.common.close", "取消")}
                     </Button>
                     <div className="relative flex items-center">
-                      <Button size="xs" title={pushPreview?.canPush || pushPreview?.remoteState === "diverged" ? undefined : (pushPreview?.disabledReason || gt("workbench.misc.push.unavailable", "当前不可推送"))} disabled={pushDialogSubmitting || !(pushPreview?.canPush || pushPreview?.remoteState === "diverged")} onClick={() => void submitPushDialogAsync(false)} data-cf-dialog-primary="true">
+                      <Button size="xs" title={pushPreview?.canPush || pushPreview?.remoteState === "diverged" ? undefined : (pushPreview?.disabledReason || gt("workbench.misc.push.unavailable", "当前不可推送"))} disabled={pushDialogLoading || pushDialogSubmitting || !(pushPreview?.canPush || pushPreview?.remoteState === "diverged")} onClick={() => void submitPushDialogAsync(false)} data-cf-dialog-primary="true">
                         {pushDialogSubmitting ? gt("workbench.misc.push.pushing", "推送中...") : pushPreview?.remoteState === "diverged"
                           ? gt("workbench.misc.push.reviewRemote", "处理远端提交") : gt("workbench.misc.push.push", "推送")}
                       </Button>
@@ -19534,7 +19600,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                         variant="secondary"
                         className="ml-1 px-2"
                         title={gt("workbench.misc.push.moreOptions", "更多推送选项")}
-                        disabled={pushDialogSubmitting || !(pushPreview?.canPush || pushPreview?.canForcePush)}
+                        disabled={pushDialogLoading || pushDialogSubmitting || !(pushPreview?.canPush || pushPreview?.canForcePush)}
                         onClick={() => setPushForceMenuOpen((prev) => !prev)}
                       >
                         <ChevronDown className="h-3.5 w-3.5" />
@@ -19782,7 +19848,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           <DialogHeader className="border-b border-[var(--cf-border)] px-5 py-4">
             <DialogTitle className="text-base font-semibold">{gt("dialogs.updateReset.title", "重置到远端跟踪分支")}</DialogTitle>
             <DialogDescription className="text-xs text-[var(--cf-text-secondary)]">
-              {gt("dialogs.updateReset.description", "该操作会以 Reset 路径更新当前仓库，并可能覆盖本地工作区内容。请确认后再继续。")}
+              {gt("dialogs.updateReset.description", "重置会将当前分支对齐到远端跟踪分支，当前分支独有的提交会被移除。")}
             </DialogDescription>
           </DialogHeader>
           <div className="space-y-4 px-5 py-4">
