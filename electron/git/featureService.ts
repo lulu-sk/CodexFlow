@@ -6263,9 +6263,12 @@ const GIT_PUSH_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
  */
 async function readPushEndpointsAsync(ctx: GitFeatureContext, repoRoot: string, remote: string) {
   const res = await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", "--push", "--all", "--", remote]);
-  const urls = res.ok ? Array.from(new Set(res.stdout.trimEnd().split(/\r?\n/).filter(Boolean))) : [];
+  const urls = res.ok ? Array.from(new Set(res.stdout.split(/\r?\n/).filter(Boolean))) : [];
+  const candidate = urls.length === 1 ? urls[0] : undefined;
+  // Git 可能把地址再次当成远端名或重写地址，只在解析结果不变时直接访问。
+  const resolved = candidate ? await runGitExecQuietAsync(ctx, repoRoot, ["ls-remote", "--get-url", "--", candidate]) : undefined;
   return {
-    url: urls.length === 1 ? urls[0] : undefined,
+    url: resolved?.ok && resolved.stdout.replace(/\r?\n$/, "") === candidate ? candidate : undefined,
     id: urls.length > 0 ? createHash("sha256").update(JSON.stringify(urls)).digest("hex") : undefined,
   };
 }
@@ -7641,7 +7644,7 @@ async function fetchPushTargetAsync(ctx: GitFeatureContext, repoRoot: string, pa
   const { remote, remoteBranch } = await resolveBranchPushTargetAsync(ctx, repoRoot, branch);
   if (!remote || !remoteBranch) return { ok: false, error: "未配置推送目标" };
   const endpoints = await readPushEndpointsAsync(ctx, repoRoot, remote);
-  if (!endpoints.url) return { ok: false, error: "无法确定唯一推送地址" };
+  if (!endpoints.url) return { ok: false, error: "无法安全确认唯一推送地址" };
   if (payload?.expectedTarget && !matchesPushTarget(payload.expectedTarget, { repoRoot, branch, remote, remoteBranch, endpointId: endpoints.id }))
     return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
   emitGitFeatureProgress(ctx, repoRoot, `正在获取推送目标 ${remote}/${remoteBranch}`);
@@ -7708,7 +7711,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     else argv.push("--tags");
   }
   if (skipHook) argv.push("--no-verify");
-  const upstreamSet = payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream;
+  const upstreamSet = source === `refs/heads/${branch}` && (payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream);
   if (upstreamSet) argv.push("-u");
   argv.push("--", remote, `${source}:${targetRef}`);
 
@@ -7727,7 +7730,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
         pushRejected: buildPushRejectedDecisionData({
           type: "no-fast-forward",
           branch, upstream, remote, remoteBranch, errorText,
-          allowUpdateActions: !!fetchUrl?.ok && fetchUrl.stdout.trimEnd() === resolvedEndpoints.url,
+          allowUpdateActions: !!fetchUrl?.ok && fetchUrl.stdout.replace(/\r?\n$/, "") === resolvedEndpoints.url,
           canFetchTarget: !!resolvedEndpoints.url,
         }),
       },
