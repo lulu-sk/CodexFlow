@@ -350,7 +350,7 @@ type RendererRecoveryAction = "reload" | "recreate";
 type RendererRecoveryState = {
   attempts: number[];
   unresponsiveTimer: ReturnType<typeof setTimeout> | null;
-  recoverInFlight: boolean;
+  cancelReload: (() => void) | null;
 };
 type MainTaskPriority = "ui" | "git-read" | "git-write" | "background";
 
@@ -2012,7 +2012,7 @@ const rendererRecoveryStateByWindow = new WeakMap<BrowserWindow, RendererRecover
 function getRendererRecoveryState(win: BrowserWindow): RendererRecoveryState {
   const existing = rendererRecoveryStateByWindow.get(win);
   if (existing) return existing;
-  const created: RendererRecoveryState = { attempts: [], unresponsiveTimer: null, recoverInFlight: false };
+  const created: RendererRecoveryState = { attempts: [], unresponsiveTimer: null, cancelReload: null };
   rendererRecoveryStateByWindow.set(win, created);
   return created;
 }
@@ -2039,6 +2039,7 @@ function clearRendererRecoveryState(win: BrowserWindow): void {
       try { clearTimeout(state.unresponsiveTimer); } catch {}
       state.unresponsiveTimer = null;
     }
+    state?.cancelReload?.();
     rendererRecoveryStateByWindow.delete(win);
   } catch {}
 }
@@ -2083,12 +2084,16 @@ function recordRendererRecoveryAttempt(state: RendererRecoveryState, now: number
 function recoverWindowRenderer(win: BrowserWindow, reason: RendererRecoveryReason, detail?: string): void {
   try {
     if (quitConfirmed) return;
-    if (win.isDestroyed()) return;
+    if (win.isDestroyed() || isRendererRecoveryClosingWindow(win)) return;
     const wc = win.webContents;
     if (!wc || wc.isDestroyed()) return;
 
     const state = getRendererRecoveryState(win);
-    if (state.recoverInFlight) return;
+    if (state.cancelReload) {
+      // 渲染进程退出或页面加载失败，说明这次刷新已经失败，可以立即继续恢复。
+      if (reason !== "render-process-gone" && reason !== "did-fail-load") return;
+      state.cancelReload();
+    }
     clearWindowUnresponsiveTimer(win);
 
     const now = Date.now();
@@ -2097,28 +2102,22 @@ function recoverWindowRenderer(win: BrowserWindow, reason: RendererRecoveryReaso
     const detailText = detail ? ` detail=${clampLogValue(detail, 320)}` : "";
     logWhiteScreenDiagnostic(`[RECOVERY] trigger=${reason} action=${action} attempt=${attempt}${detailText}`);
 
-    state.recoverInFlight = true;
     if (action === "recreate") {
-      try {
-        recreateWindowForRecovery(win, reason);
-      } finally {
-        state.recoverInFlight = false;
-      }
+      recreateWindowForRecovery(win, reason);
       return;
     }
 
+    /** 清除本次刷新自己的监听和计时器。 */
     const release = () => {
-      try {
-        const cur = rendererRecoveryStateByWindow.get(win);
-        if (!cur) return;
-        cur.recoverInFlight = false;
-      } catch {}
+      if (state.cancelReload !== release) return;
+      state.cancelReload = null;
+      clearTimeout(timeout);
+      wc.removeListener("did-finish-load", release);
     };
-    try { wc.once("did-finish-load", release); } catch {}
-    try {
-      const t = setTimeout(release, RENDERER_RECOVERY_IN_FLIGHT_TIMEOUT_MS);
-      try { (t as any).unref?.(); } catch {}
-    } catch {}
+    const timeout = setTimeout(release, RENDERER_RECOVERY_IN_FLIGHT_TIMEOUT_MS);
+    timeout.unref();
+    state.cancelReload = release;
+    wc.once("did-finish-load", release);
 
     try { wc.reload(); } catch {
       release();
