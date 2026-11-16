@@ -192,8 +192,46 @@ describe("featureService push target resolution", () => {
         userDataPath: ctx.userDataPath,
       });
       expect(pushed.ok, pushed.error).toBe(true);
+      expect(pushed.data?.upstreamSet).toBe(false);
+      expect((await gitAsync(ctx.repo, ["for-each-ref", "--format=%(upstream:short)", `refs/heads/${branch}`])).trim()).toBe("");
       expect((await gitAsync(pushRepo, ["rev-parse", `refs/heads/${branch}`])).trim()).toBe(localTip);
       expect(await gitAsync(ctx.repo, ["ls-remote", "--heads", fetchRepo, `refs/heads/${branch}`])).toBe("");
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  }, 90_000);
+
+  it.each(["同名远端", "地址再次重写"])("推送地址另作解析时不从其他仓库确认强推：%s", async (ambiguity) => {
+    const ctx = await initPushRejectReposAsync("ambiguous-push-url");
+    try {
+      const branch = "publish-topic";
+      await gitAsync(ctx.repo, ["switch", "-c", branch]);
+      await gitAsync(ctx.repo, ["init", "--bare", "actual.git"]);
+      await gitAsync(ctx.repo, ["init", "--bare", "other.git"]);
+      await gitAsync(ctx.repo, ["push", "./actual.git", branch]);
+      await gitAsync(ctx.repo, ["push", "./other.git", branch]);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "local change"]);
+
+      if (ambiguity === "同名远端") {
+        await gitAsync(ctx.repo, ["config", "remote.origin.pushurl", "actual.git"]);
+        await gitAsync(ctx.repo, ["remote", "add", "actual.git", "./other.git"]);
+      } else {
+        await gitAsync(ctx.repo, ["config", "remote.origin.pushurl", "deferred:actual.git"]);
+        await gitAsync(ctx.repo, ["config", "url../.insteadOf", "deferred:"]);
+        await gitAsync(ctx.repo, ["config", "url../other.git.insteadOf", "./actual.git"]);
+      }
+
+      const payload = { repoPath: ctx.repo };
+      const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
+      expect(preview.ok, preview.error).toBe(true);
+      expect(preview.data).toMatchObject({ remoteState: "unknown", canPush: true, canFetchTarget: false, canForcePush: false });
+      const fetch = await dispatchGitFeatureAction({
+        action: "push.fetchTarget",
+        payload: { ...payload, expectedTarget: preview.data?.expectedTarget },
+        userDataPath: ctx.userDataPath,
+      });
+      expect(fetch.ok).toBe(false);
     } finally {
       await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
         .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));

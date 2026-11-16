@@ -2,20 +2,28 @@
 
 下一轮对标起点：`7ec36ef88397e8b4f8a0f3c3c87f4623675360ea`（2027.1 EAP 开发快照，2026-11-16 UTC）。以后用这个提交和新的 `origin/master` 确定比较区间。
 
-本轮实现对应的上游补丁和本地入口：
+## 推荐跟进（本轮已处理）
+
+必须跟进的是可能覆盖提交、丢工作成果或判断错误的操作：强推、冲突选边、变基、显式 Reset（重置）、重复提交、草稿保存，以及工作树的快进和删除。兼容性和提示这轮也一起处理：Git 配置式钩子、64 位对象编号、大批路径传参、静默探测、版本探测重试和错误提示清理。
 
 | 行为 | 上游证据 | CodexFlow 入口 |
 |---|---|---|
-| 强推绑定已确认的远端提交，分叉先获取并确认 | [9ae196806526](https://github.com/JetBrains/intellij-community/commit/9ae196806526) | [Push 预览、获取和执行](../electron/git/featureService.ts) |
-| 丢弃未保存的冲突编辑前确认；选中删除侧时记录删除 | [6d671555f48c](https://github.com/JetBrains/intellij-community/commit/6d671555f48c)、[36f365c052f9](https://github.com/JetBrains/intellij-community/commit/36f365c052f9) | [冲突编辑器](../web/src/features/git/commit-panel/conflict-merge-dialog.tsx)、[批量选边](../electron/git/commitPanel/conflictMerge.ts) |
-| Git 原生清单保留分支联动；定点编辑不自动压缩其他提交 | [2d242eab50ec](https://github.com/JetBrains/intellij-community/commit/2d242eab50ec)、[728f0e439619](https://github.com/JetBrains/intellij-community/commit/728f0e439619) | [交互式变基计划和日志动作](../electron/git/featureService.ts) |
-| 显式 Reset 比较本地和远端的提交 | [1825a5b32e72](https://github.com/JetBrains/intellij-community/commit/1825a5b32e72) | [更新编排](../electron/git/update/orchestrator.ts) |
-| 同一工作树防重复提交；切换前保存草稿；识别配置式钩子 | [7ea363442d69](https://github.com/JetBrains/intellij-community/commit/7ea363442d69)、[0f00071a1b8f](https://github.com/JetBrains/intellij-community/commit/0f00071a1b8f)、[3ae132886ad8](https://github.com/JetBrains/intellij-community/commit/3ae132886ad8) | [提交流程](../electron/git/featureService.ts)、[工作台](../web/src/features/git/git-workbench.tsx)、[提交选项](../electron/git/commitPanel/preferences.ts) |
-| 失效工作树、原地快进、删除防重 | [c2b6a57ddd3d](https://github.com/JetBrains/intellij-community/commit/c2b6a57ddd3d)、[20fc2b5a0c26](https://github.com/JetBrains/intellij-community/commit/20fc2b5a0c26)、[9b3c93d45702](https://github.com/JetBrains/intellij-community/commit/9b3c93d45702) | [工作树列表](../electron/git/worktreeList.ts)、[工作树操作](../electron/git/worktreeOps.ts) |
-| 64 位对象编号和大批路径传参 | [be868014cf87](https://github.com/JetBrains/intellij-community/commit/be868014cf87)、[ba5c1d26d79d](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d) | [日志与批量动作](../electron/git/featureService.ts)、[搁置预览](../electron/git/shelf/diffPreview.ts)、[部分提交](../electron/git/commitPanel/partialCommit.ts) |
-| 静默认证、版本探测可重试、提示去装饰线 | [2b1177425ed2](https://github.com/JetBrains/intellij-community/commit/2b1177425ed2)、[354edab2e774](https://github.com/JetBrains/intellij-community/commit/354edab2e774)、[45b15fcf89c1](https://github.com/JetBrains/intellij-community/commit/45b15fcf89c1) | [Git 执行器](../electron/git/exec.ts)、[能力检测和错误提示](../electron/git/featureService.ts) |
+| 强推绑定预览过的本地提交和实际推送端的远端提交；保护分支由主进程拦截，租约过期后重新获取并确认 | [9ae196806526](https://github.com/JetBrains/intellij-community/commit/9ae196806526)：`GitPushDivergenceDetector` / `GitPushOperation` | [推送服务](../electron/git/featureService.ts)：`getPushPreviewAsync` / `executePushAsync` |
+| 丢弃未保存的冲突编辑前确认；选中删除侧时记录删除 | [6d671555f48c](https://github.com/JetBrains/intellij-community/commit/6d671555f48c)：`MultipleFileMergeDialog`；[36f365c052f9](https://github.com/JetBrains/intellij-community/commit/36f365c052f9)：`MergeConflictModel` | [冲突编辑器](../web/src/features/git/commit-panel/conflict-merge-dialog.tsx)、[批量选边](../electron/git/commitPanel/conflictMerge.ts)：`applyConflictResolverSideAsync` |
+| 启用分支联动时交给 Git 原生编辑器保留清单；定点编辑关闭自动压缩 | [GitInteractiveRebaseEntriesProvider](https://github.com/JetBrains/intellij-community/blob/7ec36ef88397e8b4f8a0f3c3c87f4623675360ea/plugins/git4idea/backend/src/rebase/log/GitInteractiveRebaseEntriesProvider.kt)：`UPDATE_REFS`；[728f0e439619](https://github.com/JetBrains/intellij-community/commit/728f0e439619)：覆盖 `rebase.autoSquash` | [交互式变基计划和日志动作](../electron/git/featureService.ts)：`resolveInteractiveRebasePlanAsync` / `createInteractiveRebaseTerminalPlanAsync` |
+| 本地领先时也能执行显式 Reset（重置）；比较失败单独报错 | [1825a5b32e72](https://github.com/JetBrains/intellij-community/commit/1825a5b32e72)：`GitResetUpdater.hasRemoteChanges` | [更新编排](../electron/git/update/orchestrator.ts)：先选策略，再走 `checkUpdateNeededAsync` |
+| 同一工作树防重复提交；切换前按当前变更列表保存草稿；识别配置式钩子 | [7ea363442d69](https://github.com/JetBrains/intellij-community/commit/7ea363442d69)：`AbstractCommitWorkflowHandler`；[0f00071a1b8f](https://github.com/JetBrains/intellij-community/commit/0f00071a1b8f)、[e287c8611fda](https://github.com/JetBrains/intellij-community/commit/e287c8611fda)：`AbstractCommitMessagePolicy`；[3ae132886ad8](https://github.com/JetBrains/intellij-community/commit/3ae132886ad8)：`GitConfig` | [提交防重](../electron/git/featureService.ts)：`commitSelectedFilesAsync`；[草稿保存](../web/src/features/git/git-workbench.tsx)：`flushPendingChangeListDraftAsync`；[钩子检测](../electron/git/commitPanel/preferences.ts)：`detectCommitHooksAvailableAsync` |
+| 识别失效工作树、在目标工作树原地快进、删除防重并校验旧确认 | [c2b6a57ddd3d](https://github.com/JetBrains/intellij-community/commit/c2b6a57ddd3d)：`OpenWorkingTreeAction`；[20fc2b5a0c26](https://github.com/JetBrains/intellij-community/commit/20fc2b5a0c26)：`GitBranchActionsUtil`；[9b3c93d45702](https://github.com/JetBrains/intellij-community/commit/9b3c93d45702)：`GitWorkingTreesService` | [工作树列表](../electron/git/worktreeList.ts)、[目标工作树快进](../electron/git/featureService.ts)、[删除校验](../electron/git/worktreeOps.ts) |
+| 64 位对象编号和大批路径传参 | [be868014cf87](https://github.com/JetBrains/intellij-community/commit/be868014cf87)：`GitLogProvider`；[ba5c1d26d79d](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d)：`GitFileUtils` | [日志与批量动作](../electron/git/featureService.ts)、[搁置预览](../electron/git/shelf/diffPreview.ts)、[部分提交](../electron/git/commitPanel/partialCommit.ts) |
+| 静默认证、版本探测可重试、提示去装饰线 | [2b1177425ed2](https://github.com/JetBrains/intellij-community/commit/2b1177425ed2)：`GitHandlerAuthenticationManager`；[354edab2e774](https://github.com/JetBrains/intellij-community/commit/354edab2e774)：`GitExecutableFileTester`；[45b15fcf89c1](https://github.com/JetBrains/intellij-community/commit/45b15fcf89c1)：`GitCommandResult` | [Git 执行器](../electron/git/exec.ts)、[能力检测和错误提示](../electron/git/featureService.ts) |
 
-日志仍直接向 Git 读取当前引用，不移植上游仓库缓存的刷新顺序和实验性加载器。用外部切换分支后再读日志的回归检查这一边界。
+## 不推荐跟进
+
+- **仓库缓存刷新顺序、日志索引和实验性加载器。** [688728416ae8](https://github.com/JetBrains/intellij-community/commit/688728416ae8) 修的是上游先读到旧仓库模型的问题。CodexFlow 日志直接向 Git 读取当前引用；用外部切换分支后再读日志的测试验证现有行为。
+- **工作树初始化、自删，以及新增管理入口。** [97ff019e3d80](https://github.com/JetBrains/intellij-community/commit/97ff019e3d80) 的文件复制和后置脚本在 [现有工作树配置](../electron/git/worktreePostSetup.ts) 已有对应能力。保留项目树自己的删除流程及 Git 面板的自删保护；清理失效登记、锁定和解锁没有现有缺陷要解决，按需再做。
+- **冲突画面猜分支名、重做界面和平台内部重构。** [3e1b6c548e1d](https://github.com/JetBrains/intellij-community/commit/3e1b6c548e1d) 修的是多个分支指向同一提交时的显示歧义；本地 [冲突选边](../electron/git/commitPanel/conflictMerge.ts) 按 Git 索引阶段识别两侧，不需要猜分支。模块拆分、语言迁移、插件接口、主题、埋点和测试框架变化也不移植。
+
+## 提交清单的范围
 
 范围：`e6e08b809fb802285f81bbadeb073be89564ccfd..7ec36ef88397e8b4f8a0f3c3c87f4623675360ea`。已验证旧提交是新提交的祖先。
 
