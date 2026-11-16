@@ -193,6 +193,7 @@
       "strategyLabel": "Removal strategy",
       "safeLabel": "Safe remove",
       "forceLabel": "Force remove",
+      "forceDescription": "Worktree {{path}} contains uncommitted or untracked files. Forcing removal will discard these changes.",
       "failed": "Failed to remove worktree"
     },
     "checkoutRebaseCurrent": {
@@ -568,6 +569,7 @@
       "prompts": {
         "resolveWithPending": "{{changes}} unresolved blocks remain, including {{conflicts}} conflicts. Continuing writes the current result back to disk and runs git add. Continue?",
         "acceptSourceWithLabel": "The current result has been modified. Continue to replace the full result with {{label}} and close the merge viewer?",
+        "discardResult": "Discard the unapplied merge result?",
         "acceptSource": "The current result has been modified. Continue to replace the full result with that side and close the merge viewer?"
       },
       "summary": {
@@ -782,10 +784,10 @@
       },
       "descriptions": {
         "withGitOutput": "{{base}}\n\nGit output: {{detail}}",
-        "staleInfo": "The remote reference changed and the current lease protection has expired. Use a normal force push only if you still intend to overwrite the remote.",
+        "staleInfo": "The remote branch changed. Fetch and confirm the remote commit again.",
         "rejectedOther": "The remote rejected this push. Resolve the remote policy or server hook restriction and try again.",
-        "noFastForwardWithUpstream": "The remote branch {{upstream}} is ahead of the current branch. Update first and retry the push, or switch to Force with Lease if you intend to overwrite the remote.",
-        "noFastForwardWithRemote": "The remote {{remote}}/{{branch}} is ahead of the current branch. Update first and retry the push, or switch to Force with Lease if you intend to overwrite the remote."
+        "noFastForwardWithUpstream": "The remote branch {{upstream}} has commits missing locally. Fetch and review them, or update and retry the push.",
+        "noFastForwardWithRemote": "The remote branch {{remote}}/{{branch}} has commits missing locally. Fetch and review them first."
       },
       "badges": {
         "leaseExpired": "Lease expired",
@@ -795,8 +797,7 @@
       "actions": {
         "updateWithMerge": "Update with Merge then Push",
         "updateWithRebase": "Update with Rebase then Push",
-        "forceWithLease": "Force Push with Lease Protection",
-        "forcePush": "Continue Force Push Without Lease",
+        "fetchPreview": "Fetch and refresh preview",
         "cancel": "Cancel"
       },
       "meta": {
@@ -805,11 +806,11 @@
         "target": "Target: {{remote}}/{{branch}}"
       },
       "cards": {
+        "fetch": {
+          "title": "Fetch and refresh preview",
+          "description": "Fetch the new remote commits and return to the preview for confirmation."
+        },
         "staleInfo": {
-          "force": {
-            "title": "Continue force push",
-            "description": "Switching to a normal force push removes lease protection. Use it only when you are sure the remote reference should be overwritten."
-          },
           "cancel": {
             "title": "Cancel",
             "description": "Keep the current state and stop pushing. You can pull, inspect remote history, and decide later whether to overwrite."
@@ -829,10 +830,6 @@
           "update": {
             "title": "Update before pushing",
             "description": "Choose Merge or Rebase. The update flow will enter the formal Update Session and retry the push after it succeeds."
-          },
-          "forceWithLease": {
-            "title": "Force with lease",
-            "description": "Use this only when the remote changes should be overwritten by the current commit. Lease protection is still preserved to avoid blind force pushes."
           },
           "cancel": {
             "title": "Cancel",
@@ -1402,6 +1399,13 @@
         "deleteTagConfirm": "Delete",
         "deleteTagFailed": "Failed to delete tag",
         "forceWithLease": "Force push (preserve lease)",
+        "confirmForceWithLease": "Force push using this preview? This may overwrite {{count}} commits unique to the remote.",
+        "protectedForce": "Protected branches cannot be force pushed",
+        "remoteCommits": "The remote has {{count}} commits missing locally ({{hash}}).",
+        "fetchRequired": "Fetch the missing remote commits before confirming the push.",
+        "remoteUnverified": "The remote commit could not be verified. The server still checks ordinary pushes.",
+        "reviewRemote": "Review remote commits",
+        "fetchTargetFailed": "Failed to fetch the push target",
         "tagMode": "Push tag mode",
         "tagModePlaceholder": "Tag mode",
         "allTags": "All tags",
@@ -1783,6 +1787,7 @@
         "missingTarget": "Missing target branch",
         "alreadyCurrent": "Already on the current branch",
         "checkedOutInOtherWorktree": "Already checked out in another worktree: {{path}}",
+        "fastForwardInOtherWorktree": "Fast-forward in this worktree: {{path}}",
         "checkout": "Checkout",
         "openInCheckedOutWorktree": "Open in Checked-out Worktree",
         "notCheckedOutInOtherWorktree": "This branch is not checked out in another worktree",
@@ -2144,6 +2149,7 @@
     },
     "worktrees": {
       "current": "Current",
+      "unavailable": "Worktree directory is unavailable",
       "repositories": "Repositories",
       "mainRepository": "Main repository",
       "mainWorktree": "Main worktree"

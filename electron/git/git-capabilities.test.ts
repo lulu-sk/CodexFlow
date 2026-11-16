@@ -26,15 +26,22 @@ describe("git capabilities", () => {
     expect(isGitVersionAtLeast(null, { major: 2, minor: 13, patch: 0 })).toBe(false);
   });
 
-  it("应按 IDEA 的 stash pathspec 门槛生成能力状态", () => {
+  it("应按当前 Git 版本生成能力状态", () => {
     expect(buildGitCapabilityState("git version 2.39.3.windows.1")).toEqual({
       stashPushPathspecSupported: true,
+      pathspecFromFileSupported: true,
+      configuredHooksSupported: false,
     });
     expect(buildGitCapabilityState("git version 2.12.9")).toEqual({
       stashPushPathspecSupported: false,
+      pathspecFromFileSupported: false,
+      configuredHooksSupported: false,
     });
     expect(buildGitCapabilityState("unknown")).toEqual({
       stashPushPathspecSupported: false,
+      pathspecFromFileSupported: false,
+      configuredHooksSupported: false,
     });
+    expect(buildGitCapabilityState("git version 2.54.0").configuredHooksSupported).toBe(true);
   });
 });

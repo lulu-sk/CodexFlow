@@ -44,10 +44,10 @@ function createDecision(type: GitPushRejectedDecision["type"]): GitPushRejectedD
       remoteBranch: "feature/demo",
       actions: [
         {
-          kind: "force-push",
-          label: "继续强制推送（无租约保护）",
-          payloadPatch: { forcePush: true, forceWithLease: false },
-          variant: "danger",
+          kind: "fetch-preview",
+          label: "获取远端并刷新预览",
+          payloadPatch: {},
+          variant: "primary",
         },
         {
           kind: "cancel",
@@ -93,10 +93,10 @@ function createDecision(type: GitPushRejectedDecision["type"]): GitPushRejectedD
         variant: "primary",
       },
       {
-        kind: "force-with-lease",
-        label: "强制推送（保留租约保护）",
-        payloadPatch: { forceWithLease: true },
-        variant: "danger",
+        kind: "fetch-preview",
+        label: "获取远端并刷新预览",
+        payloadPatch: {},
+        variant: "primary",
       },
       {
         kind: "cancel",
@@ -120,7 +120,7 @@ afterEach(() => {
 });
 
 describe("PushRejectedDialog", () => {
-  it("stale-info 应展示普通强推决策，并把动作透传给上层", async () => {
+  it("租约过期仅展示获取或取消，获取不会直接重试强推", async () => {
     const mounted = createMountedRoot();
     const onAction = vi.fn();
     try {
@@ -137,17 +137,18 @@ describe("PushRejectedDialog", () => {
       });
 
       expect(document.body.textContent).toContain("租约保护已过期");
-      expect(document.body.textContent).toContain("继续强制推送");
+      expect(document.body.textContent).toContain("获取远端并刷新预览");
       expect(document.body.textContent).not.toContain("先更新（合并）再推送");
-      expect(queryActionButton("force-push")).toBeTruthy();
+      expect(queryActionButton("fetch-preview")).toBeTruthy();
+      expect(queryActionButton("force-push")).toBeNull();
       expect(queryActionButton("force-with-lease")).toBeNull();
 
       await act(async () => {
-        queryActionButton("force-push")?.click();
+        queryActionButton("fetch-preview")?.click();
       });
 
       expect(onAction).toHaveBeenCalledWith(expect.objectContaining({
-        kind: "force-push",
+        kind: "fetch-preview",
       }));
     } finally {
       mounted.unmount();

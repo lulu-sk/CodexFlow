@@ -23,6 +23,7 @@ export type CommitSelectionItem = {
 };
 
 type CommitIndexDependencies<GitCtx, GitExecResult> = {
+  runGitForPathsAsync: (ctx: GitCtx, repoRoot: string, argv: string[], paths: string[]) => Promise<GitExecResult>;
   runGitSpawnAsync: (
     ctx: GitCtx,
     repoRoot: string,
@@ -217,20 +218,6 @@ function splitFullSelectionAddGroups(items: NormalizedCommitSelectionItem[]): Fu
 }
 
 /**
- * 按固定大小切分路径列表，避免单次命令行参数过长。
- */
-function chunkPathList(paths: string[], chunkSize: number = 160): string[][] {
-  const clean = Array.from(new Set(paths.filter(Boolean)));
-  if (clean.length === 0) return [];
-  const size = Math.max(20, Math.floor(chunkSize));
-  const out: string[][] = [];
-  for (let index = 0; index < clean.length; index += size) {
-    out.push(clean.slice(index, index + size));
-  }
-  return out;
-}
-
-/**
  * 按固定大小切分任意数组，供 `update-index --index-info` 等批处理命令复用。
  */
 function chunkCommitItems<T>(items: T[], chunkSize: number = 160): T[][] {
@@ -416,11 +403,8 @@ async function resetSavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: 
   fallback: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const paths = collectSavedStagedChangePaths(changes);
-  for (const chunk of chunkPathList(paths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "reset", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
-  }
-  return { ok: true };
+  const res = await dependencies.runGitForPathsAsync(ctx, repoRoot, ["reset"], paths);
+  return res.ok ? { ok: true } : { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
 }
 
 /**
@@ -432,11 +416,8 @@ async function resetTouchedTrackedPathsAsync<GitCtx, GitExecResult extends { ok:
   trackedPaths: string[],
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  for (const chunk of chunkPathList(trackedPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "reset", "HEAD", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
-  }
-  return { ok: true };
+  const res = await dependencies.runGitForPathsAsync(ctx, repoRoot, ["reset", "HEAD"], trackedPaths);
+  return res.ok ? { ok: true } : { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
 }
 
 /**
@@ -448,11 +429,8 @@ async function unstageTouchedAddedPathsAsync<GitCtx, GitExecResult extends { ok:
   addedPaths: string[],
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  for (const chunk of chunkPathList(addedPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
-  }
-  return { ok: true };
+  const res = await dependencies.runGitForPathsAsync(ctx, repoRoot, ["rm", "--cached", "--ignore-unmatch"], addedPaths);
+  return res.ok ? { ok: true } : { ok: false, error: dependencies.toGitErrorMessage(res, "恢复暂存区失败") };
 }
 
 /**
@@ -490,15 +468,10 @@ async function stageFullSelectionsAsync<GitCtx, GitExecResult extends { ok: bool
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
   const { addPaths, removePaths } = splitFullSelectionAddGroups(fullSelections);
-  for (const chunk of chunkPathList(removePaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "rm", "--cached", "--ignore-unmatch", "-r", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "暂存待删除路径失败") };
-  }
-  for (const chunk of chunkPathList(addPaths, 120)) {
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-A", "-f", "--", ...chunk], 120_000);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, "暂存文件失败") };
-  }
-  return { ok: true };
+  const removed = await dependencies.runGitForPathsAsync(ctx, repoRoot, ["rm", "--cached", "--ignore-unmatch", "-r"], removePaths);
+  if (!removed.ok) return { ok: false, error: dependencies.toGitErrorMessage(removed, "暂存待删除路径失败") };
+  const added = await dependencies.runGitForPathsAsync(ctx, repoRoot, ["add", "-A", "-f"], addPaths);
+  return added.ok ? { ok: true } : { ok: false, error: dependencies.toGitErrorMessage(added, "暂存文件失败") };
 }
 
 /**

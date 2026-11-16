@@ -157,7 +157,7 @@ export function isGitProtectedBranch(branchName: string, patterns: string[]): bo
 }
 
 /**
- * 统一探测仓库是否存在 commit hooks，兼容 worktree 下 `.git/hooks` 路径解析。
+ * 统一探测提交钩子，新版本同时识别配置式钩子，旧版本保留工作树的钩子目录探测。
  */
 export async function detectCommitHooksAvailableAsync<GitCtx, GitExecResult extends { ok: boolean; stdout?: string; error?: string }>(
   ctx: GitCtx,
@@ -168,13 +168,22 @@ export async function detectCommitHooksAvailableAsync<GitCtx, GitExecResult exte
     argv: string[],
     timeoutMs?: number,
   ) => Promise<GitExecResult>,
+  configuredHooksSupported: boolean,
 ): Promise<boolean> {
+  const hookNames = ["pre-commit", "commit-msg", "prepare-commit-msg"];
+  if (configuredHooksSupported) {
+    const hooks = await Promise.all(
+      hookNames.map((name) => runGitExecAsync(ctx, repoRoot, ["hook", "list", "-z", name], 8_000)),
+    );
+    // Git 也会列出禁用的钩子，但提交时不会执行。
+    return hooks.some((hook) => hook.ok && String(hook.stdout || "").split("\0")
+      .some((entry) => entry && !entry.startsWith("disabled\t")));
+  }
   const hooksPathRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--git-path", "hooks"], 8_000);
   if (!hooksPathRes.ok) return false;
   const hooksPathText = String(hooksPathRes.stdout || "").trim();
   if (!hooksPathText) return false;
   const hooksPath = path.isAbsolute(hooksPathText) ? hooksPathText : path.resolve(repoRoot, hooksPathText);
-  const hookNames = ["pre-commit", "commit-msg", "prepare-commit-msg"];
   for (const hookName of hookNames) {
     const hookPath = path.join(hooksPath, hookName);
     try {

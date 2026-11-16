@@ -641,8 +641,7 @@ export type GitUpdateRebaseWarning = {
 export type GitPushRejectedActionKind =
   | "update-with-merge"
   | "update-with-rebase"
-  | "force-with-lease"
-  | "force-push"
+  | "fetch-preview"
   | "cancel";
 
 export type GitPushRejectedActionVariant = "primary" | "secondary" | "danger";
@@ -1113,6 +1112,9 @@ export type GitPushTargetIdentity = {
   branch: string;
   remote: string;
   remoteBranch: string;
+  endpointId?: string;
+  remoteTip?: string;
+  sourceTip?: string;
 };
 
 export type GitPushPreview = {
@@ -1125,6 +1127,10 @@ export type GitPushPreview = {
   remoteBranch?: string;
   expectedTarget?: GitPushTargetIdentity;
   protectedTarget?: boolean;
+  remoteState?: "ready" | "unknown" | "needs-fetch" | "diverged";
+  remoteCommitCount?: number;
+  canFetchTarget?: boolean;
+  canForcePush?: boolean;
   canPush: boolean;
   disabledReason?: string;
   pushRef: string;

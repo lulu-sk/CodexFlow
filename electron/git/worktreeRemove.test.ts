@@ -19,6 +19,7 @@ vi.mock("./exec", async () => {
 });
 
 import { execGitAsync, spawnGitAsync } from "./exec";
+import { dispatchGitFeatureAction } from "./featureService";
 import { recycleWorktreeAsync, removeWorktreeAsync } from "./worktreeOps";
 import { WorktreeCreateTaskManager } from "./worktreeCreateTasks";
 import { resetWorktreeAsync } from "./worktreeReset";
@@ -92,6 +93,134 @@ afterEach(async () => {
 });
 
 describe("removeWorktreeAsync（删除预检与兜底）", () => {
+  it("Git 面板先保护本地改动，再复用工作树删除并保留分支", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-remove-");
+    try {
+      const untracked = path.join(fixture.wtDir, "notes.txt");
+      await fsp.writeFile(untracked, "keep until confirmed", "utf8");
+      const protectedResult = await dispatchGitFeatureAction({
+        action: "worktree.remove",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, path: fixture.wtDir },
+      });
+      expect(protectedResult.ok).toBe(false);
+      expect(protectedResult.data?.needsForceRemoveWorktree).toBe(true);
+      expect(protectedResult.data?.forceIdentity).toEqual(expect.any(String));
+      expect(await fsp.readFile(untracked, "utf8")).toBe("keep until confirmed");
+
+      const removeArgs = {
+        action: "worktree.remove",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, path: fixture.wtDir, force: true, forceIdentity: protectedResult.data?.forceIdentity },
+      };
+      const results = await Promise.all([dispatchGitFeatureAction(removeArgs), dispatchGitFeatureAction(removeArgs)]);
+      expect(results.map((result) => result.ok)).toEqual([true, true]);
+      const removes = mockedSpawnGitAsync.mock.calls.filter(([opts]) => opts.argv.includes("worktree") && opts.argv.includes("remove"));
+      expect(removes).toHaveLength(1);
+      await expect(fsp.access(fixture.wtDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await git(fixture.repo, ["branch", "--list", "wt"])).trim()).toBe("wt");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("Git 面板的旧确认不能强制移除同路径、同分支重新创建的工作树", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-replaced-");
+    try {
+      const notes = path.join(fixture.wtDir, "notes.txt");
+      const request = {
+        action: "worktree.remove",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, path: fixture.wtDir },
+      };
+      await fsp.writeFile(notes, "original worktree", "utf8");
+      const preview = await dispatchGitFeatureAction(request);
+      expect(preview).toMatchObject({ ok: false, data: { needsForceRemoveWorktree: true, forceIdentity: expect.any(String) } });
+
+      const withoutConfirmation = await dispatchGitFeatureAction({ ...request, payload: { ...request.payload, force: true } });
+      expect(withoutConfirmation.ok).toBe(false);
+      await git(fixture.repo, ["worktree", "remove", "--force", fixture.wtDir]);
+      await git(fixture.repo, ["worktree", "add", fixture.wtDir, "wt"]);
+      await fsp.writeFile(notes, "replacement worktree", "utf8");
+
+      const staleConfirmation = await dispatchGitFeatureAction({
+        ...request,
+        payload: { ...request.payload, force: true, forceIdentity: preview.data?.forceIdentity },
+      });
+      expect(staleConfirmation).toMatchObject({ ok: false, error: expect.stringContaining("重新确认") });
+      expect(await fsp.readFile(notes, "utf8")).toBe("replacement worktree");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("Git 面板标出目录已移走的工作树，不会把它当作仍可访问的目录", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-missing-");
+    try {
+      await fsp.rename(fixture.wtDir, path.join(fixture.wtParent, "moved"));
+      const result = await dispatchGitFeatureAction({
+        action: "worktree.list",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo },
+      });
+      expect(result.ok).toBe(true);
+      expect(result.data?.items).toEqual(expect.arrayContaining([
+        expect.objectContaining({ branch: "wt", prunable: "prunable" }),
+        expect.objectContaining({ branch: "main", prunable: undefined }),
+      ]));
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("在已签出的工作树原地快进，保留本地文件并拒绝分叉", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-update-");
+    try {
+      const remote = path.join(fixture.wtParent, "origin.git");
+      const other = path.join(fixture.wtParent, "other");
+      await git(fixture.repo, ["init", "--bare", remote]);
+      await git(fixture.repo, ["remote", "add", "origin", remote]);
+      await git(fixture.repo, ["push", "-u", "origin", "wt"]);
+      await git(fixture.repo, ["clone", "-b", "wt", remote, other]);
+      await git(other, ["config", "user.name", "Fixture"]);
+      await git(other, ["config", "user.email", "fixture@example.invalid"]);
+      const mainTip = await git(fixture.repo, ["rev-parse", "HEAD"]);
+      await fsp.writeFile(path.join(other, "remote.txt"), "incoming\n", "utf8");
+      await git(other, ["add", "remote.txt"]);
+      await git(other, ["commit", "-m", "remote tip"]);
+      await git(other, ["push", "origin", "wt"]);
+      const remoteTip = await git(other, ["rev-parse", "HEAD"]);
+      const localNotes = path.join(fixture.wtDir, "notes.txt");
+      await fsp.writeFile(localNotes, "preserve", "utf8");
+
+      const updateArgs = {
+        action: "branch.action",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, action: "updateBranch", name: "wt" },
+      };
+      const result = await dispatchGitFeatureAction(updateArgs);
+      expect(result, result.error).toMatchObject({ ok: true, data: { fastForwardOptimized: true } });
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(remoteTip);
+      expect(await git(fixture.repo, ["rev-parse", "HEAD"])).toBe(mainTip);
+      expect(await fsp.readFile(localNotes, "utf8")).toBe("preserve");
+
+      await git(fixture.wtDir, ["add", "notes.txt"]);
+      await git(fixture.wtDir, ["commit", "-m", "local change"]);
+      const localTip = await git(fixture.wtDir, ["rev-parse", "HEAD"]);
+      await fsp.writeFile(path.join(other, "remote.txt"), "different tip\n", "utf8");
+      await git(other, ["commit", "-am", "remote only"]);
+      await git(other, ["push", "origin", "wt"]);
+
+      const divergent = await dispatchGitFeatureAction(updateArgs);
+      expect(divergent.ok).toBe(false);
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(localTip);
+      expect(await git(fixture.wtDir, ["status", "--porcelain"])).toBe("");
+      expect(await git(fixture.repo, ["rev-parse", "HEAD"])).toBe(mainTip);
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 45_000);
+
   it("取消创建时保留尚未登记的目录和已有文件", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-cancel-protect-");
     const manager = new WorktreeCreateTaskManager();

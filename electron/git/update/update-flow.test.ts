@@ -431,6 +431,29 @@ describe("update flow alignment", () => {
   );
 
   it(
+    "本地领先且远端没有新提交时，普通更新保留本地提交，显式 Reset 重置到远端",
+    async () => {
+      const ctx = await createTrackedClonePairAsync("reset-local-ahead");
+      try {
+        const remoteHead = (await gitAsync(ctx.localRepo, ["rev-parse", "origin/main"])).trim();
+        const localHead = await writeAndCommitAsync(ctx.localRepo, "ahead.txt", "local only\n", "local: ahead");
+
+        const merged = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "merge" });
+        expect(merged.data?.resultCode).toBe("NOTHING_TO_UPDATE");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(localHead);
+
+        const reset = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "reset" });
+        expect(reset.ok).toBe(true);
+        expect(resolvedMethodOf(reset)).toBe("reset");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(remoteHead);
+      } finally {
+        await cleanupAsync(ctx.cleanupPaths);
+      }
+    },
+    { timeout: 120_000 },
+  );
+
+  it(
     "Reset 更新应直接保留非冲突本地改动",
     async () => {
       const ctx = await createTrackedClonePairAsync("reset-preserve", {
@@ -829,7 +852,7 @@ describe("update flow alignment", () => {
         expect(pushRes.data?.pushRejected?.actions?.map((action: any) => action.kind)).toEqual([
           "update-with-merge",
           "update-with-rebase",
-          "force-with-lease",
+          "fetch-preview",
           "cancel",
         ]);
         const headSubject = (await gitAsync(ctx.localRepo, ["log", "--format=%s", "-1"])).trim();

@@ -93,7 +93,7 @@ export async function readLinkedWorktreeSnapshotAsync(args: {
   const { snapshot } = result;
   const key = toFsPathKey(args.dir);
   if (key === toFsPathKey(snapshot.repoRoot) && snapshot.worktrees.slice(1).some((entry) => (
-    toFsPathKey(resolveWorktreeEntryPath(snapshot, entry)) === key
+    !entry.prunable && toFsPathKey(resolveWorktreeEntryPath(snapshot, entry)) === key
   ))) return result;
   return { ok: false, error: "目标已不是登记的独立工作树，请刷新后重试" };
 }

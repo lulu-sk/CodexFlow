@@ -37,6 +37,8 @@ export type GitExecOptions = {
   timeoutMs?: number;
   /** 附加到 Git 子进程的环境变量（会覆盖同名默认值）。 */
   envPatch?: NodeJS.ProcessEnv;
+  /** 后台网络探测不能拉起登录界面。 */
+  silentAuth?: boolean;
   /** 可选标准输入内容；用于 `update-index --index-info` 这类需要通过 stdin 传参的 Git 命令。 */
   stdin?: string | Buffer;
   /** 是否允许超过常规 30 分钟上限；仅用于 worktree 创建/清理等明确的大任务。 */
@@ -63,13 +65,16 @@ function buildGitProcessEnv(): NodeJS.ProcessEnv {
 /**
  * 在标准 Git 环境基础上叠加调用方传入的环境变量。
  */
-function mergeGitProcessEnv(envPatch?: NodeJS.ProcessEnv): NodeJS.ProcessEnv {
-  const base = buildGitProcessEnv();
-  if (!envPatch) return base;
-  return {
-    ...base,
-    ...envPatch,
-  };
+function mergeGitProcessEnv(envPatch?: NodeJS.ProcessEnv, silentAuth?: boolean): NodeJS.ProcessEnv {
+  const env = { ...buildGitProcessEnv(), ...envPatch };
+  if (silentAuth) {
+    for (const name of Object.keys(env)) {
+      if (/^(?:GIT_ASKPASS|SSH_ASKPASS|GIT_SSH|GIT_SSH_COMMAND|GIT_SSH_VARIANT|GIT_TERMINAL_PROMPT)$/i.test(name)) delete env[name];
+    }
+    env.GIT_TERMINAL_PROMPT = "0";
+    env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+  }
+  return env;
 }
 
 /**
@@ -84,6 +89,7 @@ export async function execGitAsync(opts: GitExecOptions): Promise<GitExecResult>
     argv: opts?.argv,
     timeoutMs: opts?.timeoutMs,
     envPatch: opts?.envPatch,
+    silentAuth: opts?.silentAuth,
     stdin: opts?.stdin,
     allowLongTimeout: opts?.allowLongTimeout,
     signal: opts?.signal,
@@ -169,6 +175,7 @@ function killGitChildProcessTreeBestEffort(child: ReturnType<typeof spawn> | nul
 export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResult> {
   const gitPath = String(opts?.gitPath || "").trim() || "git";
   const argv = Array.isArray(opts?.argv) ? opts.argv.map((x) => String(x)) : [];
+  if (opts?.silentAuth) argv.unshift("-c", "credential.helper=", "-c", "core.askPass=");
   const cwd = typeof opts?.cwd === "string" && opts.cwd.trim().length > 0 ? opts.cwd : undefined;
   const timeoutMs = normalizeGitCommandTimeoutMs(opts?.timeoutMs, opts?.allowLongTimeout);
 
@@ -209,7 +216,7 @@ export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResul
       try {
         child = spawn(gitPath, argv, {
           cwd,
-          env: mergeGitProcessEnv(opts?.envPatch),
+          env: mergeGitProcessEnv(opts?.envPatch, opts?.silentAuth),
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         });

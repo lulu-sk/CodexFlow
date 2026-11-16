@@ -9,6 +9,8 @@ export type GitSemanticVersion = {
 
 export type GitCapabilityState = {
   stashPushPathspecSupported: boolean;
+  pathspecFromFileSupported: boolean;
+  configuredHooksSupported: boolean;
 };
 
 /**
@@ -44,5 +46,7 @@ export function buildGitCapabilityState(versionText: string): GitCapabilityState
   const version = parseGitVersionOutput(versionText);
   return {
     stashPushPathspecSupported: isGitVersionAtLeast(version, { major: 2, minor: 13, patch: 0 }),
+    pathspecFromFileSupported: isGitVersionAtLeast(version, { major: 2, minor: 26, patch: 0 }),
+    configuredHooksSupported: isGitVersionAtLeast(version, { major: 2, minor: 54, patch: 0 }),
   };
 }
