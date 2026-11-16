@@ -2,6 +2,11 @@ import { describe, expect, it } from "vitest";
 import { toGitErrorMessage } from "./featureService";
 
 describe("featureService error classify", () => {
+  it("SSH 装饰边框不进入提示，实际报错仍可读", () => {
+    const stderr = "@@@@@@@@@@@\n@    WARNING: UNPROTECTED PRIVATE KEY FILE!    @\n@@@@@@@@@@@\nPermissions are too open.";
+    expect(toGitErrorMessage({ ok: false, stdout: "", stderr, exitCode: 128 }, "推送失败"))
+      .toBe("WARNING: UNPROTECTED PRIVATE KEY FILE!\nPermissions are too open.");
+  });
   it("maxBuffer 等基础设施错误应优先返回真实错误，而不是误判为冲突", () => {
     const message = toGitErrorMessage({
       ok: false,

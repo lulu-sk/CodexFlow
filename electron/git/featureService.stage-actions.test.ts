@@ -33,10 +33,10 @@ async function writeFileAsync(repo: string, relativePath: string, content: strin
 /**
  * 创建带基础提交的临时仓库，供 stage 动作与 diff 集成测试隔离使用。
  */
-async function createRepoFixture(prefix: string): Promise<RepoFixture> {
+async function createRepoFixture(prefix: string, objectFormat?: "sha1" | "sha256"): Promise<RepoFixture> {
   const repo = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}-repo-`));
   const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}-userdata-`));
-  await gitAsync(repo, ["init", "-b", "master"]);
+  await gitAsync(repo, ["init", "-b", "master", ...(objectFormat ? [`--object-format=${objectFormat}`] : [])]);
   await configureGitFixtureAsync(repo, [
     ["user.name", "CodexFlow"],
     ["user.email", "codexflow@example.com"],
@@ -63,6 +63,51 @@ async function readStatusAsync(repo: string): Promise<string> {
 }
 
 describe("featureService stage actions", () => {
+  it("批量路径超过 Windows 命令行长度时仍能逐字暂存和取消暂存", async () => {
+    const fixture = await createRepoFixture("codexflow-many-paths");
+    try {
+      const files = Array.from({ length: 375 }, (_, index) => `cases/${index}-${"a".repeat(100)} [文件].txt`);
+      await Promise.all(files.map((file) => writeFileAsync(fixture.repo, file, "content\n")));
+      const base = { payload: { repoPath: fixture.repo, files }, userDataPath: fixture.userDataPath };
+      const stage = await dispatchGitFeatureAction({ ...base, action: "changes.stage" });
+      expect(stage.ok, stage.error).toBe(true);
+      const staged = await gitAsync(fixture.repo, ["diff", "--cached", "--name-only", "-z"]);
+      expect(new Set(staged.split("\0").filter(Boolean))).toEqual(new Set(files));
+
+      const unstage = await dispatchGitFeatureAction({ ...base, action: "changes.unstage" });
+      expect(unstage.ok, unstage.error).toBe(true);
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, { timeout: 90_000 });
+
+  it("SHA-256 日志按完整提交号搜索，并立即显示 Git 外部切换的分支", async () => {
+    const fixture = await createRepoFixture("codexflow-sha256-log", "sha256");
+    try {
+      const args = { userDataPath: fixture.userDataPath, action: "log.get" as const };
+      const old = await dispatchGitFeatureAction({ ...args, payload: { repoPath: fixture.repo } });
+      expect(old.data?.items?.[0]?.decorations).toContain("HEAD -> master");
+      await gitAsync(fixture.repo, ["checkout", "-b", "topic"]);
+      await writeFileAsync(fixture.repo, "tracked.txt", "from topic\n");
+      await gitAsync(fixture.repo, ["commit", "-am", "topic change"]);
+      const hash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+      expect(hash).toHaveLength(64);
+      const fresh = await dispatchGitFeatureAction({
+        ...args,
+        payload: { repoPath: fixture.repo, filters: { text: hash.toUpperCase(), caseSensitive: true, matchMode: "exact" } },
+      });
+      expect(fresh.ok, fresh.error).toBe(true);
+      expect(fresh.data?.items).toEqual([expect.objectContaining({
+        hash,
+        decorations: expect.stringContaining("HEAD -> topic"),
+        containedInCurrentBranch: true,
+      })]);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, { timeout: 90_000 });
+
   it(
     "changes.unstage 应仅恢复索引，保留工作区修改",
     async () => {
@@ -448,10 +493,10 @@ describe("featureService stage actions", () => {
     { timeout: 90_000 },
   );
 
-  it(
-    "shelf diff modes 应通过统一 shelf 预览链路返回显示差异、与本地比较和创建补丁所需内容",
-    async () => {
-      const fixture = await createRepoFixture("codexflow-shelf-diff-modes");
+  it.each(["sha1", "sha256"] as const)(
+    "%s 仓库的搁置预览支持显示差异、与本地比较和创建补丁",
+    async (objectFormat) => {
+      const fixture = await createRepoFixture("codexflow-shelf-diff-modes", objectFormat);
       try {
         await writeFileAsync(fixture.repo, "tracked.txt", "shelf version\n");
 

@@ -755,9 +755,11 @@ async function planPreparedBranchRootUpdateAsync(
     };
   }
 
-  runtime.emitProgress("正在检查是否存在远端新提交", upstreamRef);
-  const hasRemote = await runtime.hasRemoteChangesAsync(upstreamRef);
-  if (!hasRemote) {
+  const methodResolution = await runtime.resolvePullUpdateMethodAsync(payload);
+  const updateMethod = methodResolution.resolvedMethod;
+  runtime.emitProgress(updateMethod === "reset" ? "正在比较本地与远端提交" : "正在检查是否存在远端新提交", upstreamRef);
+  const updateCheck = await runtime.checkUpdateNeededAsync(upstreamRef, updateMethod);
+  if (updateCheck.ok && !updateCheck.needed) {
     return {
       type: "result",
       result: {
@@ -793,10 +795,23 @@ async function planPreparedBranchRootUpdateAsync(
       result: cancelledBeforeUpdater,
     };
   }
+  if (!updateCheck.ok) {
+    return {
+      type: "result",
+      result: {
+        repoRoot: runtime.repoRoot,
+        ok: false,
+        resultCode: "ERROR",
+        branch: context.branch,
+        upstream: upstreamRef,
+        error: updateCheck.error,
+        fetchResult: context.fetchResult,
+        submoduleUpdate: context.submoduleUpdate,
+      },
+    };
+  }
 
   recordRootPhase(session, runtime.repoRoot, "updater-selection", "running", "正在选择 updater 策略", { runtime });
-  const methodResolution = await runtime.resolvePullUpdateMethodAsync(payload);
-  const updateMethod = methodResolution.resolvedMethod;
   recordRootPhase(
     session,
     runtime.repoRoot,

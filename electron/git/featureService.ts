@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
@@ -13,6 +14,7 @@ import {
   updateChangeListData as updateCommitPanelChangeListData,
 } from "./commitPanel/changelistService";
 import { executeCommitWorkflowAsync, precheckCommitWorkflowAsync } from "./commitPanel/commitWorkflow";
+import { resolveCommitSelectionItems } from "./commitPanel/partialCommit";
 import {
   applyIgnoreTargetAsync as applyCommitPanelIgnoreTargetAsync,
   listIgnoreTargetsAsync as listCommitPanelIgnoreTargetsAsync,
@@ -59,6 +61,7 @@ import * as gitExec from "./exec";
 import type { GitExecResult } from "./exec";
 import { parseGitUnifiedPatch } from "./diffHunks";
 import { parseWorktreeListPorcelain } from "./worktreeList";
+import { removeWorktreeAsync as removeLinkedWorktreeAsync } from "./worktreeOps";
 import { estimateWorktreeTimeoutAsync } from "./worktreeTimeout";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { buildGitCapabilityState, type GitCapabilityState } from "./git-capabilities";
@@ -138,6 +141,7 @@ import type {
   GitUpdateLocalChangesRestorePolicy,
   GitUpdateMergeRuntime,
   GitUpdateMethodResolution,
+  GitUpdateMethod,
   GitUpdateOrchestratorRuntime,
   GitUpdateSessionProgressSnapshot,
   GitUpdateProblemFileList,
@@ -337,7 +341,7 @@ const COMMIT_DETAILS_CACHE_INVALIDATE_ACTIONS = new Set<string>([
   "push.execute",
 ]);
 
-type GitInteractiveRebasePlanWarningCode = "autosquash" | "update-refs";
+type GitInteractiveRebasePlanWarningCode = "autosquash";
 
 type GitInteractiveRebasePlanWarning = {
   code: GitInteractiveRebasePlanWarningCode;
@@ -352,6 +356,7 @@ type GitInteractiveRebasePlanFailureCode =
   | "target-outside-head"
   | "merge-commit"
   | "non-linear-history"
+  | "update-refs"
   | "unexpected-hash"
   | "unresolved-hash";
 
@@ -658,6 +663,7 @@ async function runGitExecQuietAsync(
   argv: string[],
   timeoutMs: number = 8000,
   envPatch?: NodeJS.ProcessEnv,
+  silentAuth?: boolean,
 ): Promise<GitExecResult> {
   return await gitExec.execGitAsync({
     gitPath: ctx.gitPath,
@@ -665,6 +671,7 @@ async function runGitExecQuietAsync(
     argv: buildNormalizedGitArgv(argv),
     timeoutMs,
     envPatch,
+    silentAuth,
     signal: ctx.abortSignal,
   });
 }
@@ -679,7 +686,8 @@ function sanitizeGitUiText(raw: string): string {
     .replace(/[\u0001-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, "")
     .split(/\r?\n/)
     .map((line) => String(line || "").trim())
-    .filter(Boolean)
+    .filter((line) => !!line && !/^@+\s*@*$/.test(line))
+    .map((line) => line.replace(/^@\s+(.+?)\s+@$/, "$1"))
     .join("\n")
     .trim();
 }
@@ -1434,7 +1442,7 @@ async function readBranchSyncRemoteHeadsAsync(
       out.set(remote, cached.heads);
       continue;
     }
-    const remoteRes = await runGitExecQuietAsync(ctx, repoRoot, ["ls-remote", "--heads", remote], 12_000);
+    const remoteRes = await runGitExecQuietAsync(ctx, repoRoot, ["ls-remote", "--heads", "--", remote], 12_000, undefined, true);
     if (!remoteRes.ok) {
       if (cached) out.set(remote, cached.heads);
       continue;
@@ -2183,7 +2191,7 @@ async function getStatusWithChangeListsAsync(ctx: GitFeatureContext, repoRoot: s
   ));
   const commitHooksAvailableRepoRoots: string[] = [];
   for (const candidateRepoRoot of commitPanelRepoRoots) {
-    if (!await detectCommitHooksAvailableAsync(ctx, candidateRepoRoot, runGitExecAsync))
+    if (!await detectCommitHooksAvailableAsync(ctx, candidateRepoRoot, runGitExecQuietAsync, gitCapabilityState.configuredHooksSupported))
       continue;
     commitHooksAvailableRepoRoots.push(candidateRepoRoot);
   }
@@ -2226,7 +2234,8 @@ async function getStatusWithChangeListsAsync(ctx: GitFeatureContext, repoRoot: s
  */
 async function getCommitPanelPreferencesAsync(ctx: GitFeatureContext, repoRoot: string): Promise<GitFeatureActionResult> {
   const preferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
-  const hooksAvailable = await detectCommitHooksAvailableAsync(ctx, repoRoot, runGitExecAsync);
+  const { configuredHooksSupported } = await getGitCapabilityStateAsync(ctx, repoRoot);
+  const hooksAvailable = await detectCommitHooksAvailableAsync(ctx, repoRoot, runGitExecQuietAsync, configuredHooksSupported);
   return {
     ok: true,
     data: {
@@ -2249,7 +2258,8 @@ async function saveCommitPanelPreferencesAsync(ctx: GitFeatureContext, repoRoot:
     commitAndPush: payload?.commitAndPush && typeof payload.commitAndPush === "object" ? payload.commitAndPush : undefined,
     hooks: payload?.hooks && typeof payload.hooks === "object" ? payload.hooks : undefined,
   });
-  const hooksAvailable = await detectCommitHooksAvailableAsync(ctx, repoRoot, runGitExecAsync);
+  const { configuredHooksSupported } = await getGitCapabilityStateAsync(ctx, repoRoot);
+  const hooksAvailable = await detectCommitHooksAvailableAsync(ctx, repoRoot, runGitExecQuietAsync, configuredHooksSupported);
   return {
     ok: true,
     data: {
@@ -2308,11 +2318,45 @@ async function getGitCapabilityStateAsync(ctx: GitFeatureContext, repoRoot: stri
   const cached = gitCapabilityCache.get(cacheKey);
   if (cached) return cached;
   const versionRes = await runGitExecAsync(ctx, repoRoot, ["version"], 4_000);
-  const nextState = versionRes.ok
-    ? buildGitCapabilityState(String(versionRes.stdout || ""))
-    : { stashPushPathspecSupported: false };
-  gitCapabilityCache.set(cacheKey, nextState);
+  const nextState = buildGitCapabilityState(versionRes.ok ? versionRes.stdout : "");
+  if (versionRes.ok) gitCapabilityCache.set(cacheKey, nextState);
   return nextState;
+}
+
+/**
+ * 批量传递字面路径；旧 Git 按参数长度拆分，避免撞上 Windows 命令行上限。
+ */
+async function runGitForPathsAsync(
+  ctx: GitFeatureContext, repoRoot: string, argv: string[], paths: string[], timeoutMs = 120_000,
+): Promise<GitExecResult> {
+  const success = { ok: true, stdout: "", stderr: "", exitCode: 0 };
+  if (!paths.length) return success;
+  if (paths.some((filePath) => filePath.includes("\0"))) {
+    return { ...success, ok: false, exitCode: -1, error: "文件路径包含非法空字节" };
+  }
+  const base = ["--literal-pathspecs", ...argv];
+  /** 估算 UTF-8 与 Windows 参数引用所需空间，取两者较大值。 */
+  const widthOf = (filePath: string) => Math.max(Buffer.byteLength(filePath), filePath.length * 2) + 3;
+  if (paths.reduce((sum, filePath) => sum + widthOf(filePath), 0) <= 20_000) {
+    return runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...paths], timeoutMs);
+  }
+  if ((await getGitCapabilityStateAsync(ctx, repoRoot)).pathspecFromFileSupported) {
+    return runGitSpawnAsync(ctx, repoRoot, [...base, "--pathspec-from-file=-", "--pathspec-file-nul"], timeoutMs, undefined, `${paths.join("\0")}\0`);
+  }
+  let batch: string[] = [];
+  let width = 0;
+  for (const filePath of paths) {
+    const next = widthOf(filePath);
+    if (batch.length && width + next > 20_000) {
+      const res = await runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...batch], timeoutMs);
+      if (!res.ok) return res;
+      batch = [];
+      width = 0;
+    }
+    batch.push(filePath);
+    width += next;
+  }
+  return runGitSpawnAsync(ctx, repoRoot, [...base, "--", ...batch], timeoutMs);
 }
 
 /**
@@ -2690,12 +2734,28 @@ async function resolvePostCommitPushResultAsync(
   };
 }
 
-/**
- * 提交选中文件（仅提交传入路径）。
- */
+const committingWorktrees = new Set<string>();
+
+/** 保护各工作树的提交与暂存恢复，避免两个流程交叉写同一份索引。 */
 async function commitSelectedFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
+  const selectedRoots = resolveCommitSelectionItems(repoRoot, payload).map((item) => item.repoRoot);
+  const worktreeKeys = new Set((selectedRoots.length > 0 ? selectedRoots : [repoRoot]).map(toFsPathKey));
+  if ([...worktreeKeys].some((key) => committingWorktrees.has(key))) {
+    return { ok: false, error: "此工作树正在提交，请稍后重试" };
+  }
+  for (const key of worktreeKeys) committingWorktrees.add(key);
+  try {
+    return await runSelectedCommitWorkflowAsync(ctx, repoRoot, payload);
+  } finally {
+    for (const key of worktreeKeys) committingWorktrees.delete(key);
+  }
+}
+
+/** 执行选中改动的提交，并处理推送和优选收尾。 */
+async function runSelectedCommitWorkflowAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   let emptyCherryPickCommitRepoRoot = "";
   const dependencies = {
+    runGitForPathsAsync,
     hasUnmergedFilesAsync,
     /**
      * 在提交工作流内部旁路观察 `git commit` 结果；若当前仓库处于 Cherry-pick 收尾阶段且命中 empty commit，
@@ -2866,14 +2926,14 @@ async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload
   if (files.length === 0) return { ok: false, error: "未选择需要优选的文件" };
   const mode = String(payload?.mode || "content").trim();
   if (mode === "intentToAdd") {
-    const intentToAddRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--intent-to-add", "--", ...files], 120_000);
+    const intentToAddRes = await runGitForPathsAsync(ctx, repoRoot, ["add", "--intent-to-add"], files);
     if (!intentToAddRes.ok) return { ok: false, error: toGitErrorMessage(intentToAddRes, "暂存但不添加内容失败") };
     invalidateCommitPanelResolvedConflictHolder(repoRoot);
     return { ok: true };
   }
-  const addRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--", ...files], 120_000);
+  const addRes = await runGitForPathsAsync(ctx, repoRoot, ["add"], files);
   if (!addRes.ok) {
-    const forceAddRes = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-f", "--", ...files], 120_000);
+    const forceAddRes = await runGitForPathsAsync(ctx, repoRoot, ["add", "-f"], files);
     if (!forceAddRes.ok) return { ok: false, error: toGitErrorMessage(forceAddRes, "优选失败") };
   }
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
@@ -2886,7 +2946,7 @@ async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload
 async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const files = normalizeRepoPaths(repoRoot, payload?.files);
   if (files.length === 0) return { ok: false, error: "未选择需要从暂存区移除的文件" };
-  const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "restore", "--staged", "--", ...files], 120_000);
+  const res = await runGitForPathsAsync(ctx, repoRoot, ["restore", "--staged"], files);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "从暂存区移除失败") };
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
   return { ok: true };
@@ -2898,7 +2958,7 @@ async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, paylo
 async function revertUnstagedFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const files = normalizeRepoPaths(repoRoot, payload?.files);
   if (files.length === 0) return { ok: false, error: "未选择需要还原的未暂存文件" };
-  const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "restore", "--worktree", "--", ...files], 120_000);
+  const res = await runGitForPathsAsync(ctx, repoRoot, ["restore", "--worktree"], files);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "还原未暂存更改失败") };
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
   return { ok: true };
@@ -3147,8 +3207,8 @@ async function applyConflictResolverSideActionAsync(
       runGitExecAsync: async (argv, timeoutMs) => {
         return await runGitExecAsync(ctx, repoRoot, argv, timeoutMs);
       },
-      runGitSpawnAsync: async (argv, timeoutMs) => {
-        return await runGitSpawnAsync(ctx, repoRoot, argv, timeoutMs);
+      runGitForPathsAsync: async (argv, paths) => {
+        return await runGitForPathsAsync(ctx, repoRoot, argv, paths);
       },
     },
     repoRoot,
@@ -3240,7 +3300,7 @@ function resolveRevisionCompareRefs(payload: {
 function formatDiffRevisionTitle(ref: string, fallback: string): string {
   const value = String(ref || "").trim();
   if (!value) return fallback;
-  return /^[0-9a-f]{7,40}$/i.test(value) ? value.slice(0, 8) : value;
+  return /^[0-9a-f]{7,64}$/i.test(value) ? value.slice(0, 8) : value;
 }
 
 /**
@@ -4084,7 +4144,7 @@ async function undoDeleteCommitAsync(
 }
 
 /**
- * 读取 `rebase.updateRefs` 配置，用于提示当前计划可能与应用内编辑体验存在语义差异。
+ * 读取分支联动配置，避免内置变基计划覆盖 Git 生成的分支更新指令。
  */
 async function isRebaseUpdateRefsEnabledAsync(
   ctx: GitFeatureContext,
@@ -4132,6 +4192,9 @@ async function resolveInteractiveRebasePlanAsync(
   if (selectedTarget.parentCount > 1) return buildInteractiveRebasePlanFailure("merge-commit", "合并提交不支持交互式变基");
   if (selectedNodes.slice(0, -1).some((one) => one.parentCount !== 1)) {
     return buildInteractiveRebasePlanFailure("non-linear-history", "提交路径包含合并或根提交，当前操作仅支持线性历史");
+  }
+  if (await isRebaseUpdateRefsEnabledAsync(ctx, repoRoot)) {
+    return buildInteractiveRebasePlanFailure("update-refs", "当前 Git 配置启用了变基时同步更新分支，请用终端中的原生变基编辑器。");
   }
 
   const chainHashes = selectedNodes.map((one) => one.hash).reverse();
@@ -4190,13 +4253,6 @@ async function resolveInteractiveRebasePlanAsync(
       code: "autosquash",
       title: "检测到 autosquash 提交",
       message: "当前计划包含 fixup!/squash!/amend! 提交。应用内编辑器会固定展示真实 replay 顺序，并以 `--no-autosquash` 执行。",
-    });
-  }
-  if (await isRebaseUpdateRefsEnabledAsync(ctx, repoRoot)) {
-    warnings.push({
-      code: "update-refs",
-      title: "检测到 rebase.updateRefs",
-      message: "当前 Git 配置启用了 `rebase.updateRefs`。应用内结果仍会按真实 Git 执行，但相关引用会在变基期间被联动改写。",
     });
   }
 
@@ -4756,7 +4812,7 @@ function parseGitLogHashFilter(text: string): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const token of tokens) {
-    if (!/^[a-fA-F0-9]{7,40}$/.test(token)) return [];
+    if (!/^[a-fA-F0-9]{7,64}$/.test(token)) return [];
     const normalizedToken = token.toLowerCase();
     if (seen.has(normalizedToken)) continue;
     seen.add(normalizedToken);
@@ -5257,14 +5313,13 @@ async function checkHistoryRewriteUntrackedFilesAsync(
 }
 
 /**
- * 判断远端是否存在未合并到本地 HEAD 的提交。
+ * 常规更新只检查远端新增提交；显式重置也检查本地独有提交。
  */
-async function hasRemoteChangesAsync(ctx: GitFeatureContext, repoRoot: string, upstreamRef: string): Promise<boolean> {
-  const upstream = String(upstreamRef || "").trim();
-  if (!upstream) return false;
-  const res = await runGitExecAsync(ctx, repoRoot, ["rev-list", "-1", `HEAD..${upstream}`], 10_000);
-  if (!res.ok) return false;
-  return String(res.stdout || "").trim().length > 0;
+async function checkUpdateNeededAsync(ctx: GitFeatureContext, repoRoot: string, upstreamRef: string, method: GitUpdateMethod) {
+  const range = method === "reset" ? `HEAD...${upstreamRef}` : `HEAD..${upstreamRef}`;
+  const res = await runGitExecAsync(ctx, repoRoot, ["rev-list", "-1", range], 10_000);
+  if (!res.ok) return { ok: false as const, error: toGitErrorMessage(res, "比较本地与远端提交失败") };
+  return { ok: true as const, needed: !!res.stdout.trim() };
 }
 
 /**
@@ -6197,7 +6252,66 @@ type GitPushTargetIdentity = {
   branch: string;
   remote: string;
   remoteBranch: string;
+  endpointId?: string;
+  remoteTip?: string;
+  sourceTip?: string;
 };
+const GIT_PUSH_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
+
+/**
+ * 用推送地址清单标记实际目标；地址可能包含凭证，不传给前端。
+ */
+async function readPushEndpointsAsync(ctx: GitFeatureContext, repoRoot: string, remote: string) {
+  const res = await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", "--push", "--all", "--", remote]);
+  const urls = res.ok ? Array.from(new Set(res.stdout.trimEnd().split(/\r?\n/).filter(Boolean))) : [];
+  return {
+    url: urls.length === 1 ? urls[0] : undefined,
+    id: urls.length > 0 ? createHash("sha256").update(JSON.stringify(urls)).digest("hex") : undefined,
+  };
+}
+
+/**
+ * 核对用户预览的仓库、分支及实际推送地址，避免配置变化后推到其他位置。
+ */
+function matchesPushTarget(expected: GitPushTargetIdentity, actual: GitPushTargetIdentity): boolean {
+  return toFsPathKey(expected.repoRoot) === toFsPathKey(actual.repoRoot)
+    && expected.branch === actual.branch
+    && expected.remote === actual.remote
+    && expected.remoteBranch === actual.remoteBranch
+    && expected.endpointId === actual.endpointId;
+}
+
+/**
+ * 向实际推送地址核对提交；空字符串表示远端分支不存在，未定义表示无法确认。
+ */
+async function readPushRemoteTipAsync(
+  ctx: GitFeatureContext,
+  repoRoot: string,
+  url: string,
+  ref: string,
+  allowAuthentication: boolean,
+): Promise<string | undefined> {
+  const res = await runGitExecQuietAsync(
+    ctx, repoRoot, ["ls-remote", "--heads", "--refs", "--", url, ref],
+    allowAuthentication ? 30_000 : 8_000, undefined, !allowAuthentication,
+  );
+  if (!res.ok) return undefined;
+  const tip = parseGitLsRemoteHeads(res.stdout).get(ref.slice("refs/heads/".length));
+  if (tip === undefined) return "";
+  return GIT_PUSH_OID.test(tip) ? tip : undefined;
+}
+
+/**
+ * 统计推送源与远端各自独有的提交；缺对象时等用户获取，不在预览时自动联网补齐。
+ */
+async function countPushDivergenceAsync(ctx: GitFeatureContext, repoRoot: string, remoteTip: string, sourceTip: string) {
+  const res = await runGitExecQuietAsync(
+    ctx, repoRoot, ["rev-list", "--left-right", "--count", `${remoteTip}...${sourceTip}`, "--"],
+    8_000, { GIT_NO_LAZY_FETCH: "1" },
+  );
+  const counts = /^(\d+)\s+(\d+)$/.exec(res.stdout.trim());
+  return res.ok && counts ? { remote: Number(counts[1]), local: Number(counts[2]) } : undefined;
+}
 
 /**
  * 检查本地是否已存在对应的远端跟踪引用，用于推送预览比较区间。
@@ -6658,8 +6772,8 @@ function createGitUpdateRootRuntime(ctx: GitFeatureContext, repoRoot: string): G
     hasRemoteTrackingRefAsync(remote: string, branch: string) {
       return hasRemoteTrackingRefAsync(ctx, repoRoot, remote, branch);
     },
-    hasRemoteChangesAsync(upstreamRef: string) {
-      return hasRemoteChangesAsync(ctx, repoRoot, upstreamRef);
+    checkUpdateNeededAsync(upstreamRef, method) {
+      return checkUpdateNeededAsync(ctx, repoRoot, upstreamRef, method);
     },
     resolvePullUpdateMethodAsync(payload: any) {
       return resolvePullUpdateMethodAsync(ctx, repoRoot, payload);
@@ -6815,31 +6929,29 @@ function buildPushRejectedDecisionData(args: {
   remoteBranch: string;
   errorText?: string;
   allowUpdateActions?: boolean;
-  forceWithLeaseAttempted?: boolean;
+  canFetchTarget?: boolean;
 }): any {
   const detailText = String(args.errorText || "").trim();
+  const fetchAction = {
+    kind: "fetch-preview",
+    label: "获取远端并刷新预览",
+    payloadPatch: {},
+    variant: "primary",
+  };
   if (args.type === "stale-info") {
     return {
       type: "stale-info",
       title: "Force with Lease 被拒绝",
       description: detailText
-        ? `远端引用已变化，当前 lease 信息已过期。若你确认仍需覆盖远端，可改为普通强制推送继续。\n\nGit 输出：${detailText}`
-        : "远端引用已变化，当前 lease 信息已过期。若你确认仍需覆盖远端，可改为普通强制推送继续。",
+        ? `远端引用已变化，当前租约已过期。请重新获取并确认远端提交。\n\nGit 输出：${detailText}`
+        : "远端引用已变化，当前租约已过期。请重新获取并确认远端提交。",
       detailText: detailText || undefined,
       branch: args.branch,
       upstream: args.upstream,
       remote: args.remote,
       remoteBranch: args.remoteBranch,
       actions: [
-        {
-          kind: "force-push",
-          label: "继续强制推送（无 Lease）",
-          payloadPatch: {
-            forcePush: true,
-            forceWithLease: false,
-          },
-          variant: "danger",
-        },
+        fetchAction,
         {
           kind: "cancel",
           label: "取消",
@@ -6892,16 +7004,7 @@ function buildPushRejectedDecisionData(args: {
       },
     );
   }
-  if (args.forceWithLeaseAttempted !== true) {
-    actions.push({
-      kind: "force-with-lease",
-      label: "强制推送（Force with Lease）",
-      payloadPatch: {
-        forceWithLease: true,
-      },
-      variant: "danger",
-    });
-  }
+  if (args.canFetchTarget) actions.push(fetchAction);
   actions.push({
     kind: "cancel",
     label: "取消",
@@ -7393,7 +7496,9 @@ function parsePushCommits(stdout: string): GitPushCommit[] {
 /**
  * 读取推送预览（分支映射、待推送提交、文件并集）。
  */
-async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
+async function getPushPreviewAsync(
+  ctx: GitFeatureContext, repoRoot: string, payload: any, allowAuthentication = false,
+): Promise<GitFeatureActionResult> {
   const commitPanelPreferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
   const targetHashInput = String(payload?.targetHash || "").trim();
   const headRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 10_000);
@@ -7424,9 +7529,19 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
     }
   }
 
+  const endpoints = preferredRemote ? await readPushEndpointsAsync(ctx, repoRoot, preferredRemote) : undefined;
+  const remoteTip = endpoints?.url && remoteBranch
+    ? await readPushRemoteTipAsync(ctx, repoRoot, endpoints.url, `refs/heads/${remoteBranch}`, allowAuthentication)
+    : undefined;
+  const divergence = remoteTip && targetHash && canPush
+    ? await countPushDivergenceAsync(ctx, repoRoot, remoteTip, targetHash)
+    : undefined;
+  const remoteState = remoteTip === undefined ? "unknown" : remoteTip && !divergence
+    ? "needs-fetch" : divergence?.remote ? "diverged" : "ready";
+  const canForcePush = canPush && !protectedTarget && !!remoteTip && (divergence?.local ?? 0) > 0;
   const commits: GitPushCommit[] = [];
   if (targetHash) {
-    const comparisonRef = String(pushTarget.comparisonRef || "").trim();
+    const comparisonRef = divergence ? remoteTip : String(pushTarget.comparisonRef || "").trim();
     const argv = comparisonRef
       ? [
           "log",
@@ -7486,6 +7601,7 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
     canPush = false;
     if (!disabledReason) disabledReason = "没有可推送的提交";
   }
+  if (remoteState === "needs-fetch" || remoteState === "diverged") canPush = false;
 
   return {
     ok: true,
@@ -7498,9 +7614,13 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
       remote: preferredRemote || undefined,
       remoteBranch: remoteBranch || undefined,
       expectedTarget: branch && preferredRemote && remoteBranch
-        ? { repoRoot, branch, remote: preferredRemote, remoteBranch }
+        ? { repoRoot, branch, remote: preferredRemote, remoteBranch, endpointId: endpoints?.id, remoteTip, sourceTip: targetHash }
         : undefined,
       protectedTarget,
+      remoteState,
+      remoteCommitCount: divergence?.remote,
+      canFetchTarget: !!endpoints?.url && !!remoteBranch,
+      canForcePush,
       canPush,
       disabledReason: disabledReason || undefined,
       pushRef,
@@ -7512,16 +7632,38 @@ async function getPushPreviewAsync(ctx: GitFeatureContext, repoRoot: string, pay
 }
 
 /**
+ * 显式获取推送目标的分支，补齐预览所需的对象；不会更新其他远端或合并工作区。
+ */
+async function fetchPushTargetAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
+  const branchRes = await runGitExecQuietAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"]);
+  const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
+  if (!branch) return { ok: false, error: "当前不在本地分支，无法获取推送目标" };
+  const { remote, remoteBranch } = await resolveBranchPushTargetAsync(ctx, repoRoot, branch);
+  if (!remote || !remoteBranch) return { ok: false, error: "未配置推送目标" };
+  const endpoints = await readPushEndpointsAsync(ctx, repoRoot, remote);
+  if (!endpoints.url) return { ok: false, error: "无法确定唯一推送地址" };
+  if (payload?.expectedTarget && !matchesPushTarget(payload.expectedTarget, { repoRoot, branch, remote, remoteBranch, endpointId: endpoints.id }))
+    return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
+  emitGitFeatureProgress(ctx, repoRoot, `正在获取推送目标 ${remote}/${remoteBranch}`);
+  const res = await runGitExecQuietAsync(ctx, repoRoot, ["fetch", "--no-tags", "--", endpoints.url, `refs/heads/${remoteBranch}`], 180_000);
+  if (!res.ok) return { ok: false, error: "获取推送目标失败，请检查网络和远端认证后重试" };
+  return await getPushPreviewAsync(ctx, repoRoot, payload, true);
+}
+
+/**
  * 执行推送（支持强制推送、推送标签、指定目标提交）。
  */
 async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const forceWithLease = payload?.forceWithLease === true;
-  const forcePush = payload?.forcePush === true || payload?.force === true;
+  if (payload?.forcePush === true || payload?.force === true)
+    return { ok: false, error: "不支持无租约保护的强制推送，请先确认远端提交" };
   const pushTagMode = String(payload?.pushTagMode || "").trim().toLowerCase();
   const pushTags = payload?.pushTags === true || pushTagMode === "all" || pushTagMode === "follow";
   const skipHook = payload?.skipHook === true || payload?.skipHooks === true;
   const updateIfRejected = canAutoUpdateAfterPushReject(payload);
   const targetHash = String(payload?.targetHash || "").trim();
+  if (targetHash && !GIT_PUSH_OID.test(targetHash))
+    return { ok: false, error: "推送目标必须是完整的提交哈希" };
   emitGitFeatureProgress(ctx, repoRoot, "正在解析推送目标");
   const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 10_000);
   const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
@@ -7533,20 +7675,33 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const remoteBranch = String(pushTarget.remoteBranch || "").trim() || branch;
   if (!remote) return { ok: false, error: "未配置远程仓库，无法推送" };
   const expectedTarget: GitPushTargetIdentity | undefined = payload?.expectedTarget;
-  if (expectedTarget && (
-    toFsPathKey(expectedTarget.repoRoot) !== toFsPathKey(repoRoot)
-    || expectedTarget.branch !== branch
-    || expectedTarget.remote !== remote
-    || expectedTarget.remoteBranch !== remoteBranch
-  )) {
+  const endpoints = expectedTarget || forceWithLease ? await readPushEndpointsAsync(ctx, repoRoot, remote) : undefined;
+  if (expectedTarget && !matchesPushTarget(expectedTarget, { repoRoot, branch, remote, remoteBranch, endpointId: endpoints?.id })) {
     return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
   }
 
   const argv: string[] = ["push"];
   const targetRef = `refs/heads/${remoteBranch}`;
+  let source = targetHash || `refs/heads/${branch}`;
+  if (targetHash || forceWithLease) {
+    const sourceRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`]);
+    source = sourceRes.stdout.trim();
+    if (!sourceRes.ok || !GIT_PUSH_OID.test(source))
+      return { ok: false, error: "未能确认待推送的提交" };
+  }
   if (forceWithLease) {
-    const lease = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", "-q", `refs/remotes/${remote}/${remoteBranch}`], 10_000);
-    argv.push(`--force-with-lease=${targetRef}:${lease.ok ? lease.stdout.trim() : ""}`);
+    const preferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
+    if (isGitProtectedBranch(remoteBranch, preferences.commitAndPush.protectedBranchPatterns))
+      return { ok: false, error: "保护分支不允许强制推送" };
+    const leaseTip = expectedTarget?.remoteTip;
+    if (!endpoints?.url || !leaseTip || !GIT_PUSH_OID.test(leaseTip))
+      return { ok: false, error: "请先获取并确认远端提交后再强制推送" };
+    if (source !== expectedTarget?.sourceTip)
+      return { ok: false, error: "推送源已变化，请重新打开推送预览" };
+    const divergence = await countPushDivergenceAsync(ctx, repoRoot, leaseTip, source);
+    if (!divergence) return { ok: false, error: "请先获取并确认远端提交后再强制推送" };
+    if (divergence.local === 0) return { ok: false, error: "没有需要推送的本地提交" };
+    argv.push(`--force-with-lease=${targetRef}:${leaseTip}`);
   }
   if (pushTags) {
     if (pushTagMode === "follow") argv.push("--follow-tags");
@@ -7555,8 +7710,35 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   if (skipHook) argv.push("--no-verify");
   const upstreamSet = payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream;
   if (upstreamSet) argv.push("-u");
-  // 强制更新只作用于明确选择的分支，附带推送的标签仍受普通保护。
-  argv.push("--", remote, `${forcePush && !forceWithLease ? "+" : ""}${targetHash || `refs/heads/${branch}`}:${targetRef}`);
+  argv.push("--", remote, `${source}:${targetRef}`);
+
+  /**
+   * 只在推送与跟踪更新指向同一个端点时提供合并或变基。
+   */
+  const rejectDivergenceAsync = async (errorText?: string): Promise<GitFeatureActionResult> => {
+    const resolvedEndpoints = endpoints ?? await readPushEndpointsAsync(ctx, repoRoot, remote);
+    const fetchUrl = upstream === `${remote}/${remoteBranch}` && resolvedEndpoints.url
+      ? await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", "--", remote])
+      : undefined;
+    return {
+      ok: false,
+      error: `推送需要先处理远端 ${remote}/${remoteBranch} 的提交`,
+      data: {
+        pushRejected: buildPushRejectedDecisionData({
+          type: "no-fast-forward",
+          branch, upstream, remote, remoteBranch, errorText,
+          allowUpdateActions: !!fetchUrl?.ok && fetchUrl.stdout.trimEnd() === resolvedEndpoints.url,
+          canFetchTarget: !!resolvedEndpoints.url,
+        }),
+      },
+    };
+  };
+  if (payload?.reviewRemote === true) return await rejectDivergenceAsync();
+  if (!forceWithLease && updateIfRejected && expectedTarget?.remoteTip
+    && GIT_PUSH_OID.test(expectedTarget.remoteTip)) {
+    const divergence = await countPushDivergenceAsync(ctx, repoRoot, expectedTarget.remoteTip, source);
+    if (!divergence || divergence.remote > 0) return await rejectDivergenceAsync();
+  }
   emitGitFeatureProgress(ctx, repoRoot, `正在推送到 ${remote}/${remoteBranch}`, targetHash || branch);
   const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000);
   if (res.ok) {
@@ -7573,25 +7755,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
       },
     };
   }
-  const targetDisplay = `${remote}/${remoteBranch}`;
-  if (updateIfRejected && isPushRejectedNoFastForward(res)) {
-    return {
-      ok: false,
-      error: `推送被拒绝：远端 ${targetDisplay} 已领先于当前分支`,
-      data: {
-        pushRejected: buildPushRejectedDecisionData({
-          type: "no-fast-forward",
-          branch,
-          upstream,
-          remote,
-          remoteBranch,
-          allowUpdateActions: upstream === targetDisplay,
-          forceWithLeaseAttempted: forceWithLease,
-          errorText: extractPushRejectedDetailText(res),
-        }),
-      },
-    };
-  }
+  if (updateIfRejected && isPushRejectedNoFastForward(res)) return await rejectDivergenceAsync(extractPushRejectedDetailText(res));
   if (isPushRejectedStaleInfo(res)) {
     return {
       ok: false,
@@ -7603,7 +7767,6 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
           upstream: upstream || undefined,
           remote,
           remoteBranch,
-          forceWithLeaseAttempted: forceWithLease,
           errorText: extractPushRejectedDetailText(res),
         }),
       },
@@ -7620,7 +7783,6 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
           upstream: upstream || undefined,
           remote,
           remoteBranch,
-          forceWithLeaseAttempted: forceWithLease,
           errorText: extractPushRejectedDetailText(res),
         }),
       },
@@ -9270,6 +9432,7 @@ async function getInteractiveRebasePlanActionAsync(
 ): Promise<GitFeatureActionResult> {
   const plan = await resolveInteractiveRebasePlanAsync(ctx, repoRoot, String(payload?.targetHash || payload?.hash || ""));
   if (plan.ok) return { ok: true, data: plan.data };
+  if (plan.data?.reasonCode === "update-refs") return plan;
   return buildHistoryRewriteFailure({
     action: "interactive-rebase",
     title: "无法打开交互式变基",
@@ -9550,11 +9713,11 @@ async function createInteractiveRebaseTerminalPlanAsync(
   const commitHash = String(commitRes.stdout || "").trim() || requestedHash;
 
   const parentRes = await runGitExecAsync(ctx, repoRoot, ["rev-parse", `${commitHash}^`], 10_000);
-  const hasParent = parentRes.ok && !!String(parentRes.stdout || "").trim();
-  const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, hasParent ? `${parentRes.stdout.trim()}..HEAD` : "HEAD");
+  const baseHash = parentRes.ok ? parentRes.stdout.trim() : "";
+  const safety = await checkHistoryRewriteUntrackedFilesAsync(ctx, repoRoot, baseHash ? `${baseHash}..HEAD` : "HEAD");
   if (!safety.ok) return safety;
-  const startupCmd = hasParent ? `git rebase -i ${commitHash}^` : "git rebase -i --root";
-  const title = hasParent ? `Git Rebase -i ${commitHash.slice(0, 8)}` : "Git Rebase -i --root";
+  const startupCmd = `git rebase -i --no-autosquash ${baseHash || "--root"}`;
+  const title = baseHash ? `Git Rebase -i ${commitHash.slice(0, 8)}` : "Git Rebase -i --root";
 
   return {
     ok: true,
@@ -9949,7 +10112,7 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
           GIT_REWORD_MESSAGE_FILE: artifacts.messageFilePath,
         },
       );
-      const baseArgv = targetParents.length === 0 ? ["rebase", "-i", "--root"] : ["rebase", "-i", `${target}^`];
+      const baseArgv = ["rebase", "-i", "--no-autosquash", targetParents.length === 0 ? "--root" : `${target}^`];
       const rebaseRes = await runGitSpawnAsync(ctx, repoRoot, baseArgv, 300_000, envPatch);
       if (!rebaseRes.ok) {
         const failure = await buildOperationAwareGitFailureResultAsync(ctx, repoRoot, rebaseRes, "编辑提交消息失败");
@@ -10580,7 +10743,7 @@ function parseWorktreeListPlainText(stdout: string): Array<{ path: string; head?
   const rows = String(stdout || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   const out: Array<{ path: string; head?: string; branch?: string; detached?: boolean }> = [];
   for (const row of rows) {
-    const m = row.match(/^(.+?)\s+([0-9a-fA-F]{7,40})\s+(\(.+\)|\[.+\])$/);
+    const m = row.match(/^(.+?)\s+([0-9a-fA-F]{7,64})\s+(\(.+\)|\[.+\])$/);
     if (!m) continue;
     const worktreePath = String(m[1] || "").trim();
     const head = String(m[2] || "").trim();
@@ -10646,7 +10809,7 @@ async function getWorktreesAsync(ctx: GitFeatureContext, repoRoot: string): Prom
       branch: shortBranch || undefined,
       head: String(one.head || "").trim() || undefined,
       locked: one.locked ? "locked" : undefined,
-      prunable: one.prune ? "prunable" : undefined,
+      prunable: one.prunable ? "prunable" : undefined,
     };
   });
   return { ok: true, data: { items } };
@@ -10682,12 +10845,68 @@ async function addWorktreeAsync(ctx: GitFeatureContext, repoRoot: string, payloa
  */
 async function removeWorktreeAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const worktreePath = toFsPathAbs(String(payload?.path || "").trim());
-  const force = payload?.force === true;
   if (!worktreePath) return { ok: false, error: "缺少 worktree 路径" };
-  const argv = force ? ["worktree", "remove", "--force", worktreePath] : ["worktree", "remove", worktreePath];
-  const res = await runGitSpawnAsync(ctx, repoRoot, argv, 180_000);
-  if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "移除 Worktree 失败") };
-  return { ok: true };
+  const result = await removeLinkedWorktreeAsync({
+    worktreePath,
+    repoRoot,
+    gitPath: ctx.gitPath,
+    forceRemoveWorktree: payload?.force === true,
+    forceIdentity: typeof payload?.forceIdentity === "string" ? payload.forceIdentity : undefined,
+    runRemoveAsync: (argv, timeoutMs) => runGitSpawnAsync(ctx, repoRoot, argv, timeoutMs),
+  });
+  return { ok: result.ok, error: result.error, data: { needsForceRemoveWorktree: result.needsForceRemoveWorktree, forceIdentity: result.forceIdentity } };
+}
+
+/** 核对目标目录仍是同一仓库的工作树根目录。 */
+async function isWorktreeOfRepositoryAsync(ctx: GitFeatureContext, repoRoot: string, worktreePath: string): Promise<boolean> {
+  const [source, target] = await Promise.all([
+    runGitExecAsync(ctx, repoRoot, ["rev-parse", "--git-common-dir"], 10_000),
+    runGitExecAsync(ctx, worktreePath, ["rev-parse", "--show-toplevel", "--git-common-dir"], 10_000),
+  ]);
+  const [targetRoot, targetCommonDir] = target.stdout.trim().split(/\r?\n/);
+  const sourceCommonDir = source.stdout.trim();
+  return !!(source.ok && sourceCommonDir && target.ok && targetCommonDir &&
+    toFsPathKey(targetRoot) === toFsPathKey(worktreePath) &&
+    toFsPathKey(path.resolve(repoRoot, sourceCommonDir)) === toFsPathKey(path.resolve(worktreePath, targetCommonDir)));
+}
+
+/** 在分支实际签出的工作树里获取上游，然后只允许快进更新。 */
+async function fastForwardBranchInWorktreeAsync(
+  ctx: GitFeatureContext,
+  repoRoot: string,
+  worktreePath: string,
+  branch: string,
+  trackedRemote: GitTrackedRemoteRef,
+): Promise<GitFeatureActionResult> {
+  return await runQueuedFetchFlowAsync(worktreePath, () => {
+    emitGitFeatureProgress(ctx, repoRoot, "正在等待工作树中的获取任务", worktreePath);
+  }, async () => {
+    if (!await isWorktreeOfRepositoryAsync(ctx, repoRoot, worktreePath)) {
+      return { ok: false, error: "目标工作树已变化，请刷新后重试" };
+    }
+
+    emitGitFeatureProgress(ctx, repoRoot, "正在获取目标分支的远端更新", worktreePath);
+    const fetchRes = await runGitSpawnAsync(ctx, worktreePath, ["fetch", "--no-recurse-submodules", "--", trackedRemote.remote, `refs/heads/${trackedRemote.branch}`], 300_000);
+    if (!fetchRes.ok) return { ok: false, error: toGitErrorMessage(fetchRes, "获取工作树分支更新失败") };
+    invalidateBranchSyncRemoteHeadsCache(repoRoot);
+    invalidateBranchSyncRemoteHeadsCache(worktreePath);
+
+    if (!await isWorktreeOfRepositoryAsync(ctx, repoRoot, worktreePath)) {
+      return { ok: false, error: "目标工作树已变化，请刷新后重试", data: { shouldRefresh: true } };
+    }
+    const fetchedHead = await runGitExecAsync(ctx, worktreePath, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], 10_000);
+    if (!fetchedHead.ok) return { ok: false, error: toGitErrorMessage(fetchedHead, "读取本次获取的提交失败"), data: { shouldRefresh: true } };
+    const operation = await getRepositoryOperationStateAsync(ctx, worktreePath);
+    const checkedOut = await runGitExecAsync(ctx, worktreePath, ["symbolic-ref", "-q", "HEAD"], 10_000);
+    if (operation !== "normal" || !checkedOut.ok || checkedOut.stdout.trim() !== `refs/heads/${branch}`) {
+      return { ok: false, error: "目标工作树正在执行 Git 操作或已切换分支，请刷新后重试", data: { shouldRefresh: true } };
+    }
+
+    emitGitFeatureProgress(ctx, repoRoot, "正在快进更新目标工作树", worktreePath);
+    const mergeRes = await runGitSpawnAsync(ctx, worktreePath, ["-c", "merge.autostash=false", "merge", "--ff-only", "--no-overwrite-ignore", "--", fetchedHead.stdout.trim()], 120_000);
+    if (!mergeRes.ok) return { ok: false, error: toGitErrorMessage(mergeRes, "无法快进更新目标工作树"), data: { shouldRefresh: true } };
+    return { ok: true, data: { method: "merge", branch, upstream: trackedRemote.upstream, worktreePath, fastForwardOptimized: true } };
+  });
 }
 
 /**
@@ -11151,6 +11370,18 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
       return { ok: false, error: `分支 ${name} 未配置远端上游分支，无法更新` };
     }
 
+    const listed = await runGitExecAsync(ctx, repoRoot, ["worktree", "list", "--porcelain"], 10_000);
+    if (!listed.ok) return { ok: false, error: toGitErrorMessage(listed, "读取工作树列表失败") };
+    const checkedOut = parseWorktreeListPorcelain(listed.stdout)
+      .filter((entry) => entry.branch === `refs/heads/${name}` && toFsPathKey(entry.worktree) !== toFsPathKey(repoRoot));
+    if (checkedOut.length > 0) {
+      const available = checkedOut.filter((entry) => !entry.prunable);
+      const [worktree] = available;
+      if (!worktree) return { ok: false, error: "该分支所在的工作树目录已失效" };
+      if (available.length > 1) return { ok: false, error: "该分支在多个工作树中签出，请在目标工作树内更新" };
+      return await fastForwardBranchInWorktreeAsync(ctx, repoRoot, toFsPathAbs(worktree.worktree), name, trackedRemote);
+    }
+
     const refspec = `${trackedRemote.branch}:${name}`;
     const fetchRes = await runGitSpawnAsync(ctx, repoRoot, ["fetch", trackedRemote.remote, refspec], 300_000);
     if (!fetchRes.ok) return { ok: false, error: toGitErrorMessage(fetchRes, "更新分支失败") };
@@ -11394,6 +11625,7 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     if (action === "flow.pull") return await runSimpleGitFlowAsync(ctx, repoRoot, "pull", args.payload || {});
     if (action === "flow.push") return await runSimpleGitFlowAsync(ctx, repoRoot, "push", args.payload || {});
     if (action === "push.preview") return await getPushPreviewAsync(ctx, repoRoot, args.payload || {});
+    if (action === "push.fetchTarget") return await fetchPushTargetAsync(ctx, repoRoot, args.payload || {});
     if (action === "push.execute") return await executePushAsync(ctx, repoRoot, args.payload || {});
 
     if (action === "shelf.list") return await getShelfListAsync(ctx, repoRoot);

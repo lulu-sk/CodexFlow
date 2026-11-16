@@ -56,7 +56,7 @@ export type GitCommitPanelConflictRuntime = {
 };
 
 export type GitCommitPanelConflictResolverRuntime = GitCommitPanelConflictRuntime & {
-  runGitSpawnAsync(argv: string[], timeoutMs?: number): Promise<GitExecResult>;
+  runGitForPathsAsync(argv: string[], paths: string[]): Promise<GitExecResult>;
 };
 
 /**
@@ -425,19 +425,31 @@ export async function applyConflictResolverSideAsync(args: {
   const relPaths = Array.from(new Set(args.relPaths.map((one) => normalizeConflictPath(one)).filter(Boolean)));
   if (relPaths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
   const checkoutFlag = resolveConflictCheckoutFlag(args.side, args.reverse === true);
-  const checkoutRes = await args.runtime.runGitSpawnAsync(["--literal-pathspecs", "checkout", checkoutFlag, "--", ...relPaths], 120_000);
-  if (!checkoutRes.ok) {
-    return {
-      ok: false,
-      error: String(checkoutRes.stderr || checkoutRes.error || `采用 ${args.side} 失败`).trim() || `采用 ${args.side} 失败`,
-    };
+  const selectedStage = checkoutFlag === "--ours" ? "2" : "3";
+  const index = await args.runtime.runGitExecAsync(["ls-files", "--unmerged", "-z"], 30_000);
+  if (!index.ok) return { ok: false, error: index.stderr || index.error || "读取冲突文件索引失败" };
+  const unmergedPaths = new Set<string>();
+  const checkoutPaths = new Set<string>();
+  for (const entry of String(index.stdout || "").split("\0")) {
+    const match = entry.match(/^\d+ [a-f0-9]+ ([123])\t([\s\S]+)$/i);
+    if (!match) continue;
+    unmergedPaths.add(match[2]!);
+    if (match[1] === selectedStage) checkoutPaths.add(match[2]!);
   }
-  const addRes = await args.runtime.runGitSpawnAsync(["--literal-pathspecs", "add", "--", ...relPaths], 120_000);
-  if (!addRes.ok) {
-    return {
-      ok: false,
-      error: String(addRes.stderr || addRes.error || "标记冲突为已解决失败").trim() || "标记冲突为已解决失败",
-    };
+  if (relPaths.some((filePath) => !unmergedPaths.has(filePath))) {
+    return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
+  }
+  const kept = relPaths.filter((filePath) => checkoutPaths.has(filePath));
+  const removed = relPaths.filter((filePath) => !checkoutPaths.has(filePath));
+  if (kept.length > 0) {
+    const checkout = await args.runtime.runGitForPathsAsync(["checkout", checkoutFlag], kept);
+    if (!checkout.ok) return { ok: false, error: checkout.stderr || checkout.error || `采用 ${args.side} 失败` };
+    const add = await args.runtime.runGitForPathsAsync(["add"], kept);
+    if (!add.ok) return { ok: false, error: add.stderr || add.error || "标记冲突为已解决失败" };
+  }
+  if (removed.length > 0) {
+    const rm = await args.runtime.runGitForPathsAsync(["rm"], removed);
+    if (!rm.ok) return { ok: false, error: rm.stderr || rm.error || "采用删除版本失败" };
   }
   return {
     ok: true,

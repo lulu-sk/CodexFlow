@@ -73,14 +73,17 @@ export function PushRejectedDialog(props: PushRejectedDialogProps): JSX.Element 
       ...(values || {}),
     })), values);
   }, [t]);
+  const fetchCard = {
+    key: "fetch",
+    icon: <GitPullRequestArrow className="h-3.5 w-3.5 text-[var(--cf-accent)]" />,
+    title: gt("dialogs.pushRejected.cards.fetch.title", "获取远端并刷新预览"),
+    description: gt("dialogs.pushRejected.cards.fetch.description", "获取远端的新提交，回到预览等待你重新确认。"),
+  };
+  const canFetch = decision.actions.some((action) => action.kind === "fetch-preview");
+  const canUpdate = decision.actions.some((action) => action.kind === "update-with-merge" || action.kind === "update-with-rebase");
   const decisionCards = decision.type === "stale-info"
     ? [
-      {
-        key: "force",
-        icon: <ShieldAlert className="h-3.5 w-3.5 text-[var(--cf-danger)]" />,
-        title: gt("dialogs.pushRejected.cards.staleInfo.force.title", "继续强制推送"),
-        description: gt("dialogs.pushRejected.cards.staleInfo.force.description", "改用普通强制推送会移除 lease 保护，仅在你确认要覆盖远端当前引用时使用。"),
-      },
+      ...(canFetch ? [fetchCard] : []),
       {
         key: "cancel",
         icon: <AlertTriangle className="h-3.5 w-3.5 text-[var(--cf-orange)]" />,
@@ -104,18 +107,13 @@ export function PushRejectedDialog(props: PushRejectedDialogProps): JSX.Element 
         },
       ]
       : [
-        {
+        ...(canUpdate ? [{
           key: "update",
           icon: <GitMerge className="h-3.5 w-3.5 text-[var(--cf-accent)]" />,
           title: gt("dialogs.pushRejected.cards.needsUpdate.update.title", "先更新再推送"),
           description: gt("dialogs.pushRejected.cards.needsUpdate.update.description", "可选择合并或变基，更新过程会进入正式更新会话，并在成功后继续重试推送。"),
-        },
-        {
-          key: "force-with-lease",
-          icon: <ShieldAlert className="h-3.5 w-3.5 text-[var(--cf-orange)]" />,
-          title: gt("dialogs.pushRejected.cards.needsUpdate.forceWithLease.title", "保留租约保护的强制推送"),
-          description: gt("dialogs.pushRejected.cards.needsUpdate.forceWithLease.description", "仅在确认远端变更应被当前提交覆盖时使用，仍保留租约保护，避免盲目强推。"),
-        },
+        }] : []),
+        ...(canFetch ? [fetchCard] : []),
         {
           key: "cancel",
           icon: <AlertTriangle className="h-3.5 w-3.5 text-[var(--cf-text-secondary)]" />,

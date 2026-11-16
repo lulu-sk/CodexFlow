@@ -246,6 +246,7 @@ function renderConflictMergeDialog(props?: {
   snapshot?: GitConflictMergeSnapshot;
   onResolve?: (value: string) => void;
   onResolveWithSource?: (source: "ours" | "theirs") => void;
+  onOpenChange?: (open: boolean) => void;
   onRefresh?: () => void;
   loading?: boolean;
   saving?: boolean;
@@ -258,7 +259,7 @@ function renderConflictMergeDialog(props?: {
         loading={props?.loading ?? false}
         saving={props?.saving ?? false}
         snapshot={props?.snapshot || SNAPSHOT}
-        onOpenChange={() => {}}
+        onOpenChange={props?.onOpenChange || (() => {})}
         onRefresh={props?.onRefresh || (() => {})}
         onResolve={props?.onResolve || (() => {})}
         onResolveWithSource={props?.onResolveWithSource}
@@ -365,6 +366,32 @@ describe("ConflictMergeDialog", () => {
 
     expect(onResolveWithSource).toHaveBeenNthCalledWith(1, "ours");
     expect(onResolveWithSource).toHaveBeenNthCalledWith(2, "theirs");
+  });
+
+  it("按 Esc 或刷新不会在未确认时丢弃合并结果", async () => {
+    restoreRaf = installSyncRequestAnimationFrame();
+    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const onOpenChange = vi.fn();
+    const onRefresh = vi.fn();
+    const { mounted } = renderConflictMergeDialog({ onOpenChange, onRefresh });
+    cleanup = mounted.unmount;
+
+    await waitForConflictMergeViewerReadyAsync();
+    await clickByTestId("conflict-block-action-theirs");
+    await clickByTestId("conflict-refresh");
+    await act(async () => {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    });
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(onRefresh).not.toHaveBeenCalled();
+    expect(onOpenChange).not.toHaveBeenCalled();
+    expect(getByTestId<HTMLTextAreaElement>("conflict-merge-editor").value).toBe("theirs\n");
+
+    confirm.mockReturnValue(true);
+    await act(async () => {
+      document.querySelector<HTMLButtonElement>("button[data-cf-dialog-cancel]")?.click();
+    });
+    expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
   it("应支持对当前冲突块快速接受右侧，并在部分解决时给出确认", async () => {

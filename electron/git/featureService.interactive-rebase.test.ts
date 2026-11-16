@@ -148,13 +148,13 @@ describe("featureService interactive rebase", () => {
   );
 
   it(
-    "log.rebasePlan.get 检测到 autosquash 与 updateRefs 时应返回结构化 warning",
+    "开启 updateRefs 时交给 Git 原生编辑器，旧内置变基计划不会覆盖原生指令",
     async () => {
       const fixture = await createRepoFixture("codexflow-rebase-plan-warning");
       try {
         await gitAsync(fixture.repo, ["config", "rebase.updateRefs", "true"]);
         const firstHash = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
-        await appendCommitAsync(fixture.repo, "two.txt", "two\n", "fixup! one");
+        const headHash = await appendCommitAsync(fixture.repo, "two.txt", "two\n", "fixup! one");
 
         const res = await dispatchGitFeatureAction({
           action: "log.rebasePlan.get",
@@ -162,9 +162,54 @@ describe("featureService interactive rebase", () => {
           userDataPath: fixture.userDataPath,
         });
 
-        expect(res.ok).toBe(true);
-        expect(res.data?.warnings?.map((warning: { code: string }) => warning.code)).toEqual(["autosquash", "update-refs"]);
-        expect(res.data?.entries?.[1]?.autosquashCandidate).toBe(true);
+        expect(res.ok).toBe(false);
+        expect(res.data?.reasonCode).toBe("update-refs");
+
+        const run = await dispatchGitFeatureAction({
+          action: "log.rebasePlan.run",
+          payload: {
+            repoPath: fixture.repo,
+            targetHash: firstHash,
+            headHash,
+            entries: [{ hash: firstHash, action: "reword", message: "changed" }, { hash: headHash, action: "pick" }],
+          },
+          userDataPath: fixture.userDataPath,
+        });
+        expect(run.ok).toBe(false);
+        expect(run.data?.reasonCode).toBe("update-refs");
+        expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim()).toBe(headHash);
+        const native = await dispatchGitFeatureAction({
+          action: "log.action",
+          payload: { repoPath: fixture.repo, action: "interactiveRebase", hash: firstHash },
+          userDataPath: fixture.userDataPath,
+        });
+        const upstream = (await gitAsync(fixture.repo, ["rev-parse", `${firstHash}^`])).trim();
+        expect(native.data?.terminalInteraction?.startupCmd).toBe(`git rebase -i --no-autosquash ${upstream}`);
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+    { timeout: 90_000 },
+  );
+
+  it(
+    "只改旧提交的消息时不自动压缩后续 fixup 提交",
+    async () => {
+      const fixture = await createRepoFixture("codexflow-edit-message-no-autosquash");
+      try {
+        await gitAsync(fixture.repo, ["config", "rebase.autoSquash", "true"]);
+        const target = await appendCommitAsync(fixture.repo, "target.txt", "target\n", "rename me");
+        await appendCommitAsync(fixture.repo, "keep.txt", "keep\n", "keep");
+        await appendCommitAsync(fixture.repo, "keep.txt", "fix\n", "fixup! keep");
+
+        const edited = await dispatchGitFeatureAction({
+          action: "log.action",
+          payload: { repoPath: fixture.repo, action: "editMessage", hash: target, message: "renamed" },
+          userDataPath: fixture.userDataPath,
+        });
+        expect(edited.ok, edited.error).toBe(true);
+        const subjects = (await gitAsync(fixture.repo, ["log", "-3", "--reverse", "--format=%s"])).trim().split(/\r?\n/);
+        expect(subjects).toEqual(["renamed", "keep", "fixup! keep"]);
       } finally {
         await fixture.cleanup();
       }

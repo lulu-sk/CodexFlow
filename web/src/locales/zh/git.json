@@ -193,6 +193,7 @@
       "strategyLabel": "移除策略",
       "safeLabel": "普通移除",
       "forceLabel": "强制移除",
+      "forceDescription": "工作树 {{path}} 中有未提交或未跟踪的文件。强制移除会丢失这些改动。",
       "failed": "移除工作树失败"
     },
     "checkoutRebaseCurrent": {
@@ -568,6 +569,7 @@
       "prompts": {
         "resolveWithPending": "当前仍有 {{changes}} 个未处理块，其中 {{conflicts}} 个是冲突。继续应用会按当前结果写回文件并执行 git add，是否继续？",
         "acceptSourceWithLabel": "当前结果已经修改。继续将直接整份采用{{label}}并关闭合并器，是否继续？",
+        "discardResult": "将丢弃尚未应用的合并结果，确定继续吗？",
         "acceptSource": "当前结果已经修改。继续将直接整份采用该侧内容并关闭合并器，是否继续？"
       },
       "summary": {
@@ -782,10 +784,10 @@
       },
       "descriptions": {
         "withGitOutput": "{{base}}\n\nGit 输出：{{detail}}",
-        "staleInfo": "远端引用已变化，当前租约保护已过期。如果你仍想覆盖远端，请使用普通强制推送继续。",
+        "staleInfo": "远端分支已变化，请重新获取并确认远端提交。",
         "rejectedOther": "远端拒绝了推送。请先处理远端策略或服务端钩子限制，然后重试。",
-        "noFastForwardWithUpstream": "远端分支 {{upstream}} 已领先于当前分支，请先更新后再重试推送，或在确认覆盖远端时改用带租约保护的强制推送。",
-        "noFastForwardWithRemote": "远端 {{remote}}/{{branch}} 已领先于当前分支，请先更新后再重试推送，或在确认覆盖远端时改用带租约保护的强制推送。"
+        "noFastForwardWithUpstream": "远端分支 {{upstream}} 有本地未包含的提交。请先获取并查看远端提交，或选择更新后重试推送。",
+        "noFastForwardWithRemote": "远端 {{remote}}/{{branch}} 有本地未包含的提交。请先获取并查看远端提交。"
       },
       "badges": {
         "leaseExpired": "租约保护已过期",
@@ -795,8 +797,7 @@
       "actions": {
         "updateWithMerge": "先更新（合并）再推送",
         "updateWithRebase": "先更新（变基）再推送",
-        "forceWithLease": "强制推送（保留租约保护）",
-        "forcePush": "继续强制推送（无租约保护）",
+        "fetchPreview": "获取远端并刷新预览",
         "cancel": "取消"
       },
       "meta": {
@@ -805,11 +806,11 @@
         "target": "目标：{{remote}}/{{branch}}"
       },
       "cards": {
+        "fetch": {
+          "title": "获取远端并刷新预览",
+          "description": "获取远端的新提交，回到预览等待你重新确认。"
+        },
         "staleInfo": {
-          "force": {
-            "title": "继续强制推送",
-            "description": "改用普通强制推送会移除租约保护，仅在你确认要覆盖远端当前引用时使用。"
-          },
           "cancel": {
             "title": "取消",
             "description": "保留当前状态，不再继续推送；你可以先拉取、检查远端历史，再决定是否覆盖。"
@@ -829,10 +830,6 @@
           "update": {
             "title": "先更新再推送",
             "description": "可选择合并或变基，更新过程会进入正式更新会话，并在成功后继续重试推送。"
-          },
-          "forceWithLease": {
-            "title": "保留租约保护的强制推送",
-            "description": "仅在确认远端变更应被当前提交覆盖时使用，仍保留租约保护，避免盲目强推。"
           },
           "cancel": {
             "title": "取消",
@@ -1402,6 +1399,13 @@
         "deleteTagConfirm": "删除",
         "deleteTagFailed": "删除标签失败",
         "forceWithLease": "强制推送（保留租约保护）",
+        "confirmForceWithLease": "确定按当前预览强制推送吗？这可能覆盖远端独有的 {{count}} 个提交。",
+        "protectedForce": "保护分支不允许强制推送",
+        "remoteCommits": "远端有 {{count}} 个本地未包含的提交（{{hash}}）。",
+        "fetchRequired": "远端有尚未获取的提交。请先获取，再确认推送。",
+        "remoteUnverified": "未能确认远端提交；普通推送仍由服务端校验。",
+        "reviewRemote": "处理远端提交",
+        "fetchTargetFailed": "获取推送目标失败",
         "tagMode": "推送标签模式",
         "tagModePlaceholder": "标签模式",
         "allTags": "全部标签",
@@ -1783,6 +1787,7 @@
         "missingTarget": "缺少目标分支",
         "alreadyCurrent": "已在当前分支",
         "checkedOutInOtherWorktree": "已在其他工作树签出：{{path}}",
+        "fastForwardInOtherWorktree": "在该工作树内快进更新：{{path}}",
         "checkout": "签出",
         "openInCheckedOutWorktree": "在已签出的工作树中打开",
         "notCheckedOutInOtherWorktree": "该分支未在其他工作树签出",
@@ -2144,6 +2149,7 @@
     },
     "worktrees": {
       "current": "当前",
+      "unavailable": "工作树目录已失效",
       "repositories": "仓库",
       "mainRepository": "主仓库",
       "mainWorktree": "主工作树"

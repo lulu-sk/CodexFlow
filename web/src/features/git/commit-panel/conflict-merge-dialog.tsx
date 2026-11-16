@@ -574,8 +574,26 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
     }
   }, [gt, props, viewerState]);
 
+  /** 关闭或重新加载会丢掉结果与已处理的冲突块。 */
+  const confirmDiscardResult = (): boolean => {
+    if (props.saving) return false;
+    const changed = viewerState && (
+      viewerState.resultText !== viewerState.initialResultText
+      || viewerState.blocks.some((block) => {
+        const initiallyResolved = Boolean(block.isImportChange && viewerState.importMetadata?.autoResolveEnabled);
+        return block.resolvedOurs !== initiallyResolved || block.resolvedTheirs !== initiallyResolved;
+      })
+    );
+    return !changed || window.confirm(gt("dialogs.conflictMerge.prompts.discardResult", "将丢弃尚未应用的合并结果，确定继续吗？"));
+  };
+
+  /** 统一处理取消按钮、关闭按钮和 Esc。 */
+  const handleOpenChange = (open: boolean): void => {
+    if (open || confirmDiscardResult()) props.onOpenChange(open);
+  };
+
   return (
-    <Dialog open={props.open} onOpenChange={props.onOpenChange}>
+    <Dialog open={props.open} onOpenChange={handleOpenChange}>
       <DialogContent className="cf-git-dialog-panel h-[min(94vh,940px)] max-h-[calc(100vh-16px)] w-[min(1820px,calc(100vw-16px))] max-w-[1820px] overflow-hidden p-0">
         <div className="flex h-full min-h-0 flex-col bg-[var(--cf-git-panel)]">
           <DialogHeader className="cf-git-header-surface mb-0 shrink-0 border-b border-[var(--cf-git-panel-line)] px-4 py-2.5">
@@ -701,7 +719,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
               <Button
                 size="xs"
                 variant="secondary"
-                onClick={props.onRefresh}
+                onClick={() => { if (confirmDiscardResult()) props.onRefresh(); }}
                 disabled={props.loading || props.saving}
                 data-testid="conflict-refresh"
               >
@@ -1101,7 +1119,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={!canRenderConflictRevision(oursRevision) || props.loading || props.saving}
+                  disabled={!viewerState || (!props.onResolveWithSource && !canRenderConflictRevision(oursRevision)) || props.loading || props.saving}
                   onClick={() => handleResolveWithSource("ours")}
                   data-testid="conflict-resolve-left"
                 >
@@ -1110,7 +1128,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
                 <Button
                   size="sm"
                   variant="secondary"
-                  disabled={!canRenderConflictRevision(theirsRevision) || props.loading || props.saving}
+                  disabled={!viewerState || (!props.onResolveWithSource && !canRenderConflictRevision(theirsRevision)) || props.loading || props.saving}
                   onClick={() => handleResolveWithSource("theirs")}
                   data-testid="conflict-resolve-right"
                 >
@@ -1142,7 +1160,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
                   variant="secondary"
                   data-cf-dialog-cancel="true"
                   disabled={props.saving}
-                  onClick={() => props.onOpenChange(false)}
+                  onClick={() => handleOpenChange(false)}
                 >
                   {gt("dialogs.conflictMerge.actions.cancel", "取消")}
                 </Button>

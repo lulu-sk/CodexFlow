@@ -31,6 +31,57 @@ vi.mock("./commit-panel/conflict-merge-three-way-editor", () => {
 });
 
 describe("Git 工作台首次加载", () => {
+  it("切换到另一个仓库时立即保存尚未写入的提交草稿", async () => {
+    const previousHost = window.host;
+    const call = vi.fn(async ({ action, payload }: { action: string; payload?: { repoPath?: string } }) => {
+      if (action === "repo.detect")
+        return { ok: true, data: { isRepo: true, repoRoot: payload?.repoPath, branch: "main" } };
+      if (action === "status.get")
+        return { ok: true, data: {
+          repoRoot: payload?.repoPath, branch: "main", entries: [], ignoredEntries: [],
+          localChanges: { changeListsEnabled: true, stagingAreaEnabled: false },
+          changeLists: { activeListId: "default", lists: [{
+            id: "default", name: "Default", isDefault: true,
+            comment: payload?.repoPath === "/second-repo" ? "新仓草稿" : "",
+          }] },
+        } };
+      if (action === "changelist.updateData") return { ok: true, data: {} };
+      if (action === "log.get")
+        return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/first-repo" active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      const editor = host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input");
+      expect(editor).not.toBeNull();
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "快切前的草稿");
+        editor?.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      expect(call.mock.calls.some(([request]) => request.action === "changelist.updateData")).toBe(false);
+
+      await act(async () => { root.render(<GitWorkbench repoPath="/second-repo" active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(call.mock.calls.filter(([request]) => request.action === "changelist.updateData"))
+        .toEqual([[expect.objectContaining({ payload: expect.objectContaining({
+          repoPath: "/first-repo", id: "default", comment: "快切前的草稿",
+        }) })]]);
+      expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe("新仓草稿");
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("切换项目后应立即加载新仓库，并丢弃旧仓库的检测结果", async () => {
     const previousHost = window.host;
     let releaseDetect!: () => void;

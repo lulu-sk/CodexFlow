@@ -168,7 +168,7 @@ function parseShelfPatchBlocks(patchText: string): GitShelfPatchBlock[] {
         if (parsed && parsed !== "/dev/null") currentPath = normalizeShelfPath(parsed);
         continue;
       }
-      const blobMatch = line.match(/^index\s+([0-9a-f]{40}|0+)\.\.([0-9a-f]{40}|0+)/i);
+      const blobMatch = line.match(/^index\s+([0-9a-f]{64}|[0-9a-f]{40}|0+)\.\.([0-9a-f]{64}|[0-9a-f]{40}|0+)(?:\s|$)/i);
       if (!blobMatch) continue;
       oldBlobId = String(blobMatch[1] || "").trim();
       newBlobId = String(blobMatch[2] || "").trim();

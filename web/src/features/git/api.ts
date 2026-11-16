@@ -1163,11 +1163,20 @@ export async function getPushPreviewAsync(repoPath: string, payload?: { targetHa
 }
 
 /**
+ * 显式获取推送目标的提交，并返回刷新后的预览。
+ */
+export async function fetchPushTargetAsync(
+  repoPath: string, payload: { targetHash?: string; expectedTarget?: GitPushTargetIdentity },
+): Promise<GitFeatureResponse<GitPushPreview>> {
+  return await callGitFeatureAsync("push.fetchTarget", { repoPath, ...payload });
+}
+
+/**
  * 执行推送（支持强制推送、推送标签、目标提交）。
  */
 export async function executePushAsync(
   repoPath: string,
-  payload?: { targetHash?: string; expectedTarget?: GitPushTargetIdentity; forceWithLease?: boolean; forcePush?: boolean; force?: boolean; pushTags?: boolean; pushTagMode?: "all" | "follow"; setUpstream?: boolean; updateIfRejected?: boolean; skipHook?: boolean; skipHooks?: boolean },
+  payload?: { targetHash?: string; expectedTarget?: GitPushTargetIdentity; forceWithLease?: boolean; reviewRemote?: boolean; pushTags?: boolean; pushTagMode?: "all" | "follow"; setUpstream?: boolean; updateIfRejected?: boolean; skipHook?: boolean; skipHooks?: boolean },
 ): Promise<GitFeatureResponse> {
   return await callGitFeatureAsync("push.execute", { repoPath, ...(payload || {}) });
 }
@@ -1234,7 +1243,10 @@ export async function addWorktreeAsync(repoPath: string, payload: { path: string
 /**
  * 移除 Worktree。
  */
-export async function removeWorktreeAsync(repoPath: string, payload: { path: string; force?: boolean }): Promise<GitFeatureResponse> {
+export async function removeWorktreeAsync(
+  repoPath: string,
+  payload: { path: string; force?: boolean; forceIdentity?: string },
+): Promise<GitFeatureResponse<{ needsForceRemoveWorktree?: boolean; forceIdentity?: string }>> {
   return await callGitFeatureAsync("worktree.remove", { repoPath, ...payload });
 }
 

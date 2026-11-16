@@ -15,6 +15,7 @@ import { resolveGitStagedSaverStrategy } from "./stagedSaverStrategy";
 import { parseStatusPorcelainV2Z } from "./statusModel";
 
 type CommitWorkflowDependencies<GitCtx, GitExecResult> = {
+  runGitForPathsAsync: (ctx: GitCtx, repoRoot: string, argv: string[], paths: string[]) => Promise<GitExecResult>;
   hasUnmergedFilesAsync: (ctx: GitCtx, repoRoot: string) => Promise<boolean>;
   runGitSpawnAsync: (
     ctx: GitCtx,
@@ -147,11 +148,7 @@ async function collectRenamedSelectionPathsAsync<GitCtx, GitExecResult extends {
   );
   if (explicitRenamePaths.size > 0) return { ok: true, paths: explicitRenamePaths };
 
-  const prepareRes = await prepareCommitIndexAsync(ctx, repoRoot, selections, strategy, {
-    runGitSpawnAsync: dependencies.runGitSpawnAsync,
-    runGitExecAsync: dependencies.runGitExecAsync,
-    toGitErrorMessage: dependencies.toGitErrorMessage,
-  });
+  const prepareRes = await prepareCommitIndexAsync(ctx, repoRoot, selections, strategy, dependencies);
   if (!prepareRes.ok) return prepareRes;
 
   let renamedPaths = new Set<string>();
@@ -171,11 +168,7 @@ async function collectRenamedSelectionPathsAsync<GitCtx, GitExecResult extends {
       );
     }
   } finally {
-    const restoreRes = await restorePreparedCommitIndexAsync(ctx, repoRoot, prepareRes.state, {
-      runGitSpawnAsync: dependencies.runGitSpawnAsync,
-      runGitExecAsync: dependencies.runGitExecAsync,
-      toGitErrorMessage: dependencies.toGitErrorMessage,
-    }, "failure");
+    const restoreRes = await restorePreparedCommitIndexAsync(ctx, repoRoot, prepareRes.state, dependencies, "failure");
     await cleanupPreparedCommitIndexAsync(prepareRes.state);
     if (!restoreRes.ok && !probeError) probeError = restoreRes.error;
   }
@@ -659,11 +652,7 @@ async function executeSingleCommitWorkflowAsync<GitCtx, GitExecResult extends { 
   const selectedScopes = Array.from(new Set(selections.map((item) => item.path).filter(Boolean)));
   const stagedSaverStrategy = resolveGitStagedSaverStrategy(payload);
 
-  const prepareRes = await prepareCommitIndexAsync(ctx, repoRoot, selections, stagedSaverStrategy, {
-    runGitSpawnAsync: dependencies.runGitSpawnAsync,
-    runGitExecAsync: dependencies.runGitExecAsync,
-    toGitErrorMessage: dependencies.toGitErrorMessage,
-  });
+  const prepareRes = await prepareCommitIndexAsync(ctx, repoRoot, selections, stagedSaverStrategy, dependencies);
   if (!prepareRes.ok) return { ok: false, error: prepareRes.error };
 
   const preparedIndex = prepareRes.state;
@@ -703,17 +692,9 @@ async function executeSingleCommitWorkflowAsync<GitCtx, GitExecResult extends { 
         await fsp.rm(messageFile, { force: true });
       } catch {}
     }
-    const restoreRes = commitSucceeded
-      ? await restorePreparedCommitIndexAsync(ctx, repoRoot, preparedIndex, {
-          runGitSpawnAsync: dependencies.runGitSpawnAsync,
-          runGitExecAsync: dependencies.runGitExecAsync,
-          toGitErrorMessage: dependencies.toGitErrorMessage,
-        }, "success")
-      : await restorePreparedCommitIndexAsync(ctx, repoRoot, preparedIndex, {
-          runGitSpawnAsync: dependencies.runGitSpawnAsync,
-          runGitExecAsync: dependencies.runGitExecAsync,
-          toGitErrorMessage: dependencies.toGitErrorMessage,
-        }, "failure");
+    const restoreRes = await restorePreparedCommitIndexAsync(
+      ctx, repoRoot, preparedIndex, dependencies, commitSucceeded ? "success" : "failure",
+    );
     if (!restoreRes.ok) restoreFailedMessage = String(restoreRes.error || "未知错误");
     await cleanupPreparedCommitIndexAsync(preparedIndex);
   }

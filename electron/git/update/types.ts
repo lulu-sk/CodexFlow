@@ -693,7 +693,7 @@ export type GitUpdateRootRuntime = {
   getPreferredRemoteAsync(remoteNames?: string[] | null): Promise<string>;
   resolveBranchTrackedRemoteAsync(branch: string): Promise<GitTrackedRemoteRef | null>;
   hasRemoteTrackingRefAsync(remote: string, branch: string): Promise<boolean>;
-  hasRemoteChangesAsync(upstreamRef: string): Promise<boolean>;
+  checkUpdateNeededAsync(upstreamRef: string, method: GitUpdateMethod): Promise<{ ok: true; needed: boolean } | { ok: false; error: string }>;
   resolvePullUpdateMethodAsync(payload: any): Promise<GitUpdateMethodResolution>;
 };
 

@@ -1,11 +1,12 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import { execGitAsync } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
 import { DEFAULT_CHANGE_LIST_ID } from "./changelists";
+import { buildGitCapabilityState } from "./git-capabilities";
 
 /**
  * 在指定仓库执行 Git 命令，失败时抛出带 stderr 的断言，便于快速定位测试问题。
@@ -63,6 +64,65 @@ async function createRepoWithRemoteAsync(prefix: string): Promise<{
 }
 
 describe("commit panel integration", () => {
+  it("同一工作树不会同时提交，关联工作树仍可独立提交", async () => {
+    const repo = await createRepoAsync("codexflow-overlapping-commit-");
+    const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-overlapping-commit-user-"));
+    const linked = path.join(userDataPath, "linked");
+    const entered = path.join(repo, ".git", "commit-hook-entered");
+    const release = path.join(repo, ".git", "commit-hook-release");
+    /** 从工作台公共入口提交指定文件。 */
+    const submit = (repoPath: string, file: string) => dispatchGitFeatureAction({
+      action: "commit.create",
+      payload: { repoPath, message: `update ${file}`, files: [file] },
+      userDataPath,
+    });
+    let first: ReturnType<typeof submit> | undefined;
+    try {
+      await fsp.writeFile(path.join(repo, "a.txt"), "base\n");
+      await fsp.writeFile(path.join(repo, "b.txt"), "base\n");
+      await gitAsync(repo, ["add", "."]);
+      await gitAsync(repo, ["commit", "-m", "base"]);
+      await gitAsync(repo, ["worktree", "add", "-b", "linked", linked]);
+      await fsp.writeFile(path.join(repo, "a.txt"), "first\n");
+      await fsp.writeFile(path.join(repo, "b.txt"), "second\n");
+      await fsp.writeFile(path.join(linked, "a.txt"), "linked\n");
+      const hook = path.join(repo, ".git", "hooks", "pre-commit");
+      await fsp.writeFile(hook, [
+        "#!/bin/sh",
+        "[ -d .git ] || exit 0",
+        "touch .git/commit-hook-entered",
+        "n=0",
+        "while [ \"$n\" -lt 300 ]; do",
+        "  [ -f .git/commit-hook-release ] && exit 0",
+        "  n=$((n+1)); sleep .05",
+        "done",
+        "exit 1",
+      ].join("\n") + "\n", "utf8");
+      await fsp.chmod(hook, 0o755);
+
+      first = submit(repo, "a.txt");
+      await vi.waitFor(() => fsp.access(entered), { timeout: 10_000 });
+      const duplicate = await submit(repo, "b.txt");
+      expect(duplicate).toMatchObject({ ok: false, error: "此工作树正在提交，请稍后重试" });
+      const independent = await submit(linked, "a.txt");
+      expect(independent.ok, independent.error).toBe(true);
+      await fsp.writeFile(release, "");
+      const submitted = await first;
+      expect(submitted.ok, submitted.error).toBe(true);
+      expect(await gitAsync(repo, ["show", "HEAD:a.txt"])).toBe("first\n");
+      expect(await gitAsync(repo, ["show", "HEAD:b.txt"])).toBe("base\n");
+      expect(await gitAsync(repo, ["show", ":b.txt"])).toBe("base\n");
+      expect(await fsp.readFile(path.join(repo, "b.txt"), "utf8")).toBe("second\n");
+    } finally {
+      if (first) {
+        await fsp.writeFile(release, "");
+        await first;
+      }
+      await fsp.rm(userDataPath, { recursive: true, force: true });
+      await fsp.rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
   it.each(["index-info", "reset-add"])(
     "只提交选中的字面文件名，并按 %s 保留其他文件的原始暂存内容",
     async (stagedSaverStrategy) => {
@@ -1123,12 +1183,13 @@ describe("commit panel integration", () => {
   );
 
   it(
-    "changes.conflictResolver.apply 批量采用所选版本时保留未选文件的冲突",
+    "changes.conflictResolver.apply 混合采用内容和删除版本时保留未选文件的冲突",
     async () => {
       const repo = await createRepoAsync("codexflow-commit-panel-");
       const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-commit-panel-user-"));
       const selected = ["v[1].txt", "b.txt"];
-      const all = [...selected, "v1.txt"];
+      const removed = "remove-on-feature.txt";
+      const all = [...selected, removed, "v1.txt"];
       try {
         for (const file of all) await fsp.writeFile(path.join(repo, file), "base\n", "utf8");
         await gitAsync(repo, ["add", "-A"]);
@@ -1137,6 +1198,7 @@ describe("commit panel integration", () => {
 
         await gitAsync(repo, ["checkout", "-b", "feature/conflict-batch"]);
         for (const file of all) await fsp.writeFile(path.join(repo, file), "feature\n", "utf8");
+        await gitAsync(repo, ["rm", "-f", "--", removed]);
         await gitAsync(repo, ["commit", "-am", "feature change"]);
 
         await gitAsync(repo, ["checkout", defaultBranch]);
@@ -1151,13 +1213,15 @@ describe("commit panel integration", () => {
 
         const applyRes = await dispatchGitFeatureAction({
           action: "changes.conflictResolver.apply",
-          payload: { repoPath: repo, paths: selected, side: "ours" },
+          payload: { repoPath: repo, paths: [...selected, removed], side: "theirs" },
           userDataPath,
         });
         expect(applyRes.ok).toBe(true);
-        expect(applyRes.data?.appliedPaths).toEqual(selected);
+        expect(applyRes.data?.appliedPaths).toEqual([...selected, removed]);
 
-        for (const file of selected) expect(await fsp.readFile(path.join(repo, file), "utf8")).toBe("main\n");
+        for (const file of selected) expect(await fsp.readFile(path.join(repo, file), "utf8")).toBe("feature\n");
+        await expect(fsp.stat(path.join(repo, removed))).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await gitAsync(repo, ["diff", "--cached", "--name-status", "--", removed])).toBe(`D\t${removed}\n`);
         expect(await fsp.readFile(path.join(repo, "v1.txt"), "utf8")).toContain("<<<<<<<");
 
         const statusRes = await dispatchGitFeatureAction({
@@ -2192,6 +2256,31 @@ describe("commit panel integration", () => {
     },
     { timeout: 90_000 },
   );
+
+  it("只提示 Git 版本实际启用的配置式提交钩子", async () => {
+    const repo = await createRepoAsync("codexflow-configured-hooks-");
+    const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-configured-hooks-user-"));
+    /** 读取偏好接口采用的提交钩子状态。 */
+    const hasHooks = async (): Promise<boolean> => {
+      const result = await dispatchGitFeatureAction({ action: "commit.preferences.get", payload: { repoPath: repo }, userDataPath });
+      expect(result.ok, result.error).toBe(true);
+      return result.data?.commitHooks?.available;
+    };
+    try {
+      const supported = buildGitCapabilityState(await gitAsync(repo, ["version"])).configuredHooksSupported;
+      await gitAsync(repo, ["config", "hook.check.command", "true"]);
+      await gitAsync(repo, ["config", "--add", "hook.check.event", "pre-commit"]);
+      expect(await hasHooks()).toBe(supported);
+      await gitAsync(repo, ["config", "--add", "hook.check.event", ""]);
+      expect(await hasHooks()).toBe(false);
+      await gitAsync(repo, ["config", "--add", "hook.check.event", "commit-msg"]);
+      await gitAsync(repo, ["config", "hook.check.enabled", "false"]);
+      expect(await hasHooks()).toBe(false);
+    } finally {
+      await fsp.rm(repo, { recursive: true, force: true });
+      await fsp.rm(userDataPath, { recursive: true, force: true });
+    }
+  }, 60_000);
 
   it(
     "commit.create 在启用将文件移动单独提交时应先提交文件移动，再提交剩余改动",

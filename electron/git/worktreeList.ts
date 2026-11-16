@@ -12,8 +12,8 @@ export type WorktreeListEntry = {
   detached?: boolean;
   /** 是否被锁定（git worktree lock） */
   locked?: boolean;
-  /** 是否标记 prune（不常见） */
-  prune?: boolean;
+  /** 登记仍在，但工作树目录已失效。 */
+  prunable?: boolean;
 };
 
 /**
@@ -62,8 +62,8 @@ export function parseWorktreeListPorcelain(stdout: string): WorktreeListEntry[] 
       cur.locked = true;
       continue;
     }
-    if (key === "prune") {
-      cur.prune = true;
+    if (key === "prunable") {
+      cur.prunable = true;
       continue;
     }
   }

@@ -6,7 +6,7 @@ import { promises as fsp } from "node:fs";
 import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync } from "./exec";
+import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, type GitExecResult } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { parseWorktreeListPorcelain } from "./worktreeList";
 import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
@@ -162,6 +162,12 @@ export type RemoveWorktreeRequest = {
   forceDeleteBranch?: boolean;
   /** 当 worktree 不干净时是否强制移除（可能造成未提交修改丢失） */
   forceRemoveWorktree?: boolean;
+  /** Git 面板进行强制移除时需要带回预检读出的工作树身份。 */
+  forceIdentity?: string;
+  /** Git 面板只能移除当前仓库内的其他工作树。 */
+  repoRoot?: string;
+  /** 可选的删除命令执行器，用于保留调用方的控制台和取消能力。 */
+  runRemoveAsync?: (argv: string[], timeoutMs: number) => Promise<GitExecResult>;
 };
 
 export type RemoveWorktreeResult = {
@@ -172,6 +178,7 @@ export type RemoveWorktreeResult = {
   needsForceDeleteBranch?: boolean;
   /** worktree 不干净需要强确认 */
   needsForceRemoveWorktree?: boolean;
+  forceIdentity?: string;
   error?: string;
 };
 
@@ -1948,6 +1955,13 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
   });
 }
 
+/** 读取独立工作树的登记文件身份，区分同一路径后来新建的工作树。 */
+async function readWorktreeRemovalIdentityAsync(worktreePath: string): Promise<string | undefined> {
+  const entry = await fsp.lstat(path.join(worktreePath, ".git"), { bigint: true }).catch(() => undefined);
+  if (!entry?.isFile()) return undefined;
+  return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}:${entry.ctimeNs}`;
+}
+
 /**
  * 删除 worktree（git worktree remove）并按需删除分支（未合并需强确认）。
  */
@@ -1955,6 +1969,13 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
   const wt = toFsPathAbs(req.worktreePath);
   const key = toFsPathKey(wt);
   if (!key) return { ok: false, removedWorktree: false, removedBranch: false, error: "missing worktreePath" };
+  const panelRepoKey = req.repoRoot ? toFsPathKey(req.repoRoot) : "";
+  if (panelRepoKey === key) return { ok: false, removedWorktree: false, removedBranch: false, error: "无法移除当前工作树" };
+  const identity = panelRepoKey ? await readWorktreeRemovalIdentityAsync(wt) : undefined;
+  const changedError = "目标工作树已变化，请刷新后重新确认";
+  if (panelRepoKey && (!identity || (req.forceRemoveWorktree && req.forceIdentity !== identity))) {
+    return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
+  }
 
   // 幂等/防重：同一路径同时只允许一个删除任务执行
   const existing = removeWorktreeTaskByPathKey.get(key);
@@ -1962,12 +1983,15 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
 
   const task = (async (): Promise<RemoveWorktreeResult> => {
     const gitPath = req.gitPath;
-    const meta = getWorktreeMeta(wt);
+    const meta = !req.repoRoot || req.deleteBranch ? getWorktreeMeta(wt) : null;
     const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
     if (!linked.ok) return { ok: false, removedWorktree: false, removedBranch: false, error: linked.error };
-    const { repoMainPath } = pickRepoMainPathFromSnapshot({
+    if (panelRepoKey && !linked.snapshot.worktrees.some((entry) => toFsPathKey(entry.worktree) === panelRepoKey)) {
+      return { ok: false, removedWorktree: false, removedBranch: false, error: "目标工作树不属于当前仓库，请刷新后重试" };
+    }
+    const repoMainPath = req.repoRoot || pickRepoMainPathFromSnapshot({
       snapshot: linked.snapshot, branch: meta?.baseBranch, fallbackPath: meta?.repoMainPath,
-    });
+    }).repoMainPath;
 
     // 删除前只采用 Git 当前登记的分支，避免分离状态误删元数据里的旧分支。
     const entry = linked.snapshot.worktrees.find((item) => toFsPathKey(item.worktree) === key);
@@ -2011,6 +2035,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
         removedBranch: false,
         needsForceRemoveWorktree,
         needsForceDeleteBranch,
+        forceIdentity: needsForceRemoveWorktree ? identity : undefined,
       };
     }
     // 大仓库/大工作区删除可能很慢（主要耗时在目录移除），需要更长超时避免误判失败。
@@ -2021,12 +2046,17 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     // 为支持二次调用强制删分支，需要对“worktree 已不存在/未登记”的错误做幂等处理。
     let removedWorktree = false;
     const rmArgv = ["-C", repoMainPath, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
-    const rm = await spawnGitAsync({ gitPath, argv: rmArgv, timeoutMs: removeTimeoutMs });
+    if (panelRepoKey && req.forceRemoveWorktree && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
+      return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
+    }
+    const rm = req.runRemoveAsync
+      ? await req.runRemoveAsync(rmArgv, removeTimeoutMs)
+      : await spawnGitAsync({ gitPath, argv: rmArgv, timeoutMs: removeTimeoutMs });
     if (!rm.ok) {
       const msg = rm.stderr.trim() || rm.error || "git worktree remove failed";
       // 常见：worktree 有未提交修改，需要 --force
       if (!req.forceRemoveWorktree && /not clean|contains modified|modified files/i.test(msg)) {
-        return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, error: msg };
+        return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, forceIdentity: identity, error: msg };
       }
       // 若工作树已解绑，只继续处理分支，避免误删留在原路径的其他文件。
       const alreadyGone = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
