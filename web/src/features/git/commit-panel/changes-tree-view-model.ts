@@ -386,6 +386,7 @@ type MutableCommitTreeNode = {
   stableId: string;
   name: string;
   fullPath: string;
+  workspaceRelativePath?: string;
   kind: CommitTreeNode["kind"];
   entry?: GitStatusEntry;
   children: Map<string, MutableCommitTreeNode>;
@@ -402,6 +403,7 @@ function createMutableHelperNode(args: {
   stableId: string;
   name: string;
   fullPath: string;
+  workspaceRelativePath?: string;
   kind: CommitTreeNode["kind"];
   repositoryId?: string;
   moduleId?: string;
@@ -411,6 +413,7 @@ function createMutableHelperNode(args: {
     stableId: args.stableId,
     name: args.name,
     fullPath: args.fullPath,
+    workspaceRelativePath: args.workspaceRelativePath,
     kind: args.kind,
     children: new Map<string, MutableCommitTreeNode>(),
     filePaths: [],
@@ -589,6 +592,7 @@ export function buildCommitTree(
             stableId: `${keyPrefix}:${entry.changeListId || "none"}:${currentPath}`,
             name: part,
             fullPath: currentPath,
+            workspaceRelativePath: stripPrefix ? `${stripPrefix}/${currentPath}` : undefined,
             kind: "directory",
             repositoryId: entry.repositoryId,
             moduleId: entry.moduleId,
@@ -637,6 +641,7 @@ export function buildCommitTree(
         stableId: node.stableId,
         name: node.name,
         fullPath: node.fullPath,
+        workspaceRelativePath: node.workspaceRelativePath,
         isFile: false,
         count: fileCount,
         fileCount,

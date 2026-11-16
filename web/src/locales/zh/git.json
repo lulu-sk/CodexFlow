@@ -1678,6 +1678,7 @@
         "showDiff": "显示差异",
         "showInStandaloneDiff": "在独立差异视图中显示",
         "jumpToSource": "跳转到源(J)",
+        "openFileLocation": "打开文件所在位置",
         "delete": "删除(D)...",
         "addToVcs": "添加到版本控制",
         "ignore": "忽略",

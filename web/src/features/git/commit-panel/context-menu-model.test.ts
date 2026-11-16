@@ -31,10 +31,11 @@ describe("commit tree context menu model", () => {
         canEditList: true,
       },
       singleSelection: true,
+      showFileLocation: true,
     });
 
     expect(flattenMenuIds(sections)).toEqual([
-      ["commitFile", "rollback", "move", "showDiff", "showStandaloneDiff", "editSource"],
+      ["commitFile", "rollback", "move", "showDiff", "showStandaloneDiff", "editSource", "openFileLocation"],
       ["delete"],
       ["newChangelist", "removeChangelist", "editChangelist"],
       ["createPatch", "copyPatch", "shelve"],

@@ -18139,6 +18139,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         localChangesConfig,
       });
       const singleTreeSelection = menuCommitSelectionSnapshot.selectedRowKeys.length === 1;
+      const locationNode = singleTreeSelection ? menuCommitSelectionSnapshot.selectedSingleNode : null;
+      const locationPath = locationNode?.isFile || locationNode?.kind === "directory"
+        ? toRepoAbsolutePath(locationNode.workspaceRelativePath ?? locationNode.fullPath)
+        : "";
       const showAddToVcsAction = selectionContext.canAddToVcs || (
         singleTreeSelection
         && !!menuCommitSelectionSnapshot.selectedSingleNode
@@ -18167,7 +18171,21 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           selectedNodeKind: menuCommitSelectionSnapshot.selectedSingleNode?.kind,
         }),
         showEditSource: selectionContext.navigatablePaths.length > 0,
+        showFileLocation: !!locationPath,
       });
+      /** 在系统文件管理器中定位文件，或直接打开选中的目录。 */
+      const openChangeLocationAsync = async (): Promise<void> => {
+        if (!locationPath) return;
+        setMenu(null);
+        try {
+          const result = locationNode?.isFile
+            ? await window.host.utils.showInFolder(locationPath)
+            : await window.host.utils.openPath(locationPath);
+          if (!result?.ok) setError(getErrorText(result?.error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
+        } catch (error) {
+          setError(getErrorText(error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
+        }
+      };
       /**
        * 把提交树共享菜单模型渲染成具体菜单项，统一承接 参考实现提交工具窗口层级与当前产品豁免映射。
        */
@@ -18213,6 +18231,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         }
         if (node.id === "editSource") {
           return <ContextMenuItem key="source" label={gt("workbench.changes.context.jumpToSource", "跳转到源(J)")} disabled={node.disabled} shortcut={node.shortcut} title={node.title} onClick={() => { runMenuChangeAction("editSource"); }} />;
+        }
+        if (node.id === "openFileLocation") {
+          return <ContextMenuItem key="open-file-location" label={gt("workbench.changes.context.openFileLocation", "打开文件所在位置")} onClick={() => { void openChangeLocationAsync(); }} />;
         }
         if (node.id === "delete") {
           return <ContextMenuItem key="delete" label={gt("workbench.changes.context.delete", "删除(D)...")} disabled={node.disabled} shortcut={node.shortcut} title={node.title} onClick={() => { runMenuChangeAction("delete"); }} />;

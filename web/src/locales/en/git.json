@@ -1678,6 +1678,7 @@
         "showDiff": "Show Diff",
         "showInStandaloneDiff": "Show in Standalone Diff",
         "jumpToSource": "Jump to Source",
+        "openFileLocation": "Open File Location",
         "delete": "Delete...",
         "addToVcs": "Add to VCS",
         "ignore": "Ignore",
