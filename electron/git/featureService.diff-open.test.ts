@@ -54,6 +54,45 @@ async function writeFileAsync(repo: string, relativePath: string, content: strin
 }
 
 describe("featureService diff.openPath", () => {
+  it("差异、补丁和外部打开按原始文件名区分相似路径", async () => {
+    const fixture = await createRepoFixture("codexflow-git-diff-exact-path");
+    try {
+      const selected = " report[1].txt";
+      const otherPaths = ["report[1].txt", " report1.txt"];
+      await writeFileAsync(fixture.repo, selected, "selected base\n");
+      for (const other of otherPaths) await writeFileAsync(fixture.repo, other, "other base\n");
+      await gitAsync(fixture.repo, ["add", "--all"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "base"]);
+      await writeFileAsync(fixture.repo, selected, "selected committed\n");
+      await gitAsync(fixture.repo, ["commit", "-am", "selected change"]);
+      const hash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+      await writeFileAsync(fixture.repo, selected, "selected working\n");
+      for (const other of otherPaths) await writeFileAsync(fixture.repo, other, "other changed\n");
+      const payload = { repoPath: fixture.repo, path: selected, mode: "working" };
+      const request = { userDataPath: fixture.userDataPath, payload };
+
+      const diff = await dispatchGitFeatureAction({ ...request, action: "diff.get" });
+      expect(diff.ok, diff.error).toBe(true);
+      expect(diff.data?.rightText).toContain("selected working");
+      expect(diff.data?.patch).not.toContain("other changed");
+
+      const patch = await dispatchGitFeatureAction({ ...request, action: "diff.patch" });
+      expect(patch.ok, patch.error).toBe(true);
+      expect(patch.data?.patch).toContain("+selected working");
+      expect(patch.data?.patch).not.toContain("other changed");
+
+      const opened = await dispatchGitFeatureAction({ ...request, action: "diff.openPath" });
+      expect(opened.ok, opened.error).toBe(true);
+      expect(await fsp.readFile(opened.data?.path, "utf8")).toContain("selected working");
+
+      const revision = await dispatchGitFeatureAction({ ...request, action: "diff.openPath", payload: { ...payload, mode: "commit", hash } });
+      expect(revision.ok, revision.error).toBe(true);
+      expect(await fsp.readFile(revision.data?.path, "utf8")).toContain("selected committed");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
   it("编辑窗口不能把非 UTF-8 本地文件改写成带替代字符的文本", async () => {
     const fixture = await createRepoFixture("codexflow-git-diff-original-bytes");
     try {

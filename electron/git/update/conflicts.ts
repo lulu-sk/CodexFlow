@@ -186,6 +186,8 @@ function isGitApplyNoiseLine(raw: string): boolean {
  * 从 Git 错误输出的路径行中提取文件列表，兼容多列空格分隔、制表符分隔，以及 IDEA 已覆盖的“前导双空格 + 单行多文件”旧格式。
  */
 function extractPathCandidatesFromLine(raw: string): string[] {
+  // Git 用一个制表符缩进每个文件名，其余空白属于路径。
+  if (raw.startsWith("\t")) return raw.length > 1 ? [decodeGitEscapedPath(raw.slice(1))] : [];
   const line = normalizeCommandOutputLine(raw);
   if (!line) return [];
   if (/^\s{2,}\S/.test(String(raw || ""))) {
@@ -234,7 +236,7 @@ function collectPatternProblemFiles(lines: string[], patterns?: RegExp[]): strin
     for (const pattern of patterns) {
       const matched = normalized.match(pattern);
       if (!matched?.[1]) continue;
-      files.add(normalizeCommandOutputLine(matched[1]));
+      files.add(matched[1]);
     }
   }
   return Array.from(files);
@@ -319,7 +321,7 @@ export function buildOperationProblemFromFileList(
   },
 ): GitUpdateOperationProblem {
   const files = Array.isArray(fileList.files)
-    ? Array.from(new Set(fileList.files.map((filePath) => String(filePath || "").trim()).filter(Boolean)))
+    ? Array.from(new Set(fileList.files.filter(Boolean)))
     : [];
   return {
     operation: fileList.operation,

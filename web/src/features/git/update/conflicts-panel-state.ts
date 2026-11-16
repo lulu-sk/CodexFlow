@@ -67,7 +67,7 @@ function buildConflictSignature(entries: GitStatusEntry[]): string {
   return entries
     .map((entry) => {
       const repoRoot = String(entry.repositoryRoot || "").trim().replace(/\\/g, "/");
-      const path = String(entry.path || "").trim().replace(/\\/g, "/");
+      const path = entry.path;
       const state = String(entry.conflictState || "").trim();
       return `${repoRoot}\u0000${path}\u0000${state}`;
     })

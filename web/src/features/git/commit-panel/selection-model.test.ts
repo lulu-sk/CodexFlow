@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { buildCommitTree, formatCommitNodeTextForDisplay, getCommitNodeTextPresentation } from "./changes-tree-view-model";
 import {
   buildCommitMenuSelectionSnapshot,
   buildCommitRenderRowMap,
@@ -59,6 +60,19 @@ function createRowMap(rows: Array<{ key: string; node?: CommitTreeNode; changeLi
 }
 
 describe("commit panel selection model", () => {
+  it("树选择和重新定位不会把带前导空格的文件切换到另一个文件", () => {
+    const nodes = buildCommitTree(["a.txt", " a.txt"].map((path) => ({
+      path, x: ".", y: "M", staged: false, unstaged: true, untracked: false, ignored: false,
+      renamed: false, deleted: false, statusText: "已修改", changeListId: "default",
+    })), "test", true);
+    const nodeMap = new Map(nodes.map((node) => [node.key, node]));
+    expect(nodeMap.size).toBe(2);
+    expect(new Set(nodes.map((node) => formatCommitNodeTextForDisplay(getCommitNodeTextPresentation(node)))))
+      .toEqual(new Set(["a.txt", '\" a.txt\"']));
+    const selection = selectCommitNodeByPath({ path: " a.txt", nodeMap });
+    expect(resolveExactlySelectedChangePaths(selection.map((key) => `node:${key}`), nodeMap)).toEqual([" a.txt"]);
+  });
+
   it("按路径恢复选择时应优先回到正确 changelist 节点", () => {
     const nodeMap = new Map<string, CommitTreeNode>([
       ["one", {

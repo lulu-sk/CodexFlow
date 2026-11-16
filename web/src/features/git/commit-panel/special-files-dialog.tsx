@@ -16,7 +16,7 @@ import { SPECIAL_FILES_ROW_HEIGHT } from "./config";
 import { normalizeCommitGroupingKeys } from "./config";
 import { resolveCommitTreeLocationTarget, type GitFileLocationTarget } from "./context-menu-model";
 import { buildSpecialFilesDataSnapshot } from "./data-context";
-import { buildCommitTree } from "./changes-tree-view-model";
+import { buildCommitTree, formatCommitNodeTextForDisplay } from "./changes-tree-view-model";
 import { buildCommitTreeCopyText, findCommitSpeedSearchMatch } from "./tree-interactions";
 import type { CommitPanelRenderRow, CommitSpecialFilesDialogKind } from "./types";
 
@@ -81,8 +81,7 @@ function resolveBrowseSelectedPaths(
   for (const row of rows) {
     if (!selectedKeySet.has(row.node.key)) continue;
     for (const one of row.node.filePaths) {
-      const cleanPath = String(one || "").trim();
-      if (cleanPath) pathSet.add(cleanPath);
+      if (one) pathSet.add(one);
     }
   }
   return Array.from(pathSet);
@@ -99,7 +98,7 @@ function resolveBrowseExactlySelectedPaths(
   const pathSet = new Set<string>();
   for (const row of rows) {
     if (!selectedKeySet.has(row.node.key) || !row.node.isFile) continue;
-    const cleanPath = String(row.node.filePaths[0] || "").trim();
+    const cleanPath = row.node.filePaths[0];
     if (cleanPath) pathSet.add(cleanPath);
   }
   return Array.from(pathSet);
@@ -856,7 +855,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                           locationTarget: resolveCommitTreeLocationTarget(row.node),
                         });
                       }}
-                      title={row.node.fullPath}
+                      title={formatCommitNodeTextForDisplay(row.node.fullPath)}
                     >
                       {row.node.isFile ? (
                         <>
@@ -879,7 +878,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                           <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)]" />
                         </>
                       )}
-                      <span className="min-w-0 flex-1 truncate">{row.node.name}</span>
+                      <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-pre">{formatCommitNodeTextForDisplay(row.node.name)}</span>
                       {!row.node.isFile ? <span className="text-[10px] text-[var(--cf-text-secondary)]">{gt("details.browser.tree.nodeFileCount", "{{count}} 个文件", { count: row.node.count })}</span> : null}
                     </div>
                   );

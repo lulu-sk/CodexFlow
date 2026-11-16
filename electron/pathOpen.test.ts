@@ -16,4 +16,9 @@ describe("normalizePathOpenCandidate", () => {
     expect(normalizePathOpenCandidate("/G:/Unity/Project/file.cs", "linux"))
       .toBe("/G:/Unity/Project/file.cs");
   });
+
+  it("保留绝对路径中文件名首尾的空格", () => {
+    expect(normalizePathOpenCandidate("/repo/ sample.txt ", "linux")).toBe("/repo/ sample.txt ");
+    expect(normalizePathOpenCandidate("/C:/repo/ sample.txt ", "win32")).toBe("C:\\repo\\ sample.txt ");
+  });
 });

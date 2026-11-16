@@ -31,7 +31,25 @@
 
 验证：后端和前端 Git 全套 134 个测试文件、897 项通过；修订校验和草稿收尾后，相关 5 个文件、84 项再跑通过。前端、主进程类型检查和国际化检查均通过。
 
-已知范围：固定推送地址需要 Git 2.46 或更高；已知不支持的版本不显示强推，普通推送仍可用。最后一次核对后若其他进程恰好写入 Git 地址重写规则，或连接遭遇网络、服务器重定向，应用层无法把这些动作和 Git 推送锁在一起。变基和冲突也有写入前最后一次核验与实际 Git 操作之间的窗口。另有一个已证实的通用路径问题：文件名 ` a.txt` 和 `a.txt` 同时存在时，现有选择模型和部分后端入口会移除前导空格，暂存或恢复可能指错文件。这涉及[前端选择](../web/src/features/git/commit-panel/selection-model.ts)和[后端路径解析](../electron/git/featureService.ts)，本轮的批量参数改动未覆盖通用路径身份。本次验证覆盖 Git 自动回归和临时仓库，未做桌面逐按钮验收。
+上轮记录的边界：固定推送地址需要 Git 2.46 或更高；已知不支持的版本不显示强推，普通推送仍可用。应用层无法把外部改写地址规则、网络重定向和 Git 操作锁在一起。上轮还留下一个已证实的路径问题：` a.txt` 和 `a.txt` 同时存在时，选择或路径解析可能去掉前导空格。后续对这些问题的处理见下一节。上轮验证覆盖 Git 自动回归和临时仓库，未做桌面逐按钮验收。
+
+## 最后审查后的修复
+
+| 范围 | 上游代码证据 | CodexFlow 修复位置 |
+|---|---|---|
+| 内置变基 | [GitInteractiveRebaseUsingLog](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/plugins/git4idea/backend/src/rebase/interactive/GitInteractiveRebaseUsingLog.kt#L167) 逐项核对 Git 生成的清单 | [变基编辑脚本](../electron/git/featureService.ts) 核对 Git 启动时的分支、提交和原生指令，过期就退出；启用保留合并历史时交给 Git 原生编辑器 |
+| 工作树快进与菜单 | [GitBranchActionsUtil](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/plugins/git4idea/backend/src/ui/branch/GitBranchActionsUtil.kt#L163) 使用服务器上的真实跟踪分支 | [工作树快进](../electron/git/featureService.ts) 从发起仓库抓取到本次专用引用，只合并抓到的提交；没有获取映射时读取明确配置的远端分支；[菜单](../web/src/features/git/git-workbench.tsx) 优先可用工作树 |
+| 重置与普通更新 | [GitResetUpdater](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/plugins/git4idea/backend/src/update/GitResetUpdater.kt#L36) 比较两端提交号 | [更新编排](../electron/git/update/orchestrator.ts) 和[重置执行](../electron/git/update/updaters/reset.ts) 核对已确认的分支、提交和远端；普通合并和变基使用完整的远端跟踪引用 |
+| 推送与静默认证 | [推送租约](https://github.com/JetBrains/intellij-community/commit/9ae196806526) 使用用户所见的远端提交；[认证管理](https://github.com/JetBrains/intellij-community/blob/36dd5f72226c464335d7c4e7427efe2ec074af18/plugins/git4idea/backend/src/commands/GitHandlerAuthenticationManager.java#L181) 分开处理连接配置与交互 | [推送服务](../electron/git/featureService.ts) 按服务器真实分支推送，拒绝旧预览，允许用已有提交建立远端新分支；在 Git 支持时也固定已确认的普通推送地址。[执行器](../electron/git/exec.ts) 保留受支持的自定义 SSH 连接参数 |
+| 单文件冲突 | [冲突选边](https://github.com/JetBrains/intellij-community/commit/36f365c052f9) 按实际冲突类型处理 | [冲突校验](../electron/git/commitPanel/conflictMerge.ts) 绑定具体操作和文件状态；暂存失败时提示写入已完成，并能重试 |
+| 提交、草稿和钩子 | [提交防重](https://github.com/JetBrains/intellij-community/commit/7ea363442d69)、[列表草稿](https://github.com/JetBrains/intellij-community/commit/e287c8611fda)、[验证钩子](https://github.com/JetBrains/intellij-community/commit/3ae132886ad8) | [提交服务](../electron/git/featureService.ts) 按真实暂存区防重；[草稿](../web/src/features/git/git-workbench.tsx) 保留未成功写入的内容并重试；[钩子检测](../electron/git/commitPanel/preferences.ts) 只显示开关实际能跳过的钩子 |
+| 文件名与旧版 Git | [批量字面路径](https://github.com/JetBrains/intellij-community/commit/ba5c1d26d79d)、[Git 2.29 获取参数](https://github.com/git/git/blob/v2.29.0/Documentation/RelNotes/2.29.0.txt#L47)、[Git 2.30 修订参数](https://github.com/git/git/blob/v2.30.0/Documentation/RelNotes/2.30.0.txt#L74) | [状态和路径](../electron/git/featureService.ts) 与[提交选区](../web/src/features/git/commit-panel/selection-model.ts) 保留文件名空格；旧版 Git 使用兼容的修订校验，定向获取按版本提示 |
+
+暂存、恢复、回滚、删除、冲突处理和差异入口保留文件名空格；改动树和特殊文件窗口也能区分这些条目。删除先检查整批目标的父目录，避免误穿过目录链接；直接选中链接时只移除链接。回归用两个同名但空格不同的文件核对了内容、暂存区和实际删除结果。
+
+性能改动复用同一份提交选区，保持原有去重顺序；更新执行不再构建界面预览，提交后推送先检查是否能推。完整推送预览最多为 80 个提交读取文件差异，现在通常只启动一次 Git；用例核对了重命名、空提交、顺序和文件名。仓库状态的三个内部路径合为一次查询；冲突列表一次读取索引，写前用状态和摘要校验，无须再次读取三份文件内容。本机对照中，2,000 个路径的选区解析从约 5 秒降到约 5 毫秒，解析结果相同；已同步的单仓更新从 44 条 Git 命令减到 18 条，仍返回已是最新且提交号未变。
+
+定稿后，前后端 Git 全套加系统路径打开用例共 135 个文件、937 项全部通过。前后端类型检查、国际化和差异检查均通过。需要设置上游时，普通推送在启动前复核分支提交；旧 Git 无法固定推送地址时也会复核地址。这些复核无法与外部 Git 进程的操作锁在一起。未做桌面手工验收、真实远端认证或 macOS/Linux 字面反斜杠文件名验证。
 
 ## 不推荐跟进
 

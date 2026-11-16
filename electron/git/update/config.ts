@@ -807,14 +807,11 @@ async function resolveBranchDefaultMethodAsync(
   };
 }
 
-/**
- * 汇总 payload 覆盖项、持久化设置与 Git config，得到本次 Update Project 的生效选项快照。
- */
-export async function getUpdateOptionsSnapshotAsync(
+/** 读取执行所需选项，不构建界面预览或扫描仓库。 */
+export function readUpdateExecutionOptions(
   runtime: GitUpdateConfigRuntime,
   payload?: any,
-): Promise<GitUpdateOptionsSnapshot> {
-  const repoRoot = toFsPathAbs(runtime.repoRoot) || runtime.repoRoot;
+) {
   const storedOptions = loadStoredGitUpdateOptions(runtime);
   const pullOptions = resolvePayloadPullOptions(payload) || normalizeGitPullOptions(storedOptions.pull);
   const payloadOptions = resolvePayloadUpdateOptions(payload);
@@ -835,6 +832,23 @@ export async function getUpdateOptionsSnapshotAsync(
     scope: scopeOptions,
     pull: pullOptions,
   };
+  const methodResolution: GitUpdateMethodResolution = {
+    selectedMethod,
+    selectionSource: payloadOptions.selectionSource,
+    resolvedMethod: selectedMethod,
+    resolvedSource: "explicit",
+    saveChangesPolicy,
+  };
+  return { options, methodResolution };
+}
+
+/** 补齐更新设置界面使用的 Git 信息和多仓预览。 */
+export async function getUpdateOptionsSnapshotAsync(
+  runtime: GitUpdateConfigRuntime,
+  payload?: any,
+): Promise<GitUpdateOptionsSnapshot> {
+  const repoRoot = toFsPathAbs(runtime.repoRoot) || runtime.repoRoot;
+  const { options, methodResolution } = readUpdateExecutionOptions(runtime, payload);
   const headInfo = await getHeadInfoAsync(runtime, repoRoot);
   const currentBranch = String(headInfo.branch || "").trim() || undefined;
   const currentTrackedRemote = currentBranch
@@ -845,10 +859,7 @@ export async function getUpdateOptionsSnapshotAsync(
   return {
     options,
     methodResolution: {
-      selectedMethod,
-      selectionSource: payloadOptions.selectionSource,
-      resolvedMethod: selectedMethod,
-      resolvedSource: "explicit",
+      ...methodResolution,
       currentBranch,
       currentUpstream: currentTrackedRemote?.upstream,
       currentRemote: currentTrackedRemote?.remote,
@@ -856,9 +867,8 @@ export async function getUpdateOptionsSnapshotAsync(
       branchRebaseKey: branchDefaultResolution.branchRebaseKey,
       branchRebaseValue: branchDefaultResolution.branchRebaseValue,
       pullRebaseValue: branchDefaultResolution.pullRebaseValue,
-      saveChangesPolicy,
     },
-    scopePreview: await buildUpdateScopePreviewAsync(runtime, scopeOptions),
+    scopePreview: await buildUpdateScopePreviewAsync(runtime, options.scope),
     pullCapabilities: await detectGitPullCapabilitiesAsync(runtime, repoRoot),
   };
 }

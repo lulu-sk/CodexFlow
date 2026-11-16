@@ -65,16 +65,48 @@ function buildGitProcessEnv(): NodeJS.ProcessEnv {
 /**
  * 在标准 Git 环境基础上叠加调用方传入的环境变量。
  */
-function mergeGitProcessEnv(envPatch?: NodeJS.ProcessEnv, silentAuth?: boolean): NodeJS.ProcessEnv {
+function mergeGitProcessEnv(envPatch?: NodeJS.ProcessEnv, silentSshCommand?: string): NodeJS.ProcessEnv {
   const env = { ...buildGitProcessEnv(), ...envPatch };
-  if (silentAuth) {
+  if (silentSshCommand) {
     for (const name of Object.keys(env)) {
-      if (/^(?:GIT_ASKPASS|SSH_ASKPASS|GIT_SSH|GIT_SSH_COMMAND|GIT_SSH_VARIANT|GIT_TERMINAL_PROMPT)$/i.test(name)) delete env[name];
+      if (/^(?:GIT_ASKPASS|SSH_ASKPASS|SSH_ASKPASS_REQUIRE|GIT_SSH|GIT_SSH_COMMAND|GIT_SSH_VARIANT|GIT_TERMINAL_PROMPT)$/i.test(name)) delete env[name];
     }
     env.GIT_TERMINAL_PROMPT = "0";
-    env.GIT_SSH_COMMAND = "ssh -o BatchMode=yes";
+    env.SSH_ASKPASS_REQUIRE = "never";
+    env.GIT_SSH_COMMAND = silentSshCommand;
+    env.GIT_SSH_VARIANT = "ssh";
   }
   return env;
+}
+
+/** 保留能确认是 OpenSSH 的命令及参数；不使用可能弹窗的自定义包装程序。 */
+async function resolveSilentSshCommandAsync(opts: GitSpawnOptions, argv: string[]): Promise<string> {
+  const env = { ...process.env, ...opts.envPatch };
+  /** 兼容 Windows 环境变量名的大小写。 */
+  const envValue = (name: string) => Object.entries(env).reverse().find(([key]) => key.toUpperCase() === name)?.[1];
+  const variant = envValue("GIT_SSH_VARIANT");
+  if (variant && !/^(auto|ssh)$/i.test(variant)) return "exit 1";
+  let command = envValue("GIT_SSH_COMMAND")?.trim();
+  if (!command && argv.includes("ls-remote")) {
+    const at = argv.indexOf("ls-remote");
+    const remoteArgs = argv.slice(at + 1);
+    const separator = remoteArgs.indexOf("--");
+    const remote = separator < 0 ? "" : remoteArgs[separator + 1] || "";
+    if (!/^https?:\/\//i.test(remote)) {
+      const configured = await spawnGitAsync({
+        gitPath: opts.gitPath, cwd: opts.cwd, argv: [...argv.slice(0, at), "config", "--get", "core.sshCommand"],
+        envPatch: opts.envPatch, timeoutMs: opts.timeoutMs, signal: opts.signal,
+      });
+      if (configured.ok) command = configured.stdout.trim();
+    }
+  }
+  const executable = envValue("GIT_SSH")?.trim();
+  if (!command && executable) command = `"${executable}"`;
+  if (!command) return "ssh -o BatchMode=yes";
+  const match = /^(?:"([^"]+)"|'([^']+)'|([^\s"']+))(?=\s|$)(.*)$/.exec(command);
+  const program = (match?.[1] || match?.[2] || match?.[3] || "").split(/[\\/]/).pop() || "";
+  if (!match || !/^ssh(?:\.exe)?$/i.test(program) || /[\r\n`$;&|<>]/.test(command)) return "exit 1";
+  return `${command.slice(0, command.length - match[4].length)} -o BatchMode=yes${match[4]}`;
 }
 
 /**
@@ -175,6 +207,7 @@ function killGitChildProcessTreeBestEffort(child: ReturnType<typeof spawn> | nul
 export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResult> {
   const gitPath = String(opts?.gitPath || "").trim() || "git";
   const argv = Array.isArray(opts?.argv) ? opts.argv.map((x) => String(x)) : [];
+  const silentSshCommand = opts?.silentAuth ? await resolveSilentSshCommandAsync(opts, argv) : undefined;
   if (opts?.silentAuth) argv.unshift("-c", "credential.helper=", "-c", "core.askPass=");
   const cwd = typeof opts?.cwd === "string" && opts.cwd.trim().length > 0 ? opts.cwd : undefined;
   const timeoutMs = normalizeGitCommandTimeoutMs(opts?.timeoutMs, opts?.allowLongTimeout);
@@ -216,7 +249,7 @@ export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResul
       try {
         child = spawn(gitPath, argv, {
           cwd,
-          env: mergeGitProcessEnv(opts?.envPatch, opts?.silentAuth),
+          env: mergeGitProcessEnv(opts?.envPatch, silentSshCommand),
           windowsHide: true,
           stdio: ["pipe", "pipe", "pipe"],
         });

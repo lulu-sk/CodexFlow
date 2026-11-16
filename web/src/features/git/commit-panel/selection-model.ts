@@ -34,7 +34,7 @@ function resolveCommitNodeKeyFromRowKey(rowKey: string): string {
  * 归一化提交树使用的相对路径文本，避免选择恢复时受分隔符差异影响。
  */
 function normalizeSelectionPath(pathText: string | undefined): string {
-  return String(pathText || "").trim().replace(/\\/g, "/");
+  return String(pathText || "").replace(/\\/g, "/");
 }
 
 /**
@@ -633,7 +633,7 @@ export function buildCommitDiffSelectionFromNodes(args: {
     ));
     const paths = Array.from(new Set(
       comparableNodes.length > 0
-        ? comparableNodes.map((node) => String(node.entry?.path || "").trim()).filter(Boolean)
+        ? comparableNodes.map((node) => normalizeSelectionPath(node.entry?.path)).filter(Boolean)
         : [selectedEntry.path],
     ));
     return {
@@ -645,7 +645,7 @@ export function buildCommitDiffSelectionFromNodes(args: {
 
   return {
     primaryPath: selectedNodes[0].entry!.path,
-    paths: Array.from(new Set(selectedNodes.map((node) => String(node.entry?.path || "").trim()).filter(Boolean))),
+    paths: Array.from(new Set(selectedNodes.map((node) => normalizeSelectionPath(node.entry?.path)).filter(Boolean))),
     kind: "mixed",
   };
 }
@@ -658,7 +658,7 @@ export function selectCommitNodeByPath(args: {
   nodeMap: Map<string, CommitTreeNode>;
   preferredChangeListId?: string;
 }): string[] {
-  const targetPath = String(args.path || "").trim().replace(/\\/g, "/");
+  const targetPath = normalizeSelectionPath(args.path);
   if (!targetPath) return [];
   const matches = Array.from(args.nodeMap.values()).filter((node) => (
     node.isFile

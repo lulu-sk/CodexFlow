@@ -58,6 +58,30 @@ function createFileNode(input: {
 }
 
 describe("commit panel main chain", () => {
+  it("差异请求与文件组导航区分前导空格不同的文件", () => {
+    const spaced = createEntry({ path: " leading.txt" });
+    const plain = createEntry({ path: "leading.txt" });
+    const request = buildCommitDiffOpenRequest({
+      entry: spaced,
+      selectedNodeKeys: [],
+      nodeMap: new Map(),
+      selectedEntries: [spaced],
+      allEntries: [spaced, plain],
+      localChangesConfig: LOCAL_CHANGES_CONFIG,
+    });
+
+    expect(request).toMatchObject({ path: spaced.path, selectionPaths: [spaced.path, plain.path] });
+    const snapshot: GitDiffSnapshot = {
+      ...request!,
+      isBinary: false,
+      leftText: "before",
+      rightText: "after",
+      leftTitle: "HEAD",
+      rightTitle: "Index",
+    };
+    expect(buildAdjacentCommitDiffOpenRequest(snapshot, "next")?.path).toBe(plain.path);
+  });
+
   it("单选 changelist 文件时，Diff 请求应真正携带同 changelist 全组选区", () => {
     const entryA = createEntry({ path: "src/a.ts", changeListId: "default" });
     const entryB = createEntry({ path: "src/b.ts", changeListId: "default" });

@@ -73,9 +73,9 @@ export function parseStatusPorcelainV2Z(stdout: string): ParsedGitStatusEntry[] 
     if (!line) continue;
 
     if (line.startsWith("1 ")) {
-      const match = line.match(/^1\s+([^.A-Z?][^\s]|..|\S\S)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/);
+      const match = line.match(/^1 (\S\S)(?: \S+){6} ([\s\S]+)$/);
       const xy = match?.[1] || "..";
-      const filePath = decodeGitEscapedText(match?.[2] || "");
+      const filePath = match?.[2] || "";
       if (!filePath) continue;
       out.push({
         path: filePath,
@@ -92,10 +92,10 @@ export function parseStatusPorcelainV2Z(stdout: string): ParsedGitStatusEntry[] 
     }
 
     if (line.startsWith("2 ")) {
-      const match = line.match(/^2\s+(\S\S)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/);
+      const match = line.match(/^2 (\S\S)(?: \S+){7} ([\s\S]+)$/);
       const xy = match?.[1] || "..";
-      const filePath = decodeGitEscapedText(match?.[2] || "");
-      const oldPath = index < parts.length ? decodeGitEscapedText(parts[index++] || "") : "";
+      const filePath = match?.[2] || "";
+      const oldPath = parts[index++] || "";
       if (!filePath) continue;
       out.push({
         path: filePath,
@@ -113,9 +113,9 @@ export function parseStatusPorcelainV2Z(stdout: string): ParsedGitStatusEntry[] 
     }
 
     if (line.startsWith("u ")) {
-      const match = line.match(/^u\s+(\S\S)\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+\S+\s+(.+)$/);
+      const match = line.match(/^u (\S\S)(?: \S+){8} ([\s\S]+)$/);
       const xy = match?.[1] || "UU";
-      const filePath = decodeGitEscapedText(match?.[2] || "");
+      const filePath = match?.[2] || "";
       if (!filePath) continue;
       out.push({
         path: filePath,
@@ -133,7 +133,7 @@ export function parseStatusPorcelainV2Z(stdout: string): ParsedGitStatusEntry[] 
     }
 
     if (line.startsWith("? ")) {
-      const filePath = decodeGitEscapedText(line.slice(2));
+      const filePath = line.slice(2);
       if (!filePath) continue;
       out.push({
         path: filePath,
@@ -150,7 +150,7 @@ export function parseStatusPorcelainV2Z(stdout: string): ParsedGitStatusEntry[] 
     }
 
     if (line.startsWith("! ")) {
-      const filePath = decodeGitEscapedText(line.slice(2));
+      const filePath = line.slice(2);
       if (!filePath) continue;
       out.push({
         path: filePath,

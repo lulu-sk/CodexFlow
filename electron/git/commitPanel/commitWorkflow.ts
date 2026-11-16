@@ -7,7 +7,6 @@ import { toFsPathKey } from "../pathKey";
 import {
   cleanupPreparedCommitIndexAsync,
   prepareCommitIndexAsync,
-  resolveCommitSelectionItems,
   restorePreparedCommitIndexAsync,
   type NormalizedCommitSelectionItem,
 } from "./partialCommit";
@@ -115,15 +114,15 @@ function parseRenamedPaths(stdout: string): Set<string> {
     if (!token) continue;
     const tabIndex = token.indexOf("\t");
     const status = (tabIndex >= 0 ? token.slice(0, tabIndex) : token).trim();
-    const firstPath = tabIndex >= 0 ? token.slice(tabIndex + 1).trim() : "";
+    const firstPath = tabIndex >= 0 ? token.slice(tabIndex + 1) : "";
     const code = status[0] || "";
     if (code !== "R" && code !== "C") {
       if (!firstPath) index += 1;
       continue;
     }
-    const oldPath = firstPath || String(parts[index++] || "").trim();
+    const oldPath = firstPath || parts[index++] || "";
     if (!oldPath) continue;
-    const nextPath = String(parts[index++] || "").trim();
+    const nextPath = parts[index++] || "";
     if (nextPath) renamedPaths.add(nextPath);
   }
   return renamedPaths;
@@ -139,7 +138,7 @@ async function collectRenamedSelectionPathsAsync<GitCtx, GitExecResult extends {
   strategy: ReturnType<typeof resolveGitStagedSaverStrategy>,
   dependencies: CommitWorkflowDependencies<GitCtx, GitExecResult>,
 ): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
-  const selectedPathSet = new Set(selections.map((item) => String(item.path || "").trim()).filter(Boolean));
+  const selectedPathSet = new Set(selections.map((item) => item.path).filter(Boolean));
   if (selectedPathSet.size === 0) return { ok: true, paths: new Set<string>() };
   const explicitRenamePaths = new Set(
     selections
@@ -289,7 +288,7 @@ function normalizeConfirmedCommitCheckIds(payload: any): Set<string> {
 function formatCommitCheckPathPreview(paths: string[], limit: number = 3): string {
   const normalized = Array.from(new Set(
     paths
-      .map((item) => String(item || "").trim().replace(/\\/g, "/"))
+      .map((item) => String(item || ""))
       .filter(Boolean),
   ));
   const preview = normalized.slice(0, limit).join("、");
@@ -339,7 +338,7 @@ async function collectCommitWorkflowPathWarningsAsync(
   const largeFilePaths = new Set<string>();
   const crlfPaths = new Set<string>();
   for (const rawPath of paths) {
-    const normalizedPath = String(rawPath || "").trim().replace(/\\/g, "/");
+    const normalizedPath = String(rawPath || "");
     if (!normalizedPath) continue;
     if (hasBadWindowsFileName(normalizedPath)) badFileNamePaths.add(normalizedPath);
 
@@ -374,9 +373,9 @@ export async function precheckCommitWorkflowAsync<GitCtx, GitExecResult extends 
   repoRoot: string,
   payload: any,
   dependencies: CommitWorkflowDependencies<GitCtx, GitExecResult>,
+  selections: NormalizedCommitSelectionItem[],
 ): Promise<CommitWorkflowCheck[]> {
   const checks: CommitWorkflowCheck[] = [];
-  const selections = resolveCommitSelectionItems(repoRoot, payload);
   const groupedSelections = groupSelectionsByRepoRoot(selections);
   const targetGroups = groupedSelections.length > 0 ? groupedSelections : [{ repoRoot, selections: [] as NormalizedCommitSelectionItem[] }];
   const confirmedCheckIds = normalizeConfirmedCommitCheckIds(payload);
@@ -432,7 +431,7 @@ export async function precheckCommitWorkflowAsync<GitCtx, GitExecResult extends 
 
     const selectedPaths = Array.from(new Set(
       group.selections
-        .map((item) => String(item.path || "").trim().replace(/\\/g, "/"))
+        .map((item) => item.path)
         .filter(Boolean),
     ));
     if (selectedPaths.length <= 0) continue;
@@ -502,7 +501,7 @@ async function hasExcludedMergeChangesAsync<GitCtx, GitExecResult extends { ok: 
   const includedTrackedPaths = new Set(
     selections
       .filter((item) => item.kind === "change")
-      .map((item) => String(item.path || "").trim())
+      .map((item) => item.path)
       .filter(Boolean),
   );
   if (includedTrackedPaths.size <= 0) return false;
@@ -512,7 +511,7 @@ async function hasExcludedMergeChangesAsync<GitCtx, GitExecResult extends { ok: 
   if (!statusRes.ok) return false;
   const trackedEntries = parseStatusPorcelainV2Z(String(statusRes.stdout || ""))
     .filter((entry) => !entry.ignored && !entry.untracked);
-  return trackedEntries.some((entry) => !includedTrackedPaths.has(String(entry.path || "").trim()));
+  return trackedEntries.some((entry) => !includedTrackedPaths.has(entry.path));
 }
 
 /**
@@ -765,6 +764,7 @@ export async function executeCommitWorkflowAsync<GitCtx, GitExecResult extends {
   repoRoot: string,
   payload: any,
   dependencies: CommitWorkflowDependencies<GitCtx, GitExecResult>,
+  selections: NormalizedCommitSelectionItem[],
 ): Promise<{ ok: boolean; data?: any; error?: string }> {
   const message = String(payload?.message || "").trim();
   const intent = resolveCommitWorkflowIntent(payload);
@@ -772,7 +772,6 @@ export async function executeCommitWorkflowAsync<GitCtx, GitExecResult extends {
   const amend = payload?.amend === true || payload?.options?.amend === true;
   if (commitMode.type === "normal" && !message) return { ok: false, error: "提交信息不能为空" };
 
-  const selections = resolveCommitSelectionItems(repoRoot, payload);
   const groupedSelections = groupSelectionsByRepoRoot(selections);
   if (groupedSelections.length === 0) {
     if (!amend) return { ok: false, error: "未选择需要提交的变更" };

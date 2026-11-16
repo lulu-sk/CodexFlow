@@ -170,7 +170,7 @@ export async function detectCommitHooksAvailableAsync<GitCtx, GitExecResult exte
   ) => Promise<GitExecResult>,
   configuredHooksSupported: boolean,
 ): Promise<boolean> {
-  const hookNames = ["pre-commit", "commit-msg", "prepare-commit-msg"];
+  const hookNames = ["pre-commit", "commit-msg"];
   if (configuredHooksSupported) {
     const hooks = await Promise.all(
       hookNames.map((name) => runGitExecAsync(ctx, repoRoot, ["hook", "list", "-z", name], 8_000)),

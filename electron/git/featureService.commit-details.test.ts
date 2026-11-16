@@ -126,7 +126,7 @@ describe("featureService commit details actions", () => {
     const escapedHash = hash.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
     const patterns = [
       new RegExp(`\\bshow -s --date=iso-strict\\b.* ${escapedHash}$`),
-      new RegExp(`\\bdiff-tree --root --no-commit-id --name-status -r -M ${escapedHash}$`),
+      new RegExp(`\\bdiff-tree --root --no-commit-id --name-status -z -r -M ${escapedHash}$`),
       new RegExp(`\\bshow --numstat --format= ${escapedHash}$`),
       new RegExp(`\\bbranch --contains ${escapedHash}$`),
       new RegExp(`\\btag --contains ${escapedHash}$`),

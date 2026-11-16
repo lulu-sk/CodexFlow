@@ -35,7 +35,7 @@ type SyncPartialCommitSelectionResult = {
  * 将路径规整为 partial commit 状态使用的稳定键。
  */
 function normalizePartialCommitPath(pathText: string): string {
-  return String(pathText || "").trim().replace(/\\/g, "/");
+  return String(pathText || "").replace(/\\/g, "/");
 }
 
 /**

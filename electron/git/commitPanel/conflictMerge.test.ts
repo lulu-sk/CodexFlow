@@ -437,9 +437,7 @@ describe("conflict merge electron alignment", () => {
       repoRoot,
       relPath: "src/binary.ts",
     });
-    expect(binaryResult.ok).toBe(true);
-    if (!binaryResult.ok) return;
-    expect(binaryResult.snapshot.working.isBinary).toBe(true);
+    expect(binaryResult).toMatchObject({ ok: false, error: expect.stringContaining("二进制") });
 
     const largePath = path.join(repoRoot, "src", "large.ts");
     await fsp.writeFile(largePath, "x".repeat((2 * 1024 * 1024) + 1), "utf8");
@@ -455,9 +453,7 @@ describe("conflict merge electron alignment", () => {
       repoRoot,
       relPath: "src/large.ts",
     });
-    expect(largeResult.ok).toBe(true);
-    if (!largeResult.ok) return;
-    expect(largeResult.snapshot.working.tooLarge).toBe(true);
+    expect(largeResult).toMatchObject({ ok: false, error: expect.stringContaining("过大") });
   });
 
   it("resolver 元数据应把超大 stage 与超长文本行数降级为不可应用内合并", async () => {

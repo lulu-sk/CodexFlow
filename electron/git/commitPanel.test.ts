@@ -68,12 +68,15 @@ describe("commit panel integration", () => {
     const repo = await createRepoAsync("codexflow-overlapping-commit-");
     const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-overlapping-commit-user-"));
     const linked = path.join(userDataPath, "linked");
+    const alias = path.join(userDataPath, "alias");
     const entered = path.join(repo, ".git", "commit-hook-entered");
     const release = path.join(repo, ".git", "commit-hook-release");
     /** 从工作台公共入口提交指定文件。 */
-    const submit = (repoPath: string, file: string) => dispatchGitFeatureAction({
+    const submit = (repoPath: string, file: string, selectionRepoRoot?: string) => dispatchGitFeatureAction({
       action: "commit.create",
-      payload: { repoPath, message: `update ${file}`, files: [file] },
+      payload: { repoPath, message: `update ${file}`, files: [file],
+        ...(selectionRepoRoot ? { selections: [{ repoRoot: selectionRepoRoot, path: file }] } : {}),
+      },
       userDataPath,
     });
     let first: ReturnType<typeof submit> | undefined;
@@ -83,6 +86,7 @@ describe("commit panel integration", () => {
       await gitAsync(repo, ["add", "."]);
       await gitAsync(repo, ["commit", "-m", "base"]);
       await gitAsync(repo, ["worktree", "add", "-b", "linked", linked]);
+      await fsp.symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
       await fsp.writeFile(path.join(repo, "a.txt"), "first\n");
       await fsp.writeFile(path.join(repo, "b.txt"), "second\n");
       await fsp.writeFile(path.join(linked, "a.txt"), "linked\n");
@@ -104,6 +108,8 @@ describe("commit panel integration", () => {
       await vi.waitFor(() => fsp.access(entered), { timeout: 10_000 });
       const duplicate = await submit(repo, "b.txt");
       expect(duplicate).toMatchObject({ ok: false, error: "此工作树正在提交，请稍后重试" });
+      const alternativePath = await submit(repo, "b.txt", alias);
+      expect(alternativePath).toMatchObject({ ok: false, error: "此工作树正在提交，请稍后重试" });
       const independent = await submit(linked, "a.txt");
       expect(independent.ok, independent.error).toBe(true);
       await fsp.writeFile(release, "");
@@ -118,6 +124,57 @@ describe("commit panel integration", () => {
         await fsp.writeFile(release, "");
         await first;
       }
+      await fsp.rm(userDataPath, { recursive: true, force: true });
+      await fsp.rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("提交有首空格的文件时保留另一个同名文件的暂存", async () => {
+    const repo = await createRepoAsync("codexflow-commit-literal-");
+    const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-commit-literal-user-"));
+    try {
+      const spaced = " a.txt";
+      const usual = "a.txt";
+      for (const file of [spaced, usual]) await fsp.writeFile(path.join(repo, file), "base\n");
+      await gitAsync(repo, ["add", "."]);
+      await gitAsync(repo, ["commit", "-m", "base"]);
+      const written = await dispatchGitFeatureAction({ action: "changes.writeWorkingFile", userDataPath,
+        payload: { repoPath: repo, path: spaced, content: "spaced edit\n" },
+      });
+      expect(written.ok, written.error).toBe(true);
+      expect(await fsp.readFile(path.join(repo, usual), "utf8")).toBe("base\n");
+      await fsp.writeFile(path.join(repo, usual), "usual edit\n");
+      await gitAsync(repo, ["add", "--", usual]);
+      const res = await dispatchGitFeatureAction({
+        action: "commit.create",
+        payload: { repoPath: repo, message: "update the spaced file", selections: [{ path: path.join(repo, spaced) }] },
+        userDataPath,
+      });
+      expect(res.ok, res.error).toBe(true);
+      expect(await gitAsync(repo, ["show", `HEAD:${spaced}`])).toBe("spaced edit\n");
+      expect(await gitAsync(repo, ["show", `HEAD:${usual}`])).toBe("base\n");
+      expect(await gitAsync(repo, ["show", `:${usual}`])).toBe("usual edit\n");
+    } finally {
+      await fsp.rm(userDataPath, { recursive: true, force: true });
+      await fsp.rm(repo, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it("草稿重试只在磁盘内容仍与此前读取一致时写入", async () => {
+    const repo = await createRepoAsync("codexflow-draft-compare-");
+    const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-draft-compare-user-"));
+    /** 模拟工作台中两个视图保存同一列表。 */
+    const save = (comment: string, expected?: { comment: string; data: Record<string, string> }) => dispatchGitFeatureAction({
+      action: "changelist.updateData", userDataPath,
+      payload: { repoPath: repo, id: DEFAULT_CHANGE_LIST_ID, comment, data: { extra: "已保留" }, expected },
+    });
+    try {
+      expect(await save("已保存的新稿")).toMatchObject({ ok: true });
+      expect(await save("本窗口重试", { comment: "旧稿", data: { extra: "已保留" } })).toMatchObject({ ok: false });
+      expect(await save("本窗口重试", { comment: "已保存的新稿", data: { extra: "不同数据" } })).toMatchObject({ ok: false });
+      expect(await save("本窗口重试", { comment: "已保存的新稿", data: { extra: "已保留" } }))
+        .toMatchObject({ ok: true, data: { comment: "本窗口重试", data: { extra: "已保留" } } });
+    } finally {
       await fsp.rm(userDataPath, { recursive: true, force: true });
       await fsp.rm(repo, { recursive: true, force: true });
     }
@@ -1246,7 +1303,7 @@ describe("commit panel integration", () => {
     async () => {
       const repo = await createRepoAsync("codexflow-conflict-path-");
       const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-conflict-path-user-"));
-      const files = [" clash.txt", "clash.txt"];
+      const files = [" [batch].txt", " clash.txt", "clash.txt"];
       try {
         for (const file of files) await fsp.writeFile(path.join(repo, file), "base\n", "utf8");
         await gitAsync(repo, ["add", "-A"]);
@@ -1261,19 +1318,33 @@ describe("commit panel integration", () => {
         const merge = await execGitAsync({ argv: ["-C", repo, "merge", "topic"], timeoutMs: 20_000 });
         expect(merge.exitCode).toBe(1);
 
-        for (const file of files) {
-          const preview = await dispatchGitFeatureAction({
-            action: "changes.conflictMerge.get", payload: { repoPath: repo, path: file }, userDataPath,
-          });
-          expect(preview).toMatchObject({ ok: false, error: expect.stringContaining("请使用 Git") });
-          const applied = await dispatchGitFeatureAction({
-            action: "changes.conflictResolver.apply", payload: { repoPath: repo, paths: [file], side: "ours" }, userDataPath,
-          });
-          expect(applied).toMatchObject({ ok: false, error: expect.stringContaining("请使用 Git") });
-        }
-        const conflicts = await gitAsync(repo, ["diff", "--name-only", "--diff-filter=U", "-z"]);
-        expect(conflicts.split("\0").filter(Boolean)).toEqual(files);
-        for (const file of files) expect(await fsp.readFile(path.join(repo, file), "utf8")).toContain("<<<<<<<");
+        const payload = { repoPath: repo, paths: files };
+        const resolver = await dispatchGitFeatureAction({ action: "changes.conflictResolver.get", payload, userDataPath });
+        expect(resolver.data?.unresolvedEntries.map((entry: { path: string }) => entry.path)).toEqual(files);
+        const preview = await dispatchGitFeatureAction({
+          action: "changes.conflictMerge.get", payload: { repoPath: repo, path: " clash.txt" }, userDataPath,
+        });
+        expect(preview).toMatchObject({ ok: true, data: { path: " clash.txt", ours: { text: "main\n" } } });
+        const manual = await dispatchGitFeatureAction({
+          action: "changes.conflictMerge.apply", userDataPath,
+          payload: { repoPath: repo, path: " clash.txt", resultText: "manual\n", validationToken: preview.data?.validationToken },
+        });
+        expect(manual.ok).toBe(true);
+        const afterManual = await dispatchGitFeatureAction({ action: "changes.conflictResolver.get", payload, userDataPath });
+        expect(afterManual).toMatchObject({
+          ok: true,
+          data: { resolvedEntries: [{ path: " clash.txt" }], unresolvedEntries: [{ path: " [batch].txt" }, { path: "clash.txt" }] },
+        });
+        expect(await fsp.readFile(path.join(repo, "clash.txt"), "utf8")).toContain("<<<<<<<");
+        const batch = await dispatchGitFeatureAction({
+          action: "changes.conflictResolver.apply", userDataPath,
+          payload: { repoPath: repo, paths: [" [batch].txt", "clash.txt"], side: "theirs" },
+        });
+        expect(batch).toMatchObject({ ok: true, data: { appliedPaths: [" [batch].txt", "clash.txt"] } });
+        expect(await gitAsync(repo, ["diff", "--name-only", "--diff-filter=U", "-z"])).toBe("");
+        expect(await gitAsync(repo, ["show", ": clash.txt"])).toBe("manual\n");
+        expect(await gitAsync(repo, ["show", ": [batch].txt"])).toBe("topic\n");
+        expect(await gitAsync(repo, ["show", ":clash.txt"])).toBe("topic\n");
       } finally {
         await fsp.rm(repo, { recursive: true, force: true });
         await fsp.rm(userDataPath, { recursive: true, force: true });
@@ -1346,6 +1417,77 @@ describe("commit panel integration", () => {
         const fresh = await open();
         expect(await apply(fresh, { resultText: "新合并结果\n" })).toMatchObject({ ok: true });
         expect(await gitAsync(repo, ["show", `:${file}`])).toBe("新合并结果\n");
+      } finally {
+        await fsp.rm(repo, { recursive: true, force: true });
+        await fsp.rm(userDataPath, { recursive: true, force: true });
+      }
+    },
+    { timeout: 60_000 },
+  );
+
+  it(
+    "单文件冲突绑定当前操作，暂存锁解除后可以按实际写入的内容重试",
+    async () => {
+      const repo = await createRepoAsync("codexflow-conflict-identity-");
+      const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-conflict-identity-user-"));
+      const file = "conflict.txt";
+      const gitLock = path.join(repo, ".git", "index.lock");
+      /** 复用工作台冲突与继续操作的真实入口。 */
+      const call = (action: string, payload: Record<string, unknown> = {}) => dispatchGitFeatureAction({
+        action, payload: { repoPath: repo, path: file, ...payload }, userDataPath,
+      });
+      /** 触发内容相同的一次合并冲突。 */
+      const startMerge = async (): Promise<void> => {
+        const res = await execGitAsync({ argv: ["-C", repo, "merge", "--no-edit", "topic"], timeoutMs: 15_000 });
+        expect(res.exitCode, res.stderr).toBe(1);
+      };
+      /** 读取当前单文件的冲突令牌。 */
+      const open = async (): Promise<string> => {
+        const res = await call("changes.conflictMerge.get");
+        expect(res.ok, res.error).toBe(true);
+        expect(res.data?.validationToken).toMatch(/^[a-f0-9]{64}$/);
+        return res.data.validationToken;
+      };
+      try {
+        await fsp.writeFile(path.join(repo, file), "base\n");
+        await gitAsync(repo, ["add", file]);
+        await gitAsync(repo, ["commit", "-m", "base"]);
+        const branch = (await gitAsync(repo, ["branch", "--show-current"])).trim();
+        await gitAsync(repo, ["switch", "-c", "topic"]);
+        await fsp.writeFile(path.join(repo, file), "topic\n");
+        await gitAsync(repo, ["commit", "-am", "topic conflict"]);
+        await gitAsync(repo, ["switch", branch]);
+        await fsp.writeFile(path.join(repo, file), "main\n");
+        await gitAsync(repo, ["commit", "-am", "main conflict"]);
+
+        await startMerge();
+        const previous = await open();
+        await gitAsync(repo, ["merge", "--abort"]);
+        await startMerge();
+        const current = await open();
+        expect(current).not.toBe(previous);
+        const resultText = "手工解决\n";
+        const stale = await call("changes.conflictMerge.apply", { validationToken: previous, resultText });
+        expect(stale).toMatchObject({ ok: false, error: expect.stringContaining("冲突内容已变化") });
+
+        await fsp.writeFile(gitLock, "", { flag: "wx" });
+        const locked = await call("changes.conflictMerge.apply", { validationToken: current, resultText });
+        await fsp.rm(gitLock);
+        expect(locked).toMatchObject({ ok: false, error: expect.stringContaining("已写入合并结果，但暂存失败") });
+        expect(locked.data?.retryValidationToken).toMatch(/^[a-f0-9]{64}$/);
+        expect(await fsp.readFile(path.join(repo, file), "utf8")).toBe(resultText);
+        const retry = await call("changes.conflictMerge.apply", { validationToken: locked.data.retryValidationToken, resultText });
+        expect(retry.ok, retry.error).toBe(true);
+        expect(await gitAsync(repo, ["show", `:${file}`])).toBe(resultText);
+
+        await gitAsync(repo, ["merge", "--abort"]);
+        await startMerge();
+        const next = await call("changes.conflictMerge.apply", { validationToken: await open(), resultText });
+        expect(next.ok, next.error).toBe(true);
+        const oldContinue = await call("operation.continue", { expectedConflictOperation: retry.data?.operationIdentity });
+        expect(oldContinue).toMatchObject({ ok: false, error: expect.stringContaining("操作已变化") });
+        const continued = await call("operation.continue", { expectedConflictOperation: next.data?.operationIdentity });
+        expect(continued.ok, continued.error).toBe(true);
       } finally {
         await fsp.rm(repo, { recursive: true, force: true });
         await fsp.rm(userDataPath, { recursive: true, force: true });
@@ -2382,6 +2524,8 @@ describe("commit panel integration", () => {
     try {
       const supported = buildGitCapabilityState(await gitAsync(repo, ["version"])).configuredHooksSupported;
       await gitAsync(repo, ["config", "hook.check.command", "true"]);
+      await gitAsync(repo, ["config", "--add", "hook.check.event", "prepare-commit-msg"]);
+      expect(await hasHooks()).toBe(false);
       await gitAsync(repo, ["config", "--add", "hook.check.event", "pre-commit"]);
       expect(await hasHooks()).toBe(supported);
       await gitAsync(repo, ["config", "--add", "hook.check.event", ""]);

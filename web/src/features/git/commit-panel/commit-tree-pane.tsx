@@ -10,6 +10,7 @@ import type { GitLocalChangesConfig, GitStatusEntry } from "../types";
 import { useVirtualWindow } from "../use-virtual-window";
 import {
   buildCommitPanelRenderRows,
+  formatCommitNodeTextForDisplay,
   formatCommitTreeGroupSummary,
   getCommitGroupTextPresentation,
   getCommitNodeTextPresentation,
@@ -932,6 +933,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
 
               const group = row.group;
               const node = row.node;
+              const nodeLabel = formatCommitNodeTextForDisplay(getCommitNodeTextPresentation(node));
               const entry = node.entry;
               const nodeExpanded = treeExpanded[node.key] !== false;
               const nodeEntries = resolveNodeEntries(node, statusEntriesByPath);
@@ -1005,7 +1007,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                       const nodeChangeListId = nodeListIds.length === 1 ? nodeListIds[0] : (groupChangeListId || "");
                       onOpenContextMenu(event, node.fullPath, node.isFile ? "file" : "folder", nodeChangeListId || undefined, contextSelectionRowKeys, resolveCommitTreeLocationTarget(node));
                     }}
-                  title={getCommitNodeTextPresentation(node)}
+                  title={nodeLabel}
                 >
                   {showCheckbox ? (
                     <input
@@ -1048,8 +1050,8 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                       <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)]" />
                     </>
                   )}
-                  <span className="min-w-0 flex-1 truncate" title={getCommitNodeTextPresentation(node)}>
-                    {speedSearchQuery ? renderSpeedSearchText(getCommitNodeTextPresentation(node), speedSearchQuery) : getCommitNodeTextPresentation(node)}
+                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-pre" title={nodeLabel}>
+                    {speedSearchQuery ? renderSpeedSearchText(nodeLabel, speedSearchQuery) : nodeLabel}
                   </span>
                   {!node.isFile ? (
                     <span className="ml-0.5 shrink-0 text-[10px] text-[var(--cf-text-secondary)]">

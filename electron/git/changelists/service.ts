@@ -419,12 +419,13 @@ export class ChangeListPlatformService {
    */
   updateChangeListMetadata(
     id: string,
-    patch: { comment?: string | null; data?: Record<string, any> | null },
+    patch: Parameters<ChangeListManagerEx["updateChangeListMetadata"]>[1],
   ): { id: string; name: string; comment: string; data: Record<string, any> | null; readOnly: boolean } {
     this.ensureChangeListOperationsAllowed();
     const updated = this.getChangeListManager().updateChangeListMetadata(id, {
       comment: patch.comment,
       data: patch.data ?? null,
+      expected: patch.expected,
     });
     return {
       id: updated.getId(),

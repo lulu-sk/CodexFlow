@@ -50,28 +50,18 @@ export type GitCommitPanelMergeSessionSnapshot = {
 };
 
 /**
- * 统一规整冲突文件路径，保证 merge session 列表和 holder 使用同一相对路径键。
- */
-function normalizeMergeSessionPath(pathText: string): string {
-  return String(pathText || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
-
-/**
  * 从仓库内相对路径推导展示所需的文件名。
  */
 function resolveMergeSessionFileName(relPath: string): string {
-  const cleanPath = normalizeMergeSessionPath(relPath);
-  if (!cleanPath) return "";
-  return path.posix.basename(cleanPath) || cleanPath;
+  return path.posix.basename(relPath) || relPath;
 }
 
 /**
  * 从仓库内相对路径推导目录分组键，根目录文件统一回落为“仓库根目录”。
  */
 function resolveMergeSessionDirectoryPath(relPath: string): string {
-  const cleanPath = normalizeMergeSessionPath(relPath);
-  if (!cleanPath) return "";
-  const directoryPath = path.posix.dirname(cleanPath);
+  if (!relPath) return "";
+  const directoryPath = path.posix.dirname(relPath);
   if (!directoryPath || directoryPath === ".") return "仓库根目录";
   return directoryPath;
 }
@@ -183,7 +173,7 @@ export async function buildConflictMergeSessionSnapshotAsync(args: {
 }): Promise<GitCommitPanelMergeSessionSnapshot> {
   const reverse = args.reverse === true;
   const unresolvedPaths = Array.from(
-    new Set(args.unresolvedPaths.map((one) => normalizeMergeSessionPath(one)).filter(Boolean)),
+    new Set(args.unresolvedPaths.filter(Boolean)),
   );
   const unresolvedResolverEntries = await describeConflictResolverEntriesAsync({
     runtime: args.runtime,
@@ -194,7 +184,7 @@ export async function buildConflictMergeSessionSnapshotAsync(args: {
   const unresolvedEntries = unresolvedResolverEntries.map((entry) => buildUnresolvedMergeSessionEntry(entry));
   const unresolvedPathSet = new Set(unresolvedEntries.map((entry) => entry.path));
   const resolvedPaths = Array.from(
-    new Set(args.resolvedHolder.paths.map((one) => normalizeMergeSessionPath(one)).filter(Boolean)),
+    new Set(args.resolvedHolder.paths.filter(Boolean)),
   ).filter((one) => !unresolvedPathSet.has(one));
   const resolvedEntries = await Promise.all(
     resolvedPaths.map(async (relPath) => {

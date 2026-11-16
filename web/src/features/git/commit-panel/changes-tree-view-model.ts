@@ -41,7 +41,7 @@ const FILE_NODE_SORT_WEIGHT = 7;
  * 统一归一化提交树使用的仓库相对路径，避免同一路径因分隔符差异形成重复节点。
  */
 function normalizeCommitPath(pathText: string): string {
-  return String(pathText || "").trim().replace(/\\/g, "/").replace(/^\/+/, "");
+  return String(pathText || "").replace(/\\/g, "/").replace(/^\/+/, "");
 }
 
 /**
@@ -203,7 +203,12 @@ export function getCommitGroupTextPresentation(group: Pick<ChangeEntryGroup, "la
  * 输出 node 级统一文本表示，供 renderer/speed search/copy provider 复用。
  */
 export function getCommitNodeTextPresentation(node: Pick<CommitTreeNode, "textPresentation" | "name" | "fullPath">): string {
-  return String(node.textPresentation || node.name || node.fullPath || "").trim();
+  return String(node.textPresentation || node.name || node.fullPath || "");
+}
+
+/** 为边缘带空白的名字加上引号，便于和同名近似项区分。 */
+export function formatCommitNodeTextForDisplay(text: string): string {
+  return text === text.trim() ? text : `"${text}"`;
 }
 
 /**

@@ -31,21 +31,26 @@ describe("git capabilities", () => {
       stashPushPathspecSupported: true,
       pathspecFromFileSupported: true,
       configuredHooksSupported: false,
+      fetchNoWriteHeadSupported: true,
       pushUrlOverrideSupported: false,
     });
     expect(buildGitCapabilityState("git version 2.12.9")).toEqual({
       stashPushPathspecSupported: false,
       pathspecFromFileSupported: false,
       configuredHooksSupported: false,
+      fetchNoWriteHeadSupported: false,
       pushUrlOverrideSupported: false,
     });
     expect(buildGitCapabilityState("unknown")).toEqual({
       stashPushPathspecSupported: false,
       pathspecFromFileSupported: false,
       configuredHooksSupported: false,
+      fetchNoWriteHeadSupported: false,
       pushUrlOverrideSupported: undefined,
     });
     expect(buildGitCapabilityState("git version 2.45.9").pushUrlOverrideSupported).toBe(false);
+    expect(buildGitCapabilityState("git version 2.28.9").fetchNoWriteHeadSupported).toBe(false);
+    expect(buildGitCapabilityState("git version 2.29.0").fetchNoWriteHeadSupported).toBe(true);
     expect(buildGitCapabilityState("git version 2.46.0").pushUrlOverrideSupported).toBe(true);
     expect(buildGitCapabilityState("git version 2.54.0").configuredHooksSupported).toBe(true);
   });

@@ -1,4 +1,7 @@
 import { describe, expect, it } from "vitest";
+import os from "node:os";
+import path from "node:path";
+import { promises as fsp } from "node:fs";
 import { execGitAsync, normalizeGitCommandTimeoutMs } from "./exec";
 
 describe("git exec timeout", () => {
@@ -17,6 +20,24 @@ describe("git exec timeout", () => {
 });
 
 describe("Git 静默认证", () => {
+  it("静默探测会保留 OpenSSH 的连接参数", async () => {
+    const fixture = await fsp.mkdtemp(path.join(os.tmpdir(), "cf-ssh-options-"));
+    try {
+      const missingConfig = path.join(fixture, "ssh_config").replace(/\\/g, "/");
+      const result = await execGitAsync({
+        cwd: fixture,
+        argv: ["ls-remote", "--heads", "--", "ssh://127.0.0.1:1/example"],
+        envPatch: { GIT_SSH_COMMAND: undefined, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.sshCommand", GIT_CONFIG_VALUE_0: `ssh -F "${missingConfig}"` },
+        silentAuth: true,
+        timeoutMs: 8_000,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.stderr).toContain("ssh_config");
+    } finally {
+      await fsp.rmdir(fixture);
+    }
+  });
+
   it("普通命令仍能使用配置的凭证助手，静默命令不会调用它", async () => {
     const options = {
       argv: ["credential", "fill"],

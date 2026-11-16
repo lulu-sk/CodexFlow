@@ -1,4 +1,5 @@
 import os from "node:os";
+import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import { describe, expect, it, vi } from "vitest";
@@ -461,9 +462,11 @@ describe("update flow alignment", () => {
         const remoteHead = (await gitAsync(ctx.localRepo, ["rev-parse", "origin/main"])).trim();
         const mainHead = await writeAndCommitAsync(ctx.localRepo, "ahead.txt", "local main\n", "local: main ahead");
         const childHead = await writeAndCommitAsync(ctx.childLocalRepo, "ahead.txt", "local child\n", "local: child ahead");
+        const confirmed = await dispatchAsync(ctx.userDataPath, "update.resetPreview", ctx.localRepo);
+        expect(confirmed.data).toMatchObject({ branch: "main", upstream: "origin/main", localTip: mainHead });
         const payload = {
           updateMethod: "reset",
-          expectedResetTarget: { repoRoot: ctx.localRepo, branch: "main", upstream: "origin/main" },
+          expectedResetTarget: confirmed.data,
         };
 
         const otherRepo = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.childLocalRepo, payload);
@@ -484,6 +487,32 @@ describe("update flow alignment", () => {
         expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(mainHead);
 
         await gitAsync(ctx.localRepo, ["branch", "--set-upstream-to=origin/main"]);
+        await gitAsync(ctx.localRepo, ["remote", "set-url", "origin", ctx.childRemoteRepo]);
+        const otherAddress = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, payload);
+        expect(otherAddress.data?.roots?.[0]?.failureCode).toBe("reset-target-changed");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(mainHead);
+        await gitAsync(ctx.localRepo, ["remote", "set-url", "origin", ctx.remoteRepo]);
+
+        const changedHead = await writeAndCommitAsync(ctx.localRepo, "another.txt", "new commit\n", "local: change after preview");
+        const changedTip = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, payload);
+        expect(changedTip.data?.roots?.[0]?.failureCode).toBe("reset-target-changed");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(changedHead);
+        await gitAsync(ctx.localRepo, ["reset", "--hard", mainHead]);
+
+        const switched = await dispatchGitFeatureAction({
+          action: "flow.pull",
+          requestId: 84_741,
+          payload: { repoPath: ctx.localRepo, ...payload },
+          userDataPath: ctx.userDataPath,
+          emitProgress: ({ message }) => {
+            if (message === "正在重置分支到上游")
+              execFileSync("git", ["-C", ctx.localRepo, "checkout", "side"], { timeout: 10_000 });
+          },
+        });
+        expect(switched.ok).toBe(false);
+        expect((await gitAsync(ctx.localRepo, ["branch", "--show-current"])).trim()).toBe("side");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "main"])).trim()).toBe(mainHead);
+        await gitAsync(ctx.localRepo, ["checkout", "main"]);
         await gitAsync(ctx.localRepo, ["tag", "origin/main"]);
         const preview = await dispatchAsync(ctx.userDataPath, "update.options.get", ctx.localRepo);
         expect(preview.data?.methodResolution.currentUpstream).toBe("origin/main");
@@ -496,12 +525,36 @@ describe("update flow alignment", () => {
         expect(reset.data?.roots).toHaveLength(1);
         expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(remoteHead);
         expect((await gitAsync(ctx.childLocalRepo, ["rev-parse", "HEAD"])).trim()).toBe(childHead);
+
+        await gitAsync(ctx.localRepo, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/custom-main"]);
+        await writeAndCommitAsync(ctx.localRepo, "alias.txt", "aliased upstream\n", "local: aliased upstream");
+        const alias = await dispatchAsync(ctx.userDataPath, "update.resetPreview", ctx.localRepo);
+        expect(alias.data).toMatchObject({ sourceRef: "refs/heads/main", trackingRef: "refs/remotes/origin/custom-main" });
+        const aliased = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "reset", expectedResetTarget: alias.data });
+        expect(aliased.ok, aliased.error).toBe(true);
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(remoteHead);
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "refs/remotes/origin/custom-main"])).trim()).toBe(remoteHead);
       } finally {
         await cleanupAsync(ctx.cleanupPaths);
       }
     },
     { timeout: 150_000 },
   );
+
+  it.each(["merge", "rebase"])("同名本地标签不能影响 %s 更新", async (updateMethod) => {
+    const ctx = await createTrackedClonePairAsync(`same-label-${updateMethod}`);
+    try {
+      await gitAsync(ctx.localRepo, ["tag", "origin/main"]);
+      const remoteTip = await writeAndCommitAsync(ctx.otherRepo, "upstream.txt", "upstream\n", "remote: new commit");
+      await gitAsync(ctx.otherRepo, ["push", "origin", "main"]);
+      const updated = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod });
+      expect(updated.ok, updated.error).toBe(true);
+      expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(remoteTip);
+      expect(updated.data?.upstream).toBe("origin/main");
+    } finally {
+      await cleanupAsync(ctx.cleanupPaths);
+    }
+  }, 120_000);
 
   it(
     "本地领先时，重置不会覆盖上游仍跟踪的同名忽略文件",

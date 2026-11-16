@@ -100,6 +100,7 @@ import {
   getShelvesAsync,
   getStashListAsync,
   getUpdateOptionsAsync,
+  getUpdateResetPreviewAsync,
   getUpdateTrackedBranchPreviewAsync,
   runInteractiveRebasePlanAsync,
   resolveFileHistoryPathAsync,
@@ -339,6 +340,7 @@ import type {
   GitUpdateProblemAction,
   GitUpdatePostAction,
   GitUpdateRebaseWarning,
+  GitUpdateResetTarget,
   GitUpdateSessionProgressSnapshot,
   GitUpdateSessionNotificationData,
   GitUpdateTrackedBranchPreview,
@@ -684,7 +686,15 @@ type ConflictMergeDialogState = {
   loading: boolean;
   saving: boolean;
   snapshot: GitConflictMergeSnapshot | null;
+  retryValidationToken?: string;
   reverse?: boolean;
+};
+
+type PendingChangeListDraft = {
+  draft: GitChangeListCommitDraft;
+  base: { comment: string; data: NonNullable<GitChangeList["data"]> | null };
+  failed?: boolean;
+  retryOnRestore?: boolean;
 };
 
 type IgnoreTargetDialogRequest = {
@@ -829,7 +839,7 @@ function resolveConflictResolverScopeKey(
  * 规整仓库相对路径，统一处理斜杠、前缀分隔符与尾部分隔符。
  */
 function normalizeRepoRelativePath(value: string | undefined | null): string {
-  return String(value || "").trim().replace(/\\/g, "/").replace(/^\/+/, "").replace(/\/+$/, "");
+  return String(value || "").replace(/^\/+/, "").replace(/\/+$/, "");
 }
 
 /**
@@ -1804,7 +1814,7 @@ function extractOperationProblem(data: any): GitUpdateOperationProblem | null {
         : legacyRootFileList;
   if (!problem || typeof problem !== "object") return null;
   const files = Array.isArray(problem.files)
-    ? problem.files.map((item: unknown) => String(item || "").trim()).filter(Boolean)
+    ? problem.files.map((item: unknown) => String(item || "")).filter(Boolean)
     : [];
   const kind = String(problem.kind || "").trim();
   if (
@@ -1969,7 +1979,7 @@ function extractUpdateSessionProgressSnapshot(data: any): GitUpdateSessionProgre
                 title: String(root.operationProblem.title || "").trim(),
                 description: String(root.operationProblem.description || "").trim(),
                 files: Array.isArray(root.operationProblem.files)
-                  ? root.operationProblem.files.map((item: any) => String(item || "").trim()).filter(Boolean)
+                  ? root.operationProblem.files.map((item: any) => String(item || "")).filter(Boolean)
                   : [],
                 source: String(root.operationProblem.source || "").trim() as GitUpdateOperationProblem["source"],
                 repoRoot: String(root.operationProblem.repoRoot || "").trim() || undefined,
@@ -2443,6 +2453,12 @@ function normalizePathKey(pathText: string): string {
   return String(pathText || "").trim().replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
 }
 
+/** 优先选仍可打开的工作树；找不到时保留失效项供菜单解释原因。 */
+function findOtherBranchWorktree(items: GitWorktreeItem[], branch: string, currentPathKey: string): GitWorktreeItem | null {
+  const matches = items.filter((item) => item.branch === branch && normalizePathKey(item.path) !== currentPathKey);
+  return matches.find((item) => !item.prunable) || matches[0] || null;
+}
+
 /**
  * 提取路径末段名称，作为树节点展示名称。
  */
@@ -2615,7 +2631,7 @@ function saveWorkbenchLayout(layout: GitWorkbenchLayout): void {
 function buildDetailTree(items: Array<{ path: string; status?: string; oldPath?: string }>): DetailTreeNode[] {
   const root = new Map<string, any>();
   for (const item of items) {
-    const clean = String(item.path || "").trim().replace(/\\/g, "/");
+    const clean = String(item.path || "").replace(/\\/g, "/");
     if (!clean) continue;
     const parts = clean.split("/").filter(Boolean);
     let cursor = root;
@@ -2632,7 +2648,7 @@ function buildDetailTree(items: Array<{ path: string; status?: string; oldPath?:
           isFile,
           count: 0,
           status: isFile ? String(item.status || "").trim() || undefined : undefined,
-          oldPath: isFile ? String(item.oldPath || "").trim() || undefined : undefined,
+          oldPath: isFile ? item.oldPath || undefined : undefined,
           filePaths: [],
           children: new Map<string, any>(),
         });
@@ -2641,7 +2657,7 @@ function buildDetailTree(items: Array<{ path: string; status?: string; oldPath?:
       if (isFile) {
         node.isFile = true;
         node.status = String(item.status || "").trim() || node.status;
-        node.oldPath = String(item.oldPath || "").trim() || node.oldPath;
+        node.oldPath = item.oldPath || node.oldPath;
       }
       node.filePaths.push(clean);
       cursor = node.children;
@@ -3568,7 +3584,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const [fixTrackedBranchSubmitting, setFixTrackedBranchSubmitting] = useState<boolean>(false);
   const [fixTrackedBranchContinueMode, setFixTrackedBranchContinueMode] = useState<"update" | "reset">("update");
   const [updateResetDialogOpen, setUpdateResetDialogOpen] = useState<boolean>(false);
-  const [updateResetSnapshot, setUpdateResetSnapshot] = useState<GitUpdateOptionsSnapshot | null>(null);
+  const [updateResetSnapshot, setUpdateResetSnapshot] = useState<GitUpdateResetTarget | null>(null);
   const [updateResetSubmitting, setUpdateResetSubmitting] = useState<boolean>(false);
   const [updateCommitRangeChoice, setUpdateCommitRangeChoice] = useState<UpdateCommitRangeChoiceState | null>(null);
   const [branchCompareState, setBranchCompareState] = useState<BranchCompareState | null>(null);
@@ -3635,7 +3651,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const pendingCommitWorkflowActivationResetRef = useRef<CommitWorkflowActivationResetRequest | null>(null);
   const pendingChangeListDraftRef = useRef<{ scope: string; timer: number; save: () => Promise<void> } | null>(null);
   const savingChangeListDraftsRef = useRef(new Map<string, Promise<void>>());
-  const localChangeListDraftsRef = useRef(new Map<string, GitChangeListCommitDraft>());
+  const localChangeListDraftsRef = useRef(new Map<string, PendingChangeListDraft>());
   const [restoredChangeListDraftScope, setRestoredChangeListDraftScope] = useState("");
   const requestCommitSelectionVisibleRef = useRef<boolean>(false);
   const loadedDiffRequestSignatureRef = useRef<string>("");
@@ -4573,7 +4589,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 在外部 IDE 中打开任意绝对路径文件，供“打开仓库版本”这类临时文件动作复用。
    */
   const openAbsolutePathInIdeAsync = useCallback(async (absolutePath: string, projectRoot?: string): Promise<void> => {
-    const abs = String(absolutePath || "").trim();
+    const abs = String(absolutePath || "");
     if (!abs) return;
     const res = await window.host.utils.openPathAtPosition(abs, { projectPath: String(projectRoot || repoRoot || repoPath || "").trim() || undefined });
     if (!res?.ok) setError(toErrorText(res?.error, gitWorkbenchText("workbench.errors.openFileFailed", "打开文件失败")));
@@ -4583,7 +4599,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 用系统默认程序打开任意绝对路径文件，供临时修订文件与仓库内真实文件共用。
    */
   const openAbsolutePathInSystemAsync = useCallback(async (absolutePath: string): Promise<void> => {
-    const abs = String(absolutePath || "").trim();
+    const abs = String(absolutePath || "");
     if (!abs) return;
     const res = await window.host.utils.openPath(abs);
     if (!res?.ok) setError(toErrorText(res?.error, gitWorkbenchText("workbench.errors.openFileFailed", "打开文件失败")));
@@ -4602,22 +4618,23 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 把当前 Diff 解析成真实外部打开目标，历史/索引版本会先由主进程落成临时文件后再交给外部程序。
    */
   const openDiffExternalTargetAsync = useCallback(async (target: "ide" | "system"): Promise<void> => {
-    if (!repoRoot || !diff || !canOpenExternalDiffTarget(diff)) return;
-    const res = await getDiffOpenPathAsync(repoRoot, {
+    const targetRepoRoot = diff?.repoRoot || repoRoot;
+    if (!targetRepoRoot || !diff || !canOpenExternalDiffTarget(diff)) return;
+    const res = await getDiffOpenPathAsync(targetRepoRoot, {
       path: diff.path,
       oldPath: diff.oldPath,
       mode: diff.mode,
       hash: diff.mode === "commit" ? (diff.hash || selectedCommitHashes[0]) : diff.hash,
-      hashes: diff.mode === "commit" ? diff.hashes : diff.hashes,
+      hashes: diff.hashes,
       shelfRef: diff.shelfRef,
     });
-    const absolutePath = String(res.data?.path || "").trim();
+    const absolutePath = String(res.data?.path || "");
     if (!res.ok || !absolutePath) {
       setError(getErrorText(res.error, "workbench.diff.openExternalFailed", "打开比较文件失败"));
       return;
     }
     if (target === "ide") {
-      await openAbsolutePathInIdeAsync(absolutePath, repoRoot);
+      await openAbsolutePathInIdeAsync(absolutePath, targetRepoRoot);
       return;
     }
     await openAbsolutePathInSystemAsync(absolutePath);
@@ -5062,7 +5079,14 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (commitAmendEnabled) return;
     if (!localChangesConfig.changeListsEnabled || localChangesConfig.stagingAreaEnabled) return;
     if (!changeListDraftScope || restoredChangeListDraftScope === changeListDraftScope) return;
-    const draft = localChangeListDraftsRef.current.get(changeListDraftScope) ?? activeChangeListDraft;
+    const local = localChangeListDraftsRef.current;
+    const pending = local.get(changeListDraftScope);
+    const draft = pending?.draft ?? activeChangeListDraft;
+    if (pending?.failed) {
+      if (areChangeListCommitDraftsEqual(pending.draft, activeChangeListDraft)) local.delete(changeListDraftScope);
+      // 只在恢复后重试一次，且只替换此前读到的草稿。
+      else pending.retryOnRestore = true;
+    }
     setRestoredChangeListDraftScope(changeListDraftScope);
     setCommitMessage(draft.message);
     setCommitAdvancedOptionsState((prev) => patchCommitAdvancedOptionsState(prev, {
@@ -5102,7 +5126,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
     pendingChangeListDraftRef.current = null;
     window.clearTimeout(pending.timer);
-    await queueChangeListDraftWriteAsync(pending.scope, pending.save);
+    const flush = queueChangeListDraftWriteAsync(pending.scope, pending.save);
+    if (scope !== undefined) await flush;
+    else await Promise.all([flush, ...saving.values()]);
   }, [queueChangeListDraftWriteAsync]);
   useEffect(() => () => {
     void flushPendingChangeListDraftAsync(changeListDraftScope);
@@ -5119,30 +5145,40 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const local = localChangeListDraftsRef.current;
     const latest = local.get(changeListDraftScope);
     const matchesStored = areChangeListCommitDraftsEqual(activeChangeListDraft, currentCommitComposerDraft);
-    if (latest && areChangeListCommitDraftsEqual(latest, currentCommitComposerDraft)) {
-      if (matchesStored && pendingChangeListDraftRef.current?.scope !== changeListDraftScope
-        && !savingChangeListDraftsRef.current.has(changeListDraftScope)) local.delete(changeListDraftScope);
-      return;
-    }
+    const matchesLocal = latest && areChangeListCommitDraftsEqual(latest.draft, currentCommitComposerDraft);
+    if (matchesLocal && !latest.retryOnRestore) return;
     if (pendingChangeListDraftRef.current?.scope === changeListDraftScope) {
       window.clearTimeout(pendingChangeListDraftRef.current.timer);
       pendingChangeListDraftRef.current = null;
     }
     if (!latest && matchesStored) return;
-    local.set(changeListDraftScope, currentCommitComposerDraft);
+    const expected = matchesLocal && latest.retryOnRestore ? latest.base : undefined;
+    const pending: PendingChangeListDraft = {
+      draft: currentCommitComposerDraft,
+      base: expected || { comment: activeChangeListDraft.message.trim(), data: activeChangeList.data ?? null },
+    };
+    local.set(changeListDraftScope, pending);
     const patch = buildChangeListCommitDraftPatch(activeChangeList, currentCommitComposerDraft);
     pendingChangeListDraftRef.current = {
       scope: changeListDraftScope,
       timer: window.setTimeout(() => { void flushPendingChangeListDraftAsync(changeListDraftScope); }, 300),
       /** 保存排队时捕获的草稿，避免切换后误写到同名列表。 */
       save: async () => {
-        const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, patch);
+        const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, expected ? { ...patch, expected } : patch);
         if (!res.ok) {
+          pending.failed = true;
           setError(toErrorText(res.error, gt("workbench.changelist.saveCommitDraftFailed", "保存更改列表提交草稿失败")));
           return;
         }
+        const latestPending = local.get(changeListDraftScope);
+        if (latestPending !== pending) {
+          // 后一份草稿若保存失败，应按刚落盘的前一份判断能否安全重试。
+          if (latestPending) latestPending.base = { comment: patch.comment.trim(), data: patch.data };
+          return;
+        }
+        local.delete(changeListDraftScope);
         setStatus((prev) => {
-          if (!prev || prev.repoRoot !== repoRoot || local.get(changeListDraftScope) !== currentCommitComposerDraft) return prev;
+          if (!prev || prev.repoRoot !== repoRoot || local.has(changeListDraftScope)) return prev;
           return {
             ...prev,
             changeLists: {
@@ -5380,7 +5416,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   useEffect(() => {
     if (!diff) return;
     if (diff.mode !== "working" && diff.mode !== "staged" && !isStageCompareDiffMode(diff.mode)) return;
-    const diffPath = String(diff.path || "").trim().replace(/\\/g, "/");
+    const diffPath = String(diff.path || "").replace(/\\/g, "/");
     if (!diffPath) return;
     const entry = statusEntryByPath.get(diffPath);
     const stillValid = diff.mode === "staged"
@@ -5735,7 +5771,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 把当前已打开的 working/staged Diff hunk 快照同步进 partial commit 模型；若底层指纹变化，则显式清除失效选区。
    */
   useEffect(() => {
-    const diffPath = String(diff?.path || "").trim().replace(/\\/g, "/");
+    const diffPath = String(diff?.path || "").replace(/\\/g, "/");
     const entry = statusEntryByPath.get(diffPath);
     if (!canUseDiffPartialCommit({ diff, entry })) return;
     if (!entry) return;
@@ -5747,7 +5783,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         changeListId: String(entry.changeListId || "default").trim() || "default",
         snapshot: diff,
       });
-      invalidatedPath = String(result.invalidatedPath || "").trim();
+      invalidatedPath = result.invalidatedPath || "";
       return result.state;
     });
     if (!invalidatedPath) return;
@@ -6221,6 +6257,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const pushPreviewHasContent = useMemo<boolean>(() => {
     return (pushPreview?.commits.length || 0) > 0 || (pushPreview?.files.length || 0) > 0;
   }, [pushPreview?.commits.length, pushPreview?.files.length]);
+  const pushCreatesRemoteBranch = pushPreview?.canPush && pushPreview.expectedTarget?.remoteTip === "";
   /**
    * 判断 Push 空状态是否需要额外展示第二行原因，避免“没有可推送的提交”重复提示。
    */
@@ -6348,7 +6385,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 解析某个详情文件对应的提交哈希集合，并按日志中的时间顺序（老 -> 新）返回。
    */
   const resolveDetailPathCommitHashes = useCallback((targetPath: string, fallbackHashes?: string[]): string[] => {
-    const normalizedPath = String(targetPath || "").trim();
+    const normalizedPath = String(targetPath || "").replace(/\\/g, "/");
     const localHashes = detailHashMap.get(normalizedPath) || fallbackHashes || [];
     const set = new Set(localHashes.map((one) => String(one || "").trim()).filter(Boolean));
     if (set.size === 0) return [];
@@ -6370,11 +6407,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const groupDetailSelectionChangesByUniqueHash = useCallback((
     selectedChanges: ReturnType<typeof buildCommitDetailsSelectionChanges>,
   ): Array<{ hash: string; changes: ReturnType<typeof buildCommitDetailsSelectionChanges>; paths: string[] }> | null => {
-    const normalizedChanges = selectedChanges.filter((change) => !!String(change.path || "").trim());
+    const normalizedChanges = selectedChanges.filter((change) => !!change.path);
     const hashResolution = resolveDetailSelectionHashResolution(normalizedChanges.map((change) => change.path));
     if (!hashResolution.allPathsHaveSingleHash) return null;
     const changeByPath = new Map(
-      normalizedChanges.map((change) => [String(change.path || "").trim().replace(/\\/g, "/"), change] as const),
+      normalizedChanges.map((change) => [change.path, change] as const),
     );
     const groupedChanges = new Map<string, ReturnType<typeof buildCommitDetailsSelectionChanges>>();
     for (const item of hashResolution.items) {
@@ -6661,17 +6698,15 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 根据详情树上下文菜单目标，计算应执行动作的文件集合（支持文件夹递归）。
    */
   const resolveDetailMenuFileTargets = useCallback((targetPath: string): string[] => {
-    const cleanPath = String(targetPath || "").trim();
+    const cleanPath = String(targetPath || "");
     const nodeKey = detailNodeKeyByPath.get(cleanPath) || "";
     const targetInSelection = nodeKey ? selectedDetailNodeKeys.includes(nodeKey) : false;
-    const fromSelection = selectedDetailPaths
-      .map((one) => String(one || "").trim())
-      .filter(Boolean);
+    const fromSelection = selectedDetailPaths.filter(Boolean);
     if (fromSelection.length > 0 && (!cleanPath || targetInSelection)) return Array.from(new Set(fromSelection));
     if (!cleanPath) return [];
     const node = nodeKey ? detailNodeByKey.get(nodeKey) : null;
     if (node && node.filePaths.length > 0) {
-      return Array.from(new Set(node.filePaths.map((one) => String(one || "").trim()).filter(Boolean)));
+      return Array.from(new Set(node.filePaths.filter(Boolean)));
     }
     return [cleanPath];
   }, [detailNodeByKey, detailNodeKeyByPath, selectedDetailNodeKeys, selectedDetailPaths]);
@@ -7073,7 +7108,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       const targetRepoRoot = normalizeCommitRepoRoot(batch.repoRoot);
       const paths = Array.from(new Set(
         (batch.paths || [])
-          .map((one) => String(one || "").trim().replace(/\\/g, "/"))
+          .map((one) => String(one || "").replace(/\\/g, "/"))
           .filter(Boolean),
       ));
       if (!targetRepoRoot || paths.length === 0) continue;
@@ -7797,7 +7832,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!res.ok || !res.data || !Array.isArray(res.data.entries)) {
       if (feedback) return;
       const reasonCode = String(res.data?.reasonCode || "").trim();
-      if ((reasonCode === "merge-commit" || reasonCode === "non-linear-history" || reasonCode === "update-refs") && onOpenTerminalInApp) {
+      if ((reasonCode === "merge-commit" || reasonCode === "non-linear-history" || reasonCode === "update-refs" || reasonCode === "rebase-merges") && onOpenTerminalInApp) {
         const fallbackRes = await runLogActionAsync(repoRoot, {
           action: "interactiveRebase",
           hash: cleanHash,
@@ -8076,7 +8111,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 按当前文件装配 HEAD / Index / Working Tree 三份快照，复用现有 diff.get 链路实现只读三栏比较。
    */
   const openStageThreeWayDialogAsync = useCallback(async (pathText: string): Promise<void> => {
-    const cleanPath = String(pathText || "").trim().replace(/\\/g, "/");
+    const cleanPath = String(pathText || "").replace(/\\/g, "/");
     if (!repoRoot || !cleanPath) return;
     setStageThreeWayDialogState({
       path: cleanPath,
@@ -8207,11 +8242,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         repoRoot?: string;
       },
     ): Promise<void> => {
-      const cleanPath = String(path || "").trim().replace(/\\/g, "/");
+      const cleanPath = String(path || "").replace(/\\/g, "/");
       if (!cleanPath) return;
       const selectionPaths = Array.from(new Set(
         (selection?.paths || [])
-          .map((one) => String(one || "").trim().replace(/\\/g, "/"))
+          .map((one) => String(one || "").replace(/\\/g, "/"))
           .filter(Boolean),
       ));
       const normalizedSelectionPaths = Array.from(new Set(
@@ -8220,7 +8255,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       const selectionIndex = normalizedSelectionPaths.indexOf(cleanPath);
       await openDiffRequestAsync({
         path: cleanPath,
-        oldPath: String(selection?.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+        oldPath: String(selection?.oldPath || "").replace(/\\/g, "/") || undefined,
         mode,
         hash: String(hash || "").trim() || undefined,
         hashes,
@@ -8269,12 +8304,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 从 rollback viewer 打开临时前置 Diff 浮层；成功后浮在当前弹窗之上，关闭时恢复原 Diff。
    */
   const openRollbackViewerDiffAsync = useCallback(async (entry: GitRollbackBrowserEntry): Promise<void> => {
-    const pathText = String(entry.path || "").trim().replace(/\\/g, "/");
+    const pathText = entry.path;
     if (!pathText) return;
     const mode = resolveCommitPreviewDiffMode(entry, localChangesConfig);
     const request: CommitDiffOpenRequest = {
       path: pathText,
-      oldPath: String(entry.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+      oldPath: entry.oldPath,
       mode,
       selectionPaths: [pathText],
       selectionKind: "single",
@@ -8444,12 +8479,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setError(gt("workbench.misc.conflicts.noEntries", "当前没有可处理的冲突文件"));
       return;
     }
-    const focusPath = String(options?.focusPath || "").trim().replace(/\\/g, "/");
+    const focusPath = options?.focusPath || "";
     const checkedPathSet = new Set(entries.map((entry) => entry.path));
     const checkedPaths = Array.from(new Set(
-      (options?.checkedPaths || [])
-        .map((pathText) => String(pathText || "").trim().replace(/\\/g, "/"))
-        .filter((pathText) => checkedPathSet.has(pathText)),
+      (options?.checkedPaths || []).filter((pathText) => checkedPathSet.has(pathText)),
     ));
     const selectedPath = entries.some((entry) => entry.path === focusPath)
       ? focusPath
@@ -9164,25 +9197,23 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 切换统一冲突入口里当前聚焦的冲突文件，供列表单击与刷新恢复共用。
    */
   const selectConflictResolverPath = useCallback((pathText: string): void => {
-    const cleanPath = String(pathText || "").trim().replace(/\\/g, "/");
-    setConflictResolverDialogState((prev) => prev ? { ...prev, selectedPath: cleanPath } : prev);
+    setConflictResolverDialogState((prev) => prev ? { ...prev, selectedPath: pathText } : prev);
   }, []);
 
   /**
    * 切换统一冲突入口中的批量勾选集合，默认保持当前选中行不变，便于继续逐个检查。
    */
   const toggleConflictResolverCheckedPath = useCallback((pathText: string, checked: boolean): void => {
-    const cleanPath = String(pathText || "").trim().replace(/\\/g, "/");
-    if (!cleanPath) return;
+    if (!pathText) return;
     setConflictResolverDialogState((prev) => {
       if (!prev) return prev;
       const nextSet = new Set(prev.checkedPaths);
-      if (checked) nextSet.add(cleanPath);
-      else nextSet.delete(cleanPath);
+      if (checked) nextSet.add(pathText);
+      else nextSet.delete(pathText);
       return {
         ...prev,
         checkedPaths: Array.from(nextSet),
-        selectedPath: prev.selectedPath || cleanPath,
+        selectedPath: prev.selectedPath || pathText,
       };
     });
   }, []);
@@ -9345,12 +9376,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     options?: { reverse?: boolean; scopeRepoRoot?: string },
   ): Promise<void> => {
     if (!repoRoot) return;
-    const cleanPath = String(pathText || "").trim().replace(/\\/g, "/");
-    if (!cleanPath) return;
+    if (!pathText) return;
     const reverse = options?.reverse === true;
     const scopeRepoRoot = normalizeRepoRelativePath(options?.scopeRepoRoot);
     const targetRepoRoot = resolveScopedRepoRoot(repoRoot, scopeRepoRoot);
-    const targetRelativePath = resolveScopedRepoRelativePath(cleanPath, scopeRepoRoot);
+    const targetRelativePath = resolveScopedRepoRelativePath(pathText, scopeRepoRoot);
     if (!targetRepoRoot || !targetRelativePath) return;
     const requestSeq = conflictMergeLoadSeqRef.current + 1;
     conflictMergeLoadSeqRef.current = requestSeq;
@@ -9399,7 +9429,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       await openSourceInIdeAsync(targetRelativePath, targetRepoRoot);
       return;
     }
-    const pathText = String(conflictResolverDialogState?.selectedPath || "").trim();
+    const pathText = conflictResolverDialogState?.selectedPath || "";
     if (!pathText) return;
     await openConflictMergeDialogAsync(pathText, {
       reverse: conflictResolverDialogState?.reverseMerge === true,
@@ -9441,7 +9471,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const showMergeConflictInCommitPanel = useCallback((): void => {
     if (leftCollapsed) setLeftCollapsed(false);
     setLeftTab("commit");
-    const pathText = String(conflictResolverDialogState?.selectedPath || "").trim();
+    const pathText = conflictResolverDialogState?.selectedPath || "";
     if (pathText) {
       setSelectedPaths([pathText]);
       setExactlySelectedPaths([pathText]);
@@ -9480,6 +9510,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     options?: {
       dedupeKey?: string;
       closeResolver?: boolean;
+      expectedConflictOperation?: string;
     },
   ): Promise<void> => {
     const normalizedTargetRepoRoot = normalizeCommitRepoRoot(targetRepoRoot);
@@ -9489,7 +9520,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       conflictResolverAutoContinueKeyRef.current = options.dedupeKey;
     }
     if (options?.closeResolver) closeConflictResolverDialog();
-    const res = await continueRepositoryOperationAsync(normalizedTargetRepoRoot);
+    const res = await continueRepositoryOperationAsync(normalizedTargetRepoRoot, options?.expectedConflictOperation);
     if (res.ok || res.data?.shouldRefresh === true) {
       await refreshAllAsync({ keepLog: false });
     }
@@ -9552,7 +9583,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const resolveConflictMergeAsync = useCallback(async (result: { resultText: string } | { side: "ours" | "theirs" }): Promise<void> => {
     if (!conflictMergeDialogState?.snapshot) return;
     const snapshot = conflictMergeDialogState.snapshot;
-    if (!snapshot.validationToken) {
+    const validationToken = conflictMergeDialogState.retryValidationToken || snapshot.validationToken;
+    if (!validationToken) {
       setError(gt("dialogs.conflictMerge.prompts.staleSnapshot", "冲突内容已变化，请重新读取后再应用"));
       return;
     }
@@ -9567,17 +9599,21 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const writeRes = await applyConflictMergeSnapshotAsync(conflictMergeDialogState.repoRoot, {
       ...result,
       path: snapshot.path,
-      validationToken: snapshot.validationToken,
+      validationToken,
       reverse: conflictMergeDialogState.reverse,
     });
     if (!writeRes.ok) {
-      setConflictMergeDialogState((prev) => prev ? { ...prev, saving: false } : prev);
+      setConflictMergeDialogState((prev) => prev?.snapshot === snapshot ? {
+        ...prev,
+        saving: false,
+        retryValidationToken: writeRes.data?.retryValidationToken || prev.retryValidationToken,
+      } : prev);
       setError(getErrorText(writeRes.error, "workbench.misc.conflicts.writeResultFailed", "写入冲突结果失败"));
       return;
     }
     closeConflictMergeDialog();
     if (!targetRepoRoot) return;
-    await continueResolvedOperationAsync(targetRepoRoot);
+    await continueResolvedOperationAsync(targetRepoRoot, { expectedConflictOperation: writeRes.data?.operationIdentity });
   }, [closeConflictMergeDialog, conflictMergeDialogState, continueResolvedOperationAsync, gt]);
 
   /**
@@ -9615,17 +9651,18 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 导出当前 Diff 的 Patch 文本到文件，作为 Create Patch 对话框的面板内等价实现。
    */
   const exportPatchAsync = useCallback(async (): Promise<void> => {
-    if (!repoRoot || !diff) return;
+    const targetRepoRoot = diff?.repoRoot || repoRoot;
+    if (!targetRepoRoot || !diff) return;
     if (!canExportPatchFromDiffMode(diff.mode)) {
       setError(gt("workbench.misc.diff.exportUnsupported", "当前比较视图不支持导出 Patch"));
       return;
     }
-    const res = await getDiffPatchAsync(repoRoot, {
+    const res = await getDiffPatchAsync(targetRepoRoot, {
       path: diff.path,
       oldPath: diff.oldPath,
       mode: diff.mode,
-      hash: diff.mode === "commit" ? (diff.hash || selectedCommitHashes[0]) : undefined,
-      hashes: diff.mode === "commit" ? diff.hashes : undefined,
+      hash: diff.mode === "commit" ? (diff.hash || selectedCommitHashes[0]) : diff.hash,
+      hashes: diff.hashes,
       shelfRef: diff.shelfRef,
     });
     if (!res.ok || !res.data) {
@@ -10040,15 +10077,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     onContinue?: () => Promise<void>;
   }): void => {
     const entries = (args.entries || []).filter((entry) => !entry.ignored && !entry.untracked);
-    const allowedPaths = new Set(entries.map((entry) => String(entry.path || "").trim()).filter(Boolean));
-    const selectedPaths = (args.selectedPaths || []).filter((path) => allowedPaths.has(String(path || "").trim()));
-    const normalizedRefreshPaths = Array.from(new Set(
-      (args.refreshPaths || entries.map((entry) => entry.path))
-        .map((path) => String(path || "").trim())
-        .filter(Boolean),
-    ));
-    const activePath = allowedPaths.has(String(args.activePath || "").trim())
-      ? String(args.activePath || "").trim()
+    const allowedPaths = new Set(entries.map((entry) => entry.path).filter(Boolean));
+    const selectedPaths = (args.selectedPaths || []).filter((path) => allowedPaths.has(path));
+    const normalizedRefreshPaths = Array.from(new Set((args.refreshPaths || entries.map((entry) => entry.path)).filter(Boolean)));
+    const activePath = args.activePath && allowedPaths.has(args.activePath)
+      ? args.activePath
       : (selectedPaths[0] || entries[0]?.path || "");
     rollbackViewerContinueRef.current = args.onContinue || null;
     setRollbackViewerSubmitting(false);
@@ -10069,7 +10102,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    */
   const submitRollbackViewerAsync = useCallback(async (continueAfterRollback: boolean): Promise<void> => {
     if (!repoRoot || !rollbackViewerState) return;
-    const rollbackPaths = rollbackViewerState.selectedPaths.map((path) => String(path || "").trim()).filter(Boolean);
+    const rollbackPaths = rollbackViewerState.selectedPaths.filter(Boolean);
     if (rollbackPaths.length <= 0) {
       setError(gt("workbench.rollbackViewer.selectChangesRequired", "请选择需要回滚的更改"));
       return;
@@ -10103,11 +10136,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
     setStatus(res.data);
     const nextEntries = buildOperationProblemRollbackEntries(rollbackViewerState.refreshPaths, res.data.entries || []);
-    const allowedPaths = new Set(nextEntries.map((entry) => String(entry.path || "").trim()).filter(Boolean));
-    const nextSelectedPaths = rollbackViewerState.selectedPaths.filter((path) => allowedPaths.has(String(path || "").trim()));
+    const allowedPaths = new Set(nextEntries.map((entry) => entry.path).filter(Boolean));
+    const nextSelectedPaths = rollbackViewerState.selectedPaths.filter((path) => allowedPaths.has(path));
     const fallbackSelectedPaths = nextSelectedPaths.length > 0 ? nextSelectedPaths : Array.from(allowedPaths);
-    const nextActivePath = allowedPaths.has(String(rollbackViewerState.activePath || "").trim())
-      ? String(rollbackViewerState.activePath || "").trim()
+    const nextActivePath = rollbackViewerState.activePath && allowedPaths.has(rollbackViewerState.activePath)
+      ? rollbackViewerState.activePath
       : (fallbackSelectedPaths[0] || nextEntries[0]?.path || "");
     setRollbackViewerState((prev) => prev ? {
       ...prev,
@@ -10128,7 +10161,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       return;
     }
     const problemFiles = Array.from(new Set(
-      (operationProblem.files || []).map((filePath) => String(filePath || "").trim().replace(/\\/g, "/")).filter(Boolean),
+      (operationProblem.files || []).map((filePath) => filePath.replace(/\\/g, "/")).filter(Boolean),
     ));
     const entries = buildOperationProblemRollbackEntries(problemFiles, status?.entries || []);
     if (entries.length <= 0) {
@@ -10407,6 +10440,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const retryPushAsync = async (): Promise<void> => {
       await runPushExecutionAsync({
         ...basePushPayload,
+        expectedTarget: basePushPayload.expectedTarget ? { ...basePushPayload.expectedTarget, sourceTip: undefined } : undefined,
         reviewRemote: false,
         updateIfRejected: false,
       }, {
@@ -11217,18 +11251,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    */
   const openUpdateResetDialogAsync = useCallback(async (): Promise<void> => {
     if (!repoRoot) return;
-    const res = await getUpdateOptionsAsync(repoRoot);
+    const requestScope = refreshScopeRef.current;
+    const res = await getUpdateResetPreviewAsync(repoRoot);
+    if (refreshScopeRef.current !== requestScope) return;
     if (!res.ok || !res.data) {
       setError(toErrorText(res.error, gt("workbench.updateReset.loadFailed", "读取 Reset 预览失败")));
-      return;
-    }
-    const branchName = String(res.data.methodResolution.currentBranch || "").trim();
-    if (!branchName) {
-      setError(gt("workbench.updateReset.detachedHeadUnsupported", "当前处于游离 HEAD，无法执行重置更新"));
-      return;
-    }
-    if (!res.data.methodResolution.currentUpstream) {
-      setError(gt("workbench.updateReset.noUpstream", "当前分支未配置远端跟踪分支，无法重置"));
       return;
     }
     setUpdateResetSnapshot(res.data);
@@ -11251,11 +11278,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!repoRoot || !updateResetSnapshot) return;
     const payload = {
       updateMethod: "reset",
-      expectedResetTarget: {
-        repoRoot: updateResetSnapshot.scopePreview.requestedRepoRoot,
-        branch: updateResetSnapshot.methodResolution.currentBranch,
-        upstream: updateResetSnapshot.methodResolution.currentUpstream,
-      },
+      expectedResetTarget: updateResetSnapshot,
     };
     setUpdateResetSubmitting(true);
     setUpdateResetDialogOpen(false);
@@ -12035,9 +12058,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       await flushPendingChangeListDraftAsync(changeListDraftScope);
       if (!stillShowsSubmittedDraft()) return;
       const patch = buildChangeListCommitDraftPatch(activeChangeList, { ...currentCommitComposerDraft, message: "" });
+      const expected = { comment: currentCommitComposerDraft.message.trim(), data: patch.data };
       await queueChangeListDraftWriteAsync(changeListDraftScope, async () => {
         if (!stillShowsSubmittedDraft()) return;
-        const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, patch);
+        const res = await updateChangeListDataAsync(repoRoot, activeChangeListId, { ...patch, expected });
         if (!res.ok) {
           setError(getErrorText(res.error, "workbench.changelist.clearCommitDraftsFailed", "清理更改列表提交草稿失败"));
           return;
@@ -12775,7 +12799,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       const confirmDeleteSelectionAsync = async (): Promise<boolean> => {
         const effectiveTargets = Array.from(new Set((actionSelectedDeleteTargets.length > 0 ? actionSelectedDeleteTargets : files).filter(Boolean)));
         if (effectiveTargets.length === 0) return false;
-        const targetName = String(effectiveTargets[0] || "").trim().replace(/\\/g, "/").split("/").filter(Boolean).pop() || effectiveTargets[0] || "";
+        const targetName = effectiveTargets[0].replace(/\\/g, "/").split("/").filter(Boolean).pop() || effectiveTargets[0];
         const description = effectiveTargets.length === 1
           ? (options?.targetKindHint === "folder"
               ? gt("workbench.changes.deleteFolderConfirm", "确定删除所选文件夹 '{{name}}' 吗？", { name: targetName })
@@ -12928,7 +12952,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       if (action === "addToVcs") {
         const addTargets = Array.from(new Set(
           (actionSelectedDeleteTargets.length > 0 ? actionSelectedDeleteTargets : actionSelectedPaths)
-            .map((one) => String(one || "").trim())
+            .map((one) => String(one || ""))
             .filter(Boolean),
         ));
         if (addTargets.length === 0) return;
@@ -13187,8 +13211,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    */
   const runDetailMenuActionAsync = useCallback(
     async (action: string, targetPath: string, targetHash?: string, targetPaths?: string[], targetHashes?: string[]): Promise<void> => {
-      const path = String(targetPath || "").trim();
-      const normalizedPaths = Array.from(new Set((targetPaths || [path]).map((one) => String(one || "").trim()).filter(Boolean)));
+      const path = String(targetPath || "");
+      const normalizedPaths = Array.from(new Set((targetPaths || [path]).filter(Boolean)));
       const hashResolution = resolveDetailSelectionHashResolution(normalizedPaths);
       const normalizedCommitHashes = Array.from(new Set(
         ((targetHashes && targetHashes.length > 0) ? targetHashes : hashResolution.uniqueHashes)
@@ -13224,7 +13248,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         const primaryChange = selectedChanges.find((change) => change.path === primaryPath) || selectedChanges[0];
         await openDiffAsync(primaryPath, "revisionToRevision", normalizedCommitHashes[1], normalizedCommitHashes, {
           ...diffSelectionMeta,
-          oldPath: String(primaryChange?.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+          oldPath: primaryChange?.oldPath,
         });
         return;
       }
@@ -16057,7 +16081,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                     if (!open) closeConflictMergeDialog();
                   }}
                   onRefresh={() => {
-                    const pathText = String(conflictMergeDialogState?.relativePath || "").trim();
+                    const pathText = conflictMergeDialogState?.relativePath || "";
                     if (!pathText) return;
                     const scopeRepoRoot = repoRoot
                       ? resolveConflictResolverScopeKey(repoRoot, String(conflictMergeDialogState?.repoRoot || "").trim()) || undefined
@@ -16074,13 +16098,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                     void resolveConflictMergeAsync({ side: source });
                   }}
                   onOpenInIde={() => {
-                    const targetPath = String(conflictMergeDialogState?.relativePath || "").trim();
+                    const targetPath = conflictMergeDialogState?.relativePath || "";
                     const targetRepoRoot = String(conflictMergeDialogState?.repoRoot || "").trim();
                     if (!targetPath || !targetRepoRoot) return;
                     void openSourceInIdeAsync(targetPath, targetRepoRoot);
                   }}
                   onOpenInSystem={() => {
-                    const targetPath = String(conflictMergeDialogState?.relativePath || "").trim();
+                    const targetPath = conflictMergeDialogState?.relativePath || "";
                     const targetRepoRoot = String(conflictMergeDialogState?.repoRoot || "").trim();
                     if (!targetPath || !targetRepoRoot) return;
                     void openRepoPathInSystemAsync(targetPath, targetRepoRoot);
@@ -17659,7 +17683,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 按当前 Diff 文件同步 partial commit 选区，并把“是否仍有任何纳入内容”回写到 inclusion model。
    */
   const syncDiffPartialHunkSelection = useCallback((updater: (prev: PartialCommitSelectionState, pathText: string) => PartialCommitSelectionState): void => {
-    const pathText = String(diff?.path || "").trim().replace(/\\/g, "/");
+    const pathText = String(diff?.path || "").replace(/\\/g, "/");
     if (!pathText) return;
     const diffRepoRoot = normalizeCommitRepoRoot(selectedLeadCommitEntry?.repositoryRoot || repoRoot);
     const diffEntry = statusEntryByScopedPath.get(buildCommitInclusionLookupKey(pathText, diffRepoRoot)) || statusEntryByPath.get(pathText);
@@ -17725,7 +17749,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 清除当前 Diff 文件的 partial 选区，显式回退到整文件提交语义。
    */
   const clearDiffPartialCommitSelection = useCallback((): void => {
-    const pathText = String(diff?.path || "").trim().replace(/\\/g, "/");
+    const pathText = String(diff?.path || "").replace(/\\/g, "/");
     if (!pathText) return;
     const diffRepoRoot = normalizeCommitRepoRoot(selectedLeadCommitEntry?.repositoryRoot || repoRoot);
     setPartialCommitSelectionState((prev) => clearPartialCommitSelection(prev, pathText, diffRepoRoot));
@@ -17751,7 +17775,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const diffModeCompactLabel = diffMode === "side" ? gt("workbench.misc.diff.side", "并排") : gt("workbench.misc.diff.unified", "统一");
     const whitespaceCompactLabel = ignoreWhitespace ? gt("workbench.misc.diff.ignoreWhitespace", "忽略") : gt("workbench.misc.diff.whitespace", "空白");
     const highlightCompactLabel = highlightWords ? gt("workbench.misc.diff.on", "高亮") : gt("workbench.misc.diff.off", "关闭");
-    const diffPath = String(diff?.path || "").trim().replace(/\\/g, "/");
+    const diffPath = String(diff?.path || "").replace(/\\/g, "/");
     const diffRepoRoot = normalizeCommitRepoRoot(selectedLeadCommitEntry?.repositoryRoot || repoRoot);
     const diffEntry = diffPath
       ? statusEntryByScopedPath.get(buildCommitInclusionLookupKey(diffPath, diffRepoRoot)) || statusEntryByPath.get(diffPath)
@@ -17798,12 +17822,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       : gt("workbench.misc.diff.partialGuide", "可直接点击 Diff 中缝与行侧复选框，或先框选 changed line 后批量纳入 / 排除");
     const diffSelectionPaths = Array.from(new Set(
       (diff?.selectionPaths || [])
-        .map((one) => String(one || "").trim().replace(/\\/g, "/"))
+        .map((one) => String(one || "").replace(/\\/g, "/"))
         .filter(Boolean),
     ));
     const diffFileSelectionCount = diffSelectionPaths.length;
     const diffFileSelectionIndex = diff
-      ? Math.max(0, diffSelectionPaths.indexOf(String(diff.path || "").trim().replace(/\\/g, "/")))
+      ? Math.max(0, diffSelectionPaths.indexOf(diffPath))
       : -1;
     if (!viewOptions.detailsPreviewShown && !diff) {
       return (
@@ -17907,7 +17931,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               variant="ghost"
               disabled={!diff?.path || isCommitTreeResetRequired(totalCommitTreeFileCount)}
               onClick={() => {
-                const targetPath = String(diff?.path || "").trim();
+                const targetPath = diffPath;
                 if (!targetPath) return;
                 const preferredChangeListId = statusEntryByPath.get(targetPath)?.changeListId;
                 selectInCommitTreeByPath(targetPath, preferredChangeListId);
@@ -18606,11 +18630,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         if (isRemote && (!remoteParsed || remoteParsed.branch === "HEAD")) return null;
         const isCurrentBranchTarget = isLocal && refName === String(repoBranch || "").trim();
         const checkedOutInOtherWorktree = isLocal
-          ? (worktreeItems.find((item) => {
-              const branch = String(item.branch || "").trim();
-              if (!branch || branch !== refName) return false;
-              return normalizePathForCompare(String(item.path || "")) !== currentWorktreePath;
-            }) || null)
+          ? findOtherBranchWorktree(worktreeItems, refName, currentWorktreePath)
           : null;
         const branchCheckedOutInOtherWorktreePath = checkedOutInOtherWorktree ? String(checkedOutInOtherWorktree.path || "").trim() : "";
         const canCheckout = !isCurrentBranchTarget && !branchCheckedOutInOtherWorktreePath;
@@ -19185,11 +19205,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const currentWorktreePath = normalizePathForCompare(menuBranchRepoRoot);
     const hasWorktreeSnapshot = worktreeItems.some((item) => normalizePathForCompare(item.path) === currentWorktreePath);
     const checkedOutInOtherWorktree = canLocalBranchOperation && hasWorktreeSnapshot
-      ? (worktreeItems.find((item) => {
-          const branch = String(item.branch || "").trim();
-          if (!branch || branch !== target) return false;
-          return normalizePathForCompare(String(item.path || "")) !== currentWorktreePath;
-        }) || null)
+      ? findOtherBranchWorktree(worktreeItems, target, currentWorktreePath)
       : null;
     const branchCheckedOutInOtherWorktreePath = checkedOutInOtherWorktree ? String(checkedOutInOtherWorktree.path || "").trim() : "";
     const hasCurrentBranch = !menuRepoDetached && !!menuCurrentBranch;
@@ -19489,9 +19505,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 ) : (
                   <div className="flex h-full items-center justify-center">
                     <div className="max-w-[280px] rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] px-4 py-4 text-center">
-                      <div className="text-sm font-medium">{gt("workbench.misc.push.noContent", "当前没有需要推送的内容")}</div>
+                      <div className="text-sm font-medium">
+                        {pushCreatesRemoteBranch ? gt("workbench.misc.push.createsBranch", "推送将创建远端分支") : gt("workbench.misc.push.noContent", "当前没有需要推送的内容")}
+                      </div>
                       <div className="mt-1 text-[11px] text-[var(--cf-text-secondary)]">
-                        {pushShouldShowEmptyReason ? pushPreview?.disabledReason : gt("workbench.misc.push.synced", "本地分支与远端分支已同步。")}
+                        {pushCreatesRemoteBranch ? pushRepoRoute.target : pushShouldShowEmptyReason ? pushPreview?.disabledReason : gt("workbench.misc.push.synced", "本地分支与远端分支已同步。")}
                       </div>
                     </div>
                   </div>
@@ -19586,7 +19604,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                             count: pushPreview.remoteCommitCount || 0, hash: pushPreview.expectedTarget?.remoteTip?.slice(0, 8) || "",
                           })
                           : pushPreview.remoteState === "needs-fetch"
-                            ? gt("workbench.misc.push.fetchRequired", "远端有尚未获取的提交。请先获取，再确认推送。")
+                            ? pushPreview.canFetchTarget
+                              ? gt("workbench.misc.push.fetchRequired", "远端有尚未获取的提交。请先获取，再确认推送。")
+                              : gt("workbench.misc.push.fetchRequiredManually", "请先用工具栏的获取功能，再重新打开推送预览。")
                             : gt("workbench.misc.push.remoteUnverified", "未能确认远端提交；普通推送仍由服务端校验。")}
                       </div>
                     ) : null}
@@ -19852,8 +19872,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    */
   const renderUpdateResetDialog = (): JSX.Element | null => {
     if (!updateResetSnapshot) return null;
-    const branchName = String(updateResetSnapshot.methodResolution.currentBranch || "").trim();
-    const upstream = String(updateResetSnapshot.methodResolution.currentUpstream || "").trim();
+    const { branch: branchName, upstream } = updateResetSnapshot;
     return (
       <Dialog
         open={updateResetDialogOpen}

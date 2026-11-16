@@ -69,7 +69,7 @@ export function updateChangeListData(
   userDataPath: string,
   repoRoot: string,
   id: string,
-  patch: { comment?: string | null; data?: Record<string, any> | null },
+  patch: Parameters<ChangeListPlatformService["updateChangeListMetadata"]>[1],
 ): { ok: boolean; data?: any; error?: string } {
   try {
     return { ok: true, data: createChangeListPlatformService(userDataPath, repoRoot).updateChangeListMetadata(id, patch) };

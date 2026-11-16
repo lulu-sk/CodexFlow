@@ -146,6 +146,69 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it.each([false, true])("恢复失败的草稿时只重试一次且保护别处的更新（冲突：%s）", async (changedElsewhere) => {
+    const previousHost = window.host;
+    let storedDraft = "磁盘旧稿";
+    let attempts = 0;
+    const call = vi.fn(async ({ action, payload }: {
+      action: string;
+      payload?: { repoPath?: string; comment?: string; expected?: { comment: string; data: null } };
+    }) => {
+      const repoRoot = payload?.repoPath;
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot, branch: "main", entries: [], ignoredEntries: [],
+        localChanges: { changeListsEnabled: true, stagingAreaEnabled: false },
+        changeLists: { activeListId: "default", lists: [{
+          id: "default", name: "Default", isDefault: true, comment: repoRoot === "/draft-repo" ? storedDraft : "",
+        }] },
+      } };
+      if (action === "changelist.updateData") {
+        attempts += 1;
+        if (attempts === 1) return { ok: false, error: "暂时无法保存" };
+        if (payload?.expected?.comment !== storedDraft) return { ok: false, error: "草稿已经在别处更新" };
+        storedDraft = payload.comment || "";
+        return { ok: true, data: {} };
+      }
+      if (action === "log.get") return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/draft-repo" active />); });
+      const editor = host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input");
+      expect(editor?.value).toBe("磁盘旧稿");
+      await act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, "value")?.set?.call(editor, "未保存的输入");
+        editor?.dispatchEvent(new Event("input", { bubbles: true }));
+      });
+      await act(async () => { root.render(<GitWorkbench repoPath="/other-repo" active />); });
+      expect(attempts).toBe(1);
+      if (changedElsewhere) storedDraft = "别处的新稿";
+      await act(async () => { root.render(<GitWorkbench repoPath="/draft-repo" active />); });
+      expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe("未保存的输入");
+      await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+      expect(attempts).toBe(2);
+      expect(storedDraft).toBe(changedElsewhere ? "别处的新稿" : "未保存的输入");
+      if (!changedElsewhere) {
+        await act(async () => { root.render(<GitWorkbench repoPath="/other-repo" active />); });
+        storedDraft = "别处的新稿";
+        await act(async () => { root.render(<GitWorkbench repoPath="/draft-repo" active />); });
+        expect(host.querySelector<HTMLTextAreaElement>("textarea.cf-git-editor-input")?.value).toBe("别处的新稿");
+      }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("切换项目后应立即加载新仓库，并丢弃旧仓库的检测结果", async () => {
     const previousHost = window.host;
     let releaseDetect!: () => void;

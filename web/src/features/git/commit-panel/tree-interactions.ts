@@ -147,7 +147,7 @@ export function buildCommitTreeCopyText(args: {
   const selected = new Set(args.selectedRowKeys);
   return args.rows
     .filter((row) => selected.has(row.key))
-    .map((row) => String(row.textPresentation || "").trim())
+    .map((row) => String(row.textPresentation || ""))
     .filter(Boolean)
     .join("\n");
 }

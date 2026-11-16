@@ -16,13 +16,14 @@ describe("change context actions", () => {
     return map[key] || fallback;
   };
 
-  it("应只收集未解决冲突路径，并统一去重为 `/` 分隔", () => {
+  it("应按原始文件名去重，保留只有空格不同的冲突路径", () => {
     expect(collectSelectedConflictPaths([
-      { path: "src\\conflict.ts", conflictState: "conflict" },
+      { path: "src/ conflict.ts ", conflictState: "conflict" },
+      { path: "src/conflict.ts", conflictState: "conflict" },
       { path: "src/conflict.ts", conflictState: "conflict" },
       { path: "src/resolved.ts", conflictState: "resolved" },
       { path: "src/plain.ts", conflictState: undefined },
-    ] as any)).toEqual(["src/conflict.ts"]);
+    ])).toEqual(["src/ conflict.ts ", "src/conflict.ts"]);
   });
 
   it("存在冲突选择时，右键动作顺序应固定为 Merge、Accept Theirs、Accept Yours", () => {
