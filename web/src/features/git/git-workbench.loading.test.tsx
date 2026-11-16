@@ -135,11 +135,11 @@ describe("Git 工作台首次加载", () => {
         await statusReady;
         return { ok: true, data: {
           repoRoot: "/repo", branch: "main", ignoredEntries: [],
-          entries: [{
-            path: "sample.txt", x: " ", y: "M", staged: false, unstaged: true,
+          entries: ["sample.txt", "zebra.txt"].map((path) => ({
+            path, x: " ", y: "M", staged: false, unstaged: true,
             untracked: false, ignored: false, renamed: false, deleted: false,
             statusText: "M", changeListId: "default",
-          }],
+          })),
           changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
         } };
       }
@@ -149,7 +149,8 @@ describe("Git 工作台首次加载", () => {
         return { ok: true, data: { path: "sample.txt", mode: "working", isBinary: false, leftText: "原文", rightText: "修改" } };
       return { ok: false, error: "测试未提供此数据" };
     });
-    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    window.host = { gitFeature: { call }, utils: { showInFolder } } as unknown as typeof window.host;
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -171,6 +172,22 @@ describe("Git 工作台首次加载", () => {
       expect(call.mock.calls.some(([request]) => request.action === "diff.get")).toBe(true);
       expect(mocks.loadDiff).toHaveBeenCalledTimes(1);
       expect(host.querySelector('[data-testid="loaded-diff"]')).not.toBeNull();
+      const sampleRow = host.querySelector('[data-testid^="commit-node-"][title="sample.txt"]');
+      const zebraRow = host.querySelector('[data-testid^="commit-node-"][title="zebra.txt"]');
+      for (const [row, ctrlKey] of [[sampleRow, false], [zebraRow, true]] as const)
+        await act(async () => { row?.dispatchEvent(new MouseEvent("click", { bubbles: true, ctrlKey })); });
+      expect(host.querySelectorAll('[data-testid^="commit-node-"].cf-git-row-selected')).toHaveLength(2);
+      await act(async () => { zebraRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+      const locationButton = Array.from(document.querySelectorAll<HTMLButtonElement>(".cf-git-menu-item"))
+        .find((button) => button.textContent?.trim() === "打开文件所在位置");
+      expect(locationButton).toBeDefined();
+      await act(async () => { locationButton?.click(); });
+      expect(showInFolder).toHaveBeenCalledWith("/repo/zebra.txt");
+      const groupRow = host.querySelector('[data-testid^="commit-group-"]');
+      expect(groupRow).not.toBeNull();
+      await act(async () => { groupRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+      expect(document.querySelector('[data-action-group="ChangesViewPopupMenuShared"]')?.textContent)
+        .not.toContain("打开文件所在位置");
     } finally {
       releaseStatus();
       await act(async () => root.unmount());

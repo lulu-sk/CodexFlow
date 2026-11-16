@@ -1,7 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import type { CommitSelectionContext } from "./types";
+import type { CommitSelectionContext, CommitTreeNode } from "./types";
+
+export type GitFileLocationTarget = { path: string; kind: "file" | "folder" };
+
+/** 从实际右键的节点取工作区位置；仓库根目录的相对路径可以为空。 */
+export function resolveCommitTreeLocationTarget(node: CommitTreeNode): GitFileLocationTarget | undefined {
+  const path = node.workspaceRelativePath ?? node.fullPath;
+  if (node.isFile && path) return { path, kind: "file" };
+  if (node.kind === "repository" || (path && (node.kind === "directory" || node.kind === "module")))
+    return { path, kind: "folder" };
+}
 
 export type CommitTreeSharedMenuActionId =
   | "commitFile"

@@ -255,6 +255,9 @@ describe("GitDetailsBrowser", () => {
 
   it("提交详情右键菜单应保持与参考实现一致的历史与父项文案，并在多提交聚合时禁用历史动作", async () => {
     const mounted = createMountedRoot();
+    const directory = { ...DETAIL_NODE, key: "folder:src", name: "src", fullPath: "src", isFile: false };
+    const canOpenLocation = vi.fn().mockResolvedValueOnce(false).mockResolvedValueOnce(true).mockResolvedValueOnce(true);
+    const onOpenLocation = vi.fn();
     try {
       await act(async () => {
         mounted.root.render(
@@ -265,7 +268,7 @@ describe("GitDetailsBrowser", () => {
               files: [{ path: "src/app.ts", count: 2, status: "M", hashes: ["def5678", "abc1234"] }],
             }}
             detailFilesFlat={["src/app.ts"]}
-            detailFileRows={[{ node: DETAIL_NODE, depth: 0 }]}
+            detailFileRows={[{ node: directory, depth: 0 }, { node: DETAIL_NODE, depth: 1 }]}
             detailCountMap={new Map([["src/app.ts", 2]])}
             selectedDetailNodeKeys={[DETAIL_NODE.key]}
             selectedDetailPaths={["src/app.ts"]}
@@ -299,6 +302,8 @@ describe("GitDetailsBrowser", () => {
             onToggleExpanded={() => {}}
             onEnsureSelected={() => {}}
             onOpenDiff={() => {}}
+            canOpenLocation={canOpenLocation}
+            onOpenLocation={onOpenLocation}
             onRunAction={() => {}}
             onRefresh={() => {}}
             onToggleShowParentChanges={() => {}}
@@ -325,6 +330,17 @@ describe("GitDetailsBrowser", () => {
       expect(pathHistoryButton?.title).toBe("多选提交聚合详情暂不支持");
       expect(parentChangesButton).toBeTruthy();
       expect(parentChangesButton?.textContent).toContain("✓ 显示对父项的更改");
+      expect(menuButtons.some((button) => button.textContent?.trim() === "打开文件所在位置")).toBe(false);
+      const directoryButton = document.querySelector('button.cf-git-tree-row span[title="src"]')?.closest("button");
+      expect(directoryButton).toBeTruthy();
+      for (const [row, path, kind] of [[directoryButton, "src", "folder"], [fileButton, "src/app.ts", "file"]] as const) {
+        await act(async () => { row?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+        const locationButton = Array.from(document.querySelectorAll<HTMLButtonElement>(".cf-git-menu-item"))
+          .find((button) => button.textContent?.trim() === "打开文件所在位置");
+        expect(locationButton).toBeDefined();
+        await act(async () => { locationButton?.click(); });
+        expect(onOpenLocation).toHaveBeenLastCalledWith({ path, kind });
+      }
     } finally {
       mounted.unmount();
     }

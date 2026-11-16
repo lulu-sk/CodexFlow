@@ -107,7 +107,7 @@ export type CommitTreeNode = {
   key: string;
   name: string;
   fullPath: string;
-  /** 分组裁掉目录前缀时，保留相对于工作台根目录的真实路径。 */
+  /** 分组节点相对于工作台根目录的真实路径，根仓库用空字符串表示。 */
   workspaceRelativePath?: string;
   isFile: boolean;
   count: number;

@@ -241,6 +241,7 @@ describe("SpecialFilesDialog", () => {
     cleanup = mounted.unmount;
     const onStagePaths = vi.fn(async () => {});
     const onIgnoreEntries = vi.fn();
+    const onOpenLocation = vi.fn();
     act(() => {
       mounted.root.render(
         <SpecialFilesDialog
@@ -266,6 +267,7 @@ describe("SpecialFilesDialog", () => {
           onStagePaths={onStagePaths}
           onDeletePaths={async () => {}}
           onIgnoreEntries={onIgnoreEntries}
+          onOpenLocation={onOpenLocation}
         />,
       );
     });
@@ -289,6 +291,14 @@ describe("SpecialFilesDialog", () => {
       expect.objectContaining({ path: "src/app.ts" }),
     ], expect.any(Object));
     expect(document.querySelector('[data-action-group="Unversioned.Files.Dialog.Popup"]')).not.toBeNull();
+    await act(async () => {
+      fileRow?.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true }));
+    });
+    const locationButton = Array.from(document.querySelectorAll("button"))
+      .find((node) => node.textContent === "打开文件所在位置");
+    expect(locationButton).toBeDefined();
+    await act(async () => { locationButton?.click(); });
+    expect(onOpenLocation).toHaveBeenCalledWith({ path: "src/app.ts", kind: "file" });
   });
 
   it("ignore 动作应保留选中条目的仓库归属，供外层按仓分组处理", async () => {

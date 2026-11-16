@@ -13,6 +13,7 @@ import { useVirtualWindow } from "../use-virtual-window";
 import { resolveSpecialFilesActionGroups } from "./action-groups";
 import { SPECIAL_FILES_ROW_HEIGHT } from "./config";
 import { normalizeCommitGroupingKeys } from "./config";
+import { resolveCommitTreeLocationTarget, type GitFileLocationTarget } from "./context-menu-model";
 import { buildSpecialFilesDataSnapshot } from "./data-context";
 import { buildCommitTree } from "./changes-tree-view-model";
 import { buildCommitTreeCopyText, findCommitSpeedSearchMatch } from "./tree-interactions";
@@ -32,6 +33,7 @@ type BrowseDialogState = {
 type SpecialFilesActionMenuState = {
   x: number;
   y: number;
+  locationTarget?: GitFileLocationTarget;
 };
 
 type SpecialFilesDialogProps = {
@@ -49,6 +51,7 @@ type SpecialFilesDialogProps = {
   onStagePaths: (paths: string[]) => Promise<void>;
   onDeletePaths: (paths: string[]) => Promise<void>;
   onIgnoreEntries: (entries: GitStatusEntry[], anchor?: { x: number; y: number }) => void;
+  onOpenLocation?: (target: GitFileLocationTarget) => void;
 };
 
 /**
@@ -849,7 +852,11 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                       onContextMenu={(event) => {
                         event.preventDefault();
                         if (!selectedNodeKeySet.has(row.node.key)) applyBrowseSelection(row.node.key);
-                        setActionMenuState({ x: event.clientX, y: event.clientY });
+                        setActionMenuState({
+                          x: event.clientX,
+                          y: event.clientY,
+                          locationTarget: resolveCommitTreeLocationTarget(row.node),
+                        });
                       }}
                       title={row.node.fullPath}
                     >
@@ -939,6 +946,18 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 }}
               >
                 {gt("specialFilesDialog.actions.resolveSelectedConflicts", "解决选中冲突")}
+              </button>
+            ) : null}
+            {actionMenuState.locationTarget && props.onOpenLocation ? (
+              <button
+                type="button"
+                className="flex w-full items-center rounded-apple-sm px-2 py-1 text-left text-xs hover:bg-[var(--cf-surface-hover)]"
+                onClick={() => {
+                  setActionMenuState(null);
+                  if (actionMenuState.locationTarget) props.onOpenLocation?.(actionMenuState.locationTarget);
+                }}
+              >
+                {gt("workbench.changes.context.openFileLocation", "打开文件所在位置")}
               </button>
             ) : null}
           </div>

@@ -22,6 +22,7 @@ import {
   normalizeCommitRepoRoot,
 } from "./inclusion-model";
 import { COMMIT_TREE_ROW_HEIGHT } from "./config";
+import { resolveCommitTreeLocationTarget, type GitFileLocationTarget } from "./context-menu-model";
 import {
   buildCommitTreeCopyText,
   findCommitSpeedSearchMatch,
@@ -71,6 +72,7 @@ type CommitTreePaneProps = {
     targetKind?: "file" | "folder" | "changelist",
     changeListId?: string,
     selectionRowKeys?: string[],
+    locationTarget?: GitFileLocationTarget,
   ) => void;
   onMoveFilesToChangeList: (paths: string[], targetListId: string) => Promise<void>;
   resolveStatusToneClassName: (statusRaw: string) => string;
@@ -1001,7 +1003,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                         .filter(Boolean),
                       ));
                       const nodeChangeListId = nodeListIds.length === 1 ? nodeListIds[0] : (groupChangeListId || "");
-                      onOpenContextMenu(event, node.fullPath, node.isFile ? "file" : "folder", nodeChangeListId || undefined, contextSelectionRowKeys);
+                      onOpenContextMenu(event, node.fullPath, node.isFile ? "file" : "folder", nodeChangeListId || undefined, contextSelectionRowKeys, resolveCommitTreeLocationTarget(node));
                     }}
                   title={getCommitNodeTextPresentation(node)}
                 >

@@ -22,6 +22,7 @@ import {
   type GitCommitDetailsBrowserActionKey,
 } from "./detail-actions";
 import { ContextMenu, ContextMenuItem, renderContextMenuSections, type GitContextMenuState } from "./context-menu";
+import type { GitFileLocationTarget } from "./commit-panel/context-menu-model";
 import type { GitCommitDetailsActionAvailability, GitLogDetails } from "./types";
 
 const TREE_DEPTH_INDENT = 18;
@@ -83,6 +84,8 @@ type GitDetailsBrowserProps = {
   onToggleExpanded(nodeKey: string): void;
   onEnsureSelected(nodeKey: string): void;
   onOpenDiff(path: string, hash: string, hashes?: string[]): void;
+  onOpenLocation?(target: GitFileLocationTarget): void;
+  canOpenLocation?(target: GitFileLocationTarget): Promise<boolean>;
   onRunAction(action: GitCommitDetailsBrowserActionKey, targetPath: string, targetHash?: string, targetPaths?: string[], targetHashes?: string[]): void;
   onRefresh(): void;
   onToggleShowParentChanges(): void;
@@ -91,6 +94,7 @@ type GitDetailsBrowserProps = {
 type GitDetailsBrowserMenuState = GitContextMenuState & {
   targetPath: string;
   targetKind: "file" | "folder";
+  localLocation?: GitFileLocationTarget;
 };
 
 /**
@@ -439,11 +443,16 @@ export function GitDetailsBrowser(props: GitDetailsBrowserProps): JSX.Element {
                         event.preventDefault();
                         event.stopPropagation();
                         onEnsureSelected(node.key);
-                        setMenu({
+                        const target = { path: node.fullPath, kind: node.isFile ? "file" : "folder" } as const;
+                        const nextMenu = {
                           x: event.clientX,
                           y: event.clientY,
-                          targetPath: node.fullPath,
-                          targetKind: node.isFile ? "file" : "folder",
+                          targetPath: target.path,
+                          targetKind: target.kind,
+                        };
+                        setMenu(nextMenu);
+                        void props.canOpenLocation?.(target).then((canOpen) => {
+                          if (canOpen) setMenu((current) => current === nextMenu ? { ...current, localLocation: target } : current);
                         });
                       }}
                     >
@@ -567,7 +576,7 @@ export function GitDetailsBrowser(props: GitDetailsBrowserProps): JSX.Element {
       </div>
 
       <ContextMenu menu={menu} onClose={() => setMenu(null)} actionGroupId="git.details.browser.popup">
-        {renderContextMenuSections(actionGroups.map((group) => group.items.map((action) => {
+        {renderContextMenuSections(actionGroups.map((group) => [...group.items.map((action) => {
           const meta = menu ? resolveActionMeta(action.id, menu.targetPath, menu.targetKind) : {
             disabled: true,
             title: gt("details.browser.messages.noSelection", "未选择变更"),
@@ -587,7 +596,16 @@ export function GitDetailsBrowser(props: GitDetailsBrowserProps): JSX.Element {
               }}
             />
           );
-        })))}
+        }), group.id === "compare" && menu?.localLocation && props.onOpenLocation ? (
+          <ContextMenuItem
+            key="open-file-location"
+            label={gt("workbench.changes.context.openFileLocation", "打开文件所在位置")}
+            onClick={() => {
+              setMenu(null);
+              if (menu.localLocation) props.onOpenLocation?.(menu.localLocation);
+            }}
+          />
+        ) : null]))}
       </ContextMenu>
     </>
   );
