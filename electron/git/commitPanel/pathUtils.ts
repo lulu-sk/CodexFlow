@@ -17,18 +17,24 @@ export function toRepoRelativePath(repoRoot: string, rawPath: string): string {
 }
 
 /**
- * 将输入路径数组统一转换为仓库相对路径，并去重过滤空值。
+ * 将输入路径转换为仓库相对路径；写操作可保留文件名中的原始空格。
  */
-export function normalizeRepoPaths(repoRoot: string, pathsInput: any): string[] {
+export function normalizeRepoPaths(repoRoot: string, pathsInput: any, preserveFileName = false): string[] {
   const arr = Array.isArray(pathsInput) ? pathsInput : [];
-  const out: string[] = [];
+  const out = new Set<string>();
   for (const raw of arr) {
-    const value = String(raw || "").trim();
-    if (!value) continue;
+    const rawPath = String(raw || "");
+    const value = preserveFileName ? rawPath : rawPath.trim();
+    if (!value || value.includes("\0")) continue;
+    if (preserveFileName) {
+      const relative = path.isAbsolute(value) ? path.relative(repoRoot, value) : value;
+      const clean = path.posix.normalize(process.platform === "win32" ? relative.replace(/\\/g, "/") : relative).replace(/\/$/, "");
+      if (clean && clean !== "." && clean !== ".." && !clean.startsWith("../") && !path.isAbsolute(clean)) out.add(clean);
+      continue;
+    }
     const rel = path.isAbsolute(value) ? toRepoRelativePath(repoRoot, value) : value.replace(/\\/g, "/");
     const clean = rel.replace(/^\.\//, "").replace(/\\/g, "/");
-    if (!clean || out.includes(clean)) continue;
-    out.push(clean);
+    if (clean) out.add(clean);
   }
-  return out;
+  return [...out];
 }

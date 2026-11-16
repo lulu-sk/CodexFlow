@@ -27,7 +27,7 @@ export function normalizeCommitRepoRoot(repoRoot: string | undefined): string {
  * 为“仓库根 + 相对路径”组合生成稳定查询键，供多仓同路径场景下的映射与查找复用。
  */
 export function buildCommitInclusionLookupKey(pathText: string, repoRoot?: string): string {
-  const cleanPath = String(pathText || "").trim().replace(/\\/g, "/");
+  const cleanPath = String(pathText || "").replace(/\\/g, "/");
   const cleanRepoRoot = normalizeCommitRepoRoot(repoRoot);
   return cleanRepoRoot ? `${cleanRepoRoot}::${cleanPath}` : cleanPath;
 }
@@ -140,7 +140,7 @@ export function buildCommitInclusionItems(entries: GitStatusEntry[]): CommitIncl
     .map((entry) => ({
       id: buildCommitInclusionItemId(entry),
       path: entry.path,
-      oldPath: String(entry.oldPath || "").trim() || undefined,
+      oldPath: entry.oldPath || undefined,
       kind: entry.untracked ? "unversioned" : "change",
       changeListId: entry.changeListId || "default",
       repoRoot: normalizeCommitRepoRoot(entry.repositoryRoot),

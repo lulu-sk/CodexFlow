@@ -1101,7 +1101,7 @@ export class ChangeListManagerEx {
    */
   updateChangeListMetadata(
     id: string,
-    patch: { comment?: string | null; data?: ChangeListDataValue },
+    patch: { comment?: string | null; data?: ChangeListDataValue; expected?: { comment: string; data: ChangeListDataValue } },
   ): LocalChangeList {
     const targetId = String(id || "").trim();
     if (!targetId) throw new Error("缺少变更列表 ID");
@@ -1111,6 +1111,10 @@ export class ChangeListManagerEx {
       const matched = repo.lists.find((item) => item.id === targetId);
       if (!matched) throw new Error("未找到目标变更列表");
       if (matched.readOnly === true) throw new Error("目标更改列表为只读");
+      if (patch.expected && (matched.comment !== patch.expected.comment
+        || JSON.stringify(matched.data ?? null) !== JSON.stringify(patch.expected.data))) {
+        throw new Error("更改列表草稿已经在别处更新，未覆盖已有草稿");
+      }
       if (Object.prototype.hasOwnProperty.call(patch || {}, "comment"))
         matched.comment = String(patch?.comment || "").trim();
       if (Object.prototype.hasOwnProperty.call(patch || {}, "data"))

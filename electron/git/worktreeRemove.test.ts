@@ -231,6 +231,61 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
     }
   }, 45_000);
 
+  it("原地快进使用请求仓库的相对远端和服务器真实分支，并保留跟踪引用", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-exact-upstream-");
+    try {
+      const origin = path.join(fixture.repo, "fixture-origin.git");
+      const decoy = path.join(fixture.wtDir, "fixture-origin.git");
+      for (const remote of [origin, decoy]) {
+        await git(fixture.repo, ["init", "--bare", remote]);
+        await git(fixture.repo, ["push", remote, "wt:refs/heads/release", "wt:refs/heads/alias"]);
+      }
+      const editor = path.join(fixture.wtParent, "editor");
+      await git(fixture.repo, ["clone", "-b", "release", origin, editor]);
+      await git(editor, ["config", "user.name", "Fixture"]);
+      await git(editor, ["config", "user.email", "fixture@example.invalid"]);
+      await git(editor, ["commit", "--allow-empty", "-m", "expected upstream"]);
+      await git(editor, ["push", "origin", "HEAD:refs/heads/release"]);
+      const expected = await git(editor, ["rev-parse", "HEAD"]);
+      await git(editor, ["reset", "--hard", "HEAD~1"]);
+      await git(editor, ["commit", "--allow-empty", "-m", "wrong upstream"]);
+      await git(editor, ["push", "origin", "HEAD:refs/heads/alias"]);
+      await git(editor, ["push", decoy, "HEAD:refs/heads/release", "HEAD:refs/heads/alias"]);
+      const wrong = await git(editor, ["rev-parse", "HEAD"]);
+      await git(fixture.repo, ["remote", "add", "origin", "./fixture-origin.git"]);
+      await git(fixture.repo, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/release:refs/remotes/origin/alias"]);
+      await git(fixture.repo, ["config", "branch.wt.remote", "origin"]);
+      await git(fixture.repo, ["config", "branch.wt.merge", "refs/heads/release"]);
+      await git(fixture.wtDir, ["fetch", origin, "refs/heads/alias"]);
+      expect(await git(fixture.wtDir, ["rev-parse", "FETCH_HEAD"])).toBe(wrong);
+
+      const result = await dispatchGitFeatureAction({
+        action: "branch.action",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, action: "updateBranch", name: "wt" },
+      });
+      expect(result, result.error).toMatchObject({ ok: true, data: { fastForwardOptimized: true } });
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(expected);
+      expect(await git(fixture.wtDir, ["rev-parse", "FETCH_HEAD"])).toBe(wrong);
+      expect(await git(fixture.repo, ["rev-parse", "refs/remotes/origin/alias"])).toBe(expected);
+      expect(await git(fixture.repo, ["for-each-ref", "refs/codexflow/worktree-update"])).toBe("");
+
+      await git(fixture.repo, ["config", "--replace-all", "remote.origin.fetch", "+refs/heads/alias:refs/remotes/origin/alias"]);
+      await git(editor, ["reset", "--hard", expected.trim()]);
+      await git(editor, ["commit", "--allow-empty", "-m", "unmapped upstream"]);
+      await git(editor, ["push", "origin", "HEAD:refs/heads/release"]);
+      const unmapped = await dispatchGitFeatureAction({
+        action: "branch.action",
+        userDataPath: fixture.userData,
+        payload: { repoPath: fixture.repo, action: "updateBranch", name: "wt" },
+      });
+      expect(unmapped, unmapped.error).toMatchObject({ ok: true, data: { upstream: "origin/release", fastForwardOptimized: true } });
+      expect(await git(fixture.wtDir, ["rev-parse", "HEAD"])).toBe(await git(editor, ["rev-parse", "HEAD"]));
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 45_000);
+
   it("取消创建时保留尚未登记的目录和已有文件", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-cancel-protect-");
     const manager = new WorktreeCreateTaskManager();

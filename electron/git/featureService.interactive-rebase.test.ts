@@ -231,6 +231,71 @@ describe("featureService interactive rebase", () => {
     }
   }, 90_000);
 
+  it.each(["true", "rebase-cousins", "no-rebase-cousins"])("保留合并历史配置 %s 时，线性历史也交给原生变基编辑器", async (mode) => {
+    const fixture = await createRepoFixture("codexflow-rebase-preserve-merges");
+    try {
+      await gitAsync(fixture.repo, ["config", "rebase.rebaseMerges", mode]);
+      const target = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
+      const plan = await dispatchGitFeatureAction({
+        action: "log.rebasePlan.get",
+        payload: { repoPath: fixture.repo, targetHash: target },
+        userDataPath: fixture.userDataPath,
+      });
+      expect(plan.ok).toBe(false);
+      expect(plan.data?.reasonCode).toBe("rebase-merges");
+      expect(plan.data?.historyRewriteFeedback).toBeUndefined();
+      const native = await dispatchGitFeatureAction({
+        action: "log.action",
+        payload: { repoPath: fixture.repo, action: "interactiveRebase", hash: target },
+        userDataPath: fixture.userDataPath,
+      });
+      const base = (await gitAsync(fixture.repo, ["rev-parse", `${target}^`])).trim();
+      expect(native.ok, native.error).toBe(true);
+      expect(native.data?.terminalInteraction?.startupCmd).toBe(`git rebase -i ${base}`);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
+  it.each(["new-commit", "same-tip-branch", "native-instructions"] as const)("Git 启动时应拒绝已过期的变基计划：%s", async (change) => {
+    const fixture = await createRepoFixture("codexflow-rebase-launch-race");
+    const spawn = gitExec.spawnGitAsync;
+    let lateHead = "";
+    const spy = vi.spyOn(gitExec, "spawnGitAsync").mockImplementation(async (options) => {
+      if (options.envPatch?.CODEXFLOW_GIT_REBASE_TODO_FILE) {
+        if (change === "new-commit")
+          lateHead = await appendCommitAsync(fixture.repo, "external.txt", "external\n", "external");
+        else if (change === "same-tip-branch")
+          await gitAsync(fixture.repo, ["switch", "-c", "review"]);
+        else
+          await gitAsync(fixture.repo, ["config", "rebase.rebaseMerges", "true"]);
+      }
+      return spawn(options);
+    });
+    try {
+      const first = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
+      const head = await appendCommitAsync(fixture.repo, "two.txt", "two\n", "two");
+      const result = await dispatchGitFeatureAction({
+        action: "log.rebasePlan.run",
+        payload: {
+          repoPath: fixture.repo, targetHash: first, headHash: head, branchRef: "refs/heads/master",
+          entries: [{ hash: first, action: "reword", message: "rewritten" }, { hash: head, action: "pick" }],
+        },
+        userDataPath: fixture.userDataPath,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain(change === "native-instructions" ? "变基清单与预览不一致" : "分支或提交已变化");
+      expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD", "master"])).trim().split(/\r?\n/)).toEqual([lateHead || head, lateHead || head]);
+      if (change === "new-commit")
+        expect(await fsp.readFile(path.join(fixture.repo, "external.txt"), "utf8")).toBe("external\n");
+      if (change === "same-tip-branch")
+        expect((await gitAsync(fixture.repo, ["branch", "--show-current"])).trim()).toBe("review");
+    } finally {
+      spy.mockRestore();
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
   it(
     "只改旧提交的消息时不自动压缩后续 fixup 提交",
     async () => {
@@ -329,10 +394,12 @@ describe("featureService interactive rebase", () => {
   );
 
   it(
-    "log.rebasePlan.run 应支持重排并 reword 历史提交",
+    "log.rebasePlan.run 应兼容缩写命令和自定义注释，支持重排并 reword 历史提交",
     async () => {
       const fixture = await createRepoFixture("codexflow-rebase-run-reword");
       try {
+        await gitAsync(fixture.repo, ["config", "rebase.abbreviateCommands", "true"]);
+        await gitAsync(fixture.repo, ["config", "core.commentChar", ";"]);
         const firstHash = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
         await appendCommitAsync(fixture.repo, "two.txt", "two\n", "two");
 

@@ -59,7 +59,7 @@ export function buildCommitWorkflowItemsFromEntries(entries: GitStatusEntry[]): 
     .filter((entry) => isEntryActionable(entry))
     .map((entry) => ({
       path: entry.path,
-      oldPath: String(entry.oldPath || "").trim() || undefined,
+      oldPath: entry.oldPath || undefined,
       kind: resolveWorkflowItemKind(entry),
     }));
 }
@@ -90,7 +90,7 @@ export function buildCommitWorkflowSelectionsFromEntries(
     .map((entry) => buildCommitWorkflowSelectionItem({
       id: buildCommitInclusionItemId(entry),
       path: entry.path,
-      oldPath: String(entry.oldPath || "").trim() || undefined,
+      oldPath: entry.oldPath || undefined,
       kind: resolveWorkflowItemKind(entry),
       changeListId: String(entry.changeListId || "default").trim() || "default",
       repoRoot: normalizeCommitRepoRoot(entry.repositoryRoot || repoRoot),

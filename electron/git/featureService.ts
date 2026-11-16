@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
@@ -14,7 +14,7 @@ import {
   updateChangeListData as updateCommitPanelChangeListData,
 } from "./commitPanel/changelistService";
 import { executeCommitWorkflowAsync, precheckCommitWorkflowAsync } from "./commitPanel/commitWorkflow";
-import { resolveCommitSelectionItems } from "./commitPanel/partialCommit";
+import { resolveCommitSelectionItems, type NormalizedCommitSelectionItem } from "./commitPanel/partialCommit";
 import {
   applyIgnoreTargetAsync as applyCommitPanelIgnoreTargetAsync,
   listIgnoreTargetsAsync as listCommitPanelIgnoreTargetsAsync,
@@ -32,13 +32,13 @@ import {
 import { GitFreezingProcess } from "./freeze/freezingProcess";
 import {
   applyConflictResolverSideAsync as applyCommitPanelConflictResolverSideAsync,
-  describeConflictResolverEntriesAsync as describeCommitPanelConflictResolverEntriesAsync,
   getConflictMergeSnapshotAsync as getCommitPanelConflictMergeSnapshotAsync,
+  readConflictMergeValidationAsync,
 } from "./commitPanel/conflictMerge";
 import {
   buildConflictMergeSessionSnapshotAsync as buildCommitPanelConflictMergeSessionSnapshotAsync,
 } from "./commitPanel/mergeSession";
-import { normalizeRepoPaths as normalizeCommitPanelRepoPaths } from "./commitPanel/pathUtils";
+import { normalizeRepoPaths } from "./commitPanel/pathUtils";
 import {
   getResolvedConflictHolderSnapshotAsync as getCommitPanelResolvedConflictHolderSnapshotAsync,
   invalidateResolvedConflictHolder as invalidateCommitPanelResolvedConflictHolder,
@@ -85,6 +85,7 @@ import {
   applyUpdateOptionsPayloadDefaults,
   applyTrackedBranchSelectionsAsync,
   getUpdateOptionsSnapshotAsync,
+  readUpdateExecutionOptions,
   updateStoredUpdateOptionsAsync,
   getTrackedBranchPreviewAsync,
   resolveTrackedBranchOverride,
@@ -140,8 +141,8 @@ import type {
   GitUpdateFeatureContext,
   GitUpdateLocalChangesRestorePolicy,
   GitUpdateMergeRuntime,
-  GitUpdateMethodResolution,
   GitUpdateMethod,
+  GitUpdateResetTarget,
   GitUpdateOrchestratorRuntime,
   GitUpdateSessionProgressSnapshot,
   GitUpdateProblemFileList,
@@ -357,6 +358,7 @@ type GitInteractiveRebasePlanFailureCode =
   | "merge-commit"
   | "non-linear-history"
   | "update-refs"
+  | "rebase-merges"
   | "unexpected-hash"
   | "unresolved-hash";
 
@@ -921,18 +923,6 @@ fs.writeFileSync(commitMessagePath, message, "utf8");
 }
 
 /**
- * 将任意路径归一化为仓库内相对路径（统一 `/` 分隔符）。
- */
-function toRepoRelativePath(repoRoot: string, rawPath: string): string {
-  const repoAbs = toFsPathAbs(repoRoot);
-  const targetAbs = toFsPathAbs(rawPath);
-  const rel = path.relative(repoAbs, targetAbs).replace(/\\/g, "/");
-  if (!rel || rel === ".") return "";
-  if (rel.startsWith("../") || rel === "..") return rawPath.replace(/\\/g, "/");
-  return rel;
-}
-
-/**
  * 解码 Git 可能返回的八进制转义文本（如 `\346\260\264`）。
  */
 function decodeGitEscapedText(raw: string): string {
@@ -1123,23 +1113,6 @@ function toStatusText(entry: { x: string; y: string; untracked: boolean; ignored
   if (entry.staged) return "已暂存";
   if (entry.unstaged) return "已修改";
   return "已变化";
-}
-
-/**
- * 将任意路径数组转为仓库内相对路径数组。
- */
-function normalizeRepoPaths(repoRoot: string, pathsInput: any): string[] {
-  const arr = Array.isArray(pathsInput) ? pathsInput : [];
-  const out: string[] = [];
-  for (const raw of arr) {
-    const v = String(raw || "").trim();
-    if (!v) continue;
-    const rel = path.isAbsolute(v) ? toRepoRelativePath(repoRoot, v) : v.replace(/\\/g, "/");
-    const clean = rel.replace(/^\.\//, "").replace(/\\/g, "/");
-    if (!clean) continue;
-    if (!out.includes(clean)) out.push(clean);
-  }
-  return out;
 }
 
 /**
@@ -2372,7 +2345,7 @@ async function getIgnoredStatusAsync(ctx: GitFeatureContext, repoRoot: string): 
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "读取已忽略文件失败") };
   const ignoredPaths = String(res.stdout || "")
     .split("\0")
-    .map((one) => String(one || "").trim().replace(/\\/g, "/"))
+    .map((one) => one.replace(/\\/g, "/"))
     .filter(Boolean);
   const groupingSnapshot = await buildCommitPanelGroupingSnapshotAsync({
     runGitExecAsync: async (runtimeRepoRoot, argv, timeoutMs) => {
@@ -2482,6 +2455,10 @@ function updateChangeListData(ctx: GitFeatureContext, repoRoot: string, payload:
   return updateCommitPanelChangeListData(ctx.userDataPath, repoRoot, String(payload?.id || ""), {
     comment: Object.prototype.hasOwnProperty.call(payload || {}, "comment") ? payload?.comment : undefined,
     data: Object.prototype.hasOwnProperty.call(payload || {}, "data") ? payload?.data : undefined,
+    expected: typeof payload?.expected?.comment === "string" ? {
+      comment: payload.expected.comment,
+      data: payload.expected.data ?? null,
+    } : undefined,
   });
 }
 
@@ -2496,7 +2473,7 @@ function normalizeMoveEntryStateByPath(
   const expectedPaths = new Set(paths);
   const normalized: Record<string, { untracked: boolean; ignored: boolean }> = {};
   for (const entry of Array.isArray(entryStatesInput) ? entryStatesInput : []) {
-    const path = normalizeCommitPanelRepoPaths(repoRoot, [entry?.path])[0] || "";
+    const path = normalizeRepoPaths(repoRoot, [entry?.path])[0] || "";
     if (!path || !expectedPaths.has(path)) continue;
     normalized[path] = {
       untracked: entry?.untracked === true,
@@ -2526,7 +2503,7 @@ async function moveFilesToChangeList(
   targetListId: string,
   entryStatesInput?: any,
 ): Promise<GitFeatureActionResult> {
-  const paths = normalizeCommitPanelRepoPaths(repoRoot, pathsInput);
+  const paths = normalizeRepoPaths(repoRoot, pathsInput);
   const entryStateByPath = normalizeMoveEntryStateByPath(repoRoot, paths, entryStatesInput);
   if (!hasCompleteMoveEntryState(paths, entryStateByPath)) {
     const statusRes = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z", "--ignored=matching"], 12_000);
@@ -2660,7 +2637,7 @@ async function resolvePostCommitPushResultAsync(
   let shouldPreviewBecauseCannotPush = false;
   const expectedTargets = new Map<string, GitPushTargetIdentity>();
   for (const entry of pushAfterCommitContext.commitHashes) {
-    const previewRes = await getPushPreviewAsync(ctx, entry.repoRoot, { targetHash: entry.commitHash });
+    const previewRes = await getPushPreviewAsync(ctx, entry.repoRoot, { targetHash: entry.commitHash }, { summaryOnly: true });
     if (!previewRes.ok || !previewRes.data) {
       shouldPreviewBecauseCannotPush = true;
       continue;
@@ -2741,23 +2718,40 @@ async function resolvePostCommitPushResultAsync(
 
 const committingWorktrees = new Set<string>();
 
+/** 通过 Git 的实际索引路径合并目录别名，同时区分关联工作树。 */
+async function resolveCommitIndexKeyAsync(ctx: GitFeatureContext, repoRoot: string): Promise<string> {
+  const indexPath = await resolveGitInternalPathAsync(ctx, repoRoot, "index");
+  if (!indexPath) return "";
+  try {
+    return toFsPathKey(await fsp.realpath(indexPath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    return toFsPathKey(path.join(await fsp.realpath(path.dirname(indexPath)), path.basename(indexPath)));
+  }
+}
+
 /** 保护各工作树的提交与暂存恢复，避免两个流程交叉写同一份索引。 */
 async function commitSelectedFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const selectedRoots = resolveCommitSelectionItems(repoRoot, payload).map((item) => item.repoRoot);
-  const worktreeKeys = new Set((selectedRoots.length > 0 ? selectedRoots : [repoRoot]).map(toFsPathKey));
+  const selections = resolveCommitSelectionItems(repoRoot, payload);
+  const selectedRoots = new Set(selections.map((item) => item.repoRoot));
+  if (!selectedRoots.size) selectedRoots.add(repoRoot);
+  const worktreeKeys = new Set(await Promise.all([...selectedRoots].map((root) => resolveCommitIndexKeyAsync(ctx, root))));
+  if (worktreeKeys.has("")) return { ok: false, error: "无法确认提交流程的 Git 索引" };
   if ([...worktreeKeys].some((key) => committingWorktrees.has(key))) {
     return { ok: false, error: "此工作树正在提交，请稍后重试" };
   }
   for (const key of worktreeKeys) committingWorktrees.add(key);
   try {
-    return await runSelectedCommitWorkflowAsync(ctx, repoRoot, payload);
+    return await runSelectedCommitWorkflowAsync(ctx, repoRoot, payload, selections);
   } finally {
     for (const key of worktreeKeys) committingWorktrees.delete(key);
   }
 }
 
 /** 执行选中改动的提交，并处理推送和优选收尾。 */
-async function runSelectedCommitWorkflowAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
+async function runSelectedCommitWorkflowAsync(
+  ctx: GitFeatureContext, repoRoot: string, payload: any, selections: NormalizedCommitSelectionItem[],
+): Promise<GitFeatureActionResult> {
   let emptyCherryPickCommitRepoRoot = "";
   const dependencies = {
     runGitForPathsAsync,
@@ -2794,7 +2788,7 @@ async function runSelectedCommitWorkflowAsync(ctx: GitFeatureContext, repoRoot: 
     getHeadInfoAsync,
     getRepositoryOperationStateAsync,
   };
-  const precheckChecks = await precheckCommitWorkflowAsync(ctx, repoRoot, payload, dependencies);
+  const precheckChecks = await precheckCommitWorkflowAsync(ctx, repoRoot, payload, dependencies, selections);
   const blockingCheck = precheckChecks.find((check) => check.blocking) || null;
   const confirmationChecks = precheckChecks.filter((check) => check.confirmationRequired === true);
   if (blockingCheck || confirmationChecks.length > 0) {
@@ -2808,7 +2802,7 @@ async function runSelectedCommitWorkflowAsync(ctx: GitFeatureContext, repoRoot: 
       },
     };
   }
-  const commitResult = await executeCommitWorkflowAsync(ctx, repoRoot, payload, dependencies);
+  const commitResult = await executeCommitWorkflowAsync(ctx, repoRoot, payload, dependencies, selections);
   const finalCommitResult = !commitResult.ok && emptyCherryPickCommitRepoRoot
     ? await skipEmptyCherryPickAsync(ctx, emptyCherryPickCommitRepoRoot)
     : commitResult;
@@ -2838,8 +2832,8 @@ async function resolveRollbackChangesAsync(
   const explicitChanges = Array.isArray(payload?.changes)
     ? payload.changes
       .map((change: any) => ({
-        path: String(change?.path || "").trim().replace(/\\/g, "/"),
-        oldPath: String(change?.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+        path: normalizeRepoPaths(repoRoot, [change?.path], true)[0] || "",
+        oldPath: normalizeRepoPaths(repoRoot, [change?.oldPath], true)[0],
         x: String(change?.x || "").trim(),
         y: String(change?.y || "").trim(),
         staged: change?.staged === true,
@@ -2853,7 +2847,7 @@ async function resolveRollbackChangesAsync(
     : [];
   if (explicitChanges.length > 0) return explicitChanges;
 
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   if (files.length <= 0) return [];
 
   const statusRes = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z"], 12_000);
@@ -2864,9 +2858,9 @@ async function resolveRollbackChangesAsync(
   const statusEntries = parseCommitPanelStatusPorcelainV2Z(statusRes.stdout);
   const statusByPath = new Map<string, (typeof statusEntries)[number]>();
   for (const entry of statusEntries) {
-    const filePath = String(entry.path || "").trim().replace(/\\/g, "/");
+    const filePath = entry.path;
     if (filePath && !statusByPath.has(filePath)) statusByPath.set(filePath, entry);
-    const oldPath = String(entry.oldPath || "").trim().replace(/\\/g, "/");
+    const oldPath = entry.oldPath;
     if (oldPath && !statusByPath.has(oldPath)) statusByPath.set(oldPath, entry);
   }
 
@@ -2874,8 +2868,8 @@ async function resolveRollbackChangesAsync(
     const entry = statusByPath.get(filePath);
     if (!entry) return { path: filePath };
     return {
-      path: String(entry.path || "").trim().replace(/\\/g, "/"),
-      oldPath: String(entry.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+      path: entry.path,
+      oldPath: entry.oldPath,
       x: String(entry.x || "").trim(),
       y: String(entry.y || "").trim(),
       staged: entry.staged === true,
@@ -2906,19 +2900,38 @@ async function rollbackFilesAsync(ctx: GitFeatureContext, repoRoot: string, payl
  */
 async function deleteFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   void ctx;
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
-  const deleteTargets = normalizeRepoPaths(repoRoot, payload?.deleteTargets);
-  const effectiveTargets = Array.from(new Set((deleteTargets.length > 0 ? deleteTargets : files).filter(Boolean)))
+  const deleteTargets = payload?.deleteTargets;
+  const selectedPaths = Array.isArray(deleteTargets) && deleteTargets.length > 0 ? deleteTargets : payload?.files;
+  if (!Array.isArray(selectedPaths) || selectedPaths.length === 0) return { ok: false, error: "未选择需要删除的文件" };
+  const normalizedTargets = new Set<string>();
+  for (const one of selectedPaths) {
+    const [target] = normalizeRepoPaths(repoRoot, [one], true);
+    if (!target) return { ok: false, error: "所选文件路径无效，请刷新后重新选择" };
+    normalizedTargets.add(target);
+  }
+  const effectiveTargets = [...normalizedTargets]
     .sort((left, right) => right.length - left.length || left.localeCompare(right));
-  if (effectiveTargets.length === 0) return { ok: false, error: "未选择需要删除的文件" };
 
-  for (const rel of effectiveTargets) {
-    const abs = path.join(repoRoot, rel);
-    try {
-      await fsp.rm(abs, { recursive: true, force: true });
-    } catch (e: any) {
-      return { ok: false, error: `删除文件失败：${String(e?.message || e)}` };
+  try {
+    const repoAbs = await fsp.realpath(repoRoot);
+    const targets = effectiveTargets.map((rel) => path.join(repoAbs, rel));
+    const parents = new Set(targets.map((target) => path.dirname(target)));
+    // 先校验全部父目录，只核对父目录可保留直接删除链接本身的语义。
+    for (const parent of parents) {
+      const resolved = await fsp.realpath(parent).catch((error) => {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+        throw error;
+      });
+      if (!resolved) parents.delete(parent);
+      else if (path.relative(parent, resolved) || !(await fsp.stat(resolved)).isDirectory()) {
+        return { ok: false, error: "文件所在目录已变化，请刷新后重新选择" };
+      }
     }
+    for (const target of targets) {
+      if (parents.has(path.dirname(target))) await fsp.rm(target, { recursive: true, force: true });
+    }
+  } catch (e: any) {
+    return { ok: false, error: `删除文件失败：${String(e?.message || e)}` };
   }
   return { ok: true };
 }
@@ -2927,7 +2940,7 @@ async function deleteFilesAsync(ctx: GitFeatureContext, repoRoot: string, payloa
  * 优选（暂存）指定文件变更。
  */
 async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   if (files.length === 0) return { ok: false, error: "未选择需要优选的文件" };
   const mode = String(payload?.mode || "content").trim();
   if (mode === "intentToAdd") {
@@ -2949,7 +2962,7 @@ async function stageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload
  * 把指定文件从暂存区移除，仅恢复索引内容，不改动工作区文本。
  */
 async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   if (files.length === 0) return { ok: false, error: "未选择需要从暂存区移除的文件" };
   const res = await runGitForPathsAsync(ctx, repoRoot, ["restore", "--staged"], files);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "从暂存区移除失败") };
@@ -2961,7 +2974,7 @@ async function unstageFilesAsync(ctx: GitFeatureContext, repoRoot: string, paylo
  * 仅还原工作区中的未暂存改动，对齐 Git Stage Revert 语义。
  */
 async function revertUnstagedFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   if (files.length === 0) return { ok: false, error: "未选择需要还原的未暂存文件" };
   const res = await runGitForPathsAsync(ctx, repoRoot, ["restore", "--worktree"], files);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "还原未暂存更改失败") };
@@ -3008,7 +3021,7 @@ async function collectRestoreFromRevisionModifiedFilesAsync(
  * 构建“从修订中获取”覆盖本地修改前的确认问题，转译上游 `GetVersionAction` 的覆盖确认语义。
  */
 function buildRestoreFromRevisionOverwriteProblem(repoRoot: string, files: string[]): GitFeatureActionResult {
-  const normalizedFiles = Array.from(new Set(files.map((filePath) => String(filePath || "").trim().replace(/\\/g, "/")).filter(Boolean)));
+  const normalizedFiles = Array.from(new Set(files.map((filePath) => filePath.replace(/\\/g, "/")).filter(Boolean)));
   const description = normalizedFiles.length === 1
     ? "目标文件在本地已修改。继续后会覆盖当前本地内容。"
     : "部分目标文件在本地已修改。继续后会覆盖这些本地内容。";
@@ -3036,11 +3049,12 @@ function buildRestoreFromRevisionOverwriteProblem(repoRoot: string, files: strin
  * 从指定修订恢复文件到当前工作区。
  */
 async function restoreFilesFromRevisionAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   const revision = String(payload?.revision || payload?.hash || "").trim() || "HEAD";
   const overwriteModified = payload?.overwriteModified === true;
   if (files.length === 0) return { ok: false, error: "未选择需要恢复的文件" };
-  const treeResult = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", "--end-of-options", `${revision}^{tree}`], 10_000);
+  if (revision.startsWith("-")) return { ok: false, error: "无法读取修订：修订不能以 - 开头" };
+  const treeResult = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", `${revision}^{tree}`], 10_000);
   if (!treeResult.ok) return { ok: false, error: `无法读取修订：${toGitErrorMessage(treeResult, "未找到有效的文件版本")}` };
   const tree = treeResult.stdout.trim();
   if (!/^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i.test(tree)) return { ok: false, error: "无法读取修订：未取得有效的树对象" };
@@ -3057,8 +3071,8 @@ async function restoreFilesFromRevisionAsync(ctx: GitFeatureContext, repoRoot: s
 /**
  * 写回工作区文件内容（文本模式），用于可编辑 Diff 场景。
  */
-async function writeWorkingFileAsync(repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const relPath = String(payload?.path || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
+async function writeWorkingFileAsync(repoRoot: string, payload: any, expectedConflictDigest?: string): Promise<GitFeatureActionResult> {
+  const relPath = normalizeRepoPaths(repoRoot, [payload?.path], true)[0];
   if (!relPath) return { ok: false, error: "缺少文件路径" };
   try {
     const repoAbs = await fsp.realpath(repoRoot);
@@ -3078,11 +3092,13 @@ async function writeWorkingFileAsync(repoRoot: string, payload: any): Promise<Gi
     }
 
     let content = String(payload?.content ?? "");
+    let currentDigest = "missing";
     try {
       const stat = await fsp.lstat(targetAbs);
       if (!stat.isFile() || stat.size > 2 * 1024 * 1024)
         return { ok: false, error: "此文件不支持在差异窗口写入" };
       const original = await fsp.readFile(targetAbs);
+      if (expectedConflictDigest) currentDigest = createHash("sha256").update(original).digest("hex");
       const text = original.toString("utf8");
       if (original.includes(0) || !Buffer.from(text).equals(original))
         return { ok: false, error: "此文件不是可直接编辑的 UTF-8 文本，请用外部编辑器保存" };
@@ -3090,12 +3106,67 @@ async function writeWorkingFileAsync(repoRoot: string, payload: any): Promise<Gi
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
     }
+    if (expectedConflictDigest && currentDigest !== expectedConflictDigest) {
+      return { ok: false, error: "冲突内容已变化，请重新读取后再应用" };
+    }
     await fsp.mkdir(path.dirname(targetAbs), { recursive: true });
     await fsp.writeFile(targetAbs, content, "utf8");
-    return { ok: true };
+    return expectedConflictDigest
+      ? { ok: true, data: { contentDigest: createHash("sha256").update(content, "utf8").digest("hex") } }
+      : { ok: true };
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e || "写入文件失败") };
   }
+}
+
+/** 读取当前冲突来自哪一次操作，避免同名分支前移后沿用旧合并窗口。 */
+async function readConflictOperationIdentityAsync(ctx: GitFeatureContext, repoRoot: string): Promise<{
+  operationState: GitRepositoryOperationState;
+  identity: string;
+}> {
+  const [operationState, headPath, head] = await Promise.all([
+    getRepositoryOperationStateAsync(ctx, repoRoot),
+    resolveGitInternalPathAsync(ctx, repoRoot, "HEAD"),
+    runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", "-q", "HEAD"], 8_000),
+  ]);
+  if (!headPath || (!head.ok && head.exitCode !== 1)) throw new Error("无法确认当前 Git 冲突操作");
+  const targets = operationState === "merging" ? ["MERGE_HEAD"]
+    : operationState === "rebasing" ? ["REBASE_HEAD", "rebase-merge/head-name", "rebase-merge/orig-head", "rebase-merge/onto",
+      "rebase-apply/head-name", "rebase-apply/orig-head", "rebase-apply/onto"]
+      : operationState === "grafting" || operationState === "reverting" ? ["CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer/head", "sequencer/todo"] : [];
+  /** 兼容不同 Git 操作使用的可选状态文件。 */
+  const readTargetAsync = async (target: string): Promise<unknown> => {
+    try {
+      const handle = await fsp.open(path.join(path.dirname(headPath), target), "r");
+      try {
+        const [stat, content] = await Promise.all([handle.stat(), handle.readFile("utf8")]);
+        return [content, stat.ino, stat.birthtimeMs, stat.mtimeMs];
+      } finally {
+        await handle.close();
+      }
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      return null;
+    }
+  };
+  const found = await Promise.all(targets.map(readTargetAsync));
+  const identity = JSON.stringify([operationState, head.stdout.trim(), await fsp.readFile(headPath, "utf8"), found]);
+  return { operationState, identity: createHash("sha256").update(identity).digest("hex") };
+}
+
+/** 准备单文件冲突的并发校验输入，读取和应用共用相同的选边语义。 */
+async function prepareConflictMergeReadAsync(ctx: GitFeatureContext, repoRoot: string, payload: any) {
+  const [relPath] = normalizeRepoPaths(repoRoot, [payload?.path], true);
+  if (!relPath) return { ok: false as const, error: "缺少冲突文件路径" };
+  const { operationState, identity } = await readConflictOperationIdentityAsync(ctx, repoRoot);
+  return {
+    ok: true as const,
+    runtime: { runGitExecAsync: (argv: string[], timeoutMs?: number) => runGitExecAsync(ctx, repoRoot, argv, timeoutMs) },
+    repoRoot,
+    relPath,
+    reverse: payload?.reverse === true || operationState === "rebasing",
+    operationIdentity: identity,
+  };
 }
 
 /**
@@ -3106,63 +3177,10 @@ async function getConflictMergeSnapshotActionAsync(
   repoRoot: string,
   payload: any,
 ): Promise<GitFeatureActionResult> {
-  /**
-   * 当前 action 仍保留独立入口，但冲突 sides 是否反转统一通过仓库操作状态判定。
-   */
-  const operationState = await getRepositoryOperationStateAsync(ctx, repoRoot);
-  const relPath = String(payload?.path || "");
-  if (relPath !== relPath.trim()) return { ok: false, error: "冲突文件名首尾有空白，请使用 Git 处理该冲突" };
-  if (!relPath) {
-    return {
-      ok: false,
-      error: "缺少冲突文件路径",
-    };
-  }
-  const resolverEntries = await describeCommitPanelConflictResolverEntriesAsync({
-    runtime: {
-      runGitExecAsync: async (argv, timeoutMs) => {
-        return await runGitExecAsync(ctx, repoRoot, argv, timeoutMs);
-      },
-    },
-    repoRoot,
-    relPaths: [relPath],
-    reverse: payload?.reverse === true || operationState === "rebasing",
-  });
-  const resolverEntry = resolverEntries[0];
-  if (!resolverEntry) {
-    return {
-      ok: false,
-      error: "当前文件已不再处于未解决冲突状态",
-    };
-  }
-  if (!resolverEntry.canOpenMerge) {
-    return {
-      ok: false,
-      error: "当前冲突文件过大或包含二进制内容，无法在应用内合并",
-    };
-  }
-  const result = await getCommitPanelConflictMergeSnapshotAsync({
-    runtime: {
-      runGitExecAsync: async (argv, timeoutMs) => {
-        return await runGitExecAsync(ctx, repoRoot, argv, timeoutMs);
-      },
-    },
-    repoRoot,
-    relPath,
-    reverse: payload?.reverse === true || operationState === "rebasing",
-    operationState,
-  });
-  if (!result.ok) {
-    return {
-      ok: false,
-      error: result.error,
-    };
-  }
-  if (!result.snapshot.validationToken) return { ok: false, error: "当前工作区文件无法安全读取，请使用外部工具处理该冲突" };
-  return {
-    ok: true,
-    data: result.snapshot,
-  };
+  const args = await prepareConflictMergeReadAsync(ctx, repoRoot, payload);
+  if (!args.ok) return args;
+  const result = await getCommitPanelConflictMergeSnapshotAsync(args);
+  return result.ok ? { ok: true, data: result.snapshot } : result;
 }
 
 /** 在同一次后端调用中核对旧快照，再写入手工结果或让 Git 采用整侧。 */
@@ -3173,20 +3191,29 @@ async function applyConflictMergeSnapshotActionAsync(ctx: GitFeatureContext, rep
     return { ok: false, error: "请重新读取冲突内容后再应用" };
   }
   if (!side && typeof payload?.resultText !== "string") return { ok: false, error: "缺少冲突处理结果" };
-  const current = await getConflictMergeSnapshotActionAsync(ctx, repoRoot, payload);
-  if (!current.ok || current.data?.validationToken !== validationToken) {
+  const args = await prepareConflictMergeReadAsync(ctx, repoRoot, payload);
+  if (!args.ok) return args;
+  const current = await readConflictMergeValidationAsync(args);
+  if (!current.ok || current.validationToken !== validationToken) {
     return { ok: false, error: "冲突内容已变化，请重新读取后再应用" };
   }
-  const filePath = current.data.path as string;
+  const filePath = current.path;
   if (side) {
-    return await applyConflictResolverSideActionAsync(ctx, repoRoot, { paths: [filePath], side }, current.data.reverseSides === true);
+    const applied = await applyConflictResolverSideActionAsync(ctx, repoRoot, { paths: [filePath], side }, args.reverse);
+    return applied.ok ? { ...applied, data: { ...applied.data, operationIdentity: args.operationIdentity } } : applied;
   }
-  const written = await writeWorkingFileAsync(repoRoot, { path: filePath, content: payload.resultText });
+  const written = await writeWorkingFileAsync(repoRoot, { path: filePath, content: payload.resultText }, current.contentDigest);
   if (!written.ok) return written;
   const staged = await runGitForPathsAsync(ctx, repoRoot, ["add"], [filePath]);
-  if (!staged.ok) return { ok: false, error: toGitErrorMessage(staged, "已写入文件，但标记冲突为已解决失败") };
+  if (!staged.ok) {
+    return {
+      ok: false,
+      error: `已写入合并结果，但暂存失败：${toGitErrorMessage(staged, "标记冲突为已解决失败")}`,
+      data: { retryValidationToken: current.tokenForDigest(written.data.contentDigest) },
+    };
+  }
   invalidateCommitPanelResolvedConflictHolder(repoRoot);
-  return { ok: true };
+  return { ok: true, data: { operationIdentity: args.operationIdentity } };
 }
 
 /**
@@ -3197,7 +3224,7 @@ async function getConflictResolverEntriesActionAsync(
   repoRoot: string,
   payload: any,
 ): Promise<GitFeatureActionResult> {
-  const paths = normalizeRepoPaths(repoRoot, payload?.paths);
+  const paths = normalizeRepoPaths(repoRoot, payload?.paths, true);
   const operationState = await getRepositoryOperationStateAsync(ctx, repoRoot);
   const resolvedHolder = await getCommitPanelResolvedConflictHolderSnapshotAsync({
     runtime: {
@@ -3235,12 +3262,7 @@ async function applyConflictResolverSideActionAsync(
   payload: any,
   verifiedReverse?: boolean,
 ): Promise<GitFeatureActionResult> {
-  const requestedPaths: unknown[] = Array.isArray(payload?.paths) ? payload.paths : [];
-  const paths = normalizeRepoPaths(repoRoot, requestedPaths);
-  if (requestedPaths.some((filePath) => typeof filePath === "string" && filePath !== filePath.trim())
-    || paths.some((filePath) => filePath !== filePath.trim())) {
-    return { ok: false, error: "冲突文件名首尾有空白，请使用 Git 处理该冲突" };
-  }
+  const paths = normalizeRepoPaths(repoRoot, payload?.paths, true);
   const side = String(payload?.side || "").trim();
   if (side !== "ours" && side !== "theirs") return { ok: false, error: "不支持的冲突处理动作" };
   if (paths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
@@ -3290,12 +3312,7 @@ function buildStageCompareDiffArgv(mode: GitDiffMode, relPath: string, forNumsta
  * 规整 diff 路径参数；rename 场景下同时携带 old/new path，避免只按单侧路径读取导致内容缺失。
  */
 function resolveDiffPathspecs(relPath: string, oldPath?: string): string[] {
-  const pathSet = new Set<string>();
-  const normalizedRelPath = String(relPath || "").trim().replace(/\\/g, "/");
-  const normalizedOldPath = String(oldPath || "").trim().replace(/\\/g, "/");
-  if (normalizedOldPath) pathSet.add(normalizedOldPath);
-  if (normalizedRelPath) pathSet.add(normalizedRelPath);
-  return Array.from(pathSet);
+  return [...new Set([oldPath || "", relPath].filter(Boolean))];
 }
 
 /**
@@ -3355,7 +3372,7 @@ async function isBinaryDiffAsync(ctx: GitFeatureContext, repoRoot: string, mode:
   if (mode === "staged") argv = ["diff", "--cached", "--numstat", "--", relPath];
   else if (mode === "commit") argv = ["show", "--numstat", "--pretty=format:", String(hash || "HEAD"), "--", relPath];
   else argv = buildStageCompareDiffArgv(mode as GitDiffMode, relPath, true) || ["diff", "--numstat", "--", relPath];
-  const res = await runGitExecAsync(ctx, repoRoot, argv, 10000);
+  const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", ...argv], 10000);
   if (!res.ok) return false;
   const lines = String(res.stdout || "").split(/\r?\n/).map((x) => x.trim()).filter(Boolean);
   return lines.some((line) => {
@@ -3443,19 +3460,19 @@ type GitFileHistoryStart = {
  */
 function parseCommitChangedFiles(stdout: string): GitCommitChangedFile[] {
   const files: GitCommitChangedFile[] = [];
-  const rows = String(stdout || "").split(/\r?\n/).map((one) => String(one || "").trim()).filter(Boolean);
+  const rows = String(stdout || "").split(/\r?\n/).filter(Boolean);
   for (const row of rows) {
     const cols = row.split(/\t+/);
     if (cols.length < 2) continue;
     const status = String(cols[0] || "").trim();
     const statusCode = status[0] || "";
     if ((statusCode === "R" || statusCode === "C") && cols.length >= 3) {
-      const oldPath = decodeGitEscapedText(String(cols[1] || "").trim());
-      const filePath = decodeGitEscapedText(String(cols[2] || "").trim());
+      const oldPath = decodeGitEscapedText(cols[1] || "");
+      const filePath = decodeGitEscapedText(cols[2] || "");
       if (filePath) files.push({ status, path: filePath, oldPath: oldPath || undefined });
       continue;
     }
-    const filePath = decodeGitEscapedText(String(cols[1] || "").trim());
+    const filePath = decodeGitEscapedText(cols[1] || "");
     if (filePath) files.push({ status, path: filePath });
   }
   return files;
@@ -3741,9 +3758,18 @@ async function collectDedicatedFileHistoryEntriesAsync(
  * 读取单个提交的变更文件列表，并尽量识别重命名后保留旧路径信息。
  */
 async function getCommitChangedFilesAsync(ctx: GitFeatureContext, repoRoot: string, hash: string): Promise<GitCommitChangedFile[]> {
-  const res = await runGitExecAsync(ctx, repoRoot, ["diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-M", hash], 12_000);
+  const res = await runGitExecAsync(ctx, repoRoot, ["diff-tree", "--root", "--no-commit-id", "--name-status", "-z", "-r", "-M", hash], 12_000);
   if (!res.ok) return [];
-  return parseCommitChangedFiles(res.stdout);
+  const fields = res.stdout.split("\0");
+  const files: GitCommitChangedFile[] = [];
+  for (let index = 0; index < fields.length - 1;) {
+    const status = fields[index++];
+    const firstPath = fields[index++];
+    const renamed = status[0] === "R" || status[0] === "C";
+    const filePath = renamed ? fields[index++] : firstPath;
+    if (status && filePath) files.push({ status, path: filePath, oldPath: renamed ? firstPath : undefined });
+  }
+  return files;
 }
 
 /**
@@ -4232,8 +4258,15 @@ async function resolveInteractiveRebasePlanAsync(
   const selectedNodes = nodes.slice(0, index + 1);
   const selectedTarget = selectedNodes[selectedNodes.length - 1];
   if (!selectedTarget) return { ok: false, error: "读取提交链失败" };
-  if (await isRebaseUpdateRefsEnabledAsync(ctx, repoRoot)) {
+  const [updateRefsEnabled, rebaseMerges] = await Promise.all([
+    isRebaseUpdateRefsEnabledAsync(ctx, repoRoot),
+    runGitExecQuietAsync(ctx, repoRoot, ["config", "--type=bool-or-str", "--get", "rebase.rebaseMerges"]),
+  ]);
+  if (updateRefsEnabled) {
     return buildInteractiveRebasePlanFailure("update-refs", "当前 Git 配置启用了变基时同步更新分支，请用终端中的原生变基编辑器。");
+  }
+  if (rebaseMerges.ok && ["true", "rebase-cousins", "no-rebase-cousins"].includes(rebaseMerges.stdout.trim().toLowerCase())) {
+    return buildInteractiveRebasePlanFailure("rebase-merges", "当前 Git 配置启用了变基时保留合并历史，请用终端中的原生变基编辑器。");
   }
   if (selectedTarget.parentCount > 1) return buildInteractiveRebasePlanFailure("merge-commit", "合并提交不支持交互式变基");
   if (selectedNodes.slice(0, -1).some((one) => one.parentCount !== 1)) {
@@ -4344,6 +4377,7 @@ function validateInteractiveRebaseEntries(entries: GitInteractiveRebasePlanEntry
  */
 async function createGitInteractiveRebaseEditorArtifactsAsync(
   ctx: GitFeatureContext,
+  plan: GitInteractiveRebasePlanSnapshot,
   todoRows: string[],
   queueItems: GitInteractiveRebaseEditorQueueItem[],
 ): Promise<GitInteractiveRebaseEditorArtifacts> {
@@ -4362,13 +4396,40 @@ async function createGitInteractiveRebaseEditorArtifactsAsync(
   await fsp.writeFile(queueStateFilePath, "0", "utf8");
 
   const sequenceEditorScriptPath = path.join(dirPath, "sequence-editor.cjs");
+  const expected = JSON.stringify({
+    branchRef: plan.branchRef,
+    headHash: plan.headHash,
+    hashes: plan.entries.map((entry) => entry.hash),
+    gitPath: ctx.gitPath || "git",
+  });
   const sequenceScript = `"use strict";
 const fs = require("node:fs");
+const path = require("node:path");
+const { execFileSync } = require("node:child_process");
+const expected = ${expected};
 const todoPath = String(process.argv[2] || "");
 const sourcePath = String(process.env.CODEXFLOW_GIT_REBASE_TODO_FILE || "");
-if (!todoPath || !sourcePath || !fs.existsSync(sourcePath)) process.exit(0);
-if (/^[ \\t]*(?:update-ref|u)[ \\t]+/m.test(fs.readFileSync(todoPath, "utf8"))) {
+if (!todoPath || !sourcePath) process.exit(1);
+const stateDir = path.dirname(todoPath);
+if (fs.readFileSync(path.join(stateDir, "head-name"), "utf8").trim() !== expected.branchRef
+  || fs.readFileSync(path.join(stateDir, "orig-head"), "utf8").trim() !== expected.headHash) {
+  process.stderr.write("变基开始时分支或提交已变化，请重新打开变基。\\n");
+  process.exit(1);
+}
+const nativeTodo = fs.readFileSync(todoPath, "utf8");
+const entries = execFileSync(expected.gitPath, ["stripspace", "--strip-comments"], {
+  input: nativeTodo, encoding: "utf8", timeout: 8000, maxBuffer: Buffer.byteLength(nativeTodo) + 1024, windowsHide: true,
+}).trim().split(/\\r?\\n/);
+if (entries.some((line) => /^[ \\t]*(?:update-ref|u)[ \\t]+/.test(line))) {
   process.stderr.write("变基清单包含分支更新指令，请重新打开变基并使用原生编辑器。\\n");
+  process.exit(1);
+}
+// Git 会按仓库中的对象缩写提交号，按预览时的顺序校验缩写和操作。
+if (entries.length !== expected.hashes.length || entries.some((line, index) => {
+  const pick = /^[ \\t]*(?:pick|p)[ \\t]+([a-f0-9]{4,64})(?:[ \\t]|$)/i.exec(line);
+  return !pick || !expected.hashes[index].startsWith(pick[1].toLowerCase());
+})) {
+  process.stderr.write("Git 生成的变基清单与预览不一致，请重新打开变基或使用原生编辑器。\\n");
   process.exit(1);
 }
 let content = String(fs.readFileSync(sourcePath, "utf8") || "");
@@ -4437,7 +4498,7 @@ async function resolveCommitDiffSelectionAsync(
       .map((one) => String(one || "").trim())
       .filter(Boolean),
   ));
-  const relPath = String(relPathInput || "").trim().replace(/\\/g, "/");
+  const relPath = relPathInput;
   if (!relPath || hashes.length === 0) return null;
 
   let firstMatch: { hash: string; entry: GitCommitChangedFile } | null = null;
@@ -4446,15 +4507,11 @@ async function resolveCommitDiffSelectionAsync(
 
   for (const hash of hashes) {
     const files = await getCommitChangedFilesAsync(ctx, repoRoot, hash);
-    const match = files.find((entry) => {
-      const nextPath = String(entry.path || "").trim();
-      const oldPath = String(entry.oldPath || "").trim();
-      return nextPath === trackedPath || oldPath === trackedPath;
-    });
+    const match = files.find((entry) => entry.path === trackedPath || entry.oldPath === trackedPath);
     if (!match) continue;
     if (!firstMatch) firstMatch = { hash, entry: match };
     lastMatch = { hash, entry: match };
-    trackedPath = String(match.path || trackedPath).trim() || trackedPath;
+    trackedPath = match.path;
   }
 
   const fallbackHash = hashes[hashes.length - 1] || hashes[0];
@@ -4477,8 +4534,8 @@ async function resolveCommitDiffSelectionAsync(
   return {
     leftHash: leftHash || undefined,
     rightHash: lastMatch.hash,
-    leftPath: String(firstEntry.entry.oldPath || firstEntry.entry.path || relPath).trim() || relPath,
-    rightPath: String(lastMatch.entry.path || relPath).trim() || relPath,
+    leftPath: firstEntry.entry.oldPath || firstEntry.entry.path,
+    rightPath: lastMatch.entry.path,
     resolvedHashes: hashes,
     deletedInRight,
   };
@@ -4492,8 +4549,8 @@ async function loadStructuredDiffPatchAsync(
   repoRoot: string,
   payload: { path: string; mode: GitDiffMode; hash?: string; hashes?: string[]; oldPath?: string },
 ): Promise<{ patch?: string; patchHeader?: string; fingerprint?: string; hunks?: any[] }> {
-  const relPath = String(payload.path || "").trim().replace(/\\/g, "/");
-  const oldPath = String(payload.oldPath || "").trim().replace(/\\/g, "/");
+  const relPath = payload.path;
+  const oldPath = payload.oldPath;
   const mode = payload.mode;
   const hash = String(payload.hash || "").trim();
   const hashes = Array.isArray(payload.hashes) ? payload.hashes.map((one) => String(one || "").trim()).filter(Boolean) : [];
@@ -4501,17 +4558,17 @@ async function loadStructuredDiffPatchAsync(
 
   let patchText = "";
   if (mode === "working") {
-    const res = await runGitExecAsync(ctx, repoRoot, ["diff", "--", relPath], 30_000);
+    const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", "diff", "--", relPath], 30_000);
     if (!res.ok) return {};
     patchText = String(res.stdout || "");
   } else if (mode === "staged") {
-    const res = await runGitExecAsync(ctx, repoRoot, ["diff", "--cached", "--", relPath], 30_000);
+    const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", "diff", "--cached", "--", relPath], 30_000);
     if (!res.ok) return {};
     patchText = String(res.stdout || "");
   } else if (mode === "commit") {
     const selectedHashes = hashes.length > 0 ? hashes : (hash ? [hash] : []);
     if (selectedHashes.length !== 1) return {};
-    const res = await runGitExecAsync(ctx, repoRoot, ["show", "--pretty=format:", selectedHashes[0], "--", relPath], 30_000);
+    const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", "show", "--pretty=format:", selectedHashes[0], "--", relPath], 30_000);
     if (!res.ok) return {};
     patchText = String(res.stdout || "");
   } else if (mode === "revisionToRevision") {
@@ -4525,13 +4582,13 @@ async function loadStructuredDiffPatchAsync(
         })
       : null;
     if (!argv) return {};
-    const res = await runGitExecAsync(ctx, repoRoot, argv, 30_000);
+    const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", ...argv], 30_000);
     if (!res.ok) return {};
     patchText = String(res.stdout || "");
   } else if (mode === "localToStaged" || mode === "stagedToLocal") {
     const argv = buildStageCompareDiffArgv(mode, relPath, false);
     if (!argv) return {};
-    const res = await runGitExecAsync(ctx, repoRoot, argv, 30_000);
+    const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", ...argv], 30_000);
     if (!res.ok) return {};
     patchText = String(res.stdout || "");
   } else {
@@ -4552,8 +4609,8 @@ async function loadStructuredDiffPatchAsync(
  * 获取 Diff 双栏文本数据。
  */
 async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const relPath = String(payload?.path || "").trim().replace(/\\/g, "/");
-  const oldPath = String(payload?.oldPath || "").trim().replace(/\\/g, "/");
+  const [relPath] = normalizeRepoPaths(repoRoot, [payload?.path], true);
+  const [oldPath] = normalizeRepoPaths(repoRoot, [payload?.oldPath], true);
   const mode = String(payload?.mode || "working").trim() as GitDiffMode;
   const hash = String(payload?.hash || "").trim();
   const hashes = Array.isArray(payload?.hashes) ? payload.hashes.map((one: any) => String(one || "").trim()).filter(Boolean) : [];
@@ -5364,9 +5421,16 @@ async function checkHistoryRewriteUntrackedFilesAsync(
  * 常规更新只检查远端新增提交；显式重置也检查本地独有提交。
  */
 async function checkUpdateNeededAsync(ctx: GitFeatureContext, repoRoot: string, upstreamRef: string, method: GitUpdateMethod) {
-  const range = method === "reset" ? `HEAD...${upstreamRef}` : `HEAD..${upstreamRef}`;
-  const res = await runGitExecAsync(ctx, repoRoot, ["rev-list", "-1", range], 10_000);
+  const argv = method === "reset"
+    ? ["rev-parse", "HEAD", upstreamRef]
+    : ["rev-list", "-1", `HEAD..${upstreamRef}`, "--"];
+  const res = await runGitExecAsync(ctx, repoRoot, argv, 10_000);
   if (!res.ok) return { ok: false as const, error: toGitErrorMessage(res, "比较本地与远端提交失败") };
+  if (method === "reset") {
+    const [local, remote] = res.stdout.trim().split(/\r?\n/);
+    return local && remote ? { ok: true as const, needed: local !== remote }
+      : { ok: false as const, error: "无法读取本地与远端提交" };
+  }
   return { ok: true as const, needed: !!res.stdout.trim() };
 }
 
@@ -5656,7 +5720,7 @@ async function hydrateCommitPanelConflictStateAsync(
   const unresolvedPaths = new Set(
     parsedEntries
       .filter((entry) => entry.conflictState === "conflict")
-      .map((entry) => String(entry.path || "").trim().replace(/\\/g, "/"))
+      .map((entry) => entry.path)
       .filter(Boolean),
   );
   const resolvedHolder = await getCommitPanelResolvedConflictHolderSnapshotAsync({
@@ -5673,7 +5737,7 @@ async function hydrateCommitPanelConflictStateAsync(
   const existingPaths = new Set<string>();
 
   for (const entry of parsedEntries) {
-    const cleanPath = String(entry.path || "").trim().replace(/\\/g, "/");
+    const cleanPath = entry.path;
     if (cleanPath) existingPaths.add(cleanPath);
     if (!cleanPath || entry.ignored || entry.untracked) continue;
     if (unresolvedPaths.has(cleanPath)) continue;
@@ -5711,21 +5775,23 @@ async function isMergeInProgressAsync(ctx: GitFeatureContext, repoRoot: string):
  * 读取 Git 内部路径的绝对路径。
  */
 async function resolveGitInternalPathAsync(ctx: GitFeatureContext, repoRoot: string, gitPath: string): Promise<string> {
-  const res = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--git-path", gitPath], 8000);
-  if (!res.ok) return "";
-  const value = String(res.stdout || "").trim();
-  if (!value) return "";
-  return path.isAbsolute(value) ? value : path.resolve(repoRoot, value);
+  const [resolved] = await resolveGitInternalPathsAsync(ctx, repoRoot, [gitPath]);
+  return resolved || "";
+}
+
+/** 一次解析多个 Git 内部路径，保持工作树自身的目录位置。 */
+async function resolveGitInternalPathsAsync(ctx: GitFeatureContext, repoRoot: string, gitPaths: string[]): Promise<string[]> {
+  const res = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", ...gitPaths.flatMap((one) => ["--git-path", one])], 8000);
+  if (!res.ok) return [];
+  return res.stdout.trimEnd().split(/\r?\n/).map((value) => value && (path.isAbsolute(value) ? value : path.resolve(repoRoot, value)));
 }
 
 /**
  * 判断是否存在进行中的 rebase。
  */
 async function isRebaseInProgressAsync(ctx: GitFeatureContext, repoRoot: string): Promise<boolean> {
-  const mergeDir = await resolveGitInternalPathAsync(ctx, repoRoot, "rebase-merge");
-  if (mergeDir && fs.existsSync(mergeDir)) return true;
-  const applyDir = await resolveGitInternalPathAsync(ctx, repoRoot, "rebase-apply");
-  return !!applyDir && fs.existsSync(applyDir);
+  const dirs = await resolveGitInternalPathsAsync(ctx, repoRoot, ["rebase-merge", "rebase-apply"]);
+  return dirs.some((dir) => dir && fs.existsSync(dir));
 }
 
 /**
@@ -5859,8 +5925,7 @@ async function hasGitPseudoRefAsync(ctx: GitFeatureContext, repoRoot: string, re
 /**
  * 读取 sequencer 队列首条指令，识别 multi-commit cherry-pick / revert 进行中状态。
  */
-async function getSequencerOperationStateAsync(ctx: GitFeatureContext, repoRoot: string): Promise<GitRepositoryOperationState> {
-  const sequencerPath = await resolveGitInternalPathAsync(ctx, repoRoot, "sequencer");
+async function getSequencerOperationStateAsync(sequencerPath?: string): Promise<GitRepositoryOperationState> {
   if (!sequencerPath) return "normal";
   try {
     const stat = await fsp.stat(sequencerPath);
@@ -6014,13 +6079,12 @@ async function finalizeOngoingOperationSavedLocalChangesAsync(
  * 读取仓库当前操作状态，用于对齐上游的提交编辑动作禁用条件。
  */
 async function getRepositoryOperationStateAsync(ctx: GitFeatureContext, repoRoot: string): Promise<GitRepositoryOperationState> {
-  if (await isRebaseInProgressAsync(ctx, repoRoot)) return "rebasing";
+  const [mergeDir, applyDir, sequencerPath] = await resolveGitInternalPathsAsync(ctx, repoRoot, ["rebase-merge", "rebase-apply", "sequencer"]);
+  if ([mergeDir, applyDir].some((dir) => dir && fs.existsSync(dir))) return "rebasing";
   if (await isMergeInProgressAsync(ctx, repoRoot)) return "merging";
   if (await hasGitPseudoRefAsync(ctx, repoRoot, "CHERRY_PICK_HEAD")) return "grafting";
   if (await hasGitPseudoRefAsync(ctx, repoRoot, "REVERT_HEAD")) return "reverting";
-  const sequencerState = await getSequencerOperationStateAsync(ctx, repoRoot);
-  if (sequencerState !== "normal") return sequencerState;
-  return "normal";
+  return getSequencerOperationStateAsync(sequencerPath);
 }
 
 /**
@@ -6310,16 +6374,61 @@ const GIT_PUSH_OID = /^(?:[a-f0-9]{40}|[a-f0-9]{64})$/i;
 /**
  * 用推送地址清单标记实际目标；地址可能包含凭证，不传给前端。
  */
-async function readPushEndpointsAsync(ctx: GitFeatureContext, repoRoot: string, remote: string) {
-  const res = await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", "--push", "--all", "--", remote]);
-  const urls = res.ok ? Array.from(new Set(res.stdout.split(/\r?\n/).filter(Boolean))) : [];
-  const candidate = urls.length === 1 ? urls[0] : undefined;
+async function readRemoteEndpointsAsync(ctx: GitFeatureContext, repoRoot: string, remote: string, push: boolean) {
+  const res = await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", ...(push ? ["--push", "--all"] : []), "--", remote]);
+  const urls = res.ok ? res.stdout.split(/\r?\n/).filter(Boolean) : [];
+  const candidate = urls[0] && urls.every((url) => url === urls[0]) ? urls[0] : undefined;
   // Git 可能把地址再次当成远端名或重写地址，只在解析结果不变时直接访问。
   const resolved = candidate ? await runGitExecQuietAsync(ctx, repoRoot, ["ls-remote", "--get-url", "--", candidate]) : undefined;
   return {
+    urls,
     url: resolved?.ok && resolved.stdout.replace(/\r?\n$/, "") === candidate ? candidate : undefined,
     id: urls.length > 0 ? createHash("sha256").update(JSON.stringify(urls)).digest("hex") : undefined,
   };
+}
+
+/** 读取重置要确认的分支、当前提交与实际获取地址，不把地址传给界面。 */
+async function readResetTargetAsync(
+  ctx: GitFeatureContext, repoRoot: string, branch: string, tracked: Pick<GitTrackedRemoteRef, "remote" | "branch" | "upstream">, useOverride: boolean,
+) {
+  const endpoints = await readRemoteEndpointsAsync(ctx, repoRoot, tracked.remote, false);
+  if (!endpoints.url || !endpoints.id) return undefined;
+  const branchRef = `refs/heads/${branch}`;
+  const head = await runGitExecQuietAsync(ctx, repoRoot, [
+    "for-each-ref", "--format=%(HEAD)%00%(objectname)%00%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream)", branchRef,
+  ]);
+  const fields = head.stdout.split(/\r?\n/).map((line) => line.split("\0"));
+  const [, localTip, , remote, remoteRef, localRef] = fields.find(([active, , ref]) => active === "*" && ref === branchRef) || [];
+  const sourceRef = useOverride ? `refs/heads/${tracked.branch}` : remoteRef;
+  const trackingRef = useOverride ? `refs/remotes/${tracked.remote}/${tracked.branch}` : localRef;
+  if (!head.ok || !GIT_PUSH_OID.test(localTip || "") || (!useOverride && remote !== tracked.remote)
+    || !sourceRef?.startsWith("refs/heads/") || !trackingRef?.startsWith("refs/remotes/")) return undefined;
+  const target: GitUpdateResetTarget = { repoRoot, branch, upstream: tracked.upstream, localTip, endpointId: endpoints.id, sourceRef, trackingRef };
+  return target;
+}
+
+/** 仅获取确认过的远端分支，用本次独立引用记录提交，避免被另一条 Fetch 覆盖。 */
+async function fetchResetTargetAsync(
+  ctx: GitFeatureContext, repoRoot: string, target: GitUpdateResetTarget, remote: string, unshallow: boolean,
+): Promise<GitExecResult> {
+  const failure = (error: string): GitExecResult => ({ ok: false, stdout: "", stderr: "", exitCode: -1, error });
+  const capabilities = await getGitCapabilityStateAsync(ctx, repoRoot);
+  const endpoints = await readRemoteEndpointsAsync(ctx, repoRoot, remote, false);
+  if (!endpoints.url || endpoints.id !== target.endpointId)
+    return failure("重置确认的获取地址已变化，请重新打开重置对话框");
+  const fetchedRef = `refs/codexflow/reset/${randomUUID()}`;
+  const argv = ["fetch", "--no-tags", "--no-prune", "--no-recurse-submodules"];
+  if (capabilities.fetchNoWriteHeadSupported) argv.push("--no-write-fetch-head");
+  if (unshallow) argv.push("--unshallow");
+  try {
+    const fetched = await runGitExecQuietAsync(ctx, repoRoot, [...argv, "--", endpoints.url, `+${target.sourceRef}:${target.trackingRef}`, `+${target.sourceRef}:${fetchedRef}`], 300_000);
+    if (!fetched.ok)
+      return failure(fetched.error === "aborted" ? "aborted" : "获取确认的重置目标失败，请检查远端分支和认证");
+    const current = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", fetchedRef]);
+    return current.ok && GIT_PUSH_OID.test(current.stdout.trim()) ? current : failure("无法读取本次获取的远端提交");
+  } finally {
+    await gitExec.execGitAsync({ gitPath: ctx.gitPath, cwd: repoRoot, argv: ["update-ref", "-d", fetchedRef], timeoutMs: 8_000 });
+  }
 }
 
 /**
@@ -6359,7 +6468,7 @@ async function readPushRemoteTipAsync(
 async function countPushDivergenceAsync(ctx: GitFeatureContext, repoRoot: string, remoteTip: string, sourceTip: string) {
   const res = await runGitExecQuietAsync(
     ctx, repoRoot, ["rev-list", "--left-right", "--count", `${remoteTip}...${sourceTip}`, "--"],
-    8_000, { GIT_NO_LAZY_FETCH: "1" },
+    8_000, { GIT_NO_LAZY_FETCH: "1", GIT_ALLOW_PROTOCOL: "" },
   );
   const counts = /^(\d+)\s+(\d+)$/.exec(res.stdout.trim());
   return res.ok && counts ? { remote: Number(counts[1]), local: Number(counts[2]) } : undefined;
@@ -6397,30 +6506,32 @@ async function resolveBranchPushTargetAsync(
       shouldSetUpstream: false,
     };
   }
+  const [remoteNamesResult, branchPushRemoteValue, branchRemoteValue, remotePushDefaultValue] = await Promise.all([
+    listRemoteNamesAsync(ctx, repoRoot),
+    getGitConfigValueAsync(ctx, repoRoot, `branch.${branch}.pushRemote`),
+    getGitConfigValueAsync(ctx, repoRoot, `branch.${branch}.remote`),
+    getGitConfigValueAsync(ctx, repoRoot, "remote.pushDefault"),
+  ]);
   const remoteNames = Array.from(new Set(
-    ((await listRemoteNamesAsync(ctx, repoRoot)) || [])
+    (remoteNamesResult || [])
       .map((one) => String(one || "").trim())
       .filter(Boolean),
   ));
-  const trackedRemote = await resolveBranchTrackedRemoteAsync(ctx, repoRoot, branch, remoteNames);
-  const branchPushRemote = normalizeGitRemoteName(await getGitConfigValueAsync(ctx, repoRoot, `branch.${branch}.pushRemote`));
-  const branchRemote = normalizeGitRemoteName(await getGitConfigValueAsync(ctx, repoRoot, `branch.${branch}.remote`));
-  const remotePushDefault = normalizeGitRemoteName(await getGitConfigValueAsync(ctx, repoRoot, "remote.pushDefault"));
-  const preferredRemote = await getPreferredRemoteAsync(ctx, repoRoot, remoteNames);
-  const remoteCandidates = [branchPushRemote, remotePushDefault, trackedRemote?.remote || "", branchRemote, preferredRemote];
-  const remote = remoteCandidates.find((one) => !!one && (remoteNames.length === 0 || remoteNames.includes(one))) || "";
-  const remoteBranch = trackedRemote?.remote === remote
-    ? trackedRemote.branch
-    : branch;
-  const comparisonRef = remote && remoteBranch && await hasRemoteTrackingRefAsync(ctx, repoRoot, remote, remoteBranch)
-    ? `refs/remotes/${remote}/${remoteBranch}`
-    : undefined;
-  const shouldSetUpstream = !!remote && (!trackedRemote || trackedRemote.remote !== remote || trackedRemote.branch !== remoteBranch);
+  const branchRemote = normalizeGitRemoteName(branchRemoteValue);
+  const trackedRemote = await readBranchUpdateUpstreamAsync(ctx, repoRoot, branch, { remote: branchRemote, remotes: remoteNames });
+  const remoteCandidates = [normalizeGitRemoteName(branchPushRemoteValue), normalizeGitRemoteName(remotePushDefaultValue), trackedRemote?.remote, branchRemote];
+  const remote = remoteCandidates.find((one) => !!one && (remoteNames.length === 0 || remoteNames.includes(one)))
+    || await getPreferredRemoteAsync(ctx, repoRoot, remoteNames);
+  const sameTrackedRemote = trackedRemote?.remote === remote ? trackedRemote : undefined;
+  const remoteBranch = sameTrackedRemote?.remoteRef.slice("refs/heads/".length) || branch;
+  const trackingRef = sameTrackedRemote?.trackingRef || (remote ? `refs/remotes/${remote}/${remoteBranch}` : "");
+  const comparisonRef = trackingRef && (await runGitExecQuietAsync(ctx, repoRoot, ["show-ref", "--verify", "--quiet", trackingRef])).ok
+    ? trackingRef : undefined;
   return {
-    upstream: trackedRemote?.upstream,
+    upstream: trackedRemote ? `${trackedRemote.remote}/${trackedRemote.remoteRef.slice("refs/heads/".length)}` : undefined,
     remote,
     remoteBranch,
-    shouldSetUpstream,
+    shouldSetUpstream: !!remote && !sameTrackedRemote,
     comparisonRef,
   };
 }
@@ -6428,14 +6539,6 @@ async function resolveBranchPushTargetAsync(
 /**
  * 解析 Update Project 应使用的更新策略（merge/rebase/reset）。
  */
-async function resolvePullUpdateMethodAsync(
-  ctx: GitFeatureContext,
-  repoRoot: string,
-  payload: any,
-): Promise<GitUpdateMethodResolution> {
-  return (await getUpdateOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot), payload)).methodResolution;
-}
-
 /**
  * 校验 Update Project 前置条件，并返回当前分支上游信息。
  */
@@ -6454,8 +6557,8 @@ async function prepareUpdateProjectContextAsync(
     };
   }
 
-  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "--short", "-q", "HEAD"], 8000);
-  const branch = branchRes.ok ? String(branchRes.stdout || "").trim() : "";
+  const branchRes = await runGitExecAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 8000);
+  const branch = branchRes.ok ? branchRes.stdout.trim().replace(/^refs\/heads\//, "") : "";
   if (!branch) {
     return { ok: false, code: "detached-head", error: "当前处于 Detached HEAD，无法执行更新项目" };
   }
@@ -6465,17 +6568,19 @@ async function prepareUpdateProjectContextAsync(
     ? { upstream: trackedOverride.upstream, remote: trackedOverride.remote, branch: trackedOverride.remoteBranch }
     : await resolveBranchTrackedRemoteAsync(ctx, repoRoot, branch);
   const expectedResetTarget = payload?.expectedResetTarget;
+  const isReset = payload?.currentRepoOnly === true && readUpdateExecutionOptions(createGitUpdateConfigRuntime(ctx, repoRoot), payload).methodResolution.resolvedMethod === "reset";
+  const resetTarget = isReset && trackedRemote ? await readResetTargetAsync(ctx, repoRoot, branch, trackedRemote, !!trackedOverride) : undefined;
   if (expectedResetTarget && (
-    toFsPathKey(expectedResetTarget.repoRoot) !== toFsPathKey(repoRoot)
-    || expectedResetTarget.branch !== branch
-    || !trackedRemote
-    || expectedResetTarget.upstream !== trackedRemote.upstream
+    !resetTarget || toFsPathKey(expectedResetTarget.repoRoot) !== toFsPathKey(repoRoot)
+    || expectedResetTarget.branch !== branch || expectedResetTarget.upstream !== trackedRemote?.upstream
+    || expectedResetTarget.localTip !== resetTarget.localTip || expectedResetTarget.endpointId !== resetTarget.endpointId
+    || expectedResetTarget.sourceRef !== resetTarget.sourceRef || expectedResetTarget.trackingRef !== resetTarget.trackingRef
   )) {
     return {
       ok: false,
       code: "reset-target-changed",
       branch,
-      error: "重置确认的仓库、分支或上游已变化，请重新打开重置对话框",
+      error: "重置确认的仓库、分支、提交或获取地址已变化，请重新打开重置对话框",
     };
   }
 
@@ -6495,6 +6600,8 @@ async function prepareUpdateProjectContextAsync(
       error: `当前分支 ${branch} 未配置远端上游分支，无法执行更新项目`,
     };
   }
+  if (isReset && !resetTarget)
+    return { ok: false, code: "reset-target-changed", branch, error: "无法确认当前提交或上游获取地址，不能重置" };
   return {
     ok: true,
     branch,
@@ -6504,6 +6611,7 @@ async function prepareUpdateProjectContextAsync(
       branch: trackedRemote.branch,
     },
     trackedSource: trackedOverride ? "override" : "config",
+    resetTarget,
   };
 }
 
@@ -6807,6 +6915,9 @@ function createGitUpdateRootRuntime(ctx: GitFeatureContext, repoRoot: string): G
     prepareUpdateProjectContextAsync(payload?: any) {
       return prepareUpdateProjectContextAsync(ctx, repoRoot, payload);
     },
+    fetchResetTargetAsync(target, remote, unshallow) {
+      return fetchResetTargetAsync(ctx, repoRoot, target, remote, unshallow);
+    },
     runGitExecAsync(argv: string[], timeoutMs?: number): Promise<GitExecResult> {
       return runGitExecAsync(ctx, repoRoot, argv, timeoutMs);
     },
@@ -6832,7 +6943,7 @@ function createGitUpdateRootRuntime(ctx: GitFeatureContext, repoRoot: string): G
       return checkUpdateNeededAsync(ctx, repoRoot, upstreamRef, method);
     },
     resolvePullUpdateMethodAsync(payload: any) {
-      return resolvePullUpdateMethodAsync(ctx, repoRoot, payload);
+      return Promise.resolve(readUpdateExecutionOptions(createGitUpdateConfigRuntime(ctx, repoRoot), payload).methodResolution);
     },
   };
 }
@@ -6945,7 +7056,7 @@ function createGitUpdateOrchestratorRuntime(ctx: GitFeatureContext, repoRoot: st
  * 执行 Update Project 主编排流程。
  */
 async function runUpdateProjectAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const optionsSnapshot = await getUpdateOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot), payload);
+  const optionsSnapshot = readUpdateExecutionOptions(createGitUpdateConfigRuntime(ctx, repoRoot), payload);
   const normalizedPayload = optionsSnapshot.methodResolution.resolvedMethod === "reset"
     ? { ...payload, currentRepoOnly: true }
     : applyUpdateOptionsPayloadDefaults(repoRoot, payload, optionsSnapshot.options);
@@ -7551,11 +7662,37 @@ function parsePushCommits(stdout: string): GitPushCommit[] {
   return out;
 }
 
+/** 批量读取推送预览的文件，保持提交和各文件的展示顺序。 */
+async function getPushCommitFilesAsync(ctx: GitFeatureContext, repoRoot: string, commits: GitPushCommit[]): Promise<Map<string, GitCommitChangedFile[]>> {
+  const files = new Map<string, GitCommitChangedFile[]>();
+  const hashes = commits.map((commit) => commit.hash).filter((hash) => GIT_PUSH_OID.test(hash));
+  if (hashes.length === 0) return files;
+  const res = await runGitSpawnAsync(ctx, repoRoot, ["diff-tree", "--stdin", "--root", "--name-status", "-r", "-M"], 12_000, undefined, `${hashes.join("\n")}\n`);
+  if (!res.ok) {
+    if (!ctx.abortSignal?.aborted) {
+      for (const hash of hashes) files.set(hash, await getCommitChangedFilesAsync(ctx, repoRoot, hash));
+    }
+    return files;
+  }
+  const gitHashes = new Set(hashes);
+  let hash = "";
+  let rows: string[] = [];
+  for (const line of res.stdout.split(/\r?\n/)) {
+    if (gitHashes.has(line)) {
+      if (hash) files.set(hash, parseCommitChangedFiles(rows.join("\n")));
+      hash = line;
+      rows = [];
+    } else if (hash && line) rows.push(line);
+  }
+  if (hash) files.set(hash, parseCommitChangedFiles(rows.join("\n")));
+  return files;
+}
+
 /**
  * 读取推送预览（分支映射、待推送提交、文件并集）。
  */
 async function getPushPreviewAsync(
-  ctx: GitFeatureContext, repoRoot: string, payload: any, allowAuthentication = false,
+  ctx: GitFeatureContext, repoRoot: string, payload: any, options?: { allowAuthentication?: boolean; summaryOnly?: boolean },
 ): Promise<GitFeatureActionResult> {
   const commitPanelPreferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
   const targetHashInput = String(payload?.targetHash || "").trim().toLowerCase();
@@ -7589,17 +7726,18 @@ async function getPushPreviewAsync(
     }
   }
 
-  const endpoints = preferredRemote ? await readPushEndpointsAsync(ctx, repoRoot, preferredRemote) : undefined;
-  const remoteTip = endpoints?.url && remoteBranch
-    ? await readPushRemoteTipAsync(ctx, repoRoot, endpoints.url, `refs/heads/${remoteBranch}`, allowAuthentication)
-    : undefined;
+  const endpoints = preferredRemote ? await readRemoteEndpointsAsync(ctx, repoRoot, preferredRemote, true) : undefined;
+  const [remoteTip, capabilities] = endpoints?.url && remoteBranch ? await Promise.all([
+    readPushRemoteTipAsync(ctx, repoRoot, endpoints.url, `refs/heads/${remoteBranch}`, options?.allowAuthentication === true),
+    getGitCapabilityStateAsync(ctx, repoRoot),
+  ]) : [];
   const divergence = remoteTip && targetHash && canPush
     ? await countPushDivergenceAsync(ctx, repoRoot, remoteTip, targetHash)
     : undefined;
   const remoteState = remoteTip === undefined ? "unknown" : remoteTip && !divergence
     ? "needs-fetch" : divergence?.remote ? "diverged" : "ready";
   const canForcePush = canPush && !protectedTarget && !!remoteTip && (divergence?.local ?? 0) > 0
-    && (await getGitCapabilityStateAsync(ctx, repoRoot)).pushUrlOverrideSupported !== false;
+    && capabilities?.pushUrlOverrideSupported !== false;
   const commits: GitPushCommit[] = [];
   if (targetHash) {
     const comparisonRef = divergence ? remoteTip : String(pushTarget.comparisonRef || "").trim();
@@ -7628,6 +7766,7 @@ async function getPushPreviewAsync(
           "120",
           targetHash,
         ]);
+    if (options?.summaryOnly) argv.push("--max-count=1");
     const commitsRes = await runGitExecAsync(ctx, repoRoot, argv, 20_000);
     if (commitsRes.ok) {
       const parsed = parsePushCommits(commitsRes.stdout);
@@ -7636,21 +7775,12 @@ async function getPushPreviewAsync(
   }
 
   const fileMap = new Map<string, GitCommitChangedFile>();
-  for (const commit of commits.slice(0, 80)) {
-    const rows = await getCommitChangedFilesAsync(ctx, repoRoot, commit.hash);
-    commit.files = rows.map((row) => ({
-      status: row.status,
-      path: row.path,
-      oldPath: row.oldPath,
-    }));
-    for (const row of rows) {
-      const filePath = String(row.path || "").trim();
-      if (!filePath || fileMap.has(filePath)) continue;
-      fileMap.set(filePath, {
-        status: row.status,
-        path: filePath,
-        oldPath: String(row.oldPath || "").trim() || undefined,
-      });
+  const detailedCommits = options?.summaryOnly ? [] : commits.slice(0, 80);
+  const filesByCommit = await getPushCommitFilesAsync(ctx, repoRoot, detailedCommits);
+  for (const commit of detailedCommits) {
+    commit.files = filesByCommit.get(commit.hash) ?? [];
+    for (const row of commit.files) {
+      if (!fileMap.has(row.path)) fileMap.set(row.path, row);
     }
   }
 
@@ -7658,7 +7788,7 @@ async function getPushPreviewAsync(
     ? "Detached HEAD（不可直接推送）"
     : `${branch || "HEAD"} → ${preferredRemote || "remote"}/${remoteBranch || branch}`;
 
-  if (commits.length === 0) {
+  if (commits.length === 0 && remoteTip !== "") {
     canPush = false;
     if (!disabledReason) disabledReason = "没有可推送的提交";
   }
@@ -7680,7 +7810,7 @@ async function getPushPreviewAsync(
       protectedTarget,
       remoteState,
       remoteCommitCount: divergence?.remote,
-      canFetchTarget: !!endpoints?.url && !!remoteBranch,
+      canFetchTarget: capabilities?.fetchNoWriteHeadSupported === true,
       canForcePush,
       canPush,
       disabledReason: disabledReason || undefined,
@@ -7701,17 +7831,19 @@ async function fetchPushTargetAsync(ctx: GitFeatureContext, repoRoot: string, pa
   if (!branch) return { ok: false, error: "当前不在本地分支，无法获取推送目标" };
   const { remote, remoteBranch } = await resolveBranchPushTargetAsync(ctx, repoRoot, branch);
   if (!remote || !remoteBranch) return { ok: false, error: "未配置推送目标" };
-  const endpoints = await readPushEndpointsAsync(ctx, repoRoot, remote);
+  const endpoints = await readRemoteEndpointsAsync(ctx, repoRoot, remote, true);
   if (!endpoints.url) return { ok: false, error: "无法安全确认唯一推送地址" };
   if (payload?.expectedTarget && !matchesPushTarget(payload.expectedTarget, { repoRoot, branch, remote, remoteBranch, endpointId: endpoints.id }))
     return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
+  if (!(await getGitCapabilityStateAsync(ctx, repoRoot)).fetchNoWriteHeadSupported)
+    return { ok: false, error: "定向获取需要 Git 2.29 或更高版本；请使用普通获取后再打开推送预览" };
   emitGitFeatureProgress(ctx, repoRoot, `正在获取推送目标 ${remote}/${remoteBranch}`);
   const res = await runGitExecQuietAsync(ctx, repoRoot, [
     "fetch", "--no-tags", "--no-prune", "--no-recurse-submodules", "--no-write-fetch-head", "--refmap=",
     "--", endpoints.url, `refs/heads/${remoteBranch}`,
   ], 180_000);
   if (!res.ok) return { ok: false, error: "获取推送目标失败，请检查网络和远端认证后重试" };
-  return await getPushPreviewAsync(ctx, repoRoot, payload, true);
+  return await getPushPreviewAsync(ctx, repoRoot, payload, { allowAuthentication: true });
 }
 
 /**
@@ -7739,7 +7871,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const remoteBranch = String(pushTarget.remoteBranch || "").trim() || branch;
   if (!remote) return { ok: false, error: "未配置远程仓库，无法推送" };
   const expectedTarget: GitPushTargetIdentity | undefined = payload?.expectedTarget;
-  const endpoints = expectedTarget || forceWithLease ? await readPushEndpointsAsync(ctx, repoRoot, remote) : undefined;
+  const endpoints = expectedTarget || forceWithLease ? await readRemoteEndpointsAsync(ctx, repoRoot, remote, true) : undefined;
   if (expectedTarget && !matchesPushTarget(expectedTarget, { repoRoot, branch, remote, remoteBranch, endpointId: endpoints?.id })) {
     return { ok: false, error: "推送源或目标已变化，请重新打开推送预览" };
   }
@@ -7747,14 +7879,20 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const argv: string[] = ["push"];
   let pushEnv: NodeJS.ProcessEnv | undefined;
   const targetRef = `refs/heads/${remoteBranch}`;
-  let source = targetHash || `refs/heads/${branch}`;
-  if (targetHash || forceWithLease) {
-    const sourceRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", "--end-of-options", `${source}^{commit}`]);
+  const branchRef = `refs/heads/${branch}`;
+  const upstreamSet = !targetHash && !forceWithLease && (payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream);
+  const expectedSourceTip = expectedTarget?.sourceTip;
+  const staleSourceError = "推送源已变化，请重新打开推送预览";
+  let source = targetHash || branchRef;
+  if (targetHash || forceWithLease || expectedSourceTip) {
+    const sourceRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", `${source}^{commit}`]);
     source = sourceRes.stdout.trim();
     if (!sourceRes.ok || !GIT_PUSH_OID.test(source))
       return { ok: false, error: "未能确认待推送的提交" };
     if (targetHash && source !== targetHash)
       return { ok: false, error: "推送目标必须是完整的提交哈希" };
+    if (expectedSourceTip && source !== expectedSourceTip)
+      return { ok: false, error: staleSourceError };
   }
   if (forceWithLease) {
     const preferences = await readGitCommitPanelPreferencesAsync(ctx.userDataPath);
@@ -7763,18 +7901,11 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     const leaseTip = expectedTarget?.remoteTip;
     if (!endpoints?.url || !leaseTip || !GIT_PUSH_OID.test(leaseTip))
       return { ok: false, error: "请先获取并确认远端提交后再强制推送" };
-    if (source !== expectedTarget?.sourceTip)
-      return { ok: false, error: "推送源已变化，请重新打开推送预览" };
+    if (source !== expectedSourceTip)
+      return { ok: false, error: staleSourceError };
     const divergence = await countPushDivergenceAsync(ctx, repoRoot, leaseTip, source);
     if (!divergence) return { ok: false, error: "请先获取并确认远端提交后再强制推送" };
     if (divergence.local === 0) return { ok: false, error: "没有需要推送的本地提交" };
-    // 通过命令级配置固定推送地址，保留钩子收到的远端名；地址改写规则仍由 Git 读取。
-    pushEnv = { CODEXFLOW_GIT_CONFIRMED_PUSH_URL: endpoints.url };
-    const pushConfig = ["-c", `remote.${remote}.pushurl=`, `--config-env=remote.${remote}.pushurl=CODEXFLOW_GIT_CONFIRMED_PUSH_URL`];
-    const pinned = await runGitExecQuietAsync(ctx, repoRoot, [...pushConfig, "remote", "get-url", "--push", "--all", "--", remote], 8_000, pushEnv);
-    if (!pinned.ok || pinned.stdout.replace(/\r?\n$/, "") !== endpoints.url)
-      return { ok: false, error: "无法固定本次强推的地址，请确认 Git 版本为 2.46 或更高，并检查远端地址配置" };
-    argv.unshift(...pushConfig);
     argv.push(`--force-with-lease=${targetRef}:${leaseTip}`);
   }
   if (pushTags) {
@@ -7782,15 +7913,14 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     else argv.push("--tags");
   }
   if (skipHook) argv.push("--no-verify");
-  const upstreamSet = source === `refs/heads/${branch}` && (payload?.setUpstream === true || !upstream || pushTarget.shouldSetUpstream);
   if (upstreamSet) argv.push("-u");
-  argv.push("--", remote, `${source}:${targetRef}`);
+  argv.push("--", remote, `${upstreamSet ? branchRef : source}:${targetRef}`);
 
   /**
    * 只在推送与跟踪更新指向同一个端点时提供合并或变基。
    */
   const rejectDivergenceAsync = async (errorText?: string): Promise<GitFeatureActionResult> => {
-    const resolvedEndpoints = endpoints ?? await readPushEndpointsAsync(ctx, repoRoot, remote);
+    const resolvedEndpoints = endpoints ?? await readRemoteEndpointsAsync(ctx, repoRoot, remote, true);
     const fetchUrl = upstream === `${remote}/${remoteBranch}` && resolvedEndpoints.url
       ? await runGitExecQuietAsync(ctx, repoRoot, ["remote", "get-url", "--", remote])
       : undefined;
@@ -7802,7 +7932,7 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
           type: "no-fast-forward",
           branch, upstream, remote, remoteBranch, errorText,
           allowUpdateActions: !targetHash && !!fetchUrl?.ok && fetchUrl.stdout.replace(/\r?\n$/, "") === resolvedEndpoints.url,
-          canFetchTarget: !!resolvedEndpoints.url,
+          canFetchTarget: !!resolvedEndpoints.url && (await getGitCapabilityStateAsync(ctx, repoRoot)).fetchNoWriteHeadSupported,
         }),
       },
     };
@@ -7814,6 +7944,34 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
     if (!divergence || divergence.remote > 0) return await rejectDivergenceAsync();
   }
   emitGitFeatureProgress(ctx, repoRoot, `正在推送到 ${remote}/${remoteBranch}`, targetHash || branch);
+  const urlsToPin = forceWithLease && endpoints?.url ? [endpoints.url] : endpoints?.urls;
+  if (urlsToPin?.length && (forceWithLease || (await getGitCapabilityStateAsync(ctx, repoRoot)).pushUrlOverrideSupported !== false)) {
+    // 命令级配置固定推送地址，保留跟踪分支设置和钩子使用的远端名。
+    pushEnv = {};
+    const key = `remote.${remote}.pushurl`;
+    const pushConfig = ["-c", `${key}=`];
+    for (const [index, url] of urlsToPin.entries()) {
+      const envKey = `CODEXFLOW_GIT_CONFIRMED_PUSH_URL_${index}`;
+      pushEnv[envKey] = url;
+      pushConfig.push(`--config-env=${key}=${envKey}`);
+    }
+    const pinned = await runGitExecQuietAsync(ctx, repoRoot, [...pushConfig, "remote", "get-url", "--push", "--all", "--", remote], 8_000, pushEnv);
+    if (pinned.ok && pinned.stdout.replace(/\r?\n/g, "\n").replace(/\n$/, "") === urlsToPin.join("\n")) argv.unshift(...pushConfig);
+    else if (forceWithLease)
+      return { ok: false, error: "无法固定本次强推的地址，请确认 Git 版本为 2.46 或更高，并检查远端地址配置" };
+    else pushEnv = undefined;
+  }
+  if (expectedTarget && !pushEnv) {
+    const latest = await readRemoteEndpointsAsync(ctx, repoRoot, remote, true);
+    if (latest.id !== expectedTarget.endpointId)
+      return { ok: false, error: "推送目标已变化，请重新打开推送预览" };
+  }
+  // Git 设置上游必须接收分支引用，所以在启动前再次核对该分支的提交。
+  if (upstreamSet && expectedSourceTip) {
+    const latestSource = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", `${branchRef}^{commit}`]);
+    if (!latestSource.ok || latestSource.stdout.trim() !== expectedSourceTip)
+      return { ok: false, error: staleSourceError };
+  }
   const res = await runGitSpawnAsync(ctx, repoRoot, argv, 300_000, pushEnv);
   if (res.ok) {
     return {
@@ -7872,8 +8030,8 @@ async function executePushAsync(ctx: GitFeatureContext, repoRoot: string, payloa
  * 导出指定对象的原始 patch 文本。
  */
 async function getDiffPatchAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const relPath = String(payload?.path || "").trim().replace(/\\/g, "/");
-  const oldPath = String(payload?.oldPath || "").trim().replace(/\\/g, "/");
+  const [relPath] = normalizeRepoPaths(repoRoot, [payload?.path], true);
+  const [oldPath] = normalizeRepoPaths(repoRoot, [payload?.oldPath], true);
   const mode = String(payload?.mode || "working").trim() as GitDiffMode;
   const hash = String(payload?.hash || "").trim();
   const hashes = Array.isArray(payload?.hashes) ? payload.hashes.map((one: any) => String(one || "").trim()).filter(Boolean) : [];
@@ -7917,7 +8075,7 @@ async function getDiffPatchAsync(ctx: GitFeatureContext, repoRoot: string, paylo
     if (selectedHashes.length > 1) {
       const chunks: string[] = [];
       for (const oneHash of selectedHashes) {
-        const res = await runGitExecAsync(ctx, repoRoot, ["show", "--pretty=format:", oneHash, "--", relPath], 30_000);
+        const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", "show", "--pretty=format:", oneHash, "--", relPath], 30_000);
         if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "导出 patch 失败") };
         const patchText = String(res.stdout || "");
         if (patchText.trim()) chunks.push(patchText);
@@ -7949,7 +8107,7 @@ async function getDiffPatchAsync(ctx: GitFeatureContext, repoRoot: string, paylo
     argv = ["diff", "--", relPath];
   }
 
-  const res = await runGitExecAsync(ctx, repoRoot, argv, 30_000);
+  const res = await runGitExecAsync(ctx, repoRoot, ["--literal-pathspecs", ...argv], 30_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "导出 patch 失败") };
   return {
     ok: true,
@@ -7989,8 +8147,8 @@ async function materializeGitRevisionFileAsync(
  * 为当前 Diff 解析一个可外部打开的真实文件路径；优先对齐当前比较右侧，缺失时再回退到仍存在的另一侧版本。
  */
 async function getDiffOpenPathAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
-  const relPath = String(payload?.path || "").trim().replace(/\\/g, "/");
-  const oldPath = String(payload?.oldPath || "").trim().replace(/\\/g, "/") || undefined;
+  const [relPath] = normalizeRepoPaths(repoRoot, [payload?.path], true);
+  const [oldPath] = normalizeRepoPaths(repoRoot, [payload?.oldPath], true);
   const mode = String(payload?.mode || "working").trim() as GitDiffMode;
   const hash = String(payload?.hash || "").trim();
   const hashes: string[] = Array.from(new Set(
@@ -8045,8 +8203,8 @@ async function getDiffOpenPathAsync(ctx: GitFeatureContext, repoRoot: string, pa
       ? String(resolved?.leftHash || "").trim()
       : String(resolved?.rightHash || hash || "").trim();
     const targetPath = resolved?.deletedInRight
-      ? String(resolved?.leftPath || oldPath || relPath).trim()
-      : String(resolved?.rightPath || relPath).trim();
+      ? resolved?.leftPath || oldPath || relPath
+      : resolved?.rightPath || relPath;
     if (!targetHash || !targetPath) return { ok: false, error: "当前比较对象没有可打开的仓库版本" };
     const openPathRes = await materializeGitRevisionFileAsync(ctx, repoRoot, `${targetHash}:${targetPath}`, targetPath);
     if (!openPathRes.ok) return openPathRes;
@@ -8071,7 +8229,7 @@ async function getDiffOpenPathAsync(ctx: GitFeatureContext, repoRoot: string, pa
     const seenCandidates = new Set<string>();
     for (const candidate of candidates) {
       const candidateRef = String(candidate.ref || "").trim();
-      const candidatePath = String(candidate.filePath || "").trim();
+      const candidatePath = candidate.filePath;
       if (!candidateRef || !candidatePath) continue;
       const candidateKey = `${candidateRef}\u0000${candidatePath}`;
       if (seenCandidates.has(candidateKey)) continue;
@@ -9167,7 +9325,7 @@ async function getCommitDetailsAsync(ctx: GitFeatureContext, repoRoot: string, p
   for (const hash of hashes.slice(0, 50)) {
     const rows = await getCommitChangedFilesAsync(ctx, repoRoot, hash);
     for (const row of rows) {
-      const key = String(row.path || "").trim();
+      const key = row.path;
       if (!key) continue;
       const hit = fileMap.get(key) || { path: key, count: 0, status: row.status || undefined, oldPath: row.oldPath || undefined, hashes: [] };
       hit.count += 1;
@@ -9259,7 +9417,7 @@ async function runCommitDetailsActionAsync(
   }
   if (action === "revertSelectedChanges" || action === "applySelectedChanges") {
     const targetChangeListId = String(payload?.targetChangeListId || "").trim();
-    const changedPaths = normalizeCommitPanelRepoPaths(
+    const changedPaths = normalizeRepoPaths(
       repoRoot,
       (Array.isArray(payload?.selectedChanges) ? payload.selectedChanges : []).map((change: any) => change?.path),
     );
@@ -9506,7 +9664,7 @@ async function getInteractiveRebasePlanActionAsync(
 ): Promise<GitFeatureActionResult> {
   const plan = await resolveInteractiveRebasePlanAsync(ctx, repoRoot, String(payload?.targetHash || payload?.hash || ""));
   if (plan.ok) return { ok: true, data: plan.data };
-  if (plan.data?.reasonCode === "update-refs") return plan;
+  if (plan.data?.reasonCode === "update-refs" || plan.data?.reasonCode === "rebase-merges") return plan;
   return buildHistoryRewriteFailure({
     action: "interactive-rebase",
     title: "无法打开交互式变基",
@@ -9670,7 +9828,7 @@ async function runInteractiveRebasePlanActionAsync(
 
   let artifacts: GitInteractiveRebaseEditorArtifacts | null = null;
   try {
-    artifacts = await createGitInteractiveRebaseEditorArtifactsAsync(ctx, todoRows, queueItems);
+    artifacts = await createGitInteractiveRebaseEditorArtifactsAsync(ctx, plan, todoRows, queueItems);
     const envPatch = buildGitEditorScriptEnvPatch(
       artifacts.sequenceEditorScriptPath,
       artifacts.commitEditorScriptPath,
@@ -9819,15 +9977,16 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
   const action = String(payload?.action || "").trim();
   const hash = String(payload?.hash || "").trim();
   const hashes = Array.isArray(payload?.hashes) ? payload.hashes.map((x: any) => String(x || "").trim()).filter(Boolean) : [];
-  const paths = Array.isArray(payload?.paths) ? payload.paths.map((one: any) => String(one || "").trim().replace(/\\/g, "/")).filter(Boolean) : [];
 
   if (action === "createPatch") {
+    const paths = normalizeRepoPaths(repoRoot, payload?.paths, true);
+    if (Array.isArray(payload?.paths) && payload.paths.length && !paths.length) return { ok: false, error: "补丁所选文件路径无效" };
     const selected: string[] = Array.from(new Set((hashes.length > 0 ? hashes : (hash ? [hash] : ["HEAD"])).filter(Boolean)));
     if (selected.length === 0) return { ok: false, error: "缺少提交哈希" };
     const ordered: string[] = selected.length > 1 ? [...selected].reverse() : selected;
     const patchChunks: string[] = [];
     for (const oneHash of ordered) {
-      const argv = ["show", "--pretty=format:", oneHash];
+      const argv = ["--literal-pathspecs", "show", "--pretty=format:", oneHash];
       if (paths.length > 0) argv.push("--", ...paths);
       const res = await runGitExecAsync(ctx, repoRoot, argv, 60_000);
       if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "创建补丁失败") };
@@ -10047,7 +10206,7 @@ async function runLogActionAsync(ctx: GitFeatureContext, repoRoot: string, paylo
     if (targetChangeListId) {
       const changedPathsRes = await runGitExecAsync(ctx, repoRoot, ["diff-tree", "--root", "--no-commit-id", "--name-only", "-r", target], 10_000);
       if (changedPathsRes.ok) {
-        changedPaths = normalizeCommitPanelRepoPaths(repoRoot, String(changedPathsRes.stdout || "").split(/\r?\n/));
+        changedPaths = normalizeRepoPaths(repoRoot, String(changedPathsRes.stdout || "").split(/\r?\n/));
       } else {
         moveWarning = toGitErrorMessage(changedPathsRes, "读取撤消提交涉及的文件失败");
       }
@@ -10615,7 +10774,7 @@ async function importShelvePatchFilesAsync(ctx: GitFeatureContext, repoRoot: str
 async function restoreShelveAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const ref = String(payload?.ref || "").trim();
   if (!ref) return { ok: false, error: "缺少搁置记录引用" };
-  const selectedPaths = normalizeCommitPanelRepoPaths(repoRoot, payload?.selectedPaths);
+  const selectedPaths = normalizeRepoPaths(repoRoot, payload?.selectedPaths);
   const targetChangeListId = String(payload?.targetChangeListId || "").trim();
   const removeAppliedFromShelf = payload?.removeAppliedFromShelf !== false;
   if (targetChangeListId) {
@@ -10725,8 +10884,8 @@ async function deleteShelveAsync(ctx: GitFeatureContext, repoRoot: string, paylo
 function resolveManualShelveSelection(repoRoot: string, payload: any): GitManualShelveSelection {
   const selection = payload?.selection && typeof payload.selection === "object" ? payload.selection : {};
   return {
-    selectedPaths: normalizeCommitPanelRepoPaths(repoRoot, selection.selectedPaths),
-    availablePaths: normalizeCommitPanelRepoPaths(repoRoot, selection.availablePaths),
+    selectedPaths: normalizeRepoPaths(repoRoot, selection.selectedPaths),
+    availablePaths: normalizeRepoPaths(repoRoot, selection.availablePaths),
     targetChangeListId: String(selection.targetChangeListId || "").trim() || undefined,
     targetChangeListName: String(selection.targetChangeListName || "").trim() || undefined,
     changeListsEnabled: selection.changeListsEnabled === true,
@@ -10941,55 +11100,84 @@ async function removeWorktreeAsync(ctx: GitFeatureContext, repoRoot: string, pay
   return { ok: result.ok, error: result.error, data: { needsForceRemoveWorktree: result.needsForceRemoveWorktree, worktreeIdentity: result.worktreeIdentity } };
 }
 
-/** 核对目标目录仍是同一仓库的工作树根目录。 */
-async function isWorktreeOfRepositoryAsync(ctx: GitFeatureContext, repoRoot: string, worktreePath: string): Promise<boolean> {
-  const [source, target] = await Promise.all([
-    runGitExecAsync(ctx, repoRoot, ["rev-parse", "--git-common-dir"], 10_000),
-    runGitExecAsync(ctx, worktreePath, ["rev-parse", "--show-toplevel", "--git-common-dir"], 10_000),
+/** 分开读取远端真实引用与本地跟踪引用，避免把本地别名当作远端分支。 */
+async function readBranchUpdateUpstreamAsync(
+  ctx: GitFeatureContext, repoRoot: string, branch: string, configured?: { remote: string; remotes: string[] },
+) {
+  const branchRef = `refs/heads/${branch}`;
+  const res = await runGitExecAsync(ctx, repoRoot, ["for-each-ref", "--format=%(refname)%00%(upstream:remotename)%00%(upstream:remoteref)%00%(upstream:short)%00%(upstream)", branchRef], 10_000);
+  const [ref, remote, remoteRef, upstream, trackingRef] = res.stdout.split(/\r?\n/)[0].split("\0");
+  if (!res.ok || ref !== branchRef) return null;
+  if (remote === "." || (remoteRef && !remoteRef.startsWith("refs/heads/"))) return null;
+  if (remote && remoteRef && trackingRef) return { remote, remoteRef, upstream, trackingRef };
+
+  // 获取映射未包含该分支时，Git 不返回 upstream；仍可按明确配置获取远端分支。
+  const [configuredRemote, configuredRef, remotes] = await Promise.all([
+    configured?.remote ?? getGitConfigValueAsync(ctx, repoRoot, `branch.${branch}.remote`),
+    getBranchMergeRefAsync(ctx, repoRoot, branch),
+    configured?.remotes ?? listRemoteNamesAsync(ctx, repoRoot),
   ]);
-  const [targetRoot, targetCommonDir] = target.stdout.trim().split(/\r?\n/);
-  const sourceCommonDir = source.stdout.trim();
-  return !!(source.ok && sourceCommonDir && target.ok && targetCommonDir &&
-    toFsPathKey(targetRoot) === toFsPathKey(worktreePath) &&
-    toFsPathKey(path.resolve(repoRoot, sourceCommonDir)) === toFsPathKey(path.resolve(worktreePath, targetCommonDir)));
+  if (!remotes?.includes(configuredRemote) || !configuredRef.startsWith("refs/heads/")) return null;
+  return { remote: configuredRemote, remoteRef: configuredRef, upstream: `${configuredRemote}/${configuredRef.slice("refs/heads/".length)}` };
 }
 
-/** 在分支实际签出的工作树里获取上游，然后只允许快进更新。 */
+/** 核对目标目录、签出的分支及登记文件身份。 */
+async function readWorktreeUpdateIdentityAsync(ctx: GitFeatureContext, repoRoot: string, worktreePath: string, branch: string): Promise<string | undefined> {
+  const [source, target, entry] = await Promise.all([
+    runGitExecAsync(ctx, repoRoot, ["rev-parse", "--git-common-dir"], 10_000),
+    runGitExecAsync(ctx, worktreePath, ["rev-parse", "--show-toplevel", "--git-common-dir", "--symbolic-full-name", "HEAD"], 10_000),
+    fsp.lstat(path.join(worktreePath, ".git"), { bigint: true }).catch(() => undefined),
+  ]);
+  const [targetRoot, targetCommonDir, headRef] = target.stdout.trim().split(/\r?\n/);
+  const sourceCommonDir = source.stdout.trim();
+  if (!(source.ok && sourceCommonDir && target.ok && targetCommonDir && headRef === `refs/heads/${branch}` && entry?.isFile() &&
+    toFsPathKey(targetRoot) === toFsPathKey(worktreePath) &&
+    toFsPathKey(path.resolve(repoRoot, sourceCommonDir)) === toFsPathKey(path.resolve(worktreePath, targetCommonDir)))) return undefined;
+  return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}:${entry.ctimeNs}`;
+}
+
+/** 从发起仓库获取上游，再用这一次取得的提交快进目标工作树。 */
 async function fastForwardBranchInWorktreeAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
   worktreePath: string,
   branch: string,
-  trackedRemote: GitTrackedRemoteRef,
+  trackedRemote: NonNullable<Awaited<ReturnType<typeof readBranchUpdateUpstreamAsync>>>,
 ): Promise<GitFeatureActionResult> {
-  return await runQueuedFetchFlowAsync(worktreePath, () => {
+  return await runQueuedFetchFlowAsync(repoRoot, () => {
     emitGitFeatureProgress(ctx, repoRoot, "正在等待工作树中的获取任务", worktreePath);
   }, async () => {
-    if (!await isWorktreeOfRepositoryAsync(ctx, repoRoot, worktreePath)) {
-      return { ok: false, error: "目标工作树已变化，请刷新后重试" };
-    }
+    const identity = await readWorktreeUpdateIdentityAsync(ctx, repoRoot, worktreePath, branch);
+    if (!identity) return { ok: false, error: "目标工作树已变化，请刷新后重试", data: { shouldRefresh: true } };
 
-    emitGitFeatureProgress(ctx, repoRoot, "正在获取目标分支的远端更新", worktreePath);
-    const fetchRes = await runGitSpawnAsync(ctx, worktreePath, ["fetch", "--no-recurse-submodules", "--", trackedRemote.remote, `refs/heads/${trackedRemote.branch}`], 300_000);
-    if (!fetchRes.ok) return { ok: false, error: toGitErrorMessage(fetchRes, "获取工作树分支更新失败") };
-    invalidateBranchSyncRemoteHeadsCache(repoRoot);
-    invalidateBranchSyncRemoteHeadsCache(worktreePath);
+    const tempRef = `refs/codexflow/worktree-update/${randomUUID()}`;
+    const capabilities = await getGitCapabilityStateAsync(ctx, repoRoot);
+    const fetchArgs = ["fetch", "--no-recurse-submodules"];
+    // shortcut: Git 2.28 及以前仍会写 FETCH_HEAD，最低 Git 达到 2.29 后可删除版本分支。
+    if (capabilities.fetchNoWriteHeadSupported) fetchArgs.push("--no-write-fetch-head");
+    try {
+      emitGitFeatureProgress(ctx, repoRoot, "正在获取目标分支的远端更新", worktreePath);
+      const fetchRes = await runGitSpawnAsync(ctx, repoRoot, [...fetchArgs, "--", trackedRemote.remote, `${trackedRemote.remoteRef}:${tempRef}`], 300_000);
+      if (!fetchRes.ok) return { ok: false, error: toGitErrorMessage(fetchRes, "获取工作树分支更新失败") };
+      invalidateBranchSyncRemoteHeadsCache(repoRoot);
+      invalidateBranchSyncRemoteHeadsCache(worktreePath);
 
-    if (!await isWorktreeOfRepositoryAsync(ctx, repoRoot, worktreePath)) {
-      return { ok: false, error: "目标工作树已变化，请刷新后重试", data: { shouldRefresh: true } };
-    }
-    const fetchedHead = await runGitExecAsync(ctx, worktreePath, ["rev-parse", "--verify", "FETCH_HEAD^{commit}"], 10_000);
-    if (!fetchedHead.ok) return { ok: false, error: toGitErrorMessage(fetchedHead, "读取本次获取的提交失败"), data: { shouldRefresh: true } };
-    const operation = await getRepositoryOperationStateAsync(ctx, worktreePath);
-    const checkedOut = await runGitExecAsync(ctx, worktreePath, ["symbolic-ref", "-q", "HEAD"], 10_000);
-    if (operation !== "normal" || !checkedOut.ok || checkedOut.stdout.trim() !== `refs/heads/${branch}`) {
-      return { ok: false, error: "目标工作树正在执行 Git 操作或已切换分支，请刷新后重试", data: { shouldRefresh: true } };
-    }
+      const fetched = await runGitExecAsync(ctx, repoRoot, ["rev-parse", "--verify", `${tempRef}^{commit}`], 10_000);
+      const oid = fetched.stdout.trim();
+      if (!fetched.ok || !oid) return { ok: false, error: toGitErrorMessage(fetched, "读取本次获取的提交失败"), data: { shouldRefresh: true } };
+      emitGitFeatureProgress(ctx, repoRoot, "正在快进更新目标工作树", worktreePath);
+      const operation = await getRepositoryOperationStateAsync(ctx, worktreePath);
+      if (operation !== "normal" || await readWorktreeUpdateIdentityAsync(ctx, repoRoot, worktreePath, branch) !== identity) {
+        return { ok: false, error: "目标工作树正在执行 Git 操作或已变化，请刷新后重试", data: { shouldRefresh: true } };
+      }
 
-    emitGitFeatureProgress(ctx, repoRoot, "正在快进更新目标工作树", worktreePath);
-    const mergeRes = await runGitSpawnAsync(ctx, worktreePath, ["-c", "merge.autostash=false", "merge", "--ff-only", "--no-overwrite-ignore", "--", fetchedHead.stdout.trim()], 120_000);
-    if (!mergeRes.ok) return { ok: false, error: toGitErrorMessage(mergeRes, "无法快进更新目标工作树"), data: { shouldRefresh: true } };
-    return { ok: true, data: { method: "merge", branch, upstream: trackedRemote.upstream, worktreePath, fastForwardOptimized: true } };
+      const mergeRes = await runGitSpawnAsync(ctx, worktreePath, ["-c", "merge.autostash=false", "merge", "--ff-only", "--no-overwrite-ignore", "--", oid], 120_000);
+      if (!mergeRes.ok) return { ok: false, error: toGitErrorMessage(mergeRes, "无法快进更新目标工作树"), data: { shouldRefresh: true } };
+      return { ok: true, data: { method: "merge", branch, upstream: trackedRemote.upstream, worktreePath, fastForwardOptimized: true } };
+    } finally {
+      // 用户取消后仍要删除临时引用，不能沿用已取消的信号。
+      await runGitExecAsync({ ...ctx, abortSignal: undefined }, repoRoot, ["update-ref", "-d", tempRef], 5_000);
+    }
   });
 }
 
@@ -11449,8 +11637,8 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
       return await runUpdateProjectAsync(ctx, repoRoot, payload || {});
     }
 
-    const trackedRemote = await resolveBranchTrackedRemoteAsync(ctx, repoRoot, name);
-    if (!trackedRemote?.remote || !trackedRemote?.branch) {
+    const trackedRemote = await readBranchUpdateUpstreamAsync(ctx, repoRoot, name);
+    if (!trackedRemote) {
       return { ok: false, error: `分支 ${name} 未配置远端上游分支，无法更新` };
     }
 
@@ -11466,8 +11654,8 @@ async function runBranchActionAsync(ctx: GitFeatureContext, repoRoot: string, pa
       return await fastForwardBranchInWorktreeAsync(ctx, repoRoot, toFsPathAbs(worktree.worktree), name, trackedRemote);
     }
 
-    const refspec = `${trackedRemote.branch}:${name}`;
-    const fetchRes = await runGitSpawnAsync(ctx, repoRoot, ["fetch", trackedRemote.remote, refspec], 300_000);
+    const refspec = `${trackedRemote.remoteRef}:refs/heads/${name}`;
+    const fetchRes = await runGitSpawnAsync(ctx, repoRoot, ["fetch", "--", trackedRemote.remote, refspec], 300_000);
     if (!fetchRes.ok) return { ok: false, error: toGitErrorMessage(fetchRes, "更新分支失败") };
     return {
       ok: true,
@@ -11522,7 +11710,12 @@ async function runOperationControlActionAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
   action: "operation.continue" | "operation.abort",
+  expectedConflictOperation?: string,
 ): Promise<GitFeatureActionResult> {
+  if (action === "operation.continue" && expectedConflictOperation !== undefined
+    && (await readConflictOperationIdentityAsync(ctx, repoRoot)).identity !== expectedConflictOperation) {
+    return { ok: false, error: "当前 Git 操作已变化，请刷新后再确认是否继续" };
+  }
   return await executeRepositoryOperationControlAsync(
     ctx,
     repoRoot,
@@ -11641,7 +11834,7 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     if (action === "branch.switch") return await switchRefAsync(ctx, repoRoot, String(args.payload?.ref || ""), args.payload || {});
     if (action === "branch.action") return await runBranchActionAsync(ctx, repoRoot, args.payload || {});
     if (action === "operation.continue" || action === "operation.abort") {
-      return await runOperationControlActionAsync(ctx, repoRoot, action as "operation.continue" | "operation.abort");
+      return await runOperationControlActionAsync(ctx, repoRoot, action, args.payload?.expectedConflictOperation);
     }
 
     if (action === "status.get") return await getStatusWithChangeListsAsync(ctx, repoRoot, repoPath);
@@ -11702,6 +11895,10 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
         ok: true,
         data: await getUpdateOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot), args.payload || {}),
       };
+    }
+    if (action === "update.resetPreview") {
+      const checked = await prepareUpdateProjectContextAsync(ctx, repoRoot, { updateMethod: "reset", currentRepoOnly: true });
+      return checked.ok ? { ok: true, data: checked.resetTarget } : { ok: false, error: checked.error };
     }
     if (action === "update.options.set") {
       return await updateStoredUpdateOptionsAsync(createGitUpdateConfigRuntime(ctx, repoRoot), args.payload || {});

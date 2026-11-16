@@ -11,7 +11,6 @@ import type {
   GitConflictMergeImportMetadata as GitCommitPanelConflictMergeImportMetadata,
   GitConflictMergeMetadata as GitCommitPanelConflictMergeMetadata,
 } from "./conflictMergeShared";
-import { decodeGitEscapedText } from "./statusModel";
 
 const MAX_CONFLICT_TEXT_BYTES = 2 * 1024 * 1024;
 const MAX_CONFLICT_TEXT_LINE_COUNT = 20_000;
@@ -60,13 +59,6 @@ export type GitCommitPanelConflictRuntime = {
 export type GitCommitPanelConflictResolverRuntime = GitCommitPanelConflictRuntime & {
   runGitForPathsAsync(argv: string[], paths: string[]): Promise<GitExecResult>;
 };
-
-/**
- * 统一归一化冲突路径，确保后续 Git 参数和文件系统访问基于同一相对路径语义。
- */
-function normalizeConflictPath(pathText: string): string {
-  return String(pathText || "").trim().replace(/\\/g, "/").replace(/^\.\//, "");
-}
 
 /**
  * 校验并解析仓库内文件的绝对路径，阻止越界访问工作区外部路径。
@@ -124,17 +116,13 @@ function isConflictTextTooLargeForTextMerge(text: string): boolean {
 }
 
 /**
- * 解析 `git ls-files --resolve-undo` 输出，提取真正的相对路径集合。
+ * 解析以空字节分隔的已解决路径，保留 Git 索引中的原始文件名。
  */
 export function parseResolvedConflictPaths(stdout: string): string[] {
   const pathSet = new Set<string>();
-  for (const rawLine of String(stdout || "").split(/\r?\n/)) {
-    const line = String(rawLine || "").trim();
-    if (!line) continue;
-    const tabIndex = line.indexOf("\t");
-    const rawPath = tabIndex >= 0 ? line.slice(tabIndex + 1) : "";
-    const cleanPath = normalizeConflictPath(decodeGitEscapedText(rawPath));
-    if (cleanPath) pathSet.add(cleanPath);
+  for (const record of stdout.split("\0")) {
+    const tabIndex = record.indexOf("\t");
+    if (tabIndex >= 0 && tabIndex + 1 < record.length) pathSet.add(record.slice(tabIndex + 1));
   }
   return Array.from(pathSet);
 }
@@ -217,7 +205,7 @@ function buildConflictResolverEntry(
 export async function listResolvedConflictPathsAsync(
   runtime: GitCommitPanelConflictRuntime,
 ): Promise<string[]> {
-  const result = await runtime.runGitExecAsync(["ls-files", "--resolve-undo"], 10_000);
+  const result = await runtime.runGitExecAsync(["ls-files", "--resolve-undo", "-z"], 10_000);
   if (!result.ok) return [];
   return parseResolvedConflictPaths(result.stdout);
 }
@@ -300,18 +288,17 @@ async function readConflictMergeRevisionsAsync(args: {
   repoRoot: string;
   relPath: string;
   reverse: boolean;
-  includeWorkingDigest?: boolean;
 }): Promise<{
   base: GitCommitPanelConflictRevision;
   ours: GitCommitPanelConflictRevision;
   theirs: GitCommitPanelConflictRevision;
-  working: GitCommitPanelConflictRevision & { contentDigest?: string };
+  working: GitCommitPanelConflictRevision;
 }> {
   const [base, ours, theirs, working] = await Promise.all([
     readConflictStageTextAsync(args.runtime, args.relPath, 1, args.reverse),
     readConflictStageTextAsync(args.runtime, args.relPath, 2, args.reverse),
     readConflictStageTextAsync(args.runtime, args.relPath, 3, args.reverse),
-    readWorkingConflictTextAsync(args.repoRoot, args.relPath, args.includeWorkingDigest),
+    readWorkingConflictTextAsync(args.repoRoot, args.relPath),
   ]);
   return {
     base,
@@ -321,7 +308,7 @@ async function readConflictMergeRevisionsAsync(args: {
   };
 }
 
-/** 以索引里的原始文件名核对请求，拒绝会被界面规整成同一路径的冲突。 */
+/** 读取一次冲突索引，按 Git 的原始文件名查找指定路径。 */
 async function readRequestedConflictStagesAsync(
   runtime: GitCommitPanelConflictRuntime,
   relPaths: string[],
@@ -335,51 +322,68 @@ async function readRequestedConflictStagesAsync(
     if (!match) continue;
     const stage = match[2]!;
     const indexPath = match[3]!;
-    if (!requested.has(indexPath)) {
-      if (requested.has(normalizeConflictPath(indexPath))) {
-        return { ok: false, error: "冲突文件名与其他路径容易混淆，请使用 Git 处理该冲突" };
-      }
-      continue;
-    }
+    if (!requested.has(indexPath)) continue;
     const fileStages = stages.get(indexPath) ?? new Map<string, string>();
     fileStages.set(stage, match[1]!);
     stages.set(indexPath, fileStages);
   }
-  if (relPaths.some((filePath) => !stages.has(filePath))) {
-    return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
-  }
   return { ok: true, stages };
 }
 
-/**
- * 读取指定文件的冲突快照，包含 base/ours/theirs/index 外的工作区当前内容，供应用内 merge 对话框使用。
- */
-export async function getConflictMergeSnapshotAsync(args: {
+type ConflictMergeSnapshotInput = {
   runtime: GitCommitPanelConflictRuntime;
   repoRoot: string;
   relPath: string;
   reverse?: boolean;
-  operationState?: string;
-}): Promise<{ ok: true; snapshot: GitCommitPanelConflictMergeSnapshot } | { ok: false; error: string }> {
-  const relPath = normalizeConflictPath(args.relPath);
+  operationIdentity?: string;
+};
+
+/** 用当前操作、索引阶段和工作区字节确认单文件冲突，无需再次读取版本内容。 */
+export async function readConflictMergeValidationAsync(args: ConflictMergeSnapshotInput): Promise<{
+  ok: true;
+  path: string;
+  working: GitCommitPanelConflictRevision;
+  contentDigest: string;
+  validationToken: string;
+  tokenForDigest: (digest: string) => string;
+} | { ok: false; error: string }> {
+  const relPath = args.relPath;
   if (!relPath) return { ok: false, error: "缺少冲突文件路径" };
-  const reverse = args.reverse === true;
-
-  const unmerged = await readRequestedConflictStagesAsync(args.runtime, [relPath]);
+  const [unmerged, { contentDigest, ...working }] = await Promise.all([
+    readRequestedConflictStagesAsync(args.runtime, [relPath]),
+    readWorkingConflictTextAsync(args.repoRoot, relPath, true),
+  ]);
   if (!unmerged.ok) return unmerged;
+  if (!unmerged.stages.has(relPath)) return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
+  if (!contentDigest) {
+    return { ok: false, error: working.isBinary || working.tooLarge
+      ? "当前冲突文件过大或包含二进制内容，无法在应用内合并"
+      : "当前工作区文件无法安全读取，请使用外部工具处理该冲突" };
+  }
+  const seed = JSON.stringify([
+    args.repoRoot, relPath, args.operationIdentity, args.reverse === true, [...unmerged.stages.get(relPath)!],
+  ]);
+  /** 暂存失败后只接受本次实际写入的工作区内容。 */
+  const tokenForDigest = (digest: string): string => createHash("sha256").update(seed).update(digest).digest("hex");
+  return { ok: true, path: relPath, working, contentDigest, validationToken: tokenForDigest(contentDigest), tokenForDigest };
+}
 
-  const {
-    base,
-    ours,
-    theirs,
-    working: { contentDigest, ...working },
-  } = await readConflictMergeRevisionsAsync({
-    runtime: args.runtime,
-    repoRoot: args.repoRoot,
-    relPath,
-    reverse,
-    includeWorkingDigest: true,
-  });
+/** 读取冲突的三份版本和工作区内容，准备应用内合并。 */
+export async function getConflictMergeSnapshotAsync(args: ConflictMergeSnapshotInput): Promise<
+  { ok: true; snapshot: GitCommitPanelConflictMergeSnapshot } | { ok: false; error: string }
+> {
+  const validation = await readConflictMergeValidationAsync(args);
+  if (!validation.ok) return validation;
+  const { path: relPath, working, validationToken } = validation;
+  const reverse = args.reverse === true;
+  const [base, ours, theirs] = await Promise.all([
+    readConflictStageTextAsync(args.runtime, relPath, 1, reverse),
+    readConflictStageTextAsync(args.runtime, relPath, 2, reverse),
+    readConflictStageTextAsync(args.runtime, relPath, 3, reverse),
+  ]);
+  if (!canOpenConflictTextMerge({ base, ours, theirs, working })) {
+    return { ok: false, error: "当前冲突文件过大或包含二进制内容，无法在应用内合并" };
+  }
   const merge = buildConflictMergeMetadata({
     path: relPath,
     baseText: base.text,
@@ -392,10 +396,7 @@ export async function getConflictMergeSnapshotAsync(args: {
     snapshot: {
       path: relPath,
       reverseSides: reverse,
-      validationToken: contentDigest ? createHash("sha256").update(JSON.stringify([
-        args.repoRoot, relPath, args.operationState, reverse,
-        Array.from(unmerged.stages.get(relPath) ?? []), base, ours, theirs, contentDigest,
-      ])).digest("hex") : undefined,
+      validationToken,
       base,
       ours,
       theirs,
@@ -414,12 +415,12 @@ export async function describeConflictResolverEntriesAsync(args: {
   relPaths: string[];
   reverse?: boolean;
 }): Promise<GitCommitPanelConflictResolverEntry[]> {
-  const relPaths = Array.from(new Set(args.relPaths.map((one) => normalizeConflictPath(one)).filter(Boolean)));
+  const relPaths = Array.from(new Set(args.relPaths.filter(Boolean)));
   if (relPaths.length <= 0) return [];
+  const unmerged = await readRequestedConflictStagesAsync(args.runtime, relPaths);
+  if (!unmerged.ok) return [];
   const reverse = args.reverse === true;
-  const results = await Promise.all(relPaths.map(async (relPath) => {
-    const unmergedResult = await args.runtime.runGitExecAsync(["ls-files", "--unmerged", "--", relPath], 8_000);
-    if (!unmergedResult.ok || !String(unmergedResult.stdout || "").trim()) return null;
+  return await Promise.all(relPaths.filter((relPath) => unmerged.stages.has(relPath)).map(async (relPath) => {
     const revisions = await readConflictMergeRevisionsAsync({
       runtime: args.runtime,
       repoRoot: args.repoRoot,
@@ -435,7 +436,6 @@ export async function describeConflictResolverEntriesAsync(args: {
       working: revisions.working,
     });
   }));
-  return results.filter((item): item is GitCommitPanelConflictResolverEntry => !!item);
 }
 
 /**
@@ -459,12 +459,15 @@ export async function applyConflictResolverSideAsync(args: {
   side: "ours" | "theirs";
   reverse?: boolean;
 }): Promise<{ ok: true; appliedPaths: string[] } | { ok: false; error: string }> {
-  const relPaths = Array.from(new Set(args.relPaths.map((one) => normalizeConflictPath(one)).filter(Boolean)));
+  const relPaths = Array.from(new Set(args.relPaths.filter(Boolean)));
   if (relPaths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
   const checkoutFlag = resolveConflictCheckoutFlag(args.side, args.reverse === true);
   const selectedStage = checkoutFlag === "--ours" ? "2" : "3";
   const unmerged = await readRequestedConflictStagesAsync(args.runtime, relPaths);
   if (!unmerged.ok) return unmerged;
+  if (relPaths.some((filePath) => !unmerged.stages.has(filePath))) {
+    return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
+  }
   const kept = relPaths.filter((filePath) => unmerged.stages.get(filePath)?.has(selectedStage));
   const removed = relPaths.filter((filePath) => !unmerged.stages.get(filePath)?.has(selectedStage));
   if (kept.length > 0) {

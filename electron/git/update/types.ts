@@ -78,6 +78,16 @@ export type GitUpdateOptionsSnapshot = {
   pullCapabilities: GitPullCapabilities;
 };
 
+export type GitUpdateResetTarget = {
+  repoRoot: string;
+  branch: string;
+  upstream: string;
+  localTip: string;
+  endpointId: string;
+  sourceRef: string;
+  trackingRef: string;
+};
+
 export type GitUpdateSuccessOptions = {
   fastForwardOptimized?: boolean;
   savedLocalChanges?: boolean;
@@ -290,6 +300,7 @@ export type GitUpdatePreflightResult =
       upstream: string;
       upstreamPair: GitUpdateTrackedUpstream | null;
       trackedSource?: GitUpdateTrackedBranchSource;
+      resetTarget?: GitUpdateResetTarget;
     }
   | {
       ok: false;
@@ -687,6 +698,7 @@ export type GitUpdateRootRuntime = {
   isCancellationRequested(): boolean;
   getCancellationReason(): string | undefined;
   prepareUpdateProjectContextAsync(payload?: any): Promise<GitUpdatePreflightResult>;
+  fetchResetTargetAsync(target: GitUpdateResetTarget, remote: string, unshallow: boolean): Promise<GitExecResult>;
   runGitExecAsync(argv: string[], timeoutMs?: number): Promise<GitExecResult>;
   runGitSpawnAsync(argv: string[], timeoutMs?: number, envPatch?: NodeJS.ProcessEnv): Promise<GitExecResult>;
   toGitErrorMessage(res: GitExecResult, fallback: string): string;

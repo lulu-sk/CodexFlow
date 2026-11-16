@@ -26,6 +26,7 @@ import type {
   GitUpdateExecutionSession,
   GitUpdateFetchResult,
   GitUpdateMethodResolution,
+  GitUpdateResetTarget,
   GitUpdateOperationProblem,
   GitUpdateOrchestratorRuntime,
   GitUpdateRepositoryNode,
@@ -54,6 +55,8 @@ type GitPreparedRootContext = {
   upstreamRef?: string;
   submoduleUpdate?: GitUpdateSubmoduleUpdate;
   fetchResult?: GitUpdateFetchResult;
+  resetTarget?: GitUpdateResetTarget;
+  resetUpstreamCommit?: string;
 };
 
 type GitPlannedExecutableUpdateKind = "merge" | "rebase" | "reset" | "submodule";
@@ -549,7 +552,7 @@ async function prepareRootUpdateContextAsync(
   }
 
   recordRootPhase(session, runtime.repoRoot, "tracked-branch-config", "running", "正在解析 tracked branch 配置", { runtime });
-  const trackedRemote = preflight.trackedSource === "override" || payload?.expectedResetTarget
+  const trackedRemote = preflight.trackedSource === "override" || preflight.resetTarget
     ? {
         upstream: preflight.upstream,
         remote: preflight.upstreamPair?.remote || "",
@@ -580,6 +583,7 @@ async function prepareRootUpdateContextAsync(
       branch: preflight.branch,
       trackedRemote,
       upstreamRef: trackedRemote.upstream,
+      resetTarget: preflight.resetTarget,
       submoduleUpdate: buildSubmoduleUpdateMetadata(node, "root"),
     },
   };
@@ -610,8 +614,18 @@ async function executePreparedRootFetchAsync(
   }
 
   recordRootPhase(session, context.runtime.repoRoot, "fetch", "running", "正在规划并执行 fetch 阶段", { runtime: context.runtime });
-  const plan = await buildRootFetchPlanAsync(context.runtime, payload, context.trackedRemote!);
-  const fetchResult = await executeRootFetchPlanAsync(context.runtime, payload, plan);
+  const tracked = context.trackedRemote!;
+  const resetTarget = context.resetTarget;
+  const plan = await buildRootFetchPlanAsync(context.runtime, resetTarget ? { fetchStrategy: "tracked-remote" } : payload, tracked);
+  const fetchRuntime = resetTarget ? {
+    ...context.runtime,
+    runGitSpawnAsync: async () => {
+      const result = await context.runtime.fetchResetTargetAsync(resetTarget, tracked.remote, payload?.unshallow === true);
+      if (result.ok) context.resetUpstreamCommit = result.stdout.trim();
+      return result;
+    },
+  } : context.runtime;
+  const fetchResult = await executeRootFetchPlanAsync(fetchRuntime, payload, plan);
   context.fetchResult = fetchResult;
   recordUpdateRootFetchResult(session, context.runtime.repoRoot, fetchResult);
   recordRootPhase(
@@ -668,6 +682,7 @@ function buildExecutedBranchRootResult(
     submoduleUpdate: updateResult.data?.submoduleUpdate || context.submoduleUpdate,
     data: {
       ...(updateResult.data && typeof updateResult.data === "object" ? updateResult.data : {}),
+      ...(updateResult.data?.upstream ? { upstream: context.upstreamRef } : {}),
       configuredMethod: methodResolution.selectedMethod,
       methodResolvedSource: methodResolution.resolvedSource,
       selectionSource: methodResolution.selectionSource,
@@ -720,10 +735,10 @@ function buildExecutedDetachedSubmoduleResult(
   };
 }
 
-/** 为重置使用完整的远端跟踪引用，避免提交比较或重置误用同名标签。 */
-function getBranchUpdateTargetRef(context: GitPreparedRootContext, method: GitPlannedExecutableUpdateKind): string | undefined {
+/** 使用完整远端跟踪引用，避免比较、合并、变基或重置误用同名标签。 */
+function getBranchUpdateTargetRef(context: GitPreparedRootContext): string | undefined {
   const trackedRemote = context.trackedRemote;
-  return method === "reset" && trackedRemote
+  return trackedRemote
     ? `refs/remotes/${trackedRemote.remote}/${trackedRemote.branch}`
     : context.upstreamRef;
 }
@@ -741,7 +756,7 @@ async function planPreparedBranchRootUpdateAsync(
   const trackedRemote = context.trackedRemote!;
   const upstreamRef = context.upstreamRef!;
 
-  if (!(await runtime.hasRemoteTrackingRefAsync(trackedRemote.remote, trackedRemote.branch))) {
+  if (!context.resetUpstreamCommit && !(await runtime.hasRemoteTrackingRefAsync(trackedRemote.remote, trackedRemote.branch))) {
     return {
       type: "result",
       result: {
@@ -764,9 +779,11 @@ async function planPreparedBranchRootUpdateAsync(
 
   const methodResolution = await runtime.resolvePullUpdateMethodAsync(payload);
   const updateMethod = methodResolution.resolvedMethod;
-  const targetRef = getBranchUpdateTargetRef(context, updateMethod) || upstreamRef;
-  if (updateMethod === "reset" && payload?.expectedResetTarget) {
-    const verified = await runtime.prepareUpdateProjectContextAsync(payload);
+  const targetRef = context.resetUpstreamCommit || getBranchUpdateTargetRef(context) || upstreamRef;
+  /** 检查重置时仓库、分支、提交和地址仍与确认内容一致。 */
+  const verifyResetTargetAsync = () => runtime.prepareUpdateProjectContextAsync({ ...payload, expectedResetTarget: context.resetTarget });
+  if (updateMethod === "reset") {
+    const verified = await verifyResetTargetAsync();
     if (!verified.ok) {
       return {
         type: "result",
@@ -854,12 +871,12 @@ async function planPreparedBranchRootUpdateAsync(
 
   if (updateMethod === "rebase") {
     const rebaseRuntime = orchestratorRuntime.createRebaseRuntime(runtime.repoRoot);
-    const rebasePlan = await planRebaseUpdateAsync(rebaseRuntime, context.branch!, upstreamRef, payload);
+    const rebasePlan = await planRebaseUpdateAsync(rebaseRuntime, context.branch!, targetRef, payload);
     if (rebasePlan.type === "result") {
       const updatedRange = rebasePlan.result.ok && rebasePlan.result.data?.method !== "none"
         ? buildUpdatedCommitRange(
             updatedRangeStart,
-            await resolveMergeBaseCommitAsync(runtime, `refs/heads/${context.branch || ""}`, upstreamRef),
+            await resolveMergeBaseCommitAsync(runtime, `refs/heads/${context.branch || ""}`, targetRef),
           )
         : undefined;
       return {
@@ -876,7 +893,7 @@ async function planPreparedBranchRootUpdateAsync(
       methodResolution,
       saveRepoRoot: rebasePlan.saveNeeded ? runtime.repoRoot : undefined,
       updatedRangeStart,
-      runAsync: async () => await runRebaseUpdateCoreAsync(rebaseRuntime, upstreamRef, payload),
+      runAsync: async () => await runRebaseUpdateCoreAsync(rebaseRuntime, targetRef, payload),
     };
   }
 
@@ -891,12 +908,12 @@ async function planPreparedBranchRootUpdateAsync(
       updateKind: "reset",
       methodResolution,
       updatedRangeStart,
-      runAsync: async () => await runResetUpdateCoreAsync(resetRuntime, context.branch!, targetRef, methodResolution.saveChangesPolicy),
+      runAsync: async () => await runResetUpdateCoreAsync(resetRuntime, context.branch!, targetRef, methodResolution.saveChangesPolicy, upstreamRef, verifyResetTargetAsync),
     };
   }
 
   const mergeRuntime = orchestratorRuntime.createMergeRuntime(runtime.repoRoot);
-  const mergePlan = await planMergeUpdateAsync(mergeRuntime, context.branch!, upstreamRef);
+  const mergePlan = await planMergeUpdateAsync(mergeRuntime, context.branch!, targetRef);
   recordRootPhase(
     session,
     runtime.repoRoot,
@@ -920,7 +937,7 @@ async function planPreparedBranchRootUpdateAsync(
     methodResolution,
     saveRepoRoot: mergePlan.saveNeeded ? runtime.repoRoot : undefined,
     updatedRangeStart,
-    runAsync: async () => await runMergeUpdateCoreAsync(mergeRuntime, upstreamRef, payload),
+    runAsync: async () => await runMergeUpdateCoreAsync(mergeRuntime, targetRef, payload),
   };
 }
 
@@ -1009,7 +1026,7 @@ async function executePlannedRootUpdateAsync(
     ? context.kind === "branch"
       ? buildUpdatedCommitRange(
           plan.updatedRangeStart,
-          await resolveMergeBaseCommitAsync(context.runtime, `refs/heads/${context.branch || ""}`, getBranchUpdateTargetRef(context, plan.updateKind)),
+          await resolveMergeBaseCommitAsync(context.runtime, `refs/heads/${context.branch || ""}`, context.resetUpstreamCommit || getBranchUpdateTargetRef(context)),
         )
       : buildUpdatedCommitRange(beforeHead, afterHead)
     : undefined;

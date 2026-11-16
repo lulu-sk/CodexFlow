@@ -40,6 +40,7 @@ import type {
   GitUpdateOptions,
   GitUpdateOptionMethod,
   GitUpdateOptionsSnapshot,
+  GitUpdateResetTarget,
   GitUpdateSessionProgressSnapshot,
   GitUpdateTrackedBranchPreview,
   GitUpdateTrackedBranchSelection,
@@ -90,6 +91,7 @@ const SILENT_GIT_ACTIVITY_ACTIONS = new Set<string>([
   "log.details.availability",
   "request.cancel",
   "update.options.get",
+  "update.resetPreview",
   "update.options.set",
   "worktree.removePreview",
 ]);
@@ -546,8 +548,8 @@ export async function getBranchCompareFilesAsync(
 /**
  * 继续当前仓库中的进行中 Git 操作，统一支持 rebase / merge / cherry-pick / revert。
  */
-export async function continueRepositoryOperationAsync(repoPath: string): Promise<GitFeatureResponse> {
-  return await callGitFeatureAsync("operation.continue", { repoPath });
+export async function continueRepositoryOperationAsync(repoPath: string, expectedConflictOperation?: string): Promise<GitFeatureResponse> {
+  return await callGitFeatureAsync("operation.continue", { repoPath, ...(expectedConflictOperation ? { expectedConflictOperation } : {}) });
 }
 
 /**
@@ -663,7 +665,7 @@ export async function moveFilesToChangeListAsync(
 export async function updateChangeListDataAsync(
   repoPath: string,
   id: string,
-  patch: { comment?: string | null; data?: Record<string, any> | null },
+  patch: { comment?: string | null; data?: Record<string, any> | null; expected?: { comment: string; data: Record<string, any> | null } },
 ): Promise<GitFeatureResponse> {
   return await callGitFeatureAsync("changelist.updateData", { repoPath, id, ...patch });
 }
@@ -842,7 +844,7 @@ export async function getConflictMergeSnapshotAsync(
 export async function applyConflictMergeSnapshotAsync(
   repoPath: string,
   payload: { path: string; validationToken: string; reverse?: boolean } & ({ resultText: string } | { side: "ours" | "theirs" }),
-): Promise<GitFeatureResponse> {
+): Promise<GitFeatureResponse<{ retryValidationToken?: string; operationIdentity?: string }>> {
   return await callGitFeatureAsync("changes.conflictMerge.apply", { repoPath, ...payload });
 }
 
@@ -1049,6 +1051,11 @@ export async function getUpdateOptionsAsync(
   payload?: any,
 ): Promise<GitFeatureResponse<GitUpdateOptionsSnapshot>> {
   return await callGitFeatureAsync("update.options.get", { repoPath, ...(payload || {}) });
+}
+
+/** 读取重置对话框要确认的工作树、分支、提交和获取地址身份。 */
+export async function getUpdateResetPreviewAsync(repoPath: string): Promise<GitFeatureResponse<GitUpdateResetTarget>> {
+  return await callGitFeatureAsync("update.resetPreview", { repoPath });
 }
 
 /**

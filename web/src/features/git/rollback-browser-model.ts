@@ -58,7 +58,7 @@ export type GitRollbackBrowserActionKey =
   | "copyPath";
 
 function normalizePath(value: string | undefined | null): string {
-  return String(value || "").trim().replace(/\\/g, "/");
+  return String(value || "").replace(/\\/g, "/");
 }
 
 /**

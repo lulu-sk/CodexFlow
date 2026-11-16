@@ -247,6 +247,16 @@ export type GitUpdateOptionsSnapshot = {
   pullCapabilities: GitPullCapabilities;
 };
 
+export type GitUpdateResetTarget = {
+  repoRoot: string;
+  branch: string;
+  upstream: string;
+  localTip: string;
+  endpointId: string;
+  sourceRef: string;
+  trackingRef: string;
+};
+
 export type GitUpdateTrackedBranchIssueCode =
   | "detached-head"
   | "no-tracked-branch"

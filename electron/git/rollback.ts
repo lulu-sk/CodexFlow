@@ -33,9 +33,9 @@ function normalizeRollbackChanges(changesInput: GitRollbackChange[]): GitRollbac
   const result: GitRollbackChange[] = [];
   const seen = new Set<string>();
   for (const raw of Array.isArray(changesInput) ? changesInput : []) {
-    const filePath = String(raw?.path || "").trim().replace(/\\/g, "/");
+    const filePath = String(raw?.path || "");
     if (!filePath) continue;
-    const oldPath = String(raw?.oldPath || "").trim().replace(/\\/g, "/") || undefined;
+    const oldPath = raw.oldPath || undefined;
     const key = `${filePath}\u0000${oldPath || ""}`;
     if (seen.has(key)) continue;
     seen.add(key);

@@ -3,6 +3,7 @@ import { buildOperationProblemFromFileList, parseSmartOperationProblem } from ".
 import type {
   GitUpdateActionResult,
   GitUpdateProblemFileList,
+  GitUpdatePreflightResult,
   GitUpdateResetRuntime,
   GitUpdateSaveChangesPolicy,
 } from "../types";
@@ -46,9 +47,13 @@ async function runBranchResetAsync(
   runtime: GitUpdateResetRuntime,
   currentBranch: string,
   upstreamRef: string,
-): Promise<Awaited<ReturnType<GitUpdateResetRuntime["runGitSpawnAsync"]>>> {
-  runtime.emitProgress("正在重置分支到上游", `${currentBranch} -> ${upstreamRef.replace(/^refs\/remotes\//, "")}`);
-  return await runtime.runGitSpawnAsync(buildBranchResetArgv(currentBranch, upstreamRef), 180_000);
+  upstreamName: string,
+  verifyTargetAsync?: () => Promise<GitUpdatePreflightResult>,
+) {
+  runtime.emitProgress("正在重置分支到上游", `${currentBranch} -> ${upstreamName}`);
+  const target = await verifyTargetAsync?.();
+  if (target && !target.ok) return { staleTarget: true as const, error: target.error };
+  return { staleTarget: false as const, result: await runtime.runGitSpawnAsync(buildBranchResetArgv(currentBranch, upstreamRef), 180_000) };
 }
 
 /**
@@ -66,13 +71,16 @@ export async function runResetUpdateCoreAsync(
   currentBranch: string,
   upstreamRef: string,
   saveChangesPolicy: GitUpdateSaveChangesPolicy,
+  upstreamName = upstreamRef.replace(/^refs\/remotes\//, ""),
+  verifyTargetAsync?: () => Promise<GitUpdatePreflightResult>,
 ): Promise<GitUpdateActionResult> {
-  const upstreamName = upstreamRef.replace(/^refs\/remotes\//, "");
   const hasLocalChanges = await runtime.hasLocalChangesAsync();
   if (hasLocalChanges)
     runtime.emitProgress("正在尝试直接保留非冲突本地改动并执行 Reset", upstreamName);
 
-  const directResetRes = await runBranchResetAsync(runtime, currentBranch, upstreamRef);
+  const direct = await runBranchResetAsync(runtime, currentBranch, upstreamRef, upstreamName, verifyTargetAsync);
+  if (direct.staleTarget) return { ok: false, error: direct.error };
+  const directResetRes = direct.result;
   if (directResetRes.ok) {
     return attachResetResultData({
       ok: true,
@@ -89,6 +97,8 @@ export async function runResetUpdateCoreAsync(
   }
 
   runtime.emitProgress("检测到与 Reset 冲突的本地改动，正在临时保存后重试", upstreamName);
+  const targetBeforeSave = await verifyTargetAsync?.();
+  if (targetBeforeSave && !targetBeforeSave.ok) return { ok: false, error: targetBeforeSave.error };
   const saveRes = await runtime.saveLocalChangesForUpdateAsync("update reset", saveChangesPolicy);
   if (!saveRes.ok) {
     return attachResetResultData({
@@ -97,7 +107,12 @@ export async function runResetUpdateCoreAsync(
     }, directProblem);
   }
 
-  const resetRes = await runBranchResetAsync(runtime, currentBranch, upstreamRef);
+  const retry = await runBranchResetAsync(runtime, currentBranch, upstreamRef, upstreamName, verifyTargetAsync);
+  if (retry.staleTarget) {
+    const preservingState = saveRes.saved ? runtime.notifyLocalChangesAreNotRestored(saveRes.saved, "manual-decision", retry.error) : undefined;
+    return { ok: false, error: retry.error, data: { preservingState, shouldRefresh: !!preservingState } };
+  }
+  const resetRes = retry.result;
   if (!resetRes.ok) {
     const failureResult = await handleUpdateCommandFailureAsync(runtime, "更新项目失败", resetRes, saveRes.saved);
     return attachResetResultData(failureResult, parseSmartOperationProblem(resetRes, "reset") || directProblem);

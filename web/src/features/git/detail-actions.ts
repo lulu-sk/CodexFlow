@@ -58,13 +58,13 @@ export function buildCommitDetailsSelectionChanges(
 ): GitCommitDetailsSelectionChange[] {
   const selectedSet = new Set(
     (selectedPaths || [])
-      .map((path) => String(path || "").trim().replace(/\\/g, "/"))
+      .map((path) => String(path || "").replace(/\\/g, "/"))
       .filter(Boolean),
   );
   return (files || [])
     .map((file) => ({
-      path: String(file.path || "").trim().replace(/\\/g, "/"),
-      oldPath: String(file.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+      path: String(file.path || "").replace(/\\/g, "/"),
+      oldPath: String(file.oldPath || "").replace(/\\/g, "/") || undefined,
       status: String(file.status || "").trim() || undefined,
     }))
     .filter((file) => !!file.path && selectedSet.has(file.path));
@@ -79,7 +79,7 @@ export function resolveCommitDetailsSelectionHashResolution(
 ): GitCommitDetailsSelectionHashResolution {
   const normalizedPaths = Array.from(new Set(
     (selectedPaths || [])
-      .map((path) => String(path || "").trim().replace(/\\/g, "/"))
+      .map((path) => String(path || "").replace(/\\/g, "/"))
       .filter(Boolean),
   ));
   const items: GitCommitDetailsSelectionHashItem[] = [];

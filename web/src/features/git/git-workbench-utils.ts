@@ -46,8 +46,9 @@ export type GitOperationProblemConflictResolverRequest = {
 /**
  * 统一规整 Git 相对路径，避免 `\` 与重复斜杠导致的去重失效。
  */
-function normalizeGitPath(pathText: string | undefined): string {
-  return String(pathText || "").trim().replace(/\\/g, "/");
+function normalizeGitPath(pathText: string | undefined, preserveFileName = false): string {
+  const value = String(pathText || "");
+  return (preserveFileName ? value : value.trim()).replace(/\\/g, "/");
 }
 
 /**
@@ -162,29 +163,29 @@ export function shouldSkipCommitDetailsRequest(args: {
  * 把 Diff 打开请求规整成稳定签名，用于去重进行中的同一预览请求，避免大仓库下重复拉起 `diff.get`。
  */
 export function buildCommitDiffRequestSignature(request: CommitDiffOpenRequest): string {
-  return [
+  return JSON.stringify([
     String(request.mode || "").trim(),
-    String(request.path || "").trim().replace(/\\/g, "/"),
-    String(request.oldPath || "").trim().replace(/\\/g, "/"),
+    normalizeGitPath(request.path, true),
+    normalizeGitPath(request.oldPath, true),
     String(request.hash || "").trim(),
-    (request.hashes || []).map((one) => String(one || "").trim()).filter(Boolean).join(","),
+    (request.hashes || []).map((one) => String(one || "").trim()).filter(Boolean),
     String(request.shelfRef || "").trim(),
-    (request.selectionPaths || []).map((one) => String(one || "").trim().replace(/\\/g, "/")).filter(Boolean).join(","),
+    (request.selectionPaths || []).map((one) => normalizeGitPath(one, true)).filter(Boolean),
     String(request.selectionKind || "").trim(),
-    String(Number.isFinite(request.selectionIndex) ? request.selectionIndex : 0),
-  ].join("::");
+    Number.isFinite(request.selectionIndex) ? request.selectionIndex : 0,
+  ]);
 }
 
 /**
  * 把当前已加载的 Diff 快照回写成同构签名，用于跳过与当前展示内容完全一致的重复请求。
  */
 export function buildCommitDiffSnapshotSignature(snapshot: GitDiffSnapshot | null | undefined): string {
-  const path = normalizeGitPath(snapshot?.path);
+  const path = normalizeGitPath(snapshot?.path, true);
   if (!path) return "";
   const selectionIndex = Number(snapshot?.selectionIndex);
   return buildCommitDiffRequestSignature({
     path,
-    oldPath: normalizeGitPath(snapshot?.oldPath) || undefined,
+    oldPath: snapshot?.oldPath,
       mode: snapshot?.mode || "working",
       hash: String(snapshot?.hash || "").trim() || undefined,
       hashes: Array.isArray(snapshot?.hashes) ? snapshot.hashes : [],
@@ -246,7 +247,7 @@ export function buildGitStageOperationBatches(args: {
   for (const entry of args.entries || []) {
     if (args.predicate && !args.predicate(entry)) continue;
     const repoRoot = normalizeGitRepoRoot(entry.repositoryRoot || args.fallbackRepoRoot);
-    const path = normalizeGitPath(entry.path);
+    const path = String(entry.path || "").replace(/\\/g, "/");
     if (!repoRoot || !path) continue;
     const bucket = buckets.get(repoRoot);
     if (bucket) {
@@ -284,7 +285,7 @@ export function buildWorkingTreePatchRequests(args: {
   for (const entry of args.entries || []) {
     if (entry.ignored) continue;
     const repoRoot = normalizeGitRepoRoot(entry.repositoryRoot || args.fallbackRepoRoot);
-    const path = normalizeGitPath(entry.path);
+    const path = normalizeGitPath(entry.path, true);
     if (!repoRoot || !path) continue;
     const key = `${repoRoot}::${path}`;
     if (seen.has(key)) continue;
@@ -292,7 +293,7 @@ export function buildWorkingTreePatchRequests(args: {
     requests.push({
       repoRoot,
       path,
-      oldPath: normalizeGitPath(entry.oldPath) || undefined,
+      oldPath: normalizeGitPath(entry.oldPath, true) || undefined,
       mode: entry.untracked || entry.unstaged ? "working" : "staged",
     });
   }
@@ -306,12 +307,12 @@ export function buildCommitPatchPathspecs(changes: GitPatchPathspecItem[]): stri
   const result: string[] = [];
   const seen = new Set<string>();
   for (const change of changes || []) {
-    const path = normalizeGitPath(change.path);
+    const path = normalizeGitPath(change.path, true);
     if (path && !seen.has(path)) {
       seen.add(path);
       result.push(path);
     }
-    const oldPath = normalizeGitPath(change.oldPath);
+    const oldPath = normalizeGitPath(change.oldPath, true);
     if (oldPath && isRenameLikePatchItem(change) && !seen.has(oldPath)) {
       seen.add(oldPath);
       result.push(oldPath);

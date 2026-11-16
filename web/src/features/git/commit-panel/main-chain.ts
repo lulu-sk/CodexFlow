@@ -28,10 +28,10 @@ export type CommitDiffOpenRequest = {
  * 将任意 diff 选择结果规整成主链路可消费的路径集合，并保证当前主路径始终包含在内。
  */
 function normalizeCommitDiffSelectionPaths(primaryPath: string, selection?: CommitDiffSelection | null): string[] {
-  const normalizedPrimaryPath = String(primaryPath || "").trim().replace(/\\/g, "/");
+  const normalizedPrimaryPath = String(primaryPath || "").replace(/\\/g, "/");
   const pathSet = new Set<string>();
   for (const one of selection?.paths || []) {
-    const cleanPath = String(one || "").trim().replace(/\\/g, "/");
+    const cleanPath = String(one || "").replace(/\\/g, "/");
     if (cleanPath) pathSet.add(cleanPath);
   }
   if (normalizedPrimaryPath) pathSet.add(normalizedPrimaryPath);
@@ -49,13 +49,13 @@ function buildCommitDiffOpenRequestFromSelection(args: {
   hashes?: string[];
   selection?: CommitDiffSelection | null;
 }): CommitDiffOpenRequest | null {
-  const path = String(args.path || "").trim().replace(/\\/g, "/");
+  const path = String(args.path || "").replace(/\\/g, "/");
   if (!path) return null;
   const selectionPaths = normalizeCommitDiffSelectionPaths(path, args.selection);
   const selectionIndex = Math.max(0, selectionPaths.indexOf(path));
   return {
     path,
-    oldPath: String(args.oldPath || "").trim().replace(/\\/g, "/") || undefined,
+    oldPath: String(args.oldPath || "").replace(/\\/g, "/") || undefined,
     mode: args.mode,
     hash: String(args.hash || "").trim() || undefined,
     hashes: Array.from(new Set((args.hashes || []).map((one) => String(one || "").trim()).filter(Boolean))),
@@ -165,11 +165,11 @@ export function buildAdjacentCommitDiffOpenRequest(
   direction: "prev" | "next",
 ): CommitDiffOpenRequest | null {
   if (!snapshot) return null;
-  const currentPath = String(snapshot.path || "").trim().replace(/\\/g, "/");
+  const currentPath = String(snapshot.path || "").replace(/\\/g, "/");
   if (!currentPath) return null;
   const selectionPaths = Array.from(new Set(
     [
-      ...(snapshot.selectionPaths || []).map((one) => String(one || "").trim().replace(/\\/g, "/")).filter(Boolean),
+      ...(snapshot.selectionPaths || []).map((one) => String(one || "").replace(/\\/g, "/")).filter(Boolean),
       currentPath,
     ],
   ));

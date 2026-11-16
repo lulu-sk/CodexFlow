@@ -107,7 +107,7 @@ export function findMergeConflictAncestorNodeKeys(args: {
   selectedPath: string;
   showResolved: boolean;
 }): string[] {
-  const cleanPath = String(args.selectedPath || "").trim().replace(/\\/g, "/");
+  const cleanPath = args.selectedPath;
   if (!cleanPath || !args.snapshot) return [];
   const showResolved = shouldForceShowResolvedEntries(args.snapshot, args.showResolved);
   const sections: Array<{ key: "unresolved" | "resolved"; entries: GitConflictMergeSessionEntry[] }> = [

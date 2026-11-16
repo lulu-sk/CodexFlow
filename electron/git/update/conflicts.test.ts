@@ -17,6 +17,16 @@ function createGitExecResult(stderr: string) {
 }
 
 describe("merge failure parsing", () => {
+  it("Git 缩进后的空格属于文件名，覆盖提示不能合并同名路径", () => {
+    const failure = parseMergeFailure(createGitExecResult([
+      "error: Your local changes to the following files would be overwritten by merge:",
+      "\t a.txt",
+      "\ta.txt",
+      "Please commit your changes or stash them before you merge.",
+    ].join("\n")));
+    expect(failure.problem?.files).toEqual([" a.txt", "a.txt"]);
+  });
+
   it("应识别本地改动覆盖问题", () => {
     const failure = parseMergeFailure(createGitExecResult(`
 error: Your local changes to the following files would be overwritten by merge:

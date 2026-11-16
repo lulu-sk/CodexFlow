@@ -110,6 +110,106 @@ describe("featureService stage actions", () => {
     }
   }, { timeout: 90_000 });
 
+  it("状态、暂存和恢复均区分仅前导空格不同的文件名", async () => {
+    const fixture = await createRepoFixture("codexflow-space-filename");
+    try {
+      await gitAsync(fixture.repo, ["config", "core.autocrlf", "false"]);
+      await gitAsync(fixture.repo, ["config", "core.eol", "lf"]);
+      const spaced = " a.txt";
+      const plain = "a.txt";
+      await writeFileAsync(fixture.repo, spaced, "spaced base\n");
+      await writeFileAsync(fixture.repo, plain, "plain base\n");
+      await gitAsync(fixture.repo, ["add", "--", spaced, plain]);
+      await gitAsync(fixture.repo, ["commit", "-m", "two distinct files"]);
+      const hash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+      const base = { repoPath: fixture.repo };
+      const request = { userDataPath: fixture.userDataPath };
+      const details = await dispatchGitFeatureAction({ ...request, action: "log.details", payload: { ...base, hashes: [hash] } });
+      expect(details.ok, details.error).toBe(true);
+      expect(details.data?.detail?.files.map((file: { path: string }) => file.path)).toEqual([spaced, plain]);
+
+      await writeFileAsync(fixture.repo, spaced, "spaced edit\n");
+      await writeFileAsync(fixture.repo, plain, "plain edit\n");
+      const status = await dispatchGitFeatureAction({ ...request, action: "status.get", payload: base });
+      expect(status.ok, status.error).toBe(true);
+      expect(new Set(status.data?.entries.map((entry: { path: string }) => entry.path))).toEqual(new Set([spaced, plain]));
+      const diff = await dispatchGitFeatureAction({ ...request, action: "diff.get", payload: { ...base, path: spaced, mode: "working" } });
+      expect(diff, diff.error).toMatchObject({ ok: true, data: { leftText: "spaced base\n", rightText: "spaced edit\n" } });
+
+      const payload = { ...base, files: [spaced], revision: hash };
+      const staged = await dispatchGitFeatureAction({ ...request, action: "changes.stage", payload });
+      expect(staged.ok, staged.error).toBe(true);
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only", "-z"])).toBe(`${spaced}\0`);
+      const unstaged = await dispatchGitFeatureAction({ ...request, action: "changes.unstage", payload });
+      expect(unstaged.ok, unstaged.error).toBe(true);
+
+      const restore = { ...request, action: "changes.restoreFromRevision" };
+      const confirm = await dispatchGitFeatureAction({ ...restore, payload });
+      expect(confirm.data?.operationProblem?.files).toEqual([spaced]);
+      const restored = await dispatchGitFeatureAction({ ...restore, payload: { ...payload, overwriteModified: true } });
+      expect(restored.ok, restored.error).toBe(true);
+      expect(await fsp.readFile(path.join(fixture.repo, spaced), "utf8")).toBe("spaced base\n");
+      expect(await fsp.readFile(path.join(fixture.repo, plain), "utf8")).toBe("plain edit\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 45_000);
+
+  it("列出并删除带空格的忽略文件时保留另一个同名文件", async () => {
+    const fixture = await createRepoFixture("codexflow-delete-space-filename");
+    try {
+      const spaced = " a.txt";
+      const plain = "a.txt";
+      await writeFileAsync(fixture.repo, ".gitignore", "*.txt\n");
+      await writeFileAsync(fixture.repo, spaced, "spaced\n");
+      await writeFileAsync(fixture.repo, plain, "plain\n");
+      const base = { repoPath: fixture.repo };
+      const request = { userDataPath: fixture.userDataPath };
+      const ignored = await dispatchGitFeatureAction({ ...request, action: "status.getIgnored", payload: base });
+      expect(ignored.ok, ignored.error).toBe(true);
+      expect(new Set(ignored.data?.entries.map((entry: { path: string }) => entry.path))).toEqual(new Set([spaced, plain]));
+
+      const remove = { ...request, action: "changes.delete" };
+      const files = [plain, spaced];
+      const invalid = await dispatchGitFeatureAction({ ...remove, payload: { ...base, files, deleteTargets: [spaced, "../not-selected.txt"] } });
+      expect(invalid.ok).toBe(false);
+      expect(await fsp.readFile(path.join(fixture.repo, spaced), "utf8")).toBe("spaced\n");
+
+      const removed = await dispatchGitFeatureAction({ ...remove, payload: { ...base, files, deleteTargets: [spaced] } });
+      expect(removed.ok, removed.error).toBe(true);
+      await expect(fsp.stat(path.join(fixture.repo, spaced))).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await fsp.readFile(path.join(fixture.repo, plain), "utf8")).toBe("plain\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 45_000);
+
+  it("删除前会核对所有父目录，不跟随目录链接但可以直接移除链接本身", async () => {
+    const fixture = await createRepoFixture("codexflow-delete-linked-dir");
+    const outside = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-delete-target-"));
+    try {
+      const safe = "direct/selected/victim.txt";
+      await writeFileAsync(fixture.repo, safe, "keep selected\n");
+      await writeFileAsync(outside, "victim.txt", "keep outside\n");
+      const alias = path.join(fixture.repo, "alias");
+      await fsp.symlink(outside, alias, process.platform === "win32" ? "junction" : "dir");
+      const request = { userDataPath: fixture.userDataPath, action: "changes.delete" };
+      const base = { repoPath: fixture.repo };
+      const rejected = await dispatchGitFeatureAction({ ...request, payload: { ...base, files: [safe, "alias/victim.txt"] } });
+      expect(rejected.ok).toBe(false);
+      expect(await fsp.readFile(path.join(fixture.repo, safe), "utf8")).toBe("keep selected\n");
+      expect(await fsp.readFile(path.join(outside, "victim.txt"), "utf8")).toBe("keep outside\n");
+
+      const removed = await dispatchGitFeatureAction({ ...request, payload: { ...base, files: ["alias"] } });
+      expect(removed.ok, removed.error).toBe(true);
+      await expect(fsp.lstat(alias)).rejects.toMatchObject({ code: "ENOENT" });
+      expect(await fsp.readFile(path.join(outside, "victim.txt"), "utf8")).toBe("keep outside\n");
+    } finally {
+      await fixture.cleanup();
+      await fsp.rm(outside, { recursive: true, force: true });
+    }
+  }, 45_000);
+
   it("从修订批量获取长路径时，一次核对并确认所有会覆盖的本地改动", async () => {
     const fixture = await createRepoFixture("codexflow-restore-many-paths");
     try {

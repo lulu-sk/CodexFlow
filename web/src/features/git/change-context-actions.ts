@@ -31,13 +31,13 @@ export type GitConflictContextMenuRequest =
 const CONFLICT_CONTEXT_ACTION_ORDER: GitConflictContextActionKey[] = ["mergeConflicts", "acceptTheirs", "acceptYours"];
 
 /**
- * 收集当前选择中的未解决冲突路径，统一去重并规范为 `/` 分隔，供右键菜单与动作分发复用。
+ * 收集并去重未解决冲突的原始路径，供右键菜单与动作分发复用。
  */
 export function collectSelectedConflictPaths(entries: GitConflictEntryLike[]): string[] {
   return Array.from(new Set(
     (entries || [])
       .filter((entry) => entry.conflictState === "conflict")
-      .map((entry) => String(entry.path || "").trim().replace(/\\/g, "/"))
+      .map((entry) => entry.path)
       .filter(Boolean),
   ));
 }

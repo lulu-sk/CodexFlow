@@ -15,6 +15,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 import { cn } from "@/lib/utils";
+import { formatCommitNodeTextForDisplay } from "./commit-panel/changes-tree-view-model";
 import { ContextMenu, ContextMenuItem, renderContextMenuSections, type GitContextMenuState } from "./context-menu";
 import {
   buildRollbackBrowserActionGroups,
@@ -96,15 +97,13 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
   const [menu, setMenu] = useState<RollbackViewerMenuState | null>(null);
   const [expandedDirectoryKeys, setExpandedDirectoryKeys] = useState<Record<string, boolean>>({});
   if (!open) return null;
-  const normalizedSelected = useMemo(() => new Set(
-    selectedPaths.map((path) => String(path || "").trim()).filter(Boolean),
-  ), [selectedPaths]);
+  const normalizedSelected = useMemo(() => new Set(selectedPaths), [selectedPaths]);
   const normalizedGroupingKeys = useMemo(
     () => normalizeRollbackBrowserGroupingKeys(groupingKeys),
     [groupingKeys],
   );
   const allPaths = useMemo(
-    () => entries.map((entry) => String(entry.path || "").trim()).filter(Boolean),
+    () => entries.map((entry) => entry.path).filter(Boolean),
     [entries],
   );
   const directoryGroupingEnabled = normalizedGroupingKeys.includes("directory");
@@ -113,9 +112,8 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
     [entries, expandedDirectoryKeys, gt, normalizedGroupingKeys],
   );
   const activeEntry = useMemo(() => {
-    const normalizedActivePath = String(activePath || "").trim();
-    if (normalizedActivePath) {
-      const matched = entries.find((entry) => entry.path === normalizedActivePath);
+    if (activePath) {
+      const matched = entries.find((entry) => entry.path === activePath);
       if (matched) return matched;
     }
     for (const selectedPath of normalizedSelected) {
@@ -199,7 +197,7 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
       return;
     }
     if (actionId === "copyPath") {
-      const targetPath = String(activeEntry?.path || "").trim();
+      const targetPath = activeEntry?.path;
       if (targetPath) void window.host?.utils?.copyText?.(targetPath);
       closeMenu();
     }
@@ -400,7 +398,7 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
                             <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--cf-accent)] opacity-90" />
                             <div className="min-w-0 flex flex-1 items-baseline gap-2 overflow-hidden">
                               <span className="truncate text-[var(--cf-text-primary)]">
-                                {resolveRollbackEntryFileName(entry)}
+                                {formatCommitNodeTextForDisplay(resolveRollbackEntryFileName(entry))}
                               </span>
                               {entry.directory !== gt("dialogs.rollbackViewer.labels.repositoryRoot", "仓库根") ? (
                                 <span className="truncate text-[11px] text-[var(--cf-text-secondary)]">

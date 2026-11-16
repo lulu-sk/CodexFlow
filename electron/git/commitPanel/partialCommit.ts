@@ -94,20 +94,29 @@ function normalizeCommitSelectionMode(value: unknown): CommitSelectionMode {
  * 把任意路径规整为仓库相对路径文本，统一使用 `/` 分隔符。
  */
 function normalizeCommitSelectionPath(repoRoot: string, rawPath: string): string {
-  return normalizeRepoPaths(repoRoot, [rawPath])[0] || "";
+  return normalizeRepoPaths(repoRoot, [rawPath], true)[0] || "";
 }
 
 /**
  * 为 selection 生成“仓库根 + 路径”去重键，避免多仓同路径在后端被意外合并。
  */
 function buildCommitSelectionIdentityKey(repoRoot: string, filePath: string): string {
-  return `${toFsPathKey(repoRoot)}::${String(filePath || "").trim()}`;
+  return `${toFsPathKey(repoRoot)}::${filePath}`;
 }
 
 /**
  * 从 payload 中读取结构化 selection；若调用方仍传旧字段，则自动回退为整文件 selection。
  */
 export function resolveCommitSelectionItems(repoRoot: string, payload: any): NormalizedCommitSelectionItem[] {
+  const seen = new Set<string>();
+  /** 保留每个仓库路径首次出现的选区。 */
+  const isFirstSelection = (item: NormalizedCommitSelectionItem): boolean => {
+    if (!item.repoRoot || !item.path) return false;
+    const key = buildCommitSelectionIdentityKey(item.repoRoot, item.path);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  };
   const rawSelections = Array.isArray(payload?.selections) ? payload.selections : [];
   if (rawSelections.length > 0) {
     return rawSelections
@@ -131,12 +140,7 @@ export function resolveCommitSelectionItems(repoRoot: string, payload: any): Nor
             : [],
         } satisfies NormalizedCommitSelectionItem;
       })
-      .filter((item: NormalizedCommitSelectionItem) => !!item.repoRoot && !!item.path)
-      .filter((item: NormalizedCommitSelectionItem, index: number, list: NormalizedCommitSelectionItem[]) => (
-        list.findIndex((candidate: NormalizedCommitSelectionItem) => (
-          buildCommitSelectionIdentityKey(candidate.repoRoot, candidate.path) === buildCommitSelectionIdentityKey(item.repoRoot, item.path)
-        )) === index
-      ));
+      .filter(isFirstSelection);
   }
 
   const rawItems = Array.isArray(payload?.includedItems) ? payload.includedItems : [];
@@ -154,15 +158,10 @@ export function resolveCommitSelectionItems(repoRoot: string, payload: any): Nor
         selectedHunkIds: [],
         };
       })
-      .filter((item: NormalizedCommitSelectionItem) => !!item.repoRoot && !!item.path)
-      .filter((item: NormalizedCommitSelectionItem, index: number, list: NormalizedCommitSelectionItem[]) => (
-        list.findIndex((candidate: NormalizedCommitSelectionItem) => (
-          buildCommitSelectionIdentityKey(candidate.repoRoot, candidate.path) === buildCommitSelectionIdentityKey(item.repoRoot, item.path)
-        )) === index
-      ));
+      .filter(isFirstSelection);
   }
 
-  return normalizeRepoPaths(repoRoot, payload?.files).map((filePath) => ({
+  return normalizeRepoPaths(repoRoot, payload?.files, true).map((filePath) => ({
     repoRoot,
     changeListId: "default",
     path: filePath,

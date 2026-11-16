@@ -97,6 +97,34 @@ async function initRefusingRemoteAsync(prefix: string): Promise<{
 }
 
 describe("featureService push target resolution", () => {
+  it("推送预览一次读取多个提交的文件，保留重命名、空提交和原始文件名", async () => {
+    const ctx = await initPushRejectReposAsync("preview-batch");
+    try {
+      await fsp.writeFile(path.join(ctx.repo, " a.txt"), "original\n", "utf8");
+      await gitAsync(ctx.repo, ["add", "--", " a.txt"]);
+      await gitAsync(ctx.repo, ["commit", "-m", "add spaced file"]);
+      await gitAsync(ctx.repo, ["mv", "--", " a.txt", "a.txt"]);
+      await gitAsync(ctx.repo, ["commit", "-m", "rename spaced file"]);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "empty"]);
+      const request = { userDataPath: ctx.userDataPath, payload: { repoPath: ctx.repo } };
+      const preview = await dispatchGitFeatureAction({ action: "push.preview", ...request });
+      expect(preview.ok, preview.error).toBe(true);
+      expect(preview.data?.commits.map((commit: { files: unknown }) => commit.files)).toEqual([
+        [],
+        [{ status: "R100", path: "a.txt", oldPath: " a.txt" }],
+        [{ status: "A", path: " a.txt" }],
+      ]);
+      expect(new Set(preview.data?.files.map((file: { path: string }) => file.path))).toEqual(new Set(["a.txt", " a.txt"]));
+      const consoleResult = await dispatchGitFeatureAction({ action: "console.get", ...request });
+      const fileReads = consoleResult.data?.items.filter((entry: { command: string }) => entry.command.includes("diff-tree"));
+      expect(fileReads).toHaveLength(1);
+      expect(fileReads[0].command).toContain("--stdin");
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  });
+
   it("SHA-256 推送只接受完整提交号，不能把 40 位前缀当成完整提交号", async () => {
     const ctx = await initPushRejectReposAsync("sha256-full-oid", "sha256");
     const remoteRepo = path.join(ctx.remoteRoot, "origin.git");
@@ -245,7 +273,7 @@ describe("featureService push target resolution", () => {
     }
   }, 90_000);
 
-  it("确认后临时改写 pushurl，强推只更新原仓库且钩子仍收到远端名", async () => {
+  it.each([true, false])("确认后临时改写 pushurl 不会推错仓库（强推：%s）", async (forceWithLease) => {
     const ctx = await initPushRejectReposAsync("pin-push-url");
     const approved = path.join(ctx.remoteRoot, "origin.git");
     const other = path.join(ctx.remoteRoot, "other.git");
@@ -258,7 +286,7 @@ describe("featureService push target resolution", () => {
       await gitAsync(ctx.remoteRoot, ["clone", "--bare", approved, other]);
       await gitAsync(ctx.repo, ["config", "remote.origin.pushurl", approved]);
       await gitAsync(ctx.repo, ["config", `url.${other}.pushInsteadOf`, approved]);
-      await gitAsync(ctx.repo, ["commit", "--amend", "--allow-empty", "-m", "replacement"]);
+      await gitAsync(ctx.repo, ["commit", ...(forceWithLease ? ["--amend"] : []), "--allow-empty", "-m", "replacement"]);
       const localTip = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
       await gitAsync(ctx.repo, ["config", "core.hooksPath", ".git/hooks"]);
       await fsp.writeFile(path.join(ctx.repo, ".git", "hooks", "pre-push"),
@@ -268,10 +296,11 @@ describe("featureService push target resolution", () => {
       const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
       const forceSupported = buildGitCapabilityState(await gitAsync(ctx.repo, ["version"])).pushUrlOverrideSupported !== false;
       expect(preview.data).toMatchObject({ canForcePush: forceSupported, expectedTarget: { remoteTip, sourceTip: localTip } });
+      expect(preview.data?.canPush).toBe(!forceWithLease);
 
       const pushed = await dispatchGitFeatureAction({
         action: "push.execute",
-        payload: { ...payload, expectedTarget: preview.data?.expectedTarget, forceWithLease: true },
+        payload: { ...payload, expectedTarget: preview.data?.expectedTarget, forceWithLease },
         userDataPath: ctx.userDataPath,
         requestId: 1,
         /** 在最终校验与 Git 子进程启动之间更换本地推送配置。 */
@@ -283,7 +312,7 @@ describe("featureService push target resolution", () => {
       expect((await gitAsync(other, ["rev-parse", ref])).trim()).toBe(remoteTip);
       if (!forceSupported) {
         expect(pushed.ok).toBe(false);
-        expect(pushed.error).toContain("Git 版本为 2.46");
+        expect(pushed.error).toContain(forceWithLease ? "Git 版本为 2.46" : "推送目标已变化");
         expect((await gitAsync(approved, ["rev-parse", ref])).trim()).toBe(remoteTip);
         return;
       }
@@ -291,6 +320,8 @@ describe("featureService push target resolution", () => {
       expect((await gitAsync(ctx.repo, ["remote", "get-url", "--push", "origin"])).trim()).toBe(other);
       expect((await gitAsync(approved, ["rev-parse", ref])).trim()).toBe(localTip);
       expect((await fsp.readFile(path.join(ctx.repo, ".git", "pinned-push-remote"), "utf8")).trim()).toBe("origin");
+      if (!forceWithLease)
+        expect((await gitAsync(ctx.repo, ["for-each-ref", "--format=%(upstream:short)", ref])).trim()).toBe("origin/rewrite-topic");
     } finally {
       await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
         .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
@@ -327,6 +358,44 @@ describe("featureService push target resolution", () => {
         userDataPath: ctx.userDataPath,
       });
       expect(fetch.ok).toBe(false);
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  }, 90_000);
+
+  it("普通推送固定多个已确认地址，不发送到启动前换入的地址", async () => {
+    const ctx = await initPushRejectReposAsync("pin-multiple-push-urls");
+    const first = path.join(ctx.remoteRoot, "origin.git");
+    const second = path.join(ctx.remoteRoot, "second.git");
+    const unapproved = path.join(ctx.remoteRoot, "unapproved.git");
+    const ref = `refs/heads/${ctx.defaultBranch}`;
+    try {
+      const base = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
+      await gitAsync(ctx.remoteRoot, ["clone", "--bare", first, second]);
+      await gitAsync(ctx.remoteRoot, ["clone", "--bare", first, unapproved]);
+      await gitAsync(ctx.repo, ["config", "--add", "remote.origin.pushurl", first]);
+      await gitAsync(ctx.repo, ["config", "--add", "remote.origin.pushurl", second]);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "publish to two destinations"]);
+      const tip = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
+      const payload = { repoPath: ctx.repo };
+      const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
+      expect(preview.data?.canPush).toBe(true);
+      const result = await dispatchGitFeatureAction({
+        action: "push.execute",
+        payload: { ...payload, expectedTarget: preview.data?.expectedTarget },
+        userDataPath: ctx.userDataPath,
+        requestId: 87_024,
+        emitProgress: ({ message }) => {
+          if (message.startsWith("正在推送到 "))
+            execFileSync("git", ["-C", ctx.repo, "config", "--replace-all", "remote.origin.pushurl", unapproved], { timeout: 10_000 });
+        },
+      });
+      const pinned = buildGitCapabilityState(await gitAsync(ctx.repo, ["version"])).pushUrlOverrideSupported === true;
+      expect(result.ok, result.error).toBe(pinned);
+      for (const destination of [first, second])
+        expect((await gitAsync(destination, ["rev-parse", ref])).trim()).toBe(pinned ? tip : base);
+      expect((await gitAsync(unapproved, ["rev-parse", ref])).trim()).toBe(base);
     } finally {
       await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
         .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
@@ -488,6 +557,77 @@ describe("featureService push target resolution", () => {
       expect(log.data?.items?.some((item: { fullDecorations?: string }) =>
         item.fullDecorations?.includes(`refs/heads/${sharedName}`) && item.fullDecorations?.includes(`refs/remotes/${sharedName}`),
       )).toBe(true);
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  }, 90_000);
+
+  it.each(["refs/remotes/origin", "refs/codexflow/tracking"])("将远端分支映射到 %s 下的别名时，推送仍更新真实分支", async (namespace) => {
+    const ctx = await initPushRejectReposAsync("aliased-tracking");
+    try {
+      const alias = `alias-${ctx.defaultBranch}`;
+      const target = `refs/heads/${ctx.defaultBranch}`;
+      const tracking = `${namespace}/${alias}`;
+      await gitAsync(ctx.repo, ["config", "--replace-all", "remote.origin.fetch", `+${target}:${tracking}`]);
+      await gitAsync(ctx.repo, ["update-ref", "-d", `refs/remotes/origin/${ctx.defaultBranch}`]);
+      await gitAsync(ctx.repo, ["fetch", "origin"]);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "outgoing commit"]);
+      const head = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
+      const common = { userDataPath: ctx.userDataPath };
+      const payload = { repoPath: ctx.repo };
+      const preview = await dispatchGitFeatureAction({ ...common, action: "push.preview", payload });
+      expect(preview.ok, preview.error).toBe(true);
+      expect(preview.data).toMatchObject({ canPush: true, remoteBranch: ctx.defaultBranch, commitCount: 1 });
+      const pushed = await dispatchGitFeatureAction({ ...common, action: "push.execute", payload: { ...payload, expectedTarget: preview.data?.expectedTarget } });
+      expect(pushed.ok, pushed.error).toBe(true);
+      expect(pushed.data?.upstreamSet).toBe(false);
+      const heads = await gitAsync(ctx.repo, ["ls-remote", "--heads", "origin"]);
+      expect(heads).toContain(`${head}\t${target}`);
+      expect(heads).not.toContain(`refs/heads/${alias}`);
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  }, 90_000);
+
+  it("普通推送预览后新增提交时，拒绝发布未确认的提交", async () => {
+    const ctx = await initPushRejectReposAsync("stale-normal-source");
+    try {
+      const target = `refs/heads/${ctx.defaultBranch}`;
+      const original = await gitAsync(ctx.repo, ["ls-remote", "--heads", "origin", target]);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "previewed commit"]);
+      const common = { userDataPath: ctx.userDataPath };
+      const payload = { repoPath: ctx.repo };
+      const preview = await dispatchGitFeatureAction({ ...common, action: "push.preview", payload });
+      expect(preview.data?.canPush).toBe(true);
+      await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "unreviewed commit"]);
+      const pushed = await dispatchGitFeatureAction({ ...common, action: "push.execute", payload: { ...payload, expectedTarget: preview.data?.expectedTarget } });
+      expect(pushed.ok).toBe(false);
+      expect(pushed.error).toContain("推送源已变化");
+      expect(await gitAsync(ctx.repo, ["ls-remote", "--heads", "origin", target])).toBe(original);
+    } finally {
+      await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
+        .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
+    }
+  }, 90_000);
+
+  it("目标分支不存在时，即使没有新增提交也可以推送并设置上游", async () => {
+    const ctx = await initPushRejectReposAsync("new-branch-existing-commit");
+    try {
+      const branch = `${ctx.defaultBranch}-new-topic`;
+      const target = `refs/heads/${branch}`;
+      await gitAsync(ctx.repo, ["switch", "-c", branch]);
+      const head = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
+      const common = { userDataPath: ctx.userDataPath };
+      const payload = { repoPath: ctx.repo };
+      const preview = await dispatchGitFeatureAction({ ...common, action: "push.preview", payload });
+      expect(preview.data).toMatchObject({ canPush: true, commitCount: 0, expectedTarget: { remoteTip: "" } });
+      const pushed = await dispatchGitFeatureAction({ ...common, action: "push.execute", payload: { ...payload, expectedTarget: preview.data?.expectedTarget } });
+      expect(pushed.ok, pushed.error).toBe(true);
+      expect(pushed.data?.upstreamSet).toBe(true);
+      expect((await gitAsync(ctx.repo, ["ls-remote", "--heads", "origin", target])).trim()).toBe(`${head}\t${target}`);
+      expect((await gitAsync(ctx.repo, ["rev-parse", "--symbolic-full-name", "@{upstream}"])).trim()).toBe(`refs/remotes/origin/${branch}`);
     } finally {
       await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
         .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));

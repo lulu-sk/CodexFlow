@@ -393,6 +393,7 @@ const gitFeatureReadActions = new Set<string>([
   "status.get",
   "status.getIgnored",
   "update.options.get",
+  "update.resetPreview",
   "update.trackedBranchPreview",
   "worktree.list",
 ]);
@@ -6344,9 +6345,7 @@ ipcMain.handle('images.trash', async (_e, { winPath }: { winPath: string }) => {
 function buildPathOpenCandidates(rawPath: string): string[] {
   const candidates: string[] = [];
   const push = (value?: string) => {
-    const next = String(value || "").trim();
-    if (!next) return;
-    if (!candidates.includes(next)) candidates.push(next);
+    if (value && !candidates.includes(value)) candidates.push(value);
   };
 
   const raw = String(rawPath || "");
@@ -7090,7 +7089,7 @@ ipcMain.handle('utils.openPath', async (_e, { path: p }: { path: string }) => {
  */
 ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line?: number; column?: number; projectPath?: string }) => {
   try {
-    const p = String(args?.path || "").trim();
+    const p = String(args?.path || "");
     if (!p) throw new Error('invalid path');
     const line = normalizeOpenPosition(args?.line);
     const column = normalizeOpenPosition(args?.column) || 1;

@@ -63,6 +63,28 @@ async function createRepoFixture(prefix: string): Promise<RepoFixture> {
 }
 
 describe("featureService rollback action", () => {
+  it("回滚带前导空格的文件时保留另一个同名文件", async () => {
+    const fixture = await createRepoFixture("codexflow-rollback-leading-space");
+    try {
+      await gitAsync(fixture.repo, ["config", "core.autocrlf", "false"]);
+      for (const file of [" a.txt", "a.txt"]) await writeFileAsync(fixture.repo, file, "base\n");
+      await gitAsync(fixture.repo, ["add", "-A"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "same name with spaces"]);
+      for (const file of [" a.txt", "a.txt"]) await writeFileAsync(fixture.repo, file, "local\n");
+
+      const result = await dispatchGitFeatureAction({
+        action: "changes.rollback",
+        payload: { repoPath: fixture.repo, files: [" a.txt"] },
+        userDataPath: fixture.userDataPath,
+      });
+      expect(result.ok, result.error).toBe(true);
+      expect(await fsp.readFile(path.join(fixture.repo, " a.txt"), "utf8")).toBe("base\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "a.txt"), "utf8")).toBe("local\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  });
+
   it.each(["目录占用新路径", "文件占用旧路径"])(
     "changes.rollback 遇到%s时保留重命名和未跟踪内容",
     async (caseName) => {
