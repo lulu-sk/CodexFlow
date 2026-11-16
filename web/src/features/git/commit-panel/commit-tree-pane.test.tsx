@@ -727,7 +727,7 @@ describe("CommitTreePane", () => {
     await act(async () => {
       groupRow?.dispatchEvent(new MouseEvent("dblclick", { bubbles: true }));
     });
-    expect(onApplyNodeSelection).toHaveBeenCalledWith("cl:default");
+    expect(onApplyNodeSelection).toHaveBeenCalledWith("cl:default", false);
   });
 
   it("双击文件节点应走统一动作派发，而不是直接写死打开源文件", async () => {

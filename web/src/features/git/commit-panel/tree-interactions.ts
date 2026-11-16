@@ -95,7 +95,7 @@ export function navigateCommitTreeRows(args: {
   }
   if (currentRow.node.isFile) return null;
   if (args.key === "ArrowRight") {
-    if (!args.isExpanded(currentRow.node.key)) {
+    if (!args.isExpanded(currentRow.key)) {
       return {
         focusRowKey: currentRow.key,
         toggleNodeKey: currentRow.node.key,
@@ -105,7 +105,7 @@ export function navigateCommitTreeRows(args: {
     return nextRow ? { focusRowKey: nextRow.key } : { focusRowKey: currentRow.key };
   }
   if (args.key === "ArrowLeft") {
-    if (args.isExpanded(currentRow.node.key)) {
+    if (args.isExpanded(currentRow.key)) {
       return {
         focusRowKey: currentRow.key,
         toggleNodeKey: currentRow.node.key,

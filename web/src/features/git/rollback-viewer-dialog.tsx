@@ -6,6 +6,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { resolveGitTextWith } from "./git-i18n";
+import { setTreeRowExpansion } from "./tree-expansion";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -146,11 +147,14 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
   /**
    * 切换目录节点展开态；未显式记录的目录默认视为展开，对齐提交树默认展开语义。
    */
-  const toggleDirectoryExpanded = (directoryKey: string): void => {
-    setExpandedDirectoryKeys((prev) => ({
-      ...prev,
-      [directoryKey]: prev[directoryKey] === false,
-    }));
+  const toggleDirectoryExpanded = (directoryKey: string, recursive: boolean): void => {
+    const fullRows = recursive ? buildRollbackBrowserRows(entries, normalizedGroupingKeys, {}, gt) : null;
+    setExpandedDirectoryKeys((prev) => {
+      const expanded = prev[directoryKey] === false;
+      return fullRows
+        ? setTreeRowExpansion(prev, fullRows, directoryKey, expanded, (row) => row.kind === "directory")
+        : { ...prev, [directoryKey]: expanded };
+    });
   };
 
   /**
@@ -322,8 +326,8 @@ export function RollbackViewerDialog(props: RollbackViewerDialogProps): JSX.Elem
                               type="button"
                               className="flex min-w-0 items-center gap-2 text-left"
                               style={{ paddingLeft: `${row.depth * 18}px` }}
-                              onClick={() => {
-                                toggleDirectoryExpanded(row.key);
+                              onClick={(event) => {
+                                toggleDirectoryExpanded(row.key, event.altKey);
                               }}
                               title={row.label}
                             >

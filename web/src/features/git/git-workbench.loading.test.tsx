@@ -197,4 +197,68 @@ describe("Git 工作台首次加载", () => {
       localStorage.clear();
     }
   });
+
+  it("提交面板和提交详情支持 Alt 展开与收起下级目录，普通点击保留下级状态", async () => {
+    const previousHost = window.host;
+    const files = ["src/root.ts", "src/nested/child.ts", "other/sibling.ts"].map((path) => ({ path, status: "M" }));
+    const commit = {
+      hash: "abc1234", shortHash: "abc1234", parents: [], subject: "目录树测试",
+      authorName: "Author", authorEmail: "author@example.com", authorDate: "2025-01-01", decorations: "",
+    };
+    const call = vi.fn(async ({ action }: { action: string }) => {
+      if (action === "repo.detect")
+        return { ok: true, data: { isRepo: true, repoRoot: "/tree-example", branch: "main" } };
+      if (action === "status.get")
+        return { ok: true, data: {
+          repoRoot: "/tree-example", branch: "main", ignoredEntries: [],
+          entries: files.map(({ path }) => ({
+            path, x: " ", y: "M", staged: false, unstaged: true, changeListId: "default",
+          })),
+          changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
+        } };
+      if (action === "log.get")
+        return { ok: true, data: { items: [commit], nextCursor: 0, hasMore: false } };
+      if (action === "log.details")
+        return { ok: true, data: { mode: "single", detail: {
+          ...commit, body: "", files, lineStats: { additions: 0, deletions: 0 }, branches: [], tags: [],
+        } } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call } } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 派发一次真实的点击事件，让面板自行读取 Alt 修饰键。 */
+    const click = async (selector: string, altKey = false): Promise<void> => {
+      const target = host.querySelector(selector);
+      expect(target).not.toBeNull();
+      await act(async () => { target?.dispatchEvent(new MouseEvent("click", { bubbles: true, altKey })); });
+    };
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/tree-example" active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      await click('[data-log-hash="abc1234"]');
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      for (const [toggle, child, sibling] of [
+        ['[data-testid^="commit-node-"][title="src"] [data-tree-toggle="node"]', '[data-testid^="commit-node-"][title="child.ts"]', '[data-testid^="commit-node-"][title="sibling.ts"]'],
+        ['button.cf-git-tree-row:has(span[title="src"]) span:is([title="收起"], [title="展开"])', 'button.cf-git-tree-row span[title="child.ts"]', 'button.cf-git-tree-row span[title="sibling.ts"]'],
+      ]) {
+        expect(host.querySelector(child)).not.toBeNull();
+        await click(toggle, true);
+        await click(toggle);
+        expect(host.querySelector(child)).toBeNull();
+        expect(host.querySelector(sibling)).not.toBeNull();
+        await click(toggle, true);
+        await click(toggle, true);
+        expect(host.querySelector(child)).not.toBeNull();
+      }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
 });

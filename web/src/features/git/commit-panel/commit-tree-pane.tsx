@@ -63,8 +63,8 @@ type CommitTreePaneProps = {
   onBrowseGroup: (group: CommitTreeGroup) => void;
   onIgnorePaths: (paths: string[], anchor?: { x: number; y: number }) => void;
   onPerformStageOperation: (entries: GitStatusEntry[], action: "stage" | "unstage") => Promise<void>;
-  onToggleGroupExpanded: (groupKey: string) => void;
-  onToggleTreeExpanded: (nodeKey: string) => void;
+  onToggleGroupExpanded: (groupKey: string, recursive: boolean) => void;
+  onToggleTreeExpanded: (nodeKey: string, recursive: boolean) => void;
   onToggleInclusion: (itemIds: string[], included: boolean, repoRoots?: string[]) => void;
   onOpenContextMenu: (
     event: React.MouseEvent,
@@ -779,8 +779,8 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
             });
             if (!navigation) return;
             event.preventDefault();
-            if (navigation.toggleGroupKey) onToggleGroupExpanded(navigation.toggleGroupKey);
-            if (navigation.toggleNodeKey) onToggleTreeExpanded(navigation.toggleNodeKey);
+            if (navigation.toggleGroupKey) onToggleGroupExpanded(navigation.toggleGroupKey, event.altKey);
+            if (navigation.toggleNodeKey) onToggleTreeExpanded(navigation.toggleNodeKey, event.altKey);
             setFocusedRowKey(navigation.focusRowKey);
             if (navigation.focusRowKey) onApplyTreeSelection([navigation.focusRowKey]);
           }
@@ -846,7 +846,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                       const target = event.target as HTMLElement | null;
                       if (target?.closest("button") || target?.closest("input")) return;
                       if (!canExpandGroup) return;
-                      onToggleGroupExpanded(group.key);
+                      onToggleGroupExpanded(group.key, event.altKey);
                     }}
                     onContextMenu={(event) => {
                       const contextSelectionRowKeys = resolveContextSelectionRowKeys({ row, selectedRowKeys });
@@ -863,8 +863,8 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                       <button
                         data-tree-toggle="group"
                         className="inline-flex h-4 w-4 items-center justify-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)]"
-                        onClick={() => {
-                          onToggleGroupExpanded(group.key);
+                        onClick={(event) => {
+                          onToggleGroupExpanded(group.key, event.altKey);
                         }}
                         title={groupExpandedValue ? gt("commitTree.actions.collapseGroup", "收起分组") : gt("commitTree.actions.expandGroup", "展开分组")}
                       >
@@ -966,7 +966,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                     const target = event.target as HTMLElement | null;
                     if (target?.closest("input") || target?.closest("[data-tree-toggle='node']") || target?.closest("[data-hover-action='true']")) return;
                     if (!node.isFile) {
-                      onToggleTreeExpanded(node.key);
+                      onToggleTreeExpanded(node.key, event.altKey);
                       return;
                     }
                     if (!entry) return;
@@ -1039,7 +1039,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                         onClick={(event) => {
                           event.preventDefault();
                           event.stopPropagation();
-                          onToggleTreeExpanded(node.key);
+                          onToggleTreeExpanded(node.key, event.altKey);
                         }}
                         title={nodeExpanded ? gt("commitTree.tree.collapse", "收起") : gt("commitTree.tree.expand", "展开")}
                       >
