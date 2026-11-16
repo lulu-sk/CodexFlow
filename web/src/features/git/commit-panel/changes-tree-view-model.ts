@@ -541,6 +541,7 @@ export function buildCommitTree(
             stableId: `${keyPrefix}:repository:${repositoryId}`,
             name: repositoryName,
             fullPath: relativeRepositoryRoot,
+            workspaceRelativePath: normalizeCommitPath(entry.repositoryRoot ?? repositoryId),
             kind: "repository",
             repositoryId,
             moduleId: entry.moduleId,

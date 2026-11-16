@@ -12,6 +12,7 @@ import {
   isCommitTreeGroupVisible,
 } from "./changes-tree-view-model";
 import { DEFAULT_COMMIT_PANEL_MANY_FILES_THRESHOLD } from "./config";
+import { resolveCommitTreeLocationTarget } from "./context-menu-model";
 import { resolveGitTextWith } from "../git-i18n";
 
 describe("commit panel tree view model", () => {
@@ -211,6 +212,8 @@ describe("commit panel tree view model", () => {
     expect(rootNode?.children[0]?.textPresentation).toBe("Client\\Assets\\Art");
     expect(libNode?.children[0]?.textPresentation).toBe("src");
     expect(libNode?.children[0]?.workspaceRelativePath).toBe("modules/lib/src");
+    expect(resolveCommitTreeLocationTarget(rootNode!)).toEqual({ path: "", kind: "folder" });
+    expect(resolveCommitTreeLocationTarget(libNode!.children[0])).toEqual({ path: "modules/lib/src", kind: "folder" });
   });
 
   it("节点索引应覆盖被折叠的隐藏子节点，供选择恢复与 Select In 使用", () => {

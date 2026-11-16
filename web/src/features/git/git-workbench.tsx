@@ -288,6 +288,7 @@ import {
   buildCommitTreeSharedMenuSections,
   shouldShowCommitTreeSharedDeleteAction,
   type CommitTreeSharedMenuNode,
+  type GitFileLocationTarget,
 } from "./commit-panel/context-menu-model";
 import type {
   GitBranchCompareFilesResult,
@@ -670,6 +671,7 @@ type MenuState = {
   targetKind?: "file" | "folder" | "changelist";
   changeListId?: string;
   selectionRowKeys?: string[];
+  locationTarget?: GitFileLocationTarget;
 };
 
 type ConflictMergeDialogState = {
@@ -4504,6 +4506,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     targetKind?: MenuState["targetKind"],
     changeListId?: string,
     selectionRowKeys?: string[],
+    locationTarget?: GitFileLocationTarget,
   ): void => {
     event.preventDefault();
     event.stopPropagation();
@@ -4513,7 +4516,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       pageX: event.pageX,
       pageY: event.pageY,
     });
-    setMenu({ x: point.x, y: point.y, type, target, targetKind, changeListId, selectionRowKeys });
+    setMenu({ x: point.x, y: point.y, type, target, targetKind, changeListId, selectionRowKeys, locationTarget });
   }, []);
 
   /**
@@ -4522,6 +4525,32 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const toRepoAbsolutePath = useCallback((relPath: string, targetRepoRoot?: string): string => {
     return buildRepoFileAbsolutePath(String(targetRepoRoot || repoRoot || ""), relPath);
   }, [repoRoot]);
+
+  /** 在系统文件管理器中定位文件，或直接打开目标目录。 */
+  const openFileLocationAsync = useCallback(async (target: GitFileLocationTarget): Promise<void> => {
+    const path = target.path ? toRepoAbsolutePath(target.path) : repoRoot;
+    if (!path) return;
+    try {
+      const result = target.kind === "file"
+        ? await window.host.utils.showInFolder(path)
+        : await window.host.utils.openPath(path);
+      if (!result?.ok) setError(getErrorText(result?.error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
+    } catch (error) {
+      setError(getErrorText(error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
+    }
+  }, [getErrorText, repoRoot, toRepoAbsolutePath]);
+
+  /** 提交详情只定位当前工作区中仍存在且类型匹配的对象。 */
+  const canOpenDetailLocationAsync = useCallback(async (target: GitFileLocationTarget): Promise<boolean> => {
+    const path = toRepoAbsolutePath(target.path);
+    if (!path) return false;
+    try {
+      const stat = await window.host.utils.pathExists(path);
+      return !!stat?.ok && (target.kind === "file" ? stat.isFile === true : stat.isDirectory === true);
+    } catch {
+      return false;
+    }
+  }, [toRepoAbsolutePath]);
 
   /**
    * 在外部 IDE 中打开文件（对应菜单“编辑源”）。
@@ -15844,8 +15873,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               onToggleInclusion={(itemIds, included, repoRoots) => {
                 setCommitInclusionState((prev) => setCommitInclusionForItemIds(prev, itemIds, included, repoRoots));
               }}
-              onOpenContextMenu={(event, target, targetKind, changeListId) => {
-                openContextMenu(event, "changes", target, targetKind, changeListId);
+              onOpenContextMenu={(event, target, targetKind, changeListId, selectionRowKeys, locationTarget) => {
+                openContextMenu(event, "changes", target, targetKind, changeListId, selectionRowKeys, locationTarget);
               }}
               onMoveFilesToChangeList={async (paths, targetListId) => {
                 await moveFilesBetweenChangeListsAsync(paths, targetListId);
@@ -15862,6 +15891,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               viewOptions={viewOptions}
               initialGroupingKeys={activeCommitGroupingKeys}
               availableGroupingKeys={availableCommitGroupingKeys}
+              onOpenLocation={openFileLocationAsync}
               onOpenChange={(open) => {
                 if (!open) setSpecialFilesDialogState(null);
               }}
@@ -17120,6 +17150,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 onOpenDiff={(path, hash, hashes) => {
                   void openDiffAsync(path, "commit", hash, hashes);
                 }}
+                onOpenLocation={openFileLocationAsync}
+                canOpenLocation={canOpenDetailLocationAsync}
                 onRunAction={(action, targetPath, targetHash, targetPaths, targetHashes) => {
                   void runDetailMenuActionAsync(action, targetPath, targetHash, targetPaths, targetHashes);
                 }}
@@ -18139,10 +18171,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         localChangesConfig,
       });
       const singleTreeSelection = menuCommitSelectionSnapshot.selectedRowKeys.length === 1;
-      const locationNode = singleTreeSelection ? menuCommitSelectionSnapshot.selectedSingleNode : null;
-      const locationPath = locationNode?.isFile || locationNode?.kind === "directory"
-        ? toRepoAbsolutePath(locationNode.workspaceRelativePath ?? locationNode.fullPath)
-        : "";
+      const locationTarget = menu.locationTarget;
       const showAddToVcsAction = selectionContext.canAddToVcs || (
         singleTreeSelection
         && !!menuCommitSelectionSnapshot.selectedSingleNode
@@ -18171,21 +18200,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           selectedNodeKind: menuCommitSelectionSnapshot.selectedSingleNode?.kind,
         }),
         showEditSource: selectionContext.navigatablePaths.length > 0,
-        showFileLocation: !!locationPath,
+        showFileLocation: !!repoRoot && !!locationTarget,
       });
-      /** 在系统文件管理器中定位文件，或直接打开选中的目录。 */
-      const openChangeLocationAsync = async (): Promise<void> => {
-        if (!locationPath) return;
-        setMenu(null);
-        try {
-          const result = locationNode?.isFile
-            ? await window.host.utils.showInFolder(locationPath)
-            : await window.host.utils.openPath(locationPath);
-          if (!result?.ok) setError(getErrorText(result?.error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
-        } catch (error) {
-          setError(getErrorText(error, "workbench.errors.openDirectoryFailed", "打开目录失败"));
-        }
-      };
       /**
        * 把提交树共享菜单模型渲染成具体菜单项，统一承接 参考实现提交工具窗口层级与当前产品豁免映射。
        */
@@ -18233,7 +18249,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           return <ContextMenuItem key="source" label={gt("workbench.changes.context.jumpToSource", "跳转到源(J)")} disabled={node.disabled} shortcut={node.shortcut} title={node.title} onClick={() => { runMenuChangeAction("editSource"); }} />;
         }
         if (node.id === "openFileLocation") {
-          return <ContextMenuItem key="open-file-location" label={gt("workbench.changes.context.openFileLocation", "打开文件所在位置")} onClick={() => { void openChangeLocationAsync(); }} />;
+          return <ContextMenuItem key="open-file-location" label={gt("workbench.changes.context.openFileLocation", "打开文件所在位置")} onClick={() => {
+            setMenu(null);
+            if (locationTarget) void openFileLocationAsync(locationTarget);
+          }} />;
         }
         if (node.id === "delete") {
           return <ContextMenuItem key="delete" label={gt("workbench.changes.context.delete", "删除(D)...")} disabled={node.disabled} shortcut={node.shortcut} title={node.title} onClick={() => { runMenuChangeAction("delete"); }} />;
