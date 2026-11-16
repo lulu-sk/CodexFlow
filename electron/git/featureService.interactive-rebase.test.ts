@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as gitExec from "./exec";
 import { execGitAsync } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
@@ -153,8 +154,10 @@ describe("featureService interactive rebase", () => {
       const fixture = await createRepoFixture("codexflow-rebase-plan-warning");
       try {
         await gitAsync(fixture.repo, ["config", "rebase.updateRefs", "true"]);
+        await gitAsync(fixture.repo, ["config", "rebase.autoSquash", "true"]);
         const firstHash = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
         const headHash = await appendCommitAsync(fixture.repo, "two.txt", "two\n", "fixup! one");
+        await gitAsync(fixture.repo, ["branch", "linked", firstHash]);
 
         const res = await dispatchGitFeatureAction({
           action: "log.rebasePlan.get",
@@ -184,13 +187,48 @@ describe("featureService interactive rebase", () => {
           userDataPath: fixture.userDataPath,
         });
         const upstream = (await gitAsync(fixture.repo, ["rev-parse", `${firstHash}^`])).trim();
-        expect(native.data?.terminalInteraction?.startupCmd).toBe(`git rebase -i --no-autosquash ${upstream}`);
+        expect(native.ok, native.error).toBe(true);
+        const command = String(native.data?.terminalInteraction?.startupCmd || "");
+        expect(command).toBe(`git rebase -i ${upstream}`);
+        await gitAsync(fixture.repo, ["-c", "sequence.editor=true", ...command.split(" ").slice(1)]);
+        expect((await gitAsync(fixture.repo, ["log", "-1", "--format=%s"])).trim()).toBe("one");
+        expect((await gitAsync(fixture.repo, ["rev-parse", "linked"])).trim()).toBe((await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim());
       } finally {
         await fixture.cleanup();
       }
     },
     { timeout: 90_000 },
   );
+
+  it("配置在启动变基前改变时，内置编辑器不会覆盖原生分支更新指令", async () => {
+    const fixture = await createRepoFixture("codexflow-rebase-update-refs-race");
+    const spawn = gitExec.spawnGitAsync;
+    const spy = vi.spyOn(gitExec, "spawnGitAsync").mockImplementation(async (options) => {
+      if (options.envPatch?.CODEXFLOW_GIT_REBASE_TODO_FILE)
+        await gitAsync(fixture.repo, ["config", "rebase.updateRefs", "true"]);
+      return spawn(options);
+    });
+    try {
+      await gitAsync(fixture.repo, ["config", "rebase.updateRefs", "false"]);
+      const first = await appendCommitAsync(fixture.repo, "one.txt", "one\n", "one");
+      const head = await appendCommitAsync(fixture.repo, "two.txt", "two\n", "two");
+      await gitAsync(fixture.repo, ["branch", "linked", first]);
+      const result = await dispatchGitFeatureAction({
+        action: "log.rebasePlan.run",
+        payload: {
+          repoPath: fixture.repo, targetHash: first, headHash: head,
+          entries: [{ hash: first, action: "reword", message: "changed" }, { hash: head, action: "pick" }],
+        },
+        userDataPath: fixture.userDataPath,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("变基清单包含分支更新指令");
+      expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD", "linked"])).trim().split(/\r?\n/)).toEqual([head, first]);
+    } finally {
+      spy.mockRestore();
+      await fixture.cleanup();
+    }
+  }, 90_000);
 
   it(
     "只改旧提交的消息时不自动压缩后续 fixup 提交",

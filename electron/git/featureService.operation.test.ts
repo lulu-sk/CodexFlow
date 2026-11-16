@@ -1798,7 +1798,7 @@ describe("featureService autosquash alignment", () => {
       expectedSubject: "squash! target commit",
     },
   ])(
-    "$action 不应通过 git add -A 偷带整仓改动进入提交",
+    "$action 尊重跳过提交验证钩子选项，且只提交已选改动",
     async ({ action, expectedSubject }) => {
       const fixture = await createRepoFixture(`codexflow-autosquash-${action}`);
       try {
@@ -1809,6 +1809,28 @@ describe("featureService autosquash alignment", () => {
 
         await writeFileAsync(fixture.repo, "selected.txt", "selected change\n");
         await writeFileAsync(fixture.repo, "other.txt", "other change\n");
+        await gitAsync(fixture.repo, ["config", "core.hooksPath", ".git/hooks"]);
+        await fsp.mkdir(path.join(fixture.repo, ".git", "hooks"), { recursive: true });
+        await fsp.writeFile(path.join(fixture.repo, ".git", "hooks", "pre-commit"), "#!/bin/sh\nexit 1\n", { mode: 0o755 });
+
+        const commitPayload = {
+          message: "",
+          pushAfter: false,
+          selections: [{
+            repoRoot: fixture.repo,
+            changeListId: "default",
+            path: "selected.txt",
+            kind: "change",
+            selectionMode: "full-file",
+          }],
+        };
+        const blocked = await dispatchGitFeatureAction({
+          action: "log.action",
+          payload: { repoPath: fixture.repo, action, hash: targetHash, commitPayload },
+          userDataPath: fixture.userDataPath,
+        });
+        expect(blocked.ok).toBe(false);
+        expect((await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim()).toBe(targetHash);
 
         const actionRes = await dispatchGitFeatureAction({
           action: "log.action",
@@ -1816,19 +1838,7 @@ describe("featureService autosquash alignment", () => {
             repoPath: fixture.repo,
             action,
             hash: targetHash,
-            commitPayload: {
-              message: "",
-              pushAfter: false,
-              selections: [
-                {
-                  repoRoot: fixture.repo,
-                  changeListId: "default",
-                  path: "selected.txt",
-                  kind: "change",
-                  selectionMode: "full-file",
-                },
-              ],
-            },
+            commitPayload: { ...commitPayload, skipHooks: true },
           },
           userDataPath: fixture.userDataPath,
         });

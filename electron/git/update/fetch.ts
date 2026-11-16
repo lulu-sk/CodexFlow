@@ -145,7 +145,9 @@ export async function executeRootFetchPlanAsync(
         ? `正在获取上游远端 ${remote}`
         : `正在获取远端 ${remote}`;
     runtime.emitProgress(message, plan.upstream || refspec || undefined);
-    const argv = ["fetch", "--prune", remote];
+    const argv = ["fetch", "--prune"];
+    if (payload?.currentRepoOnly === true) argv.push("--no-recurse-submodules");
+    argv.push(remote);
     if (unshallow) argv.push("--unshallow");
     if (refspec) argv.push(refspec);
     const res = await runtime.runGitSpawnAsync(argv, 300_000);

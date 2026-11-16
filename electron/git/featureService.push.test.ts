@@ -160,6 +160,9 @@ describe("featureService push target resolution", () => {
       await gitAsync(ctx.repo, ["commit", "--allow-empty", "-m", "local update"]);
       const localTip = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
       await gitAsync(ctx.repo, ["remote", "set-url", "--push", "origin", pushRepo]);
+      await gitAsync(ctx.repo, ["fetch", "origin", `refs/heads/${ctx.defaultBranch}`]);
+      const previousFetchHead = (await gitAsync(ctx.repo, ["rev-parse", "FETCH_HEAD"])).trim();
+      expect(previousFetchHead).not.toBe(remoteTip);
       const payload = { repoPath: ctx.repo };
       const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
       expect(preview.data).toMatchObject({
@@ -174,6 +177,7 @@ describe("featureService push target resolution", () => {
         userDataPath: ctx.userDataPath,
       });
       expect(fetch.ok, fetch.error).toBe(true);
+      expect((await gitAsync(ctx.repo, ["rev-parse", "FETCH_HEAD"])).trim()).toBe(previousFetchHead);
       const confirmed = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
       expect(confirmed.data).toMatchObject({ remoteState: "diverged", remoteCommitCount: 1, canPush: false, canForcePush: true });
       for (const targetHash of ["+HEAD", `+${localTip}`]) {
@@ -606,6 +610,19 @@ describe("featureService push target resolution", () => {
           "fetch-preview",
           "cancel",
         ]);
+
+        await gitAsync(ctx.repo, ["fetch", "origin"]);
+        const targetHash = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
+        const payload = { repoPath: ctx.repo, targetHash };
+        const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
+        expect(preview.data).toMatchObject({ remoteState: "diverged", canPush: false });
+        const fixedPush = await dispatchGitFeatureAction({
+          action: "push.execute",
+          payload: { ...payload, expectedTarget: preview.data?.expectedTarget, reviewRemote: true },
+          userDataPath: ctx.userDataPath,
+        });
+        expect(fixedPush.ok).toBe(false);
+        expect(fixedPush.data?.pushRejected?.actions?.map((item: { kind: string }) => item.kind)).toEqual(["fetch-preview", "cancel"]);
       } finally {
         try { await fsp.rm(ctx.repo, { recursive: true, force: true }); } catch {}
         try { await fsp.rm(ctx.remoteRoot, { recursive: true, force: true }); } catch {}

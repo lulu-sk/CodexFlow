@@ -162,8 +162,9 @@ export type RemoveWorktreeRequest = {
   forceDeleteBranch?: boolean;
   /** 当 worktree 不干净时是否强制移除（可能造成未提交修改丢失） */
   forceRemoveWorktree?: boolean;
-  /** Git 面板进行强制移除时需要带回预检读出的工作树身份。 */
-  forceIdentity?: string;
+  /** Git 面板在确认前只读取目标身份，确认后必须带回同一身份。 */
+  preview?: boolean;
+  worktreeIdentity?: string;
   /** Git 面板只能移除当前仓库内的其他工作树。 */
   repoRoot?: string;
   /** 可选的删除命令执行器，用于保留调用方的控制台和取消能力。 */
@@ -178,7 +179,7 @@ export type RemoveWorktreeResult = {
   needsForceDeleteBranch?: boolean;
   /** worktree 不干净需要强确认 */
   needsForceRemoveWorktree?: boolean;
-  forceIdentity?: string;
+  worktreeIdentity?: string;
   error?: string;
 };
 
@@ -1971,14 +1972,15 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
   if (!key) return { ok: false, removedWorktree: false, removedBranch: false, error: "missing worktreePath" };
   const panelRepoKey = req.repoRoot ? toFsPathKey(req.repoRoot) : "";
   if (panelRepoKey === key) return { ok: false, removedWorktree: false, removedBranch: false, error: "无法移除当前工作树" };
+  const preview = !!panelRepoKey && req.preview === true;
   const identity = panelRepoKey ? await readWorktreeRemovalIdentityAsync(wt) : undefined;
   const changedError = "目标工作树已变化，请刷新后重新确认";
-  if (panelRepoKey && (!identity || (req.forceRemoveWorktree && req.forceIdentity !== identity))) {
+  if (panelRepoKey && (!identity || (!preview && req.worktreeIdentity !== identity))) {
     return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
   }
 
   // 幂等/防重：同一路径同时只允许一个删除任务执行
-  const existing = removeWorktreeTaskByPathKey.get(key);
+  const existing = preview ? undefined : removeWorktreeTaskByPathKey.get(key);
   if (existing) return await existing;
 
   const task = (async (): Promise<RemoveWorktreeResult> => {
@@ -1989,6 +1991,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     if (panelRepoKey && !linked.snapshot.worktrees.some((entry) => toFsPathKey(entry.worktree) === panelRepoKey)) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: "目标工作树不属于当前仓库，请刷新后重试" };
     }
+    if (preview) return { ok: true, removedWorktree: false, removedBranch: false, worktreeIdentity: identity };
     const repoMainPath = req.repoRoot || pickRepoMainPathFromSnapshot({
       snapshot: linked.snapshot, branch: meta?.baseBranch, fallbackPath: meta?.repoMainPath,
     }).repoMainPath;
@@ -2035,7 +2038,6 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
         removedBranch: false,
         needsForceRemoveWorktree,
         needsForceDeleteBranch,
-        forceIdentity: needsForceRemoveWorktree ? identity : undefined,
       };
     }
     // 大仓库/大工作区删除可能很慢（主要耗时在目录移除），需要更长超时避免误判失败。
@@ -2046,7 +2048,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     // 为支持二次调用强制删分支，需要对“worktree 已不存在/未登记”的错误做幂等处理。
     let removedWorktree = false;
     const rmArgv = ["-C", repoMainPath, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
-    if (panelRepoKey && req.forceRemoveWorktree && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
+    if (panelRepoKey && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
     }
     const rm = req.runRemoveAsync
@@ -2056,7 +2058,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       const msg = rm.stderr.trim() || rm.error || "git worktree remove failed";
       // 常见：worktree 有未提交修改，需要 --force
       if (!req.forceRemoveWorktree && /not clean|contains modified|modified files/i.test(msg)) {
-        return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, forceIdentity: identity, error: msg };
+        return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, error: msg };
       }
       // 若工作树已解绑，只继续处理分支，避免误删留在原路径的其他文件。
       const alreadyGone = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
@@ -2106,6 +2108,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     return { ok: true, removedWorktree, removedBranch };
   })();
 
+  if (preview) return await task;
   removeWorktreeTaskByPathKey.set(key, task);
   try {
     return await task;

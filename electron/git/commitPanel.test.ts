@@ -1242,6 +1242,47 @@ describe("commit panel integration", () => {
   );
 
   it(
+    "冲突路径首尾的空白不会让单文件编辑或选边误处理另一个文件",
+    async () => {
+      const repo = await createRepoAsync("codexflow-conflict-path-");
+      const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-conflict-path-user-"));
+      const files = [" clash.txt", "clash.txt"];
+      try {
+        for (const file of files) await fsp.writeFile(path.join(repo, file), "base\n", "utf8");
+        await gitAsync(repo, ["add", "-A"]);
+        await gitAsync(repo, ["commit", "-m", "base"]);
+        const defaultBranch = (await gitAsync(repo, ["branch", "--show-current"])).trim();
+        await gitAsync(repo, ["checkout", "-b", "topic"]);
+        for (const file of files) await fsp.writeFile(path.join(repo, file), "topic\n", "utf8");
+        await gitAsync(repo, ["commit", "-am", "topic change"]);
+        await gitAsync(repo, ["checkout", defaultBranch]);
+        for (const file of files) await fsp.writeFile(path.join(repo, file), "main\n", "utf8");
+        await gitAsync(repo, ["commit", "-am", "main change"]);
+        const merge = await execGitAsync({ argv: ["-C", repo, "merge", "topic"], timeoutMs: 20_000 });
+        expect(merge.exitCode).toBe(1);
+
+        for (const file of files) {
+          const preview = await dispatchGitFeatureAction({
+            action: "changes.conflictMerge.get", payload: { repoPath: repo, path: file }, userDataPath,
+          });
+          expect(preview).toMatchObject({ ok: false, error: expect.stringContaining("请使用 Git") });
+          const applied = await dispatchGitFeatureAction({
+            action: "changes.conflictResolver.apply", payload: { repoPath: repo, paths: [file], side: "ours" }, userDataPath,
+          });
+          expect(applied).toMatchObject({ ok: false, error: expect.stringContaining("请使用 Git") });
+        }
+        const conflicts = await gitAsync(repo, ["diff", "--name-only", "--diff-filter=U", "-z"]);
+        expect(conflicts.split("\0").filter(Boolean)).toEqual(files);
+        for (const file of files) expect(await fsp.readFile(path.join(repo, file), "utf8")).toContain("<<<<<<<");
+      } finally {
+        await fsp.rm(repo, { recursive: true, force: true });
+        await fsp.rm(userDataPath, { recursive: true, force: true });
+      }
+    },
+    { timeout: 60_000 },
+  );
+
+  it(
     "changes.conflictResolver.get 应通过统一 resolved holder 同时返回 unresolved 与 resolved 条目",
     async () => {
       const repo = await createRepoAsync("codexflow-commit-panel-");

@@ -312,6 +312,36 @@ async function readConflictMergeRevisionsAsync(args: {
   };
 }
 
+/** 以索引里的原始文件名核对请求，拒绝会被界面规整成同一路径的冲突。 */
+async function readRequestedConflictStagesAsync(
+  runtime: GitCommitPanelConflictRuntime,
+  relPaths: string[],
+): Promise<{ ok: true; stages: Map<string, Set<string>> } | { ok: false; error: string }> {
+  const index = await runtime.runGitExecAsync(["ls-files", "--unmerged", "-z"], 30_000);
+  if (!index.ok) return { ok: false, error: index.stderr || index.error || "读取冲突文件索引失败" };
+  const requested = new Set(relPaths);
+  const stages = new Map<string, Set<string>>();
+  for (const entry of String(index.stdout || "").split("\0")) {
+    const match = entry.match(/^\d+ [a-f0-9]+ ([123])\t([\s\S]+)$/i);
+    if (!match) continue;
+    const stage = match[1]!;
+    const indexPath = match[2]!;
+    if (!requested.has(indexPath)) {
+      if (requested.has(normalizeConflictPath(indexPath))) {
+        return { ok: false, error: "冲突文件名与其他路径容易混淆，请使用 Git 处理该冲突" };
+      }
+      continue;
+    }
+    const fileStages = stages.get(indexPath) ?? new Set<string>();
+    fileStages.add(stage);
+    stages.set(indexPath, fileStages);
+  }
+  if (relPaths.some((filePath) => !stages.has(filePath))) {
+    return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
+  }
+  return { ok: true, stages };
+}
+
 /**
  * 读取指定文件的冲突快照，包含 base/ours/theirs/index 外的工作区当前内容，供应用内 merge 对话框使用。
  */
@@ -325,16 +355,8 @@ export async function getConflictMergeSnapshotAsync(args: {
   if (!relPath) return { ok: false, error: "缺少冲突文件路径" };
   const reverse = args.reverse === true;
 
-  const unmergedResult = await args.runtime.runGitExecAsync(["ls-files", "--unmerged", "--", relPath], 8_000);
-  if (!unmergedResult.ok) {
-    return {
-      ok: false,
-      error: String(unmergedResult.stderr || unmergedResult.error || "读取冲突文件失败").trim() || "读取冲突文件失败",
-    };
-  }
-  if (!String(unmergedResult.stdout || "").trim()) {
-    return { ok: false, error: "当前文件已不再处于未解决冲突状态" };
-  }
+  const unmerged = await readRequestedConflictStagesAsync(args.runtime, [relPath]);
+  if (!unmerged.ok) return unmerged;
 
   const {
     base,
@@ -426,21 +448,10 @@ export async function applyConflictResolverSideAsync(args: {
   if (relPaths.length <= 0) return { ok: false, error: "缺少冲突文件路径" };
   const checkoutFlag = resolveConflictCheckoutFlag(args.side, args.reverse === true);
   const selectedStage = checkoutFlag === "--ours" ? "2" : "3";
-  const index = await args.runtime.runGitExecAsync(["ls-files", "--unmerged", "-z"], 30_000);
-  if (!index.ok) return { ok: false, error: index.stderr || index.error || "读取冲突文件索引失败" };
-  const unmergedPaths = new Set<string>();
-  const checkoutPaths = new Set<string>();
-  for (const entry of String(index.stdout || "").split("\0")) {
-    const match = entry.match(/^\d+ [a-f0-9]+ ([123])\t([\s\S]+)$/i);
-    if (!match) continue;
-    unmergedPaths.add(match[2]!);
-    if (match[1] === selectedStage) checkoutPaths.add(match[2]!);
-  }
-  if (relPaths.some((filePath) => !unmergedPaths.has(filePath))) {
-    return { ok: false, error: "冲突文件状态已变化，请刷新后重试" };
-  }
-  const kept = relPaths.filter((filePath) => checkoutPaths.has(filePath));
-  const removed = relPaths.filter((filePath) => !checkoutPaths.has(filePath));
+  const unmerged = await readRequestedConflictStagesAsync(args.runtime, relPaths);
+  if (!unmerged.ok) return unmerged;
+  const kept = relPaths.filter((filePath) => unmerged.stages.get(filePath)?.has(selectedStage));
+  const removed = relPaths.filter((filePath) => !unmerged.stages.get(filePath)?.has(selectedStage));
   if (kept.length > 0) {
     const checkout = await args.runtime.runGitForPathsAsync(["checkout", checkoutFlag], kept);
     if (!checkout.ok) return { ok: false, error: checkout.stderr || checkout.error || `采用 ${args.side} 失败` };

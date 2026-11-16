@@ -454,6 +454,81 @@ describe("update flow alignment", () => {
   );
 
   it(
+    "显式重置拒绝变更后的确认目标，并且只重置确认的当前仓库",
+    async () => {
+      const ctx = await createNestedWorkspaceAsync("reset-confirmed-target");
+      try {
+        const remoteHead = (await gitAsync(ctx.localRepo, ["rev-parse", "origin/main"])).trim();
+        const mainHead = await writeAndCommitAsync(ctx.localRepo, "ahead.txt", "local main\n", "local: main ahead");
+        const childHead = await writeAndCommitAsync(ctx.childLocalRepo, "ahead.txt", "local child\n", "local: child ahead");
+        const payload = {
+          updateMethod: "reset",
+          expectedResetTarget: { repoRoot: ctx.localRepo, branch: "main", upstream: "origin/main" },
+        };
+
+        const otherRepo = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.childLocalRepo, payload);
+        expect(otherRepo.data?.roots?.[0]?.failureCode).toBe("reset-target-changed");
+
+        await gitAsync(ctx.localRepo, ["checkout", "-b", "side", "--track", "origin/main"]);
+        const sideHead = await writeAndCommitAsync(ctx.localRepo, "side.txt", "side change\n", "local: side ahead");
+        const otherBranch = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, payload);
+        expect(otherBranch.data?.roots?.[0]?.failureCode).toBe("reset-target-changed");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(sideHead);
+
+        await gitAsync(ctx.localRepo, ["checkout", "main"]);
+        await gitAsync(ctx.remoteRepo, ["update-ref", "refs/heads/alternate", "refs/heads/main"]);
+        await gitAsync(ctx.localRepo, ["fetch", "origin"]);
+        await gitAsync(ctx.localRepo, ["branch", "--set-upstream-to=origin/alternate"]);
+        const otherUpstream = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, payload);
+        expect(otherUpstream.data?.roots?.[0]?.failureCode).toBe("reset-target-changed");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(mainHead);
+
+        await gitAsync(ctx.localRepo, ["branch", "--set-upstream-to=origin/main"]);
+        await gitAsync(ctx.localRepo, ["tag", "origin/main"]);
+        const preview = await dispatchAsync(ctx.userDataPath, "update.options.get", ctx.localRepo);
+        expect(preview.data?.methodResolution.currentUpstream).toBe("origin/main");
+        const reset = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {
+          ...payload,
+          repoRoots: [ctx.localRepo, ctx.childLocalRepo],
+          includeNestedRoots: true,
+        });
+        expect(reset.ok, reset.error).toBe(true);
+        expect(reset.data?.roots).toHaveLength(1);
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(remoteHead);
+        expect((await gitAsync(ctx.childLocalRepo, ["rev-parse", "HEAD"])).trim()).toBe(childHead);
+      } finally {
+        await cleanupAsync(ctx.cleanupPaths);
+      }
+    },
+    { timeout: 150_000 },
+  );
+
+  it(
+    "本地领先时，重置不会覆盖上游仍跟踪的同名忽略文件",
+    async () => {
+      const ctx = await createTrackedClonePairAsync("reset-ignored", {
+        initialFiles: [{ path: "local.cfg", content: "upstream version\n" }],
+      });
+      try {
+        await gitAsync(ctx.localRepo, ["rm", "local.cfg"]);
+        const localHead = await writeAndCommitAsync(ctx.localRepo, ".gitignore", "local.cfg\n", "local: stop tracking configuration");
+        await fsp.writeFile(path.join(ctx.localRepo, "local.cfg"), "private local configuration\n", "utf8");
+        expect((await gitAsync(ctx.localRepo, ["status", "--porcelain", "--ignored"])).trim()).toBe("!! local.cfg");
+
+        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "reset" });
+        expect(res.ok).toBe(false);
+        const problem = res.data?.operationProblem ?? res.data?.roots?.[0]?.data?.operationProblem;
+        expect(problem?.kind).toBe("untracked-overwritten");
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim()).toBe(localHead);
+        expect(await readFileAsync(ctx.localRepo, "local.cfg")).toBe("private local configuration\n");
+      } finally {
+        await cleanupAsync(ctx.cleanupPaths);
+      }
+    },
+    { timeout: 120_000 },
+  );
+
+  it(
     "Reset 更新应直接保留非冲突本地改动",
     async () => {
       const ctx = await createTrackedClonePairAsync("reset-preserve", {

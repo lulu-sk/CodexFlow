@@ -236,6 +236,7 @@ export type GitUpdateUnfinishedStateCode =
 export type GitUpdatePreflightErrorCode =
   | GitUpdateUnfinishedStateCode
   | "detached-head"
+  | "reset-target-changed"
   | "no-tracked-branch";
 
 export type GitUpdateUnfinishedStateStage = "preflight" | "update";

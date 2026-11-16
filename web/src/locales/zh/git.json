@@ -188,7 +188,7 @@
     },
     "removeWorktree": {
       "title": "移除工作树",
-      "description": "将移除：{{path}}",
+      "description": "将删除工作树目录 {{path}}，包括其中被 Git 忽略的文件。",
       "confirm": "移除",
       "strategyLabel": "移除策略",
       "safeLabel": "普通移除",
@@ -840,7 +840,7 @@
     },
     "updateReset": {
       "title": "重置到远端跟踪分支",
-      "description": "该操作会以重置方式更新当前仓库，并可能覆盖本地工作区内容。请确认后再继续。",
+      "description": "重置会将当前分支对齐到远端跟踪分支，当前分支独有的提交会被移除。",
       "currentBranch": "当前分支：{{branch}}",
       "upstreamBranch": "远端跟踪分支：{{branch}}",
       "unconfigured": "未配置",
@@ -2122,6 +2122,7 @@
     "updateReset": {
       "loadFailed": "读取重置预览失败",
       "detachedHeadUnsupported": "当前处于游离 HEAD，无法执行重置更新",
+      "noUpstream": "当前分支未配置远端跟踪分支，无法重置",
       "failed": "重置更新失败"
     },
     "updateResult": {
@@ -2544,8 +2545,8 @@
     "description": "实时保存到当前提交流程。",
     "close": "关闭",
     "signOff": "提交后附加签署信息（`--signoff`）",
-    "runHooks": "运行 Git 钩子",
-    "runHooksDisabled": "当前已启用全局禁用策略，本次提交将自动追加 `--no-verify`。",
+    "runHooks": "运行提交验证钩子",
+    "runHooksDisabled": "已设置全局跳过提交验证钩子，本次提交会使用 `--no-verify`。准备提交说明等其他钩子仍按 Git 规则执行。",
     "cleanupMessage": "清理提交消息注释与空行（`--cleanup=strip`）",
     "commitRenamesSeparately": "将文件移动单独提交（提交前先拆出 rename/move 变更）",
     "authorLabel": "作者",
@@ -2561,8 +2562,8 @@
     "reset": "重置",
     "summary": {
       "signOff": "签署信息",
-      "hooksDisabled": "钩子已全局禁用",
-      "hooksDisabledLocal": "不运行钩子",
+      "hooksDisabled": "全局跳过提交验证钩子",
+      "hooksDisabledLocal": "跳过提交验证钩子",
       "author": "作者：{{value}}",
       "authorDate": "作者时间",
       "cleanupMessage": "清理消息",

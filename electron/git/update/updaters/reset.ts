@@ -12,10 +12,10 @@ export type GitPlannedResetUpdate = {
 };
 
 /**
- * 构建 branch reset 命令参数，显式使用 `checkout -B` 对齐 IDEA 的 branch reset 语义。
+ * 重置分支并切换工作区时，禁止覆盖被 Git 忽略的本地文件。
  */
 function buildBranchResetArgv(currentBranch: string, upstreamRef: string): string[] {
-  return ["checkout", "-B", currentBranch, upstreamRef];
+  return ["checkout", "--no-recurse-submodules", "--no-overwrite-ignore", "-B", currentBranch, upstreamRef];
 }
 
 /**
@@ -47,12 +47,12 @@ async function runBranchResetAsync(
   currentBranch: string,
   upstreamRef: string,
 ): Promise<Awaited<ReturnType<GitUpdateResetRuntime["runGitSpawnAsync"]>>> {
-  runtime.emitProgress("正在按分支 Reset 对齐上游", `${currentBranch} -> ${upstreamRef}`);
+  runtime.emitProgress("正在重置分支到上游", `${currentBranch} -> ${upstreamRef.replace(/^refs\/remotes\//, "")}`);
   return await runtime.runGitSpawnAsync(buildBranchResetArgv(currentBranch, upstreamRef), 180_000);
 }
 
 /**
- * 规划 Reset 更新；对齐 IDEA `GitResetUpdater`，默认不走全局 preserving。
+ * 规划重置更新：由重置操作按需保存本地改动。
  */
 export async function planResetUpdateAsync(): Promise<GitPlannedResetUpdate> {
   return { saveNeeded: false };
@@ -67,15 +67,16 @@ export async function runResetUpdateCoreAsync(
   upstreamRef: string,
   saveChangesPolicy: GitUpdateSaveChangesPolicy,
 ): Promise<GitUpdateActionResult> {
+  const upstreamName = upstreamRef.replace(/^refs\/remotes\//, "");
   const hasLocalChanges = await runtime.hasLocalChangesAsync();
   if (hasLocalChanges)
-    runtime.emitProgress("正在尝试直接保留非冲突本地改动并执行 Reset", upstreamRef);
+    runtime.emitProgress("正在尝试直接保留非冲突本地改动并执行 Reset", upstreamName);
 
   const directResetRes = await runBranchResetAsync(runtime, currentBranch, upstreamRef);
   if (directResetRes.ok) {
     return attachResetResultData({
       ok: true,
-      data: buildUpdateSuccessData("reset", upstreamRef, {
+      data: buildUpdateSuccessData("reset", upstreamName, {
         preservedLocalChanges: hasLocalChanges,
       }),
     });
@@ -87,7 +88,7 @@ export async function runResetUpdateCoreAsync(
     return attachResetResultData(failureResult, directProblem);
   }
 
-  runtime.emitProgress("检测到与 Reset 冲突的本地改动，正在临时保存后重试", upstreamRef);
+  runtime.emitProgress("检测到与 Reset 冲突的本地改动，正在临时保存后重试", upstreamName);
   const saveRes = await runtime.saveLocalChangesForUpdateAsync("update reset", saveChangesPolicy);
   if (!saveRes.ok) {
     return attachResetResultData({
@@ -102,12 +103,12 @@ export async function runResetUpdateCoreAsync(
     return attachResetResultData(failureResult, parseSmartOperationProblem(resetRes, "reset") || directProblem);
   }
 
-  const successResult = await finalizeSuccessfulUpdateAsync(runtime, "reset", upstreamRef, saveRes.saved);
+  const successResult = await finalizeSuccessfulUpdateAsync(runtime, "reset", upstreamName, saveRes.saved);
   return attachResetResultData(successResult, directProblem);
 }
 
 /**
- * 按 IDEA Reset updater 语义执行更新。
+ * 运行重置更新并按需保存和恢复本地改动。
  */
 export async function executeResetUpdateAsync(
   runtime: GitUpdateResetRuntime,

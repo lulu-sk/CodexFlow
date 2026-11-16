@@ -607,11 +607,14 @@ async function buildCommitArgvAsync<GitCtx, GitExecResult extends { ok: boolean;
   dependencies: CommitWorkflowDependencies<GitCtx, GitExecResult>,
 ): Promise<string[]> {
   const commitMode = resolveCommitMode(payload);
+  const argv = ["commit"];
+  if (payload?.skipHooks === true || payload?.options?.skipHooks === true) argv.push("--no-verify");
   if (commitMode.type === "fixup") {
-    return ["commit", `--fixup=${commitMode.target}`];
+    argv.push(`--fixup=${commitMode.target}`);
+    return argv;
   }
   if (commitMode.type === "squash") {
-    const argv = ["commit", `--squash=${commitMode.target}`];
+    argv.push(`--squash=${commitMode.target}`);
     if (messageFile) argv.push("-F", messageFile);
     else {
       const subject = await loadCommitSubjectAsync(ctx, repoRoot, commitMode.target, dependencies);
@@ -622,14 +625,11 @@ async function buildCommitArgvAsync<GitCtx, GitExecResult extends { ok: boolean;
 
   const amend = payload?.amend === true || payload?.options?.amend === true;
   const signOff = payload?.signOff === true || payload?.options?.signOff === true;
-  const skipHooks = payload?.skipHooks === true || payload?.options?.skipHooks === true;
   const cleanupMessage = payload?.cleanupMessage === true || payload?.options?.cleanupMessage === true;
   const author = String(payload?.author || payload?.options?.author || "").trim();
   const authorDate = dependencies.formatGitAuthorDate(payload?.authorDate ?? payload?.options?.authorDate);
-  const argv: string[] = ["commit"];
   if (amend) argv.push("--amend");
   if (signOff) argv.push("--signoff");
-  if (skipHooks) argv.push("--no-verify");
   if (cleanupMessage) argv.push("--cleanup=strip");
   if (author) argv.push(`--author=${author}`);
   if (authorDate) argv.push("--date", authorDate);

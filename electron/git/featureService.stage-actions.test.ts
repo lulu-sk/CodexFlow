@@ -1,7 +1,8 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as gitExec from "./exec";
 import { execGitAsync } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
@@ -63,6 +64,33 @@ async function readStatusAsync(repo: string): Promise<string> {
 }
 
 describe("featureService stage actions", () => {
+  it("Git 版本探测超时或返回无法识别的内容后，下次会重试", async () => {
+    const fixture = await createRepoFixture("codexflow-git-version-retry");
+    let attempts = 0;
+    const exec = gitExec.execGitAsync;
+    const spy = vi.spyOn(gitExec, "execGitAsync").mockImplementation(async (options) => {
+      if (options.argv.at(-1) === "version") {
+        attempts += 1;
+        if (attempts === 1) return { ok: false, stdout: "", stderr: "", error: "timeout", exitCode: -1 };
+        if (attempts === 2) return { ok: true, stdout: "starting Git", stderr: "", exitCode: 0 };
+      }
+      return exec(options);
+    });
+    try {
+      for (const supported of [false, false, true, true]) {
+        const status = await dispatchGitFeatureAction({
+          action: "status.get", payload: { repoPath: fixture.repo }, userDataPath: fixture.userDataPath,
+        });
+        expect(status.ok, status.error).toBe(true);
+        expect(status.data?.stashPushPathspecSupported).toBe(supported);
+      }
+      expect(attempts).toBe(3);
+    } finally {
+      spy.mockRestore();
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
   it("批量路径超过 Windows 命令行长度时仍能逐字暂存和取消暂存", async () => {
     const fixture = await createRepoFixture("codexflow-many-paths");
     try {
