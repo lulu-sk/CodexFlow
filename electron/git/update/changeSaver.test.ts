@@ -2,8 +2,11 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
+import { ChangeListManagerEx } from "../changelists";
 import { execGitAsync, spawnGitStdoutToFileAsync, type GitExecResult } from "../exec";
-import { createWorkspaceChangesSaver } from "./preservingProcess";
+import { getShelfDirectory } from "../shelf/manager";
+import { createWorkspaceChangesSaver, restoreLocalChangesAfterUpdateAsync, saveLocalChangesForUpdateAsync } from "./preservingProcess";
+import type { GitUpdatePreservingRuntime } from "./types";
 
 const GIT_INTEGRATION_TEST_TIMEOUT_MS = 20_000;
 const cleanupTargets = new Set<string>();
@@ -187,5 +190,55 @@ describe("git change saver", () => {
         label: "查看搁置记录",
       }),
     }));
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("单仓操作应恢复全部更改列表，遇到冲突时入口仍指向实际保留的搁置", async () => {
+    const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-change-saver-lists-"));
+    cleanupTargets.add(tempRoot);
+    const repoRoot = await initRepoAsync(tempRoot, "repo");
+    const userDataPath = path.join(tempRoot, "user-data");
+    const changeLists = new ChangeListManagerEx({ repoRoot, userDataPath });
+    for (const [file, name] of [["a.txt", "第一组"], ["b.txt", "有同名文件"], ["c.txt", "第三组"]]) {
+      const list = changeLists.addChangeList(name);
+      changeLists.addUnversionedFiles(list, [{ path: file }]);
+      await fsp.writeFile(path.join(repoRoot, file), `本地修改 ${file}\n`, "utf8");
+    }
+    const runtime: GitUpdatePreservingRuntime = {
+      repoRoot,
+      ctx: { action: "test", requestId: 1, gitPath: "git", userDataPath },
+      hasLocalChangesAsync: async () => true,
+      runGitExecAsync: (argv, timeoutMs) => gitExecAsync(repoRoot, argv, timeoutMs),
+      runGitSpawnAsync: (argv, timeoutMs, envPatch) => execGitAsync({ cwd: repoRoot, argv, timeoutMs, envPatch }),
+      emitProgress() {},
+      toGitErrorMessage: (res, fallback) => res.stderr || res.error || fallback,
+      isRebaseInProgressAsync: async () => false,
+      isMergeInProgressAsync: async () => false,
+      hasUnmergedFilesAsync: async () => false,
+    };
+
+    const saved = await saveLocalChangesForUpdateAsync(runtime, "test", "shelve");
+    if (!saved.ok || !saved.saved) throw new Error("未保存更改列表");
+    const shelves = [saved.saved, ...(saved.saved.additionalShelves || [])];
+    expect(shelves).toHaveLength(3);
+    const conflictRef = shelves.find((item) => item.message.includes("有同名文件"))?.ref;
+    expect(conflictRef).toBeTruthy();
+    expect(conflictRef).not.toBe(saved.saved.ref);
+    await fsp.writeFile(path.join(repoRoot, "b.txt"), "更新后出现的同名文件\n", "utf8");
+
+    const result = await restoreLocalChangesAfterUpdateAsync(runtime, saved.saved);
+
+    expect(result.ok).toBe(false);
+    expect(result.preservingState).toMatchObject({
+      status: "restore-failed",
+      savedChangesAction: { payload: { ref: conflictRef } },
+    });
+    expect(await readFileAsync(repoRoot, "a.txt")).toBe("本地修改 a.txt\n");
+    expect(await readFileAsync(repoRoot, "c.txt")).toBe("本地修改 c.txt\n");
+    expect(await readFileAsync(repoRoot, "b.txt")).toBe("更新后出现的同名文件\n");
+    for (const item of shelves) {
+      const shelfDir = getShelfDirectory(userDataPath, item.ref);
+      if (item.ref === conflictRef) expect((await fsp.stat(shelfDir)).isDirectory()).toBe(true);
+      else await expect(fsp.stat(shelfDir)).rejects.toMatchObject({ code: "ENOENT" });
+    }
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 });

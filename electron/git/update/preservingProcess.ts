@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
-// Git update preserving 流程参考 IntelliJ IDEA Community Edition / IntelliJ Platform 的 Apache-2.0 源码语义，并按本项目 Electron/TypeScript 架构重写。
+// 更新保护流程参考 IntelliJ Platform 的 Apache-2.0 源码语义，按本项目架构重写。
 
 import { GitFreezingProcess } from "../freeze/freezingProcess";
 import {
   adaptSingleRootSaverRuntime,
   GitChangesSaver,
+  type GitChangesSaverLoadResult,
   type GitChangesSaverRuntime,
 } from "./changeSaver";
 import {
@@ -177,16 +178,19 @@ function mergePreservingStatesIntoResult(args: {
       })
     : baseData.roots;
   const representativeSaved = pickSavedChangeForRepo(args.savedItems, baseData?.requestedRepoRoot || baseData?.repoRoot);
-  const representativeState = representativeSaved
+  const requestedState = representativeSaved
     ? args.statesByRoot.get(String(representativeSaved.repoRoot || "").trim()) || args.statesByRoot.values().next().value
     : args.statesByRoot.values().next().value;
+  const representativeState = requestedState?.status === "restore-failed"
+    ? requestedState
+    : [...args.statesByRoot.values()].find((state) => state.status === "restore-failed") || requestedState;
   return {
     ...args.result,
     data: {
       ...baseData,
       roots,
       savedLocalChanges: args.savedItems.length > 0 || baseData.savedLocalChanges === true || undefined,
-      restoredLocalChanges: representativeState?.status === "restored" ? true : baseData.restoredLocalChanges,
+      restoredLocalChanges: representativeState ? representativeState.status === "restored" : baseData.restoredLocalChanges,
       preservingState: representativeState,
       localChangesRestorePolicy: representativeState?.localChangesRestorePolicy || baseData.localChangesRestorePolicy,
       savedLocalChangesRef: representativeState?.savedLocalChangesRef || baseData.savedLocalChangesRef,
@@ -198,7 +202,7 @@ function mergePreservingStatesIntoResult(args: {
 }
 
 /**
- * 对齐 IDEA `GitPreservingProcess`，负责包裹保存/执行/恢复三阶段。
+ * 执行需要保护本地改动的操作，在操作前保存，并按结果决定是否恢复。
  */
 export class GitPreservingProcess {
   private readonly runtime: GitUpdatePreservingProcessRuntime;
@@ -331,17 +335,20 @@ export class GitPreservingProcess {
                 });
               } else {
                 const restoredRootSet = new Set(loadRes.restoredRoots);
-                const failedRootSet = new Set(loadRes.failedRoots);
+                const failedShelvesByRoot = new Map(loadRes.failedShelves?.map((item) => [String(item.repoRoot || "").trim(), item]));
                 const conflictRootSet = new Set(
                   (Array.isArray(loadRes.conflictRoots) ? loadRes.conflictRoots : [])
                     .map((item) => String(item || "").trim())
                     .filter(Boolean),
                 );
-                for (const saved of savedItems) {
-                  const repoRoot = String(saved.repoRoot || "").trim();
-                  const savedChangesAction = this.getSavedChangesAction(saved);
-                  const status = restoredRootSet.has(repoRoot) ? "restored" : "restore-failed";
-                  const policy = restoredRootSet.has(repoRoot) ? "restore" : "keep-saved";
+                for (const item of savedItems) {
+                  const repoRoot = String(item.repoRoot || "").trim();
+                  if (statesByRoot.has(repoRoot)) continue;
+                  const saved = failedShelvesByRoot.get(repoRoot) || item;
+                  if (restoredRootSet.has(repoRoot)) {
+                    statesByRoot.set(repoRoot, buildPreservingState(saved, "restored", "restore"));
+                    continue;
+                  }
                   const conflictResolverDialog = conflictRootSet.has(repoRoot)
                     ? buildRestoreConflictDialog(saved, repoRoot, this.operationTitle, this.destinationName)
                     : undefined;
@@ -350,24 +357,20 @@ export class GitPreservingProcess {
                     : undefined;
                   statesByRoot.set(repoRoot, buildPreservingState(
                     saved,
-                    status,
-                    policy,
-                    restoredRootSet.has(repoRoot)
-                      ? undefined
-                      : buildLocalChangesNotRestoredMessage(saved, "restore-failed", loadRes.error),
-                    restoredRootSet.has(repoRoot) ? undefined : "restore-failed",
+                    "restore-failed",
+                    "keep-saved",
+                    buildLocalChangesNotRestoredMessage(saved, "restore-failed", loadRes.error),
+                    "restore-failed",
                     {
-                      savedChangesAction,
+                      savedChangesAction: this.getSavedChangesAction(saved),
                       resolveConflictsAction,
                       conflictResolverDialog,
                     },
                   ));
-                  if (!failedRootSet.has(repoRoot) && !restoredRootSet.has(repoRoot))
-                    failedRootSet.add(repoRoot);
                 }
                 operationResult = mergePreservingStatesIntoResult({
                   result: operationResult,
-                  savedItems,
+                  savedItems: loadRes.failedShelves?.length ? loadRes.failedShelves : savedItems,
                   statesByRoot,
                   shouldRefresh: true,
                 });
@@ -388,10 +391,7 @@ export class GitPreservingProcess {
   /**
    * 执行一次性恢复保护，避免同一 preserving 过程重复 load。
    */
-  private async loadSavedChangesOnceAsync(): Promise<
-    | { ok: true; restoredRoots: string[] }
-    | { ok: false; error: string; failedRoots: string[]; restoredRoots: string[]; conflictRoots?: string[] }
-  > {
+  private async loadSavedChangesOnceAsync(): GitChangesSaverLoadResult {
     if (this.isLoaded)
       return { ok: true, restoredRoots: this.getSavedLocalChangesList().map((item) => String(item.repoRoot || "").trim()).filter(Boolean) };
     this.isLoaded = true;
@@ -460,9 +460,12 @@ export async function saveLocalChangesForUpdateAsync(
   );
   const saveRes = await saver.trySaveLocalChanges([runtime.repoRoot]);
   if (!saveRes.ok) return saveRes;
+  const [saved, ...additionalShelves] = saver.getSavedLocalChangesList();
   return {
     ok: true,
-    saved: saver.getSavedLocalChanges(),
+    saved: saved && additionalShelves.length > 0
+      ? { ...saved, additionalShelves: additionalShelves.map(({ ref, message, displayName }) => ({ ref, message, displayName })) }
+      : saved || null,
   };
 }
 
@@ -499,20 +502,25 @@ export async function restoreLocalChangesAfterUpdateAsync(
 > {
   if (!saved) return { ok: true };
   const saver = GitChangesSaver.create(adaptSingleRootSaverRuntime(runtime as any), saved.saveChangesPolicy);
-  saver.rehydrateSavedLocalChanges([saved]);
-  const restoreRes = await saver.loadLocalChangesAsync(saved);
+  const repoRoot = saved.repoRoot || runtime.repoRoot;
+  saver.rehydrateSavedLocalChanges([
+    { ...saved, repoRoot },
+    ...(saved.additionalShelves || []).map((shelf) => ({ ...shelf, repoRoot, saveChangesPolicy: saved.saveChangesPolicy })),
+  ]);
+  const restoreRes = await saver.load();
   if (!restoreRes.ok) {
+    const remaining = restoreRes.failedShelves?.[0] || saved;
     const conflictResolverDialog = Array.isArray(restoreRes.conflictRoots) && restoreRes.conflictRoots.length > 0
-      ? buildRestoreConflictDialog(saved, restoreRes.conflictRoots[0] || String(saved.repoRoot || "").trim() || runtime.repoRoot)
+      ? buildRestoreConflictDialog(remaining, restoreRes.conflictRoots[0] || String(remaining.repoRoot || "").trim() || runtime.repoRoot)
       : undefined;
     const preservingState = buildPreservingState(
-      saved,
+      remaining,
       "restore-failed",
       "keep-saved",
-      buildLocalChangesNotRestoredMessage(saved, "restore-failed", restoreRes.error),
+      buildLocalChangesNotRestoredMessage(remaining, "restore-failed", restoreRes.error),
       "restore-failed",
       {
-        savedChangesAction: saver.getSavedChangesAction(saved) || buildSavedChangesAction(saved),
+        savedChangesAction: saver.getSavedChangesAction(remaining) || buildSavedChangesAction(remaining),
         resolveConflictsAction: conflictResolverDialog ? buildResolveConflictsAction(conflictResolverDialog) : undefined,
         conflictResolverDialog,
       },

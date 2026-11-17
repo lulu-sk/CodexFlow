@@ -450,6 +450,7 @@ describe("统一搁置平台", () => {
     const saver = new VcsShelveChangesSaver(runtime, "backup", "manual");
     const layeredPath = path.join(repoRoot, "layered.txt");
     const collisionPath = path.join(repoRoot, "collision.txt");
+    const independentPath = path.join(repoRoot, "independent.txt");
     const base = "top\n1\n2\n3\n4\n5\n6\n7\n8\nbottom\n";
     const staged = base.replace("top", "staged top");
     const worktree = staged.replace("bottom", "working bottom");
@@ -461,14 +462,18 @@ describe("统一搁置平台", () => {
     await gitMustAsync(repoRoot, ["add", "tracked.txt", "layered.txt"]);
     await fsp.writeFile(layeredPath, worktree);
     await fsp.writeFile(collisionPath, "saved C\n");
+    await fsp.writeFile(independentPath, "saved D\n");
 
-    await saver.saveSelection(repoRoot, { selectedPaths: ["tracked.txt", "layered.txt", "collision.txt"] });
+    await saver.saveSelection(repoRoot, { selectedPaths: ["tracked.txt", "layered.txt", "collision.txt", "independent.txt"] });
     const [saved] = await manager.listShelvedChangeListsAsync();
     await fsp.writeFile(collisionPath, "other C\n");
-    const first = await manager.unshelveChangeListAsync(saved!.ref, { selectedPaths: ["tracked.txt", "collision.txt"] });
+    const first = await manager.unshelveChangeListAsync(saved!.ref, { selectedPaths: ["tracked.txt", "collision.txt", "independent.txt"] });
     expect(first.ok).toBe(false);
     expect(await gitMustAsync(repoRoot, ["show", ":tracked.txt"])).toBe("staged A\n");
     expect(await gitMustAsync(repoRoot, ["show", ":layered.txt"])).toBe(base);
+    expect(await fsp.readFile(collisionPath, "utf8")).toBe("other C\n");
+    expect(await fsp.readFile(independentPath, "utf8")).toBe("saved D\n");
+    expect((await manager.listShelvedChangeListsAsync())[0]?.paths.sort()).toEqual(["collision.txt", "layered.txt"]);
 
     await fsp.unlink(collisionPath);
     const retry = await manager.unshelveChangeListAsync(saved!.ref, { selectedPaths: ["layered.txt", "collision.txt"] });
@@ -567,5 +572,30 @@ describe("统一搁置平台", () => {
     expect(restoreRes.ok).toBe(true);
     expect((await fsp.readFile(path.join(ctx.repoRoot, "tracked.txt"), "utf8")).replace(/\r\n/g, "\n")).toBe("base\nimported line\n");
     expect(await manager.listShelvedChangeListsAsync({ source: "manual" })).toHaveLength(0);
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("导入的重命名补丁经三方合并后，新旧路径均不应被暂存", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("import-rename");
+    const manager = new ShelveChangesManager(createShelfRuntime(repoRoot, userDataPath));
+    const source = path.join(repoRoot, "tracked.txt");
+    const renamed = path.join(repoRoot, "renamed.txt");
+    const patchPath = path.join(path.dirname(repoRoot), "rename.patch");
+    const base = "a\nb\nc\nd\ne\nf\ng\nh\ni\nj\nk\nl\n";
+    await fsp.writeFile(source, base);
+    await gitMustAsync(repoRoot, ["commit", "-am", "rename base"]);
+    await gitMustAsync(repoRoot, ["mv", "tracked.txt", "renamed.txt"]);
+    await fsp.writeFile(renamed, base.replace("b\n", "local\n"));
+    await gitMustAsync(repoRoot, ["add", "renamed.txt"]);
+    await gitMustAsync(repoRoot, ["diff", "--cached", "--find-renames", "--full-index", `--output=${patchPath}`]);
+    await gitMustAsync(repoRoot, ["restore", "--source=HEAD", "--staged", "--worktree", "--", "tracked.txt", "renamed.txt"]);
+    await fsp.writeFile(source, base.replace("d\n", "remote\n"));
+    await gitMustAsync(repoRoot, ["commit", "-am", "remote context change"]);
+
+    const { imported } = await manager.importPatchFilesAsync([patchPath]);
+    expect(imported).toHaveLength(1);
+    expect(await manager.unshelveChangeListAsync(imported[0]!.ref)).toEqual({ ok: true });
+    expect(await gitMustAsync(repoRoot, ["diff", "--cached", "--name-only"])).toBe("");
+    expect(await gitMustAsync(repoRoot, ["status", "--porcelain"])).toBe(" D tracked.txt\n?? renamed.txt\n");
+    expect((await fsp.readFile(renamed, "utf8")).replace(/\r\n/g, "\n")).toContain("local\nc\nremote\n");
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 });

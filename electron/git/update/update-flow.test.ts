@@ -352,6 +352,57 @@ describe("update flow alignment", () => {
   );
 
   it(
+    "单仓变基拉取：搁置恢复遇到冲突时，应恢复其余文件并只保留冲突项",
+    async () => {
+      const base = "remote base\nkeep\nlocal base\n";
+      const ctx = await createTrackedClonePairAsync("rebase-shelve-partial", {
+        initialFiles: [
+          { path: "conflict.txt", content: "base\n" },
+          { path: "working.txt", content: base },
+        ],
+      });
+      try {
+        await writeAndCommitAsync(ctx.localRepo, "local-commit.txt", "local commit\n", "local: commit");
+        await fsp.writeFile(path.join(ctx.localRepo, "conflict.txt"), "local rewrite\n", "utf8");
+        await fsp.writeFile(path.join(ctx.localRepo, "working.txt"), base.replace("local base", "local edit"), "utf8");
+        await fsp.writeFile(path.join(ctx.localRepo, "untracked.txt"), "local untracked\n", "utf8");
+        await writeAndCommitAsync(ctx.otherRepo, "conflict.txt", "remote rewrite\n", "remote: conflict");
+        const remoteWorking = base.replace("remote base", "remote edit");
+        const upstream = await writeAndCommitAsync(ctx.otherRepo, "working.txt", remoteWorking, "remote: edit");
+        await gitAsync(ctx.otherRepo, ["push"]);
+
+        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {
+          updateMethod: "rebase",
+          saveChangesPolicy: "shelve",
+        });
+        expect(res.ok, res.error).toBe(true);
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD^"])).trim()).toBe(upstream);
+        expect(await readFileAsync(ctx.localRepo, "working.txt")).toBe(remoteWorking.replace("local base", "local edit"));
+        expect(await gitAsync(ctx.localRepo, ["show", ":working.txt"])).toBe(remoteWorking);
+        expect(await readFileAsync(ctx.localRepo, "untracked.txt")).toBe("local untracked\n");
+        expect(await gitAsync(ctx.localRepo, ["ls-files", "--", "untracked.txt"])).toBe("");
+
+        const state = res.data?.preservingState;
+        expect(state?.status).toBe("restore-failed");
+        const shelves = await dispatchAsync(ctx.userDataPath, "shelf.list", ctx.localRepo);
+        expect(shelves.data?.items).toEqual([expect.objectContaining({
+          ref: state?.savedLocalChangesRef,
+          state: "restore-failed",
+          paths: ["conflict.txt"],
+        })]);
+        const backup = await dispatchAsync(ctx.userDataPath, "diff.patch", ctx.localRepo, {
+          mode: "shelf", path: "conflict.txt", shelfRef: state?.savedLocalChangesRef,
+        });
+        expect(backup.ok, backup.error).toBe(true);
+        expect(backup.data?.patch).toContain("+local rewrite");
+      } finally {
+        await cleanupAsync(ctx.cleanupPaths);
+      }
+    },
+    { timeout: 120_000 },
+  );
+
+  it(
     "单仓 Merge：shelve 恢复遇到更新后已存在的同内容文件时，应视为恢复成功",
     async () => {
       const ctx = await createTrackedClonePairAsync("merge-shelve-same-content", {
@@ -412,7 +463,11 @@ describe("update flow alignment", () => {
           const savedRef = res.data?.preservingState?.savedLocalChangesRef;
           expect(savedRef).toMatch(/^shelf@\{/);
           expect(await fsp.readFile(path.join(ctx.localRepo, "new.bin"))).toEqual(Buffer.from([0, 1, 3]));
-          expect(await gitAsync(ctx.localRepo, ["diff", "--cached", "--name-only"])).toBe("");
+          expect((await gitAsync(ctx.localRepo, ["diff", "--cached", "--name-only"])).trim()).toBe("staged.txt");
+          expect((await gitAsync(ctx.localRepo, ["diff", "--name-only"])).trim()).toBe("shared.txt");
+          expect(await readFileAsync(ctx.localRepo, "shared.txt")).toBe("remote edit\nkeep\nlocal edit\n");
+          const shelves = await dispatchAsync(ctx.userDataPath, "shelf.list", ctx.localRepo);
+          expect(shelves.data?.items).toEqual([expect.objectContaining({ ref: savedRef, paths: ["new.bin"] })]);
 
           await fsp.writeFile(path.join(ctx.localRepo, "new.bin"), expectedBinary);
           const restored = await dispatchAsync(ctx.userDataPath, "shelf.restore", ctx.localRepo, { ref: savedRef });

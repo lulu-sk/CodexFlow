@@ -5,6 +5,7 @@ import { createHash } from "node:crypto";
 import { constants as fsConstants, promises as fsp } from "node:fs";
 import path from "node:path";
 import { ChangeListManagerEx } from "../changelists";
+import { toFsPathKey } from "../pathKey";
 import type {
   GitShelfManagerRuntime,
   GitShelveRestoreOptions,
@@ -21,8 +22,11 @@ export type GitSystemUnshelveResult =
       ok: false;
       error: string;
       conflictRepoRoots?: string[];
+      failedRepoRoots: string[];
       restoreProgress: NonNullable<GitShelvedChangeListMetadata["restoreProgress"]>;
     };
+
+type ShelfPathRestoreResult = { appliedPaths: string[]; error?: string };
 
 /**
  * 确保目标目录存在，供恢复未跟踪文件时安全创建父目录。
@@ -117,18 +121,14 @@ function buildRootDirectoryName(repoRoot: string): string {
 }
 
 /**
- * 读取指定仓库当前的未合并文件列表，供 `doSystemUnshelve` 识别冲突恢复场景。
+ * 读取未合并路径，避免继续向同一文件叠加补丁。
  */
 async function listUnmergedPathsAsync(
   runtime: Pick<GitShelfManagerRuntime, "runGitExecAsync">,
   repoRoot: string,
-): Promise<string[]> {
-  const res = await runtime.runGitExecAsync(repoRoot, ["diff", "--name-only", "--diff-filter=U"], 10_000);
-  if (!res.ok) return [];
-  return String(res.stdout || "")
-    .split(/\r?\n/)
-    .map((item) => String(item || "").trim().replace(/\\/g, "/"))
-    .filter(Boolean);
+): Promise<Set<string> | undefined> {
+  const res = await runtime.runGitExecAsync(repoRoot, ["diff", "--name-only", "--diff-filter=U", "-z"], 10_000);
+  return res.ok ? new Set(res.stdout.split("\0").filter(Boolean)) : undefined;
 }
 
 /**
@@ -151,30 +151,25 @@ function selectPendingShelfPaths(paths: string[], selected: Set<string>, applied
 }
 
 /**
- * 找出内容已和补丁一致的未跟踪文件，供恢复暂存区时保留现有文件。
+ * 确认目标是内容已与补丁一致的未跟踪文件，恢复时只补暂存记录。
  */
-async function findAlreadyPresentPatchPathsAsync(
+async function isAlreadyPresentPatchAsync(
   runtime: GitShelfManagerRuntime,
   repoRoot: string,
   patchPath: string,
-  includedPaths: string[],
-): Promise<Set<string>> {
+  filePath: string,
+): Promise<boolean> {
   const untracked = await runtime.runGitExecAsync(
     repoRoot,
-    ["--literal-pathspecs", "ls-files", "--others", "-z", "--", ...includedPaths],
+    ["--literal-pathspecs", "ls-files", "--others", "-z", "--", filePath],
     30_000,
   );
-  const untrackedPaths = new Set(untracked.ok ? untracked.stdout.split("\0") : []);
-  const alreadyPresent = new Set<string>();
-  for (const filePath of includedPaths) {
-    if (!untrackedPaths.has(filePath)) continue;
-    const args = ["--whitespace=nowarn", patchIncludeArg(filePath), patchPath];
-    const reverseCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--reverse", "--check", ...args], 180_000);
-    if (!reverseCheck.ok) continue;
-    const indexCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--cached", "--check", ...args], 180_000);
-    if (indexCheck.ok) alreadyPresent.add(filePath);
-  }
-  return alreadyPresent;
+  if (!untracked.ok || !untracked.stdout.split("\0").includes(filePath)) return false;
+  const args = ["--whitespace=nowarn", patchIncludeArg(filePath), patchPath];
+  const reverseCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--reverse", "--check", ...args], 180_000);
+  if (!reverseCheck.ok) return false;
+  const indexCheck = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--cached", "--check", ...args], 180_000);
+  return indexCheck.ok;
 }
 
 /**
@@ -192,17 +187,81 @@ export async function listApplicableShelfPatchPathsAsync(
   repoRoot: string,
   patchPath: string,
   includedPaths: string[] = [],
-): Promise<{ ok: true; paths: Set<string> } | { ok: false; error: string }> {
+  reverse = false,
+): Promise<{ ok: true; paths: Set<string>; orderedPaths: string[] } | { ok: false; error: string }> {
   const res = await runtime.runGitExecAsync(
-    repoRoot, ["apply", "--numstat", "-z", ...includedPaths.map(patchIncludeArg), patchPath], 30_000,
+    repoRoot, ["apply", "--numstat", "-z", ...(reverse ? ["--reverse"] : []), ...includedPaths.map(patchIncludeArg), patchPath], 30_000,
   );
   if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, "读取搁置补丁路径失败") };
-  const paths = res.stdout.split("\0").filter(Boolean).map((line) => line.replace(/^[^\t]+\t[^\t]+\t/, ""));
-  return { ok: true, paths: new Set(paths) };
+  const orderedPaths = res.stdout.split("\0").filter(Boolean).map((line) => line.replace(/^[^\t]+\t[^\t]+\t/, ""));
+  return { ok: true, paths: new Set(orderedPaths), orderedPaths };
 }
 
 /**
- * 分别恢复暂存区与工作区补丁，保持原有的暂存状态。
+ * Git 反向应用时会倒序处理补丁，据此配对重命名前后的路径。
+ */
+async function readShelfPatchOldPathsAsync(
+  runtime: GitShelfManagerRuntime,
+  repoRoot: string,
+  patchPath: string,
+): Promise<{ ok: true; paths: Map<string, Set<string>> } | { ok: false; error: string }> {
+  const [after, before] = await Promise.all([
+    listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath),
+    listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, [], true),
+  ]);
+  if (!after.ok) return after;
+  if (!before.ok) return before;
+  if (after.orderedPaths.length !== before.orderedPaths.length)
+    return { ok: false, error: "无法核对搁置补丁中的原始路径" };
+  const paths = new Map<string, Set<string>>();
+  for (const [index, afterPath] of after.orderedPaths.entries()) {
+    const beforePaths = paths.get(afterPath) || new Set<string>();
+    beforePaths.add(before.orderedPaths.at(-index - 1)!);
+    paths.set(afterPath, beforePaths);
+  }
+  return { ok: true, paths };
+}
+
+/**
+ * 工作区三方应用会写入暂存区；合并成功后只还原该路径原先的暂存条目。
+ */
+async function applyWorktreePatchThreeWayAsync(
+  runtime: GitShelfManagerRuntime,
+  repoRoot: string,
+  filePaths: string[],
+  applyArgs: string[],
+  fallback: string,
+): Promise<{ ok: true } | { ok: false; error: string }> {
+  const index = await runtime.runGitExecAsync(
+    repoRoot, ["--literal-pathspecs", "ls-files", "--stage", "-z", "--", ...filePaths], 30_000,
+  );
+  if (!index.ok) return { ok: false, error: runtime.toGitErrorMessage(index, fallback) };
+  const entries = new Map<string, string>();
+  for (const line of index.stdout.split("\0").filter(Boolean)) {
+    const entry = /^([0-7]+) ([a-f0-9]+) 0\t/.exec(line);
+    const filePath = entry ? line.slice(entry[0].length) : "";
+    if (!entry || !filePaths.includes(filePath))
+      return { ok: false, error: `${fallback}：无法确认 ${filePaths[0]} 的暂存状态` };
+    entries.set(filePath, `${entry[1]},${entry[2]},${filePath}`);
+  }
+
+  const merged = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--3way", ...applyArgs], 180_000);
+  if (!merged.ok) return { ok: false, error: runtime.toGitErrorMessage(merged, fallback) };
+  for (const filePath of filePaths) {
+    const entry = entries.get(filePath);
+    const restored = await runtime.runGitSpawnAsync(repoRoot, entry
+      ? ["update-index", "--add", "--cacheinfo", entry]
+      : ["update-index", "--force-remove", "--", filePath], 30_000);
+    if (!restored.ok) return {
+      ok: false,
+      error: `${filePath} 已合并，但原暂存状态未能恢复：${runtime.toGitErrorMessage(restored, fallback)}`,
+    };
+  }
+  return { ok: true };
+}
+
+/**
+ * 先批量应用；补丁不兼容时拆分，隔离需要三方合并的文件。
  */
 async function applyShelvedPatchAsync(
   runtime: GitShelfManagerRuntime,
@@ -210,55 +269,64 @@ async function applyShelvedPatchAsync(
   patchPath: string,
   withIndex: boolean,
   fallback: string,
-  includedPaths?: string[],
-): Promise<{ ok: true } | { ok: false; error: string }> {
-  const normalizedIncludedPaths = Array.from(new Set(
-    (Array.isArray(includedPaths) ? includedPaths : [])
-      .map((item) => String(item || "").trim().replace(/\\/g, "/"))
-      .filter(Boolean),
-  ));
-  if (normalizedIncludedPaths.length <= 0) return { ok: true };
-  const parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, normalizedIncludedPaths);
-  if (!parsed.ok) return parsed;
-  if (parsed.paths.size !== normalizedIncludedPaths.length || normalizedIncludedPaths.some((item) => !parsed.paths.has(item)))
-    return { ok: false, error: `${fallback}：补丁与文件清单不一致，已保留搁置记录` };
-  const applyArgs = ["--whitespace=nowarn", ...normalizedIncludedPaths.map(patchIncludeArg), patchPath];
-  if (withIndex) {
-    const alreadyPresent = await findAlreadyPresentPatchPathsAsync(runtime, repoRoot, patchPath, normalizedIncludedPaths);
-    const remaining = normalizedIncludedPaths.filter((item) => !alreadyPresent.has(item));
-    if (remaining.length > 0) {
-      const res = await runtime.runGitSpawnAsync(
-        repoRoot,
-        ["apply", "--3way", "--index", "--whitespace=nowarn", ...remaining.map(patchIncludeArg), patchPath],
-        180_000,
-      );
-      if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, fallback) };
-    }
-    if (alreadyPresent.size > 0) {
-      const res = await runtime.runGitSpawnAsync(
-        repoRoot,
-        ["apply", "--cached", "--whitespace=nowarn", ...Array.from(alreadyPresent, patchIncludeArg), patchPath],
-        180_000,
-      );
-      if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, fallback) };
-    }
-  } else {
-    const direct = await runtime.runGitSpawnAsync(repoRoot, ["apply", ...applyArgs], 180_000);
-    if (direct.ok) return { ok: true };
+  includedPaths: string[],
+): Promise<ShelfPathRestoreResult> {
+  const appliedPaths: string[] = [];
+  if (includedPaths.length === 0) return { appliedPaths };
+  const parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, includedPaths);
+  if (!parsed.ok) return { appliedPaths, error: parsed.error };
+  const included = new Set(includedPaths);
+  const mismatch = `${fallback}：补丁与文件清单不一致，已保留搁置记录`;
+  if ([...parsed.paths].some((item) => !included.has(item))) return { appliedPaths, error: mismatch };
+  let error = parsed.paths.size !== included.size ? mismatch : undefined;
+  let oldPaths: Awaited<ReturnType<typeof readShelfPatchOldPathsAsync>> | undefined;
 
-    // 三方应用会写入暂存区；按路径重置暂存内容，避免触发检出钩子。
-    const indexTree = await runtime.runGitSpawnAsync(repoRoot, ["write-tree"], 180_000);
-    if (!indexTree.ok) return { ok: false, error: runtime.toGitErrorMessage(indexTree, fallback) };
-    const merged = await runtime.runGitSpawnAsync(repoRoot, ["apply", "--3way", ...applyArgs], 180_000);
-    if (!merged.ok) return { ok: false, error: runtime.toGitErrorMessage(merged, fallback) };
-    const restoredIndex = await runtime.runGitSpawnAsync(
-      repoRoot,
-      ["--literal-pathspecs", "reset", "--quiet", indexTree.stdout.trim(), "--", ...normalizedIncludedPaths],
-      180_000,
-    );
-    if (!restoredIndex.ok) return { ok: false, error: runtime.toGitErrorMessage(restoredIndex, fallback) };
+  /** 应用当前批次，只有 Git 拒绝补丁时才缩小范围重试。 */
+  async function applyBatchAsync(paths: string[]): Promise<void> {
+    if (paths.length === 0) return;
+    const applyArgs = ["--whitespace=nowarn", ...paths.map(patchIncludeArg), patchPath];
+    const direct = await runtime.runGitSpawnAsync(repoRoot, ["apply", ...(withIndex ? ["--index"] : []), ...applyArgs], 180_000);
+    if (direct.ok) {
+      appliedPaths.push(...paths);
+      return;
+    }
+    if (direct.exitCode !== 1) {
+      error ??= runtime.toGitErrorMessage(direct, fallback);
+      return;
+    }
+    if (paths.length > 1) {
+      const middle = Math.floor(paths.length / 2);
+      await applyBatchAsync(paths.slice(0, middle));
+      await applyBatchAsync(paths.slice(middle));
+      return;
+    }
+    const filePath = paths[0]!;
+    if (withIndex) {
+      const alreadyPresent = await isAlreadyPresentPatchAsync(runtime, repoRoot, patchPath, filePath);
+      const args = alreadyPresent ? ["--cached"] : ["--3way", "--index"];
+      const merged = await runtime.runGitSpawnAsync(repoRoot, ["apply", ...args, ...applyArgs], 180_000);
+      if (!merged.ok) {
+        error ??= runtime.toGitErrorMessage(merged, fallback);
+        return;
+      }
+    } else {
+      oldPaths ??= await readShelfPatchOldPathsAsync(runtime, repoRoot, patchPath);
+      if (!oldPaths.ok) {
+        error ??= oldPaths.error;
+        return;
+      }
+      const affectedPaths = new Set([filePath, ...(oldPaths.paths.get(filePath) || [])]);
+      const merged = await applyWorktreePatchThreeWayAsync(runtime, repoRoot, [...affectedPaths], applyArgs, fallback);
+      if (!merged.ok) {
+        error ??= merged.error;
+        return;
+      }
+    }
+    appliedPaths.push(filePath);
   }
-  return { ok: true };
+
+  await applyBatchAsync(includedPaths.filter((item) => parsed.paths.has(item)));
+  return { appliedPaths, error };
 }
 
 /**
@@ -268,27 +336,29 @@ async function restoreShelvedUntrackedFilesAsync(
   repoRoot: string,
   rootDir: string,
   rootEntry: GitShelvedRootEntry,
-  selectedPathSet?: Set<string>,
-): Promise<{ ok: true } | { ok: false; error: string }> {
+  selectedPathSet: Set<string>,
+): Promise<ShelfPathRestoreResult> {
+  const appliedPaths: string[] = [];
+  let error: string | undefined;
   for (const file of rootEntry.untrackedFiles) {
     const relativePath = String(file.relativePath || "").trim().replace(/\\/g, "/");
-    if (!relativePath) continue;
-    if (selectedPathSet && selectedPathSet.size > 0 && !selectedPathSet.has(relativePath))
-      continue;
+    if (!selectedPathSet.has(relativePath)) continue;
     const sourcePath = path.join(rootDir, file.storagePath);
     const targetPath = path.join(repoRoot, relativePath);
     try {
       await checkUntrackedTargetParentsAsync(repoRoot, targetPath);
       if (await pathExistsAsync(targetPath)) {
-        if (await hasSameStoredPathContentAsync(sourcePath, targetPath)) continue;
-        return { ok: false, error: `恢复 ${relativePath} 失败：目标路径已存在同名文件，且内容不同` };
+        if (!(await hasSameStoredPathContentAsync(sourcePath, targetPath)))
+          throw new Error("目标路径已存在同名文件，且内容不同");
+      } else {
+        await restoreStoredUntrackedPathAsync(sourcePath, targetPath);
       }
-      await restoreStoredUntrackedPathAsync(sourcePath, targetPath);
-    } catch (error) {
-      return { ok: false, error: `恢复 ${relativePath} 失败：${String((error as Error)?.message || error)}` };
+      appliedPaths.push(relativePath);
+    } catch (cause) {
+      error ??= `恢复 ${relativePath} 失败：${String((cause as Error)?.message || cause)}`;
     }
   }
-  return { ok: true };
+  return { appliedPaths, error };
 }
 
 /**
@@ -297,9 +367,14 @@ async function restoreShelvedUntrackedFilesAsync(
 function restoreChangeListSnapshots(
   snapshots: GitShelvedChangeListMetadata["changeListSnapshots"],
   userDataPath: string,
+  restored: Map<string, Set<string>>,
 ): void {
-  for (const snapshot of snapshots || [])
-    new ChangeListManagerEx({ userDataPath, repoRoot: snapshot.repoRoot }).restoreSnapshot(snapshot);
+  for (const snapshot of snapshots || []) {
+    const paths = restored.get(toFsPathKey(snapshot.repoRoot));
+    if (!paths?.size) continue;
+    const fileToList = Object.fromEntries(Object.entries(snapshot.fileToList || {}).filter(([filePath]) => paths.has(filePath)));
+    new ChangeListManagerEx({ userDataPath, repoRoot: snapshot.repoRoot }).restoreSnapshot({ ...snapshot, fileToList });
+  }
 }
 
 /**
@@ -313,19 +388,21 @@ export async function doSystemUnshelveAsync(
   options?: GitShelveRestoreOptions,
 ): Promise<GitSystemUnshelveResult> {
   const repoProgress = { ...(metadata.restoreProgress?.repoProgress || {}) };
-  let targetPaths: string[] = [];
+  const restored = new Map<string, Set<string>>();
+  const failedRepoRoots = new Set<string>();
+  const conflictRepoRoots = new Set<string>();
+  let error: string | undefined;
   const selectedPathSet = normalizeRestoreSelectedPaths(options?.selectedPaths);
 
   for (const rootEntry of metadata.roots) {
-    const rootDir = path.join(shelfDir, "roots", buildRootDirectoryName(rootEntry.repoRoot));
-    const currentRootProgress = { ...(repoProgress[rootEntry.repoRoot] || {}) };
+    const { repoRoot } = rootEntry;
+    const rootDir = path.join(shelfDir, "roots", buildRootDirectoryName(repoRoot));
+    const currentRootProgress = { ...(repoProgress[repoRoot] || {}) };
     if (rootEntry.hasIndexPatch !== (rootEntry.indexPaths.length > 0)
         || rootEntry.hasWorktreePatch !== (rootEntry.worktreePaths.length > 0)) {
-      return {
-        ok: false,
-        error: "搁置补丁与文件清单不一致，已保留搁置记录",
-        restoreProgress: { repoProgress },
-      };
+      error ??= "搁置补丁与文件清单不一致，已保留搁置记录";
+      failedRepoRoots.add(repoRoot);
+      continue;
     }
     const targetedIndexPaths = selectPendingShelfPaths(rootEntry.indexPaths, selectedPathSet, currentRootProgress.indexPaths);
     const targetedWorktreePaths = selectPendingShelfPaths(rootEntry.worktreePaths, selectedPathSet, currentRootProgress.worktreePaths);
@@ -333,97 +410,56 @@ export async function doSystemUnshelveAsync(
       rootEntry.untrackedFiles.map((item) => item.relativePath), selectedPathSet, currentRootProgress.untrackedPaths,
     );
 
-    if (targetedIndexPaths.length > 0) {
-      const applyRes = await applyShelvedPatchAsync(
-        runtime,
-        rootEntry.repoRoot,
-        path.join(rootDir, "index.patch"),
-        true,
-        "恢复已暂存改动失败",
-        targetedIndexPaths,
-      );
-      if (!applyRes.ok) {
-        const conflictRepoRoots = (await listUnmergedPathsAsync(runtime, rootEntry.repoRoot)).length > 0
-          ? [rootEntry.repoRoot]
-          : undefined;
-        return {
-          ok: false,
-          error: applyRes.error,
-          conflictRepoRoots,
-          restoreProgress: {
-            ...(metadata.restoreProgress || {}),
-            repoProgress,
-          },
-        };
+    const trackedPaths = new Set([...targetedIndexPaths, ...targetedWorktreePaths]);
+    const unmerged = trackedPaths.size > 0 ? await listUnmergedPathsAsync(runtime, repoRoot) : new Set<string>();
+    let rootError: string | undefined;
+    if (!unmerged) {
+      rootError = "无法读取当前冲突状态，已保留未恢复的补丁";
+    } else {
+      const existingConflict = [...unmerged].find((item) => trackedPaths.has(item));
+      if (existingConflict) {
+        rootError = `请先处理 ${existingConflict} 的冲突`;
+        conflictRepoRoots.add(repoRoot);
       }
-      currentRootProgress.indexPaths = [...(currentRootProgress.indexPaths || []), ...targetedIndexPaths];
-      repoProgress[rootEntry.repoRoot] = currentRootProgress;
     }
-
-    if (targetedWorktreePaths.length > 0) {
-      const applyRes = await applyShelvedPatchAsync(
-        runtime,
-        rootEntry.repoRoot,
-        path.join(rootDir, "worktree.patch"),
-        false,
-        "恢复工作区改动失败",
-        targetedWorktreePaths,
-      );
-      if (!applyRes.ok) {
-        const conflictRepoRoots = (await listUnmergedPathsAsync(runtime, rootEntry.repoRoot)).length > 0
-          ? [rootEntry.repoRoot]
-          : undefined;
-        return {
-          ok: false,
-          error: applyRes.error,
-          conflictRepoRoots,
-          restoreProgress: {
-            ...(metadata.restoreProgress || {}),
-            repoProgress,
-          },
-        };
-      }
-      currentRootProgress.worktreePaths = [...(currentRootProgress.worktreePaths || []), ...targetedWorktreePaths];
-      repoProgress[rootEntry.repoRoot] = currentRootProgress;
+    const index = await applyShelvedPatchAsync(runtime, repoRoot, path.join(rootDir, "index.patch"), true,
+      "恢复已暂存改动失败", unmerged ? targetedIndexPaths.filter((item) => !unmerged.has(item)) : []);
+    const appliedIndex = new Set(index.appliedPaths);
+    // 工作区补丁依赖同路径的暂存补丁，只跳过前一层还没应用的路径。
+    const pendingIndex = new Set(targetedIndexPaths.filter((item) => !appliedIndex.has(item)));
+    const worktree = await applyShelvedPatchAsync(runtime, repoRoot, path.join(rootDir, "worktree.patch"), false,
+      "恢复工作区改动失败", unmerged ? targetedWorktreePaths.filter((item) => !unmerged.has(item) && !pendingIndex.has(item)) : []);
+    if (index.error || worktree.error) {
+      const conflicts = await listUnmergedPathsAsync(runtime, repoRoot);
+      if (conflicts && [...conflicts].some((item) => trackedPaths.has(item))) conflictRepoRoots.add(repoRoot);
     }
-
-    if (targetedUntrackedPaths.length > 0) {
-      const untrackedRes = await restoreShelvedUntrackedFilesAsync(rootEntry.repoRoot, rootDir, rootEntry, new Set(targetedUntrackedPaths));
-      if (!untrackedRes.ok) {
-        return {
-          ok: false,
-          error: untrackedRes.error,
-          restoreProgress: {
-            ...(metadata.restoreProgress || {}),
-            repoProgress,
-          },
-        };
-      }
-      currentRootProgress.untrackedPaths = [...(currentRootProgress.untrackedPaths || []), ...targetedUntrackedPaths];
-      repoProgress[rootEntry.repoRoot] = currentRootProgress;
+    const untracked = await restoreShelvedUntrackedFilesAsync(repoRoot, rootDir, rootEntry, new Set(targetedUntrackedPaths));
+    rootError ??= index.error ?? worktree.error ?? untracked.error;
+    if (rootError) {
+      error ??= rootError;
+      failedRepoRoots.add(repoRoot);
     }
-
-    if (rootEntry.repoRoot === runtime.repoRoot) {
-      targetPaths = Array.from(new Set([
-        ...(currentRootProgress.indexPaths || []),
-        ...(currentRootProgress.worktreePaths || []),
-        ...(currentRootProgress.untrackedPaths || []),
-      ])).filter((item) => selectedPathSet.size === 0 || selectedPathSet.has(item));
-    }
+    const paths = new Set([...index.appliedPaths, ...worktree.appliedPaths, ...untracked.appliedPaths]);
+    if (paths.size === 0) continue;
+    restored.set(toFsPathKey(repoRoot), paths);
+    repoProgress[repoRoot] = {
+      indexPaths: [...(currentRootProgress.indexPaths || []), ...index.appliedPaths],
+      worktreePaths: [...(currentRootProgress.worktreePaths || []), ...worktree.appliedPaths],
+      untrackedPaths: [...(currentRootProgress.untrackedPaths || []), ...untracked.appliedPaths],
+    };
   }
 
-  restoreChangeListSnapshots(metadata.changeListSnapshots, userDataPath);
+  restoreChangeListSnapshots(metadata.changeListSnapshots, userDataPath, restored);
   const targetChangeListId = String(options?.targetChangeListId || "").trim();
-  if (targetChangeListId) {
-    if (targetPaths.length > 0) {
-      new ChangeListManagerEx({ userDataPath, repoRoot: runtime.repoRoot }).moveFilesToChangeList(targetPaths, targetChangeListId);
-    }
-  }
-  return {
-    ok: true,
-    restoreProgress: {
-      repoProgress,
-      changeListsRestored: true,
-    },
-  };
+  const targetPaths = restored.get(toFsPathKey(runtime.repoRoot));
+  if (targetChangeListId && targetPaths?.size)
+    new ChangeListManagerEx({ userDataPath, repoRoot: runtime.repoRoot }).moveFilesToChangeList([...targetPaths], targetChangeListId);
+  const restoreProgress = { repoProgress };
+  return error ? {
+    ok: false,
+    error: restored.size > 0 ? `已恢复可应用的改动，剩余改动仍保留在搁置中。\n${error}` : error,
+    conflictRepoRoots: conflictRepoRoots.size > 0 ? [...conflictRepoRoots] : undefined,
+    failedRepoRoots: [...failedRepoRoots],
+    restoreProgress,
+  } : { ok: true, restoreProgress };
 }
