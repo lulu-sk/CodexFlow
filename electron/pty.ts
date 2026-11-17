@@ -509,6 +509,12 @@ export class PTYManager {
     return buf.readTail(maxChars);
   }
 
+  /** 先分发已合并的输出，再取同一时刻的屏幕快照；此后到达的片段只属于实时流。 */
+  snapshotForAttach(id: string): string {
+    this.flushPtyData(id);
+    return this.getBacklog(id, 900_000);
+  }
+
   /**
    * 打开一个 PTY 会话。
    * - 允许通过 opts.terminal 覆盖全局 settings.terminal，用于实现 Provider 级别环境隔离。

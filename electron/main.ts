@@ -3273,6 +3273,14 @@ ipcMain.handle('pty:backlog', async (_e, args: { id: string; maxChars?: number }
   }
 });
 
+/** 快照和实时输出按同一帧的 IPC 顺序送达，只有请求接线的视图接收快照。 */
+ipcMain.handle('pty:attach', (event, args: { id?: unknown; ticket?: unknown }) => {
+  if (typeof args?.ticket !== "string" || !/^\d{1,10}(?:-\d{1,10}){3}$/.test(args.ticket) || typeof args.id !== "string" || !args.id || args.id.length > 128)
+    throw new Error("invalid terminal subscription");
+  if (!event.senderFrame) throw new Error("terminal frame unavailable");
+  event.senderFrame.send("pty:snapshot:" + args.ticket, ptyManager.snapshotForAttach(args.id));
+});
+
 ipcMain.on('pty:write', (_e, { id, data }: { id: string; data: string }) => {
   ptyManager.write(id, data);
 });

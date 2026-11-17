@@ -250,6 +250,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   // 输出写入合并：避免在高频输出/多终端并发时把大量小片段直接灌入 xterm，导致写入队列膨胀与 UI 假死。
   const TERM_WRITE_MAX_PENDING_CHARS = 300_000;
   const TERM_WRITE_MAX_CHARS_PER_FLUSH = 120_000;
+  const TERM_WRITE_IMMEDIATE_CHARS = 256;
   let pendingWriteChunks: string[] = [];
   let pendingWriteChars = 0;
   let pendingWriteDroppedChars = 0;
@@ -394,7 +395,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     const tx = viewportResizeTransaction;
     const controlSummary = tx && dbgEnabled() ? summarizeTerminalControlSequences(payload) : "";
     const flushSeq = ++pendingWriteFlushSeq;
-    if (tx) {
+    if (tx && dbgEnabled()) {
       logScrollDiagnostic(`write.flush.start seq=${flushSeq} payload=${payload.length} pendingBefore=${pendingBeforeFlush} chunksBefore=${chunksBeforeFlush} remaining=${pendingWriteChars} ${formatViewportResizeTransaction(tx)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
     }
     const hasHistoryReset = tx ? hasTerminalHistoryResetSequence(payload) : false;
@@ -414,24 +415,30 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         pendingWriteDoneSeq += 1;
         lastTermWriteDoneAt = nowMs();
         touchViewportBottomFollow("write.done", true);
-        if (tx) {
+        if (tx && dbgEnabled()) {
           logScrollDiagnostic(`write.done seq=${flushSeq} doneSeq=${pendingWriteDoneSeq} txCurrent=${viewportResizeTransaction === tx ? "1" : "0"} ${formatViewportResizeTransaction(tx)} current=${formatViewportResizeTransaction(viewportResizeTransaction)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
         }
         try { scheduleViewportReconcile("write.done"); } catch {}
         if (deferredResizeStartedAt !== null) scheduleDeferredResizeReady("write.done");
-        if (pendingWriteChars > 0 && pendingWriteChunks.length > 0 && pendingWriteScheduled === null) {
-          try { pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites); } catch {}
-        }
+        schedulePendingWrites();
       });
     } catch {
       termWriteInFlight = Math.max(0, termWriteInFlight - 1);
       try { term.write(payload); } catch {}
-      if (pendingWriteChars > 0 && pendingWriteChunks.length > 0 && pendingWriteScheduled === null) {
-        try { pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites); } catch {}
-      }
+      schedulePendingWrites();
     }
     scheduleViewportReconcile("write.after");
   };
+
+  /** 短提示和协议询问不等绘制帧；积压时仍合并输出，一次只交给终端一批。 */
+  function schedulePendingWrites(): void {
+    if (!pendingWriteChars || termWriteInFlight > 0 || pendingWriteScheduled !== null) return;
+    if (pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS) {
+      flushPendingWrites();
+      return;
+    }
+    try { pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites); } catch {}
+  }
 
   /**
    * 中文说明：追加输出到待写入队列，并触发一次分帧 flush。
@@ -447,7 +454,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     captureViewportReadAnchor("write.enqueue");
     pendingWriteChunks.push(s);
     pendingWriteChars += s.length;
-    if (tx) {
+    if (tx && dbgEnabled()) {
       logScrollDiagnostic(`write.enqueue len=${s.length} ${formatViewportResizeTransaction(tx)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
     }
     // 过载保护：仅保留尾部，避免内存无限增长
@@ -468,9 +475,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         overflow = 0;
       }
     }
-    if (pendingWriteScheduled !== null) return;
-    if (termWriteInFlight > 0) return;
-    try { pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites); } catch {}
+    schedulePendingWrites();
   };
 
   /**

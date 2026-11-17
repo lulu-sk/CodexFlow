@@ -161,6 +161,30 @@ describe('PTYManager', () => {
     };
   }
 
+  it("普通终端的早到提示符、未分发片段和后续输入回显以快照为界", async () => {
+    vi.useFakeTimers();
+    const { win, send } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    try {
+      const proc = createPtyStub();
+      vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+      const { id } = await manager.openWSLConsole({ terminal: "cmd" });
+      const [output] = proc.onData.mock.calls[0];
+      output("早到提示符");
+      vi.advanceTimersByTime(32);
+      output(">");
+      expect(manager.snapshotForAttach(id)).toBe("早到提示符>");
+      expect(send.mock.calls.map(([, packet]) => packet.data)).toEqual(["早到提示符", ">"]);
+      send.mockClear();
+      output("第一段输入");
+      vi.advanceTimersByTime(32);
+      expect(send.mock.calls.map(([, packet]) => packet.data)).toEqual(["第一段输入"]);
+    } finally {
+      manager.disposeAll();
+      vi.useRealTimers();
+    }
+  });
+
   it('显式指定终端时应从内存读取能力设置，不加载完整设置与 WSL 列表', async () => {
     const { win } = createWindowStub();
     const manager = new PTYManager(() => [win as any]);

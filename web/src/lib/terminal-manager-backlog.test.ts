@@ -24,7 +24,7 @@ describe("TerminalManager（PTY 尾部回放）", () => {
       mount: vi.fn(() => ({ cols: 80, rows: 24 })),
       write: vi.fn(),
       paste: vi.fn(),
-      onData: vi.fn(() => () => {}),
+      onData: vi.fn((_input: (data: string) => void) => () => {}),
       resize: vi.fn(() => ({ cols: 80, rows: 24 })),
       getScrollSnapshot: vi.fn(() => null),
       restoreScrollSnapshot: vi.fn(),
@@ -36,54 +36,34 @@ describe("TerminalManager（PTY 尾部回放）", () => {
     };
   }
 
-  /**
-   * 创建带可控 backlog promise 的 hostPty stub。
-   */
+  /** 模拟独立的快照订阅，其返回值只取消当前视图的输出。 */
   function createHostPtyStub() {
-    const backlogResolvers: Array<(value: { ok: boolean; data?: string }) => void> = [];
+    const unsubscribe = vi.fn();
     return {
-      backlogResolvers,
-      onData: vi.fn(() => () => {}),
-      write: vi.fn(),
-      ready: vi.fn(),
-      resize: vi.fn(),
-      close: vi.fn(),
-      pause: vi.fn(),
-      resume: vi.fn(),
-      backlog: vi.fn(() => new Promise<{ ok: boolean; data?: string }>((resolve) => {
-        backlogResolvers.push(resolve);
-      })),
+      onData: vi.fn((_ptyId: string, _handle: (text: string) => void, _includeBacklog?: boolean) => unsubscribe),
+      unsubscribe, write: vi.fn(), ready: vi.fn(), resize: vi.fn(), close: vi.fn(), pause: vi.fn(), resume: vi.fn(),
     };
   }
 
-  it("同一 tab+pty 的并发 hydrate 只拉取并写入一次 backlog", async () => {
-    const adapter: any = createAdapterStub();
-    const hostPty = createHostPtyStub();
+  it("提前挂载和重复绑定共用一次快照订阅，恢复后可直接输入", () => {
+    const adapter = createAdapterStub();
     createTerminalAdapterMock.mockReturnValue(adapter);
-
-    const ptyByTab: Record<string, string> = { "tab-a": "pty-a" };
-    const tm = new TerminalManager((tabId) => ptyByTab[tabId], hostPty as any, {});
-
-    tm.setPty("tab-a", "pty-a", { hydrateBacklog: true });
-    tm.setPty("tab-a", "pty-a", { hydrateBacklog: true });
-
-    expect(hostPty.backlog).toHaveBeenCalledTimes(1);
-    expect(hostPty.pause).toHaveBeenCalledTimes(1);
-    expect(hostPty.onData).toHaveBeenCalledTimes(2);
-    expect(hostPty.ready).toHaveBeenCalledTimes(2);
-    expect(hostPty.ready).toHaveBeenLastCalledWith("pty-a", {
-      foreground: "#CCCCCC",
-      background: "#0C0C0C",
-    });
-
-    hostPty.backlogResolvers[0]?.({ ok: true, data: "历史输出" });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(adapter.write.mock.calls.filter((call: any[]) => call[0] === "历史输出")).toHaveLength(1);
-    expect(hostPty.resume).toHaveBeenCalledWith("pty-a");
-
-    tm.disposeAll(false);
+    const host = createHostPtyStub();
+    const manager = new TerminalManager(() => "pty-a", host, {});
+    manager.ensurePersistentContainer("tab-a");
+    manager.setPty("tab-a", "pty-a");
+    expect(host.onData).toHaveBeenCalledTimes(1);
+    expect(host.onData).toHaveBeenCalledWith("pty-a", expect.any(Function), true);
+    expect(host.ready).toHaveBeenCalledTimes(1);
+    manager.disposeTab("tab-a", false);
+    expect(host.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(host.close).not.toHaveBeenCalled();
+    manager.setPty("tab-a", "pty-a");
+    expect(host.onData).toHaveBeenCalledTimes(2);
+    const [input] = adapter.onData.mock.lastCall!;
+    input("中文");
+    expect(host.write).toHaveBeenCalledWith("pty-a", "中文");
+    manager.disposeAll(false);
   });
 
   it("首次绑定和切换主题时都应同步当前终端前景色与背景色", () => {
@@ -140,25 +120,41 @@ describe("TerminalManager（PTY 尾部回放）", () => {
     tm.disposeAll(false);
   });
 
-  it("旧 PTY 的延迟 backlog 返回后不会写入已换绑的 tab", async () => {
-    const adapter: any = createAdapterStub();
-    const hostPty = createHostPtyStub();
-    createTerminalAdapterMock.mockReturnValue(adapter);
+  it("停帧时初始尺寸仍先下发，后续调整取消旧恢复并且只放行一次", () => {
+    vi.useFakeTimers();
+    const frame = vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    createTerminalAdapterMock.mockImplementation(createAdapterStub);
+    const host = createHostPtyStub();
+    const manager = new TerminalManager(() => "pty-a", host, {});
+    try {
+      manager.setPty("tab", "pty-a");
+      expect(host.resize).toHaveBeenCalledWith("pty-a", 80, 24);
+      expect(host.resume).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(12);
+      (manager as any).sendPtyResizeNow("tab", "pty-a", { cols: 90, rows: 25 }, "test", 2);
+      vi.advanceTimersByTime(20);
+      expect(host.resume).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(30);
+      expect(host.resume.mock.calls).toEqual([["pty-a"]]);
+      manager.disposeTab("tab", false);
+      vi.advanceTimersByTime(60);
+      expect(host.pause).toHaveBeenCalledTimes(1);
+      expect(host.resume).toHaveBeenCalledTimes(1);
+    } finally {
+      manager.disposeAll(false);
+      frame.mockRestore();
+    }
+  });
 
-    const ptyByTab: Record<string, string> = { "tab-a": "pty-old" };
-    const tm = new TerminalManager((tabId) => ptyByTab[tabId], hostPty as any, {});
-
-    tm.setPty("tab-a", "pty-old", { hydrateBacklog: true });
-    ptyByTab["tab-a"] = "pty-new";
-    tm.setPty("tab-a", "pty-new");
-
-    hostPty.backlogResolvers[0]?.({ ok: true, data: "旧历史输出" });
-    await Promise.resolve();
-    await Promise.resolve();
-
-    expect(adapter.write.mock.calls.some((call: any[]) => call[0] === "旧历史输出")).toBe(false);
-    expect(hostPty.resume).toHaveBeenCalledWith("pty-old");
-
-    tm.disposeAll(false);
+  it("换绑先注销旧视图，旧终端保持运行", () => {
+    createTerminalAdapterMock.mockImplementation(createAdapterStub);
+    const host = createHostPtyStub();
+    const manager = new TerminalManager(() => "new", host, {});
+    manager.setPty("tab", "old");
+    manager.setPty("tab", "new");
+    expect(host.unsubscribe).toHaveBeenCalledTimes(1);
+    expect(host.onData.mock.lastCall?.[0]).toBe("new");
+    expect(host.close).not.toHaveBeenCalled();
+    manager.disposeAll(false);
   });
 });

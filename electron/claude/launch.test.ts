@@ -106,6 +106,18 @@ describe("Claude 会话隐私", () => {
     expect(buildClaudeWindowsCommand(command, "windows", false)).toBe(command);
   });
 
+  it.skipIf(!isWindows)("CMD 普通启动不再拉起 PowerShell，隐私变量不泄漏到外层", () => {
+    const scoped = buildClaudeWindowsCommand("set DISABLE_TELEMETRY", "cmd", true);
+    expect(scoped).not.toContain("powershell.exe");
+    const result = spawnSync("cmd.exe", ["/d", "/s", "/c", '"' + scoped + ' & set DISABLE_TELEMETRY"'], {
+      env: shellEnv, encoding: "utf8", timeout: 5000, windowsVerbatimArguments: true,
+    });
+    expect(result.status).toBe(0);
+    expect(result.stdout.trim().split(/\r?\n/)).toEqual(["DISABLE_TELEMETRY=1", "DISABLE_TELEMETRY=outside"]);
+    expect(buildClaudeWindowsCommand("claude --resume sample-id", "cmd", true)).not.toContain("powershell.exe");
+    expect(buildClaudeWindowsCommand('claude --resume "a&b"', "cmd", true)).toContain("-EncodedCommand");
+  });
+
   it.skipIf(!isWindows)("CMD 子进程能执行复合命令，退出后原有变量仍在", () => {
     const command = 'if "%DISABLE_ERROR_REPORTING%"=="1" echo "child&value" && echo %CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC%'
       + ",%DISABLE_FEEDBACK_COMMAND%,%CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY%";

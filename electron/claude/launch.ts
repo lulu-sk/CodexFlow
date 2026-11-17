@@ -177,6 +177,10 @@ export function buildClaudeWindowsCommand(command: string, terminal: TerminalMod
       + " } finally { foreach ($cfKey in $cfSaved.Keys) { if ($null -eq $cfSaved[$cfKey]) { [Environment]::SetEnvironmentVariable($cfKey, [NullString]::Value, 'Process') } "
       + "else { [Environment]::SetEnvironmentVariable($cfKey, $cfSaved[$cfKey], 'Process') } } } }";
   }
+  if (/^[A-Za-z0-9_.:/\\-]+(?: +[A-Za-z0-9_.:/\\-]+)*$/.test(command)) {
+    const prefix = names.map((key) => "set " + key + "=1").join("&");
+    return '"%SystemRoot%\\System32\\cmd.exe" /d /v:off /s /c "' + prefix + "&" + command + '"';
+  }
   const script = [
     "$ProgressPreference = 'SilentlyContinue'",
     "$ErrorActionPreference = 'Stop'",
@@ -184,7 +188,7 @@ export function buildClaudeWindowsCommand(command: string, terminal: TerminalMod
     "$cfStart.FileName = [IO.Path]::Combine([Environment]::SystemDirectory, 'cmd.exe')",
     "$cfStart.UseShellExecute = $false",
     "$cfStart.Arguments = '/d /v:off /s /c \"" + command.replace(/'/g, "''") + "\"'",
-    ...names.map((key) => "$cfStart.EnvironmentVariables['" + key + "'] = '1'"),
+    ...names.map((key) => "$env:" + key + " = '1'"),
     "$cfChild = [Diagnostics.Process]::Start($cfStart)",
     "$cfChild.WaitForExit()",
     "exit $cfChild.ExitCode",

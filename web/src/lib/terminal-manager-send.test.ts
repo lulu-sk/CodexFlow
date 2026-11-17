@@ -446,14 +446,19 @@ describe("TerminalManager（长文本发送策略）", () => {
     tm.ensurePersistentContainer("tab-gemini-old");
     tm.setPty("tab-gemini-old", "pty-gemini-old");
 
+    let finishVersion!: (value: "ctrlX") => void;
+    const shortcut = new Promise<"ctrlX">((resolve) => { finishVersion = resolve; });
+
     await tm.sendTextAndEnter("tab-gemini-old", `${"旧版".repeat(800)}尾巴`, {
       providerId: "gemini",
       terminalMode: "pwsh" as any,
       geminiWindowsEditorReady: true,
-      geminiExternalEditorShortcut: "ctrlX",
+      geminiExternalEditorShortcut: () => shortcut,
     });
 
-    await Promise.resolve();
+    expect(hostPty.write).not.toHaveBeenCalled();
+    finishVersion("ctrlX");
+    await vi.advanceTimersByTimeAsync(0);
     expect(hostPty.write).toHaveBeenCalledWith("pty-gemini-old", "\x18");
     expect(hostPty.write).not.toHaveBeenCalledWith("pty-gemini-old", "\x07");
 
