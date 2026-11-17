@@ -206,13 +206,15 @@ describe("CommitTreePane", () => {
     for (const name of Array.from(deletedNames)) {
       const row = name.closest('[data-testid^="commit-node-"]');
       expect(row?.querySelector(".lucide-file-image")).toBeTruthy();
-      expect(name.className).toContain("--cf-text-secondary");
+      expect(row?.querySelector('.lucide-circle-minus[aria-hidden="true"]')).toBeTruthy();
+      expect(name.className).toContain("--cf-git-file-deleted");
       expect(row?.querySelector(".sr-only")?.textContent).toBe("删除");
     }
     const modifiedName = rendered.host.querySelector('span[title="preview.JPG · 修改"]');
-    expect(modifiedName?.className).toContain("--cf-accent-hover");
+    expect(modifiedName?.className).toContain("--cf-git-file-modified");
+    expect(modifiedName?.closest('[data-testid^="commit-node-"]')?.querySelector(".lucide-circle-minus")).toBeNull();
     const addedName = rendered.host.querySelector('span[title="new.ts · 新增"]');
-    expect(addedName?.className).toContain("--cf-green-hover");
+    expect(addedName?.className).toContain("--cf-git-file-added");
   });
 
   it("刷新期间应保留已有树内容，并只显示加载层", () => {

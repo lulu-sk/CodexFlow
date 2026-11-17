@@ -84,6 +84,11 @@ html, body, #root { height: 100%; }
   --cf-git-row-current-branch-hover: rgba(214, 244, 250, 0.96);
   --cf-git-row-selected: linear-gradient(180deg, rgba(0, 122, 255, 0.14) 0%, rgba(90, 200, 250, 0.08) 100%);
   --cf-git-row-selected-border: rgba(0, 122, 255, 0.24);
+  --cf-git-file-added: #19692f;
+  --cf-git-file-modified: #0051d5;
+  --cf-git-file-deleted: #585c66;
+  --cf-git-file-alert: #b91b29;
+  --cf-git-file-ignored: #815400;
   --cf-git-row-filtered: rgba(10, 132, 255, 0.32);
   --cf-git-badge-muted: rgba(15, 23, 42, 0.05);
   --cf-git-badge-muted-border: rgba(15, 23, 42, 0.1);
@@ -160,6 +165,11 @@ html, body, #root { height: 100%; }
   --cf-git-row-current-branch-hover: rgba(74, 84, 87, 0.86);
   --cf-git-row-selected: linear-gradient(180deg, rgba(10, 132, 255, 0.22) 0%, rgba(100, 210, 255, 0.12) 100%);
   --cf-git-row-selected-border: rgba(100, 210, 255, 0.26);
+  --cf-git-file-added: #7bcd86;
+  --cf-git-file-modified: #76b4ff;
+  --cf-git-file-deleted: #adb0b7;
+  --cf-git-file-alert: #ff8e86;
+  --cf-git-file-ignored: #e4bb78;
   --cf-git-row-filtered: rgba(100, 210, 255, 0.32);
   --cf-git-badge-muted: rgba(255, 255, 255, 0.06);
   --cf-git-badge-muted-border: rgba(255, 255, 255, 0.12);
