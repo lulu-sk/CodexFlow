@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, Folder, Loader2, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, CircleMinus, Folder, Loader2, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { interpolateI18nText } from "@/lib/translate";
 import { cn } from "@/lib/utils";
@@ -37,15 +37,15 @@ const TREE_DEPTH_INDENT = 18;
 const COMMIT_TREE_OVERSCAN = 10;
 
 const COMMIT_FILE_STATUS_PRESENTATION: Record<string, readonly [key: string, fallback: string, className: string]> = {
-  A: ["statusCodes.added", "新增", "text-[var(--cf-green-hover)]"],
-  M: ["statusCodes.modified", "修改", "text-[var(--cf-accent-hover)]"],
-  D: ["statusCodes.deleted", "删除", "text-[var(--cf-text-secondary)]"],
-  R: ["statusCodes.renamed", "重命名", "text-[var(--cf-accent-hover)]"],
-  C: ["statusCodes.copied", "复制", "text-[var(--cf-accent-hover)]"],
-  T: ["statusCodes.typeChanged", "类型", "text-[var(--cf-accent-hover)]"],
-  U: ["statusCodes.conflicted", "冲突", "text-[var(--cf-red-hover)]"],
-  "?": ["commitTree.groups.unversioned", "未跟踪文件", "text-[var(--cf-red-hover)]"],
-  "!": ["commitTree.groups.ignored", "已忽略文件", "text-[var(--cf-warning)]"],
+  A: ["statusCodes.added", "新增", "text-[var(--cf-git-file-added)]"],
+  M: ["statusCodes.modified", "修改", "text-[var(--cf-git-file-modified)]"],
+  D: ["statusCodes.deleted", "删除", "text-[var(--cf-git-file-deleted)]"],
+  R: ["statusCodes.renamed", "重命名", "text-[var(--cf-git-file-modified)]"],
+  C: ["statusCodes.copied", "复制", "text-[var(--cf-git-file-modified)]"],
+  T: ["statusCodes.typeChanged", "类型变更", "text-[var(--cf-git-file-modified)]"],
+  U: ["statusCodes.conflicted", "冲突", "text-[var(--cf-git-file-alert)]"],
+  "?": ["commitTree.groups.unversioned", "未跟踪文件", "text-[var(--cf-git-file-alert)]"],
+  "!": ["commitTree.groups.ignored", "已忽略文件", "text-[var(--cf-git-file-ignored)]"],
 };
 
 /** 暂存分组各看对应一列，普通提交列表显示从当前提交到工作区的状态。 */
@@ -962,7 +962,8 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
               const node = row.node;
               const nodeLabel = formatCommitNodeTextForDisplay(getCommitNodeTextPresentation(node));
               const entry = node.entry;
-              const fileStatus = node.isFile && entry ? COMMIT_FILE_STATUS_PRESENTATION[resolveCommitFileStatus(entry, group.kind)] : undefined;
+              const status = node.isFile && entry ? resolveCommitFileStatus(entry, group.kind) : "";
+              const fileStatus = COMMIT_FILE_STATUS_PRESENTATION[status];
               const statusLabel = fileStatus ? gt(fileStatus[0], fileStatus[1]) : "";
               const nodeTitle = statusLabel ? `${nodeLabel} · ${statusLabel}` : nodeLabel;
               const nodeExpanded = treeExpanded[node.key] !== false;
@@ -1060,7 +1061,9 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                   ) : null}
                   {node.isFile ? (
                     <>
-                      <span className="h-3.5 w-3.5 shrink-0" />
+                      <span className="grid h-3.5 w-3.5 shrink-0 place-items-center">
+                        {status === "D" ? <CircleMinus aria-hidden="true" className="h-3 w-3 text-[var(--cf-git-file-deleted)]" /> : null}
+                      </span>
                       <CommitTreeFileIcon path={node.fullPath} />
                     </>
                   ) : (
