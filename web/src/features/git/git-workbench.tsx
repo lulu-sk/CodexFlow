@@ -3644,7 +3644,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const commitAmendLoadSeqRef = useRef<number>(0);
   const commitAmendRequestedHashRef = useRef<string>("");
   const commitAmendRestoreRef = useRef<CommitAmendRestoreSnapshot | null>(null);
-  const pendingDiffRequestRef = useRef<{ requestId: number; signature: string } | null>(null);
+  const pendingDiffRequestRef = useRef<{ requestId: number; signature: string; promise: Promise<void> } | null>(null);
   const conflictResolverLoadSeqRef = useRef<number>(0);
   const conflictResolverAutoContinueKeyRef = useRef<string>("");
   const interactiveRebaseDetailsSeqRef = useRef<number>(0);
@@ -5410,11 +5410,20 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 关闭当前 Diff 并清理固定/全屏状态；当工作区/暂存区里的目标文件已失效时，也统一复用这条收口逻辑。
    */
   const closeDiffPreview = useCallback((): void => {
+    diffRequestSeqRef.current += 1;
+    fileHistoryDiffSeqRef.current += 1;
+    pendingDiffRequestRef.current = null;
+    loadedDiffRequestSignatureRef.current = "";
     setDiff(null);
     setDiffActiveLine(-1);
     setDiffFullscreen(false);
     setDiffPinned(false);
   }, []);
+
+  /** 切换提交和搁置时，在绘制前撤下上个面板的差异。 */
+  useLayoutEffect(() => {
+    closeDiffPreview();
+  }, [closeDiffPreview, leftTab]);
 
   useEffect(() => {
     if (!diff) return;
@@ -8180,17 +8189,19 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 按选中对象加载 Diff。
    */
   const openDiffRequestAsync = useCallback(
-    async (request: CommitDiffOpenRequest, repoRootOverride?: string): Promise<void> => {
+    async (request: CommitDiffOpenRequest, repoRootOverride?: string, clearPrevious = false): Promise<void> => {
       const targetRepoRoot = String(repoRootOverride || repoRoot || "").trim();
       if (!targetRepoRoot || !request.path) return;
       const requestSignature = `${targetRepoRoot}\0${buildCommitDiffRequestSignature(request)}`;
       if (loadedDiffRequestSignatureRef.current === requestSignature) return;
-      if (pendingDiffRequestRef.current?.signature === requestSignature) return;
+      const pending = pendingDiffRequestRef.current;
+      if (pending?.signature === requestSignature) return pending.promise;
+      if (clearPrevious) closeDiffPreview();
       const requestId = diffRequestSeqRef.current + 1;
       diffRequestSeqRef.current = requestId;
-      pendingDiffRequestRef.current = { requestId, signature: requestSignature };
       const normalizedHashes = Array.from(new Set((request.hashes || []).map((one) => String(one || "").trim()).filter(Boolean)));
-      try {
+      /** 让显式独立预览复用同一个正在加载的差异。 */
+      const promise = (async () => {
         await workingFileWrites.flush(targetRepoRoot, request.path);
         if (requestId !== diffRequestSeqRef.current) return;
         const res = await getDiffAsync(targetRepoRoot, {
@@ -8214,12 +8225,16 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         loadedDiffRequestSignatureRef.current = nextDiff ? requestSignature : "";
         setDiff(nextDiff ? { ...nextDiff, repoRoot: targetRepoRoot } : null);
         setDiffActiveLine(-1);
+      })();
+      pendingDiffRequestRef.current = { requestId, signature: requestSignature, promise };
+      try {
+        await promise;
       } finally {
         if (pendingDiffRequestRef.current?.requestId === requestId)
           pendingDiffRequestRef.current = null;
       }
     },
-    [repoRoot, workingFileWrites],
+    [closeDiffPreview, repoRoot, workingFileWrites],
   );
 
   /**
@@ -8945,13 +8960,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [refreshAllAsync, repoRoot, shelfViewState]);
 
   /**
-   * 按 AGENTS.md 的 Git 面板兼容规则，Shelf 的“显示差异 / 在新标签页中显示差异 / 与本地比较”
-   * 统一映射到现有 GitWorkbench + Monaco Diff 宿主；其中“新标签页”用 pinned/fullscreen 作为 参考实现标签页的等价变通实现。
+   * 搁置预览与菜单差异动作共用工作台的差异视图；独立查看使用固定全屏。
    */
   const runShelfDiffActionAsync = useCallback(async (
     shelf: GitShelfItem,
     selectedPaths: string[],
-    action: "showDiff" | "showStandaloneDiff" | "compareWithLocal",
+    action: "preview" | "showDiff" | "showStandaloneDiff" | "compareWithLocal",
   ): Promise<void> => {
     if (!repoRoot) return;
     const shelfRef = String(shelf.ref || "").trim();
@@ -8975,8 +8989,17 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       await openPinnedDiffRequestAsync(request);
       return;
     }
-    await openDiffRequestAsync(request);
+    await openDiffRequestAsync(request, undefined, action === "preview");
   }, [openDiffRequestAsync, openPinnedDiffRequestAsync, repoRoot]);
+
+  /** 按搁置树的选区预览补丁；没有可预览的路径时清空右侧。 */
+  const previewShelfSelection = useCallback((shelf: GitShelfItem | null, selectedPaths: string[]): void => {
+    if (shelf && selectedPaths.length > 0) {
+      void runShelfDiffActionAsync(shelf, selectedPaths, "preview");
+    } else {
+      closeDiffPreview();
+    }
+  }, [closeDiffPreview, runShelfDiffActionAsync]);
 
   /**
    * 按 AGENTS.md 的 Git 面板兼容规则，Shelf 的 Create Patch / Copy Patch 复用现有补丁导出链路；
@@ -14780,7 +14803,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     void (async () => {
       if (loadedHistoryPath.fromLogItem) {
         if (cancelled || requestId !== fileHistoryDiffSeqRef.current) return;
-        if (diff?.mode === "commit" && diff.hash === selectedHash && diff.path === loadedHistoryPath.path) return;
         await openDiffAsync(loadedHistoryPath.path, "commit", selectedHash);
         return;
       }
@@ -14795,14 +14817,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         resolvedPath = String(resolved.data.path || "").trim() || historyPath;
       }
       if (cancelled || requestId !== fileHistoryDiffSeqRef.current) return;
-      if (diff?.mode === "commit" && diff.hash === selectedHash && diff.path === resolvedPath) return;
       await openDiffAsync(resolvedPath, "commit", selectedHash);
     })();
 
     return () => {
       cancelled = true;
     };
-  }, [active, activeLogFilters.path, activeLogFilters.revision, diff?.hash, diff?.mode, diff?.path, isFileHistoryMode, logItems, openDiffAsync, repoRoot, selectedCommitHashes]);
+  }, [active, activeLogFilters.path, activeLogFilters.revision, isFileHistoryMode, logItems, openDiffAsync, repoRoot, selectedCommitHashes]);
 
   /**
    * 日志列表滚动接近底部时自动分页加载。
@@ -14999,7 +15020,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 提交树选中 diffable 节点时自动同步右侧 Diff，刷新后也尽量保持树选中与预览一致。
    */
   useEffect(() => {
-    if (loading) return;
+    if (leftTab !== "commit" || loading) return;
     if (commitTreeBusy) return;
     if (!selectedDiffableCommitPreviewEntry) return;
     if (!shouldAutoPreviewCommitSelection({
@@ -15016,7 +15037,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       && String((diff.selectionPaths || []).join("|")) === diffRequest.selectionPaths.join("|")
     ) return;
     void openDiffRequestAsync(diffRequest);
-  }, [activeSelectionScope, buildLeadCommitDiffRequest, commitTreeBusy, diff, diff?.mode, diff?.path, diff?.selectionPaths, diffPinned, loading, openDiffRequestAsync, selectedDiffableCommitPreviewEntry, viewOptions]);
+  }, [activeSelectionScope, buildLeadCommitDiffRequest, commitTreeBusy, diff, diff?.mode, diff?.path, diff?.selectionPaths, diffPinned, leftTab, loading, openDiffRequestAsync, selectedDiffableCommitPreviewEntry, viewOptions]);
 
   /**
    * 详情树变化时收敛无效选择，避免悬挂旧节点。
@@ -16259,6 +16280,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
             onDeleteShelfPermanently={(shelf) => {
               void runShelfManagementActionAsync(shelf, "deleteForever");
             }}
+            onPreviewSelection={viewOptions.detailsPreviewShown && !diffPinned ? previewShelfSelection : undefined}
             onRunDiffAction={(shelf, selectedPaths, action) => {
               void runShelfDiffActionAsync(shelf, selectedPaths, action);
             }}
@@ -17950,24 +17972,26 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 </Button>
               </>
             ) : null}
-            <Button
-              size="xs"
-              variant="ghost"
-              disabled={!diff?.path || isCommitTreeResetRequired(totalCommitTreeFileCount)}
-              onClick={() => {
-                const targetPath = diffPath;
-                if (!targetPath) return;
-                const preferredChangeListId = statusEntryByPath.get(targetPath)?.changeListId;
-                selectInCommitTreeByPath(targetPath, preferredChangeListId);
-              }}
-               title={!diff?.path
-                 ? gt("workbench.misc.diff.noLocateFile", "当前没有可定位的文件")
-                 : isCommitTreeResetRequired(totalCommitTreeFileCount)
-                   ? gt("workbench.misc.diff.locateDisabled", "当前变更树过大，已禁用定位")
-                   : gt("workbench.misc.diff.locateInChanges", "在更改中定位")}
-            >
-              {gt("workbench.misc.diff.locateInChanges", "在更改中定位")}
-            </Button>
+            {diff?.mode !== "shelf" && diff?.mode !== "shelfToWorking" ? (
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={!diff?.path || isCommitTreeResetRequired(totalCommitTreeFileCount)}
+                onClick={() => {
+                  const targetPath = diffPath;
+                  if (!targetPath) return;
+                  const preferredChangeListId = statusEntryByPath.get(targetPath)?.changeListId;
+                  selectInCommitTreeByPath(targetPath, preferredChangeListId);
+                }}
+                title={!diff?.path
+                  ? gt("workbench.misc.diff.noLocateFile", "当前没有可定位的文件")
+                  : isCommitTreeResetRequired(totalCommitTreeFileCount)
+                    ? gt("workbench.misc.diff.locateDisabled", "当前变更树过大，已禁用定位")
+                    : gt("workbench.misc.diff.locateInChanges", "在更改中定位")}
+              >
+                {gt("workbench.misc.diff.locateInChanges", "在更改中定位")}
+              </Button>
+            ) : null}
             {partialCommitVisible ? (
               <>
                 <div className="mx-1 h-4 w-px bg-[var(--cf-border)]" />
