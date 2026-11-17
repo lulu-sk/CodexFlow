@@ -14040,7 +14040,7 @@ export default function CodexFlowManagerUI() {
                   ) : null}
                 {liveCount > 0 ? (
                   <span
-                    className={`cf-project-live-badge ml-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded-full bg-[var(--cf-accent)] px-1.5 text-[10px] font-bold text-white shadow-apple-sm ring-1 ring-white/10 ${hasWorkingTab ? "cf-project-live-badge-working" : ""}`}
+                    className={`cf-project-live-badge ml-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${hasWorkingTab ? "cf-project-live-badge-working" : ""}`}
                   >
                     <span className="relative z-[1]">{liveCount}</span>
                   </span>

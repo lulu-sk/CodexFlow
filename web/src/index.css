@@ -268,45 +268,58 @@ body {
   scrollbar-gutter: stable;
 }
 
+/* 项目会话数徽标：空闲为浅底描边，工作中为实心渐变 + 旋转弧环 */
+@property --cf-badge-spin {
+  syntax: "<angle>";
+  inherits: false;
+  initial-value: 0deg;
+}
+
 .cf-project-live-badge {
   position: relative;
   isolation: isolate;
-  overflow: hidden;
-  will-change: filter;
+  color: var(--cf-accent);
+  background-color: color-mix(in srgb, var(--cf-accent) 13%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cf-accent) 24%, transparent);
   transition:
+    color 220ms cubic-bezier(0.22, 1, 0.36, 1),
     box-shadow 220ms cubic-bezier(0.22, 1, 0.36, 1),
-    background-image 220ms cubic-bezier(0.22, 1, 0.36, 1);
+    background-color 220ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.cf-project-live-badge::before,
-.cf-project-live-badge::after {
-  content: "";
-  position: absolute;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0;
+.dark .cf-project-live-badge {
+  color: color-mix(in srgb, var(--cf-accent) 62%, white);
+  background-color: color-mix(in srgb, var(--cf-accent) 18%, transparent);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--cf-accent) 32%, transparent);
 }
 
-.cf-project-live-badge-working {
+.cf-project-live-badge-working,
+.dark .cf-project-live-badge-working {
+  color: #fff;
   background-image: linear-gradient(135deg, #0a84ff 0%, #5ac8fa 100%);
   box-shadow:
-    0 8px 18px rgba(10, 132, 255, 0.26),
-    0 0 0 1px rgba(255, 255, 255, 0.16);
-  animation: cf-project-live-badge-breathe 2.4s cubic-bezier(0.37, 0, 0.2, 1) infinite;
+    0 0 0 1px rgba(255, 255, 255, 0.16),
+    0 3px 10px rgba(10, 132, 255, 0.28);
+  animation: cf-project-live-badge-breathe 4.8s ease-in-out infinite;
 }
 
+.dark .cf-project-live-badge-working {
+  background-image: linear-gradient(135deg, rgba(10, 132, 255, 0.95) 0%, rgba(100, 210, 255, 0.94) 100%);
+}
+
+/* 缓慢流光环：淡色整环上有一段两侧柔和过渡的高光，没有“追逐”的头尾感 */
 .cf-project-live-badge-working::before {
-  inset: -4px;
-  background: radial-gradient(circle, rgba(90, 200, 250, 0.42) 0%, rgba(10, 132, 255, 0.14) 46%, rgba(10, 132, 255, 0) 74%);
-  animation: cf-project-live-badge-halo 2.4s ease-out infinite;
-}
-
-.cf-project-live-badge-working::after {
-  inset: 0;
-  background: linear-gradient(120deg, rgba(255, 255, 255, 0) 18%, rgba(255, 255, 255, 0.14) 34%, rgba(255, 255, 255, 0.72) 50%, rgba(255, 255, 255, 0) 68%);
-  mix-blend-mode: screen;
-  transform: translateX(-160%) skewX(-18deg);
-  animation: cf-project-live-badge-sheen 2.4s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  content: "";
+  position: absolute;
+  inset: -3px;
+  padding: 1.5px;
+  border-radius: inherit;
+  pointer-events: none;
+  background: conic-gradient(from var(--cf-badge-spin), rgba(90, 200, 250, 0.14) 0%, rgba(90, 200, 250, 0.14) 20%, rgba(90, 200, 250, 0.6) 50%, rgba(90, 200, 250, 0.14) 80%, rgba(90, 200, 250, 0.14) 100%);
+  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  animation: cf-project-live-badge-spin 4.8s linear infinite;
 }
 
 .cf-project-child-indicator-working {
@@ -314,17 +327,6 @@ body {
   box-shadow:
     0 0 0 0 rgba(10, 132, 255, 0.34),
     0 0 14px rgba(10, 132, 255, 0.24);
-}
-
-.dark .cf-project-live-badge-working {
-  background-image: linear-gradient(135deg, rgba(10, 132, 255, 0.95) 0%, rgba(100, 210, 255, 0.94) 100%);
-  box-shadow:
-    0 9px 22px rgba(10, 132, 255, 0.34),
-    0 0 0 1px rgba(255, 255, 255, 0.12);
-}
-
-.dark .cf-project-live-badge-working::before {
-  background: radial-gradient(circle, rgba(100, 210, 255, 0.46) 0%, rgba(10, 132, 255, 0.2) 46%, rgba(10, 132, 255, 0) 74%);
 }
 
 .dark .cf-project-child-indicator-working {
@@ -343,39 +345,9 @@ body {
   }
 }
 
-@keyframes cf-project-live-badge-halo {
-  0% {
-    opacity: 0;
-    transform: scale(0.82);
-  }
-  18% {
-    opacity: 0.9;
-  }
-  60% {
-    opacity: 0.2;
-  }
-  100% {
-    opacity: 0;
-    transform: scale(1.45);
-  }
-}
-
-@keyframes cf-project-live-badge-sheen {
-  0%,
-  22% {
-    opacity: 0;
-    transform: translateX(-160%) skewX(-18deg);
-  }
-  30% {
-    opacity: 0.55;
-  }
-  56% {
-    opacity: 0.12;
-    transform: translateX(165%) skewX(-18deg);
-  }
-  100% {
-    opacity: 0;
-    transform: translateX(165%) skewX(-18deg);
+@keyframes cf-project-live-badge-spin {
+  to {
+    --cf-badge-spin: 360deg;
   }
 }
 
@@ -392,18 +364,8 @@ body {
 @media (prefers-reduced-motion: reduce) {
   .cf-project-live-badge,
   .cf-project-live-badge::before,
-  .cf-project-live-badge::after,
   .cf-project-child-indicator-working {
     animation: none !important;
-    transform: none !important;
-  }
-
-  .cf-project-live-badge-working::before {
-    opacity: 0.28;
-  }
-
-  .cf-project-live-badge-working::after {
-    opacity: 0.18;
   }
 }
 
