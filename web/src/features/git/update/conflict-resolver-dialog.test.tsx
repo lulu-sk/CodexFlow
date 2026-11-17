@@ -304,13 +304,13 @@ describe("ConflictResolverDialog", () => {
       expect(queryByTestId("conflict-resolver-row-src/a.ts")).toBeTruthy();
 
       await act(async () => {
-        getByTestId<HTMLButtonElement>("conflict-resolver-directory-ct:merge-conflict:unresolved:resolver:unresolved:src").click();
+        getByTestId<HTMLButtonElement>("conflict-resolver-directory-ct:merge-conflict:unresolved:directory:src").click();
       });
 
       expect(queryByTestId("conflict-resolver-row-src/a.ts")).toBeNull();
 
       await act(async () => {
-        getByTestId<HTMLButtonElement>("conflict-resolver-directory-ct:merge-conflict:unresolved:resolver:unresolved:src").click();
+        getByTestId<HTMLButtonElement>("conflict-resolver-directory-ct:merge-conflict:unresolved:directory:src").click();
       });
 
       expect(queryByTestId("conflict-resolver-row-src/a.ts")).toBeTruthy();

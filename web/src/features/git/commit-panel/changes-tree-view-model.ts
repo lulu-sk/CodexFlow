@@ -602,14 +602,17 @@ export function buildCommitTree(
       for (let index = 0; index < parts.length - 1; index += 1) {
         const part = parts[index];
         currentPath = currentPath ? `${currentPath}/${part}` : part;
-        const nodeKey = `ct:${keyPrefix}:${entry.changeListId || "none"}:${currentPath}`;
+        // 同一分组按工作区目录路径复用节点，文件所属的变更列表不参与目录分组。
+        const workspaceRelativePath = stripPrefix ? `${stripPrefix}/${currentPath}` : currentPath;
+        const stableId = `${keyPrefix}:directory:${workspaceRelativePath}`;
+        const nodeKey = `ct:${stableId}`;
         if (!cursor.has(nodeKey)) {
           cursor.set(nodeKey, createMutableHelperNode({
             key: nodeKey,
-            stableId: `${keyPrefix}:${entry.changeListId || "none"}:${currentPath}`,
+            stableId,
             name: part,
             fullPath: currentPath,
-            workspaceRelativePath: stripPrefix ? `${stripPrefix}/${currentPath}` : undefined,
+            workspaceRelativePath: stripPrefix ? workspaceRelativePath : undefined,
             kind: "directory",
             repositoryId: entry.repositoryId,
             moduleId: entry.moduleId,
