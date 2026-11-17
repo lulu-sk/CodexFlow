@@ -60,7 +60,9 @@ function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, st
     unregisterPtyListener: vi.fn(),
     clearPendingForTab: vi.fn(),
     unregisterTabProject: vi.fn(),
-    tm: { disposeTab: vi.fn() },
+    tm: { disposeTab: vi.fn(), isPtyBound: vi.fn(() => false) },
+    ptyToTabRef: { current: Object.fromEntries(Object.entries(ptyByTab).map(([tabId, ptyId]) => [ptyId, tabId])) },
+    ptyListenersRef: { current: Object.fromEntries(Object.values(ptyByTab).map((ptyId) => [ptyId, vi.fn()])) },
     setPtyByTab: (update: (value: Record<string, string>) => Record<string, string>) => {
       deps.ptyByTab = update(deps.ptyByTab);
     },
@@ -111,6 +113,17 @@ describe("应用终端与标签页的生命周期", () => {
 
     harness.render();
     expect(harness.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("新增标签不让已有终端重新排队；缺少通知监听时仍然修复", () => {
+    const harness = createHarness({ project: [{ id: "live", windowId: "main" }] }, { live: "pty-live" });
+    harness.deps.tm.isPtyBound.mockReturnValue(true);
+    harness.render();
+    expect(harness.deps.scheduleHydratedPtyBindings).toHaveBeenLastCalledWith([], "visible-tabs");
+    delete harness.deps.ptyListenersRef.current["pty-live"];
+    harness.deps.tabsByProject = { project: [...harness.deps.tabsByProject.project, { id: "new", windowId: "main" }] };
+    harness.render();
+    expect(harness.deps.scheduleHydratedPtyBindings).toHaveBeenLastCalledWith([{ tabId: "live", ptyId: "pty-live" }], "visible-tabs");
   });
 
   it("标签已关闭后创建结果才返回，也会立即关闭终端", () => {

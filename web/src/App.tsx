@@ -81,7 +81,7 @@ import { emitGeminiUsageRefresh } from "@/lib/gemini-status";
 import { emitAntigravityUsageRefresh } from "@/lib/antigravity-status";
 import { emitGrokUsageRefresh } from "@/lib/grok-status";
 import { checkForUpdate, type UpdateCheckErrorType } from "@/lib/about";
-import TerminalManager from "@/lib/TerminalManager";
+import TerminalManager, { type GeminiExternalEditorShortcutSource } from "@/lib/TerminalManager";
 import { TerminalPasteError, isGeminiLikeProvider, isGeminiProvider, writeBracketedPaste, writeBracketedPasteAndEnter } from "@/lib/terminal-send";
 import { ScheduleMessageDialog } from "@/features/scheduled-messages/schedule-message-dialog";
 import { ScheduledMessageList } from "@/features/scheduled-messages/scheduled-message-list";
@@ -635,7 +635,6 @@ function buildCodexCliErrorKey(classification: CodexCliErrorClassification): str
 }
 
 type CompletionEventSource = "osc" | "external" | "screen" | "manual" | "unknown";
-type GeminiExternalEditorShortcut = "ctrlG" | "ctrlX" | "auto";
 type CompletionPreviewNormalizeOptions = {
   previewEscapedWhitespace?: boolean;
 };
@@ -1969,7 +1968,7 @@ export default function CodexFlowManagerUI() {
   }, [restoredConsoleSession]);
   const geminiWindowsEditorReadyByTabRef = useRef<Record<string, boolean>>({});
   const geminiWslEditorReadyByTabRef = useRef<Record<string, boolean>>({});
-  const geminiExternalEditorShortcutByTabRef = useRef<Record<string, GeminiExternalEditorShortcut>>({});
+  const geminiExternalEditorShortcutByTabRef = useRef<Record<string, GeminiExternalEditorShortcutSource>>({});
   const terminalManagerRef = useRef<TerminalManager | null>(null);
   if (!terminalManagerRef.current) {
     terminalManagerRef.current = new TerminalManager(
@@ -2172,7 +2171,7 @@ export default function CodexFlowManagerUI() {
         const currentPtyId = ptyByTabRef.current[next.tabId];
         if (currentPtyId === next.ptyId && isQueuedTabStillVisible(next.tabId, next.windowId)) {
           try { registerPtyForTab(next.tabId, next.ptyId); } catch {}
-          try { tm.setPty(next.tabId, next.ptyId, { hydrateBacklog: true }); } catch {}
+          try { tm.setPty(next.tabId, next.ptyId); } catch {}
         }
       } catch {}
 
@@ -7979,32 +7978,22 @@ export default function CodexFlowManagerUI() {
     envLabel: string,
     tabEnv: Required<ProviderEnv>,
     startupCmd?: string,
-  ): Promise<{ env: Record<string, string>; geminiWindowsEditorReady: boolean; geminiWslEditorReady: boolean; geminiExternalEditorShortcut: GeminiExternalEditorShortcut }> => {
+  ): Promise<{ env: Record<string, string>; geminiWindowsEditorReady: boolean; geminiWslEditorReady: boolean; geminiExternalEditorShortcut: GeminiExternalEditorShortcutSource }> => {
     const baseEnv = buildProviderNotifyEnv(tabId, providerId, envLabel);
     if (!isGeminiProvider(providerId))
       return { env: baseEnv, geminiWindowsEditorReady: false, geminiWslEditorReady: false, geminiExternalEditorShortcut: "auto" };
-    let geminiExternalEditorShortcut: GeminiExternalEditorShortcut = "auto";
-    try {
-      const shortcutRes = await window.host.utils.resolveGeminiExternalEditorShortcut({
-        terminal: tabEnv.terminal as any,
-        distro: tabEnv.terminal === "wsl" ? tabEnv.distro : undefined,
-        startupCmd: String(startupCmd || "gemini"),
-      });
-      const shortcut = String(shortcutRes?.shortcut || "");
-      if (shortcut === "ctrlG" || shortcut === "ctrlX" || shortcut === "auto")
-        geminiExternalEditorShortcut = shortcut;
+    /** 只在使用长文本外部编辑器时查版本，不与引擎冷启动争用资源。 */
+    const geminiExternalEditorShortcut: GeminiExternalEditorShortcutSource = async () => {
       try {
-        await (window as any).host?.utils?.perfLog?.(
-          `[ui] gemini.versionShortcut tab=${tabId} shortcut=${geminiExternalEditorShortcut} version=${String(shortcutRes?.version || "")} ok=${shortcutRes?.ok ? "1" : "0"} error=${String(shortcutRes?.error || "")}`,
-        );
-      } catch {}
-    } catch (error: any) {
-      try {
-        await (window as any).host?.utils?.perfLog?.(
-          `[ui] gemini.versionShortcut exception tab=${tabId} error=${String(error?.message || error)}`,
-        );
-      } catch {}
-    }
+        const result = await window.host.utils.resolveGeminiExternalEditorShortcut({
+          terminal: tabEnv.terminal, distro: tabEnv.terminal === "wsl" ? tabEnv.distro : undefined,
+          startupCmd: String(startupCmd || "gemini"),
+        });
+        return result?.shortcut === "ctrlG" || result?.shortcut === "ctrlX" ? result.shortcut : "auto";
+      } catch {
+        return "auto";
+      }
+    };
     try {
       if (tabEnv.terminal === "wsl") {
         const distro = String(tabEnv.distro || "").trim();
@@ -8705,7 +8694,7 @@ export default function CodexFlowManagerUI() {
         if (!isTabOwnedByWindow(tab, currentWindowId)) continue;
         visibleTabIds.add(tab.id);
         const ptyId = ptyByTabRef.current[tab.id];
-        if (!ptyId) continue;
+        if (!ptyId || (tm.isPtyBound(tab.id, ptyId) && ptyToTabRef.current[ptyId] === tab.id && ptyListenersRef.current[ptyId])) continue;
         hydrateEntries.push({ tabId: tab.id, ptyId });
       }
     }
@@ -9324,8 +9313,7 @@ export default function CodexFlowManagerUI() {
     } catch {}
   }, [upsertProjectInList]);
 
-  // 新增项目并选中，随后自动为该项目打开一个控制台（无 tmux 包装）
-
+  /** 先显示项目终端标签，再异步启动引擎；不在点击路径等待诊断日志。 */
   async function openConsoleForProject(project: Project) {
     if (!project) return;
     const providerId = activeProviderId;
@@ -9350,11 +9338,13 @@ export default function CodexFlowManagerUI() {
     };
     tabsByProjectRef.current = nextTabsByProject;
     setTabsByProject(nextTabsByProject);
-    setActiveTab(tab.id, { focusMode: 'immediate', allowDuringRename: true, delay: 0 });
+    setActiveTab(tab.id, { projectId: project.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
     try { setCenterMode('console', project.id); } catch {}
 
     try {
+      uiLog(`openNewConsole start project=${project.name}`);
       const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, env, startupCmd);
+      if (!tabProjectRef.current[tab.id]) return;
       const openRes = await window.host.pty.openWSLConsole({
         terminal: env.terminal,
         distro: env.distro,
@@ -9365,6 +9355,11 @@ export default function CodexFlowManagerUI() {
         startupCmd,
         env: launchEnv.env,
       });
+      if (!tabProjectRef.current[tab.id]) {
+        window.host.pty.close(openRes.id);
+        return;
+      }
+      uiLog(`openNewConsole pty=${openRes.id}`);
       const actualEnv: Required<ProviderEnv> = {
         terminal: normalizeTerminalMode(openRes.terminal || env.terminal),
         distro: String(openRes.distro || env.distro || ""),
@@ -9379,13 +9374,14 @@ export default function CodexFlowManagerUI() {
         tabsByProjectRef.current = renamedTabsByProject;
         setTabsByProject(renamedTabsByProject);
       }
-      await notifyPtyFallbackIfNeeded({ providerId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason });
+      void notifyPtyFallbackIfNeeded({ providerId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason }).catch(console.warn);
       tabExecEnvByTabRef.current[tab.id] = actualEnv;
       geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
       ptyId = openRes.id;
     } catch (e) {
+      if (!tabProjectRef.current[tab.id]) return;
       console.error('Failed to open PTY for project', e);
       closeTab(tab.id, project.id);
       alert(String(t('terminal:openFailed', { error: String((e as any)?.message || e) })));
@@ -9450,97 +9446,9 @@ export default function CodexFlowManagerUI() {
     try { tm.attachToHost(tabId, el); } catch (err) { console.warn('attachTerminal via tm failed', err); }
   }, [tm]);
 
-  async function openNewConsole() {
-    const project = selectedProject;
-    if (!project) return;
-    const providerId = activeProviderId;
-    // 普通新增标签页优先保证按钮响应，避免启动前环境/CLI 检测阻塞交互。
-    const env = getProviderEnv(providerId);
-    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current);
-    const tabName = buildConsoleTabNameForEnv(env, project.id);
-    const tab: ConsoleTab = {
-      id: uid(),
-      // 默认使用当前设置中的终端名称
-      name: String(tabName),
-      nameSource: "default",
-      providerId,
-      windowId: currentWindowId,
-      logs: [],
-      createdAt: Date.now(),
-    };
-    let ptyId: string | undefined;
-    registerTabProject(tab.id, project.id);
-    const nextTabsByProject = {
-      ...tabsByProjectRef.current,
-      [project.id]: [...(tabsByProjectRef.current[project.id] || []), tab],
-    };
-    tabsByProjectRef.current = nextTabsByProject;
-    setTabsByProject(nextTabsByProject);
-    setActiveTab(tab.id, { focusMode: 'immediate', allowDuringRename: true, delay: 0 });
-
-    // Open PTY in main (WSL)
-    try {
-      try { await (window as any).host?.utils?.perfLog?.(`[ui] openNewConsole start project=${project.name}`); } catch {}
-      const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, env, startupCmd);
-      const openRes = await window.host.pty.openWSLConsole({
-        terminal: env.terminal,
-        distro: env.distro,
-        wslPath: project.wslPath,
-        winPath: project.winPath,
-        cols: 80,
-        rows: 24,
-        startupCmd,
-        env: launchEnv.env,
-      });
-      try { await (window as any).host?.utils?.perfLog?.(`[ui] openNewConsole pty=${openRes.id}`); } catch {}
-      const actualEnv: Required<ProviderEnv> = {
-        terminal: normalizeTerminalMode(openRes.terminal || env.terminal),
-        distro: String(openRes.distro || env.distro || ""),
-      };
-      if (actualEnv.terminal !== env.terminal || String(actualEnv.distro || "").toLowerCase() !== String(env.distro || "").toLowerCase()) {
-        const nextName = buildConsoleTabNameForEnv(actualEnv, project.id);
-        tab.name = nextName;
-        const renamedTabsByProject = {
-          ...tabsByProjectRef.current,
-          [project.id]: (tabsByProjectRef.current[project.id] || []).map((item) => item.id === tab.id && item.nameSource === "default" ? { ...item, name: nextName } : item),
-        };
-        tabsByProjectRef.current = renamedTabsByProject;
-        setTabsByProject(renamedTabsByProject);
-      }
-      await notifyPtyFallbackIfNeeded({ providerId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason });
-      tabExecEnvByTabRef.current[tab.id] = actualEnv;
-      geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
-      geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
-      geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
-      ptyId = openRes.id;
-    } catch (e) {
-      console.error('Failed to open PTY', e);
-      try { await (window as any).host?.utils?.perfLog?.(`[ui] openNewConsole error ${String((e as any)?.stack || e)}`); } catch {}
-      closeTab(tab.id, project.id);
-      alert(String(t('terminal:openFailed', { error: String((e as any)?.message || e) })));
-      return;
-    }
-
-    // 内置代理引擎：即便会话记录落盘存在延迟，也先在 UI 侧标记，避免“自定义目录记录可移除”误判。
-    if (isBuiltInSessionProviderId(providerId)) {
-      markProjectHasBuiltInSessions(project.id);
-    } else {
-      void recordCustomProviderDirIfNeeded(project, providerId);
-    }
-
-    if (ptyId) {
-      ptyByTabRef.current[tab.id] = ptyId;
-      setPtyByTab((m) => ({ ...m, [tab.id]: ptyId }));
-      ptyAliveRef.current[tab.id] = true;
-      setPtyAlive((m) => ({ ...m, [tab.id]: true }));
-      registerPtyForTab(tab.id, ptyId);
-      // inform manager about PTY so it can wire bridges
-      try { tm.setPty(tab.id, ptyId); } catch (err) { console.warn('tm.setPty failed', err); }
-    }
-    // touch project lastOpenedAt
-    try { window.host.projects.touch(project.id); } catch {}
-    // 同步更新内存，触发排序刷新；并抑制历史面板自动切换
-    markProjectUsed(project.id);
+  /** 在当前项目新建终端，沿用打开项目时的同一条启动路径。 */
+  function openNewConsole() {
+    if (selectedProject) return openConsoleForProject(selectedProject);
   }
 
   /**

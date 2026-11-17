@@ -50,6 +50,7 @@ type GeminiPasteChunkPlan = {
 
 type GeminiExternalEditorKind = "windows" | "wsl";
 type GeminiExternalEditorShortcut = "ctrlG" | "ctrlX" | "auto";
+export type GeminiExternalEditorShortcutSource = GeminiExternalEditorShortcut | (() => Promise<GeminiExternalEditorShortcut>);
 
 type GeminiExternalEditorTransport = {
   kind: GeminiExternalEditorKind;
@@ -66,7 +67,7 @@ type TerminalSendOptions = {
   distro?: string;
   geminiWindowsEditorReady?: boolean;
   geminiWslEditorReady?: boolean;
-  geminiExternalEditorShortcut?: GeminiExternalEditorShortcut;
+  geminiExternalEditorShortcut?: GeminiExternalEditorShortcutSource;
   /** Grok 图片附件路径；每个路径必须作为独立 paste 事件发送。 */
   attachmentPaths?: string[];
 };
@@ -131,7 +132,7 @@ export interface HostPtyAPI {
   /** 为整段原生粘贴准备和释放剪贴板租借。 */
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
-  onData: (id: string, handler: (data: string) => void) => (() => void);
+  onData: (id: string, handler: (data: string) => void, includeBacklog?: boolean) => (() => void);
   write: (id: string, data: string) => void;
   /** 通知主进程 xterm.js 已完成双向绑定，并同步当前终端主题色。 */
   ready?: (id: string, colors?: { foreground: string; background: string }) => void;
@@ -150,7 +151,7 @@ type ResizePtyPauseState = {
   ptyId: string;
   source: string;
   since: number;
-  resumeRaf?: number;
+  cancelResume?: () => void;
 };
 
 type TerminalHostRectSnapshot = {
@@ -297,8 +298,7 @@ export default class TerminalManager {
   private resizePtySeqByTab: Record<string, number | undefined> = {};
   private adapterResizeReadyUnsubByTab: Record<string, (() => void) | null> = {};
   private hostElByTab: Record<string, HTMLElement | null> = {};
-  private backlogHydratedPtyByTab: Record<string, string | undefined> = {};
-  private backlogHydratingPtyByTab: Record<string, string | undefined> = {};
+  private boundPtyByTab: Record<string, string | undefined> = {};
   private lastResumeAllPtyAt = 0;
   private windowResizeStableSampleByTab: Record<string, WindowResizeStableSample | undefined> = {};
   private getPtyId: (tabId: string) => string | undefined;
@@ -1936,7 +1936,9 @@ export default class TerminalManager {
         );
 
         let status: { state: "done" | "error" | "timeout"; message?: string } = { state: "timeout" };
-        const shortcutSequence = this.getGeminiExternalEditorShortcutSequence(options?.geminiExternalEditorShortcut);
+        const source = options?.geminiExternalEditorShortcut;
+        const shortcutSequence = this.getGeminiExternalEditorShortcutSequence(typeof source === "function" ? await source() : source);
+        if (this.getPtyId(tabId) !== ptyId) return;
         for (let index = 0; index < shortcutSequence.length; index++) {
           const shortcut = shortcutSequence[index] as Exclude<GeminiExternalEditorShortcut, "auto">;
           if (!this.triggerGeminiExternalEditorShortcut(ptyId, transport, shortcut, traceId)) {
@@ -2242,10 +2244,7 @@ export default class TerminalManager {
   private pausePtyForResizeSettle(tabId: string, ptyId: string, source: string, flushSeq: number): void {
     const existing = this.resizePtyPauseByTab[tabId];
     if (existing?.ptyId === ptyId) {
-      if (typeof existing.resumeRaf === "number") {
-        try { cancelAnimationFrame(existing.resumeRaf); } catch {}
-        existing.resumeRaf = undefined;
-      }
+      existing.cancelResume?.();
       this.logScrollDiagnostic(`flush.pause.keep tab=${tabId} seq=${flushSeq} source=${source} reason=resize-settle pty=${ptyId} ${this.formatResizeDebugState(tabId)} ${this.formatHostRect(tabId)}`);
       return;
     }
@@ -2263,7 +2262,7 @@ export default class TerminalManager {
   }
 
   /**
-   * 释放 resize 稳定窗口持有的 PTY 暂停；默认延后一帧恢复，让 xterm resize/refresh 先落到浏览器渲染队列。
+   * 尺寸更新后优先等下一帧再恢复输出；窗口停帧时通过计时器放行。
    * @param tabId tab 标识
    * @param ptyId PTY 标识
    * @param source 触发来源
@@ -2281,12 +2280,10 @@ export default class TerminalManager {
   ): void {
     const paused = this.resizePtyPauseByTab[tabId];
     if (!paused || paused.ptyId !== ptyId) return;
-    if (typeof paused.resumeRaf === "number") {
-      try { cancelAnimationFrame(paused.resumeRaf); } catch {}
-      paused.resumeRaf = undefined;
-    }
+    paused.cancelResume?.();
     const resume = () => {
       if (this.resizePtyPauseByTab[tabId] !== paused) return;
+      paused.cancelResume?.();
       const heldMs = Math.round(this.nowMs() - paused.since);
       delete this.resizePtyPauseByTab[tabId];
       try { this.hostPty.resume?.(ptyId); } catch {}
@@ -2298,7 +2295,13 @@ export default class TerminalManager {
       return;
     }
     try {
-      paused.resumeRaf = requestAnimationFrame(resume);
+      const frame = requestAnimationFrame(resume);
+      const timer = window.setTimeout(resume, 32);
+      paused.cancelResume = () => {
+        cancelAnimationFrame(frame);
+        window.clearTimeout(timer);
+        paused.cancelResume = undefined;
+      };
     } catch {
       resume();
     }
@@ -2760,18 +2763,17 @@ export default class TerminalManager {
   /**
    * 将指定 tab 的 PTY 与 adapter 做双向绑定：主进程 onData -> adapter.write，adapter.onData -> 主进程 write
    */
-  private wireUp(tabId: string, ptyId: string, options?: { skipInitialResize?: boolean }): void {
+  private wireUp(tabId: string, ptyId: string): void {
     this.dlog(`wireUp tab=${tabId} pty=${ptyId}`);
     const adapter = this.adapters[tabId];
     if (!adapter) return;
     try { this.unsubByTab[tabId]?.(); } catch {}
     try { this.inputUnsubByTab[tabId]?.(); } catch {}
-    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, (data) => adapter!.write(data));
+    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, (data) => adapter.write(data), true);
     this.inputUnsubByTab[tabId] = adapter.onData((data) => this.hostPty.write(ptyId, data));
+    this.boundPtyByTab[tabId] = ptyId;
     // 先发出首次 resize 的 pause/resize，再通知 ready；主进程会等对应 resume 后启动原生 Codex。
-    if (!options?.skipInitialResize) {
-      try { this.scheduleResizeSync(tabId, true); } catch {}
-    }
+    try { this.scheduleResizeSync(tabId, true); } catch {}
     try { this.notifyPtyFrontendReady(ptyId); } catch {}
   }
 
@@ -3070,90 +3072,16 @@ export default class TerminalManager {
     return true;
   }
 
-  /**
-   * 通知 manager：某个 tab 已经被分配了 PTY id（由上层 set state 后调用）。
-   *
-   * 关键修复：当渲染进程发生 reload/HMR 时，tab/adapter 会重新创建，但主进程 PTY 仍在运行。
-   * 若不恢复输出尾部缓冲，用户会误以为“控制台/任务丢失”。因此：
-   * - 仅在 `options.hydrateBacklog=true` 且宿主提供 `pty.backlog` 时，首次绑定该 ptyId 会先回放尾部缓存；
-   * - 回放阶段尽量暂停数据流，避免“回放内容”与“实时输出”乱序。
-   */
-  setPty(tabId: string, ptyId: string, options?: { hydrateBacklog?: boolean }): void {
-    this.dlog(`setPty tab=${tabId} pty=${ptyId}`);
-    // ensure container & adapter exist, then wire
+  /** 只认已经接通输入和输出的会话；空面板不算绑定。 */
+  isPtyBound(tabId: string, ptyId: string): boolean {
+    return this.boundPtyByTab[tabId] === ptyId;
+  }
+
+  /** 首次连接即补齐之前的输出，已经连接的标签不再订阅或回放。 */
+  setPty(tabId: string, ptyId: string): void {
+    if (this.isPtyBound(tabId, ptyId)) return;
     this.ensurePersistentContainer(tabId, { skipAutoWireUp: true });
-
-    // 默认不回放：新建会话时直接绑定，避免额外 IPC 与 pause/resume 影响首屏速度
-    if (!options?.hydrateBacklog) {
-      this.wireUp(tabId, ptyId);
-      return;
-    }
-
-    // 同一 tab + 同一 ptyId：已完成回放时只重新接线，避免重复回放导致内容叠加。
-    if (this.backlogHydratedPtyByTab[tabId] === ptyId) {
-      this.wireUp(tabId, ptyId);
-      return;
-    }
-
-    // 正在回放时只重接监听，不触发初始 resize，避免恢复期额外 pause/resume 放大卡顿。
-    if (this.backlogHydratingPtyByTab[tabId] === ptyId) {
-      this.wireUp(tabId, ptyId, { skipInitialResize: true });
-      return;
-    }
-
-    const canBacklog = typeof this.hostPty.backlog === "function";
-    // 无 backlog 能力：直接绑定
-    if (!canBacklog) {
-      this.wireUp(tabId, ptyId);
-      return;
-    }
-
-    // 回放阶段：先尝试暂停数据流，避免乱序
-    this.backlogHydratingPtyByTab[tabId] = ptyId;
-    try { this.hostPty.pause?.(ptyId); } catch {}
-    this.wireUp(tabId, ptyId, { skipInitialResize: true });
-
-    // 异步回放尾部缓存；结束后恢复数据流并做一次精确 resize 同步
-    (async () => {
-      try {
-        // 兜底超时：避免极端情况下 backlog IPC 卡死导致 PTY 长时间处于 pause 状态
-        const res = await new Promise<{ ok: boolean; data?: string; error?: string }>((resolve) => {
-          let done = false;
-          const timer = window.setTimeout(() => {
-            if (done) return;
-            done = true;
-            resolve({ ok: false, error: "timeout" });
-          }, 1200);
-          this.hostPty.backlog!(ptyId, { maxChars: 900_000 })
-            .then((r) => {
-              if (done) return;
-              done = true;
-              try { window.clearTimeout(timer); } catch {}
-              resolve((r || { ok: false }) as any);
-            })
-            .catch((err) => {
-              if (done) return;
-              done = true;
-              try { window.clearTimeout(timer); } catch {}
-              resolve({ ok: false, error: String((err as any)?.message || err) });
-            });
-        });
-        // 回放结果返回时再次确认绑定关系，避免延迟结果写入已切换 PTY 的 tab。
-        if (this.getPtyId(tabId) !== ptyId || this.backlogHydratingPtyByTab[tabId] !== ptyId)
-          return;
-        if (res && res.ok && typeof res.data === "string" && res.data.length > 0) {
-          try { this.adapters[tabId]?.write(res.data); } catch {}
-        }
-        this.backlogHydratedPtyByTab[tabId] = ptyId;
-      } catch {
-        // ignore
-      } finally {
-        if (this.backlogHydratingPtyByTab[tabId] === ptyId)
-          delete this.backlogHydratingPtyByTab[tabId];
-        try { this.hostPty.resume?.(ptyId); } catch {}
-        try { this.scheduleResizeSync(tabId, true); } catch {}
-      }
-    })();
+    this.wireUp(tabId, ptyId);
   }
 
   /**
@@ -3348,8 +3276,7 @@ export default class TerminalManager {
     try { if (container && container.parentNode) container.parentNode.removeChild(container); } catch {}
     delete this.containers[tabId];
     delete this.scrollSnapshotByTab[tabId];
-    delete this.backlogHydratedPtyByTab[tabId];
-    delete this.backlogHydratingPtyByTab[tabId];
+    delete this.boundPtyByTab[tabId];
 
     if (alsoClosePty) {
       const pid = this.getPtyId(tabId);

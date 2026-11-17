@@ -34,27 +34,29 @@ describe("Windows 子进程环境刷新", () => {
     expect(next).toEqual({ Path: env.Path + ";X:\\工具 目录;X:\\Apps\\agy\\bin", KEEP: "unchanged" });
     expect(env.Path).toBe("X:\\Custom;X:\\Tools;X:\\System");
     expect(execFile).toHaveBeenCalledWith(
-      "pwsh.exe",
-      expect.arrayContaining(["-NoProfile", "-NonInteractive"]),
+      expect.stringMatching(/[\\/]windows-environment\.exe$/),
+      [],
       expect.objectContaining({ windowsHide: true, timeout: expect.any(Number), encoding: "utf8" }),
       expect.any(Function),
     );
   });
 
-  it("已安装 PowerShell 7 时直接查询，不启动旧版进程", async () => {
-    vi.mocked(resolveWindowsShell).mockReturnValue({ command: "pwsh.exe", kind: "pwsh" });
+  it("助手可用时不探测或启动任何 PowerShell", async () => {
     mockPaths([null, "X:\\New"]);
     expect((await refreshWindowsEnvironment({})).Path).toBe("X:\\New");
     expect(execFile).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(execFile).mock.calls[0][0]).toBe("pwsh.exe");
+    expect(resolveWindowsShell).not.toHaveBeenCalled();
   });
 
   it("探测缓存尚未就绪时仍能通过 PATH 使用非默认目录的 PowerShell 7", async () => {
     vi.mocked(resolveWindowsShell).mockReturnValue({ command: "powershell.exe", kind: "powershell" });
     mockPaths([null, "X:\\New"]);
+    vi.mocked(execFile).mockImplementationOnce(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
+      callback(null, "invalid helper output");
+    }) as any);
     expect((await refreshWindowsEnvironment({})).Path).toBe("X:\\New");
-    expect(execFile).toHaveBeenCalledTimes(1);
-    expect(vi.mocked(execFile).mock.calls[0][0]).toBe("pwsh.exe");
+    expect(execFile).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(execFile).mock.calls[1]).toEqual(["pwsh.exe", expect.arrayContaining(["-NoProfile", "-NonInteractive"]), expect.any(Object), expect.any(Function)]);
   });
 
   it("PowerShell 7 启动失败或输出无效时使用剩余预算回退", async () => {
@@ -64,6 +66,10 @@ describe("Windows 子进程环境刷新", () => {
     for (const error of [new Error("missing executable"), null]) {
       mockPaths([null, "X:\\Fallback"]);
       vi.mocked(execFile).mockImplementationOnce(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
+        now += 100;
+        callback(new Error("helper unavailable"), "");
+      }) as any);
+      vi.mocked(execFile).mockImplementationOnce(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
         now += 200;
         callback(error, "invalid json");
         return {};
@@ -71,7 +77,7 @@ describe("Windows 子进程环境刷新", () => {
       expect((await refreshWindowsEnvironment({})).Path).toBe("X:\\Fallback");
       const call = vi.mocked(execFile).mock.calls.at(-1)!;
       expect(call[0]).toMatch(/WindowsPowerShell\\v1\.0\\powershell\.exe$/);
-      expect(call[2]).toMatchObject({ timeout: 2800 });
+      expect(call[2]).toMatchObject({ timeout: 2700 });
     }
   });
 

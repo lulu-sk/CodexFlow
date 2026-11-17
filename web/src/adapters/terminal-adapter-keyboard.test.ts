@@ -66,6 +66,16 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
 
+  it("停帧时连续到达的短输出仍按顺序解析，终端能力询问只回复一次", async () => {
+    vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
+    adapter.write("first");
+    adapter.write(" second\x1b[");
+    adapter.write("c");
+    await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
+    expect(adapter.readCursorTextSnapshot?.()?.text).toContain("first second");
+    expect(outbound).toEqual(["\x1b[?1;2c"]);
+  });
+
   it("真实 xterm 回应 Claude 状态探测，并解析逐字分片的主任务完成状态", async () => {
     providerId = "claude";
     await renderTerminal("\x1b]7501;?\x1b\\");

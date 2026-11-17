@@ -385,17 +385,34 @@ contextBridge.exposeInMainWorld('host', {
     pause: (id: string) => { ipcRenderer.send('pty:pause', { id }); },
     resume: (id: string) => { ipcRenderer.send('pty:resume', { id }); },
     clear: (id: string) => { ipcRenderer.send('pty:clear', { id }); },
-    onData: (id: string, handler: (data: string) => void) => {
+    onData: (id: string, handler: (data: string) => void, includeBacklog = false) => {
       ensurePtyDataDispatcher();
       const key = String(id || '');
       if (!key) return () => {};
-      let set = ptyDataHandlersById.get(key);
-      if (!set) {
-        set = new Set();
-        ptyDataHandlersById.set(key, set);
+      let disposed = false;
+      /** 旧片段已包含在快照中，从这个消息之后再接实时输出，不影响通知等现有订阅者。 */
+      const subscribe = (_event?: unknown, snapshot?: string) => {
+        if (disposed) return;
+        let set = ptyDataHandlersById.get(key);
+        if (!set) ptyDataHandlersById.set(key, set = new Set());
+        set.add(handler);
+        if (snapshot) { try { handler(snapshot); } catch {} }
+      };
+      let channel = "";
+      if (includeBacklog) {
+        const ticket = globalThis.crypto.getRandomValues(new Uint32Array(4)).join("-");
+        channel = "pty:snapshot:" + ticket;
+        ipcRenderer.once(channel, subscribe);
+        void ipcRenderer.invoke("pty:attach", { id: key, ticket }).catch(() => {
+          ipcRenderer.removeListener(channel, subscribe);
+          subscribe();
+        });
+      } else {
+        subscribe();
       }
-      set.add(handler);
       return () => {
+        disposed = true;
+        if (channel) ipcRenderer.removeListener(channel, subscribe);
         try {
           const cur = ptyDataHandlersById.get(key);
           if (!cur) return;

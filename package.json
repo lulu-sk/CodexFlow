@@ -27,7 +27,7 @@
     "predev:electron:dist": "npm run native:electron",
     "dev:electron:dist": "cross-env DEV_SERVER_URL=file://local electron .",
     "dev:dist": "npm run build:electron && npm run build:web && npm run dev:electron:dist",
-    "build:electron": "node scripts/clean-electron-dist.cjs && tsc -p tsconfig.electron.json && tsc -p tsconfig.history-worker.json && node scripts/build-history-worker.cjs",
+    "build:electron": "node scripts/clean-electron-dist.cjs && tsc -p tsconfig.electron.json && tsc -p tsconfig.history-worker.json && node scripts/build-history-worker.cjs && node scripts/build-windows-environment.cjs",
     "build:web": "vite build --config web/vite.config.mts",
     "build": "npm run build:electron && npm run build:web && cross-env npm_config_napi_build_version=8 electron-builder",
     "i18n:report": "node scripts/i18n-check.js STRICT=0",
@@ -122,6 +122,7 @@
       "buildResources": "build"
     },
     "asarUnpack": [
+      "dist/electron/windows-environment.exe",
       "node_modules/node-pty/build/Release/**",
       "node_modules/node-pty/prebuilds/**",
       "node_modules/better-sqlite3/build/Release/**",

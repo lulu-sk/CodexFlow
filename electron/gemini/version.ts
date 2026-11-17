@@ -23,7 +23,7 @@ const GEMINI_CTRL_G_MIN_VERSION = "0.38.0";
 const GEMINI_VERSION_PROBE_TIMEOUT_MS = 2500;
 const GEMINI_VERSION_PROBE_CACHE_TTL_MS = 60_000;
 
-const versionProbeCache = new Map<string, { checkedAt: number; result: GeminiVersionProbeResult }>();
+const versionProbeCache = new Map<string, { checkedAt: number; result: Promise<GeminiVersionProbeResult> }>();
 
 /**
  * 解析 shell 风格命令的前段 token，覆盖 Gemini 启动命令常见写法。
@@ -117,9 +117,8 @@ function quoteCmdArg(value: string): string {
  * @param options 探测参数
  * @returns 标准输出与错误输出合并文本
  */
-async function execGeminiVersionCommand(options: GeminiVersionProbeOptions): Promise<{ output: string; command: string }> {
+async function execGeminiVersionCommand(options: GeminiVersionProbeOptions, versionCommand: ReturnType<typeof resolveGeminiVersionCommand>): Promise<{ output: string; command: string }> {
   const terminal = normalizeTerminal(options.terminal);
-  const versionCommand = resolveGeminiVersionCommand(options.startupCmd);
   const commandLabel = [versionCommand.command, ...versionCommand.args].join(" ");
   if (terminal === "wsl" && process.platform === "win32") {
     const distro = String(options.distro || "").trim();
@@ -224,34 +223,32 @@ export function resolveGeminiExternalEditorShortcutFromVersion(version: string |
  */
 export async function resolveGeminiExternalEditorShortcut(options: GeminiVersionProbeOptions): Promise<GeminiVersionProbeResult> {
   const terminal = normalizeTerminal(options.terminal);
+  const versionCommand = resolveGeminiVersionCommand(options.startupCmd);
   const cacheKey = JSON.stringify({
     terminal,
     distro: terminal === "wsl" ? String(options.distro || "").trim() : "",
-    startupCmd: String(options.startupCmd || "gemini").trim(),
+    versionCommand,
   });
   const cached = versionProbeCache.get(cacheKey);
   if (cached && Date.now() - cached.checkedAt < GEMINI_VERSION_PROBE_CACHE_TTL_MS)
     return cached.result;
 
-  try {
-    const executed = await execGeminiVersionCommand({ ...options, terminal });
+  const result = execGeminiVersionCommand({ ...options, terminal }, versionCommand).then((executed): GeminiVersionProbeResult => {
     const version = parseGeminiCliVersion(executed.output);
-    const result: GeminiVersionProbeResult = {
+    return {
       ok: !!version,
       shortcut: resolveGeminiExternalEditorShortcutFromVersion(version),
       version: version || undefined,
       command: executed.command,
       error: version ? undefined : "version not found",
     };
-    versionProbeCache.set(cacheKey, { checkedAt: Date.now(), result });
-    return result;
-  } catch (error: any) {
-    const result: GeminiVersionProbeResult = {
+  }).catch((error): GeminiVersionProbeResult => {
+    return {
       ok: false,
       shortcut: "auto",
       error: String(error?.message || error),
     };
-    versionProbeCache.set(cacheKey, { checkedAt: Date.now(), result });
-    return result;
-  }
+  });
+  versionProbeCache.set(cacheKey, { checkedAt: Date.now(), result });
+  return result;
 }

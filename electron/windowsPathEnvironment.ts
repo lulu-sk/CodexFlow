@@ -14,7 +14,7 @@ type WindowsEnvironmentSnapshot = {
 let pendingEnvironment: Promise<WindowsEnvironmentSnapshot | null> | null = null;
 
 /**
- * 优先使用启动更快的 PowerShell 7，失败时在同一超时预算内回退；仅合并并发查询。
+ * 优先直接读取 Windows 环境，助手不可用时在同一预算内回退；只共享正在进行的查询。
  */
 function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
   if (pendingEnvironment) return pendingEnvironment;
@@ -22,15 +22,22 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
     process.env.SystemRoot || "C:\\Windows",
     "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
   );
-  const preferred = resolveWindowsShell("pwsh");
-  // 探测缓存尚未就绪时直接尝试 PATH，兼容安装在非默认目录的 PowerShell 7。
-  const shells = [preferred.kind === "pwsh" ? preferred.command : "pwsh.exe", fallbackShell];
   const deadline = Date.now() + 3000;
   pendingEnvironment = (async () => {
+    const helper = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
+    const direct = await queryWindowsEnvironment(helper, [], 750);
+    if (direct) return direct;
+    const preferred = resolveWindowsShell("pwsh");
+    const shells = [preferred.kind === "pwsh" ? preferred.command : "pwsh.exe", fallbackShell];
+    const script = [
+      "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding",
+      "$values = @{ machine = [Environment]::GetEnvironmentVariables('Machine'); user = [Environment]::GetEnvironmentVariables('User') }",
+      "ConvertTo-Json -InputObject $values -Depth 3 -Compress",
+    ].join("; ");
     for (const shell of shells) {
       const remaining = deadline - Date.now();
       if (remaining <= 0) break;
-      const snapshot = await queryWindowsEnvironment(shell, remaining);
+      const snapshot = await queryWindowsEnvironment(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], remaining);
       if (snapshot) return snapshot;
     }
     return null;
@@ -39,14 +46,9 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
 }
 
 /** 只读查询系统与用户环境；结果仅用于子进程，不写入文件或日志。 */
-function queryWindowsEnvironment(shell: string, timeout: number): Promise<WindowsEnvironmentSnapshot | null> {
-  const script = [
-    "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding",
-    "$values = @{ machine = [Environment]::GetEnvironmentVariables('Machine'); user = [Environment]::GetEnvironmentVariables('User') }",
-    "ConvertTo-Json -InputObject $values -Depth 3 -Compress",
-  ].join("; ");
+function queryWindowsEnvironment(file: string, args: string[], timeout: number): Promise<WindowsEnvironmentSnapshot | null> {
   return new Promise<WindowsEnvironmentSnapshot | null>((resolve) => {
-    execFile(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
+    execFile(file, args, {
       encoding: "utf8",
       windowsHide: true,
       timeout,
