@@ -451,6 +451,107 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it("提交与搁置切换时跟随当前选区，忽略较晚返回的旧差异", async () => {
+    const previousHost = window.host;
+    const pending: Array<() => void> = [];
+    /** 暂停几个差异请求，控制返回顺序。 */
+    const defer = (): Promise<void> => new Promise((resolve) => { pending.push(resolve); });
+    const workingDiff = defer();
+    const shelfDiff = defer();
+    const standaloneDiff = defer();
+    const workPath = "working.txt";
+    const shelfPaths = ["first.txt", "second.txt"];
+    const shelfRef = "shelf@{1}";
+    let workingRequests = 0;
+    let firstShelfRequests = 0;
+    const call = vi.fn(async ({ action, payload }: { action: string; payload?: { path?: string; mode?: string; shelfRef?: string } }) => {
+      if (action === "repo.detect")
+        return { ok: true, data: { isRepo: true, repoRoot: "/repo", branch: "main" } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot: "/repo", branch: "main", ignoredEntries: [],
+        entries: [{
+          path: workPath, x: " ", y: "M", staged: false, unstaged: true,
+          untracked: false, ignored: false, renamed: false, deleted: false,
+          statusText: "M", changeListId: "default",
+        }],
+        changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
+      } };
+      if (action === "log.get") return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      if (action === "shelf.list") return { ok: true, data: { items: [{
+        ref: shelfRef, repoRoot: "/repo", repoRoots: ["/repo"], message: "示例补丁", displayName: "示例补丁",
+        createdAt: "2026-03-26T10:00:00.000Z", source: "manual", saveChangesPolicy: "shelve", state: "saved",
+        hasIndexPatch: false, hasWorktreePatch: true, hasUntrackedFiles: false, paths: shelfPaths,
+      }] } };
+      if (action === "diff.get") {
+        const { path, mode } = payload || {};
+        if (mode === "working" && ++workingRequests === 1) await workingDiff;
+        if (mode === "shelf" && path === shelfPaths[0]) {
+          firstShelfRequests += 1;
+          if (firstShelfRequests === 2) await shelfDiff;
+          if (firstShelfRequests === 4) await standaloneDiff;
+        }
+        return { ok: true, data: { path, mode, isBinary: false, leftText: "原文", rightText: "修改" } };
+      }
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 点击左侧标签，避免命中同名提交按钮。 */
+    const selectTab = (label: string): void => {
+      Array.from(host.querySelectorAll<HTMLButtonElement>("button[data-state]"))
+        .find((button) => button.textContent?.trim() === label)!.click();
+    };
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/repo" active={true} />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      expect(workingRequests).toBe(1);
+
+      await act(async () => { selectTab("搁置"); });
+      const preview = host.querySelector(".cf-git-diff-panel")!;
+      expect(preview.textContent).toContain(shelfPaths[0]);
+      expect(preview.textContent).toContain("1/2");
+      expect(preview.querySelector('button[title="在更改中定位"]')).toBeNull();
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({
+        action: "diff.get", payload: expect.objectContaining({ mode: "shelf", shelfRef, path: shelfPaths[0] }),
+      }));
+
+      for (const path of shelfPaths)
+        await act(async () => { host.querySelector<HTMLButtonElement>(`button[title="${path}"]`)!.click(); });
+      expect(firstShelfRequests).toBe(2);
+      expect(preview.textContent).toContain(shelfPaths[1]);
+      await act(async () => { pending.slice(0, 2).forEach((release) => release()); });
+      expect(preview.textContent).toContain(shelfPaths[1]);
+      expect(preview.textContent).not.toContain(shelfPaths[0]);
+      expect(preview.textContent).not.toContain(workPath);
+
+      await act(async () => { selectTab("提交"); });
+      expect(preview.textContent).toContain(workPath);
+      expect(preview.textContent).not.toContain(shelfPaths[1]);
+
+      await act(async () => { selectTab("搁置"); });
+      await act(async () => { host.querySelector<HTMLButtonElement>(`button[title="${shelfPaths[0]}"]`)!
+        .dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+      const standaloneAction = Array.from(document.querySelectorAll<HTMLButtonElement>('[data-action-group="shelf-browser"] button'))
+        .find((button) => button.textContent?.trim() === "在新标签页中显示差异");
+      expect(standaloneAction).toBeDefined();
+      await act(async () => { standaloneAction?.click(); });
+      expect(firstShelfRequests).toBe(4);
+      await act(async () => { pending[2](); });
+      expect(host.querySelector('button[title="退出全屏 Diff"]')).not.toBeNull();
+      expect(host.querySelector(".cf-git-diff-panel-fullscreen")?.textContent).toContain(shelfPaths[0]);
+    } finally {
+      pending.forEach((release) => release());
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it.each(["继续输入", "切换活动列表", "切换仓库", "清空请求等待期间输入", "原草稿未变"])("提交成功只清理原稿：%s", async (scenario) => {
     const previousHost = window.host;
     let releaseCommit!: () => void;

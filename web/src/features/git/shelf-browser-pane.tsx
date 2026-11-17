@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
@@ -53,6 +53,7 @@ type ShelfBrowserPaneProps = {
   onRecycleShelf(shelf: GitShelfItem): void;
   onRestoreArchivedShelf(shelf: GitShelfItem): void;
   onDeleteShelfPermanently(shelf: GitShelfItem): void;
+  onPreviewSelection?(shelf: GitShelfItem | null, selectedPaths: string[]): void;
   onRunDiffAction?(
     shelf: GitShelfItem,
     selectedPaths: string[],
@@ -177,6 +178,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
     onRecycleShelf,
     onRestoreArchivedShelf,
     onDeleteShelfPermanently,
+    onPreviewSelection,
     onRunDiffAction,
     onCreatePatch,
     onStashAction,
@@ -185,6 +187,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
     return resolveGitTextWith(t, key, fallback, values);
   }, [t]);
   const [activeRowKey, setActiveRowKey] = useState<string>("");
+  const lastPreviewSelectionRef = useRef("");
   const [expandedRows, setExpandedRows] = useState<Record<string, boolean>>({});
   const [menu, setMenu] = useState<ShelfBrowserMenuState | null>(null);
   const groupingKeys = useMemo(
@@ -212,7 +215,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
     [groupingKeys, gt, items, viewState.showRecycled],
   );
   const activeRow = useMemo(
-    () => rows.find((row) => row.key === activeRowKey) || null,
+    () => rows.find((row) => row.key === activeRowKey) || rows[0] || null,
     [activeRowKey, rows],
   );
   const menuRow = useMemo(
@@ -239,20 +242,38 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
   const activeDeleteActionLabel = resolveShelfDeleteActionLabel(activeRow, gt);
 
   useEffect(() => {
-    if (rows.length <= 0) {
-      if (activeRowKey) setActiveRowKey("");
-      if (menu) setMenu(null);
+    const nextKey = activeRow?.key || "";
+    if (nextKey !== activeRowKey) setActiveRowKey(nextKey);
+  }, [activeRow, activeRowKey]);
+
+  /** 选区没有实际变化时，保留预览中已翻到的文件。 */
+  useEffect(() => {
+    if (!onPreviewSelection) {
+      lastPreviewSelectionRef.current = "";
       return;
     }
-    if (rows.some((row) => row.key === activeRowKey)) return;
-    setActiveRowKey(rows[0]!.key);
-  }, [activeRowKey, menu, rows]);
+    const shelf = resolveShelfRowOwner(activeRow);
+    const paths = resolveShelfRowSelectionPaths(activeRow);
+    const selection = JSON.stringify([shelf?.ref, paths]);
+    if (lastPreviewSelectionRef.current === selection) return;
+    lastPreviewSelectionRef.current = selection;
+    onPreviewSelection(shelf, paths);
+  }, [activeRow, onPreviewSelection]);
 
   useEffect(() => {
     if (!menu) return;
     if (rows.some((row) => row.key === menu.rowKey)) return;
     setMenu(null);
   }, [menu, rows]);
+
+  /**
+   * 再次点击已选节点时，允许重新打开手动关闭的预览。
+   */
+  const selectRow = (row: GitShelfBrowserRow): void => {
+    setActiveRowKey(row.key);
+    if (row.key === activeRow?.key)
+      onPreviewSelection?.(resolveShelfRowOwner(row), resolveShelfRowSelectionPaths(row));
+  };
 
   /**
    * 切换目录/shelf/tag 节点展开态；未显式记录的节点默认视为展开，保持与参考实现一致的初始展开语义。
@@ -478,7 +499,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
           {rows.length > 0 ? (
             <div className="divide-y divide-[var(--cf-border)]">
               {rows.map((row) => {
-                const selected = row.key === activeRowKey;
+                const selected = row.key === activeRow?.key;
                 const shelf = resolveShelfRowOwner(row);
                 const archived = !!shelf && isArchivedShelfItem(shelf);
                 const stateLabel = shelf ? resolveShelfStateBadgeLabel(shelf.state, gt) : "";
@@ -510,9 +531,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                       <button
                         type="button"
                         className="min-w-0 text-left"
-                        onClick={() => {
-                          setActiveRowKey(row.key);
-                        }}
+                        onClick={() => selectRow(row)}
                         onDoubleClick={(event) => {
                           toggleExpanded(row.key, event.altKey);
                         }}
@@ -555,9 +574,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                       <button
                         type="button"
                         className="flex min-w-0 items-center gap-2 text-left"
-                        onClick={() => {
-                          setActiveRowKey(row.key);
-                        }}
+                        onClick={() => selectRow(row)}
                         onDoubleClick={(event) => {
                           toggleExpanded(row.key, event.altKey);
                         }}
@@ -577,6 +594,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
 
                 if (row.kind === "shelf") {
                   const title = row.shelf.message || row.shelf.displayName || row.shelf.ref;
+                  const dateText = formatShelfDateText(row.shelf.createdAt);
                   const summary = formatShelfBrowserDirectorySummary({
                     fileCount: row.fileCount,
                     directoryCount: row.directoryCount,
@@ -585,7 +603,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                     <div
                       key={row.key}
                       className={cn(
-                        "cf-git-list-row grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 px-2 py-2 text-xs",
+                        "cf-git-list-row grid grid-cols-[auto_minmax(0,1fr)] items-start gap-2 px-2 py-1.5 text-xs",
                         selected ? "cf-git-row-selected" : "",
                       )}
                       onContextMenu={(event) => {
@@ -613,25 +631,22 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                       <button
                         type="button"
                         className="min-w-0 text-left"
-                        onClick={() => {
-                          setActiveRowKey(row.key);
-                        }}
+                        onClick={() => selectRow(row)}
                         onDoubleClick={() => {
                           runPrimaryAction(row);
                         }}
                         title={title}
                       >
                         <div className="flex min-w-0 items-center gap-2">
-                          <div className={cn("truncate font-medium", archived ? "text-[var(--cf-text-secondary)]" : "text-[var(--cf-text-primary)]")}>
+                          <div className={cn("min-w-0 flex-1 truncate font-medium", archived ? "text-[var(--cf-text-secondary)]" : "text-[var(--cf-text-primary)]")}>
                             {title}
                           </div>
-                          {row.shelf.originalChangeListName ? <Badge variant="secondary" className="text-[10px]">{row.shelf.originalChangeListName}</Badge> : null}
-                          {stateLabel ? <Badge variant="secondary" className="text-[10px]">{stateLabel}</Badge> : null}
+                          <span className="max-w-[40%] shrink-0 truncate text-[11px] text-[var(--cf-text-secondary)]" title={summary}>{summary}</span>
                         </div>
-                        <div className="mt-1 flex min-w-0 items-center gap-2 text-[11px] text-[var(--cf-text-secondary)]">
-                          <span className="truncate">{row.shelf.ref}</span>
-                          <span className="shrink-0">·</span>
-                          <span className="truncate">{formatShelfDateText(row.shelf.createdAt)}</span>
+                        <div className="mt-0.5 flex min-w-0 items-center gap-1.5 text-[11px] text-[var(--cf-text-secondary)]">
+                          {stateLabel ? <Badge variant="secondary" className="shrink-0 whitespace-nowrap px-1.5 py-0 text-[10px]">{stateLabel}</Badge> : null}
+                          {row.shelf.originalChangeListName ? <Badge variant="secondary" className="block min-w-0 max-w-[40%] truncate px-1.5 py-0 text-[10px]" title={row.shelf.originalChangeListName}>{row.shelf.originalChangeListName}</Badge> : null}
+                          <span className="min-w-0 truncate" title={`${row.shelf.ref} · ${dateText}`}>{dateText}</span>
                         </div>
                         {row.shelf.lastError ? (
                           <div className="mt-1 truncate text-[11px] text-[var(--cf-red)]" title={row.shelf.lastError}>
@@ -639,9 +654,6 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                           </div>
                         ) : null}
                       </button>
-                      <span className="truncate pt-0.5 text-[11px] text-[var(--cf-text-secondary)]">
-                        {summary}
-                      </span>
                     </div>
                   );
                 }
@@ -650,7 +662,7 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                   <div
                     key={row.key}
                     className={cn(
-                      "cf-git-list-row grid grid-cols-[auto_minmax(0,1fr)_auto] items-center gap-2 px-2 py-1.5 text-xs",
+                      "cf-git-list-row grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 px-2 py-1.5 text-xs",
                       selected ? "cf-git-row-selected" : "",
                     )}
                     onContextMenu={(event) => {
@@ -661,20 +673,20 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
                     <button
                       type="button"
                       className="flex min-w-0 items-center gap-2 text-left"
-                      onClick={() => {
-                        setActiveRowKey(row.key);
-                      }}
+                      onClick={() => selectRow(row)}
                       onDoubleClick={() => {
                         runPrimaryAction(row);
                       }}
                       title={row.path}
                     >
                       <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--cf-accent)]" />
-                      <span className={cn("truncate", archived ? "text-[var(--cf-text-secondary)]" : "text-[var(--cf-text-primary)]")}>
+                      <span className={cn("max-w-[75%] shrink-0 truncate", archived ? "text-[var(--cf-text-secondary)]" : "text-[var(--cf-text-primary)]")}>
                         {row.fileName}
                       </span>
+                      {!viewState.groupByDirectory && row.directory ? (
+                        <span className="min-w-0 truncate text-[11px] text-[var(--cf-text-secondary)]">{row.directory}</span>
+                      ) : null}
                     </button>
-                    <span className="truncate text-[11px] text-[var(--cf-text-secondary)]">{row.directory}</span>
                   </div>
                 );
               })}
@@ -687,11 +699,11 @@ export function ShelfBrowserPane(props: ShelfBrowserPaneProps): JSX.Element {
         </div>
 
         {stashItems.length > 0 ? (
-          <div className="shrink-0 border-t border-[var(--cf-border)]">
-            <div className="border-b border-[var(--cf-border)] px-3 py-2 text-[10px] font-apple-medium uppercase tracking-[0.08em] text-[var(--cf-text-secondary)]">
+          <div className="flex max-h-[40%] min-h-0 shrink-0 flex-col border-t border-[var(--cf-border)]">
+            <div className="shrink-0 border-b border-[var(--cf-border)] px-3 py-2 text-[10px] font-apple-medium uppercase tracking-[0.08em] text-[var(--cf-text-secondary)]">
               {gt("shelf.stash.title", "暂存列表")}
             </div>
-            <div className="max-h-[188px] overflow-auto bg-[var(--cf-surface-solid)]">
+            <div className="min-h-0 max-h-[188px] overflow-auto bg-[var(--cf-surface-solid)]">
               {stashItems.map((stash) => (
                 <div key={stash.ref} className="cf-git-list-row border-b border-[var(--cf-border)] px-3 py-2 text-xs last:border-b-0">
                   <div className="truncate font-medium text-[var(--cf-text-primary)]">{stash.message || stash.ref}</div>
