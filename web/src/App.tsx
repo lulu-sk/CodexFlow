@@ -14045,6 +14045,7 @@ export default function CodexFlowManagerUI() {
                     title={hasGitTab ? (t("projects:gitWorkbenchOpen", "Git 工作台已打开") as string) : undefined}
                   >
                     <span className="relative z-[1]">{liveCount}</span>
+                    {hasWorkingTab ? <span aria-hidden="true" className="cf-project-live-badge-ring" /> : null}
                   </span>
                 ) : hasGitTab ? (
                   <span
