@@ -269,12 +269,6 @@ body {
 }
 
 /* 项目会话数徽标：空闲为浅底描边，工作中为实心渐变 + 旋转弧环 */
-@property --cf-badge-spin {
-  syntax: "<angle>";
-  inherits: false;
-  initial-value: 0deg;
-}
-
 .cf-project-live-badge {
   position: relative;
   isolation: isolate;
@@ -308,18 +302,28 @@ body {
 }
 
 /* 缓慢流光环：淡色整环上有一段两侧柔和过渡的高光，没有“追逐”的头尾感 */
-.cf-project-live-badge-working::before {
-  content: "";
+.cf-project-live-badge-ring {
   position: absolute;
   inset: -3px;
   padding: 1.5px;
   border-radius: inherit;
   pointer-events: none;
-  background: conic-gradient(from var(--cf-badge-spin), rgba(90, 200, 250, 0.14) 0%, rgba(90, 200, 250, 0.14) 20%, rgba(90, 200, 250, 0.6) 50%, rgba(90, 200, 250, 0.14) 80%, rgba(90, 200, 250, 0.14) 100%);
   -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
   -webkit-mask-composite: xor;
   mask-composite: exclude;
+}
+
+/* 固定胶囊形遮罩，只旋转内部渐变，避免逐帧修改渐变参数触发样式重算与重绘。 */
+.cf-project-live-badge-ring::before {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  width: 200%;
+  aspect-ratio: 1;
+  background: conic-gradient(rgba(90, 200, 250, 0.14) 0%, rgba(90, 200, 250, 0.14) 20%, rgba(90, 200, 250, 0.6) 50%, rgba(90, 200, 250, 0.14) 80%, rgba(90, 200, 250, 0.14) 100%);
   animation: cf-project-live-badge-spin 4.8s linear infinite;
+  transform: translate(-50%, -50%);
 }
 
 /* 项目仅打开 Git 工作台：中性灰胶囊，区别于蓝色的运行中会话 */
@@ -372,8 +376,11 @@ body {
 }
 
 @keyframes cf-project-live-badge-spin {
+  from {
+    transform: translate(-50%, -50%) rotate(0deg);
+  }
   to {
-    --cf-badge-spin: 360deg;
+    transform: translate(-50%, -50%) rotate(360deg);
   }
 }
 
@@ -389,7 +396,7 @@ body {
 
 @media (prefers-reduced-motion: reduce) {
   .cf-project-live-badge,
-  .cf-project-live-badge::before,
+  .cf-project-live-badge-ring::before,
   .cf-project-child-indicator-working {
     animation: none !important;
   }

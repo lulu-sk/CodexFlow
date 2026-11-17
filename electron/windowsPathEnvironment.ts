@@ -4,6 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
+import { resolveWindowsShell } from "./shells.js";
 
 type WindowsEnvironmentSnapshot = {
   machine: NodeJS.ProcessEnv;
@@ -13,25 +14,42 @@ type WindowsEnvironmentSnapshot = {
 let pendingEnvironment: Promise<WindowsEnvironmentSnapshot | null> | null = null;
 
 /**
- * 只读查询系统与用户当前的环境变量，并合并同时发生的查询。
- * 查询结果只在内存中用于创建子进程，不写入文件或日志。
+ * 优先使用启动更快的 PowerShell 7，失败时在同一超时预算内回退；仅合并并发查询。
  */
 function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
   if (pendingEnvironment) return pendingEnvironment;
-  const shell = path.win32.join(
+  const fallbackShell = path.win32.join(
     process.env.SystemRoot || "C:\\Windows",
     "System32", "WindowsPowerShell", "v1.0", "powershell.exe",
   );
+  const preferred = resolveWindowsShell("pwsh");
+  // 探测缓存尚未就绪时直接尝试 PATH，兼容安装在非默认目录的 PowerShell 7。
+  const shells = [preferred.kind === "pwsh" ? preferred.command : "pwsh.exe", fallbackShell];
+  const deadline = Date.now() + 3000;
+  pendingEnvironment = (async () => {
+    for (const shell of shells) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) break;
+      const snapshot = await queryWindowsEnvironment(shell, remaining);
+      if (snapshot) return snapshot;
+    }
+    return null;
+  })().finally(() => { pendingEnvironment = null; });
+  return pendingEnvironment;
+}
+
+/** 只读查询系统与用户环境；结果仅用于子进程，不写入文件或日志。 */
+function queryWindowsEnvironment(shell: string, timeout: number): Promise<WindowsEnvironmentSnapshot | null> {
   const script = [
     "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding",
     "$values = @{ machine = [Environment]::GetEnvironmentVariables('Machine'); user = [Environment]::GetEnvironmentVariables('User') }",
     "ConvertTo-Json -InputObject $values -Depth 3 -Compress",
   ].join("; ");
-  pendingEnvironment = new Promise<WindowsEnvironmentSnapshot | null>((resolve) => {
+  return new Promise<WindowsEnvironmentSnapshot | null>((resolve) => {
     execFile(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script], {
       encoding: "utf8",
       windowsHide: true,
-      timeout: 3000,
+      timeout,
       maxBuffer: 1024 * 1024,
     }, (error, stdout) => {
       if (error) return resolve(null);
@@ -46,8 +64,7 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
         resolve(null);
       }
     });
-  }).finally(() => { pendingEnvironment = null; });
-  return pendingEnvironment;
+  });
 }
 
 /**
