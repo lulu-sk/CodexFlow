@@ -4,7 +4,8 @@
 
 import React, { act } from "react";
 import { createRoot } from "react-dom/client";
-import { describe, expect, it, vi } from "vitest";
+import { beforeAll, describe, expect, it, vi } from "vitest";
+import i18next from "i18next";
 import GitWorkbench from "./git-workbench";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -708,6 +709,118 @@ describe("Git 工作台首次加载", () => {
         await click(toggle, true);
         expect(host.querySelector(child)).not.toBeNull();
       }
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      vi.useRealTimers();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+});
+
+describe("Git 工作台变基拉取", () => {
+  beforeAll(async () => {
+    await i18next.init({ lng: "zh", resources: { zh: { git: {} } } });
+  });
+
+  it.each([
+    { scenario: "恢复搁置时出现冲突", hasConflict: true },
+    { scenario: "恢复搁置失败但没有冲突", hasConflict: false },
+  ])("$scenario 时区分分支更新和本地改动恢复", async ({ hasConflict }) => {
+    const previousHost = window.host;
+    const repoRoot = "/pull-repo";
+    const conflictPath = "conflict.txt";
+    const conflictTitle = "恢复已保存改动时发现冲突";
+    const restoreMessage = hasConflict ? "恢复本地改动时检测到冲突" : "本地改动未恢复，搁置记录已保留";
+    const savedChangesLabel = "查看搁置记录";
+    const labels = { base: "基础版本", ours: "已保存改动", theirs: "更新后的版本", working: "结果" };
+    const conflictEntry = {
+      path: conflictPath, fileName: conflictPath, directoryPath: "", conflictState: "unresolved",
+      reverseSides: true, canOpenMerge: true, canOpenFile: true, oursState: "modified", theirsState: "modified",
+      base: { label: labels.base, available: true }, ours: { label: labels.ours, available: true },
+      theirs: { label: labels.theirs, available: true }, working: { label: labels.working, available: true },
+    };
+    let pulled = false;
+    const call = vi.fn(async ({ action }: { action: string; payload?: Record<string, unknown> }) => {
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
+      if (action === "branch.popup") return { ok: true, data: {
+        repoRoot, selectedRepoRoot: repoRoot, currentBranch: "main",
+        remotes: [{ name: "origin" }],
+        groups: { local: [{ name: "main", upstream: "origin/main" }], remote: [{ name: "origin/main" }], favorites: [], recent: [] },
+      } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot, branch: "main", operationState: "normal", ignoredEntries: [],
+        entries: pulled && hasConflict ? [{
+          path: conflictPath, x: "U", y: "U", staged: false, unstaged: true, untracked: false, ignored: false,
+          renamed: false, deleted: false, statusText: "UU", conflictState: "conflict", changeListId: "default",
+        }] : [],
+        changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
+      } };
+      if (action === "log.get") return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
+      if (action === "update.options.get") return { ok: true, data: {
+        options: { pull: { mode: "rebase", options: [] } },
+        pullCapabilities: { noVerify: false },
+      } };
+      if (action === "update.options.set") return { ok: true };
+      if (action === "branch.action") {
+        pulled = true;
+        return { ok: true, data: {
+          method: "rebase", upstream: "origin/main", shouldRefresh: true,
+          preservingState: {
+            status: "restore-failed", saveChangesPolicy: "shelve", message: restoreMessage,
+            savedChangesAction: {
+              kind: "open-saved-changes", label: savedChangesLabel, repoRoot,
+              payload: { saveChangesPolicy: "shelve", ref: "saved-changes" },
+            },
+            conflictResolverDialog: hasConflict
+              ? { title: conflictTitle, description: restoreMessage, repoRoot, reverseMerge: true }
+              : undefined,
+          },
+        } };
+      }
+      if (action === "changes.conflictResolver.get") return { ok: true, data: {
+        reverseSides: true, labels, entries: [conflictEntry], unresolvedEntries: [conflictEntry], resolvedEntries: [],
+        unresolvedCount: 1, resolvedCount: 0,
+      } };
+      return { ok: false, error: "测试未提供此数据" };
+    });
+    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    vi.useFakeTimers();
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath={repoRoot} active />); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+      const pull = host.querySelector<HTMLButtonElement>('button[title="拉取远端分支"]');
+      expect(pull?.disabled).toBe(false);
+      await act(async () => { pull?.click(); });
+      const submit = document.querySelector<HTMLButtonElement>('[data-testid="git-pull-submit"]');
+      expect(submit?.disabled).toBe(false);
+      await act(async () => { submit?.click(); });
+      await act(async () => { await vi.advanceTimersByTimeAsync(300); });
+
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({
+        action: "branch.action",
+        payload: expect.objectContaining({ action: "pullRemote", ref: "origin/main", mode: "rebase", repoPath: repoRoot }),
+      }));
+      const resolverCalls = call.mock.calls.filter(([request]) => request.action === "changes.conflictResolver.get");
+      const dialog = document.querySelector('[data-cf-dialog-content="true"]');
+      if (hasConflict) {
+        expect(dialog?.textContent).toContain(conflictTitle);
+        expect(resolverCalls).toContainEqual([expect.objectContaining({
+          payload: expect.objectContaining({ repoPath: repoRoot, paths: [conflictPath], reverse: true }),
+        })]);
+      } else {
+        expect(dialog).toBeNull();
+        expect(resolverCalls).toHaveLength(0);
+        expect(host.textContent).not.toContain("当前没有可处理的冲突文件");
+      }
+      const notice = host.querySelector(".cf-git-banner-warn");
+      expect(notice?.textContent).toContain("已通过");
+      expect(notice?.textContent).toContain(hasConflict ? "恢复本地改动时发生冲突" : restoreMessage);
+      expect(Array.from(notice?.querySelectorAll("button") || []).some((button) => button.textContent === savedChangesLabel)).toBe(true);
     } finally {
       await act(async () => root.unmount());
       host.remove();

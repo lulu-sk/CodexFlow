@@ -2595,6 +2595,7 @@
     "updatedWithUpstreamAndRestoreFailed": "Updated {{subject}} by {{method}}{{upstreamSuffix}}{{suffix}}",
     "updatedAndRestoreFailed": "Updated {{subject}} by {{method}}{{suffix}}",
     "localChangesNotRestored": ", but local changes were not restored automatically",
+    "localChangesRestoreConflict": "; conflicts occurred while restoring local changes",
     "preservedLocalChanges": "with local changes preserved",
     "restoredLocalChanges": "local changes restored",
     "updatedWithUpstream": "Updated {{method}} {{subject}}{{upstreamSuffix}}{{suffixText}}",
