@@ -609,7 +609,7 @@ type HistoryListCacheEntry = {
 };
 
 // 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
-const PARSER_VERSION = 'v23';
+const PARSER_VERSION = 'v24';
 const CACHE_SCHEMA_VERSION = '3';
 
 /**
@@ -1941,6 +1941,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const recentImagePathCandidates: string[] = [];
   const imagePathCandidatesByCallId = new Map<string, string[]>();
+  const execImageCalls = new Map<string, { turnId: string; literals: string; ordered: boolean; paths: Map<number, string>; ambiguous: boolean }>();
   const turnDiffMessagesByKey = new Map<string, Message>();
   const turnDiffSourceByKey = new Map<string, 'apply_patch' | 'file_change' | 'turn_diff'>();
   // 无同轮正文时按最后一次替换的位置排序，同一位置保留更新先后。
@@ -2195,6 +2196,37 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
     if (candidates[imageIndex]) return String(candidates[imageIndex] || '');
     if (candidates.length > 0) return String(candidates[candidates.length - 1] || '');
     return latestImagePathCandidate();
+  }
+
+  /** 用 ImageView 的实际路径补全 exec 参数里拼接出的路径。 */
+  function rememberExecImageView(turnId: string, value: unknown): void {
+    if (typeof value !== 'string') return;
+    let localPath = value;
+    if (/^file:\/\//i.test(value)) {
+      try {
+        const url = new URL(value);
+        const decoded = decodeURIComponent(url.pathname);
+        localPath = url.hostname ? '\\\\' + url.hostname + decoded.replace(/\//g, '\\') :
+          /^\/[a-z]:\//i.test(decoded) ? decoded.slice(1).replace(/\//g, '\\') : decoded;
+      } catch { return; }
+    }
+    const name = path.win32.basename(localPath);
+    if (!name) return;
+    const calls = [...execImageCalls.values()].filter((call) => call.turnId === turnId);
+    const matches: { call: typeof calls[number]; index: number }[] = [];
+    for (const call of calls) {
+      for (let index = call.literals.indexOf(name); index >= 0; index = call.literals.indexOf(name, index + name.length)) {
+        const quote = call.literals[index + name.length];
+        if (/^["'`]$/.test(quote || '') && ['/', '\\', quote].includes(call.literals[index - 1])) matches.push({ call, index });
+      }
+    }
+    if (matches.length !== 1) {
+      for (const call of calls) call.ambiguous = true;
+      return;
+    }
+    const { call, index } = matches[0];
+    if (call.paths.has(index)) call.ambiguous = true;
+    call.paths.set(index, localPath);
   }
 
   /**
@@ -2583,6 +2615,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         : null;
       const completedItemType = String(completedItem?.type || '').trim().toLowerCase();
       const fileChangeItem = completedItemType === 'filechange' ? completedItem : null;
+      if (completedItemType === 'imageview') rememberExecImageView(codexTurnId, completedItem.path);
       if (completedItemType === 'commandexecution') {
         const commandCwd = normalizeCodexFileChangeCwd(completedItem?.cwd || obj.payload?.cwd);
         if (commandCwd) commandCwdByTurn.set(codexTurnId, commandCwd);
@@ -2787,6 +2820,16 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         rememberImagePathsFromText(text);
         const imagePathCandidates = extractImagePathCandidatesFromFunctionCallArguments(callArguments, text);
         rememberImagePathsForCallId((src as any).call_id, imagePathCandidates);
+        if (name === 'exec' && src.type === 'custom_tool_call' && typeof src.call_id === 'string'
+          && typeof callArguments === 'string' && /\btools\.view_image\s*\(/.test(callArguments)) {
+          const batch = callArguments.match(/\bPromise\.all(?:Settled)?\s*\(\s*\[([\s\S]*?)\]\s*(?:\)|\.map\s*\()/)?.[1];
+          const ordered = batch !== undefined
+            && /\bfor\s*\([^)]*\bof\b|\.\s*forEach\s*\(/.test(callArguments)
+            && callArguments.match(/\bimage\s*\(/g)?.length === 1
+            && /\bimage\s*\(\s*[\w$]+\.value\.image_url\s*\)/.test(callArguments)
+            && !/\.\s*(?:sort|reverse|toSorted|toReversed)\s*\(/.test(callArguments);
+          execImageCalls.set(src.call_id, { turnId: codexTurnId, literals: batch ?? callArguments, ordered, paths: new Map(), ambiguous: false });
+        }
         messages.push(withTurnId({ role: 'tool', content: [{ type: 'function_call', text, tags: ['function_call'] }] }, resolveCodexTurnId(obj, src, activeTurnId)));
       } else if (
         obj.type === 'function_call_output'
@@ -2799,9 +2842,23 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         try {
           const outputItems = Array.isArray(src.output) ? src.output : [];
           const callId = String((src as any).call_id || '');
+          const execImages = execImageCalls.get(callId);
+          execImageCalls.delete(callId);
+          const imageCount = execImages ? outputItems.filter(isCodexImageBlockLike).length : 0;
+          // shortcut: 并行批次按静态输入数组顺序配图；日志提供输出路径后改用明确关联。
+          const orderedPaths = execImages && !execImages.ambiguous && execImages.paths.size === imageCount
+            && (imageCount === 1 || execImages.ordered)
+            ? [...execImages.paths].sort(([left], [right]) => left - right).map(([, localPath]) => localPath)
+            : undefined;
+          const legacyPaths = imagePathCandidatesByCallId.get(callId);
+          const execPaths = orderedPaths || (execImages && !execImages.ambiguous && execImages.paths.size === 0
+            && legacyPaths?.length === imageCount ? legacyPaths : undefined);
           let imageIndex = 0;
           for (const item of outputItems) {
-            const imageItem = createCodexImageContent(item, resolveImagePathHintForCallOutput(callId, imageIndex));
+            const pathHint = execImages
+              ? execPaths?.[imageIndex]
+              : resolveImagePathHintForCallOutput(callId, imageIndex);
+            const imageItem = createCodexImageContent(item, pathHint);
             if (imageItem) {
               contentArr.push(imageItem);
               imageIndex += 1;
