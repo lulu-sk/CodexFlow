@@ -3,7 +3,7 @@
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { installInputFocusRecovery } from "./input-focus-recovery";
 
 let dispose: (() => void) | undefined;
@@ -24,12 +24,15 @@ function mouseDown(target: Element, button = 0): MouseEvent {
   return event;
 }
 
+beforeEach(() => { vi.useFakeTimers(); });
+
 afterEach(() => {
   dispose?.();
   dispose = undefined;
   document.body.replaceChildren();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
 });
 
 describe("输入区域点击后的焦点自愈", () => {
@@ -42,7 +45,8 @@ describe("输入区域点击后的焦点自愈", () => {
     input.setSelectionRange(1, 4);
     const focus = vi.spyOn(input, "focus");
     const event = mouseDown(input);
-    await Promise.resolve();
+    expect(recover).not.toHaveBeenCalled();
+    await vi.runOnlyPendingTimersAsync();
     expect(recover).toHaveBeenCalledTimes(1);
     expect(event.defaultPrevented).toBe(false);
     expect(input.value).toBe("已有草稿文字");
@@ -50,17 +54,18 @@ describe("输入区域点击后的焦点自愈", () => {
     expect(focus).not.toHaveBeenCalled();
   });
 
-  it.each(["input", "textarea", "editable", "terminal"])("点击 %s 共用同一恢复入口", (kind) => {
+  it.each(["input", "textarea", "editable", "terminal"])("点击 %s 共用同一恢复入口", async (kind) => {
     const recover = setup();
     const el = document.createElement(kind === "input" || kind === "textarea" ? kind : "div");
     if (kind === "editable") el.setAttribute("contenteditable", "true");
     if (kind === "terminal") el.className = "xterm";
     document.body.append(el);
     mouseDown(el);
+    await vi.runOnlyPendingTimersAsync();
     expect(recover).toHaveBeenCalledTimes(1);
   });
 
-  it("正常页面焦点、右键、非输入区域、隐藏页面均不请求恢复", () => {
+  it("正常页面焦点、右键、非输入区域、隐藏页面均不请求恢复", async () => {
     const recover = setup();
     const input = document.createElement("input");
     document.body.append(input);
@@ -71,6 +76,22 @@ describe("输入区域点击后的焦点自愈", () => {
     mouseDown(document.body);
     vi.spyOn(document, "hidden", "get").mockReturnValue(true);
     mouseDown(input);
+    await vi.runOnlyPendingTimersAsync();
+    expect(recover).not.toHaveBeenCalled();
+  });
+
+  it("点击默认行为已恢复焦点时不重置页面，卸载时取消排队的恢复", async () => {
+    const recover = setup();
+    const input = document.createElement("input");
+    document.body.append(input);
+    mouseDown(input);
+    vi.mocked(document.hasFocus).mockReturnValue(true);
+    await vi.runOnlyPendingTimersAsync();
+    expect(recover).not.toHaveBeenCalled();
+    vi.mocked(document.hasFocus).mockReturnValue(false);
+    mouseDown(input);
+    dispose?.();
+    await vi.runOnlyPendingTimersAsync();
     expect(recover).not.toHaveBeenCalled();
   });
 
@@ -82,19 +103,22 @@ describe("输入区域点击后的焦点自愈", () => {
     document.body.append(input);
     mouseDown(input);
     mouseDown(input);
+    await vi.advanceTimersByTimeAsync(0);
     expect(recover).toHaveBeenCalledTimes(1);
     reject(new Error("unavailable"));
     await Promise.resolve();
     mouseDown(input);
+    await vi.runOnlyPendingTimersAsync();
     expect(recover).toHaveBeenCalledTimes(2);
   });
 
-  it("卸载监听后不再触发恢复", () => {
+  it("卸载监听后不再触发恢复", async () => {
     const recover = setup();
     const input = document.createElement("input");
     document.body.append(input);
     dispose?.();
     mouseDown(input);
+    await vi.runOnlyPendingTimersAsync();
     expect(recover).not.toHaveBeenCalled();
   });
 });

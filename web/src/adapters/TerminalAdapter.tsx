@@ -392,7 +392,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     }
     let payload = out.join("");
     const tx = viewportResizeTransaction;
-    const controlSummary = summarizeTerminalControlSequences(payload);
+    const controlSummary = tx && dbgEnabled() ? summarizeTerminalControlSequences(payload) : "";
     const flushSeq = ++pendingWriteFlushSeq;
     if (tx) {
       logScrollDiagnostic(`write.flush.start seq=${flushSeq} payload=${payload.length} pendingBefore=${pendingBeforeFlush} chunksBefore=${chunksBeforeFlush} remaining=${pendingWriteChars} ${formatViewportResizeTransaction(tx)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
@@ -2119,6 +2119,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
    * 中文说明：按事件源记录一次当前滚动状态。
    */
   const logCurrentScrollState = (source: string, extra = ""): void => {
+    if (!dbgEnabled()) return;
     const suffix = extra ? ` ${extra}` : "";
     logScrollDiagnostic(`${source} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}${suffix}`);
   };

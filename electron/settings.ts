@@ -5,7 +5,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 import os from 'node:os';
-import { getSessionsRootsFastAsync, listDistros } from './wsl.js';
+import { getSessionsRootsFastAsync, listDistrosAsync } from './wsl.js';
 import { hasPwsh, normalizeTerminal, type TerminalMode } from './shells.js';
 import { getOnboardingState } from './onboarding';
 import { BUILT_IN_AGENT_PROVIDER_IDS, getYoloPresetStartupCmd, isYoloPresetEnabled } from './providers/yolo-presets';
@@ -237,6 +237,7 @@ const DEFAULT_WSL_DISTRO = 'Ubuntu-24.04';
 const DISTRO_CACHE_TTL_MS = 30_000;
 let cachedDistros: DistroInfo[] | null = null;
 let cachedDistrosAt = 0;
+let pendingDistros: Promise<void> | null = null;
 let cachedTerminalCapabilitySettings: Required<TerminalCapabilitySettings> = {
   ...DEFAULT_TERMINAL_CAPABILITIES,
 };
@@ -538,21 +539,19 @@ function normalizeClaudeCodeSettings(raw: unknown): ClaudeCodeSettings {
   }
 }
 
+/** 读取最近的发行版列表并在后台刷新，避免读取设置时同步阻塞主进程。 */
 function loadDistroList(): DistroInfo[] {
   if (os.platform() !== 'win32') return [];
-  const now = Date.now();
-  if (cachedDistros && now - cachedDistrosAt < DISTRO_CACHE_TTL_MS) {
-    return cachedDistros;
+  if (!pendingDistros && (!cachedDistros || Date.now() - cachedDistrosAt >= DISTRO_CACHE_TTL_MS)) {
+    pendingDistros = listDistrosAsync((error) => { throw error; })
+      .then((list) => { cachedDistros = Array.isArray(list) ? list : []; })
+      .catch(() => { cachedDistros ??= []; })
+      .finally(() => {
+        cachedDistrosAt = Date.now();
+        pendingDistros = null;
+      });
   }
-  try {
-    const list = listDistros();
-    cachedDistros = Array.isArray(list) ? list : [];
-    cachedDistrosAt = now;
-    return cachedDistros;
-  } catch {
-    if (cachedDistros) return cachedDistros;
-    return [];
-  }
+  return cachedDistros ?? [];
 }
 
 function pickPreferredDistro(preferred: unknown, distros: DistroInfo[]): string {
@@ -921,24 +920,27 @@ export async function ensureSettingsAutodetect(): Promise<AppSettings> {
  */
 export async function ensureFirstRunTerminalSelection(): Promise<AppSettings> {
   try {
-    const storePath = getStorePath();
-    const hasStore = fs.existsSync(storePath);
     const current = getSettings();
-    // 若已有设置且包含明确的 terminal，视为非首次，无需更改
-    if (hasStore && (current.terminal === 'wsl' || current.terminal === 'windows' || current.terminal === 'pwsh' || current.terminal === 'cmd')) {
+    // 读取原始配置判断是否已选择环境，不能把补齐的默认值当作用户选择。
+    if (hasSavedRuntimeEnvSelection()) {
       return current;
     }
 
+    // 首次自动选择必须等探测完成，普通设置读取则继续使用内存结果。
+    await pendingDistros;
     const distros = loadDistroList();
-    // 情况 A：存在 WSL，首次直接选择可见 WSL，不混入 CLI 是否安装的判断。
-    if (os.platform() === 'win32' && Array.isArray(distros) && distros.length > 0) {
-      const distro = pickPreferredDistro('', distros);
-      return updateSettings({ terminal: 'wsl', distro });
-    }
-
-    // 情况 B：无 WSL，优先 PowerShell 7，否则 Windows PowerShell。
     if (os.platform() === 'win32') {
-      return updateSettings({ terminal: await hasPwsh() ? 'pwsh' : 'windows' });
+      const terminal = distros.length > 0 ? 'wsl' : await hasPwsh() ? 'pwsh' : 'windows';
+      const distro = pickPreferredDistro('', distros);
+      // 同步引擎环境，避免归一化时旧的默认值覆盖首次探测结果。
+      const providers = current.providers!;
+      return updateSettings({
+        terminal, distro,
+        providers: {
+          ...providers,
+          env: Object.fromEntries(Object.entries(providers.env).map(([id, env]) => [id, { ...env, terminal, distro }])),
+        },
+      });
     }
 
     // 其他平台兜底：保持当前合并默认

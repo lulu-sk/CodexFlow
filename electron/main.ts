@@ -7431,7 +7431,7 @@ ipcMain.handle("app.recoverInputFocus", (event) => {
   const win = BrowserWindow.fromWebContents(event.sender);
   if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame)
     return { ok: false };
-  const ok = recoverWindowInputFocus(win);
+  const ok = recoverWindowInputFocus(win, true);
   if (ok) perfLogger.logAlways(`[input-focus] recovered window=${getAppWindowMeta(win).windowId}`);
   return { ok };
 });

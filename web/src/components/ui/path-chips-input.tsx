@@ -882,7 +882,7 @@ export default function PathChipsInput({
    */
   const applyValueChange = useCallback((
     args: { draft?: string; chips?: PathChip[]; selection?: PathChipsInputSelection },
-    options?: { mergeMode?: PathChipsInputHistoryMergeMode },
+    options?: { mergeMode?: PathChipsInputHistoryMergeMode; restoreSelection?: boolean },
   ): boolean => {
     if (historyRef.current.busy) return false;
     const current = readCurrentValueState();
@@ -892,7 +892,7 @@ export default function PathChipsInput({
     const currentSignature = buildValueStateSignature(current);
     const nextSignature = buildValueStateSignature(nextState);
     if (currentSignature === nextSignature) {
-      if (args.selection) restoreSelectionAfterRender(args.selection);
+      if (args.selection && options?.restoreSelection !== false) restoreSelectionAfterRender(args.selection);
       return false;
     }
 
@@ -931,7 +931,7 @@ export default function PathChipsInput({
     valueStateRef.current = { draft: nextDraft, chips: publishedChips };
     if (chipsChanged) onChipsChange(publishedChips);
     if (current.draft !== nextDraft) onDraftChange(nextDraft);
-    restoreSelectionAfterRender(nextSelection);
+    if (options?.restoreSelection !== false) restoreSelectionAfterRender(nextSelection);
     return true;
   }, [onChipsChange, onDraftChange, readCurrentValueState, restoreSelectionAfterRender]);
 
@@ -1303,9 +1303,9 @@ export default function PathChipsInput({
 
   /** 先处理输入法和发送快捷键，再处理编辑器自身的按键。 */
   const onKeyDown = (e: React.KeyboardEvent<any>) => {
+    if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
     if (historyRef.current.busy) { e.preventDefault(); return; }
     // 输入法确认和 @ 面板选项优先处理回车。
-    if (e.key === "Enter" && (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229)) return;
     if (!e.defaultPrevented && onSubmitShortcut && !open && e.key === "Enter" && !e.shiftKey && !e.altKey
       && (e.ctrlKey || e.metaKey) === (submitShortcut === "ctrl_enter")) {
       e.preventDefault();
@@ -1377,6 +1377,8 @@ export default function PathChipsInput({
       selection: captureSelectionSnapshot(e.target, e.target.value),
     }, {
       mergeMode: deriveHistoryMergeMode(nativeEvent?.inputType),
+      // 原生编辑已维护光标；再次设置选区会打断中文合成，还可能抢回已切走的焦点。
+      restoreSelection: false,
     });
   };
 

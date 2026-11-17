@@ -260,6 +260,7 @@ export default class TerminalManager {
    * 中文说明：格式化当前 tab 的宿主尺寸，辅助判断输入区高度变化是否触发终端 resize。
    */
   private formatHostRect(tabId: string): string {
+    if (!this.dbgEnabled()) return "";
     try {
       const host = this.hostElByTab[tabId];
       if (!host) return "host=n/a";
@@ -343,6 +344,7 @@ export default class TerminalManager {
    * 格式化 resize 调度状态，用于串联 debounce、flush 与 PTY resize。
    */
   private formatResizeDebugState(tabId: string): string {
+    if (!this.dbgEnabled()) return "";
     const last = this.lastSentSizeByTab[tabId];
     const pending = this.pendingSizeByTab[tabId];
     const pause = this.resizePtyPauseByTab[tabId];
@@ -3213,6 +3215,8 @@ export default class TerminalManager {
    * 将持久容器挂载到可见的 host element 中（通常在 tab 被激活时调用）
    */
   attachToHost(tabId: string, hostEl: HTMLElement): void {
+    // PTY 绑定完成会再次调用挂载；保留同一输入节点，避免打断输入法并重复安装观察器。
+    if (this.hostElByTab[tabId] === hostEl && this.containers[tabId]?.parentElement === hostEl) return;
     this.dlog(`attachToHost tab=${tabId}`);
     this.logScrollDiagnostic(`attach.start tab=${tabId} ${this.formatHostRect(tabId)}`);
     // 关键修复：重复挂载时需先清理旧的宿主事件，避免全局监听器累积导致内存泄漏。
