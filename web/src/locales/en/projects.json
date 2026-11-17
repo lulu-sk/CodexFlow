@@ -15,6 +15,7 @@
   "showHiddenProjects": "Show hidden projects",
   "hideHiddenProjects": "Hide hidden projects",
   "hiddenTag": "Hidden",
+  "gitWorkbenchOpen": "Git workbench is open",
   "hideTemporaryTitle": "Hide this project?",
   "hideTemporaryDescription": "This will hide the project. CodexFlow will remember hidden projects. You can enable \"Show hidden projects\" to view and unhide it.",
   "hideTemporaryDescriptionNamed": "CodexFlow will hide \"{name}\" and remember hidden projects. Enable \"Show hidden projects\" to view and unhide it.",
