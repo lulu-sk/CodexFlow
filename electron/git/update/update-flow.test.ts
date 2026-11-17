@@ -351,9 +351,9 @@ describe("update flow alignment", () => {
     { timeout: 120_000 },
   );
 
-  it(
-    "单仓变基拉取：搁置恢复遇到冲突时，应恢复其余文件并只保留冲突项",
-    async () => {
+  it.each([["有本地提交的项目更新", true], ["无本地提交的独立拉取", false]] as const)(
+    "%s：变基完成后应恢复其余文件并在搁置中保留冲突项",
+    async (_label, withLocalCommit) => {
       const base = "remote base\nkeep\nlocal base\n";
       const ctx = await createTrackedClonePairAsync("rebase-shelve-partial", {
         initialFiles: [
@@ -362,7 +362,9 @@ describe("update flow alignment", () => {
         ],
       });
       try {
-        await writeAndCommitAsync(ctx.localRepo, "local-commit.txt", "local commit\n", "local: commit");
+        if (withLocalCommit) {
+          await writeAndCommitAsync(ctx.localRepo, "local-commit.txt", "local commit\n", "local: commit");
+        }
         await fsp.writeFile(path.join(ctx.localRepo, "conflict.txt"), "local rewrite\n", "utf8");
         await fsp.writeFile(path.join(ctx.localRepo, "working.txt"), base.replace("local base", "local edit"), "utf8");
         await fsp.writeFile(path.join(ctx.localRepo, "untracked.txt"), "local untracked\n", "utf8");
@@ -371,12 +373,22 @@ describe("update flow alignment", () => {
         const upstream = await writeAndCommitAsync(ctx.otherRepo, "working.txt", remoteWorking, "remote: edit");
         await gitAsync(ctx.otherRepo, ["push"]);
 
-        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {
-          updateMethod: "rebase",
-          saveChangesPolicy: "shelve",
-        });
+        const res = withLocalCommit
+          ? await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {
+            updateMethod: "rebase",
+            saveChangesPolicy: "shelve",
+          })
+          : await dispatchAsync(ctx.userDataPath, "branch.action", ctx.localRepo, {
+            action: "pullRemote",
+            ref: "origin/main",
+            mode: "rebase",
+            saveChangesPolicy: "shelve",
+          });
         expect(res.ok, res.error).toBe(true);
-        expect((await gitAsync(ctx.localRepo, ["rev-parse", "HEAD^"])).trim()).toBe(upstream);
+        expect((await gitAsync(ctx.localRepo, ["rev-parse", withLocalCommit ? "HEAD^" : "HEAD"])).trim()).toBe(upstream);
+        const status = await dispatchAsync(ctx.userDataPath, "status.get", ctx.localRepo);
+        expect(status.ok, status.error).toBe(true);
+        expect(status.data?.operationState).toBe("normal");
         expect(await readFileAsync(ctx.localRepo, "working.txt")).toBe(remoteWorking.replace("local base", "local edit"));
         expect(await gitAsync(ctx.localRepo, ["show", ":working.txt"])).toBe(remoteWorking);
         expect(await readFileAsync(ctx.localRepo, "untracked.txt")).toBe("local untracked\n");
@@ -384,6 +396,11 @@ describe("update flow alignment", () => {
 
         const state = res.data?.preservingState;
         expect(state?.status).toBe("restore-failed");
+        expect(state?.conflictResolverDialog).toMatchObject({ reverseMerge: true });
+        expect(state?.savedChangesAction).toMatchObject({
+          kind: "open-saved-changes",
+          payload: { viewKind: "shelf", ref: state?.savedLocalChangesRef },
+        });
         const shelves = await dispatchAsync(ctx.userDataPath, "shelf.list", ctx.localRepo);
         expect(shelves.data?.items).toEqual([expect.objectContaining({
           ref: state?.savedLocalChangesRef,

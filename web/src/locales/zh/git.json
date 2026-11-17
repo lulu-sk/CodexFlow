@@ -2675,6 +2675,7 @@
     "updatedWithUpstreamAndRestoreFailed": "已通过 {{method}} 更新{{subject}}{{upstreamSuffix}}{{suffix}}",
     "updatedAndRestoreFailed": "已通过 {{method}} 更新{{subject}}{{suffix}}",
     "localChangesNotRestored": "，但本地改动未自动恢复",
+    "localChangesRestoreConflict": "；恢复本地改动时发生冲突",
     "preservedLocalChanges": "并保留本地改动",
     "restoredLocalChanges": "已恢复本地改动",
     "updatedWithUpstream": "已通过 {{method}} 更新{{subject}}{{upstreamSuffix}}{{suffixText}}",

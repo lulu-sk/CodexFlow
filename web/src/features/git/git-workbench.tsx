@@ -338,6 +338,7 @@ import type {
   GitUpdateOperationProblem,
   GitUpdateOptions,
   GitUpdateOptionsSnapshot,
+  GitUpdatePreservingState,
   GitUpdateProblemAction,
   GitUpdatePostAction,
   GitUpdateRebaseWarning,
@@ -1486,6 +1487,9 @@ function buildFlowFeedback(
     const preservingStatus = String(preservingState?.status || "").trim();
     if (preservingStatus === "restore-failed" || preservingStatus === "kept-saved") {
       const notRestoredMessage = String(preservingState?.message || "").trim();
+      const suffix = preservingState?.conflictResolverDialog
+        ? gitWorkbenchText("flow.localChangesRestoreConflict", "；恢复本地改动时发生冲突")
+        : notRestoredMessage ? `；${notRestoredMessage}` : gitWorkbenchText("flow.localChangesNotRestored", "，但本地改动未自动恢复");
       return {
         tone: "warn",
         message: upstream
@@ -1493,12 +1497,12 @@ function buildFlowFeedback(
               method: methodLabel,
               subject,
               upstreamSuffix,
-              suffix: notRestoredMessage ? `；${notRestoredMessage}` : gitWorkbenchText("flow.localChangesNotRestored", "，但本地改动未自动恢复"),
+              suffix,
             })
           : gitWorkbenchText("flow.updatedAndRestoreFailed", "已通过 {{method}} 更新{{subject}}{{suffix}}", {
               method: methodLabel,
               subject,
-              suffix: notRestoredMessage ? `；${notRestoredMessage}` : gitWorkbenchText("flow.localChangesNotRestored", "，但本地改动未自动恢复"),
+              suffix,
             }),
       };
     }
@@ -7010,6 +7014,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         if (refreshScopeRef.current !== refreshScope) return;
         if (statusRes.ok && statusRes.data) {
           const statusData = statusRes.data;
+          // 刷新后的操作需要立即读到新状态，不能等界面渲染后再同步。
+          statusRef.current = statusData;
           setStatus(statusData);
           setCommitInclusionState((prev) => syncCommitInclusionState(
             prev,
@@ -10257,6 +10263,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       fallbackMessage?: string;
       retryAsync?: (payloadPatch: Record<string, any>) => Promise<void>;
       onSuccess?: () => Promise<void>;
+      openRestoreConflicts?: boolean;
       trackedBranchContinueMode?: "update" | "reset";
     },
   ): Promise<boolean> => {
@@ -10342,6 +10349,20 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
 
     await refreshAllAsync({ keepLog: false });
+    if (options?.openRestoreConflicts && repoRoot && refreshScopeRef.current === refreshScope) {
+      const preservingState: GitUpdatePreservingState | undefined = res.data?.preservingState;
+      const dialog = preservingState?.status === "restore-failed" ? preservingState.conflictResolverDialog : undefined;
+      const scope = dialog?.repoRoot ? resolveConflictResolverScopeKey(repoRoot, dialog.repoRoot) : null;
+      if (dialog && scope !== null && filterConflictEntriesByScope(statusRef.current?.entries || [], scope)
+        .some((entry) => entry.conflictState === "conflict")) {
+        openConflictResolverDialog({
+          title: gt("workbench.misc.conflicts.restoreSavedChangesTitle", dialog.title),
+          description: dialog.description,
+          scopeRepoRoot: scope,
+          reverseMerge: dialog.reverseMerge,
+        });
+      }
+    }
     pushFlowFeedbackNotice({
       action,
       requestId: res.meta?.requestId,
@@ -10357,7 +10378,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       trackedBranchAfterSuccessRef.current = null;
     }
     return true;
-  }, [buildPreservingNoticeActions, finalizeGitNotice, finalizeUpdateSessionNotice, openOperationProblemDialog, openTrackedBranchFixDialogAsync, pushFlowFeedbackNotice, refreshAllAsync]);
+  }, [buildPreservingNoticeActions, finalizeGitNotice, finalizeUpdateSessionNotice, gt, openConflictResolverDialog, openOperationProblemDialog, openTrackedBranchFixDialogAsync, pushFlowFeedbackNotice, refreshAllAsync, refreshScope, repoRoot]);
 
   /**
    * 关闭本次 Update Project 运行期范围对话框，并清理挂起的继续回调。
@@ -10694,6 +10715,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     await handlePullLikeResultAsync("updateBranch", res, {
       branchName: options?.branchName,
       fallbackMessage: options?.fallbackMessage || gt("workbench.common.operationFailed", "操作失败"),
+      openRestoreConflicts: mergedPayload.action === "pullRemote",
       retryAsync: async (nextPayloadPatch) => {
         await retryBranchPullLikeActionAsync(mergedPayload, nextPayloadPatch, {
           ...(options || {}),
@@ -10837,6 +10859,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     await handlePullLikeResultAsync("updateBranch", res, {
       branchName: options.branchName,
       fallbackMessage: options.fallbackMessage,
+      openRestoreConflicts: basePayload.action === "pullRemote",
       retryAsync: async (payloadPatch) => {
         await retryBranchPullLikeActionAsync(basePayload, payloadPatch, {
           ...options,
