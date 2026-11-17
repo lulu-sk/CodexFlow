@@ -103,7 +103,7 @@ describe("SpecialFilesDialog", () => {
     act(() => {
       mounted.root.render(<SpecialFilesDialog {...props} open />);
     });
-    const toggleButton = document.querySelector('[data-testid="special-files-toggle-ct:browse:unversioned:default:src"]');
+    const toggleButton = document.querySelector('[data-testid="special-files-toggle-ct:browse:unversioned:directory:src"]');
     await act(async () => {
       toggleButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
@@ -186,8 +186,8 @@ describe("SpecialFilesDialog", () => {
         />,
       );
     });
-    expect(document.querySelector('[data-testid="special-files-row-ct:browse:unversioned:default:src"]')).toBeNull();
-    expect(document.querySelector('[data-testid="special-files-row-ct:browse:unversioned:default:src/nested"]')).not.toBeNull();
+    expect(document.querySelector('[data-testid="special-files-row-ct:browse:unversioned:directory:src"]')).toBeNull();
+    expect(document.querySelector('[data-testid="special-files-row-ct:browse:unversioned:directory:src/nested"]')).not.toBeNull();
     expect(document.querySelector('[data-testid="special-files-row-ct:browse:unversioned:default:src/nested/app.ts"]')).not.toBeNull();
   });
 

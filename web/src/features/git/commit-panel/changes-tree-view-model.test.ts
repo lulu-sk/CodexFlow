@@ -31,6 +31,28 @@ describe("commit panel tree view model", () => {
     expect(groups.map((group) => group.kind)).toEqual(["changelist", "unversioned", "ignored"]);
   });
 
+  it("未跟踪文件按目录合并，不受各自变更列表影响", () => {
+    const entries = [
+      { path: "app/assets/a.txt", changeListId: "default" },
+      { path: "app/assets/b.txt", changeListId: "feature" },
+      { path: "app/c.txt", changeListId: "feature" },
+    ].map((entry) => ({
+      ...entry, x: "?", y: "?", staged: false, unstaged: true, untracked: true,
+      ignored: false, renamed: false, deleted: false, statusText: "未跟踪",
+    }));
+    const groups = buildChangeEntryGroups({
+      entries,
+      ignoredEntries: [],
+      changeLists: [{ id: "default", name: "默认" }, { id: "feature", name: "功能" }],
+      options: { stagingAreaEnabled: false, changeListsEnabled: true },
+    });
+    const group = buildCommitTreeGroups(groups, ["directory"], {}).find((item) => item.kind === "unversioned");
+
+    expect(group?.treeNodes.map((node) => [node.name, node.fileCount])).toEqual([["app", 3]]);
+    expect(group?.treeNodes[0]?.children.map((node) => [node.name, node.fileCount])).toEqual([["assets", 2], ["c.txt", 1]]);
+    expect(group?.treeRows.flatMap(({ node }) => node.entry ? [node.entry] : [])).toEqual(entries);
+  });
+
   it("冲突节点应按 sort weight 排在 changelist 前面", () => {
     const groups = buildChangeEntryGroups({
       entries: [
@@ -200,7 +222,7 @@ describe("commit panel tree view model", () => {
   it("多仓场景应保留仓库根节点并按仓库根裁剪目录前缀", () => {
     const tree = buildCommitTree([
       {
-        path: "Client/Assets/Art/icon.png",
+        path: "src/index.ts",
         x: "M",
         y: ".",
         staged: true,
@@ -236,8 +258,9 @@ describe("commit panel tree view model", () => {
     const rootNode = tree.find((node) => node.name === "Root");
     const libNode = tree.find((node) => node.name === "lib");
     expect(tree.map((node) => node.kind)).toEqual(["repository", "repository"]);
-    expect(rootNode?.children[0]?.textPresentation).toBe("Client\\Assets\\Art");
+    expect(rootNode?.children[0]?.textPresentation).toBe("src");
     expect(libNode?.children[0]?.textPresentation).toBe("src");
+    expect(rootNode?.children[0]?.key).not.toBe(libNode?.children[0]?.key);
     expect(libNode?.children[0]?.workspaceRelativePath).toBe("modules/lib/src");
     expect(resolveCommitTreeLocationTarget(rootNode!)).toEqual({ path: "", kind: "folder" });
     expect(resolveCommitTreeLocationTarget(libNode!.children[0])).toEqual({ path: "modules/lib/src", kind: "folder" });
@@ -251,9 +274,9 @@ describe("commit panel tree view model", () => {
       kind: "changelist",
       changeListId: "default",
     }], ["directory"], {
-      "ct:cl:default:default:src": true,
-      "ct:cl:default:default:src/nested": false,
+      "ct:cl:default:directory:src/nested": false,
     });
+    expect(groups[0].treeRows.map(({ node }) => node.kind)).toEqual(["directory"]);
     const nodeMap = buildCommitNodeMap(groups);
     expect(nodeMap.has("ct:cl:default:default:src/nested/a.ts")).toBe(true);
   });
