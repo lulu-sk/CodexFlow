@@ -3,7 +3,7 @@
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
-import { ChevronDown, ChevronRight, FileCode2, Folder, Search, Trash2 } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, Search, Trash2 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { cn } from "@/lib/utils";
@@ -11,6 +11,7 @@ import { resolveGitTextWith } from "../git-i18n";
 import { setDirectoryExpansion } from "../tree-expansion";
 import type { GitStatusEntry, GitViewOptions } from "../types";
 import { useVirtualWindow } from "../use-virtual-window";
+import { CommitTreeFileIcon } from "./commit-tree-file-icon";
 import { resolveSpecialFilesActionGroups } from "./action-groups";
 import { SPECIAL_FILES_ROW_HEIGHT } from "./config";
 import { normalizeCommitGroupingKeys } from "./config";
@@ -860,7 +861,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                       {row.node.isFile ? (
                         <>
                           <span className="h-3.5 w-3.5 shrink-0" />
-                          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--cf-accent)]" />
+                          <CommitTreeFileIcon path={row.node.fullPath} />
                         </>
                       ) : (
                         <>

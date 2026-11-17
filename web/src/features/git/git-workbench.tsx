@@ -231,6 +231,7 @@ import {
 } from "./git-workbench-utils";
 import { toErrorText as formatRawGitErrorText } from "./error-text";
 import { resolveGitUpdateMethodLabel } from "./git-i18n";
+import { GitDiffImagePreview, type GitDiffImagePane } from "./git-diff-image-preview";
 import { setDirectoryExpansion, setTreeRowExpansion } from "./tree-expansion";
 import {
   buildCommitDetailsContextMenuGroups,
@@ -416,6 +417,7 @@ import {
   resolvePartialCommitAffectedLineSelectionState,
 } from "./commit-panel/partial-commit-lines";
 import { buildPartialCommitDiffControls } from "./commit-panel/partial-commit-diff-controls";
+import { compareGitFileNames } from "./file-sort";
 import {
   buildChangeEntryGroups as buildCommitPanelChangeEntryGroups,
   buildCommitPanelRenderRows,
@@ -716,6 +718,7 @@ type StageThreeWayDialogState = {
   headFallbackText: string;
   indexFallbackText: string;
   workingFallbackText: string;
+  imagePanes?: GitDiffImagePane[];
 };
 
 type ConflictResolverDialogState = {
@@ -2689,7 +2692,7 @@ function buildDetailTree(items: Array<{ path: string; status?: string; oldPath?:
     }
     return nodes.sort((a, b) => {
       if (a.isFile !== b.isFile) return a.isFile ? 1 : -1;
-      return a.name.localeCompare(b.name);
+      return compareGitFileNames(a.name, b.name);
     });
   };
 
@@ -8150,6 +8153,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const headPane = resolveStageThreeWayPaneState(stagedRes.data, "left", gt("workbench.stageThreeWay.head", "HEAD"));
     const indexPane = resolveStageThreeWayPaneState(stagedRes.data, "right", gt("workbench.stageThreeWay.index", "Index"));
     const workingPane = resolveStageThreeWayPaneState(workingRes.data, "right", gt("workbench.stageThreeWay.workingTree", "Working Tree"));
+    const headImage = stagedRes.data?.image?.before;
+    const indexImage = stagedRes.data?.image?.after;
+    const workingImage = workingRes.data?.image?.after;
     setStageThreeWayDialogState({
       path: cleanPath,
       loading: false,
@@ -8162,6 +8168,11 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       headFallbackText: headPane.fallbackText,
       indexFallbackText: indexPane.fallbackText,
       workingFallbackText: workingPane.fallbackText,
+      imagePanes: headImage && indexImage && workingImage ? [
+        { title: headPane.label, src: headImage },
+        { title: indexPane.label, src: indexImage },
+        { title: workingPane.label, src: workingImage },
+      ] : undefined,
     });
   }, [repoRoot]);
 
@@ -16009,7 +16020,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               onMoveFilesToChangeList={async (paths, targetListId) => {
                 await moveFilesBetweenChangeListsAsync(paths, targetListId);
               }}
-              resolveStatusToneClassName={(statusRaw) => GIT_TONE_CLASSNAME[resolveGitToneFromStatus(statusRaw)]}
             />
                 <SpecialFilesDialog
                   open={!!specialFilesDialogState}
@@ -17885,47 +17895,61 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               <Copy className="h-3.5 w-3.5" />
             </Button>
             <div className="mx-1 h-4 w-px bg-[var(--cf-border)]" />
-            <Select value={diffMode} onValueChange={(value) => setDiffMode(value === "unified" ? "unified" : "side")}>
-              <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.viewerMode", "查看器模式")}>
-                <span className="truncate text-left">{diffModeCompactLabel}</span>
-              </SelectTrigger>
-              <SelectContent fitContent maxContentWidth={320}>
-                <SelectItem value="side">{gt("workbench.misc.diff.side", "并排查看器")}</SelectItem>
-                <SelectItem value="unified">{gt("workbench.misc.diff.unified", "统一查看器")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={ignoreWhitespace ? "ignore" : "none"} onValueChange={(value) => setIgnoreWhitespace(value === "ignore")}>
-              <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.whitespace", "空白忽略策略")}>
-                <span className="truncate text-left">{whitespaceCompactLabel}</span>
-              </SelectTrigger>
-              <SelectContent fitContent maxContentWidth={320}>
-                <SelectItem value="none">{gt("workbench.misc.diff.none", "不忽略")}</SelectItem>
-                <SelectItem value="ignore">{gt("workbench.misc.diff.ignoreWhitespace", "忽略空白")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <Select value={highlightWords ? "on" : "off"} onValueChange={(value) => setHighlightWords(value === "on")}>
-              <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.highlight", "单词高亮")}>
-                <span className="truncate text-left">{highlightCompactLabel}</span>
-              </SelectTrigger>
-              <SelectContent fitContent maxContentWidth={320}>
-                <SelectItem value="on">{gt("workbench.misc.diff.on", "高亮显示单词")}</SelectItem>
-                <SelectItem value="off">{gt("workbench.misc.diff.off", "关闭高亮")}</SelectItem>
-              </SelectContent>
-            </Select>
-            <Button size="icon-sm" variant={collapseUnchanged ? "secondary" : "ghost"} title={gt("workbench.misc.diff.collapseUnchanged", "收起未变更")} onClick={() => setCollapseUnchanged((v) => !v)}>
-              <ChevronsDownUp className="h-3.5 w-3.5" />
-            </Button>
+            {!diff?.image ? (
+              <>
+                <Select value={diffMode} onValueChange={(value) => setDiffMode(value === "unified" ? "unified" : "side")}>
+                  <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.viewerMode", "查看器模式")}>
+                    <span className="truncate text-left">{diffModeCompactLabel}</span>
+                  </SelectTrigger>
+                  <SelectContent fitContent maxContentWidth={320}>
+                    <SelectItem value="side">{gt("workbench.misc.diff.side", "并排查看器")}</SelectItem>
+                    <SelectItem value="unified">{gt("workbench.misc.diff.unified", "统一查看器")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select value={ignoreWhitespace ? "ignore" : "none"} onValueChange={(value) => setIgnoreWhitespace(value === "ignore")}>
+                  <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.whitespace", "空白忽略策略")}>
+                    <span className="truncate text-left">{whitespaceCompactLabel}</span>
+                  </SelectTrigger>
+                  <SelectContent fitContent maxContentWidth={320}>
+                    <SelectItem value="none">{gt("workbench.misc.diff.none", "不忽略")}</SelectItem>
+                    <SelectItem value="ignore">{gt("workbench.misc.diff.ignoreWhitespace", "忽略空白")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Select value={highlightWords ? "on" : "off"} onValueChange={(value) => setHighlightWords(value === "on")}>
+                  <SelectTrigger className="cf-git-filter-input h-7 w-auto min-w-0 max-w-[68px] flex-none justify-start px-1.5 text-xs" title={gt("workbench.misc.diff.highlight", "单词高亮")}>
+                    <span className="truncate text-left">{highlightCompactLabel}</span>
+                  </SelectTrigger>
+                  <SelectContent fitContent maxContentWidth={320}>
+                    <SelectItem value="on">{gt("workbench.misc.diff.on", "高亮显示单词")}</SelectItem>
+                    <SelectItem value="off">{gt("workbench.misc.diff.off", "关闭高亮")}</SelectItem>
+                  </SelectContent>
+                </Select>
+                <Button size="icon-sm" variant={collapseUnchanged ? "secondary" : "ghost"} title={gt("workbench.misc.diff.collapseUnchanged", "收起未变更")} onClick={() => setCollapseUnchanged((v) => !v)}>
+                  <ChevronsDownUp className="h-3.5 w-3.5" />
+                </Button>
+              </>
+            ) : null}
             <Button
               size="xs"
               variant="ghost"
               onClick={() => void exportPatchAsync()}
-              disabled={!diff || diff.isBinary || !canExportPatchFromDiffMode(diff.mode)}
+              disabled={!diff || (diff.isBinary && !diff.image) || !canExportPatchFromDiffMode(diff.mode)}
               title={!diff
                 ? gt("workbench.misc.diff.exportPatch", "导出当前文件 Patch")
                 : (canExportPatchFromDiffMode(diff.mode) ? gt("workbench.misc.diff.exportPatch", "导出当前文件 Patch") : gt("workbench.misc.diff.exportUnsupported", "当前比较视图不支持导出 Patch"))}
             >
               {gt("workbench.misc.diff.exportPatchShort", "导出 Patch")}
             </Button>
+            {diff?.image && canOpenExternalDiffTarget(diff) ? (
+              <>
+                <Button size="xs" variant="ghost" onClick={() => void openDiffExternalTargetAsync("ide")}>
+                  {gt("diffViewer.actions.openInIde", "在外部 IDE 中打开")}
+                </Button>
+                <Button size="xs" variant="ghost" onClick={() => void openDiffExternalTargetAsync("system")}>
+                  {gt("diffViewer.actions.openInSystem", "使用系统程序打开")}
+                </Button>
+              </>
+            ) : null}
             <Button
               size="xs"
               variant="ghost"
@@ -17998,7 +18022,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
             ) : null}
           </div>
           <div className="ml-2 flex shrink-0 items-center gap-1">
-            <div className="hidden xl:block text-[11px] text-[var(--cf-text-secondary)]">{gt("workbench.misc.diff.selectedLines", "差异行 {{count}}", { count: changedDiffLineIndexes.length })}</div>
+            {!diff?.image ? <div className="hidden xl:block text-[11px] text-[var(--cf-text-secondary)]">{gt("workbench.misc.diff.selectedLines", "差异行 {{count}}", { count: changedDiffLineIndexes.length })}</div> : null}
             {diff?.path ? <div className="hidden 2xl:block max-w-[300px] truncate text-[11px] text-[var(--cf-text-secondary)]">{diff.path}</div> : null}
             {allowFullscreenToggle ? (
               <Button
@@ -18016,7 +18040,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
             </Button>
           </div>
         </div>
-        {!highlightWords ? (
+        {!highlightWords && !diff?.image ? (
           <div className="cf-git-inline-note border-b border-[var(--cf-border)] px-2 py-[2px] text-[10px] text-[var(--cf-text-secondary)]">
             {gt("workbench.misc.diff.wordHighlightDisabledNote", "当前已关闭单词高亮，仅显示行级差异。")}
           </div>
@@ -20138,6 +20162,17 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               <div className="flex min-h-[320px] flex-1 items-center justify-center text-sm text-[var(--cf-text-secondary)]">
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                 {gt("workbench.stageThreeWay.loading", "正在读取 HEAD / Index / Working Tree 快照...")}
+              </div>
+            ) : stageThreeWayDialogState.imagePanes ? (
+              <div className="min-h-0 flex-1">
+                <GitDiffImagePreview
+                  panes={stageThreeWayDialogState.imagePanes}
+                  fallback={(
+                    <div className="cf-git-diff-placeholder h-full p-6 text-sm text-[var(--cf-text-secondary)]">
+                      {gt("diffViewer.binary", "二进制文件无法预览。")}
+                    </div>
+                  )}
+                />
               </div>
             ) : (
               <div className="min-h-0 flex-1">

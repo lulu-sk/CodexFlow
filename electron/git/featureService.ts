@@ -58,6 +58,7 @@ import { readGitBranchSyncSettings, writeGitBranchSyncSettings } from "./branchS
 import { buildGitBranchSyncState, parseGitLsRemoteHeads, type GitBranchSyncState } from "./branchSyncState";
 import { GitConsoleStore } from "./consoleStore";
 import * as gitExec from "./exec";
+import { loadGitDiffImageAsync } from "./imageDiff";
 import type { GitExecResult } from "./exec";
 import { parseGitUnifiedPatch } from "./diffHunks";
 import { parseWorktreeListPorcelain } from "./worktreeList";
@@ -4606,7 +4607,7 @@ async function loadStructuredDiffPatchAsync(
 }
 
 /**
- * 获取 Diff 双栏文本数据。
+ * 获取差异两侧的文本或图片预览。
  */
 async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const [relPath] = normalizeRepoPaths(repoRoot, [payload?.path], true);
@@ -4616,6 +4617,23 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
   const hashes = Array.isArray(payload?.hashes) ? payload.hashes.map((one: any) => String(one || "").trim()).filter(Boolean) : [];
   const shelfRef = String(payload?.shelfRef || "").trim();
   if (!relPath) return { ok: false, error: "缺少文件路径" };
+
+  /** 复用当前差异的左右版本；空引用指暂存区，空侧表示该版本没有文件。 */
+  const getImageDiffAsync = async (
+    beforeRef: string | null | undefined,
+    afterRef: string | null | undefined,
+    details: { oldPath?: string; leftTitle: string; rightTitle: string; hash?: string; hashes?: string[] },
+    afterPath = relPath,
+    beforePath = details.oldPath || relPath,
+  ): Promise<GitFeatureActionResult | undefined> => {
+    const image = await loadGitDiffImageAsync(
+      beforeRef === null ? null : { root: repoRoot, path: beforePath, ref: beforeRef },
+      afterRef === null ? null : { root: repoRoot, path: afterPath, ref: afterRef },
+      ctx.gitPath,
+      ctx.abortSignal,
+    );
+    if (image) return { ok: true, data: { path: relPath, mode, ...details, ...image } };
+  };
 
   if (mode === "shelf" || mode === "shelfToWorking") {
     if (!shelfRef) return { ok: false, error: "缺少搁置记录引用" };
@@ -4632,6 +4650,8 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
   }
 
   if (mode === "staged") {
+    const image = await getImageDiffAsync("HEAD", "", { oldPath, leftTitle: "HEAD", rightTitle: "Index" });
+    if (image) return image;
     const binary = await isBinaryDiffAsync(ctx, repoRoot, mode, relPath, hash || undefined);
     if (binary) {
       return {
@@ -4667,6 +4687,12 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
   }
 
   if (mode === "localToStaged" || mode === "stagedToLocal") {
+    const localFirst = mode === "localToStaged";
+    const image = await getImageDiffAsync(localFirst ? undefined : "", localFirst ? "" : undefined, {
+      leftTitle: localFirst ? "Working Tree" : "Index",
+      rightTitle: localFirst ? "Index" : "Working Tree",
+    });
+    if (image) return image;
     const binary = await isBinaryDiffAsync(ctx, repoRoot, mode, relPath, hash || undefined);
     const working = await readWorkingTextAsync(repoRoot, relPath);
     const index = await readGitBlobTextAsync(ctx, repoRoot, `:${relPath}`);
@@ -4711,6 +4737,14 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
     const leftTarget = resolved?.leftHash || "";
     const leftPath = resolved?.leftPath || relPath;
     const rightPath = resolved?.rightPath || relPath;
+    const image = await getImageDiffAsync(leftTarget || null, resolved?.deletedInRight ? null : rightTarget, {
+      oldPath: leftPath !== rightPath ? leftPath : undefined,
+      leftTitle: leftTarget ? leftTarget.slice(0, 8) : "空",
+      rightTitle: rightTarget.slice(0, 8),
+      hash: rightTarget,
+      hashes: resolved?.resolvedHashes || selectedHashes,
+    }, rightPath, leftPath);
+    if (image) return image;
     const left = leftTarget ? await readGitBlobTextAsync(ctx, repoRoot, `${leftTarget}:${leftPath}`) : { ok: false, text: "" };
     const right = resolved?.deletedInRight
       ? { ok: true, text: "" }
@@ -4748,6 +4782,14 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
     if (!refs?.leftRef || !refs.rightRef) return { ok: false, error: "缺少比较引用" };
     const leftPath = oldPath || relPath;
     const rightPath = relPath;
+    const image = await getImageDiffAsync(refs.leftRef, refs.rightRef, {
+      oldPath,
+      leftTitle: formatDiffRevisionTitle(refs.leftRef, "左侧版本"),
+      rightTitle: formatDiffRevisionTitle(refs.rightRef, "右侧版本"),
+      hash: refs.rightRef,
+      hashes: [refs.leftRef, refs.rightRef],
+    });
+    if (image) return image;
     const left = await readGitBlobTextAsync(ctx, repoRoot, `${refs.leftRef}:${leftPath}`);
     const right = await readGitBlobTextAsync(ctx, repoRoot, `${refs.rightRef}:${rightPath}`);
     const isBinary = !!left.isBinary || !!right.isBinary;
@@ -4788,6 +4830,12 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
       ? (parentRes?.ok ? String(parentRes.stdout || "").trim() : "")
       : target;
     const leftPath = oldPath || relPath;
+    const image = await getImageDiffAsync(leftHash || null, undefined, {
+      oldPath,
+      leftTitle: formatDiffRevisionTitle(leftHash, "空"),
+      rightTitle: "Working Tree",
+    });
+    if (image) return image;
     const left = leftHash ? await readGitBlobTextAsync(ctx, repoRoot, `${leftHash}:${leftPath}`) : { ok: false, text: "" };
     const right = await readWorkingTextAsync(repoRoot, relPath);
     const binary = !!left.isBinary || !!right.isBinary || !!right.tooLarge;
@@ -4820,6 +4868,8 @@ async function getDiffContentAsync(ctx: GitFeatureContext, repoRoot: string, pay
     };
   }
 
+  const image = await getImageDiffAsync("HEAD", undefined, { oldPath, leftTitle: "HEAD", rightTitle: "Working Tree" });
+  if (image) return image;
   const binary = await isBinaryDiffAsync(ctx, repoRoot, mode, relPath, hash || undefined);
   if (binary) {
     return {

@@ -4,6 +4,7 @@ import React, { act } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { CommitTreePane } from "./commit-tree-pane";
+import { buildCommitTreeGroups } from "./changes-tree-view-model";
 import type { CommitInclusionState, CommitTreeGroup, CommitTreeNodeAction } from "./types";
 import type { GitStatusEntry } from "../types";
 import { buildCommitInclusionItemId, createCommitInclusionState } from "./inclusion-model";
@@ -172,7 +173,6 @@ function renderCommitTreePane(input: {
         onToggleInclusion={() => {}}
         onOpenContextMenu={() => {}}
         onMoveFilesToChangeList={input.onMoveFilesToChangeList || (async () => {})}
-        resolveStatusToneClassName={() => ""}
       />,
     );
   });
@@ -188,6 +188,31 @@ describe("CommitTreePane", () => {
   afterEach(() => {
     try { cleanup?.(); } catch {}
     cleanup = null;
+  });
+
+  it("按分组展示工作区删除和暂存修改，删除图片仍保留图片图标", () => {
+    const image = createEntry({ path: "docs/preview.JPG", x: "M", y: "D", unstaged: true, deleted: true });
+    const added = createEntry({ path: "src/new.ts", x: "A", y: "M", unstaged: true });
+    const groups = buildCommitTreeGroups([
+      { key: "cl:default", label: "默认", kind: "changelist", entries: [image, added] },
+      { key: "staging:staged", label: "已暂存", kind: "staged", entries: [image] },
+      { key: "staging:unstaged", label: "未暂存", kind: "unstaged", entries: [image] },
+    ], false, {});
+    const rendered = renderCommitTreePane({ groups });
+    cleanup = rendered.cleanup;
+
+    const deletedNames = rendered.host.querySelectorAll('span[title="preview.JPG · 删除"]');
+    expect(deletedNames).toHaveLength(2);
+    for (const name of Array.from(deletedNames)) {
+      const row = name.closest('[data-testid^="commit-node-"]');
+      expect(row?.querySelector(".lucide-file-image")).toBeTruthy();
+      expect(name.className).toContain("--cf-text-secondary");
+      expect(row?.querySelector(".sr-only")?.textContent).toBe("删除");
+    }
+    const modifiedName = rendered.host.querySelector('span[title="preview.JPG · 修改"]');
+    expect(modifiedName?.className).toContain("--cf-accent-hover");
+    const addedName = rendered.host.querySelector('span[title="new.ts · 新增"]');
+    expect(addedName?.className).toContain("--cf-green-hover");
   });
 
   it("刷新期间应保留已有树内容，并只显示加载层", () => {
@@ -313,7 +338,6 @@ describe("CommitTreePane", () => {
           onToggleInclusion={onToggleInclusion}
           onOpenContextMenu={() => {}}
           onMoveFilesToChangeList={async () => {}}
-          resolveStatusToneClassName={() => ""}
         />,
       );
     });
@@ -376,7 +400,6 @@ describe("CommitTreePane", () => {
           onToggleInclusion={onToggleInclusion}
           onOpenContextMenu={() => {}}
           onMoveFilesToChangeList={async () => {}}
-          resolveStatusToneClassName={() => ""}
         />,
       );
     });
@@ -719,7 +742,6 @@ describe("CommitTreePane", () => {
           onToggleInclusion={() => {}}
           onOpenContextMenu={() => {}}
           onMoveFilesToChangeList={async () => {}}
-          resolveStatusToneClassName={() => ""}
         />,
       );
     });

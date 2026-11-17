@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { ChevronDown, ChevronRight, FileCode2, Folder, Loader2, Search } from "lucide-react";
+import { ChevronDown, ChevronRight, Folder, Loader2, Search } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { interpolateI18nText } from "@/lib/translate";
 import { cn } from "@/lib/utils";
@@ -23,6 +23,7 @@ import {
   normalizeCommitRepoRoot,
 } from "./inclusion-model";
 import { COMMIT_TREE_ROW_HEIGHT } from "./config";
+import { CommitTreeFileIcon } from "./commit-tree-file-icon";
 import { resolveCommitTreeLocationTarget, type GitFileLocationTarget } from "./context-menu-model";
 import {
   buildCommitTreeCopyText,
@@ -34,6 +35,33 @@ import type { CommitInclusionState, CommitPanelRenderRow, CommitTreeGroup, Commi
 const COMMIT_TREE_BASE_PADDING = 30;
 const TREE_DEPTH_INDENT = 18;
 const COMMIT_TREE_OVERSCAN = 10;
+
+const COMMIT_FILE_STATUS_PRESENTATION: Record<string, readonly [key: string, fallback: string, className: string]> = {
+  A: ["statusCodes.added", "新增", "text-[var(--cf-green-hover)]"],
+  M: ["statusCodes.modified", "修改", "text-[var(--cf-accent-hover)]"],
+  D: ["statusCodes.deleted", "删除", "text-[var(--cf-text-secondary)]"],
+  R: ["statusCodes.renamed", "重命名", "text-[var(--cf-accent-hover)]"],
+  C: ["statusCodes.copied", "复制", "text-[var(--cf-accent-hover)]"],
+  T: ["statusCodes.typeChanged", "类型", "text-[var(--cf-accent-hover)]"],
+  U: ["statusCodes.conflicted", "冲突", "text-[var(--cf-red-hover)]"],
+  "?": ["commitTree.groups.unversioned", "未跟踪文件", "text-[var(--cf-red-hover)]"],
+  "!": ["commitTree.groups.ignored", "已忽略文件", "text-[var(--cf-warning)]"],
+};
+
+/** 暂存分组各看对应一列，普通提交列表显示从当前提交到工作区的状态。 */
+function resolveCommitFileStatus(entry: GitStatusEntry, kind: CommitTreeGroup["kind"]): string {
+  if (entry.conflictState === "conflict") return "U";
+  if (entry.ignored) return "!";
+  if (entry.untracked) return "?";
+  const x = entry.x.trim();
+  const y = entry.y.trim();
+  if (kind === "staged") return x;
+  if (kind === "unstaged") return y;
+  if (y === "D") return y;
+  if (x === "D" && (y === "A" || y === "C" || y === "R")) return y === "R" ? y : "M";
+  if (x === "C" || y === "C") return "A";
+  return x && x !== "." ? x : y;
+}
 
 type CommitTreeDragPayload = {
   sourceComponent: "commit-tree";
@@ -76,7 +104,6 @@ type CommitTreePaneProps = {
     locationTarget?: GitFileLocationTarget,
   ) => void;
   onMoveFilesToChangeList: (paths: string[], targetListId: string) => Promise<void>;
-  resolveStatusToneClassName: (statusRaw: string) => string;
 };
 
 /**
@@ -935,6 +962,9 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
               const node = row.node;
               const nodeLabel = formatCommitNodeTextForDisplay(getCommitNodeTextPresentation(node));
               const entry = node.entry;
+              const fileStatus = node.isFile && entry ? COMMIT_FILE_STATUS_PRESENTATION[resolveCommitFileStatus(entry, group.kind)] : undefined;
+              const statusLabel = fileStatus ? gt(fileStatus[0], fileStatus[1]) : "";
+              const nodeTitle = statusLabel ? `${nodeLabel} · ${statusLabel}` : nodeLabel;
               const nodeExpanded = treeExpanded[node.key] !== false;
               const nodeEntries = resolveNodeEntries(node, statusEntriesByPath);
               const nodeItemIds = resolveNodeItemIds(node, statusEntriesByPath);
@@ -1031,7 +1061,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                   {node.isFile ? (
                     <>
                       <span className="h-3.5 w-3.5 shrink-0" />
-                      <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--cf-accent)] opacity-90" />
+                      <CommitTreeFileIcon path={node.fullPath} />
                     </>
                   ) : (
                     <>
@@ -1050,9 +1080,10 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
                       <Folder className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)]" />
                     </>
                   )}
-                  <span className="min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-pre" title={nodeLabel}>
+                  <span className={cn("min-w-0 flex-1 overflow-hidden text-ellipsis whitespace-pre", fileStatus?.[2])} title={nodeTitle}>
                     {speedSearchQuery ? renderSpeedSearchText(nodeLabel, speedSearchQuery) : nodeLabel}
                   </span>
+                  {statusLabel ? <span className="sr-only">{statusLabel}</span> : null}
                   {!node.isFile ? (
                     <span className="ml-0.5 shrink-0 text-[10px] text-[var(--cf-text-secondary)]">
                       {gt("commitTree.tree.nodeFileCount", "{{count}} 个文件", { count: node.fileCount || node.count })}

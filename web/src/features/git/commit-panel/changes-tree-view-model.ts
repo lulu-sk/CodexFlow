@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import type { GitStatusEntry } from "../types";
+import { compareGitFileNames, compareGitFilePaths } from "../file-sort";
 import { COMMIT_TREE_ACTION_GROUPS } from "./action-groups";
 import { resolveCommitConflictNodeActions } from "./conflict-actions";
 import { DEFAULT_COMMIT_PANEL_CHANGE_LIST_ID, normalizeCommitGroupingKeys, normalizeCommitPanelManyFilesThreshold } from "./config";
@@ -36,6 +37,15 @@ const COMMIT_GROUP_SORT_WEIGHT: Record<ChangeEntryGroup["kind"], number> = {
 
 const DIRECTORY_NODE_SORT_WEIGHT = 5;
 const FILE_NODE_SORT_WEIGHT = 7;
+
+/** 先按节点类型，再比较名称；无目录分组时用路径区分同名文件。 */
+function compareCommitTreeNodes(left: CommitTreeNode, right: CommitTreeNode): number {
+  const weightDiff = (left.sortWeight ?? 10) - (right.sortWeight ?? 10);
+  if (weightDiff !== 0) return weightDiff;
+  if (left.isFile !== right.isFile) return left.isFile ? 1 : -1;
+  return compareGitFileNames(left.name, right.name)
+    || (left.isFile && right.isFile ? compareGitFilePaths(left.fullPath, right.fullPath) : 0);
+}
 
 /**
  * 统一归一化提交树使用的仓库相对路径，避免同一路径因分隔符差异形成重复节点。
@@ -129,6 +139,7 @@ function sortGroups(groups: ChangeEntryGroup[]): ChangeEntryGroup[] {
       const defaultLeft = String(left.changeListId || "").trim() === DEFAULT_COMMIT_PANEL_CHANGE_LIST_ID ? 0 : 1;
       const defaultRight = String(right.changeListId || "").trim() === DEFAULT_COMMIT_PANEL_CHANGE_LIST_ID ? 0 : 1;
       if (defaultLeft !== defaultRight) return defaultLeft - defaultRight;
+      return compareGitFileNames(left.label, right.label);
     }
     return left.label.localeCompare(right.label, "zh-CN");
   });
@@ -520,7 +531,7 @@ export function buildCommitTree(
   if (effectiveGroupingKeys.length === 0) {
     return entries
       .map((entry) => buildCommitFileNode(entry, keyPrefix))
-      .sort((left, right) => left.name.localeCompare(right.name, "zh-CN"));
+      .sort(compareCommitTreeNodes);
   }
 
   const root = new Map<string, MutableCommitTreeNode>();
@@ -684,12 +695,7 @@ export function buildCommitTree(
         },
       });
     }
-    return out.sort((left, right) => {
-      const weightDiff = (left.sortWeight || 10) - (right.sortWeight || 10);
-      if (weightDiff !== 0) return weightDiff;
-      if (left.isFile !== right.isFile) return left.isFile ? 1 : -1;
-      return left.name.localeCompare(right.name, "zh-CN");
-    });
+    return out.sort(compareCommitTreeNodes);
   };
 
   return collapseCommitDirectoryNodes(normalize(root));
