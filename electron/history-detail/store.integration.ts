@@ -13,6 +13,7 @@ import { resolveHistoryInlineImageRenderState } from "../../web/src/features/his
 import { Compressor } from "zstd-napi";
 import { fork } from "node:child_process";
 import { once } from "node:events";
+import { pathToFileURL } from "node:url";
 
 const directories: string[] = [];
 const stores: HistoryDetailStore[] = [];
@@ -153,31 +154,39 @@ describe("历史正文索引兼容", () => {
     assert.deepEqual(query.inlineImages.hiddenImageItemKeys, resolveHistoryInlineImageRenderState(candidate.messages as any).hiddenImageItemKeys);
   });
 
-  it("本地图删除后，同路径去重保留内嵌回退，真实图片进程可读取各尺寸", async () => {
+  it("并行查看的本地图删除后，正文按实际路径回退到各自的会话图片", async () => {
     const { directory, source, cache } = await fixture([]);
-    const localPath = path.join(directory, "deleted-image.png");
-    const image = Buffer.from(PNG_OTHER, "base64");
-    await fs.writeFile(localPath, image);
+    const imagePaths = ["deleted-input.png", "deleted-result.png"].map((name) => path.join(directory, name));
+    const [inputPath, resultPath] = imagePaths;
+    const images = [PNG_OTHER, PNG];
+    await Promise.all(imagePaths.map((localPath, index) => fs.writeFile(localPath, Buffer.from(images[index], "base64"))));
+    const turnId = "image-turn";
     await fs.writeFile(source, [
-      { type: "event_msg", payload: { type: "user_message", message: "[Image #1]", local_images: [localPath] } },
-      { type: "response_item", payload: { type: "function_call", name: "view_image", call_id: "image-call", arguments: JSON.stringify({ path: localPath }) } },
-      { type: "response_item", payload: { type: "function_call_output", call_id: "image-call", output: [{ type: "input_image", local_path: localPath, image_url: `data:image/png;base64,${image.toString("base64")}` }] } },
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: `\`${inputPath}\`\n查看图片` }] } },
+      { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "image-call",
+        input: `const dir = ${JSON.stringify(directory)}; for (const r of await Promise.allSettled(["deleted-input.png", "missing.png", "deleted-result.png"].map(name => tools.view_image({path: dir + "/" + name})))) { if (r.status === "fulfilled") image(r.value.image_url); else text(r); }` } },
+      ...[resultPath, inputPath].map((localPath) => ({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId, item: { type: "ImageView", path: pathToFileURL(localPath).href } } })),
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "image-call", output: images.map((image) => ({ type: "input_image", image_url: `data:image/png;base64,${image}` })) } },
+      { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `[查看结果](<${resultPath}>)` }] } },
     ].map((record) => JSON.stringify(record)).join("\n") + "\n", "utf8");
     const store = createStore(cache, source);
     const snapshot = await store.open();
-    await fs.unlink(localPath);
+    await Promise.all(imagePaths.map((localPath) => fs.unlink(localPath)));
+    const args = { filter: snapshot.types, search: "", mode: "message" } as const;
     for (const current of [store, createStore(cache, source)]) {
       await current.open();
-      const query = current.query({ filter: { ...snapshot.types, other: true }, search: "", mode: "message" }, "capability");
+      const query = current.query(args, "capability");
       const matches = [...query.inlineImages.matchesByTextItemKey.values()].flat();
-      assert.ok(matches.length > 0);
+      assert.deepEqual(matches.map((match) => match.image.localPath), imagePaths);
       assert.ok(matches.every((match) => /^codexflow-history:\/\//.test(match.image.fallbackSrc || "")));
-      const fallback = new URL(matches[0].image.fallbackSrc!);
-      const locator = current.resource(fallback.pathname.slice(1));
-      assert.ok(locator.pointer);
-      assert.ok(!JSON.stringify(query).includes(image.toString("base64")));
+      for (const [index, match] of matches.entries()) {
+        const fallback = new URL(match.image.fallbackSrc!);
+        assert.equal(current.resource(fallback.pathname.slice(1)).pointer, JSON.stringify(["payload", "output", String(index), "image_url"]));
+        assert.ok(!JSON.stringify(query).includes(images[index]));
+      }
     }
-    const query = store.query({ filter: { ...snapshot.types, other: true }, search: "", mode: "message" }, "capability");
+    const query = store.query(args, "capability");
     const match = [...query.inlineImages.matchesByTextItemKey.values()].flat()[0];
     const worker = fork(process.env.CODEXFLOW_HISTORY_TEST_WORKER!, [], { serialization: "advanced", stdio: ["ignore", "ignore", "inherit", "ipc"] });
     try {
@@ -191,7 +200,7 @@ describe("历史正文索引兼容", () => {
         assert.equal(reply.value.width, 1);
         assert.equal(reply.value.height, 1);
         assert.equal(reply.value.mime, size === "original" ? "image/png" : "image/webp");
-        if (size === "original") assert.deepEqual(await fs.readFile(reply.value.path), image);
+        if (size === "original") assert.deepEqual(await fs.readFile(reply.value.path), Buffer.from(images[0], "base64"));
       }
     } finally {
       if (worker.exitCode === null && worker.signalCode === null) {

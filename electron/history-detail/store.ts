@@ -20,7 +20,7 @@ import { DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES
 type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
-const SCHEMA = 6;
+const SCHEMA = 7;
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {
