@@ -419,11 +419,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     return false;
   }, []);
   useEffect(() => {
-    if (!open) return;
+    if (!open || activeSection !== "providers") return;
     if (pwshAvailable === null) {
-      detectPwshAvailability();
+      void detectPwshAvailability();
     }
-  }, [open, pwshAvailable, detectPwshAvailability]);
+  }, [open, activeSection, pwshAvailable, detectPwshAvailability]);
 
   /**
    * 更新指定 Provider 的运行环境（terminal/distro）。
@@ -751,9 +751,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [worktreeProfilesFeedback, setWorktreeProfilesFeedback] = useState<{ open: boolean; message: string; isError: boolean }>({ open: false, message: "", isError: false });
   const [worktreeProfilesError, setWorktreeProfilesError] = useState<string | null>(null);
   const scrollRef = useRef<HTMLDivElement | null>(null);
-  const storageLoadedRef = useRef(false);
-  const autoProfilesLoadedRef = useRef(false);
-  const worktreeProfilesLoadedRef = useRef(false);
+  const dataSectionLoadedRef = useRef(false);
   const initFromValuesOnceRef = useRef(false);
 
   const labelOf = useCallback((lng: string) => {
@@ -878,9 +876,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open]);
 
   useEffect(() => {
-    if (!open) return;
-    detectGitWorktreePaths();
-  }, [open, detectGitWorktreePaths]);
+    if (!open || activeSection !== "gitWorktree") return;
+    void detectGitWorktreePaths();
+  }, [open, activeSection, detectGitWorktreePaths]);
 
   /**
    * 拉取指定引擎的会话根路径列表，并规范为真实“引擎根路径”用于展示与操作。
@@ -1095,28 +1093,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, installedFonts, currentPrimaryFont, values.terminalFontFamily]);
 
   useEffect(() => {
-    if (!open) return;
+    if (!open || activeSection !== "providers") return;
     (async () => {
-      try {
-        const [codex, claude, gemini, antigravity, grok] = await Promise.all([
-          fetchSessionRoots("codex"),
-          fetchSessionRoots("claude"),
-          fetchSessionRoots("gemini"),
-          fetchSessionRoots("antigravity"),
-          fetchSessionRoots("grok"),
-        ]);
-        setCodexRoots(codex);
-        setClaudeRoots(claude);
-        setGeminiRoots(gemini);
-        setAntigravityRoots(antigravity);
-        setGrokRoots(grok);
-      } catch {
-        setCodexRoots([]);
-        setClaudeRoots([]);
-        setGeminiRoots([]);
-        setAntigravityRoots([]);
-        setGrokRoots([]);
-      }
       try {
         const result: any = await (window.host as any).wsl?.listDistros?.();
         if (result && result.ok && Array.isArray(result.distros) && result.distros.length > 0) {
@@ -1133,7 +1111,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         setAvailableDistros([]);
       }
     })();
-  }, [open, fetchSessionRoots]);
+  }, [open, activeSection]);
 
   // 旧的纯名称枚举逻辑已移除（改为使用系统级元数据）
 
@@ -1503,42 +1481,35 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 
   useEffect(() => {
     if (!open) {
-      storageLoadedRef.current = false;
+      dataSectionLoadedRef.current = false;
       setStorageInfo(null);
       setStorageError(null);
-      return;
-    }
-    if (!storageLoadedRef.current) {
-      storageLoadedRef.current = true;
-      refreshAppDataInfo();
-    }
-  }, [open, refreshAppDataInfo]);
-
-  useEffect(() => {
-    if (!open) {
-      autoProfilesLoadedRef.current = false;
       setAutoProfilesInfo(null);
       setAutoProfilesError(null);
-      return;
-    }
-    if (!autoProfilesLoadedRef.current) {
-      autoProfilesLoadedRef.current = true;
-      refreshAutoProfilesInfo();
-    }
-  }, [open, refreshAutoProfilesInfo]);
-
-  useEffect(() => {
-    if (!open) {
-      worktreeProfilesLoadedRef.current = false;
       setWorktreeProfilesInfo(null);
       setWorktreeProfilesError(null);
       return;
     }
-    if (!worktreeProfilesLoadedRef.current) {
-      worktreeProfilesLoadedRef.current = true;
-      refreshWorktreeProfilesInfo();
-    }
-  }, [open, refreshWorktreeProfilesInfo]);
+    // 目录统计会遍历磁盘，只在本次打开设置后首次进入「数据与存储」时启动。
+    if (activeSection !== "data" || dataSectionLoadedRef.current) return;
+    dataSectionLoadedRef.current = true;
+    void refreshAppDataInfo();
+    void refreshAutoProfilesInfo();
+    void refreshWorktreeProfilesInfo();
+    void Promise.all([
+      fetchSessionRoots("codex"),
+      fetchSessionRoots("claude"),
+      fetchSessionRoots("gemini"),
+      fetchSessionRoots("antigravity"),
+      fetchSessionRoots("grok"),
+    ]).then(([codex, claude, gemini, antigravity, grok]) => {
+      setCodexRoots(codex);
+      setClaudeRoots(claude);
+      setGeminiRoots(gemini);
+      setAntigravityRoots(antigravity);
+      setGrokRoots(grok);
+    });
+  }, [open, activeSection, refreshAppDataInfo, refreshAutoProfilesInfo, refreshWorktreeProfilesInfo, fetchSessionRoots]);
 
   const sections = useMemo(() => {
     return NAV_ORDER.map((key) => {
@@ -3476,10 +3447,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const active = sections.find((section) => section.key === activeSection) ?? sections[0];
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent className="max-w-[1000px] w-[90vw] overflow-hidden p-0 border-none shadow-2xl bg-white dark:bg-[#121214] ring-1 ring-black/5 dark:ring-white/10">
+      <DialogContent backdropBlur={false} className="max-w-[1000px] w-[90vw] overflow-hidden p-0 border-none shadow-2xl bg-white dark:bg-[#121214] ring-1 ring-black/5 dark:ring-white/10">
         <div className="flex h-[75vh] min-h-[620px] flex-col">
           {/* Header */}
-          <header className="flex h-14 shrink-0 items-center justify-between border-b px-6 bg-white/50 dark:bg-white/[0.02] backdrop-blur-md dark:border-white/10">
+          <header className="flex h-14 shrink-0 items-center justify-between border-b px-6 bg-white/50 dark:bg-white/[0.02] dark:border-white/10">
             <div className="flex items-center gap-3">
               <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--cf-accent)] text-white shadow-lg shadow-[var(--cf-accent)]/20">
                 <Settings2 className="h-5 w-5" />
