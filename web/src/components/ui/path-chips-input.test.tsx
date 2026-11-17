@@ -248,6 +248,7 @@ async function dispatchInput(
   editor: HTMLTextAreaElement | HTMLInputElement,
   nextValue: string,
   inputType: string,
+  isComposing = false,
 ): Promise<void> {
   await act(async () => {
     const setter = Object.getOwnPropertyDescriptor(Object.getPrototypeOf(editor), "value")?.set;
@@ -255,7 +256,7 @@ async function dispatchInput(
     setter.call(editor, nextValue);
     try { editor.setSelectionRange(nextValue.length, nextValue.length); } catch {}
     const event = typeof InputEvent === "function"
-      ? new InputEvent("input", { bubbles: true, cancelable: true, inputType })
+      ? new InputEvent("input", { bubbles: true, cancelable: true, inputType, isComposing })
       : new Event("input", { bubbles: true, cancelable: true });
     if (!("inputType" in event)) {
       Object.defineProperty(event, "inputType", { value: inputType });
@@ -373,6 +374,18 @@ describe("PathChipsInput 固定布局", () => {
 });
 
 describe("PathChipsInput（发送快捷键）", () => {
+  it.each([{ isComposing: true }, { keyCode: 229 }])("输入法处理按键时不删除附件或触发编辑器快捷键：%j", async (composition) => {
+    const mounted = createMountedRoot();
+    try {
+      await act(async () => mounted.root.render(<Harness initialChips={[createPathChip({ fileName: "example.txt" })]} />));
+      const editor = getEditor(mounted.host);
+      await dispatchKeyDown(editor, { key: "Backspace", ...composition });
+      expect(getChipCount(mounted.host)).toBe(1);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   it.each([
     { shortcut: "enter", send: {}, newline: { shiftKey: true }, other: { ctrlKey: true } },
     { shortcut: "ctrl_enter", send: { ctrlKey: true }, newline: {}, other: { altKey: true } },
@@ -542,6 +555,32 @@ describe("PathChipsInput 撤回历史", () => {
     restoreRaf = null;
     try { cleanup?.(); } catch {}
     cleanup = null;
+  });
+
+  it.each([false, true])("原生输入（合成态=%s）不重设光标，也不在下一帧抢回焦点", async (isComposing) => {
+    const mounted = createMountedRoot();
+    cleanup = mounted.unmount;
+    const frames: FrameRequestCallback[] = [];
+    const raf = vi.spyOn(window, "requestAnimationFrame").mockImplementation((callback) => frames.push(callback));
+    try {
+      await act(async () => mounted.root.render(<Harness />));
+      const editor = getEditor(mounted.host);
+      editor.focus();
+      const focus = vi.spyOn(editor, "focus");
+      const select = vi.spyOn(editor, "setSelectionRange");
+      if (isComposing) editor.dispatchEvent(new CompositionEvent("compositionstart", { bubbles: true }));
+      await dispatchInput(editor, "zhong", isComposing ? "insertCompositionText" : "insertText", isComposing);
+      const other = document.createElement("input");
+      mounted.host.append(other);
+      other.focus();
+      await act(async () => { for (const frame of frames.splice(0)) frame(0); });
+      expect(editor.value).toBe("zhong");
+      expect(select).toHaveBeenCalledTimes(1); // 仅测试模拟的原生输入设置光标。
+      expect(focus).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(other);
+    } finally {
+      raf.mockRestore();
+    }
   });
 
   it("隔离父组件后，真实输入框仍可连续输入、撤销、重做和接收外部清空", async () => {

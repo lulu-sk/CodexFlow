@@ -19,6 +19,7 @@ function createWindow() {
     isFocused: vi.fn(() => true),
     isVisible: vi.fn(() => true),
     isEnabled: vi.fn(() => true),
+    blurWebView: vi.fn(() => { contents.isFocused.mockReturnValue(false); }),
     webContents: contents,
   });
 }
@@ -33,6 +34,21 @@ describe("页面键盘焦点恢复", () => {
     expect(win.webContents.isFocused()).toBe(true);
   });
 
+  it("页面失焦但宿主认为已聚焦时，点击恢复会重置原生页面焦点", () => {
+    const win = createWindow();
+    win.webContents.isFocused.mockReturnValue(true);
+    expect(recoverWindowInputFocus(win as unknown as BrowserWindow, true)).toBe(true);
+    expect(win.blurWebView).toHaveBeenCalledOnce();
+    expect(win.blurWebView.mock.invocationCallOrder[0]).toBeLessThan(win.webContents.focus.mock.invocationCallOrder[0]);
+  });
+
+  it("正常激活窗口或页面确实失焦时，不额外打断输入法", () => {
+    const win = createWindow();
+    recoverWindowInputFocus(win as unknown as BrowserWindow, true);
+    recoverWindowInputFocus(win as unknown as BrowserWindow);
+    expect(win.blurWebView).not.toHaveBeenCalled();
+  });
+
   it.each(["destroyed", "background", "hidden", "native-dialog", "contents-destroyed", "devtools"])(
     "%s 状态不能被恢复操作抢走焦点", (state) => {
       const win = createWindow();
@@ -42,7 +58,8 @@ describe("页面键盘焦点恢复", () => {
       if (state === "native-dialog") win.isEnabled.mockReturnValue(false);
       if (state === "contents-destroyed") win.webContents.isDestroyed.mockReturnValue(true);
       if (state === "devtools") win.webContents.isDevToolsFocused.mockReturnValue(true);
-      expect(recoverWindowInputFocus(win as unknown as BrowserWindow)).toBe(false);
+      expect(recoverWindowInputFocus(win as unknown as BrowserWindow, true)).toBe(false);
+      expect(win.blurWebView).not.toHaveBeenCalled();
       expect(win.webContents.focus).not.toHaveBeenCalled();
     },
   );

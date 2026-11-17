@@ -8,7 +8,7 @@ import { app } from "electron";
 import { expect, it, vi } from "vitest";
 import { getSettings, updateSettings } from "./settings";
 
-vi.mock("./wsl.js", () => ({ listDistros: () => [] }));
+vi.mock("./wsl.js", () => ({ listDistrosAsync: async () => [] }));
 
 it("保存发送快捷键，旧设置或无效值沿用 Ctrl+Enter", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-message-shortcut-"));

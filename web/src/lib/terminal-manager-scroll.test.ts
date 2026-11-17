@@ -164,6 +164,59 @@ describe("TerminalManager（终端滚动快照）", () => {
     tm.disposeAll(false);
   });
 
+  it("同一宿主重复挂载保留输入节点、选区与观察器，迁移宿主仍生效", () => {
+    const adapter: any = createAdapterStub();
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const disconnect = vi.fn();
+    const observe = vi.fn();
+    const observer = vi.fn(() => ({ observe, disconnect }));
+    vi.stubGlobal("ResizeObserver", observer);
+    const tm = new TerminalManager(() => undefined, createHostPtyStub() as any, {});
+    const host = document.createElement("div");
+    const nextHost = document.createElement("div");
+    document.body.append(host, nextHost);
+    try {
+      tm.attachToHost("tab-same", host);
+      const container = host.firstElementChild!;
+      const input = document.createElement("textarea");
+      container.append(input);
+      input.value = "中文草稿";
+      input.focus();
+      input.setSelectionRange(1, 3);
+      adapter.focus.mockClear();
+      const remove = vi.spyOn(host, "removeChild");
+      tm.attachToHost("tab-same", host);
+      expect(remove).not.toHaveBeenCalled();
+      expect(document.activeElement).toBe(input);
+      expect([input.selectionStart, input.selectionEnd]).toEqual([1, 3]);
+      expect(adapter.focus).not.toHaveBeenCalled();
+      expect(observer).toHaveBeenCalledOnce();
+      expect(disconnect).not.toHaveBeenCalled();
+      tm.attachToHost("tab-same", nextHost);
+      expect(nextHost.firstElementChild).toBe(container);
+      expect(observer).toHaveBeenCalledTimes(2);
+      expect(disconnect).toHaveBeenCalled();
+    } finally {
+      tm.disposeAll(false);
+      host.remove();
+      nextHost.remove();
+    }
+  });
+
+  it("关闭诊断时不为日志读取布局，开启后仍保留诊断", () => {
+    const tm = new TerminalManager(() => undefined, createHostPtyStub() as any, {});
+    const host = document.createElement("div");
+    const measure = vi.spyOn(host, "getBoundingClientRect");
+    (tm as any).hostElByTab.example = host;
+    vi.stubGlobal("__cf_term_debug__", false);
+    (tm as any).formatHostRect("example");
+    expect(measure).not.toHaveBeenCalled();
+    vi.stubGlobal("__cf_term_debug__", true);
+    expect((tm as any).formatHostRect("example")).toContain("host=0x0");
+    expect(measure).toHaveBeenCalledOnce();
+    tm.disposeAll(false);
+  });
+
   it("普通布局尺寸变化时会提前保存底部锚点，尺寸未变时不会重复通知", () => {
     const notifyLayoutResizeStart = vi.fn();
     const adapter: any = createAdapterStub({ notifyLayoutResizeStart });
