@@ -173,11 +173,12 @@ function hasDialogContentUtility(className: string | undefined, prefixes: string
 /**
  * 组装 DialogContent 的基础样式；当调用方已声明自定义宽度或内边距时，移除对应默认 utility，避免样式冲突。
  */
-function resolveDialogContentClassName(className: string | undefined, isVisible: boolean): string {
+function resolveDialogContentClassName(className: string | undefined, isVisible: boolean, backdropBlur: boolean): string {
   const hasCustomWidth = hasDialogContentUtility(className, ["w-", "min-w-", "max-w-"]);
   const hasCustomPadding = hasDialogContentUtility(className, ["p-", "px-", "py-", "pt-", "pr-", "pb-", "pl-"]);
   return cn(
-    "relative z-10 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-apple-xl border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple-lg shadow-apple-xl text-[var(--cf-text-primary)] transition-all duration-apple-slow ease-apple dark:shadow-apple-dark-xl",
+    "relative z-10 max-h-[calc(100vh-2rem)] overflow-y-auto rounded-apple-xl border border-[var(--cf-border)] bg-[var(--cf-surface)] shadow-apple-xl text-[var(--cf-text-primary)] transition-all duration-apple-slow ease-apple dark:shadow-apple-dark-xl",
+    backdropBlur && "backdrop-blur-apple-lg",
     hasCustomWidth ? "" : "w-[520px]",
     hasCustomPadding ? "" : "p-6",
     isVisible ? "opacity-100 scale-100" : "opacity-0 scale-95",
@@ -207,7 +208,7 @@ export function DialogTrigger({ asChild, children }: { asChild?: boolean; childr
   return child;
 }
 
-export function DialogContent({ className, children, ...rest }: React.HTMLAttributes<HTMLDivElement>) {
+export function DialogContent({ className, children, backdropBlur = true, ...rest }: React.HTMLAttributes<HTMLDivElement> & { backdropBlur?: boolean }) {
   const ctx = React.useContext(DialogContext);
   const [isVisible, setIsVisible] = React.useState(false);
 
@@ -255,14 +256,15 @@ export function DialogContent({ className, children, ...rest }: React.HTMLAttrib
     )} data-cf-dialog-root="true">
       <div 
         className={cn(
-          'absolute inset-0 bg-black/40 backdrop-blur-apple transition-all duration-apple-slow ease-apple',
+          'absolute inset-0 transition-all duration-apple-slow ease-apple',
+          backdropBlur ? 'bg-black/40 backdrop-blur-apple' : 'bg-black/60',
           isVisible ? 'opacity-100' : 'opacity-0'
         )}
         data-cf-dialog-overlay="true"
         onClick={() => ctx.setOpen(false)} 
       />
       <div 
-        className={resolveDialogContentClassName(className, isVisible)}
+        className={resolveDialogContentClassName(className, isVisible, backdropBlur)}
         data-cf-dialog-content="true"
         {...rest}
       >
