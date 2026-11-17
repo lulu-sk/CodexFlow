@@ -103,6 +103,7 @@ export type GitSavedLocalChanges = {
   message: string;
   saveChangesPolicy: GitUpdateSaveChangesPolicy;
   displayName: string;
+  additionalShelves?: Array<Pick<GitSavedLocalChanges, "ref" | "message" | "displayName">>;
 };
 
 export type GitUpdateTrackedUpstream = {

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
-// Update 保存/恢复本地改动流程参考 IntelliJ IDEA Community Edition / IntelliJ Platform 的 Apache-2.0 源码语义，并按本项目 Electron/TypeScript 架构重写。
+// 更新时的改动保护参考 IntelliJ Platform 的 Apache-2.0 源码语义，按本项目架构重写。
 
 import { spawnGitStdoutToFileAsync } from "../exec";
 import { ShelveChangesManager } from "../shelf/manager";
@@ -20,9 +20,16 @@ import type {
   GitUpdateSaveChangesPolicy,
 } from "./types";
 
-type GitChangesSaverLoadResult = Promise<
+export type GitChangesSaverLoadResult = Promise<
   | { ok: true; restoredRoots: string[] }
-  | { ok: false; error: string; failedRoots: string[]; restoredRoots: string[]; conflictRoots?: string[] }
+  | {
+      ok: false;
+      error: string;
+      failedRoots: string[];
+      restoredRoots: string[];
+      conflictRoots?: string[];
+      failedShelves?: GitSavedLocalChanges[];
+    }
 >;
 
 export type GitChangesSaverRuntime = {
@@ -141,7 +148,7 @@ export function adaptSingleRootSaverRuntime(runtime: {
 }
 
 /**
- * 抽象 update 过程中的“保存/恢复本地改动”能力，对齐 IDEA `GitChangesSaver` 的职责边界。
+ * 统一更新前保存和更新后恢复本地改动的入口。
  */
 export abstract class GitChangesSaver {
   protected readonly runtime: GitChangesSaverRuntime;
@@ -150,7 +157,7 @@ export abstract class GitChangesSaver {
 
   protected readonly stashMessage: string;
 
-  protected readonly savedLocalChangesByRoot = new Map<string, GitSavedLocalChanges>();
+  private savedLocalChanges: GitSavedLocalChanges[] = [];
 
   /**
    * 初始化 saver 基础上下文，供具体 stash/shelve 实现复用。
@@ -182,15 +189,10 @@ export abstract class GitChangesSaver {
   }
 
   /**
-   * 写入当前 saver 持有的保存记录集合。
+   * 保存全部记录，同一个仓库可能按更改列表生成多条搁置。
    */
   protected setSavedLocalChanges(savedItems: GitSavedLocalChanges[]): void {
-    this.savedLocalChangesByRoot.clear();
-    for (const item of savedItems) {
-      const repoRoot = String(item.repoRoot || "").trim();
-      if (!repoRoot) continue;
-      this.savedLocalChangesByRoot.set(repoRoot, item);
-    }
+    this.savedLocalChanges = savedItems.filter((item) => String(item.repoRoot || "").trim());
   }
 
   /**
@@ -210,7 +212,7 @@ export abstract class GitChangesSaver {
         .filter(Boolean),
     ));
     if (normalizedRoots.length <= 0) {
-      this.savedLocalChangesByRoot.clear();
+      this.setSavedLocalChanges([]);
       return;
     }
     const saveRes = await this.save(normalizedRoots);
@@ -250,7 +252,7 @@ export abstract class GitChangesSaver {
    * 判断当前 saver 是否真的保存过本地改动。
    */
   wereChangesSaved(): boolean {
-    return this.savedLocalChangesByRoot.size > 0;
+    return this.savedLocalChanges.length > 0;
   }
 
   /**
@@ -264,18 +266,19 @@ export abstract class GitChangesSaver {
    * 返回指定 root 对应的保存记录；未保存时返回 null。
    */
   getSavedLocalChangesForRoot(repoRoot: string): GitSavedLocalChanges | null {
-    return this.savedLocalChangesByRoot.get(String(repoRoot || "").trim()) || null;
+    const saved = this.savedLocalChanges.find((item) => item.repoRoot?.trim() === repoRoot.trim());
+    return saved ? { ...saved } : null;
   }
 
   /**
    * 返回全部保存记录副本，供 preserving 结果回填与通知动作构建复用。
    */
   getSavedLocalChangesList(): GitSavedLocalChanges[] {
-    return Array.from(this.savedLocalChangesByRoot.values()).map((item) => ({ ...item }));
+    return this.savedLocalChanges.map((item) => ({ ...item }));
   }
 
   /**
-   * 构建“本地改动暂不自动恢复”的 preserving state，和 IDEA 的 warning 语义保持一致。
+   * 构建暂不自动恢复时的提示和备份入口。
    */
   notifyLocalChangesAreNotRestored(operationName: string): GitUpdatePreservingState | null {
     const first = this.getSavedLocalChanges();
@@ -325,7 +328,7 @@ export abstract class GitChangesSaver {
 }
 
 /**
- * 基于统一 shelf manager 保存更新前本地改动，对齐 IDEA 的 `GitShelveChangesSaver` 角色。
+ * 通过搁置记录保护更新前的本地改动。
  */
 class GitShelveChangesSaver extends GitChangesSaver {
   private readonly shelfManager: ShelveChangesManager;
@@ -373,43 +376,59 @@ class GitShelveChangesSaver extends GitChangesSaver {
   }
 
   /**
-   * 按唯一 shelf 引用恢复保存记录；多 root 记录会一次性恢复整条 system shelf。
+   * 逐条恢复搁置，并记录仍需处理的仓库和搁置。
    */
   async loadSavedLocalChangesAsync(savedItems: GitSavedLocalChanges[]): GitChangesSaverLoadResult {
-    const refs = Array.from(new Set(
-      (Array.isArray(savedItems) ? savedItems : [])
-        .map((item) => String(item.ref || "").trim())
-        .filter(Boolean),
-    ));
+    const itemsByRef = new Map<string, GitSavedLocalChanges[]>();
+    for (const item of savedItems) {
+      const ref = item.ref.trim();
+      if (!ref) continue;
+      const items = itemsByRef.get(ref);
+      if (items) items.push(item);
+      else itemsByRef.set(ref, [item]);
+    }
     const failedRoots = new Set<string>();
     const restoredRoots = new Set<string>();
-    for (const ref of refs) {
-      const restoreRes = await this.shelfManager.unshelveChangeListAsync(ref);
-      if (!restoreRes.ok) {
-        for (const item of savedItems) {
-          if (String(item.ref || "").trim() === ref)
-            failedRoots.add(String(item.repoRoot || "").trim());
-        }
-        return {
-          ok: false,
-          error: restoreRes.error,
-          failedRoots: Array.from(failedRoots).filter(Boolean),
-          restoredRoots: Array.from(restoredRoots).filter(Boolean),
-          conflictRoots: Array.isArray(restoreRes.conflictRepoRoots)
-            ? restoreRes.conflictRepoRoots.map((item) => String(item || "").trim()).filter(Boolean)
-            : undefined,
-        };
+    const conflictRoots = new Set<string>();
+    const failedShelves: GitSavedLocalChanges[] = [];
+    const errors = new Set<string>();
+    for (const [ref, items] of itemsByRef) {
+      const result = await this.shelfManager.unshelveChangeListAsync(ref).catch((error: unknown) => ({
+        ok: false as const,
+        error: String((error as Error)?.message || error),
+        failedRepoRoots: undefined,
+        conflictRepoRoots: undefined,
+      }));
+      const failedRepoRoots = result.ok ? [] : result.failedRepoRoots;
+      if (!result.ok) {
+        errors.add(result.error);
+        for (const root of result.conflictRepoRoots || []) conflictRoots.add(root);
       }
-      for (const item of savedItems) {
-        if (String(item.ref || "").trim() === ref)
-          restoredRoots.add(String(item.repoRoot || "").trim());
+      for (const item of items) {
+        const repoRoot = String(item.repoRoot || "").trim();
+        if (!result.ok && (!failedRepoRoots?.length || failedRepoRoots.includes(repoRoot))) {
+          if (repoRoot) failedRoots.add(repoRoot);
+          failedShelves.push(item);
+        } else if (repoRoot) {
+          restoredRoots.add(repoRoot);
+        }
       }
     }
-    return { ok: true, restoredRoots: Array.from(restoredRoots).filter(Boolean) };
+    const fullyRestoredRoots = [...restoredRoots].filter((root) => !failedRoots.has(root));
+    return errors.size > 0
+      ? {
+          ok: false,
+          error: [...errors].join("\n"),
+          failedRoots: [...failedRoots],
+          restoredRoots: fullyRestoredRoots,
+          conflictRoots: [...conflictRoots],
+          failedShelves,
+        }
+      : { ok: true, restoredRoots: fullyRestoredRoots };
   }
 
   /**
-   * 返回 shelf saver 的查看动作，对齐 IDEA `ShelvedChangesViewManager.activateView` 的职责。
+   * 返回查看当前搁置记录的入口。
    */
   showSavedChanges(): GitUpdatePostAction | null {
     const first = this.vcsShelveChangesSaver.getShelvedLists()[0] || null;
@@ -442,7 +461,7 @@ class GitShelveChangesSaver extends GitChangesSaver {
 }
 
 /**
- * 基于 Git stash 保存更新前本地改动，对齐 IDEA 的 `GitStashChangesSaver` 多仓保存模型。
+ * 通过 Git 原生暂存保护各仓库更新前的本地改动。
  */
 class GitStashChangesSaver extends GitChangesSaver {
   private readonly stashViewManager: GitStashViewManager;
@@ -523,7 +542,7 @@ class GitStashChangesSaver extends GitChangesSaver {
   }
 
   /**
-   * 返回 stash saver 的查看动作，对齐 IDEA `GitStashUIHandler/GitUnstashDialog` 的入口语义。
+   * 返回查看当前原生暂存记录的入口。
    */
   showSavedChanges(): GitUpdatePostAction | null {
     return this.getSavedChangesAction();

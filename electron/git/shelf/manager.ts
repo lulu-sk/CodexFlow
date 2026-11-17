@@ -4,6 +4,7 @@
 import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
+import { toFsPathKey } from "../pathKey";
 import { doSystemUnshelveAsync, listApplicableShelfPatchPathsAsync } from "./vcsShelveUtils";
 import type {
   GitShelfManagerRuntime,
@@ -585,6 +586,7 @@ function hasRestorableShelfContent(metadata: GitShelvedChangeListMetadata): bool
 function removeAppliedPathsFromMetadata(
   metadata: GitShelvedChangeListMetadata,
   repoProgress: NonNullable<GitShelvedChangeListMetadata["restoreProgress"]>["repoProgress"],
+  failedRepoRoots: string[] = [],
 ): GitShelvedChangeListMetadata {
   const nextRoots = metadata.roots.map((rootEntry) => {
     const progress = repoProgress?.[rootEntry.repoRoot];
@@ -610,7 +612,8 @@ function removeAppliedPathsFromMetadata(
       untrackedFiles,
     };
   }).filter((rootEntry) => (
-    rootEntry.indexPaths.length > 0
+    failedRepoRoots.includes(rootEntry.repoRoot)
+    || rootEntry.indexPaths.length > 0
     || rootEntry.worktreePaths.length > 0
     || rootEntry.untrackedFiles.length > 0
   ));
@@ -656,13 +659,14 @@ export class ShelveChangesManager {
       return [];
     }
     const sourceFilter = payload?.source || "all";
+    const repoKey = toFsPathKey(this.runtime.repoRoot);
     return (
       await Promise.all(
         entries.map(async (entry) => await readShelfMetadataAsync(path.join(this.getShelfResourcesDirectory(), entry))),
       )
     )
       .filter((metadata): metadata is GitShelvedChangeListMetadata => !!metadata)
-      .filter((metadata) => metadata.repoRoots.includes(this.runtime.repoRoot))
+      .filter((metadata) => metadata.repoRoots.some((repoRoot) => toFsPathKey(repoRoot) === repoKey))
       .filter((metadata) => sourceFilter === "all" || metadata.source === sourceFilter)
       .filter((metadata) => payload?.includeHidden === true || ACTIVE_SHELF_STATES.has(metadata.state))
       .map((metadata) => toShelfListItem(metadata))
@@ -877,12 +881,12 @@ export class ShelveChangesManager {
   }
 
   /**
-   * 恢复指定 shelf 记录；成功后自动删除记录，失败时保留 `restore-failed` 以便后续重试。
+   * 恢复搁置记录，按实际应用结果保留需要重试的改动。
    */
   async unshelveChangeListAsync(
     ref: string,
     options?: GitShelveRestoreOptions,
-  ): Promise<{ ok: true } | { ok: false; error: string; conflictRepoRoots?: string[] }> {
+  ): Promise<{ ok: true } | { ok: false; error: string; conflictRepoRoots?: string[]; failedRepoRoots?: string[] }> {
     const shelfDir = getShelfDirectory(this.runtime.userDataPath, ref, this.runtime.repoRoot);
     const metadata = await readShelfMetadataAsync(shelfDir);
     if (!metadata) {
@@ -898,22 +902,32 @@ export class ShelveChangesManager {
       restoreProgress: metadata.restoreProgress || { repoProgress: {} },
     });
     const restoreRes = await doSystemUnshelveAsync(this.runtime, this.runtime.userDataPath, shelfDir, currentMetadata, options);
+    const removeAppliedFromShelf = options?.removeAppliedFromShelf !== false;
     if (!restoreRes.ok) {
-      await updateShelfStateAsync(shelfDir, currentMetadata, "restore-failed", {
+      const remaining = removeAppliedFromShelf
+        ? removeAppliedPathsFromMetadata(currentMetadata, restoreRes.restoreProgress.repoProgress, restoreRes.failedRepoRoots)
+        : currentMetadata;
+      await updateShelfStateAsync(shelfDir, remaining, "restore-failed", {
         lastError: restoreRes.error,
-        restoreProgress: restoreRes.restoreProgress,
+        restoreProgress: removeAppliedFromShelf ? { repoProgress: {} } : restoreRes.restoreProgress,
+      });
+      emitShelfManagerChange(this.runtime, {
+        type: "restore-failed",
+        ref: remaining.ref,
+        repoRoot: remaining.primaryRepoRoot,
+        state: "restore-failed",
       });
       return {
         ok: false,
         error: restoreRes.error,
         conflictRepoRoots: restoreRes.conflictRepoRoots,
+        failedRepoRoots: restoreRes.failedRepoRoots,
       };
     }
 
     currentMetadata = await updateShelfStateAsync(shelfDir, currentMetadata, "restoring", {
       restoreProgress: restoreRes.restoreProgress,
     });
-    const removeAppliedFromShelf = options?.removeAppliedFromShelf !== false;
     if (!removeAppliedFromShelf) {
       await updateShelfStateAsync(shelfDir, currentMetadata, "saved", {
         lastError: undefined,

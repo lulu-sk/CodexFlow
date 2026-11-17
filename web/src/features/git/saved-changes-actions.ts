@@ -273,10 +273,10 @@ export async function runShelfEntryActionAsync(args: RunShelfEntryActionArgs): P
   }
 
   const restoreRes = await args.restoreShelveAsync(args.repoRoot, args.shelf.ref, args.options);
+  await args.refreshAllAsync({ keepLog: true });
   if (!restoreRes.ok) {
     args.setError(args.formatError(restoreRes.error, gt ? gt("savedChanges.errors.restoreShelfFailed", "取消搁置失败") : "取消搁置失败"));
     if ((Array.isArray(restoreRes.data?.conflictRepoRoots) && restoreRes.data.conflictRepoRoots.length > 0) || args.isLikelyConflictErrorText(restoreRes.error)) {
-      await args.refreshAllAsync({ keepLog: true });
       args.openConflictResolverDialog({
         title: gt ? gt("savedChanges.conflicts.restoreShelfTitle", "解决取消搁置冲突") : "解决取消搁置冲突",
         description: gt
@@ -285,9 +285,7 @@ export async function runShelfEntryActionAsync(args: RunShelfEntryActionArgs): P
         reverseMerge: true,
       });
     }
-    return;
   }
-  await args.refreshAllAsync({ keepLog: true });
 }
 
 /**

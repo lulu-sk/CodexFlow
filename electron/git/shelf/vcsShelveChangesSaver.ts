@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
-// Shelf 保存器参考 IntelliJ IDEA Community Edition / IntelliJ Platform 的 Apache-2.0 源码语义，并按本项目 Electron/TypeScript 架构重写。
+// 搁置保存器参考 IntelliJ Platform 的 Apache-2.0 源码语义，按本项目架构重写。
 
 import { promises as fsp } from "node:fs";
 import path from "node:path";
@@ -26,7 +26,7 @@ type RootRollbackPlan = {
 };
 
 /**
- * 对齐 IDEA `VcsShelveChangesSaver` 的平台级封装，负责“生成 shelf 记录 + 按变更回滚工作区 + 后续恢复”。
+ * 创建搁置记录，按保存的路径清理工作区，并在操作后恢复改动。
  */
 export class VcsShelveChangesSaver {
   private readonly runtime: GitShelfManagerRuntime;
@@ -325,14 +325,19 @@ export class VcsShelveChangesSaver {
   }
 
   /**
-   * 恢复当前 saver 保存的所有 shelf 记录；任一记录失败时立即中断。
+   * 逐条恢复保存的搁置，完成后统一报告仍需处理的记录。
    */
   async load(): Promise<void> {
+    const errors = new Set<string>();
     for (const item of this.shelvedLists) {
-      const restoreRes = await this.shelveChangesManager.unshelveChangeListAsync(item.ref);
-      if (!restoreRes.ok)
-        throw new Error(restoreRes.error);
+      try {
+        const restoreRes = await this.shelveChangesManager.unshelveChangeListAsync(item.ref);
+        if (!restoreRes.ok) errors.add(restoreRes.error);
+      } catch (error) {
+        errors.add(String((error as Error)?.message || error));
+      }
     }
+    if (errors.size > 0) throw new Error([...errors].join("\n"));
   }
 
   /**
