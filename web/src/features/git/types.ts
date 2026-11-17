@@ -735,6 +735,7 @@ export type GitDiffSnapshot = {
   mode: GitDiffMode;
   isBinary: boolean;
   tooLarge?: boolean;
+  image?: { before?: string; after?: string };
   leftText?: string;
   rightText?: string;
   leftTitle: string;

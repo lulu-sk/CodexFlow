@@ -7,6 +7,7 @@ import { createRoot } from "react-dom/client";
 import { describe, expect, it, vi } from "vitest";
 import type * as MonacoNS from "monaco-editor";
 import MonacoGitDiff from "./monaco-git-diff";
+import type { GitDiffSnapshot } from "./types";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -67,6 +68,58 @@ vi.mock("@monaco-editor/react", () => ({
 
 /** 保持父组件回调稳定，避免无关的选区、布局重新订阅。 */
 function handleChangedLines(): void {}
+
+describe("Git 图片比较", () => {
+  it("删除显示原图、添加显示新图、修改并排展示，加载失败时仍可导出补丁", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const before = "data:image/png;base64,b2xk";
+    const after = "data:image/png;base64,bmV3";
+    const onExportPatch = vi.fn();
+    /** 以同一个查看器切换不同的图片比较快照。 */
+    const renderDiff = async (image: GitDiffSnapshot["image"]): Promise<void> => {
+      await act(async () => {
+        root.render(<MonacoGitDiff
+          diff={{ path: "picture.png", mode: "working", isBinary: true, leftTitle: "Index", rightTitle: "Working Tree", image }}
+          sideBySide={false}
+          ignoreWhitespace={false}
+          collapseUnchanged={false}
+          activeLine={-1}
+          onChangedLines={handleChangedLines}
+          onExportPatch={onExportPatch}
+        />);
+      });
+    };
+    try {
+      await renderDiff({ before });
+      expect(host.querySelectorAll("img")).toHaveLength(1);
+      expect(host.querySelector("img")?.getAttribute("src")).toBe(before);
+      expect(host.querySelector('[role="status"]')?.textContent).toBe("diffViewer.imageRemoved");
+
+      await renderDiff({ after });
+      expect(host.querySelectorAll("img")).toHaveLength(1);
+      expect(host.querySelector("img")?.getAttribute("src")).toBe(after);
+      expect(host.querySelector('[role="status"]')?.textContent).toBe("diffViewer.imageAdded");
+
+      await renderDiff({ before, after });
+      expect(Array.from(host.querySelectorAll("img"), (img) => img.alt)).toEqual(["Index", "Working Tree"]);
+      expect(host.querySelector('[role="status"]')).toBeNull();
+
+      await act(async () => { host.querySelector("img")?.dispatchEvent(new Event("error")); });
+      expect(host.querySelector("img")).toBeNull();
+      expect(host.textContent).toContain("diffViewer.binary");
+      host.querySelector("button")?.click();
+      expect(onExportPatch).toHaveBeenCalledOnce();
+
+      await renderDiff({ after });
+      expect(host.querySelector("img")?.getAttribute("src")).toBe(after);
+    } finally {
+      await act(async () => { root.unmount(); });
+      host.remove();
+    }
+  });
+});
 
 describe("Git 比对复制快捷键", () => {
   it("左右只读编辑器应调用原生复制动作，切换文件和卸载时释放旧绑定", async () => {

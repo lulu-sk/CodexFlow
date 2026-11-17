@@ -9,6 +9,7 @@ import * as MonacoEditor from "monaco-editor";
 import { resolveGitTextWith } from "./git-i18n";
 import type { PartialCommitDiffControls, PartialCommitDiffControlSide, PartialCommitDiffHunkControlState } from "./commit-panel/partial-commit-diff-controls";
 import { Button } from "@/components/ui/button";
+import { GitDiffImagePreview } from "./git-diff-image-preview";
 import { isLineVisible, resolveEditorAnchorTop, resolveVisibleLineRange } from "./monaco-overlay-utils";
 import { resolveCheckboxGutterOffset } from "./monaco-git-diff-layout";
 import { bindGitEditorCopyAction } from "./monaco-copy";
@@ -461,9 +462,75 @@ function buildPartialCommitOverlayButtons(args: {
 }
 
 /**
- * Monaco Diff 封装，支持统一/并排视图、未改动折叠、滚动同步、活动行高亮与 Diff 内 partial commit 交互。
+ * 根据文件内容选择图片、文本或外部打开提示。
  */
 export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
+  const { t } = useTranslation(["git", "common"]);
+  const { diff, onChangedLines, onSelectionChange, onOpenInIde, onOpenInSystem, onExportPatch } = props;
+  const isText = Boolean(diff && !diff.isBinary);
+
+  useEffect(() => {
+    if (isText) return;
+    onChangedLines([]);
+    onSelectionChange?.({ focusSide: null, originalSelectedLines: [], modifiedSelectedLines: [] });
+  }, [isText, onChangedLines, onSelectionChange]);
+
+  if (diff && !diff.isBinary) return <MonacoGitTextDiff {...props} diff={diff} />;
+
+  /** 读取查看器的当前语言文案。 */
+  const gt = (key: string, fallback: string) => resolveGitTextWith(t, key, fallback);
+  if (!diff) return <div className="cf-git-diff-placeholder h-full w-full p-6 text-sm text-[var(--cf-text-secondary)]">{gt("diffViewer.empty", "请选择变更文件以查看差异。")}</div>;
+
+  const fallback = (
+    <div className="cf-git-diff-placeholder flex h-full w-full items-center justify-center p-6">
+      <div className="w-full max-w-[520px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] px-5 py-4 text-sm text-[var(--cf-text-secondary)]">
+        <div className="text-sm font-medium text-[var(--cf-text-primary)]">
+          {diff.tooLarge
+            ? gt("diffViewer.tooLarge", "文件过大，暂不支持预览。")
+            : gt("diffViewer.binary", "二进制文件无法预览。")}
+        </div>
+        <div className="mt-2 text-xs leading-5">
+          {gt("diffViewer.fallbackHint", "你可以改用外部 IDE、系统默认程序，或直接导出当前比较视图的补丁。")}
+        </div>
+        <div className="mt-4 flex flex-wrap gap-2">
+          {onOpenInIde ? (
+            <Button size="xs" variant="secondary" onClick={onOpenInIde}>
+              {gt("diffViewer.actions.openInIde", "在外部 IDE 中打开")}
+            </Button>
+          ) : null}
+          {onOpenInSystem ? (
+            <Button size="xs" variant="secondary" onClick={onOpenInSystem}>
+              {gt("diffViewer.actions.openInSystem", "使用系统程序打开")}
+            </Button>
+          ) : null}
+          {onExportPatch ? (
+            <Button size="xs" onClick={onExportPatch}>
+              {gt("diffViewer.actions.exportPatch", "导出补丁")}
+            </Button>
+          ) : null}
+        </div>
+      </div>
+    </div>
+  );
+  const { before, after } = diff.image ?? {};
+  if (!before && !after) return fallback;
+  return (
+    <GitDiffImagePreview
+      key={diff.path}
+      panes={[
+        ...(before ? [{ title: diff.leftTitle, src: before }] : []),
+        ...(after ? [{ title: diff.rightTitle, src: after }] : []),
+      ]}
+      notice={before && !after
+        ? gt("diffViewer.imageRemoved", "图片已删除。")
+        : after && !before ? gt("diffViewer.imageAdded", "图片已新增。") : undefined}
+      fallback={fallback}
+    />
+  );
+}
+
+/** 管理文本比较、行间导航和部分提交交互。 */
+function MonacoGitTextDiff(props: MonacoGitDiffProps & { diff: GitDiffSnapshot }): JSX.Element {
   const { t } = useTranslation(["git", "common"]);
   const {
     diff,
@@ -479,9 +546,6 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
     partialCommitControls,
     onPartialCommitBlockToggle,
     onPartialCommitLineToggle,
-    onOpenInIde,
-    onOpenInSystem,
-    onExportPatch,
   } = props;
   const gt = useCallback((key: string, fallback: string, values?: Record<string, unknown>): string => {
     return resolveGitTextWith(t, key, fallback, values);
@@ -715,12 +779,6 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
   }, [modelPaths]);
 
   useEffect(() => {
-    if (!diff) {
-      onChangedLines([]);
-      emitSelectionChange();
-      setOverlayButtons([]);
-      return;
-    }
     bindDiffLineListener();
     bindSelectionListeners();
     bindPartialCommitOverlayListeners();
@@ -925,41 +983,6 @@ export default function MonacoGitDiff(props: MonacoGitDiffProps): JSX.Element {
       </button>
     );
   }, [onPartialCommitBlockToggle, onPartialCommitLineToggle]);
-
-  if (!diff) return <div className="cf-git-diff-placeholder h-full w-full p-6 text-sm text-[var(--cf-text-secondary)]">{gt("diffViewer.empty", "请选择变更文件以查看差异。")}</div>;
-  if (diff.isBinary) {
-    return (
-      <div className="cf-git-diff-placeholder flex h-full w-full items-center justify-center p-6">
-        <div className="w-full max-w-[520px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] px-5 py-4 text-sm text-[var(--cf-text-secondary)]">
-          <div className="text-sm font-medium text-[var(--cf-text-primary)]">
-            {diff.tooLarge
-              ? gt("diffViewer.tooLarge", "文件过大，暂不支持预览。")
-              : gt("diffViewer.binary", "二进制文件无法预览。")}
-          </div>
-          <div className="mt-2 text-xs leading-5">
-            {gt("diffViewer.fallbackHint", "你可以改用外部 IDE、系统默认程序，或直接导出当前比较视图的补丁。")}
-          </div>
-          <div className="mt-4 flex flex-wrap gap-2">
-            {onOpenInIde ? (
-              <Button size="xs" variant="secondary" onClick={onOpenInIde}>
-                {gt("diffViewer.actions.openInIde", "在外部 IDE 中打开")}
-              </Button>
-            ) : null}
-            {onOpenInSystem ? (
-              <Button size="xs" variant="secondary" onClick={onOpenInSystem}>
-                {gt("diffViewer.actions.openInSystem", "使用系统程序打开")}
-              </Button>
-            ) : null}
-            {onExportPatch ? (
-              <Button size="xs" onClick={onExportPatch}>
-                {gt("diffViewer.actions.exportPatch", "导出补丁")}
-              </Button>
-            ) : null}
-          </div>
-        </div>
-      </div>
-    );
-  }
 
   return (
     <div ref={rootRef} className="cf-git-diff-viewer relative h-full w-full border-t border-[var(--cf-border)]">

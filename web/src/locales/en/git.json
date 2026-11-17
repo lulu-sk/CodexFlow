@@ -2315,6 +2315,8 @@
     "empty": "Select a changed file to preview the diff.",
     "tooLarge": "The file is too large to preview right now.",
     "binary": "Binary files cannot be previewed.",
+    "imageAdded": "Image added.",
+    "imageRemoved": "Image removed.",
     "fallbackHint": "You can open the current file in an external IDE or system app, or export a patch for the current comparison.",
     "actions": {
       "openInIde": "Open in external IDE",

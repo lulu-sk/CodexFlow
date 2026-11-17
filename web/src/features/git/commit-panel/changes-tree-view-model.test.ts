@@ -110,6 +110,35 @@ describe("commit panel tree view model", () => {
     expect(rows.some((row) => row.node.fullPath === "src/app/a.ts")).toBe(true);
   });
 
+  it("目录和文件采用固定的自然顺序，目录先于同层文件", () => {
+    const entries = [
+      "实机图/a.png",
+      "图/a.png",
+      "PC素材/a.png",
+      "image10.png",
+      "image02.png",
+      "image 2.png",
+      "image2.png",
+      "Image2.png",
+      "image_small.png",
+      "image-small.png",
+      "image.small.png",
+    ].map((path) => ({ path, x: "M", y: ".", staged: true, unstaged: false, untracked: false, ignored: false, renamed: false, deleted: false, statusText: "已暂存", changeListId: "default" }));
+
+    expect(buildCommitTree(entries, "cl:default", ["directory"]).map((node) => node.name)).toEqual([
+      "PC素材", "图", "实机图", "image.small.png", "Image2.png", "image2.png", "image 2.png", "image02.png", "image10.png", "image-small.png", "image_small.png",
+    ]);
+  });
+
+  it("不按目录分组时，文件同名则按分层路径的自然顺序排列", () => {
+    const entries = ["same.png", "dir10/same.png", "dir2/same.png", "dir2/nested/same.png"]
+      .map((path) => ({ path, x: "M", y: ".", staged: true, unstaged: false, untracked: false, ignored: false, renamed: false, deleted: false, statusText: "已暂存", changeListId: "default" }));
+
+    expect(buildCommitTree(entries, "cl:default", []).map((node) => node.fullPath)).toEqual([
+      "dir2/nested/same.png", "dir2/same.png", "dir10/same.png", "same.png",
+    ]);
+  });
+
   it("连续单子目录应折叠为参考实现风格的组合路径显示", () => {
     const tree = buildCommitTree([
       { path: "web/src/App.tsx", x: "M", y: ".", staged: true, unstaged: false, untracked: false, ignored: false, renamed: false, deleted: false, statusText: "已暂存", changeListId: "default" },
@@ -160,9 +189,7 @@ describe("commit panel tree view model", () => {
 
     expect(tree[0]?.kind).toBe("directory");
     expect(tree[0]?.textPresentation).toBe("Client\\Assets");
-    const assetChildTexts = (tree[0]?.children.map((child) => child.textPresentation) || [])
-      .filter((text): text is string => Boolean(text))
-      .sort((left, right) => left.localeCompare(right, "zh-CN"));
+    const assetChildTexts = tree[0]?.children.map((child) => child.textPresentation);
 
     expect(assetChildTexts).toEqual([
       "AddressableAssetsData\\AssetGroups",

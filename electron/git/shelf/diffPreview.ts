@@ -5,6 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import { parseGitUnifiedPatch } from "../diffHunks";
+import { loadGitDiffImageAsync, type GitDiffImageContent } from "../imageDiff";
 import {
   getShelvedRootDirectory,
   readShelfMetadataByRefAsync,
@@ -30,8 +31,6 @@ type GitShelfMaterializedPair = {
   oldPath?: string;
   baseRelativePath?: string;
   shelfRelativePath?: string;
-  basePreview: GitShelfPreviewSource;
-  shelfPreview: GitShelfPreviewSource;
 };
 
 type GitShelfPreviewSource = {
@@ -47,6 +46,7 @@ type GitShelfDiffSnapshotData = {
   mode: GitShelfDiffMode;
   isBinary: boolean;
   tooLarge?: boolean;
+  image?: GitDiffImageContent["image"];
   leftText?: string;
   rightText?: string;
   leftTitle: string;
@@ -416,7 +416,7 @@ function resolveShelfRootEntry(
 }
 
 /**
- * 把 tracked shelf 内容物化到临时目录，并同时准备 base/shelf 两侧的文本预览。
+ * 把已跟踪的搁置内容还原到临时目录，供预览与导出使用。
  */
 async function materializeTrackedShelfPairAsync(
   runtime: GitShelfDiffRuntime,
@@ -470,8 +470,6 @@ async function materializeTrackedShelfPairAsync(
     oldPath: oldPath !== currentPath ? oldPath : undefined,
     baseRelativePath,
     shelfRelativePath,
-    basePreview: await readPreviewFromFileAsync(baseRelativePath ? path.join(workspaceDir, ...baseRelativePath.split("/")) : undefined),
-    shelfPreview: await readPreviewFromFileAsync(shelfRelativePath ? path.join(workspaceDir, ...shelfRelativePath.split("/")) : undefined),
   };
 }
 
@@ -497,11 +495,6 @@ async function materializeUntrackedShelfPairAsync(
     path: normalizedTargetPath,
     baseRelativePath: undefined,
     shelfRelativePath,
-    basePreview: {
-      ok: true,
-      text: "",
-    },
-    shelfPreview: await readPreviewFromFileAsync(targetFilePath),
   };
 }
 
@@ -538,7 +531,7 @@ async function materializeShelfPairAsync(
 }
 
 /**
- * 按当前 shelf 文件构建标准 Diff 快照；这是对 IDEA shelf diff / compare with local 的 Git 面板内等价实现。
+ * 构建搁置内容相对原版本或工作区的差异预览。
  */
 export async function loadShelfDiffSnapshotAsync(args: {
   runtime: GitShelfDiffRuntime;
@@ -556,10 +549,26 @@ export async function loadShelfDiffSnapshotAsync(args: {
   }
   try {
     const compareWithLocal = args.mode === "shelfToWorking";
-    const leftPreview = compareWithLocal ? pair.shelfPreview : pair.basePreview;
-    const rightPreview = compareWithLocal
-      ? await readPreviewFromFileAsync(path.join(pair.repoRoot, pair.path), { enforceSizeLimit: true })
-      : pair.shelfPreview;
+    const leftPath = compareWithLocal ? pair.shelfRelativePath : pair.baseRelativePath;
+    const rightPath = compareWithLocal ? pair.path : pair.shelfRelativePath;
+    const rightRoot = compareWithLocal ? pair.repoRoot : pair.workspaceDir;
+    const details = {
+      path: pair.path,
+      oldPath: pair.oldPath,
+      mode: args.mode,
+      leftTitle: compareWithLocal ? "Shelf" : (pair.baseRelativePath ? "Base" : "空"),
+      rightTitle: compareWithLocal ? "Working Tree" : "Shelf",
+      shelfRef: args.ref,
+    };
+    const image = await loadGitDiffImageAsync(
+      leftPath ? { root: pair.workspaceDir, path: leftPath } : null,
+      rightPath ? { root: rightRoot, path: rightPath } : null,
+    );
+    if (image) return { ok: true, data: { ...details, ...image } };
+    const [leftPreview, rightPreview] = await Promise.all([
+      readPreviewFromFileAsync(leftPath ? path.join(pair.workspaceDir, leftPath) : undefined),
+      readPreviewFromFileAsync(rightPath ? path.join(rightRoot, rightPath) : undefined, { enforceSizeLimit: compareWithLocal }),
+    ]);
     const patchText = await buildSyntheticPatchBetweenFilesAsync(args.runtime, pair.workspaceDir, {
       leftRelativePath: compareWithLocal ? pair.shelfRelativePath : pair.baseRelativePath,
       rightRelativePath: compareWithLocal ? undefined : pair.shelfRelativePath,
@@ -594,20 +603,15 @@ export async function loadShelfDiffSnapshotAsync(args: {
     return {
       ok: true,
       data: {
-        path: pair.path,
-        oldPath: pair.oldPath,
-        mode: args.mode,
+        ...details,
         isBinary: leftPreview.isBinary === true || rightPreview.isBinary === true || rightPreview.tooLarge === true,
         tooLarge: rightPreview.tooLarge === true,
         leftText: leftPreview.ok ? leftPreview.text : "",
         rightText: rightPreview.ok ? rightPreview.text : "",
-        leftTitle: compareWithLocal ? "Shelf" : (pair.baseRelativePath ? "Base" : "空"),
-        rightTitle: compareWithLocal ? "Working Tree" : "Shelf",
         patch: structuredPatch?.patch,
         patchHeader: structuredPatch?.patchHeader,
         fingerprint: structuredPatch?.fingerprint,
         hunks: structuredPatch?.hunks,
-        shelfRef: args.ref,
       },
     };
   } finally {

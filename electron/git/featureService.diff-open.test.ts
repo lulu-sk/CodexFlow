@@ -7,6 +7,10 @@ import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
 
 const GIT_INTEGRATION_TEST_TIMEOUT_MS = 20_000;
+const BASE_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aD1cAAAAASUVORK5CYII=";
+const CHANGED_PNG = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+const BASE_IMAGE = `data:image/png;base64,${BASE_PNG}`;
+const CHANGED_IMAGE = `data:image/png;base64,${CHANGED_PNG}`;
 
 type RepoFixture = {
   repo: string;
@@ -200,6 +204,101 @@ describe("featureService diff.openPath", () => {
       expect(openedPath).not.toBe("");
       expect(openedPath.startsWith(fixture.repo)).toBe(false);
       expect(String(await fsp.readFile(openedPath, "utf8"))).toBe("v1\n");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+});
+
+describe("featureService 图片差异", () => {
+  it("从正确的工作区、暂存区和提交读取原始图片，保留新增、删除和重命名方向", async () => {
+    const fixture = await createRepoFixture("codexflow-git-image-diff");
+    try {
+      const file = "图 [1].png";
+      const added = "untracked.png";
+      const renamed = "renamed.png";
+      const base = { repoPath: fixture.repo, path: file };
+      /** 通过和 Git 面板相同的入口读取图片。 */
+      const diff = async (payload: Record<string, unknown>) => {
+        const result = await dispatchGitFeatureAction({
+          action: "diff.get",
+          payload: { ...base, ...payload },
+          userDataPath: fixture.userDataPath,
+        });
+        expect(result.ok, result.error).toBe(true);
+        return result.data;
+      };
+      await fsp.writeFile(path.join(fixture.repo, file), Buffer.from(BASE_PNG, "base64"));
+      await gitAsync(fixture.repo, ["add", "--all"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "base"]);
+      const baseHash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+
+      await fsp.writeFile(path.join(fixture.repo, added), Buffer.from(CHANGED_PNG, "base64"));
+      expect((await diff({ mode: "working", path: added })).image).toEqual({ after: CHANGED_IMAGE });
+      await fsp.writeFile(path.join(fixture.repo, file), Buffer.from(CHANGED_PNG, "base64"));
+      await gitAsync(fixture.repo, ["add", "--", file]);
+      expect((await diff({ mode: "staged" })).image).toEqual({ before: BASE_IMAGE, after: CHANGED_IMAGE });
+      await fsp.unlink(path.join(fixture.repo, file));
+      expect((await diff({ mode: "working" })).image).toEqual({ before: BASE_IMAGE });
+      expect((await diff({ mode: "stagedToLocal" })).image).toEqual({ before: CHANGED_IMAGE });
+      expect((await diff({ mode: "localToStaged" })).image).toEqual({ after: CHANGED_IMAGE });
+
+      await fsp.writeFile(path.join(fixture.repo, file), Buffer.from(BASE_PNG, "base64"));
+      await gitAsync(fixture.repo, ["mv", "--", file, renamed]);
+      await gitAsync(fixture.repo, ["add", "--", renamed]);
+      await gitAsync(fixture.repo, ["commit", "-m", "rename image"]);
+      const renameHash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+      expect((await diff({ mode: "revisionToRevision", path: renamed, oldPath: file, hashes: [baseHash, renameHash] })).image)
+        .toEqual({ before: BASE_IMAGE, after: BASE_IMAGE });
+      await gitAsync(fixture.repo, ["rm", "--", renamed]);
+      await gitAsync(fixture.repo, ["commit", "-m", "remove image"]);
+      expect((await diff({ mode: "commit", path: renamed })).image).toEqual({ before: BASE_IMAGE });
+
+      await fsp.writeFile(path.join(fixture.repo, "lfs.png"), "version https://git-lfs.github.com/spec/v1\n");
+      expect(await diff({ mode: "working", path: "lfs.png" })).toMatchObject({
+        isBinary: false,
+        rightText: "version https://git-lfs.github.com/spec/v1\n",
+      });
+    } finally {
+      await fixture.cleanup();
+    }
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
+  it("从搁置快照读取图片，并可与当前工作区比较", async () => {
+    const fixture = await createRepoFixture("codexflow-shelf-image-diff");
+    try {
+      const file = "shelved.png";
+      const base = { repoPath: fixture.repo };
+      const args = { userDataPath: fixture.userDataPath };
+      await fsp.writeFile(path.join(fixture.repo, file), Buffer.from(BASE_PNG, "base64"));
+      await gitAsync(fixture.repo, ["add", "--all"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "base"]);
+      await fsp.writeFile(path.join(fixture.repo, file), Buffer.from(CHANGED_PNG, "base64"));
+      const created = await dispatchGitFeatureAction({
+        ...args,
+        action: "shelf.create",
+        payload: {
+          ...base,
+          message: "image shelf",
+          selection: { selectedPaths: [file], availablePaths: [file], changeListsEnabled: false },
+        },
+      });
+      expect(created.ok, created.error).toBe(true);
+      const listed = await dispatchGitFeatureAction({ ...args, action: "shelf.list", payload: base });
+      const shelfRef = listed.data?.items?.[0]?.ref;
+      expect(shelfRef).toBeTruthy();
+      for (const [mode, before, after] of [
+        ["shelf", BASE_IMAGE, CHANGED_IMAGE],
+        ["shelfToWorking", CHANGED_IMAGE, BASE_IMAGE],
+      ]) {
+        const result = await dispatchGitFeatureAction({
+          ...args,
+          action: "diff.get",
+          payload: { ...base, mode, path: file, shelfRef },
+        });
+        expect(result.ok, result.error).toBe(true);
+        expect(result.data?.image).toEqual({ before, after });
+      }
     } finally {
       await fixture.cleanup();
     }

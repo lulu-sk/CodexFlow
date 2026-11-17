@@ -2315,6 +2315,8 @@
     "empty": "请选择变更文件以查看差异。",
     "tooLarge": "文件过大，暂不支持预览。",
     "binary": "二进制文件无法预览。",
+    "imageAdded": "图片已新增。",
+    "imageRemoved": "图片已删除。",
     "fallbackHint": "你可以改用外部 IDE、系统默认程序，或直接导出当前比较视图的补丁。",
     "actions": {
       "openInIde": "在外部 IDE 中打开",
