@@ -13812,6 +13812,7 @@ export default function CodexFlowManagerUI() {
             const liveCount = ownLiveCount;
             const pendingCount = ownPendingCount;
             const hasWorkingTab = liveCount > 0 && ownWorkingCount > 0;
+            const hasGitTab = tabsInProject.some((tab) => tab.kind === "git");
             const hasWorkingChild = childWorkingCount > 0;
             const isHidden = hiddenProjectIdSet.has(p.id);
             const git = gitInfoByProjectId[p.id];
@@ -14040,9 +14041,17 @@ export default function CodexFlowManagerUI() {
                   ) : null}
                 {liveCount > 0 ? (
                   <span
-                    className={`cf-project-live-badge ml-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${hasWorkingTab ? "cf-project-live-badge-working" : ""}`}
+                    className={`cf-project-live-badge ml-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded-full px-1.5 text-[10px] font-bold ${hasWorkingTab ? "cf-project-live-badge-working" : ""} ${hasGitTab ? "cf-project-live-badge-git" : ""}`}
+                    title={hasGitTab ? (t("projects:gitWorkbenchOpen", "Git 工作台已打开") as string) : undefined}
                   >
                     <span className="relative z-[1]">{liveCount}</span>
+                  </span>
+                ) : hasGitTab ? (
+                  <span
+                    className="cf-project-git-badge ml-1 inline-flex h-[18px] min-w-[20px] items-center justify-center rounded-full px-1"
+                    title={t("projects:gitWorkbenchOpen", "Git 工作台已打开") as string}
+                  >
+                    <GitBranch className="h-[11px] w-[11px]" strokeWidth={2.4} />
                   </span>
                 ) : null}
               </div>

@@ -15,6 +15,7 @@
   "showHiddenProjects": "显示隐藏项目",
   "hideHiddenProjects": "不显示隐藏项目",
   "hiddenTag": "已隐藏",
+  "gitWorkbenchOpen": "Git 工作台已打开",
   "hideTemporaryTitle": "隐藏此项目？",
   "hideTemporaryDescription": "此操作会隐藏该项目，应用会记忆隐藏列表。你可以通过“显示隐藏项目”查看并取消隐藏。",
   "hideTemporaryDescriptionNamed": "CodexFlow 将隐藏「{name}」，应用会记忆隐藏列表。你可以通过“显示隐藏项目”查看并取消隐藏。",
