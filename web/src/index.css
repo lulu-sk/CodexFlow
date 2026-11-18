@@ -1557,8 +1557,8 @@ body {
   background: var(--cf-text-secondary);
 }
 
-body:has(.cf-app-column-handle[data-dragging]),
-body:has(.cf-app-column-handle[data-dragging]) * {
+body:is(.cf-sidebar-dragging-left, .cf-sidebar-dragging-right),
+body:is(.cf-sidebar-dragging-left, .cf-sidebar-dragging-right) * {
   cursor: col-resize !important;
   user-select: none !important;
 }
