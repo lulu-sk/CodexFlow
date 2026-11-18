@@ -13,6 +13,11 @@
   width: 100%;
 }
 
+/* 把未缓存字形的同步布局限制在隐藏的测宽容器内。 */
+.xterm-width-cache-measure-container {
+  contain: strict;
+}
+
 html, body, #root { height: 100%; }
 :root {
   /* 亮色主题：现代精致风格 */
