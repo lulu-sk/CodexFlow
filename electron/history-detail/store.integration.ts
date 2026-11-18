@@ -265,6 +265,24 @@ describe("历史正文索引兼容", () => {
     assert.deepEqual(comparable(full.map((view) => view.message)), legacy.messages);
   });
 
+  it("小容量建库失败后，从同一数据库续建并保留末尾搜索和完整导出", async () => {
+    const finalText = "最后一条合成消息";
+    const { source, cache } = await fixture(Array.from({ length: 300 }, (_, index) => message("assistant", index + "记录".repeat(1024) + (index === 299 ? finalText : ""))));
+    const small = new HistoryDetailStore(cache, source, undefined, 2 * 1024 * 1024);
+    try { await assert.rejects(small.open(), { code: "SQLITE_FULL" }); }
+    finally { small.close(); }
+    const resumed = new HistoryDetailStore(cache, source, undefined, 8 * 1024 * 1024);
+    stores.push(resumed);
+    const snapshot = await resumed.open();
+    assert.equal(snapshot.messageCount, 300);
+    const filter = { ...snapshot.types, other: true };
+    const query = resumed.query({ filter, search: finalText, mode: "message" }, "capability");
+    assert.equal(query.matches.length, 1);
+    const fresh = createStore(cache + "-fresh", source);
+    await fresh.open();
+    assert.equal([...resumed.textChunks(filter)].join(""), [...fresh.textChunks(filter)].join(""));
+  });
+
   it("索引期间追加不会饿死扫描，后续版本校验整个旧前缀再增量重放", async () => {
     const { source, cache } = await fixture(Array.from({ length: 300 }, (_, index) => message("assistant", `原文 ${index}`)));
     const store = createStore(cache, source);

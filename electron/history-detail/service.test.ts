@@ -6,6 +6,7 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { DETAIL_INDEX_BYTES, DETAIL_LARGE_INDEX_BYTES } from "./contracts";
 import { HistoryDetailService, HistoryProcess, readHistoryDetailPreview } from "./service";
 
 const runtime = vi.hoisted(() => ({ directory: "", fork: vi.fn() }));
@@ -81,13 +82,36 @@ it("取消打开与后台成功交错时仍显式关闭，确认前保护数据�
   const opening = service.open(1, source, "open-request");
   await vi.waitFor(() => expect(child.messages.some((message) => message.command === "open")).toBe(true));
   const open = child.messages.find((message) => message.command === "open");
-  service.cancel(1, "open-request"); await expect(opening).rejects.toThrow(/取消/);
+  const rejected = expect(opening).rejects.toThrow(/取消/);
+  service.cancel(1, "open-request");
+  expect((service as any).disk.reserved).toBe(2 * DETAIL_INDEX_BYTES);
+  child.reply(open, { dependencies: [] });
+  await rejected;
   const close = child.messages.find((message) => message.command === "close");
   expect(close?.args.token).toBe(open.args.token);
   expect((service as any).openingDirectories.has(open.args.directory)).toBe(true);
-  child.reply(open, { dependencies: [] }); child.reply(close);
+  child.reply(close);
   await vi.waitFor(() => expect((service as any).openingDirectories.size).toBe(0));
   expect((service as any).handles.size).toBe(0);
+});
+
+it("只有 SQLite 容量错误才提升额度一次，并用原目录续建", async () => {
+  const source = path.join(runtime.directory, "rollout-test.jsonl");
+  await fs.writeFile(source, "", "utf8");
+  const service = new HistoryDetailService(); processes.push(service);
+  const opening = service.open(1, source, "open-request");
+  const requests = () => child.messages.filter((message) => message.command === "open");
+  await vi.waitFor(() => expect(requests()).toHaveLength(1));
+  const [first] = requests();
+  expect(first.args.indexBytes).toBe(DETAIL_INDEX_BYTES);
+  child.emit("message", { id: first.id, ok: false, code: "SQLITE_FULL", error: "database or disk is full" });
+  await vi.waitFor(() => expect(requests()).toHaveLength(2));
+  const retry = requests()[1];
+  expect(retry.args).toEqual({ ...first.args, indexBytes: DETAIL_LARGE_INDEX_BYTES });
+  expect((service as any).disk.reserved).toBe(2 * DETAIL_LARGE_INDEX_BYTES);
+  child.reply(retry, { dependencies: [] });
+  expect(await opening).toMatchObject({ token: first.args.token });
+  expect((service as any).disk.reserved).toBe(0);
 });
 
 it("切走正在检查缓存的会话后停止扫描，结束当前批次前仍保留目录保护", async () => {
