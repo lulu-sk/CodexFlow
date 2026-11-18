@@ -55,6 +55,27 @@ function readScreen(terminal: Terminal): string {
 }
 
 describe("Codex 错误字节流与真实终端屏幕联测", () => {
+  it("按变化的单元格绘制时，字节流没有完整的 429，真实终端仍能确认", async () => {
+    const terminal = createTerminal(128);
+    const prompt = "继续检查";
+    const error = "■ exceeded retry limit, last status: 429 Too Many Requests, request id: sample-request";
+    const composer = "› Ask Codex to do anything";
+    await writeTerminal(terminal, `\x1b[?1049h\x1b[H› ${prompt}\x1b[5;1H${composer}`);
+    const baseline = createCodexTurnCompletionProbe(readScreen(terminal));
+    // 空格单元格保持原值，上游只移动光标并写出有变化的单词。
+    const words = Array.from(error.matchAll(/\S+/g), (match) => `\x1b[3;${match.index! + 1}H${match[0]}`);
+    const bytes = `\x1b[?2026h\x1b[31m${words.join("")}\x1b[0m\x1b[5;3H\x1b[?2026l`;
+    const frame = consumeCodexPtyOutputChunk(createCodexPtyOutputFrameState(), bytes).frames[0];
+    expect(classifyCodexCliErrorText(frame.text)).toBeNull();
+    await writeTerminal(terminal, bytes);
+    const screen = readScreen(terminal);
+    expect(screen).toContain(error);
+    const first = inspectCodexTurnCompletion(baseline, screen, prompt, false, 0);
+    expect(first.failed).toBeFalsy();
+    expect(inspectCodexTurnCompletion(first.probe, screen, prompt, false, 1000)).toMatchObject({ failed: true, completed: false });
+    expect(classifyCodexFinalErrorOnIdleScreen(screen, prompt)?.kind).toBe("rateLimited");
+  });
+
   it.each([40, 80, 128])("%i 列中状态栏从重连局部重画为压缩后，实际屏幕应恢复工作中", async (cols) => {
     const terminal = createTerminal(cols);
     const reconnect = "• Reconnecting... 1/5 (56s • esc to interrupt)";
