@@ -122,6 +122,10 @@ export function AppSidebarColumn({ side, label, children }: { side: keyof typeof
           const id = event.pointerId;
           drag.current = { id, x: event.clientX, width, next: width, max, frame: null, events };
           event.currentTarget.dataset.dragging = "";
+          // 只在拖动期间切换页面样式，避免终端测字时触发整页样式重算。
+          const dragClass = `cf-sidebar-dragging-${side}`;
+          document.body.classList.add(dragClass);
+          events.signal.addEventListener("abort", () => document.body.classList.remove(dragClass), { once: true });
           window.addEventListener("pointermove", move, options);
           window.addEventListener("pointerup", (pointer) => finish(pointer.pointerId, pointer.clientX), options);
           window.addEventListener("pointercancel", (pointer) => finish(pointer.pointerId), options);
