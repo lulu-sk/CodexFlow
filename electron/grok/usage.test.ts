@@ -6,8 +6,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 const wslMocks = vi.hoisted(() => ({
   execInWslAsync: vi.fn(),
 }));
+const windowsMocks = vi.hoisted(() => ({ refreshWindowsEnvironment: vi.fn() }));
 
 vi.mock("../wsl", () => wslMocks);
+vi.mock("../windowsPathEnvironment", () => windowsMocks);
 
 import { __grokUsageTest, getGrokUsageSnapshotAsync } from "./usage";
 
@@ -21,6 +23,12 @@ beforeEach(async () => {
   vi.stubEnv("XAI_API_KEY", "");
   vi.stubEnv("GROK_CLI_CHAT_PROXY_BASE_URL", "");
   wslMocks.execInWslAsync.mockReset();
+  windowsMocks.refreshWindowsEnvironment.mockReset().mockImplementation(async () => ({
+    GROK_HOME: process.env.GROK_HOME,
+    GROK_AUTH_PATH: process.env.GROK_AUTH_PATH,
+    XAI_API_KEY: process.env.XAI_API_KEY,
+    GROK_CLI_CHAT_PROXY_BASE_URL: process.env.GROK_CLI_CHAT_PROXY_BASE_URL,
+  }));
   fetchMock = vi.fn();
   vi.stubGlobal("fetch", fetchMock);
   await getGrokUsageSnapshotAsync({ terminal: "pwsh" }).catch(() => undefined);
@@ -179,13 +187,13 @@ describe("getGrokUsageSnapshotAsync", () => {
   it("WSL 模式读取指定发行版自己的认证路径与代理设置", async () => {
     const wslHome = path.join(tempRoot, "wsl-home");
     await writeAuthFixture(wslHome, "oidc");
-    wslMocks.execInWslAsync.mockResolvedValue("PROXY=https://proxy.example.test/v1\nAPI_KEY=\n" + await fs.promises.readFile(path.join(wslHome, "auth.json"), "utf8"));
+    wslMocks.execInWslAsync.mockResolvedValue(`HOME_PATH=${wslHome}\nAUTH_PATH=${path.join(wslHome, "auth.json")}\nPROXY=https://proxy.example.test/v1`);
     mockBillingResponse({ config: { creditUsagePercent: 10 } });
 
     const snapshot = await getGrokUsageSnapshotAsync({ terminal: "wsl", distro: "TestDistro" });
 
     expect(snapshot.quota.usedPercent).toBe(10);
-    expect(wslMocks.execInWslAsync).toHaveBeenCalledWith("TestDistro", expect.stringContaining("${GROK_AUTH_PATH:-${GROK_HOME:-$HOME/.grok}/auth.json}"), { timeoutMs: 5000 });
+    expect(wslMocks.execInWslAsync).toHaveBeenCalledWith("TestDistro", expect.stringContaining('wslpath -w "${GROK_AUTH_PATH:-$home/auth.json}"'), { timeoutMs: 5000 });
     expect(fetchMock.mock.calls[0][0]).toBe("https://proxy.example.test/v1/billing?format=credits");
   });
 
@@ -202,6 +210,38 @@ describe("getGrokUsageSnapshotAsync", () => {
 
     await expect(getGrokUsageSnapshotAsync({ terminal: "cmd" }))
       .rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("只认生效模型的内联 Key，有 Key 时跳过已保存账号的用量查询", async () => {
+    await writeAuthFixture(tempRoot, "oidc");
+    const config = path.join(tempRoot, "config.toml");
+    const model = '[model."relay/grok-4.5"]\napi_key = "fixture-relay-key"\n';
+    await fs.promises.writeFile(config, `[models]\ndefault = "relay/grok-4.5"\n${model}`, "utf8");
+    await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" })).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(fetchMock).not.toHaveBeenCalled();
+
+    await fs.promises.writeFile(config, `[models]\ndefault = "official"\n${model}`, "utf8");
+    vi.stubEnv("XAI_API_KEY", "fixture-fallback-key");
+    mockBillingResponse({ config: { creditUsagePercent: 12 } });
+    expect((await getGrokUsageSnapshotAsync({ terminal: "pwsh" })).quota.usedPercent).toBe(12);
+  });
+
+  it("Windows 按终端环境识别当前模型引用的密钥变量，兼容变量名大小写", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    windowsMocks.refreshWindowsEnvironment.mockResolvedValue({ grok_home: tempRoot, relay_key: "fixture-key" });
+    await writeAuthFixture(tempRoot, "oidc");
+    await fs.promises.writeFile(path.join(tempRoot, "config.toml"), '[models]\ndefault = "relay"\n[model.relay]\nenv_key = "RELAY_KEY"\n', "utf8");
+    await expect(getGrokUsageSnapshotAsync({ terminal: "cmd" })).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("WSL 只在指定发行版检查模型引用的变量是否有值", async () => {
+    await writeAuthFixture(tempRoot, "oidc");
+    await fs.promises.writeFile(path.join(tempRoot, "config.toml"), '[models]\ndefault = "relay"\n[model.relay]\nenv_key = "RELAY_KEY"\n', "utf8");
+    wslMocks.execInWslAsync.mockResolvedValueOnce(`HOME_PATH=${tempRoot}\nAUTH_PATH=${path.join(tempRoot, "auth.json")}`).mockResolvedValueOnce("RELAY_KEY");
+    await expect(getGrokUsageSnapshotAsync({ terminal: "wsl", distro: "TestDistro" })).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(wslMocks.execInWslAsync).toHaveBeenLastCalledWith("TestDistro", "case \"${RELAY_KEY:-}\" in *[![:space:]]*) printf '%s\\n' 'RELAY_KEY' ;; esac", { timeoutMs: 5000 });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 

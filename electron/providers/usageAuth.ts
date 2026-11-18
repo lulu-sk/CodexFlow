@@ -23,14 +23,14 @@ export function isUsageAuthProvider(value: unknown): value is UsageAuthProvider 
 }
 
 /** 配置文件缺失或暂时不可读时按空文件处理。 */
-async function readConfig(home: string | undefined, ...parts: string[]): Promise<string> {
+export async function readUsageAuthConfig(home: string | undefined, ...parts: string[]): Promise<string> {
   if (!home) return "";
   return (await readFile(path.join(home, ...parts), "utf8").catch(() => "")).replace(/^\uFEFF/, "");
 }
 
 /** 仅读取鉴权判断所需的配置字段，解析失败不传播文件内容。 */
 async function readJson(home: string | undefined, ...parts: string[]) {
-  try { return JSON.parse(await readConfig(home, ...parts)); } catch { return null; }
+  try { return JSON.parse(await readUsageAuthConfig(home, ...parts)); } catch { return null; }
 }
 
 /** 只把环境变量是否有值传出 WSL，布尔开关则要求值确实是 true。 */
@@ -42,18 +42,38 @@ function wslEnvProbe(name: string): string {
     : `case ${value} in *[![:space:]]*) ${print} ;; esac`;
 }
 
+/** 自定义变量名须先校验，WSL 只返回变量是否有值。 */
+export async function hasWslUsageEnv(distro: string | undefined, name: string): Promise<boolean> {
+  if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return false;
+  return await execInWslAsync(distro, wslEnvProbe(name), { timeoutMs: 5000 }) === name;
+}
+
+/** 与 Windows 终端使用相同的环境，兼容变量名大小写。 */
+export async function readNativeUsageEnv(): Promise<(name: string) => string | undefined> {
+  const env = await refreshWindowsEnvironment(process.env);
+  if (os.platform() !== "win32") return (name) => env[name]?.trim();
+  const entries = new Map(Object.entries(env).map(([name, value]) => [name.toUpperCase(), value]));
+  return (name) => entries.get(name.toUpperCase())?.trim();
+}
+
+/** 从 TOML 的根或指定表提取鉴权相关字符串。 */
+export function readTomlAuthSection(config: string, ...section: string[]): Map<string, string> {
+  // shortcut: 支持常见的独立表和单行字符串，需要读取内联表或多行字符串时接入完整解析器。
+  const sections = config.split(/^[ \t]*\[([^\]\r\n]+)\][ \t]*(?:#.*)?\r?$/gm);
+  const target = section.join("\0");
+  const index = section.length ? sections.findIndex((name, i) => i % 2 === 1 &&
+    Array.from(name.matchAll(/"([^"]*)"|'([^']*)'|([\w-]+)/g), ([, basic, literal, bare]) => basic ?? literal ?? bare).join("\0") === target) : -1;
+  const body = section.length && index < 0 ? "" : sections[index + 1];
+  const assignment = /^[ \t]*(model_provider|env_key|experimental_bearer_token|default|api_key)[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)')[ \t]*(?:#.*)?\r?$/gm;
+  return new Map(Array.from(body.matchAll(assignment), ([, key, basic, literal]) => [key, (basic ?? literal).trim()]));
+}
+
 /** 找到 Codex 当前选中的供应商，只检查该供应商的鉴权字段。 */
 async function usesCodexKey(home: string | undefined, hasEnv: (name: string) => Promise<boolean>): Promise<boolean> {
-  const [config, auth] = await Promise.all([readConfig(home, "config.toml"), readJson(home, "auth.json")]);
-  // shortcut: 读取 CLI 常见的 TOML 分节与单行字符串，支持内联表或多行字符串时再接入完整解析器。
-  const sections = config.split(/^[ \t]*\[([^\]\r\n]+)\][ \t]*(?:#.*)?\r?$/gm);
-  const assignment = /^[ \t]*(model_provider|env_key|experimental_bearer_token)[ \t]*=[ \t]*(?:"([^"\r\n]*)"|'([^'\r\n]*)')[ \t]*(?:#.*)?\r?$/gm;
-  /** 从一个分节提取鉴权字段。 */
-  const readFields = (section: string) => new Map(Array.from(section.matchAll(assignment), ([, key, basic, literal]) => [key, (basic ?? literal).trim()]));
-  const root = readFields(sections[0]);
+  const [config, auth] = await Promise.all([readUsageAuthConfig(home, "config.toml"), readJson(home, "auth.json")]);
+  const root = readTomlAuthSection(config);
   const provider = root.get("model_provider");
-  const index = sections.findIndex((name, i) => i % 2 === 1 && name.trim().replace(/["']/g, "") === `model_providers.${provider}`);
-  const active = provider ? readFields(index === -1 ? "" : sections[index + 1]) : root;
+  const active = provider ? readTomlAuthSection(config, "model_providers", provider) : root;
   const envKey = active.get("env_key");
   if (envKey) return await hasEnv(envKey);
   if (active.get("experimental_bearer_token") || root.get("experimental_bearer_token") || await hasEnv("CODEX_API_KEY")) return true;
@@ -76,15 +96,10 @@ export async function usesProviderApiKey(provider: UsageAuthProvider, runtime: P
     /** 自定义供应商的变量名须先校验，且只查询是否有值。 */
     hasEnv = async (name) => {
       if (variables.some((variable) => variable === name)) return present.includes(name);
-      if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(name)) return false;
-      return await execInWslAsync(runtime.distro, wslEnvProbe(name), { timeoutMs: 5000 }) === name;
+      return await hasWslUsageEnv(runtime.distro, name);
     };
   } else {
-    const env = await refreshWindowsEnvironment(process.env);
-    const entries = Object.entries(env);
-    const windows = os.platform() === "win32";
-    /** Windows 环境变量名不区分大小写。 */
-    const envValue = (name: string) => (windows ? entries.find(([key]) => key.toUpperCase() === name.toUpperCase())?.[1] : env[name])?.trim();
+    const envValue = await readNativeUsageEnv();
     home = {
       codex: envValue("CODEX_HOME") || path.join(os.homedir(), ".codex"),
       claude: envValue("CLAUDE_CONFIG_DIR") || envValue("CLAUDE_HOME") || path.join(os.homedir(), ".claude"),
@@ -112,7 +127,7 @@ export async function usesProviderApiKey(provider: UsageAuthProvider, runtime: P
   const selected = settings?.security?.auth?.selectedType;
   if (selected === "gemini-api-key") return true;
   if (selected && selected !== "vertex-ai" && selected !== "gateway") return false;
-  const dotenv = await readConfig(home, ".env");
+  const dotenv = await readUsageAuthConfig(home, ".env");
   /** 只检查 Gemini 用户级 .env 中的相关变量，不加载到进程环境。 */
   const geminiEnv = async (name: string) => {
     const entry = dotenv.match(new RegExp(`^[ \\t]*(?:export[ \\t]+)?${name}[ \\t]*=[ \\t]*(?:"([^"\\r\\n]*)"|'([^'\\r\\n]*)'|([^#\\r\\n]*))`, "m"));
