@@ -68,6 +68,7 @@ import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, det
 import { checkRuntimeCli, extractRuntimeCliName, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings, type ProviderRuntimeEnv } from "./providers/runtime";
+import { isUsageAuthProvider, usesProviderApiKey } from "./providers/usageAuth";
 import i18n from "./i18n";
 import wsl from "./wsl";
 import fileIndex from "./fileIndex";
@@ -7800,6 +7801,16 @@ function resolveProviderRuntimeEnv(providerId: "claude" | "gemini" | "grok"): { 
   return resolveProviderRuntimeEnvFromSettings(cfg, providerId);
 }
 
+ipcMain.handle("providers.usageAuth", async (_e, providerId: unknown) => {
+  if (!isUsageAuthProvider(providerId)) return { ok: false };
+  try {
+    const runtime = resolveProviderRuntimeEnvFromSettings(settings.getSettings(), providerId);
+    return { ok: true, apiKey: await usesProviderApiKey(providerId, runtime) };
+  } catch {
+    return { ok: false };
+  }
+});
+
 ipcMain.handle("claude.usage", async () => {
   try {
     const cfg = settings.getSettings();
@@ -7855,6 +7866,7 @@ ipcMain.handle("grok.usage", async () => {
     const snapshot = await getGrokUsageSnapshotAsync(env);
     return { ok: true, snapshot };
   } catch (e: any) {
+    if (e instanceof Error && e.message === "GROK_USAGE_API_KEY_UNSUPPORTED") return { ok: true, apiKey: true };
     return { ok: false, error: String(e) };
   }
 });

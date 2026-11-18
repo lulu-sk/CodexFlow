@@ -823,6 +823,9 @@ contextBridge.exposeInMainWorld('host', {
       return { ok: false, distros: [] } as any;
     }
   }
+  , providers: {
+    getUsageAuth: async (providerId: string) => await ipcRenderer.invoke("providers.usageAuth", providerId),
+  }
   , codex: {
     getAccountInfo: async () => {
       return await ipcRenderer.invoke('codex.accountInfo');

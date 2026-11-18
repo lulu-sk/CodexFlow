@@ -435,6 +435,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   const envKey = useMemo(() => resolveCodexEnvKey(terminalMode, distro), [terminalMode, distro]);
   const [rateState, reloadRate] = useCodexRateCached(envKey);
   const [accountState, reloadAccount, accountMeta] = useCodexAccountCached(envKey);
+  const apiKeyMode = accountState.data?.authMode === "apiKey";
   const hover = useHoverCard();
   const lastManualRefreshAtRef = useRef<number>(0);
   const lastAutoLoadKeyRef = useRef<string | null>(null);
@@ -446,7 +447,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   }, [accountMeta.attempted, hover.open, reloadAccount]);
 
   useEffect(() => {
-    if (loadPolicy === "never") return;
+    if (apiKeyMode || loadPolicy === "never") return;
     if (lastAutoLoadKeyRef.current === envKey) return;
     lastAutoLoadKeyRef.current = envKey;
     if (loadPolicy === "always") {
@@ -457,11 +458,11 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     if (loadPolicy === "ifMissing" && !attemptedInCache) {
       reloadRate();
     }
-  }, [envKey, loadPolicy, reloadRate]);
+  }, [apiKeyMode, envKey, loadPolicy, reloadRate]);
 
   // 监听渲染进程全局的“用量刷新请求”事件；冷却时间 1 分钟
   useEffect(() => {
-    if (!enableGlobalRefreshEvent) return undefined;
+    if (apiKeyMode || !enableGlobalRefreshEvent) return undefined;
     const onRefresh = () => {
       try {
         const now = Date.now();
@@ -472,15 +473,15 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     };
     window.addEventListener(CODEX_RATE_REFRESH_EVENT, onRefresh as any);
     return () => window.removeEventListener(CODEX_RATE_REFRESH_EVENT, onRefresh as any);
-  }, [enableGlobalRefreshEvent, reloadRate]);
+  }, [apiKeyMode, enableGlobalRefreshEvent, reloadRate]);
 
   useEffect(() => {
-    if (!enableAutoRefreshInterval) return undefined;
+    if (apiKeyMode || !enableAutoRefreshInterval) return undefined;
     if (!rateState.data) return undefined;
     const interval = computeRefreshInterval(rateState.data);
     const timer = window.setTimeout(() => reloadRate(), interval);
     return () => window.clearTimeout(timer);
-  }, [enableAutoRefreshInterval, rateState.data, reloadRate]);
+  }, [apiKeyMode, enableAutoRefreshInterval, rateState.data, reloadRate]);
 
   const dominantWindow = useMemo(
     () => resolveDominantUsageWindow(rateState.data ?? null),
@@ -554,8 +555,12 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
       onMouseEnter={hover.onEnter}
       onMouseLeave={hover.onLeave}
     >
-      {renderTrigger({ rateState, percentLabel, summaryLabel })}
-      {hover.open && (
+      {renderTrigger(apiKeyMode ? {
+        rateState: { loading: false, error: null, data: null },
+        percentLabel: "",
+        summaryLabel: t("common:apiKeyMode", "API Key 模式"),
+      } : { rateState, percentLabel, summaryLabel })}
+      {hover.open && !apiKeyMode && (
         <div
           className={`absolute top-full z-[70] mt-2 w-[320px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple-lg p-4 text-sm text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl ${panelAlign === "end" ? "right-0" : "left-0"}`}
         >
@@ -584,7 +589,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
               </Badge>
             </div>
           </div>
-          <CodexRateDetails state={rateState} />
+          {accountMeta.attempted && !accountState.loading && <CodexRateDetails state={rateState} />}
           <div className="mt-3 flex justify-end">
             <Button
               size="sm"

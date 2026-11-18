@@ -12,12 +12,12 @@ import { cn } from "@/lib/utils";
 import type { AntigravityKeyProfilesResult, AntigravityKeyProfilesState } from "@/types/host";
 
 type Draft = { id?: string; name: string; apiKey: string; baseUrl: string; model: string };
-type Store = { keys: AntigravityKeyProfilesState; manageOpen: boolean };
+type Store = { keys: AntigravityKeyProfilesState; manageOpen: boolean; ready: boolean };
 
 const EMPTY_DRAFT: Draft = { name: "", apiKey: "", baseUrl: "", model: "" };
 
 // 顶栏钥匙标记、悬停面板与管理弹窗共用一份状态；弹窗放在悬停面板外，避免面板收起时被一起卸载。
-let store: Store = { keys: { activeId: "", profiles: [] }, manageOpen: false };
+let store: Store = { keys: { activeId: "", profiles: [] }, manageOpen: false, ready: false };
 let loaded = false;
 const listeners = new Set<() => void>();
 
@@ -36,7 +36,7 @@ export async function runAntigravityKeyAction(action: () => Promise<AntigravityK
   try {
     const res = await action();
     if (res?.ok && res.state) {
-      setStore({ keys: res.state });
+      setStore({ keys: res.state, ready: true });
       return "";
     }
     return String(res?.error || "unknown error");
@@ -52,7 +52,9 @@ function subscribe(listener: () => void): () => void {
   listeners.add(listener);
   if (!loaded) {
     loaded = true;
-    void runAntigravityKeyAction(() => window.host.antigravity.keys.list());
+    void runAntigravityKeyAction(() => window.host.antigravity.keys.list()).then(() => {
+      if (!store.ready) setStore({ ready: true });
+    });
   }
   return () => { listeners.delete(listener); };
 }
@@ -60,7 +62,7 @@ function subscribe(listener: () => void): () => void {
 /**
  * 读取共享状态。
  */
-function useAntigravityKeyStore(): Store {
+export function useAntigravityKeyStore(): Store {
   return useSyncExternalStore(subscribe, () => store);
 }
 
@@ -77,7 +79,7 @@ export const AntigravityKeyIndicator: React.FC = () => {
 /**
  * 用量悬停面板底部的登录方式切换，只影响之后新开的 Antigravity 终端。
  */
-export const AntigravityKeySection: React.FC = () => {
+export const AntigravityKeySection: React.FC<{ runtimeApiKey?: boolean }> = ({ runtimeApiKey }) => {
   const { t } = useTranslation(["common"]);
   const { keys } = useAntigravityKeyStore();
   const [error, setError] = useState("");
@@ -87,11 +89,12 @@ export const AntigravityKeySection: React.FC = () => {
     void runAntigravityKeyAction(() => window.host.antigravity.keys.list());
   }, []);
 
-  /** 切换启用的 Key；空串表示官方登录。 */
+  /** 切换启用的 Key；空串表示跟随 CLI 配置。 */
   const select = async (id: string) => setError(await runAntigravityKeyAction(() => window.host.antigravity.keys.setActive({ id })));
 
+  const defaultLabel = runtimeApiKey ? t("common:antigravityKeys.cliDefault", "跟随 CLI 配置") : t("common:antigravityKeys.official", "官方登录");
   const options = [
-    { id: "", name: t("common:antigravityKeys.official", "官方登录"), hint: "" },
+    { id: "", name: defaultLabel, hint: "" },
     ...keys.profiles.map((p) => ({ id: p.id, name: p.name, hint: p.keyHint })),
   ];
   return (

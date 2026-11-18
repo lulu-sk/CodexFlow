@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -15,6 +15,8 @@ import { GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
 import { AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
 import { AntigravityKeyIndicator, AntigravityKeyManagerDialog, AntigravityKeySection } from "@/components/topbar/antigravity-key-switcher";
 import { GrokUsageHoverCard } from "@/components/topbar/grok-status";
+import { CODEX_AUTH_CHANGED_EVENT } from "@/lib/codex-status";
+import { useLatestRequest } from "@/lib/use-latest-request";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
 
@@ -34,6 +36,39 @@ export type ProviderSwitcherProps = {
  */
 export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, providers, onChange, terminalMode, distro, providerEnvs, themeMode, className }) => {
   const { t } = useTranslation(["providers", "common"]);
+  const authProvider = activeId === "codex" || activeId === "claude" || activeId === "gemini" || activeId === "antigravity" ? activeId : null;
+  const authTerminal = providerEnvs?.[activeId]?.terminal ?? terminalMode;
+  const authDistro = authTerminal === "wsl" ? providerEnvs?.[activeId]?.distro ?? distro : undefined;
+  const authScope = JSON.stringify([authProvider, authTerminal, authDistro?.trim()]);
+  const beginAuthRequest = useLatestRequest(authScope);
+  const [auth, setAuth] = useState<{ scope: string; apiKey: boolean; refreshUsage: boolean } | null>(null);
+  const activeAuth = auth?.scope === authScope ? auth : null;
+
+  useEffect(() => {
+    if (!authProvider) return;
+    /** 回到应用或切换 Codex 登录后，重新确认引擎的鉴权方式。 */
+    const refresh = async () => {
+      const isCurrent = beginAuthRequest();
+      let detected: boolean | undefined;
+      try {
+        const result = await window.host.providers.getUsageAuth(authProvider);
+        if (result.ok) detected = result.apiKey;
+      } catch {}
+      if (!isCurrent()) return;
+      setAuth((previous) => {
+        const current = previous?.scope === authScope ? previous : null;
+        const apiKey = detected ?? current?.apiKey ?? false;
+        return { scope: authScope, apiKey, refreshUsage: Boolean(current?.refreshUsage || (current?.apiKey && !apiKey)) };
+      });
+    };
+    void refresh();
+    window.addEventListener("focus", refresh);
+    if (authProvider === "codex") window.addEventListener(CODEX_AUTH_CHANGED_EVENT, refresh);
+    return () => {
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener(CODEX_AUTH_CHANGED_EVENT, refresh);
+    };
+  }, [authProvider, authScope, beginAuthRequest]);
 
   const byId = useMemo(() => {
     const map = new Map<string, ProviderItem>();
@@ -75,17 +110,31 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
         const providerEnv = providerEnvs?.[p.id];
         const providerTerminalMode = providerEnv?.terminal ?? terminalMode;
         const providerDistro = typeof providerEnv?.distro === "string" ? providerEnv.distro.trim() || undefined : distro;
+        const waitingForAuth = selected && p.id === authProvider && !activeAuth;
+        const apiKeyMode = selected && p.id === authProvider && activeAuth?.apiKey === true;
+        const loadPolicy = activeAuth?.refreshUsage ? "always" : "ifMissing";
         return (
           <div key={p.id} className="flex items-center">
-            {isCodex ? (
+            {!isAntigravity && (waitingForAuth || apiKeyMode) ? (
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8 rounded-md border border-[var(--cf-border)] bg-slate-100 dark:bg-slate-800"
+                title={apiKeyMode ? `${label} · ${t("common:apiKeyMode", "API Key 模式")}` : label}
+                aria-label={apiKeyMode ? `${label} · ${t("common:apiKeyMode", "API Key 模式")}` : label}
+                onClick={() => onChange(p.id)}
+              >
+                {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
+              </Button>
+            ) : isCodex ? (
               selected ? (
                 <CodexUsageHoverCard
                   terminalMode={providerTerminalMode}
                   distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy="ifMissing"
+                  loadPolicy={loadPolicy}
                   enableAutoRefreshInterval={false}
                   enableGlobalRefreshEvent={false}
-                  renderTrigger={({ percentLabel, rateState }) => (
+                  renderTrigger={({ percentLabel, rateState, summaryLabel }) => (
                     <Button
                       variant="ghost"
                       size="sm"
@@ -93,12 +142,12 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                         "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
                         rateState.error && "text-[var(--cf-red)]",
                       )}
-                      title={label}
-                      aria-label={label}
+                      title={percentLabel ? label : `${label} · ${summaryLabel}`}
+                      aria-label={percentLabel ? label : `${label} · ${summaryLabel}`}
                       onClick={() => onChange(p.id)}
                     >
                       {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
+                      {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
                     </Button>
                   )}
                 />
@@ -119,7 +168,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                 <ClaudeUsageHoverCard
                   terminalMode={providerTerminalMode}
                   distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy="ifMissing"
+                  loadPolicy={loadPolicy}
                   enableGlobalRefreshEvent={true}
                   renderTrigger={({ percentLabel, usageState }) => (
                     <Button
@@ -155,7 +204,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                 <GeminiUsageHoverCard
                   terminalMode={providerTerminalMode}
                   distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy="ifMissing"
+                  loadPolicy={loadPolicy}
                   enableGlobalRefreshEvent={true}
                   renderTrigger={({ percentLabel, usageState }) => (
                     <Button
@@ -204,7 +253,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                       onClick={() => onChange(p.id)}
                     >
                       {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
+                      {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
                     </Button>
                   )}
                 />
@@ -225,8 +274,9 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                 <>
                   <AntigravityUsageHoverCard
                     loadPolicy="ifMissing"
+                    runtimeApiKey={waitingForAuth ? null : apiKeyMode}
                     enableGlobalRefreshEvent={true}
-                    footer={<AntigravityKeySection />}
+                    footer={<AntigravityKeySection runtimeApiKey={apiKeyMode} />}
                     renderTrigger={({ percentLabel, usageState }) => (
                       <Button
                         variant="ghost"
@@ -240,7 +290,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                         onClick={() => onChange(p.id)}
                       >
                         {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                        <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
+                        {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
                         <AntigravityKeyIndicator />
                       </Button>
                     )}

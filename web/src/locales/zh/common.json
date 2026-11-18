@@ -6,6 +6,7 @@
   "saving": "保存中…",
   "open": "打开",
   "refresh": "刷新",
+  "apiKeyMode": "API Key 模式",
   "close": "关闭",
   "done": "完成",
   "failed": "失败",
@@ -191,6 +192,7 @@
   },
   "antigravityKeys": {
     "official": "官方登录",
+    "cliDefault": "跟随 CLI 配置",
     "sectionTitle": "新开终端的登录方式",
     "manage": "管理",
     "dialogTitle": "Antigravity API Key",

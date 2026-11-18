@@ -9,6 +9,7 @@ import { RotateCcw } from "lucide-react";
 import type { AntigravityUsageSnapshot, AntigravityUsageWindow } from "@/types/host";
 import { ANTIGRAVITY_USAGE_REFRESH_EVENT, formatAntigravityUsageErrorText } from "@/lib/antigravity-status";
 import { useHoverCard } from "@/components/topbar/hover-card";
+import { useAntigravityKeyStore } from "@/components/topbar/antigravity-key-switcher";
 
 type FetchState<T> = {
   loading: boolean;
@@ -156,6 +157,7 @@ export type AntigravityUsageHoverCardProps = {
   panelAlign?: "start" | "end";
   loadPolicy?: AntigravityUsageLoadPolicy;
   enableGlobalRefreshEvent?: boolean;
+  runtimeApiKey?: boolean | null;
   /** 面板底部的附加内容（如登录方式切换）。 */
   footer?: React.ReactNode;
 };
@@ -191,9 +193,13 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
   panelAlign = "start",
   loadPolicy = "ifMissing",
   enableGlobalRefreshEvent = true,
+  runtimeApiKey = false,
   footer,
 }) => {
   const { t, i18n } = useTranslation(["common"]);
+  const { keys, ready } = useAntigravityKeyStore();
+  const apiKeyMode = Boolean(keys.activeId) || runtimeApiKey === true;
+  const showUsage = ready && runtimeApiKey !== null && !apiKeyMode;
   const cacheKey = "default";
   const [usageState, reloadUsage] = useAntigravityUsageCached(cacheKey);
   const hover = useHoverCard();
@@ -201,7 +207,7 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
   const lastAutoLoadKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (loadPolicy === "never") return;
+    if (!showUsage || loadPolicy === "never") return;
     if (lastAutoLoadKeyRef.current === cacheKey) return;
     lastAutoLoadKeyRef.current = cacheKey;
     if (loadPolicy === "always") {
@@ -210,10 +216,10 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
     }
     const attemptedInCache = readAntigravityUsageCache(cacheKey).attemptedAt != null;
     if (loadPolicy === "ifMissing" && !attemptedInCache) reloadUsage();
-  }, [cacheKey, loadPolicy, reloadUsage]);
+  }, [cacheKey, loadPolicy, reloadUsage, showUsage]);
 
   useEffect(() => {
-    if (!enableGlobalRefreshEvent) return undefined;
+    if (!showUsage || !enableGlobalRefreshEvent) return undefined;
     const onRefresh = () => {
       try {
         const now = Date.now();
@@ -224,7 +230,7 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
     };
     window.addEventListener(ANTIGRAVITY_USAGE_REFRESH_EVENT, onRefresh as any);
     return () => window.removeEventListener(ANTIGRAVITY_USAGE_REFRESH_EVENT, onRefresh as any);
-  }, [enableGlobalRefreshEvent, reloadUsage]);
+  }, [enableGlobalRefreshEvent, reloadUsage, showUsage]);
 
   const maxUsed = useMemo(() => computeMaxUsedPercent(usageState.data), [usageState.data]);
   const percentLabel = formatPercent(maxUsed);
@@ -241,12 +247,17 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
 
   return (
     <div className={`relative ${className ?? ""}`} onMouseEnter={hover.onEnter} onMouseLeave={hover.onLeave}>
-      {renderTrigger({ usageState, percentLabel, summaryLabel })}
+      {renderTrigger(showUsage ? { usageState, percentLabel, summaryLabel } : {
+        usageState: { loading: false, error: null, data: null },
+        percentLabel: "",
+        summaryLabel: apiKeyMode ? t("common:apiKeyMode", "API Key 模式") : "",
+      })}
       {hover.open && (
         <div
           className={`absolute top-full z-[70] mt-2 flex max-h-[calc(100vh-6rem)] w-[380px] flex-col overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] p-4 text-sm text-[var(--cf-text-primary)] shadow-apple-xl backdrop-blur-apple-lg dark:shadow-apple-dark-xl ${panelAlign === "end" ? "right-0" : "left-0"}`}
         >
-          <div className="min-h-0 flex-1 overflow-y-auto pr-1">
+          {apiKeyMode ? <div className="text-[var(--cf-text-secondary)]">{t("common:apiKeyMode", "API Key 模式")}</div> : null}
+          {showUsage && <div className="min-h-0 flex-1 overflow-y-auto pr-1">
             {usageState.error ? (
               <div className="flex flex-col gap-1">
                 <div className="text-[var(--cf-red)]">{errorLines.title || t("common:antigravityUsage.unavailable", "用量信息不可用")}</div>
@@ -302,11 +313,11 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
             ) : (
               <div className="text-[var(--cf-text-secondary)]">{t("common:antigravityUsage.empty", "暂无用量信息")}</div>
             )}
-          </div>
+          </div>}
 
-          {footer ? <div className="mt-3 border-t border-[var(--cf-border)] pt-3">{footer}</div> : null}
+          {footer ? <div className={showUsage || apiKeyMode ? "mt-3 border-t border-[var(--cf-border)] pt-3" : undefined}>{footer}</div> : null}
 
-          <div className="mt-3 flex justify-end">
+          {showUsage && <div className="mt-3 flex justify-end">
             <Button
               size="sm"
               variant="outline"
@@ -319,7 +330,7 @@ export const AntigravityUsageHoverCard: React.FC<AntigravityUsageHoverCardProps>
               <RotateCcw className="h-3.5 w-3.5" />
               {t("common:refresh", "刷新")}
             </Button>
-          </div>
+          </div>}
         </div>
       )}
     </div>

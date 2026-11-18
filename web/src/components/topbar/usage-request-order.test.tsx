@@ -35,6 +35,7 @@ let container: HTMLDivElement;
 let serial = 0;
 let query: Record<Engine, ReturnType<typeof vi.fn>>;
 let account: ReturnType<typeof vi.fn>;
+let usageAuth: ReturnType<typeof vi.fn>;
 
 /** 创建可手动完成的桥接请求，模拟网络返回顺序。 */
 function deferred() {
@@ -81,7 +82,9 @@ beforeEach(() => {
     grok: vi.fn().mockResolvedValue(quotaResult("grok", 20)),
   };
   account = vi.fn().mockResolvedValue({ ok: true, info: { email: "current@example.test", authType: "chatgpt", plan: "plus" } });
+  usageAuth = vi.fn().mockResolvedValue({ ok: true, apiKey: false });
   (window as any).host = {
+    providers: { getUsageAuth: usageAuth },
     codex: { getAccountInfo: account, getRateLimit: query.codex },
     claude: { getUsage: query.claude },
     gemini: { getUsage: query.gemini },
@@ -148,6 +151,61 @@ describe.each(cases)("$id 用量请求顺序", ({ id, component: Component, even
     await render(switcher("OtherGlobalLinux", `${distro}-new`));
     expect(query[id]).toHaveBeenCalledTimes(2);
   });
+});
+
+it.each(["codex", "claude", "gemini"] as const)("%s 的 API Key 模式隐藏用量，切回账号后恢复", async (id) => {
+  hover.open = true;
+  usageAuth.mockResolvedValueOnce({ ok: true, apiKey: true });
+  await render(<ProviderSwitcher activeId={id} providers={[]} onChange={() => undefined} terminalMode="wsl" distro={`TestLinux-${++serial}`} />);
+  const apiKeyTitle = () => container.querySelector('button[title$="API Key 模式"]');
+  expect(apiKeyTitle()).not.toBeNull();
+  expect(query[id]).not.toHaveBeenCalled();
+  expect(account).not.toHaveBeenCalled();
+  expect(container.textContent).not.toContain("刷新");
+
+  usageAuth.mockResolvedValueOnce({ ok: false });
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(apiKeyTitle()).not.toBeNull();
+  expect(query[id]).not.toHaveBeenCalled();
+
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(apiKeyTitle()).toBeNull();
+  expect(query[id]).toHaveBeenCalledTimes(1);
+});
+
+it("Grok 的 API Key 模式只显示中性提示", async () => {
+  hover.open = true;
+  query.grok.mockResolvedValue({ ok: true, apiKey: true });
+  await render(<ProviderSwitcher activeId="grok" providers={[]} onChange={() => undefined} />);
+  expect(container.querySelector('button[title$="API Key 模式"]')).not.toBeNull();
+  expect(container.querySelector('[role="alert"]')).toBeNull();
+  expect(container.textContent).not.toContain("刷新");
+});
+
+it("Antigravity 选中本地 Key 时仍可在悬停面板切换回官方登录", async () => {
+  hover.open = true;
+  const getUsage = vi.fn().mockResolvedValue({ ok: true, snapshot: { windows: [] } });
+  const profiles = [{ id: "relay", name: "Relay", keyHint: "••••" }];
+  let activeId = "relay";
+  const result = () => ({ ok: true, state: { activeId, profiles } });
+  (window as any).host.antigravity = {
+    getUsage,
+    keys: { list: vi.fn(async () => result()), setActive: vi.fn(async () => { activeId = ""; return result(); }) },
+  };
+  await render(<ProviderSwitcher activeId="antigravity" providers={[]} onChange={() => undefined} />);
+  expect(container.textContent).toContain("API Key 模式");
+  expect(getUsage).not.toHaveBeenCalled();
+  const official = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]')).find((button) => button.textContent === "官方登录");
+  expect(official).toBeDefined();
+  await act(async () => official!.click());
+  expect(getUsage).toHaveBeenCalledTimes(1);
+  expect(container.textContent).not.toContain("API Key 模式");
+
+  usageAuth.mockResolvedValueOnce({ ok: true, apiKey: true });
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(container.textContent).toContain("API Key 模式");
+  expect(container.textContent).toContain("跟随 CLI 配置");
+  expect(container.textContent).not.toContain("官方登录");
 });
 
 describe("Codex 账号信息请求顺序", () => {

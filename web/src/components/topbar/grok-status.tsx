@@ -18,6 +18,7 @@ type FetchState = {
   loading: boolean;
   error: string | null;
   data: GrokUsageSnapshot | null;
+  apiKey?: boolean;
 };
 
 type GrokUsageHoverCardTriggerArgs = {
@@ -97,7 +98,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
       const result = await window.host.grok.getUsage();
       if (!isCurrent()) return;
       if (result.ok) {
-        setUsageState({ loading: false, error: null, data: result.snapshot ?? null });
+        setUsageState({ loading: false, error: null, data: result.snapshot ?? null, apiKey: result.apiKey });
         return;
       }
       setUsageState({ loading: false, error: formatGrokUsageErrorText(result.error, t), data: null });
@@ -122,13 +123,19 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
       reloadUsage();
     };
     window.addEventListener(GROK_USAGE_REFRESH_EVENT, onRefresh as EventListener);
-    return () => window.removeEventListener(GROK_USAGE_REFRESH_EVENT, onRefresh as EventListener);
+    window.addEventListener("focus", onRefresh);
+    return () => {
+      window.removeEventListener(GROK_USAGE_REFRESH_EVENT, onRefresh as EventListener);
+      window.removeEventListener("focus", onRefresh);
+    };
   }, [reloadUsage]);
 
   const snapshot = usageState.data;
   const quota = snapshot?.quota;
-  const percentLabel = formatPercent(quota?.usedPercent);
-  const summaryLabel = usageState.loading
+  const percentLabel = usageState.apiKey ? "" : formatPercent(quota?.usedPercent);
+  const summaryLabel = usageState.apiKey
+    ? t("common:apiKeyMode", "API Key 模式")
+    : usageState.loading
     ? t("common:grokUsage.loading", "正在同步账号额度…")
     : usageState.error
       ? t("common:grokUsage.unavailable", "账号额度不可用")
@@ -151,7 +158,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
   return (
     <div className={cn("relative", className)} onMouseEnter={hover.onEnter} onMouseLeave={hover.onLeave}>
       {renderTrigger({ usageState, percentLabel, summaryLabel })}
-      {hover.open ? (
+      {hover.open && !usageState.apiKey ? (
         <div className={cn(
           "absolute top-full z-[70] mt-2 flex w-[380px] flex-col rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] p-4 text-sm text-[var(--cf-text-primary)] shadow-apple-xl backdrop-blur-apple-lg dark:shadow-apple-dark-xl",
           panelAlign === "end" ? "right-0" : "left-0",
