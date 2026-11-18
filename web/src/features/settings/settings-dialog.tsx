@@ -376,7 +376,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const { t } = useTranslation(["settings", "common", "providers"]);
   const [activeSection, setActiveSection] = useState<SectionKey>("basic");
   const [availableLangs, setAvailableLangs] = useState<string[]>(DEFAULT_LANGS);
-  const [pwshAvailable, setPwshAvailable] = useState<boolean | null>(null);
+  const [pwshAvailable, setPwshAvailable] = useState<boolean | null | "unknown">(null);
   const [pwshPath, setPwshPath] = useState<string>("");
 
   const [providersActiveId, setProvidersActiveId] = useState<string>(values.providers?.activeId || "codex");
@@ -405,7 +405,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     const path = pwshPath || "pwsh";
     return `${label} ${path}`;
   }, [pwshPath, t]);
-  const detectPwshAvailability = useCallback(async (): Promise<boolean> => {
+  const detectPwshAvailability = useCallback(async (): Promise<boolean | "unknown"> => {
     try {
       const res = await window.host.utils.detectPwsh();
       if (res && res.ok) {
@@ -414,16 +414,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         return !!res.available;
       }
     } catch (e) { console.warn("detectPwsh failed", e); }
-    setPwshAvailable(false);
+    setPwshAvailable("unknown");
     setPwshPath("");
-    return false;
+    return "unknown";
   }, []);
   useEffect(() => {
     if (!open || activeSection !== "providers") return;
-    if (pwshAvailable === null) {
-      void detectPwshAvailability();
-    }
-  }, [open, activeSection, pwshAvailable, detectPwshAvailability]);
+    void detectPwshAvailability();
+  }, [open, activeSection, detectPwshAvailability]);
 
   /**
    * 更新指定 Provider 的运行环境（terminal/distro）。
@@ -498,7 +496,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const handleTerminalChange = useCallback(async (next: TerminalMode) => {
     if (next === "pwsh") {
       const ok = (pwshAvailable === true) || await detectPwshAvailability();
-      if (!ok) {
+      if (ok === false) {
         alert(t("settings:terminalMode.pwshUnavailable"));
         updateProviderEnv(providerEditingId, { terminal: "windows" });
         return;
@@ -2169,7 +2167,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </div>
                       <div className="flex items-center gap-2 p-2.5 rounded-xl bg-blue-50/50 dark:bg-blue-500/5 text-[10px] text-blue-600 dark:text-blue-400">
                         <Info className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{pwshAvailable === null ? t("settings:terminalMode.pwshDetecting") : (pwshAvailable ? pwshDetectedText : t("settings:terminalMode.pwshUnavailable"))}</span>
+                        <span className="truncate">{pwshAvailable === null ? t("settings:terminalMode.pwshDetecting")
+                          : pwshAvailable === "unknown" ? t("settings:terminalMode.pwshUnknown")
+                          : pwshAvailable ? pwshDetectedText : t("settings:terminalMode.pwshUnavailable")}</span>
                       </div>
                     </div>
                   </div>

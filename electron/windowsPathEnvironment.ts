@@ -4,7 +4,7 @@
 import os from "node:os";
 import path from "node:path";
 import { execFile } from "node:child_process";
-import { resolveWindowsShell } from "./shells.js";
+import { getKnownPwshExecutable } from "./shells.js";
 
 type WindowsEnvironmentSnapshot = {
   machine: NodeJS.ProcessEnv;
@@ -27,8 +27,7 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
     const helper = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
     const direct = await queryWindowsEnvironment(helper, [], 750);
     if (direct) return direct;
-    const preferred = resolveWindowsShell("pwsh");
-    const shells = [preferred.kind === "pwsh" ? preferred.command : "pwsh.exe", fallbackShell];
+    const shells = [getKnownPwshExecutable() || "pwsh.exe", fallbackShell];
     const script = [
       "[Console]::OutputEncoding = New-Object System.Text.UTF8Encoding",
       "$values = @{ machine = [Environment]::GetEnvironmentVariables('Machine'); user = [Environment]::GetEnvironmentVariables('User') }",

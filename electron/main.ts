@@ -3430,7 +3430,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       extLog(`[external] windows-shell cwd='${cwd}'`);
 
       if (terminal === 'cmd') {
-        const resolvedShell = resolveWindowsShell('cmd');
+        const resolvedShell = await resolveWindowsShell('cmd');
         const hasStartupCmd = startupCmd.trim().length > 0;
         const cmdArgs = hasStartupCmd ? ['/d', '/v:off', '/k', startupCmd] : ['/d', '/v:off'];
         const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...cmdArgs];
@@ -3454,7 +3454,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       }
 
       // 优先 Windows Terminal
-      const resolvedShell = resolveWindowsShell(terminal === 'pwsh' ? 'pwsh' : 'windows');
+      const resolvedShell = await resolveWindowsShell(terminal === 'pwsh' ? 'pwsh' : 'windows');
       // PowerShell 字符串经常包含引号与分号；为彻底避免转义问题，改用 -EncodedCommand（UTF-16LE -> Base64）
       const toPsEncoded = (s: string) => Buffer.from(s, 'utf16le').toString('base64');
       const hasStartupCmd = startupCmd.trim().length > 0;
@@ -3902,10 +3902,7 @@ ipcMain.handle("buildRun.exec", async (_e, args: any) => {
     if (process.platform === "win32") {
       // Windows：system/pwsh 使用 PowerShell 执行脚本；git_bash 使用 Git Bash；wsl 使用 wsl.exe
       const toPsEncoded = (s: string) => Buffer.from(String(s || ""), "utf16le").toString("base64");
-      const resolvedShell = (() => {
-        if (backendKind === "pwsh") return resolveWindowsShell("pwsh");
-        return resolveWindowsShell("windows");
-      })();
+      const resolvedShell = await resolveWindowsShell(backendKind === "pwsh" ? "pwsh" : "windows");
 
       if (backendKind === "git_bash") {
         const bashCandidates = [
