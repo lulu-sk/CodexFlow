@@ -1,0 +1,118 @@
+diff --git a/cc/animation/keyframe_effect.cc b/cc/animation/keyframe_effect.cc
+index 1526bf401f8a8958b8371ef740e8440c3f0af022..d37ad916586e6171f3b80c5a46ba23f654f9cc9e 100644
+--- a/cc/animation/keyframe_effect.cc
++++ b/cc/animation/keyframe_effect.cc
+@@ -37,21 +37,6 @@ bool NeedsFinishedEvent(KeyframeModel* keyframe_model) {
+   return !keyframe_model->received_finished_event();
+ }
+ 
+-// Returns indices for keyframe_models that have matching group id.
+-std::vector<size_t> FindAnimationsWithSameGroupId(
+-    const std::vector<std::unique_ptr<gfx::KeyframeModel>>& keyframe_models,
+-    int group_id) {
+-  std::vector<size_t> group;
+-  for (size_t i = 0; i < keyframe_models.size(); ++i) {
+-    auto* cc_keyframe_model =
+-        KeyframeModel::ToCcKeyframeModel(keyframe_models[i].get());
+-    if (cc_keyframe_model->group() != group_id)
+-      continue;
+-    group.push_back(i);
+-  }
+-  return group;
+-}
+-
+ }  // namespace
+ 
+ KeyframeEffect::KeyframeEffect(Animation* animation)
+@@ -959,6 +944,15 @@ void KeyframeEffect::PromoteStartedKeyframeModels(AnimationEvents* events) {
+ void KeyframeEffect::MarkKeyframeModelsForDeletion(
+     base::TimeTicks monotonic_time,
+     AnimationEvents* events) {
++  struct Entry {
++    KeyframeModel* model;
++    KeyframeModel* blocker = nullptr;
++  };
++  std::vector<Entry> entries;
++  bool indexed_all_groups = false;
++  const auto group_less = [](const Entry& a, const Entry& b) {
++    return a.model->group() < b.model->group();
++  };
+   bool marked_keyframe_model_for_deletion = false;
+   auto MarkForDeletion = [&](KeyframeModel* keyframe_model) {
+     keyframe_model->SetRunState(gfx::KeyframeModel::WAITING_FOR_DELETION,
+@@ -1008,30 +1002,56 @@ void KeyframeEffect::MarkKeyframeModelsForDeletion(
+     // If a keyframe model is finished, and not already marked for deletion,
+     // find out if all other keyframe models in the same group are also
+     // finished.
+-    std::vector<size_t> keyframe_models_in_same_group =
+-        FindAnimationsWithSameGroupId(keyframe_models(),
+-                                      cc_keyframe_model->group());
+-
+-    bool a_keyframe_model_in_same_group_is_not_finished =
+-        base::ranges::any_of(keyframe_models_in_same_group, [&](size_t index) {
+-          auto* keyframe_model =
+-              KeyframeModel::ToCcKeyframeModel(keyframe_models()[index].get());
+-          return !keyframe_model->is_finished() ||
+-                 (keyframe_model->run_state() == gfx::KeyframeModel::FINISHED &&
+-                  NeedsFinishedEvent(keyframe_model));
+-        });
+-
+-    if (a_keyframe_model_in_same_group_is_not_finished)
++    if (keyframe_models().size() == 1) {
++      GenerateEvent(events, *cc_keyframe_model, AnimationEvent::Type::kFinished,
++                    monotonic_time);
++      MarkForDeletion(cc_keyframe_model);
+       continue;
++    }
++
++    // A single group needs only one scan, even in a large effect.
++    const int group_id = cc_keyframe_model->group();
++    if (entries.empty()) {
++      for (const auto& model : keyframe_models()) {
++        auto* member = KeyframeModel::ToCcKeyframeModel(model.get());
++        if (member->group() == group_id)
++          entries.push_back({member});
++      }
++    } else if (!indexed_all_groups && entries.front().model->group() != group_id) {
++      // A second group justifies an index. Keep dispatch order within groups.
++      entries.clear();
++      entries.reserve(keyframe_models().size());
++      for (const auto& model : keyframe_models())
++        entries.push_back({KeyframeModel::ToCcKeyframeModel(model.get())});
++      std::stable_sort(entries.begin(), entries.end(), group_less);
++      indexed_all_groups = true;
++    }
++    const auto [first, last] =
++        indexed_all_groups
++            ? std::equal_range(entries.begin(), entries.end(),
++                               Entry{cc_keyframe_model}, group_less)
++            : std::make_pair(entries.begin(), entries.end());
++    // A takeover may have unblocked the group since its previous visit.
++    const auto blocks_deletion = [](KeyframeModel* member) {
++      return !member->is_finished() ||
++             (member->run_state() == gfx::KeyframeModel::FINISHED &&
++              NeedsFinishedEvent(member));
++    };
++    if (first->blocker && blocks_deletion(first->blocker))
++      continue;
++    auto blocker = std::find_if(first, last, [&](const Entry& e) {
++      return blocks_deletion(e.model);
++    });
++    if (blocker != last) {
++      first->blocker = blocker->model;
++      continue;
++    }
+ 
+     // Now remove all the keyframe models which belong to the same group and are
+     // not yet aborted. These will be set to WAITING_FOR_DELETION which also
+     // ensures we don't try to delete them again.
+-    for (size_t j = 0; j < keyframe_models_in_same_group.size(); ++j) {
+-      KeyframeModel* same_group_keyframe_model =
+-          KeyframeModel::ToCcKeyframeModel(
+-              keyframe_models()[keyframe_models_in_same_group[j]].get());
+-
++    for (auto member = first; member != last; ++member) {
++      KeyframeModel* same_group_keyframe_model = member->model;
+       // Skip any keyframe model in this group which is already processed.
+       if (same_group_keyframe_model->run_state() ==
+               gfx::KeyframeModel::WAITING_FOR_DELETION ||
