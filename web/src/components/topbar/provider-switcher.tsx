@@ -20,6 +20,13 @@ import { useLatestRequest } from "@/lib/use-latest-request";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
 
+type ProviderButtonStatus = {
+  percentLabel?: string;
+  summaryLabel?: string;
+  error?: string | null;
+  badge?: React.ReactNode;
+};
+
 export type ProviderSwitcherProps = {
   activeId: string;
   providers: ProviderItem[];
@@ -97,250 +104,109 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
     return list;
   }, [providers, themeMode, t]);
 
+  const buttons = [
+    ...builtIns.map((p) => ({ id: p.id, label: p.labelKey ? t(p.labelKey) : p.displayName || p.id, iconSrc: p.iconSrc })),
+    ...customs,
+  ];
+
   return (
     <div className={cn("flex items-center gap-1.5", className)}>
-      {builtIns.map((p) => {
-        const label = p.labelKey ? (t(p.labelKey) as string) : (p.displayName || p.id);
-        const selected = p.id === activeId;
-        const isCodex = p.id === "codex";
-        const isClaude = p.id === "claude";
-        const isGemini = p.id === "gemini";
-        const isAntigravity = p.id === "antigravity";
-        const isGrok = p.id === "grok";
-        const providerEnv = providerEnvs?.[p.id];
+      {buttons.map(({ id, label, iconSrc }) => {
+        const selected = id === activeId;
+        const providerEnv = providerEnvs?.[id];
         const providerTerminalMode = providerEnv?.terminal ?? terminalMode;
         const providerDistro = typeof providerEnv?.distro === "string" ? providerEnv.distro.trim() || undefined : distro;
-        const waitingForAuth = selected && p.id === authProvider && !activeAuth;
-        const apiKeyMode = selected && p.id === authProvider && activeAuth?.apiKey === true;
+        const runtime = { terminalMode: providerTerminalMode, distro: providerTerminalMode === "wsl" ? providerDistro : undefined };
+        const waitingForAuth = selected && id === authProvider && !activeAuth;
+        const apiKeyMode = selected && id === authProvider && activeAuth?.apiKey === true;
         const loadPolicy = activeAuth?.refreshUsage ? "always" : "ifMissing";
-        return (
-          <div key={p.id} className="flex items-center">
-            {!isAntigravity && (waitingForAuth || apiKeyMode) ? (
-              <Button
-                variant="ghost"
-                size="icon"
-                className="h-8 w-8 rounded-md border border-[var(--cf-border)] bg-slate-100 dark:bg-slate-800"
-                title={apiKeyMode ? `${label} · ${t("common:apiKeyMode", "API Key 模式")}` : label}
-                aria-label={apiKeyMode ? `${label} · ${t("common:apiKeyMode", "API Key 模式")}` : label}
-                onClick={() => onChange(p.id)}
-              >
-                {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-              </Button>
-            ) : isCodex ? (
-              selected ? (
-                <CodexUsageHoverCard
-                  terminalMode={providerTerminalMode}
-                  distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy={loadPolicy}
-                  enableAutoRefreshInterval={false}
-                  enableGlobalRefreshEvent={false}
-                  renderTrigger={({ percentLabel, rateState, summaryLabel }) => (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                        rateState.error && "text-[var(--cf-red)]",
-                      )}
-                      title={percentLabel ? label : `${label} · ${summaryLabel}`}
-                      aria-label={percentLabel ? label : `${label} · ${summaryLabel}`}
-                      onClick={() => onChange(p.id)}
-                    >
-                      {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
-                    </Button>
-                  )}
-                />
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                  title={label}
-                  aria-label={label}
-                  onClick={() => onChange(p.id)}
-                >
-                  {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                </Button>
-              )
-            ) : isClaude ? (
-              selected ? (
-                <ClaudeUsageHoverCard
-                  terminalMode={providerTerminalMode}
-                  distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy={loadPolicy}
-                  enableGlobalRefreshEvent={true}
-                  renderTrigger={({ percentLabel, usageState }) => (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                        usageState.error && "text-[var(--cf-red)]",
-                      )}
-                      title={label}
-                      aria-label={label}
-                      onClick={() => onChange(p.id)}
-                    >
-                      {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
-                    </Button>
-                  )}
-                />
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                  title={label}
-                  aria-label={label}
-                  onClick={() => onChange(p.id)}
-                >
-                  {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                </Button>
-              )
-            ) : isGemini ? (
-              selected ? (
-                <GeminiUsageHoverCard
-                  terminalMode={providerTerminalMode}
-                  distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  loadPolicy={loadPolicy}
-                  enableGlobalRefreshEvent={true}
-                  renderTrigger={({ percentLabel, usageState }) => (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                        usageState.error && "text-[var(--cf-red)]",
-                      )}
-                      title={label}
-                      aria-label={label}
-                      onClick={() => onChange(p.id)}
-                    >
-                      {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>
-                    </Button>
-                  )}
-                />
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                  title={label}
-                  aria-label={label}
-                  onClick={() => onChange(p.id)}
-                >
-                  {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                </Button>
-              )
-            ) : isGrok ? (
-              selected ? (
-                <GrokUsageHoverCard
-                  terminalMode={providerTerminalMode}
-                  distro={providerTerminalMode === "wsl" ? providerDistro : undefined}
-                  renderTrigger={({ percentLabel, summaryLabel, usageState }) => (
-                    <Button
-                      variant="ghost"
-                      size="sm"
-                      className={cn(
-                        "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                        usageState.error && "text-[var(--cf-red)]",
-                      )}
-                      title={`${label} · ${summaryLabel}`}
-                      aria-label={`${label} · ${summaryLabel}`}
-                      onClick={() => onChange(p.id)}
-                    >
-                      {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                      {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
-                    </Button>
-                  )}
-                />
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                  title={label}
-                  aria-label={label}
-                  onClick={() => onChange(p.id)}
-                >
-                  {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                </Button>
-              )
-            ) : isAntigravity ? (
-              selected ? (
-                <>
-                  <AntigravityUsageHoverCard
-                    loadPolicy="ifMissing"
-                    runtimeApiKey={waitingForAuth ? null : apiKeyMode}
-                    enableGlobalRefreshEvent={true}
-                    footer={<AntigravityKeySection runtimeApiKey={apiKeyMode} />}
-                    renderTrigger={({ percentLabel, usageState }) => (
-                      <Button
-                        variant="ghost"
-                        size="sm"
-                        className={cn(
-                          "h-8 gap-2 px-2.5 border border-[var(--cf-border)] bg-slate-100 text-[var(--cf-text-primary)] dark:bg-slate-800 active:scale-100 shadow-apple-xs dark:shadow-apple-dark-xs",
-                          usageState.error && "text-[var(--cf-red)]",
-                        )}
-                        title={label}
-                        aria-label={label}
-                        onClick={() => onChange(p.id)}
-                      >
-                        {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                        {percentLabel && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percentLabel}</span>}
-                        <AntigravityKeyIndicator />
-                      </Button>
-                    )}
-                  />
-                  <AntigravityKeyManagerDialog />
-                </>
-              ) : (
-                <Button
-                  variant="ghost"
-                  size="icon"
-                  className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                  title={label}
-                  aria-label={label}
-                  onClick={() => onChange(p.id)}
-                >
-                  {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-                </Button>
-              )
-            ) : (
-              <Button
-                variant="ghost"
-                size="icon"
-                className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-                title={label}
-                aria-label={label}
-                onClick={() => onChange(p.id)}
-              >
-                {p.iconSrc ? <img src={p.iconSrc} className="h-4 w-4" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
-              </Button>
-            )}
-          </div>
-        );
-      })}
 
-      {customs.map((x) => {
-        const selected = x.id === activeId;
-        return (
-          <div key={x.id} className="flex items-center">
+        /** 保持各引擎的选中底板一致，切换时立即更新背景。 */
+        const renderButton = ({ percentLabel, summaryLabel, error, badge }: ProviderButtonStatus = {}) => {
+          const percent = percentLabel?.endsWith("%") ? percentLabel : null;
+          const title = summaryLabel ? `${label} · ${summaryLabel}` : label;
+          return (
             <Button
               variant="ghost"
-              size="icon"
-              className={cn("h-8 w-8 rounded-md", selected && "bg-slate-100 dark:bg-slate-800")}
-              title={x.label}
-              aria-label={x.label}
-              onClick={() => onChange(x.id)}
+              size={selected ? "sm" : "icon"}
+              className={cn(
+                "relative !transition-none active:!scale-100",
+                selected
+                  ? "min-w-[42px] gap-2 border border-[var(--cf-border)] !bg-slate-100 dark:!bg-slate-800 shadow-apple-xs dark:shadow-apple-dark-xs"
+                  : "h-8 w-8 rounded-md !bg-transparent",
+                error ? "text-[var(--cf-red)]" : selected && "text-[var(--cf-text-primary)]",
+              )}
+              title={title}
+              aria-label={title}
+              aria-pressed={selected}
+              onClick={() => onChange(id)}
             >
-              {x.iconSrc ? <img src={x.iconSrc} className="h-4 w-4" alt={x.label} /> : <span className="text-xs">{(x.label || "?")[0]}</span>}
+              {iconSrc ? <img src={iconSrc} className="h-4 w-4 shrink-0" alt={label} /> : <span className="text-xs">{label[0] || "?"}</span>}
+              {percent && <span className="tabular-nums text-xs text-[var(--cf-text-secondary)]">{percent}</span>}
+              {badge}
             </Button>
-          </div>
-        );
+          );
+        };
+
+        let content: React.ReactNode;
+        if (!selected || (id !== "antigravity" && (waitingForAuth || apiKeyMode))) {
+          content = renderButton({ summaryLabel: apiKeyMode ? t("common:apiKeyMode", "API Key 模式") : undefined });
+        } else {
+          switch (id) {
+            case "codex":
+              content = <CodexUsageHoverCard
+                {...runtime}
+                loadPolicy={loadPolicy}
+                enableAutoRefreshInterval={false}
+                enableGlobalRefreshEvent={false}
+                renderTrigger={({ percentLabel, summaryLabel, rateState }) => renderButton({
+                  percentLabel, summaryLabel: percentLabel ? undefined : summaryLabel, error: rateState.error,
+                })}
+              />;
+              break;
+            case "claude":
+              content = <ClaudeUsageHoverCard
+                {...runtime}
+                loadPolicy={loadPolicy}
+                renderTrigger={({ percentLabel, usageState }) => renderButton({ percentLabel, error: usageState.error })}
+              />;
+              break;
+            case "gemini":
+              content = <GeminiUsageHoverCard
+                {...runtime}
+                loadPolicy={loadPolicy}
+                renderTrigger={({ percentLabel, usageState }) => renderButton({ percentLabel, error: usageState.error })}
+              />;
+              break;
+            case "grok":
+              content = <GrokUsageHoverCard
+                {...runtime}
+                renderTrigger={({ percentLabel, summaryLabel, usageState }) => renderButton({
+                  percentLabel, summaryLabel, error: usageState.error,
+                })}
+              />;
+              break;
+            case "antigravity":
+              content = <>
+                <AntigravityUsageHoverCard
+                  loadPolicy="ifMissing"
+                  runtimeApiKey={waitingForAuth ? null : apiKeyMode}
+                  footer={<AntigravityKeySection runtimeApiKey={apiKeyMode} />}
+                  renderTrigger={({ percentLabel, summaryLabel, usageState }) => renderButton({
+                    percentLabel,
+                    summaryLabel: percentLabel ? undefined : summaryLabel,
+                    error: usageState.error,
+                    badge: <span className="pointer-events-none absolute right-0.5 top-0.5"><AntigravityKeyIndicator /></span>,
+                  })}
+                />
+                <AntigravityKeyManagerDialog />
+              </>;
+              break;
+            default:
+              content = renderButton();
+          }
+        }
+        return <div key={id} className="flex items-center">{content}</div>;
       })}
     </div>
   );

@@ -146,6 +146,7 @@ describe.each(cases)("$id 用量请求顺序", ({ id, component: Component, even
       terminalMode="wsl" distro={globalDistro} providerEnvs={{ [id]: { terminal: "wsl", distro: providerDistro } }} />;
     await render(switcher("GlobalLinux", distro));
     expect(query[id]).toHaveBeenCalledTimes(1);
+    expect(container.querySelector('button[aria-pressed="true"]')?.textContent).toBe("20%");
     await render(switcher("OtherGlobalLinux", distro));
     expect(query[id]).toHaveBeenCalledTimes(1);
     await render(switcher("OtherGlobalLinux", `${distro}-new`));
@@ -207,6 +208,46 @@ it("Antigravity 选中本地 Key 时仍可在悬停面板切换回官方登录",
   expect(container.textContent).toContain("API Key 模式");
   expect(container.textContent).toContain("跟随 CLI 配置");
   expect(container.textContent).not.toContain("官方登录");
+});
+
+it("API Key 引擎和终端共用 Grok 的选中样式，快速切换时只高亮当前按钮", async () => {
+  const oldAuth = deferred();
+  usageAuth.mockResolvedValue({ ok: true, apiKey: true }).mockReturnValueOnce(oldAuth.promise);
+  query.grok.mockResolvedValue({ ok: true, apiKey: true });
+  (window as any).host.antigravity = { keys: { list: vi.fn().mockResolvedValue({ ok: true, state: { activeId: "", profiles: [] } }) } };
+
+  /** 用真实点击更新选中引擎，并保留异步鉴权过程。 */
+  function Switcher() {
+    const [id, setId] = React.useState("grok");
+    return <ProviderSwitcher activeId={id} providers={[]} onChange={setId} />;
+  }
+  /** 按引擎的无障碍名称查找按钮。 */
+  function button(id: string) {
+    return container.querySelector<HTMLButtonElement>(`button[aria-label^="providers:items.${id}"]`)!;
+  }
+  /** 切换时校验选中数量，并检查上一项的背景立即恢复透明。 */
+  async function select(id: string) {
+    const previous = container.querySelector('button[aria-pressed="true"]')!;
+    await act(async () => button(id).click());
+    expect(Array.from(container.querySelectorAll('button[aria-pressed="true"]'))).toEqual([button(id)]);
+    expect(previous.getAttribute("aria-pressed") === "false" || !previous.isConnected).toBe(true);
+    expect(Array.from(container.querySelectorAll('button[aria-pressed="false"]')).every((entry) => entry.classList.contains("!bg-transparent"))).toBe(true);
+  }
+
+  await render(<Switcher />);
+  const grokStyle = button("grok").className;
+  expect(button("grok").classList.contains("!transition-none")).toBe(true);
+  await select("codex");
+  expect(button("codex").className).toBe(grokStyle);
+  await select("terminal");
+  expect(button("terminal").className).toBe(grokStyle);
+  await act(async () => oldAuth.resolve({ ok: true, apiKey: true }));
+  expect(button("terminal").getAttribute("aria-pressed")).toBe("true");
+
+  for (const id of ["codex", "claude", "gemini", "antigravity"]) {
+    await select(id);
+    expect(button(id).className).toBe(grokStyle);
+  }
 });
 
 describe("Codex 账号信息请求顺序", () => {
