@@ -142,7 +142,7 @@ async function dispatch(command: string, args: any): Promise<any> {
   if (command === "open") {
     let store = stores.get(args.token);
     if (!store) {
-      store = new HistoryDetailStore(args.directory, args.source, args.previousDirectory);
+      store = new HistoryDetailStore(args.directory, args.source, args.previousDirectory, args.indexBytes);
       stores.set(args.token, store);
     }
     const controller = new AbortController();
@@ -190,7 +190,10 @@ port.on("message", ({ data }: any) => {
     }
     activeRequest = data.id;
     try { port.postMessage({ id: data.id, ok: true, value: await dispatch(data.command, data.args) }); }
-    catch (error) { port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error) }); }
+    catch (error) {
+      const code = (error as NodeJS.ErrnoException)?.code;
+      port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error), code: code === "SQLITE_FULL" ? code : undefined });
+    }
     finally { cancelled.delete(data.id); activeRequest = ""; }
   });
 });

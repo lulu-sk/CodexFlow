@@ -7,6 +7,24 @@ import os from "node:os";
 import path from "node:path";
 import { HistoryDiskCache } from "./disk-cache";
 
+it("续建只预留新增页和日志，同时检查实际可用磁盘空间", async () => {
+  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
+  try {
+    const directory = path.join(root, "active");
+    await fs.mkdir(directory);
+    const index = path.join(directory, "index.sqlite");
+    await fs.writeFile(index, Buffer.alloc(10));
+    const cache = new HistoryDiskCache(root, () => new Set([directory]), 40);
+    const volume = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: 19, bsize: 1 } as Awaited<ReturnType<typeof fs.statfs>>);
+    await expect(cache.reserve(30, undefined, index)).rejects.toThrow(/所在磁盘空间不足/);
+    volume.mockResolvedValue({ bavail: 20, bsize: 1 } as Awaited<ReturnType<typeof fs.statfs>>);
+    const release = await cache.reserve(30, undefined, index);
+    await expect(cache.reserve(1)).rejects.toThrow(/所在磁盘空间不足/);
+    release();
+    expect((await fs.stat(index)).size).toBe(10);
+  } finally { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); }
+});
+
 it("容量淘汰保护活跃数据库与多消费者文件，并清理过期空目录", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
   try {

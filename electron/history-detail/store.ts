@@ -15,7 +15,7 @@ import { buildHistoryActivityGroups } from "../../web/src/features/history/activ
 import { resolveHistoryInlineImageRenderState, hasVisibleHistoryMessageContent } from "../../web/src/features/history/inline-image-model";
 import { buildHistoryUserInputMessageKeys } from "../../web/src/features/history/user-input-anchors";
 import { isHistoryDetailTypeVisibleByDefault } from "../../web/src/features/history/detail-type-filter";
-import { DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES, DETAIL_MAX_CATALOGUE_BYTES, type DetailSnapshot, type DetailQuery, type DetailQueryResult, type DetailView } from "./contracts";
+import { DETAIL_INDEX_BYTES, DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES, DETAIL_MAX_CATALOGUE_BYTES, type DetailSnapshot, type DetailQuery, type DetailQueryResult, type DetailView } from "./contracts";
 
 type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
@@ -45,7 +45,7 @@ export class HistoryDetailStore {
   private sourceIdentity?: { filePath: string; dev: number; ino: number };
 
   /** 打开本地派生数据库；数据库路径由服务端计算，界面不能指定。 */
-  constructor(readonly directory: string, readonly sourcePath: string, private previousDirectory?: string) {
+  constructor(readonly directory: string, readonly sourcePath: string, private previousDirectory?: string, indexBytes = DETAIL_INDEX_BYTES) {
     fs.mkdirSync(directory, { recursive: true });
     const SQLite = require("better-sqlite3");
     this.db = new SQLite(path.join(directory, "index.sqlite"));
@@ -58,7 +58,8 @@ export class HistoryDetailStore {
     };
     this.db.pragma("journal_mode = WAL");
     this.db.pragma("cache_size = -8192");
-    this.db.pragma("max_page_count = 65536");
+    const pageBytes = this.db.pragma("page_size", { simple: true });
+    this.db.pragma(`max_page_count = ${Math.floor(indexBytes / pageBytes)}`);
     this.db.pragma("journal_size_limit = 16777216");
     this.db.exec("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE IF NOT EXISTS bodies(id INTEGER PRIMARY KEY,text TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(position INTEGER PRIMARY KEY,json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS resources(id TEXT PRIMARY KEY,offset INTEGER,length INTEGER,pointer TEXT,mime TEXT);");
     this.db.exec("CREATE TABLE IF NOT EXISTS records(offset INTEGER PRIMARY KEY,length INTEGER,terminated INTEGER,json TEXT NOT NULL)");

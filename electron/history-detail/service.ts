@@ -5,7 +5,7 @@ import { app, utilityProcess, protocol, net, dialog } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import type { DetailSnapshot, DetailQuery, DetailView } from "./contracts";
+import { DETAIL_INDEX_BYTES, DETAIL_LARGE_INDEX_BYTES, type DetailSnapshot, type DetailQuery, type DetailView } from "./contracts";
 import { HistoryDemandQueue } from "./demand-queue";
 import { HistoryDiskCache } from "./disk-cache";
 import { copyHistoryFile } from "./clipboard";
@@ -38,7 +38,7 @@ export class HistoryProcess {
       clearTimeout(request.timer);
       request.abort?.();
       if (message.ok) request.resolve(message.value);
-      else request.reject(new Error(String(message.error || "历史服务读取失败")));
+      else request.reject(Object.assign(new Error(String(message.error || "历史服务读取失败")), { code: message.code }));
     });
     child.on("exit", () => {
       if (this.child !== child) return;
@@ -118,7 +118,6 @@ export class HistoryDetailService {
     const controller = new AbortController();
     const jobKey = `${owner}:${requestId}`;
     this.jobs.set(jobKey, controller);
-    let release: (() => void) | undefined;
     const protectedDirectories: string[] = [];
     let token = "";
     try {
@@ -144,12 +143,27 @@ export class HistoryDetailService {
         protectedDirectories.push(target);
         this.openingDirectories.set(target, (this.openingDirectories.get(target) || 0) + 1);
       }
-      release = await this.disk.reserve(512 * 1024 * 1024, controller.signal);
-      if (controller.signal.aborted) throw new Error("历史请求已取消");
+      const indexPath = path.join(directory, "index.sqlite");
       const handle: Handle = { token, owner, source, directory, controller, ready: Promise.resolve(null as any) };
-      this.handles.set(token, handle);
-      await fs.promises.writeFile(pointer, JSON.stringify(path.basename(directory)), "utf8").catch(() => {});
-      handle.ready = this.reader.call("open", { token, source, directory, previousDirectory }, controller.signal).then(async (snapshot) => {
+      /** 按本次索引容量预留新增数据库页及 SQLite 写入日志。 */
+      const readIndex = async (indexBytes: number) => {
+        const release = await this.disk.reserve(2 * indexBytes, controller.signal, indexPath);
+        try {
+          await fs.promises.writeFile(pointer, JSON.stringify(path.basename(directory)), "utf8").catch(() => {});
+          if (controller.signal.aborted) throw new Error("历史请求已取消");
+          this.handles.set(token, handle);
+          return await this.reader.call("open", { token, source, directory, previousDirectory, indexBytes }, controller.signal, 60000, true);
+        } finally { release(); }
+      };
+      handle.ready = readIndex(DETAIL_INDEX_BYTES).catch(async (error) => {
+        if (controller.signal.aborted || error?.code !== "SQLITE_FULL") throw error;
+        try { return await readIndex(DETAIL_LARGE_INDEX_BYTES); }
+        catch (retryError) {
+          if ((retryError as NodeJS.ErrnoException)?.code === "SQLITE_FULL")
+            throw new Error("历史详情索引超过缓存容量，或磁盘空间不足");
+          throw retryError;
+        }
+      }).then(async (snapshot) => {
         const value = { ...snapshot, token };
         handle.snapshot = value;
         await fs.promises.writeFile(pointer, JSON.stringify(path.basename(directory)), "utf8").catch(() => {});
@@ -161,7 +175,7 @@ export class HistoryDetailService {
       });
       return await handle.ready;
     } finally {
-      release?.(); this.jobs.delete(jobKey);
+      this.jobs.delete(jobKey);
       for (const target of protectedDirectories) {
         const count = (this.openingDirectories.get(target) || 1) - 1;
         if (count) this.openingDirectories.set(target, count); else this.openingDirectories.delete(target);

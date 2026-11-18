@@ -25,7 +25,7 @@ export class HistoryDiskCache {
   }
 
   /** 串行预留本次最大写入空间，容量不足时先淘汰旧派生数据。 */
-  reserve(bytes: number, signal?: AbortSignal): Promise<() => void> {
+  reserve(bytes: number, signal?: AbortSignal, existingIndex?: string): Promise<() => void> {
     /** 等当前文件操作完成后再响应取消，释放保护时不留下仍在运行的清理。 */
     const checkCancelled = () => { if (signal?.aborted) throw new Error("历史请求已取消"); };
     const next = this.sequence.catch(() => {}).then(async () => {
@@ -57,14 +57,19 @@ export class HistoryDiskCache {
         }));
       }
       let total = files.reduce((n, file) => n + file.bytes, 0);
+      // 已有主库仍计入缓存总量，预留只覆盖新增页和写入日志。
+      const indexedBytes = files.find(({ file }) => file === existingIndex)?.bytes || 0;
+      const growth = bytes - Math.min(indexedBytes, bytes / 2);
+      const volume = growth > 0 ? await fs.statfs(this.root) : undefined;
+      let available = volume ? volume.bavail * volume.bsize : Infinity;
       for (const file of files.sort((a, b) => a.time - b.time)) {
         checkCancelled();
-        if (total + this.reserved + bytes <= this.maxBytes) break;
+        if (total + this.reserved + growth <= this.maxBytes && this.reserved + growth <= available) break;
         // 扫描或淘汰期间可能打开新会话，删除前必须同时检查最新保护关系。
         const parent = path.dirname(file.file);
         if (active.has(parent) || this.activeDirectories().has(parent) || this.pinned.has(file.file)) continue;
         try {
-          await fs.rm(file.file, { force: true }); total -= file.bytes;
+          await fs.rm(file.file, { force: true }); total -= file.bytes; available += file.bytes;
           entryCounts.set(parent, (entryCounts.get(parent) || 1) - 1);
         } catch {}
       }
@@ -79,10 +84,15 @@ export class HistoryDiskCache {
         } catch {}
       }
       checkCancelled();
-      if (total + this.reserved + bytes > this.maxBytes) throw new Error("历史派生缓存空间不足，请关闭其他历史详情后重试");
-      this.reserved += bytes;
+      if (total + this.reserved + growth > this.maxBytes) throw new Error("历史派生缓存空间不足，请关闭其他历史详情后重试");
+      if (volume) {
+        const current = await fs.statfs(this.root);
+        checkCancelled();
+        if (this.reserved + growth > current.bavail * current.bsize) throw new Error("历史详情所在磁盘空间不足，请释放空间后重试");
+      }
+      this.reserved += growth;
       let released = false;
-      return () => { if (!released) { released = true; this.reserved -= bytes; } };
+      return () => { if (!released) { released = true; this.reserved -= growth; } };
     });
     this.sequence = next;
     return next;
