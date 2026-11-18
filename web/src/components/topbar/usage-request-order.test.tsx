@@ -159,6 +159,7 @@ it.each(["codex", "claude", "gemini"] as const)("%s 的 API Key 模式隐藏用�
   await render(<ProviderSwitcher activeId={id} providers={[]} onChange={() => undefined} terminalMode="wsl" distro={`TestLinux-${++serial}`} />);
   const apiKeyTitle = () => container.querySelector('button[title$="API Key 模式"]');
   expect(apiKeyTitle()).not.toBeNull();
+  expect(apiKeyTitle()?.classList.contains("rounded-apple")).toBe(true);
   expect(query[id]).not.toHaveBeenCalled();
   expect(account).not.toHaveBeenCalled();
   expect(container.textContent).not.toContain("刷新");

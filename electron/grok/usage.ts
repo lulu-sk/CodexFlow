@@ -7,6 +7,7 @@ import { createHash } from "node:crypto";
 import { promises as fsp } from "node:fs";
 import { execInWslAsync } from "../wsl";
 import { perfLogger } from "../log";
+import { hasWslUsageEnv, readNativeUsageEnv, readTomlAuthSection, readUsageAuthConfig } from "../providers/usageAuth";
 
 export type GrokUsageSnapshot = {
   providerId: "grok";
@@ -109,7 +110,8 @@ function toTimestampMs(value: unknown): number | null {
 /**
  * 读取 JSON 对象，并兼容文件开头的 UTF-8 BOM。
  */
-async function readJsonObjectAsync(filePath: string): Promise<Record<string, unknown> | null> {
+async function readJsonObjectAsync(filePath: string | undefined): Promise<Record<string, unknown> | null> {
+  if (!filePath) return null;
   try {
     return parseJsonObject(await fsp.readFile(filePath, "utf8"));
   } catch {
@@ -132,7 +134,7 @@ function isXaiOAuthRecord(scope: string, auth: GrokAuthRecord): boolean {
 }
 
 /**
- * 按 Grok Build 默认优先级解析 OAuth 或 API Key 登录状态。
+ * 模型专用 Key 已优先处理，此处解析 Grok 自己保存的登录状态。
  */
 function resolveCredentialState(store: Record<string, unknown> | null): GrokCredentialState {
   const entries = Object.entries(store || {});
@@ -173,28 +175,49 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
  * 读取当前 Grok 主目录中的认证状态。
  */
 async function resolveUsageContextAsync(env: ProviderRuntimeEnv): Promise<GrokUsageContext> {
+  let home: string | undefined;
+  let authPath: string | undefined;
+  let proxy: string | undefined;
+  let hasEnv: (name: string) => Promise<boolean>;
   if (env.terminal === "wsl") {
     const script = [
+      'home="${GROK_HOME:-$HOME/.grok}"',
+      'dir=$(wslpath -w "$home" 2>/dev/null) && printf "HOME_PATH=%s\\n" "$dir"',
+      'file=$(wslpath -w "${GROK_AUTH_PATH:-$home/auth.json}" 2>/dev/null) && printf "AUTH_PATH=%s\\n" "$file"',
       'printf "PROXY=%s\\n" "${GROK_CLI_CHAT_PROXY_BASE_URL:-}"',
-      'printf "API_KEY=%s\\n" "${XAI_API_KEY:+yes}"',
-      'cat "${GROK_AUTH_PATH:-${GROK_HOME:-$HOME/.grok}/auth.json}" 2>/dev/null || true',
+      'case "${XAI_API_KEY:-}" in *[![:space:]]*) printf "API_KEY=yes\\n" ;; esac',
     ].join("\n");
     const raw = await execInWslAsync(env.distro, script, { timeoutMs: 5000 });
     if (raw == null) throw new Error("GROK_USAGE_AUTH_REQUIRED");
-    const [proxyLine, apiKeyLine, ...authLines] = raw.split(/\r?\n/);
-    const credential = resolveCredentialState(parseJsonObject(authLines.join("\n")));
-    return {
-      credential: credential.kind === "missing" && apiKeyLine === "API_KEY=yes" ? { kind: "api-key" } : credential,
-      baseUrl: resolveBillingBaseUrl(proxyLine?.replace(/^PROXY=/, "")),
-    };
+    const lines = raw.split(/\r?\n/);
+    /** 子进程只返回路径和鉴权标记，配置文件由主进程按需读取。 */
+    const readField = (prefix: string) => lines.find((line) => line.startsWith(prefix))?.slice(prefix.length);
+    home = readField("HOME_PATH=");
+    authPath = readField("AUTH_PATH=");
+    proxy = readField("PROXY=");
+    /** 内置变量已有探测结果，自定义变量只查询是否有值。 */
+    hasEnv = async (name) => name === "XAI_API_KEY" ? readField("API_KEY=") === "yes" : await hasWslUsageEnv(env.distro, name);
+  } else {
+    const readEnv = await readNativeUsageEnv();
+    home = readEnv("GROK_HOME") || path.join(os.homedir(), ".grok");
+    authPath = readEnv("GROK_AUTH_PATH") || path.join(home, "auth.json");
+    proxy = readEnv("GROK_CLI_CHAT_PROXY_BASE_URL");
+    /** 密钥环境变量只检查是否有值。 */
+    hasEnv = async (name) => Boolean(readEnv(name));
   }
-  const home = toTrimmedString(process.env.GROK_HOME) || path.join(os.homedir(), ".grok");
-  const configuredAuthPath = toTrimmedString(process.env.GROK_AUTH_PATH);
-  const store = await readJsonObjectAsync(configuredAuthPath || path.join(home, "auth.json"));
-  const credential = resolveCredentialState(store);
+  const baseUrl = resolveBillingBaseUrl(proxy);
+  const config = await readUsageAuthConfig(home, "config.toml");
+  const model = readTomlAuthSection(config, "models").get("default");
+  if (model) {
+    const modelConfig = readTomlAuthSection(config, "model", model);
+    const envKey = modelConfig.get("env_key");
+    // 模型密钥优先于已保存的登录，使用它时无需访问官方账号额度。
+    if (modelConfig.get("api_key") || (envKey && await hasEnv(envKey))) return { credential: { kind: "api-key" }, baseUrl };
+  }
+  const credential = resolveCredentialState(await readJsonObjectAsync(authPath));
   return {
-    credential: credential.kind === "missing" && toTrimmedString(process.env.XAI_API_KEY) ? { kind: "api-key" } : credential,
-    baseUrl: resolveBillingBaseUrl(process.env.GROK_CLI_CHAT_PROXY_BASE_URL),
+    credential: credential.kind === "missing" && await hasEnv("XAI_API_KEY") ? { kind: "api-key" } : credential,
+    baseUrl,
   };
 }
 
