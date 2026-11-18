@@ -20,7 +20,7 @@ import { DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES
 type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
-const SCHEMA = 7;
+const SCHEMA = 8;
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {
@@ -347,7 +347,7 @@ export class HistoryDetailStore {
   query(args: DetailQuery, token: string): DetailQueryResult {
     const session: any = { id: this.metadata.id, messages: this.messages };
     const filtered = filterHistoryMessages(session, args.filter, args.search.trim().toLowerCase(), args.mode, 100000);
-    const inlineImages = resolveHistoryInlineImageRenderState(filtered.messages as any, 50000, true);
+    const inlineImages = resolveHistoryInlineImageRenderState(filtered.messages as any, 50000, true, this.messages);
     const views = filtered.messages.filter((view) => hasVisibleHistoryMessageContent(view.message, view.messageKey, inlineImages));
     const visibleKeys = new Set(views.map((view) => view.messageKey));
     const result: DetailQueryResult = {

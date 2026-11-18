@@ -609,7 +609,7 @@ type HistoryListCacheEntry = {
 };
 
 // 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
-const PARSER_VERSION = 'v24';
+const PARSER_VERSION = 'v25';
 const CACHE_SCHEMA_VERSION = '3';
 
 /**
@@ -1941,7 +1941,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const recentImagePathCandidates: string[] = [];
   const imagePathCandidatesByCallId = new Map<string, string[]>();
-  const execImageCalls = new Map<string, { turnId: string; literals: string; ordered: boolean; paths: Map<number, string>; ambiguous: boolean }>();
+  const execImageCalls = new Map<string, { turnId: string; literals: string; ordered: boolean; views: { path: string; index: number }[]; ambiguous: boolean }>();
   const turnDiffMessagesByKey = new Map<string, Message>();
   const turnDiffSourceByKey = new Map<string, 'apply_patch' | 'file_change' | 'turn_diff'>();
   // 无同轮正文时按最后一次替换的位置排序，同一位置保留更新先后。
@@ -2178,8 +2178,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
     const next = Array.isArray(candidates)
       ? candidates.filter((candidate) => String(candidate || '').trim().length > 0)
       : [];
-    if (next.length === 0) return;
-
     const uniqueCandidates = Array.from(new Set(next));
     imagePathCandidatesByCallId.set(normalizedCallId, uniqueCandidates);
   }
@@ -2195,11 +2193,13 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
     const candidates = normalizedCallId ? (imagePathCandidatesByCallId.get(normalizedCallId) || []) : [];
     if (candidates[imageIndex]) return String(candidates[imageIndex] || '');
     if (candidates.length > 0) return String(candidates[candidates.length - 1] || '');
-    return latestImagePathCandidate();
+    // 已知调用没有图片路径时保留独立图片，避免把后续截屏挂到之前查看的文件上。
+    return imagePathCandidatesByCallId.has(normalizedCallId) ? '' : latestImagePathCandidate();
   }
 
   /** 用 ImageView 的实际路径补全 exec 参数里拼接出的路径。 */
-  function rememberExecImageView(turnId: string, value: unknown): void {
+  function rememberExecImageView(turnId: string, value: unknown, itemId?: string): void {
+    if (itemId && imagePathCandidatesByCallId.has(itemId)) return;
     if (typeof value !== 'string') return;
     let localPath = value;
     if (/^file:\/\//i.test(value)) {
@@ -2220,13 +2220,13 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         if (/^["'`]$/.test(quote || '') && ['/', '\\', quote].includes(call.literals[index - 1])) matches.push({ call, index });
       }
     }
-    if (matches.length !== 1) {
+    // 单一调用可直接使用实际查看路径。文件名出现的位置只用于恢复多图顺序。
+    const owner = matches[0]?.call || (calls.length === 1 ? calls[0] : undefined);
+    if (!owner || matches.some((match) => match.call !== owner)) {
       for (const call of calls) call.ambiguous = true;
       return;
     }
-    const { call, index } = matches[0];
-    if (call.paths.has(index)) call.ambiguous = true;
-    call.paths.set(index, localPath);
+    owner.views.push({ path: localPath, index: matches.length === 1 ? matches[0].index : -1 });
   }
 
   /**
@@ -2615,7 +2615,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         : null;
       const completedItemType = String(completedItem?.type || '').trim().toLowerCase();
       const fileChangeItem = completedItemType === 'filechange' ? completedItem : null;
-      if (completedItemType === 'imageview') rememberExecImageView(codexTurnId, completedItem.path);
+      if (completedItemType === 'imageview') rememberExecImageView(codexTurnId, completedItem.path, completedItem.id);
       if (completedItemType === 'commandexecution') {
         const commandCwd = normalizeCodexFileChangeCwd(completedItem?.cwd || obj.payload?.cwd);
         if (commandCwd) commandCwdByTurn.set(codexTurnId, commandCwd);
@@ -2828,7 +2828,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
             && callArguments.match(/\bimage\s*\(/g)?.length === 1
             && /\bimage\s*\(\s*[\w$]+\.value\.image_url\s*\)/.test(callArguments)
             && !/\.\s*(?:sort|reverse|toSorted|toReversed)\s*\(/.test(callArguments);
-          execImageCalls.set(src.call_id, { turnId: codexTurnId, literals: batch ?? callArguments, ordered, paths: new Map(), ambiguous: false });
+          execImageCalls.set(src.call_id, { turnId: codexTurnId, literals: batch ?? callArguments, ordered, views: [], ambiguous: false });
         }
         messages.push(withTurnId({ role: 'tool', content: [{ type: 'function_call', text, tags: ['function_call'] }] }, resolveCodexTurnId(obj, src, activeTurnId)));
       } else if (
@@ -2846,12 +2846,14 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           execImageCalls.delete(callId);
           const imageCount = execImages ? outputItems.filter(isCodexImageBlockLike).length : 0;
           // shortcut: 并行批次按静态输入数组顺序配图；日志提供输出路径后改用明确关联。
-          const orderedPaths = execImages && !execImages.ambiguous && execImages.paths.size === imageCount
-            && (imageCount === 1 || execImages.ordered)
-            ? [...execImages.paths].sort(([left], [right]) => left - right).map(([, localPath]) => localPath)
+          const views = execImages?.views || [];
+          const orderedPaths = execImages && !execImages.ambiguous && views.length === imageCount
+            && (imageCount === 1 || (execImages.ordered && views.every((view) => view.index >= 0)
+              && new Set(views.map((view) => view.index)).size === imageCount))
+            ? views.sort((left, right) => left.index - right.index).map((view) => view.path)
             : undefined;
           const legacyPaths = imagePathCandidatesByCallId.get(callId);
-          const execPaths = orderedPaths || (execImages && !execImages.ambiguous && execImages.paths.size === 0
+          const execPaths = orderedPaths || (execImages && !execImages.ambiguous && views.length === 0
             && legacyPaths?.length === imageCount ? legacyPaths : undefined);
           let imageIndex = 0;
           for (const item of outputItems) {
