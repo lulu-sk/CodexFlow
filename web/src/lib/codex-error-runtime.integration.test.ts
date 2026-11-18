@@ -350,6 +350,8 @@ describe("Claude 完成与 goal 续跑实际调用链", () => {
 function createRuntime(providerId = "codex") {
   let foreground = false;
   let screen = FINAL_SCREEN;
+  let screenRevision = 0;
+  const readScreen = vi.fn(() => ({ text: screen }));
   let programStatus: TerminalProgramStatus | null = null;
   let pendingOutput = false;
   let resizing = false;
@@ -428,7 +430,8 @@ function createRuntime(providerId = "codex") {
     applyPending: vi.fn(), showCompletionNotification: notify, t: (key: string) => key,
     tm: {
       readTerminalProgramStatus: () => programStatus,
-      readTerminalCursorTextSnapshot: () => ({ text: screen }),
+      getTerminalScreenRevision: () => screenRevision,
+      readTerminalCursorTextSnapshot: readScreen,
       hasPendingTerminalOutput: () => pendingOutput,
       isPtyResizeReplayWindowActive: () => resizing,
       sendTextAndEnter: send,
@@ -440,7 +443,8 @@ function createRuntime(providerId = "codex") {
     runtime, timers, histories, scans, handled, prefs, notify, send, probes, snapshots, chime, autoCommit, tabs, sessions, bindSession,
     claudeProbes, claudeCandidates, claudeFreshOutput,
     setForeground: (value: boolean) => { foreground = value; },
-    setScreen: (value: string) => { screen = value; },
+    readScreen,
+    setScreen: (value: string) => { screen = value; screenRevision++; },
     setProgramStatus: (state: TerminalProgramStatus["state"], message = "") => {
       programStatus = { state, app: "claude-code", id: "", message, receivedAt: Date.now() };
     },
@@ -452,6 +456,38 @@ function createRuntime(providerId = "codex") {
 describe("Codex 报错处理实际调用链", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it("静止 60 秒不重复读屏，密集输出合并读取，末帧无后续输出仍确认失败", async () => {
+    const ctx = createRuntime();
+    ctx.setScreen("› continue\n• Working (1s • esc to interrupt)\n› Ask Codex to do anything");
+    ctx.probes.current.tab = { startedAt: ctx.timers.current.tab.startedAt, probe: completion.createCodexTurnCompletionProbe("") };
+    ctx.runtime.checkCodexTurnCompletions();
+    for (let second = 0; second < 60; second++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      ctx.runtime.checkCodexTurnCompletions();
+    }
+    expect(ctx.readScreen).toHaveBeenCalledTimes(1);
+
+    ctx.setPendingOutput(true);
+    for (let update = 0; update < 100; update++) ctx.setScreen(`局部更新 ${update}`);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.readScreen).toHaveBeenCalledTimes(1);
+    ctx.setScreen(FINAL_SCREEN);
+    ctx.setPendingOutput(false);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.readScreen).toHaveBeenCalledTimes(2);
+    ctx.setResizing(true);
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.checkCodexTurnCompletions();
+    ctx.setResizing(false);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.timers.current.tab.status).toBe("working");
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.readScreen).toHaveBeenCalledTimes(4);
+    expect(ctx.timers.current.tab.status).toBe("failed");
+    expect(ctx.notify).toHaveBeenCalledTimes(1);
+  });
 
   it("相同输入连续遇到 429，终端只重画零散字符也能按轮次确认且只通知一次", async () => {
     const ctx = createRuntime();

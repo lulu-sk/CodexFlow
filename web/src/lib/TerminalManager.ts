@@ -549,6 +549,11 @@ export default class TerminalManager {
     return !!id && this.adapterHasPendingWriteWork(id);
   }
 
+  /** 获取当前适配器的屏幕版本，未提供版本时调用方仍可直接读屏。 */
+  getTerminalScreenRevision(tabId: string): number | undefined {
+    return this.adapters[tabId]?.getScreenRevision?.();
+  }
+
   /**
    * 读取指定终端光标附近的当前屏幕文本，用于判断 TUI 最终处于运行态还是可输入态。
    * @param tabId tab 标识

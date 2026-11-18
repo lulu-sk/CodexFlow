@@ -2008,7 +2008,12 @@ export default function CodexFlowManagerUI() {
   const agentTurnCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const completionSnapshotRef = useRef<Record<string, CompletionSnapshot>>({});
   const attentionSnapshotRef = useRef<Record<string, { preview: string; ts: number }>>({});
-  const codexTurnCompletionProbeByTabRef = useRef<Record<string, { startedAt: number; probe: CodexTurnCompletionProbe }>>({});
+  const codexTurnCompletionProbeByTabRef = useRef<Record<string, {
+    startedAt: number;
+    probe: CodexTurnCompletionProbe;
+    checkedRevision?: number;
+    detectionEnabled?: boolean;
+  }>>({});
   const claudeTurnProbeByTabRef = useRef<Record<string, ClaudeTurnProbe>>({});
   const claudeCompletionCandidateByTabRef = useRef<Record<string, { preview: string; source: CompletionEventSource }>>({});
   const claudeFreshOutputByTabRef = useRef<Record<string, boolean>>({});
@@ -3827,7 +3832,7 @@ export default function CodexFlowManagerUI() {
     return false;
   }, [agentTurnTimerByTab]);
 
-  /** 复用每秒读取的屏幕快照，分别确认本轮的失败或完成。 */
+  /** 每秒合并终端更新，只读取变化的屏幕或仍需稳定确认的候选。 */
   function checkCodexTurnCompletions(): void {
     for (const id of Object.keys(codexTurnCompletionProbeByTabRef.current)) {
       if (agentTurnTimerByTabRef.current[id]?.status !== "working")
@@ -3836,24 +3841,42 @@ export default function CodexFlowManagerUI() {
     if (!hasWorkingAgentTimer) return;
     for (const [id, timer] of Object.entries(agentTurnTimerByTabRef.current)) {
       if (timer.status !== "working" || resolveTabProviderId(id).toLowerCase() !== "codex") continue;
+      const existing = codexTurnCompletionProbeByTabRef.current[id];
+      const scan = codexErrorScanByTabRef.current[id];
+      if (tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)
+        || scan?.outputFrameState?.synchronized || scan?.outputFrameState?.historyReplay) {
+        if (existing) {
+          existing.checkedRevision = undefined;
+          delete existing.probe.candidate;
+          delete existing.probe.candidateSince;
+        }
+        continue;
+      }
+      const revision = tm.getTerminalScreenRevision(id);
+      const detectionEnabled = codexErrorHandlingPrefsRef.current.detectionEnabled;
+      if (revision !== undefined && existing?.startedAt === timer.startedAt
+        && existing.checkedRevision === revision && existing.detectionEnabled === detectionEnabled) continue;
       if (timer.reconnectAttempt || timer.reconnectErrorKind || timer.reconnectErrorMessage)
         scheduleCodexRuntimeScreenCheck(id);
       const snapshot = tm.readTerminalCursorTextSnapshot(id, { linesBefore: 256, linesAfter: 8, maxChars: CODEX_TURN_OUTPUT_MAX_LENGTH });
       const screenText = snapshot?.text || "";
-      const existing = codexTurnCompletionProbeByTabRef.current[id];
       if (!existing || existing.startedAt !== timer.startedAt) {
         codexTurnCompletionProbeByTabRef.current[id] = { startedAt: timer.startedAt, probe: createCodexTurnCompletionProbe(screenText) };
         continue;
       }
-      const scan = codexErrorScanByTabRef.current[id];
       const result = inspectCodexTurnCompletion(
         existing.probe,
         screenText,
         scan?.currentPrompt || "",
-        tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)
-          || !!scan?.outputFrameState?.synchronized || !!scan?.outputFrameState?.historyReplay,
+        false,
       );
       existing.probe = result.probe;
+      // 末帧后可能再也没有输出；候选仍需下一次稳定确认，其余静止画面可以跳过。
+      const awaitingConfirmation = result.probe.candidate && !result.failed;
+      const pendingErrorCheck = result.failed && detectionEnabled
+        && (scan?.pendingFinalScreenCheck || typeof scan?.pendingFinalErrorTimerId === "number");
+      existing.checkedRevision = snapshot && !awaitingConfirmation && !pendingErrorCheck ? revision : undefined;
+      existing.detectionEnabled = detectionEnabled;
       // 局部重绘可能从未输出完整错误文案；用本轮稳定的新错误块补入原有确认链路。
       if (result.failed && !scan?.pendingFinalScreenCheck)
         confirmCodexFinalErrorFromIdleScreen(id, screenText, "turn-screen");

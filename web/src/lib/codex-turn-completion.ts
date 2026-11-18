@@ -67,7 +67,7 @@ export function observeCodexTurnCompletionBoundary(
   currentPrompt: string,
   blocked: boolean,
 ): CodexTurnCompletionProbe {
-  if (currentPrompt && probe.boundaryPrompt === currentPrompt) return probe;
+  if (!currentPrompt || probe.boundaryPrompt === currentPrompt) return probe;
   if (blocked || isCodexHistoryBrowsingScreen(outputText)
     || !hasCodexCurrentTurnBoundary(outputText, currentPrompt)) return probe;
   return { ...probe, boundaryPrompt: currentPrompt };
@@ -85,8 +85,7 @@ export function inspectCodexTurnCompletion(
   const section = blocked ? null : readTurnEndSection(screenText);
   if (!section && !blocked && !isCodexHistoryBrowsingScreen(screenText) && hasLiveTurnActivity(screenText))
     probe = { ...probe, activityObserved: true };
-  const hasBoundary = hasCodexCurrentTurnBoundary(screenText, currentPrompt);
-  const belongsToTurn = section && (hasBoundary
+  const belongsToTurn = section && (hasCodexCurrentTurnBoundary(screenText, currentPrompt)
     ? isCodexTextAfterCurrentTurnBoundary(screenText, section.marker, currentPrompt)
     : probe.activityObserved || (currentPrompt && probe.boundaryPrompt === currentPrompt));
   if (!section || (section.text === probe.baseline && !probe.activityObserved) || !belongsToTurn)

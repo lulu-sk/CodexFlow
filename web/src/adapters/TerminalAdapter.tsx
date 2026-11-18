@@ -41,6 +41,8 @@ export type TerminalAdapterAPI = {
   resizeTo?: (size: { cols: number; rows: number }, source?: string) => { cols: number; rows: number };
   /** 判断是否仍有 PTY 输出等待写入 xterm。 */
   hasPendingWriteWork?: () => boolean;
+  /** 读取已解析的输出或尺寸变化版本，不读取缓冲区内容。 */
+  getScreenRevision?: () => number;
   /** 中文说明：读取当前滚动快照（用于标签切换/隐藏恢复滚动条位置）。 */
   getScrollSnapshot: () => TerminalScrollSnapshot | null;
   /** 中文说明：同步滚动条指示与缓冲区视图；传空则以当前视图执行一次“对齐修复”（不强制滚动内容）。 */
@@ -147,7 +149,13 @@ export type TerminalAdapterOptions = {
   getProviderId?: () => string;
 };
 
+// 不同适配器也使用不同版本，标签重绑终端后会重新读屏。
+let nextScreenRevision = 0;
+
 export function createTerminalAdapter(options?: TerminalAdapterOptions): TerminalAdapterAPI {
+  let screenRevision = ++nextScreenRevision;
+  /** xterm 完成解析或调整尺寸后，使旧的屏幕检查失效。 */
+  const markScreenChanged = () => { screenRevision = ++nextScreenRevision; };
   let programStatus: TerminalProgramStatus | null = null;
   // 调试辅助：统一配置（preload 注入只读缓存）
   const dbgEnabled = () => { try { return !!(globalThis as any).__cf_term_debug__; } catch { return false; } };
@@ -2655,6 +2663,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         // 高滚动缓存，避免频繁重绘导致的“伪影残留”误判
         scrollback: 10000,
       });
+      term.onWriteParsed(markScreenChanged);
+      term.onResize(markScreenChanged);
       // xterm 负责分片和终止符解析；回复能力探测后，Claude 才会开始上报状态。
       term.parser.registerOscHandler(7501, (payload) => {
         if (options?.getProviderId?.() !== "claude") return false;
@@ -3313,6 +3323,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       if (!term) ensure();
       return commitTerminalResize(size, source);
     },
+    getScreenRevision: () => screenRevision,
     hasPendingWriteWork: () => {
       return hasPendingTerminalWriteWork();
     },
