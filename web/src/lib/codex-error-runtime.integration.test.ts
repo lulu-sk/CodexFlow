@@ -28,7 +28,7 @@ const RUNTIME_NAMES = new Set([
   "rememberHandledCodexError", "resolveCodexReplayDecision", "settleCodexIdleWithoutFinalError",
   "shouldTrustCodexIdleScreenForCurrentTurn", "scheduleCodexPendingFinalIdleScreenCheck", "shouldTrustCodexRuntimeStatus",
   "scheduleCodexRuntimeScreenCheck",
-  "handleCodexCliErrorDetected", "handleCodexCliReconnectDetected", "confirmCodexPendingFinalErrorFromIdleScreen",
+  "handleCodexCliErrorDetected", "handleCodexCliReconnectDetected", "confirmCodexFinalErrorFromIdleScreen",
   "flushCodexPendingFinalError", "processCodexPtyErrorFrame", "processCodexPtyErrorChunk",
   "sendCodexAutoContinue", "sendCodexManualContinue", "scheduleCodexAutoContinue",
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
@@ -481,6 +481,35 @@ describe("Codex 报错处理实际调用链", () => {
     }
     expect(ctx.notify).toHaveBeenCalledTimes(3);
     expect(ctx.autoCommit).not.toHaveBeenCalled();
+  });
+
+  it("终端直接提交后相同的无编号 429 再次出现，只有真实活动后的最新画面触发一次自动继续", async () => {
+    const ctx = createRuntime();
+    const composer = "› Ask Codex to do anything";
+    const screen = `■ exceeded retry limit, last status: 429 Too Many Requests\n\n${composer}`;
+    ctx.setScreen(screen);
+    ctx.timers.current.tab.status = "failed";
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", notificationKind: "started" });
+    ctx.prefs.current.autoContinueEnabled = true;
+    ctx.runtime.checkCodexTurnCompletions();
+    await vi.advanceTimersByTimeAsync(1100);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.notify).not.toHaveBeenCalled();
+
+    ctx.setScreen(`• Working (1s • esc to interrupt)\n${composer}`);
+    ctx.runtime.checkCodexTurnCompletions();
+    for (const phase of ["history", "resize", "disabled", "latest"]) {
+      ctx.setScreen(phase === "history" ? `${screen}\nenter/esc latest` : screen);
+      ctx.setResizing(phase === "resize");
+      ctx.prefs.current.detectionEnabled = phase !== "disabled";
+      ctx.runtime.checkCodexTurnCompletions();
+      await vi.advanceTimersByTimeAsync(1100);
+      ctx.runtime.checkCodexTurnCompletions();
+      expect(ctx.notify).toHaveBeenCalledTimes(phase === "latest" ? 1 : 0);
+    }
+    expect(ctx.timers.current.tab).toMatchObject({ status: "failed", autoContinueAttempt: 1 });
+    await vi.advanceTimersByTimeAsync(5100);
+    expect(ctx.send).toHaveBeenCalledTimes(1);
   });
 
   it.each(["codex", "claude", "gemini", "grok"])("%s 等待回答通知保持任务运行，重复事件不重复提示", (providerId) => {

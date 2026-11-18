@@ -576,6 +576,7 @@ describe("codex-error-replay-guard（Codex 历史错误重放防护）", () => {
     "\n⚠ MCP startup incomplete",
     "\n■ 普通说明：错误已恢复。",
     "\n─ Worked for 1s ─",
+    "\nWorked for 16s · 10:00",
     "\n\n已恢复并完成检查。",
   ])("多行错误之后的新事件仍不能确认为失败：%s", (laterText) => {
     const screen = `› continue\n■ unexpected status 502 Bad Gateway: upstream unavailable, request\nid: sample-request${laterText}\n\n› Ask Codex to do anything`;

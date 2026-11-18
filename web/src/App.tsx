@@ -3827,7 +3827,7 @@ export default function CodexFlowManagerUI() {
     return false;
   }, [agentTurnTimerByTab]);
 
-  /** 在本轮完成画面稳定后补齐计时和通知，沿用统一完成事件处理。 */
+  /** 复用每秒读取的屏幕快照，分别确认本轮的失败或完成。 */
   function checkCodexTurnCompletions(): void {
     for (const id of Object.keys(codexTurnCompletionProbeByTabRef.current)) {
       if (agentTurnTimerByTabRef.current[id]?.status !== "working")
@@ -3855,13 +3855,8 @@ export default function CodexFlowManagerUI() {
       );
       existing.probe = result.probe;
       // 局部重绘可能从未输出完整错误文案；用本轮稳定的新错误块补入原有确认链路。
-      if (result.finalErrorBlock && codexErrorHandlingPrefsRef.current.detectionEnabled
-        && !scan?.pendingFinalScreenCheck && typeof scan?.pendingFinalErrorTimerId !== "number") {
-        const ptyId = ptyByTabRef.current[id];
-        if (ptyId) processCodexPtyErrorFrame(ptyId, result.finalErrorBlock, {
-          text: result.finalErrorBlock, synchronized: true, historyReplay: false,
-        });
-      }
+      if (result.failed && !scan?.pendingFinalScreenCheck)
+        confirmCodexFinalErrorFromIdleScreen(id, screenText, "turn-screen");
       if (!result.completed) continue;
       // 兜底先结束计时后，迟到的新通知不能被上一轮相同文案误去重。
       if ((completionSnapshotRef.current[id]?.ts ?? Infinity) < timer.startedAt)
@@ -4875,10 +4870,8 @@ export default function CodexFlowManagerUI() {
           retry(attempt, screenText, nextStableScreenChecks);
           return;
         }
-        if (classifyCodexFinalErrorOnIdleScreen(screenText, state.currentPrompt || "")) {
-          confirmCodexPendingFinalErrorFromIdleScreen(id, errorKey, screenText, "xterm-screen");
+        if (confirmCodexFinalErrorFromIdleScreen(id, screenText, "xterm-screen", errorKey))
           return;
-        }
         settleCodexIdleWithoutFinalError(id, "idle-screen-without-final-error", errorKey);
         notifyLog(`codexError.pendingFinal.screen.drop tab=${id} turn=${state.turn} kind=${state.pendingFinalError.kind} screen=composer trusted=1 errorVisible=0`);
         return;
@@ -5060,69 +5053,52 @@ export default function CodexFlowManagerUI() {
   }
 
   /**
-   * 当前 xterm 屏幕同时显示最终错误与可输入提示时，以屏幕上的真实错误确认本轮新失败。
+   * 按稳定屏幕处理本轮错误。返回 true 表示已识别错误，包括已按回放规则压制的情况。
    */
-  function confirmCodexPendingFinalErrorFromIdleScreen(
+  function confirmCodexFinalErrorFromIdleScreen(
     tabId: string,
-    errorKey: string,
     screenText: string,
     source: string,
-  ): void {
+    errorKey?: string,
+  ): boolean {
     const id = String(tabId || "").trim();
-    if (!id || !errorKey || !screenText) return;
-    if (!codexErrorHandlingPrefsRef.current.detectionEnabled) return;
+    if (!id || !screenText || !codexErrorHandlingPrefsRef.current.detectionEnabled) return false;
     const state = codexErrorScanByTabRef.current[id];
-    const pendingClassification = state?.pendingFinalError;
-    const screenClassification = classifyCodexFinalErrorOnIdleScreen(
-      screenText,
-      state?.currentPrompt || "",
-    );
-    if (
-      !state ||
-      state.pendingFinalErrorKey !== errorKey ||
-      pendingClassification?.phase !== "final" ||
-      typeof state.pendingFinalErrorTimerId === "number" ||
-      !screenClassification
-    ) return;
-
-    const confirmedErrorKey = buildCodexCliErrorKey(screenClassification);
     const ptyId = ptyByTabRef.current[id];
-    const decision = ptyId
-      ? resolveCodexReplayDecision(
-        id,
-        ptyId,
-        screenClassification,
-        {
-          historyReplay: !!state.pendingFinalErrorHistoryReplay,
-          synchronized: !!state.pendingFinalErrorSynchronized,
-        },
-        `${state.pendingFinalErrorOutputText || ""}\n${screenText}`,
-        undefined,
-        true,
-      )
-      : "allow";
+    if (!state || !ptyId || typeof state.pendingFinalErrorTimerId === "number"
+      || (errorKey && (state.pendingFinalErrorKey !== errorKey || state.pendingFinalError?.phase !== "final"))) return false;
+    const screenClassification = classifyCodexFinalErrorOnIdleScreen(screenText, state.currentPrompt || "");
+    if (!screenClassification) return false;
+    const confirmedErrorKey = buildCodexCliErrorKey(screenClassification);
+    const decision = resolveCodexReplayDecision(id, ptyId, screenClassification, {
+      historyReplay: !!errorKey && !!state.pendingFinalErrorHistoryReplay,
+      synchronized: !errorKey || !!state.pendingFinalErrorSynchronized,
+    }, errorKey ? `${state.pendingFinalErrorOutputText || ""}\n${screenText}` : screenText, undefined, true);
     if (decision !== "allow") {
-      if (shouldTrustCodexIdleScreenForCurrentTurn(id, state, screenText))
-        settleCodexIdleWithoutFinalError(id, "idle-final-error-suppressed", errorKey);
-      else
-        scheduleCodexPendingFinalIdleScreenCheck(id, errorKey);
+      if (errorKey) {
+        if (shouldTrustCodexIdleScreenForCurrentTurn(id, state, screenText))
+          settleCodexIdleWithoutFinalError(id, "idle-final-error-suppressed", errorKey);
+        else
+          scheduleCodexPendingFinalIdleScreenCheck(id, errorKey);
+      }
       notifyLog(`codexError.pendingFinal.screen.suppress tab=${id} turn=${state.turn} kind=${screenClassification.kind} source=${source} decision=${decision}`);
-      return;
+      return true;
     }
 
     const timerState = agentTurnTimerByTabRef.current[id];
     if (!timerState || timerState.status !== "working") {
       codexErrorScanByTabRef.current[id] = clearCodexPendingFinalErrorState(state);
       notifyLog(`codexError.pendingFinal.screen.drop tab=${id} turn=${state.turn} kind=${screenClassification.kind} source=${source} reason=not-working`);
-      return;
+      return true;
     }
     codexErrorScanByTabRef.current[id] = {
       ...clearCodexPendingFinalErrorState(state),
       lastFinalErrorKey: confirmedErrorKey,
     };
     clearAgentTurnReconnecting(id, "idle-final-error-screen");
-    notifyLog(`codexError.pendingFinal.screen.confirm tab=${id} turn=${state.turn} kind=${screenClassification.kind} candidateKind=${pendingClassification.kind} source=${source}`);
+    notifyLog(`codexError.pendingFinal.screen.confirm tab=${id} turn=${state.turn} kind=${screenClassification.kind} source=${source}`);
     handleCodexCliErrorDetected(id, screenClassification, confirmedErrorKey);
+    return true;
   }
 
   /**

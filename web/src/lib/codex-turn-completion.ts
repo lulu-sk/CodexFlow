@@ -34,7 +34,8 @@ function readTurnEndSection(screenText: string): { text: string; marker: string;
   const beforeComposer = text.slice(0, composer.index);
   const lines = beforeComposer.split("\n");
   const errorBlock = readCodexFinalErrorBlock(lines);
-  if (errorBlock) return { text: errorBlock, marker: errorBlock, failed: true };
+  // 终端改变列宽可能拆开同一个单词；忽略折行空白，保留请求编号来区分新错误。
+  if (errorBlock) return { text: errorBlock.replace(/\s+/gu, ""), marker: errorBlock, failed: true };
   let markerIndex = -1;
   let legacy = false;
   for (let index = 0; index < lines.length; index += 1) {
@@ -79,16 +80,16 @@ export function inspectCodexTurnCompletion(
   currentPrompt: string,
   blocked: boolean,
   now = Date.now(),
-): { probe: CodexTurnCompletionProbe; completed: boolean; finalErrorBlock?: string } {
+): { probe: CodexTurnCompletionProbe; completed: boolean; failed?: boolean } {
   probe = observeCodexTurnCompletionBoundary(probe, screenText, currentPrompt, blocked);
-  if (!blocked && !isCodexHistoryBrowsingScreen(screenText) && hasLiveTurnActivity(screenText))
-    probe = { ...probe, activityObserved: true };
   const section = blocked ? null : readTurnEndSection(screenText);
+  if (!section && !blocked && !isCodexHistoryBrowsingScreen(screenText) && hasLiveTurnActivity(screenText))
+    probe = { ...probe, activityObserved: true };
   const hasBoundary = hasCodexCurrentTurnBoundary(screenText, currentPrompt);
   const belongsToTurn = section && (hasBoundary
     ? isCodexTextAfterCurrentTurnBoundary(screenText, section.marker, currentPrompt)
     : probe.activityObserved || (currentPrompt && probe.boundaryPrompt === currentPrompt));
-  if (!section || (section.text === probe.baseline && (section.failed || !probe.activityObserved)) || !belongsToTurn)
+  if (!section || (section.text === probe.baseline && !probe.activityObserved) || !belongsToTurn)
     return {
       probe: { baseline: probe.baseline, boundaryPrompt: probe.boundaryPrompt, activityObserved: probe.activityObserved },
       completed: false,
@@ -101,6 +102,6 @@ export function inspectCodexTurnCompletion(
       candidateSince: probe.candidate === section.text ? probe.candidateSince : now,
     },
     completed: stable && !section.failed,
-    finalErrorBlock: stable && section.failed ? section.text : undefined,
+    failed: stable && section.failed,
   };
 }

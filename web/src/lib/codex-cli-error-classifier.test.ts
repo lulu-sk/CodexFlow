@@ -546,6 +546,7 @@ describe("codex-cli-error-classifier（Codex TUI 错误识别）", () => {
     ["Fatal error: unable to resume thread", "fatal", false],
     ["turn aborted. Something went wrong? Hit `/feedback` to report the issue.", "fatal", false],
     ["exceeded retry limit, last status: 504 Gateway Timeout", "unknownHttp", false],
+    ["exceeded retry limit, last status: 504 Gateway Timeout, request id: sample-429-id", "unknownHttp", false],
     ["exceeded retry limit, last status: 500 Internal Server Error", "unknownHttp", false],
   ] as const)("识别上游错误 %s", (message, kind, retryable) => {
     const result = classifyCodexCliErrorText(`■ ${message}`);

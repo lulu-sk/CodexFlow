@@ -111,7 +111,7 @@ const CODEX_CLI_ERROR_RULES: CodexCliErrorRule[] = [
   {
     kind: "rateLimited",
     severity: "temporary",
-    pattern: /(?:exceeded retry limit[\s\S]{0,240}?(?:429(?:\s+Too Many Requests)?|Too Many Requests)|429\s+Too Many Requests|Too Many Requests|rate limit exceeded)/i,
+    pattern: /(?:exceeded retry limit[,:]?\s*(?:last status:\s*)?429\b(?:\s+Too Many Requests)?|429\s+Too Many Requests|Too Many Requests|rate limit exceeded)/i,
   },
   {
     kind: "networkStream",
@@ -161,7 +161,7 @@ const EXPLICIT_FINAL_ERROR_PATTERN =
 const SOURCE_LOCATION_LINE_PATTERN = /^(?:(?:[A-Za-z]:)?[./\\\w@ -]+\.(?:ts|tsx|js|jsx|json|cjs|mjs|md|css|scss|html|yml|yaml|txt|cs|shader|uxml|uss):\d+(?::\d+)?:)/i;
 const SOURCE_LITERAL_LINE_PATTERN = /\b(?:pattern|text|kind|matchedText|label|expect|toBe|toContain)\s*[:(=]/i;
 const CODEX_ADDITIONAL_FINAL_HISTORY_LINE_PATTERN = /^(?:Quota exceeded|To use Codex with your ChatGPT plan, upgrade to Plus|shared rollout token budget exhausted|Flex capacity unavailable|request timed out|Codex ran out of room in the model['’]s context window|Your access token could not be refreshed|Your refresh token has already been used to generate a new access token|Failed to refresh token|401\s+Unauthorized|internal error; agent loop died unexpectedly|Fatal error:|turn aborted\. Something went wrong\?)/i;
-const CODEX_TRANSCRIPT_EVENT_LINE_PATTERN = /^[^\S\n]*(?:[›•●◦■▪⚠─]|(?:Working|Compacting context)\s*\(|Reconnecting\.\.\.\s+\d+\/\d+)/iu;
+const CODEX_TRANSCRIPT_EVENT_LINE_PATTERN = /^[^\S\n]*(?:[›•●◦■▪⚠─]|Worked for\b|(?:Working|Compacting context)\s*\(|Reconnecting\.\.\.\s+\d+\/\d+)/iu;
 const CODEX_BACKGROUND_TERMINALS_FOOTER_PATTERN = /^[^\S\n]*[1-9]\d* background terminals? running · \/ps to view · \/stop to close[^\S\n]*$/u;
 const CODEX_PRIMARY_BLOCKING_ERROR_PATTERN = new RegExp(
   "^(?:[■▪⚠][\\ufe0e\\ufe0f]?\\s*)?(?:Error running remote compact task:\\s*)?(?:"
@@ -467,7 +467,7 @@ export function detectCodexCliRuntimeStatusOnScreen(input: string): CodexCliRunt
     return null;
   const followingLines = area.slice(latest.index).split("\n").slice(1);
   if (followingLines.some((line) => CODEX_TRANSCRIPT_EVENT_LINE_PATTERN.test(line)
-    || /^[^\S\n]*(?:Worked for\b|```)/u.test(line))) return null;
+    || /^[^\S\n]*```/u.test(line))) return null;
   return detectCodexCliRuntimeStatusText(area);
 }
 
