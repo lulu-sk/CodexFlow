@@ -1177,7 +1177,7 @@ export interface AntigravityAPI {
 }
 
 export interface GrokAPI {
-  getUsage(): Promise<{ ok: boolean; snapshot?: GrokUsageSnapshot; error?: string }>;
+  getUsage(): Promise<{ ok: boolean; snapshot?: GrokUsageSnapshot; apiKey?: boolean; error?: string }>;
 }
 
 export type ProjectPreferredIde = BuiltinIdeId;
@@ -1448,6 +1448,9 @@ declare global {
       storage: StorageAPI;
       utils: UtilsAPI;
       i18n: I18nAPI;
+      providers: {
+        getUsageAuth(providerId: "codex" | "claude" | "gemini" | "antigravity"): Promise<{ ok: boolean; apiKey?: boolean }>;
+      };
       codex: CodexAPI;
       claude: ClaudeAPI;
       gemini: GeminiAPI;

@@ -6,6 +6,7 @@
   "saving": "Saving…",
   "open": "Open",
   "refresh": "Refresh",
+  "apiKeyMode": "API key mode",
   "close": "Close",
   "done": "Done",
   "failed": "Failed",
@@ -191,6 +192,7 @@
   },
   "antigravityKeys": {
     "official": "Official sign-in",
+    "cliDefault": "Use CLI configuration",
     "sectionTitle": "Sign-in for new terminals",
     "manage": "Manage",
     "dialogTitle": "Antigravity API Keys",
