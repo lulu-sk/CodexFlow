@@ -583,7 +583,7 @@ export class PTYManager {
       });
     } else if (termMode === 'windows' || termMode === 'pwsh' || termMode === 'cmd') {
       // Windows 本地终端（Windows PowerShell / PowerShell 7 / CMD）
-      const resolved = resolveWindowsShell(termMode === 'pwsh' ? 'pwsh' : termMode === 'cmd' ? 'cmd' : 'windows');
+      const resolved = await resolveWindowsShell(termMode);
       const shell = resolved.command;
       const args: string[] = termMode === 'cmd' ? ['/d', '/v:off'] : ['-NoLogo'];
       const cwd = winPath && winPath.trim().length > 0 ? winPath : undefined;
@@ -633,7 +633,7 @@ export class PTYManager {
         dlog(`[pty] WSL ConPTY backend=${wslPty.backend} host=isolated`);
       } catch (error: any) {
         env = await prepareEnvironment(await refreshWindowsEnvironment({ ...(opts.baseEnvironment ?? process.env) }), 'windows');
-        const resolved = resolveWindowsShell('windows');
+        const resolved = await resolveWindowsShell('windows');
         termMode = 'windows';
         fallbackReason = 'wsl_spawn_failed';
         startupNotice = `CodexFlow: WSL 环境不可用，已切换到 PowerShell。${error?.message ? ` (${String(error.message)})` : ""}\r\n`;

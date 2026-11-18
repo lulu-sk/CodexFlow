@@ -415,7 +415,8 @@ export async function resolveVisibleRuntimeEnv(input: RuntimeEnvInput): Promise<
     };
   }
 
-  if (requestedTerminal === "pwsh" && !(await hasPwsh())) {
+  // 探测失败时保留已选环境，只有确认缺失才允许把回退写入设置。
+  if (requestedTerminal === "pwsh" && !(await hasPwsh().catch(() => true))) {
     return {
       terminal: "windows",
       distro: requestedDistro,

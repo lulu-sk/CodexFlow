@@ -2,10 +2,10 @@ import os from "node:os";
 import { execFile } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { refreshWindowsEnvironment } from "./windowsPathEnvironment";
-import { resolveWindowsShell } from "./shells.js";
+import { getKnownPwshExecutable } from "./shells.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
-vi.mock("./shells.js", () => ({ resolveWindowsShell: vi.fn() }));
+vi.mock("./shells.js", () => ({ getKnownPwshExecutable: vi.fn() }));
 
 /**
  * 模拟注册表只读查询返回的路径，沿用既有路径回归用例。
@@ -21,7 +21,7 @@ function mockPaths(paths: unknown, prefix = ""): void {
 beforeEach(() => {
   vi.spyOn(os, "platform").mockReturnValue("win32");
   vi.mocked(execFile).mockReset();
-  vi.mocked(resolveWindowsShell).mockReturnValue({ command: "pwsh.exe", kind: "pwsh" });
+  vi.mocked(getKnownPwshExecutable).mockReturnValue("pwsh.exe");
 });
 
 afterEach(() => { vi.restoreAllMocks(); });
@@ -45,11 +45,11 @@ describe("Windows 子进程环境刷新", () => {
     mockPaths([null, "X:\\New"]);
     expect((await refreshWindowsEnvironment({})).Path).toBe("X:\\New");
     expect(execFile).toHaveBeenCalledTimes(1);
-    expect(resolveWindowsShell).not.toHaveBeenCalled();
+    expect(getKnownPwshExecutable).not.toHaveBeenCalled();
   });
 
   it("探测缓存尚未就绪时仍能通过 PATH 使用非默认目录的 PowerShell 7", async () => {
-    vi.mocked(resolveWindowsShell).mockReturnValue({ command: "powershell.exe", kind: "powershell" });
+    vi.mocked(getKnownPwshExecutable).mockReturnValue(null);
     mockPaths([null, "X:\\New"]);
     vi.mocked(execFile).mockImplementationOnce(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
       callback(null, "invalid helper output");
@@ -60,7 +60,6 @@ describe("Windows 子进程环境刷新", () => {
   });
 
   it("PowerShell 7 启动失败或输出无效时使用剩余预算回退", async () => {
-    vi.mocked(resolveWindowsShell).mockReturnValue({ command: "pwsh.exe", kind: "pwsh" });
     let now = 10000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     for (const error of [new Error("missing executable"), null]) {
@@ -82,7 +81,6 @@ describe("Windows 子进程环境刷新", () => {
   });
 
   it("首选查询耗尽预算后不再叠加一次超时", async () => {
-    vi.mocked(resolveWindowsShell).mockReturnValue({ command: "pwsh.exe", kind: "pwsh" });
     let now = 10000;
     vi.spyOn(Date, "now").mockImplementation(() => now);
     vi.mocked(execFile).mockImplementation(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {

@@ -19,7 +19,9 @@ it("只在进入对应设置栏目时探测，并在本次打开期间复用目�
   const sessionRoots = vi.fn().mockResolvedValue([]);
   const listDistros = vi.fn().mockResolvedValue({ ok: true, distros: ["Ubuntu"] });
   const getHomeDir = vi.fn().mockResolvedValue({ ok: false });
-  const detectPwsh = vi.fn().mockResolvedValue({ ok: true, available: false });
+  const detectPwsh = vi.fn()
+    .mockResolvedValueOnce({ ok: false, error: "timeout" })
+    .mockResolvedValue({ ok: true, available: true, path: "pwsh.exe" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("host", { storage, settings: { sessionRoots }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh } });
   const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
@@ -47,8 +49,11 @@ it("只在进入对应设置栏目时探测，并在本次打开期间复用目�
     await selectSection("providers");
     expect(listDistros).toHaveBeenCalledOnce();
     expect(detectPwsh).toHaveBeenCalledOnce();
+    expect(document.body.textContent).toContain("settings:terminalMode.pwshUnknown");
     await selectSection("gitWorktree");
     expect(getHomeDir).toHaveBeenCalledOnce();
+    await selectSection("providers");
+    expect(document.body.textContent).toContain("settings:terminalMode.pwshDetected");
     for (const probe of [...Object.values(storage), sessionRoots]) expect(probe).not.toHaveBeenCalled();
 
     await selectSection("data");

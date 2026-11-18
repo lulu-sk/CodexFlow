@@ -85,6 +85,12 @@ describe("resolveVisibleRuntimeEnv", () => {
     expect(result.changed).toBe(true);
     expect(result.reason).toBe("pwsh_unavailable");
   });
+
+  it("PowerShell 7 探测超时时保留所选环境", async () => {
+    mockedWsl.listDistrosAsync.mockResolvedValue([]);
+    mockedHasPwsh.mockRejectedValueOnce(new Error("timeout"));
+    expect(await resolveVisibleRuntimeEnv({ terminal: "pwsh" })).toMatchObject({ terminal: "pwsh", changed: false });
+  });
 });
 
 describe("extractRuntimeCliName", () => {

@@ -28,21 +28,22 @@ export function quoteWindowsNativeArgument(value: string): string {
 }
 
 const PWSH_CACHE_TTL_MS = 10_000;
+const PWSH_RETRY_DELAY_MS = 2_000;
 const PWSH_CANDIDATES = [
-  "pwsh.exe",
   "C:\\Program Files\\PowerShell\\7\\pwsh.exe",
   "C:\\Program Files\\PowerShell\\7-preview\\pwsh.exe",
 ];
 let cachedPwsh: string | null = null;
 let cachedPwshCheckedAt = 0;
 let pwshRefreshPromise: Promise<string | null> | null = null;
+let lastPwshFailure: { error: unknown; retryAt: number } | null = null;
 
 async function execFileAsync(file: string, args: string[]): Promise<string> {
   return await new Promise((resolve, reject) => {
     execFile(
       file,
       args,
-      { encoding: "utf8", timeout: 1_500 },
+      { encoding: "utf8", windowsHide: true, timeout: 1_500 },
       (err, stdout) => {
         if (err) return reject(err);
         resolve(String(stdout || ""));
@@ -61,10 +62,12 @@ function cacheFresh(): boolean {
   return cachedPwshCheckedAt > 0 && Date.now() - cachedPwshCheckedAt < PWSH_CACHE_TTL_MS;
 }
 
-function tryFastLocalPwsh(): string | null {
+/** 为有独立超时预算的调用方提供已知路径，不启动额外进程。 */
+export function getKnownPwshExecutable(): string | null {
+  if (cacheFresh()) return cachedPwsh;
   for (const candidate of PWSH_CANDIDATES) {
     try {
-      if (candidate.includes("\\") && fs.existsSync(candidate)) {
+      if (fs.existsSync(candidate)) {
         return setPwshCache(candidate);
       }
     } catch {}
@@ -74,20 +77,21 @@ function tryFastLocalPwsh(): string | null {
 
 async function refreshPwshCache(): Promise<string | null> {
   if (pwshRefreshPromise) return pwshRefreshPromise;
+  if (lastPwshFailure && Date.now() < lastPwshFailure.retryAt) throw lastPwshFailure.error;
+  lastPwshFailure = null;
   pwshRefreshPromise = (async () => {
-    const fast = tryFastLocalPwsh();
-    if (fast) return fast;
-    for (const candidate of PWSH_CANDIDATES) {
-      try {
-        const out = await execFileAsync("where.exe", [candidate]);
-        const hit = out
-          .split(/\r?\n/)
-          .map((s) => s.trim())
-          .find((s) => !!s);
-        if (hit) return setPwshCache(hit);
-      } catch {}
+    try {
+      const out = await execFileAsync("where.exe", ["pwsh.exe"]);
+      const hit = out.split(/\r?\n/).map((s) => s.trim()).find(Boolean);
+      if (hit) return setPwshCache(hit);
+      throw new Error("where.exe returned no path for pwsh.exe");
+    } catch (error) {
+      // where 只有正常退出且返回 1 才表示未找到；超时或启动失败留给下次重试。
+      const failure = error as { code?: number; killed?: boolean; signal?: string };
+      if (failure.code === 1 && !failure.killed && !failure.signal) return setPwshCache(null);
+      lastPwshFailure = { error, retryAt: Date.now() + PWSH_RETRY_DELAY_MS };
+      throw error;
     }
-    return setPwshCache(null);
   })().finally(() => {
     pwshRefreshPromise = null;
   });
@@ -97,7 +101,7 @@ async function refreshPwshCache(): Promise<string | null> {
 export async function detectPwshExecutable(): Promise<string | null> {
   if (process.platform !== "win32") return null;
   if (cacheFresh()) return cachedPwsh;
-  const fast = tryFastLocalPwsh();
+  const fast = getKnownPwshExecutable();
   if (fast) return fast;
   return await refreshPwshCache();
 }
@@ -111,22 +115,19 @@ export async function hasPwsh(): Promise<boolean> {
  * 选择当前平台可见的 Windows 终端环境。
  */
 export async function pickVisibleWindowsTerminalMode(): Promise<TerminalMode> {
-  if (process.platform === "win32" && await hasPwsh())
+  if (process.platform === "win32" && await hasPwsh().catch(() => false))
     return "pwsh";
   return "windows";
 }
 
-export function resolveWindowsShell(mode: "windows" | "pwsh" | "cmd"): WindowsShellResolution {
+/** 启动前等待路径查询；探测没有结论时按用户选择直接启动 pwsh.exe。 */
+export async function resolveWindowsShell(mode: "windows" | "pwsh" | "cmd"): Promise<WindowsShellResolution> {
   if (mode === "cmd") {
     return { command: "cmd.exe", kind: "cmd" };
   }
   if (mode === "pwsh") {
-    const fast = cacheFresh() ? cachedPwsh : tryFastLocalPwsh();
-    if (fast) return { command: fast, kind: "pwsh" };
-    if (!cacheFresh()) {
-      // 异步刷新，避免阻塞主线程；结果用于后续调用
-      void detectPwshExecutable();
-    }
+    const command = await detectPwshExecutable().catch(() => "pwsh.exe");
+    if (command) return { command, kind: "pwsh" };
   }
   return { command: "powershell.exe", kind: "powershell" };
 }
