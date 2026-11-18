@@ -608,7 +608,7 @@ type HistoryListCacheEntry = {
   savedAt: number;
 };
 
-// 合并 Codex 轮次与 Claude 上下文解析变更，避免复用任一分支生成的不完整缓存。
+// 图片与查看事件重新配对后，旧缓存也需从会话重建。
 const PARSER_VERSION = 'v25';
 const CACHE_SCHEMA_VERSION = '3';
 
@@ -2190,16 +2190,16 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
    */
   function resolveImagePathHintForCallOutput(callId: string, imageIndex: number): string {
     const normalizedCallId = String(callId || '').trim();
-    const candidates = normalizedCallId ? (imagePathCandidatesByCallId.get(normalizedCallId) || []) : [];
+    const candidates = imagePathCandidatesByCallId.get(normalizedCallId);
+    if (!candidates) return latestImagePathCandidate();
     if (candidates[imageIndex]) return String(candidates[imageIndex] || '');
     if (candidates.length > 0) return String(candidates[candidates.length - 1] || '');
     // 已知调用没有图片路径时保留独立图片，避免把后续截屏挂到之前查看的文件上。
-    return imagePathCandidatesByCallId.has(normalizedCallId) ? '' : latestImagePathCandidate();
+    return '';
   }
 
   /** 用 ImageView 的实际路径补全 exec 参数里拼接出的路径。 */
   function rememberExecImageView(turnId: string, value: unknown, itemId?: string): void {
-    if (itemId && imagePathCandidatesByCallId.has(itemId)) return;
     if (typeof value !== 'string') return;
     let localPath = value;
     if (/^file:\/\//i.test(value)) {
@@ -2212,7 +2212,12 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
     }
     const name = path.win32.basename(localPath);
     if (!name) return;
-    const calls = [...execImageCalls.values()].filter((call) => call.turnId === turnId);
+    const direct = itemId ? execImageCalls.get(itemId) : undefined;
+    if (!direct && itemId && imagePathCandidatesByCallId.has(itemId)) {
+      imagePathCandidatesByCallId.set(itemId, [localPath]);
+      return;
+    }
+    const calls = direct ? [direct] : [...execImageCalls.values()].filter((call) => call.turnId === turnId);
     const matches: { call: typeof calls[number]; index: number }[] = [];
     for (const call of calls) {
       for (let index = call.literals.indexOf(name); index >= 0; index = call.literals.indexOf(name, index + name.length)) {
@@ -2866,6 +2871,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
               imageIndex += 1;
             }
           }
+          imagePathCandidatesByCallId.delete(callId);
         } catch {}
         let out = '';
         try {

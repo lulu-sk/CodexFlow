@@ -813,6 +813,49 @@ describe("electron/history.readHistoryFile", () => {
     expect(collectTexts(parsed.messages).join("\n")).not.toContain("base64,QkJC");
   });
 
+  it.each([
+    "await tools.exec_command({ cmd: \"stat '/home/example/deleted.png'\" }); image((await tools.view_image({ path: '/home/example/deleted.png' })).image_url)",
+    "image((await tools.view_image({ path: load('selectedPath') })).image_url)",
+  ])("单次查看按实际事件恢复图片，后续截屏不会继承同一路径", async (input) => {
+    const localPath = "/home/example/deleted.png";
+    const dataUrl = "data:image/png;base64,QUFB";
+    const screenshot = "data:image/png;base64,QkJC";
+    const filePath = await createHistoryJsonlFile([
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: localPath }] } },
+      { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "view", input } },
+      { type: "response_item", payload: { type: "function_call", name: "view_image", call_id: "direct", arguments: JSON.stringify({ path: "other/deleted.png" }) } },
+      { type: "event_msg", payload: { type: "item_completed", turn_id: "turn", item: { type: "ImageView", id: "direct", path: "file:///home/other/deleted.png" } } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "direct", output: [{ type: "input_image", image_url: "data:image/png;base64,Q0ND" }] } },
+      { type: "event_msg", payload: { type: "item_completed", turn_id: "turn", item: { type: "ImageView", id: "inner", path: `file://${localPath}` } } },
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "view", output: [{ type: "input_image", image_url: dataUrl }] } },
+      { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "capture", input: "image(await capture())" } },
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "capture", output: [{ type: "input_image", image_url: screenshot }] } },
+    ]);
+    const parsed = await readHistoryFile(filePath, { cache: false, maxLines: 0 });
+    const images = parsed.messages.flatMap((message) => message.content).filter((item) => item.type === "image");
+    expect(images.map((image) => [image.localPath, image.fallbackSrc || image.src])).toEqual([
+      ["/home/other/deleted.png", "data:image/png;base64,Q0ND"], [localPath, dataUrl], [undefined, screenshot],
+    ]);
+  });
+
+  it("单次查看的路径规则不会给输出顺序不明的多张图片强行配对", async () => {
+    const urls = ["data:image/png;base64,QUFB", "data:image/png;base64,QkJC"];
+    const filePath = await createHistoryJsonlFile([
+      { type: "event_msg", payload: { type: "task_started", turn_id: "turn" } },
+      { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: "batch",
+        input: "for (const path of load('paths')) image((await tools.view_image({path})).image_url)" } },
+      ...["first", "second"].map((dir) => ({ type: "event_msg", payload: { type: "item_completed", turn_id: "turn",
+        item: { type: "ImageView", path: `file:///home/${dir}/screen.png` } } })),
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: "batch",
+        output: urls.map((image_url) => ({ type: "input_image", image_url })) } },
+    ]);
+    const parsed = await readHistoryFile(filePath, { cache: false, maxLines: 0 });
+    const images = parsed.messages.flatMap((message) => message.content).filter((item) => item.type === "image");
+    expect(images.map((image) => image.localPath)).toEqual([undefined, undefined]);
+    expect(images.map((image) => image.src)).toEqual(urls);
+  });
+
   it("会把重复的 event_msg.user_message 合并到上一条等价 user 消息，避免详情块重复", async () => {
     const localImagePath = await createTempImageFile("history-image-merged.png");
     const wslImagePath = toWslImagePath(localImagePath);

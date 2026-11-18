@@ -185,6 +185,12 @@ describe("历史正文索引兼容", () => {
         assert.equal(current.resource(fallback.pathname.slice(1)).pointer, JSON.stringify(["payload", "output", String(index), "image_url"]));
         assert.ok(!JSON.stringify(query).includes(images[index]));
       }
+      for (const filteredArgs of [{ ...args, search: "查看图片" }, { ...args, filter: { input_text: true } }]) {
+        const filtered = current.query(filteredArgs, "capability");
+        const visible = [...filtered.inlineImages.matchesByTextItemKey.values()].flat();
+        assert.deepEqual(visible.map((match) => match.image.fallbackSrc), [matches[0].image.fallbackSrc]);
+        assert.ok(filtered.views.every((view) => view.message.role === "user"));
+      }
     }
     const query = store.query(args, "capability");
     const match = [...query.inlineImages.matchesByTextItemKey.values()].flat()[0];
