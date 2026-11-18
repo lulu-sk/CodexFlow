@@ -135,8 +135,10 @@ export function resolveHistoryInlineImageRenderState(
   messages: HistoryInlineImageMessageInput[],
   maxTokens = Number.POSITIVE_INFINITY,
   includePathFallbacks = false,
+  sessionMessages?: readonly HistoryMessage[],
 ): HistoryInlineImageRenderState {
   const runtime = collectHistoryInlineImageCandidates(messages);
+  let sessionImages: Map<string, MessageContent> | undefined;
   const hiddenTextItemKeys = new Set<string>();
   const matchesByTextItemKey = new Map<string, HistoryInlineImageMatch[]>();
   let remaining = maxTokens;
@@ -168,9 +170,12 @@ export function resolveHistoryInlineImageRenderState(
       for (const token of tokens) {
         if (token.kind === "image_close") continue;
         let candidate = resolveHistoryInlineImageTokenMatch(token, runtime, boundCandidateByLabelKey);
-        if (!candidate && includePathFallbacks && token.kind === "path") {
-          const image = buildHistoryInlineImageContentFromPath(token.path || token.rawText);
-          if (image) candidate = { imageItemKey: `path:${textItemKey}:${token.start}`, image, pathKeys: [] };
+        if (token.kind === "path" && !hasHistoryImageBackup(candidate?.image)) {
+          const path = token.path || token.rawText;
+          if (sessionMessages && !sessionImages) sessionImages = collectHistoryImageBackups(sessionMessages);
+          const backup = sessionImages?.get(toHistoryImagePathKey(path));
+          const image = backup || (!candidate && includePathFallbacks && buildHistoryInlineImageContentFromPath(path));
+          if (image) candidate = { imageItemKey: candidate?.imageItemKey || `path:${textItemKey}:${token.start}`, image, pathKeys: [] };
         }
         if (!candidate) continue;
         matches.push({
@@ -202,6 +207,24 @@ export function resolveHistoryInlineImageRenderState(
     hiddenTextItemKeys,
     matchesByTextItemKey,
   };
+}
+
+/** 有本地路径的解析结果会将会话图片保存在回退地址或直接作为主图。 */
+function hasHistoryImageBackup(image?: MessageContent): boolean {
+  return !!image?.fallbackSrc || /^(?:data:image\/|codexflow-history-image:)/i.test(image?.src || "");
+}
+
+/** 仅索引带备份的路径，搜索与类型筛选仍只决定哪些消息可见。 */
+function collectHistoryImageBackups(messages: readonly HistoryMessage[]): Map<string, MessageContent> {
+  const backups = new Map<string, MessageContent>();
+  for (const message of messages) {
+    for (const image of message.content || []) {
+      if (image.type !== "image" || !image.localPath || !hasHistoryImageBackup(image)) continue;
+      for (const key of buildHistoryImagePathKeys(image.localPath))
+        if (!backups.has(key)) backups.set(key, image);
+    }
+  }
+  return backups;
 }
 
 /**
@@ -320,7 +343,7 @@ export function findNextHistoryInlineImageCandidateByPath(
     for (const candidate of queue) {
       if (runtime.consumedImageItemKeys.has(candidate.imageItemKey)) continue;
       firstCandidate ||= candidate;
-      if (candidate.image.fallbackSrc || /^(?:data:image\/|codexflow-history-image:)/i.test(String(candidate.image.src || "")))
+      if (hasHistoryImageBackup(candidate.image))
         return candidate;
     }
   }

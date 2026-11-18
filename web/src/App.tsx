@@ -19697,11 +19697,8 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   }, [selectedHistoryId, detailSession, effectiveTypeFilter, normalizedDetailSearch, detailSearchMode, useIndexedHistory, indexedQuery.result]);
 
   const inlineImageState = useMemo(() => useIndexedHistory ? indexedQuery.result?.inlineImages || { hiddenImageItemKeys: new Set<string>(), hiddenTextItemKeys: new Set<string>(), matchesByTextItemKey: new Map() } : resolveHistoryInlineImageRenderState(
-    filteredHistory.messages.map((view) => ({
-      messageKey: view.messageKey,
-      message: view.message,
-    })),
-  ), [filteredHistory.messages, useIndexedHistory, indexedQuery.result]);
+    filteredHistory.messages, undefined, false, detailSession?.messages,
+  ), [filteredHistory.messages, detailSession?.messages, useIndexedHistory, indexedQuery.result]);
   const visibleFilteredHistory = useMemo(() => {
     if (useIndexedHistory) return filteredHistory;
     const messages = filteredHistory.messages.filter((view) => hasVisibleHistoryMessageContent(
