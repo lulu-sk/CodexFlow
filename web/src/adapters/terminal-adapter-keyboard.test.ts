@@ -66,6 +66,17 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
 
+  it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
+    const before = adapter.getScreenRevision!();
+    await renderTerminal("ready");
+    const parsed = adapter.getScreenRevision!();
+    expect(parsed).toBeGreaterThan(before);
+    expect(adapter.readCursorTextSnapshot?.()?.text).toContain("ready");
+    expect(adapter.getScreenRevision!()).toBe(parsed);
+    adapter.resizeTo!({ cols: 93, rows: 25 });
+    expect(adapter.getScreenRevision!()).toBeGreaterThan(parsed);
+  });
+
   it("停帧时连续到达的短输出仍按顺序解析，终端能力询问只回复一次", async () => {
     vi.spyOn(window, "requestAnimationFrame").mockReturnValue(1);
     adapter.write("first");

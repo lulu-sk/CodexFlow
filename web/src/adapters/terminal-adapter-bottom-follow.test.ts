@@ -48,6 +48,8 @@ vi.mock("@xterm/xterm", () => {
       unicode: { activeVersion: "6" },
       options: {},
       parser: { registerOscHandler: vi.fn(() => ({ dispose: vi.fn() })) },
+      onWriteParsed: vi.fn(),
+      onResize: vi.fn(),
       element: null,
       textarea: null,
       _core: {
