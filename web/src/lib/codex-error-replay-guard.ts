@@ -478,48 +478,40 @@ export function shouldSuppressCodexErrorReplay(check: CodexErrorReplayCheck): bo
   return resolveCodexErrorReplayDecision(check) !== "allow";
 }
 
-/**
- * 从 xterm 当前稳定可输入画面中解析最后一个终态错误块，仅允许它与输入框之间出现已知后台终端栏。
- */
+/** 从输入框前向上读取最后一个错误块，保留请求编号以便区分连续失败的轮次。 */
+export function readCodexFinalErrorBlock(lines: string[]): string {
+  let end = lines.length - 1;
+  while (end >= 0 && !lines[end].trim()) end--;
+  if (end >= 0 && CODEX_BACKGROUND_TERMINALS_FOOTER_PATTERN.test(lines[end])) {
+    end--;
+    while (end >= 0 && !lines[end].trim()) end--;
+  }
+  for (let start = end; start >= 0 && lines[start].trim(); start--) {
+    if (!/^\s*[■▪⚠]/u.test(lines[start])) continue;
+    const block = joinCodexFinalHistoryContinuationLines(lines.slice(start, end + 1).join("\n")).trim();
+    return !block.includes("\n") && isCodexFinalHistoryLine(block) ? block : "";
+  }
+  return "";
+}
+
+/** 从稳定输入框前的错误块确认失败，排除历史浏览、更新的用户输入和运行状态。 */
 export function classifyCodexFinalErrorOnIdleScreen(
   screenText: string,
   currentPrompt = "",
 ): CodexCliErrorClassification | null {
   if (isCodexHistoryBrowsingScreen(screenText)) return null;
-  const text = joinCodexFinalHistoryContinuationLines(stripAnsiForCodexErrorScan(screenText));
-  const visibleClassification = classifyCodexCliErrorText(text);
-  if (
-    !visibleClassification
-    || visibleClassification.phase !== "final"
-    || !visibleClassification.explicitFinal
-  ) return null;
-
-  const errorMatch = findLastFlexibleLiteralMatch(text, visibleClassification.matchedText);
+  const text = stripAnsiForCodexErrorScan(screenText);
   const composerMatch = findLastPatternMatch(
     text,
     new RegExp(CODEX_COMPOSER_PROMPT_PATTERN.source, CODEX_COMPOSER_PROMPT_PATTERN.flags),
   );
-  if (!errorMatch || !composerMatch || errorMatch.end > composerMatch.index) return null;
-  if (
-    isCodexRuntimeStatusAfterError(text, "working", visibleClassification.matchedText)
-    || isCodexRuntimeStatusAfterError(text, "reconnecting", visibleClassification.matchedText)
-  ) return null;
-
-  const errorLineStart = Math.max(0, text.lastIndexOf("\n", Math.max(0, errorMatch.index - 1)) + 1);
-  const errorLineEnd = text.indexOf("\n", errorMatch.end);
-  if (errorLineEnd < 0 || errorLineEnd > composerMatch.index) return null;
-  if (!isCodexFinalHistoryLine(text.slice(errorLineStart, errorLineEnd))) return null;
-
-  const promptIndex = findLastUserPromptIndex(text, currentPrompt);
-  if (promptIndex >= 0 && errorMatch.index < promptIndex) return null;
-
-  // 后台进程可以在当前轮失败后继续存在；严格匹配其独立状态栏，不能放过助手回复或普通警告。
-  const interveningLines = text.slice(errorLineEnd + 1, composerMatch.index)
-    .split("\n")
-    .filter((line) => line.trim().length > 0);
-  if (interveningLines.length > 1) return null;
-  if (interveningLines.length === 1 && !CODEX_BACKGROUND_TERMINALS_FOOTER_PATTERN.test(interveningLines[0])) return null;
-  return visibleClassification;
+  if (!composerMatch) return null;
+  const block = readCodexFinalErrorBlock(text.slice(0, composerMatch.index).split("\n"));
+  if (!block) return null;
+  const footer = text.slice(composerMatch.index);
+  if (detectCodexCliRuntimeStatusText(footer) || findLastUserPromptIndex(footer, currentPrompt) >= 0) return null;
+  const classification = classifyCodexCliErrorText(block);
+  return classification?.phase === "final" && classification.explicitFinal ? classification : null;
 }
 
 /**

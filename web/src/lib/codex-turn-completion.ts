@@ -1,5 +1,5 @@
 import { isCodexFinalHistoryLine, stripAnsiForCodexErrorScan } from "./codex-cli-error-classifier";
-import { hasCodexCurrentTurnBoundary, isCodexTextAfterCurrentTurnBoundary } from "./codex-error-replay-guard";
+import { hasCodexCurrentTurnBoundary, isCodexTextAfterCurrentTurnBoundary, readCodexFinalErrorBlock } from "./codex-error-replay-guard";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 
 const COMPOSER_PATTERN = /^\s*›\s+Ask Codex to do\b.*$/gmu;
@@ -25,14 +25,16 @@ function hasLiveTurnActivity(screenText: string): boolean {
     .some((line) => LIVE_STATUS_LINE_PATTERN.test(line));
 }
 
-/** 读取新旧 TUI 的完成区段；可输入框本身不能证明任务结束。 */
-function readCompletionSection(screenText: string): { text: string; marker: string } | null {
+/** 读取输入框前的失败或完成区段，供同一轮屏幕稳定性检查使用。 */
+function readTurnEndSection(screenText: string): { text: string; marker: string; failed?: boolean } | null {
   if (isCodexHistoryBrowsingScreen(screenText)) return null;
   const text = stripAnsiForCodexErrorScan(screenText);
   const composer = Array.from(text.matchAll(COMPOSER_PATTERN)).at(-1);
   if (!composer) return null;
   const beforeComposer = text.slice(0, composer.index);
   const lines = beforeComposer.split("\n");
+  const errorBlock = readCodexFinalErrorBlock(lines);
+  if (errorBlock) return { text: errorBlock, marker: errorBlock, failed: true };
   let markerIndex = -1;
   let legacy = false;
   for (let index = 0; index < lines.length; index += 1) {
@@ -54,7 +56,7 @@ function readCompletionSection(screenText: string): { text: string; marker: stri
 
 /** 保存发送前的完成画面，防止旧回复或恢复历史结束新轮次。 */
 export function createCodexTurnCompletionProbe(screenText: string): CodexTurnCompletionProbe {
-  return { baseline: readCompletionSection(screenText)?.text || "" };
+  return { baseline: readTurnEndSection(screenText)?.text || "" };
 }
 
 /** 保留本轮输入已出现的证据，长任务滚出读取范围后仍可确认归属。 */
@@ -77,26 +79,28 @@ export function inspectCodexTurnCompletion(
   currentPrompt: string,
   blocked: boolean,
   now = Date.now(),
-): { probe: CodexTurnCompletionProbe; completed: boolean } {
+): { probe: CodexTurnCompletionProbe; completed: boolean; finalErrorBlock?: string } {
   probe = observeCodexTurnCompletionBoundary(probe, screenText, currentPrompt, blocked);
   if (!blocked && !isCodexHistoryBrowsingScreen(screenText) && hasLiveTurnActivity(screenText))
     probe = { ...probe, activityObserved: true };
-  const section = blocked ? null : readCompletionSection(screenText);
+  const section = blocked ? null : readTurnEndSection(screenText);
   const hasBoundary = hasCodexCurrentTurnBoundary(screenText, currentPrompt);
   const belongsToTurn = section && (hasBoundary
     ? isCodexTextAfterCurrentTurnBoundary(screenText, section.marker, currentPrompt)
     : probe.activityObserved || (currentPrompt && probe.boundaryPrompt === currentPrompt));
-  if (!section || (section.text === probe.baseline && !probe.activityObserved) || !belongsToTurn)
+  if (!section || (section.text === probe.baseline && (section.failed || !probe.activityObserved)) || !belongsToTurn)
     return {
       probe: { baseline: probe.baseline, boundaryPrompt: probe.boundaryPrompt, activityObserved: probe.activityObserved },
       completed: false,
     };
+  const stable = probe.candidate === section.text && now - (probe.candidateSince ?? now) >= 1000;
   return {
     probe: {
       ...probe,
       candidate: section.text,
       candidateSince: probe.candidate === section.text ? probe.candidateSince : now,
     },
-    completed: probe.candidate === section.text && now - (probe.candidateSince ?? now) >= 1000,
+    completed: stable && !section.failed,
+    finalErrorBlock: stable && section.failed ? section.text : undefined,
   };
 }

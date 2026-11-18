@@ -3854,6 +3854,14 @@ export default function CodexFlowManagerUI() {
           || !!scan?.outputFrameState?.synchronized || !!scan?.outputFrameState?.historyReplay,
       );
       existing.probe = result.probe;
+      // 局部重绘可能从未输出完整错误文案；用本轮稳定的新错误块补入原有确认链路。
+      if (result.finalErrorBlock && codexErrorHandlingPrefsRef.current.detectionEnabled
+        && !scan?.pendingFinalScreenCheck && typeof scan?.pendingFinalErrorTimerId !== "number") {
+        const ptyId = ptyByTabRef.current[id];
+        if (ptyId) processCodexPtyErrorFrame(ptyId, result.finalErrorBlock, {
+          text: result.finalErrorBlock, synchronized: true, historyReplay: false,
+        });
+      }
       if (!result.completed) continue;
       // 兜底先结束计时后，迟到的新通知不能被上一轮相同文案误去重。
       if ((completionSnapshotRef.current[id]?.ts ?? Infinity) < timer.startedAt)

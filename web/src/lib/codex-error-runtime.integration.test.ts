@@ -453,6 +453,36 @@ describe("Codex 报错处理实际调用链", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
+  it("相同输入连续遇到 429，终端只重画零散字符也能按轮次确认且只通知一次", async () => {
+    const ctx = createRuntime();
+    const prompt = "请再检查一次";
+    const error = "■ exceeded retry limit, last status: 429 Too Many Requests, request id: ";
+    const composer = "\n\n› Ask Codex to do anything\n⚠ 1 warning · f2 to view";
+    let transcript = "• 检查完成。\nWorked for 16s · 10:00";
+    for (const request of ["first", "second", "third"]) {
+      ctx.setScreen(transcript + composer);
+      ctx.runtime.resetCodexErrorScanForTab("tab", "user-send", { advanceTurn: true, prompt, clearFrameState: true });
+      ctx.runtime.startAgentTurnTimer("tab");
+      ctx.runtime.checkCodexTurnCompletions();
+      await vi.advanceTimersByTimeAsync(1100);
+      ctx.runtime.checkCodexTurnCompletions();
+      expect(ctx.timers.current.tab.status).toBe("working");
+
+      transcript += `\n› ${prompt}\n${error}${request}`;
+      ctx.setScreen(transcript + composer);
+      ctx.runtime.processCodexPtyErrorChunk("pty", `\x1b[?2026h\x1b[7;75H${request}\x1b[?2026l`);
+      expect(ctx.scans.current.tab.pendingFinalError).toBeUndefined();
+      ctx.runtime.checkCodexTurnCompletions();
+      await vi.advanceTimersByTimeAsync(1100);
+      ctx.runtime.checkCodexTurnCompletions();
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ctx.timers.current.tab).toMatchObject({ status: "failed", errorKind: "rateLimited" });
+      ctx.runtime.checkCodexTurnCompletions();
+    }
+    expect(ctx.notify).toHaveBeenCalledTimes(3);
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+  });
+
   it.each(["codex", "claude", "gemini", "grok"])("%s 等待回答通知保持任务运行，重复事件不重复提示", (providerId) => {
     const ctx = createRuntime(providerId);
     const event = { providerId, tabId: "tab", notificationKind: "attention", preview: "请选择环境", timestamp: new Date().toISOString() };
