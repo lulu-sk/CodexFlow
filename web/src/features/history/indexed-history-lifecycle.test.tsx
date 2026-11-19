@@ -86,7 +86,7 @@ it("每张缩略图进入视口才读取，离开后中止并释放二进制地�
   await update(() => visibility([{ isIntersecting: true }]));
   expect(fetch.mock.calls[0][0]).toContain("size=thumb");
   const signal = fetch.mock.calls[0][1].signal;
-  await update(() => request.resolve({ ok: true, blob: async () => new Blob(["image"]) }));
+  await update(() => request.resolve(new Response("image", { headers: { "Content-Type": "image/webp" } })));
   expect(create).toHaveBeenCalledTimes(1);
   await update(() => visibility([{ isIntersecting: false }]));
   expect(signal.aborted).toBe(true); expect(revoke).toHaveBeenCalledWith("blob:test-resource");
@@ -135,16 +135,23 @@ it("正文页完成前不渲染截断内容，查询变化后也不展示上次�
   expect(host.textContent).toBe("完整消息");
 });
 
-it("缩略图等待和失败不显示浏览器裂图，点击仍可重试并打开原图", async () => {
+it("缩略图失败后可点击重试，并能打开大体积原图", async () => {
   let visibility!: (entries: any[]) => void;
   vi.stubGlobal("IntersectionObserver", class { constructor(callback: any) { visibility = callback; } observe() {} disconnect() {} });
   let serial = 0;
-  vi.stubGlobal("URL", class extends URL { static createObjectURL = () => `blob:ready-${++serial}`; static revokeObjectURL = vi.fn(); });
+  const create = vi.fn((_blob: Blob) => `blob:ready-${++serial}`);
+  vi.stubGlobal("URL", class extends URL { static createObjectURL = create; static revokeObjectURL = vi.fn(); });
   const first = deferred<any>();
+  const originalSize = 6 * 1024 * 1024;
   const fetch = vi.fn((source: string) => {
     if (source.includes("metadata=1")) return Promise.resolve({ ok: true, json: async () => ({ width: 1024, height: 768 }) });
     if (source.includes("size=thumb") && fetch.mock.calls.filter(([url]) => url.includes("size=thumb") && !url.includes("metadata=1")).length === 1) return first.promise;
-    return Promise.resolve({ ok: true, blob: async () => new Blob(["image"]) });
+    if (source.includes("size=original")) {
+      const response = new Response(new Uint8Array(originalSize), { headers: { "Content-Type": "image/gif" } });
+      vi.spyOn(response, "blob").mockRejectedValue(new TypeError("Failed to fetch"));
+      return Promise.resolve(response);
+    }
+    return Promise.resolve(new Response("image", { headers: { "Content-Type": "image/webp" } }));
   });
   vi.stubGlobal("fetch", fetch);
   const host = mount();
@@ -161,6 +168,7 @@ it("缩略图等待和失败不显示浏览器裂图，点击仍可重试并打�
   expect(image.getAttribute("src")).toMatch(/^blob:ready-/); expect(image.style.visibility).toBe("");
   expect(image.getAttribute("loading")).toBe("eager"); expect(host.querySelector('[role="status"]')).toBeNull();
   expect(fetch.mock.calls.some(([url]) => url.includes("size=original"))).toBe(true);
+  expect(create).toHaveBeenCalledWith(expect.objectContaining({ type: "image/gif", size: originalSize }));
 });
 
 it.each(["thumb", "preview", "original"])("本地图片在 %s 加载时失效，预览及原图仍会使用内嵌回退图", async (failedSize) => {
@@ -168,10 +176,10 @@ it.each(["thumb", "preview", "original"])("本地图片在 %s 加载时失效，
   vi.stubGlobal("IntersectionObserver", class { constructor(callback: any) { visibility = callback; } observe() {} disconnect() {} });
   let serial = 0;
   vi.stubGlobal("URL", class extends URL { static createObjectURL = () => `blob:image-${++serial}`; static revokeObjectURL = vi.fn(); });
-  const fetch = vi.fn(async (source: string) => {
-    if (source.includes("primary") && source.includes(`size=${failedSize}`)) return { ok: false, text: async () => "本地图已删除" };
-    if (source.includes("metadata=1")) return { ok: true, json: async () => ({ width: 1024, height: 768 }) };
-    return { ok: true, blob: async () => new Blob(["image"]) };
+  const fetch = vi.fn(async (source: string): Promise<Response> => {
+    if (source.includes("primary") && source.includes(`size=${failedSize}`)) return new Response("本地图已删除", { status: 404 });
+    if (source.includes("metadata=1")) return Response.json({ width: 1024, height: 768 });
+    return new Response("image", { headers: { "Content-Type": "image/webp" } });
   });
   vi.stubGlobal("fetch", fetch);
   const host = mount();

@@ -32,9 +32,10 @@ export function useHistoryImageResource(source: string, size: "thumb" | "preview
     setState(null);
     void fetch(historyImageVariant(source, size), { signal: controller.signal }).then(async (response) => {
       if (!response.ok) throw new Error((await response.text()) || "图片读取失败");
-      const blob = await response.blob();
+      // Electron 29 直接把较大的自定义协议响应读成 Blob 会失败，先读取服务已限长的图片字节。
+      const bytes = await response.arrayBuffer();
       if (controller.signal.aborted) return;
-      objectURL = URL.createObjectURL(blob);
+      objectURL = URL.createObjectURL(new Blob([bytes], { type: response.headers.get("Content-Type") || "" }));
       setState({ source, size, url: objectURL, error: "" });
     }).catch((error) => {
       if (!controller.signal.aborted) setState({ source, size, url: "", error: String(error?.message || error) });
