@@ -140,6 +140,7 @@ import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
 import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
 import { HistoryActivityDisclosure, useHistoryActivityScrollAnchor } from "@/features/history/history-activity-disclosure";
+import { HistorySearchNotice } from "@/features/history/history-search-notice";
 import { useHistoryDetailBottomFollow } from "@/features/history/use-history-detail-bottom-follow";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab, shouldWaitForHistorySessionBinding } from "@/features/history/session-binding";
 import { applyHistoryTabTitle, historyTabTitle, useAgentTabTitles } from "@/features/history/use-agent-tab-titles";
@@ -6100,7 +6101,8 @@ export default function CodexFlowManagerUI() {
   type HistorySearchResult = {
     key: string;
     sessions: HistorySession[];
-    bodyStatus?: "ready" | "unavailable" | "partial";
+    bodyStatus?: import("../../electron/historySessionSearch").SessionSearchStatus;
+    bodyProgress?: import("../../electron/historySessionSearch").SessionSearchProgress;
     summaryPending?: boolean;
     searchLimited?: boolean;
     error?: boolean;
@@ -6884,12 +6886,16 @@ export default function CodexFlowManagerUI() {
   }, [mapHistoryListItemToSession]);
 
   const historySearchText = historyQuery.trim().slice(0, 512).toLowerCase();
+  const historyBodySearchActive = showHistoryPanel && !!historySearchText && historyContentSearch;
   const historySearchRefreshOnIndexRef = useRef(false);
   const historySearchRefreshTimerRef = useRef<number | undefined>(undefined);
   const historySearchKey = JSON.stringify([historyScopeDescriptor.cacheKey, historySearchText]);
   const historyBodySearchKey = JSON.stringify([historySearchKey, historyInvalidateNonce, historyRemovalRevision]);
   const activeHistorySearch = historySearchResult?.key === historySearchKey ? historySearchResult : null;
   const activeHistoryBodySearch = historyContentSearch && historyBodySearchResult?.key === historyBodySearchKey ? historyBodySearchResult : null;
+  const historyBodyStatus = historyContentSearch ? activeHistoryBodySearch?.bodyStatus ?? "pending" : "ready";
+  const historyBodyProgress = historyBodyStatus === "indexing" ? activeHistoryBodySearch?.bodyProgress : undefined;
+  const historyBodySearchSettled = historyBodyStatus === "ready" || historyBodyStatus === "unavailable";
   const bodyMatchedHistorySessions = useMemo(() => new Set(activeHistoryBodySearch?.sessions.map((session) => historySessionPageCursor(session).key)), [activeHistoryBodySearch]);
 
   /** 删除先于异步响应生效，两路搜索都不能重新显示旧快照。 */
@@ -6925,7 +6931,7 @@ export default function CodexFlowManagerUI() {
     }, 800);
   }, []);
 
-  /** 摘要与正文独立请求，索引更新只重查摘要。 */
+  /** 摘要与正文独立展示；正文建索引时，面板可见才继续请求下一批。 */
   const scheduleHistorySearch = useCallback((
     contentSearch: boolean,
     apply: (result: HistorySearchResult) => void,
@@ -6934,7 +6940,8 @@ export default function CodexFlowManagerUI() {
     const revision = historyRemovalRevisionRef.current;
     const key = contentSearch ? historyBodySearchKey : historySearchKey;
     let cancelled = false;
-    const timer = window.setTimeout(async () => {
+    /** 查询当前范围，并将已完成的批次立即显示出来。 */
+    const search = async () => {
       const files = contentSearch ? new Map<string, string>() : null;
       if (files) historyBodyFilesRef.current = files;
       try {
@@ -6954,16 +6961,18 @@ export default function CodexFlowManagerUI() {
           const currentFile = files?.get(historySessionKey(session));
           return currentFile === undefined || currentFile === session.filePath;
         });
-        apply({ key, bodyStatus: result.bodyStatus,
+        apply({ key, bodyStatus: result.bodyStatus, bodyProgress: result.bodyProgress,
           summaryPending: result.summaryPending, searchLimited: result.searchLimited,
           sessions });
+        if (contentSearch && result.bodyStatus === "indexing") timer = window.setTimeout(search, 300);
       } catch {
         if (!cancelled && revision === historyRemovalRevisionRef.current)
           apply({ key, sessions: [], ...(contentSearch ? { bodyStatus: "unavailable" } : { error: true }) });
       } finally {
         if (files && historyBodyFilesRef.current === files) historyBodyFilesRef.current = null;
       }
-    }, 220);
+    };
+    let timer = window.setTimeout(search, 220);
     return () => { cancelled = true; window.clearTimeout(timer); };
   }, [historySearchText, historySearchKey, historyBodySearchKey, mapHistoryListItemToSession]);
 
@@ -6976,10 +6985,17 @@ export default function CodexFlowManagerUI() {
   }, [showHistoryPanel, historySearchText, historyInvalidateNonce, historyRemovalRevision, historySearchRevision, scheduleHistorySearch]);
 
   useEffect(() => {
-    setHistoryBodySearchResult(null);
-    if (!showHistoryPanel || !historySearchText || !historyContentSearch) return;
+    if (!historyBodySearchActive) {
+      setHistoryBodySearchResult(null);
+      return;
+    }
     return scheduleHistorySearch(true, setHistoryBodySearchResult);
-  }, [showHistoryPanel, historySearchText, historyContentSearch, scheduleHistorySearch]);
+  }, [historyBodySearchActive, historySearchRevision, scheduleHistorySearch]);
+
+  useEffect(() => {
+    if (!historyBodySearchActive) return;
+    return () => { void window.host.history.cancelBodySearch?.().catch(() => undefined); };
+  }, [historyBodySearchActive]);
 
   /**
    * 解析终端标签的项目、引擎与线程信息，生成可用于校验预取缓存的稳定上下文。
@@ -15208,6 +15224,14 @@ export default function CodexFlowManagerUI() {
               </DropdownMenuContent>
             </DropdownMenu>
           </div>
+          {historyBodyProgress ? (
+            <progress
+              className="pointer-events-none absolute inset-x-1 bottom-px h-[3px] w-[calc(100%-0.5rem)] appearance-none overflow-hidden rounded-b-apple border-0 bg-transparent [&::-webkit-progress-bar]:bg-transparent [&::-webkit-progress-value]:bg-[var(--cf-accent)]"
+              aria-label={t("history:searchContent")}
+              value={historyBodyProgress.processed}
+              max={historyBodyProgress.total}
+            />
+          ) : null}
         </div>
       </div>
       <ScrollArea ref={historySidebarScrollRef} className="history-scroll-area relative h-full min-h-0 min-w-0 px-2 pb-2"
@@ -15225,13 +15249,10 @@ export default function CodexFlowManagerUI() {
         <div className="min-w-0 space-y-1 pt-2">
           {historySearchText && (
             <div className="space-y-1 px-2 py-1 text-xs text-[var(--cf-text-muted)]" role="status">
-              {!activeHistorySearch ? <div>{t("history:searchPending")}</div> : null}
-              {activeHistorySearch?.summaryPending ? <div>{t("history:searchSummaryPending")}</div> : null}
+              <HistorySearchNotice summarySearching={!activeHistorySearch} summaryPending={!!activeHistorySearch?.summaryPending}
+                bodyStatus={historyBodyStatus} bodyProgress={historyBodyProgress} />
               {activeHistorySearch?.error ? <div>{t("history:searchFailed")}</div> : null}
-              {historyContentSearch ? (
-                <div>{t(`history:searchContentStatus.${activeHistoryBodySearch?.bodyStatus ?? "pending"}`)}</div>
-              ) : null}
-              {!activeHistorySearch?.summaryPending && (!historyContentSearch || (activeHistoryBodySearch && activeHistoryBodySearch.bodyStatus !== "partial"))
+              {!activeHistorySearch?.summaryPending && historyBodySearchSettled
                 && (activeHistorySearch?.searchLimited || activeHistoryBodySearch?.searchLimited || matchedHistorySessions.length > HISTORY_SESSION_SEARCH_LIMIT)
                 ? <div>{t("history:searchLimited")}</div> : null}
             </div>
@@ -15429,7 +15450,7 @@ export default function CodexFlowManagerUI() {
             </div>
           )}
           {historySearchText && activeHistorySearch && !activeHistorySearch.error && !activeHistorySearch.summaryPending
-            && (!historyContentSearch || (activeHistoryBodySearch && activeHistoryBodySearch.bodyStatus !== "partial")) && visibleHistorySessions.length === 0 && (
+            && historyBodySearchSettled && visibleHistorySessions.length === 0 && (
             <div className="px-4 py-8 text-center">
               <div className="mb-3 flex justify-center">
                 <div className="p-3 rounded-xl bg-slate-100/60 dark:bg-slate-800/60">

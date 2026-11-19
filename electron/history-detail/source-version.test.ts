@@ -18,7 +18,7 @@ it("旧图仅在原来源或完整前缀未变的追加版本中可用，改写�
     const source = await openCodexHistorySource(filePath);
     const dependencies = [source.dependency];
     await source.close();
-    const stat = await fs.stat(filePath);
+    const stat = source.stat;
     const prefix = { filePath, size: original.length, dev: stat.dev, ino: stat.ino, hash: crypto.createHash("sha256").update(original).digest("hex") };
     await assertHistoryResourceVersion(dependencies, prefix);
     await fs.appendFile(filePath, "追加正文\n", "utf8");

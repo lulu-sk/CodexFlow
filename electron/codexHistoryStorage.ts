@@ -38,8 +38,8 @@ function isMissing(error: unknown): boolean {
 }
 
 /** 生成表示相关的签名；压缩保留 mtime 时仍能使旧缓存失效。 */
-function fileSignature(filePath: string, stat: fs.Stats): string {
-  return `${filePath}|${stat.dev}|${stat.ino}|${stat.size}|${stat.mtimeMs}|${stat.ctimeMs}`;
+function fileSignature(filePath: string, stat: fs.Stats, device = stat.dev): string {
+  return `${filePath}|${device}|${stat.ino}|${stat.size}|${stat.mtimeMs}|${stat.ctimeMs}`;
 }
 
 /** 供同步缓存和主进程入口解析当前表示，不改写 Codex 文件。 */
@@ -58,13 +58,24 @@ export function resolveCodexHistoryFileSync(filePath: string): { filePath: strin
   throw missing;
 }
 
+/** 比较同一路径下的文件身份，兼容 Windows 按路径取信息时缺失设备号。 */
+export function isSameHistoryFileIdentity(left: Pick<fs.Stats, "ino" | "dev">, right: Pick<fs.Stats, "ino" | "dev">): boolean {
+  return left.ino === right.ino && (left.dev === right.dev
+    || (process.platform === "win32" && (left.dev === 0 || right.dev === 0)));
+}
+
 /** 缓存只有在全部实际依赖仍保持原签名时才可复用。 */
 export function areCodexHistoryDependenciesCurrent(dependencies?: readonly CodexHistoryDependency[]): boolean {
   if (!dependencies?.length) return false;
   return dependencies.every((dependency) => {
     try {
       const current = resolveCodexHistoryFileSync(dependency.filePath);
-      return fileSignature(current.filePath, current.stat) === dependency.signature;
+      if (fileSignature(current.filePath, current.stat) === dependency.signature) return true;
+      // Windows 按路径取 stat 时设备号可能为 0，仍核对文件编号、大小和时间。
+      if (process.platform !== "win32" || current.stat.dev !== 0) return false;
+      const deviceStart = current.filePath.length + 1;
+      const device = Number(dependency.signature.slice(deviceStart, dependency.signature.indexOf("|", deviceStart)));
+      return Number.isSafeInteger(device) && fileSignature(current.filePath, current.stat, device) === dependency.signature;
     } catch { return false; }
   });
 }

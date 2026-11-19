@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import crypto from "node:crypto";
-import { areCodexHistoryDependenciesCurrent } from "../codexHistoryStorage";
+import { areCodexHistoryDependenciesCurrent, isSameHistoryFileIdentity } from "../codexHistoryStorage";
 import type { DetailSnapshot } from "./contracts";
 
 const validated = new Set<string>();
@@ -13,7 +13,7 @@ export async function assertHistoryResourceVersion(dependencies: DetailSnapshot[
   if (areCodexHistoryDependenciesCurrent(dependencies)) return;
   if (!prefix || dependencies.length !== 1) throw new Error("历史图片来源已更新，请刷新详情");
   const stat = await fs.promises.stat(prefix.filePath);
-  if (stat.dev !== prefix.dev || stat.ino !== prefix.ino || stat.size < prefix.size) throw new Error("历史图片来源已被替换或截断");
+  if (!isSameHistoryFileIdentity(stat, prefix) || stat.size < prefix.size) throw new Error("历史图片来源已被替换或截断");
   const key = JSON.stringify([prefix, stat.size, stat.mtimeMs, stat.ctimeMs]);
   if (validated.has(key)) return;
   const hash = crypto.createHash("sha256");

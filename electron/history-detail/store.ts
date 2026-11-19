@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { readHistoryFile, type Message, type MessageContent } from "../history";
-import { areCodexHistoryDependenciesCurrent } from "../codexHistoryStorage";
+import { areCodexHistoryDependenciesCurrent, isSameHistoryFileIdentity } from "../codexHistoryStorage";
 import { Readable } from "node:stream";
 import { readBufferHistoryLines } from "../historyLineReader";
 import type { CodexHistoryStream } from "../codexRollout";
@@ -312,7 +312,7 @@ export class HistoryDetailStore {
       if (!this.prefix) this.assertCurrent();
       else {
         const current = fs.statSync(this.sourcePath);
-        if (current.dev !== this.prefix.dev || current.ino !== this.prefix.ino || current.size < this.prefix.size) throw new Error("历史来源已被替换或截断");
+        if (!isSameHistoryFileIdentity(current, this.prefix) || current.size < this.prefix.size) throw new Error("历史来源已被替换或截断");
       }
       this.db.prepare("INSERT INTO metadata VALUES ('snapshot',?)").run(JSON.stringify(this.metadata));
       this.db.exec("COMMIT");

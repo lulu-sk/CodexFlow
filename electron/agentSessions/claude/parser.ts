@@ -19,6 +19,10 @@ export type ClaudeParseOptions = {
   maxLines?: number;
   /** 单行最大字符数（防止某一行异常巨大导致内存爆炸）。 */
   maxLineChars?: number;
+  /** 将正文逐条交给索引器，避免保留会话和工具记录。 */
+  onMessage?: (message: Message) => void;
+  /** 允许取消后台读取。 */
+  signal?: AbortSignal;
 };
 
 export type ClaudeSessionDetails = {
@@ -55,12 +59,17 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
   let runtimeShell: RuntimeShell = "unknown";
   const messages: Message[] = [];
   const readToolPathById = new Map<string, string>();
+  let messageError: { error: unknown } | undefined;
 
   const pushMessage = (msg: Message) => {
     if (summaryOnly) return;
     if (!msg) return;
     if (!Array.isArray(msg.content) || msg.content.length === 0) return;
-    messages.push(msg);
+    if (!opts?.onMessage) messages.push(msg);
+    else if (!messageError) {
+      try { opts.onMessage(msg); }
+      catch (error) { messageError = { error }; }
+    }
   };
 
   const updatePreviewFromUserText = (text?: string) => {
@@ -107,7 +116,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
 
   await new Promise<void>((resolve) => {
     try {
-      const rs = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024 });
+      const rs = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024, signal: opts?.signal });
       let buf = "";
       let lineCount = 0;
       let done = false;
@@ -149,8 +158,8 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         const roleRaw = String(messageObj?.role ?? obj?.role ?? obj?.sender ?? obj?.type ?? "").toLowerCase();
         const role = normalizeClaudeRole(roleRaw);
 
-        const { primaryText, toolBlocks, thinkingText } = extractClaudeContent(messageObj ?? obj);
-        const structuredToolMessages = extractClaudeStructuredToolMessages(messageObj ?? obj, readToolPathById);
+        if (opts?.onMessage && role !== "user" && role !== "assistant") return;
+        const { primaryText, toolBlocks, thinkingText } = extractClaudeContent(messageObj ?? obj, !!opts?.onMessage);
 
         if (role === "user" && primaryText) {
           const content = splitClaudeUserContext(primaryText, {
@@ -166,6 +175,8 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
           const type = role === "assistant" ? "output_text" : "text";
           pushMessage({ role, content: [{ type, text: primaryText }] });
         }
+        if (opts?.onMessage) return;
+        const structuredToolMessages = extractClaudeStructuredToolMessages(messageObj ?? obj, readToolPathById);
         if (thinkingText) {
           pushMessage({ role: "assistant", content: [{ type: "meta", text: thinkingText }] });
         }
@@ -210,6 +221,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
           const line = buf.slice(0, idx);
           buf = buf.slice(idx + 1);
           handleLine(line);
+          if (messageError) finish();
           if (done) return;
         }
 
@@ -227,11 +239,15 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         if (buf && !skippingLongLine) handleLine(buf);
         finish();
       });
-      rs.on("error", () => finish());
+      rs.on("error", (error) => {
+        if (opts?.onMessage) messageError = { error };
+        finish();
+      });
     } catch {
       resolve();
     }
   });
+  if (messageError) throw messageError.error;
 
   // 兜底：若文件路径无法推断 shell，则尝试用会话内记录的 cwd 再推断一次（提升跨平台/分隔符兼容性）。
   if (runtimeShell === "unknown" && cwd) {
@@ -407,7 +423,7 @@ function resolveClaudeImageMimeType(part: any): string | undefined {
 /**
  * 尝试从 Claude 消息结构中抽取可展示的文本与工具块。
  */
-function extractClaudeContent(source: any): { primaryText: string; toolBlocks: ClaudeToolBlock[]; thinkingText: string } {
+function extractClaudeContent(source: any, textOnly = false): { primaryText: string; toolBlocks: ClaudeToolBlock[]; thinkingText: string } {
   try {
     // Claude 常见：message.content = [{type:"text", text:"..."}, {type:"tool_use", ...}, ...]
     const content = source?.content;
@@ -422,6 +438,7 @@ function extractClaudeContent(source: any): { primaryText: string; toolBlocks: C
           if (t.trim()) textParts.push(t);
           continue;
         }
+        if (textOnly) continue;
         if (type === "thinking") {
           const t = typeof block?.thinking === "string" ? block.thinking : "";
           if (t.trim()) thinkingParts.push(t);

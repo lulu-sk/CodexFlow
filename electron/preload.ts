@@ -688,6 +688,8 @@ contextBridge.exposeInMainWorld('host', {
     }) => {
       return await ipcRenderer.invoke('history.list', args);
     },
+    /** 关闭正文搜索时停止当前窗口的索引请求。 */
+    cancelBodySearch: () => ipcRenderer.invoke("history.cancelBodySearch"),
     read: async (args: { filePath: string; providerId?: "codex" | "claude" | "gemini" | "antigravity" | "grok"; forceParse?: boolean }) => {
       return await ipcRenderer.invoke('history.read', args);
     },

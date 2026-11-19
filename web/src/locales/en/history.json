@@ -113,11 +113,13 @@
   "searchPlaceholderHint": "Search history by title, path, or first prompt",
   "searchContent": "Search message text",
   "searchContentMatch": "Message text match",
+  "searchContentProgress": "Indexing message text. Processed {processed, number} of {total, number} sessions found so far.",
   "searchContentStatus": {
     "pending": "Searching message content…",
-    "ready": "Message search covers current sessions indexed by CC Switch.",
-    "unavailable": "No compatible CC Switch message index for this scope. Showing session summary matches.",
-    "partial": "Message search is incomplete. Try narrowing the scope."
+    "indexing": "Indexing message text. Matches will update automatically.",
+    "unavailable": "Message search is temporarily unavailable. Showing session summary matches.",
+    "partial": "Some messages could not be searched. Showing the matches found so far.",
+    "lowDisk": "Disk space is low. Message indexing is paused, and results may be incomplete."
   },
   "searchPending": "Searching history index…",
   "searchSummaryPending": "History is still being indexed. Matches will update automatically.",

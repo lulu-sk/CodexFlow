@@ -877,11 +877,15 @@ export interface HistoryAPI {
     favoritesOnly?: boolean;
     /** 非空时搜索整个已索引范围，最多返回最近 300 个匹配。 */
     query?: string;
-    /** 正文独立查询，摘要结果无需等待外部索引。 */
+    /** 正文独立查询，摘要结果先返回。 */
     contentSearch?: boolean;
   }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary;
     nextCursor?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
-    searchLimited?: boolean; summaryPending?: boolean; bodyStatus?: "ready" | "unavailable" | "partial"; error?: string }>;
+    searchLimited?: boolean; summaryPending?: boolean;
+    bodyStatus?: import("../../../electron/historySessionSearch").SessionSearchStatus;
+    bodyProgress?: import("../../../electron/historySessionSearch").SessionSearchProgress; error?: string }>;
+  /** 停止当前窗口的正文搜索。 */
+  cancelBodySearch(): Promise<{ ok: boolean }>;
   /** 读取历史收藏列表。 */
   listFavorites(): Promise<{ ok: boolean; items?: HistoryFavoriteEntry[]; error?: string }>;
   /** 读取本应用内的会话别名。 */
