@@ -236,12 +236,13 @@ describe("SpecialFilesDialog", () => {
     expect(onOpenChange).toHaveBeenCalledWith(false);
   });
 
-  it("unversioned Browse popup 应可触发 add-to-vcs 与 ignore 动作", async () => {
+  it("未跟踪文件浏览窗口支持添加、忽略、定位和删除选区", async () => {
     const mounted = createMountedRoot();
     cleanup = mounted.unmount;
     const onStagePaths = vi.fn(async () => {});
     const onIgnoreEntries = vi.fn();
     const onOpenLocation = vi.fn();
+    const onDeletePaths = vi.fn(async () => {});
     act(() => {
       mounted.root.render(
         <SpecialFilesDialog
@@ -265,7 +266,7 @@ describe("SpecialFilesDialog", () => {
           onOpenChange={() => {}}
           onInvokeEntryAction={() => {}}
           onStagePaths={onStagePaths}
-          onDeletePaths={async () => {}}
+          onDeletePaths={onDeletePaths}
           onIgnoreEntries={onIgnoreEntries}
           onOpenLocation={onOpenLocation}
         />,
@@ -299,6 +300,8 @@ describe("SpecialFilesDialog", () => {
     expect(locationButton).toBeDefined();
     await act(async () => { locationButton?.click(); });
     expect(onOpenLocation).toHaveBeenCalledWith({ path: "src/app.ts", kind: "file" });
+    await act(async () => { fileRow!.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })); });
+    expect(onDeletePaths.mock.calls).toEqual([[["src/app.ts"]]]);
   });
 
   it("ignore 动作应保留选中条目的仓库归属，供外层按仓分组处理", async () => {
@@ -439,6 +442,8 @@ describe("SpecialFilesDialog", () => {
       deleteButton?.dispatchEvent(new MouseEvent("click", { bubbles: true }));
     });
     expect(onDeletePaths).toHaveBeenCalledWith(["dist/app.js"]);
+    await act(async () => { fileRow!.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true })); });
+    expect(onDeletePaths).toHaveBeenCalledTimes(2);
     expect(document.querySelector('[data-action-group="Delete"]')).not.toBeNull();
   });
 

@@ -719,6 +719,61 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it("未跟踪目录按 Del 使用当前选区，确认后才删除目录", async () => {
+    const previousHost = window.host;
+    const repoRoot = "/example-repo";
+    let paths = ["drafts/a.txt", "drafts/b.txt", "keep.txt"];
+    const call = vi.fn(async ({ action }: { action: string }) => {
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot, ignoredEntries: [], entries: paths.map((path) => ({
+          path, x: "?", y: "?", staged: false, unstaged: true, untracked: true, changeListId: "default",
+        })), changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default" }] },
+      } };
+      if (action === "log.get") return { ok: true, data: { items: [], hasMore: false } };
+      if (action === "changes.delete") {
+        paths = ["keep.txt"];
+        return { ok: true };
+      }
+      return { ok: false };
+    });
+    window.host = { gitFeature: { call } } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    /** 在指定控件发送删除键，模拟普通按键、组合键和长按。 */
+    const pressDelete = async (target: Element, options: KeyboardEventInit = {}) => {
+      await act(async () => { target.dispatchEvent(new KeyboardEvent("keydown", { key: "Delete", bubbles: true, ...options })); });
+    };
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath={repoRoot} active />); });
+      const tree = host.querySelector('[data-testid="commit-tree-scroll"]')!;
+      const expand = tree.querySelector<HTMLButtonElement>('[data-testid="commit-group-special:unversioned"] button[title="展开分组"]');
+      if (expand) await act(async () => { expand.click(); });
+      const folder = tree.querySelector<HTMLElement>('[title="drafts"][data-testid^="commit-node-"]')!;
+      expect(folder, tree.textContent || "").not.toBeNull();
+      await act(async () => { folder.click(); });
+      await pressDelete(host.querySelector("textarea")!);
+      await pressDelete(tree, { shiftKey: true });
+      await pressDelete(tree, { repeat: true });
+      expect(document.querySelector('[data-testid="action-dialog-submit"]')).toBeNull();
+      await pressDelete(tree);
+      expect(document.querySelector('[data-cf-dialog-content="true"]')?.textContent).toContain("确定删除所选文件夹 'drafts' 吗？");
+      await pressDelete(tree);
+      await act(async () => { document.querySelector<HTMLButtonElement>('[data-testid="action-dialog-cancel"]')!.click(); });
+      expect(call.mock.calls.filter(([request]) => request.action === "changes.delete")).toHaveLength(0);
+      await pressDelete(tree);
+      await act(async () => { document.querySelector<HTMLButtonElement>('[data-testid="action-dialog-submit"]')!.click(); });
+      expect(call.mock.calls.filter(([request]) => request.action === "changes.delete"))
+        .toEqual([[expect.objectContaining({ payload: expect.objectContaining({ repoPath: repoRoot, deleteTargets: ["drafts"] }) })]]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("提交面板和提交详情支持 Alt 展开与收起下级目录，普通点击保留下级状态", async () => {
     const previousHost = window.host;
     const files = ["src/root.ts", "src/nested/child.ts", "other/sibling.ts"].map((path) => ({ path, status: "M" }));

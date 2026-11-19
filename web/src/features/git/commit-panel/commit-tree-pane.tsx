@@ -29,6 +29,7 @@ import {
   buildCommitTreeCopyText,
   findCommitSpeedSearchMatch,
   findCommitSpeedSearchRanges,
+  isTreeDeleteShortcut,
   navigateCommitTreeRows,
 } from "./tree-interactions";
 import type { CommitInclusionState, CommitPanelRenderRow, CommitTreeGroup, CommitTreeNode, CommitTreeNodeAction } from "./types";
@@ -84,6 +85,7 @@ type CommitTreePaneProps = {
   busy?: boolean;
   containerRef: React.RefObject<HTMLDivElement>;
   onActivate: () => void;
+  onDeleteSelection?: () => void;
   onSelectRow: (rowKey: string, event: React.MouseEvent<HTMLDivElement>) => void;
   onApplyTreeSelection: (rowKeys: string[]) => void;
   onInvokeEntryAction: (entry: GitStatusEntry, intent: "doubleClick" | "f4" | "enter" | "singleClick") => void;
@@ -357,6 +359,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
     busy,
     containerRef,
     onActivate,
+    onDeleteSelection,
     onSelectRow,
     onApplyTreeSelection,
     onInvokeEntryAction,
@@ -766,6 +769,12 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
             return;
           }
           if (renderRows.length === 0 || busy) return;
+          if (!speedSearchOpen && onDeleteSelection && isTreeDeleteShortcut(event.nativeEvent)) {
+            event.preventDefault();
+            event.stopPropagation();
+            onDeleteSelection();
+            return;
+          }
           if (event.key === "Enter") {
             const currentRow = renderRows.find((row) => row.key === focusedRowKey);
             const targetEntry = selectedDiffableEntry || (currentRow?.kind === "node" && currentRow.node.isFile ? currentRow.node.entry : null);

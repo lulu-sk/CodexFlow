@@ -3,6 +3,16 @@
 
 import type { CommitPanelRenderRow } from "./types";
 
+/** 只让当前树处理单次 Del，输入框和上层弹窗保留自己的按键。 */
+export function isTreeDeleteShortcut(event: KeyboardEvent): boolean {
+  if (event.key !== "Delete" || event.defaultPrevented || event.repeat || event.isComposing
+    || event.ctrlKey || event.altKey || event.shiftKey || event.metaKey) return false;
+  const target = event.target;
+  if (!(target instanceof HTMLElement) || target.isContentEditable || target.closest('input:not([type="checkbox"]), textarea, select')) return false;
+  const dialogs = target.ownerDocument.querySelectorAll('[data-cf-dialog-content="true"]');
+  return !dialogs.length || dialogs[dialogs.length - 1].contains(target);
+}
+
 export type CommitTreeNavigationResult = {
   focusRowKey: string;
   toggleNodeKey?: string;
