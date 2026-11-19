@@ -115,10 +115,10 @@ async function image(args: any): Promise<any> {
   sharp.cache({ memory: 16, files: 0, items: 16 });
   sharp.concurrency(1);
   const { buffer, mime } = await readResource(args);
-  const input = sharp(buffer, { limitInputPixels: 64 * 1024 * 1024, sequentialRead: true, failOn: "error" });
+  // 预览只解码首帧，原图直接返回文件字节，像素预算由解码器按实际读取的画布执行。
+  const input = sharp(buffer, { pages: 1, limitInputPixels: 64 * 1024 * 1024, sequentialRead: true, failOn: "error" });
   const metadata = await input.metadata();
-  if (!metadata.width || !metadata.height || metadata.width * metadata.height * (metadata.pages || 1) > 64 * 1024 * 1024)
-    throw new Error("原图像素超过安全处理预算");
+  if (!metadata.width || !metadata.height) throw new Error("原图尺寸无效");
   const output = path.join(args.directory, `${args.id}-${args.size}.bin`);
   fs.mkdirSync(args.directory, { recursive: true });
   if (args.size === "original") {
