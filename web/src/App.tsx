@@ -3224,9 +3224,11 @@ export default function CodexFlowManagerUI() {
   /**
    * 在用户发送消息或手动继续计时时启动计时；若当前标签页已在计时中则保持不变，避免重复启动。
    */
-  const startAgentTurnTimer = useCallback((tabId: string) => {
+  const startAgentTurnTimer = useCallback((tabId: string, sessionId?: string) => {
     const id = String(tabId || "").trim();
     if (!id) return;
+    // 开始通知已确认会话时，首次预取就按编号查询，避免同项目的旧会话接管标签。
+    const historyBound = !!sessionId && bindHistorySessionIdToTab(id, sessionId, true);
     if (agentTurnTimerByTabRef.current[id]?.status === "working") {
       prefetchHistoryForTabSilently(id, true);
       return;
@@ -3248,7 +3250,7 @@ export default function CodexFlowManagerUI() {
       ...agentTurnTimerByTabRef.current,
       [id]: nextState,
     };
-    historyActiveTurnStartedAtByTabRef.current[id] = now;
+    if (!historyBound) historyActiveTurnStartedAtByTabRef.current[id] = now;
     delete historyMatchByTabRef.current[id];
     setAgentTurnTimerByTab((prev) => {
       const current = prev[id];
@@ -3261,7 +3263,7 @@ export default function CodexFlowManagerUI() {
     scheduleHistoryBindingRetry(id);
     prefetchHistoryForTabSilently(id, true);
     notifyLog(`agentTimer.start tab=${id}`);
-  }, [notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
+  }, [bindHistorySessionIdToTab, notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
 
   /**
    * 在收到代理完成通知时结束计时，并固化本轮总耗时，同时记入历史。
@@ -9013,7 +9015,7 @@ export default function CodexFlowManagerUI() {
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
       }
-      startAgentTurnTimer(resolvedTabId);
+      startAgentTurnTimer(resolvedTabId, (providerId || "codex") === "codex" ? payload.threadId : undefined);
       return;
     }
     if (providerId === "claude" && currentTimer?.status === "working" && Number.isFinite(eventAt)
