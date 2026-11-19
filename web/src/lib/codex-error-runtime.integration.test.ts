@@ -108,6 +108,27 @@ describe("外部开始钩子实际调用链", () => {
     expect(ctx.notify).not.toHaveBeenCalled();
   });
 
+  it("同项目旧会话晚到的完成通知不能抢走刚开始的会话历史", async () => {
+    const ctx = createRuntime();
+    ctx.tabs.current.project[0].historySessionId = "";
+    const shared = { providerId: "codex", tabId: "shared-service-tab", cwd: "/workspace/work" };
+    ctx.runtime.handleExternalAgentCompletion({
+      ...shared, threadId: "current-session", notificationKind: "started", timestamp: new Date().toISOString(),
+    });
+    await vi.advanceTimersByTimeAsync(17_000);
+    ctx.runtime.handleExternalAgentCompletion({
+      ...shared, threadId: "previous-session", hookEventName: "Stop", timestamp: new Date().toISOString(),
+    });
+    expect(ctx.sessions.current.tab).toBe("current-session");
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.notify).not.toHaveBeenCalled();
+    ctx.runtime.handleExternalAgentCompletion({
+      ...shared, threadId: "current-session", hookEventName: "Stop", preview: "当前任务已完成",
+    });
+    expect(ctx.timers.current.tab.status).toBe("done");
+    expect(ctx.notify).toHaveBeenCalledWith("tab", "当前任务已完成");
+  });
+
   it("失败后从终端重新提交，清除旧错误、重试次数和完成去重记录", () => {
     const ctx = createRuntime();
     ctx.timers.current.tab.status = "failed";
