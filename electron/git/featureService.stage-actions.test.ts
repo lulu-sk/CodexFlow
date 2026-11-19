@@ -91,10 +91,15 @@ describe("featureService stage actions", () => {
     }
   }, 90_000);
 
-  it("批量路径超过 Windows 命令行长度时仍能逐字暂存和取消暂存", async () => {
+  it("超长路径列表能逐字暂存、取消暂存、移动变更列表并生成单条储藏", async () => {
     const fixture = await createRepoFixture("codexflow-many-paths");
     try {
       const files = Array.from({ length: 375 }, (_, index) => `cases/${index}-${"a".repeat(100)} [文件].txt`);
+      const other = files[0].replace("[文件]", "文");
+      await writeFileAsync(fixture.repo, other, "base\n");
+      await gitAsync(fixture.repo, ["add", "--", other]);
+      await gitAsync(fixture.repo, ["commit", "-m", "outside selection"]);
+      await writeFileAsync(fixture.repo, other, "local\n");
       await Promise.all(files.map((file) => writeFileAsync(fixture.repo, file, "content\n")));
       const base = { payload: { repoPath: fixture.repo, files }, userDataPath: fixture.userDataPath };
       const stage = await dispatchGitFeatureAction({ ...base, action: "changes.stage" });
@@ -104,6 +109,26 @@ describe("featureService stage actions", () => {
 
       const unstage = await dispatchGitFeatureAction({ ...base, action: "changes.unstage" });
       expect(unstage.ok, unstage.error).toBe(true);
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("");
+      const list = await dispatchGitFeatureAction({
+        ...base, action: "changelist.create", payload: { repoPath: fixture.repo, name: "files" },
+      });
+      expect(list.ok, list.error).toBe(true);
+      const move = await dispatchGitFeatureAction({
+        ...base, action: "changelist.moveFiles", payload: {
+          repoPath: fixture.repo, paths: files, targetListId: list.data.id,
+          entries: files.map((file) => ({ path: file, untracked: true })),
+        },
+      });
+      expect(move.ok, move.error).toBe(true);
+      expect(move.data.addedToVcsCount).toBe(files.length);
+      const stash = await dispatchGitFeatureAction({ ...base, action: "stash.create" });
+      expect(stash.ok, stash.error).toBe(true);
+      expect((await gitAsync(fixture.repo, ["stash", "list", "--format=%gd"])).trim()).toBe("stash@{0}");
+      const saved = await gitAsync(fixture.repo, ["diff", "--name-only", "-z", "HEAD", "stash@{0}"]);
+      expect(new Set(saved.split("\0").filter(Boolean))).toEqual(new Set(files));
+      expect(await gitAsync(fixture.repo, ["diff", "--name-only", "-z"])).toBe(other + "\0");
+      expect(await gitAsync(fixture.repo, ["ls-files", "--others", "--exclude-standard", "-z"])).toBe("");
       expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("");
     } finally {
       await fixture.cleanup();

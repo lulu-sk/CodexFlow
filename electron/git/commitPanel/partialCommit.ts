@@ -217,19 +217,6 @@ function splitFullSelectionAddGroups(items: NormalizedCommitSelectionItem[]): Fu
 }
 
 /**
- * 按固定大小切分任意数组，供 `update-index --index-info` 等批处理命令复用。
- */
-function chunkCommitItems<T>(items: T[], chunkSize: number = 160): T[][] {
-  if (items.length === 0) return [];
-  const size = Math.max(20, Math.floor(chunkSize));
-  const out: T[][] = [];
-  for (let index = 0; index < items.length; index += size) {
-    out.push(items.slice(index, index + size));
-  }
-  return out;
-}
-
-/**
  * 创建用于保存临时补丁文件的唯一路径。
  */
 async function createTempPatchFilePathAsync(prefix: string): Promise<string> {
@@ -372,12 +359,10 @@ async function applySavedStagedChangesAsync<GitCtx, GitExecResult extends { ok: 
   dependencies: CommitIndexDependencies<GitCtx, GitExecResult>,
   fallback: string,
 ): Promise<{ ok: true } | { ok: false; error: string }> {
-  for (const chunk of chunkCommitItems(changes, 120)) {
-    const stdin = chunk.map((change) => `${buildUpdateIndexInfoLine(change, target)}\0`).join("");
-    const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["update-index", "-z", "--index-info"], 120_000, undefined, stdin);
-    if (!res.ok) return { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
-  }
-  return { ok: true };
+  if (!changes.length) return { ok: true };
+  const stdin = changes.map((change) => `${buildUpdateIndexInfoLine(change, target)}\0`).join("");
+  const res = await dependencies.runGitSpawnAsync(ctx, repoRoot, ["update-index", "-z", "--index-info"], 120_000, undefined, stdin);
+  return res.ok ? { ok: true } : { ok: false, error: dependencies.toGitErrorMessage(res, fallback) };
 }
 
 /**

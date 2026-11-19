@@ -14,6 +14,9 @@ import {
   updateChangeListData as updateCommitPanelChangeListData,
 } from "./commitPanel/changelistService";
 import { executeCommitWorkflowAsync, precheckCommitWorkflowAsync } from "./commitPanel/commitWorkflow";
+import { splitGitPathArgs } from "./pathArgs";
+import { withIndexTransaction } from "./indexWriteLock";
+import { withStashPathSelection } from "./stash/pathSelection";
 import { resolveCommitSelectionItems, type NormalizedCommitSelectionItem } from "./commitPanel/partialCommit";
 import {
   applyIgnoreTargetAsync as applyCommitPanelIgnoreTargetAsync,
@@ -2298,25 +2301,6 @@ async function getGitCapabilityStateAsync(ctx: GitFeatureContext, repoRoot: stri
   return nextState;
 }
 
-/** 按 UTF-8 和 Windows 命令行引用的较大宽度分批传递路径。 */
-function splitGitPathArgs(paths: string[]): string[][] {
-  const batches: string[][] = [];
-  let batch: string[] = [];
-  let width = 0;
-  for (const filePath of paths) {
-    const next = Math.max(Buffer.byteLength(filePath), filePath.length * 2) + 3;
-    if (batch.length && width + next > 20_000) {
-      batches.push(batch);
-      batch = [];
-      width = 0;
-    }
-    batch.push(filePath);
-    width += next;
-  }
-  if (batch.length) batches.push(batch);
-  return batches;
-}
-
 /** 批量传递字面路径；旧 Git 按参数长度拆分，避免撞上 Windows 命令行上限。 */
 async function runGitForPathsAsync(
   ctx: GitFeatureContext, repoRoot: string, argv: string[], paths: string[], timeoutMs = 120_000,
@@ -2537,11 +2521,11 @@ async function moveFilesToChangeList(
     entryStateByPath,
     {
       addUntrackedPathsAsync: async (onePaths) => {
-        const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "--", ...onePaths], 120_000);
+        const res = await runGitForPathsAsync(ctx, repoRoot, ["add"], onePaths);
         return res.ok ? { ok: true } : { ok: false, error: toGitErrorMessage(res, "添加未跟踪文件失败") };
       },
       forceAddIgnoredPathsAsync: async (onePaths) => {
-        const res = await runGitSpawnAsync(ctx, repoRoot, ["--literal-pathspecs", "add", "-f", "--", ...onePaths], 120_000);
+        const res = await runGitForPathsAsync(ctx, repoRoot, ["add", "-f"], onePaths);
         return res.ok ? { ok: true } : { ok: false, error: toGitErrorMessage(res, "添加已忽略文件失败") };
       },
     },
@@ -2720,7 +2704,7 @@ async function resolvePostCommitPushResultAsync(
 const committingWorktrees = new Set<string>();
 
 /** 通过 Git 的实际索引路径合并目录别名，同时区分关联工作树。 */
-async function resolveCommitIndexKeyAsync(ctx: GitFeatureContext, repoRoot: string): Promise<string> {
+async function resolveWorktreeIndexKeyAsync(ctx: GitFeatureContext, repoRoot: string): Promise<string> {
   const indexPath = await resolveGitInternalPathAsync(ctx, repoRoot, "index");
   if (!indexPath) return "";
   try {
@@ -2736,14 +2720,14 @@ async function commitSelectedFilesAsync(ctx: GitFeatureContext, repoRoot: string
   const selections = resolveCommitSelectionItems(repoRoot, payload);
   const selectedRoots = new Set(selections.map((item) => item.repoRoot));
   if (!selectedRoots.size) selectedRoots.add(repoRoot);
-  const worktreeKeys = new Set(await Promise.all([...selectedRoots].map((root) => resolveCommitIndexKeyAsync(ctx, root))));
+  const worktreeKeys = new Set(await Promise.all([...selectedRoots].map((root) => resolveWorktreeIndexKeyAsync(ctx, root))));
   if (worktreeKeys.has("")) return { ok: false, error: "无法确认提交流程的 Git 索引" };
   if ([...worktreeKeys].some((key) => committingWorktrees.has(key))) {
     return { ok: false, error: "此工作树正在提交，请稍后重试" };
   }
   for (const key of worktreeKeys) committingWorktrees.add(key);
   try {
-    return await runSelectedCommitWorkflowAsync(ctx, repoRoot, payload, selections);
+    return await runSelectedCommitWorkflowAsync(ctx, repoRoot, payload, selections, [...worktreeKeys]);
   } finally {
     for (const key of worktreeKeys) committingWorktrees.delete(key);
   }
@@ -2751,7 +2735,7 @@ async function commitSelectedFilesAsync(ctx: GitFeatureContext, repoRoot: string
 
 /** 执行选中改动的提交，并处理推送和优选收尾。 */
 async function runSelectedCommitWorkflowAsync(
-  ctx: GitFeatureContext, repoRoot: string, payload: any, selections: NormalizedCommitSelectionItem[],
+  ctx: GitFeatureContext, repoRoot: string, payload: any, selections: NormalizedCommitSelectionItem[], indexKeys: string[],
 ): Promise<GitFeatureActionResult> {
   let emptyCherryPickCommitRepoRoot = "";
   const dependencies = {
@@ -2803,7 +2787,8 @@ async function runSelectedCommitWorkflowAsync(
       },
     };
   }
-  const commitResult = await executeCommitWorkflowAsync(ctx, repoRoot, payload, dependencies, selections);
+  const commitResult = await withIndexTransaction(indexKeys, 120_000, ctx.abortSignal,
+    () => executeCommitWorkflowAsync(ctx, repoRoot, payload, dependencies, selections));
   const finalCommitResult = !commitResult.ok && emptyCherryPickCommitRepoRoot
     ? await skipEmptyCherryPickAsync(ctx, emptyCherryPickCommitRepoRoot)
     : commitResult;
@@ -6933,10 +6918,22 @@ function createGitUpdateSubmoduleRuntime(
   parentRepoRoot: string,
   submoduleRepoRoot: string,
 ): GitUpdateSubmoduleRuntime {
+  const common = createGitUpdateCommonRuntime(ctx, parentRepoRoot);
   return {
-    ...createGitUpdateCommonRuntime(ctx, parentRepoRoot),
+    ...common,
     parentRepoRoot,
     submoduleRepoRoot,
+    /** 父仓启动的递归更新也会写入已检出的子模块索引。 */
+    async runGitSpawnAsync(argv, timeoutMs, envPatch) {
+      if (argv[0] !== "submodule" || argv[1] !== "update") return common.runGitSpawnAsync(argv, timeoutMs, envPatch);
+      const nested = await runGitExecAsync(ctx, submoduleRepoRoot,
+        ["submodule", "foreach", "--quiet", "--recursive", 'root=$(git rev-parse --show-toplevel) && printf "%s\\0" "$root"'], 30_000);
+      if (!nested.ok) return nested;
+      const roots = [parentRepoRoot, submoduleRepoRoot, ...nested.stdout.split("\0").filter(Boolean)];
+      const keys = await Promise.all(roots.map((root) => resolveWorktreeIndexKeyAsync(ctx, root)));
+      if (keys.includes("")) return { ok: false, exitCode: -1, stdout: "", stderr: "", error: "无法确认子模块更新的索引" };
+      return withIndexTransaction(keys, timeoutMs ?? 300_000, ctx.abortSignal, () => common.runGitSpawnAsync(argv, timeoutMs, envPatch));
+    },
     isCancellationRequested(): boolean {
       return ctx.isCancellationRequested();
     },
@@ -10948,20 +10945,35 @@ async function createStashAsync(ctx: GitFeatureContext, repoRoot: string, payloa
   const message = String(payload?.message || "").trim();
   const includeUntracked = payload?.includeUntracked === true;
   const keepIndex = payload?.keepIndex === true;
-  const files = normalizeRepoPaths(repoRoot, payload?.files);
+  const files = normalizeRepoPaths(repoRoot, payload?.files, true);
   if (Array.isArray(payload?.files) && payload.files.length > 0 && files.length === 0)
     return { ok: false, error: "没有可保存的所选文件" };
   const gitCapabilityState = await getGitCapabilityStateAsync(ctx, repoRoot);
   if (files.length > 0 && !gitCapabilityState.stashPushPathspecSupported)
     return { ok: false, error: "当前 Git 版本不支持按路径创建 Stash（需要 Git 2.13+）" };
-  const argv = files.length > 0 ? ["--literal-pathspecs", "stash", "push"] : ["stash", "push"];
+  const argv = ["stash", "push"];
   if (keepIndex) argv.push("--keep-index");
   if (includeUntracked) argv.push("--include-untracked");
   if (message) argv.push("-m", message);
-  if (files.length > 0) {
-    argv.push("--", ...files);
+  let res: GitExecResult;
+  if (splitGitPathArgs(files).length > 1) {
+    let global = await runGitExecAsync(ctx, repoRoot, ["config", "--path", "--get", "core.attributesFile"]);
+    if (global.exitCode === 1) {
+      const defaultPath = process.env.XDG_CONFIG_HOME ? path.join(process.env.XDG_CONFIG_HOME, "git", "attributes") : "~/.config/git/attributes";
+      global = await runGitExecAsync(ctx, repoRoot, ["-c", `codexflow.defaultAttributes=${defaultPath}`, "config", "--path", "--get", "codexflow.defaultAttributes"]);
+    }
+    if (!global.ok) return { ok: false, error: toGitErrorMessage(global, "读取 Git 属性文件位置失败") };
+    res = await withStashPathSelection(repoRoot, global.stdout.replace(/\r?\n$/, ""), files, async (config, attribute) => {
+      const marked = await runGitSpawnAsync(ctx, repoRoot, ["-c", config, "check-attr", "-z", "--stdin", attribute],
+        30_000, undefined, files.join("\0") + "\0");
+      if (!marked.ok) return marked;
+      const expected = files.map((file) => `${file}\0${attribute}\0set\0`).join("");
+      if (marked.stdout !== expected) throw new Error("无法核对全部储藏路径，已保留工作区");
+      return runGitSpawnAsync(ctx, repoRoot, ["-c", config, "--no-literal-pathspecs", ...argv, "--", ":(attr:" + attribute + ")"], 120_000);
+    });
+  } else {
+    res = await runGitSpawnAsync(ctx, repoRoot, files.length ? ["--literal-pathspecs", ...argv, "--", ...files] : argv, 120_000);
   }
-  const res = await runGitSpawnAsync(ctx, repoRoot, argv, 120_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "创建暂存失败") };
   if (files.length <= 0) return { ok: true };
   const selectedPathSet = new Set(files);
@@ -11879,6 +11891,13 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     }
     const repoRoot = repoResolved.repoRoot;
 
+    /** 把依据当前索引进行的校验与随后的写入放在同一个操作内。 */
+    const runIndexAction = async (run: (ctx: GitFeatureContext, root: string, payload: any) => Promise<GitFeatureActionResult>) => {
+      const key = await resolveWorktreeIndexKeyAsync(ctx, repoRoot);
+      if (!key) return { ok: false, error: "无法确认工作树的 Git 索引" };
+      return withIndexTransaction([key], 120_000, ctx.abortSignal, () => run(ctx, repoRoot, args.payload || {}));
+    };
+
     if (action === "branch.popup") return await getBranchPopupDataAsync(ctx, repoRoot);
     if (action === "branch.switch") return await switchRefAsync(ctx, repoRoot, String(args.payload?.ref || ""), args.payload || {});
     if (action === "branch.action") return await runBranchActionAsync(ctx, repoRoot, args.payload || {});
@@ -11903,17 +11922,17 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     if (action === "changes.ignore") return await ignoreFilesAsync(ctx, repoRoot, args.payload || {});
 
     if (action === "commit.create") return await commitSelectedFilesAsync(ctx, repoRoot, args.payload || {});
-    if (action === "changes.rollback") return await rollbackFilesAsync(ctx, repoRoot, args.payload || {});
+    if (action === "changes.rollback") return await runIndexAction(rollbackFilesAsync);
     if (action === "changes.delete") return await deleteFilesAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.stage") return await stageFilesAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.unstage") return await unstageFilesAsync(ctx, repoRoot, args.payload || {});
     if (action === "changes.revertUnstaged") return await revertUnstagedFilesAsync(ctx, repoRoot, args.payload || {});
-    if (action === "changes.restoreFromRevision") return await restoreFilesFromRevisionAsync(ctx, repoRoot, args.payload || {});
+    if (action === "changes.restoreFromRevision") return await runIndexAction(restoreFilesFromRevisionAsync);
     if (action === "changes.writeWorkingFile") return await writeWorkingFileAsync(repoRoot, args.payload || {});
     if (action === "changes.conflictMerge.get") return await getConflictMergeSnapshotActionAsync(ctx, repoRoot, args.payload || {});
-    if (action === "changes.conflictMerge.apply") return await applyConflictMergeSnapshotActionAsync(ctx, repoRoot, args.payload || {});
+    if (action === "changes.conflictMerge.apply") return await runIndexAction(applyConflictMergeSnapshotActionAsync);
     if (action === "changes.conflictResolver.get") return await getConflictResolverEntriesActionAsync(ctx, repoRoot, args.payload || {});
-    if (action === "changes.conflictResolver.apply") return await applyConflictResolverSideActionAsync(ctx, repoRoot, args.payload || {});
+    if (action === "changes.conflictResolver.apply") return await runIndexAction(applyConflictResolverSideActionAsync);
 
     if (action === "diff.get") return await getDiffContentAsync(ctx, repoRoot, args.payload || {});
     if (action === "diff.patch") return await getDiffPatchAsync(ctx, repoRoot, args.payload || {});
@@ -11971,8 +11990,8 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
 
     if (action === "stash.list") return await getStashListAsync(ctx, repoRoot);
     if (action === "stash.create") return await createStashAsync(ctx, repoRoot, args.payload || {});
-    if (action === "stash.apply") return await applyStashAsync(ctx, repoRoot, args.payload || {});
-    if (action === "stash.drop") return await dropStashAsync(ctx, repoRoot, args.payload || {});
+    if (action === "stash.apply") return await runIndexAction(applyStashAsync);
+    if (action === "stash.drop") return await runIndexAction(dropStashAsync);
 
     if (action === "worktree.list") return await getWorktreesAsync(ctx, repoRoot);
     if (action === "worktree.removePreview") return await removeWorktreeAsync(ctx, repoRoot, args.payload || {}, true);

@@ -4,6 +4,7 @@
 
 import { promises as fsp } from "node:fs";
 import path from "node:path";
+import { splitGitPathArgs } from "../pathArgs";
 import {
   ChangeListManagerEx,
   createSystemShelvedChangeListName,
@@ -352,10 +353,10 @@ export class VcsShelveChangesSaver {
    */
   protected async doRollbackAsync(rollbackPlans: RootRollbackPlan[]): Promise<{ ok: true } | { ok: false; error: string }> {
     for (const plan of rollbackPlans) {
-      if (plan.trackedPaths.length > 0) {
+      for (const paths of splitGitPathArgs(plan.trackedPaths)) {
         const restoreRes = await this.runtime.runGitSpawnAsync(
           plan.repoRoot,
-          ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", ...plan.trackedPaths],
+          ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", ...paths],
           180_000,
         );
         if (!restoreRes.ok) {

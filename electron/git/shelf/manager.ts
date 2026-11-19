@@ -2,9 +2,11 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { createHash } from "node:crypto";
-import { promises as fsp } from "node:fs";
+import { createReadStream, createWriteStream, promises as fsp } from "node:fs";
+import { pipeline } from "node:stream/promises";
 import path from "node:path";
 import { toFsPathKey } from "../pathKey";
+import { splitGitPathArgs } from "../pathArgs";
 import { doSystemUnshelveAsync, listApplicableShelfPatchPathsAsync } from "./vcsShelveUtils";
 import type {
   GitShelfManagerRuntime,
@@ -240,12 +242,14 @@ async function checkShelveFiltersAsync(
     .map(([key]) => key.slice("filter.".length, key.lastIndexOf("."))));
   if (filters.size === 0) return { ok: true };
 
-  const attributes = await runtime.runGitExecAsync(repoRoot, ["check-attr", "-z", "filter", "--", ...paths], 30_000);
-  if (!attributes.ok) return { ok: false, error: runtime.toGitErrorMessage(attributes, "读取搁置文件的过滤器失败") };
-  const fields = attributes.stdout.split("\0");
-  for (let index = 0; index + 2 < fields.length; index += 3) {
-    if (filters.has(fields[index + 2]!))
-      return { ok: false, error: `无法确认过滤后的补丁能还原 ${fields[index]}，已保留工作区` };
+  for (const batch of splitGitPathArgs(paths)) {
+    const attributes = await runtime.runGitExecAsync(repoRoot, ["check-attr", "-z", "filter", "--", ...batch], 30_000);
+    if (!attributes.ok) return { ok: false, error: runtime.toGitErrorMessage(attributes, "读取搁置文件的过滤器失败") };
+    const fields = attributes.stdout.split("\0");
+    for (let index = 0; index + 2 < fields.length; index += 3) {
+      if (filters.has(fields[index + 2]!))
+        return { ok: false, error: `无法确认过滤后的补丁能还原 ${fields[index]}，已保留工作区` };
+    }
   }
   return { ok: true };
 }
@@ -306,16 +310,30 @@ async function writeRootPatchFilesAsync(
     };
   }
   const diffArgs = ["--literal-pathspecs", "diff", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", "--submodule=short"];
-  const patchArgs = ["--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--", ...normalizedPaths];
-  const [indexRes, worktreeRes] = await Promise.all([
-    writeGitTextOutputToFileAsync(runtime, repoRoot, [...diffArgs, "--cached", ...patchArgs], indexPatchPath, "生成已暂存改动补丁失败"),
-    writeGitTextOutputToFileAsync(runtime, repoRoot, [...diffArgs, ...patchArgs], worktreePatchPath, "生成工作区改动补丁失败"),
-  ]);
-  if (!indexRes.ok) return indexRes;
-  if (!worktreeRes.ok) return worktreeRes;
+  const batches = splitGitPathArgs(normalizedPaths);
+  /** 每批补丁先验证路径，再按原始字节拼接，避免大补丁占满内存。 */
+  async function writeBatchesAsync(args: string[], target: string, fallback: string): Promise<{ ok: true; paths: string[] } | { ok: false; error: string }> {
+    const saved: string[] = [];
+    const part = target + ".part";
+    try {
+      for (const [index, batch] of batches.entries()) {
+        const output = index === 0 ? target : part;
+        const patch = await writeGitTextOutputToFileAsync(runtime, repoRoot,
+          [...args, "--binary", "--full-index", "--src-prefix=a/", "--dst-prefix=b/", "--", ...batch], output, fallback);
+        if (!patch.ok) return patch;
+        const verified = await verifyShelvedPatchAsync(runtime, repoRoot, [...args, "--name-only", "-z", "--", ...batch], output, patch.hasContent);
+        if (!verified.ok) return verified;
+        for (const file of verified.paths) saved.push(file);
+        if (index && patch.hasContent) await pipeline(createReadStream(part), createWriteStream(target, { flags: "a" }));
+      }
+      return { ok: true, paths: saved };
+    } finally {
+      if (batches.length > 1) await fsp.rm(part, { force: true });
+    }
+  }
   const [indexPaths, worktreePaths] = await Promise.all([
-    verifyShelvedPatchAsync(runtime, repoRoot, [...diffArgs, "--cached", "--name-only", "-z", "--", ...normalizedPaths], indexPatchPath, indexRes.hasContent),
-    verifyShelvedPatchAsync(runtime, repoRoot, [...diffArgs, "--name-only", "-z", "--", ...normalizedPaths], worktreePatchPath, worktreeRes.hasContent),
+    writeBatchesAsync([...diffArgs, "--cached"], indexPatchPath, "生成已暂存改动补丁失败"),
+    writeBatchesAsync(diffArgs, worktreePatchPath, "生成工作区改动补丁失败"),
   ]);
   if (!indexPaths.ok) return indexPaths;
   if (!worktreePaths.ok) return worktreePaths;

@@ -3,11 +3,11 @@
 
 import fs from "node:fs";
 import { promises as fsp } from "node:fs";
-import { spawn } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
-import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, type GitExecResult } from "./exec";
+import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, spawnGitStdoutToFileAsync, type GitExecResult } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
+import { withIndexTransaction } from "./indexWriteLock";
 import { parseWorktreeListPorcelain } from "./worktreeList";
 import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
 import { cleanupWorktreeStateSnapshotAsync, createWorktreeStateSnapshotAsync, type WorktreeStateSnapshot } from "./worktreeStateSnapshot";
@@ -935,6 +935,18 @@ export async function autoCommitWorktreeIfDirtyAsync(args: {
   if (!eligible.ok) return { ok: false, committed: false, error: eligible.error || "autoCommit eligibility check failed" };
   if (!eligible.eligible) return { ok: true, committed: false };
 
+  const index = await resolveGitPathAbsAsync({ repoMainPath: wt, gitPath, name: "index", timeoutMs });
+  if (!index.ok) return { ok: false, committed: false, error: index.error || "无法确认自动提交的索引" };
+  try {
+    const key = path.join(await fsp.realpath(path.dirname(index.absPath)), path.basename(index.absPath));
+    return await withIndexTransaction([key], timeoutMs, undefined, () => commitDirtyWorktreeAsync(wt, gitPath, timeoutMs, msg));
+  } catch (error) {
+    return { ok: false, committed: false, error: String((error as Error).message || error) };
+  }
+}
+
+/** 在同一份索引保护下检查变更、暂存并完成自动提交。 */
+async function commitDirtyWorktreeAsync(wt: string, gitPath: string | undefined, timeoutMs: number, msg: string): Promise<AutoCommitResult> {
   await cleanupLegacyConoutNotificationFileAsync({ dir: wt, gitPath, timeoutMs });
 
   const st = await execGitAsync({ gitPath, argv: ["-C", wt, "status", "--porcelain"], timeoutMs });
@@ -1340,105 +1352,6 @@ async function restoreIndexFromStagedStashAsync(args: {
   } finally {
     try { await fsp.unlink(patchFile); } catch {}
   }
-}
-
-/**
- * 将 git 命令的 stdout 流式写入文件，避免大补丁占用内存（适用于大仓库回收）。
- */
-async function spawnGitStdoutToFileAsync(opts: {
-  gitPath?: string;
-  argv: string[];
-  cwd?: string;
-  timeoutMs: number;
-  outFile: string;
-}): Promise<{ ok: boolean; exitCode: number; stderr: string; error?: string }> {
-  const gitPath = String(opts?.gitPath || "").trim() || "git";
-  const argv = Array.isArray(opts?.argv) ? opts.argv.map((x) => String(x)) : [];
-  const cwd = typeof opts?.cwd === "string" && opts.cwd.trim().length > 0 ? opts.cwd : undefined;
-  const outFile = String(opts?.outFile || "").trim();
-  const timeoutMs = Math.max(200, Math.min(30 * 60_000, Number(opts?.timeoutMs ?? 8000)));
-  if (!outFile) return { ok: false, exitCode: -1, stderr: "", error: "缺少输出文件路径" };
-
-  return await new Promise((resolve) => {
-    let stderr = "";
-    let finished = false;
-    let timedOut = false;
-    let timeoutHandle: any = null;
-
-    const finalize = (res: { ok: boolean; exitCode: number; stderr: string; error?: string }) => {
-      if (finished) return;
-      finished = true;
-      if (timeoutHandle) {
-        try { clearTimeout(timeoutHandle); } catch {}
-        timeoutHandle = null;
-      }
-      resolve(res);
-    };
-
-    try {
-      const ws = fs.createWriteStream(outFile, { flags: "w" });
-      const child = spawn(gitPath, argv, { cwd, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
-
-      timeoutHandle = setTimeout(() => {
-        timedOut = true;
-        try { child.kill(); } catch {}
-        setTimeout(() => { try { child.kill("SIGKILL"); } catch {} }, 800);
-      }, timeoutMs);
-
-      child.stdout?.on("data", (buf: Buffer) => {
-        try {
-          const ok = ws.write(buf);
-          if (!ok) {
-            try { child.stdout?.pause(); } catch {}
-            ws.once("drain", () => {
-              try { child.stdout?.resume(); } catch {}
-            });
-          }
-        } catch {}
-      });
-
-      child.stderr?.on("data", (buf: Buffer) => {
-        const chunk = Buffer.isBuffer(buf) ? buf.toString("utf8") : String(buf || "");
-        stderr += chunk;
-      });
-
-      child.on("error", (err: any) => {
-        try { ws.end(); } catch {}
-        const msg = String(err?.message || err);
-        finalize({ ok: false, exitCode: -1, stderr, error: msg });
-      });
-
-      child.on("close", (code: number | null) => {
-        const exitCode = typeof code === "number" ? code : -1;
-        const done = () => {
-          if (timedOut) {
-            finalize({ ok: false, exitCode, stderr, error: `timeout after ${timeoutMs}ms` });
-            return;
-          }
-          if (exitCode === 0) {
-            finalize({ ok: true, exitCode: 0, stderr: "" });
-            return;
-          }
-          finalize({ ok: false, exitCode, stderr, error: `exit ${exitCode}` });
-        };
-        try {
-          ws.end();
-          ws.once("finish", done);
-          ws.once("error", () => done());
-        } catch {
-          done();
-        }
-      });
-
-      ws.on("error", (e: any) => {
-        const msg = String(e?.message || e);
-        try { child.kill(); } catch {}
-        finalize({ ok: false, exitCode: -1, stderr, error: msg });
-      });
-    } catch (e: any) {
-      finalize({ ok: false, exitCode: -1, stderr, error: String(e?.message || e) });
-    }
-  });
 }
 
 /**

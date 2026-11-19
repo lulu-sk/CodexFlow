@@ -6,6 +6,7 @@ import { constants as fsConstants, promises as fsp } from "node:fs";
 import path from "node:path";
 import { ChangeListManagerEx } from "../changelists";
 import { toFsPathKey } from "../pathKey";
+import { splitGitPathArgs } from "../pathArgs";
 import type {
   GitShelfManagerRuntime,
   GitShelveRestoreOptions,
@@ -189,11 +190,16 @@ export async function listApplicableShelfPatchPathsAsync(
   includedPaths: string[] = [],
   reverse = false,
 ): Promise<{ ok: true; paths: Set<string>; orderedPaths: string[] } | { ok: false; error: string }> {
-  const res = await runtime.runGitExecAsync(
-    repoRoot, ["apply", "--numstat", "-z", ...(reverse ? ["--reverse"] : []), ...includedPaths.map(patchIncludeArg), patchPath], 30_000,
-  );
-  if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, "读取搁置补丁路径失败") };
-  const orderedPaths = res.stdout.split("\0").filter(Boolean).map((line) => line.replace(/^[^\t]+\t[^\t]+\t/, ""));
+  const orderedPaths: string[] = [];
+  const batches = includedPaths.length ? splitGitPathArgs(includedPaths, patchIncludeArg) : [[]];
+  for (const paths of batches) {
+    const res = await runtime.runGitExecAsync(
+      repoRoot, ["apply", "--numstat", "-z", ...(reverse ? ["--reverse"] : []), ...paths.map(patchIncludeArg), patchPath], 30_000,
+    );
+    if (!res.ok) return { ok: false, error: runtime.toGitErrorMessage(res, "读取搁置补丁路径失败") };
+    for (const line of res.stdout.split("\0"))
+      if (line) orderedPaths.push(line.replace(/^[^\t]+\t[^\t]+\t/, ""));
+  }
   return { ok: true, paths: new Set(orderedPaths), orderedPaths };
 }
 
@@ -273,18 +279,24 @@ async function applyShelvedPatchAsync(
 ): Promise<ShelfPathRestoreResult> {
   const appliedPaths: string[] = [];
   if (includedPaths.length === 0) return { appliedPaths };
-  const parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, includedPaths);
-  if (!parsed.ok) return { appliedPaths, error: parsed.error };
   const included = new Set(includedPaths);
+  const batches = splitGitPathArgs(includedPaths, patchIncludeArg);
+  let parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, batches.length > 1 ? [] : includedPaths);
+  if (!parsed.ok) return { appliedPaths, error: parsed.error };
+  const wholePatch = batches.length > 1 && parsed.paths.size === included.size && [...parsed.paths].every((file) => included.has(file));
+  if (batches.length > 1 && !wholePatch) {
+    parsed = await listApplicableShelfPatchPathsAsync(runtime, repoRoot, patchPath, includedPaths);
+    if (!parsed.ok) return { appliedPaths, error: parsed.error };
+  }
   const mismatch = `${fallback}：补丁与文件清单不一致，已保留搁置记录`;
   if ([...parsed.paths].some((item) => !included.has(item))) return { appliedPaths, error: mismatch };
   let error = parsed.paths.size !== included.size ? mismatch : undefined;
   let oldPaths: Awaited<ReturnType<typeof readShelfPatchOldPathsAsync>> | undefined;
 
   /** 应用当前批次，只有 Git 拒绝补丁时才缩小范围重试。 */
-  async function applyBatchAsync(paths: string[]): Promise<void> {
+  async function applyBatchAsync(paths: string[], applyAll = false): Promise<void> {
     if (paths.length === 0) return;
-    const applyArgs = ["--whitespace=nowarn", ...paths.map(patchIncludeArg), patchPath];
+    const applyArgs = ["--whitespace=nowarn", ...(applyAll ? [] : paths.map(patchIncludeArg)), patchPath];
     const direct = await runtime.runGitSpawnAsync(repoRoot, ["apply", ...(withIndex ? ["--index"] : []), ...applyArgs], 180_000);
     if (direct.ok) {
       appliedPaths.push(...paths);
@@ -292,6 +304,10 @@ async function applyShelvedPatchAsync(
     }
     if (direct.exitCode !== 1) {
       error ??= runtime.toGitErrorMessage(direct, fallback);
+      return;
+    }
+    if (applyAll) {
+      for (const batch of batches) await applyBatchAsync(batch);
       return;
     }
     if (paths.length > 1) {
@@ -325,7 +341,11 @@ async function applyShelvedPatchAsync(
     appliedPaths.push(filePath);
   }
 
-  await applyBatchAsync(includedPaths.filter((item) => parsed.paths.has(item)));
+  if (wholePatch) await applyBatchAsync(includedPaths, true);
+  else {
+    const available = parsed.paths;
+    for (const batch of batches) await applyBatchAsync(batch.filter((item) => available.has(item)));
+  }
   return { appliedPaths, error };
 }
 
