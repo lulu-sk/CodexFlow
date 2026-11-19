@@ -193,8 +193,9 @@ export function resolveSelectedDeleteTargets(
       if (cleanPath) out.add(cleanPath);
       continue;
     }
-    const directoryPath = normalizeSelectionPath(node.fullPath);
+    const directoryPath = normalizeSelectionPath(node.workspaceRelativePath ?? node.fullPath);
     if (directoryPath) out.add(directoryPath);
+    else for (const path of node.filePaths) out.add(path);
   }
   return Array.from(out);
 }
@@ -555,7 +556,7 @@ export function deriveCommitSelectionContext(args: {
     canCompareStagedToHead: canCompareWithHead,
     canCompareThreeVersions: canCompareWithHead && canShowLocal,
     canOpenSource: selectedVirtualPaths.length > 0,
-    canDelete: actionableEntries.length > 0,
+    canDelete: args.selectedEntries.length > 0,
     canShowHistory,
     changeListsEnabled,
     stagingAreaEnabled: args.localChangesConfig.stagingAreaEnabled,

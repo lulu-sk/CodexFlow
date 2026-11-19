@@ -3411,11 +3411,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const [commitAdvancedOptionsState, setCommitAdvancedOptionsState] = useState<CommitAdvancedOptionsState>(() => createCommitAdvancedOptionsState());
   const [commitOptionsOpen, setCommitOptionsOpen] = useState<boolean>(false);
   const [specialFilesDialogState, setSpecialFilesDialogState] = useState<null | {
+    groupKey: string;
     cacheKey: string;
     kind: CommitSpecialFilesDialogKind;
     title: string;
-    description: string;
-    entries: GitStatusEntry[];
   }>(null);
   const [ignoreTargetDialogState, setIgnoreTargetDialogState] = useState<null | {
     requests: IgnoreTargetDialogRequest[];
@@ -5347,6 +5346,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const commitTreeGroups = useMemo<CommitPanelTreeGroup[]>(() => {
     return buildCommitTreeGroups(changeEntryGroups, activeCommitGroupingKeys, commitTreeExpanded);
   }, [activeCommitGroupingKeys, changeEntryGroups, commitTreeExpanded]);
+  const specialFilesGroup = specialFilesDialogState
+    ? commitTreeGroups.find((group) => group.key === specialFilesDialogState.groupKey) : undefined;
   const commitRenderRows = useMemo(() => {
     return buildCommitPanelRenderRows(commitTreeGroups, commitGroupExpanded);
   }, [commitGroupExpanded, commitTreeGroups]);
@@ -12795,6 +12796,25 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     [activeChangeListId, buildPreservingNoticeActions, clearCommitAmendRuntimeState, details, displayChangeLists, exportPatchTextAsync, finalizeGitNotice, flushPendingChangeListDraftAsync, loadLogMessageDraftValueAsync, localChangesConfig.changeListsEnabled, localChangesConfig.stagingAreaEnabled, logItems, openActionDialogAsync, openDiffAsync, openInteractiveRebaseDialogAsync, openOperationProblemDialog, openPushDialogAsync, presentHistoryRewriteFeedbackAsync, refreshAllAsync, removeGitNoticeByRequestId, repoBranch, repoRoot, resolveCommitWorkflowPayloadAsync, selectedCommitHashes],
   );
 
+  /** 确认当前选区的实际删除目标，完成后同步文件树。 */
+  const deleteSelectedFilesAsync = useCallback(async (files: string[], untracked: string[], targets = files): Promise<void> => {
+    if (!repoRoot || !targets.length || actionDialogResolveRef.current) return;
+    const name = targets[0].split(/[\\/]/).pop() || targets[0];
+    const description = targets.length > 1
+      ? gt("workbench.changes.deleteItemsConfirm", "确定删除所选 {{count}} 个项目吗？", { count: targets.length })
+      : files.includes(targets[0])
+        ? gt("workbench.changes.deleteFileConfirm", "确定删除所选文件 '{{name}}' 吗？", { name })
+        : gt("workbench.changes.deleteFolderConfirm", "确定删除所选文件夹 '{{name}}' 吗？", { name });
+    const form = await openActionDialogAsync({
+      title: gt("workbench.common.delete", "删除"), description,
+      confirmText: gt("workbench.common.delete", "删除"), fields: [],
+    });
+    if (!form) return;
+    const res = await deleteFilesAsync(repoRoot, files, untracked, targets);
+    if (!res.ok) setError(getErrorText(res.error, "workbench.changes.deleteFailed", "删除失败"));
+    else await refreshAllAsync({ keepLog: true });
+  }, [getErrorText, gt, openActionDialogAsync, refreshAllAsync, repoRoot]);
+
   /**
    * 处理变更文件右键菜单动作。
    */
@@ -12804,7 +12824,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       changeListIdHint?: string,
       options?: {
         selectionSnapshot?: ReturnType<typeof buildCommitMenuSelectionSnapshot>;
-        targetKindHint?: MenuState["targetKind"];
       },
     ): Promise<void> => {
       if (!repoRoot) return;
@@ -12845,26 +12864,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         predicate: (entry) => !entry.ignored && (entry.staged || entry.unstaged || entry.untracked),
       });
       const availableChangeListIds = new Set((status?.changeLists?.lists || []).map((one) => String(one.id || "").trim()).filter(Boolean));
-      /**
-       * 生成与参考实现 `VirtualFileDeleteProvider` 一致的删除确认文案。
-       */
-      const confirmDeleteSelectionAsync = async (): Promise<boolean> => {
-        const effectiveTargets = Array.from(new Set((actionSelectedDeleteTargets.length > 0 ? actionSelectedDeleteTargets : files).filter(Boolean)));
-        if (effectiveTargets.length === 0) return false;
-        const targetName = effectiveTargets[0].replace(/\\/g, "/").split("/").filter(Boolean).pop() || effectiveTargets[0];
-        const description = effectiveTargets.length === 1
-          ? (options?.targetKindHint === "folder"
-              ? gt("workbench.changes.deleteFolderConfirm", "确定删除所选文件夹 '{{name}}' 吗？", { name: targetName })
-              : gt("workbench.changes.deleteFileConfirm", "确定删除所选文件 '{{name}}' 吗？", { name: targetName }))
-          : gt("workbench.changes.deleteItemsConfirm", "确定删除所选 {{count}} 个项目吗？", { count: effectiveTargets.length });
-        const form = await openActionDialogAsync({
-          title: gt("workbench.common.delete", "删除"),
-          description,
-          confirmText: gt("workbench.common.delete", "删除"),
-          fields: [],
-        });
-        return !!form;
-      };
       /**
        * 解析变更列表动作的目标列表，遵循“唯一目标列表”规则。
        */
@@ -12991,13 +12990,9 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
       if (action === "delete") {
-        if (!files.length) return;
-        const confirmed = await confirmDeleteSelectionAsync();
-        if (!confirmed) return;
+        if (!actionSelectionContext.canDelete) return;
         const untracked = actionSelectedActionableEntries.filter((x) => x.untracked).map((x) => x.path);
-        const res = await deleteFilesAsync(repoRoot, files, untracked, actionSelectedDeleteTargets);
-        if (!res.ok) setError(getErrorText(res.error, "workbench.changes.deleteFailed", "删除失败"));
-        else await refreshAllAsync({ keepLog: true });
+        await deleteSelectedFilesAsync(selectedEntryPaths, untracked, actionSelectedDeleteTargets.length ? actionSelectedDeleteTargets : selectedEntryPaths);
         return;
       }
       if (action === "addToVcs") {
@@ -13254,7 +13249,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
     },
-    [activeChangeListId, applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, toolbarState.rollback.enabled, trackedRollbackEntries, trackedStageOperationBatches],
+    [activeChangeListId, applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, deleteSelectedFilesAsync, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, toolbarState.rollback.enabled, trackedRollbackEntries, trackedStageOperationBatches],
   );
 
   /**
@@ -15964,6 +15959,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               busy={commitTreeBusy}
               containerRef={commitTreeContainerRef}
               onActivate={() => setActiveSelectionScope("commit")}
+              onDeleteSelection={active && !menu && commitSelectionContext.canDelete
+                ? () => { void runChangeMenuActionAsync("delete"); } : undefined}
               onSelectRow={(rowKey, event) => {
                 selectCommitTreeRow(rowKey, event);
               }}
@@ -16016,11 +16013,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               }}
               onBrowseGroup={(group) => {
                 setSpecialFilesDialogState({
+                  groupKey: group.key,
                   cacheKey: group.kind,
                   kind: group.kind === "ignored" ? "ignored" : group.kind === "conflict" ? "conflict" : "unversioned",
                   title: group.label,
-                  description: gt("workbench.misc.changeListManyFilesDescription", "该节点包含 {{count}} 个文件，按大量文件节点语义改为通过浏览对话框查看。", { count: group.entries.length }),
-                  entries: group.entries,
                 });
               }}
               onIgnorePaths={(paths, anchor) => {
@@ -16064,8 +16060,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                   cacheKey={specialFilesDialogState?.cacheKey || "special-files"}
                   kind={specialFilesDialogState?.kind || "unversioned"}
                   title={specialFilesDialogState?.title || gt("workbench.specialFiles.browseTitle", "浏览文件")}
-                  description={specialFilesDialogState?.description || ""}
-              entries={specialFilesDialogState?.entries || []}
+              description={gt("workbench.misc.changeListManyFilesDescription", "该节点包含 {{count}} 个文件，按大量文件节点语义改为通过浏览对话框查看。", { count: specialFilesGroup?.entries.length || 0 })}
+              entries={specialFilesGroup?.entries || []}
               viewOptions={viewOptions}
               initialGroupingKeys={activeCommitGroupingKeys}
               availableGroupingKeys={availableCommitGroupingKeys}
@@ -16089,15 +16085,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
                 }
                 await refreshAllAsync({ keepLog: true });
               }}
-              onDeletePaths={async (paths) => {
-                if (!repoRoot || paths.length === 0) return;
-                const res = await deleteFilesAsync(repoRoot, paths, paths);
-                if (!res.ok) {
-                  setError(getErrorText(res.error, "workbench.changes.deleteFailed", "删除失败"));
-                  return;
-                }
-                await refreshAllAsync({ keepLog: true });
-              }}
+              onDeletePaths={(paths) => deleteSelectedFilesAsync(paths, paths)}
               onIgnoreEntries={(entries, anchor) => {
                 void openIgnoreTargetDialogForEntriesAsync(entries, anchor);
               }}
@@ -18364,7 +18352,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         setMenu(null);
         void runChangeMenuActionAsync(action, contextChangeListId || undefined, {
           selectionSnapshot: menuCommitSelectionSnapshot,
-          targetKindHint: menu.targetKind,
         });
       };
       const sharedMenuSections = buildCommitTreeSharedMenuSections({

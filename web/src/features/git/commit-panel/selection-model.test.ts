@@ -184,6 +184,8 @@ describe("commit panel selection model", () => {
     ]);
 
     expect(resolveSelectedDeleteTargets(["node:dir:web/src"], rowMap, nodeMap)).toEqual(["web/src"]);
+    nodeMap.set(directoryNode.key, { ...directoryNode, fullPath: "src", workspaceRelativePath: "web/src" });
+    expect(resolveSelectedDeleteTargets(["node:dir:web/src"], rowMap, nodeMap)).toEqual(["web/src"]);
     expect(resolveExplicitSelectedChangeListIds(["node:dir:web/src"], rowMap)).toEqual([]);
 
     const ctx = deriveCommitSelectionContext({

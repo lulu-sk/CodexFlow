@@ -18,7 +18,7 @@ import { normalizeCommitGroupingKeys } from "./config";
 import { resolveCommitTreeLocationTarget, type GitFileLocationTarget } from "./context-menu-model";
 import { buildSpecialFilesDataSnapshot } from "./data-context";
 import { buildCommitTree, formatCommitNodeTextForDisplay } from "./changes-tree-view-model";
-import { buildCommitTreeCopyText, findCommitSpeedSearchMatch } from "./tree-interactions";
+import { buildCommitTreeCopyText, findCommitSpeedSearchMatch, isTreeDeleteShortcut } from "./tree-interactions";
 import type { CommitPanelRenderRow, CommitSpecialFilesDialogKind } from "./types";
 
 const SPECIAL_FILES_OVERSCAN = 8;
@@ -607,7 +607,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 {gt("workbench.changes.toolbar.collapseAll", "收起全部")}
               </Button>
             ) : null}
-            {kind === "ignored" ? (
+            {kind !== "conflict" ? (
               <Button
                 size="xs"
                 variant="secondary"
@@ -618,7 +618,8 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 <Trash2 className="mr-1 h-3.5 w-3.5" />
                 {gt("specialFilesDialog.actions.delete", "删除")}
               </Button>
-            ) : kind === "unversioned" ? (
+            ) : null}
+            {kind === "unversioned" ? (
               <>
                 <Button
                   size="xs"
@@ -717,6 +718,13 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
                 return;
               }
               if (treeRows.length === 0) return;
+              if (kind !== "conflict" && dataSnapshot.canDelete && !currentState.speedSearchOpen && isTreeDeleteShortcut(event.nativeEvent)) {
+                event.preventDefault();
+                event.stopPropagation();
+                setActionMenuState(null);
+                void runCurrentActionAsync("delete");
+                return;
+              }
               const currentIndex = Math.max(0, treeRows.findIndex((row) => row.node.key === focusedNodeKey));
               if (event.key === "ArrowDown") {
                 event.preventDefault();
@@ -896,7 +904,7 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
             data-action-group={actionGroups.popupActionGroupId}
             onMouseDown={(event) => event.stopPropagation()}
           >
-            {kind === "ignored" ? (
+            {kind !== "conflict" ? (
               <button
                 type="button"
                 disabled={!dataSnapshot.canDelete}
@@ -908,7 +916,8 @@ export function SpecialFilesDialog(props: SpecialFilesDialogProps): React.ReactE
               >
                 {gt("specialFilesDialog.actions.delete", "删除")}
               </button>
-            ) : kind === "unversioned" ? (
+            ) : null}
+            {kind === "unversioned" ? (
               <>
                 <button
                   type="button"
