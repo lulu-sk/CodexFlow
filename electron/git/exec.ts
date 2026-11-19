@@ -59,6 +59,8 @@ function buildGitProcessEnv(): NodeJS.ProcessEnv {
   if (!String(env.LANG || "").trim()) env.LANG = "C.UTF-8";
   env.GIT_PAGER = "cat";
   env.GIT_TERMINAL_PROMPT = "0";
+  // 后台状态查询跳过可选的索引写入，避免与正在执行的回滚争锁。
+  env.GIT_OPTIONAL_LOCKS = "0";
   return env;
 }
 

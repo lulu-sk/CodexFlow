@@ -2852,9 +2852,7 @@ async function resolveRollbackChangesAsync(
   if (files.length <= 0) return [];
 
   const statusRes = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z"], 12_000);
-  if (!statusRes.ok) {
-    return files.map((filePath) => ({ path: filePath }));
-  }
+  if (!statusRes.ok) throw new Error(toGitErrorMessage(statusRes, "读取待回滚文件状态失败"));
 
   const statusEntries = parseCommitPanelStatusPorcelainV2Z(statusRes.stdout);
   const statusByPath = new Map<string, (typeof statusEntries)[number]>();
@@ -2889,10 +2887,11 @@ async function resolveRollbackChangesAsync(
 async function rollbackFilesAsync(ctx: GitFeatureContext, repoRoot: string, payload: any): Promise<GitFeatureActionResult> {
   const changes = await resolveRollbackChangesAsync(ctx, repoRoot, payload);
   return await executeRollbackChangesAsync({
-    async runGitSpawnAsync(runtimeRepoRoot, argv, timeoutMs) {
-      return await runGitSpawnAsync(ctx, runtimeRepoRoot, argv, timeoutMs);
+    /** 复用批量路径传参，并在写入失败时终止后续回滚。 */
+    async runGitForPathsAsync(argv, paths) {
+      const res = await runGitForPathsAsync(ctx, repoRoot, argv, paths);
+      if (!res.ok) throw new Error(toGitErrorMessage(res, "回滚所选文件失败"));
     },
-    toGitErrorMessage,
   }, repoRoot, changes);
 }
 

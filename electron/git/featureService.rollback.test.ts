@@ -1,8 +1,10 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import * as gitExec from "./exec";
 import { execGitAsync, type GitExecResult } from "./exec";
+import type { GitConsoleEntry } from "./consoleStore";
 import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
 
@@ -63,6 +65,93 @@ async function createRepoFixture(prefix: string): Promise<RepoFixture> {
 }
 
 describe("featureService rollback action", () => {
+  it("133 个文件一次恢复，保留未勾选的修改", async () => {
+    const fixture = await createRepoFixture("codexflow-rollback-batch");
+    try {
+      const files = Array.from({ length: 133 }, (_, i) => `Assets/Art/Material/Furniture [${i}].mat`);
+      await Promise.all(files.map((file) => writeFileAsync(fixture.repo, file, "base\n")));
+      await gitAsync(fixture.repo, ["add", "Assets"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "assets"]);
+      await Promise.all([...files, "tracked.txt"].map((file) => writeFileAsync(fixture.repo, file, "local\n")));
+      const args = { payload: { repoPath: fixture.repo }, userDataPath: fixture.userDataPath };
+      const [result, refresh] = await Promise.all([
+        dispatchGitFeatureAction({ ...args, action: "changes.rollback", payload: { ...args.payload, files } }),
+        dispatchGitFeatureAction({ ...args, action: "status.get" }),
+      ]);
+      expect(result.ok, result.error).toBe(true);
+      expect(refresh.ok, refresh.error).toBe(true);
+      expect(await gitAsync(fixture.repo, ["status", "--porcelain"])).toMatch(/^ M tracked\.txt\s*$/);
+      const log = await dispatchGitFeatureAction({ ...args, action: "console.get", payload: { ...args.payload, limit: 500 } });
+      expect(log.data.items.filter((item: GitConsoleEntry) => item.command.includes(" restore "))).toHaveLength(1);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
+  it("读取状态失败时保留已暂存的新增文件", async () => {
+    const fixture = await createRepoFixture("codexflow-rollback-status-error");
+    const exec = gitExec.execGitAsync;
+    const spy = vi.spyOn(gitExec, "execGitAsync").mockImplementation((options) => options.argv.includes("status")
+      ? Promise.resolve({ ok: false, stdout: "", stderr: "status unavailable", exitCode: 1 })
+      : exec(options));
+    try {
+      await writeFileAsync(fixture.repo, "added.txt", "local\n");
+      await gitAsync(fixture.repo, ["add", "added.txt"]);
+      const result = await dispatchGitFeatureAction({
+        action: "changes.rollback", payload: { repoPath: fixture.repo, files: ["added.txt"] }, userDataPath: fixture.userDataPath,
+      });
+      expect(result.ok).toBe(false);
+      expect(result.error).toContain("status unavailable");
+      expect(await gitAsync(fixture.repo, ["diff", "--cached", "--name-only"])).toBe("added.txt\n");
+      expect(await fsp.readFile(path.join(fixture.repo, "added.txt"), "utf8")).toBe("local\n");
+    } finally {
+      spy.mockRestore();
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
+  it("面板刷新读取状态时不回写索引", async () => {
+    const fixture = await createRepoFixture("codexflow-rollback-refresh");
+    try {
+      const indexPath = path.join(fixture.repo, ".git", "index");
+      const before = await fsp.readFile(indexPath);
+      const earlier = new Date(Date.now() - 60_000);
+      await fsp.utimes(path.join(fixture.repo, "tracked.txt"), earlier, earlier);
+      const status = await dispatchGitFeatureAction({
+        action: "status.get", payload: { repoPath: fixture.repo }, userDataPath: fixture.userDataPath,
+      });
+      expect(status.ok, status.error).toBe(true);
+      expect(await fsp.readFile(indexPath)).toEqual(before);
+      // 相同状态允许可选锁时，Git 会把新的文件时间写回索引。
+      const control = await execGitAsync({
+        cwd: fixture.repo, argv: ["status", "--porcelain"], envPatch: { GIT_OPTIONAL_LOCKS: "1" }, timeoutMs: 20_000,
+      });
+      expect(control.ok, control.stderr).toBe(true);
+      expect(await fsp.readFile(indexPath)).not.toEqual(before);
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
+  it("回滚仅大小写变化的重命名时恢复原来的文件名和内容", async () => {
+    const fixture = await createRepoFixture("codexflow-rollback-case");
+    try {
+      await gitAsync(fixture.repo, ["mv", "rename.txt", "RENAME.txt"]);
+      await gitAsync(fixture.repo, ["commit", "-m", "uppercase"]);
+      await gitAsync(fixture.repo, ["mv", "RENAME.txt", "rename.txt"]);
+      await writeFileAsync(fixture.repo, "rename.txt", "local edit\n");
+      const res = await dispatchGitFeatureAction({
+        action: "changes.rollback", payload: { repoPath: fixture.repo, files: ["rename.txt"] }, userDataPath: fixture.userDataPath,
+      });
+      expect(res.ok, res.error).toBe(true);
+      expect(await fsp.readdir(fixture.repo)).toContain("RENAME.txt");
+      expect((await fsp.readFile(path.join(fixture.repo, "RENAME.txt"), "utf8")).trim()).toBe("rename");
+      expect(await gitAsync(fixture.repo, ["status", "--porcelain"])).toBe("");
+    } finally {
+      await fixture.cleanup();
+    }
+  }, 90_000);
+
   it("回滚带前导空格的文件时保留另一个同名文件", async () => {
     const fixture = await createRepoFixture("codexflow-rollback-leading-space");
     try {
