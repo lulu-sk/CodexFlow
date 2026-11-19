@@ -50,7 +50,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
   const emptyRoots = async () => [];
   let indexedSessions = indexed ? sessions : [];
   let indexComplete = indexed;
-  const searchCcSwitchHistoryBodies = vi.fn(async (_dbPath, _query, _sources) => ({ positions: [0], status: "ready" }));
+  const searchHistoryBodies = vi.fn(async (_dbPath, _query, _sources, _catalogue) => ({ positions: [0], status: "ready" }));
   const handler = loadHistoryHandler("history.list", {
     ensureHistoryIndexLoaded: async () => {},
     getIndexedSummaries: () => indexedSessions,
@@ -72,8 +72,12 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     compareHistoryPageCursors,
     findHistoryPageStart,
     getHistoryPageCursor,
-    searchCcSwitchHistoryBodies,
-    os: { homedir: () => "/home/example" },
+    searchHistoryBodies,
+    historyBodyIndexPath: "/profile/history-body-index-v1.sqlite",
+    historyBodySearchRevision: 0,
+    historyBodySearchPauseCount: 0,
+    getIndexedHistoryBodyRevision: () => "file-version",
+    fs: { existsSync: () => false },
     path,
     selectCurrentHistorySummaries,
     findIndexedHistoryRecoveryTarget: () => undefined,
@@ -86,7 +90,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     perfLogger: { time: async (_label: string, action: () => Promise<unknown>) => action() },
     ...overrides,
   });
-  return { handler, listHistory, sessions, searchCcSwitchHistoryBodies,
+  return { handler, listHistory, sessions, searchHistoryBodies,
     /** 模拟后台索引发布新的摘要快照。 */
     publishIndex: (next: typeof sessions, complete = indexComplete) => { indexedSessions = next; indexComplete = complete; } };
 }
@@ -301,14 +305,36 @@ describe("历史收藏 IPC 集成", () => {
     expect(listHistory).not.toHaveBeenCalled();
   });
 
-  it("正文有超过一页的部分命中时，不声称已找到全范围最近的结果", async () => {
-    const { handler, searchCcSwitchHistoryBodies } = createListHandler(true);
-    searchCcSwitchHistoryBodies.mockResolvedValueOnce({
-      positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, position) => position), status: "partial",
+  it.each(["partial", "lowDisk"])("正文状态 %s 时，不把部分结果当作完整结果", async (status) => {
+    const { handler, searchHistoryBodies } = createListHandler(true);
+    searchHistoryBodies.mockResolvedValueOnce({
+      positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, position) => position), status,
     });
     const result = await handler(null, { scope: "all_sessions", query: "example", contentSearch: true });
     expect(result.sessions).toHaveLength(HISTORY_SESSION_SEARCH_LIMIT);
-    expect(result).toMatchObject({ bodyStatus: "partial", searchLimited: false });
+    expect(result).toMatchObject({ bodyStatus: status, searchLimited: false });
+  });
+
+  it("摘要仍在补齐时，正文搜索仍返回当前范围的索引进度与已有命中", async () => {
+    const { handler, sessions, publishIndex, searchHistoryBodies } = createListHandler(false);
+    publishIndex(sessions.slice(0, 20));
+    const progress = { processed: 3, total: 20 };
+    const batch = { positions: [0], status: "indexing", progress };
+    searchHistoryBodies.mockResolvedValueOnce(batch);
+    const args = { scope: "all_sessions", query: "example" };
+    expect(await handler(null, args)).toMatchObject({ summaryPending: true });
+    expect(await handler(null, { ...args, contentSearch: true })).toMatchObject({
+      sessions: [sessions[0]], bodyStatus: "indexing", bodyProgress: progress,
+    });
+  });
+
+  it("最后一条历史删除后，已建的正文索引在下次搜索时清理", async () => {
+    const { handler, publishIndex, searchHistoryBodies } = createListHandler(true, { fs: { existsSync: () => true } });
+    publishIndex([]);
+    searchHistoryBodies.mockResolvedValueOnce({ positions: [], status: "ready" });
+    expect(await handler(null, { scope: "all_sessions", query: "example", contentSearch: true }))
+      .toMatchObject({ ok: true, sessions: [], bodyStatus: "ready" });
+    expect(searchHistoryBodies).toHaveBeenCalledWith("/profile/history-body-index-v1.sqlite", "example", [], []);
   });
 
   it.each([true, false])("索引启用=%s：删除同一时间戳的页边界后仍能续页", async (indexed) => {
@@ -325,29 +351,37 @@ describe("历史收藏 IPC 集成", () => {
   });
 
   it("搜索直接查到首屏之外的摘要，不为此读取正文或加载后续页面", async () => {
-    const { handler, listHistory, searchCcSwitchHistoryBodies } = createListHandler(true);
+    const { handler, listHistory, searchHistoryBodies } = createListHandler(true);
     const result = await handler(null, { scope: "all_sessions", limit: 1, query: "SESSION 680" });
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-680"]);
     expect(listHistory).not.toHaveBeenCalled();
-    expect(searchCcSwitchHistoryBodies).not.toHaveBeenCalled();
+    expect(searchHistoryBodies).not.toHaveBeenCalled();
+  });
+
+  it("清缓存期间只暂停正文索引，摘要仍可查询", async () => {
+    const { handler, searchHistoryBodies } = createListHandler(true, { historyBodySearchPauseCount: 1 });
+    const query = { scope: "all_sessions", query: "680" };
+    expect(await handler(null, { ...query, contentSearch: true })).toEqual({ ok: true, sessions: [], bodyStatus: "partial" });
+    expect(searchHistoryBodies).not.toHaveBeenCalled();
+    expect((await handler(null, query)).sessions).toHaveLength(1);
   });
 
   it("正文只检索范围内的收藏，摘要和正文各自返回命中", async () => {
-    const { handler, searchCcSwitchHistoryBodies } = createListHandler(true);
+    const { handler, searchHistoryBodies } = createListHandler(true);
     const result = await handler(null, { scope: "current_project", projectWslPath: "/workspace/project", favoritesOnly: true, query: "680", contentSearch: true });
-    expect(searchCcSwitchHistoryBodies.mock.calls[0][2]).toEqual([
-      { providerId: "codex", filePath: "/sessions/650.jsonl" },
-      { providerId: "codex", filePath: "/sessions/680.jsonl" },
-    ]);
+    expect(searchHistoryBodies).toHaveBeenCalledWith("/profile/history-body-index-v1.sqlite", "680", [
+      { providerId: "codex", filePath: "/sessions/650.jsonl", revision: "file-version" },
+      { providerId: "codex", filePath: "/sessions/680.jsonl", revision: "file-version" },
+    ], expect.any(Array));
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-650"]);
     const summary = await handler(null, { scope: "current_project", projectWslPath: "/workspace/project", favoritesOnly: true, query: "680" });
     expect(summary.sessions.map((session: any) => session.id)).toEqual(["session-680"]);
-    expect(searchCcSwitchHistoryBodies).toHaveBeenCalledTimes(1);
+    expect(searchHistoryBodies).toHaveBeenCalledTimes(1);
   });
 
   it("正文核验期间替换文件时，仅丢弃旧文件的命中", async () => {
-    const { handler, sessions, publishIndex, searchCcSwitchHistoryBodies } = createListHandler(true);
-    searchCcSwitchHistoryBodies.mockImplementationOnce(async () => {
+    const { handler, sessions, publishIndex, searchHistoryBodies } = createListHandler(true);
+    searchHistoryBodies.mockImplementationOnce(async () => {
       publishIndex([{ ...sessions[0], filePath: "/sessions/replacement.jsonl" }, ...sessions.slice(1)]);
       return { positions: [0, 1], status: "ready" };
     });

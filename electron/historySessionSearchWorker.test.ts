@@ -4,111 +4,183 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { expect, it, vi } from "vitest";
-import { readCcSwitchHistoryBodies } from "./historySessionSearchWorker";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { Compressor } from "zstd-napi";
 import { HISTORY_SESSION_SEARCH_LIMIT } from "./agentSessions/shared/sessionSearch";
+import { HistoryBodyIndex } from "./historySessionSearchWorker";
+import * as historyBodyText from "./historySessionSearchText";
+import type { SessionSearchSource, SessionSearchTask } from "./historySessionSearch";
 
-it("按字面查找中英文正文，只接受范围内且签名仍有效的会话", () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-search-fixture-"));
-  try {
-    const file = path.join(root, "indexed.jsonl");
-    const stale = path.join(root, "stale.jsonl");
-    const other = path.join(root, "outside.jsonl");
-    const dbPath = path.join(root, "session-index.db");
-    const SQLite = require("better-sqlite3");
-    const db = new SQLite(dbPath);
-    try {
-      db.exec(`PRAGMA user_version=2;
-        CREATE TABLE indexed_sources(id INTEGER PRIMARY KEY, provider_id TEXT, source_path TEXT, modified_ns INTEGER, len INTEGER);
-        CREATE VIRTUAL TABLE message_text USING fts5(text UNINDEXED, normalized, tokenize='trigram case_sensitive 1');`);
-      const source = db.prepare("INSERT INTO indexed_sources VALUES (?, 'codex', ?, ?, ?)");
-      const message = db.prepare("INSERT INTO message_text(rowid,text,normalized) VALUES (?, ?, ?)");
-      for (const [index, filePath] of [other, stale, file].entries()) {
-        const id = index + 1;
-        fs.writeFileSync(filePath, "{}\n", "utf8");
-        const signature = fs.statSync(filePath, { bigint: true });
-        source.run(id, filePath, signature.mtimeNs, signature.size);
-        const text = '正文短语 example"value';
-        message.run(id * 2 ** 24, text, text);
-      }
-    } finally {
-      db.close();
-    }
-    fs.appendFileSync(stale, "{}\n", "utf8");
-    const scope = [stale, file].map((filePath) => ({ providerId: "codex", filePath }));
-    expect(readCcSwitchHistoryBodies(dbPath, "正文", scope)).toEqual({ positions: [1], status: "ready" });
-    expect(readCcSwitchHistoryBodies(dbPath, 'example"value', scope)).toEqual({ positions: [1], status: "ready" });
-    expect(readCcSwitchHistoryBodies(dbPath, "没有命中", scope)).toEqual({ positions: [], status: "ready" });
-    expect(readCcSwitchHistoryBodies(dbPath, "正文", [{ providerId: "claude", filePath: file }])).toEqual({ positions: [], status: "unavailable" });
-    // 第一条已确认后推进时钟，验证软时限不会丢掉已找到的结果。
-    const statSync = fs.statSync;
-    let expired = false;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => expired ? 4000 : 1000);
-    const statSpy = vi.spyOn(fs, "statSync").mockImplementation(((filePath: string, options: fs.StatOptions) => {
-      const result = statSync(filePath, options);
-      if (filePath === file) expired = true;
-      return result;
-    }) as typeof fs.statSync);
-    try {
-      expect(readCcSwitchHistoryBodies(dbPath, "example", [...scope, { providerId: "codex", filePath: other }]))
-        .toEqual({ positions: [1], status: "partial" });
-    } finally {
-      statSpy.mockRestore();
-      clock.mockRestore();
-    }
-  } finally {
-    for (const entry of fs.readdirSync(root)) fs.unlinkSync(path.join(root, entry));
-    fs.rmdirSync(root);
-  }
+let root: string;
+let dbPath: string;
+let index: HistoryBodyIndex;
+
+beforeEach(() => {
+  root = fs.mkdtempSync(path.join(os.tmpdir(), "history-search-fixture-"));
+  dbPath = path.join(root, "local-index.sqlite");
+  index = new HistoryBodyIndex(dbPath);
 });
 
-it.each([false, true])("常见词先核验最新会话，候选扫描超时=%s", (scanTimedOut) => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-search-common-"));
-  const dbPath = path.join(root, "search.db");
+afterEach(() => {
+  index.close();
+  fs.rmSync(root, { recursive: true });
+});
+
+/** 使用各引擎的真实文件布局创建隔离夹具。 */
+function records(file: string, values: unknown[]): string {
+  const fullPath = path.join(root, file);
+  fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+  fs.writeFileSync(fullPath, values.map((value) => JSON.stringify(value)).join("\n") + "\n", "utf8");
+  return fullPath;
+}
+
+/** 生成 Codex 用户或助手的正文记录。 */
+function message(text: string, role = "assistant") {
+  return { type: "response_item", payload: { type: "message", role, content: [{ type: "text", text }] } };
+}
+
+/** 重复索引批次直至完成，失败时避免测试无限等待。 */
+async function search(query: string, options?: Pick<SessionSearchTask, "sources" | "catalogue">) {
+  let result = await index.search({ dbPath, query, ...options });
+  for (let attempt = 0; result.status === "indexing" && attempt < 50; attempt++)
+    result = await index.search({ dbPath, query });
+  return result;
+}
+
+it("在空白应用档案自行建索引，按字面匹配长短词、符号和跨块文本", async () => {
+  const codex = records("main.jsonl", [
+    message("<user_instructions>hidden-context</user_instructions>\n请查项目正文关键词", "user"),
+    message('ÉCLAIR example"value literal[?]*'),
+    message(`${"内容".repeat(8190)}chunkseam`),
+    { type: "response_item", payload: { type: "function_call_output", output: "hidden-tool" } },
+    { type: "event_msg", payload: { type: "agent_message", message: "旧版答复" } },
+  ]);
+  const other = records("other.jsonl", [message("other-scope")]);
+  const scope: SessionSearchSource[] = [{ providerId: "codex", filePath: other }, { providerId: "codex", filePath: codex }];
+  expect(await search("正文关键词", { sources: scope })).toEqual({ positions: [1], status: "ready" });
+  for (const query of ["正文", 'example"value', "éclair", "literal[?]*", "chunkseam", "旧版答复"])
+    expect(await search(query)).toEqual({ positions: [1], status: "ready" });
+  for (const query of ["hidden-context", "hidden-tool"])
+    expect(await search(query)).toEqual({ positions: [], status: "ready" });
+  expect(await search("other-scope", { sources: [scope[1]] })).toEqual({ positions: [], status: "ready" });
+});
+
+it("重开后复用未变更会话，更新或删除只影响对应会话", async () => {
+  const active = records("active.jsonl", [message("old message")]);
+  const retained = records("retained.jsonl", [message("stable message")]);
+  const sources: SessionSearchSource[] = [active, retained].map((filePath) => ({ providerId: "codex", filePath }));
+  expect(await search("message", { sources })).toEqual({ positions: [0, 1], status: "ready" });
+  index.close();
+  index = new HistoryBodyIndex(dbPath);
+  const parse = vi.spyOn(historyBodyText, "indexHistoryBodyText");
+  try {
+    expect(await search("stable", { sources })).toEqual({ positions: [1], status: "ready" });
+    expect(parse).not.toHaveBeenCalled();
+  } finally { parse.mockRestore(); }
+  records("active.jsonl", [message("replacement body")]);
+  expect(await search("old message")).toEqual({ positions: [], status: "partial" });
+  expect(await search("replacement body")).toEqual({ positions: [0], status: "ready" });
+  fs.unlinkSync(active);
+  expect(await search("replacement body", { sources: [sources[1]], catalogue: [retained] })).toEqual({ positions: [], status: "ready" });
   const SQLite = require("better-sqlite3");
+  const db = new SQLite(dbPath, { readonly: true });
   try {
-    const db = new SQLite(dbPath);
-    const sources = Array.from({ length: 3000 }, (_, index) => ({ providerId: "codex", filePath: `/sessions/${index}.jsonl` }));
-    try {
-      db.exec(`PRAGMA user_version=2;
-        CREATE TABLE indexed_sources(id INTEGER PRIMARY KEY, provider_id TEXT, source_path TEXT, modified_ns INTEGER, len INTEGER);
-        CREATE VIRTUAL TABLE message_text USING fts5(text UNINDEXED, normalized, tokenize='trigram case_sensitive 1');`);
-      const source = db.prepare("INSERT INTO indexed_sources VALUES (?, 'codex', ?, 1, 3)");
-      const message = db.prepare("INSERT INTO message_text(rowid,text,normalized) VALUES (?, 'common', 'common')");
-      db.transaction(() => {
-        for (const [position, item] of sources.entries()) {
-          const id = sources.length - position;
-          source.run(id, item.filePath);
-          message.run(id * 2 ** 24);
-        }
-      })();
-    } finally {
-      db.close();
-    }
-    let elapsed = 0;
-    let clockReads = 0;
-    const clock = vi.spyOn(performance, "now").mockImplementation(() => (
-      (scanTimedOut && ++clockReads > sources.length + 1500 ? 1501 : 0) + elapsed
-    ));
-    const stat = fs.statSync;
-    const disk = vi.spyOn(fs, "statSync").mockImplementation(((filePath: string, options: fs.StatOptions) => {
-      if (!filePath.startsWith("/sessions/")) return stat(filePath, options);
-      elapsed++;
-      return { isFile: () => true, size: 3n, mtimeNs: 1n };
-    }) as typeof fs.statSync);
-    try {
-      const result = readCcSwitchHistoryBodies(dbPath, "common", sources);
-      expect(result).toEqual({
-        positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, index) => index),
-        status: scanTimedOut ? "partial" : "ready",
-      });
-      expect(elapsed).toBe(HISTORY_SESSION_SEARCH_LIMIT + 1);
-    } finally {
-      disk.mockRestore();
-      clock.mockRestore();
-    }
+    expect(db.prepare("SELECT path FROM sources").pluck().all()).toEqual([retained]);
+  } finally { db.close(); }
+});
+
+it.each(["余量不足", "写入时磁盘满"])("%s时仍搜到已索引的会话，腾出空间后继续", async (failure) => {
+  const cached: SessionSearchSource = { providerId: "codex", filePath: records("cached.jsonl", [message("已有正文")]) };
+  const added: SessionSearchSource = { providerId: "codex", filePath: records("added.jsonl", [message("新增正文")]) };
+  const volume = { ...fs.statfsSync(root), bsize: 4096, bavail: 262144 };
+  const disk = vi.spyOn(fs, "statfsSync").mockReturnValue(volume);
+  const parse = vi.spyOn(historyBodyText, "indexHistoryBodyText");
+  try {
+    expect(await search("正文", { sources: [cached] })).toEqual({ positions: [0], status: "ready" });
+    index.close();
+    index = new HistoryBodyIndex(dbPath);
+    if (failure === "余量不足") disk.mockReturnValue({ ...volume, bavail: 127999 });
+    else parse.mockRejectedValueOnce(Object.assign(new Error("磁盘已满"), { code: "SQLITE_FULL" }));
+    expect(await search("正文", { sources: [added, cached] })).toEqual({ positions: [1], status: "lowDisk" });
+    disk.mockReturnValue(volume);
+    expect(await search("正文")).toEqual({ positions: [0, 1], status: "ready" });
   } finally {
-    fs.unlinkSync(dbPath);
-    fs.rmdirSync(root);
+    disk.mockRestore();
+    parse.mockRestore();
   }
 });
+
+it("读取各引擎的正文和辅助日志，跳过注入、思考及工具内容", async () => {
+  const claude = records("claude.jsonl", [
+    { type: "user", message: { role: "user", content: "<system-reminder>internal-only</system-reminder>\nClaude 正文" } },
+    { type: "assistant", message: { role: "assistant", content: [{ type: "thinking", thinking: "internal-only" }] } },
+  ]);
+  const gemini = records("gemini.json", [{ messages: [{ type: "user", content: "Gemini 正文" }] }]);
+  const antigravity = records("agy/brain/conversation/.system_generated/logs/transcript_full.jsonl", [
+    { index: 0, type: "PLANNER_RESPONSE", content: "Antigravity 正文", thinking: "internal-only" },
+  ]);
+  const grok = records("grok/summary.json", [{ info: { id: "session" } }]);
+  /** 构造组件实际使用的会话更新封装。 */
+  const update = (text: string) => ({ method: "session/update", params: { update: { sessionUpdate: "agent_message_chunk", content: { text } } } });
+  records("grok/updates.jsonl", [update("Grok 正文")]);
+  const sources: SessionSearchSource[] = [
+    { providerId: "claude", filePath: claude },
+    { providerId: "gemini", filePath: gemini },
+    { providerId: "antigravity", filePath: antigravity },
+    { providerId: "grok", filePath: grok },
+  ];
+  expect(await search("正文", { sources })).toEqual({ positions: [0, 1, 2, 3], status: "ready" });
+  expect(await search("internal-only")).toEqual({ positions: [], status: "ready" });
+  records("grok/updates.jsonl", [update("新答复")]);
+  expect(await search("新答复", { sources })).toEqual({ positions: [3], status: "ready" });
+});
+
+it("支持压缩的 Codex 继承前缀，父文件变化后失效", async () => {
+  const parentId = "11111111-1111-4111-8111-111111111111";
+  const branchId = "22222222-2222-4222-8222-222222222222";
+  const parent = records(`rollout-2026-01-01T00-00-00-${parentId}.jsonl`, [
+    { ordinal: 0, type: "session_meta", payload: { id: parentId } },
+    { ordinal: 1, ...message("前缀正文中") },
+    { ordinal: 2, ...message("分叉后的尾部") },
+  ]);
+  const body = fs.readFileSync(parent);
+  const compressed = `${parent}.zst`;
+  const compressor = new Compressor();
+  fs.writeFileSync(compressed, compressor.compress(body));
+  fs.unlinkSync(parent);
+  const branch = records(`rollout-2026-01-01T00-01-00-${branchId}.jsonl`, [
+    { type: "session_meta", payload: { id: branchId, history_base: {
+      thread_id: parentId, end_byte_offset: body.length, end_ordinal_exclusive: 2,
+    } } },
+    { ordinal: 2, ...message("分叉自己的正文") },
+  ]);
+  expect(await search("前缀正文中", { sources: [{ providerId: "codex", filePath: branch }] })).toEqual({ positions: [0], status: "ready" });
+  expect(await search("分叉后的尾部")).toEqual({ positions: [], status: "ready" });
+  fs.writeFileSync(compressed, compressor.compress(Buffer.from(body.toString().replace("前缀正文中", "替换后前缀"))));
+  expect(await search("替换后前缀")).toEqual({ positions: [0], status: "ready" });
+  expect(await search("前缀正文中")).toEqual({ positions: [], status: "ready" });
+});
+
+it("跨批次保留进度和最近会话顺序，最多返回上限加一个命中", async () => {
+  const sources: SessionSearchSource[] = Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 6 }, (_, position) => ({
+    providerId: "codex",
+    filePath: records(`${position}.jsonl`, [message("common needle")]),
+  }));
+  const clock = vi.spyOn(performance, "now");
+  try {
+    clock.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(181);
+    expect(await index.search({ dbPath, query: "needle", sources })).toEqual({
+      positions: [0], status: "indexing", progress: { processed: 1, total: sources.length },
+    });
+    clock.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(181);
+    expect(await index.search({ dbPath, query: "common" })).toEqual({
+      positions: [0, 1], status: "indexing", progress: { processed: 2, total: sources.length },
+    });
+  } finally {
+    clock.mockRestore();
+  }
+  expect(await search("common")).toEqual({
+    positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, position) => position),
+    status: "ready",
+  });
+}, 20000);

@@ -18,7 +18,7 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
@@ -52,7 +52,7 @@ import { parseCodexRolloutFileName } from "./codexRollout";
 import { createHistoryFavoriteMatcher, listHistoryFavorites, setHistoryFavorite } from "./historyFavorites";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
 import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor, type HistoryPageCursor } from "./agentSessions/shared/sessionPagination";
-import { searchCcSwitchHistoryBodies } from "./historySessionSearch";
+import { searchHistoryBodies, stopHistoryBodySearch } from "./historySessionSearch";
 import {
   buildCodexRelationDeletePlan,
   collectCodexSessionRecords,
@@ -4650,6 +4650,35 @@ ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string }) => 
 
 // History API
 const historyCustomTitles = createHistoryCustomTitleStore(path.join(app.getPath("userData"), HISTORY_CUSTOM_TITLES_FILE));
+const historyBodyIndexPath = path.join(app.getPath("userData"), "history-body-index-v1.sqlite");
+let historyBodySearchRevision = 0;
+let historyBodySearchPauseCount = 0;
+app.on("will-quit", () => { void stopHistoryBodySearch(); });
+
+/** 清理期间等正文索引释放文件并拦住重建，清理并退出成功后保持暂停。 */
+async function withHistoryBodySearchPaused<T extends { ok: boolean }>(cleanup: () => Promise<T>, untilQuit = false): Promise<T> {
+  historyBodySearchPauseCount++;
+  historyBodySearchRevision++;
+  let keepPaused = false;
+  try {
+    await stopHistoryBodySearch();
+    const result = await cleanup();
+    keepPaused = untilQuit && result.ok;
+    return result;
+  } finally {
+    if (!keepPaused) {
+      historyBodySearchPauseCount--;
+      historyBodySearchRevision++;
+    }
+  }
+}
+
+ipcMain.handle("history.cancelBodySearch", (event) => {
+  if (event.sender !== mainWindow?.webContents) return { ok: false };
+  historyBodySearchRevision++;
+  void stopHistoryBodySearch();
+  return { ok: true };
+});
 
 ipcMain.handle('history.list', async (_e, args: {
   scope?: 'current_project' | 'project_group' | 'all_sessions';
@@ -4668,6 +4697,7 @@ ipcMain.handle('history.list', async (_e, args: {
   query?: string;
   contentSearch?: boolean;
 }) => {
+  const bodyRevision = args?.contentSearch === true ? historyBodySearchRevision : undefined;
   try {
     // 首次列表请求只等待持久化摘要索引，不等待后台目录扫描。
     // 这样应用重开后可立即显示上次缓存，再由索引器增量修正。
@@ -4997,11 +5027,15 @@ ipcMain.handle('history.list', async (_e, args: {
     const filtered = scope === 'all_sessions' && !favoriteMatcher
       ? all
       : all.filter((summary) => belongsToScope(summary));
-    const query = typeof args?.query === "string" ? args.query.trim().slice(0, 512).toLowerCase() : "";
+    const query = typeof args?.query === "string" ? args.query.trim().slice(0, 512).toLowerCase().slice(0, 512) : "";
     if (query) {
       if (args.contentSearch === true) {
-        const body = filtered.length ? await searchCcSwitchHistoryBodies(path.join(os.homedir(), ".cc-switch", "session-index.db"), query,
-          filtered.map(({ providerId, filePath }) => ({ providerId, filePath }))) : undefined;
+        if (historyBodySearchPauseCount > 0 || bodyRevision !== historyBodySearchRevision)
+          return { ok: true, sessions: [], bodyStatus: "partial" };
+        const pruneEmptyIndex = !all.length && indexComplete && fs.existsSync(historyBodyIndexPath);
+        const body = filtered.length || pruneEmptyIndex ? await searchHistoryBodies(historyBodyIndexPath, query,
+          filtered.map(({ providerId, filePath }) => ({ providerId, filePath, revision: getIndexedHistoryBodyRevision(filePath) })),
+          indexComplete ? all : undefined) : undefined;
         let matches = (body?.positions ?? []).map((position) => filtered[position]);
         const latest = getIndexedSummaries();
         // 正文核验期间，同一 Codex 会话可能已经换成另一份文件。
@@ -5014,7 +5048,7 @@ ipcMain.handle('history.list', async (_e, args: {
         }
         return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT),
           searchLimited: indexComplete && body?.status === "ready" && matches.length > HISTORY_SESSION_SEARCH_LIMIT,
-          bodyStatus: body?.status ?? "unavailable" };
+          bodyStatus: body?.status ?? "ready", bodyProgress: body?.progress };
       }
       const customTitles = await historyCustomTitles.read().catch(() => undefined);
       const matches = [];
@@ -8080,7 +8114,7 @@ ipcMain.handle('storage.appData.info', async () => {
 });
 ipcMain.handle('storage.appData.clear', async (_e, args: { preserveSettings?: boolean } = {}) => {
   try {
-    return await storage.clearAppData(args);
+    return await withHistoryBodySearchPaused(() => storage.clearAppData(args));
   } catch (e: any) {
     return {
       ok: false,
@@ -8100,7 +8134,7 @@ ipcMain.handle('storage.appData.purgeAndQuit', async () => {
     disposeCodexBridges();
     await cleanupPastedImages();
     await stopHistoryIndexer();
-    return await storage.purgeAppDataAndQuit();
+    return await withHistoryBodySearchPaused(() => storage.purgeAppDataAndQuit(), true);
   } catch (e: any) {
     return {
       ok: false,

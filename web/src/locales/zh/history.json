@@ -113,11 +113,13 @@
   "searchPlaceholderHint": "按标题、路径或输入首条历史内容搜索历史记录",
   "searchContent": "搜索消息正文",
   "searchContentMatch": "正文匹配",
+  "searchContentProgress": "正在建立正文索引，已处理 {processed, number} / {total, number} 个已发现的会话。",
   "searchContentStatus": {
     "pending": "正在查询消息正文…",
-    "ready": "正文仅搜索 CC Switch 已索引且未变更的会话。",
-    "unavailable": "当前范围没有可复用的 CC Switch 正文索引，已搜索会话摘要。",
-    "partial": "正文搜索只返回了部分结果，可以缩小范围再试。"
+    "indexing": "正在建立正文索引，匹配结果会自动更新。",
+    "unavailable": "暂时无法搜索消息正文，已搜索会话摘要。",
+    "partial": "部分会话正文未能检索，已显示找到的结果。",
+    "lowDisk": "磁盘剩余空间不足，正文索引已暂停。当前结果可能不完整。"
   },
   "searchPending": "正在查询历史索引…",
   "searchSummaryPending": "正在补齐历史索引，匹配结果会自动更新。",

@@ -1601,6 +1601,12 @@ export function getIndexedSummaries(): IndexSummary[] {
   return summaries;
 }
 
+/** 复用摘要已发现的文件版本，避免正文请求在主进程重新读取文件。 */
+export function getIndexedHistoryBodyRevision(filePath: string): string | undefined {
+  const signature: FileSig | undefined = g.__indexer?.index?.files[canonicalKey(filePath)]?.sig;
+  return signature && `${signature.mtimeMs}:${signature.size}:${signature.auxMtimeMs || 0}:${signature.auxSize || 0}`;
+}
+
 /** 回退列表只复用同一物理文件和版本的完整摘要，不跨 Codex 回退版本借标题。 */
 export function getIndexedCodexDisplaySummary(item: { filePath: string; id: string; date: number }): IndexSummary | undefined {
   const index: PersistIndex | undefined = g.__indexer?.index;

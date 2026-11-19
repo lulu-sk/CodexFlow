@@ -3,62 +3,116 @@
 
 import { fork, type ChildProcess, type ForkOptions } from "node:child_process";
 import path from "node:path";
+import type { ProviderId } from "./history";
 
-export type SessionSearchStatus = "ready" | "unavailable" | "partial";
-export type SessionSearchSource = { providerId: string; filePath: string };
-export type SessionBodySearchResult = { positions: number[]; status: SessionSearchStatus };
+export type SessionSearchStatus = "ready" | "indexing" | "unavailable" | "partial" | "lowDisk";
+export type SessionSearchSource = { providerId: ProviderId; filePath: string; revision?: string };
+export type SessionSearchProgress = { processed: number; total: number };
+export type SessionBodySearchResult = { positions: number[]; status: SessionSearchStatus; progress?: SessionSearchProgress };
+export type SessionSearchTask = { dbPath: string; query: string; sources?: SessionSearchSource[]; catalogue?: string[] };
 
-let cancelActiveRead: (() => void) | undefined;
-let workerExited: Promise<void> | undefined;
-let requestId = 0;
+type Request = {
+  dbPath: string;
+  query: string;
+  sources: SessionSearchSource[];
+  catalogue?: ReadonlyArray<{ filePath: string }>;
+  resolve: (result: SessionBodySearchResult) => void;
+};
 
-/** 仅在请求正文时打开外部索引；隔离原生驱动崩溃，新查询等待旧进程退出。 */
-export async function searchCcSwitchHistoryBodies(dbPath: string, query: string, sources: SessionSearchSource[]): Promise<SessionBodySearchResult> {
-  const id = ++requestId;
-  cancelActiveRead?.();
-  if (workerExited) {
-    let timer: NodeJS.Timeout | undefined;
-    const stopped = await Promise.race([
-      workerExited.then(() => true),
-      new Promise<boolean>((resolve) => { timer = setTimeout(() => resolve(false), 500); }),
-    ]);
-    clearTimeout(timer);
-    if (!stopped) return { positions: [], status: "partial" };
-  }
-  if (id !== requestId) return { positions: [], status: "partial" };
-  let worker: ChildProcess;
-  try {
-    const options: ForkOptions & { windowsHide: boolean } = {
-      env: { ...process.env, ELECTRON_RUN_AS_NODE: "1" },
-      stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
-    };
-    worker = fork(path.join(__dirname, "historySessionSearchWorker.js"), [], options);
-  } catch {
-    return { positions: [], status: "unavailable" };
-  }
-  const exited = new Promise<void>((resolve) => worker.once("close", () => resolve()));
-  return new Promise((resolve) => {
-    let done = false;
-    const timeout = setTimeout(() => cancel(), 4000);
-    /** 新查询取代旧查询，旧查询仍正常结束并返回状态。 */
-    const cancel = () => finish({ positions: [], status: "partial" }, true);
-    /** 释放本次查询使用的进程和数据库页。 */
-    function finish(result: SessionBodySearchResult, terminate = false) {
-      if (done) return;
-      done = true;
-      clearTimeout(timeout);
-      cancelActiveRead = undefined;
-      workerExited = exited;
-      void exited.then(() => { if (workerExited === exited) workerExited = undefined; });
-      if (terminate) worker.kill();
-      resolve(result);
-    }
-    cancelActiveRead = cancel;
-    worker.once("message", (result: SessionBodySearchResult) => finish(result));
-    worker.once("error", () => finish({ positions: [], status: "unavailable" }, true));
-    worker.once("exit", () => finish({ positions: [], status: "unavailable" }));
-    worker.send({ dbPath, query, sources }, (error) => {
-      if (error) finish({ positions: [], status: "unavailable" }, true);
+let worker: ChildProcess | undefined;
+let exiting: Promise<void> | undefined;
+let active: Request | undefined;
+let queued: Request | undefined;
+let timer: NodeJS.Timeout | undefined;
+let workerDbPath = "";
+let lastScope: SessionSearchSource[] | undefined;
+let lastCatalogue: Request["catalogue"];
+
+/** 中止请求并等待子进程退出，调用方此后才可移除数据库文件。 */
+export async function stopHistoryBodySearch(): Promise<void> {
+  closeWorker(!active);
+  await exiting;
+}
+
+/** 退出后重新按需启动，意外中断的会话由 SQLite 回滚。 */
+function closeWorker(graceful = false): void {
+  clearTimeout(timer);
+  const child = worker;
+  worker = undefined;
+  if (child?.pid && child.exitCode === null && child.signalCode === null) {
+    exiting = new Promise<void>((resolve) => {
+      child.once("exit", () => {
+        exiting = undefined;
+        resolve();
+        dispatch();
+      });
     });
+    if (graceful && child.connected) child.disconnect();
+    else child.kill();
+  }
+  active?.resolve({ positions: [], status: "unavailable" });
+  queued?.resolve({ positions: [], status: "unavailable" });
+  active = queued = undefined;
+  lastScope = lastCatalogue = undefined;
+}
+
+/** 打开隔离原生 SQLite 的后台进程，几秒无请求后释放全部内存。 */
+function startWorker(dbPath: string): ChildProcess {
+  const options: ForkOptions & { windowsHide: boolean } = {
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: "1", CODEXFLOW_HISTORY_USER_DATA: path.dirname(dbPath) },
+    execArgv: ["--max-old-space-size=256"],
+    stdio: ["ignore", "ignore", "ignore", "ipc"], windowsHide: true,
+  };
+  const child = fork(path.join(__dirname, "history-session-search-worker.cjs"), [], options);
+  worker = child;
+  workerDbPath = dbPath;
+  /** 后台故障只结束正文请求，由下次搜索重试。 */
+  const onExit = () => { if (worker === child) closeWorker(); };
+  child.once("error", onExit);
+  child.once("exit", onExit);
+  child.on("message", (result: SessionBodySearchResult) => {
+    if (worker !== child || !active) return;
+    clearTimeout(timer);
+    const request = active;
+    active = undefined;
+    if (result.status === "unavailable" || result.status === "lowDisk") lastScope = lastCatalogue = undefined;
+    request.resolve(result);
+    if (queued) dispatch();
+    else timer = setTimeout(() => closeWorker(true), 5000).unref();
+  });
+  return child;
+}
+
+/** 同一时间只派发一批，输入再快也最多留一条新查询。 */
+function dispatch(): void {
+  if (active || exiting || !queued) return;
+  clearTimeout(timer);
+  const request = active = queued;
+  queued = undefined;
+  try {
+    const child = worker ?? startWorker(request.dbPath);
+    const sameScope = lastScope?.length === request.sources.length && request.sources.every((source, index) => {
+      const previous = lastScope![index];
+      return source.providerId === previous.providerId && source.filePath === previous.filePath && source.revision === previous.revision;
+    });
+    const task: SessionSearchTask = { dbPath: request.dbPath, query: request.query, sources: sameScope ? undefined : request.sources };
+    if (request.catalogue && request.catalogue !== lastCatalogue)
+      task.catalogue = request.catalogue.map(({ filePath }) => filePath);
+    lastCatalogue = request.catalogue;
+    lastScope = request.sources;
+    timer = setTimeout(() => closeWorker(), 12000).unref();
+    child.send(task, (error) => { if (error && worker === child) closeWorker(); });
+  } catch { closeWorker(); }
+}
+
+/** 只在界面请求正文时运行，保留当前档案内可复用的增量索引。 */
+export async function searchHistoryBodies(
+  dbPath: string, query: string, sources: SessionSearchSource[], catalogue?: Request["catalogue"],
+): Promise<SessionBodySearchResult> {
+  if (worker && workerDbPath !== dbPath) closeWorker();
+  return new Promise((resolve) => {
+    queued?.resolve({ positions: [], status: "partial" });
+    queued = { dbPath, query, sources, catalogue, resolve };
+    dispatch();
   });
 }

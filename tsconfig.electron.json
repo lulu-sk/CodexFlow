@@ -7,7 +7,15 @@
     "types": ["node"]
   },
   "include": ["electron/**/*", "web/src/types/**/*.d.ts"],
-  "exclude": ["electron/history-detail/store.ts", "electron/history-detail/worker.ts", "electron/history-detail/**/*.test.ts", "electron/history-detail/**/*.integration.ts"]
+  "exclude": [
+    "electron/history-detail/store.ts",
+    "electron/history-detail/worker.ts",
+    "electron/history-detail/**/*.test.ts",
+    "electron/history-detail/**/*.integration.ts",
+    "electron/historySessionSearchText.ts",
+    "electron/historySessionSearchWorker.ts",
+    "electron/historySessionSearchWorker.test.ts"
+  ]
 }
 
 
