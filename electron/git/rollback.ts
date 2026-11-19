@@ -4,7 +4,6 @@
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import type { Stats } from "node:fs";
-import type { GitExecResult } from "./exec";
 
 export type GitRollbackChange = {
   path: string;
@@ -22,8 +21,7 @@ export type GitRollbackChange = {
 type GitRollbackKind = "new" | "moved" | "modification" | "deleted" | "untracked";
 
 export type GitRollbackRuntime = {
-  runGitSpawnAsync(repoRoot: string, argv: string[], timeoutMs: number): Promise<GitExecResult>;
-  toGitErrorMessage(res: GitExecResult, fallback: string): string;
+  runGitForPathsAsync(argv: string[], paths: string[]): Promise<void>;
 };
 
 /**
@@ -56,7 +54,7 @@ function normalizeRollbackChanges(changesInput: GitRollbackChange[]): GitRollbac
 }
 
 /**
- * 从状态条目推断 Git rollback 所需的 change type，尽量贴近 IDEA 的 NEW/MOVED/MODIFICATION/DELETED 分支。
+ * 根据索引和工作区状态区分新增、移动、修改与删除。
  */
 function resolveRollbackKind(change: GitRollbackChange): GitRollbackKind {
   const x = String(change.x || "").trim().toUpperCase();
@@ -81,22 +79,6 @@ export function hasReversibleRollbackChanges(changesInput: GitRollbackChange[]):
     if (change.ignored) return false;
     return resolveRollbackKind(change) !== "untracked";
   });
-}
-
-/**
- * 执行一次 `git rm --cached -f`，用于 NEW/MOVED 场景下把目标从索引中移除。
- */
-async function unindexPathAsync(runtime: GitRollbackRuntime, repoRoot: string, filePath: string): Promise<void> {
-  const res = await runtime.runGitSpawnAsync(repoRoot, ["--literal-pathspecs", "rm", "--cached", "-f", "--", filePath], 120_000);
-  if (!res.ok) throw new Error(runtime.toGitErrorMessage(res, `从索引移除 ${filePath} 失败`));
-}
-
-/**
- * 把指定路径恢复到 `HEAD` 版本，同时覆盖索引与工作区。
- */
-async function restorePathFromHeadAsync(runtime: GitRollbackRuntime, repoRoot: string, filePath: string): Promise<void> {
-  const res = await runtime.runGitSpawnAsync(repoRoot, ["--literal-pathspecs", "restore", "--source=HEAD", "--staged", "--worktree", "--", filePath], 120_000);
-  if (!res.ok) throw new Error(runtime.toGitErrorMessage(res, `恢复 ${filePath} 失败`));
 }
 
 /**
@@ -148,11 +130,14 @@ export async function executeRollbackChangesAsync(
     return { ok: false, error: "当前选择中没有可回滚的已跟踪改动" };
 
   try {
+    const unindexPaths: string[] = [];
+    const caseOnlyMoves = new Map<string, string>();
+    const restorePaths = new Set<string>();
     for (const change of changes) {
       const kind = resolveRollbackKind(change);
       if (kind === "untracked") continue;
       if (kind === "new") {
-        await unindexPathAsync(runtime, repoRoot, change.path);
+        unindexPaths.push(change.path);
         continue;
       }
       if (kind === "moved") {
@@ -163,16 +148,30 @@ export async function executeRollbackChangesAsync(
         ]);
         if (target?.isDirectory())
           throw new Error(`重命名目标已被目录占用，无法回滚：${change.path}`);
-        const sameCaseOnlyPath = target && source && oldPath.toLowerCase() === change.path.toLowerCase()
-          && target.dev === source.dev && target.ino === source.ino;
+        const caseOnlyRename = oldPath.toLowerCase() === change.path.toLowerCase();
+        const sameCaseOnlyPath = target && source && caseOnlyRename && target.dev === source.dev && target.ino === source.ino;
         if (source && !sameCaseOnlyPath)
           throw new Error(`重命名前的路径已被本地文件占用，无法回滚：${oldPath}`);
-        await unindexPathAsync(runtime, repoRoot, change.path);
-        await deleteWorkingPathIfExistsAsync(repoRoot, change.path);
-        await restorePathFromHeadAsync(runtime, repoRoot, oldPath);
+        if (caseOnlyRename) {
+          // 仅大小写变化时先移除新名字，避免在大小写不敏感的卷上误删刚恢复的文件。
+          caseOnlyMoves.set(change.path, oldPath);
+        } else {
+          // 同时恢复重命名两端，由 Git 在同一次索引更新中移除新路径、恢复旧路径。
+          restorePaths.add(oldPath);
+          restorePaths.add(change.path);
+        }
         continue;
       }
-      await restorePathFromHeadAsync(runtime, repoRoot, change.path);
+      restorePaths.add(change.path);
+    }
+    const restore = ["restore", "--source=HEAD", "--staged", "--worktree"];
+    const unindex = ["rm", "--cached", "-f"];
+    await runtime.runGitForPathsAsync(restore, [...restorePaths]);
+    await runtime.runGitForPathsAsync(unindex, unindexPaths);
+    for (const [target, source] of caseOnlyMoves) {
+      await runtime.runGitForPathsAsync(unindex, [target]);
+      await deleteWorkingPathIfExistsAsync(repoRoot, target);
+      await runtime.runGitForPathsAsync(restore, [source]);
     }
     return { ok: true };
   } catch (error) {
