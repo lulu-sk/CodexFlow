@@ -254,8 +254,9 @@ import { ShelfRestoreDialog, type GitShelfRestoreDialogValue } from "./shelf-res
 import { ShelfBrowserPane } from "./shelf-browser-pane";
 import { RollbackViewerDialog } from "./rollback-viewer-dialog";
 import {
-  buildOperationProblemRollbackEntries,
-  buildRollbackBrowserEntriesFromStatusEntries,
+  buildScopedRollbackEntries,
+  resolveRollbackChangeListIds,
+  type GitRollbackScope,
   type GitRollbackBrowserEntry,
   type GitRollbackBrowserGroupingKey,
 } from "./rollback-browser-model";
@@ -762,7 +763,7 @@ type RollbackViewerState = {
   selectedPaths: string[];
   activePath?: string;
   continueLabel?: string;
-  refreshPaths: string[];
+  scope: GitRollbackScope;
 };
 
 type RollbackDiffOverlayRestoreSnapshot = {
@@ -5530,9 +5531,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const selectedActionableEntries = useMemo<GitStatusEntry[]>(() => {
     return selectedEntries.filter((entry) => isCommitEntryActionable(entry));
   }, [selectedEntries]);
-  const selectedRollbackEntries = useMemo<GitStatusEntry[]>(() => {
-    return selectedActionableEntries.filter((entry) => !entry.ignored && !entry.untracked);
-  }, [selectedActionableEntries]);
+  const trackedRollbackEntries = useMemo(() =>
+    (status?.entries || []).filter((entry) => !entry.ignored && !entry.untracked), [status?.entries]);
   const selectedActionablePaths = useMemo<string[]>(() => {
     return selectedActionableEntries.map((entry) => entry.path);
   }, [selectedActionableEntries]);
@@ -6072,8 +6072,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     repoDetached,
     hasRemotes: hasKnownRemotes,
     flowBusy: loadingFlow,
-    hasRollbackSelection: selectedRollbackEntries.length > 0,
-  }, t), [hasKnownRemotes, isRepo, loadingFlow, repoDetached, selectedRollbackEntries.length, t]);
+    hasRollbackChanges: trackedRollbackEntries.length > 0,
+  }, t), [hasKnownRemotes, isRepo, loadingFlow, repoDetached, trackedRollbackEntries.length, t]);
 
   const lastAutoResolvedUpperLayoutWidthRef = useRef<number>(0);
   const consoleListRef = useRef<HTMLDivElement>(null);
@@ -10104,22 +10104,21 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [closeRollbackDiffOverlay, rollbackDiffOverlayOpen, rollbackViewerSubmitting]);
 
   /**
-   * 打开 rollback-capable viewer；默认选中全部可回滚条目，并允许调用方挂接“回滚后继续”链路。
+   * 打开回滚窗口，保留调用方指定的勾选范围和后续操作。
    */
   const openRollbackViewerDialog = useCallback((args: {
     title: string;
     description: string;
     entries: GitRollbackBrowserEntry[];
-    selectedPaths?: string[];
+    selectedPaths: string[];
     activePath?: string;
     continueLabel?: string;
-    refreshPaths?: string[];
+    scope: GitRollbackScope;
     onContinue?: () => Promise<void>;
   }): void => {
     const entries = (args.entries || []).filter((entry) => !entry.ignored && !entry.untracked);
     const allowedPaths = new Set(entries.map((entry) => entry.path).filter(Boolean));
-    const selectedPaths = (args.selectedPaths || []).filter((path) => allowedPaths.has(path));
-    const normalizedRefreshPaths = Array.from(new Set((args.refreshPaths || entries.map((entry) => entry.path)).filter(Boolean)));
+    const selectedPaths = args.selectedPaths.filter((path) => allowedPaths.has(path));
     const activePath = args.activePath && allowedPaths.has(args.activePath)
       ? args.activePath
       : (selectedPaths[0] || entries[0]?.path || "");
@@ -10130,10 +10129,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       title: args.title,
       description: args.description,
       entries,
-      selectedPaths: selectedPaths.length > 0 ? selectedPaths : Array.from(allowedPaths),
+      selectedPaths,
       activePath,
       continueLabel: args.continueLabel,
-      refreshPaths: normalizedRefreshPaths,
+      scope: args.scope,
     });
   }, []);
 
@@ -10163,7 +10162,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }, [closeRollbackViewerDialog, refreshAllAsync, repoRoot, rollbackViewerState]);
 
   /**
-   * 在 rollback browser 内按当前 refreshPaths 重新查询本地状态，支持 blocked-changes 与手动回滚共用刷新链路。
+   * 按打开窗口时的范围刷新候选，仅保留仍可回滚的勾选项。
    */
   const refreshRollbackViewerAsync = useCallback(async (): Promise<void> => {
     if (!repoRoot || !rollbackViewerState) return;
@@ -10175,19 +10174,15 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       return;
     }
     setStatus(res.data);
-    const nextEntries = buildOperationProblemRollbackEntries(rollbackViewerState.refreshPaths, res.data.entries || []);
+    const nextEntries = buildScopedRollbackEntries(rollbackViewerState.scope, res.data.entries || []);
     const allowedPaths = new Set(nextEntries.map((entry) => entry.path).filter(Boolean));
-    const nextSelectedPaths = rollbackViewerState.selectedPaths.filter((path) => allowedPaths.has(path));
-    const fallbackSelectedPaths = nextSelectedPaths.length > 0 ? nextSelectedPaths : Array.from(allowedPaths);
-    const nextActivePath = rollbackViewerState.activePath && allowedPaths.has(rollbackViewerState.activePath)
-      ? rollbackViewerState.activePath
-      : (fallbackSelectedPaths[0] || nextEntries[0]?.path || "");
-    setRollbackViewerState((prev) => prev ? {
-      ...prev,
-      entries: nextEntries,
-      selectedPaths: fallbackSelectedPaths,
-      activePath: nextActivePath,
-    } : prev);
+    setRollbackViewerState((prev) => {
+      if (!prev || prev.scope !== rollbackViewerState.scope) return prev;
+      const selectedPaths = prev.selectedPaths.filter((path) => allowedPaths.has(path));
+      const activePath = prev.activePath && allowedPaths.has(prev.activePath)
+        ? prev.activePath : (selectedPaths[0] || nextEntries[0]?.path || "");
+      return { ...prev, entries: nextEntries, selectedPaths, activePath };
+    });
   }, [projectScopePath, repoRoot, rollbackViewerState]);
 
   /**
@@ -10203,7 +10198,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     const problemFiles = Array.from(new Set(
       (operationProblem.files || []).map((filePath) => filePath.replace(/\\/g, "/")).filter(Boolean),
     ));
-    const entries = buildOperationProblemRollbackEntries(problemFiles, status?.entries || []);
+    const scope = { problemFiles };
+    const entries = buildScopedRollbackEntries(scope, status?.entries || []);
     if (entries.length <= 0) {
       setError(gt("workbench.rollbackViewer.noLocalChanges", "当前未找到可回滚的本地更改"));
       return;
@@ -10223,10 +10219,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       title: operationProblem.title,
       description: operationProblem.description,
       entries,
-      selectedPaths: problemFiles,
+      selectedPaths: entries.map((entry) => entry.path),
       activePath: problemFiles[0] || entries[0]?.path,
       continueLabel,
-      refreshPaths: problemFiles,
+      scope,
       onContinue: continueLabel && retryAsync ? async () => {
         await retryAsync({});
       } : undefined,
@@ -12835,7 +12831,6 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           })
         : commitSelectionContext;
       const actionSelectedActionableEntries = actionSelectedEntries.filter((entry) => isCommitEntryActionable(entry));
-      const actionSelectedRollbackEntries = actionSelectedActionableEntries.filter((entry) => !entry.ignored && !entry.untracked);
       const files = actionSelectedActionableEntries.map((entry) => entry.path);
       const selectedEntryPaths = actionSelectedEntries.map((entry) => entry.path);
       const firstFile = actionSelectionContext.leadSelectionPath || selectedEntryPaths[0] || files[0] || "";
@@ -12917,17 +12912,16 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
       if (action === "rollback") {
-        if (actionSelectedRollbackEntries.length <= 0) {
-          setError(gt("workbench.rollbackViewer.noTrackedChanges", "当前选择中没有可回滚的已跟踪改动"));
-          return;
-        }
+        if (!toolbarState.rollback.enabled) return;
+        const selected = new Set(actionSelectedActionableEntries.filter((entry) => !entry.untracked).map((entry) => entry.path));
+        const selectedChanges = trackedRollbackEntries.filter((entry) => selected.has(entry.path));
+        const scope = { changeListIds: resolveRollbackChangeListIds(trackedRollbackEntries, selectedChanges, activeChangeListId, localChangesConfig.changeListsEnabled) };
         openRollbackViewerDialog({
           title: gt("workbench.rollbackViewer.title", "回滚更改"),
           description: gt("workbench.rollbackViewer.description", "将所选已跟踪更改恢复到 HEAD。"),
-          entries: buildRollbackBrowserEntriesFromStatusEntries(actionSelectedRollbackEntries),
-          selectedPaths: actionSelectedRollbackEntries.map((entry) => entry.path),
-          activePath: actionSelectedRollbackEntries[0]?.path,
-          refreshPaths: actionSelectedRollbackEntries.map((entry) => entry.path),
+          entries: buildScopedRollbackEntries(scope, trackedRollbackEntries),
+          selectedPaths: selectedChanges.map((entry) => entry.path),
+          scope,
         });
         return;
       }
@@ -13260,7 +13254,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         return;
       }
     },
-    [applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, selectedRollbackEntries, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, trackedStageOperationBatches],
+    [activeChangeListId, applyConflictResolverSideByPathsAsync, buildLeadCommitDiffRequest, canStageAll, canStageAllTracked, canStashAllChangedRoots, changedRepoRoots, commitAdvancedOptionsState, commitMessage, commitNodeByKey, commitSelectionContext, createManualShelveRecordAsync, defaultCommitAuthor, displayChangeLists, ensureMergePrecheckConfirmedAsync, exactlySelectedPaths, executeStageBatchesAsync, flushPendingChangeListDraftAsync, localChangesConfig, moveFilesBetweenChangeListsAsync, openActionDialogAsync, openConflictMergeDialogAsync, openConflictResolverDialog, openDiffAsync, openDiffRequestAsync, openIgnoreTargetDialogForEntriesAsync, openPinnedDiffRequestAsync, openRollbackViewerDialog, openSourceInIdeAsync, openStageThreeWayDialogAsync, refreshAllAsync, repoRoot, resolveCommitWorkflowPayloadAsync, restoreFilesFromRevisionDialogAsync, runCommitTreeStageOperationAsync, runCreateStashBatchesAsync, selectedActionableEntries, selectedActionablePaths, selectedChangeListIds, selectedCommitNodeSources, selectedCommitSubtreeNodeKeys, selectedDeleteTargets, selectedEntries, selectedExplicitChangeListIds, selectedLeadCommitEntry, selectedPaths, showPathHistory, stageAllOperationBatches, status?.changeLists?.activeListId, status?.changeLists?.lists, status?.entries, status?.stashPushPathspecSupported, submitGitCommitAsync, toolbarState.rollback.enabled, trackedRollbackEntries, trackedStageOperationBatches],
   );
 
   /**
@@ -18374,7 +18368,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         });
       };
       const sharedMenuSections = buildCommitTreeSharedMenuSections({
-        selection: selectionContext,
+        selection: { ...selectionContext, canRollback: selectionContext.canRollback && toolbarState.rollback.enabled },
         singleSelection: singleTreeSelection,
         showAddToVcs: showAddToVcsAction,
         showDelete: shouldShowCommitTreeSharedDeleteAction({

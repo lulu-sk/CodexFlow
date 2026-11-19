@@ -6,6 +6,8 @@ import {
   buildRollbackBrowserRows,
   buildRollbackBrowserSummary,
   groupRollbackBrowserEntries,
+  buildScopedRollbackEntries,
+  resolveRollbackChangeListIds,
 } from "./rollback-browser-model";
 import type { GitStatusEntry } from "./types";
 
@@ -40,6 +42,23 @@ const STATUS_ENTRIES: GitStatusEntry[] = [
 ];
 
 describe("rollback-browser-model", () => {
+  it("按活动列表、选中改动所属列表或全部列表限定手动回滚候选", () => {
+    const other = { ...STATUS_ENTRIES[0], path: "other.ts", changeListId: "other" };
+    const tracked = [...STATUS_ENTRIES, other];
+    const entries = [...tracked, { ...other, path: "draft.ts", untracked: true }, { ...other, path: "temp.ts", ignored: true }];
+    /** 从指定选区生成窗口可浏览的路径。 */
+    const candidates = (selection: GitStatusEntry[], activeListId: string, enabled = true) => {
+      const changeListIds = resolveRollbackChangeListIds(tracked, selection, activeListId, enabled);
+      return buildScopedRollbackEntries({ changeListIds }, entries).map((entry) => entry.path);
+    };
+    expect(candidates([], "other")).toEqual(["other.ts"]);
+    expect(candidates([other], "default")).toEqual(["other.ts"]);
+    const allPaths = tracked.map((entry) => entry.path);
+    expect(candidates([], "empty")).toEqual(allPaths);
+    expect(candidates([STATUS_ENTRIES[0], other], "default")).toEqual(allPaths);
+    expect(candidates([other], "default", false)).toEqual(allPaths);
+  });
+
   it("operation problem 在缺少状态快照时应回退为 path-only 候选", () => {
     const entries = buildOperationProblemRollbackEntries([
       "src/app.ts",

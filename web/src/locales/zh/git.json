@@ -1984,7 +1984,6 @@
       "refreshFailed": "刷新可回滚更改失败",
       "openTargetRepoFirst": "请先打开目标仓库后再查看这些变更",
       "noLocalChanges": "当前未找到可回滚的本地更改",
-      "noTrackedChanges": "当前选择中没有可回滚的已跟踪改动",
       "title": "回滚更改",
       "description": "将所选已跟踪更改恢复到 HEAD。",
       "continueCheckout": "回滚并继续签出",
