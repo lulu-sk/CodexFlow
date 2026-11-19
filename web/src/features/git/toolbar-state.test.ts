@@ -10,7 +10,7 @@ describe("toolbar-state", () => {
       repoDetached: false,
       hasRemotes: false,
       flowBusy: false,
-      hasRollbackSelection: false,
+      hasRollbackChanges: false,
     }, t);
     expect(state.fetch.enabled).toBe(false);
     expect(state.pull.enabled).toBe(false);
@@ -19,13 +19,13 @@ describe("toolbar-state", () => {
     expect(state.rollback.enabled).toBe(false);
   });
 
-  it("应按远端、Detached HEAD 与回滚选择状态推导 enablement", () => {
+  it("应按远端、游离分支和仓库有无已跟踪改动判断按钮是否可用", () => {
     const state = resolveGitToolbarState({
       isRepo: true,
       repoDetached: true,
       hasRemotes: false,
       flowBusy: false,
-      hasRollbackSelection: true,
+      hasRollbackChanges: true,
     }, t);
     expect(state.fetch.enabled).toBe(false);
     expect(state.pull.enabled).toBe(false);

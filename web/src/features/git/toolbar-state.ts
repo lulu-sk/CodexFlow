@@ -28,7 +28,7 @@ type GitToolbarStateInput = {
   repoDetached: boolean;
   hasRemotes: boolean;
   flowBusy: boolean;
-  hasRollbackSelection: boolean;
+  hasRollbackChanges: boolean;
 };
 
 /**
@@ -80,7 +80,7 @@ export function resolveGitToolbarState(
     pull,
     commit: { enabled: !input.flowBusy, reason: busyReason },
     push: { enabled: !input.flowBusy, reason: busyReason },
-    rollback: input.hasRollbackSelection
+    rollback: input.hasRollbackChanges
       ? { enabled: !input.flowBusy, reason: busyReason }
       : { enabled: false, reason: translateGitToolbarText(t, "workbench.topToolbar.disabled.noRollbackSelection", "当前没有可回滚的已跟踪改动") },
   };

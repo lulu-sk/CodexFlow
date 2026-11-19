@@ -16,6 +16,8 @@ type GitTranslate = (key: string, fallback: string, values?: Record<string, unkn
 export type GitRollbackBrowserEntryMatchSource = "status" | "path-only";
 export type GitRollbackBrowserGroupingKey = "directory";
 
+export type GitRollbackScope = { changeListIds: string[] } | { problemFiles: string[] };
+
 export type GitRollbackBrowserEntryGroupKey =
   | "modified"
   | "renamed"
@@ -210,6 +212,26 @@ export function buildRollbackBrowserEntriesFromStatusEntries(
   return (entries || [])
     .filter((entry) => !entry.ignored && !entry.untracked)
     .map((entry) => toRollbackBrowserEntry(entry, "status", translate));
+}
+
+/** 手动回滚展示选区涉及的更改列表；空选区优先展示有改动的活动列表。 */
+export function resolveRollbackChangeListIds(
+  trackedEntries: GitStatusEntry[],
+  selectedEntries: GitStatusEntry[],
+  activeListId: string,
+  changeListsEnabled: boolean,
+): string[] {
+  if (!changeListsEnabled) return [];
+  if (selectedEntries.length)
+    return Array.from(new Set(selectedEntries.map((entry) => entry.changeListId)));
+  return trackedEntries.some((entry) => entry.changeListId === activeListId) ? [activeListId] : [];
+}
+
+/** 根据弹窗来源重建候选，只有受阻操作允许用缺少状态的路径补位。 */
+export function buildScopedRollbackEntries(scope: GitRollbackScope, entries: GitStatusEntry[]): GitRollbackBrowserEntry[] {
+  if ("problemFiles" in scope) return buildOperationProblemRollbackEntries(scope.problemFiles, entries);
+  const listIds = new Set(scope.changeListIds);
+  return buildRollbackBrowserEntriesFromStatusEntries(listIds.size ? entries.filter((entry) => listIds.has(entry.changeListId)) : entries);
 }
 
 /**

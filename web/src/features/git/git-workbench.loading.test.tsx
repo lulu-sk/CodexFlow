@@ -654,6 +654,71 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it.each([["drafts", false], ["src", true]] as const)("从 %s 目录打开回滚窗口时只勾选选中的已跟踪文件", async (folder, tracked) => {
+    const previousHost = window.host;
+    let files = ["src/changed.ts", "sibling.ts", "drafts/new.ts"];
+    const call = vi.fn(async ({ action }: { action: string }) => {
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot: "/repo", branch: "main" } };
+      if (action === "status.get") return { ok: true, data: {
+        repoRoot: "/repo", entries: files.map((path) => ({
+          path, x: " ", y: "M", unstaged: true, untracked: path.startsWith("drafts/"), changeListId: "other",
+        })), ignoredEntries: [],
+        localChanges: { changeListsEnabled: true, stagingAreaEnabled: false },
+        changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default" }, { id: "other", name: "Other" }] },
+      } };
+      if (action === "log.get") return { ok: true, data: { items: [], hasMore: false } };
+      return { ok: false };
+    });
+    window.host = { gitFeature: { call } } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/repo" active />); });
+      const row = host.querySelector<HTMLElement>(`[data-testid^="commit-node-"][title="${folder}"]`);
+      expect(row).not.toBeNull();
+      await act(async () => { row!.click(); });
+      const toolbar = host.querySelector<HTMLButtonElement>('button[title="回滚 Ctrl+Alt+Z"]');
+      expect(toolbar?.disabled).toBe(false);
+      if (tracked) {
+        await act(async () => { toolbar!.click(); });
+      } else {
+        await act(async () => { row!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+        const rollback = Array.from(document.querySelectorAll<HTMLButtonElement>(".cf-git-menu-item"))
+          .find((button) => button.textContent?.includes("回滚"));
+        expect(rollback?.disabled).toBe(false);
+        await act(async () => { rollback!.click(); });
+      }
+      const dialog = document.querySelector<HTMLElement>('[data-cf-dialog-content="true"]')!;
+      expect(dialog.textContent).toContain("changed.ts");
+      expect(dialog.textContent).toContain("sibling.ts");
+      expect(dialog.textContent).not.toContain("new.ts");
+      const submit = Array.from(dialog.querySelectorAll("button")).find((button) => button.textContent === "回滚所选更改");
+      expect(submit?.disabled).toBe(!tracked);
+      expect(dialog.querySelectorAll('input:checked').length > 0).toBe(tracked);
+
+      files = ["replacement.ts", "sibling.ts", "drafts/new.ts"];
+      await act(async () => { dialog.querySelector<HTMLButtonElement>('button[title="刷新"]')!.click(); });
+      expect(dialog.textContent).toContain("replacement.ts");
+      expect(dialog.textContent).not.toContain("changed.ts");
+      expect(dialog.querySelectorAll('input:checked')).toHaveLength(0);
+      expect(submit?.disabled).toBe(true);
+      expect(call.mock.calls.some(([request]) => request.action === "changes.rollback")).toBe(false);
+      const replacement = Array.from(dialog.querySelectorAll("button")).find((button) => button.textContent?.trim() === "replacement.ts");
+      const checkbox = replacement?.parentElement?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+      expect(checkbox).toBeTruthy();
+      await act(async () => { checkbox!.click(); });
+      await act(async () => { submit!.click(); });
+      expect(call.mock.calls.filter(([request]) => request.action === "changes.rollback"))
+        .toEqual([[expect.objectContaining({ payload: expect.objectContaining({ files: ["replacement.ts"] }) })]]);
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("提交面板和提交详情支持 Alt 展开与收起下级目录，普通点击保留下级状态", async () => {
     const previousHost = window.host;
     const files = ["src/root.ts", "src/nested/child.ts", "other/sibling.ts"].map((path) => ({ path, status: "M" }));

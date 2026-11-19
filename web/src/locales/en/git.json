@@ -1861,7 +1861,6 @@
       "refreshFailed": "Failed to refresh rollback-capable changes",
       "openTargetRepoFirst": "Open the target repository before viewing these changes",
       "noLocalChanges": "No local changes are available to roll back right now",
-      "noTrackedChanges": "There are no tracked changes in the current selection that can be rolled back",
       "title": "Rollback Changes",
       "description": "Restore the selected tracked changes to HEAD.",
       "continueCheckout": "Rollback and Continue Checkout",
