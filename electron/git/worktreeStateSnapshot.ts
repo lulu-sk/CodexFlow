@@ -6,7 +6,8 @@ import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { spawn } from "node:child_process";
-import { execGitAsync, spawnGitAsync, type GitExecResult } from "./exec";
+import { buildGitProcessEnv, execGitAsync, spawnGitAsync, type GitExecResult } from "./exec";
+import { withIndexWriteLock } from "./indexWriteLock";
 import { toFsPathAbs } from "./pathKey";
 
 export type WorktreeStateFingerprint = {
@@ -74,7 +75,6 @@ export function buildRestoreCommandsForWorktreeStateSnapshot(snapshot: WorktreeS
     git(`checkout -f ${stashSha}^3 -- .`),
     "# 字节级恢复 index（用于 100% 还原 staged 语义）",
     copyIndex,
-    git("update-index -q --refresh"),
     "# 确认恢复无误后，可删除该 stash：",
     git(`stash drop ${stashSha}`),
   ].join("\n");
@@ -174,7 +174,7 @@ async function hashGitStdoutSha256Async(args: {
     };
 
     try {
-      const child = spawn(gitPath, argv, { cwd: undefined, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
+      const child = spawn(gitPath, argv, { env: buildGitProcessEnv(), windowsHide: true, stdio: ["ignore", "pipe", "pipe"] });
 
       timeoutHandle = setTimeout(() => {
         timedOut = true;
@@ -387,16 +387,23 @@ export async function restoreWorktreeStateSnapshotAsync(args: {
   const idx = await resolveGitPathAbsAsync({ repoMainPath, gitPath, name: "index" });
   if (!idx.ok) return { ok: false, locked: idx.locked, stderr: idx.stderr, stdout: idx.stdout, error: idx.error || "无法解析 index 路径" };
   try {
-    await fsp.copyFile(snapshot.indexSnapshotPath, idx.absPath);
+    const index = path.join(await fsp.realpath(path.dirname(idx.absPath)), path.basename(idx.absPath));
+    await withIndexWriteLock(index, 30_000, undefined, async () => {
+      const lock = index + ".lock";
+      await fsp.copyFile(snapshot.indexSnapshotPath, lock, fs.constants.COPYFILE_EXCL);
+      try {
+        await fsp.rename(lock, index);
+      } catch (error) {
+        await fsp.unlink(lock);
+        throw error;
+      }
+    });
   } catch (e: any) {
     const msg = String(e?.message || e);
     return { ok: false, locked: /lock|EBUSY|EACCES|EPERM/i.test(msg), stderr: "", stdout: "", error: msg };
   }
 
-  // 5) 轻量刷新 stat cache（失败不影响语义）
-  try { await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "update-index", "-q", "--refresh"], timeoutMs: 30_000 }); } catch {}
-
-  // 6) 指纹校验（确保“未暂存/未跟踪”没被打乱；index 用字节 hash 校验）
+  // 按快照字节校验索引；刷新文件时间会改写刚恢复的内容。
   try {
     const nowIndexHash = await hashFileSha256Async(idx.absPath);
     if (nowIndexHash !== snapshot.fingerprint.indexSha256) {

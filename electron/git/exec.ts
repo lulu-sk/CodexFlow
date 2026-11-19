@@ -4,6 +4,7 @@
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { getIndexWriterOffset, withIndexWriteLock } from "./indexWriteLock";
 
 const DEFAULT_MAX_GIT_COMMAND_TIMEOUT_MS = 30 * 60_000;
 const LONG_MAX_GIT_COMMAND_TIMEOUT_MS = 6 * 60 * 60_000;
@@ -53,13 +54,13 @@ export type GitExecOptions = {
  * - 禁用 pager，避免非交互场景阻塞；
  * - 禁止终端提示，改为直接失败并返回错误，防止 UI 命令悬挂。
  */
-function buildGitProcessEnv(): NodeJS.ProcessEnv {
+export function buildGitProcessEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
   if (!String(env.LC_ALL || "").trim()) env.LC_ALL = "C.UTF-8";
   if (!String(env.LANG || "").trim()) env.LANG = "C.UTF-8";
   env.GIT_PAGER = "cat";
   env.GIT_TERMINAL_PROMPT = "0";
-  // 后台状态查询跳过可选的索引写入，避免与正在执行的回滚争锁。
+  // 后台查询跳过可选的索引写入，让写命令独占必需的锁。
   env.GIT_OPTIONAL_LOCKS = "0";
   return env;
 }
@@ -113,7 +114,7 @@ async function resolveSilentSshCommandAsync(opts: GitSpawnOptions, argv: string[
 
 /**
  * 执行需要完整采集 stdout/stderr 的 Git 命令。
- * - 内部直接复用 `spawnGitAsync`，与 IDEA `GitLineHandler` 一样走流式读写，彻底移除 `execFile` 的 `maxBuffer` 上限；
+ * - 内部复用流式读写，避免子进程输出受缓冲区上限截断；
  * - 仍保持“完整收集输出后返回”的调用语义，兼容现有短命令调用点。
  */
 export async function execGitAsync(opts: GitExecOptions): Promise<GitExecResult> {
@@ -145,6 +146,42 @@ export type GitSpawnStdoutToFileOptions = GitExecOptions & {
   /** 可选取消信号；触发后会尽快终止子进程并返回 aborted。 */
   signal?: AbortSignal;
 };
+
+/** 常规仓库直接定位索引，关联工作树、子目录与重定向索引交给 Git 自行解析。 */
+async function resolveWriteIndexAsync(opts: GitExecOptions, offset: number): Promise<string> {
+  const prefix = opts.argv.slice(0, offset);
+  let cwd = path.resolve(opts.cwd || ".");
+  for (let i = 0; i < prefix.length; i++) {
+    if (prefix[i] === "-C") cwd = path.resolve(cwd, prefix[++i]);
+    else if (["-c", "--git-dir", "--work-tree", "--namespace", "--config-env"].includes(prefix[i])) i++;
+  }
+  const defaultIndex = path.join(cwd, ".git", "index");
+  if (!process.env.GIT_DIR && !process.env.GIT_INDEX_FILE && !process.env.GIT_WORK_TREE
+    && !opts.envPatch?.GIT_DIR && !opts.envPatch?.GIT_INDEX_FILE && !opts.envPatch?.GIT_WORK_TREE
+    && !prefix.some((arg) => /^--(?:git-dir|work-tree)(?:=|$)/.test(arg))) {
+    try { return await fs.promises.realpath(defaultIndex); } catch {}
+  }
+  const result = await runGitProcessAsync({
+    gitPath: opts.gitPath, cwd: opts.cwd, argv: [...prefix, "rev-parse", "--git-path", "index"],
+    envPatch: opts.envPatch, timeoutMs: Math.min(opts.timeoutMs ?? 8000, 8000), signal: opts.signal,
+  });
+  const file = result.ok ? path.resolve(cwd, result.stdout.replace(/\r?\n$/, "")) : defaultIndex;
+  try { return path.join(await fs.promises.realpath(path.dirname(file)), path.basename(file)); } catch { return file; }
+}
+
+/** 两种输出方式共用写入队列，读命令可直接启动。 */
+async function runWithGitIndexLock<T extends GitExecOptions>(
+  opts: T, run: (options: T) => Promise<GitExecResult>,
+): Promise<GitExecResult> {
+  const offset = getIndexWriterOffset(opts.argv);
+  if (offset < 0) return run(opts);
+  try {
+    const index = await resolveWriteIndexAsync(opts, offset);
+    return await withIndexWriteLock(index, normalizeGitCommandTimeoutMs(opts.timeoutMs, opts.allowLongTimeout), opts.signal, () => run(opts));
+  } catch (error) {
+    return { ok: false, stdout: "", stderr: "", exitCode: -1, error: String((error as Error).message || error) };
+  }
+}
 
 /**
  * 获取 Windows 下 `taskkill` 的可靠路径（避免某些运行环境 PATH 不包含 System32）。
@@ -207,6 +244,11 @@ function killGitChildProcessTreeBestEffort(child: ReturnType<typeof spawn> | nul
  * - 仍会累计 stdout/stderr 以便在调用方需要时返回完整信息。
  */
 export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResult> {
+  return runWithGitIndexLock(opts, runGitProcessAsync);
+}
+
+/** 启动子进程并在退出后返回收集到的输出。 */
+async function runGitProcessAsync(opts: GitSpawnOptions): Promise<GitExecResult> {
   const gitPath = String(opts?.gitPath || "").trim() || "git";
   const argv = Array.isArray(opts?.argv) ? opts.argv.map((x) => String(x)) : [];
   const silentSshCommand = opts?.silentAuth ? await resolveSilentSshCommandAsync(opts, argv) : undefined;
@@ -371,6 +413,11 @@ export async function spawnGitAsync(opts: GitSpawnOptions): Promise<GitExecResul
  * 以流式方式执行 Git 命令，并把 stdout 直接写入文件，避免大补丁占满内存。
  */
 export async function spawnGitStdoutToFileAsync(opts: GitSpawnStdoutToFileOptions): Promise<GitExecResult> {
+  return runWithGitIndexLock(opts, runGitToFileAsync);
+}
+
+/** 将子进程的原始输出写入指定文件。 */
+async function runGitToFileAsync(opts: GitSpawnStdoutToFileOptions): Promise<GitExecResult> {
   const gitPath = String(opts?.gitPath || "").trim() || "git";
   const argv = Array.isArray(opts?.argv) ? opts.argv.map((x) => String(x)) : [];
   const cwd = typeof opts?.cwd === "string" && opts.cwd.trim().length > 0 ? opts.cwd : undefined;
@@ -389,6 +436,8 @@ export async function spawnGitStdoutToFileAsync(opts: GitSpawnStdoutToFileOption
     let timeoutHandle: any = null;
     let child: ReturnType<typeof spawn> | null = null;
     let writer: fs.WriteStream | null = null;
+    let outputError: GitExecResult | undefined;
+    let childClosed = false;
 
     const finalize = (res: GitExecResult) => {
       if (finished) return;
@@ -431,15 +480,16 @@ export async function spawnGitStdoutToFileAsync(opts: GitSpawnStdoutToFileOption
 
       writer = fs.createWriteStream(outFile, { flags: "w" });
       writer.on("error", (err: any) => {
-        killGitChildProcessTreeBestEffort(child);
-        finalize({
+        outputError = {
           ok: false,
           stdout: "",
           stderr,
           exitCode: -1,
           error: String(err?.message || err),
           errorCode: typeof err?.code === "string" ? String(err.code) : undefined,
-        });
+        };
+        if (!child || childClosed) finalize(outputError);
+        else killGitChildProcessTreeBestEffort(child);
       });
 
       child = spawn(gitPath, argv, {
@@ -494,6 +544,8 @@ export async function spawnGitStdoutToFileAsync(opts: GitSpawnStdoutToFileOption
       });
 
       child.on("close", (code: number | null) => {
+        childClosed = true;
+        if (outputError) { finalize(outputError); return; }
         const exitCode = typeof code === "number" ? code : -1;
         if (aborted) {
           closeWriterAndFinalize({ ok: false, stdout: "", stderr, exitCode, error: "aborted" });

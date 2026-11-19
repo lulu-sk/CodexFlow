@@ -3,6 +3,62 @@ import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import { execGitAsync, normalizeGitCommandTimeoutMs } from "./exec";
+import { withIndexWriteLock } from "./indexWriteLock";
+
+describe("Git 索引写入", () => {
+  it("从仓库根和子目录并发暂存时保留每一项修改", async () => {
+    const repo = await fsp.mkdtemp(path.join(os.tmpdir(), "git-index-queue-"));
+    try {
+      expect((await execGitAsync({ cwd: repo, argv: ["init"] })).ok).toBe(true);
+      const dir = path.join(repo, "files");
+      await fsp.mkdir(dir);
+      const names = Array.from({ length: 20 }, (_, i) => `file-${i}.txt`);
+      await Promise.all(names.map((name) => fsp.writeFile(path.join(dir, name), name)));
+      const writes = await Promise.all(names.map((name, i) => execGitAsync(i % 2
+        ? { cwd: dir, argv: ["--literal-pathspecs", "add", "--", name] }
+        : { argv: ["-C", repo, "-c", "core.quotepath=false", "add", "--", "files/" + name] })));
+      expect(writes.filter((result) => !result.ok)).toEqual([]);
+      const index = await execGitAsync({ cwd: repo, argv: ["ls-files", "-z"] });
+      expect(new Set(index.stdout.split("\0").filter(Boolean))).toEqual(new Set(names.map((name) => "files/" + name)));
+    } finally {
+      await fsp.rm(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
+
+  it("索引被占用时，查询和其他索引可用，排队写入可超时或取消", async () => {
+    const repo = await fsp.mkdtemp(path.join(os.tmpdir(), "git-index-wait-"));
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    try {
+      expect((await execGitAsync({ cwd: repo, argv: ["init"] })).ok).toBe(true);
+      await fsp.writeFile(path.join(repo, "add"), "local");
+      const dir = await fsp.realpath(path.join(repo, ".git"));
+      const held = withIndexWriteLock(path.join(dir, "index"), 1000, undefined, () => gate);
+      try {
+        const write = { cwd: repo, argv: ["add", "--", "add"], timeoutMs: 200 };
+        const regular = await execGitAsync(write);
+        expect(regular.error).toContain("超时");
+        const controller = new AbortController();
+        const waiting = execGitAsync({ ...write, timeoutMs: 8000, signal: controller.signal });
+        const alternate = await execGitAsync({ ...write, timeoutMs: 8000, envPatch: { GIT_INDEX_FILE: path.join(dir, "other-index") } });
+        expect(alternate.ok, alternate.error).toBe(true);
+        const read = await execGitAsync({ cwd: repo, argv: ["ls-files", "--", "add"] });
+        expect(read).toMatchObject({ ok: true, stdout: "" });
+        controller.abort();
+        expect(await waiting).toMatchObject({ ok: false, error: "aborted" });
+      } finally {
+        release();
+        await held;
+      }
+      const lock = path.join(dir, "index.lock");
+      await fsp.writeFile(lock, "external owner");
+      expect((await execGitAsync({ cwd: repo, argv: ["add", "add"] })).ok).toBe(false);
+      expect(await fsp.readFile(lock, "utf8")).toBe("external owner");
+    } finally {
+      await fsp.rm(repo, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
 
 describe("git exec timeout", () => {
   it("普通 Git 命令应维持 30 分钟上限", () => {

@@ -88,6 +88,8 @@ describe("commit panel integration", () => {
       await gitAsync(repo, ["worktree", "add", "-b", "linked", linked]);
       await fsp.symlink(repo, alias, process.platform === "win32" ? "junction" : "dir");
       await fsp.writeFile(path.join(repo, "a.txt"), "first\n");
+      await fsp.writeFile(path.join(repo, "b.txt"), "previously staged\n");
+      await gitAsync(repo, ["add", "b.txt"]);
       await fsp.writeFile(path.join(repo, "b.txt"), "second\n");
       await fsp.writeFile(path.join(linked, "a.txt"), "linked\n");
       const hook = path.join(repo, ".git", "hooks", "pre-commit");
@@ -110,14 +112,17 @@ describe("commit panel integration", () => {
       expect(duplicate).toMatchObject({ ok: false, error: "此工作树正在提交，请稍后重试" });
       const alternativePath = await submit(repo, "b.txt", alias);
       expect(alternativePath).toMatchObject({ ok: false, error: "此工作树正在提交，请稍后重试" });
+      const staging = dispatchGitFeatureAction({ action: "changes.stage", userDataPath, payload: { repoPath: alias, files: ["b.txt"] } });
       const independent = await submit(linked, "a.txt");
       expect(independent.ok, independent.error).toBe(true);
       await fsp.writeFile(release, "");
       const submitted = await first;
       expect(submitted.ok, submitted.error).toBe(true);
+      const staged = await staging;
+      expect(staged.ok, staged.error).toBe(true);
       expect(await gitAsync(repo, ["show", "HEAD:a.txt"])).toBe("first\n");
       expect(await gitAsync(repo, ["show", "HEAD:b.txt"])).toBe("base\n");
-      expect(await gitAsync(repo, ["show", ":b.txt"])).toBe("base\n");
+      expect(await gitAsync(repo, ["show", ":b.txt"])).toBe("second\n");
       expect(await fsp.readFile(path.join(repo, "b.txt"), "utf8")).toBe("second\n");
     } finally {
       if (first) {

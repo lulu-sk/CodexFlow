@@ -149,6 +149,27 @@ describe("统一搁置平台", () => {
     expect(await fsp.readFile(untrackedFilePath, "utf8")).toBe("demo\n");
   }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
 
+  it("长路径批量搁置并恢复后逐个保留暂存和工作区内容", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("bulk");
+    const saver = new VcsShelveChangesSaver(createShelfRuntime(repoRoot, userDataPath), "bulk", "manual");
+    const files = Array.from({ length: 375 }, (_, i) => `${"a".repeat(90)} [${i}].txt`);
+    await Promise.all(files.map((file) => fsp.writeFile(path.join(repoRoot, file), "base\n")));
+    await gitMustAsync(repoRoot, ["add", "."]);
+    await gitMustAsync(repoRoot, ["commit", "-m", "base files"]);
+    await Promise.all(files.map((file) => fsp.writeFile(path.join(repoRoot, file), "index " + file)));
+    await gitMustAsync(repoRoot, ["add", "."]);
+    await Promise.all(files.map((file) => fsp.writeFile(path.join(repoRoot, file), "worktree " + file)));
+    await fsp.writeFile(path.join(repoRoot, "tracked.txt"), "outside selection");
+    const before = await gitMustAsync(repoRoot, ["write-tree"]);
+    await saver.saveSelection(repoRoot, { selectedPaths: files });
+    expect((await gitMustAsync(repoRoot, ["status", "--porcelain"])).trim()).toBe("M tracked.txt");
+    await saver.load();
+    expect(await gitMustAsync(repoRoot, ["write-tree"])).toBe(before);
+    const contents = await Promise.all(files.map((file) => fsp.readFile(path.join(repoRoot, file), "utf8")));
+    expect(contents).toEqual(files.map((file) => "worktree " + file));
+    expect(await fsp.readFile(path.join(repoRoot, "tracked.txt"), "utf8")).toBe("outside selection");
+  }, 90_000);
+
   it("未跟踪的链接不能被当作普通目录备份后清理", async () => {
     const ctx = await initRepoAsync("untracked-link");
     const runtime = createShelfRuntime(ctx.repoRoot, ctx.userDataPath);
