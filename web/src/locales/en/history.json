@@ -12,6 +12,7 @@
   "detailRetry": "Retry",
   "detailImageLoading": "Loading image…",
   "detailImageFailed": "Image could not be loaded.",
+  "detailImageMissing": "The local image file is missing and the session has no usable embedded image.",
   "activityMessages": "Activity · {count} messages",
   "activityWorkedFor": "Worked for {time}",
   "activityExpand": "Expand activity",

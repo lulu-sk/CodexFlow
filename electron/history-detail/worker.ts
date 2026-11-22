@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { HistoryDetailStore } from "./store";
 import { openCodexHistoryStream } from "../codexRollout";
+import { isSameHistoryFileIdentity } from "../codexHistoryStorage";
 import { DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_SOURCE_BYTES } from "./contracts";
 import { fileURLToPath } from "node:url";
 import { assertHistoryResourceVersion } from "./source-version";
@@ -61,6 +62,11 @@ async function readResource(args: any): Promise<{ buffer: Buffer; mime: string }
     const handle = await fs.promises.open(localPath, "r");
     try {
       const stat = await handle.stat();
+      if (locator.fileVersion) {
+        const [dev, ino, size, mtimeMs, ctimeMs] = locator.fileVersion;
+        if (!isSameHistoryFileIdentity(stat, { dev, ino }) || stat.size !== size || stat.mtimeMs !== mtimeMs || stat.ctimeMs !== ctimeMs)
+          throw new Error("本地图片读取前已改变");
+      }
       if (!stat.isFile() || stat.size > DETAIL_MAX_RECORD_BYTES) throw new Error("本地图片超过安全读取预算");
       const buffer = Buffer.allocUnsafe(stat.size);
       let read = 0;
@@ -114,23 +120,31 @@ async function image(args: any): Promise<any> {
   const sharp = require("sharp");
   sharp.cache({ memory: 16, files: 0, items: 16 });
   sharp.concurrency(1);
-  const { buffer, mime } = await readResource(args);
-  // 预览只解码首帧，原图直接返回文件字节，像素预算由解码器按实际读取的画布执行。
-  const input = sharp(buffer, { pages: 1, limitInputPixels: 64 * 1024 * 1024, sequentialRead: true, failOn: "error" });
-  const metadata = await input.metadata();
-  if (!metadata.width || !metadata.height) throw new Error("原图尺寸无效");
+  /** 本地图即使只请求原始字节，也解码首帧以识别有完整文件头的坏图。 */
+  async function prepare() {
+    const { buffer, mime } = await readResource(args);
+    const input = sharp(buffer, { pages: 1, limitInputPixels: 64 * 1024 * 1024, sequentialRead: true, failOn: "error" });
+    const metadata = await input.metadata();
+    if (!metadata.width || !metadata.height) throw new Error("原图尺寸无效");
+    const original = args.size === "original";
+    const edge = args.size === "preview" ? 1600 : 160;
+    const preview = (!original || args.locator.localPath)
+      ? await input.resize(edge, edge, { fit: "inside", withoutEnlargement: true }).webp({ quality: 85 }).toBuffer()
+      : undefined;
+    const detectedMime = metadata.format === "svg" ? "image/svg+xml" : metadata.format ? `image/${metadata.format}` : mime;
+    return { bytes: original ? buffer : preview!, mime: original ? detectedMime : "image/webp", metadata };
+  }
+  const { bytes, mime, metadata } = await prepare().catch((error) => {
+    if (args.locator.localPath && error.code !== "ENOENT" && error.code !== "ENOTDIR")
+      throw Object.assign(new Error(String(error.message || error)), { code: "HISTORY_IMAGE_SOURCE" });
+    throw error;
+  });
   const output = path.join(args.directory, `${args.id}-${args.size}.bin`);
   fs.mkdirSync(args.directory, { recursive: true });
-  if (args.size === "original") {
-    fs.writeFileSync(`${output}.tmp`, buffer);
-  } else {
-    const edge = args.size === "thumb" ? 160 : 1600;
-    const derived = await input.resize(edge, edge, { fit: "inside", withoutEnlargement: true }).webp({ quality: 85 }).toBuffer();
-    fs.writeFileSync(`${output}.tmp`, derived);
-  }
+  fs.writeFileSync(`${output}.tmp`, bytes);
   fs.renameSync(`${output}.tmp`, output);
-  const result = { path: output, mime: args.size === "original" ? mime : "image/webp", bytes: fs.statSync(output).size, width: metadata.width, height: metadata.height };
-  fs.writeFileSync(`${output}.json`, JSON.stringify(result));
+  const result = { path: output, mime, bytes: bytes.length, width: metadata.width, height: metadata.height };
+  if (args.size !== "original") fs.writeFileSync(`${output}.json`, JSON.stringify(result));
   return result;
 }
 
@@ -192,7 +206,7 @@ port.on("message", ({ data }: any) => {
     try { port.postMessage({ id: data.id, ok: true, value: await dispatch(data.command, data.args) }); }
     catch (error) {
       const code = (error as NodeJS.ErrnoException)?.code;
-      port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error), code: code === "SQLITE_FULL" ? code : undefined });
+      port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error), code });
     }
     finally { cancelled.delete(data.id); activeRequest = ""; }
   });

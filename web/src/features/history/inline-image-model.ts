@@ -4,7 +4,7 @@
 import type { MessageContent } from "@/app/app-shared";
 import type { HistoryMessage } from "@/types/host";
 import { normalizeHistoryImageContent, normalizeHistoryImageLocalPath } from "../../../../electron/agentSessions/shared/historyImagePath";
-export const IMAGE_PATH_PATTERN = /@?((?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/|\/(?:home|root|Users)\/|(?<![^\s"'`=([{,;@：，；（【])\\{2,}[^\\\/\s"'`:<>|?*]+\\+[^\\\/\r\n"'`:<>|?*]+\\+)[^\r\n"'`]*?\.(?:png|jpe?g|webp|gif|bmp|svg))/gi;
+export const IMAGE_PATH_PATTERN = /@?((?:[A-Za-z]:[\\/]|\/mnt\/[A-Za-z]\/|\/(?:home|root|Users|tmp|var\/tmp|var\/folders)\/|(?<![^\s"'`=([{,;@：，；（【])\\{2,}[^\\\/\s"'`:<>|?*]+\\+[^\\\/\r\n"'`:<>|?*]+\\+)[^\r\n"'`]*?\.(?:png|jpe?g|webp|gif|bmp|svg))/gi;
 
 export const IMAGE_OPEN_TAG_PATTERN = /<image\s+name=\[([^\]]+)\]>/gi;
 
@@ -16,6 +16,7 @@ export const IMAGE_LABEL_PATTERN = /\[(Image\s*#\d+)\]/gi;
 
 export type HistoryInlineImageMessageInput = {
   messageKey: string;
+  originalIndex?: number;
   message: HistoryMessage;
 };
 
@@ -137,13 +138,49 @@ export function resolveHistoryInlineImageRenderState(
   includePathFallbacks = false,
   sessionMessages?: readonly HistoryMessage[],
 ): HistoryInlineImageRenderState {
-  const runtime = collectHistoryInlineImageCandidates(messages);
-  let sessionImages: Map<string, MessageContent> | undefined;
+  /** 旧日志可能把用户的图片占位符和附件拆成相邻消息。 */
+  const scope = (message: HistoryMessage, index: number) => {
+    if (!includePathFallbacks) return "";
+    if (message.turnId) return `turn:${message.turnId}`;
+    const previous = sessionMessages?.[index - 1];
+    if (message.role === "user" && message.content.length && message.content.every((item) => item.type === "image" && !item.localPath)
+      && previous?.role === "user" && !previous.turnId && !previous.content.some((item) => item.type === "image")
+      && previous.content.some((item) => extractHistoryInlineImageTokens(item.text).some((token) => token.kind !== "path"))) return `message:${index - 1}`;
+    return `message:${index}`;
+  };
+  const groups = new Map<string, HistoryInlineImageMessageInput[]>();
+  messages.forEach((view, index) => {
+    if (!view.message.content.some((item) => item.type === "image")) return;
+    const key = scope(view.message, view.originalIndex ?? index);
+    const group = groups.get(key) || [];
+    group.push(view);
+    groups.set(key, group);
+  });
+  const sessionImages = sessionMessages ? collectHistoryImageBackups(sessionMessages, scope) : undefined;
+  const runtimes = new Map<string, HistoryInlineImageResolverRuntime>();
+  for (const [key, group] of groups) {
+    const runtime = collectHistoryInlineImageCandidates(group);
+    for (const [source, image] of sessionImages?.get(key) || []) {
+      if (image) continue;
+      // 同一轮重复使用路径且内嵌内容不同时，保留独立图片。
+      runtime.pathQueues.delete(source);
+      runtime.groupedImageItemKeysByPathKey.delete(source);
+    }
+    if (sessionImages?.has(key)) {
+      const backups = sessionImages.get(key)!;
+      for (const candidate of runtime.sequentialCandidates) candidate.pathKeys = candidate.pathKeys.filter((source) => backups.get(source) !== null);
+    }
+    runtimes.set(key, runtime);
+  }
+  const emptyRuntime = collectHistoryInlineImageCandidates([]);
+  const hiddenImageItemKeys = new Set<string>();
   const hiddenTextItemKeys = new Set<string>();
   const matchesByTextItemKey = new Map<string, HistoryInlineImageMatch[]>();
   let remaining = maxTokens;
 
-  for (const view of Array.isArray(messages) ? messages : []) {
+  for (const [viewIndex, view] of messages.entries()) {
+    const key = scope(view.message, view.originalIndex ?? viewIndex);
+    const runtime = runtimes.get(key) || emptyRuntime;
     const items = Array.isArray(view?.message?.content) ? view.message.content : [];
     const messageTextEntries: HistoryInlineImageTextEntry[] = [];
     const messageImageEntries: HistoryInlineImageItemEntry[] = [];
@@ -172,8 +209,7 @@ export function resolveHistoryInlineImageRenderState(
         let candidate = resolveHistoryInlineImageTokenMatch(token, runtime, boundCandidateByLabelKey);
         if (token.kind === "path" && !hasHistoryImageBackup(candidate?.image)) {
           const path = token.path || token.rawText;
-          if (sessionMessages && !sessionImages) sessionImages = collectHistoryImageBackups(sessionMessages);
-          const backup = sessionImages?.get(toHistoryImagePathKey(path));
+          const backup = sessionImages?.get(key)?.get(toHistoryImagePathKey(path));
           const image = backup || (!candidate && includePathFallbacks && buildHistoryInlineImageContentFromPath(path));
           if (image) candidate = { imageItemKey: candidate?.imageItemKey || `path:${textItemKey}:${token.start}`, image, pathKeys: [] };
         }
@@ -198,33 +234,46 @@ export function resolveHistoryInlineImageRenderState(
       hiddenTextItemKeys.add(textItemKey);
     }
     for (const imageItemKey of collectCollapsibleHistoryInlineImageItemKeys(messageImageEntries, messageTextEntries)) {
-      runtime.hiddenImageItemKeys.add(imageItemKey);
+      hiddenImageItemKeys.add(imageItemKey);
     }
   }
+  for (const runtime of runtimes.values())
+    for (const imageItemKey of runtime.hiddenImageItemKeys) hiddenImageItemKeys.add(imageItemKey);
 
   return {
-    hiddenImageItemKeys: runtime.hiddenImageItemKeys,
+    hiddenImageItemKeys,
     hiddenTextItemKeys,
     matchesByTextItemKey,
   };
 }
 
-/** 有本地路径的解析结果会将会话图片保存在回退地址或直接作为主图。 */
+/** 区分会话图片与本地路径的其他写法，后者在文件缺失时无法提供备份。 */
 function hasHistoryImageBackup(image?: MessageContent): boolean {
-  return !!image?.fallbackSrc || /^(?:data:image\/|codexflow-history-image:)/i.test(image?.src || "");
+  return !!historyImageBackupSource(image);
+}
+
+/** 取可比较的内嵌图来源，路径别名不参与比较。 */
+function historyImageBackupSource(image?: MessageContent): string | undefined {
+  return [image?.src, image?.fallbackSrc].find((source) => /^(?:data:image\/|codexflow-history-image:|codexflow-resource:|codexflow-history:\/\/)/i.test(source || ""));
 }
 
 /** 仅索引带备份的路径，搜索与类型筛选仍只决定哪些消息可见。 */
-function collectHistoryImageBackups(messages: readonly HistoryMessage[]): Map<string, MessageContent> {
-  const backups = new Map<string, MessageContent>();
-  for (const message of messages) {
+function collectHistoryImageBackups(messages: readonly HistoryMessage[], scope: (message: HistoryMessage, index: number) => string): Map<string, Map<string, MessageContent | null>> {
+  const scopes = new Map<string, Map<string, MessageContent | null>>();
+  for (const [index, message] of messages.entries()) {
+    const group = scope(message, index);
     for (const image of message.content || []) {
       if (image.type !== "image" || !image.localPath || !hasHistoryImageBackup(image)) continue;
-      for (const key of buildHistoryImagePathKeys(image.localPath))
-        if (!backups.has(key)) backups.set(key, image);
+      const backups = scopes.get(group) || new Map<string, MessageContent | null>();
+      for (const key of buildHistoryImagePathKeys(image.localPath)) {
+        const previous = backups.get(key);
+        if (previous === undefined) backups.set(key, image);
+        else if (previous && historyImageBackupSource(previous) !== historyImageBackupSource(image)) backups.set(key, null);
+      }
+      scopes.set(group, backups);
     }
   }
-  return backups;
+  return scopes;
 }
 
 /**
@@ -984,11 +1033,12 @@ export function mergeHistoryInlineImageWithPathFallback(
   if (!pathImage) return image;
 
   const primarySrc = String(image?.src || "").trim() || String(pathImage.src || "").trim();
-  const fallbackCandidates = [
+  const indexed = /^codexflow-history:\/\//i.test(primarySrc);
+  const fallbackCandidates = (indexed ? [String(image?.fallbackSrc || "").trim()] : [
     String(image?.fallbackSrc || "").trim(),
     String(pathImage.src || "").trim(),
     String(pathImage.fallbackSrc || "").trim(),
-  ].filter((candidate, index, list) => candidate.length > 0 && candidate !== primarySrc && list.indexOf(candidate) === index);
+  ]).filter((candidate, index, list) => candidate.length > 0 && candidate !== primarySrc && list.indexOf(candidate) === index);
 
   return normalizeHistoryImageContent({
     ...pathImage,
@@ -1038,7 +1088,8 @@ export function buildHistoryImagePathKeys(value?: string): string[] {
 export function toHistoryImagePathKey(value?: string): string {
   const raw = normalizeHistoryImagePathCandidate(value);
   if (!raw) return "";
-  return raw.replace(/\\/g, "/").replace(/\/+/g, "/").toLowerCase();
+  const key = raw.replace(/\\/g, "/").replace(/\/+/g, "/");
+  return /^\/(?!\/|mnt\/[a-z]\/)/i.test(raw) ? key : key.toLowerCase();
 }
 
 /**

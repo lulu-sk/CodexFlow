@@ -609,7 +609,7 @@ type HistoryListCacheEntry = {
 };
 
 // 图片与查看事件重新配对后，旧缓存也需从会话重建。
-const PARSER_VERSION = 'v25';
+const PARSER_VERSION = 'v26';
 const CACHE_SCHEMA_VERSION = '3';
 
 /**
@@ -1939,7 +1939,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   // 说明类去重：会话头 instructions 与用户 <user_instructions> 可能内容相同
   const __seenInstructions = new Set<string>();
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
-  const recentImagePathCandidates: string[] = [];
   const imagePathCandidatesByCallId = new Map<string, string[]>();
   const execImageCalls = new Map<string, { turnId: string; literals: string; ordered: boolean; views: { path: string; index: number }[]; ambiguous: boolean }>();
   const turnDiffMessagesByKey = new Map<string, Message>();
@@ -2146,28 +2145,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   }
 
   /**
-   * 中文说明：记录最近在历史文本中出现的图片路径，供后续图片结果块做就近关联。
-   */
-  function rememberImagePathsFromText(text?: string): string[] {
-    const extracted = extractImagePathCandidatesFromText(text);
-    try {
-      for (const candidate of extracted) {
-        if (!candidate || recentImagePathCandidates.includes(candidate)) continue;
-        recentImagePathCandidates.push(candidate);
-        while (recentImagePathCandidates.length > 8) recentImagePathCandidates.shift();
-      }
-    } catch {}
-    return extracted;
-  }
-
-  /**
-   * 中文说明：返回最近一次出现的图片路径候选。
-   */
-  function latestImagePathCandidate(): string {
-    return recentImagePathCandidates.length > 0 ? String(recentImagePathCandidates[recentImagePathCandidates.length - 1] || '') : '';
-  }
-
-  /**
    * 中文说明：把函数调用中的图片路径候选按 `call_id` 绑定，供对应输出块精确回填本地路径。
    * - 优先使用函数参数里直接出现的路径，避免多个 `view_image` 连续调用时都误绑到“最近一张图”；
    * - 同一 `call_id` 仅保留去重后的顺序列表，兼容单次调用携带多张图片的情况。
@@ -2182,21 +2159,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
     imagePathCandidatesByCallId.set(normalizedCallId, uniqueCandidates);
   }
 
-  /**
-   * 中文说明：为函数输出里的第 N 个图片块选择最合适的本地路径提示。
-   * - 先按 `call_id` 命中对应函数调用时记录的路径；
-   * - 若该调用只记录到一张路径，则复用于该输出里的所有图片块；
-   * - 最后再回退到全局最近图片路径，兼容旧日志或缺失 `call_id` 的场景。
-   */
-  function resolveImagePathHintForCallOutput(callId: string, imageIndex: number): string {
-    const normalizedCallId = String(callId || '').trim();
-    const candidates = imagePathCandidatesByCallId.get(normalizedCallId);
-    if (!candidates) return latestImagePathCandidate();
-    if (candidates[imageIndex]) return String(candidates[imageIndex] || '');
-    if (candidates.length > 0) return String(candidates[candidates.length - 1] || '');
-    // 已知调用没有图片路径时保留独立图片，避免把后续截屏挂到之前查看的文件上。
-    return '';
-  }
 
   /** 用 ImageView 的实际路径补全 exec 参数里拼接出的路径。 */
   function rememberExecImageView(turnId: string, value: unknown, itemId?: string): void {
@@ -2321,13 +2283,11 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   }
 
   /**
-   * 中文说明：从未知值中提取非空字符串数组。
+   * 保留附件位置，避免跳过空值后把原图绑定到另一条路径。
    */
   function normalizeStringArray(value: unknown): string[] {
     if (!Array.isArray(value)) return [];
-    return value
-      .filter((item) => typeof item === 'string' && String(item).trim().length > 0)
-      .map((item) => String(item).trim());
+    return value.map((item) => typeof item === 'string' ? item.trim() : '');
   }
 
   /**
@@ -2388,6 +2348,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         const imageItem = createHistoryImageContent({
           localPath: localImages[index],
           deferLocalFileCheck: true,
+          allowMissingLocal: !!opts?.mapRecord,
           dataUrl: /^data:image\//i.test(imageData) ? imageData : undefined,
           base64Data: imageData && !/^data:image\//i.test(imageData) ? imageData : undefined,
           tags: ['message.image', 'event_msg.user_message.image'],
@@ -2403,6 +2364,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           const imageItem = createHistoryImageContent({
             localPath,
             deferLocalFileCheck: true,
+            allowMissingLocal: !!opts?.mapRecord,
             tags: ['message.image', 'event_msg.user_message.image'],
           });
           if (imageItem) {
@@ -2456,9 +2418,10 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
    * - 仅匹配“最后一条消息就是同文本 user”的近邻场景，保持判定简单且不误伤真实重复提问；
    * - 若上一条已存在同签名图片，则仅抑制重复块，不重复附加图片项。
    */
-  function mergePathOnlyUserMessageIntoPreviousUserMessage(content?: MessageContent[] | null): boolean {
+  function mergePathOnlyUserMessageIntoPreviousUserMessage(content: MessageContent[], turnId: string): boolean {
     const previousMessage = messages.length > 0 ? messages[messages.length - 1] : null;
     if (!previousMessage || String(previousMessage.role || '').trim().toLowerCase() !== 'user') return false;
+    if ((previousMessage.turnId || '') !== turnId) return false;
 
     const incomingText = buildComparableUserMessageText(content);
     const previousText = buildComparableUserMessageText(previousMessage.content || []);
@@ -2477,8 +2440,10 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         existingImageKeys.add(key);
         return true;
       });
-    if (nextImages.length > 0)
+    if (nextImages.length > 0) {
       previousMessage.content = [...(previousMessage.content || []), ...nextImages];
+      opts?.retainMessage?.(previousMessage);
+    }
     return true;
   }
 
@@ -2499,6 +2464,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
       return createHistoryImageContent({
         localPath,
         deferLocalFileCheck: true,
+        allowMissingLocal: !!opts?.mapRecord,
         dataUrl: imageUrl,
         mimeType: typeof block.mime_type === 'string' ? block.mime_type : (typeof block.mimeType === 'string' ? block.mimeType : undefined),
       });
@@ -2635,21 +2601,24 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
 	        const src: any = (obj.type === 'response_item' && obj.payload) ? obj.payload : obj;
 	        const role = src.role || src.actor || src.from || 'user';
 	        const contentArr: MessageContent[] = [];
-          const localImages = Array.isArray((src as any).local_images)
-            ? (src as any).local_images.filter((item: any) => typeof item === 'string' && String(item).trim().length > 0)
+          const localImages = Array.isArray(src.local_images)
+            ? src.local_images.map((item: unknown) => typeof item === 'string' ? item : '')
             : [];
           let localImageCursor = 0;
 	        // 仅“前缀”匹配提取 <user_instructions>/<permissions instructions>/<environment_context> 等，不做全文搜索（性能考虑）
 	        if (Array.isArray(src.content)) {
-            const messageHasImageBlock = src.content.some((item: any) => isCodexImageBlockLike(item));
+            const imageCount = src.content.filter(isCodexImageBlockLike).length;
+            const messageHasImageBlock = imageCount > 0;
+            const textPaths = messageHasImageBlock && !localImages.length ? [...new Set<string>(src.content.flatMap((item: any) =>
+              extractImagePathCandidatesFromText(typeof item === 'string' ? item : typeof item?.text === 'string' ? item.text : '')))] : [];
 	          for (const c of src.content) {
 	            if (!c) continue;
               if (shouldSkipCodexImageBoundaryContentItem(c, messageHasImageBlock)) continue;
               if (typeof c === 'object') {
-                const localPathHint = String(localImages[localImageCursor] || latestImagePathCandidate() || '');
+                const localPathHint = localImages[localImageCursor] || (textPaths.length === imageCount ? textPaths[localImageCursor] : undefined);
                 const imageItem = createCodexImageContent(c, localPathHint);
+                if (isCodexImageBlockLike(c)) localImageCursor += 1;
                 if (imageItem) {
-                  if (localImages[localImageCursor]) localImageCursor += 1;
                   contentArr.push(imageItem);
                   continue;
                 }
@@ -2658,7 +2627,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
               const text = c.text ?? c.code ?? pretty(c.payload ?? '');
               const s = String(text ?? '');
               if (s.trim().length === 0) continue;
-              rememberImagePathsFromText(s);
               // 将 input_text/text 中的标签内容单独分离分类
               if (String(c.type).toLowerCase() === 'input_text' || String(c.type).toLowerCase() === 'text') {
                 const { rest, picked } = extractTaggedPrefix(s);
@@ -2683,7 +2651,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
             } else if (typeof c === 'string') {
               const s = String(c);
               if (s.trim().length === 0) continue;
-              rememberImagePathsFromText(s);
               const { rest, picked } = extractTaggedPrefix(s);
               if (picked.length > 0) {
                 for (const it of picked) {
@@ -2703,7 +2670,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         } else if (typeof src.content === 'string') {
           const s = String(src.content);
           if (s.trim().length > 0) {
-            rememberImagePathsFromText(s);
             const { rest, picked } = extractTaggedPrefix(s);
           if (picked.length > 0) {
             for (const it of picked) {
@@ -2729,7 +2695,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
             const it = String(hasInput ? (src as any).input_text : (hasOutput ? (src as any).output_text : ''));
             const containerTag = hasInput ? 'message.input_text' : (hasOutput ? 'message.output_text' : 'message.text');
             if (it.trim().length > 0) {
-              rememberImagePathsFromText(it);
               const { rest, picked } = extractTaggedPrefix(it);
               if (picked.length > 0) {
                 for (const it2 of picked) {
@@ -2763,10 +2728,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           messages.push(message);
         }
       } else if (userMessageEventContent) {
-        try {
-          rememberImagePathsFromText(typeof obj.payload?.message === 'string' ? obj.payload.message : '');
-        } catch {}
-        if (!mergePathOnlyUserMessageIntoPreviousUserMessage(userMessageEventContent)) {
+        if (!mergePathOnlyUserMessageIntoPreviousUserMessage(userMessageEventContent, codexTurnId)) {
           messages.push(withTurnId({ role: 'user', content: userMessageEventContent }, codexTurnId));
         }
       } else if (fileChangeItem) {
@@ -2822,7 +2784,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           }
         } catch {}
         const text = `name: ${name}\n${argsPretty ? 'arguments:\n' + argsPretty : ''}${(src as any).call_id ? `\ncall_id: ${(src as any).call_id}` : ''}`.trim();
-        rememberImagePathsFromText(text);
         const imagePathCandidates = extractImagePathCandidatesFromFunctionCallArguments(callArguments, text);
         rememberImagePathsForCallId((src as any).call_id, imagePathCandidates);
         if (name === 'exec' && src.type === 'custom_tool_call' && typeof src.call_id === 'string'
@@ -2849,7 +2810,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           const callId = String((src as any).call_id || '');
           const execImages = execImageCalls.get(callId);
           execImageCalls.delete(callId);
-          const imageCount = execImages ? outputItems.filter(isCodexImageBlockLike).length : 0;
+          const imageCount = outputItems.filter(isCodexImageBlockLike).length;
           // shortcut: 并行批次按静态输入数组顺序配图；日志提供输出路径后改用明确关联。
           const views = execImages?.views || [];
           const orderedPaths = execImages && !execImages.ambiguous && views.length === imageCount
@@ -2858,13 +2819,11 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
             ? views.sort((left, right) => left.index - right.index).map((view) => view.path)
             : undefined;
           const legacyPaths = imagePathCandidatesByCallId.get(callId);
-          const execPaths = orderedPaths || (execImages && !execImages.ambiguous && views.length === 0
+          const imagePaths = orderedPaths || ((!execImages || (!execImages.ambiguous && views.length === 0))
             && legacyPaths?.length === imageCount ? legacyPaths : undefined);
           let imageIndex = 0;
           for (const item of outputItems) {
-            const pathHint = execImages
-              ? execPaths?.[imageIndex]
-              : resolveImagePathHintForCallOutput(callId, imageIndex);
+            const pathHint = imagePaths?.[imageIndex];
             const imageItem = createCodexImageContent(item, pathHint);
             if (imageItem) {
               contentArr.push(imageItem);
@@ -2887,7 +2846,6 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         const meta = (src as any).metadata ? `\nmetadata:\n${pretty((src as any).metadata)}` : '';
         const text = `${out}${meta}`.trim();
         if (text) {
-          rememberImagePathsFromText(text);
           contentArr.unshift({ type: 'function_output', text, tags: ['function_output'] });
         }
         if (contentArr.length > 0) {

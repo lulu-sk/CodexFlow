@@ -193,3 +193,40 @@ it.each(["thumb", "preview", "original"])("本地图片在 %s 加载时失效，
   expect(host.querySelector("button")!.dataset.fallback).toBe("true");
   expect(fetch.mock.calls.some(([source]) => source.includes("embedded") && source.includes("size=original"))).toBe(true);
 });
+
+it("本地图和对应内嵌图均缺失时，缩略图和大图说明原因，悬停不显示空白浮层", async () => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  const fetch = vi.fn(async (_source: string) => new Response("ENOENT", { status: 404 }));
+  vi.stubGlobal("fetch", fetch);
+  const host = mount();
+  await update(() => root!.render(<InteractiveImagePreview src="codexflow-history://capability/local" alt="图片" dialogTitle="图片">
+    {({ openDialog, imageProps, thumbnailStatus, hoverTriggerProps }) => <button onClick={openDialog} {...hoverTriggerProps}><img {...imageProps} />{thumbnailStatus}</button>}
+  </InteractiveImagePreview>));
+  const button = host.querySelector("button")!;
+  expect(host.querySelector('[role="status"]')?.getAttribute("aria-label")).toBe("detailImageMissing");
+  expect(host.querySelector("img")?.style.visibility).toBe("hidden");
+  await update(() => button.dispatchEvent(new MouseEvent("mouseover", { bubbles: true })));
+  expect(fetch.mock.calls.some(([source]) => String(source).includes("size=preview"))).toBe(true);
+  expect(document.querySelectorAll("img")).toHaveLength(1);
+  await update(() => button.click());
+  expect(document.querySelector('[role="alert"]')?.textContent).toContain("detailImageMissing");
+});
+
+it("历史窗口重新聚焦后重读本地图，删除时撤掉已显示的缩略图", async () => {
+  vi.stubGlobal("IntersectionObserver", undefined);
+  vi.stubGlobal("URL", class extends URL { static createObjectURL = () => "blob:local"; static revokeObjectURL = vi.fn(); });
+  let removed = false;
+  const fetch = vi.fn(async (source: string) => source.includes("metadata=1")
+    ? Response.json({ width: 16, height: 16 })
+    : removed ? new Response("ENOENT", { status: 404 }) : new Response("image", { headers: { "Content-Type": "image/webp" } }));
+  vi.stubGlobal("fetch", fetch);
+  const host = mount();
+  await update(() => root!.render(<InteractiveImagePreview src="codexflow-history://capability/local" localPath="/home/example/local.png" alt="图片" dialogTitle="图片">
+    {({ imageProps, thumbnailStatus }) => <div><img {...imageProps} />{thumbnailStatus}</div>}
+  </InteractiveImagePreview>));
+  expect(host.querySelector("img")?.getAttribute("src")).toBe("blob:local");
+  removed = true;
+  await update(() => window.dispatchEvent(new Event("focus")));
+  expect(host.querySelector("img")?.style.visibility).toBe("hidden");
+  expect(host.querySelector('[role="status"]')?.getAttribute("aria-label")).toBe("detailImageMissing");
+});

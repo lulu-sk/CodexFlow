@@ -12,6 +12,7 @@
   "detailRetry": "重试",
   "detailImageLoading": "正在加载图片…",
   "detailImageFailed": "图片加载失败。",
+  "detailImageMissing": "本地图片文件已不存在，会话里也没有可用的内嵌图。",
   "activityMessages": "执行过程 · {count} 条消息",
   "activityWorkedFor": "用时 {time}",
   "activityExpand": "展开执行过程",

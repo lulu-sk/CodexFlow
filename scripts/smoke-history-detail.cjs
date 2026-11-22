@@ -83,7 +83,10 @@ async function runSmoke() {
     const image = await require("sharp")({ create: { width: 1024, height: 768, channels: 3, background: "#f03249" } }).png().toBuffer();
     const fixture = path.join(profile, "rollout-smoke.jsonl");
     const pathOnlyImage = path.join(profile, "图片 + 空格#预览.png");
-    fs.writeFileSync(pathOnlyImage,image);
+    const pairedImage = path.join(profile, "本地优先.png");
+    const initial = await require("sharp")({ create: { width: 512, height: 256, channels: 3, background: "#00ff00" } }).png().toBuffer();
+    fs.writeFileSync(pathOnlyImage, image);
+    fs.writeFileSync(pairedImage, initial);
     const record = (text) => ({ type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text }] } });
     fs.writeFileSync(fixture, [JSON.stringify({ type: "session_meta", payload: { id: "smoke-thread" } }), ...Array.from({ length: 100 }, (_, index) => {
       const item=record(`smoke正文 ${index} needle`);
@@ -197,22 +200,57 @@ async function runSmoke() {
     assert.equal(mergedImages.length, 1); assert.match(mergedImages[0].src, /^codexflow-history:\/\//); assert.ok(mergedImages[0].text);
     const pathOnlyMatch=[...query.inlineImages.matchesByTextItemKey.values()].flat().find(match=>match.path===pathOnlyImage);
     assert.match(pathOnlyMatch?.image.src || '',/^codexflow-history:\/\//);
+    const pairedFixture = path.join(profile, "rollout-paired-image.jsonl");
+    fs.writeFileSync(pairedFixture, [
+      { type: "session_meta", payload: { id: "paired-image" } },
+      { type: "event_msg", payload: { type: "user_message", message: "本地优先", local_images: [pairedImage], images: [`data:image/png;base64,${image.toString("base64")}`] } },
+    ].map((entry) => JSON.stringify(entry)).join("\n") + "\n");
+    const pairedSnapshot = await service.open(window.webContents.id, pairedFixture, "paired-image");
+    const pairedQuery = await service.query(window.webContents.id, pairedSnapshot.token, { filter: pairedSnapshot.types, search: "", mode: "message" }, "paired-image-query");
+    const pairedURL = pairedQuery.views.flatMap(view => view.message.content).find(item => item.type === "image").src;
+    /** 三种尺寸及复制均通过相同的历史资源地址取得字节。 */
+    const checkVariants = async (src, expected) => {
+      const variants = await window.webContents.executeJavaScript(`(async () => {
+        const result = [];
+        for (const size of ["thumb", "preview", "original"]) {
+          const response = await fetch(${JSON.stringify(src)} + "?size=" + size);
+          if (!response.ok) throw new Error(await response.text());
+          const bitmap = await createImageBitmap(new Blob([await response.arrayBuffer()], { type: response.headers.get("Content-Type") }));
+          result.push([bitmap.width, bitmap.height]);
+          bitmap.close();
+        }
+        return result;
+      })()`);
+      assert.deepEqual(variants, expected);
+      await service.copyImage(window.webContents.id, [src]);
+      assert.deepEqual(clipboard.readImage().getSize(), { width: expected[2][0], height: expected[2][1] });
+    };
+    await checkVariants(pairedURL, [[160, 80], [512, 256], [512, 256]]);
+    const replacement = await require("sharp")({ create: { width: 240, height: 300, channels: 3, background: "#2277ff" } }).png().toBuffer();
+    fs.writeFileSync(pairedImage, replacement);
+    await checkVariants(pairedURL, [[128, 160], [240, 300], [240, 300]]);
+    fs.writeFileSync(pairedImage, replacement.subarray(0, Math.floor(replacement.length / 2)));
+    await checkVariants(pairedURL, [[160, 120], [1024, 768], [1024, 768]]);
+    fs.unlinkSync(pairedImage);
+    await checkVariants(pairedURL, [[160, 120], [1024, 768], [1024, 768]]);
+    service.close(window.webContents.id, pairedSnapshot.token);
+    const onlyURL = pathOnlyMatch.image.src;
+    await checkVariants(onlyURL, [[160, 120], [1024, 768], [1024, 768]]);
+    fs.unlinkSync(pathOnlyImage);
+    assert.equal(await window.webContents.executeJavaScript(`fetch(${JSON.stringify(onlyURL)}).then(r => r.status)`), 404);
+    await assert.rejects(service.copyImage(window.webContents.id, [onlyURL]), { code: "ENOENT" });
     const url = resource.src;
-    const dimensions = await window.webContents.executeJavaScript(`(async () => { const results=[]; for(const size of ['thumb','preview','original']) { const r=await fetch(${JSON.stringify(url)}+'?size='+size); if(!r.ok) throw new Error(await r.text()); const b=await createImageBitmap(await r.blob()); results.push([size,b.width,b.height]); b.close(); } return results; })()`);
+    const dimensions = await window.webContents.executeJavaScript(`(async () => { const results=[]; for(const size of ['thumb','preview','original']) { const r=await fetch(${JSON.stringify(url)}+'?size='+size); if(!r.ok) throw new Error(await r.text()); const b=await createImageBitmap(new Blob([await r.arrayBuffer()], { type:r.headers.get('Content-Type') })); results.push([size,b.width,b.height]); b.close(); } return results; })()`);
     assert.deepEqual(dimensions, [["thumb", 160, 120], ["preview", 1024, 768], ["original", 1024, 768]]);
     await service.copyImage(window.webContents.id, [url]);
     assert.deepEqual(clipboard.readImage().getSize(), { width: 1024, height: 768 });
-    const localImage=path.join(profile,'preferred-image.png');
-    fs.writeFileSync(localImage,await require('sharp')({create:{width:512,height:256,channels:3,background:'#00ff00'}}).png().toBuffer());
-    const localURL=require('node:url').pathToFileURL(localImage).href;
-    const localPrepared=await service.image(snapshot.token,require('node:crypto').createHash('sha256').update('copy-local:'+localImage).digest('hex'),'original',undefined,localImage);
-    try { assert.equal((await require('sharp')(fs.readFileSync(localPrepared.path)).metadata()).width,512); }
-    finally {localPrepared.release();}
-    await service.copyImage(window.webContents.id,[localURL,url]);
-    assert.deepEqual(clipboard.readImage().getSize(),{width:512,height:256});
-    fs.unlinkSync(localImage);
-    await service.copyImage(window.webContents.id,[localURL,url]);
-    assert.deepEqual(clipboard.readImage().getSize(),{width:1024,height:768});
+    const received = await service.image(snapshot.token, new URL(url).pathname.slice(1), "original");
+    assert.deepEqual(fs.readFileSync(received.path), image);
+    received.release();
+    for (let attempt = 0; attempt < 10 && fs.existsSync(received.path); attempt += 1) {
+      await new Promise(resolve => setTimeout(resolve, 20));
+    }
+    assert.equal(fs.existsSync(received.path), false);
     await service.output(window.webContents.id, { token: snapshot.token, action: "copy", filter: snapshot.types, header: "smoke-header" });
     assert.ok(clipboard.readText().includes("smoke正文 0")); assert.ok(clipboard.readText().includes("smoke末尾正文"));
     console.log("图片协议三级尺寸、隔离复制原图、完整文本复制通过");

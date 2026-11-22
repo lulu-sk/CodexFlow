@@ -192,7 +192,7 @@ export function clipboardHasImage(): boolean {
  * - 兼容 `file:///`、Windows 盘符、UNC、`/mnt/<drive>/...` 与 WSL 绝对路径；
  * - 返回空串表示该来源不是本地文件路径或无法可靠映射。
  */
-export function normalizeImageSourceToFilePath(value?: string): string {
+export function normalizeImageSourceToFilePath(value?: string, distro?: string): string {
   try {
     let raw = String(value || "").trim();
     if (!raw || /^data:image\//i.test(raw)) return "";
@@ -213,6 +213,7 @@ export function normalizeImageSourceToFilePath(value?: string): string {
       }
     }
 
+    if (process.platform !== "win32" && raw.startsWith("/")) return raw;
     const mntMatch = raw.match(/^\/mnt\/([A-Za-z])\/(.*)$/);
     if (mntMatch?.[1]) {
       const drive = mntMatch[1].toUpperCase();
@@ -221,7 +222,7 @@ export function normalizeImageSourceToFilePath(value?: string): string {
     }
 
     if (raw.startsWith("/")) {
-      try { return wsl.wslToUNC(raw, resolveDefaultDistro()); } catch {}
+      try { return wsl.wslToUNC(raw, distro || resolveDefaultDistro()); } catch {}
       return "";
     }
 

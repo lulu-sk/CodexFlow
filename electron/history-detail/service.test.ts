@@ -96,6 +96,7 @@ it("取消打开与后台成功交错时仍显式关闭，确认前保护数据�
 });
 
 it("只有 SQLite 容量错误才提升额度一次，并用原目录续建", async () => {
+  vi.spyOn(fs, "statfs").mockResolvedValue({ bsize: 4096, bavail: 1024 * 1024 } as Awaited<ReturnType<typeof fs.statfs>>);
   const source = path.join(runtime.directory, "rollout-test.jsonl");
   await fs.writeFile(source, "", "utf8");
   const service = new HistoryDetailService(); processes.push(service);
@@ -150,7 +151,7 @@ it("离屏取消后原生图片尚未结束时，保留单并发、磁盘预留�
   const service = new HistoryDetailService(); processes.push(service);
   const internals = service as any;
   const directory = path.join(runtime.directory, "history-detail-v1", "test-index"); await fs.mkdir(directory);
-  internals.handles.set("capability", { directory, source: "rollout-test.jsonl", snapshot: { dependencies: [] }, controller: new AbortController() });
+  internals.handles.set("capability", { token: "capability", directory, source: "rollout-test.jsonl", snapshot: { dependencies: [] }, controller: new AbortController() });
   vi.spyOn(internals.reader, "call").mockResolvedValue({ offset: 0, length: 1 });
   const controller = new AbortController();
   const first = service.image("capability", "a".repeat(64), "thumb", controller.signal);
@@ -176,7 +177,7 @@ it("图片在检查缓存时取消会停止扫描，当前批次结束前不释�
   const internals = service as any;
   const directory = path.join(runtime.directory, "history-detail-v1", "old"); await fs.mkdir(directory);
   await Promise.all(Array.from({ length: 12 }, (_, index) => fs.writeFile(path.join(directory, `${index}.bin`), "cache", "utf8")));
-  internals.handles.set("capability", { directory, source, snapshot: { dependencies: [] }, controller: new AbortController() });
+  internals.handles.set("capability", { token: "capability", directory, source, snapshot: { dependencies: [] }, controller: new AbortController() });
   let resume!: () => void;
   const gate = new Promise<void>((resolve) => { resume = resolve; });
   const stat = fs.stat.bind(fs);
@@ -185,9 +186,10 @@ it("图片在检查缓存时取消会停止扫描，当前批次结束前不释�
     if (path.dirname(String(args[0])) === directory) { scanning++; await gate; }
     return stat(...args);
   });
-  const generate = vi.spyOn(internals.imageWorker, "call");
+  vi.spyOn(internals.reader, "call").mockResolvedValue({ mime: "image/png" });
+  const generate = vi.spyOn(internals.imageWorker, "call").mockResolvedValue(true);
   const controller = new AbortController();
-  const image = service.image("capability", "a".repeat(64), "thumb", controller.signal, source);
+  const image = service.image("capability", "a".repeat(64), "thumb", controller.signal);
   const rejected = expect(image).rejects.toThrow(/取消/);
   try {
     await vi.waitFor(() => expect(scanning).toBe(8));
@@ -195,7 +197,7 @@ it("图片在检查缓存时取消会停止扫描，当前批次结束前不释�
     expect(internals.disk.pinned.size).toBe(3);
     expect(internals.imageJobs.active).toBe(1);
     resume(); await vi.waitFor(() => expect(internals.imageJobs.active).toBe(0));
-    expect(scanning).toBe(8); expect(generate).not.toHaveBeenCalled();
+    expect(scanning).toBe(8); expect(generate.mock.calls.map(([command]) => command)).toEqual(["validate"]);
     expect(internals.disk.pinned.size).toBe(0); expect(internals.disk.reserved).toBe(0);
   } finally { resume(); await image.catch(() => {}); await vi.waitFor(() => expect(internals.imageJobs.active).toBe(0)); }
 });

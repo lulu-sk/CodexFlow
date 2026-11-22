@@ -160,9 +160,9 @@ export default function InteractiveImagePreview({
   });
   const [hoverRect, setHoverRect] = useState<DOMRect | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
-  const thumbnail = useHistoryImageResource(resolvedSrc, "thumb", true, true);
-  const hoverImage = useHistoryImageResource(resolvedSrc, "preview", !!hoverRect);
-  const originalImage = useHistoryImageResource(resolvedSrc, "original", dialogOpen);
+  const thumbnail = useHistoryImageResource(resolvedSrc, "thumb", true, true, !!localPath);
+  const hoverImage = useHistoryImageResource(resolvedSrc, "preview", !!hoverRect, false, !!localPath);
+  const originalImage = useHistoryImageResource(resolvedSrc, "original", dialogOpen, false, !!localPath);
   const [brokenSource, setBrokenSource] = useState("");
   useRetainedHistoryRow(thumbnail.element, dialogOpen);
   const [naturalSize, setNaturalSize] = useState<InteractiveImagePreviewNaturalSize | null>(null);
@@ -331,9 +331,10 @@ export default function InteractiveImagePreview({
    */
   const handleMouseEnter = useCallback((event: React.MouseEvent<HTMLElement>) => {
     if (!resolvedSrc) return;
+    if (thumbnail.indexed && localPath) thumbnail.retry();
     hoverAnchorRef.current = event.currentTarget;
     setHoverRect(event.currentTarget.getBoundingClientRect());
-  }, [resolvedSrc]);
+  }, [resolvedSrc, thumbnail.indexed, thumbnail.retry, localPath]);
 
   /**
    * 中文说明：关闭悬停预览浮层。
@@ -348,11 +349,11 @@ export default function InteractiveImagePreview({
    */
   const openDialog = useCallback(() => {
     if (!resolvedSrc) return;
-    if (thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src)) thumbnail.retry();
+    if ((thumbnail.indexed && localPath) || thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src)) thumbnail.retry();
     hoverAnchorRef.current = null;
     setHoverRect(null);
     setDialogOpen(true);
-  }, [resolvedSrc, thumbnail.error, thumbnail.src, thumbnail.retry, brokenSource]);
+  }, [resolvedSrc, thumbnail.indexed, localPath, thumbnail.error, thumbnail.src, thumbnail.retry, brokenSource]);
 
   /**
    * 中文说明：重置大图弹窗的缩放与位移状态，确保每次打开都从“适配视口”的初始状态开始。
@@ -626,7 +627,7 @@ export default function InteractiveImagePreview({
   ].filter((item) => String(item || "").trim().length > 0);
   const imageProps: React.ImgHTMLAttributes<HTMLImageElement> & { ref?: React.Ref<HTMLImageElement> } = {
     src: thumbnail.src,
-    title: thumbnail.error || undefined,
+    title: thumbnail.missing ? t("detailImageMissing") : thumbnail.error || undefined,
     ref: thumbnail.indexed ? thumbnail.ref : undefined,
     alt,
     // 资源订阅已按可见性加载，取得二进制地址后直接显示。
@@ -637,8 +638,8 @@ export default function InteractiveImagePreview({
     onError: handleImageError,
     onContextMenu: openContextMenu,
   };
-  const thumbnailError = thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src ? t("detailImageFailed") : "");
-  const originalError = originalImage.error || (originalImage.src && brokenSource === originalImage.src ? t("detailImageFailed") : "");
+  const thumbnailError = thumbnail.missing ? t("detailImageMissing") : thumbnail.error || (thumbnail.src && brokenSource === thumbnail.src ? t("detailImageFailed") : "");
+  const originalError = originalImage.missing ? t("detailImageMissing") : originalImage.error || (originalImage.src && brokenSource === originalImage.src ? t("detailImageFailed") : "");
   const thumbnailStatus = thumbnail.indexed && (!thumbnail.src || thumbnailError) ? (
     <span className="pointer-events-none absolute inset-0 flex items-center justify-center text-[var(--cf-text-secondary)]" role="status" aria-label={thumbnailError || t("detailImageLoading")} title={thumbnailError || t("detailImageLoading")}>
       {thumbnailError ? <ImageOff className="h-3.5 w-3.5" aria-hidden="true" /> : <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />}
@@ -656,7 +657,7 @@ export default function InteractiveImagePreview({
         imageProps,
         thumbnailStatus,
       })}
-      {hoverRect && resolvedSrc && typeof document !== "undefined"
+      {hoverRect && hoverImage.src && !hoverImage.error && brokenSource !== hoverImage.src && typeof document !== "undefined"
         ? createPortal(
             (() => {
               const centerX = hoverRect.left + hoverRect.width / 2;
