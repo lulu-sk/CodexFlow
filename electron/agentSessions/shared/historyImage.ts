@@ -17,6 +17,8 @@ export type HistoryImageContentOptions = {
   preferDataUrl?: boolean;
   /** 有会话内图片回退时，将本地文件检查延后到实际预览，避免解析阶段逐张访问磁盘。 */
   deferLocalFileCheck?: boolean;
+  /** 索引历史保留附件路径，读取时再检查文件是否可用。 */
+  allowMissingLocal?: boolean;
 };
 
 // UNC 只从文本边界或参数分隔符后开始，避免从转义盘符路径中间误取网络路径。
@@ -56,7 +58,7 @@ export function createHistoryImageContent(options: HistoryImageContentOptions): 
   const dataUrl = buildImageDataUrl(options.dataUrl, options.base64Data, mimeType);
   const localPreviewUrl = localPath ? toHistoryImagePreviewUrl(localPath) : "";
   const canDeferLocalFileCheck = !!options.deferLocalFileCheck && !!dataUrl && !!localPreviewUrl;
-  const hasLocalPreview = !!localPath && (canDeferLocalFileCheck || historyImagePathExists(localPath));
+  const hasLocalPreview = !!localPath && ((options.allowMissingLocal && !!localPreviewUrl) || canDeferLocalFileCheck || historyImagePathExists(localPath));
   const preferDataUrl = !!options.preferDataUrl && !!dataUrl;
   const primarySrc = preferDataUrl
     ? dataUrl

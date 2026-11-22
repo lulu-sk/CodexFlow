@@ -10,6 +10,7 @@ import { HistoryDemandQueue } from "./demand-queue";
 import { HistoryDiskCache } from "./disk-cache";
 import { copyHistoryFile } from "./clipboard";
 import { normalizeImageSourceToFilePath } from "../images";
+import { uncToWsl } from "../wsl";
 
 protocol.registerSchemesAsPrivileged([{ scheme: "codexflow-history", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }]);
 
@@ -230,40 +231,66 @@ export class HistoryDetailService {
   }
 
   /** 为单张原图或派生图准备受控文件；相同资源复用在途工作。 */
-  async image(token: string, id: string, size: string, signal?: AbortSignal, localPath?: string): Promise<any> {
+  async image(token: string, id: string, size: string, signal?: AbortSignal): Promise<any> {
     const handle = this.handles.get(token);
     if (!handle || !handle.snapshot) throw new Error("历史图片来源已过期");
     if (!/^[a-f0-9]{64}$/.test(id) || !["thumb", "preview", "original"].includes(size)) throw new Error("历史图片参数无效");
-    const directory = path.join(handle.directory, "images");
-    const locator = localPath ? { localPath, mime: "application/octet-stream" } : await this.reader.call("resource", { token, id }, signal);
+    const locator = await this.reader.call("resource", { token, id }, signal);
     if (!locator) throw new Error("历史图片来源不存在");
-    let cacheId = id;
-    if (locator.localPath) {
-      locator.localPath = normalizeImageSourceToFilePath(locator.localPath);
-      const stat = await fs.promises.stat(locator.localPath);
-      cacheId = crypto.createHash("sha256").update(JSON.stringify([id, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs])).digest("hex");
+    if (!locator.localPath) return this.renderImage(handle, locator, id, size, signal);
+    let stat: fs.Stats;
+    try {
+      locator.localPath = normalizeImageSourceToFilePath(locator.localPath, uncToWsl(handle.source)?.distro);
+      const local = await fs.promises.open(locator.localPath, "r");
+      try { stat = await local.stat(); }
+      finally { await local.close(); }
+      if (!stat.isFile()) throw Object.assign(new Error("图片路径没有可读取的文件"), { code: "ENOENT" });
+    } catch (error) {
+      if (!locator.fallback) throw error;
+      return this.renderImage(handle, locator.fallback, locator.fallback.id, size, signal);
     }
-    const file = path.join(directory, `${cacheId}-${size}.bin`);
-    const key = `${token}:${cacheId}:${size}`;
-    const unpin = [file, `${file}.tmp`, `${file}.json`].map((target) => this.disk.pin(target));
+    locator.fileVersion = [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs];
+    const cacheId = crypto.createHash("sha256").update(JSON.stringify([id, locator.localPath, locator.fileVersion])).digest("hex");
+    try { return await this.renderImage(handle, locator, cacheId, size, signal); }
+    catch (error) {
+      if (!locator.fallback || !["ENOENT", "ENOTDIR", "HISTORY_IMAGE_SOURCE"].includes((error as NodeJS.ErrnoException).code || "")) throw error;
+      return this.renderImage(handle, locator.fallback, locator.fallback.id, size, signal);
+    }
+  }
+
+  /** 原图只为本次传输临时落盘，缩略图和悬停预览按实际来源版本缓存。 */
+  private async renderImage(handle: Handle, locator: any, cacheId: string, size: string, signal?: AbortSignal): Promise<any> {
+    if (!this.handles.has(handle.token)) throw new Error("历史图片来源已过期");
+    const directory = path.join(handle.directory, "images");
+    const original = size === "original";
+    const id = original ? crypto.randomUUID() : cacheId;
+    const file = path.join(directory, `${id}-${size}.bin`);
+    const key = `${handle.token}:${id}:${size}`;
+    const targets = [file, `${file}.tmp`, `${file}.json`];
+    const unpin = targets.map((target) => this.disk.pin(target));
+    let released = false;
+    /** 同时处理传输完成和提前取消时的临时原图。 */
+    const removeOriginal = () => {
+      if (original) for (const target of targets) void fs.promises.rm(target, { force: true }).catch(() => {});
+    };
     /** 每个消费者持有自己的文件使用关系，生成结束与开始传输之间也不能被淘汰。 */
-    const release = () => unpin.forEach((finish) => finish());
+    const release = () => { released = true; unpin.forEach((finish) => finish()); removeOriginal(); };
     try {
       const result = await this.imageJobs.acquire(key, size === "original" ? 0 : size === "preview" ? 1 : 2, async (taskSignal) => {
         // 使用者取消后，底层原生处理可能仍在结束；写入保护跟随实际任务生命周期。
-        const taskPins = [file, `${file}.tmp`, `${file}.json`].map((target) => this.disk.pin(target));
+        const taskPins = targets.map((target) => this.disk.pin(target));
         try {
-          if (!localPath) await this.imageWorker.call("validate", { dependencies: handle.snapshot!.dependencies, prefix: handle.snapshot!.prefix }, taskSignal, 30000, true);
-          if (fs.existsSync(file) && fs.existsSync(`${file}.json`)) {
+          await this.imageWorker.call("validate", { dependencies: handle.snapshot!.dependencies, prefix: handle.snapshot!.prefix }, taskSignal, 30000, true);
+          if (!original && fs.existsSync(file) && fs.existsSync(`${file}.json`)) {
             const result = JSON.parse((await fs.promises.readFile(`${file}.json`, "utf8")).replace(/^\uFEFF/, ""));
             const now = new Date(); await fs.promises.utimes(file, now, now);
             return result;
           }
           const releaseReservation = await this.disk.reserve(64 * 1024 * 1024, taskSignal);
           try {
-            return await this.imageWorker.call("image", { source: handle.source, locator, dependencies: localPath ? undefined : handle.snapshot!.dependencies, prefix: localPath ? undefined : handle.snapshot!.prefix, directory, id: cacheId, size }, taskSignal, 30000, true);
+            return await this.imageWorker.call("image", { source: handle.source, locator, dependencies: handle.snapshot!.dependencies, prefix: handle.snapshot!.prefix, directory, id, size }, taskSignal, 30000, true);
           } finally { releaseReservation(); }
-        } finally { taskPins.forEach((unpin) => unpin()); }
+        } finally { taskPins.forEach((unpin) => unpin()); if (released) removeOriginal(); }
       }, signal);
       return { ...result, release };
     } catch (error) { release(); throw error; }
@@ -289,10 +316,13 @@ export class HistoryDetailService {
             catch (error) { release(); controller.error(error); }
           },
           /** 浏览器离开图片后中止文件传输。 */
-          cancel() { release(); return reader.cancel(); },
+          async cancel() { try { await reader.cancel(); } finally { release(); } },
         });
         return new Response(stream, { headers: { "Content-Type": result.mime, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
-      } catch (error) { return new Response(String((error as Error)?.message || error), { status: 422, headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=utf-8" } }); }
+      } catch (error) {
+        const code = (error as NodeJS.ErrnoException).code;
+        return new Response(String((error as Error)?.message || error), { status: code === "ENOENT" || code === "ENOTDIR" ? 404 : 422, headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=utf-8" } });
+      }
     });
   }
 
@@ -318,22 +348,12 @@ export class HistoryDetailService {
   /** 原图复制校验窗口归属，复用图片服务预检后交给隔离进程写剪贴板。 */
   async copyImage(owner: number, sources: string[]): Promise<void> {
     let error: unknown;
-    const capability = sources.find((source) => /^codexflow-history:\/\//i.test(source));
-    const localHandle = capability ? this.handle(owner, new URL(capability).hostname) : undefined;
     for (const source of sources) {
+      if (!/^codexflow-history:\/\//i.test(source)) continue;
       try {
-        let result: any;
-        if (/^codexflow-history:\/\//i.test(source)) {
-          const url = new URL(source);
-          this.handle(owner, url.hostname);
-          result = await this.image(url.hostname, url.pathname.slice(1), "original");
-        } else {
-          if (!localHandle) continue;
-          const localPath = normalizeImageSourceToFilePath(source);
-          if (!localPath) continue;
-          const id = crypto.createHash("sha256").update(`copy-local:${localPath}`).digest("hex");
-          result = await this.image(localHandle.token, id, "original", undefined, localPath);
-        }
+        const url = new URL(source);
+        this.handle(owner, url.hostname);
+        const result = await this.image(url.hostname, url.pathname.slice(1), "original");
         try { await copyHistoryFile(result.path, "image"); }
         finally { result.release(); }
         return;

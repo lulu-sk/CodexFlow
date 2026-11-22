@@ -8,6 +8,31 @@ import {
 } from "./history-inline-images";
 
 describe("web/features/history/history-inline-images", () => {
+  it("索引详情只用当前轮次可唯一配对的内嵌图，筛选和重复路径都不会串图", () => {
+    const localPath = "/home/example/shared.png";
+    const label = { type: "text", text: localPath };
+    const first = "data:image/png;base64,AAAA";
+    const second = "data:image/png;base64,BBBB";
+    const session = [
+      { role: "assistant", turnId: "first", content: [label] },
+      { role: "tool", turnId: "first", content: [{ type: "image", text: "第一张", localPath, src: first }] },
+      { role: "assistant", turnId: "second", content: [label] },
+      { role: "tool", turnId: "second", content: [{ type: "image", text: "第二张", localPath, src: second }] },
+      { role: "assistant", turnId: "unrelated", content: [label] },
+    ];
+    const views = [0, 2, 4].map((originalIndex) => ({ messageKey: String(originalIndex), originalIndex, message: session[originalIndex] }));
+    const matches = resolveHistoryInlineImageRenderState(views, 100, true, session).matchesByTextItemKey;
+    expect(matches.get("0:content:0")?.[0].image.src).toBe(first);
+    expect(matches.get("2:content:0")?.[0].image.src).toBe(second);
+    expect(matches.get("4:content:0")?.[0].image.src).toBe("file:///home/example/shared.png");
+    expect(matches.get("4:content:0")?.[0].image.fallbackSrc).toBeUndefined();
+
+    session.push({ ...session[3], turnId: "first" });
+    const ambiguous = resolveHistoryInlineImageRenderState(views, 100, true, session).matchesByTextItemKey;
+    expect(ambiguous.get("0:content:0")?.[0].image.src).toBe("file:///home/example/shared.png");
+    expect(ambiguous.get("0:content:0")?.[0].image.fallbackSrc).toBeUndefined();
+  });
+
   it("大量非图片路径前后仍正确配对图片，不把普通文件尾部纳入图片路径", () => {
     const nonImagePaths = Array.from({ length: 10_000 }, (_, index) => `/home/example/project/file-${index}.ts`).join(" ");
     const localPath = "/home/example/project/screen shot.PNG";
@@ -127,7 +152,7 @@ describe("web/features/history/history-inline-images", () => {
       messageKey: "message",
       message: { role: "user", content: [
         { type: "text", text: `[Image #1]\n${localPath}\n${localPath}` },
-        { type: "image", text: "图片", localPath, src },
+        { type: "image", text: "图片", localPath, src, fallbackSrc: "file:///mnt/c/workspace/fixtures/missing-image.png" },
         { type: "image", text: "图片", localPath, src, fallbackSrc },
       ] },
     }]);

@@ -616,7 +616,7 @@ describe("electron/history.readHistoryFile", () => {
     expect(collectTexts(full.messages).some((text) => text.includes("尾部消息必须可见"))).toBe(true);
   });
 
-  it("会优先恢复 Codex 历史中的本地图片路径，并保留 data URL 回退", async () => {
+  it("工具输出缺少对应的调用时，保留内嵌图且不借用前一条消息的路径", async () => {
     const localImagePath = await createTempImageFile();
     const dataUrl = "data:image/png;base64,aGVsbG8=";
     const filePath = await createHistoryJsonlFile([
@@ -654,10 +654,9 @@ describe("electron/history.readHistoryFile", () => {
       .find((item) => item.type === "image");
 
     expect(imageItem).toBeTruthy();
-    expect(imageItem?.localPath).toBe(localImagePath);
-    expect(String(imageItem?.src || "")).toMatch(/^file:\/\//);
-    expect(imageItem?.fallbackSrc).toBe(dataUrl);
-    expect(String(imageItem?.text || "")).toContain(localImagePath);
+    expect(imageItem?.localPath).toBeUndefined();
+    expect(imageItem?.src).toBe(dataUrl);
+    expect(imageItem?.fallbackSrc).toBeUndefined();
   });
 
   it("连续多个 view_image 输出会按各自 call_id 恢复对应的本地图片路径", async () => {

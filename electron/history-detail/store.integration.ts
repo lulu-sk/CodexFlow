@@ -171,6 +171,7 @@ describe("历史正文索引兼容", () => {
       { type: "response_item", payload: { type: "message", role: "assistant", content: [{ type: "output_text", text: `[查看结果](<${resultPath}>)` }] } },
     ].map((record) => JSON.stringify(record)).join("\n") + "\n", "utf8");
     const store = createStore(cache, source);
+    (store as any).db.exec("ALTER TABLE records ADD COLUMN imageRecord TEXT; ALTER TABLE resources ADD COLUMN imageRecord TEXT;");
     const snapshot = await store.open();
     await Promise.all(imagePaths.map((localPath) => fs.unlink(localPath)));
     const args = { filter: snapshot.types, search: "", mode: "message" } as const;
@@ -179,16 +180,17 @@ describe("历史正文索引兼容", () => {
       const query = current.query(args, "capability");
       const matches = [...query.inlineImages.matchesByTextItemKey.values()].flat();
       assert.deepEqual(matches.map((match) => match.image.localPath), imagePaths);
-      assert.ok(matches.every((match) => /^codexflow-history:\/\//.test(match.image.fallbackSrc || "")));
+      assert.ok(matches.every((match) => /^codexflow-history:\/\//.test(match.image.src || "") && !match.image.fallbackSrc));
       for (const [index, match] of matches.entries()) {
-        const fallback = new URL(match.image.fallbackSrc!);
-        assert.equal(current.resource(fallback.pathname.slice(1)).pointer, JSON.stringify(["payload", "output", String(index), "image_url"]));
+        const resource = current.resource(new URL(match.image.src!).pathname.slice(1));
+        assert.equal(resource.localPath, imagePaths[index]);
+        assert.equal(resource.fallback.pointer, JSON.stringify(["payload", "output", String(index), "image_url"]));
         assert.ok(!JSON.stringify(query).includes(images[index]));
       }
       for (const filteredArgs of [{ ...args, search: "查看图片" }, { ...args, filter: { input_text: true } }]) {
         const filtered = current.query(filteredArgs, "capability");
         const visible = [...filtered.inlineImages.matchesByTextItemKey.values()].flat();
-        assert.deepEqual(visible.map((match) => match.image.fallbackSrc), [matches[0].image.fallbackSrc]);
+        assert.deepEqual(visible.map((match) => match.image.src), [matches[0].image.src]);
         assert.ok(filtered.views.every((view) => view.message.role === "user"));
       }
     }
@@ -196,12 +198,13 @@ describe("历史正文索引兼容", () => {
     const match = [...query.inlineImages.matchesByTextItemKey.values()].flat()[0];
     const worker = fork(process.env.CODEXFLOW_HISTORY_TEST_WORKER!, [], { serialization: "advanced", stdio: ["ignore", "ignore", "inherit", "ipc"] });
     try {
-      for (const [field, size] of [["src", "thumb"], ["fallbackSrc", "thumb"], ["fallbackSrc", "preview"], ["fallbackSrc", "original"]] as const) {
-        const id = new URL(match.image[field]!).pathname.slice(1);
+      for (const [local, size] of [[true, "thumb"], [false, "thumb"], [false, "preview"], [false, "original"]] as const) {
+        const id = new URL(match.image.src!).pathname.slice(1);
+        const locator = store.resource(id);
         const response = once(worker, "message", { signal: AbortSignal.timeout(10000) });
-        worker.send({ id: size, command: "image", args: { source, locator: store.resource(id), dependencies: snapshot.dependencies, directory: path.join(directory, "images"), id, size } });
+        worker.send({ id: size, command: "image", args: { source, locator: local ? locator : locator.fallback, dependencies: snapshot.dependencies, directory: path.join(directory, "images"), id, size } });
         const [reply] = await response;
-        if (field === "src") { assert.equal(reply.ok, false); assert.match(reply.error, /ENOENT/); continue; }
+        if (local) { assert.equal(reply.ok, false); assert.match(reply.error, /ENOENT/); continue; }
         assert.equal(reply.ok, true, reply.error);
         assert.equal(reply.value.width, 1);
         assert.equal(reply.value.height, 1);

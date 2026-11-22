@@ -20,7 +20,7 @@ import { DETAIL_INDEX_BYTES, DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, D
 type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
-const SCHEMA = 8;
+const SCHEMA = 12;
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {
@@ -109,7 +109,7 @@ export class HistoryDetailStore {
       }
     };
     visit(record, [], 0);
-    this.db.prepare("INSERT OR REPLACE INTO records VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
+    this.db.prepare("INSERT OR REPLACE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
     return record;
   }
 
@@ -175,7 +175,7 @@ export class HistoryDetailStore {
         // 损坏行也保存位置，恢复后的跳过计数与原解析器一致。
         const proceed = onLine(line, original);
         if (!this.db.prepare("SELECT 1 FROM records WHERE offset=?").get(original.offset))
-          this.db.prepare("INSERT INTO records VALUES (?,?,?,?)").run(original.offset, original.length, Number(original.terminated), line);
+          this.db.prepare("INSERT INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(original.offset, original.length, Number(original.terminated), line);
         return proceed;
       }, { maxLineBytes: DETAIL_MAX_RECORD_BYTES });
       if (ordinary) {
@@ -229,7 +229,7 @@ export class HistoryDetailStore {
       const stat = stream.codexHistoryStat;
       if (!(stat.size >= old.size) || stat.dev !== old.dev || stat.ino !== old.ino || await this.hashPrefix(stream.codexHistoryFilePath, old.size, signal) !== old.hash) return;
       this.db.prepare("ATTACH DATABASE ? AS previous").run(path.join(this.previousDirectory, "index.sqlite"));
-      this.db.exec("INSERT INTO records SELECT * FROM previous.records; INSERT INTO resources SELECT * FROM previous.resources;");
+      this.db.exec("INSERT INTO records(offset,length,terminated,json) SELECT offset,length,terminated,json FROM previous.records; INSERT INTO resources(id,offset,length,pointer,mime,localPath) SELECT id,offset,length,pointer,mime,localPath FROM previous.resources;");
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, dependencies: stream.codexHistoryDependencies }));
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('proof',?)").run(JSON.stringify(old));
     } finally { previous.close(); }
@@ -294,7 +294,6 @@ export class HistoryDetailStore {
         // 近邻用户消息合并可能后补内容，最终目录落盘前补齐这些内容的正文访问器。
         this.retainMessage(message);
         const content = message.content.map((item) => {
-          this.resourceURLs(item);
           const length = item.text.length;
           textSize += length;
           for (const key of keysOfItemCanonical(item)) types[key] = isHistoryDetailTypeVisibleByDefault(key);
@@ -360,7 +359,7 @@ export class HistoryDetailStore {
       inlineImages,
     };
     for (const matches of inlineImages.matchesByTextItemKey.values())
-      for (const match of matches) match.image = this.resourceURLs({ ...match.image }, token);
+      for (const match of matches) match.image = this.resourceURLs({ ...match.image }, token, match.path);
     if (Buffer.byteLength(JSON.stringify(result, (_key, value) => value instanceof Map ? [...value] : value instanceof Set ? [...value] : value)) > DETAIL_MAX_CATALOGUE_BYTES)
       throw new Error("历史查询目录超过安全预算，请缩小筛选范围");
     this.queries.set(result.queryId, { views, result });
@@ -377,23 +376,25 @@ export class HistoryDetailStore {
       }) } };
   }
 
-  /** 仅把服务登记的资源编号转换成不可猜测的会话能力地址。 */
-  private resourceURLs(item: any, token?: string): any {
-    for (const field of ["src", "fallbackSrc"]) {
-      const reference = String(item[field] || "").match(/;codexflow-ref=([a-f0-9]{64});/);
-      if (reference) item[field] = `codexflow-resource:${reference[1]}`;
-      if (/^file:\/\//i.test(String(item[field] || ""))) item[field] = this.registerLocalResource(item[field], item.mimeType);
-      if (token && /^codexflow-resource:[a-f0-9]{64}$/.test(String(item[field] || "")))
-        item[field] = `codexflow-history://${token}/${item[field].slice(19)}`;
+  /** 图片配对完成后，为本地图与内嵌图发放同一个资源地址。 */
+  private resourceURLs(item: any, token: string, linkedPath?: string): any {
+    if (item.type !== "image") return item;
+    const sources = [item.src, item.fallbackSrc].map((value) => String(value || ""));
+    const embedded = sources.map((value) => value.match(/;codexflow-ref=([a-f0-9]{64});/)?.[1]).find(Boolean);
+    const local = linkedPath || item.localPath || sources.find((value) => /^file:\/\//i.test(value));
+    const id = local ? this.registerLocalResource(local, item.mimeType, embedded) : embedded;
+    if (id) {
+      item.src = `codexflow-history://${token}/${id}`;
+      delete item.fallbackSrc;
     }
     return item;
   }
 
   /** 本地路径预览也登记为图片资源，避免未绑定内嵌图片的路径绕过加载预算。 */
-  private registerLocalResource(source: string, mime?: string): string {
-    const id = crypto.createHash("sha256").update(`local:${source}`).digest("hex");
-    this.db.prepare("INSERT OR REPLACE INTO resources(id,mime,localPath) VALUES (?,?,?)").run(id, mime || "image/png", source);
-    return `codexflow-resource:${id}`;
+  private registerLocalResource(source: string, mime?: string, fallback?: string): string {
+    const id = crypto.createHash("sha256").update(JSON.stringify([source, fallback])).digest("hex");
+    this.db.prepare("INSERT OR IGNORE INTO resources(id,mime,localPath,pointer) VALUES (?,?,?,?)").run(id, mime || "image/png", source, fallback ?? null);
+    return id;
   }
 
   /** 按原始序号读取当前查询的完整消息正文，控制单次跨进程传输。 */
@@ -430,7 +431,10 @@ export class HistoryDetailStore {
 
   /** 返回单张图片在逻辑源记录中的位置，不返回整套图片或任意文件路径。 */
   resource(id: string): any {
-    return this.db.prepare("SELECT * FROM resources WHERE id=?").get(id);
+    const lookup = this.db.prepare("SELECT * FROM resources WHERE id=?");
+    const locator = lookup.get(id);
+    if (locator?.localPath && locator.pointer) locator.fallback = lookup.get(locator.pointer);
+    return locator;
   }
 
   /** 释放查询、正文访问器及数据库连接。 */
