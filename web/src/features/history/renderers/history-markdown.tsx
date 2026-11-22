@@ -174,12 +174,27 @@ function escapeWindowsPathsOutsideInlineCode(line: string): string {
   return out;
 }
 
+/** 将可视化引用转换为现有本地文件链接，由用户点击后打开。 */
+function renderVisualizationReference(line: string, label: string): string | null {
+  const match = line.match(/^\uE200visualize\uE202(.+)\uE201[ \t]*$/);
+  if (!match) return null;
+  try {
+    const path: unknown = JSON.parse(match[1])?.path;
+    if (typeof path !== "string" || !/\.html?$/i.test(path)) return null;
+    const href = encodeURIComponent(path);
+    if (resolveHistoryLocalPathLink(href)?.openPath !== path) return null;
+    return `[${label}](<${href}>)`;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * 中文说明：对历史详情中的文本做 Markdown 渲染前的轻量修复：
  * - 修复“1) ”有序列表写法为“1. ”，避免解析失败；
  * - 对非代码区域中的 Windows 路径做反斜杠转义，避免 `\_` 导致路径分隔符丢失。
  */
-export function preprocessHistoryMarkdown(text: string): string {
+export function preprocessHistoryMarkdown(text: string, previewLabel: string): string {
   const src = String(text ?? "");
   if (!src) return "";
 
@@ -216,9 +231,7 @@ export function preprocessHistoryMarkdown(text: string): string {
       continue;
     }
 
-    const fixedList = fixBrokenOrderedListLine(line);
-    const escapedPaths = escapeWindowsPathsOutsideInlineCode(fixedList);
-    out.push(escapedPaths);
+    out.push(renderVisualizationReference(line, previewLabel) ?? escapeWindowsPathsOutsideInlineCode(fixBrokenOrderedListLine(line)));
   }
 
   return out.join("\n");
@@ -777,7 +790,8 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const [projectIdeCustomCommand, setProjectIdeCustomCommand] = useState("");
   const [globalIdeConfig, setGlobalIdeConfig] = useState<HistoryGlobalIdeConfig>({ mode: "auto" });
 
-  const processed = useMemo(() => preprocessHistoryMarkdown(text), [text]);
+  const previewLabel = String(t("history:openVisualizationPreview"));
+  const processed = useMemo(() => preprocessHistoryMarkdown(text, previewLabel), [text, previewLabel]);
   const hasCodeBlock = useMemo(() => mayContainHistoryMarkdownCodeBlock(processed), [processed]);
   const markdownComponents = useMemo(() => components ? { ...MARKDOWN_COMPONENTS, ...components } : MARKDOWN_COMPONENTS, [components]);
   const highlightedPlugins = useMemo(() => [...(rehypePlugins || []), ...HISTORY_REHYPE_PLUGINS], [rehypePlugins]);

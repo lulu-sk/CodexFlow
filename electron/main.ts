@@ -6848,6 +6848,10 @@ async function tryOpenPathAtPositionWithCursorProtocol(targetPath: string, line:
     `cursor://file${encodeURI(filePart)}`,
     `cursor://open?url=${encodeURIComponent(fileUri)}&line=${l}&column=${c}`,
   ];
+  if (!app.getApplicationNameForProtocol(uriCandidates[0])) {
+    logIdeOpenTrace("cursor.protocol.skip reason=no_handler");
+    return false;
+  }
   for (const uri of uriCandidates) {
     logIdeOpenTrace(`cursor.protocol.begin uri="${clampLogValue(uri)}"`);
     try {

@@ -141,6 +141,25 @@ describe("HistoryMarkdown 渲染", () => {
     });
   });
 
+  it("可视化引用只为独立的本地 HTML 生成预览链接，并在点击后用默认应用打开", async () => {
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { openPath, openPathAtPosition } };
+    const path = "C:\\workspace\\preview folder\\进度.html";
+    const marker = `\uE200visualize\uE202${JSON.stringify({ path, mode: "wide" })}\uE201`;
+    const remote = '\uE200visualize\uE202{"path":"https://example.com/preview.html"}\uE201';
+    const host = await renderHistoryMarkdown(`${marker}\n\n${remote}\n\n\`\`\`\n${marker}\n\`\`\``, "pre code");
+    const links = host.querySelectorAll<HTMLAnchorElement>('a[href="#"]');
+    expect(links).toHaveLength(1);
+    expect(links[0].textContent).toBe("history:openVisualizationPreview");
+    expect(links[0].title).toBe(path);
+    expect(host.querySelector("pre code")?.textContent).toContain(marker);
+    expect(openPath).not.toHaveBeenCalled();
+    await act(async () => links[0].click());
+    expect(openPath).toHaveBeenCalledWith(path);
+    expect(openPathAtPosition).not.toHaveBeenCalled();
+  });
+
   it("bat 代码块显示语言和复制按钮，复制保留多行和缩进", async () => {
     const copyText = vi.fn().mockResolvedValue({ ok: true });
     (window as any).host = { utils: { copyText } };

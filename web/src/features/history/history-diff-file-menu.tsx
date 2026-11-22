@@ -3,7 +3,7 @@
 
 import { useEffect, useRef, useState, type MouseEvent } from "react";
 import { createPortal } from "react-dom";
-import { Copy, Eye, FolderOpen, Redo2, RotateCcw, SquareArrowOutUpRight } from "lucide-react";
+import { Copy, Eye, FileCode2, FolderOpen, Redo2, RotateCcw, SquareArrowOutUpRight } from "lucide-react";
 import { useTranslation } from "react-i18next";
 
 import { formatHistoryDiffPath } from "./turn-diff";
@@ -118,13 +118,17 @@ export function useHistoryDiffFileMenu(options: HistoryDiffFileMenuOptions) {
       <button type="button" role="menuitem" className={itemClassName} onClick={() => { void runAction(() => options.onReview(menu.path)); }}>
         <Eye className="h-4 w-4" />{t("history:turnDiffReview")}
       </button>
-      <button type="button" role="menuitem" className={itemClassName} disabled={!filePath || (!window.host?.utils?.openPathAtPosition && !window.host?.utils?.openPath)} onClick={() => { void runAction(async () => {
-        const result = window.host?.utils?.openPathAtPosition
-          ? await window.host.utils.openPathAtPosition(filePath, { projectPath: options.projectWinPath, line: 1 })
-          : await window.host.utils.openPath(filePath);
+      <button type="button" role="menuitem" className={itemClassName} disabled={!filePath || !window.host?.utils?.openPath} onClick={() => { void runAction(async () => {
+        const result = await window.host.utils.openPath(filePath);
         if (!result.ok) throw new Error(result.error || String(t("history:turnDiffFileActionFailed")));
       }); }}>
-        <SquareArrowOutUpRight className="h-4 w-4" />{t("history:turnDiffOpenFile")}
+        <SquareArrowOutUpRight className="h-4 w-4" />{t("history:openWithDefault")}
+      </button>
+      <button type="button" role="menuitem" className={itemClassName} disabled={!filePath || !window.host?.utils?.openPathAtPosition} onClick={() => { void runAction(async () => {
+        const result = await window.host.utils.openPathAtPosition(filePath, { projectPath: options.projectWinPath, line: 1 });
+        if (!result.ok) throw new Error(result.error || String(t("history:turnDiffFileActionFailed")));
+      }); }}>
+        <FileCode2 className="h-4 w-4" />{t("history:turnDiffOpenInEditor")}
       </button>
       <button type="button" role="menuitem" className={itemClassName} disabled={!filePath || !window.host?.utils?.showInFolder} onClick={() => { void runAction(async () => {
         const result = await window.host.utils.showInFolder(filePath);

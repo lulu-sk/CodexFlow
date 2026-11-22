@@ -164,14 +164,21 @@ describe("HistoryTurnDiffCard", () => {
     ["turn_diff", "C:\\workspace\\project\\src\\first.ts"],
     ["file_change", "C:\\workspace\\project\\packages\\client\\src\\first.ts"],
     ["apply_patch", "C:\\workspace\\project\\packages\\client\\src\\first.ts"],
-  ] as const)("%s 的文件菜单按来源选择路径基准", async (diffSource, expectedPath) => {
+  ] as const)("%s 的文件菜单按来源选择路径基准，并区分默认应用和编辑器", async (diffSource, expectedPath) => {
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
     const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
-    vi.stubGlobal("host", { utils: { openPathAtPosition } });
+    vi.stubGlobal("host", { utils: { openPath, openPathAtPosition } });
     const mounted = await mountActionableDiff(TWO_FILE_DIFF, { cwd: "C:\\workspace\\project\\packages\\client", diffSource });
     try {
-      const openFile = await findFileMenuAction("src/first.ts", "history:turnDiffOpenFile");
+      const openFile = await findFileMenuAction("src/first.ts", "history:openWithDefault");
       await act(async () => openFile.click());
+      expect(openPath).toHaveBeenCalledWith(expectedPath);
+      expect(openPathAtPosition).not.toHaveBeenCalled();
+
+      const openInEditor = await findFileMenuAction("src/first.ts", "history:turnDiffOpenInEditor");
+      await act(async () => openInEditor.click());
       expect(openPathAtPosition).toHaveBeenCalledWith(expectedPath, { projectPath: "C:\\workspace\\project", line: 1 });
+      expect(openPath).toHaveBeenCalledTimes(1);
     } finally {
       mounted.unmount();
     }
@@ -234,9 +241,11 @@ describe("HistoryTurnDiffCard", () => {
     try {
       expect((await findFileMenuAction("src/first.ts", "history:turnDiffUndoFile")).disabled).toBe(true);
       const menu = document.querySelector('[role="menu"]');
-      const openFile = Array.from(menu?.querySelectorAll<HTMLButtonElement>("button") || [])
-        .find((button) => button.textContent === "history:turnDiffOpenFile");
-      expect(openFile?.disabled).toBe(true);
+      for (const action of ["history:openWithDefault", "history:turnDiffOpenInEditor"]) {
+        const openFile = Array.from(menu?.querySelectorAll<HTMLButtonElement>("button") || [])
+          .find((button) => button.textContent === action);
+        expect(openFile?.disabled).toBe(true);
+      }
       const review = Array.from(menu?.querySelectorAll<HTMLButtonElement>("button") || [])
         .find((button) => button.textContent === "history:turnDiffReview");
       if (!review) throw new Error("未找到文件审核入口");
