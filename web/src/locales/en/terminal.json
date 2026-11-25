@@ -114,6 +114,7 @@
   },
   "sendFailedTitle": "Message was not sent",
   "sendFailedMessage": "Your input has been kept. Return to the Codex input area, enable right-click paste, and try again. If you just updated CodexFlow, restart it first.",
+  "sendFailedClipboardFormat": "Your input has been kept. To send the long message, copy some plain text to the clipboard, then try sending again.",
   "tabActions": "Tab Actions",
   "detachTab": "Open in New Window",
   "attachTabBack": "Move Back to Main Window",

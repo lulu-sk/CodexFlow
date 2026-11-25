@@ -185,17 +185,16 @@ export async function extractImagesFromFileList(files: ArrayLike<File> | File[])
   return out;
 }
 
+/** 先同步保留所有图片文件，避免尺寸探测期间粘贴事件的数据失效。 */
 export async function extractImagesFromPasteEvent(ev: ClipboardEvent): Promise<PastedImage[]> {
   const out: PastedImage[] = [];
   try {
     const cd = ev.clipboardData;
     if (!cd) return out;
-    const items = cd.items || [];
-    for (let i = 0; i < items.length; i++) {
-      const it = items[i];
-      const type = it?.type || "";
-      if (!type || !type.startsWith("image/")) continue;
-      const blob = it.getAsFile() || it.getAsFile?.();
+    const images = Array.from(cd.items || [])
+      .filter((item) => item.type.startsWith("image/"))
+      .map((item) => ({ type: item.type, blob: item.getAsFile() }));
+    for (const { type, blob } of images) {
       if (!blob) continue;
       const id = uid();
       const url = URL.createObjectURL(blob);

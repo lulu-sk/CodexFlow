@@ -546,6 +546,111 @@ describe("PathChipsInput（复制名称按钮）", () => {
   });
 });
 
+describe("PathChipsInput 文件粘贴", () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it.each(["事件路径", "系统文件列表"] as const)("从%s添加多文件，保留草稿并支持撤销", async (source) => {
+    const mounted = createMountedRoot();
+    const paths = ["C:\\example\\录屏 01.mp4", "C:\\example\\documents", "C:\\example\\missing.pdf"];
+    const readClipboardFiles = vi.fn(async () => ({ ok: true, paths }));
+    const pathExists = vi.fn(async (entry: string) => {
+      const exists = !entry.endsWith("missing.pdf");
+      const isDirectory = entry.endsWith("documents");
+      return { ok: true, exists, isDirectory, isFile: exists && !isDirectory };
+    });
+    vi.stubGlobal("host", { utils: { readClipboardFiles, pathExists } });
+    try {
+      await act(async () => mounted.root.render(<Harness initialDraft="已有草稿" />));
+      const editor = getEditor(mounted.host);
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: {
+        types: ["Files", "text/plain"],
+        files: source === "事件路径" ? paths.map((path) => ({ path })) : [],
+        getData: (type: string) => type === "text/plain" ? "录屏 01.mp4" : "",
+      } });
+      await act(async () => {
+        editor.dispatchEvent(paste);
+        expect(paste.defaultPrevented).toBe(true);
+      });
+      expect(readClipboardFiles).toHaveBeenCalledTimes(source === "事件路径" ? 0 : 1);
+      expect(getChipCount(mounted.host)).toBe(2);
+      expect(mounted.host.textContent).toContain("录屏 01.mp4");
+      expect(mounted.host.textContent).toContain("documents");
+      expect(mounted.host.querySelector("[role=status]")?.textContent).toBe("common:files.clipboardPathUnavailable");
+      expect(editor.value).toBe("已有草稿");
+      const drop = new Event("drop", { bubbles: true, cancelable: true });
+      Object.defineProperty(drop, "dataTransfer", { value: {
+        files: [{ path: paths[0] }],
+        getData: () => "",
+      } });
+      await act(async () => { editor.dispatchEvent(drop); });
+      expect(getChipCount(mounted.host)).toBe(2);
+      await dispatchKeyDown(editor, { key: "z", ctrlKey: true });
+      expect(getChipCount(mounted.host)).toBe(0);
+    } finally {
+      mounted.unmount();
+    }
+  });
+
+  it("纯文本即使长得像文件路径也走默认粘贴", async () => {
+    const cleanup = await renderPathChipsInput([]);
+    const readClipboardFiles = vi.fn();
+    vi.stubGlobal("host", { utils: { readClipboardFiles } });
+    try {
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: {
+        types: ["text/plain"],
+        getData: (type: string) => type === "text/plain" ? "C:\\example\\video.mp4" : "",
+      } });
+      await act(async () => { getEditor(document.body).dispatchEvent(paste); });
+      expect(paste.defaultPrevented).toBe(false);
+      expect(readClipboardFiles).not.toHaveBeenCalled();
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("截图继续保存为图片，且同步阻止同一事件附带的文本", async () => {
+    const mounted = createMountedRoot();
+    const saveDataURL = vi.fn(async () => ({ ok: true, fileName: "screenshot.png", winPath: "C:\\example\\screenshot.png" }));
+    const readClipboardFiles = vi.fn();
+    vi.stubGlobal("host", { images: { saveDataURL }, utils: { readClipboardFiles } });
+    vi.stubGlobal("URL", class extends URL {
+      static createObjectURL = vi.fn(() => "blob:screenshot");
+      static revokeObjectURL = vi.fn();
+    });
+    vi.stubGlobal("Image", class {
+      onload?: () => void;
+      naturalWidth = 320;
+      naturalHeight = 200;
+      /** 模拟图片尺寸异步探测。 */
+      set src(_value: string) { queueMicrotask(() => this.onload?.()); }
+    });
+    try {
+      await act(async () => mounted.root.render(<Harness initialDraft="已有草稿" />));
+      const file = new File(["pixels"], "image.png", { type: "image/png" });
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: {
+        types: ["Files", "text/plain"],
+        files: [file],
+        items: [{ kind: "file", type: file.type, getAsFile: () => file }],
+        getData: (type: string) => type === "text/plain" ? "截图文字" : "",
+      } });
+      const editor = getEditor(mounted.host);
+      await act(async () => {
+        editor.dispatchEvent(paste);
+        expect(paste.defaultPrevented).toBe(true);
+        await vi.waitFor(() => expect(saveDataURL).toHaveBeenCalledOnce());
+      });
+      expect(readClipboardFiles).not.toHaveBeenCalled();
+      expect(getChipCount(mounted.host)).toBe(1);
+      expect(editor.value).toBe("已有草稿");
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
 describe("PathChipsInput 撤回历史", () => {
   let cleanup: (() => void) | null = null;
   let restoreRaf: (() => void) | null = null;

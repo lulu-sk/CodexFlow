@@ -1275,6 +1275,7 @@ export interface UtilsAPI {
   /** 将路径转换为当前系统可直接使用的剪贴板格式。 */
   normalizePathForClipboard(p: string): Promise<{ ok: boolean; path?: string; error?: string }>;
   readText(): Promise<{ ok: boolean; text?: string; error?: string }>;
+  readClipboardFiles(): Promise<{ ok: true; paths: string[] } | { ok: false; error: "unavailable" | "read-failed" }>;
   /** 将指定本地普通文件的 UTF-8 文本内容复制到系统剪贴板。 */
   copyFileContents(p: string): Promise<{ ok: boolean; error?: string }>;
   saveText(content: string, defaultPath?: string): Promise<{ ok: boolean; path?: string; canceled?: boolean; error?: string }>;

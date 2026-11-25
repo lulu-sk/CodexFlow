@@ -7,6 +7,7 @@ function createClipboard() {
   const image = {} as any;
   const clipboard = {
     availableFormats: vi.fn(() => ["text/plain", "text/html", "image/png"]),
+    has: vi.fn(() => false),
     readText: vi.fn(() => text),
     readHTML: vi.fn(() => "<b>原有文本</b>"),
     readRTF: vi.fn(() => "{\\rtf1 example}"),
@@ -64,9 +65,9 @@ describe("终端原生粘贴的剪贴板租借", () => {
     expect(manager.finish("pty-example", second.token!).ok).toBe(true);
   });
 
-  it("不可恢复的剪贴板格式与无效正文不产生写入", () => {
+  it.each(["application/example-private-format", "text/uri-list"])("不可恢复的剪贴板格式 %s 与无效正文不产生写入", (format) => {
     const { clipboard, manager } = createClipboard();
-    clipboard.availableFormats.mockReturnValue(["application/example-private-format"]);
+    clipboard.availableFormats.mockReturnValue([format]);
     expect(manager.begin("pty-example", "正文").ok).toBe(false);
     expect(manager.begin("pty-example", "").ok).toBe(false);
     expect(clipboard.writeText).not.toHaveBeenCalled();
