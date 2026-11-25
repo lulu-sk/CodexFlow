@@ -136,6 +136,7 @@ import { normalizeHistoryImageContent } from "../../electron/agentSessions/share
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
 import { historyCustomTitleKey, historySessionLabel } from "../../electron/agentSessions/shared/sessionLabel";
 import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor } from "../../electron/agentSessions/shared/sessionPagination";
+import { canRemoveProjectEntry } from "../../electron/projects/removalPolicy";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
 import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
@@ -1212,6 +1213,7 @@ export default function CodexFlowManagerUI() {
   }, [restoredRendererDraftRecovery]);
   const [projects, setProjects] = useState<Project[]>([]);
   const [projectsHydrated, setProjectsHydrated] = useState<boolean>(false);
+  const [projectsScanned, setProjectsScanned] = useState(false);
   const [dirTreeHydrated, setDirTreeHydrated] = useState(false);
   const [dirTreeStore, setDirTreeStore] = useState<DirTreeStore>(() => ({
     version: 1,
@@ -6205,7 +6207,6 @@ export default function CodexFlowManagerUI() {
   type HoverProjectShortcutContext = {
     project: Project;
     isHidden: boolean;
-    canRemoveDirRecord: boolean;
     canDeleteWorktree: boolean;
   };
   type HoverHistoryShortcutContext = { item: HistorySession; groupKey: string };
@@ -8931,6 +8932,7 @@ export default function CodexFlowManagerUI() {
           if (res && res.ok && Array.isArray(res.projects)) {
             setProjects(res.projects);
             setSelectedProjectId((prev) => (res.projects.some((p: any) => p.id === prev) ? prev : ""));
+            setProjectsScanned(true);
           } else {
             console.warn('projects.scan returned', res);
           }
@@ -9169,7 +9171,7 @@ export default function CodexFlowManagerUI() {
   /**
    * 关闭并清理指定项目下的所有控制台/PTY 与关联内存状态。
    *
-   * 说明：该方法不修改 projects 列表与隐藏列表，仅做运行态清理，供“隐藏项目/移除目录记录”等场景复用。
+   * 隐藏项目时调用，负责清理运行态。
    */
   const cleanupProjectRuntime = useCallback((project: Project | null) => {
     if (!project) return;
@@ -9262,17 +9264,14 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 将项目从 UI 列表中移除（仅移除记录，不删除磁盘目录），并清理该项目下的运行态资源。
+   * 移除列表条目并将其子项目提升到顶层。
    */
   const removeProjectFromUIList = useCallback((project: Project | null) => {
     if (!project) return;
-    cleanupProjectRuntime(project);
     setProjects((prev) => prev.filter((p) => p.id !== project.id));
     setDirTreeStore((prev) => removeDirTreeProject(prev, project.id));
     setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, false));
-    setHideProjectConfirm({ open: false, project: null });
-    setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
-  }, [cleanupProjectRuntime]);
+  }, []);
 
   function markProjectUsed(projectId: string | null | undefined) {
     try { suppressAutoSelectRef.current = true; } catch {}
@@ -9310,15 +9309,6 @@ export default function CodexFlowManagerUI() {
         return [nextProject, ...prev];
       });
     } catch {}
-  }, []);
-
-  /**
-   * 标记某个项目已开始/存在内置代理引擎会话（用于抑制“移除目录记录”误判）。
-   */
-  const markProjectHasBuiltInSessions = useCallback((projectId: string) => {
-    const id = String(projectId || "").trim();
-    if (!id) return;
-    setProjects((prev) => prev.map((p) => (p.id === id ? { ...p, hasBuiltInSessions: true, dirRecord: undefined } : p)));
   }, []);
 
   /**
@@ -9413,10 +9403,7 @@ export default function CodexFlowManagerUI() {
       return;
     }
 
-    // 内置代理引擎：即便会话记录落盘存在延迟，也先在 UI 侧标记，避免“自定义目录记录可移除”误判。
-    if (isBuiltInSessionProviderId(providerId)) {
-      markProjectHasBuiltInSessions(project.id);
-    } else {
+    if (!isBuiltInSessionProviderId(providerId)) {
       void recordCustomProviderDirIfNeeded(project, providerId);
     }
 
@@ -9752,9 +9739,7 @@ export default function CodexFlowManagerUI() {
       return false;
     }
 
-    if (isBuiltInSessionProviderId(activeProviderId))
-      markProjectHasBuiltInSessions(target.id);
-    else
+    if (!isBuiltInSessionProviderId(activeProviderId))
       void recordCustomProviderDirIfNeeded(target, activeProviderId);
     registerTabProject(tab.id, target.id);
     setTabsByProject((m) => ({ ...m, [target.id]: [...(m[target.id] || []), tab] }));
@@ -9779,7 +9764,6 @@ export default function CodexFlowManagerUI() {
     buildProviderLaunchEnv,
     currentWindowId,
     getProviderEnv,
-    markProjectHasBuiltInSessions,
     markProjectUsed,
     notifyPtyFallbackIfNeeded,
     recordCustomProviderDirIfNeeded,
@@ -11431,10 +11415,7 @@ export default function CodexFlowManagerUI() {
       return { ok: false, error: String(e?.message || e) };
     }
 
-    // 内置代理引擎：即便会话记录落盘存在延迟，也先在 UI 侧标记，避免“自定义目录记录可移除”误判。
-    if (isBuiltInSessionProviderId(providerId)) {
-      markProjectHasBuiltInSessions(project.id);
-    } else {
+    if (!isBuiltInSessionProviderId(providerId)) {
       void recordCustomProviderDirIfNeeded(project, providerId);
     }
 
@@ -11453,7 +11434,7 @@ export default function CodexFlowManagerUI() {
     try { window.host.projects.touch(project.id); } catch {}
     markProjectUsed(project.id);
     return { ok: true, tabId: tab.id };
-  }, [buildConsoleTabNameForEnv, buildProviderLaunchEnv, currentWindowId, getProviderEnv, markProjectHasBuiltInSessions, notifyPtyFallbackIfNeeded, recordCustomProviderDirIfNeeded, resolveVisibleProviderEnv, tm, markProjectUsed]);
+  }, [buildConsoleTabNameForEnv, buildProviderLaunchEnv, currentWindowId, getProviderEnv, notifyPtyFallbackIfNeeded, recordCustomProviderDirIfNeeded, resolveVisibleProviderEnv, tm, markProjectUsed]);
 
   /**
    * 在指定项目中启动某个引擎实例，并注入初始提示词（worktree 新建/复用共用）。
@@ -13215,24 +13196,34 @@ export default function CodexFlowManagerUI() {
 	      });
 	  }, [gitWorktreeAutoCommitEnabled, showGitActionErrorDialog, t]);
 
-  /**
-   * 移除项目的“自定义 Provider 目录记录”。
-   * - 若该项目仅由目录记录产生，则会从项目列表中移除（等同于“删除该项目条目”）。
-   * - 若该项目已存在内置会话，则仅清空目录记录，项目仍保留。
-   */
+  /** 重新确认会话和标签页状态后，从项目列表移除目录。 */
   const removeProjectDirRecord = useCallback(async (target: Project | null) => {
-    const project = target;
-    if (!project) return;
-    // 优先关闭菜单，避免重复触发或遮挡提示
+    if (!target || !projectsScanned || tabsByProjectRef.current[target.id]?.length) return;
+    const project = projectsRef.current.find((item) => item.id === target.id);
+    if (!project || !canRemoveProjectEntry(project)) return;
     setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
     try {
-      const res: any = await window.host.projects.removeDirRecord({ id: project.id });
-      if (res && res.ok && res.removed) {
-        if (res.project) upsertProjectInList(res.project as Project);
-        else removeProjectFromUIList(project);
+      const scan = await window.host.projects.scan();
+      if (!scan.ok || !scan.projects) throw new Error(scan.error);
+      const latest = scan.projects.find((item) => item.id === project.id);
+      if (latest && !canRemoveProjectEntry(latest)) {
+        upsertProjectInList(latest);
+        alert(String(t(latest.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
+        return;
       }
-    } catch {}
-  }, [removeProjectFromUIList, upsertProjectInList]);
+      if (tabsByProjectRef.current[project.id]?.length) return;
+      const res = await window.host.projects.removeDirRecord({ id: project.id });
+      if (!res.ok) throw new Error(res.error);
+      if (res.removed || !res.project) removeProjectFromUIList(project);
+      else {
+        upsertProjectInList(res.project);
+        alert(String(t(res.project.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
+      }
+    } catch (error) {
+      console.warn("Failed to remove project entry", error);
+      alert(String(t("projects:removeProjectFailed")));
+    }
+  }, [projectsScanned, removeProjectFromUIList, t, upsertProjectInList]);
 
   /**
    * 扫描项目目录下存在的项目级规则文件（AGENTS/CLAUDE/GEMINI）。
@@ -13487,17 +13478,10 @@ export default function CodexFlowManagerUI() {
         if (!hoverId) return;
 
         const cached = hoveredProjectShortcutRef.current;
-        const project =
-          cached && cached.project && cached.project.id === hoverId
-            ? cached.project
-            : (projectsRef.current.find((p) => p.id === hoverId) || null);
+        const project = projectsRef.current.find((p) => p.id === hoverId);
         if (!project) return;
 
         const isHidden = cached && cached.project && cached.project.id === hoverId ? cached.isHidden : hiddenProjectIdSet.has(project.id);
-        const canRemoveDirRecord =
-          cached && cached.project && cached.project.id === hoverId
-            ? cached.canRemoveDirRecord
-            : !!(project.dirRecord && project.dirRecord.kind === "custom_provider" && project.hasBuiltInSessions !== true);
         const canDeleteWorktree =
           cached && cached.project && cached.project.id === hoverId
             ? cached.canDeleteWorktree
@@ -13527,7 +13511,7 @@ export default function CodexFlowManagerUI() {
             hoveredProjectShortcutRef.current = null;
             return;
           }
-          if (canRemoveDirRecord) {
+          if (projectsScanned && canRemoveProjectEntry(project) && !tabsByProjectRef.current[project.id]?.length) {
             event.preventDefault();
             void removeProjectDirRecord(project);
             hoveredProjectShortcutRef.current = null;
@@ -13538,7 +13522,7 @@ export default function CodexFlowManagerUI() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [gitInfoByProjectId, hiddenProjectIdSet, openHistoryDeleteConfirm, openWorktreeDeleteDialog, removeProjectDirRecord, shouldIgnoreHoverShortcutEvent, toggleHistoryFavorite, unhideProject]);
+  }, [gitInfoByProjectId, hiddenProjectIdSet, openHistoryDeleteConfirm, openWorktreeDeleteDialog, projectsScanned, removeProjectDirRecord, shouldIgnoreHoverShortcutEvent, toggleHistoryFavorite, unhideProject]);
 
   // ---------- Renderers ----------
 
@@ -13763,7 +13747,6 @@ export default function CodexFlowManagerUI() {
             const isEditingDirLabel = dirLabelDialog.open && dirLabelDialog.projectId === p.id;
             const canInitGitRepo = canOperateOnDir && !!git && !git.isInsideWorkTree;
             const isGitRepoInitRunning = !!gitRepoInitRunningByProjectId[p.id];
-            const canRemoveDirRecord = !!(p.dirRecord && p.dirRecord.kind === "custom_provider" && p.hasBuiltInSessions !== true);
 
             const rowClass = `group relative flex items-center justify-between rounded-lg transition cursor-pointer hover:bg-slate-100 dark:hover:bg-slate-800 ${isHidden ? "opacity-60" : ""} ${selected ? "bg-slate-100 dark:bg-slate-800/80 dark:text-slate-100" : ""}`;
             const rowPadding = depth === 1 ? "pl-1 pr-2" : "pl-[1px] pr-[7px]";
@@ -13775,7 +13758,7 @@ export default function CodexFlowManagerUI() {
                 data-cf-project-row-id={p.id}
                 className={`${rowClass} ${rowPadding} h-14`}
                 onMouseEnter={() => {
-                  hoveredProjectShortcutRef.current = { project: p, isHidden, canRemoveDirRecord, canDeleteWorktree: isSecondaryWorktree };
+                  hoveredProjectShortcutRef.current = { project: p, isHidden, canDeleteWorktree: isSecondaryWorktree };
                 }}
                 onMouseLeave={() => {
                   const cur = hoveredProjectShortcutRef.current;
@@ -15881,7 +15864,7 @@ export default function CodexFlowManagerUI() {
         >
           {(function renderProjectMenu() {
             const menuItems: JSX.Element[] = [];
-            const proj = projectCtxMenu.project;
+            const proj = projectsById.get(projectCtxMenu.project?.id || "") || null;
             const projGit = proj ? gitInfoByProjectId[proj.id] : undefined;
             const dirExists = proj ? (projGit ? !!(projGit.exists && projGit.isDirectory) : true) : false;
             const dirRequiredBtnCls = "disabled:opacity-50 disabled:pointer-events-none";
@@ -16050,15 +16033,21 @@ export default function CodexFlowManagerUI() {
                 );
               }
             }
-            // “移除目录记录”：仅对自定义引擎记录的目录开放；内置代理引擎会话目录不展示该选项
-            if (proj && proj.dirRecord && proj.dirRecord.kind === "custom_provider" && proj.hasBuiltInSessions !== true) {
+            if (proj && projectsScanned && canRemoveProjectEntry(proj)) {
+              const hasOpenTabs = !!tabsByProject[proj.id]?.length;
+              // 附加工作树的 D 键仍用于打开工作树删除对话框。
+              const hasWorktreeDeleteShortcut = !!projGit?.isWorktree && !!projGit.isRepoRoot &&
+                (!projGit.mainWorktree || toDirKeyForCache(projGit.mainWorktree) !== toDirKeyForCache(projGit.dir));
               menuItems.push(
                 <button
                   key="remove-dir-record"
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-red)] rounded-apple-sm hover:bg-[var(--cf-red-light)] transition-all duration-apple-fast"
-                  onClick={() => { void removeProjectDirRecord(projectCtxMenu.project); }}
+                  disabled={hasOpenTabs}
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-red)] rounded-apple-sm hover:bg-[var(--cf-red-light)] transition-all duration-apple-fast disabled:opacity-50"
+                  onClick={() => { void removeProjectDirRecord(proj); }}
                 >
-                  <X className="h-4 w-4" /> {t('projects:ctxRemoveDirRecord')} (D)
+                  <X className="h-4 w-4" />
+                  {hasOpenTabs ? t("projects:ctxRemoveDirRecordCloseTabs") : t("projects:ctxRemoveDirRecord")}
+                  {!hasOpenTabs && !hasWorktreeDeleteShortcut ? " (D)" : ""}
                 </button>
               );
             }
