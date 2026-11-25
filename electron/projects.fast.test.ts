@@ -33,7 +33,7 @@ vi.mock("./debugConfig", () => ({ getDebugConfig: () => ({ projects: { debug: fa
 vi.mock("./settings", () => ({ default: { getSettings: () => ({}) } }));
 vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () => []) }));
 
-import { addProjectByWinPath, listProjectsFromStore, scanProjectsAsync, type Project } from "./projects.fast";
+import { addProjectByWinPath, listProjectsFromStore, removeProjectDirRecordById, scanProjectsAsync, type Project } from "./projects.fast";
 import { getCodexRootsFastAsync } from "./wsl";
 
 beforeEach(async () => {
@@ -212,6 +212,47 @@ describe("项目扫描与目录保留", () => {
     expect(added?.explicitlyAdded).toBe(true);
     expect((await scanProjectsAsync()).map((project) => project.id)).toEqual([added!.id]);
     expect(listProjectsFromStore()[0].explicitlyAdded).toBe(true);
+  });
+
+  it("仅移除手动添加的父目录记录，保留磁盘目录和子项目的会话", async () => {
+    const parent = await createStoredProject("parent", { explicitlyAdded: true, hasBuiltInSessions: false });
+    const childPath = path.join(parent.winPath, "child");
+    await fsp.mkdir(childPath);
+    await writeStore([parent]);
+    await createSession([{ type: "session_meta", payload: { id: "child-session", cwd: childPath } }]);
+    const scanned = await scanProjectsAsync();
+    const child = scanned.find((project) => project.winPath === childPath);
+    expect(child?.hasBuiltInSessions).toBe(true);
+    expect(removeProjectDirRecordById(child!.id).removed).toBe(false);
+    expect(removeProjectDirRecordById(parent.id)).toMatchObject({ ok: true, removed: true });
+    expect((await scanProjectsAsync()).map((project) => project.id)).toEqual([child!.id]);
+    expect((await fsp.stat(parent.winPath)).isDirectory()).toBe(true);
+    expect(addProjectByWinPath(parent.winPath)?.explicitlyAdded).toBe(true);
+  });
+
+  it("扫描发现手动目录有会话后，拒绝移除该条目", async () => {
+    const project = await createStoredProject("new-history", { explicitlyAdded: true, hasBuiltInSessions: false });
+    await writeStore([project]);
+    await createSession([{ type: "session_meta", payload: { id: "new-session", cwd: project.winPath } }]);
+    const scanning = scanProjectsAsync();
+    expect(removeProjectDirRecordById(project.id).removed).toBe(false);
+    await scanning;
+    expect(removeProjectDirRecordById(project.id)).toMatchObject({
+      ok: true, removed: false, project: { id: project.id, hasBuiltInSessions: true },
+    });
+  });
+
+  it("兼容旧版手动添加和自定义引擎目录，并保护未确认会话状态的条目", async () => {
+    const legacy = await createStoredProject("legacy", { hasBuiltInSessions: false });
+    const custom = await createStoredProject("custom-removable", {
+      hasBuiltInSessions: false, dirRecord: { kind: "custom_provider", providerId: "custom", recordedAt: 1 },
+    });
+    const unknown = await createStoredProject("unknown-history", { explicitlyAdded: true, hasBuiltInSessions: undefined });
+    await writeStore([legacy, custom, unknown]);
+    expect(removeProjectDirRecordById(legacy.id).removed).toBe(true);
+    expect(removeProjectDirRecordById(custom.id).removed).toBe(true);
+    expect(removeProjectDirRecordById(unknown.id).removed).toBe(false);
+    expect(listProjectsFromStore().map((project) => project.id)).toEqual([unknown.id]);
   });
 
   it("主动选择已有自动项目后，即使历史被移除仍保留项目和设置", async () => {

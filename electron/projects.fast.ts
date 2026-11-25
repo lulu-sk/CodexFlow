@@ -21,6 +21,7 @@ import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
 import settings from "./settings";
 import { readStoredJson, writeStoredJson } from "./stores/jsonFileStore";
+import { canRemoveProjectEntry } from "./projects/removalPolicy";
 import {
   mergeProjectWorktreePostSetup,
   normalizeProjectWorktreePostSetup,
@@ -714,20 +715,14 @@ export function addProjectByWinPath(winPath: string, options?: AddProjectOptions
 
 export type RemoveProjectDirRecordResult = {
   ok: boolean;
-  /** 是否成功移除了“目录记录”（包括：清空记录 或 删除仅由记录产生的项目）。 */
+  /** 是否从项目列表移除了条目。 */
   removed: boolean;
   /** 若项目仍保留在列表中，返回更新后的项目；若已从列表移除，则为 null/undefined。 */
   project?: Project | null;
   error?: string;
 };
 
-/**
- * 移除项目的“自定义引擎目录记录”。
- *
- * 规则：
- * - 若项目已确认存在内置会话（hasBuiltInSessions=true），仅清空 dirRecord，不移除项目本体。
- * - 否则（项目仅因目录记录存在），从 projects.json 中移除该项目条目。
- */
+/** 从项目缓存移除指定的无会话目录，保留磁盘目录。 */
 export function removeProjectDirRecordById(id: string): RemoveProjectDirRecordResult {
   try {
     const pid = String(id || "").trim();
@@ -736,15 +731,7 @@ export function removeProjectDirRecordById(id: string): RemoveProjectDirRecordRe
     const idx = store.findIndex((s) => s.id === pid);
     if (idx < 0) return { ok: true, removed: false, project: null };
     const cur = store[idx] as Project;
-    if (!hasCustomDirRecord(cur)) return { ok: true, removed: false, project: cur };
-
-    if (cur.hasBuiltInSessions === true) {
-      const next: Project = { ...cur };
-      delete (next as any).dirRecord;
-      store[idx] = next;
-      saveStore(store);
-      return { ok: true, removed: true, project: next };
-    }
+    if (__scanPromise || !canRemoveProjectEntry(cur)) return { ok: true, removed: false, project: cur };
 
     store.splice(idx, 1);
     saveStore(store);
