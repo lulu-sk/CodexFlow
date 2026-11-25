@@ -1978,7 +1978,8 @@ export default function CodexFlowManagerUI() {
       (tabId: string) => ptyByTabRef.current[tabId],
       undefined,
       { fontFamily: terminalFontFamily, theme: terminalTheme },
-      (tabId: string) => resolveTabProviderId(tabId)
+      (tabId: string) => resolveTabProviderId(tabId),
+      (tabId: string) => tabExecEnvByTabRef.current[tabId]?.terminal,
     );
   }
   const tm = terminalManagerRef.current;
@@ -10308,7 +10309,12 @@ export default function CodexFlowManagerUI() {
       // 定时发送不执行未知失败后的兜底，避免部分粘贴完成后再次写入。
       if (scheduled || error instanceof TerminalPasteError) {
         cancelAgentTurnTimer(targetTab.id, "paste-failed");
-        if (!scheduled) setNoticeDialog({ open: true, title: t("terminal:sendFailedTitle") as string, message: t("terminal:sendFailedMessage") as string });
+        if (!scheduled) {
+          const messageKey = error instanceof TerminalPasteError && error.message === "clipboard-format-unavailable"
+            ? "terminal:sendFailedClipboardFormat"
+            : "terminal:sendFailedMessage";
+          setNoticeDialog({ open: true, title: t("terminal:sendFailedTitle") as string, message: t(messageKey) as string });
+        }
         return false;
       }
       try {

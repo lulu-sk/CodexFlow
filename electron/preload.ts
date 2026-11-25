@@ -925,6 +925,7 @@ contextBridge.exposeInMainWorld('host', {
     copyText: async (text: string) => {
       return await ipcRenderer.invoke('utils.copyText', { text });
     },
+    readClipboardFiles: () => ipcRenderer.invoke('utils.readClipboardFiles'),
     /**
      * 将路径转换为当前系统可直接使用的格式（如 Windows 盘符路径）。
      */

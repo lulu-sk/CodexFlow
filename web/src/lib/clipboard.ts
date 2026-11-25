@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { extractWinPathsFromDataTransfer } from "./dragDrop";
+
 // 跨平台复制：优先尝试主进程 IPC，可按需切换为浏览器优先
 export type CopyTextOptions = {
   preferBrowser?: boolean;
@@ -12,6 +14,27 @@ export type ReadTextOptions = {
   preferBrowser?: boolean;
   disableFallback?: boolean;
 };
+
+/** 在粘贴事件有效期间读取文件条目；纯文本路径仍由编辑器原样粘贴。 */
+export function snapshotClipboardFiles(data: DataTransfer | null) {
+  const files = Array.from(data?.files || []);
+  const items = Array.from(data?.items || []);
+  const paths = extractWinPathsFromDataTransfer(data, false).filter((entry) => /^(?:[a-z]:\\|\\\\[^\\]+\\[^\\]+)/i.test(entry));
+  const hasFiles = paths.length > 0 || files.length > 0 || Array.from(data?.types || []).includes("Files")
+    || items.some((item) => item.kind === "file");
+  const hasImage = items.some((item) => item.type.startsWith("image/"));
+  const hasNonImage = items.some((item) => item.kind === "file" && !item.type.startsWith("image/"));
+  return { files, paths, hasFiles, hasImage, hasNonImage };
+}
+
+/** 浏览器未提供路径时，从宿主读取系统文件列表。 */
+export async function readClipboardFiles() {
+  try {
+    return await window.host?.utils?.readClipboardFiles?.() ?? { ok: true as const, paths: [] };
+  } catch {
+    return { ok: false as const, error: "read-failed" as const };
+  }
+}
 
 function getHostUtils(): any {
   try {

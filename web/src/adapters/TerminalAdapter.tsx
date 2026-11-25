@@ -6,7 +6,9 @@ import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
 import i18n from "@/i18n/setup";
-import { copyTextCrossPlatform, readTextCrossPlatform } from "@/lib/clipboard";
+import { copyTextCrossPlatform, readClipboardFiles, readTextCrossPlatform, snapshotClipboardFiles } from "@/lib/clipboard";
+import { bashSingleQuote, cmdArgToken, powerShellArgToken, powerShellSingleQuote, type TerminalMode } from "@/lib/shell";
+import { toWSLForInsert } from "@/lib/wsl";
 import { isCodexOwnedTranscriptScreen } from "@/lib/codex-tui-screen";
 import { parseTerminalProgramStatus, PROGRAM_STATUS_CAPABILITY_REPLY, type TerminalProgramStatus } from "@/lib/terminal-program-status";
 import {
@@ -147,6 +149,7 @@ export type TerminalAdapterOptions = {
   appearance?: Partial<TerminalAppearance>;
   /** 按键触发时读取所属标签页的引擎，避免兼容逻辑影响其他终端。 */
   getProviderId?: () => string;
+  getTerminalMode?: () => TerminalMode | undefined;
 };
 
 // 不同适配器也使用不同版本，标签重绑终端后会重新读屏。
@@ -198,7 +201,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   let removeScrollListener: (() => void) | null = null;
   let removeViewportScrollDebugListener: (() => void) | null = null;
   // 防重与抑制：用于避免 Ctrl+V 同时触发 keydown + paste 导致的重复粘贴
-  let lastManualPasteAt = 0; // 上次手动触发粘贴时间戳（ms）
+  let lastManualPasteAt = -Infinity; // 上次手动触发粘贴时间戳（ms）
   let suppressNativePasteUntil = 0; // 在该时间点之前忽略原生 paste 事件（ms）
   let lastAuxMouseDownAt = 0; // 最近一次检测到鼠标侧键按下（ms）
   let lastCtrlKeydownAt = 0; // 最近一次 Ctrl 键按下（ms）
@@ -2848,16 +2851,47 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             return '';
           }
         };
-        const pasteFromClipboard = async () => {
+        /** 按终端环境引用文件路径；禁止控制字符和 CMD 变量展开。 */
+        const pasteFilePaths = (paths: string[]) => {
+          const mode = options?.getTerminalMode?.();
+          if (paths.some((entry) => /[\x00-\x1f\x7f]/.test(entry) || (mode === "cmd" && /[%!]/.test(entry)))) {
+            window.alert(i18n.t("common:files.clipboardPathCannotPaste"));
+            return;
+          }
+          const tokens = paths.map((entry) => {
+            if (mode === "wsl") return bashSingleQuote(toWSLForInsert(entry));
+            if (mode === "cmd") return cmdArgToken(entry);
+            return /[\u2018\u2019\u201a\u201b]/.test(entry) ? powerShellArgToken(entry) : powerShellSingleQuote(entry);
+          });
+          term?.paste(tokens.join(" "));
+        };
+        /** 手动粘贴共用系统文件列表，原生事件可直接提供文件和文本快照。 */
+        const pasteFromClipboard = async (eventData?: { paths: string[]; hasFiles: boolean; text: string }) => {
           try {
             const now = (typeof performance !== 'undefined' ? performance.now() : Date.now());
-            // 合并同一“手势”多路触发（自定义 handler + 容器捕获 + 文档捕获）
-            if (now - lastManualPasteAt < 200) return;
-            lastManualPasteAt = now;
-            // 抑制随后可能到来的原生 paste 事件（Chromium 下有时即便 keydown.preventDefault 仍会触发）
-            suppressNativePasteUntil = now + 400;
-            const t = await readClipboardText();
-            if (t && t.length > 0) { try { (term as any)?.paste?.(t); } catch {} }
+            if (!eventData) {
+              // 合并一次按键触发的多个监听器，并抑制随后可能到来的原生事件。
+              if (now - lastManualPasteAt < 200) return;
+              lastManualPasteAt = now;
+              suppressNativePasteUntil = now + 400;
+            }
+            const target = term;
+            const result = eventData?.paths.length
+              ? { ok: true as const, paths: eventData.paths }
+              : await readClipboardFiles();
+            if (!target || target !== term || !container?.isConnected) return;
+            if (result.ok && result.paths.length) {
+              pasteFilePaths(result.paths);
+              return;
+            }
+            if (!result.ok || eventData?.hasFiles) {
+              window.alert(i18n.t(!result.ok && result.error === "read-failed"
+                ? "common:files.clipboardReadFailed"
+                : "common:files.clipboardPathUnavailable"));
+              return;
+            }
+            const value = eventData?.text ?? await readClipboardText();
+            if (value && target === term && container?.isConnected) target.paste(value);
           } catch {}
         };
         const copyAll = async () => {
@@ -3156,16 +3190,18 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
               e.stopPropagation();
               return;
             }
-            const data = e.clipboardData?.getData('text/plain') || '';
-            if (data && data.length > 0) {
-              e.preventDefault(); e.stopPropagation();
-              try { (term as any)?.paste?.(data); } catch {}
-            }
+            const { paths, hasFiles, hasImage, hasNonImage } = snapshotClipboardFiles(e.clipboardData);
+            const hasFilePayload = hasFiles && (!hasImage || hasNonImage || paths.length > 0);
+            const plainText = e.clipboardData?.getData('text/plain') || '';
+            e.preventDefault();
+            e.stopPropagation();
+            if (plainText && !hasFilePayload) term?.paste(plainText);
+            else void pasteFromClipboard({ paths, hasFiles: hasFilePayload, text: plainText });
           } catch {}
         };
         const hostForPaste = container!;
-        hostForPaste.addEventListener('paste', onPasteEvent as any);
-        removePasteEventListener = () => { try { hostForPaste.removeEventListener('paste', onPasteEvent as any); } catch {} };
+        hostForPaste.addEventListener('paste', onPasteEvent, true);
+        removePasteEventListener = () => { try { hostForPaste.removeEventListener('paste', onPasteEvent, true); } catch {} };
 
       // 右键菜单：复制 / 粘贴
       const closeCtxMenu = () => { try { dlog('[adapter] ctxmenu.close'); } catch {}

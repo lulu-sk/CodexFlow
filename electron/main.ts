@@ -11,6 +11,7 @@ import { Worker } from 'node:worker_threads';
 import { ProxyAgent, setGlobalDispatcher, Agent } from 'undici';
 import { PTYManager, setTermDebug } from "./pty";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
+import { readWindowsClipboardFiles } from "./clipboardFiles";
 import { ScheduledMessageQueue } from "./scheduledMessages";
 import opentype from 'opentype.js';
 import iconv from 'iconv-lite';
@@ -6012,6 +6013,11 @@ ipcMain.handle('utils.readText', async () => {
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }
+});
+
+ipcMain.handle('utils.readClipboardFiles', () => {
+  if (process.platform !== "win32") return { ok: true, paths: [] };
+  return readWindowsClipboardFiles(clipboard, resolveSystemBinary(path.join("WindowsPowerShell", "v1.0", "powershell.exe")));
 });
 
 ipcMain.handle('utils.perfLog', async (_e, { text }: { text: string }) => {

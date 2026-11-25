@@ -3,8 +3,9 @@
 
 import { randomUUID } from "node:crypto";
 import type { Clipboard } from "electron";
+import { hasVirtualClipboardFiles } from "./clipboardFiles";
 
-type ClipboardPort = Pick<Clipboard, "availableFormats" | "readText" | "readHTML" | "readRTF" | "readImage" | "readBookmark" | "write" | "writeText">;
+type ClipboardPort = Pick<Clipboard, "availableFormats" | "has" | "readText" | "readHTML" | "readRTF" | "readImage" | "readBookmark" | "write" | "writeText">;
 type ClipboardSnapshot = Parameters<Clipboard["write"]>[0];
 type PasteResult = { ok: boolean; token?: string; error?: string };
 const RESTORABLE_FORMATS = new Set(["text/plain", "text/html", "text/rtf", "image/png", "image/bmp", "image/jpeg", "text/x-moz-url"]);
@@ -24,7 +25,8 @@ export class TerminalClipboardPasteManager {
     if (!id || !text || text.length > 4_000_000)
       return { ok: false, error: "invalid-paste" };
     try {
-      if (this.clipboard.availableFormats().some((format) => !RESTORABLE_FORMATS.has(format)))
+      if (this.clipboard.availableFormats().some((format) => !RESTORABLE_FORMATS.has(format))
+        || (process.platform === "win32" && hasVirtualClipboardFiles(this.clipboard)))
         return { ok: false, error: "clipboard-format-unavailable" };
       const snapshot: ClipboardSnapshot = {
         text: this.clipboard.readText(),

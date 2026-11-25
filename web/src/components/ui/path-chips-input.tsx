@@ -5,7 +5,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
-import { copyTextCrossPlatform } from "@/lib/clipboard";
+import { copyTextCrossPlatform, readClipboardFiles, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import AtCommandPalette, { type PaletteLevel } from "@/components/at-mention-new/AtCommandPalette";
 import type { AtCategoryId, AtItem, SearchScope } from "@/types/at";
@@ -645,8 +645,9 @@ export default function PathChipsInput({
   const [outsideDropDialog, setOutsideDropDialog] = useState<{
     open: boolean;
     outside: string[];
-    pending: { list: string[]; droppedFiles: File[] } | null;
+    pending: { list: string[]; droppedFiles: File[]; fromClipboard?: boolean } | null;
   }>({ open: false, outside: [], pending: null });
+  const [clipboardFileMessage, setClipboardFileMessage] = useState("");
   const [outsideDropApplying, setOutsideDropApplying] = useState(false);
   const [outsideDropDontWarnAgain, setOutsideDropDontWarnAgain] = useState(false);
 
@@ -986,9 +987,9 @@ export default function PathChipsInput({
 
   /**
    * 将拖拽到输入框的 Windows 路径转换为 Chip 并追加（包含目录判定、图片预览与去重）。
-   * 说明：该函数只处理已解析好的路径列表；DataTransfer 相关读取需在 onDrop 内完成。
+   * 只处理事件已提取的路径；剪贴板里的过期路径会被跳过并提示。
    */
-  const applyDroppedWinPaths = useCallback(async (list: string[], droppedFiles: File[]) => {
+  const applyDroppedWinPaths = useCallback(async (list: string[], droppedFiles: File[], fromClipboard?: boolean) => {
     try {
       if (!Array.isArray(list) || list.length === 0) return;
 
@@ -998,6 +999,10 @@ export default function PathChipsInput({
           try { return await probeWinPathKind(wp); } catch { return { kind: "unknown", exists: false, isDirectory: false, isFile: false }; }
         }));
       } catch {}
+
+      if (fromClipboard && !inputRef.current) return;
+      if (fromClipboard && list.some((_, i) => !probes[i]?.exists))
+        setClipboardFileMessage(t("common:files.clipboardPathUnavailable"));
 
       const current = readCurrentValueState();
       const existingKeys = new Set<string>();
@@ -1025,8 +1030,9 @@ export default function PathChipsInput({
           wslPath: paths.wslPath,
           fileName: labelBase,
         } as any);
-        return { wp, ...paths, isDir, isImage, labelBase, key };
+        return { wp, ...paths, isDir, isImage, labelBase, key, exists: probe?.exists };
       }).filter((it) => {
+        if (fromClipboard && !it.exists) return false;
         if (!it.key) return true;
         if (existingKeys.has(it.key)) return false;
         if (localKeys.has(it.key)) return false;
@@ -1086,14 +1092,30 @@ export default function PathChipsInput({
   /**
    * 打开“目录外资源提醒”弹窗，并缓存待处理的拖拽数据。
    */
-  const openOutsideDropConfirm = useCallback((args: { outside: string[]; list: string[]; droppedFiles: File[] }) => {
+  const openOutsideDropConfirm = useCallback((args: { outside: string[]; list: string[]; droppedFiles: File[]; fromClipboard?: boolean }) => {
     setOutsideDropDontWarnAgain(false);
     setOutsideDropDialog({
       open: true,
       outside: Array.isArray(args.outside) ? args.outside : [],
-      pending: { list: Array.isArray(args.list) ? args.list : [], droppedFiles: Array.isArray(args.droppedFiles) ? args.droppedFiles : [] },
+      pending: { list: args.list, droppedFiles: args.droppedFiles, fromClipboard: args.fromClipboard },
     });
   }, []);
+
+  /** 统一处理粘贴或拖入的文件路径，包括项目外文件确认。 */
+  const addTransferredPaths = async (list: string[], files: File[], fromClipboard?: boolean) => {
+    const paths = fromClipboard
+      ? list
+      : await Promise.all(list.map((entry) => entry.includes("%") ? preferExistingWinPathCandidate(entry) : entry));
+    if (!paths.length || (fromClipboard && !inputRef.current)) return;
+    if (warnOutsideProjectDrop !== false && winRoot) {
+      const outside = paths.filter((entry) => !isWinPathUnderRoot(entry, winRoot));
+      if (outside.length) {
+        openOutsideDropConfirm({ outside, list: paths, droppedFiles: files, fromClipboard });
+        return;
+      }
+    }
+    await applyDroppedWinPaths(paths, files, fromClipboard);
+  };
 
   /**
    * 关闭“目录外资源提醒”弹窗并清理待处理数据。
@@ -1382,11 +1404,34 @@ export default function PathChipsInput({
     });
   };
 
-  const onPaste = async (e: React.ClipboardEvent<any>) => {
+  /** 同步认领文件和图片粘贴，普通文本由输入框原生处理。 */
+  const onPaste = async (e: React.ClipboardEvent<HTMLInputElement | HTMLTextAreaElement>) => {
+    setClipboardFileMessage("");
     try {
-      const imgs = await extractImagesFromPasteEvent(e.nativeEvent as ClipboardEvent);
-      if (imgs.length === 0) return; // 非图片，走默认粘贴
+      const data = e.clipboardData;
+      const { paths, files, hasFiles, hasImage, hasNonImage } = snapshotClipboardFiles(data);
+      if (paths.length) {
+        e.preventDefault();
+        await addTransferredPaths(paths, files, true);
+        return;
+      }
+      if ((!hasImage && hasFiles) || hasNonImage || (!hasImage && !data?.getData("text/plain"))) {
+        if (hasFiles) e.preventDefault();
+        const result = await readClipboardFiles();
+        if (!inputRef.current) return;
+        if (result.ok && result.paths.length) {
+          await addTransferredPaths(result.paths, files, true);
+        } else if (!result.ok || hasFiles) {
+          setClipboardFileMessage(t(!result.ok && result.error === "read-failed"
+            ? "common:files.clipboardReadFailed"
+            : "common:files.clipboardPathUnavailable"));
+        }
+        return;
+      }
+      if (!hasImage) return;
       e.preventDefault();
+      const imgs = await extractImagesFromPasteEvent(e.nativeEvent as ClipboardEvent);
+      if (!imgs.length || !inputRef.current) return;
       // 先与现有 chips 基于 fingerprint 做去重：
       // - 若剪贴板图片与已有图片完全相同，则不再重复生成/保存
       // - 这样连续多次粘贴同一张图片也只会保留一份
@@ -1532,37 +1577,12 @@ export default function PathChipsInput({
 		            try { e.stopPropagation(); } catch {}
 		            const dt = e.dataTransfer;
 		            if (!dt) return;
-		            // 注意：DataTransfer 在异步 await 后可能被浏览器清理；此处先快照 FileList，确保后续可生成预览
-		            const droppedFiles = Array.from(dt.files || []);
-
-		            // 关键约束：拖拽图片应直接引用原始文件路径；仅“剪贴板粘贴图片”才需要落盘生成临时资源
-		            const listRaw = extractWinPathsFromDataTransfer(dt);
-		            const listBase = listRaw;
-	            // 可选增强：在原串与解码候选之间进行“存在性择优”，仅在包含 %xx 时尝试；其余保持原样
-	            let list: string[] = listBase;
-	            try {
-	              list = await Promise.all(listBase.map(async (wp) => {
-	                if (!/%[0-9a-fA-F]{2}/.test(String(wp))) return wp;
-	                try { return await preferExistingWinPathCandidate(wp); } catch { return wp; }
-	              }));
-	            } catch {}
-	            if (!list || list.length === 0) return;
-                // 目录外资源提醒：仅在存在项目根且开关开启时触发
-                try {
-                  if (warnOutsideProjectDrop !== false && winRoot) {
-                    const outside = list.filter((wp) => !isWinPathUnderRoot(wp, winRoot));
-                    if (outside.length > 0) {
-                      openOutsideDropConfirm({ outside, list, droppedFiles });
-                      return;
-                    }
-                  }
-                } catch {}
-
-                await applyDroppedWinPaths(list, droppedFiles);
+	            await addTransferredPaths(extractWinPathsFromDataTransfer(dt), Array.from(dt.files || []));
 		          } catch {}
 		        }}
 		        {...rest}
 	      >
+        {clipboardFileMessage && <div role="status" className="px-2 text-xs text-[var(--cf-text-secondary)]">{clipboardFileMessage}</div>}
         {/* 固定布局下，附件托盘在输入区内部滚动，避免多个附件改变外部终端尺寸。 */}
         <div
           ref={chipsRef}
@@ -1869,7 +1889,8 @@ export default function PathChipsInput({
                     if (outsideDropDontWarnAgain) {
                       try { await Promise.resolve(onWarnOutsideProjectDropChange?.(false)); } catch {}
                     }
-                    await applyDroppedWinPaths(outsideDropDialog.pending.list, outsideDropDialog.pending.droppedFiles);
+                    const { list, droppedFiles, fromClipboard } = outsideDropDialog.pending;
+                    await applyDroppedWinPaths(list, droppedFiles, fromClipboard);
                     closeOutsideDropConfirm();
                   } finally {
                     setOutsideDropApplying(false);

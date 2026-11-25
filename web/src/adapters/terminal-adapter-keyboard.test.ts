@@ -3,6 +3,7 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalAdapterAPI } from "./TerminalAdapter";
 import * as clipboard from "@/lib/clipboard";
+import type { TerminalMode } from "@/lib/shell";
 import { PROGRAM_STATUS_CAPABILITY_REPLY } from "@/lib/terminal-program-status";
 
 vi.mock("@/i18n/setup", () => ({
@@ -14,6 +15,7 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
   let adapter: TerminalAdapterAPI;
   let textarea: HTMLTextAreaElement;
   let providerId: string;
+  let terminalMode: TerminalMode;
   let outbound: string[];
 
   beforeAll(async () => {
@@ -34,10 +36,11 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     // jsdom 没有画布；保留真实 xterm 的按键处理与 onData 链路。
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     providerId = "codex";
+    terminalMode = "windows";
     outbound = [];
     const host = document.createElement("div");
     document.body.appendChild(host);
-    adapter = createTerminalAdapter({ getProviderId: () => providerId });
+    adapter = createTerminalAdapter({ getProviderId: () => providerId, getTerminalMode: () => terminalMode });
     adapter.mount(host);
     adapter.onData((data) => outbound.push(data));
     textarea = host.querySelector("textarea")!;
@@ -65,6 +68,34 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     adapter.write(text);
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
+
+  it.each([
+    ["windows", "'C:\\example\\录屏 01.mp4'"],
+    ["wsl", "'/mnt/c/example/录屏 01.mp4'"],
+  ] as const)("在 %s 终端粘贴引用路径，阻止文件名重复插入且不提交", async (mode, expected) => {
+    terminalMode = mode;
+    vi.spyOn(clipboard, "readClipboardFiles").mockResolvedValue({ ok: true, paths: ["C:\\example\\录屏 01.mp4"] });
+    const readText = vi.spyOn(clipboard, "readTextCrossPlatform").mockResolvedValue("录屏 01.mp4");
+    const key = pressKey("v", 86, { ctrlKey: true });
+    const paste = new Event("paste", { bubbles: true, cancelable: true });
+    Object.defineProperty(paste, "clipboardData", { value: { getData: () => "录屏 01.mp4" } });
+    textarea.dispatchEvent(paste);
+    await vi.waitFor(() => expect(outbound).toEqual([expected]));
+    expect(key.defaultPrevented).toBe(true);
+    expect(paste.defaultPrevented).toBe(true);
+    expect(readText).not.toHaveBeenCalled();
+  });
+
+  it("终端右键粘贴复用文件读取，文件列表为空时仍可粘贴普通文本", async () => {
+    const readFiles = vi.spyOn(clipboard, "readClipboardFiles").mockResolvedValue({ ok: true, paths: [] });
+    vi.spyOn(clipboard, "readTextCrossPlatform").mockResolvedValue("粘贴文本");
+    textarea.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    const paste = Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.paste");
+    expect(paste).toBeDefined();
+    paste!.click();
+    await vi.waitFor(() => expect(outbound).toEqual(["粘贴文本"]));
+    expect(readFiles).toHaveBeenCalledOnce();
+  });
 
   it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
     const before = adapter.getScreenRevision!();

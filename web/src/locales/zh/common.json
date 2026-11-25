@@ -37,6 +37,9 @@
     "copyFileNameWithExt": "复制文件名（含后缀）",
     "copyFolderName": "复制文件夹名称",
     "cannotOpenPath": "无法打开路径",
+    "clipboardReadFailed": "无法读取剪贴板中的文件，请重新复制后再试。",
+    "clipboardPathUnavailable": "剪贴板中有文件无法访问，请保存文件或重新复制后再试。",
+    "clipboardPathCannotPaste": "有文件路径含有当前终端无法安全粘贴的字符。",
     "image": "图片",
     "path": "路径",
     "rule": "规则",
@@ -45,7 +48,7 @@
   "dragDrop": {
     "outsideProject": {
       "title": "目录外资源提醒",
-      "desc": "检测到 {count} 个拖拽资源不在当前项目目录下，仍然要添加吗？",
+      "desc": "检测到 {count} 个资源不在当前项目目录下，仍然要添加吗？",
       "outsideListLabel": "目录外资源：",
       "dontWarnAgain": "不再提醒",
       "confirm": "仍然添加",

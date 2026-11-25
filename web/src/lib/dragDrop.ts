@@ -30,14 +30,14 @@ export interface WinPathProbeResult {
  * - 其次解析 text/uri-list 或 text/plain；
  * - 统一清理 file:/// 前缀与 URL 编码；
  */
-export function extractWinPathsFromDataTransfer(dt: DataTransfer | null): string[] {
+export function extractWinPathsFromDataTransfer(dt: DataTransfer | null, includePlainText = true): string[] {
   if (!dt) return [];
   const out: string[] = [];
   try {
     // 1) FileList（最可靠）
     const files = Array.from(dt.files || []);
     for (const f of files) {
-      const p = (f as any).path || (f as any).webkitRelativePath || "";
+      const p = (f as File & { path?: string }).path || (includePlainText ? f.webkitRelativePath : "");
       if (p && typeof p === "string") out.push(p);
     }
   } catch {}
@@ -55,7 +55,7 @@ export function extractWinPathsFromDataTransfer(dt: DataTransfer | null): string
   } catch {}
   try {
     // 3) text/plain（很多应用会拖入纯文本路径）
-    const plain = dt.getData("text/plain");
+    const plain = includePlainText ? dt.getData("text/plain") : "";
     if (plain && plain.trim()) {
       for (const seg of plain.split(/\r?\n/)) {
         const s = seg.trim();
@@ -71,7 +71,7 @@ export function extractWinPathsFromDataTransfer(dt: DataTransfer | null): string
     }
   } catch {}
   // 规范化 + 去重：统一分隔符、盘符大小写，移除多余结尾分隔符（保留盘符根如 C:\）
-  const uniq = Array.from(new Set(out.map((s) => normalizeForDedupe(String(s)))));
+  const uniq = Array.from(new Set(out.map((s) => includePlainText ? normalizeForDedupe(s) : s.replace(/\//g, "\\"))));
   return uniq;
 }
 

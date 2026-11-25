@@ -37,6 +37,9 @@
     "copyFileNameWithExt": "Copy filename (with extension)",
     "copyFolderName": "Copy folder name",
     "cannotOpenPath": "Unable to open path",
+    "clipboardReadFailed": "Could not read files from the clipboard. Copy them again and retry.",
+    "clipboardPathUnavailable": "Some clipboard files are unavailable. Save or copy the files again and retry.",
+    "clipboardPathCannotPaste": "A file path contains characters that cannot be safely pasted into this terminal.",
     "image": "Image",
     "path": "Path",
     "rule": "Rule",
@@ -45,7 +48,7 @@
   "dragDrop": {
     "outsideProject": {
       "title": "Outside project warning",
-      "desc": "Detected {count} dragged item(s) outside the current project directory. Add anyway?",
+      "desc": "Detected {count} item(s) outside the current project directory. Add anyway?",
       "outsideListLabel": "Outside items:",
       "dontWarnAgain": "Don't warn again",
       "confirm": "Add anyway",
