@@ -21,6 +21,6 @@ it("真实独立进程验证索引、分页、图片、恢复及追加的完整�
     const result = await promisify(execFile)(process.execPath, ["--test", outfile], { timeout: 30000, env: { ...process.env, CODEXFLOW_HISTORY_USER_DATA: directory, CODEXFLOW_HISTORY_TEST_WORKER: worker } }).catch((error) => {
       throw new Error(`${error.message}\n${error.stdout || ""}\n${error.stderr || ""}`);
     });
-    expect(result.stdout).toMatch(/pass 8|tests 8/);
+    expect(result.stdout).toMatch(/pass 9|tests 9/);
   } finally { await fs.rm(directory, { recursive: true, force: true }); }
 }, 40000);

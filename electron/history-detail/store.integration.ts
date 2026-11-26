@@ -218,6 +218,44 @@ describe("历史正文索引兼容", () => {
     }
   });
 
+  it("工具输出跳过一张图片时，仍按紧邻的文件名恢复其余图片", async () => {
+    const { directory, source, cache } = await fixture([]);
+    const names = ["first.png", "omitted.png", "last.png"];
+    const imagePaths = names.map((name) => path.join(directory, name));
+    const turnId = "image-turn";
+    const callId = "image-call";
+    const output = [
+      { type: "input_text", text: names[2] },
+      { type: "input_image", image_url: `data:image/png;base64,${PNG_OTHER}` },
+      { type: "input_text", text: names[0] },
+      { type: "input_image", image_url: `data:image/png;base64,${PNG}` },
+      { type: "input_text", text: names[1] },
+      { type: "input_text", text: "[tool preview limit reached: discarded 1 image]" },
+    ];
+    await fs.writeFile(source, [
+      { type: "event_msg", payload: { type: "task_started", turn_id: turnId } },
+      message("user", imagePaths.map((localPath) => `\`${localPath}\``).join("\n")),
+      { type: "response_item", payload: { type: "custom_tool_call", name: "exec", call_id: callId,
+        input: `Promise.allSettled(files.map(name => tools.view_image({path: dir + "/" + name})))` } },
+      ...imagePaths.map((localPath) => ({ type: "event_msg", payload: { type: "item_completed", turn_id: turnId,
+        item: { type: "ImageView", path: pathToFileURL(localPath).href } } })),
+      { type: "response_item", payload: { type: "custom_tool_call_output", call_id: callId, output } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n", "utf8");
+    for (const current of [createStore(cache, source), createStore(cache, source)]) {
+      await current.open();
+      const query = current.query({ filter: { input_text: true }, search: "", mode: "message" }, "capability");
+      const matches = [...query.inlineImages.matchesByTextItemKey.values()].flat();
+      assert.equal(matches.length, 3);
+      assert.ok(query.views.every((view) => view.message.role === "user"));
+      for (const [index, match] of matches.entries()) {
+        const resource = current.resource(new URL(match.image.src!).pathname.slice(1));
+        assert.equal(resource.localPath, imagePaths[index]);
+        assert.equal(resource.fallback?.pointer, [JSON.stringify(["payload", "output", "3", "image_url"]), undefined,
+          JSON.stringify(["payload", "output", "1", "image_url"])][index]);
+      }
+    }
+  });
+
   it("近邻用户记录后补图片与原图去重在冷打开、热打开均保持原解析结果", async () => {
     for (const existing of [false, true]) {
       for (const incoming of [PNG, PNG_OTHER, `data:image/png;base64,${PNG}`]) {
