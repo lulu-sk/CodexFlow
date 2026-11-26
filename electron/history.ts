@@ -609,7 +609,7 @@ type HistoryListCacheEntry = {
 };
 
 // 图片与查看事件重新配对后，旧缓存也需从会话重建。
-const PARSER_VERSION = 'v26';
+const PARSER_VERSION = 'v27';
 const CACHE_SCHEMA_VERSION = '3';
 
 /**
@@ -2806,13 +2806,28 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
         const src: any = (obj.type === 'response_item' && obj.payload) ? obj.payload : obj;
         const contentArr: MessageContent[] = [];
         try {
-          const outputItems = Array.isArray(src.output) ? src.output : [];
+          const outputItems: any[] = Array.isArray(src.output) ? src.output : [];
           const callId = String((src as any).call_id || '');
           const execImages = execImageCalls.get(callId);
           execImageCalls.delete(callId);
-          const imageCount = outputItems.filter(isCodexImageBlockLike).length;
-          // shortcut: 并行批次按静态输入数组顺序配图；日志提供输出路径后改用明确关联。
           const views = execImages?.views || [];
+          // 输出可能截断图片，紧邻的文件名只和本次调用中唯一的查看路径配对。
+          const pathsByLabel = new Map<string, string | null>();
+          for (const view of views) {
+            for (const label of [view.path, path.win32.basename(view.path)]) {
+              if (!pathsByLabel.has(label)) pathsByLabel.set(label, view.path);
+              else if (pathsByLabel.get(label) !== view.path) pathsByLabel.set(label, null);
+            }
+          }
+          const images = outputItems.flatMap((item, index) => {
+            if (!isCodexImageBlockLike(item)) return [];
+            const previous = outputItems[index - 1];
+            const label = previous?.type === 'input_text' && typeof previous.text === 'string'
+              ? previous.text.trim() : '';
+            return [{ item, namedPath: pathsByLabel.get(label) }];
+          });
+          const imageCount = images.length;
+          // 缺少明确的文件名时，只在顺序可确定的完整批次使用位置配对。
           const orderedPaths = execImages && !execImages.ambiguous && views.length === imageCount
             && (imageCount === 1 || (execImages.ordered && views.every((view) => view.index >= 0)
               && new Set(views.map((view) => view.index)).size === imageCount))
@@ -2821,14 +2836,12 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
           const legacyPaths = imagePathCandidatesByCallId.get(callId);
           const imagePaths = orderedPaths || ((!execImages || (!execImages.ambiguous && views.length === 0))
             && legacyPaths?.length === imageCount ? legacyPaths : undefined);
-          let imageIndex = 0;
-          for (const item of outputItems) {
-            const pathHint = imagePaths?.[imageIndex];
+          const positionalPaths = images.every(({ namedPath }, index) => !namedPath || namedPath === imagePaths?.[index])
+            ? imagePaths : undefined;
+          for (const [index, { item, namedPath }] of images.entries()) {
+            const pathHint = namedPath ?? positionalPaths?.[index];
             const imageItem = createCodexImageContent(item, pathHint);
-            if (imageItem) {
-              contentArr.push(imageItem);
-              imageIndex += 1;
-            }
+            if (imageItem) contentArr.push(imageItem);
           }
           imagePathCandidatesByCallId.delete(callId);
         } catch {}
