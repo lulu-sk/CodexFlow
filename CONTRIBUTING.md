@@ -72,7 +72,7 @@ Thank you for your interest in CodexFlow. Please read this guide to keep contrib
 
 - Create topic branches: `feat/*`, `fix/*`, etc. Don’t commit to `master`.
 - No force-push to protected branches. For your own PR branches, prefer `--force-with-lease` only when necessary (e.g., to add missing `-s`). Avoid history rewrites after review has started.
-- Prefer Squash & Merge unless preserving history is essential.
+- Merging: master only accepts linear history, so PRs are merged with Rebase and merge to keep each commit's message and DCO sign-off. Tidy your commits before opening a PR: one logical change per commit, each with a clear, signed-off message.
 
 ## PR Content & Self-check
 
