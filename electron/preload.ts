@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
-type OpenArgs = { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string> };
+type OpenArgs = { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexResumePrimaryCmd?: string };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
@@ -836,6 +836,10 @@ contextBridge.exposeInMainWorld('host', {
       return await ipcRenderer.invoke('codex.rateLimit');
     }
     ,
+    /** 在后台准备当前项目的 Ultrafast 清单。 */
+    warmUltrafastCatalog: async (args: { wslPath?: string; winPath?: string; enabling?: boolean; terminal?: string; distro?: string; startupCmd?: string; terminalProxyEnabled?: boolean }) => {
+      return await ipcRenderer.invoke('codex.warmUltrafastCatalog', args);
+    },
     listAuthBackups: async () => {
       return await ipcRenderer.invoke('codex.authBackups.list');
     },

@@ -7,6 +7,8 @@ import type {
   WslConptyBackend,
 } from "./wslConpty.js";
 
+export const FRONTEND_READY_FALLBACK_MS = 2_000;
+
 export type WslConptyHostCommand =
   | {
       type: "init";

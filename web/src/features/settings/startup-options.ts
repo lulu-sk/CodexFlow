@@ -9,17 +9,21 @@ import {
   normalizeCliCommandForCompare,
 } from "@/lib/providers/yolo";
 
-export type StartupOptionId = "claudeNonessentialTraffic" | "yolo";
+export type StartupOptionId = "claudeNonessentialTraffic" | "yolo" | "codexUltrafast";
 export type StartupOptionValues = Partial<Record<StartupOptionId, boolean>>;
 export type StartupOptions = { values: StartupOptionValues; confirmed: Set<string>; applyYoloToExisting: boolean };
 
-/** 兼容旧引导记录和现有授权，只列出尚未确认的设置。 */
+/**
+ * 兼容旧引导记录和现有授权，只列出尚未确认的设置。
+ * Ultrafast 菜单只在当前 Codex 环境适用时询问，默认不勾选。
+ */
 export function getStartupOptions(
   confirmedIds: readonly string[],
   legacy: OnboardingSettings | undefined,
   items: ProviderItem[],
   claudeNonessentialTraffic: boolean,
   defaultYoloForNewEngines?: boolean,
+  codexUltrafastAvailable = false,
 ): StartupOptions {
   const confirmed = new Set(confirmedIds);
   const hasExistingYolo = isAnyBuiltInYoloPresetEnabled(items);
@@ -36,6 +40,7 @@ export function getStartupOptions(
       return defaultCmd && current && current !== defaultCmd;
     });
   }
+  if (codexUltrafastAvailable && !confirmed.has("codexUltrafast")) values.codexUltrafast = false;
   return { values, confirmed, applyYoloToExisting };
 }
 

@@ -237,6 +237,7 @@ type PtyPendingWindowsStartupState = {
   attempt: NodeJS.Immediate | null;
   startupNotice: string;
   startupCmd: string;
+  selectStartupCmd?: () => string;
   mode: "windows" | "pwsh" | "cmd";
   frontendReady: boolean;
 };
@@ -424,7 +425,7 @@ export class PTYManager {
   /** 登记 Windows 原生终端的启动命令，等待 xterm 双向连接稳定后执行。 */
   private queuePendingWindowsStartup(
     id: string,
-    state: Pick<PtyPendingWindowsStartupState, "startupNotice" | "startupCmd" | "mode">,
+    state: Pick<PtyPendingWindowsStartupState, "startupNotice" | "startupCmd" | "selectStartupCmd" | "mode">,
   ): void {
     if (!state.startupNotice && !state.startupCmd)
       return;
@@ -467,7 +468,7 @@ export class PTYManager {
       }
       if (!current.startupCmd)
         return;
-      proc.write(`${current.startupCmd}\r`);
+      proc.write(`${current.selectStartupCmd?.() ?? current.startupCmd}\r`);
       dlog(`[pty] startupCmd executed source=${source} id=${id} shell=${current.mode}`);
     });
     try { pending.attempt.unref(); } catch {}
@@ -523,6 +524,7 @@ export class PTYManager {
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
+    prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => () => string;
   }): Promise<PtyOpenResult> {
     const distro = opts.distro || 'Ubuntu-22.04';
     const wslPath = opts.wslPath || '~';
@@ -531,6 +533,7 @@ export class PTYManager {
     const rows = opts.rows || 24;
     let startupCmd = opts.startupCmd || '';
     const preferBundledConpty = String(opts.env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
+    let selectStartupCmd: (() => string) | undefined;
     let startupNotice = "";
     let fallbackReason: string | undefined;
 
@@ -574,6 +577,7 @@ export class PTYManager {
       // 在非 Windows 环境使用本地 shell 便于开发调试
       const shell = process.env.SHELL || '/bin/bash';
       const args: string[] = [];
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
       proc = pty.spawn(shell, args, {
         name: 'xterm-256color',
         cols,
@@ -587,6 +591,7 @@ export class PTYManager {
       const shell = resolved.command;
       const args: string[] = termMode === 'cmd' ? ['/d', '/v:off'] : ['-NoLogo'];
       const cwd = winPath && winPath.trim().length > 0 ? winPath : undefined;
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
       proc = this.spawnWindowsPty(shell, args, {
         name: 'xterm-256color',
         cols,
@@ -615,6 +620,7 @@ export class PTYManager {
           .filter((key) => terminalProxyEnabled || !blockedProxyKeys.has(key.toLowerCase()));
         if (keys.length > 0) env.WSLENV = appendWslEnv(env.WSLENV, keys);
       }
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
       try {
         const wslPty = await spawnIsolatedWslConpty({
           file: shell,
@@ -635,6 +641,7 @@ export class PTYManager {
         env = await prepareEnvironment(await refreshWindowsEnvironment({ ...(opts.baseEnvironment ?? process.env) }), 'windows');
         const resolved = await resolveWindowsShell('windows');
         termMode = 'windows';
+        selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
         fallbackReason = 'wsl_spawn_failed';
         startupNotice = `CodexFlow: WSL 环境不可用，已切换到 PowerShell。${error?.message ? ` (${String(error.message)})` : ""}\r\n`;
         proc = this.spawnWindowsPty(resolved.command, ['-NoLogo'], {
@@ -671,6 +678,7 @@ export class PTYManager {
         this.queuePendingWindowsStartup(id, {
           startupNotice,
           startupCmd,
+          selectStartupCmd,
           mode,
         });
       } else {
@@ -682,17 +690,18 @@ export class PTYManager {
           }
           if (!startupCmd) return;
           if (isWin) {
-            const command = `bash -lc ${bashSingleQuote(startupCmd)}\r`;
-            const frontendAwarePty = p as IPty & { writeWhenFrontendReady?: (data: string) => void };
+            /** WSL 宿主就绪前只保存命令选择器，写入时才选择清单。 */
+            const command = () => `bash -lc ${bashSingleQuote(selectStartupCmd?.() ?? startupCmd)}\r`;
+            const frontendAwarePty = p as IPty & { writeWhenFrontendReady?: (data: string | (() => string)) => void };
             if (typeof frontendAwarePty.writeWhenFrontendReady === 'function') {
-              frontendAwarePty.writeWhenFrontendReady(command);
+              frontendAwarePty.writeWhenFrontendReady(selectStartupCmd ? command : command());
               dlog(`[pty] startupCmd queued until frontend ready (wsl) id=${id}`);
             } else {
-              p.write(command);
+              p.write(command());
               dlog(`[pty] startupCmd executed (wsl-conpty) id=${id}`);
             }
           } else {
-            p.write(`${startupCmd}\r`);
+            p.write(`${selectStartupCmd?.() ?? startupCmd}\r`);
             dlog(`[pty] startupCmd executed (posix) id=${id}`);
           }
         });

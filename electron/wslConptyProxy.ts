@@ -9,9 +9,10 @@ import type {
   WslConptyBackend,
   WslConptyOptions,
 } from "./wslConpty.js";
-import type {
-  WslConptyHostCommand,
-  WslConptyHostEvent,
+import {
+  FRONTEND_READY_FALLBACK_MS,
+  type WslConptyHostCommand,
+  type WslConptyHostEvent,
 } from "./wslConptyProtocol.js";
 
 const WSL_HOST_START_TIMEOUT_MS = 10_000;
@@ -69,6 +70,9 @@ export class IsolatedWslConptyPty implements IPty {
   private currentRows: number;
   private currentProcess = "wsl.exe";
   private flowControl = false;
+  private frontendReady = false;
+  private pendingStartup?: { select: () => string; timer: NodeJS.Timeout };
+  private frontendReadyTimeoutMs = FRONTEND_READY_FALLBACK_MS;
 
   public backend: WslConptyBackend = "bundled";
   public fallbackReason?: string;
@@ -89,6 +93,7 @@ export class IsolatedWslConptyPty implements IPty {
 
   /** 启动工具进程内的 WSL ConPTY，并等待其返回元数据。 */
   public initialize(options: WslConptyOptions): Promise<void> {
+    this.frontendReadyTimeoutMs = Math.max(0, Math.floor(options.frontendReadyTimeoutMs ?? FRONTEND_READY_FALLBACK_MS));
     return new Promise((resolve, reject) => {
       this.initResolve = resolve;
       this.initReject = reject;
@@ -178,13 +183,39 @@ export class IsolatedWslConptyPty implements IPty {
   }
 
   /** 等待前端完成绑定后，在工具进程内写入自动启动命令。 */
-  public writeWhenFrontendReady(data: string): void {
-    this.postCommand({ type: "write-when-ready", data });
+  public writeWhenFrontendReady(data: string | (() => string)): void {
+    if (typeof data === "string" || this.frontendReady) {
+      this.postCommand({ type: "write-when-ready", data: typeof data === "string" ? data : data() });
+      return;
+    }
+    this.clearPendingStartup();
+    const timer = setTimeout(() => {
+      this.frontendReady = true;
+      this.postCommand({ type: "frontend-ready" });
+      this.flushPendingStartup();
+    }, this.frontendReadyTimeoutMs);
+    timer.unref();
+    this.pendingStartup = { select: data, timer };
   }
 
   /** 通知工具进程前端已绑定，并同步当前终端主题色。 */
   public markFrontendReady(colors?: Partial<TerminalPaletteColors>): void {
+    this.frontendReady = true;
     this.postCommand({ type: "frontend-ready", colors });
+    this.flushPendingStartup();
+  }
+
+  /** 释放一次待发送命令，并清理就绪兜底。 */
+  private flushPendingStartup(): void {
+    const pending = this.pendingStartup;
+    this.clearPendingStartup();
+    if (pending) this.postCommand({ type: "write-when-ready", data: pending.select() });
+  }
+
+  /** 关闭终端时丢弃尚未发送的命令。 */
+  private clearPendingStartup(): void {
+    if (this.pendingStartup) clearTimeout(this.pendingStartup.timer);
+    this.pendingStartup = undefined;
   }
 
   /** 调整工具进程内 WSL PTY 的字符尺寸。 */
@@ -201,6 +232,7 @@ export class IsolatedWslConptyPty implements IPty {
 
   /** 关闭工具进程内的 WSL PTY。 */
   public kill(signal?: string): void {
+    this.clearPendingStartup();
     this.postCommand({ type: "kill", signal });
     this.scheduleHostTermination();
   }
@@ -280,6 +312,7 @@ export class IsolatedWslConptyPty implements IPty {
     if (this.exited)
       return;
     this.exited = true;
+    this.clearPendingStartup();
     this.pendingExit = event;
     for (const listener of this.exitListeners)
       listener(event);

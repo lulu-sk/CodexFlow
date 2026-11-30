@@ -9,13 +9,14 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ProxyAgent, setGlobalDispatcher, Agent } from 'undici';
-import { PTYManager, setTermDebug } from "./pty";
+import { PTYManager, setTermDebug, stripTerminalProxyEnvironment } from "./pty";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
 import { readWindowsClipboardFiles } from "./clipboardFiles";
 import { ScheduledMessageQueue } from "./scheduledMessages";
 import opentype from 'opentype.js';
 import iconv from 'iconv-lite';
 import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index";
+import type { Project } from "./projects.fast";
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
@@ -88,6 +89,7 @@ import type { CodexStateCleanupResult } from "./codexStateCleanup";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
+import { clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
 import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
 import { refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
@@ -2987,6 +2989,7 @@ if (!gotLock) {
       // 一次性迁移：旧版 settings.json 中的 codexTraceEnabled -> debug.config.jsonc.codex.tuiTrace
       try {
         const s = settings.getSettings() as any;
+        if (s.codexUltrafastMenu === true) setImmediate(() => void warmConfiguredCodexUltrafastCatalog({}, s));
         if (Object.prototype.hasOwnProperty.call(s, 'codexTraceEnabled')) {
           const wanted = !!s.codexTraceEnabled;
           const cur = getDebugConfig();
@@ -3219,8 +3222,9 @@ function setupAppMenu() {
 // -------- IPC: PTY bridge (I/O only) --------
 ipcMain.handle('pty:open', async (_event, args: {
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
+  codexResumePrimaryCmd?: string;
 }) => {
-  // 中文说明：打开 PTY 是标签页点击热路径；这里不做 WSL 枚举/CLI 检测，直接按请求环境启动。
+  // 直接按请求环境启动，Codex 只读取已在后台准备好的清单。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
   const requestedDistro = String(args?.distro || "").trim();
   // Antigravity 启用 API Key 时由主进程注入，Key 不经过渲染进程。
@@ -3231,6 +3235,8 @@ ipcMain.handle('pty:open', async (_event, args: {
   });
   const isClaude = launch.env?.CLAUDE_CODEXFLOW_PROVIDER_ID === "claude" && !!launch.startupCmd.trim();
   const cfg = isClaude ? settings.getSettings() : undefined;
+  const codexUltrafast = !isClaude && launch.env?.CODEXFLOW_NOTIFY_PROVIDER_ID === "codex" && !!launch.startupCmd.trim()
+    && settings.getSettings().codexUltrafastMenu === true;
   const opened = await ptyManager.openWSLConsole({
     terminal: requestedTerminal,
     distro: requestedDistro,
@@ -3246,6 +3252,12 @@ ipcMain.handle('pty:open', async (_event, args: {
       network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
       resolveSystemProxy: resolveSystemProxySpec,
     }) : undefined,
+    prepareStartupCommand: codexUltrafast ? (terminal, env) => {
+      const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
+      return prepareCodexUltrafastStartupCommand({
+        terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
+      }, args?.codexResumePrimaryCmd);
+    } : undefined,
   });
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
@@ -7727,6 +7739,40 @@ ipcMain.handle("codex.accountInfo", async () => {
   }
 });
 
+/** 在应用启动、切换项目或首次保存开关时提前准备清单。 */
+async function warmConfiguredCodexUltrafastCatalog(args: {
+  wslPath?: string; winPath?: string; enabling?: boolean; terminal?: TerminalMode; distro?: string; startupCmd?: string;
+  terminalProxyEnabled?: boolean;
+} = {}, loadedSettings?: AppSettings): Promise<boolean> {
+  try {
+    const cfg = loadedSettings ?? settings.getSettings();
+    const enabling = args?.enabling === true;
+    if (cfg.codexUltrafastMenu !== true && !enabling) return false;
+    const saved = resolveProviderRuntimeEnvFromSettings(cfg, "codex");
+    const terminal = enabling && args.terminal ? normalizeTerminal(args.terminal) : saved.terminal;
+    const distro = enabling && typeof args.distro === "string" ? args.distro.trim() : saved.distro;
+    const wsl = process.platform === "win32" && terminal === "wsl";
+    let cwd = process.platform !== "win32" ? process.cwd() : wsl ? args.wslPath : args.winPath;
+    if (!cwd && !args.winPath && !args.wslPath) {
+      let recent: Project | undefined;
+      for (const project of projects.listProjectsFromStore()) {
+        if ((wsl ? project.wslPath : project.winPath) && (project.lastOpenedAt ?? 0) > (recent?.lastOpenedAt ?? 0)) recent = project;
+      }
+      cwd = wsl ? recent?.wslPath : recent?.winPath;
+    }
+    if (typeof cwd !== "string" || !(wsl ? path.posix : path).isAbsolute(cwd)) return false;
+    const inherited = process.platform === "win32" && !wsl ? await refreshWindowsEnvironment(process.env) : process.env;
+    const proxyEnabled = enabling && typeof args.terminalProxyEnabled === "boolean" ? args.terminalProxyEnabled : cfg.network?.terminalProxyEnabled !== false;
+    const env = proxyEnabled ? inherited : stripTerminalProxyEnvironment(inherited as Record<string, string>);
+    if (settings.getSettings().codexUltrafastMenu !== true && !enabling) return false;
+    return await warmCodexUltrafastCatalog({
+      terminal, distro, cwd, env,
+      startupCmd: enabling && typeof args.startupCmd === "string" ? args.startupCmd : resolveProviderStartupCmdFromSettings(cfg, "codex"),
+    });
+  } catch { return false; }
+}
+ipcMain.handle("codex.warmUltrafastCatalog", (_e, args: Parameters<typeof warmConfiguredCodexUltrafastCatalog>[0]) => warmConfiguredCodexUltrafastCatalog(args));
+
 ipcMain.handle("codex.authBackups.list", async () => {
   try {
     const runtime = resolveCodexBridgeTarget();
@@ -8022,6 +8068,7 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
   })();
 
   const next = settings.updateSettings(cleanPartial || {});
+  if (cleanPartial?.codexUltrafastMenu === false) clearCodexUltrafastCatalogCache();
   const nextClaudeAgentHistory = !!(next as any)?.claudeCode?.readAgentHistory;
   const nextCodexAccountRecordEnabled = !!(next as any)?.codexAccount?.recordEnabled;
   try {

@@ -8,7 +8,7 @@ import type {
   IWindowsPtyForkOptions,
 } from "node-pty";
 
-const FRONTEND_READY_FALLBACK_MS = 2_000;
+import { FRONTEND_READY_FALLBACK_MS } from "./wslConptyProtocol.js";
 const PAUSED_FRONTEND_OUTPUT_MAX_CHARS = 200_000;
 const DEFAULT_TERMINAL_COLORS: TerminalPaletteColors = {
   foreground: "#CCCCCC",

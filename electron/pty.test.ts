@@ -249,12 +249,14 @@ describe('PTYManager', () => {
     spawn.mockReset();
     spawn.mockReturnValue(proc as any);
 
-    const opened = await manager.openWSLConsole({ terminal: 'pwsh', startupCmd: 'codex --yolo' });
+    const select = vi.fn(() => 'codex --yolo');
+    const opened = await manager.openWSLConsole({ terminal: 'pwsh', startupCmd: 'codex', prepareStartupCommand: () => select });
     manager.pause(opened.id);
     manager.ready(opened.id);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(proc.write).not.toHaveBeenCalled();
+    expect(select).not.toHaveBeenCalled();
     manager.resume(opened.id);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(proc.write).toHaveBeenCalledTimes(1);

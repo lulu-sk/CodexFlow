@@ -548,6 +548,8 @@ type ResumeStrategy = 'legacy-only' | 'experimental_resume' | 'resume+fallback' 
 type ResumeStartup = {
   providerId: HistorySession["providerId"];
   startupCmd: string;
+  /** Codex 的现代恢复命令，主进程只为这一段补充模型清单。 */
+  codexResumePrimaryCmd?: string;
   session?: HistorySession;
   /** 用于日志/调试展示的“恢复目标”标识（路径 / sessionId / latest 等）。 */
   resumeLabel: string;

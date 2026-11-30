@@ -140,6 +140,29 @@ describe("IsolatedWslConptyPty", () => {
     expect(host.kill).toHaveBeenCalledTimes(1);
   });
 
+  it.each(["ready", "timeout", "closed"] as const)("延后选择 WSL 启动命令，处理 %s", async (action) => {
+    vi.useFakeTimers();
+    try {
+      const host = createFakeHost();
+      const terminalPromise = spawnIsolatedWslConpty({ ...createOptions(), frontendReadyTimeoutMs: 10 }, createFork(host));
+      vi.runAllTicks();
+      const terminal = await terminalPromise;
+      const select = vi.fn(() => "codex\r");
+      terminal.writeWhenFrontendReady(select);
+      expect(select).not.toHaveBeenCalled();
+      if (action === "ready") terminal.markFrontendReady({ foreground: "#CCCCCC", background: "#0C0C0C" });
+      if (action === "closed") terminal.kill();
+      await vi.advanceTimersByTimeAsync(10);
+      terminal.markFrontendReady();
+      expect(select).toHaveBeenCalledTimes(action === "closed" ? 0 : 1);
+      expect(host.posted.filter(command => command.type === "write-when-ready")).toEqual(
+        action === "closed" ? [] : [{ type: "write-when-ready", data: "codex\r" }],
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("PTY 未返回退出事件时应超时强制回收工具进程", async () => {
     vi.useFakeTimers();
     try {

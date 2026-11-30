@@ -107,6 +107,8 @@ export type AppSettings = {
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
   defaultYoloForNewEngines?: boolean;
+  /** 是否为使用 CLI 内置模型清单的第三方服务补上 /ultrafast 菜单。 */
+  codexUltrafastMenu?: boolean;
   historyRoot: string;
   sendMode?: 'write_only' | 'write_and_enter';
   messageSendShortcut?: MessageSendShortcut;
@@ -476,7 +478,7 @@ export type HistoryMessage = {
 
 // ---- Host API 声明 ----
 export interface PtyAPI {
-  openWSLConsole(args: { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string> }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
+  openWSLConsole(args: { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexResumePrimaryCmd?: string }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
   write(id: string, data: string): void;
@@ -1139,6 +1141,11 @@ export type GrokUsageSnapshot = {
 export interface CodexAPI {
   getAccountInfo(): Promise<{ ok: boolean; info?: CodexAccountInfo; error?: string }>;
   getRateLimit(): Promise<{ ok: boolean; snapshot?: CodexRateLimitSnapshot; error?: string }>;
+  /** 在后台准备当前项目的 Ultrafast 清单。 */
+  warmUltrafastCatalog(args: {
+    wslPath?: string; winPath?: string; enabling?: boolean; terminal?: string; distro?: string; startupCmd?: string;
+    terminalProxyEnabled?: boolean;
+  }): Promise<boolean>;
   listAuthBackups(): Promise<{ ok: boolean; items?: CodexAuthBackupItem[]; error?: string }>;
   applyAuthBackup(args: { id: string }): Promise<{ ok: boolean; error?: string }>;
   deleteAuthBackup(args: { id: string }): Promise<{ ok: boolean; error?: string }>;
