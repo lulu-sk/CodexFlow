@@ -66,7 +66,7 @@ Thank you for your interest in CodexFlow. Please read this guide to keep contrib
 - All commits must be signed off to affirm the Developer Certificate of Origin.
 - Use: `git commit -s -m "feat: add foo"`.
 - If you forgot: `git commit --amend -s` and force-push the branch.
-- Enforcement: the repository installs the DCO GitHub App; PRs without valid sign-offs will be blocked by checks.
+- Enforcement: DCO checks are enabled; a PR is blocked if any of its commits lacks a valid sign-off.
 
 ## Branching & Merging Rules
 

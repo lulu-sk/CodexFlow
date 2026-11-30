@@ -69,7 +69,7 @@
 - 所有提交需签署开发者原始证明（Developer Certificate of Origin）。
 - 命令：`git commit -s -m "feat: add foo"`。
 - 如忘记签署：`git commit --amend -s` 后强推分支。
-- 执行方式：仓库将安装 DCO GitHub App，PR 若缺少有效签署会被校验阻断。
+- 执行方式：仓库已启用 DCO 检查，PR 中任一提交缺少有效签署都会被拦下。
 
 ## 分支与合并规则
 
