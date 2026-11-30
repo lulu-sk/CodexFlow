@@ -50,7 +50,7 @@ describe("extractTaggedPrefix", () => {
   });
 
   it("继续识别带路径的 AGENTS.md instructions 头", () => {
-    const src = "# AGENTS.md instructions for G:\\Projects\\Demo\n\n<INSTRUCTIONS>\n规则内容\n</INSTRUCTIONS>\n剩余内容";
+    const src = "# AGENTS.md instructions for E:\\Workspace\\Demo\n\n<INSTRUCTIONS>\n规则内容\n</INSTRUCTIONS>\n剩余内容";
     const res = extractTaggedPrefix(src);
 
     expect(res.rest).toBe("剩余内容");

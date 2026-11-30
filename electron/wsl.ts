@@ -427,7 +427,7 @@ export async function getDefaultRootsAsync(): Promise<string[]> {
     const winCodex = path.join(os.homedir(), '.codex');
     roots.push(winCodex);
     roots.push(path.join(os.homedir(), 'code'));
-    // 允许通过环境变量注入额外扫描根（分隔符 ; 或 :），例如：CODEX_EXTRA_ROOTS=G:\\Projects;D:\\Workspaces
+    // 允许通过环境变量注入额外扫描根（分隔符 ; 或 :），例如：CODEX_EXTRA_ROOTS=E:\\Code;D:\\Workspaces
     try {
       const extra = String((process as any).env.CODEX_EXTRA_ROOTS || '').trim();
       if (extra) {

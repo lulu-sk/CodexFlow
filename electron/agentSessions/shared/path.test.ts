@@ -52,7 +52,7 @@ describe("dirKeyFromCwd", () => {
   });
 
   it("将正斜杠 Windows 项目路径规范化为 /mnt/<drive> 子目录", () => {
-    expect(dirKeyFromCwd("J:/Projects/Projects/example")).toBe("/mnt/j/projects/projects/example");
+    expect(dirKeyFromCwd("F:/Workspace/Workspace/example")).toBe("/mnt/f/workspace/workspace/example");
   });
 });
 
@@ -64,12 +64,12 @@ describe("pathMatchesDirKeyScope", () => {
   });
 
   it("普通项目目录仍允许匹配子目录", () => {
-    expect(pathMatchesDirKeyScope("/mnt/g/projects/demo/src", "/mnt/g/projects/demo")).toBe(true);
+    expect(pathMatchesDirKeyScope("/mnt/e/workspace/demo/src", "/mnt/e/workspace/demo")).toBe(true);
   });
 
   it("批量匹配可复用已规范化的路径", () => {
-    const candidate = normalizeDirKeyScopeValue("G:\\Projects\\Demo\\src");
-    const scope = normalizeDirKeyScopeValue("/mnt/g/projects/demo");
+    const candidate = normalizeDirKeyScopeValue("E:\\Workspace\\Demo\\src");
+    const scope = normalizeDirKeyScopeValue("/mnt/e/workspace/demo");
 
     expect(pathMatchesNormalizedDirKeyScope(candidate, scope)).toBe(true);
   });

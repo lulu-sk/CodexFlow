@@ -198,15 +198,15 @@ describe("parseAntigravitySessionFile", () => {
         stepType: 14,
         contentField: 19,
         text: "summary preview",
-        metadataText: "cwd: J:/Projects/Projects/example",
+        metadataText: "cwd: F:/Workspace/Workspace/example",
       },
     ]);
     const stat = await fs.promises.stat(fp);
 
     const details = await parseAntigravitySessionFile(fp, stat, { summaryOnly: true });
 
-    expect(details.cwd).toBe("J:/Projects/Projects/example");
-    expect(details.dirKey).toBe("/mnt/j/projects/projects/example");
+    expect(details.cwd).toBe("F:/Workspace/Workspace/example");
+    expect(details.dirKey).toBe("/mnt/f/workspace/workspace/example");
     expect(details.messages).toHaveLength(0);
   });
 
@@ -246,15 +246,15 @@ describe("parseAntigravitySessionFile", () => {
         idx: 2,
         stepType: 15,
         contentField: 20,
-        text: "{\"DirectoryPath\":\"J:\\\\Projects\\\\Projects\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}",
+        text: "{\"DirectoryPath\":\"F:\\\\Workspace\\\\Workspace\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}",
       },
     ]);
     const stat = await fs.promises.stat(fp);
 
     const details = await parseAntigravitySessionFile(fp, stat, { summaryOnly: true });
 
-    expect(details.cwd).toBe("J:\\Projects\\Projects\\sample");
-    expect(details.dirKey).toBe("/mnt/j/projects/projects/sample");
+    expect(details.cwd).toBe("F:\\Workspace\\Workspace\\sample");
+    expect(details.dirKey).toBe("/mnt/f/workspace/workspace/sample");
   });
 
   it("能把 Antigravity 内部 file URI 解码成真实工作区，避免中文路径乱码和盘符错位", async () => {
@@ -267,8 +267,8 @@ describe("parseAntigravitySessionFile", () => {
         texts: [
           "绘画测试",
           "C:\\Users\\tester\\.gemini\\antigravity-cli\\skills",
-          "J:/Projects/Projects/杂项",
-          "file:///J:/Projects/Projects/%E6%9D%82%E9%A1%B9",
+          "F:/Workspace/Workspace/杂项",
+          "file:///F:/Workspace/Workspace/%E6%9D%82%E9%A1%B9",
         ],
       },
     ]);
@@ -276,8 +276,8 @@ describe("parseAntigravitySessionFile", () => {
 
     const details = await parseAntigravitySessionFile(fp, stat, { summaryOnly: true });
 
-    expect(details.cwd).toBe("J:/Projects/Projects/杂项");
-    expect(details.dirKey).toBe("/mnt/j/projects/projects/杂项");
+    expect(details.cwd).toBe("F:/Workspace/Workspace/杂项");
+    expect(details.dirKey).toBe("/mnt/f/workspace/workspace/杂项");
   });
 
   it("SQLite 中没有可靠 cwd 时使用 Antigravity history.jsonl 的 workspace 兜底", async () => {
@@ -289,7 +289,7 @@ describe("parseAntigravitySessionFile", () => {
     const timestamp = Date.now();
     await fs.promises.writeFile(
       path.join(dir, "history.jsonl"),
-      JSON.stringify({ display: "绘画测试", timestamp, workspace: "J:\\Projects\\Projects\\杂项" }) + "\n",
+      JSON.stringify({ display: "绘画测试", timestamp, workspace: "F:\\Workspace\\Workspace\\杂项" }) + "\n",
       "utf8",
     );
     mockSqliteState.dbByPath.set(fp, {
@@ -311,12 +311,12 @@ describe("parseAntigravitySessionFile", () => {
 
     const details = await parseAntigravitySessionFile(fp, stat, { summaryOnly: true });
 
-    expect(details.cwd).toBe("J:\\Projects\\Projects\\杂项");
-    expect(details.dirKey).toBe("/mnt/j/projects/projects/杂项");
+    expect(details.cwd).toBe("F:\\Workspace\\Workspace\\杂项");
+    expect(details.dirKey).toBe("/mnt/f/workspace/workspace/杂项");
   });
 
   it("planner 响应优先选择自然语言正文，不把工具载荷乱码当助手输出", async () => {
-    const damagedToolPayload = "\u0001c9dgrkq3\u0000list_dir\uFFFD{\"DirectoryPath\":\"J:\\\\Projects\\\\Projects\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}\u0004\u001F\uFFFDlist_dir";
+    const damagedToolPayload = "\u0001c9dgrkq3\u0000list_dir\uFFFD{\"DirectoryPath\":\"F:\\\\Workspace\\\\Workspace\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}\u0004\u001F\uFFFDlist_dir";
     const normalReply = "您好！我已成功连接到工作区 sample。";
     const fp = await createSessionDb([
       { idx: 1, stepType: 14, contentField: 19, text: "CESHI" },
@@ -379,7 +379,7 @@ describe("parseAntigravitySessionFile", () => {
   });
 
   it("只有工具载荷乱码时显示清理后的工具摘要", async () => {
-    const damagedToolPayload = "\u0001c9dgrkq3\u0000list_dir\uFFFD{\"DirectoryPath\":\"J:\\\\Projects\\\\Projects\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}\u0004\u001F\uFFFDlist_dir";
+    const damagedToolPayload = "\u0001c9dgrkq3\u0000list_dir\uFFFD{\"DirectoryPath\":\"F:\\\\Workspace\\\\Workspace\\\\sample\",\"toolAction\":\"Listing workspace directory\",\"toolSummary\":\"Workspace analysis\"}\u0004\u001F\uFFFDlist_dir";
     const fp = await createSessionDb([
       { idx: 1, stepType: 14, contentField: 19, text: "CESHI" },
       { idx: 2, stepType: 15, contentField: 20, text: damagedToolPayload },
@@ -393,7 +393,7 @@ describe("parseAntigravitySessionFile", () => {
       .join("\n");
 
     expect(toolText).toContain("list_dir");
-    expect(toolText).toContain("DirectoryPath: J:\\Projects\\Projects\\sample");
+    expect(toolText).toContain("DirectoryPath: F:\\Workspace\\Workspace\\sample");
     expect(toolText).toContain("toolAction: Listing workspace directory");
     expect(toolText).not.toContain("\uFFFD");
   });
