@@ -12,7 +12,7 @@ CodexFlow 用 hook 判断“本轮代理是否完成”，核心目标不是判�
 
 ### 当前可用 hook
 
-本地源码 `G:\Projects\OpenAICodex\codex\codex-rs\hooks\src\lib.rs` 列出的事件：
+Codex 仓库的 `codex-rs/hooks/src/lib.rs` 列出的事件：
 
 - `PreToolUse`
 - `PermissionRequest`
@@ -62,7 +62,7 @@ CodexFlow 采用保守阈值：
 
 ### 常见 hook
 
-本地 `G:\Projects\claude-code\plugins\plugin-dev\skills\hook-development\SKILL.md` 与校验脚本列出核心事件：
+Claude Code 仓库的 `plugins/plugin-dev/skills/hook-development/SKILL.md` 与校验脚本列出核心事件：
 
 - `PreToolUse`
 - `PostToolUse`
@@ -84,7 +84,7 @@ CodexFlow 当前 Claude 逻辑写 `Stop` hook 并监听 JSONL，是正确方向�
 
 ### 当前可用 hook
 
-本地 `G:\Projects\gemini-cli\docs\hooks\reference.md` 中包含：
+Gemini CLI 仓库的 `docs/hooks/reference.md` 中包含：
 
 - `BeforeTool`
 - `AfterTool`
