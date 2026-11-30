@@ -107,13 +107,13 @@ describe("electron/historyScope.historyItemBelongsToScope", () => {
     expect(historyItemBelongsToScope(
       {
         providerId: "antigravity",
-        dirKey: "/mnt/j/projects/projects/example",
+        dirKey: "/mnt/f/workspace/workspace/example",
         filePath: "/home/user/.gemini/antigravity-cli/conversations/session.db",
       },
       {
         scope: "current_project",
-        currentProjectNeedles: ["/mnt/j/projects/projects/example"],
-        allProjectNeedles: ["/mnt/j/projects/projects/example"],
+        currentProjectNeedles: ["/mnt/f/workspace/workspace/example"],
+        allProjectNeedles: ["/mnt/f/workspace/workspace/example"],
       },
     )).toBe(true);
   });
@@ -127,8 +127,8 @@ describe("electron/historyScope.historyItemBelongsToScope", () => {
       },
       {
         scope: "current_project",
-        currentProjectNeedles: ["/mnt/j/projects/projects/example"],
-        allProjectNeedles: ["/mnt/j/projects/projects/example"],
+        currentProjectNeedles: ["/mnt/f/workspace/workspace/example"],
+        allProjectNeedles: ["/mnt/f/workspace/workspace/example"],
       },
     )).toBe(false);
   });

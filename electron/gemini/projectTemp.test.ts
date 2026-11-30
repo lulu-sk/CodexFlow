@@ -47,7 +47,7 @@ describe("Gemini 项目临时目录解析", () => {
     tempDirs.push(geminiHome);
     process.env.GEMINI_CLI_HOME = geminiHome;
 
-    const normalizedProjectRoot = "g:\\projects\\demo";
+    const normalizedProjectRoot = "e:\\workspace\\demo";
     await fsp.mkdir(path.join(geminiHome, "tmp"), { recursive: true });
     await fsp.writeFile(
       path.join(geminiHome, "projects.json"),
@@ -56,7 +56,7 @@ describe("Gemini 项目临时目录解析", () => {
     );
 
     const projectId = await resolveGeminiProjectIdentifier({
-      projectWinRoot: "G:\\Projects\\demo",
+      projectWinRoot: "E:\\Workspace\\demo",
       runtimeEnv: "windows",
     });
 
@@ -86,7 +86,7 @@ describe("Gemini 项目临时目录解析", () => {
     process.env.GEMINI_CLI_HOME = geminiHome;
 
     const projectId = await resolveGeminiProjectIdentifier({
-      projectWinRoot: "G:\\Projects\\My Demo",
+      projectWinRoot: "E:\\Workspace\\My Demo",
       runtimeEnv: "windows",
     });
 

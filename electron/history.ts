@@ -952,7 +952,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
     if (pm) {
       push(pm);
       push(pm.split('\\').join('/'));
-      // JSON-escaped Windows variant (e.g., G:\\Projects\\CodexFlow) for raw JSONL substring match
+      // JSON-escaped Windows variant (e.g., E:\\Workspace\\CodexFlow) for raw JSONL substring match
       try {
         const pmEsc = String(pm).split('\\').join('\\\\'); // single backslash -> double
         if (pmEsc) out.push(pmEsc);

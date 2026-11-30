@@ -16,7 +16,7 @@ describe("normalizePathScopeKey", () => {
   });
 
   it("支持将正斜杠 Windows 项目路径规范化为 /mnt/<drive> 子目录", () => {
-    expect(normalizePathScopeKey("J:/Projects/Projects/example")).toBe("/mnt/j/projects/projects/example");
+    expect(normalizePathScopeKey("F:/Workspace/Workspace/example")).toBe("/mnt/f/workspace/workspace/example");
   });
 });
 
@@ -26,7 +26,7 @@ describe("pathMatchesProjectScope", () => {
   });
 
   it("普通项目 scope 仍匹配子目录", () => {
-    expect(pathMatchesProjectScope("/mnt/g/projects/demo/src", "/mnt/g/projects/demo")).toBe(true);
+    expect(pathMatchesProjectScope("/mnt/e/workspace/demo/src", "/mnt/e/workspace/demo")).toBe(true);
   });
 });
 

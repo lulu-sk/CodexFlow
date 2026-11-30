@@ -109,7 +109,7 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
   });
 
   it("当路径不含 hash 目录时，仍可从 JSON 头部提取 projectHash", async () => {
-    const projectHash = "567266847957ce43ba0e98d21b65cf333047f193f52e511da7be4fcbf53e53ba";
+    const projectHash = "dd35853372e4f7a5c2e087618846f7ebfd533cd583db14715116a10828980c1a";
     const fp = await writeTempJsonAtRelPath(
       {
         sessionId: "cc28c19a-73b0-470a-b8cf-738ec6a547a8",
@@ -161,7 +161,7 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
   });
 
   it("支持新版 Gemini JSONL 会话格式并保留助手回复", async () => {
-    const projectHash = "567266847957ce43ba0e98d21b65cf333047f193f52e511da7be4fcbf53e53ba";
+    const projectHash = "dd35853372e4f7a5c2e087618846f7ebfd533cd583db14715116a10828980c1a";
     const sessionId = "cc28c19a-73b0-470a-b8cf-738ec6a547a8";
     const fp = await writeTempJsonlAtRelPath(
       [
@@ -170,7 +170,7 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
           projectHash,
           startTime: "2026-05-28T04:50:00.000Z",
           lastUpdated: "2026-05-28T04:50:00.000Z",
-          directories: ["G:\\Projects\\CodexFlow"],
+          directories: ["E:\\Workspace\\CodexFlow"],
         },
         {
           id: "user-1",
@@ -200,7 +200,7 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
     expect(summary.title).toBe("test");
     expect(summary.resumeId).toBe(sessionId);
     expect(summary.projectHash).toBe(projectHash);
-    expect(summary.cwd).toBe("G:\\Projects\\CodexFlow");
+    expect(summary.cwd).toBe("E:\\Workspace\\CodexFlow");
     expect(summary.rawDate).toBe("2026-05-28T04:50:03.000Z");
 
     const details = await parseGeminiSessionFile(fp, stat, { summaryOnly: false, maxBytes: 128 * 1024 });
@@ -220,9 +220,9 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
       [
         {
           sessionId: "session-context-case",
-          projectHash: "567266847957ce43ba0e98d21b65cf333047f193f52e511da7be4fcbf53e53ba",
+          projectHash: "dd35853372e4f7a5c2e087618846f7ebfd533cd583db14715116a10828980c1a",
           startTime: "2026-05-28T05:10:00.000Z",
-          directories: ["G:\\Projects\\CodexFlow"],
+          directories: ["E:\\Workspace\\CodexFlow"],
         },
         {
           id: "context-1",
@@ -255,14 +255,14 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
   });
 
   it("新版 Gemini JSONL 优先使用 metadata directories 推断项目目录", async () => {
-    const projectHash = "567266847957ce43ba0e98d21b65cf333047f193f52e511da7be4fcbf53e53ba";
+    const projectHash = "dd35853372e4f7a5c2e087618846f7ebfd533cd583db14715116a10828980c1a";
     const fp = await writeTempJsonlAtRelPath(
       [
         {
           sessionId: "directory-priority-case",
           projectHash,
           startTime: "2026-05-28T05:20:00.000Z",
-          directories: ["G:\\Projects\\CodexFlow"],
+          directories: ["E:\\Workspace\\CodexFlow"],
         },
         {
           id: "user-1",
@@ -275,8 +275,8 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
     const stat = await fs.promises.stat(fp);
 
     const summary = await parseGeminiSessionFile(fp, stat, { summaryOnly: true, maxBytes: 128 * 1024 });
-    expect(summary.cwd).toBe("G:\\Projects\\CodexFlow");
-    expect(summary.dirKey).toBe("/mnt/g/projects/codexflow");
+    expect(summary.cwd).toBe("E:\\Workspace\\CodexFlow");
+    expect(summary.dirKey).toBe("/mnt/e/workspace/codexflow");
   });
 
   it("支持新版 Gemini JSONL 的消息更新与工具结果展示", async () => {
