@@ -89,6 +89,10 @@
       "label": "Enable YOLO permission mode",
       "detail": "Current and future built-in engines skip permission prompts by default and may take actions you did not expect. You can turn it off for individual engines.",
       "futureDetail": "New built-in engines skip permission prompts and may take actions you did not expect. Configured engines keep their current settings."
+    },
+    "codexUltrafast": {
+      "label": "Show /ultrafast in the Codex CLI menu",
+      "detail": "For third-party services using the CLI's bundled model catalog, enabling this adds /ultrafast for GPT-6.2 Sol and Astra. Your service determines the actual speed and billing."
     }
   },
   "providers": {
@@ -130,6 +134,11 @@
       "envTerminal": "Environment",
       "envDistro": "WSL distro",
       "envDistroNoDistros": "No WSL distros detected"
+    },
+    "codexUltrafast": {
+      "label": "Show /ultrafast in the Codex CLI menu",
+      "desc": "Applies to third-party services using the CLI's bundled model catalog. Once the catalog is ready in the background, new sessions in the built-in terminal show /ultrafast for GPT-6.2 Sol and Astra.",
+      "preparing": "Preparing /ultrafast…"
     },
     "claudeCode": {
       "title": "Claude Code",

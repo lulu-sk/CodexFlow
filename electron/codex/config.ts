@@ -744,7 +744,7 @@ function quoteCmdArg(value: string): string {
 /**
  * 中文说明：将参数转为 POSIX shell 可安全传递的字符串。
  */
-function quoteShArg(value: string): string {
+export function quoteShArg(value: string): string {
   const raw = String(value ?? "");
   if (!raw) return "''";
   if (/^[A-Za-z0-9_./:@%+=,-]+$/.test(raw)) return raw;

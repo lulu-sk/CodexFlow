@@ -7500,8 +7500,17 @@ export default function CodexFlowManagerUI() {
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(false);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
+  const [codexUltrafastMenu, setCodexUltrafastMenu] = useState<boolean>();
+  const ultrafastProjectWinPath = selectedProject?.winPath;
+  const ultrafastProjectWslPath = selectedProject?.wslPath;
+  const ultrafastRuntime = providerEnvById.codex;
+  const hasCodexHistory = historySessions.some(session => session.providerId === "codex");
   // 网络代理设置（用于设置对话框初始值与回显）
   const [networkPrefs, setNetworkPrefs] = useState<NetworkPrefs>({ proxyEnabled: true, terminalProxyEnabled: true, proxyMode: "system", proxyUrl: "", noProxy: "" });
+  useEffect(() => {
+    if (codexUltrafastMenu !== true || (!ultrafastProjectWinPath && !ultrafastProjectWslPath)) return;
+    void window.host.codex.warmUltrafastCatalog({ winPath: ultrafastProjectWinPath, wslPath: ultrafastProjectWslPath }).catch(() => {});
+  }, [codexCmd, codexUltrafastMenu, networkPrefs.terminalProxyEnabled, providerItemById.codex?.startupCmd, ultrafastProjectWinPath, ultrafastProjectWslPath, ultrafastRuntime]);
   // ChatGPT/Codex：是否启用“记录账号”（用于自动备份与快速切换）
   const [codexAccountRecordEnabled, setCodexAccountRecordEnabled] = useState<boolean>(false);
   // 默认 IDE 打开策略（用于文件“定位打开”链路）。
@@ -7565,11 +7574,11 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /** 根据已保存的选择，只打开一个启动选项弹窗。 */
-  const openStartupOptions = useCallback((legacy: OnboardingSettings | undefined) => {
+  const openStartupOptions = useCallback((legacy: OnboardingSettings | undefined, codexUltrafastAvailable: boolean) => {
     if (startupOptionsRef.current) return startupOptionsRef.current;
     const confirmed = confirmedStartupOptionsRef.current;
     if (!confirmed) return null;
-    const pending = getStartupOptions(confirmed, legacy, providerItemsRef.current, claudeCodeDisableNonessentialTraffic, defaultYoloForNewEngines);
+    const pending = getStartupOptions(confirmed, legacy, providerItemsRef.current, claudeCodeDisableNonessentialTraffic, defaultYoloForNewEngines, codexUltrafastAvailable);
     if (!Object.keys(pending.values).length) return null;
     startupOptionsRef.current = pending;
     setStartupOptions(pending);
@@ -7595,19 +7604,28 @@ export default function CodexFlowManagerUI() {
       patch.claudeCode = { disableNonessentialTraffic: values.claudeNonessentialTraffic };
     if (defaultYoloForNewEngines !== undefined)
       patch.defaultYoloForNewEngines = defaultYoloForNewEngines;
+    if (values.codexUltrafast !== undefined)
+      patch.codexUltrafastMenu = values.codexUltrafast;
     if (items !== currentItems)
       patch.providers = { activeId: activeProviderIdRef.current, items, env: providerEnvByIdRef.current };
 
+    if (patch.codexUltrafastMenu === true) {
+      await window.host.codex.warmUltrafastCatalog({
+        enabling: true, winPath: ultrafastProjectWinPath, wslPath: ultrafastProjectWslPath,
+      }).catch(() => false);
+    }
     const saved = await window.host.settings.update(patch);
     if (!confirmedStartupOptions.every((id) => saved.confirmedStartupOptions?.includes(id))
       || (patch.claudeCode && saved.claudeCode?.disableNonessentialTraffic !== values.claudeNonessentialTraffic)
       || (defaultYoloForNewEngines !== undefined && saved.defaultYoloForNewEngines !== defaultYoloForNewEngines)
+      || (values.codexUltrafast !== undefined && saved.codexUltrafastMenu !== values.codexUltrafast)
       || (patch.providers && !BUILT_IN_AGENT_PROVIDER_IDS.every((id) => isYoloPresetEnabled(id, saved.providers?.items.find((item) => item.id === id)?.startupCmd)))) {
       throw new Error("启动选项未保存");
     }
 
     confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
     setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
+    setCodexUltrafastMenu(saved.codexUltrafastMenu);
     if (values.claudeNonessentialTraffic !== undefined)
       setClaudeCodeDisableNonessentialTraffic(values.claudeNonessentialTraffic);
     const nextItems = patch.providers ? saved.providers?.items ?? items : currentItems;
@@ -7617,7 +7635,7 @@ export default function CodexFlowManagerUI() {
       setCodexCmd(saved.codexCmd);
     }
     closeStartupOptions();
-  }, [closeStartupOptions]);
+  }, [closeStartupOptions, ultrafastProjectWinPath, ultrafastProjectWslPath]);
 
   /**
    * 统一写入 Provider 设置（同时对 codex 做 legacy 字段双写，保持旧逻辑兼容）。
@@ -8823,6 +8841,7 @@ export default function CodexFlowManagerUI() {
         if (s) {
           confirmedStartupOptionsRef.current = s.confirmedStartupOptions ?? [];
           setDefaultYoloForNewEngines(s.defaultYoloForNewEngines);
+          setCodexUltrafastMenu(s.codexUltrafastMenu);
           const legacyTerminal = normalizeTerminalMode((s as any).terminal);
           const legacyDistro = String(s.distro || wslDistro);
           const legacyCodexCmd = String(s.codexCmd || codexCmd);
@@ -14029,17 +14048,17 @@ export default function CodexFlowManagerUI() {
       || settingsOpen || updateDialog.show || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
-      void window.host?.onboarding?.get().then((legacy) => {
-        if (cancelled || !legacy.ok || !confirmedStartupOptionsRef.current) return;
+      void window.host?.onboarding?.get().then(legacy => {
+        if (cancelled || !legacy?.ok || !confirmedStartupOptionsRef.current) return;
         startupOptionsCheckedRef.current = true;
-        openStartupOptions(legacy.state);
+        openStartupOptions(legacy.state, hasCodexHistory);
       }).catch(() => {});
     }, 1800);
     return () => {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [blockingNotice, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
+  }, [blockingNotice, hasCodexHistory, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
     startupChecksComplete, startupOptions, updateDialog.show, updateErrorDialog.show]);
 
   const closeTabLabel = t('common:close') as string;
@@ -14700,7 +14719,7 @@ export default function CodexFlowManagerUI() {
 	          const resumeCall = buildCmdCall([...base, "resume", resumeSessionId]);
 	          const resumeCmd = injectTrace(resumeCall);
 	          const startupCmd = `${resumeCmd} || ${fallbackCmd}`;
-	          return { providerId: "codex", startupCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
+	          return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
 	        }
 	        const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
 	        return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
@@ -14711,7 +14730,7 @@ export default function CodexFlowManagerUI() {
 	        const resumeCall = buildPowerShellCall([...base, "resume", resumeSessionId]);
 	        const resumeCmd = injectTrace(resumeCall);
 	        const startupCmd = `${resumeCmd}; if ($LASTEXITCODE -ne 0) { ${fallbackCmd} }`;
-	        return { providerId: "codex", startupCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
+	        return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
 	      }
       const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
       return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
@@ -14727,7 +14746,7 @@ export default function CodexFlowManagerUI() {
 	      const resumeCmd = injectTrace(`${baseCmd} resume ${resumeSessionId}`);
 	      // 避免使用 `if ...; then ...; else ...; fi`（包含分号），以兼容 Windows Terminal `wt.exe` 的参数解析。
 	      const startupCmd = `${resumeCmd} || ${fallbackCmd}`;
-	      return { providerId: "codex", startupCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
+	      return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
 	    }
 	    const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
 	    return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
@@ -14749,7 +14768,7 @@ export default function CodexFlowManagerUI() {
           || String(visibleExecEnv.distro || "").toLowerCase() !== String(requestedExecEnv.distro || "").toLowerCase();
         if (envChanged)
           await notifyRuntimeEnvFallback({ providerId: resumeProviderId, from: requestedExecEnv, to: visibleExecEnv, source: "historyResume" });
-	      const { providerId, startupCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
+	      const { providerId, startupCmd, codexResumePrimaryCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
         const cliReady = await checkProviderCliBeforeLaunch(providerId, visibleExecEnv, buildProviderBaseStartupCmd(providerId));
         if (!cliReady) return false;
 	      try {
@@ -14784,6 +14803,7 @@ export default function CodexFlowManagerUI() {
             cols: 80,
             rows: 24,
             startupCmd,
+            codexResumePrimaryCmd,
             env: launchEnv.env,
           });
           try {
@@ -18547,6 +18567,7 @@ export default function CodexFlowManagerUI() {
           claudeCodeReadAgentHistory,
           claudeCodeDisableNonessentialTraffic,
           defaultYoloForNewEngines,
+          codexUltrafastMenu: codexUltrafastMenu === true,
           gitWorktree: {
             gitPath: gitWorktreeGitPath,
             externalGitToolId: gitWorktreeExternalGitToolId,
@@ -18585,12 +18606,24 @@ export default function CodexFlowManagerUI() {
           const nextGitWorktreeTerminalCommand = String(nextGitWorktree.terminalCommand || "");
           const nextGitWorktreeAutoCommitEnabled = nextGitWorktree.autoCommitEnabled !== false;
           const nextGitWorktreeCopyRulesOnCreate = nextGitWorktree.copyRulesOnCreate !== false;
+          const codexUltrafastChanged = v.codexUltrafastMenu !== (codexUltrafastMenu === true);
+          const changedStartupOptions = [
+            ...(v.defaultYoloForNewEngines !== defaultYoloForNewEngines ? ["yolo"] : []),
+            ...(codexUltrafastChanged ? ["codexUltrafast"] : []),
+          ];
           // 先切换语言（内部会写入 settings 并广播），再持久化其它字段
           try { await (window as any).host?.i18n?.setLocale?.(nextLocale); setLocale(nextLocale); } catch {}
           try {
             const codexItem = Array.isArray(nextProviders?.items) ? nextProviders.items.find((x: any) => x && x.id === "codex") : null;
             const codexResolved = resolveProvider(codexItem ?? { id: "codex" });
             const codexEnv = (nextProviders?.env && nextProviders.env.codex) ? nextProviders.env.codex : (providerEnvById.codex || { terminal: "wsl", distro: wslDistro });
+            if (codexUltrafastChanged && v.codexUltrafastMenu) {
+              await window.host.codex.warmUltrafastCatalog({
+                enabling: true, winPath: ultrafastProjectWinPath, wslPath: ultrafastProjectWslPath,
+                terminal: codexEnv.terminal, distro: codexEnv.distro, startupCmd: codexResolved.startupCmd,
+                terminalProxyEnabled: v.network.terminalProxyEnabled,
+              }).catch(() => false);
+            }
             const saved = await window.host.settings.update({
               providers: nextProviders,
               terminal: codexEnv.terminal,
@@ -18623,7 +18656,9 @@ export default function CodexFlowManagerUI() {
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
               defaultYoloForNewEngines: v.defaultYoloForNewEngines,
-              ...(v.defaultYoloForNewEngines !== defaultYoloForNewEngines ? { confirmedStartupOptions: ["yolo"] } : {}),
+              // 在设置里改过的选项视为已确认，启动时不再询问。
+              ...(changedStartupOptions.length ? { confirmedStartupOptions: changedStartupOptions } : {}),
+              ...(codexUltrafastChanged ? { codexUltrafastMenu: v.codexUltrafastMenu } : {}),
               claudeCode: {
                 readAgentHistory: nextClaudeAgentHistory,
                 disableNonessentialTraffic: v.claudeCodeDisableNonessentialTraffic,
@@ -18631,6 +18666,7 @@ export default function CodexFlowManagerUI() {
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
+            setCodexUltrafastMenu(saved.codexUltrafastMenu);
             const savedShortcut = saved.messageSendShortcut ?? "ctrl_enter";
             setMessageSendShortcut(savedShortcut);
             try { window.localStorage.setItem(MESSAGE_SEND_SHORTCUT_STORAGE_KEY, savedShortcut); } catch {}

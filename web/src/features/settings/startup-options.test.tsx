@@ -40,6 +40,15 @@ describe("启动选项", () => {
     expect(saved.items).toBe(items);
   });
 
+  it("Ultrafast 菜单只在适用时询问、默认不勾选，确认后不再询问", () => {
+    const confirmed = ["claudeNonessentialTraffic", "yolo"];
+    expect(getStartupOptions(confirmed, undefined, [], true).values).toEqual({});
+    const options = getStartupOptions(confirmed, undefined, [], true, undefined, true);
+    expect(options.values).toEqual({ codexUltrafast: false });
+    const saved = applyStartupOptions(options, { codexUltrafast: true }, []);
+    expect(getStartupOptions(saved.confirmedStartupOptions, undefined, [], true, undefined, true).values).toEqual({});
+  });
+
   it("不会预勾选覆盖内置引擎自定义启动命令的 YOLO 选项", () => {
     const items = [{ id: "codex", startupCmd: "codex --profile example" }];
     expect(getStartupOptions([], undefined, items, true).values.yolo).toBe(false);

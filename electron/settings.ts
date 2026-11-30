@@ -191,6 +191,8 @@ export type AppSettings = {
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
   defaultYoloForNewEngines?: boolean;
+  /** 是否为使用 CLI 内置模型清单的第三方服务补上 /ultrafast 菜单。 */
+  codexUltrafastMenu?: boolean;
   /** 拖拽/粘贴等输入相关偏好 */
   dragDrop?: DragDropSettings;
   /** 实验性功能开关（注意：该字段不随 profile 隔离；由主进程统一维护） */
@@ -744,6 +746,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
+  merged.codexUltrafastMenu = typeof raw?.codexUltrafastMenu === 'boolean' ? raw.codexUltrafastMenu : undefined;
   merged.providers = normalizeProviders(merged, distros);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);
   merged.confirmedStartupOptions = Array.isArray(raw?.confirmedStartupOptions)

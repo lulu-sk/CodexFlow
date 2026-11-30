@@ -191,6 +191,7 @@ export type SettingsDialogProps = {
     claudeCodeReadAgentHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
+    codexUltrafastMenu: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
   };
@@ -217,9 +218,10 @@ export type SettingsDialogProps = {
     claudeCodeReadAgentHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
+    codexUltrafastMenu: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
-  }) => void;
+  }) => void | Promise<void>;
 };
 
 type CleanupCandidate = {
@@ -648,6 +650,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(!!values.claudeCodeReadAgentHistory);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(values.claudeCodeDisableNonessentialTraffic);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState(values.defaultYoloForNewEngines);
+  const [codexUltrafastMenu, setCodexUltrafastMenu] = useState(values.codexUltrafastMenu);
+  const [preparingUltrafast, setPreparingUltrafast] = useState(false);
   const [gitWorktreeGitPath, setGitWorktreeGitPath] = useState<string>(String(values.gitWorktree?.gitPath || ""));
   const [gitWorktreeExternalGitToolId, setGitWorktreeExternalGitToolId] = useState<ExternalGitToolId>(
     (values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider",
@@ -809,6 +813,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setClaudeCodeReadAgentHistory(!!values.claudeCodeReadAgentHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
+    setCodexUltrafastMenu(values.codexUltrafastMenu);
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
     setGitWorktreeExternalGitToolCustomCommand(String(values.gitWorktree?.externalGitToolCustomCommand || ""));
@@ -2176,6 +2181,23 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </div>
               </div>
 
+              {providerEditingId === "codex" && (
+                <div className="p-6 rounded-3xl border border-[var(--cf-border)] bg-[var(--cf-surface)]">
+                  <label className="flex items-start gap-4">
+                    <input
+                      type="checkbox"
+                      className="mt-1 h-4 w-4 shrink-0"
+                      checked={codexUltrafastMenu}
+                      onChange={(e) => setCodexUltrafastMenu(e.target.checked)}
+                    />
+                    <span>
+                      <span className="block text-sm font-bold">{t("settings:providers.codexUltrafast.label")}</span>
+                      <span className="mt-1 block text-xs leading-relaxed">{t("settings:providers.codexUltrafast.desc")}</span>
+                    </span>
+                  </label>
+                </div>
+              )}
+
               {providerEditingId === "claude" && (
                 <div className="space-y-4 p-6 rounded-3xl border border-amber-200 dark:border-amber-500/20 bg-amber-50/30 dark:bg-amber-500/5">
                   <label className="flex items-start gap-4">
@@ -3368,6 +3390,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	    claudeCodeReadAgentHistory,
       claudeCodeDisableNonessentialTraffic,
       defaultYoloForNewEngines,
+      codexUltrafastMenu,
       gitWorktreeGitPath,
       gitWorktreeExternalGitToolId,
       gitWorktreeExternalGitToolCustomCommand,
@@ -3498,14 +3521,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <Button
                     variant="ghost"
                     className="px-5 transition-colors hover:bg-slate-100 dark:hover:bg-[var(--cf-surface)]"
+                    disabled={preparingUltrafast}
                     onClick={() => onOpenChange(false)}
                   >
                     {t("common:cancel")}
                   </Button>
                   <Button
                     className="px-6 shadow-md shadow-[var(--cf-accent)]/20 transition-all hover:scale-[1.02] active:scale-[0.98] bg-[var(--cf-accent)] hover:bg-[var(--cf-accent-hover)] text-white"
-                    onClick={() => {
-	                      onSave({
+                    disabled={preparingUltrafast}
+                    onClick={async () => {
+                      const enabling = codexUltrafastMenu && !values.codexUltrafastMenu;
+                      if (enabling) setPreparingUltrafast(true);
+	                      const saved = onSave({
 	                        providers: {
 	                          activeId: providersActiveId,
 	                          items: sanitizeProviderItemsForSave(providerItems),
@@ -3542,12 +3569,16 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        claudeCodeReadAgentHistory,
                           claudeCodeDisableNonessentialTraffic,
                           defaultYoloForNewEngines,
+                          codexUltrafastMenu,
 	                      });
+                      if (enabling) {
+                        try { await saved; } finally { setPreparingUltrafast(false); }
+                      }
                       onOpenChange(false);
                     }}
                   >
                     <Check className="mr-2 h-4 w-4" />
-                    {t("common:save")}
+                    {preparingUltrafast ? t("settings:providers.codexUltrafast.preparing") : t("common:save")}
                   </Button>
                 </div>
               </footer>

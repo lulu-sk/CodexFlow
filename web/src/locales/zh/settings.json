@@ -89,6 +89,10 @@
       "label": "开启 YOLO 权限模式",
       "detail": "让现有和以后新增的内置引擎默认跳过权限确认，可能执行你未预期的操作。可为单个引擎关闭。",
       "futureDetail": "以后新增的内置引擎会跳过权限确认，可能执行你未预期的操作。已配置的引擎保持原样。"
+    },
+    "codexUltrafast": {
+      "label": "在 Codex CLI 菜单显示 /ultrafast",
+      "detail": "如果第三方服务使用 CLI 内置模型清单，开启后可为 GPT-6.2 Sol 和 Astra 加上 /ultrafast。实际速度和计费由服务商决定。"
     }
   },
   "providers": {
@@ -130,6 +134,11 @@
       "envTerminal": "执行环境",
       "envDistro": "WSL 发行版",
       "envDistroNoDistros": "未检测到 WSL 发行版"
+    },
+    "codexUltrafast": {
+      "label": "在 Codex CLI 菜单显示 /ultrafast",
+      "desc": "适用于使用 CLI 内置模型清单的第三方服务。清单在后台准备，准备好后，新开的内置终端会为 GPT-6.2 Sol 和 Astra 显示 /ultrafast。",
+      "preparing": "正在准备 /ultrafast…"
     },
     "claudeCode": {
       "title": "Claude Code",

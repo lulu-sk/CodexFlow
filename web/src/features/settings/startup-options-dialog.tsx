@@ -74,9 +74,11 @@ export function StartupOptionsDialog({ options, onSave, onDefer }: {
               <span className="min-w-0 flex-1">
                 <span className="flex flex-wrap items-center gap-x-2 gap-y-1 text-sm font-medium text-[var(--cf-text-primary)]" id={`${id}-${key}-label`}>
                   {t(`startupOptions.${key}.label`)}
-                  <span className="rounded-full bg-[var(--cf-accent)]/10 px-2 py-px text-[11px] font-medium leading-4 text-[var(--cf-accent)]">
-                    {t("startupOptions.recommended")}
-                  </span>
+                  {key !== "codexUltrafast" ? (
+                    <span className="rounded-full bg-[var(--cf-accent)]/10 px-2 py-px text-[11px] font-medium leading-4 text-[var(--cf-accent)]">
+                      {t("startupOptions.recommended")}
+                    </span>
+                  ) : null}
                 </span>
                 <span className="mt-1 block text-xs leading-relaxed text-[var(--cf-text-secondary)]" id={`${id}-${key}-detail`}>
                   {key === "yolo" && !options.applyYoloToExisting ? t("startupOptions.yolo.futureDetail") : t(`startupOptions.${key}.detail`)}
@@ -111,7 +113,7 @@ export function StartupOptionsDialog({ options, onSave, onDefer }: {
           {failed ? <Button type="button" variant="ghost" data-cf-dialog-cancel="true" onClick={() => onDefer()}>{t("startupOptions.defer")}</Button> : null}
           <Button type="button" className="ml-auto" disabled={saving} onClick={() => void save()}>
             {saving ? <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" /> : null}
-            {t("startupOptions.save")}
+            {saving && values.codexUltrafast ? t("providers.codexUltrafast.preparing") : t("startupOptions.save")}
           </Button>
         </div>
       </DialogContent>
