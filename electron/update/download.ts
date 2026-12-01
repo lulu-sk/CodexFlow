@@ -1,9 +1,11 @@
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { setTimeout as delay } from "node:timers/promises";
-import { disk, fileDigest, inspectTree, readJson, rejectReparsePoints, safeRelative, statPath, UpdateFailure, updateFailure, writeJson } from "./files";
+import { disk, readJson, rejectReparsePointsAsync, safeRelative, statPath, UpdateFailure, updateFailure, writeJson } from "./files";
 import { OFFICIAL_RELEASES, portableName, UPDATE_VERSION, type UpdateAsset } from "./types";
+import { runUpdateCheck } from "./verification";
 
 /** 验证官方仓库、精确标签、附件名称、地址、长度与 SHA-256。 */
 export async function resolveAsset(version: string, fetcher = fetch, signal?: AbortSignal): Promise<UpdateAsset> {
@@ -52,12 +54,21 @@ export async function fetchOfficialAttachment(input: string | URL | Request, opt
   throw new UpdateFailure("network", "GitHub attachment redirect");
 }
 
-/** 用真实长度和摘要验证完整附件。 */
-export function matchesAsset(file: string, asset: Pick<UpdateAsset, "size" | "digest">): boolean {
+/** 分块读取完整附件，保持事件循环可用并响应下载取消。 */
+export async function matchesAsset(file: string, asset: Pick<UpdateAsset, "size" | "digest">, signal?: AbortSignal): Promise<boolean> {
+  signal?.throwIfAborted();
   const stat = statPath(file);
   if (!stat?.isFile() || stat.size !== asset.size) return false;
-  rejectReparsePoints([file]);
-  return fileDigest(file) === asset.digest;
+  await rejectReparsePointsAsync([file], signal);
+  const hash = createHash("sha256");
+  let size = 0;
+  for await (const chunk of disk.createReadStream(file, { highWaterMark: 256 * 1024, signal })) {
+    size += chunk.length;
+    if (size > asset.size) return false;
+    hash.update(chunk);
+  }
+  signal?.throwIfAborted();
+  return size === asset.size && hash.digest("hex") === asset.digest;
 }
 
 /** 下载并续传同一官方摘要对应的附件，只有完整校验后才发布 zip。 */
@@ -69,8 +80,8 @@ export async function downloadAsset(options: {
   const { asset, zip, signal, onProgress, onVerify, log, fetcher = fetchOfficialAttachment, idleMs = 30_000, retries = 3 } = options;
   const part = zip + ".part";
   const meta = part + ".json";
-  rejectReparsePoints([path.dirname(zip), zip, part, meta]);
-  if (matchesAsset(zip, asset)) {
+  await rejectReparsePointsAsync([path.dirname(zip), zip, part, meta], signal);
+  if (await matchesAsset(zip, asset, signal)) {
     onVerify?.();
     return;
   }
@@ -86,7 +97,7 @@ export async function downloadAsset(options: {
     signal.throwIfAborted();
     let start = statPath(part)?.size ?? 0;
     if (start >= asset.size) {
-      if (matchesAsset(part, asset)) break;
+      if (await matchesAsset(part, asset, signal)) break;
       disk.rmSync(part);
       start = 0;
     }
@@ -110,7 +121,7 @@ export async function downloadAsset(options: {
         && Number(range[2]) === asset.size - 1 && Number(range[3]) === asset.size;
       if (response.status === 416 || (response.status === 206 && !validRange)) {
         await response.body?.cancel();
-        if (matchesAsset(part, asset)) break;
+        if (await matchesAsset(part, asset, signal)) break;
         if (resetRange) throw new UpdateFailure("corrupt");
         resetRange = true;
         disk.rmSync(part, { force: true });
@@ -163,10 +174,11 @@ export async function downloadAsset(options: {
     }
   }
   onVerify?.();
-  if (!matchesAsset(part, asset)) {
+  if (!await matchesAsset(part, asset, signal)) {
     disk.rmSync(part, { force: true });
     throw new UpdateFailure("corrupt");
   }
+  signal.throwIfAborted();
   disk.renameSync(part, zip);
   disk.rmSync(meta, { force: true });
 }
@@ -284,7 +296,7 @@ export async function extractZip(zip: string, staging: string, signal?: AbortSig
     await promisify(execFile)(tar, ["-xf", path.relative(staging, zip)], {
       cwd: staging, windowsHide: true, timeout: 300_000, maxBuffer: 512 * 1024, signal,
     });
-    inspectTree(staging);
+    await runUpdateCheck("checkTree", [staging], signal);
   } catch (error) {
     throw updateFailure(error, "extract_failed");
   }

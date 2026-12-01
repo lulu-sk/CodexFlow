@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
 import { createHash, randomBytes } from "node:crypto";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import { UPDATE_DIGEST, UPDATE_EXE, UPDATE_MANIFEST, UPDATE_VERSION, type UpdateErrorCode } from "./types";
 
 export const disk: typeof fs = process.versions.electron ? require("original-fs") : fs;
 export type Manifest = { v: 1; files: Record<string, string> };
+const UPDATE_QUERY_EXE = path.join(__dirname, "..", "windows-environment.exe").replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked");
 
 export class UpdateFailure extends Error {
   /** 将文件或网络错误映射到界面可以识别的原因。 */
@@ -53,14 +54,27 @@ export function checkParents(root: string, relative: string): void {
 
 /** 调用随包已有的 Windows 原生助手，只读取文件属性或进程创建时间。 */
 export function windowsUpdateQuery(args: string[], input?: string): string {
-  const helper = path.join(__dirname, "..", "windows-environment.exe").replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked");
-  return execFileSync(helper, args, { input, encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
+  return execFileSync(UPDATE_QUERY_EXE, args, { input, encoding: "utf8", windowsHide: true, timeout: 10_000, stdio: ["pipe", "pipe", "pipe"] }).trim();
 }
 
 /** 补查 Node 文件类型无法识别的 Windows 重解析点。 */
 export function rejectReparsePoints(files: Iterable<string>): void {
   if (process.platform !== "win32" || !process.versions.electron) return;
   const unsafe = windowsUpdateQuery(["--update-attributes"], [...files].join("\n"));
+  if (unsafe) throw new UpdateFailure("file_conflict", unsafe);
+}
+
+/** 在界面仍工作时异步核对同一份 Windows 重解析点元数据。 */
+export async function rejectReparsePointsAsync(files: string[], signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  if (!files.length || process.platform !== "win32" || !process.versions.electron) return;
+  const unsafe = await new Promise<string>((resolve, reject) => {
+    const child = execFile(UPDATE_QUERY_EXE, ["--update-attributes"], {
+      encoding: "utf8", windowsHide: true, timeout: 10_000, signal,
+    }, (error, stdout) => error ? reject(error) : resolve(stdout.trim()));
+    child.stdin?.once("error", reject);
+    child.stdin?.end(files.join("\n"), "utf8");
+  });
   if (unsafe) throw new UpdateFailure("file_conflict", unsafe);
 }
 

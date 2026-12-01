@@ -2,14 +2,15 @@ import path from "node:path";
 import { randomBytes } from "node:crypto";
 import { app, BrowserWindow, ipcMain, type IpcMainInvokeEvent } from "electron";
 import { perfLogger } from "../log";
-import { checkSpace, downloadAsset, extractZip, inspectZip, resolveAsset } from "./download";
-import { disk, readJson, rejectReparsePoints, removeUpdateTree, statPath, UpdateFailure, updateFailure, verifyPackage, writeJson } from "./files";
+import { checkSpace, downloadAsset, extractZip, resolveAsset } from "./download";
+import { disk, readJson, rejectReparsePointsAsync, statPath, UpdateFailure, updateFailure, writeJson } from "./files";
 import { watchPreview } from "./preview";
 import { startupUpdate } from "./startup";
-import { backupPath, preflightSwap } from "./swap";
+import { backupPath } from "./swap";
 import { detectEdition, launchHelper, readyForVersion, saveProof, verifyReady } from "./transfer";
 import { newerVersion, portableName, UPDATE_TASK, type ApplyJobV1, type ReadyUpdate, type UpdateReply, type UpdateSnapshot } from "./types";
-import { ensureWorkspace, isIdentity, liveIdentities, liveRegistrations, readJob, readReady, readResult, readTransfer, registrationPath, stagedRoot, validRelaunchArgs, withUpdateLock, zipPath, type Workspace } from "./workspace";
+import { isIdentity, readJob, readReady, readResult, readTransfer, registrationPath, stagedRoot, validRelaunchArgs, withUpdateLock, zipPath, type Workspace } from "./workspace";
+import { runUpdateCheck } from "./verification";
 
 type UpdateHost = {
   mainWindow: () => BrowserWindow | null;
@@ -30,21 +31,22 @@ function failed(error: unknown, fallback: NonNullable<UpdateSnapshot["error"]>["
 }
 
 /** 只清理由当前任务拥有的专用文件，结果单独保留直到主窗口确认。 */
-function cleanTask(work: Workspace, job: ApplyJobV1): void {
+async function cleanTask(work: Workspace, job: ApplyJobV1): Promise<void> {
   const ready = readReady(work);
   if (ready && ready.taskId !== job.taskId) throw new UpdateFailure("busy");
   const proof = path.join(work.proofs, `${job.taskId}.json`);
   const zip = zipPath(work, job.to);
   const download = path.dirname(zip);
-  rejectReparsePoints([download, path.join(work.root, "backup"), path.dirname(work.proofs), work.proofs]);
+  await rejectReparsePointsAsync([download, path.join(work.root, "backup"), path.dirname(work.proofs), work.proofs]);
   statPath(download);
   statPath(path.join(work.root, "backup"));
   for (const dir of [path.join(work.root, `staging-${job.to}`), backupPath(work, job), path.join(work.root, `helper-profile-${job.taskId}`)]) {
-    removeUpdateTree(dir);
+    if (statPath(dir)) await runUpdateCheck("removeUpdateTree", [dir]);
   }
   const rootFiles = ["ready.json", "transfer.json", "recovery-required.json", "handoff-error.json", "RECOVERY.txt", "Recover CodexFlow.lnk", "job.json"];
-  for (const file of [zip, proof, ...rootFiles.map((name) => path.join(work.root, name))]) {
-    rejectReparsePoints([file]);
+  const files = [zip, proof, ...rootFiles.map((name) => path.join(work.root, name))];
+  await rejectReparsePointsAsync(files);
+  for (const file of files) {
     statPath(file);
     disk.rmSync(file, { force: true });
   }
@@ -107,11 +109,11 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
       const job = readJob(work);
       const result = readResult(work);
       if (!job || !result || job.taskId !== result.taskId || (result.status === "success" ? result.to : result.from) !== version) return;
-      await withUpdateLock(work, () => {
-        if (!ensureWorkspace(work, false) || readJob(work)?.taskId !== job.taskId || readResult(work)?.taskId !== job.taskId) return;
+      await withUpdateLock(work, async () => {
+        if (!await runUpdateCheck("ensureWorkspace", [work, false]) || readJob(work)?.taskId !== job.taskId || readResult(work)?.taskId !== job.taskId) return;
         const helper = readTransfer(work, job)?.helper;
-        if (helper && liveIdentities([helper]).length) return;
-        cleanTask(work, job);
+        if (helper && (await runUpdateCheck("liveIdentities", [[helper]])).length) return;
+        await cleanTask(work, job);
         log(`cleanup task=${job.taskId}`);
       }, 500);
     } catch (error) {
@@ -130,10 +132,11 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
     let claimed = false;
     let published: UpdateSnapshot | undefined;
     try {
-      await withUpdateLock(work, () => {
-        ensureWorkspace(work, true);
+      await withUpdateLock(work, async () => {
+        await runUpdateCheck("ensureWorkspace", [work, true]);
         const previous = readJson(claim);
-        if (readJob(work) || readJson(reserve!) || (isIdentity(previous) && liveIdentities([previous]).length)) throw new UpdateFailure("busy");
+        if (readJob(work) || readJson(reserve!) || (isIdentity(previous) && (await runUpdateCheck("liveIdentities", [[previous]])).length)) throw new UpdateFailure("busy");
+        signal.signal.throwIfAborted();
         const ready = readyForVersion(work, version);
         if (ready && ready.taskId !== readResult(work)?.taskId) throw new UpdateFailure("busy");
         const probe = path.join(work.target, `.cf-update-probe-${randomBytes(8).toString("hex")}`);
@@ -145,13 +148,13 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
       publish({ edition, phase: "downloading", version: target, lastResult: state.lastResult });
       const zip = zipPath(work, target);
       const folder = path.dirname(zip);
-      rejectReparsePoints([folder]);
+      await rejectReparsePointsAsync([folder], signal.signal);
       if (statPath(folder) && !statPath(folder)?.isDirectory()) throw new UpdateFailure("file_conflict", folder);
       disk.mkdirSync(folder, { recursive: true });
       const prefix = portableName(target) + ".zip";
       const extras = disk.readdirSync(folder).filter((name) =>
         /^CodexFlow-v\d+\.\d+\.\d+-win-x64-portable\.zip(?:\.part(?:\.json)?)?$/.test(name) && !name.startsWith(prefix));
-      rejectReparsePoints(extras.map((name) => path.join(folder, name)));
+      await rejectReparsePointsAsync(extras.map((name) => path.join(folder, name)), signal.signal);
       for (const name of extras) {
         const file = path.join(folder, name);
         if (statPath(file)?.isFile()) disk.unlinkSync(file);
@@ -166,17 +169,19 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
       });
       signal.signal.throwIfAborted();
       const staging = path.join(work.root, `staging-${target}`);
-      removeUpdateTree(staging);
-      const expanded = inspectZip(zip);
+      if (statPath(staging)) await runUpdateCheck("removeUpdateTree", [staging]);
+      signal.signal.throwIfAborted();
+      const expanded = await runUpdateCheck("inspectZip", [zip], signal.signal);
       checkSpace(folder, expanded * 2);
       disk.mkdirSync(staging);
       await extractZip(zip, staging, signal.signal);
       signal.signal.throwIfAborted();
-      const verified = verifyPackage(stagedRoot(work, target), target);
+      const verified = await runUpdateCheck("verifyPackage", [stagedRoot(work, target), target], signal.signal);
       const ready: ReadyUpdate = { version: target, digest: asset.digest, taskId: randomBytes(16).toString("hex") };
-      await withUpdateLock(work, () => {
+      await withUpdateLock(work, async () => {
         if (quitting || signal.signal.aborted) throw new UpdateFailure("busy");
-        saveProof(work, ready, { version: target, size: asset.size, digest: asset.digest, manifest: verified.manifestDigest });
+        await saveProof(work, ready, { version: target, size: asset.size, digest: asset.digest, manifest: verified.manifestDigest }, signal.signal);
+        if (quitting || signal.signal.aborted) throw new UpdateFailure("busy");
         disk.rmSync(path.join(work.root, "handoff-error.json"), { force: true });
         writeJson(path.join(work.root, "ready.json"), ready);
       });
@@ -218,16 +223,17 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
     if (confirmed !== undefined && (!Number.isSafeInteger(confirmed) || (confirmed as number) < 0)) return { ok: false };
     try {
       return await withUpdateLock(work, async () => {
-        if (!ensureWorkspace(work, false) || readJob(work) || quitting || controller) throw new UpdateFailure("busy");
+        if (!await runUpdateCheck("ensureWorkspace", [work, false]) || readJob(work) || quitting || controller) throw new UpdateFailure("busy");
         const ready = readyForVersion(work, version);
-        if (!ready || ready.taskId === readResult(work)?.taskId || liveRegistrations(work).some((entry) => entry.pid !== identity.pid)) {
+        if (!ready || ready.taskId === readResult(work)?.taskId
+          || (await runUpdateCheck("liveRegistrations", [work])).some((entry) => entry.pid !== identity.pid)) {
           throw new UpdateFailure("busy");
         }
         const count = host.activeSessions();
         if (count > (Number(confirmed) || 0)) return { ok: false, activeSessions: count };
         const staged = await verifyReady(work, ready);
         checkSpace(work.root, staged.size);
-        preflightSwap(work, makeJob(ready, true), staged.root);
+        await runUpdateCheck("preflightSwap", [work, makeJob(ready, true), staged.root]);
         const finalCount = host.activeSessions();
         if (finalCount > (Number(confirmed) || 0)) return { ok: false, activeSessions: finalCount };
         if (quitting || sessionEnding) throw new UpdateFailure("busy");
@@ -249,10 +255,10 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
   async function handoff() {
     if (!work || !identity || !reserve || !claim) return;
     await withUpdateLock(work, async () => {
-      if (!ensureWorkspace(work, false)) return;
+      if (!await runUpdateCheck("ensureWorkspace", [work, false])) return;
       writeJson(registrationPath(work, identity), { ...identity, leaving: true });
       if (restart) disk.rmSync(reserve, { force: true });
-      if (sessionEnding || readJob(work) || liveRegistrations(work).some((entry) => !entry.leaving)) return;
+      if (sessionEnding || readJob(work) || (await runUpdateCheck("liveRegistrations", [work])).some((entry) => !entry.leaving)) return;
       const ready = readyForVersion(work, version);
       if (!ready || ready.taskId === readResult(work)?.taskId
         || (restart && restart.taskId !== ready.taskId)) return;
@@ -260,7 +266,7 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
         const staged = await verifyReady(work, ready);
         checkSpace(work.root, staged.size);
         const job = makeJob(ready, !!restart);
-        preflightSwap(work, job, staged.root);
+        await runUpdateCheck("preflightSwap", [work, job, staged.root]);
         if (sessionEnding) return;
         await launchHelper(work, job, staged.root);
         log(`handoff task=${job.taskId} target=${job.to} relaunch=${job.relaunch}`);
@@ -298,8 +304,8 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
     if (!work || !identity || !win || win !== host.mainWindow() || typeof taskId !== "string"
       || !UPDATE_TASK.test(taskId) || shown.get(event.sender.id) !== taskId) return { ok: false };
     try {
-      await withUpdateLock(work, () => {
-        ensureWorkspace(work, false);
+      await withUpdateLock(work, async () => {
+        await runUpdateCheck("ensureWorkspace", [work, false]);
         const result = readResult(work);
         if (result?.taskId === taskId && !result.acknowledged) writeJson(path.join(work.root, "result.json"), { ...result, acknowledged: true });
       });
