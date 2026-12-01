@@ -2,9 +2,10 @@ import path from "node:path";
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { app, shell } from "electron";
-import { checkSpace, extractZip, inspectZip, matchesAsset, resolveAsset } from "./download";
-import { disk, rejectReparsePoints, removeUpdateTree, samePath, statPath, UpdateFailure, verifyPackage, writeJson } from "./files";
+import { checkSpace, extractZip, matchesAsset, resolveAsset } from "./download";
+import { disk, rejectReparsePoints, rejectReparsePointsAsync, samePath, statPath, UpdateFailure, verifyPackage, writeJson } from "./files";
 import { journalPath } from "./swap";
+import { runUpdateCheck } from "./verification";
 import { newerVersion, UPDATE_EXE, type ApplyJobV1, type ReadyUpdate } from "./types";
 import { ensureWorkspace, processIdentities, readJob, readProof, readReady, stagedRoot, workspace, zipPath, type PackageProof, type Workspace } from "./workspace";
 
@@ -20,9 +21,10 @@ export function detectEdition(): "dev" | "unsupported" | "installer" | "portable
 }
 
 /** 用独立于安装目录的摘要记录绑定太早或太晚启动的 helper。 */
-export function saveProof(work: Workspace, ready: ReadyUpdate, proof: PackageProof): void {
+export async function saveProof(work: Workspace, ready: ReadyUpdate, proof: PackageProof, signal?: AbortSignal): Promise<void> {
   const base = path.dirname(work.proofs);
-  rejectReparsePoints([base, work.proofs, path.join(work.proofs, `${ready.taskId}.json`)]);
+  await rejectReparsePointsAsync([base, work.proofs, path.join(work.proofs, `${ready.taskId}.json`)], signal);
+  signal?.throwIfAborted();
   disk.mkdirSync(work.proofs, { recursive: true });
   writeJson(path.join(work.proofs, `${ready.taskId}.json`), proof);
 }
@@ -33,27 +35,27 @@ export async function verifyReady(work: Workspace, ready: ReadyUpdate): Promise<
   const root = stagedRoot(work, ready.version);
   const download = path.dirname(zip);
   if (!statPath(download)?.isDirectory()) throw new UpdateFailure("corrupt", download);
-  rejectReparsePoints([download, zip, path.dirname(work.proofs), work.proofs]);
+  await rejectReparsePointsAsync([download, zip, path.dirname(work.proofs), work.proofs]);
   let proof = readProof(work, ready);
   if (!proof) {
     const asset = await resolveAsset(ready.version);
-    if (asset.digest !== ready.digest || !matchesAsset(zip, asset)) throw new UpdateFailure("corrupt");
+    if (asset.digest !== ready.digest || !await matchesAsset(zip, asset)) throw new UpdateFailure("corrupt");
     const temp = path.join(work.root, `verify-${ready.taskId}-${randomBytes(8).toString("hex")}`);
-    checkSpace(work.root, inspectZip(zip));
+    checkSpace(work.root, await runUpdateCheck("inspectZip", [zip]));
     disk.mkdirSync(temp);
     try {
       await extractZip(zip, temp);
       const unpacked = statPath(path.join(temp, UPDATE_EXE)) ? temp : path.join(temp, path.basename(root));
-      const verified = verifyPackage(unpacked, ready.version);
+      const verified = await runUpdateCheck("verifyPackage", [unpacked, ready.version]);
       proof = { ...asset, version: ready.version, manifest: verified.manifestDigest };
-      saveProof(work, ready, proof);
+      await saveProof(work, ready, proof);
     } finally {
-      removeUpdateTree(temp);
+      await runUpdateCheck("removeUpdateTree", [temp]);
     }
-  } else if (!matchesAsset(zip, proof)) {
+  } else if (!await matchesAsset(zip, proof)) {
     throw new UpdateFailure("corrupt");
   }
-  const verified = verifyPackage(root, ready.version, proof.manifest);
+  const verified = await runUpdateCheck("verifyPackage", [root, ready.version, proof.manifest]);
   return { root, size: verified.size };
 }
 
