@@ -49,13 +49,13 @@
 1. **Unified Multi-Engine Workbench (Codex / Claude / Gemini / Antigravity CLI / Grok Build / Terminal + Custom)**
    Switch engines instantly via the top bar. Built-in engines support **usage monitoring** and **completion notifications** (taskbar badges/system notifications/alert sounds). Each engine can be independently configured with **startup commands** (`codex`, `claude`, `gemini`, `agy`, `grok`, or your own command), **light/dark icons**, and **execution environments** (WSL / PowerShell 7 / Windows PowerShell / CMD / specific WSL distro), with support for custom engine extensions.
 2. **Cross-Engine History Center**
-   Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, quick search, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting) and **in-page search highlighting** for efficient history lookups.
+   Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting) and **in-page search highlighting** for efficient history lookups.
 3. **Native Git Worktree Parallel Workflow (Designed for Parallel Agents, Recommended)**
    Create or reuse worktrees directly from branches (branch badge `⎇`). Supports **single or hybrid parallel workflows** across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with a concurrent progress panel, cancellation, and rollback cleanup. Provides a seamless loop of "Create → Run → Merge → Clean" after task completion.
 4. **Complete Git Panel for Review, Commit, and History**
    Work with local changes without leaving CodexFlow: review side-by-side diffs, stage precise changes, write commits, pull/fetch/push, inspect branches and worktrees, browse the commit graph, and open commit details with changed files and patch context. It turns agent output into a clean review-to-commit workflow instead of a pile of terminal commands.
 5. **GUI Input for CLI: @Files / @Rules / Images / Drag-and-Drop**
-   The input box supports **pasting images (with inline previews)**, dragging files/directories, and `@` quick selection for project files/directories. Supports full-screen expansion for crafting long and complex prompts, along with scheduled and repeating messages.
+   The input box supports **pasting images (with inline previews)**, dragging **or pasting copied** files/directories, and `@` quick selection for project files/directories. Supports full-screen expansion for crafting long and complex prompts, along with scheduled and repeating messages.
 6. **One-Click Resume for History Sessions**
    Compatible with various CLI resume strategies; handles WSL/Windows path differences gracefully. Allows resuming conversations within the app or in an external console with one click.
 7. **Engine Completion Notifications**
@@ -100,6 +100,7 @@
 
 ### Installation
 - If a release version is available, download the latest installer from **[Releases](https://github.com/lulu-sk/CodexFlow/releases)**.
+- Starting with 1.0, the Windows portable build can **download and install updates in-app**; upgrading from 0.x requires one manual download.
 - Otherwise, follow the "Development & Build" section below to package it locally.
 
 ### First-Time Use
