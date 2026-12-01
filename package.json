@@ -18,7 +18,7 @@
   "type": "commonjs",
   "scripts": {
     "native:electron": "cross-env npm_config_napi_build_version=8 electron-builder install-app-deps",
-    "native:node": "cross-env npm_config_runtime=node npm rebuild better-sqlite3",
+    "native:node": "node scripts/rebuild-node-sqlite.cjs",
     "postinstall": "patch-package && npm run build:electron && npm run native:electron",
     "predev": "npm run native:electron",
     "dev:web": "vite --config web/vite.config.mts",
