@@ -94,7 +94,24 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   for (const name of files) {
     if (name !== UPDATE_MANIFEST && manifest.files[name] !== fileDigest(path.join(root, name))) throw new Error(`绿色版摘要不匹配：${name}`);
   }
+  assertNoLocalPaths(root, files);
   console.log(`[release-check] 绿色版清单已验证：${listed.length} 个文件`);
+}
+
+/**
+ * 断言发布文件（含 asar 原始字节）不含构建机的仓库路径或用户主目录。
+ */
+function assertNoLocalPaths(root, files) {
+  // shortcut: 只匹配原样、全小写、全大写、正斜杠、字符串转义的双反斜杠写法及其 UTF-16LE 形式，发现其他编码形式的泄漏时再扩充。
+  const needles = [...new Set([repoRoot, require("node:os").homedir()].flatMap((dir) => {
+    const slash = dir.split(path.sep).join("/");
+    const escaped = dir.split(path.sep).join("\\\\");
+    return [dir, dir.toLowerCase(), dir.toUpperCase(), slash, slash.toLowerCase(), escaped, escaped.toLowerCase()];
+  }))].flatMap((text) => [Buffer.from(text, "utf8"), Buffer.from(text, "utf16le")]);
+  for (const name of files) {
+    const data = fs.readFileSync(path.join(root, name));
+    if (needles.some((needle) => data.includes(needle))) throw new Error(`绿色版包含构建机本地路径：${name}`);
+  }
 }
 
 /** 只在绿色版流程中为已完成打包的文件生成受管清单。 */
