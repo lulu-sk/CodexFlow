@@ -188,6 +188,18 @@ const APP_WINDOW_MODE = readArgValue("--codexflow-app-window-mode=").toLowerCase
   : "main";
 
 contextBridge.exposeInMainWorld('host', {
+  update: {
+    getState: () => ipcRenderer.invoke("update.getState"),
+    download: (args: { version: string }) => ipcRenderer.invoke("update.download", args),
+    cancel: () => ipcRenderer.invoke("update.cancel"),
+    restart: (args?: { confirmedSessions?: number }) => ipcRenderer.invoke("update.restart", args),
+    ackResult: (args: { taskId: string }) => ipcRenderer.invoke("update.ackResult", args),
+    onState: (callback: (value: unknown) => void) => {
+      const listener = (_event: unknown, value: unknown) => callback(value);
+      ipcRenderer.on("update:state", listener);
+      return () => ipcRenderer.removeListener("update:state", listener);
+    },
+  },
   scheduledMessages: {
     /** 读取本次应用运行中的预约列表。 */
     list: () => ipcRenderer.invoke("scheduledMessages.list"),

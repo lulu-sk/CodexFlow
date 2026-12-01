@@ -12,8 +12,6 @@ import { copyHistoryFile } from "./clipboard";
 import { normalizeImageSourceToFilePath } from "../images";
 import { uncToWsl } from "../wsl";
 
-protocol.registerSchemesAsPrivileged([{ scheme: "codexflow-history", privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true } }]);
-
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; abort?: () => void };
 type Handle = { token: string; owner: number; source: string; directory: string; ready: Promise<DetailSnapshot>; snapshot?: DetailSnapshot; controller: AbortController };
 

@@ -1,0 +1,769 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>CodexFlow 应用内更新 · 交互原型</title>
+<!-- 设计原型，不是产品代码：配合 docs/in-app-update-design.zh-CN.md 使用。地址栏 #phase=ready&theme=dark 可直达指定状态。 -->
+<style>
+:root { --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif; --mono: "Cascadia Mono", "JetBrains Mono", Consolas, monospace; --ease: cubic-bezier(.25,.1,.25,1); }
+* { box-sizing: border-box; }
+html, body { height: 100%; margin: 0; }
+body { font-family: var(--font); font-size: 13px; color: #1d1d1f; background: #e9e9ee; display: grid; grid-template-columns: 340px 1fr; }
+button { font: inherit; color: inherit; cursor: pointer; border: 0; background: none; }
+textarea, select { font: inherit; }
+
+/* ---------- 应用主题变量（取自 web/src/index.css） ---------- */
+.cf { --cf-app-bg:#f5f5f7; --cf-surface-solid:#fff; --cf-surface-muted:#f9f9fb; --cf-surface-hover:rgba(0,0,0,.04); --cf-border:rgba(0,0,0,.08); --cf-border-strong:rgba(0,0,0,.15);
+  --cf-text-primary:#1d1d1f; --cf-text-secondary:#6e6e73; --cf-text-muted:#86868b; --cf-accent:#007aff; --cf-accent-hover:#0051d5; --cf-accent-light:rgba(0,122,255,.1);
+  --cf-red:#ff3b30; --cf-red-text:#d70015; --cf-red-light:rgba(255,59,48,.1); --cf-green:#34c759; --cf-green-text:#248a3d; --cf-green-light:rgba(52,199,89,.12);
+  --cf-yellow-light:rgba(255,204,0,.16); --cf-warning:#9a6700; --topbar:rgba(255,255,255,.72); --btn2:rgba(0,0,0,.05); --btn2-hover:rgba(0,0,0,.08);
+  --shadow-xl:0 20px 40px rgba(0,0,0,.15),0 8px 16px rgba(0,0,0,.12); --shadow-md:0 6px 12px rgba(0,0,0,.1),0 2px 6px rgba(0,0,0,.08); color: var(--cf-text-primary); }
+.cf.dark { --cf-app-bg:#1c1c1e; --cf-surface-solid:#2c2c2e; --cf-surface-muted:#232325; --cf-surface-hover:rgba(255,255,255,.08); --cf-border:rgba(255,255,255,.1); --cf-border-strong:rgba(255,255,255,.18);
+  --cf-text-primary:#f5f5f7; --cf-text-secondary:#98989d; --cf-text-muted:#636366; --cf-accent:#0a84ff; --cf-accent-hover:#409cff; --cf-accent-light:rgba(10,132,255,.16);
+  --cf-red:#ff453a; --cf-red-text:#ff6961; --cf-red-light:rgba(255,69,58,.15); --cf-green:#32d74b; --cf-green-text:#32d74b; --cf-green-light:rgba(50,215,75,.15);
+  --cf-yellow-light:rgba(255,214,10,.14); --cf-warning:#ffd60a; --topbar:rgba(30,30,32,.72); --btn2:rgba(255,255,255,.08); --btn2-hover:rgba(255,255,255,.13);
+  --shadow-xl:0 20px 40px rgba(0,0,0,.55),0 8px 16px rgba(0,0,0,.4); --shadow-md:0 6px 12px rgba(0,0,0,.4),0 2px 6px rgba(0,0,0,.3); }
+
+/* ---------- 左侧控制台 ---------- */
+.console { height: 100vh; overflow: auto; background: #fbfbfd; border-right: 1px solid rgba(0,0,0,.08); padding: 18px 16px 28px; }
+.console h1 { font-size: 15px; margin: 0; }
+.console .sub { color: #6e6e73; margin: 4px 0 14px; font-size: 12px; }
+.csec { margin-top: 16px; }
+.sec-t { font-size: 11px; font-weight: 600; letter-spacing: .04em; color: #86868b; text-transform: uppercase; margin-bottom: 8px; }
+.row { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin: 6px 0; }
+.row > span { color: #3a3a3c; }
+.seg { display: inline-flex; background: rgba(0,0,0,.06); border-radius: 8px; padding: 2px; }
+.seg button { padding: 3px 10px; border-radius: 6px; font-size: 12px; color: #3a3a3c; }
+.seg button.on { background: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.12); color: #1d1d1f; font-weight: 600; }
+.grid-btns { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 6px; }
+.cbtn { padding: 6px 8px; border-radius: 8px; background: #fff; border: 1px solid rgba(0,0,0,.1); font-size: 12px; transition: background .15s var(--ease); }
+.cbtn:hover { background: #f2f2f5; }
+.cbtn.primary { background: #007aff; color: #fff; border-color: #007aff; font-weight: 600; }
+.cbtn.primary:hover { background: #0062d6; }
+.cbtn.wide { width: 100%; }
+.console select { padding: 4px 6px; border-radius: 6px; border: 1px solid rgba(0,0,0,.15); background: #fff; font-size: 12px; }
+.console textarea { width: 100%; height: 210px; resize: vertical; font-family: var(--mono); font-size: 11.5px; line-height: 1.5; padding: 8px; border-radius: 8px; border: 1px solid rgba(0,0,0,.14); background: #fff; outline: none; }
+.console textarea:focus { border-color: #007aff; box-shadow: 0 0 0 3px rgba(0,122,255,.15); }
+.jstat { font-size: 12px; margin-top: 6px; }
+.jstat.ok { color: #248a3d; } .jstat.bad { color: #d70015; }
+.tips { margin: 0; padding-left: 16px; color: #48484a; font-size: 12px; line-height: 1.7; }
+.link { color: #007aff; cursor: pointer; }
+
+/* ---------- 桌面与窗口 ---------- */
+.stage { height: 100vh; overflow: auto; padding: 28px; background: radial-gradient(1200px 600px at 20% 0%, #dfe7f5 0%, transparent 60%), radial-gradient(900px 600px at 100% 100%, #efe6f2 0%, transparent 60%), #e6e8ee; }
+.desk { position: relative; min-height: 700px; display: flex; align-items: flex-start; justify-content: center; }
+.win { position: relative; width: min(1120px, 100%); height: 700px; border-radius: 10px; overflow: hidden; background: var(--cf-app-bg); box-shadow: 0 30px 60px rgba(15,23,42,.22), 0 0 0 1px rgba(0,0,0,.08); transition: opacity .35s var(--ease), transform .35s var(--ease); display: flex; flex-direction: column; }
+.win.hidden { opacity: 0; transform: scale(.98); pointer-events: none; }
+.caption { height: 32px; display: flex; align-items: center; justify-content: space-between; padding-left: 12px; background: var(--cf-surface-solid); border-bottom: 1px solid var(--cf-border); font-size: 12px; color: var(--cf-text-secondary); flex: none; }
+.caption .ttl { display: flex; align-items: center; gap: 8px; }
+.caption .ctl { display: flex; }
+.caption .ctl span { width: 44px; height: 32px; display: grid; place-items: center; font-size: 12px; }
+.topbar { position: relative; z-index: 2; display: flex; align-items: center; justify-content: space-between; padding: 10px 16px; border-bottom: 1px solid var(--cf-border); background: var(--topbar); backdrop-filter: blur(12px); flex: none; }
+.prov { display: flex; align-items: center; gap: 8px; padding: 5px 10px 5px 6px; border-radius: 999px; background: var(--btn2); font-weight: 600; }
+.prov i { width: 20px; height: 20px; border-radius: 6px; background: linear-gradient(135deg,#10a37f,#0b7a5f); display: inline-block; }
+.prov small { font-weight: 400; color: var(--cf-text-secondary); }
+.tb-right { display: flex; align-items: center; gap: 8px; }
+.btn2 { height: 28px; padding: 0 11px; border-radius: 8px; background: var(--btn2); display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; transition: background .15s var(--ease), transform .1s; }
+.btn2:hover { background: var(--btn2-hover); }
+.btn2:active, .btn:active, .pill:active { transform: scale(.97); }
+.main { flex: 1; display: grid; grid-template-columns: 230px 1fr; min-height: 0; }
+.side { border-right: 1px solid var(--cf-border); padding: 12px 10px; background: var(--cf-surface-muted); }
+.side .h { font-size: 11px; color: var(--cf-text-muted); font-weight: 600; margin: 4px 8px 8px; text-transform: uppercase; letter-spacing: .04em; }
+.proj { padding: 8px 10px; border-radius: 8px; margin-bottom: 2px; color: var(--cf-text-secondary); display: flex; justify-content: space-between; }
+.proj.on { background: var(--cf-accent-light); color: var(--cf-accent); font-weight: 600; }
+.content { display: flex; flex-direction: column; min-width: 0; padding: 10px 12px 12px; gap: 8px; }
+.tabs { display: flex; gap: 6px; }
+.tab { padding: 6px 12px; border-radius: 999px; border: 1px solid var(--cf-border); color: var(--cf-text-secondary); background: var(--cf-surface-solid); font-size: 12px; display: flex; align-items: center; gap: 6px; }
+.tab.on { color: var(--cf-text-primary); border-color: var(--cf-border-strong); font-weight: 600; }
+.tab .run { width: 6px; height: 6px; border-radius: 50%; background: var(--cf-green); }
+.term { flex: 1; border-radius: 10px; background: #1e1e1e; color: #d4d4d4; font-family: var(--mono); font-size: 12px; line-height: 1.65; padding: 14px 16px; overflow: hidden; }
+.term .g { color: #6a9955; } .term .b { color: #4fc1ff; } .term .y { color: #dcdcaa; } .term .m { color: #808080; }
+
+/* ---------- 顶栏胶囊 ---------- */
+.pill { height: 28px; padding: 0 11px 0 9px; border-radius: 999px; display: inline-flex; align-items: center; gap: 7px; font-size: 12.5px; font-weight: 600; font-variant-numeric: tabular-nums; transition: background .16s var(--ease), color .16s var(--ease), max-width .16s var(--ease); white-space: nowrap; }
+.pill.blue { background: var(--cf-accent-light); color: var(--cf-accent); }
+.pill.green { background: var(--cf-green-light); color: var(--cf-green-text); }
+.pill.red { background: var(--cf-red-light); color: var(--cf-red-text); }
+.pill.gray { background: var(--btn2); color: var(--cf-text-secondary); }
+.dot { width: 7px; height: 7px; border-radius: 50%; background: currentColor; position: relative; }
+.dot.pulse::after { content: ""; position: absolute; inset: -4px; border-radius: 50%; background: currentColor; opacity: .35; animation: pulse 1.8s var(--ease) infinite; }
+@keyframes pulse { 0% { transform: scale(.5); opacity: .45; } 100% { transform: scale(1.6); opacity: 0; } }
+.ring { width: 14px; height: 14px; transform: rotate(-90deg); }
+.ring circle { fill: none; stroke-width: 2.4; }
+.spin { width: 12px; height: 12px; border-radius: 50%; border: 2px solid currentColor; border-right-color: transparent; animation: spin .8s linear infinite; }
+@keyframes spin { to { transform: rotate(360deg); } }
+
+/* ---------- 对话框 ---------- */
+.overlay { position: absolute; inset: 0; z-index: 20; display: grid; place-items: center; background: rgba(0,0,0,.22); backdrop-filter: blur(5px); animation: fade .16s var(--ease); }
+.dark .overlay { background: rgba(0,0,0,.45); }
+@keyframes fade { from { opacity: 0; } }
+@keyframes rise { from { opacity: 0; transform: translateY(6px) scale(.985); } }
+.dlg { position: relative; width: 440px; border-radius: 18px; background: var(--cf-surface-solid); box-shadow: var(--shadow-xl), 0 0 0 1px var(--cf-border); animation: rise .18s var(--ease); overflow: hidden; }
+.dlg-x { position: absolute; top: 12px; right: 12px; width: 26px; height: 26px; border-radius: 50%; color: var(--cf-text-muted); display: grid; place-items: center; font-size: 16px; line-height: 1; }
+.dlg-x:hover { background: var(--cf-surface-hover); color: var(--cf-text-primary); }
+.dlg-head { display: flex; gap: 12px; align-items: center; padding: 20px 22px 14px; }
+.appicon { width: 40px; height: 40px; border-radius: 10px; flex: none; box-shadow: 0 2px 6px rgba(0,0,0,.14); }
+.dlg-title { font-size: 17px; font-weight: 650; display: flex; align-items: center; gap: 8px; }
+.dlg-sub { color: var(--cf-text-secondary); font-size: 12.5px; margin-top: 2px; font-variant-numeric: tabular-nums; }
+.badge { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; }
+.badge.blue { background: var(--cf-accent-light); color: var(--cf-accent); }
+.badge.green { background: var(--cf-green-light); color: var(--cf-green-text); }
+.badge.red { background: var(--cf-red-light); color: var(--cf-red-text); }
+.dlg-body { padding: 0 22px 4px; }
+.label { font-size: 11.5px; font-weight: 600; color: var(--cf-text-muted); margin: 2px 0 8px; }
+.notes-wrap { position: relative; }
+.notes-scroll { max-height: 220px; overflow: auto; padding-bottom: 6px; }
+.notes-wrap.more::after { content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 24px; background: linear-gradient(to bottom, transparent, var(--cf-surface-solid)); pointer-events: none; }
+ol.notes { list-style: none; margin: 0; padding: 0; }
+ol.notes li { display: flex; gap: 10px; align-items: flex-start; line-height: 1.6; padding: 3px 0; font-size: 13.5px; }
+ol.notes .num { flex: none; width: 20px; height: 20px; margin-top: 1px; border-radius: 50%; background: var(--cf-accent-light); color: var(--cf-accent); font-size: 11px; font-weight: 700; display: grid; place-items: center; font-variant-numeric: tabular-nums; }
+.note-p { margin: 4px 0; line-height: 1.6; font-size: 13.5px; }
+.muted { color: var(--cf-text-secondary); }
+.banner { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; margin: 2px 0 14px; line-height: 1.55; animation: fade .16s var(--ease); }
+.banner .ic { flex: none; width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 11px; font-weight: 800; color: #fff; margin-top: 1px; }
+.banner.green { background: var(--cf-green-light); } .banner.green .ic { background: var(--cf-green); }
+.banner.red { background: var(--cf-red-light); } .banner.red .ic { background: var(--cf-red); }
+.banner.yellow { background: var(--cf-yellow-light); color: var(--cf-text-primary); } .banner.yellow .ic { background: #ff9f0a; }
+.banner b { display: block; font-weight: 600; }
+.prog { margin: 14px 0 6px; animation: fade .16s var(--ease); }
+.prog-top { display: flex; justify-content: space-between; font-weight: 600; margin-bottom: 8px; font-variant-numeric: tabular-nums; }
+.bar { height: 6px; border-radius: 999px; background: var(--cf-surface-hover); overflow: hidden; position: relative; }
+.dark .bar { background: rgba(255,255,255,.1); }
+.fill { height: 100%; border-radius: inherit; background: linear-gradient(90deg, var(--cf-accent), #5ac8fa); transition: width .12s linear; position: relative; overflow: hidden; }
+.fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(90deg, transparent, rgba(255,255,255,.45), transparent); transform: translateX(-100%); animation: shine 1.6s var(--ease) infinite; }
+@keyframes shine { to { transform: translateX(100%); } }
+.bar.indet .fill { width: 35%; position: absolute; animation: indet 1.2s var(--ease) infinite; }
+@keyframes indet { 0% { left: -35%; } 100% { left: 100%; } }
+.prog-detail { margin-top: 8px; color: var(--cf-text-secondary); font-size: 12px; font-variant-numeric: tabular-nums; }
+.dlg-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; padding: 14px 22px 18px; }
+.links { display: flex; gap: 14px; font-size: 12.5px; }
+.links button { color: var(--cf-text-secondary); padding: 0; }
+.links button:hover { color: var(--cf-accent); }
+.btns { display: flex; gap: 8px; margin-left: auto; }
+.btn { height: 32px; padding: 0 16px; border-radius: 9px; font-weight: 600; font-size: 13px; transition: background .15s var(--ease), transform .1s; }
+.btn.pri { background: var(--cf-accent); color: #fff; box-shadow: 0 1px 2px rgba(0,0,0,.12); }
+.btn.pri:hover { background: var(--cf-accent-hover); }
+.btn.sec { background: var(--btn2); }
+.btn.sec:hover { background: var(--btn2-hover); }
+
+/* 0.x 旧版对话框（照搬现有 App.tsx 样式） */
+.legacy { width: 420px; border-radius: 12px; overflow: hidden; background: #fff; color: #334155; box-shadow: var(--shadow-xl); animation: rise .18s var(--ease); }
+.legacy-head { background: #0f172a; color: #fff; padding: 20px 24px; }
+.legacy-head .b { font-size: 11px; text-transform: uppercase; letter-spacing: .05em; color: #cbd5e1; }
+.legacy-head .t { margin-top: 8px; display: flex; gap: 8px; align-items: baseline; flex-wrap: wrap; }
+.legacy-head .t span:first-child { font-size: 20px; font-weight: 600; }
+.legacy-head .t span:last-child { font-size: 12px; color: #94a3b8; }
+.legacy-head .i { margin-top: 12px; font-size: 12px; color: rgba(203,213,225,.8); }
+.legacy-body { padding: 20px 24px; }
+.legacy-body .l { font-size: 12px; font-weight: 500; text-transform: uppercase; letter-spacing: .04em; color: #64748b; margin-bottom: 8px; }
+.legacy-body .n { max-height: 192px; overflow: auto; white-space: pre-wrap; padding: 12px; font-size: 14px; line-height: 1.6; color: #334155; background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 6px; }
+.legacy-body .f { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
+.legacy-body .f button { height: 32px; padding: 0 12px; border-radius: 6px; font-size: 13px; }
+.legacy-body .f .o { border: 1px solid #cbd5e1; } .legacy-body .f .p { background: #0f172a; color: #fff; }
+
+/* ---------- 提示卡、helper 小窗、预览条 ---------- */
+.toast { position: absolute; right: 18px; bottom: 18px; z-index: 15; width: 320px; display: flex; gap: 12px; padding: 14px 14px 14px 16px; border-radius: 14px; background: var(--cf-surface-solid); box-shadow: var(--shadow-md), 0 0 0 1px var(--cf-border); animation: rise .2s var(--ease); }
+.toast .ic { flex: none; width: 24px; height: 24px; border-radius: 50%; display: grid; place-items: center; color: #fff; font-weight: 800; font-size: 13px; }
+.toast .tt { font-weight: 600; font-size: 13.5px; }
+.toast .ds { color: var(--cf-text-secondary); margin-top: 3px; line-height: 1.5; }
+.toast .act { margin-top: 6px; color: var(--cf-accent); font-weight: 600; padding: 0; }
+.toast .x { margin-left: auto; align-self: flex-start; color: var(--cf-text-muted); width: 20px; height: 20px; border-radius: 50%; }
+.toast .x:hover { background: var(--cf-surface-hover); }
+.helper { position: absolute; top: 260px; left: 50%; transform: translateX(-50%); width: 360px; padding: 18px 20px; border-radius: 14px; background: var(--cf-surface-solid); box-shadow: var(--shadow-xl), 0 0 0 1px var(--cf-border); display: flex; gap: 14px; align-items: center; animation: rise .2s var(--ease); z-index: 30; }
+.helper .txt { flex: 1; min-width: 0; }
+.helper .t1 { font-weight: 600; margin-bottom: 10px; }
+.helper .t1.red { color: var(--cf-red-text); }
+.pbar { position: absolute; top: 10px; left: 50%; transform: translateX(-50%); z-index: 40; display: flex; align-items: center; gap: 10px; padding: 7px 8px 7px 14px; border-radius: 12px; background: rgba(28,28,30,.92); color: #f5f5f7; box-shadow: 0 10px 30px rgba(0,0,0,.3); backdrop-filter: blur(10px); font-size: 12px; white-space: nowrap; max-width: calc(100% - 20px); flex-wrap: wrap; }
+.pbar.err { background: rgba(160,20,20,.95); }
+.pbar .nm { font-weight: 600; }
+.pbar .nm small { color: #a1a1a6; font-weight: 400; margin-left: 4px; }
+.pbar .seg { background: rgba(255,255,255,.1); }
+.pbar .seg button { color: #d1d1d6; padding: 3px 8px; }
+.pbar .seg button.on { background: rgba(255,255,255,.22); color: #fff; box-shadow: none; }
+.pbar .st { color: #a1a1a6; }
+.pbar .px { width: 24px; height: 24px; border-radius: 6px; color: #d1d1d6; }
+.pbar .px:hover { background: rgba(255,255,255,.12); }
+.pbar .flash { color: #ffd60a; }
+.about { width: 380px; border-radius: 18px; background: var(--cf-surface-solid); box-shadow: var(--shadow-xl), 0 0 0 1px var(--cf-border); padding: 22px; animation: rise .18s var(--ease); position: relative; }
+.about .hd { display: flex; gap: 12px; align-items: center; margin-bottom: 16px; }
+.about .ver { color: var(--cf-text-secondary); margin-top: 2px; }
+.about .ft { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 14px; border-top: 1px solid var(--cf-border); }
+.hint { position: absolute; top: 56px; left: 50%; transform: translateX(-50%); z-index: 45; padding: 7px 12px; border-radius: 8px; background: rgba(28,28,30,.9); color: #fff; font-size: 12px; animation: rise .16s var(--ease); }
+@media (prefers-reduced-motion: reduce) { .dot.pulse::after, .fill::after { animation: none; } * { animation-duration: .01ms !important; transition-duration: .01ms !important; } }
+</style>
+</head>
+<body>
+<aside class="console">
+  <h1>应用内更新 · 交互原型</h1>
+  <div class="sub">模拟 CodexFlow 1.0.0 → 新版本。所有数据都是示例。</div>
+
+  <div class="csec">
+    <div class="sec-t">演示</div>
+    <div class="row"><button class="cbtn primary wide" data-act="demo">▶ 自动演示完整流程</button></div>
+    <div class="row"><button class="cbtn wide" data-act="reset">↺ 重置到“刚启动，发现新版”</button></div>
+  </div>
+
+  <div class="csec">
+    <div class="sec-t">跳到阶段</div>
+    <div class="grid-btns">
+      <button class="cbtn" data-jump="available">发现新版</button>
+      <button class="cbtn" data-jump="downloading">下载中</button>
+      <button class="cbtn" data-jump="background">后台下载</button>
+      <button class="cbtn" data-jump="verifying">准备中</button>
+      <button class="cbtn" data-jump="ready">已就绪</button>
+      <button class="cbtn" data-jump="warn">会话警告</button>
+      <button class="cbtn" data-jump="error">下载失败</button>
+      <button class="cbtn" data-jump="applying">重启中</button>
+      <button class="cbtn" data-jump="done">更新完成</button>
+      <button class="cbtn" data-jump="rolledBack">已回滚</button>
+      <button class="cbtn" data-jump="recoveryRequired">恢复失败</button>
+      <button class="cbtn" data-jump="dev">开发环境</button>
+      <button class="cbtn" data-jump="about">关于面板</button>
+    </div>
+  </div>
+
+  <div class="csec">
+    <div class="sec-t">场景</div>
+    <div class="row"><span>运行中的终端会话</span><span class="seg" data-seg="sessions"><button data-v="0">0</button><button data-v="3">3</button></span></div>
+    <div class="row"><span>替换文件结果</span><span class="seg" data-seg="applyFail"><button data-v="0">成功</button><button data-v="1">失败回滚</button></span></div>
+    <div class="row"><span>下载失败原因</span>
+      <select id="errSel">
+        <option value="network">网络中断</option><option value="not_found">找不到附件</option><option value="corrupt">文件不完整</option>
+        <option value="extract_failed">解压失败</option><option value="not_writable">目录不可写</option><option value="disk_full">磁盘不足</option><option value="busy">文件被占用</option>
+      </select>
+    </div>
+    <div class="row"><button class="cbtn wide" data-act="interrupt">⚡ 模拟下载中断（下载中可用）</button></div>
+  </div>
+
+  <div class="csec">
+    <div class="sec-t">外观</div>
+    <div class="row"><span>主题</span><span class="seg" data-seg="theme"><button data-v="light">亮</button><button data-v="dark">暗</button></span></div>
+    <div class="row"><span>语言</span><span class="seg" data-seg="lang"><button data-v="zh">中文</button><button data-v="en">English</button></span></div>
+  </div>
+
+  <div class="csec">
+    <div class="sec-t">文案预览（模拟 CODEXFLOW_UPDATE_PREVIEW）</div>
+    <div class="row"><span>预览模式</span><span class="seg" data-seg="preview"><button data-v="0">关</button><button data-v="1">开</button></span></div>
+    <textarea id="json" spellcheck="false"></textarea>
+    <div id="jstat" class="jstat"></div>
+    <div class="row"><span class="link" data-act="sample">恢复示例</span><span class="link" data-act="long">换成长文案试试</span></div>
+  </div>
+
+  <div class="csec">
+    <div class="sec-t">交互要点</div>
+    <ol class="tips">
+      <li>每一刻只有一个主按钮。</li>
+      <li>下载中关窗 = 后台继续；就绪后关窗 = 关闭应用时自动完成。</li>
+      <li>同一版本只主动弹一次，之后只剩顶栏胶囊。</li>
+      <li>“跳过此版本”是文字链接，不和主按钮抢。</li>
+      <li>有会话时在对话框里直接说明，不弹系统框。</li>
+    </ol>
+  </div>
+</aside>
+
+<main class="stage">
+  <div class="desk cf" id="desk">
+    <div class="win" id="win">
+      <div class="caption"><span class="ttl"><svg width="14" height="14" viewBox="0 0 40 40"><use href="#logo"/></svg>CodexFlow</span><span class="ctl"><span>—</span><span>☐</span><span>✕</span></span></div>
+      <div class="topbar">
+        <div class="prov"><i></i>Codex <small>gpt · WSL</small> ▾</div>
+        <div class="tb-right">
+          <span id="pill"></span>
+          <button class="btn2" data-act="noop">⚙ <span data-t="settings"></span></button>
+          <button class="btn2" data-act="about">ⓘ <span data-t="about"></span></button>
+        </div>
+      </div>
+      <div class="main">
+        <div class="side">
+          <div class="h">Projects</div>
+          <div class="proj on">sample-app <span>2</span></div>
+          <div class="proj">web-playground</div>
+          <div class="proj">notes</div>
+          <div class="proj">infra-scripts</div>
+        </div>
+        <div class="content">
+          <div class="tabs"><span class="tab on"><span class="run"></span>codex · main</span><span class="tab"><span class="run"></span>claude · fix-login</span><span class="tab">+</span></div>
+          <div class="term">
+            <div class="m">~/work/sample-app (main)</div>
+            <div><span class="g">❯</span> codex</div>
+            <div class="b">▌ 帮我把登录页的表单校验抽成独立 hook</div>
+            <div class="m">• Reading src/pages/login.tsx</div>
+            <div class="m">• Editing src/hooks/useLoginForm.ts</div>
+            <div><span class="y">✔</span> 已新增 useLoginForm，并在 login.tsx 中替换原有逻辑（+48 −31）</div>
+            <div class="m">• Running npm test -- login</div>
+            <div><span class="g">PASS</span> src/pages/login.test.tsx (6 tests)</div>
+          </div>
+        </div>
+      </div>
+      <div id="overlay"></div>
+      <div id="toast"></div>
+      <div id="pbar"></div>
+      <div id="hint"></div>
+    </div>
+    <div id="helper"></div>
+  </div>
+</main>
+
+<svg width="0" height="0" style="position:absolute">
+  <defs>
+    <linearGradient id="lg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5ac8fa"/><stop offset="1" stop-color="#007aff"/></linearGradient>
+    <symbol id="logo" viewBox="0 0 40 40"><rect width="40" height="40" rx="10" fill="url(#lg)"/><path d="M11 25c4-9 8 3 12-6s6-4 6-4" stroke="#fff" stroke-width="3.2" fill="none" stroke-linecap="round"/><circle cx="29" cy="15" r="2.6" fill="#fff"/></symbol>
+  </defs>
+</svg>
+
+<script>
+"use strict";
+const MB = 1024 * 1024;
+const TOTAL = 112.4 * MB;
+const SAMPLE = {
+  version: "1.0.1",
+  notes: "1. 应用内更新：点一下就能下载，关闭 CodexFlow 时自动完成\n2. 历史记录搜索更快，打开大型会话不再卡顿\n3. 终端粘贴长文本更稳定\n4. 修复 WSL 路径包含空格时无法启动的问题\n5. 暗色主题下的文字对比度更清晰",
+  notesLocales: {
+    zh: "1. 应用内更新：点一下就能下载，关闭 CodexFlow 时自动完成\n2. 历史记录搜索更快，打开大型会话不再卡顿\n3. 终端粘贴长文本更稳定\n4. 修复 WSL 路径包含空格时无法启动的问题\n5. 暗色主题下的文字对比度更清晰",
+    en: "1. In-app updates: one click to download, applied when you close CodexFlow\n2. Faster history search; large sessions open without stutter\n3. More reliable long-text paste in the terminal\n4. Fixed startup failure when the WSL path contains spaces\n5. Clearer text contrast in dark theme"
+  },
+  url: "https://github.com/lulu-sk/CodexFlow/releases/latest"
+};
+const LONG_ZH = Array.from({ length: 9 }, (_, i) => `${i + 1}. 这是一条故意写得比较长的示例更新说明，用来观察换行、滚动和底部渐隐在长文案下的表现（第 ${i + 1} 条）`).join("\n");
+
+const I18N = {
+  zh: {
+    settings: "设置", about: "关于", newBadge: "新版本", readyBadge: "已就绪", errorBadge: "失败",
+    subtitle: "当前 {current} · 约 {size}", notesTitle: "更新内容", notesFallback: "这个版本没有填写更新说明，可以在发布说明里查看详情。",
+    installNow: "立即更新", later: "稍后", skip: "跳过此版本", viewRelease: "发布说明 ↗",
+    downloadingTitle: "正在下载 v{version}", downloadDetail: "{received} / {total} · {speed}/s · 约 {eta}",
+    downloadHint: "可以关闭此窗口，下载会在后台继续。", background: "后台下载", cancelDownload: "取消下载",
+    verifying: "正在校验并准备新版本…", backgroundRun: "后台进行",
+    readyTitle: "新版本已就绪", readyHint: "已下载并校验完成。关闭 CodexFlow 时会自动完成更新。",
+    restartNow: "重启完成更新", sessionsWarning: "有 {count} 个终端会话正在运行，重启会结束它们。", restartAnyway: "仍然重启",
+    retry: "重试", browserDownload: "用浏览器下载", goDownload: "前往下载", unsupportedDev: "开发环境不支持应用内更新。",
+    errTitle: "更新没有完成",
+    errors: {
+      network: "下载中断了，请检查网络或代理设置后重试。", not_found: "没有找到这个版本的安装包，可能还在发布中。",
+      corrupt: "下载的文件不完整，请重试。", extract_failed: "解压失败，请重试或用浏览器下载。",
+      not_writable: "程序所在文件夹没有写入权限，无法自动更新。", disk_full: "磁盘空间不足，请释放空间后重试。",
+      busy: "有文件被占用。请关闭其他 CodexFlow 窗口后重试。"
+    },
+    pill: { available: "v{version} 可更新", downloading: "下载中 {percent}%", preparing: "正在准备…", ready: "重启以更新", error: "更新失败" },
+    done: "已更新到 v{version}", doneLink: "看看更新了什么 ↗", rolledBack: "更新未完成，已恢复到 v{version}",
+    helperApplying: "正在更新 CodexFlow 至 v{version}…", helperRolledBack: "更新未完成，已恢复旧版本",
+    recoveryTitle: "旧版本尚未恢复", recoveryDetail: "文件 resources/app.asar 被占用。关闭占用程序后可重试。备份和恢复入口保存在安装目录的 .cf-update 文件夹中。", retryRecovery: "重试恢复",
+    sec: "{n} 秒", min: "{n} 分钟",
+    legacy: { badge: "发现新版本", title: "CodexFlow {version}", current: "当前版本 v{version}", intro: "以下是更新内容摘要，感谢你持续关注 CodexFlow。", notesTitle: "更新内容", notesFallback: "已发现新版本，详情请前往下载页查看完整发布说明。", later: "稍后提醒", skip: "跳过本次", download: "前往下载" },
+    aboutEdition: "绿色版", aboutEditionDev: "开发环境", check: "检查更新", checking: "正在检查…", upToDate: "已是最新版本",
+    hintBrowser: "原型：这里会用浏览器打开该版本的 Release 页面", hintPreview: "预览模式：按钮只切换阶段，不执行真实操作", hintSkipped: "已跳过 v{version}，之后有更新版本时再提醒"
+  },
+  en: {
+    settings: "Settings", about: "About", newBadge: "New", readyBadge: "Ready", errorBadge: "Failed",
+    subtitle: "Current {current} · about {size}", notesTitle: "What's new", notesFallback: "No notes for this version. See the release notes for details.",
+    installNow: "Update now", later: "Later", skip: "Skip this version", viewRelease: "Release notes ↗",
+    downloadingTitle: "Downloading v{version}", downloadDetail: "{received} / {total} · {speed}/s · about {eta}",
+    downloadHint: "You can close this window. The download continues in the background.", background: "Download in background", cancelDownload: "Cancel download",
+    verifying: "Verifying and preparing the new version…", backgroundRun: "Run in background",
+    readyTitle: "Update ready", readyHint: "Downloaded and verified. It will be applied when you close CodexFlow.",
+    restartNow: "Restart to update", sessionsWarning: "{count} terminal sessions are running and will be closed.", restartAnyway: "Restart anyway",
+    retry: "Retry", browserDownload: "Download in browser", goDownload: "Go to download", unsupportedDev: "In-app update is not available in development.",
+    errTitle: "Update not completed",
+    errors: {
+      network: "The download was interrupted. Check your network or proxy and retry.", not_found: "The package for this version was not found. It may still be publishing.",
+      corrupt: "The downloaded file is incomplete. Please retry.", extract_failed: "Extraction failed. Retry or download in your browser.",
+      not_writable: "The app folder is not writable, so it cannot update itself.", disk_full: "Free up disk space and retry.",
+      busy: "Some files are in use. Close other CodexFlow windows and retry."
+    },
+    pill: { available: "v{version} available", downloading: "Downloading {percent}%", preparing: "Preparing…", ready: "Restart to update", error: "Update failed" },
+    done: "Updated to v{version}", doneLink: "See what's new ↗", rolledBack: "Update not completed. Restored v{version}",
+    helperApplying: "Updating CodexFlow to v{version}…", helperRolledBack: "Update not completed. Previous version restored",
+    recoveryTitle: "Previous version still needs recovery", recoveryDetail: "Close the program using resources/app.asar and retry. The backup and recovery shortcut are in .cf-update in the app folder.", retryRecovery: "Retry recovery",
+    sec: "{n} s", min: "{n} min",
+    legacy: { badge: "New version available", title: "CodexFlow {version}", current: "Current version v{version}", intro: "Here's a quick overview of the changes. Thank you for supporting CodexFlow.", notesTitle: "Release Notes", notesFallback: "A new version is available. Visit the download page for the full release notes.", later: "Remind me later", skip: "Skip this version", download: "Go to download" },
+    aboutEdition: "Portable", aboutEditionDev: "Development", check: "Check for updates", checking: "Checking…", upToDate: "You're up to date",
+    hintBrowser: "Prototype: this opens the release page in your browser", hintPreview: "Preview mode: buttons only switch stages", hintSkipped: "Skipped v{version}. You'll be notified about later versions."
+  }
+};
+
+// 原型状态：phase 对应主进程快照；其余字段是界面或演示用的场景开关。
+const S = {
+  current: "1.0.0", latest: SAMPLE, phase: "available", dialog: true, warn: false, received: 0, speed: 0,
+  edition: "portable", sessions: 3, applyFail: false, errorCode: "network", theme: "light", lang: "zh",
+  preview: false, legacy: false, previewErr: null, skippedVersion: null, toast: null, helper: null, appHidden: false, about: null, hint: "", boost: 1
+};
+let ticker = null, hintTimer = null, toastTimer = null, runId = 0;
+
+const $ = (s) => document.querySelector(s);
+/** 转义用户可编辑的文案，原型与产品一样按纯文本渲染。 */
+const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+/** 取当前语言的界面文案并替换 {占位符}。 */
+function t(key, vars) {
+  let v = key.split(".").reduce((o, k) => (o ? o[k] : undefined), I18N[S.lang]);
+  if (typeof v !== "string") return key;
+  for (const [k, x] of Object.entries(vars || {})) v = v.split(`{${k}}`).join(String(x));
+  return v;
+}
+const fmtSize = (b) => `${(b / MB).toFixed(1)} MB`;
+const fmtEta = (s) => (s >= 60 ? t("min", { n: Math.ceil(s / 60) }) : t("sec", { n: Math.max(1, Math.round(s)) }));
+const pct = () => Math.min(100, Math.floor((S.received / TOTAL) * 100));
+const notesText = () => (S.latest.notesLocales && S.latest.notesLocales[S.lang]) || S.latest.notes || "";
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const logo = (size) => `<svg class="appicon" style="width:${size}px;height:${size}px" viewBox="0 0 40 40"><use href="#logo"/></svg>`;
+
+/** 按设计稿 6.7 的两条规则渲染更新内容：编号行成列表，其余非空行成段落。 */
+function renderNotes(text) {
+  let html = "", open = false;
+  for (const raw of String(text).split(/\r?\n/)) {
+    const line = raw.trim();
+    const m = /^(\d+)\.\s+(.*)$/.exec(line);
+    if (m) {
+      if (!open) { html += '<ol class="notes">'; open = true; }
+      html += `<li><span class="num">${m[1]}</span><span>${esc(m[2])}</span></li>`;
+      continue;
+    }
+    if (open) { html += "</ol>"; open = false; }
+    if (line) html += `<p class="note-p">${esc(line)}</p>`;
+  }
+  return open ? html + "</ol>" : html;
+}
+
+/** 顶栏胶囊：与对话框共用同一个阶段状态。 */
+function renderPill() {
+  const v = S.latest.version;
+  const hidden = S.legacy || S.phase === "idle" || (S.phase === "available" && S.skippedVersion === v);
+  if (hidden) return void ($("#pill").innerHTML = "");
+  let cls = "blue", icon = '<span class="dot pulse"></span>', text = t("pill.available", { version: v });
+  if (S.phase === "downloading") {
+    const p = pct(), c = 2 * Math.PI * 5.5;
+    cls = "blue";
+    icon = `<svg class="ring" viewBox="0 0 14 14"><circle cx="7" cy="7" r="5.5" stroke="currentColor" opacity=".22"/><circle cx="7" cy="7" r="5.5" stroke="currentColor" stroke-linecap="round" stroke-dasharray="${c}" stroke-dashoffset="${c * (1 - p / 100)}"/></svg>`;
+    text = t("pill.downloading", { percent: p });
+  } else if (S.phase === "verifying") { cls = "gray"; icon = '<span class="spin"></span>'; text = t("pill.preparing"); }
+  else if (S.phase === "ready") { cls = "green"; icon = "⬆"; text = t("pill.ready"); }
+  else if (S.phase === "error") { cls = "red"; icon = '<span class="dot"></span>'; text = t("pill.error"); }
+  $("#pill").innerHTML = `<button class="pill ${cls}" data-act="open">${icon}<span>${esc(text)}</span></button>`;
+}
+
+/** 新版更新对话框：每个阶段只有一个主按钮。 */
+function dialogHtml() {
+  const v = esc(S.latest.version), ph = S.phase;
+  const badge = ph === "ready" ? `<span class="badge green">${t("readyBadge")}</span>`
+    : ph === "error" ? `<span class="badge red">${t("errorBadge")}</span>` : `<span class="badge blue">${t("newBadge")}</span>`;
+  const notes = notesText();
+  const notesBlock = `<div class="label">${t("notesTitle")}</div><div class="notes-wrap" id="nw"><div class="notes-scroll" id="ns">${notes ? renderNotes(notes) : `<p class="note-p muted">${t("notesFallback")}</p>`}</div></div>`;
+  let top = "", bottom = "", links = "", btns = "";
+  const release = `<button data-act="release">${t("viewRelease")}</button>`;
+  if (ph === "available" && S.edition === "dev") {
+    bottom = `<p class="note-p muted" style="margin-top:12px">${t("unsupportedDev")}</p>`;
+    links = release;
+    btns = `<button class="btn sec" data-act="later">${t("later")}</button><button class="btn pri" data-act="browser">${t("goDownload")}</button>`;
+  } else if (ph === "available") {
+    links = `<button data-act="skip">${t("skip")}</button>${release}`;
+    btns = `<button class="btn sec" data-act="later">${t("later")}</button><button class="btn pri" data-act="install">${t("installNow")}</button>`;
+  } else if (ph === "downloading") {
+    bottom = `<div class="prog"><div class="prog-top"><span>${t("downloadingTitle", { version: v })}</span><span id="ppct">${pct()}%</span></div><div class="bar"><div class="fill" id="pfill" style="width:${pct()}%"></div></div><div class="prog-detail" id="pdet">${progressDetail()}</div><div class="prog-detail">${t("downloadHint")}</div></div>`;
+    links = `<button data-act="cancel">${t("cancelDownload")}</button>`;
+    btns = `<button class="btn sec" data-act="later">${t("background")}</button>`;
+  } else if (ph === "verifying") {
+    bottom = `<div class="prog"><div class="prog-top"><span>${t("verifying")}</span></div><div class="bar indet"><div class="fill"></div></div></div>`;
+    btns = `<button class="btn sec" data-act="later">${t("backgroundRun")}</button>`;
+  } else if (ph === "ready") {
+    top = `<div class="banner green"><span class="ic">✓</span><span><b>${t("readyTitle")}</b>${t("readyHint")}</span></div>`;
+    if (S.warn) bottom = `<div class="banner yellow" style="margin:14px 0 0"><span class="ic">!</span><span>${t("sessionsWarning", { count: S.sessions })}</span></div>`;
+    links = release;
+    btns = `<button class="btn sec" data-act="later">${t("later")}</button><button class="btn pri" data-act="restart">${S.warn ? t("restartAnyway") : t("restartNow")}</button>`;
+  } else if (ph === "error") {
+    top = `<div class="banner red"><span class="ic">!</span><span><b>${t("errTitle")}</b>${t("errors." + S.errorCode)}</span></div>`;
+    links = release;
+    btns = `<button class="btn sec" data-act="browser">${t("browserDownload")}</button><button class="btn pri" data-act="retry">${t("retry")}</button>`;
+  }
+  return `<div class="dlg" role="dialog" aria-modal="true">
+    <button class="dlg-x" data-act="later" aria-label="close">×</button>
+    <div class="dlg-head">${logo(40)}<div><div class="dlg-title">CodexFlow ${v} ${badge}</div><div class="dlg-sub">${t("subtitle", { current: S.current, size: fmtSize(TOTAL) })}</div></div></div>
+    <div class="dlg-body">${top}${notesBlock}${bottom}</div>
+    <div class="dlg-foot"><div class="links">${links}</div><div class="btns">${btns}</div></div>
+  </div>`;
+}
+
+/** 0.x 客户端看到的旧对话框（纯文本、只能跳浏览器），用于 1.0 发版时核对文案。 */
+function legacyHtml() {
+  const L = (k, vars) => t("legacy." + k, vars);
+  const notes = notesText();
+  return `<div class="legacy"><div class="legacy-head"><div class="b">${L("badge")}</div><div class="t"><span>${esc(L("title", { version: S.latest.version }))}</span><span>${esc(L("current", { version: "0.9.0" }))}</span></div><div class="i">${L("intro")}</div></div>
+    <div class="legacy-body">${notes ? `<div class="l">${L("notesTitle")}</div><div class="n">${esc(notes)}</div>` : `<div style="font-size:14px;color:#475569">${L("notesFallback")}</div>`}
+    <div class="f"><button data-act="later">${L("later")}</button><button class="o" data-act="skip">${L("skip")}</button><button class="p" data-act="browser">${L("download")}</button></div></div></div>`;
+}
+
+/** 关于面板：版本号旁标出形态，检查更新复用同一个对话框。 */
+function aboutHtml() {
+  const ed = S.edition === "dev" ? t("aboutEditionDev") : t("aboutEdition");
+  const status = S.about === "checking" ? `<span class="muted">${t("checking")}</span>` : S.about === "latest" ? `<span style="color:var(--cf-green-text)">✓ ${t("upToDate")}</span>` : "";
+  return `<div class="about"><button class="dlg-x" data-act="closeAbout">×</button><div class="hd">${logo(44)}<div><div class="dlg-title">CodexFlow</div><div class="ver">v${esc(S.current)} · ${ed}</div></div></div>
+    <p class="note-p muted" style="margin:0 0 16px">Electron + React · Apache-2.0</p>
+    <div class="ft">${status || "<span></span>"}<button class="btn sec" data-act="check">${t("check")}</button></div></div>`;
+}
+
+function progressDetail() {
+  const left = Math.max(0, TOTAL - S.received);
+  const sp = S.speed || 4.2 * MB;
+  return t("downloadDetail", { received: (S.received / MB).toFixed(1), total: fmtSize(TOTAL), speed: fmtSize(sp), eta: fmtEta(left / sp) });
+}
+
+/** 预览工具条：对应设计稿 7.2，在真实应用里只在设置了环境变量时出现。 */
+function previewBarHtml() {
+  if (!S.preview) return "";
+  const segs = (name, items) => `<span class="seg" data-seg="${name}">${items.map(([v, l]) => `<button data-v="${v}">${l}</button>`).join("")}</span>`;
+  const st = notesStats();
+  const right = S.previewErr ? `<span>⚠ ${esc(S.previewErr)}</span>` : `<span class="st">${st.count} 条 · 最长 ${st.longest} 字</span>`;
+  return `<div class="pbar ${S.previewErr ? "err" : ""}"><span class="nm">文案预览<small>config9-latest.json</small></span>
+    ${segs("lang", [["zh", "中"], ["en", "EN"]])}${segs("theme", [["light", "亮"], ["dark", "暗"]])}${segs("legacy", [["0", "1.0 新版"], ["1", "0.x 旧版"]])}
+    ${segs("pphase", [["available", "发现新版"], ["downloading", "下载中"], ["ready", "已就绪"], ["warn", "会话警告"], ["done", "更新完成"], ["error", "失败"]])}
+    ${right}<button class="px" data-act="previewOff" title="关闭预览">✕</button></div>`;
+}
+
+function notesStats() {
+  const items = notesText().split(/\r?\n/).map((l) => l.trim().replace(/^\d+\.\s+/, "")).filter(Boolean);
+  return { count: items.length, longest: items.reduce((m, l) => Math.max(m, Array.from(l).length), 0) };
+}
+
+function toastHtml() {
+  if (!S.toast) return "";
+  if (S.toast === "done")
+    return `<div class="toast" data-toast><span class="ic" style="background:var(--cf-green)">✓</span><div><div class="tt">${t("done", { version: esc(S.current) })}</div><button class="act" data-act="release">${t("doneLink")}</button></div><button class="x" data-act="toastClose">×</button></div>`;
+  return `<div class="toast" data-toast><span class="ic" style="background:var(--cf-red)">!</span><div><div class="tt">${t("rolledBack", { version: esc(S.current) })}</div><div class="ds">${t("errors.busy")}</div><button class="act" data-act="browser">${t("browserDownload")}</button></div><button class="x" data-act="toastClose">×</button></div>`;
+}
+
+function helperHtml() {
+  if (!S.helper) return "";
+  if (S.helper === "recoveryRequired")
+    return `<div class="helper" role="alert">${logo(40)}<div class="txt"><div class="t1 red">${t("recoveryTitle")}</div><p>${t("recoveryDetail")}</p><button class="btn pri" data-act="retryRecovery">${t("retryRecovery")}</button></div></div>`;
+  const fail = S.helper === "rolledBack";
+  return `<div class="helper">${logo(40)}<div class="txt"><div class="t1 ${fail ? "red" : ""}">${fail ? t("helperRolledBack") : t("helperApplying", { version: esc(S.latest.version) })}</div>${fail ? "" : '<div class="bar indet"><div class="fill"></div></div>'}</div></div>`;
+}
+
+/** 整体重绘；下载进度走 renderProgress 局部刷新，避免更新内容滚动位置被重置。 */
+function render() {
+  $("#desk").classList.toggle("dark", S.theme === "dark");
+  $("#win").classList.toggle("hidden", S.appHidden);
+  document.querySelectorAll("[data-t]").forEach((el) => (el.textContent = t(el.dataset.t)));
+  renderPill();
+  let overlay = "";
+  if (S.about) overlay = aboutHtml();
+  else if (S.dialog) overlay = S.legacy ? legacyHtml() : dialogHtml();
+  $("#overlay").innerHTML = overlay ? `<div class="overlay" data-act="backdrop">${overlay}</div>` : "";
+  $("#toast").innerHTML = toastHtml();
+  $("#pbar").innerHTML = previewBarHtml();
+  $("#helper").innerHTML = helperHtml();
+  $("#hint").innerHTML = S.hint ? `<div class="hint">${esc(S.hint)}</div>` : "";
+  const nw = $("#nw"), ns = $("#ns");
+  if (nw && ns) nw.classList.toggle("more", ns.scrollHeight > ns.clientHeight + 2);
+  syncSegs();
+}
+
+function renderProgress() {
+  renderPill();
+  const f = $("#pfill");
+  if (!f) return;
+  f.style.width = pct() + "%";
+  $("#ppct").textContent = pct() + "%";
+  $("#pdet").textContent = progressDetail();
+}
+
+function syncSegs() {
+  const val = { sessions: String(S.sessions), applyFail: S.applyFail ? "1" : "0", theme: S.theme, lang: S.lang, preview: S.preview ? "1" : "0", legacy: S.legacy ? "1" : "0", pphase: S.pphase || "" };
+  document.querySelectorAll("[data-seg]").forEach((seg) => seg.querySelectorAll("button").forEach((b) => b.classList.toggle("on", b.dataset.v === val[seg.dataset.seg])));
+  $("#errSel").value = S.errorCode;
+}
+
+function hint(msg) {
+  S.hint = msg; render();
+  clearTimeout(hintTimer);
+  hintTimer = setTimeout(() => { S.hint = ""; render(); }, 2200);
+}
+
+function showToast(kind) {
+  S.toast = kind;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { S.toast = null; render(); }, 8000);
+}
+
+function stopTicker() { clearInterval(ticker); ticker = null; }
+
+/** 模拟下载：速度在 3~6 MB/s 之间波动，完成后进入校验，再进入就绪。 */
+function startDownload() {
+  stopTicker();
+  S.phase = "downloading"; S.warn = false;
+  render();
+  ticker = setInterval(() => {
+    S.speed = (3 + Math.random() * 3) * MB * S.boost;
+    S.received = Math.min(TOTAL, S.received + S.speed * 0.1);
+    if (S.received < TOTAL) return renderProgress();
+    stopTicker();
+    S.phase = "verifying"; render();
+    setTimeout(() => { if (S.phase === "verifying") { S.phase = "ready"; render(); } }, 1400);
+  }, 100);
+}
+
+/** 重启：有会话先在对话框里提示，再走 helper 小窗 → 新版提示卡（或回滚）。 */
+async function restart() {
+  if (S.sessions > 0 && !S.warn) { S.warn = true; return render(); }
+  const id = ++runId;
+  S.dialog = false; S.warn = false; S.appHidden = true; S.helper = "applying"; S.toast = null; render();
+  await sleep(2400); if (id !== runId) return;
+  if (S.applyFail) {
+    S.helper = "rolledBack"; render();
+    await sleep(1800); if (id !== runId) return;
+    S.helper = null; S.appHidden = false; S.phase = "available"; S.received = 0; showToast("rolledBack"); render();
+    return;
+  }
+  S.helper = null; S.appHidden = false; S.current = S.latest.version; S.phase = "idle"; S.received = 0; showToast("done"); render();
+}
+
+function reset() {
+  runId++; stopTicker();
+  S.skippedVersion = null;
+  Object.assign(S, { current: "1.0.0", phase: "available", dialog: true, warn: false, received: 0, speed: 0, toast: null, helper: null, appHidden: false, about: null, edition: "portable", boost: 1, pphase: "" });
+  render();
+}
+
+/** 控制台“跳到阶段”：直接摆出某个画面，方便评审。 */
+function jump(to) {
+  reset();
+  S.pphase = to;
+  if (to === "downloading" || to === "background") { S.received = TOTAL * 0.38; S.speed = 4.2 * MB; S.phase = "downloading"; S.dialog = to === "downloading"; }
+  else if (to === "verifying") { S.phase = "verifying"; }
+  else if (to === "ready") { S.phase = "ready"; }
+  else if (to === "warn") { S.phase = "ready"; S.warn = true; S.sessions = Math.max(3, S.sessions); }
+  else if (to === "error") { S.phase = "error"; S.received = TOTAL * 0.52; }
+  else if (to === "applying" || to === "recoveryRequired") { S.phase = "ready"; S.dialog = false; S.appHidden = true; S.helper = to; }
+  else if (to === "done") { S.current = S.latest.version; S.phase = "idle"; S.dialog = false; S.toast = "done"; }
+  else if (to === "rolledBack") { S.phase = "available"; S.dialog = false; S.toast = "rolledBack"; }
+  else if (to === "dev") { S.edition = "dev"; }
+  else if (to === "about") { S.dialog = false; S.about = "idle"; }
+  render();
+}
+
+async function demo() {
+  reset();
+  const id = runId;
+  S.boost = 4; S.sessions = 3;
+  const step = async (ms, fn) => { await sleep(ms); if (id !== runId) throw 0; fn && fn(); render(); };
+  try {
+    await step(1400, () => startDownload());
+    await step(1600, () => { S.dialog = false; });
+    while (S.phase !== "ready") await step(200);
+    await step(1200, () => { S.dialog = true; });
+    await step(1400, () => { S.warn = true; });
+    await step(1600);
+    restart();
+  } catch {}
+}
+
+/** 解析左侧 JSON 草稿；出错时保留上一次正确内容，并给出行号。 */
+function applyJson(text) {
+  try {
+    const j = JSON.parse(text.replace(/^\uFEFF/, ""));
+    if (typeof j?.version !== "string" || !/^\d+\.\d+\.\d+$/.test(j.version)) throw new Error("version 必须是 X.Y.Z");
+    if (j.notes != null && typeof j.notes !== "string") throw new Error("notes 必须是字符串");
+    if ("notesLocales" in j && (!j.notesLocales || typeof j.notesLocales !== "object" || Array.isArray(j.notesLocales) || Object.values(j.notesLocales).some(note => typeof note !== "string")))
+      throw new Error("notesLocales 必须是由语言名和字符串组成的对象");
+    S.latest = j; S.previewErr = null;
+    const st = notesStats();
+    $("#jstat").className = "jstat ok";
+    $("#jstat").textContent = `✓ 已应用 · ${st.count} 条 · 最长 ${st.longest} 字`;
+  } catch (e) {
+    const m = /position (\d+)/.exec(e.message);
+    const line = m ? text.slice(0, Number(m[1])).split("\n").length : null;
+    S.previewErr = (line ? `第 ${line} 行：` : "") + e.message;
+    $("#jstat").className = "jstat bad";
+    $("#jstat").textContent = "✗ " + S.previewErr;
+  }
+  render();
+}
+
+function setJson(obj) {
+  $("#json").value = JSON.stringify(obj, null, 2);
+  applyJson($("#json").value);
+}
+
+/** 预览模式下按钮只切换阶段，与设计稿 7.2 一致。 */
+function previewAct(act) {
+  const map = { install: "downloading", retry: "downloading", restart: S.warn || !S.sessions ? "done" : "warn" };
+  if (map[act]) return previewPhase(map[act]);
+  hint(t("hintPreview"));
+}
+
+function previewPhase(p) {
+  S.pphase = p; S.toast = null; S.warn = false; S.dialog = true; stopTicker();
+  if (p === "downloading") { S.phase = "downloading"; S.received = TOTAL * 0.38; S.speed = 4.2 * MB; }
+  else if (p === "warn") { S.phase = "ready"; S.warn = true; S.sessions = Math.max(3, S.sessions); }
+  else if (p === "done") { S.phase = "idle"; S.dialog = false; S.toast = "done"; S.current = S.latest.version; }
+  else S.phase = p;
+  if (p !== "done") S.current = "1.0.0";
+  render();
+}
+
+document.addEventListener("click", (ev) => {
+  const seg = ev.target.closest("[data-seg] button");
+  if (seg) {
+    const name = seg.parentElement.dataset.seg, v = seg.dataset.v;
+    if (name === "sessions") S.sessions = Number(v);
+    else if (name === "applyFail") S.applyFail = v === "1";
+    else if (name === "theme") S.theme = v;
+    else if (name === "lang") { S.lang = v; applyJson($("#json").value); }
+    else if (name === "legacy") { S.legacy = v === "1"; S.dialog = true; }
+    else if (name === "pphase") return previewPhase(v);
+    else if (name === "preview") { S.preview = v === "1"; if (S.preview) previewPhase("available"); }
+    return render();
+  }
+  const jumpBtn = ev.target.closest("[data-jump]");
+  if (jumpBtn) return jump(jumpBtn.dataset.jump);
+  const el = ev.target.closest("[data-act]");
+  if (!el) return;
+  const act = el.dataset.act;
+  if (act === "backdrop") { if (ev.target !== el) return; return void (S.about ? (S.about = null) : (S.dialog = false), render()); }
+  if (S.preview && ["install", "retry", "restart", "later", "skip", "browser", "cancel"].includes(act) && el.closest(".overlay")) return previewAct(act);
+  switch (act) {
+    case "demo": return void demo();
+    case "reset": return reset();
+    case "open": S.dialog = true; return render();
+    case "later": S.dialog = false; S.warn = false; return render();
+    case "install": case "retry": return startDownload();
+    case "cancel": stopTicker(); S.phase = "available"; return render();
+    case "skip": stopTicker(); S.skippedVersion = S.latest.version; S.dialog = false; return hint(t("hintSkipped", { version: S.latest.version }));
+    case "restart": return void restart();
+    case "retryRecovery": return jump("rolledBack");
+    case "release": case "browser": return hint(t("hintBrowser"));
+    case "interrupt": if (S.phase === "downloading") { stopTicker(); S.phase = "error"; S.dialog = true; render(); } return;
+    case "toastClose": S.toast = null; return render();
+    case "about": S.about = "idle"; return render();
+    case "closeAbout": S.about = null; return render();
+    case "check":
+      S.about = "checking"; render();
+      return void setTimeout(() => {
+        if (S.phase !== "idle") { S.about = null; S.dialog = true; } else S.about = "latest";
+        render();
+      }, 900);
+    case "previewOff": S.preview = false; return render();
+    case "sample": return setJson(SAMPLE);
+    case "long": return setJson({ ...SAMPLE, notes: LONG_ZH, notesLocales: { zh: LONG_ZH, en: SAMPLE.notesLocales.en } });
+  }
+});
+$("#errSel").addEventListener("change", (e) => { S.errorCode = e.target.value; render(); });
+let jsonTimer = null;
+$("#json").addEventListener("input", (e) => { clearTimeout(jsonTimer); jsonTimer = setTimeout(() => applyJson(e.target.value), 200); });
+document.addEventListener("keydown", (e) => { if (e.key === "Escape" && !e.target.closest("textarea")) { S.about = null; S.dialog = false; S.warn = false; render(); } });
+document.addEventListener("mouseover", (e) => { if (e.target.closest("[data-toast]")) clearTimeout(toastTimer); });
+document.addEventListener("mouseout", (e) => { if (e.target.closest("[data-toast]") && S.toast) { clearTimeout(toastTimer); toastTimer = setTimeout(() => { S.toast = null; render(); }, 8000); } });
+
+/** 地址栏 #phase=ready&theme=dark&lang=en&preview=1&legacy=1 可直达指定画面，便于截图和分享。 */
+function fromHash() {
+  const q = new URLSearchParams(location.hash.slice(1));
+  if (q.get("theme")) S.theme = q.get("theme");
+  if (q.get("lang")) S.lang = q.get("lang");
+  if (q.get("preview") === "1") { S.preview = true; S.legacy = q.get("legacy") === "1"; previewPhase(q.get("phase") || "available"); return; }
+  if (q.get("phase")) jump(q.get("phase"));
+}
+setJson(SAMPLE);
+fromHash();
+render();
+</script>
+</body>
+</html>

@@ -64,6 +64,9 @@ import {
   type CodexSessionRelationship,
 } from "./codexSessionRelations";
 import { perfLogger } from "./log";
+import { registerUpdateIPC } from "./update/updater";
+import { startupUpdate } from "./update/startup";
+import { detectEdition } from "./update/transfer";
 import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings, type IdeOpenSettings } from "./settings";
 import { getOnboardingState, updateOnboardingState, type OnboardingState } from "./onboarding";
 import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
@@ -301,6 +304,7 @@ try {
 let mainWindow: BrowserWindow | null = null;
 let DIAG = false;
 let quitConfirmed = false;
+let updateLifecycle: ReturnType<typeof registerUpdateIPC> | undefined;
 let quitConfirming = false;
 let gpuFallbackActive = false;
 
@@ -1722,7 +1726,7 @@ async function maybeAutoBackupCodexAuthJsonOnAccountRefresh(info: any, runtime: 
  * 合并设置变更后的后台维护请求，避免连续保存设置时重复探测 WSL 和重启索引器。
  */
 function scheduleSettingsMaintenance(request: Partial<SettingsMaintenanceRequest> = {}): void {
-  if (settingsMaintenanceStopping || startupOptionsTestMode) return;
+  if (settingsMaintenanceStopping || isolatedStartup) return;
   const previous = pendingSettingsMaintenance || {
     configureProxy: false,
     notifications: false,
@@ -2373,8 +2377,10 @@ function setupWindowsNotifications(): string | undefined {
     try { perfLogger.log(`[notifications] setAppUserModelId failed: ${String(error)}`); } catch {}
   }
   const iconPath = resolveAppIcon();
-  if (app.isPackaged) ensureWindowsUserShortcut(appUserModelId, iconPath);
-  else ensureWindowsDevShortcut(appUserModelId, iconPath);
+  if (!startupUpdate.previewFile) {
+    if (!app.isPackaged) ensureWindowsDevShortcut(appUserModelId, iconPath);
+    else if (detectEdition() !== "installer") ensureWindowsUserShortcut(appUserModelId, iconPath);
+  }
   return appUserModelId;
 }
 
@@ -2486,7 +2492,11 @@ function createWindow(options?: CreateWindowOptions): void {
     show: !deferShowUntilReady
   });
   appWindowMetaByWindow.set(win, { windowId, windowMode });
-  if (isMainAppWindow) mainWindow = win;
+  if (isMainAppWindow) {
+    mainWindow = win;
+    win.on("session-end", () => updateLifecycle?.sessionEnd());
+    win.webContents.once("did-finish-load", () => updateLifecycle?.mainLoaded());
+  }
   installWindowInputFocusRecovery(win);
   try {
     win.on("maximize", () => sendWindowStateChanged(win));
@@ -2854,6 +2864,7 @@ function installGpuProcessRecoveryHooks(userDataDir: string): void {
 
 // Single instance lock
 const startupOptionsTestMode = !app.isPackaged && process.env.CODEXFLOW_STARTUP_OPTIONS_TEST === '1';
+const isolatedStartup = startupOptionsTestMode || !!startupUpdate.previewFile;
 const instanceProfile = applyInstanceProfile();
 const gotLock = app.requestSingleInstanceLock({ profileId: instanceProfile.profileId } as any);
 try { perfLogger.log(`[INSTANCE] pid=${process.pid} profile=${instanceProfile.profileId} userData=${instanceProfile.userDataDir} gotLock=${gotLock ? 1 : 0}`); } catch {}
@@ -2872,6 +2883,19 @@ if (!gotLock) {
   } catch {}
   try { app.quit(); } catch {}
 } else {
+  updateLifecycle = registerUpdateIPC({
+    mainWindow: () => mainWindow,
+    isAppWindow: (win) => appWindowMetaByWindow.has(win),
+    activeSessions: () => ptyManager.getActiveSessionCount(),
+    args: () => ["--profile", instanceProfile.profileId, "--user-data-dir", instanceProfile.userDataDir],
+    locale: () => i18n.getCurrentLocale() || app.getLocale() || "en",
+    forceQuit: () => {
+      if (quitConfirming || isRendererRecoveryRecreateInFlight()) return false;
+      quitConfirmed = true;
+      app.quit();
+      return true;
+    },
+  });
   // 启动早期应用 GPU 回退策略（必须在 app.ready 前执行）
   try { applyGpuFallbackIfArmed(instanceProfile.userDataDir); } catch {}
   // 监听 GPU 子进程异常：记录并触发窗口自愈
@@ -2938,17 +2962,21 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
-    const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);
-    claudeUpdateTimer.unref();
-    app.once("will-quit", () => clearInterval(claudeUpdateTimer));
+    if (!isolatedStartup) {
+      const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);
+      claudeUpdateTimer.unref();
+      app.once("will-quit", () => clearInterval(claudeUpdateTimer));
+    }
     // 加载统一调试配置并建立监听
     try { readDebugConfig(); applyDebugGlobalsFromConfig(); watchDebugConfig(); } catch {}
     try { installMainEventLoopDiagnostics(); } catch {}
     let historySuspendTask: Promise<number> | null = null;
     powerMonitor.on("suspend", () => {
+      if (isolatedStartup) return;
       historySuspendTask = pauseHistoryReconciler().catch(() => -1);
     });
     powerMonitor.on("resume", () => {
+      if (isolatedStartup) return;
       const pending = historySuspendTask || Promise.resolve(-1);
       historySuspendTask = null;
       void pending.then(async () => await startHistoryIndexer(() => mainWindow)).catch(() => {});
@@ -2984,7 +3012,7 @@ if (!gotLock) {
     // 启动时的耗时初始化放到后台执行：避免新实例因外部命令/代理探测阻塞而“无窗口常驻后台”
     void (async () => {
       // 引导测试只使用隔离的数据目录，不注册通知协议，也不写入真实引擎配置。
-      if (startupOptionsTestMode) return;
+      if (isolatedStartup) return;
       try { perfLogger.log(`[BOOT] background init start pid=${process.pid}`); } catch {}
       // 一次性迁移：旧版 settings.json 中的 codexTraceEnabled -> debug.config.jsonc.codex.tuiTrace
       try {

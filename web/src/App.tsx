@@ -80,7 +80,12 @@ import { emitClaudeUsageRefresh } from "@/lib/claude-status";
 import { emitGeminiUsageRefresh } from "@/lib/gemini-status";
 import { emitAntigravityUsageRefresh } from "@/lib/antigravity-status";
 import { emitGrokUsageRefresh } from "@/lib/grok-status";
-import { checkForUpdate, type UpdateCheckErrorType } from "@/lib/about";
+import type { UpdateCheckErrorType } from "@/lib/about";
+import { useAppUpdate } from "@/features/update/use-app-update";
+import { UpdateDialog } from "@/features/update/update-dialog";
+import { UpdatePill } from "@/features/update/update-pill";
+import { UpdateDoneToast } from "@/features/update/update-done-toast";
+import { UpdatePreviewBar } from "@/features/update/update-preview-bar";
 import TerminalManager, { type GeminiExternalEditorShortcutSource } from "@/lib/TerminalManager";
 import { TerminalPasteError, isGeminiLikeProvider, isGeminiProvider, writeBracketedPaste, writeBracketedPasteAndEnter } from "@/lib/terminal-send";
 import { ScheduleMessageDialog } from "@/features/scheduled-messages/schedule-message-dialog";
@@ -986,15 +991,6 @@ export default function CodexFlowManagerUI() {
     const base = raw.split("-")[0] || raw;
     return { raw, base };
   }, [i18n.language]);
-  const resolveLocalizedText = React.useCallback((locales?: Record<string, string>, fallback?: string) => {
-    if (locales && typeof locales === "object") {
-      if (localeForI18n.raw && locales[localeForI18n.raw]) return locales[localeForI18n.raw];
-      if (localeForI18n.base && locales[localeForI18n.base]) return locales[localeForI18n.base];
-      const first = Object.values(locales)[0];
-      if (first) return first;
-    }
-    return fallback || "";
-  }, [localeForI18n]);
   // UI 调试开关：改为读取统一调试配置
   const uiDebugEnabled = React.useCallback(() => {
     try { return !!(window as any)?.host?.debug && !!((window as any).__cf_ui_debug_cache__); } catch { return false; }
@@ -1119,6 +1115,8 @@ export default function CodexFlowManagerUI() {
   }, []);
   const currentWindowId = appWindowContext.windowId;
   const isDetachedTabWindow = appWindowContext.isDetachedTabWindow;
+  const update = useAppUpdate(isDetachedTabWindow);
+  const checkAppUpdate = update.check;
   const [appBrandIconSrc, setAppBrandIconSrc] = useState("");
   const [detachedWindowMaximized, setDetachedWindowMaximized] = useState(false);
   useEffect(() => {
@@ -8960,36 +8958,21 @@ export default function CodexFlowManagerUI() {
           if (!cancelled) console.warn('projects.scan failed', e);
         }
       })();
-      // 启动静默检查更新（仅提示）
+      // 启动检查只登记待展示的更新提示。
       try {
         const cur = await window.host.app.getVersion();
+        if (cancelled) return;
         setAppVersion(cur);
-        const skip = String((globalThis as any).__cf_updates_skip__ || '').trim();
-        const res = await checkForUpdate(cur, { force: false });
-        if (res.status === "update" && res.latest && res.latest.version !== skip) {
-          setUpdateDialog({
-            show: true,
-            current: cur,
-            latest: {
-              version: res.latest.version,
-              notes: res.latest.notes,
-              notesLocales: res.latest.notesLocales,
-              url: res.latest.url,
-            },
-          });
-        } else if (res.status === "failed" || res.source !== "network") {
-          // 静默更新检查的降级路径属于“正常可用但无网络结果”的场景，避免在未开启调试时污染控制台。
-          uiLog(`Silent update check fallback: ${String(res.error || res.source || "")}`);
-        }
+        await checkAppUpdate(cur, true);
       } catch {}
       finally {
-        setStartupChecksComplete(true);
+        if (!cancelled) setStartupChecksComplete(true);
       }
     })();
     return () => {
       cancelled = true;
     };
-  }, [uiLog]);
+  }, [checkAppUpdate, uiLog]);
 
   // 监听主进程语言变更事件，保持本地 locale 状态同步（用于设置面板默认值等）
   useEffect(() => {
@@ -14015,14 +13998,22 @@ export default function CodexFlowManagerUI() {
 
   const [projPathExists, setProjPathExists] = useState<boolean | null>(null);
   const [aboutOpen, setAboutOpen] = useState(false);
-  const [updateDialog, setUpdateDialog] = useState<{ show: boolean; latest?: { version: string; notes?: string; notesLocales?: Record<string, string>; url?: string }; current?: string }>(() => ({ show: false }));
   const [noUpdateDialog, setNoUpdateDialog] = useState(false);
   const [updateErrorDialog, setUpdateErrorDialog] = useState<{ show: boolean; reason: UpdateCheckErrorType; message?: string }>({ show: false, reason: "unknown" });
-  const latestNotesText = useMemo(
-    () => resolveLocalizedText(updateDialog.latest?.notesLocales, updateDialog.latest?.notes),
-    [resolveLocalizedText, updateDialog.latest?.notes, updateDialog.latest?.notesLocales]
-  );
   const [appVersion, setAppVersion] = useState<string>("");
+  const showPendingUpdate = update.showPending;
+  const updatePreview = update.state.preview;
+  useEffect(() => {
+    if (!appVersion || isDetachedTabWindow || updatePreview) return;
+    const timer = window.setInterval(() => void checkAppUpdate(appVersion, false).catch(() => {}), 6 * 60 * 60 * 1000);
+    return () => window.clearInterval(timer);
+  }, [appVersion, checkAppUpdate, isDetachedTabWindow, updatePreview]);
+  useEffect(() => {
+    if (!startupChecksComplete || updatePreview || settingsOpen || aboutOpen || startupOptions || legacyResumePrompt || blockingNotice
+      || noUpdateDialog || updateErrorDialog.show) return;
+    showPendingUpdate();
+  }, [aboutOpen, blockingNotice, legacyResumePrompt, noUpdateDialog, settingsOpen, showPendingUpdate, startupChecksComplete,
+    startupOptions, updateErrorDialog.show, updatePreview]);
   const resolvedNoUpdateMessage = useMemo(() => {
     if (appVersion) {
       return t('about:noUpdate.message', { version: `v${appVersion}` });
@@ -14045,7 +14036,7 @@ export default function CodexFlowManagerUI() {
   /** 等主窗口和更新检查就绪后，将未确认的重要选项集中展示一次。 */
   useEffect(() => {
     if (isDetachedTabWindow || !startupChecksComplete || startupOptionsCheckedRef.current || startupOptionsRef.current
-      || settingsOpen || updateDialog.show || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
+      || settingsOpen || aboutOpen || update.open || update.pending || updatePreview || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void window.host?.onboarding?.get().then(legacy => {
@@ -14058,8 +14049,8 @@ export default function CodexFlowManagerUI() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [blockingNotice, hasCodexHistory, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
-    startupChecksComplete, startupOptions, updateDialog.show, updateErrorDialog.show]);
+  }, [aboutOpen, blockingNotice, hasCodexHistory, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
+    startupChecksComplete, startupOptions, update.open, update.pending, updateErrorDialog.show, updatePreview]);
 
   const closeTabLabel = t('common:close') as string;
   const closeTabConfirmKind = closeWorkingTabConfirm.isWorking
@@ -14115,6 +14106,7 @@ export default function CodexFlowManagerUI() {
         {selectedProject?.winPath && (
           <span className="hidden" data-proj-path={selectedProject.winPath}></span>
         )}
+        {!updatePreview && <UpdatePill state={update.state} version={update.latest?.version} onClick={() => update.setDialogOpen(true)} />}
         <Button size="sm" variant="secondary" className="whitespace-nowrap" onClick={() => setSettingsOpen(true)}>
           <SettingsIcon className="mr-2 h-4 w-4" /> {t('settings:title')}
         </Button>
@@ -14168,6 +14160,7 @@ export default function CodexFlowManagerUI() {
         </div>
       </div>
       <div className="cf-window-no-drag flex shrink-0 items-center gap-1">
+        {!updatePreview && <UpdatePill state={update.state} version={update.latest?.version} onClick={() => update.setDialogOpen(true)} />}
         <button
           type="button"
           className={detachedWindowControlButtonClass}
@@ -18720,18 +18713,10 @@ export default function CodexFlowManagerUI() {
               <DialogHeader>
                 <DialogTitle>{t('about:dialogTitle')}</DialogTitle>
               </DialogHeader>
-          <AboutSupport onCheckUpdate={({ result, resolvedNotes }) => {
+          <AboutSupport edition={update.state.edition} preview={!!updatePreview} onCheckUpdate={({ result }) => {
             if (result.status === "update" && result.latest) {
-              setUpdateDialog({
-                show: true,
-                current: result.current || appVersion,
-                latest: {
-                  version: String(result.latest.version || ""),
-                  notes: resolvedNotes ?? result.latest.notes,
-                  notesLocales: result.latest.notesLocales,
-                  url: result.latest.url
-                }
-              });
+              setAboutOpen(false);
+              update.showManual(result.latest);
               return;
             }
             if (result.status === "failed" || result.source !== "network") {
@@ -18743,38 +18728,12 @@ export default function CodexFlowManagerUI() {
         </DialogContent>
       </Dialog>
 
-      {/* 新版本提示 */}
-      <Dialog open={updateDialog.show} onOpenChange={(v) => setUpdateDialog((s) => ({ ...s, show: v }))}>
-        <DialogContent className="w-[420px] p-0 overflow-hidden">
-          <div className="bg-slate-900 px-6 py-5 text-white">
-            <div className="text-xs uppercase tracking-wide text-slate-300">{t('about:update.badge')}</div>
-            <div className="mt-2 flex flex-wrap items-baseline gap-2">
-              <span className="text-xl font-semibold">{t('about:update.title', { version: updateDialog.latest?.version || '—' })}</span>
-              {updateDialog.current ? <span className="text-xs text-slate-400">{t('about:update.current', { version: updateDialog.current })}</span> : null}
-            </div>
-            <div className="mt-3 text-xs text-slate-300/80">{t('about:update.intro')}</div>
-          </div>
-          <div className="px-6 py-5 space-y-4">
-            {latestNotesText ? (
-              <div className="space-y-2">
-                <div className="text-xs font-medium uppercase tracking-wide text-slate-500">{t('about:update.notesTitle')}</div>
-                <ScrollArea className="max-h-48 rounded border border-slate-200 bg-slate-50">
-                  <div className="whitespace-pre-wrap p-3 text-sm leading-relaxed text-slate-700">
-                    {latestNotesText}
-                  </div>
-                </ScrollArea>
-              </div>
-            ) : (
-              <div className="text-sm text-slate-600">{t('about:update.notesFallback')}</div>
-            )}
-            <div className="flex items-center justify-end gap-2">
-              <Button variant="ghost" onClick={() => setUpdateDialog({ show: false })}>{t('about:update.later')}</Button>
-              <Button variant="outline" onClick={async () => { try { await (window as any)?.host?.debug?.update?.({ updates: { skipVersion: String(updateDialog.latest?.version || '') } }); } catch {}; setUpdateDialog({ show: false }); }}>{t('about:update.skip')}</Button>
-              <Button onClick={() => { try { const u = String(updateDialog.latest?.url || ''); if (u) (window as any).host?.utils?.openExternalUrl?.(u); } catch {}; setUpdateDialog({ show: false }); }}>{t('about:update.download')}</Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
+      {updatePreview ? <UpdatePreviewBar preview={updatePreview} current={appVersion} /> : <>
+        <UpdateDialog open={update.open} onOpenChange={update.setDialogOpen} current={appVersion} latest={update.latest}
+          state={update.state} sessions={update.sessions} restarting={update.restarting} download={update.download}
+          restart={update.restart} cancel={update.cancel} skip={update.skipVersion} release={update.release} />
+        {!isDetachedTabWindow && <UpdateDoneToast result={update.state.lastResult} />}
+      </>}
 
       <Dialog open={noUpdateDialog} onOpenChange={setNoUpdateDialog}>
         <DialogContent className="w-[340px] p-0 overflow-hidden">
