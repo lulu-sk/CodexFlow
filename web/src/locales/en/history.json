@@ -8,6 +8,7 @@
   "renameSessionFailed": "Could not save the session title. Please try again.",
   "detailTitle": "History Detail",
   "detailIndexing": "Preparing history…",
+  "detailRecentPreview": "Recent preview of up to three messages. Full history, search and export require the index.",
   "detailPageLoading": "Loading message…",
   "detailRetry": "Retry",
   "detailImageLoading": "Loading image…",

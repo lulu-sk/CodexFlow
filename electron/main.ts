@@ -5342,10 +5342,17 @@ let historyDetailService: HistoryDetailService | undefined;
 const historyDetailOwners = new Set<number>();
 /** 窗口创建前登记详情协议，正文及图片进程仍按需启动。 */
 function getHistoryDetailService(): HistoryDetailService {
-  if (!historyDetailService) historyDetailService = new HistoryDetailService();
+  if (!historyDetailService) {
+    const standard = path.join(app.getPath("appData"), app.getName());
+    const profile = instanceProfile.profileId === "default" ? standard : `${standard}-profile-${instanceProfile.profileId}`;
+    historyDetailService = new HistoryDetailService({
+      explicit: !!path.relative(profile, app.getPath("userData")), allowMigration: gotLock,
+      changed: () => { for (const window of BrowserWindow.getAllWindows()) if (!window.webContents.isDestroyed()) window.webContents.send("history.detailCacheChanged"); },
+    });
+  }
   return historyDetailService;
 }
-app.on("before-quit", () => historyDetailService?.stop());
+app.on("before-quit", () => { void historyDetailService?.stop(); });
 
 /** 统一验证详情请求并返回可展示的错误，不把异常穿透界面。 */
 async function historyDetailReply(action: () => Promise<any>): Promise<any> {
@@ -5354,19 +5361,28 @@ async function historyDetailReply(action: () => Promise<any>): Promise<any> {
 }
 ipcMain.handle("history.detailOpen", (event, args) => historyDetailReply(async () => {
   if (!args || typeof args.filePath !== "string" || typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史详情参数无效");
-  const source = resolveHistoryReadFilePath(args.filePath, "codex");
-  if (!/\.jsonl(?:\.zst)?$/i.test(source)) throw new Error("不支持的 Codex 历史格式");
+  const provider = args.providerId ?? "codex";
+  if (provider !== "claude" && provider !== "codex") throw new Error("不支持的历史详情引擎");
+  const source = resolveHistoryReadFilePath(args.filePath, provider);
+  const supported = provider === "claude" ? /\.(?:jsonl|ndjson)$/i : /\.jsonl(?:\.zst)?$/i;
+  if (!supported.test(source)) throw new Error("不支持的历史详情格式");
   if (!historyDetailOwners.has(event.sender.id)) {
     historyDetailOwners.add(event.sender.id);
     const owner = event.sender.id;
     event.sender.once("destroyed", () => { historyDetailOwners.delete(owner); historyDetailService?.closeOwner(owner); });
   }
-  return getHistoryDetailService().open(event.sender.id, source, args.requestId);
+  return getHistoryDetailService().open(event.sender.id, source, args.requestId, provider);
 }));
 ipcMain.handle("history.detailPreview", (_event, args) => historyDetailReply(async () => {
   if (!args || typeof args.filePath !== "string") throw new Error("历史预览参数无效");
-  return readHistoryDetailPreview(resolveHistoryReadFilePath(args.filePath, "codex"));
+  const provider = args.providerId ?? "codex";
+  if (provider !== "codex" && provider !== "claude") throw new Error("不支持的历史详情引擎");
+  const source = resolveHistoryReadFilePath(args.filePath, provider);
+  if (!(provider === "claude" ? /\.(?:jsonl|ndjson)$/i : /\.jsonl(?:\.zst)?$/i).test(source)) throw new Error("不支持的历史详情格式");
+  return readHistoryDetailPreview(source, provider);
 }));
+ipcMain.handle("history.detailCacheInfo", () => historyDetailReply(() => getHistoryDetailService().cacheInfo()));
+ipcMain.handle("history.detailCacheClear", () => historyDetailReply(() => getHistoryDetailService().clearCache()));
 ipcMain.handle("history.detailQuery", (event, args) => historyDetailReply(async () => {
   if (typeof args?.token !== "string" || !args.query || typeof args.query.search !== "string" || args.query.search.length > 4096 || !["message", "occurrence"].includes(args.query.mode) || typeof args.query.filter !== "object" || !args.query.filter) throw new Error("历史查询参数无效");
   if (typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史查询请求号无效");
@@ -8201,7 +8217,10 @@ ipcMain.handle('storage.appData.info', async () => {
 });
 ipcMain.handle('storage.appData.clear', async (_e, args: { preserveSettings?: boolean } = {}) => {
   try {
-    return await withHistoryBodySearchPaused(() => storage.clearAppData(args));
+    const result = await withHistoryBodySearchPaused(() => storage.clearAppData(args));
+    const history = await getHistoryDetailService().clearCache();
+    return { ...result, ok: result.ok && !history.failed, bytesFreed: result.bytesFreed + history.releasedBytes,
+      error: result.error || (history.failed ? "部分历史缓存无法清理" : undefined) };
   } catch (e: any) {
     return {
       ok: false,
@@ -8221,6 +8240,9 @@ ipcMain.handle('storage.appData.purgeAndQuit', async () => {
     disposeCodexBridges();
     await cleanupPastedImages();
     await stopHistoryIndexer();
+    const detail = getHistoryDetailService();
+    await detail.stop();
+    await detail.clearCache();
     return await withHistoryBodySearchPaused(() => storage.purgeAppDataAndQuit(), true);
   } catch (e: any) {
     return {

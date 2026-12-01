@@ -769,6 +769,9 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   preserveNames.add(HISTORY_CUSTOM_TITLES_FILE);
   preserveNames.add('Local Storage');
   preserveNames.add('debug.config.jsonc');
+  // 历史详情缓存由服务按数据库使用权清理。
+  preserveNames.add('history-detail-v1');
+  preserveNames.add('history-detail-v2');
   if (options.preserveSettings !== false) {
     preserveNames.add(SETTINGS_FILE);
     preserveNames.add('onboarding.json');

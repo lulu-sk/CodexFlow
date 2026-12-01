@@ -452,6 +452,18 @@
     "help": "Detected Grok Build session directories under .grok. Use this only to inspect or open the folder.",
     "empty": "No Grok Build session roots detected"
   },
+  "historyCache": {
+    "title": "History detail cache",
+    "description": "Clearing the cache rebuilds the index the next time you open a history. Original conversations and exports are kept.",
+    "usage": "Disk usage: {{size}}",
+    "legacy": "Includes {{size}} from the previous version",
+    "clean": "Clear history cache",
+    "cleaning": "Clearing…",
+    "released": "Freed {{size}}",
+    "inUse": "{{size}} still in use. It will be cleared after you close the history.",
+    "finished": "The cache that was in use has been cleared.",
+    "failed": "Some cache files could not be counted or cleared."
+  },
   "appData": {
     "label": "App data directory",
     "desc": "Inspect the current instance (profile) user data footprint and clean it when necessary. Multi-instance mode uses separate directories per profile.",

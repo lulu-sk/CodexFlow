@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import type { HistoryMessage, HistorySession } from "@/app/app-shared";
 import {
   buildHistoryDetailSessionFingerprint,
+  pruneHistoryDetailMessages,
   shouldReuseHistoryDetailLoad,
   upsertHistoryDetailSessionMessages,
 } from "@/features/history/detail-message-cache";
@@ -67,5 +68,12 @@ describe("history detail message cache", () => {
 
     expect(result).toHaveLength(1);
     expect(result[0]).toEqual({ ...SESSION, messages: MESSAGES });
+  });
+
+  it("保留正在阅读的大会话，切换后按字节预算释放旧正文", () => {
+    const large = { ...SESSION, messages: [{ role: "user", content: [{ type: "text", text: "大".repeat(13 * 1024 * 1024) }] }] };
+    const small = { ...SESSION, id: "session-b", messages: MESSAGES };
+    expect(pruneHistoryDetailMessages([large, small], [small.id, large.id], large.id).map((session) => session.messages.length)).toEqual([1, 0]);
+    expect(pruneHistoryDetailMessages([large, small], [large.id, small.id], small.id).map((session) => session.messages.length)).toEqual([0, 1]);
   });
 });

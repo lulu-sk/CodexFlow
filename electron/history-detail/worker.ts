@@ -3,7 +3,7 @@
 
 import fs from "node:fs";
 import path from "node:path";
-import { HistoryDetailStore } from "./store";
+import { HistoryDetailStore, inspectHistoryIndex } from "./store";
 import { openCodexHistoryStream } from "../codexRollout";
 import { isSameHistoryFileIdentity } from "../codexHistoryStorage";
 import { DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_SOURCE_BYTES } from "./contracts";
@@ -153,16 +153,23 @@ async function dispatch(command: string, args: any): Promise<any> {
   if (command === "validate") { await assertHistoryResourceVersion(args.dependencies, args.prefix); return true; }
   if (command === "diagnostics") return { memory: process.memoryUsage(), maxRssKiB: process.resourceUsage().maxRSS, stores: stores.size };
   if (command === "image") return image(args);
-  if (command === "open") {
+  if (command === "inspect") return inspectHistoryIndex(args.directory, args.normalize, args.verifySource);
+  if (command === "open" || command === "build" || command === "read") {
     let store = stores.get(args.token);
-    if (!store) {
-      store = new HistoryDetailStore(args.directory, args.source, args.previousDirectory, args.indexBytes);
-      stores.set(args.token, store);
-    }
     const controller = new AbortController();
     controllers.set(args.token, controller);
-    try { return await store.open(controller.signal); }
-    catch (error) { store.close(); stores.delete(args.token); throw error; }
+    try {
+      if (!store) store = new HistoryDetailStore(args.directory, args.source, args.previousDirectory, args.indexBytes, args.provider, command === "read");
+      const snapshot = command === "read" ? await store.read(args.allowPrefix, controller.signal) : await store.open(controller.signal);
+      if (command !== "build") stores.set(args.token, store);
+      else {
+        store.close(); store = undefined;
+        // 发布前用独立只读连接确认提交结果已能读取。
+        if (!(await inspectHistoryIndex(args.directory, false, false)).complete) throw new Error("历史索引提交后无法读取");
+      }
+      return snapshot;
+    }
+    catch (error) { store?.close(); stores.delete(args.token); throw error; }
     finally { controllers.delete(args.token); }
   }
   const store = stores.get(args.token);
@@ -173,7 +180,7 @@ async function dispatch(command: string, args: any): Promise<any> {
   if (command === "resource") return store.resource(args.id);
   if (command === "text") {
     const output = path.join(args.directory, `${args.requestId}.txt`);
-    const fd = fs.openSync(output, "w");
+    const fd = fs.openSync(output, "wx");
     let bytes = Buffer.byteLength(args.header);
     try {
       fs.writeSync(fd, args.header);

@@ -8,12 +8,14 @@ import os from "node:os";
 import path from "node:path";
 import { HistoryDetailStore } from "./store";
 import { readHistoryFile } from "../history";
+import { parseClaudeSessionFile } from "../agentSessions/claude/parser";
 import { filterHistoryMessages } from "../../web/src/features/history/detail-query";
 import { resolveHistoryInlineImageRenderState } from "../../web/src/features/history/inline-image-model";
 import { Compressor } from "zstd-napi";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
+import { DETAIL_INDEX_BYTES } from "./contracts";
 
 const directories: string[] = [];
 const stores: HistoryDetailStore[] = [];
@@ -50,6 +52,93 @@ afterEach(async () => {
 });
 
 describe("历史正文索引兼容", () => {
+  it("三种 Claude 会话逐条保留正文、工具记录、图片、搜索及完整导出", async () => {
+    /** 使用 Claude 实际日志形状构造不同来源，保留角色与内容块顺序。 */
+    const record = (role: string, content: unknown) => ({ type: role, cwd: "/workspace/project", message: { role, content } });
+    const text = (body: string) => ({ type: "text", text: body });
+    const read = { type: "tool_use", id: "tool-read", name: "Read", input: { file_path: "/workspace/project/image.png" } };
+    const image = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
+    const fixtures = [
+      [record("user", "用户 needle"), record("assistant", [text("答复 needle"), { type: "thinking", thinking: "思考 needle" }, read]),
+        record("user", [{ type: "tool_result", tool_use_id: read.id, content: [text("工具 needle"), image] }])],
+      [record("user", [text("带上下文的问题")]), { type: "api-request-v2", message: { role: "assistant", content: "重复记录" } },
+        record("assistant", [text("中文及换行\nneedle needle")]), record("user", [text("尾部问题 needle")])],
+      [record("user", "早期消息 needle"), ...Array.from({ length: 27 }, (_, i) => record("assistant", [text(`分段消息 ${i} needle`)])),
+        record("assistant", "末尾 needle")],
+    ];
+    for (const [index, records] of fixtures.entries()) {
+      const { directory, source: original, cache } = await fixture(records, "invalid-json\n");
+      const source = index === 1 ? path.join(directory, "agent.ndjson") : original;
+      if (source !== original) await fs.rename(original, source);
+      const legacy = await parseClaudeSessionFile(source, await fs.stat(source), { maxLines: 50_000 });
+      const store = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "claude");
+      stores.push(store);
+      const snapshot = await store.open();
+      assert.equal(snapshot.id, legacy.id);
+      assert.equal(snapshot.messageCount, legacy.messages.length);
+      assert.equal(snapshot.skippedLines, legacy.skippedLines);
+      const filter = { other: true };
+      const result = store.query({ filter, search: "", mode: "message" }, "capability");
+      const pages = Array.from({ length: Math.ceil(result.views.length / 4) }, (_, n) =>
+        store.page(result.queryId, result.views.slice(n * 4, n * 4 + 4).map((view) => view.originalIndex), "capability")).flat();
+      /** 对照消息内容；原图按来源字节单独校验。 */
+      const normalize = (messages: any[]) => comparable(messages).map((entry) => ({ ...entry, content: entry.content.map((item: any) => item.type === "image" ? { ...item, src: "resource" } : item) }));
+      assert.deepEqual(normalize(pages.map((view) => view.message)), normalize(legacy.messages));
+      for (const mode of ["message", "occurrence"] as const) {
+        const expected = filterHistoryMessages(legacy, filter, "needle", mode, 100000);
+        const actual = store.query({ filter, search: "needle", mode }, "capability");
+        assert.equal(actual.matches.length, expected.matches.length);
+        assert.deepEqual(actual.views.map((view) => view.originalIndex), expected.messages.map((view) => view.originalIndex));
+      }
+      const expectedText = legacy.messages.map((msg) => `\n\n[${msg.role}]${msg.content.map((item) => `\n${item.type}:\n${item.text}`).join("")}`).join("");
+      assert.equal([...store.textChunks(filter)].join(""), expectedText);
+      const reopened = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "claude");
+      stores.push(reopened);
+      assert.equal((await reopened.open()).version, snapshot.version);
+      const picture = pages.flatMap((view) => view.message.content).find((item) => item.type === "image");
+      if (!picture) continue;
+      assert.match(picture.src!, /^codexflow-history:\/\//);
+      const locator = store.resource(new URL(picture.src!).pathname.slice(1));
+      assert.ok(locator);
+      const offset = locator.fallback ?? locator;
+      const raw = await fs.readFile(source);
+      let data = JSON.parse(raw.subarray(offset.offset, offset.offset + offset.length).toString("utf8"));
+      for (const key of JSON.parse(offset.pointer)) data = data[key];
+      assert.equal(data, PNG);
+    }
+  });
+
+  it("Claude 跳过超出 32 MiB 的单条记录，继续索引后续正文和图片位置", async () => {
+    const { source, cache } = await fixture([{ role: "user", content: "超限前正文" }]);
+    const record = await fs.open(source, "a");
+    try {
+      await record.write('{"role":"assistant","content":"');
+      const chunk = Buffer.alloc(1024 * 1024, "x");
+      for (let i = 0; i < 33; i++) await record.write(chunk);
+      await record.write('"}\r\n');
+      await record.write(JSON.stringify({ role: "assistant", content: "超限后正文 needle" }) + "\n");
+      await record.write(JSON.stringify({ role: "user", content: [{ type: "tool_result", content: [{ type: "image", source: { type: "base64", data: PNG } }] }] }) + "\n");
+    } finally { await record.close(); }
+    const store = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "claude");
+    stores.push(store);
+    const snapshot = await store.open();
+    assert.equal(snapshot.skippedLines, 1);
+    assert.equal(snapshot.messageCount, 3);
+    const result = store.query({ filter: { other: true }, search: "needle", mode: "message" }, "capability");
+    assert.equal(result.matches.length, 1);
+    assert.equal(store.page(result.queryId, [1], "capability")[0].message.content[0].text, "超限后正文 needle");
+    assert.match([...store.textChunks({ other: true })].join(""), /超限前正文[\s\S]*超限后正文 needle/);
+    const unfiltered = store.query({ filter: { other: true }, search: "", mode: "message" }, "capability");
+    const image = store.page(unfiltered.queryId, [2], "capability")[0].message.content[0];
+    const locator = store.resource(new URL(image.src!).pathname.slice(1));
+    const input = await fs.open(source, "r");
+    try {
+      const raw = Buffer.alloc(locator.length);
+      assert.equal((await input.read(raw, 0, raw.length, locator.offset)).bytesRead, raw.length);
+      assert.equal(JSON.parse(raw.toString("utf8")).content[0].content[0].source.data, PNG);
+    } finally { await input.close(); }
+  });
+
   it("压缩和继承历史沿用完整逻辑流，分页正文与旧解析结果一致", async () => {
     const parentId = "11111111-1111-4111-8111-111111111111";
     const childId = "22222222-2222-4222-8222-222222222222";
@@ -132,16 +221,20 @@ describe("历史正文索引兼容", () => {
       { type: "response_item", payload: { type: "function_call_output", output: JSON.stringify({ content: [{ type: "image", image_url: `data:image/png;base64,${PNG_OTHER}` }] }) } },
       message("assistant", "/home/example/unbound-preview.png"),
     ]);
-    const store = createStore(cache, source);
-    const snapshot = await store.open();
+    const writer = createStore(cache, source);
+    await writer.open();
+    const store = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "codex", true);
+    stores.push(store);
+    const snapshot = await store.read(false);
     const filter = { ...snapshot.types, other: true };
     for (const key of Object.keys(filter)) (filter as any)[key] = true;
     const query = store.query({ filter, search: "", mode: "message" }, "capability");
     assert.ok(!JSON.stringify(query).includes(PNG));
     const pathOnly = [...query.inlineImages.matchesByTextItemKey.values()].flat().find((match) => match.path === "/home/example/unbound-preview.png");
     assert.match(pathOnly?.image.src || "", /^codexflow-history:\/\//);
+    assert.equal(store.resource(new URL(pathOnly!.image.src!).pathname.slice(1)).localPath, pathOnly!.path);
     const resources = (store as any).db.prepare("SELECT * FROM resources").all();
-    assert.equal(resources.length, 3);
+    assert.equal(resources.length, 2);
     assert.ok(resources.some((resource: any) => resource.pointer?.includes("json")));
     assert.ok((store as any).db.prepare("SELECT sum(length(json)) AS bytes FROM records").get().bytes < 3000);
     const pages = store.page(query.queryId, query.views.map((view) => view.originalIndex), "capability");
@@ -175,8 +268,10 @@ describe("历史正文索引兼容", () => {
     const snapshot = await store.open();
     await Promise.all(imagePaths.map((localPath) => fs.unlink(localPath)));
     const args = { filter: snapshot.types, search: "", mode: "message" } as const;
-    for (const current of [store, createStore(cache, source)]) {
-      await current.open();
+    const reopened = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "codex", true);
+    stores.push(reopened);
+    await reopened.read(false);
+    for (const current of [store, reopened]) {
       const query = current.query(args, "capability");
       const matches = [...query.inlineImages.matchesByTextItemKey.values()].flat();
       assert.deepEqual(matches.map((match) => match.image.localPath), imagePaths);

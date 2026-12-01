@@ -179,6 +179,7 @@ import {
 } from "@/features/history/detail-virtualization";
 import {
   buildHistoryDetailSessionFingerprint,
+  pruneHistoryDetailMessages,
   shouldReuseHistoryDetailLoad,
   upsertHistoryDetailSessionMessages,
 } from "@/features/history/detail-message-cache";
@@ -19590,11 +19591,6 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const [skipped, setSkipped] = useState(0);
   const [localSessions, setLocalSessions] = useState<HistorySession[]>(() => sessions.map((s) => ({ ...s, messages: [] })));
   const messageCacheIdsRef = useRef<string[]>([]);
-  const pruneMessages = useCallback((list: HistorySession[], allowed: Set<string>) => {
-    if (!Array.isArray(list) || list.length === 0) return list;
-    if (allowed.size === 0) return list.map((s) => ({ ...s, messages: [] }));
-    return list.map((s) => (allowed.has(s.id) ? s : { ...s, messages: [] }));
-  }, []);
   const touchMessageCache = useCallback((id?: string | null) => {
     if (!id) return messageCacheIdsRef.current;
     const next = messageCacheIdsRef.current.filter((x) => x !== id);
@@ -19627,7 +19623,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   useEffect(() => {
     const filteredIds = messageCacheIdsRef.current.filter((id) => sessions.some((s) => s.id === id));
     messageCacheIdsRef.current = filteredIds;
-    const allowed = new Set(filteredIds);
+    const allowed = new Set(selectedHistoryId ? [selectedHistoryId, ...filteredIds] : filteredIds);
     setLocalSessions((cur) => {
       const prevMap = new Map(cur.map((x) => [x.id, x]));
       const merged = sessions.map((s) => {
@@ -19639,9 +19635,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         if (!allowed.has(s.id)) return { ...s, messages: [] };
         return s;
       });
-      return pruneMessages(merged, allowed);
+      return pruneHistoryDetailMessages(merged, filteredIds, selectedHistoryId);
     });
-  }, [sessions, pruneMessages]);
+  }, [sessions, selectedHistoryId]);
 
   useEffect(() => {
     setDetailSearchInput("");
@@ -19653,8 +19649,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   }, [searchRequest, selectedHistoryId]);
 
   const detailSession = selectedLocalSession || selectedSession;
-  const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === "codex");
-  const indexedSource = useIndexedHistorySource(useIndexedHistory, String(selectedSession?.filePath || ""), selectedSessionFingerprint);
+  const detailProvider = selectedSession?.providerId === "claude" ? "claude" : "codex";
+  const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === detailProvider);
+  const indexedSource = useIndexedHistorySource(useIndexedHistory, String(selectedSession?.filePath || ""), selectedSessionFingerprint, detailProvider);
   const [indexedBodyVersion, setIndexedBodyVersion] = useState(0);
   const [indexedActionError, setIndexedActionError] = useState("");
   /** 正文页完成后重试高亮与锚点定位，不要求所有页一起挂载。 */
@@ -19681,7 +19678,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     totalTextSize: detailSessionTextSize,
   }), [normalizedDetailSearch.length, detailSession?.messages?.length, detailSessionTextSize, useIndexedHistory, indexedSource.snapshot?.messageCount]);
   const indexedQuery = useIndexedHistoryQuery(useIndexedHistory ? indexedSource.snapshot : null, {
-    filter: effectiveTypeFilter, search: normalizedDetailSearch, mode: detailSearchMode === "message" ? "message" : "occurrence",
+    filter: effectiveTypeFilter, search: indexedSource.snapshot?.staleReason ? "" : normalizedDetailSearch, mode: detailSearchMode === "message" ? "message" : "occurrence",
   });
   useEffect(() => {
     if (useIndexedHistory && indexedSource.snapshot)
@@ -20651,9 +20648,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         if (seq === reqSeq.current) {
           setLocalSessions((cur) => {
             if (seq !== reqSeq.current) return cur;
-            const allowedIds = new Set(touchMessageCache(selectedHistoryId));
+            const recent = touchMessageCache(selectedHistoryId);
             const next = upsertHistoryDetailSessionMessages(cur, selectedSession, msgs);
-            return pruneMessages(next, allowedIds);
+            return pruneHistoryDetailMessages(next, recent, selectedHistoryId);
           });
           setSkipped(res.skippedLines || 0);
           setLoaded(true);
@@ -20672,7 +20669,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
       }
     })();
     return invalidateRequest;
-  }, [selectedHistoryId, selectedSessionFingerprint, selectedLocalMessageCount, pruneMessages, touchMessageCache, useIndexedHistory]);
+  }, [selectedHistoryId, selectedSessionFingerprint, selectedLocalMessageCount, touchMessageCache, useIndexedHistory]);
 
   function buildFilteredText(): string {
     if (!selectedHistoryId) return '';
@@ -20706,7 +20703,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   /** 完整复制或导出使用同一类型筛选快照，搜索和折叠不缩小输出范围。 */
   async function outputIndexedHistory(action: "copy" | "export"): Promise<void> {
-    if (!indexedSource.snapshot || !detailSession) return;
+    if (!indexedSource.snapshot || indexedSource.snapshot.staleReason || !detailSession) return;
     setIndexedActionError("");
     const raw = detailSession.rawDate ? detailSession.rawDate : (detailSession.date ? String(detailSession.date) : "");
     const header = `# ${detailSession.title}\nDate: ${toLocalDisplayTime(detailSession)}${raw ? ` (raw: ${raw})` : ""}`;
@@ -20780,7 +20777,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
             title={t('history:copyAll') as string}
             aria-label={t('history:copyAll') as string}
-            disabled={useIndexedHistory && !indexedSource.snapshot}
+            disabled={useIndexedHistory && (!indexedSource.snapshot || !!indexedSource.snapshot.staleReason)}
             onClick={async () => {
               if (useIndexedHistory) { await outputIndexedHistory("copy"); return; }
               const text = buildFilteredText();
@@ -20795,7 +20792,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
             title={t('history:export') as string}
             aria-label={t('history:export') as string}
-            disabled={useIndexedHistory && !indexedSource.snapshot}
+            disabled={useIndexedHistory && (!indexedSource.snapshot || !!indexedSource.snapshot.staleReason)}
             onClick={async () => {
               if (useIndexedHistory) { await outputIndexedHistory("export"); return; }
               const text = buildFilteredText();
@@ -20821,6 +20818,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             )}>
               <Input
                 value={detailSearchInput}
+                disabled={useIndexedHistory && (!indexedSource.snapshot || !!indexedSource.snapshot.staleReason)}
                 onChange={(e) => setDetailSearchInput((e.target as HTMLInputElement).value)}
                 placeholder={t('history:detailSearchPlaceholder') as string}
                 title={t('history:detailSearchHint') as string}
@@ -21029,10 +21027,10 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         )}
       </div>
 
-      <div className="relative group/history-detail flex-1 min-h-0 min-w-0 overflow-hidden">
-        {useIndexedHistory && (indexedSource.error || indexedQuery.error || indexedActionError) ? (
-          <div role="alert" className="absolute inset-x-2 top-2 z-40 rounded border border-red-400 bg-[var(--cf-bg-secondary)] p-2 text-sm">
-            {indexedSource.error || indexedQuery.error || indexedActionError}
+      <div className="relative group/history-detail flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden">
+        {useIndexedHistory && (indexedSource.error || indexedSource.snapshot?.staleReason || indexedQuery.error || indexedActionError) ? (
+          <div role="alert" className="mx-2 mt-2 flex flex-wrap items-center gap-2 rounded border border-red-400 bg-[var(--cf-bg-secondary)] p-2 text-sm">
+            {indexedSource.error || indexedSource.snapshot?.staleReason || indexedQuery.error || indexedActionError}
             <Button size="xs" onClick={indexedSource.retry}>{t("history:detailRetry")}</Button>
           </div>
         ) : null}
@@ -21041,7 +21039,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedSource.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
         <ScrollArea
           ref={detailScrollAreaRef}
-          className="h-full min-h-0 min-w-0 p-2 focus-visible:outline-none"
+          className="flex-1 min-h-0 min-w-0 p-2 focus-visible:outline-none"
           tabIndex={0}
           onScroll={handleHistoryDetailScroll}
           onPointerDownCapture={focusHistoryDetailViewport}
@@ -21057,7 +21055,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             useIndexedHistory && !indexedQuery.result ? (
               <div className="min-w-0 space-y-2" role="status">
                 {detailRenderSession ? renderHistoryHeader(detailRenderSession) : null}
-                <HistoryContentLoading label={t("history:detailIndexing")} />
+                {indexedSource.preview.length ? (
+                  <>
+                    <p className="text-sm text-[var(--cf-text-secondary)]">{t("history:detailRecentPreview")}</p>
+                    {indexedSource.preview.map((view) => <HistoryMessageCard key={view.messageKey} view={view} options={detailRenderOptions} />)}
+                  </>
+                ) : !indexedSource.error || indexedSource.loading ? <HistoryContentLoading label={t("history:detailIndexing")} /> : null}
               </div>
             ) : showNoMatch ? (
               <div className="p-4 text-sm text-[var(--cf-text-secondary)] font-apple-regular">{t('history:noMatch')}</div>

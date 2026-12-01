@@ -2,12 +2,14 @@
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { useEffect, useRef, useState } from "react";
-import type { DetailSnapshot, DetailQueryResult, DetailQuery } from "../../../../electron/history-detail/contracts";
+import type { DetailProvider, DetailSnapshot, DetailQueryResult, DetailQuery, DetailView } from "../../../../electron/history-detail/contracts";
 
 /** 管理详情来源；刷新同一来源时保留已读内容，过期请求不能写回新会话。 */
-export function useIndexedHistorySource(enabled: boolean, filePath: string, fingerprint: string) {
+export function useIndexedHistorySource(enabled: boolean, filePath: string, fingerprint: string, providerId?: DetailProvider) {
   const [snapshot, setSnapshot] = useState<DetailSnapshot | null>(null);
-  const [snapshotPath, setSnapshotPath] = useState("");
+  const [snapshotSource, setSnapshotSource] = useState("");
+  const [preview, setPreview] = useState<{ source: string; views: DetailView[] } | null>(null);
+  const source = `${providerId ?? "codex"}:${filePath}`;
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
@@ -17,13 +19,13 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
   const refreshRef = useRef<() => void>(() => {});
 
   useEffect(() => {
-    setSnapshot(null); setError("");
+    setSnapshot(null); setPreview(null); setError("");
     return () => {
       const token = currentToken.current;
       currentToken.current = "";
       if (token) void window.host.history.detailClose({ token });
     };
-  }, [enabled, filePath]);
+  }, [enabled, source]);
 
   useEffect(() => {
     if (!enabled || !filePath) return;
@@ -40,16 +42,25 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
           const wanted = latestFingerprint.current;
           requestId = crypto.randomUUID();
           try {
-            const reply = await window.host.history.detailOpen({ filePath, requestId });
+            const reply = await window.host.history.detailOpen({ filePath, requestId, ...(providerId === "claude" ? { providerId } : {}) });
             if (!reply.ok) throw new Error(reply.error);
             if (!active) { void window.host.history.detailClose({ token: reply.value.token }); return; }
             const previous = currentToken.current;
             currentToken.current = reply.value.token;
-            setSnapshotPath(filePath); setSnapshot(reply.value);
+            setSnapshotSource(source); setSnapshot(reply.value); setPreview(null);
             if (previous && previous !== reply.value.token) void window.host.history.detailClose({ token: previous });
             completedFingerprint = wanted;
           } catch (reason) {
-            if (active && wanted === latestFingerprint.current) { setError(String((reason as Error)?.message || reason)); break; }
+            if (active && wanted === latestFingerprint.current) {
+              setError(String((reason as Error)?.message || reason));
+              if (!currentToken.current) {
+                try {
+                  const result = await window.host.history.detailPreview({ filePath, providerId });
+                  if (active && wanted === latestFingerprint.current && result.ok) setPreview({ source, views: result.value });
+                } catch {}
+              }
+              if (wanted === latestFingerprint.current) break;
+            }
           }
           if (wanted === latestFingerprint.current) break;
         }
@@ -58,11 +69,11 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
     refreshRef.current = refresh;
     refresh();
     return () => { active = false; if (refreshRef.current === refresh) refreshRef.current = () => {}; if (requestId) void window.host.history.detailCancel({ requestId }); };
-  }, [enabled, filePath, retryNonce]);
+  }, [enabled, source, retryNonce]);
 
   useEffect(() => { refreshRef.current(); }, [fingerprint]);
 
-  return { snapshot: enabled && snapshotPath === filePath ? snapshot : null, error, loading, retry: () => setRetryNonce((value) => value + 1) };
+  return { snapshot: enabled && snapshotSource === source ? snapshot : null, preview: enabled && preview?.source === source ? preview.views : [], error, loading, retry: () => setRetryNonce((value) => value + 1) };
 }
 
 /** 查询全历史的筛选、命中和图片绑定目录，正文仍通过独立页面接口按需取得。 */

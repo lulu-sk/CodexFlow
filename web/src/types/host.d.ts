@@ -848,8 +848,11 @@ export type HistoryFavoriteEntry = {
 export interface HistoryAPI {
   /** 只读取已索引会话的明确标题，不生成标题或接收文件路径。 */
   titles(requests: import("../../../electron/agentSessions/titles").AgentTitleRequest[]): Promise<{ ok: boolean; titles?: import("../../../electron/agentSessions/titles").AgentSessionTitle[]; error?: string }>;
-  detailOpen(args: { filePath: string; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailSnapshot>>;
-  detailPreview(args: { filePath: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
+  detailOpen(args: { filePath: string; requestId: string; providerId?: import("../../../electron/history-detail/contracts").DetailProvider }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailSnapshot>>;
+  detailPreview(args: { filePath: string; providerId?: import("../../../electron/history-detail/contracts").DetailProvider }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
+  detailCacheInfo(): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailCacheInfo>>;
+  detailCacheClear(): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailCacheClear>>;
+  onDetailCacheChanged(callback: () => void): () => void;
   detailQuery(args: { token: string; requestId: string; query: import("../../../electron/history-detail/contracts").DetailQuery }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailQueryResult>>;
   detailPage(args: { token: string; queryId: string; indices: number[]; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
   detailOutput(args: { token: string; action: "copy" | "export"; filter: Record<string, boolean>; header: string; filename: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<{ cancelled: boolean }>>;

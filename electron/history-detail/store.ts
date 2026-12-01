@@ -5,7 +5,8 @@ import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import { readHistoryFile, type Message, type MessageContent } from "../history";
-import { areCodexHistoryDependenciesCurrent, isSameHistoryFileIdentity } from "../codexHistoryStorage";
+import { areCodexHistoryDependenciesCurrent, historyFileDependency, isSameHistoryFileIdentity } from "../codexHistoryStorage";
+import { parseClaudeSessionFile } from "../agentSessions/claude/parser";
 import { Readable } from "node:stream";
 import { readBufferHistoryLines } from "../historyLineReader";
 import type { CodexHistoryStream } from "../codexRollout";
@@ -15,11 +16,14 @@ import { buildHistoryActivityGroups } from "../../web/src/features/history/activ
 import { resolveHistoryInlineImageRenderState, hasVisibleHistoryMessageContent } from "../../web/src/features/history/inline-image-model";
 import { buildHistoryUserInputMessageKeys } from "../../web/src/features/history/user-input-anchors";
 import { isHistoryDetailTypeVisibleByDefault } from "../../web/src/features/history/detail-type-filter";
-import { DETAIL_INDEX_BYTES, DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES, DETAIL_MAX_CATALOGUE_BYTES, type DetailSnapshot, type DetailQuery, type DetailQueryResult, type DetailView } from "./contracts";
+import { DETAIL_INDEX_BYTES, DETAIL_MAX_SOURCE_BYTES, DETAIL_MAX_RECORD_BYTES, DETAIL_MAX_PAGE_BYTES, DETAIL_MAX_CATALOGUE_BYTES, type DetailProvider, type DetailSnapshot, type DetailQuery, type DetailQueryResult, type DetailView, type HistoryIndexInspection } from "./contracts";
+import { assertHistoryPrefix, assertHistoryResourceVersion } from "./source-version";
+import { cacheHash } from "./cache-layout";
 
 type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
+type LocalImageLocator = { id: string; mime: string; localPath: string; pointer?: string };
 const SCHEMA = 13;
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
@@ -27,6 +31,7 @@ export class HistoryDetailStore {
   private db: Database;
   private messages: Message[] = [];
   private queries = new Map<string, { views: any[]; result: DetailQueryResult }>();
+  private localResources = new Map<string, LocalImageLocator>();
   private metadata!: Omit<DetailSnapshot, "token">;
   private ordinal = 0;
   private outputOrdinal = 0;
@@ -45,10 +50,11 @@ export class HistoryDetailStore {
   private sourceIdentity?: { filePath: string; dev: number; ino: number };
 
   /** 打开本地派生数据库；数据库路径由服务端计算，界面不能指定。 */
-  constructor(readonly directory: string, readonly sourcePath: string, private previousDirectory?: string, indexBytes = DETAIL_INDEX_BYTES) {
-    fs.mkdirSync(directory, { recursive: true });
+  constructor(readonly directory: string, readonly sourcePath: string, private previousDirectory?: string, indexBytes = DETAIL_INDEX_BYTES, private provider: DetailProvider = "codex", readonlyMode = false) {
+    if (!readonlyMode) fs.mkdirSync(directory, { recursive: true });
     const SQLite = require("better-sqlite3");
-    this.db = new SQLite(path.join(directory, "index.sqlite"));
+    this.db = new SQLite(path.join(directory, "index.sqlite"), { readonly: readonlyMode, fileMustExist: readonlyMode, timeout: 1000 });
+    try {
     const prepare = this.db.prepare.bind(this.db);
     /** 复用固定 SQL，避免逐记录创建大量原生语句对象及回收开销。 */
     this.db.prepare = (sql: string) => {
@@ -56,11 +62,12 @@ export class HistoryDetailStore {
       if (!statement) { statement = prepare(sql); this.statements.set(sql, statement); }
       return statement;
     };
-    this.db.pragma("journal_mode = WAL");
     this.db.pragma("cache_size = -8192");
+    if (readonlyMode) { this.getBody = this.db.prepare("SELECT text FROM bodies WHERE id=?"); return; }
+    this.db.pragma("journal_mode = DELETE");
     const pageBytes = this.db.pragma("page_size", { simple: true });
-    this.db.pragma(`max_page_count = ${Math.floor(indexBytes / pageBytes)}`);
-    this.db.pragma("journal_size_limit = 16777216");
+    // 回滚日志每页另有头部，预留一小部分空间使数据库与日志合计不超过两倍预算。
+    this.db.pragma(`max_page_count = ${Math.floor(indexBytes * 0.99 / pageBytes)}`);
     this.db.exec("CREATE TABLE IF NOT EXISTS metadata(key TEXT PRIMARY KEY,value TEXT); CREATE TABLE IF NOT EXISTS bodies(id INTEGER PRIMARY KEY,text TEXT NOT NULL); CREATE TABLE IF NOT EXISTS messages(position INTEGER PRIMARY KEY,json TEXT NOT NULL); CREATE TABLE IF NOT EXISTS resources(id TEXT PRIMARY KEY,offset INTEGER,length INTEGER,pointer TEXT,mime TEXT);");
     this.db.exec("CREATE TABLE IF NOT EXISTS records(offset INTEGER PRIMARY KEY,length INTEGER,terminated INTEGER,json TEXT NOT NULL)");
     if (!this.db.prepare("PRAGMA table_info(resources)").all().some((column: any) => column.name === "localPath"))
@@ -68,6 +75,31 @@ export class HistoryDetailStore {
     this.insertBody = this.db.prepare("INSERT INTO bodies(text) VALUES (?)");
     this.getBody = this.db.prepare("SELECT text FROM bodies WHERE id=?");
     this.updateBody = this.db.prepare("UPDATE bodies SET text=? WHERE id=?");
+    } catch (error) { this.db.close(); throw error; }
+  }
+
+  /** 只读打开已提交的快照，续写后的旧版本须通过原始前缀校验。 */
+  async read(allowPrefix: boolean, signal?: AbortSignal): Promise<Omit<DetailSnapshot, "token">> {
+    const value = this.snapshot();
+    if (!value) throw cacheMiss();
+    if (path.relative(value.dependencies[0].filePath, this.sourcePath)) throw cacheMiss();
+    if (!areCodexHistoryDependenciesCurrent(value.dependencies)) {
+      if (!allowPrefix) throw cacheMiss();
+      try { await assertHistoryResourceVersion(value.dependencies, value.prefix, signal); }
+      catch { throw cacheMiss(); }
+    }
+    signal?.throwIfAborted();
+    this.metadata = value;
+    this.loadMessages();
+    return value;
+  }
+
+  /** 只有当前架构且包含已提交依赖的元数据才视作完整快照。 */
+  private snapshot(): Omit<DetailSnapshot, "token"> | undefined {
+    const cached = this.db.prepare("SELECT value FROM metadata WHERE key='snapshot'").get();
+    if (!cached) return undefined;
+    const value = JSON.parse(cached.value);
+    return value.schema === SCHEMA && Array.isArray(value.dependencies) && value.dependencies.length && typeof value.version === "string" ? value : undefined;
   }
 
   /** 校验所有实际来源版本，防止回退、删除或替换后继续提供旧资源。 */
@@ -84,23 +116,26 @@ export class HistoryDetailStore {
     if (this.replaying) return record;
     const insert = this.db.prepare("INSERT OR IGNORE INTO resources(id,offset,length,pointer,mime) VALUES (?,?,?,?,?)");
     /** 遍历对象和工具输出中的嵌套 JSON，定位路径显式标记二次解码。 */
-    const visit = (value: any, pointer: any[], depth: number): void => {
+    const visit = (value: any, pointer: any[], depth: number, claudeImageSource = false): void => {
       if (!value || typeof value !== "object") return;
       if (depth > 64) throw new Error("历史记录嵌套层数超过安全预算");
       for (const key of Object.keys(value)) {
         const child = value[key];
         const nextPointer = [...pointer, key];
-        const match = typeof child === "string" ? child.match(/^data:(image\/[^;,]+)[^,]*,/i) : null;
-        const rawImage = Array.isArray(value) && pointer[pointer.length - 1] === "images" && typeof child === "string" && child.length > 64 && /^[A-Za-z0-9+/\r\n]+={0,2}$/.test(child);
-        if (match || rawImage) {
-          const mime = match?.[1] || "image/png";
+        const claudeImage = claudeImageSource && key === "data" && typeof child === "string" && !!child.trim();
+        const match = typeof child === "string" && (this.provider === "codex" || claudeImage) ? child.match(/^data:(image\/[^;,]+)[^,]*,/i) : null;
+        const rawImage = this.provider === "codex" && Array.isArray(value) && pointer[pointer.length - 1] === "images" && typeof child === "string" && child.length > 64 && /^[A-Za-z0-9+/\r\n]+={0,2}$/.test(child);
+        if (match || rawImage || claudeImage) {
+          const declaredMime = claudeImage && typeof value.media_type === "string" && /^image\/[\w.+-]+$/i.test(value.media_type) ? value.media_type : "";
+          const mime = match?.[1] || declaredMime || "image/png";
           // 相同原始图片使用同一占位内容，保留原解析器跨记录的重复输入去重语义。
           const resourceId = crypto.createHash("sha256").update(match ? child : `data:${mime};base64,${child}`).digest("hex");
           insert.run(resourceId, location.offset, location.length, JSON.stringify(nextPointer), mime);
           // 裸编码继续走原解析器的裸编码分支，不能凭占位地址额外推断 MIME 或改写图片说明。
-          value[key] = match ? `data:${mime};codexflow-ref=${resourceId};base64,` : `;codexflow-ref=${resourceId};`;
-        } else if (child && typeof child === "object") visit(child, nextPointer, depth + 1);
-        else if (typeof child === "string" && /^[\s]*[\[{]/.test(child) && /data:image\//i.test(child)) {
+          value[key] = match || claudeImage ? `data:${mime};codexflow-ref=${resourceId};base64,` : `;codexflow-ref=${resourceId};`;
+        } else if (child && typeof child === "object") {
+          visit(child, nextPointer, depth + 1, this.provider === "claude" && key === "source" && value.type === "image");
+        } else if (this.provider === "codex" && typeof child === "string" && /^[\s]*[\[{]/.test(child) && /data:image\//i.test(child)) {
           let parsed: any;
           try { parsed = JSON.parse(child); } catch { continue; }
           visit(parsed, [...nextPointer, { json: true }], depth + 1);
@@ -109,7 +144,8 @@ export class HistoryDetailStore {
       }
     };
     visit(record, [], 0);
-    this.db.prepare("INSERT OR REPLACE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
+    if (this.provider === "codex")
+      this.db.prepare("INSERT OR REPLACE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
     return record;
   }
 
@@ -121,12 +157,18 @@ export class HistoryDetailStore {
     if (!valid) this.db.exec("DELETE FROM records; DELETE FROM resources;");
     this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, dependencies: stream.codexHistoryDependencies }));
     const last = this.db.prepare("SELECT offset FROM records ORDER BY offset DESC LIMIT 1").get();
-    const resumeOffset = last?.offset || 0;
+    let resumeOffset = last?.offset || 0;
     const ordinary = stream.codexHistoryDependencies.length === 1 && !/\.zst$/i.test(stream.codexHistoryFilePath);
     if (ordinary) {
       const proofRow = this.db.prepare("SELECT value FROM metadata WHERE key='proof'").get();
       const proof = valid && proofRow ? JSON.parse(proofRow.value) : undefined;
-      this.rawHash = await this.replayHash(stream.codexHistoryFilePath, resumeOffset, proof, signal);
+      try { this.rawHash = await this.replayHash(stream.codexHistoryFilePath, resumeOffset, proof, signal); }
+      catch (error) {
+        if (signal?.aborted) throw error;
+        this.db.exec("DELETE FROM records; DELETE FROM resources; DELETE FROM metadata WHERE key='proof'");
+        resumeOffset = 0;
+        this.rawHash = crypto.createHash("sha256");
+      }
       this.rawBytes = resumeOffset;
       this.sourceIdentity = { filePath: stream.codexHistoryFilePath, dev: stream.codexHistoryStat.dev, ino: stream.codexHistoryStat.ino };
     }
@@ -213,6 +255,46 @@ export class HistoryDetailStore {
     return hash.digest("hex");
   }
 
+  /** 逐条落盘完整 Claude 消息，并在追加期间只发布已核对的旧前缀。 */
+  private async readClaudeHistory(mapRecord: (record: unknown, location: HistoryLineLocation) => void, signal?: AbortSignal) {
+    const file = this.sourcePath;
+    const stat = await fs.promises.stat(file);
+    if (!stat.isFile() || stat.size > DETAIL_MAX_SOURCE_BYTES) throw new Error("历史来源超过安全读取预算");
+    const dependency = historyFileDependency(file, stat);
+    const hash = crypto.createHash("sha256");
+    let bytes = 0;
+    /** 为图片记录提供真实字节位置，并记录此次已经读取的源前缀。 */
+    async function* scan() {
+      if (stat.size === 0) return;
+      const stream = fs.createReadStream(file, { end: stat.size - 1, highWaterMark: 128 * 1024, signal });
+      try {
+        for await (const chunk of stream) {
+          hash.update(chunk);
+          bytes += chunk.length;
+          yield chunk;
+        }
+      } finally { stream.destroy(); }
+    }
+    const parsed = await parseClaudeSessionFile(file, stat, {
+      maxLines: 50_000, signal,
+      detailIndex: {
+        readLines: (visit) => readBufferHistoryLines(Readable.from(scan(), { objectMode: false, signal }), visit, {
+          maxLineBytes: DETAIL_MAX_RECORD_BYTES, skipOversizedLines: true,
+        }),
+        mapRecord, retainMessage: (message) => this.retainMessage(message),
+      },
+    });
+    signal?.throwIfAborted();
+    const digest = hash.digest("hex");
+    const current = await fs.promises.stat(file);
+    if (!isSameHistoryFileIdentity(current, stat) || current.size < stat.size) throw new Error("历史来源已被替换或截断");
+    if (historyFileDependency(file, current).signature !== dependency.signature
+      && (current.size === stat.size || bytes !== stat.size || await this.hashPrefix(file, stat.size, signal) !== digest))
+      throw new Error("历史读取期间来源前缀发生改变，请重试");
+    if (bytes === stat.size) this.prefix = { filePath: file, size: stat.size, dev: stat.dev, ino: stat.ino, hash: digest };
+    return { ...parsed, codexHistoryDependencies: [dependency] };
+  }
+
   /** 只有完整旧前缀一致的普通单源追加才重用轻量记录；其他版本重新建索引。 */
   private async seedAppend(stream: CodexHistoryStream, signal?: AbortSignal): Promise<void> {
     if (!this.previousDirectory || this.previousDirectory === this.directory || stream.codexHistoryDependencies.length !== 1 || /\.zst$/i.test(stream.codexHistoryFilePath)
@@ -260,29 +342,28 @@ export class HistoryDetailStore {
 
   /** 加载已有有效索引，或复用原解析器逐条建立可分页的正文索引。 */
   async open(signal?: AbortSignal): Promise<Omit<DetailSnapshot, "token">> {
-    const cached = this.db.prepare("SELECT value FROM metadata WHERE key='snapshot'").get();
-    if (cached) {
-      const value = JSON.parse(cached.value);
-      if (value.schema === SCHEMA && areCodexHistoryDependenciesCurrent(value.dependencies)) {
+    const value = this.snapshot();
+    if (value && areCodexHistoryDependenciesCurrent(value.dependencies)) {
         this.metadata = value;
         this.loadMessages();
         return this.metadata;
-      }
     }
     this.db.exec("DELETE FROM metadata WHERE key='snapshot'; DELETE FROM messages; DELETE FROM bodies;");
+    if (this.provider === "claude") this.db.exec("DELETE FROM resources;");
     this.db.exec("BEGIN");
     let batch = 0;
     try {
-      const parsed = await readHistoryFile(this.sourcePath, {
-        cache: false, maxLines: 0, maxBytes: DETAIL_MAX_SOURCE_BYTES, maxLineBytes: DETAIL_MAX_RECORD_BYTES, signal,
-        mapRecord: (record, location) => {
+      /** 按固定批次提交，以有界事务写入正文和图片位置。 */
+      const mapRecord = (record: unknown, location: HistoryLineLocation) => {
           if (++batch % 128 === 0) {
             if (this.rawHash && this.sourceIdentity) this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('proof',?)").run(JSON.stringify({ ...this.sourceIdentity, size: this.rawBytes, hash: this.rawHash.copy().digest("hex") }));
             this.db.exec("COMMIT; BEGIN");
           }
           return this.mapRecord(record, location);
-        },
-        retainMessage: (message) => this.retainMessage(message),
+      };
+      const parsed = this.provider === "claude" ? await this.readClaudeHistory(mapRecord, signal) : await readHistoryFile(this.sourcePath, {
+        cache: false, maxLines: 0, maxBytes: DETAIL_MAX_SOURCE_BYTES, maxLineBytes: DETAIL_MAX_RECORD_BYTES, signal,
+        mapRecord, retainMessage: (message) => this.retainMessage(message),
         readLines: (stream, onLine) => this.readIndexedLines(stream, onLine, signal),
       });
       const types: Record<string, boolean> = {};
@@ -290,6 +371,7 @@ export class HistoryDetailStore {
       let catalogueBytes = 0;
       const insert = this.db.prepare("INSERT INTO messages VALUES (?,?)");
       for (let index = 0; index < parsed.messages.length; index++) {
+        if (index && index % 128 === 0) { signal?.throwIfAborted(); this.db.exec("COMMIT; BEGIN"); }
         const message = parsed.messages[index];
         // 近邻用户消息合并可能后补内容，最终目录落盘前补齐这些内容的正文访问器。
         this.retainMessage(message);
@@ -313,6 +395,7 @@ export class HistoryDetailStore {
         const current = fs.statSync(this.sourcePath);
         if (!isSameHistoryFileIdentity(current, this.prefix) || current.size < this.prefix.size) throw new Error("历史来源已被替换或截断");
       }
+      signal?.throwIfAborted();
       this.db.prepare("INSERT INTO metadata VALUES ('snapshot',?)").run(JSON.stringify(this.metadata));
       this.db.exec("COMMIT");
       if (this.db.prepare("PRAGMA database_list").all().some((item: any) => item.name === "previous")) this.db.exec("DETACH DATABASE previous");
@@ -390,10 +473,10 @@ export class HistoryDetailStore {
     return item;
   }
 
-  /** 本地路径预览也登记为图片资源，避免未绑定内嵌图片的路径绕过加载预算。 */
+  /** 本地图配对由当前查询产生，定位随详情连接释放，保留已显示图片的地址且无需改写索引。 */
   private registerLocalResource(source: string, mime?: string, fallback?: string): string {
     const id = crypto.createHash("sha256").update(JSON.stringify([source, fallback])).digest("hex");
-    this.db.prepare("INSERT OR IGNORE INTO resources(id,mime,localPath,pointer) VALUES (?,?,?,?)").run(id, mime || "image/png", source, fallback ?? null);
+    if (!this.localResources.has(id)) this.localResources.set(id, { id, mime: mime || "image/png", localPath: source, pointer: fallback });
     return id;
   }
 
@@ -432,11 +515,45 @@ export class HistoryDetailStore {
   /** 返回单张图片在逻辑源记录中的位置，不返回整套图片或任意文件路径。 */
   resource(id: string): any {
     const lookup = this.db.prepare("SELECT * FROM resources WHERE id=?");
-    const locator = lookup.get(id);
-    if (locator?.localPath && locator.pointer) locator.fallback = lookup.get(locator.pointer);
+    const locator = this.localResources.get(id) ?? lookup.get(id);
+    if (locator?.localPath && locator.pointer) return { ...locator, fallback: lookup.get(locator.pointer) };
     return locator;
   }
 
   /** 释放查询、正文访问器及数据库连接。 */
-  close(): void { this.queries.clear(); this.messages = []; this.db.close(); }
+  close(): void { this.queries.clear(); this.localResources.clear(); this.messages = []; this.db.close(); }
+}
+
+/** 未命中时交回主进程决定是否写入恢复、建库或保留旧版本。 */
+function cacheMiss(): Error { return Object.assign(new Error("历史详情索引需要重建"), { code: "HISTORY_CACHE_MISS" }); }
+
+/** 在后台从已提交元数据判断快照和中断记录是否值得迁移或保留。 */
+export async function inspectHistoryIndex(directory: string, normalize = false, verifySource = true): Promise<HistoryIndexInspection> {
+  const result: HistoryIndexInspection = { complete: false, valid: false, deferred: false, resumable: false };
+  let db: Database;
+  try {
+    db = new (require("better-sqlite3"))(path.join(directory, "index.sqlite"), { readonly: !normalize, fileMustExist: true, timeout: 1000 });
+    if (normalize && db.pragma("journal_mode = DELETE", { simple: true }) !== "delete") throw new Error("历史索引需要恢复写入日志");
+    const entries = new Map(db.prepare("SELECT key,value FROM metadata WHERE key IN ('snapshot','journal','prefix','proof')").all().map((row: any) => [row.key, JSON.parse(row.value)]));
+    const snapshot = entries.get("snapshot") as DetailSnapshot & { schema?: number } | undefined;
+    const journal = entries.get("journal") as { schema: number; dependencies: DetailSnapshot["dependencies"] } | undefined;
+    result.complete = snapshot?.schema === SCHEMA && typeof snapshot.version === "string" && !!snapshot.dependencies?.length;
+    const deps = result.complete ? snapshot!.dependencies : journal?.schema === SCHEMA ? journal.dependencies : undefined;
+    if (!deps?.length) return result;
+    const proof = (entries.get(result.complete ? "prefix" : "proof") || snapshot?.prefix) as DetailSnapshot["prefix"];
+    const source = proof?.filePath ?? deps[0].filePath;
+    result.source = cacheHash(result.complete && !journal ? `claude:${source}` : source);
+    if (result.complete) db.prepare("SELECT position,json FROM messages ORDER BY position LIMIT 1").get();
+    if (!verifySource) return result;
+    const accessible = await Promise.all(deps.map(({ filePath }) => fs.promises.stat(filePath).then(() => true, () => false)));
+    const current = areCodexHistoryDependenciesCurrent(deps);
+    result.deferred = !current && accessible.includes(false);
+    const prefixValid = proof && !result.deferred && (!result.complete || !current) && await assertHistoryPrefix(proof).then(() => true, () => false);
+    if ((result.complete ? current || (deps.length === 1 && prefixValid) : proof ? prefixValid : current)) {
+      result.valid = result.complete;
+      result.resumable = !result.complete && (proof ? !!db.prepare("SELECT 1 FROM records LIMIT 1").get() : current && !!db.prepare("SELECT 1 FROM records LIMIT 1").get());
+    }
+    return result;
+  } catch (error) { if (normalize) throw error; return { complete: false, valid: false, deferred: false, resumable: false }; }
+  finally { db?.close(); }
 }

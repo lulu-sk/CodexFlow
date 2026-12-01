@@ -8,6 +8,7 @@
   "renameSessionFailed": "无法保存会话标题，请重试。",
   "detailTitle": "历史详情",
   "detailIndexing": "正在准备历史详情…",
+  "detailRecentPreview": "近期预览，最多显示三条消息。查看完整历史、搜索和导出需要先建好索引。",
   "detailPageLoading": "正在加载消息…",
   "detailRetry": "重试",
   "detailImageLoading": "正在加载图片…",
