@@ -10,6 +10,7 @@ import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ProxyAgent, setGlobalDispatcher, Agent } from 'undici';
 import { PTYManager, setTermDebug, stripTerminalProxyEnvironment } from "./pty";
+import { readWindowsDesktopVersion } from "./windowsDesktopVersion";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
 import { readWindowsClipboardFiles } from "./clipboardFiles";
 import { ScheduledMessageQueue } from "./scheduledMessages";
@@ -2962,6 +2963,7 @@ if (!gotLock) {
   });
 
   app.whenReady().then(async () => {
+    void readWindowsDesktopVersion();
     if (!isolatedStartup) {
       const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);
       claudeUpdateTimer.unref();

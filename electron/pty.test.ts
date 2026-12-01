@@ -18,6 +18,10 @@ vi.mock('./windowsPathEnvironment.js', () => ({
   refreshWindowsEnvironment: vi.fn(async (env) => env),
 }));
 
+vi.mock('./windowsDesktopVersion.js', () => ({
+  readWindowsDesktopVersion: vi.fn(async () => null),
+}));
+
 vi.mock('./wslConptyProxy.js', async () => {
   const actual = await vi.importActual<typeof import('./wslConpty')>('./wslConpty');
   return {
@@ -50,26 +54,73 @@ vi.mock('./log.js', () => ({
 import { PTYManager } from './pty';
 import * as pty from 'node-pty';
 import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
+import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
 
 describe('PTYManager', () => {
-  it('Claude Windows 标签使用随包 ConPTY；加载失败仍按原参数回退系统', async () => {
+  it.each<{ provider: string; version: 'win10' | 'win11'; env: Record<string, string> }>([
+    { provider: 'Claude', version: 'win11', env: { CLAUDE_CODEXFLOW_PROVIDER_ID: 'claude' } },
+    { provider: 'Codex', version: 'win10', env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
+  ])('$provider 在 $version 使用随包 ConPTY，加载失败时回退系统', async ({ version, env }) => {
+    vi.mocked(readWindowsDesktopVersion).mockResolvedValue(version);
     const { win } = createWindowStub();
     const manager = new PTYManager(() => [win as any]);
     const spawn = vi.mocked(pty.spawn);
     spawn.mockReset();
     spawn.mockReturnValue(createPtyStub() as any);
-    await manager.openWSLConsole({ terminal: 'pwsh', env: { CLAUDE_CODEXFLOW_PROVIDER_ID: 'claude' } });
+    await manager.openWSLConsole({ terminal: 'pwsh', env });
     expect(spawn.mock.calls[0]?.[2]).toMatchObject({ useConptyDll: true });
     spawn.mockReset();
     spawn.mockImplementationOnce(() => { throw new Error('bundled unavailable'); });
     spawn.mockReturnValue(createPtyStub() as any);
-    await manager.openWSLConsole({ terminal: 'pwsh', env: { CLAUDE_CODEXFLOW_PROVIDER_ID: 'claude' } });
+    await manager.openWSLConsole({ terminal: 'pwsh', env });
     expect(spawn).toHaveBeenCalledTimes(2);
     expect(spawn.mock.calls[0]?.[2]).toMatchObject({ useConptyDll: true });
     expect((spawn.mock.calls[1]?.[2] as { useConptyDll?: boolean }).useConptyDll).toBeUndefined();
   });
 
+  it.each<{ session: string; version: 'win10' | 'win11' | null; env?: Record<string, string> }>([
+    { session: 'Codex', version: 'win11', env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
+    { session: 'Codex', version: null, env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
+    { session: '普通终端', version: 'win10' },
+  ])('$version 的 $session 使用系统宿主', async ({ version, env }) => {
+    vi.mocked(readWindowsDesktopVersion).mockResolvedValue(version);
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn);
+    spawn.mockReset();
+    spawn.mockReturnValue(createPtyStub() as any);
+
+    await manager.openWSLConsole({ terminal: 'pwsh', env });
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect((spawn.mock.calls[0]?.[2] as pty.IWindowsPtyForkOptions).useConptyDll).toBeUndefined();
+  });
+
+  it('仅随包 Win10 Codex 会话过滤独立的颜色应答，回退会话和正常输入照常写入', async () => {
+    vi.mocked(readWindowsDesktopVersion).mockResolvedValue('win10');
+    const manager = new PTYManager(() => []);
+    const bundled = createPtyStub();
+    const system = createPtyStub();
+    const spawn = vi.mocked(pty.spawn).mockReset()
+      .mockReturnValueOnce(bundled as any)
+      .mockImplementationOnce(() => { throw new Error('bundled unavailable'); })
+      .mockReturnValueOnce(system as any);
+    const options = { terminal: 'pwsh' as const, env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } };
+    const primary = await manager.openWSLConsole(options);
+    const fallback = await manager.openWSLConsole(options);
+    const colorReply = '\x1b]10;rgb:cccc/cccc/cccc\x1b\\';
+
+    manager.write(primary.id, colorReply);
+    manager.write(primary.id, '\x1b]11;rgb:0c0c/0c0c/0c0c\x07');
+    manager.write(primary.id, `中文输入${colorReply}`);
+    manager.write(fallback.id, colorReply);
+
+    expect(bundled.write.mock.calls).toEqual([[`中文输入${colorReply}`]]);
+    expect(system.write.mock.calls).toEqual([[colorReply]]);
+    expect(spawn).toHaveBeenCalledTimes(3);
+  });
+
   afterEach(() => {
+    vi.mocked(readWindowsDesktopVersion).mockReset().mockResolvedValue(null);
     vi.mocked(refreshWindowsEnvironment).mockReset();
     vi.mocked(refreshWindowsEnvironment).mockImplementation(async (env) => env);
     settingsMock.terminalCapabilities.normalizeTerm = true;

@@ -20,6 +20,7 @@ import {
 } from './wslConpty.js';
 import { spawnIsolatedWslConpty } from './wslConptyProxy.js';
 import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
+import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
 
 // 终端日志总开关（主进程）。默认关闭，由统一调试配置控制，也可通过 IPC 置位。
 let TERM_DEBUG = (() => { try { return !!(getDebugConfig().terminal.pty.debug); } catch { return false; } })();
@@ -251,6 +252,7 @@ export type PtyOpenResult = {
 
 export class PTYManager {
   private sessions = new Map<string, IPty>();
+  private bundledWindowsCodexPtys = new WeakSet<IPty>();
   private backlogs = new Map<string, PtyBacklogBuffer>();
   private ipcPendingById = new Map<string, PtyIpcPendingState>();
   private pendingWindowsStartupById = new Map<string, PtyPendingWindowsStartupState>();
@@ -279,13 +281,18 @@ export class PTYManager {
     }
   }
 
-  /** Claude 原生终端优先使用随包 ConPTY，保证能力握手可往返；加载失败时沿用系统回退。 */
-  private spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, preferBundled: boolean): IPty {
-    if (preferBundled) {
+  /** 按会话选择随包 ConPTY，加载失败时回退到系统宿主。 */
+  private async spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, env?: Record<string, string>): Promise<IPty> {
+    const isClaude = String(env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
+    const isWindows10Codex = !isClaude && env?.CODEXFLOW_NOTIFY_PROVIDER_ID === 'codex'
+      && await readWindowsDesktopVersion() === 'win10';
+    if (isClaude || isWindows10Codex) {
       try {
-        return pty.spawn(file, args, { ...options, useConptyDll: true });
+        const proc = pty.spawn(file, args, { ...options, useConptyDll: true });
+        if (isWindows10Codex) this.bundledWindowsCodexPtys.add(proc);
+        return proc;
       } catch (error) {
-        dlog(`[pty] Claude bundled ConPTY fallback: ${String(error)}`);
+        dlog(`[pty] bundled ConPTY fallback: ${String(error)}`);
       }
     }
     return pty.spawn(file, args, options);
@@ -532,7 +539,6 @@ export class PTYManager {
     const cols = opts.cols || 80;
     const rows = opts.rows || 24;
     let startupCmd = opts.startupCmd || '';
-    const preferBundledConpty = String(opts.env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
     let selectStartupCmd: (() => string) | undefined;
     let startupNotice = "";
     let fallbackReason: string | undefined;
@@ -592,13 +598,13 @@ export class PTYManager {
       const args: string[] = termMode === 'cmd' ? ['/d', '/v:off'] : ['-NoLogo'];
       const cwd = winPath && winPath.trim().length > 0 ? winPath : undefined;
       selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
-      proc = this.spawnWindowsPty(shell, args, {
+      proc = await this.spawnWindowsPty(shell, args, {
         name: 'xterm-256color',
         cols,
         rows,
         cwd,
         env
-      }, preferBundledConpty);
+      }, opts.env);
     } else {
       // WSL 模式
       let shell = 'wsl.exe';
@@ -644,13 +650,13 @@ export class PTYManager {
         selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
         fallbackReason = 'wsl_spawn_failed';
         startupNotice = `CodexFlow: WSL 环境不可用，已切换到 PowerShell。${error?.message ? ` (${String(error.message)})` : ""}\r\n`;
-        proc = this.spawnWindowsPty(resolved.command, ['-NoLogo'], {
+        proc = await this.spawnWindowsPty(resolved.command, ['-NoLogo'], {
           name: 'xterm-256color',
           cols,
           rows,
           cwd: winPath || undefined,
           env
-        }, preferBundledConpty);
+        }, opts.env);
       }
     }
 
@@ -718,7 +724,11 @@ export class PTYManager {
    */
   write(id: string, data: string) {
     const p = this.sessions.get(id);
-    if (p) p.write(data);
+    if (!p) return;
+    // Win10 随包宿主会让 Codex 把前端单独发出的颜色应答当成输入。
+    if (this.bundledWindowsCodexPtys.has(p)
+      && /^\x1b\](?:10|11);rgb:[\da-f]{4}\/[\da-f]{4}\/[\da-f]{4}(?:\x07|\x1b\\)$/i.test(data)) return;
+    p.write(data);
   }
 
   /**
