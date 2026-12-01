@@ -184,7 +184,7 @@ import {
   upsertHistoryDetailSessionMessages,
 } from "@/features/history/detail-message-cache";
 import { isHistoryDetailTypeVisibleByDefault, resolveHistoryDetailTypeFilter } from "@/features/history/detail-type-filter";
-import { HistoryMarkdown } from "@/features/history/renderers/history-markdown";
+import { HistoryInlinePathBaseContext, HistoryMarkdown, resolveHistoryInlinePathBase } from "@/features/history/renderers/history-markdown";
 import {
   buildHistoryContentItemKey,
   hasVisibleHistoryMessageContent,
@@ -19607,6 +19607,10 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const lastLoadedHistoryIdRef = useRef<string>("");
   const lastLoadedMessageCountRef = useRef<number | null>(null);
   const selectedSession = useMemo(() => sessions.find((x) => x.id === selectedHistoryId) || null, [sessions, selectedHistoryId]);
+  const inlinePathBase = useMemo(
+    () => resolveHistoryInlinePathBase(projectWinPath, selectedSession?.dirKey, selectedSession?.filePath),
+    [projectWinPath, selectedSession?.dirKey, selectedSession?.filePath],
+  );
   const selectedLocalSession = useMemo(
     () => localSessions.find((x) => x.id === selectedHistoryId) || null,
     [localSessions, selectedHistoryId],
@@ -21037,6 +21041,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         {useIndexedHistory && (indexedSource.loading || indexedQuery.loading) && indexedQuery.result ? <div role="status" className="pointer-events-none absolute right-3 top-1 z-30 max-w-[80%] rounded bg-[var(--cf-bg-secondary)] px-2 py-1 text-xs text-[var(--cf-text-secondary)]">{t("history:detailIndexing")}</div> : null}
         <HistoryDiffStateProvider key={selectedHistoryId || ""}>
         <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedSource.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
+        <HistoryInlinePathBaseContext.Provider value={inlinePathBase}>
         <ScrollArea
           ref={detailScrollAreaRef}
           className="flex-1 min-h-0 min-w-0 p-2 focus-visible:outline-none"
@@ -21092,6 +21097,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             <div className="p-4 text-sm text-[var(--cf-text-secondary)] font-apple-regular">{t('history:selectRightToView')}</div>
           )}
         </ScrollArea>
+        </HistoryInlinePathBaseContext.Provider>
         </IndexedHistoryBodyProvider>
         </HistoryDiffStateProvider>
 

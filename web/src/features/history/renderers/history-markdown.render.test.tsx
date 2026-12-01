@@ -3,7 +3,7 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HistoryMarkdown } from "./history-markdown";
+import { HistoryInlinePathBaseContext, HistoryMarkdown, resolveHistoryInlinePathBase } from "./history-markdown";
 import { applyHistoryFindHighlights, clearHistoryFindHighlights } from "@/features/history/find/history-find";
 
 const highlighterRuns = vi.hoisted(() => ({ count: 0 }));
@@ -39,13 +39,16 @@ vi.mock("react-i18next", () => ({
 let mountedRoot: Root | undefined;
 
 /** 挂载真实历史 Markdown，等待异步语法高亮完成后再检查界面。 */
-async function renderHistoryMarkdown(text: string, selector: string): Promise<HTMLDivElement> {
+async function renderHistoryMarkdown(text: string, selector: string, inlinePathBase?: string): Promise<HTMLDivElement> {
   const host = document.createElement("div");
   document.body.appendChild(host);
   mountedRoot = createRoot(host);
+  const markdown = <HistoryMarkdown text={text} projectRootPath={"C:\\workspace\\project"} />;
   await act(async () => mountedRoot?.render(
     <div data-history-message-key="session-0">
-      <HistoryMarkdown text={text} projectRootPath={"C:\\workspace\\project"} />
+      {inlinePathBase ? (
+        <HistoryInlinePathBaseContext.Provider value={inlinePathBase}>{markdown}</HistoryInlinePathBaseContext.Provider>
+      ) : markdown}
     </div>,
   ));
   const deadline = Date.now() + 8000;
@@ -138,6 +141,65 @@ describe("HistoryMarkdown 渲染", () => {
       line: 42,
       column: 3,
       projectPath: "C:\\workspace\\project",
+    });
+  });
+
+  it("将可信项目下的行内相对路径跳到指定行，保留原文且跳过代码块和已有链接", async () => {
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { openPathAtPosition } };
+    const text = [
+      "检查 `src/App.tsx:42:3`",
+      "[`src/linked.ts`](https://example.test/)",
+      "`release/v1.0.0` `origin/main` `@types/node`",
+      "`App.tsx:42` `../src/other.ts` `scripts/run.cmd`",
+      "```text\nsrc/plain.ts\n```",
+    ].join("\n\n");
+    const base = resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project");
+    const host = await renderHistoryMarkdown(text, "pre code", base);
+    const links = host.querySelectorAll("a");
+    expect(links).toHaveLength(2);
+    expect(links[0].textContent).toBe("src/App.tsx:42:3");
+    expect(links[1].querySelector("code")?.textContent).toBe("src/linked.ts");
+    expect(openPathAtPosition).not.toHaveBeenCalled();
+    await act(async () => links[0].click());
+    expect(openPathAtPosition).toHaveBeenCalledWith("C:\\workspace\\project\\src\\App.tsx", {
+      line: 42, column: 3, projectPath: "C:\\workspace\\project",
+    });
+    act(() => {
+      links[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
+    });
+    expect(document.body.textContent).toContain("history:copyPath");
+  });
+
+  it("WSL 项目保留发行版和大小写，文件打不开时显示行内提示", async () => {
+    const openPath = vi.fn().mockResolvedValue({ ok: false });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    const alert = vi.spyOn(window, "alert");
+    (window as any).host = { utils: { openPath, showInFolder } };
+    const root = "\\\\wsl.localhost\\TestDistro\\home\\Workspace#demo%23";
+    const dirKey = "/home/workspace#demo%23";
+    const base = resolveHistoryInlinePathBase(root, dirKey, "\\\\wsl$\\TestDistro\\history\\session.jsonl");
+    expect(resolveHistoryInlinePathBase(root, dirKey, "\\\\wsl$\\OtherDistro\\history\\session.jsonl")).toBeUndefined();
+    expect(resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project/nested")).toBeUndefined();
+    expect(resolveHistoryInlinePathBase("\\\\wsl.localhost\\TestDistro\\mnt\\c\\Workspace", "/mnt/c/workspace", "\\\\wsl$\\TestDistro\\history\\session.jsonl"))
+      .toBe("C:\\Workspace");
+    const host = await renderHistoryMarkdown("`src/main.ts`", "a", base);
+    await act(async () => host.querySelector("a")?.click());
+    expect(openPath).toHaveBeenCalledWith(root + "\\src\\main.ts");
+    expect(showInFolder).not.toHaveBeenCalled();
+    expect(host.querySelector('[role="status"]')?.textContent).toBe("history:cannotOpenDefault");
+    expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("文件行范围链接跳到起始行，缺少可信目录时保留行内路径原样", async () => {
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { openPathAtPosition } };
+    const host = await renderHistoryMarkdown("[范围](file:///C:/workspace/project/src/main.ts#L42-L48)\n\n`src/main.ts`", "a");
+    expect(host.querySelectorAll("a")).toHaveLength(1);
+    expect(host.querySelector("code")?.textContent).toBe("src/main.ts");
+    await act(async () => host.querySelector("a")?.click());
+    expect(openPathAtPosition).toHaveBeenCalledWith("C:\\workspace\\project\\src\\main.ts", {
+      line: 42, column: undefined, projectPath: "C:\\workspace\\project",
     });
   });
 
