@@ -42,6 +42,11 @@ function fileSignature(filePath: string, stat: fs.Stats, device = stat.dev): str
   return `${filePath}|${device}|${stat.ino}|${stat.size}|${stat.mtimeMs}|${stat.ctimeMs}`;
 }
 
+/** 记录已读取文件的身份与版本，供分页和图片复用同一来源。 */
+export function historyFileDependency(filePath: string, stat: fs.Stats): CodexHistoryDependency {
+  return { filePath, signature: fileSignature(filePath, stat) };
+}
+
 /** 供同步缓存和主进程入口解析当前表示，不改写 Codex 文件。 */
 export function resolveCodexHistoryFileSync(filePath: string): { filePath: string; stat: fs.Stats } {
   let missing: unknown;
@@ -115,7 +120,7 @@ export class CodexHistorySource {
   /** 保存已打开文件和签名；本对象不拥有任何写权限。 */
   constructor(readonly filePath: string, readonly stat: fs.Stats, private handle: fsp.FileHandle) {
     this.compressed = /\.jsonl\.zst$/i.test(filePath);
-    this.dependency = { filePath, signature: fileSignature(filePath, stat) };
+    this.dependency = historyFileDependency(filePath, stat);
   }
 
   /** 按原始 JSONL 字节读取；end 是有意的前缀边界，maxBytes 是超限即失败的资源上限。 */

@@ -709,6 +709,15 @@ contextBridge.exposeInMainWorld('host', {
     detailOpen: (args: unknown) => ipcRenderer.invoke("history.detailOpen", args),
     /** 在完整索引完成前取得有界近期正文。 */
     detailPreview: (args: unknown) => ipcRenderer.invoke("history.detailPreview", args),
+    detailCacheInfo: () => ipcRenderer.invoke("history.detailCacheInfo"),
+    detailCacheClear: () => ipcRenderer.invoke("history.detailCacheClear"),
+    /** 缓存后台回收时刷新用量。 */
+    onDetailCacheChanged: (callback: () => void) => {
+      /** 只通知变化，不向界面传递 IPC 事件对象。 */
+      const listener = () => callback();
+      ipcRenderer.on("history.detailCacheChanged", listener);
+      return () => ipcRenderer.removeListener("history.detailCacheChanged", listener);
+    },
     /** 查询全局筛选、命中及轮次目录。 */
     detailQuery: (args: unknown) => ipcRenderer.invoke("history.detailQuery", args),
     /** 读取当前窗口所需的完整消息。 */

@@ -1,169 +1,117 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { it, expect, vi } from "vitest";
 import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { cacheHash, CHECKPOINT_LIFETIME, readCacheValue, writeCacheValue } from "./cache-layout";
 import { HistoryDiskCache } from "./disk-cache";
 
-it("续建只预留新增页和日志，同时检查实际可用磁盘空间", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
-  try {
-    const directory = path.join(root, "active");
-    await fs.mkdir(directory);
-    const index = path.join(directory, "index.sqlite");
-    await fs.writeFile(index, Buffer.alloc(10));
-    const cache = new HistoryDiskCache(root, () => new Set([directory]), 40);
-    const volume = vi.spyOn(fs, "statfs").mockResolvedValue({ bavail: 19, bsize: 1 } as Awaited<ReturnType<typeof fs.statfs>>);
-    await expect(cache.reserve(30, undefined, index)).rejects.toThrow(/所在磁盘空间不足/);
-    volume.mockResolvedValue({ bavail: 20, bsize: 1 } as Awaited<ReturnType<typeof fs.statfs>>);
-    const release = await cache.reserve(30, undefined, index);
-    await expect(cache.reserve(1)).rejects.toThrow(/所在磁盘空间不足/);
-    release();
-    expect((await fs.stat(index)).size).toBe(10);
-  } finally { vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true }); }
+let profile: string;
+let cache: HistoryDiskCache;
+let free: ReturnType<typeof vi.spyOn>;
+
+beforeEach(async () => {
+  profile = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-"));
+  cache = new HistoryDiskCache(path.join(profile, "current"), path.join(profile, "old"), () => {}, 1000, 50);
+  free = vi.spyOn(fs, "statfs").mockResolvedValue({ bsize: 1, bavail: 2000 } as Awaited<ReturnType<typeof fs.statfs>>);
+});
+afterEach(async () => { vi.restoreAllMocks(); await fs.rm(profile, { recursive: true, force: true }); });
+
+/** 生成合法的整组缓存文件及独立访问时间。 */
+async function group(label: string, size: number, passed = 0, key = cacheHash(label)) {
+  const directory = path.join(cache.root, cacheHash(`${label}-version`));
+  await fs.mkdir(directory, { recursive: true });
+  await fs.writeFile(path.join(directory, "index.sqlite"), Buffer.alloc(size));
+  await writeCacheValue(path.join(directory, "source.json"), key);
+  const access = path.join(directory, "access");
+  await fs.writeFile(access, "");
+  const date = new Date(Date.now() - passed); await fs.utimes(access, date, date);
+  return { directory, key, index: path.join(directory, "index.sqlite") };
+}
+
+it("先原子发布新版本，旧版本等所有读者关闭再整组清理", async () => {
+  const a = await group("a", 10);
+  const b = await group("b", 10, 0, a.key);
+  const finishA = await cache.claim(a.directory);
+  const finishB = await cache.claim(a.directory);
+  await cache.publish(a.key, a.directory, async () => true);
+  expect(await cache.publish(a.key, b.directory, async () => false)).toBe(false);
+  expect(await cache.latest(a.key)).toBe(a.directory);
+  await cache.publish(a.key, b.directory, async () => true);
+  expect(await cache.latest(a.key)).toBe(b.directory);
+  finishA(); await cache.info();
+  expect((await fs.stat(a.index)).size).toBe(10);
+  finishB(); await cache.info();
+  await expect(fs.stat(a.directory)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await cache.latest(a.key)).toBe(b.directory);
 });
 
-it("容量淘汰保护活跃数据库与多消费者文件，并清理过期空目录", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
-  try {
-    const active = path.join(root, "active"); const old = path.join(root, "old");
-    await fs.mkdir(active); await fs.mkdir(old);
-    const db = path.join(active, "index.sqlite"); const image = path.join(old, "image.bin");
-    await fs.writeFile(db, Buffer.alloc(10)); await fs.writeFile(image, Buffer.alloc(10));
-    const cache = new HistoryDiskCache(root, () => new Set([active]), 25);
-    const unpinA = cache.pin(image); const unpinB = cache.pin(image);
-    unpinA(); await expect(cache.reserve(10)).rejects.toThrow(/空间不足/);
-    expect((await fs.stat(image)).size).toBe(10);
-    unpinB(); const release = await cache.reserve(10);
-    expect((await fs.stat(db)).size).toBe(10);
-    await expect(fs.stat(old)).rejects.toMatchObject({ code: "ENOENT" });
-    await expect(cache.reserve(10)).rejects.toThrow(/空间不足/);
-    release(); (await cache.reserve(10))();
-  } finally { await fs.rm(root, { recursive: true, force: true }); }
+it("按索引组淘汰中断版本和最久未打开版本，并保留活跃读者", async () => {
+  const interrupted = await group("interrupted", 100);
+  const cold = await group("cold", 200, 60000);
+  const hot = await group("hot", 300);
+  const target = path.join(cache.root, cacheHash("target"));
+  for (const { key, directory } of [cold, hot]) await cache.publish(key, directory, async () => true);
+  const releaseHot = await cache.claim(hot.directory);
+  const release = await cache.reserve(550, target, ["index.sqlite"]);
+  await expect(fs.stat(interrupted.index)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await cache.latest(cold.key)).toBeUndefined();
+  expect((await fs.stat(hot.index)).size).toBe(300);
+  expect(await cache.latest(hot.key)).toBe(hot.directory);
+  release(); releaseHot(); await cache.info();
 });
 
-it("缓存检查最多八路并发，容量统计完整且不尝试删除非空目录", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
+it("已有页和在途写入只算一次，仍需保留真实磁盘余量", async () => {
+  const a = await group("large", 100);
+  const active = await cache.claim(a.directory);
+  free.mockResolvedValue({ bsize: 1, bavail: 300 });
+  await expect(cache.reserve(400, a.directory, ["index.sqlite"], undefined, true)).rejects.toThrow(/磁盘空间不足/);
+  free.mockResolvedValue({ bsize: 1, bavail: 350 });
+  const release = await cache.reserve(400, a.directory, ["index.sqlite"], undefined, true);
+  await fs.truncate(a.index, 350);
+  const target = path.join(cache.root, cacheHash("other"));
+  free.mockResolvedValue({ bsize: 1, bavail: 110 });
+  await expect(cache.reserve(11, target, ["index.sqlite"])).rejects.toThrow(/磁盘空间不足/);
+  (await cache.reserve(10, target, ["index.sqlite"]))();
+  release(); active(); await cache.info();
+});
+
+it("清理中的新读者等整组删除完成，清理报告只计实际释放的字节", async () => {
+  const a = await group("a", 10);
+  const b = await group("b", 25);
+  const hold = await cache.claim(b.directory);
+  const before = (await cache.info()).bytes;
+  const remove = fs.rm.bind(fs);
   let resume!: () => void;
   const gate = new Promise<void>((resolve) => { resume = resolve; });
-  let opening: Promise<() => void> | undefined;
+  const mocked = vi.spyOn(fs, "rm").mockImplementation(async (...args) => { if (args[0] === a.directory) await gate; return remove(...args); });
+  const clearing = cache.clear(false);
   try {
-    const directory = path.join(root, "active");
-    await fs.mkdir(directory);
-    await Promise.all(Array.from({ length: 12 }, (_, index) => fs.writeFile(path.join(directory, `${index}.bin`), Buffer.alloc(10))));
-    const stat = fs.stat.bind(fs);
-    let running = 0;
-    let peak = 0;
-    vi.spyOn(fs, "stat").mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
-      running++; peak = Math.max(peak, running);
-      try { await gate; return await stat(...args); }
-      finally { running--; }
-    });
-    const rmdir = vi.spyOn(fs, "rmdir");
-    const cache = new HistoryDiskCache(root, () => new Set([directory]), 120);
-    opening = cache.reserve(0);
-    await vi.waitFor(() => expect(running).toBe(8));
-    resume(); (await opening)();
-    expect(peak).toBe(8);
-    expect(rmdir).not.toHaveBeenCalled();
-    await expect(cache.reserve(1)).rejects.toThrow(/空间不足/);
-    expect((await fs.readdir(directory)).length).toBe(12);
-  } finally {
-    resume(); (await opening?.catch(() => undefined))?.();
-    vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true });
-  }
-});
-
-it("空目录按子目录到父目录清理，非空目录及根目录保留", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
-  try {
-    const empty = path.join(root, "empty");
-    const retained = path.join(root, "retained");
-    await fs.mkdir(path.join(empty, "nested", "leaf"), { recursive: true });
-    await fs.mkdir(retained);
-    await fs.writeFile(path.join(retained, "data.bin"), Buffer.alloc(10));
-    const cache = new HistoryDiskCache(root, () => new Set(), 20);
-    (await cache.reserve(10))();
-    await expect(fs.stat(empty)).rejects.toMatchObject({ code: "ENOENT" });
-    expect((await fs.stat(path.join(retained, "data.bin"))).size).toBe(10);
-    expect((await fs.stat(root)).isDirectory()).toBe(true);
-  } finally { await fs.rm(root, { recursive: true, force: true }); }
-});
-
-it("取消扫描只等待当前批次结束，队列中的取消请求不再扫描或占用预留", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
-  let resume!: () => void;
-  const gate = new Promise<void>((resolve) => { resume = resolve; });
-  const requests: Array<Promise<unknown>> = [];
-  try {
-    const directory = path.join(root, "active");
-    await fs.mkdir(directory);
-    await Promise.all(Array.from({ length: 12 }, (_, index) => fs.writeFile(path.join(directory, `${index}.bin`), Buffer.alloc(10))));
-    const stat = fs.stat.bind(fs);
-    const reading = vi.spyOn(fs, "stat").mockImplementation(async (...args: Parameters<typeof fs.stat>) => {
-      await gate; return stat(...args);
-    });
-    const remove = vi.spyOn(fs, "rm");
-    const cache = new HistoryDiskCache(root, () => new Set([directory]), 120);
-    const scanning = new AbortController(); const queued = new AbortController();
-    let settled = false;
-    const first = cache.reserve(0, scanning.signal).finally(() => { settled = true; });
-    requests.push(first);
-    const firstResult = first.catch((error) => error);
-    await vi.waitFor(() => expect(reading).toHaveBeenCalledTimes(8));
-    const second = cache.reserve(0, queued.signal);
-    requests.push(second);
-    const secondResult = second.catch((error) => error);
-    const next = cache.reserve(0); requests.push(next);
-    scanning.abort(); queued.abort();
-    await Promise.resolve(); expect(settled).toBe(false);
+    await vi.waitFor(() => expect(mocked).toHaveBeenCalled());
+    let claimed = false;
+    const next = cache.claim(a.directory).then((release) => { claimed = true; return release; });
+    await Promise.resolve(); expect(claimed).toBe(false);
     resume();
-    expect(await firstResult).toMatchObject({ message: "历史请求已取消" });
-    expect(await secondResult).toMatchObject({ message: "历史请求已取消" });
-    (await next)();
-    expect(reading).toHaveBeenCalledTimes(20);
-    expect(remove).not.toHaveBeenCalled();
-    await expect(cache.reserve(1)).rejects.toThrow(/空间不足/);
-    (await cache.reserve(0))();
-    const before = reading.mock.calls.length;
-    await expect(cache.reserve(0, queued.signal)).rejects.toThrow(/取消/);
-    expect(reading).toHaveBeenCalledTimes(before);
-  } finally {
-    resume(); await Promise.allSettled(requests);
-    vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true });
-  }
+    const result = await clearing;
+    expect(result).toEqual({ releasedBytes: before - (await cache.info()).bytes, inUseBytes: 91, failed: false });
+    (await next)(); hold();
+    expect((await cache.info()).bytes).toBe(0);
+  } finally { resume(); await clearing; }
 });
 
-it("淘汰期间新打开的目录不能按旧的活跃状态删除", async () => {
-  const root = await fs.mkdtemp(path.join(os.tmpdir(), "history-cache-test-"));
-  let resume!: () => void;
-  const gate = new Promise<void>((resolve) => { resume = resolve; });
-  let reservation: Promise<() => void> | undefined;
-  try {
-    const old = path.join(root, "old"); const opening = path.join(root, "opening");
-    await fs.mkdir(old); await fs.mkdir(opening);
-    const oldFile = path.join(old, "data.bin"); const database = path.join(opening, "index.sqlite");
-    await fs.writeFile(oldFile, Buffer.alloc(10)); await fs.utimes(oldFile, new Date(0), new Date(0));
-    await fs.writeFile(database, Buffer.alloc(10));
-    const active = new Set<string>();
-    const cache = new HistoryDiskCache(root, () => new Set(active), 10);
-    const rm = fs.rm.bind(fs);
-    let deleting = false;
-    vi.spyOn(fs, "rm").mockImplementation(async (...args: Parameters<typeof fs.rm>) => {
-      if (args[0] === oldFile) { deleting = true; await gate; }
-      return rm(...args);
-    });
-    reservation = cache.reserve(1);
-    const rejected = expect(reservation).rejects.toThrow(/空间不足/);
-    await vi.waitFor(() => expect(deleting).toBe(true));
-    active.add(opening); resume(); await rejected;
-    expect((await fs.stat(database)).size).toBe(10);
-    await expect(fs.stat(old)).rejects.toMatchObject({ code: "ENOENT" });
-    (await cache.reserve(0))();
-  } finally {
-    resume(); (await reservation?.catch(() => undefined))?.();
-    vi.restoreAllMocks(); await fs.rm(root, { recursive: true, force: true });
-  }
+it("空闲只留一份未过期的可续建记录，旧指针和失败文件仍可复查", async () => {
+  const a = await group("a", 10);
+  const b = await group("b", 11, 1000, a.key);
+  const expired = await group("expired", 12, CHECKPOINT_LIFETIME + 1000);
+  const unsafe = await group("unsafe", 3);
+  await fs.mkdir(path.join(unsafe.directory, "unknown"));
+  const invalid = path.join(cache.root, `${cacheHash("invalid")}.latest.json`);
+  await writeCacheValue(invalid, cacheHash("missing"));
+  await cache.collect(async () => ({ complete: false, valid: false, deferred: false, resumable: true }), () => false);
+  expect((await fs.stat(a.index)).size).toBe(10);
+  for (const file of [b.index, expired.index, invalid]) await expect(fs.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+  expect(await readCacheValue(path.join(unsafe.directory, "source.json"))).toBe(unsafe.key);
+  expect((await cache.info()).failed).toBe(true);
 });

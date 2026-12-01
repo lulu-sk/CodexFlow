@@ -11,6 +11,7 @@ import { createHistoryImageContent } from "../shared/historyImage";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
 import { splitClaudeUserContext } from "./user-context";
+import type { HistoryLineLocation } from "../../historyLineReader";
 
 export type ClaudeParseOptions = {
   /** 索引阶段仅提取 cwd/preview 等轻量信息，避免完整解析。 */
@@ -21,6 +22,12 @@ export type ClaudeParseOptions = {
   maxLineChars?: number;
   /** 将正文逐条交给索引器，避免保留会话和工具记录。 */
   onMessage?: (message: Message) => void;
+  /** 分页详情可按源字节定位资源，并在每条完整消息产生后外置正文。 */
+  detailIndex?: {
+    readLines: (visit: (line: string, location: HistoryLineLocation) => boolean) => Promise<void>;
+    mapRecord: (record: unknown, location: HistoryLineLocation) => void;
+    retainMessage: (message: Message) => void;
+  };
   /** 允许取消后台读取。 */
   signal?: AbortSignal;
 };
@@ -65,11 +72,14 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
     if (summaryOnly) return;
     if (!msg) return;
     if (!Array.isArray(msg.content) || msg.content.length === 0) return;
-    if (!opts?.onMessage) messages.push(msg);
-    else if (!messageError) {
-      try { opts.onMessage(msg); }
-      catch (error) { messageError = { error }; }
-    }
+    if (messageError) return;
+    try {
+      if (opts?.onMessage) opts.onMessage(msg);
+      else {
+        opts?.detailIndex?.retainMessage(msg);
+        messages.push(msg);
+      }
+    } catch (error) { messageError = { error }; }
   };
 
   const updatePreviewFromUserText = (text?: string) => {
@@ -114,26 +124,27 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
     runtimeShell = "unknown";
   }
 
-  await new Promise<void>((resolve) => {
+  await new Promise<void>((resolve, reject) => {
     try {
-      const rs = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024, signal: opts?.signal });
       let buf = "";
       let lineCount = 0;
       let done = false;
       let skippingLongLine = false;
+      let stream: fs.ReadStream | undefined;
 
+      /** 停止读取；索引入口需继续等待来源版本核对。 */
       const finish = () => {
         if (done) return;
         done = true;
-        try {
-          rs.close();
-        } catch {}
-        resolve();
+        try { stream?.close(); } catch {}
+        if (!opts?.detailIndex) resolve();
       };
 
-      const handleLine = (line: string) => {
+      /** 复用完整详情的分类，索引入口同时保留图片所在记录的位置。 */
+      const handleLine = (line: string, location?: HistoryLineLocation) => {
         if (done) return;
         if (lineCount >= maxLines) { skippedLines++; finish(); return; }
+        if (location?.oversized) { lineCount++; skippedLines++; return; }
         const trimmed = line.trim();
         if (!trimmed) return;
         lineCount++;
@@ -147,6 +158,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
 
         // 接口请求快照会重放对话并附带系统指令，不属于新的历史消息。
         if (/^api-request(?:-|$)/i.test(String(obj?.type || ""))) return;
+        if (location) opts?.detailIndex?.mapRecord(obj, location);
 
         trySetRawDate(obj?.timestamp ?? obj?.ts ?? obj?.time);
         trySetCwd(obj?.cwd ?? obj?.project ?? obj?.workingDirectory ?? obj?.working_dir);
@@ -194,7 +206,17 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         }
       };
 
-      rs.on("data", (chunk: string | Buffer) => {
+      if (opts?.detailIndex) {
+        void opts.detailIndex.readLines((line, location) => {
+          handleLine(line, location);
+          if (messageError) throw messageError.error;
+          return !done;
+        }).then(resolve, reject);
+        return;
+      }
+
+      stream = fs.createReadStream(filePath, { encoding: "utf8", highWaterMark: 256 * 1024, signal: opts?.signal });
+      stream.on("data", (chunk: string | Buffer) => {
         if (done) return;
         const text = typeof chunk === "string" ? chunk : chunk.toString("utf8");
         // 跳过异常超长行：避免 buf 在“无换行”场景下无限增长导致内存暴涨。
@@ -234,17 +256,18 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
           skippingLongLine = true;
         }
       });
-      rs.on("end", () => {
+      stream.on("end", () => {
         if (done) return;
         if (buf && !skippingLongLine) handleLine(buf);
         finish();
       });
-      rs.on("error", (error) => {
+      stream.on("error", (error) => {
         if (opts?.onMessage) messageError = { error };
         finish();
       });
-    } catch {
-      resolve();
+    } catch (error) {
+      if (opts?.detailIndex) reject(error);
+      else resolve();
     }
   });
   if (messageError) throw messageError.error;

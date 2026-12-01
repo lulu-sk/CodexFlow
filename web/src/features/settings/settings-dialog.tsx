@@ -26,6 +26,7 @@ import {
   type BuiltInRuleProviderId,
 } from "@/lib/engine-rules";
 import { cn, formatBytes } from "@/lib/utils";
+import { HistoryCacheCard } from "./history-cache-card";
 import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, changeAppLanguage } from "@/i18n/setup";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
@@ -3048,6 +3049,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </div>
               </CardContent>
             </Card>
+            <HistoryCacheCard />
             <Card>
               <CardHeader>
                 <CardTitle>{t("settings:appData.label")}</CardTitle>

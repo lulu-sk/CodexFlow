@@ -24,6 +24,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
+import { estimateHistoryDetailBytes, HISTORY_DETAIL_CACHE_BYTES } from "./agentSessions/shared/detail-cache-budget";
 import { isNewerCodexRollout, openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
 import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
 import {
@@ -1093,10 +1094,11 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
   return removed;
 }
 
-function getDetailsCache(): Map<string, Details> {
+/** 返回仅保留已按字节计价详情的进程内缓存。 */
+function getDetailsCache(): Map<string, { details: Details; bytes: number }> {
   if (!g.__indexer) g.__indexer = {};
-  if (!g.__indexer.detailsCache) g.__indexer.detailsCache = new Map<string, Details>();
-  return g.__indexer.detailsCache as Map<string, Details>;
+  if (!g.__indexer.detailsCache) g.__indexer.detailsCache = new Map();
+  return g.__indexer.detailsCache;
 }
 
 export function cacheDetails(filePath: string, details: Details): void {
@@ -1104,13 +1106,16 @@ export function cacheDetails(filePath: string, details: Details): void {
     if (!details || !Array.isArray(details.messages) || details.messages.length === 0) return;
     const cache = getDetailsCache();
     const key = canonicalKey(filePath);
+    cache.delete(key);
+    const bytes = estimateHistoryDetailBytes(details.messages);
+    if (bytes > HISTORY_DETAIL_CACHE_BYTES) return;
     const shell = details.runtimeShell && details.runtimeShell !== "unknown" ? details.runtimeShell : detectRuntimeShell(filePath);
     const normalized: Details = { ...details, runtimeShell: shell };
-    cache.delete(key);
-    cache.set(key, normalized);
-    while (cache.size > DETAILS_CACHE_LIMIT) {
-      const oldest = cache.keys().next().value as string | undefined;
-      if (!oldest) break;
+    cache.set(key, { details: normalized, bytes });
+    let total = Array.from(cache.values()).reduce((sum, entry) => sum + entry.bytes, 0);
+    while (cache.size > DETAILS_CACHE_LIMIT || total > HISTORY_DETAIL_CACHE_BYTES) {
+      const [oldest, entry] = cache.entries().next().value!;
+      total -= entry.bytes;
       cache.delete(oldest);
     }
   } catch {}
@@ -1120,14 +1125,15 @@ export function getCachedDetails(filePath: string): Details | null {
   try {
     const cache = getDetailsCache();
     const key = canonicalKey(filePath);
-    const hit = cache.get(key);
-    if (!hit) return null;
+    const entry = cache.get(key);
+    if (!entry) return null;
+    const hit = entry.details;
     if (hit.providerId === "codex" && !areCodexHistoryDependenciesCurrent(hit.codexHistoryDependencies)) {
       cache.delete(key);
       return null;
     }
     cache.delete(key);
-    cache.set(key, hit);
+    cache.set(key, entry);
     const shell = hit.runtimeShell && hit.runtimeShell !== "unknown" ? hit.runtimeShell : detectRuntimeShell(filePath);
     return { ...hit, runtimeShell: shell };
   } catch {

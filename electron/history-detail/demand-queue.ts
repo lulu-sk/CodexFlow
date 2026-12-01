@@ -9,16 +9,16 @@ export class HistoryDemandQueue<T> {
   private tasks = new Map<string, Task<T>>();
   private active = 0;
   /** 固定并发与队列预算，不随累计浏览图片数增加。 */
-  constructor(private concurrency = 1, private capacity = 24) {}
+  constructor(private concurrency = 1, private capacity = 24, private label = "图片") {}
 
   /** 每个订阅者独立取消，不中断仍有其他订阅者的同图任务。 */
   acquire(key: string, priority: number, run: Task<T>["run"], signal?: AbortSignal): Promise<T> {
-    if (signal?.aborted) return Promise.reject(new Error("图片请求已取消"));
+    if (signal?.aborted) return Promise.reject(new Error(`${this.label}请求已取消`));
     let task = this.tasks.get(key);
     if (!task) {
       if (this.tasks.size >= this.capacity) {
         const displaced = [...this.tasks.values()].filter((item) => !item.started && item.priority > priority).sort((a, b) => b.priority - a.priority)[0];
-        if (!displaced) return Promise.reject(new Error("图片请求队列已满，请重试"));
+        if (!displaced) return Promise.reject(new Error(`${this.label}请求队列已满，请重试`));
         this.tasks.delete(displaced.key); displaced.controller.abort();
         for (const consumer of displaced.consumers) { consumer.detach(); consumer.reject(new Error("图片任务已让位于查看器，请重试")); }
         displaced.consumers.clear();
@@ -31,7 +31,7 @@ export class HistoryDemandQueue<T> {
     return new Promise<T>((resolve, reject) => {
       /** 移除单个使用关系，最后一个使用者取消底层工作。 */
       const cancel = () => {
-        current.consumers.delete(consumer); consumer.detach(); reject(new Error("图片请求已取消"));
+        current.consumers.delete(consumer); consumer.detach(); reject(new Error(`${this.label}请求已取消`));
         if (!current.consumers.size) {
           if (this.tasks.get(key) === current) this.tasks.delete(key);
           current.controller.abort();
@@ -67,7 +67,7 @@ export class HistoryDemandQueue<T> {
     for (const [key, task] of this.tasks) {
       if (!key.startsWith(prefix)) continue;
       this.tasks.delete(key); task.controller.abort();
-      for (const consumer of task.consumers) { consumer.detach(); consumer.reject(new Error("图片会话已关闭")); }
+      for (const consumer of task.consumers) { consumer.detach(); consumer.reject(new Error(`${this.label}会话已关闭`)); }
       task.consumers.clear();
     }
   }

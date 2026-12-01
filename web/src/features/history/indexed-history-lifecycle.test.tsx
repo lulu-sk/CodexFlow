@@ -114,6 +114,23 @@ it("慢打开只等待正式索引，不请求会切换样式的近期预览", a
   expect(host.textContent).toBe("pending");
 });
 
+it("低空间时显示当前 Claude 会话的近期预览，重试成功后使用完整索引", async () => {
+  const open = vi.fn().mockResolvedValueOnce({ ok: false, error: "缓存空间不足" }).mockResolvedValueOnce({ ok: true, value: { token: "complete" } });
+  const preview = vi.fn(async () => ({ ok: true, value: [view] }));
+  (window as any).host = { history: { detailOpen: open, detailPreview: preview, detailCancel: vi.fn(), detailClose: vi.fn() } };
+  /** 通过真实重试回调检查预览是否及时移除。 */
+  function Harness() {
+    const source = useIndexedHistorySource(true, "recent.jsonl", "1", "claude");
+    return <button onClick={source.retry}>{source.snapshot?.token || `${source.error}:${source.preview.length}`}</button>;
+  }
+  const host = mount();
+  await update(() => root!.render(<Harness />));
+  expect(preview).toHaveBeenCalledWith({ filePath: "recent.jsonl", providerId: "claude" });
+  expect(host.textContent).toBe("缓存空间不足:1");
+  await update(() => host.querySelector("button")!.click());
+  expect(host.textContent).toBe("complete");
+});
+
 it("正文页完成前不渲染截断内容，查询变化后也不展示上次正文", async () => {
   const first = deferred<any>(); const second = deferred<any>();
   (window as any).host = { history: { detailPage: vi.fn().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise), detailCancel: vi.fn() } };

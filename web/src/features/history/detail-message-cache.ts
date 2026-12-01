@@ -1,4 +1,5 @@
 import type { HistoryMessage, HistorySession } from "@/app/app-shared";
+import { estimateHistoryDetailBytes, HISTORY_DETAIL_CACHE_BYTES } from "../../../../electron/agentSessions/shared/detail-cache-budget";
 
 export type HistoryDetailLoadReuseOptions = {
   lastLoadedFingerprint: string;
@@ -52,4 +53,19 @@ export function upsertHistoryDetailSessionMessages(
   return sessions.map((session, index) => (
     index === targetIndex ? { ...session, ...loadedSession } : session
   ));
+}
+
+/** 优先保留正在阅读的详情，切换后按近期使用顺序和字节预算回收。 */
+export function pruneHistoryDetailMessages(sessions: HistorySession[], recent: readonly string[], activeId: string | null): HistorySession[] {
+  const keep = new Set<string>();
+  let remaining = HISTORY_DETAIL_CACHE_BYTES;
+  for (const id of new Set(activeId ? [activeId, ...recent] : recent)) {
+    const messages = sessions.find((session) => session.id === id)?.messages;
+    if (!messages?.length) continue;
+    const bytes = estimateHistoryDetailBytes(messages, remaining);
+    if (id !== activeId && bytes > remaining) continue;
+    keep.add(id);
+    remaining = Math.max(0, remaining - bytes);
+  }
+  return sessions.map((session) => keep.has(session.id) || !session.messages?.length ? session : { ...session, messages: [] });
 }

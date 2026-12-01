@@ -36,6 +36,21 @@ describe("历史字节流读行", () => {
     await expect(readBufferHistoryLines(input, () => true, { maxLineBytes: 5 })).rejects.toThrow(/预算/);
     expect(input.destroyed).toBe(true);
   });
+
+  it("允许跳过超限记录时仍保留跨块换行和后续记录的实际字节位置", async () => {
+    const bytes = Buffer.from("123456789\r\n好\n123456789");
+    const input = Readable.from(splitChunks(bytes, 2));
+    const records: unknown[] = [];
+    await readBufferHistoryLines(input, (line, location) => {
+      records.push({ line, ...location });
+      return true;
+    }, { maxLineBytes: 5, skipOversizedLines: true });
+    expect(records).toEqual([
+      { line: "", offset: 0, length: 9, terminated: true, oversized: true },
+      { line: "好", offset: 11, length: 3, terminated: true },
+      { line: "", offset: 15, length: 9, terminated: false, oversized: true },
+    ]);
+  });
   it.each([1, 2, 3, 7, 64])("每块 %i 字节时保持中文、emoji 和各类换行的完整语义", async (size) => {
     const samples = ["甲🙂\r\n乙\n\n丙\r丁\r\n尾", "\r\r\n\n", "", "末尾\n", "\n\r\n末尾\r"];
     for (const sample of samples) {
