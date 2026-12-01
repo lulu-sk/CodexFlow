@@ -11,12 +11,15 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { fetchRemoteAbout, LOCAL_DEFAULT_ABOUT, type AboutData, type DonateItem, checkForUpdate, type UpdateCheck } from "@/lib/about";
 import { CANONICAL_DONATION_ITEMS } from "@/lib/donate";
 import { sanitizeHtml } from "@/lib/sanitize";
+import type { UpdateEdition } from "../../../electron/update/types";
 
 const TEXT_ONLY_DONATION_NAMES = new Set(["支付宝", "微信"]);
 const PROJECT_HOMEPAGE_URL = "https://github.com/lulu-sk/CodexFlow";
 
 type Props = {
-  onCheckUpdate?: (payload: { result: UpdateCheck; resolvedNotes?: string }) => void;
+  edition?: UpdateEdition;
+  preview?: boolean;
+  onCheckUpdate?: (payload: { result: UpdateCheck }) => void;
 };
 
 export function AboutSupport(props: Props) {
@@ -113,7 +116,10 @@ export function AboutSupport(props: Props) {
           </div>
 
           <div className="flex justify-end">
-            <div className="text-xs text-slate-500 dark:text-[var(--cf-text-muted)]">{version ? `v${version}` : ''}</div>
+            <div className="text-xs text-slate-500 dark:text-[var(--cf-text-muted)]">
+              {version ? `v${version}` : ""}
+              {version && props.edition && props.edition !== "unsupported" && ` · ${t(`update.edition.${props.edition}`)}`}
+            </div>
           </div>
 
           <Separator />
@@ -129,7 +135,7 @@ export function AboutSupport(props: Props) {
               {t("actions.openHomepage")}
             </Button>
 
-            <Button size="sm" variant="outline" onClick={async () => {
+            <Button size="sm" variant="outline" disabled={loading || props.preview} onClick={async () => {
               try {
                 const v = version || '';
                 // 点击检查更新时顺便刷新 about 信息
@@ -137,10 +143,7 @@ export function AboutSupport(props: Props) {
                 const refresh = await fetchRemoteAbout({ force: true }).catch(() => null);
                 if (refresh && refresh.data) { setData(refresh.data); setDataSource(refresh.from); }
                 const res = await checkForUpdate(v, { force: true });
-                if (props.onCheckUpdate) {
-                  const resolvedNotes = res.latest ? resolveLocalizedText(res.latest.notesLocales, res.latest.notes) : undefined;
-                  props.onCheckUpdate({ result: res, resolvedNotes });
-                }
+                props.onCheckUpdate?.({ result: res });
               } catch {} finally { setLoading(false); }
             }}>
               {loading ? t("actions.checking") : t("actions.check")}

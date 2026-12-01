@@ -19,7 +19,7 @@
 }
 
 html, body, #root { height: 100%; }
-:root {
+:root, .cf-update-preview-light {
   /* 亮色主题：现代精致风格 */
   /* 灰度层次 - 更柔和、更透明 */
   --cf-app-bg: #f5f5f7;           /* 主背景 - 浅灰色 */

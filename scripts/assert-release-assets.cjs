@@ -55,7 +55,13 @@ function requireAsarFile(archivePath, archiveFilePath, label) {
  * 校验 electron-builder 打包输入产物。
  */
 function checkBeforePack() {
-  requireRepoFile("dist/electron/main.js", "主进程入口");
+  const pkg = require("../package.json");
+  if (pkg.main !== "dist/electron/entry.js" || pkg.codexflowUpdateProtocol !== 1) throw new Error("更新入口协议不匹配");
+  requireRepoFile(pkg.main, "应用入口");
+  requireRepoFile("dist/electron/main.js", "主进程");
+  requireRepoFile("dist/electron/update/startup.js", "更新启动检查");
+  requireRepoFile("dist/electron/update/apply.js", "更新助手");
+  requireRepoFile("dist/electron/windows-environment.exe", "Windows 更新进程与路径检查");
   requireRepoFile("dist/electron/preload.js", "预加载脚本");
   requireRepoFile("web/dist/index.html", "前端入口");
 }
@@ -63,14 +69,55 @@ function checkBeforePack() {
 /**
  * 校验绿色版输出产物。
  */
-function checkAfterPack() {
-  const archivePath = resolveRepoPath("dist/win-unpacked/resources/app.asar");
-  requireRepoFile("dist/win-unpacked/CodexFlow.exe", "绿色版可执行文件");
-  requireRepoFile("dist/win-unpacked/resources/app.asar", "应用归档");
-  requireAsarFile(archivePath, "dist\\electron\\main.js", "主进程入口");
+function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
+  const archivePath = path.join(root, "resources", "app.asar");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "CodexFlow.exe")), "绿色版可执行文件");
+  requireRepoFile(path.relative(repoRoot, archivePath), "应用归档");
+  const pkg = JSON.parse(asar.extractFile(archivePath, "package.json"));
+  if (pkg.name !== "codexflow" || pkg.main !== "dist/electron/entry.js" || pkg.codexflowUpdateProtocol !== 1
+    || !/^\d+\.\d+\.\d+$/.test(pkg.version)) throw new Error("包内更新入口协议不匹配");
+  requireAsarFile(archivePath, pkg.main.split("/").join(path.sep), "应用入口");
+  requireAsarFile(archivePath, "dist\\electron\\main.js", "主进程");
+  requireAsarFile(archivePath, "dist\\electron\\update\\startup.js", "更新启动检查");
+  requireAsarFile(archivePath, "dist\\electron\\update\\apply.js", "更新助手");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/windows-environment.exe")), "Windows 更新进程与路径检查");
   requireAsarFile(archivePath, "dist\\electron\\preload.js", "预加载脚本");
   requireAsarFile(archivePath, "web\\dist\\index.html", "前端入口");
+  const { UPDATE_MANIFEST } = require("../dist/electron/update/types");
+  const { inspectTree, readManifest, fileDigest } = require("../dist/electron/update/files");
+  const manifest = readManifest(root);
+  const { files, directories } = inspectTree(root);
+  const listed = Object.keys(manifest.files);
+  if (files.length !== listed.length + 1 || directories.some((dir) => !listed.some((file) => file.startsWith(dir + "/")))) {
+    throw new Error("绿色版清单与目录不匹配");
+  }
+  for (const name of files) {
+    if (name !== UPDATE_MANIFEST && manifest.files[name] !== fileDigest(path.join(root, name))) throw new Error(`绿色版摘要不匹配：${name}`);
+  }
+  console.log(`[release-check] 绿色版清单已验证：${listed.length} 个文件`);
 }
+
+/** 只在绿色版流程中为已完成打包的文件生成受管清单。 */
+function markPortable(root) {
+  const { UPDATE_MANIFEST } = require("../dist/electron/update/types");
+  const { inspectTree, fileDigest, writeJson } = require("../dist/electron/update/files");
+  const files = inspectTree(root).files.filter((name) => name !== UPDATE_MANIFEST).sort();
+  writeJson(path.join(root, UPDATE_MANIFEST), {
+    v: 1, files: Object.fromEntries(files.map((name) => [name, fileDigest(path.join(root, name))])),
+  });
+}
+
+/** --win --x64 --dir 完成签名后写清单，安装包构建不经过此分支。 */
+exports.afterAllArtifactBuild = ({ platformToTargets, outDir }) => {
+  for (const [platform, targets] of platformToTargets) {
+    // Windows 的 --dir 不在目标表中登记产物。
+    if (platform.nodeName !== "win32" || targets.size !== 0) continue;
+    const root = path.join(outDir, "win-unpacked");
+    if (!isFile(path.join(root, "CodexFlow.exe"))) continue;
+    markPortable(root);
+    checkAfterPack(root);
+  }
+};
 
 /**
  * 执行指定阶段的产物校验。
@@ -88,9 +135,11 @@ function main() {
   throw new Error(`未知校验阶段：${phase}`);
 }
 
-try {
-  main();
-} catch (error) {
-  console.error(`[release-check] ${error && error.message ? error.message : String(error)}`);
-  process.exit(1);
+if (require.main === module) {
+  try {
+    main();
+  } catch (error) {
+    console.error(`[release-check] ${error && error.message ? error.message : String(error)}`);
+    process.exit(1);
+  }
 }

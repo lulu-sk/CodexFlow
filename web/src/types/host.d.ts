@@ -3,6 +3,7 @@
 
 import type { TerminalThemeId } from "./terminal-theme";
 import type { ScheduledMessage, ScheduledMessageInput, ScheduledMessageResult } from "../../../electron/scheduledMessages";
+import type { UpdateReply, UpdateSnapshot } from "../../../electron/update/types";
 export type { ScheduledMessage, ScheduledMessageInput, ScheduledMessageRepeatEnd } from "../../../electron/scheduledMessages";
 
 export {}; // make this a module
@@ -1446,6 +1447,14 @@ declare global {
         onChanged(callback: (tasks: ScheduledMessage[]) => void): () => void;
       };
       app: AppAPI;
+      update: {
+        getState(): Promise<UpdateSnapshot>;
+        download(args: { version: string }): Promise<UpdateReply>;
+        cancel(): Promise<UpdateReply>;
+        restart(args?: { confirmedSessions?: number }): Promise<UpdateReply>;
+        ackResult(args: { taskId: string }): Promise<UpdateReply>;
+        onState(callback: (value: UpdateSnapshot) => void): () => void;
+      };
       env: EnvAPI;
       pty: PtyAPI;
       projects: ProjectsAPI;

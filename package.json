@@ -13,7 +13,8 @@
   "bugs": {
     "url": "https://github.com/lulu-sk/CodexFlow/issues"
   },
-  "main": "dist/electron/main.js",
+  "main": "dist/electron/entry.js",
+  "codexflowUpdateProtocol": 1,
   "type": "commonjs",
   "scripts": {
     "native:electron": "cross-env npm_config_napi_build_version=8 electron-builder install-app-deps",
@@ -103,6 +104,7 @@
     "appId": "com.codexflow.app",
     "productName": "CodexFlow",
     "afterPack": "./scripts/after-pack.js",
+    "afterAllArtifactBuild": "./scripts/assert-release-assets.cjs",
     "files": [
       "dist/electron/**",
       "web/dist/**",
@@ -179,7 +181,10 @@
       ]
     },
     "nsis": {
-      "differentialPackage": false
+      "differentialPackage": false,
+      "oneClick": true,
+      "perMachine": false,
+      "deleteAppDataOnUninstall": false
     },
     "mac": {
       "category": "public.app-category.developer-tools",
