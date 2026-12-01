@@ -118,7 +118,12 @@
       "!node_modules/node-pty/scripts/**",
       "!node_modules/node-pty/src/**",
       "!node_modules/node-pty/third_party/**",
-      "!node_modules/node-pty/**/*.pdb"
+      "!node_modules/node-pty/**/*.pdb",
+      "!node_modules/{better-sqlite3,zstd-napi}/build/{deps,Release/obj}/**",
+      "!node_modules/{better-sqlite3,zstd-napi}/build/*.{vcxproj,filters,sln,gypi,mk}",
+      "!node_modules/{better-sqlite3,zstd-napi}/build/Makefile",
+      "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
+      "!node_modules/better-sqlite3/build/Release/test_extension.*"
     ],
     "compression": "maximum",
     "directories": {
@@ -163,6 +168,11 @@
         "!node_modules/node-pty/src/**",
         "!node_modules/node-pty/third_party/**",
         "!node_modules/node-pty/**/*.pdb",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/{deps,Release/obj}/**",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/*.{vcxproj,filters,sln,gypi,mk}",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Makefile",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
+        "!node_modules/better-sqlite3/build/Release/test_extension.*",
         "!node_modules/node-pty/prebuilds/darwin-*/**",
         "!node_modules/node-pty/prebuilds/win32-arm64/**"
       ],
