@@ -95,7 +95,10 @@ describe("是否接管模型清单", () => {
 
   it.each([
     ["0.172.2", "https://example.com/v1", true],
-    ["0.173.0-alpha.1", "HTTPS://example.com/v1", false],
+    ["0.173.0", "HTTPS://example.com/v1", true],
+    ["0.174.0-alpha.5", "https://example.com/v1", true],
+    ["0.174.0-alpha.6", "https://example.com/v1", false],
+    ["0.174.0", "https://example.com/v1", false],
     ["0.174.0-alpha.9", "https://example.com/v1?", true],
     ["1.0.0", "https://example.com/v1?deployment=one", true],
     ["1.0.0", "http://127.0.0.1:4000/v1", true],
@@ -147,7 +150,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
   const appPath = vi.spyOn(app, "getPath").mockReturnValue(root);
   let finishConfigRead!: () => void;
   const configRead = new Promise<void>(resolve => { finishConfigRead = resolve; });
-  let cliVersion = "0.172.0";
+  let cliVersion = "0.173.0";
   let cliInstalled = true;
   const config = {
     model_provider: "relay",
