@@ -95,7 +95,7 @@ import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
 import { clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
 import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
-import { refreshWindowsEnvironment } from "./windowsPathEnvironment";
+import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
 import { ensureAllAntigravityNotifications, startAntigravityNotificationBridge, stopAntigravityNotificationBridge } from "./antigravity/notifications";
 import { ensureAllGrokNotifications, startGrokNotificationBridge, stopGrokNotificationBridge } from "./grok/notifications";
@@ -4433,6 +4433,27 @@ ipcMain.handle("gitWorktree.remove", async (_e, args: any) => {
   } catch (e: any) {
     return { ok: false, removedWorktree: false, removedBranch: false, error: String(e?.message || e) };
   }
+});
+
+/** 仅检查 Windows 目录占用，并标出当前应用可定位的终端。 */
+ipcMain.handle("gitWorktree.inspectDirectoryUse", async (_e, args: { dir?: unknown }) => {
+  if (process.platform !== "win32" || typeof args?.dir !== "string" || args.dir.length > 32760 || /\0/.test(args.dir)) return null;
+  const dir = args.dir.trim();
+  if (!/^(?:[a-z]:[\\/]|[\\/]{2}[^?.\\/][^\\/]*[\\/][^\\/]+)/i.test(dir)) return null;
+  const result = await inspectWindowsDirectoryUseAsync(path.resolve(dir));
+  return result && {
+    ...result,
+    processes: result.processes.map((row) => ({ ...row, terminalId: ptyManager.findSessionIdByPid(row.pid) })),
+  };
+});
+
+/** 打开用于定位占用的 Windows 自带工具。 */
+ipcMain.handle("gitWorktree.openDirectoryUseTool", async (_e, args: { tool?: unknown }) => {
+  if (process.platform !== "win32") return { ok: false };
+  const exe = args?.tool === "taskManager" ? "Taskmgr.exe" : args?.tool === "resourceMonitor" ? "resmon.exe" : "";
+  if (!exe) return { ok: false };
+  const file = path.join(process.env.SystemRoot || "C:\\Windows", "System32", exe);
+  return { ok: await spawnDetachedSafe(file, [], { windowsHide: false, minAliveMs: 0 }) };
 });
 
 /**

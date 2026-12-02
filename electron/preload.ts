@@ -586,6 +586,14 @@ contextBridge.exposeInMainWorld('host', {
     remove: async (args: any) => {
       return await ipcRenderer.invoke("gitWorktree.remove", args);
     },
+    /** 查询目录占用和进程。 */
+    inspectDirectoryUse: async (dir: string) => {
+      return await ipcRenderer.invoke("gitWorktree.inspectDirectoryUse", { dir });
+    },
+    /** 打开 Windows 占用排查工具。 */
+    openDirectoryUseTool: async (tool: "taskManager" | "resourceMonitor") => {
+      return await ipcRenderer.invoke("gitWorktree.openDirectoryUseTool", { tool });
+    },
     /** 对齐 worktree 到主工作区当前基线，并恢复为干净状态（保持目录，不删除）。 */
     reset: async (args: any) => {
       return await ipcRenderer.invoke("gitWorktree.reset", args);

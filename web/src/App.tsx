@@ -23,6 +23,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Tabs, TabsList, TabsTrigger, TabsContent } from "@/components/ui/tabs";
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { WorktreeDirectoryUseDialog } from "@/components/worktree-directory-use-dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Separator } from "@/components/ui/separator";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuSeparator, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
@@ -1540,6 +1541,7 @@ export default function CodexFlowManagerUI() {
     running: false,
     error: undefined,
   }));
+  const [worktreeInUsePath, setWorktreeInUsePath] = useState<string | null>(null);
   const [worktreeDeleteDialog, setWorktreeDeleteDialog] = useState<WorktreeDeleteDialogState>(() => ({
     open: false,
     projectId: "",
@@ -6065,7 +6067,7 @@ export default function CodexFlowManagerUI() {
    * - 自动切换到该 Tab 所属项目
    * - 必要时展开父级并滚动到项目行，确保上下文可见
    */
-  const focusTabFromNotification = React.useCallback((tabId: string) => {
+  const focusTabFromNotification = React.useCallback((tabId: string, fromNotification = true) => {
     if (!tabId) return;
     let projectId = tabProjectRef.current[tabId];
     if (!projectId) {
@@ -6088,11 +6090,13 @@ export default function CodexFlowManagerUI() {
     setSelectedHistoryDir(null, tabId, projectId);
     setSelectedHistoryId(null, tabId, projectId);
     setActiveTab(tabId, { focusMode: 'immediate', allowDuringRename: true, delay: 0, projectId });
-    terminalManagerRef.current?.scrollToBottom(tabId, {
-      followOutput: true,
-      source: "notification-focus",
-    });
-    acknowledgeAgentTurnFailure(tabId, "notification-focus");
+    if (fromNotification) {
+      terminalManagerRef.current?.scrollToBottom(tabId, {
+        followOutput: true,
+        source: "notification-focus",
+      });
+      acknowledgeAgentTurnFailure(tabId, "notification-focus");
+    }
   }, [acknowledgeAgentTurnFailure, revealProjectRowInSidebar, selectedProjectId, setActiveTab, setCenterMode, setSelectedHistoryDir, setSelectedHistoryId, setSelectedProjectId]);
 
   const [historyQuery, setHistoryQuery] = useState("");
@@ -13165,6 +13169,11 @@ export default function CodexFlowManagerUI() {
             : prev));
           return;
         }
+        if (res?.error === "WORKTREE_DIRECTORY_IN_USE") {
+          setWorktreeDeleteDialog((prev) => prev.open && prev.projectId === pid ? { ...prev, running: false, progress: undefined, error: undefined } : prev);
+          setWorktreeInUsePath(project.winPath);
+          return;
+        }
         throw new Error(res?.error || "delete failed");
       }
     } catch (e: any) {
@@ -14441,6 +14450,7 @@ export default function CodexFlowManagerUI() {
                         active={activeTabId === tab.id && !!selectedProject}
                         onOpenProjectInApp={openGitWorkbenchForPathAsync}
                         onOpenTerminalInApp={openInternalTerminalForPathAsync}
+                        onWorktreeInUse={setWorktreeInUsePath}
                       />
                     </React.Suspense>
                   </Card>
@@ -18372,6 +18382,20 @@ export default function CodexFlowManagerUI() {
           </div>
         </DialogContent>
       </Dialog>
+
+      {worktreeInUsePath && (
+        <WorktreeDirectoryUseDialog
+          key={worktreeInUsePath}
+          dir={worktreeInUsePath}
+          onClose={() => setWorktreeInUsePath(null)}
+          findTerminalTab={(terminalId) => Object.keys(ptyByTabRef.current).find((tabId) => ptyByTabRef.current[tabId] === terminalId)}
+          onFocusTerminal={(tabId) => {
+            setWorktreeInUsePath(null);
+            closeWorktreeDeleteDialog();
+            focusTabFromNotification(tabId, false);
+          }}
+        />
+      )}
 
       {/* Git 失败兜底弹窗：提供外部 Git 工具/终端快捷入口 */}
       <Dialog

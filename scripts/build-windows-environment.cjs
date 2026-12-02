@@ -11,6 +11,7 @@ if (process.platform === "win32") {
     execFileSync(compiler, [
       "/nologo", "/optimize+",
       "/out:" + path.resolve(__dirname, "../dist/electron/windows-environment.exe"), path.join(__dirname, "windows-environment.cs"),
+      path.join(__dirname, "windows-process-directory.cs"),
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
   } else {
     console.warn("未找到 .NET Framework 编译器；Windows 终端将沿用 PowerShell 读取环境。");

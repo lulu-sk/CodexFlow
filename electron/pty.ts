@@ -499,9 +499,15 @@ export class PTYManager {
     return this.sessions.size;
   }
 
-  /**
-   * 中文说明：判断指定 id 的 PTY 会话是否仍然存活。
-   */
+  /** 仅对能确认是当前终端宿主进程的进程号返回会话。 */
+  findSessionIdByPid(pid: number): string | undefined {
+    for (const [id, session] of this.sessions) {
+      if (session.pid === pid) return id;
+    }
+    return undefined;
+  }
+
+  /** 判断指定 id 的 PTY 会话是否仍然存活。 */
   hasSession(id: string): boolean {
     return this.sessions.has(id);
   }

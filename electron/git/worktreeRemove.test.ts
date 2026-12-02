@@ -18,12 +18,17 @@ vi.mock("./exec", async () => {
   };
 });
 
+vi.mock("../windowsPathEnvironment", () => ({
+  isWindowsDirectoryInUseAsync: vi.fn(async () => false),
+}));
+
 import { execGitAsync, spawnGitAsync } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { recycleWorktreeAsync, removeWorktreeAsync } from "./worktreeOps";
 import { WorktreeCreateTaskManager } from "./worktreeCreateTasks";
 import { resetWorktreeAsync } from "./worktreeReset";
 import { setWorktreeMeta } from "../stores/worktreeMetaStore";
+import { isWindowsDirectoryInUseAsync } from "../windowsPathEnvironment";
 
 /**
  * 中文说明：在临时仓库中执行 git 命令，并对失败给出明确断言信息。
@@ -93,6 +98,23 @@ afterEach(async () => {
 });
 
 describe("removeWorktreeAsync（删除预检与兜底）", () => {
+  it("目录被占用时保留工作区和分支，释放后可以删除", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-in-use-");
+    const request = { worktreePath: fixture.wtDir, deleteBranch: true, forceRemoveWorktree: true };
+    try {
+      vi.mocked(isWindowsDirectoryInUseAsync).mockResolvedValueOnce(true);
+      expect(await removeWorktreeAsync(request)).toEqual({
+        ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_DIRECTORY_IN_USE",
+      });
+      expect(await git(fixture.repo, ["worktree", "list", "--porcelain"])).toContain("branch refs/heads/wt");
+      expect(await fsp.readFile(path.join(fixture.wtDir, "a.txt"), "utf8")).toBe("A\n");
+      expect(await removeWorktreeAsync(request)).toMatchObject({ ok: true, removedWorktree: true, removedBranch: true });
+      await expect(fsp.lstat(fixture.wtDir)).rejects.toMatchObject({ code: "ENOENT" });
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
   it("Git 面板先保护本地改动，再复用工作树删除并保留分支", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-remove-");
     try {

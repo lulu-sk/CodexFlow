@@ -772,6 +772,11 @@ export type InitGitRepositoryResult = {
   error?: string;
 };
 
+export type WorktreeDirectoryUse = {
+  inUse: boolean;
+  processes: Array<{ pid: number; name: string; terminalId?: string }>;
+};
+
 export interface GitWorktreeAPI {
   statusBatch(dirs: string[]): Promise<{ ok: boolean; items?: GitDirInfo[]; error?: string }>;
   listBranches(repoDir: string): Promise<{ ok: boolean; repoRoot?: string; branches?: string[]; current?: string; unborn?: boolean; detached?: boolean; headSha?: string; error?: string }>;
@@ -788,6 +793,8 @@ export interface GitWorktreeAPI {
   searchForkPointCommits(args: { worktreePath: string; wtBranch: string; query?: string; limit?: number }): Promise<{ ok: boolean; items?: GitCommitSummary[]; error?: string }>;
   validateForkPointRef(args: { worktreePath: string; wtBranch: string; ref: string }): Promise<{ ok: boolean; commit?: GitCommitSummary; error?: string }>;
   remove(args: { worktreePath: string; deleteBranch?: boolean; forceDeleteBranch?: boolean; forceRemoveWorktree?: boolean }): Promise<any>;
+  inspectDirectoryUse(dir: string): Promise<WorktreeDirectoryUse | null>;
+  openDirectoryUseTool(tool: "taskManager" | "resourceMonitor"): Promise<{ ok: boolean }>;
   reset(args: { worktreePath: string; targetRef?: string; force?: boolean }): Promise<ResetWorktreeResult>;
   /** 在已存在 worktree 上应用项目级保留项和命令。 */
   applyPostSetup(args: WorktreePostSetupApplyRequest): Promise<WorktreePostSetupApplyResult>;
