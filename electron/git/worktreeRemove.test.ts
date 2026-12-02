@@ -480,6 +480,30 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
   );
 
   it(
+    "Windows 上清理 Git 留下的目录链接与空目录，保留链接目标",
+    async () => {
+      const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-junctions-");
+      try {
+        const nested = path.join(fixture.wtDir, "nested");
+        const deletedTarget = path.join(fixture.wtDir, "deleted-target");
+        await fsp.mkdir(nested);
+        await fsp.mkdir(deletedTarget);
+        await fsp.symlink(deletedTarget, path.join(nested, "dangling-link"), "junction");
+        await fsp.symlink(fixture.repo, path.join(fixture.wtDir, "outside-link"), "junction");
+        await fsp.rmdir(deletedTarget);
+
+        const result = await removeWorktreeAsync({ worktreePath: fixture.wtDir, forceRemoveWorktree: true, deleteBranch: true });
+        expect(result).toMatchObject({ ok: true, removedWorktree: true, removedBranch: true });
+        await expect(fsp.lstat(fixture.wtDir)).rejects.toMatchObject({ code: "ENOENT" });
+        expect(await fsp.readFile(path.join(fixture.repo, "a.txt"), "utf8")).toBe("A\n");
+      } finally {
+        await cleanupFixtureAsync(fixture);
+      }
+    },
+    { skip: process.platform !== "win32", timeout: 30_000 },
+  );
+
+  it(
     "当 worktree 已解绑但目录清理阶段报错时，仍应继续删除分支并返回成功",
     async () => {
       const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-cleanup-");
@@ -496,7 +520,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
 
         const real = await actual.spawnGitAsync(opts);
         expect(real.ok, `expected real git worktree remove to succeed: ${real.stderr || real.error || real.stdout}`).toBe(true);
-        await fsp.mkdir(fixture.wtDir, { recursive: true });
+        await fsp.mkdir(path.join(fixture.wtDir, "keep-dir"), { recursive: true });
         await fsp.writeFile(path.join(fixture.wtDir, "keep.txt"), "not owned by Git\n", "utf8");
         return {
           ok: false,
@@ -522,6 +546,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
         const ref = await gitTry(fixture.repo, ["show-ref", "--verify", "refs/heads/wt"]);
         expect(ref.ok).toBe(false);
         expect(await fsp.readFile(path.join(fixture.wtDir, "keep.txt"), "utf8")).toBe("not owned by Git\n");
+        expect(await fsp.readdir(path.join(fixture.wtDir, "keep-dir"))).toEqual([]);
       } finally {
         await cleanupFixtureAsync(fixture);
       }
