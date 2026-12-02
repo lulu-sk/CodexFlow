@@ -3252,7 +3252,7 @@ function setupAppMenu() {
 // -------- IPC: PTY bridge (I/O only) --------
 ipcMain.handle('pty:open', async (_event, args: {
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
-  codexResumePrimaryCmd?: string;
+  codexPrimaryCmd?: string;
 }) => {
   // 直接按请求环境启动，Codex 只读取已在后台准备好的清单。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
@@ -3286,7 +3286,7 @@ ipcMain.handle('pty:open', async (_event, args: {
       const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
       return prepareCodexUltrafastStartupCommand({
         terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
-      }, args?.codexResumePrimaryCmd);
+      }, args?.codexPrimaryCmd);
     } : undefined,
   });
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
