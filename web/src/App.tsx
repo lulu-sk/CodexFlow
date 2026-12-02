@@ -19656,6 +19656,8 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const detailProvider = selectedSession?.providerId === "claude" ? "claude" : "codex";
   const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === detailProvider);
   const indexedSource = useIndexedHistorySource(useIndexedHistory, String(selectedSession?.filePath || ""), selectedSessionFingerprint, detailProvider);
+  const claudePathToken = detailProvider === "claude" ? indexedSource.snapshot?.token : undefined;
+  const inlinePathContext = useMemo(() => ({ base: inlinePathBase, claudeToken: claudePathToken }), [inlinePathBase, claudePathToken]);
   const [indexedBodyVersion, setIndexedBodyVersion] = useState(0);
   const [indexedActionError, setIndexedActionError] = useState("");
   /** 正文页完成后重试高亮与锚点定位，不要求所有页一起挂载。 */
@@ -21041,7 +21043,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         {useIndexedHistory && (indexedSource.loading || indexedQuery.loading) && indexedQuery.result ? <div role="status" className="pointer-events-none absolute right-3 top-1 z-30 max-w-[80%] rounded bg-[var(--cf-bg-secondary)] px-2 py-1 text-xs text-[var(--cf-text-secondary)]">{t("history:detailIndexing")}</div> : null}
         <HistoryDiffStateProvider key={selectedHistoryId || ""}>
         <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedSource.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
-        <HistoryInlinePathBaseContext.Provider value={inlinePathBase}>
+        <HistoryInlinePathBaseContext.Provider value={inlinePathContext}>
         <ScrollArea
           ref={detailScrollAreaRef}
           className="flex-1 min-h-0 min-w-0 p-2 focus-visible:outline-none"

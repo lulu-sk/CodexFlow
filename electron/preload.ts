@@ -722,6 +722,7 @@ contextBridge.exposeInMainWorld('host', {
     detailQuery: (args: unknown) => ipcRenderer.invoke("history.detailQuery", args),
     /** 读取当前窗口所需的完整消息。 */
     detailPage: (args: unknown) => ipcRenderer.invoke("history.detailPage", args),
+    detailResolveFile: (args: unknown) => ipcRenderer.invoke("history.detailResolveFile", args),
     /** 完整复制或导出，不经过界面已加载页拼接。 */
     detailOutput: (args: unknown) => ipcRenderer.invoke("history.detailOutput", args),
     /** 取消当前窗口发起的详情请求。 */

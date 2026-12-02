@@ -57,14 +57,18 @@ describe("历史正文索引兼容", () => {
     const record = (role: string, content: unknown) => ({ type: role, cwd: "/workspace/project", message: { role, content } });
     const text = (body: string) => ({ type: "text", text: body });
     const read = { type: "tool_use", id: "tool-read", name: "Read", input: { file_path: "/workspace/project/image.png" } };
+    /** 使用独立仓库内相同的相对文件名模拟跨项目工具调用。 */
+    const edit = (filePath: string) => ({ type: "tool_use", name: "Edit", input: { file_path: filePath } });
+    const firstPath = "C:\\workspace\\other\\src\\styles.css";
+    const secondPath = "D:\\workspace\\other\\src\\styles.css";
     const image = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
     const fixtures = [
-      [record("user", "用户 needle"), record("assistant", [text("答复 needle"), { type: "thinking", thinking: "思考 needle" }, read]),
+      [record("user", "用户 needle"), record("assistant", [text("答复 needle"), { type: "thinking", thinking: "思考 needle" }, read, edit(firstPath), edit(firstPath.toLowerCase())]),
         record("user", [{ type: "tool_result", tool_use_id: read.id, content: [text("工具 needle"), image] }])],
       [record("user", [text("带上下文的问题")]), { type: "api-request-v2", message: { role: "assistant", content: "重复记录" } },
-        record("assistant", [text("中文及换行\nneedle needle")]), record("user", [text("尾部问题 needle")])],
+        record("assistant", [text("中文及换行\nneedle needle"), edit(secondPath)]), record("user", [text("尾部问题 needle")])],
       [record("user", "早期消息 needle"), ...Array.from({ length: 27 }, (_, i) => record("assistant", [text(`分段消息 ${i} needle`)])),
-        record("assistant", "末尾 needle")],
+        record("assistant", [text("末尾 needle"), edit(firstPath), edit(secondPath)])],
     ];
     for (const [index, records] of fixtures.entries()) {
       const { directory, source: original, cache } = await fixture(records, "invalid-json\n");
@@ -95,6 +99,8 @@ describe("历史正文索引兼容", () => {
       const reopened = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "claude");
       stores.push(reopened);
       assert.equal((await reopened.open()).version, snapshot.version);
+      assert.equal(reopened.resolveFileReference("src/styles.css"), [firstPath.toLowerCase(), secondPath, null][index]);
+      assert.equal(reopened.resolveFileReference("othersrc/styles.css"), "");
       const picture = pages.flatMap((view) => view.message.content).find((item) => item.type === "image");
       if (!picture) continue;
       assert.match(picture.src!, /^codexflow-history:\/\//);

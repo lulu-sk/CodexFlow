@@ -39,7 +39,7 @@ vi.mock("react-i18next", () => ({
 let mountedRoot: Root | undefined;
 
 /** 挂载真实历史 Markdown，等待异步语法高亮完成后再检查界面。 */
-async function renderHistoryMarkdown(text: string, selector: string, inlinePathBase?: string): Promise<HTMLDivElement> {
+async function renderHistoryMarkdown(text: string, selector: string, inlinePathBase?: string, claudeToken?: string): Promise<HTMLDivElement> {
   const host = document.createElement("div");
   document.body.appendChild(host);
   mountedRoot = createRoot(host);
@@ -47,7 +47,7 @@ async function renderHistoryMarkdown(text: string, selector: string, inlinePathB
   await act(async () => mountedRoot?.render(
     <div data-history-message-key="session-0">
       {inlinePathBase ? (
-        <HistoryInlinePathBaseContext.Provider value={inlinePathBase}>{markdown}</HistoryInlinePathBaseContext.Provider>
+        <HistoryInlinePathBaseContext.Provider value={{ base: inlinePathBase, claudeToken }}>{markdown}</HistoryInlinePathBaseContext.Provider>
       ) : markdown}
     </div>,
   ));
@@ -189,6 +189,29 @@ describe("HistoryMarkdown 渲染", () => {
     expect(showInFolder).not.toHaveBeenCalled();
     expect(host.querySelector('[role="status"]')?.textContent).toBe("history:cannotOpenDefault");
     expect(alert).not.toHaveBeenCalled();
+  });
+
+  it("Claude 的跨项目相对引用用同一个实际文件打开、定位和复制", async () => {
+    const target = "D:\\workspace\\other\\src\\styles.css";
+    const detailResolveFile = vi.fn().mockResolvedValue({ ok: true, value: target });
+    const pathExists = vi.fn().mockResolvedValue({ ok: true, isFile: true });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    const copyFileContents = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { detailResolveFile }, utils: { pathExists, showInFolder, openPathAtPosition, copyFileContents } };
+    const host = await renderHistoryMarkdown("`src/styles.css:23`", "a", "C:\\workspace\\project", "claude-token");
+    const link = host.querySelector("a")!;
+    expect(detailResolveFile).not.toHaveBeenCalled();
+    await act(async () => link.click());
+    expect(openPathAtPosition).toHaveBeenCalledWith(target, expect.objectContaining({ line: 23 }));
+    for (const [action, method] of [["history:openInFileExplorer", showInFolder], ["history:copyFileContents", copyFileContents]] as const) {
+      act(() => { link.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+      const button = Array.from(document.querySelectorAll("button")).find((item) => item.textContent === action);
+      await act(async () => button?.click());
+      expect(method).toHaveBeenCalledWith(target);
+    }
+    expect(detailResolveFile).toHaveBeenLastCalledWith({ token: "claude-token", relativePath: "src/styles.css" });
+    expect(pathExists).toHaveBeenLastCalledWith(target);
   });
 
   it("文件行范围链接跳到起始行，缺少可信目录时保留行内路径原样", async () => {

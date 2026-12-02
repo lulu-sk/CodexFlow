@@ -5392,6 +5392,13 @@ ipcMain.handle("history.detailPage", (event, args) => historyDetailReply(async (
   if (typeof args?.token !== "string" || typeof args.queryId !== "string" || typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史正文页参数无效");
   return getHistoryDetailService().page(event.sender.id, args);
 }));
+ipcMain.handle("history.detailResolveFile", (event, args) => historyDetailReply(async () => {
+  const relativePath = args?.relativePath;
+  if (typeof args?.token !== "string" || typeof relativePath !== "string" || relativePath.length > 4096
+    || !/^(?:[\p{L}\p{N}_.@-]+[\\/])+[\p{L}\p{N}_.@-]+\.[a-z][a-z0-9]*$/iu.test(relativePath)
+    || relativePath.split(/[\\/]/).includes("..")) throw new Error("历史文件引用参数无效");
+  return getHistoryDetailService().resolveFileReference(event.sender.id, args.token, relativePath);
+}));
 ipcMain.handle("history.detailOutput", (event, args) => historyDetailReply(async () => {
   if (typeof args?.token !== "string" || !["copy", "export"].includes(args.action) || typeof args.header !== "string" || args.header.length > 65536 || !args.filter || typeof args.filter !== "object") throw new Error("历史完整输出参数无效");
   return getHistoryDetailService().output(event.sender.id, args);
