@@ -455,12 +455,12 @@
   "historyCache": {
     "title": "History detail cache",
     "description": "Clearing the cache rebuilds the index the next time you open a history. Original conversations and exports are kept.",
-    "usage": "Disk usage: {{size}}",
-    "legacy": "Includes {{size}} from the previous version",
+    "usage": "Disk usage: {size}",
+    "legacy": "Includes {size} from the previous version",
     "clean": "Clear history cache",
     "cleaning": "Clearing…",
-    "released": "Freed {{size}}",
-    "inUse": "{{size}} still in use. It will be cleared after you close the history.",
+    "released": "Freed {size}",
+    "inUse": "{size} still in use. It will be cleared after you close the history.",
     "finished": "The cache that was in use has been cleared.",
     "failed": "Some cache files could not be counted or cleared."
   },
