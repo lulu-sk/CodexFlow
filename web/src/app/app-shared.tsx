@@ -1375,6 +1375,7 @@ function buildProviderStartupCmdWithInitialPrompt(args: {
   const prompt = String(args.prompt || "");
   if (!base) return "";
   if (!prompt.trim()) return base;
+  const promptSeparator = args.providerId === "codex" ? " -- " : " ";
 
   if (isCmdTerminal(args.terminalMode)) {
     const flattenedPrompt = prompt.replace(/\r\n/g, " ").replace(/\r/g, " ").replace(/\n/g, " ").trim();
@@ -1390,7 +1391,7 @@ function buildProviderStartupCmdWithInitialPrompt(args: {
       const hasI = argv.includes("-i") || argv.includes("--interactive");
       return buildCmdCall(hasI ? [...argv, flattenedPrompt] : [...argv, "-i", flattenedPrompt]);
     }
-    return `${base} ${cmdArgToken(flattenedPrompt)}`.trim();
+    return `${base}${promptSeparator}${cmdArgToken(flattenedPrompt)}`.trim();
   }
 
   if (args.terminalMode !== "wsl") {
@@ -1406,7 +1407,7 @@ function buildProviderStartupCmdWithInitialPrompt(args: {
       return buildPowerShellCall(hasI ? [...argv, prompt] : [...argv, "-i", prompt]);
     }
     // codex：可能包含 `$env:...;` 等脚本片段，避免强拆 argv，直接拼接参数
-    return `${base} ${powerShellArgToken(prompt)}`.trim();
+    return `${base}${promptSeparator}${powerShellArgToken(prompt)}`.trim();
   }
 
   if (args.providerId === "gemini" || args.providerId === "antigravity") {
@@ -1416,7 +1417,7 @@ function buildProviderStartupCmdWithInitialPrompt(args: {
   if (args.providerId === "claude") {
     return `${base} ${bashSingleQuote(prompt)}`.trim();
   }
-  return `${base} ${bashSingleQuote(prompt)}`.trim();
+  return `${base}${promptSeparator}${bashSingleQuote(prompt)}`.trim();
 }
 
 /**

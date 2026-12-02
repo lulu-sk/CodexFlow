@@ -152,6 +152,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
   const configRead = new Promise<void>(resolve => { finishConfigRead = resolve; });
   let cliVersion = "0.173.0";
   let cliInstalled = true;
+  let configWritesDuringProbe: { file: string; remaining: number } | undefined;
   const config = {
     model_provider: "relay",
     model_providers: { relay: { requires_openai_auth: false, env_key: "EXAMPLE_API_KEY", base_url: "https://example.test/v1" } },
@@ -171,7 +172,13 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
   });
   child.execFile.mockImplementation(async (_file, args: string[]) => {
     if (!cliInstalled) throw new Error("Codex 命令不存在");
-    const stdout = args.join(" ").includes("debug models")
+    const command = args.join(" ");
+    const exportingModels = command.includes("debug models");
+    if (exportingModels && !command.includes("--bundled") && configWritesDuringProbe?.remaining) {
+      configWritesDuringProbe.remaining--;
+      await fs.appendFile(configWritesDuringProbe.file, "# 模拟保存界面配置\n", "utf8");
+    }
+    const stdout = exportingModels
       ? catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST] }])
       : exe;
     return { stdout };
@@ -189,7 +196,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     finishConfigRead();
     expect(await warming).toBe(true);
     expect(duringWarmup()).toContain("model_catalog_json=");
-    const count = child.spawn.mock.calls.length;
+    let count = child.spawn.mock.calls.length;
     const lookups = child.execFile.mock.calls.length;
     expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain("model_catalog_json=");
     expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain("model_catalog_json=");
@@ -205,6 +212,26 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     expect(child.spawn).toHaveBeenCalledTimes(count);
     expect(child.execFile).toHaveBeenCalledTimes(lookups);
     await vi.waitFor(async () => expect(await fs.readdir(path.join(root, "codex-ultrafast-catalog"))).toContainEqual(expect.stringMatching(/^v1-.*\.json$/)));
+
+    const worktree = { ...runtime, cwd: await fs.mkdtemp(path.join(root, "worktree-")) };
+    const worktreeConfig = path.join(worktree.cwd, ".codex", "config.toml");
+    await fs.mkdir(path.dirname(worktreeConfig));
+    await fs.writeFile(worktreeConfig, "# 项目配置\n", "utf8");
+    configWritesDuringProbe = { file: worktreeConfig, remaining: 2 };
+    const worktreeWarmup = warmCodexUltrafastCatalog(worktree);
+    const prompt = ' -- "--profile official & explain this"';
+    const withPrompt = { ...worktree, startupCmd: worktree.startupCmd + prompt };
+    const selectWorktree = prepareCodexUltrafastStartupCommand(withPrompt, worktree.startupCmd);
+    expect(selectWorktree()).toBe(withPrompt.startupCmd);
+    expect(await worktreeWarmup).toBe(true);
+    expect(child.spawn).toHaveBeenCalledTimes(count + 6);
+    count = child.spawn.mock.calls.length;
+    expect(selectWorktree()).toContain("model_catalog_json=");
+    expect(selectWorktree().endsWith(prompt)).toBe(true);
+    expect(prepareCodexUltrafastStartupCommand(withPrompt)()).toBe(withPrompt.startupCmd);
+    expect(prepareCodexUltrafastStartupCommand(worktree)()).toContain("model_catalog_json=");
+    expect(child.spawn).toHaveBeenCalledTimes(count);
+
     clearCodexUltrafastCatalogCache();
     expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
     const selectReused = prepareCodexUltrafastStartupCommand(runtime);

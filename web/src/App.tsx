@@ -11376,6 +11376,7 @@ export default function CodexFlowManagerUI() {
     project: Project;
     providerId: GitWorktreeProviderId;
     startupCmd: string;
+    codexPrimaryCmd?: string;
     envOverride?: Required<ProviderEnv>;
   }): Promise<{ ok: boolean; tabId?: string; error?: string }> => {
     const project = args.project;
@@ -11406,6 +11407,7 @@ export default function CodexFlowManagerUI() {
         cols: 80,
         rows: 24,
         startupCmd: args.startupCmd,
+        codexPrimaryCmd: args.codexPrimaryCmd,
         env: launchEnv.env,
       });
       const actualEnv: Required<ProviderEnv> = {
@@ -11460,6 +11462,9 @@ export default function CodexFlowManagerUI() {
       const project = args.project;
       const providerId = args.providerId;
       if (!project?.id) return { ok: false, error: "missing project" };
+      // 与已有的启动检查并行，在工作树自动打开首个终端前准备清单。
+      if (providerId === "codex" && codexUltrafastMenu === true)
+        void window.host.codex.warmUltrafastCatalog({ winPath: project.winPath, wslPath: project.wslPath }).catch(() => {});
       const requestedEnv = getProviderEnv(providerId);
       const env = await resolveVisibleProviderEnv(providerId, requestedEnv, { persist: true });
       const baseCmd = buildProviderStartupCmdForWorktreeCreate({ providerId, env, useYolo: args.useYolo });
@@ -11491,7 +11496,10 @@ export default function CodexFlowManagerUI() {
       const startupCmd = sendGrokPromptAfterStartup
         ? prepared.startupCmd
         : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal as any, baseCmd: prepared.startupCmd, prompt });
-      const started = await openProviderConsoleInProject({ project, providerId, startupCmd, envOverride: prepared.env });
+      const started = await openProviderConsoleInProject({
+        project, providerId, startupCmd, envOverride: prepared.env,
+        codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
+      });
       const tabId = String(started.tabId || "").trim();
       if (started.ok && tabId && sendGrokPromptAfterStartup) {
         const ready = await tm.waitForOutputText(tabId, ["New worktree", "Build anything", "minimal · /help"], { timeoutMs: 30_000 });
@@ -11519,7 +11527,7 @@ export default function CodexFlowManagerUI() {
     } catch (e: any) {
       return { ok: false, error: String(e?.message || e) };
     }
-  }, [buildProviderStartupCmdForWorktreeCreate, buildWorktreePromptForProvider, getProviderEnv, openProviderConsoleInProject, prepareProviderLaunch, resolveVisibleProviderEnv, shouldEnableAgentTimerForProvider, startAgentTurnTimer, t, tm]);
+  }, [buildProviderStartupCmdForWorktreeCreate, buildWorktreePromptForProvider, codexUltrafastMenu, getProviderEnv, openProviderConsoleInProject, prepareProviderLaunch, resolveVisibleProviderEnv, shouldEnableAgentTimerForProvider, startAgentTurnTimer, t, tm]);
 
   /**
    * 执行创建 worktree，并在每个 worktree 内启动对应引擎 CLI。
@@ -14797,7 +14805,7 @@ export default function CodexFlowManagerUI() {
             cols: 80,
             rows: 24,
             startupCmd,
-            codexResumePrimaryCmd,
+            codexPrimaryCmd: codexResumePrimaryCmd,
             env: launchEnv.env,
           });
           try {

@@ -19,6 +19,8 @@ const EXEC_TIMEOUT_MS = 3_000;
 const CACHE_LIMIT = 4;
 const RETRY_MS = 10_000;
 const SAVE_RETRY_MS = 50;
+const CATALOG_PREPARE_RETRIES = 2;
+const CATALOG_INPUTS_CHANGED = Symbol("清单核对期间输入变化");
 const SYNC_CONFIG_LIMIT = 256 * 1024;
 const execFileAsync = promisify(execFile);
 const CODEX_LAUNCH = /^([ \t]*(?:(?:RUST_LOG=codex_tui=trace|\$env:RUST_LOG='codex_tui=trace';|set "RUST_LOG=codex_tui=trace" &&)[ \t]+)?(?:&[ \t]+)?)("[^"\r\n]+"|'[^'\r\n]+'|[^\s"';&|()]+)([ \t].*)?$/i;
@@ -409,7 +411,7 @@ function acceptCatalogConfig(input: CatalogInput, stamp: string | null, verified
 async function captureCatalogInput(file: string, configFile: boolean): Promise<CatalogInput> {
   const stamp = await statCatalogInput(file);
   const config = configFile ? catalogConfig(stamp === null ? "" : await fsp.readFile(file, "utf8")) : undefined;
-  if (configFile && stamp !== await statCatalogInput(file)) throw new Error("配置正在保存");
+  if (configFile && stamp !== await statCatalogInput(file)) throw CATALOG_INPUTS_CHANGED;
   return { file, stamp, config };
 }
 
@@ -518,7 +520,8 @@ async function probeCatalog(runtime: Runtime, scope: CatalogScope): Promise<Cata
   const versions = (config: EffectiveConfigResponse | undefined) => [
     config?.cliVersion, config?.layers?.map(({ name, version }) => ({ name, version })),
   ];
-  if (!canPatchUltrafastCatalog(verified?.config, verified?.cliVersion) || !isDeepStrictEqual(versions(first), versions(verified))) return;
+  if (!canPatchUltrafastCatalog(verified?.config, verified?.cliVersion)) return;
+  if (!isDeepStrictEqual(versions(first), versions(verified))) throw CATALOG_INPUTS_CHANGED;
   const file = await writeCatalog(content);
   const launchFile = scope.wsl ? await readWslOutput(scope.distro,
     `p=$(wslpath -a ${quoteShArg(file)}) && test -r "$p" && printf '%s\\n' "$p"`) : file;
@@ -613,8 +616,8 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
   if (!current && catalogCache.size >= CACHE_LIMIT && oldest) forgetCatalog(...oldest);
   const entry: CatalogCacheEntry = current ?? { expires: Infinity };
   catalogCache.set(key, entry);
-  // 将启动辅助进程留给下一轮，终端可以先启动自己的 shell。
-  entry.done = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+  /** 读取并核对清单，确保终端只使用输入一致的结果。 */
+  const prepare = async () => {
     if (catalogCache.get(key) !== entry) return false;
     const scope = await getCatalogScope(runtime);
     const sharedKey = runtimeKey(runtime, true)!;
@@ -634,6 +637,7 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
     if (!checked) {
       record = await probeCatalog(runtime, scope);
       checked = record && await validateRecord(record, runtime, scope);
+      if (record && !checked) throw CATALOG_INPUTS_CHANGED;
       if (record && checked && catalogCache.get(key) === entry) {
         void writeCacheFile(catalogFile(`v1-${record.shared ? sharedKey : key}.json`), JSON.stringify(record)).catch(() => {});
       }
@@ -648,7 +652,8 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
       captureCatalogInput(file, scope.pathApi.basename(files[index]).toLowerCase() === "config.toml")));
     // 读取 TOML 期间，确认清单仍对应同一份已验证的输入。
     if (inputs.some((input, index) => (input.stamp === null) !== (checked[files[index]] === null))
-      || !isDeepStrictEqual(checked, await snapshot(scope, files)) || catalogCache.get(key) !== entry) return false;
+      || !isDeepStrictEqual(checked, await snapshot(scope, files))) throw CATALOG_INPUTS_CHANGED;
+    if (catalogCache.get(key) !== entry) return false;
     entry.local = inputs.filter(input => process.platform !== "win32" || !input.file.startsWith("\\\\"));
     entry.remote = inputs.filter(input => process.platform === "win32" && input.file.startsWith("\\\\"));
     /** 只有确认清单来源变化后才结束当前缓存。 */
@@ -658,6 +663,17 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
     entry.dispose = watchCatalogInputs(watched, watched[files.indexOf(record.executable)], refresh);
     entry.record = record;
     return true;
+  };
+  // 启动辅助进程留到下一轮。连续打开终端时，Codex 可能多次保存界面配置。
+  entry.done = new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+    for (let retry = 0; ; retry++) {
+      try {
+        return await prepare();
+      } catch (error) {
+        if (error !== CATALOG_INPUTS_CHANGED || retry >= CATALOG_PREPARE_RETRIES) throw error;
+        await delay(SAVE_RETRY_MS);
+      }
+    }
   }).catch(() => {
     entry.record = undefined;
     return false;
@@ -673,13 +689,13 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
 }
 
 /** 远程文件与 shell 并行核对，发送命令前轻量确认本机文件。 */
-export function prepareCodexUltrafastStartupCommand(runtime: Runtime, resumePrimaryCmd?: string): () => string {
+export function prepareCodexUltrafastStartupCommand(runtime: Runtime, primaryCmd?: string): () => string {
   const original = runtime.startupCmd;
-  const separator = runtime.terminal === "windows" || runtime.terminal === "pwsh"
+  const resumeSeparator = runtime.terminal === "windows" || runtime.terminal === "pwsh"
     ? "; if ($LASTEXITCODE -ne 0) { " : " || ";
-  // 继续历史时只检查并修改现代 resume 命令，兼容旧版本的后备命令按原样执行。
-  if (typeof resumePrimaryCmd === "string" && original.startsWith(resumePrimaryCmd + separator)) {
-    runtime = { ...runtime, startupCmd: resumePrimaryCmd };
+  // 只核对主命令，保留已转义的初始提示词与历史恢复的后备命令。
+  if (typeof primaryCmd === "string" && (original.startsWith(primaryCmd + " -- ") || original.startsWith(primaryCmd + resumeSeparator))) {
+    runtime = { ...runtime, startupCmd: primaryCmd };
   }
   const key = runtimeKey(runtime);
   if (!key) return () => original;
