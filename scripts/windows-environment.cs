@@ -3,16 +3,23 @@
 
 using System;
 using System.Collections;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
 
 internal static class WindowsEnvironment
 {
     /// <summary>用 Win32 长路径接口读取文件属性。</summary>
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
     private static extern uint GetFileAttributesW(string fileName);
+
+    /// <summary>打开目录句柄以检查删除权限，不修改目录。</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    private static extern SafeFileHandle CreateFileW(string fileName, uint access, uint share,
+        IntPtr security, uint disposition, uint flags, IntPtr template);
 
     /// <summary>转义 JSON 字符串，保留控制字符和未配对的 UTF-16 代理项。</summary>
     private static void AppendString(StringBuilder output, string value)
@@ -55,6 +62,10 @@ internal static class WindowsEnvironment
                 return ReadProcessIdentities();
             if (args.Length == 1 && args[0] == "--update-attributes")
                 return ReadUpdateAttributes();
+            if (args.Length == 2 && args[0] == "--directory-in-use")
+                return ReadDirectoryInUse(args[1]);
+            if (args.Length == 2 && args[0] == "--directory-owners")
+                return ReadDirectoryOwners(args[1]);
             if (args.Length != 0) return 1;
             var snapshot = new StringBuilder("{\"machine\":");
             AppendScope(snapshot, EnvironmentVariableTarget.Machine);
@@ -67,6 +78,82 @@ internal static class WindowsEnvironment
         {
             return 1;
         }
+    }
+
+    /// <summary>只报告共享冲突或锁冲突，避免把权限问题误报为占用。</summary>
+    private static int ReadDirectoryInUse(string directory)
+    {
+        if (!Path.IsPathRooted(directory)) return 1;
+        if (IsDirectorySharingConflict(GetDirectoryDeleteError(directory))) Console.Write("1");
+        return 0;
+    }
+
+    /// <summary>区分共享冲突与其他打开错误。</summary>
+    private static bool IsDirectorySharingConflict(int error)
+    {
+        return error == 32 || error == 33;
+    }
+
+    /// <summary>请求删除访问权来检查占用，打开的句柄不执行删除。</summary>
+    private static int GetDirectoryDeleteError(string directory)
+    {
+        const uint deleteAccess = 0x00010000;
+        const uint shareAll = 7;
+        const uint openExisting = 3;
+        const uint openDirectoryWithoutFollowingLink = 0x02200000;
+        using (var handle = CreateFileW(directory, deleteAccess, shareAll, IntPtr.Zero,
+            openExisting, openDirectoryWithoutFollowingLink, IntPtr.Zero))
+            return handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
+    }
+
+    /// <summary>只返回当前登录会话中，确实把目标作为当前目录的进程。</summary>
+    private static int ReadDirectoryOwners(string directory)
+    {
+        if (!Path.IsPathRooted(directory)) return 1;
+        int error = GetDirectoryDeleteError(directory);
+        if (!IsDirectorySharingConflict(error) && error != 0) return 1;
+        if (error == 0)
+        {
+            Console.Write("{\"inUse\":false,\"processes\":[]}");
+            return 0;
+        }
+
+        string target = directory;
+        if (target.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
+            target = @"\\" + target.Substring(8);
+        else if (target.StartsWith(@"\\?\", StringComparison.Ordinal))
+            target = target.Substring(4);
+        target = target.TrimEnd('\\');
+        int session;
+        using (var current = Process.GetCurrentProcess()) session = current.SessionId;
+        var owners = new List<string>();
+        foreach (var process in Process.GetProcesses())
+        {
+            using (process)
+            {
+                try
+                {
+                    if (owners.Count >= 32 || process.SessionId != session) continue;
+                    string workingDirectory = WindowsProcessDirectory.Read(process.Id);
+                    if (workingDirectory == null || !string.Equals(target, workingDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
+                    string name = process.ProcessName;
+                    if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name += ".exe";
+                    var row = new StringBuilder("{\"pid\":").Append(process.Id).Append(",\"name\":");
+                    AppendString(row, name);
+                    owners.Add(row.Append('}').ToString());
+                }
+                catch (InvalidOperationException) { }
+                catch (System.ComponentModel.Win32Exception) { }
+            }
+        }
+        error = GetDirectoryDeleteError(directory);
+        if (IsDirectorySharingConflict(error))
+            Console.Write("{\"inUse\":true,\"processes\":[" + string.Join(",", owners) + "]}");
+        else if (error == 0)
+            Console.Write("{\"inUse\":false,\"processes\":[]}");
+        else
+            return 1;
+        return 0;
     }
 
     /// <summary>按 PID 返回进程真实创建时间，跳过已经退出的进程。</summary>

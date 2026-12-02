@@ -1,7 +1,7 @@
 import os from "node:os";
 import { execFile } from "node:child_process";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { refreshWindowsEnvironment } from "./windowsPathEnvironment";
+import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { getKnownPwshExecutable } from "./shells.js";
 
 vi.mock("node:child_process", () => ({ execFile: vi.fn() }));
@@ -25,6 +25,17 @@ beforeEach(() => {
 });
 
 afterEach(() => { vi.restoreAllMocks(); });
+
+it("目录占用诊断区分有进程、已释放和无法检查", async () => {
+  const dir = "X:\\worktree";
+  const processRow = { pid: 42, name: "node.exe" };
+  mockPaths({ inUse: true, processes: [processRow, { pid: 0, name: "invalid.exe" }] });
+  expect(await inspectWindowsDirectoryUseAsync(dir)).toEqual({ inUse: true, processes: [processRow] });
+  mockPaths({ inUse: false, processes: [] });
+  expect(await inspectWindowsDirectoryUseAsync(dir)).toEqual({ inUse: false, processes: [] });
+  mockPaths({ unexpected: true });
+  expect(await inspectWindowsDirectoryUseAsync(dir)).toBeNull();
+});
 
 describe("Windows 子进程环境刷新", () => {
   it("补入新安装路径，保留旧顺序、中文、空格和其他变量，不修改输入", async () => {

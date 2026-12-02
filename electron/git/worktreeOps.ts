@@ -15,6 +15,7 @@ import { estimateWorktreeTimeoutAsync, formatWorktreeTimeoutEstimate, type Workt
 import { applyWorktreePostSetupAsync, type WorktreePostSetupConfig } from "./worktreePostSetup";
 import { buildNextWorktreeMeta, deleteWorktreeMeta, getWorktreeMeta, setWorktreeMeta, type WorktreeMeta } from "../stores/worktreeMetaStore";
 import type { BuiltInAgentProviderId } from "../providers/ids";
+import { isWindowsDirectoryInUseAsync } from "../windowsPathEnvironment";
 
 export type GitWorktreeBranchInfo = {
   ok: boolean;
@@ -1986,6 +1987,10 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     // 为支持二次调用强制删分支，需要对“worktree 已不存在/未登记”的错误做幂等处理。
     let removedWorktree = false;
     const rmArgv = ["-C", repoMainPath, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
+    // Windows 可能允许 Git 删除文件和登记，却因目录被占用而留下空目录。
+    if (await isWindowsDirectoryInUseAsync(wt)) {
+      return { ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_DIRECTORY_IN_USE" };
+    }
     if (panelRepoKey && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
     }

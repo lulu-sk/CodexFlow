@@ -12,6 +12,40 @@ type WindowsEnvironmentSnapshot = {
 };
 
 let pendingEnvironment: Promise<WindowsEnvironmentSnapshot | null> | null = null;
+const windowsHelperPath = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
+
+/** 检查目录本身是否被 Windows 进程占用，助手不可用时交由 Git 处理。 */
+export async function isWindowsDirectoryInUseAsync(dir: string): Promise<boolean> {
+  if (process.platform !== "win32") return false;
+  return new Promise((resolve) => {
+    execFile(windowsHelperPath, ["--directory-in-use", path.toNamespacedPath(dir)], {
+      encoding: "utf8", windowsHide: true, timeout: 1000,
+    }, (error, stdout) => resolve(!error && stdout.trim() === "1"));
+  });
+}
+
+/** 查询目录占用和当前登录会话中能定位的进程，助手不可用时返回空结果状态。 */
+export async function inspectWindowsDirectoryUseAsync(dir: string): Promise<{
+  inUse: boolean;
+  processes: Array<{ pid: number; name: string }>;
+} | null> {
+  if (os.platform() !== "win32") return null;
+  return new Promise((resolve) => {
+    execFile(windowsHelperPath, ["--directory-owners", path.toNamespacedPath(dir)], {
+      encoding: "utf8", windowsHide: true, timeout: 2000, maxBuffer: 32 * 1024,
+    }, (error, stdout) => {
+      if (error) return resolve(null);
+      try {
+        const result = JSON.parse(stdout);
+        if (typeof result?.inUse !== "boolean" || !Array.isArray(result.processes)) return resolve(null);
+        const processes = result.processes.filter((row: any) => Number.isSafeInteger(row?.pid) && row.pid > 0 && typeof row.name === "string" && row.name.length > 0);
+        resolve({ inUse: result.inUse, processes });
+      } catch {
+        resolve(null);
+      }
+    });
+  });
+}
 
 /**
  * 优先直接读取 Windows 环境，助手不可用时在同一预算内回退；只共享正在进行的查询。
@@ -24,8 +58,7 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
   );
   const deadline = Date.now() + 3000;
   pendingEnvironment = (async () => {
-    const helper = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
-    const direct = await queryWindowsEnvironment(helper, [], 750);
+    const direct = await queryWindowsEnvironment(windowsHelperPath, [], 750);
     if (direct) return direct;
     const shells = [getKnownPwshExecutable() || "pwsh.exe", fallbackShell];
     const script = [

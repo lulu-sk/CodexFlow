@@ -612,6 +612,7 @@ type GitWorkbenchProps = {
   active: boolean;
   onOpenProjectInApp?: (projectPath: string) => Promise<boolean>;
   onOpenTerminalInApp?: (args: { projectPath: string; startupCmd: string; title?: string }) => Promise<boolean>;
+  onWorktreeInUse?: (path: string) => void;
 };
 
 type GitWorkbenchDiffSnapshotRef = Pick<
@@ -13655,12 +13656,20 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         if (!confirmed) return;
         res = await removeWorktreeAsync(repoRoot, { ...target, force: true });
       }
-      if (!res.ok) setError(getErrorText(res.error, "actionDialogs.removeWorktree.failed", "移除工作树失败"));
-      else await refreshAllAsync({ keepLog: true });
+      if (!res.ok) {
+        if (res.error === "WORKTREE_DIRECTORY_IN_USE") {
+          if (props.onWorktreeInUse) props.onWorktreeInUse(item.path);
+          else setError(t("common:worktreeDirectoryInUse"));
+        } else {
+          setError(getErrorText(res.error, "actionDialogs.removeWorktree.failed", "移除工作树失败"));
+        }
+      } else {
+        await refreshAllAsync({ keepLog: true });
+      }
     } finally {
       setRemovingWorktree(false);
     }
-  }, [markWorktreeCapabilityUsed, openActionDialogAsync, refreshAllAsync, removingWorktree, repoRoot]);
+  }, [getErrorText, markWorktreeCapabilityUsed, openActionDialogAsync, props.onWorktreeInUse, refreshAllAsync, removingWorktree, repoRoot, t]);
 
   /**
    * 基于指定引用创建新的 Worktree（若不传引用则默认使用 HEAD）。
