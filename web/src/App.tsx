@@ -18714,7 +18714,7 @@ export default function CodexFlowManagerUI() {
               <DialogHeader>
                 <DialogTitle>{t('about:dialogTitle')}</DialogTitle>
               </DialogHeader>
-          <AboutSupport edition={update.state.edition} preview={!!updatePreview} onCheckUpdate={({ result }) => {
+          <AboutSupport preview={!!updatePreview} onCheckUpdate={({ result }) => {
             if (result.status === "update" && result.latest) {
               setAboutOpen(false);
               update.showManual(result.latest);
