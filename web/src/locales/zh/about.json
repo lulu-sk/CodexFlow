@@ -94,11 +94,6 @@
       "ready": "重启以更新",
       "error": "更新失败"
     },
-    "edition": {
-      "portable": "绿色版",
-      "installer": "安装版",
-      "dev": "开发环境"
-    },
     "preview": {
       "title": "文案预览",
       "stats": "{count} 条 · 最长 {size} 字",

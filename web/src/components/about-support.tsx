@@ -11,13 +11,11 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { fetchRemoteAbout, LOCAL_DEFAULT_ABOUT, type AboutData, type DonateItem, checkForUpdate, type UpdateCheck } from "@/lib/about";
 import { CANONICAL_DONATION_ITEMS } from "@/lib/donate";
 import { sanitizeHtml } from "@/lib/sanitize";
-import type { UpdateEdition } from "../../../electron/update/types";
 
 const TEXT_ONLY_DONATION_NAMES = new Set(["支付宝", "微信"]);
 const PROJECT_HOMEPAGE_URL = "https://github.com/lulu-sk/CodexFlow";
 
 type Props = {
-  edition?: UpdateEdition;
   preview?: boolean;
   onCheckUpdate?: (payload: { result: UpdateCheck }) => void;
 };
@@ -118,7 +116,6 @@ export function AboutSupport(props: Props) {
           <div className="flex justify-end">
             <div className="text-xs text-slate-500 dark:text-[var(--cf-text-muted)]">
               {version ? `v${version}` : ""}
-              {version && props.edition && props.edition !== "unsupported" && ` · ${t(`update.edition.${props.edition}`)}`}
             </div>
           </div>
 

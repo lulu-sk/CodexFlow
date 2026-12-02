@@ -94,11 +94,6 @@
       "ready": "Restart to update",
       "error": "Update failed"
     },
-    "edition": {
-      "portable": "Portable",
-      "installer": "Installed",
-      "dev": "Development"
-    },
     "preview": {
       "title": "Release notes preview",
       "stats": "{count} entries · longest {size} characters",
