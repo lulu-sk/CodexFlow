@@ -272,7 +272,7 @@ async function verifyGitCommitRefForRemoveAsync(args: {
 /**
  * 检查指定路径是否仍登记在 `git worktree list` 中。
  * - 用途：兼容 `git worktree remove` 已完成解绑，但目录清理因“Directory not empty”失败的场景；
- * - 已解绑时可继续执行分支删除；残留目录由用户检查后处理。
+ * - 已解绑时可继续清理残留和删除分支。
  */
 async function isWorktreeRegisteredAsync(args: {
   repoDir: string;
@@ -1876,6 +1876,31 @@ async function readWorktreeRemovalIdentityAsync(worktreePath: string): Promise<s
   return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}:${entry.ctimeNs}`;
 }
 
+/** 记录目录本身的身份，避免清理同路径重新创建的目录。 */
+async function readWorktreeDirectoryIdentityAsync(dir: string): Promise<string | undefined> {
+  const entry = await fsp.lstat(dir, { bigint: true }).catch(() => undefined);
+  if (!entry?.isDirectory() || entry.ino === 0n) return undefined;
+  return `${entry.dev}:${entry.ino}:${entry.birthtimeNs}`;
+}
+
+/** 清理 Windows 上 Git 解绑后遗留的链接和空目录，保留普通文件和链接目标。 */
+async function cleanWorktreeDirectoryRemainderAsync(dir: string, expectedIdentity?: string): Promise<void> {
+  const identity = await readWorktreeDirectoryIdentityAsync(dir);
+  if (!identity || (expectedIdentity && identity !== expectedIdentity)) return;
+  const entries = await fsp.readdir(dir, { withFileTypes: true }).catch(() => undefined);
+  if (!entries || entries.some((entry) => entry.name.toLowerCase() === ".git")) return;
+  for (const entry of entries) {
+    const child = path.join(dir, entry.name);
+    if (entry.isSymbolicLink()) {
+      const link = await fsp.lstat(child).catch(() => undefined);
+      if (link?.isSymbolicLink()) await fsp.unlink(child).catch(() => {});
+    } else if (entry.isDirectory()) {
+      await cleanWorktreeDirectoryRemainderAsync(child);
+    }
+  }
+  if (await readWorktreeDirectoryIdentityAsync(dir) === identity) await fsp.rmdir(dir).catch(() => {});
+}
+
 /**
  * 删除 worktree（git worktree remove）并按需删除分支（未合并需强确认）。
  */
@@ -1964,6 +1989,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     if (panelRepoKey && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
     }
+    const directoryIdentity = process.platform === "win32" ? await readWorktreeDirectoryIdentityAsync(wt) : undefined;
     const rm = req.runRemoveAsync
       ? await req.runRemoveAsync(rmArgv, removeTimeoutMs)
       : await spawnGitAsync({ gitPath, argv: rmArgv, timeoutMs: removeTimeoutMs });
@@ -1973,7 +1999,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (!req.forceRemoveWorktree && /not clean|contains modified|modified files/i.test(msg)) {
         return { ok: false, removedWorktree: false, removedBranch: false, needsForceRemoveWorktree: true, error: msg };
       }
-      // 若工作树已解绑，只继续处理分支，避免误删留在原路径的其他文件。
+      // 确认已解绑后才可继续清理残留和分支。
       const alreadyGone = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
       const maybeCleanupOnlyFailure = /Directory not empty|failed to delete/i.test(msg);
       if (alreadyGone || maybeCleanupOnlyFailure) {
@@ -1990,6 +2016,8 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     } else {
       removedWorktree = true;
     }
+
+    if (directoryIdentity) await cleanWorktreeDirectoryRemainderAsync(wt, directoryIdentity);
 
     let removedBranch = false;
     if (req.deleteBranch) {

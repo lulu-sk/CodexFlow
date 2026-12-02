@@ -13123,8 +13123,8 @@ export default function CodexFlowManagerUI() {
             if (exists && exists.ok && exists.exists) {
               showGitActionErrorDialog({
                 title: t("projects:worktreeDeleteManualCleanupTitle", "目录未能自动清理") as string,
-                hint: t("projects:worktreeDeleteManualCleanupHint", "通常是文件被其他进程占用；worktree 解绑已完成，请关闭占用后手动删除。") as string,
-                message: (t("projects:worktreeDeleteManualCleanupDesc", "已完成 worktree 解绑并删除分支，但目录仍存在：\n{path}\n通常是文件被占用导致无法自动清理。请关闭占用后手动删除。", { path: project.winPath }) as string),
+                hint: t("projects:worktreeDeleteManualCleanupHint", "请检查剩余内容，再手动清理。") as string,
+                message: (t("projects:worktreeDeleteManualCleanupDesc", "工作区已解绑，但目录未能完全清理：\n{path}", { path: project.winPath }) as string),
                 dir: project.winPath,
               });
             }
