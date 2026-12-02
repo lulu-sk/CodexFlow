@@ -855,6 +855,7 @@ export interface HistoryAPI {
   onDetailCacheChanged(callback: () => void): () => void;
   detailQuery(args: { token: string; requestId: string; query: import("../../../electron/history-detail/contracts").DetailQuery }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailQueryResult>>;
   detailPage(args: { token: string; queryId: string; indices: number[]; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
+  detailResolveFile(args: { token: string; relativePath: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<string | null>>;
   detailOutput(args: { token: string; action: "copy" | "export"; filter: Record<string, boolean>; header: string; filename: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<{ cancelled: boolean }>>;
   detailCancel(args: { requestId: string }): Promise<{ ok: boolean }>;
   detailClose(args: { token: string }): Promise<{ ok: boolean }>;

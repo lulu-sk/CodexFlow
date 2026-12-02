@@ -177,6 +177,7 @@ async function dispatch(command: string, args: any): Promise<any> {
   if (!store) throw new Error("历史服务会话已释放");
   if (command === "query") return store.query(args.query, args.token);
   if (command === "page") return store.page(args.queryId, args.indices, args.token);
+  if (command === "resolveFileReference") return store.resolveFileReference(args.relativePath);
   if (command === "resource") return store.resource(args.id);
   if (command === "text") {
     const output = path.join(args.directory, `${args.requestId}.txt`);

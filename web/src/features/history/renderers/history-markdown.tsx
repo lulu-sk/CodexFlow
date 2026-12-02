@@ -41,6 +41,8 @@ type ResolvedHistoryLocalLink = {
   rawPath: string;
   /** 实际用于系统打开的路径（去掉行号等后缀）。 */
   openPath: string;
+  /** 行内相对引用可通过当前会话的工具记录定位。 */
+  relativePath?: string;
   /** 行号（可选，1-based）。 */
   line?: number;
   /** 列号（可选，1-based）。 */
@@ -64,7 +66,7 @@ type HistoryMarkdownLinkMenuContextValue = {
 const HistoryMarkdownLinkMenuContext = React.createContext<HistoryMarkdownLinkMenuContextValue | null>(null);
 const HistoryMarkdownCodeBlockContext = React.createContext(false);
 const HistoryMarkdownAnchorContext = React.createContext(false);
-export const HistoryInlinePathBaseContext = React.createContext<string | undefined>(undefined);
+export const HistoryInlinePathBaseContext = React.createContext<{ base?: string; claudeToken?: string }>({});
 
 type HistoryBuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
 
@@ -430,9 +432,24 @@ function resolveHistoryInlineFileLink(text: string, base: string): ResolvedHisto
   const position = parseLocalPathPosition("/" + relativePath);
   return {
     ...position,
+    relativePath: position.openPath.slice(1),
     rawPath: joinWinAbs(base, relativePath),
     openPath: joinWinAbs(base, position.openPath),
   };
+}
+
+/** 先使用 Claude 会话记录中的实际路径，再检查项目内的候选文件。 */
+async function resolveHistoryFileForAction(link: ResolvedHistoryLocalLink | null, claudeToken?: string): Promise<ResolvedHistoryLocalLink | null> {
+  if (!link?.relativePath || !claudeToken) return link;
+  try {
+    const reply = await window.host.history.detailResolveFile({ token: claudeToken, relativePath: link.relativePath });
+    if (!reply.ok || reply.value === null) return null;
+    const openPath = reply.value || link.openPath;
+    const status = await window.host.utils.pathExists(openPath);
+    return status.isFile ? { ...link, openPath } : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -671,6 +688,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
   const { href, onClick, onContextMenu, children, className, node: _node, inlineFile, ...rest } = props;
   const { t } = useTranslation(["history"]);
   const [failedInlinePath, setFailedInlinePath] = useState<string>();
+  const { claudeToken } = useContext(HistoryInlinePathBaseContext);
   const localLink = useMemo(() => inlineFile || resolveHistoryLocalPathLink(href), [href, inlineFile]);
   const isExternalLink = !localLink && /^https?:\/\//i.test(String(href || ""));
   const safeHref = localLink ? "#" : href;
@@ -695,7 +713,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
         className,
       )}
       href={safeHref}
-      title={localLink?.rawPath || rest.title}
+      title={inlineFile && claudeToken ? labelText : localLink?.rawPath || rest.title}
       onContextMenu={async (e) => {
         try {
           if (onContextMenu) onContextMenu(e);
@@ -724,7 +742,8 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
             try {
               await (window as any)?.host?.utils?.perfLog?.(`[history.link] local click href=${url}`);
             } catch {}
-            const opened = await openHistoryLocalPath(localLink, menuCtx?.projectRootPath, !inlineFile);
+            const target = await resolveHistoryFileForAction(localLink, claudeToken);
+            const opened = !!target && await openHistoryLocalPath(target, menuCtx?.projectRootPath, !inlineFile);
             if (inlineFile) {
               setFailedInlinePath(opened ? undefined : url);
             } else if (!opened) {
@@ -798,7 +817,7 @@ function MarkdownCode(props: MarkdownCodeProps) {
   const { className, node: _node, children, ...rest } = props;
   const inCodeBlock = useContext(HistoryMarkdownCodeBlockContext);
   const inAnchor = useContext(HistoryMarkdownAnchorContext);
-  const base = useContext(HistoryInlinePathBaseContext);
+  const { base } = useContext(HistoryInlinePathBaseContext);
   const shouldStyleInline = !inCodeBlock && !className;
   const inlineFile = useMemo(
     () => shouldStyleInline && !inAnchor && base && typeof children === "string" ? resolveHistoryInlineFileLink(children, base) : null,
@@ -836,6 +855,7 @@ const MARKDOWN_COMPONENTS: Components = {
 export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const { text, className, projectRootPath, rehypePlugins, components } = props;
   const { t } = useTranslation(["history"]);
+  const { claudeToken } = useContext(HistoryInlinePathBaseContext);
   const [localPathMenu, setLocalPathMenu] = useState<HistoryMarkdownLocalPathMenuState>({
     open: false,
     x: 0,
@@ -886,47 +906,41 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
    * 中文说明：复制菜单中的本地路径文本。
    */
   const copyLocalPathFromMenu = useCallback(async () => {
-    const openPath = String(localPathMenu.link?.openPath || "").trim();
-    const fallbackRaw = String(localPathMenu.link?.rawPath || "").trim();
-    const sourcePath = openPath || fallbackRaw;
-    if (!sourcePath) {
-      closeLocalPathMenu();
-      return;
-    }
+    closeLocalPathMenu();
+    const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
+    const sourcePath = link?.openPath || localPathMenu.link?.relativePath;
+    if (!sourcePath) return;
     const normalized = await normalizePathForHistoryCopy(sourcePath);
     await copyTextForHistoryLocalPath(normalized || sourcePath);
-    closeLocalPathMenu();
-  }, [localPathMenu.link?.openPath, localPathMenu.link?.rawPath, closeLocalPathMenu]);
+  }, [localPathMenu.link, claudeToken, closeLocalPathMenu]);
 
   /**
    * 复制菜单中本地文件的完整文本内容。
    */
   const copyLocalFileContentsFromMenu = useCallback(async () => {
-    const openPath = String(localPathMenu.link?.openPath || "").trim();
     closeLocalPathMenu();
-    if (!openPath) return;
     try {
-      const res: any = await (window as any)?.host?.utils?.copyFileContents?.(openPath);
+      const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
+      const res = link && await window.host?.utils?.copyFileContents?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "copyFileContents failed");
     } catch {
       try { alert(String(t("history:copyFileContentsFailed"))); } catch {}
     }
-  }, [localPathMenu.link?.openPath, closeLocalPathMenu, t]);
+  }, [localPathMenu.link, claudeToken, closeLocalPathMenu, t]);
 
   /**
    * 在系统文件管理器中定位菜单对应的本地文件。
    */
   const showLocalFileInFolderFromMenu = useCallback(async () => {
-    const openPath = String(localPathMenu.link?.openPath || "").trim();
     closeLocalPathMenu();
-    if (!openPath) return;
     try {
-      const res: any = await (window as any)?.host?.utils?.showInFolder?.(openPath);
+      const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
+      const res = link && await window.host?.utils?.showInFolder?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "showInFolder failed");
     } catch {
       try { alert(String(t("history:cannotOpenContaining"))); } catch {}
     }
-  }, [localPathMenu.link?.openPath, closeLocalPathMenu, t]);
+  }, [localPathMenu.link, claudeToken, closeLocalPathMenu, t]);
 
   /**
    * 中文说明：打开“当前项目 IDE 设置”窗口，并加载项目绑定与全局默认配置。

@@ -7,6 +7,7 @@ import crypto from "node:crypto";
 import { readHistoryFile, type Message, type MessageContent } from "../history";
 import { areCodexHistoryDependenciesCurrent, historyFileDependency, isSameHistoryFileIdentity } from "../codexHistoryStorage";
 import { parseClaudeSessionFile } from "../agentSessions/claude/parser";
+import { uncToWsl, wslToUNC } from "../wsl";
 import { Readable } from "node:stream";
 import { readBufferHistoryLines } from "../historyLineReader";
 import type { CodexHistoryStream } from "../codexRollout";
@@ -30,6 +31,7 @@ const SCHEMA = 13;
 export class HistoryDetailStore {
   private db: Database;
   private messages: Message[] = [];
+  private claudeFilePaths?: Map<string, string>;
   private queries = new Map<string, { views: any[]; result: DetailQueryResult }>();
   private localResources = new Map<string, LocalImageLocator>();
   private metadata!: Omit<DetailSnapshot, "token">;
@@ -424,6 +426,55 @@ export class HistoryDetailStore {
       });
       this.messages.push(message as unknown as Message);
     }
+  }
+
+  /** 查找会话工具记录里的唯一绝对路径，空串代表没有记录，null 代表存在歧义。 */
+  resolveFileReference(relativePath: string): string | null {
+    if (this.provider !== "claude") return "";
+    if (!this.claudeFilePaths) {
+      const files = new Map<string, string>();
+      for (const message of this.messages) {
+        for (const item of message.content) {
+          if (item.type !== "tool_call") continue;
+          const text = item.text;
+          const input = text.slice(text.indexOf("\n") + 1);
+          if (!input.startsWith("{") || !input.includes('"file_path":')) continue;
+          try {
+            const recorded = JSON.parse(input).file_path;
+            if (typeof recorded !== "string" || recorded.length > 4096 || recorded.includes("\0")) continue;
+            const file = this.normalizeClaudeFilePath(recorded);
+            if (file) files.set(file.key, file.path);
+          } catch {}
+        }
+      }
+      this.claudeFilePaths = files;
+    }
+    const suffix = "/" + path.posix.normalize(relativePath.replace(/\\/g, "/"));
+    const lowerSuffix = suffix.toLowerCase();
+    let matched = "";
+    for (const [key, absolute] of this.claudeFilePaths) {
+      if (!key.endsWith(key.startsWith("/") && !key.startsWith("//") ? suffix : lowerSuffix)) continue;
+      if (matched) return null;
+      matched = absolute;
+    }
+    return matched;
+  }
+
+  /** 保留 WSL 路径大小写，并用会话来源确定发行版。 */
+  private normalizeClaudeFilePath(recorded: string): { key: string; path: string } | undefined {
+    const wsl = uncToWsl(recorded.replace(/\//g, "\\"));
+    const raw = (wsl?.wslPath || recorded).replace(/\\/g, "/");
+    if (/^[a-z]:\//i.test(raw) || /^\/\/[^?.\/][^/]*\/[^/]+\//.test(raw)) {
+      const absolute = path.win32.normalize(raw);
+      return { key: absolute.replace(/\\/g, "/").toLowerCase(), path: absolute };
+    }
+    if (!raw.startsWith("/") || raw.startsWith("//")) return;
+    const absolute = path.posix.normalize(raw);
+    if (process.platform !== "win32") return { key: absolute, path: absolute };
+    const mount = /^\/mnt\/([a-z])\/(.+)$/i.exec(absolute);
+    if (mount) return this.normalizeClaudeFilePath(`${mount[1]}:/${mount[2]}`);
+    const distro = wsl?.distro || uncToWsl(this.sourcePath)?.distro;
+    if (distro) return { key: `/${distro.toLowerCase()}${absolute}`, path: wslToUNC(absolute, distro) };
   }
 
   /** 生成全局查询和导航目录；大正文仍留在数据库，页面加载与全局语义解耦。 */
