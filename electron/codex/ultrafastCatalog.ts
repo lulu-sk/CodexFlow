@@ -101,7 +101,10 @@ export function canPatchUltrafastCatalog(config: EffectiveConfig | undefined, ve
       const host = url.hostname.toLowerCase().replace(/\.$/, "");
       if (url.username || url.password || url.href.includes("#") || !["http:", "https:"].includes(url.protocol)) return false;
       if (/(?:^|\.)(?:openai\.com|chatgpt\.com)$/.test(host)) return false;
-      if ((Number(parts[1]) > 0 || Number(parts[2]) >= 173) && url.protocol === "https:" && !url.href.includes("?")) return false;
+      // 自动发现第三方 HTTPS 清单从 Codex CLI 0.174.0-alpha.6 开始。
+      const beforeGatewayDiscovery = /^0\.174\.0-alpha\.[0-5](?:[.+-]|$)/.test(version ?? "");
+      const discoversGatewayCatalog = Number(parts[1]) > 0 || (Number(parts[2]) >= 174 && !beforeGatewayDiscovery);
+      if (discoversGatewayCatalog && url.protocol === "https:" && !url.href.includes("?")) return false;
     } catch {
       return false;
     }
