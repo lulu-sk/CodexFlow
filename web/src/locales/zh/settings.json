@@ -455,12 +455,12 @@
   "historyCache": {
     "title": "历史详情缓存",
     "description": "清理后，首次打开会话时会重建索引。会话原文和导出文件会保留。",
-    "usage": "磁盘占用：{{size}}",
-    "legacy": "其中旧版缓存占用 {{size}}",
+    "usage": "磁盘占用：{size}",
+    "legacy": "其中旧版缓存占用 {size}",
     "clean": "清理历史缓存",
     "cleaning": "正在清理…",
-    "released": "已释放 {{size}}",
-    "inUse": "还有 {{size}} 正在使用，关闭历史详情后会清理。",
+    "released": "已释放 {size}",
+    "inUse": "还有 {size} 正在使用，关闭历史详情后会清理。",
     "finished": "先前正在使用的缓存已清理。",
     "failed": "部分缓存文件无法统计或清理。"
   },
