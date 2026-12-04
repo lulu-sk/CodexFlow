@@ -654,6 +654,59 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it("状态读取失败时显示错误并保留上次列表，刷新成功后恢复", async () => {
+    const previousHost = window.host;
+    let statusFails = true;
+    let entries = [{
+      path: "sample.txt", x: " ", y: "M", staged: false, unstaged: true,
+      untracked: false, ignored: false, renamed: false, deleted: false,
+      statusText: "M", changeListId: "default",
+    }];
+    const call = vi.fn(async ({ action }: { action: string }) => {
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot: "/repo", branch: "main" } };
+      if (action === "status.get") return statusFails
+        ? { ok: false, error: "状态读取超时" }
+        : { ok: true, data: {
+          repoRoot: "/repo", branch: "main", entries, ignoredEntries: [],
+          changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
+        } };
+      if (action === "log.get") return { ok: true, data: { items: [], hasMore: false } };
+      return { ok: false };
+    });
+    window.host = { gitFeature: { call } } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath="/repo" active />); });
+      const refreshButton = host.querySelector<HTMLButtonElement>('button[title="刷新"]')!;
+      const rowSelector = '[data-testid^="commit-node-"][title="sample.txt"]';
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe("状态读取超时");
+      expect(host.textContent).not.toContain("暂无可提交的变更");
+
+      statusFails = false;
+      await act(async () => { refreshButton.click(); });
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(host.querySelector(rowSelector)).not.toBeNull();
+
+      statusFails = true;
+      await act(async () => { refreshButton.click(); });
+      expect(host.querySelector('[role="alert"]')?.textContent).toBe("状态读取超时");
+      expect(host.querySelector(rowSelector)).not.toBeNull();
+
+      statusFails = false;
+      entries = [];
+      await act(async () => { refreshButton.click(); });
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+      expect(host.querySelector(rowSelector)).toBeNull();
+    } finally {
+      await act(async () => root.unmount());
+      host.remove();
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it.each([["drafts", false], ["src", true]] as const)("从 %s 目录打开回滚窗口时只勾选选中的已跟踪文件", async (folder, tracked) => {
     const previousHost = window.host;
     let files = ["src/changed.ts", "sibling.ts", "drafts/new.ts"];

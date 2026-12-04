@@ -2580,6 +2580,7 @@
   "commitTree": {
     "searchPlaceholder": "搜索",
     "loading": "正在刷新变更树",
+    "refreshFailed": "刷新变更失败",
     "empty": "暂无可提交的变更",
     "frozenReason": "当前仓库处于 {{state}} 状态",
     "actions": {
