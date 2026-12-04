@@ -279,6 +279,7 @@
   "worktreeDeleteBlockedByRecycling": "该 worktree 正在合并中，暂不可删除。可打开合并进度查看。",
   "worktreeDeleteInProgress": "该 worktree 正在删除中，请稍候。",
   "worktreeDeleteFailed": "删除 worktree 失败",
+  "worktreeDeletePathUnavailable": "无法确认工作区目录是否已删除。请检查磁盘连接、目录权限和原仓库，再重试。",
   "worktreeDeleteManualCleanupTitle": "目录未能自动清理",
   "worktreeDeleteManualCleanupHint": "请检查剩余内容，再手动清理。",
   "worktreeDeleteManualCleanupDesc": "工作区已解绑，但目录未能完全清理：\n{path}",

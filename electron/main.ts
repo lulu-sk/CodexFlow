@@ -4424,12 +4424,13 @@ ipcMain.handle("gitWorktree.remove", async (_e, args: any) => {
   try {
     const worktreePath = String(args?.worktreePath || "").trim();
     if (!worktreePath) return { ok: false, removedWorktree: false, removedBranch: false, error: "missing worktreePath" };
+    const repoMainPathHint = typeof args?.repoMainPathHint === "string" ? args.repoMainPathHint.trim() : undefined;
     const deleteBranch = args?.deleteBranch === true;
     const forceDeleteBranch = args?.forceDeleteBranch === true;
     const forceRemoveWorktree = args?.forceRemoveWorktree === true;
     const cfg = settings.getSettings() as any;
     const gitPath = String(cfg?.gitWorktree?.gitPath || "").trim() || "git";
-    return await removeWorktreeAsync({ worktreePath, gitPath, deleteBranch, forceDeleteBranch, forceRemoveWorktree });
+    return await removeWorktreeAsync({ worktreePath, repoMainPathHint, gitPath, deleteBranch, forceDeleteBranch, forceRemoveWorktree });
   } catch (e: any) {
     return { ok: false, removedWorktree: false, removedBranch: false, error: String(e?.message || e) };
   }

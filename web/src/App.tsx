@@ -13119,6 +13119,7 @@ export default function CodexFlowManagerUI() {
       } else {
         const res: any = await (window as any).host?.gitWorktree?.remove?.({
           worktreePath: project.winPath,
+          repoMainPathHint: gitInfoByProjectId[project.id]?.mainWorktree,
           deleteBranch: true,
           forceRemoveWorktree: opts?.forceRemoveWorktree === true,
           forceDeleteBranch: opts?.forceDeleteBranch === true,
@@ -13130,6 +13131,10 @@ export default function CodexFlowManagerUI() {
           } : prev));
           setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? { ...prev, open: false, running: false } : prev));
           void refreshGitInfoForProjectIds([project.id]);
+          if (res.missingDirectory) {
+            setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, true));
+            return;
+          }
           try {
             const exists: any = await (window as any).host?.utils?.pathExists?.(project.winPath, true);
             if (exists && exists.ok && exists.exists) {
@@ -13174,6 +13179,13 @@ export default function CodexFlowManagerUI() {
           setWorktreeInUsePath(project.winPath);
           return;
         }
+        if (res?.error === "WORKTREE_PATH_UNAVAILABLE") {
+          const error = t("projects:worktreeDeletePathUnavailable", "无法确认工作区目录是否已删除。请检查磁盘连接、目录权限和原仓库，再重试。") as string;
+          setWorktreeDeleteDialog((prev) => prev.open && prev.projectId === pid ? {
+            ...prev, running: false, progress: undefined, needsForceRemoveWorktree: false, needsForceDeleteBranch: false, error,
+          } : prev);
+          return;
+        }
         throw new Error(res?.error || "delete failed");
       }
     } catch (e: any) {
@@ -13186,7 +13198,7 @@ export default function CodexFlowManagerUI() {
     } finally {
       setWorktreeDeleteInFlight(project.id, false);
     }
-  }, [refreshGitInfoForProjectIds, resolveWorktreePostSetupOwnerProject, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
+  }, [gitInfoByProjectId, refreshGitInfoForProjectIds, resolveWorktreePostSetupOwnerProject, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
 
 	  /**
 	   * 若当前项目满足“worktree 自动提交”条件，则将一次自动提交加入队列（同一项目串行执行，避免 git lock 冲突）。

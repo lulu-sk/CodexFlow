@@ -279,6 +279,7 @@
   "worktreeDeleteBlockedByRecycling": "This worktree is merging and can't be deleted. Open merge progress to inspect.",
   "worktreeDeleteInProgress": "This worktree is being deleted. Please wait.",
   "worktreeDeleteFailed": "Failed to delete worktree",
+  "worktreeDeletePathUnavailable": "Could not confirm that the worktree directory was deleted. Check the drive connection, directory permissions, and original repository, then try again.",
   "worktreeDeleteManualCleanupTitle": "Directory could not be cleaned up automatically",
   "worktreeDeleteManualCleanupHint": "Review the remaining contents before deleting the directory manually.",
   "worktreeDeleteManualCleanupDesc": "The worktree was detached, but the directory could not be fully removed:\n{path}",
