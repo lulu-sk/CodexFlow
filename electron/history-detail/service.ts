@@ -330,11 +330,11 @@ export class HistoryDetailService {
     finally { this.jobs.delete(`${owner}:${args.requestId}`); }
   }
 
-  /** 只在调用窗口打开的历史索引内解析相对文件引用。 */
-  async resolveFileReference(owner: number, token: string, relativePath: string): Promise<string | null> {
+  /** 只在调用窗口打开的历史索引内列出工具记录中的同名路径。 */
+  async findFileReferences(owner: number, token: string, relativePaths: string[]): Promise<string[][]> {
     const { snapshot } = this.handle(owner, token);
     if (snapshot.staleReason) throw new Error(snapshot.staleReason);
-    return this.reader.call("resolveFileReference", { token, relativePath });
+    return this.reader.call("findFileReferences", { token, relativePaths });
   }
 
   /** 用户取消或切换会话时只取消归属于该窗口的请求。 */

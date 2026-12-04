@@ -32,3 +32,17 @@ export const DETAIL_MAX_PAGE_BYTES = 16 * 1024 * 1024;
 export const DETAIL_MAX_CATALOGUE_BYTES = 32 * 1024 * 1024;
 export const DETAIL_INDEX_BYTES = 256 * 1024 * 1024;
 export const DETAIL_LARGE_INDEX_BYTES = 2 * DETAIL_INDEX_BYTES;
+
+/** 历史正文相对引用的批量查找条件，目录提示来自同一条回复。 */
+export type HistoryPathRequest = { path: string; hints: string[] };
+/** 唯一确认存在的本地目标。 */
+export type HistoryPathTarget = { path: string; directory: boolean };
+/** undefined 表示现有线索没有命中，可以单独查询 Git。 */
+export type HistoryPathResult = HistoryPathTarget | null | undefined;
+
+/** 相对引用只包含普通路径段，避免将协议、盘符或父级跳转当成本地文件。 */
+export function isHistoryRelativePath(value: string): boolean {
+  return value.length <= 4096
+    && /^[\p{L}\p{M}\p{N}_.@%+#() -]+(?:[\\/][\p{L}\p{M}\p{N}_.@%+#() -]+)*[\\/]?$/u.test(value)
+    && !value.split(/[\\/]/).some((part) => part && /^[. ]+$/.test(part));
+}

@@ -59,11 +59,14 @@ describe("历史正文索引兼容", () => {
     const read = { type: "tool_use", id: "tool-read", name: "Read", input: { file_path: "/workspace/project/image.png" } };
     /** 使用独立仓库内相同的相对文件名模拟跨项目工具调用。 */
     const edit = (filePath: string) => ({ type: "tool_use", name: "Edit", input: { file_path: filePath } });
-    const firstPath = "C:\\workspace\\other\\src\\styles.css";
-    const secondPath = "D:\\workspace\\other\\src\\styles.css";
+    const workspace = await fs.mkdtemp(path.join(os.tmpdir(), "history-reference-test-"));
+    directories.push(workspace);
+    const firstPath = path.join(workspace, "first", "src", "styles.css");
+    const secondPath = path.join(workspace, "second", "src", "styles.css");
+    const stalePath = path.join(workspace, "old", "src", "styles.css");
     const image = { type: "image", source: { type: "base64", media_type: "image/png", data: PNG } };
     const fixtures = [
-      [record("user", "用户 needle"), record("assistant", [text("答复 needle"), { type: "thinking", thinking: "思考 needle" }, read, edit(firstPath), edit(firstPath.toLowerCase())]),
+      [record("user", "用户 needle"), record("assistant", [text("答复 needle"), { type: "thinking", thinking: "思考 needle" }, read, edit(stalePath), edit(firstPath), edit(firstPath.replace(/\\/g, "/"))]),
         record("user", [{ type: "tool_result", tool_use_id: read.id, content: [text("工具 needle"), image] }])],
       [record("user", [text("带上下文的问题")]), { type: "api-request-v2", message: { role: "assistant", content: "重复记录" } },
         record("assistant", [text("中文及换行\nneedle needle"), edit(secondPath)]), record("user", [text("尾部问题 needle")])],
@@ -99,8 +102,11 @@ describe("历史正文索引兼容", () => {
       const reopened = new HistoryDetailStore(cache, source, undefined, DETAIL_INDEX_BYTES, "claude");
       stores.push(reopened);
       assert.equal((await reopened.open()).version, snapshot.version);
-      assert.equal(reopened.resolveFileReference("src/styles.css"), [firstPath.toLowerCase(), secondPath, null][index]);
-      assert.equal(reopened.resolveFileReference("othersrc/styles.css"), "");
+      // 候选只按工具记录列出，存在性和唯一性由主进程统一判断；同一文件的不同写法只保留一份。
+      const expected = [[stalePath, firstPath], [secondPath], [firstPath, secondPath]][index];
+      assert.deepEqual(await reopened.findFileReferences(["src/styles.css", "styles.css", "src/", "othersrc/styles.css"]), [
+        expected, expected, expected.map((file) => path.dirname(file)), [],
+      ]);
       const picture = pages.flatMap((view) => view.message.content).find((item) => item.type === "image");
       if (!picture) continue;
       assert.match(picture.src!, /^codexflow-history:\/\//);

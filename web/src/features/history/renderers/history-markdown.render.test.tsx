@@ -59,6 +59,17 @@ async function renderHistoryMarkdown(text: string, selector: string, inlinePathB
   return host;
 }
 
+/** 模拟主进程批量查找：表中有的路径返回目标，其余返回 null。 */
+function mockResolvePaths(targets: Record<string, string | { path: string; directory: boolean }>) {
+  return vi.fn(async (args: { items: { path: string }[] }) => ({
+    ok: true,
+    value: args.items.map(({ path }) => {
+      const target = targets[path];
+      return typeof target === "string" ? { path: target, directory: false } : target || null;
+    }),
+  }));
+}
+
 afterEach(() => {
   clearHistoryFindHighlights(document.body);
   act(() => mountedRoot?.unmount());
@@ -144,64 +155,66 @@ describe("HistoryMarkdown 渲染", () => {
     });
   });
 
-  it("将可信项目下的行内相对路径跳到指定行，保留原文且跳过代码块和已有链接", async () => {
+  it("行内相对路径确认存在后才成为链接，跳到指定行并跳过代码块、已有链接和找不到的路径", async () => {
+    const base = resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project");
+    const app = "C:\\workspace\\project\\src\\App.tsx";
+    const resolvePaths = mockResolvePaths({ "src/App.tsx": app });
     const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
-    (window as any).host = { utils: { openPathAtPosition } };
+    (window as any).host = { utils: { openPathAtPosition }, history: { resolvePaths } };
     const text = [
-      "检查 `src/App.tsx:42:3`",
+      "检查 `src/App.tsx:42:3` 和 `src/missing.ts`",
       "[`src/linked.ts`](https://example.test/)",
       "`release/v1.0.0` `origin/main` `@types/node`",
-      "`App.tsx:42` `../src/other.ts` `scripts/run.cmd`",
+      "`../src/other.ts` `tools/run.exe` `node scripts/setup.js`",
       "```text\nsrc/plain.ts\n```",
     ].join("\n\n");
-    const base = resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project");
-    const host = await renderHistoryMarkdown(text, "pre code", base);
+    const host = await renderHistoryMarkdown(text, "a[title]", base);
+    expect(resolvePaths.mock.calls).toEqual([[{ base, token: undefined, items: [{ path: "src/App.tsx", hints: [] }, { path: "src/missing.ts", hints: [] }] }]]);
     const links = host.querySelectorAll("a");
     expect(links).toHaveLength(2);
     expect(links[0].textContent).toBe("src/App.tsx:42:3");
+    expect(links[0].title).toBe(app);
     expect(links[1].querySelector("code")?.textContent).toBe("src/linked.ts");
-    expect(openPathAtPosition).not.toHaveBeenCalled();
+    expect(Array.from(host.querySelectorAll("p > code")).map((code) => code.textContent)).toContain("src/missing.ts");
     await act(async () => links[0].click());
-    expect(openPathAtPosition).toHaveBeenCalledWith("C:\\workspace\\project\\src\\App.tsx", {
-      line: 42, column: 3, projectPath: "C:\\workspace\\project",
-    });
+    expect(openPathAtPosition).toHaveBeenCalledWith(app, { line: 42, column: 3, projectPath: "C:\\workspace\\project" });
     act(() => {
       links[0].dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true }));
     });
     expect(document.body.textContent).toContain("history:copyPath");
   });
 
-  it("WSL 项目保留发行版和大小写，文件打不开时显示行内提示", async () => {
+  it("WSL 项目保留发行版和大小写，默认程序打不开时在文件管理器定位", async () => {
     const openPath = vi.fn().mockResolvedValue({ ok: false });
     const showInFolder = vi.fn().mockResolvedValue({ ok: true });
-    const alert = vi.spyOn(window, "alert");
-    (window as any).host = { utils: { openPath, showInFolder } };
     const root = "\\\\wsl.localhost\\TestDistro\\home\\Workspace#demo%23";
     const dirKey = "/home/workspace#demo%23";
+    const resolvePaths = mockResolvePaths({ "src/main.ts": root + "\\src\\main.ts" });
+    (window as any).host = { utils: { openPath, showInFolder }, history: { resolvePaths } };
     const base = resolveHistoryInlinePathBase(root, dirKey, "\\\\wsl$\\TestDistro\\history\\session.jsonl");
     expect(resolveHistoryInlinePathBase(root, dirKey, "\\\\wsl$\\OtherDistro\\history\\session.jsonl")).toBeUndefined();
     expect(resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project/nested")).toBeUndefined();
     expect(resolveHistoryInlinePathBase("\\\\wsl.localhost\\TestDistro\\mnt\\c\\Workspace", "/mnt/c/workspace", "\\\\wsl$\\TestDistro\\history\\session.jsonl"))
       .toBe("C:\\Workspace");
     const host = await renderHistoryMarkdown("`src/main.ts`", "a", base);
+    expect(resolvePaths).toHaveBeenCalledWith(expect.objectContaining({ base: root }));
     await act(async () => host.querySelector("a")?.click());
     expect(openPath).toHaveBeenCalledWith(root + "\\src\\main.ts");
-    expect(showInFolder).not.toHaveBeenCalled();
-    expect(host.querySelector('[role="status"]')?.textContent).toBe("history:cannotOpenDefault");
-    expect(alert).not.toHaveBeenCalled();
+    expect(showInFolder).toHaveBeenCalledWith(root + "\\src\\main.ts");
+    expect(host.querySelector('[role="status"]')).toBeNull();
   });
 
-  it("Claude 的跨项目相对引用用同一个实际文件打开、定位和复制", async () => {
+  it("Claude 的跨项目相对引用用主进程确认的同一个文件打开、定位和复制", async () => {
     const target = "D:\\workspace\\other\\src\\styles.css";
-    const detailResolveFile = vi.fn().mockResolvedValue({ ok: true, value: target });
-    const pathExists = vi.fn().mockResolvedValue({ ok: true, isFile: true });
+    const resolvePaths = mockResolvePaths({ "src/styles.css": target });
     const showInFolder = vi.fn().mockResolvedValue({ ok: true });
     const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
     const copyFileContents = vi.fn().mockResolvedValue({ ok: true });
-    (window as any).host = { history: { detailResolveFile }, utils: { pathExists, showInFolder, openPathAtPosition, copyFileContents } };
+    (window as any).host = { history: { resolvePaths }, utils: { showInFolder, openPathAtPosition, copyFileContents } };
     const host = await renderHistoryMarkdown("`src/styles.css:23`", "a", "C:\\workspace\\project", "claude-token");
+    expect(resolvePaths).toHaveBeenCalledWith({ base: "C:\\workspace\\project", token: "claude-token", items: [{ path: "src/styles.css", hints: [] }] });
     const link = host.querySelector("a")!;
-    expect(detailResolveFile).not.toHaveBeenCalled();
+    expect(link.title).toBe(target);
     await act(async () => link.click());
     expect(openPathAtPosition).toHaveBeenCalledWith(target, expect.objectContaining({ line: 23 }));
     for (const [action, method] of [["history:openInFileExplorer", showInFolder], ["history:copyFileContents", copyFileContents]] as const) {
@@ -210,8 +223,104 @@ describe("HistoryMarkdown 渲染", () => {
       await act(async () => button?.click());
       expect(method).toHaveBeenCalledWith(target);
     }
-    expect(detailResolveFile).toHaveBeenLastCalledWith({ token: "claude-token", relativePath: "src/styles.css" });
-    expect(pathExists).toHaveBeenLastCalledWith(target);
+    expect(resolvePaths).toHaveBeenCalledTimes(1);
+  });
+
+  it("同一条回复的目录随引用一起查询，找不到的相对路径和显式链接只显示文字", async () => {
+    const base = "C:\\workspace\\project";
+    const output = base + "\\Client\\Library\\Validation";
+    const targets = {
+      "Client/Library/Validation/": { path: output, directory: true },
+      "Demo/验收 视频.mp4": output + "\\Demo\\验收 视频.mp4",
+      "Demo/实现#预览.html": output + "\\Demo\\实现#预览.html",
+      "Tools/Generate/": { path: output + "\\Tools\\Generate", directory: true },
+      "Build.cs": output + "\\Tools\\Generate\\Build.cs",
+      "README.md": base + "\\README.md",
+    };
+    const resolvePaths = mockResolvePaths(targets);
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { openPath, openPathAtPosition }, history: { resolvePaths } };
+    const body = [
+      "位置在 `Client/Library/Validation/` 下",
+      "- `Demo/验收 视频.mp4`",
+      "- [查看文档](Demo/实现%23预览.html)",
+      "- `Tools/Generate/`",
+      "- `Build.cs`",
+      "- [说明](README.md:12:3)",
+      "- `Demo/missing.mp4`",
+      "- [旧文档](Demo/gone.html)",
+    ].join("\n");
+    const host = await renderHistoryMarkdown(body, 'a[title$="README.md"]', base, "claude-token");
+    const hints = ["Client/Library/Validation/", "Tools/Generate/"];
+    expect(resolvePaths).toHaveBeenCalledTimes(1);
+    expect(resolvePaths.mock.calls[0][0].items).toEqual([...Object.keys(targets), "Demo/missing.mp4", "Demo/gone.html"].map((path) => ({ path, hints })));
+    const links = Array.from(host.querySelectorAll("a"));
+    expect(links).toHaveLength(6);
+    expect(host.textContent).toContain("Demo/missing.mp4");
+    expect(host.textContent).toContain("旧文档");
+    for (const link of links) await act(async () => link.click());
+    expect(openPath.mock.calls.flat()).toEqual([
+      output, output + "\\Demo\\验收 视频.mp4", output + "\\Demo\\实现#预览.html", output + "\\Tools\\Generate", output + "\\Tools\\Generate\\Build.cs",
+    ]);
+    expect(openPathAtPosition).toHaveBeenCalledWith(base + "\\README.md", expect.objectContaining({ line: 12, column: 3 }));
+    expect(links.every((link) => link.querySelector("svg"))).toBe(true);
+    expect(links[0].querySelector(".lucide-folder")).not.toBeNull();
+  });
+
+  it("相对脚本只交给编辑器，失败后在文件管理器定位，显式程序链接也只定位", async () => {
+    const base = "C:\\workspace\\project";
+    const resolvePaths = mockResolvePaths({ "scripts/start.cmd": base + "\\scripts\\start.cmd", "tools/demo.exe": base + "\\tools\\demo.exe" });
+    const openPath = vi.fn();
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: false });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { openPath, openPathAtPosition, showInFolder }, history: { resolvePaths } };
+    const host = await renderHistoryMarkdown("`scripts/start.cmd`\n\n[程序](tools/demo.exe)", 'a[title$="demo.exe"]', base);
+    for (const link of Array.from(host.querySelectorAll("a"))) await act(async () => link.click());
+    expect(openPath).not.toHaveBeenCalled();
+    expect(openPathAtPosition.mock.calls).toEqual([[base + "\\scripts\\start.cmd", expect.objectContaining({ line: 1, editorOnly: true })]]);
+    expect(showInFolder.mock.calls.flat()).toEqual([base + "\\scripts\\start.cmd", base + "\\tools\\demo.exe"]);
+  });
+
+  it("只用正文里的目录提示，代码块、外链标签和缩进示例里的目录不参与查找", async () => {
+    const base = "C:\\workspace\\project";
+    const resolvePaths = mockResolvePaths({ "Program.ts": base + "\\Artifacts\\Program.ts" });
+    (window as any).host = { history: { resolvePaths } };
+    const body = [
+      "输出在 [产物目录][directory]，文件为 `Program.ts`。",
+      "[`Remote/`](https://example.test/)",
+      "~~~text\n示例 `Wrong/`\n~~~",
+      "    缩进示例 `AlsoWrong/`",
+      "[directory]: Artifacts/",
+    ].join("\n\n");
+    await renderHistoryMarkdown(body, 'a[title$="Program.ts"]', base);
+    expect(resolvePaths.mock.calls[0][0].items).toContainEqual({ path: "Program.ts", hints: ["Artifacts/"] });
+  });
+
+  it("已有目标立即显示，Git 等待期间只继续查没有任何候选的引用", async () => {
+    const base = "C:\\workspace\\project";
+    let finishGit!: (value: unknown) => void;
+    const git = new Promise((resolve) => { finishGit = resolve; });
+    const resolvePaths = vi.fn().mockResolvedValueOnce({
+      ok: true,
+      value: [{ path: base + "\\README.md", directory: false }, undefined, null],
+    }).mockReturnValueOnce(git);
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderHistoryMarkdown("`README.md` `App.tsx` `ambiguous.ts`", 'a[title$="README.md"]', base);
+    expect(resolvePaths.mock.calls[1]).toEqual([{ base, trackedOnly: true, items: [{ path: "App.tsx", hints: [] }] }]);
+    expect(host.querySelectorAll("a")).toHaveLength(1);
+    await act(async () => finishGit({ ok: true, value: [{ path: base + "\\src\\App.tsx", directory: false }] }));
+    expect(Array.from(host.querySelectorAll("a"), (link) => link.textContent)).toEqual(["README.md", "App.tsx"]);
+  });
+
+  it("主进程查询失败时相对路径保持文字", async () => {
+    const resolvePaths = vi.fn().mockResolvedValue({ ok: false, error: "历史服务会话已释放" });
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderHistoryMarkdown("`src/main.ts`\n\n```\nvalue\n```", "pre code", "C:\\workspace\\project", "claude-token");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(resolvePaths).toHaveBeenCalledTimes(1);
+    expect(host.querySelector("a")).toBeNull();
+    expect(host.querySelector("p code")?.textContent).toBe("src/main.ts");
   });
 
   it("文件行范围链接跳到起始行，缺少可信目录时保留行内路径原样", async () => {

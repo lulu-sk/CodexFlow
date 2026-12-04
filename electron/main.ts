@@ -20,6 +20,8 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import type { Project } from "./projects.fast";
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
+import { isHistoryRelativePath } from "./history-detail/contracts";
+import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { selectCurrentHistorySummaries } from "./codexRollout";
@@ -5414,12 +5416,19 @@ ipcMain.handle("history.detailPage", (event, args) => historyDetailReply(async (
   if (typeof args?.token !== "string" || typeof args.queryId !== "string" || typeof args.requestId !== "string" || args.requestId.length > 128) throw new Error("历史正文页参数无效");
   return getHistoryDetailService().page(event.sender.id, args);
 }));
-ipcMain.handle("history.detailResolveFile", (event, args) => historyDetailReply(async () => {
-  const relativePath = args?.relativePath;
-  if (typeof args?.token !== "string" || typeof relativePath !== "string" || relativePath.length > 4096
-    || !/^(?:[\p{L}\p{N}_.@-]+[\\/])+[\p{L}\p{N}_.@-]+\.[a-z][a-z0-9]*$/iu.test(relativePath)
-    || relativePath.split(/[\\/]/).includes("..")) throw new Error("历史文件引用参数无效");
-  return getHistoryDetailService().resolveFileReference(event.sender.id, args.token, relativePath);
+ipcMain.handle("history.resolvePaths", (event, args) => historyDetailReply(async () => {
+  const { base, token, items, trackedOnly } = args || {};
+  if (typeof base !== "string" || base.length > 4096 || !path.isAbsolute(base) || (token !== undefined && typeof token !== "string")
+    || (trackedOnly !== undefined && typeof trackedOnly !== "boolean")
+    || !Array.isArray(items) || items.length > 200 || items.some((item: any) => typeof item?.path !== "string" || !isHistoryRelativePath(item.path)
+      || !Array.isArray(item.hints) || item.hints.length > 8 || item.hints.some((hint: unknown) => typeof hint !== "string" || !isHistoryRelativePath(hint) || !/[\\/]$/.test(hint))))
+    throw new Error("历史文件引用参数无效");
+  const cfg = settings.getSettings() as any;
+  return resolveHistoryRelativePaths(base, items.map((item: any) => ({ path: item.path, hints: item.hints })), {
+    trackedOnly,
+    findRecorded: token && !trackedOnly ? (relativePaths) => getHistoryDetailService().findFileReferences(event.sender.id, token, relativePaths) : undefined,
+    gitPath: String(cfg?.gitWorktree?.gitPath || "").trim() || "git",
+  });
 }));
 ipcMain.handle("history.detailOutput", (event, args) => historyDetailReply(async () => {
   if (typeof args?.token !== "string" || !["copy", "export"].includes(args.action) || typeof args.header !== "string" || args.header.length > 65536 || !args.filter || typeof args.filter !== "object") throw new Error("历史完整输出参数无效");
@@ -7224,7 +7233,7 @@ ipcMain.handle('utils.openPath', async (_e, { path: p }: { path: string }) => {
 /**
  * 中文说明：按“文件+行列”打开本地路径，优先尝试编辑器定位能力，失败后回退普通打开。
  */
-ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line?: number; column?: number; projectPath?: string }) => {
+ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line?: number; column?: number; projectPath?: string; editorOnly?: boolean }) => {
   try {
     const p = String(args?.path || "");
     if (!p) throw new Error('invalid path');
@@ -7271,6 +7280,7 @@ ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line
             return { ok: true, fallback: false };
           }
         }
+        if (args.editorOnly === true) continue;
         const err = await shell.openPath(cand);
         if (!err) {
           logIdeOpenTrace(`openPathAtPosition.done ok=1 fallback=${line ? 1 : 0} path="${clampLogValue(cand)}"`);
