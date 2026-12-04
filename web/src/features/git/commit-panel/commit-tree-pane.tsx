@@ -83,6 +83,7 @@ type CommitTreePaneProps = {
   selectedDiffableEntry?: GitStatusEntry | null;
   ignoredLoading: boolean;
   busy?: boolean;
+  refreshError?: string;
   containerRef: React.RefObject<HTMLDivElement>;
   onActivate: () => void;
   onDeleteSelection?: () => void;
@@ -357,6 +358,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
     selectedDiffableEntry,
     ignoredLoading,
     busy,
+    refreshError,
     containerRef,
     onActivate,
     onDeleteSelection,
@@ -642,7 +644,7 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
   return (
     <div
       ref={paneRootRef}
-      className="relative min-h-0 flex-1 overflow-hidden"
+      className="relative flex min-h-0 flex-1 flex-col overflow-hidden"
     >
       {speedSearchOpen ? (
         <div
@@ -688,10 +690,15 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
           />
         </div>
       ) : null}
+      {!busy && refreshError ? (
+        <div role="alert" className="max-h-[50%] shrink-0 overflow-auto whitespace-pre-wrap break-words px-3 py-2 text-xs text-[var(--cf-danger)]">
+          {refreshError}
+        </div>
+      ) : null}
       <div
         ref={virtual.containerRef}
         data-testid="commit-tree-scroll"
-        className="relative min-h-0 h-full overflow-auto cf-scroll-area outline-none"
+        className="relative min-h-0 flex-1 overflow-auto cf-scroll-area outline-none"
         aria-busy={busy || undefined}
         tabIndex={0}
         onFocus={onActivate}
@@ -829,9 +836,11 @@ export function CommitTreePane(props: CommitTreePaneProps): React.ReactElement {
             {gt("commitTree.loading", "正在刷新变更树")}
           </div>
         ) : renderRows.length === 0 ? (
-          <div className="cf-git-empty-panel flex h-full items-center justify-center px-4 text-center text-xs text-[var(--cf-text-secondary)]">
-            {gt("commitTree.empty", "暂无可提交的变更")}
-          </div>
+          refreshError ? null : (
+            <div className="cf-git-empty-panel flex h-full items-center justify-center px-4 text-center text-xs text-[var(--cf-text-secondary)]">
+              {gt("commitTree.empty", "暂无可提交的变更")}
+            </div>
+          )
         ) : (
           <div style={{ height: virtual.totalHeight, position: "relative" }}>
             <div style={{ height: virtual.windowState.top }} />

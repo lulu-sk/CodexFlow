@@ -2143,7 +2143,8 @@ async function getStatusWithChangeListsAsync(ctx: GitFeatureContext, repoRoot: s
   const snapshotState = changeListPlatform.getSnapshotState();
   const defaultCommitAuthor = await resolveDefaultCommitAuthorAsync(ctx, repoRoot);
   const gitCapabilityState = await getGitCapabilityStateAsync(ctx, repoRoot);
-  const res = await runGitExecAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], 12_000);
+  // 索引缺少文件时间缓存时，Git 需要重新检查工作区文件内容。
+  const res = await runGitSpawnAsync(ctx, repoRoot, ["status", "--porcelain=v2", "-z", "--untracked-files=all"], 600_000);
   if (!res.ok) return { ok: false, error: toGitErrorMessage(res, "读取状态失败") };
   const parsed = parseCommitPanelStatusPorcelainV2Z(res.stdout);
   await hydrateCommitPanelConflictStateAsync(ctx, repoRoot, operationState, parsed);

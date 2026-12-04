@@ -2698,6 +2698,7 @@
   "commitTree": {
     "searchPlaceholder": "Search",
     "loading": "Refreshing change tree",
+    "refreshFailed": "Failed to refresh changes",
     "empty": "There are no changes ready to commit",
     "frozenReason": "The current repository is in {{state}}",
     "actions": {

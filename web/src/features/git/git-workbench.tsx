@@ -3396,6 +3396,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   });
   const [ignoredLoading, setIgnoredLoading] = useState<boolean>(false);
   const [commitTreeBusy, setCommitTreeBusy] = useState<boolean>(false);
+  const [commitTreeError, setCommitTreeError] = useState("");
   const [commitTreeResetPending, setCommitTreeResetPending] = useState<boolean>(false);
   const [commitInclusionState, setCommitInclusionState] = useState<CommitInclusionState>(() => createCommitInclusionState());
   const [partialCommitSelectionState, setPartialCommitSelectionState] = useState<PartialCommitSelectionState>(() => createPartialCommitSelectionState());
@@ -6103,6 +6104,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     setIgnoredLoading(false);
     setLoading(false);
     setCommitTreeBusy(false);
+    setCommitTreeError("");
     const snapshot = findLocalGitWorkbenchHotSessionSnapshot(hotSessionTabId, projectScopePath);
     if (snapshot) {
       applyHotSessionSnapshot(snapshot);
@@ -6914,8 +6916,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     try {
       const statusRes = await getStatusAsync(projectScopePath || targetRepoRoot);
       if (refreshScopeRef.current !== refreshScope) return;
-      if (!statusRes.ok || !statusRes.data) return;
+      if (!statusRes.ok || !statusRes.data) {
+        const message = toErrorText(statusRes.error, gt("commitTree.refreshFailed", "刷新变更失败"));
+        if (message) setCommitTreeError(message);
+        return;
+      }
       const statusData = statusRes.data;
+      setCommitTreeError("");
       setStatus(statusData);
       setCommitInclusionState((prev) => syncCommitInclusionState(
         prev,
@@ -6933,7 +6940,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     } finally {
       if (refreshScopeRef.current === refreshScope) setCommitTreeBusy(false);
     }
-  }, [buildCommitInclusionItems, effectiveCommitAllSetting, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, repoRoot, syncCommitInclusionState]);
+  }, [buildCommitInclusionItems, effectiveCommitAllSetting, gt, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, repoRoot, syncCommitInclusionState]);
 
   /**
    * 自动刷新链路的引用轻量刷新入口，只更新分支状态与日志首屏。
@@ -7018,6 +7025,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
           const statusData = statusRes.data;
           // 刷新后的操作需要立即读到新状态，不能等界面渲染后再同步。
           statusRef.current = statusData;
+          setCommitTreeError("");
           setStatus(statusData);
           setCommitInclusionState((prev) => syncCommitInclusionState(
             prev,
@@ -7033,9 +7041,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
             setIgnoredEntries([]);
           }
         } else {
-          ignoredRequestSeqRef.current += 1;
-          setIgnoredLoading(false);
-          setIgnoredEntries([]);
+          const message = toErrorText(statusRes.error, gt("commitTree.refreshFailed", "刷新变更失败"));
+          if (message) setCommitTreeError(message);
         }
       } finally {
         if (refreshScopeRef.current === refreshScope) setCommitTreeBusy(false);
@@ -7068,7 +7075,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         setCommitTreeBusy(false);
       }
     }
-  }, [active, buildCommitInclusionItems, effectiveCommitAllSetting, invokeLoadLogAsync, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, refreshWorktreeItemsAsync, repoPath, syncCommitInclusionState]);
+  }, [active, buildCommitInclusionItems, effectiveCommitAllSetting, gt, invokeLoadLogAsync, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, refreshWorktreeItemsAsync, repoPath, syncCommitInclusionState]);
 
   // 同一项目跨渲染保留控制器；切换项目时新建队列，避免新仓库等待旧仓库的慢请求。
   const invokeRefreshAllTaskAsync = useLatestAsyncRunner(runRefreshAllTaskAsync);
@@ -10175,6 +10182,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setError(toErrorText(res.error, gt("workbench.rollbackViewer.refreshFailed", "刷新可回滚更改失败")));
       return;
     }
+    setCommitTreeError("");
     setStatus(res.data);
     const nextEntries = buildScopedRollbackEntries(rollbackViewerState.scope, res.data.entries || []);
     const allowedPaths = new Set(nextEntries.map((entry) => entry.path).filter(Boolean));
@@ -15966,6 +15974,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
               selectedDiffableEntry={selectedLeadCommitEntry}
               ignoredLoading={ignoredLoading}
               busy={commitTreeBusy}
+              refreshError={commitTreeError}
               containerRef={commitTreeContainerRef}
               onActivate={() => setActiveSelectionScope("commit")}
               onDeleteSelection={active && !menu && commitSelectionContext.canDelete
