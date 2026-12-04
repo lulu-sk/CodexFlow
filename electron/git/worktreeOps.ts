@@ -157,6 +157,8 @@ export type RecycleWorktreeResult =
 export type RemoveWorktreeRequest = {
   worktreePath: string;
   gitPath?: string;
+  /** 侧栏已知的主工作树，仅在目标目录消失时用于核对登记。 */
+  repoMainPathHint?: string;
   /** 是否同时删除对应的 worktree 分支 */
   deleteBranch?: boolean;
   /** 当分支未合并时是否强制删除 */
@@ -176,6 +178,7 @@ export type RemoveWorktreeResult = {
   ok: boolean;
   removedWorktree: boolean;
   removedBranch: boolean;
+  missingDirectory?: boolean;
   /** 未合并分支需要强确认 */
   needsForceDeleteBranch?: boolean;
   /** worktree 不干净需要强确认 */
@@ -1902,6 +1905,24 @@ async function cleanWorktreeDirectoryRemainderAsync(dir: string, expectedIdentit
   if (await readWorktreeDirectoryIdentityAsync(dir) === identity) await fsp.rmdir(dir).catch(() => {});
 }
 
+/** 检查目录是否存在，只有能打开父目录时才把 ENOENT 当作工作树已消失。 */
+async function inspectWorktreeRemovalPathAsync(dir: string): Promise<"present" | "missing" | "unavailable"> {
+  let missing = false;
+  try {
+    await fsp.lstat(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unavailable";
+    missing = true;
+  }
+  try {
+    const handle = await fsp.opendir(missing ? path.dirname(dir) : dir);
+    await handle.close();
+    return missing ? "missing" : "present";
+  } catch {
+    return "unavailable";
+  }
+}
+
 /**
  * 删除 worktree（git worktree remove）并按需删除分支（未合并需强确认）。
  */
@@ -1926,7 +1947,28 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     const gitPath = req.gitPath;
     const meta = !req.repoRoot || req.deleteBranch ? getWorktreeMeta(wt) : null;
     const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
-    if (!linked.ok) return { ok: false, removedWorktree: false, removedBranch: false, error: linked.error };
+    if (!linked.ok) {
+      const failure = { ok: false, removedWorktree: false, removedBranch: false, error: linked.error };
+      if (panelRepoKey) return failure;
+      const directory = await inspectWorktreeRemovalPathAsync(wt);
+      if (directory === "present") return failure;
+      const unavailable = { ...failure, error: "WORKTREE_PATH_UNAVAILABLE" };
+      if (directory !== "missing") return unavailable;
+
+      const repoDir = toFsPathAbs(req.repoMainPathHint || meta?.repoMainPath || "");
+      if (!repoDir || toFsPathKey(repoDir) === key) return unavailable;
+      const repo = await readWorktreeListSnapshotAsync({ dir: repoDir, gitPath, timeoutMs: 12_000 });
+      if (!repo.ok || !repo.snapshot.mainWorktree || toFsPathKey(repo.snapshot.mainWorktree) === key) return unavailable;
+      const entry = repo.snapshot.worktrees.slice(1).find((item) => toFsPathKey(path.resolve(repo.snapshot.repoRoot, item.worktree)) === key);
+      if (await inspectWorktreeRemovalPathAsync(wt) !== "missing") return unavailable;
+      if (entry) {
+        // 只解绑目标，并让 Git 自己保护锁定或重新出现且有改动的工作树。
+        const rm = await execGitAsync({ gitPath, argv: ["-C", repoDir, "worktree", "remove", "--", wt], timeoutMs: 12_000 });
+        if (!rm.ok) return { ...failure, error: rm.error || rm.stderr.trim() || "git worktree remove failed" };
+      }
+      try { deleteWorktreeMeta(wt); } catch {}
+      return { ok: true, removedWorktree: true, removedBranch: false, missingDirectory: true };
+    }
     if (panelRepoKey && !linked.snapshot.worktrees.some((entry) => toFsPathKey(entry.worktree) === panelRepoKey)) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: "目标工作树不属于当前仓库，请刷新后重试" };
     }

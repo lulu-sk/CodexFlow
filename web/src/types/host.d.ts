@@ -792,7 +792,7 @@ export interface GitWorktreeAPI {
   resolveForkPoint(args: { worktreePath: string; baseBranch: string; wtBranch: string }): Promise<ResolveWorktreeForkPointResult>;
   searchForkPointCommits(args: { worktreePath: string; wtBranch: string; query?: string; limit?: number }): Promise<{ ok: boolean; items?: GitCommitSummary[]; error?: string }>;
   validateForkPointRef(args: { worktreePath: string; wtBranch: string; ref: string }): Promise<{ ok: boolean; commit?: GitCommitSummary; error?: string }>;
-  remove(args: { worktreePath: string; deleteBranch?: boolean; forceDeleteBranch?: boolean; forceRemoveWorktree?: boolean }): Promise<any>;
+  remove(args: { worktreePath: string; repoMainPathHint?: string; deleteBranch?: boolean; forceDeleteBranch?: boolean; forceRemoveWorktree?: boolean }): Promise<any>;
   inspectDirectoryUse(dir: string): Promise<WorktreeDirectoryUse | null>;
   openDirectoryUseTool(tool: "taskManager" | "resourceMonitor"): Promise<{ ok: boolean }>;
   reset(args: { worktreePath: string; targetRef?: string; force?: boolean }): Promise<ResetWorktreeResult>;

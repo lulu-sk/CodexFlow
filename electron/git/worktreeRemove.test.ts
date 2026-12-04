@@ -98,6 +98,68 @@ afterEach(async () => {
 });
 
 describe("removeWorktreeAsync（删除预检与兜底）", () => {
+  it.each([true, false])("目录已消失时仅清理目标并保留分支（仍登记：%s）", async (registered) => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-missing-");
+    const other = path.join(fixture.wtParent, "other");
+    try {
+      await git(fixture.repo, ["worktree", "add", "-b", "other", other, "main"]);
+      await fsp.rm(other, { recursive: true });
+      if (registered) {
+        setWorktreeMeta(fixture.wtDir, { repoMainPath: fixture.repo, baseBranch: "main", wtBranch: "wt", createdAt: Date.now() });
+        await fsp.rm(fixture.wtDir, { recursive: true });
+      } else {
+        await git(fixture.repo, ["worktree", "remove", fixture.wtDir]);
+      }
+
+      const result = await removeWorktreeAsync({
+        worktreePath: fixture.wtDir,
+        repoMainPathHint: registered ? undefined : fixture.repo,
+        deleteBranch: true,
+        forceDeleteBranch: true,
+        forceRemoveWorktree: true,
+      });
+      expect(result).toEqual({ ok: true, removedWorktree: true, removedBranch: false, missingDirectory: true });
+      const worktrees = await git(fixture.repo, ["worktree", "list", "--porcelain"]);
+      expect(worktrees).not.toContain("branch refs/heads/wt");
+      expect(worktrees).toContain("branch refs/heads/other");
+      expect((await git(fixture.repo, ["branch", "--list", "wt"])).trim()).toBe("wt");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("父目录暂不可访问时保留登记，原路径恢复后仍可读取文件", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-unavailable-");
+    const movedParent = `${fixture.wtParent}-moved`;
+    try {
+      await fsp.rename(fixture.wtParent, movedParent);
+      try {
+        expect(await removeWorktreeAsync({ worktreePath: fixture.wtDir, repoMainPathHint: fixture.repo, deleteBranch: true }))
+          .toEqual({ ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_PATH_UNAVAILABLE" });
+        expect(await git(fixture.repo, ["worktree", "list", "--porcelain"])).toContain("branch refs/heads/wt");
+      } finally {
+        await fsp.rename(movedParent, fixture.wtParent);
+      }
+      expect(await fsp.readFile(path.join(fixture.wtDir, "a.txt"), "utf8")).toBe("A\n");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("目录消失时仍保留 Git 锁定的工作树登记", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-locked-");
+    try {
+      await git(fixture.repo, ["worktree", "lock", "--reason", "portable drive", fixture.wtDir]);
+      await fsp.rm(fixture.wtDir, { recursive: true });
+      expect(await removeWorktreeAsync({ worktreePath: fixture.wtDir, repoMainPathHint: fixture.repo, forceRemoveWorktree: true }))
+        .toMatchObject({ ok: false, removedWorktree: false, removedBranch: false });
+      expect(await git(fixture.repo, ["worktree", "list", "--porcelain"])).toContain("locked portable drive");
+      expect((await git(fixture.repo, ["for-each-ref", "--format=%(refname)", "refs/heads/wt"])).trim()).toBe("refs/heads/wt");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
   it("目录被占用时保留工作区和分支，释放后可以删除", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-in-use-");
     const request = { worktreePath: fixture.wtDir, deleteBranch: true, forceRemoveWorktree: true };
