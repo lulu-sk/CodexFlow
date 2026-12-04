@@ -31,7 +31,8 @@ const SCHEMA = 13;
 export class HistoryDetailStore {
   private db: Database;
   private messages: Message[] = [];
-  private claudeFilePaths?: Map<string, string>;
+  private claudeFilePaths?: Promise<Map<string, string>>;
+  private closed = false;
   private queries = new Map<string, { views: any[]; result: DetailQueryResult }>();
   private localResources = new Map<string, LocalImageLocator>();
   private metadata!: Omit<DetailSnapshot, "token">;
@@ -428,36 +429,61 @@ export class HistoryDetailStore {
     }
   }
 
-  /** 查找会话工具记录里的唯一绝对路径，空串代表没有记录，null 代表存在歧义。 */
-  resolveFileReference(relativePath: string): string | null {
-    if (this.provider !== "claude") return "";
-    if (!this.claudeFilePaths) {
-      const files = new Map<string, string>();
-      for (const message of this.messages) {
-        for (const item of message.content) {
-          if (item.type !== "tool_call") continue;
-          const text = item.text;
-          const input = text.slice(text.indexOf("\n") + 1);
-          if (!input.startsWith("{") || !input.includes('"file_path":')) continue;
-          try {
-            const recorded = JSON.parse(input).file_path;
-            if (typeof recorded !== "string" || recorded.length > 4096 || recorded.includes("\0")) continue;
-            const file = this.normalizeClaudeFilePath(recorded);
-            if (file) files.set(file.key, file.path);
-          } catch {}
-        }
+  /** 批量匹配现有工具记录，耗时较长时让正文查询和分页先处理。 */
+  async findFileReferences(relativePaths: string[]): Promise<string[][]> {
+    if (this.provider !== "claude" || !relativePaths.length) return relativePaths.map(() => []);
+    const files = await (this.claudeFilePaths ??= this.collectClaudeFilePaths());
+    const results: string[][] = [];
+    let nextYield = performance.now() + 8;
+    for (const relativePath of relativePaths) {
+      const suffix = "/" + relativePath.replace(/\\/g, "/").replace(/\/$/, "");
+      const lowerSuffix = suffix.toLowerCase();
+      const targets = new Map<string, string>();
+      for (const [key, absolute] of files) {
+        const ending = key.startsWith("/") && !key.startsWith("//") ? suffix : lowerSuffix;
+        // 记录的文件本身或其上级目录都可能是引用目标。
+        const index = key.endsWith(ending) ? key.length - ending.length : key.lastIndexOf(ending + "/");
+        if (index < 0) continue;
+        const end = index + ending.length;
+        targets.set(key.slice(0, end), absolute.slice(0, absolute.length - key.length + end));
       }
-      this.claudeFilePaths = files;
+      results.push([...targets.values()]);
+      if (performance.now() < nextYield) continue;
+      await this.yieldFileReferenceLookup();
+      nextYield = performance.now() + 8;
     }
-    const suffix = "/" + path.posix.normalize(relativePath.replace(/\\/g, "/"));
-    const lowerSuffix = suffix.toLowerCase();
-    let matched = "";
-    for (const [key, absolute] of this.claudeFilePaths) {
-      if (!key.endsWith(key.startsWith("/") && !key.startsWith("//") ? suffix : lowerSuffix)) continue;
-      if (matched) return null;
-      matched = absolute;
+    return results;
+  }
+
+  /** 仅在首次查链接时读取现有工具正文，同时给分页留下处理机会。 */
+  private async collectClaudeFilePaths(): Promise<Map<string, string>> {
+    const files = new Map<string, string>();
+    let nextYield = performance.now() + 8;
+    for (const message of this.messages) {
+      if (performance.now() >= nextYield) {
+        await this.yieldFileReferenceLookup();
+        nextYield = performance.now() + 8;
+      }
+      for (const item of message.content) {
+        if (item.type !== "tool_call") continue;
+        const text = item.text;
+        const input = text.slice(text.indexOf("\n") + 1);
+        if (!input.startsWith("{") || !input.includes('"file_path":')) continue;
+        try {
+          const recorded = JSON.parse(input).file_path;
+          if (typeof recorded !== "string" || recorded.length > 4096 || recorded.includes("\0")) continue;
+          const file = this.normalizeClaudeFilePath(recorded);
+          if (file) files.set(file.key, file.path);
+        } catch {}
+      }
     }
-    return matched;
+    return files;
+  }
+
+  /** 切换会话后停止读取已经释放的正文。 */
+  private async yieldFileReferenceLookup(): Promise<void> {
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    if (this.closed) throw new Error("历史服务会话已释放");
   }
 
   /** 保留 WSL 路径大小写，并用会话来源确定发行版。 */
@@ -572,7 +598,7 @@ export class HistoryDetailStore {
   }
 
   /** 释放查询、正文访问器及数据库连接。 */
-  close(): void { this.queries.clear(); this.localResources.clear(); this.messages = []; this.db.close(); }
+  close(): void { this.closed = true; this.queries.clear(); this.localResources.clear(); this.messages = []; this.db.close(); }
 }
 
 /** 未命中时交回主进程决定是否写入恢复、建库或保留旧版本。 */

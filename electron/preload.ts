@@ -730,7 +730,8 @@ contextBridge.exposeInMainWorld('host', {
     detailQuery: (args: unknown) => ipcRenderer.invoke("history.detailQuery", args),
     /** 读取当前窗口所需的完整消息。 */
     detailPage: (args: unknown) => ipcRenderer.invoke("history.detailPage", args),
-    detailResolveFile: (args: unknown) => ipcRenderer.invoke("history.detailResolveFile", args),
+    /** 批量确认历史正文相对引用的唯一本地目标。 */
+    resolvePaths: (args: unknown) => ipcRenderer.invoke("history.resolvePaths", args),
     /** 完整复制或导出，不经过界面已加载页拼接。 */
     detailOutput: (args: unknown) => ipcRenderer.invoke("history.detailOutput", args),
     /** 取消当前窗口发起的详情请求。 */
@@ -1054,8 +1055,8 @@ contextBridge.exposeInMainWorld('host', {
     openPath: async (p: string) => {
       return await ipcRenderer.invoke('utils.openPath', { path: p });
     },
-    openPathAtPosition: async (p: string, pos?: { line?: number; column?: number; projectPath?: string }) => {
-      return await ipcRenderer.invoke('utils.openPathAtPosition', { path: p, line: pos?.line, column: pos?.column, projectPath: pos?.projectPath });
+    openPathAtPosition: async (p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean }) => {
+      return await ipcRenderer.invoke('utils.openPathAtPosition', { path: p, line: pos?.line, column: pos?.column, projectPath: pos?.projectPath, editorOnly: pos?.editorOnly });
     },
     // 读取项目绑定的 IDE（用于“按项目复用已打开 IDE”跳转策略）。
     getProjectPreferredIde: async (projectPath: string) => {

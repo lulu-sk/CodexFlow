@@ -862,7 +862,8 @@ export interface HistoryAPI {
   onDetailCacheChanged(callback: () => void): () => void;
   detailQuery(args: { token: string; requestId: string; query: import("../../../electron/history-detail/contracts").DetailQuery }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailQueryResult>>;
   detailPage(args: { token: string; queryId: string; indices: number[]; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
-  detailResolveFile(args: { token: string; relativePath: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<string | null>>;
+  /** 批量确认历史正文相对引用，确实未找到时可单独查询 Git。 */
+  resolvePaths(args: { base: string; token?: string; trackedOnly?: boolean; items: import("../../../electron/history-detail/contracts").HistoryPathRequest[] }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").HistoryPathResult[]>>;
   detailOutput(args: { token: string; action: "copy" | "export"; filter: Record<string, boolean>; header: string; filename: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<{ cancelled: boolean }>>;
   detailCancel(args: { requestId: string }): Promise<{ ok: boolean }>;
   detailClose(args: { token: string }): Promise<{ ok: boolean }>;
@@ -1302,7 +1303,7 @@ export interface UtilsAPI {
   showInFolder(p: string): Promise<{ ok: boolean; openedDir?: string; error?: string }>;
   openPath(p: string): Promise<{ ok: boolean; error?: string }>;
   /** 按“文件+行列”定位打开；若编辑器能力不可用则回退为普通打开。 */
-  openPathAtPosition(p: string, pos?: { line?: number; column?: number; projectPath?: string }): Promise<{ ok: boolean; fallback?: boolean; error?: string }>;
+  openPathAtPosition(p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean }): Promise<{ ok: boolean; fallback?: boolean; error?: string }>;
   /** 读取指定项目根目录绑定的 IDE。 */
   getProjectPreferredIde(projectPath: string): Promise<{ ok: boolean; config?: ProjectIdePreference | null; ideId?: ProjectPreferredIde | null; error?: string }>;
   /** 设置或清除指定项目根目录的 IDE 绑定（清除时需显式传入 null）。 */

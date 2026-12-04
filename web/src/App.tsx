@@ -19652,8 +19652,8 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const lastLoadedMessageCountRef = useRef<number | null>(null);
   const selectedSession = useMemo(() => sessions.find((x) => x.id === selectedHistoryId) || null, [sessions, selectedHistoryId]);
   const inlinePathBase = useMemo(
-    () => resolveHistoryInlinePathBase(projectWinPath, selectedSession?.dirKey, selectedSession?.filePath),
-    [projectWinPath, selectedSession?.dirKey, selectedSession?.filePath],
+    () => resolveHistoryInlinePathBase(projectWinPath, selectedSession?.dirKey, selectedSession?.filePath, selectedSession?.providerId === "claude"),
+    [projectWinPath, selectedSession?.dirKey, selectedSession?.filePath, selectedSession?.providerId],
   );
   const selectedLocalSession = useMemo(
     () => localSessions.find((x) => x.id === selectedHistoryId) || null,
@@ -19701,7 +19701,11 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === detailProvider);
   const indexedSource = useIndexedHistorySource(useIndexedHistory, String(selectedSession?.filePath || ""), selectedSessionFingerprint, detailProvider);
   const claudePathToken = detailProvider === "claude" ? indexedSource.snapshot?.token : undefined;
-  const inlinePathContext = useMemo(() => ({ base: inlinePathBase, claudeToken: claudePathToken }), [inlinePathBase, claudePathToken]);
+  const inlinePathContext = useMemo(() => ({
+    // Claude 预览还没有工具记录，等正式会话就绪后再确认相对链接。
+    base: detailProvider === "claude" && !claudePathToken ? undefined : inlinePathBase,
+    claudeToken: claudePathToken,
+  }), [detailProvider, inlinePathBase, claudePathToken]);
   const [indexedBodyVersion, setIndexedBodyVersion] = useState(0);
   const [indexedActionError, setIndexedActionError] = useState("");
   /** 正文页完成后重试高亮与锚点定位，不要求所有页一起挂载。 */

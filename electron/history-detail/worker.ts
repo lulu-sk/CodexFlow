@@ -177,7 +177,7 @@ async function dispatch(command: string, args: any): Promise<any> {
   if (!store) throw new Error("历史服务会话已释放");
   if (command === "query") return store.query(args.query, args.token);
   if (command === "page") return store.page(args.queryId, args.indices, args.token);
-  if (command === "resolveFileReference") return store.resolveFileReference(args.relativePath);
+  if (command === "findFileReferences") return store.findFileReferences(args.relativePaths);
   if (command === "resource") return store.resource(args.id);
   if (command === "text") {
     const output = path.join(args.directory, `${args.requestId}.txt`);
@@ -197,10 +197,24 @@ async function dispatch(command: string, args: any): Promise<any> {
   throw new Error("未知的历史服务请求");
 }
 
+/** 使用相同的进程协议返回正文和路径查询结果。 */
+async function reply(data: any): Promise<void> {
+  try { port.postMessage({ id: data.id, ok: true, value: await dispatch(data.command, data.args) }); }
+  catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error), code });
+  }
+}
+
 port.on("message", ({ data }: any) => {
   if (data.command === "cancel") {
     if (queued.has(data.args.requestId) || activeRequest === data.args.requestId) cancelled.add(data.args.requestId);
     if (activeRequest === data.args.requestId) controllers.get(data.args.token)?.abort();
+    return;
+  }
+  // 路径查询会主动让出执行机会，避免占住正文的串行队列。
+  if (data.command === "findFileReferences") {
+    void reply(data);
     return;
   }
   queued.add(data.id);
@@ -211,11 +225,7 @@ port.on("message", ({ data }: any) => {
       return;
     }
     activeRequest = data.id;
-    try { port.postMessage({ id: data.id, ok: true, value: await dispatch(data.command, data.args) }); }
-    catch (error) {
-      const code = (error as NodeJS.ErrnoException)?.code;
-      port.postMessage({ id: data.id, ok: false, error: String((error as Error)?.message || error), code });
-    }
+    try { await reply(data); }
     finally { cancelled.delete(data.id); activeRequest = ""; }
   });
 });

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import React, { useCallback, useContext, useEffect, useMemo, useState } from "react";
+import React, { startTransition, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import Markdown, { MarkdownHooks, defaultUrlTransform, type ExtraProps, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -9,9 +9,10 @@ import remarkBreaks from "remark-breaks";
 import { rehypePrettyCode } from "rehype-pretty-code";
 import { useTranslation } from "react-i18next";
 import { Code2, ExternalLink, FileCode2, FileText, Folder } from "lucide-react";
-import type { Data as HastData } from "hast";
+import type { Data as HastData, Element, Root, RootContent } from "hast";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { normalizePathScopeKey } from "@/lib/path-scope";
+import { isHistoryRelativePath, type HistoryPathRequest, type HistoryPathTarget } from "../../../../../electron/history-detail/contracts";
 import { cn } from "@/lib/utils";
 import { joinWinAbs } from "@/lib/wsl";
 import { HistoryContentLoading } from "../history-content-loading";
@@ -20,6 +21,8 @@ declare module "hast" {
   interface Data {
     /** 保存高亮前的代码原文，保证复制内容与原始空白一致。 */
     historyCodeSource?: string;
+    /** 同一条回复里的目录，供相对引用查找。 */
+    historyPathHints?: string[];
   }
 }
 
@@ -41,8 +44,9 @@ type ResolvedHistoryLocalLink = {
   rawPath: string;
   /** 实际用于系统打开的路径（去掉行号等后缀）。 */
   openPath: string;
-  /** 行内相对引用可通过当前会话的工具记录定位。 */
+  /** 相对引用可通过当前会话的工具记录定位。 */
   relativePath?: string;
+  directory?: boolean;
   /** 行号（可选，1-based）。 */
   line?: number;
   /** 列号（可选，1-based）。 */
@@ -66,7 +70,9 @@ type HistoryMarkdownLinkMenuContextValue = {
 const HistoryMarkdownLinkMenuContext = React.createContext<HistoryMarkdownLinkMenuContextValue | null>(null);
 const HistoryMarkdownCodeBlockContext = React.createContext(false);
 const HistoryMarkdownAnchorContext = React.createContext(false);
-export const HistoryInlinePathBaseContext = React.createContext<{ base?: string; claudeToken?: string }>({});
+type HistoryInlinePathContextValue = { base?: string; claudeToken?: string };
+export const HistoryInlinePathBaseContext = React.createContext<HistoryInlinePathContextValue>({});
+const EMPTY_HISTORY_PATH_HINTS: string[] = [];
 
 type HistoryBuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
 
@@ -334,7 +340,7 @@ function toPositiveInt(value: string | undefined): number | undefined {
 /**
  * 中文说明：从路径后缀中解析行列信息（支持 `:line:column` 与 `#Lxx`），并返回可打开路径。
  */
-function parseLocalPathPosition(value: string): { openPath: string; line?: number; column?: number } {
+function parseLocalPathPosition(value: string, stripUnknownHash = true): { openPath: string; line?: number; column?: number } {
   const s = String(value || "").trim();
   if (!s) return { openPath: "" };
 
@@ -373,7 +379,7 @@ function parseLocalPathPosition(value: string): { openPath: string; line?: numbe
   }
 
   const hashIdx = s.indexOf("#");
-  if (hashIdx >= 0) {
+  if (stripUnknownHash && hashIdx >= 0) {
     const noHash = s.slice(0, hashIdx);
     if (isLocalAbsolutePath(noHash)) return { openPath: noHash };
   }
@@ -400,14 +406,16 @@ export function resolveHistoryLocalPathLink(href: string | null | undefined): Re
 
 const WSL_PATH_HOST = /^\\\\wsl(?:\$|\.localhost)\\([^\\]+)\\/i;
 
-/** 只在会话目录与项目根一致时解析相对路径，WSL 挂载盘使用对应的 Windows 盘符。 */
-export function resolveHistoryInlinePathBase(projectRoot?: string, sessionDirKey?: string, sessionFilePath?: string): string | undefined {
-  if (!projectRoot || !sessionDirKey) return;
-  const root = projectRoot.trim().replace(/\//g, "\\");
+/** 优先保留匹配项目的路径，Claude 在 Windows 盘上也可直接使用会话目录。 */
+export function resolveHistoryInlinePathBase(projectRoot?: string, sessionDirKey?: string, sessionFilePath?: string, useSessionDir = false): string | undefined {
+  if (!sessionDirKey) return;
+  const root = (projectRoot || "").trim().replace(/\//g, "\\");
   const sessionScope = normalizePathScopeKey(sessionDirKey);
   const wslHost = WSL_PATH_HOST.exec(root);
   if (!wslHost) {
     if (/^[a-z]:\\/i.test(root) && normalizePathScopeKey(root) === sessionScope) return root;
+    const mounted = useSessionDir ? /^\/mnt\/([a-z])(?:\/(.*))?$/i.exec(sessionScope) : null;
+    if (mounted) return joinWinAbs(mounted[1].toUpperCase() + ":\\", mounted[2] || "");
     return;
   }
   const sessionDistro = WSL_PATH_HOST.exec(sessionFilePath || "")?.[1];
@@ -418,38 +426,168 @@ export function resolveHistoryInlinePathBase(projectRoot?: string, sessionDirKey
   return mounted ? joinWinAbs(mounted[1].toUpperCase() + ":\\", mounted[2] || "") : root;
 }
 
-const HISTORY_INLINE_FILE_PATH = /^(?:\.[\\/])?(?:[\p{L}\p{N}_.@-]+[\\/])+[\p{L}\p{N}_.@-]+\.([a-z][a-z0-9]*)(?::\d+(?::\d+)?|#L\d+(?:C\d+)?(?:-L?\d+(?:C\d+)?)?)?$/iu;
-const HISTORY_INLINE_FILE_EXTENSIONS = new Set(
-  "js jsx mjs cjs ts tsx mts cts cs csproj c cc cpp h hpp py rs go java kt rb php swift vue svelte md mdx txt log json jsonl yaml yml toml ini xml htm html css sass scss less sql".split(" "),
+const HISTORY_OPENABLE_EXTENSIONS = new Set(
+  "jsx ts tsx mts cts cs csproj c cc cpp h hpp rs go java kt swift vue svelte md mdx txt log json jsonl yaml yml toml ini xml htm html css sass scss less sql pdf csv tsv png jpg jpeg gif webp bmp ico avif svg mp4 m4v mov mkv webm avi wav mp3 ogg flac asset prefab unity meta shader hlsl cginc asmdef asmref fbx rendertexture bnk sqlite zip zst gitignore gitattributes editorconfig".split(" "),
 );
+const HISTORY_EDIT_ONLY_EXTENSIONS = new Set("js mjs cjs py rb php sh bash zsh fish ps1 psm1 psd1 cmd bat vbs".split(" "));
 
-/** 仅链接常见的源码和文档后缀，避免将脚本或可执行文件交给系统启动。 */
-function resolveHistoryInlineFileLink(text: string, base: string): ResolvedHistoryLocalLink | null {
-  const ext = HISTORY_INLINE_FILE_PATH.exec(text)?.[1];
-  if (!ext || !HISTORY_INLINE_FILE_EXTENSIONS.has(ext.toLowerCase()) || /(?:^|[\\/])\.\.[\\/]/.test(text)) return null;
-  const relativePath = text.replace(/^\.[\\/]/, "");
-  // 先拆行列后再拼目录，保留真实目录中的 # 和 %。
-  const position = parseLocalPathPosition("/" + relativePath);
+/** 提取文件扩展名，也识别 .gitignore 这类点文件。 */
+function historyPathExtension(value: string): string {
+  return /\.([a-z][a-z0-9]*)$/i.exec(value)?.[1]?.toLowerCase() || "";
+}
+
+/** 显式链接可写任意文件名。行内代码需有常见后缀或明显的目录写法。 */
+function resolveHistoryRelativeLink(value: string, base: string, explicit: boolean): ResolvedHistoryLocalLink | null {
+  const text = value.trim();
+  if (!text || text.length > 4096 || /^[\\/#]/.test(text)) return null;
+  const raw = text.replace(/^\.[\\/]/, "");
+  const position = parseLocalPathPosition("/" + (explicit ? stripPathQuery(raw) : raw), explicit);
+  const relativePath = explicit ? decodeHrefSafely(position.openPath.slice(1)) : position.openPath.slice(1);
+  if (!isHistoryRelativePath(relativePath)) return null;
+  const ext = historyPathExtension(relativePath);
+  if (position.line && !ext && !/[\\/]/.test(text)) return null;
+  const directory = /[\\/]$/.test(relativePath);
+  const looksLikeDirectory = directory || (!ext && !position.line && (/^\.[\\/]/.test(text)
+    || /[\\/]/.test(relativePath) && /\p{Lu}/u.test(relativePath)));
+  if (!explicit && ((!looksLikeDirectory && !HISTORY_OPENABLE_EXTENSIONS.has(ext) && !HISTORY_EDIT_ONLY_EXTENSIONS.has(ext))
+    || /^(?:node|npm|npx|pnpm|yarn|git|bash|sh|python3?|pwsh|powershell|dotnet|cd|cat|ls|rg|grep)\s/i.test(text))) return null;
   return {
     ...position,
-    relativePath: position.openPath.slice(1),
-    rawPath: joinWinAbs(base, relativePath),
-    openPath: joinWinAbs(base, position.openPath),
+    directory,
+    relativePath,
+    rawPath: joinWinAbs(base, explicit ? decodeHrefSafely(raw) : raw),
+    openPath: joinWinAbs(base, relativePath),
   };
 }
 
-/** 先使用 Claude 会话记录中的实际路径，再检查项目内的候选文件。 */
-async function resolveHistoryFileForAction(link: ResolvedHistoryLocalLink | null, claudeToken?: string): Promise<ResolvedHistoryLocalLink | null> {
-  if (!link?.relativePath || !claudeToken) return link;
-  try {
-    const reply = await window.host.history.detailResolveFile({ token: claudeToken, relativePath: link.relativePath });
-    if (!reply.ok || reply.value === null) return null;
-    const openPath = reply.value || link.openPath;
-    const status = await window.host.utils.pathExists(openPath);
-    return status.isFile ? { ...link, openPath } : null;
-  } catch {
-    return null;
+/** 从已经解析的行内节点收集目录，代码块里的示例路径不参与查找。 */
+function rehypeHistoryPathHints(base: string) {
+  return (tree: Root) => {
+    const hints = new Set<string>();
+    const references: Element[] = [];
+    /** 链接文字只显示标签，目录线索取实际目标。 */
+    const visit = (node: RootContent): void => {
+      if (node.type !== "element" || node.tagName === "pre") return;
+      const explicit = node.tagName === "a";
+      if (!explicit && node.tagName !== "code") {
+        node.children.forEach(visit);
+        return;
+      }
+      references.push(node);
+      if (hints.size >= 8) return;
+      const value = explicit ? node.properties.href : node.children[0]?.type === "text" ? node.children[0].value : undefined;
+      if (typeof value !== "string" || !/(?:[\\/]|%2f|%5c)(?:[?#].*)?$/i.test(value)) return;
+      const link = resolveHistoryRelativeLink(value, base, explicit);
+      if (link?.directory && link.relativePath) hints.add(link.relativePath);
+    };
+    tree.children.forEach(visit);
+    if (!hints.size) return;
+    const paths = [...hints];
+    for (const node of references) (node.data ??= {}).historyPathHints = paths;
+  };
+}
+
+type HistoryPathEntry = { promise: Promise<HistoryPathTarget | null>; value?: HistoryPathTarget | null; viewers: number };
+type HistoryPathQueued = { base: string; token?: string; item: HistoryPathRequest; isVisible: () => boolean; drop: () => void; resolve: (target: HistoryPathTarget | null) => void };
+// 缓存随路径上下文对象释放，切换会话或项目后重新确认。
+const historyPathCaches = new WeakMap<HistoryInlinePathContextValue, Map<string, HistoryPathEntry>>();
+let historyPathQueue: HistoryPathQueued[] = [];
+
+/** 先给滚动和正文加载留出空闲时间，持续操作时也会有界地启动查询。 */
+function deferHistoryPathLookup(run: () => void, timeout: number): void {
+  if (typeof window.requestIdleCallback === "function") window.requestIdleCallback(run, { timeout });
+  else setTimeout(run, 0);
+}
+
+/** 读取或登记一次查找，同一时刻渲染的引用合并成一次请求。 */
+function historyPathEntry(context: HistoryInlinePathContextValue, key: string, item: HistoryPathRequest): HistoryPathEntry | undefined {
+  const base = context.base;
+  if (!base) return;
+  const cache = historyPathCaches.get(context) || new Map<string, HistoryPathEntry>();
+  historyPathCaches.set(context, cache);
+  const cached = cache.get(key);
+  if (cached) return cached;
+  const entry: HistoryPathEntry = {
+    viewers: 0,
+    promise: new Promise((resolve) => historyPathQueue.push({
+      base, token: context.claudeToken, item, isVisible: () => entry.viewers > 0,
+      drop: () => { if (cache.get(key) === entry) cache.delete(key); },
+      resolve: (target) => { entry.value = target; resolve(target); },
+    })),
+  };
+  cache.set(key, entry);
+  if (historyPathQueue.length === 1) deferHistoryPathLookup(flushHistoryPathQueue, 100);
+  return entry;
+}
+
+/** 离屏引用留到重新进入视口时再查。 */
+function keepVisibleHistoryPaths(batch: HistoryPathQueued[]): HistoryPathQueued[] {
+  return batch.filter((queued) => {
+    if (queued.isVisible()) return true;
+    queued.drop();
+    queued.resolve(null);
+    return false;
+  });
+}
+
+/** 按会话目录分批查询；请求失败时不留缓存，之后重新渲染会再试。 */
+function flushHistoryPathQueue(): void {
+  const groups = new Map<string, HistoryPathQueued[]>();
+  for (const queued of keepVisibleHistoryPaths(historyPathQueue.splice(0))) {
+    const id = queued.base + "\0" + (queued.token || "");
+    groups.set(id, groups.get(id) || []);
+    groups.get(id)!.push(queued);
   }
+  for (const group of groups.values())
+    for (let start = 0; start < group.length; start += 200)
+      void resolveHistoryPathBatch(group.slice(start, start + 200));
+}
+
+/** 先交付已确认的路径，再对确实未找到的引用请求 Git。 */
+async function resolveHistoryPathBatch(batch: HistoryPathQueued[]): Promise<void> {
+  const { base, token } = batch[0];
+  let pending = batch;
+  try {
+    const reply = await window.host.history.resolvePaths({ base, token, items: batch.map(({ item }) => item) });
+    if (!reply.ok) throw new Error(reply.error);
+    pending = batch.filter((queued, index) => {
+      const target = reply.value[index];
+      if (target === undefined) return true;
+      queued.resolve(target);
+      return false;
+    });
+    if (!pending.length) return;
+    await new Promise<void>((resolve) => deferHistoryPathLookup(resolve, 300));
+    pending = keepVisibleHistoryPaths(pending);
+    if (!pending.length) return;
+    const tracked = await window.host.history.resolvePaths({ base, trackedOnly: true, items: pending.map(({ item }) => ({ path: item.path, hints: [] })) });
+    if (!tracked.ok) throw new Error(tracked.error);
+    pending.forEach((queued, index) => queued.resolve(tracked.value[index] ?? null));
+  } catch {
+    pending.forEach((queued) => { queued.drop(); queued.resolve(null); });
+  }
+}
+
+/** 相对引用先按普通文本显示，确认唯一且仍存在后才升级为链接。 */
+function useHistoryRelativeTarget(candidate: ResolvedHistoryLocalLink | null, hints = EMPTY_HISTORY_PATH_HINTS): ResolvedHistoryLocalLink | null {
+  const context = useContext(HistoryInlinePathBaseContext);
+  const path = candidate?.relativePath;
+  const key = path ? hints.join("\n") + "\0" + path : "";
+  const target = key ? historyPathCaches.get(context)?.get(key)?.value : undefined;
+  const [, setSettled] = useState(0);
+  useEffect(() => {
+    if (!path) return;
+    const entry = historyPathEntry(context, key, { path, hints });
+    if (!entry || (entry.value !== undefined && entry.value === target)) return;
+    entry.viewers++;
+    let alive = true;
+    void entry.promise.then(() => { if (alive) startTransition(() => setSettled((count) => count + 1)); });
+    return () => { alive = false; entry.viewers--; };
+  }, [context, hints, key, path, target]);
+  return useMemo(
+    () => candidate && target ? { ...candidate, rawPath: target.path, openPath: target.path, directory: target.directory } : null,
+    [candidate, target],
+  );
 }
 
 /**
@@ -656,28 +794,33 @@ async function normalizePathForHistoryCopy(pathText: string): Promise<string> {
 /**
  * 中文说明：按“路径+行列”打开本地文件（优先定位打开，失败后回退普通打开）。
  */
-async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootPath?: string, revealOnFailure = true): Promise<boolean> {
+async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootPath?: string): Promise<boolean> {
   const p = String(link?.openPath || "").trim();
   if (!p) return false;
   const line = typeof link?.line === "number" && link.line > 0 ? Math.floor(link.line) : undefined;
   const column = typeof link?.column === "number" && link.column > 0 ? Math.floor(link.column) : undefined;
   const projectPath = String(projectRootPath || "").trim();
-  if (line) {
+  const ext = historyPathExtension(p);
+  const editorOnly = !!link.relativePath && !link.directory && HISTORY_EDIT_ONLY_EXTENSIONS.has(ext);
+  const canOpen = !link.relativePath || link.directory || HISTORY_OPENABLE_EXTENSIONS.has(ext);
+  if (editorOnly || (line && canOpen && !link.directory)) {
     try {
-      const res: any = await (window as any)?.host?.utils?.openPathAtPosition?.(p, { line, column, projectPath });
-      if (res && res.ok) return true;
+      const res = await window.host?.utils?.openPathAtPosition?.(p, {
+        line: line || 1, column, projectPath, ...(editorOnly ? { editorOnly } : {}),
+      });
+      if (res?.ok) return true;
+    } catch {}
+  }
+  if (canOpen) {
+    try {
+      const res = await window.host?.utils?.openPath?.(p);
+      if (res?.ok) return true;
     } catch {}
   }
   try {
-    const res: any = await (window as any)?.host?.utils?.openPath?.(p);
-    if (res && res.ok) return true;
+    const res = await window.host?.utils?.showInFolder?.(p);
+    if (res?.ok && (!link.relativePath || !res.openedDir)) return true;
   } catch {}
-  if (revealOnFailure) {
-    try {
-      const res: any = await (window as any)?.host?.utils?.showInFolder?.(p);
-      if (res && res.ok) return true;
-    } catch {}
-  }
   return false;
 }
 
@@ -685,11 +828,17 @@ async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootP
  * 中文说明：Markdown 链接渲染，默认走 Host API 打开外部链接，避免在 Electron 内部直接跳转。
  */
 function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistoryLocalLink }) {
-  const { href, onClick, onContextMenu, children, className, node: _node, inlineFile, ...rest } = props;
+  const { href, onClick, onContextMenu, children, className, node, inlineFile, ...rest } = props;
   const { t } = useTranslation(["history"]);
-  const [failedInlinePath, setFailedInlinePath] = useState<string>();
-  const { claudeToken } = useContext(HistoryInlinePathBaseContext);
-  const localLink = useMemo(() => inlineFile || resolveHistoryLocalPathLink(href), [href, inlineFile]);
+  const [failedHref, setFailedHref] = useState<string>();
+  const { base } = useContext(HistoryInlinePathBaseContext);
+  const absoluteLink = useMemo(() => inlineFile ? null : resolveHistoryLocalPathLink(href), [href, inlineFile]);
+  const relativeCandidate = useMemo(
+    () => !inlineFile && !absoluteLink && base && href ? resolveHistoryRelativeLink(href, base, true) : null,
+    [absoluteLink, base, href, inlineFile],
+  );
+  const relativeLink = useHistoryRelativeTarget(relativeCandidate, node?.data?.historyPathHints);
+  const localLink = inlineFile || absoluteLink || relativeLink;
   const isExternalLink = !localLink && /^https?:\/\//i.test(String(href || ""));
   const safeHref = localLink ? "#" : href;
   const labelText = useMemo(() => extractPlainTextFromReactNode(children), [children]);
@@ -697,13 +846,16 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
     () => localLink && !inlineFile ? stripHistoryLocalPathPositionLabel(labelText, localLink) : labelText,
     [labelText, localLink, inlineFile],
   );
-  const isFolderLink = /[\\/]$/.test(localLink?.openPath || "") || /目录|文件夹|(?:^|\s)(?:folder|directory)(?:$|\s)/i.test(labelText);
+  const isFolderLink = localLink?.directory || /[\\/]$/.test(localLink?.openPath || "") || /目录|文件夹|(?:^|\s)(?:folder|directory)(?:$|\s)/i.test(labelText);
   const LocalPathIcon = isFolderLink
     ? Folder
     : /\.(?:[cm]?[jt]sx?|cs|cpp|c|h|hpp|py|rs|go|java|rb|php|sh|ps1|bat|cmd|sql|json|ya?ml|toml|xml|html|css|scss|vue|svelte)$/i.test(localLink?.openPath || "")
       ? FileCode2
       : FileText;
   const menuCtx = useContext(HistoryMarkdownLinkMenuContext);
+  // 相对链接未确认唯一目标前只显示文字，点不开或可能开错时不做成链接。
+  if (relativeCandidate && !relativeLink)
+    return <HistoryMarkdownAnchorContext.Provider value={true}>{children}</HistoryMarkdownAnchorContext.Provider>;
   return (
     <a
       {...rest}
@@ -713,7 +865,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
         className,
       )}
       href={safeHref}
-      title={inlineFile && claudeToken ? labelText : localLink?.rawPath || rest.title}
+      title={localLink?.rawPath || rest.title}
       onContextMenu={async (e) => {
         try {
           if (onContextMenu) onContextMenu(e);
@@ -740,12 +892,11 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
           if (localLink) {
             e.preventDefault();
             try {
-              await (window as any)?.host?.utils?.perfLog?.(`[history.link] local click href=${url}`);
+              await window.host?.utils?.perfLog?.("[history.link] local click");
             } catch {}
-            const target = await resolveHistoryFileForAction(localLink, claudeToken);
-            const opened = !!target && await openHistoryLocalPath(target, menuCtx?.projectRootPath, !inlineFile);
-            if (inlineFile) {
-              setFailedInlinePath(opened ? undefined : url);
+            const opened = await openHistoryLocalPath(localLink, menuCtx?.projectRootPath);
+            if (localLink.relativePath) {
+              setFailedHref(opened ? undefined : url);
             } else if (!opened) {
               try { alert(String(t("history:cannotOpenDefault"))); } catch {}
             }
@@ -777,7 +928,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
             : t("history:localFileLine", { line: localLink.line })})
         </span>
       ) : null}
-      {inlineFile && failedInlinePath === href ? (
+      {failedHref && failedHref === href ? (
         <span role="status" data-history-search-ignore className="ml-1 text-[var(--cf-text-secondary)]">{t("history:cannotOpenDefault")}</span>
       ) : null}
     </a>
@@ -814,15 +965,16 @@ function MarkdownPre(props: MarkdownPreProps) {
  * 中文说明：Markdown code 渲染：尽量只对行内 code 追加样式，避免影响代码块的高亮结构。
  */
 function MarkdownCode(props: MarkdownCodeProps) {
-  const { className, node: _node, children, ...rest } = props;
+  const { className, node, children, ...rest } = props;
   const inCodeBlock = useContext(HistoryMarkdownCodeBlockContext);
   const inAnchor = useContext(HistoryMarkdownAnchorContext);
   const { base } = useContext(HistoryInlinePathBaseContext);
   const shouldStyleInline = !inCodeBlock && !className;
-  const inlineFile = useMemo(
-    () => shouldStyleInline && !inAnchor && base && typeof children === "string" ? resolveHistoryInlineFileLink(children, base) : null,
+  const candidate = useMemo(
+    () => shouldStyleInline && !inAnchor && base && typeof children === "string" ? resolveHistoryRelativeLink(children, base, false) : null,
     [shouldStyleInline, inAnchor, base, children],
   );
+  const inlineFile = useHistoryRelativeTarget(candidate, node?.data?.historyPathHints);
   const code = <code {...rest} className={cn(shouldStyleInline ? INLINE_CODE_CLASS_NAME : "", className)}>{children}</code>;
   return inlineFile ? <MarkdownLink href={inlineFile.rawPath} inlineFile={inlineFile}>{code}</MarkdownLink> : code;
 }
@@ -855,7 +1007,10 @@ const MARKDOWN_COMPONENTS: Components = {
 export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const { text, className, projectRootPath, rehypePlugins, components } = props;
   const { t } = useTranslation(["history"]);
-  const { claudeToken } = useContext(HistoryInlinePathBaseContext);
+  const { base } = useContext(HistoryInlinePathBaseContext);
+  /** 保留带行号的相对本地链接，其他 URL 继续走原有检查。 */
+  const urlTransform = useCallback((url: string) =>
+    base && url.includes(":") && resolveHistoryRelativeLink(url, base, true) ? url : transformHistoryMarkdownUrl(url), [base]);
   const [localPathMenu, setLocalPathMenu] = useState<HistoryMarkdownLocalPathMenuState>({
     open: false,
     x: 0,
@@ -874,7 +1029,8 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const processed = useMemo(() => preprocessHistoryMarkdown(text, previewLabel), [text, previewLabel]);
   const hasCodeBlock = useMemo(() => mayContainHistoryMarkdownCodeBlock(processed), [processed]);
   const markdownComponents = useMemo(() => components ? { ...MARKDOWN_COMPONENTS, ...components } : MARKDOWN_COMPONENTS, [components]);
-  const highlightedPlugins = useMemo(() => [...(rehypePlugins || []), ...HISTORY_REHYPE_PLUGINS], [rehypePlugins]);
+  const bodyPlugins = useMemo<HistoryMarkdownProps["rehypePlugins"]>(() => base ? [[rehypeHistoryPathHints, base], ...(rehypePlugins || [])] : rehypePlugins, [base, rehypePlugins]);
+  const highlightedPlugins = useMemo(() => [...(bodyPlugins || []), ...HISTORY_REHYPE_PLUGINS], [bodyPlugins]);
   const closeLocalPathMenu = useCallback(() => {
     setLocalPathMenu({ open: false, x: 0, y: 0, link: null });
   }, []);
@@ -907,12 +1063,11 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
    */
   const copyLocalPathFromMenu = useCallback(async () => {
     closeLocalPathMenu();
-    const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
-    const sourcePath = link?.openPath || localPathMenu.link?.relativePath;
+    const sourcePath = String(localPathMenu.link?.openPath || localPathMenu.link?.rawPath || "").trim();
     if (!sourcePath) return;
     const normalized = await normalizePathForHistoryCopy(sourcePath);
     await copyTextForHistoryLocalPath(normalized || sourcePath);
-  }, [localPathMenu.link, claudeToken, closeLocalPathMenu]);
+  }, [localPathMenu.link, closeLocalPathMenu]);
 
   /**
    * 复制菜单中本地文件的完整文本内容。
@@ -920,13 +1075,13 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const copyLocalFileContentsFromMenu = useCallback(async () => {
     closeLocalPathMenu();
     try {
-      const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
+      const link = localPathMenu.link;
       const res = link && await window.host?.utils?.copyFileContents?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "copyFileContents failed");
     } catch {
       try { alert(String(t("history:copyFileContentsFailed"))); } catch {}
     }
-  }, [localPathMenu.link, claudeToken, closeLocalPathMenu, t]);
+  }, [localPathMenu.link, closeLocalPathMenu, t]);
 
   /**
    * 在系统文件管理器中定位菜单对应的本地文件。
@@ -934,13 +1089,13 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const showLocalFileInFolderFromMenu = useCallback(async () => {
     closeLocalPathMenu();
     try {
-      const link = await resolveHistoryFileForAction(localPathMenu.link, claudeToken);
+      const link = localPathMenu.link;
       const res = link && await window.host?.utils?.showInFolder?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "showInFolder failed");
     } catch {
       try { alert(String(t("history:cannotOpenContaining"))); } catch {}
     }
-  }, [localPathMenu.link, claudeToken, closeLocalPathMenu, t]);
+  }, [localPathMenu.link, closeLocalPathMenu, t]);
 
   /**
    * 中文说明：打开“当前项目 IDE 设置”窗口，并加载项目绑定与全局默认配置。
@@ -1078,28 +1233,28 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   return (
     <>
       <HistoryMarkdownLinkMenuContext.Provider value={contextValue}>
-        <div
-          data-history-search-scope
-          className={cn("cf-history-markdown prose prose-sm min-w-0 max-w-none overflow-hidden break-words [overflow-wrap:anywhere] dark:prose-invert", className)}
-        >
-          {hasCodeBlock ? <MarkdownHooks
-            key={processed}
-            remarkPlugins={HISTORY_REMARK_PLUGINS}
-            rehypePlugins={highlightedPlugins}
-            components={markdownComponents}
-            urlTransform={transformHistoryMarkdownUrl}
-            fallback={
-              <HistoryContentLoading label={t("history:detailPageLoading")} />
-            }
+          <div
+            data-history-search-scope
+            className={cn("cf-history-markdown prose prose-sm min-w-0 max-w-none overflow-hidden break-words [overflow-wrap:anywhere] dark:prose-invert", className)}
           >
-            {processed}
-          </MarkdownHooks> : <Markdown
-            remarkPlugins={HISTORY_REMARK_PLUGINS}
-            rehypePlugins={rehypePlugins}
-            components={markdownComponents}
-            urlTransform={transformHistoryMarkdownUrl}
-          >{processed}</Markdown>}
-        </div>
+            {hasCodeBlock ? <MarkdownHooks
+              key={processed}
+              remarkPlugins={HISTORY_REMARK_PLUGINS}
+              rehypePlugins={highlightedPlugins}
+              components={markdownComponents}
+              urlTransform={urlTransform}
+              fallback={
+                <HistoryContentLoading label={t("history:detailPageLoading")} />
+              }
+            >
+              {processed}
+            </MarkdownHooks> : <Markdown
+              remarkPlugins={HISTORY_REMARK_PLUGINS}
+              rehypePlugins={bodyPlugins}
+              components={markdownComponents}
+              urlTransform={urlTransform}
+            >{processed}</Markdown>}
+          </div>
       </HistoryMarkdownLinkMenuContext.Provider>
 
       {localPathMenu.open && typeof document !== "undefined"
