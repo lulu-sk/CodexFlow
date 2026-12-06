@@ -4,7 +4,7 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { HistoryInlinePathBaseContext, HistoryMarkdown, resolveHistoryInlinePathBase } from "./history-markdown";
-import { applyHistoryFindHighlights, clearHistoryFindHighlights } from "@/features/history/find/history-find";
+import { applyHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
 
 const highlighterRuns = vi.hoisted(() => ({ count: 0 }));
 vi.mock("rehype-pretty-code", async (importOriginal) => {
@@ -71,7 +71,6 @@ function mockResolvePaths(targets: Record<string, string | { path: string; direc
 }
 
 afterEach(() => {
-  clearHistoryFindHighlights(document.body);
   act(() => mountedRoot?.unmount());
   mountedRoot = undefined;
   document.body.innerHTML = "";
@@ -394,9 +393,10 @@ describe("HistoryMarkdown 渲染", () => {
     const dataMatches = [{ id: "hfind-session-0-t0", messageKey: "session-0" }];
     expect(source.split(query).length - 1).toBe(dataMatches.length);
     expect(applyHistoryFindHighlights({ root: host, query })).toEqual(dataMatches);
-    const mark = host.querySelector<HTMLElement>('[data-match-id="hfind-session-0-t0"]');
-    expect(mark?.closest("p")?.textContent).toBe(expectedParagraph);
-    expect(mark?.closest("[data-history-search-ignore]")).toBeNull();
-    expect(host.querySelectorAll("mark")).toHaveLength(1);
+    const range = setActiveHistoryFindMatch(host, dataMatches[0].id);
+    const textParent = range?.startContainer.parentElement;
+    expect(range?.toString()).toBe(query);
+    expect(textParent?.closest("p")?.textContent).toBe(expectedParagraph);
+    expect(textParent?.closest("[data-history-search-ignore]")).toBeNull();
   });
 });

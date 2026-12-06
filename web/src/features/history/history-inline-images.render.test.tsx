@@ -8,7 +8,7 @@ import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { MessageContent } from "@/app/app-shared";
 import { HistoryTextWithInlineImages, resolveHistoryInlineImageRenderState } from "./history-inline-images";
-import { applyHistoryFindHighlights, clearHistoryFindHighlights } from "./find/history-find";
+import { applyHistoryFindHighlights } from "./find/history-find";
 
 const preview = vi.hoisted(() => ({ openDialog: vi.fn() }));
 vi.mock("@/components/ui/interactive-image-preview", () => ({
@@ -43,7 +43,6 @@ async function renderText(text: string, options: { images?: MessageContent[]; pe
 }
 
 afterEach(() => {
-  clearHistoryFindHighlights(document.body);
   act(() => mountedRoot?.unmount());
   mountedRoot = undefined;
   document.body.innerHTML = "";

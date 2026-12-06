@@ -236,6 +236,16 @@ body {
   color: var(--cf-text-primary);
 }
 
+::highlight(cf-history-find) {
+  background-color: color-mix(in srgb, var(--cf-yellow) 50%, transparent);
+  color: var(--cf-text-primary);
+}
+
+::highlight(cf-history-find-active) {
+  background-color: var(--cf-accent);
+  color: white;
+}
+
 /* 全局滚动条样式（更纤细、更柔和） */
 * {
   scrollbar-width: thin; /* Firefox */
