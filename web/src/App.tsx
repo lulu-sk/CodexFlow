@@ -19970,8 +19970,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     flushHistoryDetailScrollProgress();
   }, [cancelHistoryDetailScrollRestore, flushHistoryDetailScrollProgress]);
 
-  // DOM 级高亮（用于适配 Markdown 渲染后文本结构变化），并保持与现有“过滤/跳转”能力兼容
+  // 在 Markdown 渲染后的可见文字中查找命中。
   const historyFindRootRef = useRef<HTMLDivElement | null>(null);
+  const activeHistoryFindIdRef = useRef<string>();
   const historyDetailBottomScrollCleanupRef = useRef<(() => void) | null>(null);
   const { startFollowingBottom, stopFollowingBottom, followingRef } = useHistoryDetailBottomFollow({
     scrollContainerRef: detailScrollAreaRef,
@@ -20021,46 +20022,24 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   useEffect(() => {
     const root = historyFindRootRef.current;
-    if (!root) return;
+    if (!root || !domHighlightEnabled) return;
 
-    // 搜索关闭：清理高亮与命中列表
-    if (!domHighlightEnabled) {
-      try {
-        clearHistoryFindHighlights(root);
-      } catch {}
-      return;
-    }
-
-    let raf = 0;
-    let disposed = false;
+    /** 根据已渲染的正文刷新搜索高亮。 */
+    const apply = () => {
+      applyHistoryFindHighlights({ root, query: normalizedDetailSearch });
+      setActiveHistoryFindMatch(root, activeHistoryFindIdRef.current);
+    };
+    let raf = requestAnimationFrame(apply);
     const observer = new MutationObserver(() => {
-      if (disposed) return;
-      try {
-        if (raf) cancelAnimationFrame(raf);
-      } catch {}
+      cancelAnimationFrame(raf);
       raf = requestAnimationFrame(apply);
     });
-
-    const apply = () => {
-      if (disposed) return;
-      try { observer.disconnect(); } catch {}
-      try { applyHistoryFindHighlights({ root, query: normalizedDetailSearch }); } catch {}
-      try {
-        if (!disposed) observer.observe(root, { subtree: true, childList: true, characterData: true });
-      } catch {}
-    };
-
-    try {
-      observer.observe(root, { subtree: true, childList: true, characterData: true });
-    } catch {}
-    raf = requestAnimationFrame(apply);
+    observer.observe(root, { subtree: true, childList: true, characterData: true });
 
     return () => {
-      disposed = true;
-      try { observer.disconnect(); } catch {}
-      try {
-        if (raf) cancelAnimationFrame(raf);
-      } catch {}
+      observer.disconnect();
+      cancelAnimationFrame(raf);
+      clearHistoryFindHighlights(root);
     };
   }, [domHighlightEnabled, normalizedDetailSearch, detailSession, filteredMessages.length, indexedBodyVersion]);
 
@@ -20139,13 +20118,9 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const activeUserInputMessageKey = normalizedUserInputIndex < 0 ? null : userInputMessageKeys[normalizedUserInputIndex] || null;
 
   useEffect(() => {
+    activeHistoryFindIdRef.current = activeMatch?.id;
     const root = historyFindRootRef.current;
-    if (!root) return;
-    if (!domHighlightEnabled) {
-      try { setActiveHistoryFindMatch(root, null); } catch {}
-      return;
-    }
-    try { setActiveHistoryFindMatch(root, activeMatch?.id); } catch {}
+    if (root && domHighlightEnabled) setActiveHistoryFindMatch(root, activeMatch?.id);
   }, [domHighlightEnabled, activeMatch?.id]);
 
   useEffect(() => {
@@ -20170,23 +20145,28 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
       if (cancelled) return;
       const root = historyFindRootRef.current;
       if (!root) return;
-      try { setActiveHistoryFindMatch(root, activeMatch.id); } catch {}
-
-      let target: HTMLElement | null = null;
-      try {
-        const candidates = Array.from(root.querySelectorAll("[data-match-id]")) as HTMLElement[];
-        target = candidates.find((node) => String(node.getAttribute("data-match-id") || "") === activeMatch.id) || null;
-      } catch {}
-      if (target) {
+      const range = domHighlightEnabled ? setActiveHistoryFindMatch(root, activeMatch.id) : undefined;
+      const viewport = detailScrollAreaRef.current;
+      const matchRect = range?.getClientRects()[0];
+      if (range && viewport && matchRect) {
+        const viewportRect = viewport.getBoundingClientRect();
+        const horizontal = range.startContainer.parentElement?.closest<HTMLElement>(".overflow-x-auto") || viewport;
+        const horizontalRect = horizontal.getBoundingClientRect();
+        const left = matchRect.left < horizontalRect.left
+          ? matchRect.left - horizontalRect.left
+          : Math.max(0, matchRect.right - horizontalRect.left - horizontal.clientWidth);
+        if (horizontal !== viewport && left) horizontal.scrollBy({ left, behavior: "smooth" });
+        viewport.scrollBy({
+          top: (matchRect.top + matchRect.height / 2) - (viewportRect.top + viewport.clientHeight / 2),
+          left: horizontal === viewport ? left : 0,
+          behavior: "smooth",
+        });
         historySearchJumpRef.current.complete = true;
-        try {
-          target.scrollIntoView({ behavior: "smooth", block: "center", inline: "nearest" });
-        } catch {}
         return;
       }
 
       const messageNode = messageRefs.current[activeMatch.messageKey];
-      if (messageNode) {
+      if (messageNode && (!domHighlightEnabled || attempts >= 5)) {
         historySearchJumpRef.current.complete = true;
         try {
           messageNode.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -20203,7 +20183,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore, detailSearchActive, activeMatch, messageIndexByKey, indexedBodyVersion, indexedQuery.result?.queryId, selectedHistoryId]);
+  }, [cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore, detailSearchActive, domHighlightEnabled, activeMatch, messageIndexByKey, indexedBodyVersion, indexedQuery.result?.queryId, selectedHistoryId]);
 
   useEffect(() => {
     const request = activeUserInputScrollRequest;
