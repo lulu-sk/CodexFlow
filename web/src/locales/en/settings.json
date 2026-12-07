@@ -92,7 +92,7 @@
     },
     "codexUltrafast": {
       "label": "Show /ultrafast in the Codex CLI menu",
-      "detail": "For third-party services using the CLI's bundled model catalog, enabling this adds /ultrafast for GPT-6.2 Sol and Astra. Your service determines the actual speed and billing."
+      "detail": "Adds /ultrafast for GPT-6.2 Sol and Astra in third-party API key model catalogs when the tier is missing. Your service determines the actual speed and billing."
     }
   },
   "providers": {
@@ -137,7 +137,7 @@
     },
     "codexUltrafast": {
       "label": "Show /ultrafast in the Codex CLI menu",
-      "desc": "Applies to third-party services using the CLI's bundled model catalog. Once the catalog is ready in the background, new sessions in the built-in terminal show /ultrafast for GPT-6.2 Sol and Astra.",
+      "desc": "Adds /ultrafast for GPT-6.2 Sol and Astra in third-party API key model catalogs when the tier is missing. Once the catalog is ready, the change applies to new sessions in the built-in terminal.",
       "preparing": "Preparing /ultrafast…"
     },
     "claudeCode": {

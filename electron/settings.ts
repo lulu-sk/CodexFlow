@@ -191,7 +191,7 @@ export type AppSettings = {
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
   defaultYoloForNewEngines?: boolean;
-  /** 是否为使用 CLI 内置模型清单的第三方服务补上 /ultrafast 菜单。 */
+  /** 是否为第三方 API Key 服务的模型清单补上 /ultrafast 菜单。 */
   codexUltrafastMenu?: boolean;
   /** 拖拽/粘贴等输入相关偏好 */
   dragDrop?: DragDropSettings;

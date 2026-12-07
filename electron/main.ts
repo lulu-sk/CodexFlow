@@ -7900,6 +7900,7 @@ ipcMain.handle("codex.authBackups.apply", async (_e, args: { id: string }) => {
     });
     if (!applyRes.ok) return { ok: false, error: applyRes.error };
 
+    clearCodexUltrafastCatalogCache();
     // 切换后强制重启 bridge，避免旧 token 缓存影响账号识别/用量拉取
     try { disposeCodexBridges(); } catch {}
 
