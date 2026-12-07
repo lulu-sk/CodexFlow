@@ -8,7 +8,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { app } from "electron";
 import { describe, expect, it, vi } from "vitest";
-import { buildUltrafastCatalog, canPatchUltrafastCatalog, clearCodexUltrafastCatalogCache, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
+import { buildUltrafastCatalog, clearCodexUltrafastCatalogCache, getUltrafastCatalogSource, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
 
 const child = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => {
@@ -47,13 +47,18 @@ describe("Ultrafast 补丁清单", () => {
     ]);
   });
 
-  it("服务端下发了不同清单、已含 ultrafast 或输出异常时不接管", () => {
+  it("保留服务端下发的模型、已有档位和默认值，只补缺少的 ultrafast", () => {
     const bundled = catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST] }]);
-    const remote = catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST] }, { slug: "gpt-7", service_tiers: [] }]);
-    const native = catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST, { id: "ultrafast" }] }]);
+    const sol = { slug: "gpt-6.2-sol", display_name: "Gateway Sol", service_tiers: [FAST], default_service_tier: "priority" };
+    const astra = { slug: "gpt-6.2-astra", service_tiers: [{ id: "ultrafast", name: "Gateway Ultra" }] };
+    const other = { slug: "provider-model", service_tiers: [] };
+    const remote = catalog([sol, astra, other]);
     expect(buildUltrafastCatalog(remote, bundled)).toBeNull();
-    expect(buildUltrafastCatalog(native, native)).toBeNull();
-    expect(buildUltrafastCatalog("not json", bundled)).toBeNull();
+    expect(JSON.parse(buildUltrafastCatalog(remote)!)).toEqual({
+      models: [{ ...sol, service_tiers: [FAST, expect.objectContaining({ id: "ultrafast" })] }, astra, other],
+    });
+    expect(buildUltrafastCatalog(catalog([astra, other]))).toBeNull();
+    expect(buildUltrafastCatalog("not json")).toBeNull();
   });
 
   it("清单的 JSON 字段顺序变化时仍然能补档位", () => {
@@ -70,43 +75,43 @@ describe("是否接管模型清单", () => {
     model_providers: { relay: provider },
   };
   /** 使用仍只读取内置清单的版本测试现有条件。 */
-  const canPatch = (value: Parameters<typeof canPatchUltrafastCatalog>[0]) => canPatchUltrafastCatalog(value, "0.172.1");
+  const getSource = (value: Parameters<typeof getUltrafastCatalogSource>[0]) => getUltrafastCatalogSource(value, "0.172.1");
 
   it.each([true, false])("第三方服务未设置远端清单时可用，远端模型发现开关为 %s", (discovery) => {
     const effectiveConfig = { ...config, features: { api_key_model_discovery: discovery, ultrafast_mode: true } };
-    expect(canPatch(effectiveConfig)).toBe(true);
+    expect(getSource(effectiveConfig)).toBe("bundled");
   });
 
   it("保留 CLI 对 Ultrafast 的显式禁用", () => {
-    expect(canPatch(config)).toBe(true);
-    expect(canPatch({ ...config, features: { ultrafast_mode: false } })).toBe(false);
+    expect(getSource(config)).toBe("bundled");
+    expect(getSource({ ...config, features: { ultrafast_mode: false } })).toBeUndefined();
   });
 
-  it("保留官方配置、已有清单和自定义远端清单，即使探测时恰好读到内置清单", () => {
-    expect(canPatch({ ...config, model_provider: "openai", model_providers: { openai: provider } })).toBe(false);
-    expect(canPatch({ ...config, model_catalog_json: "models.json" })).toBe(false);
-    expect(canPatch({ ...config, profile: "custom" })).toBe(false);
-    expect(canPatch({ ...config, model_providers: { relay: { ...provider, requires_openai_auth: true } } })).toBe(false);
-    expect(canPatch({ ...config, model_providers: { relay: { ...provider, model_catalog_url: "https://example.com/v1/models" } } })).toBe(false);
-    expect(canPatch({ ...config, model_providers: { relay: { ...provider, name: "OpenAI" } } })).toBe(false);
-    expect(canPatch({ ...config, model_providers: { relay: { ...provider, name: "OpenAI", base_url: "https://example.com/v1" } } })).toBe(true);
-    expect(canPatch({ ...config, model_providers: { relay: { ...provider, base_url: "https://api.openai.com/v1" } } })).toBe(false);
+  it("保留官方和自定义本地清单，识别显式配置的服务端清单", () => {
+    expect(getSource({ ...config, model_provider: "openai", model_providers: { openai: provider } })).toBeUndefined();
+    expect(getSource({ ...config, model_catalog_json: "models.json" })).toBeUndefined();
+    expect(getSource({ ...config, profile: "custom" })).toBeUndefined();
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, requires_openai_auth: true } } })).toBeUndefined();
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, model_catalog_url: "https://example.com/v1/models" } } })).toBe("remote");
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, name: "OpenAI" } } })).toBeUndefined();
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, name: "OpenAI", base_url: "https://example.com/v1" } } })).toBe("bundled");
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, base_url: "https://api.openai.com/v1" } } })).toBeUndefined();
   });
 
   it.each([
-    ["0.172.2", "https://example.com/v1", true],
-    ["0.173.0", "HTTPS://example.com/v1", true],
-    ["0.174.0-alpha.5", "https://example.com/v1", true],
-    ["0.174.0-alpha.6", "https://example.com/v1", false],
-    ["0.174.0", "https://example.com/v1", false],
-    ["0.174.0-alpha.9", "https://example.com/v1?", true],
-    ["1.0.0", "https://example.com/v1?deployment=one", true],
-    ["1.0.0", "http://127.0.0.1:4000/v1", true],
-    ["unknown", "http://127.0.0.1:4000/v1", false],
-    ["0.174.0", "invalid", false],
+    ["0.172.2", "https://example.com/v1", "bundled"],
+    ["0.173.0", "HTTPS://example.com/v1", "bundled"],
+    ["0.174.0-alpha.5", "https://example.com/v1", "bundled"],
+    ["0.174.0-alpha.6", "https://example.com/v1", "remote"],
+    ["0.174.0", "https://example.com/v1", "remote"],
+    ["0.174.0-alpha.9", "https://example.com/v1?", "bundled"],
+    ["1.0.0", "https://example.com/v1?deployment=one", "bundled"],
+    ["1.0.0", "http://127.0.0.1:4000/v1", "bundled"],
+    ["unknown", "http://127.0.0.1:4000/v1", undefined],
+    ["0.174.0", "invalid", undefined],
   ])("版本 %s 与地址 %s", (version, base_url, expected) => {
     const parsed = readUltrafastCliVersion(`CodexFlow/${version} (Test OS)`);
-    expect(canPatchUltrafastCatalog({ ...config, model_providers: { relay: { ...provider, base_url } } }, parsed)).toBe(expected);
+    expect(getUltrafastCatalogSource({ ...config, model_providers: { relay: { ...provider, base_url } } }, parsed)).toBe(expected);
   });
 });
 
@@ -145,13 +150,18 @@ describe("启动命令注入清单参数", () => {
 it("首个和后续终端直接使用预热清单，未就绪或失效时立即启动", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ultrafast-catalog-"));
   const configFile = path.join(root, "config.toml");
+  const authFile = path.join(root, "auth.json");
   const exe = path.join(root, "bin", "codex.exe");
-  const runtime = { cwd: root, terminal: "cmd" as const, startupCmd: "codex --yolo" };
+  const runtime = { cwd: root, terminal: process.platform === "win32" ? "windows" as const : "cmd" as const, startupCmd: "codex --yolo" };
   const appPath = vi.spyOn(app, "getPath").mockReturnValue(root);
   let finishConfigRead!: () => void;
   const configRead = new Promise<void>(resolve => { finishConfigRead = resolve; });
   let cliVersion = "0.173.0";
   let cliInstalled = true;
+  let remoteModels: string | undefined;
+  let remoteReads = 0;
+  let readFailure = false;
+  let modelGate: Promise<void> | undefined;
   let configWritesDuringProbe: { file: string; remaining: number } | undefined;
   const config = {
     model_provider: "relay",
@@ -172,14 +182,20 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
   });
   child.execFile.mockImplementation(async (_file, args: string[]) => {
     if (!cliInstalled) throw new Error("Codex 命令不存在");
-    const command = args.join(" ");
+    const encoded = args.indexOf("-EncodedCommand");
+    const command = encoded >= 0 ? Buffer.from(args[encoded + 1], "base64").toString("utf16le") : args.join(" ");
     const exportingModels = command.includes("debug models");
+    if (exportingModels && !command.includes("--bundled")) {
+      remoteReads++;
+      await modelGate;
+      if (readFailure) throw new Error("服务端清单探测超时");
+    }
     if (exportingModels && !command.includes("--bundled") && configWritesDuringProbe?.remaining) {
       configWritesDuringProbe.remaining--;
       await fs.appendFile(configWritesDuringProbe.file, "# 模拟保存界面配置\n", "utf8");
     }
     const stdout = exportingModels
-      ? catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST] }])
+      ? (!command.includes("--bundled") && remoteModels) || catalog([{ slug: "gpt-6.2-sol", service_tiers: [FAST] }])
       : exe;
     return { stdout };
   });
@@ -195,6 +211,11 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     expect(warmCodexUltrafastCatalog(runtime)).toBe(warming);
     finishConfigRead();
     expect(await warming).toBe(true);
+    if (process.platform === "win32") {
+      const [, args] = child.spawn.mock.calls[0];
+      expect(Buffer.from(args.at(-1), "base64").toString("utf16le"))
+        .toContain("Start-Process -FilePath $codex -ArgumentList 'app-server --stdio' -NoNewWindow");
+    }
     expect(duringWarmup()).toContain("model_catalog_json=");
     let count = child.spawn.mock.calls.length;
     const lookups = child.execFile.mock.calls.length;
@@ -202,7 +223,9 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain("model_catalog_json=");
 
     const primary = "codex --yolo resume 12345678-1234-1234-1234-123456789abc";
-    const fallback = ' || codex --yolo -c experimental_resume="/example/session.jsonl"';
+    const fallback = runtime.terminal === "windows"
+      ? '; if ($LASTEXITCODE -ne 0) { codex --yolo -c experimental_resume="/example/session.jsonl" }'
+      : ' || codex --yolo -c experimental_resume="/example/session.jsonl"';
     const resume = { ...runtime, startupCmd: primary + fallback };
     const resumed = prepareCodexUltrafastStartupCommand(resume, primary)();
     expect(resumed).toContain("model_catalog_json=");
@@ -211,7 +234,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     await new Promise<void>(resolve => setImmediate(resolve));
     expect(child.spawn).toHaveBeenCalledTimes(count);
     expect(child.execFile).toHaveBeenCalledTimes(lookups);
-    await vi.waitFor(async () => expect(await fs.readdir(path.join(root, "codex-ultrafast-catalog"))).toContainEqual(expect.stringMatching(/^v1-.*\.json$/)));
+    await vi.waitFor(async () => expect(await fs.readdir(path.join(root, "codex-ultrafast-catalog"))).toContainEqual(expect.stringMatching(/^v2-.*\.json$/)));
 
     const worktree = { ...runtime, cwd: await fs.mkdtemp(path.join(root, "worktree-")) };
     const worktreeConfig = path.join(worktree.cwd, ".codex", "config.toml");
@@ -281,11 +304,85 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     await fs.writeFile(configFile, benignEdit, "utf8");
     expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
 
-    cliVersion = "0.174.0-alpha.9";
+    cliVersion = "0.174.0";
+    const originalModel = { slug: "gpt-6.2-sol", service_tiers: [FAST] };
+    const gatewayModel = { slug: "provider-model", display_name: "Provider Model" };
+    remoteModels = catalog([originalModel, gatewayModel]);
     await fs.writeFile(exe, "new executable", "utf8");
-    const selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime);
-    expect(await warmCodexUltrafastCatalog(runtime)).toBe(false);
+    let selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime);
     expect(selectAfterUpgrade()).toBe(runtime.startupCmd);
+    expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+    const patchedPath = /model_catalog_json='([^']+)'/.exec(selectAfterUpgrade())?.[1];
+    expect(patchedPath).toBeTruthy();
+    expect(JSON.parse(await fs.readFile(patchedPath!, "utf8")).models).toEqual([
+      { ...originalModel, service_tiers: [FAST, expect.objectContaining({ id: "ultrafast" })] },
+      gatewayModel,
+    ]);
+
+    const interval = 5 * 60_000 + 1;
+    let now = Date.now() + interval * 10;
+    const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
+    try {
+      clearCodexUltrafastCatalogCache();
+      const readsBeforeRestore = remoteReads;
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      expect(remoteReads).toBe(readsBeforeRestore);
+      selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime);
+      const readsBeforeRefresh = remoteReads;
+      let finishModels!: () => void;
+      modelGate = new Promise(resolve => { finishModels = resolve; });
+      remoteModels = undefined;
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      const refresh = warmCodexUltrafastCatalog(runtime);
+      expect(warmCodexUltrafastCatalog(runtime)).toBe(refresh);
+      expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain(patchedPath);
+      await vi.waitFor(() => expect(remoteReads).toBe(readsBeforeRefresh + 1));
+      finishModels();
+      modelGate = undefined;
+      expect(await refresh).toBe(true);
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      expect(remoteReads).toBe(readsBeforeRefresh + 1);
+
+      now += interval;
+      remoteModels = catalog([]);
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+
+      now += interval;
+      readFailure = true;
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      const readsAfterFailure = remoteReads;
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      expect(remoteReads).toBe(readsAfterFailure);
+      readFailure = false;
+
+      now += interval;
+      remoteModels = catalog([originalModel, { ...gatewayModel, display_name: "New description" }]);
+      expect(selectAfterUpgrade()).toContain(patchedPath);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      const newPath = /model_catalog_json='([^']+)'/.exec(selectAfterUpgrade())?.[1];
+      expect(newPath).toBeTruthy();
+      expect(newPath).not.toBe(patchedPath);
+      expect(JSON.parse(await fs.readFile(newPath!, "utf8")).models[1].display_name).toBe("New description");
+
+      now += interval;
+      remoteModels = catalog([{ ...originalModel, service_tiers: [FAST, { id: "ultrafast" }] }, gatewayModel]);
+      expect(selectAfterUpgrade()).toContain(newPath);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(false);
+      expect(prepareCodexUltrafastStartupCommand(runtime)()).toBe(runtime.startupCmd);
+    } finally {
+      clock.mockRestore();
+    }
+
+    clearCodexUltrafastCatalogCache();
+    remoteModels = catalog([originalModel, gatewayModel]);
+    expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+    await fs.writeFile(authFile, '{"account":"different"}', "utf8");
+    expect(prepareCodexUltrafastStartupCommand(runtime)()).toBe(runtime.startupCmd);
+    expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
 
     clearCodexUltrafastCatalogCache();
     cliInstalled = false;
