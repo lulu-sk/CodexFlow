@@ -32,11 +32,14 @@ describe("运行提示动效", () => {
 
   it("四种视觉变化共享一个每 250 毫秒触发的定时器", () => {
     const [badge, dot, ping] = Array.from(document.querySelectorAll("span"));
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
     stopMotion = startWorkingIndicatorMotion();
     expect(vi.getTimerCount()).toBe(1);
+    clock.mockReturnValue(249);
     vi.advanceTimersByTime(249);
     expect(badge.style.getPropertyValue("--cf-working-ring-angle")).toBe("0.00deg");
 
+    clock.mockReturnValue(250);
     vi.advanceTimersByTime(1);
     expect(badge.style.getPropertyValue("--cf-working-ring-angle")).toBe("18.75deg");
     expect(badge.style.getPropertyValue("--cf-working-badge-filter")).not.toBe("saturate(1.000) brightness(1.000)");
