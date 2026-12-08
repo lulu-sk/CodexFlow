@@ -13,6 +13,7 @@ vi.mock("electron", () => ({
 }));
 
 import { createWorktreesAsync, recycleWorktreeAsync, removeWorktreeAsync } from "./worktreeOps";
+import { WorktreeCreateTaskManager } from "./worktreeCreateTasks";
 import { getWorktreeMeta, setWorktreeMeta } from "../stores/worktreeMetaStore";
 
 /**
@@ -61,6 +62,37 @@ async function setupRepoFixtureAsync(prefix: string): Promise<{ sandbox: string;
 }
 
 describe("worktree 基分支落点解析", () => {
+  it("初始化命令退出 1 时，任务保留已创建的工作区和真实命令错误", async () => {
+    const { sandbox, repo } = await setupRepoFixtureAsync("codexflow-wt-init-warning-");
+    try {
+      const command = process.platform === "win32"
+        ? "echo custom init failed 1>&2 & exit /b 1"
+        : "echo custom init failed >&2; exit 1";
+      const manager = new WorktreeCreateTaskManager();
+      const start = manager.startOrReuse({
+        repoDir: repo,
+        baseBranch: "main",
+        instances: [{ providerId: "codex", count: 1 }],
+        postSetup: { command },
+      });
+      expect(start.ok).toBe(true);
+      const snapshot = await vi.waitFor(() => {
+        const task = manager.get({ taskId: start.taskId! }).task;
+        expect(task?.status).toBe("success");
+        return task!;
+      }, { timeout: 20_000 });
+      const [item] = snapshot.items ?? [];
+      expect(item?.postSetupCommandFailure).toMatchObject({
+        command,
+        exitCode: 1,
+        stderr: "custom init failed",
+      });
+      expect((await git(item.worktreePath, ["rev-parse", "--verify", "HEAD"])).trim()).toBeTruthy();
+    } finally {
+      await fsp.rm(sandbox, { recursive: true, force: true });
+    }
+  }, { timeout: 30_000 });
+
   it("创建记录损坏时在执行 Git 创建前停止，保留已有文件", async () => {
     const { sandbox, repo } = await setupRepoFixtureAsync("codexflow-wt-corrupt-meta-");
     const fp = path.join(userDataDir, "worktree-meta.json");

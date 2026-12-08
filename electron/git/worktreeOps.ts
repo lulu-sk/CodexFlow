@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { stripVTControlCharacters } from "node:util";
 import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, spawnGitStdoutToFileAsync, type GitExecResult } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { withIndexTransaction } from "./indexWriteLock";
@@ -71,6 +72,7 @@ export type CreatedWorktree = {
   index: number;
   /** 创建后复制保留项或执行命令时的非致命警告 */
   warnings?: string[];
+  postSetupCommandFailure?: { command?: string; exitCode?: number; error: string; stderr?: string };
 };
 
 export type AutoCommitResult = {
@@ -579,12 +581,15 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
   /**
    * 在创建 worktree 后应用保留项与初始化命令（非致命）。
    */
-  const applyPostSetupIfNeeded = async (targetWorktree: string, onProgress?: (detail: string) => void): Promise<string[]> => {
+  const applyPostSetupIfNeeded = async (
+    targetWorktree: string,
+    onProgress?: (detail: string) => void,
+  ): Promise<{ warnings: string[]; postSetupCommandFailure?: CreatedWorktree["postSetupCommandFailure"] }> => {
     const hasPostSetupActions =
       req.copyRules === true ||
       (Array.isArray(req.postSetup?.items) && req.postSetup.items.length > 0) ||
       !!String(req.postSetup?.command || "").trim();
-    if (!hasPostSetupActions) return [];
+    if (!hasPostSetupActions) return { warnings: [] };
 
     const res = await applyWorktreePostSetupAsync({
       sourceDir: mainWorktreePath,
@@ -598,7 +603,18 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
     });
     const warnings = Array.isArray(res.warnings) ? res.warnings.slice() : [];
     if (!res.ok && res.error) warnings.push(res.error);
-    return warnings;
+    const command = res.command;
+    if (!command?.error) return { warnings };
+    const stderr = stripVTControlCharacters(command.stderr ?? "").trim();
+    return {
+      warnings,
+      postSetupCommandFailure: {
+        command: command.command,
+        exitCode: command.exitCode !== undefined && command.exitCode >= 0 ? command.exitCode : undefined,
+        error: command.error,
+        stderr: stderr.length > 1600 ? `…${stderr.slice(-1600)}` : stderr || undefined,
+      },
+    };
   };
 
   /**
@@ -791,7 +807,9 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
     }
 
     reportProgress("正在应用保留项与初始化设置");
-    const warnings = signal?.aborted ? [] : await applyPostSetupIfNeeded(plan.targetDir, reportProgress);
+    const { warnings, postSetupCommandFailure } = signal?.aborted
+      ? { warnings: [] }
+      : await applyPostSetupIfNeeded(plan.targetDir, reportProgress);
     reportProgress("正在写入 worktree 元数据");
     const meta: WorktreeMeta = {
       repoMainPath: baseRepoMainPath,
@@ -814,6 +832,7 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
       wtBranch: plan.wtBranch,
       index: plan.index,
       warnings: warnings.length > 0 ? warnings : undefined,
+      postSetupCommandFailure,
     };
     createdItems.push(item);
     try { req.onItemCreated?.(item); } catch {}
