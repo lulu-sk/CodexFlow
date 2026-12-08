@@ -11786,10 +11786,6 @@ export default function CodexFlowManagerUI() {
           addWarning(reason);
         }
 
-        for (const warning of Array.isArray(state?.warnings) ? state.warnings : []) {
-          const normalized = String(warning || "").trim();
-          if (normalized) addWarning(normalized);
-        }
       } catch (e: any) {
         const reason = String(e?.message || e || t("projects:worktreeCreatePostStartFailed", "启动实例失败"));
         updatePostState(worktreeKey, { status: "error", error: reason });
@@ -11890,12 +11886,28 @@ export default function CodexFlowManagerUI() {
       setWorktreeCreateProgress((prev) => (prev.taskId === taskId ? { ...prev, open: true } : prev));
     }
 
+    for (const item of snapshot?.items ?? []) {
+      const failure = item.postSetupCommandFailure;
+      for (const warning of item.warnings ?? []) {
+        if (!failure || warning !== `command: ${failure.error}`) addWarning(warning);
+      }
+      if (!failure) continue;
+      const message = failure.exitCode === undefined
+        ? t("projects:worktreeCreateCommandFailed", { path: item.worktreePath })
+        : t("projects:worktreeCreateCommandFailedExit", { path: item.worktreePath, exitCode: failure.exitCode });
+      addWarning([
+        message,
+        failure.command && t("projects:worktreeCreateCommandDetail", { command: failure.command }),
+        failure.exitCode === undefined ? failure.error : undefined,
+        failure.stderr,
+      ].filter(Boolean).join("\n"));
+    }
     const warnings = Array.from(warningSet.values());
     if (warnings.length > 0) {
       setNoticeDialog({
         open: true,
         title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
-        message: (t("projects:worktreeCreateWarnings", "创建已完成，但存在警告：\n{{warnings}}") as any).replace("{{warnings}}", warnings.join("\n")),
+        message: t("projects:worktreeCreateWarnings").replace("{{warnings}}", () => warnings.join("\n")),
       });
     }
   }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, resolveWorktreePostSetupOwnerProject, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
@@ -16843,7 +16855,7 @@ export default function CodexFlowManagerUI() {
                 setNoticeDialog({
                   open: true,
                   title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
-                  message: (t("projects:worktreeCreateWarnings", "创建已完成，但存在警告：\n{{warnings}}") as any).replace("{{warnings}}", extraWarnings.join("\n")),
+                    message: t("projects:worktreeCreateWarnings").replace("{{warnings}}", () => extraWarnings.join("\n")),
                 });
               }
             };
@@ -18489,7 +18501,7 @@ export default function CodexFlowManagerUI() {
           </DialogHeader>
           <div className="space-y-3">
             {noticeDialog.message ? (
-              <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 whitespace-pre-wrap break-words dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-secondary)]">
+              <div className="max-h-[55vh] overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 whitespace-pre-wrap break-words dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-secondary)]">
                 {noticeDialog.message}
               </div>
             ) : null}

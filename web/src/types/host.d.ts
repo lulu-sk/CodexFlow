@@ -640,6 +640,7 @@ export type CreatedWorktree = {
   wtBranch: string;
   index: number;
   warnings?: string[];
+  postSetupCommandFailure?: { command?: string; exitCode?: number; error: string; stderr?: string };
 };
 
 export type WorktreeCreateTaskStatus = "running" | "canceling" | "canceled" | "success" | "error";
