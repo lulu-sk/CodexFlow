@@ -309,7 +309,7 @@ body {
   box-shadow:
     0 0 0 1px rgba(255, 255, 255, 0.16),
     0 3px 10px rgba(10, 132, 255, 0.28);
-  animation: cf-project-live-badge-breathe 4.8s ease-in-out infinite;
+  filter: var(--cf-working-badge-filter, none);
 }
 
 .dark .cf-project-live-badge-working {
@@ -337,8 +337,7 @@ body {
   width: 200%;
   aspect-ratio: 1;
   background: conic-gradient(rgba(90, 200, 250, 0.14) 0%, rgba(90, 200, 250, 0.14) 20%, rgba(90, 200, 250, 0.6) 50%, rgba(90, 200, 250, 0.14) 80%, rgba(90, 200, 250, 0.14) 100%);
-  animation: cf-project-live-badge-spin 4.8s linear infinite;
-  transform: translate(-50%, -50%);
+  transform: translate(-50%, -50%) rotate(var(--cf-working-ring-angle, 0deg));
 }
 
 /* 项目仅打开 Git 工作台：中性灰胶囊，区别于蓝色的运行中会话 */
@@ -368,7 +367,7 @@ body {
 }
 
 .cf-project-child-indicator-working {
-  animation: cf-project-child-indicator-pulse 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+  opacity: var(--cf-working-dot-opacity, 0.72);
   box-shadow:
     0 0 0 0 rgba(10, 132, 255, 0.34),
     0 0 14px rgba(10, 132, 255, 0.24);
@@ -380,40 +379,24 @@ body {
     0 0 16px rgba(100, 210, 255, 0.32);
 }
 
-@keyframes cf-project-live-badge-breathe {
-  0%,
-  100% {
-    filter: saturate(1) brightness(1);
-  }
-  50% {
-    filter: saturate(1.1) brightness(1.04);
-  }
-}
-
-@keyframes cf-project-live-badge-spin {
-  from {
-    transform: translate(-50%, -50%) rotate(0deg);
-  }
-  to {
-    transform: translate(-50%, -50%) rotate(360deg);
-  }
-}
-
-@keyframes cf-project-child-indicator-pulse {
-  0%,
-  100% {
-    opacity: 0.72;
-  }
-  50% {
-    opacity: 1;
-  }
+.cf-agent-working-ping {
+  transform: scale(var(--cf-working-ping-scale, 1));
+  opacity: var(--cf-working-ping-opacity, 0.75);
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .cf-project-live-badge,
-  .cf-project-live-badge-ring::before,
+  .cf-project-live-badge-working,
+  .dark .cf-project-live-badge-working {
+    filter: none;
+  }
+  .cf-project-live-badge-ring::before {
+    transform: translate(-50%, -50%);
+  }
   .cf-project-child-indicator-working {
-    animation: none !important;
+    opacity: 1;
+  }
+  .cf-agent-working-ping {
+    opacity: 0;
   }
 }
 
