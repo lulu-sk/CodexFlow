@@ -95,6 +95,7 @@ import { useScheduledMessages } from "@/features/scheduled-messages/use-schedule
 import type { MessageSendShortcut, ScheduledMessage, ScheduledMessageInput } from "@/types/host";
 import { oscBufferDefaults, trimOscBuffer } from "@/lib/oscNotificationBuffer";
 import { collectRetainedAgentTurnTabIds, pruneAgentTurnHistory, pruneAgentTurnTimers } from "@/lib/agent-turn-timer";
+import { startWorkingIndicatorMotion } from "@/lib/working-indicator-motion";
 import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
@@ -3731,7 +3732,7 @@ export default function CodexFlowManagerUI() {
             {working ? (
               <span className={`flex items-center gap-1.5 ${reconnecting ? "text-amber-600 dark:text-amber-400" : ""}`}>
                 <span className="relative flex h-1.5 w-1.5">
-                  <span className={`animate-ping absolute inline-flex h-full w-full rounded-full opacity-75 ${reconnecting ? "bg-amber-400" : "bg-sky-400"}`}></span>
+                  <span className={`cf-agent-working-ping absolute inline-flex h-full w-full rounded-full ${reconnecting ? "bg-amber-400" : "bg-sky-400"}`}></span>
                   <span className={`relative inline-flex rounded-full h-1.5 w-1.5 ${reconnecting ? "bg-amber-500 dark:bg-amber-400" : "bg-sky-500"}`}></span>
                 </span>
                 {statusText}
@@ -3765,7 +3766,7 @@ export default function CodexFlowManagerUI() {
                 {working && (
                   <div className="flex items-center justify-between gap-4 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
                     <span className="flex items-center gap-1.5">
-                      <span className="h-1.5 w-1.5 rounded-full bg-sky-500 animate-pulse"></span>
+                      <span className="h-1.5 w-1.5 rounded-full bg-sky-500"></span>
                       {t("terminal:timerStatusWorking")}
                     </span>
                     <span className="font-mono">{formatElapsedClock(resolveAgentTurnElapsedMs(state))}</span>
@@ -3838,6 +3839,10 @@ export default function CodexFlowManagerUI() {
     }
     return false;
   }, [agentTurnTimerByTab]);
+
+  useEffect(() => {
+    if (hasWorkingAgentTimer) return startWorkingIndicatorMotion();
+  }, [hasWorkingAgentTimer]);
 
   /** 每秒合并终端更新，只读取变化的屏幕或仍需稳定确认的候选。 */
   function checkCodexTurnCompletions(): void {
