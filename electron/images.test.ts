@@ -2,9 +2,11 @@ import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { app } from "electron";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { materializeImagePreviewURL, normalizeImageSourceToFilePath } from "./images";
+import { materializeImagePreviewURL, normalizeImageSourceToFilePath, saveFromDataURL } from "./images";
+import wsl from "./wsl";
 
 const cleanupDirs = new Set<string>();
 
@@ -20,6 +22,7 @@ async function createTempImageFile(): Promise<string> {
 }
 
 afterEach(async () => {
+  vi.restoreAllMocks();
   for (const dir of cleanupDirs) {
     try {
       await fs.rm(dir, { recursive: true, force: true });
@@ -40,5 +43,26 @@ describe("electron/images", () => {
     const result = await materializeImagePreviewURL(filePath);
     expect(result.ok).toBe(true);
     expect(String(result.ok ? result.src : "")).toMatch(/^data:image\/png;base64,/);
+  });
+
+  it.each(["windows", "pwsh", "cmd", "wsl", undefined] as const)("按 %s 环境保存图片时只在需要时异步转换路径", async (runtimeEnv) => {
+    const source = await createTempImageFile();
+    vi.spyOn(app, "getPath").mockReturnValue(path.dirname(source));
+    const syncConversion = vi.spyOn(wsl, "winToWsl").mockReturnValue("/unused");
+    const asyncConversion = vi.spyOn(wsl, "winToWslAsync").mockResolvedValue("/custom-mount/image.png");
+    const bytes = await fs.readFile(source);
+
+    const result = await saveFromDataURL(`data:image/png;base64,${bytes.toString("base64")}`, { runtimeEnv, distro: "Example" });
+
+    if (!result.ok) throw new Error(result.error);
+    expect(await fs.readFile(result.winPath)).toEqual(bytes);
+    expect(syncConversion).not.toHaveBeenCalled();
+    if (!runtimeEnv || runtimeEnv === "wsl") {
+      expect(asyncConversion).toHaveBeenCalledWith(result.winPath, "Example");
+      expect(result.wslPath).toBe("/custom-mount/image.png");
+    } else {
+      expect(asyncConversion).not.toHaveBeenCalled();
+      expect(result.wslPath).toBe("");
+    }
   });
 });

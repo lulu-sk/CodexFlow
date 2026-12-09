@@ -10070,10 +10070,11 @@ export default function CodexFlowManagerUI() {
       const chipText = chips
           .map((c) => {
             if (isGrokTab && isGeminiImageChip(c)) return "";
+            const wslPath = c.wslPath || (c.fromPaste && c.winPath ? toWSLForInsert(c.winPath) : "");
             if (isGeminiTab && isGeminiImageChip(c)) {
               const geminiPath = isWindowsLike(execTerminal)
                 ? String(c.winPath || "").trim()
-                : String(c.wslPath || "").trim();
+                : wslPath.trim();
               const token = buildGeminiImageAttachmentToken(geminiPath, execTerminal);
               if (token) return token;
             }
@@ -10100,7 +10101,7 @@ export default function CodexFlowManagerUI() {
               return wp ? ('`' + wp + '`') : (c.fileName || '');
             }
             // 默认 WSL 模式
-            return c.wslPath ? ('`' + c.wslPath + '`') : (c.winPath || c.fileName || '');
+            return wslPath ? ('`' + wslPath + '`') : (c.winPath || c.fileName || '');
           })
           .filter(Boolean)
           .join("\n");

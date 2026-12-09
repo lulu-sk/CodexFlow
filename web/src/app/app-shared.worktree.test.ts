@@ -65,6 +65,14 @@ describe("app-shared（worktree 初始提示词编译）", () => {
     })).toBe("`/mnt/d/shared/brief.md`");
   });
 
+  it("WSL 工作树可引用只有 Windows 路径的粘贴图片", () => {
+    expect(compileWorktreePromptText({
+      chips: [{ fileName: "screen.png", winPath: "C:\\example\\screen.png", fromPaste: true } as any],
+      draft: "",
+      terminalMode: "wsl",
+    })).toBe("`/mnt/c/example/screen.png`");
+  });
+
   it("Grok 图片由独立粘贴事件发送，正文只保留普通文件与草稿", () => {
     expect(compileWorktreePromptText({
       chips: [

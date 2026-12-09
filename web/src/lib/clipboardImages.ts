@@ -241,7 +241,7 @@ export async function persistImages(images: PastedImage[], options: PersistImage
   const pendingIndices: number[] = [];
   for (const it of list) {
     const reused = reuseSavedImageFromFingerprint(it);
-    if (reused) {
+    if (reused && (options.runtimeEnv !== "wsl" || reused.wslPath)) {
       slots.push(reused);
       continue;
     }

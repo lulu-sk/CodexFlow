@@ -151,8 +151,10 @@ export async function saveFromBuffer(buf: Buffer, opts: SaveOpts = {}): Promise<
     const fileName = genFileName(prefix, ext);
     const winPath = path.join(subDir, fileName);
     await writeFileAtomic(winPath, buf);
-    // 返回 WSL 路径（用于插入文本）
-    const wslPath = wsl.winToWsl(winPath, String(opts.distro || "").trim() || resolveDefaultDistro());
+    // 本机终端直接使用 Windows 路径；未传环境的旧调用仍返回两种路径。
+    const wslPath = !opts.runtimeEnv || opts.runtimeEnv === "wsl"
+      ? await wsl.winToWslAsync(winPath, String(opts.distro || "").trim() || resolveDefaultDistro())
+      : "";
     return { ok: true, winPath, wslPath, fileName };
   } catch (e: any) {
     return { ok: false, error: String(e) };
