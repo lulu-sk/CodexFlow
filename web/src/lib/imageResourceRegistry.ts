@@ -129,8 +129,9 @@ function getEntry(meta: ChipResourceLike, createIfMissing: boolean): ResourceEnt
   const fingerprint = normalizeFingerprint(meta.fingerprint);
   if (!createIfMissing && !winPath && !fingerprint) return null;
   let entry: ResourceEntry | undefined;
+  // 同一图片在不同环境可保存为不同文件，引用计数按实际路径维护。
   if (winPath) entry = resourcesByWinPath.get(winPath);
-  if (!entry && fingerprint) entry = resourcesByFingerprint.get(fingerprint);
+  else if (fingerprint) entry = resourcesByFingerprint.get(fingerprint);
   if (!entry) {
     if (!createIfMissing) return null;
     if (!winPath && !fingerprint) return null;
@@ -147,15 +148,7 @@ function getEntry(meta: ChipResourceLike, createIfMissing: boolean): ResourceEnt
     };
   } else {
     touchEntry(entry);
-    const prevWinPath = String(entry.winPath || "").trim();
     const prevFingerprint = normalizeFingerprint(entry.fingerprint);
-    if (winPath && prevWinPath && winPath !== prevWinPath) {
-      // 避免同一 entry 产生“旧 key 残留”导致 Map 无界增长
-      try { if (resourcesByWinPath.get(prevWinPath) === entry) resourcesByWinPath.delete(prevWinPath); } catch {}
-      entry.winPath = winPath;
-    } else if (winPath) {
-      entry.winPath = winPath;
-    }
     if (fingerprint && prevFingerprint && fingerprint !== prevFingerprint) {
       try { if (resourcesByFingerprint.get(prevFingerprint) === entry) resourcesByFingerprint.delete(prevFingerprint); } catch {}
       entry.fingerprint = fingerprint;
@@ -167,7 +160,8 @@ function getEntry(meta: ChipResourceLike, createIfMissing: boolean): ResourceEnt
     if (meta.fromPaste) entry.fromPaste = true;
   }
   if (entry.winPath) resourcesByWinPath.set(entry.winPath, entry);
-  if (entry.fingerprint) resourcesByFingerprint.set(entry.fingerprint, entry);
+  if (entry.fingerprint && (entry.wslPath || !resourcesByFingerprint.get(entry.fingerprint)?.wslPath))
+    resourcesByFingerprint.set(entry.fingerprint, entry);
   cleanupRegistry({ force: resourcesByWinPath.size > MAX_RESOURCE_ENTRIES });
   return entry;
 }

@@ -7,6 +7,8 @@ import PathChipsInput, { buildPathChipFromPath, mergePathChips, createPathChipsH
 import { ScheduledMessageQueue, type ScheduledMessageResult, type ScheduledMessageRepeatEnd } from "../../../../electron/scheduledMessages";
 import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
+import { persistImages } from "@/lib/clipboardImages";
+import { releasePastedImage } from "@/lib/imageResourceRegistry";
 
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
@@ -648,6 +650,23 @@ describe("PathChipsInput 文件粘贴", () => {
     } finally {
       mounted.unmount();
     }
+  });
+
+  it("同一张图改在 WSL 中粘贴时取得可发送的路径，并保留原附件", async () => {
+    const winPath = "C:\\example\\windows.png";
+    const wslWinPath = "C:\\example\\wsl.png";
+    const wslPath = "/custom-mount/wsl.png";
+    const saveDataURL = vi.fn()
+      .mockResolvedValueOnce({ ok: true, winPath, wslPath: "" })
+      .mockResolvedValueOnce({ ok: true, winPath: wslWinPath, wslPath });
+    vi.stubGlobal("host", { images: { saveDataURL } });
+    const image = { id: "screenshot", blob: new Blob(["pixels"], { type: "image/png" }), previewUrl: "", fingerprint: "cross-runtime-paste", type: "image/png", size: 6 };
+
+    const [native] = await persistImages([image], { runtimeEnv: "pwsh" });
+    expect(await persistImages([image], { runtimeEnv: "wsl" })).toEqual([expect.objectContaining({ winPath: wslWinPath, wslPath })]);
+    expect(releasePastedImage(native).winPath).toBe(winPath);
+    expect(await persistImages([image], { runtimeEnv: "wsl" })).toEqual([expect.objectContaining({ winPath: wslWinPath, wslPath })]);
+    expect(saveDataURL).toHaveBeenCalledTimes(2);
   });
 });
 

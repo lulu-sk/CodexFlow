@@ -1195,11 +1195,12 @@ function areStringArraysEqual(a: string[] | null | undefined, b: string[] | null
  * - 任一路径缺失时自动回退到另一种路径或文件名。
  */
 function resolveWorktreePromptChipPath(args: { chip: PathChip; terminalMode?: TerminalMode }): string {
-  const chipAny = args.chip as any;
+  const { winPath, wslPath, fileName, fromPaste } = args.chip;
   const preferWindows = args.terminalMode === "windows" || args.terminalMode === "pwsh" || args.terminalMode === "cmd";
+  // shortcut: 本机附件跨到 WSL 时按默认挂载规则推导，需支持自定义挂载时按目标发行版解析。
   const candidates = preferWindows
-    ? [chipAny?.winPath, chipAny?.wslPath, chipAny?.fileName]
-    : [chipAny?.wslPath, chipAny?.winPath, chipAny?.fileName];
+    ? [winPath, wslPath, fileName]
+    : [wslPath, fromPaste && winPath ? toWSLForInsert(winPath) : winPath, fileName];
   for (const item of candidates) {
     const text = String(item || "").trim();
     if (text) return text;
