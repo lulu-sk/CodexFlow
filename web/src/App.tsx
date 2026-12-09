@@ -7955,6 +7955,7 @@ export default function CodexFlowManagerUI() {
       terminal: normalizeTerminalMode(requestedEnv?.terminal),
       distro: String(requestedEnv?.distro || wslDistro || "").trim(),
     };
+    const savedEnv = providerEnvByIdRef.current[providerId];
     try {
       const result = await window.host.settings.resolveRuntimeEnv?.({
         terminal: fallback.terminal,
@@ -7966,10 +7967,9 @@ export default function CodexFlowManagerUI() {
         terminal: normalizeTerminalMode(result.terminal),
         distro: String(result.distro || fallback.distro || "").trim(),
       };
-      const changed = resolved.terminal !== fallback.terminal
-        || String(resolved.distro || "").toLowerCase() !== String(fallback.distro || "").toLowerCase();
-      const shouldUpdateState = options?.updateState !== false;
-      if (shouldUpdateState && (changed || options?.persist)) {
+      if (options?.updateState === false || providerEnvByIdRef.current[providerId] !== savedEnv) return resolved;
+      const needsPersist = options?.persist && (!savedEnv || !areProviderEnvironmentsEqual(resolved, savedEnv));
+      if (needsPersist || !areProviderEnvironmentsEqual(resolved, fallback)) {
         const nextMap = { ...providerEnvByIdRef.current, [providerId]: resolved };
         providerEnvByIdRef.current = nextMap;
         setProviderEnvById(nextMap);
@@ -7977,7 +7977,7 @@ export default function CodexFlowManagerUI() {
           setTerminalMode(resolved.terminal);
           setWslDistro(resolved.distro);
         }
-        if (options?.persist)
+        if (needsPersist)
           await persistProviders({ activeId: activeProviderIdRef.current, items: providerItemsRef.current, env: nextMap });
       }
       return resolved;

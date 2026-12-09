@@ -91,6 +91,13 @@ describe("resolveVisibleRuntimeEnv", () => {
     mockedHasPwsh.mockRejectedValueOnce(new Error("timeout"));
     expect(await resolveVisibleRuntimeEnv({ terminal: "pwsh" })).toMatchObject({ terminal: "pwsh", changed: false });
   });
+
+  it.each(["windows", "pwsh", "cmd"] as const)("%s 终端解析不枚举 WSL 发行版", async (terminal) => {
+    mockedWsl.listDistrosAsync.mockResolvedValue([{ name: "Example" }]);
+
+    expect(await resolveVisibleRuntimeEnv({ terminal, distro: "Example" })).toMatchObject({ terminal, distro: "Example", changed: false });
+    expect(mockedWsl.listDistrosAsync).not.toHaveBeenCalled();
+  });
 });
 
 describe("extractRuntimeCliName", () => {
@@ -161,6 +168,13 @@ describe("checkRuntimeCli", () => {
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
     expect(mockedExecFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("检查本机 CLI 不等待 WSL 发行版枚举", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+
+    expect(await checkRuntimeCli({ terminal: "pwsh", startupCmd: "codex" })).toMatchObject({ ok: true, terminal: "pwsh" });
+    expect(mockedWsl.listDistrosAsync).not.toHaveBeenCalled();
   });
 
   it("并发检查相同 WSL CLI 时合并为一次 WSL 命令", async () => {

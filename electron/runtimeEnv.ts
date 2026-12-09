@@ -390,10 +390,9 @@ export async function resolveVisibleRuntimeEnv(input: RuntimeEnvInput): Promise<
     };
   }
 
-  const distros = await listRuntimeDistrosCached();
-  const availableDistros = distros.map((item) => String(item?.name || "").trim()).filter(Boolean);
-
   if (requestedTerminal === "wsl") {
+    const distros = await listRuntimeDistrosCached();
+    const availableDistros = distros.map((item) => String(item?.name || "").trim()).filter(Boolean);
     if (distros.length <= 0) {
       return {
         terminal: await pickVisibleWindowsTerminalMode(),
@@ -422,7 +421,7 @@ export async function resolveVisibleRuntimeEnv(input: RuntimeEnvInput): Promise<
       distro: requestedDistro,
       changed: true,
       reason: "pwsh_unavailable",
-      availableDistros,
+      availableDistros: [],
     };
   }
 
@@ -430,7 +429,7 @@ export async function resolveVisibleRuntimeEnv(input: RuntimeEnvInput): Promise<
     terminal: requestedTerminal,
     distro: requestedDistro,
     changed: false,
-    availableDistros,
+    availableDistros: [],
   };
 }
 
