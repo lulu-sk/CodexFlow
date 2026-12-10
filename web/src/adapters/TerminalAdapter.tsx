@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { Terminal } from "@xterm/xterm";
+import { Terminal, type IBuffer, type IBufferCell } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -154,6 +154,85 @@ export type TerminalAdapterOptions = {
 
 // 不同适配器也使用不同版本，标签重绑终端后会重新读屏。
 let nextScreenRevision = 0;
+
+/** 使用 xterm 自己的坐标换算，避免字体、缩放和滚动造成偏移。 */
+function readTerminalMouseCell(term: Terminal, event: MouseEvent): [number, number] | undefined {
+  const core = (term as any)._core;
+  const screen = core?.screenElement as HTMLElement | undefined;
+  if (!screen || !(event.target instanceof Node) || !screen.contains(event.target)) return undefined;
+  return core._mouseService?.getCoords(event, screen, term.cols, term.rows);
+}
+
+type NativeMouseSelection = {
+  provider: "codex" | "claude";
+  bufferType: IBuffer["type"];
+  viewportY: number;
+  cols: number;
+  rows: number;
+  start: number;
+  end: number;
+  highlightedBefore: Set<number>;
+};
+
+/** Codex 用反色，Claude 全屏会话用蓝色背景绘制原生选区。 */
+function isNativeSelectionCell(cell: IBufferCell, provider: NativeMouseSelection["provider"]): boolean {
+  return provider === "codex" ? !!cell.isInverse() : cell.isBgRGB() && cell.getBgColor() === 0x264f78;
+}
+
+/** 记下引擎接管左键前已有的高亮，避免把菜单焦点或其它样式当成拖选。 */
+function beginNativeMouseSelection(term: Terminal, event: MouseEvent, provider: NativeMouseSelection["provider"], previous: NativeMouseSelection | null): NativeMouseSelection | null {
+  const coords = readTerminalMouseCell(term, event);
+  if (!coords) return null;
+  const buffer = term.buffer.active;
+  const { viewportY, type } = buffer;
+  const { cols, rows } = term;
+  const highlightedBefore = new Set<number>();
+  const prior = previous?.provider === provider && readNativeMouseSelection(term, previous) ? previous : null;
+  const priorFirst = prior ? Math.min(prior.start, prior.end) : -1;
+  const priorLast = prior ? Math.max(prior.start, prior.end) : -1;
+  const cell = buffer.getNullCell();
+  for (let y = 0; y < rows; y++) {
+    const line = buffer.getLine(viewportY + y);
+    if (!line) continue;
+    for (let x = 0; x < cols; x++) {
+      const index = y * cols + x;
+      if (line.getCell(x, cell) && isNativeSelectionCell(cell, provider)
+          && (index < priorFirst || index > priorLast || prior?.highlightedBefore.has(index)))
+        highlightedBefore.add(index);
+    }
+  }
+  const start = (coords[1] - 1) * cols + coords[0] - 1;
+  return { provider, bufferType: type, viewportY, cols, rows, start, end: start, highlightedBefore };
+}
+
+/** 读取引擎在本次拖动范围内绘制的选区，跳过没有出现新高亮的手势。 */
+function readNativeMouseSelection(term: Terminal, selection: NativeMouseSelection): string {
+  if (selection.start === selection.end || term.modes.mouseTrackingMode === "none") return "";
+  const buffer = term.buffer.active;
+  const { viewportY, cols, rows } = selection;
+  if (buffer.type !== selection.bufferType || buffer.viewportY !== viewportY || term.cols !== cols || term.rows !== rows) return "";
+  const first = Math.min(selection.start, selection.end);
+  const last = Math.max(selection.start, selection.end);
+  const cell = buffer.getNullCell();
+  let hasNewHighlight = false;
+  let text = "";
+  for (let y = Math.floor(first / cols); y <= Math.floor(last / cols); y++) {
+    const line = buffer.getLine(viewportY + y);
+    if (!line) continue;
+    let start = -1;
+    let end = -1;
+    for (let x = Math.max(0, first - y * cols); x <= Math.min(cols - 1, last - y * cols); x++) {
+      if (!line.getCell(x, cell) || !isNativeSelectionCell(cell, selection.provider)) continue;
+      if (!selection.highlightedBefore.has(y * cols + x)) hasNewHighlight = true;
+      if (start < 0) start = x;
+      end = x + Math.max(1, cell.getWidth());
+    }
+    if (start < 0) continue;
+    if (text && !line.isWrapped) text += "\n";
+    text += line.translateToString(false, start, Math.min(end, cols));
+  }
+  return hasNewHighlight ? text : "";
+}
 
 export function createTerminalAdapter(options?: TerminalAdapterOptions): TerminalAdapterAPI {
   let screenRevision = ++nextScreenRevision;
@@ -3206,7 +3285,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       // 右键菜单：复制 / 粘贴
       const closeCtxMenu = () => { try { dlog('[adapter] ctxmenu.close'); } catch {}
         try { removeCtxMenuOverlay?.(); } catch {}; removeCtxMenuOverlay = null; };
-        const openCtxMenu = (clientX: number, clientY: number) => {
+        /** 根据打开菜单时的选区生成可用的复制操作。 */
+        const openCtxMenu = (clientX: number, clientY: number, selText: string) => {
           closeCtxMenu();
           try { dlog(`[adapter] ctxmenu.open at ${clientX},${clientY}`); } catch {}
           const backdrop = document.createElement('div');
@@ -3243,7 +3323,6 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             btn.onclick = (ev) => { ev.stopPropagation(); if (disabled) return; try { onClick(); } finally { closeCtxMenu(); } };
             return btn;
           };
-          const selText = getXtermSelection();
           const copyBtn = mkBtn(i18n.t('terminal:ctx.copy'), () => { if (selText) copyText(selText); }, !selText);
           const copyLineBtn = mkBtn(i18n.t('terminal:ctx.copyLine'), () => { copyCurrentLogicalLine(); });
           const copyAllBtn = mkBtn(i18n.t('terminal:ctx.copyAll'), () => { copyAll(); });
@@ -3263,10 +3342,60 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             try { document.body.removeChild(backdrop); } catch {}
           };
         };
-        const onContextMenu = (e: MouseEvent) => { try { e.preventDefault(); e.stopPropagation(); openCtxMenu(e.clientX, e.clientY); } catch {} };
+        let localRightPress = false;
+        let nativeMouseSelection: NativeMouseSelection | null = null;
+        /** 本地选区优先，引擎绘制的选区用于右键复制。 */
+        const getContextSelection = () => getXtermSelection()
+          || (term && nativeMouseSelection && options?.getProviderId?.() === nativeMouseSelection.provider
+            ? readNativeMouseSelection(term, nativeMouseSelection) : "");
+        /** 键盘输入和滚动会更换引擎当前显示的区域。 */
+        const clearNativeMouseSelection = () => { nativeMouseSelection = null; };
+        /** 记录引擎原生拖选，有选区时由菜单接管右键，避免引擎清掉选区。 */
+        const onContextMouseButton = (e: MouseEvent) => {
+          if (e.button === 0 && term) {
+            if (e.type === "mousedown") {
+              const provider = options?.getProviderId?.();
+              nativeMouseSelection = !e.shiftKey && (provider === "codex" || provider === "claude") && term.modes.mouseTrackingMode !== "none"
+                ? beginNativeMouseSelection(term, e, provider, nativeMouseSelection) : null;
+            } else if (nativeMouseSelection) {
+              const coords = readTerminalMouseCell(term, e);
+              if (coords) nativeMouseSelection.end = (coords[1] - 1) * nativeMouseSelection.cols + coords[0] - 1;
+              else nativeMouseSelection = null;
+            }
+            return;
+          }
+          if (e.button !== 2) return;
+          if (e.type === "mousedown") localRightPress = !!getContextSelection();
+          if (!localRightPress) return;
+          if (e.type === "mouseup") localRightPress = false;
+          e.preventDefault();
+          e.stopPropagation();
+        };
+        /** 全量鼠标上报也会因光标移动清掉选区，保留移动到右键位置的这段本地操作。 */
+        const onSelectionMouseMove = (e: MouseEvent) => {
+          if (e.buttons === 0 && term?.modes.mouseTrackingMode === "any" && getContextSelection()) e.stopPropagation();
+        };
+        /** 在 xterm 的原生右键处理之前读取当前选区和链接。 */
+        const onContextMenu = (e: MouseEvent) => {
+          e.preventDefault();
+          e.stopPropagation();
+          openCtxMenu(e.clientX, e.clientY, getContextSelection());
+        };
         const hostForContextMenu = container!;
-        hostForContextMenu.addEventListener('contextmenu', onContextMenu);
-        removeContextMenuListener = () => { try { hostForContextMenu.removeEventListener('contextmenu', onContextMenu); } catch {} };
+        hostForContextMenu.addEventListener('mousedown', onContextMouseButton, true);
+        hostForContextMenu.addEventListener('mouseup', onContextMouseButton, true);
+        hostForContextMenu.addEventListener('mousemove', onSelectionMouseMove, true);
+        hostForContextMenu.addEventListener('contextmenu', onContextMenu, true);
+        hostForContextMenu.addEventListener('keydown', clearNativeMouseSelection, true);
+        hostForContextMenu.addEventListener('wheel', clearNativeMouseSelection, true);
+        removeContextMenuListener = () => {
+          hostForContextMenu.removeEventListener('mousedown', onContextMouseButton, true);
+          hostForContextMenu.removeEventListener('mouseup', onContextMouseButton, true);
+          hostForContextMenu.removeEventListener('mousemove', onSelectionMouseMove, true);
+          hostForContextMenu.removeEventListener('contextmenu', onContextMenu, true);
+          hostForContextMenu.removeEventListener('keydown', clearNativeMouseSelection, true);
+          hostForContextMenu.removeEventListener('wheel', clearNativeMouseSelection, true);
+        };
 
         // 窗口失焦或页面隐藏时，主动关闭终端右键菜单，避免透明遮罩残留拦截点击
         try {

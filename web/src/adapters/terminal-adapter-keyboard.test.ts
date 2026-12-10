@@ -2,6 +2,7 @@
 
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalAdapterAPI } from "./TerminalAdapter";
+import type { Terminal } from "@xterm/xterm";
 import * as clipboard from "@/lib/clipboard";
 import type { TerminalMode } from "@/lib/shell";
 import { PROGRAM_STATUS_CAPABILITY_REPLY } from "@/lib/terminal-program-status";
@@ -12,6 +13,8 @@ vi.mock("@/i18n/setup", () => ({
 
 describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
   let createTerminalAdapter: typeof import("./TerminalAdapter").createTerminalAdapter;
+  let Xterm: typeof Terminal;
+  let term: Terminal;
   let adapter: TerminalAdapterAPI;
   let textarea: HTMLTextAreaElement;
   let providerId: string;
@@ -22,6 +25,7 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     // xterm 在加载模块时也会探测画布，需在动态导入前提供替身。
     const canvas = vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
     ({ createTerminalAdapter } = await import("./TerminalAdapter"));
+    ({ Terminal: Xterm } = await import("@xterm/xterm"));
     canvas.mockRestore();
   });
 
@@ -41,7 +45,9 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     const host = document.createElement("div");
     document.body.appendChild(host);
     adapter = createTerminalAdapter({ getProviderId: () => providerId, getTerminalMode: () => terminalMode });
+    const open = vi.spyOn(Xterm.prototype, "open");
     adapter.mount(host);
+    term = open.mock.contexts[0] as Terminal;
     adapter.onData((data) => outbound.push(data));
     textarea = host.querySelector("textarea")!;
     textarea.focus();
@@ -95,6 +101,72 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     paste!.click();
     await vi.waitFor(() => expect(outbound).toEqual(["粘贴文本"]));
     expect(readFiles).toHaveBeenCalledOnce();
+  });
+
+  /** 从终端屏幕按顺序触发右键和菜单。 */
+  function openRightClickMenu(): void {
+    const screen = term.element!.querySelector(".xterm-screen")!;
+    for (const type of ["mousedown", "mouseup", "contextmenu"])
+      screen.dispatchEvent(new MouseEvent(type, { button: 2, buttons: type === "mousedown" ? 2 : 0, bubbles: true, cancelable: true }));
+  }
+
+  it.each(["", "\x1b[?1003;1006h"])("右键复制前保留 xterm 选区（鼠标模式 %j）", async (mode) => {
+    const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
+    const mouse = (term as any)._core._mouseService;
+    vi.spyOn(mouse, "getMouseReportCoords").mockReturnValue({ col: 1, row: 0, x: 8, y: 0 });
+    await renderTerminal(`selected text${mode}`);
+    term.select(0, 0, 8);
+    term.element!.querySelector(".xterm-screen")!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    openRightClickMenu();
+    expect(term.getSelection()).toBe("selected");
+    expect(outbound).toEqual([]);
+    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
+    expect(copy).toHaveBeenCalledWith("selected", { preferBrowser: true });
+
+    term.clearSelection();
+    openRightClickMenu();
+    expect(outbound).toEqual(mode ? ["\x1b[<2;2;1M", "\x1b[<2;2;1m"] : []);
+  });
+
+  it.each([
+    ["codex", "\x1b[7m", true],
+    ["codex", "\x1b[7m", false],
+    ["claude", "\x1b[48;2;38;79;120m", true],
+    ["claude", "\x1b[48;2;38;79;120m", false],
+  ] as const)("右键只复制 %s 本次拖选的高亮（样式 %j，新高亮 %s）", async (provider, highlight, newSelection) => {
+    providerId = provider;
+    const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
+    const mouse = (term as any)._core._mouseService;
+    const coords = vi.spyOn(mouse, "getCoords").mockReturnValue([1, 1]);
+    vi.spyOn(mouse, "getMouseReportCoords").mockReturnValue({ col: 1, row: 0, x: 8, y: 0 });
+    const plain = "native text";
+    const highlighted = `${highlight}native\x1b[0m text`;
+    await renderTerminal(`\x1b[?1049h\x1b[?1003;1006h${newSelection ? plain : highlighted}`);
+    const screen = term.element!.querySelector(".xterm-screen")!;
+    screen.dispatchEvent(new MouseEvent("mousedown", { button: 0, buttons: 1, bubbles: true }));
+    coords.mockReturnValue([7, 1]);
+    screen.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true }));
+    if (newSelection) await renderTerminal(`\r${highlighted}`);
+
+    expect(term.hasSelection()).toBe(false);
+    outbound.length = 0;
+    openRightClickMenu();
+    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
+    expect(outbound).toEqual(newSelection ? [] : ["\x1b[<2;2;1M", "\x1b[<2;2;1m"]);
+    if (!newSelection) {
+      expect(copy).not.toHaveBeenCalled();
+      return;
+    }
+    expect(copy).toHaveBeenCalledWith("native", { preferBrowser: true });
+
+    // 再拖同一区域时，引擎可能保留上次渲染的高亮。
+    coords.mockReturnValue([1, 1]);
+    screen.dispatchEvent(new MouseEvent("mousedown", { button: 0, buttons: 1, bubbles: true }));
+    coords.mockReturnValue([7, 1]);
+    screen.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true }));
+    openRightClickMenu();
+    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
+    expect(copy.mock.calls.map(([text]) => text)).toEqual(["native", "native"]);
   });
 
   it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
