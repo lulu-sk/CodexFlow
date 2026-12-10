@@ -175,6 +175,7 @@
   "historySessionLoadFailed": "Failed to load the history session. Please try again.",
   "ctx": {
     "copy": "Copy",
+    "copyLink": "Copy Link",
     "copyLine": "Copy Line",
     "copyAll": "Copy All",
     "paste": "Paste"

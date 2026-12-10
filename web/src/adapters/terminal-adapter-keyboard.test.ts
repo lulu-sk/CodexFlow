@@ -169,6 +169,19 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(copy.mock.calls.map(([text]) => text)).toEqual(["native", "native"]);
   });
 
+  it.each([
+    ["https://example.com/path", "https://example.com/path"],
+    ["\x1b]8;;https://example.org/target\x1b\\标签\x1b]8;;\x1b\\", "https://example.org/target"],
+  ])("右键复制终端链接目标 %j", async (display, url) => {
+    const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
+    const mouse = (term as any)._core._mouseService;
+    vi.spyOn(mouse, "getCoords").mockReturnValue([1, 1]);
+    await renderTerminal(`${display}  结尾`);
+    openRightClickMenu();
+    Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copyLink")!.click();
+    expect(copy).toHaveBeenCalledWith(url, { preferBrowser: true });
+  });
+
   it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
     const before = adapter.getScreenRevision!();
     await renderTerminal("ready");

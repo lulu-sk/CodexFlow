@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { Terminal, type IBuffer, type IBufferCell } from "@xterm/xterm";
+import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -161,6 +161,27 @@ function readTerminalMouseCell(term: Terminal, event: MouseEvent): [number, numb
   const screen = core?.screenElement as HTMLElement | undefined;
   if (!screen || !(event.target instanceof Node) || !screen.contains(event.target)) return undefined;
   return core._mouseService?.getCoords(event, screen, term.cols, term.rows);
+}
+
+/** 复用 xterm 对可见网址和 OSC 8 超链接的识别，按右键所在的单元格取目标地址。 */
+function readTerminalContextLink(term: Terminal | null, event: MouseEvent): string {
+  if (!term || event.button !== 2) return "";
+  const coords = readTerminalMouseCell(term, event);
+  if (!coords) return "";
+  const [column, row] = coords;
+  const line = row + term.buffer.active.viewportY;
+  const cell = line * term.cols + column;
+  const providers: ILinkProvider[] = (term as any)._core?._linkProviderService?.linkProviders ?? [];
+  const matches: string[] = [];
+  for (const provider of providers) {
+    provider.provideLinks(line, (links) => {
+      const hit = links?.find(({ range }) =>
+        range.start.y * term.cols + range.start.x <= cell && cell <= range.end.y * term.cols + range.end.x);
+      if (hit) matches.push(hit.text);
+    });
+    if (matches.length) return matches[0];
+  }
+  return "";
 }
 
 type NativeMouseSelection = {
@@ -3285,8 +3306,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       // 右键菜单：复制 / 粘贴
       const closeCtxMenu = () => { try { dlog('[adapter] ctxmenu.close'); } catch {}
         try { removeCtxMenuOverlay?.(); } catch {}; removeCtxMenuOverlay = null; };
-        /** 根据打开菜单时的选区生成可用的复制操作。 */
-        const openCtxMenu = (clientX: number, clientY: number, selText: string) => {
+        /** 根据打开菜单时的选区和链接生成可用的复制操作。 */
+        const openCtxMenu = (clientX: number, clientY: number, link: string, selText: string) => {
           closeCtxMenu();
           try { dlog(`[adapter] ctxmenu.open at ${clientX},${clientY}`); } catch {}
           const backdrop = document.createElement('div');
@@ -3328,6 +3349,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
           const copyAllBtn = mkBtn(i18n.t('terminal:ctx.copyAll'), () => { copyAll(); });
           const pasteBtn = mkBtn(i18n.t('terminal:ctx.paste'), () => { pasteFromClipboard(); });
           menu.appendChild(copyBtn);
+          if (link) menu.appendChild(mkBtn(i18n.t('terminal:ctx.copyLink'), () => { void copyText(link); }));
           menu.appendChild(copyLineBtn);
           menu.appendChild(copyAllBtn);
           menu.appendChild(pasteBtn);
@@ -3350,7 +3372,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             ? readNativeMouseSelection(term, nativeMouseSelection) : "");
         /** 键盘输入和滚动会更换引擎当前显示的区域。 */
         const clearNativeMouseSelection = () => { nativeMouseSelection = null; };
-        /** 记录引擎原生拖选，有选区时由菜单接管右键，避免引擎清掉选区。 */
+        /** 记录引擎原生拖选，有选区或链接时由菜单接管右键，避免引擎清掉选区。 */
         const onContextMouseButton = (e: MouseEvent) => {
           if (e.button === 0 && term) {
             if (e.type === "mousedown") {
@@ -3365,7 +3387,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             return;
           }
           if (e.button !== 2) return;
-          if (e.type === "mousedown") localRightPress = !!getContextSelection();
+          if (e.type === "mousedown") localRightPress = !!getContextSelection() || !!readTerminalContextLink(term, e);
           if (!localRightPress) return;
           if (e.type === "mouseup") localRightPress = false;
           e.preventDefault();
@@ -3379,7 +3401,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         const onContextMenu = (e: MouseEvent) => {
           e.preventDefault();
           e.stopPropagation();
-          openCtxMenu(e.clientX, e.clientY, getContextSelection());
+          openCtxMenu(e.clientX, e.clientY, readTerminalContextLink(term, e), getContextSelection());
         };
         const hostForContextMenu = container!;
         hostForContextMenu.addEventListener('mousedown', onContextMouseButton, true);

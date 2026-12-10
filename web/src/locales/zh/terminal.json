@@ -175,6 +175,7 @@
   "historySessionLoadFailed": "历史会话加载失败，请稍后重试。",
   "ctx": {
     "copy": "复制",
+    "copyLink": "复制链接",
     "copyLine": "复制整行",
     "copyAll": "复制全部",
     "paste": "粘贴"
