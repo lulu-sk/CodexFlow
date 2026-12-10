@@ -2,7 +2,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   resolveGeminiImageDirWinPath,
   resolveGeminiProjectIdentifier,
@@ -30,6 +30,16 @@ function createTempDir(prefix: string): string {
 
 describe("Gemini 项目临时目录解析", () => {
   const tempDirs: string[] = [];
+
+  beforeEach(() => {
+    const access = fsp.access;
+    // WSL 用例只模拟注册表，不访问本机发行版里的项目标记文件。
+    vi.spyOn(fsp, "access").mockImplementation(async (target, mode) => {
+      if (String(target).startsWith("\\\\wsl.localhost\\"))
+        throw Object.assign(new Error("测试目录没有项目标记"), { code: "ENOENT" });
+      return access(target, mode);
+    });
+  });
 
   afterEach(async () => {
     try { vi.restoreAllMocks(); } catch {}
