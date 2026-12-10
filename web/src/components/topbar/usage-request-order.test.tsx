@@ -175,6 +175,36 @@ it.each(["codex", "claude", "gemini"] as const)("%s 的 API Key 模式隐藏用�
   expect(query[id]).toHaveBeenCalledTimes(1);
 });
 
+it.each([true, false])("Codex 图标里的 /ultrafast 开关读取并更新共享设置（API Key：%s）", async (apiKey) => {
+  usageAuth.mockResolvedValue({ ok: true, apiKey });
+  hover.open = true;
+  const onChange = vi.fn();
+  const distro = `TestLinux-${++serial}`;
+  /** 模拟设置值和保存状态传回顶部栏。 */
+  const renderWithSetting = (enabled: boolean, saveState: "idle" | "saving" = "idle") => render(
+    <ProviderSwitcher activeId="codex" providers={[]} onChange={vi.fn()} terminalMode="wsl" distro={distro}
+      codexUltrafast={{ enabled, saveState, onChange }} />,
+  );
+  /** 读取实际渲染的快捷开关。 */
+  const toggle = () => container.querySelector<HTMLButtonElement>('[role="switch"]')!;
+
+  await renderWithSetting(false);
+  expect(toggle().getAttribute("aria-checked")).toBe("false");
+  await act(async () => toggle().click());
+  expect(onChange).toHaveBeenCalledWith(true);
+
+  await renderWithSetting(false, "saving");
+  await act(async () => toggle().click());
+  expect(onChange).toHaveBeenCalledTimes(1);
+
+  await renderWithSetting(true);
+  expect(toggle().getAttribute("aria-checked")).toBe("true");
+  await act(async () => toggle().click());
+  expect(onChange).toHaveBeenLastCalledWith(false);
+  expect(query.codex).toHaveBeenCalledTimes(apiKey ? 0 : 1);
+  expect(account).toHaveBeenCalledTimes(apiKey ? 0 : 1);
+});
+
 it("Grok 的 API Key 模式只显示中性提示", async () => {
   hover.open = true;
   query.grok.mockResolvedValue({ ok: true, apiKey: true });

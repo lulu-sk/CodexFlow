@@ -7510,6 +7510,7 @@ export default function CodexFlowManagerUI() {
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState<boolean>();
+  const [codexUltrafastSaveState, setCodexUltrafastSaveState] = useState<"idle" | "saving" | "error">("idle");
   const ultrafastProjectWinPath = selectedProject?.winPath;
   const ultrafastProjectWslPath = selectedProject?.wslPath;
   const ultrafastRuntime = providerEnvById.codex;
@@ -7600,6 +7601,31 @@ export default function CodexFlowManagerUI() {
     startupOptionsRef.current = null;
     setStartupOptions(null);
   }, []);
+
+  /** 保存 Codex 图标里的快捷开关，并同步设置页的已保存值。 */
+  const saveCodexUltrafastMenu = useCallback(async (enabled: boolean) => {
+    setCodexUltrafastSaveState("saving");
+    try {
+      if (enabled) {
+        await window.host.codex.warmUltrafastCatalog({
+          enabling: true, winPath: ultrafastProjectWinPath, wslPath: ultrafastProjectWslPath,
+        }).catch(() => false);
+      }
+      const saved = await window.host.settings.update({
+        codexUltrafastMenu: enabled,
+        confirmedStartupOptions: ["codexUltrafast"],
+      });
+      if (saved.codexUltrafastMenu !== enabled || !saved.confirmedStartupOptions?.includes("codexUltrafast")) {
+        throw new Error("未能保存 /ultrafast 设置");
+      }
+      confirmedStartupOptionsRef.current = saved.confirmedStartupOptions;
+      setCodexUltrafastMenu(saved.codexUltrafastMenu);
+      setCodexUltrafastSaveState("idle");
+    } catch (error) {
+      console.warn("settings.update failed", error);
+      setCodexUltrafastSaveState("error");
+    }
+  }, [ultrafastProjectWinPath, ultrafastProjectWslPath]);
 
   /** 将选择和确认标识一起保存。 */
   const saveStartupOptions = useCallback(async (values: StartupOptionValues): Promise<void> => {
@@ -14085,7 +14111,7 @@ export default function CodexFlowManagerUI() {
   /** 等主窗口和更新检查就绪后，将未确认的重要选项集中展示一次。 */
   useEffect(() => {
     if (isDetachedTabWindow || !startupChecksComplete || startupOptionsCheckedRef.current || startupOptionsRef.current
-      || settingsOpen || aboutOpen || update.open || update.pending || updatePreview || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
+      || codexUltrafastSaveState === "saving" || settingsOpen || aboutOpen || update.open || update.pending || updatePreview || noUpdateDialog || updateErrorDialog.show || legacyResumePrompt || blockingNotice) return;
     let cancelled = false;
     const timer = window.setTimeout(() => {
       void window.host?.onboarding?.get().then(legacy => {
@@ -14098,7 +14124,7 @@ export default function CodexFlowManagerUI() {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [aboutOpen, blockingNotice, hasCodexHistory, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
+  }, [aboutOpen, blockingNotice, codexUltrafastSaveState, hasCodexHistory, isDetachedTabWindow, legacyResumePrompt, noUpdateDialog, openStartupOptions, settingsOpen,
     startupChecksComplete, startupOptions, update.open, update.pending, updateErrorDialog.show, updatePreview]);
 
   const closeTabLabel = t('common:close') as string;
@@ -14148,6 +14174,7 @@ export default function CodexFlowManagerUI() {
 		          terminalMode={terminalMode}
 		          distro={terminalMode === "wsl" ? wslDistro : undefined}
 		          themeMode={themeMode}
+		          codexUltrafast={{ enabled: codexUltrafastMenu === true, saveState: codexUltrafastSaveState, onChange: saveCodexUltrafastMenu }}
 		        />
 	      </div>
 	      <div className={`flex items-center gap-2 ${showHistoryPanel ? "" : "pr-[44px]"}`}>
@@ -18724,6 +18751,9 @@ export default function CodexFlowManagerUI() {
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
             setCodexUltrafastMenu(saved.codexUltrafastMenu);
+            if (codexUltrafastChanged && saved.codexUltrafastMenu === v.codexUltrafastMenu) {
+              setCodexUltrafastSaveState((state) => state === "error" ? "idle" : state);
+            }
             const savedShortcut = saved.messageSendShortcut ?? "ctrl_enter";
             setMessageSendShortcut(savedShortcut);
             try { window.localStorage.setItem(MESSAGE_SEND_SHORTCUT_STORAGE_KEY, savedShortcut); } catch {}

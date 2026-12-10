@@ -138,6 +138,9 @@
     "codexUltrafast": {
       "label": "Ultrafast 兼容模式（实验性）",
       "desc": "为部分模型补充 Ultrafast 速度选项，采用独立终端运行方式，与 Codex 原生模式存在少量兼容性差异，默认关闭。",
+      "quickLabel": "Ultrafast 兼容模式",
+      "quickHint": "对新开的内置终端生效。",
+      "saveError": "保存失败，请重试。",
       "preparing": "正在准备 /ultrafast…"
     },
     "claudeCode": {

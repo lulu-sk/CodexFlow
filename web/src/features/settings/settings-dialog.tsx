@@ -802,7 +802,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setClaudeCodeReadAgentHistory(!!values.claudeCodeReadAgentHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
-    setCodexUltrafastMenu(values.codexUltrafastMenu);
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
     setGitWorktreeExternalGitToolCustomCommand(String(values.gitWorktree?.externalGitToolCustomCommand || ""));
@@ -816,6 +815,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       trueColor: values.terminalCapabilities?.trueColor === true,
     });
   }, [open]);
+
+  useEffect(() => {
+    if (open) setCodexUltrafastMenu(values.codexUltrafastMenu);
+  }, [open, values.codexUltrafastMenu]);
 
   /**
    * 探测 Windows 下常见 Git / Git Bash 安装路径（仅用于设置面板展示“自动探测”的结果）。
