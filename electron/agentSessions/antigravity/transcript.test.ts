@@ -7,6 +7,7 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { discoverAntigravitySessionFiles } from "./discovery";
 import { parseAntigravitySessionFile } from "./parser";
+import { readAntigravityIndexedDate } from "./transcript";
 
 const Database = require("better-sqlite3") as new (filename: string) => {
   exec(sql: string): void;
@@ -57,6 +58,22 @@ afterEach(() => {
 });
 
 describe("Antigravity transcript 与索引会话", () => {
+  it("DB 会话的列表预排序、摘要和详情都优先使用官方活动时间", async () => {
+    const cli = path.join(home, "antigravity-cli");
+    writeSummaries(cli, [{ id: "conv-db", time: "2026-03-16 10:00:00.1234567+00:00" }]);
+    const conversations = path.join(cli, "conversations");
+    fs.mkdirSync(conversations);
+    const filePath = path.join(conversations, "conv-db.db");
+    const db = new Database(filePath);
+    db.exec("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB)");
+    db.close();
+    const expected = Date.parse("2026-03-16T10:00:00.123Z");
+    const stat = fs.statSync(filePath);
+    expect(readAntigravityIndexedDate(filePath, new Map())).toBe(expected);
+    expect((await parseAntigravitySessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs: stat.mtimeMs + 10000 })).date).toBe(expected);
+    expect((await parse(filePath)).date).toBe(expected);
+  });
+
   it("解析新版 transcript：只显示用户输入、同一步骤取最后一条、容忍残缺尾行，并用索引补工作目录", async () => {
     const cli = path.join(home, ".gemini", "antigravity-cli");
     writeSummaries(cli, [{ id: "conv-1", workspace: "file:///C:/work/demo%20app" }]);

@@ -63,7 +63,8 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   };
 });
 
-import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
+import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
+import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
 import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
 
 const originalCwd = process.cwd();
@@ -153,6 +154,54 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
   vi.mocked(loadCodexStateSnapshot).mockResolvedValue([entry]);
   return { key, entry, cached };
 }
+
+describe("electron/indexer Antigravity 历史日期", () => {
+  it("空 WAL 被触碰后纠正旧索引日期，且不再次刷新会话", async () => {
+    const conversations = path.join(userDataDir, "antigravity-cli", "conversations");
+    await fsp.mkdir(conversations, { recursive: true });
+    const filePath = path.join(conversations, "test-session.db");
+    const Database = getSqliteDatabaseConstructor();
+    const db = new Database(filePath);
+    try {
+      db.exec("CREATE TABLE steps (idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB)");
+    } finally {
+      db.close();
+    }
+    const oldActivity = new Date("2025-01-01T00:00:00Z");
+    const recentTouch = new Date("2025-01-03T00:00:00Z");
+    const walPath = `${filePath}-wal`;
+    await fsp.utimes(filePath, oldActivity, oldActivity);
+    await fsp.writeFile(walPath, "");
+    await fsp.utimes(walPath, recentTouch, recentTouch);
+    const stat = await fsp.stat(filePath);
+    const key = filePath.replace(/\\/g, "/").toLowerCase();
+    (global as any).__indexer.index.files[key] = {
+      sig: { mtimeMs: stat.mtimeMs, size: stat.size, auxMtimeMs: recentTouch.getTime(), auxSize: 0, parserRevision: 1 },
+      summary: { providerId: "antigravity", id: "antigravity:test-session", filePath, date: recentTouch.getTime() },
+    };
+
+    await expect(reconcileIndexedHistoryFile(filePath, "antigravity")).resolves.toBe("updated");
+    expect(getIndexedSummaries()[0]?.date).toBe(oldActivity.getTime());
+    const laterTouch = new Date(recentTouch.getTime() + 60_000);
+    await fsp.writeFile(walPath, "");
+    await fsp.utimes(walPath, laterTouch, laterTouch);
+    await expect(reconcileIndexedHistoryFile(filePath, "antigravity")).resolves.toBe("unchanged");
+  });
+
+  it("非空 WAL 仍参与主库修改时间兜底", async () => {
+    const filePath = path.join(userDataDir, "test-session.db");
+    const oldActivity = new Date("2025-01-01T00:00:00Z");
+    const walActivity = new Date("2025-01-03T00:00:00Z");
+    await fsp.writeFile(filePath, "");
+    await fsp.writeFile(`${filePath}-wal`, Buffer.alloc(4096));
+    await fsp.utimes(filePath, oldActivity, oldActivity);
+    await fsp.utimes(`${filePath}-wal`, walActivity, walActivity);
+
+    const observed = await observeHistoryFile("antigravity", filePath);
+    expect(observed?.signature.auxSize).toBe(4096);
+    expect(observed?.effectiveMtimeMs).toBe(walActivity.getTime());
+  });
+});
 
 describe("electron/indexer Codex preview", () => {
   it("超限文件不变时复用错误，文件改小后重新读取并恢复摘要", async () => {
