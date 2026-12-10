@@ -1,5 +1,5 @@
-import { afterEach, describe, expect, it, vi } from "vitest";
-import { promises as fsp } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
@@ -36,6 +36,17 @@ const Database = require("better-sqlite3") as new (filename: string) => TestDb;
 const tempDirs: string[] = [];
 const originalCwd = process.cwd();
 const originalCodexSqliteHome = process.env.CODEX_SQLITE_HOME;
+
+beforeEach(() => {
+  delete process.env.CODEX_SQLITE_HOME;
+  const statSync = fs.statSync;
+  // 测试数据都在本机临时目录，WSL 别名不能触发真实发行版的文件探测。
+  vi.spyOn(fs, "statSync").mockImplementation((file, options) => {
+    if (typeof file === "string" && /^\\\\wsl(?:\.localhost|\$)\\/i.test(file))
+      throw Object.assign(new Error("测试文件不在 WSL 中"), { code: "ENOENT" });
+    return statSync(file, options);
+  });
+});
 
 afterEach(async () => {
   process.chdir(originalCwd);
