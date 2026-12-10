@@ -9,7 +9,7 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ProxyAgent, setGlobalDispatcher, Agent } from 'undici';
-import { PTYManager, setTermDebug, stripTerminalProxyEnvironment } from "./pty";
+import { PTYManager, appendWslEnv, setTermDebug, stripTerminalProxyEnvironment } from "./pty";
 import { readWindowsDesktopVersion } from "./windowsDesktopVersion";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
 import { readWindowsClipboardFiles } from "./clipboardFiles";
@@ -89,7 +89,7 @@ import { getQuitConfirmDialogTextForLocale } from "./locales/quitConfirm";
 import { registerQuitConfirmIPC, requestQuitConfirmFromRenderer } from "./quitConfirmBridge";
 import { CodexBridge, type CodexBridgeOptions } from "./codex/bridge";
 import { applyCodexAuthBackupAsync, deleteCodexAuthBackupAsync, isSafeAuthBackupId, listCodexAuthBackupsAsync, preserveCodexAuthBeforeSwitchAsync, readCodexAuthBackupMetaAsync, resolveCodexAccountSignature, resolveCodexAuthJsonPathAsync, upsertCodexAuthBackupAsync, upsertCodexAuthBackupMetaOnlyAsync } from "./codex/authBackups";
-import { ensureAllCodexNotifications } from "./codex/config";
+import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications } from "./codex/config";
 import { startCodexNotificationBridge, stopCodexNotificationBridge } from "./codex/notifications";
 import type { CodexStateCleanupResult } from "./codexStateCleanup";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
@@ -3269,8 +3269,8 @@ ipcMain.handle('pty:open', async (_event, args: {
   });
   const isClaude = launch.env?.CLAUDE_CODEXFLOW_PROVIDER_ID === "claude" && !!launch.startupCmd.trim();
   const cfg = isClaude ? settings.getSettings() : undefined;
-  const codexUltrafast = !isClaude && launch.env?.CODEXFLOW_NOTIFY_PROVIDER_ID === "codex" && !!launch.startupCmd.trim()
-    && settings.getSettings().codexUltrafastMenu === true;
+  const isCodex = !isClaude && launch.env?.CODEXFLOW_NOTIFY_PROVIDER_ID === "codex" && !!launch.startupCmd.trim();
+  const codexUltrafast = isCodex && settings.getSettings().codexUltrafastMenu === true;
   const opened = await ptyManager.openWSLConsole({
     terminal: requestedTerminal,
     distro: requestedDistro,
@@ -3285,7 +3285,13 @@ ipcMain.handle('pty:open', async (_event, args: {
       command: launch.startupCmd, terminal, env,
       network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
       resolveSystemProxy: resolveSystemProxySpec,
-    }) : undefined,
+    }) : isCodex ? async (terminal, env) => {
+      const notifyEnv = codexLegacyNotifyEnvironment(terminal, requestedDistro, args?.codexPrimaryCmd || launch.startupCmd);
+      const launchEnv = { ...env, ...notifyEnv };
+      if (terminal === "wsl")
+        launchEnv.WSLENV = appendWslEnv(env.WSLENV, Object.keys(notifyEnv));
+      return { startupCmd: launch.startupCmd, env: launchEnv };
+    } : undefined,
     prepareStartupCommand: codexUltrafast ? (terminal, env) => {
       const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
       return prepareCodexUltrafastStartupCommand({
