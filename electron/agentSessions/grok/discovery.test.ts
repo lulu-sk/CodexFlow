@@ -18,6 +18,7 @@ const originalGrokHome = process.env.GROK_HOME;
 
 beforeEach(() => {
   delete process.env.GROK_HOME;
+  vi.spyOn(os, "homedir").mockReturnValue(path.join(os.tmpdir(), "grok-example-home"));
   wslMocks.execInWslAsync.mockReset();
   wslMocks.getDistroHomeSubPathUNCAsync.mockReset();
   wslMocks.listDistrosAsync.mockReset();
@@ -81,7 +82,7 @@ describe("getGrokRootCandidatesFastAsync", () => {
     ]);
     wslMocks.execInWslAsync.mockResolvedValue("/opt/grok-home");
 
-    const candidates = await getGrokRootCandidatesFastAsync();
+    const candidates = await getGrokRootCandidatesFastAsync(false);
 
     expect(wslMocks.execInWslAsync).toHaveBeenCalledWith(
       "TestDistro",
@@ -110,7 +111,7 @@ describe("getGrokRootCandidatesFastAsync", () => {
     ]);
     wslMocks.execInWslAsync.mockResolvedValue(configuredHome);
 
-    await getGrokRootCandidatesFastAsync();
+    await getGrokRootCandidatesFastAsync(false);
 
     expect(wslMocks.wslToUNC).not.toHaveBeenCalled();
   });
