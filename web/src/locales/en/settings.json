@@ -138,6 +138,9 @@
     "codexUltrafast": {
       "label": "Ultrafast compatibility mode (experimental)",
       "desc": "Adds an Ultrafast speed option for some models. It uses a separate terminal launch mode with minor compatibility differences from native Codex. Off by default.",
+      "quickLabel": "Ultrafast compatibility mode",
+      "quickHint": "For new built-in terminal sessions.",
+      "saveError": "Could not save the setting. Try again.",
       "preparing": "Preparing /ultrafast…"
     },
     "claudeCode": {

@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import React, { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import type { TFunction } from "i18next";
 import { Button, type ButtonProps } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
-import { Gauge, RotateCcw } from "lucide-react";
+import { Gauge, RotateCcw, Zap } from "lucide-react";
 import type { AppSettings, CodexAccountInfo, CodexRateLimitSnapshot } from "@/types/host";
 import {
   computeRefreshInterval,
@@ -85,7 +85,7 @@ function readCodexAccountCache(envKey: string): CodexAccountCacheEntry {
 /**
  * 使用带缓存的 Codex 账号状态：用于在顶部栏用量面板展示“状态/套餐”。
  */
-function useCodexAccountCached(envKey: string): [
+function useCodexAccountCached(envKey: string, showUsage: boolean): [
   FetchState<CodexAccountInfo>,
   () => void,
   { attempted: boolean },
@@ -139,12 +139,12 @@ function useCodexAccountCached(envKey: string): [
         CODEX_ACCOUNT_CACHE.set(envKey, { attemptedAt: null, data: null, error: null });
         setAttempted(false);
         setState({ loading: false, error: null, data: null });
-        fetchAccount();
+        if (showUsage) fetchAccount();
       } catch {}
     };
     window.addEventListener(CODEX_AUTH_CHANGED_EVENT, onAuthChanged as any);
     return () => window.removeEventListener(CODEX_AUTH_CHANGED_EVENT, onAuthChanged as any);
-  }, [envKey, fetchAccount]);
+  }, [envKey, fetchAccount, showUsage]);
 
   return [state, fetchAccount, { attempted }];
 }
@@ -255,7 +255,7 @@ type CodexRateLoadPolicy = "always" | "ifMissing" | "never";
 /**
  * 使用带缓存的 Codex 用量状态：避免组件反复挂载时重复拉取；支持“仅首次无缓存时自动拉取”。
  */
-function useCodexRateCached(envKey: string): [
+function useCodexRateCached(envKey: string, showUsage = true): [
   FetchState<CodexRateLimitSnapshot>,
   () => void,
   { attempted: boolean },
@@ -322,12 +322,12 @@ function useCodexRateCached(envKey: string): [
         CODEX_RATE_CACHE.set(envKey, { attemptedAt: null, data: null, error: null });
         setAttempted(false);
         setState({ loading: false, error: null, data: null });
-        fetchRate();
+        if (showUsage) fetchRate();
       } catch {}
     };
     window.addEventListener(CODEX_AUTH_CHANGED_EVENT, onAuthChanged as any);
     return () => window.removeEventListener(CODEX_AUTH_CHANGED_EVENT, onAuthChanged as any);
-  }, [envKey, fetchRate]);
+  }, [envKey, fetchRate, showUsage]);
 
   return [state, fetchRate, { attempted }];
 }
@@ -416,6 +416,12 @@ export type CodexUsageHoverCardProps = {
   loadPolicy?: CodexRateLoadPolicy;
   enableAutoRefreshInterval?: boolean;
   enableGlobalRefreshEvent?: boolean;
+  showUsage?: boolean;
+  ultrafast?: {
+    enabled: boolean;
+    saveState: "idle" | "saving" | "error";
+    onChange: (enabled: boolean) => void;
+  };
 };
 
 /**
@@ -430,24 +436,32 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   loadPolicy = "always",
   enableAutoRefreshInterval = true,
   enableGlobalRefreshEvent = true,
+  showUsage = true,
+  ultrafast,
 }) => {
   const { t } = useTranslation(["common", "settings"]);
   const envKey = useMemo(() => resolveCodexEnvKey(terminalMode, distro), [terminalMode, distro]);
-  const [rateState, reloadRate] = useCodexRateCached(envKey);
-  const [accountState, reloadAccount, accountMeta] = useCodexAccountCached(envKey);
-  const apiKeyMode = accountState.data?.authMode === "apiKey";
+  const [rateState, reloadRate] = useCodexRateCached(envKey, showUsage);
+  const [accountState, reloadAccount, accountMeta] = useCodexAccountCached(envKey, showUsage);
+  const usageVisible = showUsage && accountState.data?.authMode !== "apiKey";
   const hover = useHoverCard();
+  const [keyboardOpen, setKeyboardOpen] = useState(false);
+  const panelOpen = hover.open || keyboardOpen;
+  const ultrafastHintId = useId();
   const lastManualRefreshAtRef = useRef<number>(0);
   const lastAutoLoadKeyRef = useRef<string | null>(null);
 
   useEffect(() => {
-    if (!hover.open) return;
+    if (!showUsage || !panelOpen) return;
     if (accountMeta.attempted) return;
     reloadAccount();
-  }, [accountMeta.attempted, hover.open, reloadAccount]);
+  }, [accountMeta.attempted, panelOpen, reloadAccount, showUsage]);
 
   useEffect(() => {
-    if (apiKeyMode || loadPolicy === "never") return;
+    if (!usageVisible || loadPolicy === "never") {
+      lastAutoLoadKeyRef.current = null;
+      return;
+    }
     if (lastAutoLoadKeyRef.current === envKey) return;
     lastAutoLoadKeyRef.current = envKey;
     if (loadPolicy === "always") {
@@ -458,11 +472,11 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     if (loadPolicy === "ifMissing" && !attemptedInCache) {
       reloadRate();
     }
-  }, [apiKeyMode, envKey, loadPolicy, reloadRate]);
+  }, [usageVisible, envKey, loadPolicy, reloadRate]);
 
   // 监听渲染进程全局的“用量刷新请求”事件；冷却时间 1 分钟
   useEffect(() => {
-    if (apiKeyMode || !enableGlobalRefreshEvent) return undefined;
+    if (!usageVisible || !enableGlobalRefreshEvent) return undefined;
     const onRefresh = () => {
       try {
         const now = Date.now();
@@ -473,15 +487,15 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     };
     window.addEventListener(CODEX_RATE_REFRESH_EVENT, onRefresh as any);
     return () => window.removeEventListener(CODEX_RATE_REFRESH_EVENT, onRefresh as any);
-  }, [apiKeyMode, enableGlobalRefreshEvent, reloadRate]);
+  }, [usageVisible, enableGlobalRefreshEvent, reloadRate]);
 
   useEffect(() => {
-    if (apiKeyMode || !enableAutoRefreshInterval) return undefined;
+    if (!usageVisible || !enableAutoRefreshInterval) return undefined;
     if (!rateState.data) return undefined;
     const interval = computeRefreshInterval(rateState.data);
     const timer = window.setTimeout(() => reloadRate(), interval);
     return () => window.clearTimeout(timer);
-  }, [apiKeyMode, enableAutoRefreshInterval, rateState.data, reloadRate]);
+  }, [usageVisible, enableAutoRefreshInterval, rateState.data, reloadRate]);
 
   const dominantWindow = useMemo(
     () => resolveDominantUsageWindow(rateState.data ?? null),
@@ -516,7 +530,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   }, [accountState.data]);
 
   const accountStatusText = useMemo(() => {
-    if (!accountMeta.attempted && hover.open) {
+    if (!accountMeta.attempted && panelOpen) {
       return t("settings:codexAccount.statusLoading", "正在读取账号信息…") as string;
     }
     if (accountState.loading && !accountState.data) {
@@ -526,7 +540,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
       return t("settings:codexAccount.statusError", "账号信息不可用") as string;
     }
     return resolveAccountLabel(accountState.data, t);
-  }, [accountMeta.attempted, accountState.data, accountState.error, accountState.loading, hover.open, t]);
+  }, [accountMeta.attempted, accountState.data, accountState.error, accountState.loading, panelOpen, t]);
 
   const planText = useMemo(() => {
     if (!signedIn) return "";
@@ -534,7 +548,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   }, [accountState.data?.plan, signedIn, t]);
 
   const planBadgeText = useMemo(() => {
-    if (!accountMeta.attempted && hover.open) return "…";
+    if (!accountMeta.attempted && panelOpen) return "…";
     if (accountState.loading && !accountState.data) return "…";
     if (accountState.error) return "—";
     if (!signedIn) return "—";
@@ -544,7 +558,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     accountState.data,
     accountState.error,
     accountState.loading,
-    hover.open,
+    panelOpen,
     planText,
     signedIn,
   ]);
@@ -554,57 +568,107 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
       className={`relative ${className ?? ""}`}
       onMouseEnter={hover.onEnter}
       onMouseLeave={hover.onLeave}
+      onFocus={(event) => {
+        if (ultrafast && event.target.matches(":focus-visible")) setKeyboardOpen(true);
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.contains(event.relatedTarget)) setKeyboardOpen(false);
+      }}
+      onKeyDown={(event) => {
+        if (!ultrafast || event.key !== "Escape" || !panelOpen) return;
+        event.stopPropagation();
+        event.currentTarget.querySelector("button")?.focus();
+        setKeyboardOpen(false);
+        hover.onLeave();
+      }}
     >
-      {renderTrigger(apiKeyMode ? {
+      {renderTrigger(!usageVisible ? {
         rateState: { loading: false, error: null, data: null },
         percentLabel: "",
         summaryLabel: t("common:apiKeyMode", "API Key 模式"),
       } : { rateState, percentLabel, summaryLabel })}
-      {hover.open && !apiKeyMode && (
+      {panelOpen && (usageVisible || ultrafast) && (
         <div
-          className={`absolute top-full z-[70] mt-2 w-[320px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple-lg p-4 text-sm text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl ${panelAlign === "end" ? "right-0" : "left-0"}`}
+          className={`absolute top-full z-[70] mt-2 w-[320px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple-lg text-sm text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl ${usageVisible ? "p-4" : "p-2"} ${panelAlign === "end" ? "right-0" : "left-0"}`}
         >
-          <div className="mb-3 flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs font-apple-medium text-[var(--cf-text-secondary)]">
-                {t("common:account", "账号")}
-              </span>
-              <span
-                className={`min-w-0 truncate text-right ${accountState.error ? "text-[var(--cf-red)]" : ""}`}
-                title={accountStatusText}
+          {usageVisible && (
+            <>
+              <div className="mb-3 flex flex-col gap-2">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-apple-medium text-[var(--cf-text-secondary)]">
+                    {t("common:account", "账号")}
+                  </span>
+                  <span
+                    className={`min-w-0 truncate text-right ${accountState.error ? "text-[var(--cf-red)]" : ""}`}
+                    title={accountStatusText}
+                  >
+                    {accountStatusText}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-xs font-apple-medium text-[var(--cf-text-secondary)]">
+                    {t("settings:codexAccount.planLabel", "套餐")}
+                  </span>
+                  <Badge
+                    variant={signedIn ? "secondary" : "outline"}
+                    className={`shrink-0 ${signedIn ? "" : "opacity-70"}`}
+                    title={signedIn ? planText : ""}
+                  >
+                    {planBadgeText}
+                  </Badge>
+                </div>
+              </div>
+              {accountMeta.attempted && !accountState.loading && <CodexRateDetails state={rateState} />}
+              <div className="mt-3 flex justify-end">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="gap-2"
+                  onClick={(e) => {
+                    e.preventDefault();
+                    reloadRate();
+                    reloadAccount();
+                  }}
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  {t("common:refresh", "刷新")}
+                </Button>
+              </div>
+            </>
+          )}
+          {ultrafast && (
+            <div className={usageVisible ? "mt-3 border-t border-[var(--cf-border)] pt-2" : undefined}>
+              <Button
+                type="button"
+                role="switch"
+                aria-checked={ultrafast.enabled}
+                aria-disabled={ultrafast.saveState === "saving"}
+                aria-label={t("settings:providers.codexUltrafast.quickLabel")}
+                aria-describedby={ultrafastHintId}
+                variant="ghost"
+                className="h-auto w-full justify-start gap-3 px-2 py-2 text-left aria-disabled:cursor-wait"
+                onClick={() => {
+                  if (ultrafast.saveState !== "saving") ultrafast.onChange(!ultrafast.enabled);
+                }}
               >
-                {accountStatusText}
-              </span>
+                <Zap aria-hidden="true" className={`h-4 w-4 shrink-0 ${ultrafast.enabled ? "text-[var(--cf-accent)]" : "text-[var(--cf-text-secondary)]"}`} />
+                <span className="min-w-0 flex-1 whitespace-normal">
+                  <span className="block text-xs text-[var(--cf-text-primary)]">{t("settings:providers.codexUltrafast.quickLabel")}</span>
+                  <span id={ultrafastHintId} className="mt-0.5 block text-[11px] font-normal text-[var(--cf-text-secondary)]">
+                    {ultrafast.saveState === "saving"
+                      ? t(ultrafast.enabled ? "common:saving" : "settings:providers.codexUltrafast.preparing")
+                      : t("settings:providers.codexUltrafast.quickHint")}
+                  </span>
+                </span>
+                <span aria-hidden="true" className={`flex h-5 w-9 shrink-0 items-center rounded-full border px-0.5 transition-colors ${ultrafast.enabled ? "border-transparent bg-[var(--cf-accent)]" : "border-[var(--cf-border-strong)] bg-[var(--cf-surface-hover)]"}`}>
+                  <span className={`h-3.5 w-3.5 rounded-full shadow-sm transition-transform ${ultrafast.enabled ? "translate-x-4 bg-white" : "bg-[var(--cf-text-secondary)]"}`} />
+                </span>
+              </Button>
+              {ultrafast.saveState === "error" && (
+                <p role="alert" className="px-2 pb-1 text-xs text-[var(--cf-red)]">{t("settings:providers.codexUltrafast.saveError")}</p>
+              )}
             </div>
-            <div className="flex items-center justify-between gap-3">
-              <span className="text-xs font-apple-medium text-[var(--cf-text-secondary)]">
-                {t("settings:codexAccount.planLabel", "套餐")}
-              </span>
-              <Badge
-                variant={signedIn ? "secondary" : "outline"}
-                className={`shrink-0 ${signedIn ? "" : "opacity-70"}`}
-                title={signedIn ? planText : ""}
-              >
-                {planBadgeText}
-              </Badge>
-            </div>
-          </div>
-          {accountMeta.attempted && !accountState.loading && <CodexRateDetails state={rateState} />}
-          <div className="mt-3 flex justify-end">
-            <Button
-              size="sm"
-              variant="outline"
-              className="gap-2"
-              onClick={(e) => {
-                e.preventDefault();
-                reloadRate();
-                reloadAccount();
-              }}
-            >
-              <RotateCcw className="h-3.5 w-3.5" />
-              {t("common:refresh", "刷新")}
-            </Button>
-          </div>
+          )}
         </div>
       )}
     </div>

@@ -10,7 +10,7 @@ import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en"] }));
 
-it("进入对应栏目后才探测，并保留数据与存储各组的操作入口", async () => {
+it("按栏目探测环境，回显快捷开关，并保留数据与存储各组的操作入口", async () => {
   const storage = {
     getAppDataInfo: vi.fn().mockResolvedValue({ ok: false }),
     listAutoProfiles: vi.fn().mockResolvedValue({ ok: true, items: [] }),
@@ -40,8 +40,8 @@ it("进入对应栏目后才探测，并保留数据与存储各组的操作入�
   const values = { locale: "en" } as SettingsDialogProps["values"];
   const onChange = vi.fn();
   /** 切换设置的打开状态。 */
-  const render = (open: boolean) => act(async () => root.render(
-    <SettingsDialog open={open} values={values} onOpenChange={onChange} onSave={onChange} />,
+  const render = (open: boolean, codexUltrafastMenu = false) => act(async () => root.render(
+    <SettingsDialog open={open} values={{ ...values, codexUltrafastMenu }} onOpenChange={onChange} onSave={onChange} />,
   ));
   /** 点击侧栏中的栏目。 */
   const selectSection = (section: string) => act(async () => {
@@ -63,6 +63,14 @@ it("进入对应栏目后才探测，并保留数据与存储各组的操作入�
     for (const probe of probes) expect(probe).not.toHaveBeenCalled();
 
     await selectSection("providers");
+    const ultrafast = Array.from(document.querySelectorAll("label")).find((label) =>
+      label.textContent?.includes("settings:providers.codexUltrafast.label"),
+    )?.querySelector("input");
+    expect(ultrafast?.checked).toBe(false);
+    await render(true, true);
+    expect(ultrafast?.checked).toBe(true);
+    await render(true, false);
+    expect(ultrafast?.checked).toBe(false);
     expect(listDistros).toHaveBeenCalledOnce();
     expect(detectPwsh).toHaveBeenCalledOnce();
     expect(document.body.textContent).toContain("settings:terminalMode.pwshUnknown");

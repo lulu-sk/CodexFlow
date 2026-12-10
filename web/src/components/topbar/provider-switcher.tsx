@@ -9,7 +9,7 @@ import type { AppSettings, ProviderEnv, ProviderItem } from "@/types/host";
 import { getBuiltInProviders } from "@/lib/providers/builtins";
 import { resolveProvider } from "@/lib/providers/resolve";
 import type { ThemeMode } from "@/lib/theme";
-import { CodexUsageHoverCard } from "@/components/topbar/codex-status";
+import { CodexUsageHoverCard, type CodexUsageHoverCardProps } from "@/components/topbar/codex-status";
 import { ClaudeUsageHoverCard } from "@/components/topbar/claude-status";
 import { GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
 import { AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
@@ -35,13 +35,14 @@ export type ProviderSwitcherProps = {
   distro?: string;
   providerEnvs?: Record<string, ProviderEnv>;
   themeMode?: ThemeMode;
+  codexUltrafast?: CodexUsageHoverCardProps["ultrafast"];
   className?: string;
 };
 
 /**
  * 顶部栏引擎切换器：内置引擎与自定义引擎同排展示（自定义无用量面板）。
  */
-export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, providers, onChange, terminalMode, distro, providerEnvs, themeMode, className }) => {
+export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, providers, onChange, terminalMode, distro, providerEnvs, themeMode, codexUltrafast, className }) => {
   const { t } = useTranslation(["providers", "common"]);
   const authProvider = activeId === "codex" || activeId === "claude" || activeId === "gemini" || activeId === "antigravity" ? activeId : null;
   const authTerminal = providerEnvs?.[activeId]?.terminal ?? terminalMode;
@@ -119,6 +120,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
         const runtime = { terminalMode: providerTerminalMode, distro: providerTerminalMode === "wsl" ? providerDistro : undefined };
         const waitingForAuth = selected && id === authProvider && !activeAuth;
         const apiKeyMode = selected && id === authProvider && activeAuth?.apiKey === true;
+        const authSummary = apiKeyMode ? t("common:apiKeyMode", "API Key 模式") : undefined;
         const loadPolicy = activeAuth?.refreshUsage ? "always" : "ifMissing";
 
         /** 保持各引擎的选中底板一致，切换时立即更新背景。 */
@@ -149,21 +151,24 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
         };
 
         let content: React.ReactNode;
-        if (!selected || (id !== "antigravity" && (waitingForAuth || apiKeyMode))) {
-          content = renderButton({ summaryLabel: apiKeyMode ? t("common:apiKeyMode", "API Key 模式") : undefined });
+        if (selected && id === "codex" && (codexUltrafast || (!waitingForAuth && !apiKeyMode))) {
+          content = <CodexUsageHoverCard
+            {...runtime}
+            showUsage={!waitingForAuth && !apiKeyMode}
+            ultrafast={codexUltrafast}
+            loadPolicy={loadPolicy}
+            enableAutoRefreshInterval={false}
+            enableGlobalRefreshEvent={false}
+            renderTrigger={({ percentLabel, summaryLabel, rateState }) => renderButton({
+              percentLabel,
+              summaryLabel: authSummary ?? (waitingForAuth || percentLabel ? undefined : summaryLabel),
+              error: rateState.error,
+            })}
+          />;
+        } else if (!selected || (id !== "antigravity" && (waitingForAuth || apiKeyMode))) {
+          content = renderButton({ summaryLabel: authSummary });
         } else {
           switch (id) {
-            case "codex":
-              content = <CodexUsageHoverCard
-                {...runtime}
-                loadPolicy={loadPolicy}
-                enableAutoRefreshInterval={false}
-                enableGlobalRefreshEvent={false}
-                renderTrigger={({ percentLabel, summaryLabel, rateState }) => renderButton({
-                  percentLabel, summaryLabel: percentLabel ? undefined : summaryLabel, error: rateState.error,
-                })}
-              />;
-              break;
             case "claude":
               content = <ClaudeUsageHoverCard
                 {...runtime}
