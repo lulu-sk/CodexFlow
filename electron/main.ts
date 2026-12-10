@@ -2176,6 +2176,8 @@ function installMainWindowSelfHealHooks(win: BrowserWindow): void {
       const crashReason = String(d?.reason || "");
       const exitCode = Number(d?.exitCode ?? 0);
       logWhiteScreenDiagnostic(`[WC] render-process-gone reason=${crashReason} exitCode=${exitCode}`);
+      // 渲染进程退出时不会执行 React 的卸载清理，旧详情占用由主进程回收。
+      historyDetailService?.closeOwner(wc.id);
       if (crashReason === "clean-exit") return;
       recoverWindowRenderer(win, "render-process-gone", `reason=${crashReason} exit=${exitCode}`);
     });
@@ -5376,7 +5378,10 @@ function getHistoryDetailService(): HistoryDetailService {
   }
   return historyDetailService;
 }
-app.on("before-quit", () => { void historyDetailService?.stop(); });
+// 退出确认可能被取消，只有确定退出后才能停止历史服务。
+app.on("will-quit", () => {
+  void historyDetailService?.stop().catch(() => perfLogger.logAlways("[history.detail] stop failed"));
+});
 
 /** 统一验证详情请求并返回可展示的错误，不把异常穿透界面。 */
 async function historyDetailReply(action: () => Promise<any>): Promise<any> {

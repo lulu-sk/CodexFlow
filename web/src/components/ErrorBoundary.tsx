@@ -41,9 +41,10 @@ export default class ErrorBoundary extends React.Component<Props, State> {
    */
   componentDidCatch(error: any, info: any) {
     try {
-      void (window as any)?.host?.utils?.perfLog?.(
+      void window.host?.utils?.perfLogCritical?.('[ErrorBoundary] render failed')?.catch(() => {});
+      void window.host?.utils?.perfLog?.(
         `[ErrorBoundary] ${String(error?.stack || error)} | info=${JSON.stringify(info)}`
-      );
+      )?.catch(() => {});
     } catch {}
 
     this.startAutoReloadCountdown(10);
@@ -65,7 +66,7 @@ export default class ErrorBoundary extends React.Component<Props, State> {
     this.clearAutoReloadCountdown();
 
     try {
-      void (window as any)?.host?.utils?.perfLog?.('[ErrorBoundary] auto reload now');
+      void window.host?.utils?.perfLogCritical?.('[ErrorBoundary] auto reload now')?.catch(() => {});
     } catch {}
 
     try {
