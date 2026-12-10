@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import { app, utilityProcess, protocol, dialog } from "electron";
+import { app, utilityProcess, protocol, dialog, session } from "electron";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import { addAbortSignal, Readable } from "node:stream";
 import { DETAIL_INDEX_BYTES, DETAIL_LARGE_INDEX_BYTES, type DetailProvider, type DetailSnapshot, type DetailQuery, type DetailView, type DetailCacheInfo, type DetailCacheClear } from "./contracts";
 import { HistoryDemandQueue } from "./demand-queue";
 import { HistoryDiskCache } from "./disk-cache";
@@ -19,6 +18,7 @@ import { openCodexHistoryStream } from "../codexRollout";
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; abort?: () => void };
 type Handle = { token: string; owner: number; source: string; directory: string; snapshot: DetailSnapshot; release: () => void; outputs: number };
 const INDEX_FILES = ["index.sqlite", "index.sqlite-wal", "index.sqlite-shm", "index.sqlite-journal"];
+const HISTORY_IMAGE_REQUEST_HEADER = "x-codexflow-history-request-id";
 
 /** 旧版和新版共用来源版本标识，便于按需接手迁移。 */
 function sourceVersion(key: string, stat: fs.Stats): string {
@@ -458,22 +458,71 @@ export class HistoryDetailService {
 
   /** 注册二进制图片协议，浏览器只接收单张图片响应。 */
   registerProtocol(): void {
+    const requests = new Map<string, AbortController>();
+    const webRequest = session.defaultSession.webRequest;
+    const filter = { urls: ["codexflow-history://*/*"] };
+    // Electron 29 有时只通过 WebRequest 报告取消。用网络请求编号区分同一图片的并发读取。
+    webRequest.onBeforeSendHeaders(filter, (details, respond) => {
+      const id = String(details.id);
+      requests.set(id, new AbortController());
+      respond({ requestHeaders: { ...details.requestHeaders, [HISTORY_IMAGE_REQUEST_HEADER]: id } });
+    });
+    webRequest.onErrorOccurred(filter, ({ id }) => {
+      const key = String(id);
+      const request = requests.get(key);
+      requests.delete(key);
+      request?.abort();
+    });
+    webRequest.onCompleted(filter, ({ id }) => { requests.delete(String(id)); });
+
     protocol.handle("codexflow-history", async (request) => {
       try {
         const url = new URL(request.url);
-        const result = await this.image(url.hostname, url.pathname.slice(1), url.searchParams.get("size") || "thumb", request.signal);
+        const network = requests.get(request.headers.get(HISTORY_IMAGE_REQUEST_HEADER) ?? "");
+        const signal = network ? AbortSignal.any([network.signal, request.signal]) : request.signal;
+        const result = await this.image(url.hostname, url.pathname.slice(1), url.searchParams.get("size") || "thumb", signal);
         if (url.searchParams.get("metadata") === "1") { result.release(); return Response.json({ width: result.width, height: result.height }, { headers: { "Access-Control-Allow-Origin": "*" } }); }
         // 直接读文件以支持 Windows 长路径，关闭文件后再释放缓存使用权。
         const file = await fs.promises.open(result.path, "r").catch((error) => { result.release(); throw error; });
-        const stream = file.createReadStream();
-        stream.once("close", result.release);
+        let closing: Promise<void> | undefined;
+        let onAbort: (() => void) | undefined;
+        /** 文件读完和取消共用一次关文件操作，避免旧版 Node 的流适配器重复关闭。 */
+        const close = () => {
+          if (onAbort) signal.removeEventListener("abort", onAbort);
+          return closing ??= file.close().finally(result.release);
+        };
         try {
-          addAbortSignal(request.signal, stream);
-          const body = Readable.toWeb(stream, {
-            strategy: { highWaterMark: stream.readableHighWaterMark, size: (chunk: Uint8Array) => chunk.byteLength },
-          }) as ReadableStream<Uint8Array>;
+          const body = new ReadableStream<Uint8Array>({
+            /** 请求被中止时停止传输，已发出的磁盘读取由文件句柄关闭流程收尾。 */
+            start(controller) {
+              onAbort = () => {
+                if (closing) return;
+                controller.close();
+                void close().catch(() => {});
+              };
+              if (signal.aborted) onAbort();
+              else signal.addEventListener("abort", onAbort, { once: true });
+            },
+            /** 按浏览器需求分块读取，传输取消后丢弃仍在途的读取结果。 */
+            async pull(controller) {
+              try {
+                const chunk = new Uint8Array(64 * 1024);
+                const { bytesRead } = await file.read(chunk, 0, chunk.byteLength, null);
+                if (closing) return closing;
+                if (bytesRead) {
+                  controller.enqueue(chunk.subarray(0, bytesRead));
+                  return;
+                }
+                controller.close();
+              } catch (error) {
+                if (!closing) controller.error(error);
+              }
+              return close();
+            },
+            cancel: close,
+          }, { highWaterMark: 0 });
           return new Response(body, { headers: { "Content-Type": result.mime, "Cache-Control": "no-store", "Access-Control-Allow-Origin": "*" } });
-        } catch (error) { stream.destroy(); throw error; }
+        } catch (error) { await close().catch(() => {}); throw error; }
       } catch (error) {
         const code = (error as NodeJS.ErrnoException).code;
         return new Response(String((error as Error)?.message || error), { status: code === "ENOENT" || code === "ENOTDIR" ? 404 : 422, headers: { "Access-Control-Allow-Origin": "*", "Content-Type": "text/plain;charset=utf-8" } });

@@ -10,8 +10,15 @@ import { DETAIL_INDEX_BYTES, DETAIL_LARGE_INDEX_BYTES } from "./contracts";
 import { HistoryDetailService, HistoryProcess, readHistoryDetailPreview } from "./service";
 import { cacheHash, readCacheValue } from "./cache-layout";
 
-const runtime = vi.hoisted(() => ({ directory: "", fork: vi.fn(), protocolHandle: vi.fn() }));
-vi.mock("electron", () => ({ app: { getPath: () => runtime.directory, getAppPath: () => runtime.directory }, utilityProcess: { fork: runtime.fork }, protocol: { registerSchemesAsPrivileged: vi.fn(), handle: runtime.protocolHandle }, dialog: {} }));
+const runtime = vi.hoisted(() => ({
+  directory: "", fork: vi.fn(), protocolHandle: vi.fn(),
+  webRequest: { onBeforeSendHeaders: vi.fn(), onErrorOccurred: vi.fn(), onCompleted: vi.fn() },
+}));
+vi.mock("electron", () => ({
+  app: { getPath: () => runtime.directory, getAppPath: () => runtime.directory },
+  utilityProcess: { fork: runtime.fork }, protocol: { handle: runtime.protocolHandle }, dialog: {},
+  session: { defaultSession: { webRequest: runtime.webRequest } },
+}));
 vi.mock("./clipboard", () => ({ copyHistoryFile: vi.fn() }));
 vi.mock("../images", () => ({ normalizeImageSourceToFilePath: (value: string) => value }));
 
@@ -63,19 +70,87 @@ it("两种格式的近期预览只返回有限的用户和助理文字", async (
   expect(recent[0].message.content).toEqual([{ type: "output_text", text: "长".repeat(24000) }]);
 });
 
-it("图片传输尚未结束时保持使用权，取消后关闭文件再释放", async () => {
+it.each(["读完", "取消响应", "中止请求", "暂停读取后读完"])("图片传输%s后关闭文件并只释放一次", async (outcome) => {
   const picture = path.join(runtime.directory, "fixture.bin");
-  await fs.writeFile(picture, Buffer.alloc(1024 * 1024, 7));
+  const contents = Buffer.alloc(64 * 1024 + 1, 7);
+  await fs.writeFile(picture, contents);
   const service = new HistoryDetailService(); services.push(service);
+  const file = await fs.open(picture, "r");
+  const read = vi.spyOn(file, "read");
+  const close = vi.spyOn(file, "close");
+  vi.spyOn(fs, "open").mockResolvedValueOnce(file);
   const release = vi.fn();
   vi.spyOn(service, "image").mockResolvedValue({ path: picture, mime: "image/png", release });
   const handle = runtime.protocolHandle.mock.calls.at(-1)![1];
-  const reply: Response = await handle(new Request(`codexflow-history://token/${"a".repeat(64)}?size=original`));
+  const controller = new AbortController();
+  if (outcome === "暂停读取后读完") vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const reply: Response = await handle(new Request(`codexflow-history://token/${"a".repeat(64)}?size=original`, { signal: controller.signal }));
   const reader = reply.body!.getReader();
-  expect((await reader.read()).value?.[0]).toBe(7);
-  expect(release).not.toHaveBeenCalled();
-  await reader.cancel();
-  await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+  try {
+    const first = await reader.read();
+    expect(first.value).toEqual(new Uint8Array(contents.subarray(0, 64 * 1024)));
+    expect(read).toHaveBeenCalledOnce();
+    expect(release).not.toHaveBeenCalled();
+    if (outcome === "读完" || outcome === "暂停读取后读完") {
+      if (outcome === "暂停读取后读完") {
+        await vi.advanceTimersByTimeAsync(30000);
+        expect(release).not.toHaveBeenCalled();
+        vi.useRealTimers();
+      }
+      expect(await reader.read()).toEqual({ done: false, value: Uint8Array.of(7) });
+      expect((await reader.read()).done).toBe(true);
+    } else if (outcome === "中止请求") {
+      controller.abort();
+      expect((await reader.read()).done).toBe(true);
+    } else {
+      await reader.cancel();
+    }
+    await vi.waitFor(() => expect(release).toHaveBeenCalledOnce());
+    expect(close).toHaveBeenCalledOnce();
+    expect(file.fd).toBe(-1);
+  } finally {
+    await reader.cancel().catch(() => {});
+    if (file.fd !== -1) await file.close();
+  }
+});
+
+it("浏览器报告取消时只关闭对应请求，同图的其他读取可以继续", async () => {
+  const picture = path.join(runtime.directory, "fixture.bin");
+  await fs.writeFile(picture, Buffer.alloc(64 * 1024 + 1, 7));
+  const service = new HistoryDetailService(); services.push(service);
+  const releaseFirst = vi.fn();
+  const releaseSecond = vi.fn();
+  vi.spyOn(service, "image")
+    .mockResolvedValueOnce({ path: picture, mime: "image/png", release: releaseFirst })
+    .mockResolvedValueOnce({ path: picture, mime: "image/png", release: releaseSecond });
+  const handle = runtime.protocolHandle.mock.calls.at(-1)![1];
+  const beforeSend = runtime.webRequest.onBeforeSendHeaders.mock.calls.at(-1)![1];
+  const onError = runtime.webRequest.onErrorOccurred.mock.calls.at(-1)![1];
+  const onCompleted = runtime.webRequest.onCompleted.mock.calls.at(-1)![1];
+  const url = `codexflow-history://token/${"a".repeat(64)}`;
+  /** 模拟 Electron 传入的内部请求编号，两个请求的图片地址相同。 */
+  async function open(id: number): Promise<ReadableStreamDefaultReader<Uint8Array>> {
+    const respond = vi.fn();
+    beforeSend({ id, requestHeaders: {} }, respond);
+    const reply: Response = await handle(new Request(url, { headers: respond.mock.calls[0][0].requestHeaders }));
+    return reply.body!.getReader();
+  }
+  const first = await open(1);
+  const second = await open(2);
+  try {
+    expect((await first.read()).done).toBe(false);
+    onError({ id: 1 });
+    expect((await first.read()).done).toBe(true);
+    await vi.waitFor(() => expect(releaseFirst).toHaveBeenCalledOnce());
+    expect(releaseSecond).not.toHaveBeenCalled();
+    expect((await second.read()).value?.byteLength).toBe(64 * 1024);
+    expect((await second.read()).value).toEqual(Uint8Array.of(7));
+    expect((await second.read()).done).toBe(true);
+    onCompleted({ id: 2 });
+    await vi.waitFor(() => expect(releaseSecond).toHaveBeenCalledOnce());
+  } finally {
+    await Promise.allSettled([first.cancel(), second.cancel()]);
+  }
 });
 
 it("取消的命令仍占额度，直到后台明确确认运行结束", async () => {
