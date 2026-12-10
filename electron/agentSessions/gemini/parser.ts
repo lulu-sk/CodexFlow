@@ -31,6 +31,8 @@ export type GeminiSessionDetails = {
   dirKey: string;
   preview?: string;
   projectHash?: string;
+  /** JSONL 已完整读取且只有 CLI 自动生成的启动上下文。 */
+  geminiContextOnly?: boolean;
   /** Gemini CLI 的 sessionId（用于 `gemini --resume <id>`）。 */
   resumeId?: string;
   runtimeShell?: RuntimeShell;
@@ -441,9 +443,18 @@ async function parseGeminiJsonlSessionFile(filePath: string, stat: Stats, opts?:
     } catch {}
   }
 
+  let geminiContextOnly = readWholeFile && skippedLines === 0 && rawMessages.length > 0;
   for (const msg of rawMessages) {
     const text = extractGeminiText(msg);
-    if (!preview && normalizeGeminiJsonlRole(msg.type) === "user" && !isGeminiSessionContextText(text)) {
+    const isUser = normalizeGeminiJsonlRole(msg.type) === "user";
+    const isSessionContext = isUser && isGeminiSessionContextText(text);
+    if (geminiContextOnly) {
+      const content = msg.content;
+      geminiContextOnly = isSessionContext && text.endsWith("</session_context>") && !msg.displayContent && !msg.toolCalls
+        && (typeof content === "string" || (Array.isArray(content) && content.length === 1
+          && typeof content[0]?.text === "string" && Object.keys(content[0]).length === 1));
+    }
+    if (!preview && isUser && !isSessionContext) {
       const filtered = filterHistoryPreviewText(text);
       if (filtered) preview = clampPreview(filtered);
     }
@@ -471,6 +482,7 @@ async function parseGeminiJsonlSessionFile(filePath: string, stat: Stats, opts?:
     projectHash,
     resumeId,
     runtimeShell,
+    geminiContextOnly,
   };
 }
 

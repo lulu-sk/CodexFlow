@@ -5073,6 +5073,7 @@ ipcMain.handle('history.list', async (_e, args: {
                   ? await parseAntigravitySessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true, effectiveMtimeMs: currentFile.effectiveMtimeMs })
                   : await parseGrokSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true, effectiveMtimeMs: currentFile.effectiveMtimeMs });
             if ((parsed as any)?.shadowed) continue;
+            if ("geminiContextOnly" in parsed && parsed.geminiContextOnly) continue;
             const summary = normalizeHistorySummary(parsed);
             if (!belongsToScope(summary)) continue;
             if (after && compareHistoryPageCursors(getHistoryPageCursor(summary), after) <= 0) continue;
@@ -5509,7 +5510,7 @@ ipcMain.handle('history.revertTurnDiff', async (_e, args: { projectWinPath?: str
 // 扫描所有索引的会话，找出“有效输入/输出均为空”的文件（安全优先：解析失败不纳入可清理候选）
 ipcMain.handle('history.findEmptySessions', async () => {
   try {
-    const sums = getIndexedSummaries();
+    const sums = getIndexedSummaries(true);
     const candidates: { id: string; title: string; rawDate?: string; date: number; filePath: string; sizeKB?: number }[] = [];
     const MAX_CANDIDATES = 200;
     const SAFE_MAX_BYTES = 64 * 1024 * 1024; // 保护：避免对极端大文件做“判空”

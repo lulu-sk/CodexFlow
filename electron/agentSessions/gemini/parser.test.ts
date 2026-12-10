@@ -242,6 +242,7 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
     const summary = await parseGeminiSessionFile(fp, stat, { summaryOnly: true, maxBytes: 128 * 1024 });
     expect(summary.preview).toBe("真实问题");
     expect(summary.title).toBe("真实问题");
+    expect(summary.geminiContextOnly).toBe(false);
 
     const details = await parseGeminiSessionFile(fp, stat, { summaryOnly: false, maxBytes: 128 * 1024 });
     expect(details.messages[0]).toEqual({
@@ -252,6 +253,21 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
       role: "user",
       content: [{ type: "input_text", text: "真实问题" }],
     });
+  });
+
+  it("Gemini JSONL 只有完整确认的启动上下文才标记为可隐藏", async () => {
+    const context = { id: "context", type: "user", content: [{ text: "<session_context>启动信息</session_context>" }] };
+    const filePath = await writeTempJsonlAtRelPath([context], "project/chats/session-context-only.jsonl");
+    expect((await parseGeminiSessionFile(filePath, await fs.promises.stat(filePath), { summaryOnly: true })).geminiContextOnly).toBe(true);
+
+    await fs.promises.appendFile(filePath, "broken line\n");
+    expect((await parseGeminiSessionFile(filePath, await fs.promises.stat(filePath), { summaryOnly: true })).geminiContextOnly).toBe(false);
+
+    await fs.promises.writeFile(filePath, JSON.stringify({
+      ...context,
+      content: [...context.content, { inlineData: { mimeType: "image/png", data: "aGVsbG8=" } }],
+    }) + "\n");
+    expect((await parseGeminiSessionFile(filePath, await fs.promises.stat(filePath), { summaryOnly: true })).geminiContextOnly).toBe(false);
   });
 
   it("新版 Gemini JSONL 优先使用 metadata directories 推断项目目录", async () => {
