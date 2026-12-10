@@ -65,6 +65,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
 
 import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
 import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
+import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
 
 const originalCwd = process.cwd();
@@ -154,6 +155,54 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
   vi.mocked(loadCodexStateSnapshot).mockResolvedValue([entry]);
   return { key, entry, cached };
 }
+
+describe("electron/indexer 历史列表有效性", () => {
+  it("Claude 项目目录整个消失后，启动扫描清除旧索引并保留其他项目", async () => {
+    const root = path.join(userDataDir, ".claude");
+    const removed = path.join(root, "projects", "removed-project", "removed.jsonl");
+    const kept = path.join(root, "projects", "kept-project", "kept.jsonl");
+    for (const filePath of [removed, kept]) {
+      await fsp.mkdir(path.dirname(filePath), { recursive: true });
+      await fsp.writeFile(filePath, JSON.stringify({ type: "user", message: { role: "user", content: "真实问题" } }) + "\n");
+      expect(await reconcileIndexedHistoryFile(filePath, "claude")).toBe("updated");
+    }
+    expect(getIndexedSummaries().map((item) => item.filePath)).toEqual(expect.arrayContaining([removed, kept]));
+    await stopHistoryIndexer();
+    await fsp.unlink(removed);
+    await fsp.rmdir(path.dirname(removed));
+    vi.mocked(getClaudeRootCandidatesFastAsync).mockResolvedValueOnce([{ path: root, exists: true, source: "windows", kind: "local" }]);
+    await startHistoryIndexer(() => null);
+
+    await vi.waitFor(() => {
+      expect(getIndexedSummaries().map((item) => item.filePath)).toEqual([kept]);
+    }, { timeout: 3_000 });
+  });
+
+  it("重新核验旧 Gemini 索引，隐藏启动上下文并在真正对话开始后恢复显示", async () => {
+    const filePath = path.join(userDataDir, "session-test.jsonl");
+    const key = filePath.replace(/\\/g, "/").toLowerCase();
+    const rows = [
+      { sessionId: "test-session", startTime: "2026-05-28T04:50:00.000Z" },
+      { id: "context", type: "user", content: [{ text: "<session_context>启动信息</session_context>" }] },
+      { $set: { lastUpdated: "2026-05-28T04:50:01.000Z" } },
+    ];
+    await fsp.writeFile(filePath, rows.map((row) => JSON.stringify(row)).join("\n") + "\n");
+    const stat = await fsp.stat(filePath);
+    (global as any).__indexer.index.files[key] = {
+      sig: { mtimeMs: stat.mtimeMs, size: stat.size },
+      summary: { providerId: "gemini", id: "test-session", filePath, title: path.basename(filePath) },
+    };
+
+    await expect(reconcileIndexedHistoryFile(filePath, "gemini")).resolves.toBe("updated");
+    expect(getIndexedSummaries()).toEqual([]);
+    expect(getIndexedSummaries(true).map((item) => item.filePath)).toEqual([filePath]);
+    await expect(reconcileIndexedHistoryFile(filePath, "gemini")).resolves.toBe("unchanged");
+
+    await fsp.appendFile(filePath, JSON.stringify({ id: "reply", type: "gemini", content: [{ text: "真实回复" }] }) + "\n");
+    await expect(reconcileIndexedHistoryFile(filePath, "gemini")).resolves.toBe("updated");
+    expect(getIndexedSummaries().map((item) => item.filePath)).toEqual([filePath]);
+  });
+});
 
 describe("electron/indexer Antigravity 历史日期", () => {
   it("空 WAL 被触碰后纠正旧索引日期，且不再次刷新会话", async () => {

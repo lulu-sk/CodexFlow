@@ -99,7 +99,8 @@ type PendingDirectory = {
 type DirectoryCursor = PendingDirectory & {
   reader: DirectoryReader;
   before: DirectorySignature;
-  observedFiles: Set<string>;
+  observedPaths: Set<string>;
+  reviewChildren: boolean;
   deferredDirectories: PendingDirectory[];
   sawClaudeProjects: boolean;
   incomplete: boolean;
@@ -1076,7 +1077,10 @@ async function openNextDirectory(root: RootSweepState): Promise<boolean> {
     ...next,
     reader: openResult.value,
     before: toDirectorySignature(statResult.value),
-    observedFiles: new Set(),
+    observedPaths: new Set(),
+    // 项目目录整个消失时，后续不会有机会扫描它的会话文件。
+    reviewChildren: root.providerId === "claude"
+      && (next.depth === 0 || (next.depth === 1 && path.basename(next.directoryPath).toLowerCase() === "projects")),
     deferredDirectories: [],
     sawClaudeProjects: false,
     incomplete: false,
@@ -1092,9 +1096,9 @@ function processFileEntry(root: RootSweepState, cursor: DirectoryCursor, entry: 
   if (!isProviderRelatedFile(root.providerId, rawPath)) return;
   const anchor = indexPort.normalizeFileAnchor(root.providerId, rawPath);
   if (!anchor) return;
-  if (indexPort.shouldIndexFile(root.providerId, rawPath)
+  if (!cursor.reviewChildren && indexPort.shouldIndexFile(root.providerId, rawPath)
     && canonicalPathKey(rawPath) === canonicalPathKey(anchor))
-    cursor.observedFiles.add(canonicalPathKey(anchor));
+    cursor.observedPaths.add(canonicalPathKey(anchor));
   enqueueFile(root.providerId, anchor, false, 0, "sweep");
 }
 
@@ -1142,7 +1146,8 @@ async function finishDirectory(root: RootSweepState, generation: number): Promis
   const candidates = indexPort.listSweepRemovalCandidates(
     root.providerId,
     cursor.directoryPath,
-    cursor.observedFiles,
+    cursor.observedPaths,
+    cursor.reviewChildren,
   );
   if (candidates.length > 0) {
     root.removalReview = {
@@ -1245,6 +1250,8 @@ async function processRootSlice(root: RootSweepState, generation: number): Promi
         break;
       }
       processedEntries++;
+      if (cursor.reviewChildren)
+        cursor.observedPaths.add(canonicalPathKey(path.join(cursor.directoryPath, entry.name)));
       if (entry.isFile()) processFileEntry(root, cursor, entry);
       else if (entry.isDirectory()) processDirectoryEntry(root, cursor, entry);
     }

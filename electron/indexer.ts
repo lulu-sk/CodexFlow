@@ -47,7 +47,7 @@ export type FileSig = {
   auxSize?: number;
   parserRevision?: number;
 };
-type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean };
+type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean; geminiContextOnly?: boolean };
 type Details = {
   providerId: ProviderId;
   id: string;
@@ -61,6 +61,7 @@ type Details = {
   dirKey?: string;
   preview?: string;
   projectHash?: string;
+  geminiContextOnly?: boolean;
   resumeMode?: 'modern' | 'legacy' | 'unknown';
   resumeId?: string;
   runtimeShell?: RuntimeShell;
@@ -857,6 +858,7 @@ function buildIndexSummary(providerId: ProviderId, filePath: string, details: De
     dirKey: details.dirKey || dirKeyOf(filePath),
     preview: details.preview,
     projectHash: (details as any).projectHash,
+    geminiContextOnly: details.geminiContextOnly,
     resumeMode: details.resumeMode,
     resumeId: details.resumeId,
     runtimeShell: details.runtimeShell && details.runtimeShell !== "unknown" ? details.runtimeShell : detectRuntimeShell(filePath),
@@ -886,8 +888,10 @@ async function upsertIndexedFile(
   const previousSummary = ix.files[k]?.summary;
   const needsHistoryBase = providerId === "codex" && !!previousSummary?.codexRelationship?.historyBaseThreadId
     && !previousSummary.codexHistoryResolved;
+  const needsGeminiContextCheck = providerId === "gemini" && previousSummary && !previousSummary.preview
+    && previousSummary.geminiContextOnly === undefined && /\.jsonl$/i.test(before.filePath);
   const dependencies = det.files[k]?.details.codexHistoryDependencies;
-  if (isSameFileSignature(prev, sig) && !needsHistoryBase
+  if (isSameFileSignature(prev, sig) && !needsHistoryBase && !needsGeminiContextCheck
     && (providerId !== "codex" || !dependencies || areCodexHistoryDependenciesCurrent(dependencies))) return "unchanged";
 
   if (providerId === "grok") {
@@ -943,7 +947,12 @@ async function upsertIndexedFile(
   const item = providerId === "codex"
     ? getCurrentIndexedCodexSummary(ix, details.id) ?? summary
     : summary;
-  if (item) safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
+  if (item?.geminiContextOnly) {
+    if (previousSummary && !previousSummary.geminiContextOnly)
+      safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
+  } else if (item) {
+    safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
+  }
   return "updated";
 }
 
@@ -1037,25 +1046,30 @@ export function shouldIndexHistoryFile(providerId: ProviderId, filePath: string)
 }
 
 /**
- * 返回稳定目录遍历未观察到的直属索引文件，不在索引器内执行文件系统 I/O。
+ * 返回稳定遍历未观察到的索引文件，Claude 项目容器还核对缺失的整棵目录。
  */
 export function listIndexedHistoryFilesForRemovalAfterSweep(
   providerId: ProviderId,
   parentDir: string,
-  observedFiles: ReadonlySet<string>,
+  observedPaths: ReadonlySet<string>,
+  reviewChildren = false,
 ): string[] {
   const ix: PersistIndex | undefined = g.__indexer?.index;
   if (!ix) return [];
   const parentKey = canonicalKey(parentDir).replace(/\/$/, "");
+  const prefix = `${parentKey}/`;
   // Antigravity 的 transcript 嵌在 brain/<id>/ 下，整个会话目录被删后不会再遍历到，需在扫描 brain 根时一并复核。
   const nested = providerId === "antigravity" && path.basename(parentKey) === "brain";
-  return Object.values(ix.files || {}).filter((entry) => {
-    const summary: any = entry.summary;
-    const key = canonicalKey(String(summary?.filePath || ""));
-    return String(summary?.providerId || "codex") === providerId
-      && (nested ? key.startsWith(`${parentKey}/`) : path.dirname(key) === parentKey);
-  }).map((entry) => String((entry.summary as any)?.filePath || ""))
-    .filter((filePath) => !!filePath && !observedFiles.has(canonicalKey(filePath)));
+  const candidates: string[] = [];
+  for (const key in ix.files) {
+    if (!key.startsWith(prefix) || observedPaths.has(key)) continue;
+    const { summary } = ix.files[key];
+    if ((summary?.providerId || "codex") !== providerId || !summary?.filePath) continue;
+    const childEnd = key.indexOf("/", prefix.length);
+    if (childEnd < 0 || nested || (reviewChildren && !observedPaths.has(key.slice(0, childEnd))))
+      candidates.push(summary.filePath);
+  }
+  return candidates;
 }
 
 /**
@@ -1602,13 +1616,20 @@ function normalizeIndexedSummary(summary: IndexSummary): IndexSummary {
   return { ...summary, providerId, runtimeShell };
 }
 
-export function getIndexedSummaries(): IndexSummary[] {
+/** 返回可见的历史摘要，清理入口可以同时读取只含启动上下文的 Gemini 会话。 */
+export function getIndexedSummaries(includeGeminiContextOnly = false): IndexSummary[] {
   const ix: PersistIndex = g.__indexer.index || { version: VERSION, files: {}, savedAt: 0 };
   const cached = g.__indexer.indexedSummaryCache as IndexedSummaryCache | undefined;
-  if (cached?.index === ix) return cached.summaries;
+  if (!includeGeminiContextOnly && cached?.index === ix) return cached.summaries;
 
-  const summaries = selectCurrentHistorySummaries(Object.values(ix.files).map((entry) => normalizeIndexedSummary(entry.summary)));
-  g.__indexer.indexedSummaryCache = { index: ix, summaries } as IndexedSummaryCache;
+  const visible: IndexSummary[] = [];
+  for (const key in ix.files) {
+    const { summary } = ix.files[key];
+    if (includeGeminiContextOnly || !summary?.geminiContextOnly)
+      visible.push(normalizeIndexedSummary(summary));
+  }
+  const summaries = selectCurrentHistorySummaries(visible);
+  if (!includeGeminiContextOnly) g.__indexer.indexedSummaryCache = { index: ix, summaries } as IndexedSummaryCache;
   return summaries;
 }
 
