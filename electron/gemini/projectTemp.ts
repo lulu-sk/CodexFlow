@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -21,6 +20,12 @@ type GeminiRegistryData = {
 };
 
 const GEMINI_PROJECT_ROOT_MARKER = ".project_root";
+
+/** 检查标记文件时让出主线程，避免 WSL 文件系统暂时无响应拖住窗口。 */
+async function hasGeminiProjectMarker(markerPath: string): Promise<boolean> {
+  try { await fsp.access(markerPath); return true; }
+  catch { return false; }
+}
 
 /**
  * 中文说明：清理路径候选，统一去除包裹引号、JSON 转义反斜杠与尾部分隔符。
@@ -128,7 +133,7 @@ async function verifyGeminiProjectIdOwnership(
 ): Promise<boolean> {
   for (const baseDir of baseDirs) {
     const markerPath = joinByPathStyle(baseDir, projectId, GEMINI_PROJECT_ROOT_MARKER);
-    if (!fs.existsSync(markerPath)) continue;
+    if (!await hasGeminiProjectMarker(markerPath)) continue;
     const owner = await readGeminiProjectOwner(markerPath);
     if (!owner) return false;
     if (owner !== normalizedProjectRoot) return false;
@@ -144,7 +149,7 @@ async function findExistingGeminiProjectId(
   normalizedProjectRoot: string,
 ): Promise<string | null> {
   for (const baseDir of baseDirs) {
-    if (!baseDir || !fs.existsSync(baseDir)) continue;
+    if (!baseDir) continue;
     let entries: string[] = [];
     try {
       entries = await fsp.readdir(baseDir);
@@ -153,7 +158,6 @@ async function findExistingGeminiProjectId(
     }
     for (const entry of entries) {
       const markerPath = joinByPathStyle(baseDir, entry, GEMINI_PROJECT_ROOT_MARKER);
-      if (!fs.existsSync(markerPath)) continue;
       const owner = await readGeminiProjectOwner(markerPath);
       if (owner === normalizedProjectRoot) return entry;
     }
@@ -177,7 +181,7 @@ async function collectTakenGeminiProjectIds(
       taken.add(String(projectId));
   }
   for (const baseDir of baseDirs) {
-    if (!baseDir || !fs.existsSync(baseDir)) continue;
+    if (!baseDir) continue;
     let entries: string[] = [];
     try {
       entries = await fsp.readdir(baseDir);
@@ -186,7 +190,6 @@ async function collectTakenGeminiProjectIds(
     }
     for (const entry of entries) {
       const markerPath = joinByPathStyle(baseDir, entry, GEMINI_PROJECT_ROOT_MARKER);
-      if (!fs.existsSync(markerPath)) continue;
       const owner = await readGeminiProjectOwner(markerPath);
       if (owner && owner !== normalizedProjectRoot)
         taken.add(entry);
@@ -220,7 +223,6 @@ async function claimGeminiProjectId(
     let hasCollision = false;
     for (const baseDir of scanBaseDirs) {
       const markerPath = joinByPathStyle(baseDir, candidate, GEMINI_PROJECT_ROOT_MARKER);
-      if (!fs.existsSync(markerPath)) continue;
       const owner = await readGeminiProjectOwner(markerPath);
       if (owner && owner !== normalizedProjectRoot) {
         hasCollision = true;
