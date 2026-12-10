@@ -27,7 +27,7 @@
     },
     "data": {
       "title": "Data & storage",
-      "desc": "Inspect cached files and clean redundant histories."
+      "desc": "Manage session files, caches, and instance folders."
     }
   },
   "gitWorktree": {
@@ -452,12 +452,19 @@
     "help": "Detected Grok Build session directories under .grok. Use this only to inspect or open the folder.",
     "empty": "No Grok Build session roots detected"
   },
+  "dataStorage": {
+    "sessionFiles": "Session files",
+    "sessionRoots": "View session folders by provider",
+    "instances": "Instance folders",
+    "advanced": "Advanced",
+    "purgeDescription": "Permanently delete the current instance’s entire data folder, then quit CodexFlow."
+  },
   "historyCache": {
     "title": "History detail cache",
-    "description": "Clearing the cache rebuilds the index the next time you open a history. Original conversations and exports are kept.",
-    "usage": "Disk usage: {size}",
+    "description": "The cache is rebuilt when you next open a session. Session files and exports are kept.",
+    "usage": "History detail cache usage: {size}",
     "legacy": "Includes {size} from the previous version",
-    "clean": "Clear history cache",
+    "clean": "Clear history cache only",
     "cleaning": "Clearing…",
     "released": "Freed {size}",
     "inUse": "{size} still in use. It will be cleared after you close the history.",
@@ -465,11 +472,11 @@
     "failed": "Some cache files could not be counted or cleared."
   },
   "appData": {
-    "label": "App data directory",
-    "desc": "Inspect the current instance (profile) user data footprint and clean it when necessary. Multi-instance mode uses separate directories per profile.",
-    "pathLabel": "Path",
+    "label": "Cache and disk usage",
+    "desc": "Clearing the current instance’s cache also clears its history detail cache.",
+    "pathLabel": "Current instance data folder",
     "pathUnknown": "Path unavailable",
-    "sizeLabel": "Disk usage",
+    "sizeLabel": "Total disk usage",
     "dirLabel": "Folders",
     "fileLabel": "Files",
     "updatedAt": "Measured at {value}",
@@ -477,11 +484,11 @@
     "loading": "Measuring…",
     "refresh": "Refresh usage",
     "refreshing": "Refreshing…",
-    "clean": "Clean cache",
+    "clean": "Clear current instance cache",
     "cleaning": "Cleaning…",
-    "fullPurge": "Delete all & quit",
+    "fullPurge": "Delete current instance data and quit",
     "fullPurging": "Processing…",
-    "cleanConfirmTitle": "Clean cache",
+    "cleanConfirmTitle": "Clear current instance cache",
     "cleanConfirmDesc": "This removes cached files under {path}.",
     "cleanConfirmNote": "Caches regenerate automatically when needed. You do not need to restore them manually.",
     "preserveSettings": {
@@ -494,7 +501,7 @@
     "notSupported": "Cache inspection is not available in this build.",
     "loadFailed": "Unable to load cache information.",
     "purgeFailed": "Failed to delete all data. Please try again.",
-    "fullConfirmTitle": "Delete all data and quit",
+    "fullConfirmTitle": "Delete current instance data and quit",
     "fullConfirmDesc": "This deletes everything inside {path} and then closes CodexFlow.",
     "fullConfirmNote": "The action cannot be undone. Back up anything important first.",
     "fullConfirmAction": "Delete and quit",
@@ -503,7 +510,7 @@
   },
   "autoProfiles": {
     "label": "Auto profile directories (auto-*)",
-    "desc": "Multi-instance mode creates a separate user data directory for each auto-* profile. Inspect and reclaim unused directories here.",
+    "desc": "Reclaim unused folders created by multi-instance mode.",
     "countLabel": "Folders",
     "sizeLabel": "Disk usage",
     "current": "Current",
@@ -511,7 +518,7 @@
     "loading": "Loading…",
     "refresh": "Refresh list",
     "refreshing": "Refreshing…",
-    "cleanup": "Reclaim directories",
+    "cleanup": "Reclaim unused automatic instances",
     "cleaning": "Processing…",
     "notSupported": "Auto profile directory management is not available in this build.",
     "loadFailed": "Unable to load auto profile directory info.",
@@ -526,7 +533,7 @@
   },
   "worktreeProfiles": {
     "label": "Dev profile directories (wt-*)",
-    "desc": "When developing with multiple worktrees, CodexFlow uses separate user data directories for wt-* profiles. Inspect and reclaim unused directories here.",
+    "desc": "Reclaim unused instance folders created by development worktrees.",
     "countLabel": "Folders",
     "sizeLabel": "Disk usage",
     "current": "Current",
@@ -534,7 +541,7 @@
     "loading": "Loading…",
     "refresh": "Refresh list",
     "refreshing": "Refreshing…",
-    "cleanup": "Reclaim directories",
+    "cleanup": "Reclaim unused development instances",
     "cleaning": "Processing…",
     "notSupported": "Dev profile directory management is not available in this build.",
     "loadFailed": "Unable to load dev profile directory info.",
@@ -548,18 +555,19 @@
     "feedbackSuccessTitle": "Operation completed"
   },
   "historyCleanup": {
-    "label": "Session history file cleanup",
-    "desc": "Scan all session history files, find those with empty input/output, and delete them permanently.",
-    "scan": "Clean empty histories…",
+    "label": "Empty sessions",
+    "desc": "Find empty indexed sessions, including Gemini sessions with only startup context. Review the results before confirming deletion.",
+    "scan": "Scan for empty sessions",
     "scanning": "Scanning…",
     "result": "Cleaned {ok}, Not found {notFound}, Failed {failed}",
     "resultTitle": "Cleanup complete",
+    "failureTitle": "Operation failed",
     "scanFailed": "Scan failed"
   },
   "orphanedSubagents": {
-    "label": "Clean orphaned Codex subagent sessions",
-    "desc": "Find Codex subagent sessions created by a main agent whose parent session file no longer exists. Scanning does not delete anything; selected items are permanently deleted only after confirmation.",
-    "scan": "Scan orphaned subagents…",
+    "label": "Orphaned Codex subagents",
+    "desc": "Find Codex subagent files whose parent session is missing and choose which files to delete.",
+    "scan": "Scan for orphaned subagents",
     "scanning": "Scanning…",
     "scanFailed": "Failed to scan orphaned subagents.",
     "dialogTitle": "Orphaned Codex subagent sessions",
@@ -580,10 +588,10 @@
     "feedbackSuccessTitle": "Cleanup complete"
   },
   "cleanupConfirm": {
-    "title": "Delete Permanently",
-    "desc": "The following {count} history files will be permanently deleted:",
-    "showFirst": "\u00A0\u00A0Showing first {count} items (if more, please clean in batches)",
-    "empty": "No files to clean.",
+    "title": "Empty session scan results",
+    "desc": "Found {count} session files eligible for cleanup.",
+    "showFirst": "Up to {count} files are shown. Scan again after clearing this batch to check for more.",
+    "empty": "No empty sessions were found.",
     "confirm": "Delete Permanently",
     "warningTitle": "Final Confirmation",
     "warningDesc": "This will permanently delete {count} history files and cannot be undone. Continue?",
