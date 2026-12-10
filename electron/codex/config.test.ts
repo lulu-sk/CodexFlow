@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { parse } from "smol-toml";
 
 /**
  * 中文说明：创建临时 HOME 目录，并同步覆盖 HOME/USERPROFILE，便于测试 os.homedir() 相关逻辑。
@@ -97,7 +98,7 @@ function expectNotifyScriptFileName(body: string): void {
 /**
  * 中文说明：加载 config.ts，并 mock 掉外部命令/WSL/设置，避免测试访问真实环境。
  */
-async function loadConfigModule(versionOutput = "codex 0.115.0"): Promise<{ ensureAllCodexNotifications: () => Promise<void> }> {
+async function loadConfigModule(versionOutput = "codex 0.115.0"): Promise<typeof import("./config")> {
   vi.resetModules();
   vi.doMock("node:child_process", async () => {
     const actual = await vi.importActual<any>("node:child_process");
@@ -369,6 +370,135 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
+  it("不同实例维护时保留 Codex 已保存的钩子状态和后续设置", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const first = await loadConfigModule("codex 0.133.0");
+      await first.ensureAllCodexNotifications();
+      const original = readCodexConfigToml(home);
+      const configPath = path.join(home, ".codex", "config.toml");
+      const stopKey = `${configPath}:stop:0:0`;
+      const stopState = `[hooks.state.${JSON.stringify(stopKey)}]`;
+      const userSettings = '# 用户维护的技能设置\n[[skills.config]]\npath = "example/SKILL.md"\nenabled = false\n';
+      const reviewed = original.replace("timeout = 5", "timeout = 5\nasync = false")
+        .replace(stopState, `${userSettings}\n[hooks.state.'${stopKey}']\nenabled = false`);
+      expect(reviewed).not.toBe(original);
+      writeCodexConfigToml(home, reviewed);
+
+      const second = await loadConfigModule("codex 0.175.0");
+      await second.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(reviewed);
+
+      const limited = await loadConfigModule("codex 0.117.0");
+      await limited.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(reviewed);
+
+      const old = await loadConfigModule("codex 0.115.0");
+      await old.ensureAllCodexNotifications();
+      const legacy = readCodexConfigToml(home);
+      expect(legacy).toContain(userSettings);
+      expect(legacy).toContain(`[hooks.state.'${stopKey}']\nenabled = false`);
+      expect(legacy).toContain("[[hooks.SubagentStop]]");
+      expect(legacy).toContain('notifications = ["approval-requested", "plan-mode-prompt", "async-question", "agent-turn-complete"]');
+      const legacyConfig = parse(legacy) as { notify: [string, ...string[]] };
+      expect(legacyConfig.notify.at(-1)).toBe("codexflow-legacy-only");
+
+      const newest = await loadConfigModule("codex 0.175.0");
+      await newest.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(legacy);
+      await old.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(legacy);
+
+      const [executable, ...args] = legacyConfig.notify;
+      const notifyFile = path.join(home, ".codex", "codexflow_after_agent_notify.jsonl");
+      const payload = JSON.stringify({ type: "agent-turn-complete", "thread-id": "example-thread", "turn-id": "example-turn" });
+      const modernEnv = newest.codexLegacyNotifyEnvironment("pwsh", undefined, "codex resume example");
+      const oldEnv = old.codexLegacyNotifyEnvironment("pwsh", undefined, "codex resume example");
+      for (const [versionEnv, expected] of [[modernEnv, false], [oldEnv, true]] as const) {
+        const run = spawnSync(executable, [...args, payload], {
+          cwd: home,
+          env: { ...process.env, ...versionEnv, CODEXFLOW_NOTIFY_TAB_ID: "example-tab" },
+          encoding: "utf8",
+          timeout: 5000,
+        });
+        expect(run.status).toBe(0);
+        expect(fs.existsSync(notifyFile)).toBe(expected);
+      }
+      expect(JSON.parse(fs.readFileSync(notifyFile, "utf8").trim())).toMatchObject({ tabId: "example-tab" });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it.each(["'Stop'", '"Stop"'])("按合法表头 %s 计算钩子组索引，避免覆盖用户信任", async (eventName) => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const configPath = path.join(home, ".codex", "config.toml");
+      const userState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]\nenabled = false`;
+      writeCodexConfigToml(home, [
+        `[[hooks . ${eventName}]]`,
+        `[[hooks . ${eventName} . hooks]]`,
+        'type = "command"',
+        'command = "node user_stop.js"',
+        "",
+        userState,
+      ].join("\n"));
+      const mod = await loadConfigModule("codex 0.116.0");
+      await mod.ensureAllCodexNotifications();
+      const body = readCodexConfigToml(home);
+      const { hooks } = parse(body) as { hooks: { Stop: unknown[] } };
+      expect(hooks.Stop).toHaveLength(2);
+      expect(body).toContain(userState);
+      expect(body).toContain(`[hooks.state.${JSON.stringify(`${configPath}:stop:1:0`)}]`);
+
+      writeCodexConfigToml(home, `\uFEFF${body}`);
+      const old = await loadConfigModule("codex 0.115.0");
+      await old.ensureAllCodexNotifications();
+      const shared = readCodexConfigToml(home);
+      expect(shared.startsWith("\uFEFF")).toBe(true);
+      const { notify } = parse(shared.slice(1)) as { notify: string[] };
+      expect(notify.at(-1)).toBe("codexflow-legacy-only");
+    } finally {
+      cleanup();
+    }
+  });
+
+  it.each(["数组表", "行内数组"])("已有%s混合钩子组时保留用户命令，不追加重复的 CodexFlow 钩子", async (style) => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const mod = await loadConfigModule("codex 0.116.0");
+      await mod.ensureAllCodexNotifications();
+      const original = readCodexConfigToml(home);
+      const initial = parse(original) as { hooks: { Stop: { hooks: { command: string }[] }[] } };
+      const command = JSON.stringify(initial.hooks.Stop[0].hooks[0].command);
+      const mixed = style === "数组表"
+        ? original.replace("timeout = 5", 'timeout = 5\n\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "node user_stop.js"')
+        : original.replace(/\[\[hooks\.Stop\]\][\s\S]*?(?=\[hooks\.state\.)/, `[hooks]\nStop = [{ hooks = [{ type = "command", command = ${command}, timeout = 5 }, { type = "command", command = "node user_stop.js" }] }]\n\n`);
+      writeCodexConfigToml(home, mixed);
+      await mod.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(mixed);
+      const { hooks } = parse(mixed) as { hooks: { Stop: { hooks: unknown[] }[] } };
+      expect(hooks.Stop).toHaveLength(1);
+      expect(hooks.Stop[0].hooks).toHaveLength(2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("候选配置与现有状态表冲突时跳过整次写入", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const configPath = path.join(home, ".codex", "config.toml");
+      const original = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]\nenabled = false\n`;
+      writeCodexConfigToml(home, original);
+      const mod = await loadConfigModule("codex 0.116.0");
+      await mod.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(original);
+    } finally {
+      cleanup();
+    }
+  });
+
   it.each(["双引号", "单引号", "混合引号"])("新版 Codex：清理%s重复 lifecycle hook state，避免重复表头破坏 config.toml", async (quoteStyle) => {
     const { home, cleanup } = createTempHome();
     try {
@@ -395,6 +525,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
         pluginState,
         "",
         stopState,
+        "enabled = false",
         'trusted_hash = "sha256:old"',
         "",
         quoteStyle === "混合引号" ? `[hooks.state.${JSON.stringify(stopKey)}]` : stopState,
@@ -416,6 +547,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       expect((body.match(/\[hooks\.state\./g) || []).length).toBe(4);
       expect((body.match(/:stop:0:0"/g) || []).length).toBe(1);
       expect((body.match(/:subagent_stop:0:0"/g) || []).length).toBe(1);
+      expect(body).toContain(`[hooks.state.${JSON.stringify(stopKey)}]\nenabled = false`);
       expect(body).not.toContain("sha256:duplicate");
     } finally {
       cleanup();
@@ -473,6 +605,8 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const codexFlowStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(codexFlowKey) : `'${codexFlowKey}'`}]`;
       const userStopState = `[hooks.state.${quoteStyle === "双引号" ? JSON.stringify(userKey) : `'${userKey}'`}]`;
       const remappedUserStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:0`)}]`;
+      const secondUserStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:1:1`)}]`;
+      const remappedSecondUserStopState = `[hooks.state.${JSON.stringify(`${configPath}:stop:0:1`)}]`;
       writeCodexConfigToml(home, [
         "[[hooks.Stop]]",
         "[[hooks.Stop.hooks]]",
@@ -483,12 +617,18 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
         "[[hooks.Stop.hooks]]",
         'type = "command"',
         'command = "node user_stop.js"',
+        "[[hooks.Stop.hooks]]",
+        'type = "command"',
+        'command = "node user_stop_second.js"',
         "",
         codexFlowStopState,
         'trusted_hash = "sha256:old-codexflow"',
         "",
         userStopState,
         'trusted_hash = "sha256:user"',
+        "",
+        secondUserStopState,
+        'trusted_hash = "sha256:user-second"',
         "",
       ].join("\n"));
 
@@ -498,9 +638,11 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const body = readCodexConfigToml(home);
       expect(body).toContain('command = "node user_stop.js"');
       expect(body).toContain(remappedUserStopState);
+      expect(body).toContain(`${remappedSecondUserStopState}\ntrusted_hash = "sha256:user-second"`);
+      expect(body).not.toContain(secondUserStopState);
       expect(body).toContain('trusted_hash = "sha256:user"');
       expect(body).not.toContain("sha256:old-codexflow");
-      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(2);
+      expect((body.match(/\[hooks\.state\./g) || []).length).toBe(3);
       expect((body.match(/:stop:1:0"/g) || []).length).toBe(1);
     } finally {
       cleanup();
@@ -522,7 +664,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
-  it("Codex 0.117 起注册提交钩子，重复维护保留用户钩子与信任状态，降级时清理自身钩子", async () => {
+  it("Codex 0.117 起注册提交钩子，共用配置的旧版保留已安装的钩子", async () => {
     const { home, cleanup } = createTempHome();
     try {
       const configPath = path.join(home, ".codex", "config.toml");
@@ -572,9 +714,9 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const downgraded = await loadConfigModule("codex 0.116.0");
       await downgraded.ensureAllCodexNotifications();
       const body = readCodexConfigToml(home);
-      expect((body.match(/\[\[hooks\.UserPromptSubmit\]\]/g) || []).length).toBe(1);
+      expect((body.match(/\[\[hooks\.UserPromptSubmit\]\]/g) || []).length).toBe(2);
       expect(body).toContain(userState);
-      expect(body).not.toContain(":user_prompt_submit:1:0");
+      expect(body).toBe(first);
     } finally {
       cleanup();
     }

@@ -211,7 +211,7 @@ export function stripTerminalProxyEnvironment(env: Record<string, string>): Reco
 /**
  * 中文说明：将指定环境变量名追加到 WSLENV，确保传递到 WSL。
  */
-function appendWslEnv(existing: string | undefined, keys: string[]): string {
+export function appendWslEnv(existing: string | undefined, keys: string[]): string {
   const list = String(existing || "").split(":").filter(Boolean);
   const seen = new Set<string>();
   for (const item of list) {
