@@ -700,7 +700,7 @@ describe("featureService push target resolution", () => {
   );
 
   it(
-    "新建远端分支的推送预览应仅包含该远端尚未拥有的提交",
+    "新建远端分支的预览仅包含未推送提交，并保留重命名旧路径",
     async () => {
       const root = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-feature-preview-"));
       const remoteRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-feature-preview-remote-"));
@@ -723,6 +723,8 @@ describe("featureService push target resolution", () => {
         await gitAsync(root, ["push", "-u", "origin", defaultBranch]);
 
         await gitAsync(root, ["checkout", "-b", "feat/preview-only-one"]);
+        await fsp.mkdir(path.join(root, "docs"));
+        await gitAsync(root, ["mv", "README.md", "docs/README.md"]);
         await fsp.writeFile(path.join(root, "feature.txt"), "feature\n", "utf8");
         await gitAsync(root, ["add", "feature.txt"]);
         await gitAsync(root, ["commit", "-m", "feature preview"]);
@@ -737,18 +739,14 @@ describe("featureService push target resolution", () => {
         expect(preview.data?.remoteBranch).toBe("feat/preview-only-one");
         expect(preview.data?.commitCount).toBe(1);
         expect(preview.data?.commits?.map((one: { subject: string }) => one.subject)).toEqual(["feature preview"]);
-        expect(preview.data?.commits?.[0]?.files).toEqual([
-          expect.objectContaining({
-            path: "feature.txt",
-            status: "A",
-          }),
+        const files = expect.arrayContaining([
+          expect.objectContaining({ path: "feature.txt", status: "A" }),
+          expect.objectContaining({ path: "docs/README.md", oldPath: "README.md", status: expect.stringMatching(/^R/) }),
         ]);
-        expect(preview.data?.files).toEqual([
-          expect.objectContaining({
-            path: "feature.txt",
-            status: "A",
-          }),
-        ]);
+        expect(preview.data?.commits?.[0]?.files).toHaveLength(2);
+        expect(preview.data?.commits?.[0]?.files).toEqual(files);
+        expect(preview.data?.files).toHaveLength(2);
+        expect(preview.data?.files).toEqual(files);
       } finally {
         try { await fsp.rm(root, { recursive: true, force: true }); } catch {}
         try { await fsp.rm(remoteRoot, { recursive: true, force: true }); } catch {}
@@ -759,68 +757,19 @@ describe("featureService push target resolution", () => {
   );
 
   it(
-    "推送预览应保留重命名文件的旧路径信息",
-    async () => {
-      const root = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-feature-preview-rename-"));
-      const remoteRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-feature-preview-rename-remote-"));
-      const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-feature-preview-rename-userdata-"));
-      try {
-        const remoteRepo = path.join(remoteRoot, "origin.git");
-        await gitAsync(remoteRoot, ["init", "--bare", remoteRepo]);
-
-        await gitAsync(root, ["init"]);
-        await gitAsync(root, ["config", "user.name", "CodexFlow"]);
-        await gitAsync(root, ["config", "user.email", "codexflow@example.com"]);
-        await gitAsync(root, ["config", "core.autocrlf", "false"]);
-        await gitAsync(root, ["config", "core.eol", "lf"]);
-
-        await fsp.writeFile(path.join(root, "README.md"), "# demo\n", "utf8");
-        await gitAsync(root, ["add", "README.md"]);
-        await gitAsync(root, ["commit", "-m", "init"]);
-        const defaultBranch = String(await gitAsync(root, ["branch", "--show-current"])).trim() || "main";
-        await gitAsync(root, ["remote", "add", "origin", remoteRepo]);
-        await gitAsync(root, ["push", "-u", "origin", defaultBranch]);
-
-        await gitAsync(root, ["checkout", "-b", "feat/preview-rename"]);
-        await fsp.mkdir(path.join(root, "docs"), { recursive: true });
-        await gitAsync(root, ["mv", "README.md", "docs/README.md"]);
-        await gitAsync(root, ["commit", "-m", "rename readme"]);
-
-        const preview = await dispatchGitFeatureAction({
-          action: "push.preview",
-          payload: { repoPath: root },
-          userDataPath,
-        });
-        expect(preview.ok).toBe(true);
-        expect(preview.data?.commitCount).toBe(1);
-        expect(preview.data?.commits?.[0]?.files?.[0]?.path).toBe("docs/README.md");
-        expect(preview.data?.commits?.[0]?.files?.[0]?.oldPath).toBe("README.md");
-        expect(String(preview.data?.commits?.[0]?.files?.[0]?.status || "")).toMatch(/^R/);
-        expect(preview.data?.files?.[0]?.path).toBe("docs/README.md");
-        expect(preview.data?.files?.[0]?.oldPath).toBe("README.md");
-        expect(String(preview.data?.files?.[0]?.status || "")).toMatch(/^R/);
-      } finally {
-        try { await fsp.rm(root, { recursive: true, force: true }); } catch {}
-        try { await fsp.rm(remoteRoot, { recursive: true, force: true }); } catch {}
-        try { await fsp.rm(userDataPath, { recursive: true, force: true }); } catch {}
-      }
-    },
-    { timeout: 90_000 },
-  );
-
-  it(
-    "push reject 为 no-fast-forward 时应返回结构化更新决策",
+    "推送因远端领先而被拒时保留本地提交，并返回结构化更新决策",
     async () => {
       const ctx = await initPushRejectReposAsync("reject-no-ff");
       try {
-        await fsp.writeFile(path.join(ctx.peerRepo, "README.md"), "# demo\npeer\n", "utf8");
-        await gitAsync(ctx.peerRepo, ["add", "README.md"]);
+        await fsp.writeFile(path.join(ctx.peerRepo, "remote.txt"), "peer\n", "utf8");
+        await gitAsync(ctx.peerRepo, ["add", "remote.txt"]);
         await gitAsync(ctx.peerRepo, ["commit", "-m", "peer change"]);
         await gitAsync(ctx.peerRepo, ["push", "origin", ctx.defaultBranch]);
 
-        await fsp.writeFile(path.join(ctx.repo, "README.md"), "# demo\nlocal\n", "utf8");
-        await gitAsync(ctx.repo, ["add", "README.md"]);
+        await fsp.writeFile(path.join(ctx.repo, "local.txt"), "local\n", "utf8");
+        await gitAsync(ctx.repo, ["add", "local.txt"]);
         await gitAsync(ctx.repo, ["commit", "-m", "local change"]);
+        const targetHash = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
 
         const push = await dispatchGitFeatureAction({
           action: "push.execute",
@@ -841,9 +790,9 @@ describe("featureService push target resolution", () => {
           "fetch-preview",
           "cancel",
         ]);
+        expect((await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim()).toBe(targetHash);
 
         await gitAsync(ctx.repo, ["fetch", "origin"]);
-        const targetHash = (await gitAsync(ctx.repo, ["rev-parse", "HEAD"])).trim();
         const payload = { repoPath: ctx.repo, targetHash };
         const preview = await dispatchGitFeatureAction({ action: "push.preview", payload, userDataPath: ctx.userDataPath });
         expect(preview.data).toMatchObject({ remoteState: "diverged", canPush: false });

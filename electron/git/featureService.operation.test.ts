@@ -1,7 +1,7 @@
 import os from "node:os";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it } from "vitest";
+import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { execGitAsync, type GitExecResult } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { configureGitFixtureAsync } from "./testUtils/repoConfig";
@@ -13,11 +13,29 @@ type RepoFixture = {
   cleanup(): Promise<void>;
 };
 
+let baseRepo: string;
+
+beforeAll(async () => {
+  baseRepo = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-operation-base-"));
+  await gitAsync(baseRepo, ["init", "-b", "master"]);
+  await configureGitFixtureAsync(baseRepo, [
+    ["user.name", "CodexFlow"],
+    ["user.email", "codexflow@example.com"],
+    ["core.autocrlf", "false"],
+    ["core.eol", "lf"],
+  ], gitAsync);
+  await commitFileChangeAsync(baseRepo, "conflict.txt", "base\n", "base");
+});
+
+afterAll(async () => {
+  if (baseRepo) await fsp.rm(baseRepo, { recursive: true, force: true });
+});
+
 /**
  * 在测试仓库内执行 Git 命令；命令失败时直接抛出断言，减少样板错误处理。
  */
-async function gitAsync(repo: string, argv: string[], timeoutMs: number = 20_000): Promise<string> {
-  const res = await execGitAsync({ argv: ["-C", repo, ...argv], timeoutMs });
+async function gitAsync(repo: string, argv: string[], timeoutMs: number = 20_000, stdin?: string): Promise<string> {
+  const res = await execGitAsync({ argv: ["-C", repo, ...argv], timeoutMs, stdin });
   expect(res.ok, `git ${argv.join(" ")} failed: ${res.stderr || res.error || res.stdout}`).toBe(true);
   return String(res.stdout || "");
 }
@@ -30,27 +48,24 @@ async function gitMayFailAsync(repo: string, argv: string[], timeoutMs: number =
 }
 
 /**
- * 创建带用户信息与初始提交的临时仓库，供每个集成用例隔离使用。
+ * 复制基线仓库，每个用例分别写入 Git 索引和用户数据。
  */
 async function createRepoFixture(prefix: string): Promise<RepoFixture> {
-  const repo = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}-repo-`));
-  const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}-userdata-`));
-  await gitAsync(repo, ["init", "-b", "master"]);
-  await configureGitFixtureAsync(repo, [
-    ["user.name", "CodexFlow"],
-    ["user.email", "codexflow@example.com"],
-    ["core.autocrlf", "false"],
-    ["core.eol", "lf"],
-  ], gitAsync);
-  await writeFileAsync(repo, "conflict.txt", "base\n");
-  await gitAsync(repo, ["add", "conflict.txt"]);
-  await gitAsync(repo, ["commit", "-m", "base"]);
+  const root = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}-`));
+  const repo = path.join(root, "repo");
+  const userDataPath = path.join(root, "user-data");
+  try {
+    await fsp.cp(baseRepo, repo, { recursive: true });
+    await fsp.mkdir(userDataPath);
+  } catch (error) {
+    await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
+    throw error;
+  }
   return {
     repo,
     userDataPath,
     async cleanup(): Promise<void> {
-      try { await fsp.rm(repo, { recursive: true, force: true }); } catch {}
-      try { await fsp.rm(userDataPath, { recursive: true, force: true }); } catch {}
+      await fsp.rm(root, { recursive: true, force: true }).catch(() => {});
     },
   };
 }
@@ -71,6 +86,22 @@ async function commitFileChangeAsync(repo: string, relativePath: string, content
   await writeFileAsync(repo, relativePath, content);
   await gitAsync(repo, ["add", relativePath]);
   await gitAsync(repo, ["commit", "-m", message]);
+}
+
+/** 批量构造日志用例所需的真实提交，保持提交顺序与每次变更的文件内容。 */
+async function importLogHistoryAsync(repo: string, commits: Array<{ subject: string; content: string }>): Promise<void> {
+  const head = (await gitAsync(repo, ["rev-parse", "HEAD"])).trim();
+  const timestamp = Math.floor(Date.now() / 1000);
+  const input = commits.map(({ subject, content }, index) => {
+    const message = `${subject}\n`;
+    return "commit refs/heads/master\n"
+      + `committer CodexFlow <codexflow@example.com> ${timestamp} +0000\n`
+      + `data ${Buffer.byteLength(message)}\n${message}`
+      + (index === 0 ? `from ${head}\n` : "")
+      + `M 100644 inline conflict.txt\ndata ${Buffer.byteLength(content)}\n${content}\n`;
+  }).join("");
+  await gitAsync(repo, ["fast-import", "--quiet"], 20_000, input);
+  await gitAsync(repo, ["reset", "--hard", "HEAD"]);
 }
 
 /**
@@ -396,6 +427,19 @@ describe("featureService operation control", () => {
       try {
         await setup(fixture);
         expect(await getOperationStateAsync(fixture.userDataPath, fixture.repo)).toBe(expectedState);
+        if (expectedState === "grafting") {
+          const headHash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
+          const availability = await dispatchGitFeatureAction({
+            action: "log.availability",
+            payload: { repoPath: fixture.repo, hashes: [headHash], selectionCount: 1 },
+            userDataPath: fixture.userDataPath,
+          });
+          expect(availability.ok).toBe(true);
+          expect(availability.data?.actions).toMatchObject({
+            cherryPick: { enabled: false, reason: "当前仓库已有进行中的 Git 操作" },
+            revert: { enabled: false, reason: "当前仓库已有进行中的 Git 操作" },
+          });
+        }
 
         const abortRes = await dispatchGitFeatureAction({
           action: "operation.abort",
@@ -1359,9 +1403,10 @@ describe("featureService dedicated file history", () => {
   it("普通日志模式应返回超过可见页的 graphItems，上下文不足时不要把图谱压缩成单页子图", async () => {
     const fixture = await createRepoFixture("codexflow-log-graph-context");
     try {
-      for (let index = 1; index <= 24; index += 1) {
-        await commitFileChangeAsync(fixture.repo, "conflict.txt", `change ${index}\n`, `commit ${index}`);
-      }
+      await importLogHistoryAsync(fixture.repo, Array.from({ length: 24 }, (_, index) => ({
+        subject: `commit ${index + 1}`,
+        content: `change ${index + 1}\n`,
+      })));
 
       const logRes = await dispatchGitFeatureAction({
         action: "log.get",
@@ -1524,11 +1569,10 @@ describe("featureService log filters", () => {
   it("文本筛选分页应按过滤后结果推进，而不是按原始 git log 游标错位", async () => {
     const fixture = await createRepoFixture("codexflow-log-filtered-pagination");
     try {
-      for (let index = 1; index <= 42; index += 1) {
-        const subject = index % 2 === 0 ? `keep ${index}` : `skip ${index}`;
-        await writeFileAsync(fixture.repo, "conflict.txt", `${subject}\n`);
-        await gitAsync(fixture.repo, ["commit", "--only", "-m", subject, "--", "conflict.txt"]);
-      }
+      await importLogHistoryAsync(fixture.repo, Array.from({ length: 42 }, (_, index) => {
+        const subject = `${index % 2 === 1 ? "keep" : "skip"} ${index + 1}`;
+        return { subject, content: `${subject}\n` };
+      }));
 
       const firstRes = await dispatchGitFeatureAction({
         action: "log.get",
@@ -1720,33 +1764,6 @@ describe("featureService autosquash alignment", () => {
       expect(availabilityRes.ok).toBe(true);
       expect(availabilityRes.data?.actions?.cherryPick?.enabled).toBe(false);
       expect(availabilityRes.data?.actions?.cherryPick?.reason).toBe("当前仓库已有进行中的 Git 操作");
-    } finally {
-      await fixture.cleanup();
-    }
-  }, { timeout: 90_000 });
-
-  it("log.availability 应在 cherry-pick 进行中时禁用再次优选与还原提交", async () => {
-    const fixture = await createRepoFixture("codexflow-log-availability-grafting");
-    try {
-      await setupCherryPickConflictAsync(fixture);
-      expect(await getOperationStateAsync(fixture.userDataPath, fixture.repo)).toBe("grafting");
-      const headHash = (await gitAsync(fixture.repo, ["rev-parse", "HEAD"])).trim();
-
-      const availabilityRes = await dispatchGitFeatureAction({
-        action: "log.availability",
-        payload: {
-          repoPath: fixture.repo,
-          hashes: [headHash],
-          selectionCount: 1,
-        },
-        userDataPath: fixture.userDataPath,
-      });
-
-      expect(availabilityRes.ok).toBe(true);
-      expect(availabilityRes.data?.actions?.cherryPick?.enabled).toBe(false);
-      expect(availabilityRes.data?.actions?.cherryPick?.reason).toBe("当前仓库已有进行中的 Git 操作");
-      expect(availabilityRes.data?.actions?.revert?.enabled).toBe(false);
-      expect(availabilityRes.data?.actions?.revert?.reason).toBe("当前仓库已有进行中的 Git 操作");
     } finally {
       await fixture.cleanup();
     }

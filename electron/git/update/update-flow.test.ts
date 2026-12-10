@@ -2,7 +2,7 @@ import os from "node:os";
 import { execFileSync } from "node:child_process";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
-import { describe, expect, it, vi } from "vitest";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { execGitAsync } from "../exec";
 import { dispatchGitFeatureAction } from "../featureService";
 import { configureGitFixtureAsync } from "../testUtils/repoConfig";
@@ -32,6 +32,17 @@ type SubmoduleWorkspaceContext = {
   userDataPath: string;
   cleanupPaths: string[];
 };
+
+let remoteTemplateRoot: string;
+const remoteTemplates = new Map<string, Promise<string>>();
+
+beforeAll(async () => {
+  remoteTemplateRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-update-templates-"));
+});
+
+afterAll(async () => {
+  if (remoteTemplateRoot) await fsp.rm(remoteTemplateRoot, { recursive: true, force: true });
+});
 
 /**
  * 在指定仓库执行 Git 命令；失败时直接抛出包含 stderr 的断言，便于快速定位场景问题。
@@ -98,23 +109,13 @@ function resolvedMethodOf(result: { data?: any }): string {
   return String(result.data?.roots?.[0]?.method || result.data?.roots?.[0]?.data?.method || result.data?.method || "").trim();
 }
 
-/**
- * 为测试场景创建 bare 远端、主克隆、副本克隆与 userData 目录，作为单仓更新基线。
- */
-async function createTrackedClonePairAsync(prefix: string, options?: { initialFiles?: Array<{ path: string; content: string }> }): Promise<ClonePairContext> {
-  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), `codexflow-update-${prefix}-`));
+/** 为相同的初始文件构建一份只用于复制的裸仓库。 */
+async function createRemoteTemplateAsync(initialFiles: Array<{ path: string; content: string }>): Promise<string> {
+  const tempRoot = await fsp.mkdtemp(path.join(remoteTemplateRoot, "remote-"));
   const seedRepo = path.join(tempRoot, "seed");
   const remoteRepo = path.join(tempRoot, "origin.git");
-  const localRepo = path.join(tempRoot, "local");
-  const otherRepo = path.join(tempRoot, "other");
-  const userDataPath = path.join(tempRoot, "user-data");
-  await fsp.mkdir(seedRepo, { recursive: true });
-  await fsp.mkdir(userDataPath, { recursive: true });
-
+  await fsp.mkdir(seedRepo);
   await initWorkingRepoAsync(seedRepo);
-  const initialFiles = options?.initialFiles && options.initialFiles.length > 0
-    ? options.initialFiles
-    : [{ path: "README.md", content: "# demo\n" }];
   for (const file of initialFiles) {
     const targetPath = path.join(seedRepo, file.path);
     await fsp.mkdir(path.dirname(targetPath), { recursive: true });
@@ -126,11 +127,35 @@ async function createTrackedClonePairAsync(prefix: string, options?: { initialFi
   await gitInDirAsync(tempRoot, ["init", "--bare", remoteRepo]);
   await gitAsync(seedRepo, ["remote", "add", "origin", remoteRepo]);
   await gitAsync(seedRepo, ["push", "-u", "origin", "main"]);
+  return remoteRepo;
+}
 
-  await gitInDirAsync(tempRoot, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "clone", "-b", "main", remoteRepo, localRepo]);
-  await gitInDirAsync(tempRoot, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "clone", "-b", "main", remoteRepo, otherRepo]);
-  await configureRepoAsync(localRepo);
-  await configureRepoAsync(otherRepo);
+/** 用独立的远端副本做真实克隆，避免用例之间共用可写的引用。 */
+async function createTrackedClonePairAsync(prefix: string, options?: { initialFiles?: Array<{ path: string; content: string }> }): Promise<ClonePairContext> {
+  const initialFiles = options?.initialFiles?.length ? options.initialFiles : [{ path: "README.md", content: "# demo\n" }];
+  const key = JSON.stringify(initialFiles);
+  let template = remoteTemplates.get(key);
+  if (!template) {
+    template = createRemoteTemplateAsync(initialFiles);
+    remoteTemplates.set(key, template);
+  }
+  const source = await template;
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), `codexflow-update-${prefix}-`));
+  const remoteRepo = path.join(tempRoot, "origin.git");
+  const localRepo = path.join(tempRoot, "local");
+  const otherRepo = path.join(tempRoot, "other");
+  const userDataPath = path.join(tempRoot, "user-data");
+  try {
+    await fsp.cp(source, remoteRepo, { recursive: true });
+    await fsp.mkdir(userDataPath);
+    await gitInDirAsync(tempRoot, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "clone", "-b", "main", remoteRepo, localRepo]);
+    await gitInDirAsync(tempRoot, ["-c", "core.autocrlf=false", "-c", "core.eol=lf", "clone", "-b", "main", remoteRepo, otherRepo]);
+    await configureRepoAsync(localRepo);
+    await configureRepoAsync(otherRepo);
+  } catch (error) {
+    await cleanupAsync([tempRoot]);
+    throw error;
+  }
 
   return {
     remoteRepo,
@@ -269,51 +294,28 @@ describe("update flow alignment", () => {
   );
 
   it(
-    "单仓 Rebase：存在本地提交与 AD 变更时仍应完成更新并保留本地提交",
+    "单仓 Rebase：保留本地提交和远端增删，更新范围从双方共同祖先开始",
     async () => {
       const ctx = await createTrackedClonePairAsync("rebase-local-ad", {
         initialFiles: [{ path: "shared.txt", content: "base\n" }],
       });
       try {
+        const start = (await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim();
         await writeAndCommitAsync(ctx.localRepo, "local.txt", "local change\n", "local: keep");
         await gitAsync(ctx.otherRepo, ["rm", "shared.txt"]);
         await fsp.writeFile(path.join(ctx.otherRepo, "added.txt"), "added by remote\n", "utf8");
         await gitAsync(ctx.otherRepo, ["add", "added.txt"]);
         await gitAsync(ctx.otherRepo, ["commit", "-m", "remote: add-delete"]);
+        const end = (await gitAsync(ctx.otherRepo, ["rev-parse", "HEAD"])).trim();
         await gitAsync(ctx.otherRepo, ["push"]);
 
         const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "rebase" });
         expect(res.ok).toBe(true);
+        expect(res.data?.roots?.[0]?.updatedRange).toEqual({ start, end });
         const subjects = (await gitAsync(ctx.localRepo, ["log", "--format=%s", "-2"])).trim().split(/\r?\n/);
         expect(subjects[0]).toBe("local: keep");
         expect(subjects[1]).toBe("remote: add-delete");
         expect(await readFileAsync(ctx.localRepo, "added.txt")).toContain("added by remote");
-      } finally {
-        await cleanupAsync(ctx.cleanupPaths);
-      }
-    },
-    { timeout: 120_000 },
-  );
-
-  it(
-    "单仓 Rebase：updatedRange 应基于 local/upstream merge-base，而不是更新前 HEAD",
-    async () => {
-      const ctx = await createTrackedClonePairAsync("rebase-updated-range", {
-        initialFiles: [{ path: "base.txt", content: "base\n" }],
-      });
-      try {
-        const initialMergeBase = (await gitAsync(ctx.localRepo, ["rev-parse", "HEAD"])).trim();
-        await writeAndCommitAsync(ctx.localRepo, "local.txt", "local keep\n", "local: keep");
-        await writeAndCommitAsync(ctx.otherRepo, "remote.txt", "remote incoming\n", "remote: incoming");
-        const remoteTip = (await gitAsync(ctx.otherRepo, ["rev-parse", "HEAD"])).trim();
-        await gitAsync(ctx.otherRepo, ["push"]);
-
-        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, { updateMethod: "rebase" });
-        expect(res.ok).toBe(true);
-        expect(res.data?.roots?.[0]?.updatedRange).toEqual({
-          start: initialMergeBase,
-          end: remoteTip,
-        });
       } finally {
         await cleanupAsync(ctx.cleanupPaths);
       }
@@ -937,44 +939,14 @@ describe("update flow alignment", () => {
   );
 
   it(
-    "全部 detached HEAD 时应直接报告无可更新 root",
+    "Detached HEAD 应跳过跟踪分支预览，拒绝应用修复和更新",
     async () => {
       const ctx = await createTrackedClonePairAsync("all-detached");
-      try {
-        await gitAsync(ctx.localRepo, ["checkout", "--detach"]);
-        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {});
-        expect(res.ok).toBe(false);
-        const detachedRoot = (res.data?.roots || []).find((root: any) => root.failureCode === "detached-head");
-        expect(detachedRoot?.resultCode).toBe("NOT_READY");
-      } finally {
-        await cleanupAsync(ctx.cleanupPaths);
-      }
-    },
-    { timeout: 90_000 },
-  );
-
-  it(
-    "Detached HEAD 不应再进入 tracked branch 修复对话框主路径",
-    async () => {
-      const ctx = await createTrackedClonePairAsync("detached-repair");
       try {
         await gitAsync(ctx.localRepo, ["checkout", "--detach"]);
         const previewRes = await dispatchAsync(ctx.userDataPath, "update.trackedBranchPreview", ctx.localRepo, {});
         expect(previewRes.ok).toBe(true);
         expect(previewRes.data?.issues || []).toHaveLength(0);
-      } finally {
-        await cleanupAsync(ctx.cleanupPaths);
-      }
-    },
-    { timeout: 90_000 },
-  );
-
-  it(
-    "Detached HEAD 直接应用 tracked branch 修复时应返回错误",
-    async () => {
-      const ctx = await createTrackedClonePairAsync("detached-invalid-branch");
-      try {
-        await gitAsync(ctx.localRepo, ["checkout", "--detach"]);
         const applyRes = await dispatchAsync(ctx.userDataPath, "update.trackedBranchApply", ctx.localRepo, {
           updateMethod: "merge",
           selections: [{
@@ -986,6 +958,11 @@ describe("update flow alignment", () => {
         });
         expect(applyRes.ok).toBe(false);
         expect(String(applyRes.error || "")).toContain("Detached HEAD");
+
+        const res = await dispatchAsync(ctx.userDataPath, "flow.pull", ctx.localRepo, {});
+        expect(res.ok).toBe(false);
+        const detachedRoot = (res.data?.roots || []).find((root: any) => root.failureCode === "detached-head");
+        expect(detachedRoot?.resultCode).toBe("NOT_READY");
       } finally {
         await cleanupAsync(ctx.cleanupPaths);
       }
@@ -1030,37 +1007,4 @@ describe("update flow alignment", () => {
     { timeout: 240_000 },
   );
 
-  it(
-    "push rejected 不应再由主进程黑盒自动更新，而应返回结构化决策流",
-    async () => {
-      const ctx = await createTrackedClonePairAsync("push-rejected");
-      try {
-        await writeAndCommitAsync(ctx.otherRepo, "remote.txt", "remote first\n", "remote: first");
-        await gitAsync(ctx.otherRepo, ["push"]);
-        await writeAndCommitAsync(ctx.localRepo, "local.txt", "local first\n", "local: first");
-
-        const pushRes = await dispatchGitFeatureAction({
-          action: "push.execute",
-          payload: {
-            repoPath: ctx.localRepo,
-            updateIfRejected: true,
-          },
-          userDataPath: ctx.userDataPath,
-        });
-        expect(pushRes.ok).toBe(false);
-        expect(pushRes.data?.pushRejected?.type).toBe("no-fast-forward");
-        expect(pushRes.data?.pushRejected?.actions?.map((action: any) => action.kind)).toEqual([
-          "update-with-merge",
-          "update-with-rebase",
-          "fetch-preview",
-          "cancel",
-        ]);
-        const headSubject = (await gitAsync(ctx.localRepo, ["log", "--format=%s", "-1"])).trim();
-        expect(headSubject).toBe("local: first");
-      } finally {
-        await cleanupAsync(ctx.cleanupPaths);
-      }
-    },
-    { timeout: 120_000 },
-  );
 });

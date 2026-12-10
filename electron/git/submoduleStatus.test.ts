@@ -33,9 +33,12 @@ async function createRepo(name: string): Promise<string> {
 }
 
 /** 与 Git 原始递归查询比较成功状态和完整输出。 */
-async function expectOriginalResult(repo: string): Promise<void> {
-  const actual = await readSubmoduleStatusAsync(repo, (directory, argv) => git(directory, argv));
-  const original = await git(repo, ["submodule", "status", "--recursive"]);
+async function expectOriginalResult(
+  repo: string,
+  measured: { actual?: Awaited<ReturnType<typeof readSubmoduleStatusAsync>>; original?: Awaited<ReturnType<typeof git>> } = {},
+): Promise<void> {
+  const actual = measured.actual ?? await readSubmoduleStatusAsync(repo, (directory, argv) => git(directory, argv));
+  const original = measured.original ?? await git(repo, ["submodule", "status", "--recursive"]);
   expect(actual.ok).toBe(original.ok);
   expect(actual.stdout).toBe(original.stdout);
 }
@@ -63,7 +66,7 @@ it("普通仓库、独立工作区和空索引保持原查询结果", async () =
   });
   expect(result).toEqual({ ok: true, stdout: "" });
   expect(commands).not.toContain("submodule");
-  await expectOriginalResult(repo);
+  await expectOriginalResult(repo, { actual: result });
   const linked = path.join(root, "linked");
   await prepare(repo, ["worktree", "add", "-b", "linked", linked]);
   await expectOriginalResult(linked);
@@ -85,7 +88,7 @@ it("存在 .git 标记但启用裸仓库配置时保留原查询错误", async (
   await prepare(repo, ["config", "core.bare", "true"]);
   const original = await git(repo, ["submodule", "status", "--recursive"]);
   expect(original.ok).toBe(false);
-  await expectOriginalResult(repo);
+  await expectOriginalResult(repo, { original });
 }, 30_000);
 
 it("索引内子模块、配置缺失和未初始化状态保持原查询结果", async () => {
@@ -105,12 +108,12 @@ it("冲突索引不能被误判为可以省略查询", async () => {
   const blob = (await prepare(repo, ["rev-parse", "HEAD:file.txt"])).trim();
   await prepare(repo, ["update-index", "--index-info"], `100644 ${blob} 1\tconflict.txt\n100644 ${blob} 2\tconflict.txt\n`);
   const commands: string[] = [];
-  await readSubmoduleStatusAsync(repo, async (directory, argv) => {
+  const actual = await readSubmoduleStatusAsync(repo, async (directory, argv) => {
     commands.push(argv[0]);
     return await git(directory, argv);
   });
   expect(commands).toContain("submodule");
-  await expectOriginalResult(repo);
+  await expectOriginalResult(repo, { actual });
 }, 60_000);
 
 it("已初始化的嵌套子模块保留完整递归结果", async () => {
