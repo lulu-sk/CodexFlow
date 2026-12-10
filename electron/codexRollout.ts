@@ -129,12 +129,16 @@ async function* readSegments(header: string, segments: Segment[], signal?: Abort
 }
 
 /** 打开逻辑会话流，兼容回退与分叉的多层历史前缀；引用缺失时拒绝返回不完整详情。 */
-export async function openCodexHistoryStream(filePath: string, highWaterMark: number, opts?: { rawBytes?: boolean; signal?: AbortSignal; maxBytes?: number }): Promise<CodexHistoryStream> {
+export async function openCodexHistoryStream(filePath: string, highWaterMark: number, opts?: {
+  rawBytes?: boolean; signal?: AbortSignal; maxBytes?: number; rejectOversizedSource?: boolean;
+}): Promise<CodexHistoryStream> {
   const source = await openCodexHistorySource(filePath, opts?.signal);
   const sources = [source];
   /** 结束时释放整条继承链，即使消费者从未开始读取也不会泄漏句柄。 */
   const close = async () => { await Promise.all(sources.map((item) => item.close())); };
   try {
+    if (opts?.rejectOversizedSource && opts.maxBytes !== undefined && await source.exceedsDecodedSize(opts.maxBytes))
+      throw new CodexHistoryReadLimitError("Codex 历史解压后的读取量超过上限");
     const header = await readHeader(source, opts?.signal);
     let base = readHistoryBase(header);
     const paths = new Map<string, string>();

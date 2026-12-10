@@ -3,12 +3,13 @@
 
 const path = require("node:path");
 const esbuild = require("esbuild");
-/** 打包两个按需启动的历史服务，复用解析器和工作进程的应用接口。 */
+/** 打包按需启动的历史服务，复用解析器和工作进程的应用接口。 */
 async function buildHistoryWorker() {
   await esbuild.build({
     entryPoints: {
       "history-detail-worker": "electron/history-detail/worker.ts",
       "history-session-search-worker": "electron/historySessionSearchWorker.ts",
+      "history-empty-sessions-worker": "electron/historyEmptySessionsWorker.ts",
     },
     outdir: "dist/electron",
     outExtension: { ".js": ".cjs" },

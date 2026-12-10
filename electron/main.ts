@@ -24,7 +24,7 @@ import { isHistoryRelativePath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
-import type { EmptyHistorySessionCandidate } from "../web/src/types/host";
+import { scanEmptyHistorySessions, stopEmptyHistoryScan } from "./historyEmptySessions";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
@@ -36,13 +36,12 @@ import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agen
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
-import { isAntigravityIdeAnchor, readAntigravityIndexedDate, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
+import { readAntigravityIndexedDate, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
 import { createHistoryCustomTitleStore, HISTORY_CUSTOM_TITLES_FILE } from "./historyCustomTitles";
-import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
 import {
@@ -53,7 +52,6 @@ import {
 } from "./historyFastDelete";
 import { createHistoryScopeMatcher } from "./historyScope";
 import { isCodexHistoryFile, resolveCodexHistoryFileSync, plainCodexHistoryPath } from "./codexHistoryStorage";
-import { readEmptyCodexHistory } from "./codexHistoryCleanup";
 import { parseCodexRolloutFileName } from "./codexRollout";
 import { createHistoryFavoriteMatcher, listHistoryFavorites, setHistoryFavorite } from "./historyFavorites";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
@@ -4730,6 +4728,7 @@ const historyBodyIndexPath = path.join(app.getPath("userData"), "history-body-in
 let historyBodySearchRevision = 0;
 let historyBodySearchPauseCount = 0;
 app.on("will-quit", () => { void stopHistoryBodySearch(); });
+app.on("will-quit", stopEmptyHistoryScan);
 
 /** 清理期间等正文索引释放文件并拦住重建，清理并退出成功后保持暂停。 */
 async function withHistoryBodySearchPaused<T extends { ok: boolean }>(cleanup: () => Promise<T>, untilQuit = false): Promise<T> {
@@ -5508,139 +5507,12 @@ ipcMain.handle('history.revertTurnDiff', async (_e, args: { projectWinPath?: str
   });
 });
 
-// 扫描所有索引的会话，找出“有效输入/输出均为空”的文件（安全优先：解析失败不纳入可清理候选）
-ipcMain.handle('history.findEmptySessions', async () => {
+/** 使用当前摘要顺序，后台核验待清理的空会话。 */
+ipcMain.handle("history.findEmptySessions", async () => {
   try {
-    const sums = getIndexedSummaries(true);
-    const candidates: EmptyHistorySessionCandidate[] = [];
-    const MAX_CANDIDATES = 200;
-    const SAFE_MAX_BYTES = 64 * 1024 * 1024; // 保护：避免对极端大文件做“判空”
-
-    /**
-     * 构建用于 fs 操作的路径候选（兼容 Windows/WSL 路径互转）。
-     */
-    const buildFsPathCandidates = (filePath: string): string[] => {
-      const list: string[] = [];
-      const push = (p?: string) => { if (p && !list.includes(p)) list.push(p); };
-      const p0 = String(filePath || "");
-      const normSlashes = (p: string) => (process.platform === "win32" ? p.replace(/\//g, "\\") : p);
-      if (process.platform === "win32") {
-        // Windows 下：优先把 POSIX(/home|/mnt) 转为可访问的 UNC/盘符路径
-        if (/^\//.test(p0)) {
-          try { push(wsl.wslToUNC(p0, settings.getSettings().distro || "Ubuntu-24.04")); } catch {}
-          const m = p0.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
-          if (m) push(`${m[1].toUpperCase()}:\\${m[2].replace(/\//g, "\\")}`);
-        }
-      }
-      push(normSlashes(p0));
-      return list;
-    };
-
-    /**
-     * 推断 providerId（优先使用索引字段，其次按路径特征兜底）。
-     */
-    const inferProviderId = (summary: any, filePath: string): "codex" | "claude" | "gemini" | "antigravity" | "grok" => {
-      const hinted = String(summary?.providerId || "").trim().toLowerCase();
-      if (hinted === "codex" || hinted === "claude" || hinted === "gemini" || hinted === "antigravity" || hinted === "grok") return hinted as any;
-      try {
-        const fp = String(filePath || "").replace(/\\/g, "/").toLowerCase();
-        const base = fp.split("/").pop() || "";
-        if (fp.includes("/.grok/sessions/")) return "grok";
-        if (fp.includes("/.claude/")) return "claude";
-        if (isAntigravityHistoryPathKey(fp)) return "antigravity";
-        if (fp.includes("/.gemini/")) return "gemini";
-        if (base.endsWith(".ndjson")) return "claude";
-        if (base.endsWith(".db") && !base.endsWith(".db-wal") && !base.endsWith(".db-shm")) return "antigravity";
-        if (base.startsWith("session-") && (base.endsWith(".jsonl") || base.endsWith(".json"))) return "gemini";
-      } catch {}
-      return "codex";
-    };
-
-    for (const s of (sums || [])) {
-      if (candidates.length >= MAX_CANDIDATES) break;
-      try {
-        const filePath = String((s as any)?.filePath || "");
-        if (!filePath) continue;
-
-        // 优先使用索引阶段生成的 preview：有 preview 说明至少存在有效用户输入
-        const preview = typeof (s as any)?.preview === "string" ? String((s as any).preview).trim() : "";
-        // Antigravity IDE 会话需在 IDE 中删除，不作为可清理候选。
-        if (preview || isAntigravityIdeAnchor(resolveAntigravityAnchor(filePath))) continue;
-
-        let title = String((s as any).title || "");
-        let rawDate = (s as any).rawDate ? String((s as any).rawDate) : undefined;
-        let date = Number((s as any).date || 0);
-        let id = String((s as any).id || "");
-        const providerId = inferProviderId(s, filePath);
-
-        // 解析/判空前，先解析出可访问路径与文件大小；文件不存在则跳过（避免把“不存在”误判为“空”）
-        const statCandidates = buildFsPathCandidates(filePath);
-        let resolvedPath: string | null = null;
-        let st: fs.Stats | null = null;
-        for (const cand of statCandidates) {
-          try {
-            if (fs.existsSync(cand)) {
-              resolvedPath = cand;
-              st = fs.statSync(cand);
-              break;
-            }
-          } catch {}
-        }
-        if (!resolvedPath || !st) continue;
-
-        const sizeBytes = Number((st as any)?.size ?? 0);
-        const sizeKB = Math.max(0, Math.round(sizeBytes / 1024));
-        if (sizeBytes === 0 && providerId !== "codex") {
-          candidates.push({ id, providerId, title, rawDate, date, filePath, sizeKB });
-          continue;
-        }
-        // 超大文件默认不判空（安全优先 + 性能保护）
-        if (sizeBytes > SAFE_MAX_BYTES) continue;
-
-        let messages: any[] = [];
-        let skippedLines = 0;
-        let parsed: any = null;
-        try {
-          if (providerId === "claude") {
-            parsed = await parseClaudeSessionFile(resolvedPath, st, { summaryOnly: false, maxLines: 8000 });
-          } else if (providerId === "gemini") {
-            parsed = await parseGeminiSessionFile(resolvedPath, st, { summaryOnly: false, maxBytes: SAFE_MAX_BYTES });
-          } else if (providerId === "antigravity") {
-            parsed = await parseAntigravitySessionFile(resolvedPath, st, { summaryOnly: false });
-          } else if (providerId === "grok") {
-            parsed = await parseGrokSessionFile(resolvedPath, st, { summaryOnly: false, maxBytes: SAFE_MAX_BYTES });
-          } else {
-            parsed = await readEmptyCodexHistory(resolvedPath);
-            if (!parsed) continue;
-          }
-          messages = Array.isArray(parsed?.messages) ? parsed.messages : [];
-          skippedLines = Number(parsed?.skippedLines || 0);
-          // 仅用于展示：尽量补齐缺失的摘要字段
-          if (!title && parsed?.title) title = String(parsed.title);
-          if (!rawDate && parsed?.rawDate) rawDate = String(parsed.rawDate);
-          if (!date && parsed?.date) date = Number(parsed.date);
-          if (!id && parsed?.id) id = String(parsed.id);
-        } catch {
-          // 解析失败：为安全起见，不纳入“可清理”候选（避免误删非空历史）
-          continue;
-        }
-
-        const hasNonEmptyIO = hasNonEmptyIOFromMessages(messages);
-        if (hasNonEmptyIO) continue;
-
-        // Claude parser 在超过 maxLines 时会累计 skippedLines：此时无法保证后续不存在有效内容，避免误删。
-        if (providerId === "claude" && skippedLines > 0) continue;
-        // Antigravity DB 若解析过程出现跳过项，说明存在未知/损坏结构，安全起见不纳入清理候选。
-        if (providerId === "antigravity" && skippedLines > 0) continue;
-        if (providerId === "grok" && skippedLines > 0) continue;
-        // Codex 已按解压后的字节限额完整核验，不能再以压缩文件体积判断是否可清理。
-
-        candidates.push({ id, providerId, title, rawDate, date, filePath, sizeKB });
-      } catch {}
-    }
-    return { ok: true, candidates } as any;
-  } catch (e: any) {
-    return { ok: false, error: String(e) } as any;
+    return await scanEmptyHistorySessions(() => getIndexedSummaries(true), app.getPath("userData"));
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 });
 

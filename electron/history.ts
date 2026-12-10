@@ -1883,6 +1883,8 @@ function resolveCodexTurnId(record: any, source: any, activeTurnId = ''): string
 
 export type HistoryDetailReadOptions = {
   chunkSize?: number; maxLines?: number; maxBytes?: number; signal?: AbortSignal;
+  /** 调用方需要完整读取时，提前拒绝已确认超过字节预算的来源。 */
+  rejectOversizedSource?: boolean;
   /** 索引服务逐条替换大资源，普通读取不改变原解析语义。 */
   mapRecord?: (record: any, location: HistoryLineLocation) => any;
   /** 在消息进入轮次状态前将正文交由有界存储持有。 */
@@ -2126,7 +2128,9 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   }
 
   // 读取 stat 并检查缓存
-  const historyStream = await openCodexHistoryStream(filePath, chunk, { rawBytes: true, signal: opts?.signal, maxBytes: opts?.maxBytes });
+  const historyStream = await openCodexHistoryStream(filePath, chunk, {
+    rawBytes: true, signal: opts?.signal, maxBytes: opts?.maxBytes, rejectOversizedSource: opts?.rejectOversizedSource,
+  });
   const stat = historyStream.codexHistoryStat;
   filePath = historyStream.codexHistoryFilePath;
   if (stat) {
