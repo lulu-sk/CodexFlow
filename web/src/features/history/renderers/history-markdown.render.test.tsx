@@ -306,7 +306,9 @@ describe("HistoryMarkdown 渲染", () => {
     }).mockReturnValueOnce(git);
     (window as any).host = { history: { resolvePaths } };
     const host = await renderHistoryMarkdown("`README.md` `App.tsx` `ambiguous.ts`", 'a[title$="README.md"]', base);
-    expect(resolvePaths.mock.calls[1]).toEqual([{ base, trackedOnly: true, items: [{ path: "App.tsx", hints: [] }] }]);
+    await vi.waitFor(() => {
+      expect(resolvePaths).toHaveBeenNthCalledWith(2, { base, trackedOnly: true, items: [{ path: "App.tsx", hints: [] }] });
+    });
     expect(host.querySelectorAll("a")).toHaveLength(1);
     await act(async () => finishGit({ ok: true, value: [{ path: base + "\\src\\App.tsx", directory: false }] }));
     expect(Array.from(host.querySelectorAll("a"), (link) => link.textContent)).toEqual(["README.md", "App.tsx"]);
