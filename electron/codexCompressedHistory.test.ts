@@ -391,7 +391,14 @@ describe("Codex 压缩历史完整链路", () => {
     await fsp.writeFile(empty, compress(large));
     expect((await fsp.stat(empty)).size).toBeLessThan(256 * 1024);
     expect(await readEmptyCodexHistory(empty)).toBeNull();
+    await expect(openCodexHistoryStream(empty, 64 * 1024, { maxBytes: 256 * 1024, rejectOversizedSource: true }))
+      .rejects.toThrow("上限");
     await expect(readHistoryFile(empty, { maxLines: 0, maxBytes: 256 * 1024 })).rejects.toThrow("上限");
+    const padding = Buffer.alloc(8 + 300 * 1024);
+    padding.writeUInt32LE(0x184d2a50);
+    padding.writeUInt32LE(padding.length - 8, 4);
+    await fsp.writeFile(empty, Buffer.concat([padding, compress(jsonl([header()]))]));
+    expect(await readEmptyCodexHistory(empty)).not.toBeNull();
     await fsp.writeFile(empty, compress(jsonl([header(), { type: "event_msg" }, message("回答", 2, "assistant")])));
     expect((await readHistoryFile(empty, { maxLines: 1 })).complete).toBe(false);
     expect(await readEmptyCodexHistory(empty)).toBeNull();

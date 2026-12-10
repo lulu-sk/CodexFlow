@@ -18,7 +18,7 @@ it("进入对应栏目后才探测，并保留数据与存储各组的操作入�
   };
   const history = {
     findEmptySessions: vi.fn()
-      .mockResolvedValueOnce({ ok: true, candidates: [
+      .mockResolvedValueOnce({ ok: true, networkIncomplete: true, candidates: [
         { id: "empty-session", providerId: "gemini", title: "示例空会话", filePath: "/workspace/session-example.jsonl" },
       ] })
       .mockResolvedValue({ ok: false }),
@@ -103,6 +103,7 @@ it("进入对应栏目后才探测，并保留数据与存储各组的操作入�
     const results = document.querySelector("[aria-labelledby='settings-empty-sessions-title']");
     expect(results?.textContent).toContain("providers:items.gemini");
     expect(results?.textContent).toContain("示例空会话");
+    expect(results?.textContent).toContain("settings:cleanupConfirm.networkIncomplete");
     expect(history.trashMany).not.toHaveBeenCalled();
     await clickButton("common:cancel", results!);
 

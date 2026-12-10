@@ -707,6 +707,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [cleanupScanning, setCleanupScanning] = useState(false);
   const [cleanupOpen, setCleanupOpen] = useState(false);
   const [cleanupList, setCleanupList] = useState<EmptyHistorySessionCandidate[]>([]);
+  const [cleanupNetworkIncomplete, setCleanupNetworkIncomplete] = useState(false);
   const [cleanupRunning, setCleanupRunning] = useState(false);
   const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
   const [cleanupWarningOpen, setCleanupWarningOpen] = useState(false);
@@ -2940,6 +2941,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         const res = await window.host?.history?.findEmptySessions?.();
                         if (!res?.ok) throw new Error(res?.error);
                         setCleanupList(res.candidates ?? []);
+                        setCleanupNetworkIncomplete(res.networkIncomplete === true);
                         setCleanupOpen(true);
                       } catch {
                         setCleanupFeedback({
@@ -3686,6 +3688,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <p className="mb-2 text-sm text-[var(--cf-text-secondary)]">
             {t("settings:cleanupConfirm.desc", { count: cleanupList.length })}
           </p>
+          {cleanupNetworkIncomplete && (
+            <p className="mb-2 text-sm text-[var(--cf-text-secondary)]" role="status">
+              {t("settings:cleanupConfirm.networkIncomplete")}
+            </p>
+          )}
           <div className="max-h-[60vh] overflow-auto rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] text-xs">
             {cleanupList.length > 0 ? (
               <div>

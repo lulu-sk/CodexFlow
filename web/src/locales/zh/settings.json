@@ -556,7 +556,7 @@
   },
   "historyCleanup": {
     "label": "空会话",
-    "desc": "查找已索引的空会话，包括仅含启动信息的 Gemini 会话。确认后才删除。",
+    "desc": "查找已索引的空会话。确认后才删除。",
     "scan": "扫描空会话",
     "scanning": "扫描中…",
     "result": "已清理 {ok}，未找到 {notFound}，失败 {failed}",
@@ -590,6 +590,7 @@
   "cleanupConfirm": {
     "title": "空会话扫描结果",
     "desc": "找到 {count} 个可清理的会话文件。",
+    "networkIncomplete": "部分 WSL 或网络路径响应超时。这里只显示已核验的结果。",
     "showFirst": "这次最多列出 {count} 项。如有更多，可清理后重新扫描。",
     "empty": "未发现可清理的空会话。",
     "confirm": "彻底删除",

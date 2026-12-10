@@ -556,7 +556,7 @@
   },
   "historyCleanup": {
     "label": "Empty sessions",
-    "desc": "Find empty indexed sessions, including Gemini sessions with only startup context. Review the results before confirming deletion.",
+    "desc": "Find empty indexed sessions. Review the results before confirming deletion.",
     "scan": "Scan for empty sessions",
     "scanning": "Scanning…",
     "result": "Cleaned {ok}, Not found {notFound}, Failed {failed}",
@@ -590,6 +590,7 @@
   "cleanupConfirm": {
     "title": "Empty session scan results",
     "desc": "Found {count} session files eligible for cleanup.",
+    "networkIncomplete": "Some WSL or network paths timed out. Only verified results are shown.",
     "showFirst": "Up to {count} files are shown. Scan again after clearing this batch to check for more.",
     "empty": "No empty sessions were found.",
     "confirm": "Delete Permanently",

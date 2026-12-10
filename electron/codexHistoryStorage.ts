@@ -123,6 +123,19 @@ export class CodexHistorySource {
     this.dependency = historyFileDependency(filePath, stat);
   }
 
+  /** 首个压缩帧的解压大小只是下界，只用已知超限结果省去完整读取。 */
+  async exceedsDecodedSize(limit: number): Promise<boolean> {
+    if (!this.compressed) return this.stat.size > limit;
+    const header = Buffer.allocUnsafe(18); // Zstandard 帧头最多 18 字节。
+    const { bytesRead } = await this.handle.read(header, 0, header.length, 0);
+    const binding: typeof import("zstd-napi/binding") = require("zstd-napi/binding");
+    try {
+      return (binding.getFrameContentSize(header.subarray(0, bytesRead)) ?? 0) > limit;
+    } catch {
+      return false;
+    }
+  }
+
   /** 按原始 JSONL 字节读取；end 是有意的前缀边界，maxBytes 是超限即失败的资源上限。 */
   async *chunks(options: CodexHistoryReadOptions = {}): AsyncGenerator<Buffer> {
     const { signal, end, maxBytes = DEFAULT_MAX_BYTES } = options;
