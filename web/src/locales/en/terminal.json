@@ -171,6 +171,7 @@
   },
   "viewSessionHistory": "View session history",
   "hideSessionHistory": "Hide session history",
+  "resizeInput": "Resize message input",
   "historySessionNotFound": "No matching history session was found yet.",
   "historySessionLoadFailed": "Failed to load the history session. Please try again.",
   "ctx": {

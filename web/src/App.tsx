@@ -98,6 +98,7 @@ import { collectRetainedAgentTurnTabIds, pruneAgentTurnHistory, pruneAgentTurnTi
 import { startWorkingIndicatorMotion } from "@/lib/working-indicator-motion";
 import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
+import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
@@ -14592,61 +14593,61 @@ export default function CodexFlowManagerUI() {
                         </div>
                       </div>
                     ) : null}
-                    {!isInputFullscreen ? (
-                      <div className="relative z-30 mt-0.5 flex shrink-0 w-full flex-col">
-                        {scheduledList}
-                        <div className={`relative flex min-h-0 w-full flex-col ${tabScheduledTasks.length && !inputStatusBar ? "h-[7.5rem]" : "h-[8.75rem]"}`}>
-                          <div className={`relative z-30 shrink-0 overflow-visible ${tabScheduledTasks.length && !inputStatusBar ? "h-0" : "h-5"}`}>
-                            {inputStatusBar}
-                          </div>
-                          <PathChipsInput
-                            history={getInputHistory(tab.id)}
-                            placeholder={inputPlaceholder}
-                            chips={chipsByTab[tab.id] || []}
-                            onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
-                            draft={draftByTab[tab.id] || ""}
-                            onDraftChange={(v) => setDraftByTab((m) => ({ ...m, [tab.id]: v }))}
-                            winRoot={selectedProject?.winPath}
-                            projectWslRoot={selectedProject?.wslPath}
-                            projectName={selectedProject?.name}
-                            projectPathStyle={projectPathStyle}
-                            providerId={tab.providerId}
-                            distro={tabExecEnv.terminal === "wsl" ? tabExecEnv.distro : undefined}
-                            warnOutsideProjectDrop={dragDropWarnOutsideProject}
-                            onWarnOutsideProjectDropChange={updateWarnOutsideProjectDrop}
-                            runEnv={tabExecEnv.terminal}
-                            multiline
-                             submitShortcut={messageSendShortcut}
-                             onSubmitShortcut={() => { void sendCommand(); }}
-                            stableLayout
-                            className="flex flex-1 min-h-0 flex-col overflow-hidden"
-                          />
-
-                          <div className="absolute right-2 bottom-2 flex flex-row gap-2">
-                            {scheduleButton}
-                            <Button
-                              size="icon"
-                              aria-label={sendLabel}
-                              title={sendLabel}
-                              onClick={() => { void sendCommand(); }}
-                              className="h-8 w-8 rounded-full shadow-sm"
-                            >
-                              <Send className="h-4 w-4" />
-                            </Button>
-                            <Button
-                              variant="secondary"
-                              size="icon"
-                              aria-label={expandLabel}
-                              title={expandLabel}
-                              onClick={() => toggleInputFullscreen(tab.id)}
-                              className="h-8 w-8 rounded-full shadow-sm"
-                            >
-                              <Maximize2 className="h-4 w-4" />
-                            </Button>
-                          </div>
-                        </div>
+                    <ConsoleInputPanel
+                      hidden={isInputFullscreen}
+                      compact={!!tabScheduledTasks.length && !inputStatusBar}
+                      label={t("terminal:resizeInput")}
+                      scheduled={scheduledList}
+                    >
+                      <div className={`relative z-30 shrink-0 overflow-visible ${tabScheduledTasks.length && !inputStatusBar ? "h-0" : "h-5"}`}>
+                        {inputStatusBar}
                       </div>
-                    ) : null}
+                      <PathChipsInput
+                        history={getInputHistory(tab.id)}
+                        placeholder={inputPlaceholder}
+                        chips={chipsByTab[tab.id] || []}
+                        onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
+                        draft={draftByTab[tab.id] || ""}
+                        onDraftChange={(v) => setDraftByTab((m) => ({ ...m, [tab.id]: v }))}
+                        winRoot={selectedProject?.winPath}
+                        projectWslRoot={selectedProject?.wslPath}
+                        projectName={selectedProject?.name}
+                        projectPathStyle={projectPathStyle}
+                        providerId={tab.providerId}
+                        distro={tabExecEnv.terminal === "wsl" ? tabExecEnv.distro : undefined}
+                        warnOutsideProjectDrop={dragDropWarnOutsideProject}
+                        onWarnOutsideProjectDropChange={updateWarnOutsideProjectDrop}
+                        runEnv={tabExecEnv.terminal}
+                        multiline
+                         submitShortcut={messageSendShortcut}
+                         onSubmitShortcut={() => { void sendCommand(); }}
+                        stableLayout
+                        className="flex flex-1 min-h-0 flex-col overflow-hidden"
+                      />
+
+                      <div className="absolute right-2 bottom-2 flex flex-row gap-2">
+                        {scheduleButton}
+                        <Button
+                          size="icon"
+                          aria-label={sendLabel}
+                          title={sendLabel}
+                          onClick={() => { void sendCommand(); }}
+                          className="h-8 w-8 rounded-full shadow-sm"
+                        >
+                          <Send className="h-4 w-4" />
+                        </Button>
+                        <Button
+                          variant="secondary"
+                          size="icon"
+                          aria-label={expandLabel}
+                          title={expandLabel}
+                          onClick={() => toggleInputFullscreen(tab.id)}
+                          className="h-8 w-8 rounded-full shadow-sm"
+                        >
+                          <Maximize2 className="h-4 w-4" />
+                        </Button>
+                      </div>
+                    </ConsoleInputPanel>
                   </CardContent>
                 </Card>
               </TabsContent>

@@ -2187,7 +2187,7 @@ function TerminalView({
       {/* 外层容器负责视觉（圆角/背景/阴影），并裁剪内部，保证四角对称 */}
       <div
         ref={chromeRef}
-        className="cf-terminal-chrome h-full min-h-[320px] min-w-0 w-full rounded-lg overflow-hidden border [background-clip:padding-box]"
+        className="cf-terminal-chrome h-full min-w-0 w-full rounded-lg overflow-hidden border [background-clip:padding-box]"
         style={frameStyle}
         onMouseEnter={() => triggerScrollChrome(1400)}
         onMouseLeave={deactivateScrollChrome}

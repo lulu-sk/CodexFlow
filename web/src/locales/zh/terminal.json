@@ -171,6 +171,7 @@
   },
   "viewSessionHistory": "查看会话历史",
   "hideSessionHistory": "隐藏会话历史",
+  "resizeInput": "调整消息输入区高度",
   "historySessionNotFound": "暂未找到与当前终端匹配的历史会话。",
   "historySessionLoadFailed": "历史会话加载失败，请稍后重试。",
   "ctx": {
