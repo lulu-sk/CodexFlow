@@ -91,8 +91,8 @@
       "futureDetail": "以后新增的内置引擎会跳过权限确认，可能执行你未预期的操作。已配置的引擎保持原样。"
     },
     "codexUltrafast": {
-      "label": "在 Codex CLI 菜单显示 /ultrafast",
-      "detail": "为第三方 API Key 服务清单中的 GPT-6.2 Sol 和 Astra 补上缺少的 /ultrafast。实际速度和计费由服务商决定。"
+      "label": "Ultrafast 兼容模式（实验性）",
+      "detail": "为部分模型补充 Ultrafast 速度选项，采用独立终端运行方式，与 Codex 原生模式存在少量兼容性差异，默认关闭。"
     }
   },
   "providers": {
@@ -136,8 +136,8 @@
       "envDistroNoDistros": "未检测到 WSL 发行版"
     },
     "codexUltrafast": {
-      "label": "在 Codex CLI 菜单显示 /ultrafast",
-      "desc": "为第三方 API Key 服务清单中的 GPT-6.2 Sol 和 Astra 补上缺少的 /ultrafast。清单在后台准备，准备好后对新开的内置终端生效。",
+      "label": "Ultrafast 兼容模式（实验性）",
+      "desc": "为部分模型补充 Ultrafast 速度选项，采用独立终端运行方式，与 Codex 原生模式存在少量兼容性差异，默认关闭。",
       "preparing": "正在准备 /ultrafast…"
     },
     "claudeCode": {

@@ -91,8 +91,8 @@
       "futureDetail": "New built-in engines skip permission prompts and may take actions you did not expect. Configured engines keep their current settings."
     },
     "codexUltrafast": {
-      "label": "Show /ultrafast in the Codex CLI menu",
-      "detail": "Adds /ultrafast for GPT-6.2 Sol and Astra in third-party API key model catalogs when the tier is missing. Your service determines the actual speed and billing."
+      "label": "Ultrafast compatibility mode (experimental)",
+      "detail": "Adds an Ultrafast speed option for some models. It uses a separate terminal launch mode with minor compatibility differences from native Codex. Off by default."
     }
   },
   "providers": {
@@ -136,8 +136,8 @@
       "envDistroNoDistros": "No WSL distros detected"
     },
     "codexUltrafast": {
-      "label": "Show /ultrafast in the Codex CLI menu",
-      "desc": "Adds /ultrafast for GPT-6.2 Sol and Astra in third-party API key model catalogs when the tier is missing. Once the catalog is ready, the change applies to new sessions in the built-in terminal.",
+      "label": "Ultrafast compatibility mode (experimental)",
+      "desc": "Adds an Ultrafast speed option for some models. It uses a separate terminal launch mode with minor compatibility differences from native Codex. Off by default.",
       "preparing": "Preparing /ultrafast…"
     },
     "claudeCode": {
