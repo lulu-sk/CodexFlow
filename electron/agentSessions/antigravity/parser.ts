@@ -9,14 +9,14 @@ import { detectRuntimeShell } from "../../history";
 import type { Message, RuntimeShell } from "../../history";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
-import { clampPreview, getSqliteDatabaseConstructor, parseAntigravityAnchorFile, readAntigravityIndexedCwd, resolveAntigravityAnchor } from "./transcript";
+import { clampPreview, getSqliteDatabaseConstructor, parseAntigravityAnchorFile, readAntigravityIndexedSummary, resolveAntigravityAnchor } from "./transcript";
 
 export type AntigravityParseOptions = {
   /** 索引阶段仅提取 cwd/preview 等轻量信息，避免完整展开。 */
   summaryOnly?: boolean;
   /** 详情阶段最多解析多少条 step；0 或缺失表示不限。 */
   maxSteps?: number;
-  /** 使用主数据库与 WAL 合并后的有效更新时间，保证 WAL-only 提交也能刷新排序。 */
+  /** 缺少会话活动时间时，用主数据库与 WAL 的有效修改时间兜底。 */
   effectiveMtimeMs?: number;
 };
 
@@ -715,7 +715,8 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   if (anchor && anchor.kind !== "db") return await parseAntigravityAnchorFile(anchor, filePath, stat, opts);
   const summaryOnly = !!opts?.summaryOnly;
   const maxSteps = summaryOnly ? 80 : Math.max(0, Math.floor(Number(opts?.maxSteps || 0)));
-  const date = Number(opts?.effectiveMtimeMs || stat?.mtimeMs || 0);
+  const indexedSummary = anchor ? readAntigravityIndexedSummary(anchor) : null;
+  const date = indexedSummary?.lastModifiedMs || Number(opts?.effectiveMtimeMs || stat?.mtimeMs || 0);
   const conversationId = conversationIdFromPath(filePath);
   const id = `antigravity:${conversationId}`;
   let runtimeShell: RuntimeShell = detectRuntimeShell(filePath);
@@ -769,7 +770,7 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   }
 
   // agy 索引记录的工作区最准确；没有索引时才用启发式结果与 history.jsonl 兜底。
-  const indexedCwd = anchor ? readAntigravityIndexedCwd(anchor) : "";
+  const indexedCwd = indexedSummary?.cwd;
   if (indexedCwd) cwd = indexedCwd;
   else if (!isStrongCwdCandidate(cwdCandidate))
     updateCwdCandidate(await readAntigravityHistoryWorkspaceCandidate(filePath, conversationId, date, preview));

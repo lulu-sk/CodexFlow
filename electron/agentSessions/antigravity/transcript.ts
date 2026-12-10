@@ -154,7 +154,7 @@ function getSummaryDatabasePaths(anchor: AntigravityAnchor): Set<string> {
 /** 磁盘分页每次只读取一次摘要库的活动时间，不打开加密会话正文。 */
 export function readAntigravityIndexedDate(filePath: string, cache: Map<string, Map<string, number>>): number {
   const anchor = resolveAntigravityAnchor(filePath);
-  if (anchor?.kind !== "pb" && anchor?.kind !== "residual") return 0;
+  if (!anchor) return 0;
   for (const dbPath of getSummaryDatabasePaths(anchor)) {
     let dates = cache.get(dbPath);
     if (!dates) {
@@ -178,7 +178,7 @@ export function readAntigravityIndexedDate(filePath: string, cache: Map<string, 
 }
 
 /** 只读查询 agy 自身维护的会话摘要。 */
-function readSummaryRow(anchor: AntigravityAnchor): SummaryRow | null {
+export function readAntigravityIndexedSummary(anchor: AntigravityAnchor): SummaryRow | null {
   const Database = getSqliteDatabaseConstructor();
   for (const dbPath of getSummaryDatabasePaths(anchor)) {
     let db: any = null;
@@ -205,13 +205,6 @@ function readSummaryRow(anchor: AntigravityAnchor): SummaryRow | null {
     }
   }
   return null;
-}
-
-/**
- * 读取 agy 索引里记录的工作目录，供旧版 DB 会话替代启发式提取的 cwd。
- */
-export function readAntigravityIndexedCwd(anchor: AntigravityAnchor): string {
-  return readSummaryRow(anchor)?.cwd || "";
 }
 
 /**
@@ -297,7 +290,7 @@ export async function parseAntigravityAnchorFile(
   const summaryOnly = !!opts?.summaryOnly;
   const conversationId = anchor.conversationId;
   const shadowedByAnchor = await isAntigravityAnchorShadowed(anchor);
-  const summary = shadowedByAnchor ? null : readSummaryRow(anchor);
+  const summary = shadowedByAnchor ? null : readAntigravityIndexedSummary(anchor);
   const messages: Message[] = [];
   let skippedLines = 0;
   let preview = "";
@@ -341,7 +334,7 @@ export async function parseAntigravityAnchorFile(
     providerId: "antigravity",
     id: `antigravity:${conversationId}`,
     title: summary?.title || preview || clampPreview(summary?.preview || "") || conversationId,
-    date: indexed ? summary?.lastModifiedMs || mtime : mtime,
+    date: summary?.lastModifiedMs || mtime,
     filePath,
     messages,
     skippedLines,

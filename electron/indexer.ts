@@ -45,6 +45,7 @@ export type FileSig = {
   size: number;
   auxMtimeMs?: number;
   auxSize?: number;
+  parserRevision?: number;
 };
 type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean };
 type Details = {
@@ -788,7 +789,8 @@ function isSameFileSignature(left: FileSig | undefined, right: FileSig): boolean
   return Number(left.mtimeMs || 0) === Number(right.mtimeMs || 0)
     && Number(left.size || 0) === Number(right.size || 0)
     && Number(left.auxMtimeMs || 0) === Number(right.auxMtimeMs || 0)
-    && Number(left.auxSize || 0) === Number(right.auxSize || 0);
+    && Number(left.auxSize || 0) === Number(right.auxSize || 0)
+    && left.parserRevision === right.parserRevision;
 }
 
 /**
@@ -811,7 +813,8 @@ export async function observeHistoryFile(providerId: ProviderId, filePath: strin
   if (providerId === "antigravity" || providerId === "grok") {
     const auxPath = providerId === "antigravity" ? `${anchor}-wal` : path.join(path.dirname(anchor), "updates.jsonl");
     const auxStat = await statOptionalHistoryFile(auxPath);
-    if (auxStat?.isFile()) {
+    // SQLite 打开旧会话也可能刷新空 WAL 的时间，空日志不参与会话日期或文件签名。
+    if (auxStat?.isFile() && (providerId !== "antigravity" || auxStat.size > 0)) {
       auxMtimeMs = Number(auxStat.mtimeMs || 0);
       auxSize = Number(auxStat.size || 0);
     }
@@ -824,6 +827,8 @@ export async function observeHistoryFile(providerId: ProviderId, filePath: strin
       size: Number(stat.size || 0),
       auxMtimeMs,
       auxSize,
+      // 只重算曾用文件修改时间排序的 Antigravity 会话。
+      parserRevision: providerId === "antigravity" ? 1 : undefined,
     },
     effectiveMtimeMs: Math.max(Number(stat.mtimeMs || 0), auxMtimeMs),
   };
