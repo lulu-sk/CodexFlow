@@ -24,6 +24,7 @@ import { isHistoryRelativePath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import type { EmptyHistorySessionCandidate } from "../web/src/types/host";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
@@ -5511,7 +5512,7 @@ ipcMain.handle('history.revertTurnDiff', async (_e, args: { projectWinPath?: str
 ipcMain.handle('history.findEmptySessions', async () => {
   try {
     const sums = getIndexedSummaries(true);
-    const candidates: { id: string; title: string; rawDate?: string; date: number; filePath: string; sizeKB?: number }[] = [];
+    const candidates: EmptyHistorySessionCandidate[] = [];
     const MAX_CANDIDATES = 200;
     const SAFE_MAX_BYTES = 64 * 1024 * 1024; // 保护：避免对极端大文件做“判空”
 
@@ -5590,7 +5591,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
         const sizeBytes = Number((st as any)?.size ?? 0);
         const sizeKB = Math.max(0, Math.round(sizeBytes / 1024));
         if (sizeBytes === 0 && providerId !== "codex") {
-          candidates.push({ id, title, rawDate, date, filePath, sizeKB } as any);
+          candidates.push({ id, providerId, title, rawDate, date, filePath, sizeKB });
           continue;
         }
         // 超大文件默认不判空（安全优先 + 性能保护）
@@ -5634,7 +5635,7 @@ ipcMain.handle('history.findEmptySessions', async () => {
         if (providerId === "grok" && skippedLines > 0) continue;
         // Codex 已按解压后的字节限额完整核验，不能再以压缩文件体积判断是否可清理。
 
-        candidates.push({ id, title, rawDate, date, filePath, sizeKB } as any);
+        candidates.push({ id, providerId, title, rawDate, date, filePath, sizeKB });
       } catch {}
     }
     return { ok: true, candidates } as any;

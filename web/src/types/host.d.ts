@@ -853,6 +853,16 @@ export type HistoryFavoriteEntry = {
   addedAt: number;
 };
 
+export type EmptyHistorySessionCandidate = {
+  id: string;
+  providerId: import("../../../electron/indexer").ProviderId;
+  title: string;
+  rawDate?: string;
+  date: number;
+  filePath: string;
+  sizeKB?: number;
+};
+
 export interface HistoryAPI {
   /** 只读取已索引会话的明确标题，不生成标题或接收文件路径。 */
   titles(requests: import("../../../electron/agentSessions/titles").AgentTitleRequest[]): Promise<{ ok: boolean; titles?: import("../../../electron/agentSessions/titles").AgentSessionTitle[]; error?: string }>;
@@ -915,7 +925,7 @@ export interface HistoryAPI {
     | { ok: true; repoRoot: string }
     | { ok: false; code: "invalid_request" | "project_not_found" | "not_git_repo" | "conflict" | "apply_failed"; error: string }
   >;
-  findEmptySessions(): Promise<{ ok: boolean; candidates?: Array<{ id: string; title: string; rawDate?: string; date: number; filePath: string; sizeKB?: number }>; error?: string }>;
+  findEmptySessions(): Promise<{ ok: boolean; candidates?: EmptyHistorySessionCandidate[]; error?: string }>;
   getCodexRelationPlan(args: { filePath: string }): Promise<{ ok: boolean; plan?: CodexRelationDeletePlan; error?: string }>;
   deleteCodexRelation(args: { filePath: string; version: string; mode: "current" | "tree" }): Promise<{ ok: boolean; code?: "unsupported_plan" | "stale_plan" | "external_references" | "empty_selection"; plan?: CodexRelationDeletePlan; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   findOrphanedCodexSubagents(): Promise<{ ok: boolean; candidates?: OrphanedCodexSubagentCandidate[]; error?: string }>;

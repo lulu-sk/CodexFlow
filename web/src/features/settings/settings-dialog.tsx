@@ -26,7 +26,7 @@ import {
   type BuiltInRuleProviderId,
 } from "@/lib/engine-rules";
 import { cn, formatBytes } from "@/lib/utils";
-import { HistoryCacheCard } from "./history-cache-card";
+import { HistoryCacheSection } from "./history-cache-section";
 import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, changeAppLanguage } from "@/i18n/setup";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
@@ -68,7 +68,7 @@ import {
 import { resolveFirstAvailableFont, parseFontFamilyList } from "@/lib/font-utils";
 import { resolveSystemTheme, subscribeSystemTheme, type ThemeMode, type ThemeSetting } from "@/lib/theme";
 import type { TerminalThemeId } from "@/types/terminal-theme";
-import type { AppSettings, OrphanedCodexSubagentCandidate, ProviderEnv, ProviderItem } from "@/types/host";
+import type { AppSettings, EmptyHistorySessionCandidate, OrphanedCodexSubagentCandidate, ProviderEnv, ProviderItem } from "@/types/host";
 import {
   CODEX_AUTO_CONTINUE_ERROR_KINDS,
   CODEX_ERROR_AUTO_CONTINUE_ATTEMPTS_MIN,
@@ -84,9 +84,6 @@ type TerminalMode = NonNullable<AppSettings["terminal"]>;
 type SendMode = "write_only" | "write_and_enter";
 type PathStyle = "absolute" | "relative";
 type SessionRootsProviderId = BuiltInRuleProviderId | "antigravity" | "grok";
-type RenderEngineRootsOptions = {
-  showRuleActions?: boolean;
-};
 type NotificationPrefs = {
   badge: boolean;
   system: boolean;
@@ -225,15 +222,6 @@ export type SettingsDialogProps = {
   }) => void | Promise<void>;
 };
 
-type CleanupCandidate = {
-  id: string;
-  title: string;
-  rawDate?: string;
-  date: number;
-  filePath: string;
-  sizeKB?: number;
-};
-
 type CleanupResult = {
   ok: number;
   notFound: number;
@@ -271,7 +259,6 @@ type AutoProfilesInfo = {
   items: AutoProfileDirInfo[];
 };
 
-type WorktreeProfileDirInfo = AutoProfileDirInfo;
 type WorktreeProfilesInfo = AutoProfilesInfo;
 
 /**
@@ -719,7 +706,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [systemTheme, t]);
   const [cleanupScanning, setCleanupScanning] = useState(false);
   const [cleanupOpen, setCleanupOpen] = useState(false);
-  const [cleanupList, setCleanupList] = useState<CleanupCandidate[]>([]);
+  const [cleanupList, setCleanupList] = useState<EmptyHistorySessionCandidate[]>([]);
   const [cleanupRunning, setCleanupRunning] = useState(false);
   const [cleanupResult, setCleanupResult] = useState<CleanupResult | null>(null);
   const [cleanupWarningOpen, setCleanupWarningOpen] = useState(false);
@@ -971,19 +958,18 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   /**
    * 渲染引擎根路径列表（含紧凑操作入口：编辑规则/编辑配置/打开目录）。
    */
-  const renderEngineRoots = useCallback((providerId: BuiltInRuleProviderId | null, roots: string[], emptyTextKey: string, options?: RenderEngineRootsOptions) => {
-    const showRuleActions = options?.showRuleActions !== false;
+  const renderEngineRoots = useCallback((providerId: BuiltInRuleProviderId | null, roots: string[], emptyTextKey: string) => {
     if (roots.length <= 0) {
-      return <div className="text-xs text-slate-400">{t(emptyTextKey)}</div>;
+      return <div className="text-xs text-[var(--cf-text-secondary)]">{t(emptyTextKey)}</div>;
     }
     return (
-      <div className="max-h-48 overflow-auto rounded border bg-slate-50 p-2 text-xs">
+      <div className="max-h-48 overflow-auto rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs">
         <ul className="space-y-1">
           {roots.map((root) => (
             <li key={root} className="flex items-center gap-2" title={root}>
               <span className="flex-1 min-w-0 truncate">{root}</span>
               <div className="shrink-0 flex items-center gap-1">
-                {showRuleActions && providerId === "codex" ? (
+                {providerId === "codex" ? (
                   <Button
                     size="xs"
                     variant="ghost"
@@ -993,7 +979,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     {t("settings:engineRoots.actions.editConfig")}
                   </Button>
                 ) : null}
-                {showRuleActions && providerId ? (
+                {providerId ? (
                   <Button
                     size="xs"
                     variant="ghost"
@@ -2932,72 +2918,28 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         title: t("settings:sections.data.title"),
         description: t("settings:sections.data.desc"),
         content: (
-          <div className="space-y-6">
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:codexRoots.label")}</CardTitle>
+          <div className="space-y-4 text-[var(--cf-text-primary)]">
+            <Card role="region" aria-labelledby="settings-storage-sessions">
+              <CardHeader className="px-4 py-3">
+                <h3 id="settings-storage-sessions" className="text-lg font-semibold">{t("settings:dataStorage.sessionFiles")}</h3>
               </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:codexRoots.help")}</p>
-                {renderEngineRoots("codex", codexRoots, "settings:codexRoots.empty")}
-                </CardContent>
-              </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:claudeRoots.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-sm text-slate-500">{t("settings:claudeRoots.help")}</p>
-                {renderEngineRoots("claude", claudeRoots, "settings:claudeRoots.empty")}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:geminiRoots.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-sm text-slate-500">{t("settings:geminiRoots.help")}</p>
-                {renderEngineRoots("gemini", geminiRoots, "settings:geminiRoots.empty")}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:antigravityRoots.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-sm text-slate-500">{t("settings:antigravityRoots.help")}</p>
-                {renderEngineRoots(null, antigravityRoots, "settings:antigravityRoots.empty", { showRuleActions: false })}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:grokRoots.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-3">
-                <p className="text-sm text-slate-500">{t("settings:grokRoots.help")}</p>
-                {renderEngineRoots(null, grokRoots, "settings:grokRoots.empty", { showRuleActions: false })}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:historyCleanup.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:historyCleanup.desc")}</p>
-                <div className="flex items-center gap-3">
+              <div className="space-y-4 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="min-w-0 flex-1 basis-64 space-y-1">
+                    <h4 className="text-sm font-semibold">{t("settings:historyCleanup.label")}</h4>
+                    <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:historyCleanup.desc")}</p>
+                  </div>
                   <Button
-                    variant="secondary"
-                    className="border border-red-200 text-red-600 hover:bg-red-50 dark:border-[var(--cf-red-light)] dark:text-[var(--cf-red)] dark:hover:bg-[var(--cf-red-light)]"
+                    variant="outline"
+                    size="sm"
                     disabled={cleanupScanning || cleanupRunning}
                     onClick={async () => {
                       try {
                         setCleanupScanning(true);
                         setCleanupResult(null);
-                        const res: any = await (window as any).host?.history?.findEmptySessions?.();
-                        const list = res && res.ok && Array.isArray(res.candidates)
-                          ? (res.candidates as CleanupCandidate[])
-                          : [];
-                        setCleanupList(list);
+                        const res = await window.host?.history?.findEmptySessions?.();
+                        if (!res?.ok) throw new Error(res?.error);
+                        setCleanupList(res.candidates ?? []);
                         setCleanupOpen(true);
                       } catch {
                         setCleanupFeedback({
@@ -3013,7 +2955,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     {cleanupScanning ? t("settings:historyCleanup.scanning") : t("settings:historyCleanup.scan")}
                   </Button>
                   {cleanupResult && (
-                    <span className="text-xs text-slate-600">
+                    <span className="w-full text-xs text-[var(--cf-text-secondary)]">
                       {t("settings:historyCleanup.result", {
                         ok: cleanupResult.ok,
                         notFound: cleanupResult.notFound,
@@ -3022,18 +2964,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </span>
                   )}
                 </div>
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:orphanedSubagents.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:orphanedSubagents.desc")}</p>
-                <div className="flex flex-wrap items-center gap-3">
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--cf-border)] pt-4">
+                  <div className="min-w-0 flex-1 basis-64 space-y-1">
+                    <h4 className="text-sm font-semibold">{t("settings:orphanedSubagents.label")}</h4>
+                    <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:orphanedSubagents.desc")}</p>
+                  </div>
                   <Button
-                    variant="secondary"
-                    className="border border-red-200 text-red-600 hover:bg-red-50 dark:border-[var(--cf-red-light)] dark:text-[var(--cf-red)] dark:hover:bg-[var(--cf-red-light)]"
+                    variant="outline"
+                    size="sm"
                     disabled={orphanedSubagentScanning || orphanedSubagentRunning}
                     onClick={() => { void handleScanOrphanedSubagents(); }}
                   >
@@ -3042,70 +2980,85 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       : t("settings:orphanedSubagents.scan")}
                   </Button>
                   {orphanedSubagentResult && (
-                    <span className="text-xs text-slate-600 dark:text-slate-400">
+                    <span className="w-full text-xs text-[var(--cf-text-secondary)]">
                       {t("settings:orphanedSubagents.result", orphanedSubagentResult)}
                     </span>
                   )}
                 </div>
-              </CardContent>
+                <details className="border-t border-[var(--cf-border)] pt-4">
+                  <summary className="cursor-pointer text-sm font-semibold">{t("settings:dataStorage.sessionRoots")}</summary>
+                  <div className="mt-3 space-y-3">
+                    {([
+                      ["codex", codexRoots, "codex"],
+                      ["claude", claudeRoots, "claude"],
+                      ["gemini", geminiRoots, "gemini"],
+                      ["antigravity", antigravityRoots, null],
+                      ["grok", grokRoots, null],
+                    ] as const).map(([provider, roots, ruleProvider]) => (
+                      <section key={provider} className="space-y-1">
+                        <h4 className="text-sm font-medium">{t(`providers:items.${provider}`)}</h4>
+                        {renderEngineRoots(ruleProvider, roots, `settings:${provider}Roots.empty`)}
+                      </section>
+                    ))}
+                  </div>
+                </details>
+              </div>
             </Card>
-            <HistoryCacheCard />
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:appData.label")}</CardTitle>
+            <Card role="region" aria-labelledby="settings-storage-cache">
+              <CardHeader className="px-4 py-3">
+                <h3 id="settings-storage-cache" className="text-lg font-semibold">{t("settings:appData.label")}</h3>
               </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:appData.desc")}</p>
-                <div className="space-y-3 rounded border bg-slate-50 p-3 text-xs">
+              <div className="space-y-4 p-4">
+                <div className="space-y-3 rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-xs">
                   <div>
-                    <span className="text-slate-500">{t("settings:appData.pathLabel")}</span>
-                    <div className="mt-1 break-words select-all font-mono text-[11px] text-slate-700">
+                    <span className="text-[var(--cf-text-secondary)]">{t("settings:appData.pathLabel")}</span>
+                    <div className="mt-1 break-all select-all font-mono text-xs">
                       {storageInfo?.path || (t("settings:appData.pathUnknown") as string)}
                     </div>
                   </div>
-                  <div className="grid gap-2 sm:grid-cols-3">
+                  <div className="grid grid-cols-3 gap-2">
                     <div>
-                      <div className="text-slate-500">{t("settings:appData.sizeLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
-                        {storageLoading && !storageInfo
-                          ? (t("settings:appData.loading") as string)
-                          : formatBytes(storageInfo?.totalBytes ?? 0)}
+                      <div className="text-[var(--cf-text-secondary)]">{t("settings:appData.sizeLabel")}</div>
+                      <div className="mt-1 text-sm font-medium">
+                        {storageInfo ? formatBytes(storageInfo.totalBytes) : "—"}
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">{t("settings:appData.dirLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
+                      <div className="text-[var(--cf-text-secondary)]">{t("settings:appData.dirLabel")}</div>
+                      <div className="mt-1 text-sm font-medium">
                         {storageInfo ? storageInfo.dirCount : "—"}
                       </div>
                     </div>
                     <div>
-                      <div className="text-slate-500">{t("settings:appData.fileLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
+                      <div className="text-[var(--cf-text-secondary)]">{t("settings:appData.fileLabel")}</div>
+                      <div className="mt-1 text-sm font-medium">
                         {storageInfo ? storageInfo.fileCount : "—"}
                       </div>
                     </div>
                   </div>
-                  <div className="text-[11px] text-slate-500">
+                  <div className="text-xs text-[var(--cf-text-secondary)]" aria-live="polite">
                     {storageInfo
                       ? t("settings:appData.updatedAt", {
                         value: new Date(storageInfo.collectedAt).toLocaleString(),
                       })
                       : storageLoading
                         ? (t("settings:appData.loading") as string)
-                        : t("settings:appData.awaitingRefresh")}
+                        : storageError ? null : t("settings:appData.awaitingRefresh")}
                   </div>
                 </div>
+                <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:appData.desc")}</p>
                 <div className="flex flex-wrap items-center gap-2">
                   <Button
                     variant="outline"
+                    size="sm"
                     disabled={storageLoading || storageClearing || storagePurging}
                     onClick={refreshAppDataInfo}
                   >
                     {storageLoading ? t("settings:appData.refreshing") : t("settings:appData.refresh")}
                   </Button>
                   <Button
-                    variant="secondary"
-                    className="border border-amber-200 text-amber-600 hover:bg-amber-50 dark:border-[var(--cf-yellow-light)] dark:text-[var(--cf-yellow)] dark:hover:bg-[var(--cf-yellow-light)]"
+                    variant="outline"
+                    size="sm"
                     disabled={storageLoading || storageClearing || storagePurging}
                     onClick={() => {
                       setStoragePreserveSettings(true);
@@ -3115,194 +3068,141 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     <Trash2 className="mr-2 h-4 w-4" />{" "}
                     {storageClearing ? t("settings:appData.cleaning") : t("settings:appData.clean")}
                   </Button>
-                  <Button
-                    variant="danger"
-                    disabled={storagePurging || storageClearing}
-                    onClick={() => setStoragePurgeConfirmOpen(true)}
-                  >
-                    <Power className="mr-2 h-4 w-4" />{" "}
-                    {storagePurging ? t("settings:appData.fullPurging") : t("settings:appData.fullPurge")}
-                  </Button>
                 </div>
-                {storageError && <div className="text-sm text-red-600 dark:text-[var(--cf-red)]">{storageError}</div>}
-              </CardContent>
+                {storageError && <div role="alert" className="text-sm text-red-600 dark:text-[var(--cf-red)]">{storageError}</div>}
+                <HistoryCacheSection disabled={storageClearing || storagePurging} />
+              </div>
+            </Card>
+            <Card role="region" aria-labelledby="settings-storage-instances">
+              <CardHeader className="px-4 py-3">
+                <h3 id="settings-storage-instances" className="text-lg font-semibold">{t("settings:dataStorage.instances")}</h3>
+              </CardHeader>
+              <div className="space-y-4 p-4">
+                {([
+                  {
+                    key: "autoProfiles", info: autoProfilesInfo, loading: autoProfilesLoading,
+                    cleaning: autoProfilesCleaning, error: autoProfilesError,
+                    refresh: refreshAutoProfilesInfo, confirm: setAutoProfilesConfirmOpen,
+                  },
+                  {
+                    key: "worktreeProfiles", info: worktreeProfilesInfo, loading: worktreeProfilesLoading,
+                    cleaning: worktreeProfilesCleaning, error: worktreeProfilesError,
+                    refresh: refreshWorktreeProfilesInfo, confirm: setWorktreeProfilesConfirmOpen,
+                  },
+                ] as const).map(({ key: profileKey, info, loading, cleaning, error, refresh, confirm }, index) => (
+                  <section key={profileKey} className={cn("space-y-3", index > 0 && "border-t border-[var(--cf-border)] pt-4")}>
+                    <div className="space-y-1">
+                      <h4 className="text-sm font-semibold">{t(`settings:${profileKey}.label`)}</h4>
+                      <p className="text-sm text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.desc`)}</p>
+                    </div>
+                    <div className="space-y-2 rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-xs">
+                      <dl className="grid grid-cols-2 gap-2">
+                        <div>
+                          <dt className="text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.countLabel`)}</dt>
+                          <dd className="mt-1 text-sm font-medium">{info ? info.count : "—"}</dd>
+                        </div>
+                        <div>
+                          <dt className="text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.sizeLabel`)}</dt>
+                          <dd className="mt-1 text-sm font-medium">{info ? formatBytes(info.totalBytes) : "—"}</dd>
+                        </div>
+                      </dl>
+                      {!!info?.items.length && (
+                        <ul className="max-h-48 divide-y divide-[var(--cf-border)] overflow-auto">
+                          {info.items.map((item) => (
+                            <li key={item.path} className="flex items-center gap-2 py-1.5">
+                              <div className="min-w-0 flex-1">
+                                <div className="flex items-center gap-2">
+                                  <span className="truncate font-medium" title={item.profileId}>{item.profileId}</span>
+                                  {item.isCurrent && (
+                                    <span className="shrink-0 text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.current`)}</span>
+                                  )}
+                                </div>
+                                <div className="truncate select-all font-mono text-[var(--cf-text-secondary)]" title={item.path}>{item.path}</div>
+                              </div>
+                              <span className="shrink-0 text-[var(--cf-text-secondary)]">{formatBytes(item.totalBytes)}</span>
+                              <Button size="xs" variant="ghost" onClick={() => openSessionRootPath(item.path)}>{t("common:open")}</Button>
+                            </li>
+                          ))}
+                        </ul>
+                      )}
+                      {!info?.items.length && !error && (
+                        <p className="text-[var(--cf-text-secondary)]">
+                          {t(`settings:${profileKey}.${loading ? "loading" : "empty"}`)}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={loading || cleaning}
+                        onClick={refresh}
+                      >
+                        {t(`settings:${profileKey}.${loading ? "refreshing" : "refresh"}`)}
+                      </Button>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={loading || cleaning || !info?.items.some((item) => !item.isCurrent)}
+                        onClick={() => confirm(true)}
+                      >
+                        {t(`settings:${profileKey}.${cleaning ? "cleaning" : "cleanup"}`)}
+                      </Button>
+                    </div>
+                    {error && <p role="alert" className="text-sm text-red-600 dark:text-[var(--cf-red)]">{error}</p>}
+                  </section>
+                ))}
+              </div>
             </Card>
             <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:autoProfiles.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:autoProfiles.desc")}</p>
-                <div className="space-y-3 rounded border bg-slate-50 p-3 text-xs">
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div>
-                      <div className="text-slate-500">{t("settings:autoProfiles.countLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
-                        {autoProfilesLoading && !autoProfilesInfo
-                          ? (t("settings:autoProfiles.loading") as string)
-                          : autoProfilesInfo ? autoProfilesInfo.count : "—"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500">{t("settings:autoProfiles.sizeLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
-                        {autoProfilesLoading && !autoProfilesInfo
-                          ? (t("settings:autoProfiles.loading") as string)
-                          : formatBytes(autoProfilesInfo?.totalBytes ?? 0)}
-                      </div>
-                    </div>
+              <details>
+                <summary className="cursor-pointer rounded-apple-lg px-4 py-3 text-sm font-semibold">
+                  {t("settings:dataStorage.advanced")}
+                </summary>
+                <div className="space-y-3 border-t border-[var(--cf-border)] p-4">
+                  <h4 className="text-sm font-semibold">{t("settings:debug.label")}</h4>
+                  <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:debug.help")}</p>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Button
+                      variant="outline"
+                      onClick={async () => {
+                        try {
+                          const res: any = await (window as any).host?.storage?.getAppDataInfo?.();
+                          const dir = res && res.ok ? String(res.path || '') : '';
+                          if (!dir) return;
+                          const normalized = dir.replace(/[/\\]+$/, '');
+                          if (!normalized) return;
+                          const sep = normalized.includes('\\') && !normalized.includes('/') ? '\\' : '/';
+                          const target = `${normalized}${sep}debug.config.jsonc`;
+                          await (window as any).host?.utils?.openPath?.(target);
+                        } catch { }
+                      }}
+                    >
+                      {t("settings:debug.open")}
+                    </Button>
+                    <Button
+                      variant="secondary"
+                      onClick={async () => {
+                        try { await (window as any).host?.debug?.reset?.(); } catch { }
+                      }}
+                    >
+                      {t("settings:debug.reset")}
+                    </Button>
                   </div>
-                  {autoProfilesInfo && autoProfilesInfo.items.length > 0 ? (
-                    <div className="mt-2 max-h-48 overflow-auto rounded border bg-white p-2 text-xs">
-                      <ul className="space-y-1">
-                        {autoProfilesInfo.items.map((item) => (
-                          <li key={item.path} className="flex items-center gap-2" title={item.path}>
-                            <span className="w-20 shrink-0 font-medium text-slate-700">{item.profileId}</span>
-                            <span className="flex-1 min-w-0 truncate select-all font-mono text-[11px] text-slate-700">{item.path}</span>
-                            <span className="shrink-0 text-slate-500">{formatBytes(item.totalBytes)}</span>
-                            {item.isCurrent && (
-                              <span className="shrink-0 rounded bg-slate-200 px-1 text-[10px] text-slate-600">
-                                {t("settings:autoProfiles.current")}
-                              </span>
-                            )}
-                            <Button size="xs" variant="ghost" className="h-6 px-2" onClick={() => openSessionRootPath(item.path)}>{t("common:open")}</Button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-slate-500">
-                      {autoProfilesLoading
-                        ? (t("settings:autoProfiles.loading") as string)
-                        : t("settings:autoProfiles.empty")}
-                    </div>
-                  )}
-                </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    disabled={autoProfilesLoading || autoProfilesCleaning}
-                    onClick={refreshAutoProfilesInfo}
-                  >
-                    {autoProfilesLoading ? t("settings:autoProfiles.refreshing") : t("settings:autoProfiles.refresh")}
-                  </Button>
-                  <Button
-                    variant="danger"
-                    disabled={autoProfilesCleaning || autoProfilesLoading || !!(autoProfilesInfo && autoProfilesInfo.items.length === 0)}
-                    onClick={() => setAutoProfilesConfirmOpen(true)}
-                  >
-                    <Trash2 className="mr-2 h-4 w-4" />{" "}
-                    {autoProfilesCleaning ? t("settings:autoProfiles.cleaning") : t("settings:autoProfiles.cleanup")}
-                  </Button>
-                </div>
-                {autoProfilesError && <div className="text-sm text-red-600 dark:text-[var(--cf-red)]">{autoProfilesError}</div>}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:worktreeProfiles.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:worktreeProfiles.desc")}</p>
-                <div className="space-y-3 rounded border bg-slate-50 p-3 text-xs">
-                  <div className="grid gap-2 sm:grid-cols-2">
-                    <div>
-                      <div className="text-slate-500">{t("settings:worktreeProfiles.countLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
-                        {worktreeProfilesLoading && !worktreeProfilesInfo
-                          ? (t("settings:worktreeProfiles.loading") as string)
-                          : worktreeProfilesInfo ? worktreeProfilesInfo.count : "—"}
-                      </div>
-                    </div>
-                    <div>
-                      <div className="text-slate-500">{t("settings:worktreeProfiles.sizeLabel")}</div>
-                      <div className="mt-1 text-sm font-medium text-slate-700">
-                        {worktreeProfilesLoading && !worktreeProfilesInfo
-                          ? (t("settings:worktreeProfiles.loading") as string)
-                          : formatBytes(worktreeProfilesInfo?.totalBytes ?? 0)}
-                      </div>
-                    </div>
+                  <div className="space-y-2 border-t border-[var(--cf-border)] pt-3">
+                    <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:dataStorage.purgeDescription")}</p>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      disabled={storagePurging || storageClearing}
+                      onClick={() => setStoragePurgeConfirmOpen(true)}
+                    >
+                      <Power className="mr-2 h-4 w-4" />
+                      {storagePurging ? t("settings:appData.fullPurging") : t("settings:appData.fullPurge")}
+                    </Button>
                   </div>
-                  {worktreeProfilesInfo && worktreeProfilesInfo.items.length > 0 ? (
-                    <div className="mt-2 max-h-48 overflow-auto rounded border bg-white p-2 text-xs">
-                      <ul className="space-y-1">
-                        {worktreeProfilesInfo.items.map((item: WorktreeProfileDirInfo) => (
-                          <li key={item.path} className="flex items-center gap-2" title={item.path}>
-                            <span className="w-28 shrink-0 truncate font-medium text-slate-700" title={item.profileId}>{item.profileId}</span>
-                            <span className="flex-1 min-w-0 truncate select-all font-mono text-[11px] text-slate-700">{item.path}</span>
-                            <span className="shrink-0 text-slate-500">{formatBytes(item.totalBytes)}</span>
-                            {item.isCurrent && (
-                              <span className="shrink-0 rounded bg-slate-200 px-1 text-[10px] text-slate-600">
-                                {t("settings:worktreeProfiles.current")}
-                              </span>
-                            )}
-                            <Button size="xs" variant="ghost" className="h-6 px-2" onClick={() => openSessionRootPath(item.path)}>{t("common:open")}</Button>
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  ) : (
-                    <div className="text-[11px] text-slate-500">
-                      {worktreeProfilesLoading
-                        ? (t("settings:worktreeProfiles.loading") as string)
-                        : t("settings:worktreeProfiles.empty")}
-                    </div>
-                  )}
                 </div>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    disabled={worktreeProfilesLoading || worktreeProfilesCleaning}
-                    onClick={refreshWorktreeProfilesInfo}
-                  >
-                    {worktreeProfilesLoading ? t("settings:worktreeProfiles.refreshing") : t("settings:worktreeProfiles.refresh")}
-                  </Button>
-                  <Button
-                    variant="danger"
-                    disabled={worktreeProfilesCleaning || worktreeProfilesLoading || !!(worktreeProfilesInfo && worktreeProfilesInfo.items.length === 0)}
-                    onClick={() => setWorktreeProfilesConfirmOpen(true)}
-                  >
-                    <Trash2 className="mr-2 h-4 w-4" />{" "}
-                    {worktreeProfilesCleaning ? t("settings:worktreeProfiles.cleaning") : t("settings:worktreeProfiles.cleanup")}
-                  </Button>
-                </div>
-                {worktreeProfilesError && <div className="text-sm text-red-600 dark:text-[var(--cf-red)]">{worktreeProfilesError}</div>}
-              </CardContent>
-            </Card>
-            <Card>
-              <CardHeader>
-                <CardTitle>{t("settings:debug.label")}</CardTitle>
-              </CardHeader>
-              <CardContent className="space-y-4">
-                <p className="text-sm text-slate-500">{t("settings:debug.help")}</p>
-                <div className="flex flex-wrap items-center gap-2">
-                  <Button
-                    variant="outline"
-                    onClick={async () => {
-                      try {
-                        const res: any = await (window as any).host?.storage?.getAppDataInfo?.();
-                        const dir = res && res.ok ? String(res.path || '') : '';
-                        if (!dir) return;
-                        const normalized = dir.replace(/[/\\]+$/, '');
-                        if (!normalized) return;
-                        const sep = normalized.includes('\\') && !normalized.includes('/') ? '\\' : '/';
-                        const target = `${normalized}${sep}debug.config.jsonc`;
-                        await (window as any).host?.utils?.openPath?.(target);
-                      } catch { }
-                    }}
-                  >
-                    {t("settings:debug.open")}
-                  </Button>
-                  <Button
-                    variant="secondary"
-                    onClick={async () => {
-                      try { await (window as any).host?.debug?.reset?.(); } catch { }
-                    }}
-                  >
-                    {t("settings:debug.reset")}
-                  </Button>
-                </div>
-              </CardContent>
+              </details>
             </Card>
           </div>
         ),
@@ -3773,39 +3673,47 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={cleanupOpen} onOpenChange={setCleanupOpen}>
-        <DialogContent className="max-w-4xl w-[80vw]">
+        <DialogContent
+          className="w-[min(90vw,56rem)]"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="settings-empty-sessions-title"
+          data-cf-dialog-enter-auto-confirm="false"
+        >
           <DialogHeader>
-            <DialogTitle>{t("settings:cleanupConfirm.title")}</DialogTitle>
+            <DialogTitle id="settings-empty-sessions-title">{t("settings:cleanupConfirm.title")}</DialogTitle>
           </DialogHeader>
-          <p className="text-sm text-slate-500">
+          <p className="mb-2 text-sm text-[var(--cf-text-secondary)]">
             {t("settings:cleanupConfirm.desc", { count: cleanupList.length })}
           </p>
-          <div className="max-h-[60vh] overflow-auto rounded border bg-slate-50 text-xs">
+          <div className="max-h-[60vh] overflow-auto rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] text-xs">
             {cleanupList.length > 0 ? (
-              <div className="w-full py-2">
-                <div className="mb-2 text-[12px] text-slate-600">
-                  {t("settings:cleanupConfirm.showFirst", { count: 200 })}
-                </div>
-                <div className="w-full">
+              <div>
+                {cleanupList.length === 200 && (
+                  <p className="px-3 pt-2 text-[var(--cf-text-secondary)]">
+                    {t("settings:cleanupConfirm.showFirst", { count: 200 })}
+                  </p>
+                )}
+                <ul className="divide-y divide-[var(--cf-border)]">
                   {cleanupList.map((item) => (
-                    <div key={item.filePath} className="flex items-start gap-3 border-b py-1 last:border-b-0">
-                      <div className="flex w-12 flex-shrink-0 items-center justify-center text-[12px] text-slate-600">
+                    <li key={item.filePath} className="flex items-start gap-3 px-3 py-2">
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="truncate text-sm font-medium" title={item.title}>{item.title}</div>
+                        <div className="flex flex-wrap gap-x-2 text-[var(--cf-text-secondary)]">
+                          {item.providerId && <span>{t(`providers:items.${item.providerId}`)}</span>}
+                          {item.rawDate && <span>{item.rawDate}</span>}
+                        </div>
+                        <div className="truncate text-[var(--cf-text-secondary)]" title={item.filePath}>{item.filePath}</div>
+                      </div>
+                      <span className="shrink-0 text-[var(--cf-text-secondary)]">
                         {typeof item.sizeKB === "number" ? `${item.sizeKB} KB` : "—"}
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="truncate text-sm" title={item.rawDate || item.title}>
-                          {item.rawDate || item.title}
-                        </div>
-                        <div className="mt-0.5 truncate text-[11px] text-slate-500" title={item.filePath}>
-                          {item.filePath}
-                        </div>
-                      </div>
-                    </div>
+                      </span>
+                    </li>
                   ))}
-                </div>
+                </ul>
               </div>
             ) : (
-              <div className="p-4 text-slate-500">{t("settings:cleanupConfirm.empty")}</div>
+              <div className="p-4 text-[var(--cf-text-secondary)]">{t("settings:cleanupConfirm.empty")}</div>
             )}
           </div>
           <div className="flex justify-end gap-2 pt-4">
@@ -3854,7 +3762,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <DialogHeader>
             <DialogTitle>
               {cleanupFeedback.isError
-                ? t("settings:cleanupConfirm.batchDeleteFailed")
+                ? t("settings:historyCleanup.failureTitle")
                 : t("settings:historyCleanup.resultTitle")}
             </DialogTitle>
           </DialogHeader>

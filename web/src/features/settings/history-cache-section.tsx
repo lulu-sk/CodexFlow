@@ -1,12 +1,11 @@
 import { useEffect, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { formatBytes } from "@/lib/utils";
 import type { DetailCacheClear, DetailCacheInfo } from "../../../../electron/history-detail/contracts";
 
-/** 显示当前配置的派生缓存，后台完成延迟回收后自动刷新。 */
-export function HistoryCacheCard() {
+/** 显示当前实例的历史详情缓存，后台完成延迟回收后自动刷新。 */
+export function HistoryCacheSection({ disabled }: { disabled: boolean }) {
   const { t } = useTranslation("settings");
   const [info, setInfo] = useState<DetailCacheInfo>();
   const [result, setResult] = useState<DetailCacheClear>();
@@ -48,16 +47,16 @@ export function HistoryCacheCard() {
     finally { setWorking(false); }
   }
 
-  return <Card>
-    <CardHeader><CardTitle>{t("historyCache.title")}</CardTitle></CardHeader>
-    <CardContent className="space-y-3">
+  return (
+    <section className="space-y-3 border-t border-[var(--cf-border)] pt-4">
+      <h4 className="text-sm font-semibold">{t("historyCache.title")}</h4>
       <p className="text-sm text-[var(--cf-text-secondary)]">{t("historyCache.description")}</p>
       {info && <div className="space-y-1 text-sm">
         <div>{t("historyCache.usage", { size: formatBytes(info.bytes) })}</div>
         {info.legacyBytes > 0 && <div>{t("historyCache.legacy", { size: formatBytes(info.legacyBytes) })}</div>}
         <div className="break-all font-mono text-xs select-all">{info.path}</div>
       </div>}
-      <Button variant="outline" size="sm" onClick={clear} disabled={working || !api?.detailCacheClear}>
+      <Button variant="outline" size="sm" onClick={clear} disabled={disabled || working || !api?.detailCacheClear}>
         {t(working ? "historyCache.cleaning" : "historyCache.clean")}
       </Button>
       {result && <div role="status" className="space-y-1 text-sm">
@@ -65,6 +64,6 @@ export function HistoryCacheCard() {
         {result.inUseBytes > 0 && <div>{info?.retiringBytes === 0 ? t("historyCache.finished") : t("historyCache.inUse", { size: formatBytes(info?.retiringBytes ?? result.inUseBytes) })}</div>}
       </div>}
       {(failed || info?.failed || result?.failed) && <p role="alert" className="text-sm text-red-600 dark:text-[var(--cf-red)]">{t("historyCache.failed")}</p>}
-    </CardContent>
-  </Card>;
+    </section>
+  );
 }

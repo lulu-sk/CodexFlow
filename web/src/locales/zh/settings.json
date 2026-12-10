@@ -27,7 +27,7 @@
     },
     "data": {
       "title": "数据与存储",
-      "desc": "查看缓存目录并清理冗余历史记录。"
+      "desc": "管理会话文件、缓存和实例目录。"
     }
   },
   "gitWorktree": {
@@ -452,12 +452,19 @@
     "help": "显示 .grok 下检测到的 Grok Build 会话目录，仅用于查看和打开目录。",
     "empty": "未检测到 Grok Build 会话根路径"
   },
+  "dataStorage": {
+    "sessionFiles": "会话文件",
+    "sessionRoots": "查看各引擎的会话目录",
+    "instances": "实例目录",
+    "advanced": "高级操作",
+    "purgeDescription": "永久删除当前实例的整个数据目录，然后退出 CodexFlow。"
+  },
   "historyCache": {
     "title": "历史详情缓存",
-    "description": "清理后，首次打开会话时会重建索引。会话原文和导出文件会保留。",
-    "usage": "磁盘占用：{size}",
+    "description": "下次打开会话时会重建缓存。会话原文和导出文件会保留。",
+    "usage": "历史详情缓存占用：{size}",
     "legacy": "其中旧版缓存占用 {size}",
-    "clean": "清理历史缓存",
+    "clean": "仅清理历史缓存",
     "cleaning": "正在清理…",
     "released": "已释放 {size}",
     "inUse": "还有 {size} 正在使用，关闭历史详情后会清理。",
@@ -465,11 +472,11 @@
     "failed": "部分缓存文件无法统计或清理。"
   },
   "appData": {
-    "label": "应用数据目录",
-    "desc": "查看当前实例（Profile）的用户数据目录占用情况，可按需清理缓存；多实例模式下每个实例都有独立目录。",
-    "pathLabel": "路径",
+    "label": "缓存与占用",
+    "desc": "清理当前实例缓存时，历史详情缓存也会一并清理。",
+    "pathLabel": "当前实例数据目录",
     "pathUnknown": "暂未获取路径",
-    "sizeLabel": "占用空间",
+    "sizeLabel": "总占用",
     "dirLabel": "目录数",
     "fileLabel": "文件数",
     "updatedAt": "统计时间：{value}",
@@ -477,11 +484,11 @@
     "loading": "统计中…",
     "refresh": "刷新占用",
     "refreshing": "刷新中…",
-    "clean": "清理缓存",
+    "clean": "清理当前实例缓存",
     "cleaning": "清理中…",
-    "fullPurge": "彻底删除并关闭",
+    "fullPurge": "删除当前实例数据并退出",
     "fullPurging": "处理中…",
-    "cleanConfirmTitle": "清理缓存",
+    "cleanConfirmTitle": "清理当前实例缓存",
     "cleanConfirmDesc": "将删除 {path} 下的缓存内容。",
     "cleanConfirmNote": "清理后必要缓存会在下次使用时自动重新生成，无需手动恢复。",
     "preserveSettings": {
@@ -494,16 +501,16 @@
     "notSupported": "当前版本暂不支持缓存统计。",
     "loadFailed": "无法读取缓存信息。",
     "purgeFailed": "彻底删除失败，请稍后重试。",
-    "fullConfirmTitle": "彻底删除并关闭",
+    "fullConfirmTitle": "删除当前实例数据并退出",
     "fullConfirmDesc": "将删除 {path} 内的所有文件，并在操作完成后立即退出 CodexFlow。",
     "fullConfirmNote": "该操作不可恢复，请确保已备份重要数据。",
-    "fullConfirmAction": "彻底删除并关闭",
+    "fullConfirmAction": "删除并退出",
     "feedbackErrorTitle": "操作失败",
     "feedbackSuccessTitle": "操作完成"
   },
   "autoProfiles": {
     "label": "自动实例目录（auto-*）",
-    "desc": "多实例模式下会为 auto-* Profile 创建独立用户数据目录；这里可查看并一键回收未占用目录。",
+    "desc": "回收多实例模式自动创建的闲置目录。",
     "countLabel": "目录数",
     "sizeLabel": "占用空间",
     "current": "当前实例",
@@ -511,7 +518,7 @@
     "loading": "加载中…",
     "refresh": "刷新列表",
     "refreshing": "刷新中…",
-    "cleanup": "回收目录",
+    "cleanup": "回收闲置自动实例",
     "cleaning": "处理中…",
     "notSupported": "当前版本暂不支持自动实例目录管理。",
     "loadFailed": "无法读取自动实例目录信息。",
@@ -526,7 +533,7 @@
   },
   "worktreeProfiles": {
     "label": "开发实例目录（wt-*）",
-    "desc": "多 worktree 开发时会为 wt-* Profile 创建独立用户数据目录；这里可查看并一键回收未占用目录。",
+    "desc": "回收开发工作区创建的闲置实例目录。",
     "countLabel": "目录数",
     "sizeLabel": "占用空间",
     "current": "当前实例",
@@ -534,7 +541,7 @@
     "loading": "加载中…",
     "refresh": "刷新列表",
     "refreshing": "刷新中…",
-    "cleanup": "回收目录",
+    "cleanup": "回收闲置开发实例",
     "cleaning": "处理中…",
     "notSupported": "当前版本暂不支持开发实例目录管理。",
     "loadFailed": "无法读取开发实例目录信息。",
@@ -548,18 +555,19 @@
     "feedbackSuccessTitle": "操作完成"
   },
   "historyCleanup": {
-    "label": "会话历史文件清理",
-    "desc": "扫描所有会话历史文件，找出 input/output 均为空的文件，彻底删除。",
-    "scan": "清理空历史…",
+    "label": "空会话",
+    "desc": "查找已索引的空会话，包括仅含启动信息的 Gemini 会话。确认后才删除。",
+    "scan": "扫描空会话",
     "scanning": "扫描中…",
     "result": "已清理 {ok}，未找到 {notFound}，失败 {failed}",
     "resultTitle": "清理完成",
+    "failureTitle": "操作失败",
     "scanFailed": "扫描失败"
   },
   "orphanedSubagents": {
-    "label": "清理孤立的 Codex 子代理会话",
-    "desc": "扫描由主代理创建、但父会话文件已经不存在的 Codex 子代理会话。扫描不会删除文件，确认后才会彻底删除所选项。",
-    "scan": "扫描孤立子代理…",
+    "label": "孤立的 Codex 子代理",
+    "desc": "查找父会话已不存在的 Codex 子代理记录，可选择要删除的文件。",
+    "scan": "扫描孤立子代理",
     "scanning": "正在扫描…",
     "scanFailed": "孤立子代理扫描失败。",
     "dialogTitle": "孤立的 Codex 子代理会话",
@@ -580,10 +588,10 @@
     "feedbackSuccessTitle": "清理完成"
   },
   "cleanupConfirm": {
-    "title": "彻底删除",
-    "desc": "将把以下 {count} 个历史文件彻底删除：",
-    "showFirst": "\u00A0\u00A0显示前 {count} 项（若更多，请分批清理）",
-    "empty": "没有可清理的文件。",
+    "title": "空会话扫描结果",
+    "desc": "找到 {count} 个可清理的会话文件。",
+    "showFirst": "这次最多列出 {count} 项。如有更多，可清理后重新扫描。",
+    "empty": "未发现可清理的空会话。",
     "confirm": "彻底删除",
     "warningTitle": "彻底删除确认",
     "warningDesc": "此操作会永久删除 {count} 个历史记录文件，且不可恢复。是否继续？",
