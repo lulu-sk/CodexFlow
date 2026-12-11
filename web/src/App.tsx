@@ -14836,22 +14836,34 @@ export default function CodexFlowManagerUI() {
 	  /**
 	   * 执行“继续对话”。注意：执行环境必须由调用方显式传入（通常来自会话所属 Provider 的记忆环境）。
 	   */
-	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project): Promise<boolean> => {
+	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project): Promise<'ok' | 'blocked-directory' | 'error'> => {
 	    try {
-	      if (!filePath || !targetProject) return false;
+	      if (!filePath || !targetProject) return 'error';
         const requestedExecEnv: Required<ProviderEnv> = {
           terminal: normalizeTerminalMode(execEnv.terminal),
           distro: String(execEnv.distro || wslDistro || "").trim(),
         };
         const resumeProviderId = resolveHistoryProviderId(session);
         const visibleExecEnv = await resolveVisibleProviderEnv(resumeProviderId, requestedExecEnv, { persist: true });
+        const winPath = targetProject.winPath?.trim();
+        if (isWindowsLike(visibleExecEnv.terminal) && winPath) {
+          const directory = await window.host.utils.pathExists(winPath, true, mode).catch(() => null);
+          if (directory?.ok && directory.exists === false) {
+            setNoticeDialog({
+              open: true,
+              title: t('history:continueConversation'),
+              message: t('history:resumeDirectoryUnavailable', { path: winPath }),
+            });
+            return 'blocked-directory';
+          }
+        }
         const envChanged = visibleExecEnv.terminal !== requestedExecEnv.terminal
           || String(visibleExecEnv.distro || "").toLowerCase() !== String(requestedExecEnv.distro || "").toLowerCase();
         if (envChanged)
           await notifyRuntimeEnvFallback({ providerId: resumeProviderId, from: requestedExecEnv, to: visibleExecEnv, source: "historyResume" });
 	      const { providerId, startupCmd, codexResumePrimaryCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
         const cliReady = await checkProviderCliBeforeLaunch(providerId, visibleExecEnv, buildProviderBaseStartupCmd(providerId));
-        if (!cliReady) return false;
+        if (!cliReady) return 'error';
 	      try {
 	        const base = `[ui] history.resume ${mode} provider=${providerId} terminal=${visibleExecEnv.terminal} target=${resumeLabel}`;
 	        const extra = providerId === "codex"
@@ -14905,7 +14917,7 @@ export default function CodexFlowManagerUI() {
         } catch (err) {
           console.warn('executeResume failed', err);
           alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
-          return false;
+          return 'error';
         }
         // 保留发给 CLI 的环境标签，只给界面上的标签页赋历史名称。
         const historyTitle = historyTabTitle(session, historyCustomTitlesRef.current.get(historyCustomTitleKey(session)));
@@ -14942,7 +14954,7 @@ export default function CodexFlowManagerUI() {
         try { window.host.projects.touch(targetProject.id); } catch {}
         // 内存也更新最近使用时间，并抑制历史面板自动切换
         markProjectUsed(targetProject.id);
-        return true;
+        return 'ok';
 	      }
 	      const res: any = await (window.host.utils as any).openExternalConsole({
 	        terminal: visibleExecEnv.terminal,
@@ -14954,18 +14966,18 @@ export default function CodexFlowManagerUI() {
 	        providerId,
 	      });
 	      if (!(res && res.ok)) throw new Error(res?.error || 'failed');
-      return true;
+      return 'ok';
     } catch (err) {
       console.warn('executeResume failed', err);
       try {
         await (window as any).host?.utils?.perfLog?.(`[ui] history.resume ${mode} error ${String((err as any)?.stack || err)}`);
       } catch {}
       alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
-      return false;
+      return 'error';
     }
 	  };
 
-	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'prompt' | 'ok' | 'blocked-shell' | 'error'> => {
+	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
 	    const filePath = session.filePath;
 	    if (!filePath) return 'error';
       const resumeRequestKey = `${mode}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
@@ -15007,8 +15019,7 @@ export default function CodexFlowManagerUI() {
 	      }
 	      if (projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
 	    const useLegacy = !!options?.forceLegacyCli || isLegacy;
-	    const ok = await executeResume(session, filePath, mode, env, useLegacy, project);
-	    return ok ? 'ok' : 'error';
+	    return await executeResume(session, filePath, mode, env, useLegacy, project);
       } finally {
         pendingResumeRequestKeysRef.current.delete(resumeRequestKey);
       }

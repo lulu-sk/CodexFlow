@@ -117,6 +117,7 @@
   "resumeShellMismatchCurrentLabel": "当前模式",
   "resumeFailed": "恢复会话失败：{error}",
   "resumeTargetProjectMissing": "无法定位该会话所属项目",
+  "resumeDirectoryUnavailable": "项目目录不可用：{path}。请恢复原目录后再继续对话。",
   "panelTitle": "项目历史",
   "searchPlaceholder": "搜索历史记录…",
   "searchPlaceholderHint": "按标题、路径或输入首条历史内容搜索历史记录",
