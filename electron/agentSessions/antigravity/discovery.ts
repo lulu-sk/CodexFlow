@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from "node:os";
+import settings from "../../settings";
+import { shouldDiscoverWslRoots } from "../../wslAccessPolicy";
 import path from "node:path";
 import fs, { promises as fsp } from "node:fs";
 import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
@@ -37,7 +39,9 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
 /**
  * 获取 Antigravity CLI conversation DB 根路径候选（Windows 本地 + WSL UNC）。
  */
-export async function getAntigravityRootCandidatesFastAsync(probeExists = true): Promise<SessionsRootCandidate[]> {
+export async function getAntigravityRootCandidatesFastAsync(
+  probeExists = true, wsl: boolean | string = shouldDiscoverWslRoots(settings.getSettings()),
+): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
@@ -57,9 +61,9 @@ export async function getAntigravityRootCandidatesFastAsync(probeExists = true):
     await push(path.join(os.homedir(), ".gemini", "antigravity-cli", "conversations"), "windows", "local");
   } catch {}
 
-  if (os.platform() === "win32") {
+  if (os.platform() === "win32" && wsl) {
     try {
-      const distros = await listDistrosAsync();
+      const distros = typeof wsl === "string" ? [{ name: wsl }] : await listDistrosAsync();
       await Promise.all(distros.map(async (d) => {
         const unc = await getDistroHomeSubPathUNCAsync(d.name, ".gemini/antigravity-cli/conversations");
         if (!unc) return;
@@ -111,15 +115,18 @@ export function getAntigravityLocalHistoryRoots(): string[] {
  * 获取历史索引用的 Antigravity 根路径候选（本机 + WSL UNC）。
  * 与 `getAntigravityRootCandidatesFastAsync` 分开：后者还用于定位 hooks 配置根，不能混入 brain 等目录。
  */
-export async function getAntigravityHistoryRootCandidatesAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
+export async function getAntigravityHistoryRootCandidatesAsync(
+  probeExists = true, onWslFailure?: WslProbeFailure, wsl: boolean | string = shouldDiscoverWslRoots(settings.getSettings()),
+  isActive?: () => boolean,
+): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
   };
   await Promise.all(getAntigravityLocalHistoryRoots().map((p) => push(p, "windows", "local")));
-  if (os.platform() === "win32") {
+  if (os.platform() === "win32" && wsl && isActive?.() !== false) {
     try {
-      const distros = await listDistrosAsync(onWslFailure);
+      const distros = typeof wsl === "string" ? [{ name: wsl }] : await listDistrosAsync(onWslFailure);
       await Promise.all(distros.flatMap((d) => ["conversations", "brain"].map(async (sub) => {
         const unc = await getDistroHomeSubPathUNCAsync(d.name, `.gemini/antigravity-cli/${sub}`, onWslFailure);
         if (unc) await push(unc, "wsl", "unc", d.name);

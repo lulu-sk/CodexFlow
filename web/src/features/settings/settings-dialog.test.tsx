@@ -38,6 +38,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   Object.defineProperty(HTMLElement.prototype, "scrollTo", { value: vi.fn(), configurable: true });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
+  values.providers = { activeId: "codex", items: [{ id: "codex" }], env: { codex: { terminal: "pwsh", distro: "ExampleLinux" } } };
   const onChange = vi.fn();
   /** 切换设置的打开状态。 */
   const render = (open: boolean, codexUltrafastMenu = false) => act(async () => root.render(
@@ -71,7 +72,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(ultrafast?.checked).toBe(true);
     await render(true, false);
     expect(ultrafast?.checked).toBe(false);
-    expect(listDistros).toHaveBeenCalledOnce();
+    expect(listDistros).not.toHaveBeenCalled();
     expect(detectPwsh).toHaveBeenCalledOnce();
     expect(document.body.textContent).toContain("settings:terminalMode.pwshUnknown");
     await selectSection("gitWorktree");

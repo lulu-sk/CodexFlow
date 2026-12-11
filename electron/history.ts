@@ -12,6 +12,7 @@ import crypto from 'node:crypto';
 import { isUNCPath, uncToWsl, getSessionsRootsFastAsync } from './wsl';
 import { perfLogger } from './log';
 import settings from './settings';
+import { shouldDiscoverWslRoots } from './wslAccessPolicy';
 import { extractTaggedPrefix } from './agentSessions/shared/taggedPrefix';
 import { createHistoryImageContent, extractImagePathCandidatesFromText } from './agentSessions/shared/historyImage';
 import { deriveGeminiProjectHashCandidatesFromPath, extractGeminiProjectHashFromPath } from './agentSessions/gemini/parser';
@@ -838,10 +839,12 @@ function sigsEqual(a: RootSig[], b: RootSig[]): boolean {
   return true;
 }
 
+/** 发现本机历史根目录，允许启动时更新时同时发现 WSL 目录。 */
 export async function computeHistoryRoots(_historyRoot?: string): Promise<string[]> {
+  const includeWsl = shouldDiscoverWslRoots(settings.getSettings());
   // 新策略：不扫描、直接聚合 Windows 与所有 WSL 发行版的 ~/.codex/sessions（UNC/Windows 可直读）
   const roots = await perfLogger.time("computeHistoryRoots.getSessionsRootsFastAsync", async () => {
-    return await getSessionsRootsFastAsync();
+    return await getSessionsRootsFastAsync(includeWsl);
   });
   const exists: string[] = [];
   for (const r of roots) { try { await fsp.access(r); exists.push(r); } catch {} }

@@ -558,6 +558,8 @@
     "feedbackSuccessTitle": "Operation completed"
   },
   "historyCleanup": {
+    "includeWsl": "Update WSL sessions when CodexFlow opens",
+    "includeWslDesc": "By default, WSL sessions update after you start one. Turn this on if you often use WSL in other terminals. CodexFlow may open a little slower.",
     "label": "Empty sessions",
     "desc": "Find empty indexed sessions. Review the results before confirming deletion.",
     "scan": "Scan for empty sessions",

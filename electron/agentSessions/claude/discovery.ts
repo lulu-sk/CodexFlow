@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from "node:os";
+import settings from "../../settings";
+import { shouldDiscoverWslRoots } from "../../wslAccessPolicy";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
@@ -41,7 +43,10 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
 /**
  * 获取 Claude Code 的根路径候选（Windows 本地 + 所有 WSL 发行版 UNC）。
  */
-export async function getClaudeRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
+export async function getClaudeRootCandidatesFastAsync(
+  probeExists = true, onWslFailure?: WslProbeFailure, wsl: boolean | string = shouldDiscoverWslRoots(settings.getSettings()),
+  isActive?: () => boolean,
+): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   const push = async (p: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     list.push({ path: p, exists: probeExists ? await directoryExists(p) : true, source, kind, distro });
@@ -66,9 +71,9 @@ export async function getClaudeRootCandidatesFastAsync(probeExists = true, onWsl
   } catch {}
 
   // 3) Windows 下聚合 WSL：\\wsl.localhost\<distro>\home\<user>\.claude
-  if (os.platform() === "win32") {
+  if (os.platform() === "win32" && wsl && isActive?.() !== false) {
     try {
-      const distros = await listDistrosAsync(onWslFailure);
+      const distros = typeof wsl === "string" ? [{ name: wsl }] : await listDistrosAsync(onWslFailure);
       await Promise.all(distros.map(async (d) => {
         const unc = await getDistroHomeSubPathUNCAsync(d.name, ".claude", onWslFailure);
         if (!unc) return;

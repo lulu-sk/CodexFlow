@@ -1,4 +1,10 @@
 {
+  "wslStartupPrompt": {
+    "title": "Update WSL sessions when CodexFlow opens?",
+    "description": "Recommended if you often use WSL in other terminals.",
+    "enable": "Turn on",
+    "dismiss": "No thanks"
+  },
   "showPanel": "Show History",
   "hidePanel": "Hide History",
   "resizeColumn": "Resize project history (double-click to reset)",
@@ -169,6 +175,7 @@
   "deleteRelationTree": "Delete all related sessions",
   "externalReferenceWarning": "{count} forked sessions outside this tree still reference these sessions. Deleting the whole tree is disabled to protect those references, but you can still delete only the current session.",
   "externalReferenceBlocked": "Deletion of all related sessions was blocked because forked histories outside the tree still reference them.",
+  "wslReferenceScanIncomplete": "Deletion was cancelled because WSL session references could not be fully checked. Make sure the WSL distribution and its session folders are accessible and try again.",
   "relationPlanChanged": "Related sessions changed while the dialog was open. The operation was cancelled to prevent accidental deletion; please open the delete dialog again.",
   "relationPartialFailure": "Some sessions could not be deleted ({count}). Only successfully deleted sessions were removed from the list.",
   "detailSplitView": "Show history beside the terminal",

@@ -13,6 +13,7 @@ import { safeWindowSend } from "./ipcSafe";
 import { detectResumeInfo, detectRuntimeShell, detectRuntimeShellFromContent } from "./history";
 import type { HistorySummary, Message, MessageContent, RuntimeShell } from "./history";
 import settings from "./settings";
+import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync } from "./agentSessions/gemini/discovery";
@@ -208,6 +209,8 @@ let historyReconcilerRuntimePort: HistoryReconcilerRuntimePort | null = null;
 let historyIndexerLifecycleGeneration = 0;
 let historyIndexerLifecycleQueue: Promise<void> = Promise.resolve();
 let historyRootDiscoveryRetryTimer: NodeJS.Timeout | undefined;
+const activeWslHistoryRoots = new Map<string, { providerId: ProviderId; distro: string; isActive: () => boolean }>();
+const wslHistoryDiscovery = new Map<string, Promise<void>>();
 
 /**
  * 注册历史协调器的同步窄端口，避免索引器与协调器形成静态循环依赖。
@@ -797,7 +800,10 @@ function isSameFileSignature(left: FileSig | undefined, right: FileSig): boolean
 /**
  * 读取解析器实际依赖的全部文件签名。
  */
-export async function observeHistoryFile(providerId: ProviderId, filePath: string): Promise<HistoryFileObservation | null> {
+export async function observeHistoryFile(
+  providerId: ProviderId, filePath: string, isCurrent: () => boolean = () => true,
+): Promise<HistoryFileObservation | null> {
+  if (!isCurrent()) return null;
   let anchor = normalizeHistoryFileAnchor(providerId, filePath);
   if (providerId === "codex") {
     try { anchor = resolveCodexHistoryFileSync(anchor).filePath; }
@@ -808,7 +814,7 @@ export async function observeHistoryFile(providerId: ProviderId, filePath: strin
   }
   if (!anchor || !shouldIndexProviderFile(providerId, anchor)) return null;
   const stat = await statOptionalHistoryFile(anchor);
-  if (!stat?.isFile()) return null;
+  if (!stat?.isFile() || !isCurrent()) return null;
   let auxMtimeMs = 0;
   let auxSize = 0;
   if (providerId === "antigravity" || providerId === "grok") {
@@ -880,7 +886,8 @@ async function upsertIndexedFile(
   const rawPath = String(filePath || "").trim();
   if (!rawPath || !isCurrent()) return "retry";
   const providerId = resolveProviderIdFromRoots(rawPath, providerHint);
-  const before = await observeHistoryFile(providerId, rawPath);
+  const before = await observeHistoryFile(providerId, rawPath, isCurrent);
+  if (!isCurrent()) return "retry";
   if (!before) return "missing";
   const k = canonicalKey(before.filePath);
   const sig = before.signature;
@@ -914,8 +921,9 @@ async function upsertIndexedFile(
     }
   }
 
+  if (!isCurrent()) return "retry";
   const details = await parseDetailsForProvider(providerId, before.filePath, before.stat, before.effectiveMtimeMs);
-  const after = await observeHistoryFile(providerId, before.filePath);
+  const after = await observeHistoryFile(providerId, before.filePath, isCurrent);
   if (!after || after.filePath !== before.filePath || !isSameFileSignature(before.signature, after.signature) || !isCurrent()
     || (providerId === "codex" && !areCodexHistoryDependenciesCurrent(details.codexHistoryDependencies))) return "retry";
   if ((providerId === "claude" && shouldIgnoreClaudeSession(details as any, getIndexedClaudeAgentHistorySetting()))
@@ -1000,6 +1008,22 @@ export async function reconcileIndexedHistoryFile(
   try { return await upsertIndexedFile(filePath, providerHint, isCurrent); } catch { return "retry"; }
 }
 
+/** 提取 WSL 共享路径中的发行版名称，兼容扩展 UNC 路径。 */
+function historyWslDistro(filePath: string): string | undefined {
+  return /^[\\/]{2}(?:\?[\\/]UNC[\\/])?wsl(?:\.localhost|\$)[\\/]+([^\\/]+)/i.exec(filePath.trim())?.[1].toLowerCase();
+}
+
+/** 只有常驻扫描根或仍有终端在用的发行版允许后台共享路径 I/O。 */
+export function canReconcileHistoryPath(providerId: ProviderId, filePath: string): boolean {
+  if (!isWslSharePath(filePath)) return true;
+  const distro = historyWslDistro(filePath);
+  if (!distro) return false;
+  for (const access of activeWslHistoryRoots.values())
+    if (access.distro === distro && access.isActive()) return true;
+  const roots: string[] = g.__indexer?.rootsByProvider?.[providerId] ?? [];
+  return roots.some((root) => historyWslDistro(root) === distro);
+}
+
 /**
  * 返回校对器需要的根目录、索引文件和 Codex 关系状态快照。
  */
@@ -1020,6 +1044,13 @@ export function getHistoryReconcileSnapshot(): {
   };
   const roots = readRoots(g.__indexer?.rootsByProvider);
   const existingRoots = readRoots(g.__indexer?.existingRootsByProvider);
+  for (const [root, { providerId, isActive }] of activeWslHistoryRoots) {
+    if (!isActive()) {
+      activeWslHistoryRoots.delete(root);
+      continue;
+    }
+    if (!roots[providerId].includes(root)) roots[providerId].push(root);
+  }
   const ix: PersistIndex = g.__indexer?.index || { version: VERSION, files: {}, savedAt: 0 };
   let files: ReturnType<typeof getHistoryReconcileSnapshot>["files"] | undefined;
   return {
@@ -1767,12 +1798,39 @@ async function loadGeminiHashToCwd(): Promise<Map<string, string>> {
 /**
  * 启动单个 Provider 的免存在性探测任务，避免 UNC stat 阻塞候选发布。
  */
-function getHistoryRootDiscoveryTask(providerId: ProviderId, onWslFailure: WslProbeFailure): Promise<SessionsRootCandidate[]> {
-  if (providerId === "codex") return getSessionsRootCandidatesFastAsync(false, onWslFailure);
-  if (providerId === "claude") return getClaudeRootCandidatesFastAsync(false, onWslFailure);
-  if (providerId === "gemini") return getGeminiRootCandidatesFastAsync(false, onWslFailure);
-  if (providerId === "antigravity") return getAntigravityHistoryRootCandidatesAsync(false, onWslFailure);
-  return getGrokRootCandidatesFastAsync(false, onWslFailure);
+function getHistoryRootDiscoveryTask(
+  providerId: ProviderId, onWslFailure?: WslProbeFailure, wsl: boolean | string = shouldDiscoverWslRoots(settings.getSettings()),
+  isActive?: () => boolean,
+): Promise<SessionsRootCandidate[]> {
+  if (providerId === "codex")
+    return getSessionsRootCandidatesFastAsync(false, onWslFailure, wsl, isActive);
+  if (providerId === "claude") return getClaudeRootCandidatesFastAsync(false, onWslFailure, wsl, isActive);
+  if (providerId === "gemini") return getGeminiRootCandidatesFastAsync(false, onWslFailure, wsl, isActive);
+  if (providerId === "antigravity") return getAntigravityHistoryRootCandidatesAsync(false, onWslFailure, wsl, isActive);
+  return getGrokRootCandidatesFastAsync(false, onWslFailure, wsl, isActive);
+}
+
+/** 刷新本次启动的发行版，内置终端仍在运行时允许周期校对。 */
+export function refreshStartedWslHistory(distro: string, isActive: () => boolean): Promise<void> {
+  if (!isActive()) return Promise.resolve();
+  const key = distro.toLowerCase();
+  const existing = wslHistoryDiscovery.get(key);
+  if (existing) return existing;
+  const operation = (async () => {
+    const { requestHistoryFastRefresh } = await import("./historyReconciler");
+    if (!isActive()) return;
+    const providers: ProviderId[] = ["codex", "claude", "gemini", "antigravity", "grok"];
+    await Promise.allSettled(providers.map(async (providerId) => {
+      for (const root of await getHistoryRootDiscoveryTask(providerId, undefined, distro, isActive)) {
+        if (!isActive()) return;
+        if (root.source !== "wsl") continue;
+        activeWslHistoryRoots.set(root.path, { providerId, distro: key, isActive });
+        requestHistoryFastRefresh({ providerId, sweepRoot: root.path, reason: "wsl-session-started" });
+      }
+    }));
+  })().finally(() => wslHistoryDiscovery.delete(key));
+  wslHistoryDiscovery.set(key, operation);
+  return operation;
 }
 
 /**

@@ -104,6 +104,7 @@ export type AppSettings = {
   codexCmd: string;
   providers?: ProvidersSettings;
   claudeCode?: ClaudeCodeSettings;
+  history?: { includeWslRoots?: boolean; wslStartupPromptAnswered?: boolean };
   /** 当前配置已确认的启动选项标识。 */
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
@@ -927,7 +928,7 @@ export interface HistoryAPI {
   >;
   findEmptySessions(): Promise<{ ok: boolean; candidates?: EmptyHistorySessionCandidate[]; networkIncomplete?: true; error?: string }>;
   getCodexRelationPlan(args: { filePath: string }): Promise<{ ok: boolean; plan?: CodexRelationDeletePlan; error?: string }>;
-  deleteCodexRelation(args: { filePath: string; version: string; mode: "current" | "tree" }): Promise<{ ok: boolean; code?: "unsupported_plan" | "stale_plan" | "external_references" | "empty_selection"; plan?: CodexRelationDeletePlan; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
+  deleteCodexRelation(args: { filePath: string; version: string; mode: "current" | "tree" }): Promise<{ ok: boolean; code?: "unsupported_plan" | "stale_plan" | "external_references" | "reference_scan_incomplete" | "empty_selection"; plan?: CodexRelationDeletePlan; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   findOrphanedCodexSubagents(): Promise<{ ok: boolean; candidates?: OrphanedCodexSubagentCandidate[]; error?: string }>;
   deleteOrphanedCodexSubagents(args: { filePaths: string[] }): Promise<{ ok: boolean; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number; skipped: number }; error?: string }>;
   trash(args: { filePath: string }): Promise<{ ok: true; notFound?: boolean } | { ok: false; error: string }>;

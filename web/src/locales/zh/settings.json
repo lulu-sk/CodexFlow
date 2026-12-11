@@ -558,6 +558,8 @@
     "feedbackSuccessTitle": "操作完成"
   },
   "historyCleanup": {
+    "includeWsl": "打开 CodexFlow 时就更新 WSL 会话",
+    "includeWslDesc": "默认在你启动 WSL 会话后更新。如果你常在其他终端里用 WSL，可以开启。开启后，CodexFlow 打开会慢一点。",
     "label": "空会话",
     "desc": "查找已索引的空会话。确认后才删除。",
     "scan": "扫描空会话",

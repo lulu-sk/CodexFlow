@@ -17,6 +17,7 @@ import { getSqliteDatabaseConstructor, readAntigravityIndexedDate } from "./agen
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { observeHistoryFile } from "./indexer";
 import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
+import { isWslSharePath } from "./wslAccessPolicy";
 
 /** 提取真实 IPC 注册语句，在隔离依赖中执行，避免测试启动 Electron 或访问本机历史。 */
 function loadHistoryHandler(channel: string, dependencies: Record<string, unknown>) {
@@ -80,6 +81,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     fs: { existsSync: () => false },
     path,
     selectCurrentHistorySummaries,
+    isWslSharePath,
     findIndexedHistoryRecoveryTarget: () => undefined,
     requestHistoryListRecovery: () => false,
     history: { listHistory },
@@ -127,6 +129,16 @@ describe("历史收藏 IPC 集成", () => {
     const result = await handler(null, { scope: "all_sessions", limit: 1 });
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-0"]);
     expect(listHistory.mock.calls[0][1].limit).toBe(33);
+  });
+
+  it("启动时校对首屏会保留缓存的 WSL 会话", async () => {
+    const { handler, sessions, publishIndex } = createListHandler(false);
+    publishIndex([{
+      ...sessions[0], id: "cached-wsl", date: 1001,
+      filePath: "//wsl.localhost/ExampleLinux/home/example/.codex/sessions/cached.jsonl",
+    }]);
+    const result = await handler(null, { scope: "all_sessions", limit: 2, verifyPage: true });
+    expect(result.sessions.map((session: { id: string }) => session.id)).toEqual(["cached-wsl", "session-0"]);
   });
 
   it("切换到尚未补录的项目不扫描磁盘，手动加载仍可复核", async () => {

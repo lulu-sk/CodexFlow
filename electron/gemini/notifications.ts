@@ -678,7 +678,7 @@ export async function ensureAllGeminiNotifications(): Promise<void> {
   inflight = (async () => {
     let roots: SessionsRootCandidate[] = [];
     try {
-      const tmpRoots = await getGeminiRootCandidatesFastAsync();
+      const tmpRoots = await getGeminiRootCandidatesFastAsync(true, undefined, false);
       const rootCandidates: SessionsRootCandidate[] = [];
       for (const item of tmpRoots) {
         const root = toGeminiRootCandidate(item);
@@ -713,6 +713,7 @@ type GeminiNotifyEntry = {
 };
 
 type GeminiNotifySource = {
+  isActive?: () => boolean;
   filePath: string;
   offset: number;
   remainder: string;
@@ -729,7 +730,7 @@ let geminiNotifyBridgeGeneration = 0;
  */
 async function listGeminiNotifyFiles(): Promise<string[]> {
   try {
-    const tmpRoots = await getGeminiRootCandidatesFastAsync();
+    const tmpRoots = await getGeminiRootCandidatesFastAsync(true, undefined, false);
     const rootCandidates: SessionsRootCandidate[] = [];
     for (const item of tmpRoots) {
       const root = toGeminiRootCandidate(item);
@@ -746,7 +747,7 @@ async function listGeminiNotifyFiles(): Promise<string[]> {
 /**
  * 中文说明：同步通知源列表，保留已有读取偏移。
  */
-async function syncGeminiNotifySources(paths: string[], generation = geminiNotifyBridgeGeneration): Promise<void> {
+async function syncGeminiNotifySources(paths: string[], generation = geminiNotifyBridgeGeneration, isActive?: () => boolean): Promise<void> {
   if (generation !== geminiNotifyBridgeGeneration) return;
   const normalized = new Set<string>();
   for (const p of paths) {
@@ -754,21 +755,21 @@ async function syncGeminiNotifySources(paths: string[], generation = geminiNotif
     if (key) normalized.add(key);
   }
   for (const [key, source] of Array.from(geminiNotifySources.entries())) {
-    if (!normalized.has(key)) {
+    if (!isActive && !source.isActive && !normalized.has(key)) {
       geminiNotifySources.delete(key);
       try { logGeminiNotification(`notify source removed path=${source.filePath}`); } catch {}
     }
   }
   await Promise.all(paths.map(async (p) => {
     const key = String(p || "").replace(/\\/g, "/").toLowerCase();
-    if (!key || geminiNotifySources.has(key)) return;
+    if (!key || geminiNotifySources.has(key) || isActive?.() === false) return;
     let offset = 0;
     try {
       const st = await fsp.stat(p);
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== geminiNotifyBridgeGeneration) return;
-    geminiNotifySources.set(key, { filePath: p, offset, remainder: "" });
+    if (isActive?.() !== false) geminiNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
     try { logGeminiNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -891,8 +892,12 @@ async function pollGeminiNotifyFiles(): Promise<void> {
   const generation = geminiNotifyBridgeGeneration;
   geminiNotifyPolling = true;
   try {
-    for (const source of Array.from(geminiNotifySources.values())) {
+    for (const [key, source] of Array.from(geminiNotifySources.entries())) {
       if (generation !== geminiNotifyBridgeGeneration) return;
+      if (source.isActive?.() === false) {
+        geminiNotifySources.delete(key);
+        continue;
+      }
       const entries = await readGeminiNotifyEntries(source);
       if (generation !== geminiNotifyBridgeGeneration) return;
       if (!entries.length) continue;
@@ -909,14 +914,23 @@ async function pollGeminiNotifyFiles(): Promise<void> {
 /**
  * 中文说明：启动 Gemini 通知桥接（重复调用只刷新源列表）。
  */
-export async function startGeminiNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
+export async function startGeminiNotificationBridge(
+  getWindow: () => BrowserWindow | null, wsl?: { roots: SessionsRootCandidate[]; isActive: () => boolean },
+): Promise<void> {
   const generation = geminiNotifyBridgeGeneration;
   geminiNotifyWindowGetter = getWindow;
-  const paths = await listGeminiNotifyFiles();
+  const roots = wsl ? dedupeGeminiRoots(wsl.roots.flatMap((item) => toGeminiRootCandidate(item) ?? [])) : [];
+  if (wsl) {
+    for (const root of roots) {
+      if (!wsl.isActive()) return;
+      try { await ensureGeminiNotificationsAtRoot(root); } catch {}
+    }
+  }
+  const paths = wsl ? roots.flatMap((root) => [GEMINI_NOTIFY_FILENAME, GEMINI_START_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name))) : await listGeminiNotifyFiles();
   if (generation !== geminiNotifyBridgeGeneration) return;
-  await syncGeminiNotifySources(paths, generation);
+  await syncGeminiNotifySources(paths, generation, wsl?.isActive);
   if (generation !== geminiNotifyBridgeGeneration) return;
-  try {
+  if (!wsl) try {
     const watchList = await Promise.all(paths.map(async (p) => {
       try {
         const st = await fsp.stat(p);

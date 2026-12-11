@@ -61,6 +61,15 @@ describe("历史 WSL 根目录发现", () => {
     execFile.mockReset();
   });
 
+  it("只查本地历史时不运行 wsl.exe", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    const report = vi.fn();
+    const roots = await getSessionsRootCandidatesFastAsync(false, report, false);
+    expect(roots.map((root) => root.source)).toEqual(["windows"]);
+    expect(execFile).not.toHaveBeenCalled();
+    expect(report).not.toHaveBeenCalled();
+  });
+
   it.each([
     [{ code: "ENOENT" }, "", false],
     [{ code: 1 }, "Error code: Wsl/WSL_E_DISTRO_NOT_FOUND", false],

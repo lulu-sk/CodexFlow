@@ -5,9 +5,6 @@ import type { BrowserWindow } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { __testing, startCodexNotificationBridge, stopCodexNotificationBridge } from "./notifications";
 
-const roots = vi.hoisted(() => ({ windowsCodex: "", wsl: [] as Array<{ codexUNC: string }> }));
-const discovery = vi.hoisted(() => vi.fn(async () => roots));
-vi.mock("../wsl", () => ({ getCodexRootsFastAsync: discovery }));
 vi.mock("../historyReconciler", () => ({ requestHistoryFastRefresh: vi.fn() }));
 vi.mock("../log", () => ({ perfLogger: { log: vi.fn() } }));
 
@@ -16,8 +13,6 @@ const tempDirs: string[] = [];
 afterEach(async () => {
   stopCodexNotificationBridge();
   vi.restoreAllMocks();
-  discovery.mockReset();
-  discovery.mockImplementation(async () => roots);
   vi.useRealTimers();
   for (const dir of tempDirs.splice(0))
     await fs.rm(dir, { recursive: true, force: true });
@@ -29,15 +24,16 @@ async function createBridge() {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "codexflow-notify-poll-"));
   tempDirs.push(root);
   vi.spyOn(os, "homedir").mockReturnValue(root);
-  roots.windowsCodex = path.join(root, ".codex");
-  roots.wsl = [{ codexUNC: path.join(root, "remote") }];
-  await Promise.all([roots.windowsCodex, roots.wsl[0].codexUNC].map((dir) => fs.mkdir(dir)));
-  const localFile = path.join(roots.windowsCodex, "codexflow_after_agent_notify.jsonl");
-  const remoteFile = path.join(roots.wsl[0].codexUNC, "codexflow_after_agent_notify.jsonl");
+  const local = path.join(root, ".codex");
+  const remote = path.join(root, "remote");
+  await Promise.all([local, remote].map((dir) => fs.mkdir(dir)));
+  const localFile = path.join(local, "codexflow_after_agent_notify.jsonl");
+  const remoteFile = path.join(remote, "codexflow_after_agent_notify.jsonl");
   await Promise.all([localFile, remoteFile].map((file) => fs.writeFile(file, "", "utf8")));
   const send = vi.fn();
   const window = { webContents: { send } } as unknown as BrowserWindow;
-  return { localFile, remoteFile, send, window };
+  const wsl = { home: remote, isActive: vi.fn(() => true) };
+  return { localFile, remoteFile, send, window, wsl };
 }
 
 /** 写入一条带标签标记的真实 JSONL 完成事件。 */
@@ -48,7 +44,7 @@ async function appendCompletion(file: string, eventId: string): Promise<void> {
 describe("Codex 通知来源独立轮询", () => {
   it.each(["localFile", "remoteFile"] as const)("%s 的独立开始文件完整转发，完成文件继续兼容旧通知", async (source) => {
     const bridge = await createBridge();
-    await startCodexNotificationBridge(() => bridge.window);
+    await startCodexNotificationBridge(() => bridge.window, bridge.wsl);
     const startFile = path.join(path.dirname(bridge[source]), "codexflow_start_notify.jsonl");
     await fs.appendFile(startFile, `${JSON.stringify({ tabId: "tab-1", eventId: "start", notificationKind: "started", hookEventName: "UserPromptSubmit", threadId: "session-1", turnId: "turn-1" })}\n`, "utf8");
     await __testing.pollCodexNotifyFiles();
@@ -60,34 +56,47 @@ describe("Codex 通知来源独立轮询", () => {
     expect(bridge.send).toHaveBeenLastCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "complete", completionKind: "agent" }));
   });
 
-  it("远端根目录发现失败不能移除已经就绪的本地来源", async () => {
-    const { localFile, send, window } = await createBridge();
-    discovery.mockRejectedValueOnce(new Error("remote discovery unavailable"));
+  it("启动应用时不读取 WSL 通知文件", async () => {
+    const { localFile, remoteFile, send, window } = await createBridge();
     await startCodexNotificationBridge(() => window);
-    await appendCompletion(localFile, "after-discovery-failure");
+    await appendCompletion(remoteFile, "pending-wsl");
+    await appendCompletion(localFile, "local");
     await __testing.pollCodexNotifyFiles();
-    expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "after-discovery-failure" }));
+    expect(send).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "local" }));
   });
 
-  it("WSL 根目录发现未完成时，本地完成事件仍能收到", async () => {
-    const { localFile, send, window } = await createBridge();
-    let unblock!: () => void;
-    discovery.mockImplementationOnce(() => new Promise((resolve) => { unblock = () => resolve(roots); }));
-    const startup = startCodexNotificationBridge(() => window);
-    try {
-      await vi.waitFor(() => expect(discovery).toHaveBeenCalled());
-      await appendCompletion(localFile, "before-discovery");
-      await vi.advanceTimersByTimeAsync(250);
-      await vi.waitFor(() => expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({ eventId: "before-discovery" })));
-    } finally {
-      unblock();
-      await startup;
-    }
+  it("最后一个 WSL 会话退出后停止读取 WSL 通知文件", async () => {
+    const { localFile, remoteFile, send, window, wsl } = await createBridge();
+    await startCodexNotificationBridge(() => window, wsl);
+    wsl.isActive.mockReturnValue(false);
+    const stat = vi.spyOn(fs, "stat");
+    await appendCompletion(remoteFile, "pending-wsl");
+    await appendCompletion(localFile, "local");
+    await __testing.pollCodexNotifyFiles();
+    expect(stat).not.toHaveBeenCalledWith(remoteFile);
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("外部 WSL 终端退出后仍从 Windows 本地送达已写入的完成通知", async () => {
+    const { localFile, remoteFile, send, window, wsl } = await createBridge();
+    await startCodexNotificationBridge(() => window, wsl);
+    await fs.appendFile(localFile, JSON.stringify({
+      tabId: "wsl-external-11111111-1111-4111-8111-111111111111",
+      eventId: "external-complete", hookEventName: "Stop", completionKind: "agent",
+    }) + "\n", "utf8");
+    wsl.isActive.mockReturnValue(false);
+    const stat = vi.spyOn(fs, "stat");
+    await __testing.pollCodexNotifyFiles();
+    expect(stat).not.toHaveBeenCalledWith(remoteFile);
+    expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({
+      eventId: "external-complete", completionKind: "agent",
+    }));
   });
 
   it("远端读取卡住后，后续本地完成事件仍可转发且远端读取不会堆积", async () => {
-    const { localFile, remoteFile, send, window } = await createBridge();
-    await startCodexNotificationBridge(() => window);
+    const { localFile, remoteFile, send, window, wsl } = await createBridge();
+    await startCodexNotificationBridge(() => window, wsl);
     const originalStat = fs.stat.bind(fs);
     let unblock!: () => void;
     const remoteRead = new Promise<void>((resolve) => { unblock = resolve; });
@@ -110,7 +119,7 @@ describe("Codex 通知来源独立轮询", () => {
   });
 
   it("远端初始化卡住时，已经就绪的本地来源仍开始定时轮询", async () => {
-    const { localFile, remoteFile, send, window } = await createBridge();
+    const { localFile, remoteFile, send, window, wsl } = await createBridge();
     const originalStat = fs.stat.bind(fs);
     let unblock!: () => void;
     let signalLocalReady!: () => void;
@@ -122,7 +131,7 @@ describe("Codex 通知来源独立轮询", () => {
       if (file === localFile) signalLocalReady();
       return result;
     });
-    const startup = startCodexNotificationBridge(() => window);
+    const startup = startCodexNotificationBridge(() => window, wsl);
     try {
       await localReady;
       await appendCompletion(localFile, "during-startup");
@@ -135,8 +144,8 @@ describe("Codex 通知来源独立轮询", () => {
   });
 
   it("桥接停止后，迟到的远端读取不能向新窗口转发旧事件", async () => {
-    const { remoteFile, send, window } = await createBridge();
-    await startCodexNotificationBridge(() => window);
+    const { remoteFile, send, window, wsl } = await createBridge();
+    await startCodexNotificationBridge(() => window, wsl);
     const originalStat = fs.stat.bind(fs);
     let unblock!: () => void;
     let blockNextRemote = true;

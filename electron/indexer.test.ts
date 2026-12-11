@@ -63,7 +63,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   };
 });
 
-import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
+import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
 import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
@@ -683,6 +683,62 @@ describe("electron/indexer Codex preview", () => {
       expect(getIndexedSummaries().find((item) => item.filePath === filePath)?.title).toBe("更新后的摘要");
     }, { timeout: 2_000 });
     expect(getIndexedSummaries()).not.toBe(first);
+  });
+
+  it("关闭启动时更新也保留已索引的 WSL 会话", () => {
+    const filePath = "\\\\wsl.localhost\\ExampleLinux\\home\\example\\.codex\\sessions\\rollout-example.jsonl";
+    (global as any).__indexer.index.files[filePath] = {
+      sig: { mtimeMs: 2, size: 1 },
+      summary: { providerId: "codex", id: "wsl-cached", title: "WSL cached", date: 2, filePath, dirKey: "/workspace/example" },
+    };
+    expect(getIndexedSummaries()).toEqual([expect.objectContaining({ id: "wsl-cached", filePath })]);
+  });
+
+  it("启动一个 WSL 终端后刷新各引擎，退出后不再周期访问该目录", async () => {
+    const wsl = await import("./wsl");
+    const gemini = await import("./agentSessions/gemini/discovery");
+    const antigravity = await import("./agentSessions/antigravity/discovery");
+    const grok = await import("./agentSessions/grok/discovery");
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "started-wsl", cwd: "/workspace/example" } },
+    ]);
+    const root = path.resolve(path.dirname(filePath), "../../..");
+    wslMockState.sessionRoots = [];
+    await startHistoryIndexer(() => null);
+    await vi.waitFor(() => expect(wsl.getSessionsRootCandidatesFastAsync).toHaveBeenLastCalledWith(false, expect.any(Function), false, undefined));
+    vi.mocked(wsl.getSessionsRootCandidatesFastAsync).mockResolvedValueOnce([
+      { path: root, exists: true, source: "wsl", kind: "unc", distro: "ExampleLinux" },
+    ]);
+    const isActive = vi.fn(() => true);
+    await refreshStartedWslHistory("ExampleLinux", isActive);
+    for (const discover of [
+      wsl.getSessionsRootCandidatesFastAsync, getClaudeRootCandidatesFastAsync, gemini.getGeminiRootCandidatesFastAsync,
+      antigravity.getAntigravityHistoryRootCandidatesAsync, grok.getGrokRootCandidatesFastAsync,
+    ]) expect(discover).toHaveBeenLastCalledWith(false, undefined, "ExampleLinux", isActive);
+    expect(getHistoryReconcileSnapshot().rootsByProvider.codex).toContain(root);
+    isActive.mockReturnValue(false);
+    expect(getHistoryReconcileSnapshot().rootsByProvider.codex).not.toContain(root);
+    await vi.waitFor(() => expect(getIndexedSummaries()).toEqual([expect.objectContaining({ id: "started-wsl" })]));
+  });
+
+  it("WSL 终端先退出时不会把迟到的目录发现结果入队", async () => {
+    const wsl = await import("./wsl");
+    const reconciler = await import("./historyReconciler");
+    const enqueue = vi.spyOn(reconciler, "requestHistoryFastRefresh");
+    let publish!: () => void;
+    const root = "//wsl.localhost/ExampleLinux/home/example/.codex/sessions";
+    vi.mocked(wsl.getSessionsRootCandidatesFastAsync).mockImplementationOnce(() => new Promise((resolve) => {
+      publish = () => resolve([{ path: root, exists: true, source: "wsl", kind: "unc", distro: "ExampleLinux" }]);
+    }));
+    const isActive = vi.fn(() => true);
+    const refresh = refreshStartedWslHistory("ExampleLinux", isActive);
+    await vi.waitFor(() => expect(publish).toBeTypeOf("function"));
+    isActive.mockReturnValue(false);
+    publish();
+    await refresh;
+    expect(enqueue).not.toHaveBeenCalledWith(expect.objectContaining({ sweepRoot: root }));
+    expect(getHistoryReconcileSnapshot().rootsByProvider.codex).not.toContain(root);
+    enqueue.mockRestore();
   });
 
   it("停止索引器前会完成异步缓存刷盘且不持久化消息正文", async () => {

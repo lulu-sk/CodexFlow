@@ -538,6 +538,8 @@ export class PTYManager {
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
     prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => () => string;
+    onWslStarted?: (id: string) => Promise<void> | void;
+    onWslStopped?: (id: string) => void;
   }): Promise<PtyOpenResult> {
     const distro = opts.distro || 'Ubuntu-22.04';
     const wslPath = opts.wslPath || '~';
@@ -679,7 +681,10 @@ export class PTYManager {
 
     proc.onExit((evt: { exitCode: number; signal?: number }) => {
       this.cleanupExitedSession(id, evt?.exitCode);
+      if (os.platform() === "win32" && termMode === "wsl") opts.onWslStopped?.(id);
     });
+    const wslInitialization = os.platform() === "win32" && termMode === "wsl" && opts.onWslStarted
+      ? Promise.resolve().then(() => opts.onWslStarted?.(id)).catch(() => undefined) : undefined;
 
     // Windows 原生终端等待前端绑定和首次 resize 稳定；WSL 在隔离宿主内独立门控。
     if (startupNotice || startupCmd) {
@@ -694,7 +699,8 @@ export class PTYManager {
           mode,
         });
       } else {
-        setImmediate(() => {
+        setImmediate(async () => {
+          if (wslInitialization) await wslInitialization;
           const p = this.sessions.get(id);
           if (!p) return;
           if (startupNotice) {
