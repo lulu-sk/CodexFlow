@@ -6,6 +6,7 @@ import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { getCodexRootsFastAsync, isUNCPath, uncToWsl, wslToUNC } from "./wsl";
+import { isWslSharePath } from "./wslAccessPolicy";
 import { codexHistoryCandidates, plainCodexHistoryPath } from "./codexHistoryStorage";
 
 type SqliteRunResult = { changes: number };
@@ -46,6 +47,7 @@ type CodexHomeWork = {
 
 type CleanupOptions = {
   repairMissingRollouts?: boolean;
+  includeWsl?: boolean;
 };
 
 export type CodexStateCleanupResult = {
@@ -252,10 +254,11 @@ function resolveConfiguredSqliteHomes(raw: string, codexHome: string, distro: st
 }
 
 /** 解析一个 Codex home 可能使用的 sqlite home 候选。 */
-function resolveSqliteHomes(codexHome: string, distro?: string): string[] {
+function resolveSqliteHomes(codexHome: string, distro: string | undefined, includeWsl: boolean): string[] {
   const configHomes = readSqliteHomesFromConfig(codexHome, distro);
   const envHomes = resolveConfiguredSqliteHomes(String(process.env.CODEX_SQLITE_HOME || ""), codexHome, distro, "env");
-  return uniqueStrings([...configHomes, ...envHomes, codexHome]).filter(isExistingDirectory);
+  return uniqueStrings([...configHomes, ...envHomes, codexHome])
+    .filter((home) => (includeWsl || !isWslSharePath(home)) && isExistingDirectory(home));
 }
 
 /** 创建用于精确匹配已删除 rollout 的 matcher。 */
@@ -300,9 +303,9 @@ function addHomeWorkForHistoryPath(map: Map<string, CodexHomeWork>, filePath: st
 }
 
 /** 获取当前机器上可快速确认的 Codex home。 */
-async function addKnownCodexHomes(map: Map<string, CodexHomeWork>): Promise<void> {
+async function addKnownCodexHomes(map: Map<string, CodexHomeWork>, includeWsl: boolean): Promise<void> {
   try {
-    const roots = await getCodexRootsFastAsync();
+    const roots = await getCodexRootsFastAsync(undefined, includeWsl);
     if (roots.windowsCodex && isExistingDirectory(roots.windowsCodex))
       upsertHomeWork(map, { codexHome: roots.windowsCodex, source: "windows" });
     for (const item of roots.wsl) {
@@ -383,10 +386,11 @@ function isPathUnderCodexSessions(rowPath: string, work: CodexHomeWork): boolean
 }
 
 /** 判断 rollout_path 对应文件是否可确认缺失。 */
-function isConfirmedMissingRollout(rowPath: string, work: CodexHomeWork): boolean {
+function isConfirmedMissingRollout(rowPath: string, work: CodexHomeWork, includeWsl = true): boolean {
   if (!isExistingDirectory(work.codexHome)) return false;
   if (!isPathUnderCodexSessions(rowPath, work)) return false;
   const accessCandidates = Array.from(equivalentPathKeys(rowPath, work.distro)).map(accessPathFromKey).flatMap(codexHistoryCandidates);
+  if (!includeWsl && accessCandidates.some(isWslSharePath)) return false;
   return accessCandidates.every((candidate) => {
     try { fs.statSync(candidate); return false; }
     catch (error) { return ["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code)); }
@@ -394,14 +398,14 @@ function isConfirmedMissingRollout(rowPath: string, work: CodexHomeWork): boolea
 }
 
 /** 判断 threads 行是否命中已删除文件或可安全补救的缺失文件。 */
-function shouldDeleteThreadRow(row: ThreadRow, work: CodexHomeWork, repairMissingRollouts: boolean): { delete: boolean; stale: boolean } {
+function shouldDeleteThreadRow(row: ThreadRow, work: CodexHomeWork, options: Required<CleanupOptions>): { delete: boolean; stale: boolean } {
   const rowPathKeys = equivalentPathKeys(plainCodexHistoryPath(row.rolloutPath), work.distro);
   const targetPathMatched = Array.from(rowPathKeys).some((key) => work.matcher.pathKeys.has(key));
   const targetIdMatched = work.matcher.ids.has(row.id.toLowerCase());
   if ((targetPathMatched || targetIdMatched) && isPathUnderCodexSessions(row.rolloutPath, work)
     && isConfirmedMissingRollout(row.rolloutPath, work))
     return { delete: true, stale: false };
-  if (repairMissingRollouts && isConfirmedMissingRollout(row.rolloutPath, work))
+  if (options.repairMissingRollouts && isConfirmedMissingRollout(row.rolloutPath, work, options.includeWsl))
     return { delete: true, stale: true };
   return { delete: false, stale: false };
 }
@@ -511,7 +515,7 @@ async function cleanupSqliteHome(Database: SqliteCtor, work: CodexHomeWork, sqli
       const deadIds: string[] = [];
       let staleCount = 0;
       for (const row of readThreadRows(db)) {
-        const decision = shouldDeleteThreadRow(row, work, options.repairMissingRollouts);
+        const decision = shouldDeleteThreadRow(row, work, options);
         if (!decision.delete) {
           retainedIds.add(row.id.toLowerCase());
           result.skippedRows++;
@@ -579,13 +583,14 @@ export async function cleanupCodexStateForDeletedHistoryFiles(filePaths: string[
 
   const normalizedOptions: Required<CleanupOptions> = {
     repairMissingRollouts: options?.repairMissingRollouts ?? false,
+    includeWsl: options?.includeWsl ?? true,
   };
   const works = new Map<string, CodexHomeWork>();
   for (const filePath of uniqueStrings(filePaths)) addHomeWorkForHistoryPath(works, filePath);
-  if (normalizedOptions.repairMissingRollouts) await addKnownCodexHomes(works);
+  if (normalizedOptions.repairMissingRollouts) await addKnownCodexHomes(works, normalizedOptions.includeWsl);
 
   for (const work of works.values()) {
-    const sqliteHomes = resolveSqliteHomes(work.codexHome, work.distro);
+    const sqliteHomes = resolveSqliteHomes(work.codexHome, work.distro, normalizedOptions.includeWsl);
     for (const sqliteHome of sqliteHomes)
       await cleanupSqliteHome(Database, work, sqliteHome, normalizedOptions, result);
   }
@@ -593,8 +598,9 @@ export async function cleanupCodexStateForDeletedHistoryFiles(filePaths: string[
 }
 
 /** 扫描已知 Codex home，自动修复已删除 rollout 文件留下的 sqlite 残留。 */
-export async function repairMissingCodexRolloutRows(): Promise<CodexStateCleanupResult> {
+export async function repairMissingCodexRolloutRows(includeWsl = true): Promise<CodexStateCleanupResult> {
   return cleanupCodexStateForDeletedHistoryFiles([], {
     repairMissingRollouts: true,
+    includeWsl,
   });
 }

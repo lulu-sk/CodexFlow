@@ -70,6 +70,7 @@ exit 0
 `;
 
 type GrokNotifySource = {
+  isActive?: () => boolean;
   filePath: string;
   offset: number;
   remainder: string;
@@ -219,7 +220,7 @@ async function ensureGrokNotificationForCandidate(candidate: SessionsRootCandida
 export async function ensureAllGrokNotifications(): Promise<void> {
   if (ensureInflight) return ensureInflight;
   ensureInflight = (async () => {
-    const candidates = await getGrokRootCandidatesFastAsync().catch((error) => {
+    const candidates = await getGrokRootCandidatesFastAsync(true, undefined, false).catch((error) => {
       logGrokNotification(`discover failed error=${String(error)}`);
       return [] as SessionsRootCandidate[];
     });
@@ -235,8 +236,8 @@ export async function ensureAllGrokNotifications(): Promise<void> {
 /**
  * 列出所有 Grok 通知 JSONL 文件。
  */
-async function listGrokNotifyFiles(): Promise<string[]> {
-  const candidates = await getGrokRootCandidatesFastAsync().catch((error) => {
+async function listGrokNotifyFiles(roots?: SessionsRootCandidate[]): Promise<string[]> {
+  const candidates = roots ?? await getGrokRootCandidatesFastAsync(true, undefined, false).catch((error) => {
     logGrokNotification(`discover notify sources failed error=${String(error)}`);
     return [] as SessionsRootCandidate[];
   });
@@ -253,17 +254,18 @@ async function listGrokNotifyFiles(): Promise<string[]> {
 /**
  * 同步通知源列表，并从文件末尾开始监听，避免重复弹出旧通知。
  */
-async function syncNotifySources(paths: string[], generation: number): Promise<void> {
+async function syncNotifySources(paths: string[], generation: number, isActive?: () => boolean): Promise<void> {
   if (generation !== notifyGeneration) return;
   const nextKeys = new Set(paths.map((item) => path.normalize(item).toLowerCase()));
-  for (const [key] of notifySources) {
-    if (!nextKeys.has(key)) notifySources.delete(key);
+  for (const [key, source] of notifySources) {
+    if (!isActive && !source.isActive && !nextKeys.has(key)) notifySources.delete(key);
   }
   for (const filePath of paths) {
     const key = path.normalize(filePath).toLowerCase();
-    if (notifySources.has(key)) continue;
+    if (notifySources.has(key) || isActive?.() === false) continue;
     const stat = await fsp.stat(filePath).catch(() => null);
-    notifySources.set(key, { filePath, offset: Number(stat?.size || 0), remainder: "" });
+    if (generation === notifyGeneration && isActive?.() !== false)
+      notifySources.set(key, { filePath, offset: Number(stat?.size || 0), remainder: "", isActive });
   }
 }
 
@@ -465,8 +467,12 @@ async function pollNotifyFiles(): Promise<void> {
   const generation = notifyGeneration;
   notifyPolling = true;
   try {
-    for (const source of notifySources.values()) {
+    for (const [key, source] of notifySources) {
       if (generation !== notifyGeneration) return;
+      if (source.isActive?.() === false) {
+        notifySources.delete(key);
+        continue;
+      }
       await pollNotifySource(source, generation).catch(() => {});
     }
   } finally {
@@ -477,14 +483,25 @@ async function pollNotifyFiles(): Promise<void> {
 /**
  * 启动 Grok 通知桥接；重复调用时仅刷新通知源。
  */
-export async function startGrokNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
+export async function startGrokNotificationBridge(
+  getWindow: () => BrowserWindow | null, wsl?: { roots: SessionsRootCandidate[]; isActive: () => boolean },
+): Promise<void> {
   const generation = notifyGeneration;
   notifyWindowGetter = getWindow;
   try {
-    await ensureAllGrokNotifications();
-    const paths = await listGrokNotifyFiles();
+    if (wsl) {
+      for (const root of wsl.roots) {
+        if (!wsl.isActive()) return;
+        try { await ensureGrokNotificationForCandidate(root); } catch (error) {
+          logGrokNotification(`ensure failed root=${JSON.stringify(root.path)} error=${String(error)}`);
+        }
+      }
+    } else {
+      await ensureAllGrokNotifications();
+    }
+    const paths = await listGrokNotifyFiles(wsl?.roots);
     if (generation !== notifyGeneration) return;
-    await syncNotifySources(paths, generation);
+    await syncNotifySources(paths, generation, wsl?.isActive);
     if (notifyTimer) return;
     notifyTimer = setInterval(() => { void pollNotifyFiles(); }, GROK_NOTIFY_POLL_INTERVAL_MS);
     logGrokNotification(`bridge started sources=${notifySources.size} paths=${paths.length}`);

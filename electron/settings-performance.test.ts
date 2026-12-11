@@ -5,10 +5,18 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { shouldDiscoverWslRoots } from "./wslAccessPolicy";
+import type { AppSettings } from "./settings";
 
-const probes = vi.hoisted(() => ({ sync: vi.fn(() => []), async: vi.fn(), pwsh: vi.fn(async () => true), getPath: vi.fn() }));
+const probes = vi.hoisted(() => ({
+  sync: vi.fn(),
+  async: vi.fn(),
+  roots: vi.fn(async (_includeWsl: boolean) => []),
+  pwsh: vi.fn(async () => true),
+  getPath: vi.fn(),
+}));
 vi.mock("electron", () => ({ app: { getPath: probes.getPath } }));
-vi.mock("./wsl.js", () => ({ listDistros: probes.sync, listDistrosAsync: probes.async }));
+vi.mock("./wsl.js", () => ({ listDistros: probes.sync, listDistrosAsync: probes.async, getSessionsRootsFastAsync: probes.roots }));
 vi.mock("./shells.js", async (original) => ({ ...await original<typeof import("./shells")>(), hasPwsh: probes.pwsh }));
 
 let dir: string;
@@ -16,7 +24,9 @@ beforeEach(() => {
   vi.resetModules();
   probes.sync.mockClear();
   probes.async.mockReset();
-  probes.pwsh.mockClear();
+  probes.roots.mockClear();
+  probes.pwsh.mockReset();
+  probes.pwsh.mockResolvedValue(true);
   vi.spyOn(os, "platform").mockReturnValue("win32");
   dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-settings-perf-"));
   probes.getPath.mockReturnValue(dir);
@@ -26,59 +36,68 @@ afterEach(() => {
   fs.rmSync(dir, { recursive: true, force: true });
 });
 
-describe("设置读取不阻塞终端启动", () => {
-  it("WSL 探测未完成时立即返回已保存环境，并合并并发探测", async () => {
-    let finish!: (value: unknown[]) => void;
-    probes.async.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ terminal: "pwsh", distro: "ExampleLinux" }), "utf8");
-    const { getSettings } = await import("./settings");
-    expect(getSettings()).toMatchObject({ terminal: "pwsh", distro: "ExampleLinux" });
-    getSettings();
+describe("读取和初始化设置时按需发现 WSL", () => {
+  it.each([true, false])("首次运行使用可用的 Windows 终端（有 PowerShell 7=%s）", async (available) => {
+    probes.pwsh.mockResolvedValue(available);
+    const { ensureFirstRunTerminalSelection, getSettings, updateSettings } = await import("./settings");
+    const terminal = available ? "pwsh" : "windows";
+    expect((await ensureFirstRunTerminalSelection()).terminal).toBe(terminal);
+    expect(getSettings().providers?.env?.grok.terminal).toBe(terminal);
+    expect(updateSettings({ locale: "en" }).terminal).toBe(terminal);
     expect(probes.sync).not.toHaveBeenCalled();
-    expect(probes.async).toHaveBeenCalledTimes(1);
-    finish([{ name: "ExampleLinux", isDefault: true }]);
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(getSettings().distro).toBe("ExampleLinux");
-    expect(probes.async).toHaveBeenCalledTimes(1);
+    expect(probes.async).not.toHaveBeenCalled();
   });
 
-  it("缓存过期后后台刷新，暂时失败时保留上次成功的发行版", async () => {
-    const now = vi.spyOn(Date, "now").mockReturnValue(100_000);
-    probes.async.mockResolvedValueOnce([{ name: "ExampleLinux", isDefault: true }]);
-    const { getSettings } = await import("./settings");
-    getSettings();
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(getSettings().distro).toBe("ExampleLinux");
-    now.mockReturnValue(131_000);
-    probes.async.mockRejectedValueOnce(new Error("temporary failure"));
-    expect(getSettings().distro).toBe("ExampleLinux");
-    await new Promise((resolve) => setTimeout(resolve, 0));
-    expect(getSettings().distro).toBe("ExampleLinux");
-    expect(probes.async).toHaveBeenCalledTimes(2);
-    expect(probes.sync).not.toHaveBeenCalled();
-  });
-
-  it.each([true, false])("首次选择环境等待探测结果（有 WSL=%s），不误选终端", async (available) => {
-    let finish!: (value: unknown[]) => void;
-    probes.async.mockImplementation(() => new Promise((resolve) => { finish = resolve; }));
-    const { ensureFirstRunTerminalSelection } = await import("./settings");
-    const pending = ensureFirstRunTerminalSelection();
-    expect(probes.pwsh).not.toHaveBeenCalled();
-    expect(fs.existsSync(path.join(dir, "settings.json"))).toBe(false);
-    finish(available ? [{ name: "Ubuntu-Example", isDefault: true }] : []);
-    expect((await pending).terminal).toBe(available ? "wsl" : "pwsh");
-    expect(probes.sync).not.toHaveBeenCalled();
-  });
-
-  it("已有引擎环境时保持原选择，后台探测不能改写配置文件", async () => {
-    probes.async.mockResolvedValue([{ name: "Ubuntu-Example", isDefault: true }]);
-    const original = JSON.stringify({ providers: { env: { codex: { terminal: "cmd", distro: "CustomLinux" } } } });
+  it.each(["cmd", "wsl"])("保留已保存的引擎环境 %s 和发行版", async (terminal) => {
+    const original = JSON.stringify({ providers: { env: { codex: { terminal, distro: "CustomLinux" } } } });
     const file = path.join(dir, "settings.json");
     fs.writeFileSync(file, original, "utf8");
     const { ensureFirstRunTerminalSelection } = await import("./settings");
-    expect((await ensureFirstRunTerminalSelection()).terminal).toBe("cmd");
-    await new Promise((resolve) => setTimeout(resolve, 0));
+    expect(await ensureFirstRunTerminalSelection()).toMatchObject({ terminal, distro: "CustomLinux" });
     expect(fs.readFileSync(file, "utf8")).toBe(original);
     expect(probes.pwsh).not.toHaveBeenCalled();
+    expect(probes.async).not.toHaveBeenCalled();
+  });
+
+  it.each<[Partial<AppSettings>, boolean]>([
+    [{ terminal: "windows" }, false],
+    [{ terminal: "wsl" }, false],
+    [{ terminal: "cmd", providers: { activeId: "codex", items: [], env: { grok: { terminal: "wsl", distro: "ExampleLinux" } } } }, false],
+    [{ terminal: "pwsh", history: { includeWslRoots: true } }, true],
+    [{ terminal: "pwsh", historyRoot: "//wsl.localhost/ExampleLinux/home/example/sessions" }, false],
+    [{ terminal: "wsl", wsl: { autoStartPolicy: "lazy" } }, false],
+    [{ terminal: "pwsh", wsl: { autoStartPolicy: "eager" } }, true],
+    [{ terminal: "pwsh", history: { includeWslRoots: false }, wsl: { autoStartPolicy: "eager" } }, false],
+  ])("按设置决定是否发现 WSL 历史目录 %j", (config, includeWsl) => {
+    expect(shouldDiscoverWslRoots(config)).toBe(includeWsl);
+  });
+
+  it("自动填充历史路径时只查本机目录，开启 WSL 历史也不持久化 WSL 路径", async () => {
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({
+      terminal: "pwsh", history: { includeWslRoots: true }, historyRoot: path.join(dir, "missing"),
+    }), "utf8");
+    const { ensureSettingsAutodetect } = await import("./settings");
+    await ensureSettingsAutodetect();
+    expect(probes.roots).toHaveBeenCalledOnce();
+    expect(probes.roots).toHaveBeenCalledWith(false);
+  });
+
+  it("初始化保留旧版 WSL 历史路径，跳过自动探测", async () => {
+    const historyRoot = "//wsl.localhost/ExampleLinux/home/example/sessions";
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ historyRoot }), "utf8");
+    const { ensureSettingsAutodetect } = await import("./settings");
+    expect((await ensureSettingsAutodetect()).historyRoot).toBe(historyRoot);
+    expect(probes.roots).not.toHaveBeenCalled();
+  });
+
+  it("回答历史提示及切换启动时更新互不覆盖，旧 eager 可以手动关闭", async () => {
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ wsl: { autoStartPolicy: "eager" } }), "utf8");
+    const { getSettings, updateSettings } = await import("./settings");
+    expect(getSettings().history?.includeWslRoots).toBe(true);
+    updateSettings({ history: { wslStartupPromptAnswered: true } });
+    expect(updateSettings({ history: { includeWslRoots: false } }).history).toEqual({
+      includeWslRoots: false, wslStartupPromptAnswered: true,
+    });
+    expect(shouldDiscoverWslRoots(getSettings())).toBe(false);
   });
 });

@@ -5,13 +5,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
 import os from 'node:os';
-import { getSessionsRootsFastAsync, listDistrosAsync } from './wsl.js';
+import { getSessionsRootsFastAsync } from './wsl.js';
+import { isWslSharePath } from './wslAccessPolicy.js';
 import { hasPwsh, normalizeTerminal, type TerminalMode } from './shells.js';
 import { getOnboardingState } from './onboarding';
 import { BUILT_IN_AGENT_PROVIDER_IDS, getYoloPresetStartupCmd, isYoloPresetEnabled } from './providers/yolo-presets';
 import type { TerminalThemeId } from '@/types/terminal-theme';
 import type { MessageSendShortcut } from '@/types/host';
-import type { DistroInfo } from './wsl';
 import {
   DEFAULT_TERMINAL_CAPABILITIES,
   normalizeTerminalCapabilitySettings,
@@ -201,6 +201,10 @@ export type AppSettings = {
   gitWorktree?: GitWorktreeSettings;
   /** 默认 IDE 打开策略（用于“文件定位跳转”链路）。 */
   ideOpen?: IdeOpenSettings;
+  /** 启动时更新 WSL 会话，以及是否已经回答过历史列表的提示。 */
+  history?: { includeWslRoots?: boolean; wslStartupPromptAnswered?: boolean };
+  /** 兼容已保存的 WSL 自动启动偏好。 */
+  wsl?: { autoStartPolicy?: 'lazy' | 'eager' };
 };
 
 function getStorePath() {
@@ -236,10 +240,6 @@ export function hasSavedRuntimeEnvSelection(): boolean {
 }
 
 const DEFAULT_WSL_DISTRO = 'Ubuntu-24.04';
-const DISTRO_CACHE_TTL_MS = 30_000;
-let cachedDistros: DistroInfo[] | null = null;
-let cachedDistrosAt = 0;
-let pendingDistros: Promise<void> | null = null;
 let cachedTerminalCapabilitySettings: Required<TerminalCapabilitySettings> = {
   ...DEFAULT_TERMINAL_CAPABILITIES,
 };
@@ -541,53 +541,9 @@ function normalizeClaudeCodeSettings(raw: unknown): ClaudeCodeSettings {
   }
 }
 
-/** 读取最近的发行版列表并在后台刷新，避免读取设置时同步阻塞主进程。 */
-function loadDistroList(): DistroInfo[] {
-  if (os.platform() !== 'win32') return [];
-  if (!pendingDistros && (!cachedDistros || Date.now() - cachedDistrosAt >= DISTRO_CACHE_TTL_MS)) {
-    pendingDistros = listDistrosAsync((error) => { throw error; })
-      .then((list) => { cachedDistros = Array.isArray(list) ? list : []; })
-      .catch(() => { cachedDistros ??= []; })
-      .finally(() => {
-        cachedDistrosAt = Date.now();
-        pendingDistros = null;
-      });
-  }
-  return cachedDistros ?? [];
-}
-
-function pickPreferredDistro(preferred: unknown, distros: DistroInfo[]): string {
-  const normalized = typeof preferred === 'string' ? preferred.trim() : '';
-  if (normalized) {
-    const hit = distros.find((d) => d.name.toLowerCase() === normalized.toLowerCase());
-    if (hit?.name) return hit.name;
-  }
-  // 优先选择 Ubuntu 系列（满足“优先考虑 Ubuntu”的策略）
-  try {
-    const ubuntuList = distros.filter((d) => /ubuntu/i.test(d.name));
-    if (ubuntuList.length > 0) {
-      const def = ubuntuList.find((d) => d.isDefault && d.name);
-      if (def?.name) return def.name;
-      // 若无默认，按版本号从高到低排序（Ubuntu-24.04 > Ubuntu-22.04 > Ubuntu）
-      const parseUbuntuVersion = (name: string): number => {
-        const m = name.match(/ubuntu[-_\s]?([0-9]{2})\.([0-9]{2})/i);
-        if (!m) return 0;
-        return Number(`${m[1].padStart(2, '0')}${m[2].padStart(2, '0')}`);
-      };
-      const sorted = ubuntuList
-        .map((d) => ({ d, v: parseUbuntuVersion(d.name) }))
-        .sort((a, b) => b.v - a.v);
-      const first = sorted[0]?.d?.name || ubuntuList[0]?.name;
-      if (first) return first;
-    }
-  } catch {}
-  const markedDefault = distros.find((d) => d.isDefault && d.name);
-  if (markedDefault?.name) return markedDefault.name;
-  const running = distros.find((d) => (d.state || '').toLowerCase() === 'running' && d.name);
-  if (running?.name) return running.name;
-  const first = distros.find((d) => !!d.name);
-  if (first?.name) return first.name;
-  return normalized || DEFAULT_WSL_DISTRO;
+/** 保留配置中的发行版，实际可用性由运行环境检查确认。 */
+function normalizeDistro(value: unknown): string {
+  return (typeof value === 'string' ? value.trim() : '') || DEFAULT_WSL_DISTRO;
 }
 
 /** 只有旧版已确认且已配置的内置引擎全部使用 YOLO，才继承为全局默认。 */
@@ -604,9 +560,9 @@ function resolveDefaultYoloForNewEngines(raw: Partial<AppSettings>): boolean | u
 /**
  * 将 providers 字段归一化为稳定结构，并对旧版本的 terminal/distro/codexCmd 做迁移映射。
  */
-function normalizeProviders(raw: Partial<AppSettings>, distros: DistroInfo[]): ProvidersSettings {
-  const legacyTerminal = normalizeTerminal((raw as any)?.terminal ?? 'wsl');
-  const legacyDistro = pickPreferredDistro((raw as any)?.distro, distros);
+function normalizeProviders(raw: AppSettings): ProvidersSettings {
+  const legacyTerminal = raw.terminal;
+  const legacyDistro = raw.distro;
   const legacyCodexCmd =
     typeof (raw as any)?.codexCmd === 'string' && String((raw as any).codexCmd).trim().length > 0
       ? String((raw as any).codexCmd).trim()
@@ -645,7 +601,7 @@ function normalizeProviders(raw: Partial<AppSettings>, distros: DistroInfo[]): P
     const key = String(id || '').trim();
     if (!key) continue;
     const t = normalizeTerminal((val as any)?.terminal ?? legacyTerminal);
-    const d = pickPreferredDistro((val as any)?.distro ?? legacyDistro, distros);
+    const d = normalizeDistro((val as any)?.distro ?? legacyDistro);
     env[key] = { terminal: t, distro: d };
   }
 
@@ -667,13 +623,12 @@ function normalizeProviders(raw: Partial<AppSettings>, distros: DistroInfo[]): P
   return { activeId, items, env };
 }
 
-function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroInfo[]): AppSettings {
-  const distros = preloadedDistros ?? loadDistroList();
+function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   const defaults: AppSettings = {
-    terminal: 'wsl',
+    terminal: os.platform() === 'win32' ? 'pwsh' : 'wsl',
     terminalTheme: DEFAULT_TERMINAL_THEME,
     terminalCapabilities: { ...DEFAULT_TERMINAL_CAPABILITIES },
-    distro: pickPreferredDistro('', distros),
+    distro: DEFAULT_WSL_DISTRO,
     // 渲染层会按“每标签独立 tmux 会话”包装该命令；默认仅保存基础命令
     codexCmd: 'codex',
     providers: {
@@ -741,13 +696,18 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
     }
   })();
   merged.codexErrorHandling = normalizeCodexErrorHandlingSettings((raw as any)?.codexErrorHandling);
-  merged.distro = pickPreferredDistro(merged.distro, distros);
+  merged.history = {
+    includeWslRoots: typeof raw.history?.includeWslRoots === 'boolean'
+      ? raw.history.includeWslRoots : raw.wsl?.autoStartPolicy === 'eager',
+    wslStartupPromptAnswered: raw.history?.wslStartupPromptAnswered === true,
+  };
+  merged.distro = normalizeDistro(merged.distro);
   merged.theme = normalizeTheme((raw as any)?.theme ?? merged.theme);
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
   merged.codexUltrafastMenu = typeof raw?.codexUltrafastMenu === 'boolean' ? raw.codexUltrafastMenu : undefined;
-  merged.providers = normalizeProviders(merged, distros);
+  merged.providers = normalizeProviders(merged);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);
   merged.confirmedStartupOptions = Array.isArray(raw?.confirmedStartupOptions)
     ? [...new Set(raw.confirmedStartupOptions.filter((id) => typeof id === 'string' && /^[a-z][a-zA-Z0-9]{0,63}$/.test(id)))]
@@ -759,31 +719,25 @@ function mergeWithDefaults(raw: Partial<AppSettings>, preloadedDistros?: DistroI
   try {
     const codexEnv = merged.providers?.env?.codex;
     if (codexEnv?.terminal) merged.terminal = normalizeTerminal(codexEnv.terminal);
-    if (codexEnv?.distro) merged.distro = pickPreferredDistro(codexEnv.distro, distros);
+    if (codexEnv?.distro) merged.distro = codexEnv.distro;
     const codexCmd = merged.providers?.items?.find((x) => x.id === 'codex')?.startupCmd;
     if (typeof codexCmd === 'string' && codexCmd.trim().length > 0) merged.codexCmd = codexCmd.trim();
   } catch {}
   return merged;
 }
 
-function defaultSettings(): AppSettings {
-  const distros = loadDistroList();
-  return mergeWithDefaults({}, distros);
-}
-
 export function getSettings(): AppSettings {
   try {
     const p = getStorePath();
-    const distros = loadDistroList();
     const parsed = fs.existsSync(p)
       ? JSON.parse(fs.readFileSync(p, 'utf8') || '{}') as Partial<AppSettings>
       : {};
-    const next = mergeWithDefaults(parsed, distros);
+    const next = mergeWithDefaults(parsed);
     cachedTerminalCapabilitySettings = normalizeTerminalCapabilitySettings(next.terminalCapabilities);
     cachedTerminalProxyEnabled = next.network?.terminalProxyEnabled !== false;
     return next;
   } catch (e) {
-    const next = defaultSettings();
+    const next = mergeWithDefaults({});
     cachedTerminalCapabilitySettings = normalizeTerminalCapabilitySettings(next.terminalCapabilities);
     cachedTerminalProxyEnabled = next.network?.terminalProxyEnabled !== false;
     return next;
@@ -806,8 +760,7 @@ export function getTerminalProxyEnabled(): boolean {
 
 export function updateSettings(partial: Partial<AppSettings>) {
   try {
-    const distros = loadDistroList();
-    const cur = mergeWithDefaults(getSettings(), distros);
+    const cur = getSettings();
     const mergedRaw: Partial<AppSettings> = Object.assign({}, cur, partial);
     // 对 terminalCapabilities 做浅层合并，避免只更新单个开关时重置另一个开关。
     try {
@@ -818,6 +771,8 @@ export function updateSettings(partial: Partial<AppSettings>) {
     } catch {}
     if (partial.claudeCode && typeof partial.claudeCode === "object")
       mergedRaw.claudeCode = { ...cur.claudeCode, ...partial.claudeCode };
+    if (partial.history && typeof partial.history === "object")
+      mergedRaw.history = { ...cur.history, ...partial.history };
     if (partial.confirmedStartupOptions !== undefined)
       mergedRaw.confirmedStartupOptions = [
         ...(cur.confirmedStartupOptions ?? []),
@@ -879,7 +834,7 @@ export function updateSettings(partial: Partial<AppSettings>) {
         };
       }
     } catch {}
-    const next = mergeWithDefaults(mergedRaw, distros);
+    const next = mergeWithDefaults(mergedRaw);
     fs.writeFileSync(getStorePath(), JSON.stringify(next, null, 2), 'utf8');
     cachedTerminalCapabilitySettings = normalizeTerminalCapabilitySettings(next.terminalCapabilities);
     cachedTerminalProxyEnabled = next.network?.terminalProxyEnabled !== false;
@@ -894,18 +849,18 @@ export function updateSettings(partial: Partial<AppSettings>) {
  * 优先顺序：
  *  1) 当前设置的 historyRoot（若存在）
  *  2) Windows 用户目录下 ~/.codex/sessions
- *  3) 每个 WSL 发行版的 $HOME/.codex/sessions（UNC）
+ * WSL 根目录由历史索引按设置发现，避免自动写入的路径反过来启用 WSL。
  */
 export async function ensureSettingsAutodetect(): Promise<AppSettings> {
   const cur = getSettings();
   const exists = (p?: string) => !!p && typeof p === 'string' && fs.existsSync(p);
-  if (exists(cur.historyRoot)) return cur;
+  if (isWslSharePath(cur.historyRoot) || exists(cur.historyRoot)) return cur;
 
   const candidates: string[] = [];
   try { candidates.push(path.join(os.homedir(), '.codex', 'sessions')); } catch {}
   try {
-    const roots = await getSessionsRootsFastAsync();
-    for (const r of roots) { if (r) candidates.push(r); }
+    const roots = await getSessionsRootsFastAsync(false);
+    for (const r of roots) { if (r && !isWslSharePath(r)) candidates.push(r); }
   } catch {}
 
   for (const c of candidates) {
@@ -917,8 +872,7 @@ export async function ensureSettingsAutodetect(): Promise<AppSettings> {
 /**
  * 首次运行时：自动选择终端环境（不提示安装）。
  * 规则：
- *  - 优先使用 WSL；在有多个发行版时优先 Ubuntu（版本高者优先）。
- *  - 若未检测到任何 WSL 发行版，则优先使用 PowerShell 7，否则使用 Windows PowerShell。
+ *  - Windows 上优先使用 PowerShell 7，否则使用 Windows PowerShell。
  *  - 仅在“首次无设置文件或设置缺失 terminal 字段”时写入；否则保持用户选择。
  */
 export async function ensureFirstRunTerminalSelection(): Promise<AppSettings> {
@@ -929,12 +883,10 @@ export async function ensureFirstRunTerminalSelection(): Promise<AppSettings> {
       return current;
     }
 
-    // 首次自动选择必须等探测完成，普通设置读取则继续使用内存结果。
-    await pendingDistros;
-    const distros = loadDistroList();
     if (os.platform() === 'win32') {
-      const terminal = distros.length > 0 ? 'wsl' : await hasPwsh() ? 'pwsh' : 'windows';
-      const distro = pickPreferredDistro('', distros);
+      const terminal = await hasPwsh() ? 'pwsh' : 'windows';
+      if (hasSavedRuntimeEnvSelection()) return getSettings();
+      const distro = current.distro;
       // 同步引擎环境，避免归一化时旧的默认值覆盖首次探测结果。
       const providers = current.providers!;
       return updateSettings({

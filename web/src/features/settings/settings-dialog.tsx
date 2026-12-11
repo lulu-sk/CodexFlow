@@ -187,6 +187,7 @@ export type SettingsDialogProps = {
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
+    includeWslHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
     codexUltrafastMenu: boolean;
@@ -214,6 +215,7 @@ export type SettingsDialogProps = {
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
+    includeWslHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
     codexUltrafastMenu: boolean;
@@ -636,6 +638,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }));
   const [defaultIde, setDefaultIde] = useState<IdeOpenPrefs>(() => normalizeIdeOpenPrefs(values.defaultIde));
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(!!values.claudeCodeReadAgentHistory);
+  const [includeWslHistory, setIncludeWslHistory] = useState(!!values.includeWslHistory);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(values.claudeCodeDisableNonessentialTraffic);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState(values.defaultYoloForNewEngines);
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState(values.codexUltrafastMenu);
@@ -800,6 +803,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setCodexAccount({ recordEnabled: !!values.codexAccount?.recordEnabled });
     setDefaultIde(normalizeIdeOpenPrefs(values.defaultIde));
     setClaudeCodeReadAgentHistory(!!values.claudeCodeReadAgentHistory);
+    setIncludeWslHistory(!!values.includeWslHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
@@ -1087,7 +1091,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   }, [open, installedFonts, currentPrimaryFont, values.terminalFontFamily]);
 
   useEffect(() => {
-    if (!open || activeSection !== "providers") return;
+    if (!open || activeSection !== "providers" || editingEnv.terminal !== "wsl") return;
     (async () => {
       try {
         const result: any = await (window.host as any).wsl?.listDistros?.();
@@ -1105,7 +1109,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         setAvailableDistros([]);
       }
     })();
-  }, [open, activeSection]);
+  }, [open, activeSection, editingEnv.terminal]);
 
   // 旧的纯名称枚举逻辑已移除（改为使用系统级元数据）
 
@@ -2928,6 +2932,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <h3 id="settings-storage-sessions" className="text-lg font-semibold">{t("settings:dataStorage.sessionFiles")}</h3>
               </CardHeader>
               <div className="space-y-4 p-4">
+                {/^win/i.test(navigator.platform) && (
+                  <label className="flex items-start gap-2 text-sm">
+                    <input type="checkbox" className="mt-1" checked={includeWslHistory} onChange={(event) => setIncludeWslHistory(event.target.checked)} />
+                    <span>
+                      <span className="block font-semibold">{t("settings:historyCleanup.includeWsl")}</span>
+                      <span className="text-[var(--cf-text-secondary)]">{t("settings:historyCleanup.includeWslDesc")}</span>
+                    </span>
+                  </label>
+                )}
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="min-w-0 flex-1 basis-64 space-y-1">
                     <h4 className="text-sm font-semibold">{t("settings:historyCleanup.label")}</h4>
@@ -3295,6 +3308,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	    triggerDarkIconPicker,
 	    getProviderItem,
 	    claudeCodeReadAgentHistory,
+	    includeWslHistory,
       claudeCodeDisableNonessentialTraffic,
       defaultYoloForNewEngines,
       codexUltrafastMenu,
@@ -3474,6 +3488,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        terminalTheme,
                           terminalCapabilities,
 	                        claudeCodeReadAgentHistory,
+	                        includeWslHistory,
                           claudeCodeDisableNonessentialTraffic,
                           defaultYoloForNewEngines,
                           codexUltrafastMenu,

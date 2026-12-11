@@ -18,12 +18,16 @@ import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript
 import * as codexRelations from "./codexSessionRelations";
 import { detachHistoryPath } from "./historyFastDelete";
 import { plainCodexHistoryPath } from "./codexHistoryStorage";
+import * as historyStorage from "./codexHistoryStorage";
+import { execInWslAsync } from "./wsl";
+import { isWslSharePath } from "./wslAccessPolicy";
 
 const state = vi.hoisted(() => ({ root: "", home: require("node:fs").mkdtempSync(require("node:path").join(require("node:os").tmpdir(), "codexflow-compressed-")) }));
 vi.mock("electron", () => ({ app: { getPath: () => state.home } }));
 vi.mock("./wsl", async (original) => ({
   ...await original<typeof import("./wsl")>(),
   getSessionsRootsFastAsync: vi.fn(async () => [state.root]),
+  execInWslAsync: vi.fn(),
 }));
 
 const THREAD = "11111111-1111-4111-8111-111111111111";
@@ -67,7 +71,7 @@ async function readStream(stream: NodeJS.ReadableStream): Promise<Buffer> {
 }
 
 /** 执行主进程的真实批量删除函数，隔离窗口和状态库收尾，仅操作测试临时文件。 */
-async function loadBatchDelete() {
+async function loadBatchDelete(overrides: Record<string, unknown> = {}) {
   const source = await fsp.readFile(path.join(originalCwd, "electron", "main.ts"), "utf8");
   const ast = ts.createSourceFile("main.ts", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
   const declaration = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "trashHistoryFilesMany");
@@ -75,12 +79,12 @@ async function loadBatchDelete() {
   const context = {
     ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, resolveAntigravityAnchor, deleteAntigravityConversation: vi.fn(), detachHistoryPath,
     ensureHistoryIndexLoaded: async () => {}, isCodexRelationIndexReady,
-    getIndexedCodexSessionRecords, collectCodexSessionRecords: async () => [],
-    codexSessionPathKey: (value: string) => value.trim().replace(/\\/g, "/").toLowerCase(),
+    getIndexedCodexSessionRecords, collectCodexSessionRecords: async () => [], isWslSharePath,
     getHistoryDeleteQueueDirectory: () => path.join(state.home, "delete-queue"),
     removeFromIndexMany: vi.fn(), enqueueHistoryDeleteMetadataCleanup: vi.fn(),
     BrowserWindow: { getFocusedWindow: () => null }, enqueueHistoryDeleteCleanup: vi.fn(),
     cleanupCodexStateForDeletedPathsSafely: async () => {},
+    ...overrides,
   };
   const compiled = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   return new Function(...Object.keys(context), `${compiled}\nreturn trashHistoryFilesMany;`)(...Object.values(context)) as (paths: string[]) => Promise<any>;
@@ -442,5 +446,52 @@ describe("Codex 压缩历史完整链路", () => {
     const archiveRecords = await collectCodexSessionRecords("archived");
     expect(archiveRecords.map((item) => item.id)).toEqual([FORK]);
     expect(findCodexExternalReferenceIds(items, [...indexed, ...archiveRecords])).toEqual([FORK]);
+  });
+
+  it("显式删除 WSL 父会话时拒绝未索引的活跃派生引用及不完整扫描", async () => {
+    const bytes = jsonl([header(), message("保留派生会话的原始历史")]);
+    const parent = await writeRollout(bytes);
+    await reconcileIndexedHistoryFile(parent, "codex");
+    const wslRoot = "//wsl.localhost/ExampleLinux/home/example/.codex/sessions/2026/01/02";
+    const wslParent = `${wslRoot}/${path.basename(parent)}`;
+    const indexed = getIndexedCodexSessionRecords().map((record) => ({ ...record, filePath: wslParent }));
+    const fork = await writeRollout(jsonl([header(FORK, {
+      history_base: { thread_id: THREAD, end_ordinal_exclusive: 2, end_byte_offset: bytes.length },
+    })]), FORK);
+    expect(indexed.map(({ id }) => id)).toEqual([THREAD]);
+    expect(await fsp.stat(fork)).toBeDefined();
+    const wslHome = "//wsl.localhost/ExampleLinux/home/example/.codex";
+    vi.mocked(execInWslAsync).mockResolvedValueOnce(wslHome);
+    /** 只把假发行版的磁盘调用转给当前用例的临时目录。 */
+    const localPath = (value: string) => {
+      const key = String(value).replace(/\\/g, "/");
+      return key.startsWith(wslHome) ? path.join(state.home, key.slice(wslHome.length)) : value;
+    };
+    const stat = fsp.stat.bind(fsp);
+    const readdir = fsp.readdir.bind(fsp);
+    const open = historyStorage.openCodexHistorySource;
+    const restore = [
+      vi.spyOn(fsp, "stat").mockImplementation((file, ...options) => Reflect.apply(stat, fsp, [localPath(String(file)), ...options])),
+      vi.spyOn(fsp, "readdir").mockImplementation((file, ...options) => Reflect.apply(readdir, fsp, [localPath(String(file)), ...options])),
+      vi.spyOn(historyStorage, "openCodexHistorySource").mockImplementation(async (file) => {
+        const source = await open(localPath(file));
+        return Object.defineProperty(source, "filePath", { value: file });
+      }),
+    ];
+    const collectWslCodexDeletionRecords = vi.fn(codexRelations.collectWslCodexDeletionRecords);
+    const detachHistoryPath = vi.fn();
+    const remove = await loadBatchDelete({
+      getIndexedCodexSessionRecords: () => indexed, collectWslCodexDeletionRecords, detachHistoryPath,
+    });
+    try {
+      expect(await remove([wslParent])).toMatchObject({ ok: false, code: "external_references" });
+      expect(collectWslCodexDeletionRecords).toHaveBeenCalledWith([wslParent]);
+      expect(execInWslAsync).toHaveBeenCalledWith("ExampleLinux", expect.any(String));
+      vi.mocked(execInWslAsync).mockResolvedValueOnce(null);
+      expect(await remove([wslParent])).toMatchObject({ ok: false, code: "reference_scan_incomplete" });
+      expect(detachHistoryPath).not.toHaveBeenCalled();
+    } finally {
+      for (const mock of restore) mock.mockRestore();
+    }
   });
 });

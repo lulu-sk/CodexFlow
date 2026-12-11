@@ -6,7 +6,6 @@ import path from "node:path";
 import os from "node:os";
 import { BrowserWindow } from "electron";
 import { perfLogger } from "../log";
-import { getCodexRootsFastAsync } from "../wsl";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 import { getCodexNotifyStateDecision, type CodexNotifyStateDecision, type CodexNotifyStateEntry } from "./notifyState";
 
@@ -42,6 +41,7 @@ type CodexNotifySource = {
   offset: number;
   remainder: string;
   polling?: boolean;
+  isActive?: () => boolean;
 };
 
 type CodexNotifyPayload = {
@@ -86,71 +86,25 @@ function logCodexNotification(message: string): void {
 }
 
 /**
- * 中文说明：去重通知文件路径（大小写不敏感）。
+ * 添加通知源，保留已经开始读取的来源偏移。
  */
-function dedupePaths(paths: string[]): string[] {
-  const seen = new Set<string>();
-  const out: string[] = [];
-  for (const raw of paths) {
-    const p = String(raw || "").trim();
-    if (!p) continue;
-    const key = p.replace(/\\/g, "/").toLowerCase();
-    if (!key || seen.has(key)) continue;
-    seen.add(key);
-    out.push(p);
-  }
-  return out;
-}
-
-/**
- * 中文说明：列出需要监听的 Codex notify 文件路径（Windows + WSL UNC）。
- */
-async function listCodexNotifyFiles(): Promise<string[]> {
-  try {
-    const roots = await getCodexRootsFastAsync();
-    const candidates: string[] = [];
-    if (roots?.windowsCodex) {
-      candidates.push(...[CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(roots.windowsCodex, name)));
-    }
-    for (const item of roots?.wsl || []) {
-      if (!item?.codexUNC) continue;
-      candidates.push(...[CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(item.codexUNC, name)));
-    }
-    return dedupePaths(candidates);
-  } catch (error) {
-    logCodexNotification(`list notify files failed: ${String(error)}`);
-    return [];
-  }
-}
-
-/**
- * 中文说明：同步通知源列表，保留已有读取偏移。
- */
-async function syncCodexNotifySources(paths: string[], generation = codexNotifyBridgeGeneration): Promise<void> {
+async function addCodexNotifySources(paths: string[], generation: number, isActive?: () => boolean): Promise<void> {
   if (generation !== codexNotifyBridgeGeneration) return;
-  const normalized = new Set<string>();
-  for (const p of paths) {
-    const key = String(p || "").replace(/\\/g, "/").toLowerCase();
-    if (key) normalized.add(key);
-  }
-
-  for (const [key, source] of Array.from(codexNotifySources.entries())) {
-    if (!normalized.has(key)) {
-      codexNotifySources.delete(key);
-      try { logCodexNotification(`notify source removed path=${source.filePath}`); } catch {}
-    }
-  }
-
   await Promise.all(paths.map(async (p) => {
     const key = String(p || "").replace(/\\/g, "/").toLowerCase();
-    if (!key || codexNotifySources.has(key)) return;
+    if (!key || isActive?.() === false) return;
+    const source = codexNotifySources.get(key);
+    if (source) {
+      source.isActive = isActive;
+      return;
+    }
     let offset = 0;
     try {
       const st = await fsp.stat(p);
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
-    if (generation !== codexNotifyBridgeGeneration) return;
-    codexNotifySources.set(key, { filePath: p, offset, remainder: "" });
+    if (generation !== codexNotifyBridgeGeneration || isActive?.() === false || codexNotifySources.has(key)) return;
+    codexNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
     try { logCodexNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -304,7 +258,8 @@ function buildCodexNotifyDispatch(entry: CodexNotifyEntry, now = Date.now(), sou
   const explicitAgent = completionKind === "agent" || hookEventName === "Stop";
   const isLegacyNotify = !hookEventName && !completionKind;
   const legacySubagentPreview = isLegacySubagentCompletionPreview(payload.preview);
-  const stateDecision = threadId && !isWslNotifySourcePath(sourcePath)
+  const externalWsl = payload.tabId.startsWith("wsl-external-");
+  const stateDecision = threadId && !externalWsl && !isWslNotifySourcePath(sourcePath)
     ? codexNotifyStateDecisionReader({ threadId, cwd, sqliteHome }, sourcePath)
     : {};
 
@@ -345,7 +300,7 @@ function buildCodexNotifyDispatch(entry: CodexNotifyEntry, now = Date.now(), sou
 async function readCodexNotifyEntries(source: CodexNotifySource): Promise<CodexNotifyEntry[]> {
   try {
     const st = await fsp.stat(source.filePath);
-    if (!st || !st.isFile || !st.isFile()) return [];
+    if (!st || !st.isFile || !st.isFile() || source.isActive?.() === false) return [];
     const size = typeof st.size === "number" ? st.size : 0;
     if (size < source.offset) {
       source.offset = 0;
@@ -366,6 +321,7 @@ async function readCodexNotifyEntries(source: CodexNotifySource): Promise<CodexN
     const buf = Buffer.alloc(length);
     let bytesRead = 0;
     try {
+      if (source.isActive?.() === false) return [];
       const result = await fd.read(buf, 0, length, start);
       bytesRead = result.bytesRead;
     } finally { try { await fd.close(); } catch {} }
@@ -394,7 +350,7 @@ function emitCodexNotify(entry: CodexNotifyEntry, sourcePath?: string): void {
   try {
     requestHistoryFastRefresh({
       providerId: "codex",
-      sourcePath,
+      sourcePath: entry.tabId?.startsWith("wsl-external-") ? undefined : sourcePath,
       threadId: entry.threadId,
       cwd: entry.cwd,
     });
@@ -420,7 +376,7 @@ function emitCodexNotify(entry: CodexNotifyEntry, sourcePath?: string): void {
 
 /** 独立读取单个通知来源；远端文件卡住时不阻塞其它来源，也不重复发起该来源的读取。 */
 async function pollCodexNotifySource(source: CodexNotifySource, generation: number): Promise<void> {
-  if (source.polling || generation !== codexNotifyBridgeGeneration) return;
+  if (source.polling || generation !== codexNotifyBridgeGeneration || source.isActive?.() === false) return;
   source.polling = true;
   try {
     const entries = await readCodexNotifyEntries(source);
@@ -438,13 +394,18 @@ async function pollCodexNotifySource(source: CodexNotifySource, generation: numb
 /** 并行轮询各通知来源，保证 Windows 通知不会被 WSL 文件访问拖住。 */
 async function pollCodexNotifyFiles(): Promise<void> {
   const generation = codexNotifyBridgeGeneration;
+  for (const [key, source] of codexNotifySources) {
+    if (source.isActive?.() === false) codexNotifySources.delete(key);
+  }
   await Promise.all(Array.from(codexNotifySources.values(), (source) => pollCodexNotifySource(source, generation)));
 }
 
 /**
  * 中文说明：启动 Codex 通知桥接（重复调用只刷新源列表）。
  */
-export async function startCodexNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
+export async function startCodexNotificationBridge(
+  getWindow: () => BrowserWindow | null, wsl?: { home: string; isActive: () => boolean },
+): Promise<void> {
   const generation = codexNotifyBridgeGeneration;
   const localPaths = [CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(os.homedir(), ".codex", name));
   codexNotifyWindowGetter = getWindow;
@@ -453,28 +414,11 @@ export async function startCodexNotificationBridge(getWindow: () => BrowserWindo
       void pollCodexNotifyFiles();
     }, CODEX_NOTIFY_POLL_INTERVAL_MS);
   }
-  // 本地来源不依赖 WSL 探测；先保留现有来源并建立本地偏移，避免启动期间漏收。
-  await syncCodexNotifySources(dedupePaths([
-    ...Array.from(codexNotifySources.values(), (source) => source.filePath),
-    ...localPaths,
-  ]), generation);
-  if (generation !== codexNotifyBridgeGeneration) return;
-  const paths = dedupePaths([...localPaths, ...await listCodexNotifyFiles()]);
-  if (generation !== codexNotifyBridgeGeneration) return;
-  await syncCodexNotifySources(paths, generation);
-  if (generation !== codexNotifyBridgeGeneration) return;
-  try {
-    const watchList = await Promise.all(paths.map(async (p) => {
-      try {
-        const st = await fsp.stat(p);
-        return `${p}${st.isFile() ? "" : " (missing)"}`;
-      } catch {
-        return `${p} (missing)`;
-      }
-    }));
-    if (generation !== codexNotifyBridgeGeneration) return;
-    logCodexNotification(`notify bridge watch=${watchList.join(" | ") || "none"}`);
-  } catch {}
+  const wslPaths = wsl ? [CODEX_NOTIFY_FILENAME, CODEX_START_NOTIFY_FILENAME].map((name) => path.join(wsl.home, name)) : [];
+  await Promise.all([
+    addCodexNotifySources(localPaths, generation),
+    addCodexNotifySources(wslPaths, generation, wsl?.isActive),
+  ]);
   try { logCodexNotification(`notify bridge started sources=${codexNotifySources.size}`); } catch {}
 }
 

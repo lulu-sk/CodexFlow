@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from "node:os";
+import settings from "../../settings";
+import { shouldDiscoverWslRoots } from "../../wslAccessPolicy";
 import path from "node:path";
 import { promises as fsp } from "node:fs";
 import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
@@ -81,7 +83,10 @@ async function shouldIncludeGrokSummary(summaryPath: string): Promise<boolean> {
 /**
  * 获取 Grok Build 会话根候选（Windows 本地与所有 WSL 发行版）。
  */
-export async function getGrokRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
+export async function getGrokRootCandidatesFastAsync(
+  probeExists = true, onWslFailure?: WslProbeFailure, wsl: boolean | string = shouldDiscoverWslRoots(settings.getSettings()),
+  isActive?: () => boolean,
+): Promise<SessionsRootCandidate[]> {
   const candidates: SessionsRootCandidate[] = [];
   const push = async (targetPath: string, source: "windows" | "wsl", kind: "local" | "unc", distro?: string) => {
     candidates.push({ path: targetPath, exists: probeExists ? await directoryExists(targetPath) : true, source, kind, distro });
@@ -96,9 +101,9 @@ export async function getGrokRootCandidatesFastAsync(probeExists = true, onWslFa
     await push(path.join(os.homedir(), ".grok", "sessions"), "windows", "local");
   } catch {}
 
-  if (os.platform() === "win32") {
+  if (os.platform() === "win32" && wsl && isActive?.() !== false) {
     try {
-      const distros = await listDistrosAsync(onWslFailure);
+      const distros = typeof wsl === "string" ? [{ name: wsl }] : await listDistrosAsync(onWslFailure);
       await Promise.all(distros.map(async (distro) => {
         const [configuredPath, defaultPath] = await Promise.all([
           getWslConfiguredGrokSessionsRoot(distro.name, onWslFailure),

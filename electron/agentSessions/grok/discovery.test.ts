@@ -11,7 +11,9 @@ const wslMocks = vi.hoisted(() => ({
 }));
 
 vi.mock("../../wsl", () => wslMocks);
+vi.mock("../../settings", () => ({ default: { getSettings: vi.fn() } }));
 
+import settings from "../../settings";
 import { discoverGrokSessionFiles, getGrokRootCandidatesFastAsync } from "./discovery";
 
 const originalGrokHome = process.env.GROK_HOME;
@@ -75,11 +77,25 @@ describe("discoverGrokSessionFiles", () => {
 });
 
 describe("getGrokRootCandidatesFastAsync", () => {
-  it("发现每个 WSL 发行版自身配置的 GROK_HOME 会话目录", async () => {
+  beforeEach(() => {
     vi.spyOn(os, "platform").mockReturnValue("win32");
+    vi.mocked(settings.getSettings).mockReturnValue({ terminal: "wsl", history: { includeWslRoots: true } } as ReturnType<typeof settings.getSettings>);
     wslMocks.listDistrosAsync.mockResolvedValue([
       { name: "TestDistro", state: "Running", version: 2, isDefault: true },
     ]);
+  });
+
+  it("只配置 Windows 时不查询 WSL 发行版或 GROK_HOME", async () => {
+    vi.mocked(settings.getSettings).mockReturnValue({ terminal: "pwsh" } as ReturnType<typeof settings.getSettings>);
+
+    const candidates = await getGrokRootCandidatesFastAsync(false);
+
+    expect(candidates.map((candidate) => candidate.source)).toEqual(["windows"]);
+    expect(wslMocks.listDistrosAsync).not.toHaveBeenCalled();
+    expect(wslMocks.execInWslAsync).not.toHaveBeenCalled();
+  });
+
+  it("发现每个 WSL 发行版自身配置的 GROK_HOME 会话目录", async () => {
     wslMocks.execInWslAsync.mockResolvedValue("/opt/grok-home");
 
     const candidates = await getGrokRootCandidatesFastAsync(false);
@@ -99,16 +115,19 @@ describe("getGrokRootCandidatesFastAsync", () => {
     ]));
   });
 
+  it("只刷新已经启动的发行版时不枚举其他发行版", async () => {
+    const roots = await getGrokRootCandidatesFastAsync(false, undefined, "TestDistro");
+    expect(roots.some((root) => root.distro === "TestDistro")).toBe(true);
+    expect(wslMocks.listDistrosAsync).not.toHaveBeenCalled();
+    expect(wslMocks.execInWslAsync).toHaveBeenCalledTimes(1);
+  });
+
   it.each([
     ["空值", ""],
     ["相对路径", "relative/grok-home"],
     ["含换行的路径", "/opt/grok-home\n/other"],
     ["含反斜杠的路径", "/opt/grok\\home"],
   ])("忽略%s形式的 WSL GROK_HOME", async (_label, configuredHome) => {
-    vi.spyOn(os, "platform").mockReturnValue("win32");
-    wslMocks.listDistrosAsync.mockResolvedValue([
-      { name: "TestDistro", state: "Running", version: 2, isDefault: true },
-    ]);
     wslMocks.execInWslAsync.mockResolvedValue(configuredHome);
 
     await getGrokRootCandidatesFastAsync(false);

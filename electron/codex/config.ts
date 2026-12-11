@@ -9,8 +9,8 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile } from "node:child_process";
 import { parse, type TomlTable } from "smol-toml";
 import { perfLogger } from "../log";
-import { getCodexRootsFastAsync, uncToWsl, execInWslAsync } from "../wsl";
-import { resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings } from "../providers/runtime";
+import { getDistroCodexUNCAsync, uncToWsl, execInWslAsync } from "../wsl";
+import { resolveProviderStartupCmdFromSettings } from "../providers/runtime";
 import type { AppSettings } from "../settings";
 
 const REQUIRED_NOTIFICATION = "agent-turn-complete";
@@ -58,7 +58,8 @@ const CODEX_NOTIFY_SH_SCRIPT = [
   "fi",
   "",
   "SCRIPT_DIR=$(CDPATH= cd -- \"$(dirname -- \"$0\")\" && pwd)",
-  "NOTIFY_PATH=\"${SCRIPT_DIR}/" + CODEX_NOTIFY_JSONL_FILENAME + "\"",
+  "NOTIFY_DIR=\"${CODEXFLOW_NOTIFY_DIR:-$SCRIPT_DIR}\"",
+  "NOTIFY_PATH=\"${NOTIFY_DIR}/" + CODEX_NOTIFY_JSONL_FILENAME + "\"",
   "TAB_ID=\"${" + CODEX_NOTIFY_ENV_TAB_ID + ":-}\"",
   "case \"$TAB_ID\" in *[![:space:]]*) ;; *) exit 0 ;; esac",
   "ENV_LABEL=\"${" + CODEX_NOTIFY_ENV_ENV_LABEL + ":-}\"",
@@ -119,6 +120,7 @@ const CODEX_NOTIFY_SH_SCRIPT = [
   "  PREVIEW_ESCAPED_WHITESPACE=\"false\"",
   "fi",
   "",
+  "mkdir -p -- \"$NOTIFY_DIR\" 2>/dev/null || exit 0",
   "if [ -f \"$NOTIFY_PATH\" ]; then",
   "  SIZE=$(wc -c < \"$NOTIFY_PATH\" 2>/dev/null || echo 0)",
   "  if [ \"${SIZE:-0}\" -gt \"" + String(CODEX_NOTIFY_FILE_MAX_BYTES) + "\" ]; then",
@@ -267,7 +269,7 @@ const CODEX_HOOK_JS_SCRIPT = [
   "",
   "function appendNotifyLine(payload) {",
   "  // 开始事件单独存放，避免共用配置的旧版程序将它误当作完成。",
-  "  const notifyPath = path.join(__dirname, payload.notificationKind === 'started' ? '" + CODEX_START_NOTIFY_JSONL_FILENAME + "' : '" + CODEX_NOTIFY_JSONL_FILENAME + "');",
+  "  const notifyPath = path.join(process.env.CODEXFLOW_NOTIFY_DIR || __dirname, payload.notificationKind === 'started' ? '" + CODEX_START_NOTIFY_JSONL_FILENAME + "' : '" + CODEX_NOTIFY_JSONL_FILENAME + "');",
   "  try {",
   "    if (fs.existsSync(notifyPath)) {",
   "      const stat = fs.statSync(notifyPath);",
@@ -1907,12 +1909,15 @@ function appendCodexLifecycleHookBlocks(
   return { updated: lines.join("\n"), changed };
 }
 
-async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Promise<boolean> {
+async function ensureNotificationsAtConfigTarget(
+  target: CodexConfigTarget, isActive: () => boolean = () => true,
+): Promise<boolean> {
   const configPath = target.path;
   const source = target.source;
-  if (!configPath)
+  if (!configPath || !isActive())
     return false;
   const support = await probeCodexCliHookSupport(target);
+  if (!isActive()) return false;
   let lockLease: CodexConfigLockLease | null = null;
   try {
     lockLease = await acquireCodexConfigLock(configPath);
@@ -1927,6 +1932,7 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
 
   try {
     for (let attempt = 0; attempt < CODEX_CONFIG_WRITE_MAX_ATTEMPTS; attempt++) {
+      if (!isActive()) return false;
       let snapshot: TextFileSnapshot;
       try {
         snapshot = await readTextFileSnapshot(configPath);
@@ -1934,25 +1940,31 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
         try { perfLogger.log(`[codex.config] read failed path=${configPath} source=${source || "n/a"} error=${String(error)}`); } catch {}
         return false;
       }
+      if (!isActive()) return false;
 
       const { normalized, newline, bom } = normalizeLineEndings(snapshot.content);
       let updated = normalized;
       let changed = false;
+      let notifyReady = false;
       let configMode = support.supportsStop ? "hooks" : "legacy";
       const installedSupport = support.supportsStop ? null : detectCodexFlowLifecycleHookSupport(updated);
       if (support.supportsStop || installedSupport?.supportsStop) {
         configMode = support.supportsStop ? "hooks" : "hooks-existing";
         const hookSpec = resolveCodexHookCommandSpec(configPath);
         const hookScriptReady = hookSpec ? await ensureCodexHookScript(hookSpec, source) : false;
+        notifyReady = hookScriptReady;
+        if (!isActive()) return false;
         const notifySpec = resolveCodexNotifyCommandSpec(configPath);
         const existingNotify = readCodexNotificationConfig(updated)?.notify;
         const legacyRuntime = Boolean(support.version && !support.supportsStop);
+        if (legacyRuntime) notifyReady = false;
         const managedNotify = Array.isArray(existingNotify) && existingNotify.some((arg) =>
           typeof arg === "string" && [CODEX_NOTIFY_SH_FILENAME, CODEX_NOTIFY_PS1_FILENAME].includes(path.win32.basename(arg)));
         const guardedNotify = managedNotify && existingNotify.includes(CODEX_NOTIFY_LEGACY_ARG);
         // 旧回调只供旧版会话使用，新旧实例共用配置时保留同一份回调。
         if (guardedNotify || (legacyRuntime && (existingNotify === undefined || managedNotify))) {
           if (notifySpec && await ensureCodexNotifyScript(notifySpec, source)) {
+            if (legacyRuntime) notifyReady = true;
             const result = updateRootNotifyCommand(updated, [...notifySpec.commandArgv, CODEX_NOTIFY_LEGACY_ARG]);
             updated = result.updated;
             changed = changed || result.changed;
@@ -1973,6 +1985,7 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
       } else {
         const notifySpec = resolveCodexNotifyCommandSpec(configPath);
         const notifyScriptReady = notifySpec ? await ensureCodexNotifyScript(notifySpec, source) : false;
+        notifyReady = notifyScriptReady;
         const tuiResult = updateNotificationsSection(updated);
         updated = tuiResult.updated;
         changed = changed || tuiResult.changed;
@@ -1983,27 +1996,28 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
         }
       }
       if (!changed && snapshot.existed)
-        return false;
+        return notifyReady;
 
       let finalContent = updated;
       if (!finalContent.endsWith("\n"))
         finalContent += "\n";
       const serialized = bom + (newline === "\r\n" ? finalContent.replace(/\n/g, "\r\n") : finalContent);
       if (snapshot.existed && serialized === snapshot.content)
-        return false;
+        return notifyReady;
       if (!readCodexNotificationConfig(finalContent)) {
         try { perfLogger.log(`[codex.config] skip invalid TOML update path=${configPath} source=${source || "n/a"}`); } catch {}
         return false;
       }
 
       try {
+        if (!isActive()) return false;
         const writeResult = await replaceTextFileAtomically(configPath, serialized, snapshot);
         if (writeResult === "conflict")
           continue;
         try {
           perfLogger.log(`[codex.config] ensure notifications path=${configPath} source=${source || "n/a"} mode=${configMode} version=${support.version || "n/a"} changed=1`);
         } catch {}
-        return true;
+        return notifyReady;
       } catch (error) {
         try { perfLogger.log(`[codex.config] write failed path=${configPath} source=${source || "n/a"} error=${String(error)}`); } catch {}
         return false;
@@ -2016,67 +2030,40 @@ async function ensureNotificationsAtConfigTarget(target: CodexConfigTarget): Pro
   }
 }
 
-// 同一进程中的相同维护请求直接复用，避免重复枚举和修改同一目标。
+/** 在已经启动的发行版里配置 Codex 通知，返回通知文件所在目录。 */
+export async function ensureStartedWslCodexNotifications(
+  distro: string, startupCmd: string, isActive: () => boolean,
+): Promise<string> {
+  if (!isActive()) return "";
+  const home = await getDistroCodexUNCAsync(distro);
+  if (home && isActive()) {
+    const ready = await ensureNotificationsAtConfigTarget({
+      path: path.join(home, "config.toml"), source: `wsl:${distro}`, runtime: "wsl", distro, startupCmd,
+    }, isActive);
+    if (ready) return home;
+  }
+  return "";
+}
+
+// 同一进程中的本地维护请求直接复用，避免重复写入配置。
 let inflight: Promise<void> | null = null;
 
 export async function ensureAllCodexNotifications(): Promise<void> {
   if (inflight) return inflight;
   inflight = (async () => {
-    const configTargets = new Map<string, CodexConfigTarget>();
     let codexStartupCmd = "codex";
-    let codexRuntime: "windows" | "wsl" | "unknown" = process.platform === "win32" ? "windows" : "unknown";
-    let codexDistro: string | undefined;
     try {
       const settingsMod = await import("../settings");
       const cfg = settingsMod.getSettings() as AppSettings;
       codexStartupCmd = resolveProviderStartupCmdFromSettings(cfg, "codex") || "codex";
-      const env = resolveProviderRuntimeEnvFromSettings(cfg, "codex");
-      codexRuntime = env.terminal === "wsl" ? "wsl" : "windows";
-      codexDistro = env.distro;
-    } catch {}
-
-    const register = (dir: string | undefined, source: string, runtime: "windows" | "wsl" | "unknown", distro?: string) => {
-      if (!dir) return;
-      const configPath = path.join(dir, "config.toml");
-      const key = configPath.replace(/\\/g, "/").toLowerCase();
-      if (!configTargets.has(key)) {
-        configTargets.set(key, {
-          path: configPath,
-          source,
-          runtime,
-          distro,
-          startupCmd: codexStartupCmd,
-        });
-      }
-    };
-
-    try {
-      const windowsDir = path.join(os.homedir(), ".codex");
-      register(windowsDir, "windows", "windows");
     } catch {}
 
     try {
-      const roots = await getCodexRootsFastAsync();
-      if (roots?.windowsCodex) register(roots.windowsCodex, "windows", "windows");
-      for (const item of roots?.wsl || []) {
-        if (item.codexUNC) register(item.codexUNC, `wsl:${item.distro || "unknown"}`, "wsl", item.distro);
-      }
-    } catch (error) {
-      try { perfLogger.log(`[codex.config] enumerate codex roots failed: ${String(error)}`); } catch {}
-    }
-
-    // 中文说明：若用户当前 Codex 运行环境与枚举根目录匹配，优先使用用户设置中的 distro/runtime。
-    for (const target of configTargets.values()) {
-      if (target.source === "windows" && codexRuntime === "windows") target.startupCmd = codexStartupCmd;
-      if (target.runtime === "wsl" && codexRuntime === "wsl") {
-        target.startupCmd = codexStartupCmd;
-        if (!target.distro) target.distro = codexDistro;
-      }
-    }
-
-    for (const target of configTargets.values()) {
-      try { await ensureNotificationsAtConfigTarget(target); } catch {}
-    }
+      await ensureNotificationsAtConfigTarget({
+        path: path.join(os.homedir(), ".codex", "config.toml"),
+        source: "windows", runtime: "windows", startupCmd: codexStartupCmd,
+      });
+    } catch {}
   })().finally(() => { inflight = null; });
   return inflight;
 }

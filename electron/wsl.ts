@@ -81,6 +81,8 @@ type ExecFilePromiseOptions = {
   windowsHide?: boolean;
   /** stdout/stderr 缓冲区上限。 */
   maxBuffer?: number;
+  /** 保留 WSL 输出的原始字节，以便识别 UTF-16。 */
+  encoding?: 'buffer';
 };
 
 /**
@@ -129,6 +131,30 @@ export async function listDistrosAsync(onFailure?: WslProbeFailure): Promise<Dis
     if (onFailure && !isWslListUnavailable(e)) onFailure(e);
     return [];
   }
+}
+
+/** 从注册表读取已安装的发行版，打开设置或菜单时不运行 wsl.exe。 */
+export async function listRegisteredWslDistrosAsync(): Promise<string[]> {
+  if (os.platform() !== 'win32') return [];
+  try {
+    const { stdout } = await execFilePromise('reg.exe', [
+      'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s', '/v', 'DistributionName', '/z',
+    ]);
+    return stdout.toString('utf8').split(/\r?\n/).flatMap((line) => {
+      const name = /^\s*DistributionName\s+REG_SZ\s+\(1\)\s+(.+?)\s*$/.exec(line)?.[1];
+      return name ? [name] : [];
+    });
+  } catch { return []; }
+}
+
+/** 检查已经运行的发行版，避免一次会话启动唤醒其他发行版。 */
+export async function isWslDistroRunningAsync(distro: string): Promise<boolean> {
+  try {
+    const { stdout } = await execFilePromise('wsl.exe', ['--list', '--running', '--quiet'], { encoding: 'buffer' });
+    const encoding = stdout.includes(0) || (stdout[0] === 0xff && stdout[1] === 0xfe) ? 'utf16le' : 'utf8';
+    return stdout.toString(encoding).replace(/^\uFEFF/, '').split(/\r?\n/)
+      .some((name) => name.trim().toLowerCase() === distro.toLowerCase());
+  } catch { return false; }
 }
 
 /**
@@ -468,6 +494,8 @@ export function distroExists(name: string): boolean {
 export default {
   listDistros,
   listDistrosAsync,
+  listRegisteredWslDistrosAsync,
+  isWslDistroRunningAsync,
   isDistroAvailableAsync,
   winToWsl,
   winToWslAsync,
@@ -535,13 +563,15 @@ export async function getDistroHomeSubPathUNCAsync(distro: string, subPath: stri
 }
 
 /** 获取所有 Windows 本地与 WSL 发行版的 .codex/.sessions 根（无需扫描） */
-export async function getCodexRootsFastAsync(onFailure?: WslProbeFailure): Promise<{ windowsCodex: string; windowsSessions: string; wsl: { distro: string; codexUNC: string; sessionsUNC: string }[] }> {
+export async function getCodexRootsFastAsync(
+  onFailure?: WslProbeFailure, includeWsl: boolean | string = true, isActive?: () => boolean,
+): Promise<{ windowsCodex: string; windowsSessions: string; wsl: { distro: string; codexUNC: string; sessionsUNC: string }[] }> {
   const windowsCodex = path.join(os.homedir(), '.codex');
   const windowsSessions = path.join(windowsCodex, 'sessions');
   const wslRoots: { distro: string; codexUNC: string; sessionsUNC: string }[] = [];
-  if (os.platform() === 'win32') {
+  if (includeWsl && os.platform() === 'win32' && isActive?.() !== false) {
     try {
-      const ds = await listDistrosAsync(onFailure);
+      const ds = typeof includeWsl === "string" ? [{ name: includeWsl }] : await listDistrosAsync(onFailure);
       await Promise.all(ds.map(async (d) => {
         const codexUNC = await getDistroCodexUNCAsync(d.name, onFailure);
         if (codexUNC) {
@@ -586,10 +616,12 @@ function dedupeCandidates(list: SessionsRootCandidate[]): SessionsRootCandidate[
 }
 
 /** 收集 Codex 根目录候选，返回已发现的路径并报告需要重试的 WSL 探测。 */
-export async function getSessionsRootCandidatesFastAsync(probeExists = true, onWslFailure?: WslProbeFailure): Promise<SessionsRootCandidate[]> {
+export async function getSessionsRootCandidatesFastAsync(
+  probeExists = true, onWslFailure?: WslProbeFailure, includeWsl: boolean | string = true, isActive?: () => boolean,
+): Promise<SessionsRootCandidate[]> {
   const list: SessionsRootCandidate[] = [];
   try {
-    const roots = await getCodexRootsFastAsync(onWslFailure);
+    const roots = await getCodexRootsFastAsync(onWslFailure, includeWsl, isActive);
     if (roots.windowsSessions) {
       list.push({
         path: roots.windowsSessions,
@@ -624,7 +656,7 @@ export async function getSessionsRootCandidatesFastAsync(probeExists = true, onW
 }
 
 /** 返回所有可用 sessions 根（Windows + 所有 WSL 发行版），不进行目录扫描 */
-export async function getSessionsRootsFastAsync(): Promise<string[]> {
-  const candidates = await getSessionsRootCandidatesFastAsync();
+export async function getSessionsRootsFastAsync(includeWsl = true): Promise<string[]> {
+  const candidates = await getSessionsRootCandidatesFastAsync(true, undefined, includeWsl);
   return candidates.filter((c) => c.exists).map((c) => c.path);
 }

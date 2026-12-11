@@ -1943,7 +1943,7 @@ export default function CodexFlowManagerUI() {
     notifyLog(`ctx.menu.open source=${source} tab=${id} x=${Math.round(event.clientX)} y=${Math.round(event.clientY)}`);
   }, [notifyLog, setTabCtxMenu, showNotifDebugMenu]);
   // Terminal adapters 与 PTY 状态
-  const [terminalMode, setTerminalMode] = useState<TerminalMode>('wsl');
+  const [terminalMode, setTerminalMode] = useState<TerminalMode>(() => /^win/i.test(navigator.platform) ? "pwsh" : "wsl");
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(DEFAULT_TERMINAL_FONT_FAMILY);
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(DEFAULT_TERMINAL_THEME_ID);
   const [terminalCapabilities, setTerminalCapabilities] = useState({ normalizeTerm: true, trueColor: false });
@@ -4392,7 +4392,7 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 复用系统通知及点击跳转，等待输入时使用独立标题。 */
-  function showCompletionNotification(tabId: string, preview: string, attention = false) {
+  function showCompletionNotification(tabId: string, preview: string, attention = false, externalCodex = false) {
     if (!notificationPrefsRef.current.system) {
       notifyLog(`showCompletionNotification skipped tab=${tabId} reason=systemDisabled`);
       return;
@@ -4411,6 +4411,7 @@ export default function CodexFlowManagerUI() {
         break;
       }
     }
+    if (externalCodex) providerId = "codex";
     if (!tabName) tabName = t('common:notifications.untitledTab', 'Agent');
     const appTitle = t('common:app.name', 'CodexFlow') as string;
     const providerLabel = providerId ? getProviderLabel(providerId) : "";
@@ -7491,11 +7492,11 @@ export default function CodexFlowManagerUI() {
   ]);
   const providerItemById = useMemo(() => buildProviderItemIndex(providerItems), [providerItems]);
   const [providerEnvById, setProviderEnvById] = useState<Record<string, Required<ProviderEnv>>>(() => ({
-    codex: { terminal: "wsl", distro: "Ubuntu-24.04" },
-    claude: { terminal: "wsl", distro: "Ubuntu-24.04" },
-    gemini: { terminal: "wsl", distro: "Ubuntu-24.04" },
-    antigravity: { terminal: "wsl", distro: "Ubuntu-24.04" },
-    grok: { terminal: "wsl", distro: "Ubuntu-24.04" },
+    codex: { terminal: terminalMode, distro: "Ubuntu-24.04" },
+    claude: { terminal: terminalMode, distro: "Ubuntu-24.04" },
+    gemini: { terminal: terminalMode, distro: "Ubuntu-24.04" },
+    antigravity: { terminal: terminalMode, distro: "Ubuntu-24.04" },
+    grok: { terminal: terminalMode, distro: "Ubuntu-24.04" },
   }));
   const activeProviderIdRef = useRef(activeProviderId);
   const providerItemsRef = useRef(providerItems);
@@ -7507,6 +7508,8 @@ export default function CodexFlowManagerUI() {
   const [codexCmd, setCodexCmd] = useState("codex");
   // Claude Code：是否读取 agent-*.jsonl 等不推荐历史（仅影响历史索引/预览）。
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(false);
+  const [includeWslHistory, setIncludeWslHistory] = useState(false);
+  const [wslHistoryPromptAnswered, setWslHistoryPromptAnswered] = useState(true);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState<boolean>();
@@ -8397,6 +8400,7 @@ export default function CodexFlowManagerUI() {
     setWslDistro(requestedEnv.distro);
     queueProviderSettingsPersist();
 
+    if (requestedEnv.terminal === "wsl") return;
     void (async () => {
       const env = await resolveVisibleProviderEnv(id, requestedEnv, { persist: false, updateState: false });
       if (providerSwitchSeqRef.current !== seq || activeProviderIdRef.current !== id) return;
@@ -8414,7 +8418,7 @@ export default function CodexFlowManagerUI() {
   }, [getProviderEnv, notifyRuntimeEnvFallback, queueProviderSettingsPersist, resolveVisibleProviderEnv]);
 
   /**
-   * 用户主动选择左上角环境时，修正不可用环境并提示最终选择。
+   * 保存左上角的环境选择，WSL 可用性留到真正启动会话时确认。
    *
    * @param requestedEnv 用户请求切换到的环境
    */
@@ -8434,6 +8438,10 @@ export default function CodexFlowManagerUI() {
     setTerminalMode(normalized.terminal);
     setWslDistro(normalized.distro);
 
+    if (normalized.terminal === "wsl") {
+      queueProviderSettingsPersist();
+      return normalized;
+    }
     // 后台校验不直接写状态；只有最后一次用户选择可以提交校验结果。
     const env = await resolveVisibleProviderEnv(providerId, normalized, { persist: false, updateState: false });
     if (!isCurrentProviderEnvironmentRequest(
@@ -8457,23 +8465,15 @@ export default function CodexFlowManagerUI() {
     return env;
   }, [notifyRuntimeEnvFallback, queueProviderSettingsPersist, resolveVisibleProviderEnv, wslDistro]);
 
-  // WSL 发行版列表：供环境下拉与设置面板复用（缓存到内存，避免重复请求）
   const [availableDistros, setAvailableDistros] = useState<string[]>([]);
-  useEffect(() => {
-    (async () => {
-      try {
-        const result: any = await (window.host as any).wsl?.listDistros?.();
-        if (result && result.ok && Array.isArray(result.distros)) {
-          const names = (result.distros as any[])
-            .map((item) => (typeof item === "string" ? item : (item && typeof item.name === "string" ? item.name : null)))
-            .filter((item): item is string => !!item);
-          setAvailableDistros(names);
-        }
-      } catch {
-        setAvailableDistros([]);
-      }
-    })();
-  }, []);
+
+  /** 使用 WSL 环境菜单时才刷新发行版列表。 */
+  async function refreshWslDistros(): Promise<void> {
+    try {
+      const result = await window.host?.wsl?.listDistros?.();
+      if (result?.ok) setAvailableDistros(result.distros);
+    } catch {}
+  }
 
   // 命令输入改为 Chips + 草稿：按 Tab 隔离
   useEffect(() => {
@@ -8913,6 +8913,8 @@ export default function CodexFlowManagerUI() {
             trueColor: (s as any)?.terminalCapabilities?.trueColor === true,
           });
           setClaudeCodeReadAgentHistory(!!(s as any)?.claudeCode?.readAgentHistory);
+          setIncludeWslHistory(s.history?.includeWslRoots === true);
+          setWslHistoryPromptAnswered(s.history?.wslStartupPromptAnswered === true);
           setClaudeCodeDisableNonessentialTraffic(s.claudeCode?.disableNonessentialTraffic !== false);
           setMultiInstanceEnabled(!!(s as any)?.experimental?.multiInstanceEnabled);
           // git worktree：默认开启自动提交与规则文件复制
@@ -9043,6 +9045,12 @@ export default function CodexFlowManagerUI() {
     const normalizeOptions: CompletionPreviewNormalizeOptions = {};
     if (typeof payload?.previewEscapedWhitespace === "boolean")
       normalizeOptions.previewEscapedWhitespace = payload.previewEscapedWhitespace;
+    const tabId = String(payload?.tabId || "");
+    if ((providerId === "codex" || !providerId) && /^wsl-external-[0-9a-f-]{36}$/i.test(tabId)) {
+      if (!payload.notificationKind && payload.completionKind !== "subagent")
+        showCompletionNotification(tabId, normalizeCompletionPreview(preview, normalizeOptions), false, true);
+      return;
+    }
     const resolvedTabId = resolveExternalTabId({
       ...payload,
       providerId: providerId || "codex",
@@ -13460,6 +13468,8 @@ export default function CodexFlowManagerUI() {
           ? t('history:relationPlanChanged')
           : code === "external_references"
             ? t('history:externalReferenceBlocked')
+            : code === "reference_scan_incomplete"
+              ? t('history:wslReferenceScanIncomplete')
             : t('history:cannotDelete', { error: response && 'error' in response ? response.error || 'unknown' : 'unknown' });
         alert(String(message));
         return;
@@ -13614,7 +13624,8 @@ export default function CodexFlowManagerUI() {
 	      <div className="flex items-center gap-2 px-3 py-3">
 	        <DropdownMenu>
 	          <DropdownMenuTrigger>
-	            <button className="flex items-center gap-2 cursor-pointer select-none" title={t("settings:terminalMode.label") as string}>
+	            <button className="flex items-center gap-2 cursor-pointer select-none" title={t("settings:terminalMode.label") as string}
+                onClick={() => { if (terminalMode === "wsl") void refreshWslDistros(); }}>
 	              <Badge variant="secondary" className="gap-2">
 	                <PlugZap className="h-4 w-4" /> {toShellLabel(terminalMode)} <StatusDot ok={true} /> <ChevronDown className="h-3.5 w-3.5 opacity-70" />
 	              </Badge>
@@ -15190,6 +15201,23 @@ export default function CodexFlowManagerUI() {
     return rows;
   }, [timelineGroups, historySearchText, expandedGroups, selectedHistoryDir, historySessionTree, expandedHistoryAgentTrees, selectedHistoryId]);
 
+  /** 直接保存横幅回答，拒绝时保留已有同步偏好。 */
+  async function answerWslHistoryPrompt(enable: boolean): Promise<void> {
+    setWslHistoryPromptAnswered(true);
+    try {
+      const saved = await window.host.settings.update({
+        history: { wslStartupPromptAnswered: true, ...(enable ? { includeWslRoots: true } : {}) },
+      });
+      setIncludeWslHistory(saved.history?.includeWslRoots === true);
+      setWslHistoryPromptAnswered(saved.history?.wslStartupPromptAnswered === true);
+    } catch {
+      setWslHistoryPromptAnswered(false);
+    }
+  }
+
+  const showWslHistoryPrompt = !includeWslHistory && !wslHistoryPromptAnswered
+    && visibleHistorySessions.some(({ filePath }) => /^[\\/]{2}(?:\?[/\\]UNC[/\\])?wsl(?:\.localhost|\$)[/\\]/i.test(filePath || ""));
+
   const HistorySidebar = (
     <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60">
       {/* Header with enhanced modern styling */}
@@ -15326,6 +15354,16 @@ export default function CodexFlowManagerUI() {
         }}
       >
         <div className="min-w-0 space-y-1 pt-2">
+          {showWslHistoryPrompt && (
+            <div className="mb-2 space-y-2 rounded-apple border border-[var(--cf-border)] px-3 py-2 text-xs">
+              <p className="font-medium">{t("history:wslStartupPrompt.title")}</p>
+              <p className="text-[var(--cf-text-muted)]">{t("history:wslStartupPrompt.description")}</p>
+              <div className="flex flex-wrap gap-1">
+                <Button size="sm" variant="secondary" onClick={() => void answerWslHistoryPrompt(true)}>{t("history:wslStartupPrompt.enable")}</Button>
+                <Button size="sm" variant="ghost" onClick={() => void answerWslHistoryPrompt(false)}>{t("history:wslStartupPrompt.dismiss")}</Button>
+              </div>
+            </div>
+          )}
           {historySearchText && (
             <div className="space-y-1 px-2 py-1 text-xs text-[var(--cf-text-muted)]" role="status">
               <HistorySearchNotice summarySearching={!activeHistorySearch} summaryPending={!!activeHistorySearch?.summaryPending}
@@ -18649,6 +18687,7 @@ export default function CodexFlowManagerUI() {
           terminalTheme,
           terminalCapabilities,
           claudeCodeReadAgentHistory,
+          includeWslHistory,
           claudeCodeDisableNonessentialTraffic,
           defaultYoloForNewEngines,
           codexUltrafastMenu: codexUltrafastMenu === true,
@@ -18747,8 +18786,10 @@ export default function CodexFlowManagerUI() {
                 readAgentHistory: nextClaudeAgentHistory,
                 disableNonessentialTraffic: v.claudeCodeDisableNonessentialTraffic,
               },
+              history: { includeWslRoots: v.includeWslHistory },
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
+            setIncludeWslHistory(saved.history?.includeWslRoots === true);
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
             setCodexUltrafastMenu(saved.codexUltrafastMenu);
             if (codexUltrafastChanged && saved.codexUltrafastMenu === v.codexUltrafastMenu) {

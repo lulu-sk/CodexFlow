@@ -7,8 +7,10 @@ import path from "node:path";
 import { perfLogger } from "./log";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
 import { isNetworkPath } from "./wsl";
+import { isWslSharePath } from "./wslAccessPolicy";
 import {
   deriveRefreshRootFromSource,
+  canReconcileHistoryPath,
   commitIndexedHistoryFilesRemovedAfterSweep,
   getHistoryReconcileSnapshot,
   listIndexedHistoryFilesForRemovalAfterSweep,
@@ -23,6 +25,7 @@ import {
 
 export type HistoryRefreshRequest = {
   providerId?: ProviderId | string;
+  sweepRoot?: string;
   filePath?: string;
   sourcePath?: string;
   threadId?: string;
@@ -35,6 +38,7 @@ export type HistoryRefreshRequest = {
 type HistorySnapshot = ReturnType<typeof getHistoryReconcileSnapshot>;
 
 type HistoryIndexPort = {
+  canAccessPath: typeof canReconcileHistoryPath;
   deriveRefreshRootFromSource: typeof deriveRefreshRootFromSource;
   commitSweepRemovals: typeof commitIndexedHistoryFilesRemovedAfterSweep;
   getSnapshot: typeof getHistoryReconcileSnapshot;
@@ -171,6 +175,7 @@ type ReconcilerState = {
 type IoResult<T> =
   | { status: "ok"; value: T }
   | { status: "error"; error: unknown }
+  | { status: "inactive" }
   | { status: "timeout" };
 
 const PROVIDERS: readonly ProviderId[] = ["codex", "claude", "gemini", "antigravity", "grok"];
@@ -200,6 +205,7 @@ const DEFAULT_TIMING: ReconcilerTiming = {
 };
 
 const defaultIndexPort: HistoryIndexPort = {
+  canAccessPath: canReconcileHistoryPath,
   deriveRefreshRootFromSource,
   commitSweepRemovals: commitIndexedHistoryFilesRemovedAfterSweep,
   getSnapshot: getHistoryReconcileSnapshot,
@@ -293,7 +299,8 @@ function requestKey(request: HistoryRefreshRequest): string {
     ? Number(request.startedAt)
     : 0;
   const prioritizeRecentCodex = shouldPrioritizeRecentCodexDirectories(request) ? 1 : 0;
-  return `${providerId}|${filePath}|${identity}|${sourcePath}|${startedAt}|${prioritizeRecentCodex}`;
+  const sweepRoot = canonicalPathKey(request.sweepRoot || "");
+  return `${providerId}|${filePath}|${identity}|${sourcePath}|${startedAt}|${prioritizeRecentCodex}|${sweepRoot}`;
 }
 
 /**
@@ -531,7 +538,7 @@ function prioritizeDirectoryRefresh(root: RootSweepState, directory: PendingDire
  */
 function ensureRootState(providerId: ProviderId, rootPath: string): RootSweepState | null {
   const normalizedRoot = String(rootPath || "").trim();
-  if (!normalizedRoot) return null;
+  if (!normalizedRoot || !indexPort.canAccessPath(providerId, normalizedRoot)) return null;
   const key = rootKey(providerId, normalizedRoot);
   const existing = state.roots.get(key);
   if (existing) return existing;
@@ -599,7 +606,7 @@ function enqueueFile(
 ): void {
   const anchor = indexPort.normalizeFileAnchor(providerId, filePath);
   const key = `${providerId}|${canonicalPathKey(anchor)}`;
-  if (!anchor || !canonicalPathKey(anchor)) return;
+  if (!anchor || !canonicalPathKey(anchor) || !indexPort.canAccessPath(providerId, anchor)) return;
   const previous = state.pendingFiles.get(key);
   if (previous) {
     previous.retryMissing ||= retryMissing;
@@ -629,7 +636,12 @@ function findIndexedFileByIdentity(snapshot: HistorySnapshot, providerId: Provid
     const filePath = String(entry.filePath || "");
     const base = path.basename(filePath).toLowerCase();
     const parent = path.basename(path.dirname(filePath)).toLowerCase();
-    if (id === wanted || base.includes(wanted) || parent === wanted) return filePath;
+    if (id !== wanted && !base.includes(wanted) && parent !== wanted) continue;
+    // 缓存仍可显示，后台补读只访问当前扫描范围内的 WSL 目录。
+    if (isWslSharePath(filePath) && !snapshot.rootsByProvider[providerId].some(
+      (root) => canonicalPathKey(filePath).startsWith(`${canonicalPathKey(root)}/`),
+    )) continue;
+    return filePath;
   }
   return "";
 }
@@ -659,9 +671,13 @@ function materializeRequest(request: HistoryRefreshRequest, snapshot: HistorySna
     return;
   }
 
+  if (request.sweepRoot) {
+    enqueueRootSweep(providerId, request.sweepRoot);
+    return;
+  }
   const accessiblePath = indexPort.resolveAccessibleFilePath(String(request.filePath || ""), request.sourcePath);
   let matchedFile = false;
-  if (accessiblePath) {
+  if (accessiblePath && indexPort.canAccessPath(providerId, accessiblePath)) {
     enqueueFile(providerId, accessiblePath, true);
     matchedFile = true;
   }
@@ -807,7 +823,8 @@ function startFileTask(file: PendingFile): void {
   const lane: SweepLane = isNetworkPath(file.filePath) ? "unc" : "local";
   const taskRootKey = fileTaskRootKey(file.providerId, file.filePath);
   const id = state.nextTaskId++;
-  const promise = indexPort.reconcileFile(file.filePath, file.providerId, () => isGenerationCurrent(generation));
+  const isCurrent = () => isGenerationCurrent(generation) && indexPort.canAccessPath(file.providerId, file.filePath);
+  const promise = indexPort.reconcileFile(file.filePath, file.providerId, isCurrent);
   state.activeFileTasks.set(id, {
     id,
     generation,
@@ -819,11 +836,11 @@ function startFileTask(file: PendingFile): void {
     promise,
   });
   void promise.then((result) => {
-    if (generation !== state.generation) return;
+    if (!isCurrent()) return;
     if (result === "retry" || result === "not-ready" || (result === "missing" && file.retryMissing))
       scheduleFileRetry(file);
   }).catch(() => {
-    if (generation === state.generation) scheduleFileRetry(file);
+    if (isCurrent()) scheduleFileRetry(file);
   }).finally(() => {
     state.activeFileTasks.delete(id);
     scheduleDrain(0);
@@ -840,6 +857,10 @@ function startEligibleFileTasks(): number {
   let localAvailable = Math.max(0, MAX_LOCAL_FILE_TASKS - currentLocalFileTaskCount());
   let uncAvailable = Math.max(0, MAX_UNSETTLED_UNC_FILE_TASKS - unsettledUncFileTaskCount());
   for (const [key, file] of Array.from(state.pendingFiles.entries())) {
+    if (!indexPort.canAccessPath(file.providerId, file.filePath)) {
+      state.pendingFiles.delete(key);
+      continue;
+    }
     if (currentAvailable <= 0) break;
     if (hasCurrentFileTask(file.providerId, file.filePath)) continue;
     if (file.priority === "sweep" && Date.now() < state.nextSweepFileStartAt) continue;
@@ -915,6 +936,7 @@ async function drainRequests(): Promise<void> {
   state.runningDrain = true;
   const generation = state.generation;
   try {
+    discardInactiveRoots();
     materializeDueRequests();
     const snapshot = indexPort.getSnapshot();
     if (!snapshot.ready || !isGenerationCurrent(generation)) return;
@@ -958,11 +980,21 @@ async function runRootIo<T>(
   if (state.unresolvedRootIo.has(root.key)) return { status: "timeout" };
   let timedOut = false;
   const timeoutMs = root.lane === "unc" ? timing.uncIoTimeoutMs : timing.localIoTimeoutMs;
-  const operationPromise = Promise.resolve().then(operation);
+  const operationPromise = Promise.resolve().then(async (): Promise<IoResult<T>> => {
+    if (!isRootActive(root)) return { status: "inactive" };
+    try {
+      const value = await operation();
+      if (isRootActive(root)) return { status: "ok", value };
+      if (disposeLate) await disposeLate(value);
+    } catch (error) {
+      if (isRootActive(root)) return { status: "error", error };
+    }
+    return { status: "inactive" };
+  });
   let tracked: Promise<unknown>;
-  tracked = operationPromise.then(async (value) => {
-    if (timedOut && disposeLate) await disposeLate(value);
-    return value;
+  tracked = operationPromise.then(async (result) => {
+    if (timedOut && result.status === "ok" && disposeLate) await disposeLate(result.value);
+    return result;
   }).catch(() => undefined).finally(() => {
     if (state.unresolvedRootIo.get(root.key) === tracked) state.unresolvedRootIo.delete(root.key);
     if (root.closeWhenIdle && root.cursor?.reader) void closeDirectoryReader(root.cursor.reader);
@@ -978,13 +1010,27 @@ async function runRootIo<T>(
     }, timeoutMs);
   });
   const result = await Promise.race<IoResult<T>>([
-    operationPromise.then((value) => ({ status: "ok", value }) as IoResult<T>)
-      .catch((error) => ({ status: "error", error }) as IoResult<T>),
+    operationPromise,
     timeoutPromise,
   ]);
   clearTimer(timeoutTimer);
   if (!timedOut && state.unresolvedRootIo.get(root.key) === tracked) state.unresolvedRootIo.delete(root.key);
   return result;
+}
+
+/** 根退出后丢弃扫描和删除证据，只关闭已经打开的句柄。 */
+function discardInactiveRoots(): void {
+  for (const [key, root] of state.roots) {
+    if (isRootActive(root)) continue;
+    state.roots.delete(key);
+    root.closeWhenIdle = true;
+    if (!state.unresolvedRootIo.has(key)) void abandonCursor(root);
+  }
+}
+
+/** 每次异步目录操作都重新核对发行版活动状态。 */
+function isRootActive(root: RootSweepState): boolean {
+  return !root.closeWhenIdle && indexPort.canAccessPath(root.providerId, root.rootPath);
 }
 
 /**
@@ -1050,6 +1096,7 @@ async function openNextDirectory(root: RootSweepState): Promise<boolean> {
   const next = root.pendingDirectories.shift();
   if (!next) return false;
   const statResult = await runRootIo(root, () => fileSystemPort.stat(next.directoryPath));
+  if (statResult.status === "inactive") return false;
   if (statResult.status === "timeout") {
     applyRootBackoff(root, true);
     return false;
@@ -1067,6 +1114,7 @@ async function openNextDirectory(root: RootSweepState): Promise<boolean> {
     applyRootBackoff(root, true);
     return false;
   }
+  if (openResult.status === "inactive") return false;
   if (openResult.status === "error") {
     if (!isMissingError(openResult.error)) applyRootBackoff(root, false);
     return false;
@@ -1130,7 +1178,7 @@ async function finishDirectory(root: RootSweepState, generation: number): Promis
   await closeDirectoryReader(cursor.reader);
   if (root.providerId === "claude" && cursor.depth === 0 && !cursor.sawClaudeProjects)
     for (const directory of cursor.deferredDirectories) enqueueDirectory(root, directory);
-  if (cursor.incomplete || !isGenerationCurrent(generation)) return;
+  if (cursor.incomplete || !isGenerationCurrent(generation) || !isRootActive(root)) return;
   const afterResult = await runRootIo(root, () => fileSystemPort.stat(cursor.directoryPath));
   if (afterResult.status !== "ok" || !afterResult.value.isDirectory()) {
     if (afterResult.status === "timeout") applyRootBackoff(root, true);
@@ -1142,7 +1190,7 @@ async function finishDirectory(root: RootSweepState, generation: number): Promis
     root.sweepIncomplete = true;
     return;
   }
-  if (!isGenerationCurrent(generation)) return;
+  if (!isGenerationCurrent(generation) || !isRootActive(root)) return;
   const candidates = indexPort.listSweepRemovalCandidates(
     root.providerId,
     cursor.directoryPath,
@@ -1180,6 +1228,7 @@ async function processRemovalReviewSlice(
   ) {
     const filePath = review.candidates[review.nextIndex];
     const statResult = await runRootIo(root, () => fileSystemPort.stat(filePath));
+    if (statResult.status === "inactive") return;
     if (statResult.status === "timeout") {
       applyRootBackoff(root, true);
       return;
@@ -1191,12 +1240,12 @@ async function processRemovalReviewSlice(
       else applyRootBackoff(root, false);
     }
   }
-  if (review.nextIndex < review.candidates.length || !isGenerationCurrent(generation)) return;
+  if (review.nextIndex < review.candidates.length || !isGenerationCurrent(generation) || !isRootActive(root)) return;
   root.removalReview = null;
   indexPort.commitSweepRemovals(
     root.providerId,
     review.missingFiles,
-    () => isGenerationCurrent(generation),
+    () => isGenerationCurrent(generation) && isRootActive(root),
   );
 }
 
@@ -1232,6 +1281,7 @@ async function processRootSlice(root: RootSweepState, generation: number): Promi
     ) {
       const cursor = root.cursor;
       const readResult = await runRootIo(root, () => cursor.reader.read());
+      if (readResult.status === "inactive" || !isRootActive(root)) return;
       if (readResult.status === "timeout") {
         cursor.incomplete = true;
         applyRootBackoff(root, true);
@@ -1269,6 +1319,7 @@ async function processRootSlice(root: RootSweepState, generation: number): Promi
  */
 async function runSweepLane(lane: SweepLane): Promise<void> {
   if (!state.ready || state.laneRunning[lane]) return;
+  discardInactiveRoots();
   const root = pickRootForLane(lane);
   if (!root) return;
   state.laneRunning[lane] = true;
@@ -1400,7 +1451,7 @@ export function setHistoryReconcilerActiveTaskCount(count: number): void {
  */
 export function hasPendingCodexReconcileWork(): boolean {
   for (const request of state.pendingRequests.values())
-    if (normalizeProviderId(request.providerId) === "codex") return true;
+    if (!request.sweepRoot && normalizeProviderId(request.providerId) === "codex") return true;
   for (const request of state.delayedRequests.values())
     if (normalizeProviderId(request.request.providerId) === "codex" && request.file?.priority !== "sweep") return true;
   for (const file of state.pendingFiles.values())

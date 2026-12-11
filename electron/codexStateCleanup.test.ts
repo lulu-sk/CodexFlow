@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import fs, { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { getCodexRootsFastAsync } from "./wsl";
 
 type TestDb = {
   exec(sql: string): void;
@@ -306,9 +307,10 @@ describe("codexStateCleanup", () => {
       wsl: [],
     };
 
-    const result = await repairMissingCodexRolloutRows();
+    const result = await repairMissingCodexRolloutRows(false);
 
     expect(result.ok).toBe(true);
+    expect(getCodexRootsFastAsync).toHaveBeenLastCalledWith(undefined, false);
     expect(result.repairedStaleRows).toBe(1);
     const db = openTestDb(path.join(codexHome, "state_5.sqlite"));
     try {

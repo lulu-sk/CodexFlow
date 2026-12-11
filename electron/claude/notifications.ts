@@ -572,7 +572,7 @@ export async function ensureAllClaudeNotifications(): Promise<void> {
   inflight = (async () => {
     let roots: SessionsRootCandidate[] = [];
     try {
-      roots = await getClaudeRootCandidatesFastAsync();
+      roots = await getClaudeRootCandidatesFastAsync(true, undefined, false);
     } catch (error) {
       logClaudeNotification(`list roots failed: ${String(error)}`);
       return;
@@ -601,6 +601,7 @@ type ClaudeNotifyEntry = {
 };
 
 type ClaudeNotifySource = {
+  isActive?: () => boolean;
   filePath: string;
   offset: number;
   remainder: string;
@@ -617,7 +618,7 @@ let claudeNotifyBridgeGeneration = 0;
  */
 async function listClaudeNotifyFiles(): Promise<string[]> {
   try {
-    const roots = await getClaudeRootCandidatesFastAsync();
+    const roots = await getClaudeRootCandidatesFastAsync(true, undefined, false);
     return roots.flatMap((root) => [CLAUDE_NOTIFY_FILENAME, CLAUDE_START_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name)));
   } catch (error) {
     logClaudeNotification(`list notify files failed: ${String(error)}`);
@@ -628,7 +629,7 @@ async function listClaudeNotifyFiles(): Promise<string[]> {
 /**
  * 中文说明：同步通知源列表，保留已有读取偏移。
  */
-async function syncClaudeNotifySources(paths: string[], generation = claudeNotifyBridgeGeneration): Promise<void> {
+async function syncClaudeNotifySources(paths: string[], generation = claudeNotifyBridgeGeneration, isActive?: () => boolean): Promise<void> {
   if (generation !== claudeNotifyBridgeGeneration) return;
   const normalized = new Set<string>();
   for (const p of paths) {
@@ -636,21 +637,21 @@ async function syncClaudeNotifySources(paths: string[], generation = claudeNotif
     if (key) normalized.add(key);
   }
   for (const [key, source] of Array.from(claudeNotifySources.entries())) {
-    if (!normalized.has(key)) {
+    if (!isActive && !source.isActive && !normalized.has(key)) {
       claudeNotifySources.delete(key);
       try { logClaudeNotification(`notify source removed path=${source.filePath}`); } catch {}
     }
   }
   await Promise.all(paths.map(async (p) => {
     const key = String(p || "").replace(/\\/g, "/").toLowerCase();
-    if (!key || claudeNotifySources.has(key)) return;
+    if (!key || claudeNotifySources.has(key) || isActive?.() === false) return;
     let offset = 0;
     try {
       const st = await fsp.stat(p);
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== claudeNotifyBridgeGeneration) return;
-    claudeNotifySources.set(key, { filePath: p, offset, remainder: "" });
+    if (isActive?.() !== false) claudeNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
     try { logClaudeNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -773,8 +774,12 @@ async function pollClaudeNotifyFiles(): Promise<void> {
   const generation = claudeNotifyBridgeGeneration;
   claudeNotifyPolling = true;
   try {
-    for (const source of Array.from(claudeNotifySources.values())) {
+    for (const [key, source] of Array.from(claudeNotifySources.entries())) {
       if (generation !== claudeNotifyBridgeGeneration) return;
+      if (source.isActive?.() === false) {
+        claudeNotifySources.delete(key);
+        continue;
+      }
       const entries = await readClaudeNotifyEntries(source);
       if (generation !== claudeNotifyBridgeGeneration) return;
       if (!entries.length) continue;
@@ -791,14 +796,23 @@ async function pollClaudeNotifyFiles(): Promise<void> {
 /**
  * 中文说明：启动 Claude 通知桥接（重复调用只刷新源列表）。
  */
-export async function startClaudeNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
+export async function startClaudeNotificationBridge(
+  getWindow: () => BrowserWindow | null, wsl?: { roots: SessionsRootCandidate[]; isActive: () => boolean },
+): Promise<void> {
   const generation = claudeNotifyBridgeGeneration;
   claudeNotifyWindowGetter = getWindow;
-  const paths = await listClaudeNotifyFiles();
+  const roots = wsl ? wsl.roots : [];
+  if (wsl) {
+    for (const root of roots) {
+      if (!wsl.isActive()) return;
+      try { await ensureClaudeNotificationsAtRoot(root); } catch {}
+    }
+  }
+  const paths = wsl ? roots.flatMap((root) => [CLAUDE_NOTIFY_FILENAME, CLAUDE_START_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name))) : await listClaudeNotifyFiles();
   if (generation !== claudeNotifyBridgeGeneration) return;
-  await syncClaudeNotifySources(paths, generation);
+  await syncClaudeNotifySources(paths, generation, wsl?.isActive);
   if (generation !== claudeNotifyBridgeGeneration) return;
-  try {
+  if (!wsl) try {
     const watchList = await Promise.all(paths.map(async (p) => {
       try {
         const st = await fsp.stat(p);

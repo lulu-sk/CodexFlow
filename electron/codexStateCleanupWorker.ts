@@ -4,9 +4,9 @@
 import { parentPort, workerData } from "node:worker_threads";
 import { cleanupCodexStateForDeletedHistoryFiles, repairMissingCodexRolloutRows } from "./codexStateCleanup";
 
-type CleanupWorkerTask =
-  | { kind: "cleanupDeleted"; filePaths?: string[] }
-  | { kind: "repairMissing" };
+export type CleanupWorkerTask =
+  | { kind: "cleanupDeleted"; filePaths: string[] }
+  | { kind: "repairMissing"; includeWsl: boolean };
 
 /**
  * 执行 Codex sqlite 清理 worker 任务。
@@ -18,7 +18,7 @@ async function runCleanupWorkerTask(task: CleanupWorkerTask): Promise<unknown> {
     });
   }
   if (task?.kind === "repairMissing")
-    return await repairMissingCodexRolloutRows();
+    return await repairMissingCodexRolloutRows(task.includeWsl === true);
   throw new Error(`unknown codex cleanup task: ${String((task as any)?.kind || "")}`);
 }
 

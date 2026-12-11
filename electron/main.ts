@@ -23,15 +23,16 @@ import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail
 import { isHistoryRelativePath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { scanEmptyHistorySessions, stopEmptyHistoryScan } from "./historyEmptySessions";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
 import { getSessionsRootsFastAsync } from "./wsl";
+import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
 import { getClaudeRootCandidatesFastAsync, discoverClaudeSessionFiles } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync, discoverGeminiSessionFiles } from "./agentSessions/gemini/discovery";
-import { getAntigravityHistoryRootCandidatesAsync, discoverAntigravitySessionFiles, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
+import { getAntigravityRootCandidatesFastAsync, getAntigravityHistoryRootCandidatesAsync, discoverAntigravitySessionFiles, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
 import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agentSessions/grok/discovery";
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
@@ -59,7 +60,9 @@ import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor, 
 import { searchHistoryBodies, stopHistoryBodySearch } from "./historySessionSearch";
 import {
   buildCodexRelationDeletePlan,
+  codexSessionPathKey,
   collectCodexSessionRecords,
+  collectWslCodexDeletionRecords,
   findCodexExternalReferenceIds,
   selectCodexRelationDeleteItems,
   verifyCodexRelationPlanFiles,
@@ -88,9 +91,11 @@ import { getQuitConfirmDialogTextForLocale } from "./locales/quitConfirm";
 import { registerQuitConfirmIPC, requestQuitConfirmFromRenderer } from "./quitConfirmBridge";
 import { CodexBridge, type CodexBridgeOptions } from "./codex/bridge";
 import { applyCodexAuthBackupAsync, deleteCodexAuthBackupAsync, isSafeAuthBackupId, listCodexAuthBackupsAsync, preserveCodexAuthBeforeSwitchAsync, readCodexAuthBackupMetaAsync, resolveCodexAccountSignature, resolveCodexAuthJsonPathAsync, upsertCodexAuthBackupAsync, upsertCodexAuthBackupMetaOnlyAsync } from "./codex/authBackups";
-import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications } from "./codex/config";
+import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications, ensureStartedWslCodexNotifications } from "./codex/config";
 import { startCodexNotificationBridge, stopCodexNotificationBridge } from "./codex/notifications";
+import { createWslExternalConsole } from "./wslExternalConsole";
 import type { CodexStateCleanupResult } from "./codexStateCleanup";
+import type { CleanupWorkerTask } from "./codexStateCleanupWorker";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
@@ -187,7 +192,7 @@ function logCodexStateCleanupResult(reason: string, result: CodexStateCleanupRes
  * 使用 worker thread 执行 Codex sqlite 清理，避免 better-sqlite3 同步调用阻塞 Electron 主事件循环。
  */
 function runCodexStateCleanupWorker(
-  task: { kind: "cleanupDeleted"; filePaths: string[] } | { kind: "repairMissing" },
+  task: CleanupWorkerTask,
   timeoutMs = 60_000,
 ): Promise<CodexStateCleanupResult> {
   return new Promise((resolve, reject) => {
@@ -237,7 +242,7 @@ function runCodexStateCleanupWorker(
  * 串行执行 Codex sqlite 清理 worker，避免多个 worker 同时争用同一批 sqlite DB。
  */
 async function enqueueCodexStateCleanupWorker(
-  task: { kind: "cleanupDeleted"; filePaths: string[] } | { kind: "repairMissing" },
+  task: CleanupWorkerTask,
 ): Promise<CodexStateCleanupResult> {
   let resolveTask: (value: CodexStateCleanupResult) => void;
   let rejectTask: (reason?: unknown) => void;
@@ -279,7 +284,7 @@ function startCodexStateRepairOnce(reason: string): void {
   if (codexStateRepairStarted) return;
   codexStateRepairStarted = true;
   const timer = setTimeout(() => {
-    void enqueueCodexStateCleanupWorker({ kind: "repairMissing" })
+    void enqueueCodexStateCleanupWorker({ kind: "repairMissing", includeWsl: shouldDiscoverWslRoots(settings.getSettings()) })
       .then((result) => logCodexStateCleanupResult(reason, result))
       .catch((error) => {
         try { console.warn(`codex state repair ${reason} failed`, error); } catch {}
@@ -978,6 +983,107 @@ const APP_USER_MODEL_ID = 'com.codexflow.app';
 const DEV_APP_USER_MODEL_ID = 'com.codexflow.app.dev';
 const PROTOCOL_SCHEME = 'codexflow';
 const ptyManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()));
+const wslPtySessions = new Map<string, Set<string>>();
+const wslExternalSessions = new Map<string, Set<() => boolean>>();
+const wslProviderNotifications = {
+  claude: {
+    env: "CLAUDE_CODEXFLOW_PROVIDER_ID",
+    roots: (distro: string) => getClaudeRootCandidatesFastAsync(false, undefined, distro),
+    start: startClaudeNotificationBridge,
+  },
+  gemini: {
+    env: "GEMINI_CLI_CODEXFLOW_PROVIDER_ID",
+    roots: (distro: string) => getGeminiRootCandidatesFastAsync(false, undefined, distro),
+    start: startGeminiNotificationBridge,
+  },
+  antigravity: {
+    env: "ANTIGRAVITY_CODEXFLOW_PROVIDER_ID",
+    roots: (distro: string) => getAntigravityRootCandidatesFastAsync(false, distro),
+    start: startAntigravityNotificationBridge,
+  },
+  grok: {
+    env: "GROK_CODEXFLOW_PROVIDER_ID",
+    roots: (distro: string) => getGrokRootCandidatesFastAsync(false, undefined, distro),
+    start: startGrokNotificationBridge,
+  },
+};
+
+/** 只有正在使用的内置 WSL 终端才允许自动查询账号、用量和通知。 */
+function canQueryWslRuntime(terminal: string, distro?: string): boolean {
+  if (terminal !== "wsl" || process.platform !== "win32") return true;
+  const key = distro?.trim().toLowerCase();
+  for (const [name, sessions] of wslPtySessions) {
+    if (key && name !== key) continue;
+    if ([...sessions].some((id) => ptyManager.hasSession(id))) return true;
+    wslPtySessions.delete(name);
+  }
+  return false;
+}
+
+/** 关闭已经没有会话在使用的 WSL 账号查询进程。 */
+function releaseWslPtySession(id: string): void {
+  for (const [name, sessions] of wslPtySessions) {
+    if (!sessions.delete(id) || canQueryWslRuntime("wsl", name)) continue;
+    for (const [key, bridge] of codexBridges) {
+      if (key.toLowerCase() !== `wsl:${name}`) continue;
+      codexBridges.delete(key);
+      void bridge.dispose().catch(() => {});
+    }
+  }
+}
+
+/** 内置终端和外部实际 WSL 进程共用历史和通知来源。 */
+function isWslSessionActive(distro: string): boolean {
+  const key = distro.toLowerCase();
+  const external = wslExternalSessions.get(key);
+  for (const isActive of external ?? []) {
+    if (!isActive()) external?.delete(isActive);
+  }
+  if (external?.size === 0) wslExternalSessions.delete(key);
+  return canQueryWslRuntime("wsl", distro) || !!external?.size;
+}
+
+/** 仅在本次终端仍运行时安装通知，已注册来源由该发行版的所有终端共用。 */
+async function prepareWslSessionNotifications(
+  distro: string, isActive: () => boolean, codexCommand?: string,
+  notify?: typeof wslProviderNotifications[keyof typeof wslProviderNotifications],
+  useLocalNotify = false,
+): Promise<boolean> {
+  if (!isActive()) return false;
+  const isDistroActive = () => isWslSessionActive(distro);
+  void refreshStartedWslHistory(distro, isDistroActive).catch(() => {});
+  if (codexCommand) {
+    const home = await ensureStartedWslCodexNotifications(distro, codexCommand, isActive);
+    if (!home || !isActive()) return false;
+    await startCodexNotificationBridge(() => mainWindow, useLocalNotify ? undefined : { home, isActive: isDistroActive });
+  } else if (notify) {
+    const roots = (await notify.roots(distro)).filter((root) => root.source === "wsl");
+    if (isActive()) await notify.start(() => mainWindow, { roots, isActive: isDistroActive });
+  }
+  return isActive();
+}
+
+/** 确认终端真正进入发行版后，才读取该发行版的历史或安装通知。 */
+async function prepareStartedWslSession(
+  distro: string, id: string, codexCommand?: string, notify?: typeof wslProviderNotifications[keyof typeof wslProviderNotifications],
+): Promise<void> {
+  if (process.platform !== "win32") return;
+  const name = distro.trim() || (await wsl.listDistrosAsync()).find((item) => item.isDefault)?.name;
+  if (!name) return;
+  for (let attempt = 0; attempt < 4; attempt++) {
+    if (!ptyManager.hasSession(id)) return;
+    if (await wsl.isWslDistroRunningAsync(name)) {
+      if (!ptyManager.hasSession(id)) return;
+      const key = name.toLowerCase();
+      const sessions = wslPtySessions.get(key) ?? new Set<string>();
+      sessions.add(id);
+      wslPtySessions.set(key, sessions);
+      await prepareWslSessionNotifications(name, () => ptyManager.hasSession(id), codexCommand, notify);
+      return;
+    }
+    if (attempt < 3) await new Promise<void>((resolve) => setTimeout(resolve, 250));
+  }
+}
 const terminalClipboardPaste = new TerminalClipboardPasteManager(clipboard);
 app.on("will-quit", () => terminalClipboardPaste.dispose());
 const scheduledMessages = new ScheduledMessageQueue((id) => ptyManager.hasSession(id), () => {
@@ -1014,10 +1120,14 @@ registerScheduledMessageHandler("finish", (senderId, args) => typeof args?.id ==
  * 解析请求环境，确保返回一个当前机器可见的终端环境。
  * @param input 请求使用的终端环境
  */
-async function resolveVisibleRuntimeEnvForMain(input: { terminal?: TerminalMode; distro?: string }): Promise<ResolvedRuntimeEnv> {
+async function resolveVisibleRuntimeEnvForMain(input: { terminal?: TerminalMode; distro?: string }, probeWsl = true): Promise<ResolvedRuntimeEnv> {
+  const terminal = normalizeTerminal(input?.terminal);
+  const distro = String(input?.distro || "").trim();
+  if (!probeWsl && terminal === "wsl")
+    return { terminal, distro, changed: false, availableDistros: [] };
   return await resolveVisibleRuntimeEnv({
-    terminal: normalizeTerminal(input?.terminal),
-    distro: String(input?.distro || "").trim(),
+    terminal,
+    distro,
   });
 }
 
@@ -1060,7 +1170,7 @@ async function resolveVisibleSettingsRuntimeEnvs(cfg: any, options?: { notifyWhe
   const legacy = await resolveVisibleRuntimeEnvForMain({
     terminal: next.terminal,
     distro: next.distro,
-  });
+  }, false);
   const legacyFrom = {
     terminal: normalizeTerminal(next.terminal),
     distro: String(next.distro || ""),
@@ -1094,7 +1204,7 @@ async function resolveVisibleSettingsRuntimeEnvs(cfg: any, options?: { notifyWhe
       const resolved = await resolveVisibleRuntimeEnvForMain({
         terminal: raw.terminal,
         distro: raw.distro || next.distro,
-      });
+      }, false);
       const to = {
         terminal: resolved.terminal,
         distro: resolved.distro || raw.distro || next.distro || "",
@@ -1795,9 +1905,11 @@ async function flushSettingsMaintenance(): Promise<void> {
       if (request.refreshCodexAccount && !settingsMaintenanceStopping) {
         try {
           const runtime = deriveCodexBridgeDescriptor(settings.getSettings());
-          const bridge = ensureCodexBridge(runtime);
-          const info = await bridge.getAccountInfo();
-          await maybeAutoBackupCodexAuthJsonOnAccountRefresh(info, runtime);
+          if (canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) {
+            const bridge = ensureCodexBridge(runtime);
+            const info = await bridge.getAccountInfo();
+            await maybeAutoBackupCodexAuthJsonOnAccountRefresh(info, runtime);
+          }
         } catch {}
       }
       if (request.restartIndexer && !settingsMaintenanceStopping) {
@@ -1906,6 +2018,7 @@ async function tickClaudeUpdate(): Promise<void> {
     ? claudeUpdateRuntimes.values()
     : resolveActiveProviderId(cfg) === "claude" ? [resolveProviderRuntimeEnvFromSettings(cfg, "claude")] : [];
   for (const runtime of runtimes) {
+    if (!canQueryWslRuntime(runtime.terminal, runtime.distro)) continue;
     if ((process.platform !== "win32" || runtime.terminal === "wsl") && cli !== "claude") continue;
     const result = await checkClaudeUpdate({ ...runtime, executable });
     if (result === "failed") perfLogger.log("[claude] background update failed; will retry");
@@ -3270,6 +3383,9 @@ ipcMain.handle('pty:open', async (_event, args: {
   const cfg = isClaude ? settings.getSettings() : undefined;
   const isCodex = !isClaude && launch.env?.CODEXFLOW_NOTIFY_PROVIDER_ID === "codex" && !!launch.startupCmd.trim();
   const codexUltrafast = isCodex && settings.getSettings().codexUltrafastMenu === true;
+  const codexCommand = args?.codexPrimaryCmd || launch.startupCmd;
+  const wslNotify = !isCodex && launch.startupCmd.trim()
+    ? Object.entries(wslProviderNotifications).find(([provider, { env }]) => launch.env?.[env] === provider)?.[1] : undefined;
   const opened = await ptyManager.openWSLConsole({
     terminal: requestedTerminal,
     distro: requestedDistro,
@@ -3285,17 +3401,32 @@ ipcMain.handle('pty:open', async (_event, args: {
       network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
       resolveSystemProxy: resolveSystemProxySpec,
     }) : isCodex ? async (terminal, env) => {
-      const notifyEnv = codexLegacyNotifyEnvironment(terminal, requestedDistro, args?.codexPrimaryCmd || launch.startupCmd);
+      const notifyEnv = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
       const launchEnv = { ...env, ...notifyEnv };
       if (terminal === "wsl")
         launchEnv.WSLENV = appendWslEnv(env.WSLENV, Object.keys(notifyEnv));
       return { startupCmd: launch.startupCmd, env: launchEnv };
     } : undefined,
-    prepareStartupCommand: codexUltrafast ? (terminal, env) => {
+    onWslStopped: releaseWslPtySession,
+    onWslStarted: (id) => {
+      const init = prepareStartedWslSession(requestedDistro, id, isCodex ? codexCommand : undefined, wslNotify).catch(() => {});
+      if (!isCodex && !wslNotify) {
+        void init;
+        return;
+      }
+      // 避免 WSL 通知文件不可访问时一直等待启动命令。
+      return Promise.race([init, new Promise<void>((resolve) => setTimeout(resolve, 5_000).unref())]);
+    },
+    prepareStartupCommand: isCodex ? (terminal, env) => {
       const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
-      return prepareCodexUltrafastStartupCommand({
+      const select = codexUltrafast ? prepareCodexUltrafastStartupCommand({
         terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
-      }, args?.codexPrimaryCmd);
+      }, args?.codexPrimaryCmd) : () => launch.startupCmd;
+      if (process.platform !== "win32" || terminal !== "wsl") return select;
+      return () => {
+        const { CODEXFLOW_NOTIFY_LEGACY } = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
+        return `export CODEXFLOW_NOTIFY_LEGACY=${CODEXFLOW_NOTIFY_LEGACY}\n${select()}`;
+      };
     } : undefined,
   });
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
@@ -3375,6 +3506,7 @@ ipcMain.on('pty:resize', (_e, { id, cols, rows }: { id: string; cols: number; ro
 ipcMain.on('pty:close', (_e, { id }: { id: string }) => {
   scheduledMessages.cancelForPty(id);
   ptyManager.close(id);
+  releaseWslPtySession(id);
 });
 
 // 可选：在 resize 期间暂停/恢复数据流，以及与 ConPTY 同步清屏
@@ -3594,7 +3726,6 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       const hasDistro = (() => { try { return wsl.distroExists(requestedDistro); } catch { return false; } })();
       launchedDistro = hasDistro ? requestedDistro : undefined;
       const distroArgv = hasDistro ? ['-d', requestedDistro] as string[] : [];
-      const canUseWt = !bashScript.includes(';');
       // 若 Windows 侧目录不存在，则不传 --cd，避免 WSL 输出 chdir failed 噪声；目录切换由 bashScript 兜底
       const shouldUseCdArgv = (() => {
         try {
@@ -3609,38 +3740,55 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       })();
       const cdArgv = shouldUseCdArgv ? ['--cd', wslCwd] as string[] : [];
       const wslExe = resolveSystemBinary('wsl.exe');
+      const powershellExe = resolveSystemBinary('powershell.exe');
+      const codexCommand = activeProviderId === "codex" ? startupCmd : "";
+      const external = await createWslExternalConsole(wslExe, [...distroArgv, ...cdArgv], cdCmd, startupCmd, !!codexCommand);
+      /** 终端提供运行中的进程和发行版后，注册历史与通知并放行首条命令。 */
+      const openedWsl = () => {
+        void (async () => {
+          const distro = await external.waitUntilReady();
+          if (!distro || !external.isActive()) return;
+          const key = distro.toLowerCase();
+          const sessions = wslExternalSessions.get(key) ?? new Set<() => boolean>();
+          sessions.add(external.isActive);
+          wslExternalSessions.set(key, sessions);
+          let ready = false;
+          try {
+            ready = await prepareWslSessionNotifications(distro, external.isActive, codexCommand, undefined, true);
+          } finally {
+            if (codexCommand) {
+              const { CODEXFLOW_NOTIFY_LEGACY } = codexLegacyNotifyEnvironment("wsl", distro, codexCommand);
+              await external.release(ready ? CODEXFLOW_NOTIFY_LEGACY : null);
+            }
+          }
+        })().catch(() => {});
+        return opened();
+      };
       // 同理：禁用 windowsHide，避免 WT 在 GUI 场景下被隐藏
-      const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--', wslExe, ...distroArgv, ...cdArgv, '--', 'bash', '-lic', bashScript];
-      if (canUseWt) {
-        {
-          const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
-          extLog(`[external] launch wt.exe(wsl) ok=${ok ? 1 : 0}`);
-          if (ok) return opened();
-        }
-        {
-          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
-          extLog(`[external] launch WindowsTerminal.exe(wsl) ok=${ok ? 1 : 0}`);
-          if (ok) return opened();
-        }
+      const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--', powershellExe, ...external.launcherArgs];
+      for (const terminalExe of ['wt.exe', 'WindowsTerminal.exe']) {
+        const ok = await spawnDetachedSafe(terminalExe, wtArgs, wtOptions);
+        extLog(`[external] launch ${terminalExe}(wsl) ok=${ok ? 1 : 0}`);
+        if (ok) return openedWsl();
       }
-      const psArgumentLine = [...distroArgv, ...cdArgv, '--', 'bash', '-lic', bashScript]
+      const psArgumentLine = external.launcherArgs
         .map(quoteWindowsNativeArgument).join(" ").replace(/'/g, "''");
-      const wslExePs = wslExe.replace(/'/g, "''");
-      const psCmd = `Start-Process -FilePath '${wslExePs}' -ArgumentList '${psArgumentLine}' -WindowStyle Normal`;
+      const psExe = powershellExe.replace(/'/g, "''");
+      const psCmd = `Start-Process -FilePath '${psExe}' -ArgumentList '${psArgumentLine}' -WindowStyle Normal`;
       {
-        const powershellExe = resolveSystemBinary('powershell.exe');
         const psEncoded = Buffer.from(psCmd, 'utf16le').toString('base64');
         const ok = await spawnDetachedSafe(powershellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
         extLog(`[external] launch powershell.exe(Start-Process wsl) ok=${ok ? 1 : 0}`);
-        if (ok) return opened();
+        if (ok) return openedWsl();
       }
       // cmd start 同样需要显式传入空标题 `""`，避免把第一个参数当作命令执行
       {
         const cmdExe = resolveSystemBinary('cmd.exe');
-        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', wslExe, ...distroArgv, ...(wslCwd && wslCwd !== '~' ? ['--cd', wslCwd] : []), '--', 'bash', '-lic', bashScript], { windowsHide: false, environment });
+        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', powershellExe, ...external.launcherArgs], { windowsHide: false, environment });
         extLog(`[external] launch cmd.exe(start wsl.exe) ok=${ok ? 1 : 0}`);
-        if (ok) return opened();
+        if (ok) return openedWsl();
       }
+      await external.dispose();
       return { ok: false, error: 'failed to launch external WSL console' } as const;
     }
 
@@ -5183,7 +5331,9 @@ ipcMain.handle('history.list', async (_e, args: {
     // 终端绑定预取由协调器异步恢复，避免索引为空时在 IPC 内同步扫描全部历史目录。
     if (recoveryRequested) return { ok: true, sessions: [] };
     const fallback = await perfLogger.time('history.list.fallback', async () => await collectFallbackSummaries());
-    const page = paginate(fallback);
+    const page = paginate(dedupeSortHistorySummaries([
+      ...fallback, ...filtered.filter(({ filePath }) => isWslSharePath(filePath)),
+    ]));
     // 磁盘补页只读取有限的前缀；同一文件版本已有完整摘要时，保留它的标题和预览。
     const sessions = page.sessions.map((item) => {
       const indexed = item.providerId === "codex" ? getIndexedCodexDisplaySummary(item) : undefined;
@@ -5598,8 +5748,28 @@ async function trashHistoryFilesMany(filePaths: string[]) {
     if (codexTargets.length) {
       await ensureHistoryIndexLoaded();
       if (!isCodexRelationIndexReady()) return { ok: false, code: "stale_plan" };
-      // 归档会话不进入列表索引，但仍可能依赖待删文件的历史前缀。
-      const records = [...getIndexedCodexSessionRecords(), ...await collectCodexSessionRecords("archived")];
+      const wslTargets = codexTargets.filter(isWslSharePath);
+      // WSL 的后台索引可能未扫描活跃会话，明确删除时必须补查目标发行版。
+      const activeRecords = getIndexedCodexSessionRecords();
+      const archives = await collectCodexSessionRecords("archived", wslTargets.length !== codexTargets.length);
+      let wslRecords: Awaited<ReturnType<typeof collectWslCodexDeletionRecords>> = [];
+      if (wslTargets.length) {
+        try {
+          wslRecords = await collectWslCodexDeletionRecords(wslTargets);
+        } catch {
+          return { ok: false, code: "reference_scan_incomplete" };
+        }
+        const verified = new Map(wslRecords.map((record) => [codexSessionPathKey(plainCodexHistoryPath(record.filePath)), record]));
+        for (const target of wslTargets) {
+          const key = codexSessionPathKey(plainCodexHistoryPath(target));
+          const fresh = verified.get(key);
+          if (!fresh) return { ok: false, code: "reference_scan_incomplete" };
+          const cached = activeRecords.find((record) => codexSessionPathKey(plainCodexHistoryPath(record.filePath)) === key);
+          if (cached && (cached.mtimeMs !== fresh.mtimeMs || cached.size !== fresh.size))
+            return { ok: false, code: "stale_plan" };
+        }
+      }
+      const records = [...wslRecords, ...activeRecords, ...archives];
       const plans = codexTargets.map((filePath) => buildCodexRelationDeletePlan(filePath, records, new Map())).filter((plan) => plan.supported);
       const requestedKeys = new Set(codexTargets.map((filePath) => codexSessionPathKey(plainCodexHistoryPath(filePath))));
       const items = plans.flatMap((plan) => selectCodexRelationDeleteItems(plan, "current"))
@@ -5780,13 +5950,6 @@ ipcMain.handle('history.trashMany', async (_e, { filePaths }: { filePaths: strin
 });
 
 /**
- * 规范化会话文件路径，供主进程二次扫描后做稳定比对。
- */
-function codexSessionPathKey(filePath: string): string {
-  return String(filePath || "").trim().replace(/\\/g, "/").toLowerCase();
-}
-
-/**
  * 从历史索引构建会话标题映射；索引缺失时由关系模块回退显示会话编号。
  */
 function buildCodexRelationTitleMap(): Map<string, string> {
@@ -5818,7 +5981,7 @@ ipcMain.handle('history.codexRelationPlan', async (_e, args: { filePath?: string
 /**
  * 确认删除前复核计划版本，再删除当前会话或整棵主代理关联树。
  * 两种范围都使用已展示给用户的内存索引快照，并只复核实际删除目标的文件签名，
- * 活跃会话沿用后台索引；实际删除入口另行补查未进入列表索引的归档引用。
+ * 实际删除入口补查归档引用，以及目标 WSL 发行版里可能未索引的活跃引用。
  */
 ipcMain.handle('history.deleteCodexRelation', async (_e, args: { filePath?: string; version?: string; mode?: "current" | "tree" }) => {
   try {
@@ -7700,6 +7863,7 @@ ipcMain.handle('utils.pathExists', async (_e, args: { path: string; dirOnly?: bo
 ipcMain.handle("codex.accountInfo", async () => {
   try {
     const runtime = resolveCodexBridgeTarget();
+    if (!canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) return { ok: true };
     const bridge = ensureCodexBridge(runtime);
     const info = await bridge.getAccountInfo();
     try { await maybeAutoBackupCodexAuthJsonOnAccountRefresh(info, runtime); } catch {}
@@ -7721,6 +7885,7 @@ async function warmConfiguredCodexUltrafastCatalog(args: {
     const saved = resolveProviderRuntimeEnvFromSettings(cfg, "codex");
     const terminal = enabling && args.terminal ? normalizeTerminal(args.terminal) : saved.terminal;
     const distro = enabling && typeof args.distro === "string" ? args.distro.trim() : saved.distro;
+    if (!canQueryWslRuntime(terminal, distro)) return false;
     const wsl = process.platform === "win32" && terminal === "wsl";
     let cwd = process.platform !== "win32" ? process.cwd() : wsl ? args.wslPath : args.winPath;
     if (!cwd && !args.winPath && !args.wslPath) {
@@ -7843,7 +8008,9 @@ ipcMain.handle("codex.authBackups.delete", async (_e, args: { id: string }) => {
 
 ipcMain.handle("codex.rateLimit", async () => {
   try {
-    const bridge = ensureCodexBridge();
+    const runtime = resolveCodexBridgeTarget();
+    if (!canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) return { ok: true };
+    const bridge = ensureCodexBridge(runtime);
     const snapshot = await bridge.getRateLimit();
     return { ok: true, snapshot };
   } catch (e: any) {
@@ -7863,6 +8030,7 @@ ipcMain.handle("providers.usageAuth", async (_e, providerId: unknown) => {
   if (!isUsageAuthProvider(providerId)) return { ok: false };
   try {
     const runtime = resolveProviderRuntimeEnvFromSettings(settings.getSettings(), providerId);
+    if (!canQueryWslRuntime(runtime.terminal, runtime.distro)) return { ok: false };
     return { ok: true, apiKey: await usesProviderApiKey(providerId, runtime) };
   } catch {
     return { ok: false };
@@ -7873,6 +8041,7 @@ ipcMain.handle("claude.usage", async () => {
   try {
     const cfg = settings.getSettings();
     const env = resolveProviderRuntimeEnvFromSettings(cfg, "claude");
+    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
     const snapshot = await getClaudeUsageSnapshotAsync(env, (command) => prepareExternalClaudeLaunch(command, "wsl", cfg));
     return { ok: true, snapshot };
   } catch (e: any) {
@@ -7883,6 +8052,7 @@ ipcMain.handle("claude.usage", async () => {
 ipcMain.handle("gemini.usage", async () => {
   try {
     const env = resolveProviderRuntimeEnv("gemini");
+    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
     const snapshot = await getGeminiQuotaSnapshotAsync(env);
     return { ok: true, snapshot };
   } catch (e: any) {
@@ -7921,6 +8091,7 @@ ipcMain.handle("antigravity.keys.setActive", (_e, args: { id?: string }) =>
 ipcMain.handle("grok.usage", async () => {
   try {
     const env = resolveProviderRuntimeEnv("grok");
+    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
     const snapshot = await getGrokUsageSnapshotAsync(env);
     return { ok: true, snapshot };
   } catch (e: any) {
@@ -8009,10 +8180,13 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
   let prevDescriptor: CodexBridgeDescriptor | null = null;
   let prevClaudeAgentHistory = false;
   let prevCodexAccountRecordEnabled = false;
+  let prevDiscoverWslRoots = false;
   try {
-    prevDescriptor = deriveCodexBridgeDescriptor(settings.getSettings());
-    prevClaudeAgentHistory = !!(settings.getSettings() as any)?.claudeCode?.readAgentHistory;
-    prevCodexAccountRecordEnabled = !!(settings.getSettings() as any)?.codexAccount?.recordEnabled;
+    const previous = settings.getSettings();
+    prevDescriptor = deriveCodexBridgeDescriptor(previous);
+    prevClaudeAgentHistory = previous.claudeCode?.readAgentHistory === true;
+    prevCodexAccountRecordEnabled = previous.codexAccount?.recordEnabled === true;
+    prevDiscoverWslRoots = shouldDiscoverWslRoots(previous);
     if (partial && typeof partial.locale === 'string' && partial.locale.trim()) {
       // 使用 i18n 通道更新并广播语言，同时继续保存其它设置字段
       try { i18n.setCurrentLocale(String(partial.locale)); } catch {}
@@ -8053,7 +8227,7 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
     configureProxy: true,
     notifications: true,
     refreshCodexAccount: !prevCodexAccountRecordEnabled && nextCodexAccountRecordEnabled,
-    restartIndexer: prevClaudeAgentHistory !== nextClaudeAgentHistory,
+    restartIndexer: prevClaudeAgentHistory !== nextClaudeAgentHistory || prevDiscoverWslRoots !== shouldDiscoverWslRoots(next),
   });
   let merged = next as any;
   try {
@@ -8069,18 +8243,19 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
 
 // Read-only: return the .codex/sessions roots that are currently in use (or can be detected quickly)
 ipcMain.handle('settings.codexRoots', async () => {
+  const includeWsl = shouldDiscoverWslRoots(settings.getSettings());
   try {
     const fromIndexer = getLastIndexerRoots();
     if (fromIndexer && fromIndexer.length > 0) {
       // 仅返回仍存在的目录
       const fs = await import('node:fs/promises');
       const filtered: string[] = [];
-      for (const r of fromIndexer) { try { const st = await fs.stat(r); if (st.isDirectory()) filtered.push(r); } catch {} }
+      for (const r of fromIndexer) { try { if (!includeWsl && isWslSharePath(r)) continue; const st = await fs.stat(r); if (st.isDirectory()) filtered.push(r); } catch {} }
       return { ok: true, roots: filtered };
     }
   } catch {}
   try {
-    const roots = await getSessionsRootsFastAsync();
+    const roots = await getSessionsRootsFastAsync(includeWsl);
     return { ok: true, roots };
   } catch (e: any) {
     return { ok: false, error: String(e) };
@@ -8089,19 +8264,20 @@ ipcMain.handle('settings.codexRoots', async () => {
 
 // Read-only: return the detected session roots for a given provider
 ipcMain.handle('settings.sessionRoots', async (_e, args: { providerId?: string }) => {
+  const includeWsl = shouldDiscoverWslRoots(settings.getSettings());
   const id = String(args?.providerId || 'codex').trim().toLowerCase();
   try {
     const fromIndexer = getLastIndexerRootsByProvider(id);
     if (fromIndexer && fromIndexer.length > 0) {
       const fs = await import('node:fs/promises');
       const filtered: string[] = [];
-      for (const r of fromIndexer) { try { const st = await fs.stat(r); if (st.isDirectory()) filtered.push(r); } catch {} }
+      for (const r of fromIndexer) { try { if (!includeWsl && isWslSharePath(r)) continue; const st = await fs.stat(r); if (st.isDirectory()) filtered.push(r); } catch {} }
       return { ok: true, roots: filtered };
     }
   } catch {}
   try {
     if (id === 'codex') {
-      const roots = await getSessionsRootsFastAsync();
+      const roots = await getSessionsRootsFastAsync(includeWsl);
       return { ok: true, roots };
     }
     if (id === 'claude') {
@@ -8249,8 +8425,7 @@ ipcMain.handle('storage.worktreeProfiles.purge', async (_e, args: { includeCurre
 // 返回可用 WSL 发行版列表（仅列出名称）
 ipcMain.handle('wsl.listDistros', async () => {
   try {
-    const ds = await Promise.resolve(require('./wsl').listDistrosAsync());
-    return { ok: true, distros: ds };
+    return { ok: true, distros: await wsl.listRegisteredWslDistrosAsync() };
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }

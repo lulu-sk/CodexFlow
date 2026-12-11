@@ -223,6 +223,7 @@ type AntigravityNotifyEntry = {
 };
 
 type AntigravityNotifySource = {
+  isActive?: () => boolean;
   filePath: string;
   offset: number;
   remainder: string;
@@ -449,7 +450,7 @@ function dedupeAntigravityRoots(list: SessionsRootCandidate[]): SessionsRootCand
  * 读取 Antigravity 配置根目录候选。
  */
 async function listAntigravityConfigRoots(): Promise<SessionsRootCandidate[]> {
-  const conversationRoots = await getAntigravityRootCandidatesFastAsync();
+  const conversationRoots = await getAntigravityRootCandidatesFastAsync(true, false);
   const roots: SessionsRootCandidate[] = [];
   for (const item of conversationRoots) {
     const root = toAntigravityConfigRootCandidate(item);
@@ -514,7 +515,7 @@ async function listAntigravityNotifyFiles(): Promise<string[]> {
 /**
  * 同步通知源列表，并保留已有读取偏移。
  */
-async function syncAntigravityNotifySources(paths: string[], generation = antigravityNotifyBridgeGeneration): Promise<void> {
+async function syncAntigravityNotifySources(paths: string[], generation = antigravityNotifyBridgeGeneration, isActive?: () => boolean): Promise<void> {
   if (generation !== antigravityNotifyBridgeGeneration) return;
   const normalized = new Set<string>();
   for (const p of paths) {
@@ -522,21 +523,21 @@ async function syncAntigravityNotifySources(paths: string[], generation = antigr
     if (key) normalized.add(key);
   }
   for (const [key, source] of Array.from(antigravityNotifySources.entries())) {
-    if (!normalized.has(key)) {
+    if (!isActive && !source.isActive && !normalized.has(key)) {
       antigravityNotifySources.delete(key);
       logAntigravityNotification(`notify source removed path=${source.filePath}`);
     }
   }
   await Promise.all(paths.map(async (p) => {
     const key = String(p || "").replace(/\\/g, "/").toLowerCase();
-    if (!key || antigravityNotifySources.has(key)) return;
+    if (!key || antigravityNotifySources.has(key) || isActive?.() === false) return;
     let offset = 0;
     try {
       const st = await fsp.stat(p);
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== antigravityNotifyBridgeGeneration) return;
-    antigravityNotifySources.set(key, { filePath: p, offset, remainder: "" });
+    if (isActive?.() !== false) antigravityNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
     logAntigravityNotification(`notify source added path=${p} offset=${offset}`);
   }));
 }
@@ -867,8 +868,12 @@ async function pollAntigravityNotifyFiles(): Promise<void> {
   const generation = antigravityNotifyBridgeGeneration;
   antigravityNotifyPolling = true;
   try {
-    for (const source of Array.from(antigravityNotifySources.values())) {
+    for (const [key, source] of Array.from(antigravityNotifySources.entries())) {
       if (generation !== antigravityNotifyBridgeGeneration) return;
+      if (source.isActive?.() === false) {
+        antigravityNotifySources.delete(key);
+        continue;
+      }
       const entries = await readAntigravityNotifyEntries(source);
       if (generation !== antigravityNotifyBridgeGeneration) return;
       if (!entries.length) continue;
@@ -885,14 +890,23 @@ async function pollAntigravityNotifyFiles(): Promise<void> {
 /**
  * 启动 Antigravity 通知桥接，重复调用只刷新源列表。
  */
-export async function startAntigravityNotificationBridge(getWindow: () => BrowserWindow | null): Promise<void> {
+export async function startAntigravityNotificationBridge(
+  getWindow: () => BrowserWindow | null, wsl?: { roots: SessionsRootCandidate[]; isActive: () => boolean },
+): Promise<void> {
   const generation = antigravityNotifyBridgeGeneration;
   antigravityNotifyWindowGetter = getWindow;
-  const paths = await listAntigravityNotifyFiles();
+  const roots = wsl ? dedupeAntigravityRoots(wsl.roots.flatMap((item) => toAntigravityConfigRootCandidate(item) ?? [])) : [];
+  if (wsl) {
+    for (const root of roots) {
+      if (!wsl.isActive()) return;
+      try { await ensureAntigravityNotificationsAtRoot(root); } catch {}
+    }
+  }
+  const paths = wsl ? roots.flatMap((root) => [path.join(root.path, "hooks", ANTIGRAVITY_NOTIFY_FILENAME)]) : await listAntigravityNotifyFiles();
   if (generation !== antigravityNotifyBridgeGeneration) return;
-  await syncAntigravityNotifySources(paths, generation);
+  await syncAntigravityNotifySources(paths, generation, wsl?.isActive);
   if (generation !== antigravityNotifyBridgeGeneration) return;
-  try {
+  if (!wsl) try {
     const watchList = await Promise.all(paths.map(async (p) => {
       try {
         const st = await fsp.stat(p);

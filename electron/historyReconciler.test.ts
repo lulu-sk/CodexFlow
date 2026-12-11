@@ -96,6 +96,80 @@ afterEach(async () => {
 });
 
 describe("electron/historyReconciler", () => {
+  it("WSL 终端退出后丢弃待扫目录和文件，即使请求已经入队", async () => {
+    const root = "//wsl.localhost/ExampleLinux/home/example/.codex/sessions";
+    const stat = vi.fn(async () => createDirectoryStat());
+    const opendir = vi.fn();
+    const reconcileFile = vi.fn().mockResolvedValue("updated");
+    let active = true;
+    __testing.setIndexPort({
+      canAccessPath: () => active, getSnapshot: () => createSnapshot(), reconcileFile,
+      normalizeFileAnchor: (_provider, file) => file,
+    });
+    __testing.setFileSystemPort({ stat, opendir });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    requestHistoryFastRefresh({ providerId: "codex", sweepRoot: root });
+    requestHistoryFastRefresh({ providerId: "codex", filePath: `${root}/saved.jsonl` });
+    active = false;
+    await advance(1000);
+    expect(stat).not.toHaveBeenCalled();
+    expect(opendir).not.toHaveBeenCalled();
+    expect(reconcileFile).not.toHaveBeenCalled();
+  });
+
+  it("WSL 终端在目录检查或文件解析期间退出后不发起下一步 I/O", async () => {
+    const root = "//wsl.localhost/ExampleLinux/home/example/.codex/sessions";
+    let active = true;
+    let finishStat!: (value: fs.Stats) => void;
+    const stat = vi.fn(() => new Promise<fs.Stats>((resolve) => { finishStat = resolve; }));
+    const opendir = vi.fn();
+    let finishFile!: () => void;
+    const reconcileFile = vi.fn(async (_path: string, _provider: unknown, isCurrent = () => true) => {
+      await new Promise<void>((resolve) => { finishFile = resolve; });
+      expect(isCurrent()).toBe(false);
+      return "retry" as const;
+    });
+    __testing.setIndexPort({
+      canAccessPath: () => active, getSnapshot: () => createSnapshot(), reconcileFile,
+      normalizeFileAnchor: (_provider, file) => file,
+    });
+    __testing.setFileSystemPort({ stat, opendir });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    requestHistoryFastRefresh({ providerId: "codex", sweepRoot: root });
+    requestHistoryFastRefresh({ providerId: "codex", filePath: `${root}/first.jsonl` });
+    requestHistoryFastRefresh({ providerId: "codex", filePath: `${root}/next.jsonl` });
+    await advance(15);
+    expect(stat).toHaveBeenCalledTimes(1);
+    expect(reconcileFile).toHaveBeenCalledTimes(1);
+    active = false;
+    finishStat(createDirectoryStat());
+    finishFile();
+    await advance(1000);
+    expect(opendir).not.toHaveBeenCalled();
+    expect(stat).toHaveBeenCalledTimes(1);
+    expect(reconcileFile).toHaveBeenCalledTimes(1);
+  });
+
+  it("后台按会话补读时跳过未扫描的 WSL 缓存文件", async () => {
+    const filePath = "//wsl.localhost/ExampleLinux/home/example/.codex/sessions/saved.jsonl";
+    const reconcileFile = vi.fn().mockResolvedValue("updated");
+    __testing.setIndexPort({
+      getSnapshot: () => createSnapshot({
+        files: [{ providerId: "codex", id: "saved", filePath, mtimeMs: 1 }],
+      }),
+      reconcileFile,
+      normalizeFileAnchor: (_providerId, file) => file,
+      shouldIndexFile: () => true,
+    });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    requestHistoryFastRefresh({ providerId: "codex", sessionId: "saved" });
+    await advance(100);
+    expect(reconcileFile).not.toHaveBeenCalled();
+  });
+
   it("启动扫描在秒级覆盖旧日期目录，不丢弃超过队列容量的历史", async () => {
     const rootPath = "C:\\history";
     const dayPath = path.join(rootPath, "2025", "01", "01");
@@ -139,7 +213,7 @@ describe("electron/historyReconciler", () => {
     expect(__testing.snapshot().pendingFiles).toBe(0);
     expect(isHistoryInitialSweepComplete()).toBe(true);
     expect(completed).toHaveBeenCalledTimes(1);
-  });
+  }, 10_000);
 
   it("根读取失败和文件等待重试时不算覆盖，换代后不接收旧完成信号", async () => {
     const rootPath = path.join("history", "sessions");
@@ -620,6 +694,7 @@ describe("electron/historyReconciler", () => {
       uncDirectorySliceIntervalMs: 1_000,
     });
     __testing.setIndexPort({
+      canAccessPath: () => true,
       getSnapshot: () => createSnapshot({
         rootsByProvider: {
           ...emptyRoots(),

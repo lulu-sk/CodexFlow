@@ -20,6 +20,7 @@ import { isCodexHistoryFile, readCodexHistoryPrefix } from "./codexHistoryStorag
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
 import settings from "./settings";
+import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
 import { readStoredJson, writeStoredJson } from "./stores/jsonFileStore";
 import { canRemoveProjectEntry } from "./projects/removalPolicy";
 import {
@@ -247,7 +248,8 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
     try { await fsp.appendFile(path.join(process.cwd(), 'projects-debug.log'), line, 'utf8'); } catch {}
   };
 
-  const rootsInfo = await perfLogger.time('projectsFast.getCodexRootsFastAsync', () => getCodexRootsFastAsync());
+  const includeWsl = shouldDiscoverWslRoots(settings.getSettings());
+  const rootsInfo = await perfLogger.time('projectsFast.getCodexRootsFastAsync', () => getCodexRootsFastAsync(undefined, includeWsl));
   await writeDbg(`[FAST] windowsSessions='${rootsInfo.windowsSessions}' wslSessions=${rootsInfo.wsl.length}`);
   const sessionRoots: { root: string; distro?: string }[] = [];
   sessionRoots.push({ root: rootsInfo.windowsSessions });
@@ -276,6 +278,7 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
   // 仅做真实存在性校验（交给 fs.stat 判定），不过度限制路径格式
   const ensureDirExists = async (p?: string) => {
     if (!p || typeof p !== 'string') return false;
+    if (!includeWsl && isWslSharePath(p)) return false;
     try { const st = await fsp.stat(p); return st.isDirectory(); } catch { return false; }
   };
   const limit = (function pLimit(max: number) { let running = 0; const q: (() => void)[] = []; const next = () => { running--; const fn = q.shift(); if (fn) fn(); }; return function<T>(task: () => Promise<T>) { return new Promise<T>((resolve, reject) => { const run = () => { running++; task().then((v) => { next(); resolve(v); }).catch((e) => { next(); reject(e); }); }; if (running < max) run(); else q.push(run); }); }; })(8);
@@ -348,7 +351,8 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
       await ensureDirExists(cleanWin);
 
       const name = deriveProjectDisplayName(cleanWin, cleanWsl);
-      const hasDot = (await pathExists(path.join(cleanWin, '.codex'))) || (await pathExists(path.join(cleanWin, 'codex.json')));
+      const hasDot = (includeWsl || !isWslSharePath(cleanWin))
+        && ((await pathExists(path.join(cleanWin, '.codex'))) || (await pathExists(path.join(cleanWin, 'codex.json'))));
       projects.push({
         id: uid(),
         name,
@@ -453,7 +457,8 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
                   if (!(await hasCodexConversation(fp, prefix))) continue;
                   seen.add(key);
                   const name = deriveProjectDisplayName(cleanWin, cleanWsl);
-                  const hasDot = (await pathExists(path.join(cleanWin, '.codex'))) || (await pathExists(path.join(cleanWin, 'codex.json')));
+                  const hasDot = (includeWsl || !isWslSharePath(cleanWin))
+                    && ((await pathExists(path.join(cleanWin, '.codex'))) || (await pathExists(path.join(cleanWin, 'codex.json'))));
                   projects.push({ id: uid(), name, winPath: cleanWin, wslPath: cleanWsl, hasDotCodex: hasDot, createdAt: Date.now() });
                   agg.added++;
                   if (agg.samples.added.length < DBG_MAX_SAMPLES) agg.samples.added.push(`name='${name}' wsl='${cleanWsl}' win='${cleanWin}' dot=${hasDot}`);
@@ -607,6 +612,11 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
     // 用户目录与后置设置不能因历史缺项或磁盘暂时离线被清除；兼容旧版 add 的 false 标记。
     for (const s of currentStore) {
       try {
+        if (!includeWsl && isWslSharePath(s.winPath)) {
+          const key = canonKey(s.winPath, s.wslPath);
+          if (key && !uniqueMap.has(key)) uniqueMap.set(key, s);
+          continue;
+        }
         if (s.explicitlyAdded !== true && !hasCustomDirRecord(s) && s.hasBuiltInSessions !== false && !normalizeProjectWorktreePostSetup(s.worktreePostSetup)) continue;
         const cleanWin = normalizeWinPath(s.winPath);
         const cleanWsl = s.wslPath ? normWsl(s.wslPath) : "";
