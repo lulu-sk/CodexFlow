@@ -1324,7 +1324,7 @@ export interface UtilsAPI {
   openExternalConsole(args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }): Promise<{ ok: boolean; error?: string }>;
   // 兼容旧名
   openExternalWSLConsole?(args: { wslPath?: string; winPath?: string; distro?: string; startupCmd?: string }): Promise<{ ok: boolean; error?: string }>;
-  pathExists(p: string, dirOnly?: boolean): Promise<{ ok: boolean; exists?: boolean; isDirectory?: boolean; isFile?: boolean; error?: string }>;
+  pathExists(p: string, dirOnly?: boolean, windowsTerminal?: 'internal' | 'external'): Promise<{ ok: boolean; exists?: boolean; isDirectory?: boolean; isFile?: boolean; error?: string }>;
   /** 获取当前用户主目录路径（轻量）。 */
   getHomeDir(): Promise<{ ok: boolean; homeDir?: string; error?: string }>;
   chooseFolder(args?: {

@@ -1083,8 +1083,8 @@ contextBridge.exposeInMainWorld('host', {
     openExternalWSLConsole: async (args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string }) => {
       return await ipcRenderer.invoke('utils.openExternalConsole', args);
     },
-    pathExists: async (p: string, dirOnly?: boolean) => {
-      return await ipcRenderer.invoke('utils.pathExists', { path: p, dirOnly });
+    pathExists: async (p: string, dirOnly?: boolean, windowsTerminal?: 'internal' | 'external') => {
+      return await ipcRenderer.invoke('utils.pathExists', { path: p, dirOnly, windowsTerminal });
     }
     /** 获取当前用户主目录路径（轻量）。 */
     , getHomeDir: async () => {

@@ -7842,12 +7842,21 @@ ipcMain.handle('utils.getHomeDir', async () => {
   }
 });
 
-ipcMain.handle('utils.pathExists', async (_e, args: { path: string; dirOnly?: boolean }) => {
+ipcMain.handle('utils.pathExists', async (_e, args: { path: string; dirOnly?: boolean; windowsTerminal?: 'internal' | 'external' }) => {
   try {
-    const p = String(args?.path || '');
+    const forTerminal = args?.windowsTerminal === 'internal' || args?.windowsTerminal === 'external';
+    if (forTerminal && process.platform !== 'win32') return { ok: false };
+    const rawPath = String(args?.path || '');
+    const p = args?.windowsTerminal === 'external' ? wsl.normalizeWinPath(rawPath) : rawPath;
     if (!p) return { ok: true, exists: false, isDirectory: false, isFile: false } as any;
     const fsp = await import('node:fs/promises');
-    const st = await fsp.stat(p).catch(() => null as any);
+    // 启动前只拦截确定无效的目录，避免慢共享盘或探测失败改变原有启动行为。
+    const stat = fsp.stat(p).catch((error: NodeJS.ErrnoException) => {
+      if (forTerminal && error.code !== 'ENOENT' && error.code !== 'ENOTDIR') throw error;
+      return undefined;
+    });
+    const st = forTerminal ? await promiseWithTimeout(stat, 1500) : await stat;
+    if (st === null) return { ok: false, error: 'Directory check unavailable' };
     if (!st) return { ok: true, exists: false, isDirectory: false, isFile: false } as any;
     const isDirectory = st.isDirectory();
     const isFile = st.isFile();

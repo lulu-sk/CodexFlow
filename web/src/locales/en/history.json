@@ -117,6 +117,7 @@
   "resumeShellMismatchCurrentLabel": "Active mode",
   "resumeFailed": "Failed to resume conversation: {error}",
   "resumeTargetProjectMissing": "Unable to locate the owning project for this session",
+  "resumeDirectoryUnavailable": "The project folder at {path} is unavailable. Restore the folder there, then try again.",
   "panelTitle": "Project History",
   "searchPlaceholder": "Search history…",
   "searchPlaceholderHint": "Search history by title, path, or first prompt",
