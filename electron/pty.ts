@@ -253,6 +253,7 @@ export type PtyOpenResult = {
 
 export class PTYManager {
   private sessions = new Map<string, IPty>();
+  private codexTranscriptJump = new WeakMap<IPty, Promise<boolean | undefined>>();
   private bundledWindowsCodexPtys = new WeakSet<IPty>();
   private backlogs = new Map<string, PtyBacklogBuffer>();
   private ipcPendingById = new Map<string, PtyIpcPendingState>();
@@ -262,6 +263,14 @@ export class PTYManager {
 
   constructor(getWindows: () => BrowserWindow[]) {
     this.getWindows = getWindows;
+  }
+
+  /** 只返回仍在运行的会话的 Codex 首尾跳转能力。 */
+  async getCodexTranscriptJump(id: string): Promise<boolean | undefined> {
+    const session = this.sessions.get(id);
+    if (!session) return undefined;
+    const supported = await this.codexTranscriptJump.get(session);
+    return this.sessions.get(id) === session ? supported : undefined;
   }
 
   /**
@@ -543,6 +552,7 @@ export class PTYManager {
     admin?: boolean;
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
+    probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<boolean | undefined>;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
     prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => () => string;
     onWslStarted?: (id: string) => Promise<void> | void;
@@ -678,6 +688,12 @@ export class PTYManager {
     }
 
     this.sessions.set(id, proc);
+    const probe = opts.probeCodexTranscriptJump;
+    if (probe) {
+      const isWsl = os.platform() === "win32" && termMode === "wsl";
+      const target = { terminal: termMode, distro: isWsl ? opts.distro : undefined, cwd: (isWsl ? opts.wslPath : winPath) || undefined, env };
+      this.codexTranscriptJump.set(proc, Promise.resolve().then(() => probe(target)).catch(() => undefined));
+    }
     // 为该会话建立尾部缓冲，支持渲染进程 reload 后恢复滚动区
     this.backlogs.set(id, new PtyBacklogBuffer(PTY_BACKLOG_MAX_CHARS));
 

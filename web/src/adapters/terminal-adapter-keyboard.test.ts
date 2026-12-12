@@ -235,13 +235,43 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(outbound).toEqual(["\x1b[1;5H", "\x1b[1;5F"]);
   });
 
-  it.each(["shell", "gemini"])("%s 全屏界面的滚动按钮不发送历史跳转键", async (provider) => {
+  it("Codex 输入框紧接铺满屏幕的边框时仍能跳到首尾", async () => {
+    await renderTerminal("\x1b[?1049h\x1b[?1003h\x1b[10;1H" + "─".repeat(term.cols)
+      + "› Ask Codex to do anything\x1b[22;1H");
+    expect(term.buffer.active.getLine(10)?.isWrapped).toBe(true);
+    outbound.length = 0;
+    adapter.scrollToTop();
+    adapter.scrollToBottom();
+    expect(outbound).toEqual(["\x1b[1;5H", "\x1b[1;5F"]);
+  });
+
+  it.each(["shell", "grok"])("%s 全屏界面的滚动按钮不发送历史跳转键", async (provider) => {
     providerId = provider;
     await renderTerminal("\x1b[?1049h\x1b[?1003h\x1b[20;1H› Ask Codex to do anything");
     outbound.length = 0;
     adapter.scrollToTop();
     adapter.scrollToBottom();
     expect(outbound).toEqual([]);
+  });
+
+  it.each(["gemini", "antigravity"])("%s 全屏时发送原生跳转键，普通屏幕由 xterm 滚动", async (provider) => {
+    providerId = provider;
+    await renderTerminal("line\r\n".repeat(80));
+    outbound.length = 0;
+    adapter.scrollToTop();
+    expect(adapter.getScrollSnapshot?.()).toMatchObject({ viewportY: 0, isAtBottom: false });
+    adapter.scrollToBottom();
+    expect(adapter.getScrollSnapshot?.()?.isAtBottom).toBe(true);
+    expect(outbound).toEqual([]);
+
+    await renderTerminal("\x1b[?1049h");
+    adapter.scrollToBottom({ followOutput: true, source: "history-resume" });
+    expect(outbound).toEqual([]);
+    adapter.scrollToTop();
+    adapter.scrollToBottom();
+    pressKey("Home", 36, { ctrlKey: true });
+    pressKey("End", 35, { ctrlKey: true });
+    expect(outbound).toEqual(["\x1b[1;5H", "\x1b[1;5F", "\x1b[1;5H", "\x1b[1;5F"]);
   });
 
   it.each([
@@ -316,11 +346,26 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
   });
 
   it("旧版 Codex 普通缓冲区滚动按钮不向会话发送按键", async () => {
-    await renderTerminal("› Ask Codex to do anything");
+    adapter.setCodexTranscriptJump?.(false);
+    await renderTerminal(Array.from({ length: 80 }, (_, i) => "line " + i + "\r\n").join(""));
+    outbound.length = 0;
+    adapter.scrollToTop();
+    expect(adapter.getScrollSnapshot?.()).toMatchObject({ viewportY: 0, isAtBottom: false });
+    adapter.scrollToBottom();
+    expect(adapter.getScrollSnapshot?.()?.isAtBottom).toBe(true);
+    expect(outbound).toEqual([]);
+  });
+
+  it.each([true, false, undefined])("备用屏幕关闭鼠标报告后按版本处理跳转（支持：%s）", async (supported) => {
+    adapter.setCodexTranscriptJump?.(supported);
+    await renderTerminal("\x1b[?1049h\x1b[20;1H› 尚未发送的草稿\r\n  ← for agents · ? for shortcuts");
     outbound.length = 0;
     adapter.scrollToTop();
     adapter.scrollToBottom();
-    expect(outbound).toEqual([]);
+    expect(outbound).toEqual(supported === false ? [] : ["\x1b[1;5H", "\x1b[1;5F"]);
+    pressKey("Home", 36, { ctrlKey: true });
+    pressKey("End", 35, { ctrlKey: true });
+    expect(outbound.slice(-2)).toEqual(["\x1b[1;5H", "\x1b[1;5F"]);
   });
 
   it("新版草稿和持续滚底请求也能跳转，但无输入框的弹窗不注入按键", async () => {

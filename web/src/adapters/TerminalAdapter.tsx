@@ -62,6 +62,8 @@ export type TerminalAdapterAPI = {
   focus?: () => void;
   blur?: () => void;
   setAppearance: (appearance: Partial<TerminalAppearance>) => void;
+  /** 设置当前 PTY 版本报告的 Codex 首尾跳转能力。 */
+  setCodexTranscriptJump?: (supported: boolean | undefined) => void;
   scrollToTop: () => void;
   /** 滚动到底部；可选择跨异步输出与尺寸重排持续跟随，直到用户主动滚动。 */
   scrollToBottom: (options?: TerminalScrollToBottomOptions) => void;
@@ -2444,20 +2446,23 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     }
   };
 
-  /** Codex／Claude 自管历史时，通过原有输入链路跳转端点，不改变终端输入焦点。 */
-  const scrollTranscriptBoundary = (action: "top" | "bottom"): boolean => {
-    if (!term || term.buffer.active.type !== "alternate") return false;
+  let codexTranscriptJump: boolean | undefined;
+
+  /** 引擎自管历史时，通过原有输入链路跳转端点，不改变终端输入焦点。 */
+  const scrollTranscriptBoundary = (action: "top" | "bottom", allowOtherProviders = true): boolean => {
+    const buffer = term?.buffer.active;
+    if (!term || buffer?.type !== "alternate") return false;
     const providerId = options?.getProviderId?.();
-    if (providerId !== "codex" && providerId !== "claude") return false;
+    if (providerId !== "codex" && providerId !== "claude"
+      && (!allowOtherProviders || (providerId !== "gemini" && providerId !== "antigravity"))) return false;
     if (providerId === "codex") {
-      const snapshot = readCursorTextSnapshot({ linesBefore: term.rows, linesAfter: term.rows });
-      const cursorLine = snapshot ? readLogicalLineAt(term.buffer.active, snapshot.cursorAbsY)?.text || "" : "";
-      if (!snapshot || !isCodexOwnedTranscriptScreen(
-        snapshot.bufferType, term.modes.mouseTrackingMode, snapshot.text, cursorLine,
+      if (codexTranscriptJump === false) return false;
+      // 界面按屏幕行定位输入框，合并折行会把输入框和上一行的边框拼到一起。
+      const lines = Array.from({ length: term.rows }, (_, row) => buffer.getLine(row)?.translateToString(true) ?? "");
+      if (!isCodexOwnedTranscriptScreen(
+        buffer.type, term.modes.mouseTrackingMode, lines.join("\n"), lines[buffer.cursorY], codexTranscriptJump,
       )) return false;
     }
-    // Claude 的滚动快捷键不依赖鼠标报告或输入框，执行中和展开历史时同样可用。
-    viewportReadAnchor = null;
     markViewportUserScroll(`${providerId}.${action}`);
     term.input(action === "top" ? "\x1b[1;5H" : "\x1b[1;5F", true);
     return true;
@@ -2905,7 +2910,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
          */
         const getBoundaryScrollAction = (e: KeyboardEvent): "top" | "bottom" | null => {
           const key = String(e.key || "").toLowerCase();
-          if (!e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return null;
+          if (e.type !== "keydown" || !e.ctrlKey || e.metaKey || e.altKey || e.shiftKey || e.isComposing) return null;
           if (key === "home") return "top";
           if (key === "end") return "bottom";
           return null;
@@ -2930,7 +2935,9 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
          */
         const handleBoundaryScrollAction = (e: KeyboardEvent): boolean => {
           const action = getBoundaryScrollAction(e);
-          if (!action || !canHandleBoundaryScrollAction(action)) return false;
+          if (!action) return false;
+          if (scrollTranscriptBoundary(action)) return true;
+          if (!canHandleBoundaryScrollAction(action)) return false;
           try {
             markViewportUserScroll(`key.${action}`);
             viewportReadAnchor = null;
@@ -3604,6 +3611,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       if (next.fontFamily === appearance.fontFamily && next.theme === appearance.theme) return;
       applyAppearanceToTerminal(next);
     },
+    setCodexTranscriptJump: (supported) => { codexTranscriptJump = supported; },
     scrollToTop: () => {
       try {
         if (scrollTranscriptBoundary("top")) return;
@@ -3613,7 +3621,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       } catch {}
     },
     scrollToBottom: (options?: TerminalScrollToBottomOptions) => {
-      if (scrollTranscriptBoundary("bottom")) return;
+      if (scrollTranscriptBoundary("bottom", !options?.followOutput)) return;
       if (options?.followOutput) {
         startViewportBottomFollow(options);
         return;
