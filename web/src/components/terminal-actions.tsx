@@ -104,29 +104,31 @@ export function TerminalMenu(props: MenuProps) {
   const label = t(history ? "history:continueConversation" : props.terminalOnly ? "terminal:newTerminal" : "terminal:newConsole");
   const title = t(history ? "history:resumeOptions" : "terminal:newOptions");
   const variant = history ? "secondary" : "default";
-  const height = history ? (props.split ? 28 : 36) : 25;
-  return <div className="flex shrink-0 items-center gap-px">
+  const height = history ? (props.split ? 28 : 36) : props.empty ? 25 : 24;
+  // 新建按钮保持完整的圆形或胶囊，更多选项用旁边不抢眼的小箭头；继续对话仍是相连的两段。
+  return <div className={history ? "flex shrink-0 items-center gap-px" : "flex shrink-0 items-center gap-0.5"}>
     <Button variant={variant} size="sm" aria-label={label} title={label}
       onClick={() => history ? props.resume(false, false) : props.open(false)}
-      style={{ height, width: history || props.empty ? "auto" : 27, gap: 4,
-        borderRadius: !more ? 14 : history ? "10px 0 0 10px" : "14px 0 0 14px",
+      style={{ height, width: history || props.empty ? "auto" : 24, gap: 4,
+        borderRadius: !history ? 13 : more ? "10px 0 0 10px" : 14,
         padding: history && props.split ? "0 7px" : history || props.empty ? "0 10px" : 0 }}>
       {history ? <Play size={15}/> : <Plus size={16}/>}
       {history ? <span className="cf-resume-word">{label}</span> : props.empty && label}
     </Button>
     {more && <DropdownMenu>
       <DropdownMenuTrigger>
-        <Button ref={trigger} variant={variant} size="icon" title={title} aria-label={title}
-          style={{ height, width: history ? 27 : 24, borderRadius: history ? "0 10px 10px 0" : "0 14px 14px 0", padding: 0 }}>
-          <ChevronDown size={15}/>
+        <Button ref={trigger} variant={history ? variant : "ghost"} size="icon" title={title} aria-label={title}
+          style={history ? { height, width: 27, borderRadius: "0 10px 10px 0", padding: 0 } : { height: 22, width: 18, borderRadius: 6, padding: 0 }}>
+          <ChevronDown size={history ? 15 : 14}/>
         </Button>
       </DropdownMenuTrigger>
-      <DropdownMenuContent align={history ? "end" : "start"}>
+      {/* 新建菜单只有一项，收紧到与标签栏同一量级；继续对话菜单保持两列尺寸 */}
+      <DropdownMenuContent align={history ? "end" : "start"} className={history ? undefined : "!min-w-0 !rounded-apple !p-1"}>
         <MenuNavigation trigger={trigger}>
           <DropdownMenuItem style={{ padding: 0, background: "transparent", display: "block" }}>
             {history ? <ResumeActions {...props}/> :
-              <button className="flex w-full items-center gap-2 rounded-apple-sm px-3 py-2 hover:bg-[var(--cf-surface-hover)]" onClick={() => props.open(true)}>
-                <ShieldCheck size={16} strokeWidth={1.8}/>{t("terminal:asAdmin", { action: label })}
+              <button className="flex h-7 w-full items-center gap-1.5 rounded-apple-sm px-2 text-[13px] hover:bg-[var(--cf-surface-hover)]" onClick={() => props.open(true)}>
+                <ShieldCheck size={14} strokeWidth={1.8} className="text-[var(--cf-text-secondary)]"/>{t("terminal:asAdmin", { action: label })}
               </button>}
           </DropdownMenuItem>
         </MenuNavigation>
