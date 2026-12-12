@@ -16,8 +16,6 @@ type Props = {
   download: () => void; restart: () => void; cancel: () => void; skip: () => void; release: () => void;
 };
 
-const linkClass = "rounded text-xs text-[var(--cf-text-secondary)] underline-offset-2 hover:text-[var(--cf-text-primary)] hover:underline focus-visible:outline";
-
 /** 以十进制 MB 显示 GitHub 附件和实时速率。 */
 function megabytes(bytes: number, locale: string, fraction = 1): string {
   return `${new Intl.NumberFormat(locale, { maximumFractionDigits: fraction }).format(bytes / 1_000_000)} MB`;
@@ -73,52 +71,52 @@ export function UpdateDialog(props: Props) {
 
   return <Dialog open={props.open} onOpenChange={props.onOpenChange}>
     <DialogContent aria-labelledby={titleId} data-cf-dialog-enter-auto-confirm={!!(idle || failed || ready)}
-      className={cn("cf-update-dialog w-[440px] max-w-[calc(100vw-2rem)] p-0", themeClass)}>
-      <div className="flex items-start gap-3 border-b border-[var(--cf-border)] px-5 py-4">
+      className={cn("cf-panel cf-update-dialog flex w-[440px] max-w-[calc(100vw-2rem)] flex-col overflow-hidden p-0", themeClass)}>
+      <div className="flex shrink-0 items-center gap-3 border-b border-[var(--cf-border)] px-5 py-4">
         <img src={appIcon} className="size-10 rounded-lg" alt="" />
         <div className="min-w-0 flex-1">
           <h2 id={titleId} className="text-[17px] font-semibold">{t("update.title", { version })}</h2>
-          <div className="text-xs text-[var(--cf-text-secondary)]">{t("update.subtitle", { current, size })}</div>
+          <div className="cf-panel-note">{t("update.subtitle", { current, size })}</div>
         </div>
-        <span className={cn("max-w-36 rounded-full px-2 py-1 text-center text-[11px] font-medium",
+        <span className={cn("max-w-36 shrink-0 rounded-full px-2 py-0.5 text-center text-[11px] font-medium",
           ready ? "bg-[var(--cf-green-light)] text-[var(--cf-green-hover)]"
             : failed ? "bg-[var(--cf-red-light)] text-[var(--cf-red-hover)]" : "bg-[var(--cf-accent-light)] text-[var(--cf-accent)]")}>{badge}</span>
       </div>
-      <div key={phase} className="cf-update-stage space-y-3 px-5 py-4">
-        {ready && <div className="flex items-start gap-2 rounded-lg bg-[var(--cf-green-light)] p-3 text-sm">
+      <div key={phase} className="cf-update-stage min-h-0 flex-1 space-y-3 overflow-y-auto px-5 py-4">
+        {ready && <div className="flex items-start gap-2 rounded-lg bg-[var(--cf-green-light)] p-3">
           <CheckCircle2 className="mt-0.5 size-4 shrink-0 text-[var(--cf-green-hover)]" aria-hidden="true" />
           <p>{t("update.readyHint")}</p>
         </div>}
-        {notes ? <ReleaseNotes text={notes} /> : idle && <p className="text-sm text-[var(--cf-text-secondary)]">{t("update.notesFallback")}</p>}
-        {idle && fallback && !state.error && <p className="text-xs text-[var(--cf-text-secondary)]">
+        {notes ? <ReleaseNotes text={notes} /> : idle && <p className="text-[var(--cf-panel-secondary)]">{t("update.notesFallback")}</p>}
+        {idle && fallback && !state.error && <p className="cf-panel-note">
           {state.edition === "dev" ? t("update.unsupported.dev") : state.edition === "installer" ? t("update.unsupported.installer") : t("update.unsupported.platform")}
         </p>}
         {(downloading || preparing) && <div className="space-y-2" aria-live="polite">
           <progress className="cf-update-progress" max={state.total || 1} value={downloading && state.total ? received : undefined} aria-label={badge} />
           {downloading ? <>
-            <div className="text-xs tabular-nums text-[var(--cf-text-secondary)]">
+            <div className="cf-panel-note tabular-nums">
               {state.total && t("update.downloadDetail", {
                 received: megabytes(received, locale), total: size, speed: megabytes(speed, locale),
                 eta: seconds ? t("update.eta", { seconds }) : "—",
               })}
             </div>
-            <p className="text-xs text-[var(--cf-text-secondary)]">{t("update.downloadHint")}</p>
-          </> : <p className="text-sm">{t("update.verifying")}</p>}
+            <p className="cf-panel-note">{t("update.downloadHint")}</p>
+          </> : <p>{t("update.verifying")}</p>}
         </div>}
-        {!!sessions && ready && <p role="alert" className="rounded-lg bg-[var(--cf-yellow-light)] p-3 text-sm text-[var(--cf-warning-foreground)]">{t("update.sessionsWarning", { count: sessions })}</p>}
-        {state.error && (idle || ready || failed) && <div role="alert" className="rounded-lg bg-[var(--cf-red-light)] p-3 text-sm">
+        {!!sessions && ready && <p role="alert" className="rounded-lg bg-[var(--cf-yellow-light)] p-3">{t("update.sessionsWarning", { count: sessions })}</p>}
+        {state.error && (idle || ready || failed) && <div role="alert" className="rounded-lg bg-[var(--cf-red-light)] p-3">
           {t(`update.error.${state.error.code}`)}
           {state.error.code === "file_conflict" && state.error.message && <p className="mt-1 break-all text-xs">{state.error.message}</p>}
         </div>}
       </div>
-      <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--cf-border)] px-5 py-3">
-        <div className="flex flex-wrap items-center gap-2">
+      <div className="cf-panel-bar flex shrink-0 flex-wrap items-center justify-between gap-2 px-5 py-2.5">
+        <div className="flex flex-wrap items-center gap-3">
           {idle && <>
-            <button className={linkClass} onClick={props.skip}>{t("update.skip")}</button>
-            <button className={cn(linkClass, "inline-flex items-center gap-0.5")} onClick={props.release}>{t("update.viewRelease")} <ArrowUpRight className="size-3" aria-hidden="true" /></button>
+            <button className="cf-panel-link" onClick={props.skip}>{t("update.skip")}</button>
+            <button className="cf-panel-link inline-flex items-center gap-0.5" onClick={props.release}>{t("update.viewRelease")} <ArrowUpRight className="size-3" aria-hidden="true" /></button>
           </>}
-          {downloading && <button className={linkClass} onClick={props.cancel}>{t("update.cancelDownload")}</button>}
-          {ready && state.error && <button className={linkClass} onClick={props.release}>{t("update.browserDownload")}</button>}
+          {downloading && <button className="cf-panel-link" onClick={props.cancel}>{t("update.cancelDownload")}</button>}
+          {ready && state.error && <button className="cf-panel-link" onClick={props.release}>{t("update.browserDownload")}</button>}
         </div>
         <div className="ml-auto flex items-center gap-2">
           {failed && !fallback

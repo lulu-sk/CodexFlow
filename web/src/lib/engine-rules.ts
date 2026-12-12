@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import type { BuiltInSessionProviderId } from "./providers/builtins";
+
 export type BuiltInRuleProviderId = "codex" | "claude" | "gemini";
 
 export const BUILT_IN_RULE_PROVIDER_IDS: BuiltInRuleProviderId[] = ["codex", "claude", "gemini"];
 
-const PROVIDER_RULE_FILE_NAME: Record<BuiltInRuleProviderId, string> = {
+const PROVIDER_RULE_FILE_NAME: Record<BuiltInSessionProviderId, string> = {
   codex: "AGENTS.md",
   claude: "CLAUDE.md",
   gemini: "GEMINI.md",
+  antigravity: "GEMINI.md",
+  grok: "AGENTS.md",
 };
 
 /**
@@ -83,22 +87,27 @@ export function getParentPath(pathValue: string): string {
 /**
  * 中文说明：判断当前 provider 的“记录路径”是否需要回退到上一级作为真实引擎根。
  */
-function shouldUseParentAsEngineRoot(providerId: BuiltInRuleProviderId, recordedPath: string): boolean {
+function shouldUseParentAsEngineRoot(providerId: BuiltInSessionProviderId, recordedPath: string): boolean {
   const baseName = getPathBaseName(recordedPath).toLowerCase();
-  if (providerId === "codex") return baseName === "sessions";
+  if (providerId === "codex" || providerId === "grok") return baseName === "sessions";
   if (providerId === "gemini") return baseName === "tmp";
   return false;
 }
 
 /**
  * 中文说明：将设置中记录的路径规范为真实引擎根路径。
- * - Codex：`.../.codex/sessions` -> `.../.codex`
+ * - Codex 和 Grok：去掉末尾的 sessions
+ * - Antigravity：只从标准目录回到 .gemini，避免误改第三方账号的私有文件
  * - Gemini：`.../.gemini/tmp` -> `.../.gemini`
  * - Claude：保持不变
  */
-export function normalizeEngineRootPath(providerId: BuiltInRuleProviderId, recordedPath: string): string {
+export function normalizeEngineRootPath(providerId: BuiltInSessionProviderId, recordedPath: string): string {
   const normalized = trimTrailingPathSeparators(recordedPath);
   if (!normalized) return "";
+  if (providerId === "antigravity") {
+    if (!/[\\/]\.gemini[\\/]antigravity(?:-cli)?[\\/](?:brain|conversations)$/i.test(normalized)) return "";
+    return getParentPath(getParentPath(normalized));
+  }
   if (!shouldUseParentAsEngineRoot(providerId, normalized)) return normalized;
   const parent = getParentPath(normalized);
   return parent || normalized;
@@ -114,7 +123,7 @@ function toPathIdentity(pathValue: string): string {
 /**
  * 中文说明：批量规范并去重引擎根路径列表。
  */
-export function normalizeEngineRootPaths(providerId: BuiltInRuleProviderId, recordedPaths: string[]): string[] {
+export function normalizeEngineRootPaths(providerId: BuiltInSessionProviderId, recordedPaths: string[]): string[] {
   const out: string[] = [];
   const seen = new Set<string>();
   for (const item of Array.isArray(recordedPaths) ? recordedPaths : []) {
@@ -155,14 +164,14 @@ export function joinNativePath(basePath: string, childName: string): string {
 /**
  * 中文说明：获取 provider 对应的规则文件名。
  */
-export function getProviderRuleFileName(providerId: BuiltInRuleProviderId): string {
+export function getProviderRuleFileName(providerId: BuiltInSessionProviderId): string {
   return PROVIDER_RULE_FILE_NAME[providerId];
 }
 
 /**
  * 中文说明：构造全局规则文件完整路径。
  */
-export function getGlobalRuleFilePath(providerId: BuiltInRuleProviderId, engineRootPath: string): string {
+export function getGlobalRuleFilePath(providerId: BuiltInSessionProviderId, engineRootPath: string): string {
   return joinNativePath(engineRootPath, getProviderRuleFileName(providerId));
 }
 
@@ -174,8 +183,9 @@ export function getProjectRuleFilePath(providerId: BuiltInRuleProviderId, projec
 }
 
 /**
- * 中文说明：构造 Codex 的全局 config.toml 路径。
+ * 构造各引擎的用户配置路径。Antigravity 只与 Gemini 共用规则目录。
  */
-export function getCodexConfigTomlPath(engineRootPath: string): string {
-  return joinNativePath(engineRootPath, "config.toml");
+export function getGlobalConfigFilePath(providerId: BuiltInSessionProviderId, engineRootPath: string): string {
+  if (providerId === "antigravity") return joinNativePath(engineRootPath, "antigravity-cli/settings.json");
+  return joinNativePath(engineRootPath, providerId === "codex" || providerId === "grok" ? "config.toml" : "settings.json");
 }

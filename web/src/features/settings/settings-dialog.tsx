@@ -12,19 +12,13 @@ import { useTranslation } from "react-i18next";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { ScrollArea } from "@/components/ui/scroll-area";
 import { Button } from "@/components/ui/button";
-import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
+import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
+import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "./settings-layout";
+import "./settings-dialog.css";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import {
-  getCodexConfigTomlPath,
-  getGlobalRuleFilePath,
-  getProviderRuleFileName,
-  normalizeEngineRootPaths,
-  trimTrailingPathSeparators,
-  type BuiltInRuleProviderId,
-} from "@/lib/engine-rules";
+import { EngineFiles, loadEngineRoots, type EngineRoots } from "./engine-files";
 import { cn, formatBytes } from "@/lib/utils";
 import { HistoryCacheSection } from "./history-cache-section";
 import type { MessageSendShortcut } from "@/types/host";
@@ -47,14 +41,10 @@ import {
   Globe,
   Database,
   Info,
-  Check,
   CheckCircle2,
-  TerminalSquare,
-  ExternalLink,
-  GitMerge,
   Loader2,
 } from "lucide-react";
-import { getBuiltInProviders, isBuiltInProviderId } from "@/lib/providers/builtins";
+import { getBuiltInProviders, isBuiltInProviderId, isBuiltInSessionProviderId, type BuiltInSessionProviderId } from "@/lib/providers/builtins";
 import { resolveProvider } from "@/lib/providers/resolve";
 import { getYoloPresetStartupCmd, isYoloPresetEnabled, isYoloSupportedProviderId } from "@/lib/providers/yolo";
 import {
@@ -83,7 +73,7 @@ import { getCodexCliErrorKindLabel } from "@/lib/codex-cli-error-classifier";
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
 type SendMode = "write_only" | "write_and_enter";
 type PathStyle = "absolute" | "relative";
-type SessionRootsProviderId = BuiltInRuleProviderId | "antigravity" | "grok";
+const SESSION_PROVIDERS: BuiltInSessionProviderId[] = ["codex", "claude", "gemini", "antigravity", "grok"];
 type NotificationPrefs = {
   badge: boolean;
   system: boolean;
@@ -166,6 +156,7 @@ function normalizeNotificationPrefs(value: Partial<NotificationPrefs> | null | u
 export type SettingsDialogProps = {
   open: boolean;
   onOpenChange: (v: boolean) => void;
+  onPreviewColors?: (colors: { theme: ThemeSetting; terminalTheme: TerminalThemeId }) => void;
   values: {
     providers: {
       activeId: string;
@@ -263,23 +254,6 @@ type AutoProfilesInfo = {
 
 type WorktreeProfilesInfo = AutoProfilesInfo;
 
-/**
- * 规范只读会话根路径列表，保留原始目录语义并去除重复项。
- */
-function normalizeReadOnlySessionRootPaths(recordedPaths: string[]): string[] {
-  const out: string[] = [];
-  const seen = new Set<string>();
-  for (const item of Array.isArray(recordedPaths) ? recordedPaths : []) {
-    const normalized = trimTrailingPathSeparators(String(item || ""));
-    if (!normalized) continue;
-    const key = normalized.replace(/\\/g, "/").toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    out.push(normalized);
-  }
-  return out;
-}
-
 type SectionKey = "basic" | "providers" | "gitWorktree" | "notifications" | "terminal" | "networkAccount" | "data";
 
 const NAV_ORDER: SectionKey[] = ["basic", "providers", "gitWorktree", "terminal", "notifications", "networkAccount", "data"];
@@ -362,6 +336,7 @@ function createCustomProviderId(name: string, existingIds: Set<string>): string 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
   onOpenChange,
+  onPreviewColors,
   values,
   onSave,
 }) => {
@@ -656,11 +631,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [gitWorktreeDetectingPaths, setGitWorktreeDetectingPaths] = useState<boolean>(false);
   const [gitWorktreeDetectedGitPath, setGitWorktreeDetectedGitPath] = useState<string>("");
   const [gitWorktreeDetectedGitBashPath, setGitWorktreeDetectedGitBashPath] = useState<string>("");
-  const [codexRoots, setCodexRoots] = useState<string[]>([]);
-  const [claudeRoots, setClaudeRoots] = useState<string[]>([]);
-  const [geminiRoots, setGeminiRoots] = useState<string[]>([]);
-  const [antigravityRoots, setAntigravityRoots] = useState<string[]>([]);
-  const [grokRoots, setGrokRoots] = useState<string[]>([]);
+  const [engineRoots, setEngineRoots] = useState<Partial<Record<BuiltInSessionProviderId, EngineRoots>>>({});
+  const requestedRoots = useRef(new Set<BuiltInSessionProviderId>());
   const [lang, setLang] = useState<string>(values.locale || "en");
   const [theme, setTheme] = useState<ThemeSetting>(normalizeThemeSetting(values.theme));
   const [multiInstanceEnabled, setMultiInstanceEnabled] = useState<boolean>(!!values.multiInstanceEnabled);
@@ -744,7 +716,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [worktreeProfilesConfirmOpen, setWorktreeProfilesConfirmOpen] = useState(false);
   const [worktreeProfilesFeedback, setWorktreeProfilesFeedback] = useState<{ open: boolean; message: string; isError: boolean }>({ open: false, message: "", isError: false });
   const [worktreeProfilesError, setWorktreeProfilesError] = useState<string | null>(null);
-  const scrollRef = useRef<HTMLDivElement | null>(null);
   const dataSectionLoadedRef = useRef(false);
   const initFromValuesOnceRef = useRef(false);
 
@@ -840,10 +811,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       } catch {}
 
       const gitCandidates = [
-        "C:\\\\Program Files\\\\Git\\\\cmd\\\\git.exe",
-        "C:\\\\Program Files\\\\Git\\\\bin\\\\git.exe",
-        "C:\\\\Program Files (x86)\\\\Git\\\\cmd\\\\git.exe",
-        "C:\\\\Program Files (x86)\\\\Git\\\\bin\\\\git.exe",
+        "C:\\Program Files\\Git\\cmd\\git.exe",
+        "C:\\Program Files\\Git\\bin\\git.exe",
+        "C:\\Program Files (x86)\\Git\\cmd\\git.exe",
+        "C:\\Program Files (x86)\\Git\\bin\\git.exe",
         userProfile ? `${userProfile}\\AppData\\Local\\Programs\\Git\\cmd\\git.exe` : "",
         userProfile ? `${userProfile}\\AppData\\Local\\Programs\\Git\\bin\\git.exe` : "",
       ].filter(Boolean);
@@ -857,8 +828,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       setGitWorktreeDetectedGitPath(detectedGit);
 
       const gitBashCandidates = [
-        "C:\\\\Program Files\\\\Git\\\\git-bash.exe",
-        "C:\\\\Program Files (x86)\\\\Git\\\\git-bash.exe",
+        "C:\\Program Files\\Git\\git-bash.exe",
+        "C:\\Program Files (x86)\\Git\\git-bash.exe",
         userProfile ? `${userProfile}\\AppData\\Local\\Programs\\Git\\git-bash.exe` : "",
       ].filter(Boolean);
       let detectedGitBash = "";
@@ -879,24 +850,24 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     void detectGitWorktreePaths();
   }, [open, activeSection, detectGitWorktreePaths]);
 
-  /**
-   * 拉取指定引擎的会话根路径列表，并规范为真实“引擎根路径”用于展示与操作。
-   */
-  const fetchSessionRoots = useCallback(async (providerId: SessionRootsProviderId): Promise<string[]> => {
-    try {
-      if (window.host.settings.sessionRoots) {
-        const roots = await window.host.settings.sessionRoots({ providerId });
-        if (providerId === "antigravity" || providerId === "grok")
-          return normalizeReadOnlySessionRootPaths(Array.isArray(roots) ? roots : []);
-        return normalizeEngineRootPaths(providerId, Array.isArray(roots) ? roots : []);
-      }
-      if (providerId === "codex") {
-        const roots = await window.host.settings.codexRoots();
-        return normalizeEngineRootPaths(providerId, Array.isArray(roots) ? roots : []);
-      }
-    } catch { }
-    return [];
-  }, []);
+  // 引擎页只探测当前选择。数据页复用结果，关闭设置后丢弃旧请求；上次结果留作重新打开时的占位，避免版面跳动。
+  useEffect(() => {
+    if (!open) {
+      requestedRoots.current = new Set();
+      return;
+    }
+    const providers = activeSection === "data" ? SESSION_PROVIDERS
+      : activeSection === "providers" && isBuiltInSessionProviderId(providerEditingId) ? [providerEditingId] : [];
+    const requested = requestedRoots.current;
+    for (const id of providers) {
+      if (requested.has(id)) continue;
+      requested.add(id);
+      void loadEngineRoots(id).then((roots) => {
+        if (requested === requestedRoots.current)
+          setEngineRoots((previous) => ({ ...previous, [id]: roots }));
+      });
+    }
+  }, [open, activeSection, providerEditingId]);
 
   /**
    * 在系统文件管理器中打开给定路径（失败则给出统一提示）。
@@ -913,105 +884,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       return false;
     }
   }, [t]);
-
-  /**
-   * 打开引擎根路径。
-   */
-  const openSessionRootPath = useCallback(async (root: string) => {
-    await openPathInSystem(root);
-  }, [openPathInSystem]);
-
-  /**
-   * 打开文本文件进行编辑（文件不存在时给出明确提示）。
-   */
-  const openEditableFile = useCallback(async (filePath: string, missingMessage: string) => {
-    const target = String(filePath || "").trim();
-    if (!target) return;
-    try {
-      const stat = await window.host.utils.pathExists(target);
-      if (!(stat && stat.ok && stat.exists && stat.isFile)) {
-        alert(missingMessage);
-        return;
-      }
-    } catch {
-      alert(missingMessage);
-      return;
-    }
-    await openPathInSystem(target);
-  }, [openPathInSystem]);
-
-  /**
-   * 编辑全局规则文件（按引擎映射 AGENTS/CLAUDE/GEMINI）。
-   */
-  const editGlobalRuleFile = useCallback(async (providerId: BuiltInRuleProviderId, root: string) => {
-    const ruleFileName = getProviderRuleFileName(providerId);
-    const target = getGlobalRuleFilePath(providerId, root);
-    await openEditableFile(
-      target,
-      String(t("settings:engineRoots.ruleMissing", { file: ruleFileName })),
-    );
-  }, [openEditableFile, t]);
-
-  /**
-   * 编辑 Codex 全局配置文件 config.toml。
-   */
-  const editCodexConfigFile = useCallback(async (root: string) => {
-    const target = getCodexConfigTomlPath(root);
-    await openEditableFile(
-      target,
-      String(t("settings:engineRoots.configMissing", { file: "config.toml" })),
-    );
-  }, [openEditableFile, t]);
-
-  /**
-   * 渲染引擎根路径列表（含紧凑操作入口：编辑规则/编辑配置/打开目录）。
-   */
-  const renderEngineRoots = useCallback((providerId: BuiltInRuleProviderId | null, roots: string[], emptyTextKey: string) => {
-    if (roots.length <= 0) {
-      return <div className="text-xs text-[var(--cf-text-secondary)]">{t(emptyTextKey)}</div>;
-    }
-    return (
-      <div className="max-h-48 overflow-auto rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs">
-        <ul className="space-y-1">
-          {roots.map((root) => (
-            <li key={root} className="flex items-center gap-2" title={root}>
-              <span className="flex-1 min-w-0 truncate">{root}</span>
-              <div className="shrink-0 flex items-center gap-1">
-                {providerId === "codex" ? (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="h-6 px-2"
-                    onClick={() => { void editCodexConfigFile(root); }}
-                  >
-                    {t("settings:engineRoots.actions.editConfig")}
-                  </Button>
-                ) : null}
-                {providerId ? (
-                  <Button
-                    size="xs"
-                    variant="ghost"
-                    className="h-6 px-2"
-                    onClick={() => { void editGlobalRuleFile(providerId, root); }}
-                  >
-                    {t("settings:engineRoots.actions.editRule")}
-                  </Button>
-                ) : null}
-                <Button
-                  size="xs"
-                  variant="ghost"
-                  className="h-6 px-2"
-                  onClick={() => { void openSessionRootPath(root); }}
-                >
-                  {t("settings:engineRoots.actions.openRoot")}
-                </Button>
-              </div>
-            </li>
-          ))}
-        </ul>
-      </div>
-    );
-  }, [editCodexConfigFile, editGlobalRuleFile, openSessionRootPath, t]);
 
   useEffect(() => {
     if (!open) return;
@@ -1494,20 +1366,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     void refreshAppDataInfo();
     void refreshAutoProfilesInfo();
     void refreshWorktreeProfilesInfo();
-    void Promise.all([
-      fetchSessionRoots("codex"),
-      fetchSessionRoots("claude"),
-      fetchSessionRoots("gemini"),
-      fetchSessionRoots("antigravity"),
-      fetchSessionRoots("grok"),
-    ]).then(([codex, claude, gemini, antigravity, grok]) => {
-      setCodexRoots(codex);
-      setClaudeRoots(claude);
-      setGeminiRoots(gemini);
-      setAntigravityRoots(antigravity);
-      setGrokRoots(grok);
-    });
-  }, [open, activeSection, refreshAppDataInfo, refreshAutoProfilesInfo, refreshWorktreeProfilesInfo, fetchSessionRoots]);
+  }, [open, activeSection, refreshAppDataInfo, refreshAutoProfilesInfo, refreshWorktreeProfilesInfo]);
 
   const sections = useMemo(() => {
     return NAV_ORDER.map((key) => {
@@ -1517,96 +1376,74 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           title: t("settings:sections.basic.title"),
           description: t("settings:sections.basic.desc"),
           content: (
-            <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:language.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:language.help")}</p>
-                  <div className="max-w-xs">
-                    <Select
-                      value={lang}
-                      onValueChange={async (code) => {
-                        try {
-                          setLang(code);
-                          await changeAppLanguage(code);
-                        } catch {
-                          setLang(code);
-                        }
-                      }}
-                    >
-                      <SelectTrigger>
-                        <span className="truncate text-left">
-                          {labelOf(lang) || (t("settings:language.placeholder") as string)}
-                        </span>
-                      </SelectTrigger>
-                      <SelectContent>
-                        {availableLangs.map((code) => (
-                          <SelectItem key={code} value={code}>
-                            {labelOf(code)}
-                          </SelectItem>
-                        ))}
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:appearance.theme.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">
-                    {t("settings:appearance.theme.help", { mode: systemThemeLabel })}
-                  </p>
-                  <div className="max-w-xs">
-                    <Select value={theme} onValueChange={(value) => setTheme(normalizeThemeSetting(value))}>
-                      <SelectTrigger>
-                        <span className="truncate text-left">{themeLabel(theme)}</span>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="system">{t("settings:appearance.theme.system")}</SelectItem>
-                        <SelectItem value="light">{t("settings:appearance.theme.light")}</SelectItem>
-                        <SelectItem value="dark">{t("settings:appearance.theme.dark")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                  <div className="text-xs text-slate-500">
-                    {t("settings:appearance.theme.note", { current: themeLabel(normalizeThemeSetting(theme === "system" ? systemTheme : theme)) })}
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:ideOpen.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:ideOpen.help")}</p>
-                  <div className="max-w-xs">
-                    <Select
-                      value={defaultIde.mode}
-                      onValueChange={(value) => {
-                        const mode = value === "builtin" ? "builtin" : value === "custom" ? "custom" : "auto";
-                        setDefaultIde((prev) => ({ ...prev, mode }));
-                      }}
-                    >
-                      <SelectTrigger>
-                        <span className="truncate text-left">
-                          {defaultIde.mode === "builtin"
-                            ? t("settings:ideOpen.modeBuiltin")
-                            : defaultIde.mode === "custom"
-                              ? t("settings:ideOpen.modeCustom")
-                              : t("settings:ideOpen.modeAuto")}
-                        </span>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="auto">{t("settings:ideOpen.modeAuto")}</SelectItem>
-                        <SelectItem value="builtin">{t("settings:ideOpen.modeBuiltin")}</SelectItem>
-                        <SelectItem value="custom">{t("settings:ideOpen.modeCustom")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
+            <div className="space-y-3">
+              <section className="settings-group">
+                <SettingsRow label={t("settings:language.label")} help={t("settings:language.help")}>
+                  <Select
+                    value={lang}
+                    onValueChange={async (code) => {
+                      try {
+                        setLang(code);
+                        await changeAppLanguage(code);
+                      } catch {
+                        setLang(code);
+                      }
+                    }}
+                  >
+                    <SelectTrigger aria-label={t("settings:language.label")}>
+                      <span className="truncate text-left">
+                        {labelOf(lang) || (t("settings:language.placeholder") as string)}
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      {availableLangs.map((code) => (
+                        <SelectItem key={code} value={code}>
+                          {labelOf(code)}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
+                <SettingsRow label={t("settings:appearance.theme.label")} help={t("settings:appearance.theme.help", { mode: systemThemeLabel })}>
+                  <Select value={theme} onValueChange={(value) => {
+                    const next = normalizeThemeSetting(value);
+                    setTheme(next);
+                    onPreviewColors?.({ theme: next, terminalTheme });
+                  }}>
+                    <SelectTrigger aria-label={t("settings:appearance.theme.label")}>
+                      <span className="truncate text-left">{themeLabel(theme)}</span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="system">{t("settings:appearance.theme.system")}</SelectItem>
+                      <SelectItem value="light">{t("settings:appearance.theme.light")}</SelectItem>
+                      <SelectItem value="dark">{t("settings:appearance.theme.dark")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
+                <SettingsRow label={t("settings:ideOpen.label")} help={t("settings:ideOpen.help")}>
+                  <Select
+                    value={defaultIde.mode}
+                    onValueChange={(value) => {
+                      const mode = value === "builtin" ? "builtin" : value === "custom" ? "custom" : "auto";
+                      setDefaultIde((prev) => ({ ...prev, mode }));
+                    }}
+                  >
+                    <SelectTrigger aria-label={t("settings:ideOpen.label")}>
+                      <span className="truncate text-left">
+                        {defaultIde.mode === "builtin"
+                          ? t("settings:ideOpen.modeBuiltin")
+                          : defaultIde.mode === "custom"
+                            ? t("settings:ideOpen.modeCustom")
+                            : t("settings:ideOpen.modeAuto")}
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="auto">{t("settings:ideOpen.modeAuto")}</SelectItem>
+                      <SelectItem value="builtin">{t("settings:ideOpen.modeBuiltin")}</SelectItem>
+                      <SelectItem value="custom">{t("settings:ideOpen.modeCustom")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
                   {defaultIde.mode === "builtin" ? (
                     <div className="max-w-xs space-y-1.5">
                       <Label className="text-xs text-slate-600">{t("settings:ideOpen.builtinLabel")}</Label>
@@ -1659,20 +1496,17 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </div>
                     </div>
                   ) : null}
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:experimental.title")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:experimental.title")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500 dark:text-[var(--cf-text-secondary)]">
                     {t("settings:experimental.desc")}
                   </p>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={multiInstanceEnabled}
                       onChange={(event) => setMultiInstanceEnabled(event.target.checked)}
                     />
@@ -1683,7 +1517,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">
                         {t("settings:experimental.multiInstance.desc")}
                       </p>
-                      <div className="mt-3">
+                    </div>
+                  </label>
+                  <details className="settings-details">
+                    <summary>{t("settings:experimental.multiInstance.howToTitle")} · {t("settings:experimental.multiInstance.warningsTitle")}</summary>
+                    <div className="mt-2 grid gap-3 sm:grid-cols-2">
+                      <div>
                         <div className="text-xs font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
                           {t("settings:experimental.multiInstance.howToTitle")}
                         </div>
@@ -1692,7 +1531,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           <li>{t("settings:experimental.multiInstance.howTo2")}</li>
                         </ul>
                       </div>
-                      <div className="mt-3">
+                      <div>
                         <div className="text-xs font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
                           {t("settings:experimental.multiInstance.warningsTitle")}
                         </div>
@@ -1702,21 +1541,19 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         </ul>
                       </div>
                     </div>
-                  </label>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:codexErrorHandling.title")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
+                  </details>
+                </div>
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:codexErrorHandling.title")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500 dark:text-[var(--cf-text-secondary)]">
                     {t("settings:codexErrorHandling.help")}
                   </p>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={codexErrorHandling.detectionEnabled}
                       onChange={(event) => {
                         setCodexErrorHandling((prev) => normalizeCodexErrorHandlingPrefs({ ...prev, detectionEnabled: event.target.checked }));
@@ -1731,10 +1568,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:opacity-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={codexErrorHandling.notifyReconnectErrors}
                       disabled={!codexErrorHandling.detectionEnabled}
                       onChange={(event) => {
@@ -1750,10 +1587,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 disabled:opacity-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={codexErrorHandling.autoContinueEnabled}
                       disabled={!codexErrorHandling.detectionEnabled}
                       onChange={(event) => {
@@ -1771,7 +1608,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </label>
                   {codexErrorHandling.detectionEnabled && codexErrorHandling.autoContinueEnabled ? (
                     <>
-                      <div className="rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)]">
+                      <div className="settings-inset px-3 py-3">
                         <div className="text-sm font-medium text-slate-800 dark:text-[var(--cf-text-primary)]">
                           {t("settings:codexErrorHandling.errorTypes.label")}
                         </div>
@@ -1779,7 +1616,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           {CODEX_AUTO_CONTINUE_ERROR_KINDS.map((kind) => {
                             const checked = codexErrorHandling.autoContinueErrorKinds.includes(kind);
                             return (
-                              <label key={kind} className="flex items-center gap-2 rounded-md border border-slate-200/60 bg-slate-50/70 px-2.5 py-2 text-xs text-slate-700 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:text-[var(--cf-text-primary)]">
+                              <label key={kind} className="flex cursor-pointer items-center gap-2 py-0.5 text-xs">
                                 <input
                                   type="checkbox"
                                   className="h-3.5 w-3.5 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
@@ -1840,8 +1677,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </>
                   ) : null}
-                </CardContent>
-              </Card>
+                </div>
+              </section>
             </div>
           ),
         };
@@ -1854,16 +1691,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         const effectiveIcon = resolveProvider(editingItem, { themeMode: effectiveThemeMode }).iconSrc || "";
         const effectiveIconDarkPreview = resolveProvider(editingItem, { themeMode: "dark" }).iconSrc || "";
         const hasLightOverride = typeof editingItem.iconDataUrl === "string" && editingItem.iconDataUrl.trim().length > 0;
-        const hasDarkOverride = typeof editingItem.iconDataUrlDark === "string" && editingItem.iconDataUrlDark.trim().length > 0;
         const darkOverrideEnabled = providerEditingId === "codex" ? true : showDarkIconOverride;
         const defaultStartupCmd = editingBuiltIn?.defaultStartupCmd || "";
         const yoloSupported = isYoloSupportedProviderId(providerEditingId);
         const yoloPresetCmd = yoloSupported ? getYoloPresetStartupCmd(providerEditingId) : null;
         const yoloEnabled = yoloSupported ? isYoloPresetEnabled(providerEditingId, editingItem.startupCmd) : false;
-        const startupCmdLocked = providerEditingId === "terminal" || yoloEnabled;
+        const startupCmdLocked = providerEditingId === "terminal";
         const startupCmdValue = providerEditingId === "terminal"
           ? ""
-          : (yoloEnabled && yoloPresetCmd ? yoloPresetCmd : (editingItem.startupCmd || ""));
+          : (editingItem.startupCmd || "");
         const effectiveLabel = isBuiltInProviderId(providerEditingId)
           ? (t(`providers:items.${providerEditingId}`) as string)
           : (String(editingItem.displayName || "").trim() || String(t("settings:providers.defaultName", "自定义引擎") || "").trim() || "自定义引擎");
@@ -1873,39 +1709,28 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           title: t("settings:sections.providers.title"),
           description: t("settings:sections.providers.desc"),
           content: (
-            <div className="space-y-4 animate-in fade-in duration-500">
-              {/* Engine Selector Tiles */}
-              <div className="space-y-4">
-                <div className="flex items-center gap-2">
-                  <h3 className="mr-auto text-sm font-bold uppercase tracking-wider text-slate-400 dark:text-slate-500">{t("settings:providers.listTitle")}</h3>
-                  {/* 新增内置引擎默认 YOLO：紧凑胶囊开关，说明放入悬停提示以节省纵向空间 */}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold">{t("settings:providers.listTitle")}</h3>
+                <div className="flex flex-wrap items-center gap-3">
                   <button
                     type="button"
                     role="switch"
                     aria-checked={defaultYoloForNewEngines === true}
                     title={t("settings:providers.defaultYolo.detail") as string}
                     onClick={() => setDefaultYoloForNewEngines(defaultYoloForNewEngines !== true)}
-                    className={cn(
-                      "flex h-8 items-center gap-1.5 rounded-full border px-3 text-xs font-medium transition-colors",
-                      defaultYoloForNewEngines === true
-                        ? "border-[var(--cf-accent)]/40 bg-[var(--cf-accent)]/10 text-[var(--cf-accent)] dark:text-white"
-                        : "border-slate-200 text-slate-500 hover:border-slate-300 dark:border-white/15 dark:text-slate-400 dark:hover:bg-white/5"
-                    )}
+                    className="flex items-center gap-2 text-xs text-[var(--cf-text-secondary)]"
                   >
-                    <span className={cn(
-                      "flex h-3.5 w-3.5 shrink-0 items-center justify-center rounded border",
-                      defaultYoloForNewEngines === true ? "border-[var(--cf-accent)] bg-[var(--cf-accent)] text-white" : "border-slate-300 dark:border-white/25"
-                    )}>
-                      {defaultYoloForNewEngines === true && <Check className="h-2.5 w-2.5" />}
-                    </span>
                     {t("settings:providers.defaultYolo.label")}
+                    <span className="settings-switch" />
                   </button>
-                  <Button variant="outline" size="sm" onClick={addCustomProvider} className="h-8 rounded-full border-dashed px-3 dark:border-white/20 dark:hover:bg-white/5">
+                  <Button variant="outline" size="sm" onClick={addCustomProvider}>
                     <Plus className="mr-1.5 h-3.5 w-3.5" />
                     {t("settings:providers.add")}
                   </Button>
                 </div>
-                <div className="flex flex-wrap gap-3">
+              </div>
+              <div className="settings-engines">
 	                  {orderedProviders.map((p) => {
 	                    const isActive = p.id === providersActiveId;
 	                    const isEditing = p.id === providerEditingId;
@@ -1919,269 +1744,207 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         key={p.id}
                         type="button"
                         onClick={() => setProviderEditingId(p.id)}
-                        className={cn(
-                          "relative group flex flex-col items-center justify-center p-2 w-[84px] h-[84px] rounded-xl border transition-all duration-200",
-                          isEditing
-                            ? "bg-[var(--cf-accent)]/5 border-[var(--cf-accent)] ring-1 ring-[var(--cf-accent)] dark:bg-[var(--cf-accent)]/10"
-                            : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10 hover:border-slate-300 dark:hover:border-white/20"
-                        )}
+                        title={label}
+                        aria-pressed={isEditing}
                       >
-                        <div className={cn(
-                          "flex h-8 w-8 items-center justify-center rounded-lg bg-slate-50 dark:bg-black/20 mb-1.5 transition-transform group-hover:scale-110",
-                          isEditing && "bg-white shadow-sm dark:bg-white/10"
-                        )}>
-                          {iconSrc ? <img src={iconSrc} className="h-5 w-5 object-contain" alt="" /> : <Cpu className="h-5 w-5 text-slate-300" />}
-                        </div>
-                        <span className={cn(
-                          "text-[10px] font-bold truncate w-full text-center px-1",
-                          isEditing ? "text-[var(--cf-accent)] dark:text-white" : "text-slate-600 dark:text-slate-400"
-                        )}>{label}</span>
-                        {isActive && (
-                          <div className="absolute top-1 right-1 h-1.5 w-1.5 rounded-full bg-[var(--cf-accent)] shadow-[0_0_8px_var(--cf-accent)]" />
-                        )}
+                        {iconSrc ? <img src={iconSrc} className="h-5 w-5 shrink-0 object-contain" alt="" /> : <Cpu className="h-5 w-5" />}
+                        <span className="truncate">{label}</span>
+                        {isActive && <span className="settings-default-dot" aria-label={t("settings:providers.active.label")} />}
                       </button>
                     );
                   })}
-                </div>
               </div>
 
-              {/* Editor Area */}
-              <div className="rounded-3xl border border-slate-200 dark:border-white/10 bg-slate-50/50 dark:bg-white/[0.02] p-4 space-y-4">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-3">
-                    <div className="h-10 w-10 rounded-2xl bg-white dark:bg-white/10 flex items-center justify-center shadow-sm border border-slate-100 dark:border-white/5">
-                      {effectiveIcon ? <img src={effectiveIcon} className="h-6 w-6 object-contain" alt="" /> : <Settings2 className="h-5 w-5 text-slate-400" />}
-                    </div>
-                    <div>
-                      <h4 className="text-lg font-bold text-slate-900 dark:text-white">{effectiveLabel}</h4>
-                      <p className="text-xs text-slate-400 font-mono">{providerEditingId}</p>
-                    </div>
-                  </div>
+              <div className="settings-group">
+                <div className="flex items-center justify-between gap-2 pb-2">
+                  <h3 className="truncate text-sm font-semibold" title={providerEditingId}>{effectiveLabel}</h3>
                   <div className="flex items-center gap-2">
                     <Button
-                      variant={providersActiveId === providerEditingId ? "secondary" : "outline"}
-                      size="sm"
+                      variant="ghost"
+                      size="xs"
                       onClick={() => setActiveProvider(providerEditingId)}
                       disabled={providersActiveId === providerEditingId}
-                      className="rounded-full px-4"
+                      className="settings-default-action"
                     >
                       {providersActiveId === providerEditingId ? <CheckCircle2 className="mr-1.5 h-3.5 w-3.5" /> : <Star className="mr-1.5 h-3.5 w-3.5" />}
-                      {t("settings:providers.setActive")}
+                      {t(providersActiveId === providerEditingId ? "settings:providers.active.label" : "settings:providers.setActive")}
                     </Button>
                     {!isBuiltInProviderId(providerEditingId) && (
-                      <Button variant="ghost" size="icon" onClick={() => removeCustomProvider(providerEditingId)} className="rounded-full text-red-500 hover:text-red-600 hover:bg-red-50 dark:hover:bg-red-500/10">
+                    <Button aria-label={t("settings:providers.remove")} variant="ghost" size="icon-sm" onClick={() => removeCustomProvider(providerEditingId)} className="text-red-500">
                         <Trash2 className="h-4 w-4" />
                       </Button>
                     )}
                   </div>
                 </div>
 
-                <div className="grid gap-4">
-                  {/* Basic Config */}
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-2 text-xs font-bold text-slate-400 dark:text-slate-600 uppercase tracking-widest pl-1">
-                      <Settings2 className="h-3.5 w-3.5" />
-                      {t("settings:sections.basic.title")}
-                    </div>
-                    <div className="grid gap-4 sm:grid-cols-2">
-                      <div className="space-y-1.5">
-                        <Label className="text-xs font-bold text-slate-500 ml-1">{t("settings:providers.fields.name")}</Label>
-                        <Input
-                          value={isBuiltInProviderId(providerEditingId) ? (t(`providers:items.${providerEditingId}`) as string) : (editingItem.displayName || "")}
-                          disabled={isBuiltInProviderId(providerEditingId)}
-                          onChange={(e: any) => updateProviderItem(providerEditingId, { displayName: String(e?.target?.value || "") })}
-                          className="bg-white dark:bg-white/5 border-slate-200 dark:border-white/10 rounded-xl"
-                        />
-                      </div>
-	                      <div className="space-y-1.5">
-	                        <Label className="text-xs font-bold text-slate-500 ml-1">{t("settings:providers.fields.startupCmd")}</Label>
-	                        <Input
-	                          value={startupCmdValue}
-	                          disabled={startupCmdLocked}
-	                          placeholder={providerEditingId === "terminal"
-	                            ? (t("settings:providers.fields.startupCmdTerminalPlaceholder") as string)
-	                            : (defaultStartupCmd || (t("settings:providers.fields.startupCmdPlaceholder") as string))}
-	                          onChange={(e: any) => updateProviderItem(providerEditingId, { startupCmd: String(e?.target?.value || "") })}
-	                          className="bg-white dark:bg-white/5 border-slate-200 dark:border-white/10 rounded-xl font-mono text-xs"
-	                        />
-	                      </div>
-                    </div>
+                {isBuiltInSessionProviderId(providerEditingId) && (
+                  <EngineFiles providerId={providerEditingId} roots={engineRoots[providerEditingId]} onOpenRoot={openPathInSystem} />
+                )}
 
-                    {yoloSupported && (
-                      <div className={cn(
-                        "p-3 rounded-xl border transition-all",
-                        yoloEnabled
-                          ? "bg-[var(--cf-accent)]/5 border-[var(--cf-accent)]/30 dark:bg-[var(--cf-accent)]/10"
-                          : "bg-white dark:bg-white/5 border-slate-200 dark:border-white/10"
-                      )}>
-                        <div className="flex items-center gap-3">
-                          <div className={cn(
-                            "flex h-4 w-4 shrink-0 items-center justify-center rounded border",
-                            yoloEnabled ? "bg-[var(--cf-accent)] border-[var(--cf-accent)] text-white" : "border-slate-300 dark:border-white/20"
-                          )} onClick={() => {
-                            const next = !yoloEnabled;
-                            if (next) {
-                              const preset = getYoloPresetStartupCmd(providerEditingId);
-                              if (preset) updateProviderItem(providerEditingId, { startupCmd: preset });
-                            } else {
-                              updateProviderItem(providerEditingId, { startupCmd: undefined });
-                            }
-                          }}>
-                            {yoloEnabled && <Check className="h-3 w-3" />}
-                          </div>
-                          <div className="flex-1">
-                            <span className="text-xs font-bold text-slate-800 dark:text-white leading-none">{t("settings:providers.fields.yolo")}</span>
-                            <span className="ml-2 text-[10px] text-slate-500 leading-none">{t("settings:providers.fields.yoloHelp")}</span>
-                          </div>
-                        </div>
-                        {yoloEnabled && yoloPresetCmd && (
-                          <div className="mt-2 text-[10px] font-mono bg-black/5 dark:bg-white/5 px-2 py-1 rounded-md text-slate-600 dark:text-slate-400 truncate">{yoloPresetCmd}</div>
+                <div className="settings-engine-fields mt-3 grid gap-3">
+                  {!isBuiltInProviderId(providerEditingId) && (
+                    <div className="space-y-1.5">
+                      <Label htmlFor="engine-name">{t("settings:providers.fields.name")}</Label>
+                      <Input
+                        id="engine-name"
+                        value={editingItem.displayName || ""}
+                        onChange={(e: any) => updateProviderItem(providerEditingId, { displayName: String(e?.target?.value || "") })}
+                      />
+                    </div>
+                  )}
+                  <div className="space-y-1.5">
+                    <Label htmlFor="engine-command">{t("settings:providers.fields.startupCmd")}</Label>
+                    <Input
+                      id="engine-command"
+                      value={startupCmdValue}
+                      disabled={startupCmdLocked}
+                      placeholder={providerEditingId === "terminal"
+                        ? (t("settings:providers.fields.startupCmdTerminalPlaceholder") as string)
+                        : (defaultStartupCmd || (t("settings:providers.fields.startupCmdPlaceholder") as string))}
+                      onChange={(e: any) => updateProviderItem(providerEditingId, { startupCmd: String(e?.target?.value || "") })}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <Label>{t("settings:providers.fields.envTerminal")}</Label>
+                    <Select value={editingEnv.terminal} onValueChange={(v) => handleTerminalChange(v as TerminalMode)}>
+                      <SelectTrigger aria-label={t("settings:providers.fields.envTerminal")}>
+                        <SelectValue />
+                      </SelectTrigger>
+                      <SelectContent>
+                        <SelectItem value="wsl">{t("settings:terminalMode.wsl")}</SelectItem>
+                        <SelectItem value="pwsh" disabled={pwshAvailable === false}>{t("settings:terminalMode.pwsh")}</SelectItem>
+                        <SelectItem value="windows">{t("settings:terminalMode.windows")}</SelectItem>
+                        <SelectItem value="cmd">{t("settings:terminalMode.cmd")}</SelectItem>
+                      </SelectContent>
+                    </Select>
+                  </div>
+
+                  {editingEnv.terminal === "wsl" && (
+                    <div className="flex flex-col gap-1.5">
+                      <Label>{t("settings:providers.fields.envDistro")}</Label>
+                      <Select value={editingEnv.distro} onValueChange={(v) => updateProviderEnv(providerEditingId, { distro: v })}>
+                        <SelectTrigger aria-label={t("settings:providers.fields.envDistro")}>
+                          <SelectValue placeholder={t("settings:terminalPlaceholder")} />
+                        </SelectTrigger>
+                        <SelectContent>
+                        {availableDistros.length > 0 ? (
+                          availableDistros.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)
+                        ) : (
+                          <SelectItem value={editingEnv.distro || ""}>{editingEnv.distro || t("settings:providers.fields.envDistroNoDistros")}</SelectItem>
                         )}
-                      </div>
-                    )}
+                      </SelectContent>
+                    </Select>
                   </div>
-
-                  {/* Icon Customization */}
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-2 text-xs font-bold text-slate-400 dark:text-slate-600 uppercase tracking-widest pl-1">
-                      <ImageIcon className="h-3.5 w-3.5" />
-                      {t("settings:providers.fields.icon")}
-                    </div>
-                    <div className="flex flex-wrap gap-4">
-                      {/* Light/Default Icon */}
-                      <div className="flex-1 min-w-[180px] p-3 rounded-xl bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10">
-                        <div className="flex items-center gap-3">
-                          <div className="h-10 w-10 rounded-lg border border-slate-100 dark:border-white/10 bg-slate-50 dark:bg-black/20 flex items-center justify-center">
-                            {effectiveIcon ? <img src={effectiveIcon} className="h-6 w-6 object-contain" alt="" /> : <ImageIcon className="h-5 w-5 text-slate-300" />}
-                          </div>
-                          <div className="flex flex-col gap-1">
-	                            <span className="text-[10px] font-bold text-slate-500 uppercase tracking-tighter">{t("settings:providers.fields.iconLight")}</span>
-	                            <div className="flex gap-2">
-	                              <input
-	                                ref={iconFileInputRefLight}
-	                                type="file"
-	                                className="hidden"
-	                                accept="image/*,.svg"
-	                                onChange={handleLightIconFileChange}
-	                              />
-	                              <Button variant="outline" size="xs" onClick={triggerLightIconPicker} className="h-6 text-[9px] px-2 rounded-full dark:border-white/10 dark:hover:bg-white/5">
-	                                {t("settings:providers.fields.iconUpload")}
-	                              </Button>
-	                              {hasLightOverride && (
-	                                <Button variant="ghost" size="xs" onClick={() => updateProviderItem(providerEditingId, { iconDataUrl: "" })} className="h-6 text-[9px] px-2 rounded-full text-red-500">
-                                  {t("settings:providers.fields.iconClear")}
-                                </Button>
-                              )}
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-
-                      {/* Dark Mode Icon Option */}
-                      <div className="flex-1 min-w-[180px] p-3 rounded-xl bg-white dark:bg-white/5 border border-slate-200 dark:border-white/10">
-                        <div className="flex items-center gap-3">
-                          <div className="h-10 w-10 rounded-lg border border-white/5 bg-black/40 flex items-center justify-center">
-                            {effectiveIconDarkPreview ? <img src={effectiveIconDarkPreview} className="h-6 w-6 object-contain" alt="" /> : <ImageIcon className="h-5 w-5 text-white/5" />}
-                          </div>
-                          <div className="flex flex-col gap-1">
-                            <div className="flex items-center gap-2">
-                              <span className="text-[10px] font-bold text-slate-500 uppercase tracking-tighter">{t("settings:providers.fields.iconDark")}</span>
-                              <div
-                                onClick={() => providerEditingId !== "codex" && setShowDarkIconOverride(!showDarkIconOverride)}
-                                className={cn(
-                                  "h-3.5 w-6 rounded-full border border-slate-200 dark:border-white/20 relative transition-colors cursor-pointer",
-                                  darkOverrideEnabled ? "bg-[var(--cf-accent)] border-[var(--cf-accent)]" : "bg-slate-200 dark:bg-white/10"
-                                )}
-                              >
-                                <div className={cn(
-                                  "absolute top-0.5 h-2 w-2 rounded-full bg-white shadow-sm transition-all",
-                                  darkOverrideEnabled ? "left-3" : "left-0.5"
-                                )} />
-                              </div>
-	                            </div>
-	                            <div className="flex gap-2">
-	                              <input
-	                                ref={iconFileInputRefDark}
-	                                type="file"
-	                                className="hidden"
-	                                accept="image/*,.svg"
-	                                disabled={!darkOverrideEnabled}
-	                                onChange={handleDarkIconFileChange}
-	                              />
-	                              <Button
-	                                variant="outline"
-	                                size="xs"
-	                                onClick={triggerDarkIconPicker}
-                                disabled={!darkOverrideEnabled}
-                                className="h-6 text-[9px] px-2 rounded-full dark:border-white/10 dark:hover:bg-white/5"
-                              >
-                                {t("settings:providers.fields.iconUpload")}
-                              </Button>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    </div>
-                  </div>
-
-                  {/* Runtime Env */}
-                  <div className="space-y-4">
-                    <div className="flex items-center gap-2 text-xs font-bold text-slate-400 dark:text-slate-600 uppercase tracking-widest pl-1">
-                      <TerminalIcon className="h-3.5 w-3.5" />
-                      {t("settings:providers.fields.envTerminal")}
-                    </div>
-                    <div className="space-y-3">
-                      <div className="grid gap-4 sm:grid-cols-2 items-start">
-                        <div className="flex flex-col gap-1.5">
-                          <Label className="text-xs font-bold text-slate-500 ml-1">{t("settings:providers.fields.envTerminal")}</Label>
-                          <Select value={editingEnv.terminal} onValueChange={(v) => handleTerminalChange(v as TerminalMode)}>
-                            <SelectTrigger className="h-9 rounded-xl bg-white dark:bg-white/5 border-slate-200 dark:border-white/10 text-xs">
-                              <SelectValue />
-                            </SelectTrigger>
-                            <SelectContent>
-                              <SelectItem value="wsl">{t("settings:terminalMode.wsl")}</SelectItem>
-                              <SelectItem value="pwsh" disabled={pwshAvailable === false}>{t("settings:terminalMode.pwsh")}</SelectItem>
-                              <SelectItem value="windows">{t("settings:terminalMode.windows")}</SelectItem>
-                              <SelectItem value="cmd">{t("settings:terminalMode.cmd")}</SelectItem>
-                            </SelectContent>
-                          </Select>
-                        </div>
-
-                        {editingEnv.terminal === "wsl" && (
-                          <div className="flex flex-col gap-1.5">
-                            <Label className="text-xs font-bold text-slate-500 ml-1">{t("settings:providers.fields.envDistro")}</Label>
-                            <Select value={editingEnv.distro} onValueChange={(v) => updateProviderEnv(providerEditingId, { distro: v })}>
-                              <SelectTrigger className="h-9 rounded-xl bg-white dark:bg-white/5 border-slate-200 dark:border-white/10 px-4 text-xs">
-                                <SelectValue placeholder={t("settings:terminalPlaceholder")} />
-                              </SelectTrigger>
-                              <SelectContent>
-	                              {availableDistros.length > 0 ? (
-	                                availableDistros.map((name) => <SelectItem key={name} value={name}>{name}</SelectItem>)
-	                              ) : (
-	                                <SelectItem value={editingEnv.distro || ""}>{editingEnv.distro || t("settings:providers.fields.envDistroNoDistros")}</SelectItem>
-	                              )}
-	                            </SelectContent>
-	                          </Select>
-	                        </div>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 p-2.5 rounded-xl bg-blue-50/50 dark:bg-blue-500/5 text-[10px] text-blue-600 dark:text-blue-400">
-                        <Info className="h-3 w-3 shrink-0" />
-                        <span className="truncate">{pwshAvailable === null ? t("settings:terminalMode.pwshDetecting")
-                          : pwshAvailable === "unknown" ? t("settings:terminalMode.pwshUnknown")
-                          : pwshAvailable ? pwshDetectedText : t("settings:terminalMode.pwshUnavailable")}</span>
-                      </div>
-                    </div>
-                  </div>
+                  )}
                 </div>
+                <div className="mt-2 flex items-center gap-1.5 text-xs text-[var(--cf-text-secondary)]">
+                  <Info className="h-3.5 w-3.5 shrink-0" />
+                  <span className="truncate" title={pwshAvailable === true ? pwshDetectedText : undefined}>{pwshAvailable === null ? t("settings:terminalMode.pwshDetecting")
+                    : pwshAvailable === "unknown" ? t("settings:terminalMode.pwshUnknown")
+                    : pwshAvailable ? pwshDetectedText : t("settings:terminalMode.pwshUnavailable")}</span>
+                </div>
+                {yoloSupported && (
+                  <div className="settings-toggle mt-3 border-t border-[var(--cf-border)] pt-3">
+                    <input
+                      type="checkbox"
+                      role="switch"
+                      aria-label={t("settings:providers.fields.yolo")}
+                      aria-describedby="settings-yolo-help"
+                      checked={yoloEnabled}
+                      onChange={(event) => {
+                        if (!event.target.checked) updateProviderItem(providerEditingId, { startupCmd: undefined });
+                        else if (yoloPresetCmd) updateProviderItem(providerEditingId, { startupCmd: yoloPresetCmd });
+                      }}
+                    />
+                    <div>
+                      <span className="font-medium">{t("settings:providers.fields.yolo")}</span>
+                      <p id="settings-yolo-help">{t("settings:providers.fields.yoloHelp")}</p>
+                    </div>
+                  </div>
+                )}
+                <details className="settings-details mt-3 border-t border-[var(--cf-border)] pt-3">
+                  <summary>{t("settings:providers.fields.icon")}</summary>
+                  <div className="mt-3 flex flex-wrap gap-4">
+                    {/* Light/Default Icon */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-3">
+                        <div className="h-10 w-10 rounded-lg border border-slate-100 dark:border-white/10 bg-slate-50 dark:bg-black/20 flex items-center justify-center">
+                          {effectiveIcon ? <img src={effectiveIcon} className="h-6 w-6 object-contain" alt="" /> : <ImageIcon className="h-5 w-5 text-slate-300" />}
+                        </div>
+                        <div className="flex flex-col gap-1">
+                              <span className="text-xs font-medium">{t("settings:providers.fields.iconLight")}</span>
+                              <div className="flex gap-2">
+                                <input
+                                  ref={iconFileInputRefLight}
+                                  type="file"
+                                  className="hidden"
+                                  accept="image/*,.svg"
+                                  onChange={handleLightIconFileChange}
+                                />
+                                <Button variant="outline" size="xs" onClick={triggerLightIconPicker} className="h-7 text-xs px-2 dark:border-white/10 dark:hover:bg-white/5">
+                                  {t("settings:providers.fields.iconUpload")}
+                                </Button>
+                                {hasLightOverride && (
+                                  <Button variant="ghost" size="xs" onClick={() => updateProviderItem(providerEditingId, { iconDataUrl: "" })} className="h-7 text-xs px-2 text-red-500">
+                                {t("settings:providers.fields.iconClear")}
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Dark Mode Icon Option */}
+                    <div className="min-w-0 flex-1">
+                      <div className="flex items-center gap-3">
+                        <div className="h-10 w-10 rounded-lg border border-white/5 bg-black/40 flex items-center justify-center">
+                          {effectiveIconDarkPreview ? <img src={effectiveIconDarkPreview} className="h-6 w-6 object-contain" alt="" /> : <ImageIcon className="h-5 w-5 text-white/5" />}
+                        </div>
+                        <div className="flex flex-col gap-1">
+                          <div className="flex items-center gap-2">
+                            <span className="text-xs font-medium">{t("settings:providers.fields.iconDark")}</span>
+                          <input
+                            type="checkbox"
+                            role="switch"
+                            aria-label={t("settings:providers.fields.iconDarkEnable")}
+                            disabled={providerEditingId === "codex"}
+                            checked={darkOverrideEnabled}
+                            onChange={(event) => setShowDarkIconOverride(event.target.checked)}
+                          />
+                              </div>
+                              <div className="flex gap-2">
+                                <input
+                                  ref={iconFileInputRefDark}
+                                  type="file"
+                                  className="hidden"
+                                  accept="image/*,.svg"
+                                  disabled={!darkOverrideEnabled}
+                                  onChange={handleDarkIconFileChange}
+                                />
+                                <Button
+                                  variant="outline"
+                                  size="xs"
+                                  onClick={triggerDarkIconPicker}
+                              disabled={!darkOverrideEnabled}
+                              className="h-7 text-xs px-2 dark:border-white/10 dark:hover:bg-white/5"
+                            >
+                              {t("settings:providers.fields.iconUpload")}
+                            </Button>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </details>
               </div>
 
               {providerEditingId === "codex" && (
-                <div className="p-6 rounded-3xl border border-[var(--cf-border)] bg-[var(--cf-surface)]">
-                  <label className="flex items-start gap-4">
+                <div className="settings-group">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 shrink-0"
+                      role="switch"
                       checked={codexUltrafastMenu}
                       onChange={(e) => setCodexUltrafastMenu(e.target.checked)}
                     />
@@ -2194,11 +1957,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               )}
 
               {providerEditingId === "claude" && (
-                <div className="space-y-4 p-6 rounded-3xl border border-amber-200 dark:border-amber-500/20 bg-amber-50/30 dark:bg-amber-500/5">
-                  <label className="flex items-start gap-4">
+                <div className="settings-group">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 shrink-0"
+                      role="switch"
                       checked={claudeCodeDisableNonessentialTraffic}
                       onChange={(e) => setClaudeCodeDisableNonessentialTraffic(e.target.checked)}
                     />
@@ -2207,15 +1970,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       <span className="mt-1 block text-xs leading-relaxed">{t("settings:providers.claudeCode.disableNonessentialTraffic.desc")}</span>
                     </span>
                   </label>
-                  <div className="flex items-start gap-4">
-                    <div className="mt-1 h-5 w-5 shrink-0 rounded border border-amber-300 dark:border-amber-500/40 bg-white dark:bg-black/20 flex items-center justify-center cursor-pointer" onClick={() => setClaudeCodeReadAgentHistory(!claudeCodeReadAgentHistory)}>
-                      {claudeCodeReadAgentHistory && <Check className="h-3.5 w-3.5 text-amber-600" />}
-                    </div>
+                  <label className="settings-toggle">
+                    <input type="checkbox" role="switch" checked={claudeCodeReadAgentHistory} onChange={(event) => setClaudeCodeReadAgentHistory(event.target.checked)} />
                     <div>
-                      <h4 className="text-sm font-bold text-amber-900 dark:text-amber-200">{t("settings:providers.claudeCode.readAgentHistory.label")}</h4>
-                      <p className="mt-1 text-xs text-amber-700/70 dark:text-amber-400/60 leading-relaxed">{t("settings:providers.claudeCode.readAgentHistory.desc")}</p>
+                      <h4 className="text-sm font-medium">{t("settings:providers.claudeCode.readAgentHistory.label")}</h4>
+                      <p>{t("settings:providers.claudeCode.readAgentHistory.desc")}</p>
                     </div>
-                  </div>
+                  </label>
                 </div>
               )}
             </div>
@@ -2223,190 +1984,108 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         };
       }
       if (key === "gitWorktree") {
-        /**
-         * 将外部 Git 工具 id 映射为用于下拉展示的文本。
-         */
-        const externalToolLabel = (id: ExternalGitToolId): string => {
-          if (id === "rider") return "Rider";
-          if (id === "sourcetree") return "SourceTree";
-          if (id === "fork") return "Fork";
-          if (id === "gitkraken") return "GitKraken";
-          return t("settings:gitWorktree.externalGitTool.custom", "自定义命令") as string;
-        };
-
-        const currentExternalToolLabel = externalToolLabel(gitWorktreeExternalGitToolId);
-
         return {
           key,
           title: t("settings:sections.gitWorktree.title"),
           description: t("settings:sections.gitWorktree.desc"),
-	          content: (
-	            <div className="space-y-6">
-	              <div className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
-	                <Info className="mt-0.5 h-4 w-4 shrink-0 text-slate-500 dark:text-[var(--cf-text-secondary)]" />
-	                <div className="min-w-0">
-	                  <div className="text-sm font-medium text-slate-800 dark:text-[var(--cf-text-primary)]">
-	                    {t("settings:gitWorktree.intro.title", "使用说明") as string}
-	                  </div>
-	                  <p className="mt-1 text-xs text-slate-500 dark:text-[var(--cf-text-secondary)] leading-relaxed whitespace-pre-line">
-	                    {t(
-	                      "settings:gitWorktree.intro.desc",
-	                      "推荐流：根目录保持纯净，点击 分支徽标 (⎇) 为每个需求创建独立工作区，实现多任务/多 AI 并行开发，彻底避免不同模型同时修改同一份文件造成的代码冲突。\n怎么建：左键徽标唤起创建工作区面板（Ctrl+左键可极速创建），可以勾选 “并行混合模式”，让多个 AI 模型针对同一需求同时生成不同方案“赛马”。\n怎么收：项目右侧点 “工作区合并图标”（推荐 Squash）将最满意方案收回基分支，其余落选方案点 “垃圾桶” 直接删掉即可。"
-	                    ) as string}
-	                  </p>
-	                </div>
-	              </div>
-
-	              <Card className="border-slate-200 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]">
-	                <CardHeader className="pb-3">
-	                  <CardTitle className="text-base font-semibold flex items-center gap-2">
-                    <TerminalSquare className="h-4 w-4 text-slate-500" />
-                    {t("settings:gitWorktree.gitPath.title", "Git 基础") as string}
-                  </CardTitle>
-	                </CardHeader>
-                <CardContent className="space-y-4 pt-0">
-                  <div className="space-y-2">
-                    <Label className="text-sm font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
-                      {t("settings:gitWorktree.gitPath.label", "Git 可执行文件路径") as string}
-                    </Label>
+          content: (
+            <div className="space-y-3">
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:gitWorktree.tools.title")}</h3>
+                <div className="settings-body settings-tools">
+                  <SettingsRow label={t("settings:gitWorktree.gitPath.label")} help={t("settings:gitWorktree.gitPath.help")}>
                     <Input
+                      aria-label={t("settings:gitWorktree.gitPath.label")}
                       value={gitWorktreeGitPath}
-                      onChange={(e: any) => setGitWorktreeGitPath(String(e?.target?.value || ""))}
-                      placeholder={t("settings:gitWorktree.gitPath.placeholder", "留空自动探测（git）") as string}
-                      className="h-9 font-mono text-xs focus-visible:ring-[var(--cf-accent)]"
+                      onChange={(event) => setGitWorktreeGitPath(event.target.value)}
+                      title={gitWorktreeGitPath || gitWorktreeDetectedGitPath}
+                      placeholder={gitWorktreeDetectingPaths ? t("settings:gitWorktree.gitPath.detecting")
+                        : gitWorktreeDetectedGitPath || t("settings:gitWorktree.gitPath.notDetected")}
+                      className="font-mono"
                     />
-                    <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                        {t("settings:gitWorktree.gitPath.help", "为空将自动使用 PATH 中的 git；若探测失败请填写可执行文件路径。") as string}
-                    </p>
-                    {String(gitWorktreeGitPath || "").trim() ? null : (
-                      <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                        {gitWorktreeDetectingPaths
-                          ? (t("settings:gitWorktree.gitPath.detecting", "探测中…") as string)
-                          : gitWorktreeDetectedGitPath
-                            ? (t("settings:gitWorktree.gitPath.detected", "已探测：{path}", { path: gitWorktreeDetectedGitPath }) as string)
-                            : (t("settings:gitWorktree.gitPath.notDetected", "未探测到：将使用 PATH 中的 git") as string)}
-                      </p>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border-slate-200 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]">
-                <CardHeader className="pb-3">
-                  <CardTitle className="text-base font-semibold flex items-center gap-2">
-                    <ExternalLink className="h-4 w-4 text-slate-500" />
-                    {t("settings:gitWorktree.tools.title", "外部工具") as string}
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-5 pt-0">
-                  <div className="space-y-2">
-                    <Label className="text-sm font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
-                      {t("settings:gitWorktree.externalGitTool.label", "默认外部 Git 工具") as string}
-                    </Label>
-                    <div className="w-full">
+                  </SettingsRow>
+                  <SettingsRow
+                    label={t("settings:gitWorktree.externalGitTool.label")}
+                    help={t("settings:gitWorktree.externalGitTool.help", { path: "{path}" })}
+                  >
+                    <div className="min-w-0 space-y-1.5">
                       <Select
                         value={gitWorktreeExternalGitToolId}
                         onValueChange={(v) => setGitWorktreeExternalGitToolId(v as ExternalGitToolId)}
                       >
-                        <SelectTrigger className="h-9 text-xs focus:ring-[var(--cf-accent)]">
-                          <span className="truncate text-left">{currentExternalToolLabel}</span>
+                        <SelectTrigger aria-label={t("settings:gitWorktree.externalGitTool.label")}>
+                          <SelectValue />
                         </SelectTrigger>
                         <SelectContent>
                           <SelectItem value="rider">Rider</SelectItem>
                           <SelectItem value="sourcetree">SourceTree</SelectItem>
                           <SelectItem value="fork">Fork</SelectItem>
                           <SelectItem value="gitkraken">GitKraken</SelectItem>
-                          <SelectItem value="custom">{t("settings:gitWorktree.externalGitTool.custom", "自定义命令") as string}</SelectItem>
+                          <SelectItem value="custom">{t("settings:gitWorktree.externalGitTool.custom")}</SelectItem>
                         </SelectContent>
                       </Select>
+                      {gitWorktreeExternalGitToolId === "custom" && (
+                        <Input
+                          aria-label={t("settings:gitWorktree.externalGitTool.custom")}
+                          value={gitWorktreeExternalGitToolCustomCommand}
+                          onChange={(event) => setGitWorktreeExternalGitToolCustomCommand(event.target.value)}
+                          title={gitWorktreeExternalGitToolCustomCommand}
+                          placeholder={t("settings:gitWorktree.externalGitTool.customPlaceholder", { path: "{path}" })}
+                          className="font-mono"
+                        />
+                      )}
                     </div>
-                    {gitWorktreeExternalGitToolId === "custom" ? (
-                      <Input
-                        value={gitWorktreeExternalGitToolCustomCommand}
-                        onChange={(e: any) => setGitWorktreeExternalGitToolCustomCommand(String(e?.target?.value || ""))}
-                        placeholder={t("settings:gitWorktree.externalGitTool.customPlaceholder", "例如：\"path/to/tool\" {path}") as string}
-                        className="h-9 font-mono text-xs mt-2 focus-visible:ring-[var(--cf-accent)]"
-                      />
-                    ) : null}
-                    <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                      {t("settings:gitWorktree.externalGitTool.help", "自定义命令支持占位符 {path}。选择 Rider 时将以 Rider 打开目录。") as string}
-                    </p>
-                  </div>
-
-                  <Separator />
-
-                  <div className="space-y-2">
-                    <Label className="text-sm font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
-                      {t("settings:gitWorktree.terminalCommand.label", "终端 / Git Bash 命令") as string}
-                    </Label>
+                  </SettingsRow>
+                  <SettingsRow
+                    label={t("settings:gitWorktree.terminalCommand.label")}
+                    help={t("settings:gitWorktree.terminalCommand.help", { path: "{path}" })}
+                  >
                     <Input
+                      aria-label={t("settings:gitWorktree.terminalCommand.label")}
                       value={gitWorktreeTerminalCommand}
-                      onChange={(e: any) => setGitWorktreeTerminalCommand(String(e?.target?.value || ""))}
-                      placeholder={t("settings:gitWorktree.terminalCommand.placeholder", "留空使用默认策略；支持 {path}") as string}
-                      className="h-9 font-mono text-xs focus-visible:ring-[var(--cf-accent)]"
+                      onChange={(event) => setGitWorktreeTerminalCommand(event.target.value)}
+                      title={gitWorktreeTerminalCommand || gitWorktreeDetectedGitBashPath}
+                      placeholder={gitWorktreeDetectingPaths ? t("settings:gitWorktree.terminalCommand.detecting")
+                        : gitWorktreeDetectedGitBashPath || t("settings:gitWorktree.terminalCommand.notDetectedGitBash")}
+                      className="font-mono"
                     />
-                    <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                      {t("settings:gitWorktree.terminalCommand.help", "Windows 默认优先 Git Bash；macOS/Linux 使用系统默认终端。") as string}
-                    </p>
-                    {String(gitWorktreeTerminalCommand || "").trim() ? null : (
-                      <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                        {gitWorktreeDetectingPaths
-                          ? (t("settings:gitWorktree.terminalCommand.detecting", "探测中…") as string)
-                          : gitWorktreeDetectedGitBashPath
-                            ? (t("settings:gitWorktree.terminalCommand.detectedGitBash", "已探测 Git Bash：{path}", { path: gitWorktreeDetectedGitBashPath }) as string)
-                            : (t("settings:gitWorktree.terminalCommand.notDetectedGitBash", "未探测到 Git Bash：将回退到系统终端") as string)}
-                      </p>
-                    )}
-                  </div>
-                </CardContent>
-              </Card>
-
-              <Card className="border-slate-200 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]">
-                <CardHeader className="pb-3">
-                  <CardTitle className="text-base font-semibold flex items-center gap-2">
-                     <GitMerge className="h-4 w-4 text-slate-500" />
-                    {t("settings:gitWorktree.behavior.title", "行为") as string}
-                  </CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3 pt-0">
-                  <label className="flex items-start gap-3 rounded-md border border-slate-200/60 bg-slate-50/50 px-3 py-2.5 cursor-pointer transition-colors hover:bg-slate-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:hover:bg-[var(--cf-surface-hover)]">
+                  </SettingsRow>
+                </div>
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:gitWorktree.behavior.title")}</h3>
+                <div className="settings-body">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]"
+                      role="switch"
                       checked={gitWorktreeAutoCommitEnabled}
                       onChange={(event) => setGitWorktreeAutoCommitEnabled(event.target.checked)}
                     />
                     <div className="min-w-0">
-	                      <div className="text-sm font-medium text-slate-800 dark:text-[var(--cf-text-primary)]">
-	                        {t("settings:gitWorktree.autoCommit.label", "worktree 自动提交") as string}
-	                      </div>
-	                      <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)] whitespace-pre-line">
-	                        {t(
-	                          "settings:gitWorktree.autoCommit.desc",
-	                          "仅对非主 worktree 的根目录生效（主工作区不触发）。\n触发：每次引擎输出完成后（包含首次对话）；以及（兜底）从同一控制台第 2 次用户输入起的每次发送后。\n行为：检测到变更才执行 git add -A 并提交一次；无变更则跳过。提交信息格式：auto(agent)/auto(user)。"
-	                        ) as string}
-	                      </p>
+                      <div className="font-medium">{t("settings:gitWorktree.autoCommit.label")}</div>
+                      <p>{t("settings:gitWorktree.autoCommit.desc")}</p>
 	                    </div>
 	                  </label>
 
-                  <label className="flex items-start gap-3 rounded-md border border-slate-200/60 bg-slate-50/50 px-3 py-2.5 cursor-pointer transition-colors hover:bg-slate-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:hover:bg-[var(--cf-surface-hover)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-0.5 h-4 w-4 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]"
+                      role="switch"
                       checked={gitWorktreeCopyRulesOnCreate}
                       onChange={(event) => setGitWorktreeCopyRulesOnCreate(event.target.checked)}
                     />
                     <div className="min-w-0">
-                      <div className="text-sm font-medium text-slate-700 dark:text-[var(--cf-text-primary)]">
-                        {t("settings:gitWorktree.copyRules.label", "创建 worktree 时复制 AI 规则文件") as string}
-                      </div>
-                      <p className="text-[11px] text-slate-500 dark:text-[var(--cf-text-secondary)] mt-0.5">
-                        {t("settings:gitWorktree.copyRules.desc", "当源目录存在 AGENTS/CLAUDE/GEMINI 且被 git ignore 时复制到新 worktree。") as string}
-                      </p>
+                      <div className="font-medium">{t("settings:gitWorktree.copyRules.label")}</div>
+                      <p>{t("settings:gitWorktree.copyRules.desc")}</p>
                     </div>
                   </label>
-                </CardContent>
-              </Card>
+                </div>
+              </section>
+              <details className="settings-details">
+                <summary>{t("settings:gitWorktree.intro.title")}</summary>
+                <p className="whitespace-pre-line">{t("settings:gitWorktree.intro.desc")}</p>
+              </details>
             </div>
           ),
         };
@@ -2417,17 +2096,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           title: t("settings:sections.notifications.title"),
           description: t("settings:sections.notifications.desc"),
           content: (
-            <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:notifications.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
+            <div className="space-y-3">
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:notifications.label")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500 dark:text-[var(--cf-text-secondary)]">{t("settings:notifications.help")}</p>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={notifications.badge}
                       onChange={(event) => {
                         const next = { ...notifications, badge: event.target.checked };
@@ -2443,10 +2120,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={notifications.system}
                       onChange={(event) => {
                         const next = { ...notifications, system: event.target.checked };
@@ -2462,10 +2139,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={notifications.sound}
                       onChange={(event) => {
                         const next = { ...notifications, sound: event.target.checked };
@@ -2481,10 +2158,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={notifications.subagent}
                       onChange={(event) => {
                         const next = { ...notifications, subagent: event.target.checked };
@@ -2500,8 +2177,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                </CardContent>
-              </Card>
+                </div>
+              </section>
             </div>
           ),
         };
@@ -2512,79 +2189,51 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           title: t("settings:sections.terminal.title"),
           description: t("settings:sections.terminal.desc"),
           content: (
-            <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:messageSendShortcut.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:messageSendShortcut.help")}</p>
-                  <div className="max-w-xs">
-                    <Select value={messageSendShortcut} onValueChange={(value) => setMessageSendShortcut(value === "enter" ? "enter" : "ctrl_enter")}>
-                      <SelectTrigger aria-label={t("settings:messageSendShortcut.label")}><SelectValue /></SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="ctrl_enter">{t("settings:messageSendShortcut.ctrl_enter")}</SelectItem>
-                        <SelectItem value="enter">{t("settings:messageSendShortcut.enter")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:sendMode.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:sendMode.help")}</p>
-                  <div className="max-w-xs">
-                    <Select value={sendMode} onValueChange={(v) => setSendMode(v as SendMode)}>
-                      <SelectTrigger>
-                        <span className="truncate text-left">
-                          {sendMode === "write_and_enter"
-                            ? t("settings:sendMode.write_and_enter")
-                            : t("settings:sendMode.write_only")}
-                        </span>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="write_only">{t("settings:sendMode.write_only")}</SelectItem>
-                        <SelectItem value="write_and_enter">{t("settings:sendMode.write_and_enter")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:projectPathStyle.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <p className="text-sm text-slate-500">{t("settings:projectPathStyle.help")}</p>
-                  <div className="max-w-xs">
-                    <Select value={pathStyle} onValueChange={(v) => setPathStyle(v as PathStyle)}>
-                      <SelectTrigger>
-                        <span className="truncate text-left">
-                          {pathStyle === "absolute"
-                            ? t("settings:projectPathStyle.absolute")
-                            : t("settings:projectPathStyle.relative")}
-                        </span>
-                      </SelectTrigger>
-                      <SelectContent>
-                        <SelectItem value="absolute">{t("settings:projectPathStyle.absolute")}</SelectItem>
-                        <SelectItem value="relative">{t("settings:projectPathStyle.relative")}</SelectItem>
-                      </SelectContent>
-                    </Select>
-                  </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:dragDrop.title")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
-                  <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+            <div className="space-y-3">
+              <section className="settings-group">
+                <SettingsRow label={t("settings:messageSendShortcut.label")} help={t("settings:messageSendShortcut.help")}>
+                  <Select value={messageSendShortcut} onValueChange={(value) => setMessageSendShortcut(value === "enter" ? "enter" : "ctrl_enter")}>
+                    <SelectTrigger aria-label={t("settings:messageSendShortcut.label")}><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="ctrl_enter">{t("settings:messageSendShortcut.ctrl_enter")}</SelectItem>
+                      <SelectItem value="enter">{t("settings:messageSendShortcut.enter")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
+                <SettingsRow label={t("settings:sendMode.label")} help={t("settings:sendMode.help")}>
+                  <Select value={sendMode} onValueChange={(v) => setSendMode(v as SendMode)}>
+                    <SelectTrigger aria-label={t("settings:sendMode.label")}>
+                      <span className="truncate text-left">
+                        {sendMode === "write_and_enter"
+                          ? t("settings:sendMode.write_and_enter")
+                          : t("settings:sendMode.write_only")}
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="write_only">{t("settings:sendMode.write_only")}</SelectItem>
+                      <SelectItem value="write_and_enter">{t("settings:sendMode.write_and_enter")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
+                <SettingsRow label={t("settings:projectPathStyle.label")} help={t("settings:projectPathStyle.help")}>
+                  <Select value={pathStyle} onValueChange={(v) => setPathStyle(v as PathStyle)}>
+                    <SelectTrigger aria-label={t("settings:projectPathStyle.label")}>
+                      <span className="truncate text-left">
+                        {pathStyle === "absolute"
+                          ? t("settings:projectPathStyle.absolute")
+                          : t("settings:projectPathStyle.relative")}
+                      </span>
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="absolute">{t("settings:projectPathStyle.absolute")}</SelectItem>
+                      <SelectItem value="relative">{t("settings:projectPathStyle.relative")}</SelectItem>
+                    </SelectContent>
+                  </Select>
+                </SettingsRow>
+                  <label className="settings-toggle">
                     <input
                       type="checkbox"
-                      className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                      role="switch"
                       checked={dragDropWarnOutsideProject}
                       onChange={(event) => setDragDropWarnOutsideProject(event.target.checked)}
                     />
@@ -2597,15 +2246,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       </p>
                     </div>
                   </label>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:terminalTheme.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:terminalTheme.label")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500">{t("settings:terminalTheme.help")}</p>
-                  <div className="grid gap-3 sm:grid-cols-2 lg:grid-cols-3">
+                  <div className="settings-palettes">
                     {TERMINAL_THEME_OPTIONS.map((option) => {
                       const isActive = option.id === terminalTheme;
                       const palette = option.palette;
@@ -2613,40 +2259,32 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         <button
                           key={option.id}
                           type="button"
-                          className={cn(
-                            "flex flex-col gap-2 rounded-lg border px-3 py-3 text-left transition-colors",
-                            isActive
-                              ? "border-slate-900 bg-slate-50 shadow-sm dark:border-[var(--cf-accent)] dark:bg-[var(--cf-surface)]"
-                              : "border-slate-200 bg-white hover:border-slate-300 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:hover:border-[var(--cf-border)]"
-                          )}
-                          onClick={() => setTerminalTheme(option.id)}
+                          aria-pressed={isActive}
+                          onClick={() => {
+                            setTerminalTheme(option.id);
+                            onPreviewColors?.({ theme, terminalTheme: option.id });
+                          }}
                         >
-                          <div
-                            className="rounded-md border border-slate-200/70 px-3 py-2 text-xs font-mono"
+                          <span
+                            aria-hidden="true"
+                            className="shrink-0 rounded border border-[var(--cf-border)] px-2 py-1 font-mono"
                             style={{
                               backgroundColor: palette.background,
                               color: palette.foreground,
                             }}
                           >
-                            AaBbCc123
-                          </div>
-                          <div className="text-sm font-medium text-slate-800 dark:text-[var(--cf-text-primary)]">
-                            {t(`settings:terminalTheme.options.${option.id}`)}
-                          </div>
-                          <div className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">
-                            {t(`settings:terminalTheme.mode.${option.tone}`)}
-                          </div>
+                            Aa
+                          </span>
+                          {t(`settings:terminalTheme.options.${option.id}`)}
                         </button>
                       );
                     })}
                   </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:terminalFont.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-4">
+                </div>
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:terminalFont.label")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500">{t("settings:terminalFont.help")}</p>
 
                   {/* 统一预览区域 */}
@@ -2677,7 +2315,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     <div className="text-xs font-medium text-slate-600">{t("settings:terminalFont.installedLabel")}</div>
                     {installedFonts.length > 0 ? (
                       <>
-                        <div className="flex items-stretch gap-1">
+                        <div className="flex items-stretch gap-2">
                           <Select
                             value={currentPrimaryFont || ""}
                             onValueChange={(name) => {
@@ -2694,10 +2332,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               ))}
                             </SelectContent>
                           </Select>
-                          <div className="flex flex-col flex-shrink-0 h-10 w-7 overflow-hidden rounded border border-slate-200 divide-y divide-slate-200">
+                          <div className="settings-stepper">
                             <button
                               type="button"
-                              className="inline-flex w-full flex-1 items-center justify-center bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                              aria-label={t('settings:terminalFont.prev') as string}
                               title={t('settings:terminalFont.prev') as string}
                               disabled={visibleFontList.length === 0 || currentFontIndex <= 0}
                               onClick={() => {
@@ -2715,7 +2353,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             </button>
                             <button
                               type="button"
-                              className="inline-flex w-full flex-1 items-center justify-center bg-white text-slate-700 hover:bg-slate-50 dark:bg-slate-900 dark:text-slate-100 dark:hover:bg-slate-800"
+                              aria-label={t('settings:terminalFont.next') as string}
                               title={t('settings:terminalFont.next') as string}
                               disabled={
                                 visibleFontList.length === 0 ||
@@ -2758,25 +2396,25 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       <div className="text-xs text-slate-400 mt-1">{installedLoading ? t("settings:loading") : t("settings:terminalFont.installedNone")}</div>
                     )}
                   </div>
-                </CardContent>
-              </Card>
+                </div>
+              </section>
 
-              <Card>
+              <section className="settings-group">
                 <details className="group">
-                  <summary className="flex cursor-pointer list-none items-center justify-between gap-4 px-6 py-5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)] [&::-webkit-details-marker]:hidden">
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-4 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)] [&::-webkit-details-marker]:hidden">
                     <div className="min-w-0">
-                      <CardTitle>{t("settings:terminalCapabilities.label")}</CardTitle>
-                      <p className="mt-1 text-sm font-normal text-slate-500 dark:text-[var(--cf-text-secondary)]">
+                      <h3 className="settings-subtitle">{t("settings:terminalCapabilities.label")}</h3>
+                      <p className="mt-0.5 font-normal">
                         {t("settings:terminalCapabilities.help")}
                       </p>
                     </div>
                     <ChevronDown className="h-4 w-4 shrink-0 text-slate-500 transition-transform duration-200 group-open:rotate-180 motion-reduce:transition-none" />
                   </summary>
-                  <CardContent className="space-y-3 border-t border-slate-200/70 pt-4 dark:border-[var(--cf-border)]">
-                    <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm transition-colors hover:bg-slate-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)] dark:hover:bg-[var(--cf-surface-hover)] motion-reduce:transition-none">
+                  <div className="settings-body mt-3">
+                    <label className="settings-toggle">
                       <input
                         type="checkbox"
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                        role="switch"
                         checked={terminalCapabilities.normalizeTerm}
                         onChange={(event) => setTerminalCapabilities((current) => ({ ...current, normalizeTerm: event.target.checked }))}
                       />
@@ -2789,10 +2427,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         </p>
                       </div>
                     </label>
-                    <label className="flex cursor-pointer items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm transition-colors hover:bg-slate-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)] dark:hover:bg-[var(--cf-surface-hover)] motion-reduce:transition-none">
+                    <label className="settings-toggle">
                       <input
                         type="checkbox"
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                        role="switch"
                         checked={terminalCapabilities.trueColor}
                         onChange={(event) => setTerminalCapabilities((current) => ({ ...current, trueColor: event.target.checked }))}
                       />
@@ -2808,9 +2446,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">
                       {t("settings:terminalCapabilities.note")}
                     </p>
-                  </CardContent>
+                  </div>
                 </details>
-              </Card>
+              </section>
 
             </div>
           ),
@@ -2822,18 +2460,16 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           title: t("settings:sections.networkAccount.title"),
           description: t("settings:sections.networkAccount.desc"),
           content: (
-            <div className="space-y-6">
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:network.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
+            <div className="space-y-3">
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:network.label")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500 dark:text-[var(--cf-text-secondary)]">{t("settings:network.desc")}</p>
-                  <div className="flex flex-col gap-3 max-w-xl">
-                    <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                  <div className="settings-tools">
+                    <label className="settings-toggle">
                       <input
                         type="checkbox"
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                        role="switch"
                         checked={network.proxyEnabled}
                         onChange={(e) => setNetwork((v) => ({ ...v, proxyEnabled: e.target.checked }))}
                       />
@@ -2842,10 +2478,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">{t("settings:network.enableDesc")}</p>
                       </div>
                     </label>
-                    <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+                    <label className="settings-toggle">
                       <input
                         type="checkbox"
-                        className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                        role="switch"
                         checked={network.terminalProxyEnabled}
                         onChange={(e) => setNetwork((v) => ({ ...v, terminalProxyEnabled: e.target.checked }))}
                       />
@@ -2854,9 +2490,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">{t("settings:network.terminalEnableDesc")}</p>
                       </div>
                     </label>
-                    <div className="grid gap-3 sm:grid-cols-[180px_1fr] items-center">
-                      <div className="text-sm text-slate-700 dark:text-[var(--cf-text-primary)]">{t("settings:network.mode")}</div>
-                      <div className="max-w-xs">
+                    <div className="settings-row">
+                      <div className="font-medium">{t("settings:network.mode")}</div>
+                      <div>
                         <Select
                           value={network.proxyMode}
                           onValueChange={(v) => setNetwork((s) => ({ ...s, proxyMode: v as any }))}
@@ -2875,8 +2511,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         </Select>
                       </div>
                     </div>
-                    <div className="grid gap-3 sm:grid-cols-[180px_1fr] items-center">
-                      <div className="text-sm text-slate-700 dark:text-[var(--cf-text-primary)]">{t("settings:network.customUrl")}</div>
+                    <div className="settings-row">
+                      <div className="font-medium">{t("settings:network.customUrl")}</div>
                       <Input
                         disabled={!network.proxyEnabled || network.proxyMode !== "custom"}
                         value={network.proxyUrl}
@@ -2884,8 +2520,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         placeholder="http://127.0.0.1:7890"
                       />
                     </div>
-                    <div className="grid gap-3 sm:grid-cols-[180px_1fr] items-center">
-                      <div className="text-sm text-slate-700 dark:text-[var(--cf-text-primary)]">{t("settings:network.noProxy")}</div>
+                    <div className="settings-row">
+                      <div className="font-medium">{t("settings:network.noProxy")}</div>
                       <Input
                         disabled={!network.proxyEnabled}
                         value={network.noProxy}
@@ -2894,16 +2530,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       />
                     </div>
                   </div>
-                </CardContent>
-              </Card>
-              <Card>
-                <CardHeader>
-                  <CardTitle>{t("settings:codexAccount.label")}</CardTitle>
-                </CardHeader>
-                <CardContent className="space-y-3">
+                </div>
+              </section>
+              <section className="settings-group">
+                <h3 className="settings-heading">{t("settings:codexAccount.label")}</h3>
+                <div className="settings-body">
                   <p className="text-sm text-slate-500">{t("settings:codexAccount.help")}</p>
                   <CodexAccountInline
-                    className="w-full"
+                    className="settings-inset w-full"
                     auto={open}
                     terminalMode={providerEnvMap["codex"]?.terminal || "wsl"}
                     distro={(providerEnvMap["codex"]?.terminal || "wsl") === "wsl" ? (providerEnvMap["codex"]?.distro || "Ubuntu-24.04") : undefined}
@@ -2915,8 +2549,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     recordEnabled={codexAccount.recordEnabled}
                     onRecordEnabledChange={(enabled) => setCodexAccount({ recordEnabled: enabled })}
                   />
-                </CardContent>
-              </Card>
+                </div>
+              </section>
             </div>
           ),
         };
@@ -2926,24 +2560,22 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         title: t("settings:sections.data.title"),
         description: t("settings:sections.data.desc"),
         content: (
-          <div className="space-y-4 text-[var(--cf-text-primary)]">
-            <Card role="region" aria-labelledby="settings-storage-sessions">
-              <CardHeader className="px-4 py-3">
-                <h3 id="settings-storage-sessions" className="text-lg font-semibold">{t("settings:dataStorage.sessionFiles")}</h3>
-              </CardHeader>
-              <div className="space-y-4 p-4">
+            <div className="space-y-3">
+              <section className="settings-group" role="region" aria-labelledby="settings-storage-sessions">
+                <h3 id="settings-storage-sessions" className="settings-heading">{t("settings:dataStorage.sessionFiles")}</h3>
+                <div className="settings-body">
                 {/^win/i.test(navigator.platform) && (
-                  <label className="flex items-start gap-2 text-sm">
-                    <input type="checkbox" className="mt-1" checked={includeWslHistory} onChange={(event) => setIncludeWslHistory(event.target.checked)} />
+                  <label className="settings-toggle">
+                    <input type="checkbox" role="switch" checked={includeWslHistory} onChange={(event) => setIncludeWslHistory(event.target.checked)} />
                     <span>
-                      <span className="block font-semibold">{t("settings:historyCleanup.includeWsl")}</span>
+                      <span className="block font-medium">{t("settings:historyCleanup.includeWsl")}</span>
                       <span className="text-[var(--cf-text-secondary)]">{t("settings:historyCleanup.includeWslDesc")}</span>
                     </span>
                   </label>
                 )}
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="min-w-0 flex-1 basis-64 space-y-1">
-                    <h4 className="text-sm font-semibold">{t("settings:historyCleanup.label")}</h4>
+                <div className="settings-action">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <h4 className="text-sm font-medium">{t("settings:historyCleanup.label")}</h4>
                     <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:historyCleanup.desc")}</p>
                   </div>
                   <Button
@@ -2982,9 +2614,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </span>
                   )}
                 </div>
-                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--cf-border)] pt-4">
-                  <div className="min-w-0 flex-1 basis-64 space-y-1">
-                    <h4 className="text-sm font-semibold">{t("settings:orphanedSubagents.label")}</h4>
+                <div className="settings-action">
+                  <div className="min-w-0 flex-1 basis-64">
+                    <h4 className="text-sm font-medium">{t("settings:orphanedSubagents.label")}</h4>
                     <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:orphanedSubagents.desc")}</p>
                   </div>
                   <Button
@@ -3003,31 +2635,23 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </span>
                   )}
                 </div>
-                <details className="border-t border-[var(--cf-border)] pt-4">
-                  <summary className="cursor-pointer text-sm font-semibold">{t("settings:dataStorage.sessionRoots")}</summary>
-                  <div className="mt-3 space-y-3">
-                    {([
-                      ["codex", codexRoots, "codex"],
-                      ["claude", claudeRoots, "claude"],
-                      ["gemini", geminiRoots, "gemini"],
-                      ["antigravity", antigravityRoots, null],
-                      ["grok", grokRoots, null],
-                    ] as const).map(([provider, roots, ruleProvider]) => (
+                <details className="settings-details">
+                  <summary>{t("settings:dataStorage.sessionRoots")}</summary>
+                  <div className="space-y-3 text-[var(--cf-text-primary)]">
+                    {SESSION_PROVIDERS.map((provider) => (
                       <section key={provider} className="space-y-1">
                         <h4 className="text-sm font-medium">{t(`providers:items.${provider}`)}</h4>
-                        {renderEngineRoots(ruleProvider, roots, `settings:${provider}Roots.empty`)}
+                        <EngineFiles providerId={provider} roots={engineRoots[provider]} onOpenRoot={openPathInSystem} storage />
                       </section>
                     ))}
                   </div>
                 </details>
               </div>
-            </Card>
-            <Card role="region" aria-labelledby="settings-storage-cache">
-              <CardHeader className="px-4 py-3">
-                <h3 id="settings-storage-cache" className="text-lg font-semibold">{t("settings:appData.label")}</h3>
-              </CardHeader>
-              <div className="space-y-4 p-4">
-                <div className="space-y-3 rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-xs">
+            </section>
+              <section className="settings-group" role="region" aria-labelledby="settings-storage-cache">
+                <h3 id="settings-storage-cache" className="settings-heading">{t("settings:appData.label")}</h3>
+                <div className="settings-body">
+                <div className="settings-inset space-y-3 p-3 text-xs">
                   <div>
                     <span className="text-[var(--cf-text-secondary)]">{t("settings:appData.pathLabel")}</span>
                     <div className="mt-1 break-all select-all font-mono text-xs">
@@ -3090,12 +2714,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 {storageError && <div role="alert" className="text-sm text-red-600 dark:text-[var(--cf-red)]">{storageError}</div>}
                 <HistoryCacheSection disabled={storageClearing || storagePurging} />
               </div>
-            </Card>
-            <Card role="region" aria-labelledby="settings-storage-instances">
-              <CardHeader className="px-4 py-3">
-                <h3 id="settings-storage-instances" className="text-lg font-semibold">{t("settings:dataStorage.instances")}</h3>
-              </CardHeader>
-              <div className="space-y-4 p-4">
+            </section>
+              <section className="settings-group" role="region" aria-labelledby="settings-storage-instances">
+                <h3 id="settings-storage-instances" className="settings-heading">{t("settings:dataStorage.instances")}</h3>
+                <div className="settings-body">
                 {([
                   {
                     key: "autoProfiles", info: autoProfilesInfo, loading: autoProfilesLoading,
@@ -3113,7 +2735,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       <h4 className="text-sm font-semibold">{t(`settings:${profileKey}.label`)}</h4>
                       <p className="text-sm text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.desc`)}</p>
                     </div>
-                    <div className="space-y-2 rounded-md border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-xs">
+                    <div className="settings-inset space-y-2 p-3 text-xs">
                       <dl className="grid grid-cols-2 gap-2">
                         <div>
                           <dt className="text-[var(--cf-text-secondary)]">{t(`settings:${profileKey}.countLabel`)}</dt>
@@ -3138,7 +2760,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                                 <div className="truncate select-all font-mono text-[var(--cf-text-secondary)]" title={item.path}>{item.path}</div>
                               </div>
                               <span className="shrink-0 text-[var(--cf-text-secondary)]">{formatBytes(item.totalBytes)}</span>
-                              <Button size="xs" variant="ghost" onClick={() => openSessionRootPath(item.path)}>{t("common:open")}</Button>
+                              <Button size="xs" variant="ghost" onClick={() => openPathInSystem(item.path)}>{t("common:open")}</Button>
                             </li>
                           ))}
                         </ul>
@@ -3171,13 +2793,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </section>
                 ))}
               </div>
-            </Card>
-            <Card>
+            </section>
+              <section className="settings-group">
               <details>
-                <summary className="cursor-pointer rounded-apple-lg px-4 py-3 text-sm font-semibold">
+                <summary className="settings-subtitle cursor-pointer">
                   {t("settings:dataStorage.advanced")}
                 </summary>
-                <div className="space-y-3 border-t border-[var(--cf-border)] p-4">
+                <div className="settings-body mt-3 space-y-3">
                   <h4 className="text-sm font-semibold">{t("settings:debug.label")}</h4>
                   <p className="text-sm text-[var(--cf-text-secondary)]">{t("settings:debug.help")}</p>
                   <div className="flex flex-wrap items-center gap-2">
@@ -3221,13 +2843,14 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </div>
                 </div>
               </details>
-            </Card>
+            </section>
           </div>
         ),
       };
     });
   }, [
     open,
+    onPreviewColors,
     availableDistros,
     availableLangs,
     cleanupResult,
@@ -3236,13 +2859,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     orphanedSubagentResult,
     orphanedSubagentRunning,
     orphanedSubagentScanning,
-    codexRoots,
-    claudeRoots,
-    geminiRoots,
-    antigravityRoots,
-    grokRoots,
-    renderEngineRoots,
-    openSessionRootPath,
+    engineRoots,
+    openPathInSystem,
     // 字体与显示相关依赖，确保“显示所有字体”等交互即时生效
     installedFonts,
     monospaceFonts,
@@ -3312,6 +2930,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       claudeCodeDisableNonessentialTraffic,
       defaultYoloForNewEngines,
       codexUltrafastMenu,
+      gitWorktreeDetectingPaths,
+      gitWorktreeDetectedGitPath,
+      gitWorktreeDetectedGitBashPath,
       gitWorktreeGitPath,
       gitWorktreeExternalGitToolId,
       gitWorktreeExternalGitToolCustomCommand,
@@ -3330,60 +2951,32 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
   }, [activeSection, open]);
 
-  useEffect(() => {
-    const container = scrollRef.current;
-    if (!container) return;
-    container.scrollTo({ top: 0, behavior: "auto" });
-  }, [activeSection]);
-
-	  const renderNavigation = () => {
-	    const sectionIcons: Record<SectionKey, React.ReactNode> = {
-	      basic: <Settings2 className="h-4 w-4" />,
-	      providers: <Cpu className="h-4 w-4" />,
-        gitWorktree: <GitBranch className="h-4 w-4" />,
-	      terminal: <TerminalIcon className="h-4 w-4" />,
-	      notifications: <Bell className="h-4 w-4" />,
-	      networkAccount: <Globe className="h-4 w-4" />,
-	      data: <Database className="h-4 w-4" />,
-	    };
+  /** 侧栏只保留栏目名称，完整说明通过悬停提示提供。 */
+  const renderNavigation = () => {
+    const sectionIcons: Record<SectionKey, React.ReactNode> = {
+      basic: <Settings2 />,
+      providers: <Cpu />,
+      gitWorktree: <GitBranch />,
+      terminal: <TerminalIcon />,
+      notifications: <Bell />,
+      networkAccount: <Globe />,
+      data: <Database />,
+    };
 
     return (
-      <nav className="flex shrink-0 basis-60 flex-col gap-1.5 py-2 pr-4">
-        {sections.map((section) => {
-          const isActive = activeSection === section.key;
-          return (
-            <button
-              key={section.key}
-              type="button"
-              className={cn(
-                "group flex items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-all duration-200",
-                isActive
-                  ? "border-slate-200 bg-white/70 text-slate-900 shadow-sm dark:border-[var(--cf-border-strong)] dark:bg-[var(--cf-surface-hover)] dark:text-[var(--cf-text-primary)]"
-                  : "border-transparent hover:bg-slate-100/50 text-slate-500 hover:text-slate-700 dark:hover:bg-[var(--cf-surface)] dark:text-[var(--cf-text-secondary)] dark:hover:text-[var(--cf-text-primary)]"
-              )}
-              onClick={() => {
-                setActiveSection(section.key);
-              }}
-            >
-              <div
-                className={cn(
-                  "flex h-8 w-8 shrink-0 items-center justify-center rounded-lg transition-colors",
-                  isActive
-                    ? "bg-[var(--cf-accent)] text-white"
-                    : "bg-slate-100 text-slate-400 group-hover:bg-slate-200 group-hover:text-slate-500 dark:bg-[var(--cf-surface)] dark:text-[var(--cf-text-muted)] dark:group-hover:bg-[var(--cf-surface-hover)]"
-                )}
-              >
-                {sectionIcons[section.key as SectionKey]}
-              </div>
-              <div className="flex flex-col min-w-0">
-                <span className="text-sm font-semibold leading-tight">{section.title}</span>
-                <span className="mt-0.5 text-[11px] text-slate-400 dark:text-[var(--cf-text-muted)] line-clamp-1">
-                  {section.description}
-                </span>
-              </div>
-            </button>
-          );
-        })}
+      <nav aria-label={t("settings:title")} className="space-y-1">
+        {sections.map((section) => (
+          <button
+            key={section.key}
+            type="button"
+            title={section.description}
+            aria-current={activeSection === section.key ? "page" : undefined}
+            onClick={() => setActiveSection(section.key)}
+          >
+            {sectionIcons[section.key as SectionKey]}
+            {section.title}
+          </button>
+        ))}
       </nav>
     );
   };
@@ -3391,64 +2984,33 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const active = sections.find((section) => section.key === activeSection) ?? sections[0];
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent backdropBlur={false} className="max-w-[1000px] w-[90vw] overflow-hidden p-0 border-none shadow-2xl bg-white dark:bg-[#121214] ring-1 ring-black/5 dark:ring-white/10">
-        <div className="flex h-[75vh] min-h-[620px] flex-col">
-          {/* Header */}
-          <header className="flex h-14 shrink-0 items-center justify-between border-b px-6 bg-white/50 dark:bg-white/[0.02] dark:border-white/10">
-            <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 items-center justify-center rounded-xl bg-[var(--cf-accent)] text-white shadow-lg shadow-[var(--cf-accent)]/20">
-                <Settings2 className="h-5 w-5" />
-              </div>
-              <div>
-                <DialogTitle className="text-base font-bold tracking-tight text-slate-900 dark:text-white">{t("settings:title")}</DialogTitle>
-              </div>
-            </div>
-          </header>
-
-          <div className="flex flex-1 overflow-hidden">
-            {/* Sidebar */}
-            <aside className="w-64 shrink-0 border-r bg-slate-50/50 dark:bg-white/[0.01] px-4 py-4 dark:border-white/10">
-              {renderNavigation()}
-            </aside>
-
-            {/* Main Content Area */}
-            <main className="flex flex-1 flex-col min-w-0 bg-white/40 dark:bg-transparent">
-	              <div className="flex-1 overflow-hidden">
-	                <ScrollArea ref={scrollRef} className="h-full">
-	                  <div className="max-w-3xl mx-auto px-6 py-4">
-	                    <div className="mb-4 flex flex-col gap-1">
-	                      <h2 className="text-xl font-bold tracking-tight text-slate-900 dark:text-[var(--cf-text-primary)]">
-	                        {active.title}
-	                      </h2>
-                      <p className="text-[12px] text-slate-500 dark:text-[var(--cf-text-secondary)] leading-relaxed">
-                        {active.description}
-                      </p>
-                    </div>
-
-                    <div className="space-y-4 animate-in fade-in slide-in-from-bottom-2 duration-300">
-                      {active.content}
-                    </div>
-                  </div>
-                </ScrollArea>
-              </div>
-
-              {/* Footer */}
-              <footer className="flex h-14 shrink-0 items-center justify-between border-t px-8 dark:border-white/10 bg-slate-50/30 dark:bg-black/5">
-                <div className="flex items-center gap-2 text-xs text-slate-400 dark:text-[var(--cf-text-muted)]">
-                  <Info className="h-3.5 w-3.5" />
+      <DialogContent backdropBlur={false} className="cf-panel cf-settings w-[calc(100vw-3rem)] max-w-[1000px] overflow-hidden p-0">
+        <div className="flex h-full">
+          <aside className="cf-scroll-area shrink-0 overflow-auto">
+            <DialogTitle className="settings-title">{t("settings:title")}</DialogTitle>
+            {renderNavigation()}
+          </aside>
+          <main className="flex min-w-0 flex-1 flex-col">
+            <ScrollArea key={active.key} className="settings-scroll min-h-0 flex-1">
+              <h2 className="settings-title">{active.title}</h2>
+              {active.content}
+            </ScrollArea>
+            <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--cf-border)] px-5 py-2.5">
+                <div className="flex items-center gap-2 text-xs text-[var(--cf-text-secondary)]">
+                  <Info className="h-3.5 w-3.5 shrink-0" />
                   {t("settings:footer.note")}
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex shrink-0 items-center gap-2">
                   <Button
-                    variant="ghost"
-                    className="px-5 transition-colors hover:bg-slate-100 dark:hover:bg-[var(--cf-surface)]"
+                    variant="outline"
+                    className="min-w-20"
                     disabled={preparingUltrafast}
                     onClick={() => onOpenChange(false)}
                   >
                     {t("common:cancel")}
                   </Button>
                   <Button
-                    className="px-6 shadow-md shadow-[var(--cf-accent)]/20 transition-all hover:scale-[1.02] active:scale-[0.98] bg-[var(--cf-accent)] hover:bg-[var(--cf-accent-hover)] text-white"
+                    className="min-w-20"
                     disabled={preparingUltrafast}
                     onClick={async () => {
                       const enabling = codexUltrafastMenu && !values.codexUltrafastMenu;
@@ -3499,17 +3061,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       onOpenChange(false);
                     }}
                   >
-                    <Check className="mr-2 h-4 w-4" />
                     {preparingUltrafast ? t("settings:providers.codexUltrafast.preparing") : t("common:save")}
                   </Button>
                 </div>
-              </footer>
-            </main>
-          </div>
+            </footer>
+          </main>
         </div>
       </DialogContent>
       <Dialog open={storageConfirmOpen} onOpenChange={setStorageConfirmOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:appData.cleanConfirmTitle")}</DialogTitle>
           </DialogHeader>
@@ -3552,7 +3112,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={storagePurgeConfirmOpen} onOpenChange={setStoragePurgeConfirmOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:appData.fullConfirmTitle")}</DialogTitle>
           </DialogHeader>
@@ -3578,7 +3138,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={storageFeedback.open} onOpenChange={(openState) => setStorageFeedback((prev) => ({ ...prev, open: openState }))}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>
               {storageFeedback.isError
@@ -3599,7 +3159,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={autoProfilesConfirmOpen} onOpenChange={setAutoProfilesConfirmOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:autoProfiles.cleanupConfirmTitle")}</DialogTitle>
           </DialogHeader>
@@ -3625,7 +3185,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={autoProfilesFeedback.open} onOpenChange={(openState) => setAutoProfilesFeedback((prev) => ({ ...prev, open: openState }))}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>
               {autoProfilesFeedback.isError
@@ -3646,7 +3206,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={worktreeProfilesConfirmOpen} onOpenChange={setWorktreeProfilesConfirmOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:worktreeProfiles.cleanupConfirmTitle")}</DialogTitle>
           </DialogHeader>
@@ -3672,7 +3232,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={worktreeProfilesFeedback.open} onOpenChange={(openState) => setWorktreeProfilesFeedback((prev) => ({ ...prev, open: openState }))}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>
               {worktreeProfilesFeedback.isError
@@ -3694,7 +3254,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       </Dialog>
       <Dialog open={cleanupOpen} onOpenChange={setCleanupOpen}>
         <DialogContent
-          className="w-[min(90vw,56rem)]"
+          className="cf-panel w-[min(90vw,56rem)]"
           role="dialog"
           aria-modal="true"
           aria-labelledby="settings-empty-sessions-title"
@@ -3760,7 +3320,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={cleanupWarningOpen} onOpenChange={setCleanupWarningOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:cleanupConfirm.warningTitle")}</DialogTitle>
           </DialogHeader>
@@ -3783,7 +3343,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={cleanupFeedback.open} onOpenChange={(openState) => setCleanupFeedback((prev) => ({ ...prev, open: openState }))}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>
               {cleanupFeedback.isError
@@ -3804,7 +3364,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={orphanedSubagentOpen} onOpenChange={setOrphanedSubagentOpen}>
-        <DialogContent className="w-[80vw] max-w-4xl">
+        <DialogContent className="cf-panel w-[80vw] max-w-4xl">
           <DialogHeader>
             <DialogTitle>{t("settings:orphanedSubagents.dialogTitle")}</DialogTitle>
           </DialogHeader>
@@ -3894,7 +3454,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={orphanedSubagentWarningOpen} onOpenChange={setOrphanedSubagentWarningOpen}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>{t("settings:orphanedSubagents.warningTitle")}</DialogTitle>
           </DialogHeader>
@@ -3915,7 +3475,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         </DialogContent>
       </Dialog>
       <Dialog open={orphanedSubagentFeedback.open} onOpenChange={(openState) => setOrphanedSubagentFeedback((prev) => ({ ...prev, open: openState }))}>
-        <DialogContent className="max-w-sm">
+        <DialogContent className="cf-panel max-w-sm">
           <DialogHeader>
             <DialogTitle>
               {orphanedSubagentFeedback.isError

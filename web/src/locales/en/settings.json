@@ -6,12 +6,12 @@
       "desc": "Language preferences, theme mode, and general settings."
     },
     "providers": {
-      "title": "Custom Engine",
-      "desc": "Configure Codex / Claude / Gemini / Antigravity / Terminal, and add custom engines (icon + startup command + isolated environment)."
+      "title": "Engines & rules",
+      "desc": "Edit global rules and configuration files, set startup commands, or add custom engines."
     },
     "gitWorktree": {
-      "title": "git worktree",
-      "desc": "Worktree, external Git tools, and auto-commit settings."
+      "title": "Git Worktree",
+      "desc": "Configure external tools and automatic commits for worktrees."
     },
     "notifications": {
       "title": "Notifications",
@@ -36,47 +36,42 @@
       "desc": "Flow: Keep the repo root pristine. Click the branch badge (⎇) to create one worktree per task—enable multi-task/multi-AI parallel work and avoid conflicts from models editing the same files.\nCreate: Left-click the badge to open the create panel (Ctrl+Left Click for quick create). Enable “Mixed parallel mode” to let multiple AI models race on the same task.\nCollect: On the right, click the “Merge worktree” icon (Squash recommended) to bring the best back to the base branch; delete the rest with the “Trash” icon."
     },
     "gitPath": {
-      "title": "Git basics",
-      "label": "Git executable path",
-      "placeholder": "Leave empty to auto-detect (git)",
-      "help": "Leave empty to use git from PATH; if detection fails, provide an explicit executable path.",
+      "label": "Git executable",
+      "help": "Leave blank to find Git automatically.",
       "detecting": "Detecting…",
-      "detected": "Detected: {path}",
-      "notDetected": "Not detected; will use git from PATH."
+      "notDetected": "Not found. Using git from PATH."
     },
     "tools": {
-      "title": "External tools"
+      "title": "Paths and tools"
     },
     "externalGitTool": {
-      "label": "Default external Git tool",
+      "label": "External Git tool",
       "custom": "Custom command",
       "customPlaceholder": "e.g. \"path/to/tool\" {path}",
-      "help": "Custom command supports the {path} placeholder. When Rider is selected, CodexFlow opens the directory with Rider."
+      "help": "Use {path} for the worktree directory in custom commands."
     },
     "terminalCommand": {
-      "label": "Terminal / Git Bash command",
-      "placeholder": "Leave empty for defaults; supports {path}",
-      "help": "On Windows, Git Bash is preferred by default; on macOS/Linux, the system default terminal is used.",
+      "label": "Terminal command",
+      "help": "Leave blank to use Git Bash on Windows or the system terminal. Commands accept {path}.",
       "detecting": "Detecting…",
-      "detectedGitBash": "Detected Git Bash: {path}",
-      "notDetectedGitBash": "Git Bash not detected; will fall back to the system terminal."
+      "notDetectedGitBash": "Git Bash unavailable. Using system terminal."
     },
     "behavior": {
-      "title": "Behavior"
+      "title": "Worktree behavior"
     },
     "autoCommit": {
-      "label": "Worktree auto-commit",
-      "desc": "Only applies to non-main worktree repo roots (never the main worktree).\nTriggers: after each engine output (including the first turn), and (fallback) after each user send starting from the 2nd input in the same console.\nBehavior: when changes exist, run git add -A and create one commit; otherwise skip. Message format: auto(agent)/auto(user)."
+      "label": "Commit changes automatically",
+      "desc": "Only in the root of a linked worktree. After each reply and from your second message onward in the same console, commit all changes (git add -A) if any exist."
     },
     "copyRules": {
-      "label": "Copy AI rule files when creating worktrees",
-      "desc": "Copy AGENTS/CLAUDE/GEMINI into new worktrees when they exist in the source and are git-ignored."
+      "label": "Copy AI rules to new worktrees",
+      "desc": "Copy AGENTS.md, CLAUDE.md and GEMINI.md if Git ignores them in the source directory."
     }
   },
   "startupOptions": {
     "title": "Startup options",
     "updateTitle": "Review new options",
-    "description": "Confirm once. You can make changes anytime in Settings → Custom Engine.",
+    "description": "Confirm once. You can make changes anytime in Settings → Engines & rules.",
     "recommended": "Recommended",
     "save": "Save and continue",
     "defer": "Try later",
@@ -122,7 +117,7 @@
       "startupCmdHelpLocked": "YOLO is enabled: the startup command is locked.",
       "startupCmdHelpTerminal": "Terminal does not support a startup command (always opens a shell).",
       "yolo": "YOLO",
-      "yoloHelp": "When enabled, the startup command is locked to a preset (dangerous); disabling restores the default command.",
+      "yoloHelp": "When enabled, the startup command switches to a skip-confirmation preset (dangerous). You can still edit it, and your edited command is what runs. Disabling restores the default command.",
       "icon": "Icon",
       "iconLight": "Light icon",
       "iconDark": "Dark icon",
@@ -243,10 +238,6 @@
   "terminalTheme": {
     "label": "Terminal theme",
     "help": "Pick a color palette for the integrated terminal. Changes apply to every tab immediately.",
-    "mode": {
-      "dark": "Dark palette",
-      "light": "Light palette"
-    },
     "options": {
       "campbell": "Campbell (Dark, default)",
       "dracula": "Dracula (Dark)",
@@ -300,8 +291,8 @@
   },
   "messageSendShortcut": {
     "label": "Message send shortcut",
-    "help": "Choose how to send a message. When Enter sends, use Shift+Enter for a new line.",
-    "ctrl_enter": "Ctrl+Enter (also ⌘+Enter on macOS)",
+    "help": "On Mac, ⌘+Enter also works for Ctrl+Enter. When Enter sends, use Shift+Enter for a new line.",
+    "ctrl_enter": "Ctrl+Enter",
     "enter": "Enter"
   },
   "sendMode": {
@@ -423,12 +414,15 @@
   },
   "engineRoots": {
     "actions": {
-      "editConfig": "Edit config.toml",
-      "editRule": "Edit global rule",
+      "editConfig": "Edit config",
+      "editRule": "Edit global rules",
       "openRoot": "Open root"
     },
-    "ruleMissing": "Rule file not found: {file}",
-    "configMissing": "Config file not found: {file}"
+    "empty": "No engine folder found. Run the engine once, then reopen Settings.",
+    "sharedHint": "Gemini and Antigravity share GEMINI.md by default, but each has its own settings.json.",
+    "grokHint": "Grok may also read CLAUDE.md. Switch to Claude to edit that file.",
+    "ruleMissing": "Could not find {file}. You can create it in the corresponding folder.",
+    "configMissing": "Could not find {file}. Run the engine once and try again."
   },
   "codexRoots": {
     "label": ".codex roots (read-only)",
@@ -611,6 +605,6 @@
     "reset": "Restore defaults"
   },
   "footer": {
-    "note": "Changes apply after you save. Some items may require restarting CodexFlow."
+    "note": "Preview colors instantly. Cancel to revert. Some settings require a restart."
   }
 }

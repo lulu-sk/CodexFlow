@@ -18,10 +18,10 @@ export function splitReleaseNotes(text: string) {
 
 /** 使用真实更新对话框的内容布局，供预览一同复用。 */
 export function ReleaseNotes({ text }: { text: string }) {
-  return <div className="cf-update-notes max-h-[220px] space-y-2 overflow-y-auto pr-1 text-sm leading-relaxed">
+  return <div className="cf-update-notes cf-scroll-area max-h-[220px] space-y-2 overflow-y-auto pr-1 leading-relaxed">
     {splitReleaseNotes(text).map((line, index) => (
       <div key={index} className="flex min-w-0 items-start gap-2.5 break-words">
-        {line.number && <span className="mt-0.5 inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--cf-accent-light)] px-1 text-xs font-semibold text-[var(--cf-accent)]">{line.number}</span>}
+        {line.number && <span className="mt-0.5 inline-flex h-5 min-w-5 items-center justify-center rounded-full bg-[var(--cf-panel-field)] px-1 text-[11px] font-semibold tabular-nums text-[var(--cf-panel-secondary)]">{line.number}</span>}
         <p className="min-w-0">{line.text}</p>
       </div>
     ))}

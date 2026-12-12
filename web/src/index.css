@@ -29,6 +29,12 @@ html, body, #root { height: 100%; }
   --cf-surface-hover: rgba(0, 0, 0, 0.04);  /* 悬停状态 */
   --cf-border: rgba(0, 0, 0, 0.08);         /* 边框 - 半透明 */
   --cf-border-strong: rgba(0, 0, 0, 0.15);  /* 强边框 */
+  /* 设置、关于、更新等紧凑面板共用 */
+  --cf-panel-bg: #ffffff;
+  --cf-panel-side: #f4f5f7;       /* 侧栏与底栏 */
+  --cf-panel-field: #f2f4f7;      /* 输入框与嵌套区域 */
+  --cf-panel-selected: #0672de;   /* 选中文字 */
+  --cf-panel-secondary: #65656d;  /* 说明文字 */
   /* 标签页描边与质感 */
   --cf-tab-border: rgba(15, 23, 42, 0.16);
   --cf-tab-border-strong: rgba(15, 23, 42, 0.28);
@@ -110,6 +116,11 @@ html, body, #root { height: 100%; }
   --cf-surface-hover: rgba(255, 255, 255, 0.08);  /* 悬停状态 */
   --cf-border: rgba(255, 255, 255, 0.1);          /* 边框 - 半透明 */
   --cf-border-strong: rgba(255, 255, 255, 0.18);  /* 强边框 */
+  --cf-panel-bg: #1b1c20;
+  --cf-panel-side: #17181b;
+  --cf-panel-field: #292a2f;
+  --cf-panel-selected: #79baff;
+  --cf-panel-secondary: #b1b1b9;
   /* 标签页描边与质感 */
   --cf-tab-border: rgba(255, 255, 255, 0.26);
   --cf-tab-border-strong: rgba(255, 255, 255, 0.42);
@@ -205,6 +216,90 @@ html, body, #root { height: 100%; }
 .dark .border-slate-200,
 .dark .border-slate-100 {
   border-color: var(--cf-border);
+}
+
+/* 设置、关于、更新共用的紧凑面板：同一底色、圆角、字号、底栏和按钮尺寸。 */
+.cf-panel {
+  background: var(--cf-panel-bg);
+  border-radius: 16px;
+  font-size: 13px;
+  line-height: 1.45;
+  transition-property: opacity, transform;
+  transition-duration: .18s;
+}
+
+.cf-panel-bar {
+  background: var(--cf-panel-side);
+  border-top: 1px solid var(--cf-border);
+}
+
+/* 面板内沿用通用标题组件时收小字号 */
+.cf-panel .text-xl {
+  font-size: 16px;
+  line-height: 22px;
+}
+
+.cf-panel-heading {
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 20px;
+}
+
+.cf-panel-note {
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--cf-panel-secondary);
+}
+
+.cf-panel-link {
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--cf-panel-secondary);
+  text-underline-offset: 2px;
+}
+
+.cf-panel-link:hover {
+  color: var(--cf-text-primary);
+  text-decoration: underline;
+}
+
+.cf-panel-link:focus-visible {
+  outline: 2px solid var(--cf-accent);
+  outline-offset: 2px;
+}
+
+/* 关于页的远端 HTML 沿用排版插件，只把字号和颜色收回到面板语言。 */
+.cf-panel .cf-about-prose {
+  --tw-prose-body: var(--cf-panel-secondary);
+  --tw-prose-headings: var(--cf-text-primary);
+  --tw-prose-bold: var(--cf-text-primary);
+  --tw-prose-links: var(--cf-accent);
+  font-size: 13px;
+  line-height: 1.6;
+}
+
+.cf-about-prose h2 {
+  margin: 0 0 4px;
+  font-size: 14px;
+  font-weight: 650;
+  line-height: 20px;
+}
+
+.cf-about-prose p {
+  margin: 0;
+}
+
+.cf-about-prose p + p {
+  margin-top: 6px;
+}
+
+.cf-panel button:is(.h-9, .h-10):not(.settings-select) {
+  height: 32px;
+  padding: 0 12px;
+  border-radius: 7px;
+  font-size: 13px;
+  /* 只去掉投影，焦点环仍由 box-shadow 的其余部分绘制 */
+  --tw-shadow: 0 0 #0000 !important;
 }
 
 body {

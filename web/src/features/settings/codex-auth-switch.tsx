@@ -149,10 +149,10 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
 
   return (
     <div className="space-y-3">
-      <label className="flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
+      <label className="settings-toggle">
         <input
           type="checkbox"
-          className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+          role="switch"
           checked={recordEnabled}
           onChange={(e) => onRecordEnabledChange(e.target.checked)}
         />
@@ -169,7 +169,7 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
       <div className="grid gap-2 sm:grid-cols-[1fr_auto_auto_auto] items-center">
         <Select value={selectedId} onValueChange={(v) => setSelectedId(String(v || ""))}>
           <SelectTrigger
-            className="h-auto min-h-10 py-2 items-start"
+            className="settings-select !h-auto min-h-8 items-start !py-1.5"
             disabled={!open || state.loading || state.items.length === 0}
           >
             <span className="text-left whitespace-normal break-all leading-snug" title={selectedLabel}>

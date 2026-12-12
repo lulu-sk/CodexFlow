@@ -1,7 +1,3 @@
-.cf-update-dialog {
-  background: var(--cf-surface-solid);
-}
-
 .cf-update-notes {
   mask-image: linear-gradient(to bottom, #000 196px, #0009 220px);
 }
