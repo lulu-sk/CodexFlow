@@ -115,6 +115,10 @@ async function loadConfigModule(versionOutput = "codex 0.115.0"): Promise<typeof
     uncToWsl: vi.fn(() => null),
     execInWslAsync: vi.fn(async () => versionOutput),
   }));
+  vi.doMock("../shells", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../shells")>(),
+    resolveWindowsShell: vi.fn(async () => ({ command: "pwsh.exe" })),
+  }));
   vi.doMock("../settings", () => ({
     getSettings: vi.fn(() => ({
       terminal: "windows",
@@ -152,6 +156,38 @@ afterEach(() => {
 });
 
 describe("electron/codex/config（tui 通知配置修复）", () => {
+  it.each([
+    ["codex-cli 0.155.0", false],
+    ["codex-cli 0.156.0", true],
+    ["codex-cli 0.177.3", true],
+    ["", undefined],
+  ])("根据 CLI 版本确定自管历史首尾跳转能力（%s）", async (version, expected) => {
+    const { probeCodexTranscriptJump } = await loadConfigModule(version);
+    expect(await probeCodexTranscriptJump("codex", { terminal: "windows", env: {} })).toBe(expected);
+  });
+
+  it("自定义包装命令使用屏幕判断，避免误用 PATH 中的版本", async () => {
+    const { probeCodexTranscriptJump } = await loadConfigModule("codex-cli 0.177.3");
+    expect(await probeCodexTranscriptJump("custom-codex", { terminal: "windows", env: {} })).toBeUndefined();
+    expect(await probeCodexTranscriptJump("RUNTIME=alternate codex", { terminal: "wsl", env: {} })).toBeUndefined();
+  });
+
+  it("版本探测与终端共用发行版、工作目录和环境", async () => {
+    const { probeCodexTranscriptJump } = await loadConfigModule("codex-cli 0.177.3");
+    const { execFile } = await import("node:child_process");
+    const env = { TERM: "xterm-256color" };
+    await withMockedPlatform("win32", async () => {
+      await probeCodexTranscriptJump("codex", { terminal: "wsl", cwd: "/example", env });
+      expect(execFile).toHaveBeenLastCalledWith("wsl.exe", ["--cd", "/example", "--", "bash", "-lc", "codex --version"],
+        expect.objectContaining({ env }), expect.any(Function));
+      await probeCodexTranscriptJump('"C:\\example bin\\codex.exe"', { terminal: "pwsh", cwd: "C:\\example", env });
+      expect(execFile).toHaveBeenLastCalledWith("C:\\example bin\\codex.exe", ["--version"],
+        expect.objectContaining({ cwd: "C:\\example", env }), expect.any(Function));
+      await probeCodexTranscriptJump("codex", { terminal: "pwsh", cwd: "C:\\example", env });
+      expect(execFile).toHaveBeenLastCalledWith("pwsh.exe", ["-NoLogo", "-Command", "& 'codex' '--version'"],
+        expect.objectContaining({ cwd: "C:\\example", env }), expect.any(Function));
+    });
+  });
   it("读取 config.toml 失败时不应覆盖现有配置", async () => {
     const { home, cleanup } = createTempHome();
     try {

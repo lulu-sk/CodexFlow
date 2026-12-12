@@ -18,14 +18,22 @@ export function isCodexHistoryBrowsingScreen(screenText: string): boolean {
       || SELECTION_FOOTER_PATTERN.test(line.trim()) || SEARCH_QUERY_PATTERN.test(line.trim()));
 }
 
-/** 结合实际缓冲区、鼠标模式和输入框识别新版自管历史界面，避开旧版和全屏弹窗。 */
+/** 用输入框、导航页脚或鼠标报告确认自管历史，已知旧版使用终端滚动。 */
 export function isCodexOwnedTranscriptScreen(
   bufferType: string,
   mouseTrackingMode: string,
   screenText: string,
   cursorLineText = "",
+  supportsTranscriptJump?: boolean,
 ): boolean {
-  return bufferType === "alternate" && mouseTrackingMode !== "none"
-    && (/^[^\S\n]*›[^\S\n]+Ask Codex to do\b/mu.test(stripAnsiForCodexErrorScan(screenText))
-      || /^[^\S\n]*›[^\S\n]+\S/u.test(cursorLineText));
+  if (bufferType !== "alternate" || supportsTranscriptJump === false) return false;
+  const text = stripAnsiForCodexErrorScan(screenText);
+  const defaultComposer = /^[^\S\n]*›[^\S\n]+Ask Codex to do\b/mu.test(text);
+  const cursorInComposer = /^[^\S\n]*›[^\S\n]+\S/u.test(cursorLineText);
+  if (mouseTrackingMode !== "none" && (defaultComposer || cursorInComposer)) return true;
+  const composer = Array.from(text.matchAll(COMPOSER_LINE_PATTERN)).at(-1);
+  if (!composer) return false;
+  const footer = text.slice(composer.index + composer[0].length).trimEnd();
+  return /(?:^|\n)\s*(?:(?:← for agents|(?:enter\/)?esc latest) · )?\? (?:for )?shortcuts$/u.test(footer)
+    || isCodexHistoryBrowsingScreen(text);
 }

@@ -10,6 +10,7 @@ import { execFile } from "node:child_process";
 import { parse, type TomlTable } from "smol-toml";
 import { perfLogger } from "../log";
 import { getDistroCodexUNCAsync, uncToWsl, execInWslAsync } from "../wsl";
+import { resolveWindowsShell } from "../shells";
 import { resolveProviderStartupCmdFromSettings } from "../providers/runtime";
 import type { AppSettings } from "../settings";
 
@@ -342,7 +343,7 @@ type CodexConfigTarget = {
   distro?: string;
   startupCmd?: string;
 };
-type CodexVersionCommand = { command: string; args: string[] };
+type CodexVersionCommand = { command: string; args: string[]; assumed?: true };
 type TextFileSnapshot = { content: string; existed: boolean; mode?: number };
 type AtomicTextWriteResult = "written" | "conflict";
 type CodexConfigLockLease = { handle: FileHandle; lockPath: string; token: string };
@@ -683,7 +684,8 @@ function dedupePreservingOrder<T>(list: T[]): T[] {
  * 中文说明：解析 shell 风格命令前缀，用于从 Codex 启动命令中提取版本探测命令。
  */
 function tokenizeCommandPrefix(commandLine: string): string[] {
-  const input = String(commandLine || "").trim();
+  const input = String(commandLine || "").trim().replace(/^&\s+/, "");
+  const windowsPath = /^["']?[a-z]:\\/i.test(input);
   const tokens: string[] = [];
   let current = "";
   let quote: "'" | "\"" | "" = "";
@@ -694,7 +696,7 @@ function tokenizeCommandPrefix(commandLine: string): string[] {
       escaped = false;
       continue;
     }
-    if (ch === "\\") {
+    if (ch === "\\" && !windowsPath) {
       escaped = true;
       continue;
     }
@@ -743,7 +745,7 @@ function resolveCodexVersionCommand(startupCmd?: string | null): CodexVersionCom
   if (/^codex(?:\.cmd|\.ps1|\.exe)?$/i.test(firstName))
     return { command: first, args: ["--version"] };
 
-  return { command: "codex", args: ["--version"] };
+  return { command: "codex", args: ["--version"], assumed: true };
 }
 
 /**
@@ -769,12 +771,14 @@ export function quoteShArg(value: string): string {
 /**
  * 中文说明：以短超时执行命令，返回 stdout/stderr 合并文本。
  */
-function execFileText(file: string, args: string[]): Promise<string> {
+function execFileText(file: string, args: string[], target?: { cwd?: string; env: NodeJS.ProcessEnv }): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       file,
       args,
       {
+        cwd: target?.cwd,
+        env: target?.env,
         encoding: "utf8",
         timeout: CODEX_VERSION_PROBE_TIMEOUT_MS,
         windowsHide: true,
@@ -889,6 +893,39 @@ async function probeCodexCliHookSupport(target: CodexConfigTarget): Promise<Code
       perfLogger.log(`[codex.config] version probe failed source=${target.source} runtime=${runtime} command=${commandLabel} version=${version || "n/a"} error=${String(error?.message || error)}`);
     } catch {}
     return support;
+  }
+}
+
+/** Codex 0.156 起提供自管历史首尾跳转，探测失败时交给终端画面判断。 */
+export async function probeCodexTranscriptJump(
+  startupCmd: string,
+  target: { terminal: string; distro?: string; cwd?: string; env: NodeJS.ProcessEnv },
+): Promise<boolean | undefined> {
+  const { command, args, assumed } = resolveCodexVersionCommand(startupCmd);
+  if (assumed || /^[A-Za-z_]\w*=/.test(startupCmd.trim())) return undefined;
+  try {
+    let output: string;
+    if (process.platform === "win32" && target.terminal === "wsl") {
+      const distroArgs = target.distro ? ["-d", target.distro] : [];
+      const directoryArgs = target.cwd ? ["--cd", target.cwd] : [];
+      const commandLine = [command, ...args].map(quoteShArg).join(" ");
+      output = await execFileText("wsl.exe", [...distroArgs, ...directoryArgs, "--", "bash", "-lc", commandLine], { env: target.env });
+    } else if (process.platform === "win32" && !/^[a-z]:[/\\].*\.exe$/i.test(command)) {
+      if (target.terminal === "pwsh" || target.terminal === "windows") {
+        const shell = await resolveWindowsShell(target.terminal);
+        const commandLine = [command, ...args].map((arg) => "'" + arg.replace(/'/g, "''") + "'").join(" ");
+        output = await execFileText(shell.command, ["-NoLogo", "-Command", "& " + commandLine], target);
+      } else {
+        const commandLine = [command, ...args].map(quoteCmdArg).join(" ");
+        output = await execFileText("cmd.exe", ["/d", "/s", "/c", commandLine], target);
+      }
+    } else {
+      output = await execFileText(command, args, target);
+    }
+    const version = parseCodexCliVersion(output);
+    return version ? compareSemverCore(version, "0.156.0") >= 0 : undefined;
+  } catch {
+    return undefined;
   }
 }
 

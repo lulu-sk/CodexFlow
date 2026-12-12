@@ -44,4 +44,8 @@ describe("新版 Codex 历史界面识别", () => {
     expect(isCodexOwnedTranscriptScreen("alternate", "any", "Select a model\nGPT-6")).toBe(false);
     expect(isCodexOwnedTranscriptScreen("alternate", "any", "› 历史用户输入\nSelect a model\nGPT-6", "GPT-6")).toBe(false);
   });
+
+  it.each(["? for shortcuts", "enter/esc latest"])("版本未知且无鼠标报告时识别新版页脚 %s", (footer) => {
+    expect(isCodexOwnedTranscriptScreen("alternate", "none", COMPOSER + "\n" + footer)).toBe(true);
+  });
 });

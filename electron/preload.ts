@@ -373,6 +373,8 @@ contextBridge.exposeInMainWorld('host', {
       if (result?.ok === false) throw new Error(result.error);
       return result;
     },
+    /** 查询已启动的 Codex 终端是否支持原生历史跳转。 */
+    codexTranscriptJump: (id: string): Promise<{ ok: boolean; supported?: boolean }> => ipcRenderer.invoke('pty:codexTranscriptJump', id),
     /**
      * 读取指定 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复滚动区）。
      */

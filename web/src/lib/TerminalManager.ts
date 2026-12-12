@@ -129,6 +129,8 @@ const NON_TEXT_INPUT_TYPES = new Set([
  * 渲染进程侧的 PTY 接口抽象，便于将 TerminalManager 从具体的 window.host.pty 解耦以实现复用。
  */
 export interface HostPtyAPI {
+  /** 查询当前 PTY 的 Codex 首尾跳转能力。 */
+  codexTranscriptJump?: (id: string) => Promise<{ ok: boolean; supported?: boolean }>;
   /** 为整段原生粘贴准备和释放剪贴板租借。 */
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
@@ -2780,6 +2782,11 @@ export default class TerminalManager {
     this.unsubByTab[tabId] = this.hostPty.onData(ptyId, (data) => adapter.write(data), true);
     this.inputUnsubByTab[tabId] = adapter.onData((data) => this.hostPty.write(ptyId, data));
     this.boundPtyByTab[tabId] = ptyId;
+    adapter.setCodexTranscriptJump?.(undefined);
+    void this.hostPty.codexTranscriptJump?.(ptyId).then(({ ok, supported }) => {
+      if (ok && this.getPtyId(tabId) === ptyId && this.boundPtyByTab[tabId] === ptyId && this.adapters[tabId] === adapter)
+        adapter.setCodexTranscriptJump?.(supported);
+    }).catch(() => {});
     // 先发出首次 resize 的 pause/resize，再通知 ready；主进程会等对应 resume 后启动原生 Codex。
     try { this.scheduleResizeSync(tabId, true); } catch {}
     try { this.notifyPtyFrontendReady(ptyId); } catch {}

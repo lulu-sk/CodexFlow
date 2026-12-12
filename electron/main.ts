@@ -92,7 +92,7 @@ import { getQuitConfirmDialogTextForLocale } from "./locales/quitConfirm";
 import { registerQuitConfirmIPC, requestQuitConfirmFromRenderer } from "./quitConfirmBridge";
 import { CodexBridge, type CodexBridgeOptions } from "./codex/bridge";
 import { applyCodexAuthBackupAsync, deleteCodexAuthBackupAsync, isSafeAuthBackupId, listCodexAuthBackupsAsync, preserveCodexAuthBeforeSwitchAsync, readCodexAuthBackupMetaAsync, resolveCodexAccountSignature, resolveCodexAuthJsonPathAsync, upsertCodexAuthBackupAsync, upsertCodexAuthBackupMetaOnlyAsync } from "./codex/authBackups";
-import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications, ensureStartedWslCodexNotifications } from "./codex/config";
+import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications, ensureStartedWslCodexNotifications, probeCodexTranscriptJump } from "./codex/config";
 import { startCodexNotificationBridge, stopCodexNotificationBridge } from "./codex/notifications";
 import { createWslExternalConsole } from "./wslExternalConsole";
 import type { CodexStateCleanupResult } from "./codexStateCleanup";
@@ -3412,6 +3412,7 @@ ipcMain.handle('pty:open', async (_event, args: {
     rows: args?.rows ?? 24,
     startupCmd: launch.startupCmd,
     env: launch.env,
+    probeCodexTranscriptJump: isCodex ? (target) => probeCodexTranscriptJump(codexCommand, target) : undefined,
     baseEnvironment: cfg ? restoreClaudeProxyEnvironment(process.env) : undefined,
     prepareLaunch: cfg ? (terminal, env) => prepareClaudeLaunch({
       command: launch.startupCmd, terminal, env,
@@ -3458,6 +3459,11 @@ ipcMain.handle('pty:open', async (_event, args: {
     distro: opened.distro || requestedDistro,
     fallbackReason: opened.fallbackReason,
   };
+});
+
+ipcMain.handle('pty:codexTranscriptJump', async (_e, id: unknown) => {
+  const supported = typeof id === "string" && id.length <= 128 ? await ptyManager.getCodexTranscriptJump(id) : undefined;
+  return { ok: typeof supported === "boolean", supported };
 });
 
 /**
