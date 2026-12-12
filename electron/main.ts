@@ -2464,6 +2464,9 @@ function ensureWindowsUserShortcut(appUserModelId: string, iconPath?: string) {
     const cwd = path.dirname(target);
     let current: Electron.ShortcutDetails | null = null;
     try { current = shell.readShortcutLink(shortcutPath); } catch {}
+    // 便携测试包退出后可能被删除，不能让它接管仍有效的正式通知入口。
+    if (current?.appUserModelId === appUserModelId && current.target && current.target !== target
+      && fs.existsSync(current.target)) return;
     const shortcutDetails: Electron.ShortcutDetails = {
       appUserModelId,
       target,
@@ -2497,7 +2500,7 @@ function setupWindowsNotifications(): string | undefined {
   const iconPath = resolveAppIcon();
   if (!startupUpdate.previewFile) {
     if (!app.isPackaged) ensureWindowsDevShortcut(appUserModelId, iconPath);
-    else if (detectEdition() !== "installer") ensureWindowsUserShortcut(appUserModelId, iconPath);
+    else if (detectEdition() !== "installer") ensureWindowsUserShortcut(appUserModelId, iconPath || process.execPath);
   }
   return appUserModelId;
 }

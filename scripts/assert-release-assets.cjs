@@ -74,6 +74,8 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   const archivePath = path.join(root, "resources", "app.asar");
   requireRepoFile(path.relative(repoRoot, path.join(root, "CodexFlow.exe")), "绿色版可执行文件");
   requireRepoFile(path.relative(repoRoot, archivePath), "应用归档");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/icon.ico")), "Windows 快捷方式图标");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/icon.png")), "Windows 通知图标");
   const pkg = JSON.parse(asar.extractFile(archivePath, "package.json"));
   if (pkg.name !== "codexflow" || pkg.main !== "dist/electron/entry.js" || pkg.codexflowUpdateProtocol !== 1
     || !/^\d+\.\d+\.\d+$/.test(pkg.version)) throw new Error("包内更新入口协议不匹配");
