@@ -289,6 +289,8 @@
   "gitActionFailedHint": "请在外部工具中处理冲突/中断/hook 等问题后再重试。",
   "ctxOpenExternalGitTool": "在外部 Git 工具中打开",
   "ctxOpenGitTerminal": "在外部终端 / Git Bash 打开",
+  "openTerminalShort": "打开外部终端",
+  "openProviderShort": "外部打开 {provider}",
   "gitOpenFolder": "打开文件夹",
   "gitOpenExternalTool": "打开外部 Git 工具",
   "gitOpenExternalOrTerminal": "打开外部 Git 工具/终端处理",

@@ -112,6 +112,7 @@ import type { TerminalThemeId } from "@/types/terminal-theme";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
 type ConsoleTab = {
+  admin?: boolean;
   id: string;
   name: string;
   /** 标签名称来源，决定是否跟随历史标题或代理标题。 */
@@ -538,7 +539,7 @@ type HistoryTimelineGroup = {
 };
 
 type ResumeExecutionMode = 'internal' | 'external';
-type LegacyResumePrompt = { session: HistorySession; mode: ResumeExecutionMode };
+type LegacyResumePrompt = { session: HistorySession; mode: ResumeExecutionMode; admin?: boolean };
 type ShellLabel = 'PowerShell' | 'PowerShell 7' | 'CMD' | 'WSL';
 type BlockingNotice =
   | { type: 'shell-mismatch'; expected: ShellLabel; current: ShellLabel }

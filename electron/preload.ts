@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
-type OpenArgs = { terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string };
+type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
@@ -369,7 +369,9 @@ contextBridge.exposeInMainWorld('host', {
   },
   pty: {
     openWSLConsole: async (args: OpenArgs): Promise<OpenResult> => {
-      return await ipcRenderer.invoke('pty:open', args);
+      const result = await ipcRenderer.invoke('pty:open', args);
+      if (result?.ok === false) throw new Error(result.error);
+      return result;
     },
     /**
      * 读取指定 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复滚动区）。
@@ -615,8 +617,8 @@ contextBridge.exposeInMainWorld('host', {
       return await ipcRenderer.invoke("gitWorktree.openExternalTool", { dir });
     },
     /** 在该目录打开终端（Windows 优先 Git Bash）。 */
-    openTerminal: async (dir: string) => {
-      return await ipcRenderer.invoke("gitWorktree.openTerminal", { dir });
+    openTerminal: async (dir: string, admin = false) => {
+      return await ipcRenderer.invoke("gitWorktree.openTerminal", { dir, admin });
     },
   },
   gitFeature: {
@@ -1076,7 +1078,7 @@ contextBridge.exposeInMainWorld('host', {
     openExternalUrl: async (url: string) => {
       return await ipcRenderer.invoke('utils.openExternalUrl', { url });
     },
-    openExternalConsole: async (args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
+    openExternalConsole: async (args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
       return await ipcRenderer.invoke('utils.openExternalConsole', args);
     },
     // 兼容旧调用名

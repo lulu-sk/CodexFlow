@@ -109,6 +109,8 @@
   "deleteFailed": "Delete failed: {error}",
   "cannotDelete": "Unable to delete: {error}",
   "continueConversation": "Continue Conversation",
+  "continueExternalShort": "Resume externally",
+  "resumeOptions": "More resume options",
   "continueExternal": "Continue in External Console",
   "continueExternalWith": "Continue in external {env} console",
   "resumeShellMismatchTitle": "Terminal mode mismatch",

@@ -18,6 +18,7 @@ import {
 import {
   type TerminalPaletteColors,
 } from './wslConpty.js';
+import { spawnAdminPty } from './adminTerminal.js';
 import { spawnIsolatedWslConpty } from './wslConptyProxy.js';
 import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
 import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
@@ -282,10 +283,15 @@ export class PTYManager {
   }
 
   /** 按会话选择随包 ConPTY，加载失败时回退到系统宿主。 */
-  private async spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, env?: Record<string, string>): Promise<IPty> {
+  private async spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, env?: Record<string, string>, admin = false): Promise<IPty> {
     const isClaude = String(env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
     const isWindows10Codex = !isClaude && env?.CODEXFLOW_NOTIFY_PROVIDER_ID === 'codex'
       && await readWindowsDesktopVersion() === 'win10';
+    if (admin) {
+      const proc = await spawnAdminPty({ file, args, ptyOptions: { ...options, useConptyDll: isClaude || isWindows10Codex } });
+      if (isWindows10Codex && proc.backend === "bundled") this.bundledWindowsCodexPtys.add(proc);
+      return proc;
+    }
     if (isClaude || isWindows10Codex) {
       try {
         const proc = pty.spawn(file, args, { ...options, useConptyDll: true });
@@ -534,6 +540,7 @@ export class PTYManager {
    * - 允许通过 opts.terminal 覆盖全局 settings.terminal，用于实现 Provider 级别环境隔离。
    */
   async openWSLConsole(opts: {
+    admin?: boolean;
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
@@ -571,6 +578,8 @@ export class PTYManager {
       return applyTerminalCapabilityEnvironment(filtered, terminalCapabilities);
     };
     let termMode = (opts.terminal || settings.getSettings().terminal || 'wsl');
+    if (opts.admin && (os.platform() !== "win32" || !["windows", "cmd", "pwsh"].includes(termMode)))
+      throw new Error("Administrator terminals require a local Windows shell");
     let baseEnvironment = { ...(opts.baseEnvironment ?? process.env) };
     if (os.platform() === 'win32' && (termMode === 'windows' || termMode === 'pwsh' || termMode === 'cmd'))
       baseEnvironment = await refreshWindowsEnvironment(baseEnvironment);
@@ -612,7 +621,7 @@ export class PTYManager {
         rows,
         cwd,
         env
-      }, opts.env);
+      }, opts.env, opts.admin);
     } else {
       // WSL 模式
       let shell = 'wsl.exe';

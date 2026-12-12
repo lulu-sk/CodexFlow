@@ -62,6 +62,7 @@ function checkBeforePack() {
   requireRepoFile("dist/electron/update/startup.js", "更新启动检查");
   requireRepoFile("dist/electron/update/apply.js", "更新助手");
   requireRepoFile("dist/electron/windows-environment.exe", "Windows 更新进程与路径检查");
+  requireRepoFile("dist/electron/terminal-admin.exe", "Windows 管理员终端");
   requireRepoFile("dist/electron/preload.js", "预加载脚本");
   requireRepoFile("web/dist/index.html", "前端入口");
 }
@@ -81,6 +82,7 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   requireAsarFile(archivePath, "dist\\electron\\update\\startup.js", "更新启动检查");
   requireAsarFile(archivePath, "dist\\electron\\update\\apply.js", "更新助手");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/windows-environment.exe")), "Windows 更新进程与路径检查");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/terminal-admin.exe")), "Windows 管理员终端");
   requireAsarFile(archivePath, "dist\\electron\\preload.js", "预加载脚本");
   requireAsarFile(archivePath, "web\\dist\\index.html", "前端入口");
   const { UPDATE_MANIFEST } = require("../dist/electron/update/types");

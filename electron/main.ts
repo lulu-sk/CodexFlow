@@ -74,6 +74,7 @@ import { startupUpdate } from "./update/startup";
 import { detectEdition } from "./update/transfer";
 import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings, type IdeOpenSettings } from "./settings";
 import { getOnboardingState, updateOnboardingState, type OnboardingState } from "./onboarding";
+import { openAdminExternal } from "./adminTerminal";
 import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
 import { checkRuntimeCli, extractRuntimeCliName, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
 import { isBuiltInAgentProviderId } from "./providers/ids";
@@ -3365,8 +3366,16 @@ function setupAppMenu() {
   } catch {}
 }
 
+/** 提权只接受本应用窗口主框架发起的本地 Windows 请求。 */
+function allowAdminTerminal(event: Electron.IpcMainInvokeEvent, terminal: TerminalMode): boolean {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  return process.platform === "win32" && ["cmd", "windows", "pwsh"].includes(terminal)
+    && !!win && appWindowMetaByWindow.has(win) && event.senderFrame === event.sender.mainFrame;
+}
+
 // -------- IPC: PTY bridge (I/O only) --------
 ipcMain.handle('pty:open', async (_event, args: {
+  admin?: boolean;
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
   codexPrimaryCmd?: string;
 }) => {
@@ -3386,7 +3395,12 @@ ipcMain.handle('pty:open', async (_event, args: {
   const codexCommand = args?.codexPrimaryCmd || launch.startupCmd;
   const wslNotify = !isCodex && launch.startupCmd.trim()
     ? Object.entries(wslProviderNotifications).find(([provider, { env }]) => launch.env?.[env] === provider)?.[1] : undefined;
+  const admin = args?.admin === true;
+  if (admin && !allowAdminTerminal(_event, requestedTerminal ?? "wsl"))
+    return { ok: false, error: "Administrator terminal unavailable" };
+  const frame = admin ? _event.senderFrame : null;
   const opened = await ptyManager.openWSLConsole({
+    admin,
     terminal: requestedTerminal,
     distro: requestedDistro,
     wslPath: args?.wslPath,
@@ -3428,7 +3442,12 @@ ipcMain.handle('pty:open', async (_event, args: {
         return `export CODEXFLOW_NOTIFY_LEGACY=${CODEXFLOW_NOTIFY_LEGACY}\n${select()}`;
       };
     } : undefined,
-  });
+  }).catch((error: Error) => ({ ok: false as const, error: error.message }));
+  if ("ok" in opened) return opened;
+  if (admin && (_event.sender.isDestroyed() || frame !== _event.sender.mainFrame)) {
+    ptyManager.close(opened.id);
+    return { ok: false, error: "Window closed" };
+  }
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
     id: opened.id,
@@ -3541,7 +3560,7 @@ async function prepareExternalClaudeLaunch(command: string, terminal: TerminalMo
 }
 
 // 打开外部控制台（根据设置选择 WSL 或 Windows 终端）
-ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
+ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
   try {
     const platform = process.platform;
     const cfg = settings.getSettings();
@@ -3578,7 +3597,10 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       extLog(`[external] openExternalConsole req platform=${platform} terminal=${terminal} distro=${requestedDistro} title=${title} provider=${activeProviderId} winPath='${rawWin}' wslPath='${rawWsl}' startupLen=${rawStartupCmd.length}`);
     } catch {}
 
+    const admin = args?.admin === true;
+    if (admin && !allowAdminTerminal(_e, terminal)) return { ok: false, error: "Administrator terminal unavailable" };
     const guardKey = [
+      admin,
       platform,
       terminal,
       requestedDistro,
@@ -3617,6 +3639,10 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
         const resolvedShell = await resolveWindowsShell('cmd');
         const hasStartupCmd = startupCmd.trim().length > 0;
         const cmdArgs = hasStartupCmd ? ['/d', '/v:off', '/k', startupCmd] : ['/d', '/v:off'];
+        if (admin) {
+          const result = await openAdminExternal(resolvedShell.command, cmdArgs, cwd, environment);
+          return result.ok ? opened() : result;
+        }
         const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...cmdArgs];
         {
           const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
@@ -3645,8 +3671,13 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
       // 使用 Windows Terminal：指定起始目录，由 WT 负责切换目录；PowerShell 仅执行命令
       // 必须加入 `--`，将后续命令行完整传入新标签，而不被 wt 解析
       // 打包版从资源管理器启动时没有父控制台，需要显式禁用 windowsHide 确保 WT 窗口可见
-      const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, '-NoExit', '-NoProfile'];
-      if (hasStartupCmd) wtArgs.push('-EncodedCommand', toPsEncoded(startupCmd));
+      const shellArgs = ['-NoExit', '-NoProfile'];
+      if (hasStartupCmd) shellArgs.push('-EncodedCommand', toPsEncoded(startupCmd));
+      if (admin) {
+        const result = await openAdminExternal(resolvedShell.command, shellArgs, cwd, environment);
+        return result.ok ? opened() : result;
+      }
+      const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...shellArgs];
       {
         const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
         extLog(`[external] launch wt.exe ok=${ok ? 1 : 0}`);
@@ -3803,7 +3834,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { terminal?: Termin
     }
     return { ok: false, error: 'no terminal available' } as const;
   } catch (e: any) {
-    return { ok: false, error: String(e) } as const;
+    return { ok: false, error: String(e?.message || e) } as const;
   }
 });
 ipcMain.handle('fileIndex.candidates', async (_e, { root }: { root: string }) => {
@@ -4796,12 +4827,15 @@ ipcMain.handle("gitWorktree.openExternalTool", async (_e, args: { dir: string })
 /**
  * Git：在该目录打开终端（Windows 优先 Git Bash；其它系统用默认终端）。
  */
-ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string }) => {
+ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string; admin?: boolean }) => {
   try {
     const dir = String(args?.dir || "").trim();
     if (!dir) return { ok: false, error: "missing dir" };
     const cfg = settings.getSettings() as any;
     const customCmd = String(cfg?.gitWorktree?.terminalCommand || "").trim();
+    const admin = args?.admin === true;
+    if (admin && (customCmd || !allowAdminTerminal(_e, "cmd")))
+      return { ok: false, error: "Administrator terminal unavailable" };
 
     if (customCmd) {
       const cmd = customCmd.replace(/\{path\}/g, dir);
@@ -4821,10 +4855,13 @@ ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string }) => 
         ].filter(Boolean);
         const gitBashExe = gitBashCandidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } });
         if (gitBashExe) {
+          if (admin) return await openAdminExternal(gitBashExe, [], dir, { ...process.env, CHERE_INVOKING: "1" });
           const ok = await spawnDetachedSafe(gitBashExe, [], { windowsHide: false, cwd: dir, env: { CHERE_INVOKING: "1" } });
           if (ok) return { ok: true };
         }
-      } catch {}
+      } catch (error) {
+        if (admin) throw error;
+      }
 
       const bashCandidates = [
         "C:\\\\Program Files\\\\Git\\\\bin\\\\bash.exe",
@@ -4834,6 +4871,7 @@ ipcMain.handle("gitWorktree.openTerminal", async (_e, args: { dir: string }) => 
       ];
       const bashExe = bashCandidates.find((p) => { try { return fs.existsSync(p); } catch { return false; } });
       const cmdExe = resolveSystemBinary("cmd.exe");
+      if (admin) return await openAdminExternal(bashExe || cmdExe, bashExe ? ["-i"] : ["/d"], dir);
       if (bashExe) {
         const quoteBash = (s: string) => `'${String(s ?? "").replace(/'/g, `'\"'\"'`)}'`;
         // 说明：Git Bash 更偏好 `/` 或 `C:/...` 风格路径；直接使用 Windows 反斜杠路径可能导致 cd 失败。
