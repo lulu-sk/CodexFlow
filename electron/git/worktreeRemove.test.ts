@@ -588,7 +588,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
   );
 
   it(
-    "当 worktree 已解绑但目录清理阶段报错时，仍应继续删除分支并返回成功",
+    "已解绑但目录清理失败时保留残留文件，并返回原始诊断",
     async () => {
       const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-cleanup-");
       const actual = await vi.importActual<typeof import("./exec")>("./exec");
@@ -621,11 +621,9 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
           deleteBranch: true,
         });
 
-        expect(res.ok).toBe(true);
-        if (res.ok) {
-          expect(res.removedWorktree).toBe(true);
-          expect(res.removedBranch).toBe(true);
-        }
+        expect(res).toMatchObject({
+          ok: true, removedWorktree: true, removedBranch: true, cleanupWarning: { gitError: "Directory not empty" },
+        });
 
         const ref = await gitTry(fixture.repo, ["show-ref", "--verify", "refs/heads/wt"]);
         expect(ref.ok).toBe(false);

@@ -181,6 +181,8 @@ export type RemoveWorktreeResult = {
   removedWorktree: boolean;
   removedBranch: boolean;
   missingDirectory?: boolean;
+  /** 已解除 Git 登记，但仍无法确认目录已清理，保留 Git 的原始诊断。 */
+  cleanupWarning?: { gitError?: string };
   /** 未合并分支需要强确认 */
   needsForceDeleteBranch?: boolean;
   /** worktree 不干净需要强确认 */
@@ -2048,7 +2050,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     // 为支持二次调用强制删分支，需要对“worktree 已不存在/未登记”的错误做幂等处理。
     let removedWorktree = false;
     const rmArgv = ["-C", repoMainPath, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
-    // Windows 可能允许 Git 删除文件和登记，却因目录被占用而留下空目录。
+    // Windows 上被占用的子项也可能让 Git 清理失败，但 Git 仍会解除登记。
     if (await isWindowsDirectoryInUseAsync(wt)) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_DIRECTORY_IN_USE" };
     }
@@ -2084,6 +2086,8 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     }
 
     if (directoryIdentity) await cleanWorktreeDirectoryRemainderAsync(wt, directoryIdentity);
+    const cleanupWarning = await inspectWorktreeRemovalPathAsync(wt) === "missing" ? undefined
+      : { gitError: (rm.stderr.trim() || rm.error)?.slice(0, 2000) || undefined };
 
     let removedBranch = false;
     if (req.deleteBranch) {
@@ -2103,6 +2107,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
             removedWorktree,
             removedBranch: false,
             needsForceDeleteBranch: deleteRes.needsForceDeleteBranch,
+            ...(cleanupWarning ? { cleanupWarning } : {}),
             error: deleteRes.error,
           };
         }
@@ -2112,7 +2117,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
 
     // 2) 清理元数据：无论是否删除分支，只要 worktree 已删除就应移除映射
     try { if (removedWorktree) deleteWorktreeMeta(wt); } catch {}
-    return { ok: true, removedWorktree, removedBranch };
+    return { ok: true, removedWorktree, removedBranch, ...(cleanupWarning ? { cleanupWarning } : {}) };
   })();
 
   if (preview) return await task;

@@ -285,7 +285,7 @@
   "worktreeDeletePathUnavailable": "无法确认工作区目录是否已删除。请检查磁盘连接、目录权限和原仓库，再重试。",
   "worktreeDeleteManualCleanupTitle": "目录未能自动清理",
   "worktreeDeleteManualCleanupHint": "请检查剩余内容，再手动清理。",
-  "worktreeDeleteManualCleanupDesc": "工作区已解绑，但目录未能完全清理：\n{path}",
+  "worktreeDeleteManualCleanupDesc": "工作区已解绑，无法确认目录已完全清理：\n{path}",
   "gitActionFailedHint": "请在外部工具中处理冲突/中断/hook 等问题后再重试。",
   "ctxOpenExternalGitTool": "在外部 Git 工具中打开",
   "ctxOpenGitTerminal": "在外部终端 / Git Bash 打开",

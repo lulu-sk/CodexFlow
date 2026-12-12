@@ -13673,6 +13673,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         }
       } else {
         await refreshAllAsync({ keepLog: true });
+        if (res.data?.cleanupWarning) {
+          const message = t("projects:worktreeDeleteManualCleanupDesc", { path: item.path });
+          setError([message, res.data.cleanupWarning.gitError].filter(Boolean).join("\n\n"));
+        }
       }
     } finally {
       setRemovingWorktree(false);

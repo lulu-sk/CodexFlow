@@ -1266,7 +1266,7 @@ export async function previewWorktreeRemovalAsync(repoPath: string, path: string
 export async function removeWorktreeAsync(
   repoPath: string,
   payload: { path: string; force?: boolean; worktreeIdentity: string },
-): Promise<GitFeatureResponse<{ needsForceRemoveWorktree?: boolean }>> {
+): Promise<GitFeatureResponse<{ needsForceRemoveWorktree?: boolean; cleanupWarning?: { gitError?: string } }>> {
   return await callGitFeatureAsync("worktree.remove", { repoPath, ...payload });
 }
 
