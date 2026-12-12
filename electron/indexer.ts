@@ -1348,7 +1348,8 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
               preview = threadName.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS);
             }
             if (runtimeShell === 'unknown') {
-              const hint = detectRuntimeShellFromContent(obj, prefixAcc);
+              // 数据块到达时已检查过上下文，每行只需补查记录自身。
+              const hint = detectRuntimeShellFromContent(obj);
               if (hint !== 'unknown') runtimeShell = hint;
             }
             if (lineIndex === 0) {
@@ -1416,6 +1417,8 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
               Object.prototype.hasOwnProperty.call(obj, 'timestamp')
             );
             if (obj.type === 'message' || obj.record_type === 'message' || ((obj as any).type === 'response_item' && (obj as any).payload && (((obj as any).payload.type === 'message') || ((obj as any).payload.record_type === 'message')))) {
+              // 目录和预览齐全后，后续消息正文不再参与摘要，仍保留上面的改名和终端识别。
+              if (summaryOnly && cwd && preview) continue;
               const src: any = ((obj as any).type === 'response_item' && (obj as any).payload) ? (obj as any).payload : obj;
               const role = String(src.role || src.actor || src.from || 'user');
               const items: { type: string; text: string; tags?: string[] }[] = [];
@@ -1564,13 +1567,15 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
               pushMessage({ role: String(obj.role || obj.type || 'unknown'), content: [{ type: String(obj.type || 'unknown'), text: pretty(obj) }] });
             }
           } catch { skipped++; }
-          lineIndex++;
+          finally { lineIndex++; }
         }
       };
 
       rs.on('data', (c) => {
-        prefixAcc += c;
-        if (prefixAcc.length > 128 * 1024) prefixAcc = prefixAcc.slice(prefixAcc.length - 128 * 1024);
+        if (!cwd || runtimeShell === 'unknown') {
+          prefixAcc += c;
+          if (prefixAcc.length > 128 * 1024) prefixAcc = prefixAcc.slice(prefixAcc.length - 128 * 1024);
+        }
         if (runtimeShell === 'unknown') {
           const hint = detectRuntimeShellFromContent(undefined, prefixAcc);
           if (hint !== 'unknown') runtimeShell = hint;
@@ -1622,6 +1627,8 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         if (cwd) dirKey = dirKeyFromCwd(cwd); else dirKey = dirKeyOf(fp);
         if (runtimeShell === 'unknown') runtimeShell = detectRuntimeShell(fp);
         const finalResumeId = resumeId || id;
+        // 在生成标题前复制短预览，避免 V8 的字符串切片让整条长消息常驻索引。
+        if (preview) preview = structuredClone(preview);
         resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexHistoryDependencies: historyStream.codexHistoryDependencies });
       });
       rs.on('error', (error) => {

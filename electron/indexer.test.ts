@@ -253,6 +253,19 @@ describe("electron/indexer Antigravity 历史日期", () => {
 });
 
 describe("electron/indexer Codex preview", () => {
+  it("长消息只复制首行预览，仍能识别后续记录里的终端类型", async () => {
+    const preview = "请检查这份很长的日志并总结其中的问题";
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "long-request", cwd: "/workspace/project" } },
+      { type: "message", role: "user", content: `${preview}\n${"x".repeat(512 * 1024)}` },
+      { type: "message", role: "user", content: "后续输入", shell: "bash" },
+    ]);
+    const clone = vi.spyOn(globalThis, "structuredClone");
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(getIndexedSummaries()[0]).toMatchObject({ title: preview, preview, runtimeShell: "wsl" });
+    expect(clone).toHaveBeenCalledWith(preview);
+  });
+
   it("超限文件不变时复用错误，文件改小后重新读取并恢复摘要", async () => {
     const filePath = await createCodexSessionFile([
       { type: "session_meta", payload: { id: "oversized", cwd: "/workspace/project" } },
