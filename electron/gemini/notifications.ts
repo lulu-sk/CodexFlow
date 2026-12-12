@@ -237,7 +237,7 @@ function extractGeminiItems(root) {
 }
 
 /**
- * 中文说明：优先从 transcript_path 读取最后一条 Gemini 消息，确保与 CLI 展示一致。
+ * 只查看本轮记录。新版逐行写入错误，旧版保留整份 JSON。
  */
 function extractPreviewFromTranscript(transcriptPath) {
   const p = typeof transcriptPath === "string" ? transcriptPath.trim() : "";
@@ -245,16 +245,25 @@ function extractPreviewFromTranscript(transcriptPath) {
   let st;
   try { st = fs.statSync(p); } catch { return ""; }
   if (!st || !st.isFile || !st.isFile()) return "";
-  if (typeof st.size === "number" && st.size > 5 * 1024 * 1024) return "";
-  let raw = "";
-  try { raw = fs.readFileSync(p, "utf8"); } catch { return ""; }
-  if (!raw) return "";
-  let obj = null;
-  try { obj = JSON.parse(raw); } catch { obj = null; }
-  const items = extractGeminiItems(obj);
+  const lines = /\.jsonl$/i.test(p);
+  if (!lines && st.size > 5 * 1024 * 1024) return "";
+  let items;
+  try {
+    if (lines) {
+      const tail = Buffer.alloc(Math.min(st.size, 128 * 1024));
+      const fd = fs.openSync(p, "r");
+      try { fs.readSync(fd, tail, 0, tail.length, st.size - tail.length); }
+      finally { fs.closeSync(fd); }
+      items = tail.toString("utf8").split("\n");
+    } else {
+      items = extractGeminiItems(safeParseJson(fs.readFileSync(p, "utf8").replace(/^\uFEFF/, "")));
+    }
+  } catch { return ""; }
   for (let i = items.length - 1; i >= 0; i--) {
-    const it = items[i];
+    const it = lines ? safeParseJson(items[i]) : items[i];
+    if (it?.type === "error") return null;
     const role = normalizeGeminiRole(String(it?.role ?? it?.type ?? it?.actor ?? ""));
+    if (role === "user" || it?.$rewindTo) break;
     if (role !== "assistant") continue;
     const text = extractGeminiText(it);
     if (text && String(text).trim()) return String(text);
@@ -346,7 +355,8 @@ const response = typeof data.prompt_response === "string" ? data.prompt_response
 const transcriptPath = typeof data.transcript_path === "string" ? data.transcript_path : "";
 logInfo("input bytes=" + raw.length + " responseLen=" + response.length + " transcript=" + (transcriptPath ? "1" : "0"));
 const fromTranscript = extractPreviewFromTranscript(transcriptPath);
-const previewSource = fromTranscript || response;
+const failed = fromTranscript === null && (!response || response === "[no response text]");
+const previewSource = failed ? "" : fromTranscript || response;
 const preview = clip(stripControlChars(previewSource), 240);
 
 const ESC = "\u001b";
@@ -360,6 +370,7 @@ const notifyPayload = buildNotifyPayload({
   cwd: typeof data.cwd === "string" ? data.cwd : "",
   transcriptPath,
 });
+if (failed) notifyPayload.notificationKind = "failed";
 const notifyOk = appendNotifyLine(notifyPayload);
 const hasCodexFlowEnv = !!(String(process.env[ENV_TAB_ID] || "").trim() || String(process.env[ENV_ENV_LABEL] || "").trim() || String(process.env[ENV_PROVIDER_ID] || "").trim());
 const writeResult = notifyOk && hasCodexFlowEnv
@@ -698,7 +709,7 @@ export async function ensureAllGeminiNotifications(): Promise<void> {
 }
 
 type GeminiNotifyEntry = {
-  notificationKind?: "attention" | "started";
+  notificationKind?: "attention" | "started" | "failed";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -854,7 +865,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
   const providerId = String(entry.providerId || "gemini").toLowerCase();
   if (providerId && providerId !== "gemini") return;
   const payload: {
-    notificationKind?: "attention" | "started";
+    notificationKind?: GeminiNotifyEntry["notificationKind"];
     providerId: "gemini";
     tabId: string;
     envLabel: string;
@@ -874,6 +885,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
   };
   if (entry.notificationKind === "attention") payload.notificationKind = "attention";
   if (entry.notificationKind === "started") payload.notificationKind = "started";
+  if (entry.notificationKind === "failed") payload.notificationKind = "failed";
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {

@@ -107,6 +107,14 @@ describe("Codex 完成画面计时兜底", () => {
     expect(confirmScreen(screen)).toBe(true);
   });
 
+  it.each(["▸", "▾"])("详情标题 %s 位于回复前时只确认本轮稳定的完成画面", (arrow) => {
+    const screen = `› ${PROMPT}\n${arrow} Worked for 2m 42s • 23:22\n• 已处理。\n\n${COMPOSER}`;
+    expect(confirmScreen(screen)).toBe(true);
+    expect(confirmScreen(screen, screen)).toBe(false);
+    expect(confirmScreen(screen.replace(COMPOSER, `• Working (1s • esc to interrupt)\n${COMPOSER}`))).toBe(false);
+    expect(confirmScreen(screen.replace(COMPOSER, `› 下一轮\n${COMPOSER}`))).toBe(false);
+  });
+
   it("带后台终端栏和普通 warning 页脚的完成画面仍可结束计时", () => {
     const screen = `› ${PROMPT}\n• 已完成检查。\nWorked for 12s • 02:48\n1 background terminal running · /ps to view · /stop to close\n${COMPOSER}\n⚠ 1 warning · f2 to view`;
     expect(confirmScreen(screen)).toBe(true);

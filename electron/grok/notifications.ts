@@ -81,6 +81,7 @@ type GrokHookEvent = {
   message?: string;
   toolName?: string;
   hookEventName?: string;
+  promptId?: string;
   sessionId?: string;
   cwd?: string;
   workspaceRoot?: string;
@@ -104,6 +105,7 @@ const GROK_EVENT_STRING_FIELDS: ReadonlyArray<keyof GrokHookEvent> = [
   "message",
   "toolName",
   "hookEventName",
+  "promptId",
   "sessionId",
   "cwd",
   "workspaceRoot",
@@ -180,9 +182,11 @@ function buildHookConfig(command: string): string {
   return `${JSON.stringify({
     hooks: {
       Stop: [{ hooks: [handler] }],
+      StopFailure: [{ hooks: [handler] }],
+      StopCancelled: [{ hooks: [handler] }],
       UserPromptSubmit: [{ hooks: [handler] }],
       SubagentStop: [{ hooks: [handler] }],
-      Notification: [{ matcher: "^permission_prompt$", hooks: [handler] }],
+      Notification: [{ matcher: "^(permission_prompt|idle_prompt)$", hooks: [handler] }],
       PreToolUse: [{ matcher: "^(ask_user_question|AskUserQuestion)$", hooks: [handler] }],
     },
   }, null, 2)}\n`;
@@ -386,10 +390,13 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
   const hookEventName = String(record.event.hookEventName || "").trim().toLowerCase();
   const completionKind = resolveGrokCompletionKind(record.event);
   const started = hookEventName === "user_prompt_submit" || hookEventName === "userpromptsubmit";
-  if (started && (resolveGrokAgentType(record.event) || record.event.subagentId || record.event.agentId)) return;
+  const failed = hookEventName === "stop_failure" || hookEventName === "stopfailure";
+  const interrupted = hookEventName === "stop_cancelled" || hookEventName === "stopcancelled"
+    || (hookEventName === "notification" && record.event.notificationType === "idle_prompt");
+  if (completionKind !== "subagent" && (resolveGrokAgentType(record.event) || record.event.subagentId || record.event.agentId)) return;
   const attention = (hookEventName === "notification" && record.event.notificationType === "permission_prompt")
     || ((hookEventName === "pre_tool_use" || hookEventName === "pretooluse") && /^(ask_user_question|AskUserQuestion)$/.test(record.event.toolName || ""));
-  if (!completionKind && !attention && !started) return;
+  if (!completionKind && !attention && !started && !failed && !interrupted) return;
 
   try {
     requestHistoryFastRefresh({
@@ -414,9 +421,12 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
     providerId: "grok" as const,
     tabId: String(record.tabId || ""),
     envLabel: String(record.envLabel || ""),
-    preview: started ? "" : normalizePreview(attention ? record.event.message || "Grok needs your response or approval." : record.event.lastAssistantMessage),
+    preview: started || failed || interrupted ? "" : normalizePreview(attention ? record.event.message || "Grok needs your response or approval." : record.event.lastAssistantMessage),
     ...(attention ? { notificationKind: "attention" as const } : {}),
     ...(started ? { notificationKind: "started" as const } : {}),
+    ...(failed ? { notificationKind: "failed" as const } : {}),
+    ...(interrupted ? { notificationKind: "interrupted" as const } : {}),
+    turnId: record.event.promptId,
     timestamp,
     eventId: `${sessionId || "grok"}-${hookEventName}-${timestamp}`,
     threadId: sessionId.trim(),

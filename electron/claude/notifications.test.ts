@@ -131,6 +131,7 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
     expect(JSON.parse(first).hooks.UserPromptSubmit).toHaveLength(2);
     expect(JSON.parse(first).hooks.UserPromptSubmit[0]).toEqual(custom);
+    expect(JSON.parse(first).hooks.StopFailure).toEqual(JSON.parse(first).hooks.Stop);
     for (const extra of [{}, { agent_id: "child" }, { agent_type: "worker" }]) {
       const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
         input: JSON.stringify({ hook_event_name: "UserPromptSubmit", session_id: "session-example", prompt: "不应写入通知", ...extra }),
@@ -143,6 +144,15 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), "utf8").trim());
     expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
     expect(event).not.toHaveProperty("prompt");
+    for (const extra of [{ agent_id: "child" }, {}]) {
+      const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
+        input: JSON.stringify({ hook_event_name: "StopFailure", session_id: "session-example", ...extra }),
+        env: { ...process.env, CLAUDE_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+    }
+    const failure = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim();
+    expect(JSON.parse(failure)).toMatchObject({ notificationKind: "failed", tabId: "tab-example", preview: "" });
   });
 
   it("真实执行 Stop 脚本：优先使用官方最后回复字段，且不阻止 goal 或其它钩子继续", async () => {

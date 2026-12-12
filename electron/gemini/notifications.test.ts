@@ -86,6 +86,30 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     expect(event).not.toHaveProperty("prompt");
   });
 
+  it("逐行记录只识别当轮错误，下一轮成功后恢复正常通知", async () => {
+    const root = createTempDir("gemini-result-");
+    tempDirs.push(root);
+    fs.mkdirSync(path.join(root, "tmp"));
+    const mod = await loadGeminiNotificationsModule(root);
+    await mod.ensureAllGeminiNotifications();
+    const transcript = path.join(root, "session.jsonl");
+    const rows = [{ type: "gemini", content: "旧回答" }, { type: "user" }, { $rewindTo: "prompt" },
+      { type: "error", content: "错误详情" }, { type: "info" }, { $set: { lastUpdated: 1 } }];
+    for (const success of [false, true]) {
+      if (success) rows.push({ type: "user" }, { type: "gemini", content: "新回答" });
+      fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n"), "utf8");
+      const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_after_agent_notify.js")], {
+        input: JSON.stringify({ hook_event_name: "AfterAgent", transcript_path: transcript, prompt_response: "[no response text]" }),
+        env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+    }
+    const events = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8")
+      .trim().split("\n").map(line => JSON.parse(line));
+    expect(events).toMatchObject([{ notificationKind: "failed", preview: "" }, { preview: "新回答" }]);
+    expect(events[1]).not.toHaveProperty("notificationKind");
+  });
+
   it("读取已有 hook 脚本失败时不应改写 settings.json", async () => {
     const root = createTempDir("gemini-notify-script-read-error-");
     tempDirs.push(root);
