@@ -6,12 +6,12 @@
       "desc": "界面语言、主题模式等通用设置。"
     },
     "providers": {
-      "title": "自定义引擎",
-      "desc": "配置 Codex / Claude / Gemini / Antigravity / Terminal，并可新增自定义引擎（图标 + 启动命令 + 环境隔离）。"
+      "title": "引擎与全局规则",
+      "desc": "编辑全局规则和配置文件，设置启动命令或添加自定义引擎。"
     },
     "gitWorktree": {
-      "title": "git worktree",
-      "desc": "worktree、外部 Git 工具、自动提交等设置。"
+      "title": "Git 工作区",
+      "desc": "设置工作区的外部工具与自动提交方式。"
     },
     "notifications": {
       "title": "通知提醒",
@@ -36,47 +36,42 @@
       "desc": "推荐流：根目录保持纯净，点击 分支徽标 (⎇) 为每个需求创建独立工作区，实现多任务/多 AI 并行开发，彻底避免不同模型同时修改同一份文件造成的代码冲突。\n怎么建：左键徽标唤起创建工作区面板（Ctrl+左键可极速创建），可以勾选 “并行混合模式”，让多个 AI 模型针对同一需求同时生成不同方案“赛马”。\n怎么收：项目右侧点 “工作区合并图标”（推荐 Squash）将最满意方案收回基分支，其余落选方案点 “垃圾桶” 直接删掉即可。"
     },
     "gitPath": {
-      "title": "Git 基础",
-      "label": "Git 可执行文件路径",
-      "placeholder": "留空自动探测（git）",
-      "help": "为空将自动使用 PATH 中的 git；若探测失败请填写可执行文件路径。",
+      "label": "Git 路径",
+      "help": "留空自动查找 Git，也可指定可执行文件。",
       "detecting": "探测中…",
-      "detected": "已探测：{path}",
-      "notDetected": "未探测到：将使用 PATH 中的 git"
+      "notDetected": "未检测到，使用系统 PATH 中的 git"
     },
     "tools": {
-      "title": "外部工具"
+      "title": "路径与工具"
     },
     "externalGitTool": {
-      "label": "默认外部 Git 工具",
+      "label": "外部 Git 工具",
       "custom": "自定义命令",
       "customPlaceholder": "例如：\"path/to/tool\" {path}",
-      "help": "自定义命令支持占位符 {path}。选择 Rider 时将以 Rider 打开目录。"
+      "help": "自定义命令用 {path} 表示工作区路径。"
     },
     "terminalCommand": {
-      "label": "终端 / Git Bash 命令",
-      "placeholder": "留空使用默认策略；支持 {path}",
-      "help": "Windows 默认优先 Git Bash；macOS/Linux 使用系统默认终端。",
+      "label": "终端命令",
+      "help": "留空优先用 Git Bash。命令支持 {path}。",
       "detecting": "探测中…",
-      "detectedGitBash": "已探测 Git Bash：{path}",
-      "notDetectedGitBash": "未探测到 Git Bash：将回退到系统终端"
+      "notDetectedGitBash": "未检测到 Git Bash，使用系统终端"
     },
     "behavior": {
-      "title": "行为"
+      "title": "工作区行为"
     },
     "autoCommit": {
-      "label": "worktree 自动提交",
-      "desc": "仅对非主 worktree 的根目录生效（主工作区不触发）。\n触发：每次引擎输出完成后（包含首次对话）；以及（兜底）从同一控制台第 2 次用户输入起的每次发送后。\n行为：检测到变更才执行 git add -A 并提交一次；无变更则跳过。提交信息格式：auto(agent)/auto(user)。"
+      "label": "自动提交更改",
+      "desc": "仅在非主工作区的根目录生效。每次引擎回复结束后，以及同一控制台从第 2 次发送消息起，有改动就提交全部文件（git add -A）。"
     },
     "copyRules": {
-      "label": "创建 worktree 时复制 AI 规则文件",
-      "desc": "当源目录存在 AGENTS/CLAUDE/GEMINI 且被 git ignore 时复制到新 worktree。"
+      "label": "创建工作区时复制 AI 规则",
+      "desc": "复制源目录中被 Git 忽略的 AGENTS.md、CLAUDE.md 和 GEMINI.md 文件。"
     }
   },
   "startupOptions": {
     "title": "启动选项",
     "updateTitle": "确认新选项",
-    "description": "确认后不再询问。随时可在「设置 → 自定义引擎」修改。",
+    "description": "确认后不再询问。随时可在「设置 → 引擎与全局规则」修改。",
     "recommended": "推荐",
     "save": "保存并继续",
     "defer": "稍后再试",
@@ -122,7 +117,7 @@
       "startupCmdHelpLocked": "已启用 YOLO：启动命令已锁定。",
       "startupCmdHelpTerminal": "Terminal 不支持启动命令（始终仅打开 shell）。",
       "yolo": "YOLO",
-      "yoloHelp": "启用后将锁定启动命令为预设（危险）；取消则恢复默认命令。",
+      "yoloHelp": "启用后启动命令切换为跳过确认的预设（危险）；命令仍可修改，改动后以你输入的为准。关闭则恢复默认命令。",
       "icon": "图标",
       "iconLight": "亮色图标",
       "iconDark": "暗色图标",
@@ -243,10 +238,6 @@
   "terminalTheme": {
     "label": "终端主题",
     "help": "为内置终端选择配色方案，所有标签页会即时同步。",
-    "mode": {
-      "dark": "暗色方案",
-      "light": "亮色方案"
-    },
     "options": {
       "campbell": "Campbell（暗色，默认）",
       "dracula": "Dracula（暗色）",
@@ -300,8 +291,8 @@
   },
   "messageSendShortcut": {
     "label": "消息发送快捷键",
-    "help": "选择消息输入框的发送键。使用 Enter 发送时，按 Shift+Enter 换行。",
-    "ctrl_enter": "Ctrl+Enter（macOS 也支持 ⌘+Enter）",
+    "help": "Mac 也可用 ⌘+Enter 代替 Ctrl+Enter。用 Enter 发送时，按 Shift+Enter 换行。",
+    "ctrl_enter": "Ctrl+Enter",
     "enter": "Enter"
   },
   "sendMode": {
@@ -423,12 +414,15 @@
   },
   "engineRoots": {
     "actions": {
-      "editConfig": "编辑 config.toml",
+      "editConfig": "编辑配置",
       "editRule": "编辑全局规则",
       "openRoot": "打开根目录"
     },
-    "ruleMissing": "未检测到规则文件：{file}",
-    "configMissing": "未检测到配置文件：{file}"
+    "empty": "未找到引擎目录。首次运行引擎后，请重新打开设置。",
+    "sharedHint": "Gemini 和 Antigravity 默认共用 GEMINI.md，各自使用独立的 settings.json。",
+    "grokHint": "Grok 也可能读取 CLAUDE.md。如需修改这份规则，请切换到 Claude。",
+    "ruleMissing": "未找到规则文件 {file}。可在对应目录中手动创建。",
+    "configMissing": "未找到配置文件 {file}。首次运行引擎后再试。"
   },
   "codexRoots": {
     "label": ".codex 根路径（只读）",
@@ -611,6 +605,6 @@
     "reset": "恢复默认"
   },
   "footer": {
-    "note": "保存后生效；部分设置可能需要重启 CodexFlow。"
+    "note": "配色可即时预览，取消可还原。部分设置需重启生效。"
   }
 }

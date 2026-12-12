@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import {
-  getCodexConfigTomlPath,
+  getGlobalConfigFilePath,
   getGlobalRuleFilePath,
   getProjectRuleFilePath,
   getProviderRuleFileName,
@@ -32,7 +32,27 @@ describe("engine-rules（引擎规则路径工具）", () => {
     expect(getGlobalRuleFilePath("codex", "C:\\Users\\dev\\.codex")).toBe("C:\\Users\\dev\\.codex\\AGENTS.md");
     expect(getGlobalRuleFilePath("claude", "/home/dev/.claude")).toBe("/home/dev/.claude/CLAUDE.md");
     expect(getProjectRuleFilePath("gemini", "/repo/demo")).toBe("/repo/demo/GEMINI.md");
-    expect(getCodexConfigTomlPath("C:\\Users\\dev\\.codex")).toBe("C:\\Users\\dev\\.codex\\config.toml");
+    expect(getGlobalConfigFilePath("codex", "/profile/.codex")).toBe("/profile/.codex/config.toml");
+    expect(getGlobalConfigFilePath("claude", "/profile/.claude")).toBe("/profile/.claude/settings.json");
+    expect(getGlobalConfigFilePath("gemini", "/profile/.gemini")).toBe("/profile/.gemini/settings.json");
+  });
+
+  it("Antigravity 只从标准会话目录定位共用规则，配置仍独立", () => {
+    const roots = normalizeEngineRootPaths("antigravity", [
+      "/profile/.gemini/antigravity-cli/brain",
+      "/profile/.gemini/antigravity-cli/conversations",
+      "/profile/.gemini/antigravity/conversations",
+      "/profiles/other/antigravity-cli/brain",
+    ]);
+    expect(roots).toEqual(["/profile/.gemini"]);
+    expect(getGlobalRuleFilePath("antigravity", roots[0])).toBe("/profile/.gemini/GEMINI.md");
+    expect(getGlobalConfigFilePath("antigravity", roots[0])).toBe("/profile/.gemini/antigravity-cli/settings.json");
+  });
+
+  it("Grok 从会话目录回到独立的规则和配置目录", () => {
+    const root = normalizeEngineRootPath("grok", "/profile/.grok/sessions");
+    expect(getGlobalRuleFilePath("grok", root)).toBe("/profile/.grok/AGENTS.md");
+    expect(getGlobalConfigFilePath("grok", root)).toBe("/profile/.grok/config.toml");
   });
 
   it("工具函数支持路径分隔符风格自动对齐", () => {

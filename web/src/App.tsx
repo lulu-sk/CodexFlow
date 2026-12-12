@@ -76,6 +76,7 @@ import {
 } from "lucide-react";
 import { useHistoryFavorites } from "@/features/history/useHistoryFavorites";
 import AboutSupport from "@/components/about-support";
+import { PanelAlert } from "@/components/ui/panel-alert";
 import { ProviderSwitcher } from "@/components/topbar/provider-switcher";
 import { emitCodexRateRefresh } from "@/lib/codex-status";
 import { emitClaudeUsageRefresh } from "@/lib/claude-status";
@@ -1949,8 +1950,11 @@ export default function CodexFlowManagerUI() {
   const [terminalMode, setTerminalMode] = useState<TerminalMode>(() => /^win/i.test(navigator.platform) ? "pwsh" : "wsl");
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(DEFAULT_TERMINAL_FONT_FAMILY);
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(DEFAULT_TERMINAL_THEME_ID);
+  // 预览色与已保存的配色分开，避免取消后仍写入主题缓存。
+  const [previewColors, setPreviewColors] = useState<{ theme: ThemeSetting; terminalTheme: TerminalThemeId } | null>(null);
+  const visibleTerminalTheme = previewColors?.terminalTheme ?? terminalTheme;
   const [terminalCapabilities, setTerminalCapabilities] = useState({ normalizeTerm: true, trueColor: false });
-  const terminalThemeDef = useMemo(() => getTerminalTheme(terminalTheme), [terminalTheme]);
+  const terminalThemeDef = useMemo(() => getTerminalTheme(visibleTerminalTheme), [visibleTerminalTheme]);
   const [codexTraceEnabled, setCodexTraceEnabled] = useState(false);
   const initialPtyByTab = useMemo<Record<string, string>>(() => restoredConsoleSession?.ptyByTab || {}, [restoredConsoleSession]);
   const initialPtyAlive = useMemo<Record<string, boolean>>(() => {
@@ -2463,8 +2467,8 @@ export default function CodexFlowManagerUI() {
   }, [selectedProjectId, tabsByProject, activeTabByProject, ptyByTab, appBootId, currentWindowId, showHistoryPanel]);
   useEffect(() => {
     if (!terminalManagerRef.current) return;
-    try { terminalManagerRef.current.setAppearance({ fontFamily: terminalFontFamily, theme: terminalTheme }); } catch {}
-  }, [terminalFontFamily, terminalTheme]);
+    try { terminalManagerRef.current.setAppearance({ fontFamily: terminalFontFamily, theme: visibleTerminalTheme }); } catch {}
+  }, [terminalFontFamily, visibleTerminalTheme]);
 
   const injectTraceEnv = React.useCallback((cmd: string | null | undefined) => {
     return injectCodexTraceEnv({ cmd, traceEnabled: codexTraceEnabled, terminalMode });
@@ -7630,7 +7634,8 @@ export default function CodexFlowManagerUI() {
   const startupOptionsCheckedRef = useRef(false);
   const [startupChecksComplete, setStartupChecksComplete] = useState(false);
 
-  const themeMode = useThemeController(themeSetting);
+  const visibleTheme = previewColors?.theme ?? themeSetting;
+  const themeMode = useThemeController(visibleTheme);
 
   useEffect(() => {
     activeProviderIdRef.current = activeProviderId;
@@ -8550,9 +8555,9 @@ export default function CodexFlowManagerUI() {
   // 命令输入改为 Chips + 草稿：按 Tab 隔离
   useEffect(() => {
     try {
-      (window as any).host?.app?.setTitleBarTheme?.({ mode: themeMode, source: themeSetting });
+      (window as any).host?.app?.setTitleBarTheme?.({ mode: themeMode, source: visibleTheme });
     } catch {}
-  }, [themeMode, themeSetting]);
+  }, [themeMode, visibleTheme]);
   const [inputValuesByTabRef] = useState(() => createConsoleInputStore(restoredTabDraftState));
   const { setDraftByTab, setChipsByTab } = inputValuesByTabRef;
   // 附件变化仍驱动资源回收；逐字输入只刷新所属标签。
@@ -18745,7 +18750,11 @@ export default function CodexFlowManagerUI() {
 
       <SettingsDialog
         open={settingsOpen}
-        onOpenChange={setSettingsOpen}
+        onPreviewColors={setPreviewColors}
+        onOpenChange={(open) => {
+          if (!open) setPreviewColors(null);
+          setSettingsOpen(open);
+        }}
         values={{
           providers: { activeId: activeProviderId, items: providerItems, env: providerEnvById },
           sendMode,
@@ -18792,6 +18801,9 @@ export default function CodexFlowManagerUI() {
             trueColor: v.terminalCapabilities?.trueColor === true,
           };
           const nextTheme = normalizeThemeSetting(v.theme);
+          // 保存时先接管预览色，避免等待异步写入期间闪回原色。
+          setThemeSetting(nextTheme);
+          setTerminalTheme(nextTerminalTheme);
           const nextClaudeAgentHistory = !!v.claudeCodeReadAgentHistory;
           const nextDefaultIde = normalizeIdeOpenPrefs((v as any).defaultIde);
           const nextMultiInstanceEnabled = !!v.multiInstanceEnabled;
@@ -18897,8 +18909,6 @@ export default function CodexFlowManagerUI() {
           setSendMode(nextSend);
           setProjectPathStyle(nextStyle);
           setDragDropWarnOutsideProject(nextWarnOutsideProjectDrop);
-          setThemeSetting(nextTheme);
-          writeThemeSettingCache(nextTheme);
           setNotificationPrefs(nextNotifications);
           setCodexErrorHandlingPrefs(nextCodexErrorHandling);
           setNetworkPrefs(v.network);
@@ -18906,7 +18916,6 @@ export default function CodexFlowManagerUI() {
           setDefaultIdePrefs(nextDefaultIde);
           setMultiInstanceEnabled(nextMultiInstanceEnabled);
           setTerminalFontFamily(nextFontFamily);
-          setTerminalTheme(nextTerminalTheme);
           setTerminalCapabilities(nextTerminalCapabilities);
           setClaudeCodeReadAgentHistory(nextClaudeAgentHistory);
           setClaudeCodeDisableNonessentialTraffic(v.claudeCodeDisableNonessentialTraffic);
@@ -18920,25 +18929,18 @@ export default function CodexFlowManagerUI() {
       />
 
       {/* 关于 & 支持作者 */}
-          <Dialog open={aboutOpen} onOpenChange={setAboutOpen}>
-            <DialogContent className="max-w-3xl w-[80vw]">
-              <DialogHeader>
-                <DialogTitle>{t('about:dialogTitle')}</DialogTitle>
-              </DialogHeader>
-          <AboutSupport preview={!!updatePreview} onCheckUpdate={({ result }) => {
-            if (result.status === "update" && result.latest) {
-              setAboutOpen(false);
-              update.showManual(result.latest);
-              return;
-            }
-            if (result.status === "failed" || result.source !== "network") {
-              setUpdateErrorDialog({ show: true, reason: result.error?.type ?? "network", message: result.error?.message });
-              return;
-            }
-            setNoUpdateDialog(true);
-          }} />
-        </DialogContent>
-      </Dialog>
+      <AboutSupport open={aboutOpen} onOpenChange={setAboutOpen} preview={!!updatePreview} onCheckUpdate={({ result }) => {
+        if (result.status === "update" && result.latest) {
+          setAboutOpen(false);
+          update.showManual(result.latest);
+          return;
+        }
+        if (result.status === "failed" || result.source !== "network") {
+          setUpdateErrorDialog({ show: true, reason: result.error?.type ?? "network", message: result.error?.message });
+          return;
+        }
+        setNoUpdateDialog(true);
+      }} />
 
       {updatePreview ? <UpdatePreviewBar preview={updatePreview} current={appVersion} /> : <>
         <UpdateDialog open={update.open} onOpenChange={update.setDialogOpen} current={appVersion} latest={update.latest}
@@ -18947,37 +18949,20 @@ export default function CodexFlowManagerUI() {
         {!isDetachedTabWindow && <UpdateDoneToast result={update.state.lastResult} />}
       </>}
 
-      <Dialog open={noUpdateDialog} onOpenChange={setNoUpdateDialog}>
-        <DialogContent className="w-[340px] p-0 overflow-hidden">
-          <div className="px-6 py-5 text-slate-800">
-            <div className="text-sm font-semibold">{t('about:noUpdate.title')}</div>
-            <div className="mt-2 text-sm text-slate-600 leading-relaxed">{resolvedNoUpdateMessage}</div>
-          </div>
-          <div className="flex justify-end border-t border-slate-200 bg-slate-50 px-4 py-3">
-            <Button onClick={() => setNoUpdateDialog(false)}>{t('about:noUpdate.confirm')}</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+      <PanelAlert open={noUpdateDialog} onOpenChange={setNoUpdateDialog} tone="success"
+        title={t('about:noUpdate.title')} message={resolvedNoUpdateMessage}>
+        <Button onClick={() => setNoUpdateDialog(false)}>{t('about:noUpdate.confirm')}</Button>
+      </PanelAlert>
 
-      <Dialog
+      <PanelAlert
         open={updateErrorDialog.show}
         onOpenChange={(open) => {
           if (!open) setUpdateErrorDialog({ show: false, reason: "unknown" });
         }}
+        tone="error" title={t('about:updateError.title')} message={updateErrorMessage} detail={updateErrorDialog.message}
       >
-        <DialogContent className="w-[340px] p-0 overflow-hidden">
-          <div className="px-6 py-5 text-slate-800">
-            <div className="text-sm font-semibold">{t('about:updateError.title')}</div>
-            <div className="mt-2 text-sm text-slate-600 leading-relaxed">{updateErrorMessage}</div>
-            {updateErrorDialog.message ? (
-              <div className="mt-3 text-xs text-slate-400 break-words">{updateErrorDialog.message}</div>
-            ) : null}
-          </div>
-          <div className="flex justify-end border-t border-slate-200 bg-slate-50 px-4 py-3">
-            <Button onClick={() => setUpdateErrorDialog({ show: false, reason: "unknown" })}>{t('about:updateError.confirm')}</Button>
-          </div>
-        </DialogContent>
-      </Dialog>
+        <Button onClick={() => setUpdateErrorDialog({ show: false, reason: "unknown" })}>{t('about:updateError.confirm')}</Button>
+      </PanelAlert>
 
       {startupOptions ? <StartupOptionsDialog options={startupOptions} onSave={saveStartupOptions} onDefer={closeStartupOptions} /> : null}
 

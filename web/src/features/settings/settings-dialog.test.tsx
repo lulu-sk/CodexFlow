@@ -6,6 +6,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
+import { loadEngineRoots } from "./engine-files";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en"] }));
@@ -26,16 +27,23 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     detailCacheInfo: vi.fn().mockResolvedValue({ ok: true, value: { path: "/workspace/cache", bytes: 1024, legacyBytes: 0 } }),
     detailCacheClear: vi.fn().mockResolvedValue({ ok: true, value: { releasedBytes: 1024, inUseBytes: 0 } }),
   };
-  const sessionRoots = vi.fn().mockResolvedValue([]);
+  const sessionRoots = vi.fn(async ({ providerId }: { providerId: string }) => {
+    if (providerId === "codex") return ["/profile/.codex/sessions", "/other/.codex"];
+    if (providerId === "antigravity") return ["/profile/.gemini/antigravity-cli/brain"];
+    if (providerId === "grok") return ["/profile/.grok/sessions"];
+    return [`/profile/.${providerId}`];
+  });
+  const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+  const pathExists = vi.fn().mockResolvedValue({ ok: true, exists: true, isFile: true });
+  const alert = vi.fn();
+  vi.stubGlobal("alert", alert);
   const listDistros = vi.fn().mockResolvedValue({ ok: true, distros: ["Ubuntu"] });
   const getHomeDir = vi.fn().mockResolvedValue({ ok: false });
   const detectPwsh = vi.fn()
     .mockResolvedValueOnce({ ok: false, error: "timeout" })
     .mockResolvedValue({ ok: true, available: true, path: "pwsh.exe" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { history, storage, settings: { sessionRoots }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh } });
-  const originalScrollTo = Object.getOwnPropertyDescriptor(HTMLElement.prototype, "scrollTo");
-  Object.defineProperty(HTMLElement.prototype, "scrollTo", { value: vi.fn(), configurable: true });
+  vi.stubGlobal("host", { history, storage, settings: { sessionRoots }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition } });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
   values.providers = { activeId: "codex", items: [{ id: "codex" }], env: { codex: { terminal: "pwsh", distro: "ExampleLinux" } } };
@@ -75,14 +83,40 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(listDistros).not.toHaveBeenCalled();
     expect(detectPwsh).toHaveBeenCalledOnce();
     expect(document.body.textContent).toContain("settings:terminalMode.pwshUnknown");
+    expect(pathExists).not.toHaveBeenCalled();
     await selectSection("gitWorktree");
     expect(getHomeDir).toHaveBeenCalledOnce();
+    const gitPath = document.querySelector<HTMLInputElement>('input[aria-label="settings:gitWorktree.gitPath.label"]');
+    expect(gitPath?.placeholder).toMatch(/git\.exe$/);
+    expect(gitPath?.value).toBe("");
     await selectSection("providers");
     expect(document.body.textContent).toContain("settings:terminalMode.pwshDetected");
-    for (const probe of [...Object.values(storage), sessionRoots]) expect(probe).not.toHaveBeenCalled();
+    for (const probe of Object.values(storage)) expect(probe).not.toHaveBeenCalled();
+    expect(sessionRoots).toHaveBeenCalledOnce();
+    expect(sessionRoots).toHaveBeenCalledWith({ providerId: "codex" });
+    const otherRule = document.querySelector<HTMLButtonElement>('button[title="/other/.codex/AGENTS.md"]');
+    expect(otherRule?.textContent).toContain("AGENTS.md");
+    await act(async () => otherRule?.click());
+    expect(openPathAtPosition).toHaveBeenCalledWith("/other/.codex/AGENTS.md", { line: 1 });
+    await clickButton("providers:items.antigravity");
+    expect(document.body.textContent).toContain("engineRoots.sharedHint");
+    expect(document.body.textContent).not.toContain("config.toml");
+    await clickButton("engineRoots.actions.editConfigsettings.json");
+    expect(openPathAtPosition).toHaveBeenLastCalledWith("/profile/.gemini/antigravity-cli/settings.json", { line: 1 });
+    await clickButton("providers:items.grok");
+    pathExists.mockResolvedValueOnce({ ok: true, exists: false });
+    await clickButton("engineRoots.actions.editRuleAGENTS.md");
+    expect(pathExists).toHaveBeenLastCalledWith("/profile/.grok/AGENTS.md");
+    expect(alert).toHaveBeenCalledWith("engineRoots.ruleMissing");
+    expect(openPathAtPosition).toHaveBeenCalledTimes(2);
+    await clickButton("providers:items.terminal");
+    expect(document.body.textContent).not.toContain("engineRoots.actions.editRule");
 
     await selectSection("data");
     expect(sessionRoots).toHaveBeenCalledTimes(5);
+    expect(document.querySelector('details button[title="/profile/.codex/config.toml"]')).toBeTruthy();
+    expect(document.body.textContent).toContain("/profile/.grok/sessions");
+    expect(document.body.textContent).toContain("/profile/.gemini/antigravity-cli/brain");
     for (const probe of Object.values(storage)) expect(probe).toHaveBeenCalledOnce();
     expect(Array.from(document.querySelectorAll("[aria-labelledby^='settings-storage-'] h3"), (item) => item.textContent)).toEqual([
       "settings:dataStorage.sessionFiles", "settings:appData.label", "settings:dataStorage.instances",
@@ -135,8 +169,63 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     for (const probe of Object.values(storage)) expect(probe).toHaveBeenCalledTimes(2);
   } finally {
     await act(async () => root.unmount());
-    if (originalScrollTo) Object.defineProperty(HTMLElement.prototype, "scrollTo", originalScrollTo);
-    else Reflect.deleteProperty(HTMLElement.prototype, "scrollTo");
+    vi.unstubAllGlobals();
+  }
+});
+
+it("界面和终端配色即时预览，取消不保存，重新打开时使用原来的颜色", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  const onPreviewColors = vi.fn();
+  const onSave = vi.fn();
+  const onOpenChange = vi.fn();
+  const values = { theme: "dark", terminalTheme: "campbell", locale: "en" } as SettingsDialogProps["values"];
+  /** 用同一份已保存设置模拟关闭和重开。 */
+  const render = (open: boolean) => act(async () => root.render(
+    <SettingsDialog {...{ open, values, onPreviewColors, onSave, onOpenChange }} />,
+  ));
+  /** 按翻译键定位栏目或操作按钮。 */
+  const click = (key: string) => act(async () => {
+    const button = Array.from(document.querySelectorAll("button")).find((item) => item.textContent?.includes(key));
+    expect(button).toBeDefined();
+    button?.click();
+  });
+  try {
+    await render(true);
+    await act(async () => {
+      document.querySelector('[aria-label="settings:appearance.theme.label"]')
+        ?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
+    });
+    expect(onPreviewColors).toHaveBeenLastCalledWith({ theme: "light", terminalTheme: "campbell" });
+    await click("settings:sections.terminal.title");
+    await click("settings:terminalTheme.options.dracula");
+    expect(onPreviewColors).toHaveBeenLastCalledWith({ theme: "light", terminalTheme: "dracula" });
+    await click("common:cancel");
+    expect(onOpenChange).toHaveBeenCalledWith(false);
+    expect(onSave).not.toHaveBeenCalled();
+    await render(false);
+    await render(true);
+    expect(document.querySelector('[aria-label="settings:appearance.theme.label"]')?.textContent).toContain("settings:appearance.theme.dark");
+    await click("settings:sections.terminal.title");
+    await click("settings:terminalTheme.options.catppuccin-latte");
+    await click("common:save");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ theme: "dark", terminalTheme: "catppuccin-latte" }));
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("没有会话时仍能找到已存在的本机规则目录", async () => {
+  const pathExists = vi.fn().mockResolvedValue({ ok: true, isDirectory: true });
+  vi.stubGlobal("host", {
+    settings: { sessionRoots: vi.fn().mockResolvedValue([]) },
+    utils: { getHomeDir: vi.fn().mockResolvedValue({ ok: true, homeDir: "/profile" }), pathExists },
+  });
+  try {
+    expect(await loadEngineRoots("antigravity")).toEqual({ files: ["/profile/.gemini"], sessions: [] });
+    expect(pathExists).toHaveBeenCalledWith("/profile/.gemini", true);
+  } finally {
     vi.unstubAllGlobals();
   }
 });
