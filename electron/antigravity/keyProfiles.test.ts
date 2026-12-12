@@ -55,6 +55,16 @@ describe("Antigravity API Key 配置", () => {
     expect(() => saveAntigravityKeyProfile({ name: "No key" })).toThrow();
   });
 
+  it("无法解密时阻止启动，避免终端退回命令行后一直计时", () => {
+    const id = saveAntigravityKeyProfile({ name: "Relay", apiKey: TEST_KEY }).profiles[0].id;
+    setActiveAntigravityKeyProfile(id);
+    const file = path.join(userData.dir, "antigravity-keys.json");
+    const store = JSON.parse(fs.readFileSync(file, "utf8"));
+    store.profiles[0].key = Buffer.from("enc:").toString("base64");
+    fs.writeFileSync(file, JSON.stringify(store));
+    expect(() => applyAntigravityKeyToLaunch({ terminal: "pwsh", startupCmd: "agy", env: AGY_ENV })).toThrow(/key unavailable/);
+  });
+
   it("只给启用了 Key 的 Antigravity 终端注入，命令行不含 Key，settings 文件不含 Key", () => {
     expect(applyAntigravityKeyToLaunch({ terminal: "pwsh", startupCmd: "agy", env: AGY_ENV })).toEqual({ startupCmd: "agy", env: AGY_ENV });
     const { profiles } = saveAntigravityKeyProfile({ name: "Relay", apiKey: TEST_KEY, model: "Gemini 3.8 Flash (Low)" });

@@ -1,4 +1,5 @@
 import fs from "node:fs";
+import { spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -73,6 +74,39 @@ describe("electron/antigravity/notifications", () => {
     expect(stopHook?.command).toBe("node ../antigravity-cli/hooks/codexflow_stop_notify.js");
     expect(stopHook?.command).not.toContain("\"");
     expect(stopHook?.timeout).toBe(8);
+    expect(hooksJson["codexflow-notify"].PreInvocation).toEqual([stopHook]);
+  });
+
+  it("真实脚本区分首次请求、工具续调、子会话、取消、失败和正常结束", async () => {
+    const dir = createTempDir("antigravity-events-");
+    tempDirs.push(dir);
+    const root = path.join(dir, "antigravity-cli");
+    fs.mkdirSync(path.join(root, "conversations"), { recursive: true });
+    const mod = await loadAntigravityNotificationsModule(root);
+    await mod.ensureAllAntigravityNotifications();
+    const hooks = path.join(root, "hooks");
+    for (const event of [
+      { hookEventName: "PreInvocation", invocationNum: 0 },
+      { hookEventName: "PreInvocation", invocationNum: 1 },
+      { hookEventName: "PreInvocation", invocationNum: 0, rootConversationId: "parent" },
+      { hookEventName: "Stop", rootConversationId: "parent" },
+      { hookEventName: "Stop", terminationReason: "USER_CANCELED" },
+      { hookEventName: "Stop", terminationReason: "MAX_INVOCATIONS" },
+      { hookEventName: "Stop", terminationReason: "ERROR", error: "private" },
+      { hookEventName: "Stop", terminationReason: "NO_TOOL_CALL", continuationActive: true, fullyIdle: true },
+    ]) {
+      const result = spawnSync(process.execPath, [path.join(hooks, "codexflow_stop_notify.js")], {
+        input: JSON.stringify({ conversationId: "example", lastUserInput: "private", ...event }),
+        env: { ...process.env, ANTIGRAVITY_CODEXFLOW_TAB_ID: "fixture" }, encoding: "utf8", timeout: 5000,
+      });
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toEqual(event.hookEventName === "Stop" ? { decision: "" } : {});
+    }
+    const states = fs.readFileSync(path.join(hooks, "codexflow_turn_state.jsonl"), "utf8");
+    expect(states).not.toContain("private");
+    expect(states.trim().split("\n").map(line => JSON.parse(line).notificationKind)).toEqual(["started", "interrupted", "failed", "failed"]);
+    const done = fs.readFileSync(path.join(hooks, "codexflow_after_agent_notify.jsonl"), "utf8");
+    expect(JSON.parse(done)).toMatchObject({ tabId: "fixture", sessionId: "example", preview: "" });
   });
 
   it("ensureAllAntigravityNotifications：清理旧 AfterAgent/重复 Stop hook", async () => {

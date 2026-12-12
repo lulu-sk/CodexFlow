@@ -301,9 +301,10 @@ function writeOscToControllingTty(oscText) {
 
 const raw = safeReadStdin();
 const data = safeParseJson(raw) || {};
-if (data.hook_event_name === "UserPromptSubmit") {
+if (data.hook_event_name === "UserPromptSubmit" || data.hook_event_name === "StopFailure") {
   if (!data.agent_id && !data.agent_type) {
-    appendNotifyLine({ ...buildNotifyPayload({ sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "started" });
+    const notificationKind = data.hook_event_name === "StopFailure" ? "failed" : "started";
+    appendNotifyLine({ ...buildNotifyPayload({ sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind });
   }
   try { process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true })); } catch {}
   process.exit(0);
@@ -526,7 +527,7 @@ function ensureClaudeSettings(raw: any, command: string): { next: any; changed: 
   if (!Array.isArray(hooks.Stop)) hooks.Stop = [];
   hooks.Stop = nextGroups;
   let attentionChanged = false;
-  for (const [event, matcher] of [["UserPromptSubmit", ""], ["PreToolUse", "^AskUserQuestion$"], ["Notification", "^(permission_prompt|elicitation_dialog)$"]]) {
+  for (const [event, matcher] of [["UserPromptSubmit", ""], ["StopFailure", ""], ["PreToolUse", "^AskUserQuestion$"], ["Notification", "^(permission_prompt|elicitation_dialog)$"]]) {
     const result = ensureClaudeHooks(Array.isArray(hooks[event]) ? hooks[event] : [], command, matcher);
     hooks[event] = result.groups;
     attentionChanged = attentionChanged || result.changed;
@@ -586,7 +587,7 @@ export async function ensureAllClaudeNotifications(): Promise<void> {
 }
 
 type ClaudeNotifyEntry = {
-  notificationKind?: "attention" | "started";
+  notificationKind?: "attention" | "started" | "failed";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -736,7 +737,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
   const providerId = String(entry.providerId || "claude").toLowerCase();
   if (providerId && providerId !== "claude") return;
   const payload: {
-    notificationKind?: "attention" | "started";
+    notificationKind?: "attention" | "started" | "failed";
     providerId: "claude";
     tabId: string;
     envLabel: string;
@@ -756,6 +757,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
   };
   if (entry.notificationKind === "attention") payload.notificationKind = "attention";
   if (entry.notificationKind === "started") payload.notificationKind = "started";
+  if (entry.notificationKind === "failed") payload.notificationKind = "failed";
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {

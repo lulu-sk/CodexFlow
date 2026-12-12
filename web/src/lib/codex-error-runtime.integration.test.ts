@@ -9,7 +9,7 @@ import * as replay from "./codex-error-replay-guard";
 import * as settings from "./codex-error-handling-settings";
 import * as completion from "./codex-turn-completion";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-turn-state";
-import type { TerminalProgramStatus } from "./terminal-program-status";
+import { parseTerminalProgramStatus, type TerminalProgramStatus } from "./terminal-program-status";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 import { isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
@@ -34,7 +34,7 @@ const RUNTIME_NAMES = new Set([
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
   "resolveExternalTabId", "handleExternalAgentCompletion",
   "handleAgentAttention",
-  "processPtyNotificationChunk",
+  "processPtyNotificationChunk", "processCodexProgramStatus",
   "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer",
 ]);
 
@@ -71,10 +71,88 @@ function readRuntimeSource(): string {
 const runtimeSource = readRuntimeSource();
 
 describe("外部开始钩子实际调用链", () => {
+  it("共享服务下按终端分片接收开始、等待、完成和继续，不让旧标签钩子串到另一轮", () => {
+    const ctx = createRuntime();
+    delete ctx.timers.current.tab;
+    const send = ctx.runtime.processPtyNotificationChunk;
+    send("pty", "\x1b]75");
+    send("pty", "01;state=working:app=codex\x1b");
+    send("pty", "\\");
+    send("second", "\x1b]7501;state=working:app=codex\x07");
+    expect(ctx.timers.current.tab.status).toBe("working");
+    send("pty", "\x1b]7501;state=blocked:app=codex:kind=permission\x07");
+    send("pty", "\x1b]7501;state=done:app=codex:id=child\x07\x1b]7501;state=done:app=other\x07");
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", preview: "其它会话" });
+    expect(ctx.notify).not.toHaveBeenCalled();
+    send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x1b\\");
+    expect(ctx.timers.current.tab.status).toBe("done");
+    expect(ctx.timers.current["other-tab"].status).toBe("working");
+    send("pty", "\x1b]7501;state=done:app=codex\x07\x1b]7501;state=idle:app=codex\x07");
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", notificationKind: "started" });
+    expect(ctx.timers.current.tab.status).toBe("done");
+    send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07");
+    send("second", "\x1b]7501;state=idle:app=codex\x07");
+    expect(ctx.timers.current["other-tab"].status).toBe("interrupted");
+    expect(ctx.notify).toHaveBeenCalledTimes(2);
+    expect(ctx.histories.current.tab).toHaveLength(2);
+  });
+
+  it("原生报错先等待具体错误处理，未匹配正文也能结束；清除状态后旧版钩子仍可接管", async () => {
+    const ctx = createRuntime();
+    ctx.setScreen("");
+    ctx.runtime.processPtyNotificationChunk("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=error:app=codex\x07");
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.timers.current.tab.status).toBe("working");
+    await vi.advanceTimersByTimeAsync(3100);
+    ctx.runtime.checkCodexTurnCompletions();
+    expect(ctx.timers.current.tab.status).toBe("failed");
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+    ctx.runtime.processPtyNotificationChunk("pty", "\x1b]7501;state=clear\x07");
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", notificationKind: "started" });
+    expect(ctx.timers.current.tab.status).toBe("working");
+  });
+
+  it("前一轮结束和下一轮提交同批到达时，按事件时间继续计时", () => {
+    const ctx = createRuntime("gemini");
+    const event = { providerId: "gemini", tabId: "tab", threadId: "work-session" };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date(Date.now() - 500).toISOString() });
+    expect(ctx.timers.current.tab.status).toBe("done");
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started", timestamp: new Date(Date.now() - 200).toISOString() });
+    expect(ctx.timers.current.tab.status).toBe("working");
+    ctx.runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date(Date.now() - 500).toISOString() });
+    expect(ctx.timers.current.tab.status).toBe("working");
+  });
+
+  it.each(["codex", "grok"])("%s 旧轮次晚到不能停掉新任务，乱序开始也不能重启已结束的轮次", (providerId) => {
+    const ctx = createRuntime(providerId);
+    const event = { providerId, tabId: "tab", threadId: "work-session", turnId: "current" };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, turnId: "previous" });
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.notify).not.toHaveBeenCalled();
+    ctx.runtime.handleExternalAgentCompletion(event);
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    expect(ctx.timers.current.tab.status).toBe("done");
+    expect(ctx.notify).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([["gemini", "failed"], ["claude", "failed"], ["grok", "failed"], ["grok", "interrupted"], ["antigravity", "failed"], ["antigravity", "interrupted"]])("%s 的 %s 停止计时且不触发成功提交", (providerId, notificationKind) => {
+    const ctx = createRuntime(providerId);
+    const event = { providerId, tabId: "tab", notificationKind };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, completionKind: "subagent" });
+    expect(ctx.timers.current.tab.status).toBe("working");
+    ctx.runtime.handleExternalAgentCompletion(event);
+    ctx.runtime.handleExternalAgentCompletion(event);
+    expect(ctx.timers.current.tab.status).toBe(notificationKind);
+    expect(ctx.histories.current.tab).toHaveLength(1);
+    expect(ctx.notify).toHaveBeenCalledTimes(notificationKind === "failed" ? 1 : 0);
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+  });
+
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
 
-  it.each(["codex", "claude", "gemini", "grok"])("%s 终端提交启动计时，重复事件保持起点且没有完成副作用", async (providerId) => {
+  it.each(["codex", "claude", "gemini", "grok", "antigravity"])("%s 终端提交启动计时，重复事件保持起点且没有完成副作用", async (providerId) => {
     const ctx = createRuntime(providerId);
     delete ctx.timers.current.tab;
     const event = { providerId, tabId: "tab", threadId: "work-session", notificationKind: "started", timestamp: new Date().toISOString() };
@@ -412,6 +490,7 @@ function createRuntime(providerId = "codex") {
     },
   };
   const bindings = {
+    parseTerminalProgramStatus, codexProgramByTabRef: { current: {} }, pendingOscCompletionPreviewRef: { current: {} },
     isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, trimOscBuffer,
     OSC_NOTIFICATION_PREFIX: oscBufferDefaults.prefix, OSC_TERMINATOR_BEL: "\u0007", OSC_TERMINATOR_ST: "\u001b\\",
     MAX_OSC_BUFFER_LENGTH: oscBufferDefaults.maxLength, OSC_BUFFER_SOFT_LIMIT: oscBufferDefaults.maxLength * 0.75,
@@ -423,7 +502,7 @@ function createRuntime(providerId = "codex") {
     codexErrorScanByTabRef: scans, codexHandledErrorKeysByPtyRef: handled,
     codexErrorHandlingPrefsRef: prefs, agentTurnTimerByTabRef: timers,
     agentTurnHistoryByTabRef: histories, codexTurnCompletionProbeByTabRef: probes,
-    completionSnapshotRef: snapshots, attentionSnapshotRef: { current: {} }, hasWorkingAgentTimer: true,
+    completionSnapshotRef: snapshots, attentionSnapshotRef: { current: {} }, externalTurnByTabRef: { current: {} }, hasWorkingAgentTimer: true,
     tabsByProjectRef: tabs, agentSessionIdByTabRef: sessions,
     projectsRef: { current: [
       { id: "project", winPath: "", wslPath: "/workspace/work" },
@@ -438,9 +517,9 @@ function createRuntime(providerId = "codex") {
     shouldEnableAgentTimerForProvider: () => true, notificationPrefsRef: { current: { sound: true } },
     playCompletionChime: chime, enqueueAutoCommit: autoCommit, tabProjectRef: { current: { tab: "project" } },
     emitCodexRateRefresh: vi.fn(), emitClaudeUsageRefresh: vi.fn(), emitGeminiUsageRefresh: vi.fn(),
-    emitAntigravityUsageRefresh: vi.fn(), emitGrokUsageRefresh: vi.fn(),
+    emitAntigravityUsageRefresh: vi.fn(), emitGrokUsageRefresh: vi.fn(), getProviderLabel: (id: string) => id,
     historyActiveTurnStartedAtByTabRef: { current: {} }, historyMatchByTabRef: { current: {} },
-    ptyByTabRef: { current: { tab: "pty" } }, ptyToTabRef: { current: { pty: "tab" } },
+    ptyByTabRef: { current: { tab: "pty" } }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
     activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
     resolveTabProviderId: () => providerId, resolveCodexErrorKindLabel: classifier.getCodexCliErrorKindLabel,
     getTabExecEnv: () => ({ terminal: "powershell", distro: "" }),
@@ -656,12 +735,12 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.timers.current.tab.status).toBe("working");
   });
 
-  it("提示词不可见且通知缺失时，真实活动到完成画面仍补齐通知和计时", async () => {
+  it.each(["• 已完成。\nWorked for 17m 19s • 02:58", "▸ Worked for 2m 42s • 23:22\n• 已完成。"])("提示词不可见且通知缺失时，真实活动到完成画面仍补齐通知和计时 %s", async (reply) => {
     const ctx = createRuntime();
     ctx.probes.current.tab = { startedAt: ctx.timers.current.tab.startedAt, probe: completion.createCodexTurnCompletionProbe("") };
     ctx.setScreen("› [Pasted Content 2048 chars]\n• Working (1s • esc to interrupt)\n› Ask Codex to do anything");
     ctx.runtime.checkCodexTurnCompletions();
-    ctx.setScreen("• 已完成。\nWorked for 17m 19s • 02:58\n› Ask Codex to do anything");
+    ctx.setScreen(`${reply}\n› Ask Codex to do anything`);
     ctx.runtime.checkCodexTurnCompletions();
     await vi.advanceTimersByTimeAsync(1000);
     ctx.runtime.checkCodexTurnCompletions();

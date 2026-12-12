@@ -70,7 +70,9 @@ describe("electron/grok/notifications", () => {
     expect(config.hooks.UserPromptSubmit).toEqual([{ hooks: [stopHandler] }]);
     expect(stopHandler).toMatchObject({ type: "command", timeout: 5 });
     expect(stopHandler.command).toContain("codexflow-notify.ps1");
-    expect(config.hooks.Notification).toEqual([{ matcher: "^permission_prompt$", hooks: [stopHandler] }]);
+    expect(config.hooks.Notification).toEqual([{ matcher: "^(permission_prompt|idle_prompt)$", hooks: [stopHandler] }]);
+    expect(config.hooks.StopFailure).toEqual(config.hooks.Stop);
+    expect(config.hooks.StopCancelled).toEqual(config.hooks.Stop);
     expect(config.hooks.PreToolUse).toEqual([{ matcher: "^(ask_user_question|AskUserQuestion)$", hooks: [stopHandler] }]);
 
     const scriptBuffer = fs.readFileSync(path.join(grokHome, "hooks", "codexflow-notify.ps1"));
@@ -89,6 +91,27 @@ describe("electron/grok/notifications", () => {
     expect(mod.__testing.shouldUsePosixHook({ path: "/tmp/.grok/sessions", exists: true, source: "windows", kind: "local" }, "linux")).toBe(true);
     expect(mod.__testing.shouldUsePosixHook({ path: "C:\\fixture\\.grok\\sessions", exists: true, source: "windows", kind: "local" }, "win32")).toBe(false);
     expect(mod.__testing.shouldUsePosixHook({ path: "\\\\wsl.localhost\\TestDistro\\home\\user\\.grok\\sessions", exists: true, source: "wsl", kind: "unc" }, "win32")).toBe(true);
+  });
+
+  it("转发主任务失败、取消和空闲信号，保留轮次并过滤子任务", async () => {
+    const home = fs.mkdtempSync(path.join(os.tmpdir(), "grok-ended-"));
+    tempDirs.push(home);
+    const mod = await loadGrokNotificationsModule(home);
+    const send = vi.fn();
+    await mod.startGrokNotificationBridge(() => ({ isDestroyed: () => false, webContents: { send } }) as any);
+    try {
+      for (const hookEventName of ["stop_failure", "stop_cancelled", "notification"]) {
+        for (const subagentType of ["child", undefined]) {
+          const line = createNotifyLine(JSON.stringify({ hookEventName, promptId: "round", subagentType, notificationType: "idle_prompt" }));
+          mod.__testing.emitNotifyRecord(mod.__testing.parseNotifyLine(line), home, 0);
+        }
+      }
+      expect(send.mock.calls.map(([, event]) => [event.notificationKind, event.turnId])).toEqual([
+        ["failed", "round"], ["interrupted", "round"], ["interrupted", "round"],
+      ]);
+    } finally {
+      mod.stopGrokNotificationBridge();
+    }
   });
 
   it("缺少 CodexFlow 标签页标记时仍刷新历史，但不进入 UI 转发链路", async () => {

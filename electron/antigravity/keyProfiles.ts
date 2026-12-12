@@ -145,8 +145,9 @@ export function applyAntigravityKeyToLaunch(args: { terminal: string; startupCmd
   const profile = store.profiles.find((p) => p.id === store.activeId);
   if (!profile) return { startupCmd, env };
   let apiKey = "";
-  // 解密失败时仍按 Key 模式启动，让 agy 明确报出缺少 Key，而不是悄悄改用官方登录。
+  // 解密失败时 agy 会直接退回命令行，无法发出结束钩子。
   try { apiKey = safeStorage.decryptString(Buffer.from(profile.key, "base64")); } catch {}
+  if (!apiKey) throw new Error("Antigravity API key unavailable. Please enter the key again.");
   const settingsJson = JSON.stringify(profile.model ? { modelProvider: "gemini", model: profile.model } : { modelProvider: "gemini" });
   // WSL 由 bash 执行，可直接传 JSON；Windows PowerShell 5.1 / CMD 会破坏参数里的双引号，改传只含设置（不含 Key）的文件路径。
   let settingsValue = settingsJson;

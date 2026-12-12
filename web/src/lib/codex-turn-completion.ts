@@ -6,6 +6,7 @@ const COMPOSER_PATTERN = /^\s*›\s+Ask Codex to do\b.*$/gmu;
 const DURATION_PATTERN = "(?:<1s|(?:\\d+h\\s+)?(?:\\d+m\\s+)?\\d+s)";
 const LEGACY_COMPLETION_PATTERN = new RegExp(`^\\s*─+\\s*Worked for ${DURATION_PATTERN}\\s*─+\\s*$`, "u");
 const CURRENT_COMPLETION_PATTERN = new RegExp(`^\\s*Worked for ${DURATION_PATTERN}(?:\\s*[•·]\\s*.+)?\\s*$`, "u");
+const FOLDED_COMPLETION_PATTERN = new RegExp(`^\\s*[▸▾]\\s+Worked for ${DURATION_PATTERN}(?:\\s*[•·]\\s*.+)?\\s*$`, "u");
 const ACTIVE_STATUS_PATTERN = /Working\s*\(|Reconnecting\.\.\.|esc to interrupt|Pursuing goal|Goal (?:active|unmet|abandoned|budget reached|hit budget)/iu;
 const LIVE_STATUS_LINE_PATTERN = /^\s*(?:[•●]\s+[^()\n]+\([^\n]*\besc to interrupt\b[^\n]*\)|(?:[•●]\s*)?Reconnecting\.\.\.\s*\d+\/\d+\b.*|Pursuing goal\b.*)$/iu;
 
@@ -37,17 +38,18 @@ function readTurnEndSection(screenText: string): { text: string; marker: string;
   // 终端改变列宽可能拆开同一个单词；忽略折行空白，保留请求编号来区分新错误。
   if (errorBlock) return { text: errorBlock.replace(/\s+/gu, ""), marker: errorBlock, failed: true };
   let markerIndex = -1;
-  let legacy = false;
+  let beforeReply = false;
   for (let index = 0; index < lines.length; index += 1) {
-    if (LEGACY_COMPLETION_PATTERN.test(lines[index]) || CURRENT_COMPLETION_PATTERN.test(lines[index])) {
+    const header = LEGACY_COMPLETION_PATTERN.test(lines[index]) || FOLDED_COMPLETION_PATTERN.test(lines[index]);
+    if (header || CURRENT_COMPLETION_PATTERN.test(lines[index])) {
       markerIndex = index;
-      legacy = LEGACY_COMPLETION_PATTERN.test(lines[index]);
+      beforeReply = header;
     }
   }
   if (markerIndex < 0) return null;
   const followingLines = lines.slice(markerIndex + 1).filter((line) => line.trim());
-  // 新版分隔行位于最终回复之后，旧版位于回复之前，按实际画面结构区分。
-  if (!legacy && followingLines.some((line) => !/^\s*\d+ background terminals? running · \/ps to view · \/stop to close\s*$/u.test(line)))
+  // 折叠详情和旧横线在最终回复前，普通时长行在回复后。
+  if (!beforeReply && followingLines.some((line) => !/^\s*\d+ background terminals? running · \/ps to view · \/stop to close\s*$/u.test(line)))
     return null;
   const section = lines.slice(markerIndex).join("\n").trim();
   if (ACTIVE_STATUS_PATTERN.test(text.slice(beforeComposer.lastIndexOf(lines[markerIndex])))) return null;

@@ -13,6 +13,7 @@ import { requestHistoryFastRefresh } from "../historyReconciler";
 const ANTIGRAVITY_HOOK_FILENAME = "codexflow_stop_notify.js";
 const ANTIGRAVITY_NAMED_HOOK_ID = "codexflow-notify";
 const ANTIGRAVITY_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
+const ANTIGRAVITY_STATE_FILENAME = "codexflow_turn_state.jsonl";
 const ANTIGRAVITY_HOOK_TIMEOUT_SECONDS = 8;
 const ANTIGRAVITY_NOTIFY_POLL_INTERVAL_MS = 1200;
 const ANTIGRAVITY_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
@@ -28,7 +29,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const LOG_PATH = path.join(__dirname, "codexflow_stop_notify.log");
-const NOTIFY_PATH = path.join(__dirname, "codexflow_after_agent_notify.jsonl");
+const NOTIFY_PATH = path.join(__dirname, "${ANTIGRAVITY_NOTIFY_FILENAME}");
+const STATE_PATH = path.join(__dirname, "${ANTIGRAVITY_STATE_FILENAME}");
 const LOG_MAX_BYTES = 256 * 1024;
 const NOTIFY_MAX_BYTES = 512 * 1024;
 const ENV_TAB_ID = "ANTIGRAVITY_CODEXFLOW_TAB_ID";
@@ -54,12 +56,14 @@ function appendLog(message) {
  */
 function appendNotifyLine(payload) {
   try {
+    // 旧版会把完成文件里的所有事件当成成功通知。
+    const file = payload.notificationKind ? STATE_PATH : NOTIFY_PATH;
     const line = JSON.stringify(payload || {}) + "\n";
     try {
-      const st = fs.statSync(NOTIFY_PATH);
-      if (st && typeof st.size === "number" && st.size > NOTIFY_MAX_BYTES) fs.writeFileSync(NOTIFY_PATH, "", "utf8");
+      const st = fs.statSync(file);
+      if (st && typeof st.size === "number" && st.size > NOTIFY_MAX_BYTES) fs.writeFileSync(file, "", "utf8");
     } catch {}
-    fs.appendFileSync(NOTIFY_PATH, line, "utf8");
+    fs.appendFileSync(file, line, "utf8");
     return true;
   } catch {
     return false;
@@ -197,6 +201,25 @@ const data = safeParseJson(raw) || {};
 const transcriptPath = pickString(data.transcript_path, data.transcriptPath);
 const cwd = pickString(data.cwd, Array.isArray(data.workspacePaths) ? data.workspacePaths[0] : "");
 const sessionId = pickString(data.session_id, data.sessionId, data.conversation_id, data.conversationId, data.conversation?.id);
+const event = data.hookEventName || data.hook_event_name || "Stop";
+const child = data.rootConversationId && data.rootConversationId !== sessionId;
+if (event === "PreInvocation") {
+  // 每次工具回传后也会调用模型，只在首个请求启动计时。
+  if (!child && data.invocationNum === 0 && process.env[ENV_TAB_ID])
+    appendNotifyLine({ ...buildNotifyPayload({ sessionId, cwd, transcriptPath }), notificationKind: "started" });
+  fs.writeSync(1, "{}");
+  process.exit(0);
+}
+// Stop 表示本轮执行结束，fullyIdle 还包含后台命令；continuationActive 表示本轮已经是续跑。
+const reason = String(data.terminationReason || "").toUpperCase();
+const kind = /^(USER_CANCELED|CANCELLED|INTERRUPTED)$/.test(reason) ? "interrupted"
+  : /^(ERROR|FAILURE|TIMEOUT|MAX_INVOCATIONS|MAX_FORCED_INVOCATIONS|MAX_TOKEN_BUDGET_EXCEEDED)$/.test(reason) || data.error ? "failed" : "";
+if (event !== "Stop" || child || kind) {
+  if (event === "Stop" && !child && kind && process.env[ENV_TAB_ID])
+    appendNotifyLine({ ...buildNotifyPayload({ sessionId, cwd, transcriptPath }), notificationKind: kind });
+  fs.writeSync(1, JSON.stringify({ decision: "" }));
+  process.exit(0);
+}
 const responseHit = pickHookResponse(data);
 const directResponse = responseHit.text;
 const preview = clip(stripControlChars(directResponse), 240);
@@ -209,6 +232,7 @@ process.exit(0);
 type HookItem = { type?: string; command?: string; timeout?: number };
 
 type AntigravityNotifyEntry = {
+  notificationKind?: "started" | "failed" | "interrupted";
   v?: number;
   eventId?: string;
   providerId?: string;
@@ -345,9 +369,9 @@ function buildAntigravityHookCommand(scriptPath: string, hooksJsonPath: string):
 }
 
 /**
- * 在 Antigravity Stop hook 列表中注入或更新 CodexFlow 通知 hook。
+ * 保留用户的事件处理器，只更新或追加本应用的处理器。
  */
-function ensureAntigravityStopHooks(rawHooks: unknown, command: string): { hooks: HookItem[]; changed: boolean } {
+function ensureAntigravityEventHooks(rawHooks: unknown, command: string): { hooks: HookItem[]; changed: boolean } {
   const hooks = Array.isArray(rawHooks) ? rawHooks : [];
   const nextHooks: HookItem[] = [];
   let changed = false;
@@ -380,7 +404,7 @@ function ensureAntigravityStopHooks(rawHooks: unknown, command: string): { hooks
 }
 
 /**
- * 清理非 Stop 事件中的历史 CodexFlow hook，避免同一轮完成重复触发旧脚本。
+ * 清理不再监听的事件中的旧脚本，避免重复触发。
  */
 function removeLegacyAntigravityHookItems(rawHooks: unknown): { hooks: HookItem[]; changed: boolean } {
   if (!Array.isArray(rawHooks)) return { hooks: [], changed: false };
@@ -389,7 +413,7 @@ function removeLegacyAntigravityHookItems(rawHooks: unknown): { hooks: HookItem[
 }
 
 /**
- * 确保 Antigravity hooks.json 含有 CodexFlow 的 Stop 通知 hook。
+ * 配置首次模型调用和执行结束事件。
  */
 function ensureAntigravityHooksFile(raw: any, command: string): { next: any; changed: boolean } {
   const base = raw && typeof raw === "object" ? { ...raw } : {};
@@ -404,7 +428,7 @@ function ensureAntigravityHooksFile(raw: any, command: string): { next: any; cha
   }
 
   for (const key of Object.keys(entry)) {
-    if (key === "enabled" || key === "Stop") continue;
+    if (key === "enabled" || key === "Stop" || key === "PreInvocation") continue;
     const { hooks, changed: cleaned } = removeLegacyAntigravityHookItems(entry[key]);
     if (!cleaned) continue;
     changed = true;
@@ -412,9 +436,11 @@ function ensureAntigravityHooksFile(raw: any, command: string): { next: any; cha
     else delete entry[key];
   }
 
-  const { hooks: stopHooks, changed: stopChanged } = ensureAntigravityStopHooks(entry.Stop, command);
-  entry.Stop = stopHooks;
-  if (stopChanged) changed = true;
+  for (const key of ["PreInvocation", "Stop"]) {
+    const result = ensureAntigravityEventHooks(entry[key], command);
+    entry[key] = result.hooks;
+    if (result.changed) changed = true;
+  }
 
   base[ANTIGRAVITY_NAMED_HOOK_ID] = entry;
 
@@ -499,13 +525,16 @@ export async function ensureAllAntigravityNotifications(): Promise<void> {
   return inflight;
 }
 
-/**
- * 列出需要轮询读取的 Antigravity 通知 JSONL 文件。
- */
+/** 开始、异常与正常完成分开存放，兼容共用配置的旧版程序。 */
+function antigravityNotifyPaths(root: SessionsRootCandidate): string[] {
+  return [ANTIGRAVITY_STATE_FILENAME, ANTIGRAVITY_NOTIFY_FILENAME].map((name) => path.join(root.path, "hooks", name));
+}
+
+/** 列出需要轮询读取的 Antigravity 通知文件。 */
 async function listAntigravityNotifyFiles(): Promise<string[]> {
   try {
     const roots = await listAntigravityConfigRoots();
-    return roots.map((root) => path.join(root.path, "hooks", ANTIGRAVITY_NOTIFY_FILENAME));
+    return roots.flatMap(antigravityNotifyPaths);
   } catch (error) {
     logAntigravityNotification(`list notify files failed: ${String(error)}`);
     return [];
@@ -828,11 +857,13 @@ async function emitAntigravityNotify(entry: AntigravityNotifyEntry, sourcePath?:
       });
     } catch {}
   }
-  entry = await hydrateAntigravityNotifyPreviewWithTimeout(entry, sourcePath);
+  if (entry.notificationKind && !entry.tabId?.trim()) return;
+  if (!entry.notificationKind) entry = await hydrateAntigravityNotifyPreviewWithTimeout(entry, sourcePath);
   if (generation !== antigravityNotifyBridgeGeneration) return;
   const win = antigravityNotifyWindowGetter ? antigravityNotifyWindowGetter() : null;
   if (!win) return;
   const payload: {
+    notificationKind?: AntigravityNotifyEntry["notificationKind"];
     providerId: "antigravity";
     tabId: string;
     envLabel: string;
@@ -850,6 +881,7 @@ async function emitAntigravityNotify(entry: AntigravityNotifyEntry, sourcePath?:
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
   };
+  if (entry.notificationKind) payload.notificationKind = entry.notificationKind;
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {
@@ -902,7 +934,7 @@ export async function startAntigravityNotificationBridge(
       try { await ensureAntigravityNotificationsAtRoot(root); } catch {}
     }
   }
-  const paths = wsl ? roots.flatMap((root) => [path.join(root.path, "hooks", ANTIGRAVITY_NOTIFY_FILENAME)]) : await listAntigravityNotifyFiles();
+  const paths = wsl ? roots.flatMap(antigravityNotifyPaths) : await listAntigravityNotifyFiles();
   if (generation !== antigravityNotifyBridgeGeneration) return;
   await syncAntigravityNotifySources(paths, generation, wsl?.isActive);
   if (generation !== antigravityNotifyBridgeGeneration) return;
