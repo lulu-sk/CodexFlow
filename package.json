@@ -22,6 +22,7 @@
     "postinstall": "patch-package && npm run build:electron && npm run native:electron",
     "predev": "npm run native:electron",
     "dev:web": "vite --config web/vite.config.mts",
+    "dev:preview": "vite --config web/vite.config.mts --host 127.0.0.1 --port 5197 --open /preview/",
     "predev:electron": "npm run native:electron",
     "dev:electron": "cross-env DEV_SERVER_URL=http://localhost:5173 electron .",
     "dev": "node scripts/dev-worktree.cjs",
