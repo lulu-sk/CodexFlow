@@ -14,12 +14,13 @@ type WindowsEnvironmentSnapshot = {
 let pendingEnvironment: Promise<WindowsEnvironmentSnapshot | null> | null = null;
 const windowsHelperPath = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
 
-/** 检查目录本身是否被 Windows 进程占用，助手不可用时交由 Git 处理。 */
+/** 检查目录和子项是否存在删除共享冲突，助手不可用时交由 Git 处理。 */
 export async function isWindowsDirectoryInUseAsync(dir: string): Promise<boolean> {
   if (process.platform !== "win32") return false;
   return new Promise((resolve) => {
     execFile(windowsHelperPath, ["--directory-in-use", path.toNamespacedPath(dir)], {
-      encoding: "utf8", windowsHide: true, timeout: 1000,
+      // shortcut: 大目录检查最多八秒，超时交给 Git 并报告清理结果，实测不足时再调整。
+      encoding: "utf8", windowsHide: true, timeout: 8000,
     }, (error, stdout) => resolve(!error && stdout.trim() === "1"));
   });
 }
@@ -27,19 +28,21 @@ export async function isWindowsDirectoryInUseAsync(dir: string): Promise<boolean
 /** 查询目录占用和当前登录会话中能定位的进程，助手不可用时返回空结果状态。 */
 export async function inspectWindowsDirectoryUseAsync(dir: string): Promise<{
   inUse: boolean;
+  blockedPath?: string;
   processes: Array<{ pid: number; name: string }>;
 } | null> {
   if (os.platform() !== "win32") return null;
   return new Promise((resolve) => {
     execFile(windowsHelperPath, ["--directory-owners", path.toNamespacedPath(dir)], {
-      encoding: "utf8", windowsHide: true, timeout: 2000, maxBuffer: 32 * 1024,
+      encoding: "utf8", windowsHide: true, timeout: 10000, maxBuffer: 256 * 1024,
     }, (error, stdout) => {
       if (error) return resolve(null);
       try {
         const result = JSON.parse(stdout);
         if (typeof result?.inUse !== "boolean" || !Array.isArray(result.processes)) return resolve(null);
         const processes = result.processes.filter((row: any) => Number.isSafeInteger(row?.pid) && row.pid > 0 && typeof row.name === "string" && row.name.length > 0);
-        resolve({ inUse: result.inUse, processes });
+        const blockedPath = result.inUse && typeof result.blockedPath === "string" ? result.blockedPath : undefined;
+        resolve({ inUse: result.inUse, processes, ...(blockedPath ? { blockedPath } : {}) });
       } catch {
         resolve(null);
       }

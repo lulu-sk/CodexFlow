@@ -11159,7 +11159,15 @@ async function removeWorktreeAsync(ctx: GitFeatureContext, repoRoot: string, pay
     worktreeIdentity: typeof payload?.worktreeIdentity === "string" ? payload.worktreeIdentity : undefined,
     runRemoveAsync: (argv, timeoutMs) => runGitSpawnAsync(ctx, repoRoot, argv, timeoutMs),
   });
-  return { ok: result.ok, error: result.error, data: { needsForceRemoveWorktree: result.needsForceRemoveWorktree, worktreeIdentity: result.worktreeIdentity } };
+  return {
+    ok: result.ok,
+    error: result.error,
+    data: {
+      needsForceRemoveWorktree: result.needsForceRemoveWorktree,
+      worktreeIdentity: result.worktreeIdentity,
+      ...(result.cleanupWarning ? { cleanupWarning: result.cleanupWarning } : {}),
+    },
+  };
 }
 
 /** 分开读取远端真实引用与本地跟踪引用，避免把本地别名当作远端分支。 */

@@ -13289,7 +13289,7 @@ export default function CodexFlowManagerUI() {
           forceRemoveWorktree: opts?.forceRemoveWorktree === true,
           forceDeleteBranch: opts?.forceDeleteBranch === true,
         });
-        if (res && res.ok) {
+        if (res?.ok || res?.cleanupWarning) {
           setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? {
             ...prev,
             progress: t("projects:worktreeDeleteProgressRefreshing", "正在刷新项目状态…") as string,
@@ -13300,17 +13300,15 @@ export default function CodexFlowManagerUI() {
             setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, true));
             return;
           }
-          try {
-            const exists: any = await (window as any).host?.utils?.pathExists?.(project.winPath, true);
-            if (exists && exists.ok && exists.exists) {
-              showGitActionErrorDialog({
-                title: t("projects:worktreeDeleteManualCleanupTitle", "目录未能自动清理") as string,
-                hint: t("projects:worktreeDeleteManualCleanupHint", "请检查剩余内容，再手动清理。") as string,
-                message: (t("projects:worktreeDeleteManualCleanupDesc", "工作区已解绑，但目录未能完全清理：\n{path}", { path: project.winPath }) as string),
-                dir: project.winPath,
-              });
-            }
-          } catch {}
+          if (res.cleanupWarning) {
+            const message = t("projects:worktreeDeleteManualCleanupDesc", { path: project.winPath });
+            showGitActionErrorDialog({
+              title: t("projects:worktreeDeleteManualCleanupTitle") as string,
+              hint: t("projects:worktreeDeleteManualCleanupHint") as string,
+              message: [message, res.cleanupWarning.gitError, res.error].filter(Boolean).join("\n\n"),
+              dir: project.winPath,
+            });
+          }
           return;
         }
         if (res?.needsForceRemoveWorktree) {

@@ -777,6 +777,7 @@ export type InitGitRepositoryResult = {
 
 export type WorktreeDirectoryUse = {
   inUse: boolean;
+  blockedPath?: string;
   processes: Array<{ pid: number; name: string; terminalId?: string }>;
 };
 

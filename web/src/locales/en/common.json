@@ -16,9 +16,9 @@
   "worktreeDirectoryInUse": "The worktree directory is in use. Close any terminal, editor, or background process using it, then try again.",
   "worktreeDirectoryUse": {
     "title": "Worktree directory in use",
-    "checking": "Checking which processes are using this directory…",
-    "processHint": "These processes are using the worktree as their current directory. Switch to another directory or close the processes, then recheck.",
-    "unknownHint": "Windows still reports the directory is in use. Copy the path and search for it under CPU → Associated Handles in Resource Monitor.",
+    "checking": "Checking for files and folders in use…",
+    "processHint": "These processes are using the path below as their current directory. Switch to another directory or close the processes, then recheck.",
+    "unknownHint": "Windows reports the path below is in use. Copy it and search for it under CPU → Associated Handles in Resource Monitor.",
     "checkFailed": "The directory could not be checked. Copy the path and search for it under CPU → Associated Handles in Resource Monitor.",
     "releasedTitle": "Directory is available",
     "released": "You can close this message and try deleting the worktree again.",

@@ -21,6 +21,28 @@ internal static class WindowsEnvironment
     private static extern SafeFileHandle CreateFileW(string fileName, uint access, uint share,
         IntPtr security, uint disposition, uint flags, IntPtr template);
 
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct FindData
+    {
+        public FileAttributes Attributes;
+        public System.Runtime.InteropServices.ComTypes.FILETIME CreationTime, AccessTime, WriteTime;
+        public uint SizeHigh, SizeLow, Reserved0, Reserved1;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 260)] public string Name;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 14)] public string AlternateName;
+    }
+
+    /// <summary>开始枚举目录，支持 Win32 长路径。</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern IntPtr FindFirstFileW(string pattern, out FindData data);
+
+    /// <summary>读取同一目录的下一项。</summary>
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)]
+    private static extern bool FindNextFileW(IntPtr search, out FindData data);
+
+    /// <summary>释放目录枚举句柄。</summary>
+    [DllImport("kernel32.dll")]
+    private static extern bool FindClose(IntPtr search);
+
     /// <summary>转义 JSON 字符串，保留控制字符和未配对的 UTF-16 代理项。</summary>
     private static void AppendString(StringBuilder output, string value)
     {
@@ -84,7 +106,7 @@ internal static class WindowsEnvironment
     private static int ReadDirectoryInUse(string directory)
     {
         if (!Path.IsPathRooted(directory)) return 1;
-        if (IsDirectorySharingConflict(GetDirectoryDeleteError(directory))) Console.Write("1");
+        if (FindBlockingWorktreeEntry(directory) != null) Console.Write("1");
         return 0;
     }
 
@@ -95,30 +117,64 @@ internal static class WindowsEnvironment
     }
 
     /// <summary>请求删除访问权来检查占用，打开的句柄不执行删除。</summary>
-    private static int GetDirectoryDeleteError(string directory)
+    private static int GetDeleteAccessError(string entry)
     {
         const uint deleteAccess = 0x00010000;
         const uint shareAll = 7;
         const uint openExisting = 3;
         const uint openDirectoryWithoutFollowingLink = 0x02200000;
-        using (var handle = CreateFileW(directory, deleteAccess, shareAll, IntPtr.Zero,
+        using (var handle = CreateFileW(entry, deleteAccess, shareAll, IntPtr.Zero,
             openExisting, openDirectoryWithoutFollowingLink, IntPtr.Zero))
             return handle.IsInvalid ? Marshal.GetLastWin32Error() : 0;
     }
 
-    /// <summary>只返回当前登录会话中，确实把目标作为当前目录的进程。</summary>
+    /// <summary>检查根目录和子项的删除共享冲突，不进入目录链接。</summary>
+    private static string FindBlockingWorktreeEntry(string directory)
+    {
+        int rootError = GetDeleteAccessError(directory);
+        if (IsDirectorySharingConflict(rootError)) return directory;
+        if (rootError != 0 || (GetFileAttributesW(directory) & (uint)FileAttributes.ReparsePoint) != 0) return null;
+
+        var pending = new Stack<string>();
+        pending.Push(directory.TrimEnd('\\'));
+        while (pending.Count > 0)
+        {
+            string prefix = pending.Pop() + "\\";
+            FindData data;
+            IntPtr search = FindFirstFileW(prefix + "*", out data);
+            if (search == new IntPtr(-1)) continue;
+            try
+            {
+                do
+                {
+                    if (data.Name == "." || data.Name == "..") continue;
+                    string entry = prefix + data.Name;
+                    if (IsDirectorySharingConflict(GetDeleteAccessError(entry))) return entry;
+                    if ((data.Attributes & (FileAttributes.Directory | FileAttributes.ReparsePoint)) == FileAttributes.Directory)
+                        pending.Push(entry);
+                } while (FindNextFileW(search, out data));
+            }
+            finally
+            {
+                FindClose(search);
+            }
+        }
+        return null;
+    }
+
+    /// <summary>返回占用路径，以及当前登录会话中以该路径为工作目录的进程。</summary>
     private static int ReadDirectoryOwners(string directory)
     {
         if (!Path.IsPathRooted(directory)) return 1;
-        int error = GetDirectoryDeleteError(directory);
-        if (!IsDirectorySharingConflict(error) && error != 0) return 1;
-        if (error == 0)
+        string blockedPath = FindBlockingWorktreeEntry(directory);
+        if (blockedPath == null)
         {
+            if (GetDeleteAccessError(directory) != 0) return 1;
             Console.Write("{\"inUse\":false,\"processes\":[]}");
             return 0;
         }
 
-        string target = directory;
+        string target = blockedPath;
         if (target.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase))
             target = @"\\" + target.Substring(8);
         else if (target.StartsWith(@"\\?\", StringComparison.Ordinal))
@@ -146,13 +202,9 @@ internal static class WindowsEnvironment
                 catch (System.ComponentModel.Win32Exception) { }
             }
         }
-        error = GetDirectoryDeleteError(directory);
-        if (IsDirectorySharingConflict(error))
-            Console.Write("{\"inUse\":true,\"processes\":[" + string.Join(",", owners) + "]}");
-        else if (error == 0)
-            Console.Write("{\"inUse\":false,\"processes\":[]}");
-        else
-            return 1;
+        var result = new StringBuilder("{\"inUse\":true,\"blockedPath\":");
+        AppendString(result, target);
+        Console.Write(result.Append(",\"processes\":[").Append(string.Join(",", owners)).Append("]}"));
         return 0;
     }
 

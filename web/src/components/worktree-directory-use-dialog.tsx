@@ -60,6 +60,7 @@ export function WorktreeDirectoryUseDialog({ dir, onClose, findTerminalTab, onFo
     ...row, tabId: row.terminalId ? findTerminalTab(row.terminalId) : undefined,
   }));
   const showTaskManager = processes.some((row) => !row.tabId);
+  const blockedPath = result?.blockedPath || dir;
   const status = loading ? t("worktreeDirectoryUse.checking")
     : ready ? t("worktreeDirectoryUse.released")
     : result === null ? t("worktreeDirectoryUse.checkFailed")
@@ -73,8 +74,8 @@ export function WorktreeDirectoryUseDialog({ dir, onClose, findTerminalTab, onFo
           <DialogDescription id={statusId} aria-live="polite">{status}</DialogDescription>
         </DialogHeader>
         <div className="flex items-center gap-2 rounded-lg border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] py-2 pl-3 pr-2">
-          <span className="min-w-0 flex-1 break-all font-mono text-xs text-[var(--cf-text-secondary)]">{dir}</span>
-          <Button variant="ghost" size="xs" className="shrink-0" onClick={() => { void copy(dir); }}>
+          <span className="min-w-0 flex-1 break-all font-mono text-xs text-[var(--cf-text-secondary)]">{blockedPath}</span>
+          <Button variant="ghost" size="xs" className="shrink-0" onClick={() => { void copy(blockedPath); }}>
             {t("worktreeDirectoryUse.copyPath")}
           </Button>
         </div>

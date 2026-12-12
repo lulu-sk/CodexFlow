@@ -285,7 +285,7 @@
   "worktreeDeletePathUnavailable": "Could not confirm that the worktree directory was deleted. Check the drive connection, directory permissions, and original repository, then try again.",
   "worktreeDeleteManualCleanupTitle": "Directory could not be cleaned up automatically",
   "worktreeDeleteManualCleanupHint": "Review the remaining contents before deleting the directory manually.",
-  "worktreeDeleteManualCleanupDesc": "The worktree was detached, but the directory could not be fully removed:\n{path}",
+  "worktreeDeleteManualCleanupDesc": "The worktree was detached. The directory may still contain files:\n{path}",
   "gitActionFailedHint": "Handle conflicts/interrupted operations/hooks in an external Git tool, then retry.",
   "ctxOpenExternalGitTool": "Open in external Git tool",
   "ctxOpenGitTerminal": "Open in external terminal / Git Bash",

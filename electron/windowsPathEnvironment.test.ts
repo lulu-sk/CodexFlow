@@ -31,6 +31,9 @@ it("目录占用诊断区分有进程、已释放和无法检查", async () => {
   const processRow = { pid: 42, name: "node.exe" };
   mockPaths({ inUse: true, processes: [processRow, { pid: 0, name: "invalid.exe" }] });
   expect(await inspectWindowsDirectoryUseAsync(dir)).toEqual({ inUse: true, processes: [processRow] });
+  const blockedPath = dir + "\\nested\\open.txt";
+  mockPaths({ inUse: true, blockedPath, processes: [] });
+  expect(await inspectWindowsDirectoryUseAsync(dir)).toEqual({ inUse: true, blockedPath, processes: [] });
   mockPaths({ inUse: false, processes: [] });
   expect(await inspectWindowsDirectoryUseAsync(dir)).toEqual({ inUse: false, processes: [] });
   mockPaths({ unexpected: true });
