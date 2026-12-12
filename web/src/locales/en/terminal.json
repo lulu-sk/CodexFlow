@@ -1,6 +1,13 @@
 {
   "dirMissing": "Directory missing, unable to create console",
   "newConsole": "New Agent",
+  "admin": "Admin",
+  "adminTerminal": "Administrator terminal",
+  "adminAgent": "Administrator agent",
+  "asAdmin": "{action} as administrator",
+  "newTerminal": "New Terminal",
+  "newOptions": "More creation options",
+  "renameTab": "Rename Tab",
   "inputPlaceholder": "Type a message (paste images, @ search files, @/ search folders, drag & drop files).",
   "inputSendHint": {
     "ctrl_enter": "Ctrl+Enter to send, Enter for a new line.",

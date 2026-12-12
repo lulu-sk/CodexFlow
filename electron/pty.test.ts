@@ -51,12 +51,40 @@ vi.mock('./log.js', () => ({
   perfLogger: { log: vi.fn() },
 }));
 
+vi.mock("./adminTerminal.js", () => ({ spawnAdminPty: vi.fn() }));
+
+import { spawnAdminPty } from "./adminTerminal.js";
 import { PTYManager } from './pty';
 import * as pty from 'node-pty';
 import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
 import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
 
 describe('PTYManager', () => {
+  it("拒绝管理员请求时不启动普通终端，后续新建不继承权限", async () => {
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn).mockReset().mockReturnValue(createPtyStub() as any);
+    const elevated = vi.mocked(spawnAdminPty).mockReset().mockRejectedValueOnce(new Error("UAC_CANCELLED"));
+    await expect(manager.openWSLConsole({ terminal: "cmd", admin: true })).rejects.toThrow("UAC_CANCELLED");
+    await expect(manager.openWSLConsole({ terminal: "wsl", admin: true })).rejects.toThrow("local Windows");
+    expect(spawn).not.toHaveBeenCalled();
+    expect(elevated).toHaveBeenCalledTimes(1);
+    await manager.openWSLConsole({ terminal: "cmd" });
+    expect(spawn).toHaveBeenCalledTimes(1);
+  });
+
+  it("管理员终端沿用会话输入、尺寸与关闭流程", async () => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(spawnAdminPty).mockResolvedValueOnce(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", admin: true });
+    manager.write(id, "hello");
+    manager.resize(id, 90, 30);
+    manager.close(id);
+    expect(proc.write).toHaveBeenCalledWith("hello");
+    expect(proc.resize).toHaveBeenCalledWith(90, 30);
+    expect(proc.kill).toHaveBeenCalled();
+  });
+
   it.each<{ provider: string; version: 'win10' | 'win11'; env: Record<string, string> }>([
     { provider: 'Claude', version: 'win11', env: { CLAUDE_CODEXFLOW_PROVIDER_ID: 'claude' } },
     { provider: 'Codex', version: 'win10', env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
@@ -206,6 +234,8 @@ describe('PTYManager', () => {
     return {
       onData: vi.fn(),
       onExit: vi.fn(),
+      resize: vi.fn(),
+      kill: vi.fn(),
       write: vi.fn(),
       pause: vi.fn(),
       resume: vi.fn(),

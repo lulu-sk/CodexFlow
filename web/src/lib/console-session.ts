@@ -14,6 +14,7 @@ const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
 const CONSOLE_SESSION_VERSION = 1 as const;
 
 export type PersistedConsoleTab = {
+  admin?: boolean;
   id: string;
   name: string;
   /** 手动名称始终优先；旧快照缺失来源时保守保留。 */
@@ -150,7 +151,7 @@ function normalizeTabsByProject(input: unknown): Record<string, PersistedConsole
       const createdAtNum = Number(obj.createdAt);
       const createdAt = Number.isFinite(createdAtNum) ? createdAtNum : Date.now();
       const nameSource = ["default", "agent", "history", "manual"].includes(obj.nameSource) ? obj.nameSource : undefined;
-      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, createdAt });
+      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, createdAt, admin: obj.admin === true || undefined });
     }
     out[projectId] = tabs;
   }

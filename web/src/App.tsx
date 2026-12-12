@@ -6,6 +6,7 @@ import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/hist
 import { IndexedHistoryBodyProvider, IndexedHistoryRow } from "@/features/history/indexed-history-body";
 import { HistoryContentLoading } from "@/features/history/history-content-loading";
 import { AppSidebarColumn } from "@/components/app-sidebar-column";
+import { ActionPair, AdminMark, canElevate, ResumeActions, TerminalMenu } from "@/components/terminal-actions";
 import { HistoryRenameDialog } from "@/components/history/history-rename-dialog";
 import { readHistoryReadingAnchor, saveHistoryReadingAnchor } from "@/features/history/reading-anchor";
 import { HistoryDiffStateProvider } from "@/features/history/history-diff-state";
@@ -1885,6 +1886,7 @@ export default function CodexFlowManagerUI() {
         kind: tab.kind === "git" ? "git" : "terminal",
         providerId: tab.providerId,
         windowId: resolveTabWindowId(tab),
+        admin: tab.admin,
         historySessionId: tab.historySessionId,
         createdAt: tab.createdAt,
         logs: [],
@@ -2304,6 +2306,7 @@ export default function CodexFlowManagerUI() {
             kind: tab.kind === "git" ? "git" : "terminal",
             providerId: tab.providerId,
             windowId: resolveTabWindowId(tab),
+            admin: tab.admin,
             historySessionId: tab.historySessionId,
             createdAt: tab.createdAt,
             logs: [],
@@ -2350,6 +2353,7 @@ export default function CodexFlowManagerUI() {
               kind: tab.kind === "git" ? "git" : "terminal",
               providerId: tab.providerId,
               windowId: resolveTabWindowId(tab),
+              admin: tab.admin,
               historySessionId: tab.historySessionId,
               createdAt: tab.createdAt,
               logs: [],
@@ -4600,6 +4604,12 @@ export default function CodexFlowManagerUI() {
           {t("terminal:tabActions", "标签页操作") as string}
         </div>
         <div className="px-1.5 pb-1.5">
+          {currentTab && (
+            <button className={menuItemClass} onClick={() => { close("rename-tab"); startEditTab(currentTab.id, currentTab.name); }}>
+              <FilePenLine className="h-4 w-4 text-[var(--cf-text-muted)]" />
+              {t("terminal:renameTab")}
+            </button>
+          )}
           {canDetach ? (
             <button className={menuItemClass} onClick={() => { void detachTabToNewWindow(tabId!); close("detach-tab"); }}>
               <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" />
@@ -9377,7 +9387,7 @@ export default function CodexFlowManagerUI() {
   }, [upsertProjectInList]);
 
   /** 先显示项目终端标签，再异步启动引擎；不在点击路径等待诊断日志。 */
-  async function openConsoleForProject(project: Project) {
+  async function openConsoleForProject(project: Project, admin = false) {
     if (!project) return;
     const providerId = activeProviderId;
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
@@ -9387,6 +9397,7 @@ export default function CodexFlowManagerUI() {
     const tab: ConsoleTab = {
       id: uid(),
       name: String(tabName),
+      admin,
       nameSource: "default",
       providerId,
       windowId: currentWindowId,
@@ -9394,21 +9405,26 @@ export default function CodexFlowManagerUI() {
       createdAt: Date.now(),
     };
     let ptyId: string | undefined;
-    registerTabProject(tab.id, project.id);
-    const nextTabsByProject = {
-      ...tabsByProjectRef.current,
-      [project.id]: [...(tabsByProjectRef.current[project.id] || []), tab],
-    };
-    tabsByProjectRef.current = nextTabsByProject;
-    setTabsByProject(nextTabsByProject);
-    setActiveTab(tab.id, { projectId: project.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
-    try { setCenterMode('console', project.id); } catch {}
+    /** 普通标签立即展示，管理员标签等系统授权成功后再加入。 */
+    function showTab() {
+      registerTabProject(tab.id, project.id);
+      const nextTabsByProject = {
+        ...tabsByProjectRef.current,
+        [project.id]: [...(tabsByProjectRef.current[project.id] || []), tab],
+      };
+      tabsByProjectRef.current = nextTabsByProject;
+      setTabsByProject(nextTabsByProject);
+      setActiveTab(tab.id, { projectId: project.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
+      try { setCenterMode('console', project.id); } catch {}
+    }
+    if (!admin) showTab();
 
     try {
       uiLog(`openNewConsole start project=${project.name}`);
       const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, env, startupCmd);
-      if (!tabProjectRef.current[tab.id]) return;
+      if (!admin && !tabProjectRef.current[tab.id]) return;
       const openRes = await window.host.pty.openWSLConsole({
+        admin,
         terminal: env.terminal,
         distro: env.distro,
         wslPath: project.wslPath,
@@ -9418,6 +9434,7 @@ export default function CodexFlowManagerUI() {
         startupCmd,
         env: launchEnv.env,
       });
+      if (admin && projectsRef.current.some(item => item.id === project.id)) showTab();
       if (!tabProjectRef.current[tab.id]) {
         window.host.pty.close(openRes.id);
         return;
@@ -9444,9 +9461,10 @@ export default function CodexFlowManagerUI() {
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
       ptyId = openRes.id;
     } catch (e) {
-      if (!tabProjectRef.current[tab.id]) return;
+      if (e instanceof Error && e.message === "UAC_CANCELLED") return;
+      if (!admin && !tabProjectRef.current[tab.id]) return;
       console.error('Failed to open PTY for project', e);
-      closeTab(tab.id, project.id);
+      if (!admin) closeTab(tab.id, project.id);
       alert(String(t('terminal:openFailed', { error: String((e as any)?.message || e) })));
       return;
     }
@@ -9507,8 +9525,8 @@ export default function CodexFlowManagerUI() {
   }, [tm]);
 
   /** 在当前项目新建终端，沿用打开项目时的同一条启动路径。 */
-  function openNewConsole() {
-    if (selectedProject) return openConsoleForProject(selectedProject);
+  function openNewConsole(admin: boolean) {
+    if (selectedProject) return openConsoleForProject(selectedProject, admin);
   }
 
   /**
@@ -14332,15 +14350,7 @@ export default function CodexFlowManagerUI() {
                   <Badge variant="outline" className="mx-2">{t('terminal:dirMissing')}</Badge>
                 ) : (
                   <div className="px-1">
-                    <Button
-                      size="sm"
-                      variant="default"
-                      className="h-[25px] px-2.5 gap-1.5 text-sm font-apple-medium shadow-apple hover:shadow-apple-md transition-all duration-apple opacity-90 hover:opacity-100"
-                      onClick={openNewConsole}
-                    >
-                      <Plus className="h-3.5 w-3.5" />
-                      <span>{t('terminal:newConsole')}</span>
-                    </Button>
+                    <TerminalMenu empty={!tabs.length} terminalOnly={activeProviderId === "terminal"} shell={getProviderEnv(activeProviderId).terminal} open={openNewConsole}/>
                   </div>
                 )}
               </>
@@ -14364,6 +14374,7 @@ export default function CodexFlowManagerUI() {
                   )}
                   data-state={isActiveTab ? 'active' : 'inactive'}
                   data-cf-tab-id={tab.id}
+                  style={tab.admin ? { minWidth: 84 } : undefined}
                   onClickCapture={(e) => {
                     if (Date.now() < tabPointerClickSuppressUntilRef.current) {
                       e.preventDefault();
@@ -14411,7 +14422,7 @@ export default function CodexFlowManagerUI() {
                         autoFocus
                         onMouseDown={(e) => { e.stopPropagation(); }}
                         style={{ width: renameWidth ? `${renameWidth}px` : undefined }}
-                        className="bg-transparent outline-none text-xs"
+                        className="min-w-0 bg-transparent outline-none text-xs"
                         value={renameDraft}
                         onChange={(e) => setRenameDraft(e.target.value)}
                         onBlur={() => {
@@ -14438,6 +14449,7 @@ export default function CodexFlowManagerUI() {
                     ) : (
                       <span className="flex min-w-0 flex-1 items-center gap-1">
                         <span id={`tab-label-${tab.id}`} className="truncate max-w-[8rem]">{tab.name}</span>
+                        {tab.admin && <AdminMark/>}
                         {isWorking ? (
                           <span
                             className="cf-project-child-indicator-working ml-0.5 inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cf-accent)] ring-1 ring-white/10 dark:ring-slate-900 shadow-sm"
@@ -14471,9 +14483,7 @@ export default function CodexFlowManagerUI() {
                 {/* Tabs 区右侧的紧凑新建按钮 */}
                 {!isDetachedTabWindow ? (
                   <div className="flex shrink-0 items-center pl-2">
-                    <Button variant="default" size="icon" className="p-0" onClick={openNewConsole} title={t('terminal:newConsole') as string} style={{ height: 24, width: 24, borderRadius: 12, padding: 0 }}>
-                      <Plus className="h-4 w-4" />
-                    </Button>
+                    <TerminalMenu empty={!tabs.length} terminalOnly={activeProviderId === "terminal"} shell={getProviderEnv(activeProviderId).terminal} open={openNewConsole}/>
                   </div>
                 ) : null}
               </>
@@ -14540,6 +14550,7 @@ export default function CodexFlowManagerUI() {
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
             const inputStatusBar = renderAgentTurnClock(tab.id, "mb-0.5 px-1", tab.historySessionId);
+            const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
             const tabExecEnv = getTabExecEnv(tab.id, tab.providerId);
 
@@ -14606,6 +14617,7 @@ export default function CodexFlowManagerUI() {
                               draftInputClassName="flex-1 min-h-[18rem]"
                             />
                             <div className="pointer-events-auto absolute right-2 bottom-2 flex flex-row gap-2">
+                              {adminMark}
                               {scheduleButton}
                               <Button
                                 size="icon"
@@ -14664,6 +14676,7 @@ export default function CodexFlowManagerUI() {
                       />
 
                       <div className="absolute right-2 bottom-2 flex flex-row gap-2">
+                        {adminMark}
                         {scheduleButton}
                         <Button
                           size="icon"
@@ -14836,7 +14849,7 @@ export default function CodexFlowManagerUI() {
 	  /**
 	   * 执行“继续对话”。注意：执行环境必须由调用方显式传入（通常来自会话所属 Provider 的记忆环境）。
 	   */
-	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project): Promise<'ok' | 'blocked-directory' | 'error'> => {
+	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project, admin: boolean): Promise<'ok' | 'blocked-directory' | 'cancelled' | 'error'> => {
 	    try {
 	      if (!filePath || !targetProject) return 'error';
         const requestedExecEnv: Required<ProviderEnv> = {
@@ -14875,6 +14888,7 @@ export default function CodexFlowManagerUI() {
         const tab: ConsoleTab = {
           id: uid(),
           name: buildConsoleTabNameForEnv(visibleExecEnv, targetProject.id),
+          admin,
           nameSource: "default",
           providerId,
           windowId: currentWindowId,
@@ -14889,6 +14903,7 @@ export default function CodexFlowManagerUI() {
 	        try {
           const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, visibleExecEnv, startupCmd);
           const openRes = await window.host.pty.openWSLConsole({
+            admin,
             terminal: visibleExecEnv.terminal as any,
             distro: visibleExecEnv.distro,
             wslPath: targetProject.wslPath,
@@ -14915,6 +14930,7 @@ export default function CodexFlowManagerUI() {
           geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
           ptyId = openRes.id;
         } catch (err) {
+          if (err instanceof Error && err.message === "UAC_CANCELLED") return "cancelled";
           console.warn('executeResume failed', err);
           alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
           return 'error';
@@ -14956,7 +14972,8 @@ export default function CodexFlowManagerUI() {
         markProjectUsed(targetProject.id);
         return 'ok';
 	      }
-	      const res: any = await (window.host.utils as any).openExternalConsole({
+        const res = await window.host.utils.openExternalConsole({
+          admin,
 	        terminal: visibleExecEnv.terminal,
 	        wslPath: targetProject.wslPath,
 	        winPath: targetProject.winPath,
@@ -14965,7 +14982,8 @@ export default function CodexFlowManagerUI() {
 	        title: getProviderLabel(providerId),
 	        providerId,
 	      });
-	      if (!(res && res.ok)) throw new Error(res?.error || 'failed');
+        if (res.error === "UAC_CANCELLED") return "cancelled";
+        if (!res.ok) throw new Error(res.error || "failed");
       return 'ok';
     } catch (err) {
       console.warn('executeResume failed', err);
@@ -14977,10 +14995,10 @@ export default function CodexFlowManagerUI() {
     }
 	  };
 
-	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
+	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { admin?: boolean; skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'cancelled' | 'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
 	    const filePath = session.filePath;
 	    if (!filePath) return 'error';
-      const resumeRequestKey = `${mode}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
+      const resumeRequestKey = `${mode}:${!!options?.admin}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
       if (pendingResumeRequestKeysRef.current.has(resumeRequestKey))
         return 'ok';
       pendingResumeRequestKeysRef.current.add(resumeRequestKey);
@@ -15003,7 +15021,7 @@ export default function CodexFlowManagerUI() {
 	    }
 	    const needPrompt = !options?.forceLegacyCli && !options?.skipPrompt && isLegacy;
 	    if (needPrompt) {
-	      setLegacyResumePrompt({ session, mode });
+	      setLegacyResumePrompt({ session, mode, admin: options?.admin });
 	      return 'prompt';
 		    }
 	      const { project, projectMatch } = await resolveHistoryActionTargetAsync(filePath, session, {
@@ -15017,13 +15035,22 @@ export default function CodexFlowManagerUI() {
 	        alert(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
 	        return 'error';
 	      }
-	      if (projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
+	      if (projectMatch && !options?.admin) syncHistoryTargetProjectSelection(project, projectMatch);
 	    const useLegacy = !!options?.forceLegacyCli || isLegacy;
-	    return await executeResume(session, filePath, mode, env, useLegacy, project);
+      const status = await executeResume(session, filePath, mode, env, useLegacy, project, !!options?.admin);
+      if (status === "ok" && projectMatch && options?.admin) syncHistoryTargetProjectSelection(project, projectMatch);
+      return status;
       } finally {
         pendingResumeRequestKeysRef.current.delete(resumeRequestKey);
       }
 	  };
+
+  /** 右键与详情共用同一条继续会话流程。 */
+  async function resumeHistory(session: HistorySession, external: boolean, admin: boolean) {
+    const status = await requestResume(session, external ? "external" : "internal", { admin });
+    if (external && status === "error")
+      setBlockingNotice({ type: "external-console", env: resolveResumeShellLabel(session) });
+  }
 
   const cancelLegacyResume = () => {
     if (legacyResumeLoading) return;
@@ -15035,7 +15062,7 @@ export default function CodexFlowManagerUI() {
     const payload = legacyResumePrompt;
     setLegacyResumeLoading(true);
     try {
-      const status = await requestResume(payload.session, payload.mode, { skipPrompt: true, forceLegacyCli: true });
+      const status = await requestResume(payload.session, payload.mode, { admin: payload.admin, skipPrompt: true, forceLegacyCli: true });
       if (status === 'blocked-shell') return;
 	      if (status === 'error') {
 	        if (payload.mode === 'external') {
@@ -15820,17 +15847,7 @@ export default function CodexFlowManagerUI() {
                       dumpOverlayDiagnostics('onBack.afterFocus');
                     });
                   } catch {}
-	                }} onResume={(session) => requestResume(session, 'internal')} getResumeShellLabel={resolveResumeShellLabel} onResumeExternal={async (session) => {
-	                  try {
-	                    const status = await requestResume(session, 'external');
-	                    if (status === 'error') {
-	                      const env = resolveResumeShellLabel(session);
-	                      setBlockingNotice({ type: 'external-console', env });
-	                    }
-	                  } catch (e) {
-	                    console.warn('resume external panel failed', e);
-                  }
-                    }} />
+                    }} onResume={resumeHistory} getResumeShellLabel={resolveResumeShellLabel} />
                       </div>
                     </div>
                   )}
@@ -15861,45 +15878,15 @@ export default function CodexFlowManagerUI() {
           <div
             ref={historyCtxMenuRef}
             className="absolute z-50 min-w-[160px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple shadow-apple-lg p-1.5 text-sm text-[var(--cf-text-primary)] dark:shadow-apple-dark-lg"
-            style={{ left: historyCtxMenu.x, top: historyCtxMenu.y }}
+            style={{ left: historyCtxMenu.x, top: historyCtxMenu.y, maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
             onClick={(e) => e.stopPropagation()}
           >
             {historyCtxMenu.item?.filePath ? (
               <>
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={async () => {
-                    const it = historyCtxMenu.item;
-                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
-                    if (!it?.filePath) return;
-                    try {
-                      await requestResume(it, 'internal');
-                    } catch (err) {
-                      console.warn('resume session failed', err);
-                    }
-                  }}
-                >
-                  <Play aria-hidden="true" className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:continueConversation')}
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={async () => {
-                    const it = historyCtxMenu.item;
-                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
-                    if (!it?.filePath) return;
-                    try {
-	                      const status = await requestResume(it, 'external');
-	                      if (status === 'error') {
-	                        const env = resolveResumeShellLabel(it);
-	                        setBlockingNotice({ type: 'external-console', env });
-	                      }
-	                    } catch (e) {
-	                      console.warn('resume external failed', e);
-                    }
-                  }}
-	                >
-	                  <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:continueExternalWith', { env: resolveResumeShellLabel(historyCtxMenu.item) })}
-	                </button>
+                <ResumeActions env={resolveResumeShellLabel(historyCtxMenu.item)} resume={(external, admin) => {
+                  setHistoryCtxMenu(m => ({ ...m, show: false }));
+                  if (historyCtxMenu.item) void resumeHistory(historyCtxMenu.item, external, admin);
+                }}/>
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={async () => {
@@ -16063,20 +16050,45 @@ export default function CodexFlowManagerUI() {
                 <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("projects:ctxOpenExternalGitTool", "在外部 Git 工具中打开") as string}
               </button>
             );
+            const shell = toShellLabel(getProviderEnv(activeProviderId).terminal);
+            const provider = getProviderLabel(activeProviderId);
+            const customTerminal = !!gitWorktreeTerminalCommand.trim();
             menuItems.push(
-              <button
-                key="open-git-terminal"
-                disabled={!dirExists}
-                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast ${dirRequiredBtnCls}`}
-                onClick={async () => {
-                  if (proj) {
-                    try { await (window as any).host?.gitWorktree?.openTerminal?.(proj.winPath); } catch {}
+              <ActionPair key="open-git-terminal" disabled={!dirExists}
+                label={customTerminal ? t("projects:openTerminalShort") : t("projects:ctxOpenGitTerminal")}
+                shortLabel={t("projects:openTerminalShort")} env={customTerminal ? undefined : "Git Bash"}
+                allowAdmin={!customTerminal && canElevate("cmd")}
+                run={async admin => {
+                  setProjectCtxMenu(m => ({ ...m, show: false, project: null }));
+                  if (!proj) return;
+                  const result = await window.host.gitWorktree?.openTerminal(proj.winPath, admin).catch(() => undefined);
+                  if (!result?.ok && result?.error !== "UAC_CANCELLED") alert(t("projects:cannotOpenExternalConsole"));
+                }}>
+                <TerminalSquare size={16}/>
+              </ActionPair>,
+              <ActionPair key="open-external" disabled={!dirExists} allowAdmin={canElevate(shell)}
+                label={t("projects:ctxOpenExternalConsoleWith", { env: shell, provider })}
+                shortLabel={t("projects:openProviderShort", { provider })} env={shell}
+                run={async admin => {
+                  setProjectCtxMenu(m => ({ ...m, show: false, project: null }));
+                  if (!proj) return;
+                  try {
+                    const prepared = await prepareProviderLaunch({
+                      providerId: activeProviderId, requestedEnv: getProviderEnv(activeProviderId),
+                      persist: true, notifyEnvFallback: true, source: "projectExternal",
+                    });
+                    if (!prepared.ok) return;
+                    const res = await window.host.utils.openExternalConsole({
+                      admin, terminal: prepared.env.terminal, wslPath: proj.wslPath, winPath: proj.winPath,
+                      distro: prepared.env.distro, startupCmd: prepared.startupCmd, title: provider, providerId: activeProviderId,
+                    });
+                    if (!res.ok && res.error !== "UAC_CANCELLED") throw new Error(res.error);
+                  } catch {
+                    setBlockingNotice({ type: "external-console", env: shell });
                   }
-                  setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
-                }}
-              >
-                <TerminalSquare className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("projects:ctxOpenGitTerminal", "在外部终端 / Git Bash 打开") as string}
-              </button>
+                }}>
+                <ExternalLink size={16}/>
+              </ActionPair>
             );
             menuItems.push(
               <button
@@ -16091,44 +16103,6 @@ export default function CodexFlowManagerUI() {
                 <SettingsIcon className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("projects:ctxWorktreePostSetup", "工作区保留项设置") as string}
               </button>
             );
-            menuItems.push(
-              <button
-                key="open-external"
-                disabled={!dirExists}
-                className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast ${dirRequiredBtnCls}`}
-                onClick={async () => {
-	                  if (proj) {
-	                    try {
-	                      const requestedEnv = getProviderEnv(activeProviderId);
-	                      const prepared = await prepareProviderLaunch({
-	                        providerId: activeProviderId,
-	                        requestedEnv,
-	                        persist: true,
-	                        notifyEnvFallback: true,
-	                        source: "projectExternal",
-	                      });
-	                      if (!prepared.ok) return;
-	                      const res: any = await (window.host.utils as any).openExternalConsole({
-	                        terminal: prepared.env.terminal,
-	                        wslPath: proj.wslPath,
-	                        winPath: proj.winPath,
-	                        distro: prepared.env.distro,
-	                        startupCmd: prepared.startupCmd,
-	                        title: getProviderLabel(activeProviderId),
-	                        providerId: activeProviderId,
-	                      });
-	                      if (!(res && res.ok)) throw new Error(res?.error || 'failed');
-	                    } catch (e) {
-	                      const envLabel = toShellLabel(getProviderEnv(activeProviderId).terminal as any);
-	                      setBlockingNotice({ type: 'external-console', env: envLabel });
-	                    }
-	                  }
-	                  setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
-	                }}
-	              >
-	                <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('projects:ctxOpenExternalConsoleWith', { env: toShellLabel(getProviderEnv(activeProviderId).terminal as any), provider: getProviderLabel(activeProviderId) })}
-	              </button>
-	            );
             if (proj && projectCtxRuleEntries.length > 0) {
               menuItems.push(
                 <div
@@ -19642,6 +19616,7 @@ function serializeConsoleTabsByProject(
       kind: tab.kind === "git" ? "git" : "terminal",
       providerId: tab.providerId,
       windowId: resolveTabWindowId(tab),
+      admin: tab.admin,
       historySessionId: tab.historySessionId,
       createdAt: tab.createdAt,
     }));
@@ -19710,7 +19685,7 @@ function mergeHistoryTypeFilterSelection(current: Record<string, boolean>, defau
   return next;
 }
 
-function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDetailRefreshNonce, projectWinPath, onOpenGit, layoutMode, canSplitLayout, onLayoutModeChange, scrollStateKey, scrollProgress, onScrollProgressChange, scrollToBottomRequest, onScrollToBottomRequestHandled, onBack, onResume, onResumeExternal, getResumeShellLabel }: {
+function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDetailRefreshNonce, projectWinPath, onOpenGit, layoutMode, canSplitLayout, onLayoutModeChange, scrollStateKey, scrollProgress, onScrollProgressChange, scrollToBottomRequest, onScrollToBottomRequestHandled, onBack, onResume, getResumeShellLabel }: {
   sessions: HistorySession[];
   selectedHistoryId: string | null;
   searchRequest?: { sessionId: string; query: string } | null;
@@ -19726,8 +19701,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   scrollToBottomRequest: HistoryDetailBottomRequest | null;
   onScrollToBottomRequestHandled: (requestId: number) => void;
   onBack?: () => void;
-  onResume?: (session: HistorySession) => void;
-  onResumeExternal?: (session: HistorySession) => void;
+  onResume: (session: HistorySession, external: boolean, admin: boolean) => void;
   getResumeShellLabel: (session: HistorySession) => ShellLabel;
 }) {
   const { t } = useTranslation(['history', 'common']);
@@ -20852,7 +20826,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   return (
     <>
-      <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_1fr] overflow-hidden">
+      <div data-split={layoutMode === "split"} className="cf-history-detail grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_1fr] overflow-hidden">
       {/* 紧凑的标题栏 - 减少垂直间距 */}
       <div className="flex min-w-0 flex-nowrap items-center justify-between gap-2 border-b border-[var(--cf-border)] px-3 py-1.5">
         <div className="flex min-w-0 items-center gap-2 text-sm">
@@ -20861,7 +20835,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
             {layoutMode === "split"
               ? <ChevronRight className="h-4 w-4 shrink-0" />
               : <ChevronLeft className="h-4 w-4 shrink-0" />}
-            <span className="truncate">{t('history:detailTitle')}</span>
+            <span className="truncate cf-history-heading">{t('history:detailTitle')}</span>
           </button>
         </div>
         <div className={cn(
@@ -20879,37 +20853,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
           >
             {layoutMode === "split" ? <Maximize2 className="h-4 w-4" /> : <Columns2 className="h-4 w-4" />}
           </Button>
-          {detailSession?.filePath ? (
-            <>
-              <Button
-                size={layoutMode === "split" ? "icon-sm" : "sm"}
-                variant="secondary"
-                className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
-                title={t('history:continueConversation') as string}
-                aria-label={t('history:continueConversation') as string}
-                onClick={() => onResume?.(detailSession)}
-              >
-                <Play aria-hidden="true" className="h-4 w-4" />
-                {layoutMode === "split" ? null : t('history:continueConversation')}
-              </Button>
-              <Button
-                size={layoutMode === "split" ? "icon-sm" : "sm"}
-                variant="secondary"
-                className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
-                title={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) }) as string}
-                aria-label={t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) }) as string}
-                onClick={() => onResumeExternal?.(detailSession)}
-              >
-                {layoutMode === "split"
-                  ? <ExternalLink className="h-4 w-4" />
-                  : t('history:continueExternalWith', { env: getResumeShellLabel(detailSession) })}
-              </Button>
-            </>
-          ) : null}
+          {detailSession?.filePath && <TerminalMenu split={layoutMode === "split"} env={getResumeShellLabel(detailSession)}
+            resume={(external, admin) => onResume(detailSession, external, admin)}/>}
           <Button
             size={layoutMode === "split" ? "icon-sm" : "sm"}
             variant="secondary"
-            className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
+            className="cf-history-utility"
             title={t('history:copyAll') as string}
             aria-label={t('history:copyAll') as string}
             disabled={useIndexedHistory && (!indexedSource.snapshot || !!indexedSource.snapshot.staleReason)}
@@ -20919,12 +20868,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
               try { await window.host.utils.copyText(text); } catch { try { await navigator.clipboard.writeText(text); } catch {} }
             }}
           >
-            {layoutMode === "split" ? <CopyIcon className="h-4 w-4" /> : t('history:copyAll')}
+            <CopyIcon size={16}/><span>{t("history:copyAll")}</span>
           </Button>
           <Button
             size={layoutMode === "split" ? "icon-sm" : "sm"}
             variant="secondary"
-            className={layoutMode === "split" ? "h-7 w-7 shrink-0" : undefined}
+            className="cf-history-utility"
             title={t('history:export') as string}
             aria-label={t('history:export') as string}
             disabled={useIndexedHistory && (!indexedSource.snapshot || !!indexedSource.snapshot.staleReason)}
@@ -20934,7 +20883,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
               try { await window.host.utils.saveText(text, `${selectedHistoryId || 'history'}.txt`); } catch {}
             }}
           >
-            {layoutMode === "split" ? <Download className="h-4 w-4" /> : t('history:export')}
+            <Download size={16}/><span>{t("history:export")}</span>
           </Button>
         </div>
       </div>

@@ -109,6 +109,8 @@
   "deleteFailed": "删除失败：{error}",
   "cannotDelete": "无法删除：{error}",
   "continueConversation": "继续对话",
+  "continueExternalShort": "外部继续",
+  "resumeOptions": "更多继续方式",
   "continueExternal": "继续对话（外部控制台）",
   "continueExternalWith": "继续对话（外部{env}控制台）",
   "resumeShellMismatchTitle": "终端模式不匹配",

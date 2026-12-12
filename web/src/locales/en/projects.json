@@ -289,6 +289,8 @@
   "gitActionFailedHint": "Handle conflicts/interrupted operations/hooks in an external Git tool, then retry.",
   "ctxOpenExternalGitTool": "Open in external Git tool",
   "ctxOpenGitTerminal": "Open in external terminal / Git Bash",
+  "openTerminalShort": "External terminal",
+  "openProviderShort": "External {provider}",
   "gitOpenFolder": "Open folder",
   "gitOpenExternalTool": "Open external Git tool",
   "gitOpenExternalOrTerminal": "Open external Git tool/terminal",
