@@ -5,7 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { execGitAsync } from "../git/exec";
 import { uncToWsl } from "../wsl";
-import type { HistoryPathRequest, HistoryPathResult, HistoryPathTarget } from "./contracts";
+import { isHistoryDrivePath, type HistoryPathRequest, type HistoryPathResult, type HistoryPathTarget } from "./contracts";
 
 type HistoryPathOptions = {
   /** 批量列出会话工具记录中的同名路径。 */
@@ -18,7 +18,7 @@ type HistoryPathOptions = {
 const GIT_PATHSPEC_BUDGET = 16_000;
 
 /**
- * 查找历史正文中的相对引用，只返回唯一且仍存在的文件或目录。
+ * 查找历史正文中的路径，只返回唯一且仍存在的文件或目录。
  * 会话目录、同条回复里的目录和工具记录共同给出候选，候选不止一个时放弃，避免打开错文件。
  * Git 按已跟踪文件后缀查找由调用方单独请求，避免拖住已确认的链接。
  */
@@ -54,29 +54,50 @@ export async function resolveHistoryRelativePaths(base: string, items: HistoryPa
     await findTrackedFiles(base, items, results, check, options.gitPath);
     return results.map((target) => target ?? null);
   }
+  /** 绝对引用只认原址，不跟随重定向到其他位置的链接。 */
+  const checkExact = async (file: string, directoryOnly: boolean) => {
+    const target = await check(file, directoryOnly);
+    return target && path.win32.normalize(target.path).toLowerCase() === path.win32.normalize(file).toLowerCase() ? target : undefined;
+  };
   const localChecks = Promise.all(items.map(async (item) => {
     const relative = item.path.replace(/[\\/]+$/, "");
     const directoryOnly = relative !== item.path;
-    const hints = item.hints.filter((hint) => hint !== item.path);
+    if (isHistoryDrivePath(item.path)) {
+      const target = await checkExact(relative, directoryOnly);
+      return target ? [target] : null;
+    }
+    const hints = item.hints.filter((hint) => hint !== item.path && !isHistoryDrivePath(hint));
     const local = await Promise.all([relative, ...hints.map((hint) => path.join(hint, relative))].map((target) => check(path.join(base, target), directoryOnly)));
+    // 明确给出绝对目录后列出的文件名，必须在给出的目录中命中，不能退回其他同名文件。
+    const folders = !/[\\/]/.test(relative) && !directoryOnly ? item.hints.filter(isHistoryDrivePath) : [];
+    if (folders.length) {
+      const children = await Promise.all(folders.map((folder) => checkExact(path.win32.join(folder, relative), false)));
+      if (!children.some(Boolean)) return null;
+      local.push(...children);
+    }
     // 正文先给总目录、再列子目录时，只写文件名也能落到子目录里。
     if (!local.some(Boolean) && !/[\\/]/.test(relative) && hints.length <= 4)
       local.push(...await Promise.all(hints.flatMap((parent, i) => hints.slice(i + 1).map((child) => check(path.join(base, parent, child, relative), directoryOnly)))));
     return local;
   }));
-  const recordedChecks = options.findRecorded?.(items.map((item) => item.path)).then((recorded) => Promise.all(
-    items.map((item, index) => Promise.all((recorded[index] || []).map((target) => check(target, /[\\/]$/.test(item.path))))),
-  ));
+  const relativeItems = items.filter((item) => !isHistoryDrivePath(item.path));
+  const recordedChecks = relativeItems.length ? options.findRecorded?.(relativeItems.map((item) => item.path)).then(async (recorded) => {
+    const matches = await Promise.all(relativeItems.map((item, index) =>
+      Promise.all((recorded[index] || []).map((target) => check(target, /[\\/]$/.test(item.path))))));
+    return new Map(relativeItems.map((item, index) => [item, matches[index]]));
+  }) : undefined;
   const [local, recorded] = await Promise.all([localChecks, recordedChecks]);
   return items.map((item, index) => {
-    const target = unique([...local[index], ...(recorded?.[index] || [])]);
+    const candidates = local[index];
+    if (!candidates) return null;
+    const target = unique([...candidates, ...(recorded?.get(item) || [])]);
     return target === undefined && !canFindTrackedPath(base, item.path) ? null : target;
   });
 }
 
 /** 只在本地仓库里模糊查找带扩展名的文件。 */
 function canFindTrackedPath(base: string, relativePath: string): boolean {
-  return !/^[\\/]{2}/.test(base) && /\.[a-z][a-z0-9]*$/i.test(relativePath);
+  return !/^[\\/]{2}/.test(base) && !isHistoryDrivePath(relativePath) && /\.[a-z][a-z0-9]*$/i.test(relativePath);
 }
 
 /** 其他来源都没有候选时，在会话所在仓库按路径后缀查找唯一的已跟踪文件。 */

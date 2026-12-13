@@ -7,6 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execGitAsync } from "../git/exec";
 import { resolveHistoryRelativePaths } from "./relative-paths";
+import { isHistoryLookupPath } from "./contracts";
 
 let root = "";
 let project = "";
@@ -34,6 +35,40 @@ afterEach(async () => {
 });
 
 describe("历史相对引用查找", () => {
+  it("自动查找拒绝网络、设备、父目录、数据流和会被系统截短的路径", () => {
+    expect(isHistoryLookupPath("C:\\workspace\\输出 1\\")).toBe(true);
+    for (const input of ["\\\\server\\share\\x", "//server/share", "C:folder", "C:/../a", "C:/bad./a", "C:/nul.txt", "C:/aux", "C:/x:y", "C:/a*", "file:///C:/src", "../file", null])
+      expect(isHistoryLookupPath(input)).toBe(false);
+  });
+
+  it("盘符目标只查原址，明确的目录有重名或已失效时不能改开别处的文件", async () => {
+    const dir = "C:\\workspace\\产物 1";
+    const apk = dir + "\\demo.apk";
+    const other = "C:\\workspace\\other";
+    const disk = new Map([[dir, true], [apk, false], [other + "\\demo.apk", false], [dir + "\\link", true]]);
+    const stat = fs.stat.bind(fs);
+    const realpath = fs.realpath.bind(fs);
+    vi.spyOn(fs, "stat").mockImplementation(async (file) => disk.has(String(file))
+      ? { isFile: () => !disk.get(String(file)), isDirectory: () => !!disk.get(String(file)) } as Awaited<ReturnType<typeof fs.stat>>
+      : stat(file));
+    vi.spyOn(fs, "realpath").mockImplementation(async (file) => disk.has(String(file))
+      ? String(file) === dir + "\\link" ? other : String(file) : realpath(file));
+    const findRecorded = vi.fn(async (items: string[]) => items.map(() => []));
+    const result = await resolveHistoryRelativePaths(project, [
+      { path: dir + "\\", hints: [] },
+      { path: apk, hints: [] },
+      { path: dir + "\\missing.md", hints: [] },
+      { path: dir + "\\link", hints: [] },
+      { path: "demo.apk", hints: [dir + "\\"] },
+      { path: "demo.apk", hints: [dir + "\\", other + "\\"] },
+    ], { findRecorded });
+    expect(result.map((target) => target === undefined ? "待查" : target?.path ?? null)).toEqual([dir, apk, null, null, apk, null]);
+    expect(findRecorded).toHaveBeenCalledWith(["demo.apk", "demo.apk"]);
+    await touch(project, "demo.apk");
+    expect(await resolveHistoryRelativePaths(project, [{ path: "demo.apk", hints: [dir + "\\"] }])).toEqual([null]);
+    expect(await resolveHistoryRelativePaths(project, [{ path: "demo.apk", hints: [dir + "\\gone\\"] }])).toEqual([null]);
+  });
+
   it("会话目录、正文目录和子目录组合只在唯一存在时返回", async () => {
     const readme = await touch(project, "README.md");
     const video = await touch(project, "Client", "Out", "Demo", "验收 视频.mp4");

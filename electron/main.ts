@@ -20,7 +20,7 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import type { Project } from "./projects.fast";
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
-import { isHistoryRelativePath } from "./history-detail/contracts";
+import { isHistoryLookupPath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
 import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
@@ -5646,8 +5646,8 @@ ipcMain.handle("history.resolvePaths", (event, args) => historyDetailReply(async
   const { base, token, items, trackedOnly } = args || {};
   if (typeof base !== "string" || base.length > 4096 || !path.isAbsolute(base) || (token !== undefined && typeof token !== "string")
     || (trackedOnly !== undefined && typeof trackedOnly !== "boolean")
-    || !Array.isArray(items) || items.length > 200 || items.some((item: any) => typeof item?.path !== "string" || !isHistoryRelativePath(item.path)
-      || !Array.isArray(item.hints) || item.hints.length > 8 || item.hints.some((hint: unknown) => typeof hint !== "string" || !isHistoryRelativePath(hint) || !/[\\/]$/.test(hint))))
+    || !Array.isArray(items) || items.length > 200 || items.some((item: any) => !isHistoryLookupPath(item?.path)
+      || !Array.isArray(item.hints) || item.hints.length > 8 || item.hints.some((hint: unknown) => !isHistoryLookupPath(hint) || !/[\\/]$/.test(hint))))
     throw new Error("历史文件引用参数无效");
   const cfg = settings.getSettings() as any;
   return resolveHistoryRelativePaths(base, items.map((item: any) => ({ path: item.path, hints: item.hints })), {

@@ -19946,7 +19946,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     // Claude 预览还没有工具记录，等正式会话就绪后再确认相对链接。
     base: detailProvider === "claude" && !claudePathToken ? undefined : inlinePathBase,
     claudeToken: claudePathToken,
-  }), [detailProvider, inlinePathBase, claudePathToken]);
+  }), [detailProvider, inlinePathBase, claudePathToken, selectedHistoryId]);
   const [indexedBodyVersion, setIndexedBodyVersion] = useState(0);
   const [indexedActionError, setIndexedActionError] = useState("");
   /** 正文页完成后重试高亮与锚点定位，不要求所有页一起挂载。 */
