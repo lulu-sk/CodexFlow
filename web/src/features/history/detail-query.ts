@@ -26,6 +26,7 @@ export function canonicalFilterKey(k?: string): string {
 
 /** 复用历史详情既有筛选与命中规则。 */
 export function keysOfItemCanonical(it: any): string[] {
+  if (it?.background) return [it.background];
   const out: string[] = [];
   try {
     const ty = canonicalFilterKey(String((it?.type || "")));

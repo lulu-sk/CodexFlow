@@ -6,7 +6,7 @@ import type { CodexHistoryDependency } from "../codexHistoryStorage";
 
 export type DetailProvider = "codex" | "claude";
 export type DetailMessage = Message & { stableId?: string; textLength?: number; bodyPending?: boolean };
-export type DetailView = { messageKey: string; originalIndex: number; message: DetailMessage };
+export type DetailView = { bodyVersion?: string; messageKey: string; originalIndex: number; message: DetailMessage };
 export type DetailQuery = { filter: Record<string, boolean>; search: string; mode: "message" | "occurrence" };
 export type DetailSnapshot = {
   token: string; version: string; id: string; title: string; date: number;

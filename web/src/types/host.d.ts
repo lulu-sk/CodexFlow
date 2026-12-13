@@ -473,6 +473,8 @@ export type OrphanedCodexSubagentCandidate = {
 };
 
 export type MessageContent = {
+  interaction?: "pending" | "question" | "answer" | "cancelled";
+  background?: "scheduled" | "task_notification";
   type: string;
   text: string;
   tags?: string[];
@@ -485,6 +487,7 @@ export type MessageContent = {
   patchable?: boolean;
 };
 export type HistoryMessage = {
+  stableId?: string;
   role: string;
   content: MessageContent[];
   turnId?: string;

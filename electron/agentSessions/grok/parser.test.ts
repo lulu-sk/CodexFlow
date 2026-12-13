@@ -54,6 +54,17 @@ afterEach(() => {
 });
 
 describe("parseGrokSessionFile", () => {
+  it("按工具编号关联提问与完成事件", async () => {
+    const file = await createGrokSession({ info: { id: "example" } }, [
+      { sessionUpdate: "tool_call", toolCallId: "q", _meta: { toolName: "ask_user_question" }, rawInput: { questions: [{ question: "选择" }] } },
+      { sessionUpdate: "tool_call_update", toolCallId: "q", status: "completed", rawOutput: "第二项" },
+      { sessionUpdate: "user_message_chunk", content: { text: "新指令" } },
+    ]);
+    const parsed = await parseGrokSessionFile(file, await fs.promises.stat(file));
+    expect(parsed.messages.map((item) => item.content[0].interaction)).toEqual(["question", "answer", undefined]);
+    expect(parsed.messages[1].content[0].text).toBe("第二项");
+  });
+
   it("摘要优先使用 last_active_at，并跳过隐藏的首条用户消息", async () => {
     const summaryPath = await createGrokSession(
       {

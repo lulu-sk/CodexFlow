@@ -40,6 +40,7 @@ function isHistoryTurnAbortedMessage(message: HistoryMessage): boolean {
  */
 function isHistoryUserInputMessage(message: HistoryMessage): boolean {
   return String(message?.role || "").trim().toLowerCase() === "user"
+    && !message.content.some((item) => item.interaction)
     && !isHistoryGeneratedOnlyMessage(message)
     && !isHistoryTurnAbortedMessage(message);
 }

@@ -25,7 +25,7 @@ type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
 type LocalImageLocator = { id: string; mime: string; localPath: string; pointer?: string };
-const SCHEMA = 13;
+const SCHEMA = 15;
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {
@@ -147,8 +147,7 @@ export class HistoryDetailStore {
       }
     };
     visit(record, [], 0);
-    if (this.provider === "codex")
-      this.db.prepare("INSERT OR REPLACE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
+    this.db.prepare("INSERT OR REPLACE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(location.offset, location.length, Number(location.terminated), JSON.stringify(record));
     return record;
   }
 
@@ -156,9 +155,10 @@ export class HistoryDetailStore {
   private async readIndexedLines(stream: CodexHistoryStream, onLine: (line: string, location: HistoryLineLocation) => boolean, signal?: AbortSignal): Promise<void> {
     await this.seedAppend(stream, signal);
     const journal = this.db.prepare("SELECT value FROM metadata WHERE key='journal'").get();
-    const valid = journal && JSON.parse(journal.value).schema === SCHEMA && areCodexHistoryDependenciesCurrent(JSON.parse(journal.value).dependencies);
+    const checkpoint = journal && JSON.parse(journal.value);
+    const valid = checkpoint?.schema === SCHEMA && checkpoint.provider === this.provider && areCodexHistoryDependenciesCurrent(checkpoint.dependencies);
     if (!valid) this.db.exec("DELETE FROM records; DELETE FROM resources;");
-    this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, dependencies: stream.codexHistoryDependencies }));
+    this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
     const last = this.db.prepare("SELECT offset FROM records ORDER BY offset DESC LIMIT 1").get();
     let resumeOffset = last?.offset || 0;
     const ordinary = stream.codexHistoryDependencies.length === 1 && !/\.zst$/i.test(stream.codexHistoryFilePath);
@@ -183,7 +183,8 @@ export class HistoryDetailStore {
         if (!rows.length) break;
         for (const row of rows) {
           signal?.throwIfAborted();
-          if (!onLine(row.json, { offset: row.offset, length: row.length, terminated: !!row.terminated })) return;
+          const oversized = this.provider === "claude" && row.json === "#";
+          if (!onLine(row.json, { offset: row.offset, length: row.length, terminated: !!row.terminated, oversized: oversized || undefined })) return;
           cursor = row.offset;
         }
       }
@@ -219,10 +220,11 @@ export class HistoryDetailStore {
         const original = { ...location, offset: location.offset + resumeOffset };
         // 损坏行也保存位置，恢复后的跳过计数与原解析器一致。
         const proceed = onLine(line, original);
-        if (!this.db.prepare("SELECT 1 FROM records WHERE offset=?").get(original.offset))
-          this.db.prepare("INSERT INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(original.offset, original.length, Number(original.terminated), line);
+        // Claude 未进入解析的请求快照和损坏行只留占位，不能将快照里的上下文落入索引。
+        const fallback = this.provider === "claude" ? (original.oversized ? "#" : line.trim() ? "0" : "") : line;
+        this.db.prepare("INSERT OR IGNORE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(original.offset, original.length, Number(original.terminated), fallback);
         return proceed;
-      }, { maxLineBytes: DETAIL_MAX_RECORD_BYTES });
+      }, { maxLineBytes: DETAIL_MAX_RECORD_BYTES, skipOversizedLines: this.provider === "claude" });
       if (ordinary) {
         const digest = this.rawHash!.copy().digest("hex");
         if (this.rawBytes !== stream.codexHistoryStat.size || digest !== await this.hashPrefix(stream.codexHistoryFilePath, stream.codexHistoryStat.size, signal)) throw new Error("历史读取期间来源前缀发生改变，请重试");
@@ -264,37 +266,18 @@ export class HistoryDetailStore {
     const stat = await fs.promises.stat(file);
     if (!stat.isFile() || stat.size > DETAIL_MAX_SOURCE_BYTES) throw new Error("历史来源超过安全读取预算");
     const dependency = historyFileDependency(file, stat);
-    const hash = crypto.createHash("sha256");
-    let bytes = 0;
-    /** 为图片记录提供真实字节位置，并记录此次已经读取的源前缀。 */
-    async function* scan() {
-      if (stat.size === 0) return;
-      const stream = fs.createReadStream(file, { end: stat.size - 1, highWaterMark: 128 * 1024, signal });
-      try {
-        for await (const chunk of stream) {
-          hash.update(chunk);
-          bytes += chunk.length;
-          yield chunk;
-        }
-      } finally { stream.destroy(); }
-    }
+    // 普通文件由统一读取器按已核验的偏移打开，避免再开一个从头读取的流。
+    const source = Object.assign(Readable.from([]), {
+      codexHistoryDependencies: [dependency], codexHistoryFilePath: file, codexHistoryStat: stat,
+    });
     const parsed = await parseClaudeSessionFile(file, stat, {
-      maxLines: 50_000, signal,
+      maxLines: 200_000, signal,
       detailIndex: {
-        readLines: (visit) => readBufferHistoryLines(Readable.from(scan(), { objectMode: false, signal }), visit, {
-          maxLineBytes: DETAIL_MAX_RECORD_BYTES, skipOversizedLines: true,
-        }),
+        readLines: (visit) => this.readIndexedLines(source, visit, signal),
         mapRecord, retainMessage: (message) => this.retainMessage(message),
       },
     });
     signal?.throwIfAborted();
-    const digest = hash.digest("hex");
-    const current = await fs.promises.stat(file);
-    if (!isSameHistoryFileIdentity(current, stat) || current.size < stat.size) throw new Error("历史来源已被替换或截断");
-    if (historyFileDependency(file, current).signature !== dependency.signature
-      && (current.size === stat.size || bytes !== stat.size || await this.hashPrefix(file, stat.size, signal) !== digest))
-      throw new Error("历史读取期间来源前缀发生改变，请重试");
-    if (bytes === stat.size) this.prefix = { filePath: file, size: stat.size, dev: stat.dev, ino: stat.ino, hash: digest };
     return { ...parsed, codexHistoryDependencies: [dependency] };
   }
 
@@ -310,12 +293,13 @@ export class HistoryDetailStore {
       const prefix = previous.prepare("SELECT value FROM metadata WHERE key IN ('prefix','proof') ORDER BY key LIMIT 1").get();
       const journal = previous.prepare("SELECT value FROM metadata WHERE key='journal'").get();
       if (!prefix || !(snapshot ? JSON.parse(snapshot.value).schema === SCHEMA : journal && JSON.parse(journal.value).schema === SCHEMA)) return;
+      if (!journal || JSON.parse(journal.value).provider !== this.provider) return;
       const old = JSON.parse(prefix.value);
       const stat = stream.codexHistoryStat;
       if (!(stat.size >= old.size) || stat.dev !== old.dev || stat.ino !== old.ino || await this.hashPrefix(stream.codexHistoryFilePath, old.size, signal) !== old.hash) return;
       this.db.prepare("ATTACH DATABASE ? AS previous").run(path.join(this.previousDirectory, "index.sqlite"));
       this.db.exec("INSERT INTO records(offset,length,terminated,json) SELECT offset,length,terminated,json FROM previous.records; INSERT INTO resources(id,offset,length,pointer,mime,localPath) SELECT id,offset,length,pointer,mime,localPath FROM previous.resources;");
-      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, dependencies: stream.codexHistoryDependencies }));
+      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('proof',?)").run(JSON.stringify(old));
     } finally { previous.close(); }
   }
@@ -352,7 +336,6 @@ export class HistoryDetailStore {
         return this.metadata;
     }
     this.db.exec("DELETE FROM metadata WHERE key='snapshot'; DELETE FROM messages; DELETE FROM bodies;");
-    if (this.provider === "claude") this.db.exec("DELETE FROM resources;");
     this.db.exec("BEGIN");
     let batch = 0;
     try {
@@ -514,7 +497,7 @@ export class HistoryDetailStore {
       queryId: crypto.randomUUID(),
       views: views.map((view) => this.lightView(view, token)),
       matches: filtered.matches.filter((match) => visibleKeys.has(match.messageKey)),
-      groups: buildHistoryActivityGroups(this.messages as any).map((group) => ({ ...group, id: `${this.messages[group.anchorIndex].turnId || "legacy"}:${(this.messages[group.anchorIndex] as any).stableId}` })),
+      groups: buildHistoryActivityGroups(this.messages as any),
       inputKeys: buildHistoryUserInputMessageKeys(views as any),
       inlineImages,
     };
@@ -529,7 +512,9 @@ export class HistoryDetailStore {
 
   /** 输出轻量占位视图；可见正文由独立页面请求读取，不用摘要参与搜索或文件操作。 */
   private lightView(view: any, token: string): DetailView {
-    return { ...view, message: { ...view.message, bodyPending: true, textLength: view.message.content.reduce((n: number, item: any) => n + item.text.length, 0),
+    // 仅相同正文可以跨查询沿用，防止文件重写后相同序号显示旧内容。
+    const bodyVersion = cacheHash(JSON.stringify(view.message));
+    return { ...view, bodyVersion, message: { ...view.message, bodyPending: true, textLength: view.message.content.reduce((n: number, item: any) => n + item.text.length, 0),
       content: view.message.content.map((item: any) => {
         const { text, ...rest } = item;
         return this.resourceURLs({ ...rest, text: text.trim() ? "…" : "" }, token);
@@ -613,13 +598,13 @@ export async function inspectHistoryIndex(directory: string, normalize = false, 
     if (normalize && db.pragma("journal_mode = DELETE", { simple: true }) !== "delete") throw new Error("历史索引需要恢复写入日志");
     const entries = new Map(db.prepare("SELECT key,value FROM metadata WHERE key IN ('snapshot','journal','prefix','proof')").all().map((row: any) => [row.key, JSON.parse(row.value)]));
     const snapshot = entries.get("snapshot") as DetailSnapshot & { schema?: number } | undefined;
-    const journal = entries.get("journal") as { schema: number; dependencies: DetailSnapshot["dependencies"] } | undefined;
+    const journal = entries.get("journal") as { provider?: string; schema: number; dependencies: DetailSnapshot["dependencies"] } | undefined;
     result.complete = snapshot?.schema === SCHEMA && typeof snapshot.version === "string" && !!snapshot.dependencies?.length;
     const deps = result.complete ? snapshot!.dependencies : journal?.schema === SCHEMA ? journal.dependencies : undefined;
     if (!deps?.length) return result;
     const proof = (entries.get(result.complete ? "prefix" : "proof") || snapshot?.prefix) as DetailSnapshot["prefix"];
     const source = proof?.filePath ?? deps[0].filePath;
-    result.source = cacheHash(result.complete && !journal ? `claude:${source}` : source);
+    result.source = cacheHash(journal?.provider === "claude" ? `claude:${source}` : source);
     if (result.complete) db.prepare("SELECT position,json FROM messages ORDER BY position LIMIT 1").get();
     if (!verifySource) return result;
     const accessible = await Promise.all(deps.map(({ filePath }) => fs.promises.stat(filePath).then(() => true, () => false)));

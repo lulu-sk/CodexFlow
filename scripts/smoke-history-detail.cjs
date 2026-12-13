@@ -69,7 +69,11 @@ async function buildHarness() {
 
 /** 在真正的 Electron 进程验证协议、原图剪贴板和详情组件，不操作用户项目文件。 */
 async function runSmoke() {
-  const { app, BrowserWindow, ipcMain, clipboard } = require("electron");
+  const { app, BrowserWindow, ipcMain, clipboard, protocol } = require("electron");
+  // 与生产入口一致，图片协议需要在应用就绪前声明。
+  protocol.registerSchemesAsPrivileged([{ scheme: "codexflow-history", privileges: {
+    standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
+  } }]);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-history-ui-"));
   app.setPath("userData", profile);
   const { HistoryDetailService, readHistoryDetailPreview } = require(path.resolve(process.env.CODEXFLOW_HISTORY_SMOKE_APP || process.cwd(), "dist/electron/history-detail/service.js"));

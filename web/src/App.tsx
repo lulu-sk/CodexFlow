@@ -155,7 +155,7 @@ import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor
 import { canRemoveProjectEntry } from "../../electron/projects/removalPolicy";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
-import { buildHistoryActivityGroups, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
+import { buildHistoryActivityGroups, findFinishingHistoryActivity, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
 import { HistoryActivityDisclosure, useHistoryActivityScrollAnchor } from "@/features/history/history-activity-disclosure";
 import { HistorySearchNotice } from "@/features/history/history-search-notice";
 import { useHistoryDetailBottomFollow } from "@/features/history/use-history-detail-bottom-follow";
@@ -19623,6 +19623,8 @@ function HistoryMessageCard({ view, options }: { view: HistoryMessageView; optio
 /** 渲染消息正文，折叠入口独立于正文搜索范围，避免耗时标签干扰命中定位。 */
 function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView; options?: HistoryRenderOptions }) {
   const message = view.message;
+  const { t } = useTranslation("history");
+  const label = message.content[0]?.interaction || message.content[0]?.background;
   const messageKey = view.messageKey;
   if (!hasVisibleHistoryMessageContent(message, messageKey, options?.inlineImageState)) return null;
   const isActive = options?.activeMessageKey === messageKey;
@@ -19633,6 +19635,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
       <div
         ref={(node) => options?.registerMessageRef?.(messageKey, node)}
         data-history-message-key={options?.preview ? undefined : messageKey}
+        data-history-index={view.originalIndex}
         data-history-body-pending={message.bodyPending || undefined}
         className={cn("min-w-0 space-y-2", isActive && "rounded-apple-lg ring-2 ring-[var(--cf-accent)]/70")}
       >
@@ -19672,10 +19675,11 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
     <div
       ref={(node) => options?.registerMessageRef?.(messageKey, node)}
       data-history-message-key={options?.preview ? undefined : messageKey}
+      data-history-index={view.originalIndex}
       data-history-body-pending={message.bodyPending || undefined}
       className={`min-w-0 overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple p-2 shadow-apple-sm text-[var(--cf-text-primary)] transition-all duration-apple hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark ${isActive ? 'border-[var(--cf-accent)]/70 bg-[var(--cf-accent)]/5 ring-2 ring-[var(--cf-accent)]/85 shadow-apple dark:bg-[var(--cf-accent)]/10 dark:ring-[var(--cf-accent)]/55' : ''}`}
     >
-      <div data-history-search-scope className="mb-1 truncate text-xs uppercase tracking-wider font-apple-semibold text-[var(--cf-text-secondary)]">{message.role}</div>
+      <div data-history-search-scope className="mb-1 truncate text-xs uppercase tracking-wider font-apple-semibold text-[var(--cf-text-secondary)]">{label ? t(label) : message.role}</div>
       <ContentRenderer
         items={message.content}
         kprefix={messageKey}
@@ -19946,21 +19950,16 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const detailProvider = selectedSession?.providerId === "claude" ? "claude" : "codex";
   const useIndexedHistory = !!selectedSession && (!selectedSession.providerId || selectedSession.providerId === detailProvider);
   const indexedSource = useIndexedHistorySource(useIndexedHistory, String(selectedSession?.filePath || ""), selectedSessionFingerprint, detailProvider);
-  const claudePathToken = detailProvider === "claude" ? indexedSource.snapshot?.token : undefined;
-  const inlinePathContext = useMemo(() => ({
-    // Claude 预览还没有工具记录，等正式会话就绪后再确认相对链接。
-    base: detailProvider === "claude" && !claudePathToken ? undefined : inlinePathBase,
-    claudeToken: claudePathToken,
-  }), [detailProvider, inlinePathBase, claudePathToken, selectedHistoryId]);
+
   const [indexedBodyVersion, setIndexedBodyVersion] = useState(0);
   const [indexedActionError, setIndexedActionError] = useState("");
   /** 正文页完成后重试高亮与锚点定位，不要求所有页一起挂载。 */
   const handleIndexedBodyReady = useCallback(() => setIndexedBodyVersion((value) => value + 1), []);
   const defaultTypeFilter = useMemo(() => useIndexedHistory ? indexedSource.snapshot?.types || {} : buildHistoryTypeFilter(detailSession?.messages || []), [useIndexedHistory, indexedSource.snapshot?.types, detailSession?.messages]);
-  const effectiveTypeFilter = useMemo(() => resolveHistoryDetailTypeFilter(
-    typeFilter,
-    defaultTypeFilter,
-  ), [defaultTypeFilter, typeFilter]);
+  // 同步带上新出现的类型，避免先用旧筛选查询一次、再清空目录重查。
+  const effectiveTypeFilter = useMemo(() => useIndexedHistory
+    ? mergeHistoryTypeFilterSelection(typeFilter, defaultTypeFilter)
+    : resolveHistoryDetailTypeFilter(typeFilter, defaultTypeFilter), [defaultTypeFilter, typeFilter, useIndexedHistory]);
   const debouncedDetailSearch = useDebouncedValue(detailSearchInput, HISTORY_DETAIL_SEARCH_DEBOUNCE_MS);
   const deferredDetailSearch = useDeferredValue(debouncedDetailSearch);
   const normalizedDetailSearch = useMemo(() => deferredDetailSearch.trim().toLowerCase(), [deferredDetailSearch]);
@@ -19980,6 +19979,14 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const indexedQuery = useIndexedHistoryQuery(useIndexedHistory ? indexedSource.snapshot : null, {
     filter: effectiveTypeFilter, search: indexedSource.snapshot?.staleReason ? "" : normalizedDetailSearch, mode: detailSearchMode === "message" ? "message" : "occurrence",
   });
+  useLayoutEffect(() => {
+    if (indexedQuery.snapshot) indexedSource.commit(indexedQuery.snapshot.token);
+  }, [indexedQuery.snapshot]);
+  const claudePathToken = detailProvider === "claude" ? indexedQuery.snapshot?.token : undefined;
+  const inlinePathContext = useMemo(() => ({
+    base: detailProvider === "claude" && !claudePathToken ? undefined : inlinePathBase,
+    claudeToken: claudePathToken,
+  }), [detailProvider, inlinePathBase, claudePathToken, selectedHistoryId]);
   useEffect(() => {
     if (useIndexedHistory && indexedSource.snapshot)
       setTypeFilter((current) => mergeHistoryTypeFilterSelection(current, indexedSource.snapshot!.types));
@@ -20024,9 +20031,34 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   }, [filteredHistory, filteredHistory.matches, filteredHistory.messages, inlineImageState, useIndexedHistory]);
 
   const activityGroups = useMemo(() => useIndexedHistory ? indexedQuery.result?.groups || [] : buildHistoryActivityGroups(detailSession?.messages || []), [detailSession?.messages, useIndexedHistory, indexedQuery.result]);
+  const [hasNewMessages, setHasNewMessages] = useState(false);
+  const lastVisibleTail = useRef<{ id: string; index: number; key: string }>();
+  const readingDetail = useRef<Set<number> | null>(null);
+  /** 只记录视口内的消息，避免把预渲染行或末尾的文件改动当成正在阅读的过程。 */
+  const captureReadingRows = useCallback((viewport: HTMLElement) => {
+    const rect = viewport.getBoundingClientRect();
+    const rows = new Set<number>();
+    for (const row of viewport.querySelectorAll<HTMLElement>("[data-history-index]")) {
+      const bounds = row.getBoundingClientRect();
+      if (bounds.top >= rect.bottom) break;
+      if (bounds.bottom > rect.top) rows.add(Number(row.dataset.historyIndex));
+    }
+    readingDetail.current = rows;
+  }, []);
+  // 用户正在翻看未完成的过程时，第一条结束回复也不能把刚才的内容收走。
+  const openGroups = useMemo(() => {
+    const previous = lastVisibleTail.current;
+    if (!readingDetail.current || !previous || previous.id !== selectedHistoryId || detailSearchActive) return expandedActivityIds;
+    const finishing = findFinishingHistoryActivity(activityGroups, previous.index, readingDetail.current);
+    if (!finishing || expandedActivityIds.has(finishing.id)) return expandedActivityIds;
+    return new Set(expandedActivityIds).add(finishing.id);
+  }, [visibleFilteredHistory.messages, activityGroups, selectedHistoryId, expandedActivityIds, detailSearchActive]);
+  useLayoutEffect(() => {
+    if (openGroups !== expandedActivityIds) setExpandedActivityIds(openGroups);
+  }, [openGroups, expandedActivityIds]);
   const activityVisibility = useMemo(() => resolveHistoryActivityVisibility(
-    visibleFilteredHistory.messages, activityGroups, expandedActivityIds, detailSearchActive,
-  ), [visibleFilteredHistory.messages, activityGroups, expandedActivityIds, detailSearchActive]);
+    visibleFilteredHistory.messages, activityGroups, openGroups, detailSearchActive,
+  ), [visibleFilteredHistory.messages, activityGroups, openGroups, detailSearchActive]);
   const filteredMessages = activityVisibility.messages;
   const showNoMatch = detailSearchActive && filteredMessages.length === 0;
   const detailScrollAreaRef = useRef<HTMLDivElement | null>(null);
@@ -20092,6 +20124,8 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     const viewport = event.currentTarget;
     if (useIndexedHistory && !indexedQuery.result) return;
     const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
+    if (readingDetail.current) captureReadingRows(viewport);
+    if (viewport.scrollTop >= maxScrollTop - 2) setHasNewMessages(false);
     const progress = maxScrollTop > 0
       ? Math.min(1, Math.max(0, viewport.scrollTop / maxScrollTop))
       : 0;
@@ -20100,7 +20134,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     if (historyDetailScrollSaveTimerRef.current)
       clearTimeout(historyDetailScrollSaveTimerRef.current);
     historyDetailScrollSaveTimerRef.current = window.setTimeout(flushHistoryDetailScrollProgress, 120);
-  }, [flushHistoryDetailScrollProgress, scrollStateKey, selectedHistoryId, useIndexedHistory, indexedQuery.result]);
+  }, [captureReadingRows, flushHistoryDetailScrollProgress, scrollStateKey, selectedHistoryId, useIndexedHistory, indexedQuery.result]);
 
   /**
    * 在内容加载和虚拟行测量期间持续恢复同一阅读百分比。
@@ -20231,7 +20265,22 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   useLayoutEffect(() => {
     if (useIndexedHistory && indexedQuery.result && !detailSearchActive && !followingRef.current)
       restoreHistoryDetailScrollProgress(savedHistoryDetailScrollProgressRef.current);
-  }, [indexedQuery.result?.queryId, useIndexedHistory, detailSearchActive, followingRef, restoreHistoryDetailScrollProgress]);
+  }, [!!indexedQuery.result, useIndexedHistory, detailSearchActive, followingRef, restoreHistoryDetailScrollProgress]);
+
+  // 仅实际追加可见消息时提醒，筛选、搜索和首次打开不算新消息。
+  useLayoutEffect(() => {
+    const tail = visibleFilteredHistory.messages.at(-1);
+    const previous = lastVisibleTail.current;
+    const id = selectedHistoryId || "";
+    if (!tail || detailSearchActive || previous?.id !== id) {
+      readingDetail.current = null;
+      setHasNewMessages(false);
+    } else if (!followingRef.current && tail.originalIndex > previous.index
+      && visibleFilteredHistory.messages.some((row) => row.messageKey === previous.key)) {
+      setHasNewMessages(true);
+    }
+    lastVisibleTail.current = tail && !detailSearchActive ? { id, index: tail.originalIndex, key: tail.messageKey } : undefined;
+  }, [visibleFilteredHistory.messages, selectedHistoryId, detailSearchActive, followingRef]);
   const matches = useMemo(() => {
     if (!detailSearchActive || !detailSession) return [];
     return visibleFilteredHistory.matches;
@@ -20371,7 +20420,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   useEffect(() => {
     if (!detailSearchActive || !activeMatch) return;
-    const jumpKey = `${indexedQuery.result?.queryId || selectedHistoryId}:${activeMatch.id}`;
+    const jumpKey = `${selectedHistoryId}:${normalizedDetailSearch}:${activeMatch.id}`;
     if (historySearchJumpRef.current.key !== jumpKey) historySearchJumpRef.current = { key: jumpKey, complete: false };
     if (historySearchJumpRef.current.complete) return;
     cancelHistoryDetailBottomScroll();
@@ -20429,7 +20478,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
       cancelled = true;
       cancelAnimationFrame(rafId);
     };
-  }, [cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore, detailSearchActive, domHighlightEnabled, activeMatch, messageIndexByKey, indexedBodyVersion, indexedQuery.result?.queryId, selectedHistoryId]);
+  }, [cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore, detailSearchActive, domHighlightEnabled, activeMatch, messageIndexByKey, indexedBodyVersion, normalizedDetailSearch, selectedHistoryId]);
 
   useEffect(() => {
     const request = activeUserInputScrollRequest;
@@ -20571,10 +20620,11 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   /** 用户主动滚动后停止尚未完成的搜索和输入定位，后续正文到齐也不能抢回视口。 */
   const cancelHistoryDetailNavigation = useCallback(() => {
+    if (detailScrollAreaRef.current) captureReadingRows(detailScrollAreaRef.current);
     historySearchJumpRef.current.complete = true;
     historyUserInputCancelledRef.current = activeUserInputScrollRequest;
     cancelHistoryDetailBottomScroll(); cancelHistoryDetailScrollRestore();
-  }, [activeUserInputScrollRequest, cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore]);
+  }, [activeUserInputScrollRequest, cancelHistoryDetailBottomScroll, cancelHistoryDetailScrollRestore, captureReadingRows]);
 
   const goToNextMatch = useCallback(() => {
     if (!matches.length) return;
@@ -20691,6 +20741,8 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     if (!viewport) return;
     const viewportElement = viewport;
     // 用户显式跳底后持续跟随；临时跳底请求仍保留原有阅读进度语义。
+    readingDetail.current = null;
+    setHasNewMessages(false);
     if (!preserveSavedProgress) startFollowingBottom();
     const lastMessageIndex = filteredMessages.length - 1;
     const shouldPrimeVirtualEnd = useVirtualizedHistory && lastMessageIndex >= 0;
@@ -20918,7 +20970,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         let res: any = await window.host.history.read({ filePath, providerId: selectedSession.providerId });
         let msgs = normalizeHistoryReadMessages(res);
         if (msgs.length === 0 && filePath) {
-          const reparsed: any = await window.host.history.read({ filePath, forceParse: true });
+          const reparsed: any = await window.host.history.read({ filePath, providerId: selectedSession.providerId, forceParse: true });
           const reparsedMessages = normalizeHistoryReadMessages(reparsed);
           if (reparsedMessages.length > 0) {
             res = reparsed;
@@ -20983,12 +21035,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
 
   /** 完整复制或导出使用同一类型筛选快照，搜索和折叠不缩小输出范围。 */
   async function outputIndexedHistory(action: "copy" | "export"): Promise<void> {
-    if (!indexedSource.snapshot || indexedSource.snapshot.staleReason || !detailSession) return;
+    if (!indexedQuery.snapshot || indexedQuery.snapshot.staleReason || !detailSession) return;
     setIndexedActionError("");
     const raw = detailSession.rawDate ? detailSession.rawDate : (detailSession.date ? String(detailSession.date) : "");
     const header = `# ${detailSession.title}\nDate: ${toLocalDisplayTime(detailSession)}${raw ? ` (raw: ${raw})` : ""}`;
     try {
-      const reply = await window.host.history.detailOutput({ token: indexedSource.snapshot.token, action, filter: effectiveTypeFilter, header, filename: selectedHistoryId || "history" });
+      const reply = await window.host.history.detailOutput({ token: indexedQuery.snapshot.token, action, filter: effectiveTypeFilter, header, filename: selectedHistoryId || "history" });
       if (!reply.ok) throw new Error(reply.error);
     } catch (reason) { setIndexedActionError(String((reason as Error)?.message || reason)); }
   }
@@ -21267,7 +21319,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
                         </div>
                       </div>
                       <span className="text-[0.68rem] font-apple-regular text-[var(--cf-text-primary)] truncate leading-tight">
-                        {k === "system_context" ? t('history:typeSystemContext') : k === "context_summary" ? t('history:typeContextSummary') : k === "context_compaction" ? t("history:contextCompaction") : k}
+                        {k === "scheduled" || k === "task_notification" ? t(`history:${k}`) : k === "system_context" ? t('history:typeSystemContext') : k === "context_summary" ? t('history:typeContextSummary') : k === "context_compaction" ? t("history:contextCompaction") : k}
                       </span>
                     </label>
                   ))
@@ -21291,7 +21343,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         ) : null}
         {useIndexedHistory && (indexedSource.loading || indexedQuery.loading) && indexedQuery.result ? <div role="status" className="pointer-events-none absolute right-3 top-1 z-30 max-w-[80%] rounded bg-[var(--cf-bg-secondary)] px-2 py-1 text-xs text-[var(--cf-text-secondary)]">{t("history:detailIndexing")}</div> : null}
         <HistoryDiffStateProvider key={selectedHistoryId || ""}>
-        <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedSource.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
+        <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedQuery.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
         <HistoryInlinePathBaseContext.Provider value={inlinePathContext}>
         <ScrollArea
           ref={detailScrollAreaRef}
@@ -21328,6 +21380,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
                       {renderHistoryHeader(detailRenderSession)}
                       <VirtualizedList
                         ref={historyVirtualListRef}
+                        preserveItemPosition
                         key={detailRenderSession.id}
                         items={filteredMessages}
                         scrollContainerRef={detailScrollAreaRef}
@@ -21352,6 +21405,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         </IndexedHistoryBodyProvider>
         </HistoryDiffStateProvider>
 
+        {hasNewMessages && !detailSearchActive && (
+          <button type="button" className="absolute bottom-3 left-1/2 z-30 flex -translate-x-1/2 items-center gap-1 rounded-full border border-[var(--cf-border)] bg-[var(--cf-surface)] px-3 py-1.5 text-xs text-[var(--cf-accent)] shadow-md"
+            onClick={() => scrollHistoryDetailToBottom()}>
+            <ChevronDown className="h-4 w-4" />{t("history:newMessages")}
+          </button>
+        )}
         <div className="absolute inset-y-0 right-0 z-30 flex flex-col justify-between py-2 px-1 opacity-0 transition-opacity duration-300 group-hover/history-detail:opacity-100 pointer-events-none">
           <button
             type="button"

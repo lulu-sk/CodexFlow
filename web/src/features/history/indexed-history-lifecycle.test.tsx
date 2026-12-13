@@ -6,7 +6,7 @@ import React, { act, StrictMode } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, expect, it, vi } from "vitest";
 import { HistoryBodyWindow, IndexedHistoryBodyProvider, IndexedHistoryRow } from "./indexed-history-body";
-import { useIndexedHistorySource } from "./use-indexed-history-detail";
+import { useIndexedHistoryQuery, useIndexedHistorySource } from "./use-indexed-history-detail";
 import { useHistoryImageResource } from "./use-history-image-resource";
 import InteractiveImagePreview from "@/components/ui/interactive-image-preview";
 
@@ -25,6 +25,35 @@ async function update(action: () => void) { await act(async () => { action(); aw
 function mount() { const host = document.createElement("div"); document.body.appendChild(host); root = createRoot(host); return host; }
 
 afterEach(async () => { await update(() => root?.unmount()); root = undefined; vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); document.body.innerHTML = ""; });
+
+it("同一会话刷新保留已展示的正文和读取权限，切换来源立即清空", async () => {
+  const host = mount();
+  const next = deferred<any>();
+  const close = vi.fn();
+  const history = {
+    detailOpen: vi.fn().mockResolvedValueOnce({ ok: true, value: { token: "first", id: "thread" } })
+      .mockResolvedValueOnce({ ok: true, value: { token: "second", id: "thread" } }).mockReturnValue(new Promise(() => {})),
+    detailQuery: vi.fn().mockResolvedValueOnce({ ok: true, value: { queryId: "one" } }).mockReturnValue(next.promise),
+    detailClose: close, detailCancel: vi.fn(),
+  };
+  vi.stubGlobal("host", { history });
+  /** 模拟在新查询完成后才交接正文读取权限。 */
+  function Display({ path, version }: { path: string; version: string }) {
+    const source = useIndexedHistorySource(true, path, version);
+    const query = useIndexedHistoryQuery(source.snapshot, { filter: {}, search: "", mode: "message" });
+    React.useLayoutEffect(() => { if (query.snapshot) source.commit(query.snapshot.token); }, [query.snapshot]);
+    return <span>{query.result?.queryId}</span>;
+  }
+  await update(() => root!.render(<Display path="a" version="1" />));
+  await update(() => root!.render(<Display path="a" version="2" />));
+  expect(host.textContent).toBe("one");
+  expect(close).not.toHaveBeenCalled();
+  await update(() => next.resolve({ ok: true, value: { queryId: "two" } }));
+  expect(host.textContent).toBe("two");
+  expect(close).toHaveBeenCalledWith({ token: "first" });
+  await update(() => root!.render(<Display path="b" version="1" />));
+  expect(host.textContent).toBe("");
+});
 
 it("正文最后一个消费者离开即取消，迟到正文不复活且后续请求仍能完成", async () => {
   const first = deferred<any>(); const second = deferred<any>();

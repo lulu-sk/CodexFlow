@@ -52,6 +52,88 @@ afterEach(async () => {
 });
 
 describe("历史正文索引兼容", () => {
+  it("Claude 追加作答后重放问题、排除请求快照，改写前缀则丢弃旧记录", async () => {
+    const question = { type: "tool_use", id: "ask1", name: "AskUserQuestion", input: { questions: [
+      { question: "选哪项", options: [{ label: "甲" }, { label: "乙" }] }, { question: "补充" },
+    ] } };
+    const { directory, source, cache } = await fixture([
+      { type: "user", turnPromptId: "turn", turnOrigin: "human", message: { role: "user", content: "开始" } },
+      { type: "api-request-v2", message: { role: "assistant", content: "不能重放" } },
+      { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [question] } },
+    ]);
+    /** 用前一版索引校验同一文件的后续写入。 */
+    const open = async (dir: string, previous?: string) => {
+      const store = new HistoryDetailStore(dir, source, previous, DETAIL_INDEX_BYTES, "claude");
+      stores.push(store);
+      const snapshot = await store.open();
+      const result = store.query({ filter: snapshot.types, search: "", mode: "message" }, "capability");
+      const messages = store.page(result.queryId, result.views.map((row) => row.originalIndex), "capability").map((row) => row.message);
+      return { store, messages, snapshot };
+    };
+    const first = await open(cache);
+    assert.equal(first.messages.at(-1)?.content[0].interaction, "pending");
+    assert.equal(first.messages.length, 2);
+    await fs.appendFile(source, [
+      { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "ask1", content: "工具原文" }] },
+        toolUseResult: { answers: { 选哪项: ["甲", "乙"], 补充: "已确认" }, annotations: { 选哪项: { notes: "批注" } } } },
+      { type: "assistant", message: { role: "assistant", stop_reason: "end_turn", content: "重要结果" } },
+      { type: "user", turnPromptId: "next", turnOrigin: "task_notification", message: { role: "user", content: "通知" } },
+      { type: "assistant", message: { role: "assistant", stop_reason: "end_turn", content: "已收到" } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const next = path.join(directory, "next");
+    const { store, messages, snapshot } = await open(next, cache);
+    assert.deepEqual(messages.slice(1, 3).map((m) => m.content[0].interaction), ["question", "answer"]);
+    assert.match(messages[2].content[0].text, /甲、乙[\s\S]*批注[\s\S]*已确认/);
+    assert.equal(messages[2].turnId, "turn");
+    assert.equal(messages[3].phase, "final_answer");
+    assert.equal(messages.at(-1)?.content[0].background, "task_notification");
+    assert.equal(store.query({ filter: snapshot.types, search: "批注", mode: "message" }, "capability").matches.length, 1);
+    assert.doesNotMatch([...store.textChunks(snapshot.types)].join(""), /不能重放|工具原文/);
+    await fs.writeFile(source, (await fs.readFile(source, "utf8")).replace("开始", "重新开始"));
+    const updated = await open(path.join(directory, "changed"), next);
+    assert.equal(updated.messages[0].content[0].text, "重新开始");
+  });
+
+  it("Codex 通过调用编号匹配多选答案并隐藏保密回答", async () => {
+    const { source, cache } = await fixture([
+      { type: "response_item", payload: { type: "function_call", name: "request_user_input", call_id: "a", arguments: '{"questions":[{"question":"多选"}]}' } },
+      { type: "response_item", payload: { type: "function_call", name: "request_user_input", call_id: "b", arguments: '{"questions":[{"question":"口令","isSecret":true}]}' } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "b", output: "不可见的答复" } },
+      { type: "response_item", payload: { type: "function_call_output", call_id: "a", output: '{"answers":{"pick":{"answers":["甲","乙"]}}}' } },
+    ]);
+    const store = createStore(cache, source);
+    const snapshot = await store.open();
+    const text = [...store.textChunks(snapshot.types)].join("");
+    assert.match(text, /多选[\s\S]*口令[\s\S]*••••[\s\S]*甲、乙/);
+    assert.doesNotMatch(text, /不可见的答复/);
+  });
+
+  it("Codex 异步回执不算回答，多题乱序回复去重且按题号更新状态", async () => {
+    const ask = { type: "response_item", payload: { type: "function_call", name: "request_user_input_async", call_id: "ask",
+      arguments: JSON.stringify({ questions: [{ title: "环境" }, { title: "时间" }] }) } };
+    const receipt = { type: "response_item", payload: { type: "function_call_output", call_id: "ask", output: '{"accepted":true}' } };
+    /** 复用桌面端和终端的答复格式。 */
+    const reply = (index: number, answer: string) => "<send_user_message_question_reply>" + JSON.stringify([{
+      questionItemId: JSON.stringify(["request_user_input_async", "ask", index]), question: index ? "时间" : "环境", answer,
+    }]) + "</send_user_message_question_reply>";
+    const later = reply(1, "周五");
+    const { source, cache, directory } = await fixture([ask, receipt, message("user", later), { type: "event_msg", payload: { type: "user_message", message: later } }]);
+    const first = createStore(cache, source);
+    const snapshot = await first.open();
+    const pending = first.query({ filter: snapshot.types, mode: "message", search: "" }, "test");
+    assert.deepEqual(pending.views.map((view) => view.message.content[0].interaction), ["pending", "answer"]);
+    await fs.appendFile(source, JSON.stringify(message("user", reply(0, "测试环境"))) + "\n");
+    const next = new HistoryDetailStore(path.join(directory, "next"), source, cache);
+    stores.push(next);
+    const ready = await next.open();
+    const result = next.query({ filter: ready.types, mode: "message", search: "" }, "test");
+    assert.deepEqual(result.views.map((view) => view.message.content[0].interaction), ["question", "answer", "answer"]);
+    assert.equal(result.inputKeys.length, 0);
+    const text = [...next.textChunks(ready.types)].join("");
+    assert.match(text, /周五[\s\S]*测试环境/);
+    assert.doesNotMatch(text, /accepted|questionItemId|send_user_message_question_reply/);
+  });
+
   it("三种 Claude 会话逐条保留正文、工具记录、图片、搜索及完整导出", async () => {
     /** 使用 Claude 实际日志形状构造不同来源，保留角色与内容块顺序。 */
     const record = (role: string, content: unknown) => ({ type: role, cwd: "/workspace/project", message: { role, content } });

@@ -129,12 +129,14 @@ export function IndexedHistoryRow({ view, render, onReady, onRetry }: { view: De
     let active = true;
     setError("");
     const release = bodyWindow.acquire(view, {
-      resolve: (value) => { if (active) { setLoaded({ window: bodyWindow, view: value }); readyRef.current(); } },
+      resolve: (value) => { if (active) { setLoaded({ window: bodyWindow, view: { ...value, bodyVersion: view.bodyVersion } }); readyRef.current(); } },
       reject: (reason) => { if (active) setError(reason.message); },
     });
     return () => { active = false; release(); };
   }, [bodyWindow, view.originalIndex, retry]);
-  if (bodyWindow && loaded?.window === bodyWindow && loaded.view.originalIndex === view.originalIndex) return <>{render(loaded.view)}</>;
+  if (bodyWindow && loaded && loaded.view.messageKey === view.messageKey && (loaded.window === bodyWindow ||
+    (view.bodyVersion && view.bodyVersion === loaded.view.bodyVersion && !view.message.content.some((item) => item.type === "image"))))
+    return <>{render(loaded.view)}</>;
   if (!error) return <HistoryContentLoading label={t("detailPageLoading")} messageKey={view.messageKey} />;
   return <div data-history-message-key={view.messageKey} data-history-body-pending className="min-h-24 p-3 text-sm text-[var(--cf-text-secondary)]" role="status">{error || t("detailPageLoading")}{error ? <button type="button" className="ml-2 underline" onClick={() => { setRetry((value) => value + 1); onRetry?.(); }}>{t("detailRetry")}</button> : null}</div>;
 }

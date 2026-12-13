@@ -8,6 +8,7 @@ import readline from "node:readline";
 import { detectRuntimeShell } from "../../history";
 import type { Message, RuntimeShell } from "../../history";
 import { dirKeyFromCwd, dirKeyOfFilePath } from "../shared/path";
+import { HistoryQuestions } from "../shared/questions";
 import { filterHistoryPreviewText } from "../shared/preview";
 import type { AntigravityParseOptions, AntigravitySessionDetails } from "./parser";
 
@@ -34,6 +35,7 @@ type SummaryRow = {
 type TranscriptRecord = {
   parent_conversation_id?: string;
   parent_cascade_id?: string;
+  tool_call_id?: string;
   step_index?: number;
   type?: string;
   source?: string;
@@ -221,7 +223,7 @@ function extractUserRequest(content: string): string {
 /**
  * 将一条 transcript 记录转换为 CodexFlow 历史消息。
  */
-function convertRecordToMessages(record: TranscriptRecord): Message[] {
+function convertRecordToMessages(record: TranscriptRecord, questions: HistoryQuestions): Message[] {
   const type = String(record.type || "").toUpperCase();
   const timestamp = typeof record.created_at === "string" ? record.created_at : undefined;
   const content = typeof record.content === "string" ? record.content : "";
@@ -238,9 +240,18 @@ function convertRecordToMessages(record: TranscriptRecord): Message[] {
     const items: Message["content"] = [];
     if (record.thinking) items.push({ type: "reasoning", text: String(record.thinking), tags: [tag] });
     if (content) items.push({ type: "output_text", text: content, tags: [tag] });
-    if (record.tool_calls) items.push({ type: "tool_call", text: JSON.stringify(record.tool_calls, null, 2), tags: [tag] });
-    return items.length > 0 ? [message("assistant", items)] : [];
+    const prompts: Message[] = [];
+    const calls = Array.isArray(record.tool_calls) ? record.tool_calls.filter((call) => {
+      const tool = call?.function ?? call;
+      const question = questions.ask(call?.id, tool?.name, tool?.arguments ?? tool?.args);
+      if (question) prompts.push({ ...question, timestamp });
+      return !question;
+    }) : record.tool_calls;
+    if (Array.isArray(calls) ? calls.length : calls) items.push({ type: "tool_call", text: JSON.stringify(calls, null, 2), tags: [tag] });
+    return items.length > 0 ? [message("assistant", items), ...prompts] : prompts;
   }
+  const answer = questions.answer(record.tool_call_id, content, type === "ERROR_MESSAGE");
+  if (answer) return [{ ...answer, timestamp }];
   if (type === "ERROR_MESSAGE")
     return [message("tool", [{ type: "tool_result", text: String(record.error || content || type), tags: [tag] }])];
   if (type === "CHECKPOINT") return [message("state", [{ type: "state", text: content || type, tags: [tag] }])];
@@ -302,10 +313,11 @@ export async function parseAntigravityAnchorFile(
     try {
       const result = await readTranscriptRecords(filePath, summaryOnly);
       skippedLines = result.skippedLines;
+      const questions = new HistoryQuestions();
       for (const record of result.records) {
         const parent = record.parent_conversation_id || record.parent_cascade_id;
         if (typeof parent === "string" && parent.trim()) nativeParentId ??= parent.trim();
-        const converted = convertRecordToMessages(record);
+        const converted = convertRecordToMessages(record, questions);
         if (!summaryOnly) messages.push(...converted);
         for (const msg of converted) {
           if (preview || msg.role !== "user") continue;
