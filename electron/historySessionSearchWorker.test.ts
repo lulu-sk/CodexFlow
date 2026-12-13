@@ -110,6 +110,29 @@ it.each(["余量不足", "写入时磁盘满"])("%s时仍搜到已索引的会�
   }
 });
 
+it("Codex 只索引异步回答正文，排除回执、结构字段和保密答案", async () => {
+  const filePath = records("async.jsonl", [
+    { type: "response_item", payload: { type: "function_call", name: "request_user_input_async", call_id: "secret",
+      arguments: '{"questions":[{"title":"口令","isSecret":true}]}' } },
+    { type: "response_item", payload: { type: "function_call_output", call_id: "secret", output: '{"accepted":true}' } },
+    message('<send_user_message_question_reply>[{"questionItemId":"secret","question":"口令","answer":"保密内容"},{"questionItemId":"public","question":"选哪项","answer":"公开答复"}]</send_user_message_question_reply>', "user"),
+  ]);
+  expect(await search("公开答复", { sources: [{ providerId: "codex", filePath }] })).toEqual({ positions: [0], status: "ready" });
+  for (const text of ["accepted", "questionItemId", "保密内容"]) expect((await search(text)).positions).toEqual([]);
+});
+
+it("Claude 问答可按题目和批注搜索，不收录请求快照或其他工具输出", async () => {
+  const filePath = records("questions.jsonl", [
+    { type: "assistant", message: { role: "assistant", content: [{ type: "tool_use", name: "AskUserQuestion", id: "q", input: { questions: [{ question: "验收方向" }] } }] } },
+    { type: "api-request-v2", message: { role: "assistant", content: "内部记录" } },
+    { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "q", content: "内部记录" }] },
+      toolUseResult: { answers: { q: "继续" }, annotations: { q: { notes: "补充批注" } } } },
+  ]);
+  expect(await search("验收方向", { sources: [{ providerId: "claude", filePath }] })).toEqual({ positions: [0], status: "ready" });
+  expect(await search("补充批注")).toEqual({ positions: [0], status: "ready" });
+  expect(await search("内部记录")).toEqual({ positions: [], status: "ready" });
+});
+
 it("读取各引擎的正文和辅助日志，跳过注入、思考及工具内容", async () => {
   const claude = records("claude.jsonl", [
     { type: "user", message: { role: "user", content: "<system-reminder>internal-only</system-reminder>\nClaude 正文" } },

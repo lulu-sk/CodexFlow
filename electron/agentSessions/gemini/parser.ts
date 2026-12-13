@@ -8,6 +8,7 @@ import { detectRuntimeShell } from "../../history";
 import type { Message, RuntimeShell } from "../../history";
 import { sha256Hex } from "../shared/crypto";
 import { geminiAgentParent } from "../shared/relations";
+import { HistoryQuestions } from "../shared/questions";
 import { createHistoryImageContent, extractImagePathCandidatesFromText } from "../shared/historyImage";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
@@ -287,6 +288,8 @@ export async function parseGeminiSessionFile(filePath: string, stat: Stats, opts
         if (imageItems.length > 0) content.push(...imageItems);
         if (content.length > 0) pushMessage({ role: role || "assistant", content });
       }
+      if (!summaryOnly && Array.isArray(it?.toolCalls))
+        for (const tool of it.toolCalls) appendGeminiQuestion(messages, tool);
       if (summaryOnly && preview && cwd) break;
     }
   }
@@ -618,6 +621,7 @@ function convertGeminiJsonlMessageToHistoryMessages(message: GeminiJsonlMessageR
 
     if (Array.isArray(message.toolCalls)) {
       for (const toolCall of message.toolCalls) {
+        if (appendGeminiQuestion(out, toolCall)) continue;
         const toolText = buildGeminiJsonlToolCallText(toolCall);
         if (toolText) out.push({ role: "assistant", content: [{ type: "tool_call", text: toolText }] });
         const resultText = buildGeminiJsonlToolResultText(toolCall);
@@ -628,6 +632,21 @@ function convertGeminiJsonlMessageToHistoryMessages(message: GeminiJsonlMessageR
   } catch {
     return [];
   }
+}
+
+/** Gemini 将提问和结果保存在同一个工具记录里。 */
+function appendGeminiQuestion(messages: Message[], tool: any): boolean {
+  if (tool?.name !== "ask_user") return false;
+  const questions = new HistoryQuestions();
+  const question = questions.ask("current", tool.name, tool.args);
+  if (!question) return false;
+  messages.push(question);
+  const cancelled = ["cancelled", "canceled", "error"].includes(tool.status);
+  if (cancelled || tool.result != null) {
+    const answer = questions.answer("current", tool.result, cancelled);
+    if (answer) messages.push(answer);
+  }
+  return true;
 }
 
 /**

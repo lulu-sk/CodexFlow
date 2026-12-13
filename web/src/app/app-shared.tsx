@@ -486,6 +486,8 @@ function getProviderIconSrc(providerId: string, providerItemById: Record<string,
 
 // 渲染端消息内容，支持可选 tags（用于嵌套类型筛选，如 message.input_text）
 type MessageContent = {
+  interaction?: "pending" | "question" | "answer" | "cancelled";
+  background?: "scheduled" | "task_notification";
   type: string;
   text: string;
   tags?: string[];

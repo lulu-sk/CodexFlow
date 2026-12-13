@@ -4,6 +4,7 @@
 import fs, { type Stats } from "node:fs";
 import path from "node:path";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
+import { HistoryQuestions } from "./agentSessions/shared/questions";
 import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile } from "./agentSessions/gemini/parser";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
@@ -29,7 +30,7 @@ export function readHistoryBodyVersion(source: SessionSearchSource): SourceVersi
     : providerId === "antigravity" && /\.db$/i.test(filePath) ? `${filePath}-wal` : undefined;
   const auxiliary = auxiliaryPath ? fs.statSync(auxiliaryPath, { throwIfNoEntry: false }) : undefined;
   const signature = [main.stat, auxiliary].map((stat) => stat && [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":"));
-  return { stat: main.stat, signature: signature.join("|"), auxiliarySize: auxiliary?.size || 0 };
+  return { stat: main.stat, signature: (providerId === "codex" ? "questions-v2|" : "questions-v1|") + signature.join("|"), auxiliarySize: auxiliary?.size || 0 };
 }
 
 /** 从 Codex 的消息与旧版事件中取出可见文本块，复用详情的上下文分类。 */
@@ -62,13 +63,16 @@ function codexBodyText(record: any): string {
 /** 流式读取逻辑会话，沿用压缩和分叉前缀规则，逐条交付正文。 */
 async function readCodexBody(filePath: string, write: (text: string) => void): Promise<CodexHistoryDependency[]> {
   const stream = await openCodexHistoryStream(filePath, 128 * 1024, { rawBytes: true, signal: AbortSignal.timeout(5000) });
+  const questions = new HistoryQuestions();
   let previous = "";
   try {
     await readBufferHistoryLines(stream, (line) => {
       let record: unknown;
       try { record = JSON.parse(line); }
       catch { return true; }
-      const text = codexBodyText(record);
+      const interaction = questions.codex(record);
+      if (interaction === null) return true;
+      const text = interaction?.content[0].text || codexBodyText(record);
       if (text && text !== previous) {
         write(text);
         previous = text;

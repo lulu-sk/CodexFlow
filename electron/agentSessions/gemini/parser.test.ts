@@ -295,6 +295,17 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
     expect(summary.dirKey).toBe("/mnt/e/workspace/codexflow");
   });
 
+  it("将 ask_user 的提问与函数答复展示为独立对话", async () => {
+    const fp = await writeTempJsonlAtRelPath([
+      { sessionId: "sample", projectHash: "a".repeat(64), startTime: "2026-01-01T00:00:00Z" },
+      { id: "request", type: "gemini", content: "", toolCalls: [{ name: "ask_user", args: { questions: [{ question: "方向" }] },
+        result: [{ functionResponse: { response: { output: "向左" } } }] }] },
+    ], "project/chats/session-example.jsonl");
+    const details = await parseGeminiSessionFile(fp, await fs.promises.stat(fp));
+    expect(details.messages.map((item) => item.content[0].interaction)).toEqual(["question", "answer"]);
+    expect(details.messages[1].content[0].text).toBe("向左");
+  });
+
   it("支持新版 Gemini JSONL 的消息更新与工具结果展示", async () => {
     const fp = await writeTempJsonlAtRelPath(
       [

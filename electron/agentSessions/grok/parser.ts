@@ -7,6 +7,7 @@ import readline from "node:readline";
 import { fileURLToPath } from "node:url";
 import { promises as fsp, type Stats } from "node:fs";
 import { detectRuntimeShell, type Message, type MessageContent, type RuntimeShell } from "../../history";
+import { HistoryQuestions } from "../shared/questions";
 import { createHistoryImageContent } from "../shared/historyImage";
 import { dirKeyFromCwd } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
@@ -305,11 +306,11 @@ function appendTextMessage(
   if (!text) return;
   const previous = messages[messages.length - 1];
   const previousContent = previous?.content?.[previous.content.length - 1];
-  if (!startNewMessage && previous?.role === role && previousContent?.type === type && (previous.content.length === 1 || role === "user")) {
+  if (!startNewMessage && !previousContent?.interaction && previous?.role === role && previousContent?.type === type && (previous.content.length === 1 || role === "user")) {
     previousContent.text += text;
     return;
   }
-  if (!startNewMessage && role === "user" && previous?.role === "user") {
+  if (!startNewMessage && !previousContent?.interaction && role === "user" && previous?.role === "user") {
     previous.content.push({ type, text, tags });
     return;
   }
@@ -321,7 +322,7 @@ function appendTextMessage(
  */
 function appendUserImageMessage(messages: Message[], imageContent: MessageContent, startNewMessage: boolean): void {
   const previous = messages[messages.length - 1];
-  if (!startNewMessage && previous?.role === "user") {
+  if (!startNewMessage && previous?.role === "user" && !previous.content[0]?.interaction) {
     previous.content.push(imageContent);
     return;
   }
@@ -331,7 +332,7 @@ function appendUserImageMessage(messages: Message[], imageContent: MessageConten
 /**
  * 将单条 Grok `session/update` 转换为通用历史消息，并返回是否追加了用户内容。
  */
-function appendUpdateMessage(messages: Message[], update: any, startNewUserMessage = false): boolean {
+function appendUpdateMessage(messages: Message[], update: any, questions: HistoryQuestions, startNewUserMessage = false): boolean {
   const updateType = asNonEmptyString(update?.sessionUpdate).toLowerCase();
   if (!updateType) return false;
 
@@ -363,6 +364,8 @@ function appendUpdateMessage(messages: Message[], update: any, startNewUserMessa
     return false;
   }
   if (updateType === "tool_call") {
+    const question = questions.ask(update.toolCallId, update._meta?.toolName ?? update.title, update.rawInput);
+    if (question) { messages.push(question); return false; }
     const payload = {
       id: update.toolCallId,
       title: update.title,
@@ -376,6 +379,10 @@ function appendUpdateMessage(messages: Message[], update: any, startNewUserMessa
     return false;
   }
   if (updateType === "tool_call_update") {
+    if (["completed", "failed", "cancelled"].includes(update.status)) {
+      const answer = questions.answer(update.toolCallId, update.rawOutput ?? update.content?.[0]?.content, update.status !== "completed");
+      if (answer) { messages.push(answer); return false; }
+    }
     const payload = {
       id: update.toolCallId,
       title: update.title,
@@ -539,6 +546,7 @@ export async function parseGrokSessionFile(filePath: string, stat: Stats, option
 
   const firstUserText = extractFirstVisibleUserText(liveUpdates);
   if (!summaryOnly) {
+    const questions = new HistoryQuestions();
     const renderTracker = createUserRunTurnTracker();
     let pendingUserMessageBoundary = false;
     for (const entry of liveUpdates) {
@@ -554,7 +562,7 @@ export async function parseGrokSessionFile(filePath: string, stat: Stats, option
         endUserRun(renderTracker);
         pendingUserMessageBoundary = false;
       }
-      if (!isHostTurn && appendUpdateMessage(messages, update, pendingUserMessageBoundary)) {
+      if (!isHostTurn && appendUpdateMessage(messages, update, questions, pendingUserMessageBoundary)) {
         pendingUserMessageBoundary = false;
       }
     }

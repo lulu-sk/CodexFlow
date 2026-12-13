@@ -58,6 +58,17 @@ afterEach(() => {
 });
 
 describe("Antigravity transcript 与索引会话", () => {
+  it("仅关联带明确编号的提问、取消与父会话", async () => {
+    const file = writeTranscript(path.join(home, "antigravity-cli"), "child", [
+      JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", parent_cascade_id: "parent",
+        tool_calls: [{ id: "q", name: "ask_user", args: { question: "选择" } }] }),
+      JSON.stringify({ step_index: 2, type: "ERROR_MESSAGE", tool_call_id: "q", content: "已拒绝" }),
+    ]);
+    const session = await parse(file);
+    expect(session.codexRelationship?.nativeParentId).toBe("parent");
+    expect(session.messages.filter((m) => m.content[0].interaction).map((m) => m.content[0].interaction)).toEqual(["question", "cancelled"]);
+  });
+
   it("DB 会话的列表预排序、摘要和详情都优先使用官方活动时间", async () => {
     const cli = path.join(home, "antigravity-cli");
     writeSummaries(cli, [{ id: "conv-db", time: "2026-03-16 10:00:00.1234567+00:00" }]);

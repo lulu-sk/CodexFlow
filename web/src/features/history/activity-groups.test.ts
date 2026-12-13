@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { HistoryMessage } from "@/types/host";
-import { buildHistoryActivityGroups, formatHistoryActivityDuration, resolveHistoryActivityVisibility } from "./activity-groups";
+import { buildHistoryActivityGroups, findFinishingHistoryActivity, formatHistoryActivityDuration, resolveHistoryActivityVisibility } from "./activity-groups";
 
 /** 创建不包含本地信息的协议消息，覆盖旧记录与带阶段信息的新记录。 */
 function message(role: string, type: string, extra: Partial<HistoryMessage> = {}): HistoryMessage {
@@ -8,6 +8,17 @@ function message(role: string, type: string, extra: Partial<HistoryMessage> = {}
 }
 
 describe("历史执行过程折叠", () => {
+  it("末尾为改动卡片时保留视口内的过程，不重开已经被用户收起的旧组", () => {
+    const groups = buildHistoryActivityGroups([
+      message("assistant", "output_text", { phase: "commentary" }),
+      message("assistant", "turn_diff"),
+      message("assistant", "output_text", { phase: "final_answer" }),
+    ]);
+    expect(findFinishingHistoryActivity(groups, 1, new Set([0]))?.anchorIndex).toBe(2);
+    expect(findFinishingHistoryActivity(groups, 1, new Set([1]))).toBeUndefined();
+    expect(findFinishingHistoryActivity(groups, 2, new Set([0]))).toBeUndefined();
+  });
+
   it("按轮次折叠过程，最终答复、文件变更和压缩摘要保留独立入口", () => {
     const messages = [
       message("user", "input_text", { turnId: "turn-a", timestamp: "2026-01-01T00:00:00Z" }),
@@ -21,7 +32,7 @@ describe("历史执行过程折叠", () => {
       message("assistant", "output_text", { turnId: "turn-b", phase: "commentary" }),
     ];
     const groups = buildHistoryActivityGroups(messages);
-    expect(groups).toEqual([{ id: "turn-a:5", anchorIndex: 5, messageIndices: [1, 2, 3], durationMs: 51000 }]);
+    expect(groups).toEqual([{ id: "turn-a:1", anchorIndex: 5, messageIndices: [1, 2, 3], durationMs: 51000 }]);
     const views = messages.map((_, originalIndex) => ({ originalIndex }));
     const collapsed = resolveHistoryActivityVisibility(views, groups, new Set(), false);
     expect(collapsed.messages.map((view) => view.originalIndex)).toEqual([0, 4, 5, 6, 7, 8]);
@@ -55,13 +66,19 @@ describe("历史执行过程折叠", () => {
     expect(buildHistoryActivityGroups(messages)).toEqual([]);
   });
 
-  it("旧版多条助手正文可折叠，子代理通知不切断执行过程", () => {
+  it("旧记录和多条最终答复分别保留，子代理通知不覆盖之前的答复", () => {
     const groups = buildHistoryActivityGroups([
       message("user", "input_text"), message("assistant", "output_text"),
       message("user", "subagent_notification"), message("assistant", "output_text"),
     ]);
-    expect(groups[0]?.messageIndices).toEqual([1]);
-    expect(groups[0]?.durationMs).toBeUndefined();
+    expect(groups).toEqual([]);
+    const rows = [
+      message("assistant", "output_text", { phase: "commentary", stableId: "start" }),
+      message("assistant", "output_text", { phase: "final_answer" }),
+    ];
+    const first = buildHistoryActivityGroups(rows);
+    expect(first[0].id).toBe("legacy:start");
+    expect(buildHistoryActivityGroups([...rows, message("assistant", "output_text", { phase: "final" })])).toEqual(first);
   });
 
   it("筛选没有可见过程时不显示空按钮，不隐藏与变更混合的消息", () => {

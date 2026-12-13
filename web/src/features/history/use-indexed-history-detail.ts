@@ -14,6 +14,14 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
   const [loading, setLoading] = useState(false);
   const [retryNonce, setRetryNonce] = useState(0);
   const currentToken = useRef("");
+  const displayedToken = useRef("");
+  /** 新目录提交后才释放旧正文和图片的读取权限。 */
+  const commit = (token: string) => {
+    const previous = displayedToken.current;
+    displayedToken.current = token;
+    if (previous && previous !== token && previous !== currentToken.current)
+      void window.host.history.detailClose({ token: previous });
+  };
   const latestFingerprint = useRef(fingerprint);
   latestFingerprint.current = fingerprint;
   const refreshRef = useRef<() => void>(() => {});
@@ -22,6 +30,7 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
     setSnapshot(null); setPreview(null); setError("");
     return () => {
       const token = currentToken.current;
+      commit("");
       currentToken.current = "";
       if (token) void window.host.history.detailClose({ token });
     };
@@ -48,7 +57,7 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
             const previous = currentToken.current;
             currentToken.current = reply.value.token;
             setSnapshotSource(source); setSnapshot(reply.value); setPreview(null);
-            if (previous && previous !== reply.value.token) void window.host.history.detailClose({ token: previous });
+            if (previous && previous !== displayedToken.current && previous !== reply.value.token) void window.host.history.detailClose({ token: previous });
             completedFingerprint = wanted;
           } catch (reason) {
             if (active && wanted === latestFingerprint.current) {
@@ -73,12 +82,12 @@ export function useIndexedHistorySource(enabled: boolean, filePath: string, fing
 
   useEffect(() => { refreshRef.current(); }, [fingerprint]);
 
-  return { snapshot: enabled && snapshotSource === source ? snapshot : null, preview: enabled && preview?.source === source ? preview.views : [], error, loading, retry: () => setRetryNonce((value) => value + 1) };
+  return { commit, snapshot: enabled && snapshotSource === source ? snapshot : null, preview: enabled && preview?.source === source ? preview.views : [], error, loading, retry: () => setRetryNonce((value) => value + 1) };
 }
 
 /** 查询全历史的筛选、命中和图片绑定目录，正文仍通过独立页面接口按需取得。 */
 export function useIndexedHistoryQuery(snapshot: DetailSnapshot | null, query: DetailQuery) {
-  const [state, setState] = useState<{ token: string; key: string; result: DetailQueryResult } | null>(null);
+  const [state, setState] = useState<{ snapshot: DetailSnapshot; key: string; result: DetailQueryResult } | null>(null);
   const [error, setError] = useState("");
   const [loading, setLoading] = useState(false);
   const queryKey = JSON.stringify(query);
@@ -89,10 +98,14 @@ export function useIndexedHistoryQuery(snapshot: DetailSnapshot | null, query: D
     const requestId = crypto.randomUUID();
     void window.host.history.detailQuery({ token: snapshot.token, requestId, query: JSON.parse(queryKey) }).then((reply) => {
       if (!reply.ok) throw new Error(reply.error);
-      if (active) setState({ token: snapshot.token, key: queryKey, result: reply.value });
-    }).catch((reason) => { if (active) { setState(null); setError(String(reason?.message || reason)); } })
+      if (active) setState({ snapshot, key: queryKey, result: reply.value });
+    }).catch((reason) => { if (active) setError(String(reason?.message || reason)); })
       .finally(() => { if (active) setLoading(false); });
     return () => { active = false; void window.host.history.detailCancel({ requestId }); };
   }, [snapshot?.token, snapshot?.version, queryKey]);
-  return { result: state?.token === snapshot?.token && state?.key === queryKey ? state.result : null, error, loading };
+  // 同一会话追加时维持可读目录。切换来源或修改搜索条件不复用旧结果。
+  const display = state && snapshot && state.snapshot.id === snapshot.id
+    && (state.key === queryKey || (state.snapshot.token !== snapshot.token && JSON.parse(state.key).search === query.search))
+    ? state : null;
+  return { result: display?.result ?? null, snapshot: display?.snapshot, error, loading };
 }

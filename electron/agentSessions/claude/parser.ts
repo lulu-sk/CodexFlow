@@ -11,6 +11,7 @@ import { createHistoryImageContent } from "../shared/historyImage";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
 import { claudeAgentParent } from "../shared/relations";
+import { HistoryQuestions } from "../shared/questions";
 import { splitClaudeUserContext } from "./user-context";
 import type { HistoryLineLocation } from "../../historyLineReader";
 
@@ -67,6 +68,10 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
   let runtimeShell: RuntimeShell = "unknown";
   const messages: Message[] = [];
   const readToolPathById = new Map<string, string>();
+  const questions = new HistoryQuestions();
+  let turnId: string | undefined;
+  let timestamp: string | undefined;
+  let background: Message["content"][number]["background"];
   let messageError: { error: unknown } | undefined;
 
   const pushMessage = (msg: Message) => {
@@ -75,6 +80,8 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
     if (!Array.isArray(msg.content) || msg.content.length === 0) return;
     if (messageError) return;
     try {
+      if (turnId) msg.turnId = turnId;
+      if (timestamp) msg.timestamp = timestamp;
       if (opts?.onMessage) opts.onMessage(msg);
       else {
         opts?.detailIndex?.retainMessage(msg);
@@ -149,7 +156,11 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         const trimmed = line.trim();
         if (!trimmed) return;
         lineCount++;
-        if (line.length > maxLineChars) { skippedLines++; return; }
+        if (line.length > maxLineChars) {
+          if (location) location.oversized = true;
+          skippedLines++;
+          return;
+        }
         let obj: any;
         try {
           obj = JSON.parse(trimmed);
@@ -159,13 +170,30 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
 
         // 接口请求快照会重放对话并附带系统指令，不属于新的历史消息。
         if (/^api-request(?:-|$)/i.test(String(obj?.type || ""))) return;
-        if (location) opts?.detailIndex?.mapRecord(obj, location);
+        if (!obj || typeof obj !== "object") return;
+        if (location) {
+          // 只缓存重放所需字段，避免复制工具结果的冗余原文、系统快照和调用统计。
+          const { type, uuid, timestamp, ts, time, cwd, project, workingDirectory, working_dir, sessionId, session_id, session,
+            turnPromptId, turnOrigin, sourceToolAssistantUUID, promptId, message, role, sender, content, text,
+            isMeta, isCompactSummary, promptSource, toolUseResult } = obj;
+          opts?.detailIndex?.mapRecord({ type, uuid, timestamp, ts, time, cwd, project, workingDirectory, working_dir, sessionId, session_id, session,
+            turnPromptId, turnOrigin, sourceToolAssistantUUID, promptId, message, role, sender, content, text,
+            isMeta, isCompactSummary, promptSource, toolUseResult: toolUseResult?.answers ? { answers: toolUseResult.answers, annotations: toolUseResult.annotations } : undefined }, location);
+        }
 
         trySetRawDate(obj?.timestamp ?? obj?.ts ?? obj?.time);
         trySetCwd(obj?.cwd ?? obj?.project ?? obj?.workingDirectory ?? obj?.working_dir);
         trySetResumeId(obj?.sessionId ?? obj?.session_id ?? obj?.session);
         trySetResumeId(obj?.message?.sessionId ?? obj?.message?.session_id);
 
+        timestamp = typeof obj.timestamp === "string" ? obj.timestamp : undefined;
+        if (typeof obj.turnPromptId === "string" && obj.turnPromptId) {
+          turnId = obj.turnPromptId;
+          background = ["task_notification", "scheduled"].includes(obj.turnOrigin) ? obj.turnOrigin : undefined;
+        } else if (obj.type === "user" && !obj.sourceToolAssistantUUID && !(Array.isArray(obj.message?.content) && obj.message.content.some((b: any) => b?.type === "tool_result"))) {
+          turnId = obj.promptId || obj.uuid;
+          background = undefined;
+        }
         // 兼容 Claude JSONL 常见结构：{ message: { role, content } }
         const messageObj = (obj && typeof obj === "object" && obj.message && typeof obj.message === "object") ? obj.message : null;
         const roleRaw = String(messageObj?.role ?? obj?.role ?? obj?.sender ?? obj?.type ?? "").toLowerCase();
@@ -186,10 +214,15 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
           }
         } else if (primaryText) {
           const type = role === "assistant" ? "output_text" : "text";
-          pushMessage({ role, content: [{ type, text: primaryText }] });
+          const stop = messageObj?.stop_reason;
+          const phase = role !== "assistant" ? undefined : stop === "end_turn" ? "final_answer" : stop === "tool_use" ? "commentary" : undefined;
+          pushMessage({ role, ...(phase ? { phase } : {}), content: [{ type, text: primaryText, ...(background && role === "assistant" ? { background } : {}) }] });
         }
-        if (opts?.onMessage) return;
-        const structuredToolMessages = extractClaudeStructuredToolMessages(messageObj ?? obj, readToolPathById);
+        const structuredToolMessages = extractClaudeStructuredToolMessages(messageObj ?? obj, readToolPathById, questions, obj.toolUseResult, !!opts?.onMessage);
+        if (opts?.onMessage) {
+          for (const message of structuredToolMessages) pushMessage(message);
+          return;
+        }
         if (thinkingText) {
           pushMessage({ role: "assistant", content: [{ type: "meta", text: thinkingText }] });
         }
@@ -302,20 +335,22 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
 }
 
 type ClaudeToolBlock = { kind: "tool_call" | "tool_result"; text: string };
-type ClaudeStructuredToolMessage = { role: "assistant" | "tool"; content: Message["content"] };
 
 /**
  * 中文说明：从 Claude 内容块中提取结构化的工具消息，并为 `Read -> tool_result.image` 建立路径关联。
  */
-function extractClaudeStructuredToolMessages(source: any, readToolPathById: Map<string, string>): ClaudeStructuredToolMessage[] {
+function extractClaudeStructuredToolMessages(source: any, readToolPathById: Map<string, string>, questions: HistoryQuestions, result: any, textOnly: boolean): Message[] {
   try {
     const content = source?.content;
     if (!Array.isArray(content)) return [];
 
-    const out: ClaudeStructuredToolMessage[] = [];
+    const out: Message[] = [];
     for (const block of content) {
       const type = String(block?.type || "").toLowerCase();
       if (type === "tool_use" || type === "tool-use" || type === "tool_call" || type === "tool-call") {
+        const question = questions.ask(block.id, block.name, block.input);
+        if (question) { out.push(question); continue; }
+        if (textOnly) continue;
         const toolCallText = buildClaudeToolUseText(block);
         const toolUseId = typeof block?.id === "string" ? block.id.trim() : "";
         const filePath = typeof block?.input?.file_path === "string" ? tidyPathCandidate(block.input.file_path) : "";
@@ -324,6 +359,9 @@ function extractClaudeStructuredToolMessages(source: any, readToolPathById: Map<
         continue;
       }
       if (type === "tool_result" || type === "tool-result") {
+        const answer = questions.answer(block.tool_use_id, result?.answers ? result : block.content, block.is_error === true);
+        if (answer) { out.push(answer); continue; }
+        if (textOnly) continue;
         const toolResultContent = buildClaudeToolResultContents(block, readToolPathById);
         if (toolResultContent.length > 0) out.push({ role: "tool", content: toolResultContent });
       }

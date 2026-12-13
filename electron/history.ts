@@ -13,6 +13,7 @@ import { isUNCPath, uncToWsl, getSessionsRootsFastAsync } from './wsl';
 import { perfLogger } from './log';
 import settings from './settings';
 import { shouldDiscoverWslRoots } from './wslAccessPolicy';
+import { HistoryQuestions } from "./agentSessions/shared/questions";
 import { extractTaggedPrefix } from './agentSessions/shared/taggedPrefix';
 import { createHistoryImageContent, extractImagePathCandidatesFromText } from './agentSessions/shared/historyImage';
 import { deriveGeminiProjectHashCandidatesFromPath, extractGeminiProjectHashFromPath } from './agentSessions/gemini/parser';
@@ -49,6 +50,8 @@ export type HistorySummary = {
 };
 // 消息内容：支持可选 tags（用于嵌套类型筛选，例如 message.input_text）
 export type MessageContent = {
+  interaction?: "pending" | "question" | "answer" | "cancelled";
+  background?: "scheduled" | "task_notification";
   type: string;
   text: string;
   tags?: string[];
@@ -1945,6 +1948,7 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   const __seenInstructions = new Set<string>();
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
   const imagePathCandidatesByCallId = new Map<string, string[]>();
+  const questions = new HistoryQuestions();
   const execImageCalls = new Map<string, { turnId: string; literals: string; ordered: boolean; views: { path: string; index: number }[]; ambiguous: boolean }>();
   const turnDiffMessagesByKey = new Map<string, Message>();
   const turnDiffSourceByKey = new Map<string, 'apply_patch' | 'file_change' | 'turn_diff'>();
@@ -2601,7 +2605,11 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
       if (obj.type === 'turn_context' && obj.payload?.cwd && !historyCwd)
         historyCwd = normalizeCodexFileChangeCwd(obj.payload.cwd);
 
-      if (obj.type === 'compacted' || completedItemType === 'contextcompaction') {
+      const interaction = questions.codex(obj);
+      if (interaction === null) return lineIndex + 1;
+      if (interaction) {
+        messages.push(withTurnId(interaction, codexTurnId));
+      } else if (obj.type === 'compacted' || completedItemType === 'contextcompaction') {
         const text = typeof obj.payload?.message === 'string' ? obj.payload.message : pretty(obj.payload || obj);
         messages.push(withTurnId({ role: 'compaction', content: [{ type: 'context_compaction', text, tags: ['context_compaction'] }] }, codexTurnId));
       } else if (obj.type === 'message' || obj.record_type === 'message' || (obj.type === 'response_item' && obj.payload && (obj.payload.type === 'message' || obj.payload.record_type === 'message'))) {

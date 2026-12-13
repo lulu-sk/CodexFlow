@@ -25,15 +25,15 @@ function isActivityMessage(message: HistoryMessage): boolean {
 function isUserTurnBoundary(message: HistoryMessage): boolean {
   return message.role.toLowerCase() === "user" && message.content.some((item) => (
     ["input_text", "text", "image"].includes(item.type.toLowerCase())
-    && !item.tags?.includes("developer")
+    && !item.interaction && !item.tags?.includes("developer")
   ));
 }
 
-/** 根据协议中的最终答复标记判断锚点；旧记录只将没有阶段标记的助手正文作为候选。 */
+/** 只有明确标记的过程正文可以收起，未知阶段保留原文。 */
 function isFinalAnswer(message: HistoryMessage): boolean {
   if (message.role.toLowerCase() !== "assistant") return false;
   const phase = String(message.phase || "").toLowerCase();
-  if (phase && phase !== "final" && phase !== "final_answer") return false;
+  if (phase === "commentary" || phase === "analysis") return false;
   return message.content.some((item) => ["output_text", "text"].includes(item.type.toLowerCase()));
 }
 
@@ -52,10 +52,7 @@ export function buildHistoryActivityGroups(messages: readonly HistoryMessage[]):
 
   /** 收束当前轮次；只有最终答复之前确实存在执行内容时才提供折叠入口。 */
   const flush = (endIndex: number): void => {
-    let anchorIndex = -1;
-    for (let index = startIndex; index < endIndex; index += 1)
-      if (isFinalAnswer(messages[index])) anchorIndex = index;
-    if (anchorIndex < 0) return;
+    const anchorIndex = endIndex - 1;
     const messageIndices: number[] = [];
     for (let index = startIndex; index < anchorIndex; index += 1)
       if (isActivityMessage(messages[index]) && !messages[index].content.some((item) => item.type === "turn_diff"))
@@ -70,7 +67,7 @@ export function buildHistoryActivityGroups(messages: readonly HistoryMessage[]):
         ? completedAt - startedAt
         : undefined;
     groups.push({
-      id: `${anchor.turnId || turnId || "legacy"}:${anchorIndex}`,
+      id: `${anchor.turnId || turnId || "legacy"}:${messages[messageIndices[0]].stableId ?? messageIndices[0]}`,
       anchorIndex,
       messageIndices,
       durationMs: measuredDuration,
@@ -81,14 +78,23 @@ export function buildHistoryActivityGroups(messages: readonly HistoryMessage[]):
     const message = messages[index];
     const nextTurnId = message.turnId || "";
     if (index > startIndex && (isUserTurnBoundary(message) || (turnId && nextTurnId && turnId !== nextTurnId))) {
-      flush(index);
       startIndex = index;
       turnId = "";
     }
     if (nextTurnId) turnId = nextTurnId;
+    if (isFinalAnswer(message)) {
+      flush(index + 1);
+      startIndex = index + 1;
+      turnId = "";
+    }
   }
-  flush(messages.length);
   return groups;
+}
+
+/** 结束回复可能紧跟在独立的文件改动卡片后，按正在阅读的过程行决定是否保留展开。 */
+export function findFinishingHistoryActivity(groups: readonly HistoryActivityGroup[], previousTail: number, reading: ReadonlySet<number>) {
+  return groups.find((group) => group.anchorIndex > previousTail
+    && group.messageIndices.some((index) => reading.has(index)));
 }
 
 /** 应用折叠状态，始终把入口放在可展开内容之前；搜索时保留用户之前的展开选择。 */
