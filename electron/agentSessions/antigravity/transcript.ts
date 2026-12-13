@@ -48,7 +48,7 @@ const RESIDUAL_FILE_NAME = "transcript.jsonl";
 /**
  * 读取 SQLite 构造器；测试可通过 global 注入，生产路径延迟加载 better-sqlite3。
  */
-export function getSqliteDatabaseConstructor(): new (filePath: string, options?: Record<string, unknown>) => any {
+export function getSqliteDatabaseConstructor(): new (filePath: string | Buffer, options?: Record<string, unknown>) => any {
   const injected = (global as any).__antigravityDatabaseCtorForTest;
   if (typeof injected === "function") return injected;
   const mod = require("better-sqlite3");

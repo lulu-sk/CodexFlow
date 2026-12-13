@@ -6,6 +6,7 @@ import * as fsp from "node:fs/promises";
 import path from "node:path";
 import type { Stats } from "node:fs";
 import { detectRuntimeShell } from "../../history";
+import { isWslSharePath } from "../../wslAccessPolicy";
 import type { Message, RuntimeShell } from "../../history";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
@@ -646,12 +647,12 @@ function tableHasColumn(db: any, tableName: string, columnName: string): boolean
 /**
  * 从 DB 轻量读取 step 行。
  */
-function readStepRows(filePath: string, limit?: number): { rows: StepRow[]; trajectoryId?: string; cascadeId?: string } {
+function readStepRows(filePath: string | Buffer, limit?: number): { rows: StepRow[]; trajectoryId?: string; cascadeId?: string } {
   const Database = getSqliteDatabaseConstructor();
   const db = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
     try { db.pragma("query_only = ON"); } catch {}
-    try { db.pragma("busy_timeout = 1000"); } catch {}
+    try { db.pragma(typeof filePath === "string" && isWslSharePath(filePath) ? "busy_timeout = 0" : "busy_timeout = 1000"); } catch {}
     const tables = new Set<string>(db.prepare("select name from sqlite_master where type='table'").all().map((row: any) => String(row.name || "")));
     if (!tables.has("steps")) return { rows: [] };
     let trajectoryId = "";
@@ -683,6 +684,27 @@ function readStepRows(filePath: string, limit?: number): { rows: StepRow[]; traj
     };
   } finally {
     try { db.close(); } catch {}
+  }
+}
+
+/** WSL 共享盘有时无法取得 SQLite 读锁。只对小且已落盘的数据库使用只读内存副本。 */
+async function readSessionSteps(filePath: string, stat: Stats, limit: number) {
+  try { return readStepRows(filePath, limit); }
+  catch (error) {
+    if (!isWslSharePath(filePath) || (error as NodeJS.ErrnoException).code !== "SQLITE_BUSY"
+      || stat.size < 100 || stat.size > 16 * 1024 * 1024) throw error;
+    const bytes = await fsp.readFile(filePath);
+    const [current, wal, journal] = await Promise.all([
+      fsp.stat(filePath), ...["-wal", "-journal"].map(suffix => fsp.stat(filePath + suffix).catch(e => {
+        if (e.code !== "ENOENT") throw e;
+        return undefined;
+      })),
+    ]);
+    if (wal?.size || journal?.size || bytes.length !== stat.size || current.size !== stat.size
+      || current.mtimeMs !== stat.mtimeMs || bytes.toString("ascii", 0, 16) !== "SQLite format 3\0") throw error;
+    // SQLite 反序列化不支持 WAL 模式，只修改内存副本的读写版本，绝不改会话文件。
+    if (bytes[18] === 2 && bytes[19] === 2) bytes[18] = bytes[19] = 1;
+    return readStepRows(bytes, limit);
   }
 }
 
@@ -735,7 +757,7 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   };
 
   try {
-    const { rows, trajectoryId, cascadeId } = readStepRows(filePath, maxSteps);
+    const { rows, trajectoryId, cascadeId } = await readSessionSteps(filePath, stat, maxSteps);
     const metaItems: string[] = [];
     if (trajectoryId) metaItems.push(`trajectory_id: ${trajectoryId}`);
     if (cascadeId) metaItems.push(`cascade_id: ${cascadeId}`);
