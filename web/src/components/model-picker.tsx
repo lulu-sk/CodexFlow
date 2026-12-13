@@ -30,7 +30,7 @@ type Props = ModelListRequest & {
 };
 
 /** 缩短引擎已经展示的品牌前缀，保留实际模型编号用于提交。 */
-function label(model: AgentModel | string) {
+export function modelLabel(model: AgentModel | string) {
   // Grok 允许任意自定义名称，优先展示目标编号，原名称仍用于匹配终端回显。
   if (typeof model !== "string" && (model.targetId || /^grok-/i.test(model.id)))
     return (model.targetId ?? model.id).replace(/^grok-/i, "Grok ");
@@ -40,8 +40,28 @@ function label(model: AgentModel | string) {
 }
 
 /** 回退只比较模型和档位，速度由当前会话独立控制。 */
-function sameChoice(a?: ModelChoice, b?: ModelChoice) {
+export function sameChoice(a?: ModelChoice, b?: ModelChoice) {
   return !!a && a.id === b?.id && a.effort === b.effort;
+}
+
+/** 两处选择器都只标出项目书签，勾号单独表示当前选择。 */
+export function ModelOption({ providerId, model, saved, checked, disabled, onClick }: {
+  providerId: ModelListRequest["providerId"];
+  model: AgentModel;
+  saved?: ModelChoice;
+  checked: boolean;
+  disabled?: boolean;
+  onClick: () => void;
+}) {
+  const { t } = useTranslation("terminal");
+  return <button type="button" className="cf-model-option aria-pressed:bg-[var(--cf-surface-hover)]"
+    title={model.id} aria-pressed={checked} disabled={disabled} onClick={onClick}>
+    <span className="truncate">{modelLabel(model)}</span>
+    {model.targetId && <small className="truncate">{model.id}</small>}
+    {saved && canRestoreModel(providerId, model, saved) &&
+      <small className="shrink-0" title={levelName(saved.effort)}>{t("modelPicker.projectDefault")}</small>}
+    {checked && <Check size={15} className="shrink-0 text-[var(--cf-accent)]"/>}
+  </button>;
 }
 
 /** 拖动只改变预览，松手才向当前终端提交一次。 */
@@ -314,7 +334,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   }
   const home = destination(saved);
   const target = home ?? ((sending || queued) && destination(current)) ?? destination(previous);
-  const restoreLabel = target && [t(home ? "modelPicker.restore" : "modelPicker.back"), label(target.model),
+  const restoreLabel = target && [t(home ? "modelPicker.restore" : "modelPicker.back"), modelLabel(target.model),
     levelName(target.option.effort)].filter(Boolean).join(" · ");
   const restoreButton = target && (
     <button type="button" className="cf-model-restore" title={restoreLabel} aria-label={restoreLabel} disabled={locked}
@@ -332,7 +352,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   return <>
     <button type="button" ref={trigger} {...{ popovertarget: panelId }} className="cf-model-trigger" aria-haspopup="dialog" title={title} aria-label={current ? undefined : title} onClick={prepareOpen}>
       {speed && speed !== "standard" && <span className="cf-speed-badge" aria-label={speed} role="img"><SpeedIcon speed={speed}/></span>}
-      {current ? <span className="truncate">{label(current.displayName ?? active ?? current.id)}</span> : <SlidersHorizontal size={15}/>}
+      {current ? <span className="truncate">{modelLabel(current.displayName ?? active ?? current.id)}</span> : <SlidersHorizontal size={15}/>}
       {buttonLevel && <span className="cf-model-level" data-motion={appearance.motion} data-level={buttonLevel}>{levelName(buttonLevel)}</span>}
     </button>
     <div id={panelId} ref={panel} {...{ popover: "auto" }} className="cf-model-panel" role="dialog" aria-label={title}>
@@ -350,17 +370,12 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
         {catalog?.bundled && <p>{t("modelPicker.bundled")}</p>}
         {catalog?.stale && <p>{t("modelPicker.stale")}</p>}
         {warning && <p>{warning}</p>}
-        {models.map(m => <button type="button" className="cf-model-option" key={m.id} title={m.id} disabled={locked} onClick={() => {
+        {models.map(m => <ModelOption key={m.id} providerId={providerId} model={m} saved={saved} checked={model === m} disabled={locked} onClick={() => {
           showList(false);
           if (find(current?.id) === m && !current?.inferred) { select(current); return; }
           const next = chooseModel(m, m.defaultEffort ?? (m.variants ? m.efforts[0] : undefined));
           void apply(next, false);
-        }}>
-          <span className="truncate">{label(m)}</span>
-          {m.targetId && <small className="truncate">{m.id}</small>}
-          {m.id === catalog?.defaultId && <small>{t("modelPicker.default")}</small>}
-          {model?.id === m.id && <Check size={15}/>}
-        </button>)}
+        }}/>)}
       </div> : <div className="cf-model-controls" data-motion={appearance.motion} data-level={effort}>
         <div className="cf-model-header">
           <div className="cf-model-actions">
@@ -373,7 +388,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
           <button type="button" className="cf-model-name" disabled={locked} onClick={() => { setMessage(""); showList(true); }} title={hint || warning || title}>
             <strong>{levelName(effort) || t("modelPicker.effort")}</strong>
             <span aria-live="polite">
-              <span className="truncate">{notice || label((active === model && current?.displayName) || model)}</span>{!notice && <ChevronRight size={12}/>}
+              <span className="truncate">{notice || modelLabel((active === model && current?.displayName) || model)}</span>{!notice && <ChevronRight size={12}/>}
             </span>
           </button>
           {restoreButton}

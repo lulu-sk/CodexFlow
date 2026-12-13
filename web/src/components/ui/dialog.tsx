@@ -116,6 +116,8 @@ function handleGlobalDialogKeydown(event: KeyboardEvent) {
     if (list.length === 0) return;
     const topmost = list[list.length - 1];
     if ((event as any).isComposing) return;
+    // 让原生弹层先处理退出和确认，避免调档时误关窗口或直接创建工作区。
+    if (typeof HTMLElement.prototype.showPopover === "function" && topmost.querySelector("[popover]:popover-open")) return;
 
     if (event.key === "Enter") {
       // 没有确认动作的弹窗只让当前按钮自身响应 Enter。

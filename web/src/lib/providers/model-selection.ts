@@ -17,13 +17,19 @@ export function modelPreferenceKey(projectId: string, provider: string, terminal
   return "cf.model." + JSON.stringify([projectId, provider, terminal, terminal === "wsl" ? distro : ""]);
 }
 
+/** 项目书签和工作区草稿都只接受安全的模型编号和档位。 */
+export function parseModelChoice(value: unknown): ModelChoice | undefined {
+  if (!value || typeof value !== "object" || !("id" in value)) return;
+  const effort = "effort" in value ? value.effort : undefined;
+  if (typeof value.id === "string" && validId.test(value.id)
+    && (effort === undefined || (typeof effort === "string" && /^[a-z]{1,20}$/.test(effort))))
+    return { id: value.id, effort };
+}
+
 /** 旧版本或损坏的本地选项不能破坏终端启动。 */
 export function readModelChoice(key: string): ModelChoice | undefined {
   try {
-    const value = JSON.parse(localStorage.getItem(key) || "null");
-    if (typeof value?.id === "string" && validId.test(value.id)
-      && (value.effort === undefined || (typeof value.effort === "string" && /^[a-z]{1,20}$/.test(value.effort))))
-      return { id: value.id, effort: value.effort };
+    return parseModelChoice(JSON.parse(localStorage.getItem(key) || "null"));
   } catch {}
 }
 
