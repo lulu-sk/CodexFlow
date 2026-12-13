@@ -104,9 +104,10 @@ import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
+import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
 import { sendNativeModelCommand } from "@/lib/providers/model-terminal";
-import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice } from "@/lib/providers/model-selection";
+import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
 import { createCodexTurnCompletionProbe, inspectCodexTurnCompletion, observeCodexTurnCompletionBoundary, type CodexTurnCompletionProbe } from "@/lib/codex-turn-completion";
@@ -1969,6 +1970,7 @@ export default function CodexFlowManagerUI() {
   const ptyByTabRef = useRef<Record<string, string>>(initialPtyByTab);
   const [ptyByTab, setPtyByTab] = useState<Record<string, string>>(() => initialPtyByTab);
   const modelSessions = useRef(new Map<string, ModelSession>());
+  const worktreeModels = useRef<WorktreeModelPlan>(new Map());
   // 会话只存在当前窗口内，终端关闭或重启后释放对应记录。
   useEffect(() => {
     const live = new Set(Object.values(ptyByTab));
@@ -8260,13 +8262,15 @@ export default function CodexFlowManagerUI() {
     providerId: GitWorktreeProviderId;
     env: Required<ProviderEnv>;
     useYolo?: boolean;
+    launchModel?: ModelChoice;
   }): string => {
     const providerId = args.providerId;
     const env = args.env;
     if (typeof args.useYolo !== "boolean") return buildProviderStartupCmd(providerId, env);
 
     const raw = buildProviderBaseStartupCmd(providerId);
-    const adjusted = resolveStartupCmdWithYolo({ providerId, startupCmd: raw, enabled: args.useYolo });
+    const adjusted = modelLaunchCommand(providerId,
+      resolveStartupCmdWithYolo({ providerId, startupCmd: raw, enabled: args.useYolo }), args.launchModel);
 
     if (providerId === "codex") {
       return injectCodexTraceEnv({ cmd: adjusted || raw || codexCmd, traceEnabled: codexTraceEnabled, terminalMode: env.terminal as any });
@@ -11552,6 +11556,7 @@ export default function CodexFlowManagerUI() {
   const openProviderConsoleInProject = useCallback(async (args: {
     project: Project;
     providerId: GitWorktreeProviderId;
+    launchModel?: ModelChoice;
     startupCmd: string;
     codexPrimaryCmd?: string;
     envOverride?: Required<ProviderEnv>;
@@ -11568,6 +11573,7 @@ export default function CodexFlowManagerUI() {
       name: String(tabName),
       nameSource: "default",
       providerId,
+      launchModel: args.launchModel,
       windowId: currentWindowId,
       logs: [],
       createdAt: Date.now(),
@@ -11631,6 +11637,7 @@ export default function CodexFlowManagerUI() {
   const startProviderInstanceInProject = useCallback(async (args: {
     project: Project;
     providerId: GitWorktreeProviderId;
+    launchModel?: ModelChoice;
     prompt?: string;
     promptSource?: WorktreePromptSource;
     useYolo?: boolean;
@@ -11644,7 +11651,9 @@ export default function CodexFlowManagerUI() {
         void window.host.codex.warmUltrafastCatalog({ winPath: project.winPath, wslPath: project.wslPath }).catch(() => {});
       const requestedEnv = getProviderEnv(providerId);
       const env = await resolveVisibleProviderEnv(providerId, requestedEnv, { persist: true });
-      const baseCmd = buildProviderStartupCmdForWorktreeCreate({ providerId, env, useYolo: args.useYolo });
+      const launchModel = env.terminal === requestedEnv.terminal && (env.terminal !== "wsl" || env.distro === requestedEnv.distro)
+        ? args.launchModel : undefined;
+      const baseCmd = buildProviderStartupCmdForWorktreeCreate({ providerId, env, useYolo: args.useYolo, launchModel });
       const prepared = await prepareProviderLaunch({
         providerId,
         requestedEnv,
@@ -11674,7 +11683,7 @@ export default function CodexFlowManagerUI() {
         ? prepared.startupCmd
         : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal as any, baseCmd: prepared.startupCmd, prompt });
       const started = await openProviderConsoleInProject({
-        project, providerId, startupCmd, envOverride: prepared.env,
+        project, providerId, startupCmd, launchModel, envOverride: prepared.env,
         codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
       });
       const tabId = String(started.tabId || "").trim();
@@ -11714,6 +11723,7 @@ export default function CodexFlowManagerUI() {
     repoProject: Project;
     baseBranch: string;
     instances: Array<{ providerId: GitWorktreeProviderId; count: number }>;
+    modelQueue?: (ModelChoice | undefined)[];
     prompt?: string;
     promptSource?: WorktreePromptSource;
     /** 新建子 worktree 的备注基名；为空则不自动写入备注。 */
@@ -11898,7 +11908,7 @@ export default function CodexFlowManagerUI() {
     /**
      * 单个 worktree 创建成功后，立即并发执行后续逻辑（入库、挂树、启动对应引擎）。
      */
-    const runPostCreateForWorktreeAsync = async (state: WorktreeCreateTaskItemSnapshot): Promise<void> => {
+    const runPostCreateForWorktreeAsync = async (state: WorktreeCreateTaskItemSnapshot, launchModel?: ModelChoice): Promise<void> => {
       const worktreeKey = String(state?.key || "").trim();
       if (!worktreeKey) return;
       if (haltPostCreateIfCanceled(worktreeKey)) return;
@@ -11942,6 +11952,7 @@ export default function CodexFlowManagerUI() {
         const started = await startProviderInstanceInProject({
           project: wtProject,
           providerId,
+          launchModel,
           prompt: args.prompt,
           promptSource: args.promptSource,
           useYolo: args.useYolo,
@@ -11971,12 +11982,13 @@ export default function CodexFlowManagerUI() {
      */
     const dispatchPostCreateJobs = (states: WorktreeCreateTaskItemSnapshot[]): void => {
       if (stopPostCreate) return;
-      for (const state of states) {
+      // 快照按计划的目录编号排序，包含尚未完成和失败的项；目录编号本身可能跳号。
+      for (const [index, state] of states.entries()) {
         if (!state || state.status !== "success") continue;
         const key = String(state.key || "").trim();
         if (!key || scheduledPostKeys.has(key)) continue;
         scheduledPostKeys.add(key);
-        const job = runPostCreateForWorktreeAsync(state).catch(() => {});
+        const job = runPostCreateForWorktreeAsync(state, args.modelQueue?.[index]).catch(() => {});
         postJobs.push(job);
       }
     };
@@ -16999,6 +17011,7 @@ export default function CodexFlowManagerUI() {
               if (!canSubmit) return;
               setDialog({ creating: true, error: undefined });
 
+              const modelQueue = worktreeModelQueue(providerQueue, worktreeModels.current);
               const promptSource: WorktreePromptSource = {
                 chips: worktreeCreateDialog.promptChips,
                 draft: worktreeCreateDialog.promptDraft,
@@ -17021,6 +17034,7 @@ export default function CodexFlowManagerUI() {
                 const started = await startProviderInstanceInProject({
                     project: wtProject,
                     providerId,
+                    launchModel: modelQueue[i],
                     promptSource,
                     useYolo: worktreeCreateDialog.useYolo,
                   });
@@ -17049,6 +17063,7 @@ export default function CodexFlowManagerUI() {
                   repoProject: repo,
                   baseBranch,
                   instances: remainingInstances,
+                  modelQueue: modelQueue.slice(reuseCount),
                   promptSource,
                   remarkBaseName: worktreeCreateDialog.remarkBaseName,
                   useYolo: worktreeCreateDialog.useYolo,
@@ -17214,7 +17229,7 @@ export default function CodexFlowManagerUI() {
                         </div>
                     </div>
 
-                    <div className="grid grid-cols-5 gap-2">
+                    <div className="grid grid-cols-3 gap-2 sm:grid-cols-5">
                       {BUILT_IN_AGENT_PROVIDER_IDS.map((pid) => {
                           const icon = pid === "codex"
                             ? (themeMode === "dark" ? openaiDarkIconUrl : openaiIconUrl)
@@ -17230,6 +17245,7 @@ export default function CodexFlowManagerUI() {
                           const enabledInMulti = count > 0;
                           const selectedInSingle = worktreeCreateDialog.singleProviderId === pid;
                           const isActive = isMulti ? enabledInMulti : selectedInSingle;
+                          const env = getProviderEnv(pid);
 
                           return (
                               <div
@@ -17242,7 +17258,7 @@ export default function CodexFlowManagerUI() {
                                           setDialog({ singleProviderId: pid });
                                       }
                                   }}
-                                  className={`group relative cursor-pointer rounded-md border px-2 py-1 transition-all flex flex-col items-center justify-center gap-1 h-14 ${
+                                  className={`group relative min-w-0 cursor-pointer rounded-md border px-1 py-1 transition-all flex flex-col items-center justify-center gap-0.5 h-[72px] ${
                                       isActive
                                           ? "border-[var(--cf-accent)] bg-[var(--cf-accent)]/5 ring-1 ring-[var(--cf-accent)] shadow-sm"
                                           : "border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-solid)] dark:hover:bg-[var(--cf-surface-hover)]"
@@ -17267,13 +17283,18 @@ export default function CodexFlowManagerUI() {
                                   <span className={`font-medium text-[10px] ${isActive ? "text-[var(--cf-accent)]" : "text-slate-500 dark:text-[var(--cf-text-secondary)]"}`}>
                                       {getProviderLabel(pid)}
                                   </span>
+                                  {isActive && canChooseModel(pid, buildProviderBaseStartupCmd(pid)) && (
+                                    <WorktreeModelPicker key={modelPreferenceKey(repo.id, pid, env.terminal, env.distro)}
+                                      projectId={repo.id} providerId={pid} terminal={env.terminal} distro={env.distro}
+                                      name={getProviderLabel(pid)} count={isMulti ? count : 1} appearance={effortAppearance} plan={worktreeModels.current}/>
+                                  )}
 
                                   {isMulti && (
                                       <div
-                                          className={`absolute bottom-1 right-1 transition-all ${isActive ? "opacity-100 scale-100" : "opacity-0 scale-90 pointer-events-none"}`}
+                                          className={`absolute top-1 right-1 transition-all ${isActive ? "opacity-100 scale-100" : "opacity-0 scale-90 pointer-events-none"}`}
                                           onClick={(e) => e.stopPropagation()}
                                       >
-                                          <div className="flex items-center bg-white dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700 px-1 h-5 shadow-sm">
+                                          <div className="flex items-center bg-white dark:bg-slate-800 rounded border border-slate-200 dark:border-slate-700 px-0.5 h-4 shadow-sm">
                                               <span className="text-[9px] text-slate-400 mr-1 font-bold">x</span>
                                               <input
                                                   type="number"
