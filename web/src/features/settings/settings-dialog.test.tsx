@@ -70,11 +70,28 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     await render(true);
     const slider = document.querySelector(".cf-model-slider")!;
     expect(slider.getAttribute("data-motion")).toBe("smooth");
-    await clickButton("settings:effortStyle.quick");
-    await clickButton("settings:effortStyle.dots");
+    /** 从设置页共用的下拉框选择档位外观。 */
+    const chooseStyle = async (current: string, next: string) => {
+      await clickButton("settings:effortStyle." + current);
+      const option = Array.from(document.querySelectorAll<HTMLElement>('[role="option"]'))
+        .find(item => item.textContent === "settings:effortStyle." + next);
+      expect(option).toBeDefined();
+      await act(async () => option!.click());
+    };
+    await chooseStyle("smooth", "quick");
+    await chooseStyle("stars", "dots");
+    const group = slider.closest("section")!;
+    await act(async () => group.querySelector<HTMLButtonElement>('[aria-label="settings:effortStyle.mint"]')!.click());
+    expect(slider.getAttribute("style")).toContain("#00a8cb");
+    await act(async () => group.querySelector<HTMLButtonElement>('[aria-label="settings:effortStyle.custom"]')!.click());
+    expect(group.querySelectorAll('input[type="color"]')).toHaveLength(3);
+    await act(async () => group.querySelector<HTMLInputElement>('[role="switch"]')!.click());
+    expect(slider.getAttribute("data-meteor")).toBe("false");
     expect(slider.getAttribute("data-motion")).toBe("quick");
     expect(slider.getAttribute("data-particles")).toBe("dots");
     await clickButton("settings:effortStyle.reset");
+    expect(slider.getAttribute("data-meteor")).toBe("true");
+    expect(slider.getAttribute("style")).toContain("#087aff");
     expect(slider.getAttribute("data-motion")).toBe("smooth");
     expect(slider.getAttribute("data-particles")).toBe("stars");
     const probes = [...Object.values(storage), ...Object.values(history), sessionRoots, listDistros, getHomeDir, detectPwsh];

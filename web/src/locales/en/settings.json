@@ -173,6 +173,12 @@
   },
   "effortStyle": {
     "title": "Reasoning slider",
+    "help": "Customize the reasoning effort slider in model menus.",
+    "custom": "Custom colors",
+    "violet": "Blue and violet",
+    "mint": "Mint",
+    "sunset": "Sunset",
+    "silver": "Silver",
     "reset": "Reset style",
     "preview": "Drag to preview",
     "start": "Start",

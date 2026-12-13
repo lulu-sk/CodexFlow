@@ -173,6 +173,12 @@
   },
   "effortStyle": {
     "title": "推理强度滑杆",
+    "help": "调整模型菜单中推理强度滑杆的外观。",
+    "custom": "自定义配色",
+    "violet": "蓝紫",
+    "mint": "薄荷",
+    "sunset": "落日",
+    "silver": "银灰",
     "reset": "恢复外观",
     "preview": "拖动预览",
     "start": "起始色",
