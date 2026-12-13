@@ -72,6 +72,12 @@ describe("resolveHistoryLocalPathLink", () => {
     });
   });
 
+  it("文件名里的编码井号和百分号不会被截断或解码两次", () => {
+    expect(resolveHistoryLocalPathLink("file:///C:/workspace/a%23b%2523.txt#L7")).toMatchObject({ openPath: "C:\\workspace\\a#b%23.txt", line: 7 });
+    expect(resolveHistoryLocalPathLink("C:/workspace/a%23b.md:8-10")).toMatchObject({ openPath: "C:/workspace/a#b.md", line: 8 });
+    expect(resolveHistoryLocalPathLink("C:%5Cworkspace%5Cmain.cs#L42")).toMatchObject({ openPath: "C:\\workspace\\main.cs", line: 42 });
+  });
+
   it("非本地路径链接返回 null", () => {
     expect(resolveHistoryLocalPathLink("https://example.com/docs")).toBeNull();
   });

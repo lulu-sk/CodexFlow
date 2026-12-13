@@ -33,7 +33,7 @@ export const DETAIL_MAX_CATALOGUE_BYTES = 32 * 1024 * 1024;
 export const DETAIL_INDEX_BYTES = 256 * 1024 * 1024;
 export const DETAIL_LARGE_INDEX_BYTES = 2 * DETAIL_INDEX_BYTES;
 
-/** 历史正文相对引用的批量查找条件，目录提示来自同一条回复。 */
+/** 历史正文的批量查找条件，盘符路径只查原址，目录提示来自同一条回复。 */
 export type HistoryPathRequest = { path: string; hints: string[] };
 /** 唯一确认存在的本地目标。 */
 export type HistoryPathTarget = { path: string; directory: boolean };
@@ -44,5 +44,15 @@ export type HistoryPathResult = HistoryPathTarget | null | undefined;
 export function isHistoryRelativePath(value: string): boolean {
   return value.length <= 4096
     && /^[\p{L}\p{M}\p{N}_.@%+#() -]+(?:[\\/][\p{L}\p{M}\p{N}_.@%+#() -]+)*[\\/]?$/u.test(value)
-    && !value.split(/[\\/]/).some((part) => part && /^[. ]+$/.test(part));
+    && !value.split(/[\\/]/).some((part) => /[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
+}
+
+/** 只自动探测普通盘符路径，排除网络共享、设备名、父级跳转和数据流。 */
+export function isHistoryDrivePath(value: string): boolean {
+  return value.length <= 4096 && /^[a-z]:[\\/]/i.test(value) && isHistoryRelativePath(value.slice(3));
+}
+
+/** 主进程和正文共用同一组可查路径限制。 */
+export function isHistoryLookupPath(value: unknown): value is string {
+  return typeof value === "string" && (isHistoryRelativePath(value) || isHistoryDrivePath(value));
 }

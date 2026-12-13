@@ -154,6 +154,89 @@ describe("HistoryMarkdown 渲染", () => {
     });
   });
 
+  it("绝对目录和同条回复列出的产物校验后可点，安装包只在文件管理器定位", async () => {
+    const dir = "C:\\workspace\\验收 1\\";
+    const resolvePaths = mockResolvePaths({
+      [dir]: { path: dir.slice(0, -1), directory: true },
+      "desktop.zip": dir + "desktop.zip",
+      "mobile.apk": dir + "mobile.apk",
+    });
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { resolvePaths }, utils: { openPath, showInFolder } };
+    const host = await renderHistoryMarkdown("位置：`" + dir + "`\n- `desktop.zip`\n- `mobile.apk`", "a .lucide-folder", "C:\\workspace");
+    const links = Array.from(host.querySelectorAll("a"));
+    expect(links.map((link) => link.textContent)).toEqual([dir, "desktop.zip", "mobile.apk"]);
+    expect(resolvePaths.mock.calls[0][0].items).toEqual([
+      { path: dir, hints: [] }, { path: "desktop.zip", hints: [dir] }, { path: "mobile.apk", hints: [dir] },
+    ]);
+    for (const link of links) await act(async () => link.click());
+    expect(openPath.mock.calls.flat()).toEqual([dir.slice(0, -1), dir + "desktop.zip"]);
+    expect(showInFolder.mock.calls.flat()).toEqual([dir + "mobile.apk"]);
+  });
+
+  it("正文和行内代码共用原址校验，保留路径字符和行号，不在外链、命令或错误位置生成链接", async () => {
+    const file = "C:\\workspace\\src\\main.ts";
+    const special = "C:\\workspace\\a#b%23.cmd";
+    const resolvePaths = mockResolvePaths({ [file]: file, "c:/workspace/src/main.ts": file, [special]: special });
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { resolvePaths }, utils: { openPathAtPosition } };
+    const text = [
+      "位置：C:\\workspace\\src\\main.ts:7:2，参见 src/main.ts。",
+      "`/mnt/c/workspace/src/main.ts:8-12` 和 `" + special + "`",
+      "[过期](C:/workspace/old.md) `C:\\workspace\\gone.md`",
+      "`\\\\remote\\share\\demo.md` `C:\\workspace\\..\\demo.md` `C:\\nul` `node src/main.ts`",
+      "[`C:\\workspace\\src\\main.ts`](https://example.test/)",
+      "~~~text\nC:\\workspace\\src\\main.ts\n~~~",
+    ].join("\n\n");
+    const host = await renderHistoryMarkdown(text, "a[title]", "C:\\workspace");
+    const links = Array.from(host.querySelectorAll<HTMLAnchorElement>("a[title]"));
+    expect(links.map((link) => link.title)).toEqual([file, file, file, special]);
+    expect(host.textContent).toContain("位置：C:\\workspace\\src\\main.ts:7:2，参见 src/main.ts。");
+    expect(host.querySelectorAll("a")).toHaveLength(5);
+    expect(host.querySelector("pre a, a a")).toBeNull();
+    expect(resolvePaths.mock.calls.flatMap(([args]) => args.items.map((item) => item.path))).toEqual([
+      file, "c:/workspace/src/main.ts", special, "C:/workspace/old.md", "C:\\workspace\\gone.md",
+    ]);
+    for (const link of [links[0], links[2], links[3]]) await act(async () => link.click());
+    expect(openPathAtPosition.mock.calls).toEqual([
+      [file, expect.objectContaining({ line: 7, column: 2 })],
+      [file, expect.objectContaining({ line: 8 })],
+      [special, expect.objectContaining({ line: 1, editorOnly: true })],
+    ]);
+  });
+
+  it("引号包围的空格路径保留全文，转义只解一次，不把截断的父目录、示例和失效链接变成跳转", async () => {
+    const base = "C:\\workspace";
+    const file = base + "\\中文 目录\\报告#1.md";
+    const resolvePaths = mockResolvePaths({ [file]: file, [base]: { path: base, directory: true } });
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderHistoryMarkdown([
+      "查看 “C:\\workspace\\中文 目录\\报告#1.md”，以及 C:\\workspace copy\\missing.md。",
+      "`file:///C:/workspace/中文%20目录/报告%231.md`",
+      "[示例](/unknown/project/main.ts) [过期](C:/workspace/gone.ts) `../docs/file.md`",
+    ].join("\n\n"), "a[title]", base);
+    expect(Array.from(host.querySelectorAll("a"), (link) => link.title)).toEqual([file, file]);
+    expect(host.textContent).toContain("“" + file + "”");
+    expect(resolvePaths.mock.calls[0][0].items.map((item) => item.path)).toEqual([file, "C:\\workspace copy\\missing.md", "C:/workspace/gone.ts"]);
+  });
+
+  it("目录提示不会影响后文，未确认的安装包和行范围不按同名文件补找", async () => {
+    const base = "C:\\workspace";
+    const folder = base + "\\output\\";
+    const resolvePaths = mockResolvePaths({ "README.md": base + "\\README.md" });
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderHistoryMarkdown([
+      "产物 `" + folder + "`\n- `missing.apk`",
+      "另见 `README.md` 和 `src/main.ts:4-12`、`other.apk`。",
+    ].join("\n\n"), "a[title]", base);
+    expect(host.querySelectorAll("a")).toHaveLength(1);
+    expect(resolvePaths.mock.calls[0][0].items).toEqual([
+      { path: folder, hints: [] }, { path: "missing.apk", hints: [folder] },
+      { path: "README.md", hints: [] }, { path: base + "\\src\\main.ts", hints: [] }, { path: base + "\\other.apk", hints: [] },
+    ]);
+  });
+
   it("行内相对路径确认存在后才成为链接，跳到指定行并跳过代码块、已有链接和找不到的路径", async () => {
     const base = resolveHistoryInlinePathBase("C:\\workspace\\project", "/mnt/c/workspace/project");
     const app = "C:\\workspace\\project\\src\\App.tsx";

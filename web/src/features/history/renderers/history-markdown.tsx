@@ -12,7 +12,7 @@ import { Code2, ExternalLink, FileCode2, FileText, Folder } from "lucide-react";
 import type { Data as HastData, Element, Root, RootContent } from "hast";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { normalizePathScopeKey } from "@/lib/path-scope";
-import { isHistoryRelativePath, type HistoryPathRequest, type HistoryPathTarget } from "../../../../../electron/history-detail/contracts";
+import { isHistoryDrivePath, isHistoryRelativePath, type HistoryPathRequest, type HistoryPathTarget } from "../../../../../electron/history-detail/contracts";
 import { cn } from "@/lib/utils";
 import { joinWinAbs } from "@/lib/wsl";
 import { HistoryContentLoading } from "../history-content-loading";
@@ -23,6 +23,8 @@ declare module "hast" {
     historyCodeSource?: string;
     /** 同一条回复里的目录，供相对引用查找。 */
     historyPathHints?: string[];
+    /** 自动识别的路径保留原文，不作为网页地址交给浏览器。 */
+    historyInlinePath?: ResolvedHistoryLocalLink;
   }
 }
 
@@ -44,8 +46,8 @@ type ResolvedHistoryLocalLink = {
   rawPath: string;
   /** 实际用于系统打开的路径（去掉行号等后缀）。 */
   openPath: string;
-  /** 相对引用可通过当前会话的工具记录定位。 */
-  relativePath?: string;
+  /** 需要主进程确认的原始路径，绝对路径只查原址。 */
+  lookupPath?: string;
   directory?: boolean;
   /** 行号（可选，1-based）。 */
   line?: number;
@@ -69,7 +71,6 @@ type HistoryMarkdownLinkMenuContextValue = {
 
 const HistoryMarkdownLinkMenuContext = React.createContext<HistoryMarkdownLinkMenuContextValue | null>(null);
 const HistoryMarkdownCodeBlockContext = React.createContext(false);
-const HistoryMarkdownAnchorContext = React.createContext(false);
 type HistoryInlinePathContextValue = { base?: string; claudeToken?: string };
 export const HistoryInlinePathBaseContext = React.createContext<HistoryInlinePathContextValue>({});
 const EMPTY_HISTORY_PATH_HINTS: string[] = [];
@@ -279,8 +280,8 @@ function normalizeFileUriToPath(uri: string): string {
     const u = new URL(normalized);
     if (u.protocol !== "file:") return raw;
 
-    const host = decodeURIComponent(u.host || "");
-    const pathname = decodeURIComponent(u.pathname || "");
+    const host = u.host || "";
+    const pathname = u.pathname || "";
     const hash = String(u.hash || "");
     const driveMatch = pathname.match(/^\/([a-zA-Z]):\/(.*)$/);
     if (driveMatch) {
@@ -347,7 +348,6 @@ function parseLocalPathPosition(value: string, stripUnknownHash = true): { openP
   const hashLineMatch = s.match(/^(.*)#L(\d+)(?:C(\d+))?(?:-L?\d+(?:C\d+)?)?$/i);
   if (hashLineMatch) {
     const openPath = String(hashLineMatch[1] || "");
-    if (!isLocalAbsolutePath(openPath)) return { openPath: s };
     return {
       openPath,
       line: toPositiveInt(hashLineMatch[2]),
@@ -358,7 +358,6 @@ function parseLocalPathPosition(value: string, stripUnknownHash = true): { openP
   const hashNumericMatch = s.match(/^(.*)#(\d+)(?::(\d+))?$/);
   if (hashNumericMatch) {
     const openPath = String(hashNumericMatch[1] || "");
-    if (!isLocalAbsolutePath(openPath)) return { openPath: s };
     return {
       openPath,
       line: toPositiveInt(hashNumericMatch[2]),
@@ -366,11 +365,10 @@ function parseLocalPathPosition(value: string, stripUnknownHash = true): { openP
     };
   }
 
-  const suffixMatch = s.match(/:(\d+)(?::(\d+))?$/);
+  const suffixMatch = s.match(/:(\d+)(?::(\d+)|-\d+)?$/);
   if (suffixMatch) {
     const idx = typeof suffixMatch.index === "number" ? suffixMatch.index : -1;
     const openPath = idx >= 0 ? s.slice(0, idx) : "";
-    if (!isLocalAbsolutePath(openPath)) return { openPath: s };
     return {
       openPath,
       line: toPositiveInt(suffixMatch[1]),
@@ -381,7 +379,7 @@ function parseLocalPathPosition(value: string, stripUnknownHash = true): { openP
   const hashIdx = s.indexOf("#");
   if (stripUnknownHash && hashIdx >= 0) {
     const noHash = s.slice(0, hashIdx);
-    if (isLocalAbsolutePath(noHash)) return { openPath: noHash };
+    return { openPath: noHash };
   }
 
   return { openPath: s };
@@ -395,11 +393,12 @@ export function resolveHistoryLocalPathLink(href: string | null | undefined): Re
   if (!rawHref) return null;
   if (rawHref.startsWith("#")) return null;
 
-  const decoded = decodeHrefSafely(rawHref);
-  const candidate = /^file:/i.test(decoded) ? normalizeFileUriToPath(decoded) : decoded;
-  const rawPath = stripPathQuery(candidate);
-  const parsed = parseLocalPathPosition(rawPath);
-  const openPath = String(parsed.openPath || "").trim();
+  // 先解析真正的锚点，再解码文件名，避免把 %23 当作行号分隔符。
+  const candidate = /^file:/i.test(rawHref) ? normalizeFileUriToPath(rawHref) : rawHref;
+  const encoded = stripPathQuery(candidate);
+  const parsed = parseLocalPathPosition(encoded);
+  const rawPath = decodeHrefSafely(encoded);
+  const openPath = decodeHrefSafely(parsed.openPath).trim();
   if (!isLocalAbsolutePath(openPath)) return null;
   return { rawPath, openPath, line: parsed.line, column: parsed.column };
 }
@@ -430,6 +429,7 @@ const HISTORY_OPENABLE_EXTENSIONS = new Set(
   "jsx ts tsx mts cts cs csproj c cc cpp h hpp rs go java kt swift vue svelte md mdx txt log json jsonl yaml yml toml ini xml htm html css sass scss less sql pdf csv tsv png jpg jpeg gif webp bmp ico avif svg mp4 m4v mov mkv webm avi wav mp3 ogg flac asset prefab unity meta shader hlsl cginc asmdef asmref fbx rendertexture bnk sqlite zip zst gitignore gitattributes editorconfig".split(" "),
 );
 const HISTORY_EDIT_ONLY_EXTENSIONS = new Set("js mjs cjs py rb php sh bash zsh fish ps1 psm1 psd1 cmd bat vbs".split(" "));
+const HISTORY_REVEAL_ONLY_EXTENSIONS = new Set("apk aab 7z rar tar gz patch diff mat nsh".split(" "));
 
 /** 提取文件扩展名，也识别 .gitignore 这类点文件。 */
 function historyPathExtension(value: string): string {
@@ -441,49 +441,125 @@ function resolveHistoryRelativeLink(value: string, base: string, explicit: boole
   const text = value.trim();
   if (!text || text.length > 4096 || /^[\\/#]/.test(text)) return null;
   const raw = text.replace(/^\.[\\/]/, "");
-  const position = parseLocalPathPosition("/" + (explicit ? stripPathQuery(raw) : raw), explicit);
-  const relativePath = explicit ? decodeHrefSafely(position.openPath.slice(1)) : position.openPath.slice(1);
+  const position = parseLocalPathPosition(explicit ? stripPathQuery(raw) : raw, explicit);
+  const relativePath = explicit ? decodeHrefSafely(position.openPath) : position.openPath;
   if (!isHistoryRelativePath(relativePath)) return null;
   const ext = historyPathExtension(relativePath);
   if (position.line && !ext && !/[\\/]/.test(text)) return null;
   const directory = /[\\/]$/.test(relativePath);
   const looksLikeDirectory = directory || (!ext && !position.line && (/^\.[\\/]/.test(text)
     || /[\\/]/.test(relativePath) && /\p{Lu}/u.test(relativePath)));
-  if (!explicit && ((!looksLikeDirectory && !HISTORY_OPENABLE_EXTENSIONS.has(ext) && !HISTORY_EDIT_ONLY_EXTENSIONS.has(ext))
+  if (!explicit && ((!looksLikeDirectory && !HISTORY_OPENABLE_EXTENSIONS.has(ext) && !HISTORY_EDIT_ONLY_EXTENSIONS.has(ext) && !HISTORY_REVEAL_ONLY_EXTENSIONS.has(ext))
     || /^(?:node|npm|npx|pnpm|yarn|git|bash|sh|python3?|pwsh|powershell|dotnet|cd|cat|ls|rg|grep)\s/i.test(text))) return null;
   return {
     ...position,
     directory,
-    relativePath,
+    lookupPath: relativePath,
     rawPath: joinWinAbs(base, explicit ? decodeHrefSafely(raw) : raw),
     openPath: joinWinAbs(base, relativePath),
   };
 }
 
-/** 从已经解析的行内节点收集目录，代码块里的示例路径不参与查找。 */
-function rehypeHistoryPathHints(base: string) {
+/** 只转换明确的盘符前缀，不为普通 Linux 路径猜测发行版。 */
+function historyDrivePath(value: string): string {
+  return value.replace(/^\/mnt\/([a-z])\//i, "$1:/").replace(/^\/(?=[a-z]:[\\/])/i, "");
+}
+
+/** 盘符和挂载盘可直接确认，普通文本中的相对路径也只查写明的位置。 */
+function resolveHistoryInlinePath(value: string, base?: string, plain = false): ResolvedHistoryLocalLink | null {
+  const text = value.trim();
+  if (!text || text.length > 4096) return null;
+  const raw = historyDrivePath(text);
+  if (/^file:\/\/\/[a-z]:\//i.test(text) && !/[?\\]|\/\.\.?(?:\/|$)/.test(decodeHrefSafely(text))) {
+    const link = resolveHistoryLocalPathLink(text);
+    return link && isHistoryDrivePath(link.openPath) ? { ...link, lookupPath: link.openPath } : null;
+  }
+  if (/^[a-z]:[\\/]/i.test(raw)) {
+    const position = parseLocalPathPosition(raw, false);
+    const lookupPath = position.openPath;
+    if (!isHistoryDrivePath(lookupPath)) return null;
+    return { ...position, rawPath: text, lookupPath, directory: /[\\/]$/.test(lookupPath) };
+  }
+  if (!base) return null;
+  const relative = resolveHistoryRelativeLink(text, base, false);
+  if (relative && !plain && !/:\d+-\d+$/.test(text) && !HISTORY_REVEAL_ONLY_EXTENSIONS.has(historyPathExtension(relative.openPath))) return relative;
+  // 小写目录容易与分支、包名混淆，禁止按后缀或工具记录猜测。
+  if (!relative && (!/^[\w.-]+(?:[\\/][\w.-]+)+$/.test(text) || /^(?:origin|upstream|release|feature|fix|hotfix)\//i.test(text)
+    || historyPathExtension(text) || !isHistoryRelativePath(text))) return null;
+  const lookupPath = relative?.openPath || joinWinAbs(base, text);
+  return isHistoryDrivePath(lookupPath) ? { ...relative, rawPath: text, openPath: lookupPath, lookupPath } : null;
+}
+
+/** 只拆有明确边界的正文路径，保留引号、标点和原始空白。 */
+function splitHistoryPathText(value: string, base?: string): RootContent[] {
+  const nodes: RootContent[] = [];
+  let cursor = 0;
+  // 盘符后的空格可能属于目录名，必须整段验证，避免后半截又被当成项目相对路径。
+  const paths = /(?<![^\s（(：，、])(?:"([^"\n]+)"|“([^”\n]+)”|'([^'\n]+)'|((?:[a-z]:[\\/]|\/mnt\/[a-z]\/)[^\r\n"'“”‘’，。；、（）<>|]+|\.?[a-z_][\w.-]*[\\/][^\s"'“”‘’，。；、（）<>|]+))(?=$|[\s，。；、）])/giu;
+  for (const match of value.matchAll(paths)) {
+    const text = match[1] || match[2] || match[3] || match[4].trimEnd();
+    if (!/[\\/]/.test(text)) continue;
+    const start = match.index + (match[4] ? 0 : 1);
+    if (!/^(?:[a-z]:[\\/]|\/mnt\/|file:\/\/\/)/i.test(text) && !/[\\/]$|\.[a-z0-9]+(?:[:#].*)?$/i.test(text)) continue;
+    const link = resolveHistoryInlinePath(text, base, true);
+    if (!link) continue;
+    if (start > cursor) nodes.push({ type: "text", value: value.slice(cursor, start) });
+    nodes.push({ type: "element", tagName: "a", properties: {}, data: { historyInlinePath: link }, children: [{ type: "text", value: text }] });
+    cursor = start + text.length;
+  }
+  if (cursor < value.length) nodes.push({ type: "text", value: value.slice(cursor) });
+  return nodes;
+}
+
+/** 只处理正文和行内代码，已有链接、代码块和图片内部不再拆分。 */
+function rehypeHistoryPathHints(base?: string) {
   return (tree: Root) => {
     const hints = new Set<string>();
     const references: Element[] = [];
-    /** 链接文字只显示标签，目录线索取实际目标。 */
-    const visit = (node: RootContent): void => {
-      if (node.type !== "element" || node.tagName === "pre") return;
-      const explicit = node.tagName === "a";
-      if (!explicit && node.tagName !== "code") {
-        node.children.forEach(visit);
-        return;
+    const folders = new Set<string>();
+    /** 目录线索只取原始目标，不能信任链接标签。 */
+    const visit = (node: RootContent): RootContent[] => {
+      if (node.type === "text" && /[\\/]/.test(node.value)) {
+        const parts = splitHistoryPathText(node.value, base);
+        for (const part of parts) {
+          const link = part.data?.historyInlinePath;
+          if (folders.size <= 8 && link?.directory && link.lookupPath && /^(?:[a-z]:|\/mnt\/)/i.test(link.rawPath)) folders.add(link.lookupPath);
+        }
+        return parts;
       }
-      references.push(node);
-      if (hints.size >= 8) return;
+      if (node.type !== "element" || node.tagName === "pre") return [node];
+      if (node.tagName !== "a" && node.tagName !== "code") {
+        node.children = node.children.flatMap(visit) as Element["children"];
+        return [node];
+      }
+      const explicit = node.tagName === "a";
       const value = explicit ? node.properties.href : node.children[0]?.type === "text" ? node.children[0].value : undefined;
-      if (typeof value !== "string" || !/(?:[\\/]|%2f|%5c)(?:[?#].*)?$/i.test(value)) return;
-      const link = resolveHistoryRelativeLink(value, base, explicit);
-      if (link?.directory && link.relativePath) hints.add(link.relativePath);
+      if (typeof value !== "string") return [node];
+      const link = explicit ? (base ? resolveHistoryRelativeLink(value, base, true) : null) : resolveHistoryInlinePath(value, base);
+      if (!link?.lookupPath) return [node];
+      if (!explicit) {
+        // 带明确目录的产物清单保留文件名，让主进程一并排查同名冲突。
+        if (folders.size && !/[\\/]/.test(value) && HISTORY_REVEAL_ONLY_EXTENSIONS.has(historyPathExtension(value)) && isHistoryRelativePath(value)) link.lookupPath = value;
+        node = { type: "element", tagName: "a", properties: {}, data: { historyInlinePath: link }, children: [node] };
+      }
+      if (isHistoryDrivePath(link.lookupPath)) {
+        if (link.directory && folders.size <= 8) folders.add(link.lookupPath);
+      } else {
+        if (link.directory && hints.size <= 8) hints.add(link.lookupPath);
+        if (folders.size && !/[\\/]/.test(link.lookupPath)) (node.data ??= {}).historyPathHints = [...folders];
+        references.push(node);
+      }
+      return [node];
     };
-    tree.children.forEach(visit);
-    if (!hints.size) return;
-    const paths = [...hints];
-    for (const node of references) (node.data ??= {}).historyPathHints = paths;
+    // 绝对目录只影响本段及紧随其后的清单，不能改变无关段落里同名文件的去向。
+    for (const child of tree.children) {
+      if (child.type !== "element") continue;
+      if (child.tagName !== "ul" && child.tagName !== "ol") folders.clear();
+      visit(child);
+    }
+    for (const node of references) {
+      if (hints.size) (node.data ??= {}).historyPathHints = [...(node.data?.historyPathHints || []), ...hints];
+    }
   };
 }
 
@@ -501,7 +577,7 @@ function deferHistoryPathLookup(run: () => void, timeout: number): void {
 
 /** 读取或登记一次查找，同一时刻渲染的引用合并成一次请求。 */
 function historyPathEntry(context: HistoryInlinePathContextValue, key: string, item: HistoryPathRequest): HistoryPathEntry | undefined {
-  const base = context.base;
+  const base = context.base || (isHistoryDrivePath(item.path) ? item.path.slice(0, 3) : undefined);
   if (!base) return;
   const cache = historyPathCaches.get(context) || new Map<string, HistoryPathEntry>();
   historyPathCaches.set(context, cache);
@@ -568,10 +644,11 @@ async function resolveHistoryPathBatch(batch: HistoryPathQueued[]): Promise<void
   }
 }
 
-/** 相对引用先按普通文本显示，确认唯一且仍存在后才升级为链接。 */
-function useHistoryRelativeTarget(candidate: ResolvedHistoryLocalLink | null, hints = EMPTY_HISTORY_PATH_HINTS): ResolvedHistoryLocalLink | null {
+/** 自动识别的路径先按原文显示，确认唯一且仍存在后才升级为链接。 */
+function useHistoryPathTarget(candidate: ResolvedHistoryLocalLink | null, hints = EMPTY_HISTORY_PATH_HINTS): ResolvedHistoryLocalLink | null {
   const context = useContext(HistoryInlinePathBaseContext);
-  const path = candidate?.relativePath;
+  const path = hints.length <= 8 ? candidate?.lookupPath : undefined;
+  if (path && isHistoryDrivePath(path)) hints = EMPTY_HISTORY_PATH_HINTS;
   const key = path ? hints.join("\n") + "\0" + path : "";
   const target = key ? historyPathCaches.get(context)?.get(key)?.value : undefined;
   const [, setSettled] = useState(0);
@@ -585,7 +662,8 @@ function useHistoryRelativeTarget(candidate: ResolvedHistoryLocalLink | null, hi
     return () => { alive = false; entry.viewers--; };
   }, [context, hints, key, path, target]);
   return useMemo(
-    () => candidate && target ? { ...candidate, rawPath: target.path, openPath: target.path, directory: target.directory } : null,
+    () => candidate && target && !(candidate.line && target.directory)
+      ? { ...candidate, rawPath: target.path, openPath: target.path, directory: target.directory } : null,
     [candidate, target],
   );
 }
@@ -801,8 +879,8 @@ async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootP
   const column = typeof link?.column === "number" && link.column > 0 ? Math.floor(link.column) : undefined;
   const projectPath = String(projectRootPath || "").trim();
   const ext = historyPathExtension(p);
-  const editorOnly = !!link.relativePath && !link.directory && HISTORY_EDIT_ONLY_EXTENSIONS.has(ext);
-  const canOpen = !link.relativePath || link.directory || HISTORY_OPENABLE_EXTENSIONS.has(ext);
+  const editorOnly = !!link.lookupPath && !link.directory && HISTORY_EDIT_ONLY_EXTENSIONS.has(ext);
+  const canOpen = !link.lookupPath || link.directory || HISTORY_OPENABLE_EXTENSIONS.has(ext);
   if (editorOnly || (line && canOpen && !link.directory)) {
     try {
       const res = await window.host?.utils?.openPathAtPosition?.(p, {
@@ -819,7 +897,7 @@ async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootP
   }
   try {
     const res = await window.host?.utils?.showInFolder?.(p);
-    if (res?.ok && (!link.relativePath || !res.openedDir)) return true;
+    if (res?.ok && (!link.lookupPath || !res.openedDir)) return true;
   } catch {}
   return false;
 }
@@ -827,18 +905,22 @@ async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootP
 /**
  * 中文说明：Markdown 链接渲染，默认走 Host API 打开外部链接，避免在 Electron 内部直接跳转。
  */
-function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistoryLocalLink }) {
-  const { href, onClick, onContextMenu, children, className, node, inlineFile, ...rest } = props;
+function MarkdownLink(props: MarkdownAnchorProps) {
+  const { href, onClick, onContextMenu, children, className, node, ...rest } = props;
+  const inlineFile = node?.data?.historyInlinePath;
   const { t } = useTranslation(["history"]);
   const [failedHref, setFailedHref] = useState<string>();
   const { base } = useContext(HistoryInlinePathBaseContext);
-  const absoluteLink = useMemo(() => inlineFile ? null : resolveHistoryLocalPathLink(href), [href, inlineFile]);
-  const relativeCandidate = useMemo(
-    () => !inlineFile && !absoluteLink && base && href ? resolveHistoryRelativeLink(href, base, true) : null,
-    [absoluteLink, base, href, inlineFile],
-  );
-  const relativeLink = useHistoryRelativeTarget(relativeCandidate, node?.data?.historyPathHints);
-  const localLink = inlineFile || absoluteLink || relativeLink;
+  const absoluteLink = useMemo(() => resolveHistoryLocalPathLink(href), [href]);
+  const candidate = useMemo(() => {
+    if (inlineFile) return inlineFile;
+    if (!base || !href) return null;
+    if (!absoluteLink) return resolveHistoryRelativeLink(href, base, true);
+    const path = historyDrivePath(absoluteLink.openPath);
+    return isHistoryDrivePath(path) ? { ...absoluteLink, lookupPath: path } : null;
+  }, [absoluteLink, base, href, inlineFile]);
+  const checkedLink = useHistoryPathTarget(candidate, node?.data?.historyPathHints);
+  const localLink = candidate ? checkedLink : absoluteLink;
   const isExternalLink = !localLink && /^https?:\/\//i.test(String(href || ""));
   const safeHref = localLink ? "#" : href;
   const labelText = useMemo(() => extractPlainTextFromReactNode(children), [children]);
@@ -853,9 +935,9 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
       ? FileCode2
       : FileText;
   const menuCtx = useContext(HistoryMarkdownLinkMenuContext);
-  // 相对链接未确认唯一目标前只显示文字，点不开或可能开错时不做成链接。
-  if (relativeCandidate && !relativeLink)
-    return <HistoryMarkdownAnchorContext.Provider value={true}>{children}</HistoryMarkdownAnchorContext.Provider>;
+  // Windows 会话不能把示例中的 Linux 根路径交给未知的默认发行版。
+  if ((candidate && !checkedLink) || (absoluteLink && !candidate && base && /^[a-z]:/i.test(base) && /^\/(?!\/)/.test(absoluteLink.openPath)))
+    return <>{children}</>;
   return (
     <a
       {...rest}
@@ -879,7 +961,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
         try {
           if (onClick) onClick(e);
           if (e.defaultPrevented) return;
-          const url = String(href || "");
+          const url = String(inlineFile?.rawPath || href || "");
           if (!url) {
             e.preventDefault();
             try {
@@ -888,14 +970,14 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
             return;
           }
           // 允许页面内锚点默认行为
-          if (url.startsWith("#")) return;
+          if (!localLink && url.startsWith("#")) return;
           if (localLink) {
             e.preventDefault();
             try {
               await window.host?.utils?.perfLog?.("[history.link] local click");
             } catch {}
             const opened = await openHistoryLocalPath(localLink, menuCtx?.projectRootPath);
-            if (localLink.relativePath) {
+            if (localLink.lookupPath) {
               setFailedHref(opened ? undefined : url);
             } else if (!opened) {
               try { alert(String(t("history:cannotOpenDefault"))); } catch {}
@@ -918,9 +1000,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
     >
       {localLink ? <LocalPathIcon aria-hidden="true" className="mr-1 inline-block h-[1em] w-[1em] align-[-0.125em]" /> : null}
       {isExternalLink ? <ExternalLink aria-hidden="true" className="mr-1 inline-block h-[0.9em] w-[0.9em] align-[-0.1em]" /> : null}
-      <HistoryMarkdownAnchorContext.Provider value={true}>
-        {localLabelText === labelText ? children : localLabelText}
-      </HistoryMarkdownAnchorContext.Provider>
+      {localLabelText === labelText ? children : localLabelText}
       {localLink?.line && !inlineFile ? (
         <span data-history-search-ignore className="ml-1 whitespace-nowrap text-[0.9em]">
           ({localLink.column
@@ -928,7 +1008,7 @@ function MarkdownLink(props: MarkdownAnchorProps & { inlineFile?: ResolvedHistor
             : t("history:localFileLine", { line: localLink.line })})
         </span>
       ) : null}
-      {failedHref && failedHref === href ? (
+      {failedHref && failedHref === (inlineFile?.rawPath || href) ? (
         <span role="status" data-history-search-ignore className="ml-1 text-[var(--cf-text-secondary)]">{t("history:cannotOpenDefault")}</span>
       ) : null}
     </a>
@@ -967,16 +1047,8 @@ function MarkdownPre(props: MarkdownPreProps) {
 function MarkdownCode(props: MarkdownCodeProps) {
   const { className, node, children, ...rest } = props;
   const inCodeBlock = useContext(HistoryMarkdownCodeBlockContext);
-  const inAnchor = useContext(HistoryMarkdownAnchorContext);
-  const { base } = useContext(HistoryInlinePathBaseContext);
   const shouldStyleInline = !inCodeBlock && !className;
-  const candidate = useMemo(
-    () => shouldStyleInline && !inAnchor && base && typeof children === "string" ? resolveHistoryRelativeLink(children, base, false) : null,
-    [shouldStyleInline, inAnchor, base, children],
-  );
-  const inlineFile = useHistoryRelativeTarget(candidate, node?.data?.historyPathHints);
-  const code = <code {...rest} className={cn(shouldStyleInline ? INLINE_CODE_CLASS_NAME : "", className)}>{children}</code>;
-  return inlineFile ? <MarkdownLink href={inlineFile.rawPath} inlineFile={inlineFile}>{code}</MarkdownLink> : code;
+  return <code {...rest} className={cn(shouldStyleInline ? INLINE_CODE_CLASS_NAME : "", className)}>{children}</code>;
 }
 
 /**
@@ -1029,7 +1101,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const processed = useMemo(() => preprocessHistoryMarkdown(text, previewLabel), [text, previewLabel]);
   const hasCodeBlock = useMemo(() => mayContainHistoryMarkdownCodeBlock(processed), [processed]);
   const markdownComponents = useMemo(() => components ? { ...MARKDOWN_COMPONENTS, ...components } : MARKDOWN_COMPONENTS, [components]);
-  const bodyPlugins = useMemo<HistoryMarkdownProps["rehypePlugins"]>(() => base ? [[rehypeHistoryPathHints, base], ...(rehypePlugins || [])] : rehypePlugins, [base, rehypePlugins]);
+  const bodyPlugins = useMemo<HistoryMarkdownProps["rehypePlugins"]>(() => [...(rehypePlugins || []), [rehypeHistoryPathHints, base]], [base, rehypePlugins]);
   const highlightedPlugins = useMemo(() => [...(bodyPlugins || []), ...HISTORY_REHYPE_PLUGINS], [bodyPlugins]);
   const closeLocalPathMenu = useCallback(() => {
     setLocalPathMenu({ open: false, x: 0, y: 0, link: null });
