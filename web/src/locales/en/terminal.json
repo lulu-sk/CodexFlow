@@ -1,4 +1,33 @@
 {
+  "modelPicker": {
+    "native": "Select a model in the terminal",
+    "title": "Choose model",
+    "effort": "Reasoning effort",
+    "refresh": "Refresh models",
+    "reset": "Clear project default",
+    "restore": "Return to project default",
+    "back": "Return to previous selection",
+    "default": "Default",
+    "save": "Set as project default",
+    "saved": "Project default saved",
+    "resetDone": "Project default cleared",
+    "persists": "Changes may affect the engine default",
+    "blocked": "Check the terminal input",
+    "sent": "Check the terminal",
+    "login": "Sign in through the terminal, then refresh.",
+    "unsupported": "Model lookup is unavailable in this environment.",
+    "unavailable": "Check the CLI and try again.",
+    "bundled": "Built-in catalog. Availability depends on your provider.",
+    "stale": "Refresh failed. Showing the last known models.",
+    "persistent": "Keep working on long-running tasks",
+    "usage": "Uses your limits faster",
+    "speed": "Response speed",
+    "speedHint": {
+      "standard": "Default speed",
+      "fast": "Faster responses, more usage",
+      "ultrafast": "Fastest responses, more usage"
+    }
+  },
   "dirMissing": "Directory missing, unable to create console",
   "newConsole": "New Agent",
   "admin": "Admin",

@@ -171,6 +171,24 @@
     "zh": "简体中文",
     "help": "选择应用的界面语言。"
   },
+  "effortStyle": {
+    "title": "推理强度滑杆",
+    "reset": "恢复外观",
+    "preview": "拖动预览",
+    "start": "起始色",
+    "middle": "过渡色",
+    "end": "末端色",
+    "motion": "动效",
+    "smooth": "平滑",
+    "quick": "轻快",
+    "off": "关闭",
+    "particles": "粒子",
+    "dots": "圆点",
+    "stars": "星光",
+    "none": "无",
+    "meteor": "流星划过",
+    "burst": "最高档星屑"
+  },
   "appearance": {
     "theme": {
       "label": "主题模式",

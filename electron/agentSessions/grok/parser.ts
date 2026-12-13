@@ -48,6 +48,7 @@ type GrokSummary = {
   updated_at?: unknown;
   last_active_at?: unknown;
   current_model_id?: unknown;
+  reasoning_effort?: unknown;
 };
 
 type ParsedGrokUpdate = {
@@ -396,7 +397,7 @@ function appendUpdateMessage(messages: Message[], update: any, startNewUserMessa
 }
 
 /** 读取会话摘要文件，格式错误时交给调用方按缺失处理。 */
-async function readGrokSummary(summaryPath: string): Promise<GrokSummary | undefined> {
+export async function readGrokSummary(summaryPath: string): Promise<GrokSummary | undefined> {
   try {
     const raw = (await fsp.readFile(summaryPath, "utf8")).replace(/^\uFEFF/, "");
     const parsed = JSON.parse(raw);

@@ -133,6 +133,8 @@ type ViewportBottomFollowRequest = {
 };
 
 export type TerminalCursorTextSnapshotOptions = {
+  /** 全宽分隔线会被 ConPTY 标记为折行，识别输入框时按屏幕行读取。 */
+  physicalLines?: boolean;
   linesBefore?: number;
   linesAfter?: number;
   maxChars?: number;
@@ -2358,18 +2360,19 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   const readLogicalLineAt = (
     buf: any,
     anchorAbsY: number,
+    physical = false,
   ): { startAbsY: number; endAbsY: number; text: string } | null => {
     try {
       const len = Number(buf?.length || 0);
       if (!(len > 0)) return null;
       let startAbsY = Math.max(0, Math.min(Math.floor(anchorAbsY), len - 1));
-      while (startAbsY > 0) {
+      while (!physical && startAbsY > 0) {
         const line = buf.getLine?.(startAbsY);
         if (!line?.isWrapped) break;
         startAbsY -= 1;
       }
       let endAbsY = startAbsY;
-      while (endAbsY + 1 < len) {
+      while (!physical && endAbsY + 1 < len) {
         const next = buf.getLine?.(endAbsY + 1);
         if (!next?.isWrapped) break;
         endAbsY += 1;
@@ -2411,20 +2414,20 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         0,
         Math.min(Number(buf.baseY || 0) + Number(buf.cursorY || 0), len - 1),
       );
-      const current = readLogicalLineAt(buf, cursorAbsY);
+      const current = readLogicalLineAt(buf, cursorAbsY, options?.physicalLines);
       if (!current) return null;
 
       const entries: Array<{ startAbsY: number; endAbsY: number; text: string }> = [current];
       let probeAbsY = current.startAbsY - 1;
       for (let i = 0; i < linesBefore && probeAbsY >= 0; i++) {
-        const previous = readLogicalLineAt(buf, probeAbsY);
+        const previous = readLogicalLineAt(buf, probeAbsY, options?.physicalLines);
         if (!previous) break;
         entries.unshift(previous);
         probeAbsY = previous.startAbsY - 1;
       }
       probeAbsY = current.endAbsY + 1;
       for (let i = 0; i < linesAfter && probeAbsY < len; i++) {
-        const next = readLogicalLineAt(buf, probeAbsY);
+        const next = readLogicalLineAt(buf, probeAbsY, options?.physicalLines);
         if (!next) break;
         entries.push(next);
         probeAbsY = next.endAbsY + 1;

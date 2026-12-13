@@ -1,0 +1,293 @@
+.cf-model-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 32px;
+  max-width: min(230px, 27vw);
+  padding-inline: 9px;
+  border-radius: 20px;
+  font-size: 13px;
+  line-height: 18px;
+  font-weight: 450;
+  white-space: nowrap;
+  color: var(--cf-text-primary);
+  transition: background-color .15s ease;
+}
+.cf-model-trigger:hover, .cf-model-trigger:has(+ .cf-model-panel:popover-open),
+.cf-model-panel button:hover {
+  background: color-mix(in srgb, currentColor 8%, transparent);
+}
+.cf-model-level { color: var(--cf-text-secondary); transition: color .2s; }
+.cf-model-panel {
+  position: fixed;
+  inset: auto;
+  margin: 0;
+  width: min(264px, calc(100vw - 16px));
+  padding: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  scrollbar-width: thin;
+  border: 1px solid var(--cf-border);
+  border-radius: 17px;
+  background: var(--cf-surface-solid);
+  color: var(--cf-text-primary);
+  font-size: 13px;
+  box-shadow: 0 4px 12px #0001, 0 14px 38px #0002;
+  transform-origin: bottom right;
+  transition: opacity .14s, transform .16s, display .16s allow-discrete, overlay .16s allow-discrete;
+}
+.dark .cf-model-panel {
+  background: #2b2b2e;
+  box-shadow: 0 3px 10px #0002, 0 14px 36px #0003;
+}
+.cf-model-panel:not(:popover-open) { opacity: 0; transform: translateY(4px) scale(.98); }
+@starting-style {
+  .cf-model-panel:popover-open { opacity: 0; transform: translateY(4px) scale(.98); }
+}
+.cf-model-panel button {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 25px;
+  min-height: 25px;
+  color: var(--cf-text-secondary);
+  border-radius: 8px;
+  transition: background-color .14s, color .18s;
+}
+.cf-model-panel button[aria-pressed=true] { color: var(--cf-accent); }
+.cf-model-panel .cf-model-restore:is(:hover,:focus-visible) { color: var(--cf-accent); }
+.cf-model-restore circle:last-child { fill: currentColor; stroke: none; }
+.cf-model-panel button:disabled { cursor: default; opacity: 1; }
+.cf-model-header button:not(.cf-model-name) svg { transition: transform .14s; }
+.cf-model-header button:not(.cf-model-name):active svg { transform: scale(.86); }
+.cf-model-controls, .cf-model-list { animation: cf-model-reveal .16s ease-out; }
+.cf-model-list { padding: 6px; max-height: 320px; }
+.cf-model-heading, .cf-model-list .cf-model-option { display: flex; align-items: center; gap: 7px; padding: 0 8px; }
+.cf-model-heading { height: 30px; }
+.cf-model-heading strong { font-weight: 500; }
+.cf-model-heading strong, .cf-model-option span { margin-right: auto; }
+.cf-model-list .cf-model-option { width: 100%; height: 30px; color: inherit; }
+.cf-model-heading, .cf-model-list small, .cf-model-list p { color: var(--cf-text-secondary); }
+.cf-model-list p { font-size: 12px; margin: 5px 8px; }
+.cf-model-list:not(:has(.cf-model-option)) { min-height: 96px; }
+.cf-model-panel:has(> .cf-model-controls) { overflow: visible; }
+.cf-model-controls {
+  --tone: #006ed3;
+  padding: 9px 12px 10px;
+}
+.dark .cf-model-controls { --tone: #91caff; }
+.cf-model-header { display: grid; grid-template-columns: 25px 1fr 25px; align-items: start; }
+.cf-model-header:has(.cf-speed-trigger) { grid-template-columns: 50px minmax(0, 1fr) 50px; }
+.cf-model-header > button:last-child:not(.cf-model-name) { justify-self: end; }
+.cf-model-actions, .cf-speed-badge { display: flex; }
+.cf-model-header .cf-speed-trigger:not([data-speed=standard]) { color: #368cff; }
+.cf-model-panel.cf-speed-menu {
+  width: min(224px, calc(100vw - 16px));
+  max-height: calc(100vh - 16px);
+  padding: 5px;
+  top: var(--speed-top);
+  translate: 0 min(0px, calc(100vh - var(--speed-top) - 100% - 8px));
+  border-radius: 14px;
+  transform-origin: top left;
+}
+.cf-speed-menu button {
+  width: 100%;
+  height: auto;
+  justify-content: space-between;
+  padding: 6px 10px;
+  text-align: left;
+  color: var(--cf-text-primary);
+  border-radius: 9px;
+}
+.cf-speed-menu button[aria-pressed=true] {
+  color: var(--cf-text-primary);
+  background: color-mix(in srgb, currentColor 7%, transparent);
+}
+.cf-speed-menu small { display: block; color: var(--cf-text-secondary); font-size: 12px; line-height: 16px; }
+.cf-model-header .cf-model-name {
+  flex-direction: column;
+  min-width: 0;
+  max-width: 100%;
+  height: 40px;
+  justify-self: center;
+  padding-inline: 7px;
+}
+.cf-model-name strong { font-size: 14px; font-weight: 600; color: var(--tone); line-height: 19px; transition: color .18s; }
+.cf-model-name > span { display: flex; align-items: center; max-width: 100%; font-size: 12px; line-height: 17px; }
+.cf-model-slider { position: relative; height: 30px; margin-top: 7px; --snap: .18s; }
+.cf-model-slider[data-motion=quick] { --snap: .09s; }
+.cf-model-hint {
+  position: absolute;
+  bottom: calc(100% + 5px);
+  transform: translateX(-50%);
+  padding: 2px 5px;
+  font-size: 11px;
+  line-height: 16px;
+  white-space: nowrap;
+  border-radius: 8px;
+  background: var(--cf-surface-solid);
+  box-shadow: inset 0 0 0 1px var(--cf-border), 0 3px 10px #0002;
+  color: var(--cf-text-primary);
+  pointer-events: none;
+}
+.cf-model-track {
+  container-type: inline-size;
+  position: absolute;
+  inset: 3px 14px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.cf-model-track::before, .cf-model-fill {
+  position: absolute;
+  content: "";
+  inset: 0 -13px;
+  border-radius: 20px;
+}
+.cf-model-track::before {
+  background: color-mix(in srgb, currentColor 11%, transparent);
+  box-shadow: inset 0 0 0 1px var(--cf-border);
+}
+.cf-model-fill {
+  right: auto;
+  width: calc(var(--drag, var(--position)) + 13px);
+  background: linear-gradient(108deg, var(--start), var(--middle) 60%, var(--end));
+  background-size: calc(100cqw + 13px) 100%;
+  overflow: hidden;
+  transition: width var(--snap) cubic-bezier(.2,.75,.3,1);
+}
+.cf-model-track i {
+  position: relative;
+  width: 4px;
+  height: 4px;
+  margin-inline: -2px;
+  border-radius: 50%;
+  background: currentColor;
+  opacity: .32;
+  transition: transform .14s, opacity .14s;
+}
+.cf-model-track i[data-filled=true] { background: white; opacity: .75; }
+.cf-model-track i[data-filled=false] { opacity: .5; }
+.cf-model-track i[data-hover=true] { opacity: .94; transform: scale(1.6); }
+.cf-model-thumb {
+  position: absolute;
+  width: 28px;
+  height: 28px;
+  left: var(--drag, var(--position));
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: white;
+  box-shadow: 0 1px 3px #0002, 0 3px 8px #0001, 0 0 0 1px #00000009;
+  transition: left var(--snap) cubic-bezier(.2,.75,.3,1), transform .12s, box-shadow .14s;
+}
+.cf-model-slider input {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  appearance: none;
+  opacity: 0;
+  cursor: grab;
+  touch-action: none;
+  margin: 0;
+}
+.cf-model-slider input::-webkit-slider-thumb { appearance: none; width: 28px; height: 28px; }
+.cf-model-slider:focus-within:has(:focus-visible) { outline: 2px solid var(--cf-accent); outline-offset: 3px; border-radius: 20px; }
+.cf-model-slider:hover .cf-model-thumb {
+  transform: translateX(-50%) scale(1.05);
+  box-shadow: 0 2px 7px #0003, 0 0 0 3px color-mix(in srgb, var(--middle) 17%, transparent);
+}
+.cf-model-slider input:active { cursor: grabbing; }
+.cf-model-slider:active .cf-model-thumb { transform: translateX(-50%) scale(1.11); }
+.cf-model-controls[data-level=persistent] { --tone: #00786d; }
+.dark .cf-model-controls[data-level=persistent] { --tone: #74e4d2; }
+.cf-model-controls[data-level=ultra], .cf-model-level[data-level=ultra] { --tone: #7739dc; }
+.cf-model-level[data-level=ultra] { color: var(--tone); }
+.dark :is(.cf-model-controls,.cf-model-level)[data-level=ultra] { --tone: #bf95ff; }
+.cf-model-level[data-level=ultra]:not([data-motion=off]), [data-level=ultra]:not([data-motion=off]) .cf-model-name strong { animation: cf-model-glow .65s ease-out; }
+/* 光晕、星点和流星共用填充区裁剪，拖动时右侧轨道始终留空。 */
+.cf-model-fill::before {
+  content: "";
+  position: absolute;
+  inset: 0 -60%;
+  background: linear-gradient(105deg, transparent 25%, #b8ddff30 41%, #e0bcff55 52%, transparent 70%);
+}
+.cf-model-sky, .cf-model-sky::before, .cf-model-sky::after {
+  position: absolute;
+  content: "";
+  inset: 0;
+  pointer-events: none;
+}
+.cf-model-slider[data-particles=none] .cf-model-sky { display: none; }
+.cf-model-sky::before {
+  right: -80px;
+  background:
+    radial-gradient(1.6px at 8px 5px, #fffd, transparent) 0 0 / 40px 24px,
+    radial-gradient(1.2px at 24px 14px, #fffd, transparent) 0 0 / 40px 24px,
+    radial-gradient(1.6px at 17px 20px, #fff, transparent) 0 0 / 80px 24px;
+}
+.cf-model-sky::after {
+  right: -64px;
+  background: radial-gradient(2px at 43px 16px, white, transparent) 0 0 / 64px 24px;
+}
+[data-particles=stars] .cf-model-sky::after {
+  background:
+    radial-gradient(1px 4px at 40px 8px, white, transparent) 0 0 / 64px 24px,
+    radial-gradient(4px 1px at 40px 8px, white, transparent) 0 0 / 64px 24px,
+    radial-gradient(1.8px at 59px 18px, white, transparent) 0 0 / 64px 24px;
+}
+.cf-model-panel:popover-open .cf-model-slider, .cf-model-slider:is(:hover,:active) { --play: running; }
+.cf-model-fill::before { animation: cf-model-aurora 5s ease-in-out infinite alternate var(--play, paused); }
+.cf-model-sky::before { animation: cf-model-drift 3.5s linear infinite var(--play, paused); }
+.cf-model-sky::after { animation: cf-model-glints 1.8s linear infinite var(--play, paused); }
+.cf-model-slider[data-meteor=true] .cf-model-meteor {
+  position: absolute;
+  top: 2px;
+  right: -52px;
+  width: 48px;
+  height: 2px;
+  border-radius: 50%;
+  background: linear-gradient(90deg, white, #fff7 15%, transparent);
+  animation: cf-model-shoot 3.6s ease-out infinite var(--play, paused);
+}
+[data-peak=true][data-burst=true] .cf-model-thumb::before {
+  content: "";
+  position: absolute;
+  left: -2px;
+  top: 13px;
+  width: 3px;
+  height: 3px;
+  border-radius: 50%;
+  opacity: 0;
+  box-shadow: -7px -4px #fff, -16px 0 #fff, -10px 5px #fff, -22px -3px #fff, -24px 4px #fff;
+  animation: cf-model-burst .5s ease-out;
+}
+@keyframes cf-model-reveal { from { opacity: .4; transform: translateY(3px); } }
+@keyframes cf-model-glow { 40% { text-shadow: 0 0 9px #9460ff88; } }
+@keyframes cf-model-aurora { from { transform: translateX(-25%); } to { transform: translateX(25%); } }
+@keyframes cf-model-drift { to { transform: translateX(-80px); } }
+@keyframes cf-model-glints { 0%,100% { opacity: .8; } 40% { opacity: .36; } 76% { opacity: 1; } to { transform: translateX(-64px); } }
+@keyframes cf-model-shoot {
+  0% { opacity: 0; transform: rotate(-6deg); }
+  8% { opacity: 1; }
+  30%,100% { opacity: 0; transform: translate(-330px, 25px) rotate(-6deg); }
+}
+@keyframes cf-model-burst {
+  from { opacity: 1; transform: scale(.45); }
+  to { opacity: 0; transform: translateX(-15px) scale(1.8); }
+}
+.cf-effort-color { appearance: none; width: 26px; height: 26px; border-radius: 50%; background: none; cursor: pointer; }
+.cf-effort-color::-webkit-color-swatch-wrapper { padding: 0; }
+.cf-effort-color::-webkit-color-swatch { border: 1px solid var(--cf-border); border-radius: 50%; }
+.cf-model-slider[data-motion=off] *, .cf-model-slider[data-motion=off] *::before, .cf-model-slider[data-motion=off] *::after {
+  animation: none !important;
+  transition: none !important;
+}
+@media (prefers-reduced-motion: reduce) {
+  /* 弹层仍遵循系统偏好，轨道内的动效由基础体验中的平滑、轻快、关闭控制。 */
+  .cf-model-trigger, .cf-model-level, .cf-model-panel, .cf-model-header *, .cf-model-list, .cf-model-controls {
+    animation: none !important;
+    transition: none !important;
+  }
+}

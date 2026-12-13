@@ -21,6 +21,8 @@ import { Separator } from "@/components/ui/separator";
 import { EngineFiles, loadEngineRoots, type EngineRoots } from "./engine-files";
 import { cn, formatBytes } from "@/lib/utils";
 import { HistoryCacheSection } from "./history-cache-section";
+import { EffortAppearanceCard } from "./effort-appearance-card";
+import { DEFAULT_EFFORT_APPEARANCE, type EffortAppearance } from "@/lib/effort-appearance";
 import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, changeAppLanguage } from "@/i18n/setup";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
@@ -169,6 +171,7 @@ export type SettingsDialogProps = {
     projectPathStyle: PathStyle;
     dragDropWarnOutsideProject: boolean;
     theme: ThemeSetting;
+    effortAppearance?: EffortAppearance;
     notifications: NotificationPrefs;
     codexErrorHandling: CodexErrorHandlingPrefs;
     network?: NetworkPrefs;
@@ -197,6 +200,7 @@ export type SettingsDialogProps = {
     projectPathStyle: PathStyle;
     dragDropWarnOutsideProject: boolean;
     theme: ThemeSetting;
+    effortAppearance: EffortAppearance;
     notifications: NotificationPrefs;
     codexErrorHandling: CodexErrorHandlingPrefs;
     network: NetworkPrefs;
@@ -635,6 +639,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const requestedRoots = useRef(new Set<BuiltInSessionProviderId>());
   const [lang, setLang] = useState<string>(values.locale || "en");
   const [theme, setTheme] = useState<ThemeSetting>(normalizeThemeSetting(values.theme));
+  const [effortAppearance, setEffortAppearance] = useState(values.effortAppearance ?? DEFAULT_EFFORT_APPEARANCE);
   const [multiInstanceEnabled, setMultiInstanceEnabled] = useState<boolean>(!!values.multiInstanceEnabled);
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(values.terminalTheme);
   const [terminalCapabilities, setTerminalCapabilities] = useState<TerminalCapabilitiesPrefs>({
@@ -761,6 +766,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setDragDropWarnOutsideProject(values.dragDropWarnOutsideProject ?? true);
     setLang(values.locale || "en");
     setTheme(normalizeThemeSetting(values.theme));
+    setEffortAppearance(values.effortAppearance ?? DEFAULT_EFFORT_APPEARANCE);
     setMultiInstanceEnabled(!!values.multiInstanceEnabled);
     setNotifications(normalizeNotificationPrefs(values.notifications));
     setCodexErrorHandling(normalizeCodexErrorHandlingPrefs(values.codexErrorHandling));
@@ -1420,6 +1426,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     </SelectContent>
                   </Select>
                 </SettingsRow>
+                <EffortAppearanceCard value={effortAppearance} onChange={setEffortAppearance}/>
                 <SettingsRow label={t("settings:ideOpen.label")} help={t("settings:ideOpen.help")}>
                   <Select
                     value={defaultIde.mode}
@@ -2869,6 +2876,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     labelOf,
     lang,
     theme,
+    effortAppearance,
     multiInstanceEnabled,
     systemTheme,
     pathStyle,
@@ -3027,6 +3035,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        projectPathStyle: pathStyle,
 	                        dragDropWarnOutsideProject,
 	                        theme,
+	                        effortAppearance,
 	                        multiInstanceEnabled,
 	                        notifications,
 	                        codexErrorHandling: normalizeCodexErrorHandlingPrefs(codexErrorHandling),

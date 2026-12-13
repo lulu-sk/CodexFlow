@@ -1,4 +1,33 @@
 {
+  "modelPicker": {
+    "native": "请在终端选定模型",
+    "title": "选择模型",
+    "effort": "推理强度",
+    "refresh": "刷新模型列表",
+    "reset": "取消项目默认设置",
+    "restore": "回到项目默认",
+    "back": "返回上次选择",
+    "default": "默认",
+    "save": "设为项目默认",
+    "saved": "已设为项目默认",
+    "resetDone": "已取消项目默认设置",
+    "persists": "切换可能影响引擎默认设置",
+    "blocked": "未切换，请检查终端输入",
+    "sent": "请在终端确认",
+    "login": "请先在终端登录，再刷新列表。",
+    "unsupported": "当前启动方式不支持查询模型。",
+    "unavailable": "操作失败，请检查引擎后重试。",
+    "bundled": "内置目录，可用性取决于服务商。",
+    "stale": "刷新失败，显示上次获取的列表。",
+    "persistent": "持续执行长时间任务",
+    "usage": "使额度消耗更快",
+    "speed": "响应速度",
+    "speedHint": {
+      "standard": "默认速度",
+      "fast": "响应更快，消耗更多额度",
+      "ultrafast": "最快响应，消耗更多额度"
+    }
+  },
   "dirMissing": "目录缺失，无法创建控制台",
   "newConsole": "新建代理",
   "admin": "管理员",

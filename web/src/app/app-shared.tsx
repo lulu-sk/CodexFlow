@@ -112,6 +112,8 @@ import type { TerminalThemeId } from "@/types/terminal-theme";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
 type ConsoleTab = {
+  /** 本次启动提交的模型参数，不用历史会话推断。 */
+  launchModel?: import("@/lib/providers/model-selection").ModelChoice;
   admin?: boolean;
   id: string;
   name: string;

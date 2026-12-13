@@ -175,6 +175,7 @@ export type AppSettings = {
   projectPathStyle?: 'absolute' | 'relative';
   /** UI 主题：亮色、暗色或跟随系统 */
   theme?: ThemeSetting;
+  effortAppearance?: import("@/types/host").EffortAppearance;
   /** 任务完成提醒相关偏好 */
   notifications?: NotificationSettings;
   /** 网络代理设置（供主进程与渲染层共享） */

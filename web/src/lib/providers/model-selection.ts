@@ -1,0 +1,176 @@
+// SPDX-License-Identifier: Apache-2.0
+import { MODEL_ID as validId, type AgentModel, type CodexSpeed } from "../../../../electron/providers/modelCatalog";
+import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
+import type { BuiltInAgentProviderId } from "./ids";
+import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
+
+export type ModelChoice = { id: string; effort?: string };
+export type ModelStatus = ModelChoice & { speed?: CodexSpeed; displayName?: string; inferred?: boolean };
+
+/** 只对内置直接启动命令追加参数，保留自定义脚本及已有的模型选项。 */
+export function canChooseModel(provider: string, command: string): boolean {
+  return command.trim() === getNonYoloStartupCmd(provider) || isYoloPresetEnabled(provider, command);
+}
+
+/** 每个项目、引擎和运行环境分别记住新建会话的选择。 */
+export function modelPreferenceKey(projectId: string, provider: string, terminal: string, distro?: string): string {
+  return "cf.model." + JSON.stringify([projectId, provider, terminal, terminal === "wsl" ? distro : ""]);
+}
+
+/** 旧版本或损坏的本地选项不能破坏终端启动。 */
+export function readModelChoice(key: string): ModelChoice | undefined {
+  try {
+    const value = JSON.parse(localStorage.getItem(key) || "null");
+    if (typeof value?.id === "string" && validId.test(value.id)
+      && (value.effort === undefined || (typeof value.effort === "string" && /^[a-z]{1,20}$/.test(value.effort))))
+      return { id: value.id, effort: value.effort };
+  } catch {}
+}
+
+/** 新会话用进程参数，既不修改全局配置也不向历史恢复命令追加选项。 */
+export function modelLaunchCommand(provider: string, command: string, choice?: ModelChoice): string {
+  if (!choice || !canChooseModel(provider, command) || !validId.test(choice.id)) return command;
+  let result = command + " --model " + choice.id;
+  if (choice.effort && /^[a-z]{1,20}$/.test(choice.effort) && provider !== "gemini" && provider !== "antigravity")
+    result += (provider === "codex" ? " -c model_reasoning_effort=" : " --effort ") + choice.effort;
+  return result;
+}
+
+/** Antigravity 用带档位的完整模型编号启动，其余引擎单独传强度。 */
+export function chooseModel(model: AgentModel, effort?: string): ModelChoice {
+  const level = effort && model.efforts.includes(effort) ? effort : undefined;
+  return { id: model.variants?.[level ?? ""] || model.id, effort: level };
+}
+
+/** 带档位的变体必须仍然对应书签中的完整编号。 */
+export function canRestoreModel(provider: BuiltInAgentProviderId, model: AgentModel, saved: ModelChoice): boolean {
+  if (saved.effort && !model.efforts.includes(saved.effort)) return false;
+  if (provider === "antigravity" && saved.effort) return model.variants?.[saved.effort] === saved.id;
+  return model.id === saved.id;
+}
+
+/** 每次只提交一条原生指令，避免第二条落入交互确认框。 */
+export function modelCommand(provider: BuiltInAgentProviderId, choice: ModelChoice, effortOnly: boolean): string {
+  const { id, effort } = choice;
+  if (!validId.test(id) || (effort && !/^[a-z]{1,20}$/.test(effort))) return "";
+  if (provider === "gemini") return "/model set " + id;
+  if (provider === "codex") return "/model" + (effortOnly && effort ? "" : " " + id) + (effort ? " --reasoning=" + effort : "");
+  if (provider === "grok" && effort) return "/model " + id + " " + effort;
+  if (effortOnly && effort) return "/effort " + effort;
+  // agy 的 /model <模型> <问题> 会发起提问，切换交给原生选择器。
+  if (provider === "antigravity") return "/model";
+  return "/model " + id;
+}
+
+/** 只读 Codex 尾部的模型行，忽略命令回显和历史消息。 */
+export function readCodexStatus(screen: string): ModelStatus | undefined {
+  const tail = screen.trimEnd().split("\n").slice(-5).reverse().join("\n");
+  const match = /^[ \t]*(gpt-[\w.-]+)[ \t]+([a-z]+)(?:[ \t]+(fast|ultrafast))?[ \t]+[·│]/im.exec(tail);
+  // 启动时短暂出现的 default 尚未解析成真实档位，继续等待后续状态栏。
+  if (!match || match[2].toLowerCase() === "default") return;
+  const tier = match[3]?.toLowerCase();
+  return { id: match[1].toLowerCase(), effort: match[2].toLowerCase(), speed: tier === "fast" || tier === "ultrafast" ? tier : "standard" };
+}
+
+/** 用引擎状态栏和确认消息识别会话，不能用刚发出的命令证明切换成功。 */
+export function readModelStatus(provider: BuiltInAgentProviderId, screen: string, models: AgentModel[], previous?: ModelStatus, receipt?: ModelReceipt, resumed = false): ModelStatus | undefined {
+  // 各引擎可能返回编号、显示名或带档位的变体，只接受本终端目录里能唯一匹配的结果。
+  if (receipt?.provider) {
+    if (provider !== receipt.provider) return;
+    const { model: id, effort, speed } = receipt;
+    if (provider === "codex" && id && validId.test(id) && effort)
+      return { id: id.toLowerCase(), effort, speed: speed ?? previous?.speed };
+    const matches = models.filter(m => id ? m.id === id || m.name === id || m.targetId === id
+      : provider === "antigravity" && effort && Object.values(m.variants ?? {}).includes(previous?.id ?? ""));
+    if (matches.length !== 1 || (effort && !matches[0].efforts.includes(effort))) return;
+    return chooseModel(matches[0], effort);
+  }
+  if (provider === "codex") return readCodexStatus(screen);
+  const lines = screen.trimEnd().split("\n");
+  const tail = lines.slice(-6).join("\n");
+  if (provider === "claude") {
+    // 原生调档回执只改变档位。重排中的终端可能仍留着上个模型的横幅。
+    const reported = receipt?.effort;
+    if (reported && previous && models.some(m => m.id === previous.id && m.efforts.includes(reported)))
+      return { ...previous, effort: reported };
+    const liveEffort = /\b([a-z]+)\s*·\s*\/effort\b/i.exec(tail)?.[1]?.toLowerCase();
+    // 恢复时终端会重放旧命令。只用目录精确匹配最近回复，不能把它当成本次切换回执。
+    if (receipt?.resumedModel) {
+      const matches = models.filter(m => m.resolvedModel === receipt.resumedModel || m.id === receipt.resumedModel);
+      const model = matches.find(m => m.id !== "default") ?? matches[0];
+      if (!model) return;
+      return { ...chooseModel(model, liveEffort), inferred: true,
+        displayName: model.id === "default" ? receipt.resumedModel : undefined };
+    }
+    if (resumed && !receipt?.model) {
+      if (previous && liveEffort && models.some(m => m.id === previous.id && m.efforts.includes(liveEffort)))
+        return { ...previous, effort: liveEffort };
+      return;
+    }
+    const result = lines.reverse().find(line => /^\s*⎿\s*Set model to /i.test(line));
+    const header = result ?? lines.find(line => /[█▀▛▜].+ · /.test(line));
+    // 启动横幅有时只展示系列名，默认项的真实目标由当前引擎提供。
+    const title = receipt?.model ?? header?.replace(/^.*?(?:Set model to |[▀█]\s+)/i, "").split(/\s+/)[0];
+    const name = title?.toLowerCase();
+    const alias = models.find(m => m.id === "default");
+    const resolved = alias?.resolvedModel?.toLowerCase().replace(/^claude-/, "");
+    const followsDefault = receipt?.followsDefault ?? (result ? /\(default\)/i.test(result) : previous?.id === "default");
+    if (followsDefault && !result && !receipt && previous?.displayName && title
+      && previous.displayName !== title && previous.displayName !== "Default (" + title + ")") return;
+    const model = followsDefault ? alias
+      : !title ? models.find(m => m.id === previous?.id)
+      : models.find(m => m.id !== "default" && (m.id === name || m.name.toLowerCase() === name))
+        ?? (name && (resolved === name || resolved?.startsWith(name + "-")) ? alias : undefined);
+    if (!model) return;
+    // 切换后模型名可能先于档位刷新，不能把上一个模型的确认消息当成新档位。
+    const latest = lines.find(line => /^\s*⎿\s*Set (?:effort level|model) to /i.test(line));
+    const effort = resumed ? liveEffort
+      : receipt?.model && !result?.toLowerCase().includes("set model to " + name) ? undefined
+      : liveEffort
+      ?? /Set effort level to (\w+)/i.exec(latest ?? "")?.[1]
+      ?? /\bwith ([a-z]+) effort\b/i.exec(header ?? "")?.[1]
+      ?? (previous?.id === model.id ? previous.effort : undefined);
+    const choice = chooseModel(model, effort?.toLowerCase());
+    if (model !== alias) return choice;
+    // 仅在明确收到跟随默认的信号时显示 Default，不能从同名推断用户的选择。
+    const displayName = followsDefault && title ? "Default (" + title + ")" : title ?? previous?.displayName;
+    return followsDefault ? { ...choice, displayName } : { ...choice, displayName, inferred: true };
+  }
+  if (provider === "gemini") {
+    // 宽屏会在模型右侧追加上下文、内存等列，按表头定位，忽略路径里的同名文字。
+    const heading = lines.at(-2) ?? "";
+    const column = heading.indexOf("/model");
+    if (column < 0) return;
+    const footer = lines.at(-1)!.trimEnd();
+    const columns = heading.trim().split(/\s{2,}/);
+    const values = footer.trim().split(/\s{2,}/);
+    const name = (columns.length === values.length && columns.includes("/model")
+      ? values[columns.indexOf("/model")]
+      : /\/model\s*$/.test(heading) ? values.at(-1) : footer.slice(column).trimStart().split(/\s{2,}/)[0])?.trim();
+    if (!name) return;
+    const model = models.find(m => [m.id, m.name].some(value => name.toLowerCase() === value.toLowerCase()));
+    if (model) return { id: model.id };
+    // 路由实际使用的模型可能未被列为可选项，仅用于显示。
+    if (/^gemini-/i.test(name) && validId.test(name)) return { id: name };
+    return;
+  }
+  const match = provider === "grok"
+    ? /╰─+\s+(.+?)(?: \(([a-z]+)\))?(?: · [^\n]+?)?\s+─+╯/i.exec(tail)
+    : /(?:shortcuts|cancel|^)\s+(.+?)\s+·\s+([a-z]+)\s*$/im.exec(tail);
+  if (!match) return;
+  const model = models.find(m => m.name === match[1].trim() || m.id === match[1].trim());
+  if (model) return chooseModel(model, match[2]?.toLowerCase());
+}
+
+/** 保守识别终端输入区，普通 shell、确认页、非空草稿和忙碌状态不允许自动回车。 */
+export function modelPromptReady(line: string, screen: string, provider: BuiltInAgentProviderId = "codex"): boolean {
+  if (/esc to (?:interrupt|cancel|stop)|allow once|do you (?:trust|want to proceed)|enter to (?:confirm|select)|\baccept changes\?|正在运行|确认执行/i.test(screen)) return false;
+  if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /╰─+ .+ ─+╯/.test(screen);
+  if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
+    && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
+  if (provider === "antigravity") return /^\s*>\s*$/.test(line) && /\? for shortcuts/.test(screen);
+  if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen);
+  // Codex 在 Ultra 档位使用双箭头 »，其余档位使用 ›。
+  if (!/^\s*[›»❯>]\s*(?:Ask Codex to do anything|Build anything|Type your message or @path\/to\/file|Type a message\.\.\.|Try "[^"\r\n]{1,100}"|Ask anything)?\s*$/i.test(line)) return false;
+  return /[─━]{5}|\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permissions on|accept edits on|plan mode on|context left|grok-/i.test(screen);
+}

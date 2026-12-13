@@ -78,6 +78,11 @@ import { openAdminExternal } from "./adminTerminal";
 import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
 import { checkRuntimeCli, extractRuntimeCliName, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
 import { isBuiltInAgentProviderId } from "./providers/ids";
+import { createClaudeModelSession } from "./claude/modelReceipt";
+import { createGrokModelSession } from "./grok/modelReceipt";
+import { createCodexModelReader } from "./codex/modelReceipt";
+import { clearModelCatalogs, listModels } from "./providers/modelDiscovery";
+import type { ModelListRequest, ModelListResult } from "./providers/modelCatalog";
 import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings, type ProviderRuntimeEnv } from "./providers/runtime";
 import { isUsageAuthProvider, usesProviderApiKey } from "./providers/usageAuth";
 import i18n from "./i18n";
@@ -100,7 +105,7 @@ import type { CleanupWorkerTask } from "./codexStateCleanupWorker";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
-import { clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
+import { ULTRAFAST_MODEL_SLUGS, clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
 import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
 import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
@@ -3380,7 +3385,7 @@ function allowAdminTerminal(event: Electron.IpcMainInvokeEvent, terminal: Termin
 ipcMain.handle('pty:open', async (_event, args: {
   admin?: boolean;
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
-  codexPrimaryCmd?: string;
+  codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string;
 }) => {
   // 直接按请求环境启动，Codex 只读取已在后台准备好的清单。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
@@ -3393,11 +3398,19 @@ ipcMain.handle('pty:open', async (_event, args: {
   });
   const isClaude = launch.env?.CLAUDE_CODEXFLOW_PROVIDER_ID === "claude" && !!launch.startupCmd.trim();
   const cfg = isClaude ? settings.getSettings() : undefined;
+  const claudeWsl = process.platform === "win32" && (requestedTerminal ?? cfg?.terminal) === "wsl";
+  const claudeSession = isClaude ? createClaudeModelSession(launch.startupCmd,
+    claudeWsl ? args.wslPath : args.winPath, claudeWsl, requestedDistro, args.claudeResumeId) : undefined;
   const isCodex = !isClaude && launch.env?.CODEXFLOW_NOTIFY_PROVIDER_ID === "codex" && !!launch.startupCmd.trim();
   const codexUltrafast = isCodex && settings.getSettings().codexUltrafastMenu === true;
   const codexCommand = args?.codexPrimaryCmd || launch.startupCmd;
-  const wslNotify = !isCodex && launch.startupCmd.trim()
-    ? Object.entries(wslProviderNotifications).find(([provider, { env }]) => launch.env?.[env] === provider)?.[1] : undefined;
+  const notification = !isCodex && launch.startupCmd.trim()
+    ? Object.entries(wslProviderNotifications).find(([id, { env }]) => launch.env?.[env] === id) : undefined;
+  const wslNotify = notification?.[1];
+  const provider = isCodex ? "codex" : notification?.[0];
+  const grokWsl = process.platform === "win32" && requestedTerminal === "wsl";
+  const grokSession = provider === "grok" ? createGrokModelSession(launch.startupCmd,
+    grokWsl ? args.wslPath : args.winPath, grokWsl, requestedDistro) : undefined;
   const admin = args?.admin === true;
   if (admin && !allowAdminTerminal(_event, requestedTerminal ?? "wsl"))
     return { ok: false, error: "Administrator terminal unavailable" };
@@ -3410,12 +3423,14 @@ ipcMain.handle('pty:open', async (_event, args: {
     winPath: args?.winPath,
     cols: args?.cols ?? 80,
     rows: args?.rows ?? 24,
-    startupCmd: launch.startupCmd,
+    startupCmd: grokSession?.command ?? launch.startupCmd,
     env: launch.env,
+    modelProvider: isBuiltInAgentProviderId(provider) ? provider : undefined,
     probeCodexTranscriptJump: isCodex ? (target) => probeCodexTranscriptJump(codexCommand, target) : undefined,
+    readModelReceipt: isCodex ? createCodexModelReader(codexCommand, args?.codexResumeFile) : claudeSession?.read ?? grokSession?.read,
     baseEnvironment: cfg ? restoreClaudeProxyEnvironment(process.env) : undefined,
     prepareLaunch: cfg ? (terminal, env) => prepareClaudeLaunch({
-      command: launch.startupCmd, terminal, env,
+      command: claudeSession?.command ?? launch.startupCmd, terminal, env,
       network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
       resolveSystemProxy: resolveSystemProxySpec,
     }) : isCodex ? async (terminal, env) => {
@@ -3435,15 +3450,17 @@ ipcMain.handle('pty:open', async (_event, args: {
       // 避免 WSL 通知文件不可访问时一直等待启动命令。
       return Promise.race([init, new Promise<void>((resolve) => setTimeout(resolve, 5_000).unref())]);
     },
-    prepareStartupCommand: isCodex ? (terminal, env) => {
+    prepareStartupCommand: isCodex ? (terminal, env, markUltrafast) => {
       const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
       const select = codexUltrafast ? prepareCodexUltrafastStartupCommand({
         terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
       }, args?.codexPrimaryCmd) : () => launch.startupCmd;
-      if (process.platform !== "win32" || terminal !== "wsl") return select;
       return () => {
+        const command = select();
+        if (command !== launch.startupCmd) markUltrafast();
+        if (process.platform !== "win32" || terminal !== "wsl") return command;
         const { CODEXFLOW_NOTIFY_LEGACY } = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
-        return `export CODEXFLOW_NOTIFY_LEGACY=${CODEXFLOW_NOTIFY_LEGACY}\n${select()}`;
+        return `export CODEXFLOW_NOTIFY_LEGACY=${CODEXFLOW_NOTIFY_LEGACY}\n${command}`;
       };
     } : undefined,
   }).catch((error: Error) => ({ ok: false as const, error: error.message }));
@@ -8007,6 +8024,7 @@ ipcMain.handle("codex.authBackups.apply", async (_e, args: { id: string }) => {
     if (!applyRes.ok) return { ok: false, error: applyRes.error };
 
     clearCodexUltrafastCatalogCache();
+    clearModelCatalogs();
     // 切换后强制重启 bridge，避免旧 token 缓存影响账号识别/用量拉取
     try { disposeCodexBridges(); } catch {}
 
@@ -8081,6 +8099,43 @@ function resolveProviderRuntimeEnv(providerId: "claude" | "gemini" | "grok"): { 
   const cfg = settings.getSettings();
   return resolveProviderRuntimeEnvFromSettings(cfg, providerId);
 }
+
+ipcMain.handle("providers.modelReceipt", async (_event, id: unknown) => {
+  if (typeof id !== "string" || !id || id.length > 128) return { ok: false };
+  const receipt = await ptyManager.readModelReceipt(id);
+  return receipt ? { ok: true, receipt } : { ok: false };
+});
+
+ipcMain.handle("providers.models", async (_e, args: ModelListRequest): Promise<ModelListResult> => {
+  const providerId = args?.providerId;
+  if (typeof providerId !== "string" || !isBuiltInAgentProviderId(providerId) || providerId !== providerId.trim().toLowerCase()
+    || typeof args.projectId !== "string" || typeof args.terminal !== "string" || normalizeTerminal(args.terminal) !== args.terminal)
+    return { ok: false, error: "unsupported" };
+  try {
+    const cfg = settings.getSettings();
+    const project = projects.listProjectsFromStore().find(p => p.id === args.projectId);
+    const terminal = normalizeTerminal(args.terminal);
+    const wsl = process.platform === "win32" && terminal === "wsl";
+    const distro = wsl && typeof args.distro === "string" ? args.distro.trim() : "";
+    const cwd = wsl ? project?.wslPath : project?.winPath;
+    if (!cwd || !(wsl ? path.posix : path).isAbsolute(cwd) || /[\r\n\0]/.test(distro) || !canQueryWslRuntime(terminal, distro))
+      return { ok: false, error: "unavailable" };
+    const inherited = process.platform === "win32" && !wsl ? await refreshWindowsEnvironment(process.env) : process.env;
+    const env = cfg.network?.terminalProxyEnabled === false ? stripTerminalProxyEnvironment(inherited as Record<string, string>) : inherited;
+    const profile = providerId === "antigravity" ? listAntigravityKeyProfiles().activeId : undefined;
+    const result = await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, profile, refresh: args.refresh === true });
+    // 兼容清单只属于当前终端，不能修改跨会话共用的模型缓存。
+    if (result.ok && providerId === "codex" && typeof args.ptyId === "string" && ptyManager.hasUltrafastCatalog(args.ptyId)) {
+      const models = result.catalog.models.map(model =>
+        ULTRAFAST_MODEL_SLUGS.has(model.id) && !model.speeds?.includes("ultrafast")
+          ? { ...model, speeds: [...(model.speeds ?? []), "ultrafast" as const] } : model);
+      return { ok: true, catalog: { ...result.catalog, models } };
+    }
+    return result;
+  } catch {
+    return { ok: false, error: "unavailable" };
+  }
+});
 
 ipcMain.handle("providers.usageAuth", async (_e, providerId: unknown) => {
   if (!isUsageAuthProvider(providerId)) return { ok: false };

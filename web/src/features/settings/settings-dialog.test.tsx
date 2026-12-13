@@ -68,6 +68,15 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
 
   try {
     await render(true);
+    const slider = document.querySelector(".cf-model-slider")!;
+    expect(slider.getAttribute("data-motion")).toBe("smooth");
+    await clickButton("settings:effortStyle.quick");
+    await clickButton("settings:effortStyle.dots");
+    expect(slider.getAttribute("data-motion")).toBe("quick");
+    expect(slider.getAttribute("data-particles")).toBe("dots");
+    await clickButton("settings:effortStyle.reset");
+    expect(slider.getAttribute("data-motion")).toBe("smooth");
+    expect(slider.getAttribute("data-particles")).toBe("stars");
     const probes = [...Object.values(storage), ...Object.values(history), sessionRoots, listDistros, getHomeDir, detectPwsh];
     for (const probe of probes) expect(probe).not.toHaveBeenCalled();
 
