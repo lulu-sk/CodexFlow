@@ -318,6 +318,10 @@ label.settings-toggle { cursor: pointer; }
 .settings-stepper button:hover:enabled { background: var(--cf-surface-hover); color: var(--cf-text-primary); }
 .settings-stepper button:disabled { opacity: .4; }
 
+@container (min-width: 460px) {
+  .settings-effort-options { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .settings-effort-options > :nth-child(even) { border-left: 1px solid var(--cf-border); }
+}
 @container (max-width: 650px) {
   .settings-engines button { gap: 4px; padding-inline: 2px; }
 }
