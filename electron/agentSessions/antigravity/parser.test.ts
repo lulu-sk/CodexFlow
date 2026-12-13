@@ -1,7 +1,8 @@
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as wslAccess from "../../wslAccessPolicy";
 import { parseAntigravitySessionFile } from "./parser";
 
 type MockStepRow = {
@@ -150,6 +151,35 @@ async function createSessionDb(rows: Array<{ idx: number; stepType: number; cont
 }
 
 describe("parseAntigravitySessionFile", () => {
+  it("WSL 无法获取读锁时只读稳定的内存副本，跳过有待写日志的数据库", async () => {
+    const file = await createSessionDb([]);
+    const Database = require("better-sqlite3");
+    const db = new Database(file);
+    db.pragma("journal_mode = WAL");
+    db.exec("create table steps(idx integer, step_type integer, status integer, step_payload blob)");
+    db.prepare("insert into steps values(1,14,3,?)").run(stepPayload(19, "resume test"));
+    db.close();
+    const before = await fs.promises.readFile(file);
+    const stat = await fs.promises.stat(file);
+    const share = vi.spyOn(wslAccess, "isWslSharePath").mockReturnValue(true);
+    // 只模拟 WSL 的文件锁失败，内存副本使用真实 SQLite 解析。
+    (global as any).__antigravityDatabaseCtorForTest = class {
+      constructor(source: string | Buffer, options: object) {
+        if (typeof source === "string") throw Object.assign(new Error("locked"), { code: "SQLITE_BUSY" });
+        return new Database(source, options);
+      }
+    };
+    try {
+      expect((await parseAntigravitySessionFile(file, stat)).preview).toBe("resume test");
+      expect(await fs.promises.readFile(file)).toEqual(before);
+      await fs.promises.writeFile(file + "-wal", "pending");
+      expect((await parseAntigravitySessionFile(file, stat)).preview).toBeUndefined();
+    } finally {
+      share.mockRestore();
+      await fs.promises.rm(path.dirname(file), { recursive: true, force: true });
+    }
+  });
+
   it("详情模式能恢复用户输入、助手输出、resumeId 与顺序", async () => {
     const fp = await createSessionDb([
       { idx: 1, stepType: 14, contentField: 19, text: "hello antigravity" },
