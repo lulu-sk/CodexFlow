@@ -14,6 +14,9 @@ export type CodexSessionKind = "main" | "subagent" | "unknown";
 
 export type CodexSessionRelationship = {
   kind: CodexSessionKind;
+  /** 其他引擎写入的原始父编号和子会话清单，解析后复用统一的树和删除计划。 */
+  nativeParentId?: string;
+  childSessionIds?: string[];
   threadSpawn?: boolean;
   parentThreadId?: string;
   agentNickname?: string;
@@ -29,6 +32,8 @@ export type CodexSessionRecord = {
   mtimeMs: number;
   size: number;
   relationship: CodexSessionRelationship;
+  providerId?: string;
+  auxiliaryVersion?: string;
 };
 
 export type CodexRelationPlanItem = CodexSessionRecord & {
@@ -319,7 +324,9 @@ export function buildCodexRelationDeletePlan(
   const visitedParents = new Set<string>([target.id]);
   while (root.relationship.parentThreadId) {
     const parent = byId.get(root.relationship.parentThreadId);
-    if (!parent || visitedParents.has(parent.id)) break;
+    if (!parent) break;
+    if (visitedParents.has(parent.id))
+      return { supported: false, items: [], externalReferenceIds: [], reason: "cycle" };
     visitedParents.add(parent.id);
     root = parent;
   }
@@ -349,7 +356,7 @@ export function buildCodexRelationDeletePlan(
 
   const externalReferenceIds = findCodexExternalReferenceIds(items, records);
   const versionSource = [
-    ...items.map((item) => `${item.id}|${codexSessionPathKey(item.filePath)}|${item.mtimeMs}|${item.size}`),
+    ...items.map((item) => `${item.id}|${codexSessionPathKey(item.filePath)}|${item.mtimeMs}|${item.size}|${item.auxiliaryVersion ?? ""}|${item.relationship.parentThreadId ?? ""}`),
     ...externalReferenceIds.map((id) => `external|${id}`),
   ].join("\n");
   return {

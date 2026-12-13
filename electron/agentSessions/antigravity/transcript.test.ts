@@ -66,12 +66,16 @@ describe("Antigravity transcript 与索引会话", () => {
     const filePath = path.join(conversations, "conv-db.db");
     const db = new Database(filePath);
     db.exec("CREATE TABLE steps(idx INTEGER, step_type INTEGER, status INTEGER, step_payload BLOB)");
+    db.exec("CREATE TABLE trajectory_meta(trajectory_id TEXT, cascade_id TEXT, parent_conversation_id TEXT)");
+    db.exec("INSERT INTO trajectory_meta VALUES ('local', 'self', 'parent')");
     db.close();
     const expected = Date.parse("2026-03-16T10:00:00.123Z");
     const stat = fs.statSync(filePath);
     expect(readAntigravityIndexedDate(filePath, new Map())).toBe(expected);
     expect((await parseAntigravitySessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs: stat.mtimeMs + 10000 })).date).toBe(expected);
-    expect((await parse(filePath)).date).toBe(expected);
+    const details = await parse(filePath);
+    expect(details.date).toBe(expected);
+    expect(details.codexRelationship).toEqual({ kind: "subagent", nativeParentId: "parent" });
   });
 
   it("解析新版 transcript：只显示用户输入、同一步骤取最后一条、容忍残缺尾行，并用索引补工作目录", async () => {

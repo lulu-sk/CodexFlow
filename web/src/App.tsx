@@ -206,7 +206,7 @@ import {
 import { VirtualizedList, type VirtualizedListHandle } from "@/features/history/virtualized-list";
 import { buildHistoryUserInputMessageKeys } from "@/features/history/user-input-anchors";
 import { applyHistoryFindHighlights, clearHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
-import { buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, type HistorySessionTreeNode } from "@/features/history/session-tree";
+import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, type HistorySessionTreeNode } from "@/features/history/session-tree";
 import { historySessionKey } from "@/features/history/session-key";
 import { toWSLForInsert } from "@/lib/wsl";
 import { probeWinPathKind, type WinPathProbeResult } from "@/lib/dragDrop";
@@ -6643,6 +6643,8 @@ export default function CodexFlowManagerUI() {
         && (it.codexRelationship.kind === "main" || it.codexRelationship.kind === "subagent" || it.codexRelationship.kind === "unknown")
         ? {
           kind: it.codexRelationship.kind,
+          nativeParentId: typeof it.codexRelationship.nativeParentId === "string" ? it.codexRelationship.nativeParentId : undefined,
+          childSessionIds: Array.isArray(it.codexRelationship.childSessionIds) ? it.codexRelationship.childSessionIds : undefined,
           parentThreadId: typeof it.codexRelationship.parentThreadId === "string" ? it.codexRelationship.parentThreadId : undefined,
           agentNickname: typeof it.codexRelationship.agentNickname === "string" ? it.codexRelationship.agentNickname : undefined,
           agentRole: typeof it.codexRelationship.agentRole === "string" ? it.codexRelationship.agentRole : undefined,
@@ -6669,6 +6671,8 @@ export default function CodexFlowManagerUI() {
       const previousRelationship = previous.codexRelationship;
       const nextRelationship = it.codexRelationship;
       const relationshipEqual = previousRelationship?.kind === nextRelationship?.kind
+        && previousRelationship?.nativeParentId === nextRelationship?.nativeParentId
+        && previousRelationship?.childSessionIds?.join(",") === nextRelationship?.childSessionIds?.join(",")
         && previousRelationship?.parentThreadId === nextRelationship?.parentThreadId
         && previousRelationship?.agentNickname === nextRelationship?.agentNickname
         && previousRelationship?.agentRole === nextRelationship?.agentRole
@@ -13519,14 +13523,13 @@ export default function CodexFlowManagerUI() {
   const openHistoryDeleteConfirm = useCallback(async (item: HistorySession | null, groupKey: string | null) => {
     if (!item) return;
     setHistoryCtxMenu((m) => ({ ...m, show: false }));
-    const shouldPlan = item.providerId === "codex"
-      && !!item.filePath
+    const shouldPlan = !!item.filePath
       && (item.codexRelationship?.kind === "main" || item.codexRelationship?.kind === "subagent");
     setConfirmDelete({ open: true, item, groupKey, deleting: false, deletingMode: null, planning: shouldPlan, relationCheckFailed: false, plan: null });
     if (!shouldPlan || !item.filePath) return;
     try {
       const response = await window.host.history.getCodexRelationPlan({ filePath: item.filePath });
-      const plan = response?.ok && response.plan?.supported ? response.plan : null;
+      const plan = response?.ok && response.plan?.supported && response.plan.version ? response.plan : null;
       setConfirmDelete((current) => {
         if (!current.open || current.item?.filePath !== item.filePath) return current;
         return { ...current, planning: false, relationCheckFailed: !plan, plan };
@@ -13591,6 +13594,7 @@ export default function CodexFlowManagerUI() {
    * 执行普通单会话删除或带版本复核的 Codex 关联删除。
    */
   const executeHistoryDelete = useCallback(async (mode: "current" | "tree") => {
+    if (!canConfirmHistoryDelete(confirmDelete)) return;
     const item = confirmDelete.item;
     const plan = confirmDelete.plan;
     if (!item?.filePath) {
@@ -13629,7 +13633,7 @@ export default function CodexFlowManagerUI() {
       try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
       try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
     }
-  }, [applyDeletedHistoryResults, confirmDelete.groupKey, confirmDelete.item, confirmDelete.plan, t]);
+  }, [applyDeletedHistoryResults, confirmDelete, t]);
 
   /**
    * 判断当前是否存在打开的应用内 Dialog（用于避免悬停快捷键在弹窗期间误触）。
@@ -15172,6 +15176,7 @@ export default function CodexFlowManagerUI() {
 	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { admin?: boolean; skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'cancelled' | 'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
 	    const filePath = session.filePath;
 	    if (!filePath) return 'error';
+      if (!canResumeHistorySession(session)) return 'cancelled';
       const resumeRequestKey = `${mode}:${!!options?.admin}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
       if (pendingResumeRequestKeysRef.current.has(resumeRequestKey))
         return 'ok';
@@ -15641,7 +15646,7 @@ export default function CodexFlowManagerUI() {
               const previewSource = historySessionLabel(s, historyCustomTitles.get(historyCustomTitleKey(s))) || s.filePath || '';
               const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
               const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
-              const relationship = s.providerId === "codex" ? s.codexRelationship : undefined;
+              const relationship = s.codexRelationship;
               const relationParts = relationship?.kind === "subagent"
                 ? [t('history:subagent'), relationship.agentRole, relationship.agentNickname].filter(Boolean)
                 : [];
@@ -15920,7 +15925,7 @@ export default function CodexFlowManagerUI() {
             </Button>
             <Button
               variant="secondary"
-              disabled={confirmDelete.deleting || confirmDelete.planning}
+              disabled={!canConfirmHistoryDelete(confirmDelete)}
               className="border border-red-200 text-red-600 hover:bg-red-50 dark:border-[var(--cf-red-light)] dark:text-[var(--cf-red)] dark:hover:bg-[var(--cf-red-light)]"
               onClick={() => { void executeHistoryDelete('current'); }}
             >
@@ -15933,7 +15938,7 @@ export default function CodexFlowManagerUI() {
               <Button
                 data-cf-dialog-primary="true"
                 variant="danger"
-                disabled={confirmDelete.deleting || confirmDelete.planning || confirmDelete.plan.externalReferenceIds.length > 0}
+                disabled={!canConfirmHistoryDelete(confirmDelete) || confirmDelete.plan.externalReferenceIds.length > 0}
                 onClick={() => { void executeHistoryDelete('tree'); }}
               >
                 {confirmDelete.deleting && confirmDelete.deletingMode === 'tree' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Trash2 className="mr-2 h-4 w-4" />}
@@ -16057,10 +16062,10 @@ export default function CodexFlowManagerUI() {
           >
             {historyCtxMenu.item?.filePath ? (
               <>
-                <ResumeActions env={resolveResumeShellLabel(historyCtxMenu.item)} resume={(external, admin) => {
+                {canResumeHistorySession(historyCtxMenu.item) && <ResumeActions env={resolveResumeShellLabel(historyCtxMenu.item)} resume={(external, admin) => {
                   setHistoryCtxMenu(m => ({ ...m, show: false }));
                   if (historyCtxMenu.item) void resumeHistory(historyCtxMenu.item, external, admin);
-                }}/>
+                }}/>}
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={async () => {
@@ -21019,7 +21024,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
           >
             {layoutMode === "split" ? <Maximize2 className="h-4 w-4" /> : <Columns2 className="h-4 w-4" />}
           </Button>
-          {detailSession?.filePath && <TerminalMenu split={layoutMode === "split"} env={getResumeShellLabel(detailSession)}
+          {detailSession?.filePath && canResumeHistorySession(detailSession) && <TerminalMenu split={layoutMode === "split"} env={getResumeShellLabel(detailSession)}
             resume={(external, admin) => onResume(detailSession, external, admin)}/>}
           <Button
             size={layoutMode === "split" ? "icon-sm" : "sm"}

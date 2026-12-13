@@ -146,8 +146,8 @@
         "desc": "默认开启。关闭使用统计、错误上报、远程控制、反馈命令（如 /feedback）和会话体验问卷。正常对话仍会联网，CodexFlow 会单独检查并安装更新。仅对本应用新启动的 Claude Code 会话生效；取消勾选后，下一次启动沿用原有配置。"
       },
       "readAgentHistory": {
-        "label": "读取 ClaudeCode Agent 历史记录（不推荐）",
-        "desc": "启用后将解析 agent-*.jsonl 等文件以及仅包含助手输出的记录；可能带来噪声并影响性能。"
+        "label": "读取其他 Claude Code 代理记录",
+        "desc": "标准子代理记录会随主会话显示。开启后还会读取零散代理文件和仅含助手输出的记录，可能影响性能。"
       }
     }
   },
@@ -588,18 +588,18 @@
     "scanFailed": "扫描失败"
   },
   "orphanedSubagents": {
-    "label": "孤立的 Codex 子代理",
-    "desc": "查找父会话已不存在的 Codex 子代理记录，可选择要删除的文件。",
+    "label": "孤立的子代理",
+    "desc": "查找各引擎中能确认父会话已不存在的子代理，可选择要删除的文件。",
     "scan": "扫描孤立子代理",
     "scanning": "正在扫描…",
     "scanFailed": "孤立子代理扫描失败。",
-    "dialogTitle": "孤立的 Codex 子代理会话",
+    "dialogTitle": "孤立的子代理会话",
     "dialogDesc": "共找到 {count} 个候选，已选择 {selected} 个。可以取消勾选需要保留的会话。",
     "selectAll": "全选",
     "clearSelection": "取消全选",
     "unknownAgent": "未标注角色的子代理",
     "parentId": "父会话 ID：{id}",
-    "empty": "没有发现孤立的 Codex 子代理会话。",
+    "empty": "没有发现孤立的子代理会话。",
     "deleteSelected": "彻底删除已选 {count} 项",
     "warningTitle": "彻底删除孤立子代理？",
     "warningDesc": "将永久删除已选择的 {count} 个会话文件，且无法恢复。执行前会再次扫描；父会话已经恢复的项目将自动跳过。",

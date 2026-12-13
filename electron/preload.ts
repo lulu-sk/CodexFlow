@@ -767,7 +767,7 @@ contextBridge.exposeInMainWorld('host', {
     findOrphanedCodexSubagents: async () => {
       return await ipcRenderer.invoke('history.findOrphanedCodexSubagents');
     },
-    deleteOrphanedCodexSubagents: async (args: { filePaths: string[] }) => {
+    deleteOrphanedCodexSubagents: async (args: { filePaths: string[]; versions?: Record<string, string> }) => {
       return await ipcRenderer.invoke('history.deleteOrphanedCodexSubagents', args);
     },
     trash: async (args: { filePath: string }) => {

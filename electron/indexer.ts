@@ -14,8 +14,11 @@ import { detectResumeInfo, detectRuntimeShell, detectRuntimeShellFromContent } f
 import type { HistorySummary, Message, MessageContent, RuntimeShell } from "./history";
 import settings from "./settings";
 import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
+import { sha256Hex } from "./agentSessions/shared/crypto";
+import { antigravityDeleteVersion } from "./antigravity/deleteConversation";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
+import { claudeAgentParent, geminiAgentParent, linkAgentSessions } from "./agentSessions/shared/relations";
 import { getGeminiRootCandidatesFastAsync } from "./agentSessions/gemini/discovery";
 import { getAntigravityHistoryRootCandidatesAsync, getAntigravityLocalHistoryRoots, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
 import { getGrokRootCandidatesFastAsync, getGrokSessionVisibility } from "./agentSessions/grok/discovery";
@@ -23,14 +26,18 @@ import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
-import { parseGrokSessionFile } from "./agentSessions/grok/parser";
+import { parseGrokSessionFile, readGrokChildren } from "./agentSessions/grok/parser";
 import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
 import { estimateHistoryDetailBytes, HISTORY_DETAIL_CACHE_BYTES } from "./agentSessions/shared/detail-cache-budget";
 import { isNewerCodexRollout, openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
 import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
 import {
+  buildCodexRelationDeletePlan,
   extractCodexSessionRelationship,
   type CodexSessionRecord,
+  type CodexRelationDeletePlan,
+  type CodexRelationPlanItem,
+  verifyCodexRelationPlanFiles,
   type CodexSessionRelationship,
 } from "./codexSessionRelations";
 import { extractTaggedPrefix } from "./agentSessions/shared/taggedPrefix";
@@ -46,6 +53,7 @@ export type FileSig = {
   size: number;
   auxMtimeMs?: number;
   auxSize?: number;
+  grokChildren?: string[];
   parserRevision?: number;
 };
 type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean; geminiContextOnly?: boolean };
@@ -491,7 +499,7 @@ function isClaudeAgentHistoryFilePath(filePath: string): boolean {
  * 默认过滤：判断 Claude 会话是否应被忽略（不读取/不缓存）。
  */
 function shouldIgnoreClaudeSession(details: { filePath?: string; title?: string; preview?: string }, includeAgentHistory: boolean): boolean {
-  if (includeAgentHistory) return false;
+  if (includeAgentHistory || claudeAgentParent(details.filePath || "")) return false;
   try {
     if (isClaudeAgentHistoryFilePath(String(details?.filePath || ""))) return true;
     const preview = typeof details?.preview === "string" ? details.preview.trim() : "";
@@ -689,10 +697,10 @@ function shouldIndexProviderFile(providerId: ProviderId, filePath: string): bool
     const base = path.basename(String(filePath || "")).toLowerCase();
     if (providerId === "codex") return isCodexHistoryFile(base);
     if (providerId === "claude") {
-      if (!getIndexedClaudeAgentHistorySetting() && base.startsWith("agent-") && base.endsWith(".jsonl")) return false;
+      if (!getIndexedClaudeAgentHistorySetting() && !claudeAgentParent(filePath) && base.startsWith("agent-") && base.endsWith(".jsonl")) return false;
       return base.endsWith(".jsonl") || base.endsWith(".ndjson");
     }
-    if (providerId === "gemini") return base.startsWith("session-") && (base.endsWith(".jsonl") || base.endsWith(".json"));
+    if (providerId === "gemini") return !!geminiAgentParent(filePath) || base.startsWith("session-") && (base.endsWith(".jsonl") || base.endsWith(".json"));
     if (providerId === "antigravity") return base.endsWith(".db") || !!resolveAntigravityAnchor(String(filePath));
     if (providerId === "grok") return base === "summary.json";
     return false;
@@ -739,6 +747,7 @@ async function parseDetailsForProvider(
   filePath: string,
   stat: fs.Stats,
   effectiveMtimeMs = Number(stat?.mtimeMs || 0),
+  childSessionIds?: string[],
 ): Promise<Details> {
   if (providerId === "claude") return await parseClaudeSessionFile(filePath, stat, { summaryOnly: true, maxLines: getIndexedClaudeAgentHistorySetting() ? 400 : 200 } as any);
   if (providerId === "gemini") {
@@ -756,7 +765,7 @@ async function parseDetailsForProvider(
   if (providerId === "antigravity")
     return await parseAntigravitySessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs } as any);
   if (providerId === "grok")
-    return await parseGrokSessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs });
+    return await parseGrokSessionFile(filePath, stat, { summaryOnly: true, effectiveMtimeMs, childSessionIds });
   return await parseCodexDetails(filePath, stat, { summaryOnly: true });
 }
 
@@ -794,6 +803,7 @@ function isSameFileSignature(left: FileSig | undefined, right: FileSig): boolean
     && Number(left.size || 0) === Number(right.size || 0)
     && Number(left.auxMtimeMs || 0) === Number(right.auxMtimeMs || 0)
     && Number(left.auxSize || 0) === Number(right.auxSize || 0)
+    && (left.grokChildren === right.grokChildren || JSON.stringify(left.grokChildren) === JSON.stringify(right.grokChildren))
     && left.parserRevision === right.parserRevision;
 }
 
@@ -834,8 +844,10 @@ export async function observeHistoryFile(
       size: Number(stat.size || 0),
       auxMtimeMs,
       auxSize,
-      // 只重算曾用文件修改时间排序的 Antigravity 会话。
-      parserRevision: providerId === "antigravity" ? 1 : undefined,
+      // 子目录先建立、meta.json 后落盘时，外层目录时间不变。
+      grokChildren: providerId === "grok" ? await readGrokChildren(path.dirname(anchor), path.basename(path.dirname(anchor))) : undefined,
+      // 升级代理关系和交互问答解析，未修改的旧缓存也需重新核对一次。
+      parserRevision: providerId === "gemini" ? 3 : providerId !== "codex" ? 2 : undefined,
     },
     effectiveMtimeMs: Math.max(Number(stat.mtimeMs || 0), auxMtimeMs),
   };
@@ -868,7 +880,9 @@ function buildIndexSummary(providerId: ProviderId, filePath: string, details: De
     resumeMode: details.resumeMode,
     resumeId: details.resumeId,
     runtimeShell: details.runtimeShell && details.runtimeShell !== "unknown" ? details.runtimeShell : detectRuntimeShell(filePath),
-    codexRelationship: details.codexRelationship,
+    codexRelationship: details.codexRelationship ?? (providerId === "codex" ? undefined : {
+      kind: providerId === "claude" && claudeAgentParent(filePath) ? "subagent" : "main",
+    }),
   } as any;
 }
 
@@ -922,11 +936,12 @@ async function upsertIndexedFile(
   }
 
   if (!isCurrent()) return "retry";
-  const details = await parseDetailsForProvider(providerId, before.filePath, before.stat, before.effectiveMtimeMs);
+  const details = await parseDetailsForProvider(providerId, before.filePath, before.stat, before.effectiveMtimeMs, sig.grokChildren);
   const after = await observeHistoryFile(providerId, before.filePath, isCurrent);
   if (!after || after.filePath !== before.filePath || !isSameFileSignature(before.signature, after.signature) || !isCurrent()
     || (providerId === "codex" && !areCodexHistoryDependenciesCurrent(details.codexHistoryDependencies))) return "retry";
   if ((providerId === "claude" && shouldIgnoreClaudeSession(details as any, getIndexedClaudeAgentHistorySetting()))
+    || (providerId === "gemini" && geminiAgentParent(before.filePath) && !details.codexRelationship)
     || (providerId === "antigravity" && (details as any).shadowed === true)) {
     const existed = !!ix.files[k] || !!det.files[k];
     try { getDetailsCache().delete(k); } catch {}
@@ -1663,10 +1678,12 @@ export function getIndexedSummaries(includeGeminiContextOnly = false): IndexSumm
   const visible: IndexSummary[] = [];
   for (const key in ix.files) {
     const { summary } = ix.files[key];
+    // 冷启动期间旧索引尚未重扫，不能把此前仅按路径猜出的代理交给删除计划。
+    if (summary.providerId === "gemini" && geminiAgentParent(summary.filePath) && !summary.codexRelationship?.nativeParentId) continue;
     if (includeGeminiContextOnly || !summary?.geminiContextOnly)
       visible.push(normalizeIndexedSummary(summary));
   }
-  const summaries = selectCurrentHistorySummaries(visible);
+  const summaries = linkAgentSessions(selectCurrentHistorySummaries(visible));
   if (!includeGeminiContextOnly) g.__indexer.indexedSummaryCache = { index: ix, summaries } as IndexedSummaryCache;
   return summaries;
 }
@@ -1706,6 +1723,121 @@ export function getIndexedCodexSessionRecords(): CodexSessionRecord[] {
     });
   }
   return records;
+}
+
+/** 非 Codex 会话没有多版本合并语义，重名时只能单独删除选中的文件。 */
+export function getIndexedRelationRecords(filePath: string): CodexSessionRecord[] {
+  const files: PersistIndex["files"] = g.__indexer.index?.files || {};
+  const provider = files[canonicalKey(filePath)]?.summary.providerId;
+  if (!provider || provider === "codex") return getIndexedCodexSessionRecords();
+  const sessions = getIndexedSummaries(true).filter((item) => item.providerId === provider);
+  const seen = new Set<string>();
+  const duplicate = new Set<string>();
+  for (const { id } of sessions) {
+    if (seen.has(id)) duplicate.add(id);
+    seen.add(id);
+  }
+  const records: CodexSessionRecord[] = [];
+  for (const session of sessions) {
+    const { id, codexRelationship: relation } = session;
+    const sig = files[canonicalKey(session.filePath)]?.sig;
+    if (!id || !sig || !relation || (duplicate.has(id) && canonicalKey(session.filePath) !== canonicalKey(filePath))) continue;
+    const parent = relation.parentThreadId;
+    records.push({
+      id, filePath: session.filePath, mtimeMs: sig.mtimeMs, size: sig.size,
+      relationship: { ...relation, parentThreadId: parent && !duplicate.has(parent) && !duplicate.has(id) ? parent : undefined },
+      providerId: provider, auxiliaryVersion: relationVersion(sig),
+    });
+  }
+  return records;
+}
+
+/** 只展开本次计划涉及的 Antigravity 目录，避免日常索引扫描全部附件。 */
+export async function buildIndexedRelationDeletePlan(filePath: string, records: CodexSessionRecord[], titles: Map<string, string>) {
+  const plan = buildCodexRelationDeletePlan(filePath, records, titles);
+  if (plan.version && plan.items[0]?.providerId === "antigravity") {
+    for (const item of plan.items) {
+      const version = await antigravityDeleteVersion(resolveAntigravityAnchor(item.filePath)!);
+      item.auxiliaryVersion += ":" + version;
+    }
+    plan.version = sha256Hex(JSON.stringify([plan.version, plan.items.map((item) => item.auxiliaryVersion)]));
+  }
+  return plan;
+}
+
+/** 清理前再查原生目录。没有明确父编号、来源不可读或父文件尚未入索引时均保留。 */
+export async function collectIndexedOrphanedAgents(): Promise<CodexSessionRecord[]> {
+  const orphans: CodexSessionRecord[] = [];
+  const files: PersistIndex["files"] = g.__indexer.index?.files || {};
+  const known = new Map<string, Set<string>>();
+  /** 只对确实有未挂接代理的来源列目录，兼顾父会话也是子代理的情况。 */
+  const parentFiles = async (provider: ProviderId, file: string): Promise<Set<string>> => {
+    const dir = path.dirname(file);
+    const root = provider === "antigravity" ? resolveAntigravityAnchor(file)!.dataDir
+      : provider === "gemini" ? path.dirname(dir) : path.dirname(path.dirname(dir));
+    const key = provider + ":" + root;
+    const cached = known.get(key);
+    if (cached) return cached;
+    const names = new Set<string>();
+    const entries = await fsp.readdir(root, { withFileTypes: true });
+    for (const entry of entries) {
+      const name = entry.name.toLowerCase();
+      if (provider === "claude") {
+        if (/\.(?:jsonl|ndjson)$/.test(name)) names.add(name.split(".")[0]);
+      } else if (provider === "antigravity") {
+        if (name !== "brain" && name !== "conversations") continue;
+        for (const child of await fsp.readdir(path.join(root, entry.name)))
+          names.add(child.toLowerCase().replace(/\.(db|pb)$/, ""));
+      } else if (entry.isDirectory()) {
+        for (const child of await fsp.readdir(path.join(root, entry.name)))
+          names.add(child.toLowerCase().replace(/\.jsonl$/, ""));
+      } else if (provider === "gemini" && /\.jsonl?$/.test(name)) {
+        // 文件名只有父编号前八位；疑似匹配也排除，不能凭短编号确认孤立。
+        names.add(name.replace(/\.jsonl?$/, "").split("-").at(-1)!);
+      }
+    }
+    known.set(key, names);
+    return names;
+  };
+  for (const { id, providerId, filePath, codexRelationship: relation } of getIndexedSummaries(true)) {
+    const parent = relation?.nativeParentId;
+    if (providerId === "codex" || relation?.kind !== "subagent" || relation.parentThreadId || !parent || !/^[a-z0-9_-]+$/i.test(parent)) continue;
+    try {
+      const names = await parentFiles(providerId, filePath);
+      if (names.has(parent.toLowerCase()) || (providerId === "gemini" && names.has(parent.slice(0, 8).toLowerCase()))) continue;
+      const current = await observeHistoryFile(providerId, filePath);
+      if (!current || !isSameFileSignature(files[canonicalKey(filePath)]?.sig, current.signature)) continue;
+      if (providerId === "gemini" && !(await parseGeminiSessionFile(filePath, current.stat, { summaryOnly: true })).codexRelationship) continue;
+      const auxiliaryVersion = providerId === "antigravity" ? await antigravityDeleteVersion(resolveAntigravityAnchor(filePath)!) : undefined;
+      orphans.push({ id, filePath, auxiliaryVersion, size: current.signature.size, mtimeMs: current.signature.mtimeMs,
+        relationship: { ...relation, parentThreadId: parent } });
+    } catch { /* 读取失败不能当成父会话消失。 */ }
+  }
+  return orphans;
+}
+
+/** 关联计划额外绑定日志和代理目录，正文时间不能代表这些来源。 */
+function relationVersion(sig: FileSig): string {
+  return `${sig.auxMtimeMs || 0}:${sig.auxSize || 0}:${JSON.stringify(sig.grokChildren || [])}`;
+}
+
+/** 删除前同时复核 Grok 更新日志和 Antigravity 数据库的未合并写入。 */
+export async function verifyIndexedRelationFiles(plan: CodexRelationDeletePlan, items: CodexRelationPlanItem[]): Promise<boolean> {
+  if (!items[0]?.auxiliaryVersion) return isCodexRelationIndexReady() && (await verifyCodexRelationPlanFiles(plan, items)).ok;
+  const checks = await Promise.all(items.map(async (item) => {
+    const provider = item.providerId as ProviderId;
+    const current = await observeHistoryFile(provider, item.filePath);
+    if (!current || current.signature.size !== item.size || current.signature.mtimeMs !== item.mtimeMs) return false;
+    if (provider === "gemini" && geminiAgentParent(item.filePath)) {
+      const parsed = await parseGeminiSessionFile(item.filePath, current.stat, { summaryOnly: true });
+      if (!parsed.codexRelationship || parsed.codexRelationship.nativeParentId !== item.relationship.nativeParentId) return false;
+    }
+    let version = relationVersion(current.signature);
+    if (provider === "antigravity")
+      version += ":" + await antigravityDeleteVersion(resolveAntigravityAnchor(item.filePath)!);
+    return item.auxiliaryVersion === version;
+  }));
+  return checks.every(Boolean);
 }
 
 export function getIndexedDetails(filePath: string): Details | null {
@@ -1757,7 +1889,7 @@ function purgeIgnoredClaudeHistory(isCurrent: () => boolean): void {
       const title = typeof summary?.title === "string" ? summary.title : "";
       const base = filePath ? path.basename(filePath) : "";
       const assistantOnly = !preview && !!base && (!title || title === base);
-      if (!isClaudeAgentHistoryFilePath(filePath) && !assistantOnly) continue;
+      if (claudeAgentParent(filePath) || (!isClaudeAgentHistoryFilePath(filePath) && !assistantOnly)) continue;
       writeIndexedFile(ix, key);
       delete det.files[key];
       removed++;

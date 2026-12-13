@@ -7,6 +7,7 @@ import type { Stats } from "node:fs";
 import { detectRuntimeShell } from "../../history";
 import type { Message, RuntimeShell } from "../../history";
 import { sha256Hex } from "../shared/crypto";
+import { geminiAgentParent } from "../shared/relations";
 import { createHistoryImageContent, extractImagePathCandidatesFromText } from "../shared/historyImage";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { filterHistoryPreviewText } from "../shared/preview";
@@ -19,6 +20,7 @@ export type GeminiParseOptions = {
 };
 
 export type GeminiSessionDetails = {
+  codexRelationship?: import("../../codexSessionRelations").CodexSessionRelationship;
   providerId: "gemini";
   id: string;
   title: string;
@@ -425,6 +427,10 @@ async function parseGeminiJsonlSessionFile(filePath: string, stat: Stats, opts?:
     }
   }
 
+  // 目录只能提供父编号，子代理必须由自身的元数据和文件名共同确认。
+  const parent = geminiAgentParent(filePath);
+  const verifiedAgent = parent && metadata.kind === "subagent" && metadata.sessionId === path.basename(filePath, ".jsonl")
+    && metadata.sessionId !== parent && !!normalizeGeminiProjectHash(metadata.projectHash);
   const rawMessages = messageOrder.map((messageId) => messagesById.get(messageId)).filter(Boolean) as GeminiJsonlMessageRecord[];
   cwd = tryExtractGeminiCwdFromJsonl(metadata, rawMessages) || undefined;
   if (cwd && projectHash) {
@@ -483,6 +489,7 @@ async function parseGeminiJsonlSessionFile(filePath: string, stat: Stats, opts?:
     resumeId,
     runtimeShell,
     geminiContextOnly,
+    codexRelationship: verifiedAgent ? { kind: "subagent", nativeParentId: parent } : undefined,
   };
 }
 

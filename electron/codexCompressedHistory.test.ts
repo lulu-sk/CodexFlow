@@ -11,9 +11,10 @@ import { openCodexHistoryStream, parseCodexRolloutFileName, selectCurrentHistory
 import { readHistoryFile, listHistory, listHistorySplit } from "./history";
 import { readEmptyCodexHistory } from "./codexHistoryCleanup";
 import { collectCodexSessionRecords, buildCodexRelationDeletePlan, findCodexExternalReferenceIds, verifyCodexRelationPlanFiles } from "./codexSessionRelations";
-import { reconcileIndexedHistoryFile, getIndexedSummaries, getIndexedCodexSessionRecords, isCodexRelationIndexReady, stopHistoryIndexer } from "./indexer";
+import { reconcileIndexedHistoryFile, getIndexedSummaries, getIndexedCodexSessionRecords, getIndexedRelationRecords, buildIndexedRelationDeletePlan, verifyIndexedRelationFiles, collectIndexedOrphanedAgents, isCodexRelationIndexReady, stopHistoryIndexer } from "./indexer";
 import { __testing as reconcilerTesting, beginHistoryReconcilerInitialization, markHistoryReconcilerReady } from "./historyReconciler";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
+import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import * as codexRelations from "./codexSessionRelations";
 import { detachHistoryPath } from "./historyFastDelete";
@@ -77,7 +78,8 @@ async function loadBatchDelete(overrides: Record<string, unknown> = {}) {
   const declaration = ast.statements.find((node) => ts.isFunctionDeclaration(node) && node.name?.text === "trashHistoryFilesMany");
   if (!declaration) throw new Error("缺少批量历史删除入口");
   const context = {
-    ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, resolveAntigravityAnchor, deleteAntigravityConversation: vi.fn(), detachHistoryPath,
+    ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, resolveAntigravityAnchor, deleteAntigravityConversation, detachHistoryPath,
+    getLastIndexerRootsByProvider: () => [path.join(state.home, ".grok", "sessions")],
     ensureHistoryIndexLoaded: async () => {}, isCodexRelationIndexReady,
     getIndexedCodexSessionRecords, collectCodexSessionRecords: async () => [], isWslSharePath,
     getHistoryDeleteQueueDirectory: () => path.join(state.home, "delete-queue"),
@@ -104,7 +106,7 @@ async function loadRelationDelete() {
   const handler = registration.expression.arguments[1];
   const context = {
     ...codexRelations,
-    ensureHistoryIndexLoaded: async () => {}, getIndexedCodexSessionRecords, isCodexRelationIndexReady,
+    ensureHistoryIndexLoaded: async () => {}, getIndexedRelationRecords, buildIndexedRelationDeletePlan, verifyIndexedRelationFiles, isHistoryInitialSweepComplete: () => true,
     buildCodexRelationTitleMap: () => new Map(), trashHistoryFilesMany: await loadBatchDelete(),
   };
   const compiled = ts.transpileModule(`const handler = ${handler.getText(ast)};`, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
@@ -128,6 +130,139 @@ afterEach(async () => {
   process.chdir(originalCwd);
   await fsp.rm(state.home, { recursive: true, force: true });
   vi.restoreAllMocks();
+});
+
+describe("跨引擎会话关联删除", () => {
+  it("Gemini 不把备份、身份不符或非代理记录加入清理与整树删除", async () => {
+    const root = path.join(state.home, "project", "chats");
+    const parent = path.join(root, "session-parent.jsonl");
+    const projectHash = "a".repeat(64);
+    await fsp.mkdir(root, { recursive: true });
+    await fsp.writeFile(parent, jsonl([{ sessionId: "parent", projectHash, kind: "main" }]));
+    await reconcileIndexedHistoryFile(parent, "gemini");
+    for (const folder of ["backup", "parent"]) {
+      const file = path.join(root, folder, "notes.jsonl");
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      for (const record of [{ event: "notes" }, { sessionId: "notes", kind: "main", projectHash },
+        { sessionId: "another", kind: "subagent", projectHash }]) {
+        await fsp.writeFile(file, jsonl([record]));
+        expect(await reconcileIndexedHistoryFile(file, "gemini")).toBe("filtered");
+      }
+    }
+    expect(await collectIndexedOrphanedAgents()).toEqual([]);
+    const plan = await buildIndexedRelationDeletePlan(parent, getIndexedRelationRecords(parent), new Map());
+    expect(plan.items.map((item) => item.filePath)).toEqual([parent]);
+  });
+
+  it("Grok 在目录创建后补写或更新代理元数据也会刷新关联", async () => {
+    const root = path.join(state.home, ".grok", "sessions", "project");
+    const parent = path.join(root, "parent", "summary.json");
+    const task = path.join(root, "parent", "subagents", "task");
+    await fsp.mkdir(task, { recursive: true });
+    for (const id of ["parent", "child"]) {
+      const file = path.join(root, id, "summary.json");
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, jsonl([{ info: { id }, session_kind: id === "child" ? "subagent" : "normal" }]));
+      await reconcileIndexedHistoryFile(file, "grok");
+    }
+    const meta = path.join(task, "meta.json");
+    await fsp.writeFile(meta, jsonl([{ parent_session_id: "parent", subagent_id: "task", child_session_id: "child" }]));
+    expect(await reconcileIndexedHistoryFile(parent, "grok")).toBe("updated");
+    const plan = await buildIndexedRelationDeletePlan(parent, getIndexedRelationRecords(parent), new Map());
+    expect(plan.items.map((item) => item.id)).toEqual(["grok:parent", "grok:child"]);
+    expect(await verifyIndexedRelationFiles(plan, plan.items)).toBe(true);
+    await fsp.unlink(meta);
+    expect(await verifyIndexedRelationFiles(plan, plan.items)).toBe(false);
+    expect(await reconcileIndexedHistoryFile(parent, "grok")).toBe("updated");
+    expect(getIndexedSummaries().find((item) => item.id === "grok:child")?.codexRelationship?.parentThreadId).toBeUndefined();
+  });
+
+  it("孤立代理的删除版本覆盖 Antigravity 附件，即便记录文件本身没有变化", async () => {
+    const root = path.join(state.home, "antigravity-cli");
+    const file = path.join(root, "brain", "child", ".system_generated", "logs", "transcript_full.jsonl");
+    await fsp.mkdir(path.dirname(file), { recursive: true });
+    await fsp.mkdir(path.join(root, "conversations"), { recursive: true });
+    await fsp.writeFile(file, jsonl([{ type: "USER_INPUT", step_index: 1, content: "任务", parent_conversation_id: "gone" }]));
+    await reconcileIndexedHistoryFile(file, "antigravity");
+    const [before] = await collectIndexedOrphanedAgents();
+    expect(before.auxiliaryVersion).toBeTruthy();
+    await fsp.writeFile(path.join(root, "brain", "child", "result.txt"), "刚完成");
+    const [after] = await collectIndexedOrphanedAgents();
+    expect(after.auxiliaryVersion).not.toBe(before.auxiliaryVersion);
+  });
+
+  it("孤立清理复核磁盘上的父文件，不删除父会话刚刚恢复或内容已改变的代理", async () => {
+    const agent = path.join(state.home, "project", "parent", "subagents", "agent-task.jsonl");
+    const parent = path.join(state.home, "project", "parent.jsonl");
+    await fsp.mkdir(path.dirname(agent), { recursive: true });
+    await fsp.writeFile(agent, jsonl([{ type: "assistant", sessionId: "parent", message: { role: "assistant", content: "结果" } }]));
+    await reconcileIndexedHistoryFile(agent, "claude");
+    expect(getIndexedSummaries()[0]?.resumeId).toBeUndefined();
+    expect((await collectIndexedOrphanedAgents()).map((item) => item.filePath)).toEqual([agent]);
+    await fsp.writeFile(parent, "");
+    expect(await collectIndexedOrphanedAgents()).toEqual([]);
+    await fsp.unlink(parent);
+    await fsp.appendFile(agent, "\n");
+    expect(await collectIndexedOrphanedAgents()).toEqual([]);
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"] as const)("%s 从子会话确认整树，文件变更中止且不影响无关会话", async (provider) => {
+    /** 以各引擎真实目录规范创建隔离的主会话、代理和无关文件。 */
+    const write = async (id: string, child = false) => {
+      const root = state.home;
+      let file: string;
+      let content: Buffer;
+      if (provider === "claude") {
+        file = path.join(root, "project", child ? "parent/subagents/agent-child.jsonl" : id + ".jsonl");
+        content = jsonl([{ type: "user", sessionId: child ? "parent" : id, message: { role: "user", content: id } }]);
+      } else if (provider === "gemini") {
+        file = path.join(root, "project", "chats", child ? "parent/child.jsonl" : "session-" + id + ".jsonl");
+        content = jsonl([{ sessionId: id, kind: child ? "subagent" : "main", projectHash: "a".repeat(64), startTime: "2026-01-01T00:00:00Z" }, { id: "first", type: "user", content: id }]);
+      } else if (provider === "grok") {
+        file = path.join(root, ".grok", "sessions", "project", id, "summary.json");
+        content = jsonl([{ info: { id }, generated_title: id, session_kind: child ? "subagent" : "normal" }]);
+        if (id === "parent") {
+          const sub = path.join(path.dirname(file), "subagents", "task");
+          await fsp.mkdir(sub, { recursive: true });
+          await fsp.writeFile(path.join(sub, "meta.json"), JSON.stringify({ parent_session_id: id, subagent_id: "task", child_session_id: "child" }));
+        }
+      } else {
+        file = path.join(root, ".gemini", "antigravity-cli", "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+        content = jsonl([{ step_index: 1, type: "USER_INPUT", content: id, parent_conversation_id: child ? "parent" : undefined }]);
+      }
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, content);
+      if (provider === "grok") await fsp.writeFile(path.join(path.dirname(file), "updates.jsonl"), "");
+      expect(await reconcileIndexedHistoryFile(file, provider)).toBe("updated");
+      return file;
+    };
+    const parent = await write("parent");
+    const child = await write("child", true);
+    const other = await write("other");
+    const plan = await buildIndexedRelationDeletePlan(child, getIndexedRelationRecords(child), new Map());
+    expect(plan.items.map((item) => item.filePath)).toEqual([parent, child]);
+    const remove = await loadRelationDelete();
+    const args = { filePath: child, version: plan.version!, mode: "tree" as const };
+    if (provider === "antigravity") {
+      const data = path.join(state.home, ".gemini", "antigravity-cli");
+      for (const extra of [path.join(data, "conversations", "child.db"), path.join(data, "brain", "parent", "artifacts", "new.txt")]) {
+        await fsp.mkdir(path.dirname(extra), { recursive: true });
+        await fsp.writeFile(extra, "新增内容");
+        expect(await remove(null, args)).toMatchObject({ ok: false, code: "stale_plan" });
+        await Promise.all([parent, child, extra].map((file) => fsp.access(file)));
+        await fsp.unlink(extra);
+      }
+    }
+    const changed = provider === "grok" ? path.join(path.dirname(child), "updates.jsonl") : child;
+    await fsp.appendFile(changed, "\n");
+    expect(await remove(null, args)).toMatchObject({ ok: false, code: "stale_plan" });
+    await fsp.access(parent);
+    await reconcileIndexedHistoryFile(child, provider);
+    const refreshed = await buildIndexedRelationDeletePlan(child, getIndexedRelationRecords(child), new Map());
+    expect(await remove(null, { ...args, version: refreshed.version! })).toMatchObject({ ok: true, summary: { ok: 2, failed: 0 } });
+    for (const file of [parent, child]) await expect(fsp.access(file)).rejects.toMatchObject({ code: "ENOENT" });
+    await fsp.access(other);
+  });
 });
 
 describe("Codex 压缩历史完整链路", () => {

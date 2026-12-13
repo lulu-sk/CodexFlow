@@ -170,7 +170,7 @@
   "fromParent": "From: {parent}",
   "currentSession": "Current session",
   "checkingRelations": "Checking related sessions…",
-  "relationCheckFailed": "Unable to verify this Codex session's relationships. Deletion has been stopped to prevent mistakes; cancel and try again.",
+  "relationCheckFailed": "Unable to verify related sessions. Deletion stopped. Cancel and try again.",
   "relationDeleteTitle": "Delete related sessions?",
   "relationDeleteDesc": "Found {count} sessions in the same main-agent tree. Choose what to delete; this cannot be undone.",
   "relationDeleteFromSubagent": "Deleting all related sessions also includes the parent, sibling, and descendant sessions.",

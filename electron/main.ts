@@ -23,9 +23,10 @@ import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail
 import { isHistoryLookupPath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedRelationRecords, buildIndexedRelationDeletePlan, verifyIndexedRelationFiles, collectIndexedOrphanedAgents, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { scanEmptyHistorySessions, stopEmptyHistoryScan } from "./historyEmptySessions";
 import { selectCurrentHistorySummaries } from "./codexRollout";
+import { geminiAgentParent, linkAgentSessions } from "./agentSessions/shared/relations";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
 import { getSessionsRootsFastAsync } from "./wsl";
@@ -5286,6 +5287,7 @@ ipcMain.handle('history.list', async (_e, args: {
                   : await parseGrokSessionFile(currentFile.filePath, currentFile.stat, { summaryOnly: true, effectiveMtimeMs: currentFile.effectiveMtimeMs });
             if ((parsed as any)?.shadowed) continue;
             if ("geminiContextOnly" in parsed && parsed.geminiContextOnly) continue;
+            if (parsed.providerId === "gemini" && geminiAgentParent(currentFile.filePath) && !parsed.codexRelationship) continue;
             const summary = normalizeHistorySummary(parsed);
             if (!belongsToScope(summary)) continue;
             if (after && compareHistoryPageCursors(getHistoryPageCursor(summary), after) <= 0) continue;
@@ -5308,7 +5310,7 @@ ipcMain.handle('history.list', async (_e, args: {
         collectNonCodexFallbackSummaries('antigravity'),
         collectNonCodexFallbackSummaries('grok'),
       ]);
-      return dedupeSortHistorySummaries([...codexItems, ...claudeItems, ...geminiItems, ...antigravityItems, ...grokItems]).slice(0, fallbackTargetCount);
+      return linkAgentSessions(dedupeSortHistorySummaries([...codexItems, ...claudeItems, ...geminiItems, ...antigravityItems, ...grokItems])).slice(0, fallbackTargetCount);
     };
     const all = getIndexedSummaries();
     const indexComplete = isHistoryInitialSweepComplete();
@@ -6034,8 +6036,8 @@ ipcMain.handle('history.codexRelationPlan', async (_e, args: { filePath?: string
     const filePath = typeof args?.filePath === "string" ? args.filePath.trim() : "";
     if (!filePath) return { ok: false, error: "invalid filePath" };
     await ensureHistoryIndexLoaded();
-    const records = getIndexedCodexSessionRecords();
-    const plan = buildCodexRelationDeletePlan(filePath, records, buildCodexRelationTitleMap());
+    const records = getIndexedRelationRecords(filePath);
+    const plan = await buildIndexedRelationDeletePlan(filePath, records, buildCodexRelationTitleMap());
     return { ok: true, plan };
   } catch (e: any) {
     return { ok: false, error: String(e) };
@@ -6054,32 +6056,18 @@ ipcMain.handle('history.deleteCodexRelation', async (_e, args: { filePath?: stri
     const mode = args?.mode === "tree" ? "tree" : args?.mode === "current" ? "current" : null;
     if (!filePath || !version || !mode) return { ok: false, error: "invalid arguments" };
     await ensureHistoryIndexLoaded();
-    const records = getIndexedCodexSessionRecords();
-    const plan = buildCodexRelationDeletePlan(filePath, records, buildCodexRelationTitleMap());
-    // 当前会话的单文件和多版本都复核签名与前缀依赖。
-    if (mode === "current") {
-      const currentItems = plan.supported ? selectCodexRelationDeleteItems(plan, "current") : [];
-      if (currentItems.length > 0) {
-        if (plan.version !== version || !isCodexRelationIndexReady())
-          return { ok: false, code: "stale_plan", plan };
-        if (findCodexExternalReferenceIds(currentItems, records).length > 0)
-          return { ok: false, code: "external_references", plan };
-        if (!(await verifyCodexRelationPlanFiles(plan, currentItems)).ok)
-          return { ok: false, code: "stale_plan", plan };
-      }
-      const result = await trashHistoryFilesMany(currentItems.length > 0 ? currentItems.map((item) => item.filePath) : [filePath]);
-      return { ...result, plan };
-    }
-    if (!plan.supported || !plan.version) return { ok: false, code: "unsupported_plan", plan };
-    if (plan.version !== version) return { ok: false, code: "stale_plan", plan };
-    if (!isCodexRelationIndexReady())
+    const records = getIndexedRelationRecords(filePath);
+    const plan = await buildIndexedRelationDeletePlan(filePath, records, buildCodexRelationTitleMap());
+    if (!plan.supported || !plan.version || plan.version !== version)
       return { ok: false, code: "stale_plan", plan };
-    if (plan.externalReferenceIds.length > 0)
+    const selected = selectCodexRelationDeleteItems(plan, mode);
+    if (!selected.length) return { ok: false, code: "empty_selection", plan };
+    if (mode === "tree" && selected[0].providerId && !isHistoryInitialSweepComplete())
+      return { ok: false, code: "stale_plan", plan };
+    if (findCodexExternalReferenceIds(selected, records).length)
       return { ok: false, code: "external_references", plan };
-    const selected = selectCodexRelationDeleteItems(plan, "tree");
-    if (selected.length === 0) return { ok: false, code: "empty_selection", plan };
-    const fileCheck = await verifyCodexRelationPlanFiles(plan, selected);
-    if (!fileCheck.ok) return { ok: false, code: "stale_plan", plan };
+    if (!(await verifyIndexedRelationFiles(plan, selected)))
+      return { ok: false, code: "stale_plan", plan };
     const result = await trashHistoryFilesMany(selected.map((item) => item.filePath));
     return { ...result, plan };
   } catch (e: any) {
@@ -6087,23 +6075,30 @@ ipcMain.handle('history.deleteCodexRelation', async (_e, args: { filePath?: stri
   }
 });
 
-/**
- * 扫描父会话已不存在的 thread_spawn 子代理；仅返回当前稳定可读的会话文件。
- */
+/** 列出和确认清理共用相同判定，其他引擎必须等首次索引完整后再检查父文件。 */
+async function collectOrphanedAgents() {
+  const records = await collectCodexSessionRecords();
+  const allIds = new Set(records.map((record) => record.id));
+  const codex = records.filter(({ relationship }) => relationship.kind === "subagent"
+    && relationship.threadSpawn && relationship.parentThreadId && !allIds.has(relationship.parentThreadId));
+  if (!isHistoryInitialSweepComplete()) return codex;
+  const others = await collectIndexedOrphanedAgents();
+  return isHistoryInitialSweepComplete() ? [...codex, ...others] : codex;
+}
+
+/** 保留旧通道名称以兼容现有设置页。 */
 ipcMain.handle('history.findOrphanedCodexSubagents', async () => {
   try {
-    const records = await collectCodexSessionRecords();
-    const allIds = new Set(records.map((record) => record.id));
+    const records = await collectOrphanedAgents();
     const summaries = getIndexedSummaries();
     const summaryById = new Map(summaries.map((summary: any) => [String(summary?.id || "").trim().toLowerCase(), summary]));
     const candidates = records
-      .filter((record) => record.relationship.kind === "subagent")
-      .filter((record) => record.relationship.threadSpawn === true && !!record.relationship.parentThreadId)
-      .filter((record) => !allIds.has(String(record.relationship.parentThreadId)))
       .map((record) => {
         const summary: any = summaryById.get(record.id);
         return {
           id: record.id,
+          providerId: summary?.providerId || "codex",
+          deleteVersion: record.auxiliaryVersion,
           title: String(summary?.preview || summary?.title || record.id),
           rawDate: typeof summary?.rawDate === "string" ? summary.rawDate : undefined,
           date: Number(summary?.date || record.mtimeMs),
@@ -6125,23 +6120,18 @@ ipcMain.handle('history.findOrphanedCodexSubagents', async () => {
 /**
  * 对用户选中的孤立子代理再次全量扫描，只删除此刻仍满足孤立条件的文件。
  */
-ipcMain.handle('history.deleteOrphanedCodexSubagents', async (_e, args: { filePaths?: string[] }) => {
+ipcMain.handle('history.deleteOrphanedCodexSubagents', async (_e, args: { filePaths?: string[]; versions?: Record<string, string> }) => {
   try {
     const requested = Array.isArray(args?.filePaths)
       ? Array.from(new Set(args.filePaths.map((item) => String(item || "").trim()).filter(Boolean)))
       : [];
     if (requested.length === 0) return { ok: true, results: [], summary: { ok: 0, notFound: 0, failed: 0, skipped: 0 } };
-    const records = await collectCodexSessionRecords();
-    const allIds = new Set(records.map((record) => record.id));
-    const currentOrphans = new Map(
-      records
-        .filter((record) => record.relationship.kind === "subagent")
-        .filter((record) => record.relationship.threadSpawn === true && !!record.relationship.parentThreadId)
-        .filter((record) => !allIds.has(String(record.relationship.parentThreadId)))
-        .map((record) => [codexSessionPathKey(record.filePath), record]),
-    );
+    const records = await collectOrphanedAgents();
+    const currentOrphans = new Map(records.map((record) => [codexSessionPathKey(record.filePath), record]));
     const safePaths = requested
-      .map((filePath) => currentOrphans.get(codexSessionPathKey(filePath))?.filePath)
+      .map((filePath) => currentOrphans.get(codexSessionPathKey(filePath)))
+      .filter((record) => !record?.auxiliaryVersion || args.versions?.[record.filePath] === record.auxiliaryVersion)
+      .map((record) => record?.filePath)
       .filter((filePath): filePath is string => !!filePath);
     const result: any = await trashHistoryFilesMany(safePaths);
     const summary = result?.summary || { ok: 0, notFound: 0, failed: 0 };

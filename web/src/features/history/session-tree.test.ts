@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { describe, expect, it } from "vitest";
-import { buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome } from "./session-tree";
+import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome } from "./session-tree";
 
 type FixtureSession = {
   providerId: string;
@@ -26,6 +26,31 @@ function session(id: string, title: string, parentThreadId?: string): FixtureSes
 }
 
 describe("history session tree", () => {
+  it("检查失败、仍在检查或正在删除时都不能再次确认", () => {
+    const ready = { planning: false, deleting: false, relationCheckFailed: false };
+    expect(canConfirmHistoryDelete(ready)).toBe(true);
+    for (const key of Object.keys(ready)) expect(canConfirmHistoryDelete({ ...ready, [key]: true })).toBe(false);
+  });
+
+  it("只禁止恢复没有独立会话的 Claude 子代理", () => {
+    expect(canResumeHistorySession({ ...session("agent", "任务", "parent"), providerId: "claude" })).toBe(false);
+    expect(canResumeHistorySession({ ...session("parent", "主任务"), providerId: "claude" })).toBe(true);
+    expect(canResumeHistorySession(session("agent", "任务", "parent"))).toBe(true);
+  });
+
+  it("分批到达的代理按原生父编号和目录归属挂接，不跨项目或误连同名前缀", () => {
+    const entries = [
+      { providerId: "gemini", id: "child", filePath: "/a/chats/abcdefgh-full/child.jsonl", resumeId: "child",
+        codexRelationship: { kind: "subagent" as const, nativeParentId: "abcdefgh-full" } },
+      { providerId: "gemini", id: "other", filePath: "/b/chats/session-abcdefgh.jsonl", resumeId: "abcdefgh-full" },
+      { providerId: "gemini", id: "similar", filePath: "/a/chats/session-abcdefgh.jsonl", resumeId: "abcdefgh-else" },
+    ];
+    expect(buildHistorySessionTree(entries).roots).toHaveLength(3);
+    const parent = { providerId: "gemini", id: "parent", filePath: "/a/chats/session-new.jsonl", resumeId: "abcdefgh-full" };
+    expect(buildHistorySessionTree([...entries, parent]).byId.get("parent")?.children[0].session.id).toBe("child");
+    expect(buildHistorySessionTree([...entries, parent, { ...parent, id: "duplicate" }]).roots).toHaveLength(5);
+  });
+
   it("会把子代理和下级子代理折叠到主会话下", () => {
     const tree = buildHistorySessionTree([
       session("root", "主会话"),

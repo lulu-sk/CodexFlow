@@ -521,6 +521,8 @@ type HistorySession = {
   resumeId?: string;
   runtimeShell?: 'wsl' | 'windows' | 'unknown';
   codexRelationship?: {
+    nativeParentId?: string;
+    childSessionIds?: string[];
     kind: 'main' | 'subagent' | 'unknown';
     parentThreadId?: string;
     agentNickname?: string;
