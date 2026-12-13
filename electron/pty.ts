@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from 'node:os';
+import { parseModelOutput, type ModelReceiptReader } from './providers/modelReceipt';
+import type { BuiltInAgentProviderId } from './providers/ids';
 import settings from './settings.js';
 import { resolveWindowsShell, type TerminalMode } from './shells.js';
 import type { IPty } from 'node-pty';
@@ -63,12 +65,41 @@ class PtyBacklogBuffer {
   private chunks: string[] = [];
   private totalChars = 0;
   private maxChars: number;
+  private afterEnter = 0;
+  private enteredAt = 0;
+
+  /** 只记本次提交的边界，不保存按键或另存终端输出。 */
+  markEnter(): void {
+    this.afterEnter = 0;
+    this.enteredAt = Date.now();
+  }
+
+  /** 只在确认切换时读取回车之后的输出，平时不解析终端内容。 */
+  readModelResult() {
+    if (!this.provider || this.provider === "claude" || !this.enteredAt || !this.afterEnter) return;
+    // 恢复时 Antigravity 会在回执后继续刷历史。按块倒找标记，只解析附近的短片段。
+    if (this.provider === "antigravity") {
+      let remaining = this.afterEnter;
+      for (let i = this.chunks.length - 1; i >= 0 && remaining > 0; i--) {
+        const chunk = this.chunks[i];
+        remaining -= chunk.length;
+        const start = chunk.lastIndexOf("⎿");
+        if (start < Math.max(0, -remaining)) continue;
+        let output = chunk.slice(start, start + 2048);
+        for (let j = i + 1; j < this.chunks.length && output.length < 2048; j++)
+          output += this.chunks[j].slice(0, 2048 - output.length);
+        return parseModelOutput(this.provider, output, this.enteredAt);
+      }
+      return;
+    }
+    return parseModelOutput(this.provider, this.readTail(Math.min(this.afterEnter, 65536)), this.enteredAt);
+  }
 
   /**
    * 创建一个尾部缓冲。
    * @param maxChars - 最大保留字符数（<=0 表示禁用缓冲）。
    */
-  constructor(maxChars: number) {
+  constructor(maxChars: number, private readonly provider?: BuiltInAgentProviderId) {
     const n = Number(maxChars);
     this.maxChars = Number.isFinite(n) ? Math.max(0, Math.floor(n)) : 0;
   }
@@ -81,6 +112,7 @@ class PtyBacklogBuffer {
     const s = String(data || "");
     if (!s) return;
     this.chunks.push(s);
+    this.afterEnter += s.length;
     this.totalChars += s.length;
     this.trimIfNeeded();
   }
@@ -116,6 +148,7 @@ class PtyBacklogBuffer {
    */
   clear(): void {
     this.chunks = [];
+    this.afterEnter = this.enteredAt = 0;
     this.totalChars = 0;
   }
 
@@ -254,6 +287,8 @@ export type PtyOpenResult = {
 export class PTYManager {
   private sessions = new Map<string, IPty>();
   private codexTranscriptJump = new WeakMap<IPty, Promise<boolean | undefined>>();
+  private ultrafastPtys = new WeakSet<IPty>();
+  private modelReceipts = new WeakMap<IPty, ModelReceiptReader>();
   private bundledWindowsCodexPtys = new WeakSet<IPty>();
   private backlogs = new Map<string, PtyBacklogBuffer>();
   private ipcPendingById = new Map<string, PtyIpcPendingState>();
@@ -263,6 +298,22 @@ export class PTYManager {
 
   constructor(getWindows: () => BrowserWindow[]) {
     this.getWindows = getWindows;
+  }
+
+  /** 只允许读取仍绑定在这个终端上的命令回执。 */
+  async readModelReceipt(id: string) {
+    const session = this.sessions.get(id);
+    if (!session) return;
+    const receipt = await this.modelReceipts.get(session)?.();
+    if (session !== this.sessions.get(id)) return;
+    // WSL 和宿主时钟可能有偏差，不能用回车时间让重绘的旧提示覆盖会话文件。
+    return receipt ?? this.backlogs.get(id)?.readModelResult();
+  }
+
+  /** 只标记实际加载过兼容清单的终端，设置变更不影响已有会话。 */
+  hasUltrafastCatalog(id: string): boolean {
+    const session = this.sessions.get(id);
+    return !!session && this.ultrafastPtys.has(session);
   }
 
   /** 只返回仍在运行的会话的 Codex 首尾跳转能力。 */
@@ -553,8 +604,10 @@ export class PTYManager {
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
     probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<boolean | undefined>;
+    readModelReceipt?: ModelReceiptReader;
+    modelProvider?: BuiltInAgentProviderId;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
-    prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => () => string;
+    prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv, markUltrafast: () => void) => () => string;
     onWslStarted?: (id: string) => Promise<void> | void;
     onWslStopped?: (id: string) => void;
   }): Promise<PtyOpenResult> {
@@ -606,11 +659,13 @@ export class PTYManager {
 
     // 根据设置选择 WSL 或 Windows 本地终端
     let proc: IPty;
+    /** 仅在终端就绪、真正选定启动命令时记录兼容清单。 */
+    const markUltrafast = () => { this.ultrafastPtys.add(proc); };
     if (os.platform() !== 'win32') {
       // 在非 Windows 环境使用本地 shell 便于开发调试
       const shell = process.env.SHELL || '/bin/bash';
       const args: string[] = [];
-      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
       proc = pty.spawn(shell, args, {
         name: 'xterm-256color',
         cols,
@@ -624,7 +679,7 @@ export class PTYManager {
       const shell = resolved.command;
       const args: string[] = termMode === 'cmd' ? ['/d', '/v:off'] : ['-NoLogo'];
       const cwd = winPath && winPath.trim().length > 0 ? winPath : undefined;
-      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
       proc = await this.spawnWindowsPty(shell, args, {
         name: 'xterm-256color',
         cols,
@@ -653,7 +708,7 @@ export class PTYManager {
           .filter((key) => terminalProxyEnabled || !blockedProxyKeys.has(key.toLowerCase()));
         if (keys.length > 0) env.WSLENV = appendWslEnv(env.WSLENV, keys);
       }
-      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
+      selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
       try {
         const wslPty = await spawnIsolatedWslConpty({
           file: shell,
@@ -674,7 +729,7 @@ export class PTYManager {
         env = await prepareEnvironment(await refreshWindowsEnvironment({ ...(opts.baseEnvironment ?? process.env) }), 'windows');
         const resolved = await resolveWindowsShell('windows');
         termMode = 'windows';
-        selectStartupCmd = opts.prepareStartupCommand?.(termMode, env);
+        selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
         fallbackReason = 'wsl_spawn_failed';
         startupNotice = `CodexFlow: WSL 环境不可用，已切换到 PowerShell。${error?.message ? ` (${String(error.message)})` : ""}\r\n`;
         proc = await this.spawnWindowsPty(resolved.command, ['-NoLogo'], {
@@ -688,6 +743,7 @@ export class PTYManager {
     }
 
     this.sessions.set(id, proc);
+    if (opts.readModelReceipt) this.modelReceipts.set(proc, opts.readModelReceipt);
     const probe = opts.probeCodexTranscriptJump;
     if (probe) {
       const isWsl = os.platform() === "win32" && termMode === "wsl";
@@ -695,7 +751,7 @@ export class PTYManager {
       this.codexTranscriptJump.set(proc, Promise.resolve().then(() => probe(target)).catch(() => undefined));
     }
     // 为该会话建立尾部缓冲，支持渲染进程 reload 后恢复滚动区
-    this.backlogs.set(id, new PtyBacklogBuffer(PTY_BACKLOG_MAX_CHARS));
+    this.backlogs.set(id, new PtyBacklogBuffer(PTY_BACKLOG_MAX_CHARS, opts.modelProvider));
 
     dlog(`[pty] open id=${id} mode=${os.platform() === 'win32' ? (termMode || 'wsl') : 'posix'} cols=${cols} rows=${rows} winCwd=${winPath || ''} wslCwd=${wslPath || ''}`);
 
@@ -765,6 +821,7 @@ export class PTYManager {
     // Win10 随包宿主会让 Codex 把前端单独发出的颜色应答当成输入。
     if (this.bundledWindowsCodexPtys.has(p)
       && /^\x1b\](?:10|11);rgb:[\da-f]{4}\/[\da-f]{4}\/[\da-f]{4}(?:\x07|\x1b\\)$/i.test(data)) return;
+    if (data === "\r") this.backlogs.get(id)?.markEnter();
     p.write(data);
   }
 

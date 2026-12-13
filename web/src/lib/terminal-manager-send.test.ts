@@ -76,6 +76,26 @@ describe("TerminalManager（长文本发送策略）", () => {
     };
   };
 
+  it("自动命令中收到键入或粘贴就中断，忽略焦点和鼠标移动，结束时注销", () => {
+    const tm = new TerminalManager(() => "pty", createHostPtyStub() as any, {});
+    const adapter: any = createAdapterStub();
+    const off = vi.fn();
+    const interrupt = vi.fn();
+    adapter.onData.mockReturnValue(off);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    expect(tm.watchTerminalInput("missing", interrupt)).toBeUndefined();
+    tm.ensurePersistentContainer("tab");
+    const stop = tm.watchTerminalInput("tab", interrupt);
+    const input = adapter.onData.mock.lastCall[0];
+    for (const data of ["\x1b[I", "\x1b[O", "\x1b[<35;1;12M"]) input(data);
+    expect(interrupt).not.toHaveBeenCalled();
+    input("a");
+    input("\x1b[200~draft\x1b[201~");
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    stop?.();
+    expect(off).toHaveBeenCalledOnce();
+  });
+
   it("终端不存在时应明确返回未安排发送", async () => {
     const hostPty = createHostPtyStub();
     const tm = new TerminalManager(() => undefined, hostPty as any, {});

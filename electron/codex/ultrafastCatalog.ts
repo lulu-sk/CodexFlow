@@ -13,7 +13,7 @@ import { resolveWindowsShell, type TerminalMode } from "../shells";
 import { wslToUNC } from "../wsl";
 import { quoteShArg } from "./config";
 
-const ULTRAFAST_MODEL_SLUGS = new Set(["gpt-6.2-sol", "gpt-6.2-astra"]);
+export const ULTRAFAST_MODEL_SLUGS: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6.2-astra"]);
 const ULTRAFAST_TIER = { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." };
 const EXEC_TIMEOUT_MS = 3_000;
 const CACHE_LIMIT = 4;
@@ -25,7 +25,7 @@ const CATALOG_INPUTS_CHANGED = Symbol("清单核对期间输入变化");
 const SYNC_CONFIG_LIMIT = 256 * 1024;
 const execFileAsync = promisify(execFile);
 const CODEX_LAUNCH = /^([ \t]*(?:(?:RUST_LOG=codex_tui=trace|\$env:RUST_LOG='codex_tui=trace';|set "RUST_LOG=codex_tui=trace" &&)[ \t]+)?(?:&[ \t]+)?)("[^"\r\n]+"|'[^'\r\n]+'|[^\s"';&|()]+)([ \t].*)?$/i;
-const CODEX_ARGS = /^(?:[ \t]+(?:--(?:yolo|full-auto|dangerously-bypass-approvals-and-sandbox)|(?:-m|--model)[ \t]+[\w.-]+))*(?:[ \t]+resume[ \t]+[\da-f-]{36})?[ \t]*$/i;
+const CODEX_ARGS = /^(?:[ \t]+(?:--(?:yolo|full-auto|dangerously-bypass-approvals-and-sandbox)|(?:-m|--model)[ \t]+[\w.-]+|-c[ \t]+model_reasoning_effort=[a-z]+))*(?:[ \t]+resume[ \t]+[\da-f-]{36})?[ \t]*$/i;
 
 type Runtime = { terminal: TerminalMode; distro?: string; cwd?: string; env?: NodeJS.ProcessEnv; startupCmd: string };
 type Cli = {

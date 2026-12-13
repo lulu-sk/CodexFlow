@@ -103,6 +103,10 @@ import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
+import { ModelPicker, type ModelSession } from "@/components/model-picker";
+import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
+import { sendNativeModelCommand } from "@/lib/providers/model-terminal";
+import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
 import { createCodexTurnCompletionProbe, inspectCodexTurnCompletion, observeCodexTurnCompletionBoundary, type CodexTurnCompletionProbe } from "@/lib/codex-turn-completion";
@@ -1964,6 +1968,12 @@ export default function CodexFlowManagerUI() {
   }, [initialPtyByTab]);
   const ptyByTabRef = useRef<Record<string, string>>(initialPtyByTab);
   const [ptyByTab, setPtyByTab] = useState<Record<string, string>>(() => initialPtyByTab);
+  const modelSessions = useRef(new Map<string, ModelSession>());
+  // 会话只存在当前窗口内，终端关闭或重启后释放对应记录。
+  useEffect(() => {
+    const live = new Set(Object.values(ptyByTab));
+    for (const id of modelSessions.current.keys()) if (!live.has(id)) modelSessions.current.delete(id);
+  }, [ptyByTab]);
   const ptyAliveRef = useRef<Record<string, boolean>>(initialPtyAlive);
   const [ptyAlive, setPtyAlive] = useState<Record<string, boolean>>(() => initialPtyAlive);
   const tabExecEnvByTabRef = useRef<Record<string, Required<ProviderEnv>>>({});
@@ -7624,6 +7634,7 @@ export default function CodexFlowManagerUI() {
   // 界面语言：用于设置面板展示与切换
   const [locale, setLocale] = useState<string>("en");
   const [themeSetting, setThemeSetting] = useState<ThemeSetting>(() => normalizeThemeSetting(getCachedThemeSetting() ?? "system"));
+  const [effortAppearance, setEffortAppearance] = useState(DEFAULT_EFFORT_APPEARANCE);
   const [legacyResumePrompt, setLegacyResumePrompt] = useState<LegacyResumePrompt | null>(null);
   const [legacyResumeLoading, setLegacyResumeLoading] = useState(false);
   const pendingResumeRequestKeysRef = useRef<Set<string>>(new Set());
@@ -8235,8 +8246,8 @@ export default function CodexFlowManagerUI() {
    * @param env 实际执行环境
    * @param items Provider 配置列表
    */
-  const buildProviderStartupCmdFromItems = useCallback((providerId: string, env: Required<ProviderEnv>, items: readonly ProviderItem[]): string => {
-    const baseCmd = buildProviderBaseStartupCmdFromItems(providerId, items);
+  const buildProviderStartupCmdFromItems = useCallback((providerId: string, env: Required<ProviderEnv>, items: readonly ProviderItem[], choice?: ReturnType<typeof readModelChoice>): string => {
+    const baseCmd = modelLaunchCommand(providerId, buildProviderBaseStartupCmdFromItems(providerId, items), choice);
     if (providerId === "codex")
       return injectCodexTraceEnv({ cmd: baseCmd, traceEnabled: codexTraceEnabled, terminalMode: env.terminal as any });
     return baseCmd;
@@ -8980,6 +8991,7 @@ export default function CodexFlowManagerUI() {
           setDragDropWarnOutsideProject(((s as any)?.dragDrop?.warnOutsideProject) !== false);
           const nextThemeSetting = normalizeThemeSetting((s as any).theme);
           setThemeSetting(nextThemeSetting);
+          setEffortAppearance(normalizeEffortAppearance(s.effortAppearance));
           writeThemeSettingCache(nextThemeSetting);
           setNotificationPrefs(normalizeCompletionPrefs((s as any).notifications));
           setCodexErrorHandlingPrefs(normalizeCodexErrorHandlingPrefs((s as any).codexErrorHandling));
@@ -9491,12 +9503,15 @@ export default function CodexFlowManagerUI() {
     const providerId = activeProviderId;
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
     const env = getProviderEnv(providerId);
-    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current);
+    const launchModel = canChooseModel(providerId, buildProviderBaseStartupCmdFromItems(providerId, providerItemsRef.current))
+      ? readModelChoice(modelPreferenceKey(project.id, providerId, env.terminal, env.distro)) : undefined;
+    const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current, launchModel);
     const tabName = buildConsoleTabNameForEnv(env, project.id);
     const tab: ConsoleTab = {
       id: uid(),
       name: String(tabName),
       admin,
+      launchModel,
       nameSource: "default",
       providerId,
       windowId: currentWindowId,
@@ -14650,6 +14665,52 @@ export default function CodexFlowManagerUI() {
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
             const tabExecEnv = getTabExecEnv(tab.id, tab.providerId);
+            const picker = activeTabId === tab.id && selectedProject && isBuiltInSessionProviderId(tab.providerId)
+              && canChooseModel(tab.providerId, buildProviderBaseStartupCmd(tab.providerId)) && ptyByTab[tab.id] ? (
+              <ModelPicker key={ptyByTab[tab.id]} sessions={modelSessions.current} ptyId={ptyByTab[tab.id]} providerId={tab.providerId} projectId={selectedProject.id}
+                appearance={effortAppearance}
+                terminal={tabExecEnv.terminal} distro={tabExecEnv.distro} initial={tab.launchModel} resumed={!!tab.historySessionId}
+                busy={agentTurnTimerByTab[tab.id]?.status === "working"}
+                screen={() => tm.readTerminalCursorTextSnapshot(tab.id, {
+                  physicalLines: true, linesAfter: 5,
+                  linesBefore: tab.providerId === "claude" ? 96 : 16,
+                  maxChars: tab.providerId === "claude" ? 24000 : 4096,
+                })?.text || ""}
+                send={async (command, target) => {
+                  const id = tab.id;
+                  const pid = ptyByTab[id];
+                  const provider = tab.providerId;
+                  if (!isBuiltInSessionProviderId(provider) || !pid || pendingCommandSendByTabRef.current.has(id)) return false;
+                  let revision: number | undefined;
+                  let interrupted = false;
+                  const stopWatching = tm.watchTerminalInput(id, () => { interrupted = true; });
+                  /** 每步核对活动终端，避免异步按键落到其他会话。 */
+                  const read = () => {
+                    if (interrupted || activeTabIdRef.current !== id || ptyByTabRef.current[id] !== pid
+                      || agentTurnTimerByTabRef.current[id]?.status === "working") return null;
+                    const status = provider === "codex" ? codexProgramByTabRef.current[id] : tm.readTerminalProgramStatus(id);
+                    if (status?.state === "working" || status?.state === "blocked") return null;
+                    const version = tm.getTerminalScreenRevision(id);
+                    // 首次必须等积压清空。长历史还在滚动时，后续只核对新解析出的完整命令和菜单。
+                    if ((version !== undefined && version === revision)
+                      || ((revision === undefined || !stopWatching) && tm.hasPendingTerminalOutput(id))) return undefined;
+                    revision = version;
+                    return tm.readTerminalCursorTextSnapshot(id, {
+                      physicalLines: true,
+                      linesBefore: provider === "antigravity" || provider === "gemini" ? 32 : provider === "claude" ? 3 : 16,
+                      linesAfter: provider === "antigravity" ? 24 : 6,
+                    });
+                  };
+                  pendingCommandSendByTabRef.current.add(id);
+                  try {
+                    return await sendNativeModelCommand(provider, command, read, data => window.host.pty.write(pid, data), target);
+                  } finally {
+                    stopWatching?.();
+                    pendingCommandSendByTabRef.current.delete(id);
+                  }
+                }}
+              />
+            ) : null;
 
             return (
               <TabsContent
@@ -14716,6 +14777,7 @@ export default function CodexFlowManagerUI() {
                             <div className="pointer-events-auto absolute right-2 bottom-2 flex flex-row gap-2">
                               {adminMark}
                               {scheduleButton}
+                              {isInputFullscreen && picker}
                               <Button
                                 size="icon"
                                 aria-label={sendLabel}
@@ -14775,6 +14837,7 @@ export default function CodexFlowManagerUI() {
                       <div className="absolute right-2 bottom-2 flex flex-row gap-2">
                         {adminMark}
                         {scheduleButton}
+                        {picker}
                         <Button
                           size="icon"
                           aria-label={sendLabel}
@@ -15009,6 +15072,8 @@ export default function CodexFlowManagerUI() {
             rows: 24,
             startupCmd,
             codexPrimaryCmd: codexResumePrimaryCmd,
+            codexResumeFile: codexResumePrimaryCmd ? filePath : undefined,
+            claudeResumeId: providerId === "claude" ? sessionId || undefined : undefined,
             env: launchEnv.env,
           });
           try {
@@ -18763,6 +18828,7 @@ export default function CodexFlowManagerUI() {
           projectPathStyle,
           dragDropWarnOutsideProject,
           theme: themeSetting,
+          effortAppearance,
           multiInstanceEnabled,
           notifications: notificationPrefs,
           codexErrorHandling: codexErrorHandlingPrefs,
@@ -18846,6 +18912,7 @@ export default function CodexFlowManagerUI() {
               projectPathStyle: nextStyle,
               dragDrop: { warnOutsideProject: nextWarnOutsideProjectDrop },
               theme: nextTheme,
+              effortAppearance: v.effortAppearance,
               experimental: { multiInstanceEnabled: nextMultiInstanceEnabled },
               notifications: nextNotifications,
               codexErrorHandling: nextCodexErrorHandling,
@@ -18909,6 +18976,7 @@ export default function CodexFlowManagerUI() {
           setSendMode(nextSend);
           setProjectPathStyle(nextStyle);
           setDragDropWarnOutsideProject(nextWarnOutsideProjectDrop);
+          setEffortAppearance(v.effortAppearance);
           setNotificationPrefs(nextNotifications);
           setCodexErrorHandlingPrefs(nextCodexErrorHandling);
           setNetworkPrefs(v.network);

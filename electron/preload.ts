@@ -5,7 +5,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
-type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string };
+type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
@@ -861,6 +861,10 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , providers: {
+    /** 按终端编号读取最近的原生命令结果。 */
+    modelReceipt: (id: string) => ipcRenderer.invoke("providers.modelReceipt", id),
+    /** 查询内置引擎的模型和推理档位。 */
+    listModels: (args: import("./providers/modelCatalog").ModelListRequest) => ipcRenderer.invoke("providers.models", args),
     getUsageAuth: async (providerId: string) => await ipcRenderer.invoke("providers.usageAuth", providerId),
   }
   , codex: {

@@ -182,6 +182,12 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(copy).toHaveBeenCalledWith(url, { preferBrowser: true });
   });
 
+  it("读取输入行时可排除自动折行的全宽分隔线", async () => {
+    await renderTerminal("─".repeat(term.cols) + "› Build anything");
+    expect(adapter.readCursorTextSnapshot?.()?.text).toContain("─");
+    expect(adapter.readCursorTextSnapshot?.({ physicalLines: true })?.text.trim()).toBe("› Build anything");
+  });
+
   it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
     const before = adapter.getScreenRevision!();
     await renderTerminal("ready");

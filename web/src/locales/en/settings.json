@@ -171,6 +171,24 @@
     "zh": "Simplified Chinese",
     "help": "Choose the language used across the app."
   },
+  "effortStyle": {
+    "title": "Reasoning slider",
+    "reset": "Reset style",
+    "preview": "Drag to preview",
+    "start": "Start",
+    "middle": "Middle",
+    "end": "End",
+    "motion": "Motion",
+    "smooth": "Smooth",
+    "quick": "Quick",
+    "off": "Off",
+    "particles": "Particles",
+    "dots": "Dots",
+    "stars": "Stars",
+    "none": "None",
+    "meteor": "Shooting stars",
+    "burst": "Burst at maximum"
+  },
   "appearance": {
     "theme": {
       "label": "Theme",

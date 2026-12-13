@@ -132,6 +132,8 @@ describe("启动命令注入清单参数", () => {
 
   it("用户已指定清单或路径含特殊字符时原样返回", () => {
     expect(injectCodexCatalogArg("codex -c model_catalog_json=x", "/data/c.json")).toBe("codex -c model_catalog_json=x");
+    expect(injectCodexCatalogArg("codex --model example -c model_reasoning_effort=high", "/data/c.json"))
+      .toContain("model_catalog_json=");
     expect(injectCodexCatalogArg("codex", "/data/it's.json")).toBe("codex");
     expect(injectCodexCatalogArg("npx @openai/codex", "/data/c.json")).toBe("npx @openai/codex");
   });

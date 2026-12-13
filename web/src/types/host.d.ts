@@ -90,6 +90,16 @@ export type ProvidersSettings = {
   env: Record<ProviderId, ProviderEnv>;
 };
 
+export type EffortAppearance = {
+  start: string;
+  middle: string;
+  end: string;
+  motion: "smooth" | "quick" | "off";
+  particles: "stars" | "dots" | "none";
+  meteor: boolean;
+  burst: boolean;
+};
+
 export type AppSettings = {
   terminal?: TerminalMode;
   terminalTheme?: TerminalThemeId;
@@ -117,6 +127,7 @@ export type AppSettings = {
   locale?: string;
   projectPathStyle?: 'absolute' | 'relative';
   theme?: ThemeSetting;
+  effortAppearance?: EffortAppearance;
   /** 任务完成提醒偏好 */
   notifications?: {
     badge?: boolean;
@@ -480,7 +491,7 @@ export type HistoryMessage = {
 
 // ---- Host API 声明 ----
 export interface PtyAPI {
-  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
+  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
   codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
@@ -1496,6 +1507,8 @@ declare global {
       utils: UtilsAPI;
       i18n: I18nAPI;
       providers: {
+        modelReceipt(id: string): Promise<{ ok: true; receipt: import("../../../electron/providers/modelReceipt").ModelReceipt } | { ok: false }>;
+        listModels(args: import("../../../electron/providers/modelCatalog").ModelListRequest): Promise<import("../../../electron/providers/modelCatalog").ModelListResult>;
         getUsageAuth(providerId: "codex" | "claude" | "gemini" | "antigravity"): Promise<{ ok: boolean; apiKey?: boolean }>;
       };
       codex: CodexAPI;

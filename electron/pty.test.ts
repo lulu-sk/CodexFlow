@@ -254,6 +254,56 @@ describe('PTYManager', () => {
     };
   }
 
+  it("仅接受本次回车之后同一终端的完整回执，兼容分片和大量历史输出", async () => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "codex" });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      output("old\r\n".repeat(3000) + "• Model changed to gpt-a high for this session only");
+      manager.write(id, "\r");
+      output("• Model\x1b[1Cchanged to gpt-b low for this");
+      expect(await manager.readModelReceipt(id)).toBeUndefined();
+      output(" session only\r\n");
+      expect(await manager.readModelReceipt(id)).toMatchObject({ model: "gpt-b", effort: "low" });
+      manager.write(id, "\r");
+      expect(await manager.readModelReceipt(id)).toBeUndefined();
+      expect(await manager.readModelReceipt("another")).toBeUndefined();
+    } finally { manager.disposeAll(); }
+  });
+
+  it("会话文件优先于重绘的旧提示，即使 WSL 文件时间早于宿主回车时间", async () => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const receipt = { at: Date.now() - 500, provider: "grok" as const, model: "new", effort: "low" };
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "grok", readModelReceipt: async () => receipt });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      manager.write(id, "\r");
+      output("Switched to Old (high effort)");
+      expect(await manager.readModelReceipt(id)).toEqual(receipt);
+    } finally { manager.disposeAll(); }
+  });
+
+  it("Antigravity 切换后继续重放长历史，跨片段的回执仍可用且不跨回车", async () => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "antigravity" });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      manager.write(id, "\r");
+      output("⎿  Model set");
+      output(" to Demo (High) with a 512K context window\r\n" + "history\r\n".repeat(20000));
+      expect(await manager.readModelReceipt(id)).toMatchObject({ model: "Demo", effort: "high" });
+      manager.write(id, "\r");
+      output("history\r\n");
+      expect(await manager.readModelReceipt(id)).toBeUndefined();
+    } finally { manager.disposeAll(); }
+  });
+
   it("普通终端的早到提示符、未分发片段和后续输入回显以快照为界", async () => {
     vi.useFakeTimers();
     const { win, send } = createWindowStub();
@@ -343,17 +393,24 @@ describe('PTYManager', () => {
     spawn.mockReturnValue(proc as any);
 
     const select = vi.fn(() => 'codex --yolo');
-    const opened = await manager.openWSLConsole({ terminal: 'pwsh', startupCmd: 'codex', prepareStartupCommand: () => select });
+    const opened = await manager.openWSLConsole({
+      terminal: 'pwsh', startupCmd: 'codex',
+      prepareStartupCommand: (_, __, markUltrafast) => () => { markUltrafast(); return select(); },
+    });
     manager.pause(opened.id);
     manager.ready(opened.id);
     await new Promise<void>((resolve) => setImmediate(resolve));
 
     expect(proc.write).not.toHaveBeenCalled();
     expect(select).not.toHaveBeenCalled();
+    expect(manager.hasUltrafastCatalog(opened.id)).toBe(false);
     manager.resume(opened.id);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(proc.write).toHaveBeenCalledTimes(1);
     expect(proc.write).toHaveBeenCalledWith('codex --yolo\r');
+    expect(manager.hasUltrafastCatalog(opened.id)).toBe(true);
+    manager.close(opened.id);
+    expect(manager.hasUltrafastCatalog(opened.id)).toBe(false);
   });
 
   it('旧渲染层未发送 ready 时应在 2 秒后兜底启动原生终端命令', async () => {
