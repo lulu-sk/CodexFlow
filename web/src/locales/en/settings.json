@@ -146,8 +146,8 @@
         "desc": "On by default. Disables usage telemetry, error reporting, Remote Control, feedback commands (such as /feedback), and session quality surveys. Normal conversations still use the network, and CodexFlow runs updates separately. Applies only to new Claude Code sessions launched by CodexFlow. Uncheck to use your existing configuration on the next launch."
       },
       "readAgentHistory": {
-        "label": "Read Claude Code Agent history (not recommended)",
-        "desc": "When enabled, CodexFlow will parse agent-*.jsonl and assistant-output-only sessions. This may add noise and impact performance."
+        "label": "Read additional Claude Code agent history",
+        "desc": "Standard subagents appear under their parent sessions. Include standalone agent files and assistant-only records as well. This may affect performance."
       }
     }
   },
@@ -588,18 +588,18 @@
     "scanFailed": "Scan failed"
   },
   "orphanedSubagents": {
-    "label": "Orphaned Codex subagents",
-    "desc": "Find Codex subagent files whose parent session is missing and choose which files to delete.",
+    "label": "Orphaned subagents",
+    "desc": "Find subagents with a confirmed missing parent across all engines and choose which files to delete.",
     "scan": "Scan for orphaned subagents",
     "scanning": "Scanning…",
     "scanFailed": "Failed to scan orphaned subagents.",
-    "dialogTitle": "Orphaned Codex subagent sessions",
+    "dialogTitle": "Orphaned subagent sessions",
     "dialogDesc": "Found {count} candidates; {selected} selected. Uncheck any sessions you want to keep.",
     "selectAll": "Select all",
     "clearSelection": "Clear selection",
     "unknownAgent": "Subagent without role metadata",
     "parentId": "Parent session ID: {id}",
-    "empty": "No orphaned Codex subagent sessions were found.",
+    "empty": "No orphaned subagent sessions were found.",
     "deleteSelected": "Permanently delete {count} selected",
     "warningTitle": "Permanently delete orphaned subagents?",
     "warningDesc": "This permanently deletes the {count} selected session files and cannot be undone. CodexFlow scans again before deleting and safely skips any session whose parent has reappeared.",

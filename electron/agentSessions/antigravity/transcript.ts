@@ -32,6 +32,8 @@ type SummaryRow = {
 };
 
 type TranscriptRecord = {
+  parent_conversation_id?: string;
+  parent_cascade_id?: string;
   step_index?: number;
   type?: string;
   source?: string;
@@ -294,12 +296,15 @@ export async function parseAntigravityAnchorFile(
   const messages: Message[] = [];
   let skippedLines = 0;
   let preview = "";
+  let nativeParentId: string | undefined;
 
   if (!shadowedByAnchor && anchor.kind === "transcript") {
     try {
       const result = await readTranscriptRecords(filePath, summaryOnly);
       skippedLines = result.skippedLines;
       for (const record of result.records) {
+        const parent = record.parent_conversation_id || record.parent_cascade_id;
+        if (typeof parent === "string" && parent.trim()) nativeParentId ??= parent.trim();
         const converted = convertRecordToMessages(record);
         if (!summaryOnly) messages.push(...converted);
         for (const msg of converted) {
@@ -333,6 +338,7 @@ export async function parseAntigravityAnchorFile(
   return {
     providerId: "antigravity",
     id: `antigravity:${conversationId}`,
+    codexRelationship: nativeParentId ? { kind: "subagent", nativeParentId } : undefined,
     title: summary?.title || preview || clampPreview(summary?.preview || "") || conversationId,
     date: summary?.lastModifiedMs || mtime,
     filePath,

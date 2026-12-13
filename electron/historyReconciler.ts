@@ -497,7 +497,7 @@ function shouldDescend(providerId: ProviderId, depth: number, name: string): boo
   if (shouldSkipDirectory(name)) return false;
   if (providerId === "codex") return depth < 3;
   if (providerId === "claude") return depth < MAX_CLAUDE_DEPTH;
-  if (providerId === "gemini") return depth === 0 || (depth === 1 && name.toLowerCase() === "chats");
+  if (providerId === "gemini") return depth === 0 || (depth === 1 && name.toLowerCase() === "chats") || depth === 2;
   // brain/<id>/.system_generated/logs/transcript_full.jsonl；conversations 根下没有子目录。
   if (providerId === "antigravity") return depth === 0 || (depth === 1 && name.toLowerCase() === ".system_generated") || (depth === 2 && name.toLowerCase() === "logs");
   if (providerId === "grok") return depth < 2;

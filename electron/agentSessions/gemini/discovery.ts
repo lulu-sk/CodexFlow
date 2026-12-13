@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from "node:os";
+import { isHistoryDeleteStagingName } from "../../historyFastDelete";
 import settings from "../../settings";
 import { shouldDiscoverWslRoots } from "../../wslAccessPolicy";
 import path from "node:path";
@@ -109,6 +110,13 @@ export async function discoverGeminiSessionFiles(root: string): Promise<string[]
       if (await directoryExists(chatsDir)) {
         const files = await fsp.readdir(chatsDir, { withFileTypes: true }).catch(() => [] as import("node:fs").Dirent[]);
         for (const f of files) {
+          if (f.isDirectory() && !isHistoryDeleteStagingName(f.name)) {
+            const nested = path.join(chatsDir, f.name);
+            const children = await fsp.readdir(nested, { withFileTypes: true }).catch(() => []);
+            for (const child of children)
+              if (child.isFile() && child.name.endsWith(".jsonl") && !isHistoryDeleteStagingName(child.name))
+                out.push(path.join(nested, child.name));
+          }
           if (!f.isFile()) continue;
           const fn = f.name.toLowerCase();
           if (isGeminiSessionFileName(fn)) out.push(path.join(chatsDir, f.name));

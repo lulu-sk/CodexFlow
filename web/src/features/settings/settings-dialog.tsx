@@ -1083,7 +1083,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setOrphanedSubagentWarningOpen(false);
     setOrphanedSubagentOpen(false);
     try {
-      const response = await window.host.history.deleteOrphanedCodexSubagents({ filePaths });
+      const versions = Object.fromEntries(orphanedSubagentList.flatMap((item) =>
+        item.deleteVersion ? [[item.filePath, item.deleteVersion]] : []));
+      const response = await window.host.history.deleteOrphanedCodexSubagents({ filePaths, versions });
       if (!response?.ok) throw new Error(response?.error || "delete failed");
       const summary: OrphanedSubagentCleanupResult = response.summary || { ok: 0, notFound: 0, failed: 0, skipped: 0 };
       setOrphanedSubagentResult(summary);
@@ -1103,7 +1105,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     } finally {
       setOrphanedSubagentRunning(false);
     }
-  }, [orphanedSubagentSelectedPaths, t]);
+  }, [orphanedSubagentList, orphanedSubagentSelectedPaths, t]);
 
   const refreshAppDataInfo = useCallback(async () => {
     const api = (window as any).host?.storage?.getAppDataInfo;
@@ -3433,7 +3435,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           {item.title}
                         </span>
                         <span className="mt-0.5 block truncate text-[11px] text-slate-600 dark:text-slate-400">
-                          {agentLabel} · {t("settings:orphanedSubagents.parentId", { id: `…${parentTail}` })}
+                          {item.providerId} · {agentLabel} · {t("settings:orphanedSubagents.parentId", { id: `…${parentTail}` })}
                         </span>
                         <span className="mt-0.5 block truncate font-mono text-[10px] text-slate-500" title={item.filePath}>
                           {new Date(item.date).toLocaleString()} · {typeof item.sizeKB === "number" ? `${item.sizeKB} KB` : "—"} · {item.filePath}

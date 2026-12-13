@@ -8,6 +8,7 @@ import path from "node:path";
 import { promises as fsp } from "node:fs";
 import type { SessionsRootCandidate, WslProbeFailure } from "../../wsl";
 import { getDistroHomeSubPathUNCAsync, listDistrosAsync } from "../../wsl";
+import { claudeAgentParent } from "../shared/relations";
 import { isHistoryDeleteStagingName } from "../../historyFastDelete";
 
 /**
@@ -91,7 +92,7 @@ export async function getClaudeRootCandidatesFastAsync(
  * - 递归收集 `.jsonl` 与 `.ndjson`
  */
 export type ClaudeDiscoveryOptions = {
-  /** 是否包含 Claude Code 的 Agent 历史（例如 agent-*.jsonl；默认 false）。 */
+  /** 是否额外包含标准 subagents 目录之外的 agent-*.jsonl。 */
   includeAgentHistory?: boolean;
 };
 
@@ -144,7 +145,7 @@ export async function discoverClaudeSessionFiles(root: string, opts?: ClaudeDisc
         }
         if (!ent.isFile()) continue;
         const lower = name.toLowerCase();
-        if (!includeAgentHistory && isClaudeAgentHistoryFileName(lower)) continue;
+        if (!includeAgentHistory && isClaudeAgentHistoryFileName(lower) && !claudeAgentParent(full)) continue;
         if (lower.endsWith(".jsonl") || lower.endsWith(".ndjson")) {
           out.push(full);
         }

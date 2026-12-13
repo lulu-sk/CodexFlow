@@ -22,6 +22,7 @@ export type AntigravityParseOptions = {
 };
 
 export type AntigravitySessionDetails = {
+  codexRelationship?: import("../../codexSessionRelations").CodexSessionRelationship;
   providerId: "antigravity";
   id: string;
   title: string;
@@ -647,7 +648,7 @@ function tableHasColumn(db: any, tableName: string, columnName: string): boolean
 /**
  * 从 DB 轻量读取 step 行。
  */
-function readStepRows(filePath: string | Buffer, limit?: number): { rows: StepRow[]; trajectoryId?: string; cascadeId?: string } {
+function readStepRows(filePath: string | Buffer, limit?: number): { rows: StepRow[]; trajectoryId?: string; cascadeId?: string; parentId?: string } {
   const Database = getSqliteDatabaseConstructor();
   const db = new Database(filePath, { readonly: true, fileMustExist: true });
   try {
@@ -657,8 +658,12 @@ function readStepRows(filePath: string | Buffer, limit?: number): { rows: StepRo
     if (!tables.has("steps")) return { rows: [] };
     let trajectoryId = "";
     let cascadeId = "";
+    let parentId = "";
     if (tables.has("trajectory_meta")) {
-      const meta = db.prepare("select trajectory_id, cascade_id from trajectory_meta limit 1").get() as any;
+      const available = new Set(db.prepare("pragma table_info(trajectory_meta)").all().map((row: any) => String(row.name).toLowerCase()));
+      const columns = ["trajectory_id", "cascade_id", "parent_cascade_id", "parent_conversation_id"].filter((name) => available.has(name));
+      const meta = columns.length ? db.prepare(`select ${columns.join(",")} from trajectory_meta limit 1`).get() : undefined;
+      parentId = String(meta?.parent_cascade_id || meta?.parent_conversation_id || "").trim();
       trajectoryId = String(meta?.trajectory_id || "").trim();
       cascadeId = String(meta?.cascade_id || "").trim();
     }
@@ -681,6 +686,7 @@ function readStepRows(filePath: string | Buffer, limit?: number): { rows: StepRo
       })),
       trajectoryId,
       cascadeId,
+      parentId,
     };
   } finally {
     try { db.close(); } catch {}
@@ -736,6 +742,7 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   const anchor = resolveAntigravityAnchor(filePath);
   if (anchor && anchor.kind !== "db") return await parseAntigravityAnchorFile(anchor, filePath, stat, opts);
   const summaryOnly = !!opts?.summaryOnly;
+  let nativeParentId: string | undefined;
   const maxSteps = summaryOnly ? 80 : Math.max(0, Math.floor(Number(opts?.maxSteps || 0)));
   const indexedSummary = anchor ? readAntigravityIndexedSummary(anchor) : null;
   const date = indexedSummary?.lastModifiedMs || Number(opts?.effectiveMtimeMs || stat?.mtimeMs || 0);
@@ -757,7 +764,8 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   };
 
   try {
-    const { rows, trajectoryId, cascadeId } = await readSessionSteps(filePath, stat, maxSteps);
+    const { rows, trajectoryId, cascadeId, parentId } = await readSessionSteps(filePath, stat, maxSteps);
+    nativeParentId = parentId;
     const metaItems: string[] = [];
     if (trajectoryId) metaItems.push(`trajectory_id: ${trajectoryId}`);
     if (cascadeId) metaItems.push(`cascade_id: ${cascadeId}`);
@@ -806,6 +814,7 @@ export async function parseAntigravitySessionFile(filePath: string, stat: Stats,
   const title = preview || path.basename(filePath, ".db");
   return {
     providerId: "antigravity",
+    codexRelationship: nativeParentId ? { kind: "subagent", nativeParentId } : undefined,
     id,
     title,
     date,

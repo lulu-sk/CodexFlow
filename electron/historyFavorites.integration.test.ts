@@ -8,6 +8,7 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { createHistoryFavoriteMatcher } from "./historyFavorites";
 import { createHistoryScopeMatcher } from "./historyScope";
+import { linkAgentSessions } from "./agentSessions/shared/relations";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
@@ -80,7 +81,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     getIndexedHistoryBodyRevision: () => "file-version",
     fs: { existsSync: () => false },
     path,
-    selectCurrentHistorySummaries,
+    selectCurrentHistorySummaries, linkAgentSessions,
     isWslSharePath,
     findIndexedHistoryRecoveryTarget: () => undefined,
     requestHistoryListRecovery: () => false,

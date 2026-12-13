@@ -44,6 +44,8 @@ class MockDatabase {
       all: (limit?: number) => {
         if (normalized.includes("sqlite_master"))
           return [{ name: "steps" }, { name: "trajectory_meta" }];
+        if (normalized.includes("pragma table_info(trajectory_meta)"))
+          return [{ name: "trajectory_id" }, { name: "cascade_id" }];
         if (normalized.includes("pragma table_info"))
           return [
             { name: "idx" },

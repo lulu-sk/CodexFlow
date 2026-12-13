@@ -14,6 +14,8 @@ import { filterHistoryPreviewText } from "../shared/preview";
 export type GrokParseOptions = {
   /** 索引阶段仅解析摘要和首条用户消息。 */
   summaryOnly?: boolean;
+  /** 索引已检查过的子会话，避免在同一轮中重复读取元数据。 */
+  childSessionIds?: string[];
   /** 历史列表排序计入消息日志最后写入时间。 */
   effectiveMtimeMs?: number;
   /** `updates.jsonl` 最大读取字节数。 */
@@ -25,6 +27,7 @@ export type GrokParseOptions = {
 };
 
 export type GrokSessionDetails = {
+  codexRelationship?: import("../../codexSessionRelations").CodexSessionRelationship;
   providerId: "grok";
   id: string;
   title: string;
@@ -41,6 +44,8 @@ export type GrokSessionDetails = {
 };
 
 type GrokSummary = {
+  session_kind?: string;
+  parent_session_id?: string;
   info?: { id?: unknown; cwd?: unknown };
   session_summary?: unknown;
   generated_title?: unknown;
@@ -396,6 +401,31 @@ function appendUpdateMessage(messages: Message[], update: any, startNewUserMessa
   return false;
 }
 
+/** 普通子任务的归属只写在父会话的 subagents 目录里，编号不作为文件路径使用。 */
+export async function readGrokChildren(directory: string, parent: string): Promise<string[]> {
+  const root = path.join(directory, "subagents");
+  const children = new Set<string>();
+  const entries = await fsp.readdir(root, { withFileTypes: true }).catch((error: NodeJS.ErrnoException) => {
+    if (error.code === "ENOENT") return [];
+    throw error;
+  });
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    try {
+      const file = path.join(root, entry.name, "meta.json");
+      const stat = await fsp.lstat(file);
+      if (!stat.isFile() || stat.size > 1024 * 1024) continue;
+      const meta = JSON.parse((await fsp.readFile(file, "utf8")).replace(/^\uFEFF/, ""));
+      if (meta.parent_session_id === parent && meta.subagent_id === entry.name && typeof meta.child_session_id === "string")
+        children.add(meta.child_session_id);
+    } catch (error) {
+      // 权限或网络故障不能当作没有子代理。刚建目录、尚未写完时由下次扫描重新判断。
+      if (!(error instanceof SyntaxError) && (error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
+  }
+  return [...children].sort();
+}
+
 /** 读取会话摘要文件，格式错误时交给调用方按缺失处理。 */
 export async function readGrokSummary(summaryPath: string): Promise<GrokSummary | undefined> {
   try {
@@ -539,7 +569,13 @@ export async function parseGrokSessionFile(filePath: string, stat: Stats, option
     messages.unshift({ role: "meta", content: [{ type: "session_meta", text: details, tags: ["grok.session_meta"] }] });
   }
 
+  const childSessionIds = summaryOnly ? options?.childSessionIds ?? await readGrokChildren(sessionDir, resumeId) : [];
+  const child = asNonEmptyString(summary.session_kind).startsWith("subagent");
   return {
+    codexRelationship: child || childSessionIds.length ? {
+      kind: child ? "subagent" : "main", nativeParentId: child ? asNonEmptyString(summary.parent_session_id) || undefined : undefined,
+      childSessionIds,
+    } : undefined,
     providerId: "grok",
     id: `grok:${resumeId}`,
     title,

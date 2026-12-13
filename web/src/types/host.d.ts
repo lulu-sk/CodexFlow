@@ -427,6 +427,8 @@ export type HistorySummary = {
   resumeId?: string;
   runtimeShell?: 'wsl' | 'windows' | 'unknown';
   codexRelationship?: {
+    nativeParentId?: string;
+    childSessionIds?: string[];
     kind: 'main' | 'subagent' | 'unknown';
     parentThreadId?: string;
     agentNickname?: string;
@@ -456,6 +458,8 @@ export type CodexRelationDeletePlan = {
 };
 
 export type OrphanedCodexSubagentCandidate = {
+  deleteVersion?: string;
+  providerId?: string;
   id: string;
   title: string;
   rawDate?: string;
@@ -943,7 +947,7 @@ export interface HistoryAPI {
   getCodexRelationPlan(args: { filePath: string }): Promise<{ ok: boolean; plan?: CodexRelationDeletePlan; error?: string }>;
   deleteCodexRelation(args: { filePath: string; version: string; mode: "current" | "tree" }): Promise<{ ok: boolean; code?: "unsupported_plan" | "stale_plan" | "external_references" | "reference_scan_incomplete" | "empty_selection"; plan?: CodexRelationDeletePlan; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   findOrphanedCodexSubagents(): Promise<{ ok: boolean; candidates?: OrphanedCodexSubagentCandidate[]; error?: string }>;
-  deleteOrphanedCodexSubagents(args: { filePaths: string[] }): Promise<{ ok: boolean; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number; skipped: number }; error?: string }>;
+  deleteOrphanedCodexSubagents(args: { filePaths: string[]; versions?: Record<string, string> }): Promise<{ ok: boolean; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number; skipped: number }; error?: string }>;
   trash(args: { filePath: string }): Promise<{ ok: true; notFound?: boolean } | { ok: false; error: string }>;
   trashMany(args: { filePaths: string[] }): Promise<{ ok: boolean; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   onIndexAdd?(handler: (payload: { items: HistorySummary[] }) => void): () => void;

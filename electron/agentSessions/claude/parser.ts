@@ -10,6 +10,7 @@ import { sha256Hex } from "../shared/crypto";
 import { createHistoryImageContent } from "../shared/historyImage";
 import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/path";
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
+import { claudeAgentParent } from "../shared/relations";
 import { splitClaudeUserContext } from "./user-context";
 import type { HistoryLineLocation } from "../../historyLineReader";
 
@@ -294,7 +295,8 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
     cwd,
     dirKey,
     preview,
-    resumeId,
+    // 代理日志里的 sessionId 属于父会话，不能用于绑定或恢复代理。
+    resumeId: claudeAgentParent(filePath) ? undefined : resumeId,
     runtimeShell,
   };
 }

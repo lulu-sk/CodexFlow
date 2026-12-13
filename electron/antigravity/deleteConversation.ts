@@ -3,6 +3,7 @@
 
 import fs, { promises as fsp } from "node:fs";
 import path from "node:path";
+import { createHash } from "node:crypto";
 import { shell } from "electron";
 import {
   type AntigravityAnchor,
@@ -19,6 +20,26 @@ function listConversationTargets(anchor: AntigravityAnchor): string[] {
     path.join(anchor.dataDir, "brain", anchor.conversationId),
     ...[".db", ".db-wal", ".db-shm", ".db-journal", ".pb"].map((ext) => `${conversations}${ext}`),
   ];
+}
+
+/** 只在确认删除时核对实际删除范围，包含新建的数据库、辅助文件及目录内的改写。 */
+export async function antigravityDeleteVersion(anchor: AntigravityAnchor): Promise<string> {
+  const hash = createHash("sha256");
+  /** 不跟随链接。扫描期间目标消失或不可读时中止本次计划。 */
+  async function collect(target: string, optional = false): Promise<void> {
+    const stat = await fsp.lstat(target).catch((error: NodeJS.ErrnoException) => {
+      if (optional && error.code === "ENOENT") return;
+      throw error;
+    });
+    if (!stat) return;
+    if (stat.isSymbolicLink()) throw new Error("会话删除目录包含链接，请检查文件来源");
+    hash.update(JSON.stringify([target, stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs]));
+    if (stat.isDirectory())
+      for (const name of (await fsp.readdir(target)).sort())
+        await collect(path.join(target, name));
+  }
+  for (const target of listConversationTargets(anchor)) await collect(target, true);
+  return hash.digest("hex");
 }
 
 /**

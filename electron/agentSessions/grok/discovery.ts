@@ -13,6 +13,7 @@ import { isHistoryDeleteStagingName } from "../../historyFastDelete";
 type GrokDiscoverySummary = {
   hidden?: unknown;
   session_kind?: unknown;
+  info?: { id?: string };
 };
 
 /**
@@ -24,7 +25,7 @@ export async function getGrokSessionVisibility(summaryPath: string): Promise<"vi
     const summary = JSON.parse(raw) as GrokDiscoverySummary;
     if (!summary || typeof summary !== "object" || Array.isArray(summary)) return "unavailable";
     if (summary.hidden === true) return "hidden";
-    if (summary.hidden === false) return "visible";
+    if (summary.hidden === false || (summary.info?.id && summary.info.id === path.basename(path.dirname(summaryPath)))) return "visible";
     return typeof summary.session_kind !== "string" || !summary.session_kind.startsWith("subagent")
       ? "visible"
       : "hidden";
@@ -74,7 +75,7 @@ async function getWslConfiguredGrokSessionsRoot(distro: string, onWslFailure?: W
 }
 
 /**
- * 按 Grok Build 官方历史列表规则判断摘要文件是否应显示。
+ * 保留隐藏标记，同时纳入有独立会话目录的代理。
  */
 async function shouldIncludeGrokSummary(summaryPath: string): Promise<boolean> {
   return (await getGrokSessionVisibility(summaryPath)) === "visible";
@@ -123,7 +124,7 @@ export async function getGrokRootCandidatesFastAsync(
 /**
  * 扫描 Grok Build 的会话摘要文件。
  * 官方目录结构为 `sessions/<encoded-cwd>/<session-id>/summary.json`。
- * 官方历史列表会排除显式隐藏的会话，以及未显式设为可见的 subagent 会话。
+ * 显式隐藏的会话不展示，带有效身份的子会话交给项目历史树。
  */
 export async function discoverGrokSessionFiles(root: string): Promise<string[]> {
   const sessionFiles: string[] = [];

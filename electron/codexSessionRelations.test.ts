@@ -27,6 +27,14 @@ function createRecord(
 }
 
 describe("electron/codexSessionRelations", () => {
+  it("父级成环时不生成可执行的删除计划", () => {
+    const records = [
+      createRecord("a", "a.jsonl", { kind: "subagent", parentThreadId: "b" }, 1),
+      createRecord("b", "b.jsonl", { kind: "subagent", parentThreadId: "a" }, 2),
+    ];
+    expect(buildCodexRelationDeletePlan("a.jsonl", records, new Map())).toMatchObject({ supported: false, items: [], reason: "cycle" });
+  });
+
   it("删除当前会话包含全部回退版本，并识别对物理前缀的外部引用", () => {
     const thread = "11111111-1111-4111-8111-111111111111";
     const revision = "22222222-2222-4222-8222-222222222222";

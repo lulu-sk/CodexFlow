@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { linkAgentSessions } from "../../../../electron/agentSessions/shared/relations";
+
 export type HistorySessionTreeSource = {
   providerId: string;
   id: string;
@@ -9,6 +11,16 @@ export type HistorySessionTreeSource = {
     parentThreadId?: string;
   };
 };
+
+/** Claude 子代理没有独立的恢复编号，回退到最近会话会打开错误的对话。 */
+export function canResumeHistorySession(session: HistorySessionTreeSource): boolean {
+  return session.providerId !== "claude" || session.codexRelationship?.kind !== "subagent";
+}
+
+/** 确认按钮和执行入口共用同一条件，关联检查失败时禁止降级为普通删除。 */
+export function canConfirmHistoryDelete(state: { planning: boolean; deleting: boolean; relationCheckFailed: boolean }): boolean {
+  return !state.planning && !state.deleting && !state.relationCheckFailed;
+}
 
 export type HistorySessionTreeNode<T extends HistorySessionTreeSource> = {
   session: T;
@@ -57,10 +69,10 @@ function updateDescendantCount<T extends HistorySessionTreeSource>(node: History
 }
 
 /**
- * 把 Codex 子代理按 parentThreadId 挂到主会话下；父会话缺失或关系异常时保留为独立根节点。
+ * 把各引擎子代理按 parentThreadId 挂到主会话下；父会话缺失或关系异常时保留为独立根节点。
  */
 export function buildHistorySessionTree<T extends HistorySessionTreeSource>(sessions: readonly T[]): HistorySessionTree<T> {
-  const nodes = sessions.map((session) => ({ session, children: [], descendantCount: 0 } as HistorySessionTreeNode<T>));
+  const nodes = linkAgentSessions(sessions).map((session) => ({ session, children: [], descendantCount: 0 } as HistorySessionTreeNode<T>));
   const byId = new Map<string, HistorySessionTreeNode<T>>();
   for (const node of nodes) {
     const id = normalizeSessionId(node.session.id);
@@ -70,10 +82,10 @@ export function buildHistorySessionTree<T extends HistorySessionTreeSource>(sess
   const parentById = new Map<string, string>();
   for (const node of nodes) {
     const session = node.session;
-    if (session.providerId !== "codex" || session.codexRelationship?.kind !== "subagent") continue;
+    if (session.codexRelationship?.kind !== "subagent") continue;
     const childId = normalizeSessionId(session.id);
     const parentId = normalizeSessionId(session.codexRelationship.parentThreadId);
-    if (childId && parentId && byId.has(parentId) && childId !== parentId) parentById.set(childId, parentId);
+    if (childId && parentId && byId.get(parentId)?.session.providerId === session.providerId && childId !== parentId) parentById.set(childId, parentId);
   }
 
   const attachedIds = new Set<string>();

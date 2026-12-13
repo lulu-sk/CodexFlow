@@ -170,7 +170,7 @@
   "fromParent": "来自：{parent}",
   "currentSession": "当前会话",
   "checkingRelations": "正在检查关联会话…",
-  "relationCheckFailed": "无法确认这条 Codex 会话的关联关系。为避免误删，本次操作已停止；请取消后重试。",
+  "relationCheckFailed": "无法确认这条会话的关联关系。已停止删除，请取消后重试。",
   "relationDeleteTitle": "删除关联会话？",
   "relationDeleteDesc": "已找到 {count} 个属于同一主代理树的会话。请选择删除范围；删除后无法恢复。",
   "relationDeleteFromSubagent": "删除全部关联会话会同时包含父会话、同级会话和下级会话。",
