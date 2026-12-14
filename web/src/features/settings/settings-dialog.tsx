@@ -27,7 +27,7 @@ import { HistoryCacheSection } from "./history-cache-section";
 import { EffortAppearanceCard } from "./effort-appearance-card";
 import { DEFAULT_EFFORT_APPEARANCE, type EffortAppearance } from "@/lib/effort-appearance";
 import type { MessageSendShortcut } from "@/types/host";
-import { listAvailableLanguages, changeAppLanguage } from "@/i18n/setup";
+import { listAvailableLanguages, previewAppLanguage } from "@/i18n/setup";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
 import { CodexAuthSwitch } from "./codex-auth-switch";
 import {
@@ -1369,13 +1369,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <SettingsRow label={t("settings:language.label")} help={t("settings:language.help")}>
                   <Select
                     value={lang}
-                    onValueChange={async (code) => {
-                      try {
-                        setLang(code);
-                        await changeAppLanguage(code);
-                      } catch {
-                        setLang(code);
-                      }
+                    onValueChange={(code) => {
+                      setLang(code);
+                      void previewAppLanguage(code);
                     }}
                   >
                     <SelectTrigger aria-label={t("settings:language.label")}>
@@ -2910,8 +2906,13 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
 
   const active = sections.find((section) => section.key === activeSection) ?? sections[0];
+  /** 取消、点击遮罩和按 Esc 都撤销本窗口的语言预览。 */
+  const cancelSettings = () => {
+    if (lang !== values.locale) void previewAppLanguage(values.locale);
+    onOpenChange(false);
+  };
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog open={open} onOpenChange={cancelSettings}>
       <DialogContent backdropBlur={false} className="cf-panel cf-settings w-[calc(100vw-3rem)] max-w-[1000px] overflow-hidden p-0">
         <div className="flex h-full">
           <aside className="cf-scroll-area shrink-0 overflow-auto">
@@ -2933,7 +2934,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     variant="outline"
                     className="min-w-20"
                     disabled={preparingUltrafast}
-                    onClick={() => onOpenChange(false)}
+                    onClick={cancelSettings}
                   >
                     {t("common:cancel")}
                   </Button>
