@@ -10160,11 +10160,11 @@ export default function CodexFlowManagerUI() {
           setHistoryCache(cacheKey, { ...historyBrowsePageRef.current, sessions: next });
         } catch {}
         // 若当前选中项被移除，选择同组最新一条
-        if (selectedHistoryId && !next.some((x) => x.id === selectedHistoryId)) {
+        const removedSession = selectedHistoryId && cur.find((x) => x.id === selectedHistoryId && (x.filePath || x.id) === filePath);
+        if (removedSession && !next.some((x) => x.id === selectedHistoryId)) {
           const nowRef = new Date();
           const keyOf = (item?: HistorySession) => historyTimelineGroupKey(item, nowRef);
-          const removedSession = cur.find((x) => (x.filePath || x.id) === filePath);
-          const key = removedSession ? keyOf(removedSession) : HISTORY_UNKNOWN_GROUP_KEY;
+          const key = keyOf(removedSession);
           const restInGroup = next
             .filter((x) => keyOf(x) === key)
             .sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -10182,7 +10182,6 @@ export default function CodexFlowManagerUI() {
               setSelectedHistoryId(null);
             }
           }
-          setCenterMode('history');
         }
         return next;
       });
@@ -10331,9 +10330,8 @@ export default function CodexFlowManagerUI() {
   }): Promise<boolean> => {
     const rawPath = String(args.path || "").trim();
     if (!rawPath) return false;
-    const targetTab = (activeTab && activeTab.kind !== "git")
-      ? activeTab
-      : (tabsForProject.find((tab) => tab.kind !== "git") || null);
+    const targetTab = tabs.find((tab) => tab.id === activeTabId && tab.kind !== "git")
+      ?? tabs.find((tab) => tab.kind !== "git");
     if (!targetTab) {
       showNotice({
         title: String(args.noticeTitle || t("history:referenceInSession")),
@@ -10361,15 +10359,18 @@ export default function CodexFlowManagerUI() {
       ...prev,
       [targetTab.id]: mergePathChips(prev[targetTab.id] || [], [chip]),
     }));
-    try { setCenterMode("console"); } catch {}
-    setActiveTab(targetTab.id, { projectId: selectedProjectId, focusMode: "immediate", allowDuringRename: true, delay: 0 });
+    // 详情跟随标签页。输入区不可见时只追加附件，避免切走正在看的会话。
+    if (centerMode === "history" && (resolvedHistoryDetailLayout.mode === "full" || targetTab.id !== activeTabId))
+      return true;
+    if (targetTab.id !== activeTabId)
+      setActiveTab(targetTab.id, { projectId: selectedProjectId, focusMode: "immediate", allowDuringRename: true, delay: 0 });
     try {
       requestAnimationFrame(() => {
         try { scheduleFocusForTab(targetTab.id, { immediate: true, allowDuringRename: true }); } catch {}
       });
     } catch {}
     return true;
-  }, [activeTab, getTabExecEnv, projectPathStyle, scheduleFocusForTab, selectedProject?.winPath, selectedProjectId, setActiveTab, tabsForProject, t]);
+  }, [activeTabId, centerMode, getTabExecEnv, projectPathStyle, resolvedHistoryDetailLayout.mode, scheduleFocusForTab, selectedProject?.winPath, selectedProjectId, setActiveTab, tabs, t]);
 
   /**
    * 将历史会话文件作为输入附件追加到当前普通终端标签页。
@@ -13672,7 +13673,6 @@ export default function CodexFlowManagerUI() {
             : undefined;
           setSelectedHistoryId(firstInGroup?.id || null);
         }
-        setCenterMode('history');
       }
       return list;
     });
@@ -15313,10 +15313,9 @@ export default function CodexFlowManagerUI() {
 	        showNotice(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
 	        return 'error';
 	      }
-	      if (projectMatch && !options?.admin) syncHistoryTargetProjectSelection(project, projectMatch);
 	    const useLegacy = !!options?.forceLegacyCli || isLegacy;
       const status = await executeResume(session, filePath, mode, env, useLegacy, project, !!options?.admin);
-      if (status === "ok" && projectMatch && options?.admin) syncHistoryTargetProjectSelection(project, projectMatch);
+      if (status === "ok" && mode === "internal" && projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
       return status;
       } finally {
         pendingResumeRequestKeysRef.current.delete(resumeRequestKey);
