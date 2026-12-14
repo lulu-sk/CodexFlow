@@ -78,7 +78,7 @@ export function EngineFiles({ providerId, roots, onOpenRoot, storage }: EngineFi
         return;
       }
       const result = await window.host.utils.openPathAtPosition(path, { line: 1 });
-      if (!result.ok) throw new Error(result.error);
+      if (!result.ok) showNotice(t(result.editorUnavailable ? "ideOpen.failed" : "common:files.cannotOpenPath"));
     } catch {
       showNotice(t("common:files.cannotOpenPath"));
     }

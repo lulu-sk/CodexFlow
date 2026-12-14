@@ -1348,6 +1348,7 @@ type SpawnDetachedSafeOptions = {
   timeoutMs?: number;
   detached?: boolean;
   windowsHide?: boolean;
+  shell?: boolean;
   /** 进程工作目录（可选）。 */
   cwd?: string;
   /** 额外环境变量（会与当前进程 env 合并）。 */
@@ -1386,7 +1387,7 @@ function spawnDetachedSafe(file: string, argv: string[], options?: SpawnDetached
 
     let child: ReturnType<typeof spawn> | null = null;
     try {
-      child = spawn(file, argv, { detached, stdio: "ignore", windowsHide, cwd, env });
+      child = spawn(file, argv, { detached, stdio: "ignore", windowsHide, cwd, env, shell: options?.shell });
     } catch {
       finish(false);
       return;
@@ -1434,42 +1435,11 @@ function spawnDetachedSafe(file: string, argv: string[], options?: SpawnDetached
 }
 
 /**
- * 以 shell=true 的方式启动外部进程（用于用户自定义命令等场景）。
- * - 必须有超时，避免极端情况下 promise 悬挂
- * - 仅用于“启动外部工具/终端”，不用于需要可靠 I/O 的内部链路
+ * 命令解释器启动并不代表命令可用，等待快速失败的退出码后再决定是否尝试下一项。
  */
 function spawnDetachedShellSafe(commandLine: string, options?: { timeoutMs?: number; windowsHide?: boolean }): Promise<boolean> {
   const cmd = String(commandLine || "").trim();
-  const timeoutMs = Math.max(200, Math.min(5000, Number(options?.timeoutMs ?? 1200)));
-  const windowsHide = options?.windowsHide ?? false;
-  return new Promise<boolean>((resolve) => {
-    let done = false;
-    const finish = (ok: boolean) => {
-      if (done) return;
-      done = true;
-      resolve(ok);
-    };
-    let child: ReturnType<typeof spawn> | null = null;
-    try {
-      child = spawn(cmd, { shell: true, detached: true, stdio: "ignore", windowsHide });
-    } catch {
-      finish(false);
-      return;
-    }
-    const timer = setTimeout(() => finish(false), timeoutMs);
-    try { (timer as any).unref?.(); } catch {}
-    try {
-      child.once("error", () => finish(false));
-      child.once("spawn", () => {
-        try { child?.unref?.(); } catch {}
-        clearTimeout(timer);
-        finish(true);
-      });
-    } catch {
-      clearTimeout(timer);
-      finish(false);
-    }
-  });
+  return spawnDetachedSafe(cmd, [], { ...options, shell: true });
 }
 
 /**
@@ -6898,7 +6868,7 @@ async function tryOpenPathAtPositionWithCursorProtocol(targetPath: string, line:
 async function launchEditor(id: BuiltinIdeId, target: string, line: number, column: number, manual?: string): Promise<boolean> {
   const args = editorArgs(id, target, line, column);
   /** 直接传参，不把命令解释器启动成功当成编辑器已打开。 */
-  const launch = (file: string, argv = args) => spawnDetachedSafe(file, argv, { windowsHide: false, minAliveMs: 0, timeoutMs: 2200 });
+  const launch = (file: string, argv = args) => spawnDetachedSafe(file, argv, { windowsHide: false, timeoutMs: 2200 });
   if (process.platform !== "win32") {
     if (id === "rider" && process.platform === "darwin")
       return launch("open", ["-a", "Rider", "--args", ...args]);

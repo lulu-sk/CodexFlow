@@ -127,7 +127,9 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     await clickButton("providers:items.antigravity");
     expect(document.body.textContent).toContain("engineRoots.sharedHint");
     expect(document.body.textContent).not.toContain("config.toml");
+    openPathAtPosition.mockResolvedValueOnce({ ok: false, editorUnavailable: true });
     await clickButton("engineRoots.actions.editConfigsettings.json");
+    expect(notice).toHaveBeenCalledWith("ideOpen.failed");
     expect(openPathAtPosition).toHaveBeenLastCalledWith("/profile/.gemini/antigravity-cli/settings.json", { line: 1 });
     await clickButton("providers:items.grok");
     pathExists.mockResolvedValueOnce({ ok: true, exists: false });
