@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { showNotice } from "@/lib/message-dialog";
 import React, { startTransition, useCallback, useContext, useEffect, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import Markdown, { MarkdownHooks, defaultUrlTransform, type ExtraProps, type Components } from "react-markdown";
@@ -980,7 +981,7 @@ function MarkdownLink(props: MarkdownAnchorProps) {
             if (localLink.lookupPath) {
               setFailedHref(opened ? undefined : url);
             } else if (!opened) {
-              try { alert(String(t("history:cannotOpenDefault"))); } catch {}
+              showNotice(String(t("history:cannotOpenDefault")));
             }
             return;
           }
@@ -1151,7 +1152,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       const res = link && await window.host?.utils?.copyFileContents?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "copyFileContents failed");
     } catch {
-      try { alert(String(t("history:copyFileContentsFailed"))); } catch {}
+      showNotice(String(t("history:copyFileContentsFailed")));
     }
   }, [localPathMenu.link, closeLocalPathMenu, t]);
 
@@ -1165,7 +1166,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       const res = link && await window.host?.utils?.showInFolder?.(link.openPath);
       if (!(res && res.ok)) throw new Error(res?.error || "showInFolder failed");
     } catch {
-      try { alert(String(t("history:cannotOpenContaining"))); } catch {}
+      showNotice(String(t("history:cannotOpenContaining")));
     }
   }, [localPathMenu.link, closeLocalPathMenu, t]);
 
@@ -1202,7 +1203,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       setProjectIdeCustomName("");
       setProjectIdeCustomCommand("");
       setGlobalIdeConfig({ mode: "auto" });
-      try { alert(String(t("history:projectIdeDialogLoadFailed"))); } catch {}
+      showNotice(String(t("history:projectIdeDialogLoadFailed")));
     } finally {
       setProjectIdeLoading(false);
     }
@@ -1237,7 +1238,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
             builtinId: projectIdeBuiltinId,
           };
     if (config.mode === "custom" && !String(config.customCommand || "").trim()) {
-      try { alert(String(t("history:projectIdeDialogCommandRequired"))); } catch {}
+      showNotice(String(t("history:projectIdeDialogCommandRequired")));
       return;
     }
     try {
@@ -1245,7 +1246,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       if (!(res && res.ok)) throw new Error(res?.error || "setProjectPreferredIde failed");
       closeProjectIdeDialog();
     } catch {
-      try { alert(String(t("history:projectIdeDialogSaveFailed"))); } catch {}
+      showNotice(String(t("history:projectIdeDialogSaveFailed")));
     }
   }, [
     projectRootPath,
@@ -1271,7 +1272,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       if (!(res && res.ok)) throw new Error(res?.error || "clear project ide failed");
       closeProjectIdeDialog();
     } catch {
-      try { alert(String(t("history:projectIdeDialogSaveFailed"))); } catch {}
+      showNotice(String(t("history:projectIdeDialogSaveFailed")));
     }
   }, [projectRootPath, closeProjectIdeDialog, t]);
 

@@ -1306,17 +1306,17 @@ async function confirmQuitWithActiveTerminals(win: BrowserWindow | null, count: 
       message: L.message,
       detail: L.detail,
       buttons: [L.cancel, L.quit],
-      defaultId: 1,
+      defaultId: 0,
       cancelId: 0,
       noLink: true,
       normalizeAccessKeys: true,
     };
-    const res = win ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
+    const res = win && !win.isDestroyed() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
     try { perfLogger.logAlways(`[quitConfirm] fallback native response=${res.response}`); } catch {}
     return res.response === 1;
   } catch {
-    // 若对话框弹出失败，为避免卡死退出流程，默认允许退出
-    return true;
+    // 无法确认时保留正在运行的会话。
+    return false;
   }
 }
 
@@ -2607,6 +2607,7 @@ function createWindow(options?: CreateWindowOptions): void {
     webPreferences: {
       nodeIntegration: false,
       contextIsolation: true,
+      disableDialogs: true,
       preload: path.join(__dirname, 'preload.js'),
       backgroundThrottling: false,
       additionalArguments: [

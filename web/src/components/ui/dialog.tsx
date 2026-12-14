@@ -114,19 +114,25 @@ function handleGlobalDialogKeydown(event: KeyboardEvent) {
   try {
     const list = Array.from(document.querySelectorAll<HTMLElement>(DIALOG_CONTENT_SELECTOR));
     if (list.length === 0) return;
-    const topmost = list[list.length - 1];
+    const topmost = list.find((element) => element.getAttribute("role") === "alertdialog") ?? list[list.length - 1];
     if ((event as any).isComposing) return;
     // 让原生弹层先处理退出和确认，避免调档时误关窗口或直接创建工作区。
     if (typeof HTMLElement.prototype.showPopover === "function" && topmost.querySelector("[popover]:popover-open")) return;
 
     if (event.key === "Enter") {
-      // 没有确认动作的弹窗只让当前按钮自身响应 Enter。
-      if (topmost.dataset.cfDialogEnterAutoConfirm === "false") return;
       // 仅处理“纯 Enter”（不含 Ctrl/Alt/Meta/Shift），避免干扰既有快捷键
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.shiftKey) return;
       if (shouldSkipEnterAutoConfirm(event.target, topmost)) return;
       const btn = findDialogPrimaryButton(topmost);
+      // 危险操作必须明确选中按钮，不能靠背景输入框的回车触发。
+      if (topmost.dataset.cfDialogEnterAutoConfirm === "false" || btn?.dataset.cfDanger === "true") {
+        if (!(event.target instanceof Node && topmost.contains(event.target))) {
+          event.preventDefault();
+          event.stopPropagation();
+        }
+        return;
+      }
       if (!btn) return;
       event.preventDefault();
       event.stopPropagation();
@@ -253,7 +259,8 @@ export function DialogContent({ className, children, backdropBlur = true, ...res
   
   return createPortal(
     <div className={cn(
-      'fixed inset-0 z-50 flex items-center justify-center transition-all duration-apple-slow ease-apple',
+      'fixed inset-0 flex items-center justify-center transition-all duration-apple-slow ease-apple',
+      rest.role === "alertdialog" ? "z-[10000]" : "z-50",
       isVisible ? 'opacity-100' : 'opacity-0'
     )} data-cf-dialog-root="true">
       <div 

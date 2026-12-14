@@ -10,7 +10,8 @@ export type QuitConfirmRequestPayload = {
 };
 
 type Pending = {
-  resolve: (ok: boolean) => void;
+  sender: Electron.WebContents;
+  resolve: (ok: boolean | null) => void;
   timer: NodeJS.Timeout | null;
 };
 
@@ -31,19 +32,26 @@ function uidToken(): string {
  * 注册“退出确认”渲染进程回包 IPC。
  */
 export function registerQuitConfirmIPC(): void {
+  // 只等窗口接收请求。用户阅读和决定的时间不设上限，过期请求不再展示。
+  ipcMain.removeHandler("app.quitConfirm.accept");
+  ipcMain.handle("app.quitConfirm.accept", (event, token: string) => {
+    const pending = pendingByToken.get(token);
+    if (!pending?.timer || pending.sender !== event.sender) return { ok: false };
+    clearTimeout(pending.timer);
+    pending.timer = null;
+    return { ok: true };
+  });
   try { ipcMain.removeHandler("app.quitConfirm.respond"); } catch {}
-  ipcMain.handle("app.quitConfirm.respond", async (_e, args: { token: string; ok: boolean }) => {
+  ipcMain.handle("app.quitConfirm.respond", async (event, args: { token: string; ok: boolean }) => {
     try {
       const token = String(args?.token || "");
-      const ok = !!args?.ok;
+      const ok = args?.ok === true;
       const p = pendingByToken.get(token);
-      if (!p) {
+      if (!p || p.sender !== event.sender || p.timer) {
         logQuitConfirmBridge(`respond token=${token || "empty"} ok=${ok ? 1 : 0} result=not_found`);
         return { ok: false, error: "not_found" };
       }
-      pendingByToken.delete(token);
-      try { if (p.timer) clearTimeout(p.timer); } catch {}
-      try { p.resolve(ok); } catch {}
+      p.resolve(ok);
       logQuitConfirmBridge(`respond token=${token} ok=${ok ? 1 : 0}`);
       return { ok: true };
     } catch (e: any) {
@@ -76,23 +84,35 @@ export async function requestQuitConfirmFromRenderer(
 
     const token = uidToken();
     const payload: QuitConfirmRequestPayload = { token, count: Math.max(0, Math.floor(Number(count) || 0)) };
-    const timeoutMs = Math.max(1500, Math.min(120_000, Number(opts.timeoutMs) || 0)) || 30_000;
+    const timeoutMs = Math.max(1500, Math.min(120_000, Number(opts.timeoutMs) || 30_000));
 
     const done = await new Promise<boolean | null>((resolve) => {
+      const sender = target.webContents;
+      /** 原页面消失后不能继续等它的答复。 */
+      const unavailable = () => finish(null);
+      /** 用户答复、窗口销毁和接收超时共用清理路径。 */
+      const finish = (answer: boolean | null) => {
+        if (!pendingByToken.delete(token)) return;
+        clearTimeout(timer);
+        sender.off("destroyed", unavailable);
+        sender.off("render-process-gone", unavailable);
+        sender.off("did-navigate", unavailable);
+        resolve(answer);
+      };
       const timer = setTimeout(() => {
-        pendingByToken.delete(token);
         logQuitConfirmBridge(`timeout token=${token} timeoutMs=${timeoutMs}`);
-        resolve(null);
+        unavailable();
       }, timeoutMs);
-      pendingByToken.set(token, { resolve: (ok) => resolve(ok), timer });
+      pendingByToken.set(token, { sender, resolve: finish, timer });
       try {
+        sender.once("destroyed", unavailable);
+        sender.once("render-process-gone", unavailable);
+        sender.once("did-navigate", unavailable);
         logQuitConfirmBridge(`send token=${token} count=${payload.count} timeoutMs=${timeoutMs} loading=${target.webContents.isLoading() ? 1 : 0}`);
         target.webContents.send("app:quitConfirm", payload);
       } catch {
-        pendingByToken.delete(token);
-        try { clearTimeout(timer); } catch {}
         logQuitConfirmBridge(`send failed token=${token}`);
-        resolve(null);
+        unavailable();
       }
     });
     return done;

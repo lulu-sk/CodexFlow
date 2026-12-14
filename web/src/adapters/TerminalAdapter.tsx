@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { showNotice } from "@/lib/message-dialog";
 import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
@@ -2965,7 +2966,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         const pasteFilePaths = (paths: string[]) => {
           const mode = options?.getTerminalMode?.();
           if (paths.some((entry) => /[\x00-\x1f\x7f]/.test(entry) || (mode === "cmd" && /[%!]/.test(entry)))) {
-            window.alert(i18n.t("common:files.clipboardPathCannotPaste"));
+            showNotice(i18n.t("common:files.clipboardPathCannotPaste"));
             return;
           }
           const tokens = paths.map((entry) => {
@@ -2995,7 +2996,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
               return;
             }
             if (!result.ok || eventData?.hasFiles) {
-              window.alert(i18n.t(!result.ok && result.error === "read-failed"
+              showNotice(i18n.t(!result.ok && result.error === "read-failed"
                 ? "common:files.clipboardReadFailed"
                 : "common:files.clipboardPathUnavailable"));
               return;

@@ -31,7 +31,7 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
       'icon-sm': 'h-7 w-7'
     };
     return (
-      <button ref={ref} className={cn(base, variants[variant], sizes[size], className)} {...props} />
+      <button ref={ref} data-cf-danger={variant === "danger" || undefined} className={cn(base, variants[variant], sizes[size], className)} {...props} />
     );
   }
 );

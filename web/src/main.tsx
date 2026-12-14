@@ -6,6 +6,7 @@ import { createRoot } from 'react-dom/client';
 import './index.css';
 import '@/lib/monaco-workers';
 import App from './App';
+import { MessageDialogHost } from '@/components/ui/message-dialog';
 import { I18nextProvider } from 'react-i18next';
 import i18n, { initI18n } from '@/i18n/setup';
 import ErrorBoundary from '@/components/ErrorBoundary';
@@ -37,6 +38,7 @@ const root = createRoot(document.getElementById('root')!);
       <I18nextProvider i18n={i18n}>
         <ErrorBoundary>
           <App />
+          <MessageDialogHost />
         </ErrorBoundary>
       </I18nextProvider>
     </React.StrictMode>

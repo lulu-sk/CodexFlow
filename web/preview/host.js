@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { confirmAction, showNotice } from "@/lib/message-dialog";
 import { saveConsoleSession } from "@/lib/console-session";
 import { filterHistoryMessages } from "@/features/history/detail-query";
 import icon from "../../build/icons/icon-64.png";
@@ -60,8 +61,8 @@ async function detailOpen({ filePath }) {
 
 /** 浏览器预览不调用本机终端或操作系统授权。 */
 async function external({ admin, winPath, terminal }) {
-  if (admin && !window.confirm("模拟授权 · 允许打开管理员窗口？")) return { ok: false, error: "UAC_CANCELLED" };
-  window.alert(["模拟外部窗口", terminal, winPath, admin ? "管理员权限" : "普通权限"].join("\n"));
+  if (admin && !(await confirmAction({ title: "模拟授权 · 允许打开管理员窗口？", confirmLabel: "允许" }))) return { ok: false, error: "UAC_CANCELLED" };
+  showNotice(["模拟外部窗口", terminal, winPath, admin ? "管理员权限" : "普通权限"].join("\n"));
   return { ok: true };
 }
 
@@ -74,7 +75,7 @@ function output(session, text) {
 const pty = {
   /** 创建演示终端，让原有终端组件接收文本。 */
   async openWSLConsole({ winPath, terminal, startupCmd, admin }) {
-    if (admin && !window.confirm("模拟授权 · 允许新建管理员标签页？")) throw new Error("UAC_CANCELLED");
+    if (admin && !(await confirmAction({ title: "模拟授权 · 允许新建管理员标签页？", confirmLabel: "允许" }))) throw new Error("UAC_CANCELLED");
     const shell = !startupCmd;
     const id = crypto.randomUUID();
     const prompt = shell ? "PS " + winPath + "> " : "› ";

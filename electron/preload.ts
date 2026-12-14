@@ -272,7 +272,14 @@ contextBridge.exposeInMainWorld('host', {
      * 监听主进程发起的“退出确认”请求（用于渲染进程自定义弹窗样式）。
      */
     onQuitConfirm: (handler: (payload: { token: string; count: number }) => void) => {
-      const listener = (_: unknown, payload: { token: string; count: number }) => handler(payload);
+      const listener = async (_: unknown, payload: { token: string; count: number }) => {
+        try {
+          const result = await ipcRenderer.invoke("app.quitConfirm.accept", payload.token);
+          if (result?.ok) await handler(payload);
+        } catch {
+          await ipcRenderer.invoke("app.quitConfirm.respond", { token: payload.token, ok: false }).catch(() => {});
+        }
+      };
       ipcRenderer.on('app:quitConfirm', listener);
       return () => ipcRenderer.removeListener('app:quitConfirm', listener);
     },

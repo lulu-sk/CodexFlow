@@ -46,6 +46,12 @@
 - IPC：通道名 `模块.动作` 或 `模块:事件`；跨进程返回 `{ ok: boolean, ... }`，避免抛错穿透。
 - Host API：仅在 `preload.ts` 暴露必要最小能力；同步维护 `web/src/types/host.d.ts` 类型。
 
+## 弹窗设计
+
+- 提示用 `showNotice`，确认用 `await confirmAction`（见 `web/src/lib/message-dialog.ts`）。表单、进度和多选等复杂弹窗复用 `Dialog`。应用和预览页均禁用浏览器原生弹窗。
+- 标题说明操作，正文只补充对象和后果。取消在左，右侧写具体动作，如「删除」。危险操作标红，默认聚焦取消，回车不能自动执行。按 Esc、关闭或点遮罩均视为取消。
+- 文件选择、系统授权仍使用系统界面。只有启动失败、独立更新助手出错或退出时应用界面不可用，才使用应急系统提示。提交前运行 `npm run dialogs:check`（弹窗检查）。
+
 ## 渲染安全（必须遵守）
 
 - 渲染进程不得直接访问 Node API；一切能力通过 `contextBridge.exposeInMainWorld` 桥接。

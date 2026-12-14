@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { confirmAction, showNotice } from "@/lib/message-dialog";
 import { filterHistoryMessages as filterIndexedHistoryMessages } from "@/features/history/detail-query";
 import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/history/use-indexed-history-detail";
 import { IndexedHistoryBodyProvider, IndexedHistoryRow } from "@/features/history/indexed-history-body";
@@ -441,7 +442,6 @@ import type {
   LegacyResumePrompt,
   MessageContent,
   NetworkPrefs,
-  NoticeDialogState,
   ProjectSortKey,
   ResumeExecutionMode,
   ResumeStartup,
@@ -1527,7 +1527,6 @@ export default function CodexFlowManagerUI() {
 	    updatedAt: 0,
 	    error: undefined,
 	  }));
-	  const [noticeDialog, setNoticeDialog] = useState<NoticeDialogState>(() => ({ open: false, title: "", message: "" }));
   const pendingCommandSendByTabRef = useRef(new Set<string>());
 	  const [worktreeRecycleDialog, setWorktreeRecycleDialog] = useState<WorktreeRecycleDialogState>(() => ({
 	    open: false,
@@ -6273,22 +6272,6 @@ export default function CodexFlowManagerUI() {
     isWorking: false,
     hasPromptInput: false,
   });
-  // 退出确认（主进程发起，渲染层展示以保持 UI 风格一致）
-  const [quitConfirm, setQuitConfirm] = useState<{ open: boolean; token: string | null; count: number }>(() => ({ open: false, token: null, count: 0 }));
-  const quitConfirmTokenRef = useRef<string | null>(null);
-  useEffect(() => { quitConfirmTokenRef.current = quitConfirm.token; }, [quitConfirm.token]);
-
-  /**
-   * 回复主进程的退出确认结果，并关闭对话框。
-   */
-  const respondQuitConfirm = useCallback(async (ok: boolean, tokenOverride?: string | null) => {
-    const token = String(tokenOverride ?? quitConfirmTokenRef.current ?? "").trim();
-    // 先清空 token，避免重复回包
-    quitConfirmTokenRef.current = null;
-    setQuitConfirm({ open: false, token: null, count: 0 });
-    if (!token) return;
-    try { await window.host.app.respondQuitConfirm?.(token, ok); } catch {}
-  }, []);
   // 历史索引失效计数：用于在不切换项目的情况下触发强制刷新。
   const [historyInvalidateNonce, setHistoryInvalidateNonce] = useState<number>(0);
   // 当前详情命中的索引更新版本；仅用于触发当前选中会话重新读取正文。
@@ -6317,7 +6300,7 @@ export default function CodexFlowManagerUI() {
   /** 收藏加载或保存失败时展示反馈，避免界面静默回滚。 */
   const reportHistoryFavoriteError = useCallback((error: unknown): void => {
     console.warn("history favorites failed", error);
-    setNoticeDialog({ open: true, title: String(t("history:favorite")), message: String(t("history:favoritesFailed")) });
+    showNotice({ title: String(t("history:favorite")), message: String(t("history:favoritesFailed")) });
   }, [t]);
   const { isHistoryFavorite, toggleHistoryFavorite, historyFavoritesRevision } = useHistoryFavorites(reportHistoryFavoriteError);
   const historyFavoriteMatcherRef = useRef(isHistoryFavorite);
@@ -7347,8 +7330,7 @@ export default function CodexFlowManagerUI() {
     if (!safeTabId || historyOpenInFlightTabIdsRef.current.has(safeTabId)) return;
     const context = resolveHistoryTabLookupContext(safeTabId);
     if (!context) {
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: String(t("terminal:viewSessionHistory")),
         message: String(t("terminal:historySessionNotFound")),
       });
@@ -7385,8 +7367,7 @@ export default function CodexFlowManagerUI() {
           scheduleHistoryBindingRetry(safeTabId);
           return;
         }
-        setNoticeDialog({
-          open: true,
+        showNotice({
           title: String(t("terminal:viewSessionHistory")),
           message: String(t("terminal:historySessionNotFound")),
         });
@@ -7399,8 +7380,7 @@ export default function CodexFlowManagerUI() {
       requestHistoryDetailBottom(safeTabId, context.projectId, prefetched.match.id);
     } catch (error) {
       console.warn("open terminal history failed", error);
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: String(t("terminal:viewSessionHistory")),
         message: String(t("terminal:historySessionLoadFailed")),
       });
@@ -8342,7 +8322,7 @@ export default function CodexFlowManagerUI() {
     const message = reason === "wsl_spawn_failed"
       ? t("terminal:envFallbackWslStartFailed", "WSL 启动失败，已切换到 {to}。", { to: toLabel }) as string
       : t("terminal:envFallbackMessage", "原 {from} 环境不可用，已切换到 {to}。", { from: fromLabel, to: toLabel }) as string;
-    setNoticeDialog({ open: true, title, message });
+    showNotice({ title, message });
     try {
       await (window as any).host?.utils?.perfLog?.(
         `[runtime-env] fallback source=${args.source || "ui"} provider=${provider || args.providerId || ""} from=${fromLabel} to=${toLabel} reason=${reason}`,
@@ -8401,8 +8381,7 @@ export default function CodexFlowManagerUI() {
       const provider = getProviderLabel(providerId);
       const cli = String(result.cli || checkCmd.split(/\s+/)[0] || providerId).trim();
       const envLabel = formatProviderEnvLabel(env);
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: t("terminal:cliMissingTitle", "{provider} CLI 未安装", { provider }) as string,
         message: t("terminal:cliMissingMessage", "{provider} CLI 未安装，当前 {env} 环境无法访问 `{cli}` 命令。", { provider, env: envLabel, cli }) as string,
       });
@@ -9253,22 +9232,20 @@ export default function CodexFlowManagerUI() {
     return () => { try { off && off(); } catch {} };
   }, [bindHistorySessionIdToTab, failAgentTurnTimer, handleAgentCompletion, handleSubagentCompletion, interruptAgentTurnTimer, notifyLog, prefetchHistoryForTabSilently, resolveExternalTabId, scheduleHistoryBindingRetry, t]);
 
-  // 监听主进程“退出确认”请求：用应用内 Dialog 替代原生对话框，保持 UI 风格一致
-  useEffect(() => {
-    let off: (() => void) | undefined;
+  useEffect(() => window.host.app?.onQuitConfirm?.(async ({ token, count }) => {
+    if (!token) return;
+    let accepted = false;
     try {
-      off = window.host.app?.onQuitConfirm?.((payload: { token: string; count: number }) => {
-        const token = String(payload?.token || "").trim();
-        const count = Math.max(0, Math.floor(Number(payload?.count) || 0));
-        if (!token) return;
-        const prev = quitConfirmTokenRef.current;
-        if (prev && prev !== token) void respondQuitConfirm(false, prev);
-        quitConfirmTokenRef.current = token;
-        setQuitConfirm({ open: true, token, count });
+      accepted = await confirmAction({
+        title: t("common:quitConfirm.title"),
+        message: [t("common:quitConfirm.message", { count }),
+          t("common:quitConfirm.detail")].join("\n"),
+        confirmLabel: t("common:quitConfirm.quit"),
       });
-    } catch {}
-    return () => { try { off && off(); } catch {} };
-  }, [respondQuitConfirm]);
+    } finally {
+      await window.host.app.respondQuitConfirm?.(token, accepted);
+    }
+  }), [t]);
 
   // Filtered projects
   const pendingByProject = useMemo(() => {
@@ -9587,7 +9564,7 @@ export default function CodexFlowManagerUI() {
       if (!admin && !tabProjectRef.current[tab.id]) return;
       console.error('Failed to open PTY for project', e);
       if (!admin) closeTab(tab.id, project.id);
-      alert(String(t('terminal:openFailed', { error: String((e as any)?.message || e) })));
+      showNotice(String(t('terminal:openFailed', { error: String((e as any)?.message || e) })));
       return;
     }
 
@@ -10303,8 +10280,7 @@ export default function CodexFlowManagerUI() {
       ? activeTab
       : (tabsForProject.find((tab) => tab.kind !== "git") || null);
     if (!targetTab) {
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: String(args.noticeTitle || t("history:referenceInSession")),
         message: String(t("history:referenceNoActiveInput")),
       });
@@ -10501,7 +10477,7 @@ export default function CodexFlowManagerUI() {
           const messageKey = error instanceof TerminalPasteError && error.message === "clipboard-format-unavailable"
             ? "terminal:sendFailedClipboardFormat"
             : "terminal:sendFailedMessage";
-          setNoticeDialog({ open: true, title: t("terminal:sendFailedTitle") as string, message: t(messageKey) as string });
+          showNotice({ title: t("terminal:sendFailedTitle") as string, message: t(messageKey) as string });
         }
         return false;
       }
@@ -10584,7 +10560,7 @@ export default function CodexFlowManagerUI() {
           const result = await window.host.scheduledMessages.restoreHistory(token, direction);
           if (result.ok) return true;
         } catch {}
-        setNoticeDialog({ open: true, title: t("terminal:schedule.historyTitle"), message: t("terminal:schedule.historyUnavailable") });
+        showNotice({ title: t("terminal:schedule.historyTitle"), message: t("terminal:schedule.historyUnavailable") });
         return false;
       },
     });
@@ -11058,8 +11034,7 @@ export default function CodexFlowManagerUI() {
   const showBuildRunNotice = useCallback((action: BuildRunAction, message: string) => {
     const text = String(message || "").trim();
     if (!text) return;
-    setNoticeDialog({
-      open: true,
+    showNotice({
       title: action === "build"
         ? (t("projects:buildCommandTitle", "配置 Build 命令") as string)
         : (t("projects:runCommandTitle", "配置 Run 命令") as string),
@@ -11747,7 +11722,7 @@ export default function CodexFlowManagerUI() {
 
     const baseBranch = String(args.baseBranch || "").trim();
     if (!baseBranch) {
-      setNoticeDialog({ open: true, title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string, message: t("projects:worktreeMissingBaseBranch", "未能读取到基分支") as string });
+      showNotice({ title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string, message: t("projects:worktreeMissingBaseBranch", "未能读取到基分支") as string });
       return;
     }
 
@@ -11802,8 +11777,7 @@ export default function CodexFlowManagerUI() {
       taskId = String(res.taskId || "").trim();
     } catch (e: any) {
       setWorktreeCreateDialog((prev) => (prev.open && prev.repoProjectId === repoId ? { ...prev, creating: false, error: String(e?.message || e) } : prev));
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
         message: String((t("projects:worktreeCreateFailed", "创建 worktree 失败：{{error}}") as any) || "").replace("{{error}}", String(e?.message || e)),
       });
@@ -12093,8 +12067,7 @@ export default function CodexFlowManagerUI() {
     }
     const warnings = Array.from(warningSet.values());
     if (warnings.length > 0) {
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
         message: t("projects:worktreeCreateWarnings").replace("{{warnings}}", () => warnings.join("\n")),
       });
@@ -12365,8 +12338,7 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (canOperateOnDir && info.isInsideWorkTree && !isRepoRoot) {
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: t("projects:worktreeActionBlockedTitle", "操作不可用") as string,
         message: t("projects:worktreeCreateNeedRepoRoot", "当前目录不是 Git 仓库根目录，无法创建工作区。") as string,
       });
@@ -13153,8 +13125,7 @@ export default function CodexFlowManagerUI() {
 		    // 回收进行中：禁止删除（避免与回收流程并发导致状态不一致）
 		    const runningRecycleTaskId = String(worktreeRecycleRunningTaskIdByProjectIdRef.current[pid] || "").trim();
 		    if (runningRecycleTaskId) {
-		      setNoticeDialog({
-		        open: true,
+		      showNotice({
 		        title: t("projects:worktreeDeleteTitle", "删除 worktree") as string,
 		        message: t(
 		          "projects:worktreeDeleteBlockedByRecycling",
@@ -13169,8 +13140,7 @@ export default function CodexFlowManagerUI() {
 		    }
 		    if (!(await confirmWorktreeDeleteAndResetByTerminalAgents(project))) return;
 		    if (worktreeDeleteInFlightByProjectIdRef.current[pid]) {
-		      setNoticeDialog({
-		        open: true,
+		      showNotice({
 	        title: t("projects:worktreeDeleteTitle", "删除 worktree") as string,
 	        message: t("projects:worktreeDeleteInProgress", "该 worktree 正在删除中，请勿重复操作。") as string,
 	      });
@@ -13249,8 +13219,7 @@ export default function CodexFlowManagerUI() {
 	    }
 	    // 防重复：即使用户关闭弹窗后再次打开，也不允许重复触发同一 worktree 的删除
 	    if (worktreeDeleteInFlightByProjectIdRef.current[String(project.id || "").trim()]) {
-      setNoticeDialog({
-        open: true,
+      showNotice({
         title: t("projects:worktreeDeleteTitle", "删除 worktree") as string,
         message: t("projects:worktreeDeleteInProgress", "该 worktree 正在删除中，请勿重复操作。") as string,
       });
@@ -13297,8 +13266,7 @@ export default function CodexFlowManagerUI() {
               ...(postRes && postRes.ok ? [] : [String(postRes?.error || "").trim()].filter(Boolean)),
             ];
             if (warnings.length > 0) {
-              setNoticeDialog({
-                open: true,
+              showNotice({
                 title: t("projects:worktreePostSetupWarningTitle", "保留项应用存在警告") as string,
                 message: warnings.slice(0, 8).join("\n"),
               });
@@ -13445,7 +13413,7 @@ export default function CodexFlowManagerUI() {
       const latest = scan.projects.find((item) => item.id === project.id);
       if (latest && !canRemoveProjectEntry(latest)) {
         upsertProjectInList(latest);
-        alert(String(t(latest.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
+        showNotice(String(t(latest.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
         return;
       }
       if (tabsByProjectRef.current[project.id]?.length) return;
@@ -13454,11 +13422,11 @@ export default function CodexFlowManagerUI() {
       if (res.removed || !res.project) removeProjectFromUIList(project);
       else {
         upsertProjectInList(res.project);
-        alert(String(t(res.project.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
+        showNotice(String(t(res.project.hasBuiltInSessions === true ? "projects:removeProjectHasHistory" : "projects:removeProjectFailed")));
       }
     } catch (error) {
       console.warn("Failed to remove project entry", error);
-      alert(String(t("projects:removeProjectFailed")));
+      showNotice(String(t("projects:removeProjectFailed")));
     }
   }, [projectsScanned, removeProjectFromUIList, t, upsertProjectInList]);
 
@@ -13511,7 +13479,7 @@ export default function CodexFlowManagerUI() {
       const res: any = await window.host.utils.openPath(target);
       if (!(res && res.ok)) throw new Error(res?.error || "failed");
     } catch {
-      alert(String(t("common:files.cannotOpenPath")));
+      showNotice(String(t("common:files.cannotOpenPath")));
     } finally {
       setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
     }
@@ -13617,7 +13585,7 @@ export default function CodexFlowManagerUI() {
             : code === "reference_scan_incomplete"
               ? t('history:wslReferenceScanIncomplete')
             : t('history:cannotDelete', { error: response && 'error' in response ? response.error || 'unknown' : 'unknown' });
-        alert(String(message));
+        showNotice(String(message));
         return;
       }
       const results = 'results' in response && Array.isArray(response.results)
@@ -13625,9 +13593,9 @@ export default function CodexFlowManagerUI() {
         : [{ filePath: item.filePath, ok: true }];
       applyDeletedHistoryResults(results, item, groupKey);
       const failedCount = results.filter((result) => !result.ok).length;
-      if (failedCount > 0) alert(String(t('history:relationPartialFailure', { count: failedCount })));
+      if (failedCount > 0) showNotice(String(t('history:relationPartialFailure', { count: failedCount })));
     } catch (error: any) {
-      alert(String(t('history:deleteFailed', { error: String(error) })));
+      showNotice(String(t('history:deleteFailed', { error: String(error) })));
     } finally {
       setConfirmDelete({ open: false, item: null, groupKey: null, deleting: false, deletingMode: null, planning: false, relationCheckFailed: false, plan: null });
       try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
@@ -15038,8 +15006,7 @@ export default function CodexFlowManagerUI() {
         if (isWindowsLike(visibleExecEnv.terminal) && winPath) {
           const directory = await window.host.utils.pathExists(winPath, true, mode).catch(() => null);
           if (directory?.ok && directory.exists === false) {
-            setNoticeDialog({
-              open: true,
+            showNotice({
               title: t('history:continueConversation'),
               message: t('history:resumeDirectoryUnavailable', { path: winPath }),
             });
@@ -15110,7 +15077,7 @@ export default function CodexFlowManagerUI() {
         } catch (err) {
           if (err instanceof Error && err.message === "UAC_CANCELLED") return "cancelled";
           console.warn('executeResume failed', err);
-          alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
+          showNotice(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
           return 'error';
         }
         // 保留发给 CLI 的环境标签，只给界面上的标签页赋历史名称。
@@ -15168,7 +15135,7 @@ export default function CodexFlowManagerUI() {
       try {
         await (window as any).host?.utils?.perfLog?.(`[ui] history.resume ${mode} error ${String((err as any)?.stack || err)}`);
       } catch {}
-      alert(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
+      showNotice(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
       return 'error';
     }
 	  };
@@ -15207,11 +15174,11 @@ export default function CodexFlowManagerUI() {
 	        allowSelectedProjectFallback,
 	      });
 	      if (!project) {
-	        alert(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
+	        showNotice(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
 	        return 'error';
 	      }
 	      if (!projectMatch && !allowSelectedProjectFallback) {
-	        alert(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
+	        showNotice(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
 	        return 'error';
 	      }
 	      if (projectMatch && !options?.admin) syncHistoryTargetProjectSelection(project, projectMatch);
@@ -15797,46 +15764,6 @@ export default function CodexFlowManagerUI() {
         </div>
       </ScrollArea>
 
-      {/* 退出确认弹窗（优化版：简洁自然） */}
-      <Dialog
-        open={quitConfirm.open}
-        onOpenChange={(open) => {
-          if (!open) {
-            void respondQuitConfirm(false);
-            try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
-            try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
-            return;
-          }
-          setQuitConfirm((prev) => ({ ...prev, open: true }));
-        }}
-      >
-        <DialogContent className="max-w-[400px] p-6 border border-[var(--cf-border)] bg-[var(--cf-surface)] shadow-2xl sm:rounded-xl">
-          <div className="flex flex-col gap-5">
-            <div className="flex gap-4 items-start">
-              <TriangleAlert className="h-6 w-6 text-[var(--cf-yellow)] mt-0.5 shrink-0" />
-              <div className="flex-1">
-                <DialogTitle className="text-lg font-semibold leading-none mb-2">
-                  {t("common:quitConfirm.title")}
-                </DialogTitle>
-                <div className="text-sm text-[var(--cf-text-muted)] space-y-1">
-                  <p className="leading-normal">{t("common:quitConfirm.message", { count: quitConfirm.count })}</p>
-                  <p className="text-xs opacity-70 leading-normal">{t("common:quitConfirm.detail")}</p>
-                </div>
-              </div>
-            </div>
-
-            <div className="flex items-center justify-end gap-3 mt-1">
-              <Button variant="outline" className="h-9 px-4 min-w-[80px]" onClick={() => { void respondQuitConfirm(false); }}>
-                {t("common:cancel")}
-              </Button>
-              <Button variant="danger" className="h-9 px-4 min-w-[80px]" onClick={() => { void respondQuitConfirm(true); }}>
-                {t("common:quitConfirm.quit")}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
       {/* 历史删除确认弹窗（非阻塞） */}
       <Dialog open={confirmDelete.open} onOpenChange={(v) => {
         if (!v && confirmDelete.deleting) return;
@@ -15846,7 +15773,7 @@ export default function CodexFlowManagerUI() {
           try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
         }
       }}>
-        <DialogContent className={confirmDelete.plan && confirmDelete.plan.items.length > 1 ? "max-w-lg" : "max-w-sm"}>
+        <DialogContent data-cf-dialog-enter-auto-confirm="false" className={confirmDelete.plan && confirmDelete.plan.items.length > 1 ? "max-w-lg" : "max-w-sm"}>
           <DialogHeader>
             <DialogTitle>
               {confirmDelete.plan && confirmDelete.plan.items.length > 1 ? t('history:relationDeleteTitle') : t('settings:cleanupConfirm.title')}
@@ -15920,7 +15847,7 @@ export default function CodexFlowManagerUI() {
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap justify-end gap-2 pt-2">
-            <Button variant="outline" disabled={confirmDelete.deleting} onClick={() => setConfirmDelete((m) => ({ ...m, open: false }))}>
+            <Button variant="outline" data-cf-dialog-cancel="true" disabled={confirmDelete.deleting} onClick={() => setConfirmDelete((m) => ({ ...m, open: false }))}>
               {t('common:cancel')}
             </Button>
             <Button
@@ -16129,7 +16056,7 @@ export default function CodexFlowManagerUI() {
                   try {
                     const res: any = await window.host.utils.showInFolder(f);
                     if (!(res && res.ok)) throw new Error(res?.error || 'failed');
-                  } catch (e) { alert(String(t('history:cannotOpenContaining'))); }
+                  } catch (e) { showNotice(String(t('history:cannotOpenContaining'))); }
                 }
                 setHistoryCtxMenu((m) => ({ ...m, show: false }));
               }}
@@ -16144,7 +16071,7 @@ export default function CodexFlowManagerUI() {
                   try {
                     const res: any = await window.host.utils.openPath(f);
                     if (!(res && res.ok)) throw new Error(res?.error || 'failed');
-                  } catch (e) { alert(String(t('history:cannotOpenDefault'))); }
+                  } catch (e) { showNotice(String(t('history:cannotOpenDefault'))); }
                 }
                 setHistoryCtxMenu((m) => ({ ...m, show: false }));
               }}
@@ -16189,7 +16116,7 @@ export default function CodexFlowManagerUI() {
                     try {
                       const res: any = await window.host.utils.showInFolder(proj.winPath);
                       if (!(res && res.ok)) throw new Error(res?.error || 'failed');
-                    } catch (e) { alert(String(t('history:cannotOpenContaining'))); }
+                    } catch (e) { showNotice(String(t('history:cannotOpenContaining'))); }
                   }
                   setProjectCtxMenu((m) => ({ ...m, show: false, project: null }));
                 }}
@@ -16241,7 +16168,7 @@ export default function CodexFlowManagerUI() {
                   setProjectCtxMenu(m => ({ ...m, show: false, project: null }));
                   if (!proj) return;
                   const result = await window.host.gitWorktree?.openTerminal(proj.winPath, admin).catch(() => undefined);
-                  if (!result?.ok && result?.error !== "UAC_CANCELLED") alert(t("projects:cannotOpenExternalConsole"));
+                  if (!result?.ok && result?.error !== "UAC_CANCELLED") showNotice(t("projects:cannotOpenExternalConsole"));
                 }}>
                 <TerminalSquare size={16}/>
               </ActionPair>,
@@ -17091,8 +17018,7 @@ export default function CodexFlowManagerUI() {
                 }
               }
               if (extraWarnings.length > 0) {
-                setNoticeDialog({
-                  open: true,
+                showNotice({
                   title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
                     message: t("projects:worktreeCreateWarnings").replace("{{warnings}}", () => extraWarnings.join("\n")),
                 });
@@ -18726,33 +18652,6 @@ export default function CodexFlowManagerUI() {
                 disabled={!gitActionErrorDialog.dir}
               >
                 {t("projects:gitOpenTerminal", "在外部终端 / Git Bash 打开") as string}
-              </Button>
-            </div>
-          </div>
-        </DialogContent>
-      </Dialog>
-
-      {/* 通用提示弹窗：用于替代 alert，保持应用整体风格一致 */}
-      <Dialog
-        open={noticeDialog.open}
-        onOpenChange={(open) => {
-          if (open) return;
-          setNoticeDialog((prev) => ({ ...prev, open: false }));
-        }}
-      >
-        <DialogContent className="max-w-md">
-          <DialogHeader>
-            <DialogTitle>{noticeDialog.title || (t("common:notice", "提示") as string)}</DialogTitle>
-          </DialogHeader>
-          <div className="space-y-3">
-            {noticeDialog.message ? (
-              <div className="max-h-[55vh] overflow-y-auto rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700 whitespace-pre-wrap break-words dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-secondary)]">
-                {noticeDialog.message}
-              </div>
-            ) : null}
-            <div className="flex justify-end gap-2 pt-1">
-              <Button variant="outline" onClick={() => setNoticeDialog((prev) => ({ ...prev, open: false }))}>
-                {t("common:close", "关闭") as string}
               </Button>
             </div>
           </div>

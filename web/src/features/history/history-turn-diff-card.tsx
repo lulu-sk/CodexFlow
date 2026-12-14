@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { confirmAction } from "@/lib/message-dialog";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { ChevronDown, ChevronUp, Eye, FilePenLine, GitBranch, Loader2, MoreHorizontal, Redo2, RotateCcw, TriangleAlert } from "lucide-react";
@@ -34,7 +35,7 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
   const parsed = useMemo(() => parseHistoryTurnDiff(diffText), [diffText]);
   const pathBase = resolveHistoryDiffPathBase({ source: diffSource, format: parsed.format, projectWinPath, cwd });
   const patchContext = useMemo(() => ({ diffText, projectWinPath, cwd }), [diffText, projectWinPath, cwd]);
-  const currentPatchContext = useRef(patchContext);
+  const currentPatchContext = useRef<typeof patchContext | null>(patchContext);
   const [reviewOpen, setReviewOpen] = useState(false);
   const [reviewFileRequest, setReviewFileRequest] = useState<{ path: string } | null>(null);
   const [patchAction, setPatchAction] = useState<"undo" | "reapply" | null>(null);
@@ -60,6 +61,7 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
     setRevertError("");
     setShowAllFiles(false);
     setReviewFileRequest(null);
+    return () => { currentPatchContext.current = null; };
   }, [patchContext]);
 
   /**
@@ -73,7 +75,14 @@ export default function HistoryTurnDiffCard({ diffText, projectWinPath, cwd, dif
       .map((file) => file.path);
     const selectedDiffText = selectHistoryTurnDiffFiles(diffText, paths);
     if (!selectedDiffText.trim()) return;
-    if (filePath && operation === "undo" && !window.confirm(String(t("history:turnDiffUndoFileConfirm", { filename: formatHistoryDiffPath(filePath, pathBase) })))) return;
+    if (filePath && operation === "undo") {
+      const confirmed = await confirmAction({
+        title: t("history:turnDiffUndoFile"),
+        message: t("history:turnDiffUndoFileConfirm", { filename: formatHistoryDiffPath(filePath, pathBase) }),
+        confirmLabel: t("history:turnDiffUndoFile"),
+      });
+      if (!confirmed || currentPatchContext.current !== patchContext) return;
+    }
     const releaseOperation = sharedOperation.acquire();
     if (!releaseOperation) return;
     patchActionLock.current = true;

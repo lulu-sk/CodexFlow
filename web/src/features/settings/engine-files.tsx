@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk)
 
+import { showNotice } from "@/lib/message-dialog";
 import React from "react";
 import { FileCode2, FileText, FolderOpen } from "lucide-react";
 import { useTranslation } from "react-i18next";
@@ -73,13 +74,13 @@ export function EngineFiles({ providerId, roots, onOpenRoot, storage }: EngineFi
       const stat = await window.host.utils.pathExists(path);
       if (!stat.ok) throw new Error(stat.error);
       if (!stat.exists || !stat.isFile) {
-        alert(t(kind === "rule" ? "engineRoots.ruleMissing" : "engineRoots.configMissing", { file: path }));
+        showNotice(t(kind === "rule" ? "engineRoots.ruleMissing" : "engineRoots.configMissing", { file: path }));
         return;
       }
       const result = await window.host.utils.openPathAtPosition(path, { line: 1 });
       if (!result.ok) throw new Error(result.error);
     } catch {
-      alert(t("common:files.cannotOpenPath"));
+      showNotice(t("common:files.cannotOpenPath"));
     }
   }
 
