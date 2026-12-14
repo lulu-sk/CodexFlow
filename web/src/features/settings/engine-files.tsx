@@ -7,15 +7,15 @@ import { FileCode2, FileText, FolderOpen } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { BuiltInSessionProviderId } from "@/lib/providers/builtins";
 import {
+  getDefaultEngineRoot,
   getGlobalConfigFilePath,
   getGlobalRuleFilePath,
   getPathBaseName,
-  joinNativePath,
   normalizeEngineRootPaths,
   trimTrailingPathSeparators,
 } from "@/lib/engine-rules";
 
-export type EngineRoots = { files: string[]; sessions: string[] };
+export type EngineRoots = { files: string[]; sessions: string[]; missingRoot?: string; missingRules: string[] };
 
 /**
  * 规范只读会话根路径列表，保留原始目录语义并去除重复项。
@@ -34,7 +34,7 @@ function normalizeReadOnlySessionRootPaths(recordedPaths: string[]): string[] {
   return out;
 }
 
-/** 从会话位置定位用户文件。尚无会话时也允许打开已有的本机配置目录。 */
+/** 从会话位置定位规则，尚未运行过引擎时只展示默认位置，点击添加才创建。 */
 export async function loadEngineRoots(providerId: BuiltInSessionProviderId): Promise<EngineRoots> {
   let recorded: string[] = [];
   try {
@@ -45,42 +45,64 @@ export async function loadEngineRoots(providerId: BuiltInSessionProviderId): Pro
   const files = normalizeEngineRootPaths(providerId, recorded);
   const sessions = providerId === "antigravity" || providerId === "grok"
     ? normalizeReadOnlySessionRootPaths(recorded) : files;
-  if (files.length) return { files, sessions };
-  try {
-    const home = await window.host.utils.getHomeDir();
-    if (home.ok && home.homeDir) {
-      const root = joinNativePath(home.homeDir, providerId === "antigravity" ? ".gemini" : `.${providerId}`);
+  const result: EngineRoots = { files, sessions, missingRules: [] };
+  if (!files.length) {
+    try {
+      const home = await window.host.utils.getHomeDir();
+      if (!home.ok || !home.homeDir) return result;
+      const root = getDefaultEngineRoot(providerId, home.homeDir);
       const stat = await window.host.utils.pathExists(root, true);
-      if (stat.ok && stat.isDirectory) return { files: [root], sessions };
-    }
-  } catch { /* 没有可用目录时显示空状态 */ }
-  return { files, sessions };
+      if (!stat.ok || stat.isFile) return result;
+      result.files = [root];
+      if (!stat.isDirectory) result.missingRoot = root;
+    } catch { return result; }
+  }
+  await Promise.all(result.files.map(async (root) => {
+    const rule = getGlobalRuleFilePath(providerId, root);
+    try {
+      const stat = await window.host.utils.pathExists(rule);
+      if (stat.ok && !stat.exists) result.missingRules.push(rule);
+    } catch { /* 点击时重新检查，探测失败不影响配置入口 */ }
+  }));
+  return result;
 }
 
 type EngineFilesProps = {
   providerId: BuiltInSessionProviderId;
   roots?: EngineRoots;
   onOpenRoot: (path: string) => void;
+  onRuleCreated: (path: string) => void;
   storage?: boolean;
 };
 
 /** 引擎页列出引擎根目录，存储页列出会话目录；两处都提供同一组规则与配置入口。 */
-export function EngineFiles({ providerId, roots, onOpenRoot, storage }: EngineFilesProps) {
+export function EngineFiles({ providerId, roots, onOpenRoot, onRuleCreated, storage }: EngineFilesProps) {
   const { t } = useTranslation(["settings", "common"]);
+  const [opening, setOpening] = React.useState("");
 
-  /** 仅打开已有文件，优先使用用户选定的编辑器，失败时由主进程回退到系统关联。 */
-  async function editFile(path: string, kind: "rule" | "config") {
+  /** 仅允许补建规则文件，配置文件由引擎生成。 */
+  async function editFile(path: string, ruleRoot?: string) {
+    setOpening(path);
     try {
       const stat = await window.host.utils.pathExists(path);
       if (!stat.ok) throw new Error(stat.error);
-      if (!stat.exists || !stat.isFile) {
-        showNotice(t(kind === "rule" ? "engineRoots.ruleMissing" : "engineRoots.configMissing", { file: path }));
+      if (!stat.exists && ruleRoot) {
+        const created = await window.host.settings.createGlobalRule({ providerId, root: ruleRoot });
+        if (!created.ok) {
+          showNotice(t("engineRoots.createFailed", { file: path }));
+          return;
+        }
+      } else if (!stat.isFile) {
+        showNotice(ruleRoot ? t("common:files.cannotOpenPath") : t("engineRoots.configMissing", { file: path }));
         return;
       }
+      if (ruleRoot && roots?.missingRules.includes(path)) onRuleCreated(path);
       const result = await window.host.utils.openPathAtPosition(path, { line: 1 });
       if (!result.ok) showNotice(t(result.editorUnavailable ? "ideOpen.failed" : "common:files.cannotOpenPath"));
     } catch {
       showNotice(t("common:files.cannotOpenPath"));
+    } finally {
+      setOpening((current) => current === path ? "" : current);
     }
   }
 
@@ -90,12 +112,12 @@ export function EngineFiles({ providerId, roots, onOpenRoot, storage }: EngineFi
     const config = getGlobalConfigFilePath(providerId, root);
     return (
       <div key={`files:${root}`} className="settings-file-actions">
-        <button type="button" disabled={!root} title={root ? rule : undefined} onClick={() => void editFile(rule, "rule")}>
+        <button type="button" disabled={!root || opening === rule} title={root ? rule : undefined} onClick={() => void editFile(rule, root)}>
           <FileText className="h-4 w-4 shrink-0" />
-          <span className="truncate">{t("engineRoots.actions.editRule")}</span>
+          <span className="truncate">{t(roots?.missingRules.includes(rule) ? "engineRoots.actions.addRule" : "engineRoots.actions.editRule")}</span>
           <span className="ml-auto shrink-0 pl-2 font-mono">{getPathBaseName(rule)}</span>
         </button>
-        <button type="button" disabled={!root} title={root ? config : undefined} onClick={() => void editFile(config, "config")}>
+        <button type="button" disabled={!root || opening === config} title={root ? config : undefined} onClick={() => void editFile(config)}>
           <FileCode2 className="h-4 w-4 shrink-0" />
           <span className="truncate">{t("engineRoots.actions.editConfig")}</span>
           <span className="ml-auto shrink-0 pl-2 font-mono">{getPathBaseName(config)}</span>
@@ -132,7 +154,7 @@ export function EngineFiles({ providerId, roots, onOpenRoot, storage }: EngineFi
       {!dirs.length && <p>{emptyText}</p>}
       {dirs.map((root) => (
         <React.Fragment key={root}>
-          <button type="button" className="settings-file-path" title={t("engineRoots.actions.openRoot") + " · " + root} onClick={() => onOpenRoot(root)}>
+          <button type="button" className="settings-file-path" disabled={roots.missingRoot === root} title={t("engineRoots.actions.openRoot") + " · " + root} onClick={() => onOpenRoot(root)}>
             <FolderOpen className="h-4 w-4 shrink-0" />
             <span className="sr-only">{t("engineRoots.actions.openRoot")}</span>
             <span className="break-all font-mono">{root}</span>

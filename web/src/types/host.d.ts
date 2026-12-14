@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import type { TerminalThemeId } from "./terminal-theme";
+import type { BuiltInSessionProviderId } from "../../../electron/providers/engineRules";
 import type { ScheduledMessage, ScheduledMessageInput, ScheduledMessageResult } from "../../../electron/scheduledMessages";
 import type { UpdateReply, UpdateSnapshot } from "../../../electron/update/types";
 export type { ScheduledMessage, ScheduledMessageInput, ScheduledMessageRepeatEnd } from "../../../electron/scheduledMessages";
@@ -947,7 +948,8 @@ export interface SettingsAPI {
   resolveRuntimeEnv?(args: { terminal?: TerminalMode; distro?: string }): Promise<{ ok: boolean; terminal?: TerminalMode; distro?: string; changed?: boolean; reason?: string; availableDistros?: string[]; error?: string }>;
   checkRuntimeCli?(args: { terminal?: TerminalMode; distro?: string; startupCmd?: string }): Promise<{ ok: boolean; cli?: string; terminal?: TerminalMode; distro?: string; reason?: string; error?: string }>;
   codexRoots(): Promise<string[]>;
-  sessionRoots?(args: { providerId: "codex" | "claude" | "gemini" | "antigravity" | "grok" }): Promise<string[]>;
+  createGlobalRule(args: { providerId: BuiltInSessionProviderId; root: string }): Promise<{ ok: boolean; error?: string }>;
+  sessionRoots?(args: { providerId: BuiltInSessionProviderId }): Promise<string[]>;
 }
 
 export interface OnboardingAPI {

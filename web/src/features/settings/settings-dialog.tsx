@@ -845,9 +845,20 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
   }, [open, activeSection, providerEditingId]);
 
-  /**
-   * 在系统文件管理器中打开给定路径（失败则给出统一提示）。
-   */
+  /** Gemini 和 Antigravity 可共用一份规则，创建后同步更新两个入口。 */
+  const handleRuleCreated = useCallback((file: string) => {
+    setEngineRoots((current) => {
+      const updated = { ...current };
+      for (const id of SESSION_PROVIDERS) {
+        const roots = current[id];
+        if (roots?.missingRules.includes(file))
+          updated[id] = { ...roots, missingRoot: undefined, missingRules: roots.missingRules.filter((rule) => rule !== file) };
+      }
+      return updated;
+    });
+  }, []);
+
+  /** 在系统文件管理器中打开给定路径，失败时给出统一提示。 */
   const openPathInSystem = useCallback(async (targetPath: string) => {
     const p = String(targetPath || "").trim();
     if (!p) return false;
@@ -1684,7 +1695,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </div>
 
                 {isBuiltInSessionProviderId(providerEditingId) && (
-                  <EngineFiles providerId={providerEditingId} roots={engineRoots[providerEditingId]} onOpenRoot={openPathInSystem} />
+                  <EngineFiles providerId={providerEditingId} roots={engineRoots[providerEditingId]} onOpenRoot={openPathInSystem} onRuleCreated={handleRuleCreated} />
                 )}
 
                 <div className="settings-engine-fields mt-3 grid gap-3">
@@ -2547,7 +2558,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     {SESSION_PROVIDERS.map((provider) => (
                       <section key={provider} className="space-y-1">
                         <h4 className="text-sm font-medium">{t(`providers:items.${provider}`)}</h4>
-                        <EngineFiles providerId={provider} roots={engineRoots[provider]} onOpenRoot={openPathInSystem} storage />
+                        <EngineFiles providerId={provider} roots={engineRoots[provider]} onOpenRoot={openPathInSystem} onRuleCreated={handleRuleCreated} storage />
                       </section>
                     ))}
                   </div>
@@ -2766,6 +2777,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     orphanedSubagentRunning,
     orphanedSubagentScanning,
     engineRoots,
+    handleRuleCreated,
     openPathInSystem,
     // 字体与显示相关依赖，确保“显示所有字体”等交互即时生效
     installedFonts,

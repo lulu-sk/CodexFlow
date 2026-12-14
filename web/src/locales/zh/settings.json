@@ -458,13 +458,14 @@
   "engineRoots": {
     "actions": {
       "editConfig": "编辑配置",
+      "addRule": "添加并编辑全局规则",
       "editRule": "编辑全局规则",
       "openRoot": "打开根目录"
     },
     "empty": "未找到引擎目录。首次运行引擎后，请重新打开设置。",
     "sharedHint": "Gemini 和 Antigravity 默认共用 GEMINI.md，各自使用独立的 settings.json。",
     "grokHint": "Grok 也可能读取 CLAUDE.md。如需修改这份规则，请切换到 Claude。",
-    "ruleMissing": "未找到规则文件 {file}。可在对应目录中手动创建。",
+    "createFailed": "无法创建规则文件 {file}。请检查目录和写入权限。",
     "configMissing": "未找到配置文件 {file}。首次运行引擎后再试。"
   },
   "codexRoots": {

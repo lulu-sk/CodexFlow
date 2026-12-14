@@ -6,6 +6,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 
 import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
+type BuiltInSessionProviderId = import("./providers/engineRules").BuiltInSessionProviderId;
 type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
@@ -818,7 +819,8 @@ contextBridge.exposeInMainWorld('host', {
       if (res && res.ok && Array.isArray(res.roots)) return res.roots as string[];
       return [] as string[];
     },
-    sessionRoots: async (args: { providerId: "codex" | "claude" | "gemini" | "antigravity" | "grok" }) => {
+    createGlobalRule: (args: { providerId: BuiltInSessionProviderId; root: string }) => ipcRenderer.invoke("settings.createGlobalRule", args),
+    sessionRoots: async (args: { providerId: BuiltInSessionProviderId }) => {
       const res = await ipcRenderer.invoke('settings.sessionRoots', args);
       if (res && res.ok && Array.isArray(res.roots)) return res.roots as string[];
       return [] as string[];
