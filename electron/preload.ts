@@ -164,13 +164,6 @@ function ensurePtyExitDispatcher(): void {
 }
 
 /**
- * 从主进程继承的本次启动 bootId。
- * - 主进程在启动时写入 `process.env.CODEXFLOW_APP_BOOT_ID`
- * - preload 在每次 document load/reload 时都会重新执行，因此必须读取一个“跨 reload 稳定”的值
- */
-const APP_BOOT_ID = String(process.env.CODEXFLOW_APP_BOOT_ID || "");
-
-/**
  * 从 preload 启动参数中读取窗口级上下文。
  */
 function readArgValue(prefix: string): string {
@@ -182,6 +175,7 @@ function readArgValue(prefix: string): string {
   }
 }
 
+const APP_BOOT_ID = readArgValue("--codexflow-app-boot-id=");
 const APP_WINDOW_ID = readArgValue("--codexflow-app-window-id=");
 const APP_WINDOW_MODE = readArgValue("--codexflow-app-window-mode=").toLowerCase() === "detached-tab"
   ? "detached-tab"
@@ -1126,6 +1120,8 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , images: {
+    /** 仅通知主进程保留草稿正在使用的图片。 */
+    retainDrafts: (paths: string[]) => ipcRenderer.send("images.retainDrafts", paths),
     saveDataURL: async (args: { dataURL: string; projectWinRoot?: string; projectWslRoot?: string; projectName?: string; ext?: string; prefix?: string; providerId?: string; runtimeEnv?: TerminalMode; distro?: string }) => {
       return await ipcRenderer.invoke('images.saveDataURL', args);
     },

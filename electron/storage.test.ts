@@ -29,6 +29,9 @@ describe("普通清缓存保护用户状态", () => {
       fs.writeFileSync(path.join(userDataDir, name), `fixture:${name}`, "utf8");
     fs.mkdirSync(path.join(userDataDir, "Local Storage"));
     fs.writeFileSync(path.join(userDataDir, "Local Storage", "fixture"), "隐藏与创建面板记录", "utf8");
+    const image = path.join(userDataDir, "assets", "project", "draft.png");
+    fs.mkdirSync(path.dirname(image), { recursive: true });
+    fs.writeFileSync(image, "草稿图片", "utf8");
     fs.mkdirSync(path.join(userDataDir, "Cache"));
     fs.writeFileSync(path.join(userDataDir, "Cache", "fixture"), "cache", "utf8");
 
@@ -37,6 +40,7 @@ describe("普通清缓存保护用户状态", () => {
     for (const name of names)
       expect(fs.readFileSync(path.join(userDataDir, name), "utf8")).toBe(`fixture:${name}`);
     expect(fs.readFileSync(path.join(userDataDir, "Local Storage", "fixture"), "utf8")).toBe("隐藏与创建面板记录");
+    expect(fs.readFileSync(image, "utf8")).toBe("草稿图片");
     expect(fs.existsSync(path.join(userDataDir, "settings.json"))).toBe(preserveSettings);
     expect(fs.existsSync(path.join(userDataDir, "Cache"))).toBe(false);
     expect(fs.existsSync(path.join(userDataDir, "history.index.v1.json"))).toBe(false);

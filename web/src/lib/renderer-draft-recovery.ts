@@ -5,12 +5,12 @@
  * 渲染进程草稿恢复快照。
  *
  * 设计目标
- * - 仅服务于“同一主进程生命周期内”的 reload / HMR / 崩溃后自动刷新恢复；
- * - 保存 Tab 输入草稿、附件 chips，以及 worktree 创建面板的完整运行态草稿；
- * - 通过 bootId 避免跨应用重启误恢复已失效的临时图片与会话状态。
+ * - 刷新时按原标签恢复输入及创建工作区的面板状态。
+ * - 重启后按项目手动取回终端和各类引擎的输入框草稿，不重建终端。
  */
 
-const RENDERER_DRAFT_RECOVERY_STORAGE_KEY = "codexflow.rendererDraftRecovery.v1";
+export const RENDERER_DRAFT_RECOVERY_STORAGE_KEY = "codexflow.rendererDraftRecovery.v1";
+export const SAVED_INPUTS_KEY = "codexflow.savedInputs.v1";
 const RENDERER_DRAFT_RECOVERY_VERSION = 1 as const;
 const RENDERER_DRAFT_RECOVERY_MAX_TEXT_LENGTH = 1_200_000;
 
@@ -51,7 +51,12 @@ export type RestoredRecoveryPathChip = PersistedRecoveryPathChip & {
 export type PersistedRecoveryTabInput = {
   draft: string;
   chips: PersistedRecoveryPathChip[];
+  projectId?: string;
+  projectPath?: string;
+  tabName?: string;
 };
+
+export type SavedInput = PersistedRecoveryTabInput & { id: string; savedAt: number };
 
 export type PersistedRecoveryWorktreeCreateDraft = {
   baseBranch: string;
@@ -241,6 +246,9 @@ function normalizeRecoveryTabInput(value: unknown): PersistedRecoveryTabInput {
   return {
     draft: String(obj.draft ?? ""),
     chips: normalizeRecoveryPathChips(obj.chips),
+    projectId: toNonEmptyString(obj.projectId) || undefined,
+    projectPath: toNonEmptyString(obj.projectPath) || undefined,
+    tabName: toNonEmptyString(obj.tabName) || undefined,
   };
 }
 
@@ -292,12 +300,79 @@ function normalizeRecoveryWorktreeCreateDrafts(value: unknown): Record<string, P
   return out;
 }
 
-/**
- * 中文说明：读取渲染进程草稿恢复快照。
- * - 若提供 `currentBootId`，仅接受同一主进程生命周期内写入的快照；
- * - 发现 bootId 不匹配时会主动清理旧数据，避免残留污染后续恢复。
- */
-export function loadRendererDraftRecovery(options?: { currentBootId?: string }): PersistedRendererDraftRecovery | null {
+/** 读取不同启动期间积累的草稿，不按同一项目或同名标签合并。 */
+function readSavedInputs(): SavedInput[] {
+  const raw = getLocalStorageSafe()?.getItem(SAVED_INPUTS_KEY);
+  if (!raw) return [];
+  const items: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  if (!Array.isArray(items)) throw new Error("草稿列表格式无效");
+  return items.flatMap((item) => {
+    const input = normalizeRecoveryTabInput(item);
+    if (!input.projectId || typeof item.id !== "string" || (!input.draft && !input.chips.length)) return [];
+    return [{ ...input, id: item.id, savedAt: Number(item.savedAt) || 0 }];
+  });
+}
+
+/** 读取失败不影响启动，也不允许用空列表覆盖损坏的记录。 */
+export function loadSavedInputs(): SavedInput[] {
+  try { return readSavedInputs(); } catch { return []; }
+}
+
+/** 同一会话可以多次存入，每份内容使用独立编号，避免与退出时的自动保存冲突。 */
+export function createSavedInput(input: PersistedRecoveryTabInput): SavedInput {
+  const value = normalizeRecoveryTabInput(input);
+  if (!value.projectId || (!value.draft.trim() && !value.chips.length)
+    || value.chips.length !== input.chips.length
+    || value.chips.some((chip) => !chip.winPath && !chip.wslPath && !chip.rulePath))
+    throw new Error("暂存内容不完整");
+  return { ...value, id: uid(), savedAt: Date.now() };
+}
+
+/** 写入成功后才更新界面；撤销取回时按原编号放回。 */
+export function addSavedInput(input: SavedInput): SavedInput[] {
+  const existing = readSavedInputs();
+  if (existing.some((item) => item.id === input.id)) return existing;
+  const next = [input, ...existing];
+  window.localStorage.setItem(SAVED_INPUTS_KEY, JSON.stringify(next));
+  return next;
+}
+
+/** 取回或删除单份草稿时保留其他窗口尚未取回的内容。 */
+export function removeSavedInput(id: string): SavedInput[] {
+  const remaining = readSavedInputs().filter((item) => item.id !== id);
+  if (remaining.length) window.localStorage.setItem(SAVED_INPUTS_KEY, JSON.stringify(remaining));
+  else window.localStorage.removeItem(SAVED_INPUTS_KEY);
+  return remaining;
+}
+
+/** 重启后先转存有项目归属的输入，旧标签和运行态信息不会带入新进程。 */
+function archiveTabInputs(ls: Storage, snapshot: Record<string, unknown>): void {
+  const savedAt = Number(snapshot.savedAt) || Date.now();
+  const inputs = Object.entries(normalizeRecoveryTabInputs(snapshot.tabInputsByTab))
+    .filter(([, input]) => input.projectId && (input.draft || input.chips.length))
+    .map(([id, input]) => ({ ...input, id, savedAt }));
+  if (inputs.length) {
+    const byId = new Map([...inputs, ...readSavedInputs()].map((item) => [item.id, item]));
+    const text = JSON.stringify([...byId.values()]);
+    try {
+      ls.setItem(SAVED_INPUTS_KEY, text);
+    } catch (error) {
+      // 配额可能只够保存一份。释放旧快照后再转存，失败则退回原记录。
+      const original = ls.getItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY);
+      if (!original || !(error instanceof DOMException) || error.name !== "QuotaExceededError") throw error;
+      ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY);
+      try { ls.setItem(SAVED_INPUTS_KEY, text); }
+      catch (retryError) {
+        ls.setItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY, original);
+        throw retryError;
+      }
+    }
+  }
+  ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY);
+}
+
+/** 仅在同一次启动期间自动还原界面。 */
+export function loadRendererDraftRecovery(options?: { currentBootId?: string; onArchiveFailed?: () => void }): PersistedRendererDraftRecovery | null {
   const ls = getLocalStorageSafe();
   if (!ls)
     return null;
@@ -307,7 +382,7 @@ export function loadRendererDraftRecovery(options?: { currentBootId?: string }):
     if (!raw)
       return null;
 
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    const parsed = JSON.parse(raw.replace(/^\uFEFF/, "")) as Record<string, unknown>;
     if (Number(parsed?.version) !== RENDERER_DRAFT_RECOVERY_VERSION) {
       try { ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY); } catch {}
       return null;
@@ -315,11 +390,12 @@ export function loadRendererDraftRecovery(options?: { currentBootId?: string }):
 
     const bootId = toNonEmptyString(parsed?.bootId);
     const currentBootId = toNonEmptyString(options?.currentBootId);
-    if (currentBootId) {
-      if (!bootId || bootId !== currentBootId) {
-        try { ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY); } catch {}
-        return null;
+    if (currentBootId && bootId !== currentBootId) {
+      try { archiveTabInputs(ls, parsed); } catch {
+        console.warn("未能转存上次退出时的草稿");
+        options?.onArchiveFailed?.();
       }
+      return null;
     }
 
     const savedAtValue = Number(parsed?.savedAt);
@@ -341,10 +417,10 @@ export function loadRendererDraftRecovery(options?: { currentBootId?: string }):
  * - 只写入最小稳定字段，避免把 blob/previewUrl 等运行态对象塞进 localStorage；
  * - 当快照为空时自动删除存储项，减少无意义残留。
  */
-export function saveRendererDraftRecovery(snapshot: PersistedRendererDraftRecovery): void {
+export function saveRendererDraftRecovery(snapshot: PersistedRendererDraftRecovery): boolean {
   const ls = getLocalStorageSafe();
   if (!ls)
-    return;
+    return false;
 
   try {
     const payload: PersistedRendererDraftRecovery = {
@@ -359,17 +435,18 @@ export function saveRendererDraftRecovery(snapshot: PersistedRendererDraftRecove
       && Object.keys(payload.worktreeCreateDraftByRepoId).length === 0
     ) {
       ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY);
-      return;
+      return true;
     }
 
     const text = JSON.stringify(payload);
     if (text.length > RENDERER_DRAFT_RECOVERY_MAX_TEXT_LENGTH) {
       try { ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY); } catch {}
-      return;
+      return false;
     }
     ls.setItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY, text);
+    return true;
   } catch {
-    try { ls.removeItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY); } catch {}
+    return false;
   }
 }
 

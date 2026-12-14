@@ -3,6 +3,7 @@
 
 import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "@/lib/providers/ids";
 import { projectPathKey } from "./project-identity";
+import { serializeRecoveryPathChips, type PersistedRecoveryPathChip } from "./renderer-draft-recovery";
 
 /**
  * worktree 创建面板（“从分支创建 worktree”）的轻量持久化。
@@ -18,14 +19,7 @@ const WORKTREE_CREATE_PREFS_VERSION = 1 as const;
 
 export type GitWorktreeProviderId = BuiltInAgentProviderId;
 
-export type PersistedWorktreePromptChip = {
-  chipKind?: "file" | "image" | "rule";
-  winPath?: string;
-  wslPath?: string;
-  fileName?: string;
-  isDir?: boolean;
-  rulePath?: string;
-};
+export type PersistedWorktreePromptChip = PersistedRecoveryPathChip;
 
 export type WorktreeCreatePrefs = {
   baseBranch: string;
@@ -112,27 +106,14 @@ function normalizeStringArray(input: unknown): string[] {
   return out;
 }
 
-/**
- * 中文说明：归一化提示词 chips（仅保留稳定字段）。
- */
-function normalizePromptChips(input: unknown): PersistedWorktreePromptChip[] {
-  const arr = Array.isArray(input) ? input : [];
-  const out: PersistedWorktreePromptChip[] = [];
-  for (const item of arr) {
-    if (!item || typeof item !== "object") continue;
-    const obj = item as any;
-    const winPath = toNonEmptyString(obj.winPath);
-    const wslPath = toNonEmptyString(obj.wslPath);
-    const fileName = toNonEmptyString(obj.fileName);
-    const rulePath = toNonEmptyString(obj.rulePath);
-    const chipKindRaw = toNonEmptyString(obj.chipKind);
-    const chipKind = (chipKindRaw === "file" || chipKindRaw === "image" || chipKindRaw === "rule") ? (chipKindRaw as any) : undefined;
-    const isDir = typeof obj.isDir === "boolean" ? obj.isDir : undefined;
-    // 至少要有一个可定位的字段，否则丢弃
-    if (!winPath && !wslPath && !fileName && !rulePath) continue;
-    out.push({ chipKind, winPath: winPath || undefined, wslPath: wslPath || undefined, fileName: fileName || undefined, isDir, rulePath: rulePath || undefined });
-  }
-  return out;
+/** 收集所有项目仍在使用的附件，避免只保护本次打开过的创建面板。 */
+export function worktreePromptImagePaths(editing: ReadonlySet<string> = new Set()): string[] {
+  const ls = getLocalStorageSafe();
+  if (!ls) return [];
+  return Object.entries(readPrefsRoot(ls).byRepoProjectId)
+    .flatMap(([id, prefs]) => editing.has(id) ? [] : normalizePrefs(prefs).promptChips)
+    .filter((chip) => chip.fromPaste || chip.chipKind === "image" || chip.type?.startsWith("image/"))
+    .map((chip) => chip.winPath || "").filter(Boolean);
 }
 
 /**
@@ -146,7 +127,7 @@ function normalizePrefs(input: unknown): WorktreeCreatePrefs {
     baseBranch: toNonEmptyString(obj.baseBranch),
     remarkBaseName: toNonEmptyString(obj.remarkBaseName),
     selectedChildWorktreeIds: normalizeStringArray(obj.selectedChildWorktreeIds),
-    promptChips: normalizePromptChips(obj.promptChips),
+    promptChips: serializeRecoveryPathChips(obj.promptChips),
     promptDraft: String(obj.promptDraft ?? ""),
     useYolo: typeof obj.useYolo === "boolean" ? obj.useYolo : true,
     useMultipleModels: typeof obj.useMultipleModels === "boolean" ? obj.useMultipleModels : false,
@@ -222,17 +203,21 @@ export function reconcileWorktreeCreatePrefs(
 /**
  * 中文说明：写入指定 repoProjectId 的 worktree 创建面板偏好（覆盖保存）。
  */
-export function saveWorktreeCreatePrefs(repoProjectId: string, prefs: WorktreeCreatePrefs): void {
+export function saveWorktreeCreatePrefs(repoProjectId: string, prefs: WorktreeCreatePrefs): boolean {
   const repoId = toNonEmptyString(repoProjectId);
-  if (!repoId) return;
+  if (!repoId) return false;
   const ls = getLocalStorageSafe();
-  if (!ls) return;
+  if (!ls) return false;
   try {
     const root = readPrefsRoot(ls);
     root.byRepoProjectId = { ...(root.byRepoProjectId || {}), [repoId]: normalizePrefs(prefs) };
     root.savedAt = Date.now();
     ls.setItem(WORKTREE_CREATE_PREFS_STORAGE_KEY, JSON.stringify(root));
-  } catch (error) { console.warn("worktree prefs save failed", error); }
+    return true;
+  } catch (error) {
+    console.warn("工作区创建偏好保存失败", error);
+    return false;
+  }
 }
 
 /**

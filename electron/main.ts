@@ -3,6 +3,7 @@
 
 import { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, screen, session, nativeTheme, nativeImage, powerMonitor } from 'electron';
 import os from 'node:os';
+import { randomUUID } from 'node:crypto';
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -90,6 +91,7 @@ import i18n from "./i18n";
 import wsl from "./wsl";
 import fileIndex from "./fileIndex";
 import images from "./images";
+import { cleanupPreviousImages } from "./draftImages";
 import { historyImageTransport, isHistoryImageReference } from "./history-image-transport";
 import { normalizePathOpenCandidate } from "./pathOpen";
 import { installInputContextMenu } from "./contextMenu";
@@ -305,15 +307,9 @@ function startCodexStateRepairOnce(reason: string): void {
  * - 同一主进程生命周期内的渲染 reload/HMR（PTY 仍存活，可安全恢复 tabId->ptyId 绑定）
  * - 应用重启（PTY 已销毁，若继续恢复会导致“残留无效控制台”）
  *
- * 实现方式：写入环境变量，供 preload 同步读取并暴露给渲染层。
+ * 每次主进程独立生成，随窗口参数传递，避免重启或子进程继承旧值。
  */
-const CODEXFLOW_APP_BOOT_ID = String(process.env.CODEXFLOW_APP_BOOT_ID || "").trim()
-  || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
-try {
-  if (!String(process.env.CODEXFLOW_APP_BOOT_ID || "").trim()) {
-    process.env.CODEXFLOW_APP_BOOT_ID = CODEXFLOW_APP_BOOT_ID;
-  }
-} catch {}
+const CODEXFLOW_APP_BOOT_ID = randomUUID();
 
 let mainWindow: BrowserWindow | null = null;
 let DIAG = false;
@@ -1257,6 +1253,8 @@ const worktreeCreateTasks = new WorktreeCreateTaskManager();
 const worktreeRecycleTasks = new WorktreeRecycleTaskManager();
 // 会话期粘贴图片（保存后的 Windows 路径），用于退出时统一清理
 const sessionPastedImages = new Set<string>();
+let draftImagePaths: Set<string> | undefined;
+const imagesBootTime = Date.now();
 const codexBridges = new Map<string, CodexBridge>();
 
 // 注册“退出确认”渲染进程回包 IPC（用于自定义 UI 风格的确认弹窗）
@@ -1705,10 +1703,11 @@ function disposeCodexBridges() {
   }
 }
 
-async function cleanupPastedImages() {
+/** 只删除应用生成且没有未发送草稿引用的图片。 */
+async function cleanupPastedImages(purge = false) {
   try {
-    if (sessionPastedImages.size === 0) return;
-    const toTrash = Array.from(sessionPastedImages);
+    if (!purge && !draftImagePaths) return;
+    const toTrash = Array.from(sessionPastedImages).filter((file) => purge || !draftImagePaths?.has(file));
     sessionPastedImages.clear();
     for (const p of toTrash) {
       try {
@@ -1721,21 +1720,15 @@ async function cleanupPastedImages() {
   } catch {}
 }
 
-/**
- * 中文说明：启动时清理上一次会话遗留的粘贴临时图片目录。
- * - 兜底：处理崩溃/强制结束进程导致退出清理未执行的情况；
- * - 仅清理 userData/assets（该目录当前仅用于粘贴图片的临时缓存）。
- */
-async function cleanupPastedImagesFromPreviousSessionOnBoot(): Promise<void> {
-  try {
-    const userData = app.getPath("userData");
-    if (!userData) return;
-    const assetsRoot = path.join(userData, "assets");
-    if (!assetsRoot) return;
-    if (!fs.existsSync(assetsRoot)) return;
-    await fsp.rm(assetsRoot, { recursive: true, force: true });
-  } catch {}
-}
+// 渲染层只能声明保留项。等待首次读取草稿，避免启动时误删仍被引用的图片。
+ipcMain.on("images.retainDrafts", (event, paths: unknown) => {
+  if (event.sender !== mainWindow?.webContents || !Array.isArray(paths) || paths.length > 20000
+    || !paths.every((p) => typeof p === "string" && p.length <= 32767 && path.isAbsolute(p))) return;
+  const first = !draftImagePaths;
+  draftImagePaths = new Set(paths);
+  if (first)
+    void cleanupPreviousImages(path.join(app.getPath("userData"), "assets"), draftImagePaths, imagesBootTime);
+});
 
 function resolveCodexBridgeTarget(): CodexBridgeDescriptor {
   return deriveCodexBridgeDescriptor(settings.getSettings());
@@ -2611,6 +2604,7 @@ function createWindow(options?: CreateWindowOptions): void {
       preload: path.join(__dirname, 'preload.js'),
       backgroundThrottling: false,
       additionalArguments: [
+        `--codexflow-app-boot-id=${CODEXFLOW_APP_BOOT_ID}`,
         `--codexflow-app-window-id=${windowId}`,
         `--codexflow-app-window-mode=${windowMode}`,
       ],
@@ -3133,8 +3127,6 @@ if (!gotLock) {
     try { setupAppMenu(); } catch {}
     // 尽早预读持久化历史摘要；不等待结果，避免延迟窗口创建。
     void ensureHistoryIndexLoaded().catch(() => undefined);
-    // 启动时清理上一次会话遗留的粘贴临时图片（崩溃/强杀兜底）
-    try { await cleanupPastedImagesFromPreviousSessionOnBoot(); } catch {}
     try { createWindow(); } catch (e) { if (DIAG) { try { perfLogger.log(`[BOOT] createWindow error: ${String(e)}`); } catch {} } }
     void resumeHistoryDeleteCleanup();
     focusTabFromProtocol(extractProtocolUrl(process.argv));
@@ -3242,7 +3234,6 @@ if (!gotLock) {
     } catch {}
     stopSettingsMaintenance();
     disposeAllPtys();
-    cleanupPastedImages().catch(() => {});
     disposeCodexBridges();
     try { unregisterNotificationIPC({ closeNotifications: true }); } catch {}
     try { stopAntigravityNotificationBridge(); } catch {}
@@ -8441,7 +8432,7 @@ ipcMain.handle('storage.appData.purgeAndQuit', async () => {
   try {
     disposeAllPtys();
     disposeCodexBridges();
-    await cleanupPastedImages();
+    await cleanupPastedImages(true);
     await stopHistoryIndexer();
     const detail = getHistoryDetailService();
     await detail.stop();

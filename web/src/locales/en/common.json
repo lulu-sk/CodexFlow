@@ -49,10 +49,11 @@
     "language_zh": "简体中文"
   },
   "quitConfirm": {
-    "title": "Confirm exit",
+    "title": "Quit CodexFlow?",
     "badge": "Sessions: {count}",
-    "message": "There are still {count} terminal session(s) running. Quit anyway?",
-    "detail": "Quitting will close all running terminal sessions.",
+    "draftFailed": "Some input wasn’t saved. Cancel and copy anything you want to keep.",
+    "message": "Open sessions ({count}) will stop and won’t reopen automatically.",
+    "detail": "Unsent input is saved automatically. Open a new session in the same project and select Drafts at the top right of the input box.",
     "quit": "Quit"
   },
   "files": {

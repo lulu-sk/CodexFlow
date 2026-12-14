@@ -1,18 +1,25 @@
 // @vitest-environment jsdom
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
+  addSavedInput,
   clearRendererDraftRecovery,
+  createSavedInput,
   loadRendererDraftRecovery,
+  loadSavedInputs,
+  SAVED_INPUTS_KEY,
+  removeSavedInput,
   restoreRecoveryPathChips,
   saveRendererDraftRecovery,
   serializeRecoveryPathChips,
 } from "./renderer-draft-recovery";
+import { loadConsoleSession, saveConsoleSession } from "./console-session";
 
 const RENDERER_DRAFT_RECOVERY_STORAGE_KEY = "codexflow.rendererDraftRecovery.v1";
 
 describe("renderer-draft-recovery（渲染刷新草稿恢复）", () => {
   afterEach(() => {
+    vi.restoreAllMocks();
     clearRendererDraftRecovery();
     window.localStorage.clear();
   });
@@ -73,6 +80,96 @@ describe("renderer-draft-recovery（渲染刷新草稿恢复）", () => {
       previewUrl: "",
       type: "image/png",
     });
+  });
+
+  it("重启时丢弃旧终端，按项目保留多份图文草稿且取回后不再出现", () => {
+    const base = { version: 1 as const, savedAt: Date.now(), bootId: "old" };
+    saveConsoleSession({ ...base, tabsByProject: { project: [
+      { id: "a", name: "示例", createdAt: 1, providerId: "codex" },
+    ] }, ptyByTab: { a: "dead" } });
+    const chips = [{ fromPaste: true, winPath: "C:\\example\\image.png", type: "image/png" }];
+    saveRendererDraftRecovery({ ...base, worktreeCreateDraftByRepoId: {}, tabInputsByTab: {
+      a: { projectId: "project", tabName: "示例", draft: "上次内容", chips },
+      b: { projectId: "project", tabName: "示例", draft: "", chips },
+      c: { projectId: "second", draft: "另一个项目", chips: [] },
+      legacy: { draft: "缺少项目归属的旧记录", chips: [] },
+    } });
+    expect(loadConsoleSession({ currentBootId: "old" })?.ptyByTab.a).toBe("dead");
+    expect(loadRendererDraftRecovery({ currentBootId: "old" })?.tabInputsByTab.a.draft).toBe("上次内容");
+    expect(loadSavedInputs()).toEqual([]);
+    expect(loadConsoleSession({ currentBootId: "new" })).toBeNull();
+    expect(loadRendererDraftRecovery({ currentBootId: "new" })).toBeNull();
+    expect(loadSavedInputs().map((item) => item.id)).toEqual(["a", "b", "c"]);
+    expect(loadSavedInputs()[0]).toMatchObject({ projectId: "project", draft: "上次内容", chips });
+    removeSavedInput("a");
+    expect(loadRendererDraftRecovery({ currentBootId: "next" })).toBeNull();
+    expect(loadSavedInputs().map((item) => item.id)).toEqual(["b", "c"]);
+  });
+
+  it("同一标签可多次存入，恢复原条目不重复，重启自动暂存不覆盖手动记录", () => {
+    const source = { projectId: "project", tabName: "示例", draft: "文字", chips: [] };
+    const first = createSavedInput(source);
+    const second = createSavedInput({ ...source, draft: "", chips: [{ winPath: "/example/image.png", fromPaste: true }] });
+    addSavedInput(first);
+    addSavedInput(second);
+    expect(addSavedInput(second).map((item) => item.id)).toEqual([second.id, first.id]);
+    removeSavedInput(second.id);
+    addSavedInput(second);
+    saveRendererDraftRecovery({
+      version: 1, savedAt: 1, bootId: "old", tabInputsByTab: { tab: source }, worktreeCreateDraftByRepoId: {},
+    });
+    loadRendererDraftRecovery({ currentBootId: "new" });
+    expect(loadSavedInputs().map((item) => item.id)).toEqual(["tab", second.id, first.id]);
+    expect(loadSavedInputs()[1].chips[0].winPath).toBe("/example/image.png");
+  });
+
+  it("空输入和没有落盘的附件不能存入，空间不足时旧内容保持不变", () => {
+    const input = { projectId: "project", draft: "正文", chips: [] };
+    expect(() => createSavedInput({ ...input, draft: "  " })).toThrow();
+    expect(() => createSavedInput({ ...input, chips: [{ fileName: "image.png" }] })).toThrow();
+    const first = createSavedInput(input);
+    addSavedInput(first);
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(() => { throw new DOMException("空间不足", "QuotaExceededError"); });
+    expect(() => addSavedInput(createSavedInput(input))).toThrow();
+    expect(loadSavedInputs().map((item) => item.id)).toEqual([first.id]);
+  });
+
+  it("本地空间不够同时保存两份时，转存后仍能取回原输入", () => {
+    saveRendererDraftRecovery({
+      version: 1, savedAt: 1, bootId: "old",
+      tabInputsByTab: { a: { projectId: "project", draft: "待取回", chips: [] } },
+      worktreeCreateDraftByRepoId: {},
+    });
+    const save = Storage.prototype.setItem;
+    vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === SAVED_INPUTS_KEY && this.getItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY))
+        throw new DOMException("空间不足", "QuotaExceededError");
+      save.call(this, key, value);
+    });
+    expect(loadRendererDraftRecovery({ currentBootId: "new" })).toBeNull();
+    expect(loadSavedInputs()[0].draft).toBe("待取回");
+  });
+
+  it("转存重试仍失败时保留原图文，空间恢复后再次启动能取回", () => {
+    const input = { projectId: "project", draft: "待取回", chips: [{ winPath: "/example/image.png", fromPaste: true }] };
+    saveRendererDraftRecovery({
+      version: 1, savedAt: 1, bootId: "old",
+      tabInputsByTab: { a: input }, worktreeCreateDraftByRepoId: {},
+    });
+    const original = localStorage.getItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY);
+    const save = Storage.prototype.setItem;
+    const quota = vi.spyOn(Storage.prototype, "setItem").mockImplementation(function (this: Storage, key, value) {
+      if (key === SAVED_INPUTS_KEY) throw new DOMException("空间不足", "QuotaExceededError");
+      save.call(this, key, value);
+    });
+    const onArchiveFailed = vi.fn();
+    vi.spyOn(console, "warn").mockImplementation(() => {});
+    expect(loadRendererDraftRecovery({ currentBootId: "new", onArchiveFailed })).toBeNull();
+    expect(onArchiveFailed).toHaveBeenCalledOnce();
+    expect(localStorage.getItem(RENDERER_DRAFT_RECOVERY_STORAGE_KEY)).toBe(original);
+    quota.mockRestore();
+    loadRendererDraftRecovery({ currentBootId: "next" });
+    expect(loadSavedInputs()).toMatchObject([input]);
   });
 
   it("bootId 不匹配时应拒绝恢复并清理旧快照", () => {
