@@ -15,7 +15,7 @@ vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en", "zh"
 
 it("按栏目探测环境，回显快捷开关，并保留数据与存储各组的操作入口", async () => {
   const storage = {
-    getAppDataInfo: vi.fn().mockResolvedValue({ ok: false }),
+    getAppDataInfo: vi.fn().mockResolvedValue({ ok: true, path: "/profile/data", totalBytes: 0 }),
     listAutoProfiles: vi.fn().mockResolvedValue({ ok: true, items: [] }),
     listWorktreeProfiles: vi.fn().mockResolvedValue({ ok: true, items: [] }),
   };
@@ -37,6 +37,8 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   });
   const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
   const createGlobalRule = vi.fn().mockResolvedValue({ ok: true });
+  const openPath = vi.fn().mockResolvedValue({ ok: false });
+  const reset = vi.fn().mockResolvedValueOnce({ ok: false }).mockResolvedValue({ ok: true });
   const pathExists = vi.fn().mockResolvedValue({ ok: true, exists: true, isFile: true });
   const notice = vi.spyOn(messages, "showNotice").mockImplementation(() => {});
   const listDistros = vi.fn().mockResolvedValue({ ok: true, distros: ["Ubuntu"] });
@@ -45,7 +47,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     .mockResolvedValueOnce({ ok: false, error: "timeout" })
     .mockResolvedValue({ ok: true, available: true, path: "pwsh.exe" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { history, storage, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition } });
+  vi.stubGlobal("host", { history, storage, debug: { reset }, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition, openPath } });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
   values.providers = {
@@ -190,6 +192,13 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(advanced?.open).toBe(false);
     expect(advanced?.textContent).toContain("settings:appData.fullPurge");
     expect(cache.textContent).not.toContain("settings:appData.fullPurge");
+    await clickButton("settings:debug.open", advanced);
+    expect(openPath).toHaveBeenCalledWith("/profile/data/debug.config.jsonc");
+    expect(notice).toHaveBeenLastCalledWith("common:files.cannotOpenPath");
+    await clickButton("settings:debug.reset", advanced);
+    expect(notice).toHaveBeenLastCalledWith("settings:debug.resetFailed");
+    await clickButton("settings:debug.reset", advanced);
+    expect(notice).toHaveBeenLastCalledWith("settings:debug.resetDone");
 
     await clickButton("settings:historyCleanup.scan");
     const results = document.querySelector("[aria-labelledby='settings-empty-sessions-title']");

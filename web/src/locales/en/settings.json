@@ -646,7 +646,9 @@
     "label": "Debug configuration",
     "help": "Manage all debug flags in a single JSONC file.",
     "open": "Open debug.config.jsonc",
-    "reset": "Restore defaults"
+    "reset": "Restore defaults",
+    "resetDone": "Debug settings restored to their defaults.",
+    "resetFailed": "Could not restore debug settings. Check file permissions."
   },
   "footer": {
     "note": "Preview colors instantly. Cancel to revert. Some settings require a restart."

@@ -646,7 +646,9 @@
     "label": "调试配置",
     "help": "在单一 JSONC 文件中集中管理全部调试开关。",
     "open": "打开 debug.config.jsonc",
-    "reset": "恢复默认"
+    "reset": "恢复默认",
+    "resetDone": "调试配置已恢复默认值。",
+    "resetFailed": "无法恢复调试配置，请检查文件写入权限。"
   },
   "footer": {
     "note": "配色可即时预览，取消可还原。部分设置需重启生效。"
