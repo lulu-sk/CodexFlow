@@ -417,7 +417,7 @@
       "switching": "Switching…",
       "delete": "Delete",
       "deleting": "Deleting…",
-      "deleteConfirm": "Delete this backup?\n\n{label}",
+      "deleteConfirm": "Delete this account backup?",
       "deleteSuccess": "Backup deleted",
       "deleteFailed": "Delete failed",
       "empty": "No backups yet",

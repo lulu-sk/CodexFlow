@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 // Git 工作台交互模型借鉴参考实现的 Apache-2.0 源码语义，并按本项目 React/TypeScript 架构重写。
 
+import { confirmAction } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import i18next from "i18next";
 import { useTranslation } from "react-i18next";
@@ -7835,14 +7836,17 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   /**
    * 在 interactive rebase 草稿已修改时确认是否放弃，避免误关对话框丢失当前排序与动作编辑。
    */
-  const requestCloseInteractiveRebaseDialog = useCallback((): void => {
+  const requestCloseInteractiveRebaseDialog = useCallback(async () => {
     if (!interactiveRebaseDialogState || interactiveRebaseDialogState.submitting) return;
     if (hasInteractiveRebaseDraftChanges(interactiveRebaseDialogState.plan.entries || [], interactiveRebaseDialogState.entries)) {
-      const confirmed = window.confirm(gt("dialogs.interactiveRebase.discardChangesConfirm", "当前交互式变基计划已修改，确定放弃这些更改吗？"));
+      const confirmed = await confirmAction({
+        title: gt("dialogs.interactiveRebase.discardChangesConfirm", "放弃对变基计划的更改吗？"),
+        confirmLabel: t("common:discard"),
+      });
       if (!confirmed) return;
     }
     closeInteractiveRebaseDialog();
-  }, [closeInteractiveRebaseDialog, interactiveRebaseDialogState]);
+  }, [closeInteractiveRebaseDialog, gt, interactiveRebaseDialogState, t]);
 
   /**
    * 读取 interactive rebase 计划并打开应用内编辑器，替换旧的终端确认流程。
@@ -9974,12 +9978,17 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const submitPushDialogAsync = useCallback(async (forceWithLease: boolean): Promise<void> => {
     if (!repoRoot || pushDialogLoading || pushDialogSubmitting || !pushPreview?.expectedTarget) return;
     if (!forceWithLease && !pushPreview.canPush && pushPreview.remoteState !== "diverged") return;
-    if (forceWithLease && (!pushPreview.canForcePush || !window.confirm(gt(
-      "workbench.misc.push.confirmForceWithLease",
-      "确定按当前预览强制推送吗？这可能覆盖远端独有的 {{count}} 个提交。",
-      { count: pushPreview.remoteCommitCount ?? 0 },
-    )))) return;
     const requestId = pushPreviewRequestSeqRef.current;
+    if (forceWithLease) {
+      if (!pushPreview.canForcePush) return;
+      const confirmed = await confirmAction({
+        title: gt("workbench.misc.push.forceWithLease", "强制推送（保留租约保护）"),
+        message: gt("workbench.misc.push.confirmForceWithLease",
+          "这可能覆盖远端独有的 {{count}} 个提交。", { count: pushPreview.remoteCommitCount ?? 0 }),
+        confirmLabel: gt("workbench.misc.push.forcePush", "强制推送"),
+      });
+      if (!confirmed || requestId !== pushPreviewRequestSeqRef.current) return;
+    }
     setError("");
     setPushDialogSubmitting(true);
     const pushPayload = {

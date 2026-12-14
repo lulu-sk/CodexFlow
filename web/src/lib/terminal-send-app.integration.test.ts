@@ -61,7 +61,7 @@ function createSendHarness(send: () => Promise<boolean>) {
     sendMode: "write_and_enter",
     tm: { sendTextAndEnter: vi.fn(send) },
     TerminalPasteError,
-    setNoticeDialog: vi.fn(),
+    showNotice: vi.fn(),
     t: (key: string) => key,
     chipsByTab,
     draftByTab,
@@ -84,7 +84,7 @@ describe("应用发送入口的失败与并发处理", () => {
     await harness.sendCommand();
     expect(harness.readDraft()).toBe("待发送正文");
     expect(harness.deps.cancelAgentTurnTimer).toHaveBeenCalledWith("example", "paste-failed");
-    expect(harness.deps.setNoticeDialog).toHaveBeenCalled();
+    expect(harness.deps.showNotice).toHaveBeenCalled();
     expect(harness.write).not.toHaveBeenCalled();
     expect(harness.deps.enqueueAutoCommit).not.toHaveBeenCalled();
     expect(harness.deps.pendingCommandSendByTabRef.current.size).toBe(0);
@@ -184,7 +184,7 @@ describe("取消预约后的草稿恢复", () => {
       getInputHistory: () => history,
       recordPathChipsHistoryChange: record,
       inputValuesByTabRef,
-      setNoticeDialog: vi.fn(),
+      showNotice: vi.fn(),
       t: (key: string) => key,
       setDraftByTab: (update: (current: typeof drafts) => typeof drafts) => { drafts = update(drafts); inputValuesByTabRef.current.draftByTab = drafts; },
       setChipsByTab: (update: (current: typeof chips) => typeof chips) => { chips = update(chips); inputValuesByTabRef.current.chipsByTab = chips; },

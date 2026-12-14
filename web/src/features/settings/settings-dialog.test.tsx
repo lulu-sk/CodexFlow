@@ -3,6 +3,7 @@
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import React, { act } from "react";
+import * as messages from "@/lib/message-dialog";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
@@ -35,8 +36,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   });
   const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
   const pathExists = vi.fn().mockResolvedValue({ ok: true, exists: true, isFile: true });
-  const alert = vi.fn();
-  vi.stubGlobal("alert", alert);
+  const notice = vi.spyOn(messages, "showNotice").mockImplementation(() => {});
   const listDistros = vi.fn().mockResolvedValue({ ok: true, distros: ["Ubuntu"] });
   const getHomeDir = vi.fn().mockResolvedValue({ ok: false });
   const detectPwsh = vi.fn()
@@ -133,7 +133,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     pathExists.mockResolvedValueOnce({ ok: true, exists: false });
     await clickButton("engineRoots.actions.editRuleAGENTS.md");
     expect(pathExists).toHaveBeenLastCalledWith("/profile/.grok/AGENTS.md");
-    expect(alert).toHaveBeenCalledWith("engineRoots.ruleMissing");
+    expect(notice).toHaveBeenCalledWith("engineRoots.ruleMissing");
     expect(openPathAtPosition).toHaveBeenCalledTimes(2);
     await clickButton("providers:items.terminal");
     expect(document.body.textContent).not.toContain("engineRoots.actions.editRule");
@@ -195,6 +195,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     for (const probe of Object.values(storage)) expect(probe).toHaveBeenCalledTimes(2);
   } finally {
     await act(async () => root.unmount());
+    notice.mockRestore();
     vi.unstubAllGlobals();
   }
 });

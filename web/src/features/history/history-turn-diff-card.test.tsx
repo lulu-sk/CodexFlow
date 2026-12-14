@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import { act } from "react";
+import * as messages from "@/lib/message-dialog";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import HistoryTurnDiffCard from "./history-turn-diff-card";
@@ -114,12 +115,30 @@ afterEach(() => {
 });
 
 describe("HistoryTurnDiffCard", () => {
+  it("等待用户确认时切换项目，不对原项目执行撤销", async () => {
+    const revertTurnDiff = vi.fn();
+    vi.stubGlobal("host", { history: { revertTurnDiff } });
+    let reply!: (agreed: boolean) => void;
+    vi.spyOn(messages, "confirmAction").mockImplementation(() => new Promise((resolve) => { reply = resolve; }));
+    const mounted = createMountedRoot();
+    try {
+      await act(async () => mounted.root.render(<HistoryTurnDiffCard diffText={TWO_FILE_DIFF} projectWinPath="/example/first" />));
+      const undo = await findFileMenuAction("src/first.ts", "history:turnDiffUndoFile");
+      await act(async () => undo.click());
+      await act(async () => mounted.root.render(<HistoryTurnDiffCard diffText={TWO_FILE_DIFF} projectWinPath="/example/second" />));
+      await act(async () => reply(true));
+      expect(revertTurnDiff).not.toHaveBeenCalled();
+    } finally {
+      mounted.unmount();
+    }
+  });
+
   it.each(["diffText", "projectWinPath", "cwd"] as const)("等待撤销时切换 %s，旧响应不能污染新上下文", async (changedField) => {
     let completeUndo!: (result: { ok: true }) => void;
     const pendingUndo = new Promise<{ ok: true }>((resolve) => { completeUndo = resolve; });
     const revertTurnDiff = vi.fn().mockReturnValueOnce(pendingUndo).mockResolvedValue({ ok: true });
     vi.stubGlobal("host", { history: { revertTurnDiff } });
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(messages, "confirmAction").mockResolvedValue(true);
     const initialProps = {
       diffText: TWO_FILE_DIFF,
       projectWinPath: "C:\\workspace\\project",
@@ -187,7 +206,7 @@ describe("HistoryTurnDiffCard", () => {
   it("单文件撤销和重新应用只发送目标文件，整体撤销跳过已撤销文件", async () => {
     const revertTurnDiff = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("host", { history: { revertTurnDiff } });
-    vi.spyOn(window, "confirm").mockReturnValue(true);
+    vi.spyOn(messages, "confirmAction").mockResolvedValue(true);
     const mounted = await mountActionableDiff(TWO_FILE_DIFF);
     try {
       const undoFirst = await findFileMenuAction("src/first.ts", "history:turnDiffUndoFile");
@@ -218,13 +237,13 @@ describe("HistoryTurnDiffCard", () => {
   it("取消确认或补丁校验失败时不会把目标文件标记为已撤销", async () => {
     const revertTurnDiff = vi.fn().mockResolvedValue({ ok: false, error: "安全校验失败" });
     vi.stubGlobal("host", { history: { revertTurnDiff } });
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const confirm = vi.spyOn(messages, "confirmAction").mockResolvedValue(false);
     const mounted = await mountActionableDiff(TWO_FILE_DIFF);
     try {
       const cancelledUndo = await findFileMenuAction("src/first.ts", "history:turnDiffUndoFile");
       await act(async () => cancelledUndo.click());
       expect(revertTurnDiff).not.toHaveBeenCalled();
-      confirm.mockReturnValue(true);
+      confirm.mockResolvedValue(true);
       const rejectedUndo = await findFileMenuAction("src/first.ts", "history:turnDiffUndoFile");
       await act(async () => rejectedUndo.click());
       expect(revertTurnDiff).toHaveBeenCalledTimes(1);

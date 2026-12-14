@@ -5,6 +5,7 @@ import { createPortal } from "react-dom";
 import { afterEach, describe, expect, it } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { Dialog, DialogContent } from "./dialog";
+import { Button } from "./button";
 
 /**
  * 启用 React 18 的 act 环境标记，避免测试输出告警。
@@ -132,6 +133,21 @@ describe("Dialog（全局 Enter 自动确认）", () => {
     });
 
     expect(confirmed).toBe(1);
+  });
+
+  it("危险主按钮不会被背景回车触发", async () => {
+    let confirmed = 0;
+    const mounted = createMountedRoot();
+    cleanup = mounted.unmount;
+    await act(async () => mounted.root.render(
+      <Dialog open><DialogContent>
+        <Button variant="danger" data-cf-dialog-primary="true" onClick={() => { confirmed += 1; }}>删除</Button>
+      </DialogContent></Dialog>
+    ));
+    const enter = new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true });
+    document.body.dispatchEvent(enter);
+    expect(enter.defaultPrevented).toBe(true);
+    expect(confirmed).toBe(0);
   });
 
   it("弹窗外的文件菜单拥有 Enter 和 Escape，不触发弹窗确认或取消", async () => {

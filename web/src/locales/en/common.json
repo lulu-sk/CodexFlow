@@ -1,6 +1,8 @@
 {
   "ok": "OK",
   "cancel": "Cancel",
+  "delete": "Delete",
+  "discard": "Discard changes",
   "continue": "Continue",
   "save": "Save",
   "saving": "Saving…",

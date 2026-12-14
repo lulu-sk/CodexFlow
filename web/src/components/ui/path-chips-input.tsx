@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { showNotice } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
@@ -1785,13 +1786,13 @@ export default function PathChipsInput({
                       if (isDir) {
                         try {
                           const res: any = await (window as any).host?.utils?.openPath?.(p);
-                          if (!(res && res.ok)) { try { alert(String(t('common:files.cannotOpenPath'))); } catch {} }
-                        } catch { try { alert(String(t('common:files.cannotOpenPath'))); } catch {} }
+                          if (!(res && res.ok)) { showNotice(String(t('common:files.cannotOpenPath'))); }
+                        } catch { showNotice(String(t('common:files.cannotOpenPath'))); }
                       } else {
                         try {
                           const res: any = await (window as any).host?.utils?.showInFolder?.(p);
-                          if (!(res && res.ok)) { try { alert(String(t('history:cannotOpenContaining'))); } catch {} }
-                        } catch { try { alert(String(t('history:cannotOpenContaining'))); } catch {} }
+                          if (!(res && res.ok)) { showNotice(String(t('history:cannotOpenContaining'))); }
+                        } catch { showNotice(String(t('history:cannotOpenContaining'))); }
                       }
                     }
                   } catch {}

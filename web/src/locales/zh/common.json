@@ -1,6 +1,8 @@
 {
   "ok": "确定",
   "cancel": "取消",
+  "delete": "删除",
+  "discard": "放弃更改",
   "continue": "继续",
   "save": "保存",
   "saving": "保存中…",

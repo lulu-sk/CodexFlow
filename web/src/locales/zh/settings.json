@@ -417,7 +417,7 @@
       "switching": "切换中…",
       "delete": "删除",
       "deleting": "删除中…",
-      "deleteConfirm": "确定删除该备份？\n\n{label}",
+      "deleteConfirm": "删除这份账号备份吗？",
       "deleteSuccess": "备份已删除",
       "deleteFailed": "删除失败",
       "empty": "暂无备份",

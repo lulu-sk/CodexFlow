@@ -43,6 +43,12 @@ Thank you for your interest in CodexFlow. Please read this guide to keep contrib
 - IPC: channel names `module.action` or `module:event`; return `{ ok: boolean, ... }` across processes—avoid throwing through IPC.
 - Host API surface: expose the minimum in `preload.ts`, and keep `web/src/types/host.d.ts` in sync.
 
+## Dialogs
+
+- Use `showNotice` for messages and `await confirmAction` for decisions. Both live in `web/src/lib/message-dialog.ts`. Use `Dialog` for forms, progress and multi-select flows. Avoid native browser dialogs in the app and preview.
+- Name the action in the title. Use the body for the target and consequences. Put Cancel on the left and a specific action such as Delete on the right. For destructive actions, use red, focus Cancel and disable automatic confirmation on Enter. Escape, close and backdrop clicks cancel the action.
+- Keep system file pickers and permission prompts. Reserve native messages for startup failures, standalone updater errors and quit requests when the app UI is unavailable. Run `npm run dialogs:check` before committing.
+
 ## Security Rules (must not break)
 
 - Renderer must not access Node APIs directly; all capabilities go through `contextBridge.exposeInMainWorld`.

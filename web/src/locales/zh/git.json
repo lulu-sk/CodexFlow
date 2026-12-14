@@ -409,7 +409,7 @@
           "message": "当前 Git 配置启用了 `rebase.updateRefs`。应用内结果仍会按真实 Git 执行，但相关引用会在变基期间被联动改写。"
         }
       },
-      "discardChangesConfirm": "当前交互式变基计划已修改，确定放弃这些更改吗？",
+      "discardChangesConfirm": "放弃对变基计划的更改吗？",
       "listSeparator": "、",
       "range": {
         "root": "仓库根提交",
@@ -569,7 +569,7 @@
       "prompts": {
         "resolveWithPending": "当前仍有 {{changes}} 个未处理块，其中 {{conflicts}} 个是冲突。继续应用会按当前结果写回文件并执行 git add，是否继续？",
         "acceptSourceWithLabel": "当前结果已经修改。继续将直接整份采用{{label}}并关闭合并器，是否继续？",
-        "discardResult": "将丢弃尚未应用的合并结果，确定继续吗？",
+        "discardResult": "放弃尚未应用的合并结果吗？",
         "staleSnapshot": "冲突内容已变化，请重新读取后再应用",
         "acceptSource": "当前结果已经修改。继续将直接整份采用该侧内容并关闭合并器，是否继续？"
       },
@@ -1400,7 +1400,8 @@
         "deleteTagConfirm": "删除",
         "deleteTagFailed": "删除标签失败",
         "forceWithLease": "强制推送（保留租约保护）",
-        "confirmForceWithLease": "确定按当前预览强制推送吗？这可能覆盖远端独有的 {{count}} 个提交。",
+        "forcePush": "强制推送",
+        "confirmForceWithLease": "这可能覆盖远端独有的 {{count}} 个提交。",
         "protectedForce": "保护分支不允许强制推送",
         "remoteCommits": "远端有 {{count}} 个本地未包含的提交（{{hash}}）。",
         "fetchRequired": "远端有尚未获取的提交。请先获取，再确认推送。",

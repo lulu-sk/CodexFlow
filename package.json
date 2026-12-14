@@ -34,6 +34,7 @@
     "build": "npm run build:electron && npm run build:web && cross-env npm_config_napi_build_version=8 electron-builder",
     "i18n:report": "node scripts/i18n-check.js STRICT=0",
     "i18n:check": "node scripts/i18n-check.js",
+    "dialogs:check": "node scripts/check-dialogs.cjs",
     "prepare": "husky install",
     "pretest": "npm run native:node",
     "test": "npm run typecheck:web && vitest run",

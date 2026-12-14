@@ -1,6 +1,8 @@
 #!/usr/bin/env sh
 . "$(dirname -- "$0")/_/husky.sh"
 
+npm run -s dialogs:check || exit 2
+
 echo "[husky] i18n:check"
 npm run -s i18n:check || {
   echo "\n[i18n] Missing translation keys detected. Commit aborted."

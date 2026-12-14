@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { showNotice } from "@/lib/message-dialog";
 import React, {
   useCallback,
   useEffect,
@@ -468,7 +469,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     if (next === "pwsh") {
       const ok = (pwshAvailable === true) || await detectPwshAvailability();
       if (ok === false) {
-        alert(t("settings:terminalMode.pwshUnavailable"));
+        showNotice(t("settings:terminalMode.pwshUnavailable"));
         updateProviderEnv(providerEditingId, { terminal: "windows" });
         return;
       }
@@ -886,7 +887,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       if (!(res && res.ok)) throw new Error(res?.error || "failed");
       return true;
     } catch {
-      alert(String(t("common:files.cannotOpenPath")));
+      showNotice(String(t("common:files.cannotOpenPath")));
       return false;
     }
   }, [t]);
@@ -2738,7 +2739,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     cleaning: worktreeProfilesCleaning, error: worktreeProfilesError,
                     refresh: refreshWorktreeProfilesInfo, confirm: setWorktreeProfilesConfirmOpen,
                   },
-                ] as const).map(({ key: profileKey, info, loading, cleaning, error, refresh, confirm }, index) => (
+                ] as const).map(({ key: profileKey, info, loading, cleaning, error, refresh, confirm: setConfirmOpen }, index) => (
                   <section key={profileKey} className={cn("space-y-3", index > 0 && "border-t border-[var(--cf-border)] pt-4")}>
                     <div className="space-y-1">
                       <h4 className="text-sm font-semibold">{t(`settings:${profileKey}.label`)}</h4>
@@ -2793,7 +2794,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         size="sm"
                         variant="outline"
                         disabled={loading || cleaning || !info?.items.some((item) => !item.isCurrent)}
-                        onClick={() => confirm(true)}
+                        onClick={() => setConfirmOpen(true)}
                       >
                         {t(`settings:${profileKey}.${cleaning ? "cleaning" : "cleanup"}`)}
                       </Button>

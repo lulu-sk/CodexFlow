@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 
 import React, { act } from "react";
+import * as messages from "@/lib/message-dialog";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { buildConflictMergeMetadata } from "../../../../../electron/git/commitPanel/conflictMergeMetadata";
@@ -370,7 +371,7 @@ describe("ConflictMergeDialog", () => {
 
   it("按 Esc 或刷新不会在未确认时丢弃合并结果", async () => {
     restoreRaf = installSyncRequestAnimationFrame();
-    const confirm = vi.spyOn(window, "confirm").mockReturnValue(false);
+    const confirm = vi.spyOn(messages, "confirmAction").mockResolvedValue(false);
     const onOpenChange = vi.fn();
     const onRefresh = vi.fn();
     const { mounted } = renderConflictMergeDialog({ onOpenChange, onRefresh });
@@ -387,7 +388,7 @@ describe("ConflictMergeDialog", () => {
     expect(onOpenChange).not.toHaveBeenCalled();
     expect(getByTestId<HTMLTextAreaElement>("conflict-merge-editor").value).toBe("theirs\n");
 
-    confirm.mockReturnValue(true);
+    confirm.mockResolvedValue(true);
     await act(async () => {
       document.querySelector<HTMLButtonElement>("button[data-cf-dialog-cancel]")?.click();
     });
@@ -397,7 +398,7 @@ describe("ConflictMergeDialog", () => {
   it("应支持对当前冲突块快速接受右侧，并在部分解决时给出确认", async () => {
     restoreRaf = installSyncRequestAnimationFrame();
     const onResolve = vi.fn();
-    const confirmSpy = vi.spyOn(window, "confirm").mockReturnValueOnce(false).mockReturnValueOnce(true);
+    const confirmSpy = vi.spyOn(messages, "confirmAction").mockResolvedValueOnce(false).mockResolvedValueOnce(true);
     const { mounted } = renderConflictMergeDialog({ onResolve });
     cleanup = mounted.unmount;
 

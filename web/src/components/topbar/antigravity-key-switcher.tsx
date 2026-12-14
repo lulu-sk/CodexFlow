@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { confirmAction } from "@/lib/message-dialog";
 import React, { useEffect, useState, useSyncExternalStore } from "react";
 import { useTranslation } from "react-i18next";
 import { Check, Info, KeyRound, Pencil, Plus, Trash2 } from "lucide-react";
@@ -166,8 +167,8 @@ export const AntigravityKeyManagerDialog: React.FC = () => {
   };
 
   /** 删除前确认，避免误删已保存的 Key。 */
-  const removeProfile = (id: string, name: string) => {
-    if (!window.confirm(String(t("common:antigravityKeys.confirmRemove", { name }))))
+  const removeProfile = async (id: string, name: string) => {
+    if (!await confirmAction({ title: t("common:antigravityKeys.confirmRemove", { name }), confirmLabel: t("common:delete") }))
       return;
     void run(() => window.host.antigravity.keys.remove({ id }));
   };

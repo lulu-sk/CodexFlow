@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { confirmAction } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import type { TFunction } from "i18next";
 import { useTranslation } from "react-i18next";
@@ -126,9 +127,11 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
     if (!canDelete) return;
     const hit = state.items.find((x) => x.id === selectedId);
     const label = hit ? formatBackupLabel(hit, t) : selectedId;
-    const ok = window.confirm(
-      t("settings:codexAccount.switch.deleteConfirm", { label }) as string
-    );
+    const ok = await confirmAction({
+      title: t("settings:codexAccount.switch.deleteConfirm"),
+      message: label,
+      confirmLabel: t("common:delete"),
+    });
     if (!ok) return;
     setFeedback(null);
     setDeleting(true);

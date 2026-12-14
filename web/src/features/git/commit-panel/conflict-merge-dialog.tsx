@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { confirmAction } from "@/lib/message-dialog";
 import React, { useEffect, useMemo, useState } from "react";
 import { useTranslation } from "react-i18next";
 import {
@@ -539,32 +540,36 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
   /**
    * 执行最终应用动作；若仍有未处理块，则先给出一次接近参考实现的部分解决确认。
    */
-  const handleResolve = React.useCallback((): void => {
+  const handleResolve = React.useCallback(async () => {
     if (!viewerState || props.loading || props.saving) return;
     if (unresolvedChangesCount > 0) {
-      const confirmed = typeof window === "undefined" || typeof window.confirm !== "function"
-        ? true
-        : window.confirm(buildConflictMergeResolvePromptMessage({
+      const confirmed = await confirmAction({
+        title: gt("dialogs.conflictMerge.title", "合并"),
+        message: buildConflictMergeResolvePromptMessage({
           unresolvedChanges: unresolvedChangesCount,
           unresolvedConflicts: unresolvedConflictsCount,
-        }, gt));
+        }, gt),
+        confirmLabel: gt("dialogs.conflictMerge.actions.apply", "应用"),
+      });
       if (!confirmed) return;
     }
     props.onResolve(viewerState.resultText);
-  }, [props, unresolvedChangesCount, unresolvedConflictsCount, viewerState]);
+  }, [gt, props, unresolvedChangesCount, unresolvedConflictsCount, viewerState]);
 
   /**
    * 执行底部“接受左侧/接受右侧”动作；若结果区已编辑，则先确认是否直接丢弃当前结果。
    */
-  const handleResolveWithSource = React.useCallback((source: "ours" | "theirs"): void => {
+  const handleResolveWithSource = React.useCallback(async (source: "ours" | "theirs") => {
     if (!viewerState || props.loading || props.saving) return;
     if (viewerState.resultText !== viewerState.initialResultText) {
       const label = source === "ours"
         ? (props.snapshot?.ours.label || gt("dialogs.conflictMerge.sources.oursShort", "左侧"))
         : (props.snapshot?.theirs.label || gt("dialogs.conflictMerge.sources.theirsShort", "右侧"));
-      const confirmed = typeof window === "undefined" || typeof window.confirm !== "function"
-        ? true
-        : window.confirm(buildConflictMergeAcceptSourcePromptMessage(label, gt));
+      const confirmed = await confirmAction({
+        title: buildResolveWithSourceLabel(label, gt),
+        message: buildConflictMergeAcceptSourcePromptMessage(label, gt),
+        confirmLabel: gt("dialogs.conflictMerge.actions.apply", "应用"),
+      });
       if (!confirmed) return;
     }
     props.onResolveWithSource?.(source);
@@ -575,7 +580,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
   }, [gt, props, viewerState]);
 
   /** 关闭或重新加载会丢掉结果与已处理的冲突块。 */
-  const confirmDiscardResult = (): boolean => {
+  const confirmDiscardResult = async (): Promise<boolean> => {
     if (props.saving) return false;
     const changed = viewerState && (
       viewerState.resultText !== viewerState.initialResultText
@@ -584,12 +589,15 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
         return block.resolvedOurs !== initiallyResolved || block.resolvedTheirs !== initiallyResolved;
       })
     );
-    return !changed || window.confirm(gt("dialogs.conflictMerge.prompts.discardResult", "将丢弃尚未应用的合并结果，确定继续吗？"));
+    return !changed || confirmAction({
+      title: gt("dialogs.conflictMerge.prompts.discardResult", "放弃尚未应用的合并结果吗？"),
+      confirmLabel: t("common:discard"),
+    });
   };
 
   /** 统一处理取消按钮、关闭按钮和 Esc。 */
-  const handleOpenChange = (open: boolean): void => {
-    if (open || confirmDiscardResult()) props.onOpenChange(open);
+  const handleOpenChange = async (open: boolean) => {
+    if (open || await confirmDiscardResult()) props.onOpenChange(open);
   };
 
   return (
@@ -719,7 +727,7 @@ export function ConflictMergeDialog(props: ConflictMergeDialogProps): React.Reac
               <Button
                 size="xs"
                 variant="secondary"
-                onClick={() => { if (confirmDiscardResult()) props.onRefresh(); }}
+                onClick={async () => { if (await confirmDiscardResult()) props.onRefresh(); }}
                 disabled={props.loading || props.saving}
                 data-testid="conflict-refresh"
               >

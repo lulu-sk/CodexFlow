@@ -329,12 +329,6 @@ type WorktreeRecycleProgressState = {
   error?: string;
 };
 
-type NoticeDialogState = {
-  open: boolean;
-  title: string;
-  message: string;
-};
-
 const GEMINI_NOTIFY_ENV_KEYS = {
   tabId: "GEMINI_CLI_CODEXFLOW_TAB_ID",
   envLabel: "GEMINI_CLI_CODEXFLOW_ENV_LABEL",
@@ -2343,7 +2337,6 @@ export type {
   GitActionErrorDialogState,
   WorktreeCreateProgressState,
   WorktreeRecycleProgressState,
-  NoticeDialogState,
   MessageContent,
   HistoryMessage,
   HistorySession,
