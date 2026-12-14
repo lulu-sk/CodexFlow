@@ -7,7 +7,9 @@ const MIN_INPUT_HEIGHT = 80;
 const MAX_INPUT_SHARE = 0.7;
 
 /** 每个终端标签独立保留消息输入高度，全屏编辑时暂时隐藏普通输入区。 */
-export function ConsoleInputPanel({ hidden, compact, label, scheduled, children }: {
+export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compact, label, scheduled, children }: {
+  initialHeight?: number;
+  onHeightChange: (height: number | undefined) => void;
   hidden: boolean;
   compact: boolean;
   label: string;
@@ -17,7 +19,7 @@ export function ConsoleInputPanel({ hidden, compact, label, scheduled, children 
   const panelId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const drag = useRef<AbortController>();
-  const [height, setHeight] = useState<number>();
+  const [height, setHeight] = useState(initialHeight);
   const [maxHeight, setMaxHeight] = useState<number>();
   const defaultHeight = compact ? 120 : 140;
   const max = maxHeight ?? defaultHeight;
@@ -45,9 +47,11 @@ export function ConsoleInputPanel({ hidden, compact, label, scheduled, children 
 
   useLayoutEffect(() => () => drag.current?.abort(), [hidden]);
 
-  /** 将拖动和键盘操作限制在当前可用范围。 */
-  function resize(next: number): void {
-    setHeight(Math.max(min, Math.min(max, next)));
+  /** 只记住手动调整的高度，重置后继续跟随当前布局的默认值。 */
+  function resize(next: number | undefined): void {
+    const value = next === undefined ? undefined : Math.max(min, Math.min(max, next));
+    setHeight(value);
+    onHeightChange(value);
   }
 
   if (hidden) return null;
@@ -89,11 +93,11 @@ export function ConsoleInputPanel({ hidden, compact, label, scheduled, children 
           window.addEventListener("pointercancel", track, options);
           window.addEventListener("blur", () => events.abort(), options);
         }}
-        onDoubleClick={() => setHeight(undefined)}
+        onDoubleClick={() => resize(undefined)}
         onKeyDown={(event) => {
           if (event.key === "Enter") {
             event.preventDefault();
-            setHeight(undefined);
+            resize(undefined);
             return;
           }
           if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;

@@ -8530,6 +8530,7 @@ export default function CodexFlowManagerUI() {
   // 附件变化仍驱动资源回收；逐字输入只刷新所属标签。
   const chipsByTab = React.useSyncExternalStore(inputValuesByTabRef.subscribe, () => inputValuesByTabRef.current.chipsByTab);
   const inputHistoryByTabRef = useRef(new Map<string, PathChipsHistory>());
+  const inputHeightByTabRef = useRef(new Map<string, number>());
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
   const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), (task) => {
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
@@ -8865,6 +8866,10 @@ export default function CodexFlowManagerUI() {
       }
     }
     scheduleHydratedPtyBindings(hydrateEntries, "visible-tabs");
+    // 切换项目或历史视图会卸载输入区，只有标签真正关闭时才清除高度。
+    for (const tabId of inputHeightByTabRef.current.keys()) {
+      if (!allTabIds.has(tabId)) inputHeightByTabRef.current.delete(tabId);
+    }
     const orphanTabIds: string[] = [];
     for (const [tabId, ptyId] of Object.entries(ptyByTab)) {
       if (visibleTabIds.has(tabId)) continue;
@@ -14886,6 +14891,11 @@ export default function CodexFlowManagerUI() {
                       </div>
                     ) : null}
                     <ConsoleInputPanel
+                      initialHeight={inputHeightByTabRef.current.get(tab.id)}
+                      onHeightChange={(height) => {
+                        if (height === undefined) inputHeightByTabRef.current.delete(tab.id);
+                        else inputHeightByTabRef.current.set(tab.id, height);
+                      }}
                       hidden={isInputFullscreen}
                       compact={!!tabScheduledTasks.length && !inputStatusBar}
                       label={t("terminal:resizeInput")}
