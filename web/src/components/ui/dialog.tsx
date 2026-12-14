@@ -124,9 +124,17 @@ function handleGlobalDialogKeydown(event: KeyboardEvent) {
       if (event.ctrlKey || event.metaKey || event.altKey) return;
       if (event.shiftKey) return;
       if (shouldSkipEnterAutoConfirm(event.target, topmost)) return;
-      const btn = findDialogPrimaryButton(topmost);
-      // 危险操作必须明确选中按钮，不能靠背景输入框的回车触发。
-      if (topmost.dataset.cfDialogEnterAutoConfirm === "false" || btn?.dataset.cfDanger === "true") {
+      // 明确的键盘操作只能确认指定按钮。检查中或按钮不可用时，绝不退回最后一个按钮。
+      const mode = topmost.dataset.cfDialogEnterAutoConfirm;
+      const btn = mode === "primary"
+        ? topmost.querySelector<HTMLButtonElement>('button[data-cf-dialog-primary="true"]')
+        : findDialogPrimaryButton(topmost);
+      if (mode === "primary" && (event.repeat || !isClickableButton(btn))) {
+        event.preventDefault();
+        event.stopPropagation();
+        return;
+      }
+      if (mode === "false" || (btn?.dataset.cfDanger === "true" && mode !== "primary")) {
         if (!(event.target instanceof Node && topmost.contains(event.target))) {
           event.preventDefault();
           event.stopPropagation();
