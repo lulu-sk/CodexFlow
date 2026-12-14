@@ -1511,5 +1511,6 @@ export const __testing = {
 
 registerHistoryReconcilerRuntimePort({
   hasPendingCodexWork: hasPendingCodexReconcileWork,
+  isInitialSweepComplete: isHistoryInitialSweepComplete,
   requestFastRefresh: (request) => requestHistoryFastRefresh(request),
 });

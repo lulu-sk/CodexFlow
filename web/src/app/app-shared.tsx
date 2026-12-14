@@ -524,6 +524,7 @@ type HistorySession = {
     agentNickname?: string;
     agentRole?: string;
     agentDepth?: number;
+    agentDirKey?: string;
   };
 };
 

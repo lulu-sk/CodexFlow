@@ -18,7 +18,7 @@ import { sha256Hex } from "./agentSessions/shared/crypto";
 import { antigravityDeleteVersion } from "./antigravity/deleteConversation";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
-import { claudeAgentParent, geminiAgentParent, linkAgentSessions } from "./agentSessions/shared/relations";
+import { claudeAgentParent, findClaudeAgentParentFile, geminiAgentParent, inheritAgentProject, linkAgentSessions } from "./agentSessions/shared/relations";
 import { getGeminiRootCandidatesFastAsync } from "./agentSessions/gemini/discovery";
 import { getAntigravityHistoryRootCandidatesAsync, getAntigravityLocalHistoryRoots, isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
 import { getGrokRootCandidatesFastAsync, getGrokSessionVisibility } from "./agentSessions/grok/discovery";
@@ -207,6 +207,7 @@ type HistoryFastRefreshRequest = {
 };
 type HistoryReconcilerRuntimePort = {
   hasPendingCodexWork(): boolean;
+  isInitialSweepComplete(): boolean;
   requestFastRefresh(request: HistoryFastRefreshRequest): void;
 };
 type CodexRelationIndexState = {
@@ -886,6 +887,60 @@ function buildIndexSummary(providerId: ProviderId, filePath: string, details: De
   } as any;
 }
 
+/** 只为子代理补齐项目归属，单条通知不触发全量排序或重读日志。 */
+function groupIndexedAgent(ix: PersistIndex, item: IndexSummary): IndexSummary {
+  if (item.codexRelationship?.kind !== "subagent") return item;
+  if (item.providerId === "codex") {
+    return inheritAgentProject(item, (session) => {
+      const relation = session.codexRelationship;
+      return relation?.kind === "subagent" && relation.parentThreadId
+        ? getCurrentIndexedCodexSummary(ix, relation.parentThreadId) : undefined;
+    });
+  }
+  if (item.providerId === "claude") {
+    const parent = findClaudeAgentParentFile(item.filePath, (file) => ix.files[canonicalKey(file)]?.summary);
+    return parent ? linkAgentSessions([item, parent])[0] : item;
+  }
+  // Grok 的父编号可能只记录在父会话中，其他引擎也需要检查同来源重名。
+  const candidates = [item];
+  for (const key in ix.files) {
+    const { summary } = ix.files[key];
+    if (summary.providerId === item.providerId && summary.filePath !== item.filePath && !summary.geminiContextOnly)
+      candidates.push(summary);
+  }
+  return linkAgentSessions(candidates)[0];
+}
+
+/** 父会话入库、移除或换项目后刷新已有子代理。批量删除只检查一次剩余索引。 */
+function refreshAgentProjects(ix: PersistIndex, changed: IndexSummary[]): void {
+  if (!changed.length || !historyReconcilerRuntimePort?.isInitialSweepComplete()) return;
+  const parents = new Set<string>();
+  let affected = false;
+  for (const item of changed) {
+    if (item.codexRelationship?.childSessionIds?.length) {
+      affected = true;
+      break;
+    }
+    const id = item.providerId === "codex" ? codexIndexId(item)
+      : item.providerId === "claude" ? path.parse(item.filePath).name : item.resumeId;
+    if (id) parents.add(item.providerId + ":" + id);
+  }
+  if (!affected && parents.size) {
+    for (const key in ix.files) {
+      const { summary } = ix.files[key];
+      if (summary.codexRelationship?.kind !== "subagent") continue;
+      const parent = summary.providerId === "claude" ? claudeAgentParent(summary.filePath)
+        : summary.providerId === "codex" ? summary.codexRelationship.parentThreadId : summary.codexRelationship.nativeParentId;
+      if (parent && parents.has(summary.providerId + ":" + parent)) {
+        affected = true;
+        break;
+      }
+    }
+  }
+  if (affected)
+    safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "agent-parent" }, { tag: "indexer", suppressMs: 1000 });
+}
+
 /**
  * 对单个历史文件执行一次增量 upsert，并在必要时推送前端更新。
  */
@@ -929,6 +984,7 @@ async function upsertIndexedFile(
         det.savedAt = Date.now();
         saveIndex(ix);
         saveDetails(det);
+        if (previousSummary) refreshAgentProjects(ix, [previousSummary]);
         safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
       }
       return "filtered";
@@ -952,6 +1008,7 @@ async function upsertIndexedFile(
       det.savedAt = Date.now();
       saveIndex(ix);
       saveDetails(det);
+      if (previousSummary) refreshAgentProjects(ix, [previousSummary]);
       safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
     }
     return "filtered";
@@ -967,9 +1024,16 @@ async function upsertIndexedFile(
   det.savedAt = Date.now();
   saveIndex(ix);
   saveDetails(det);
-  const item = providerId === "codex"
+  const item = groupIndexedAgent(ix, providerId === "codex"
     ? getCurrentIndexedCodexSummary(ix, details.id) ?? summary
-    : summary;
+    : summary);
+  const current = summary.codexRelationship;
+  const prior = previousSummary?.codexRelationship;
+  if (!previousSummary || previousSummary.dirKey !== summary.dirKey || previousSummary.projectHash !== summary.projectHash
+    || previousSummary.id !== summary.id || previousSummary.resumeId !== summary.resumeId
+    || previousSummary.geminiContextOnly !== summary.geminiContextOnly || prior?.parentThreadId !== current?.parentThreadId
+    || prior?.nativeParentId !== current?.nativeParentId || prior?.childSessionIds?.join() !== current?.childSessionIds?.join())
+    refreshAgentProjects(ix, previousSummary ? [previousSummary, summary] : [summary]);
   if (item?.geminiContextOnly) {
     if (previousSummary && !previousSummary.geminiContextOnly)
       safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
@@ -1131,6 +1195,7 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
   const det: PersistDetails | undefined = g.__indexer?.details;
   if (!ix || !det) return 0;
   let removed = 0;
+  const removedSummaries: IndexSummary[] = [];
   for (const filePath of missingFiles) {
     if (!isCurrent()) break;
     const key = canonicalKey(filePath);
@@ -1141,12 +1206,13 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
     writeIndexedFile(ix, key);
     delete det.files[key];
     if (existed) {
+      if (summary) removedSummaries.push(summary);
       removed++;
       // 格式切换时先前的更新可能仍选中了旧表示，移除后补发当前表示，避免会话从界面消失。
       const replacement = providerId === "codex" && summary
         ? getCurrentIndexedCodexSummary(ix, summary.id)
         : undefined;
-      if (replacement) safeWindowSend(getIndexerWindow(), "history:index:update", { item: replacement }, { tag: "indexer", suppressMs: 1000 });
+      if (replacement) safeWindowSend(getIndexerWindow(), "history:index:update", { item: groupIndexedAgent(ix, replacement) }, { tag: "indexer", suppressMs: 1000 });
       else safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath }, { tag: "indexer", suppressMs: 1000 });
     }
   }
@@ -1155,6 +1221,7 @@ export function commitIndexedHistoryFilesRemovedAfterSweep(
     det.savedAt = Date.now();
     saveIndex(ix);
     saveDetails(det);
+    refreshAgentProjects(ix, removedSummaries);
   }
   return removed;
 }
@@ -2212,8 +2279,10 @@ export function removeFromIndexMany(filePaths: readonly string[]): number {
     const det: PersistDetails = g.__indexer.details || { version: VERSION, files: {}, savedAt: 0 };
     const keys = new Set((filePaths || []).map((filePath) => canonicalKey(String(filePath || ""))).filter(Boolean));
     let removed = 0;
+    const removedSummaries: IndexSummary[] = [];
     for (const k of keys) {
       const existed = !!ix.files[k] || !!det.files[k];
+      if (ix.files[k]) removedSummaries.push(ix.files[k].summary);
       try { getDetailsCache().delete(k); } catch {}
       writeIndexedFile(ix, k);
       if (det.files[k]) delete det.files[k];
@@ -2224,6 +2293,7 @@ export function removeFromIndexMany(filePaths: readonly string[]): number {
       det.savedAt = Date.now();
       saveIndex(ix);
       saveDetails(det);
+      refreshAgentProjects(ix, removedSummaries);
     }
     return removed;
   } catch { return 0; }

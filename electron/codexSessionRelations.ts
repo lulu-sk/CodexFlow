@@ -22,6 +22,8 @@ export type CodexSessionRelationship = {
   agentNickname?: string;
   agentRole?: string;
   agentDepth?: number;
+  /** 子代理归入父项目后，用于解析正文相对路径的原始工作目录。 */
+  agentDirKey?: string;
   forkedFromId?: string;
   historyBaseThreadId?: string;
 };

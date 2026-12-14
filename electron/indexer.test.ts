@@ -66,6 +66,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
 import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
 import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
+import { deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
 
 const originalCwd = process.cwd();
@@ -157,6 +158,69 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
 }
 
 describe("electron/indexer 历史列表有效性", () => {
+  it.each(["codex", "claude", "gemini", "grok", "antigravity"] as const)("%s 跨目录代理在增量、列表和父会话恢复时跟随父项目", async (provider) => {
+    const send = vi.fn();
+    await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));
+    const root = path.join(userDataDir, provider);
+    await fsp.mkdir(root);
+    if (provider === "antigravity") {
+      const Database = getSqliteDatabaseConstructor();
+      const db = new Database(path.join(root, "conversation_summaries.db"));
+      try {
+        db.exec("CREATE TABLE conversation_summaries(conversation_id TEXT, title TEXT, preview TEXT, step_count INTEGER, last_modified_time DATETIME, workspace_uris TEXT)");
+        const insert = db.prepare("INSERT INTO conversation_summaries VALUES (?, '', '', 1, '', ?)");
+        insert.run("parent", JSON.stringify(["file:///workspace/project"]));
+        insert.run("child", JSON.stringify(["file:///workspace/project/nested"]));
+      } finally { db.close(); }
+    }
+    /** 用各引擎真实的父编号、工作目录和文件布局触发索引。 */
+    const write = async (id: string) => {
+      const child = id === "child";
+      const cwd = child ? "/workspace/project/nested" : "/workspace/project";
+      let file: string;
+      let record: unknown;
+      if (provider === "codex") {
+        file = path.join(root, "rollout-" + id + ".jsonl");
+        record = { type: "session_meta", payload: { id, cwd, source: child ? { subagent: { thread_spawn: { parent_thread_id: "parent" } } } : "cli" } };
+      } else if (provider === "claude") {
+        file = path.join(root, child ? "parent/subagents/agent-task.jsonl" : "parent.jsonl");
+        record = { type: "user", cwd, message: { role: "user", content: "任务" } };
+      } else if (provider === "gemini") {
+        file = path.join(root, "chats", child ? "parent/child.jsonl" : "session-parent.jsonl");
+        record = { sessionId: id, kind: child ? "subagent" : "main", directories: [cwd], projectHash: deriveGeminiProjectHashCandidatesFromPath(cwd)[0] };
+      } else if (provider === "grok") {
+        file = path.join(root, id, id, "summary.json");
+        record = { info: { id, cwd }, session_kind: child ? "subagent" : "normal", parent_session_id: child ? "parent" : undefined };
+      } else {
+        file = path.join(root, "brain", id, ".system_generated", "logs", "transcript_full.jsonl");
+        record = { step_index: 1, type: "USER_INPUT", content: id, parent_conversation_id: child ? "parent" : undefined };
+      }
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      await fsp.writeFile(file, JSON.stringify(record) + "\n");
+      expect(await reconcileIndexedHistoryFile(file, provider)).toBe("updated");
+      return file;
+    };
+    const parent = await write("parent");
+    const agent = await write("child");
+    const sessions = getIndexedSummaries();
+    const expected = {
+      filePath: agent, dirKey: "/workspace/project",
+      codexRelationship: { kind: "subagent", parentThreadId: sessions.find((item) => item.filePath === parent)!.id, agentDirKey: "/workspace/project/nested" },
+    };
+    expect(sessions.find((item) => item.filePath === agent)).toMatchObject(expected);
+    expect(send.mock.calls.find(([channel, payload]) => channel === "history:index:update" && payload.item.filePath === agent)?.[1].item).toMatchObject(expected);
+    await vi.waitFor(() => expect(isHistoryInitialSweepComplete()).toBe(true));
+    if (provider === "gemini") expect(sessions.find((item) => item.filePath === agent)?.projectHash).toBe(deriveGeminiProjectHashCandidatesFromPath("/workspace/project")[0]);
+    send.mockClear();
+    commitIndexedHistoryFilesRemovedAfterSweep(provider, [parent]);
+    expect(getIndexedSummaries()[0]).toMatchObject({ filePath: agent, dirKey: "/workspace/project/nested" });
+    expect(send.mock.calls.some(([channel]) => channel === "history:index:invalidate")).toBe(true);
+    send.mockClear();
+    expect(await reconcileIndexedHistoryFile(parent, provider)).toBe("updated");
+    expect(send.mock.calls.some(([channel]) => channel === "history:index:invalidate")).toBe(true);
+    expect(getIndexedSummaries().find((item) => item.filePath === agent)).toMatchObject(expected);
+  });
+
   it("Claude 项目目录整个消失后，启动扫描清除旧索引并保留其他项目", async () => {
     const root = path.join(userDataDir, ".claude");
     const removed = path.join(root, "projects", "removed-project", "removed.jsonl");

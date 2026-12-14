@@ -261,3 +261,14 @@ export async function readCodexHistoryPrefix(filePath: string, maxBytes: number,
   try { return (await source.prefix(maxBytes, firstLine)).toString("utf8").replace(/^\uFEFF/, ""); }
   finally { await source.close(); }
 }
+
+/** 首行可能包含很长的指令，摘要前缀截断时只补读首行，不扩大缓存。 */
+export async function parseCodexHistoryHeader(filePath: string, prefix: string) {
+  const first = prefix.split(/\r?\n/).find(Boolean)?.trim();
+  if (!first) return null;
+  try { return JSON.parse(first); } catch {
+    if (prefix.includes("\n")) return null;
+    try { return JSON.parse(await readCodexHistoryPrefix(filePath, 1024 * 1024, true)); }
+    catch { return null; }
+  }
+}

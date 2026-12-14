@@ -219,6 +219,24 @@ describe("electron/history.listHistory", () => {
     });
   });
 
+  it.each([0, 64 * 1024])("Codex 磁盘和缓存列表先关联父项目再分页，首行额外字节数=%i", async (size) => {
+    const parent = await createHistoryListJsonlFile([{ type: "session_meta", payload: { id: "parent", cwd: "/workspace/project" } }]);
+    const child = path.join(path.dirname(parent), "rollout-child.jsonl");
+    await fsp.writeFile(child, JSON.stringify({ type: "session_meta", payload: {
+      id: "child", cwd: "/workspace/other", instructions: "x".repeat(size),
+      source: { subagent: { thread_spawn: { parent_thread_id: "parent" } } },
+    } }) + "\n");
+    await fsp.utimes(parent, 100, 100);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect(await listHistory({ wslPath: "/workspace/project" }, { limit: 1 })).toMatchObject([
+        { id: "child", dirKey: "/workspace/project", codexRelationship: { agentDirKey: "/workspace/other" } },
+      ]);
+      expect(await listHistory({ wslPath: "/workspace/other" })).toEqual([]);
+      expect((await listHistory({}, { limit: 1, includeAgentParents: true })).map((item) => item.id)).toEqual(["child", "parent"]);
+    }
+    expect((await listHistorySplit({})).all[0]).toMatchObject({ id: "child", dirKey: "/workspace/project" });
+  });
+
   it("列表摘要优先使用 Codex thread_name_updated 作为预览标题", async () => {
     const userRequest = [
       "# Files mentioned by the user:",

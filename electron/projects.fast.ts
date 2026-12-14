@@ -14,9 +14,11 @@ import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { parseGeminiSessionFile, extractGeminiProjectHashFromPath } from "./agentSessions/gemini/parser";
 import { parseGrokSessionFile } from "./agentSessions/grok/parser";
 import { tidyPathCandidate } from "./agentSessions/shared/path";
+import { claudeAgentParent, geminiAgentParent } from "./agentSessions/shared/relations";
+import { extractCodexSessionRelationship } from "./codexSessionRelations";
 import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 import { hasCodexConversation } from "./codexConversation";
-import { isCodexHistoryFile, readCodexHistoryPrefix } from "./codexHistoryStorage";
+import { isCodexHistoryFile, parseCodexHistoryHeader, readCodexHistoryPrefix } from "./codexHistoryStorage";
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
 import settings from "./settings";
@@ -367,8 +369,10 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
 
   const snapshot = await loadCodexStateSnapshot(sessionRoots.map((entry) => entry.root));
   const snapshotFiles = new Set(snapshot.map((entry) => path.normalize(entry.summary.filePath).toLowerCase()));
-  for (const entry of snapshot)
+  for (const entry of snapshot) {
+    if (entry.summary.codexRelationship?.kind === "subagent") continue;
     await addProjectFromCwd(entry.cwd, { root: rootsInfo.windowsSessions });
+  }
 
   await perfLogger.time('projectsFast.enumerate', async () => {
     await Promise.all(sessionRoots.map(({ root, distro }) => limit(async () => {
@@ -390,18 +394,18 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
                   const agg = getAgg(root, distro);
                   agg.files++;
                   const prefix = await readCodexHistoryPrefix(fp, 128 * 1024);
-                  const first = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
                   let raw = '';
                   let parsedCwd = false;
                   // Codex 新版 JSONL：首行通常为 { type:'session_meta', payload:{ cwd } }（而非顶层 cwd）
-                  try {
-                    const obj = JSON.parse(first);
+                  const obj = await parseCodexHistoryHeader(fp, prefix);
+                  if (obj) {
+                    if (extractCodexSessionRelationship(obj).kind === "subagent") continue;
                     if (typeof obj?.cwd === 'string') raw = obj.cwd;
                     else if (typeof obj?.payload?.cwd === 'string') raw = obj.payload.cwd;
                     else if (typeof obj?.working_dir === 'string') raw = obj.working_dir;
                     else if (typeof obj?.payload?.working_dir === 'string') raw = obj.payload.working_dir;
                     parsedCwd = !!raw;
-                  } catch {}
+                  }
                   if (!raw) {
                     const m1 = (prefix || '').match(/Current\s+working\s+directory:\s*([^\r\n]+)/i); if (m1?.[1]) raw = m1[1];
                     const m2 = (prefix || '').match(/<cwd>\s*([^<]+?)\s*<\/cwd>/i); if (!raw && m2?.[1]) raw = m2[1];
@@ -480,6 +484,8 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
         try {
           const files = await discoverClaudeSessionFiles(root, { includeAgentHistory });
           for (const fp of files) {
+            // 标准子代理的工作目录不代表用户打开过同名项目。
+            if (claudeAgentParent(fp)) continue;
             try {
               const stat = await fsp.stat(fp).catch(() => null as any);
               if (!stat) continue;
@@ -505,6 +511,8 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
           const seenHash = new Set<string>();
           const seenProjectKey = new Set<string>();
           for (const fp of files) {
+            // 先排除子代理目录，避免它抢占同一项目唯一的扫描名额。
+            if (geminiAgentParent(fp)) continue;
             const h = extractGeminiProjectHashFromPath(fp);
             if (h) {
               if (seenHash.has(h)) continue;
@@ -544,6 +552,7 @@ export async function scanProjectsAsync(_roots?: string[], verbose = false): Pro
               const stat = await fsp.stat(filePath).catch(() => null as any);
               if (!stat) continue;
               const details = await parseGrokSessionFile(filePath, stat, { summaryOnly: true });
+              if (details.codexRelationship?.kind === "subagent") continue;
               if (details?.cwd) await addProjectFromCwd(String(details.cwd), { root, distro });
             } catch {}
           }
