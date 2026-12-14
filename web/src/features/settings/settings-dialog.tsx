@@ -28,6 +28,7 @@ import { EffortAppearanceCard } from "./effort-appearance-card";
 import { DEFAULT_EFFORT_APPEARANCE, type EffortAppearance } from "@/lib/effort-appearance";
 import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, previewAppLanguage } from "@/i18n/setup";
+import { joinNativePath } from "@/lib/engine-rules";
 import { CodexAccountInline } from "@/components/topbar/codex-status";
 import { CodexAuthSwitch } from "./codex-auth-switch";
 import {
@@ -2727,25 +2728,20 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <div className="flex flex-wrap items-center gap-2">
                     <Button
                       variant="outline"
-                      onClick={async () => {
-                        try {
-                          const res: any = await (window as any).host?.storage?.getAppDataInfo?.();
-                          const dir = res && res.ok ? String(res.path || '') : '';
-                          if (!dir) return;
-                          const normalized = dir.replace(/[/\\]+$/, '');
-                          if (!normalized) return;
-                          const sep = normalized.includes('\\') && !normalized.includes('/') ? '\\' : '/';
-                          const target = `${normalized}${sep}debug.config.jsonc`;
-                          await (window as any).host?.utils?.openPath?.(target);
-                        } catch { }
-                      }}
+                      disabled={!storageInfo?.path}
+                      onClick={() => storageInfo?.path && void openPathInSystem(joinNativePath(storageInfo.path, "debug.config.jsonc"))}
                     >
                       {t("settings:debug.open")}
                     </Button>
                     <Button
                       variant="secondary"
                       onClick={async () => {
-                        try { await (window as any).host?.debug?.reset?.(); } catch { }
+                        try {
+                          const result = await window.host.debug?.reset?.();
+                          showNotice(t(result?.ok ? "settings:debug.resetDone" : "settings:debug.resetFailed"));
+                        } catch {
+                          showNotice(t("settings:debug.resetFailed"));
+                        }
                       }}
                     >
                       {t("settings:debug.reset")}

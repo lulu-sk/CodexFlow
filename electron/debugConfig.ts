@@ -280,7 +280,7 @@ export function getDebugConfig(): DebugConfig {
   return cached;
 }
 
-export function saveDebugConfig(next: DebugConfig): void {
+export function saveDebugConfig(next: DebugConfig): boolean {
   try {
     const p = getConfigPath();
     try { fs.mkdirSync(path.dirname(p), { recursive: true }); } catch {}
@@ -290,8 +290,10 @@ export function saveDebugConfig(next: DebugConfig): void {
     try { lastMtime = fs.statSync(p).mtimeMs || Date.now(); } catch { lastMtime = Date.now(); }
     applyRuntimeFlagsFromDebugConfig(next);
     notifyChanged();
+    return true;
   } catch (e) {
     try { perfLogger.log(`[debug.config] save failed: ${String((e as any)?.message || e)}`); } catch {}
+    return false;
   }
 }
 
@@ -347,7 +349,7 @@ export function openDebugConfigPath(): string { return getConfigPath(); }
 
 export function resetDebugConfig(): DebugConfig {
   const def = getDefaultDebugConfig();
-  saveDebugConfig(def);
+  if (!saveDebugConfig(def)) throw new Error("Failed to reset debug configuration");
   return def;
 }
 
