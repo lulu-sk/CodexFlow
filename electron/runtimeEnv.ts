@@ -3,6 +3,7 @@
 
 import wsl, { type DistroInfo } from "./wsl.js";
 import { hasPwsh, normalizeTerminal, pickVisibleWindowsTerminalMode, type TerminalMode } from "./shells.js";
+import { refreshWindowsEnvironment } from "./windowsPathEnvironment.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 
@@ -253,17 +254,21 @@ function bashSingleQuote(value: string): string {
 }
 
 /**
- * 执行原生命令并返回是否成功。
+ * 返回正常退出的状态码，启动失败、超时或被终止时返回 null。
  * @param file 可执行文件
  * @param args 参数列表
+ * @param env 探测命令使用的环境，默认继承主进程
  */
-async function execFileOk(file: string, args: string[]): Promise<boolean> {
-  return await new Promise((resolve) => {
+function execFileExitCode(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<number | null> {
+  return new Promise((resolve) => {
     execFile(
       file,
       args,
-      { encoding: "utf8", timeout: 2_500, windowsHide: true },
-      (error) => resolve(!error),
+      { encoding: "utf8", timeout: 2_500, windowsHide: true, env },
+      (error) => {
+        if (!error) return resolve(0);
+        resolve(!error.killed && !error.signal && typeof error.code === "number" ? error.code : null);
+      },
     );
   });
 }
@@ -299,9 +304,14 @@ async function hasHostCli(cli: string): Promise<boolean> {
   if (pending) return await pending;
 
   const next = (async () => {
-    const exists = process.platform === "win32"
-      ? await execFileOk("where.exe", [command])
-      : await execFileOk("sh", ["-lc", `command -v -- ${bashSingleQuote(command)} >/dev/null 2>&1`]);
+    const windows = process.platform === "win32";
+    let code = windows
+      ? await execFileExitCode("where.exe", [command])
+      : await execFileExitCode("sh", ["-lc", `command -v -- ${bashSingleQuote(command)} >/dev/null 2>&1`]);
+    // 仅在 where 确认找不到命令时，补入应用启动后新增的路径并重试一次。
+    if (windows && code === 1)
+      code = await execFileExitCode("where.exe", [command], await refreshWindowsEnvironment(process.env));
+    const exists = code === 0;
     return writeTimedCache(hostCliCache, key, exists, cliExistsCacheTtl(exists));
   })().finally(() => {
     hostCliPending.delete(key);

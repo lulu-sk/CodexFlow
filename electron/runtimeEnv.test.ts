@@ -23,8 +23,13 @@ vi.mock("node:child_process", () => ({
   execFile: vi.fn(),
 }));
 
+vi.mock("./windowsPathEnvironment.js", () => ({
+  refreshWindowsEnvironment: vi.fn(async (env: NodeJS.ProcessEnv) => env),
+}));
+
 import wsl from "./wsl.js";
 import { execFile } from "node:child_process";
+import { refreshWindowsEnvironment } from "./windowsPathEnvironment.js";
 import { hasPwsh, pickVisibleWindowsTerminalMode } from "./shells.js";
 import { checkRuntimeCli, clearRuntimeEnvProbeCachesForTest, extractRuntimeCliName, resolveVisibleRuntimeEnv } from "./runtimeEnv";
 
@@ -123,6 +128,11 @@ describe("extractRuntimeCliName", () => {
 });
 
 describe("checkRuntimeCli", () => {
+  /** 模拟 where 正常退出但找不到命令。 */
+  function cliNotFound(_file: string, _args: string[], _options: unknown, callback: (error: Error) => void) {
+    callback(Object.assign(new Error("not found"), { code: 1 }));
+  }
+
   beforeEach(() => {
     vi.clearAllMocks();
     clearRuntimeEnvProbeCachesForTest();
@@ -145,6 +155,7 @@ describe("checkRuntimeCli", () => {
 
     expect(result.ok).toBe(true);
     expect(result.cli).toBe("codex");
+    expect(refreshWindowsEnvironment).not.toHaveBeenCalled();
     expect(mockedExecFile).toHaveBeenCalledWith(
       "sh",
       ["-lc", "command -v -- 'codex' >/dev/null 2>&1"],
@@ -170,11 +181,44 @@ describe("checkRuntimeCli", () => {
     expect(mockedExecFile).toHaveBeenCalledTimes(1);
   });
 
-  it("检查本机 CLI 不等待 WSL 发行版枚举", async () => {
+  it("Windows 首次找到 CLI 时只查一次，不刷新环境", async () => {
     Object.defineProperty(process, "platform", { value: "win32" });
 
-    expect(await checkRuntimeCli({ terminal: "pwsh", startupCmd: "codex" })).toMatchObject({ ok: true, terminal: "pwsh" });
+    expect(await checkRuntimeCli({ terminal: "pwsh", startupCmd: "codex" })).toMatchObject({ ok: true });
+    expect(mockedExecFile).toHaveBeenCalledTimes(1);
+    expect(refreshWindowsEnvironment).not.toHaveBeenCalled();
+  });
+
+  it.each(["pwsh", "windows", "cmd"] as const)("%s 继续会话能找到应用启动后加入用户 PATH 的 CLI", async (terminal) => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const refreshed = { Path: "X:\\Tools\\Codex\\bin" };
+    vi.mocked(refreshWindowsEnvironment).mockResolvedValueOnce(refreshed);
+    mockedExecFile.mockImplementationOnce(cliNotFound);
+
+    expect(await checkRuntimeCli({ terminal, startupCmd: "codex --yolo" })).toMatchObject({ ok: true, terminal });
+    expect(refreshWindowsEnvironment).toHaveBeenCalledTimes(1);
+    expect(mockedExecFile).toHaveBeenNthCalledWith(2, "where.exe", ["codex"], expect.objectContaining({ env: refreshed }), expect.any(Function));
     expect(mockedWsl.listDistrosAsync).not.toHaveBeenCalled();
+  });
+
+  it("刷新后仍找不到 CLI 时继续阻止启动", async () => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    mockedExecFile.mockImplementation(cliNotFound);
+
+    expect(await checkRuntimeCli({ terminal: "pwsh", startupCmd: "codex" })).toMatchObject({ ok: false, reason: "cli_missing" });
+    expect(mockedExecFile).toHaveBeenCalledTimes(2);
+    expect(refreshWindowsEnvironment).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([{ code: 1, killed: true }, { code: "ENOENT" }, { code: 2 }])("where 探测异常时不刷新或重试 %j", async (failure) => {
+    Object.defineProperty(process, "platform", { value: "win32" });
+    mockedExecFile.mockImplementationOnce((_file: string, _args: string[], _options: any, callback: (error: Error) => void) => {
+      callback(Object.assign(new Error("probe failed"), failure));
+    });
+
+    expect((await checkRuntimeCli({ terminal: "pwsh", startupCmd: "codex" })).ok).toBe(false);
+    expect(mockedExecFile).toHaveBeenCalledTimes(1);
+    expect(refreshWindowsEnvironment).not.toHaveBeenCalled();
   });
 
   it("并发检查相同 WSL CLI 时合并为一次 WSL 命令", async () => {
@@ -190,6 +234,7 @@ describe("checkRuntimeCli", () => {
     expect(first.ok).toBe(true);
     expect(second.ok).toBe(true);
     expect(mockedWsl.listDistrosAsync).toHaveBeenCalledTimes(1);
+    expect(refreshWindowsEnvironment).not.toHaveBeenCalled();
     expect((mockedWsl as any).execInWslAsync).toHaveBeenCalledTimes(1);
   });
 });
