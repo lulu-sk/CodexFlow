@@ -152,6 +152,8 @@ import {
 import { resolveDirRowDropPosition } from "@/lib/dir-tree-dnd";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
+import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../electron/editorPreferences";
+import { EditorChanged } from "@/features/settings/editor-picker";
 import { normalizeHistoryImageContent } from "../../electron/agentSessions/shared/historyImagePath";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
 import { historyCustomTitleKey, historySessionLabel } from "../../electron/agentSessions/shared/sessionLabel";
@@ -340,12 +342,10 @@ import {
 import type {
   AppSettings,
   OnboardingSettings,
-  BuiltinIdeId,
   BuildRunCommandConfig,
   DirBuildRunConfig,
   DirTreeStore,
   GitDirInfo,
-  IdeOpenSettings,
   Project,
   ProviderItem,
   ProviderEnv,
@@ -959,38 +959,6 @@ function buildStartupGitStatusQueue(projects: Project[]): Array<{ id: string; di
       seen.add(id);
       return [{ id, dir }];
     });
-}
-
-type IdeOpenPrefs = {
-  mode: "auto" | "builtin" | "custom";
-  builtinId: BuiltinIdeId;
-  customName: string;
-  customCommand: string;
-};
-
-/**
- * 归一化内置 IDE 标识，非法值统一回退到 Cursor。
- */
-function normalizeBuiltinIdeId(value: unknown): BuiltinIdeId {
-  const raw = String(value || "").trim().toLowerCase();
-  if (raw === "vscode" || raw === "cursor" || raw === "windsurf" || raw === "rider") return raw as BuiltinIdeId;
-  return "cursor";
-}
-
-/**
- * 归一化默认 IDE 设置，确保渲染层始终使用稳定结构。
- */
-function normalizeIdeOpenPrefs(value: unknown): IdeOpenPrefs {
-  const raw = value && typeof value === "object" ? (value as any) : {};
-  const modeRaw = String(raw.mode || "").trim().toLowerCase();
-  const mode: IdeOpenPrefs["mode"] =
-    modeRaw === "builtin" ? "builtin" : modeRaw === "custom" ? "custom" : "auto";
-  return {
-    mode,
-    builtinId: normalizeBuiltinIdeId(raw.builtinId),
-    customName: String(raw.customName || ""),
-    customCommand: String(raw.customCommand || ""),
-  };
 }
 
 /** 终端的「查看会话历史」沿用上次手动切换的布局。 */
@@ -16056,6 +16024,7 @@ export default function CodexFlowManagerUI() {
   );
 
   return (
+    <EditorChanged.Provider value={setDefaultIdePrefs}>
     <TooltipProvider>
       {historyRenameTarget && <HistoryRenameDialog
         currentTitle={historyCustomTitles.get(historyCustomTitleKey(historyRenameTarget))}
@@ -19027,12 +18996,7 @@ export default function CodexFlowManagerUI() {
               codexErrorHandling: nextCodexErrorHandling,
               network: v.network,
               codexAccount: v.codexAccount as any,
-              ideOpen: {
-                mode: nextDefaultIde.mode,
-                builtinId: nextDefaultIde.builtinId,
-                customName: nextDefaultIde.customName,
-                customCommand: nextDefaultIde.customCommand,
-              } as IdeOpenSettings,
+              ideOpen: nextDefaultIde,
               gitWorktree: {
                 gitPath: nextGitWorktreeGitPath,
                 externalGitTool: { id: nextExternalGitToolId, customCommand: nextExternalGitToolCustomCommand },
@@ -19219,6 +19183,7 @@ export default function CodexFlowManagerUI() {
 
       {/* 发送行为说明：当前"发送并确认"仅为文案，逻辑仍为直接写入并回车；如需真正的确认弹窗，后续在此处接入。 */}
     </TooltipProvider>
+    </EditorChanged.Provider>
   );
 }
 

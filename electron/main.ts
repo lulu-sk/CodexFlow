@@ -75,7 +75,7 @@ import { perfLogger } from "./log";
 import { registerUpdateIPC } from "./update/updater";
 import { startupUpdate } from "./update/startup";
 import { detectEdition } from "./update/transfer";
-import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings, type IdeOpenSettings } from "./settings";
+import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings } from "./settings";
 import { getOnboardingState, updateOnboardingState, type OnboardingState } from "./onboarding";
 import { openAdminExternal } from "./adminTerminal";
 import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
@@ -154,12 +154,10 @@ import { buildRiderExecutableCandidates, parseRiderRegistryInstallLocations } fr
 import {
   findProjectPreferredIdeForTargetPath,
   getProjectPreferredIde,
-  normalizeBuiltinIdeId,
-  normalizeProjectIdePreference,
   setProjectPreferredIde,
-  type BuiltinIdeId,
-  type ProjectIdePreference,
 } from "./stores/projectIdeStore";
+import { normalizeBuiltinIdeId, normalizeProjectIdePreference, type BuiltinIdeId, type ProjectIdePreference } from "./editorPreferences";
+import { createEditorResolver, editorArgs, editorCandidates, firstEditorPath, isFile, registeredEditorPaths, selectEditor } from "./editorLauncher";
 
 // 使用 CommonJS 编译输出时，运行时环境会提供 `__dirname`，直接使用即可
 
@@ -960,8 +958,6 @@ function logIdeOpenTrace(message: string): void {
   try { perfLogger.log(line); } catch {}
 }
 
-type CursorOpenStrategy = "auto" | "protocol" | "command";
-let cursorPreferredStrategy: CursorOpenStrategy = "auto";
 const RIDER_EXECUTABLE_PATHS_CACHE_TTL_MS = 60_000;
 let riderExecutablePathsCache: { paths: string[]; expiresAt: number } | null = null;
 let riderExecutablePathsPromise: Promise<string[]> | null = null;
@@ -974,15 +970,6 @@ type RuntimeEnvRepairEntry = {
   reason?: string;
 };
 
-/**
- * 中文说明：更新 Cursor 当前优先策略，用于加速后续文件定位打开。
- */
-function setCursorPreferredStrategy(next: CursorOpenStrategy): void {
-  const target = next === "protocol" || next === "command" ? next : "auto";
-  if (cursorPreferredStrategy === target) return;
-  cursorPreferredStrategy = target;
-  logIdeOpenTrace(`cursor.strategy=${target}`);
-}
 const APP_USER_MODEL_ID = 'com.codexflow.app';
 const DEV_APP_USER_MODEL_ID = 'com.codexflow.app.dev';
 const PROTOCOL_SCHEME = 'codexflow';
@@ -6807,13 +6794,8 @@ async function getRiderExecutablePaths(): Promise<string[]> {
       registryInstallLocations,
       environment: process.env,
     });
-    const existing = candidates.filter((candidate) => {
-      try {
-        return fs.statSync(candidate).isFile();
-      } catch {
-        return false;
-      }
-    });
+    const available = await Promise.all(candidates.map(isFile));
+    const existing = candidates.filter((_, index) => available[index]);
     logIdeOpenTrace(
       `rider.discovery candidates=${candidates.length} existing=${existing.length} registry=${registryInstallLocations.length}`,
     );
@@ -6837,225 +6819,46 @@ async function getRiderExecutablePaths(): Promise<string[]> {
   }
 }
 
-/**
- * 中文说明：判定命令候选是否为绝对路径。
- */
-function isAbsoluteCommandPath(cmd: string): boolean {
-  const s = String(cmd || "").trim();
-  if (!s) return false;
-  if (path.isAbsolute(s)) return true;
-  if (/^[a-zA-Z]:[\\/]/.test(s)) return true;
-  if (/^\\\\/.test(s)) return true;
-  return false;
+let registeredApps: { until: number; output: Promise<string> } | undefined;
+
+/** 常规位置找不到程序时才查询系统应用路径，多个编辑器共用结果。 */
+function readRegisteredApps(refresh: boolean): Promise<string> {
+  if (registeredApps && !refresh && registeredApps.until > Date.now()) return registeredApps.output;
+  const reg = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "reg.exe");
+  const output = Promise.all(["HKCU", "HKLM"].map(hive => new Promise<string>(resolve => {
+    execFile(reg, ["query", hive + "\\Software\\Microsoft\\Windows\\CurrentVersion\\App Paths", "/s", "/ve"],
+      { encoding: "buffer", timeout: 1500, windowsHide: true },
+      (error, stdout) => resolve(error ? "" : decodeRegOutput(stdout)));
+  }))).then(results => results.join("\n"));
+  registeredApps = { until: Date.now() + 60_000, output };
+  return output;
 }
 
-/**
- * 中文说明：过滤“明显不存在的绝对路径命令”，避免无意义启动开销。
- */
-function canTryCommand(file: string): boolean {
-  const target = String(file || "").trim();
-  if (!target) return false;
-  if (!isAbsoluteCommandPath(target)) return true;
+/** 按需查找，Windows 内置编辑器直接启动可执行文件。 */
+const detectEditor = createEditorResolver(async (id, refresh) => {
+  if (process.platform !== "win32" || id === "other") return "";
+  if (id === "notepad")
+    return firstEditorPath([path.join(process.env.SystemRoot || "C:\\Windows", "System32", "notepad.exe")]);
+  if (id === "rider") {
+    if (refresh) riderExecutablePathsCache = null;
+    return (await getRiderExecutablePaths())[0] || "";
+  }
+  const common = await firstEditorPath(editorCandidates(id, process.env));
+  if (common) return common;
+  return firstEditorPath(registeredEditorPaths(id, await readRegisteredApps(refresh)));
+});
+
+ipcMain.handle("utils.detectEditor", async (_event, args: { id: BuiltinIdeId; refresh?: boolean }) => {
   try {
-    return fs.existsSync(target);
-  } catch {
-    return false;
+    const id = normalizeBuiltinIdeId(args?.id);
+    if (!id) return { ok: false, error: "invalid editor" };
+    const file = await detectEditor(id, args.refresh === true);
+    const protocol = !file && id === "cursor" && !!app.getApplicationNameForProtocol("cursor://file");
+    return { ok: true, path: file, protocol };
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
-}
-
-type ExternalEditorCommandCandidate = {
-  /** 可执行文件（可为 PATH 命令名或绝对路径）。 */
-  file: string;
-  /** 启动参数。 */
-  args: string[];
-};
-
-/**
- * 中文说明：判断命令是否为 Windows 批处理脚本（.cmd/.bat）。
- */
-function isWindowsBatchCommand(file: string): boolean {
-  if (process.platform !== "win32") return false;
-  return /\.(cmd|bat)$/i.test(String(file || "").trim());
-}
-
-/**
- * 中文说明：将“命令 + 参数”拼成 shell 命令行（用于 .cmd/.bat 兼容启动）。
- */
-function buildShellCommandLine(file: string, argv: string[]): string {
-  const parts = [String(file || "").trim(), ...argv.map((item) => String(item || ""))]
-    .filter((item) => item.length > 0)
-    .map((item) => escapeShellArg(item));
-  return parts.join(" ");
-}
-
-/**
- * 中文说明：执行编辑器命令候选。
- * - 普通可执行文件：走 spawn（参数数组）
- * - Windows .cmd/.bat：走 shell 命令行，兼容批处理入口
- */
-async function tryLaunchEditorCommand(candidate: ExternalEditorCommandCandidate, timeoutMs: number): Promise<boolean> {
-  const file = String(candidate.file || "").trim();
-  if (!file) return false;
-  const args = Array.isArray(candidate.args) ? candidate.args.map((item) => String(item || "")) : [];
-  const fileTag = clampLogValue(file);
-  const argsTag = clampLogValue(JSON.stringify(args));
-  logIdeOpenTrace(`launch.begin mode=${isWindowsBatchCommand(file) ? "shell-batch" : "spawn"} file="${fileTag}" args=${argsTag}`);
-  if (isWindowsBatchCommand(file)) {
-    const cmdLine = buildShellCommandLine(file, args);
-    if (!cmdLine) return false;
-    const ok = await spawnDetachedShellSafe(cmdLine, { windowsHide: false, timeoutMs });
-    logIdeOpenTrace(`launch.done mode=shell-batch ok=${ok ? 1 : 0} file="${fileTag}"`);
-    return ok;
-  }
-  const ok = await spawnDetachedSafe(file, args, {
-    windowsHide: false,
-    timeoutMs,
-    minAliveMs: 0,
-    acceptExit0BeforeMinAliveMs: true,
-  });
-  logIdeOpenTrace(`launch.done mode=spawn ok=${ok ? 1 : 0} file="${fileTag}"`);
-  return ok;
-}
-
-/**
- * 中文说明：尝试让编辑器以“文件+行列”方式打开（优先复用已打开窗口）。
- */
-async function tryOpenPathAtPositionWithEditors(targetPath: string, line: number, column: number): Promise<boolean> {
-  const gotoArg = buildPathLineColumnArg(targetPath, line, column);
-  if (!gotoArg) return false;
-
-  const editorCommands: ExternalEditorCommandCandidate[] = [
-    { file: "code", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "code-insiders", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "cursor", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "cursor.cmd", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "cursor.exe", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "windsurf", args: ["--reuse-window", "--goto", gotoArg] },
-  ];
-
-  for (const cmd of editorCommands) {
-    if (!canTryCommand(cmd.file)) continue;
-    try {
-      const ok = await tryLaunchEditorCommand(cmd, 1600);
-      if (ok) return true;
-    } catch {}
-  }
-
-  const esc = gotoArg.replace(/"/g, '\\"');
-  const editorShellCommands = [
-    `code --reuse-window --goto "${esc}"`,
-    `code-insiders --reuse-window --goto "${esc}"`,
-    `cursor --reuse-window --goto "${esc}"`,
-    `cursor.cmd --reuse-window --goto "${esc}"`,
-    `cursor.exe --reuse-window --goto "${esc}"`,
-    `windsurf --reuse-window --goto "${esc}"`,
-  ];
-  for (const cmd of editorShellCommands) {
-    try {
-      const ok = await spawnDetachedShellSafe(cmd, { windowsHide: false, timeoutMs: 1600 });
-      if (ok) return true;
-    } catch {}
-  }
-
-  return false;
-}
-
-/**
- * 中文说明：尝试使用 VS Code 系列按“文件+行列”定位打开。
- */
-async function tryOpenPathAtPositionWithVsCode(targetPath: string, line: number, column: number): Promise<boolean> {
-  const gotoArg = buildPathLineColumnArg(targetPath, line, column);
-  if (!gotoArg) return false;
-  const commands: ExternalEditorCommandCandidate[] = [
-    { file: "code", args: ["--reuse-window", "--goto", gotoArg] },
-    { file: "code-insiders", args: ["--reuse-window", "--goto", gotoArg] },
-  ];
-  for (const cmd of commands) {
-    if (!canTryCommand(cmd.file)) continue;
-    try {
-      const ok = await tryLaunchEditorCommand(cmd, 1600);
-      if (ok) return true;
-    } catch {}
-  }
-  const esc = gotoArg.replace(/"/g, '\\"');
-  const shellCommands = [
-    `code --reuse-window --goto "${esc}"`,
-    `code-insiders --reuse-window --goto "${esc}"`,
-  ];
-  for (const cmd of shellCommands) {
-    try {
-      const ok = await spawnDetachedShellSafe(cmd, { windowsHide: false, timeoutMs: 1600 });
-      if (ok) return true;
-    } catch {}
-  }
-  return false;
-}
-
-/**
- * 中文说明：构造 Cursor 启动命令候选列表（含常见 Windows 安装位置与参数兼容）。
- */
-function buildCursorCommandCandidates(targetPath: string, gotoArg: string): ExternalEditorCommandCandidate[] {
-  const p = String(targetPath || "").trim();
-  const g = String(gotoArg || "").trim();
-  if (!p || !g) return [];
-  const pathCommandArgVariants: string[][] = [
-    ["--reuse-window", "--goto", g],
-    ["--goto", g],
-    ["-g", g],
-    ["--reuse-window", p],
-    [p],
-  ];
-  const absoluteCommandArgVariants: string[][] = [
-    ["--goto", g],
-    ["-g", g],
-    [p],
-  ];
-  const commands: ExternalEditorCommandCandidate[] = [];
-  const appended = new Set<string>();
-  const append = (file: string) => {
-    const normalizedFile = String(file || "").trim();
-    if (!normalizedFile) return;
-    const variants = isAbsoluteCommandPath(normalizedFile) ? absoluteCommandArgVariants : pathCommandArgVariants;
-    for (const args of variants) {
-      const key = `${normalizedFile.toLowerCase()}::${args.join("\u0001")}`;
-      if (appended.has(key)) continue;
-      appended.add(key);
-      commands.push({ file: normalizedFile, args: args.slice() });
-    }
-  };
-  append("cursor");
-  append("cursor.cmd");
-  append("cursor.exe");
-  if (process.platform !== "win32") return commands;
-
-  const localAppData = String(process.env.LOCALAPPDATA || "").trim();
-  const userProfile = String(process.env.USERPROFILE || "").trim();
-  const programFiles = String(process.env.ProgramFiles || "C:\\Program Files").trim();
-  const programFilesX86 = String(process.env["ProgramFiles(x86)"] || "C:\\Program Files (x86)").trim();
-
-  const absCandidates = [
-    localAppData ? path.join(localAppData, "Programs", "Cursor", "Cursor.exe") : "",
-    localAppData ? path.join(localAppData, "Programs", "cursor", "Cursor.exe") : "",
-    localAppData ? path.join(localAppData, "Programs", "Cursor", "resources", "app", "bin", "cursor.cmd") : "",
-    localAppData ? path.join(localAppData, "Programs", "Cursor", "resources", "app", "bin", "cursor") : "",
-    localAppData ? path.join(localAppData, "Programs", "cursor", "resources", "app", "bin", "cursor.cmd") : "",
-    localAppData ? path.join(localAppData, "Programs", "cursor", "resources", "app", "bin", "cursor") : "",
-    localAppData ? path.join(localAppData, "Microsoft", "WinGet", "Links", "cursor.exe") : "",
-    userProfile ? path.join(userProfile, "AppData", "Local", "Programs", "Cursor", "resources", "app", "bin", "cursor.cmd") : "",
-    userProfile ? path.join(userProfile, "AppData", "Local", "Programs", "Cursor", "resources", "app", "bin", "cursor") : "",
-    userProfile ? path.join(userProfile, "AppData", "Local", "Programs", "Cursor", "Cursor.exe") : "",
-    userProfile ? path.join(userProfile, "scoop", "apps", "cursor", "current", "bin", "cursor.cmd") : "",
-    userProfile ? path.join(userProfile, "scoop", "apps", "cursor", "current", "Cursor.exe") : "",
-    programFiles ? path.join(programFiles, "Cursor", "Cursor.exe") : "",
-    programFilesX86 ? path.join(programFilesX86, "Cursor", "Cursor.exe") : "",
-  ];
-  for (const file of absCandidates) {
-    const next = String(file || "").trim();
-    if (!next) continue;
-    append(next);
-  }
-  return commands;
-}
+});
 
 /**
  * 中文说明：通过 Cursor 协议兜底尝试打开文件定位（仅用于命令唤起失败后的最后手段）。
@@ -7091,248 +6894,37 @@ async function tryOpenPathAtPositionWithCursorProtocol(targetPath: string, line:
   return false;
 }
 
-/**
- * 中文说明：尝试使用 Cursor 按“文件+行列”定位打开（含路径候选与协议兜底）。
- */
-async function tryOpenPathAtPositionWithCursor(targetPath: string, line: number, column: number): Promise<boolean> {
-  const gotoArg = buildPathLineColumnArg(targetPath, line, column);
-  if (!gotoArg) return false;
-  if (cursorPreferredStrategy === "protocol") {
-    logIdeOpenTrace("cursor.fast-path strategy=protocol");
-    if (await tryOpenPathAtPositionWithCursorProtocol(targetPath, line, column)) {
-      logIdeOpenTrace("cursor.success stage=protocol-fast-path");
-      return true;
-    }
-    // 已缓存的协议策略失效时回退到 auto，重新探测。
-    setCursorPreferredStrategy("auto");
-  }
-  const cursorCandidates = buildCursorCommandCandidates(targetPath, gotoArg);
-  let batchTentativeSuccess = false;
-  logIdeOpenTrace(
-    `cursor.start path="${clampLogValue(targetPath)}" line=${line} column=${column} goto="${clampLogValue(gotoArg)}" candidates=${cursorCandidates.length} strategy=${cursorPreferredStrategy}`,
-  );
-  for (let i = 0; i < cursorCandidates.length; i += 1) {
-    const cmd = cursorCandidates[i];
-    if (!canTryCommand(cmd.file)) {
-      if (isAbsoluteCommandPath(cmd.file))
-        logIdeOpenTrace(`cursor.skip idx=${i + 1} file="${clampLogValue(cmd.file)}" reason=abs_not_found`);
-      continue;
-    }
-    try {
-      const ok = await tryLaunchEditorCommand(cmd, 2200);
-      if (ok) {
-        if (isWindowsBatchCommand(cmd.file)) {
-          batchTentativeSuccess = true;
-          logIdeOpenTrace(`cursor.tentative stage=candidate idx=${i + 1} file="${clampLogValue(cmd.file)}" reason=batch-success`);
-          continue;
-        }
-        logIdeOpenTrace(`cursor.success stage=candidate idx=${i + 1} file="${clampLogValue(cmd.file)}"`);
-        setCursorPreferredStrategy("command");
-        return true;
-      }
-    } catch {}
-  }
-
-  const esc = gotoArg.replace(/"/g, '\\"');
-  const shellCommands = [
-    `cursor --reuse-window --goto "${esc}"`,
-    `cursor.cmd --reuse-window --goto "${esc}"`,
-    `cursor.exe --reuse-window --goto "${esc}"`,
-  ];
-  for (const cmd of shellCommands) {
-    logIdeOpenTrace(`cursor.shell.begin cmd="${clampLogValue(cmd)}"`);
-    try {
-      const ok = await spawnDetachedShellSafe(cmd, { windowsHide: false, timeoutMs: 2000 });
-      logIdeOpenTrace(`cursor.shell.done ok=${ok ? 1 : 0} cmd="${clampLogValue(cmd)}"`);
-      if (ok) {
-        batchTentativeSuccess = true;
-        logIdeOpenTrace(`cursor.tentative stage=shell cmd="${clampLogValue(cmd)}" reason=shell-success`);
-        continue;
-      }
-    } catch (e: any) {
-      logIdeOpenTrace(`cursor.shell.done ok=0 cmd="${clampLogValue(cmd)}" err="${clampLogValue(String(e?.message || e))}"`);
-    }
-  }
-
-  if (await tryOpenPathAtPositionWithCursorProtocol(targetPath, line, column)) {
-    logIdeOpenTrace("cursor.success stage=protocol");
-    setCursorPreferredStrategy("protocol");
-    return true;
-  }
-  if (batchTentativeSuccess) {
-    logIdeOpenTrace("cursor.fail tentative-batch-only");
-  }
-  logIdeOpenTrace("cursor.fail all strategies exhausted");
-  return false;
-}
-
-/**
- * 中文说明：尝试使用 Windsurf 按“文件+行列”定位打开。
- */
-async function tryOpenPathAtPositionWithWindsurf(targetPath: string, line: number, column: number): Promise<boolean> {
-  const gotoArg = buildPathLineColumnArg(targetPath, line, column);
-  if (!gotoArg) return false;
-  try {
-    const ok = await spawnDetachedSafe("windsurf", ["--reuse-window", "--goto", gotoArg], {
-      windowsHide: false,
-      timeoutMs: 1600,
-      minAliveMs: 0,
-      acceptExit0BeforeMinAliveMs: true,
-    });
-    if (ok) return true;
-  } catch {}
-  try {
-    const esc = gotoArg.replace(/"/g, '\\"');
-    const ok = await spawnDetachedShellSafe(`windsurf --reuse-window --goto "${esc}"`, { windowsHide: false, timeoutMs: 1600 });
-    if (ok) return true;
-  } catch {}
-  return false;
-}
-
-/**
- * 中文说明：尝试使用 Rider 按“文件+行号”定位打开（列号不强依赖）。
- */
-async function tryOpenPathAtPositionWithRider(targetPath: string, line: number): Promise<boolean> {
-  const p = String(targetPath || "").trim();
-  if (!p) return false;
-  const l = Math.max(1, Math.floor(line));
-  const lineArg = String(l);
-  const platform = process.platform;
-  if (platform === "darwin") {
-    try {
-      const ok = await spawnDetachedSafe("open", ["-a", "Rider", "--args", "--line", lineArg, p], {
-        windowsHide: false,
-        timeoutMs: 1600,
-        minAliveMs: 0,
-        acceptExit0BeforeMinAliveMs: true,
-      });
-      if (ok) return true;
-    } catch {}
-  } else if (platform === "win32") {
-    const candidates = await getRiderExecutablePaths();
-    for (const executable of candidates) {
-      try {
-        const ok = await tryLaunchEditorCommand(
-          { file: executable, args: ["--line", lineArg, p] },
-          2200,
-        );
-        if (ok) return true;
-      } catch {}
-    }
-    logIdeOpenTrace(`rider.fail candidates=${candidates.length} path="${clampLogValue(p)}"`);
-    return false;
-  } else {
-    try {
-      const ok = await spawnDetachedSafe("rider", ["--line", lineArg, p], {
-        windowsHide: false,
-        timeoutMs: 1600,
-        minAliveMs: 0,
-        acceptExit0BeforeMinAliveMs: true,
-      });
-      if (ok) return true;
-    } catch {}
-  }
-  try {
-    const esc = p.replace(/"/g, '\\"');
-    const ok = await spawnDetachedShellSafe(`rider --line ${lineArg} "${esc}"`, { windowsHide: false, timeoutMs: 1600 });
-    if (ok) return true;
-  } catch {}
-  return false;
-}
-
-/**
- * 中文说明：按内置 IDE 标识执行“文件+行列”定位打开。
- */
-async function tryOpenPathAtPositionWithBuiltinIde(
-  ideId: BuiltinIdeId,
-  targetPath: string,
-  line: number,
-  column: number,
-): Promise<boolean> {
-  if (ideId === "vscode") return await tryOpenPathAtPositionWithVsCode(targetPath, line, column);
-  if (ideId === "cursor") return await tryOpenPathAtPositionWithCursor(targetPath, line, column);
-  if (ideId === "windsurf") return await tryOpenPathAtPositionWithWindsurf(targetPath, line, column);
-  if (ideId === "rider") return await tryOpenPathAtPositionWithRider(targetPath, line);
-  logIdeOpenTrace(`builtin.open.skip ide="${ideId}" reason=unsupported`);
-  return false;
-}
-
-/**
- * 中文说明：从设置中解析“全局默认 IDE”策略（auto 模式返回 null）。
- */
-function resolveGlobalPreferredIde(config: AppSettings): ProjectIdePreference | null {
-  const ideOpen = ((config as any)?.ideOpen || {}) as IdeOpenSettings;
-  const mode = String((ideOpen as any)?.mode || "").trim().toLowerCase();
-  if (!mode || mode === "auto") return null;
-  if (mode === "builtin") {
-    const builtinId = normalizeBuiltinIdeId((ideOpen as any)?.builtinId);
-    return builtinId ? { mode: "builtin", builtinId } : null;
-  }
-  if (mode === "custom") {
-    return normalizeProjectIdePreference({
-      mode: "custom",
-      customName: (ideOpen as any)?.customName,
-      customCommand: (ideOpen as any)?.customCommand,
-    });
-  }
-  return null;
-}
-
-/**
- * 中文说明：格式化 IDE 偏好配置，便于输出诊断日志。
- */
-function formatIdePreferenceForLog(preferred: ProjectIdePreference | null | undefined): string {
-  const normalized = preferred ? normalizeProjectIdePreference(preferred) : null;
-  if (!normalized) return "none";
-  if (normalized.mode === "builtin") return `builtin:${String(normalized.builtinId || "")}`;
-  return `custom:${clampLogValue(String(normalized.customName || "unnamed"))}`;
-}
-
-/**
- * 中文说明：按 IDE 偏好配置执行“文件+行列”定位打开（支持 builtin/custom）。
- */
-async function tryOpenPathAtPositionWithIdePreference(
-  preferred: ProjectIdePreference,
-  targetPath: string,
-  line: number,
-  column: number,
-  projectPath?: string,
-): Promise<boolean> {
-  const normalized = normalizeProjectIdePreference(preferred);
-  if (!normalized) {
-    logIdeOpenTrace("pref.open.skip reason=invalid_preference");
+/** 手选路径失效时重查同一款编辑器，避免误开其他程序或重复启动窗口。 */
+async function launchEditor(id: BuiltinIdeId, target: string, line: number, column: number, manual?: string): Promise<boolean> {
+  const args = editorArgs(id, target, line, column);
+  /** 直接传参，不把命令解释器启动成功当成编辑器已打开。 */
+  const launch = (file: string, argv = args) => spawnDetachedSafe(file, argv, { windowsHide: false, minAliveMs: 0, timeoutMs: 2200 });
+  if (process.platform !== "win32") {
+    if (id === "rider" && process.platform === "darwin")
+      return launch("open", ["-a", "Rider", "--args", ...args]);
+    if (id === "vscode") return await launch("code") || launch("code-insiders");
+    if (id === "cursor" || id === "windsurf" || id === "rider") return launch(id);
     return false;
   }
-  if (normalized.mode === "builtin") {
-    const builtinId = normalizeBuiltinIdeId(normalized.builtinId);
-    if (!builtinId) {
-      logIdeOpenTrace("pref.open.skip reason=invalid_builtin");
-      return false;
-    }
-    logIdeOpenTrace(`pref.open.begin mode=builtin ide=${builtinId} path="${clampLogValue(targetPath)}" line=${line} column=${column}`);
-    const ok = await tryOpenPathAtPositionWithBuiltinIde(builtinId, targetPath, line, column);
-    logIdeOpenTrace(`pref.open.done mode=builtin ide=${builtinId} ok=${ok ? 1 : 0}`);
-    return ok;
+  if (manual && await launch(manual)) return true;
+  if (id === "other") return false;
+  const file = await detectEditor(id);
+  if (file && file !== manual && await launch(file)) return true;
+  if (file) {
+    const next = await detectEditor(id, true);
+    if (next && next !== file && next !== manual && await launch(next)) return true;
   }
-  const customCommand = String(normalized.customCommand || "").trim();
-  if (!customCommand) {
-    logIdeOpenTrace("pref.open.skip reason=empty_custom_command");
-    return false;
-  }
-  logIdeOpenTrace(`pref.open.begin mode=custom name="${clampLogValue(normalized.customName || "")}" path="${clampLogValue(targetPath)}"`);
-  const ok = await tryOpenPathAtPositionWithCustomCommand(customCommand, targetPath, line, column, projectPath);
-  logIdeOpenTrace(`pref.open.done mode=custom ok=${ok ? 1 : 0}`);
-  return ok;
+  return id === "cursor" && tryOpenPathAtPositionWithCursorProtocol(target, line, column);
 }
 
-/**
- * 中文说明：无显式绑定时的自动 IDE 探测顺序。
- */
-async function tryOpenPathAtPositionAuto(targetPath: string, line: number, column: number): Promise<boolean> {
-  if (await tryOpenPathAtPositionWithCursor(targetPath, line, column)) return true;
-  if (await tryOpenPathAtPositionWithWindsurf(targetPath, line, column)) return true;
-  if (await tryOpenPathAtPositionWithVsCode(targetPath, line, column)) return true;
-  if (await tryOpenPathAtPositionWithRider(targetPath, line)) return true;
+/** 无绑定时保留原来的优先顺序，最后尝试支持行列定位的 Notepad++。 */
+async function openWithEditor(preference: ProjectIdePreference | null, target: string, line: number, column: number, projectPath: string): Promise<boolean> {
+  if (preference?.mode === "custom")
+    return tryOpenPathAtPositionWithCustomCommand(preference.customCommand || "", target, line, column, resolveProjectPathForIdeCommand(projectPath, target));
+  if (preference?.builtinId)
+    return launchEditor(preference.builtinId, target, line, column, preference.paths?.[preference.builtinId]);
+  for (const id of ["cursor", "windsurf", "vscode", "rider", "notepadpp"] as const)
+    if (await launchEditor(id, target, line, column)) return true;
   return false;
 }
 
@@ -7354,72 +6946,34 @@ ipcMain.handle('utils.openPath', async (_e, { path: p }: { path: string }) => {
   }
 });
 
-/**
- * 中文说明：按“文件+行列”打开本地路径，优先尝试编辑器定位能力，失败后回退普通打开。
- */
-ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line?: number; column?: number; projectPath?: string; editorOnly?: boolean }) => {
+/** 有明确选择时只尝试指定编辑器，失败后由界面提供重新定位入口。 */
+ipcMain.handle("utils.openPathAtPosition", async (_e, args: { path: string; line?: number; column?: number; projectPath?: string; editorOnly?: boolean; builtinId?: BuiltinIdeId }) => {
   try {
-    const p = String(args?.path || "");
-    if (!p) throw new Error('invalid path');
-    const line = normalizeOpenPosition(args?.line);
-    const column = normalizeOpenPosition(args?.column) || 1;
-    const projectPath = String(args?.projectPath || "").trim();
-    const candidates = buildPathOpenCandidates(p);
-    const preferredIdeFromProject = projectPath ? getProjectPreferredIde(projectPath) : null;
-    const globalPreferredIde = resolveGlobalPreferredIde(settings.getSettings());
-    logIdeOpenTrace(
-      `openPathAtPosition.begin path="${clampLogValue(p)}" line=${line || 0} column=${column} project="${clampLogValue(projectPath || "-")}" candidates=${candidates.length} projectPref=${formatIdePreferenceForLog(preferredIdeFromProject)} globalPref=${formatIdePreferenceForLog(globalPreferredIde)}`,
-    );
-
-    for (const cand of candidates) {
-      try {
-        const exists = fs.existsSync(cand);
-        logIdeOpenTrace(`candidate.check path="${clampLogValue(cand)}" exists=${exists ? 1 : 0}`);
-        if (!exists) continue;
-        if (line) {
-          const projectPreferredIde = preferredIdeFromProject || findProjectPreferredIdeForTargetPath(cand);
-          const projectPathForCommand = resolveProjectPathForIdeCommand(projectPath, cand);
-          let openedByEditor = false;
-          logIdeOpenTrace(
-            `candidate.position path="${clampLogValue(cand)}" projectPref=${formatIdePreferenceForLog(projectPreferredIde)} commandProject="${clampLogValue(projectPathForCommand)}"`,
-          );
-          if (projectPreferredIde) {
-            openedByEditor = await tryOpenPathAtPositionWithIdePreference(projectPreferredIde, cand, line, column, projectPathForCommand);
-            logIdeOpenTrace(`candidate.stage path="${clampLogValue(cand)}" stage=projectPref ok=${openedByEditor ? 1 : 0}`);
-          }
-          if (!openedByEditor && !projectPreferredIde && globalPreferredIde) {
-            openedByEditor = await tryOpenPathAtPositionWithIdePreference(globalPreferredIde, cand, line, column, projectPathForCommand);
-            logIdeOpenTrace(`candidate.stage path="${clampLogValue(cand)}" stage=globalPref ok=${openedByEditor ? 1 : 0}`);
-          }
-          if (!openedByEditor && !projectPreferredIde && !globalPreferredIde) {
-            openedByEditor = await tryOpenPathAtPositionAuto(cand, line, column);
-            logIdeOpenTrace(`candidate.stage path="${clampLogValue(cand)}" stage=auto ok=${openedByEditor ? 1 : 0}`);
-          }
-          if (!openedByEditor && !projectPreferredIde && !globalPreferredIde) {
-            openedByEditor = await tryOpenPathAtPositionWithEditors(cand, line, column);
-            logIdeOpenTrace(`candidate.stage path="${clampLogValue(cand)}" stage=editorsFallback ok=${openedByEditor ? 1 : 0}`);
-          }
-          if (openedByEditor) {
-            logIdeOpenTrace(`openPathAtPosition.done ok=1 fallback=0 path="${clampLogValue(cand)}"`);
-            return { ok: true, fallback: false };
-          }
-        }
-        if (args.editorOnly === true) continue;
-        const err = await shell.openPath(cand);
-        if (!err) {
-          logIdeOpenTrace(`openPathAtPosition.done ok=1 fallback=${line ? 1 : 0} path="${clampLogValue(cand)}"`);
-          return { ok: true, fallback: !!line };
-        }
-        logIdeOpenTrace(`candidate.shellOpenPath.fail path="${clampLogValue(cand)}" err="${clampLogValue(err)}"`);
-      } catch (e: any) {
-        logIdeOpenTrace(`candidate.error path="${clampLogValue(cand)}" err="${clampLogValue(String(e?.message || e))}"`);
+    if (!args?.path || typeof args.path !== "string") throw new Error("invalid path");
+    const once = normalizeBuiltinIdeId(args.builtinId);
+    if (args.builtinId !== undefined && !once) throw new Error("invalid editor");
+    const line = normalizeOpenPosition(args.line);
+    const column = normalizeOpenPosition(args.column) || 1;
+    const projectPath = String(args.projectPath || "").trim();
+    const global = settings.getSettings().ideOpen;
+    const project = projectPath ? getProjectPreferredIde(projectPath) : null;
+    for (const cand of buildPathOpenCandidates(args.path)) {
+      const info = await fsp.stat(cand).catch(() => null);
+      if (!info) continue;
+      const preferred = selectEditor(once, projectPath ? project : findProjectPreferredIdeForTargetPath(cand), global);
+      if (info.isFile() && (line || preferred || args.editorOnly)) {
+        logIdeOpenTrace("open editor=" + (preferred?.builtinId || preferred?.mode || "auto") + " line=" + (line || 1));
+        if (await openWithEditor(preferred, cand, line || 1, column, projectPath))
+          return { ok: true, fallback: false };
+        if (preferred) return { ok: false, editorUnavailable: true, error: "Editor unavailable" };
       }
+      if (once || args.editorOnly === true) continue;
+      const err = await shell.openPath(cand);
+      if (!err) return { ok: true, fallback: !!line };
     }
-    logIdeOpenTrace(`openPathAtPosition.done ok=0 err="no valid path" raw="${clampLogValue(p)}"`);
-    throw new Error('no valid path');
-  } catch (e: any) {
-    logIdeOpenTrace(`openPathAtPosition.error err="${clampLogValue(String(e?.message || e))}"`);
-    return { ok: false, error: String(e) };
+    return { ok: false, error: "no valid path" };
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 });
 
@@ -7429,10 +6983,9 @@ ipcMain.handle('utils.openPathAtPosition', async (_e, args: { path: string; line
 ipcMain.handle("utils.projectIde.get", async (_e, args: { projectPath: string }) => {
   try {
     const projectPath = String(args?.projectPath || "").trim();
-    if (!projectPath) return { ok: false, error: "missing projectPath" };
-    const config = getProjectPreferredIde(projectPath);
+    const config = projectPath ? getProjectPreferredIde(projectPath) : null;
     const ideId = config && config.mode === "builtin" ? normalizeBuiltinIdeId(config.builtinId) : null;
-    return { ok: true, config, ideId };
+    return { ok: true, config, ideId, global: settings.getSettings().ideOpen };
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }
@@ -7462,7 +7015,7 @@ ipcMain.handle("utils.projectIde.set", async (_e, args: { projectPath: string; i
         normalized = null;
       } else {
         const builtinId = normalizeBuiltinIdeId(ideRaw);
-        if (!builtinId) return { ok: false, error: "invalid ideId" };
+        if (!builtinId || builtinId === "other") return { ok: false, error: "invalid ideId" };
         normalized = { mode: "builtin", builtinId };
       }
     }

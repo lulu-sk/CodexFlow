@@ -137,6 +137,72 @@ describe("HistoryMarkdown 渲染", () => {
     expect(highlighterRuns.count).toBe(previousRuns);
   });
 
+  it("右键临时用记事本打开，保留行列且不读取或修改项目设置", async () => {
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    const getProjectPreferredIde = vi.fn();
+    const setProjectPreferredIde = vi.fn();
+    (window as any).host = { utils: { openPathAtPosition, getProjectPreferredIde, setProjectPreferredIde } };
+    const host = await renderHistoryMarkdown("[file](X:/example/demo.txt:12:4)", "a");
+    act(() => { host.querySelector("a")!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+    expect(document.activeElement?.textContent).toBe("history:openWith");
+    act(() => { document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowRight", bubbles: true })); });
+    const notepad = Array.from(document.querySelectorAll("button")).find(button => button.textContent === "settings:ideOpen.notepad");
+    await act(async () => notepad!.click());
+    expect(openPathAtPosition).toHaveBeenCalledWith("X:/example/demo.txt", expect.objectContaining({ line: 12, column: 4, builtinId: "notepad", editorOnly: true }));
+    expect(getProjectPreferredIde).not.toHaveBeenCalled();
+    expect(setProjectPreferredIde).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(host.querySelector("a"));
+  });
+
+  it("默认编辑器失效时直接修复，手动选择程序后保存全局，项目可以跟随或单独设置", async () => {
+    const openPath = vi.fn();
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: false, editorUnavailable: true });
+    const global = { mode: "builtin", builtinId: "notepadpp" };
+    const file = "X:\\Editor apps\\notepad++.exe";
+    const getProjectPreferredIde = vi.fn().mockResolvedValue({ ok: true, global });
+    const setProjectPreferredIde = vi.fn().mockResolvedValue({ ok: true });
+    const update = vi.fn().mockImplementation(async value => value);
+    const chooseFiles = vi.fn().mockResolvedValue({ ok: true, paths: [file] });
+    const pathExists = vi.fn().mockResolvedValue({ ok: true, isFile: true });
+    const detectEditor = vi.fn().mockResolvedValueOnce({ ok: true, path: "" }).mockResolvedValue({ ok: true, path: file });
+    (window as any).host = { settings: { update }, utils: { openPath, openPathAtPosition, getProjectPreferredIde, setProjectPreferredIde, chooseFiles, pathExists, detectEditor } };
+    const host = await renderHistoryMarkdown("[file](X:/example/demo.md)", "a");
+    const link = host.querySelector("a")!;
+    /** 从菜单或选择器按名称点击按钮。 */
+    const click = async (text: string) => act(async () => {
+      Array.from(document.querySelectorAll("button")).find(button => button.textContent === text)!.click();
+    });
+    /** 重新进入当前项目的编辑器设置。 */
+    const configure = async () => {
+      act(() => { link.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, cancelable: true })); });
+      await click("history:editorSettings");
+    };
+    expect(detectEditor).not.toHaveBeenCalled();
+    await act(async () => link.click());
+    expect(openPath).not.toHaveBeenCalled();
+    expect(document.body.textContent).toContain("settings:ideOpen.missing");
+    expect(document.querySelector<HTMLButtonElement>("footer button:last-child")?.disabled).toBe(true);
+    await click("settings:ideOpen.browse");
+    await click("settings:ideOpen.saveGlobal");
+    expect(update).toHaveBeenCalledWith({ ideOpen: expect.objectContaining({ ...global, paths: { notepadpp: file } }) });
+    expect(setProjectPreferredIde).not.toHaveBeenCalled();
+    await configure();
+    expect(document.querySelector<HTMLInputElement>("input:checked")?.value).toBe("auto");
+    await act(async () => document.querySelector<HTMLInputElement>('input[value="notepad"]')!.click());
+    expect(document.body.textContent).toContain("settings:ideOpen.noLine");
+    await click("settings:ideOpen.saveProject");
+    expect(setProjectPreferredIde).toHaveBeenLastCalledWith(expect.any(String), { mode: "builtin", builtinId: "notepad" });
+    getProjectPreferredIde.mockResolvedValue({ ok: true, global, ideId: "notepad" });
+    await configure();
+    await act(async () => document.querySelector<HTMLInputElement>('input[value="auto"]')!.click());
+    await click("settings:ideOpen.saveProject");
+    expect(setProjectPreferredIde).toHaveBeenLastCalledWith(expect.any(String), null);
+    await configure();
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", cancelable: true })); });
+    expect(document.querySelector('[role="dialog"]')).toBeNull();
+    expect(setProjectPreferredIde).toHaveBeenCalledTimes(2);
+  });
+
   it("本地文件显示图标、强调色和独立行列标签，点击仍按位置打开", async () => {
     const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
     (window as any).host = { utils: { openPathAtPosition } };
@@ -343,8 +409,9 @@ describe("HistoryMarkdown 渲染", () => {
     expect(host.textContent).toContain("旧文档");
     for (const link of links) await act(async () => link.click());
     expect(openPath.mock.calls.flat()).toEqual([
-      output, output + "\\Demo\\验收 视频.mp4", output + "\\Demo\\实现#预览.html", output + "\\Tools\\Generate", output + "\\Tools\\Generate\\Build.cs",
+      output, output + "\\Demo\\验收 视频.mp4", output + "\\Demo\\实现#预览.html", output + "\\Tools\\Generate",
     ]);
+    expect(openPathAtPosition).toHaveBeenCalledWith(output + "\\Tools\\Generate\\Build.cs", expect.objectContaining({ line: undefined }));
     expect(openPathAtPosition).toHaveBeenCalledWith(base + "\\README.md", expect.objectContaining({ line: 12, column: 3 }));
     expect(links.every((link) => link.querySelector("svg"))).toBe(true);
     expect(links[0].querySelector(".lucide-folder")).not.toBeNull();

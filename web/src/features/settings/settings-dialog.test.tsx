@@ -243,6 +243,49 @@ it("界面和终端配色即时预览，取消不保存，重新打开时使用�
   }
 });
 
+it("默认编辑器只在展开后探测，重新查找不保留失效位置，外层取消仍保留旧值", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const detectEditor = vi.fn().mockResolvedValue({ ok: true, path: "X:\\New\\notepad++.exe" });
+  const pathExists = vi.fn().mockResolvedValue({ ok: true, isFile: false });
+  vi.stubGlobal("host", { utils: { detectEditor, pathExists } });
+  const root = createRoot(document.createElement("div"));
+  const onSave = vi.fn();
+  const values = {
+    locale: "en",
+    defaultIde: { mode: "builtin", builtinId: "notepadpp", paths: { notepadpp: "X:\\Old\\notepad++.exe" } },
+  } as SettingsDialogProps["values"];
+  /** 使用同一份持久化设置模拟重新打开。 */
+  const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
+  /** 仅在当前弹窗中寻找按钮，避免点到下层设置页。 */
+  const click = (selector: string) => act(async () => document.querySelector<HTMLButtonElement>(selector)!.click());
+  try {
+    await render(true);
+    const open = '[aria-label^="settings:ideOpen.label"]';
+    expect(document.querySelector(open)?.textContent).toContain("settings:ideOpen.notepadpp");
+    expect(pathExists).not.toHaveBeenCalled();
+    expect(detectEditor).not.toHaveBeenCalled();
+    await click(open);
+    expect(document.body.textContent).toContain("settings:ideOpen.moved");
+    await click('[aria-label="settings:ideOpen.refresh"]');
+    expect(detectEditor).toHaveBeenLastCalledWith("notepadpp", true);
+    await click('input[value="notepad"]');
+    await click('[role="dialog"] footer button:last-child');
+    expect(document.querySelector(open)?.textContent).toBe("settings:ideOpen.notepad");
+    await click(".cf-settings footer button:first-child");
+    expect(onSave).not.toHaveBeenCalled();
+    await render(false);
+    await render(true);
+    expect(document.querySelector(open)?.textContent).toBe("settings:ideOpen.notepadpp");
+    await click(open);
+    await click('[role="dialog"] footer button:last-child');
+    await click(".cf-settings footer button:last-child");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ defaultIde: expect.objectContaining({ builtinId: "notepadpp", paths: {} }) }));
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("没有会话时仍能找到已存在的本机规则目录", async () => {
   const pathExists = vi.fn().mockResolvedValue({ ok: true, isDirectory: true });
   vi.stubGlobal("host", {

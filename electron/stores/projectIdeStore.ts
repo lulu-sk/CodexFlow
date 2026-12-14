@@ -6,18 +6,7 @@ import path from "node:path";
 import { app } from "electron";
 import { toFsPathAbs, toFsPathKey } from "../git/pathKey";
 
-export type BuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
-
-export type ProjectIdePreference = {
-  /** 绑定模式：builtin=内置 IDE；custom=自定义命令模板。 */
-  mode: "builtin" | "custom";
-  /** 内置 IDE 标识（mode=builtin 时有效）。 */
-  builtinId?: BuiltinIdeId;
-  /** 自定义 IDE 展示名（可选，仅用于 UI 说明）。 */
-  customName?: string;
-  /** 自定义 IDE 命令模板（mode=custom 时有效）。 */
-  customCommand?: string;
-};
+import { normalizeProjectIdePreference, type ProjectIdePreference } from "../editorPreferences";
 
 type ProjectIdeItem = {
   /** 项目根目录（绝对路径，保留原始大小写用于显示/诊断）。 */
@@ -39,76 +28,6 @@ type StoreShape = {
 function getStorePath(): string {
   const dir = app.getPath("userData");
   return path.join(dir, "project-ide.json");
-}
-
-/**
- * 中文说明：将输入值规范化为内置 IDE 标识。
- */
-export function normalizeBuiltinIdeId(raw: unknown): BuiltinIdeId | null {
-  const value = String(raw || "").trim().toLowerCase();
-  if (value === "vscode" || value === "cursor" || value === "windsurf" || value === "rider") {
-    return value as BuiltinIdeId;
-  }
-  return null;
-}
-
-/**
- * 中文说明：对项目 IDE 配置做归一化与兼容迁移（支持旧版 ideId 字段）。
- */
-export function normalizeProjectIdePreference(raw: unknown): ProjectIdePreference | null {
-  if (raw == null) return null;
-
-  // 兼容旧版：直接字符串表示内置 IDE。
-  if (typeof raw === "string") {
-    const builtinId = normalizeBuiltinIdeId(raw);
-    return builtinId ? { mode: "builtin", builtinId } : null;
-  }
-
-  const obj = raw && typeof raw === "object" ? (raw as any) : null;
-  if (!obj) return null;
-
-  const modeRaw = String(obj.mode || "").trim().toLowerCase();
-  const builtinId = normalizeBuiltinIdeId(obj.builtinId ?? obj.ideId);
-  const customName = String(obj.customName || "").trim();
-  const customCommand = String(obj.customCommand || "").trim();
-
-  if (modeRaw === "builtin") {
-    if (!builtinId) return null;
-    return { mode: "builtin", builtinId };
-  }
-
-  if (modeRaw === "custom") {
-    if (!customCommand) return null;
-    return {
-      mode: "custom",
-      customName: customName || undefined,
-      customCommand,
-    };
-  }
-
-  // 兼容“无 mode 但字段可推断”的数据。
-  if (builtinId) return { mode: "builtin", builtinId };
-  if (customCommand) {
-    return {
-      mode: "custom",
-      customName: customName || undefined,
-      customCommand,
-    };
-  }
-
-  return null;
-}
-
-/**
- * 中文说明：对配置对象做浅拷贝，避免外部修改缓存对象。
- */
-function clonePreference(config: ProjectIdePreference): ProjectIdePreference {
-  return {
-    mode: config.mode,
-    builtinId: config.builtinId,
-    customName: config.customName,
-    customCommand: config.customCommand,
-  };
 }
 
 /**
@@ -145,13 +64,9 @@ function loadStore(): StoreShape {
   }
 }
 
-/**
- * 中文说明：将项目 IDE 绑定写回磁盘（写入失败忽略，避免阻塞主流程）。
- */
+/** 让调用方收到写入错误，避免界面把保存失败当成成功。 */
 function saveStore(next: StoreShape): void {
-  try {
-    fs.writeFileSync(getStorePath(), JSON.stringify(next, null, 2), "utf8");
-  } catch {}
+  fs.writeFileSync(getStorePath(), JSON.stringify(next, null, 2), "utf8");
 }
 
 /**
@@ -175,9 +90,7 @@ export function getProjectPreferredIde(projectPath: string): ProjectIdePreferenc
   const store = loadStore();
   const hit = store.items[key];
   if (!hit || typeof hit !== "object") return null;
-  const normalized = normalizeProjectIdePreference((hit as any).config);
-  if (!normalized) return null;
-  return clonePreference(normalized);
+  return hit.config;
 }
 
 /**
@@ -220,12 +133,10 @@ export function findProjectPreferredIdeForTargetPath(targetPath: string): Projec
   let bestLen = -1;
   for (const [rootKey, item] of Object.entries(store.items || {})) {
     if (!item || typeof item !== "object") continue;
-    const config = normalizeProjectIdePreference((item as any).config);
-    if (!config) continue;
     if (!isPathWithinRoot(rootKey, targetKey)) continue;
     if (rootKey.length <= bestLen) continue;
     bestLen = rootKey.length;
-    bestConfig = config;
+    bestConfig = item.config;
   }
-  return bestConfig ? clonePreference(bestConfig) : null;
+  return bestConfig;
 }

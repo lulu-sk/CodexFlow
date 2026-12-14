@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { normalizeIdeOpenPrefs, type IdeOpenSettings } from "./editorPreferences";
+export type { BuiltinIdeId, IdeOpenSettings } from "./editorPreferences";
 import fs from 'node:fs';
 import path from 'node:path';
 import { app } from 'electron';
@@ -96,19 +98,6 @@ export type GitWorktreeSettings = {
   autoCommitEnabled?: boolean;
   /** 创建 worktree 时自动拷贝 AI 规则文件（AGENTS/CLAUDE/GEMINI） */
   copyRulesOnCreate?: boolean;
-};
-
-export type BuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
-
-export type IdeOpenSettings = {
-  /** 默认 IDE 模式：auto=自动探测；builtin=固定内置 IDE；custom=自定义命令模板。 */
-  mode?: "auto" | "builtin" | "custom";
-  /** 内置 IDE 标识（mode=builtin 时生效）。 */
-  builtinId?: BuiltinIdeId;
-  /** 自定义 IDE 展示名（可选，仅用于界面展示）。 */
-  customName?: string;
-  /** 自定义 IDE 命令模板（mode=custom 时生效）。 */
-  customCommand?: string;
 };
 
 export type ThemeSetting = 'light' | 'dark' | 'system';
@@ -310,85 +299,7 @@ const DEFAULT_GIT_WORKTREE: Required<GitWorktreeSettings> = {
   autoCommitEnabled: true,
   copyRulesOnCreate: true,
 };
-const DEFAULT_IDE_OPEN: Required<IdeOpenSettings> = {
-  mode: "auto",
-  builtinId: "cursor",
-  customName: "",
-  customCommand: "",
-};
-
-/**
- * 归一化内置 IDE 标识，非法时回退为 null。
- */
-function normalizeBuiltinIdeId(raw: unknown): BuiltinIdeId | null {
-  const value = typeof raw === "string" ? raw.trim().toLowerCase() : "";
-  if (value === "vscode" || value === "cursor" || value === "windsurf" || value === "rider") {
-    return value as BuiltinIdeId;
-  }
-  return null;
-}
-
-/**
- * 归一化默认 IDE 设置：保证结构稳定，避免旧版本/脏数据导致逻辑分支散落。
- */
-function normalizeIdeOpenSettings(raw: unknown): IdeOpenSettings {
-  try {
-    const obj = raw && typeof raw === "object" ? (raw as any) : {};
-    const modeRaw = typeof obj.mode === "string" ? obj.mode.trim().toLowerCase() : "";
-    const builtinId = normalizeBuiltinIdeId(obj.builtinId) || DEFAULT_IDE_OPEN.builtinId;
-    const customName = typeof obj.customName === "string" ? obj.customName.trim() : "";
-    const customCommand = typeof obj.customCommand === "string" ? obj.customCommand.trim() : "";
-
-    if (modeRaw === "builtin") {
-      return {
-        mode: "builtin",
-        builtinId,
-        customName: "",
-        customCommand: "",
-      };
-    }
-
-    if (modeRaw === "custom") {
-      if (!customCommand) return { ...DEFAULT_IDE_OPEN };
-      return {
-        mode: "custom",
-        builtinId,
-        customName,
-        customCommand,
-      };
-    }
-
-    if (modeRaw === "auto") {
-      return {
-        mode: "auto",
-        builtinId,
-        customName: "",
-        customCommand: "",
-      };
-    }
-
-    // 兼容旧数据：无 mode 但有具体字段。
-    if (customCommand) {
-      return {
-        mode: "custom",
-        builtinId,
-        customName,
-        customCommand,
-      };
-    }
-    if (normalizeBuiltinIdeId(obj.builtinId)) {
-      return {
-        mode: "builtin",
-        builtinId,
-        customName: "",
-        customCommand: "",
-      };
-    }
-    return { ...DEFAULT_IDE_OPEN };
-  } catch {
-    return { ...DEFAULT_IDE_OPEN };
-  }
-}
+const DEFAULT_IDE_OPEN = normalizeIdeOpenPrefs(undefined);
 
 function normalizeTheme(raw: unknown): ThemeSetting {
   const value = typeof raw === 'string' ? raw.trim().toLowerCase() : '';
@@ -714,7 +625,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
     ? [...new Set(raw.confirmedStartupOptions.filter((id) => typeof id === 'string' && /^[a-z][a-zA-Z0-9]{0,63}$/.test(id)))]
     : [];
   merged.gitWorktree = normalizeGitWorktreeSettings((raw as any)?.gitWorktree);
-  merged.ideOpen = normalizeIdeOpenSettings((raw as any)?.ideOpen);
+  merged.ideOpen = normalizeIdeOpenPrefs(raw?.ideOpen);
 
   // 与旧字段保持双写兼容：codex provider 的 env/cmd 同步写回 legacy 字段
   try {

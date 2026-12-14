@@ -9,7 +9,9 @@ import remarkGfm from "remark-gfm";
 import remarkBreaks from "remark-breaks";
 import { rehypePrettyCode } from "rehype-pretty-code";
 import { useTranslation } from "react-i18next";
-import { Code2, ExternalLink, FileCode2, FileText, Folder } from "lucide-react";
+import { ChevronLeft, ChevronRight, Code2, Copy, ExternalLink, FileCode2, FileText, Folder, FolderOpen, Settings2 } from "lucide-react";
+import type { BuiltinIdeId } from "@/types/host";
+import { EditorDialog, EditorLabel, quickEditors } from "@/features/settings/editor-picker";
 import type { Data as HastData, Element, Root, RootContent } from "hast";
 import HistoryCopyButton from "@/components/history/history-copy-button";
 import { normalizePathScopeKey } from "@/lib/path-scope";
@@ -57,15 +59,16 @@ type ResolvedHistoryLocalLink = {
 };
 
 type HistoryMarkdownLocalPathMenuState = {
-  open: boolean;
+  trigger: HTMLAnchorElement;
   x: number;
   y: number;
-  link: ResolvedHistoryLocalLink | null;
+  link: ResolvedHistoryLocalLink;
 };
 
 type HistoryMarkdownLinkMenuContextValue = {
   /** 打开本地路径右键菜单。 */
   openLocalPathMenu: (e: React.MouseEvent<HTMLAnchorElement>, link: ResolvedHistoryLocalLink) => void;
+  onEditorMissing: () => void;
   /** 当前历史详情所属项目根目录（可选）。 */
   projectRootPath?: string;
 };
@@ -75,22 +78,6 @@ const HistoryMarkdownCodeBlockContext = React.createContext(false);
 type HistoryInlinePathContextValue = { base?: string; claudeToken?: string };
 export const HistoryInlinePathBaseContext = React.createContext<HistoryInlinePathContextValue>({});
 const EMPTY_HISTORY_PATH_HINTS: string[] = [];
-
-type HistoryBuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
-
-type HistoryProjectIdeConfig = {
-  mode: "builtin" | "custom";
-  builtinId?: HistoryBuiltinIdeId;
-  customName?: string;
-  customCommand?: string;
-};
-
-type HistoryGlobalIdeConfig = {
-  mode: "auto" | "builtin" | "custom";
-  builtinId?: HistoryBuiltinIdeId;
-  customName?: string;
-  customCommand?: string;
-};
 
 const CODE_BLOCK_CLASS_NAME =
   "!m-0 max-w-full overflow-x-auto !rounded-none !border-0 !bg-transparent p-3 text-xs text-[var(--cf-text-primary)] font-mono !shadow-none";
@@ -426,9 +413,13 @@ export function resolveHistoryInlinePathBase(projectRoot?: string, sessionDirKey
   return mounted ? joinWinAbs(mounted[1].toUpperCase() + ":\\", mounted[2] || "") : root;
 }
 
-const HISTORY_OPENABLE_EXTENSIONS = new Set(
-  "jsx ts tsx mts cts cs csproj c cc cpp h hpp rs go java kt swift vue svelte md mdx txt log json jsonl yaml yml toml ini xml htm html css sass scss less sql pdf csv tsv png jpg jpeg gif webp bmp ico avif svg mp4 m4v mov mkv webm avi wav mp3 ogg flac asset prefab unity meta shader hlsl cginc asmdef asmref fbx rendertexture bnk sqlite zip zst gitignore gitattributes editorconfig".split(" "),
+const HISTORY_TEXT_EXTENSIONS = new Set(
+  "jsx ts tsx mts cts cs csproj c cc cpp h hpp rs go java kt swift vue svelte md mdx txt log json jsonl yaml yml toml ini xml css sass scss less sql csv tsv shader hlsl cginc asmdef asmref gitignore gitattributes editorconfig".split(" "),
 );
+const HISTORY_OPENABLE_EXTENSIONS = new Set([
+  ...HISTORY_TEXT_EXTENSIONS,
+  ..."htm html pdf png jpg jpeg gif webp bmp ico avif svg mp4 m4v mov mkv webm avi wav mp3 ogg flac asset prefab unity meta fbx rendertexture bnk sqlite zip zst".split(" "),
+]);
 const HISTORY_EDIT_ONLY_EXTENSIONS = new Set("js mjs cjs py rb php sh bash zsh fish ps1 psm1 psd1 cmd bat vbs".split(" "));
 const HISTORY_REVEAL_ONLY_EXTENSIONS = new Set("apk aab 7z rar tar gz patch diff mat nsh".split(" "));
 
@@ -780,60 +771,6 @@ export function readHistoryMarkdownCodeBlock(node: HistoryCodeSyntaxNode | undef
 }
 
 /**
- * 中文说明：归一化内置 IDE 标识，非法时返回 null。
- */
-function normalizeHistoryBuiltinIdeId(raw: unknown): HistoryBuiltinIdeId | null {
-  const value = String(raw || "").trim().toLowerCase();
-  if (value === "vscode" || value === "cursor" || value === "windsurf" || value === "rider") {
-    return value as HistoryBuiltinIdeId;
-  }
-  return null;
-}
-
-/**
- * 中文说明：归一化项目级 IDE 配置（兼容旧版仅 ideId 的返回结构）。
- */
-function normalizeHistoryProjectIdeConfig(raw: unknown): HistoryProjectIdeConfig | null {
-  if (!raw) return null;
-  if (typeof raw === "string") {
-    const builtinId = normalizeHistoryBuiltinIdeId(raw);
-    return builtinId ? { mode: "builtin", builtinId } : null;
-  }
-  const obj = raw && typeof raw === "object" ? (raw as any) : null;
-  if (!obj) return null;
-  const modeRaw = String(obj.mode || "").trim().toLowerCase();
-  const builtinId = normalizeHistoryBuiltinIdeId(obj.builtinId ?? obj.ideId);
-  const customName = String(obj.customName || "").trim();
-  const customCommand = String(obj.customCommand || "").trim();
-  if (modeRaw === "builtin") return builtinId ? { mode: "builtin", builtinId } : null;
-  if (modeRaw === "custom") return customCommand ? { mode: "custom", customName: customName || undefined, customCommand } : null;
-  if (builtinId) return { mode: "builtin", builtinId };
-  if (customCommand) return { mode: "custom", customName: customName || undefined, customCommand };
-  return null;
-}
-
-/**
- * 中文说明：归一化全局默认 IDE 配置（只用于界面展示提示，不参与主流程判定）。
- */
-function normalizeHistoryGlobalIdeConfig(raw: unknown): HistoryGlobalIdeConfig {
-  const obj = raw && typeof raw === "object" ? (raw as any) : {};
-  const modeRaw = String(obj.mode || "").trim().toLowerCase();
-  const builtinId = normalizeHistoryBuiltinIdeId(obj.builtinId);
-  const customName = String(obj.customName || "").trim();
-  const customCommand = String(obj.customCommand || "").trim();
-  if (modeRaw === "builtin") return { mode: "builtin", builtinId: builtinId || "cursor" };
-  if (modeRaw === "custom") {
-    if (!customCommand) return { mode: "auto" };
-    return {
-      mode: "custom",
-      customName: customName || undefined,
-      customCommand,
-    };
-  }
-  return { mode: "auto" };
-}
-
-/**
  * 中文说明：跨平台复制文本（优先 Host API，失败回退浏览器剪贴板）。
  */
 async function copyTextForHistoryLocalPath(text: string): Promise<boolean> {
@@ -870,24 +807,26 @@ async function normalizePathForHistoryCopy(pathText: string): Promise<string> {
   return raw;
 }
 
-/**
- * 中文说明：按“路径+行列”打开本地文件（优先定位打开，失败后回退普通打开）。
- */
-async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, projectRootPath?: string): Promise<boolean> {
+/** 文本文件也遵循显式默认值。脚本只能编辑，预览、媒体和目录保留系统打开方式。 */
+async function openHistoryLocalPath(link: ResolvedHistoryLocalLink, context: HistoryMarkdownLinkMenuContextValue | null): Promise<boolean> {
   const p = String(link?.openPath || "").trim();
   if (!p) return false;
   const line = typeof link?.line === "number" && link.line > 0 ? Math.floor(link.line) : undefined;
   const column = typeof link?.column === "number" && link.column > 0 ? Math.floor(link.column) : undefined;
-  const projectPath = String(projectRootPath || "").trim();
+  const projectPath = String(context?.projectRootPath || "").trim();
   const ext = historyPathExtension(p);
-  const editorOnly = !!link.lookupPath && !link.directory && HISTORY_EDIT_ONLY_EXTENSIONS.has(ext);
-  const canOpen = !link.lookupPath || link.directory || HISTORY_OPENABLE_EXTENSIONS.has(ext);
-  if (editorOnly || (line && canOpen && !link.directory)) {
+  const editorOnly = !link.directory && HISTORY_EDIT_ONLY_EXTENSIONS.has(ext);
+  const canOpen = !editorOnly && (!link.lookupPath || link.directory || HISTORY_OPENABLE_EXTENSIONS.has(ext));
+  if (editorOnly || (!link.directory && canOpen && (line || HISTORY_TEXT_EXTENSIONS.has(ext)))) {
     try {
       const res = await window.host?.utils?.openPathAtPosition?.(p, {
-        line: line || 1, column, projectPath, ...(editorOnly ? { editorOnly } : {}),
+        line: line || (editorOnly ? 1 : undefined), column, projectPath, ...(editorOnly ? { editorOnly } : {}),
       });
       if (res?.ok) return true;
+      if (res?.editorUnavailable && context) {
+        context.onEditorMissing();
+        return true;
+      }
     } catch {}
   }
   if (canOpen) {
@@ -977,7 +916,7 @@ function MarkdownLink(props: MarkdownAnchorProps) {
             try {
               await window.host?.utils?.perfLog?.("[history.link] local click");
             } catch {}
-            const opened = await openHistoryLocalPath(localLink, menuCtx?.projectRootPath);
+            const opened = await openHistoryLocalPath(localLink, menuCtx);
             if (localLink.lookupPath) {
               setFailedHref(opened ? undefined : url);
             } else if (!opened) {
@@ -1064,6 +1003,88 @@ function MarkdownTable(props: MarkdownTableProps) {
   );
 }
 
+/** 只在右键菜单挂载时创建动作和监听，长会话中的每段正文不承担这些开销。 */
+function LocalPathMenu({ menu, projectPath, onClose, onSettings }: {
+  menu: HistoryMarkdownLocalPathMenuState;
+  projectPath?: string;
+  onClose: () => void;
+  onSettings: (options: { failed?: BuiltinIdeId }) => void;
+}) {
+  const { t } = useTranslation(["history", "settings"]);
+  const [choosing, setChoosing] = useState(false);
+  const ref = React.useRef<HTMLDivElement>(null);
+  const { link, trigger } = menu;
+  const path = link.openPath;
+  const ext = historyPathExtension(path);
+  const editable = !link.directory && (HISTORY_TEXT_EXTENSIONS.has(ext) || HISTORY_EDIT_ONLY_EXTENSIONS.has(ext) || ["htm", "html", "svg"].includes(ext));
+
+  React.useLayoutEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    el.style.left = Math.max(6, Math.min(menu.x, window.innerWidth - el.offsetWidth - 6)) + "px";
+    el.style.top = Math.max(6, Math.min(menu.y, window.innerHeight - el.offsetHeight - 6)) + "px";
+    el.querySelector("button")?.focus({ preventScroll: true });
+  }, [choosing, menu]);
+
+  /** 关闭后恢复链接焦点，键盘用户可以继续操作原文件。 */
+  const close = () => {
+    onClose();
+    trigger.focus({ preventScroll: true });
+  };
+
+  /** 菜单内处理方向键与退出，避免影响底下的历史面板。 */
+  const keyDown = (event: React.KeyboardEvent) => {
+    const items = Array.from(ref.current?.querySelectorAll("button") || []);
+    const current = items.indexOf(document.activeElement as HTMLButtonElement);
+    if (event.key === "Escape" || event.key === "Tab") close();
+    else if (event.key === "ArrowLeft" && choosing) setChoosing(false);
+    else if (event.key === "ArrowRight" && editable && !choosing && current === 0) setChoosing(true);
+    else if (event.key === "ArrowDown" || event.key === "ArrowUp")
+      items[(current + (event.key === "ArrowDown" ? 1 : -1) + items.length) % items.length]?.focus();
+    else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
+
+  /** 所有一次性操作共用原链接解析结果，临时打开不更新任何偏好。 */
+  const run = async (action: "copy" | "content" | "folder" | BuiltinIdeId) => {
+    close();
+    try {
+      if (action === "copy") return await copyTextForHistoryLocalPath(await normalizePathForHistoryCopy(path));
+      const result = action === "content" ? await window.host.utils.copyFileContents(path)
+        : action === "folder" ? await window.host.utils.showInFolder(path)
+        : await window.host.utils.openPathAtPosition(path, { projectPath, line: link.line || 1, column: link.column, editorOnly: true, builtinId: action });
+      if (result.ok) return;
+      if ("editorUnavailable" in result && result.editorUnavailable && action !== "content" && action !== "folder")
+        return onSettings({ failed: action });
+    } catch {}
+    showNotice(String(t(action === "content" ? "history:copyFileContentsFailed" : action === "folder" ? "history:cannotOpenContaining" : "history:cannotOpenDefault")));
+  };
+
+  const item = "flex w-full items-center gap-2.5 rounded-apple-sm px-2.5 py-2 text-left text-[13px] hover:bg-[var(--cf-surface-hover)] focus-visible:bg-[var(--cf-accent-light)] focus-visible:outline-none [&>svg]:h-4 [&>svg]:w-4";
+  return createPortal(
+    <div className="fixed inset-0 z-[1400]" onClick={close} onContextMenu={event => { event.preventDefault(); close(); }}>
+      <div ref={ref} role="menu" aria-label={path} onKeyDown={keyDown} onClick={event => event.stopPropagation()}
+        className="absolute max-h-[calc(100vh-12px)] w-56 max-w-[calc(100vw-12px)] overflow-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-1.5 text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg">
+        {choosing ? <>
+          <button role="menuitem" className={item} onClick={() => setChoosing(false)}><ChevronLeft />{t("history:openOnce")}</button>
+          <div role="separator" className="my-1 h-px bg-[var(--cf-border)]" />
+          {quickEditors.map(id => <button key={id} role="menuitem" className={item} onClick={() => void run(id)}><EditorLabel id={id} /></button>)}
+        </> : <>
+          {editable && <button role="menuitem" className={item} aria-haspopup="menu" onClick={() => setChoosing(true)}>
+            <FileCode2 />{t("history:openWith")}<ChevronRight className="ml-auto text-[var(--cf-text-secondary)]" />
+          </button>}
+          <button role="menuitem" className={item} onClick={() => void run("folder")}><FolderOpen />{t("history:openInFileExplorer")}</button>
+          <button role="menuitem" className={item} onClick={() => void run("copy")}><Copy />{t("history:copyPath")}</button>
+          {!link.directory && <button role="menuitem" className={item} onClick={() => void run("content")}><FileText />{t("history:copyFileContents")}</button>}
+        </>}
+        <div role="separator" className="my-1 h-px bg-[var(--cf-border)]" />
+        <button role="menuitem" className={item} onClick={() => { close(); onSettings({}); }}><Settings2 />{t("history:editorSettings")}</button>
+      </div>
+    </div>, document.body,
+  );
+}
+
 const MARKDOWN_COMPONENTS: Components = {
   a: MarkdownLink,
   pre: MarkdownPre,
@@ -1084,19 +1105,8 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   /** 保留带行号的相对本地链接，其他 URL 继续走原有检查。 */
   const urlTransform = useCallback((url: string) =>
     base && url.includes(":") && resolveHistoryRelativeLink(url, base, true) ? url : transformHistoryMarkdownUrl(url), [base]);
-  const [localPathMenu, setLocalPathMenu] = useState<HistoryMarkdownLocalPathMenuState>({
-    open: false,
-    x: 0,
-    y: 0,
-    link: null,
-  });
-  const [projectIdeDialogOpen, setProjectIdeDialogOpen] = useState(false);
-  const [projectIdeLoading, setProjectIdeLoading] = useState(false);
-  const [projectIdeMode, setProjectIdeMode] = useState<"builtin" | "custom">("builtin");
-  const [projectIdeBuiltinId, setProjectIdeBuiltinId] = useState<HistoryBuiltinIdeId>("cursor");
-  const [projectIdeCustomName, setProjectIdeCustomName] = useState("");
-  const [projectIdeCustomCommand, setProjectIdeCustomCommand] = useState("");
-  const [globalIdeConfig, setGlobalIdeConfig] = useState<HistoryGlobalIdeConfig>({ mode: "auto" });
+  const [localPathMenu, setLocalPathMenu] = useState<HistoryMarkdownLocalPathMenuState | null>(null);
+  const [editorDialog, setEditorDialog] = useState<{ failed?: BuiltinIdeId | true }>();
 
   const previewLabel = String(t("history:openVisualizationPreview"));
   const processed = useMemo(() => preprocessHistoryMarkdown(text, previewLabel), [text, previewLabel]);
@@ -1104,204 +1114,16 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
   const markdownComponents = useMemo(() => components ? { ...MARKDOWN_COMPONENTS, ...components } : MARKDOWN_COMPONENTS, [components]);
   const bodyPlugins = useMemo<HistoryMarkdownProps["rehypePlugins"]>(() => [...(rehypePlugins || []), [rehypeHistoryPathHints, base]], [base, rehypePlugins]);
   const highlightedPlugins = useMemo(() => [...(bodyPlugins || []), ...HISTORY_REHYPE_PLUGINS], [bodyPlugins]);
-  const closeLocalPathMenu = useCallback(() => {
-    setLocalPathMenu({ open: false, x: 0, y: 0, link: null });
-  }, []);
-
-  /**
-   * 中文说明：打开本地路径右键菜单，并限制坐标在可视区域内，避免菜单溢出窗口。
-   */
-  const openLocalPathMenu = useCallback((e: React.MouseEvent<HTMLAnchorElement>, link: ResolvedHistoryLocalLink) => {
-    const margin = 6;
-    const menuWidth = 200;
-    const menuHeight = String(projectRootPath || "").trim() ? 154 : 108;
-    const vw = typeof window !== "undefined" ? window.innerWidth : 1920;
-    const vh = typeof window !== "undefined" ? window.innerHeight : 1080;
-    const x = Math.max(margin, Math.min(Math.round(e.clientX), Math.max(margin, vw - menuWidth - margin)));
-    const y = Math.max(margin, Math.min(Math.round(e.clientY), Math.max(margin, vh - menuHeight - margin)));
-    setLocalPathMenu({ open: true, x, y, link });
-  }, [projectRootPath]);
-
-  useEffect(() => {
-    if (!localPathMenu.open) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") closeLocalPathMenu();
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [localPathMenu.open, closeLocalPathMenu]);
-
-  /**
-   * 中文说明：复制菜单中的本地路径文本。
-   */
-  const copyLocalPathFromMenu = useCallback(async () => {
-    closeLocalPathMenu();
-    const sourcePath = String(localPathMenu.link?.openPath || localPathMenu.link?.rawPath || "").trim();
-    if (!sourcePath) return;
-    const normalized = await normalizePathForHistoryCopy(sourcePath);
-    await copyTextForHistoryLocalPath(normalized || sourcePath);
-  }, [localPathMenu.link, closeLocalPathMenu]);
-
-  /**
-   * 复制菜单中本地文件的完整文本内容。
-   */
-  const copyLocalFileContentsFromMenu = useCallback(async () => {
-    closeLocalPathMenu();
-    try {
-      const link = localPathMenu.link;
-      const res = link && await window.host?.utils?.copyFileContents?.(link.openPath);
-      if (!(res && res.ok)) throw new Error(res?.error || "copyFileContents failed");
-    } catch {
-      showNotice(String(t("history:copyFileContentsFailed")));
-    }
-  }, [localPathMenu.link, closeLocalPathMenu, t]);
-
-  /**
-   * 在系统文件管理器中定位菜单对应的本地文件。
-   */
-  const showLocalFileInFolderFromMenu = useCallback(async () => {
-    closeLocalPathMenu();
-    try {
-      const link = localPathMenu.link;
-      const res = link && await window.host?.utils?.showInFolder?.(link.openPath);
-      if (!(res && res.ok)) throw new Error(res?.error || "showInFolder failed");
-    } catch {
-      showNotice(String(t("history:cannotOpenContaining")));
-    }
-  }, [localPathMenu.link, closeLocalPathMenu, t]);
-
-  /**
-   * 中文说明：打开“当前项目 IDE 设置”窗口，并加载项目绑定与全局默认配置。
-   */
-  const openProjectIdeDialogFromMenu = useCallback(async () => {
-    const projectPath = String(projectRootPath || "").trim();
-    closeLocalPathMenu();
-    if (!projectPath) return;
-    setProjectIdeDialogOpen(true);
-    setProjectIdeLoading(true);
-    try {
-      const [projectRes, settingsRes] = await Promise.all([
-        (window as any)?.host?.utils?.getProjectPreferredIde?.(projectPath),
-        (window as any)?.host?.settings?.get?.(),
-      ]);
-      const projectConfig = normalizeHistoryProjectIdeConfig(projectRes?.config ?? projectRes?.ideId);
-      if (projectConfig?.mode === "custom") {
-        setProjectIdeMode("custom");
-        setProjectIdeBuiltinId(normalizeHistoryBuiltinIdeId(projectConfig.builtinId) || "cursor");
-        setProjectIdeCustomName(String(projectConfig.customName || ""));
-        setProjectIdeCustomCommand(String(projectConfig.customCommand || ""));
-      } else {
-        setProjectIdeMode("builtin");
-        setProjectIdeBuiltinId(normalizeHistoryBuiltinIdeId(projectConfig?.builtinId) || "cursor");
-        setProjectIdeCustomName("");
-        setProjectIdeCustomCommand("");
-      }
-      setGlobalIdeConfig(normalizeHistoryGlobalIdeConfig((settingsRes as any)?.ideOpen));
-    } catch {
-      setProjectIdeMode("builtin");
-      setProjectIdeBuiltinId("cursor");
-      setProjectIdeCustomName("");
-      setProjectIdeCustomCommand("");
-      setGlobalIdeConfig({ mode: "auto" });
-      showNotice(String(t("history:projectIdeDialogLoadFailed")));
-    } finally {
-      setProjectIdeLoading(false);
-    }
-  }, [projectRootPath, closeLocalPathMenu, t]);
-
-  /**
-   * 中文说明：关闭“当前项目 IDE 设置”窗口，并清理加载状态。
-   */
-  const closeProjectIdeDialog = useCallback(() => {
-    setProjectIdeDialogOpen(false);
-    setProjectIdeLoading(false);
-  }, []);
-
-  /**
-   * 中文说明：保存当前项目 IDE 绑定（内置或自定义）。
-   */
-  const saveProjectIdeFromDialog = useCallback(async () => {
-    const projectPath = String(projectRootPath || "").trim();
-    if (!projectPath) {
-      closeProjectIdeDialog();
-      return;
-    }
-    const config: HistoryProjectIdeConfig =
-      projectIdeMode === "custom"
-        ? {
-            mode: "custom",
-            customName: String(projectIdeCustomName || "").trim() || undefined,
-            customCommand: String(projectIdeCustomCommand || "").trim(),
-          }
-        : {
-            mode: "builtin",
-            builtinId: projectIdeBuiltinId,
-          };
-    if (config.mode === "custom" && !String(config.customCommand || "").trim()) {
-      showNotice(String(t("history:projectIdeDialogCommandRequired")));
-      return;
-    }
-    try {
-      const res: any = await (window as any)?.host?.utils?.setProjectPreferredIde?.(projectPath, config);
-      if (!(res && res.ok)) throw new Error(res?.error || "setProjectPreferredIde failed");
-      closeProjectIdeDialog();
-    } catch {
-      showNotice(String(t("history:projectIdeDialogSaveFailed")));
-    }
-  }, [
-    projectRootPath,
-    projectIdeMode,
-    projectIdeBuiltinId,
-    projectIdeCustomName,
-    projectIdeCustomCommand,
-    closeProjectIdeDialog,
-    t,
-  ]);
-
-  /**
-   * 中文说明：清除项目绑定，回退到全局默认 IDE 策略。
-   */
-  const clearProjectIdeBindingFromDialog = useCallback(async () => {
-    const projectPath = String(projectRootPath || "").trim();
-    if (!projectPath) {
-      closeProjectIdeDialog();
-      return;
-    }
-    try {
-      const res: any = await (window as any)?.host?.utils?.setProjectPreferredIde?.(projectPath, null);
-      if (!(res && res.ok)) throw new Error(res?.error || "clear project ide failed");
-      closeProjectIdeDialog();
-    } catch {
-      showNotice(String(t("history:projectIdeDialogSaveFailed")));
-    }
-  }, [projectRootPath, closeProjectIdeDialog, t]);
-
-  /**
-   * 中文说明：将全局默认 IDE 配置转为可读提示文本。
-   */
-  const globalIdeSummaryText = useMemo(() => {
-    if (globalIdeConfig.mode === "builtin") {
-      const ide = globalIdeConfig.builtinId || "cursor";
-      const label = ide === "vscode"
-        ? t("history:linkMenuUseVsCode")
-        : ide === "cursor"
-          ? t("history:linkMenuUseCursor")
-          : ide === "windsurf"
-            ? t("history:linkMenuUseWindsurf")
-            : t("history:linkMenuUseRider");
-      return String(t("history:projectIdeDialogGlobalDefaultBuiltin", { ide: String(label) }));
-    }
-    if (globalIdeConfig.mode === "custom") {
-      const name = String(globalIdeConfig.customName || "").trim() || String(t("history:projectIdeDialogModeCustom"));
-      return String(t("history:projectIdeDialogGlobalDefaultCustom", { name }));
-    }
-    return String(t("history:projectIdeDialogGlobalDefaultAuto"));
-  }, [globalIdeConfig, t]);
-
-  const contextValue = useMemo<HistoryMarkdownLinkMenuContextValue>(
-    () => ({ openLocalPathMenu, projectRootPath: String(projectRootPath || "").trim() || undefined }),
-    [openLocalPathMenu, projectRootPath],
-  );
+  const contextValue = useMemo<HistoryMarkdownLinkMenuContextValue>(() => ({
+    projectRootPath: projectRootPath?.trim() || undefined,
+    onEditorMissing: () => setEditorDialog({ failed: true }),
+    openLocalPathMenu: (event, link) => {
+      event.stopPropagation();
+      const trigger = event.currentTarget;
+      const bounds = trigger.getBoundingClientRect();
+      setLocalPathMenu({ x: event.clientX || bounds.left, y: event.clientY || bounds.bottom, trigger, link });
+    },
+  }), [projectRootPath]);
 
   return (
     <>
@@ -1330,179 +1152,9 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
           </div>
       </HistoryMarkdownLinkMenuContext.Provider>
 
-      {localPathMenu.open && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              className="fixed inset-0 z-[1400]"
-              onClick={closeLocalPathMenu}
-              onContextMenu={(e) => {
-                e.preventDefault();
-                closeLocalPathMenu();
-              }}
-            >
-              <div
-                className="absolute min-w-[160px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple shadow-apple-lg p-1.5 text-sm text-[var(--cf-text-primary)] dark:shadow-apple-dark-lg"
-                style={{ left: localPathMenu.x, top: localPathMenu.y }}
-                onClick={(e) => e.stopPropagation()}
-              >
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={copyLocalPathFromMenu}
-                >
-                  {t("history:copyPath")}
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={() => { void copyLocalFileContentsFromMenu(); }}
-                >
-                  {t("history:copyFileContents")}
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={() => { void showLocalFileInFolderFromMenu(); }}
-                >
-                  {t("history:openInFileExplorer")}
-                </button>
-                {String(projectRootPath || "").trim() ? (
-                  <>
-                    <div className="my-1 h-px bg-[var(--cf-border)]" />
-                    <button
-                      className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                      onClick={() => { void openProjectIdeDialogFromMenu(); }}
-                    >
-                      {t("history:linkMenuSetProjectIde")}
-                    </button>
-                  </>
-                ) : null}
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
-
-      {projectIdeDialogOpen && typeof document !== "undefined"
-        ? createPortal(
-            <div
-              className="fixed inset-0 z-[1450] bg-black/35 backdrop-blur-[1px] flex items-center justify-center p-3"
-              onClick={closeProjectIdeDialog}
-              onContextMenu={(e) => e.preventDefault()}
-            >
-              <div
-                className="w-full max-w-[560px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg"
-                onClick={(e) => e.stopPropagation()}
-              >
-                <div className="px-4 py-3 border-b border-[var(--cf-border)]">
-                  <div className="text-sm font-semibold">{t("history:projectIdeDialogTitle")}</div>
-                  <div className="mt-1 text-xs text-[var(--cf-text-secondary)]">
-                    {t("history:projectIdeDialogDesc")}
-                  </div>
-                  <div className="mt-2 text-[11px] text-[var(--cf-text-muted)]">{globalIdeSummaryText}</div>
-                </div>
-                <div className="p-4 space-y-4">
-                  <div>
-                    <div className="text-xs text-[var(--cf-text-secondary)] mb-1.5">{t("history:projectIdeDialogModeLabel")}</div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        className={cn(
-                          "px-3 py-1.5 rounded-apple-sm border text-xs transition-all duration-apple-fast",
-                          projectIdeMode === "builtin"
-                            ? "border-[var(--cf-accent)] bg-[var(--cf-accent)]/10 text-[var(--cf-accent)]"
-                            : "border-[var(--cf-border)] hover:bg-[var(--cf-surface-hover)]",
-                        )}
-                        disabled={projectIdeLoading}
-                        onClick={() => setProjectIdeMode("builtin")}
-                      >
-                        {t("history:projectIdeDialogModeBuiltin")}
-                      </button>
-                      <button
-                        className={cn(
-                          "px-3 py-1.5 rounded-apple-sm border text-xs transition-all duration-apple-fast",
-                          projectIdeMode === "custom"
-                            ? "border-[var(--cf-accent)] bg-[var(--cf-accent)]/10 text-[var(--cf-accent)]"
-                            : "border-[var(--cf-border)] hover:bg-[var(--cf-surface-hover)]",
-                        )}
-                        disabled={projectIdeLoading}
-                        onClick={() => setProjectIdeMode("custom")}
-                      >
-                        {t("history:projectIdeDialogModeCustom")}
-                      </button>
-                    </div>
-                  </div>
-
-                  {projectIdeMode === "builtin" ? (
-                    <div>
-                      <div className="text-xs text-[var(--cf-text-secondary)] mb-1.5">{t("history:projectIdeDialogBuiltinLabel")}</div>
-                      <select
-                        className="w-full h-9 rounded-apple-sm border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] px-3 text-sm outline-none focus:border-[var(--cf-accent)]"
-                        value={projectIdeBuiltinId}
-                        disabled={projectIdeLoading}
-                        onChange={(e) => {
-                          const next = normalizeHistoryBuiltinIdeId(e.target.value) || "cursor";
-                          setProjectIdeBuiltinId(next);
-                        }}
-                      >
-                        <option value="vscode">{t("history:linkMenuUseVsCode")}</option>
-                        <option value="cursor">{t("history:linkMenuUseCursor")}</option>
-                        <option value="windsurf">{t("history:linkMenuUseWindsurf")}</option>
-                        <option value="rider">{t("history:linkMenuUseRider")}</option>
-                      </select>
-                    </div>
-                  ) : (
-                    <div className="space-y-3">
-                      <div>
-                        <div className="text-xs text-[var(--cf-text-secondary)] mb-1.5">{t("history:projectIdeDialogCustomNameLabel")}</div>
-                        <input
-                          className="w-full h-9 rounded-apple-sm border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] px-3 text-sm outline-none focus:border-[var(--cf-accent)]"
-                          value={projectIdeCustomName}
-                          disabled={projectIdeLoading}
-                          placeholder={String(t("history:projectIdeDialogCustomNamePlaceholder"))}
-                          onChange={(e) => setProjectIdeCustomName(e.target.value)}
-                        />
-                      </div>
-                      <div>
-                        <div className="text-xs text-[var(--cf-text-secondary)] mb-1.5">{t("history:projectIdeDialogCustomCommandLabel")}</div>
-                        <input
-                          className="w-full h-9 rounded-apple-sm border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] px-3 text-sm font-mono outline-none focus:border-[var(--cf-accent)]"
-                          value={projectIdeCustomCommand}
-                          disabled={projectIdeLoading}
-                          placeholder={String(t("history:projectIdeDialogCustomCommandPlaceholder"))}
-                          onChange={(e) => setProjectIdeCustomCommand(e.target.value)}
-                        />
-                        <div className="mt-1 text-[11px] text-[var(--cf-text-muted)]">
-                          {t("history:projectIdeDialogCustomCommandHint")}
-                        </div>
-                      </div>
-                    </div>
-                  )}
-                </div>
-                <div className="px-4 py-3 border-t border-[var(--cf-border)] flex items-center justify-end gap-2">
-                  <button
-                    className="px-3 py-1.5 text-xs rounded-apple-sm border border-[var(--cf-border)] hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                    disabled={projectIdeLoading}
-                    onClick={closeProjectIdeDialog}
-                  >
-                    {t("history:projectIdeDialogCancel")}
-                  </button>
-                  <button
-                    className="px-3 py-1.5 text-xs rounded-apple-sm border border-[var(--cf-border)] hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                    disabled={projectIdeLoading}
-                    onClick={() => { void clearProjectIdeBindingFromDialog(); }}
-                  >
-                    {t("history:projectIdeDialogUseGlobal")}
-                  </button>
-                  <button
-                    className="px-3 py-1.5 text-xs rounded-apple-sm bg-[var(--cf-accent)] text-white hover:bg-[var(--cf-accent-hover)] transition-all duration-apple-fast disabled:opacity-60"
-                    disabled={projectIdeLoading}
-                    onClick={() => { void saveProjectIdeFromDialog(); }}
-                  >
-                    {t("history:projectIdeDialogSave")}
-                  </button>
-                </div>
-              </div>
-            </div>,
-            document.body,
-          )
-        : null}
+      {localPathMenu && <LocalPathMenu menu={localPathMenu} projectPath={contextValue.projectRootPath}
+        onClose={() => setLocalPathMenu(null)} onSettings={setEditorDialog} />}
+      {editorDialog && <EditorDialog projectPath={contextValue.projectRootPath} failed={editorDialog.failed} onClose={() => setEditorDialog(undefined)} />}
     </>
   );
 }

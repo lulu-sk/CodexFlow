@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../../../electron/editorPreferences";
+import { EditorSettingsButton } from "./editor-picker";
 import { showNotice } from "@/lib/message-dialog";
 import React, {
   useCallback,
@@ -106,43 +108,10 @@ type NetworkPrefs = {
 type CodexAccountPrefs = {
   recordEnabled: boolean;
 };
-type BuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
-type IdeOpenPrefs = {
-  mode: "auto" | "builtin" | "custom";
-  builtinId: BuiltinIdeId;
-  customName: string;
-  customCommand: string;
-};
-
 const normalizeThemeSetting = (value: any): ThemeSetting => {
   if (value === "light" || value === "dark") return value;
   return "system";
 };
-
-/**
- * 归一化内置 IDE 标识，非法时回退到 Cursor。
- */
-function normalizeBuiltinIdeId(value: unknown): BuiltinIdeId {
-  const raw = String(value || "").trim().toLowerCase();
-  if (raw === "vscode" || raw === "cursor" || raw === "windsurf" || raw === "rider") return raw as BuiltinIdeId;
-  return "cursor";
-}
-
-/**
- * 归一化默认 IDE 配置，保证设置面板状态结构稳定。
- */
-function normalizeIdeOpenPrefs(value: unknown): IdeOpenPrefs {
-  const raw = value && typeof value === "object" ? (value as any) : {};
-  const modeRaw = String(raw.mode || "").trim().toLowerCase();
-  const mode: IdeOpenPrefs["mode"] =
-    modeRaw === "builtin" ? "builtin" : modeRaw === "custom" ? "custom" : "auto";
-  return {
-    mode,
-    builtinId: normalizeBuiltinIdeId(raw.builtinId),
-    customName: String(raw.customName || ""),
-    customCommand: String(raw.customCommand || ""),
-  };
-}
 
 /**
  * 归一化通知偏好，保证新增字段有稳定默认值。
@@ -1431,81 +1400,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </SettingsRow>
                 <EffortAppearanceCard value={effortAppearance} onChange={setEffortAppearance}/>
                 <SettingsRow label={t("settings:ideOpen.label")} help={t("settings:ideOpen.help")}>
-                  <Select
-                    value={defaultIde.mode}
-                    onValueChange={(value) => {
-                      const mode = value === "builtin" ? "builtin" : value === "custom" ? "custom" : "auto";
-                      setDefaultIde((prev) => ({ ...prev, mode }));
-                    }}
-                  >
-                    <SelectTrigger aria-label={t("settings:ideOpen.label")}>
-                      <span className="truncate text-left">
-                        {defaultIde.mode === "builtin"
-                          ? t("settings:ideOpen.modeBuiltin")
-                          : defaultIde.mode === "custom"
-                            ? t("settings:ideOpen.modeCustom")
-                            : t("settings:ideOpen.modeAuto")}
-                      </span>
-                    </SelectTrigger>
-                    <SelectContent>
-                      <SelectItem value="auto">{t("settings:ideOpen.modeAuto")}</SelectItem>
-                      <SelectItem value="builtin">{t("settings:ideOpen.modeBuiltin")}</SelectItem>
-                      <SelectItem value="custom">{t("settings:ideOpen.modeCustom")}</SelectItem>
-                    </SelectContent>
-                  </Select>
+                  <EditorSettingsButton value={defaultIde} onChange={setDefaultIde} />
                 </SettingsRow>
-                  {defaultIde.mode === "builtin" ? (
-                    <div className="max-w-xs space-y-1.5">
-                      <Label className="text-xs text-slate-600">{t("settings:ideOpen.builtinLabel")}</Label>
-                      <Select
-                        value={defaultIde.builtinId}
-                        onValueChange={(value) => {
-                          const builtinId = normalizeBuiltinIdeId(value);
-                          setDefaultIde((prev) => ({ ...prev, builtinId }));
-                        }}
-                      >
-                        <SelectTrigger>
-                          <span className="truncate text-left">
-                            {defaultIde.builtinId === "vscode"
-                              ? t("settings:ideOpen.builtinVsCode")
-                              : defaultIde.builtinId === "cursor"
-                                ? t("settings:ideOpen.builtinCursor")
-                                : defaultIde.builtinId === "windsurf"
-                                  ? t("settings:ideOpen.builtinWindsurf")
-                                  : t("settings:ideOpen.builtinRider")}
-                          </span>
-                        </SelectTrigger>
-                        <SelectContent>
-                          <SelectItem value="vscode">{t("settings:ideOpen.builtinVsCode")}</SelectItem>
-                          <SelectItem value="cursor">{t("settings:ideOpen.builtinCursor")}</SelectItem>
-                          <SelectItem value="windsurf">{t("settings:ideOpen.builtinWindsurf")}</SelectItem>
-                          <SelectItem value="rider">{t("settings:ideOpen.builtinRider")}</SelectItem>
-                        </SelectContent>
-                      </Select>
-                    </div>
-                  ) : null}
-                  {defaultIde.mode === "custom" ? (
-                    <div className="space-y-3">
-                      <div className="max-w-xs space-y-1.5">
-                        <Label className="text-xs text-slate-600">{t("settings:ideOpen.customNameLabel")}</Label>
-                        <Input
-                          value={defaultIde.customName}
-                          onChange={(e) => setDefaultIde((prev) => ({ ...prev, customName: String(e.target.value || "") }))}
-                          placeholder={t("settings:ideOpen.customNamePlaceholder") as string}
-                        />
-                      </div>
-                      <div className="space-y-1.5">
-                        <Label className="text-xs text-slate-600">{t("settings:ideOpen.customCommandLabel")}</Label>
-                        <Input
-                          value={defaultIde.customCommand}
-                          onChange={(e) => setDefaultIde((prev) => ({ ...prev, customCommand: String(e.target.value || "") }))}
-                          placeholder={t("settings:ideOpen.customCommandPlaceholder") as string}
-                          className="font-mono text-xs"
-                        />
-                        <p className="text-xs text-slate-500">{t("settings:ideOpen.customCommandHint")}</p>
-                      </div>
-                    </div>
-                  ) : null}
               </section>
               <section className="settings-group">
                 <h3 className="settings-heading">{t("settings:experimental.title")}</h3>
@@ -3044,12 +2940,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        codexErrorHandling: normalizeCodexErrorHandlingPrefs(codexErrorHandling),
 	                        network,
 	                        codexAccount,
-                          defaultIde: {
-                            mode: defaultIde.mode,
-                            builtinId: defaultIde.builtinId,
-                            customName: defaultIde.customName,
-                            customCommand: defaultIde.customCommand,
-                          },
+                          defaultIde,
                           gitWorktree: {
                             gitPath: gitWorktreeGitPath,
                             externalGitToolId: gitWorktreeExternalGitToolId,
