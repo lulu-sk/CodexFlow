@@ -6,7 +6,7 @@ import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
-import { copyTextCrossPlatform, readClipboardFiles, snapshotClipboardFiles } from "@/lib/clipboard";
+import { copyTextCrossPlatform, readClipboardFiles, readPromptClipboard, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import AtCommandPalette, { type PaletteLevel } from "@/components/at-mention-new/AtCommandPalette";
 import type { AtCategoryId, AtItem, SearchScope } from "@/types/at";
@@ -19,6 +19,7 @@ import { Button } from "@/components/ui/button";
 import InteractiveImagePreview from "@/components/ui/interactive-image-preview";
 import {
   extractImagesFromPasteEvent,
+  insertTextAtCursor,
   isImageFileName,
   persistImages,
   dedupePastedImagesByFingerprint,
@@ -417,7 +418,7 @@ export function createPathChipsHistory(): PathChipsHistory {
 }
 
 /** 将外部任务操作和输入内容变化记录为同一步，即使正文未变化也可撤销。 */
-export function recordPathChipsHistoryChange(history: PathChipsHistory, before: PathChipsValueState, after: PathChipsValueState, transaction: PathChipsHistoryTransaction): void {
+export function recordPathChipsHistoryChange(history: PathChipsHistory, before: PathChipsValueState, after: PathChipsValueState, transaction?: PathChipsHistoryTransaction): void {
   const matches = history.current && buildValueStateSignature(history.current) === buildValueStateSignature(before);
   if (!matches) history.past = [];
   history.past.push(matches ? cloneHistorySnapshot(history.current!) : buildHistorySnapshot({ ...before, selection: createCollapsedSelection(before.draft.length) }));
@@ -573,7 +574,7 @@ function isRedoShortcut(event: React.KeyboardEvent<any>): boolean {
 /**
  * 中文说明：将 Windows 绝对路径转为 `file:///` 预览地址，供图片失效时回退显示。
  */
-function toWindowsFilePreviewUrl(winPath?: string): string {
+export function toWindowsFilePreviewUrl(winPath?: string): string {
   const raw = String(winPath || "").trim();
   if (!raw) return "";
   return `file:///${raw.replace(/\\/g, "/")}`;
@@ -582,7 +583,7 @@ function toWindowsFilePreviewUrl(winPath?: string): string {
 /**
  * 中文说明：判断给定 Chip 是否应按图片附件语义处理。
  */
-function isImageChip(chip?: Partial<PathChip>): boolean {
+export function isImageChip(chip?: Partial<PathChip>): boolean {
   const chipAny = chip as any;
   const fileName = String(chipAny?.fileName || "").trim();
   const type = String(chipAny?.type || "").trim().toLowerCase();
@@ -592,6 +593,45 @@ function isImageChip(chip?: Partial<PathChip>): boolean {
     chipKind: chipAny?.chipKind,
   }) === "image";
 }
+
+/** 复制或预览时按来源项目补全路径，避免在其他项目中引用同名文件。 */
+export function resolveChipWindowsFullPath(chip: Partial<PathChip>, winRoot?: string, projectWslRoot?: string): string {
+  try {
+    if (!chip) return "";
+    const direct = String(chip.winPath || "").trim();
+    if (direct) {
+      if (isAbsoluteWindowsPath(direct)) return toWindowsPathText(direct);
+      if (typeof winRoot === 'string' && winRoot) {
+        try { return joinWinAbs(winRoot, direct); } catch { /* ignore */ }
+      }
+      return toWindowsPathText(direct);
+    }
+    const wsl = String(chip.wslPath || "").trim();
+    if (!wsl) return "";
+    const m = wsl.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
+    if (m) {
+      const drive = m[1].toUpperCase();
+      const rest = m[2].replace(/\//g, "\\");
+      return `${drive}:\\${rest}`;
+    }
+    if (wsl.startsWith("/")) {
+      if (typeof projectWslRoot === 'string' && projectWslRoot && typeof winRoot === 'string' && winRoot) {
+        const rootW = projectWslRoot.replace(/\/$/, '');
+        if (wsl === rootW || wsl.startsWith(rootW + "/")) {
+          const rel = wsl.slice(rootW.length).replace(/^\/+/, '');
+          try { return joinWinAbs(winRoot, rel); } catch { /* ignore */ }
+        }
+      }
+      return ""; // 无法可靠映射到 Windows
+    }
+    if (typeof winRoot === 'string' && winRoot) {
+      try { return joinWinAbs(winRoot, wsl); } catch { return ""; }
+    }
+    return "";
+  } catch { return ""; }
+}
+
+type TransferredPaths = { list: string[]; droppedFiles: File[]; fromClipboard?: boolean; draft?: string };
 
 export default function PathChipsInput({
   chips,
@@ -646,7 +686,7 @@ export default function PathChipsInput({
   const [outsideDropDialog, setOutsideDropDialog] = useState<{
     open: boolean;
     outside: string[];
-    pending: { list: string[]; droppedFiles: File[]; fromClipboard?: boolean } | null;
+    pending: TransferredPaths | null;
   }>({ open: false, outside: [], pending: null });
   const [clipboardFileMessage, setClipboardFileMessage] = useState("");
   const [outsideDropApplying, setOutsideDropApplying] = useState(false);
@@ -990,7 +1030,7 @@ export default function PathChipsInput({
    * 将拖拽到输入框的 Windows 路径转换为 Chip 并追加（包含目录判定、图片预览与去重）。
    * 只处理事件已提取的路径；剪贴板里的过期路径会被跳过并提示。
    */
-  const applyDroppedWinPaths = useCallback(async (list: string[], droppedFiles: File[], fromClipboard?: boolean) => {
+  const applyDroppedWinPaths = useCallback(async ({ list, droppedFiles, fromClipboard, draft }: TransferredPaths) => {
     try {
       if (!Array.isArray(list) || list.length === 0) return;
 
@@ -1040,7 +1080,7 @@ export default function PathChipsInput({
         localKeys.add(it.key);
         return true;
       });
-      if (candidates.length === 0) return;
+      if (candidates.length === 0 && !draft) return;
 
       // 预览策略：优先使用 DataTransfer.files 生成 blob URL（避免 file:// 在 dev/受限环境下被拦截）
       // 注意：仅为“最终会加入 chips 的图片”创建 blob URL，避免去重后遗留未释放的 URL
@@ -1085,7 +1125,12 @@ export default function PathChipsInput({
         } as any;
       });
       const nextChips = buildMergedChips(items);
-      applyValueChange({ chips: nextChips });
+      const inserted = draft && inputRef.current ? insertTextAtCursor(inputRef.current, current.draft, draft) : null;
+      applyValueChange({
+        chips: nextChips,
+        draft: inserted?.next,
+        selection: inserted ? createCollapsedSelection(inserted.nextCaret) : undefined,
+      });
       logLayoutDiagnostic("drop.paths");
     } catch {}
   }, [applyValueChange, buildMergedChips, logLayoutDiagnostic, projectPathStyle, readCurrentValueState, runEnv, t, winRoot]);
@@ -1093,17 +1138,17 @@ export default function PathChipsInput({
   /**
    * 打开“目录外资源提醒”弹窗，并缓存待处理的拖拽数据。
    */
-  const openOutsideDropConfirm = useCallback((args: { outside: string[]; list: string[]; droppedFiles: File[]; fromClipboard?: boolean }) => {
+  const openOutsideDropConfirm = useCallback((args: TransferredPaths & { outside: string[] }) => {
     setOutsideDropDontWarnAgain(false);
     setOutsideDropDialog({
       open: true,
       outside: Array.isArray(args.outside) ? args.outside : [],
-      pending: { list: args.list, droppedFiles: args.droppedFiles, fromClipboard: args.fromClipboard },
+      pending: args,
     });
   }, []);
 
   /** 统一处理粘贴或拖入的文件路径，包括项目外文件确认。 */
-  const addTransferredPaths = async (list: string[], files: File[], fromClipboard?: boolean) => {
+  const addTransferredPaths = async (list: string[], files: File[], fromClipboard?: boolean, draft?: string) => {
     const paths = fromClipboard
       ? list
       : await Promise.all(list.map((entry) => entry.includes("%") ? preferExistingWinPathCandidate(entry) : entry));
@@ -1111,11 +1156,11 @@ export default function PathChipsInput({
     if (warnOutsideProjectDrop !== false && winRoot) {
       const outside = paths.filter((entry) => !isWinPathUnderRoot(entry, winRoot));
       if (outside.length) {
-        openOutsideDropConfirm({ outside, list: paths, droppedFiles: files, fromClipboard });
+        openOutsideDropConfirm({ outside, list: paths, droppedFiles: files, fromClipboard, draft });
         return;
       }
     }
-    await applyDroppedWinPaths(paths, files, fromClipboard);
+    await applyDroppedWinPaths({ list: paths, droppedFiles: files, fromClipboard, draft });
   };
 
   /**
@@ -1159,46 +1204,6 @@ export default function PathChipsInput({
     } catch { return String(chip?.wslPath || chip?.winPath || ''); }
   }, [projectWslRoot, winRoot]);
 
-  // 解析为 Windows 绝对路径（优先用于“复制路径”）：
-  // 1) 直接使用 chip.winPath
-  // 2) /mnt/<drive>/x -> X:\x
-  // 3) 绝对 WSL 路径且在 projectWslRoot 下 -> joinWinAbs(winRoot, rel)
-  // 4) 相对 WSL 路径 -> joinWinAbs(winRoot, path)
-  const resolveChipWindowsFullPath = useCallback((chip: any): string => {
-    try {
-      if (!chip) return "";
-      const direct = String(chip.winPath || "").trim();
-      if (direct) {
-        if (isAbsoluteWindowsPath(direct)) return toWindowsPathText(direct);
-        if (typeof winRoot === 'string' && winRoot) {
-          try { return joinWinAbs(winRoot, direct); } catch { /* ignore */ }
-        }
-        return toWindowsPathText(direct);
-      }
-      const wsl = String(chip.wslPath || "").trim();
-      if (!wsl) return "";
-      const m = wsl.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
-      if (m) {
-        const drive = m[1].toUpperCase();
-        const rest = m[2].replace(/\//g, "\\");
-        return `${drive}:\\${rest}`;
-      }
-      if (wsl.startsWith("/")) {
-        if (typeof projectWslRoot === 'string' && projectWslRoot && typeof winRoot === 'string' && winRoot) {
-          const rootW = projectWslRoot.replace(/\/$/, '');
-          if (wsl === rootW || wsl.startsWith(rootW + "/")) {
-            const rel = wsl.slice(rootW.length).replace(/^\/+/, '');
-            try { return joinWinAbs(winRoot, rel); } catch { /* ignore */ }
-          }
-        }
-        return ""; // 无法可靠映射到 Windows
-      }
-      if (typeof winRoot === 'string' && winRoot) {
-        try { return joinWinAbs(winRoot, wsl); } catch { return ""; }
-      }
-      return "";
-    } catch { return ""; }
-  }, [projectWslRoot, winRoot]);
 
   /**
    * 中文说明：按当前终端环境返回 Chip 的首选路径文本。
@@ -1208,11 +1213,11 @@ export default function PathChipsInput({
       if (runEnv === "wsl") {
         return resolveChipFullPath(chip) || String(chip?.wslPath || chip?.winPath || "");
       }
-      return resolveChipWindowsFullPath(chip) || String(chip?.winPath || chip?.wslPath || "");
+      return resolveChipWindowsFullPath(chip, winRoot, projectWslRoot) || String(chip?.winPath || chip?.wslPath || "");
     } catch {
       return String(chip?.winPath || chip?.wslPath || "");
     }
-  }, [resolveChipFullPath, resolveChipWindowsFullPath, runEnv]);
+  }, [resolveChipFullPath, winRoot, projectWslRoot, runEnv]);
 
   /**
    * 中文说明：解析图片 Chip 的稳定回退预览地址。
@@ -1221,10 +1226,10 @@ export default function PathChipsInput({
    */
   const resolveChipImageFallbackUrl = useCallback((chip?: Partial<PathChip>): string => {
     if (!isImageChip(chip)) return "";
-    const fullWinPath = resolveChipWindowsFullPath(chip as any);
+    const fullWinPath = chip && resolveChipWindowsFullPath(chip, winRoot, projectWslRoot);
     if (fullWinPath) return toWindowsFilePreviewUrl(fullWinPath);
     return toWindowsFilePreviewUrl(String((chip as any)?.winPath || ""));
-  }, [resolveChipWindowsFullPath]);
+  }, [winRoot, projectWslRoot]);
 
   /**
    * 中文说明：解析 Chip 可用于渲染的预览地址。
@@ -1410,6 +1415,12 @@ export default function PathChipsInput({
     setClipboardFileMessage("");
     try {
       const data = e.clipboardData;
+      const prompt = readPromptClipboard(data);
+      if (prompt) {
+        e.preventDefault();
+        await addTransferredPaths(prompt.paths, [], true, prompt.draft);
+        return;
+      }
       const { paths, files, hasFiles, hasImage, hasNonImage } = snapshotClipboardFiles(data);
       if (paths.length) {
         e.preventDefault();
@@ -1890,8 +1901,7 @@ export default function PathChipsInput({
                     if (outsideDropDontWarnAgain) {
                       try { await Promise.resolve(onWarnOutsideProjectDropChange?.(false)); } catch {}
                     }
-                    const { list, droppedFiles, fromClipboard } = outsideDropDialog.pending;
-                    await applyDroppedWinPaths(list, droppedFiles, fromClipboard);
+                    await applyDroppedWinPaths(outsideDropDialog.pending);
                     closeOutsideDropConfirm();
                   } finally {
                     setOutsideDropApplying(false);

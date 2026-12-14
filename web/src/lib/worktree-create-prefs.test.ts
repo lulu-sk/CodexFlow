@@ -7,6 +7,7 @@ import {
   loadWorktreeCreatePrefs,
   reconcileWorktreeCreatePrefs,
   saveWorktreeCreatePrefs,
+  worktreePromptImagePaths,
   type WorktreeCreatePrefs,
 } from "./worktree-create-prefs";
 
@@ -68,7 +69,8 @@ describe("worktree-create-prefs（创建面板偏好持久化）", () => {
       baseBranch: "main",
       remarkBaseName: "需求A",
       selectedChildWorktreeIds: ["wt-1"],
-      promptChips: [{ chipKind: "file", fileName: "README.md", winPath: "C:/repo/README.md" }],
+      promptChips: [{ chipKind: "file", fileName: "README.md", winPath: "C:/repo/README.md" },
+        { type: "image/png", fromPaste: true, winPath: "C:/example/image.png" }],
       promptDraft: "请先阅读 README",
       useYolo: false,
       useMultipleModels: true,
@@ -76,8 +78,11 @@ describe("worktree-create-prefs（创建面板偏好持久化）", () => {
       multiCounts: { codex: 1, claude: 2, gemini: 0, antigravity: 0, grok: 3 },
     };
     saveWorktreeCreatePrefs(repoProjectId, prefs);
+    expect(loadWorktreeCreatePrefs(repoProjectId)?.promptChips).toMatchObject(prefs.promptChips);
+    expect(worktreePromptImagePaths()).toContain("C:/example/image.png");
 
     clearWorktreeCreatePromptPrefs(repoProjectId);
+    expect(worktreePromptImagePaths()).not.toContain("C:/example/image.png");
 
     expect(loadWorktreeCreatePrefs(repoProjectId)).toEqual({
       ...prefs,

@@ -24,16 +24,16 @@ export type QuitConfirmDialogText = {
 
 export const QUIT_CONFIRM_LABELS: Record<string, QuitConfirmLabels> = {
   en: {
-    title: "Confirm exit",
-    message: "There are still {{count}} terminal session(s) running. Quit anyway?",
-    detail: "Quitting will close all running terminal sessions.",
+    title: "Quit CodexFlow?",
+    message: "Open sessions ({{count}}) will stop and won’t reopen automatically.",
+    detail: "Unsent input is saved automatically. Open a new session in the same project and select Drafts at the top right of the input box.",
     cancel: "Cancel",
     quit: "Quit",
   },
   zh: {
-    title: "确认退出",
-    message: "还有 {{count}} 个终端会话正在运行，确定要退出吗？",
-    detail: "退出将关闭所有仍在运行的终端会话。",
+    title: "确定退出吗？",
+    message: "退出将中断 {{count}} 个会话，下次启动不会自动恢复。",
+    detail: "未发送的内容会自动暂存。\n在原项目新建会话，点输入框右上角的「暂存」取回。",
     cancel: "取消",
     quit: "退出",
   },

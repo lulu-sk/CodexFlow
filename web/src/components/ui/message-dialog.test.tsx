@@ -4,6 +4,7 @@ import React, { act } from "react";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { confirmAction, showNotice } from "@/lib/message-dialog";
+import { PromptActions } from "../prompt-actions";
 import { Dialog, DialogContent } from "./dialog";
 import { MessageDialogHost } from "./message-dialog";
 
@@ -38,6 +39,38 @@ it("嵌套提示按顺序显示，回车不误删，Esc 只取消顶层并恢复
     expect(document.activeElement).toBe(source);
   } finally {
     act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("删除暂存内容先收起列表，取消保留内容，明确确认后才删除", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const container = document.createElement("div");
+  document.body.append(container);
+  const root = createRoot(container);
+  const item = { id: "sample", savedAt: 1, draft: "待确认内容", chips: [] };
+  const onDraft = vi.fn(() => true);
+  try {
+    await act(async () => root.render(<>
+      <PromptActions draft="" chips={[]} saved={[item]} onDraft={onDraft} />
+      <MessageDialogHost />
+    </>));
+    const panel = container.querySelector<HTMLElement>("[popover]")!;
+    panel.showPopover = vi.fn();
+    panel.hidePopover = vi.fn();
+    await act(async () => container.querySelector<HTMLButtonElement>("[popovertarget]")!.click());
+    await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="discardDraft"]')!.click());
+    expect(panel.hidePopover).toHaveBeenCalledOnce();
+    expect(document.querySelector('[role="alertdialog"]')?.textContent).toContain(item.draft);
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
+    expect(onDraft).not.toHaveBeenCalled();
+    await act(async () => panel.querySelector<HTMLButtonElement>('[aria-label="discardDraft"]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="alertdialog"] [data-cf-danger]')!.click());
+    expect(onDraft).toHaveBeenCalledOnce();
+    expect(onDraft).toHaveBeenCalledWith({ type: "delete", item });
+  } finally {
+    act(() => root.unmount());
+    container.remove();
     vi.unstubAllGlobals();
   }
 });

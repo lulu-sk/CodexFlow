@@ -104,6 +104,7 @@ import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
+import { PromptActions, promptActionClass, type DraftAction } from "@/components/prompt-actions";
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
@@ -280,14 +281,22 @@ const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
 const MESSAGE_SEND_SHORTCUT_STORAGE_KEY = "codexflow.messageSendShortcut";
 const HISTORY_DETAIL_LAYOUT_STORAGE_KEY = "codexflow.historyDetailLayout.v1";
 import {
+  addSavedInput,
   clearRendererDraftRecovery,
+  createSavedInput,
+  loadSavedInputs,
+  removeSavedInput,
+  SAVED_INPUTS_KEY,
+  RENDERER_DRAFT_RECOVERY_STORAGE_KEY,
   loadRendererDraftRecovery,
   restoreRecoveryPathChips,
   saveRendererDraftRecovery,
   serializeRecoveryPathChips,
+  type PersistedRecoveryTabInput,
   type PersistedRecoveryWorktreeCreateDraft,
 } from "@/lib/renderer-draft-recovery";
 import { findBestMatchingProjectScopeKey, pathMatchesProjectScope } from "@/lib/path-scope";
+import { projectPathKey } from "@/lib/project-identity";
 import { cn } from "@/lib/utils";
 import {
   cloneBuildRunCommandConfig,
@@ -302,7 +311,7 @@ import {
   loadWorktreeCreatePrefs,
   reconcileWorktreeCreatePrefs,
   saveWorktreeCreatePrefs,
-  type PersistedWorktreePromptChip,
+  worktreePromptImagePaths,
   type WorktreeCreatePrefs,
 } from "@/lib/worktree-create-prefs";
 import {
@@ -1172,10 +1181,23 @@ export default function CodexFlowManagerUI() {
   /**
    * 恢复仅在“同一 bootId”内有效的运行态草稿快照，用于补回渲染进程刷新造成的输入丢失。
    */
-  const restoredRendererDraftRecovery = useMemo(() => {
-    if (!appBootId) return null;
-    return loadRendererDraftRecovery({ currentBootId: appBootId });
+  const [restoredRendererDraftRecovery, draftArchiveFailed] = useMemo(() => {
+    let failed = false;
+    const recovery = appBootId ? loadRendererDraftRecovery({
+      currentBootId: appBootId,
+      onArchiveFailed: () => { failed = true; },
+    }) : null;
+    return [recovery, failed] as const;
   }, [appBootId]);
+  const [savedInputs, setSavedInputs] = useState(loadSavedInputs);
+  useEffect(() => {
+    /** 一份草稿只能取回一次，独立窗口同步更新可选列表。 */
+    const refresh = (event: StorageEvent) => {
+      if (event.key === SAVED_INPUTS_KEY) setSavedInputs(loadSavedInputs());
+    };
+    window.addEventListener("storage", refresh);
+    return () => window.removeEventListener("storage", refresh);
+  }, []);
   /**
    * 将恢复快照中的 tab 输入草稿还原为运行态 state 初始值。
    */
@@ -1294,89 +1316,23 @@ export default function CodexFlowManagerUI() {
 		  }, [worktreeCreateDialog.open]);
 
 		  /**
-		   * 将 worktree 创建面板的 PathChip 转为可持久化的最小结构（用于 localStorage）。
-		   * - 会过滤 `fromPaste` 的临时图片：这些文件会在应用关闭/下次启动时清理，跨会话持久化没有意义；
-		   * - 去除 blob/previewUrl 等运行态字段，避免序列化失败或产生无效数据。
-		   */
-		  const toPersistedWorktreePromptChips = useCallback((chips: PathChip[]): PersistedWorktreePromptChip[] => {
-		    const list = Array.isArray(chips) ? chips : [];
-		    const out: PersistedWorktreePromptChip[] = [];
-		    for (const chip of list) {
-		      if (!chip) continue;
-		      if ((chip as any).fromPaste) continue;
-		      const winPath = String((chip as any).winPath || "").trim();
-		      const wslPath = String((chip as any).wslPath || "").trim();
-		      const fileName = String((chip as any).fileName || "").trim();
-		      const rulePath = String((chip as any).rulePath || "").trim();
-		      const kind = String((chip as any).chipKind || "").trim();
-		      const chipKind = (kind === "file" || kind === "image" || kind === "rule") ? (kind as any) : undefined;
-		      const isDir = typeof (chip as any).isDir === "boolean" ? (chip as any).isDir : undefined;
-		      if (!winPath && !wslPath && !fileName && !rulePath) continue;
-		      out.push({
-		        chipKind,
-		        winPath: winPath || undefined,
-		        wslPath: wslPath || undefined,
-		        fileName: fileName || undefined,
-		        isDir,
-		        rulePath: rulePath || undefined,
-		      });
-		    }
-		    return out;
-		  }, []);
-
-		  /**
-		   * 将持久化的提示词 chips 还原为 PathChip（不恢复预览，仅用于显示与插入路径）。
-		   */
-		  const restoreWorktreePromptChips = useCallback((chips: PersistedWorktreePromptChip[] | null | undefined): PathChip[] => {
-		    const list = Array.isArray(chips) ? chips : [];
-		    const out: PathChip[] = [];
-		    for (const chip of list) {
-		      if (!chip) continue;
-		      const winPath = String(chip.winPath || "").trim();
-		      const wslPath = String(chip.wslPath || "").trim();
-		      const fileName = String(chip.fileName || "").trim();
-		      const rulePath = String(chip.rulePath || "").trim();
-		      const kind = String(chip.chipKind || "").trim();
-		      const chipKind = (kind === "file" || kind === "image" || kind === "rule") ? (kind as any) : undefined;
-		      const isDir = typeof chip.isDir === "boolean" ? chip.isDir : undefined;
-		      if (!winPath && !wslPath && !fileName && !rulePath) continue;
-		      out.push({
-		        id: uid(),
-		        blob: new Blob(),
-		        previewUrl: "",
-		        type: chipKind === "rule" ? "text/rule" : "text/path",
-		        size: 0,
-		        saved: true,
-		        fromPaste: false,
-		        winPath: winPath || undefined,
-		        wslPath: wslPath || undefined,
-		        fileName: fileName || (wslPath ? (wslPath.split("/").pop() || "") : "") || undefined,
-		        chipKind,
-		        rulePath: rulePath || undefined,
-		        isDir: isDir as any,
-		      } as any);
-		    }
-		    return out;
-		  }, []);
-
-		  /**
 		   * 从 worktreeCreateDialog 状态提取可持久化偏好（用于“每个项目独立记录上次设置”）。
 		   */
-		  const buildWorktreeCreatePrefsFromDialog = useCallback((state: WorktreeCreateDialogState): WorktreeCreatePrefs => {
+		  const buildWorktreeCreatePrefsFromDialog = useCallback((state: WorktreeCreateDialogDraftRecord): WorktreeCreatePrefs => {
 		    const singleProviderId = normalizeWorktreeProviderId(state.singleProviderId);
 		    const multiCounts = normalizeWorktreeProviderCounts(state.multiCounts);
 		    return {
 		      baseBranch: String(state.baseBranch || "").trim(),
 		      remarkBaseName: normalizeWorktreeRemarkBaseName(state.remarkBaseName),
 		      selectedChildWorktreeIds: Array.isArray(state.selectedChildWorktreeIds) ? state.selectedChildWorktreeIds.map((x) => String(x || "").trim()).filter(Boolean) : [],
-		      promptChips: toPersistedWorktreePromptChips(state.promptChips),
+		      promptChips: serializeRecoveryPathChips(state.promptChips),
 		      promptDraft: String(state.promptDraft ?? ""),
 		      useYolo: !!state.useYolo,
 		      useMultipleModels: !!state.useMultipleModels,
 		      singleProviderId,
 		      multiCounts,
 		    };
-		  }, [toPersistedWorktreePromptChips]);
+		  }, []);
 
 		  /**
 		   * 清理指定 repo 的 worktree 创建偏好防抖计时器，避免旧快照在重置后回写。
@@ -1474,14 +1430,14 @@ export default function CodexFlowManagerUI() {
 			      multiCounts: worktreeCreateDialog.multiCounts,
 			    };
 
-				    // localStorage：仅保存可跨会话复用的字段（过滤 fromPaste、去掉运行态字段）
+				    // 保存稳定路径，图片预览在下次打开时从磁盘读取。
 				    try {
 				      const timers = worktreeCreatePrefsPersistTimersRef.current;
 				      clearWorktreeCreatePrefsPersistTimer(repoId);
 				      const snapshot = worktreeCreateDialog;
 				      const timer = window.setTimeout(() => {
-				        try { saveWorktreeCreatePrefs(repoId, buildWorktreeCreatePrefsFromDialog(snapshot)); } catch {}
-				        try { delete worktreeCreatePrefsPersistTimersRef.current[repoId]; } catch {}
+				        if (saveWorktreeCreatePrefs(repoId, buildWorktreeCreatePrefsFromDialog(snapshot)))
+				          delete worktreeCreatePrefsPersistTimersRef.current[repoId];
 				      }, 240);
 				      timers[repoId] = timer;
 				    } catch {}
@@ -1527,6 +1483,12 @@ export default function CodexFlowManagerUI() {
 	    updatedAt: 0,
 	    error: undefined,
 	  }));
+  const archiveWarningPending = useRef(draftArchiveFailed);
+  useEffect(() => {
+    if (!archiveWarningPending.current) return;
+    archiveWarningPending.current = false;
+    showNotice({ title: t("terminal:savedDrafts"), message: t("terminal:archiveDraftFailed") });
+  }, [t]);
   const pendingCommandSendByTabRef = useRef(new Set<string>());
 	  const [worktreeRecycleDialog, setWorktreeRecycleDialog] = useState<WorktreeRecycleDialogState>(() => ({
 	    open: false,
@@ -1645,6 +1607,12 @@ export default function CodexFlowManagerUI() {
     () => visibleProjects.find((p) => p.id === selectedProjectId) || null,
     [visibleProjects, selectedProjectId]
   );
+  // 重新扫描项目可能改变编号，按完整目录匹配，避免同名项目串用草稿。
+  const projectDrafts = useMemo(() => {
+    if (!selectedProject) return [];
+    const key = projectPathKey(selectedProject);
+    return savedInputs.filter((item) => item.projectPath ? item.projectPath === key : item.projectId === selectedProject.id);
+  }, [savedInputs, selectedProject]);
   const [projectSort, setProjectSort] = useState<ProjectSortKey>(() => {
     if (typeof window === "undefined") return "recent";
     try {
@@ -3720,13 +3688,12 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 渲染输入区上方的计时状态和历史入口；继续会话尚未计时时也保留历史入口。
+   * 输入区状态栏保留复制和暂存入口。
    */
-  const renderAgentTurnStatusBar = useCallback((tabId: string, wrapperClassName: string = "mb-0.5 px-1", historySessionId?: string) => {
-    const id = String(tabId || "").trim();
+  const renderAgentTurnStatusBar = useCallback((tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) => {
+    const id = tab.id;
     const state = id ? agentTurnTimerByTab[id] : undefined;
-    const hasHistoryBinding = !!String(historySessionId || "").trim();
-    if (!state && !hasHistoryBinding) return null;
+    const hasHistoryBinding = !!tab.historySessionId?.trim();
     const historyVisible = centerMode === "history" && activeTabId === id;
     const historyActionLabel = String(t(historyVisible ? "terminal:hideSessionHistory" : "terminal:viewSessionHistory"));
     const working = state?.status === "working";
@@ -3820,9 +3787,9 @@ export default function CodexFlowManagerUI() {
             </ScrollArea>
           </div>
         </div> : null}
-        <button
+        {hasHistoryBinding && <button
           type="button"
-          className="inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-slate-500/80 transition-colors hover:bg-slate-100 hover:text-slate-700 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] dark:text-slate-400/70 dark:hover:bg-slate-800 dark:hover:text-slate-200 sm:text-xs"
+          className={promptActionClass}
           title={historyActionLabel}
           aria-label={historyActionLabel}
           aria-pressed={historyVisible}
@@ -3840,17 +3807,18 @@ export default function CodexFlowManagerUI() {
         >
           <HistoryIcon className="h-3 w-3" />
           <span>{historyActionLabel}</span>
-        </button>
+        </button>}
+        {actions}
         </div>
       </div>
     );
   }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, scheduleFocusForTab, selectedProjectId, setCenterMode, t]);
 
   /** 在状态栏内部更新秒表，避免牵动项目列表、历史列表和输入框。 */
-  function renderAgentTurnClock(tabId: string, wrapperClassName: string, historySessionId?: string) {
-    const state = agentTurnTimerByTab[tabId];
-    return <AgentTurnClock active={activeTabId === tabId} working={state?.status === "working"} scheduledAt={state?.autoContinueScheduledAt}>
-      {() => renderAgentTurnStatusBar(tabId, wrapperClassName, historySessionId)}
+  function renderAgentTurnClock(tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) {
+    const state = agentTurnTimerByTab[tab.id];
+    return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working"} scheduledAt={state?.autoContinueScheduledAt}>
+      {() => renderAgentTurnStatusBar(tab, actions, wrapperClassName)}
     </AgentTurnClock>;
   }
 
@@ -8572,6 +8540,38 @@ export default function CodexFlowManagerUI() {
   const chipPreviewUrlsRef = useRef<Set<string>>(new Set());
   const chipResourceRef = useRef<Map<string, PathChip>>(new Map());
 
+  // 只在附件变化时更新主进程的保留清单，避免逐字输入产生跨进程通信。
+  useEffect(() => {
+    // 转存失败时图片清单不完整，跳过本次启动的自动回收。
+    if (draftArchiveFailed || isDetachedTabWindow || !appBootId || !window.host?.images?.retainDrafts) return;
+    /** 同时保护未打开的历史草稿、工作区初始提示词和所有窗口的在编图片。 */
+    const retain = () => {
+      try {
+        const prompts = worktreeCreateDraftByRepoIdRef.current;
+        const paths = new Set(worktreePromptImagePaths(new Set(Object.keys(prompts))));
+        const tabs = Object.values(tabsByProject).flat().filter((tab) => tab.kind !== "git");
+        const inputs = tabs.some((tab) => !isTabOwnedByWindow(tab, currentWindowId))
+          ? loadRendererDraftRecovery({ currentBootId: appBootId })?.tabInputsByTab : undefined;
+        const lists = [
+          ...savedInputs.map((item) => item.chips),
+          ...tabs.map((tab) => isTabOwnedByWindow(tab, currentWindowId) ? chipsByTab[tab.id] : inputs?.[tab.id]?.chips),
+          ...Object.values(prompts).map((state) => state.promptChips),
+        ];
+        for (const chips of lists)
+          for (const chip of chips || [])
+            if (chip.winPath && (chip.fromPaste || isGeminiImageChip(chip))) paths.add(chip.winPath);
+        window.host.images?.retainDrafts([...paths].filter((p) => /^(?:[a-z]:[\\/]|\\\\|\/)/i.test(p)));
+      } catch { console.warn("未能更新草稿图片保留清单"); }
+    };
+    /** 独立窗口写入草稿时重新读取附件清单。 */
+    const sync = (event: StorageEvent) => {
+      if (event.key === RENDERER_DRAFT_RECOVERY_STORAGE_KEY) retain();
+    };
+    retain();
+    window.addEventListener("storage", sync);
+    return () => window.removeEventListener("storage", sync);
+  }, [appBootId, currentWindowId, draftArchiveFailed, isDetachedTabWindow, tabsByProject, chipsByTab, savedInputs, worktreeCreateDialog.promptChips]);
+
   useEffect(() => {
     return () => {
       try {
@@ -8656,63 +8656,67 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 将“同一 bootId 内有效”的输入草稿与 worktree 创建草稿写入本地，供渲染刷新后恢复。
+   * 刷新时原位恢复，重启后同项目的所有输入框都可手动取回草稿。
    */
   const rendererDraftRecoverySaveTimerRef = useRef<number | null>(null);
+  const flushDraftsRef = useRef<() => boolean>(() => false);
   useEffect(() => {
     if (typeof window === "undefined") return;
-    if (!appBootId) return;
+    // 转存失败时旧快照仍是唯一副本，不能被新输入或空白页覆盖。
+    if (!appBootId || draftArchiveFailed) return;
     /** 保存时读取最新输入，避免使用父组件上次渲染留下的旧草稿。 */
     const saveSnapshot = () => {
       try {
         const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
-        const knownTabIds = new Set<string>();
-        for (const list of Object.values(tabsByProject || {})) {
+        const tabInputsByTab: Record<string, PersistedRecoveryTabInput> = {};
+        let otherInputs: Record<string, PersistedRecoveryTabInput> | undefined;
+        for (const [projectId, list] of Object.entries(tabsByProject)) {
           for (const tab of list || []) {
-            if (tab?.id) knownTabIds.add(tab.id);
+            if (tab.kind === "git") continue;
+            if (!isTabOwnedByWindow(tab, currentWindowId)) {
+              otherInputs ??= loadRendererDraftRecovery({ currentBootId: appBootId })?.tabInputsByTab || {};
+              if (otherInputs[tab.id]) tabInputsByTab[tab.id] = otherInputs[tab.id];
+              continue;
+            }
+            const draft = draftByTab[tab.id] || "";
+            const chips = serializeRecoveryPathChips(chipsByTab[tab.id]);
+            if (!draft && !chips.length) continue;
+            tabInputsByTab[tab.id] = { draft, chips, projectId, projectPath: projectPathKey(projectsById.get(projectId) || {}), tabName: tab.name };
           }
-        }
-
-        const tabInputsByTab: Record<string, { draft: string; chips: ReturnType<typeof serializeRecoveryPathChips> }> = {};
-        for (const tabId of knownTabIds) {
-          const draft = String(draftByTab[tabId] ?? "");
-          const chips = serializeRecoveryPathChips(chipsByTab[tabId] || []);
-          if (!draft && chips.length === 0) continue;
-          tabInputsByTab[tabId] = { draft, chips };
         }
 
         const worktreeCreateDraftByRepoId: Record<string, PersistedRecoveryWorktreeCreateDraft> = {};
         for (const [repoIdRaw, draftState] of Object.entries(worktreeCreateDraftByRepoIdRef.current || {})) {
           const repoId = String(repoIdRaw || "").trim();
           if (!repoId || !draftState) continue;
-          const singleProviderId = normalizeWorktreeProviderId(draftState.singleProviderId);
-          worktreeCreateDraftByRepoId[repoId] = {
-            baseBranch: String(draftState.baseBranch || "").trim(),
-            remarkBaseName: normalizeWorktreeRemarkBaseName(draftState.remarkBaseName),
-            selectedChildWorktreeIds: Array.isArray(draftState.selectedChildWorktreeIds) ? draftState.selectedChildWorktreeIds.map((id) => String(id || "").trim()).filter(Boolean) : [],
-            promptChips: serializeRecoveryPathChips(draftState.promptChips || []),
-            promptDraft: String(draftState.promptDraft ?? ""),
-            useYolo: !!draftState.useYolo,
-            useMultipleModels: !!draftState.useMultipleModels,
-            singleProviderId,
-            multiCounts: normalizeWorktreeProviderCounts(draftState.multiCounts),
-          };
+          worktreeCreateDraftByRepoId[repoId] = buildWorktreeCreatePrefsFromDialog(draftState);
         }
 
         if (Object.keys(tabInputsByTab).length === 0 && Object.keys(worktreeCreateDraftByRepoId).length === 0) {
           clearRendererDraftRecovery();
-          return;
+          return true;
         }
 
-        saveRendererDraftRecovery({
+        return saveRendererDraftRecovery({
           version: 1,
           savedAt: Date.now(),
           bootId: appBootId,
           tabInputsByTab,
           worktreeCreateDraftByRepoId,
         });
-      } catch {}
+      } catch { return false; }
     };
+    /** 退出前同步补写防抖期内的最后一次编辑，包括尚未关闭的工作区面板。 */
+    const flush = () => {
+      let saved = true;
+      for (const id of Object.keys(worktreeCreatePrefsPersistTimersRef.current)) {
+        const state = worktreeCreateDraftByRepoIdRef.current[id];
+        if (state && !saveWorktreeCreatePrefs(id, buildWorktreeCreatePrefsFromDialog(state))) saved = false;
+      }
+      return saveSnapshot() && saved;
+    };
+    flushDraftsRef.current = flush;
+    window.addEventListener("pagehide", flush);
     /** 输入变化只重排保存任务，不刷新整个应用。 */
     const scheduleSave = () => {
       if (rendererDraftRecoverySaveTimerRef.current)
@@ -8722,6 +8726,7 @@ export default function CodexFlowManagerUI() {
     scheduleSave();
     const unsubscribe = inputValuesByTabRef.subscribe(scheduleSave);
     return () => {
+      window.removeEventListener("pagehide", flush);
       unsubscribe();
       if (rendererDraftRecoverySaveTimerRef.current) {
         window.clearTimeout(rendererDraftRecoverySaveTimerRef.current);
@@ -8730,6 +8735,10 @@ export default function CodexFlowManagerUI() {
     };
   }, [
     appBootId,
+    currentWindowId,
+    draftArchiveFailed,
+    buildWorktreeCreatePrefsFromDialog,
+    projectsById,
     chipsByTab,
     inputValuesByTabRef,
     tabsByProject,
@@ -9232,14 +9241,16 @@ export default function CodexFlowManagerUI() {
     return () => { try { off && off(); } catch {} };
   }, [bindHistorySessionIdToTab, failAgentTurnTimer, handleAgentCompletion, handleSubagentCompletion, interruptAgentTurnTimer, notifyLog, prefetchHistoryForTabSilently, resolveExternalTabId, scheduleHistoryBindingRetry, t]);
 
+  // 退出也用同一套确认。写入失败时，优先提醒用户复制内容。
   useEffect(() => window.host.app?.onQuitConfirm?.(async ({ token, count }) => {
     if (!token) return;
     let accepted = false;
     try {
+      const saved = flushDraftsRef.current();
       accepted = await confirmAction({
         title: t("common:quitConfirm.title"),
         message: [t("common:quitConfirm.message", { count }),
-          t("common:quitConfirm.detail")].join("\n"),
+          t(saved ? "common:quitConfirm.detail" : "common:quitConfirm.draftFailed")].join("\n"),
         confirmLabel: t("common:quitConfirm.quit"),
       });
     } finally {
@@ -10548,6 +10559,70 @@ export default function CodexFlowManagerUI() {
     return history;
   }
 
+  /** 存入和取回都先保存目标，再清空来源，避免存储失败时丢失输入。 */
+  function handleSavedInput(tab: ConsoleTab, action: DraftAction): boolean {
+    if (!selectedProject || tab.id !== activeTabId) return false;
+    const tabId = tab.id;
+    const history = getInputHistory(tabId);
+    if (history.busy || pendingCommandSendByTabRef.current.has(tabId)) return false;
+    /** 另一窗口可能已取回同一条内容，失败时同步列表。 */
+    const failed = () => {
+      setSavedInputs(loadSavedInputs());
+      showNotice({ title: t("terminal:savedDrafts"), message: t("terminal:saveDraftFailed") });
+      return false;
+    };
+    /** 同步更新输入框，退出前的保存也能立即读取新值。 */
+    const apply = (value: PathChipsValueState) => {
+      setDraftByTab((current) => ({ ...current, [tabId]: value.draft }));
+      setChipsByTab((current) => ({ ...current, [tabId]: value.chips }));
+    };
+    try {
+      if (action.type !== "store" && (!projectDrafts.includes(action.item)
+        || !loadSavedInputs().some((draft) => draft.id === action.item.id))) return failed();
+      if (action.type === "delete") {
+        setSavedInputs(removeSavedInput(action.item.id));
+        return true;
+      }
+      const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
+      const before = { draft: draftByTab[tabId] || "", chips: chipsByTab[tabId] || [] };
+      const storing = action.type === "store";
+      const item = storing ? createSavedInput({
+        ...before, projectId: selectedProject.id, projectPath: projectPathKey(selectedProject), tabName: tab.name,
+      }) : action.item;
+      const after = storing ? { draft: "", chips: [] } : {
+        draft: [before.draft, item.draft].filter(Boolean).join("\n"),
+        chips: mergePathChips(before.chips, restoreRecoveryPathChips(item.chips)),
+      };
+      const added = storing ? addSavedInput(item) : null;
+      apply(after);
+      try {
+        if (!flushDraftsRef.current()) throw new Error("输入框保存失败");
+        setSavedInputs(added ?? removeSavedInput(item.id));
+      } catch {
+        apply(before);
+        if (added) removeSavedInput(item.id);
+        flushDraftsRef.current();
+        return failed();
+      }
+      recordPathChipsHistoryChange(history, before, after, {
+        /** 撤销和重做时，暂存列表与输入框同步移动同一份内容。 */
+        async restore(direction) {
+          try {
+            const putBack = direction === "undo" ? !storing : storing;
+            setSavedInputs(putBack ? addSavedInput(item) : removeSavedInput(item.id));
+            return true;
+          } catch { return failed(); }
+        },
+      });
+      requestAnimationFrame(() => {
+        const editor = document.getElementById("cf-console-input-" + tabId)?.querySelector("textarea");
+        editor?.focus({ preventScroll: true });
+        editor?.setSelectionRange(editor.value.length, editor.value.length);
+      });
+      return true;
+    } catch { return failed(); }
+  }
+
   /** 将预约操作与草稿变化一起写入输入框历史，恢复失败时不移动历史位置。 */
   function recordScheduledMessageChange(tabId: string, token: string | undefined, change?: (current: PathChipsValueState) => PathChipsValueState): void {
     const values = inputValuesByTabRef.current;
@@ -11434,7 +11509,7 @@ export default function CodexFlowManagerUI() {
 
 	    const defaultProvider = normalizeWorktreeProviderId(activeProviderId);
 
-	    // 读取“按项目隔离”的上次设置：优先内存缓存（保留 fromPaste 图片），其次 localStorage（过滤 fromPaste）
+	    // 优先使用内存中的即时编辑，其次读取上次启动保存的内容。
 	    const cached = worktreeCreateDraftByRepoIdRef.current[repoId] || null;
 	    const persisted = loadWorktreeCreatePrefs(repoId);
 	    const restored = cached
@@ -11454,7 +11529,7 @@ export default function CodexFlowManagerUI() {
 	              baseBranch: persisted.baseBranch,
 	              remarkBaseName: persisted.remarkBaseName,
 	              selectedChildWorktreeIds: persisted.selectedChildWorktreeIds,
-	              promptChips: restoreWorktreePromptChips(persisted.promptChips),
+	              promptChips: restoreRecoveryPathChips(persisted.promptChips),
 	              promptDraft: persisted.promptDraft,
 	              useYolo: persisted.useYolo,
 	              useMultipleModels: persisted.useMultipleModels,
@@ -11519,7 +11594,7 @@ export default function CodexFlowManagerUI() {
         return { ...prev, branches: [], baseBranch: "", loadingBranches: false, requiresInitialCommit: false, error: String(e?.message || e) };
       });
     }
-	  }, [activeProviderId, resolveDefaultWorktreeRemarkBaseName, resolveWorktreeManagementParentProjectId, restoreWorktreePromptChips, t]);
+	  }, [activeProviderId, resolveDefaultWorktreeRemarkBaseName, resolveWorktreeManagementParentProjectId, t]);
 
   /**
    * 关闭 worktree 创建面板（不执行创建）。
@@ -14645,7 +14720,10 @@ export default function CodexFlowManagerUI() {
             );
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
-            const inputStatusBar = renderAgentTurnClock(tab.id, "mb-0.5 px-1", tab.historySessionId);
+            const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
+              saved={projectDrafts}
+              onDraft={(action) => handleSavedInput(tab, action)} />;
+            const inputStatusBar = renderAgentTurnClock(tab, actions, "mb-0.5 px-1");
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
             const tabExecEnv = getTabExecEnv(tab.id, tab.providerId);
@@ -14732,10 +14810,11 @@ export default function CodexFlowManagerUI() {
                           className="relative flex flex-1 flex-col rounded-[26px] bg-[var(--cf-surface-solid)] shadow-apple-lg animate-[cfFullscreenPanelEnter_260ms_cubic-bezier(0.4,0,0.2,1)_both] data-[state=closing]:animate-[cfFullscreenPanelExit_220ms_cubic-bezier(0.4,0,0.2,1)_forwards]"
                           >
                             <div className="h-5 shrink-0">
-                              {renderAgentTurnClock(tab.id, "px-4 pt-0.5 pb-0.5", tab.historySessionId)}
+                              {renderAgentTurnClock(tab, actions, "px-4")}
                             </div>
                             {scheduledList}
                             <PathChipsInput
+                              id={"cf-console-input-" + tab.id}
                               history={getInputHistory(tab.id)}
                               placeholder={inputPlaceholder}
                               chips={chipsByTab[tab.id] || []}
@@ -14796,6 +14875,7 @@ export default function CodexFlowManagerUI() {
                         {inputStatusBar}
                       </div>
                       <PathChipsInput
+                        id={"cf-console-input-" + tab.id}
                         history={getInputHistory(tab.id)}
                         placeholder={inputPlaceholder}
                         chips={chipsByTab[tab.id] || []}
@@ -17329,8 +17409,9 @@ export default function CodexFlowManagerUI() {
                 ) : null}
 
                 <div className="space-y-1">
-                  <div className="text-xs font-semibold text-slate-700 dark:text-[var(--cf-text-primary)]">
+                  <div className="flex items-center text-xs font-semibold text-slate-700 dark:text-[var(--cf-text-primary)]">
                     {t("projects:worktreeInitialPrompt", "初始提示词") as string}
+                    <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft} />
                   </div>
                   <div className="relative w-full">
                     <PathChipsInput
@@ -17408,8 +17489,9 @@ export default function CodexFlowManagerUI() {
                   >
                     <div className="flex h-full w-full flex-col">
                       <div className="px-6 pt-5 pb-4 border-b border-slate-100/80 dark:border-slate-800/60">
-                        <div className="text-sm font-semibold text-slate-800 dark:text-[var(--cf-text-primary)]">
+                        <div className="flex items-center pr-6 text-sm font-semibold text-slate-800 dark:text-[var(--cf-text-primary)]">
                           {t("projects:worktreeInitialPrompt", "初始提示词") as string}
+                          <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft} />
                         </div>
                       </div>
 

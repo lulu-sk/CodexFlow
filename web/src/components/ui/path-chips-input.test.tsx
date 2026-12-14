@@ -7,6 +7,7 @@ import PathChipsInput, { buildPathChipFromPath, mergePathChips, createPathChipsH
 import { ScheduledMessageQueue, type ScheduledMessageResult, type ScheduledMessageRepeatEnd } from "../../../../electron/scheduledMessages";
 import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
+import { PromptActions } from "@/components/prompt-actions";
 import { persistImages } from "@/lib/clipboardImages";
 import { releasePastedImage } from "@/lib/imageResourceRegistry";
 
@@ -548,8 +549,89 @@ describe("PathChipsInput（复制名称按钮）", () => {
   });
 });
 
+describe("输入框暂存", () => {
+  it("同一入口保存和取回，不显示数量，编辑时可右键追加", async () => {
+    const mounted = createMountedRoot();
+    const onDraft = vi.fn(() => true);
+    const item = { id: "one", savedAt: 1, draft: "待取回", chips: [{ fileName: "notes.txt", winPath: "/example/notes.txt" }] };
+    try {
+      await act(async () => mounted.root.render(<PromptActions chips={[]} draft="" saved={[]} onDraft={onDraft} />));
+      const trigger = mounted.host.querySelector<HTMLButtonElement>("button[popovertarget]")!;
+      const panel = mounted.host.querySelector<HTMLElement>('[role="dialog"]')!;
+      panel.showPopover = vi.fn();
+      panel.hidePopover = vi.fn();
+      await act(async () => trigger.click());
+      expect(panel.textContent).toContain("emptyDraftsHint");
+      panel.matches = () => false;
+      await act(async () => { panel.dispatchEvent(new Event("toggle")); });
+      await act(async () => mounted.root.render(<PromptActions chips={[]} draft="正在写" saved={[item]} onDraft={onDraft} />));
+      expect(trigger.textContent).toBe("savedDrafts");
+      expect(mounted.host.querySelectorAll("button")).toHaveLength(2);
+      await act(async () => trigger.click());
+      expect(onDraft).toHaveBeenCalledWith({ type: "store" });
+      expect(panel.showPopover).toHaveBeenCalledOnce();
+      await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
+      expect(panel.textContent).toContain("appendDraftHint");
+      expect(panel.textContent).toContain("待取回");
+      expect(panel.textContent).toContain("notes.txt");
+      await act(async () => panel.querySelector("button")!.click());
+      expect(onDraft).toHaveBeenLastCalledWith({ type: "take", item });
+      expect(panel.hidePopover).toHaveBeenCalledOnce();
+    } finally {
+      mounted.unmount();
+    }
+  });
+});
+
 describe("PathChipsInput 文件粘贴", () => {
   afterEach(() => vi.unstubAllGlobals());
+
+  it("复制整份图文输入，跨项目使用源目录绝对路径，粘贴替换选区且可一起撤销", async () => {
+    const mounted = createMountedRoot();
+    const originalCopy = document.execCommand;
+    const data = new Map<string, string>();
+    const clipboardData = {
+      setData: (key: string, value: string) => data.set(key, value),
+      getData: (key: string) => data.get(key) || "",
+    };
+    document.execCommand = () => {
+      const copy = new Event("copy", { cancelable: true });
+      Object.defineProperty(copy, "clipboardData", { value: clipboardData });
+      document.dispatchEvent(copy);
+      return copy.defaultPrevented;
+    };
+    const pathExists = vi.fn(async () => ({ ok: true, exists: true, isFile: true, isDirectory: false }));
+    vi.stubGlobal("host", { utils: { pathExists } });
+    try {
+      const chips = [createPathChip({ winPath: "docs\\example file.txt" }),
+        createPathChip({ winPath: "C:\\example\\image.png", fromPaste: true, type: "image/png" })];
+      await act(async () => mounted.root.render(<PromptActions chips={[]} draft="文字" />));
+      expect(mounted.host.querySelector("button")!.textContent).toBe("terminal:copyPrompt");
+      await act(async () => mounted.root.render(<PromptActions chips={chips} draft="" />));
+      expect(mounted.host.querySelector("button")!.textContent).toBe("terminal:copyPrompt");
+      await act(async () => mounted.root.render(<PromptActions project={{ winPath: "C:\\source" }} chips={chips} draft={"首行\n次行"} />));
+      expect(mounted.host.querySelector("button")!.textContent).toBe("terminal:copyPrompt");
+      await act(async () => mounted.host.querySelector("button")!.click());
+      expect(data.get("text/plain")).toBe("C:\\source\\docs\\example file.txt\nC:\\example\\image.png\n首行\n次行");
+      expect(data.get("text/html")).toContain('data-codexflow-paths="2"');
+      await act(async () => mounted.root.render(<Harness initialDraft="前选中后" />));
+      const editor = getEditor(mounted.host);
+      editor.setSelectionRange(1, 3);
+      const paste = new Event("paste", { bubbles: true, cancelable: true });
+      Object.defineProperty(paste, "clipboardData", { value: clipboardData });
+      await act(async () => { editor.dispatchEvent(paste); });
+      expect(paste.defaultPrevented).toBe(true);
+      expect(editor.value).toBe("前首行\n次行后");
+      expect(getChipCount(mounted.host)).toBe(2);
+      expect(getChipPreviewImage(mounted.host).getAttribute("src")).toContain("example/image.png");
+      await dispatchKeyDown(editor, { ctrlKey: true, key: "z" });
+      expect(getChipCount(mounted.host)).toBe(0);
+      expect(editor.value).toBe("前选中后");
+    } finally {
+      document.execCommand = originalCopy;
+      mounted.unmount();
+    }
+  });
 
   it.each(["事件路径", "系统文件列表"] as const)("从%s添加多文件，保留草稿并支持撤销", async (source) => {
     const mounted = createMountedRoot();

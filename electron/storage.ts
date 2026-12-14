@@ -768,6 +768,8 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   preserveNames.add('history.favorites.json');
   preserveNames.add(HISTORY_CUSTOM_TITLES_FILE);
   preserveNames.add('Local Storage');
+  // 草稿只记录图片路径，未被引用的图片由启动清理流程回收。
+  preserveNames.add('assets');
   preserveNames.add('debug.config.jsonc');
   // 历史详情缓存由服务按数据库使用权清理。
   preserveNames.add('history-detail-v1');
