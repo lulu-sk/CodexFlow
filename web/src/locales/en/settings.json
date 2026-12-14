@@ -458,13 +458,14 @@
   "engineRoots": {
     "actions": {
       "editConfig": "Edit config",
+      "addRule": "Add and edit global rules",
       "editRule": "Edit global rules",
       "openRoot": "Open root"
     },
     "empty": "No engine folder found. Run the engine once, then reopen Settings.",
     "sharedHint": "Gemini and Antigravity share GEMINI.md by default, but each has its own settings.json.",
     "grokHint": "Grok may also read CLAUDE.md. Switch to Claude to edit that file.",
-    "ruleMissing": "Could not find {file}. You can create it in the corresponding folder.",
+    "createFailed": "Cannot create {file}. Check the folder and write permissions.",
     "configMissing": "Could not find {file}. Run the engine once and try again."
   },
   "codexRoots": {

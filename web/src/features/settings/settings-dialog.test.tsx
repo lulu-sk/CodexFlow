@@ -35,6 +35,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     return [`/profile/.${providerId}`];
   });
   const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+  const createGlobalRule = vi.fn().mockResolvedValue({ ok: true });
   const pathExists = vi.fn().mockResolvedValue({ ok: true, exists: true, isFile: true });
   const notice = vi.spyOn(messages, "showNotice").mockImplementation(() => {});
   const listDistros = vi.fn().mockResolvedValue({ ok: true, distros: ["Ubuntu"] });
@@ -43,7 +44,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     .mockResolvedValueOnce({ ok: false, error: "timeout" })
     .mockResolvedValue({ ok: true, available: true, path: "pwsh.exe" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { history, storage, settings: { sessionRoots }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition } });
+  vi.stubGlobal("host", { history, storage, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition } });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
   values.providers = { activeId: "codex", items: [{ id: "codex" }], env: { codex: { terminal: "pwsh", distro: "ExampleLinux" } } };
@@ -109,7 +110,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(listDistros).not.toHaveBeenCalled();
     expect(detectPwsh).toHaveBeenCalledOnce();
     expect(document.body.textContent).toContain("settings:terminalMode.pwshUnknown");
-    expect(pathExists).not.toHaveBeenCalled();
+    expect(pathExists.mock.calls).toEqual([["/profile/.codex/AGENTS.md"], ["/other/.codex/AGENTS.md"]]);
     await selectSection("gitWorktree");
     expect(getHomeDir).toHaveBeenCalledOnce();
     const gitPath = document.querySelector<HTMLInputElement>('input[aria-label="settings:gitWorktree.gitPath.label"]');
@@ -131,12 +132,22 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     await clickButton("engineRoots.actions.editConfigsettings.json");
     expect(notice).toHaveBeenCalledWith("ideOpen.failed");
     expect(openPathAtPosition).toHaveBeenLastCalledWith("/profile/.gemini/antigravity-cli/settings.json", { line: 1 });
+    expect(createGlobalRule).not.toHaveBeenCalled();
+    pathExists.mockResolvedValue({ ok: true, exists: false });
     await clickButton("providers:items.grok");
-    pathExists.mockResolvedValueOnce({ ok: true, exists: false });
-    await clickButton("engineRoots.actions.editRuleAGENTS.md");
-    expect(pathExists).toHaveBeenLastCalledWith("/profile/.grok/AGENTS.md");
-    expect(notice).toHaveBeenCalledWith("engineRoots.ruleMissing");
+    expect(createGlobalRule).not.toHaveBeenCalled();
+    await clickButton("engineRoots.actions.editConfigconfig.toml");
+    expect(notice).toHaveBeenCalledWith("engineRoots.configMissing");
+    expect(createGlobalRule).not.toHaveBeenCalled();
+    createGlobalRule.mockResolvedValueOnce({ ok: false });
+    await clickButton("engineRoots.actions.addRuleAGENTS.md");
+    expect(notice).toHaveBeenCalledWith("engineRoots.createFailed");
     expect(openPathAtPosition).toHaveBeenCalledTimes(2);
+    await clickButton("engineRoots.actions.addRuleAGENTS.md");
+    expect(createGlobalRule).toHaveBeenLastCalledWith({ providerId: "grok", root: "/profile/.grok" });
+    expect(openPathAtPosition).toHaveBeenLastCalledWith("/profile/.grok/AGENTS.md", { line: 1 });
+    expect(document.body.textContent).toContain("engineRoots.actions.editRule");
+    pathExists.mockResolvedValue({ ok: true, exists: true, isFile: true });
     await clickButton("providers:items.terminal");
     expect(document.body.textContent).not.toContain("engineRoots.actions.editRule");
 
@@ -289,14 +300,17 @@ it("默认编辑器只在展开后探测，重新查找不保留失效位置，�
 });
 
 it("没有会话时仍能找到已存在的本机规则目录", async () => {
-  const pathExists = vi.fn().mockResolvedValue({ ok: true, isDirectory: true });
+  const pathExists = vi.fn().mockResolvedValueOnce({ ok: true, isDirectory: true }).mockResolvedValue({ ok: true, exists: false });
   vi.stubGlobal("host", {
     settings: { sessionRoots: vi.fn().mockResolvedValue([]) },
     utils: { getHomeDir: vi.fn().mockResolvedValue({ ok: true, homeDir: "/profile" }), pathExists },
   });
   try {
-    expect(await loadEngineRoots("antigravity")).toEqual({ files: ["/profile/.gemini"], sessions: [] });
+    expect(await loadEngineRoots("antigravity")).toEqual({ files: ["/profile/.gemini"], sessions: [], missingRules: ["/profile/.gemini/GEMINI.md"] });
     expect(pathExists).toHaveBeenCalledWith("/profile/.gemini", true);
+    expect(await loadEngineRoots("claude")).toEqual({
+      files: ["/profile/.claude"], sessions: [], missingRoot: "/profile/.claude", missingRules: ["/profile/.claude/CLAUDE.md"],
+    });
   } finally {
     vi.unstubAllGlobals();
   }

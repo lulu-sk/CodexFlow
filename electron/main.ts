@@ -31,6 +31,7 @@ import { findClaudeAgentParentFile, geminiAgentParent, historyPageParents, linkA
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
 import { getSessionsRootsFastAsync } from "./wsl";
+import { getDefaultEngineRoot, getGlobalRuleFilePath, isRuleProvider, normalizeEngineRootPaths } from "./providers/engineRules";
 import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
 import { getClaudeRootCandidatesFastAsync, discoverClaudeSessionFiles } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync, discoverGeminiSessionFiles } from "./agentSessions/gemini/discovery";
@@ -7908,10 +7909,9 @@ ipcMain.handle('settings.codexRoots', async () => {
   }
 });
 
-// Read-only: return the detected session roots for a given provider
-ipcMain.handle('settings.sessionRoots', async (_e, args: { providerId?: string }) => {
+/** 展示和创建规则文件时，均以主进程探测到的引擎目录为准。 */
+async function getSettingsSessionRoots(id: string) {
   const includeWsl = shouldDiscoverWslRoots(settings.getSettings());
-  const id = String(args?.providerId || 'codex').trim().toLowerCase();
   try {
     const fromIndexer = getLastIndexerRootsByProvider(id);
     if (fromIndexer && fromIndexer.length > 0) {
@@ -7945,6 +7945,35 @@ ipcMain.handle('settings.sessionRoots', async (_e, args: { providerId?: string }
     return { ok: true, roots: [] as string[] };
   } catch (e: any) {
     return { ok: false, error: String(e) };
+  }
+}
+
+ipcMain.handle('settings.sessionRoots', (_e, args: { providerId?: string }) =>
+  getSettingsSessionRoots(String(args?.providerId || 'codex').trim().toLowerCase()));
+
+ipcMain.handle("settings.createGlobalRule", async (_e, args: { providerId?: string; root?: string }) => {
+  try {
+    const id = args?.providerId;
+    const root = args?.root;
+    if (!isRuleProvider(id) || typeof root !== "string" || !path.isAbsolute(root))
+      return { ok: false, error: "Invalid engine root" };
+    if (root === getDefaultEngineRoot(id, os.homedir())) {
+      await fsp.mkdir(root, { recursive: true });
+    } else {
+      const detected = await getSettingsSessionRoots(id);
+      if (!normalizeEngineRootPaths(id, detected.roots ?? []).includes(root))
+        return { ok: false, error: "Unknown engine root" };
+    }
+    const file = getGlobalRuleFilePath(id, root);
+    try {
+      await fsp.writeFile(file, "", { flag: "wx" });
+    } catch (error) {
+      // 并发创建时沿用已有普通文件，禁止覆盖内容或跟随新出现的链接。
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !(await fsp.lstat(file)).isFile()) throw error;
+    }
+    return { ok: true };
+  } catch (error) {
+    return { ok: false, error: String(error) };
   }
 });
 ipcMain.handle('storage.appData.info', async () => {
