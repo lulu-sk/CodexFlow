@@ -4,6 +4,7 @@
 const { contextBridge, ipcRenderer } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
+import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
 type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
@@ -1064,10 +1065,12 @@ contextBridge.exposeInMainWorld('host', {
     openPath: async (p: string) => {
       return await ipcRenderer.invoke('utils.openPath', { path: p });
     },
-    openPathAtPosition: async (p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean }) => {
-      return await ipcRenderer.invoke('utils.openPathAtPosition', { path: p, line: pos?.line, column: pos?.column, projectPath: pos?.projectPath, editorOnly: pos?.editorOnly });
+    openPathAtPosition: async (p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean; builtinId?: BuiltinIdeId }) => {
+      return await ipcRenderer.invoke('utils.openPathAtPosition', { path: p, line: pos?.line, column: pos?.column, projectPath: pos?.projectPath, editorOnly: pos?.editorOnly, builtinId: pos?.builtinId });
     },
-    // 读取项目绑定的 IDE（用于“按项目复用已打开 IDE”跳转策略）。
+    detectEditor: async (id: BuiltinIdeId, refresh = false) => {
+      return await ipcRenderer.invoke("utils.detectEditor", { id, refresh });
+    },
     getProjectPreferredIde: async (projectPath: string) => {
       return await ipcRenderer.invoke("utils.projectIde.get", { projectPath });
     },
@@ -1075,7 +1078,7 @@ contextBridge.exposeInMainWorld('host', {
     // - 清除绑定请显式传入 null，避免遗漏参数导致误清除。
     setProjectPreferredIde: async (
       projectPath: string,
-      config: { mode?: "builtin" | "custom"; builtinId?: "vscode" | "cursor" | "windsurf" | "rider"; customName?: string; customCommand?: string } | "vscode" | "cursor" | "windsurf" | "rider" | null,
+      config: ProjectIdePreference | BuiltinIdeId | null,
     ) => {
       if (typeof config === "string" || config === null) {
         return await ipcRenderer.invoke("utils.projectIde.set", { projectPath, ideId: config ?? null });

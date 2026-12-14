@@ -29,29 +29,8 @@ export type ProviderEnv = {
   distro?: string;
 };
 
-export type BuiltinIdeId = "vscode" | "cursor" | "windsurf" | "rider";
-
-export type ProjectIdePreference = {
-  /** 项目绑定模式：builtin=内置 IDE；custom=自定义命令模板。 */
-  mode?: "builtin" | "custom";
-  /** 内置 IDE 标识（mode=builtin 时生效）。 */
-  builtinId?: BuiltinIdeId;
-  /** 自定义 IDE 展示名（可选）。 */
-  customName?: string;
-  /** 自定义 IDE 命令模板（mode=custom 时生效）。 */
-  customCommand?: string;
-};
-
-export type IdeOpenSettings = {
-  /** 默认 IDE 模式：auto=自动探测；builtin=固定内置 IDE；custom=自定义命令模板。 */
-  mode?: "auto" | "builtin" | "custom";
-  /** 内置 IDE 标识（mode=builtin 时生效）。 */
-  builtinId?: BuiltinIdeId;
-  /** 自定义 IDE 展示名（可选）。 */
-  customName?: string;
-  /** 自定义 IDE 命令模板（mode=custom 时生效）。 */
-  customCommand?: string;
-};
+import type { BuiltinIdeId, IdeOpenSettings, ProjectIdePreference } from "../../../electron/editorPreferences";
+export type { BuiltinIdeId, IdeOpenSettings, ProjectIdePreference } from "../../../electron/editorPreferences";
 
 export type ClaudeCodeSettings = {
   readAgentHistory?: boolean;
@@ -1337,10 +1316,10 @@ export interface UtilsAPI {
   fetchJson(args: { url: string; timeoutMs?: number; headers?: Record<string, string> }): Promise<{ ok: boolean; status?: number; data?: any; error?: string; raw?: string }>;
   showInFolder(p: string): Promise<{ ok: boolean; openedDir?: string; error?: string }>;
   openPath(p: string): Promise<{ ok: boolean; error?: string }>;
-  /** 按“文件+行列”定位打开；若编辑器能力不可用则回退为普通打开。 */
-  openPathAtPosition(p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean }): Promise<{ ok: boolean; fallback?: boolean; error?: string }>;
-  /** 读取指定项目根目录绑定的 IDE。 */
-  getProjectPreferredIde(projectPath: string): Promise<{ ok: boolean; config?: ProjectIdePreference | null; ideId?: ProjectPreferredIde | null; error?: string }>;
+  /** 临时指定编辑器时只接受内置标识，路径取自已保存的设置。 */
+  openPathAtPosition(p: string, pos?: { line?: number; column?: number; projectPath?: string; editorOnly?: boolean; builtinId?: BuiltinIdeId }): Promise<{ ok: boolean; fallback?: boolean; editorUnavailable?: boolean; error?: string }>;
+  detectEditor(id: BuiltinIdeId, refresh?: boolean): Promise<{ ok: boolean; path?: string; protocol?: boolean; error?: string }>;
+  getProjectPreferredIde(projectPath: string): Promise<{ ok: boolean; config?: ProjectIdePreference | null; global?: IdeOpenSettings; ideId?: ProjectPreferredIde | null; error?: string }>;
   /** 设置或清除指定项目根目录的 IDE 绑定（清除时需显式传入 null）。 */
   setProjectPreferredIde(projectPath: string, config: ProjectIdePreference | ProjectPreferredIde | null): Promise<{ ok: boolean; error?: string }>;
   openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
