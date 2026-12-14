@@ -15,22 +15,21 @@ import {
 } from "./project-view-state";
 
 describe("project-view-state", () => {
-  it("项目没有终端标签时历史详情只能全屏", () => {
+  it("当前项目在本窗口没有标签时，历史详情自动铺满中心区域", () => {
     expect(resolveHistoryDetailLayout("split", [])).toEqual({
-      mode: "full",
-      canSplit: false,
-    });
-    expect(resolveHistoryDetailLayout("split", [{ kind: "git" }])).toEqual({
       mode: "full",
       canSplit: false,
     });
   });
 
-  it("项目存在终端标签时保留用户选择的历史详情布局", () => {
-    expect(resolveHistoryDetailLayout("split", [{ kind: "terminal" }])).toEqual({
+  it.each([{ kind: "git" }, { kind: "terminal" }, { providerId: "codex" }])("中心已有 %o 时，项目历史可以分屏", (tab) => {
+    expect(resolveHistoryDetailLayout("split", [tab])).toEqual({
       mode: "split",
       canSplit: true,
     });
+  });
+
+  it("有内容时仍可手动将历史详情切到全屏", () => {
     expect(resolveHistoryDetailLayout("full", [{ kind: "git" }, { kind: "terminal" }])).toEqual({
       mode: "full",
       canSplit: true,

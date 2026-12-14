@@ -68,6 +68,7 @@ import {
   findCodexExternalReferenceIds,
   selectCodexRelationDeleteItems,
   verifyCodexRelationPlanFiles,
+  verifyCodexSessionFiles,
   type CodexSessionRelationship,
 } from "./codexSessionRelations";
 import { perfLogger } from "./log";
@@ -5799,16 +5800,29 @@ function enqueueHistoryDeleteMetadataCleanup(filePaths: readonly string[]): void
  *
  * 删除动作先通过同目录改名把目标从历史目录摘除，改名后的内容再由后台递归清理。
  */
-async function trashHistoryFilesMany(filePaths: string[]) {
+async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sessions" = "files") {
   try {
     const list = Array.isArray(filePaths) ? filePaths.slice() : [];
     const codexTargets = list.filter((filePath) => !!parseCodexRolloutFileName(filePath));
     if (codexTargets.length) {
       await ensureHistoryIndexLoaded();
       if (!isCodexRelationIndexReady()) return { ok: false, code: "stale_plan" };
-      const wslTargets = codexTargets.filter(isWslSharePath);
-      // WSL 的后台索引可能未扫描活跃会话，明确删除时必须补查目标发行版。
       const activeRecords = getIndexedCodexSessionRecords();
+      /** 压缩前后以及不同共享路径指向同一份物理记录。 */
+      const pathKey = (value: string) => codexSessionPathKey(plainCodexHistoryPath(value));
+      const requestedKeys = new Set(codexTargets.map(pathKey));
+      // 项目历史的一行代表一个会话，和单条删除一样包含其回退版本，不扩展到父子会话。
+      if (scope === "sessions") {
+        const ids = new Set(activeRecords.filter((record) => requestedKeys.has(pathKey(record.filePath))).map((record) => record.id));
+        for (const record of activeRecords) {
+          if (!ids.has(record.id) || requestedKeys.has(pathKey(record.filePath))) continue;
+          requestedKeys.add(pathKey(record.filePath));
+          codexTargets.push(record.filePath);
+          list.push(record.filePath);
+        }
+      }
+      // WSL 的后台索引可能未扫描活跃会话，明确删除时必须补查目标发行版。
+      const wslTargets = codexTargets.filter(isWslSharePath);
       const archives = await collectCodexSessionRecords("archived", wslTargets.length !== codexTargets.length);
       let wslRecords: Awaited<ReturnType<typeof collectWslCodexDeletionRecords>> = [];
       if (wslTargets.length) {
@@ -5817,27 +5831,25 @@ async function trashHistoryFilesMany(filePaths: string[]) {
         } catch {
           return { ok: false, code: "reference_scan_incomplete" };
         }
-        const verified = new Map(wslRecords.map((record) => [codexSessionPathKey(plainCodexHistoryPath(record.filePath)), record]));
+        const verified = new Map(wslRecords.map((record) => [pathKey(record.filePath), record]));
+        const indexed = new Map(activeRecords.map((record) => [pathKey(record.filePath), record]));
         for (const target of wslTargets) {
-          const key = codexSessionPathKey(plainCodexHistoryPath(target));
+          const key = pathKey(target);
           const fresh = verified.get(key);
           if (!fresh) return { ok: false, code: "reference_scan_incomplete" };
-          const cached = activeRecords.find((record) => codexSessionPathKey(plainCodexHistoryPath(record.filePath)) === key);
+          const cached = indexed.get(key);
           if (cached && (cached.mtimeMs !== fresh.mtimeMs || cached.size !== fresh.size))
             return { ok: false, code: "stale_plan" };
         }
       }
       const records = [...wslRecords, ...activeRecords, ...archives];
-      const plans = codexTargets.map((filePath) => buildCodexRelationDeletePlan(filePath, records, new Map())).filter((plan) => plan.supported);
-      const requestedKeys = new Set(codexTargets.map((filePath) => codexSessionPathKey(plainCodexHistoryPath(filePath))));
-      const items = plans.flatMap((plan) => selectCodexRelationDeleteItems(plan, "current"))
-        .filter((item) => requestedKeys.has(codexSessionPathKey(plainCodexHistoryPath(item.filePath))));
+      const items = records.filter((record) => requestedKeys.has(pathKey(record.filePath)));
       if (findCodexExternalReferenceIds(items, records).length) return { ok: false, code: "external_references" };
-      if (items.length && !(await verifyCodexRelationPlanFiles(plans[0], items)).ok) return { ok: false, code: "stale_plan" };
-      // 只删除调用方确认的物理记录；关联删除入口负责提前选出需要删除的全部版本。
+      if (items.length && !(await verifyCodexSessionFiles(items)).ok) return { ok: false, code: "stale_plan" };
+      // 清理空文件时仍严格限制在调用方确认的物理记录内。
       const unique = new Map<string, string>();
       for (const item of list)
-        unique.set(codexSessionPathKey(plainCodexHistoryPath(item)), item);
+        unique.set(pathKey(item), item);
       list.splice(0, list.length, ...unique.values());
     }
     const needsGrokSessionRoots = list.some((filePath) => /(?:^|[\\/])\.grok[\\/].*summary\.json$/i.test(String(filePath || "")));
@@ -6003,8 +6015,10 @@ async function trashHistoryFilesMany(filePaths: string[]) {
 }
 
 // 批量彻底删除（逐个尝试）
-ipcMain.handle('history.trashMany', async (_e, { filePaths }: { filePaths: string[] }) => {
-  return await trashHistoryFilesMany(filePaths);
+ipcMain.handle('history.trashMany', async (_e, args: { filePaths: string[]; scope?: "sessions" }) => {
+  if (!Array.isArray(args?.filePaths) || args.filePaths.some((file) => typeof file !== "string" || !file.trim()))
+    return { ok: false, error: "invalid filePaths" };
+  return await trashHistoryFilesMany(args.filePaths, args.scope === "sessions" ? "sessions" : "files");
 });
 
 /**

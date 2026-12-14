@@ -89,7 +89,7 @@ async function loadBatchDelete(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
   const compiled = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  return new Function(...Object.keys(context), `${compiled}\nreturn trashHistoryFilesMany;`)(...Object.values(context)) as (paths: string[]) => Promise<any>;
+  return new Function(...Object.keys(context), `${compiled}\nreturn trashHistoryFilesMany;`)(...Object.values(context)) as (paths: string[], scope?: "sessions") => Promise<any>;
 }
 
 /** 执行真实关联删除处理器，复用批量删除入口，仅隔离窗口和状态库收尾。 */
@@ -336,6 +336,18 @@ describe("Codex 压缩历史完整链路", () => {
     expect(await fsp.readFile(old)).toEqual(oldBytes);
     await expect(fsp.stat(current)).rejects.toMatchObject({ code: "ENOENT" });
     await expect(fsp.stat(plainCodexHistoryPath(current))).rejects.toMatchObject({ code: "ENOENT" });
+  });
+
+  it("按会话批量删除包含同一会话的回退版本，不连带未勾选的会话", async () => {
+    const old = await writeRollout(jsonl([header(), message("第一版")]), THREAD, false);
+    const current = await writeRollout(jsonl([header(), message("当前版本")]), `${THREAD}_${REVISION}`, true, "2026-01-02T02-00-00");
+    const other = await writeRollout(jsonl([header(FORK), message("未选中")]), FORK);
+    for (const file of [old, current, other]) await reconcileIndexedHistoryFile(file, "codex");
+    const remove = await loadBatchDelete();
+    const result = await remove([current], "sessions");
+    expect(result.summary).toEqual({ ok: 2, notFound: 0, failed: 0 });
+    for (const file of [old, current]) await expect(fsp.stat(file)).rejects.toMatchObject({ code: "ENOENT" });
+    expect((await fsp.stat(other)).isFile()).toBe(true);
   });
 
   it("保留版本仍依赖待删物理记录时阻止批量删除", async () => {

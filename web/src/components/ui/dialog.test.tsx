@@ -150,6 +150,31 @@ describe("Dialog（全局 Enter 自动确认）", () => {
     expect(confirmed).toBe(0);
   });
 
+  it("Delete 发起的确认只接受一次回车，主按钮未就绪时绝不改选整棵会话树", async () => {
+    const calls: string[] = [];
+    const mounted = createMountedRoot();
+    cleanup = mounted.unmount;
+    /** 模拟检查关联会话前后的两种按钮状态。 */
+    const render = (checking: boolean) => act(async () => mounted.root.render(
+      <Dialog open><DialogContent data-cf-dialog-enter-auto-confirm="primary">
+        <Button data-cf-dialog-cancel="true" onClick={() => calls.push("cancel")}>取消</Button>
+        <Button variant="danger" disabled={checking} data-cf-dialog-primary="true" onClick={() => calls.push("current")}>仅删除当前会话</Button>
+        <Button onClick={() => calls.push("all")}>删除全部关联会话</Button>
+      </DialogContent></Dialog>
+    ));
+    /** 从弹窗外的列表发送回车，模拟键盘快捷操作。 */
+    const pressEnter = (repeat = false) => document.body.dispatchEvent(new KeyboardEvent("keydown", {
+      key: "Enter", repeat, bubbles: true, cancelable: true,
+    }));
+    await render(true);
+    pressEnter();
+    await render(false);
+    pressEnter(true);
+    expect(calls).toEqual([]);
+    pressEnter();
+    expect(calls).toEqual(["current"]);
+  });
+
   it("弹窗外的文件菜单拥有 Enter 和 Escape，不触发弹窗确认或取消", async () => {
     let confirmed = 0;
     let cancelled = 0;

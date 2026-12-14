@@ -212,6 +212,7 @@ import { buildHistoryUserInputMessageKeys } from "@/features/history/user-input-
 import { applyHistoryFindHighlights, clearHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
 import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, type HistorySessionTreeNode } from "@/features/history/session-tree";
 import { historySessionKey } from "@/features/history/session-key";
+import { HistoryCheck, HistorySelectionBar, useHistorySelection } from "@/features/history/history-selection";
 import { toWSLForInsert } from "@/lib/wsl";
 import { probeWinPathKind, type WinPathProbeResult } from "@/lib/dragDrop";
 import { extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "@/lib/gemini-hash";
@@ -990,6 +991,12 @@ function normalizeIdeOpenPrefs(value: unknown): IdeOpenPrefs {
     customName: String(raw.customName || ""),
     customCommand: String(raw.customCommand || ""),
   };
+}
+
+/** 终端的「查看会话历史」沿用上次手动切换的布局。 */
+function readHistoryDetailLayoutMode(): HistoryDetailLayoutMode {
+  try { return localStorage.getItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY) === "split" ? "split" : "full"; }
+  catch { return "full"; }
 }
 
 /** 用原始毫秒值还原分页边界，避免 ISO 转换截断小数。 */
@@ -2602,15 +2609,12 @@ export default function CodexFlowManagerUI() {
   useEffect(() => {
     try { localStorage.setItem(PROJECT_CENTER_VIEW_STATE_STORAGE_KEY, JSON.stringify(projectCenterViewStateById)); } catch {}
   }, [projectCenterViewStateById]);
-  // 记住用户选择的历史详情布局，方便在分栏与全屏之间快速往返。
-  const [historyDetailLayoutMode, setHistoryDetailLayoutMode] = useState<HistoryDetailLayoutMode>(() => {
-    try { return localStorage.getItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY) === "split" ? "split" : "full"; }
-    catch { return "full"; }
-  });
-
-  useEffect(() => {
-    try { localStorage.setItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY, historyDetailLayoutMode); } catch {}
-  }, [historyDetailLayoutMode]);
+  const [historyDetailLayoutMode, setHistoryDetailLayoutMode] = useState<HistoryDetailLayoutMode>(readHistoryDetailLayoutMode);
+  /** 只有手动切换才记住布局，侧栏的自动分屏不改写终端入口的偏好。 */
+  const changeHistoryLayout = useCallback((mode: HistoryDetailLayoutMode) => {
+    setHistoryDetailLayoutMode(mode);
+    try { localStorage.setItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY, mode); } catch {}
+  }, []);
   const resolvedHistoryDetailLayout = resolveHistoryDetailLayout(historyDetailLayoutMode, tabs);
   const tabPointerDragStateRef = useRef<TabPointerDragState | null>(null);
   const tabDragPreviewRef = useRef<HTMLDivElement | null>(null);
@@ -6246,10 +6250,12 @@ export default function CodexFlowManagerUI() {
     setHistorySearchRevision((revision) => revision + 1);
   };
   const historyCtxMenuRef = useRef<HTMLDivElement | null>(null);
-  // 历史删除确认（应用内对话框，替代 window.confirm，避免同步阻塞导致的焦点/指针异常）
+  // 打开确认时固定删除范围，避免后续搜索、分页或鼠标移动改变目标。
   const [confirmDelete, setConfirmDelete] = useState<{
     open: boolean;
     item: HistorySession | null;
+    selection?: HistorySession[];
+    keyboard?: boolean;
     groupKey: string | null;
     deleting: boolean;
     deletingMode: "current" | "tree" | null;
@@ -7332,6 +7338,7 @@ export default function CodexFlowManagerUI() {
     }
 
     const cached = historyMatchByTabRef.current[safeTabId];
+    setHistoryDetailLayoutMode(readHistoryDetailLayoutMode());
     historyFollowTabIdsRef.current.add(safeTabId);
     historyOpenInFlightTabIdsRef.current.add(safeTabId);
     try {
@@ -7445,8 +7452,9 @@ export default function CodexFlowManagerUI() {
     }
   }, [applyHistoryIndexChanges, fetchHistoryPage, HISTORY_PAGE_SIZE, mergeHistorySessions, reconcileLatestHistorySelection, retainBoundHistorySessionInList, setHistoryCache]);
 
-  /** 记录正在打开的会话，避免分页或补录中断详情。 */
+  /** 每次从项目历史打开都优先分屏，实际布局由目标项目在当前窗口的标签决定。 */
   const openHistorySidebarSession = useCallback((session: HistorySession, groupKey?: string) => {
+    setHistoryDetailLayoutMode("split");
     const bodyMatch = bodyMatchedHistorySessions.has(historySessionPageCursor(session).key);
     setHistoryDetailSearchRequest(bodyMatch ? { sessionId: session.id, query: historySearchText } : null);
     openedHistorySessionRef.current = { scopeKey: selectedHistoryCacheKeyRef.current, session };
@@ -13587,25 +13595,26 @@ export default function CodexFlowManagerUI() {
   }, [t]);
 
   /**
-   * 打开历史记录“删除到回收站”确认弹窗（用于悬停快捷键 Delete/Del）。
+   * 只有单条删除提供关联树选项，多选始终只处理明确勾选的会话。
    */
-  const openHistoryDeleteConfirm = useCallback(async (item: HistorySession | null, groupKey: string | null) => {
-    if (!item) return;
+  const openHistoryDeleteConfirm = useCallback(async (item: HistorySession | null, groupKey: string | null,
+    options?: { keyboard?: boolean; selection?: HistorySession[] }) => {
+    if (!item?.filePath) return;
     setHistoryCtxMenu((m) => ({ ...m, show: false }));
-    const shouldPlan = !!item.filePath
+    const shouldPlan = !options?.selection
       && (item.codexRelationship?.kind === "main" || item.codexRelationship?.kind === "subagent");
-    setConfirmDelete({ open: true, item, groupKey, deleting: false, deletingMode: null, planning: shouldPlan, relationCheckFailed: false, plan: null });
-    if (!shouldPlan || !item.filePath) return;
+    setConfirmDelete({ open: true, item, groupKey, ...options, deleting: false, deletingMode: null, planning: shouldPlan, relationCheckFailed: false, plan: null });
+    if (!shouldPlan) return;
     try {
       const response = await window.host.history.getCodexRelationPlan({ filePath: item.filePath });
       const plan = response?.ok && response.plan?.supported && response.plan.version ? response.plan : null;
       setConfirmDelete((current) => {
-        if (!current.open || current.item?.filePath !== item.filePath) return current;
+        if (!current.open || !current.planning || current.item !== item) return current;
         return { ...current, planning: false, relationCheckFailed: !plan, plan };
       });
     } catch {
       setConfirmDelete((current) => {
-        if (!current.open || current.item?.filePath !== item.filePath) return current;
+        if (!current.open || !current.planning || current.item !== item) return current;
         return { ...current, planning: false, relationCheckFailed: true, plan: null };
       });
     }
@@ -13636,7 +13645,7 @@ export default function CodexFlowManagerUI() {
         setHistoryCache(projectKey, { ...historyBrowsePageRef.current, sessions: list });
       }
       const selectedWasDeleted = current.some((session) => session.id === selectedHistoryId && wasDeleted(session));
-      if (selectedWasDeleted || selectedHistoryId === fallbackItem.id && !list.some((session) => session.id === fallbackItem.id)) {
+      if (selectedWasDeleted || selectedHistoryId === fallbackItem.id && wasDeleted(fallbackItem) && !list.some((session) => session.id === fallbackItem.id)) {
         const nowRef = new Date();
         const keyOf = (session?: HistorySession) => historyTimelineGroupKey(session, nowRef);
         const restInGroup = list
@@ -13660,12 +13669,11 @@ export default function CodexFlowManagerUI() {
   }, [historyScopeDescriptor.cacheKey, removeHistorySearchSessions, selectedHistoryId, setHistoryCache]);
 
   /**
-   * 执行普通单会话删除或带版本复核的 Codex 关联删除。
+   * 共用主进程的批量校验和逐条结果，取消或校验失败时保留选择。
    */
   const executeHistoryDelete = useCallback(async (mode: "current" | "tree") => {
     if (!canConfirmHistoryDelete(confirmDelete)) return;
-    const item = confirmDelete.item;
-    const plan = confirmDelete.plan;
+    const { item, plan, selection } = confirmDelete;
     if (!item?.filePath) {
       setConfirmDelete((current) => ({ ...current, open: false }));
       return;
@@ -13674,9 +13682,11 @@ export default function CodexFlowManagerUI() {
     const groupKey = confirmDelete.groupKey || fallbackKey;
     setConfirmDelete((current) => ({ ...current, deleting: true, deletingMode: mode }));
     try {
-      const response = plan?.version
-        ? await window.host.history.deleteCodexRelation({ filePath: item.filePath, version: plan.version, mode })
-        : await window.host.history.trash({ filePath: item.filePath });
+      const response = selection
+        ? await window.host.history.trashMany({ filePaths: selection.map((entry) => entry.filePath!), scope: "sessions" })
+        : plan?.version
+          ? await window.host.history.deleteCodexRelation({ filePath: item.filePath, version: plan.version, mode })
+          : await window.host.history.trash({ filePath: item.filePath });
       if (!response?.ok) {
         const code = 'code' in response ? response.code : undefined;
         const message = code === "stale_plan"
@@ -13691,7 +13701,11 @@ export default function CodexFlowManagerUI() {
       }
       const results = 'results' in response && Array.isArray(response.results)
         ? response.results
-        : [{ filePath: item.filePath, ok: true }];
+        : selection ? [] : [{ filePath: item.filePath, ok: true }];
+      if (selection && !results.length) {
+        showNotice(t("settings:cleanupConfirm.batchDeleteFailed"));
+        return;
+      }
       applyDeletedHistoryResults(results, item, groupKey);
       const failedCount = results.filter((result) => !result.ok).length;
       if (failedCount > 0) showNotice(String(t('history:relationPartialFailure', { count: failedCount })));
@@ -13737,7 +13751,7 @@ export default function CodexFlowManagerUI() {
     /**
      * 悬停快捷键处理器。
      * - 项目列表：H=隐藏/取消隐藏；D=删除 worktree 或移除目录记录
-     * - 历史列表：Delete/Del=删除历史对话（删除到回收站）；F=收藏/取消收藏
+     * - 历史列表：Delete/Del=删除历史对话；F=收藏/取消收藏
      */
     const handler = (event: KeyboardEvent) => {
       const k = String(event?.key || "");
@@ -13749,11 +13763,13 @@ export default function CodexFlowManagerUI() {
       if (!isHistoryDeleteKey && !isHistoryFavoriteKey && key !== "h" && key !== "d") return;
       if (shouldIgnoreHoverShortcutEvent(event)) return;
 
-      // 历史项优先：Delete/Del = 删除历史对话（删除到回收站）；F = 收藏/取消收藏
+      // 多选由历史栏处理，不允许悬停项覆盖勾选范围。
       if (isHistoryDeleteKey || isHistoryFavoriteKey) {
         try {
-          const hoverEl = document.querySelector('[data-cf-history-row-id]:hover') as HTMLElement | null;
+          const hoverEl = document.querySelector<HTMLElement>('[data-cf-history-row-id]:hover')
+            ?? (isHistoryDeleteKey && event.target instanceof Element ? event.target.closest<HTMLElement>('[data-cf-history-row-id]') : null);
           if (hoverEl) {
+            if (hoverEl.getAttribute("role") === "checkbox") return;
             const hoverId = String(hoverEl.getAttribute("data-cf-history-row-id") || "").trim();
             const hoverGroupKey = String(hoverEl.getAttribute("data-cf-history-group-key") || "").trim();
             if (hoverId && hoverGroupKey) {
@@ -13768,7 +13784,7 @@ export default function CodexFlowManagerUI() {
                   void toggleHistoryFavorite(item);
                   return;
                 }
-                openHistoryDeleteConfirm(item, hoverGroupKey);
+                void openHistoryDeleteConfirm(item, hoverGroupKey, { keyboard: true });
                 hoveredHistoryShortcutRef.current = null;
                 return;
               }
@@ -15491,6 +15507,26 @@ export default function CodexFlowManagerUI() {
     return rows;
   }, [timelineGroups, historySearchText, expandedGroups, selectedHistoryDir, historySessionTree, expandedHistoryAgentTrees, selectedHistoryId]);
 
+  const historySelection = useHistorySelection(historySidebarRows,
+    JSON.stringify([selectedProjectId, historySearchKey, historyContentSearch, showHistoryPanel]), selectedHistoryId,
+    (items, keyboard) => {
+      const item = items.find((entry) => entry.id === selectedHistoryId) ?? items[0];
+      if (item) void openHistoryDeleteConfirm(item, null, { selection: items, keyboard });
+    });
+  const selectingHistory = !!historySelection.selection;
+  // 同一会话的回退版本共用编号，只展示一次，也不单独提供整树删除。
+  const relatedSessions = useMemo(() => Array.from(new Map(
+    confirmDelete.plan?.items.map((item) => [item.id, item]),
+  ).values()), [confirmDelete.plan]);
+  const hasRelatedSessions = relatedSessions.length > 1;
+
+  /** 取消删除只释放确认快照，保留列表里的勾选供用户调整。 */
+  function cancelHistoryDelete() {
+    if (confirmDelete.deleting) return;
+    setConfirmDelete((current) => ({ ...current, open: false, item: null, selection: undefined, plan: null }));
+    if (confirmDelete.selection) historySidebarScrollRef.current?.focus({ preventScroll: true });
+  }
+
   /** 直接保存横幅回答，拒绝时保留已有同步偏好。 */
   async function answerWslHistoryPrompt(enable: boolean): Promise<void> {
     setWslHistoryPromptAnswered(true);
@@ -15509,13 +15545,14 @@ export default function CodexFlowManagerUI() {
     && visibleHistorySessions.some(({ filePath }) => /^[\\/]{2}(?:\?[/\\]UNC[/\\])?wsl(?:\.localhost|\$)[/\\]/i.test(filePath || ""));
 
   const HistorySidebar = (
-    <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60">
-      {/* Header with enhanced modern styling */}
-      <div className="flex min-w-0 items-center justify-between border-b border-slate-100 pl-3 pr-16 pb-5 pt-3 dark:border-slate-700/50">
-        <div className="flex min-w-0 items-center gap-2 font-medium">
+    <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60"
+      onKeyDown={historySelection.onKeyDown}>
+      <div className="flex min-w-0 items-center justify-between border-b border-slate-100 pl-3 pr-14 pb-4 pt-3 dark:border-slate-700/50">
+        {!selectingHistory && <div className="flex min-w-0 items-center gap-2 font-medium">
           <HistoryIcon className="h-4 w-4 shrink-0" />
           <span className="truncate">{t('history:panelTitle')}</span>
-        </div>
+        </div>}
+        <HistorySelectionBar model={historySelection} />
       </div>
 
       {/* 历史搜索工具栏：搜索框与范围切换共用同一条工具栏 */}
@@ -15715,7 +15752,8 @@ export default function CodexFlowManagerUI() {
               const projectMatch = resolveHistorySessionProjectMatch(s);
               const anchor = historySessionDate(s);
               const absoluteLabel = anchor ? formatAsLocal(anchor) : timeFromFilename(s.filePath);
-              const active = selectedHistoryId === s.id;
+              const checked = !!s.filePath && !!historySelection.selection?.paths.has(s.filePath);
+              const active = selectingHistory ? checked : selectedHistoryId === s.id;
               const previewSource = historySessionLabel(s, historyCustomTitles.get(historyCustomTitleKey(s))) || s.filePath || '';
               const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
               const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
@@ -15733,7 +15771,7 @@ export default function CodexFlowManagerUI() {
                 : "";
               const tooltip = [absoluteLabel, projectMatch?.projectName, previewSource].filter(Boolean).join('  ');
               const itemClass = `min-w-0 flex-1 overflow-hidden rounded px-2 py-0.5 text-left text-xs border outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)] ${
-                active
+                checked ? 'bg-[var(--cf-accent-light)] border-transparent' : active
                   ? 'bg-slate-200 border-slate-300 dark:bg-slate-700 dark:border-slate-600 dark:text-slate-100'
                   : 'bg-transparent border-transparent text-slate-800 dark:text-slate-200 hover:bg-slate-100 hover:border-slate-200 dark:hover:bg-slate-900/40 dark:hover:border-slate-700'
               }`;
@@ -15763,13 +15801,16 @@ export default function CodexFlowManagerUI() {
                   <button
                   data-cf-history-row-id={s.id}
                   data-cf-history-group-key={g.key}
-                  onClick={() => openHistorySidebarSession(s, g.key)}
+                  role={selectingHistory ? "checkbox" : undefined}
+                  aria-checked={selectingHistory ? checked : undefined}
+                  disabled={selectingHistory && !s.filePath}
+                  onClick={(event) => historySelection.onRowClick(event, s, () => openHistorySidebarSession(s, g.key))}
                   onKeyDown={(e) => {
-                    if (e.key !== "F2" || e.repeat) return;
+                    if (selectingHistory || e.key !== "F2" || e.repeat) return;
                     e.preventDefault();
                     setHistoryRenameTarget(s);
                   }}
-                  onContextMenu={(e) => { e.preventDefault(); setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
+                  onContextMenu={(e) => { e.preventDefault(); if (!selectingHistory) setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
                   onMouseEnter={() => { hoveredHistoryShortcutRef.current = { item: s, groupKey: g.key }; }}
                   onMouseLeave={() => {
                     const cur = hoveredHistoryShortcutRef.current;
@@ -15780,7 +15821,7 @@ export default function CodexFlowManagerUI() {
                 >
                   <div className="flex min-w-0 items-center justify-between gap-2 overflow-hidden">
                     <div className="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
-                      {providerIconSrc ? <img src={providerIconSrc} className="h-3.5 w-3.5 shrink-0 opacity-90" alt={s.providerId} /> : null}
+                      {selectingHistory ? <HistoryCheck checked={checked} /> : providerIconSrc ? <img src={providerIconSrc} className="h-3.5 w-3.5 shrink-0 opacity-90" alt={s.providerId} /> : null}
                       <div className="min-w-0 flex-1">
                         <span
                           className={`block min-w-0 truncate text-sm leading-5 ${active ? 'text-slate-900 dark:text-slate-50 font-medium' : 'text-slate-800 dark:text-slate-200'}`}
@@ -15872,20 +15913,36 @@ export default function CodexFlowManagerUI() {
 
       {/* 历史删除确认弹窗（非阻塞） */}
       <Dialog open={confirmDelete.open} onOpenChange={(v) => {
-        if (!v && confirmDelete.deleting) return;
-        setConfirmDelete((m) => ({ ...m, open: v }));
-        if (!v) {
-          try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
-          try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
-        }
+        if (!v) cancelHistoryDelete();
       }}>
-        <DialogContent data-cf-dialog-enter-auto-confirm="false" className={confirmDelete.plan && confirmDelete.plan.items.length > 1 ? "max-w-lg" : "max-w-sm"}>
+        <DialogContent role="dialog" aria-modal="true" aria-labelledby="history-delete-title"
+          data-cf-dialog-enter-auto-confirm={confirmDelete.keyboard ? "primary" : "false"}
+          className={confirmDelete.selection || hasRelatedSessions
+            ? "w-[min(480px,calc(100vw-2rem))] p-5" : "w-[min(408px,calc(100vw-2rem))] p-5"}>
           <DialogHeader>
-            <DialogTitle>
-              {confirmDelete.plan && confirmDelete.plan.items.length > 1 ? t('history:relationDeleteTitle') : t('settings:cleanupConfirm.title')}
+            <DialogTitle id="history-delete-title" className="text-base font-semibold leading-6">
+              {confirmDelete.selection ? t("history:deleteSelectedTitle", { count: confirmDelete.selection.length })
+                : hasRelatedSessions ? t('history:relationDeleteTitle') : t('history:deleteTitle')}
             </DialogTitle>
             <DialogDescription>
-              {confirmDelete.planning ? (
+              {confirmDelete.selection ? (
+                <>
+                  <p>{t("history:deleteSelectedHint")}</p>
+                  <ul className="mt-3 max-h-[40vh] divide-y divide-[var(--cf-border)] overflow-y-auto rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] px-3">
+                    {confirmDelete.selection.map((entry) => {
+                      const label = historySessionLabel(entry, historyCustomTitles.get(historyCustomTitleKey(entry))) || entry.filePath;
+                      const project = shouldShowHistoryProjectLabel ? resolveHistorySessionProjectMatch(entry)?.projectName : undefined;
+                      return <li key={entry.filePath} className="flex min-w-0 items-center gap-3 py-2 text-xs">
+                        <span className="min-w-0 flex-1">
+                          <span className="block truncate text-[var(--cf-text-primary)]" title={label}>{label}</span>
+                          {project && <span className="block truncate text-[var(--cf-text-secondary)]" title={project}>{project}</span>}
+                        </span>
+                        <span className="shrink-0 text-[var(--cf-text-secondary)]">{toLocalDisplayTime(entry)}</span>
+                      </li>;
+                    })}
+                  </ul>
+                </>
+              ) : confirmDelete.planning ? (
                 <span className="flex items-center gap-2 py-2">
                   <Loader2 className="h-4 w-4 animate-spin" />
                   {t('history:checkingRelations')}
@@ -15895,15 +15952,15 @@ export default function CodexFlowManagerUI() {
                   <TriangleAlert className="mt-0.5 h-4 w-4 shrink-0" />
                   {t('history:relationCheckFailed')}
                 </span>
-              ) : confirmDelete.plan && confirmDelete.plan.items.length > 1 ? (
-                <span>{t('history:relationDeleteDesc', { count: confirmDelete.plan.items.length })}</span>
+              ) : hasRelatedSessions ? (
+                <span>{t('history:relationDeleteDesc', { count: relatedSessions.length })}</span>
               ) : (
                 <span>{t('history:confirmPermanentDelete')}</span>
               )}
-              {!confirmDelete.planning && confirmDelete.plan && confirmDelete.plan.items.length > 1 ? (
+              {!confirmDelete.planning && confirmDelete.plan && hasRelatedSessions ? (
                 <div className="mt-3 space-y-3 text-left">
                   <div className="max-h-64 overflow-auto rounded-lg border border-slate-200 bg-slate-50 p-2 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)]">
-                    {confirmDelete.plan.items.map((planItem) => {
+                    {relatedSessions.map((planItem) => {
                       const relation = planItem.relationship;
                       const meta = [relation.agentRole, relation.agentNickname].filter(Boolean).join(' · ');
                       const isTarget = planItem.id === confirmDelete.plan?.targetId;
@@ -15938,10 +15995,10 @@ export default function CodexFlowManagerUI() {
                     </div>
                   ) : null}
                 </div>
-              ) : !confirmDelete.planning && !confirmDelete.relationCheckFailed && confirmDelete.item ? (
+              ) : !confirmDelete.selection && !confirmDelete.planning && !confirmDelete.relationCheckFailed && confirmDelete.item ? (
                 <div className="mt-3 rounded border border-slate-200 bg-slate-50 p-3 text-xs text-slate-600 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-secondary)]">
                   <div className="font-semibold text-[var(--cf-text-primary)] mb-1 truncate">
-                    {confirmDelete.item.title || t('history:untitledSessionTitle')}
+                    {historySessionLabel(confirmDelete.item, historyCustomTitles.get(historyCustomTitleKey(confirmDelete.item))) || t('history:untitledSessionTitle')}
                   </div>
                   {confirmDelete.item.preview && (
                     <div className="line-clamp-3 opacity-80 whitespace-pre-wrap font-mono text-[11px]">
@@ -15953,33 +16010,35 @@ export default function CodexFlowManagerUI() {
             </DialogDescription>
           </DialogHeader>
           <div className="flex flex-wrap justify-end gap-2 pt-2">
-            <Button variant="outline" data-cf-dialog-cancel="true" disabled={confirmDelete.deleting} onClick={() => setConfirmDelete((m) => ({ ...m, open: false }))}>
+            <Button variant="outline" className="h-9 min-w-20" data-cf-dialog-cancel="true" autoFocus={!confirmDelete.keyboard} disabled={confirmDelete.deleting} onClick={cancelHistoryDelete}>
               {t('common:cancel')}
             </Button>
-            <Button
-              variant="secondary"
-              disabled={!canConfirmHistoryDelete(confirmDelete)}
-              className="border border-red-200 text-red-600 hover:bg-red-50 dark:border-[var(--cf-red-light)] dark:text-[var(--cf-red)] dark:hover:bg-[var(--cf-red-light)]"
-              onClick={() => { void executeHistoryDelete('current'); }}
-            >
-              {confirmDelete.deleting && confirmDelete.deletingMode === 'current' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Trash2 className="mr-2 h-4 w-4" />}
-              {confirmDelete.deleting && confirmDelete.deletingMode === 'current'
-                ? t('history:deletingPermanently')
-                : confirmDelete.plan && confirmDelete.plan.items.length > 1 ? t('history:deleteCurrentOnly') : t('settings:cleanupConfirm.confirm')}
-            </Button>
-            {confirmDelete.plan && confirmDelete.plan.items.length > 1 ? (
+            {confirmDelete.plan && hasRelatedSessions ? (
               <Button
-                data-cf-dialog-primary="true"
-                variant="danger"
+                variant="outline"
+                className="h-9 text-[var(--cf-red)] hover:bg-[var(--cf-red-light)]"
                 disabled={!canConfirmHistoryDelete(confirmDelete) || confirmDelete.plan.externalReferenceIds.length > 0}
                 onClick={() => { void executeHistoryDelete('tree'); }}
               >
-                {confirmDelete.deleting && confirmDelete.deletingMode === 'tree' ? <Loader2 className="mr-2 h-4 w-4 animate-spin" /> : <Trash2 className="mr-2 h-4 w-4" />}
                 {confirmDelete.deleting && confirmDelete.deletingMode === 'tree'
                   ? t('history:deletingPermanently')
                   : t('history:deleteRelationTree')}
               </Button>
             ) : null}
+            <Button
+              variant="danger"
+              className="h-9 min-w-20"
+              data-cf-dialog-primary="true"
+              aria-keyshortcuts={confirmDelete.keyboard ? "Enter" : undefined}
+              disabled={!canConfirmHistoryDelete(confirmDelete)}
+              onClick={() => { void executeHistoryDelete('current'); }}
+            >
+              {confirmDelete.deleting && confirmDelete.deletingMode === 'current' && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+              {confirmDelete.deleting && confirmDelete.deletingMode === 'current'
+                ? t('history:deletingPermanently')
+                : hasRelatedSessions ? t('history:deleteCurrentOnly') : t('common:delete')}
+              {confirmDelete.keyboard && <span className="ml-2 opacity-80" aria-hidden="true">↵</span>}
+            </Button>
           </div>
         </DialogContent>
       </Dialog>
@@ -16033,7 +16092,7 @@ export default function CodexFlowManagerUI() {
                       onOpenGit={selectedHistoryDetailProject ? openSelectedHistoryGitWorkbench : undefined}
                       layoutMode={resolvedHistoryDetailLayout.mode}
                       canSplitLayout={resolvedHistoryDetailLayout.canSplit}
-                      onLayoutModeChange={setHistoryDetailLayoutMode}
+                      onLayoutModeChange={changeHistoryLayout}
                       scrollStateKey={selectedTabHistoryViewStateKey}
                       scrollProgress={selectedTabHistoryViewState.detailScrollProgress}
                       onScrollProgressChange={setHistoryDetailScrollProgress}

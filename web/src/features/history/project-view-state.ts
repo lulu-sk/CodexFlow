@@ -38,13 +38,13 @@ export type HistoryDetailBottomRequest = {
 };
 
 /**
- * 根据当前窗口内的终端标签计算历史详情实际布局；只有 Git 标签或没有标签时强制全屏。
+ * 终端、引擎和 Git 工作台都占用中心区域，只有当前窗口下的项目没有标签时才强制全屏。
  */
 export function resolveHistoryDetailLayout(
   preferredMode: HistoryDetailLayoutMode,
-  tabs: ReadonlyArray<{ kind?: string | null }>,
+  tabs: readonly unknown[],
 ): HistoryDetailLayoutState {
-  const canSplit = tabs.some((tab) => tab.kind !== "git");
+  const canSplit = tabs.length > 0;
   return {
     mode: canSplit ? preferredMode : "full",
     canSplit,

@@ -409,6 +409,11 @@ export async function verifyCodexRelationPlanFiles(
 ): Promise<CodexRelationPlanFileCheck> {
   if (!plan.supported || !plan.version || items.length === 0)
     return { ok: false, reason: "missing" };
+  return verifyCodexSessionFiles(items);
+}
+
+/** 批量删除与关联删除共用文件签名复核，不必为每个选中项重建整棵关系树。 */
+export async function verifyCodexSessionFiles(items: readonly CodexSessionRecord[]): Promise<CodexRelationPlanFileCheck> {
   const checks = await Promise.all(items.map(async (item) => {
     try {
       const stat = await fsp.stat(item.filePath);
