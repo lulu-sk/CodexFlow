@@ -68,6 +68,8 @@ import {
   TriangleAlert,
   Hammer,
   Play,
+  Pause,
+  Timer,
   GitMerge,
   GitBranch,
   Loader2,
@@ -534,7 +536,10 @@ type AgentTurnTimerStatus = "working" | "done" | "interrupted" | "failed";
 
 type AgentTurnTimerState = {
   status: AgentTurnTimerStatus;
+  manual?: boolean;
   startedAt: number;
+  pausedAt?: number;
+  pausedMs?: number;
   elapsedMs: number;
   finishedAt?: number;
   reconnectAttempt?: number;
@@ -826,12 +831,10 @@ function formatElapsedClock(elapsedMs: number): string {
   return `${seconds}s`;
 }
 
-/**
- * 中文说明：计算当前计时状态对应的“展示耗时”（工作中按当前时间实时增长，完成态使用固定耗时）。
- */
-function resolveAgentTurnElapsedMs(state?: AgentTurnTimerState): number {
+/** 秒表和最终记录都扣除暂停时长，轮次起点仍用于识别引擎通知。 */
+function resolveAgentTurnElapsedMs(state?: AgentTurnTimerState, now = Date.now()): number {
   if (!state) return 0;
-  if (state.status === "working") return Math.max(0, Date.now() - state.startedAt);
+  if (state.status === "working") return Math.max(0, (state.pausedAt ?? now) - state.startedAt - (state.pausedMs ?? 0));
   return Math.max(0, Number(state.elapsedMs) || 0);
 }
 
@@ -3218,16 +3221,15 @@ export default function CodexFlowManagerUI() {
     if (request) void request.catch(() => {});
   }, []);
 
-  /**
-   * 在用户发送消息或手动继续计时时启动计时；若当前标签页已在计时中则保持不变，避免重复启动。
-   */
-  const startAgentTurnTimer = useCallback((tabId: string, sessionId?: string) => {
+  /** 手动计时不查找会话，真正开始对话时保留秒表起点。 */
+  const startAgentTurnTimer = useCallback((tabId: string, { sessionId, manual }: { sessionId?: string; manual?: boolean } = {}) => {
     const id = String(tabId || "").trim();
     if (!id) return;
     // 开始通知已确认会话时，首次预取就按编号查询，避免同项目的旧会话接管标签。
     const historyBound = !!sessionId && bindHistorySessionIdToTab(id, sessionId, true);
-    if (agentTurnTimerByTabRef.current[id]?.status === "working") {
-      prefetchHistoryForTabSilently(id, true);
+    const current = agentTurnTimerByTabRef.current[id];
+    if (current?.status === "working" && (!current.manual || manual)) {
+      if (!manual) prefetchHistoryForTabSilently(id, true);
       return;
     }
     resetCodexErrorScanForTab(id, "timer-start", { keepAttempts: true });
@@ -3235,31 +3237,24 @@ export default function CodexFlowManagerUI() {
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
     const now = Date.now();
-    const nextState: AgentTurnTimerState = {
-      status: "working",
-      startedAt: now,
-      elapsedMs: 0,
-    };
+    const nextState: AgentTurnTimerState = current?.status === "working"
+      ? { ...current, manual }
+      : { status: "working", manual, startedAt: now, elapsedMs: 0 };
     if (resolveTabProviderId(id).toLowerCase() === "codex") {
       const snapshot = tm.readTerminalCursorTextSnapshot(id, { linesBefore: 256, linesAfter: 8, maxChars: CODEX_TURN_OUTPUT_MAX_LENGTH });
-      codexTurnCompletionProbeByTabRef.current[id] = { startedAt: now, probe: createCodexTurnCompletionProbe(snapshot?.text || "") };
+      codexTurnCompletionProbeByTabRef.current[id] = { startedAt: nextState.startedAt, probe: createCodexTurnCompletionProbe(snapshot?.text || "") };
     }
     agentTurnTimerByTabRef.current = {
       ...agentTurnTimerByTabRef.current,
       [id]: nextState,
     };
-    if (!historyBound) historyActiveTurnStartedAtByTabRef.current[id] = now;
-    delete historyMatchByTabRef.current[id];
-    setAgentTurnTimerByTab((prev) => {
-      const current = prev[id];
-      if (current?.status === "working") return prev;
-      return {
-        ...prev,
-        [id]: nextState,
-      };
-    });
-    scheduleHistoryBindingRetry(id);
-    prefetchHistoryForTabSilently(id, true);
+    setAgentTurnTimerByTab((prev) => ({ ...prev, [id]: nextState }));
+    if (!manual) {
+      if (!historyBound) historyActiveTurnStartedAtByTabRef.current[id] = now;
+      delete historyMatchByTabRef.current[id];
+      scheduleHistoryBindingRetry(id);
+      prefetchHistoryForTabSilently(id, true);
+    }
     notifyLog(`agentTimer.start tab=${id}`);
   }, [bindHistorySessionIdToTab, notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
 
@@ -3277,13 +3272,12 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
-      const elapsedMs = Math.max(0, now - current.startedAt);
     const finished: AgentTurnTimerState = {
-          ...current,
-          status: "done",
-          elapsedMs,
-          finishedAt: now,
-      };
+      ...current,
+      status: "done",
+      elapsedMs: resolveAgentTurnElapsedMs(current, now),
+      finishedAt: now,
+    };
     const nextHistory = [finished, ...(agentTurnHistoryByTabRef.current[id] || [])].slice(0, MAX_AGENT_TURN_HISTORY);
     agentTurnTimerByTabRef.current = {
       ...agentTurnTimerByTabRef.current,
@@ -3380,17 +3374,31 @@ export default function CodexFlowManagerUI() {
     notifyLog(`agentTimer.reconnect.clear tab=${id} source=${source}`);
   }, [notifyLog]);
 
-  /** 手动继续时清除误判残留；正在计时的轮次保留起始时间，也不向终端发送内容。 */
+  /** 暂停和恢复只影响秒表，不打断引擎执行或重连检测。 */
+  const setAgentTurnTimerPaused = useCallback((tabId: string, paused: boolean): void => {
+    const current = agentTurnTimerByTabRef.current[tabId];
+    if (current?.status !== "working" || (current.pausedAt !== undefined) === paused) return;
+    const now = Date.now();
+    const next = current.pausedAt === undefined
+      ? { ...current, pausedAt: now }
+      : { ...current, pausedAt: undefined, pausedMs: (current.pausedMs ?? 0) + Math.max(0, now - current.pausedAt) };
+    agentTurnTimerByTabRef.current = { ...agentTurnTimerByTabRef.current, [tabId]: next };
+    setAgentTurnTimerByTab((prev) => ({ ...prev, [tabId]: next }));
+  }, []);
+
+  /** 优先恢复暂停的秒表，其余情况沿用手动纠正重连或启动计时的行为。 */
   const resumeAgentTurnTimer = useCallback((tabId: string): void => {
     const id = String(tabId || "").trim();
     if (!id) return;
-    if (agentTurnTimerByTabRef.current[id]?.status === "working") {
+    const current = agentTurnTimerByTabRef.current[id];
+    if (current?.status === "working") {
+      if (current.pausedAt !== undefined) return setAgentTurnTimerPaused(id, false);
       resetCodexErrorScanForTab(id, "manual-timer-resume", { keepAttempts: true });
       clearAgentTurnReconnecting(id, "manual-timer-resume");
       return;
     }
-    startAgentTurnTimer(id);
-  }, [clearAgentTurnReconnecting, resetCodexErrorScanForTab, startAgentTurnTimer]);
+    startAgentTurnTimer(id, { manual: true });
+  }, [clearAgentTurnReconnecting, resetCodexErrorScanForTab, setAgentTurnTimerPaused, startAgentTurnTimer]);
 
   /**
    * 当 Codex 后续明确进入 Reconnecting 时，把误落的失败状态恢复为进行中并清理失败残留。
@@ -3405,6 +3413,8 @@ export default function CodexFlowManagerUI() {
     const restored: AgentTurnTimerState = {
       status: "working",
       startedAt: current.startedAt,
+      pausedAt: current.pausedAt,
+      pausedMs: current.pausedMs,
       elapsedMs: 0,
       reconnectAttempt: classification.reconnectAttempt,
       reconnectMaxAttempts: classification.reconnectMaxAttempts,
@@ -3450,6 +3460,8 @@ export default function CodexFlowManagerUI() {
     const restored: AgentTurnTimerState = {
       status: "working",
       startedAt: current.startedAt,
+      pausedAt: current.pausedAt,
+      pausedMs: current.pausedMs,
       elapsedMs: 0,
     };
     const previousHistory = agentTurnHistoryByTabRef.current[id] || [];
@@ -3491,13 +3503,13 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
-      const elapsedMs = Math.max(0, now - current.startedAt);
+    const elapsedMs = resolveAgentTurnElapsedMs(current, now);
     const finished: AgentTurnTimerState = {
-          ...current,
-          status: "interrupted",
-          elapsedMs,
-          finishedAt: now,
-      };
+      ...current,
+      status: "interrupted",
+      elapsedMs,
+      finishedAt: now,
+    };
     const nextHistory = [finished, ...(agentTurnHistoryByTabRef.current[id] || [])].slice(0, MAX_AGENT_TURN_HISTORY);
     agentTurnTimerByTabRef.current = {
       ...agentTurnTimerByTabRef.current,
@@ -3541,11 +3553,10 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
-    const elapsedMs = Math.max(0, now - current.startedAt);
     const failed: AgentTurnTimerState = {
       ...current,
       status: "failed",
-      elapsedMs,
+      elapsedMs: resolveAgentTurnElapsedMs(current, now),
       finishedAt: now,
       errorKind: classification.kind,
       errorMessage: classification.matchedText,
@@ -3647,6 +3658,7 @@ export default function CodexFlowManagerUI() {
     if (!state) return "";
     const elapsed = formatElapsedClock(resolveAgentTurnElapsedMs(state));
     if (state.status === "working") {
+      if (state.pausedAt !== undefined) return t("terminal:timerStatusPaused") + " " + elapsed;
       if (state.reconnectAttempt || state.reconnectErrorKind) {
         return t("terminal:agentReconnecting", {
           elapsed,
@@ -3655,7 +3667,7 @@ export default function CodexFlowManagerUI() {
           reason: resolveCodexErrorKindLabel(state.reconnectErrorKind),
         }) as string;
       }
-      return t("terminal:agentWorking", { elapsed }) as string;
+      return t(state.manual ? "terminal:manualTimer" : "terminal:agentWorking", { elapsed }) as string;
     }
     if (state.status === "interrupted") return t("terminal:agentInterrupted", { elapsed }) as string;
     if (state.status === "failed") {
@@ -3688,7 +3700,7 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 输入区状态栏保留复制和暂存入口。
+   * 输入区状态栏始终保留复制入口，内置引擎空闲时允许手动计时。
    */
   const renderAgentTurnStatusBar = useCallback((tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) => {
     const id = tab.id;
@@ -3697,6 +3709,7 @@ export default function CodexFlowManagerUI() {
     const historyVisible = centerMode === "history" && activeTabId === id;
     const historyActionLabel = String(t(historyVisible ? "terminal:hideSessionHistory" : "terminal:viewSessionHistory"));
     const working = state?.status === "working";
+    const paused = working && state.pausedAt !== undefined;
     const reconnecting = working && !!(state.reconnectAttempt || state.reconnectErrorKind || state.reconnectErrorMessage);
     const interrupted = state?.status === "interrupted";
     const failed = state?.status === "failed";
@@ -3720,7 +3733,12 @@ export default function CodexFlowManagerUI() {
             }}
             title={failed && state.errorMessage ? state.errorMessage : (reconnecting && state.reconnectErrorMessage ? state.reconnectErrorMessage : (t("terminal:timerContextHint") as string))}
           >
-            {working ? (
+            {paused ? (
+              <span className="flex items-center gap-1.5">
+                <Pause className="h-3 w-3" aria-hidden="true" />
+                {statusText}
+              </span>
+            ) : working ? (
               <span className={`flex items-center gap-1.5 ${reconnecting ? "text-amber-600 dark:text-amber-400" : ""}`}>
                 <span className="relative flex h-1.5 w-1.5">
                   <span className={`cf-agent-working-ping absolute inline-flex h-full w-full rounded-full ${reconnecting ? "bg-amber-400" : "bg-sky-400"}`}></span>
@@ -3758,7 +3776,7 @@ export default function CodexFlowManagerUI() {
                   <div className="flex items-center justify-between gap-4 text-[11px] text-sky-600 dark:text-sky-400 font-medium">
                     <span className="flex items-center gap-1.5">
                       <span className="h-1.5 w-1.5 rounded-full bg-sky-500"></span>
-                      {t("terminal:timerStatusWorking")}
+                      {t(paused ? "terminal:timerStatusPaused" : "terminal:timerStatusWorking")}
                     </span>
                     <span className="font-mono">{formatElapsedClock(resolveAgentTurnElapsedMs(state))}</span>
                   </div>
@@ -3787,6 +3805,12 @@ export default function CodexFlowManagerUI() {
             </ScrollArea>
           </div>
         </div> : null}
+        {!working && shouldEnableAgentTimerForProvider(tab.providerId) && (
+          <button type="button" className={promptActionClass} onClick={() => resumeAgentTurnTimer(id)}
+            title={t("terminal:startTimer")} aria-label={t("terminal:startTimer")}>
+            <Timer className="h-3.5 w-3.5" aria-hidden="true" />
+          </button>
+        )}
         {hasHistoryBinding && <button
           type="button"
           className={promptActionClass}
@@ -3812,12 +3836,12 @@ export default function CodexFlowManagerUI() {
         </div>
       </div>
     );
-  }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, scheduleFocusForTab, selectedProjectId, setCenterMode, t]);
+  }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, resumeAgentTurnTimer, scheduleFocusForTab, selectedProjectId, setCenterMode, shouldEnableAgentTimerForProvider, t]);
 
   /** 在状态栏内部更新秒表，避免牵动项目列表、历史列表和输入框。 */
   function renderAgentTurnClock(tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) {
     const state = agentTurnTimerByTab[tab.id];
-    return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working"} scheduledAt={state?.autoContinueScheduledAt}>
+    return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working" && state.pausedAt === undefined} scheduledAt={state?.autoContinueScheduledAt}>
       {() => renderAgentTurnStatusBar(tab, actions, wrapperClassName)}
     </AgentTurnClock>;
   }
@@ -3917,6 +3941,7 @@ export default function CodexFlowManagerUI() {
       const timer = agentTurnTimerByTabRef.current[id];
       const candidate = claudeCompletionCandidateByTabRef.current[id];
       const freshOutput = !!claudeFreshOutputByTabRef.current[id];
+      const canStartTurn = timer?.status === "done" || (timer?.status === "working" && timer.manual);
       if (!freshOutput && candidate === undefined && timer?.status !== "working") continue;
       const frame = codexErrorScanByTabRef.current[id]?.outputFrameState;
       const blocked = tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)
@@ -3924,7 +3949,7 @@ export default function CodexFlowManagerUI() {
       const programStatus = tm.readTerminalProgramStatus(id);
       if (programStatus) {
         const result = inspectClaudeProgramStatus(programStatus, timer?.startedAt ?? Infinity, blocked);
-        if (result.working && freshOutput && timer?.status === "done"
+        if (result.working && freshOutput && canStartTurn
           && programStatus.receivedAt >= (timer.finishedAt || timer.startedAt)) {
           delete completionSnapshotRef.current[id];
           clearPendingForTab(id);
@@ -3947,7 +3972,7 @@ export default function CodexFlowManagerUI() {
       claudeTurnProbeByTabRef.current[id] = result.probe;
       if (!snapshot) continue;
       delete claudeFreshOutputByTabRef.current[id];
-      if (result.working && freshOutput && timer?.status === "done") {
+      if (result.working && freshOutput && canStartTurn) {
         delete completionSnapshotRef.current[id];
         clearPendingForTab(id);
         startAgentTurnTimer(id);
@@ -5623,13 +5648,14 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (status.app !== "codex") return;
-    const working = agentTurnTimerByTabRef.current[tabId]?.status === "working";
+    const timer = agentTurnTimerByTabRef.current[tabId];
+    const working = timer?.status === "working";
     if (status.state === "idle" && previous?.state === "error" && working) return;
     codexProgramByTabRef.current[tabId] = status;
     if (status.state === "working") {
       clearPendingOscCompletion(tabId, "codex-working");
       delete resumeCompletionGuardByTabRef.current[tabId];
-      if (!working) {
+      if (!working || timer.manual) {
         delete completionSnapshotRef.current[tabId];
         clearPendingForTab(tabId);
         startAgentTurnTimer(tabId);
@@ -9186,12 +9212,12 @@ export default function CodexFlowManagerUI() {
       if (isSubagentCompletion) return;
       clearPendingOscCompletion(resolvedTabId, "external-started");
       delete resumeCompletionGuardByTabRef.current[resolvedTabId];
-      if (currentTimer?.status !== "working") {
+      if (currentTimer?.status !== "working" || currentTimer.manual) {
         delete completionSnapshotRef.current[resolvedTabId];
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
       }
-      startAgentTurnTimer(resolvedTabId, (providerId || "codex") === "codex" ? payload.threadId : undefined);
+      startAgentTurnTimer(resolvedTabId, { sessionId: (providerId || "codex") === "codex" ? payload.threadId : undefined });
       externalTurnByTabRef.current[resolvedTabId] = { turnId, at: Number.isFinite(eventAt) ? eventAt : 0, ended: false };
       return;
     }
@@ -16385,7 +16411,8 @@ export default function CodexFlowManagerUI() {
             const tabId = String(agentTurnCtxMenu.tabId || "").trim();
             const timerState = tabId ? agentTurnTimerByTab[tabId] : undefined;
             if (!tabId || !timerState) return null;
-            const canContinueTimer = timerState.status !== "working"
+            const canPauseTimer = timerState.status === "working" && timerState.pausedAt === undefined;
+            const canContinueTimer = !canPauseTimer
               || !!(timerState.reconnectAttempt || timerState.reconnectErrorKind || timerState.reconnectErrorMessage);
             const isCodexFailed = timerState.status === "failed" && resolveTabProviderId(tabId).toLowerCase() === "codex";
             const hasScheduledCodexContinue = isCodexFailed && (
@@ -16399,17 +16426,24 @@ export default function CodexFlowManagerUI() {
                 style={{ left: agentTurnCtxMenu.x, top: agentTurnCtxMenu.y }}
                 onClick={(event) => event.stopPropagation()}
               >
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] disabled:opacity-40 disabled:pointer-events-none transition-all duration-apple-fast"
-                  disabled={!canContinueTimer}
+                {canPauseTimer && <button
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={() => {
-                    if (!canContinueTimer) return;
+                    setAgentTurnTimerPaused(tabId, true);
+                    setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null }));
+                  }}
+                >
+                  <Pause className="h-4 w-4" /> {t("terminal:pauseTimer")}
+                </button>}
+                {canContinueTimer && <button
+                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
+                  onClick={() => {
                     resumeAgentTurnTimer(tabId);
                     setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null }));
                   }}
                 >
                   <Play className="h-4 w-4" /> {t("terminal:continueTimer") as string}
-                </button>
+                </button>}
                 {isCodexFailed ? (
                   <>
                     <button

@@ -2,6 +2,10 @@
 
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import React from "react";
+import { flushSync } from "react-dom";
+import { createRoot } from "react-dom/client";
+import { renderToStaticMarkup } from "react-dom/server";
 import ts from "typescript";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as classifier from "./codex-cli-error-classifier";
@@ -24,6 +28,8 @@ const RUNTIME_NAMES = new Set([
   "CODEX_RECONNECT_AFTER_ERROR_GRACE_MS",
   "clearCodexErrorAutoContinueTimer", "resetCodexErrorScanForTab", "startAgentTurnTimer", "markAgentTurnReconnecting",
   "clearAgentTurnReconnecting", "resumeAgentTurnTimer", "restoreFailedAgentTurnToReconnecting", "restoreFailedAgentTurnToWorking",
+  "renderAgentTurnStatusBar", "resolveAgentTurnStatusText", "renderAgentTimerMenu", "setAgentTurnTimerPaused",
+  "resolveAgentTurnElapsedMs", "formatElapsedClock",
   "interruptAgentTurnTimer", "failAgentTurnTimer", "acknowledgeAgentTurnFailure",
   "rememberHandledCodexError", "resolveCodexReplayDecision", "settleCodexIdleWithoutFinalError",
   "shouldTrustCodexIdleScreenForCurrentTurn", "scheduleCodexPendingFinalIdleScreenCheck", "shouldTrustCodexRuntimeStatus",
@@ -46,7 +52,7 @@ function readRuntimeSource(): string {
   const found = new Set<string>();
   /** 仅提取指定声明；函数体由应用原文编译执行。 */
   function visit(node: ts.Node): void {
-    if (ts.isFunctionDeclaration(node) && node.name && RUNTIME_NAMES.has(node.name.text)) {
+    if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name && RUNTIME_NAMES.has(node.name.text)) {
       found.add(node.name.text);
       declarations.push(node.getText(source));
       return;
@@ -64,7 +70,8 @@ function readRuntimeSource(): string {
   visit(source);
   expect([...RUNTIME_NAMES].filter((name) => !found.has(name))).toEqual([]);
   return ts.transpileModule(`${declarations.join("\n")}\nreturn { ${[...found].join(",")} };`, {
-    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
+    fileName: "App.tsx",
+    compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None, jsx: ts.JsxEmit.React },
   }).outputText;
 }
 
@@ -490,6 +497,12 @@ function createRuntime(providerId = "codex") {
     },
   };
   const bindings = {
+    React, Timer: "svg", HistoryIcon: "svg", ScrollArea: "div", promptActionClass: "",
+    Pause: "svg", Play: "svg", X: "svg", agentTurnCtxMenu: { tabId: "tab", x: 0, y: 0 },
+    agentTurnCtxMenuRef: { current: null }, setAgentTurnCtxMenu: vi.fn(),
+    activeTabId: "tab", centerMode: "console", selectedProjectId: "project",
+    agentTurnTimerByTab: timers.current, agentTurnHistoryByTab: histories.current,
+    openAgentTurnContextMenu: vi.fn(), scheduleFocusForTab: vi.fn(), setCenterMode: vi.fn(),
     parseTerminalProgramStatus, codexProgramByTabRef: { current: {} }, pendingOscCompletionPreviewRef: { current: {} },
     isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, trimOscBuffer,
     OSC_NOTIFICATION_PREFIX: oscBufferDefaults.prefix, OSC_TERMINATOR_BEL: "\u0007", OSC_TERMINATOR_ST: "\u001b\\",
@@ -523,7 +536,6 @@ function createRuntime(providerId = "codex") {
     activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
     resolveTabProviderId: () => providerId, resolveCodexErrorKindLabel: classifier.getCodexCliErrorKindLabel,
     getTabExecEnv: () => ({ terminal: "powershell", distro: "" }),
-    resolveAgentTurnElapsedMs: () => 1000, formatElapsedClock: () => "1s",
     setAgentTurnTimerByTab: vi.fn(), setAgentTurnHistoryByTab: vi.fn(),
     notifyLog: vi.fn(), prefetchHistoryForTabSilently: vi.fn(), scheduleHistoryBindingRetry: vi.fn(),
     clearPendingForTab: vi.fn(), isAppForeground: () => foreground, autoClearActiveTabIfForeground: vi.fn(),
@@ -541,6 +553,7 @@ function createRuntime(providerId = "codex") {
   scans.current.tab = runtime.createCodexErrorScanState({ turn: 1, currentPrompt: "continue" });
   return {
     runtime, timers, histories, scans, handled, prefs, notify, send, probes, snapshots, chime, autoCommit, tabs, sessions, bindSession,
+    bindings,
     claudeProbes, claudeCandidates, claudeFreshOutput,
     setForeground: (value: boolean) => { foreground = value; },
     readScreen,
@@ -1036,6 +1049,99 @@ describe("Codex 报错处理实际调用链", () => {
     await vi.advanceTimersByTimeAsync(160);
     expect(ctx.timers.current.tab.reconnectAttempt).toBeUndefined();
     expect(ctx.timers.current.tab.status).toBe("working");
+  });
+
+  it("未关联的标签只显示秒表，手动计时不查历史，真实对话开始后才查找并显示关联的历史", async () => {
+    const ctx = createRuntime();
+    const tab = ctx.tabs.current.project[0];
+    tab.historySessionId = "";
+    delete ctx.timers.current.tab;
+    const bar = document.createElement("div");
+    /** 按最新计时状态渲染应用中的输入栏。 */
+    const renderBar = () => {
+      Object.assign(ctx.bindings.agentTurnTimerByTab, ctx.timers.current);
+      bar.innerHTML = renderToStaticMarkup(ctx.runtime.renderAgentTurnStatusBar(tab, null, ""));
+    };
+    renderBar();
+    expect(bar.querySelector('button[aria-label="terminal:startTimer"] svg')).not.toBeNull();
+    expect(bar.textContent).toBe("");
+    ctx.runtime.resumeAgentTurnTimer("tab");
+    const startedAt = Date.now();
+    await vi.advanceTimersByTimeAsync(5000);
+    renderBar();
+    expect(bar.textContent).toContain("terminal:manualTimer");
+    expect(bar.querySelector("button")).toBeNull();
+    expect(ctx.bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({});
+    expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
+    expect(ctx.bindings.scheduleHistoryBindingRetry).not.toHaveBeenCalled();
+    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.send).not.toHaveBeenCalled();
+
+    ctx.runtime.processPtyNotificationChunk("pty", "\x1b]7501;state=working:app=codex\x07");
+    expect(ctx.timers.current.tab.startedAt).toBe(startedAt);
+    expect(ctx.bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({ tab: Date.now() });
+    expect(ctx.bindings.scheduleHistoryBindingRetry).toHaveBeenCalledOnce();
+    expect(ctx.bindings.prefetchHistoryForTabSilently).toHaveBeenCalledWith("tab", true);
+    renderBar();
+    expect(bar.textContent).toContain("terminal:agentWorking");
+    expect(bar.querySelector("button")).toBeNull();
+    tab.historySessionId = "new-session";
+    renderBar();
+    expect(bar.querySelector('button[aria-label="terminal:viewSessionHistory"]')).not.toBeNull();
+  });
+
+  it("计时菜单可暂停、继续和取消，暂停时不发送消息或触发历史查找", () => {
+    const ctx = createRuntime();
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    /** 按最新状态打开真实菜单，并点击首项或取消。 */
+    const clickMenu = (first: string, index = 0) => {
+      Object.assign(ctx.bindings.agentTurnTimerByTab, ctx.timers.current);
+      flushSync(() => root.render(ctx.runtime.renderAgentTimerMenu()));
+      const buttons = Array.from(host.querySelectorAll("button"));
+      expect(buttons.map((button) => button.textContent?.trim())).toEqual([first, "terminal:cancelTimer"]);
+      buttons[index].click();
+    };
+    try {
+      const startedAt = ctx.timers.current.tab.startedAt;
+      clickMenu("terminal:pauseTimer");
+      vi.advanceTimersByTime(6000);
+      clickMenu("terminal:continueTimer");
+      vi.advanceTimersByTime(2000);
+      clickMenu("terminal:pauseTimer");
+      vi.advanceTimersByTime(4000);
+      Object.assign(ctx.bindings.agentTurnTimerByTab, ctx.timers.current);
+      const bar = ctx.runtime.renderAgentTurnStatusBar(ctx.tabs.current.project[0], null, "");
+      expect(renderToStaticMarkup(bar)).toContain("terminal:timerStatusPaused 3s");
+      expect(ctx.timers.current.tab.startedAt).toBe(startedAt);
+      clickMenu("terminal:continueTimer", 1);
+      expect(ctx.timers.current.tab).toBeUndefined();
+      expect(ctx.histories.current.tab).toBeUndefined();
+      expect(ctx.send).not.toHaveBeenCalled();
+      expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
+    } finally {
+      root.unmount();
+    }
+  });
+
+  it.each(["done", "interrupted", "failed"])("手动暂停后开始对话，%s 记录排除每次暂停的时间", (status) => {
+    const ctx = createRuntime();
+    delete ctx.timers.current.tab;
+    ctx.runtime.resumeAgentTurnTimer("tab");
+    vi.advanceTimersByTime(1200);
+    ctx.runtime.setAgentTurnTimerPaused("tab", true);
+    vi.advanceTimersByTime(9000);
+    ctx.runtime.startAgentTurnTimer("tab");
+    expect(ctx.runtime.resolveAgentTurnElapsedMs(ctx.timers.current.tab)).toBe(1200);
+    ctx.runtime.resumeAgentTurnTimer("tab");
+    vi.advanceTimersByTime(800);
+    ctx.runtime.setAgentTurnTimerPaused("tab", true);
+    vi.advanceTimersByTime(4000);
+    if (status === "done") ctx.runtime.completeAgentTurnTimer("tab");
+    if (status === "interrupted") ctx.runtime.interruptAgentTurnTimer("tab", "test");
+    if (status === "failed") ctx.runtime.failAgentTurnTimer("tab", { matchedText: ERROR });
+    expect(ctx.timers.current.tab).toMatchObject({ status, elapsedMs: 2000 });
+    expect(ctx.histories.current.tab).toMatchObject([{ status, elapsedMs: 2000 }]);
   });
 
   it("手动继续清理重连和待确认错误，保留本轮时间且不发送消息", async () => {
