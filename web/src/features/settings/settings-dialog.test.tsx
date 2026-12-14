@@ -4,13 +4,14 @@
 
 import React, { act } from "react";
 import * as messages from "@/lib/message-dialog";
+import { previewAppLanguage } from "@/i18n/setup";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
 import { loadEngineRoots } from "./engine-files";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
-vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en"] }));
+vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en", "zh"], previewAppLanguage: vi.fn() }));
 
 it("按栏目探测环境，回显快捷开关，并保留数据与存储各组的操作入口", async () => {
   const storage = {
@@ -222,7 +223,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   }
 });
 
-it("界面和终端配色即时预览，取消不保存，重新打开时使用原来的颜色", async () => {
+it("界面语言与配色即时预览，取消还原，保存保留所选项", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const root = createRoot(document.createElement("div"));
   const onPreviewColors = vi.fn();
@@ -242,14 +243,18 @@ it("界面和终端配色即时预览，取消不保存，重新打开时使用�
   try {
     await render(true);
     await act(async () => {
+      document.querySelector('[aria-label="settings:language.label"]')
+        ?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowDown", bubbles: true }));
       document.querySelector('[aria-label="settings:appearance.theme.label"]')
         ?.dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true }));
     });
+    expect(previewAppLanguage).toHaveBeenLastCalledWith("zh");
     expect(onPreviewColors).toHaveBeenLastCalledWith({ theme: "light", terminalTheme: "campbell" });
     await click("settings:sections.terminal.title");
     await click("settings:terminalTheme.options.dracula");
     expect(onPreviewColors).toHaveBeenLastCalledWith({ theme: "light", terminalTheme: "dracula" });
     await click("common:cancel");
+    expect(previewAppLanguage).toHaveBeenLastCalledWith("en");
     expect(onOpenChange).toHaveBeenCalledWith(false);
     expect(onSave).not.toHaveBeenCalled();
     await render(false);

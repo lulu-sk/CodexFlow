@@ -159,12 +159,11 @@ export async function initI18n(): Promise<I18nInstance> {
 }
 
 /**
- * 切换应用语言（同时写入主进程持久化设置）。
+ * 仅在当前窗口预览，保存设置时再由主进程写入并广播。
  * @param locale 目标语言（如 zh、en、zh-CN）
  */
-export async function changeAppLanguage(locale: string) {
+export async function previewAppLanguage(locale: string) {
   const next = normalizeLocale(locale);
-  try { await (window as any)?.host?.i18n?.setLocale?.(next); } catch {}
   try {
     await i18next.changeLanguage(next);
     await i18next.loadNamespaces(detectedCompiledNamespaces());
