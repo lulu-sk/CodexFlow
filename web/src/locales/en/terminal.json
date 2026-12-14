@@ -175,6 +175,7 @@
   "promptCopyFailed": "Copy failed",
   "copyPromptHint": "Images and attachments are copied as paths. Paste them into another input.",
   "savedDrafts": "Drafts",
+  "hasSavedDrafts": "Saved drafts available",
   "storeDraftHint": "Click to save and clear the input. Right-click to view drafts.",
   "viewDrafts": "View drafts",
   "savedDraftsHint": "Select a draft to restore it without sending",

@@ -7,7 +7,7 @@ import PathChipsInput, { buildPathChipFromPath, mergePathChips, createPathChipsH
 import { ScheduledMessageQueue, type ScheduledMessageResult, type ScheduledMessageRepeatEnd } from "../../../../electron/scheduledMessages";
 import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
-import { PromptActions } from "@/components/prompt-actions";
+import { PromptActions, resolveDraftChips } from "@/components/prompt-actions";
 import { persistImages } from "@/lib/clipboardImages";
 import { releasePastedImage } from "@/lib/imageResourceRegistry";
 
@@ -550,13 +550,23 @@ describe("PathChipsInput（复制名称按钮）", () => {
 });
 
 describe("输入框暂存", () => {
+  it("跨项目取回时按来源目录补全附件路径，原项目保留相对路径", () => {
+    const item = { id: "one", savedAt: 1, draft: "", projectPath: "C:\\Source", chips: [{ wslPath: "docs/note.txt" }] };
+    const target = { winPath: "C:\\Target" };
+    expect(resolveDraftChips(item, { winPath: item.projectPath })).toBe(item.chips);
+    expect(resolveDraftChips(item, target)).toEqual([{ winPath: "C:\\Source\\docs\\note.txt", wslPath: "/mnt/c/Source/docs/note.txt" }]);
+    expect(resolveDraftChips({ ...item, projectPath: "/mnt/c/source" }, target)[0].winPath).toBe("C:\\source\\docs\\note.txt");
+    expect(resolveDraftChips({ ...item, projectPath: "/example" }, target)[0].wslPath).toBe("/example/docs/note.txt");
+  });
+
   it("同一入口保存和取回，不显示数量，编辑时可右键追加", async () => {
     const mounted = createMountedRoot();
     const onDraft = vi.fn(() => true);
-    const item = { id: "one", savedAt: 1, draft: "待取回", chips: [{ fileName: "notes.txt", winPath: "/example/notes.txt" }] };
+    const item = { id: "one", savedAt: 1, draft: "待取回", projectPath: "C:\\Source", chips: [{ fileName: "notes.png", winPath: "notes.png" }] };
     try {
       await act(async () => mounted.root.render(<PromptActions chips={[]} draft="" saved={[]} onDraft={onDraft} />));
       const trigger = mounted.host.querySelector<HTMLButtonElement>("button[popovertarget]")!;
+      expect(trigger.querySelector("svg.lucide-inbox")).toBeTruthy();
       const panel = mounted.host.querySelector<HTMLElement>('[role="dialog"]')!;
       panel.showPopover = vi.fn();
       panel.hidePopover = vi.fn();
@@ -564,7 +574,10 @@ describe("输入框暂存", () => {
       expect(panel.textContent).toContain("emptyDraftsHint");
       panel.matches = () => false;
       await act(async () => { panel.dispatchEvent(new Event("toggle")); });
-      await act(async () => mounted.root.render(<PromptActions chips={[]} draft="正在写" saved={[item]} onDraft={onDraft} />));
+      const legacy = { ...item, id: "legacy", projectPath: undefined };
+      await act(async () => mounted.root.render(<PromptActions project={{ winPath: "C:\\Target" }} chips={[]} draft="正在写" saved={[item, legacy]} onDraft={onDraft} />));
+      expect(trigger.querySelector("svg.lucide-inbox-full")).toBeTruthy();
+      expect(trigger.childElementCount).toBe(1);
       expect(trigger.textContent).toBe("savedDrafts");
       expect(mounted.host.querySelectorAll("button")).toHaveLength(2);
       await act(async () => trigger.click());
@@ -573,10 +586,14 @@ describe("输入框暂存", () => {
       await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
       expect(panel.textContent).toContain("appendDraftHint");
       expect(panel.textContent).toContain("待取回");
-      expect(panel.textContent).toContain("notes.txt");
+      expect(panel.textContent).toContain("notes.png");
+      expect(panel.querySelectorAll("img")).toHaveLength(1);
+      expect(panel.querySelector("img")?.getAttribute("src")).toBe("file:///C:/Source/notes.png");
       await act(async () => panel.querySelector("button")!.click());
       expect(onDraft).toHaveBeenLastCalledWith({ type: "take", item });
       expect(panel.hidePopover).toHaveBeenCalledOnce();
+      await act(async () => mounted.root.render(<PromptActions chips={[]} draft="待取回" saved={[]} onDraft={onDraft} />));
+      expect(trigger.querySelector("svg.lucide-inbox")).toBeTruthy();
     } finally {
       mounted.unmount();
     }

@@ -1,15 +1,46 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, Copy, Inbox, Paperclip, Trash2 } from "lucide-react";
+import { Check, Copy, createLucideIcon, Inbox, Paperclip, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { isImageChip, resolveChipWindowsFullPath, toWindowsFilePreviewUrl, type PathChipsValueState } from "@/components/ui/path-chips-input";
+import { isAbsoluteWindowsPath, isImageChip, resolveChipWindowsFullPath, toWindowsFilePreviewUrl, type PathChipsValueState } from "@/components/ui/path-chips-input";
 import { copyPrompt } from "@/lib/clipboard";
 import { confirmAction } from "@/lib/message-dialog";
+import { projectPathKey } from "@/lib/project-identity";
 import type { SavedInput } from "@/lib/renderer-draft-recovery";
+import { toWSLForInsert } from "@/lib/wsl";
 
 export const promptActionClass = "inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-[var(--cf-text-secondary)] transition-colors hover:bg-[var(--cf-surface-muted)] hover:text-[var(--cf-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] disabled:opacity-50 sm:text-xs";
 
 export type DraftAction = { type: "store" } | { type: "take" | "delete"; item: SavedInput };
+
+const InboxFull = createLucideIcon("InboxFull", [
+  ["path", { d: "M4 9l-2 4v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-2-4M2 13h6l2 3h4l2-3h6", key: "tray" }],
+  ["path", { d: "M6 2h12l-6 4zM6 4.5l6 4 6-4V11H6z", fill: "currentColor", stroke: "none", key: "letter" }],
+]);
+
+/** 跨项目预览和取回时，按来源目录补全相对路径。同一项目保留原来的路径格式。 */
+export function resolveDraftChips(item: SavedInput, project?: { winPath?: string; wslPath?: string } | null) {
+  const root = item.projectPath;
+  if (!root || !item.chips.length)
+    return item.chips;
+
+  // 旧暂存只记录了 /mnt/... 或 //wsl/... 形式的目录键。
+  const winRoot = root.startsWith("//wsl/") ? root.replace("//wsl/", "//wsl.localhost/").replace(/\//g, "\\")
+    : root.startsWith("/") ? resolveChipWindowsFullPath({ wslPath: root + "/" }) : root;
+  const wslRoot = winRoot ? toWSLForInsert(winRoot) : root;
+  if (project && projectPathKey(project) === projectPathKey({ winPath: winRoot, wslPath: wslRoot }))
+    return item.chips;
+
+  return item.chips.map((chip) => {
+    const winPath = resolveChipWindowsFullPath(chip, winRoot, wslRoot);
+    if (isAbsoluteWindowsPath(winPath))
+      return { ...chip, winPath, wslPath: chip.wslPath?.startsWith("/") ? chip.wslPath : toWSLForInsert(winPath) };
+    const relative = chip.wslPath || toWSLForInsert(winPath);
+    if (relative && !relative.startsWith("/"))
+      return { ...chip, winPath: undefined, wslPath: wslRoot.replace(/\/$/, "") + "/" + relative };
+    return chip;
+  });
+}
 
 /** 同一个入口保存或取回，右键可在编辑时直接打开列表。 */
 function DraftBox({ saved, hasInput, onDraft, project }: {
@@ -48,6 +79,7 @@ function DraftBox({ saved, hasInput, onDraft, project }: {
 
   return <>
     <button type="button" className={promptActionClass} aria-haspopup="dialog" aria-expanded={open}
+      aria-description={saved.length ? t("hasSavedDrafts") : undefined}
       {...{ popovertarget: id }} aria-keyshortcuts="Alt+ArrowDown" title={hasInput ? t("storeDraftHint") : t("viewDrafts")}
       onClick={(event) => {
         event.preventDefault();
@@ -64,7 +96,8 @@ function DraftBox({ saved, hasInput, onDraft, project }: {
         event.preventDefault();
         showList(event.currentTarget);
       }}>
-      <Inbox className="h-3.5 w-3.5" />{t("savedDrafts")}
+      {saved.length ? <InboxFull className="h-3.5 w-3.5 text-[var(--cf-accent)]" /> : <Inbox className="h-3.5 w-3.5" />}
+      {t("savedDrafts")}
     </button>
     <div ref={panel} id={id} {...{ popover: "auto" }} role="dialog" aria-label={t("savedDrafts")}
       className="fixed inset-auto m-0 w-[min(340px,calc(100vw-16px))] overflow-y-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-1.5 text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg">
@@ -72,8 +105,11 @@ function DraftBox({ saved, hasInput, onDraft, project }: {
         <div className="px-2 py-1.5 text-xs text-[var(--cf-text-secondary)]">{hasInput ? t("appendDraftHint") : t("savedDraftsHint")}</div>
         <div className="max-h-[45vh] overflow-y-auto overscroll-contain">
           {saved.map((item, index) => {
-            const image = item.chips.find(isImageChip);
-            const preview = image && toWindowsFilePreviewUrl(resolveChipWindowsFullPath(image, project?.winPath, project?.wslPath));
+            const image = resolveDraftChips(item, project).find(isImageChip);
+            // 来源目录缺失时仅预览绝对路径，避免误读当前项目的同名文件。
+            const source = item.projectPath ? project : null;
+            const path = image && resolveChipWindowsFullPath(image, source?.winPath, source?.wslPath);
+            const preview = path && isAbsoluteWindowsPath(path) && toWindowsFilePreviewUrl(path);
             const files = item.chips.map((chip) => chip.fileName || chip.winPath || chip.wslPath || chip.rulePath).join(" · ");
             return <div key={item.id} className="group flex items-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)] focus-within:bg-[var(--cf-surface-hover)]">
               <button type="button" autoFocus={index === 0} className="flex min-w-0 flex-1 items-center gap-2 rounded-apple-sm p-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)]"
