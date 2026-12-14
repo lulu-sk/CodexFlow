@@ -47,7 +47,11 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   vi.stubGlobal("host", { history, storage, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition } });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
-  values.providers = { activeId: "codex", items: [{ id: "codex" }], env: { codex: { terminal: "pwsh", distro: "ExampleLinux" } } };
+  values.providers = {
+    activeId: "codex",
+    items: [{ id: "codex" }, { id: "grok", iconDataUrl: "light.svg", iconDataUrlDark: "dark.svg" }],
+    env: { codex: { terminal: "pwsh", distro: "ExampleLinux" } },
+  };
   const onChange = vi.fn();
   /** 切换设置的打开状态。 */
   const render = (open: boolean, codexUltrafastMenu = false) => act(async () => root.render(
@@ -135,6 +139,11 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(createGlobalRule).not.toHaveBeenCalled();
     pathExists.mockResolvedValue({ ok: true, exists: false });
     await clickButton("providers:items.grok");
+    const darkIcon = document.querySelector<HTMLInputElement>('[aria-label="settings:providers.fields.iconDarkEnable"]')!;
+    expect(darkIcon.checked).toBe(true);
+    await act(async () => darkIcon.click());
+    expect(darkIcon.checked).toBe(false);
+    expect(Array.from(document.querySelectorAll("details img"), (img) => img.getAttribute("src"))).toEqual(["light.svg", "light.svg"]);
     expect(createGlobalRule).not.toHaveBeenCalled();
     await clickButton("engineRoots.actions.editConfigconfig.toml");
     expect(notice).toHaveBeenCalledWith("engineRoots.configMissing");

@@ -324,7 +324,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [providerEditingId, setProviderEditingId] = useState<string>(values.providers?.activeId || "codex");
   const iconFileInputRefLight = useRef<HTMLInputElement | null>(null);
   const iconFileInputRefDark = useRef<HTMLInputElement | null>(null);
-  const [showDarkIconOverride, setShowDarkIconOverride] = useState<boolean>(false);
+  const [darkIconEditingId, setDarkIconEditingId] = useState("");
   const [providerItems, setProviderItems] = useState<ProviderItem[]>(
     Array.isArray(values.providers?.items) ? (values.providers.items as any) : [],
   );
@@ -727,8 +727,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setProviderEditingId(activeId);
     setProviderItems(Array.isArray(values.providers?.items) ? (values.providers.items as any) : []);
     setProviderEnvMap(normalizeProviderEnvMap(values.providers?.env, { terminal: "wsl", distro: "Ubuntu-24.04" }));
-    // 默认不展开“暗色图标”设置，避免用户误解必须配置两张图标
-    setShowDarkIconOverride(false);
+    setDarkIconEditingId("");
 
     setSendMode(values.sendMode || "write_and_enter");
     setMessageSendShortcut(values.messageSendShortcut);
@@ -1605,10 +1604,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         const effectiveThemeMode: ThemeMode = theme === "system" ? systemTheme : theme;
         const editingItem = getProviderItem(providerEditingId);
         const editingBuiltIn = builtInMeta.get(providerEditingId as any);
-        const effectiveIcon = resolveProvider(editingItem, { themeMode: effectiveThemeMode }).iconSrc || "";
+        const effectiveIcon = resolveProvider(editingItem, { themeMode: "light" }).iconSrc || "";
         const effectiveIconDarkPreview = resolveProvider(editingItem, { themeMode: "dark" }).iconSrc || "";
         const hasLightOverride = typeof editingItem.iconDataUrl === "string" && editingItem.iconDataUrl.trim().length > 0;
-        const darkOverrideEnabled = providerEditingId === "codex" ? true : showDarkIconOverride;
+        const darkOverrideEnabled = providerEditingId === "codex" || !!editingItem.iconDataUrlDark || darkIconEditingId === providerEditingId;
+        /** 关闭单独设置或恢复默认时，只清除当前引擎的暗色图标。 */
+        const clearDarkIcon = () => {
+          setDarkIconEditingId("");
+          updateProviderItem(providerEditingId, { iconDataUrlDark: "" });
+        };
         const defaultStartupCmd = editingBuiltIn?.defaultStartupCmd || "";
         const yoloSupported = isYoloSupportedProviderId(providerEditingId);
         const yoloPresetCmd = yoloSupported ? getYoloPresetStartupCmd(providerEditingId) : null;
@@ -1827,7 +1831,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             aria-label={t("settings:providers.fields.iconDarkEnable")}
                             disabled={providerEditingId === "codex"}
                             checked={darkOverrideEnabled}
-                            onChange={(event) => setShowDarkIconOverride(event.target.checked)}
+                            onChange={(event) => event.target.checked ? setDarkIconEditingId(providerEditingId) : clearDarkIcon()}
                           />
                               </div>
                               <div className="flex gap-2">
@@ -1848,6 +1852,11 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             >
                               {t("settings:providers.fields.iconUpload")}
                             </Button>
+                            {editingItem.iconDataUrlDark && (
+                              <Button variant="ghost" size="xs" onClick={clearDarkIcon}>
+                                {t("settings:providers.fields.iconClear")}
+                              </Button>
+                            )}
                           </div>
                         </div>
                       </div>
@@ -2799,7 +2808,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     defaultIde,
     sendMode,
     messageSendShortcut,
-    showDarkIconOverride,
+    darkIconEditingId,
     storageInfo,
     storageLoading,
     storageClearing,
