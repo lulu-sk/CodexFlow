@@ -9,7 +9,7 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 
 const compiled = ts.transpileModule(fs.readFileSync("electron/preload.ts", "utf8"), {
-  compilerOptions: { target: ts.ScriptTarget.ES2022 },
+  compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.CommonJS },
 }).outputText;
 
 /** 在独立上下文执行生产预加载脚本，控制快照和实时片段的到达顺序。 */
@@ -18,7 +18,7 @@ function createBridge() {
   const ipc = Object.assign(new EventEmitter(), { invoke });
   let pty!: { onData: (id: string, receive: (data: string) => void, replay?: boolean) => () => void };
   vm.runInNewContext(compiled, {
-    process: { env: {}, argv: [] }, module: { exports: {} }, crypto: webcrypto, performance, window: new EventTarget(),
+    process: { env: {}, argv: [] }, module: { exports: {} }, exports: {}, crypto: webcrypto, performance, window: new EventTarget(),
     require: () => ({ ipcRenderer: ipc, contextBridge: { exposeInMainWorld: (_name: string, host: { pty: typeof pty }) => { pty = host.pty; } } }),
   });
   /** 只向发起本次订阅的视图回复，不向通知或已经关闭的视图广播历史。 */
