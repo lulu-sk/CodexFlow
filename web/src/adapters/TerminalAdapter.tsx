@@ -2384,7 +2384,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         if (!current) continue;
         const next = buf.getLine?.(y + 1);
         const isWrappedNext = !!(next && next.isWrapped);
-        out += current.translateToString(!isWrappedNext);
+        // Windows 模式缩窄后仍保留屏外旧单元格，按屏幕行读输入框时只取当前可见列。
+        out += current.translateToString(!isWrappedNext, 0, physical ? term?.cols : undefined);
       }
       return { startAbsY, endAbsY, text: out };
     } catch {

@@ -188,6 +188,19 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(adapter.readCursorTextSnapshot?.({ physicalLines: true })?.text.trim()).toBe("› Build anything");
   });
 
+  it("缩窄终端后，模型切换只读取屏内的提示、命令回显和最右侧草稿", async () => {
+    adapter.resizeTo!({ cols: 120, rows: 24 });
+    await renderTerminal("\x1b[?1049h" + "─".repeat(120));
+    adapter.resizeTo!({ cols: 80, rows: 24 });
+    // 只重绘可见的 80 列，最后一例的汉字占两列。
+    for (const input of ["› Ask Codex to do anything".padEnd(80), "› /model --reasoning=high".padEnd(80), "› ".padEnd(78) + "字"]) {
+      await renderTerminal("\r" + input);
+      const snapshot = adapter.readCursorTextSnapshot!({ physicalLines: true });
+      expect(snapshot?.lines[0].trimEnd()).toBe(input.trimEnd());
+      expect(snapshot?.text.trimEnd()).toBe(input.trimEnd());
+    }
+  });
+
   it("解析输出和实际改变列宽会更新屏幕版本，只读快照保持版本", async () => {
     const before = adapter.getScreenRevision!();
     await renderTerminal("ready");
