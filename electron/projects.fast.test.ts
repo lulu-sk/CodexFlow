@@ -16,8 +16,9 @@ vi.mock("./wsl", async (importOriginal) => ({
   ...await importOriginal<typeof import("./wsl")>(),
   getCodexRootsFastAsync: vi.fn(async () => ({ windowsSessions: sessionRoot, wsl: [] })),
 }));
-vi.mock("./agentSessions/claude/discovery", () => ({
-  getClaudeRootCandidatesFastAsync: vi.fn(async () => []), discoverClaudeSessionFiles: vi.fn(),
+vi.mock("./agentSessions/claude/discovery", async (importOriginal) => ({
+  ...await importOriginal<typeof import("./agentSessions/claude/discovery")>(),
+  getClaudeRootCandidatesFastAsync: vi.fn(async () => []),
 }));
 vi.mock("./agentSessions/gemini/discovery", () => ({
   getGeminiRootCandidatesFastAsync: vi.fn(async () => []), discoverGeminiSessionFiles: vi.fn(),
@@ -35,6 +36,11 @@ vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () 
 
 import { addProjectByWinPath, listProjectsFromStore, removeProjectDirRecordById, scanProjectsAsync, type Project } from "./projects.fast";
 import { getCodexRootsFastAsync } from "./wsl";
+import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
+import { getGeminiRootCandidatesFastAsync, discoverGeminiSessionFiles } from "./agentSessions/gemini/discovery";
+import { deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
+import { getGrokRootCandidatesFastAsync, discoverGrokSessionFiles } from "./agentSessions/grok/discovery";
+import { loadCodexStateSnapshot } from "./codexStateSnapshot";
 
 beforeEach(async () => {
   userDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-projects-test-"));
@@ -69,6 +75,70 @@ async function writeStore(projects: Project[]): Promise<void> {
 }
 
 describe("项目扫描与目录保留", () => {
+  it.each([false, true])("Codex 数据库快照和日志都不会用子代理目录创建项目，日志压缩=%s", async (compressed) => {
+    const cwd = "C:\\workspace\\nested";
+    vi.mocked(loadCodexStateSnapshot).mockResolvedValueOnce([{
+      cwd, sig: { size: 1, mtimeMs: 1 },
+      summary: { id: "agent", title: "任务", date: 1, filePath: path.join(sessionRoot, "agent.jsonl"), providerId: "codex",
+        codexRelationship: { kind: "subagent", parentThreadId: "parent" } },
+    }]);
+    await createSession([{ type: "session_meta", payload: {
+      cwd, id: "another", source: { subagent: { thread_spawn: { parent_thread_id: "parent" } } },
+    } }], true, compressed);
+    expect(await scanProjectsAsync()).toEqual([]);
+    await createSession([{ type: "session_meta", payload: {
+      cwd, id: "long", instructions: "<cwd>" + cwd + "</cwd>" + "x".repeat(150 * 1024),
+      source: { subagent: { thread_spawn: { parent_thread_id: "parent" } } },
+    } }], true, compressed);
+    expect(await scanProjectsAsync()).toEqual([]);
+    await createSession([{ type: "session_meta", payload: { cwd, id: "independent", forked_from_id: "parent" } }], true, compressed);
+    expect(await scanProjectsAsync()).toMatchObject([{ winPath: cwd }]);
+  });
+
+  it.each(["gemini", "grok"])("%s 先发现子代理时仍由主会话确定项目", async (provider) => {
+    const root = { path: userDataDir, exists: true, source: "windows" as const, kind: "local" as const };
+    const cwd = "C:\\workspace\\example";
+    const files = [];
+    for (const id of ["child", "parent"]) {
+      const child = id === "child";
+      const dir = child ? cwd + "\\nested" : cwd;
+      const file = provider === "gemini"
+        ? path.join(userDataDir, "example", "chats", child ? "parent/child.jsonl" : "session-parent.jsonl")
+        : path.join(userDataDir, "example", id, "summary.json");
+      await fsp.mkdir(path.dirname(file), { recursive: true });
+      const record = provider === "gemini"
+        ? { sessionId: id, kind: child ? "subagent" : "main", directories: [dir], projectHash: deriveGeminiProjectHashCandidatesFromPath(dir)[0] }
+        : { info: { id, cwd: dir }, session_kind: child ? "subagent" : "normal" };
+      await fsp.writeFile(file, JSON.stringify(record) + "\n");
+      files.push(file);
+    }
+    if (provider === "gemini") {
+      vi.mocked(getGeminiRootCandidatesFastAsync).mockResolvedValueOnce([root]);
+      vi.mocked(discoverGeminiSessionFiles).mockResolvedValueOnce(files);
+    } else {
+      vi.mocked(getGrokRootCandidatesFastAsync).mockResolvedValueOnce([root]);
+      vi.mocked(discoverGrokSessionFiles).mockResolvedValueOnce(files);
+    }
+    expect(await scanProjectsAsync()).toMatchObject([{ winPath: cwd }]);
+  });
+
+  it.each([false, true])("Claude 子代理工作目录只在用户主动添加后保留，主动添加=%s", async (explicitlyAdded) => {
+    const root = path.join(userDataDir, "claude");
+    const project = path.join(root, "projects", "example");
+    const agents = path.join(project, "parent", "subagents");
+    await fsp.mkdir(agents, { recursive: true });
+    const cwd = "C:\\workspace\\example";
+    const child = { ...await createStoredProject("nested"), winPath: cwd + "\\nested", explicitlyAdded };
+    await writeStore([child]);
+    for (const [file, dir] of [[path.join(project, "parent.jsonl"), cwd], [path.join(agents, "agent-test.jsonl"), child.winPath]])
+      await fsp.writeFile(file, JSON.stringify({ type: "user", cwd: dir, message: { role: "user", content: "任务" } }) + "\n");
+    vi.mocked(getClaudeRootCandidatesFastAsync).mockResolvedValueOnce([{ path: root, exists: true, source: "windows", kind: "local" }]);
+
+    await scanProjectsAsync();
+    expect(listProjectsFromStore().map((item) => item.winPath)).toEqual(explicitlyAdded ? [cwd, child.winPath] : [cwd]);
+    if (explicitlyAdded) expect(listProjectsFromStore()[1]).toMatchObject({ id: child.id, hasBuiltInSessions: false });
+  });
+
   it.each([false, true])("旧项目有 worktree 后置设置时，扫描缺项仍保留记录，目录离线=%s", async (offline) => {
     const project = await createStoredProject("configured", { worktreePostSetup: { items: [], command: "npm ci", applyAfterReset: true } });
     await writeStore([project]);

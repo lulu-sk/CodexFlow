@@ -156,6 +156,7 @@ import { normalizeHistoryImageContent } from "../../electron/agentSessions/share
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
 import { historyCustomTitleKey, historySessionLabel } from "../../electron/agentSessions/shared/sessionLabel";
 import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor } from "../../electron/agentSessions/shared/sessionPagination";
+import { historyPageParents } from "../../electron/agentSessions/shared/relations";
 import { canRemoveProjectEntry } from "../../electron/projects/removalPolicy";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
@@ -210,7 +211,7 @@ import {
 import { VirtualizedList, type VirtualizedListHandle } from "@/features/history/virtualized-list";
 import { buildHistoryUserInputMessageKeys } from "@/features/history/user-input-anchors";
 import { applyHistoryFindHighlights, clearHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
-import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, type HistorySessionTreeNode } from "@/features/history/session-tree";
+import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, needsHistoryParentRefresh, type HistorySessionTreeNode } from "@/features/history/session-tree";
 import { historySessionKey } from "@/features/history/session-key";
 import { HistoryCheck, HistorySelectionBar, useHistorySelection } from "@/features/history/history-selection";
 import { toWSLForInsert } from "@/lib/wsl";
@@ -6339,11 +6340,13 @@ export default function CodexFlowManagerUI() {
       const outside = sessions.findIndex((session) => compareHistoryPageCursors(historySessionPageCursor(session), nextCursor) > 0);
       if (outside >= 0) sessions.length = outside;
     }
+    const visible = sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT);
+    visible.push(...historyPageParents(visible, entry.sessions));
     mp.set(key, sessions.length > HISTORY_PAGE_INITIAL_LIMIT
-      ? { ...entry, sessions: sessions.slice(0, HISTORY_PAGE_INITIAL_LIMIT), nextCursor: {
+      ? { ...entry, sessions: visible, nextCursor: {
         ...historySessionPageCursor(sessions[HISTORY_PAGE_INITIAL_LIMIT - 1]), fallback: nextCursor?.fallback, provisional: nextCursor?.provisional,
       } }
-      : { ...entry, sessions });
+      : { ...entry, sessions: visible });
     while (mp.size > HISTORY_PROJECT_CACHE_MAX) {
       const oldest = mp.keys().next().value;
       if (!oldest) break;
@@ -6632,6 +6635,7 @@ export default function CodexFlowManagerUI() {
           agentNickname: typeof it.codexRelationship.agentNickname === "string" ? it.codexRelationship.agentNickname : undefined,
           agentRole: typeof it.codexRelationship.agentRole === "string" ? it.codexRelationship.agentRole : undefined,
           agentDepth: typeof it.codexRelationship.agentDepth === "number" ? it.codexRelationship.agentDepth : undefined,
+          agentDirKey: typeof it.codexRelationship.agentDirKey === "string" ? it.codexRelationship.agentDirKey : undefined,
         }
         : undefined,
     };
@@ -6659,7 +6663,8 @@ export default function CodexFlowManagerUI() {
         && previousRelationship?.parentThreadId === nextRelationship?.parentThreadId
         && previousRelationship?.agentNickname === nextRelationship?.agentNickname
         && previousRelationship?.agentRole === nextRelationship?.agentRole
-        && previousRelationship?.agentDepth === nextRelationship?.agentDepth;
+        && previousRelationship?.agentDepth === nextRelationship?.agentDepth
+        && previousRelationship?.agentDirKey === nextRelationship?.agentDirKey;
       const metadataEqual = previous.providerId === it.providerId
         && previous.id === it.id
         && previous.title === it.title
@@ -6706,6 +6711,7 @@ export default function CodexFlowManagerUI() {
       const nextCursor = !page.nextCursor || compareHistoryPageCursors(end, page.nextCursor) < 0
         ? { ...end, fallback: page.nextCursor ? page.nextCursor.fallback : true as const, provisional: page.nextCursor?.provisional ?? (page.summaryPending ? true as const : undefined) }
         : page.nextCursor;
+      visible.push(...historyPageParents(visible, sessions));
       return { ...page, sessions: visible, nextCursor };
     }
     return { ...page, sessions };
@@ -6960,7 +6966,7 @@ export default function CodexFlowManagerUI() {
         }
         if (!res?.ok || !Array.isArray(res.sessions)) break;
         const page: HistoryBrowsePage = {
-          sessions: res.sessions.map(mapHistoryListItemToSession),
+          sessions: res.sessions.concat(res.parents ?? []).map(mapHistoryListItemToSession),
           nextCursor: res.nextCursor,
           summaryPending: res.summaryPending,
         };
@@ -7307,7 +7313,7 @@ export default function CodexFlowManagerUI() {
         });
         if (!(result?.ok && Array.isArray(result.sessions))) throw new Error("history.list failed");
         return mergeHistorySessions(
-          result.sessions.map((item: any) => mapHistoryListItemToSession(item)),
+          result.sessions.concat(result.parents ?? []).map(mapHistoryListItemToSession),
           result.matchedSession ? [mapHistoryListItemToSession(result.matchedSession)] : [],
         );
       },
@@ -10099,6 +10105,16 @@ export default function CodexFlowManagerUI() {
         if (session.providerId === "codex") {
           codexFiles.set(key, filePath);
           historyBodyFilesRef.current?.set(key, filePath);
+        }
+      }
+      const { nextCursor, sessions } = historyBrowsePageRef.current;
+      if (nextCursor && !historyScopeDescriptor.favoritesOnly) {
+        for (const session of changes.values()) {
+          if (session && compareHistoryPageCursors(historySessionPageCursor(session), nextCursor) <= 0
+            && needsHistoryParentRefresh(session, sessions)) {
+            setHistoryInvalidateNonce((value) => value + 1);
+            break;
+          }
         }
       }
       if (codexFiles.size) {
@@ -19975,9 +19991,10 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
   const lastLoadedHistoryIdRef = useRef<string>("");
   const lastLoadedMessageCountRef = useRef<number | null>(null);
   const selectedSession = useMemo(() => sessions.find((x) => x.id === selectedHistoryId) || null, [sessions, selectedHistoryId]);
+  const sessionDirKey = selectedSession?.codexRelationship?.agentDirKey ?? selectedSession?.dirKey;
   const inlinePathBase = useMemo(
-    () => resolveHistoryInlinePathBase(projectWinPath, selectedSession?.dirKey, selectedSession?.filePath, selectedSession?.providerId === "claude"),
-    [projectWinPath, selectedSession?.dirKey, selectedSession?.filePath, selectedSession?.providerId],
+    () => resolveHistoryInlinePathBase(projectWinPath, sessionDirKey, selectedSession?.filePath, selectedSession?.providerId === "claude"),
+    [projectWinPath, sessionDirKey, selectedSession?.filePath, selectedSession?.providerId],
   );
   const selectedLocalSession = useMemo(
     () => localSessions.find((x) => x.id === selectedHistoryId) || null,

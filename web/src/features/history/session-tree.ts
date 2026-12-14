@@ -40,6 +40,17 @@ function normalizeSessionId(value: unknown): string {
   return typeof value === "string" ? value.trim().toLowerCase() : "";
 }
 
+/** 新进入当前页的子代理可能缺少页外父项，同一关系后续更新不重复补页。 */
+export function needsHistoryParentRefresh(item: HistorySessionTreeSource, visible: readonly HistorySessionTreeSource[]): boolean {
+  const relation = item.codexRelationship;
+  if (relation?.kind !== "subagent") return false;
+  const parent = normalizeSessionId(relation.parentThreadId);
+  const id = normalizeSessionId(item.id);
+  return !!parent && parent !== id && !visible.some((session) => session.providerId === item.providerId
+    && (normalizeSessionId(session.id) === parent
+      || (normalizeSessionId(session.id) === id && normalizeSessionId(session.codexRelationship?.parentThreadId) === parent)));
+}
+
 /**
  * 判断把当前节点挂到候选父节点后是否会形成循环关系。
  */

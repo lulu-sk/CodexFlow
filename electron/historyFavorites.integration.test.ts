@@ -8,12 +8,13 @@ import ts from "typescript";
 import { describe, expect, it, vi } from "vitest";
 import { createHistoryFavoriteMatcher } from "./historyFavorites";
 import { createHistoryScopeMatcher } from "./historyScope";
-import { linkAgentSessions } from "./agentSessions/shared/relations";
+import { findClaudeAgentParentFile, geminiAgentParent, historyPageParents, linkAgentSessions } from "./agentSessions/shared/relations";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
 import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor } from "./agentSessions/shared/sessionPagination";
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
+import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { getSqliteDatabaseConstructor, readAntigravityIndexedDate } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { observeHistoryFile } from "./indexer";
@@ -81,7 +82,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     getIndexedHistoryBodyRevision: () => "file-version",
     fs: { existsSync: () => false },
     path,
-    selectCurrentHistorySummaries, linkAgentSessions,
+    selectCurrentHistorySummaries, findClaudeAgentParentFile, historyPageParents, linkAgentSessions,
     isWslSharePath,
     findIndexedHistoryRecoveryTarget: () => undefined,
     requestHistoryListRecovery: () => false,
@@ -99,6 +100,87 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
 }
 
 describe("历史收藏 IPC 集成", () => {
+  it.each([false, true])("子代理比父会话新时单独补齐上级，不跳过中间页，已建索引=%s", async (indexed) => {
+    const { handler, sessions } = createListHandler(indexed);
+    Object.assign(sessions[0], { codexRelationship: { kind: "subagent", parentThreadId: sessions[2].id } });
+    Object.assign(sessions[2], { codexRelationship: { kind: "subagent", parentThreadId: sessions[3].id } });
+    const args = { scope: "all_sessions", limit: 1 };
+    const first = await handler(null, args);
+    expect(first.sessions).toMatchObject([{ id: sessions[0].id }]);
+    expect(first.parents).toMatchObject([{ id: sessions[2].id }, { id: sessions[3].id }]);
+    const second = await handler(null, { ...args, after: first.nextCursor });
+    expect(second.sessions).toMatchObject([{ id: sessions[1].id }]);
+    expect(second.parents).toEqual([]);
+  });
+
+  it.each(["gemini", "grok", "antigravity"])("%s 回退分页会回查之前的父记录，先归组再按目录筛选", async (providerId) => {
+    const project = "/workspace/project";
+    const nested = "/workspace/other";
+    const files = providerId === "gemini" ? ["/root/chats/session-parent.jsonl", "/root/chats/parent/child.jsonl"]
+      : providerId === "grok" ? ["/root/a/parent/summary.json", "/root/b/child/summary.json"]
+        : ["/root/conversations/parent.db", "/root/conversations/child.db"];
+    /** 模拟摘要读取，文件观察、日期和会话编号均由夹具提供。 */
+    const parse = async (filePath: string) => {
+      const child = filePath === files[1];
+      const id = child ? "child" : "parent";
+      return {
+        providerId, id, resumeId: id, filePath, date: child ? 1 : 2, dirKey: child ? nested : project,
+        codexRelationship: child ? { kind: "subagent", nativeParentId: providerId === "grok" ? undefined : "parent" }
+          : { kind: "main", childSessionIds: providerId === "grok" ? ["child"] : [] },
+      };
+    };
+    const engine = providerId === "gemini" ? "Gemini" : providerId === "grok" ? "Grok" : "Antigravity";
+    const { handler } = createListHandler(false, {
+      history: { listHistory: async () => [] },
+      [providerId === "antigravity" ? "getAntigravityHistoryRootCandidatesAsync" : "get" + engine + "RootCandidatesFastAsync"]: async () => [{ path: "/root", exists: true }],
+      ["discover" + engine + "SessionFiles"]: async () => files,
+      ["parse" + engine + "SessionFile"]: parse,
+      observeHistoryFile: async (_provider: string, filePath: string) => ({ filePath, effectiveMtimeMs: (await parse(filePath)).date }),
+      readGrokSummaryDate: (_file: string, date: number) => date, readAntigravityIndexedDate: () => 0,
+      geminiAgentParent,
+    });
+    const args = { scope: "current_project", projectWslPath: project, limit: 1 };
+    const first = await handler(null, args);
+    expect(first.sessions).toMatchObject([{ id: "parent" }]);
+    expect(first.nextCursor).toBeDefined();
+    const second = await handler(null, { ...args, after: first.nextCursor });
+    expect(second.sessions).toMatchObject([{ id: "child", dirKey: project, codexRelationship: { parentThreadId: "parent", agentDirKey: nested } }]);
+    expect(await handler(null, { ...args, projectWslPath: nested })).toMatchObject({ sessions: [] });
+  });
+
+  it("回退扫描在项目过滤前关联 Claude 父会话，即使父项在上一页且子目录也是项目", async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-claude-"));
+    const parent = path.join(root, "parent.ndjson");
+    const child = path.join(root, "parent", "subagents", "agent-task.jsonl");
+    try {
+      const project = "/workspace/project";
+      const nested = project + "/nested";
+      fs.mkdirSync(path.dirname(child), { recursive: true });
+      for (const [file, cwd] of [[parent, project], [child, nested]]) {
+        fs.writeFileSync(file, JSON.stringify({ type: "user", cwd, message: { role: "user", content: "任务" } }) + "\n");
+        fs.utimesSync(file, 100, file === parent ? 200 : 100);
+      }
+      const { handler } = createListHandler(false, {
+        projects: { listProjectsFromStore: () => [{ wslPath: project }, { wslPath: nested }] },
+        history: { listHistory: async () => [] },
+        getClaudeRootCandidatesFastAsync: async () => [{ path: root, exists: true }],
+        discoverClaudeSessionFiles: async () => [child, parent],
+        observeHistoryFile, parseClaudeSessionFile,
+      });
+      const args = { scope: "current_project", projectWslPath: project, limit: 1 };
+      const first = await handler(null, args);
+      expect(first.sessions).toMatchObject([{ filePath: parent }]);
+      expect(first.nextCursor).toBeDefined();
+      const second = await handler(null, { ...args, after: first.nextCursor });
+      expect(second.sessions).toMatchObject([{
+        filePath: child, dirKey: project, codexRelationship: { agentDirKey: nested, parentThreadId: first.sessions[0].id },
+      }]);
+      expect(await handler(null, { ...args, projectWslPath: nested })).toMatchObject({ sessions: [] });
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ["/", "/"],
     ["C:/workspace/project", "/mnt/c/workspace/project"],
@@ -130,6 +212,21 @@ describe("历史收藏 IPC 集成", () => {
     const result = await handler(null, { scope: "all_sessions", limit: 1 });
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-0"]);
     expect(listHistory.mock.calls[0][1].limit).toBe(33);
+  });
+
+  it("回退时独立子项目占满扫描预算，也能找到当前项目的子代理和页外父会话", async () => {
+    const project = "/workspace/project";
+    const nested = project + "/nested";
+    const { handler, sessions } = createListHandler(false, {
+      projects: { listProjectsFromStore: () => [{ wslPath: project }, { wslPath: nested }] },
+    });
+    for (const item of sessions.slice(0, 40)) item.dirKey = nested;
+    Object.assign(sessions[40], { codexRelationship: { kind: "subagent", parentThreadId: sessions[90].id } });
+    const args = { scope: "current_project", projectWslPath: project, limit: 1 };
+    const first = await handler(null, args);
+    expect(first.sessions).toMatchObject([{ id: sessions[40].id }]);
+    expect(first.parents).toMatchObject([{ id: sessions[90].id }]);
+    expect((await handler(null, { ...args, after: first.nextCursor })).sessions).toMatchObject([{ id: sessions[41].id }]);
   });
 
   it("启动时校对首屏会保留缓存的 WSL 会话", async () => {

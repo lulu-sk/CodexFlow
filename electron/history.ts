@@ -20,9 +20,10 @@ import { deriveGeminiProjectHashCandidatesFromPath, extractGeminiProjectHashFrom
 import { filterCodexHistoryPreviewText } from './agentSessions/shared/preview';
 import { normalizeDirKeyScopeValue, pathMatchesDirKeyScope, tidyPathCandidate } from "./agentSessions/shared/path";
 import { findHistoryPageStart, type HistoryPageCursor } from "./agentSessions/shared/sessionPagination";
+import { historyPageParents, linkAgentSessions } from "./agentSessions/shared/relations";
 import { extractCodexSessionRelationship, type CodexSessionRelationship } from "./codexSessionRelations";
 import { openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
-import { isCodexHistoryFile, openCodexFileStream, openCodexHistorySource, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { isCodexHistoryFile, openCodexFileStream, openCodexHistorySource, parseCodexHistoryHeader, areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
 import { readBufferHistoryLines, type HistoryLineLocation } from "./historyLineReader";
 
 /**
@@ -857,11 +858,10 @@ export async function computeHistoryRoots(_historyRoot?: string): Promise<string
 /**
  * 中文说明：列出归属于当前项目的 Codex 历史摘要，并生成可搜索的标题/预览。
  */
-export async function listHistory(project: { wslPath?: string; winPath?: string }, opts?: { historyRoot?: string; limit?: number; offset?: number; after?: HistoryPageCursor }): Promise<HistorySummary[]> {
+export async function listHistory(project: { wslPath?: string; winPath?: string }, opts?: { historyRoot?: string; limit?: number; offset?: number; after?: HistoryPageCursor; includeAgentParents?: boolean }): Promise<HistorySummary[]> {
   const projectWslPath = project.wslPath || '';
   const projectWinPath = project.winPath || '';
   const rootOriginal = opts?.historyRoot || defaultHistoryRoot();
-  const summaries: HistorySummary[] = [];
   const seenBelongs = new Set<string>();
   const seenAll = new Set<string>();
   // 文件摘要缓存（id/title/date/首段文本），用于快速判定与减少重复 IO
@@ -887,9 +887,9 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
   const summaryCache: Map<string, SumCache> = g.__historySummaryCache;
   // 与 computeHistoryRoots 保持一致：统一根目录解析逻辑，避免“设置里显示两个目录，但实际只扫一个”的不一致
   const rootsToScan: string[] = await computeHistoryRoots(rootOriginal);
-  if (rootsToScan.length === 0) return summaries;
+  if (rootsToScan.length === 0) return [];
   // Fast-path: if roots' latest-file signature unchanged, reuse cached list
-  const cacheKey = (rts: string[], nc: string[]) => `${rts.map((r) => r.toLowerCase()).sort().join('|')}||${nc.sort().join('|')}||${PARSER_VERSION}`;
+  const cacheKey = (rts: string[], nc: string[]) => `${rts.map((r) => r.toLowerCase()).sort().join('|')}||${nc.sort().join('|')}||${PARSER_VERSION}||agent-projects`;
   const needles = buildNeedles();
   // 将 needles 规范化为统一可对比的 WSL 风格（/mnt/c 或 /home/...），用于前缀对比
   function canon(p?: string): string {
@@ -897,6 +897,13 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
     return canonicalizeHistoryPathForMatch(p);
   }
   const needlesCanon = Array.from(new Set(needles.map(canon).filter(Boolean)));
+  /** 磁盘回退与缓存命中共用边界，额外携带父项供上层合并分页。 */
+  const pageOf = (items: HistorySummary[]) => {
+    const offset = opts?.after ? findHistoryPageStart(items, opts.after) : opts?.offset || 0;
+    const page = items.slice(offset, opts?.limit ? offset + opts.limit : undefined);
+    if (opts?.includeAgentParents && opts.limit) page.push(...historyPageParents(page, items));
+    return page;
+  };
   const geminiProjectHashNeedles = collectHistoryProjectHashNeedles(project);
   // Debug aid: write one log file when enabled by flag file
   function debugEnabled(): boolean {
@@ -935,9 +942,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
           logDebug(`cache-pruned removed=${hit.list.length - pruned.length}`);
         } catch {}
       }
-      const offset = opts?.after ? findHistoryPageStart(pruned, opts.after) : opts?.offset || 0;
-      const sliced = pruned.slice(offset, opts?.limit ? offset + opts.limit : undefined);
-      return sliced.map((entry) => {
+      return pageOf(pruned).map((entry) => {
         const shell = entry.runtimeShell && entry.runtimeShell !== 'unknown' ? entry.runtimeShell : detectRuntimeShell(entry.filePath);
         return { ...entry, runtimeShell: shell };
       });
@@ -1102,7 +1107,6 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
               ? summaryCache.get(fp)!
               : undefined;
             let prefix: string = '';
-            let firstLine = '';
             let parsed: any = null;
             let id = f.replace(/\.jsonl(?:\.zst)?$/i, '');
             let timestamp = 0;
@@ -1134,8 +1138,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
               resumeMode = cached.resumeMode ?? 'unknown';
               resumeId = cached.resumeId;
               if (cached.runtimeShell && cached.runtimeShell !== 'unknown') runtimeShell = cached.runtimeShell;
-              firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
-              try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
+              parsed = await parseCodexHistoryHeader(fp, prefix);
               let changed = false;
               if (parsed && (!rawDate || typeof rawDate !== 'string')) {
                 try {
@@ -1215,8 +1218,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
               const snapshot = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
               prefix = snapshot.text;
               prefix = trimPrefixForCache(prefix);
-              firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
-              try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
+              parsed = await parseCodexHistoryHeader(fp, prefix);
               // 兼容新旧头格式：
               //  - 旧：首行为 { id, timestamp, instructions, git }
               //  - 新：首行为 { timestamp, type: 'session_meta', payload: { id, timestamp, cwd, instructions, git } }
@@ -1328,7 +1330,7 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
               codexRelationship: extractHistoryCodexRelationship(providerId, parsed),
             };
             if (!seenAll.has(key)) { summariesAll.push(basic); seenAll.add(key); }
-            if (belongs && !seenBelongs.has(key)) { summaries.push(basic); seenBelongs.add(key); }
+            if (belongs) seenBelongs.add(fp);
           } catch (e) {
             continue;
           }
@@ -1337,22 +1339,25 @@ export async function listHistory(project: { wslPath?: string; winPath?: string 
     }
     }
   }
-  const finalList = selectCurrentHistorySummaries(summaries);
-  const off = opts?.after ? findHistoryPageStart(finalList, opts.after) : opts?.offset || 0;
-  const end = opts?.limit ? off + (opts!.limit) : undefined;
-  const sliced = finalList.slice(off, end);
+  // 父子可能分处不同目录或不同页，先在完整列表归组，再按项目筛选。
+  const finalList = linkAgentSessions(selectCurrentHistorySummaries(summariesAll)).filter(({ filePath, dirKey, codexRelationship }) => {
+    if (!needlesCanon.length) return true;
+    if (codexRelationship?.kind === "subagent" && dirKey)
+      return needlesCanon.some((needle) => pathMatchesDirKeyScope(dirKey, needle));
+    return seenBelongs.has(filePath);
+  });
   // Save cache for fast-path next time
   try {
     const sigsNow = await Promise.all(rootsToScan.map((r) => computeRootSig(r)));
     const all = loadHistoryCache();
-    const key = `${rootsToScan.map((r) => r.toLowerCase()).sort().join('|')}||${needlesCanon.sort().join('|')}||${PARSER_VERSION}`;
+    const key = cacheKey(rootsToScan, needlesCanon);
     const next: HistoryListCacheEntry = { key, roots: rootsToScan, needlesCanon, sigs: sigsNow, list: finalList, savedAt: Date.now() };
     const filtered = all.filter((e) => e.key !== key);
     filtered.unshift(next);
     saveHistoryCache(filtered);
     logDebug(`cache-save entries=${finalList.length}`);
   } catch {}
-  return sliced;
+  return pageOf(finalList);
 }
 
 /**
@@ -1408,7 +1413,6 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
                 ? summaryCache.get(fp)!
                 : undefined;
               let prefix: string = '';
-              let firstLine = '';
               let parsed: any = null;
               let id = f.replace(/\.jsonl(?:\.zst)?$/i, '');
               let timestamp = 0;
@@ -1440,8 +1444,7 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
                 resumeMode = cached.resumeMode ?? 'unknown';
                 resumeId = cached.resumeId;
                 if (cached.runtimeShell && cached.runtimeShell !== 'unknown') runtimeShell = cached.runtimeShell;
-                firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
-                try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
+                parsed = await parseCodexHistoryHeader(fp, prefix);
                 let changed = false;
                 if (parsed && (!rawDate || typeof rawDate !== 'string')) {
                   try {
@@ -1522,8 +1525,7 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
                 const snapshot = await readPrefixChunk(fp, SUMMARY_PREFIX_BYTES);
                 prefix = snapshot.text;
                 prefix = trimPrefixForCache(prefix);
-                firstLine = (prefix.split(/\r?\n/).find(Boolean) || '').trim();
-                try { parsed = JSON.parse(firstLine); } catch { parsed = null; }
+                parsed = await parseCodexHistoryHeader(fp, prefix);
                 id = parsed?.id || (parsed?.payload?.id) || id;
                 const info = detectResumeInfo(parsed);
                 resumeMode = info.mode;
@@ -1594,7 +1596,7 @@ export async function listHistorySplit(project: { wslPath?: string; winPath?: st
     }
   }
   const sortDesc = (a: HistorySummary, b: HistorySummary) => b.date - a.date;
-  return { belongs: belongs.slice().sort(sortDesc), all: selectCurrentHistorySummaries(all) };
+  return { belongs: belongs.slice().sort(sortDesc), all: linkAgentSessions(selectCurrentHistorySummaries(all)) };
 }
 
 const MAX_CODEX_APPLY_PATCH_HISTORY_BYTES = 16 * 1024 * 1024;

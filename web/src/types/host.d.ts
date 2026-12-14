@@ -434,6 +434,7 @@ export type HistorySummary = {
     agentNickname?: string;
     agentRole?: string;
     agentDepth?: number;
+    agentDirKey?: string;
   };
 };
 
@@ -927,6 +928,8 @@ export interface HistoryAPI {
     /** 正文独立查询，摘要结果先返回。 */
     contentSearch?: boolean;
   }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary;
+    /** 本页子代理需要的页外父会话，不占用分页名额。 */
+    parents?: HistorySummary[];
     nextCursor?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
     searchLimited?: boolean; summaryPending?: boolean;
     bodyStatus?: import("../../../electron/historySessionSearch").SessionSearchStatus;

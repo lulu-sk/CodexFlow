@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { describe, expect, it } from "vitest";
-import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome } from "./session-tree";
+import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTree, flattenHistorySessionDescendants, historySessionTreeSome, needsHistoryParentRefresh } from "./session-tree";
 
 type FixtureSession = {
   providerId: string;
@@ -68,10 +68,33 @@ describe("history session tree", () => {
     ]);
   });
 
+  it("多级代理倒序到达时继承根项目，父编号循环时不改变原目录", () => {
+    const root = { ...session("root", "主会话"), dirKey: "/project" };
+    const child = { ...session("child", "子代理", "root"), dirKey: "/one" };
+    const nested = { ...session("nested", "下级代理", "child"), dirKey: "/two" };
+    const tree = buildHistorySessionTree([nested, child, root]);
+    expect(tree.byId.get("nested")?.session).toMatchObject({
+      dirKey: "/project", codexRelationship: { parentThreadId: "child", agentDirKey: "/two" },
+    });
+    const cycle = buildHistorySessionTree([nested, { ...session("child", "子代理", "nested"), dirKey: "/one" }]);
+    expect(cycle.roots.map((node) => node.session.dirKey)).toEqual(["/two", "/one"]);
+    expect(nested.dirKey).toBe("/two");
+  });
+
   it("父会话尚未加载时会保留子代理为独立会话", () => {
     const tree = buildHistorySessionTree([session("child", "孤立显示", "missing-parent")]);
 
     expect(tree.roots.map((item) => item.session.id)).toEqual(["child"]);
+  });
+
+  it("实时更新只在新出现的父子关系缺少父会话时补页", () => {
+    const parent = session("parent", "主会话");
+    const child = session("child", "任务", "PARENT");
+    expect(needsHistoryParentRefresh(child, [{ ...parent, providerId: "grok" }])).toBe(true);
+    expect(needsHistoryParentRefresh(child, [parent])).toBe(false);
+    expect(needsHistoryParentRefresh(child, [child])).toBe(false);
+    expect(needsHistoryParentRefresh(child, [session("child", "任务", "other")])).toBe(true);
+    expect(needsHistoryParentRefresh(parent, [])).toBe(false);
   });
 
   it("搜索条件可以命中折叠层级内的子代理", () => {
