@@ -9,7 +9,6 @@ import { afterEach, expect, it, vi } from "vitest";
 import { createConsoleInputStore } from "./console-input-store";
 import { isTabOwnedByWindow } from "./tab-window";
 import { clearRendererDraftRecovery, loadRendererDraftRecovery, loadSavedInputs, saveRendererDraftRecovery, serializeRecoveryPathChips } from "./renderer-draft-recovery";
-import { projectPathKey } from "./project-identity";
 
 /** 提取应用真实保存订阅，验证去掉全局输入状态后仍可恢复草稿。 */
 function readRecoveryEffect(): string {
@@ -47,7 +46,6 @@ it("不刷新应用也会合并保存最新草稿，清空后删除恢复记录�
     draftArchiveFailed: false,
     currentWindowId: "main",
     isTabOwnedByWindow,
-    projectPathKey,
     projectsById: new Map([["project", { wslPath: "/example" }]]),
     flushDraftsRef: { current: null },
     worktreeCreatePrefsPersistTimersRef: { current: {} },

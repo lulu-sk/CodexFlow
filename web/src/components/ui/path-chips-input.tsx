@@ -140,7 +140,7 @@ function isWindowsLikeRunEnv(runEnv?: PathChipsInputProps["runEnv"]): boolean {
 /**
  * 中文说明：判断路径是否为 Windows 绝对路径或 UNC 路径。
  */
-function isAbsoluteWindowsPath(pathText: string): boolean {
+export function isAbsoluteWindowsPath(pathText: string): boolean {
   return /^([a-zA-Z]):[\\/]/.test(pathText) || /^\\\\/.test(pathText);
 }
 

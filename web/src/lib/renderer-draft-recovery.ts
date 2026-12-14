@@ -6,7 +6,7 @@
  *
  * 设计目标
  * - 刷新时按原标签恢复输入及创建工作区的面板状态。
- * - 重启后按项目手动取回终端和各类引擎的输入框草稿，不重建终端。
+ * - 重启后可在任意项目手动取回输入框草稿，不重建终端。
  */
 
 export const RENDERER_DRAFT_RECOVERY_STORAGE_KEY = "codexflow.rendererDraftRecovery.v1";
@@ -52,6 +52,7 @@ export type PersistedRecoveryTabInput = {
   draft: string;
   chips: PersistedRecoveryPathChip[];
   projectId?: string;
+  /** 来源目录，用于跨项目取回附件。旧记录保存的是归一化目录键。 */
   projectPath?: string;
   tabName?: string;
 };

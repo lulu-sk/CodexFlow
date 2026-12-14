@@ -106,7 +106,7 @@ import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
-import { PromptActions, promptActionClass, type DraftAction } from "@/components/prompt-actions";
+import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction } from "@/components/prompt-actions";
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
@@ -300,7 +300,6 @@ import {
   type PersistedRecoveryWorktreeCreateDraft,
 } from "@/lib/renderer-draft-recovery";
 import { findBestMatchingProjectScopeKey, pathMatchesProjectScope } from "@/lib/path-scope";
-import { projectPathKey } from "@/lib/project-identity";
 import { cn } from "@/lib/utils";
 import {
   cloneBuildRunCommandConfig,
@@ -1618,12 +1617,6 @@ export default function CodexFlowManagerUI() {
     () => visibleProjects.find((p) => p.id === selectedProjectId) || null,
     [visibleProjects, selectedProjectId]
   );
-  // 重新扫描项目可能改变编号，按完整目录匹配，避免同名项目串用草稿。
-  const projectDrafts = useMemo(() => {
-    if (!selectedProject) return [];
-    const key = projectPathKey(selectedProject);
-    return savedInputs.filter((item) => item.projectPath ? item.projectPath === key : item.projectId === selectedProject.id);
-  }, [savedInputs, selectedProject]);
   const [projectSort, setProjectSort] = useState<ProjectSortKey>(() => {
     if (typeof window === "undefined") return "recent";
     try {
@@ -8696,7 +8689,7 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 刷新时原位恢复，重启后同项目的所有输入框都可手动取回草稿。
+   * 刷新时原位恢复，重启后可在任意项目手动取回草稿。
    */
   const rendererDraftRecoverySaveTimerRef = useRef<number | null>(null);
   const flushDraftsRef = useRef<() => boolean>(() => false);
@@ -8721,7 +8714,8 @@ export default function CodexFlowManagerUI() {
             const draft = draftByTab[tab.id] || "";
             const chips = serializeRecoveryPathChips(chipsByTab[tab.id]);
             if (!draft && !chips.length) continue;
-            tabInputsByTab[tab.id] = { draft, chips, projectId, projectPath: projectPathKey(projectsById.get(projectId) || {}), tabName: tab.name };
+            const project = projectsById.get(projectId);
+            tabInputsByTab[tab.id] = { draft, chips, projectId, projectPath: project?.winPath || project?.wslPath, tabName: tab.name };
           }
         }
 
@@ -10627,7 +10621,7 @@ export default function CodexFlowManagerUI() {
       setChipsByTab((current) => ({ ...current, [tabId]: value.chips }));
     };
     try {
-      if (action.type !== "store" && (!projectDrafts.includes(action.item)
+      if (action.type !== "store" && (!savedInputs.includes(action.item)
         || !loadSavedInputs().some((draft) => draft.id === action.item.id))) return failed();
       if (action.type === "delete") {
         setSavedInputs(removeSavedInput(action.item.id));
@@ -10637,11 +10631,11 @@ export default function CodexFlowManagerUI() {
       const before = { draft: draftByTab[tabId] || "", chips: chipsByTab[tabId] || [] };
       const storing = action.type === "store";
       const item = storing ? createSavedInput({
-        ...before, projectId: selectedProject.id, projectPath: projectPathKey(selectedProject), tabName: tab.name,
+        ...before, projectId: selectedProject.id, projectPath: selectedProject.winPath || selectedProject.wslPath, tabName: tab.name,
       }) : action.item;
       const after = storing ? { draft: "", chips: [] } : {
         draft: [before.draft, item.draft].filter(Boolean).join("\n"),
-        chips: mergePathChips(before.chips, restoreRecoveryPathChips(item.chips)),
+        chips: mergePathChips(before.chips, restoreRecoveryPathChips(resolveDraftChips(item, selectedProject))),
       };
       const added = storing ? addSavedInput(item) : null;
       apply(after);
@@ -14779,7 +14773,7 @@ export default function CodexFlowManagerUI() {
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
             const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
-              saved={projectDrafts}
+              saved={savedInputs}
               onDraft={(action) => handleSavedInput(tab, action)} />;
             const inputStatusBar = renderAgentTurnClock(tab, actions, "mb-0.5 px-1");
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
