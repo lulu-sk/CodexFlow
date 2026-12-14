@@ -49,6 +49,7 @@ function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, st
     tabsByProject,
     ptyByTab,
     currentWindowId: "main",
+    inputHeightByTabRef: { current: new Map<string, number>() },
     isTabOwnedByWindow: (tab: Tab, windowId: string) => tab.windowId === windowId,
     ptyByTabRef: { current: { ...ptyByTab } },
     ptyAliveRef: { current: Object.fromEntries(Object.keys(ptyByTab).map((id) => [id, true])) },
@@ -113,6 +114,20 @@ describe("应用终端与标签页的生命周期", () => {
 
     harness.render();
     expect(harness.close).toHaveBeenCalledTimes(1);
+  });
+
+  it("关闭未绑定终端的标签也会清除输入区高度，其他项目不受影响", () => {
+    const background = [{ id: "second", windowId: "main" }];
+    const harness = createHarness({ project: [{ id: "first", windowId: "main" }], background }, {});
+    const heights = harness.deps.inputHeightByTabRef.current;
+    heights.set("first", 264);
+    heights.set("second", 136);
+    harness.render();
+    expect(heights.size).toBe(2);
+
+    harness.deps.tabsByProject = { project: [], background };
+    harness.render();
+    expect([...heights]).toEqual([["second", 136]]);
   });
 
   it("新增标签不让已有终端重新排队；缺少通知监听时仍然修复", () => {
