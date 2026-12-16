@@ -6,14 +6,14 @@ export const DEFAULT_CONTROL_AUTO_ALLOW = {
   local: true,
   save: true,
   crossMessage: true,
-  crossCreate: false,
-  addProject: false,
-  nested: false,
-  read: false,
+  crossCreate: true,
+  nested: true,
+  read: true,
   continuous: true,
-  followUp: false,
+  followUp: true,
   answer: true,
-  approve: false,
+  approve: true,
+  addProject: false,
   command: false,
   setup: false,
   admin: false,
@@ -24,12 +24,12 @@ export type ControlPermission = keyof typeof DEFAULT_CONTROL_AUTO_ALLOW;
 export type ControlAutoAllow = Partial<typeof DEFAULT_CONTROL_AUTO_ALLOW>;
 export const CONTROL_PERMISSIONS = Object.keys(DEFAULT_CONTROL_AUTO_ALLOW) as ControlPermission[];
 
-/** 缺少的项使用默认值，已保存的布尔值优先，局部修改保留其余选择。 */
+/** 缺少的项使用默认值，已保存的选择优先，格式错误时先询问。 */
 export function controlAutoAllow(...patches: (ControlAutoAllow | undefined)[]) {
   const result = { ...DEFAULT_CONTROL_AUTO_ALLOW };
   for (const patch of patches) {
     for (const key of CONTROL_PERMISSIONS) {
-      if (typeof patch?.[key] === "boolean") result[key] = patch[key];
+      if (patch?.[key] !== undefined) result[key] = patch[key] === true;
     }
   }
   return result;

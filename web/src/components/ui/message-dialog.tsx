@@ -28,6 +28,10 @@ export function MessageDialogHost() {
 
   useLayoutEffect(() => {
     setChecked([]);
+    cancel.current?.closest('[role="alertdialog"]')?.querySelectorAll("details").forEach((item, index) => {
+      item.open = !!request?.details?.[index]?.expanded;
+      item.querySelector("div")?.scrollTo?.(0, 0);
+    });
     cancel.current?.focus({ preventScroll: true });
   }, [request]);
 
@@ -37,12 +41,12 @@ export function MessageDialogHost() {
     <Dialog open onOpenChange={() => messageDialogs.finish(request, false)}>
       <DialogContent role="alertdialog" aria-modal="true" aria-labelledby={id}
         aria-describedby={message ? id + "-body" : undefined} data-cf-dialog-enter-auto-confirm="false"
-        className="w-[min(408px,calc(100vw-2rem))] p-5"
+        className={request.checksLabel ? "w-[min(540px,calc(100vw-2rem))] p-5" : "w-[min(408px,calc(100vw-2rem))] p-5"}
         onKeyDown={(event) => {
           event.stopPropagation();
           if (event.key !== "Tab") return;
           event.preventDefault();
-          const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input, button"));
+          const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input, button, summary, details[open] [tabindex='0']"));
           const index = items.indexOf(event.target as HTMLElement);
           items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
         }}>
@@ -53,19 +57,31 @@ export function MessageDialogHost() {
           className="mt-2 max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">
           {message}
         </DialogDescription>}
-        {request.checks?.map(({ label }, index) => (
-          <label key={index} className="mt-3 flex cursor-pointer items-start gap-2 text-xs leading-5">
-            <input type="checkbox" className="mt-1 shrink-0" checked={checked.includes(index)}
-              onChange={event => setChecked(event.target.checked ? [...checked, index] : checked.filter(i => i !== index))} />
-            {label}
-          </label>
+        {request.details?.map(({ label, text, hidePreview }, index) => (
+          <details key={index} className="group mt-3 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] px-3 py-2 text-sm">
+            <summary className="cursor-pointer font-medium [overflow-wrap:anywhere]">
+              {label}
+              {!hidePreview && <span className="mt-1 block truncate text-xs font-normal text-[var(--cf-text-secondary)] group-open:hidden">{text.slice(0, 140)}</span>}
+            </summary>
+            <div tabIndex={0} className="mt-2 max-h-[26vh] select-text overflow-y-auto whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">{text}</div>
+          </details>
         ))}
+        {request.checks?.length ? <fieldset className="mt-4 min-w-0">
+          {request.checksLabel && <legend className="mb-1 text-xs text-[var(--cf-text-secondary)]">{request.checksLabel}</legend>}
+          {request.checks.map(({ label }, index) => (
+            <label key={index} className="flex cursor-pointer items-start gap-2 py-1 text-sm leading-5">
+              <input type="checkbox" className="mt-1 shrink-0" checked={checked.includes(index)}
+                onChange={event => setChecked(event.target.checked ? [...checked, index] : checked.filter(i => i !== index))} />
+              {label}
+            </label>
+          ))}
+        </fieldset> : null}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button ref={cancel} data-cf-dialog-cancel="true" variant={confirmLabel ? "outline" : "default"}
             className="h-9 min-w-20" onClick={() => messageDialogs.finish(request, false)}>
             {confirmLabel ? t("cancel") : t("close")}
           </Button>
-          {confirmLabel && <Button variant="danger" className="h-9 min-w-20 max-w-full truncate"
+          {confirmLabel && <Button variant={request.checks?.length ? "default" : "danger"} className="h-9 min-w-20 max-w-full truncate"
             onClick={() => messageDialogs.finish(request, true, checked)}>{confirmLabel}</Button>}
         </div>
       </DialogContent>

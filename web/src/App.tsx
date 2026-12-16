@@ -13705,36 +13705,55 @@ export default function CodexFlowManagerUI() {
     const admin = (action.op === "session" || action.op === "terminal") && !!action.admin;
     const adminEnv: Required<ProviderEnv> = { terminal: "windows", distro: "" };
     if (admin && !canElevate(adminEnv.terminal)) throw new Error("Administrator terminals require Windows");
+    const source = getProviderLabel(provider);
     /** 已启动会话按实际能力提示，新会话的代答能力还取决于启动配置。 */
     const subscriptionNotice = (action: CompletionPlan, input?: SessionInfo["input"]) => {
       if (!hasEvents(action)) return "";
-      const question = action.onQuestion === "reply" ? t(input === "events-only" ? "projects:aiControlQuestionEvent" : "projects:aiControlQuestion")
+      const question = action.onQuestion === "reply" ? t(input === "events-only" ? "projects:aiControlQuestionEvent" : "projects:aiControlQuestion", { source })
         : action.onQuestion === "notify" && t("projects:aiControlQuestionNotify");
-      const approval = action.onApproval === "reply" ? t(input === "events-only" || input === "gemini-menu" ? "projects:aiControlApprovalEvent" : "projects:aiControlApproval")
+      const approval = action.onApproval === "reply" ? t(input === "events-only" || input === "gemini-menu" ? "projects:aiControlApprovalEvent" : "projects:aiControlApproval", { source })
         : action.onApproval === "notify" && t("projects:aiControlApprovalNotify");
       return [
-        action.continuous && t(hasEvents(action, "reply") ? "projects:aiControlContinuousReply" : "projects:aiControlContinuous"),
-        action.onComplete === "reply" ? t("projects:aiControlReply") : action.onComplete === "notify" && t("projects:aiControlNotify"),
-        action.followUp,
-        ...(input === "none" && (question || approval) ? [t("projects:aiControlNoInput")] : [question, approval]),
-        action.onError === "reply" ? t("projects:aiControlError") : action.onError === "notify" && t("projects:aiControlErrorNotify"),
+        action.continuous && t(hasEvents(action, "reply") ? "projects:aiControlContinuousReply" : "projects:aiControlContinuous", { source }),
+        ...(input === "none" && (question || approval) ? [t("projects:aiControlNoInput")] : [approval, question]),
+        action.onComplete === "reply" ? t("projects:aiControlReply", { source }) : action.onComplete === "notify" && t("projects:aiControlNotify"),
+        action.onError === "reply" ? t("projects:aiControlError", { source }) : action.onError === "notify" && t("projects:aiControlErrorNotify"),
       ].filter(Boolean).join("\n");
     };
     /** 启动前只展示引擎实际支持的事件。 */
     const launchNotice = (plan: CompletionPlan, engine: string) => subscriptionNotice(plan,
       engine === "antigravity" ? "none" : engine === "gemini" ? "gemini-menu" : engine === "grok" ? "events-only" : undefined);
-    const sourceLabel = [getDirNodeLabel(project), tab.name, tab.admin && t("terminal:admin")].filter(Boolean).join(" · ");
+    const sourceLabel = [t("projects:aiControlSource"), getDirNodeLabel(project), source, tab.admin && t("terminal:admin"), tab.name].filter(Boolean).join(" · ");
+    /** 把任务原文和后续指令与权限说明分开，避免长消息淹没确认内容。 */
+    const taskDetails = (text?: string, followUp?: string, prefix = "") => {
+      const command = /^\s*[/!]/.test(text ?? "");
+      return [
+        ...(text ? [{ label: prefix + t(command ? "projects:buildRunCommandLabel" : "projects:aiControlMessage"), text, expanded: command || text.length <= 80 }] : []),
+        ...(followUp ? [{ label: prefix + t("projects:aiControlFollowUp"), text: followUp, expanded: followUp.length <= 80 }] : []),
+      ];
+    };
     /** 取消、过期或目标已被替换时不记住选择。保存失败时本次确认依然有效。 */
-    const review = async (keys: ControlPermission[], title: string, message: string, targetValid = () => true) => {
+    const review = async (keys: ControlPermission[], title: string, message: string, details?: ReturnType<typeof taskDetails>,
+      options?: { targetValid?: () => boolean; approvalTarget?: string }) => {
       if (!keys.length) return true;
+      // 只需确认代选时，先解释谁来做决定。命令、管理员权限等仍展示完整信息。
+      const target = keys.length === 1 && keys[0] === "approve" && options?.approvalTarget;
       const remember: ControlAutoAllow = {};
       const checks = keys.map(key => ({
-        label: t("settings:controlPermissions.remember", { action: t(`settings:controlPermissions.items.${key}`) }),
+        label: target ? t("projects:aiControlAlwaysDelegate") : t(`settings:controlPermissions.items.${key}`),
         onConfirm: () => { remember[key] = true; },
       }));
-      if (!await confirmAction({ title: t(title), message, confirmLabel: t("projects:aiControlAllow"), checks })) return false;
+      const summary = target ? {
+        title: t("projects:aiControlDelegate", { source }),
+        message: [t("projects:aiControlDecision", { source, target }),
+          "continuous" in action && action.continuous && t("projects:aiControlFutureTasks")].filter(Boolean).join("\n"),
+        details: [{ label: t("projects:aiControlDetails"), hidePreview: true,
+          text: [message, ...(details ?? []).map(item => item.label + "\n" + item.text)].join("\n\n") }],
+      } : { title, message, details, checksLabel: t("settings:controlPermissions.remember") };
+      if (!await confirmAction({ ...summary, checks,
+        confirmLabel: t(action.op === "send" ? "projects:aiControlAllowSend" : "projects:aiControlAllow") })) return false;
       if (keys.some(key => remember[key])) {
-        if (!await authorized() || !targetValid()) throw new Error("Session ended");
+        if (!await authorized() || options?.targetValid?.() === false) throw new Error("Session ended");
         const saved = await window.host.settings.update({ aiControlAutoAllow: remember }).catch(() => undefined);
         if (keys.some(key => remember[key] && saved?.aiControlAutoAllow?.[key] !== true))
           showNotice(t("settings:controlPermissions.saveError"));
@@ -13768,14 +13787,23 @@ export default function CodexFlowManagerUI() {
       const startedAt = action.op === "interrupt" ? info.startedAt : undefined;
       if (action.op === "interrupt" && !startedAt) throw new Error("No active turn");
       const label = [getDirNodeLabel(target), selected.name, selected.provider, selected.admin && t("terminal:admin")].filter(Boolean).join(" · ");
-      const message = [sourceLabel + " → " + label, target.winPath || target.wslPath, selected.tabNumber ? selected.windowId + " #" + selected.tabNumber : selected.windowId,
-        action.op === "send" && action.text, action.op === "rename" && action.name,
-        (action.op === "watch" || action.op === "send") && subscriptionNotice(action, info.input)].filter(Boolean).join("\n");
+      const location = selected.windowId === "main" ? t("projects:aiControlMainWindow") : selected.windowId;
+      const tabNumber = selected.tabNumber ? "#" + selected.tabNumber : "";
+      const targetLabel = [t("projects:aiControlTarget"), getDirNodeLabel(target), getProviderLabel(selected.provider), selected.admin && t("terminal:admin"),
+        [location, tabNumber].filter(Boolean).join(" "), selected.name].filter(Boolean).join(" · ");
+      const plan = action.op === "watch" || action.op === "send" ? action : undefined;
+      const message = [sourceLabel, targetLabel, target.winPath || target.wslPath, action.op === "rename" && action.name,
+        plan && subscriptionNotice(plan, info.input)].filter(Boolean).join("\n");
       const reusedConsent = approvedTabs?.includes(selected.tabId);
       const keys = controlReviews(action, allowed, { outside: target.id !== project.id, admin: selected.admin || action.op === "send" && tab.admin });
-      const title = { send: "projects:aiControlSend", watch: "projects:aiControlWatch", interrupt: "projects:aiControlInterrupt",
-        rename: "projects:aiControlRename", close: "projects:aiControlClose", latest: "projects:aiControlLatest" }[action.op];
-      if (!reusedConsent && !await review(keys, title, message, () => ptyByTabRef.current[selected.tabId] === recipient))
+      const title = t({ send: "projects:aiControlSend", watch: "projects:aiControlWatch", interrupt: "projects:aiControlInterrupt",
+        rename: "projects:aiControlRename", close: "projects:aiControlClose", latest: "projects:aiControlLatest" }[action.op], { source });
+      const canDelegate = !selected.admin && !tab.admin && (info.input === "codex-menu" || info.input === "claude-hook");
+      if (!reusedConsent && !await review(keys, title, message, taskDetails(action.op === "send" ? action.text : undefined, plan?.followUp), {
+        targetValid: () => ptyByTabRef.current[selected.tabId] === recipient,
+        approvalTarget: canDelegate ? [target.id !== project.id && getDirNodeLabel(target), getProviderLabel(selected.provider),
+          tabNumber || selected.name].filter(Boolean).join(" · ") : undefined,
+      }))
         return { ok: false, error: "Canceled by user" };
       if (!await authorized() || ptyByTabRef.current[selected.tabId] !== recipient) throw new Error("Session ended");
       return { ok: true, recipient, tabId: selected.tabId, label, startedAt, reusedConsent };
@@ -13814,9 +13842,13 @@ export default function CodexFlowManagerUI() {
       const adding = !!action.dir && !directory;
       const keys = controlReviews(action, allowed, { child, adding, outside: !group.includes(target) });
       if (keys.length) {
-        const message = [sourceLabel + " → " + winPath, adding && t("projects:aiControlAdd"),
-          admin && t("projects:aiControlAdmin"), launch?.providerId, launch?.launchModel?.id, launch?.launchModel?.effort, launch?.prompt, completion].filter(Boolean).join("\n");
-        if (!await review(keys, "projects:aiControlConfirm", message))
+        const destination = [t("projects:aiControlTarget"), launch && getProviderLabel(launch.providerId), launch?.launchModel?.id, launch?.launchModel?.effort, winPath].filter(Boolean).join(" · ");
+        const message = [sourceLabel, destination, adding && t("projects:aiControlAdd"), admin && t("projects:aiControlAdmin"), completion].filter(Boolean).join("\n");
+        const canDelegate = launch && !adding && !admin && !tab.admin && !/^\s*[/!]/.test(launch.prompt ?? "")
+          && (launch.providerId === "codex" || launch.providerId === "claude");
+        if (!await review(keys, t(launch ? "projects:aiControlConfirm" : "projects:aiControlTerminal", { source }), message,
+          taskDetails(launch?.prompt, action.op === "session" ? action.followUp : undefined),
+          { approvalTarget: canDelegate ? t("projects:aiControlNewSession", { target: getProviderLabel(launch.providerId), project: getDirNodeLabel(target) }) : undefined }))
           return { ok: false, error: "Canceled by user" };
       }
       if (!await authorized()) throw new Error("Session ended");
@@ -13842,8 +13874,8 @@ export default function CodexFlowManagerUI() {
       const resolved = await resolveEffectiveBuildRunCommand(target, action.op);
       const previous = cloneBuildRunCommandConfig(resolved.effective);
       const draft = normalizeBuildRunCommandDraft({ ...previous, commandText: action.command, cwd: action.cwd ?? previous.cwd }, false);
-      if (action.save && !await review(controlReviews(action, allowed), "projects:aiControlSaveCommand",
-        [sourceLabel + " → " + getDirNodeLabel(target), action.op, draft.cwd, draft.commandText].filter(Boolean).join("\n")))
+      if (action.save && !await review(controlReviews(action, allowed), t("projects:aiControlSaveCommand", { source }),
+        [sourceLabel, [t("projects:aiControlTarget"), getDirNodeLabel(target), t(`projects:${action.op}`), draft.cwd].filter(Boolean).join(" · "), draft.commandText].join("\n")))
         return { ok: false, error: "Canceled by user" };
       if (!await authorized()) throw new Error("Session ended");
       if (action.save) {
@@ -13874,9 +13906,11 @@ export default function CodexFlowManagerUI() {
     const setup = baseBranch && resolveWorktreePostSetupOwnerProject(target)?.worktreePostSetup?.command;
     const keys = controlReviews(action, allowed, { child, setup: !!setup });
     if (keys.length) {
-      const message = plans.map(p => [getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, !p.reuse && setup, p.remark,
-        p.providerId, p.launchModel?.id, p.launchModel?.effort, p.prompt, launchNotice(action.items[p.index], p.providerId)].filter(Boolean).join(" · ")).join("\n");
-      if (!await review(keys, "projects:aiControlConfirm", sourceLabel + " → " + message))
+      const message = plans.map(p => [p.index + 1, getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, p.remark,
+        getProviderLabel(p.providerId), p.launchModel?.id, p.launchModel?.effort].filter(Boolean).join(" · ")
+        + "\n" + launchNotice(action.items[p.index], p.providerId)).join("\n");
+      const details = plans.flatMap(p => taskDetails(p.prompt, action.items[p.index].followUp, (p.index + 1) + " · "));
+      if (!await review(keys, t("projects:aiControlConfirm", { source }), [sourceLabel, setup && t("projects:aiControlSetup", { command: setup }), message].filter(Boolean).join("\n"), details))
         return { ok: false, error: "Canceled by user" };
     }
     if (!await authorized()) throw new Error("Session ended");

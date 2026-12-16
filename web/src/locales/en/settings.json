@@ -79,7 +79,7 @@
     "aiControl": {
       "label": "Allow AI to control CodexFlow",
       "enable": "Enable and save",
-      "detail": "Only AI sessions started after you enable this and save can open sessions, create worktrees and save commands. By default, AI can exchange messages across projects, forward future replies and answer questions for other sessions. You’ll be asked before delegating approvals. Turning this off and saving stops AI control immediately in all windows."
+      "detail": "When on, new AI sessions can send tasks to each other and read replies by default. Where the engine supports it, AI can also answer questions and choose Allow or Deny for you. Turn it off and save to stop in all windows."
     },
     "claudeNonessentialTraffic": {
       "label": "Disable non-essential Claude Code traffic",
@@ -97,28 +97,28 @@
   },
   "controlPermissions": {
     "title": "AI control permissions",
-    "detail": "Checked actions are allowed automatically. Unchecked actions ask first. A request with several actions shows one prompt with separate choices. Applies to all projects and engines.",
-    "scope": "Changes apply to new authorizations. Cancel an existing subscription or turn off AI control above to stop ongoing forwarding or delegated approvals. System, engine and worktree safety prompts still apply.",
-    "remember": "Always allow in all projects — {action}",
+    "detail": "Checked actions are allowed. Others ask you first. Applies to all projects.",
+    "scope": "Changes apply to later requests. To stop everything now, turn off the switch above and save. System, engine and worktree deletion prompts still appear.",
+    "remember": "Don’t ask again for checked actions (all projects)",
     "saveError": "Could not save AI control permissions. Check Engines & rules in Settings.",
     "askAll": "Ask for all",
     "reset": "Restore defaults",
     "items": {
       "create": "Open sessions or create worktrees in the same project group",
-      "local": "Send messages, receive one reply, set alerts or rename tabs in the same project",
+      "local": "Message, get replies, set alerts or rename tabs in the same project",
       "save": "Save build or run commands without running them",
-      "crossMessage": "Contact or control sessions across projects",
+      "crossMessage": "Send messages to or manage sessions in other projects",
       "crossCreate": "Open sessions or terminals in another project group",
-      "addProject": "Add a new folder as a project and open a session or terminal",
-      "nested": "Let AI-created sessions open more sessions or worktrees",
-      "read": "Read the latest or next reply from another session separately",
-      "continuous": "Forward events across turns and let the source AI keep sending messages",
-      "followUp": "Include follow-up instructions with a returned reply",
-      "answer": "Forward questions and let another AI answer when supported",
-      "approve": "Forward approval requests and let another AI allow or deny each one when supported",
-      "command": "Start sessions with commands beginning with / or !",
+      "addProject": "Add a new project and open a session or terminal",
+      "nested": "Let AI-opened sessions open more sessions or worktrees",
+      "read": "Read the last or next reply from another session",
+      "continuous": "Keep following a session and message it directly",
+      "followUp": "Add next-step instructions to returned results",
+      "answer": "Let AI answer questions for me",
+      "approve": "Let AI choose Allow or Deny for me",
+      "command": "Send commands starting with / or !",
       "setup": "Run setup commands in new worktrees",
-      "admin": "Open or interact with administrator sessions and terminals",
+      "admin": "Open or control administrator sessions and terminals",
       "interrupt": "Interrupt another session’s current task",
       "close": "Close another session"
     }

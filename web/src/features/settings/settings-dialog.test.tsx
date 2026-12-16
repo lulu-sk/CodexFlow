@@ -279,7 +279,7 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
   vi.stubGlobal("host", { utils: { detectPwsh: vi.fn().mockResolvedValue({ ok: true, available: false }) } });
   const root = createRoot(document.createElement("div"));
   const onSave = vi.fn();
-  const values = { locale: "zh", aiControl: true, aiControlAutoAllow: { continuous: true, crossMessage: false } } as SettingsDialogProps["values"];
+  const values = { locale: "zh", aiControl: true, aiControlAutoAllow: { continuous: true, crossMessage: false, approve: false } } as SettingsDialogProps["values"];
   /** 保留同一窗口并模拟其他窗口更新联动权限。 */
   const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
   /** 按文案定位按钮和复选框。 */
@@ -306,7 +306,9 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("continuous")).toBe(true);
     expect(checked("crossMessage")).toBe(true);
     expect(checked("answer")).toBe(true);
-    expect(checked("approve")).toBe(false);
+    expect(checked("approve")).toBe(true);
+    expect(checked("read")).toBe(true);
+    expect(checked("admin")).toBe(false);
     await click("common:cancel");
     expect(onSave).not.toHaveBeenCalled();
     await render(false);

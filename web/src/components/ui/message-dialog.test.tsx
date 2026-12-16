@@ -67,9 +67,34 @@ it("勾选后取消不授权，下一条默认不勾选，确认时只记住选�
     first.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
     expect(document.activeElement?.textContent).toBe("允许");
     await act(async () => first.click());
-    await act(async () => document.querySelector<HTMLButtonElement>('[role="alertdialog"] [data-cf-danger]')!.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="alertdialog"] button:not([data-cf-dialog-cancel])')!.click());
     expect(remember).toHaveBeenCalledOnce();
     expect(other).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("长消息可用键盘展开查看，下一条请求重新折叠", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  const text = "任务正文".repeat(100);
+  const options = { title: "允许发送？", confirmLabel: "允许", details: [{ label: "查看详情", text, hidePreview: true }] };
+  try {
+    await act(async () => root.render(<MessageDialogHost />));
+    await act(async () => { void confirmAction(options); void confirmAction(options); });
+    const details = document.querySelector("details")!;
+    expect(details.open).toBe(false);
+    expect(details.querySelector("summary")?.textContent).toBe("查看详情");
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+    expect(document.activeElement).toBe(details.querySelector("summary"));
+    details.querySelector("summary")!.click();
+    expect(details.open).toBe(true);
+    expect(details.querySelector("div")?.textContent).toBe(text);
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
+    expect(document.querySelector("details")!.open).toBe(false);
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
   } finally {
     act(() => root.unmount());
     vi.unstubAllGlobals();

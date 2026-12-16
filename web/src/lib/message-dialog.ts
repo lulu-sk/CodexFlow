@@ -1,7 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 
 type Notice = { title?: string; message?: string };
-type Confirmation = Notice & { title: string; confirmLabel: string; checks?: { label: string; onConfirm: () => void }[] };
+type Confirmation = Notice & {
+  title: string;
+  confirmLabel: string;
+  details?: { label: string; text: string; expanded?: boolean; hidePreview?: boolean }[];
+  checksLabel?: string;
+  checks?: { label: string; onConfirm: () => void }[];
+};
 type Request = Partial<Confirmation> & { resolve?: (accepted: boolean) => void };
 
 const queue: Request[] = [];
