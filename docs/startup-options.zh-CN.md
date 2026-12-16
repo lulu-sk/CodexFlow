@@ -13,9 +13,9 @@
 | 关闭 Claude Code 的非必要联网 | 无需使用过 Claude | 推荐，沿用现有设置。新配置默认勾选，表示限制非必要联网 | [claudeNonessentialTraffic](../web/src/features/settings/startup-options.ts#L34) · [默认值](../electron/settings.ts#L292) |
 | 开启 YOLO 权限模式（跳过引擎权限确认） | 旧版引导没处理过。若还没有全局默认值，但已有内置引擎在用 YOLO 预设，也会跳过 | 推荐，优先用已保存的全局值。没有全局值时通常勾选，有内置引擎自定义启动命令时不勾选 | [yolo](../web/src/features/settings/startup-options.ts#L29-L42) · [旧设置迁移](../electron/settings.ts#L466) |
 | Ultrafast 兼容模式（实验性） | 检查时已加载的历史列表里至少有一条 Codex 会话。只安装 Codex 不够 | 关闭，无推荐标记 | [codexUltrafast](../web/src/features/settings/startup-options.ts#L43) · [hasCodexHistory](../web/src/App.tsx#L7682) |
-| 允许 AI 在 CodexFlow 里协作（AI 会话联动） | 无需任何引擎的历史记录 | **开启、推荐。保存成功后才生效** | [aiControl](../web/src/features/settings/startup-options.ts#L45) · [生效条件](../electron/settings.ts#L633) |
+| 允许 AI 操作 CodexFlow | 无需任何引擎的历史记录 | **开启、推荐。保存成功后才生效** | [aiControl](../web/src/features/settings/startup-options.ts#L45) · [生效条件](../electron/settings.ts#L633) |
 
-**AI 联动**　保持勾选并点「保存并继续」后，新开的内置 AI 会话才可联动。取消勾选再保存会一直关闭，升级不会替你打开。旧版只写了开启值、没有确认记录时，仍先关闭并补问。关闭并保存后，已有联动也会停止。[新会话检查](../electron/main.ts#L3401-L3404) · [关闭联动](../electron/main.ts#L7917) · [17 项联动审批的默认值](../electron/aiControl/permissions.ts#L4)。这 17 项不会逐项弹首次提醒，实际操作时才按[审批设置](./session-status.zh-CN.md#为什么还会问我)判断。
+**AI 联动**　保持勾选并点「保存并继续」后，新开的内置 AI 会话才可联动。默认允许跨项目分派任务、读取回复、继续跟进，以及在引擎支持时替你回答问题、批准或拒绝操作。查看 [17 项权限的默认设置](./session-status.zh-CN.md#为什么还会问我)。取消勾选再保存会停止所有窗口的联动，升级不会替你打开。旧版只写了开启值、没有确认记录时，仍先关闭并补问。[新会话检查](../electron/main.ts#L3401-L3404) · [关闭联动](../electron/main.ts#L7917)
 
 **Claude Code 联网**　限制非必要联网只影响 CodexFlow 新开的 Claude Code 会话，正常对话仍需联网。使用可识别的标准启动命令时，CodexFlow 会在空闲时尝试后台更新。如果外部终端共用这套安装，下次启动也会用到新版本。[更新条件](../electron/main.ts#L1995-L2011) · [更新方式](../electron/claude/update.ts)
 
