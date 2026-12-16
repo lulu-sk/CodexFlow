@@ -42,6 +42,8 @@ const PTY_IPC_FLUSH_MS = 16;
 const PTY_IPC_MAX_PENDING_CHARS = 280_000;
 // 旧渲染进程未发送 ready 时仍允许原生终端启动，避免永久停在空 shell。
 const PTY_STARTUP_READY_FALLBACK_MS = 2_000;
+// 引擎可能在控制序列中途崩溃。取消残片，退出同步输出、鼠标、焦点、粘贴及备用屏，恢复光标。
+const AGENT_EXIT_RESET = "\x18\x1b[?2026l\x1b[?9001;1000;1002;1003;1004;1006;1016;2004;2031l\x1b[?1049l\x1b[0m\x1b[?25h";
 
 /**
  * 将字符串转换为 Bash 单引号安全字面量。
@@ -760,8 +762,11 @@ export class PTYManager {
       this.enqueuePtyData(id, data);
     });
 
+    const agent = !!opts.modelProvider && !!startupCmd.trim();
     proc.onExit((evt: { exitCode: number; signal?: number }) => {
-      this.cleanupExitedSession(id, evt?.exitCode);
+      const exitCode = evt.exitCode || (evt.signal ? 128 + evt.signal : evt.exitCode);
+      if (agent && exitCode && this.sessions.get(id) === proc) this.enqueuePtyData(id, AGENT_EXIT_RESET);
+      this.cleanupExitedSession(id, exitCode);
       if (os.platform() === "win32" && termMode === "wsl") opts.onWslStopped?.(id);
     });
     const wslInitialization = os.platform() === "win32" && termMode === "wsl" && opts.onWslStarted
@@ -772,11 +777,13 @@ export class PTYManager {
       const isWin = os.platform() === 'win32';
       const mode = isWin ? (termMode || 'wsl') : 'posix';
       const isWinShell = mode === 'windows' || mode === 'pwsh' || mode === 'cmd';
+      // 只在内置引擎失败时让专用 shell 同步退出，避免后续消息落入命令提示符。
       if (isWinShell) {
+        const onError = mode === 'cmd' ? ' || exit' : '; if (!$? -or $LASTEXITCODE) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }';
         this.queuePendingWindowsStartup(id, {
           startupNotice,
           startupCmd,
-          selectStartupCmd,
+          selectStartupCmd: agent ? () => (selectStartupCmd?.() ?? startupCmd) + onError : selectStartupCmd,
           mode,
         });
       } else {
@@ -788,9 +795,10 @@ export class PTYManager {
             try { p.write(startupNotice); } catch {}
           }
           if (!startupCmd) return;
+          const onError = agent ? ' || exit $?' : '';
           if (isWin) {
             /** WSL 宿主就绪前只保存命令选择器，写入时才选择清单。 */
-            const command = () => `bash -lc ${bashSingleQuote(selectStartupCmd?.() ?? startupCmd)}\r`;
+            const command = () => `bash -lc ${bashSingleQuote(selectStartupCmd?.() ?? startupCmd)}${onError}\r`;
             const frontendAwarePty = p as IPty & { writeWhenFrontendReady?: (data: string | (() => string)) => void };
             if (typeof frontendAwarePty.writeWhenFrontendReady === 'function') {
               frontendAwarePty.writeWhenFrontendReady(selectStartupCmd ? command : command());
@@ -800,7 +808,7 @@ export class PTYManager {
               dlog(`[pty] startupCmd executed (wsl-conpty) id=${id}`);
             }
           } else {
-            p.write(`${selectStartupCmd?.() ?? startupCmd}\r`);
+            p.write(`${selectStartupCmd?.() ?? startupCmd}${onError}\r`);
             dlog(`[pty] startupCmd executed (posix) id=${id}`);
           }
         });

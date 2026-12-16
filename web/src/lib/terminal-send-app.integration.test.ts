@@ -90,6 +90,18 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(harness.deps.pendingCommandSendByTabRef.current.size).toBe(0);
   });
 
+  it("发送中引擎退出时保留草稿，重连前拒绝再次发送", async () => {
+    const harness = createSendHarness(async () => {
+      harness.deps.ptyByTabRef.current.example = "";
+      return true;
+    });
+    expect(await harness.sendCommand()).toBe(false);
+    Object.assign(harness.deps.activeTab, { engineExitCode: 37 });
+    expect(await harness.sendCommand()).toBe(false);
+    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
+    expect(harness.readDraft()).toBe("待发送正文");
+  });
+
   it("终端消失时保留输入，明确结束等待", async () => {
     const harness = createSendHarness(async () => false);
     await harness.sendCommand();

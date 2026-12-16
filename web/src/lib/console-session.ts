@@ -23,6 +23,7 @@ export type PersistedConsoleTab = {
   kind?: "terminal" | "git";
   windowId?: string;
   historySessionId?: string;
+  engineExitCode?: number;
   createdAt: number;
 };
 
@@ -151,7 +152,9 @@ function normalizeTabsByProject(input: unknown): Record<string, PersistedConsole
       const createdAtNum = Number(obj.createdAt);
       const createdAt = Number.isFinite(createdAtNum) ? createdAtNum : Date.now();
       const nameSource = ["default", "agent", "history", "manual"].includes(obj.nameSource) ? obj.nameSource : undefined;
-      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, createdAt, admin: obj.admin === true || undefined });
+      const engineExitCode = typeof obj.engineExitCode === "number" && Number.isInteger(obj.engineExitCode) && obj.engineExitCode !== 0
+        ? obj.engineExitCode : undefined;
+      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, engineExitCode, createdAt, admin: obj.admin === true || undefined });
     }
     out[projectId] = tabs;
   }

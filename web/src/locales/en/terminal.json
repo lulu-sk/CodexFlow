@@ -230,6 +230,8 @@
     "confirm": "Close anyway"
   },
   "viewSessionHistory": "View session history",
+  "engineExited": "Engine exited unexpectedly (code {code})",
+  "resumeAfterExit": "Resume conversation",
   "hideSessionHistory": "Hide session history",
   "resizeInput": "Resize message input",
   "historySessionNotFound": "No matching history session was found yet.",

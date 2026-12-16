@@ -384,6 +384,46 @@ describe('PTYManager', () => {
     expect(proc.write).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['windows', 'codex'], ['pwsh', 'claude'], ['cmd', 'gemini'], ['wsl', 'antigravity'], ['cmd', 'grok'],
+  ] as const)('%s 下 %s 异常退出后恢复终端、送出末尾输出并停止写入', async (terminal, modelProvider) => {
+    const { win, send } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({
+      terminal, startupCmd: modelProvider === 'codex' ? 'codex' : 'agent resume example', modelProvider,
+      prepareStartupCommand: modelProvider === 'codex' ? () => () => 'agent resume example' : undefined,
+    });
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    manager.ready(id);
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    const command = proc.write.mock.calls[0][0];
+    if (terminal === 'wsl') expect(command).toBe("bash -lc 'agent resume example' || exit $?\r");
+    else if (terminal === 'cmd') expect(command).toBe('agent resume example || exit\r');
+    else expect(command).toContain('agent resume example; if (!$? -or $LASTEXITCODE) { if ($LASTEXITCODE) { exit $LASTEXITCODE }');
+    expect(command).not.toContain('\x1b');
+    proc.onData.mock.calls[0][0]('tail');
+    proc.onExit.mock.calls[0][0]({ exitCode: 37 });
+    expect(send).toHaveBeenNthCalledWith(1, 'pty:data', { id, data: expect.stringContaining('tail\x18\x1b[?2026l') });
+    expect(send.mock.calls[0][1].data).toContain('\x1b[?9001;');
+    expect(send.mock.calls[0][1].data).toContain('\x1b[?1049l');
+    expect(send).toHaveBeenNthCalledWith(2, 'pty:exit', { id, exitCode: 37 });
+    manager.write(id, 'late message');
+    expect(proc.write).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([0, 9])('引擎退出时区分正常结束和信号 %s', async (signal) => {
+    const { win, send } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: 'cmd', startupCmd: 'codex', modelProvider: 'codex' });
+    proc.onExit.mock.calls[0][0]({ exitCode: 0, signal });
+    expect(send).toHaveBeenCalledTimes(signal ? 2 : 1);
+    expect(send).toHaveBeenLastCalledWith('pty:exit', { id, exitCode: signal ? 137 : 0 });
+  });
+
   it('Windows 原生终端在首次 resize 暂停结束前不应启动 Codex', async () => {
     const { win } = createWindowStub();
     const manager = new PTYManager(() => [win as any]);

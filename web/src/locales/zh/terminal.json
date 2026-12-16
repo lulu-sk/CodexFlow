@@ -230,6 +230,8 @@
     "confirm": "仍然关闭"
   },
   "viewSessionHistory": "查看会话历史",
+  "engineExited": "引擎已异常退出（退出码 {code}）",
+  "resumeAfterExit": "重新继续对话",
   "hideSessionHistory": "隐藏会话历史",
   "resizeInput": "调整消息输入区高度",
   "historySessionNotFound": "暂未找到与当前终端匹配的历史会话。",
