@@ -170,6 +170,7 @@ export type GitFeatureActionArgs = {
   payload?: any;
   gitPath?: string;
   userDataPath: string;
+  requestScope?: string;
   requestId?: number;
   emitProgress?: (payload: {
     requestId: number;
@@ -476,32 +477,34 @@ const LOG_ALL_REFS = ["HEAD", "--branches", "--remotes", "--tags"];
 const gitConsoleStore = new GitConsoleStore();
 const REPO_ROOT_RESOLVE_CACHE_TTL_MS = 1500;
 const repoRootResolveCache = new Map<string, { repoRoot: string; expiresAt: number }>();
-const gitFeatureCancellationMap = new Map<number, { controller: AbortController; cancelled: boolean; reason?: string }>();
+const gitFeatureCancellationMap = new Map<string, { controller: AbortController; cancelled: boolean; reason?: string }>();
+
+/** 窗口各自分配请求号，排队和运行时都只允许来源页面取消自己的请求。 */
+export function gitFeatureRequestKey(scope: string | undefined, requestId: number): string {
+  return Number.isSafeInteger(requestId) && requestId > 0 ? `${scope || ""}:${requestId}` : "";
+}
 
 /**
  * 为指定请求创建或复用取消控制器，供长耗时 Git 操作共享同一取消信号。
  */
-function ensureGitFeatureCancellationEntry(requestId: number): { controller: AbortController; cancelled: boolean; reason?: string } | null {
-  const normalizedRequestId = Math.max(0, Math.floor(Number(requestId) || 0));
-  if (!normalizedRequestId) return null;
-  const existing = gitFeatureCancellationMap.get(normalizedRequestId);
+function ensureGitFeatureCancellationEntry(requestKey: string): { controller: AbortController; cancelled: boolean; reason?: string } | null {
+  if (!requestKey) return null;
+  const existing = gitFeatureCancellationMap.get(requestKey);
   if (existing) return existing;
   const created = {
     controller: new AbortController(),
     cancelled: false,
     reason: undefined as string | undefined,
   };
-  gitFeatureCancellationMap.set(normalizedRequestId, created);
+  gitFeatureCancellationMap.set(requestKey, created);
   return created;
 }
 
 /**
  * 按请求号触发取消；若目标请求仍在运行，则会中断其后续 Git spawn 阶段。
  */
-function cancelGitFeatureRequest(requestId: number, reason?: string): boolean {
-  const normalizedRequestId = Math.max(0, Math.floor(Number(requestId) || 0));
-  if (!normalizedRequestId) return false;
-  const entry = gitFeatureCancellationMap.get(normalizedRequestId);
+function cancelGitFeatureRequest(requestKey: string, reason?: string): boolean {
+  const entry = gitFeatureCancellationMap.get(requestKey);
   if (!entry) return false;
   if (entry.cancelled) return true;
   entry.cancelled = true;
@@ -11816,7 +11819,8 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
   if (shouldInvalidateSingleCommitDetailsCache(action))
     clearSingleCommitDetailsCache();
   const requestId = Math.max(0, Math.floor(Number(args?.requestId) || 0));
-  const cancellationEntry = action === "request.cancel" ? null : ensureGitFeatureCancellationEntry(requestId);
+  const requestKey = gitFeatureRequestKey(args.requestScope, requestId);
+  const cancellationEntry = action === "request.cancel" ? null : ensureGitFeatureCancellationEntry(requestKey);
   const ctx: GitFeatureContext = {
     action,
     requestId,
@@ -11838,7 +11842,7 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     if (action === "request.cancel") {
       const targetRequestId = Math.max(0, Math.floor(Number(args?.payload?.targetRequestId ?? args?.payload?.requestId) || 0));
       if (!targetRequestId) return { ok: false, error: "缺少待取消的 requestId" };
-      const cancelled = cancelGitFeatureRequest(targetRequestId, String(args?.payload?.reason || "").trim() || "更新项目已取消");
+      const cancelled = cancelGitFeatureRequest(gitFeatureRequestKey(args.requestScope, targetRequestId), String(args?.payload?.reason || "").trim() || "更新项目已取消");
       return {
         ok: true,
         data: {
@@ -12015,8 +12019,6 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e) };
   } finally {
-    if (requestId > 0 && action !== "request.cancel") {
-      gitFeatureCancellationMap.delete(requestId);
-    }
+    if (cancellationEntry) gitFeatureCancellationMap.delete(requestKey);
   }
 }

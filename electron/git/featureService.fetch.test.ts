@@ -51,6 +51,33 @@ async function removePathQuietlyAsync(targetPath: string): Promise<void> {
 }
 
 describe("featureService fetch flow", () => {
+  it("不同窗口复用编号时，取消旧读取不影响另一个窗口的获取操作", async () => {
+    const repo = await createRepoAsync("codexflow-fetch-isolation-");
+    const remote = await createBareRemoteAsync("codexflow-origin-");
+    const userDataPath = await fsp.mkdtemp(path.join(os.tmpdir(), "codexflow-fetch-user-"));
+    try {
+      await gitAsync(repo, ["remote", "add", "origin", remote]);
+      const fetch = dispatchGitFeatureAction({
+        action: "flow.fetch", requestScope: "first", requestId: 1, userDataPath,
+        payload: { repoPath: repo, remote: "origin" },
+      });
+      const read = dispatchGitFeatureAction({
+        action: "branch.popup", requestScope: "second", requestId: 1, userDataPath, payload: { repoPath: repo },
+      });
+      const cancel = await dispatchGitFeatureAction({
+        action: "request.cancel", requestScope: "second", userDataPath, payload: { targetRequestId: 1 },
+      });
+      const [fetched, cancelled] = await Promise.all([fetch, read]);
+      expect(cancel.data?.cancelled).toBe(true);
+      expect(cancelled.ok).toBe(false);
+      expect(fetched.ok, fetched.error).toBe(true);
+    } finally {
+      await removePathQuietlyAsync(repo);
+      await removePathQuietlyAsync(path.dirname(remote));
+      await removePathQuietlyAsync(userDataPath);
+    }
+  }, 60_000);
+
   it(
     "显式 remote + refspec 应只把目标分支获取到指定 remote ref",
     async () => {
