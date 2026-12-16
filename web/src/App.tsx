@@ -545,6 +545,7 @@ type AgentTurnTimerStatus = "working" | "done" | "interrupted" | "failed";
 type AgentTurnTimerState = {
   status: AgentTurnTimerStatus;
   manual?: boolean;
+  timerHidden?: boolean;
   startedAt: number;
   pausedAt?: number;
   pausedMs?: number;
@@ -3289,7 +3290,8 @@ export default function CodexFlowManagerUI() {
       elapsedMs: resolveAgentTurnElapsedMs(current, now),
       finishedAt: now,
     };
-    const nextHistory = [finished, ...(agentTurnHistoryByTabRef.current[id] || [])].slice(0, MAX_AGENT_TURN_HISTORY);
+    const history = agentTurnHistoryByTabRef.current[id] || [];
+    const nextHistory = current.timerHidden ? history : [finished, ...history].slice(0, MAX_AGENT_TURN_HISTORY);
     agentTurnTimerByTabRef.current = {
       ...agentTurnTimerByTabRef.current,
       [id]: finished,
@@ -3403,6 +3405,13 @@ export default function CodexFlowManagerUI() {
     if (!id) return;
     const current = agentTurnTimerByTabRef.current[id];
     if (current?.status === "working") {
+      if (current.timerHidden) {
+        // 重新计时从零开始，但回信仍要匹配原来的任务起点。
+        const next = { ...current, timerHidden: false, pausedAt: undefined, pausedMs: Date.now() - current.startedAt };
+        agentTurnTimerByTabRef.current = { ...agentTurnTimerByTabRef.current, [id]: next };
+        setAgentTurnTimerByTab((prev) => ({ ...prev, [id]: next }));
+        return;
+      }
       if (current.pausedAt !== undefined) return setAgentTurnTimerPaused(id, false);
       resetCodexErrorScanForTab(id, "manual-timer-resume", { keepAttempts: true });
       clearAgentTurnReconnecting(id, "manual-timer-resume");
@@ -3502,7 +3511,7 @@ export default function CodexFlowManagerUI() {
   }, [clearCodexErrorAutoContinueTimer, notifyLog]);
 
   /**
-   * 将指定标签页的计时标记为“中断”，并保留当前已耗时（用于终端 ESC 中断场景），同时记入历史。
+   * 任务确实中断后结束计时并通知跟进会话。
    */
   const interruptAgentTurnTimer = useCallback((tabId: string, source: string) => {
     const id = String(tabId || "").trim();
@@ -3522,7 +3531,8 @@ export default function CodexFlowManagerUI() {
       elapsedMs,
       finishedAt: now,
     };
-    const nextHistory = [finished, ...(agentTurnHistoryByTabRef.current[id] || [])].slice(0, MAX_AGENT_TURN_HISTORY);
+    const history = agentTurnHistoryByTabRef.current[id] || [];
+    const nextHistory = current.timerHidden ? history : [finished, ...history].slice(0, MAX_AGENT_TURN_HISTORY);
     agentTurnTimerByTabRef.current = {
       ...agentTurnTimerByTabRef.current,
       [id]: finished,
@@ -3569,6 +3579,7 @@ export default function CodexFlowManagerUI() {
     const failed: AgentTurnTimerState = {
       ...current,
       status: "failed",
+      timerHidden: false,
       elapsedMs: resolveAgentTurnElapsedMs(current, now),
       finishedAt: now,
       errorKind: classification.kind,
@@ -3601,16 +3612,23 @@ export default function CodexFlowManagerUI() {
   }, [notifyLog]);
 
   /**
-   * 取消指定标签页的计时状态（用于右键手动取消）。
+   * 用户取消秒表时保留任务和待确认的回信，终端退出时才清理整轮状态。
    */
   const cancelAgentTurnTimer = useCallback((tabId: string, source: string) => {
     const id = String(tabId || "").trim();
     if (!id) return;
+    const current = agentTurnTimerByTabRef.current[id];
+    if (source === "context-menu" && current?.status === "working" && !current.manual) {
+      const next = { ...current, timerHidden: true };
+      agentTurnTimerByTabRef.current = { ...agentTurnTimerByTabRef.current, [id]: next };
+      setAgentTurnTimerByTab((prev) => ({ ...prev, [id]: next }));
+      return;
+    }
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
     delete claudeFreshOutputByTabRef.current[id];
-    if (agentTurnTimerByTabRef.current[id]) {
-      signalControlTurn(id, agentTurnTimerByTabRef.current[id], "interrupted");
+    if (current) {
+      if (current.status === "working") signalControlTurn(id, current, "interrupted");
       const nextRef = { ...agentTurnTimerByTabRef.current };
       delete nextRef[id];
       agentTurnTimerByTabRef.current = nextRef;
@@ -3718,7 +3736,7 @@ export default function CodexFlowManagerUI() {
    */
   const renderAgentTurnStatusBar = useCallback((tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) => {
     const id = tab.id;
-    const state = id ? agentTurnTimerByTab[id] : undefined;
+    const state = id && !agentTurnTimerByTab[id]?.timerHidden ? agentTurnTimerByTab[id] : undefined;
     const hasHistoryBinding = !!tab.historySessionId?.trim();
     const historyVisible = centerMode === "history" && activeTabId === id;
     const historyActionLabel = String(t(historyVisible ? "terminal:hideSessionHistory" : "terminal:viewSessionHistory"));
@@ -3871,7 +3889,7 @@ export default function CodexFlowManagerUI() {
       );
     }
     const state = agentTurnTimerByTab[tab.id];
-    return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working" && state.pausedAt === undefined} scheduledAt={state?.autoContinueScheduledAt}>
+    return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working" && !state.timerHidden && state.pausedAt === undefined} scheduledAt={state?.autoContinueScheduledAt}>
       {() => renderAgentTurnStatusBar(tab, actions, wrapperClassName)}
     </AgentTurnClock>;
   }
@@ -3978,7 +3996,14 @@ export default function CodexFlowManagerUI() {
         || !!frame?.synchronized;
       const programStatus = tm.readTerminalProgramStatus(id);
       if (programStatus) {
-        const result = inspectClaudeProgramStatus(programStatus, timer?.startedAt ?? Infinity, blocked);
+        const requestedAt = claudeTurnProbeByTabRef.current[id]?.interruptRequestedAt;
+        const result = inspectClaudeProgramStatus(programStatus, timer?.startedAt ?? Infinity, blocked, Date.now(), requestedAt);
+        if (requestedAt !== undefined && programStatus.receivedAt > requestedAt && programStatus.state !== "idle")
+          delete claudeTurnProbeByTabRef.current[id];
+        if (result.interrupted && timer?.status === "working") {
+          interruptAgentTurnTimer(id, "claude-idle");
+          continue;
+        }
         if (result.working && freshOutput && canStartTurn
           && programStatus.receivedAt >= (timer.finishedAt || timer.startedAt)) {
           delete completionSnapshotRef.current[id];
@@ -4027,24 +4052,27 @@ export default function CodexFlowManagerUI() {
     return () => window.clearInterval(timer);
   }, [hasClaudeTab]);
 
-  /**
-   * 监听键盘 ESC；当焦点位于终端区域且该标签页计时中时，执行取消计时。
-   */
+  /** Esc 可能只关闭弹窗。手动秒表可直接停，真实任务要等引擎确认。 */
+  const handleAgentEscape = useCallback((tabId: string) => {
+    const timer = agentTurnTimerByTabRef.current[tabId];
+    if (timer?.status !== "working") return;
+    if (timer.manual) return interruptAgentTurnTimer(tabId, "terminal-esc");
+    if (resolveTabProviderId(tabId).toLowerCase() !== "claude") return;
+    const status = tm.readTerminalProgramStatus(tabId);
+    if (status?.state === "working" && status.receivedAt >= timer.startedAt)
+      claudeTurnProbeByTabRef.current[tabId] = { interruptRequestedAt: Date.now() };
+  }, [interruptAgentTurnTimer, resolveTabProviderId, tm]);
+
   useEffect(() => {
     const onKeyDownCapture = (event: KeyboardEvent) => {
       if (event.key !== "Escape") return;
       if (!isNodeInsideTerminal(event.target) && !isNodeInsideTerminal(document.activeElement)) return;
       const tabId = activeTabIdRef.current;
-      if (!tabId) return;
-      // Esc 也可能只关闭浮层，支持原生状态的终端以实际中断事件为准。
-      if (resolveTabProviderId(tabId).toLowerCase() === "grok" || codexProgramByTabRef.current[tabId]) return;
-      const state = agentTurnTimerByTabRef.current[tabId];
-      if (!state || state.status !== "working") return;
-      interruptAgentTurnTimer(tabId, "terminal-esc");
+      if (tabId) handleAgentEscape(tabId);
     };
     document.addEventListener("keydown", onKeyDownCapture, true);
     return () => { document.removeEventListener("keydown", onKeyDownCapture, true); };
-  }, [interruptAgentTurnTimer, resolveTabProviderId]);
+  }, [handleAgentEscape]);
 
   /**
    * 当标签集合变化时，清理已不存在标签页的计时状态，防止状态泄漏。
@@ -13609,12 +13637,15 @@ export default function CodexFlowManagerUI() {
     }
     if (!owner || (action.tabId && action.tabId !== owner.tab.id)) return { ok: false, error: "Agent moved" };
     const { tab, project, provider } = owner;
-    const message = [action.label, action.text].filter(Boolean).join("\n");
+    const summary = action.event === "interrupted" ? t("projects:aiControlInterrupted", { name: action.label })
+      : action.event === "failed" ? t("projects:aiControlFailed", { name: action.label })
+      : action.event === "question" ? t("projects:aiControlNeedsAnswer", { name: action.label })
+      : action.event === "approval" ? t("projects:aiControlNeedsApproval", { name: action.label }) : "";
+    const message = [summary || action.label, action.text].filter(Boolean).join("\n");
     if (action.mode === "notify") {
       if (!await authorized()) return { ok: false, error: "Session ended" };
-      showNotice({ title: t(action.event === "approval" || action.event === "question" ? "projects:aiControlWaiting"
-        : action.event === "unsent" ? "projects:aiControlQueuedUnsent"
-        : action.failed ? "projects:aiControlStopped" : "projects:aiControlDone"), message });
+      showNotice({ title: summary || t(action.event === "unsent" ? "projects:aiControlQueuedUnsent" : "projects:aiControlDone"),
+        message: summary ? action.text : message });
       return { ok: true };
     }
     // 普通回复原样进入输入框，空正文和可能被引擎执行的命令只提醒用户。
@@ -13623,10 +13654,12 @@ export default function CodexFlowManagerUI() {
         : t("projects:aiControlNoMessage", { name: action.label }) });
       return { ok: false, error: "No safe reply text" };
     }
+    // 保留代答编号。引用原文时转义控制字符，避免终端把数据当作按键。
     const text = action.mode === "send" ? action.text : action.event === "done"
       ? [action.text, action.followUp].filter(Boolean).join("\n")
-      : t("projects:aiControlEvent") + " "
-        + JSON.stringify({ event: action.event, tabId: action.fromTabId, from: action.label, requestId: action.requestId, preview: action.text });
+      : [summary, action.requestId && t("projects:aiControlRequestId", { id: action.requestId }),
+        action.text && t("projects:aiControlQuotedText"), action.text && action.text.replace(/\r\n?/g, "\n").replace(/^/gm, "> ")]
+        .filter(Boolean).join("\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
     let interrupted = false;
     const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
     try {
@@ -13691,6 +13724,7 @@ export default function CodexFlowManagerUI() {
         const working = provider === "codex" ? status?.state === "working" && status.app === "codex"
           : provider === "claude" && readClaudeTurnPhase(screen.text) === "working";
         if (!working) throw new Error("No interruptible turn");
+        if (provider === "claude") handleAgentEscape(tab.id);
         window.host.pty.write(ptyId, "\x1b");
         return { ok: true, state: "interrupt requested" };
       }
@@ -13786,9 +13820,10 @@ export default function CodexFlowManagerUI() {
         throw new Error("No supported events for this agent");
       const startedAt = action.op === "interrupt" ? info.startedAt : undefined;
       if (action.op === "interrupt" && !startedAt) throw new Error("No active turn");
-      const label = [getDirNodeLabel(target), selected.name, selected.provider, selected.admin && t("terminal:admin")].filter(Boolean).join(" · ");
       const location = selected.windowId === "main" ? t("projects:aiControlMainWindow") : selected.windowId;
       const tabNumber = selected.tabNumber ? "#" + selected.tabNumber : "";
+      const label = [getDirNodeLabel(target), [getProviderLabel(selected.provider), tabNumber].filter(Boolean).join(" "),
+        selected.admin && t("terminal:admin")].filter(Boolean).join(" · ");
       const targetLabel = [t("projects:aiControlTarget"), getDirNodeLabel(target), getProviderLabel(selected.provider), selected.admin && t("terminal:admin"),
         [location, tabNumber].filter(Boolean).join(" "), selected.name].filter(Boolean).join(" · ");
       const plan = action.op === "watch" || action.op === "send" ? action : undefined;

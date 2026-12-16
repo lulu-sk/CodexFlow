@@ -43,7 +43,7 @@ const RUNTIME_NAMES = new Set([
   "armPendingOscCompletion", "clearPendingOscCompletion",
   "handleAgentAttention",
   "processPtyNotificationChunk", "processCodexProgramStatus", "captureControlInput",
-  "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer",
+  "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer", "handleAgentEscape",
 ]);
 
 /** 从实际应用抽取报错闭包，替换宿主边界，不在测试中重写状态机。 */
@@ -455,11 +455,67 @@ describe("Claude 完成与 goal 续跑实际调用链", () => {
     expect(ctx.autoCommit).toHaveBeenCalledTimes(1);
   });
 
-  it("手动中断或取消后清理旧候选，旧画面不触发通知或重启", async () => {
+  it.each(["escape", "context-menu"])("%s 不打断仍在运行的任务，稳定空闲后只回信一次", async action => {
+    const ctx = createRuntime("claude");
+    const { signal } = ctx.bindings.window.host.aiControl;
+    const { startedAt } = ctx.timers.current.tab;
+    ctx.setScreen(busy);
+    ctx.runtime.handleAgentCompletion("tab", "最终回复", "external");
+    if (action === "escape") ctx.runtime.handleAgentEscape("tab");
+    else ctx.runtime.cancelAgentTurnTimer("tab", action);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt });
+    expect(signal).not.toHaveBeenCalled();
+    ctx.setScreen(idle);
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    ctx.runtime.checkClaudeTurnState();
+    expect(signal).toHaveBeenCalledOnce();
+    expect(signal).toHaveBeenCalledWith("pty", { state: "done", startedAt, preview: "最终回复" });
+    if (action === "context-menu") expect(ctx.histories.current.tab).toEqual([]);
+  });
+
+  it.each(["working", "idle"] as const)("Esc 后短暂切换到 %s 又继续工作，仍收到正常完成回信", async state => {
+    const ctx = createRuntime("claude");
+    const { signal } = ctx.bindings.window.host.aiControl;
+    ctx.setProgramStatus("working");
+    ctx.runtime.handleAgentEscape("tab");
+    ctx.setProgramStatus(state);
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.setProgramStatus("working");
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(signal).not.toHaveBeenCalled();
+    ctx.setProgramStatus("done", "最终回复");
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(signal).toHaveBeenCalledOnce();
+    expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview: "最终回复" }));
+  });
+
+  it("Esc 后引擎确认稳定空闲才上报一次中断", async () => {
+    const ctx = createRuntime("claude");
+    const { signal } = ctx.bindings.window.host.aiControl;
+    ctx.setProgramStatus("working");
+    ctx.runtime.handleAgentEscape("tab");
+    ctx.setProgramStatus("idle");
+    ctx.runtime.checkClaudeTurnState();
+    expect(signal).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    ctx.runtime.checkClaudeTurnState();
+    expect(signal).toHaveBeenCalledOnce();
+    expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "interrupted" }));
+  });
+
+  it("真实中断或终端退出后清理旧候选，旧画面不触发通知或重启", async () => {
     for (const action of ["interruptAgentTurnTimer", "cancelAgentTurnTimer"]) {
       const ctx = createRuntime("claude");
       ctx.runtime.handleAgentCompletion("tab", "旧候选", "external");
-      ctx.runtime[action]("tab", "manual");
+      ctx.runtime[action]("tab", "pty-exit");
       ctx.setScreen(idle);
       ctx.runtime.checkClaudeTurnState();
       await vi.advanceTimersByTimeAsync(3000);
@@ -1228,7 +1284,13 @@ describe("Codex 报错处理实际调用链", () => {
       expect(renderToStaticMarkup(bar)).toContain("terminal:timerStatusPaused 3s");
       expect(ctx.timers.current.tab.startedAt).toBe(startedAt);
       clickMenu("terminal:continueTimer", 1);
-      expect(ctx.timers.current.tab).toBeUndefined();
+      expect(ctx.timers.current.tab).toMatchObject({ timerHidden: true, startedAt, status: "working" });
+      Object.assign(ctx.bindings.agentTurnTimerByTab, ctx.timers.current);
+      expect(renderToStaticMarkup(ctx.runtime.renderAgentTurnStatusBar(ctx.tabs.current.project[0], null, ""))).toContain("terminal:startTimer");
+      ctx.runtime.resumeAgentTurnTimer("tab");
+      expect(ctx.timers.current.tab).toMatchObject({ timerHidden: false, startedAt });
+      expect(ctx.runtime.resolveAgentTurnElapsedMs(ctx.timers.current.tab)).toBe(0);
+      expect(ctx.bindings.window.host.aiControl.signal).not.toHaveBeenCalled();
       expect(ctx.histories.current.tab).toBeUndefined();
       expect(ctx.send).not.toHaveBeenCalled();
       expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
