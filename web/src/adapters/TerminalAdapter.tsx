@@ -1319,7 +1319,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
    * 只测量当前宿主 DOM 对应的候选行列，不提交到 xterm。
    */
   function measureTerminalResize(): { cols: number; rows: number } {
-    if (!term || !fitAddon || !container) return { cols: 0, rows: 0 };
+    if (!term || !fitAddon || !container?.isConnected) return { cols: 0, rows: 0 };
     const proposed = proposeTerminalFitSize();
     const size = proposed || { cols: term.cols, rows: term.rows };
     try {
@@ -2804,10 +2804,9 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             if (build >= 21376) {
               try {
                 (term as any).options = { windowsPty: { backend: 'conpty', buildNumber: build } } as any;
-                // 再次 fit 触发一次 buffer.resize，从而对历史缓冲区执行 reflow
+                // 后台标签还没挂到页面时，直接 fit 会把 80 列误算为 11 列，打乱输入框。
                 requestAnimationFrame(() => {
-                  try { fitAddon?.fit(); term?.refresh(0, (term as any)?.rows - 1); syncViewportHeight("win.reflow"); } catch {}
-                  touchViewportBottomFollow("win.reflow");
+                  if (container?.isConnected) fitAndPin(true);
                 });
               } catch {}
             } else {

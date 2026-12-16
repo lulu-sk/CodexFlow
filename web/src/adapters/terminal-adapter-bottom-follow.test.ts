@@ -168,6 +168,7 @@ vi.mock("@/i18n/setup", () => ({
 }));
 
 import { createTerminalAdapter, type TerminalAdapterAPI } from "./TerminalAdapter";
+import { FitAddon } from "@xterm/addon-fit";
 
 describe("TerminalAdapter（持续底部跟随）", () => {
   beforeEach(() => {
@@ -183,6 +184,18 @@ describe("TerminalAdapter（持续底部跟随）", () => {
     document.body.replaceChildren();
     vi.unstubAllGlobals();
     vi.useRealTimers();
+  });
+
+  it("Windows 返回系统版本时，尚未挂载到页面的后台会话保留初始列宽", async () => {
+    vi.stubGlobal("host", { utils: { getWindowsInfo: async () => ({ platform: "win32", buildNumber: 22621 }) } });
+    const adapter = createTerminalAdapter();
+    try {
+      adapter.mount(document.createElement("div"));
+      const fit = vi.mocked(FitAddon).mock.results.at(-1)!.value;
+      await vi.advanceTimersByTimeAsync(20);
+      expect(adapter.measureResize?.()).toEqual({ cols: 0, rows: 0 });
+      expect(fit.fit).not.toHaveBeenCalled();
+    } finally { adapter.dispose(); }
   });
 
   /**
