@@ -34,6 +34,8 @@ it("不在普通消息和原生命令上附加提示", () => {
   expect(needsControlHint("gemini", "新开 3 个工作区")).toBe(true);
   expect(needsControlHint("gemini", "开个 Claude")).toBe(true);
   expect(needsControlHint("gemini", "你跟claude说BACC")).toBe(true);
+  expect(needsControlHint("gemini", "让1号跟2号说话")).toBe(true);
+  expect(needsControlHint("antigravity", "告诉 #2 先等一下")).toBe(true);
   expect(needsControlHint("antigravity", "问问 Codex 明天吃啥")).toBe(true);
   expect(needsControlHint("gemini", "BACC")).toBe(false);
   expect(needsControlHint("gemini", "新建工作空间")).toBe(true);
@@ -60,7 +62,9 @@ it("同名项目必须给完整目录，Linux 路径区分大小写，禁止按�
 });
 
 it("跨窗口序号可能重复，不能默认选第一个窗口或回退到活动标签", () => {
-  const tabs = ["main", "other"].map(windowId => ({ windowId, index: 3, tabId: windowId, provider: "codex" as const, name: "demo", admin: false }));
+  const tabs = ["main", "other"].map((windowId, i) => ({ windowId, tabNumber: i + 1, index: 3, tabId: windowId, provider: "codex" as const, name: "demo", admin: false }));
+  expect(resolveControlTab(tabs, { op: "watch", tabNumber: 2 })).toBe(tabs[1]);
+  expect(() => resolveControlTab(tabs, { op: "watch", tabNumber: 2, windowId: "main" })).toThrow("unique");
   expect(() => resolveControlTab(tabs, { op: "watch", index: 3 })).toThrow("unique");
   expect(resolveControlTab(tabs, { op: "watch", index: 3, windowId: "other" })).toBe(tabs[1]);
   expect(() => resolveControlTab(tabs, { op: "watch", index: 4 })).toThrow("unique");

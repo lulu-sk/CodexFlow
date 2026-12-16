@@ -235,6 +235,14 @@ describe("跨终端联动", () => {
 
   it("明确指定目标和回传策略，不能从命令行伪造内部投递、提权参数或终端按键", () => {
     expect(parseControl(["send", '{"index":3,"dir":"示例","text":"检查"}'])).toMatchObject({ index: 3, onComplete: "none" });
+    expect(parseControl(["send", '{"tabNumber":2,"text":"检查"}'])).toMatchObject({ tabNumber: 2 });
+    for (const op of ["watch", "latest"]) {
+      expect(parseControl([op, '{"tabNumber":2}'])).toMatchObject({ tabNumber: 2 });
+      for (const tabNumber of [0, -1, 1.5, "2", null, Number.MAX_SAFE_INTEGER + 1])
+        expect(() => parseControl([op, JSON.stringify({ tabNumber })])).toThrow();
+      for (const field of [{ tabId: "b" }, { index: 2 }, { name: "B" }])
+        expect(() => parseControl([op, JSON.stringify({ tabNumber: 2, ...field })])).toThrow();
+    }
     expect(parseControl(["watch", '{"tabId":"x"}'])).toMatchObject({ onComplete: "notify" });
     expect(parseControl(["terminal", '{"admin":true}'])).toMatchObject({ admin: true });
     for (const args of [["deliver"], ["signal"], ["terminal", '{"admin":true,"command":"test"}'], ["session", '{"admin":"true"}'],
@@ -671,6 +679,8 @@ describe("应用内联动", () => {
     expect(hint).toContain("session with one JSON argument");
     expect(hint).toContain("only the exact message");
     expect(hint).toContain("never adding IDs");
+    expect(hint).toContain("tabNumber=2");
+    expect(hint).toContain("Reuse tabId");
     expect(hint).toContain("刚才那个/刚新开的 means the same existing chat");
     expect(hint).toContain("Omit it for onward delivery");
     expect(hint).toContain("onComplete=reply");

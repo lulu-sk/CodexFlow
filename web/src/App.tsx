@@ -270,6 +270,7 @@ import { getCachedThemeSetting, useThemeController, writeThemeSettingCache, type
 import { applyHiddenProjectChange, createHiddenProjectMatcher, loadHiddenProjects, loadShowHiddenProjects, reconcileHiddenProjects, saveHiddenProjects, saveShowHiddenProjects } from "@/lib/projects-hidden";
 import { mergeDirTreeRootOrder } from "@/lib/dir-tree-dnd";
 import {
+  allocateTabNumber,
   loadConsoleSession,
   saveConsoleSession,
   type PersistedConsoleTab,
@@ -1836,6 +1837,7 @@ export default function CodexFlowManagerUI() {
       if (!Array.isArray(list) || list.length === 0) continue;
       out[projectId] = list.map((tab) => ({
         id: tab.id,
+        tabNumber: tab.tabNumber,
         name: tab.name,
         nameSource: tab.nameSource,
         kind: tab.kind === "git" ? "git" : "terminal",
@@ -2280,6 +2282,7 @@ export default function CodexFlowManagerUI() {
         for (const [projectId, list] of Object.entries(nextSnapshot.tabsByProject || {})) {
           nextTabsByProject[projectId] = (list || []).map((tab) => ({
             id: tab.id,
+            tabNumber: tab.tabNumber,
             name: tab.name,
             nameSource: tab.nameSource,
             kind: tab.kind === "git" ? "git" : "terminal",
@@ -2336,6 +2339,7 @@ export default function CodexFlowManagerUI() {
           for (const [projectId, list] of Object.entries(latestSnapshot.tabsByProject || {})) {
             nextTabsByProject[projectId] = (list || []).map((tab) => ({
               id: tab.id,
+              tabNumber: tab.tabNumber,
               name: tab.name,
               nameSource: tab.nameSource,
               kind: tab.kind === "git" ? "git" : "terminal",
@@ -9665,6 +9669,7 @@ export default function CodexFlowManagerUI() {
     const tabName = buildConsoleTabNameForEnv(env, project.id);
     const tab: ConsoleTab = {
       id: uid(),
+      tabNumber: await allocateTabNumber(project.id),
       name: String(tabName),
       admin,
       launchModel,
@@ -9823,10 +9828,11 @@ export default function CodexFlowManagerUI() {
   /**
    * 为指定项目打开（或激活）Git 工作台标签。
    */
-  const openGitWorkbenchTabForProjectId = useCallback((projectId: string): void => {
+  const openGitWorkbenchTabForProjectId = useCallback(async (projectId: string) => {
     const id = String(projectId || "").trim();
     if (!id) return;
     preloadGitWorkbenchModule();
+    const tabNumber = tabsByProjectRef.current[id]?.some(tab => tab.kind === "git") ? undefined : await allocateTabNumber(id);
     const currentTabsByProject = tabsByProjectRef.current;
     const projectTabs = currentTabsByProject[id] || [];
     const existing = projectTabs.find((tab) => tab.kind === "git" && isTabOwnedByWindow(tab, currentWindowId));
@@ -9872,6 +9878,7 @@ export default function CodexFlowManagerUI() {
     if (isDetachedTabWindow && detachedOwnedGitEntry) {
       const moved = moveTabBetweenProjects(currentTabsByProject, detachedOwnedGitEntry.tab.id, id);
       if (moved.changed) {
+        moved.nextTabsByProject[id][0] = { ...detachedOwnedGitEntry.tab, tabNumber };
         tabsByProjectRef.current = moved.nextTabsByProject;
         registerTabProject(detachedOwnedGitEntry.tab.id, id);
         setTabsByProject(moved.nextTabsByProject);
@@ -9897,6 +9904,7 @@ export default function CodexFlowManagerUI() {
     }
     const tab: ConsoleTab = {
       id: uid(),
+      tabNumber,
       name: String(t("git:workbench.misc.bottomTabs.git", "Git")),
       kind: "git",
       providerId: "git",
@@ -9938,7 +9946,7 @@ export default function CodexFlowManagerUI() {
     unhideProject(target);
     try { suppressAutoSelectRef.current = true; } catch {}
     setSelectedProjectId(target.id);
-    openGitWorkbenchTabForProjectId(target.id);
+    await openGitWorkbenchTabForProjectId(target.id);
     if (options?.publishRequest === false) return true;
     publishGitWorkbenchHostRequest(createGitWorkbenchHostRequest(
       isGitWorkbenchCommitLikeActionId(payload?.actionId)
@@ -10078,6 +10086,7 @@ export default function CodexFlowManagerUI() {
 
     if (!isBuiltInSessionProviderId(activeProviderId))
       void recordCustomProviderDirIfNeeded(target, activeProviderId);
+    tab.tabNumber = await allocateTabNumber(target.id);
     registerTabProject(tab.id, target.id);
     setTabsByProject((m) => ({ ...m, [target.id]: [...(m[target.id] || []), tab] }));
     setActiveTab(tab.id, { focusMode: "immediate", allowDuringRename: true, delay: 0 });
@@ -11936,6 +11945,7 @@ export default function CodexFlowManagerUI() {
       void recordCustomProviderDirIfNeeded(project, providerId);
     }
 
+    tab.tabNumber = await allocateTabNumber(project.id);
     registerTabProject(tab.id, project.id);
     setTabsByProject((m) => ({ ...m, [project.id]: [...(m[project.id] || []), tab] }));
 
@@ -13735,7 +13745,7 @@ export default function CodexFlowManagerUI() {
       const startedAt = action.op === "interrupt" ? info.startedAt : undefined;
       if (action.op === "interrupt" && !startedAt) throw new Error("No active turn");
       const label = [getDirNodeLabel(target), selected.name, selected.provider, selected.admin && t("terminal:admin")].filter(Boolean).join(" · ");
-      const message = [sourceLabel + " → " + label, target.winPath || target.wslPath, selected.windowId + " #" + selected.index,
+      const message = [sourceLabel + " → " + label, target.winPath || target.wslPath, selected.tabNumber ? selected.windowId + " #" + selected.tabNumber : selected.windowId,
         action.op === "send" && action.text, action.op === "rename" && action.name,
         (action.op === "watch" || action.op === "send") && subscriptionNotice(action, info.input)].filter(Boolean).join("\n");
       const reusedConsent = approvedTabs?.includes(selected.tabId);
@@ -15170,7 +15180,7 @@ export default function CodexFlowManagerUI() {
               <>
                 <div className="flex min-w-0 flex-[0_1_auto] items-center gap-1.5 overflow-visible">
                   {GitWorkbenchTabButton}
-            {tabs.map((tab, index) => {
+            {tabs.map((tab) => {
               const pendingCount = pendingCompletions[tab.id] ?? 0;
               const hasPending = pendingCount > 0;
               const isWorking = agentTurnTimerByTab[tab.id]?.status === "working";
@@ -15208,13 +15218,13 @@ export default function CodexFlowManagerUI() {
                 >
                   <TabsTrigger
                     value={tab.id}
-                    title={editingTabId === tab.id ? undefined : aiControl ? (index + 1) + " · " + tab.name : tab.name}
+                    title={editingTabId === tab.id ? undefined : aiControl && tab.tabNumber ? tab.tabNumber + " · " + tab.name : tab.name}
                     compact
                     className="flex-1 min-w-0 items-center gap-[7px] pl-[9px] pr-3 transition-colors data-[state=active]:pr-[26px] data-[state=active]:text-[var(--cf-text-primary)]"
                     onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); startEditTab(tab.id, tab.name); }}
                     onContextMenu={(e) => openTabContextMenu(e, tab.id, "tab-trigger")}
                   >
-                    {aiControl && <span className="-mr-[3px] shrink-0 text-[10px] tabular-nums text-[var(--cf-text-secondary)]">{index + 1}</span>}
+                    {aiControl && tab.tabNumber && <span className="-mr-[3px] shrink-0 text-[10px] tabular-nums text-[var(--cf-text-secondary)]">{tab.tabNumber}</span>}
                     {isGitTab ? (
                       <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
                     ) : providerIconSrc ? (
@@ -15822,6 +15832,8 @@ export default function CodexFlowManagerUI() {
             tab.nameSource = "history";
           }
           if (tab.historySessionId) agentSessionIdByTabRef.current[tab.id] = tab.historySessionId;
+          // 部分引擎缺少恢复标识时会打开最近的对话，不能让它领回旧号。
+          tab.tabNumber = await allocateTabNumber(targetProject.id, sessionId || session.resumeId ? tab : undefined);
           registerTabProject(tab.id, targetProject.id);
           setTabsByProject((m) => ({ ...m, [targetProject.id]: [...(m[targetProject.id] || []), tab] }));
           setActiveTab(tab.id, { projectId: targetProject.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
@@ -20546,6 +20558,7 @@ function serializeConsoleTabsByProject(
     if (!Array.isArray(list) || list.length === 0) continue;
     compactTabsByProject[projectId] = list.map((tab) => ({
       id: tab.id,
+      tabNumber: tab.tabNumber,
       name: tab.name,
       nameSource: tab.nameSource,
       kind: tab.kind === "git" ? "git" : "terminal",

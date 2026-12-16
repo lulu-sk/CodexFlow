@@ -12,7 +12,7 @@ export type AgentPlan = {
 };
 type Mode = "none" | "notify" | "reply";
 export type CompletionPlan = { onComplete?: Mode; onQuestion?: Mode; onApproval?: Mode; onError?: Mode; followUp?: string; continuous?: boolean };
-type TabTarget = { dir?: string; tabId?: string; index?: number; name?: string; windowId?: string };
+type TabTarget = { dir?: string; tabId?: string; tabNumber?: number; index?: number; name?: string; windowId?: string };
 export type Answer = { requestId: string; decision?: "allow" | "deny"; choice?: number; answers?: (string | string[])[] };
 export type InputKind = "question" | "approval";
 export type SessionInfo = { startedAt?: number; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
@@ -51,12 +51,12 @@ const help = {
   models: "models [codex|claude|gemini|antigravity|grok] lists model IDs and effort levels.",
   session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. Prompts follow AI control settings. Events: help watch.',
   terminal: 'terminal {"admin":true,"dir":"optional absolute path or project name"} Opens an empty local Windows admin shell. Windows may prompt. For an agent use session with admin:true.',
-  tabs: 'tabs {"dir":"absolute path or exact project name"} Omit dir for current project. Index counts ALL visible tabs starting at 1 in each window. Only linked agents are listed. tabId is stable. input: codex-menu, gemini-menu (single choice only, approval alerts only), claude-hook, events-only or none. interrupt indicates support.',
-  send: 'send {"index":3,"text":"...","timing":"now"} Select by tabId, exact name or index. Optional dir, windowId. now submits corrections like Enter without cancelling: Codex can steer, Claude can read between tools, Gemini queues unless steering is enabled, Grok queues. submitted means input sent, not read. idle (default) waits for a separate turn. New event subscriptions (help watch) wait too. Keep existing replies by omitting events. Never resend queued or submitted messages. For long text pipe UTF-8 JSON to send - or session -.',
-  latest: 'latest {"tabId":"ID"} or dir + index or exact name. Last successful reply, null if unavailable. Separate from the active turn. No subscription required.',
+  tabs: 'tabs {"dir":"absolute path or exact project name"} Omit dir for current project. tabNumber is the fixed displayed number across windows of a project (2号 = tabNumber 2). index counts ALL visible tabs from the left starting at 1 per window. Only linked agents are listed. Reuse tabId for follow-ups. Never substitute a missing target. input: codex-menu, gemini-menu (single choice only, approval alerts only), claude-hook, events-only or none. interrupt indicates support.',
+  send: 'send {"tabNumber":3,"text":"...","timing":"now"} Select by tabId, fixed tabNumber, exact name or explicit position (index). Optional dir, windowId. now submits corrections like Enter without cancelling: Codex can steer, Claude can read between tools, Gemini queues unless steering is enabled, Grok queues. submitted means input sent, not read. idle (default) waits for a separate turn. New event subscriptions (help watch) wait too. Keep existing replies by omitting events. Never resend queued or submitted messages. For long text pipe UTF-8 JSON to send - or session -.',
+  latest: 'latest {"tabId":"ID"} or fixed tabNumber, exact name or explicit position (index). Optional dir, windowId. Last successful reply, null if unavailable. Separate from the active turn. No subscription required.',
   rename: 'rename {"tabId":"ID","name":"New label"} changes a live tab label only.',
   close: 'close {"tabId":"ID"} closes another live session. Active turns and drafts require review in the target window.',
-  watch: 'watch {"tabId":"ID"} or dir + index or exact name (optional windowId), also for send. One current or next main turn. Optional fields on watch/send/session/workspace items: onComplete, onQuestion, onApproval, onError, each none|notify (user)|reply (event data to caller when idle). Bare watch defaults to completion notification. Errors notify on completion watches by default. continuous:true spans turns until cancel, source failure/interruption, disconnect or disable. Continuous reply permission includes plain sends to this same agent. followUp is optional text for completion reply only. events-only forwards alerts without answers. Only live requestId prompts accept answers.',
+  watch: 'watch {"tabId":"ID"} or fixed tabNumber, exact name or explicit position (index), optional dir and windowId, also for send. One current or next main turn. Optional fields on watch/send/session/workspace items: onComplete, onQuestion, onApproval, onError, each none|notify (user)|reply (event data to caller when idle). Bare watch defaults to completion notification. Errors notify on completion watches by default. continuous:true spans turns until cancel, source failure/interruption, disconnect or disable. Continuous reply permission includes plain sends to this same agent. followUp is optional text for completion reply only. events-only forwards alerts without answers. Only live requestId prompts accept answers.',
   answer: 'answer {"requestId":"ID","choice":2} for a numbered Codex or Gemini question, {"requestId":"ID","answers":["label",["A","B"]]} for Claude in question order (text or multiple labels), or {"requestId":"ID","decision":"allow"} (allow once or deny) for approval. Only the subscribed caller can use a live requestId once.',
   cancel: 'cancel {"tabId":"ID"} removes your subscription and pending replies for this tab. Does not stop the task.',
   interrupt: 'interrupt {"tabId":"ID"} requests interruption of the active turn. Does not close the tab.',
@@ -190,13 +190,15 @@ export function parseControl(args: unknown): ControlAction | string {
     return { op, dir, admin: true };
   }
   if (op === "send" || op === "watch" || op === "latest") {
-    const data = fields(body, ["dir", "tabId", "index", "name", "windowId", ...(op === "latest" ? [] : eventFields), ...(op === "send" ? ["text", "timing"] : [])]);
+    const data = fields(body, ["dir", "tabId", "tabNumber", "index", "name", "windowId", ...(op === "latest" ? [] : eventFields), ...(op === "send" ? ["text", "timing"] : [])]);
     const tabId = str(data.tabId, "tabId");
     const name = str(data.name, "name");
-    const index = data.index;
-    if ([tabId, name, index].filter(item => item !== undefined).length !== 1 || (index !== undefined && (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1)))
-      throw new Error("Specify tabId, exact name or a 1-based index");
-    const target = { tabId, name, index: index as number | undefined, dir: str(data.dir, "dir", 1024), windowId: str(data.windowId, "windowId") };
+    const { tabNumber, index } = data;
+    if ([tabId, name, tabNumber, index].filter(item => item !== undefined).length !== 1
+      || [tabNumber, index].some(n => n !== undefined && (typeof n !== "number" || !Number.isSafeInteger(n) || n < 1)))
+      throw new Error("Specify one of tabId, exact name, positive tabNumber or 1-based index");
+    const target = { tabId, name, tabNumber: tabNumber as number | undefined, index: index as number | undefined,
+      dir: str(data.dir, "dir", 1024), windowId: str(data.windowId, "windowId") };
     if (op === "latest") return { op, ...target };
     if (op === "watch") return { op, ...target, ...completion(data, true) };
     const text = message(data.text);
