@@ -94,8 +94,8 @@ export function createHistoryFavoritesController(
   void ready.catch(onError);
   let queue: Promise<void> = ready.catch(() => {});
 
-  /** 依据最新可见状态切换收藏，立即反馈，并按点击顺序写入主进程。 */
-  async function toggle(target: HistoryFavoriteTarget | null | undefined): Promise<void> {
+  /** 单条按最新状态切换，批量按指定状态保存，跳过已符合目标的会话。 */
+  async function toggle(target: HistoryFavoriteTarget | null | undefined, favorite?: boolean): Promise<void> {
     const filePath = String(target?.filePath || "").trim();
     if (!target || !filePath) return;
     try {
@@ -103,7 +103,9 @@ export function createHistoryFavoritesController(
     } catch {
       return;
     }
-    const change = { target: { ...target, filePath }, favorite: !createHistoryFavoriteMatcher(visible)(target) };
+    const current = createHistoryFavoriteMatcher(visible)(target);
+    if (current === favorite) return;
+    const change = { target: { ...target, filePath }, favorite: !current };
     pending.push(change);
     publish();
     queue = queue.then(async () => {

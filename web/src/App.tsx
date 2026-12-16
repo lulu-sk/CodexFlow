@@ -217,7 +217,6 @@ import { canConfirmHistoryDelete, canResumeHistorySession, buildHistorySessionTr
 import { historySessionKey } from "@/features/history/session-key";
 import { HistoryCheck, HistorySelectionBar, useHistorySelection } from "@/features/history/history-selection";
 import { toWSLForInsert } from "@/lib/wsl";
-import { probeWinPathKind, type WinPathProbeResult } from "@/lib/dragDrop";
 import { extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "@/lib/gemini-hash";
 import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "@/lib/gemini-attachments";
 import {
@@ -298,6 +297,7 @@ import {
   restoreRecoveryPathChips,
   saveRendererDraftRecovery,
   serializeRecoveryPathChips,
+  type PathReference,
   type PersistedRecoveryTabInput,
   type PersistedRecoveryWorktreeCreateDraft,
 } from "@/lib/renderer-draft-recovery";
@@ -365,7 +365,6 @@ import {
   clampText,
   DEFAULT_COMPLETION_PREFS,
   HISTORY_TITLE_MAX_CHARS,
-  HISTORY_UNKNOWN_GROUP_KEY,
   INPUT_FULLSCREEN_TRANSITION_MS,
   MAX_OSC_BUFFER_LENGTH,
   MiniIconButton,
@@ -426,6 +425,7 @@ import {
   sumWorktreeProviderCounts,
   timeFromFilename,
   toDirKeyForCache,
+  isLinkedWorktree,
   toLocalDisplayTime,
   toShellLabel,
   toWorktreePromptRelPath,
@@ -10328,44 +10328,46 @@ export default function CodexFlowManagerUI() {
     return parts.join("\n");
   }
 
-  /**
-   * 将指定路径作为输入附件追加到当前普通终端标签页，等价于把该路径拖入输入框。
-   */
-  const referencePathInActiveInput = useCallback(async (args: {
-    path?: string | null;
-    fileNameFallback?: string;
-    noticeTitle?: string;
-  }): Promise<boolean> => {
-    const rawPath = String(args.path || "").trim();
-    if (!rawPath) return false;
+  /** 历史列表和输入框引用共用当前主题的引擎图标和最新的自定义标题。 */
+  function getHistoryDisplay(session: Pick<HistorySession, "id" | "providerId" | "title" | "preview">) {
+    return {
+      label: historySessionLabel(session, historyCustomTitles.get(historyCustomTitleKey(session))),
+      iconSrc: getProviderIconSrc(session.providerId, providerItemById, themeMode),
+    };
+  }
+
+  /** 一次追加整组路径，保留输入草稿，并且只处理一次提示和焦点。 */
+  const referencePathsInActiveInput = useCallback((
+    paths: { path?: string; fileNameFallback: string; reference: PathReference }[], noticeTitle: string,
+  ): boolean => {
+    if (!paths.some(({ path }) => path?.trim())) return false;
     const targetTab = tabs.find((tab) => tab.id === activeTabId && tab.kind !== "git")
       ?? tabs.find((tab) => tab.kind !== "git");
     if (!targetTab) {
       showNotice({
-        title: String(args.noticeTitle || t("history:referenceInSession")),
+        title: noticeTitle,
         message: String(t("history:referenceNoActiveInput")),
       });
       return false;
     }
 
-    let probe: WinPathProbeResult | null = null;
-    try {
-      probe = await probeWinPathKind(rawPath);
-    } catch {}
     const execEnv = getTabExecEnv(targetTab.id, targetTab.providerId);
-    const chip = buildPathChipFromPath({
-      rawPath,
-      probe,
-      runEnv: execEnv.terminal as any,
-      winRoot: selectedProject?.winPath,
-      projectPathStyle,
-      fileNameFallback: args.fileNameFallback || "",
-    });
-    if (!chip) return false;
+    const chips: PathChip[] = [];
+    for (const { path, fileNameFallback, reference } of paths) {
+      const rawPath = path?.trim();
+      if (!rawPath) continue;
+      // 侧栏和历史列表已知文件类型，无需再访问磁盘。
+      const chip = buildPathChipFromPath({
+        rawPath, reference, runEnv: execEnv.terminal as any,
+        winRoot: selectedProject?.winPath, projectPathStyle, fileNameFallback,
+      });
+      if (chip) chips.push(chip);
+    }
+    if (!chips.length) return false;
 
     setChipsByTab((prev) => ({
       ...prev,
-      [targetTab.id]: mergePathChips(prev[targetTab.id] || [], [chip]),
+      [targetTab.id]: mergePathChips(prev[targetTab.id] || [], chips),
     }));
     // 详情跟随标签页。输入区不可见时只追加附件，避免切走正在看的会话。
     if (centerMode === "history" && (resolvedHistoryDetailLayout.mode === "full" || targetTab.id !== activeTabId))
@@ -10383,24 +10385,12 @@ export default function CodexFlowManagerUI() {
   /**
    * 将历史会话文件作为输入附件追加到当前普通终端标签页。
    */
-  const referenceHistorySessionInActiveInput = useCallback(async (session?: HistorySession | null): Promise<boolean> => {
-    return referencePathInActiveInput({
-      path: session?.filePath,
-      fileNameFallback: session?.title || session?.id || "",
-      noticeTitle: String(t("history:referenceInSession")),
-    });
-  }, [referencePathInActiveInput, t]);
-
-  /**
-   * 将项目目录作为输入附件追加到当前普通终端标签页。
-   */
-  const referenceProjectInActiveInput = useCallback(async (project?: Project | null): Promise<boolean> => {
-    return referencePathInActiveInput({
-      path: project?.winPath || project?.wslPath,
-      fileNameFallback: project?.name || project?.id || "",
-      noticeTitle: String(t("projects:ctxReferenceInSession")),
-    });
-  }, [referencePathInActiveInput, t]);
+  const referenceHistorySessionsInActiveInput = useCallback((sessions: HistorySession[]) => {
+    return referencePathsInActiveInput(sessions.map((session) => ({
+      path: session.filePath, fileNameFallback: session.title || session.id,
+      reference: { kind: "history", id: session.id, providerId: session.providerId, title: historySessionLabel(session) || session.filePath || session.id },
+    })), String(t("history:referenceInSession")));
+  }, [referencePathsInActiveInput, t]);
 
   const requestInputFullscreenOpen = useCallback((tabId: string) => {
     if (!tabId) return;
@@ -10956,6 +10946,30 @@ export default function CodexFlowManagerUI() {
     const label = String(dirTreeStore.labelById[id] || "").trim();
     return label || String(p?.name || "");
   }, [dirTreeStore.labelById]);
+
+  /** 列表尚未加载或项目已移除时，保留引用时的类型和名称。 */
+  function getReferenceDisplay(reference: PathReference) {
+    if (reference.kind === "history") return getHistoryDisplay(reference);
+    const project = projectsById.get(reference.id);
+    const git = gitInfoByProjectId[reference.id];
+    return {
+      label: project && dirTreeHydrated ? getDirNodeLabel(project) : reference.title,
+      kind: git ? (isLinkedWorktree(git) ? "worktree" : "project") : reference.kind,
+    } as const;
+  }
+
+  /** 用侧栏备注展示项目或附加工作树，发送仍使用原目录路径。 */
+  const referenceProjectInActiveInput = useCallback((project?: Project | null) => {
+    if (!project) return false;
+    return referencePathsInActiveInput([{
+      path: project.winPath || project.wslPath,
+      fileNameFallback: project.name || project.id,
+      reference: {
+        kind: isLinkedWorktree(gitInfoByProjectId[project.id]) ? "worktree" : "project",
+        id: project.id, title: getDirNodeLabel(project),
+      },
+    }], String(t("projects:ctxReferenceInSession")));
+  }, [getDirNodeLabel, gitInfoByProjectId, referencePathsInActiveInput, t]);
 
   /**
    * 解析“创建 worktree”默认备注基名。
@@ -13841,15 +13855,7 @@ export default function CodexFlowManagerUI() {
         const canDeleteWorktree =
           cached && cached.project && cached.project.id === hoverId
             ? cached.canDeleteWorktree
-            : (() => {
-                const git = gitInfoByProjectId[project.id];
-                const isWorktreeNode = !!git?.isWorktree && !!git?.isRepoRoot;
-                const isMainWorktree =
-                  isWorktreeNode &&
-                  !!git?.mainWorktree &&
-                  toDirKeyForCache(String(git.mainWorktree || "")) === toDirKeyForCache(String(git.dir || ""));
-                return isWorktreeNode && !isMainWorktree;
-              })();
+            : isLinkedWorktree(gitInfoByProjectId[project.id]);
 
         if (key === "h") {
           event.preventDefault();
@@ -14095,9 +14101,7 @@ export default function CodexFlowManagerUI() {
             const branchFull = git?.branch || "";
             const isDetached = !!git?.detached;
             const branch = formatBranchLabel(branchFull);
-            const isMainWorktree = !!git?.isWorktree && !!git?.mainWorktree && toDirKeyForCache(git.mainWorktree) === toDirKeyForCache(git.dir);
-            const isWorktreeNode = !!git?.isWorktree && !!git?.isRepoRoot;
-            const isSecondaryWorktree = isWorktreeNode && !isMainWorktree;
+            const isSecondaryWorktree = isLinkedWorktree(git);
             const selected = p.id === selectedProjectId;
             const canOperateOnDir = exists;
             const canDrag = !query.trim();
@@ -14795,7 +14799,7 @@ export default function CodexFlowManagerUI() {
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
             const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
-              saved={savedInputs}
+              saved={savedInputs} getReferenceDisplay={getReferenceDisplay}
               onDraft={(action) => handleSavedInput(action, selectedProject, tab)} />;
             const inputStatusBar = renderAgentTurnClock(tab, actions, "mb-0.5 px-1");
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
@@ -14890,6 +14894,7 @@ export default function CodexFlowManagerUI() {
                             <PathChipsInput
                               id={"cf-console-input-" + tab.id}
                               history={getInputHistory(tab.id)}
+                              getReferenceDisplay={getReferenceDisplay}
                               placeholder={inputPlaceholder}
                               chips={chipsByTab[tab.id] || []}
                               onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
@@ -14957,6 +14962,7 @@ export default function CodexFlowManagerUI() {
                       <PathChipsInput
                         id={"cf-console-input-" + tab.id}
                         history={getInputHistory(tab.id)}
+                        getReferenceDisplay={getReferenceDisplay}
                         placeholder={inputPlaceholder}
                         chips={chipsByTab[tab.id] || []}
                         onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
@@ -15565,6 +15571,33 @@ export default function CodexFlowManagerUI() {
       if (item) void openHistoryDeleteConfirm(item, null, { selection: items, keyboard });
     });
   const selectingHistory = !!historySelection.selection;
+  // 单条菜单绑定右键行，多选菜单始终跟随当前可见的勾选项。
+  const historyMenuItems = historyCtxMenu.item ? [historyCtxMenu.item] : historySelection.selected;
+  const historyMenuFavorited = historyCtxMenu.show && historyMenuItems.every(isHistoryFavorite);
+  useLayoutEffect(() => {
+    if (historyCtxMenu.show && !historyMenuItems.length)
+      setHistoryCtxMenu((menu) => ({ ...menu, show: false }));
+  }, [historyCtxMenu.show, historyMenuItems.length]);
+
+  /** 逐条转换为系统路径，个别转换失败时保留原路径，最后只写一次剪贴板。 */
+  const copyHistoryPaths = async (items: HistorySession[]) => {
+    const paths: string[] = [];
+    for (const { filePath } of items) {
+      if (!filePath) continue;
+      let path = filePath;
+      try {
+        const result = await window.host.utils.normalizePathForClipboard(filePath);
+        if (result.ok && result.path?.trim()) path = result.path.trim();
+      } catch {}
+      paths.push(path);
+    }
+    if (!paths.length) return;
+    try {
+      const result = await window.host.utils.copyText(paths.join("\n"));
+      if (!result.ok) throw new Error(result.error);
+    } catch { showNotice(String(t("common:worktreeDirectoryUse.copyFailed"))); }
+  };
+
   // 同一会话的回退版本共用编号，只展示一次，也不单独提供整树删除。
   const relatedSessions = useMemo(() => Array.from(new Map(
     confirmDelete.plan?.items.map((item) => [item.id, item]),
@@ -15805,8 +15838,8 @@ export default function CodexFlowManagerUI() {
               const absoluteLabel = anchor ? formatAsLocal(anchor) : timeFromFilename(s.filePath);
               const checked = !!s.filePath && !!historySelection.selection?.paths.has(s.filePath);
               const active = selectingHistory ? checked : selectedHistoryId === s.id;
-              const previewSource = historySessionLabel(s, historyCustomTitles.get(historyCustomTitleKey(s))) || s.filePath || '';
-              const providerIconSrc = getProviderIconSrc(s.providerId, providerItemById, themeMode);
+              const { label, iconSrc: providerIconSrc } = getHistoryDisplay(s);
+              const previewSource = label || s.filePath || '';
               const relativeLabel = describeRelativeAge(anchor, historyNow) || '--';
               const relationship = s.codexRelationship;
               const relationParts = relationship?.kind === "subagent"
@@ -15861,7 +15894,11 @@ export default function CodexFlowManagerUI() {
                     e.preventDefault();
                     setHistoryRenameTarget(s);
                   }}
-                  onContextMenu={(e) => { e.preventDefault(); if (!selectingHistory) setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: s, groupKey: g.key }); }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    historySelection.onRowContextMenu(s);
+                    setHistoryCtxMenu({ show: true, x: e.clientX, y: e.clientY, item: selectingHistory ? null : s, groupKey: g.key });
+                  }}
                   onMouseEnter={() => { hoveredHistoryShortcutRef.current = { item: s, groupKey: g.key }; }}
                   onMouseLeave={() => {
                     const cur = hoveredHistoryShortcutRef.current;
@@ -16192,7 +16229,7 @@ export default function CodexFlowManagerUI() {
         </>
       )}
 
-      {historyCtxMenu.show && (
+      {historyCtxMenu.show && historyMenuItems.length > 0 && (
         <div
           className="fixed inset-0 z-50"
           onClick={() => setHistoryCtxMenu((m) => ({ ...m, show: false }))}
@@ -16203,27 +16240,38 @@ export default function CodexFlowManagerUI() {
             className="absolute z-50 min-w-[160px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple shadow-apple-lg p-1.5 text-sm text-[var(--cf-text-primary)] dark:shadow-apple-dark-lg"
             style={{ left: historyCtxMenu.x, top: historyCtxMenu.y, maxHeight: "calc(100vh - 16px)", overflowY: "auto" }}
             onClick={(e) => e.stopPropagation()}
+            onKeyDown={(e) => {
+              if (!historyCtxMenu.item && e.key === "Delete") return historySelection.onKeyDown(e);
+              if (e.key !== "Escape") return;
+              e.preventDefault();
+              setHistoryCtxMenu((m) => ({ ...m, show: false }));
+              historySidebarScrollRef.current?.focus({ preventScroll: true });
+            }}
           >
-            {historyCtxMenu.item?.filePath ? (
+            {!historyCtxMenu.item && <div className="px-3 py-1 text-xs text-[var(--cf-text-muted)]">
+              {t("history:selectedCount", { count: historyMenuItems.length })}
+            </div>}
+            {historyMenuItems[0].filePath ? (
               <>
-                {canResumeHistorySession(historyCtxMenu.item) && <ResumeActions env={resolveResumeShellLabel(historyCtxMenu.item)} resume={(external, admin) => {
+                {historyCtxMenu.item && canResumeHistorySession(historyCtxMenu.item) && <ResumeActions env={resolveResumeShellLabel(historyCtxMenu.item)} resume={(external, admin) => {
                   setHistoryCtxMenu(m => ({ ...m, show: false }));
                   if (historyCtxMenu.item) void resumeHistory(historyCtxMenu.item, external, admin);
                 }}/>}
                 <button
+                  autoFocus={!historyCtxMenu.item}
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={async () => {
+                  onClick={() => {
+                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
                     try {
-                      await referenceHistorySessionInActiveInput(historyCtxMenu.item);
+                      referenceHistorySessionsInActiveInput(historyMenuItems);
                     } catch (err) {
                       console.warn("reference history session failed", err);
                     }
-                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
                   }}
                 >
                   <FileText className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("history:referenceInSession")}
                 </button>
-                <button
+                {historyCtxMenu.item && <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={() => {
                     setHistoryRenameTarget(historyCtxMenu.item);
@@ -16231,41 +16279,32 @@ export default function CodexFlowManagerUI() {
                   }}
                 >
                   <FilePenLine className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t("history:renameSession")} (F2)
-                </button>
-                <button
-                  className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
-                  onClick={() => {
-                    const it = historyCtxMenu.item;
-                    setHistoryCtxMenu((m) => ({ ...m, show: false }));
-                    void toggleHistoryFavorite(it);
-                  }}
-                >
-                  {isHistoryFavorite(historyCtxMenu.item)
-                    ? <StarOff className="h-4 w-4 text-[var(--cf-text-muted)]" />
-                    : <Star className="h-4 w-4 text-[var(--cf-text-muted)]" />}
-                  {isHistoryFavorite(historyCtxMenu.item) ? t('history:unfavorite') : t('history:favorite')} (F)
-                </button>
-	              </>
-	            ) : null}
+                </button>}
                 <button
                   className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
                   onClick={async () => {
-                    const f = historyCtxMenu.item?.filePath;
-                    if (f) {
-                      let copyText = String(f);
-                      try {
-                        const res: any = await window.host.utils.normalizePathForClipboard(copyText);
-                        const normalized = res && res.ok ? String(res.path || "").trim() : "";
-                        if (normalized) copyText = normalized;
-                      } catch {}
-                      try { await window.host.utils.copyText(copyText); } catch {}
-                    }
                     setHistoryCtxMenu((m) => ({ ...m, show: false }));
+                    for (const item of historyMenuItems)
+                      await toggleHistoryFavorite(item, historyCtxMenu.item ? undefined : !historyMenuFavorited);
                   }}
                 >
+                  {historyMenuFavorited
+                    ? <StarOff className="h-4 w-4 text-[var(--cf-text-muted)]" />
+                    : <Star className="h-4 w-4 text-[var(--cf-text-muted)]" />}
+                  {historyMenuFavorited ? t('history:unfavorite') : t('history:favorite')}{historyCtxMenu.item && " (F)"}
+                </button>
+              </>
+            ) : null}
+            <button
+              className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
+              onClick={() => {
+                setHistoryCtxMenu((m) => ({ ...m, show: false }));
+                void copyHistoryPaths(historyMenuItems);
+              }}
+            >
               <CopyIcon className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:copyPath')}
             </button>
-            <button
+            {historyCtxMenu.item && <button
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
               onClick={async () => {
                 const f = historyCtxMenu.item?.filePath;
@@ -16279,8 +16318,8 @@ export default function CodexFlowManagerUI() {
               }}
             >
               <FolderOpen className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:openContaining')}
-            </button>
-            <button
+            </button>}
+            {historyCtxMenu.item && <button
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast"
               onClick={async () => {
                 const f = historyCtxMenu.item?.filePath;
@@ -16294,17 +16333,18 @@ export default function CodexFlowManagerUI() {
               }}
             >
               <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" /> {t('history:openWithDefault')}
-            </button>
+            </button>}
             <button
               className="flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-red)] rounded-apple-sm hover:bg-[var(--cf-red-light)] transition-all duration-apple-fast"
               onClick={() => {
                 const it = historyCtxMenu.item;
-                const key = historyCtxMenu.groupKey || (it ? historyTimelineGroupKey(it, new Date()) : HISTORY_UNKNOWN_GROUP_KEY);
-                if (!it?.filePath) { setHistoryCtxMenu((m) => ({ ...m, show: false })); return; }
+                if (!it) return historySelection.remove();
+                const key = historyCtxMenu.groupKey || historyTimelineGroupKey(it, new Date());
+                if (!it.filePath) { setHistoryCtxMenu((m) => ({ ...m, show: false })); return; }
                 openHistoryDeleteConfirm(it, key);
               }}
             >
-              <Trash2 className="h-4 w-4" /> {t('history:deleteToTrash')} (DEL)
+              <Trash2 className="h-4 w-4" /> {historyCtxMenu.item ? t('history:deleteToTrash') : t('history:deleteSelected')} (DEL)
             </button>
           </div>
         </div>
@@ -16346,9 +16386,9 @@ export default function CodexFlowManagerUI() {
                 key="reference-in-session"
                 disabled={!proj || !dirExists}
                 className={`flex w-full items-center gap-2 px-3 py-1.5 text-left text-[var(--cf-text-primary)] rounded-apple-sm hover:bg-[var(--cf-surface-hover)] transition-all duration-apple-fast ${dirRequiredBtnCls}`}
-                onClick={async () => {
+                onClick={() => {
                   try {
-                    await referenceProjectInActiveInput(proj);
+                    referenceProjectInActiveInput(proj);
                   } catch (err) {
                     console.warn("reference project failed", err);
                   }
@@ -16478,8 +16518,7 @@ export default function CodexFlowManagerUI() {
             if (proj && projectsScanned && canRemoveProjectEntry(proj)) {
               const hasOpenTabs = !!tabsByProject[proj.id]?.length;
               // 附加工作树的 D 键仍用于打开工作树删除对话框。
-              const hasWorktreeDeleteShortcut = !!projGit?.isWorktree && !!projGit.isRepoRoot &&
-                (!projGit.mainWorktree || toDirKeyForCache(projGit.mainWorktree) !== toDirKeyForCache(projGit.dir));
+                const hasWorktreeDeleteShortcut = isLinkedWorktree(projGit);
               menuItems.push(
                 <button
                   key="remove-dir-record"
@@ -17160,7 +17199,7 @@ export default function CodexFlowManagerUI() {
             };
 
             const promptActions = <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft}
-              saved={savedInputs} onDraft={(action) => handleSavedInput(action, repo)} />;
+              saved={savedInputs} getReferenceDisplay={getReferenceDisplay} onDraft={(action) => handleSavedInput(action, repo)} />;
 
             const setMultiCount = (pid: GitWorktreeProviderId, nextValue: number) => {
               const v = Math.max(0, Math.min(8, Math.floor(Number(nextValue) || 0)));
@@ -17569,6 +17608,7 @@ export default function CodexFlowManagerUI() {
                       multiline
                       onSubmitShortcut={() => { void submit(); }}
                       chips={worktreeCreateDialog.promptChips}
+                      getReferenceDisplay={getReferenceDisplay}
                       onChipsChange={(next) => setDialog({ promptChips: next })}
                       draft={worktreeCreateDialog.promptDraft}
                       onDraftChange={(v) => setDialog({ promptDraft: v })}
@@ -17654,6 +17694,7 @@ export default function CodexFlowManagerUI() {
                             multiline
                             onSubmitShortcut={() => { void submit(); }}
                             chips={worktreeCreateDialog.promptChips}
+                            getReferenceDisplay={getReferenceDisplay}
                             onChipsChange={(next) => setDialog({ promptChips: next })}
                             draft={worktreeCreateDialog.promptDraft}
                             onDraftChange={(v) => setDialog({ promptDraft: v })}

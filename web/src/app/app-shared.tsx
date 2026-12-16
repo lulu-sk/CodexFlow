@@ -1495,6 +1495,12 @@ function buildAutoCommitMessage(source: "user" | "agent", text: string): string 
   return `auto(${label}): ${body}`.trim();
 }
 
+/** 只有主仓以外的工作树根目录才按附加工作树展示。 */
+function isLinkedWorktree(git?: GitDirInfo): boolean {
+  return !!git?.isWorktree && git.isRepoRoot &&
+    (!git.mainWorktree || toDirKeyForCache(git.mainWorktree) !== toDirKeyForCache(git.dir));
+}
+
 /**
  * 将 Windows/本地路径转为用于缓存/字典的 Key（Windows 下大小写不敏感）。
  */
@@ -2282,6 +2288,7 @@ export {
   parseRecycleStashes,
   buildAutoCommitMessage,
   toDirKeyForCache,
+  isLinkedWorktree,
   toShellLabel,
   normalizeTerminalMode,
   isWindowsLike,

@@ -437,6 +437,34 @@ describe("PathChipsInput（复制名称按钮）", () => {
     cleanup = null;
   });
 
+  it("同一路径追加历史引用后只显示一份引擎图标和标题，悬停保留文件路径", async () => {
+    const file = createPathChip({ fileName: "item.jsonl", wslPath: "/history/item.jsonl", chipKind: "file" });
+    const chips = mergePathChips([file], [{ ...file, reference: { kind: "history", id: "item", providerId: "claude", title: "默认标题" } }]);
+    expect(chips).toHaveLength(1);
+    expect(chips[0].fileName).toBe("item.jsonl");
+    expect(file.reference).toBeUndefined();
+    cleanup = await renderPathChipsInput(chips, { runEnv: "wsl", getReferenceDisplay: () => ({ label: "手动命名", iconSrc: "engine.svg" }) });
+    const icon = document.querySelector('img[alt="claude"]');
+    expect(icon?.getAttribute("src")).toBe("engine.svg");
+    expect(icon?.nextElementSibling?.textContent).toBe("手动命名");
+    expect(icon?.parentElement?.title).toBe("手动命名\n/history/item.jsonl");
+  });
+
+  it("同一目录重复拖入仍保留引用，动态显示工作树名称，未加载的项目回退到保存名", async () => {
+    const path = createPathChip({ fileName: "branch", wslPath: "/examples/branch" });
+    const project = buildPathChipFromPath({ rawPath: "/examples/demo.png", runEnv: "wsl",
+      reference: { kind: "project", id: "root", title: "示例工程" } })!;
+    const chips = mergePathChips([path], [project, { ...path, reference: { kind: "project", id: "branch", title: "初始名称" } }, path]);
+    expect(chips).toHaveLength(2);
+    expect(chips[0]).toMatchObject({ id: path.id, fileName: "branch", isDir: true });
+    expect(project.chipKind).toBe("file");
+    cleanup = await renderPathChipsInput(chips, { runEnv: "wsl", getReferenceDisplay: ref =>
+      ref.id === "branch" ? { kind: "worktree", label: "界面调优" } : { label: "" } });
+    expect(document.querySelector(".lucide-git-branch")?.parentElement?.title).toBe("界面调优\n/examples/branch");
+    expect(document.querySelector(".lucide-folder-git2")?.parentElement?.title).toBe("示例工程\n/examples/demo.png");
+    expect(document.querySelectorAll('button[aria-label="common:files.copyFolderName"]')).toHaveLength(2);
+  });
+
   it("文件 Chip 显示带 aria-label 的复制文件名按钮", async () => {
     cleanup = await renderPathChipsInput([
       createPathChip({
