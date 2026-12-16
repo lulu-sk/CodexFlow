@@ -842,6 +842,14 @@ export function readUpdateExecutionOptions(
   return { options, methodResolution };
 }
 
+/** 拉取窗口只需要持久化选项和命令能力，无需构建多仓更新预览。 */
+export async function getPullOptionsSnapshotAsync(runtime: GitUpdateConfigRuntime) {
+  return {
+    options: { pull: loadStoredGitUpdateOptions(runtime).pull },
+    pullCapabilities: await detectGitPullCapabilitiesAsync(runtime, toFsPathAbs(runtime.repoRoot) || runtime.repoRoot),
+  };
+}
+
 /** 补齐更新设置界面使用的 Git 信息和多仓预览。 */
 export async function getUpdateOptionsSnapshotAsync(
   runtime: GitUpdateConfigRuntime,
@@ -879,7 +887,7 @@ export async function getUpdateOptionsSnapshotAsync(
 export async function updateStoredUpdateOptionsAsync(
   runtime: GitUpdateConfigRuntime,
   payload?: any,
-): Promise<{ ok: true; data: GitUpdateOptionsSnapshot } | { ok: false; error: string }> {
+): Promise<{ ok: true; data?: GitUpdateOptionsSnapshot } | { ok: false; error: string }> {
   try {
     const currentOptions = loadStoredGitUpdateOptions(runtime);
     const nextInput = payload?.options && typeof payload.options === "object" ? payload.options : payload;
@@ -894,6 +902,7 @@ export async function updateStoredUpdateOptionsAsync(
       pull: nextPullOptions,
     });
     saveStoredGitUpdateOptions(runtime, nextOptions);
+    if (payload?.pullOnly === true) return { ok: true };
     return {
       ok: true,
       data: await getUpdateOptionsSnapshotAsync(runtime),

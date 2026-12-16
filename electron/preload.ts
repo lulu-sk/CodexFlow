@@ -632,8 +632,8 @@ contextBridge.exposeInMainWorld('host', {
       return await ipcRenderer.invoke("gitFeature.call", args);
     },
     /** Git 长操作过程消息（fetch/update/push 等）。 */
-    onProgress: (handler: (payload: { requestId: number; action: string; repoRoot?: string; message: string; detail?: string; updateSession?: any }) => void) => {
-      const listener = (_: unknown, payload: { requestId: number; action: string; repoRoot?: string; message: string; detail?: string; updateSession?: any }) => handler(payload);
+    onProgress: (handler: NonNullable<import("./git/featureService").GitFeatureActionArgs["emitProgress"]>) => {
+      const listener = (_: unknown, payload: Parameters<typeof handler>[0]) => handler(payload);
       ipcRenderer.on("gitFeature.progress", listener);
       return () => ipcRenderer.removeListener("gitFeature.progress", listener);
     },

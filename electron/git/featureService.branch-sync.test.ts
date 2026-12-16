@@ -55,11 +55,22 @@ describe("featureService branch sync popup", () => {
         await gitAsync(collaborator, ["commit", "-m", "remote ahead"]);
         await gitAsync(collaborator, ["push", "origin", defaultBranch], 60_000);
 
+        const previews: any[] = [];
         const beforeFetch = await dispatchGitFeatureAction({
           action: "branch.popup",
-          payload: { repoPath: root },
+          requestId: 1,
+          payload: { repoPath: root, preview: true },
+          emitProgress: (event) => {
+            if (event.branchPopup) previews.push(structuredClone(event.branchPopup));
+          },
           userDataPath,
         });
+        expect(previews).toHaveLength(1);
+        expect(previews[0].syncPending).toBe(true);
+        expect(beforeFetch.data?.syncPending).toBeUndefined();
+        expect(previews[0].currentBranchSync).toBeUndefined();
+        expect(previews[0].groups.local).toContainEqual(expect.objectContaining({ upstream: `origin/${defaultBranch}` }));
+        expect(previews[0].groups.remote).toContainEqual(expect.objectContaining({ name: `origin/${defaultBranch}` }));
         expect(beforeFetch.ok).toBe(true);
         expect(beforeFetch.data?.currentBranchSync).toEqual(expect.objectContaining({
           upstream: `origin/${defaultBranch}`,
@@ -69,6 +80,7 @@ describe("featureService branch sync popup", () => {
         expect(beforeFetch.data?.currentBranchSync?.tooltip).toContain("存在未获取的传入提交");
         const currentLocalRow = beforeFetch.data?.groups?.local?.find((item: { name: string }) => item.name === defaultBranch);
         expect(currentLocalRow?.sync?.hasUnfetched).toBe(true);
+        expect(beforeFetch.data?.groups.recent[0].sync).toEqual(currentLocalRow?.sync);
 
         const fetchRes = await dispatchGitFeatureAction({
           action: "flow.fetch",
@@ -481,19 +493,15 @@ describe("featureService branch sync popup", () => {
         });
         expect(popupRes.ok).toBe(true);
         expect(popupRes.data?.multiRoot).toBe(true);
-        expect(popupRes.data?.repositories).toEqual(
-          expect.arrayContaining([
-            expect.objectContaining({
-              repoRoot: root,
-              kind: "repository",
-            }),
-            expect.objectContaining({
-              repoRoot: path.join(root, "modules", "lib"),
-              kind: "submodule",
-              rootName: "lib",
-            }),
-          ]),
-        );
+        const submodule = path.join(root, "modules", "lib");
+        expect(popupRes.data?.repositories).toEqual([
+          expect.objectContaining({ repoRoot: root, kind: "repository" }),
+          expect.objectContaining({ repoRoot: submodule, kind: "submodule", rootName: "lib" }),
+        ]);
+        // 只需核实新发现的子模块根目录，主仓已在请求入口解析。
+        const log = await dispatchGitFeatureAction({ action: "console.get", payload: { repoPath: root }, userDataPath });
+        const probes = log.data.items.filter((entry: { command: string }) => /--show-toplevel|symbolic-ref --short/.test(entry.command));
+        expect(probes).toEqual([expect.objectContaining({ cwd: submodule, command: expect.stringContaining("--show-toplevel") })]);
       } finally {
         try { await fsp.rm(root, { recursive: true, force: true }); } catch {}
         try { await fsp.rm(libRepo, { recursive: true, force: true }); } catch {}

@@ -809,7 +809,7 @@ export interface GitWorktreeAPI {
 
 export interface GitFeatureAPI {
   call(args: { action: string; payload?: any; requestId?: number }): Promise<{ ok: boolean; data?: any; error?: string }>;
-  onProgress?(handler: (payload: { requestId: number; action: string; repoRoot?: string; message: string; detail?: string; updateSession?: GitUpdateSessionProgressSnapshot }) => void): () => void;
+  onProgress?(handler: (payload: { requestId: number; action: string; repoRoot?: string; message: string; detail?: string; updateSession?: GitUpdateSessionProgressSnapshot; branchPopup?: unknown }) => void): () => void;
 }
 
 export interface GitWorkbenchAPI {

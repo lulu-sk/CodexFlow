@@ -90,6 +90,7 @@ const SILENT_GIT_ACTIVITY_ACTIONS = new Set<string>([
   "log.availability",
   "log.details.availability",
   "request.cancel",
+  "pull.options.get",
   "update.options.get",
   "update.resetPreview",
   "update.options.set",
@@ -141,7 +142,7 @@ function ensureGitFeatureProgressBridge(): void {
     window.host.gitFeature?.onProgress?.((payload) => {
       const requestId = Math.max(0, Math.floor(Number(payload?.requestId) || 0));
       const action = String(payload?.action || "").trim();
-      if (!requestId || !action) return;
+      if (!requestId || !action || payload.branchPopup) return;
       emitGitFeatureActivity({
         requestId,
         action,
@@ -427,7 +428,7 @@ export function subscribeGitFeatureActivity(listener: GitFeatureActivityListener
 /**
  * 统一调用主进程 Git 功能入口。
  */
-export async function callGitFeatureAsync<T>(action: string, payload?: any): Promise<GitFeatureResponse<T>> {
+export async function callGitFeatureAsync<T>(action: string, payload?: any, onPreview?: (snapshot: T) => void): Promise<GitFeatureResponse<T>> {
   const normalizedAction = String(action || "").trim();
   const requestId = gitFeatureActivitySeq + 1;
   gitFeatureActivitySeq = requestId;
@@ -445,8 +446,18 @@ export async function callGitFeatureAsync<T>(action: string, payload?: any): Pro
       isConsoleAction: consoleAction,
     });
   }
+  let unsubscribe: (() => void) | undefined;
   try {
+    if (onPreview) {
+      unsubscribe = window.host.gitFeature?.onProgress?.((progress) => {
+        if (progress.requestId === requestId && progress.action === normalizedAction && progress.branchPopup
+            && latestGitRequestByKey.get(staleRequestKey) === requestId) onPreview(progress.branchPopup as T);
+      });
+    }
     const res = await window.host.gitFeature?.call({ action: normalizedAction, payload, requestId });
+    if (normalizedAction === "branch.popup" && latestGitRequestByKey.get(staleRequestKey) !== requestId) {
+      throw new Error(STALE_GIT_READ_REQUEST_REASON);
+    }
     const rawResponse = res as GitFeatureResponse<T> | undefined;
     const rawResponseStale = isStaleGitReadRequestError(rawResponse?.error, { allowAbort: !!staleRequestKey });
     const normalizedResponse: GitFeatureResponse<T> = rawResponse
@@ -497,6 +508,8 @@ export async function callGitFeatureAsync<T>(action: string, payload?: any): Pro
       };
     }
     return { ok: false, error: errorText, meta: { requestId } };
+  } finally {
+    unsubscribe?.();
   }
 }
 
@@ -517,8 +530,8 @@ export async function initRepoAsync(dir: string): Promise<GitFeatureResponse> {
 /**
  * 读取分支弹窗数据。
  */
-export async function getBranchPopupAsync(repoPath: string): Promise<GitFeatureResponse<GitBranchPopupSnapshot>> {
-  return await callGitFeatureAsync("branch.popup", { repoPath });
+export async function getBranchPopupAsync(repoPath: string, onPreview?: (snapshot: GitBranchPopupSnapshot) => void): Promise<GitFeatureResponse<GitBranchPopupSnapshot>> {
+  return await callGitFeatureAsync("branch.popup", { repoPath, preview: !!onPreview }, onPreview);
 }
 
 /**
@@ -1068,14 +1081,20 @@ export async function saveUpdateOptionsAsync(
   return await callGitFeatureAsync("update.options.set", { repoPath, options });
 }
 
-/**
- * 单独保存 Pull 对话框持久化选项，复用统一 update options 存储文件而不污染 Update Project 表单提交口径。
- */
+/** 拉取窗口不需要更新项目的范围预览。 */
+export async function getPullOptionsAsync(repoPath: string): Promise<GitFeatureResponse<{
+  options: { pull: GitPullOptions };
+  pullCapabilities: GitUpdateOptionsSnapshot["pullCapabilities"];
+}>> {
+  return await callGitFeatureAsync("pull.options.get", { repoPath });
+}
+
+/** 只保存拉取选项，不重新扫描仓库。 */
 export async function savePullOptionsAsync(
   repoPath: string,
   pull: GitPullOptions,
-): Promise<GitFeatureResponse<GitUpdateOptionsSnapshot>> {
-  return await callGitFeatureAsync("update.options.set", { repoPath, options: { pull } });
+): Promise<GitFeatureResponse> {
+  return await callGitFeatureAsync("update.options.set", { repoPath, options: { pull }, pullOnly: true });
 }
 
 /**

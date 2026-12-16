@@ -7,13 +7,14 @@ import type {
   GitUpdateAggregatedSession,
   GitUpdateRepositoryGraph,
   GitUpdateRepositoryGraphRuntime,
-  GitUpdateRepositoryKind,
   GitUpdateRepositoryNode,
   GitUpdateResultCode,
   GitUpdateRootSessionResult,
   GitUpdateSkipReasonCode,
   GitUpdateSkippedRoot,
 } from "./types";
+
+export type RepositoryRoot = Pick<GitUpdateRepositoryNode, "repoRoot" | "rootName" | "kind" | "parentRepoRoot" | "depth">;
 
 const DISCOVERY_IGNORED_DIR_NAMES = new Set([
   ".git",
@@ -318,7 +319,7 @@ function resolveRootDepth(
 /**
  * 按 IDEA 的依赖顺序稳定排序 roots：父仓优先，同层按路径排序。
  */
-function compareRepositoryNodes(left: GitUpdateRepositoryNode, right: GitUpdateRepositoryNode): number {
+function compareRepositoryNodes(left: RepositoryRoot, right: RepositoryRoot): number {
   if (left.depth !== right.depth) return left.depth - right.depth;
   return toFsPathKey(left.repoRoot).localeCompare(toFsPathKey(right.repoRoot));
 }
@@ -357,19 +358,35 @@ export async function buildRepositoryGraphAsync(
       discoveredRepoRoots: [requestedRepoRoot],
     };
   }
-  const includeNestedRoots = payload?.includeDiscoveredNestedRoots === true || payload?.includeNestedRoots === true;
-  const maxDepth = Math.max(0, Math.min(12, Math.floor(Number(payload?.rootScanMaxDepth) || 8)));
   const seedRoots = await resolveDiscoverySeedRootsAsync(runtime, requestedRepoRoot, payload);
   const skipRootKeys = await resolveRequestedSkipRootKeysAsync(runtime, payload);
-
-  const discoveredRootMap = new Map<string, string>();
-  for (const seedRoot of seedRoots) {
-    const repoRoot = await resolveRepositoryRootFromPathAsync(runtime, seedRoot);
-    const normalizedRoot = toFsPathAbs(repoRoot || seedRoot);
-    const repoKey = toFsPathKey(normalizedRoot);
-    if (!repoKey) continue;
-    discoveredRootMap.set(repoKey, normalizedRoot);
+  const roots = await discoverRepositoryRootsAsync(runtime, seedRoots, payload);
+  const nodes: GitUpdateRepositoryNode[] = [];
+  for (const root of roots) {
+    const headState = await resolveHeadStateAsync(runtime, root.repoRoot);
+    const node: GitUpdateRepositoryNode = {
+      ...root,
+      ...headState,
+      submoduleMode: root.kind === "submodule" ? (headState.detachedHead ? "detached" : "branch") : undefined,
+    };
+    if (skipRootKeys.has(toFsPathKey(root.repoRoot))) {
+      node.requestedSkip = buildSkippedRoot(node, "requested", "已按本次 Update 配置跳过该仓库");
+    }
+    nodes.push(node);
   }
+  return { requestedRepoRoot, roots: nodes, discoveredRepoRoots: nodes.map((node) => node.repoRoot) };
+}
+
+/** 从已解析的根目录发现仓库关系，分支面板自行读取分支和提交，无需重复探测。 */
+export async function discoverRepositoryRootsAsync(
+  runtime: GitUpdateRepositoryGraphRuntime,
+  seedRoots: string[],
+  payload?: any,
+): Promise<RepositoryRoot[]> {
+  const requestedRepoRoot = toFsPathAbs(runtime.repoRoot);
+  const includeNestedRoots = payload?.includeDiscoveredNestedRoots === true || payload?.includeNestedRoots === true;
+  const maxDepth = Math.max(0, Math.min(12, Math.floor(Number(payload?.rootScanMaxDepth) || 8)));
+  const discoveredRootMap = new Map(seedRoots.map((root) => [toFsPathKey(root), root]));
   for (const [repoKey, repoRoot] of await discoverSubmoduleRootsAsync(runtime, seedRoots)) {
     discoveredRootMap.set(repoKey, repoRoot);
   }
@@ -405,34 +422,18 @@ export async function buildRepositoryGraphAsync(
     parentRootByKey.set(repoKey, resolveNearestParentRoot(repoRoot, discoveredRootMap));
   }
 
-  const nodes: GitUpdateRepositoryNode[] = [];
+  const roots: RepositoryRoot[] = [];
   for (const repoRoot of discoveredRootMap.values()) {
     const repoKey = toFsPathKey(repoRoot);
-    const parentRepoRoot = parentRootByKey.get(repoKey);
-    const headState = await resolveHeadStateAsync(runtime, repoRoot);
-    const kind: GitUpdateRepositoryKind = submoduleParentByKey.has(repoKey) ? "submodule" : "repository";
-    const node: GitUpdateRepositoryNode = {
+    roots.push({
       repoRoot,
       rootName: toRootName(repoRoot),
-      kind,
-      submoduleMode: kind === "submodule" ? (headState.detachedHead ? "detached" : "branch") : undefined,
-      parentRepoRoot,
+      kind: submoduleParentByKey.has(repoKey) ? "submodule" : "repository",
+      parentRepoRoot: parentRootByKey.get(repoKey),
       depth: resolveRootDepth(repoRoot, parentRootByKey),
-      detachedHead: headState.detachedHead,
-      headSha: headState.headSha,
-    };
-    if (skipRootKeys.has(repoKey)) {
-      node.requestedSkip = buildSkippedRoot(node, "requested", "已按本次 Update 配置跳过该仓库");
-    }
-    nodes.push(node);
+    });
   }
-  nodes.sort(compareRepositoryNodes);
-
-  return {
-    requestedRepoRoot,
-    roots: nodes,
-    discoveredRepoRoots: nodes.map((node) => node.repoRoot),
-  };
+  return roots.sort(compareRepositoryNodes);
 }
 
 /**

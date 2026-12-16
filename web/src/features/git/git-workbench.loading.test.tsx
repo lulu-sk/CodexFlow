@@ -210,6 +210,36 @@ describe("Git 工作台首次加载", () => {
     }
   });
 
+  it("切窗时首屏未读完，接管后应补读分支，不再卡在禁用的拉取按钮上", async () => {
+    const previousHost = window.host;
+    const repoRoot = "/resume-repo";
+    const tabId = "resume-tab";
+    const snapshot = { version: 1, tabId, repoRoot, repoPath: repoRoot, isRepo: true, capturedAt: Date.now() };
+    const call = vi.fn(async ({ action }: { action: string }) => {
+      if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
+      if (action === "branch.popup") return { ok: true, data: {
+        currentBranch: "main", remotes: [{ name: "origin" }],
+        groups: { local: [], remote: [{ name: "origin/main" }], favorites: [], recent: [] },
+      } };
+      return { ok: false };
+    });
+    window.host = {
+      gitFeature: { call }, utils: {},
+      gitWorkbench: { snapshot: { get: async () => ({ ok: true, snapshot }), put: vi.fn() } },
+    } as unknown as typeof window.host;
+    const host = document.createElement("div");
+    const root = createRoot(host);
+    try {
+      await act(async () => { root.render(<GitWorkbench repoPath={repoRoot} tabId={tabId} active />); });
+      expect(call.mock.calls.filter(([request]) => request.action === "branch.popup")).toHaveLength(1);
+      expect(host.querySelector<HTMLButtonElement>('button[title="拉取远端分支"]')?.disabled).toBe(false);
+    } finally {
+      await act(async () => root.unmount());
+      window.host = previousHost;
+      localStorage.clear();
+    }
+  });
+
   it("切换项目后应立即加载新仓库，并丢弃旧仓库的检测结果", async () => {
     const previousHost = window.host;
     let releaseDetect!: () => void;
@@ -915,13 +945,26 @@ describe("Git 工作台变基拉取", () => {
       theirs: { label: labels.theirs, available: true }, working: { label: labels.working, available: true },
     };
     let pulled = false;
-    const call = vi.fn(async ({ action }: { action: string; payload?: Record<string, unknown> }) => {
+    let finishPull!: () => void;
+    const pullReady = new Promise<void>((resolve) => { finishPull = resolve; });
+    let releaseReads!: () => void;
+    const readsReady = new Promise<void>((resolve) => { releaseReads = resolve; });
+    const listeners = new Set<(event: unknown) => void>();
+    const call = vi.fn(async ({ action, requestId, payload }: { action: string; requestId: number; payload?: Record<string, unknown> }) => {
       if (action === "repo.detect") return { ok: true, data: { isRepo: true, repoRoot, branch: "main" } };
-      if (action === "branch.popup") return { ok: true, data: {
-        repoRoot, selectedRepoRoot: repoRoot, currentBranch: "main",
-        remotes: [{ name: "origin" }],
-        groups: { local: [{ name: "main", upstream: "origin/main" }], remote: [{ name: "origin/main" }], favorites: [], recent: [] },
-      } };
+      if (action === "branch.popup") {
+        const data = {
+          repoRoot, selectedRepoRoot: repoRoot, currentBranch: "main",
+          remotes: [{ name: "origin" }],
+          groups: { local: [{ name: "main", upstream: "origin/main" }], remote: [{ name: "origin/main" }], favorites: [], recent: [] },
+        };
+        if (payload?.preview) {
+          for (const listener of listeners) listener({ action, requestId, branchPopup: data });
+        }
+        await readsReady;
+        return { ok: true, data };
+      }
+      if (action === "status.get" || action === "shelf.list") await readsReady;
       if (action === "status.get") return { ok: true, data: {
         repoRoot, branch: "main", operationState: "normal", ignoredEntries: [],
         entries: pulled && hasConflict ? [{
@@ -931,13 +974,14 @@ describe("Git 工作台变基拉取", () => {
         changeLists: { activeListId: "default", lists: [{ id: "default", name: "Default", isDefault: true }] },
       } };
       if (action === "log.get") return { ok: true, data: { items: [], nextCursor: 0, hasMore: false } };
-      if (action === "update.options.get") return { ok: true, data: {
+      if (action === "pull.options.get") return { ok: true, data: {
         options: { pull: { mode: "rebase", options: [] } },
         pullCapabilities: { noVerify: false },
       } };
       if (action === "update.options.set") return { ok: true };
       if (action === "branch.action") {
         pulled = true;
+        if (!hasConflict) await pullReady;
         return { ok: true, data: {
           method: "rebase", upstream: "origin/main", shouldRefresh: true,
           preservingState: {
@@ -958,7 +1002,12 @@ describe("Git 工作台变基拉取", () => {
       } };
       return { ok: false, error: "测试未提供此数据" };
     });
-    window.host = { gitFeature: { call }, utils: {} } as unknown as typeof window.host;
+    /** 在首轮远端查询结束前推送本地分支信息。 */
+    const onProgress = (listener: (event: unknown) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    };
+    window.host = { gitFeature: { call, onProgress }, utils: {} } as unknown as typeof window.host;
     const host = document.createElement("div");
     document.body.appendChild(host);
     const root = createRoot(host);
@@ -971,7 +1020,23 @@ describe("Git 工作台变基拉取", () => {
       await act(async () => { pull?.click(); });
       const submit = document.querySelector<HTMLButtonElement>('[data-testid="git-pull-submit"]');
       expect(submit?.disabled).toBe(false);
+      expect(call).toHaveBeenCalledWith(expect.objectContaining({
+        action: "pull.options.get", payload: { repoPath: repoRoot },
+      }));
       await act(async () => { submit?.click(); });
+      expect(pulled).toBe(true);
+      await act(async () => { releaseReads(); });
+      if (!hasConflict) {
+        await act(async () => { root.render(<GitWorkbench repoPath={repoRoot} active={false} />); });
+        await act(async () => { finishPull(); });
+        expect(call.mock.calls.filter(([request]) => request.action === "repo.detect")).toHaveLength(1);
+        const pullRequest = call.mock.calls.find(([request]) => request.action === "branch.action")![0];
+        expect(call).not.toHaveBeenCalledWith(expect.objectContaining({
+          action: "request.cancel", payload: expect.objectContaining({ targetRequestId: pullRequest.requestId }),
+        }));
+        await act(async () => { root.render(<GitWorkbench repoPath={repoRoot} active />); });
+        expect(call.mock.calls.filter(([request]) => request.action === "repo.detect")).toHaveLength(2);
+      }
       await act(async () => { await vi.advanceTimersByTimeAsync(300); });
 
       expect(call).toHaveBeenCalledWith(expect.objectContaining({
@@ -995,6 +1060,8 @@ describe("Git 工作台变基拉取", () => {
       expect(notice?.textContent).toContain(hasConflict ? "恢复本地改动时发生冲突" : restoreMessage);
       expect(Array.from(notice?.querySelectorAll("button") || []).some((button) => button.textContent === savedChangesLabel)).toBe(true);
     } finally {
+      releaseReads();
+      finishPull();
       await act(async () => root.unmount());
       host.remove();
       vi.useRealTimers();

@@ -3,7 +3,7 @@ import path from "node:path";
 import { promises as fsp } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import { execGitAsync, type GitExecResult } from "../exec";
-import { getUpdateOptionsSnapshotAsync } from "./config";
+import { getPullOptionsSnapshotAsync, getUpdateOptionsSnapshotAsync, updateStoredUpdateOptionsAsync } from "./config";
 import type { GitUpdateConfigRuntime } from "./types";
 
 type ConfigTestContext = {
@@ -82,6 +82,23 @@ afterEach(async () => {
 });
 
 describe("update config options", () => {
+  it("单独读写拉取选项只探测命令能力，不扫描仓库或更改更新策略", async () => {
+    const ctx = await createConfigTestContextAsync("pull-options");
+    ctx.cleanupPaths.forEach((target) => cleanupQueue.add(target));
+    const runtime = createRuntime(ctx);
+    const commands: string[][] = [];
+    const run = runtime.runGitExecAsync;
+    runtime.runGitExecAsync = async (root, argv, timeout) => {
+      commands.push(argv);
+      return run(root, argv, timeout);
+    };
+    const pull = { mode: "rebase", options: [] };
+    expect(await updateStoredUpdateOptionsAsync(runtime, { options: { pull }, pullOnly: true })).toEqual({ ok: true });
+    expect((await getPullOptionsSnapshotAsync(runtime)).options.pull).toEqual(pull);
+    expect(commands).toEqual([["pull", "-h"]]);
+    expect((await getUpdateOptionsSnapshotAsync(runtime)).options.updateMethod).toBe("merge");
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
   it("首次读取时默认 Update Options 应与 IDEA 一致为 Merge + Shelve", async () => {
     const ctx = await createConfigTestContextAsync("default-merge");
     ctx.cleanupPaths.forEach((target) => cleanupQueue.add(target));
