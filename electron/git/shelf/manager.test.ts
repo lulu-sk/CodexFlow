@@ -103,6 +103,37 @@ afterEach(async () => {
 });
 
 describe("统一搁置平台", () => {
+  it("落盘前拒绝整批含冲突的改动，仍可单独搁置无关文件", async () => {
+    const { repoRoot, userDataPath } = await initRepoAsync("unmerged");
+    const runtime = createShelfRuntime(repoRoot, userDataPath);
+    const manager = new ShelveChangesManager(runtime);
+    const tracked = path.join(repoRoot, "tracked.txt");
+    await gitMustAsync(repoRoot, ["checkout", "-b", "other"]);
+    await fsp.writeFile(tracked, "other\n", "utf8");
+    await gitMustAsync(repoRoot, ["commit", "-am", "other"]);
+    await gitMustAsync(repoRoot, ["checkout", "main"]);
+    await fsp.writeFile(tracked, "main\n", "utf8");
+    await gitMustAsync(repoRoot, ["commit", "-am", "main"]);
+    expect((await gitAsync(repoRoot, ["merge", "other"])).ok).toBe(false);
+    const index = await gitMustAsync(repoRoot, ["ls-files", "-u"]);
+    expect(index).toContain("tracked.txt");
+    const conflicted = await fsp.readFile(tracked, "utf8");
+    const clean = path.join(repoRoot, "safe.txt");
+    await fsp.writeFile(clean, "safe\n", "utf8");
+
+    const system = new VcsShelveChangesSaver(runtime, "system", "system");
+    const manual = new VcsShelveChangesSaver(runtime, "manual");
+    await expect(system.save([repoRoot])).rejects.toThrow(/tracked\.txt.*冲突/);
+    await expect(manual.saveSelection(repoRoot, { selectedPaths: ["safe.txt", "tracked.txt"] })).rejects.toThrow(/tracked\.txt.*冲突/);
+    expect(await manager.listShelvedChangeListsAsync({ includeHidden: true, source: "all" })).toHaveLength(0);
+    expect(await fsp.readFile(clean, "utf8")).toBe("safe\n");
+
+    await manual.saveSelection(repoRoot, { selectedPaths: ["safe.txt"] });
+    expect(manual.getShelvedLists()).toHaveLength(1);
+    expect(await fsp.readFile(tracked, "utf8")).toBe(conflicted);
+    expect(await gitMustAsync(repoRoot, ["ls-files", "-u"])).toBe(index);
+  }, GIT_INTEGRATION_TEST_TIMEOUT_MS);
+
   it("应统一保存 manual 来源的搁置记录，并支持按 source 过滤与恢复", async () => {
     const ctx = await initRepoAsync("manual-flow");
     const runtime = createShelfRuntime(ctx.repoRoot, ctx.userDataPath);

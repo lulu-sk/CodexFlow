@@ -414,6 +414,18 @@ describe("update flow alignment", () => {
         });
         expect(backup.ok, backup.error).toBe(true);
         expect(backup.data?.patch).toContain("+local rewrite");
+
+        // 搁置恢复冲突时没有进行中的合并，重新拉取仍须先检查索引。
+        const unmerged = await gitAsync(ctx.localRepo, ["ls-files", "-u"]);
+        expect(unmerged).toContain("conflict.txt");
+        const retry = await dispatchAsync(ctx.userDataPath, "branch.action", ctx.localRepo, {
+          action: "pullRemote", ref: "origin/main", mode: "rebase", saveChangesPolicy: "shelve",
+        });
+        expect(retry.ok).toBe(false);
+        expect(retry.error).toContain("未解决冲突");
+        expect(retry.data?.unfinishedState).toMatchObject({ stage: "preflight", code: "unmerged-files" });
+        expect(await gitAsync(ctx.localRepo, ["ls-files", "-u"])).toBe(unmerged);
+        expect((await dispatchAsync(ctx.userDataPath, "shelf.list", ctx.localRepo)).data?.items).toEqual(shelves.data?.items);
       } finally {
         await cleanupAsync(ctx.cleanupPaths);
       }

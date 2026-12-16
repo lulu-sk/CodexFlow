@@ -10,7 +10,7 @@ import {
   createSystemShelvedChangeListName,
   type RepoChangeListSnapshot,
 } from "../changelists";
-import { scanWorkingTreeChangesAsync } from "./changeScanner";
+import { scanWorkingTreeChangesAsync, type GitScannedWorkingTreeChange } from "./changeScanner";
 import { ShelveChangesManager } from "./manager";
 import type {
   GitShelfManagerRuntime,
@@ -25,6 +25,12 @@ type RootRollbackPlan = {
   trackedPaths: string[];
   untrackedPaths: string[];
 };
+
+/** 未合并的索引无法保存为普通补丁，在写入第一条搁置前检查本次目标。 */
+function assertShelvableChange(change: GitScannedWorkingTreeChange): void {
+  if (change.conflicted)
+    throw new Error(`文件 ${change.path} 存在未解决的冲突，请先解决冲突再搁置`);
+}
 
 /**
  * 创建搁置记录，按保存的路径清理工作区，并在操作后恢复改动。
@@ -116,6 +122,7 @@ export class VcsShelveChangesSaver {
 
       const rollbackPlan = rollbackPlans.get(repoRoot) || { tracked: new Set<string>(), untracked: new Set<string>() };
       for (const change of changes) {
+        assertShelvableChange(change);
         const listId = changeListManager.areChangeListsEnabled()
           ? (listIdByPath.get(change.path) || defaultList.getId())
           : "__all__";
@@ -241,6 +248,8 @@ export class VcsShelveChangesSaver {
       };
     }
 
+    for (const filePath of targetPaths)
+      assertShelvableChange(changeByPath.get(filePath)!);
     const snapshot = changeListManager.createSnapshot(targetPaths);
     const untrackedPaths = targetPaths.filter((item) => changeByPath.get(item)?.untracked === true);
     const untrackedPathSet = new Set(untrackedPaths);
