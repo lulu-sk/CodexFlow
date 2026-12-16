@@ -1,36 +1,32 @@
 ﻿# Install WSL (Ubuntu) on Windows and set up Codex CLI inside WSL
 
-## 1️⃣ Install WSL (Ubuntu)
+## 1. Choose the Ubuntu distribution
 
-Run the following in **elevated PowerShell / Windows Terminal**:
+Run `wsl -l -v` in Windows PowerShell. If Ubuntu is already installed, note its name and skip to step 2. To install it, run this command in an elevated PowerShell window.
 
 ```powershell
 wsl --install -d Ubuntu
 ```
 
-After installation WSL auto-launches the **Ubuntu** app. Finish the initial username/password setup, then close the Ubuntu window. (If it does not launch, open **Ubuntu** from the Start menu, finish the setup, then close it.)
-📖 [Microsoft Learn][1]
+Open Ubuntu from the Start menu if it doesn't start automatically. Set your Linux username and password. Back in PowerShell, run `wsl -l -v` to check the installed name. See [Microsoft's installation guide][1].
+
+**Install the tool and start the session in the same distribution.** The examples use `Ubuntu`. If your distribution is named `Ubuntu-24.04`, use that name in both the commands and CodexFlow's engine settings.
 
 ---
 
-## 2️⃣ Network proxy scenarios (skip if you don't use a proxy)
+## 2. Configure a proxy (skip to step 3 if unnecessary)
 
-> If your Windows proxy listens on `127.0.0.1/localhost` while WSL stays in **NAT** mode, the proxy is not reachable from WSL. Enabling **mirrored** networking keeps both sides on the same 127.0.0.1 loopback and automatically inherits the proxy variables; otherwise you must use the **gateway IP** in NAT mode.
-> 📖 [Microsoft Learn][2]
+Choose one option. Save your work first because `wsl --shutdown` stops every running distribution.
 
-First, enable the **Allow LAN / proxy sharing** option inside your proxy software. Then pick either option A or B below.
+### Option A — Mirrored networking
 
----
-
-### ✅ Option A (recommended): Mirrored networking — auto-inherit Windows proxy variables
-
-1. Open **PowerShell**:
+Open the configuration file from PowerShell.
 
 ```powershell
 notepad $env:UserProfile\.wslconfig
 ```
 
-2. Paste the following and save:
+Merge these settings and save. If `[wsl2]` already exists, edit that section and keep unrelated settings.
 
 ```
 [wsl2]
@@ -39,47 +35,17 @@ autoProxy=true
 dnsTunneling=true
 ```
 
-> * `mirrored` keeps localhost reachable from both Windows and WSL.
-> * `autoProxy=true` lets WSL inherit Windows HTTP(S) proxy settings.
-> * `dnsTunneling=true` improves DNS compatibility for certain networks/VPNs (requires recent WSL/Windows 11 builds). 📖 [Microsoft Learn][2]
-
-3. **Restart WSL**:
+Mirrored networking lets WSL reach Windows services at `127.0.0.1`. Use `autoProxy` to inherit the Windows proxy and `dnsTunneling` for DNS compatibility. Check [Microsoft's networking guide][2] for requirements. Restart WSL from PowerShell.
 
 ```powershell
 wsl --shutdown
 ```
 
-Launch **Ubuntu** from the Start menu (or run `wsl`).
+Reopen the target distribution and check the proxy and DNS as described below.
 
-4. **Verify inside Ubuntu (two quick checks; no curl/openssl needed):**
+### Option B — Keep NAT networking
 
-```bash
-# Shows inherited proxy variables (if any)
-printenv | grep -i proxy
-
-# DNS lookup should return one of www.google.com's addresses
-getent hosts www.google.com | head -n1
-```
-
-> `getent … hosts` relies on NSS and is the standard way to verify hostname resolution.
-> 📖 [man7.org][3]
-> Handling corporate CAs? See the “Certificates” tips at the end.
-
----
-
-### ⚙️ Option B: Stay in NAT mode but point to the gateway IP via Allow LAN
-
-1. In your Windows proxy tool (Clash, v2rayN, etc.) enable **Allow LAN / listen for LAN connections** and note the port (e.g. `7890`).
-
-2. Inside Ubuntu obtain the **gateway IP** (Windows host as seen by WSL; not `127.0.0.1`):
-
-```bash
-ip route | awk '/default/ {print $3}'
-# or
-grep -m1 nameserver /etc/resolv.conf | awk '{print $2}'
-```
-
-3. Export proxy variables (adjust the port; use `socks5://` and set `ALL_PROXY` for SOCKS5):
+Enable LAN connections in your Windows proxy tool and restrict access to trusted devices. This example uses an HTTP proxy. Replace `7890` with your port and run the following in Ubuntu.
 
 ```bash
 PROXY_PORT=7890
@@ -90,98 +56,81 @@ export ALL_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1,.local,.lan"
 ```
 
-4. **Verify (same two checks):**
+These variables apply only to this shell and the processes it starts. Set them again in a new shell.
+
+### Check the proxy and DNS
+
+Check the proxy variables and name resolution in Ubuntu. A DNS result alone doesn't prove that the proxy works. Remove credentials before sharing the output.
 
 ```bash
 printenv | grep -i proxy
 getent hosts www.google.com | head -n1
 ```
 
-> * With **mirrored** networking you can talk to Windows services via `localhost`; with **NAT** you must use the gateway IP.
-> * If you only want to silence “localhost proxy detected but not mirrored” warnings and do not need the proxy inside WSL, set `.wslconfig` to:
->
->   ```
->   networkingMode=nat
->   autoProxy=false
->   ```
->
->   followed by `wsl --shutdown`. 📖 [Microsoft Learn][2]
+See the [name lookup reference][3]. To disable automatic proxy configuration, set `autoProxy=false` under `[wsl2]` in `.wslconfig`, save your work and run `wsl --shutdown`.
 
 ---
 
-## 3️⃣ One-liner: Base tools + Node.js 22 + Codex CLI (run as root, non-interactive)
+## 3. Install the base tools, Node.js 22 and Codex CLI
 
-> Run this from **Windows PowerShell**. It executes inside Ubuntu as **root**, performing all installations in a single pass. After it finishes, launch WSL again and continue with your normal user. `wsl -d/--distribution` and `-u/--user` are official parameters.
-> 📖 [Microsoft Learn][4]
-
-Launch **PowerShell**, paste, and run:
+Open the target distribution as root from Windows PowerShell. See [distribution and user options][4].
 
 ```powershell
-wsl -d Ubuntu -u root -- bash -lc `
-'set -e
-export DEBIAN_FRONTEND=noninteractive
-apt-get update
-apt-get install -y ca-certificates git curl
-# Install Node.js 22 (NodeSource)
-curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-apt-get install -y nodejs
-# Install Codex CLI
-npm i -g @openai/codex'
+wsl -d Ubuntu -u root -- bash
 ```
 
-> Node.js 22 follows NodeSource’s official guide: run `setup_22.x`, then `apt-get install nodejs`.
-> 📖 [deb.nodesource.com][5]
+If you use option B, set the proxy variables again in this Ubuntu shell. The following commands run the [NodeSource setup script][5] as root. Review the source before running them in the same shell.
 
-After the script completes, open **Ubuntu** from the Start menu (logged in as your regular user) and run:
+```bash
+(
+  set -eo pipefail
+  export DEBIAN_FRONTEND=noninteractive
+  apt-get update
+  apt-get install -y ca-certificates git curl
+  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
+  apt-get install -y nodejs
+  npm i -g @openai/codex
+)
+```
+
+Once all commands succeed, type `exit` to leave the root shell. Open the same distribution as your regular user. Set the proxy variables again if using option B, then start Codex.
 
 ```bash
 codex
 ```
 
-The first run triggers the sign-in flow. Choose **“Sign in with ChatGPT”** (API keys also work). Official docs and npm information:
-📖 [OpenAI Developers][6]
+Follow the [sign-in prompts][6]. In CodexFlow, set the Codex engine to WSL, choose the same distribution, save and open a new session.
 
 ---
 
-## 4️⃣ (Optional) Manage multiple distributions / reset sessions
+## 4. Manage distributions and shut down WSL (optional)
 
-```powershell
-# List distributions
-wsl -l -v
+Run only the [command][4] you need in PowerShell.
 
-# Set the default (if you have more than one)
-wsl --set-default Ubuntu
-
-# Shut down every WSL instance
-wsl --shutdown
-```
-
-> See Microsoft’s guide for more commands and distribution/user parameters.
-> 📖 [Microsoft Learn][4]
+| Task | Command |
+| --- | --- |
+| List installed distributions and versions | `wsl -l -v` |
+| Change the default WSL distribution | `wsl --set-default Ubuntu` |
+| Stop all distributions after saving your work | `wsl --shutdown` |
 
 ---
 
-## 🧩 Certificates & corporate network tips (optional)
+## Corporate certificates and network troubleshooting
 
-* **Import corporate / self-signed CA**: Place the PEM (`.crt`, includes `-----BEGIN CERTIFICATE-----`) under `/usr/local/share/ca-certificates/your-cert.crt`, then run:
+Only install certificates from a verified source. Save the PEM certificate as `/usr/local/share/ca-certificates/your-cert.crt` and update the certificate list.
 
 ```bash
 sudo update-ca-certificates
 ```
 
-(No sudo? Reuse the root one-liner approach above.)
-
-* Works for standard Ubuntu/WSL setups.
-
-> If specific VPNs or networks misbehave, adjust `dnsTunneling` or temporarily revert to NAT according to Microsoft’s troubleshooting guidance.
-> 📖 [Microsoft Learn][7]
+For VPN or DNS issues, follow [Microsoft’s troubleshooting guide][7] to adjust `dnsTunneling` or temporarily switch back to NAT.
 
 ---
 
-[1]: https://learn.microsoft.com/en-us/windows/wsl/install?utm_source=chatgpt.com "How to install Linux on Windows with WSL"
-[2]: https://learn.microsoft.com/en-us/windows/wsl/networking?utm_source=chatgpt.com "Accessing network applications with WSL"
-[3]: https://man7.org/linux/man-pages/man1/getent.1.html?utm_source=chatgpt.com "getent(1) - Linux manual page"
-[4]: https://learn.microsoft.com/en-us/windows/wsl/basic-commands?utm_source=chatgpt.com "Basic commands for WSL"
-[5]: https://deb.nodesource.com/?utm_source=chatgpt.com "Nodesource Node.js DEB"
-[6]: https://developers.openai.com/codex/cli/?utm_source=chatgpt.com "Codex CLI"
-[7]: https://learn.microsoft.com/en-us/windows/wsl/troubleshooting?utm_source=chatgpt.com "Troubleshooting Windows Subsystem for Linux"
+[1]: https://learn.microsoft.com/en-us/windows/wsl/install "How to install Linux on Windows with WSL"
+[2]: https://learn.microsoft.com/en-us/windows/wsl/networking "Accessing network applications with WSL"
+[3]: https://man7.org/linux/man-pages/man1/getent.1.html "getent(1) - Linux manual page"
+[4]: https://learn.microsoft.com/en-us/windows/wsl/basic-commands "Basic commands for WSL"
+[5]: https://deb.nodesource.com/ "Nodesource Node.js DEB"
+[6]: https://developers.openai.com/codex/cli/ "Codex CLI"
+[7]: https://learn.microsoft.com/en-us/windows/wsl/troubleshooting "Troubleshooting Windows Subsystem for Linux"

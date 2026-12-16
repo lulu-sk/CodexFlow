@@ -20,18 +20,17 @@
 - 安装依赖：`npm i`（会编译主进程到 `dist/electron` 并重建原生依赖）。
 - 启动开发：`npm run dev`（先恢复 Electron 兼容的原生模块，再同时启动 Vite 与 Electron）。
   - Electron 二进制缺失时会自动下载，默认最多等待 15 分钟；可通过 `CODEXFLOW_ELECTRON_INSTALL_TIMEOUT_MS` 设置等待毫秒数（至少 1000）。下载慢时可临时配置 `ELECTRON_MIRROR`；使用 npmmirror 时同时设置 `ELECTRON_CUSTOM_DIR={{ version }}`，保留安装包校验。
-- 执行测试：`npm run test`（运行 Vitest 前会把 `better-sqlite3` 重建为 Node 版本，请勿直接调用 Vitest）。
+- 定向测试用 `npm run test -- <测试文件路径>`，全量用 `npm run test`。脚本会为 Node 重建 `better-sqlite3`、检查前端类型，再运行 Vitest，请勿直接调用 Vitest。
   - 默认使用一个测试工作进程，避免真实 Git 操作争抢资源而触发原有超时；临时实验目录 `.tmp/` 不参与测试收集。
   - Git 集成测试仍使用独立真实仓库；新增初始配置可复用 `electron/git/testUtils/repoConfig.ts`，不要共享可变仓库或减少断言来提速。
-- 生产构建：`npm run build`（等价 `npm run build:web && electron-builder`）。
-- 仅重新编译主进程：`npx tsc -p tsconfig.electron.json`。
+- `npm run build` 依次构建主进程和前端，再打包。只构建主进程及配套程序用 `npm run build:electron`，详见[构建脚本](./package.json)。
 - 若 Electron 版本变更或 ABI 异常：执行 `npm run postinstall` 重建 `node-pty` 等原生模块。
 
 ## 目录结构与边界
 
 - `electron/`：主进程（`main.ts`）、预加载（`preload.ts`）、PTY 桥（`pty.ts`）、WSL/路径工具（`wsl.ts`）、`settings`、`projects`、`history`、`fileIndex`、`log`。
   - Projects 统一入口：`electron/projects/index.ts` 当前默认导出 `projects.fast.ts`。切换实现仅需修改此入口。
-  - 启动日志：`perf.log` 会写入一行 `[BOOT] Using projects implementation: fast` 以确认实现。
+  - [开启诊断](./docs/diagnostics.md)后，启动时可在 `perf.log` 搜索 `[BOOT] Using projects implementation`。
   - 导入提示：主进程需显式 `import projects from "./projects/index"`，避免解析到同名文件 `projects.ts`。
 - `web/`：Vite + React + Tailwind。关键路径：`src/components/ui/*`、`src/adapters/TerminalAdapter.tsx`、`src/lib`、`src/types`。
 - 根配置：`package.json`、`tsconfig*.json`、`tailwind.config.js`、`postcss.config.js`。
@@ -68,8 +67,8 @@
 ## i18n（提交门禁）
 
 - UI 基线语言为 `en`，资源位于 `web/src/locales/<lng>/<namespace>.json`（i18next + ICU）。
-- 新增文案须同步更新 `en`，并尽可能补全 `zh`。
-- 提交前：运行 `npm run i18n:report`（差异）与 `npm run i18n:check`（严格）。Husky pre-commit 已强制 `i18n:check`。
+- 新增界面文案时同步更新 `en` 和 `zh`，保留相同的键名和占位符。
+- 运行 `npm run i18n:check` 检查语言键差异。[提交前检查](./.husky/pre-commit)和[自动检查](./.github/workflows/i18n-check.yml)也会执行这条命令。详见[多语言指南](./docs/i18n.md)。
 
 ## DCO（必须签署）
 

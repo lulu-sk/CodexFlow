@@ -60,7 +60,7 @@ body:
     id: logs
     attributes:
       label: Logs
-      description: Attach relevant excerpts. Avoid noise. Set `localStorage.CF_DIAG_LOG='1'` to collect renderer errors.
+      description: For detailed logs, set `global.diagLog` to `true` in the active profile's `debug.config.jsonc`. Turn it off after reproducing the issue. Share only relevant excerpts from `perf.log` and remove personal data and secrets first.
       render: shell
   - type: checkboxes
     id: checklist
@@ -69,6 +69,6 @@ body:
       options:
         - label: I searched for existing issues
           required: true
-        - label: I can reproduce this with latest main or latest release
+        - label: I can reproduce this on the latest release or the default branch
           required: true
 

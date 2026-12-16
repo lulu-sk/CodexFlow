@@ -4,7 +4,7 @@ Thank you for helping keep CodexFlow and its users safe.
 
 ## Supported Versions
 
-We aim to support the current `main` branch and the latest released version. Older versions may not receive security fixes.
+We aim to support the default branch and the latest released version. Older versions may not receive security fixes.
 
 ## Reporting a Vulnerability
 
