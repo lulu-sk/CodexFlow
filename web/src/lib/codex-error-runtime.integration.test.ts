@@ -535,6 +535,7 @@ function createRuntime(providerId = "codex") {
     ptyByTabRef: { current: { tab: "pty" } }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
     activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
     resolveTabProviderId: () => providerId, resolveCodexErrorKindLabel: classifier.getCodexCliErrorKindLabel,
+    modelSendState: vi.fn(),
     getTabExecEnv: () => ({ terminal: "powershell", distro: "" }),
     setAgentTurnTimerByTab: vi.fn(), setAgentTurnHistoryByTab: vi.fn(),
     notifyLog: vi.fn(), prefetchHistoryForTabSilently: vi.fn(), scheduleHistoryBindingRetry: vi.fn(),

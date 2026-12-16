@@ -110,7 +110,7 @@ it.each([">", "*"])("Gemini 输入符 %s 失焦后只在补全确认后提交，
       /** 失焦光标在页尾，补全结果在输入框下方。 */
       const read = () => {
         if (interrupted && keys.length === 3) return null;
-        const value = ["Type your message or @path/to/file", "/model set ", "/model set auto", "/model set auto"][keys.length];
+        const value = ["", "/model set ", "/model set auto", "/model set auto"][keys.length] || "Type your message or @path/to/file";
         const lines = ["─────", "YOLO Ctrl+Y", "▄▄▄▄▄", prefix + " " + value, "▀▀▀▀▀", keys.length === 2 ? "auto" : "", "sandbox /model", "no sandbox test", ""];
         return { lines, startAbsY: 0, cursorAbsY: lines.length - 1 };
       };
@@ -207,6 +207,20 @@ it("Claude 落盘快于界面时，等输入区清掉旧命令再接下一次点
   } finally { vi.useRealTimers(); }
 });
 
+it("回车后命令仍滞留时不能当成已完成，也不再补发按键", async () => {
+  vi.useFakeTimers();
+  try {
+    const keys: string[] = [];
+    const command = "/model --reasoning=low";
+    const sent = sendNativeModelCommand("codex", command, () => ({
+      lines: ["──────", "› " + (keys.length ? command : "Build anything")], startAbsY: 0, cursorAbsY: 1,
+    }), key => keys.push(key));
+    await vi.runAllTimersAsync();
+    expect(await sent).toBe(false);
+    expect(keys).toEqual([command, "\r"]);
+  } finally { vi.useRealTimers(); }
+});
+
 it("慢终端等待完整回显，只提交一次，遇到编辑或超时就停止", async () => {
   vi.useFakeTimers();
   try {
@@ -218,7 +232,7 @@ it("慢终端等待完整回显，只提交一次，遇到编辑或超时就停�
       const read = () => {
         const ms = Date.now() - start;
         if (ms < 600 || (keys.length && ms < 600 + delay)) return undefined;
-        return { lines: ["» " + (keys.length ? echo : "Build anything"), "───────"], startAbsY: 0, cursorAbsY: 0 };
+        return { lines: ["» " + (keys.length === 1 ? echo : "Build anything"), "───────"], startAbsY: 0, cursorAbsY: 0 };
       };
       const sent = sendNativeModelCommand("codex", command, read, key => keys.push(key));
       await vi.runAllTimersAsync();

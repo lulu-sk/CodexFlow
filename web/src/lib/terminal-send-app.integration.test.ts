@@ -4,10 +4,11 @@ import { readFileSync } from "node:fs";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPasteError } from "./terminal-send";
+import { agentPromptReady } from "./providers/model-terminal";
 import type { ScheduledMessage } from "@/types/host";
 
-/** 提取应用真实发送入口，避免用测试中的重写逻辑代替失败处理。 */
-function readSendCommand(name = "sendCommand"): string {
+/** 提取应用真实入口，避免用测试中的重写逻辑代替失败处理。 */
+function readAppFunction(name: string): string {
   const source = readFileSync("web/src/App.tsx", "utf8");
   const file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let result = "";
@@ -26,7 +27,7 @@ function readSendCommand(name = "sendCommand"): string {
   return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-const sendSource = readSendCommand();
+const sendSource = readAppFunction("modelSendState") + readAppFunction("sendCommand");
 
 /** 为真实发送入口提供独立状态与宿主桩，观察草稿、计时和兜底写入。 */
 function createSendHarness(send: () => Promise<boolean>) {
@@ -43,6 +44,11 @@ function createSendHarness(send: () => Promise<boolean>) {
     currentWindowId: "main",
     isTabOwnedByWindow: (tab: { windowId: string }, windowId: string) => tab.windowId === windowId,
     pendingCommandSendByTabRef,
+    activeTabIdRef: { current: "example" },
+    modelSessions: { current: new Map() }, modelInputRevision: { current: new Map() }, waitingForModel: { current: new Set() },
+    resolveTabProviderId: () => "codex", isBuiltInSessionProviderId: () => true, agentPromptReady,
+    /** 模拟等待期间前后两次检查切换结果。 */
+    async *modelResponseChecks() { yield; yield; },
     compileTextFromChipsAndDraft: () => drafts.example,
     collectGrokAttachmentPaths: () => [],
     ptyByTabRef: { current: { example: "pty-example" } },
@@ -50,6 +56,7 @@ function createSendHarness(send: () => Promise<boolean>) {
     getProviderEnv: () => ({ terminal: "pwsh" }),
     isTerminalFrontendDebugEnabled: () => false,
     resumeCompletionGuardByTabRef: { current: {} },
+    agentTurnTimerByTabRef: { current: {} as Record<string, { status: string }> },
     resetCodexErrorScanForTab: vi.fn(),
     shouldEnableAgentTimerForProvider: () => true,
     startAgentTurnTimer: vi.fn(),
@@ -59,7 +66,9 @@ function createSendHarness(send: () => Promise<boolean>) {
     geminiWslEditorReadyByTabRef: { current: {} },
     geminiExternalEditorShortcutByTabRef: { current: {} },
     sendMode: "write_and_enter",
-    tm: { sendTextAndEnter: vi.fn(send) },
+    tm: { sendTextAndEnter: vi.fn(send), isPtyBound: () => true, hasPendingTerminalOutput: () => false,
+      isPtyResizeReplayWindowActive: () => false, getTerminalScreenRevision: () => 2,
+      readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› /model demo"], cursorAbsY: 1, startAbsY: 0 })) },
     TerminalPasteError,
     showNotice: vi.fn(),
     t: (key: string) => key,
@@ -78,6 +87,51 @@ function createSendHarness(send: () => Promise<boolean>) {
 
 describe("应用发送入口的失败与并发处理", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("预选或切换时提交等到确认才发送一次，失败保留草稿并提示", async () => {
+    for (const failed of [false, true]) {
+      const h = createSendHarness(async () => true);
+      const sessions = h.deps.modelSessions.current;
+      sessions.set("pty-example", { queued: { choice: { id: "demo" } } });
+      const first = h.sendCommand();
+      const second = h.sendCommand();
+      expect(h.deps.tm.sendTextAndEnter).not.toHaveBeenCalled();
+      sessions.set("pty-example", failed ? { queued: { failed } } : { current: { id: "demo" } });
+      expect(await first).toBe(!failed);
+      expect(await second).toBe(false);
+      expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledTimes(failed ? 0 : 1);
+      expect(h.readDraft()).toBe(failed ? "待发送正文" : "");
+      expect(h.deps.showNotice).toHaveBeenCalledTimes(failed ? 1 : 0);
+    }
+  });
+
+  it("等待期间撤销、切换失败或离开原终端均不按旧档位发送", async () => {
+    for (const reason of ["cancel", "model", "speed", "leave"]) {
+      const h = createSendHarness(async () => true);
+      const sessions = h.deps.modelSessions.current;
+      const current = { id: "demo", effort: "low", speed: "standard" };
+      sessions.set("pty-example", reason === "cancel" ? { current, queued: { choice: { id: "demo", effort: "high" } } }
+        : { current, pending: reason === "speed" ? { ...current, nextSpeed: "fast" } : { id: "another" } });
+      const sending = h.sendCommand();
+      if (reason === "leave") h.deps.activeTabIdRef.current = "other";
+      sessions.set("pty-example", { current: reason === "leave" ? { id: "another" } : current });
+      expect(await sending).toBe(false);
+      expect(h.deps.tm.sendTextAndEnter).not.toHaveBeenCalled();
+      expect(h.deps.showNotice).toHaveBeenCalledOnce();
+      expect(h.readDraft()).toBe("待发送正文");
+    }
+  });
+
+  it("切换命令残留时禁止拼接正文，清理后才能发送", async () => {
+    const h = createSendHarness(async () => true);
+    h.deps.modelInputRevision.current.set("pty-example", 1);
+    expect(await h.sendCommand()).toBe(false);
+    expect(h.readDraft()).toBe("待发送正文");
+    expect(h.deps.tm.sendTextAndEnter).not.toHaveBeenCalled();
+    h.deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 });
+    expect(await h.sendCommand()).toBe(true);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
+  });
 
   it("原生粘贴失败保留草稿、停止计时，不触发危险兜底或自动提交", async () => {
     const harness = createSendHarness(async () => { throw new TerminalPasteError("native-paste-timeout"); });
@@ -139,6 +193,16 @@ function scheduledTask(): ScheduledMessage {
 
 describe("真实发送入口的预约行为", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("工作中提交失败不重置当前任务", async () => {
+    const h = createSendHarness(async () => false);
+    h.deps.agentTurnTimerByTabRef.current.example = { status: "working" };
+    expect(await h.sendCommand(scheduledTask())).toBe(false);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
+    expect(h.deps.resetCodexErrorScanForTab).not.toHaveBeenCalled();
+    expect(h.deps.startAgentTurnTimer).not.toHaveBeenCalled();
+    expect(h.deps.cancelAgentTurnTimer).not.toHaveBeenCalled();
+  });
 
   it("切换对话和更改发送设置后，仍发送原始快照且自动确认", async () => {
     const h = createSendHarness(async () => true);
@@ -205,7 +269,7 @@ describe("取消预约后的草稿恢复", () => {
       buildPathChipFromPath: (options: { rawPath: string }) => options.rawPath,
       mergePathChips: (current: string[], next: string[]) => [...current, ...next],
     };
-    const source = readSendCommand("recordScheduledMessageChange") + readSendCommand("cancelScheduledMessage");
+    const source = readAppFunction("recordScheduledMessageChange") + readAppFunction("cancelScheduledMessage");
     const cancel = new Function(...Object.keys(deps), `${source}\nreturn cancelScheduledMessage;`)(...Object.values(deps)) as (id: string) => Promise<{ ok: boolean }>;
     return { cancel, record, history, drafts: () => drafts.example, chips: () => chips.example };
   }

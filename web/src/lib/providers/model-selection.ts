@@ -169,13 +169,17 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
 }
 
 /** 保守识别终端输入区，普通 shell、确认页、非空草稿和忙碌状态不允许自动回车。 */
-export function modelPromptReady(line: string, screen: string, provider: BuiltInAgentProviderId = "codex"): boolean {
-  if (/esc to (?:interrupt|cancel|stop)|allow once|do you (?:trust|want to proceed)|enter to (?:confirm|select)|\baccept changes\?|正在运行|确认执行/i.test(screen)) return false;
+export function modelPromptReady(line: string, screen: string, provider: BuiltInAgentProviderId = "codex", duringTurn = false): boolean {
+  if (/allow once|do you (?:trust|want to proceed)|enter to (?:confirm|select)|\baccept changes\?|确认执行/i.test(screen)) return false;
+  if (!duringTurn && /esc to (?:interrupt|stop)|正在运行/i.test(screen)) return false;
+  // 只有 Gemini 的计时提示可以含有取消字样，其他情况仍按菜单处理。
+  if (/esc to cancel/i.test(screen) && !(duringTurn && provider === "gemini" && /esc to cancel, \d/i.test(screen))) return false;
   if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /╰─+ .+ ─+╯/.test(screen);
   if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
     && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
   if (provider === "antigravity") return /^\s*>\s*$/.test(line) && /\? for shortcuts/.test(screen);
-  if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen);
+  if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen)
+    || /^\s*>\s*$/.test(line) && /^ *─{5,} *\n *>\s*\n *─{5,} *\n[^\n]*(?:\? for shortcuts|shift\+tab to cycle)/m.test(screen);
   // Codex 在 Ultra 档位使用双箭头 »，其余档位使用 ›。
   if (!/^\s*[›»❯>]\s*(?:Ask Codex to do anything|Build anything|Type your message or @path\/to\/file|Type a message\.\.\.|Try "[^"\r\n]{1,100}"|Ask anything)?\s*$/i.test(line)) return false;
   return /[─━]{5}|\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permissions on|accept edits on|plan mode on|context left|grok-/i.test(screen);

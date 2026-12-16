@@ -16,7 +16,15 @@ export type ModelSession = {
   loadedAt: number;
   current?: ModelStatus;
   previous?: ModelChoice;
-  pending?: ModelChoice & { started: number };
+  queued?: { choice: ModelChoice; effortOnly: boolean; failed?: boolean };
+  pending?: ModelChoice & {
+    started: number;
+    sent: Promise<boolean>;
+    effortOnly: boolean;
+    deferred: boolean;
+    nextSpeed?: CodexSpeed;
+    adjustedModel?: ModelStatus;
+  };
 };
 
 type Props = ModelListRequest & {
@@ -75,7 +83,6 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const restored = useRef(ptyId ? sessions?.get(ptyId) : undefined).current;
   const [catalog, setCatalog] = useState(restored?.catalog);
   const loadedAt = useRef(restored?.loadedAt ?? 0);
-  const [selected, select] = useState<ModelChoice | undefined>(restored?.current ?? initial);
   const [current, setCurrent] = useState<ModelStatus | undefined>(restored?.current ?? initial);
   const [previous, setPrevious] = useState(restored?.previous);
   const [waitingForStatus, setWaitingForStatus] = useState(!current);
@@ -83,9 +90,10 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const [list, showList] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
-  const [sending, setSending] = useState<"model" | "effort">();
-  const requested = useRef<ModelSession["pending"]>(undefined);
-  const [queued, setQueued] = useState<ModelChoice>();
+  const [pending, setPending] = useState(restored?.pending);
+  const selected = pending ?? current;
+  const [queue, setQueue] = useState(restored?.queued);
+  const queued = queue?.choice;
   const [preview, setPreview] = useState<string>();
   const latestScreen = useRef(screen);
   latestScreen.current = screen;
@@ -101,10 +109,13 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   function readStatus(models: AgentModel[], before?: ModelStatus, receipt?: ModelReceipt) {
     return readModelStatus(providerId, receipt?.provider || receipt?.effort ? "" : latestScreen.current(), models, before, receipt, resumedClaude);
   }
-  // 切换标签、项目或全屏输入会卸载菜单。只保留终端状态，不恢复手势或重发命令。
+  // 已发出的命令和之后的改选可以同时存在，切走时分别保留。
   useLayoutEffect(() => {
-    if (ptyId && catalog) sessions?.set(ptyId, { catalog, loadedAt: loadedAt.current, current, previous, pending: sending ? requested.current : undefined });
-  }, [sessions, ptyId, catalog, current, previous, sending]);
+    if (ptyId && catalog) sessions?.set(ptyId, {
+      catalog, loadedAt: loadedAt.current, current, previous,
+      queued: queue, pending,
+    });
+  }, [sessions, ptyId, catalog, current, previous, pending, queue]);
   useEffect(() => {
     if (catalog && Date.now() - loadedAt.current < 300_000) return;
     const timer = setTimeout(() => void load(), 450);
@@ -112,31 +123,26 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   }, [key]);
   // 启动时只读已渲染的几行状态栏，不另起引擎进程。
   useEffect(() => {
-    if (!catalog || sending) return;
+    if (!catalog || pending) return;
     // 只缺档位时允许补全同一模型，不能因重排把已确认的模型换掉。
     const missingEffort = current && !current.effort && catalog.models.some(m => m.id === current.id && m.efforts.length);
-    const pending = current === restored?.current ? restored?.pending : undefined;
-    if (current && current !== initial && !missingEffort && !pending) return;
+    if (current && current !== initial && !missingEffort) return;
     const delays = [200, 1200, 2300, 3300, 4500, 6500, 10000, 16000, 25000];
     let cancelled = false;
     const timers = delays.map((delay, i) => setTimeout(async () => {
-      // 切换途中离开再回来，只接收本次点击之后的新回执，不重发命令。
-      const receipt = pending || (!current && hasSessionFile && !resumedClaude) ? await readReceipt() : undefined;
+      const receipt = !current && hasSessionFile && !resumedClaude ? await readReceipt() : undefined;
       if (cancelled) return;
-      const fresh = !pending || (receipt && receipt.at >= pending.started) ? receipt : undefined;
-      const status = pending && resumedClaude && !fresh ? undefined : readStatus(catalog.models, current, fresh);
+      const status = readStatus(catalog.models, current, receipt);
       if (status || i === 5) setWaitingForStatus(false);
-      if (pending && (status?.id !== pending.id || (pending.effort && status.effort !== pending.effort))) return;
-      if (!pending && missingEffort && (!status?.effort || status.id !== current.id)) return;
+      if (missingEffort && (!status?.effort || status.id !== current.id)) return;
       if (status && (missingEffort || !panel.current?.matches(":popover-open"))) {
         setCurrent(status);
-        select(status);
         if (!missingEffort) showList(false);
         timers.forEach(clearTimeout);
       }
     }, delay));
     return () => { cancelled = true; timers.forEach(clearTimeout); };
-  }, [providerId, catalog, current, initial, sending, restored]);
+  }, [providerId, catalog, current, initial, pending]);
   useEffect(() => {
     if (!message || !catalog) return;
     const timer = setTimeout(() => setMessage(""), 2600);
@@ -146,9 +152,11 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const models = catalog?.models ?? [];
   /** 从引擎的变体编号找回所属模型。 */
   const find = (id?: string) => models.find(m => m.id === id || (id && Object.values(m.variants ?? {}).includes(id)));
-  const model = find(selected?.id);
+  const displayed = queued ?? selected;
+  const model = find(displayed?.id);
   const levels = model?.efforts ?? [];
-  const effort = preview ?? queued?.effort ?? (selected?.effort && levels.includes(selected.effort) ? selected.effort : undefined);
+  const displayEffort = displayed?.effort ?? (pending && !queued ? current?.effort : undefined);
+  const effort = preview ?? (displayEffort && levels.includes(displayEffort) ? displayEffort : undefined);
   const choice = model && chooseModel(model, effort);
   const pinned = sameChoice(saved, choice);
   const active = find(current?.id);
@@ -156,14 +164,20 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const speeds = active?.speeds;
   const title = t("modelPicker.title");
   const bookmark = t(pinned ? "modelPicker.reset" : "modelPicker.save");
-  const locked = loading || !!sending;
-  const levelLocked = loading || sending === "model";
-  const buttonLevel = preview ?? queued?.effort ?? (sending && active === model ? selected?.effort : current?.effort);
+  const locked = loading || !!pending;
+  const levelLocked = loading || (!!pending && !pending.effortOnly);
+  const failed = queue?.failed;
+  const planned = !failed && (queued ?? (pending?.deferred ? pending : undefined));
+  const buttonModel = planned && (!current || model !== active) ? model ?? planned.id : current?.displayName ?? active ?? current?.id;
+  const buttonLevel = preview ?? (planned || (pending && active === model) ? displayed?.effort : current?.effort);
   /** 预览和松手提交共用提示，避免切到高档位时短暂露出模型名。 */
   function usageHint(level?: string) {
     return level === "persistent" || level === "max" || level === "ultra" ? t("modelPicker.usage") : "";
   }
-  const notice = preview ? usageHint(preview) : message;
+  const waiting = !failed && (!!queued || !!pending);
+  const deferredHint = failed ? t("modelPicker.blocked") : busy && (queued || preview) ? t("modelPicker.deferred")
+    : waiting ? t("modelPicker.switching") : "";
+  const notice = (preview ? usageHint(preview) : message) || (!failed && deferredHint);
   const hint = effort === "persistent" ? t("modelPicker.persistent") : usageHint(effort);
   const warning = providerId === "claude" || providerId === "antigravity" || (providerId === "grok" && !effort)
     ? t("modelPicker.persists") : "";
@@ -196,9 +210,6 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       const status = refresh || !current ? readStatus(next.models, current, receipt) : undefined;
       if (status) setCurrent(status);
       setCatalog(next);
-      const value = status ?? current;
-      const known = next.models.some(m => m.id === value?.id || Object.values(m.variants ?? {}).includes(value?.id ?? ""));
-      select(known ? value : undefined);
       showList(refresh);
       setSaved(readModelChoice(key));
     } catch {
@@ -217,12 +228,11 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     popup.style.bottom = (window.innerHeight - rect.top + 6) + "px";
     popup.style.maxHeight = Math.max(80, rect.top - 15) + "px";
     setPreview(undefined);
-    if (sending || queued || !catalog) return;
+    if (pending || queued || !catalog) return;
     // 慢启动或等待信任确认可能超过探测窗口。打开时仅补缺失的同模型档位。
     const status = !current || (!current.effort && active?.efforts.length) ? readStatus(models, current) : undefined;
     const value = !current ? status : status?.id === current.id && status.effort ? { ...current, effort: status.effort } : current;
     if (value && value !== current) setCurrent(value);
-    select(value);
     showList(false);
     setSaved(readModelChoice(key));
     setMessage("");
@@ -239,147 +249,177 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     } catch { setMessage(t("modelPicker.unavailable")); }
   }
 
-  /** 只在终端明确回显后更新外部按钮，不把命令发送等同于切换成功。 */
-  async function apply(next: ModelChoice, effortOnly: boolean, nextSpeed?: CodexSpeed) {
-    if (locked || (nextSpeed && (providerId !== "codex" || (nextSpeed !== "standard" && !speeds?.includes(nextSpeed))))) return;
-    setQueued(undefined);
-    const command = nextSpeed ? "/model --speed=" + nextSpeed : modelCommand(providerId, next, effortOnly);
-    if (!command || busy) { setMessage(t("modelPicker.blocked")); return; }
-    const before = current;
-    const target = find(next.id);
-    // 只换模型时，若引擎暂时隐藏档位，沿用当前仍受支持的档位做预览。
-    const retained = !next.effort && target && before?.effort && target.efforts.includes(before.effort)
-      ? before.effort : undefined;
-    select(retained ? { ...next, effort: retained } : next);
-    let started = Date.now();
-    requested.current = { ...next, started };
-    setSending(effortOnly ? "effort" : "model");
-    if (!effortOnly) setMessage(nextSpeed ? "" : usageHint(next.effort));
+  /** 异步写入即使在菜单卸载后失败，也能在返回时读到结果。 */
+  async function submit(command: string, target?: AgentModel, choice?: ModelChoice) {
     try {
-      const sent = command === "/model" && target ? await send(command, { model: target, choice: next }) : await send(command);
-      if (!sent) { setQueued(undefined); select(current); setMessage(t("modelPicker.blocked")); return; }
-      let adjust = providerId === "claude" && !effortOnly && !!next.effort;
-      let status = current;
+      return command === "/model" && target && choice ? await send(command, { model: target, choice }) : await send(command);
+    } catch { return false; }
+  }
+
+  /** 忙时只记录目标，提交后把同一次写入交给原终端的回执检查。 */
+  function apply(next: ModelChoice, effortOnly: boolean, nextSpeed?: CodexSpeed) {
+    if (locked || (nextSpeed && (providerId !== "codex" || (nextSpeed !== "standard" && !speeds?.includes(nextSpeed))))) return;
+    if (busy) {
+      if (nextSpeed) return;
+      setMessage(usageHint(next.effort));
+      setQueue({ choice: next, effortOnly });
+      return;
+    }
+    const command = nextSpeed ? "/model --speed=" + nextSpeed : modelCommand(providerId, next, effortOnly);
+    const target = find(next.id);
+    const deferred = next === queued;
+    if (!command || (deferred && (!target || !canRestoreModel(providerId, target, next)))) {
+      setQueue({ choice: next, effortOnly, failed: true });
+      setMessage("");
+      return;
+    }
+    setQueue(undefined);
+    setMessage(nextSpeed ? "" : usageHint(next.effort));
+    const started = Date.now();
+    setPending({ ...next, started, sent: submit(command, target, next), effortOnly, deferred, nextSpeed });
+  }
+
+  // 重新挂载只接续原有写入和回执。Claude 的第二条命令有独立的时间戳和确认窗口。
+  useEffect(() => {
+    if (!pending) return;
+    let cancelled = false;
+    /** 只接受本次请求之后、与目标相符的回显。 */
+    async function confirmModelSwitch(request: NonNullable<ModelSession["pending"]>) {
+      const { started, nextSpeed, effortOnly, adjustedModel } = request;
+      const target = find(request.id);
+      const retainEffort = !request.effort && current?.effort && target?.efforts.includes(current.effort);
+      let status = adjustedModel ?? current;
       let confirmed = false;
-      let fallbackAt = Date.now() + 450;
-      let nextRead = 0;
-      let checks = modelResponseChecks();
-      while (!(await checks.next()).done) {
-        if (!trigger.current) return;
-        // 先等当前终端的文件或原生命令回执。旧版缺少回执时才尝试状态栏。
-        let receipt;
-        if (ptyId && Date.now() >= nextRead) {
-          nextRead = Date.now() + 320;
-          const result = await readReceipt();
-          if (!trigger.current) return;
-          if (result && result.at >= started) receipt = result;
-        }
-        if (!receipt && (resumedClaude || (ptyId && Date.now() < fallbackAt))) continue;
-        const observed = readStatus(models, status, receipt);
-        // 只接收目标模型的回显，旧消息或其他模型不能在超时后覆盖已确认值。
-        if (!observed || observed.id !== next.id) continue;
-        status = observed;
-        confirmed = (!next.effort || status.effort === next.effort)
-          && (!nextSpeed || status.speed === nextSpeed);
-        // 档位单独刷新时保留原显示，等新状态完整后再解锁，不短暂跳到第一档。
-        if (confirmed && (receipt?.model || !retained || status.effort)) break;
-        if (adjust) {
-          adjust = false;
-          started = Date.now();
-          nextRead = 0;
-          if (!await send(modelCommand(providerId, next, true))) break;
-          // 恢复书签需要第二条命令，等待它回显的时间不能占用确认档位的时限。
-          checks = modelResponseChecks();
-          fallbackAt = Date.now() + 450;
+      const sent = await request.sent;
+      if (cancelled) return;
+      if (sent) {
+        const fallbackAt = Date.now() + 450;
+        let nextRead = 0;
+        for await (const _ of modelResponseChecks()) {
+          if (cancelled) return;
+          let receipt;
+          if (ptyId && Date.now() >= nextRead) {
+            nextRead = Date.now() + 320;
+            const result = await readReceipt();
+            if (cancelled) return;
+            if (result && result.at >= started) receipt = result;
+          }
+          if (!receipt && (resumedClaude || (ptyId && Date.now() < fallbackAt))) continue;
+          const observed = readStatus(models, status, receipt);
+          if (!observed || observed.id !== request.id) continue;
+          status = observed;
+          confirmed = (!request.effort || status.effort === request.effort) && (!nextSpeed || status.speed === nextSpeed);
+          if (confirmed && (receipt?.model || !retainEffort || status.effort)) break;
+          if (providerId === "claude" && !effortOnly && !adjustedModel && request.effort && !nextSpeed && !confirmed) {
+            setPending({ ...request, adjustedModel: status, started: Date.now(),
+              sent: submit(modelCommand(providerId, request, true)) });
+            return;
+          }
         }
       }
+      if (cancelled) return;
       if (confirmed && status) {
-        if (before && !nextSpeed && !sameChoice(before, status)) setPrevious(before);
+        if (current && !nextSpeed && !sameChoice(current, status)) setPrevious(current);
       } else {
-        // 旧请求未获终端确认，不再向未知状态的会话追加命令。
-        setQueued(undefined);
-        setMessage(t(command === "/model" ? "modelPicker.native" : "modelPicker.sent"));
+        // 失败时保留最新意图，等待用户处理终端输入，绝不自动重发。
+        setQueue(latest => latest ? { ...latest, failed: true } : request.deferred ? {
+          choice: { id: request.id, effort: request.effort }, effortOnly: effortOnly || !!adjustedModel, failed: true,
+        } : undefined);
+        setMessage(request.deferred ? "" : t(!sent ? "modelPicker.blocked" : providerId === "antigravity" ? "modelPicker.native" : "modelPicker.sent"));
       }
       setCurrent(status);
-      select(status);
-    } catch { setQueued(undefined); select(current); setMessage(t("modelPicker.blocked")); }
-    finally { setSending(undefined); }
-  }
+      setPending(undefined);
+    }
+    void confirmModelSwitch(pending).catch(() => {
+      if (cancelled) return;
+      setQueue(latest => ({ ...(latest ?? { choice: { id: pending.id, effort: pending.effort }, effortOnly: pending.effortOnly }), failed: true }));
+      setPending(undefined);
+    });
+    return () => { cancelled = true; };
+  }, [pending]);
 
   // 连点立即更新界面，只提交停下时的档位。上一条仍在处理时保留最后一次选择。
   useEffect(() => {
-    if (!queued || sending || preview) return;
-    const timer = setTimeout(() => void apply(queued, true), 240);
+    if (!queue || queue.failed || busy || locked || preview) return;
+    const timer = setTimeout(() => void apply(queue.choice, queue.effortOnly), 240);
     return () => clearTimeout(timer);
-  }, [queued, sending, preview, busy]);
+  }, [queue, locked, preview, busy, current, catalog]);
 
   /** 点回原档时撤销尚未发出的切换。 */
   function commitLevel(value: string) {
     if (!model || levelLocked || !panel.current?.matches(":popover-open")) return;
-    const changed = value !== selected?.effort;
-    setMessage(usageHint(value));
-    setQueued(changed ? chooseModel(model, value) : undefined);
+    const next = chooseModel(model, value);
+    const changed = !sameChoice(next, selected);
+    setMessage(changed ? usageHint(value) : "");
+    // 先选新模型再拖档位时，仍需提交完整的模型切换命令。
+    setQueue(changed ? { choice: next, effortOnly: queue?.effortOnly ?? true } : undefined);
   }
 
   // 首次读取期间不显示入口；失败后保留可重试的图标。
   if ((!catalog && !message) || (catalog && !current && waitingForStatus)) return null;
 
-  // 选定就切换图标，等待终端回显时沿用原组合，失败时随选中项一起回滚。
-  const displayed = queued ?? selected ?? current;
   /** 过期书签不能遮挡可用的回退入口。 */
   function destination(option?: ModelChoice) {
-    if (!option || sameChoice(option, displayed)) return;
+    if (!option || sameChoice(option, displayed ?? current)) return;
     const model = find(option.id);
     if (model && canRestoreModel(providerId, model, option)) return { option, model };
   }
-  const home = destination(saved);
-  const target = home ?? ((sending || queued) && destination(current)) ?? destination(previous);
-  const restoreLabel = target && [t(home ? "modelPicker.restore" : "modelPicker.back"), modelLabel(target.model),
-    levelName(target.option.effort)].filter(Boolean).join(" · ");
-  const restoreButton = target && (
+  const home = queued ? undefined : destination(saved);
+  const target = home ?? ((pending || queued) && destination(current)) ?? destination(previous);
+  const restoreLabel = queued && (busy || failed || !target) ? t("modelPicker.cancelDeferred") : target && [
+    t(home ? "modelPicker.restore" : "modelPicker.back"), modelLabel(target.model), levelName(target.option.effort),
+  ].filter(Boolean).join(" · ");
+  const restoreButton = restoreLabel && (
     <button type="button" className="cf-model-restore" title={restoreLabel} aria-label={restoreLabel} disabled={locked}
       onClick={() => {
         showList(false);
-        if (queued && sameChoice(target.option, selected)) {
-          setQueued(undefined);
+        if (queued) {
+          setQueue(undefined);
           setMessage("");
-        } else void apply(target.option, false);
+        } else if (target) void apply(target.option, false);
       }}>
       {home ? <LocateFixed size={16} strokeWidth={1.7}/> : <Undo2 size={16} strokeWidth={1.7}/>}
     </button>
   );
 
   return <>
-    <button type="button" ref={trigger} {...{ popovertarget: panelId }} className="cf-model-trigger" aria-haspopup="dialog" title={title} aria-label={current ? undefined : title} onClick={prepareOpen}>
+    <button type="button" ref={trigger} {...{ popovertarget: panelId }} className="cf-model-trigger" aria-haspopup="dialog"
+      title={deferredHint || title} aria-label={current || queued ? undefined : title} onClick={prepareOpen}>
       {speed && speed !== "standard" && <span className="cf-speed-badge" aria-label={speed} role="img"><SpeedIcon speed={speed}/></span>}
-      {current ? <span className="truncate">{modelLabel(current.displayName ?? active ?? current.id)}</span> : <SlidersHorizontal size={15}/>}
+      {buttonModel ? <span className="truncate">{modelLabel(buttonModel)}</span> : <SlidersHorizontal size={15}/>}
       {buttonLevel && <span className="cf-model-level" data-motion={appearance.motion} data-level={buttonLevel}>{levelName(buttonLevel)}</span>}
+      {waiting && <span className="cf-model-waiting" data-motion={appearance.motion} role="img" aria-label={deferredHint}/>}
+      {failed && <span className="cf-model-failed" role="status">{t("modelPicker.failed")}</span>}
     </button>
     <div id={panelId} ref={panel} {...{ popover: "auto" }} className="cf-model-panel" role="dialog" aria-label={title}>
+      {queue?.failed && <div className="cf-model-retry">
+        <span role="status">{t("modelPicker.blocked")}</span>
+        <button type="button" disabled={locked || busy} onClick={() => apply(queue.choice, queue.effortOnly)}>{t("modelPicker.retry")}</button>
+      </div>}
       {list || !model || !levels.length ? <div className="cf-model-list">
         <div className="cf-model-heading">
           <strong>{title}</strong>
           {saved ? <button type="button" title={t("modelPicker.reset")} aria-label={t("modelPicker.reset")} onClick={() => save()}><BookmarkCheck size={15}/></button>
-            : current && active && !active.efforts.length && <button type="button" title={bookmark} aria-label={bookmark} onClick={() => save(current)}><Bookmark size={15}/></button>}
+            : choice && !levels.length && <button type="button" title={bookmark} aria-label={bookmark} onClick={() => save(choice)}><Bookmark size={15}/></button>}
           {restoreButton}
           <button type="button" disabled={locked} title={[t("modelPicker.refresh"), catalog?.version].filter(Boolean).join(" · ")} aria-label={t("modelPicker.refresh")} onClick={() => void load(true)}>
             <RefreshCw size={14}/>
           </button>
         </div>
-        {message && <p role="status">{message}</p>}
+        {(message || (!failed && deferredHint)) && <p role="status">{message || deferredHint}</p>}
         {catalog?.bundled && <p>{t("modelPicker.bundled")}</p>}
         {catalog?.stale && <p>{t("modelPicker.stale")}</p>}
         {warning && <p>{warning}</p>}
         {models.map(m => <ModelOption key={m.id} providerId={providerId} model={m} saved={saved} checked={model === m} disabled={locked} onClick={() => {
           showList(false);
-          if (find(current?.id) === m && !current?.inferred) { select(current); return; }
+          if (active === m && !current?.inferred) { setQueue(undefined); setMessage(""); return; }
           const next = chooseModel(m, m.defaultEffort ?? (m.variants ? m.efforts[0] : undefined));
           void apply(next, false);
         }}/>)}
       </div> : <div className="cf-model-controls" data-motion={appearance.motion} data-level={effort}>
         <div className="cf-model-header">
           <div className="cf-model-actions">
-            {speed && speeds?.length && current ? <SpeedPicker speed={speed} speeds={speeds} disabled={locked || !!queued}
+            {speed && speeds?.length && current ? <SpeedPicker speed={speed} speeds={speeds} disabled={locked || busy || !!queued}
               onSelect={value => void apply(current, false, value)}/> : null}
             <button type="button" title={bookmark} aria-label={bookmark} aria-pressed={pinned} disabled={locked} onClick={() => save(pinned ? undefined : choice)}>
               <Bookmark size={15} fill={pinned ? "currentColor" : "none"}/>
