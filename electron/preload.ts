@@ -197,11 +197,18 @@ contextBridge.exposeInMainWorld('host', {
     },
   },
   aiControl: {
-    /** 其他窗口保存联动权限后，立即更新本窗口。 */
-    onAutoAllow(callback: (value: import("./aiControl/permissions").ControlAutoAllow) => void) {
-      const listener = (_: unknown, value: import("./aiControl/permissions").ControlAutoAllow) => callback(value);
-      ipcRenderer.on("aiControl.autoAllow", listener);
-      return () => ipcRenderer.removeListener("aiControl.autoAllow", listener);
+    /** 同步各窗口保存后的总开关和权限。 */
+    onSettings(callback: (enabled: boolean, value: import("./aiControl/permissions").ControlAutoAllow) => void) {
+      const listener = (_: unknown, enabled: boolean, value: import("./aiControl/permissions").ControlAutoAllow) => callback(enabled, value);
+      ipcRenderer.on("aiControl.settings", listener);
+      return () => ipcRenderer.removeListener("aiControl.settings", listener);
+    },
+    /** 新窗口先订阅再请求当前连接，避免漏掉启动期间的变化。 */
+    onLinks(callback: (ids: string[]) => void) {
+      const listener = (_: unknown, ids: string[]) => callback(ids);
+      ipcRenderer.on("aiControl.links", listener);
+      ipcRenderer.send("aiControl.requestLinks");
+      return () => ipcRenderer.removeListener("aiControl.links", listener);
     },
     /** 只公开领取和回报接口，终端授权始终留在主进程。 */
     onOffer(callback: (offer: import("./aiControl/protocol").ControlOffer) => void) {

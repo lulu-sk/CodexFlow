@@ -762,7 +762,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setIncludeWslHistory(!!values.includeWslHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
-    setAiControl(values.aiControl === true);
     setApprovalChanges({});
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
@@ -777,6 +776,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       trueColor: values.terminalCapabilities?.trueColor === true,
     });
   }, [open]);
+
+  useEffect(() => {
+    if (open) setAiControl(values.aiControl === true);
+  }, [open, values.aiControl]);
 
   useEffect(() => {
     if (open) setCodexUltrafastMenu(values.codexUltrafastMenu);
@@ -1666,7 +1669,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 </span>
                 <span className="settings-switch shrink-0" />
               </button>
-              <details className="settings-details rounded-lg border border-[var(--cf-border)] px-3 py-2">
+              {aiControl && <details className="settings-details rounded-lg border border-[var(--cf-border)] px-3 py-2">
                 <summary className="text-sm font-medium text-[var(--cf-text-primary)]">{t("settings:controlPermissions.title")}</summary>
                 <p>{t("settings:controlPermissions.detail")}</p>
                 <div className="my-3 grid gap-x-4 gap-y-2 sm:grid-cols-2">
@@ -1688,7 +1691,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     {t("settings:controlPermissions.reset")}
                   </Button>
                 </div>
-              </details>
+              </details>}
               <div className="settings-engines">
 	                  {orderedProviders.map((p) => {
 	                    const isActive = p.id === providersActiveId;
@@ -3025,7 +3028,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           claudeCodeDisableNonessentialTraffic,
                           defaultYoloForNewEngines,
                           aiControl,
-                          ...(Object.keys(approvalChanges).length ? { aiControlAutoAllow: approvalChanges } : {}),
+                          ...(aiControl && Object.keys(approvalChanges).length ? { aiControlAutoAllow: approvalChanges } : {}),
                           codexUltrafastMenu,
 	                      });
                       if (enabling) {

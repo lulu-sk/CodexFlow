@@ -77,9 +77,9 @@
     "defer": "Try later",
     "saveError": "Could not save your startup options. Please try again.",
     "aiControl": {
-      "label": "Let AI sessions work together in CodexFlow",
+      "label": "Allow AI to control CodexFlow",
       "enable": "Enable and save",
-      "detail": "Turn this on and save to let AI in new sessions open sessions, create worktrees and save commands. By default, AI can exchange messages across projects, forward future replies and answer questions for other sessions. You’ll be asked before delegating approvals. Turning this off and saving stops AI control immediately."
+      "detail": "Only AI sessions started after you enable this and save can open sessions, create worktrees and save commands. By default, AI can exchange messages across projects, forward future replies and answer questions for other sessions. You’ll be asked before delegating approvals. Turning this off and saving stops AI control immediately in all windows."
     },
     "claudeNonessentialTraffic": {
       "label": "Disable non-essential Claude Code traffic",
@@ -96,11 +96,11 @@
     }
   },
   "controlPermissions": {
-    "title": "AI control approvals",
+    "title": "AI control permissions",
     "detail": "Checked actions are allowed automatically. Unchecked actions ask first. A request with several actions shows one prompt with separate choices. Applies to all projects and engines.",
     "scope": "Changes apply to new authorizations. Cancel an existing subscription or turn off AI control above to stop ongoing forwarding or delegated approvals. System, engine and worktree safety prompts still apply.",
     "remember": "Always allow in all projects — {action}",
-    "saveError": "Could not save AI control approvals. Check Engines & rules in Settings.",
+    "saveError": "Could not save AI control permissions. Check Engines & rules in Settings.",
     "askAll": "Ask for all",
     "reset": "Restore defaults",
     "items": {

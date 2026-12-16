@@ -65,7 +65,13 @@ export class ControlBridge {
   private server?: ReturnType<typeof createServer>;
   private address?: Promise<string>;
 
-  constructor(private live: (ptyId: string) => boolean, private offer: (offer: ControlOffer) => void) {}
+  constructor(private live: (ptyId: string) => boolean, private offer: (offer: ControlOffer) => void,
+    private linksChanged?: (ids: string[]) => void) {}
+
+  /** 只公开已接入的终端编号，凭据和对话内容留在主进程。 */
+  linkedPtyIds(): string[] {
+    return Array.from(this.sessions.values(), session => session.ptyId).filter(this.live);
+  }
 
   /** 仅在启动受支持的引擎时监听，不开放网络端口。 */
   private listen(): Promise<string> {
@@ -99,7 +105,9 @@ export class ControlBridge {
       },
       bind: (ptyId: string) => {
         session.ptyId = ptyId;
-        if (server && server === this.server && this.live(ptyId)) this.sessions.set(secret, session);
+        if (!server || server !== this.server || !this.live(ptyId)) return;
+        this.sessions.set(secret, session);
+        this.linksChanged?.(this.linkedPtyIds());
       },
     };
   }
@@ -555,6 +563,7 @@ export class ControlBridge {
       this.discardSends(session);
       for (const item of session.queue ?? []) if (item.op === "queuedSend") this.notifyUnsent(item);
       this.sessions.delete(key);
+      this.linksChanged?.(this.linkedPtyIds());
     }
     for (const row of this.pending.values()) {
       if (row.ptyId !== ptyId && row.origin !== ptyId) continue;
@@ -570,7 +579,10 @@ export class ControlBridge {
     this.server?.close();
     this.server = this.address = undefined;
     for (const session of this.sessions.values()) this.clearInput(session);
-    this.sessions.clear();
+    if (this.sessions.size) {
+      this.sessions.clear();
+      this.linksChanged?.([]);
+    }
     this.watches.clear();
     for (const row of this.pending.values()) row.finish({ ok: false, error: "Disabled" });
   }

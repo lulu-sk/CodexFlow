@@ -95,6 +95,29 @@ function createControlHarness(t = (key: string) => key) {
 describe("应用内联动入口", () => {
   afterEach(() => { delete (window as any).host; });
 
+  it("只复制已接入会话的稳定标识，连接失效或换绑时保留原剪贴板", async () => {
+    const { deps, tab, sessionInfo } = createControlHarness();
+    const copyText = vi.fn(async () => ({ ok: true }));
+    (window as any).host.utils.copyText = copyText;
+    const context = { ...deps, aiControl: true, linkedPtys: new Set(["pty"]), ptyByTab: { agent: "pty" }, setReferenceCopiedAt: vi.fn() };
+    const source = readAppFunction("isLinkedTab") + readAppFunction("copyAgentReference");
+    const { isLinkedTab, copyAgentReference } = new Function(...Object.keys(context), source + "\nreturn { isLinkedTab, copyAgentReference };")(...Object.values(context));
+    expect(isLinkedTab({ ...tab, name: "首条消息" })).toBe(true);
+    expect(isLinkedTab({ ...tab, providerId: "terminal" })).toBe(false);
+    expect(isLinkedTab({ ...tab, kind: "git" })).toBe(false);
+    await copyAgentReference(tab.id);
+    expect(copyText).toHaveBeenCalledWith("[CodexFlow tabId=agent]");
+    expect(context.setReferenceCopiedAt).toHaveBeenCalledOnce();
+    context.linkedPtys.clear();
+    expect(isLinkedTab(tab)).toBe(false);
+    sessionInfo.mockResolvedValueOnce(undefined);
+    await copyAgentReference(tab.id);
+    deps.ptyByTabRef.current.agent = "another";
+    await copyAgentReference(tab.id);
+    expect(copyText).toHaveBeenCalledOnce();
+    expect(deps.showNotice).toHaveBeenCalledTimes(2);
+  });
+
   it("按题面和轮次校验，确认期间人工答过、切题和无效选项不写入", async () => {
     const { run, deps } = createControlHarness();
     const write = vi.fn();
