@@ -14,7 +14,7 @@ import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiCon
 import type { confirmAction } from "./message-dialog";
 import { agentPromptReady } from "./providers/model-terminal";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
-import { isTabOwnedByWindow } from "./tab-window";
+import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
@@ -48,7 +48,7 @@ const controlSource = readAppFunction("requestCloseTab") + readAppFunction("cont
 function createControlHarness(t = (key: string) => key) {
   const tab = { id: "agent", providerId: "codex", windowId: "main" };
   const projects = [{ id: "source", winPath: "source" }, { id: "child", winPath: "child" }, { id: "other", winPath: "/other" }];
-  const other = ["terminal", "codex", "claude"].map((providerId, i) => ({ providerId, windowId: "other-window", id: "tab" + i }));
+  const other = ["terminal", "codex", "claude"].map((providerId, i) => ({ providerId, windowId: "other-window", id: "tab" + i, tabNumber: i + 1 }));
   const valid = vi.fn(async () => true);
   const add = vi.fn(async ({ winPath }) => ({ ok: true, project: { id: "added", winPath } }));
   const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
@@ -259,6 +259,23 @@ describe("应用内联动入口", () => {
     sessionInfo.mockResolvedValueOnce(undefined);
     expect((await run({ op: "tabs", dir: "other" })).tabs).toMatchObject([{ index: 3, input: "events-only", interrupt: false }]);
     expect(deps.confirmAction).toHaveBeenCalledOnce();
+  });
+
+  it("换位后按固定编号传话，确认框显示同一编号，关闭后拒绝转给同位置的标签", async () => {
+    const { deps, run } = createControlHarness();
+    const group = deps.tabsByProjectRef.current;
+    group.other = reorderTabsWithinWindowByInsertIndex(group.other, "other-window", "tab2", 1);
+    expect((await run({ op: "tabs", dir: "other" })).tabs).toMatchObject([
+      { tabNumber: 3, index: 2, tabId: "tab2" }, { tabNumber: 2, index: 3, tabId: "tab1" },
+    ]);
+    deps.aiControlAutoAllow.crossMessage = false;
+    deps.confirmAction.mockResolvedValue(true);
+    const action = { op: "send", dir: "other", tabNumber: 2, text: "核对" } as const;
+    await expect(run(action)).resolves.toMatchObject({ ok: true, recipient: "second", tabId: "tab1" });
+    expect(deps.confirmAction).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("other-window #2") }));
+    await expect(run({ op: "latest", dir: "other", index: 2 })).resolves.toMatchObject({ tabId: "tab2" });
+    group.other.pop();
+    await expect(run(action)).rejects.toThrow("No unique agent");
   });
 
   it("按显示顺序选择第三个标签，确认期间重排不改目标，终端被替换则拒发", async () => {

@@ -96,7 +96,7 @@ export function controlDirectory(dir: string, env: Required<ProviderEnv>, window
   throw new Error("Use an existing project name or an absolute local directory for this environment");
 }
 
-/** 先按窗口的真实标签顺序编号，再排除普通终端、工具页和已退出的会话。 */
+/** 固定编号跟随标签，窗口位置仍计入普通终端、工具页和已退出的会话。 */
 export function controlTabs(tabs: ConsoleTab[], bindings: Record<string, string>) {
   const positions = new Map<string, number>();
   return tabs.flatMap(tab => {
@@ -104,15 +104,16 @@ export function controlTabs(tabs: ConsoleTab[], bindings: Record<string, string>
     const index = (positions.get(windowId) || 0) + 1;
     positions.set(windowId, index);
     if (tab.kind === "git" || !isBuiltInAgentProviderId(tab.providerId) || !bindings[tab.id]) return [];
-    return [{ index, windowId, tabId: tab.id, name: tab.name, provider: tab.providerId, admin: !!tab.admin }];
+    return [{ tabNumber: tab.tabNumber, index, windowId, tabId: tab.id, name: tab.name, provider: tab.providerId, admin: !!tab.admin }];
   });
 }
 
-/** 按编号定位时不得在不同窗口之间猜测，按标识定位则不受排序影响。 */
+/** 编号失效时禁止改按位置查找，跨窗口的同名或同位置也不能猜测。 */
 export function resolveControlTab(tabs: ReturnType<typeof controlTabs>, action: Extract<ControlAction, { op: "send" | "watch" | "latest" }>) {
   const matches = tabs.filter(tab => (!action.windowId || tab.windowId === action.windowId)
-    && (action.tabId ? tab.tabId === action.tabId : action.name ? tab.name === action.name : tab.index === action.index));
-  if (matches.length !== 1) throw new Error("No unique agent at this position. Check tabs and specify tabId");
+    && (action.tabId ? tab.tabId === action.tabId : action.name ? tab.name === action.name
+      : action.tabNumber !== undefined ? tab.tabNumber === action.tabNumber : tab.index === action.index));
+  if (matches.length !== 1) throw new Error("No unique agent for this target. Do not substitute another tab. Check tabs and specify tabId");
   return matches[0];
 }
 
@@ -162,5 +163,5 @@ export async function resolveControlPlan(
 /** 只给缺少启动提示的引擎补充应用内操作说明，不改写原生命令。 */
 export function needsControlHint(provider: string, text: string): boolean {
   return isBuiltInAgentProviderId(provider) && !/^\s*[/!]/.test(text)
-    && /工作区|工作空间|工作树|会话|对话|线程|标签页?|页签|终端|管理员|订阅|智能体|完成后|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity)|(?:构建|运行|编译|build|run)\s*(?:命令|配置)|codexflow|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?|(?:build|run) commands?)\b/i.test(text);
+    && /工作区|工作空间|工作树|会话|对话|线程|标签页?|页签|终端|管理员|订阅|智能体|完成后|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|联系|通知|找|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity|\d+\s*号|#\d+)|(?:构建|运行|编译|build|run)\s*(?:命令|配置)|codexflow|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?|(?:build|run) commands?)\b/i.test(text);
 }

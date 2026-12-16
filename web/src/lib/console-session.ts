@@ -12,8 +12,11 @@
 
 const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
 const CONSOLE_SESSION_VERSION = 1 as const;
+const TAB_NUMBER_KEY = "codexflow.tabNumber.v1:";
+const RESUME_NUMBERS_KEY = "codexflow.resumeNumbers.v1";
 
 export type PersistedConsoleTab = {
+  tabNumber?: number;
   admin?: boolean;
   id: string;
   name: string;
@@ -54,6 +57,49 @@ function getLocalStorageSafe(): Storage | null {
     return window.localStorage ?? null;
   } catch {
     return null;
+  }
+}
+
+/** 固定编号从 1 开始，位置索引不能作为缺失编号的后备值。 */
+function validTabNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value > 0;
+}
+
+/** 只把上次退出时仍打开的会话与编号交给新进程，不恢复旧终端或授权。 */
+function rememberResumeNumbers(ls: Storage, tabsByProject: Record<string, PersistedConsoleTab[]>) {
+  const entries = Object.entries(tabsByProject).flatMap(([projectId, tabs]) => tabs
+    .filter(tab => tab.historySessionId && tab.tabNumber)
+    .map(({ providerId, historySessionId, tabNumber }) => ({ projectId, providerId, historySessionId, tabNumber })));
+  ls.setItem(RESUME_NUMBERS_KEY, JSON.stringify(entries));
+}
+
+/** 跨窗口串行发号。单独保存最大值，关闭最后一个标签也不会回收它的编号。 */
+export async function allocateTabNumber(projectId: string, resume?: Pick<PersistedConsoleTab, "providerId" | "historySessionId">): Promise<number | undefined> {
+  try {
+    return await navigator.locks.request(TAB_NUMBER_KEY, () => {
+      const ls = window.localStorage;
+      const key = TAB_NUMBER_KEY + projectId;
+      const last = Number(ls.getItem(key));
+      if (!Number.isSafeInteger(last) || last < 0) return;
+      if (resume?.historySessionId) {
+        const saved = JSON.parse(ls.getItem(RESUME_NUMBERS_KEY) || "[]");
+        if (Array.isArray(saved)) {
+          const matches = saved.filter(item => item?.projectId === projectId && item.providerId === resume.providerId
+            && item.historySessionId === resume.historySessionId);
+          const number = matches[0]?.tabNumber;
+          if (matches.length === 1 && validTabNumber(number) && number <= last) {
+            ls.setItem(RESUME_NUMBERS_KEY, JSON.stringify(saved.filter(item => item !== matches[0])));
+            return number;
+          }
+        }
+      }
+      if (!validTabNumber(last + 1)) return;
+      ls.setItem(key, String(last + 1));
+      return last + 1;
+    });
+  } catch {
+    // 存储不可用时仍可打开终端，禁止猜测编号。
+    return undefined;
   }
 }
 
@@ -154,7 +200,8 @@ function normalizeTabsByProject(input: unknown): Record<string, PersistedConsole
       const nameSource = ["default", "agent", "history", "manual"].includes(obj.nameSource) ? obj.nameSource : undefined;
       const engineExitCode = typeof obj.engineExitCode === "number" && Number.isInteger(obj.engineExitCode) && obj.engineExitCode !== 0
         ? obj.engineExitCode : undefined;
-      tabs.push({ id, name, nameSource, providerId, kind, windowId, historySessionId, engineExitCode, createdAt, admin: obj.admin === true || undefined });
+      const tabNumber = validTabNumber(obj.tabNumber) ? obj.tabNumber : undefined;
+      tabs.push({ id, tabNumber, name, nameSource, providerId, kind, windowId, historySessionId, engineExitCode, createdAt, admin: obj.admin === true || undefined });
     }
     out[projectId] = tabs;
   }
@@ -205,15 +252,29 @@ export function loadConsoleSession(options?: { currentBootId?: string }): Persis
     if (version !== CONSOLE_SESSION_VERSION) return null;
     const bootId = toNonEmptyString(parsed?.bootId);
     const currentBootId = toNonEmptyString(options?.currentBootId);
+    const tabsByProject = normalizeTabsByProject(parsed?.tabsByProject);
+    // 升级旧快照时一次性补号，立即写回，避免其他窗口根据新顺序重新编号。
+    if (!parsed.numbered) {
+      for (const [projectId, tabs] of Object.entries(tabsByProject)) {
+        const key = TAB_NUMBER_KEY + projectId;
+        let last = Number(ls.getItem(key));
+        if (!Number.isSafeInteger(last) || last < 0) continue;
+        if (!validTabNumber(last + tabs.length)) continue;
+        try { ls.setItem(key, String(last + tabs.length)); } catch { continue; }
+        for (const tab of tabs) tab.tabNumber = ++last;
+      }
+      // 存储写满也要保留仍可用的终端绑定。
+      try { ls.setItem(CONSOLE_SESSION_STORAGE_KEY, JSON.stringify({ ...parsed, tabsByProject, numbered: true })); } catch {}
+    }
     // 若提供 currentBootId，则仅允许恢复同一主进程生命周期内的快照，避免重启后残留无效控制台
     if (currentBootId) {
       if (!bootId || bootId !== currentBootId) {
+        try { rememberResumeNumbers(ls, tabsByProject); } catch {}
         try { ls.removeItem(CONSOLE_SESSION_STORAGE_KEY); } catch {}
         return null;
       }
     }
     const selectedProjectId = toNonEmptyString(parsed?.selectedProjectId);
-    const tabsByProject = normalizeTabsByProject(parsed?.tabsByProject);
     const ptyByTab = normalizePtyByTab(parsed?.ptyByTab);
     const tabEnvByTab = normalizeTabEnvByTab(parsed?.tabEnvByTab);
     const windowUiStateById = normalizeWindowUiStateById(parsed?.windowUiStateById);
@@ -240,7 +301,8 @@ export function saveConsoleSession(session: PersistedConsoleSession): void {
   const ls = getLocalStorageSafe();
   if (!ls) return;
   try {
-    const payload: PersistedConsoleSession = {
+    const payload: PersistedConsoleSession & { numbered: true } = {
+      numbered: true,
       version: CONSOLE_SESSION_VERSION,
       savedAt: Date.now(),
       bootId: toNonEmptyString(session?.bootId),

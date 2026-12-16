@@ -7,8 +7,9 @@ export function controlHint(windows: boolean, terminal?: string, provider?: stri
     : provider === "claude" ? 'in Bash use "$CFCTL"' : terminal === "wsl" ? '"$CFCTL"' : "& $env:CFCTL";
   return "Default to CodexFlow in-app sessions/tabs, workspaces/worktrees, messaging, events, admin terminals and build/run settings unless explicitly external."
     + " No probes. Empty chat: " + run + " session claude (omit or replace claude). With task: session with one JSON argument (provider,task,optional model,effort)."
-    + " Existing: send (JSON tabId,text). 刚才那个/刚新开的 means the same existing chat. Reuse its tabId or check tabs. Clarify only if ambiguous."
-    + " Relay only the exact message. Delegate only the current step. Use names or positions, never adding IDs, headers or progress."
+    + " Existing: 2号 or #2 means tabNumber=2 across project windows. Use index only for explicit positions like 从左数第二个."
+    + " Check tabs, then send (JSON tabId,text). 刚才那个/刚新开的 means the same existing chat. Reuse tabId for follow-ups. If gone, report it. Never substitute another tab. Clarify only if ambiguous."
+    + " Relay only the exact message. Delegate only the current step. Use names or tab numbers, never adding IDs, headers or progress."
     + " Corrections/context: send timing=now (native Enter, may queue). Known follow-up after completion: session WITHOUT onComplete, then immediately send timing=idle (default, waits automatically) with onComplete=reply for the final answer only."
     + " If you need an answer to decide the next step, include onComplete=reply on that step and end your turn to receive it. Omit it for onward delivery. Never just promise to wait or resend queued/submitted messages."
     + " Other commands: workspace [count] [provider], tabs, status, help [command]. ok confirms creation.";
