@@ -56,7 +56,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
 
   if (hidden) return null;
   return (
-    <div className="relative z-30 mt-2 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
+    <div className="relative z-30 mt-0.5 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
       <div
         role="separator"
         tabIndex={0}
@@ -68,7 +68,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
         aria-valuenow={Math.min(max, height ?? defaultHeight)}
         aria-keyshortcuts="Enter"
         title={label}
-        className="absolute inset-x-0 -top-2 h-2 cursor-row-resize touch-none select-none outline-none after:absolute after:inset-x-0 after:top-1/2 after:h-px hover:after:bg-[var(--cf-border-strong)] active:after:bg-[var(--cf-accent)] focus-visible:after:bg-[var(--cf-accent)]"
+        className="absolute inset-x-0 bottom-full h-1.5 cursor-row-resize touch-none select-none outline-none after:absolute after:inset-x-0 after:bottom-px after:h-px hover:after:bg-[var(--cf-border-strong)] active:after:bg-[var(--cf-accent)] focus-visible:after:bg-[var(--cf-accent)]"
         onPointerDown={(event) => {
           if (event.button !== 0 || !event.isPrimary || !panel.current) return;
           event.preventDefault();
