@@ -19,16 +19,16 @@ Thank you for your interest in CodexFlow. Please read this guide to keep contrib
 
 - Install: `npm i` (compiles Electron main to `dist/electron` and rebuilds native deps).
 - Dev: `npm run dev` (restore Electron-compatible native modules, then start Vite and Electron together).
-- Test: `npm run test` (rebuild `better-sqlite3` for Node before running Vitest; do not invoke Vitest directly).
-- Build: `npm run build` (equivalent to `npm run build:web && electron-builder`).
-- Rebuild main only: `npx tsc -p tsconfig.electron.json`.
+  - A missing Electron binary downloads automatically. The default timeout is 15 minutes. Set `CODEXFLOW_ELECTRON_INSTALL_TIMEOUT_MS` to override it (minimum 1000 ms). For a slow connection, set `ELECTRON_MIRROR` temporarily. For npmmirror, also set `ELECTRON_CUSTOM_DIR={{ version }}` to preserve package verification.
+- Run `npm run test -- <test-file>` for targeted tests or `npm run test` for the full suite. Both rebuild `better-sqlite3` for Node and type-check the UI before running Vitest. Avoid invoking Vitest directly.
+- Run `npm run build` to build the main process and web UI, then package the app. Use `npm run build:electron` for the main process and its helpers. See the [build scripts](./package.json).
 - Electron version changes or ABI issues: `npm run postinstall` to rebuild native modules such as `node-pty`.
 
 ## Repository Layout & Boundaries
 
 - `electron/`: main (`main.ts`), preload (`preload.ts`), PTY bridge (`pty.ts`), WSL/path utils (`wsl.ts`), `settings`, `projects`, `history`, `fileIndex`, `log`.
   - Projects entry point: `electron/projects/index.ts` currently re-exports the `projects.fast.ts` implementation. To switch, only change this entry.
-  - Boot log: writes a line to `perf.log`: `[BOOT] Using projects implementation: fast` to confirm the active implementation.
+  - With [diagnostics enabled](./docs/diagnostics.md), look for `[BOOT] Using projects implementation` in `perf.log` after startup.
   - Import note: always `import projects from "./projects/index"` in main to avoid resolving a peer `projects.ts` file.
 - `web/`: Vite + React + Tailwind. Key paths: `src/components/ui/*`, `src/adapters/TerminalAdapter.tsx`, `src/lib`, `src/types`.
 - Root config: `package.json`, `tsconfig*.json`, `tailwind.config.js`, `postcss.config.js`.
@@ -65,8 +65,8 @@ Thank you for your interest in CodexFlow. Please read this guide to keep contrib
 ## i18n Gate (required)
 
 - Baseline UI language is `en`. Resources live at `web/src/locales/<lng>/<namespace>.json` using i18next + ICU.
-- Any new UI string must update `en` and, when possible, keep `zh` in sync.
-- Before committing: run `npm run i18n:report` (diff) and `npm run i18n:check` (strict). A Husky pre-commit hook already enforces `i18n:check`.
+- Add new UI strings to both `en` and `zh`. Keep keys and placeholders in sync.
+- Run `npm run i18n:check` to compare translation keys. The [pre-commit hook](./.husky/pre-commit) and [CI](./.github/workflows/i18n-check.yml) run the same check. See the [translation guide (Chinese)](./docs/i18n.md).
 
 ## DCO Sign-off (required)
 

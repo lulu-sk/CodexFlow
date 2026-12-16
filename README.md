@@ -100,7 +100,7 @@
 
 ### Installation
 - If a release version is available, download the latest installer from **[Releases](https://github.com/lulu-sk/CodexFlow/releases)**.
-- Starting with 1.0, the Windows portable build can **download and install updates in-app**; upgrading from 0.x requires one manual download.
+- Starting with 1.0, the Windows x64 portable build can **download and install updates in-app**. Upgrading from 0.x requires one manual download.
 - Otherwise, follow the "Development & Build" section below to package it locally.
 
 ### First-Time Use
@@ -113,13 +113,13 @@
 ---
 
 ## 🧪 Usage Tips
-- **One-Click Resume**: Select any conversation from the history list and click "Continue" to pick up where you left off — supported across all engines.
+- **One-Click Resume**: Select a resumable conversation from the history list and click "Continue Conversation". For Claude subtasks, resume the parent session.
 - **Filter & Copy History**: Supports filtering and direct copying of rendered content; Markdown rendering makes history easy to read.
 - **Input Boosters**: Pasted images automatically show inline previews; use full-screen mode for composing long prompts.
 - **Git Panel**: See exactly what the agent changed, choose what to commit, and handle branch history, commit messages, and pushes from one panel.
 - **Worktree Workflow**: Create worktrees from the project sidebar to run agents in parallel, then merge results back to the base branch. The repository needs at least one commit before a worktree can be created.
 - **Multi-Project Management**: The left sidebar shows active session counts, helping you keep track of multiple tasks.
-- **Multiple Instances (Profiles)**: Enable "Experimental Features" in settings (requires restart) to open multiple application instances. For a persistent profile, use `--profile <name>` (e.g., `CodexFlow.exe --profile work`).
+- **Multiple Instances (Profiles)**: Enable "Allow multiple instances (Experimental)" in settings (requires restart) to open multiple application instances. For a persistent profile, use `--profile <name>` (e.g., `CodexFlow.exe --profile work`).
 - **Keyboard Shortcuts**: Hover over list items to see available shortcuts; dialogs support keyboard navigation.
 
 ---
@@ -127,8 +127,8 @@
 ## 🛠️ Development & Build
 
 ### Development Environment
-- Node.js ≥ 18
-- WSL installed with an available distro (Default: `Ubuntu-24.04`)
+- Node.js 20 recommended (used in CI)
+- For WSL development only, install a distro (default: `Ubuntu-24.04`)
 
 ### Start Development
 ```bash
@@ -137,20 +137,20 @@ npm i
 
 # Launch Vite (web) and Electron (main process) concurrently
 npm run dev
-# During development, the main process loads from DEV_SERVER_URL=http://localhost:5173
+# The dev server picks a free port. To specify one, use npm run dev -- --port 5188
 ```
 
 * If the Electron binary is missing, it is downloaded automatically (waits up to 15 minutes by default). Override the wait with `CODEXFLOW_ELECTRON_INSTALL_TIMEOUT_MS` (milliseconds, at least 1000). For slow downloads, set `ELECTRON_MIRROR`; when using npmmirror, also set `ELECTRON_CUSTOM_DIR={{ version }}` to keep package verification.
 
 ### Production Build
 ```bash
-# Equivalent to: npm run build:web && electron-builder
+# Build the Electron main process and web UI, then package the app
 npm run build
 ```
 
 * The `postinstall` script compiles the main process to `dist/electron` and rebuilds native modules (like `node-pty`) before packaging.
 * On Windows, you can run `build-release.bat` (passing `skip-install` to skip reinstalling dependencies).
-* If you modify `/electron/*` source code, rerun `npm i` or manually run `npx tsc -p tsconfig.json` to refresh `dist/electron`. If `node-pty` reports an ABI mismatch, run `npm run postinstall` to rebuild native dependencies.
+* If you modify `/electron/*` source code, run `npm run build:electron` to refresh `dist/electron` and its helpers. If `node-pty` reports an ABI mismatch, run `npm run postinstall` to rebuild native dependencies.
 * Native module ABIs switch automatically: `npm run test` prepares `better-sqlite3` for Node, while Electron development commands restore Electron-compatible native modules.
 
 ### Common Scripts
@@ -164,7 +164,7 @@ npm run i18n:check  # Strict key validation used in CI
 
 ## 🌐 Internationalization (i18n)
 
-* Tech Stack: **i18next + react-i18next + ICU**; namespaces are split by module: `common`, `settings`, `projects`, `terminal`, `history`, `at`.
+* Tech Stack: **i18next + react-i18next + ICU**. Module namespaces include `common`, `settings`, `projects`, `terminal`, `history`, `at`.
 * Component Usage Example:
 ```ts
 import { useTranslation } from 'react-i18next'
@@ -172,7 +172,7 @@ const { t } = useTranslation('settings')
 t('settings:language.label')
 ```
 * Resource Directory: `web/src/locales/<lng>/<namespace>.json`
-* Switch Language: Settings page → "Interface Language", or via DevTools: `await window.host.i18n.setLocale('zh')`
+* Switch Language: Settings page → "UI Language", or via DevTools: `await window.host.i18n.setLocale('zh')`
 
 ### Scanning & Validation
 ```bash
@@ -277,7 +277,7 @@ npm run i18n:check
       gemini/commands.ts
       grok/commands.ts
     types/host.d.ts
-    vite.config.mts
+  vite.config.mts
 /tailwind.config.js
 /postcss.config.js
 /package.json
@@ -303,19 +303,19 @@ npm run i18n:check
 * **History Indexing**: `electron/indexer.ts` performs background incremental indexing of all engine sessions and writes to a local cache; accessible via IPC with support for paginated loading.
 * **File Indexing**: `electron/fileIndex.ts` uses **ripgrep** for initial full scans and **chokidar** for incremental updates (recommended to place ripgrep in `vendor/bin/rg.exe`). Search is performed in the main process to avoid UI lag.
 * **Git Worktree**: `electron/git/worktreeOps.ts` manages the worktree lifecycle using transactional state snapshots. Metadata is stored in `electron/stores/worktreeMetaStore.ts`.
-* **Projects Module**: Unified entry point via `electron/projects/index.ts`, defaulting to the `projects.fast.ts` implementation; the active implementation is logged in `perf.log` at startup.
+* **Projects Module**: Unified entry point via `electron/projects/index.ts`, defaulting to the `projects.fast.ts` implementation. With diagnostics enabled, the active implementation is logged in `perf.log` at startup.
 
 ---
 
 ## ✅ Verification Steps (Recommended Self-Check)
 
-1. Open the app and click "New Agent": Verify the WSL prompt or command output appears.
-2. Type `uname -a` or `pwd` in the input box and press Enter: Verify expected echo back.
+1. Select Terminal and click "New Terminal". Verify that the shell prompt appears.
+2. Run `pwd` in WSL or PowerShell, or `cd` in CMD. Verify the current directory.
 3. Window Scaling: Verify terminal content automatically fits the window (FitAddon active).
 4. Switch Engines: Select different engines from the top bar and verify new sessions start correctly.
 5. (Optional) Create a worktree from the sidebar and verify the agent starts in the new worktree directory.
 6. (Optional) Open the Git panel and verify local changes, diffs, branches, and commit history load for the selected project.
-7. (Optional) If a CLI is installed, run `codex .` or `agy` and verify it starts and outputs logs.
+7. (Optional) If a CLI is installed, run `codex` or `agy` and verify it starts and accepts input.
 
 ---
 
@@ -331,8 +331,7 @@ npm run i18n:check
 
 * See `docs/diagnostics.md` for details.
 * **Unified Debug Config**: Place `debug.config.jsonc` in the app data directory to enable per-module diagnostics.
-* **Main Process**: Set environment variable `CODEX_DIAG_LOG=1` to write logs to `%APPDATA%/codexflow/perf.log`.
-* **Renderer**: Run `localStorage.setItem('CF_DIAG_LOG','1')` in the console.
+* **Main Process and Renderer**: Set `global.diagLog` to `true` in `debug.config.jsonc`. Both write to `perf.log` in the same directory (default: `%APPDATA%/codexflow/perf.log`).
 
 ---
 

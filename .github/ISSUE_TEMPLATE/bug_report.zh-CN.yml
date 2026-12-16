@@ -60,7 +60,7 @@ body:
     id: logs
     attributes:
       label: 日志
-      description: 附上相关日志片段，避免无关噪声。渲染进程错误可设置 `localStorage.CF_DIAG_LOG='1'` 采集。
+      description: 如需详细日志，请在当前配置的 `debug.config.jsonc` 中将 `global.diagLog` 设为 `true`。复现后改回 `false`，只贴 `perf.log` 中相关的片段，先移除个人信息和密钥。
       render: shell
   - type: checkboxes
     id: checklist
@@ -69,5 +69,5 @@ body:
       options:
         - label: 我已搜索过现有 Issue，确认无人重复反馈
           required: true
-        - label: 我在最新 main 或最新发行版上复现了该问题
+        - label: 我在最新发行版或默认分支的最新代码上复现了该问题
           required: true
