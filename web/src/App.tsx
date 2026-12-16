@@ -4593,9 +4593,20 @@ export default function CodexFlowManagerUI() {
     syncTabDragPreviewPosition,
   ]);
 
-  /**
-   * 渲染标签页右键菜单；正式功能始终可见，调试能力仅在显式开关下附加展示。
-   */
+  /** 复制前复核连接，只写入稳定标识，避免带出标题中的首条消息。 */
+  async function copyAgentReference(tabId: string) {
+    const pid = ptyByTab[tabId];
+    const info = await window.host.aiControl.sessionInfo(pid).catch(() => undefined);
+    if (!info || ptyByTabRef.current[tabId] !== pid) {
+      showNotice({ title: t("common:failed"), message: t("terminal:agentReferenceUnavailable") });
+      return;
+    }
+    const copied = await window.host.utils.copyText(`[CodexFlow tabId=${tabId}]`).catch(() => undefined);
+    if (copied?.ok) setReferenceCopiedAt(Date.now());
+    else showNotice({ title: t("common:failed"), message: t("terminal:promptCopyFailed") });
+  }
+
+  /** 按标签能力渲染右键菜单。 */
   function renderTabContextMenu() {
     if (!tabCtxMenu.show) return null;
     const tabId = tabCtxMenu.tabId || activeTabId || null;
@@ -4664,13 +4675,8 @@ export default function CodexFlowManagerUI() {
               {t("terminal:renameTab")}
             </button>
           )}
-          {aiControl && currentTab && currentTab.kind !== "git" && isBuiltInAgentProviderId(currentTab.providerId) && ptyByTabRef.current[currentTab.id] && (
-            <button className={menuItemClass} onClick={async () => {
-              close("copy-agent");
-              const ref = "@" + currentTab.name + " (CodexFlow tabId=" + currentTab.id + ")";
-              const copied = await window.host.utils.copyText(ref).catch(() => undefined);
-              if (!copied?.ok) showNotice({ title: t("common:failed"), message: t("terminal:promptCopyFailed") });
-            }}>
+          {currentTab && isLinkedTab(currentTab) && (
+            <button className={menuItemClass} onClick={() => { close("copy-agent"); void copyAgentReference(currentTab.id); }}>
               <CopyIcon className="h-4 w-4 text-[var(--cf-text-muted)]" />
               {t("terminal:copyAgentReference")}
             </button>
@@ -7680,9 +7686,26 @@ export default function CodexFlowManagerUI() {
   const [wslHistoryPromptAnswered, setWslHistoryPromptAnswered] = useState(true);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
-  const [aiControl, setAiControl] = useState(false);
+  const [aiControl = false, setAiControl] = useState<boolean>();
   const [aiControlAutoAllow, setAiControlAutoAllow] = useState<ControlAutoAllow>();
-  useEffect(() => window.host.aiControl?.onAutoAllow?.(setAiControlAutoAllow), []);
+  const [linkedPtys, setLinkedPtys] = useState<Set<string>>(() => new Set());
+  useEffect(() => window.host.aiControl?.onSettings?.((enabled, permissions) => {
+    setAiControl(enabled);
+    setAiControlAutoAllow(permissions);
+  }), []);
+  useEffect(() => window.host.aiControl?.onLinks?.(ids => setLinkedPtys(new Set(ids))), []);
+
+  /** 编号、悬浮提示和复制入口使用同一份实际连接状态。 */
+  function isLinkedTab(tab: ConsoleTab) {
+    return aiControl && tab.kind !== "git" && isBuiltInAgentProviderId(tab.providerId) && linkedPtys.has(ptyByTab[tab.id]);
+  }
+
+  const [referenceCopiedAt, setReferenceCopiedAt] = useState(0);
+  useEffect(() => {
+    if (!referenceCopiedAt) return;
+    const timer = window.setTimeout(() => setReferenceCopiedAt(0), 1800);
+    return () => window.clearTimeout(timer);
+  }, [referenceCopiedAt]);
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState<boolean>();
   const [codexUltrafastSaveState, setCodexUltrafastSaveState] = useState<"idle" | "saving" | "error">("idle");
   const ultrafastProjectWinPath = selectedProject?.winPath;
@@ -9109,7 +9132,7 @@ export default function CodexFlowManagerUI() {
         if (s) {
           confirmedStartupOptionsRef.current = s.confirmedStartupOptions ?? [];
           setDefaultYoloForNewEngines(s.defaultYoloForNewEngines);
-          setAiControl(s.aiControl === true);
+          setAiControl(current => current ?? (s.aiControl === true));
           setAiControlAutoAllow(current => current ?? controlAutoAllow(s.aiControlAutoAllow));
           setCodexUltrafastMenu(s.codexUltrafastMenu);
           const legacyTerminal = normalizeTerminalMode((s as any).terminal);
@@ -15181,6 +15204,7 @@ export default function CodexFlowManagerUI() {
                 <div className="flex min-w-0 flex-[0_1_auto] items-center gap-1.5 overflow-visible">
                   {GitWorkbenchTabButton}
             {tabs.map((tab) => {
+              const linked = isLinkedTab(tab);
               const pendingCount = pendingCompletions[tab.id] ?? 0;
               const hasPending = pendingCount > 0;
               const isWorking = agentTurnTimerByTab[tab.id]?.status === "working";
@@ -15218,13 +15242,13 @@ export default function CodexFlowManagerUI() {
                 >
                   <TabsTrigger
                     value={tab.id}
-                    title={editingTabId === tab.id ? undefined : aiControl && tab.tabNumber ? tab.tabNumber + " · " + tab.name : tab.name}
+                    title={editingTabId === tab.id ? undefined : linked && tab.tabNumber ? tab.tabNumber + " · " + tab.name : tab.name}
                     compact
                     className="flex-1 min-w-0 items-center gap-[7px] pl-[9px] pr-3 transition-colors data-[state=active]:pr-[26px] data-[state=active]:text-[var(--cf-text-primary)]"
                     onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); startEditTab(tab.id, tab.name); }}
                     onContextMenu={(e) => openTabContextMenu(e, tab.id, "tab-trigger")}
                   >
-                    {aiControl && tab.tabNumber && <span className="-mr-[3px] shrink-0 text-[10px] tabular-nums text-[var(--cf-text-secondary)]">{tab.tabNumber}</span>}
+                    {linked && tab.tabNumber && <span className="-mr-[3px] shrink-0 text-[10px] tabular-nums text-[var(--cf-text-secondary)]">{tab.tabNumber}</span>}
                     {isGitTab ? (
                       <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
                     ) : providerIconSrc ? (
@@ -19588,6 +19612,11 @@ export default function CodexFlowManagerUI() {
         </DialogContent>
       </Dialog>
 
+      {aiControl && referenceCopiedAt > 0 && (
+        <div role="status" className="pointer-events-none fixed left-1/2 top-28 z-50 -translate-x-1/2 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] px-3 py-2 text-xs text-[var(--cf-text-primary)] shadow-apple-xl">
+          {t("terminal:agentReferenceCopied")}
+        </div>
+      )}
       {tabCtxMenu.show && (
         <div
           className="fixed inset-0 z-50"

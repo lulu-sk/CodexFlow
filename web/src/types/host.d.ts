@@ -1467,7 +1467,8 @@ declare global {
   interface Window {
     host: {
       aiControl: {
-        onAutoAllow(callback: (value: import("../../../electron/aiControl/permissions").ControlAutoAllow) => void): () => void;
+        onSettings(callback: (enabled: boolean, value: import("../../../electron/aiControl/permissions").ControlAutoAllow) => void): () => void;
+        onLinks(callback: (ids: string[]) => void): () => void;
         onOffer(callback: (offer: import("../../../electron/aiControl/protocol").ControlOffer) => void): () => void;
         needsHint(ptyId: string): Promise<boolean>;
         sessionInfo(ptyId: string): Promise<import("../../../electron/aiControl/protocol").SessionInfo | undefined>;

@@ -44,6 +44,24 @@ async function setupAgents(provider = "codex", claudeHook = true) {
 }
 
 describe("跨终端联动", () => {
+  it("窗口只收到已接入的终端编号，关闭再开启不恢复旧连接", async () => {
+    const changed = vi.fn();
+    const bridge = new ControlBridge(id => id !== "gone", vi.fn(), changed);
+    try {
+      const pending = await bridge.prepare(false);
+      (await bridge.prepare(false)).bind("gone");
+      expect(changed).not.toHaveBeenCalled();
+      (await bridge.prepare(false)).bind("first");
+      (await bridge.prepare(true)).bind("second");
+      expect(bridge.linkedPtyIds()).toEqual(["first", "second"]);
+      bridge.revoke("first");
+      bridge.stop();
+      (await bridge.prepare(false)).bind("new");
+      pending.bind("late");
+      expect(changed.mock.calls.map(([ids]) => ids)).toEqual([["first"], ["first", "second"], ["second"], [], ["new"]]);
+    } finally { bridge.stop(); }
+  });
+
   it.each(["grok", "claude"])("%s 仅有提醒时可回传事件，不能伪造题面、审批或代答", async provider => {
     const { bridge, deliveries, a, b } = await setupAgents(provider, false);
     try {

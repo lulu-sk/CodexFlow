@@ -984,11 +984,19 @@ if (process.env.CF_LINK?.slice(64).includes("cf-")) {
   delete process.env.CFCTL;
 }
 const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => aiBridge.revoke(id));
-const aiBridge = new ControlBridge(id => ptyManager.hasSession(id), offer => {
+/** 只向应用窗口同步联动状态和请求，排除预览窗口。 */
+function broadcastAiControl(channel: string, ...args: unknown[]) {
   for (const win of BrowserWindow.getAllWindows()) {
     if (!appWindowMetaByWindow.has(win) || win.isDestroyed()) continue;
-    try { win.webContents.send("aiControl.offer", offer); } catch {}
+    try { win.webContents.send(channel, ...args); } catch {}
   }
+}
+const aiBridge = new ControlBridge(id => ptyManager.hasSession(id),
+  offer => broadcastAiControl("aiControl.offer", offer), ids => broadcastAiControl("aiControl.links", ids));
+ipcMain.on("aiControl.requestLinks", event => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (win && appWindowMetaByWindow.has(win) && event.senderFrame === event.sender.mainFrame)
+    event.sender.send("aiControl.links", aiBridge.linkedPtyIds());
 });
 app.on("will-quit", () => aiBridge.stop());
 for (const method of ["claim", "valid", "finish", "attach", "needsHint", "signal", "sessionInfo"] as const) {
@@ -7918,14 +7926,10 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
 
   const next = settings.updateSettings(cleanPartial || {});
   if (next.aiControl === false) aiBridge.stop();
-  if (cleanPartial?.aiControlAutoAllow) {
-    for (const win of BrowserWindow.getAllWindows()) {
-      if (!appWindowMetaByWindow.has(win) || win.isDestroyed()) continue;
-      try { win.webContents.send("aiControl.autoAllow", next.aiControlAutoAllow); } catch {}
-    }
-    // 在确认框里只记住勾选项时，无需重新探测各引擎的运行环境。
-    if (Object.keys(partial).length === 1) return next;
-  }
+  if (cleanPartial?.aiControl !== undefined || cleanPartial?.aiControlAutoAllow)
+    broadcastAiControl("aiControl.settings", next.aiControl === true, next.aiControlAutoAllow);
+  // 在确认框里只记住勾选项时，无需重新探测各引擎的运行环境。
+  if (cleanPartial?.aiControlAutoAllow && Object.keys(partial).length === 1) return next;
   if (cleanPartial?.codexUltrafastMenu === false) clearCodexUltrafastCatalogCache();
   const nextClaudeAgentHistory = !!(next as any)?.claudeCode?.readAgentHistory;
   const nextCodexAccountRecordEnabled = !!(next as any)?.codexAccount?.recordEnabled;

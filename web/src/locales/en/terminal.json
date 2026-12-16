@@ -48,6 +48,8 @@
   "newOptions": "More creation options",
   "renameTab": "Rename Tab",
   "copyAgentReference": "Copy session reference",
+  "agentReferenceCopied": "Session reference copied",
+  "agentReferenceUnavailable": "This session is disconnected. Its reference can’t be copied.",
   "inputPlaceholder": "Type a message (paste images, @ search files, @/ search folders, drag & drop files).",
   "inputSendHint": {
     "ctrl_enter": "Ctrl+Enter to send, Enter for a new line.",

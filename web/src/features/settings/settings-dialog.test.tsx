@@ -109,8 +109,10 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     const control = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="switch"]'))
       .find(button => button.textContent?.includes("settings:startupOptions.aiControl.label"));
     expect(control?.getAttribute("aria-checked")).toBe("false");
+    expect(document.body.textContent).not.toContain("settings:controlPermissions.title");
     await act(async () => control!.click());
     expect(control?.getAttribute("aria-checked")).toBe("true");
+    expect(document.body.textContent).toContain("settings:controlPermissions.title");
     const ultrafast = Array.from(document.querySelectorAll("label")).find((label) =>
       label.textContent?.includes("settings:providers.codexUltrafast.label"),
     )?.querySelector("input");
@@ -277,7 +279,7 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
   vi.stubGlobal("host", { utils: { detectPwsh: vi.fn().mockResolvedValue({ ok: true, available: false }) } });
   const root = createRoot(document.createElement("div"));
   const onSave = vi.fn();
-  const values = { locale: "zh", aiControlAutoAllow: { continuous: true, crossMessage: false } } as SettingsDialogProps["values"];
+  const values = { locale: "zh", aiControl: true, aiControlAutoAllow: { continuous: true, crossMessage: false } } as SettingsDialogProps["values"];
   /** 保留同一窗口并模拟其他窗口更新联动权限。 */
   const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
   /** 按文案定位按钮和复选框。 */
@@ -290,6 +292,12 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("continuous")).toBe(true);
     expect(checked("crossMessage")).toBe(false);
     expect(checked("approve")).toBe(false);
+    values.aiControl = false;
+    await render(true);
+    expect(document.body.textContent).not.toContain("settings:controlPermissions.title");
+    values.aiControl = true;
+    await render(true);
+    expect(checked("crossMessage")).toBe(false);
     await click("controlPermissions.askAll");
     expect(checked("local")).toBe(false);
     expect(checked("continuous")).toBe(false);
