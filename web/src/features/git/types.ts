@@ -170,6 +170,7 @@ export type GitBranchPopupRepository = {
 };
 
 export type GitBranchPopupSnapshot = {
+  syncPending?: boolean;
   selectedRepoRoot: string;
   multiRoot: boolean;
   currentBranch: string;

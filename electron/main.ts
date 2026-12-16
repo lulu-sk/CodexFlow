@@ -430,6 +430,8 @@ let cachedAppBrandIconDataUrl: string | null | undefined;
  * 判定 Git 动作所属任务优先级，用于把高频读取限制在后台队列里。
  */
 function resolveGitFeatureTaskPriority(action: string): MainTaskPriority {
+  // 拉取窗口只读选项和命令能力，不能排在首屏的状态、日志、分支查询后面。
+  if (action === "pull.options.get") return "ui";
   return gitFeatureReadActions.has(action) ? "git-read" : "git-write";
 }
 

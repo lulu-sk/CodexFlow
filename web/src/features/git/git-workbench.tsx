@@ -80,6 +80,7 @@ import {
   executePushAsync,
   fetchPushTargetAsync,
   getBranchPopupAsync,
+  isStaleGitReadRequestResponse,
   getBranchCompareFilesAsync,
   getConflictMergeSnapshotAsync,
   getConflictResolverEntriesAsync,
@@ -100,6 +101,7 @@ import {
   getPushPreviewAsync,
   getShelvesAsync,
   getStashListAsync,
+  getPullOptionsAsync,
   getUpdateOptionsAsync,
   getUpdateResetPreviewAsync,
   getUpdateTrackedBranchPreviewAsync,
@@ -623,6 +625,7 @@ type GitWorkbenchDiffSnapshotRef = Pick<
 
 type GitWorkbenchHotSessionSnapshot = {
   version: 1;
+  needsRefresh: boolean;
   tabId: string;
   repoPath: string;
   repoRoot: string;
@@ -1078,6 +1081,7 @@ function normalizeGitWorkbenchHotSessionSnapshot(raw: any): GitWorkbenchHotSessi
   const diffRefRaw = raw.diffRef && typeof raw.diffRef === "object" ? raw.diffRef : null;
   return {
     version: GIT_WORKBENCH_SNAPSHOT_VERSION,
+    needsRefresh: raw.needsRefresh === true || !raw.status || !raw.branchPopup || raw.branchPopup.syncPending === true,
     tabId,
     repoPath: String(raw.repoPath || "").trim(),
     repoRoot,
@@ -3608,13 +3612,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   const hotSessionRestoringRef = useRef<boolean>(false);
   const pendingRestoreScrollRef = useRef<GitWorkbenchHotSessionSnapshot["scroll"] | null>(initialHotSessionSnapshot?.scroll || null);
   const latestHotSessionSnapshotRef = useRef<GitWorkbenchHotSessionSnapshot | null>(null);
-  const hotSessionStaleCheckKeyRef = useRef<string>(initialHotSessionSnapshot && Date.now() - Math.max(0, Number(initialHotSessionSnapshot.capturedAt) || 0) > GIT_WORKBENCH_HOT_SESSION_STALE_MS
+  const hotSessionStaleCheckKeyRef = useRef<string>(initialHotSessionSnapshot && !initialHotSessionSnapshot.needsRefresh && Date.now() - Math.max(0, Number(initialHotSessionSnapshot.capturedAt) || 0) > GIT_WORKBENCH_HOT_SESSION_STALE_MS
     ? `${initialHotSessionSnapshot.tabId}:${initialHotSessionSnapshot.repoRoot}:${initialHotSessionSnapshot.capturedAt}`
     : "");
   const repoProbePathKeyRef = useRef<string>(normalizeGitWorkbenchProjectPathKey(projectScopePath));
   const [hotSessionRestoreSettledKey, setHotSessionRestoreSettledKey] = useState<string>(() => initialHotSessionSnapshot ? buildGitWorkbenchSnapshotAppliedKey(initialHotSessionSnapshot, projectScopePath) : "");
   const diffRequestSeqRef = useRef<number>(0);
-  const bootstrapRefreshRepoPathRef = useRef<string>(initialHotSessionSnapshot?.repoPath || initialHotSessionSnapshot?.repoRoot || "");
+  const bootstrapRefreshRepoPathRef = useRef<string>(initialHotSessionSnapshot?.needsRefresh ? "" : initialHotSessionSnapshot?.repoPath || initialHotSessionSnapshot?.repoRoot || "");
   const lastLogReloadKeyRef = useRef<string>("");
   const logRequestSeqRef = useRef<number>(0);
   const worktreeRequestSeqRef = useRef<number>(0);
@@ -3787,10 +3791,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setDiff(null);
       loadedDiffRequestSignatureRef.current = "";
       pendingRestoreScrollRef.current = snapshot.scroll;
-      bootstrapRefreshRepoPathRef.current = snapshot.repoPath || snapshot.repoRoot;
+      bootstrapRefreshRepoPathRef.current = snapshot.needsRefresh ? "" : snapshot.repoPath || snapshot.repoRoot;
       hotSessionAppliedRestoreKeyRef.current = buildGitWorkbenchSnapshotAppliedKey(snapshot, projectScopePath);
       const snapshotAgeMs = Date.now() - Math.max(0, Number(snapshot.capturedAt) || 0);
-      hotSessionStaleCheckKeyRef.current = snapshotAgeMs > GIT_WORKBENCH_HOT_SESSION_STALE_MS
+      hotSessionStaleCheckKeyRef.current = !snapshot.needsRefresh && snapshotAgeMs > GIT_WORKBENCH_HOT_SESSION_STALE_MS
         ? `${snapshot.tabId}:${snapshot.repoRoot}:${snapshot.capturedAt}`
         : "";
       if (snapshot.status?.viewOptions?.showIgnored && Array.isArray(snapshot.status.ignoredEntries)) {
@@ -3817,6 +3821,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     if (!hotSessionTabId || !repoRoot) return null;
     return {
       version: GIT_WORKBENCH_SNAPSHOT_VERSION,
+      // 窗口接管时可以先显示已有内容，但尚未完成的读取或操作不能当成最终状态。
+      needsRefresh: loading || loadingFlow || pullDialogSubmitting || pushDialogSubmitting || !bootstrapRefreshRepoPathRef.current,
       tabId: hotSessionTabId,
       repoPath: projectScopePath,
       repoRoot,
@@ -6115,6 +6121,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     }
     setRepoProbeSettled(!nextPathKey && !hotSessionTabId);
     setIsRepo(false);
+    setBranchPopup(null);
     setRepoRoot("");
     setRepoBranch("");
     setRepoDetached(false);
@@ -6190,6 +6197,10 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
     hotSessionTabId,
     projectScopePath,
     repoRoot,
+    loading,
+    loadingFlow,
+    pullDialogSubmitting,
+    pushDialogSubmitting,
     isRepo,
     repoBranch,
     repoDetached,
@@ -6973,7 +6984,12 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
    * 执行通用刷新（状态/日志/分支/搁置/worktree），并始终使用最新日志筛选条件重载列表。
    */
   const runRefreshAllTaskAsync = useCallback(async (options?: { keepLog?: boolean }): Promise<void> => {
-    if (!repoPath || !active) return;
+    if (!repoPath) return;
+    if (!active) {
+      // 后台操作结束时只记下待刷新，切回后补读一次。
+      bootstrapRefreshRepoPathRef.current = "";
+      return;
+    }
     setLoading(true);
     setCommitTreeBusy(true);
     setError("");
@@ -6988,6 +7004,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       const repo = detect.data;
       if (!repo?.isRepo || !repo.repoRoot) {
         setIsRepo(false);
+        setBranchPopup(null);
         setRepoProbeSettled(true);
         setRepoRoot("");
         setRepoBranch("");
@@ -7009,8 +7026,17 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setRepoBranch(String(repo.branch || "HEAD"));
       setRepoDetached(!!repo.detached);
 
+      /** 分支就绪即开放拉取，首屏不等文件扫描、搁置列表和远端查询。 */
+      const applyBranches = (snapshot: GitBranchPopupSnapshot): void => {
+        if (refreshScopeRef.current !== refreshScope) return;
+        setBranchPopup(snapshot);
+        setRepoBranch(String(snapshot.currentBranch || repo.branch || "HEAD"));
+        setRepoDetached(!!snapshot.detached);
+      };
+      const branchTask = getBranchPopupAsync(repo.repoRoot, branchPopup ? undefined : applyBranches).then((res) => {
+        if (res.ok && res.data) applyBranches(res.data);
+      });
       const statusTask = getStatusAsync(projectScopePath || repo.repoRoot);
-      const branchTask = getBranchPopupAsync(repo.repoRoot);
       const shelfTask = getShelvesAsync(repo.repoRoot);
       const stashTask = getStashListAsync(repo.repoRoot);
       const worktreeTask = refreshWorktreeItemsAsync(repo.repoRoot);
@@ -7049,19 +7075,13 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         if (refreshScopeRef.current === refreshScope) setCommitTreeBusy(false);
       }
 
-      const [branchRes, shelfRes, stashRes] = await Promise.all([
-        branchTask,
+      const [shelfRes, stashRes] = await Promise.all([
         shelfTask,
         stashTask,
         worktreeTask,
+        branchPopup ? branchTask : undefined,
       ]);
       if (refreshScopeRef.current !== refreshScope) return;
-
-      if (branchRes.ok && branchRes.data) {
-        setBranchPopup(branchRes.data);
-        setRepoBranch(String(branchRes.data.currentBranch || repo.branch || "HEAD"));
-        setRepoDetached(!!branchRes.data.detached);
-      }
 
       if (shelfRes.ok && shelfRes.data) {
         setShelfItems(shelfRes.data.items || []);
@@ -7076,7 +7096,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
         setCommitTreeBusy(false);
       }
     }
-  }, [active, buildCommitInclusionItems, effectiveCommitAllSetting, gt, invokeLoadLogAsync, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, refreshWorktreeItemsAsync, repoPath, syncCommitInclusionState]);
+  }, [active, branchPopup, buildCommitInclusionItems, effectiveCommitAllSetting, gt, invokeLoadLogAsync, projectScopePath, refreshIgnoredEntriesAsync, refreshScope, refreshWorktreeItemsAsync, repoPath, syncCommitInclusionState]);
 
   // 同一项目跨渲染保留控制器；切换项目时新建队列，避免新仓库等待旧仓库的慢请求。
   const invokeRefreshAllTaskAsync = useLatestAsyncRunner(runRefreshAllTaskAsync);
@@ -11026,7 +11046,8 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       options: [],
     };
     let capabilities: GitPullCapabilities = { noVerify: false };
-    const updateOptionsRes = await getUpdateOptionsAsync(selectedRepository.repoRoot);
+    const updateOptionsRes = await getPullOptionsAsync(selectedRepository.repoRoot);
+    if (refreshScopeRef.current !== refreshScope) return;
     if (updateOptionsRes.ok && updateOptionsRes.data) {
       storedPullOptions = updateOptionsRes.data.options.pull || storedPullOptions;
       capabilities = updateOptionsRes.data.pullCapabilities;
@@ -11040,7 +11061,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       options: (storedPullOptions.options || []).filter((option) => option !== "rebase"),
     });
     setPullDialogOpen(true);
-  }, [branchPopup?.groups?.local, branchPopup?.repositories, branchPopup?.selectedRepoRoot, pullDialogRepositories, repoBranch, repoDetached, repoRoot]);
+  }, [branchPopup?.groups?.local, branchPopup?.repositories, branchPopup?.selectedRepoRoot, pullDialogRepositories, refreshScope, repoBranch, repoDetached, repoRoot]);
 
   /**
    * 提交独立 Pull 对话框，显式走 `branch.action -> pullRemote`，不复用 `flow.pull`。
@@ -11550,6 +11571,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
   }): Promise<GitBranchPopupSnapshot | null> => {
     if (!repoRoot) return null;
     const res = await getBranchPopupAsync(repoRoot);
+    if (refreshScopeRef.current !== refreshScope || isStaleGitReadRequestResponse(res)) return null;
     if (!res.ok || !res.data) {
       setError(getErrorText(res.error, "workbench.branches.loadFailed", "读取分支列表失败"));
       return null;
@@ -11564,7 +11586,7 @@ export default function GitWorkbench(props: GitWorkbenchProps): JSX.Element {
       setBranchPopupIndex(0);
     }
     return res.data;
-  }, [repoRoot]);
+  }, [refreshScope, repoRoot]);
 
   /**
    * 对分支快照刷新做一次短暂去抖，避免 fetch/commit 等连续成功动作导致分支状态重复拉取。

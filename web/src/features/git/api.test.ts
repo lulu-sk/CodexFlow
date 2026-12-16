@@ -187,6 +187,36 @@ describe("git api alignment", () => {
     await Promise.all([first, second]);
   });
 
+  it("分支刷新只接收最新请求的预览和结果，结束后解绑监听", async () => {
+    const first = createDeferred<{ ok: boolean }>();
+    const second = createDeferred<{ ok: boolean }>();
+    const listeners = new Set<(event: unknown) => void>();
+    const call = vi.fn(async ({ action, requestId }: { action: string; requestId: number }) => {
+      if (action === "request.cancel") return { ok: true };
+      return requestId === 1 ? first.promise : second.promise;
+    });
+    /** 用与宿主相同的订阅方式模拟分支预览。 */
+    const onProgress = (listener: (event: unknown) => void) => {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    };
+    (globalThis as any).window = { host: { gitFeature: { call, onProgress } } };
+    const preview = vi.fn();
+    const oldRead = api.getBranchPopupAsync("/repo", preview);
+    const newRead = api.getBranchPopupAsync("/repo", preview);
+    for (const listener of listeners) {
+      listener({ action: "branch.popup", requestId: 1, branchPopup: { currentBranch: "old" } });
+      listener({ action: "branch.popup", requestId: 2, branchPopup: { currentBranch: "new" } });
+    }
+    expect(preview).toHaveBeenCalledTimes(1);
+    expect(preview).toHaveBeenCalledWith({ currentBranch: "new" });
+    second.resolve({ ok: true });
+    expect((await newRead).ok).toBe(true);
+    first.resolve({ ok: true });
+    expect(api.isStaleGitReadRequestResponse(await oldRead)).toBe(true);
+    expect(listeners.size).toBe(0);
+  });
+
   it("连续状态刷新不应取消旧 status.get 请求", async () => {
     const firstStatus = createDeferred<{ ok: boolean }>();
     const call = vi.fn(async (args: any) => {

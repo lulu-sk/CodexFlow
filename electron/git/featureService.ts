@@ -54,6 +54,7 @@ import {
 } from "./changelists";
 import {
   isGitBranchFavorite,
+  listGitBranchFavorites,
   setGitBranchFavorite,
   type GitBranchFavoriteKind,
 } from "./branchFavorites";
@@ -88,6 +89,7 @@ import {
 import {
   applyUpdateOptionsPayloadDefaults,
   applyTrackedBranchSelectionsAsync,
+  getPullOptionsSnapshotAsync,
   getUpdateOptionsSnapshotAsync,
   readUpdateExecutionOptions,
   updateStoredUpdateOptionsAsync,
@@ -101,7 +103,7 @@ import {
   buildUpdateProblemAction,
   parseSmartOperationProblem,
 } from "./update/conflicts";
-import { buildRepositoryGraphAsync } from "./update/repositoryGraph";
+import { discoverRepositoryRootsAsync, type RepositoryRoot } from "./update/repositoryGraph";
 import {
   GitPreservingProcess,
   notifyLocalChangesAreNotRestored as notifyUpdateLocalChangesNotRestored,
@@ -175,6 +177,7 @@ export type GitFeatureActionArgs = {
   emitProgress?: (payload: {
     requestId: number;
     action: string;
+    branchPopup?: unknown;
     repoRoot?: string;
     message: string;
     detail?: string;
@@ -989,10 +992,12 @@ function resolveConsoleRepoPath(repoPathInput: string): string {
  * 读取当前分支与 HEAD 信息。
  */
 async function getHeadInfoAsync(ctx: GitFeatureContext, repoRoot: string): Promise<{ branch?: string; detached: boolean; headSha?: string }> {
-  const branchRes = await runGitExecQuietAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 5000);
+  const [branchRes, shaRes] = await Promise.all([
+    runGitExecQuietAsync(ctx, repoRoot, ["symbolic-ref", "-q", "HEAD"], 5000),
+    runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 5000),
+  ]);
   const branch = decodeGitEscapedText(String(branchRes.stdout || "").trim().replace(/^refs\/heads\//, ""));
   const detached = !branch;
-  const shaRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "HEAD"], 5000);
   const headSha = shaRes.ok ? String(shaRes.stdout || "").trim() : undefined;
   return {
     branch: branch || undefined,
@@ -1133,16 +1138,9 @@ type BranchPopupLocalRow = {
   name: string;
   hash: string;
   upstream?: string;
-  trackShort?: string;
   remote?: string;
   remoteBranch?: string;
   sync?: GitBranchSyncState;
-};
-
-type BranchPopupRepositoryNode = {
-  repoRoot: string;
-  rootName: string;
-  kind: "repository" | "submodule";
 };
 
 /**
@@ -1175,7 +1173,6 @@ function parseLocalBranchPopupRows(raw: string, remoteNames: string[]): BranchPo
       name,
       hash: String(segs[1] || "").trim(),
       upstream,
-      trackShort: String(segs[3] || "").trim() || undefined,
       remote: parsedUpstream?.remote,
       remoteBranch: parsedUpstream?.branch,
     });
@@ -1192,6 +1189,7 @@ function parseBranchPopupBranchRows(
     repoRoot?: string;
     repositoryName?: string;
     favoriteKind?: GitBranchFavoriteKind;
+    trackingHashes?: Map<string, string>;
     favoriteLookup?: (name: string, kind: GitBranchFavoriteKind) => boolean;
     secondaryTextResolver?: (upstream: string | undefined, name: string) => string | undefined;
   },
@@ -1220,6 +1218,7 @@ function parseBranchPopupBranchRows(
     if (!name) continue;
     const upstream = decodeGitEscapedText(String(segs[2] || "").trim()) || undefined;
     const favoriteKind = options?.favoriteKind;
+    if (segs[3] && segs[1]) options?.trackingHashes?.set(decodeGitEscapedText(segs[3]), segs[1]);
     out.push({
       name,
       hash: String(segs[1] || "").trim(),
@@ -1436,41 +1435,29 @@ async function readBranchSyncRemoteHeadsAsync(
 }
 
 /**
- * 读取本地跟踪引用的哈希与 ahead/behind 计数，供分支同步状态拼装复用。
+ * 复用本地分支和跟踪引用的哈希，只有两端不同时才遍历提交历史。
  */
 async function readLocalBranchIncomingOutgoingSnapshotAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
-  branchName: string,
-  remoteName: string,
-  remoteBranch: string,
-  trackShort?: string,
-): Promise<{ trackingHash?: string; incoming?: number; outgoing?: number }> {
-  const trackingRef = `refs/remotes/${remoteName}/${remoteBranch}`;
-  const trackingRes = await runGitExecQuietAsync(ctx, repoRoot, ["rev-parse", "--verify", "-q", trackingRef], 8_000);
-  const trackingHash = trackingRes.ok ? String(trackingRes.stdout || "").trim() || undefined : undefined;
+  localHash: string,
+  trackingHash?: string,
+): Promise<{ incoming?: number; outgoing?: number }> {
   if (!trackingHash) return {};
-  if (trackShort === "=") {
-    return {
-      trackingHash,
-      incoming: 0,
-      outgoing: 0,
-    };
-  }
+  if (localHash === trackingHash) return { incoming: 0, outgoing: 0 };
 
   const countRes = await runGitExecQuietAsync(
     ctx,
     repoRoot,
-    ["rev-list", "--left-right", "--count", `refs/heads/${branchName}...${trackingRef}`],
+    ["rev-list", "--left-right", "--count", `${localHash}...${trackingHash}`],
     12_000,
   );
-  if (!countRes.ok) return { trackingHash };
+  if (!countRes.ok) return {};
 
   const parts = String(countRes.stdout || "").trim().split(/\s+/);
   const outgoing = Number.parseInt(String(parts[0] || "0"), 10);
   const incoming = Number.parseInt(String(parts[1] || "0"), 10);
   return {
-    trackingHash,
     incoming: Number.isFinite(incoming) ? Math.max(0, incoming) : undefined,
     outgoing: Number.isFinite(outgoing) ? Math.max(0, outgoing) : undefined,
   };
@@ -1483,41 +1470,29 @@ async function attachLocalBranchSyncStatesAsync(
   ctx: GitFeatureContext,
   repoRoot: string,
   rows: BranchPopupLocalRow[],
-  remoteHeadsByRemote: Map<string, Map<string, string>>,
-): Promise<BranchPopupLocalRow[]> {
-  const out: BranchPopupLocalRow[] = [];
+  trackingHashes: Map<string, string>,
+): Promise<void> {
+  const remoteHeadsByRemote = await readBranchSyncRemoteHeadsAsync(ctx, repoRoot, rows.map((row) => row.remote || ""));
   for (const row of rows) {
-    if (!row.upstream || !row.remote || !row.remoteBranch) {
-      out.push(row);
-      continue;
-    }
+    if (ctx.abortSignal?.aborted) return;
+    if (!row.upstream || !row.remote || !row.remoteBranch) continue;
 
-    const snapshot = await readLocalBranchIncomingOutgoingSnapshotAsync(
-      ctx,
-      repoRoot,
-      row.name,
-      row.remote,
-      row.remoteBranch,
-      row.trackShort,
-    );
+    const trackingHash = trackingHashes.get(`${row.remote}/${row.remoteBranch}`);
+    const snapshot = await readLocalBranchIncomingOutgoingSnapshotAsync(ctx, repoRoot, row.hash, trackingHash);
     const remoteHeads = remoteHeadsByRemote.get(row.remote);
     const remoteHead = remoteHeads?.get(row.remoteBranch);
-    const hasUnfetched = !!remoteHead && remoteHead !== snapshot.trackingHash;
+    const hasUnfetched = !!remoteHead && remoteHead !== trackingHash;
     const gone = remoteHeadsByRemote.has(row.remote) && !remoteHead;
-    out.push({
-      ...row,
-      sync: buildGitBranchSyncState({
-        upstream: row.upstream,
-        remote: row.remote,
-        remoteBranch: row.remoteBranch,
-        incoming: snapshot.incoming,
-        outgoing: snapshot.outgoing,
-        hasUnfetched,
-        gone,
-      }),
+    row.sync = buildGitBranchSyncState({
+      upstream: row.upstream,
+      remote: row.remote,
+      remoteBranch: row.remoteBranch,
+      incoming: snapshot.incoming,
+      outgoing: snapshot.outgoing,
+      hasUnfetched,
+      gone,
     });
   }
-  return out;
 }
 
 /**
@@ -1563,79 +1538,53 @@ function collectFavoriteBranchItems(args: {
   return out;
 }
 
-/**
- * 为指定仓库构建完整 branch popup 快照，统一收敛 tracked branch 文案、favorites 与 incoming/outgoing 状态。
- */
-async function buildBranchPopupRepositorySnapshotAsync(
-  ctx: GitFeatureContext,
-  repo: BranchPopupRepositoryNode,
-  options?: {
-    syncEnabled?: boolean;
-    showOnlyMy?: boolean;
-  },
-): Promise<{
-  repoRoot: string;
-  rootName: string;
-  kind: "repository" | "submodule";
-  currentBranch: string;
-  detached: boolean;
-  headSha?: string;
-  syncEnabled: boolean;
-  showOnlyMy: boolean;
-  remotes: GitRemoteConfigRow[];
-  currentBranchSync?: GitBranchSyncState;
-  groups: {
-    favorites: Array<Record<string, any>>;
-    recent: Array<Record<string, any>>;
-    local: Array<Record<string, any>>;
-    remote: Array<Record<string, any>>;
-  };
-}> {
-  const repoRoot = String(repo.repoRoot || "").trim();
-  const headInfo = await getHeadInfoAsync(ctx, repoRoot);
-  const [remoteNames, localRes] = await Promise.all([
+/** 当前仓库的本地引用与子模块发现互不依赖，可以同时读取。 */
+async function readBranchPopupRefsAsync(ctx: GitFeatureContext, repoRoot: string) {
+  const [headInfo, remoteNames, remotes] = await Promise.all([
+    getHeadInfoAsync(ctx, repoRoot),
     readRemoteNamesAsync(ctx, repoRoot),
+    readGitRemoteConfigRowsAsync(ctx, repoRoot),
+  ]);
+  const [localRes, remoteRes, recentRes] = await Promise.all([
     runGitExecAsync(
       ctx,
       repoRoot,
-      ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
+      ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)", "refs/heads"],
       8_000,
     ),
+    runGitExecAsync(
+      ctx,
+      repoRoot,
+      ["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(objectname)%00%(upstream:short)%00%(refname:lstrip=2)", "refs/remotes"],
+      8_000,
+    ),
+    runGitExecAsync(ctx, repoRoot, ["for-each-ref", "--sort=-committerdate", "--count=10", "--format=%(refname:lstrip=2)", "refs/heads"], 8_000),
   ]);
+  return { headInfo, remoteNames, remotes, localRes, remoteRes, recentRes };
+}
+
+/** 先整理本地引用，拉取窗口和远端同步共用同一批分支数据。 */
+async function buildBranchPopupRepositorySnapshotAsync(
+  ctx: GitFeatureContext,
+  repo: RepositoryRoot,
+  settings: ReturnType<typeof readGitBranchSyncSettings>,
+  refs: Awaited<ReturnType<typeof readBranchPopupRefsAsync>>,
+) {
+  const { repoRoot } = repo;
+  const { headInfo, remoteNames, remotes, localRes, remoteRes, recentRes } = refs;
   if (!localRes.ok) throw new Error(toGitErrorMessage(localRes, `读取仓库 ${repo.rootName} 的本地分支失败`));
 
-  const remoteRes = await runGitExecAsync(
-    ctx,
-    repoRoot,
-    ["for-each-ref", "--sort=refname", "--format=%(refname:short)%00%(objectname)%00%(upstream:short)", "refs/remotes"],
-    8_000,
-  );
   if (!remoteRes.ok) throw new Error(toGitErrorMessage(remoteRes, `读取仓库 ${repo.rootName} 的远程分支失败`));
 
-  const recentRes = await runGitExecAsync(
-    ctx,
-    repoRoot,
-    ["for-each-ref", "--sort=-committerdate", "--count=10", "--format=%(refname:lstrip=2)", "refs/heads"],
-    8_000,
-  );
-
-  const favoriteLookup = (name: string, kind: GitBranchFavoriteKind): boolean => (
-    isGitBranchFavorite(ctx.userDataPath, repoRoot, kind, name)
-  );
+  const favorites = {
+    local: listGitBranchFavorites(ctx.userDataPath, repoRoot, "local"),
+    remote: listGitBranchFavorites(ctx.userDataPath, repoRoot, "remote"),
+  };
+  /** 每类收藏只读一次，避免为每个分支重复解析同一文件。 */
+  const favoriteLookup = (name: string, kind: GitBranchFavoriteKind): boolean => favorites[kind].has(name);
   const localBaseRows = parseLocalBranchPopupRows(localRes.stdout, remoteNames);
-  const syncEnabled = options?.syncEnabled !== false;
-  const showOnlyMy = options?.showOnlyMy === true;
-  const remoteHeadsByRemote = syncEnabled
-    ? await readBranchSyncRemoteHeadsAsync(
-        ctx,
-        repoRoot,
-        localBaseRows.map((row) => String(row.remote || "").trim()).filter(Boolean),
-      )
-    : new Map<string, Map<string, string>>();
-  const localWithSync = syncEnabled
-    ? await attachLocalBranchSyncStatesAsync(ctx, repoRoot, localBaseRows, remoteHeadsByRemote)
-    : localBaseRows;
-  const local = localWithSync.map((item) => ({
+  const { enabled: syncEnabled, showOnlyMy } = settings;
+  const local = localBaseRows.map((item) => ({
     ...item,
     secondaryText: item.upstream,
     favorite: favoriteLookup(item.name, "local"),
@@ -1643,13 +1592,14 @@ async function buildBranchPopupRepositorySnapshotAsync(
     repoRoot,
     repositoryName: repo.rootName,
   }));
+  const trackingHashes = new Map<string, string>();
   const remote = filterRemoteBranchPopupRows(parseBranchPopupBranchRows(remoteRes.stdout, {
+    trackingHashes,
     repoRoot,
     repositoryName: repo.rootName,
     favoriteKind: "remote",
     favoriteLookup,
   }), remoteNames);
-  const remotes = await readGitRemoteConfigRowsAsync(ctx, repoRoot);
   const myBranchNames = showOnlyMy
     ? await filterMyBranchPopupRowsAsync(ctx, repoRoot, local, remote)
     : { localNames: new Set<string>(), remoteNames: new Set<string>() };
@@ -1663,7 +1613,7 @@ async function buildBranchPopupRepositorySnapshotAsync(
     .map((name) => {
       const hit = localByName.get(name);
       return hit
-        ? { ...hit }
+        ? hit
         : {
             name,
             current: name === headInfo.branch,
@@ -1672,9 +1622,9 @@ async function buildBranchPopupRepositorySnapshotAsync(
             repositoryName: repo.rootName,
           };
     })
-    .filter((item) => !showOnlyMy || filteredLocal.some((branch) => branch.name === item.name));
+    .filter((item) => !showOnlyMy || localByName.has(item.name));
 
-  return {
+  const snapshot = {
     repoRoot,
     rootName: repo.rootName,
     kind: repo.kind,
@@ -1684,7 +1634,7 @@ async function buildBranchPopupRepositorySnapshotAsync(
     syncEnabled,
     showOnlyMy,
     remotes,
-    currentBranchSync: syncEnabled ? filteredLocal.find((item) => item.name === headInfo.branch)?.sync : undefined,
+    currentBranchSync: undefined as GitBranchSyncState | undefined,
     groups: {
       favorites: collectFavoriteBranchItems({
         local: filteredLocal,
@@ -1696,38 +1646,40 @@ async function buildBranchPopupRepositorySnapshotAsync(
       remote: filteredRemote,
     },
   };
+  /** 远端探测完成后只补同步标记，保留本次读取的分组、筛选与排序。 */
+  async function loadSyncAsync() {
+    await attachLocalBranchSyncStatesAsync(ctx, repoRoot, filteredLocal, trackingHashes);
+    snapshot.currentBranchSync = localByName.get(snapshot.currentBranch)?.sync;
+    for (const item of snapshot.groups.favorites) {
+      if (item.section === "local") item.sync = localByName.get(item.name)?.sync;
+    }
+  }
+  return { snapshot, loadSyncAsync };
 }
 
 /**
  * 读取分支弹窗数据（最近/本地/远程）。
  */
-async function getBranchPopupDataAsync(ctx: GitFeatureContext, repoRoot: string): Promise<GitFeatureActionResult> {
+async function getBranchPopupDataAsync(ctx: GitFeatureContext, repoRoot: string, preview: boolean): Promise<GitFeatureActionResult> {
   try {
     const branchSyncSettings = readGitBranchSyncSettings(ctx.userDataPath);
-    const repositoryGraph = await buildRepositoryGraphAsync({
-      repoRoot,
-      runGitExecAsync: async (runtimeRepoRoot, argv, timeoutMs) => {
-        return await runGitExecAsync(ctx, runtimeRepoRoot, argv, timeoutMs);
-      },
-    }, {});
-    const repositories = await Promise.all(repositoryGraph.roots.map(async (node) => {
-      return await buildBranchPopupRepositorySnapshotAsync(ctx, {
-        repoRoot: node.repoRoot,
-        rootName: node.rootName,
-        kind: node.kind,
-      }, {
-        syncEnabled: branchSyncSettings.enabled,
-        showOnlyMy: branchSyncSettings.showOnlyMy,
-      });
+    const requestedRepoRoot = toFsPathAbs(repoRoot);
+    const [roots, requestedRefs] = await Promise.all([
+      discoverRepositoryRootsAsync(createGitUpdateRepositoryGraphRuntime(ctx, requestedRepoRoot), [requestedRepoRoot]),
+      readBranchPopupRefsAsync(ctx, requestedRepoRoot),
+    ]);
+    const sources = await Promise.all(roots.map(async (node) => {
+      const refs = toFsPathKey(node.repoRoot) === toFsPathKey(requestedRepoRoot) ? requestedRefs : await readBranchPopupRefsAsync(ctx, node.repoRoot);
+      return buildBranchPopupRepositorySnapshotAsync(ctx, node, branchSyncSettings, refs);
     }));
-    const requestedRepoRoot = String(repositoryGraph.requestedRepoRoot || repoRoot).trim() || repoRoot;
+    const repositories = sources.map((source) => source.snapshot);
     const selectedRepoRoot = repositories.some((item) => toFsPathKey(item.repoRoot) === toFsPathKey(requestedRepoRoot))
       ? requestedRepoRoot
       : (repositories[0]?.repoRoot || requestedRepoRoot);
     const selectedRepository = repositories.find((item) => toFsPathKey(item.repoRoot) === toFsPathKey(selectedRepoRoot)) || repositories[0];
     if (!selectedRepository) return { ok: false, error: "未找到可用仓库分支数据" };
 
-    return {
+    const result = {
       ok: true,
       data: {
         selectedRepoRoot,
@@ -1755,6 +1707,14 @@ async function getBranchPopupDataAsync(ctx: GitFeatureContext, repoRoot: string)
         groups: selectedRepository.groups,
       },
     };
+    if (branchSyncSettings.enabled) {
+      if (preview && ctx.requestId && ctx.emitProgress && repositories.some((repo) => repo.groups.local.some((row) => row.remote))) {
+        ctx.emitProgress({ requestId: ctx.requestId, action: ctx.action, repoRoot, message: "正在检查分支同步状态", branchPopup: { ...result.data, syncPending: true } });
+      }
+      await Promise.all(sources.map((source) => source.loadSyncAsync()));
+      result.data.currentBranchSync = selectedRepository.currentBranchSync;
+    }
+    return result;
   } catch (error) {
     return {
       ok: false,
@@ -1855,7 +1815,7 @@ async function resolveRemoteCheckoutLocalBranchAsync(
   const localRes = await runGitExecQuietAsync(
     ctx,
     repoRoot,
-    ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)%00%(upstream:trackshort)", "refs/heads"],
+    ["for-each-ref", "--sort=refname", "--format=%(refname:lstrip=2)%00%(objectname)%00%(upstream:short)", "refs/heads"],
     8_000,
   );
   if (!localRes.ok) return "";
@@ -2107,7 +2067,7 @@ async function switchRefAsync(
     return buildSwitchProblemResult(firstAttempt.commandRes, initialProblem, actionPayload);
   }
 
-  const optionsSnapshot = await getUpdateOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot), payload || {});
+  const optionsSnapshot = readUpdateExecutionOptions(createGitUpdateConfigRuntime(ctx, repoRoot), payload);
   const saveRes = await saveLocalChangesForUpdateAsync(
     ctx,
     repoRoot,
@@ -8469,7 +8429,7 @@ async function resolveUpdateSaveChangesPolicyAsync(
   repoRoot: string,
   payload?: any,
 ): Promise<GitUpdateSaveChangesPolicy> {
-  return (await getUpdateOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot), payload || {})).methodResolution.saveChangesPolicy;
+  return readUpdateExecutionOptions(createGitUpdateConfigRuntime(ctx, repoRoot), payload).methodResolution.saveChangesPolicy;
 }
 
 /**
@@ -11915,7 +11875,7 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
       return withIndexTransaction([key], 120_000, ctx.abortSignal, () => run(ctx, repoRoot, args.payload || {}));
     };
 
-    if (action === "branch.popup") return await getBranchPopupDataAsync(ctx, repoRoot);
+    if (action === "branch.popup") return await getBranchPopupDataAsync(ctx, repoRoot, args.payload?.preview === true);
     if (action === "branch.switch") return await switchRefAsync(ctx, repoRoot, String(args.payload?.ref || ""), args.payload || {});
     if (action === "branch.action") return await runBranchActionAsync(ctx, repoRoot, args.payload || {});
     if (action === "operation.continue" || action === "operation.abort") {
@@ -11974,6 +11934,9 @@ export async function dispatchGitFeatureAction(args: GitFeatureActionArgs): Prom
     }
     if (action === "update.trackedBranchApply") {
       return await applyTrackedBranchSelectionsAsync(createGitUpdateConfigRuntime(ctx, repoRoot), args.payload || {});
+    }
+    if (action === "pull.options.get") {
+      return { ok: true, data: await getPullOptionsSnapshotAsync(createGitUpdateConfigRuntime(ctx, repoRoot)) };
     }
     if (action === "update.options.get") {
       return {
