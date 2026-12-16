@@ -8970,7 +8970,7 @@ async function executeBranchToTargetUpdateAsync(
 }
 
 /**
- * 执行远端拉取后的 Merge/Rebase 链路，先显式 fetch，再复用统一 updater 处理 warning/problem。
+ * 先拦截未完成的更新，避免把冲突文件再次写入搁置补丁。
  */
 async function executePullRemoteCompositeUpdateAsync(
   ctx: GitFeatureContext,
@@ -8981,6 +8981,10 @@ async function executePullRemoteCompositeUpdateAsync(
   payload: any,
   fallbackMethod: "merge" | "rebase",
 ): Promise<GitFeatureActionResult> {
+  const unfinishedState = await detectUpdateUnfinishedStateAsync(ctx, repoRoot, "preflight", "not-applicable");
+  if (unfinishedState) {
+    return { ok: false, error: unfinishedState.message, data: { unfinishedState, shouldRefresh: true } };
+  }
   emitGitFeatureProgress(ctx, repoRoot, "正在获取远端分支", `${remote}/${remoteBranch}`);
   const fetchRes = await runGitSpawnAsync(ctx, repoRoot, ["fetch", remote, remoteBranch], 300_000);
   if (!fetchRes.ok) {

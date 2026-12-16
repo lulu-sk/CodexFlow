@@ -9,6 +9,7 @@ export type GitScannedWorkingTreeChange = {
   path: string;
   untracked: boolean;
   ignored: boolean;
+  conflicted: boolean;
 };
 
 /**
@@ -33,6 +34,7 @@ export async function scanWorkingTreeChangesAsync(
         path: String(entry.path || "").trim().replace(/\\/g, "/"),
         untracked: entry.untracked === true,
         ignored: entry.ignored === true,
+        conflicted: entry.conflictState === "conflict",
       }))
       .filter((entry) => !!entry.path),
   };
