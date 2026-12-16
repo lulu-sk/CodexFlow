@@ -16,7 +16,7 @@ export function resolveClaudeStartupCmd(cmd: string | null | undefined): string 
 
 /**
  * 构造 Claude 的“继续对话”启动命令：
- * - 优先 `--resume <sessionId>`（若可用），失败时回退 `--continue`
+ * - 仅缺少会话编号时使用 `--continue`，运行中崩溃不能切到最近的其他会话。
  * - 适配 WSL（bash）、PowerShell 与 CMD 执行环境
  */
 export function buildClaudeResumeStartupCmd(args: {
@@ -26,28 +26,11 @@ export function buildClaudeResumeStartupCmd(args: {
 }): string {
   const baseCmdRaw = resolveClaudeStartupCmd(args.cmd);
   const sessionId = String(args.sessionId || "").trim();
-  const hasSessionId = sessionId.length > 0;
-
-  if (isCmdTerminal(args.terminalMode)) {
-    const baseArgv = splitCommandLineToArgv(baseCmdRaw);
-    const base = baseArgv.length > 0 ? baseArgv : ["claude"];
-    const cont = buildCmdCall([...base, "--continue"]);
-    if (!hasSessionId) return cont;
-    const resume = buildCmdCall([...base, "--resume", sessionId]);
-    return `${resume} || ${cont}`;
-  }
-
   if (isWindowsLikeTerminal(args.terminalMode)) {
     const baseArgv = splitCommandLineToArgv(baseCmdRaw);
     const base = baseArgv.length > 0 ? baseArgv : ["claude"];
-    const cont = buildPowerShellCall([...base, "--continue"]);
-    if (!hasSessionId) return cont;
-    const resume = buildPowerShellCall([...base, "--resume", sessionId]);
-    return `${resume}; if ($LASTEXITCODE -ne 0) { ${cont} }`;
+    const buildCall = isCmdTerminal(args.terminalMode) ? buildCmdCall : buildPowerShellCall;
+    return buildCall([...base, ...(sessionId ? ["--resume", sessionId] : ["--continue"])]);
   }
-
-  const cont = `${baseCmdRaw} --continue`;
-  if (!hasSessionId) return cont;
-  const resume = `${baseCmdRaw} --resume ${bashSingleQuote(sessionId)}`;
-  return `${resume} || ${cont}`;
+  return sessionId ? `${baseCmdRaw} --resume ${bashSingleQuote(sessionId)}` : `${baseCmdRaw} --continue`;
 }

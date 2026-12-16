@@ -127,6 +127,8 @@ type ConsoleTab = {
   windowId?: string;
   /** 当前标签绑定的历史会话标识，用于新会话自动关联和继续会话直接查看历史。 */
   historySessionId?: string;
+  /** 异常退出的标签在恢复前保留退出码和草稿。 */
+  engineExitCode?: number;
   logs: string[]; // kept for visual compatibility; no longer used once terminal mounts
   createdAt: number;
 };
@@ -545,12 +547,10 @@ type ShellLabel = 'PowerShell' | 'PowerShell 7' | 'CMD' | 'WSL';
 type BlockingNotice =
   | { type: 'shell-mismatch'; expected: ShellLabel; current: ShellLabel }
   | { type: 'external-console'; env: ShellLabel };
-type ResumeStrategy = 'legacy-only' | 'experimental_resume' | 'resume+fallback' | 'force-legacy-cli';
+type ResumeStrategy = 'legacy-only' | 'experimental_resume' | 'resume' | 'force-legacy-cli';
 type ResumeStartup = {
   providerId: HistorySession["providerId"];
   startupCmd: string;
-  /** Codex 的现代恢复命令，主进程只为这一段补充模型清单。 */
-  codexResumePrimaryCmd?: string;
   session?: HistorySession;
   /** 用于日志/调试展示的“恢复目标”标识（路径 / sessionId / latest 等）。 */
   resumeLabel: string;

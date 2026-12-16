@@ -11,7 +11,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
-type Tab = { id: string; windowId: string };
+type Tab = { id: string; windowId: string; providerId?: string; engineExitCode?: number };
 type TabsByProject = Record<string, Tab[]>;
 const roots: Root[] = [];
 
@@ -24,13 +24,12 @@ function readReconcileEffect(): string {
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node) && node.expression.getText(file) === "useEffect") {
       const callback = node.arguments[0];
-      if (callback && ts.isFunctionExpression(callback) && callback.name?.text === "reconcileConsolePtyBindings") {
-        result = source.slice(node.getStart(file), node.getEnd());
+      if (callback && ts.isFunctionExpression(callback) && ["reconcileConsolePtyBindings", "observePtyExit"].includes(callback.name?.text || "")) {
+        result += source.slice(node.getStart(file), node.getEnd()) + ";\n";
         return;
       }
     }
-    if (!result)
-      ts.forEachChild(node, visit);
+    ts.forEachChild(node, visit);
   }
   visit(file);
   if (!result)
@@ -43,10 +42,19 @@ const effectSource = readReconcileEffect();
 /** 在真实 React 生命周期中执行应用副作用，观察终端关闭和绑定清理。 */
 function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, string>) {
   const close = vi.fn();
-  window.host = { pty: { close } } as any;
+  const onExit = vi.fn();
+  window.host = { pty: { close, onExit } } as any;
   const deps = {
     useEffect,
     tabsByProject,
+    tabsByProjectRef: { current: tabsByProject },
+    setTabsByProject: vi.fn(),
+    resolveHistoryTabLookupContext: (id: string) => ({ projectId: "project", tab: tabsByProject.project.find(tab => tab.id === id) }),
+    isBuiltInSessionProviderId: (id: string) => id === "codex",
+    clearHistoryBindingRetry: vi.fn(),
+    historyActiveTurnStartedAtByTabRef: { current: {} },
+    clearPendingOscCompletion: vi.fn(),
+    cancelAgentTurnTimer: vi.fn(),
     ptyByTab,
     currentWindowId: "main",
     inputHeightByTabRef: { current: new Map<string, number>() },
@@ -82,7 +90,7 @@ function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, st
   function render(): void {
     act(() => root.render(React.createElement(BindingHarness)));
   }
-  return { deps, close, render };
+  return { deps, close, render, onExit };
 }
 
 describe("应用终端与标签页的生命周期", () => {
@@ -90,6 +98,22 @@ describe("应用终端与标签页的生命周期", () => {
     for (const root of roots.splice(0))
       act(() => root.unmount());
     delete (window as any).host;
+  });
+
+  it.each([["codex", 37], ["codex", 0], ["terminal", 37]] as const)("%s 退出码 %s 时解绑并停止计时，仅异常引擎显示恢复入口", (providerId, exitCode) => {
+    const tab = { id: "chat", providerId, windowId: "main" };
+    const { deps, render, onExit } = createHarness({ project: [tab] }, { chat: "old" });
+    render();
+    const exit = onExit.mock.calls[0][0];
+    exit({ id: "old", exitCode });
+    expect(deps.ptyByTab).toEqual({});
+    expect(deps.cancelAgentTurnTimer).toHaveBeenCalledWith("chat", "pty-exit");
+    expect(deps.clearPendingOscCompletion).toHaveBeenCalledWith("chat", "pty-exit");
+    expect(deps.tabsByProjectRef.current.project[0].engineExitCode).toBe(providerId === "codex" && exitCode ? exitCode : undefined);
+    deps.ptyByTabRef.current.chat = "new";
+    exit({ id: "old", exitCode: 42 });
+    expect(deps.ptyByTabRef.current.chat).toBe("new");
+    expect(deps.cancelAgentTurnTimer).toHaveBeenCalledTimes(1);
   });
 
   it("恢复快照时关闭幽灵终端，保留其他项目和其他窗口的终端", () => {

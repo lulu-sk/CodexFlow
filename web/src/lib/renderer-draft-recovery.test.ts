@@ -82,6 +82,18 @@ describe("renderer-draft-recovery（渲染刷新草稿恢复）", () => {
     });
   });
 
+  it("刷新窗口后只保留异常退出的状态与原会话编号，兼容旧标签", () => {
+    const tab = { name: "对话", createdAt: 1, providerId: "codex" };
+    saveConsoleSession({ version: 1, savedAt: Date.now(), bootId: "same", ptyByTab: {}, tabsByProject: { project: [
+      { ...tab, id: "exited", historySessionId: "original", engineExitCode: -1 },
+      { ...tab, id: "normal", engineExitCode: 0 },
+      { ...tab, id: "legacy" },
+    ] } });
+    const tabs = loadConsoleSession({ currentBootId: "same" })!.tabsByProject.project;
+    expect(tabs[0].historySessionId).toBe("original");
+    expect(tabs.map(item => item.engineExitCode)).toEqual([-1, undefined, undefined]);
+  });
+
   it("重启时丢弃旧终端，按项目保留多份图文草稿且取回后不再出现", () => {
     const base = { version: 1 as const, savedAt: Date.now(), bootId: "old" };
     saveConsoleSession({ ...base, tabsByProject: { project: [

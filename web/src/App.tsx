@@ -1835,6 +1835,7 @@ export default function CodexFlowManagerUI() {
         windowId: resolveTabWindowId(tab),
         admin: tab.admin,
         historySessionId: tab.historySessionId,
+        engineExitCode: tab.engineExitCode,
         createdAt: tab.createdAt,
         logs: [],
       }));
@@ -1918,6 +1919,7 @@ export default function CodexFlowManagerUI() {
   }, [ptyByTab]);
   const ptyAliveRef = useRef<Record<string, boolean>>(initialPtyAlive);
   const [ptyAlive, setPtyAlive] = useState<Record<string, boolean>>(() => initialPtyAlive);
+  const [recoveringTabs, setRecoveringTabs] = useState<string[]>([]);
   const tabExecEnvByTabRef = useRef<Record<string, Required<ProviderEnv>>>({});
   useEffect(() => {
     const snapshot = restoredConsoleSession?.tabEnvByTab || {};
@@ -2267,6 +2269,7 @@ export default function CodexFlowManagerUI() {
             windowId: resolveTabWindowId(tab),
             admin: tab.admin,
             historySessionId: tab.historySessionId,
+            engineExitCode: tab.engineExitCode,
             createdAt: tab.createdAt,
             logs: [],
           }));
@@ -2314,6 +2317,7 @@ export default function CodexFlowManagerUI() {
               windowId: resolveTabWindowId(tab),
               admin: tab.admin,
               historySessionId: tab.historySessionId,
+              engineExitCode: tab.engineExitCode,
               createdAt: tab.createdAt,
               logs: [],
             }));
@@ -3807,6 +3811,22 @@ export default function CodexFlowManagerUI() {
 
   /** 在状态栏内部更新秒表，避免牵动项目列表、历史列表和输入框。 */
   function renderAgentTurnClock(tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) {
+    if (tab.engineExitCode && !ptyByTab[tab.id]) {
+      const recovering = recoveringTabs.includes(tab.id);
+      return (
+        <div className={`flex h-5 items-center gap-2 text-xs ${wrapperClassName}`}>
+          <span role="alert" className="flex min-w-0 items-center gap-1 text-amber-700 dark:text-amber-400">
+            <TriangleAlert aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
+            <span className="truncate">{t("terminal:engineExited", { code: tab.engineExitCode })}</span>
+          </span>
+          <button type="button" disabled={recovering} onClick={() => void recoverEngineTab(tab.id)}
+            className="inline-flex shrink-0 items-center gap-1 text-[var(--cf-accent)] hover:underline disabled:opacity-60">
+            {recovering && <Loader2 aria-hidden="true" className="h-3 w-3 animate-spin" />}
+            {t("terminal:resumeAfterExit")}
+          </button>
+        </div>
+      );
+    }
     const state = agentTurnTimerByTab[tab.id];
     return <AgentTurnClock active={activeTabId === tab.id} working={state?.status === "working" && state.pausedAt === undefined} scheduledAt={state?.autoContinueScheduledAt}>
       {() => renderAgentTurnStatusBar(tab, actions, wrapperClassName)}
@@ -7166,6 +7186,8 @@ export default function CodexFlowManagerUI() {
     const currentSessionId = String(
       agentSessionIdByTabRef.current[currentContext.tabId] || currentContext.tab.historySessionId || "",
     ).trim();
+    // 已退出的终端不能按时间猜测会话，避免接入同项目的其他对话。
+    if (currentContext.tab.engineExitCode && !currentSessionId) return null;
     const activeTurnStartedAt = Number(historyActiveTurnStartedAtByTabRef.current[currentContext.tabId]);
     const hasActiveDiscovery = Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0;
     const match = findBestHistorySessionForTab(sessions, {
@@ -7182,6 +7204,7 @@ export default function CodexFlowManagerUI() {
     )
       setHistorySessions((current) => mergeHistorySessions(current, sessions));
     if (!match) {
+      if (currentContext.tab.engineExitCode) return null;
       const cached = historyMatchByTabRef.current[currentContext.tabId];
       return cached?.signature === currentContext.signature ? cached : null;
     }
@@ -9161,6 +9184,7 @@ export default function CodexFlowManagerUI() {
       notifyLog(`externalCompletion skip: no tab match provider=${providerId} tab=${String(payload?.tabId || "")} env=${payload?.envLabel || ""}`);
       return;
     }
+    if (!ptyByTabRef.current[resolvedTabId]) return;
     const eventAt = Date.parse(payload?.timestamp || "");
     const currentTimer = agentTurnTimerByTabRef.current[resolvedTabId];
     const isSubagentCompletion = String(payload.completionKind || "").trim().toLowerCase() === "subagent"
@@ -10195,27 +10219,37 @@ export default function CodexFlowManagerUI() {
     return () => { try { unsubAdd(); } catch {}; try { unsubUpd(); } catch {}; try { unsubRem(); } catch {}; try { unsubInvalidate(); } catch {}; };
   }, [applyHistoryIndexChanges, bindPendingHistoryFromIndexItems, clearHistoryBindingRetry, clearHistoryCache, HISTORY_PAGE_SIZE, historyScopeDescriptor.cacheKey, historyScopeDescriptor.effectiveScope, historyScopeDescriptor.projectNeedles, historyScopeProjectIdSet, mapHistoryListItemToSession, pathStartsWithBoundary, prefetchHistoryForTabSilently, refreshHistorySearch, removeHistorySearchSessions, resolveHistoryProjectByDirKey, retainBoundHistorySessionInList, selectedHistoryId, setHistoryCache, setHistorySessions]);
 
-  // Subscribe to PTY exit/error events：标记退出并更新计数（不修改标签名）
-  useEffect(() => {
-    const unsubExit = typeof window.host.pty.onExit === 'function'
-      ? window.host.pty.onExit((payload) => {
-          const { id } = payload;
-          // find tabId
-          const tabId = Object.keys(ptyByTabRef.current).find((k) => ptyByTabRef.current[k] === id);
-          if (!tabId) return;
-          // 标记存活状态为 false，并移除映射，避免后续写入
-          try {
-            ptyAliveRef.current[tabId] = false;
-            setPtyAlive((m) => ({ ...m, [tabId]: false }));
-            delete ptyByTabRef.current[tabId];
-            setPtyByTab((m) => { const n = { ...m }; delete n[tabId]; return n; });
-            unregisterPtyListener(id, { forgetCodexErrorHistory: true });
-          } catch {}
-        })
-      : () => {};
-
-    return () => { try { unsubExit(); } catch {} };
-  }, [selectedProjectId]);
+  /** 只解绑退出的终端，迟到的旧事件不能中断已恢复的对话。 */
+  useEffect(function observePtyExit() {
+    return window.host.pty.onExit?.(({ id, exitCode }) => {
+      const tabId = Object.keys(ptyByTabRef.current).find(key => ptyByTabRef.current[key] === id);
+      if (!tabId) return;
+      delete ptyByTabRef.current[tabId];
+      ptyAliveRef.current[tabId] = false;
+      setPtyByTab(current => {
+        const next = { ...current };
+        delete next[tabId];
+        return next;
+      });
+      setPtyAlive(current => ({ ...current, [tabId]: false }));
+      unregisterPtyListener(id, { forgetCodexErrorHistory: true });
+      clearPendingOscCompletion(tabId, "pty-exit");
+      cancelAgentTurnTimer(tabId, "pty-exit");
+      if (!exitCode) return;
+      const context = resolveHistoryTabLookupContext(tabId);
+      if (!context || !isBuiltInSessionProviderId(context.tab.providerId)) return;
+      const { projectId } = context;
+      clearHistoryBindingRetry(tabId);
+      delete historyActiveTurnStartedAtByTabRef.current[tabId];
+      // 同步更新查找快照，同时保留排队中的改名和其他标签变更。
+      const markExited = (current: Record<string, ConsoleTab[]>) => current[projectId] ? {
+        ...current,
+        [projectId]: current[projectId].map(tab => tab.id === tabId ? { ...tab, engineExitCode: exitCode } : tab),
+      } : current;
+      tabsByProjectRef.current = markExited(tabsByProjectRef.current);
+      setTabsByProject(markExited);
+    });
+  }, [cancelAgentTurnTimer, clearHistoryBindingRetry, resolveHistoryTabLookupContext]);
 
   /**
    * 收集 Grok 图片附件的绝对路径；官方 TUI 要求每张图片作为独立粘贴事件发送。
@@ -10456,7 +10490,7 @@ export default function CodexFlowManagerUI() {
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
       : activeTab;
-    if (!targetTab || pendingCommandSendByTabRef.current.has(targetTab.id)) return false;
+    if (!targetTab || targetTab.engineExitCode) return false;
     if (scheduled && (!isTabOwnedByWindow(targetTab, currentWindowId) || targetTab.providerId !== scheduled.providerId || ptyByTabRef.current[targetTab.id] !== scheduled.ptyId)) return false;
     const text = scheduled ? scheduled.text : compileTextFromChipsAndDraft(targetTab.id);
     const attachmentPaths = scheduled ? scheduled.attachmentPaths : collectGrokAttachmentPaths(targetTab.id);
@@ -10500,6 +10534,7 @@ export default function CodexFlowManagerUI() {
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {
+      if (ptyByTabRef.current[targetTab.id] !== pid) return false;
       // 定时发送不执行未知失败后的兜底，避免部分粘贴完成后再次写入。
       if (scheduled || error instanceof TerminalPasteError) {
         cancelAgentTurnTimer(targetTab.id, "paste-failed");
@@ -10531,6 +10566,7 @@ export default function CodexFlowManagerUI() {
     } finally {
       pendingCommandSendByTabRef.current.delete(targetTab.id);
     }
+    if (ptyByTabRef.current[targetTab.id] !== pid) return false;
     if (!scheduled) {
       setChipsByTab((m) => m[targetTab.id] === chipsByTab[targetTab.id] ? ({ ...m, [targetTab.id]: [] }) : m);
       setDraftByTab((m) => m[targetTab.id] === draftByTab[targetTab.id] ? ({ ...m, [targetTab.id]: "" }) : m);
@@ -14883,6 +14919,7 @@ export default function CodexFlowManagerUI() {
                                 size="icon"
                                 aria-label={sendLabel}
                                 title={sendLabel}
+                                disabled={!ptyByTab[tab.id]}
                                 onClick={() => { void sendCommand(); }}
                                 className="h-8 w-8 rounded-full shadow-sm"
                               >
@@ -14949,6 +14986,7 @@ export default function CodexFlowManagerUI() {
                           size="icon"
                           aria-label={sendLabel}
                           title={sendLabel}
+                          disabled={!ptyByTab[tab.id]}
                           onClick={() => { void sendCommand(); }}
                           className="h-8 w-8 rounded-full shadow-sm"
                         >
@@ -15001,8 +15039,8 @@ export default function CodexFlowManagerUI() {
 
 	  /**
 	   * 构造“继续对话”的启动命令（按 provider 分流）。
-	   * - Codex：优先 resume <id>，失败回退 experimental_resume
-	   * - Claude：优先 --resume <sessionId>，失败回退 --continue
+	   * - Codex：新版按会话 ID 恢复，旧版或缺少 ID 时按文件恢复
+	   * - Claude：按会话编号恢复，缺少编号时使用 --continue
 	   * - Gemini：优先 --resume <sessionId>，缺失则 --resume latest
 	   * - Antigravity：优先 --conversation <conversationId>
 	   * - Grok：优先 --resume <sessionId>，缺失则 --continue
@@ -15056,67 +15094,43 @@ export default function CodexFlowManagerUI() {
     const preferredId = typeof session?.resumeId === 'string' ? session.resumeId : null;
     const guessedId = inferSessionUuid(session, filePath);
     const resumeSessionId = [preferredId, guessedId].find((v) => isUuidLike(v)) || null;
-    const resumeModeHintRaw: 'modern' | 'legacy' | 'unknown' = session?.resumeMode || 'unknown';
-    const resumeModeHint: 'modern' | 'legacy' = resumeModeHintRaw === 'modern' ? 'modern' : 'legacy';
-	    const forceLegacyCli = !!options?.forceLegacyCli;
-	    const preferLegacyOnly = forceLegacyCli || resumeModeHint === 'legacy';
-	    const cmdRaw = String(codexCmd || 'codex').trim();
-	    const baseCmd = cmdRaw.length > 0 ? cmdRaw : 'codex';
-	    const injectTrace = (cmd: string | null | undefined) => injectCodexTraceEnv({ cmd, traceEnabled: codexTraceEnabled, terminalMode: mode });
-	    if (isWindowsLike(mode)) {
-	      const resumePath = toWindowsResumePath(filePath);
-	      if (forceLegacyCli) {
-	        const escapedResume = resumePath.replace(/"/g, '\"');
-	        const startupCmd = `npx --yes @openai/codex@0.31.0 -c experimental_resume="${escapedResume}"`;
-        return { providerId: "codex", startupCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'force-legacy-cli', resumeHint: 'legacy', forceLegacyCli: true };
-      }
-	      const resumeArg = `experimental_resume="${resumePath.replace(/"/g, '\\"')}"`;
-	      const baseArgv = splitCommandLineToArgv(baseCmd);
-	      const base = baseArgv.length > 0 ? baseArgv : ["codex"];
-	      if (isCmdTerminal(mode)) {
-	        const fallbackCall = buildCmdCall([...base, "-c", resumeArg]);
-	        const fallbackCmd = injectTrace(fallbackCall);
-	        if (!preferLegacyOnly && resumeSessionId) {
-	          const resumeCall = buildCmdCall([...base, "resume", resumeSessionId]);
-	          const resumeCmd = injectTrace(resumeCall);
-	          const startupCmd = `${resumeCmd} || ${fallbackCmd}`;
-	          return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
-	        }
-	        const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
-	        return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
-	      }
-	      const fallbackCall = buildPowerShellCall([...base, "-c", resumeArg]);
-	      const fallbackCmd = injectTrace(fallbackCall);
-	      if (!preferLegacyOnly && resumeSessionId) {
-	        const resumeCall = buildPowerShellCall([...base, "resume", resumeSessionId]);
-	        const resumeCmd = injectTrace(resumeCall);
-	        const startupCmd = `${resumeCmd}; if ($LASTEXITCODE -ne 0) { ${fallbackCmd} }`;
-	        return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
-	      }
-      const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
-      return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
-	    }
-	    const resumePath = toWSLForInsert(filePath);
-	    if (forceLegacyCli) {
-	      const escapedResume = resumePath.replace(/"/g, '\"');
-	      const startupCmd = injectTrace(`npx --yes @openai/codex@0.31.0 -c experimental_resume=\"${escapedResume}\"`);
-	      return { providerId: "codex", startupCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'force-legacy-cli', resumeHint: 'legacy', forceLegacyCli: true };
-	    }
-	    const fallbackCmd = injectTrace(`${baseCmd} -c experimental_resume="${resumePath}"`);
-	    if (!preferLegacyOnly && resumeSessionId) {
-	      const resumeCmd = injectTrace(`${baseCmd} resume ${resumeSessionId}`);
-	      // 避免使用 `if ...; then ...; else ...; fi`（包含分号），以兼容 Windows Terminal `wt.exe` 的参数解析。
-	      const startupCmd = `${resumeCmd} || ${fallbackCmd}`;
-	      return { providerId: "codex", startupCmd, codexResumePrimaryCmd: resumeCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'resume+fallback', resumeHint: resumeModeHint, forceLegacyCli: false };
-	    }
-	    const strategy = preferLegacyOnly ? 'legacy-only' : 'experimental_resume';
-	    return { providerId: "codex", startupCmd: fallbackCmd, session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint: resumeModeHint, forceLegacyCli: false };
+    const resumeHint = session?.resumeMode === 'modern' ? 'modern' : 'legacy';
+    const windows = isWindowsLike(mode);
+    const resumePath = windows ? toWindowsResumePath(filePath) : toWSLForInsert(filePath);
+    const baseCmd = String(codexCmd || '').trim() || 'codex';
+    const injectTrace = (cmd: string) => injectCodexTraceEnv({ cmd, traceEnabled: codexTraceEnabled, terminalMode: mode });
+    if (options?.forceLegacyCli) {
+      const command = `npx --yes @openai/codex@0.31.0 -c experimental_resume="${resumePath}"`;
+      return { providerId: "codex", startupCmd: windows ? command : injectTrace(command), session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy: 'force-legacy-cli', resumeHint: 'legacy', forceLegacyCli: true };
+    }
+
+    // 会话运行中崩溃也会返回非零退出码，不能据此重试旧版恢复命令。
+    const modernId = resumeHint === 'modern' ? resumeSessionId : null;
+    const strategy: ResumeStrategy = modernId ? 'resume' : resumeHint === 'legacy' ? 'legacy-only' : 'experimental_resume';
+    let command: string;
+    if (windows) {
+      const base = splitCommandLineToArgv(baseCmd);
+      const buildCall = isCmdTerminal(mode) ? buildCmdCall : buildPowerShellCall;
+      const args = modernId ? ["resume", modernId] : ["-c", `experimental_resume="${resumePath.replace(/"/g, '\\"')}"`];
+      command = buildCall([...(base.length ? base : ["codex"]), ...args]);
+    } else {
+      command = modernId ? `${baseCmd} resume ${modernId}` : `${baseCmd} -c experimental_resume="${resumePath}"`;
+    }
+    return { providerId: "codex", startupCmd: injectTrace(command), session, resumeLabel: resumePath, sessionId: resumeSessionId, strategy, resumeHint, forceLegacyCli: false };
 	  };
 
-	  /**
-	   * 执行“继续对话”。注意：执行环境必须由调用方显式传入（通常来自会话所属 Provider 的记忆环境）。
-	   */
-	  const executeResume = async (session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>, forceLegacyCli: boolean, targetProject: Project, admin: boolean): Promise<'ok' | 'blocked-directory' | 'cancelled' | 'error'> => {
+  /** 恢复过程中标签可能关闭、移到其他窗口或已经重新连接。 */
+  const canRecoverTab = (context: HistoryTabLookupContext): boolean => {
+    const current = resolveHistoryTabLookupContext(context.tabId);
+    return current?.signature === context.signature && !!current.tab.engineExitCode
+      && isTabOwnedByWindow(current.tab, currentWindowId) && !ptyByTabRef.current[context.tabId];
+  };
+
+  /** 复用历史续聊的启动流程，异常恢复时只替换原标签的终端。 */
+  const executeResume = async (
+    session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>,
+    forceLegacyCli: boolean, targetProject: Project, admin: boolean, recovery?: HistoryTabLookupContext,
+  ): Promise<'ok' | 'blocked-directory' | 'cancelled' | 'error'> => {
 	    try {
 	      if (!filePath || !targetProject) return 'error';
         const requestedExecEnv: Required<ProviderEnv> = {
@@ -15140,7 +15154,7 @@ export default function CodexFlowManagerUI() {
           || String(visibleExecEnv.distro || "").toLowerCase() !== String(requestedExecEnv.distro || "").toLowerCase();
         if (envChanged)
           await notifyRuntimeEnvFallback({ providerId: resumeProviderId, from: requestedExecEnv, to: visibleExecEnv, source: "historyResume" });
-	      const { providerId, startupCmd, codexResumePrimaryCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
+	      const { providerId, startupCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
         const cliReady = await checkProviderCliBeforeLaunch(providerId, visibleExecEnv, buildProviderBaseStartupCmd(providerId));
         if (!cliReady) return 'error';
 	      try {
@@ -15151,7 +15165,7 @@ export default function CodexFlowManagerUI() {
 	        await (window as any).host?.utils?.perfLog?.(`${base}${extra}`);
 	      } catch {}
 	      if (mode === 'internal') {
-        const tab: ConsoleTab = {
+        const tab: ConsoleTab = recovery?.tab ?? {
           id: uid(),
           name: buildConsoleTabNameForEnv(visibleExecEnv, targetProject.id),
           admin,
@@ -15168,6 +15182,7 @@ export default function CodexFlowManagerUI() {
         } catch {}
 	        try {
           const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, visibleExecEnv, startupCmd);
+          if (recovery && !canRecoverTab(recovery)) return 'cancelled';
           const openRes = await window.host.pty.openWSLConsole({
             admin,
             terminal: visibleExecEnv.terminal as any,
@@ -15177,21 +15192,21 @@ export default function CodexFlowManagerUI() {
             cols: 80,
             rows: 24,
             startupCmd,
-            codexPrimaryCmd: codexResumePrimaryCmd,
-            codexResumeFile: codexResumePrimaryCmd ? filePath : undefined,
+            codexResumeFile: strategy === "resume" ? filePath : undefined,
             claudeResumeId: providerId === "claude" ? sessionId || undefined : undefined,
             env: launchEnv.env,
           });
-          try {
-            await (window as any).host?.utils?.perfLog?.(`[ui] history.resume pty=${openRes.id} tab=${tab.id} - registering listener`);
-          } catch {}
+          if (recovery && !canRecoverTab(recovery)) {
+            window.host.pty.close(openRes.id);
+            return 'cancelled';
+          }
           const actualEnv: Required<ProviderEnv> = {
             terminal: normalizeTerminalMode(openRes.terminal || visibleExecEnv.terminal),
             distro: String(openRes.distro || visibleExecEnv.distro || ""),
           };
-          if (actualEnv.terminal !== visibleExecEnv.terminal || String(actualEnv.distro || "").toLowerCase() !== String(visibleExecEnv.distro || "").toLowerCase())
+          if (!recovery && (actualEnv.terminal !== visibleExecEnv.terminal || String(actualEnv.distro || "").toLowerCase() !== String(visibleExecEnv.distro || "").toLowerCase()))
             tab.name = buildConsoleTabNameForEnv(actualEnv, targetProject.id);
-          await notifyPtyFallbackIfNeeded({ providerId, requestedEnv: visibleExecEnv, actualEnv, fallbackReason: openRes.fallbackReason });
+          void notifyPtyFallbackIfNeeded({ providerId, requestedEnv: visibleExecEnv, actualEnv, fallbackReason: openRes.fallbackReason }).catch(console.warn);
           tabExecEnvByTabRef.current[tab.id] = actualEnv;
           geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
           geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
@@ -15203,22 +15218,33 @@ export default function CodexFlowManagerUI() {
           showNotice(String(t('history:resumeFailed', { error: String((err as any)?.message || err) })));
           return 'error';
         }
-        // 保留发给 CLI 的环境标签，只给界面上的标签页赋历史名称。
-        const historyTitle = historyTabTitle(session, historyCustomTitlesRef.current.get(historyCustomTitleKey(session)));
-        if (historyTitle) {
-          tab.name = historyTitle;
-          tab.nameSource = "history";
-        }
-        if (tab.historySessionId) agentSessionIdByTabRef.current[tab.id] = tab.historySessionId;
-        registerTabProject(tab.id, targetProject.id);
-        setTabsByProject((m) => ({ ...m, [targetProject.id]: [...(m[targetProject.id] || []), tab] }));
-        setActiveTab(tab.id, { projectId: targetProject.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
-        try {
+        if (recovery) {
+          // 清理旧终端的输入监听和尺寸缓存，保留同一标签的草稿及附件。
+          tm.disposeTab(tab.id, false);
+          /** 仅清除本次崩溃和上一次启动的状态。 */
+          const markRecovered = (current: Record<string, ConsoleTab[]>) => current[targetProject.id] ? {
+            ...current,
+            [targetProject.id]: current[targetProject.id].map(item => item.id === tab.id
+              ? { ...item, engineExitCode: undefined, launchModel: undefined } : item),
+          } : current;
+          tabsByProjectRef.current = markRecovered(tabsByProjectRef.current);
+          setTabsByProject(markRecovered);
+        } else {
+          // 保留发给 CLI 的环境标签，只给界面上的标签页赋历史名称。
+          const historyTitle = historyTabTitle(session, historyCustomTitlesRef.current.get(historyCustomTitleKey(session)));
+          if (historyTitle) {
+            tab.name = historyTitle;
+            tab.nameSource = "history";
+          }
+          if (tab.historySessionId) agentSessionIdByTabRef.current[tab.id] = tab.historySessionId;
+          registerTabProject(tab.id, targetProject.id);
+          setTabsByProject((m) => ({ ...m, [targetProject.id]: [...(m[targetProject.id] || []), tab] }));
+          setActiveTab(tab.id, { projectId: targetProject.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
           setCenterMode('console', targetProject.id);
           requestAnimationFrame(() => {
             try { scheduleFocusForTab(tab.id, { immediate: true, allowDuringRename: true }); } catch {}
           });
-        } catch {}
+        }
         if (ptyId) {
           ptyByTabRef.current[tab.id] = ptyId;
           setPtyByTab((m) => ({ ...m, [tab.id]: ptyId }));
@@ -15226,9 +15252,6 @@ export default function CodexFlowManagerUI() {
           setPtyAlive((m) => ({ ...m, [tab.id]: true }));
           armResumeCompletionGuard(tab.id, providerId);
           registerPtyForTab(tab.id, ptyId);
-          try {
-            await (window as any).host?.utils?.perfLog?.(`[ui] history.resume pty=${ptyId} tab=${tab.id} - listener registered`);
-          } catch {}
           try { tm.setPty(tab.id, ptyId); } catch (err) { console.warn('tm.setPty failed', err); }
           tm.scrollToBottom(tab.id, {
             followOutput: true,
@@ -15262,6 +15285,34 @@ export default function CodexFlowManagerUI() {
       return 'error';
     }
 	  };
+
+  /** 只按已绑定的会话编号重连，避免重复点击启动多个引擎。 */
+  const recoverEngineTab = async (tabId: string): Promise<void> => {
+    const context = resolveHistoryTabLookupContext(tabId);
+    const key = `recover:${tabId}`;
+    if (!context || !canRecoverTab(context) || pendingResumeRequestKeysRef.current.has(key)) return;
+    const { tab, project } = context;
+    const boundId = (agentSessionIdByTabRef.current[tabId] || tab.historySessionId || "").trim();
+    pendingResumeRequestKeysRef.current.add(key);
+    setRecoveringTabs(current => [...current, tabId]);
+    try {
+      const session = boundId ? (await prefetchHistoryForTab(tabId, true))?.match : null;
+      if (!canRecoverTab(context)) return;
+      // Codex 和 Claude 可从会话文件恢复，其他引擎缺少编号时会打开新会话或最近一次对话。
+      const requiresId = tab.providerId !== "codex" && tab.providerId !== "claude";
+      if (!session?.filePath || (requiresId && !session.resumeId?.trim())) {
+        showNotice(String(t("terminal:historySessionNotFound")));
+        return;
+      }
+      if (!canResumeHistorySession(session)) return;
+      await executeResume(session, session.filePath, "internal", getTabExecEnv(tabId, tab.providerId), false, project, !!tab.admin, context);
+    } catch {
+      showNotice(String(t("terminal:historySessionLoadFailed")));
+    } finally {
+      pendingResumeRequestKeysRef.current.delete(key);
+      setRecoveringTabs(current => current.filter(id => id !== tabId));
+    }
+  };
 
 	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { admin?: boolean; skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'cancelled' | 'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
 	    const filePath = session.filePath;
@@ -19871,6 +19922,7 @@ function serializeConsoleTabsByProject(
       windowId: resolveTabWindowId(tab),
       admin: tab.admin,
       historySessionId: tab.historySessionId,
+      engineExitCode: tab.engineExitCode,
       createdAt: tab.createdAt,
     }));
   }
