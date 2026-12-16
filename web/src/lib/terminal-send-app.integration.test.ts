@@ -75,7 +75,7 @@ function createControlHarness(t = (key: string) => key) {
     setBuildRunDialog: vi.fn(), openWorktreeDeleteDialog: vi.fn(async () => true), openWorktreeRecycleDialog: vi.fn(async () => true),
     unhideProject: vi.fn(), startProviderInstanceInProject: vi.fn(async () => ({ ok: true, tabId: "created" })),
     openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "empty" })), focusTabFromNotification: vi.fn(),
-    sendCommand: vi.fn(async () => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
+    sendCommand: vi.fn(async (_message: { text: string }) => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
     modelSendState: vi.fn(), waitingForModel: { current: new Set() },
     agentTurnTimerByTabRef: { current: {} as Record<string, { status: string; startedAt?: number }> },
     menuAnswerKey, codexInput, geminiInput, captureControlInput: vi.fn(), codexProgramByTabRef: { current: {} as Record<string, unknown> },
@@ -218,13 +218,32 @@ describe("应用内联动入口", () => {
     expect(deps.sendCommand).toHaveBeenCalledTimes(2);
   });
 
-  it("代答时保留请求编号和完整题面，未明确附带指令时不安排下一步", async () => {
-    const { run, deps } = createControlHarness();
-    const event = { event: "question", tabId: "target", from: "示例", requestId: "prompt", preview: "目标？\n1. 示例" };
-    const result = await run({ op: "deliver", mode: "reply", event: "question", fromTabId: event.tabId, label: event.from,
-      requestId: event.requestId, text: event.preview });
-    expect(result.ok).toBe(true);
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "projects:aiControlEvent " + JSON.stringify(event) }), true);
+  it("中断回信和提醒只说明会话和结果，不带标题、内部编号或事件数据", async () => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { projects } } });
+    const { run, deps } = createControlHarness(language.t.bind(language));
+    Object.assign(deps.tabsByProjectRef.current.other[2], { name: "首条消息" });
+    const { label } = await run({ op: "watch", tabId: "tab2", onError: "reply" });
+    expect(label).toBe("other · claude #3");
+    const event = { op: "deliver", event: "interrupted", fromTabId: "tab2", label, text: "" } as const;
+    await run({ ...event, mode: "reply" });
+    const text = "【other · claude #3】本轮任务已中断。";
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text }), true);
+    await run({ ...event, mode: "notify" });
+    expect(deps.showNotice).toHaveBeenCalledWith({ title: text, message: "" });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each(["question", "approval", "failed"] as const)("%s 引用原文，只在可代答时保留请求编号", async event => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { projects } } });
+    const { run, deps } = createControlHarness(language.t.bind(language));
+    const requestId = event === "failed" ? undefined : "prompt";
+    await run({ op: "deliver", mode: "reply", event, fromTabId: "internal", label: "示例", requestId, text: "目标？\r\n1. 示例\x1b" });
+    const [{ text: output }] = deps.sendCommand.mock.calls[0];
+    expect(output).toContain("> 目标？\n> 1. 示例\\u001b");
+    expect(output).not.toContain("internal");
+    expect(output.includes("requestId）为 prompt")).toBe(!!requestId);
   });
 
   it.each([

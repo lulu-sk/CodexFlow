@@ -10,6 +10,7 @@ const FOOTER_PATTERN = /\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permis
 export type ClaudeTurnProbe = {
   idleScreen?: string;
   idleSince?: number;
+  interruptRequestedAt?: number;
 };
 
 /** 以官方主任务状态确认本轮结束；等待输入、停止及旧轮状态都不是成功完成。 */
@@ -18,9 +19,14 @@ export function inspectClaudeProgramStatus(
   startedAt: number,
   blocked: boolean,
   now = Date.now(),
-): { working: boolean; completed: boolean } {
+  interruptRequestedAt?: number,
+): { working: boolean; completed: boolean; interrupted: boolean } {
   return {
     working: !blocked && status.state === "working",
+    // 仅接受紧跟本轮中断请求、且保持稳定的原生空闲状态。
+    interrupted: !blocked && status.state === "idle" && interruptRequestedAt !== undefined
+      && interruptRequestedAt >= startedAt && status.receivedAt >= interruptRequestedAt
+      && status.receivedAt - interruptRequestedAt <= IDLE_CONFIRM_MS && now - status.receivedAt >= IDLE_CONFIRM_MS,
     completed: !blocked && status.state === "done" && status.receivedAt >= startedAt
       && now - status.receivedAt >= IDLE_CONFIRM_MS,
   };
