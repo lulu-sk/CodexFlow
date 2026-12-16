@@ -76,6 +76,11 @@
     "save": "Save and continue",
     "defer": "Try later",
     "saveError": "Could not save your startup options. Please try again.",
+    "aiControl": {
+      "label": "Let AI sessions work together in CodexFlow",
+      "enable": "Enable and save",
+      "detail": "Turn this on and save to let AI in new sessions open sessions, create worktrees and save commands. By default, AI can exchange messages across projects, forward future replies and answer questions for other sessions. You’ll be asked before delegating approvals. Turning this off and saving stops AI control immediately."
+    },
     "claudeNonessentialTraffic": {
       "label": "Disable non-essential Claude Code traffic",
       "detail": "Turns off telemetry, error reporting, Remote Control, and feedback. Conversations still use the network. Applies to new Claude Code sessions started by CodexFlow."
@@ -88,6 +93,34 @@
     "codexUltrafast": {
       "label": "Ultrafast compatibility mode (experimental)",
       "detail": "Adds an Ultrafast speed option for some models. It uses a separate terminal launch mode with minor compatibility differences from native Codex. Off by default."
+    }
+  },
+  "controlPermissions": {
+    "title": "AI control approvals",
+    "detail": "Checked actions are allowed automatically. Unchecked actions ask first. A request with several actions shows one prompt with separate choices. Applies to all projects and engines.",
+    "scope": "Changes apply to new authorizations. Cancel an existing subscription or turn off AI control above to stop ongoing forwarding or delegated approvals. System, engine and worktree safety prompts still apply.",
+    "remember": "Always allow in all projects — {action}",
+    "saveError": "Could not save AI control approvals. Check Engines & rules in Settings.",
+    "askAll": "Ask for all",
+    "reset": "Restore defaults",
+    "items": {
+      "create": "Open sessions or create worktrees in the same project group",
+      "local": "Send messages, receive one reply, set alerts or rename tabs in the same project",
+      "save": "Save build or run commands without running them",
+      "crossMessage": "Contact or control sessions across projects",
+      "crossCreate": "Open sessions or terminals in another project group",
+      "addProject": "Add a new folder as a project and open a session or terminal",
+      "nested": "Let AI-created sessions open more sessions or worktrees",
+      "read": "Read the latest or next reply from another session separately",
+      "continuous": "Forward events across turns and let the source AI keep sending messages",
+      "followUp": "Include follow-up instructions with a returned reply",
+      "answer": "Forward questions and let another AI answer when supported",
+      "approve": "Forward approval requests and let another AI allow or deny each one when supported",
+      "command": "Start sessions with commands beginning with / or !",
+      "setup": "Run setup commands in new worktrees",
+      "admin": "Open or interact with administrator sessions and terminals",
+      "interrupt": "Interrupt another session’s current task",
+      "close": "Close another session"
     }
   },
   "providers": {

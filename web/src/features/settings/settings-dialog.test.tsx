@@ -106,6 +106,11 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     for (const probe of probes) expect(probe).not.toHaveBeenCalled();
 
     await selectSection("providers");
+    const control = Array.from(document.querySelectorAll<HTMLButtonElement>('button[role="switch"]'))
+      .find(button => button.textContent?.includes("settings:startupOptions.aiControl.label"));
+    expect(control?.getAttribute("aria-checked")).toBe("false");
+    await act(async () => control!.click());
+    expect(control?.getAttribute("aria-checked")).toBe("true");
     const ultrafast = Array.from(document.querySelectorAll("label")).find((label) =>
       label.textContent?.includes("settings:providers.codexUltrafast.label"),
     )?.querySelector("input");
@@ -228,6 +233,86 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
   } finally {
     await act(async () => root.unmount());
     notice.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("在启动提示前进入设置，首次开启仍要确认，取消不保存，已选过的用户不重复确认", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { utils: { detectPwsh: vi.fn().mockResolvedValue({ ok: true, available: false }) } });
+  const root = createRoot(document.createElement("div"));
+  const confirm = vi.spyOn(messages, "confirmAction").mockResolvedValueOnce(false).mockResolvedValue(true);
+  const onSave = vi.fn();
+  const values = { locale: "zh" } as SettingsDialogProps["values"];
+  /** 打开设置或模拟保存后重新进入。 */
+  const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
+  /** 使用真实开关和保存按钮。 */
+  const click = (key: string) => act(async () => Array.from(document.querySelectorAll("button")).find(button => button.textContent?.includes(key))!.click());
+  try {
+    await render(true);
+    await click("settings:sections.providers.title");
+    await click("startupOptions.aiControl.label");
+    await click("common:save");
+    expect(confirm).toHaveBeenCalledOnce();
+    expect(onSave).not.toHaveBeenCalled();
+    await click("common:save");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ aiControl: true }));
+    await render(false);
+    values.aiControl = false;
+    await render(true);
+    await click("settings:sections.providers.title");
+    await click("startupOptions.aiControl.label");
+    await click("common:save");
+    expect(confirm).toHaveBeenCalledTimes(2);
+    expect(onSave).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    confirm.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("联动审批可全部询问、恢复默认或只改一项，取消不写入，外部更新不丢失", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { utils: { detectPwsh: vi.fn().mockResolvedValue({ ok: true, available: false }) } });
+  const root = createRoot(document.createElement("div"));
+  const onSave = vi.fn();
+  const values = { locale: "zh", aiControlAutoAllow: { continuous: true, crossMessage: false } } as SettingsDialogProps["values"];
+  /** 保留同一窗口并模拟其他窗口更新联动权限。 */
+  const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
+  /** 按文案定位按钮和复选框。 */
+  const click = (key: string) => act(async () => Array.from(document.querySelectorAll<HTMLElement>("button, label")).find(el => el.textContent?.includes(key))!.click());
+  /** 读取联动审批开关的实际状态。 */
+  const checked = (key: string) => Array.from(document.querySelectorAll("label")).find(el => el.textContent?.includes("controlPermissions.items." + key))!.querySelector("input")!.checked;
+  try {
+    await render(true);
+    await click("settings:sections.providers.title");
+    expect(checked("continuous")).toBe(true);
+    expect(checked("crossMessage")).toBe(false);
+    expect(checked("approve")).toBe(false);
+    await click("controlPermissions.askAll");
+    expect(checked("local")).toBe(false);
+    expect(checked("continuous")).toBe(false);
+    await click("controlPermissions.reset");
+    expect(checked("local")).toBe(true);
+    expect(checked("continuous")).toBe(true);
+    expect(checked("crossMessage")).toBe(true);
+    expect(checked("answer")).toBe(true);
+    expect(checked("approve")).toBe(false);
+    await click("common:cancel");
+    expect(onSave).not.toHaveBeenCalled();
+    await render(false);
+    await render(true);
+    await click("settings:sections.providers.title");
+    expect(checked("continuous")).toBe(true);
+    await click("controlPermissions.items.continuous");
+    values.aiControlAutoAllow = { continuous: true, crossMessage: true };
+    await render(true);
+    expect(checked("crossMessage")).toBe(true);
+    await click("common:save");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ aiControlAutoAllow: { continuous: false } }));
+  } finally {
+    await act(async () => root.unmount());
     vi.unstubAllGlobals();
   }
 });

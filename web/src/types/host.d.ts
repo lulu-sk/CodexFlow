@@ -99,6 +99,8 @@ export type AppSettings = {
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
   defaultYoloForNewEngines?: boolean;
+  aiControl?: boolean;
+  aiControlAutoAllow?: import("../../../electron/aiControl/permissions").ControlAutoAllow;
   /** 是否为第三方 API Key 服务的模型清单补上 /ultrafast 菜单。 */
   codexUltrafastMenu?: boolean;
   historyRoot: string;
@@ -479,7 +481,7 @@ export type HistoryMessage = {
 
 // ---- Host API 声明 ----
 export interface PtyAPI {
-  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
+  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
   codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
@@ -554,7 +556,7 @@ export type DirBuildRunConfig = {
 
 export interface BuildRunAPI {
   get(dir: string): Promise<{ ok: boolean; cfg?: DirBuildRunConfig | null; error?: string }>;
-  set(dir: string, cfg: DirBuildRunConfig): Promise<{ ok: boolean; error?: string }>;
+  set(dir: string, cfg: DirBuildRunConfig, only?: "build" | "run"): Promise<{ ok: boolean; cfg?: DirBuildRunConfig; error?: string }>;
   exec(args: any): Promise<{ ok: boolean; error?: string }>;
 }
 
@@ -1228,7 +1230,7 @@ export interface NotificationsAPI {
   setTaskbarBadgeState?(state: { errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
   showAgentCompletion(payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
   /** 监听外部完成及等待输入通知，通过 notificationKind 区分，复用现有会话路由。 */
-  onExternalAgentComplete?(handler: (payload: { notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; sqliteHome?: string }) => void): () => void;
+  onExternalAgentComplete?(handler: (payload: { inputKind?: "question" | "approval"; notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; sqliteHome?: string }) => void): () => void;
   onFocusTab?(handler: (payload: { tabId: string }) => void): () => void;
 }
 
@@ -1464,6 +1466,17 @@ export interface I18nAPI {
 declare global {
   interface Window {
     host: {
+      aiControl: {
+        onAutoAllow(callback: (value: import("../../../electron/aiControl/permissions").ControlAutoAllow) => void): () => void;
+        onOffer(callback: (offer: import("../../../electron/aiControl/protocol").ControlOffer) => void): () => void;
+        needsHint(ptyId: string): Promise<boolean>;
+        sessionInfo(ptyId: string): Promise<import("../../../electron/aiControl/protocol").SessionInfo | undefined>;
+        signal(ptyId: string, event: import("../../../electron/aiControl/protocol").TurnSignal): Promise<void>;
+        attach(id: string, agent: import("../../../electron/aiControl/protocol").WorkspaceAgent): Promise<import("../../../electron/aiControl/protocol").ControlResult>;
+        claim(id: string): Promise<import("../../../electron/aiControl/protocol").ControlRequest | undefined>;
+        valid(id: string): Promise<boolean>;
+        finish(id: string, result: import("../../../electron/aiControl/protocol").ControlResult): Promise<void>;
+      };
       scheduledMessages: {
         list(): Promise<{ ok: boolean; tasks?: ScheduledMessage[]; error?: string }>;
         save(input: ScheduledMessageInput, id?: string): Promise<ScheduledMessageResult>;

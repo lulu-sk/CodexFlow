@@ -7,6 +7,7 @@ export type TerminalProgramStatus = {
   app: string;
   id: string;
   message: string;
+  kind?: "permission" | "question" | "auth";
   receivedAt: number;
 };
 
@@ -36,8 +37,10 @@ export function parseTerminalProgramStatus(payload: string, now = Date.now()): T
       if (/[\u0000-\u001f\u007f-\u009f]/u.test(message)) return null;
     } catch { return null; }
   }
+  const kind = fields.get("kind");
   return {
     state: state as TerminalProgramStatus["state"],
+    kind: kind === "permission" || kind === "question" || kind === "auth" ? kind : undefined,
     app: fields.get("app") || "",
     id: fields.get("id") || "",
     message,

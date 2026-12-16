@@ -2,8 +2,9 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../../../electron/editorPreferences";
+import { CONTROL_PERMISSIONS, DEFAULT_CONTROL_AUTO_ALLOW, type ControlAutoAllow } from "../../../../electron/aiControl/permissions";
 import { EditorSettingsButton } from "./editor-picker";
-import { showNotice } from "@/lib/message-dialog";
+import { confirmAction, showNotice } from "@/lib/message-dialog";
 import React, {
   useCallback,
   useEffect,
@@ -155,6 +156,9 @@ export type SettingsDialogProps = {
     includeWslHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
+    /** 未确认过启动选项时不传值，首次开启需要明确确认。 */
+    aiControl?: boolean;
+    aiControlAutoAllow?: ControlAutoAllow;
     codexUltrafastMenu: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
@@ -184,6 +188,8 @@ export type SettingsDialogProps = {
     includeWslHistory: boolean;
     claudeCodeDisableNonessentialTraffic: boolean;
     defaultYoloForNewEngines?: boolean;
+    aiControl: boolean;
+    aiControlAutoAllow?: ControlAutoAllow;
     codexUltrafastMenu: boolean;
     multiInstanceEnabled: boolean;
     gitWorktree: GitWorktreePrefs;
@@ -591,6 +597,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [includeWslHistory, setIncludeWslHistory] = useState(!!values.includeWslHistory);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(values.claudeCodeDisableNonessentialTraffic);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState(values.defaultYoloForNewEngines);
+  const [aiControl, setAiControl] = useState(values.aiControl === true);
+  // 仅提交用户改动的项，保留弹窗和其他窗口刚记住的选择。
+  const [approvalChanges, setApprovalChanges] = useState<ControlAutoAllow>({});
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState(values.codexUltrafastMenu);
   const [preparingUltrafast, setPreparingUltrafast] = useState(false);
   const [gitWorktreeGitPath, setGitWorktreeGitPath] = useState<string>(String(values.gitWorktree?.gitPath || ""));
@@ -753,6 +762,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setIncludeWslHistory(!!values.includeWslHistory);
     setClaudeCodeDisableNonessentialTraffic(values.claudeCodeDisableNonessentialTraffic);
     setDefaultYoloForNewEngines(values.defaultYoloForNewEngines);
+    setAiControl(values.aiControl === true);
+    setApprovalChanges({});
     setGitWorktreeGitPath(String(values.gitWorktree?.gitPath || ""));
     setGitWorktreeExternalGitToolId((values.gitWorktree?.externalGitToolId as ExternalGitToolId) || "rider");
     setGitWorktreeExternalGitToolCustomCommand(String(values.gitWorktree?.externalGitToolCustomCommand || ""));
@@ -1648,6 +1659,36 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </Button>
                 </div>
               </div>
+              <button type="button" role="switch" aria-checked={aiControl} onClick={() => setAiControl(!aiControl)}
+                className="flex w-full items-center justify-between gap-5 text-left text-sm">
+                <span>{t("settings:startupOptions.aiControl.label")} · {t("settings:startupOptions.recommended")}
+                  <span className="mt-1 block text-xs text-[var(--cf-text-secondary)]">{t("settings:startupOptions.aiControl.detail")}</span>
+                </span>
+                <span className="settings-switch shrink-0" />
+              </button>
+              <details className="settings-details rounded-lg border border-[var(--cf-border)] px-3 py-2">
+                <summary className="text-sm font-medium text-[var(--cf-text-primary)]">{t("settings:controlPermissions.title")}</summary>
+                <p>{t("settings:controlPermissions.detail")}</p>
+                <div className="my-3 grid gap-x-4 gap-y-2 sm:grid-cols-2">
+                  {CONTROL_PERMISSIONS.map(key => (
+                    <label key={key} className="flex cursor-pointer items-start gap-2 text-[var(--cf-text-primary)]">
+                      <input type="checkbox" className="mt-0.5 shrink-0"
+                        checked={approvalChanges[key] ?? values.aiControlAutoAllow?.[key] ?? DEFAULT_CONTROL_AUTO_ALLOW[key]}
+                        onChange={event => setApprovalChanges({ ...approvalChanges, [key]: event.target.checked })} />
+                      {t(`settings:controlPermissions.items.${key}`)}
+                    </label>
+                  ))}
+                </div>
+                <p>{t("settings:controlPermissions.scope")}</p>
+                <div className="mt-2 flex flex-wrap gap-2">
+                  <Button type="button" size="xs" variant="outline" onClick={() => setApprovalChanges(Object.fromEntries(CONTROL_PERMISSIONS.map(key => [key, false])))}>
+                    {t("settings:controlPermissions.askAll")}
+                  </Button>
+                  <Button type="button" size="xs" variant="outline" onClick={() => setApprovalChanges(DEFAULT_CONTROL_AUTO_ALLOW)}>
+                    {t("settings:controlPermissions.reset")}
+                  </Button>
+                </div>
+              </details>
               <div className="settings-engines">
 	                  {orderedProviders.map((p) => {
 	                    const isActive = p.id === providersActiveId;
@@ -2849,6 +2890,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	    includeWslHistory,
       claudeCodeDisableNonessentialTraffic,
       defaultYoloForNewEngines,
+      aiControl,
+      approvalChanges,
+      values.aiControlAutoAllow,
       codexUltrafastMenu,
       gitWorktreeDetectingPaths,
       gitWorktreeDetectedGitPath,
@@ -2938,6 +2982,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     className="min-w-20"
                     disabled={preparingUltrafast}
                     onClick={async () => {
+                      // 可能在启动提示出现前先打开了设置。只有首次主动开启时需要补问。
+                      if (aiControl && values.aiControl === undefined && !await confirmAction({
+                        title: t("settings:startupOptions.aiControl.label"),
+                        message: t("settings:startupOptions.aiControl.detail"),
+                        confirmLabel: t("settings:startupOptions.aiControl.enable"),
+                      })) return;
                       const enabling = codexUltrafastMenu && !values.codexUltrafastMenu;
                       if (enabling) setPreparingUltrafast(true);
 	                      const saved = onSave({
@@ -2974,6 +3024,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 	                        includeWslHistory,
                           claudeCodeDisableNonessentialTraffic,
                           defaultYoloForNewEngines,
+                          aiControl,
+                          ...(Object.keys(approvalChanges).length ? { aiControlAutoAllow: approvalChanges } : {}),
                           codexUltrafastMenu,
 	                      });
                       if (enabling) {

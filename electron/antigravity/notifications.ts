@@ -8,6 +8,7 @@ import { perfLogger } from "../log";
 import { isNetworkPath, type SessionsRootCandidate } from "../wsl";
 import { getAntigravityRootCandidatesFastAsync } from "../agentSessions/antigravity/discovery";
 import { parseAntigravitySessionFile } from "../agentSessions/antigravity/parser";
+import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const ANTIGRAVITY_HOOK_FILENAME = "codexflow_stop_notify.js";
@@ -16,7 +17,6 @@ const ANTIGRAVITY_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
 const ANTIGRAVITY_STATE_FILENAME = "codexflow_turn_state.jsonl";
 const ANTIGRAVITY_HOOK_TIMEOUT_SECONDS = 8;
 const ANTIGRAVITY_NOTIFY_POLL_INTERVAL_MS = 1200;
-const ANTIGRAVITY_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 const ANTIGRAVITY_NOTIFY_PREVIEW_LIMIT_CHARS = 240;
 const ANTIGRAVITY_NOTIFY_PREVIEW_TIMEOUT_MS = 1_500;
 const ANTIGRAVITY_NOTIFY_PREVIEW_MAX_DB_BYTES = 4 * 1024 * 1024;
@@ -222,7 +222,7 @@ if (event !== "Stop" || child || kind) {
 }
 const responseHit = pickHookResponse(data);
 const directResponse = responseHit.text;
-const preview = clip(stripControlChars(directResponse), 240);
+const preview = process.env.CF_LINK ? stripControlChars(directResponse) : clip(stripControlChars(directResponse), 240);
 const notifyOk = appendNotifyLine(buildNotifyPayload({ preview, sessionId, cwd, transcriptPath }));
 appendLog("notify=" + (notifyOk ? "1" : "0") + " previewLen=" + String(preview || "").length + " inputBytes=" + raw.length + " session=" + (sessionId ? "1" : "0") + " transcript=" + (transcriptPath ? "1" : "0") + " responseSource=" + (responseHit.source || "none") + " keys=" + summarizeInputKeys(data));
 try { process.stdout.write(JSON.stringify({ decision: "" })); } catch {}
@@ -250,7 +250,6 @@ type AntigravityNotifySource = {
   isActive?: () => boolean;
   filePath: string;
   offset: number;
-  remainder: string;
 };
 type WriteFileResult = { ok: boolean; changed: boolean };
 
@@ -566,7 +565,7 @@ async function syncAntigravityNotifySources(paths: string[], generation = antigr
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== antigravityNotifyBridgeGeneration) return;
-    if (isActive?.() !== false) antigravityNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
+    if (isActive?.() !== false) antigravityNotifySources.set(key, { filePath: p, offset, isActive });
     logAntigravityNotification(`notify source added path=${p} offset=${offset}`);
   }));
 }
@@ -719,7 +718,7 @@ function extractLastAssistantPreview(details: Awaited<ReturnType<typeof parseAnt
       if (text) parts.push(text);
     }
     const joined = parts.join("\n").trim();
-    if (joined) return clipPreview(joined);
+    if (joined) return stripPreviewControlChars(joined);
   }
   return "";
 }
@@ -785,52 +784,6 @@ async function hydrateAntigravityNotifyPreviewWithTimeout(
     ]);
   } finally {
     if (timer) clearTimeout(timer);
-  }
-}
-
-/**
- * 从通知文件读取新增 JSONL 内容。
- */
-async function readAntigravityNotifyEntries(source: AntigravityNotifySource): Promise<AntigravityNotifyEntry[]> {
-  try {
-    const st = await fsp.stat(source.filePath);
-    if (!st || !st.isFile || !st.isFile()) return [];
-    const size = typeof st.size === "number" ? st.size : 0;
-    if (size < source.offset) {
-      source.offset = 0;
-      source.remainder = "";
-    }
-    if (size === source.offset) return [];
-
-    let start = source.offset;
-    let length = size - start;
-    if (length > ANTIGRAVITY_NOTIFY_READ_LIMIT_BYTES) {
-      start = Math.max(0, size - ANTIGRAVITY_NOTIFY_READ_LIMIT_BYTES);
-      length = size - start;
-      source.remainder = "";
-      logAntigravityNotification(`notify tail read: path=${source.filePath} len=${length}`);
-    }
-
-    const fd = await fsp.open(source.filePath, "r");
-    const buf = Buffer.alloc(length);
-    let bytesRead = 0;
-    try {
-      const result = await fd.read(buf, 0, length, start);
-      bytesRead = result.bytesRead;
-    } finally { try { await fd.close(); } catch {} }
-    source.offset = start + bytesRead;
-
-    const text = source.remainder + buf.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    source.remainder = lines.pop() || "";
-    const out: AntigravityNotifyEntry[] = [];
-    for (const line of lines) {
-      const entry = parseAntigravityNotifyLine(line);
-      if (entry) out.push(entry);
-    }
-    return out;
-  } catch {
-    return [];
   }
 }
 
@@ -906,7 +859,7 @@ async function pollAntigravityNotifyFiles(): Promise<void> {
         antigravityNotifySources.delete(key);
         continue;
       }
-      const entries = await readAntigravityNotifyEntries(source);
+      const entries = await readNotifyEntries(source, parseAntigravityNotifyLine);
       if (generation !== antigravityNotifyBridgeGeneration) return;
       if (!entries.length) continue;
       for (const entry of entries) {

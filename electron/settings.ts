@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { normalizeIdeOpenPrefs, type IdeOpenSettings } from "./editorPreferences";
+import { controlAutoAllow, type ControlAutoAllow } from "./aiControl/permissions";
 export type { BuiltinIdeId, IdeOpenSettings } from "./editorPreferences";
 import fs from 'node:fs';
 import path from 'node:path';
@@ -181,6 +182,9 @@ export type AppSettings = {
   confirmedStartupOptions?: string[];
   /** 未配置过的内置引擎是否默认使用 YOLO。 */
   defaultYoloForNewEngines?: boolean;
+  /** 仅为应用内启动的内置引擎提供联动入口。 */
+  aiControl?: boolean;
+  aiControlAutoAllow?: ControlAutoAllow;
   /** 是否为第三方 API Key 服务的模型清单补上 /ultrafast 菜单。 */
   codexUltrafastMenu?: boolean;
   /** 拖拽/粘贴等输入相关偏好 */
@@ -618,12 +622,15 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
+  merged.aiControlAutoAllow = controlAutoAllow(raw?.aiControlAutoAllow);
   merged.codexUltrafastMenu = typeof raw?.codexUltrafastMenu === 'boolean' ? raw.codexUltrafastMenu : undefined;
   merged.providers = normalizeProviders(merged);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);
   merged.confirmedStartupOptions = Array.isArray(raw?.confirmedStartupOptions)
     ? [...new Set(raw.confirmedStartupOptions.filter((id) => typeof id === 'string' && /^[a-z][a-zA-Z0-9]{0,63}$/.test(id)))]
     : [];
+  // 旧版可能在用户看到弹窗前写入了默认开启值，必须同时有确认记录和明确的开启选择。
+  merged.aiControl = merged.confirmedStartupOptions.includes("aiControl") && raw.aiControl === true;
   merged.gitWorktree = normalizeGitWorktreeSettings((raw as any)?.gitWorktree);
   merged.ideOpen = normalizeIdeOpenPrefs(raw?.ideOpen);
 
@@ -674,6 +681,8 @@ export function updateSettings(partial: Partial<AppSettings>) {
   try {
     const cur = getSettings();
     const mergedRaw: Partial<AppSettings> = Object.assign({}, cur, partial);
+    if (partial.aiControlAutoAllow)
+      mergedRaw.aiControlAutoAllow = controlAutoAllow(cur.aiControlAutoAllow, partial.aiControlAutoAllow);
     // 对 terminalCapabilities 做浅层合并，避免只更新单个开关时重置另一个开关。
     try {
       const current = normalizeTerminalCapabilitySettings((cur as any)?.terminalCapabilities);

@@ -1,13 +1,25 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-const { existsSync } = require("node:fs");
+const { existsSync, copyFileSync, writeFileSync } = require("node:fs");
 const path = require("node:path");
 const { execFileSync } = require("node:child_process");
+
+// 与联动客户端放在一起，Windows 和 WSL 使用各自的 CFCTL 路径，不修改全局钩子。
+const client = path.resolve(__dirname, "../dist/electron", process.platform === "win32" ? "cfctl.exe" : "aiControl/client.js");
+const hooks = [{ type: "command", command: `node -e "require(process.env.CFCTL+'.cjs')"`, timeout: 130 }];
+copyFileSync(path.join(__dirname, "claude-input.cjs"), client + ".cjs");
+writeFileSync(client + ".json", JSON.stringify({ hooks: {
+  PreToolUse: [{ matcher: "^AskUserQuestion$", hooks }], PermissionRequest: [{ hooks }],
+} }));
 
 if (process.platform === "win32") {
   const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
   if (existsSync(compiler)) {
+    execFileSync(compiler, [
+      "/nologo", "/optimize+", "/reference:System.Web.Extensions.dll",
+      "/out:" + path.resolve(__dirname, "../dist/electron/cfctl.exe"), path.join(__dirname, "cfctl.cs"),
+    ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
     execFileSync(compiler, [
       "/nologo", "/optimize+",
       "/out:" + path.resolve(__dirname, "../dist/electron/windows-environment.exe"), path.join(__dirname, "windows-environment.cs"),

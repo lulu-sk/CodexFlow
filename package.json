@@ -134,6 +134,10 @@
     "asarUnpack": [
       "dist/electron/windows-environment.exe",
       "dist/electron/terminal-admin.exe",
+      "dist/electron/cfctl.exe",
+      "dist/electron/aiControl/client.js",
+      "dist/electron/cfctl.exe.{cjs,json}",
+      "dist/electron/aiControl/client.js.{cjs,json}",
       "node_modules/node-pty/build/Release/**",
       "node_modules/node-pty/prebuilds/**",
       "node_modules/better-sqlite3/build/Release/**",

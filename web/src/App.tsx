@@ -2,6 +2,12 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { confirmAction, showNotice } from "@/lib/message-dialog";
+import { resolveControlPlan, controlProject, controlReviews, needsControlHint, controlDirectory, findControlProject, controlTabs, resolveControlTab, type ControlLaunch } from "@/lib/ai-control";
+import { controlAutoAllow, type ControlAutoAllow, type ControlPermission } from "../../electron/aiControl/permissions";
+import { controlHint } from "../../electron/aiControl/hint";
+import { codexInput, geminiInput, menuAnswerKey, controlAttentionKind } from "@/lib/ai-control-input";
+import { readClaudeTurnPhase } from "@/lib/claude-turn-state";
+import { hasEvents, type CompletionPlan, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type SessionInfo, type TurnSignal } from "../../electron/aiControl/protocol";
 import { filterHistoryMessages as filterIndexedHistoryMessages } from "@/features/history/detail-query";
 import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/history/use-indexed-history-detail";
 import { IndexedHistoryBodyProvider, IndexedHistoryRow } from "@/features/history/indexed-history-body";
@@ -674,6 +680,7 @@ type CompletionPreviewNormalizeOptions = {
 };
 
 type ExternalAgentCompletePayload = {
+  inputKind?: "question" | "approval";
   notificationKind?: "attention" | "started" | "interrupted" | "failed";
   providerId?: string;
   tabId?: string;
@@ -757,6 +764,7 @@ type WorktreePromptSource = {
 };
 
 type CloseWorkingTabConfirmState = {
+  ptyId?: string;
   open: boolean;
   tabId: string | null;
   projectId: string | null;
@@ -1976,9 +1984,9 @@ export default function CodexFlowManagerUI() {
   });
   const agentTurnCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const completionSnapshotRef = useRef<Record<string, CompletionSnapshot>>({});
-  const externalTurnByTabRef = useRef<Record<string, { turnId: string; at: number; ended: boolean }>>({});
+  const externalTurnByTabRef = useRef<Record<string, { turnId: string; threadId?: string; at: number; ended: boolean }>>({});
   const codexProgramByTabRef = useRef<Record<string, TerminalProgramStatus>>({});
-  const attentionSnapshotRef = useRef<Record<string, { preview: string; ts: number }>>({});
+  const attentionSnapshotRef = useRef<Record<string, { preview: string; ts: number; kind?: string; external: boolean; turn?: number }>>({});
   const codexTurnCompletionProbeByTabRef = useRef<Record<string, {
     startedAt: number;
     probe: CodexTurnCompletionProbe;
@@ -2148,6 +2156,13 @@ export default function CodexFlowManagerUI() {
         if (currentPtyId === next.ptyId && isQueuedTabStillVisible(next.tabId, next.windowId)) {
           try { registerPtyForTab(next.tabId, next.ptyId); } catch {}
           try { tm.setPty(next.tabId, next.ptyId); } catch {}
+          // 主任务开始后拖出窗口，接收方仍需用原始轮次处理完成事件。
+          void window.host.aiControl?.sessionInfo(next.ptyId).then(info => {
+            const restoredAt = info?.startedAt;
+            if (!restoredAt || ptyByTabRef.current[next.tabId] !== next.ptyId || !isQueuedTabStillVisible(next.tabId, next.windowId)) return;
+            const timer = agentTurnTimerByTabRef.current[next.tabId];
+            if (!timer || timer.startedAt < restoredAt) startAgentTurnTimer(next.tabId, { restoredAt });
+          }).catch(() => {});
         }
       } catch {}
 
@@ -2275,6 +2290,14 @@ export default function CodexFlowManagerUI() {
           }));
         }
         setTabsByProject(nextTabsByProject);
+        // 另一窗口首次打开新目录时，本窗口可能还没有项目记录。只补齐有标签的缺项。
+        const knownProjects = new Set(projectsRef.current.map(p => p.id));
+        const missing = Object.keys(nextTabsByProject).filter(id => nextTabsByProject[id].length && !knownProjects.has(id));
+        if (missing.length) void window.host.projects.list().then(result => {
+          for (const item of result.projects || []) {
+            if (missing.includes(item.id) && !projectsRef.current.some(p => p.id === item.id)) upsertProjectInList(item);
+          }
+        }).catch(() => {});
         setPtyByTab(nextSnapshot.ptyByTab || {});
         ptyByTabRef.current = nextSnapshot.ptyByTab || {};
         const uiState = nextSnapshot.windowUiStateById?.[currentWindowId];
@@ -2487,16 +2510,17 @@ export default function CodexFlowManagerUI() {
     setRenameDraft(name);
   }
 
-  /**
-   * 提交标签页名称编辑，并在必要时恢复当前标签页的终端焦点。
-   */
-  function commitTabRename(tabId: string, fallbackName: string) {
-    const projKey = selectedProjectId;
-    const newName = String(renameDraft || fallbackName).trim();
+  /** 手动和联动改名共用同一标记，避免后续自动标题覆盖备注。 */
+  function renameTab(projKey: string, tabId: string, newName: string) {
     setTabsByProject((m) => {
       const list = (m[projKey] || []).map((x) => x.id === tabId ? { ...x, name: newName, nameSource: "manual" as const } : x);
       return { ...m, [projKey]: list };
     });
+  }
+
+  /** 提交编辑，恢复当前标签的终端焦点。 */
+  function commitTabRename(tabId: string, fallbackName: string) {
+    renameTab(selectedProjectId, tabId, String(renameDraft || fallbackName).trim());
     setEditingTabId(null);
     setRenameWidth(null);
     if (activeTabId === tabId) scheduleFocusForTab(tabId, { immediate: true, allowDuringRename: true });
@@ -3191,14 +3215,21 @@ export default function CodexFlowManagerUI() {
     if (request) void request.catch(() => {});
   }, []);
 
+  /** 只从持有终端的页面上报主轮次，手动秒表不产生联动。 */
+  function signalControlTurn(id: string, timer: AgentTurnTimerState | undefined, state: TurnSignal["state"], preview?: string, input?: Pick<TurnSignal, "kind" | "prompt">) {
+    const pid = ptyByTabRef.current[id];
+    if (!timer || timer.manual || !pid || ptyToTabRef.current[pid] !== id) return;
+    void window.host?.aiControl?.signal(pid, { state, startedAt: timer.startedAt, preview: state === "done" ? preview : preview?.slice(0, 2048), ...input }).catch(() => {});
+  }
+
   /** 手动计时不查找会话，真正开始对话时保留秒表起点。 */
-  const startAgentTurnTimer = useCallback((tabId: string, { sessionId, manual }: { sessionId?: string; manual?: boolean } = {}) => {
+  const startAgentTurnTimer = useCallback((tabId: string, { sessionId, manual, restoredAt }: { sessionId?: string; manual?: boolean; restoredAt?: number } = {}) => {
     const id = String(tabId || "").trim();
     if (!id) return;
     // 开始通知已确认会话时，首次预取就按编号查询，避免同项目的旧会话接管标签。
     const historyBound = !!sessionId && bindHistorySessionIdToTab(id, sessionId, true);
     const current = agentTurnTimerByTabRef.current[id];
-    if (current?.status === "working" && (!current.manual || manual)) {
+    if (!restoredAt && current?.status === "working" && (!current.manual || manual)) {
       if (!manual) prefetchHistoryForTabSilently(id, true);
       return;
     }
@@ -3206,8 +3237,8 @@ export default function CodexFlowManagerUI() {
     delete externalTurnByTabRef.current[id];
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
-    const now = Date.now();
-    const nextState: AgentTurnTimerState = current?.status === "working"
+    const now = restoredAt ?? Date.now();
+    const nextState: AgentTurnTimerState = !restoredAt && current?.status === "working"
       ? { ...current, manual }
       : { status: "working", manual, startedAt: now, elapsedMs: 0 };
     if (resolveTabProviderId(id).toLowerCase() === "codex") {
@@ -3226,12 +3257,13 @@ export default function CodexFlowManagerUI() {
       prefetchHistoryForTabSilently(id, true);
     }
     notifyLog(`agentTimer.start tab=${id}`);
+    if (!restoredAt) signalControlTurn(id, nextState, "working");
   }, [bindHistorySessionIdToTab, notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
 
   /**
    * 在收到代理完成通知时结束计时，并固化本轮总耗时，同时记入历史。
    */
-  const completeAgentTurnTimer = useCallback((tabId: string) => {
+  const completeAgentTurnTimer = useCallback((tabId: string, preview = "") => {
     const id = String(tabId || "").trim();
     if (!id) return;
     delete claudeCompletionCandidateByTabRef.current[id];
@@ -3242,6 +3274,7 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
+    signalControlTurn(id, current, "done", preview);
     const finished: AgentTurnTimerState = {
       ...current,
       status: "done",
@@ -3473,6 +3506,7 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
+    signalControlTurn(id, current, "interrupted");
     const elapsedMs = resolveAgentTurnElapsedMs(current, now);
     const finished: AgentTurnTimerState = {
       ...current,
@@ -3523,6 +3557,7 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "working") return;
 
+    signalControlTurn(id, current, "failed", classification.matchedText);
     const failed: AgentTurnTimerState = {
       ...current,
       status: "failed",
@@ -3567,6 +3602,7 @@ export default function CodexFlowManagerUI() {
     delete claudeTurnProbeByTabRef.current[id];
     delete claudeFreshOutputByTabRef.current[id];
     if (agentTurnTimerByTabRef.current[id]) {
+      signalControlTurn(id, agentTurnTimerByTabRef.current[id], "interrupted");
       const nextRef = { ...agentTurnTimerByTabRef.current };
       delete nextRef[id];
       agentTurnTimerByTabRef.current = nextRef;
@@ -4262,14 +4298,14 @@ export default function CodexFlowManagerUI() {
   /**
    * 为 Codex 的 OSC 完成事件设置短时缓冲，优先等待更完整的 external 预览。
    */
-  function armPendingOscCompletion(tabId: string, preview: string): void {
+  function armPendingOscCompletion(tabId: string, preview: string, timeout?: number): void {
     const safeId = String(tabId || "").trim();
     if (!safeId) return;
     const pendingPreview = String(preview || "");
     const normalizedPreview = normalizeCompletionPreview(pendingPreview);
-    const waitMs = hasMeaningfulCompletionPreview(normalizedPreview)
+    const waitMs = timeout ?? (hasMeaningfulCompletionPreview(normalizedPreview)
       ? CODEX_OSC_EXTERNAL_WAIT_MS
-      : CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS;
+      : CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS);
     clearPendingOscCompletion(safeId, "replace");
     pendingOscCompletionPreviewRef.current[safeId] = pendingPreview;
     pendingOscCompletionTimersRef.current[safeId] = window.setTimeout(() => {
@@ -4413,7 +4449,8 @@ export default function CodexFlowManagerUI() {
     const appTitle = t('common:app.name', 'CodexFlow') as string;
     const providerLabel = providerId ? getProviderLabel(providerId) : "";
     const header = [providerLabel || appTitle, tabName, attention ? t("common:notifications.inputRequired") : ""].filter(Boolean).join(' · ') || appTitle;
-    const normalizedPreview = preview.trim();
+    // 系统通知只展示摘要，会话间投递保留整段正文。
+    const normalizedPreview = preview.trim().slice(0, 2048);
     const body = normalizedPreview || (t('common:notifications.openTabHint', '点击查看详情') as string);
     try {
       notifyLog(`showCompletionNotification tab=${tabId} project=${projectName || 'n/a'} title="${header}" bodyPreview="${body.slice(0, 60)}"`);
@@ -4603,6 +4640,17 @@ export default function CodexFlowManagerUI() {
               {t("terminal:renameTab")}
             </button>
           )}
+          {aiControl && currentTab && currentTab.kind !== "git" && isBuiltInAgentProviderId(currentTab.providerId) && ptyByTabRef.current[currentTab.id] && (
+            <button className={menuItemClass} onClick={async () => {
+              close("copy-agent");
+              const ref = "@" + currentTab.name + " (CodexFlow tabId=" + currentTab.id + ")";
+              const copied = await window.host.utils.copyText(ref).catch(() => undefined);
+              if (!copied?.ok) showNotice({ title: t("common:failed"), message: t("terminal:promptCopyFailed") });
+            }}>
+              <CopyIcon className="h-4 w-4 text-[var(--cf-text-muted)]" />
+              {t("terminal:copyAgentReference")}
+            </button>
+          )}
           {canDetach ? (
             <button className={menuItemClass} onClick={() => { void detachTabToNewWindow(tabId!); close("detach-tab"); }}>
               <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" />
@@ -4643,13 +4691,25 @@ export default function CodexFlowManagerUI() {
   /**
    * 等待输入只提醒，不结束计时、刷新完成状态或触发自动提交。
    */
-  function handleAgentAttention(tabId: string, preview: string): void {
+  function handleAgentAttention(tabId: string, preview: string, payload?: ExternalAgentCompletePayload): void {
     if (!tabId) return;
     const cleanedPreview = preview.replace(/^codexflow-attention:\s*/i, "").trim();
     const now = Date.now();
     const last = attentionSnapshotRef.current[tabId];
-    if (last?.preview === cleanedPreview && now - last.ts < 2000) return;
-    attentionSnapshotRef.current[tabId] = { preview: cleanedPreview, ts: now };
+    const provider = resolveTabProviderId(tabId);
+    const timer = agentTurnTimerByTabRef.current[tabId];
+    const kind = controlAttentionKind(provider, cleanedPreview, payload?.hookEventName, payload?.inputKind);
+    // Gemini 的终端提醒与钩子标题不同。同轮同类的跨来源提醒只转发一次。
+    const duplicate = last && last.turn === timer?.startedAt && last.kind === kind && now - last.ts < 2000
+      && (last.preview === cleanedPreview || provider === "gemini" && last.external !== !!payload);
+    // 终端提示只能提醒。随后收到同一题的原生钩子时，仍可核对屏幕补上可答题面。
+    const geminiQuestion = provider === "gemini" && payload?.inputKind === "question";
+    if (duplicate && (!geminiQuestion || last.external)) return;
+    attentionSnapshotRef.current[tabId] = { preview: cleanedPreview, ts: now, kind, external: !!payload, turn: timer?.startedAt };
+    if (geminiQuestion) void captureControlInput(tabId, undefined, duplicate ? cleanedPreview : undefined);
+    else if (kind && timer?.status === "working" && !timer.manual && (provider !== "codex" || !codexProgramByTabRef.current[tabId]))
+      signalControlTurn(tabId, timer, "input", cleanedPreview, { kind });
+    if (duplicate) return;
     if (isAppForeground() && activeTabIdRef.current === tabId) return;
     showCompletionNotification(tabId, cleanedPreview, true);
     void playCompletionChime();
@@ -4687,7 +4747,7 @@ export default function CodexFlowManagerUI() {
       return;
     }
     const providerId = resolveTabProviderId(tabId);
-    if (shouldEnableAgentTimerForProvider(providerId)) completeAgentTurnTimer(tabId);
+    if (shouldEnableAgentTimerForProvider(providerId)) completeAgentTurnTimer(tabId, cleanedPreview);
     else cancelAgentTurnTimer(tabId, "provider-not-supported");
     prefetchHistoryForTabSilently(tabId, true);
     scheduleHistoryBindingRetry(tabId);
@@ -5607,17 +5667,44 @@ export default function CodexFlowManagerUI() {
     claudeFreshOutputByTabRef.current[tabId] = true;
   }
 
+  /** 状态早于画面到达，只读取本次阻塞期间稳定的原生菜单。连续题按页重新取样。 */
+  async function captureControlInput(id: string, status?: TerminalProgramStatus, previous?: string) {
+    const timer = agentTurnTimerByTabRef.current[id];
+    if (!timer || timer.manual || timer.status !== "working" || !window.host?.aiControl) return;
+    const pid = ptyByTabRef.current[id];
+    const attention = attentionSnapshotRef.current[id];
+    let last = "";
+    for await (const _ of modelResponseChecks(2000)) {
+      if (status ? codexProgramByTabRef.current[id] !== status : attentionSnapshotRef.current[id] !== attention) return;
+      if (ptyByTabRef.current[id] !== pid || agentTurnTimerByTabRef.current[id]?.status !== "working"
+        || agentTurnTimerByTabRef.current[id]?.startedAt !== timer.startedAt) return;
+      if (tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)) continue;
+      const lines = tm.readTerminalCursorTextSnapshot(id, { physicalLines: true, linesBefore: 64, linesAfter: 48 })?.lines;
+      const input = lines && (status ? codexInput(status, lines) : geminiInput(lines));
+      if (!input || input.prompt === previous) { last = ""; continue; }
+      if (last === input.prompt) return signalControlTurn(id, timer, "input", undefined, input);
+      last = input.prompt;
+    }
+    if (!previous) signalControlTurn(id, timer, "input", status ? status.message || "Codex" : attention?.preview, { kind: status?.kind === "permission" ? "approval" : "question" });
+  }
+
   /** 共享服务的环境不属于任一标签，按当前终端收到的主会话状态计时。 */
   function processCodexProgramStatus(tabId: string, payload: string): void {
     if (resolveTabProviderId(tabId).toLowerCase() !== "codex") return;
     const status = parseTerminalProgramStatus(payload);
     if (!status || status.id) return;
     const previous = codexProgramByTabRef.current[tabId];
+    if (previous?.state === "blocked" && (status.app === "codex" || status.state === "clear")
+      && (status.state !== "blocked" || previous.kind !== status.kind))
+      signalControlTurn(tabId, agentTurnTimerByTabRef.current[tabId], "resumed");
     if (status.state === "clear") {
       delete codexProgramByTabRef.current[tabId];
       return;
     }
     if (status.app !== "codex") return;
+    // 下一轮已经开始时先结清上一轮，不能让等待正文的计时器结束新任务。
+    if (status.state === "working" && previous?.state === "done" && pendingOscCompletionTimersRef.current[tabId] !== undefined)
+      handleAgentCompletion(tabId, pendingOscCompletionPreviewRef.current[tabId] || "", "screen");
     const timer = agentTurnTimerByTabRef.current[tabId];
     const working = timer?.status === "working";
     if (status.state === "idle" && previous?.state === "error" && working) return;
@@ -5631,12 +5718,18 @@ export default function CodexFlowManagerUI() {
         startAgentTurnTimer(tabId);
       }
     } else if (status.state === "done" && working) {
-      handleAgentCompletion(tabId, pendingOscCompletionPreviewRef.current[tabId] || "", "screen");
+      const preview = pendingOscCompletionPreviewRef.current[tabId] || status.message;
+      // 完成状态常比正文早一个通知轮询周期。只为已收到本轮开始通知的会话短暂等候。
+      if (!preview && externalTurnByTabRef.current[tabId]?.threadId) {
+        if (pendingOscCompletionTimersRef.current[tabId] === undefined) armPendingOscCompletion(tabId, "", 600);
+      } else handleAgentCompletion(tabId, preview, "screen");
     } else if (status.state === "idle" && working && (previous?.state === "working" || previous?.state === "blocked")) {
       clearPendingOscCompletion(tabId, "codex-interrupted");
       interruptAgentTurnTimer(tabId, "codex-idle");
     } else if (status.state === "error" || status.state === "blocked") {
       clearPendingOscCompletion(tabId, "codex-" + status.state);
+      if (status.state === "blocked" && (status.kind === "question" || status.kind === "permission"))
+        void captureControlInput(tabId, status);
     }
   }
 
@@ -5657,6 +5750,9 @@ export default function CodexFlowManagerUI() {
       ptyNotificationBuffersRef.current[ptyId] = '';
     }
     let buffer = (ptyNotificationBuffersRef.current[ptyId] || '') + chunk;
+    // Gemini 按终端能力选择 OSC 9 或 777，合并分片后只归一化它的等待通知。
+    if (buffer.includes("\x1b]777;notify;Gemini CLI needs your attention;"))
+      buffer = buffer.replace(/\x1b\]777;notify;Gemini CLI needs your attention;/g, OSC_NOTIFICATION_PREFIX + "Gemini CLI needs your attention | ");
 
     // 增强诊断：记录缓冲区状态，特别是在检测到 OSC 前缀时
     const hadOscBefore = existingBuffer && existingBuffer.includes(OSC_NOTIFICATION_PREFIX);
@@ -7557,6 +7653,9 @@ export default function CodexFlowManagerUI() {
   const [wslHistoryPromptAnswered, setWslHistoryPromptAnswered] = useState(true);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
+  const [aiControl, setAiControl] = useState(false);
+  const [aiControlAutoAllow, setAiControlAutoAllow] = useState<ControlAutoAllow>();
+  useEffect(() => window.host.aiControl?.onAutoAllow?.(setAiControlAutoAllow), []);
   const [codexUltrafastMenu, setCodexUltrafastMenu] = useState<boolean>();
   const [codexUltrafastSaveState, setCodexUltrafastSaveState] = useState<"idle" | "saving" | "error">("idle");
   const ultrafastProjectWinPath = selectedProject?.winPath;
@@ -7685,6 +7784,7 @@ export default function CodexFlowManagerUI() {
     const currentItems = providerItemsRef.current;
     const { items, confirmedStartupOptions, defaultYoloForNewEngines } = applyStartupOptions(pending, values, currentItems);
     const patch: Partial<AppSettings> = { confirmedStartupOptions };
+    if (values.aiControl !== undefined) patch.aiControl = values.aiControl;
     if (values.claudeNonessentialTraffic !== undefined)
       patch.claudeCode = { disableNonessentialTraffic: values.claudeNonessentialTraffic };
     if (defaultYoloForNewEngines !== undefined)
@@ -7701,6 +7801,7 @@ export default function CodexFlowManagerUI() {
     }
     const saved = await window.host.settings.update(patch);
     if (!confirmedStartupOptions.every((id) => saved.confirmedStartupOptions?.includes(id))
+      || (values.aiControl !== undefined && saved.aiControl !== values.aiControl)
       || (patch.claudeCode && saved.claudeCode?.disableNonessentialTraffic !== values.claudeNonessentialTraffic)
       || (defaultYoloForNewEngines !== undefined && saved.defaultYoloForNewEngines !== defaultYoloForNewEngines)
       || (values.codexUltrafast !== undefined && saved.codexUltrafastMenu !== values.codexUltrafast)
@@ -7710,6 +7811,7 @@ export default function CodexFlowManagerUI() {
 
     confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
     setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
+    setAiControl(saved.aiControl === true);
     setCodexUltrafastMenu(saved.codexUltrafastMenu);
     if (values.claudeNonessentialTraffic !== undefined)
       setClaudeCodeDisableNonessentialTraffic(values.claudeNonessentialTraffic);
@@ -8231,7 +8333,7 @@ export default function CodexFlowManagerUI() {
   }): string => {
     const providerId = args.providerId;
     const env = args.env;
-    if (typeof args.useYolo !== "boolean") return buildProviderStartupCmd(providerId, env);
+    if (typeof args.useYolo !== "boolean") return buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current, args.launchModel);
 
     const raw = buildProviderBaseStartupCmd(providerId);
     const adjusted = modelLaunchCommand(providerId,
@@ -8241,7 +8343,7 @@ export default function CodexFlowManagerUI() {
       return injectCodexTraceEnv({ cmd: adjusted || raw || codexCmd, traceEnabled: codexTraceEnabled, terminalMode: env.terminal as any });
     }
     return adjusted;
-  }, [buildProviderBaseStartupCmd, buildProviderStartupCmd, codexTraceEnabled]);
+  }, [buildProviderBaseStartupCmd, buildProviderStartupCmdFromItems, codexTraceEnabled]);
 
   /**
    * 按目标 Provider 的真实终端环境，编译 worktree 首次启动要注入的初始提示词。
@@ -8980,6 +9082,8 @@ export default function CodexFlowManagerUI() {
         if (s) {
           confirmedStartupOptionsRef.current = s.confirmedStartupOptions ?? [];
           setDefaultYoloForNewEngines(s.defaultYoloForNewEngines);
+          setAiControl(s.aiControl === true);
+          setAiControlAutoAllow(current => current ?? controlAutoAllow(s.aiControlAutoAllow));
           setCodexUltrafastMenu(s.codexUltrafastMenu);
           const legacyTerminal = normalizeTerminalMode((s as any).terminal);
           const legacyDistro = String(s.distro || wslDistro);
@@ -9178,15 +9282,25 @@ export default function CodexFlowManagerUI() {
     const isSubagentCompletion = String(payload.completionKind || "").trim().toLowerCase() === "subagent"
       || String(payload.hookEventName || "").trim() === "SubagentStop";
     const program = codexProgramByTabRef.current[resolvedTabId];
-    if (program && (providerId || "codex") === "codex" && !isSubagentCompletion && payload.notificationKind !== "attention") {
-      // 共享进程可能继承了别的标签编号，只采纳已核对会话的回复预览。
-      if (!payload.notificationKind && program.state === "working" && payload.threadId
-        && agentSessionIdByTabRef.current[resolvedTabId] === payload.threadId && eventAt >= program.receivedAt)
-        pendingOscCompletionPreviewRef.current[resolvedTabId] = preview;
-      return;
-    }
     const turnId = String(payload.turnId || "").trim();
     const last = externalTurnByTabRef.current[resolvedTabId];
+    if (program && (providerId || "codex") === "codex" && !isSubagentCompletion && payload.notificationKind !== "attention") {
+      if (currentTimer?.status !== "working" || !payload.threadId || !(eventAt >= currentTimer.startedAt)) return;
+      const bound = agentSessionIdByTabRef.current[resolvedTabId];
+      if (bound && bound !== payload.threadId) return;
+      // 新标签可能尚未关联历史。只配对已核对项目、标签、会话和轮次的开始与结束，不凭共享进程的标签号绑定历史。
+      if (payload.notificationKind === "started" && !payload.agentId && !payload.agentType && turnId
+        && (bound || (payload.cwd && tabId === resolvedTabId)) && !last) {
+        externalTurnByTabRef.current[resolvedTabId] = { turnId, threadId: payload.threadId, at: eventAt, ended: false };
+      } else if (!payload.notificationKind && preview && (last?.threadId
+        ? last.threadId === payload.threadId && last.turnId === turnId && eventAt >= last.at
+        : bound && eventAt >= program.receivedAt)) {
+        if (program.state === "working") pendingOscCompletionPreviewRef.current[resolvedTabId] = preview;
+        else if (program.state === "done" && pendingOscCompletionTimersRef.current[resolvedTabId] !== undefined)
+          handleAgentCompletion(resolvedTabId, preview, "external", normalizeOptions);
+      }
+      return;
+    }
     // 开始和结束可能由不同文件乱序送达，旧轮次不能重开计时或结束新一轮。
     if (!isSubagentCompletion && payload.notificationKind !== "attention") {
       const started = payload.notificationKind === "started";
@@ -9230,7 +9344,9 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (payload.notificationKind === "attention") {
-      handleAgentAttention(resolvedTabId, preview);
+      if (isSubagentCompletion || payload.agentId || payload.agentType || (last && eventAt < last.at)
+        || (turnId && last?.turnId && turnId !== last.turnId) || (currentTimer && eventAt < currentTimer.startedAt - 2000)) return;
+      handleAgentAttention(resolvedTabId, preview, payload);
       return;
     }
     const cleanedPreview = normalizeCompletionPreview(preview, normalizeOptions);
@@ -9555,6 +9671,7 @@ export default function CodexFlowManagerUI() {
       if (!admin && !tabProjectRef.current[tab.id]) return;
       const openRes = await window.host.pty.openWSLConsole({
         admin,
+        aiSession: canChooseModel(providerId, buildProviderBaseStartupCmd(providerId)) ? "user" : undefined,
         terminal: env.terminal,
         distro: env.distro,
         wslPath: project.wslPath,
@@ -10479,7 +10596,7 @@ export default function CodexFlowManagerUI() {
   /**
    * 将输入区内容发送到当前标签页终端，并在首条发送时启动“Working 计时”。
    */
-  async function sendCommand(scheduled?: ScheduledMessage): Promise<boolean> {
+  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName">, linked = false): Promise<boolean> {
     const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
@@ -10552,7 +10669,9 @@ export default function CodexFlowManagerUI() {
         attachmentPaths,
       };
       if (effectiveSendMode === "write_and_enter") {
-        const sent = await tm.sendTextAndEnter(targetTab.id, text, sendOptions);
+        const hint = !linked && needsControlHint(targetTab.providerId, text) && await window.host.aiControl?.needsHint(pid).catch(() => false);
+        if (ptyByTabRef.current[targetTab.id] !== pid) throw new TerminalPasteError("terminal-unavailable");
+        const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[" + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId) + "]" : text, sendOptions);
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {
@@ -10599,6 +10718,8 @@ export default function CodexFlowManagerUI() {
         } catch {}
       }
     }
+    // 代理投递不计入用户输入次数，避免触发用户侧自动提交。
+    if (linked) return true;
     try {
       const projectId = targetProject?.id;
       if (projectId) {
@@ -10893,10 +11014,10 @@ export default function CodexFlowManagerUI() {
   /**
    * 请求关闭标签页；若为手动关闭且标签处于 working 状态或输入框有未发送内容，则先弹出确认框。
    */
-  function requestCloseTab(id: string, source: "manual" | "auto" = "manual") {
+  function requestCloseTab(id: string, source: "manual" | "auto" = "manual", linked?: { projectId: string; ptyId: string }) {
     const tabId = String(id || "").trim();
     if (!tabId) return;
-    const projectId = String(tabProjectRef.current[tabId] || selectedProjectId || "").trim();
+    const projectId = String(linked?.projectId || tabProjectRef.current[tabId] || selectedProjectId || "").trim();
     if (!projectId) return;
     if (source !== "manual") {
       closeTab(tabId, projectId);
@@ -10907,7 +11028,7 @@ export default function CodexFlowManagerUI() {
     const hasPromptInput = hasPendingPromptInputForTab(tabId);
     if (!isWorking && !hasPromptInput) {
       closeTab(tabId, projectId);
-      return;
+      return "closed";
     }
     const tabName = String((tabsByProject[projectId] || []).find((tab) => tab.id === tabId)?.name || "").trim();
     setCloseWorkingTabConfirm({
@@ -10915,9 +11036,11 @@ export default function CodexFlowManagerUI() {
       tabId,
       projectId,
       tabName,
+      ptyId: linked?.ptyId,
       isWorking,
       hasPromptInput,
     });
+    return "awaiting user review";
   }
 
   /**
@@ -10928,6 +11051,8 @@ export default function CodexFlowManagerUI() {
     const projectId = String(closeWorkingTabConfirm.projectId || "").trim();
     dismissCloseWorkingTabConfirm();
     if (!tabId || !projectId) return;
+    const expected = closeWorkingTabConfirm.ptyId;
+    if (expected && (ptyByTabRef.current[tabId] !== expected || controlOwner(expected)?.tab.id !== tabId)) return;
     closeTab(tabId, projectId);
   }
 
@@ -11146,15 +11271,15 @@ export default function CodexFlowManagerUI() {
   /**
    * 保存某个目录的 Build/Run 配置，并同步更新本地缓存。
    */
-  const persistBuildRunConfig = useCallback(async (winPath: string, cfg: DirBuildRunConfig): Promise<boolean> => {
+  const persistBuildRunConfig = useCallback(async (winPath: string, cfg: DirBuildRunConfig, only?: BuildRunAction): Promise<boolean> => {
     const dir = String(winPath || "").trim();
     if (!dir) return false;
     const key = toDirKeyForCache(dir);
     if (!key) return false;
     try {
-      const res: any = await (window as any).host?.buildRun?.set?.(dir, cfg);
-      if (!(res && res.ok)) return false;
-      setBuildRunCfgByDirKey((prev) => ({ ...prev, [key]: cfg }));
+      const res = await window.host?.buildRun?.set(dir, cfg, only);
+      if (!res?.ok) return false;
+      setBuildRunCfgByDirKey((prev) => ({ ...prev, [key]: res.cfg ?? cfg }));
       return true;
     } catch {
       return false;
@@ -11696,9 +11821,12 @@ export default function CodexFlowManagerUI() {
    */
   const openProviderConsoleInProject = useCallback(async (args: {
     project: Project;
-    providerId: GitWorktreeProviderId;
+    providerId: GitWorktreeProviderId | "terminal";
+    admin?: boolean;
+    authorized?: () => Promise<boolean>;
     launchModel?: ModelChoice;
     startupCmd: string;
+    aiChild?: boolean;
     codexPrimaryCmd?: string;
     envOverride?: Required<ProviderEnv>;
   }): Promise<{ ok: boolean; tabId?: string; error?: string }> => {
@@ -11715,6 +11843,7 @@ export default function CodexFlowManagerUI() {
       nameSource: "default",
       providerId,
       launchModel: args.launchModel,
+      admin: args.admin,
       windowId: currentWindowId,
       logs: [],
       createdAt: Date.now(),
@@ -11723,7 +11852,9 @@ export default function CodexFlowManagerUI() {
     let ptyId: string | undefined;
     try {
       const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, env, args.startupCmd);
+      if (args.authorized && !await args.authorized()) return { ok: false, error: "Session ended" };
       const openRes = await window.host.pty.openWSLConsole({
+        admin: args.admin,
         terminal: env.terminal,
         distro: env.distro,
         wslPath: project.wslPath,
@@ -11732,6 +11863,7 @@ export default function CodexFlowManagerUI() {
         rows: 24,
         startupCmd: args.startupCmd,
         codexPrimaryCmd: args.codexPrimaryCmd,
+        aiSession: providerId !== "terminal" && canChooseModel(providerId, buildProviderBaseStartupCmd(providerId)) ? (args.aiChild ? "child" : "user") : undefined,
         env: launchEnv.env,
       });
       const actualEnv: Required<ProviderEnv> = {
@@ -11769,7 +11901,7 @@ export default function CodexFlowManagerUI() {
     try { window.host.projects.touch(project.id); } catch {}
     markProjectUsed(project.id);
     return { ok: true, tabId: tab.id };
-  }, [buildConsoleTabNameForEnv, buildProviderLaunchEnv, currentWindowId, getProviderEnv, notifyPtyFallbackIfNeeded, recordCustomProviderDirIfNeeded, resolveVisibleProviderEnv, tm, markProjectUsed]);
+  }, [buildConsoleTabNameForEnv, buildProviderBaseStartupCmd, buildProviderLaunchEnv, currentWindowId, getProviderEnv, notifyPtyFallbackIfNeeded, recordCustomProviderDirIfNeeded, resolveVisibleProviderEnv, tm, markProjectUsed]);
 
   /**
    * 在指定项目中启动某个引擎实例，并注入初始提示词（worktree 新建/复用共用）。
@@ -11778,8 +11910,11 @@ export default function CodexFlowManagerUI() {
   const startProviderInstanceInProject = useCallback(async (args: {
     project: Project;
     providerId: GitWorktreeProviderId;
+    admin?: boolean;
     launchModel?: ModelChoice;
     prompt?: string;
+    envOverride?: Required<ProviderEnv>;
+    authorized?: () => Promise<boolean>;
     promptSource?: WorktreePromptSource;
     useYolo?: boolean;
   }): Promise<{ ok: boolean; tabId?: string; error?: string }> => {
@@ -11790,21 +11925,24 @@ export default function CodexFlowManagerUI() {
       // 与已有的启动检查并行，在工作树自动打开首个终端前准备清单。
       if (providerId === "codex" && codexUltrafastMenu === true)
         void window.host.codex.warmUltrafastCatalog({ winPath: project.winPath, wslPath: project.wslPath }).catch(() => {});
-      const requestedEnv = getProviderEnv(providerId);
-      const env = await resolveVisibleProviderEnv(providerId, requestedEnv, { persist: true });
+      const requestedEnv = args.envOverride || getProviderEnv(providerId);
+      const env = await resolveVisibleProviderEnv(providerId, requestedEnv, { persist: !args.envOverride });
       const launchModel = env.terminal === requestedEnv.terminal && (env.terminal !== "wsl" || env.distro === requestedEnv.distro)
         ? args.launchModel : undefined;
-      const baseCmd = buildProviderStartupCmdForWorktreeCreate({ providerId, env, useYolo: args.useYolo, launchModel });
+      const baseCmd = buildProviderStartupCmdForWorktreeCreate({ providerId, env, useYolo: args.admin ? false : args.useYolo, launchModel });
       const prepared = await prepareProviderLaunch({
         providerId,
         requestedEnv,
         startupCmd: baseCmd,
         cliCheckCmd: baseCmd,
-        persist: true,
+        persist: !args.envOverride,
         notifyEnvFallback: true,
         source: "worktree",
       });
       if (!prepared.ok) return prepared;
+      if (args.admin && prepared.env.terminal !== requestedEnv.terminal) return { ok: false, error: "Administrator shell changed" };
+      if (args.authorized && (!await args.authorized() || (args.launchModel && !launchModel)))
+        return { ok: false, error: "Session or environment changed" };
       const attachmentPaths = providerId === "grok" && args.promptSource
         ? resolveGrokAttachmentPaths({
             chips: args.promptSource.chips,
@@ -11820,14 +11958,22 @@ export default function CodexFlowManagerUI() {
         envOverride: prepared.env,
       });
       const sendGrokPromptAfterStartup = providerId === "grok" && attachmentPaths.length > 0;
-      const startupCmd = sendGrokPromptAfterStartup
+      // 长文和多行消息不能放进启动命令，避免命令行长度限制及换行丢失。
+      const sendLinkedPrompt = args.authorized && (prompt.length > 2048 || /[\n\t]/.test(prompt));
+      const startupCmd = sendGrokPromptAfterStartup || sendLinkedPrompt
         ? prepared.startupCmd
         : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal as any, baseCmd: prepared.startupCmd, prompt });
       const started = await openProviderConsoleInProject({
         project, providerId, startupCmd, launchModel, envOverride: prepared.env,
+        aiChild: !!args.authorized, admin: args.admin, authorized: args.authorized,
         codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
       });
       const tabId = String(started.tabId || "").trim();
+      if (started.ok && tabId && sendLinkedPrompt && args.authorized) {
+        const pid = ptyByTabRef.current[tabId];
+        const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized, true);
+        return result.ok ? started : { ok: false, tabId, error: result.error };
+      }
       if (started.ok && tabId && sendGrokPromptAfterStartup) {
         const ready = await tm.waitForOutputText(tabId, ["New worktree", "Build anything", "minimal · /help"], { timeoutMs: 30_000 });
         if (!ready) {
@@ -11865,6 +12011,7 @@ export default function CodexFlowManagerUI() {
     baseBranch: string;
     instances: Array<{ providerId: GitWorktreeProviderId; count: number }>;
     modelQueue?: (ModelChoice | undefined)[];
+    controlQueue?: ControlLaunch[];
     prompt?: string;
     promptSource?: WorktreePromptSource;
     /** 新建子 worktree 的备注基名；为空则不自动写入备注。 */
@@ -11936,6 +12083,7 @@ export default function CodexFlowManagerUI() {
         postSetup,
       });
       if (!(res && res.ok && res.taskId)) throw new Error(res?.error || "create task start failed");
+      if (res.reused) throw new Error(t("projects:worktreeCreateBusy"));
       taskId = String(res.taskId || "").trim();
     } catch (e: any) {
       setWorktreeCreateDialog((prev) => (prev.open && prev.repoProjectId === repoId ? { ...prev, creating: false, error: String(e?.message || e) } : prev));
@@ -11967,6 +12115,7 @@ export default function CodexFlowManagerUI() {
     );
     const scheduledPostKeys = new Set<string>();
     const postJobs: Promise<void>[] = [];
+    const sessions: Array<{ project: string; tab: string; item?: number; subscription?: ControlResult }> = [];
     let transientRecordReset = false;
     let firstNewProjectId: string | null = null;
     let firstTabId: string | null = null;
@@ -11989,11 +12138,14 @@ export default function CodexFlowManagerUI() {
     /**
      * 为新建子 worktree 自动写入 `序号.备注名` 备注；备注基名为空时跳过。
      */
-    const assignAutoRemarkLabelForWorktree = (projectId: string): void => {
+    const assignAutoRemarkLabelForWorktree = (projectId: string, index: number): void => {
       const pid = String(projectId || "").trim();
-      if (!pid || !remarkBaseName) return;
-      const nextLabel = `${nextWorktreeRemarkIndex}.${remarkBaseName}`;
-      nextWorktreeRemarkIndex += 1;
+      const explicit = args.controlQueue?.[index]?.remark;
+      if (!pid || (!remarkBaseName && !explicit)) return;
+      // 批量计划按原顺序编号，跳过手工备注，避免受完成先后影响。
+      const number = args.controlQueue ? nextWorktreeRemarkIndex + args.controlQueue.slice(0, index).filter(p => !p.remark).length
+        : nextWorktreeRemarkIndex++;
+      const nextLabel = explicit || `${number}.${remarkBaseName}`;
       setDirTreeStore((prev) => {
         if (String(prev.labelById?.[pid] || "").trim() === nextLabel) return prev;
         return { ...prev, labelById: { ...(prev.labelById || {}), [pid]: nextLabel } };
@@ -12048,7 +12200,7 @@ export default function CodexFlowManagerUI() {
     /**
      * 单个 worktree 创建成功后，立即并发执行后续逻辑（入库、挂树、启动对应引擎）。
      */
-    const runPostCreateForWorktreeAsync = async (state: WorktreeCreateTaskItemSnapshot, launchModel?: ModelChoice): Promise<void> => {
+    const runPostCreateForWorktreeAsync = async (state: WorktreeCreateTaskItemSnapshot, index: number): Promise<void> => {
       const worktreeKey = String(state?.key || "").trim();
       if (!worktreeKey) return;
       if (haltPostCreateIfCanceled(worktreeKey)) return;
@@ -12059,6 +12211,9 @@ export default function CodexFlowManagerUI() {
           ? providerIdRaw
           : null;
         const worktreePath = String(state?.worktreePath || "").trim();
+        const plan = args.controlQueue?.[index];
+        if (args.controlQueue && (!plan || plan.providerId !== providerId))
+          throw new Error("Session or workspace plan changed");
         if (!providerId || !worktreePath) {
           const reason = t("projects:worktreeCreatePostMissingInfo", "缺少工作区信息，无法启动后续逻辑") as string;
           updatePostState(worktreeKey, { status: "error", error: reason });
@@ -12087,18 +12242,23 @@ export default function CodexFlowManagerUI() {
 
         if (!firstNewProjectId) firstNewProjectId = wtProject.id;
         attachDirChildToParent(managementParentProjectId, wtProject.id);
-        assignAutoRemarkLabelForWorktree(wtProject.id);
+        assignAutoRemarkLabelForWorktree(wtProject.id, index);
+        if (plan && !await plan.authorized()) throw new Error("Session ended");
 
         const started = await startProviderInstanceInProject({
           project: wtProject,
           providerId,
-          launchModel,
-          prompt: args.prompt,
+          launchModel: plan?.launchModel ?? args.modelQueue?.[index],
+          envOverride: plan?.envOverride,
+          authorized: plan?.authorized,
+          prompt: plan?.prompt ?? args.prompt,
           promptSource: args.promptSource,
           useYolo: args.useYolo,
         });
         if (started.ok && started.tabId) {
           if (!firstTabId) firstTabId = started.tabId;
+          const subscription = await plan?.attach?.(wtProject, started.tabId);
+          sessions[index] = { project: wtProject.id, tab: started.tabId, item: plan && plan.index + 1, subscription };
           if (args.resetTransientPrefsOnSuccess && !transientRecordReset) {
             transientRecordReset = true;
             resetWorktreeCreateTransientRecord(repoId);
@@ -12128,7 +12288,7 @@ export default function CodexFlowManagerUI() {
         const key = String(state.key || "").trim();
         if (!key || scheduledPostKeys.has(key)) continue;
         scheduledPostKeys.add(key);
-        const job = runPostCreateForWorktreeAsync(state, args.modelQueue?.[index]).catch(() => {});
+        const job = runPostCreateForWorktreeAsync(state, index).catch(() => {});
         postJobs.push(job);
       }
     };
@@ -12194,7 +12354,7 @@ export default function CodexFlowManagerUI() {
       await Promise.allSettled(postJobs);
     }
 
-    if (firstNewProjectId) {
+    if (firstNewProjectId && !args.controlQueue) {
       suppressAutoSelectRef.current = true;
       setSelectedProjectId(firstNewProjectId);
       setCenterMode("console", firstNewProjectId);
@@ -12233,6 +12393,11 @@ export default function CodexFlowManagerUI() {
         title: t("projects:worktreeCreateTitle", "从分支创建 worktree") as string,
         message: t("projects:worktreeCreateWarnings").replace("{{warnings}}", () => warnings.join("\n")),
       });
+    }
+    if (args.controlQueue) {
+      const ok = snapshot?.status === "success" && sessions.filter(Boolean).length === args.controlQueue.length
+        && sessions.every(s => s.subscription?.ok !== false);
+      return { ok, sessions, warnings: warnings.length, error: ok ? undefined : "Check workspace progress in CodexFlow before retrying" };
     }
   }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, resolveWorktreePostSetupOwnerProject, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
 
@@ -12803,6 +12968,7 @@ export default function CodexFlowManagerUI() {
         return { ...prev, loading: false, error: String(e?.message || e) };
       });
     }
+    return true;
   }, [t]);
 
   /**
@@ -13332,7 +13498,348 @@ export default function CodexFlowManagerUI() {
 	      error: undefined,
 	    });
 	    void loadWorktreeDeleteBranches(project);
+      return true;
 	  }, [confirmWorktreeDeleteAndResetByTerminalAgents, loadWorktreeDeleteBranches, resolveWorktreeDeletePrefsKey, t]);
+
+  const controlBusy = useRef(false);
+
+  /** 只按终端的当前归属领取请求，窗口焦点与当前选中项目都不参与寻址。 */
+  function controlOwner(ptyId: string) {
+    for (const [projectId, tabs] of Object.entries(tabsByProjectRef.current)) {
+      const tab = tabs.find(item => ptyByTabRef.current[item.id] === ptyId && isTabOwnedByWindow(item, currentWindowId));
+      const project = tab && projectsRef.current.find(item => item.id === projectId);
+      if (tab && project && isBuiltInAgentProviderId(tab.providerId)) return { project, tab, provider: tab.providerId };
+    }
+  }
+
+  /** 等原生输入区恢复空闲后只发送一次，不能把通知或预览当作命令行执行。 */
+  async function deliverControl(ptyId: string, action: Delivery, authorized: () => Promise<boolean>, initial = false): Promise<ControlResult> {
+    if (!ptyId) return { ok: false, error: "Missing terminal" };
+    let owner = controlOwner(ptyId);
+    // 新终端可能早于标签列表就绪。只等待原终端登记，期间换绑立即停止。
+    if (initial && !owner && action.tabId) {
+      for await (const _ of modelResponseChecks(3000)) {
+        if (ptyByTabRef.current[action.tabId] !== ptyId || !await authorized()) break;
+        owner = controlOwner(ptyId);
+        if (owner) break;
+      }
+    }
+    if (!owner || (action.tabId && action.tabId !== owner.tab.id)) return { ok: false, error: "Agent moved" };
+    const { tab, project, provider } = owner;
+    const message = [action.label, action.text].filter(Boolean).join("\n");
+    if (action.mode === "notify") {
+      if (!await authorized()) return { ok: false, error: "Session ended" };
+      showNotice({ title: t(action.event === "approval" || action.event === "question" ? "projects:aiControlWaiting"
+        : action.event === "unsent" ? "projects:aiControlQueuedUnsent"
+        : action.failed ? "projects:aiControlStopped" : "projects:aiControlDone"), message });
+      return { ok: true };
+    }
+    // 普通回复原样进入输入框，空正文和可能被引擎执行的命令只提醒用户。
+    if (action.event === "done" && (!action.text.trim() || /^\s*[/!]/.test(action.text))) {
+      if (await authorized()) showNotice({ title: t("projects:aiControlUnsent"), message: action.text.trim() ? message
+        : t("projects:aiControlNoMessage", { name: action.label }) });
+      return { ok: false, error: "No safe reply text" };
+    }
+    const text = action.mode === "send" ? action.text : action.event === "done"
+      ? [action.text, action.followUp].filter(Boolean).join("\n")
+      : t("projects:aiControlEvent") + " "
+        + JSON.stringify({ event: action.event, tabId: action.fromTabId, from: action.label, requestId: action.requestId, preview: action.text });
+    let interrupted = false;
+    const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
+    try {
+      // 完成事件可能早于输入框重绘。只等待界面稳定，不重复发送。
+      for await (const _ of modelResponseChecks(initial ? 30_000 : 8000)) {
+        if (interrupted || hasPendingPromptInputForTab(tab.id) || !tm.isPtyBound(tab.id, ptyId)) break;
+        if (!await authorized()) return { ok: false, error: "Session ended" };
+        const state = (provider === "codex" ? codexProgramByTabRef.current[tab.id] : tm.readTerminalProgramStatus(tab.id))?.state;
+        const timer = agentTurnTimerByTabRef.current[tab.id];
+        const duringTurn = action.mode === "send" && !!action.activeTurn && timer?.status === "working"
+          && !timer.manual && timer.startedAt === action.activeTurn;
+        if (state === "error") break;
+        if (state === "blocked" || (timer?.status === "working" && !duringTurn)) break;
+        if ((state === "working" && !duringTurn) || tm.hasPendingTerminalOutput(tab.id) || tm.isPtyResizeReplayWindowActive(tab.id)
+          || waitingForModel.current.has(ptyId) || modelSendState(tab.id, ptyId)) continue;
+        const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: 24 });
+        if (!screen || !agentPromptReady(screen, provider, duringTurn)) continue;
+        if (interrupted || hasPendingPromptInputForTab(tab.id)) break;
+        const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [] }, true);
+        if (sent) return { ok: true };
+        if (action.mode === "send") return { ok: false, error: "Send failed. Check the tab before retrying" };
+        break;
+      }
+    } finally { stop?.(); }
+    if (action.mode === "reply" && await authorized()) showNotice({ title: t("projects:aiControlUnsent"), message });
+    return { ok: false, deferred: action.mode === "send" && !initial && !interrupted && tm.isPtyBound(tab.id, ptyId),
+      error: "Agent busy, input not ready or draft present. Check the tab before retrying" };
+  }
+
+  /** 复用原有创建、挂树、命令编辑和危险操作确认流程。 */
+  async function applyControl({ id, ptyId }: ControlOffer, { action, child, approvedTabs }: ControlRequest): Promise<ControlResult> {
+    const owner = controlOwner(ptyId);
+    if (!owner) throw new Error("Session moved");
+    const { project, tab, provider } = owner;
+    const authorized = async () => await window.host.aiControl.valid(id) && controlOwner(ptyId)?.tab.id === tab.id;
+    if (action.op === "deliver") return deliverControl(ptyId, action, authorized);
+    if (action.op === "answer" || action.op === "cancel") throw new Error("Bridge only");
+    if (action.op === "editTab") {
+      if (tab.id !== action.tabId || !await authorized() || editingTabIdRef.current === tab.id) throw new Error("Tab moved or being edited");
+      if (action.name) {
+        renameTab(project.id, tab.id, action.name);
+        return { ok: true, tabId: tab.id, state: "renamed" };
+      }
+      if (closeWorkingTabConfirm.open) throw new Error("Close dialog busy");
+      const state = requestCloseTab(tab.id, "manual", { projectId: project.id, ptyId });
+      return state ? { ok: true, tabId: tab.id, state } : { ok: false, error: "Missing tab" };
+    }
+    if (action.op === "respond" || action.op === "stopTurn") {
+      // 等待主进程核对请求时，用户可能已经在原生菜单上按键，画面仍未重绘。
+      let interrupted = false;
+      const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
+      const valid = await authorized().finally(() => stop?.());
+      if (!valid || interrupted || !tm.isPtyBound(tab.id, ptyId) || tm.hasPendingTerminalOutput(tab.id)
+        || tm.isPtyResizeReplayWindowActive(tab.id) || hasPendingPromptInputForTab(tab.id)) throw new Error("Terminal not ready");
+      const timer = agentTurnTimerByTabRef.current[tab.id];
+      if (timer?.status !== "working" || timer.manual || timer.startedAt !== action.startedAt) throw new Error("Turn changed");
+      const status = codexProgramByTabRef.current[tab.id];
+      const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 64, linesAfter: 48 });
+      if (!screen) throw new Error("No active terminal");
+      if (action.op === "stopTurn") {
+        const working = provider === "codex" ? status?.state === "working" && status.app === "codex"
+          : provider === "claude" && readClaudeTurnPhase(screen.text) === "working";
+        if (!working) throw new Error("No interruptible turn");
+        window.host.pty.write(ptyId, "\x1b");
+        return { ok: true, state: "interrupt requested" };
+      }
+      const input = provider === "gemini" ? geminiInput(screen.lines) : provider === "codex" ? codexInput(status, screen.lines) : undefined;
+      if (input?.kind !== action.kind || input.prompt !== action.prompt) throw new Error("Prompt changed");
+      const key = menuAnswerKey(input.kind, input.prompt, action.answer);
+      if (!key) throw new Error("Answer does not match this prompt");
+      window.host.pty.write(ptyId, key);
+      if (provider === "codex" && input.kind === "question") void captureControlInput(tab.id, status, input.prompt);
+      return { ok: true, state: "submitted" };
+    }
+    const admin = (action.op === "session" || action.op === "terminal") && !!action.admin;
+    const adminEnv: Required<ProviderEnv> = { terminal: "windows", distro: "" };
+    if (admin && !canElevate(adminEnv.terminal)) throw new Error("Administrator terminals require Windows");
+    /** 已启动会话按实际能力提示，新会话的代答能力还取决于启动配置。 */
+    const subscriptionNotice = (action: CompletionPlan, input?: SessionInfo["input"]) => {
+      if (!hasEvents(action)) return "";
+      const question = action.onQuestion === "reply" ? t(input === "events-only" ? "projects:aiControlQuestionEvent" : "projects:aiControlQuestion")
+        : action.onQuestion === "notify" && t("projects:aiControlQuestionNotify");
+      const approval = action.onApproval === "reply" ? t(input === "events-only" || input === "gemini-menu" ? "projects:aiControlApprovalEvent" : "projects:aiControlApproval")
+        : action.onApproval === "notify" && t("projects:aiControlApprovalNotify");
+      return [
+        action.continuous && t(hasEvents(action, "reply") ? "projects:aiControlContinuousReply" : "projects:aiControlContinuous"),
+        action.onComplete === "reply" ? t("projects:aiControlReply") : action.onComplete === "notify" && t("projects:aiControlNotify"),
+        action.followUp,
+        ...(input === "none" && (question || approval) ? [t("projects:aiControlNoInput")] : [question, approval]),
+        action.onError === "reply" ? t("projects:aiControlError") : action.onError === "notify" && t("projects:aiControlErrorNotify"),
+      ].filter(Boolean).join("\n");
+    };
+    /** 启动前只展示引擎实际支持的事件。 */
+    const launchNotice = (plan: CompletionPlan, engine: string) => subscriptionNotice(plan,
+      engine === "antigravity" ? "none" : engine === "gemini" ? "gemini-menu" : engine === "grok" ? "events-only" : undefined);
+    const sourceLabel = [getDirNodeLabel(project), tab.name, tab.admin && t("terminal:admin")].filter(Boolean).join(" · ");
+    /** 取消、过期或目标已被替换时不记住选择。保存失败时本次确认依然有效。 */
+    const review = async (keys: ControlPermission[], title: string, message: string, targetValid = () => true) => {
+      if (!keys.length) return true;
+      const remember: ControlAutoAllow = {};
+      const checks = keys.map(key => ({
+        label: t("settings:controlPermissions.remember", { action: t(`settings:controlPermissions.items.${key}`) }),
+        onConfirm: () => { remember[key] = true; },
+      }));
+      if (!await confirmAction({ title: t(title), message, confirmLabel: t("projects:aiControlAllow"), checks })) return false;
+      if (keys.some(key => remember[key])) {
+        if (!await authorized() || !targetValid()) throw new Error("Session ended");
+        const saved = await window.host.settings.update({ aiControlAutoAllow: remember }).catch(() => undefined);
+        if (keys.some(key => remember[key] && saved?.aiControlAutoAllow?.[key] !== true))
+          showNotice(t("settings:controlPermissions.saveError"));
+      }
+      return true;
+    };
+    const allowed = aiControlAutoAllow ?? {};
+    const directory = "dir" in action && action.dir ? findControlProject(projectsRef.current, action.dir, getDirNodeLabel) : undefined;
+    if (action.op === "tabs" || action.op === "send" || action.op === "watch" || action.op === "interrupt"
+      || action.op === "latest" || action.op === "rename" || action.op === "close") {
+      const byId = action.op !== "tabs" && action.tabId && !directory ? action.tabId : undefined;
+      const target = "dir" in action && action.dir ? directory : byId ? projectsRef.current.find(p => tabsByProjectRef.current[p.id]?.some(item => item.id === byId)) : project;
+      if (!target) throw new Error("Unknown project or tab");
+      const agents = controlTabs(tabsByProjectRef.current[target.id] || [], ptyByTabRef.current);
+      if (action.op === "tabs") {
+        const tabs = await Promise.all(agents.map(async agent => {
+          const info = await window.host.aiControl.sessionInfo(ptyByTabRef.current[agent.tabId]);
+          if (info) return { ...agent, input: info.input, interrupt: info.interrupt, state: info.startedAt ? "working" : agentTurnTimerByTabRef.current[agent.tabId]?.status };
+        }));
+        return { ok: true, tabs: tabs.filter(Boolean), self: tab.id };
+      }
+      const selected = resolveControlTab(agents, action.op === "interrupt" || action.op === "close" || action.op === "rename"
+        ? { op: "watch", tabId: action.tabId } : action);
+      const recipient = ptyByTabRef.current[selected.tabId];
+      if (recipient === ptyId && action.op !== "rename") throw new Error("Choose another agent");
+      const info = await window.host.aiControl.sessionInfo(recipient);
+      if (!info) throw new Error("Agent not linked");
+      if (action.op === "interrupt" && !info.interrupt) throw new Error("Interrupt unsupported for this agent");
+      if (action.op === "watch" && info.input === "none" && action.onComplete === "none" && (!action.onError || action.onError === "none"))
+        throw new Error("No supported events for this agent");
+      const startedAt = action.op === "interrupt" ? info.startedAt : undefined;
+      if (action.op === "interrupt" && !startedAt) throw new Error("No active turn");
+      const label = [getDirNodeLabel(target), selected.name, selected.provider, selected.admin && t("terminal:admin")].filter(Boolean).join(" · ");
+      const message = [sourceLabel + " → " + label, target.winPath || target.wslPath, selected.windowId + " #" + selected.index,
+        action.op === "send" && action.text, action.op === "rename" && action.name,
+        (action.op === "watch" || action.op === "send") && subscriptionNotice(action, info.input)].filter(Boolean).join("\n");
+      const reusedConsent = approvedTabs?.includes(selected.tabId);
+      const keys = controlReviews(action, allowed, { outside: target.id !== project.id, admin: selected.admin || action.op === "send" && tab.admin });
+      const title = { send: "projects:aiControlSend", watch: "projects:aiControlWatch", interrupt: "projects:aiControlInterrupt",
+        rename: "projects:aiControlRename", close: "projects:aiControlClose", latest: "projects:aiControlLatest" }[action.op];
+      if (!reusedConsent && !await review(keys, title, message, () => ptyByTabRef.current[selected.tabId] === recipient))
+        return { ok: false, error: "Canceled by user" };
+      if (!await authorized() || ptyByTabRef.current[selected.tabId] !== recipient) throw new Error("Session ended");
+      return { ok: true, recipient, tabId: selected.tabId, label, startedAt, reusedConsent };
+    }
+    const parentId = resolveWorktreeManagementParentProjectId(project.id);
+    const childIds = new Set(listManagedWorktreeChildIds(project.id));
+    const group = projectsRef.current.filter(p => p.id === project.id || p.id === parentId || childIds.has(p.id));
+    const children = group.filter(p => childIds.has(p.id));
+    const model = modelSessions.current.get(ptyId)?.current ?? tab.launchModel;
+    const env = admin ? adminEnv : tabExecEnvByTabRef.current[tab.id] || getProviderEnv(provider);
+    if (action.op === "status") return {
+      ok: true, current: project.id, provider, model: model?.id, effort: model?.effort,
+      projects: group.map(p => ({ id: p.id, name: getDirNodeLabel(p), branch: gitInfoByProjectId[p.id]?.branch, child: childIds.has(p.id) })),
+    };
+    /** 只向引擎返回确实可用的模型和档位。 */
+    const load = async (providerId: GitWorktreeProviderId) => {
+      const same = providerId === provider && !admin && !directory;
+      const result = await window.host.providers.listModels({ providerId, projectId: directory?.id ?? project.id, ptyId: same ? ptyId : undefined,
+        ...(providerId === provider || admin ? env : getProviderEnv(providerId)) });
+      if (!result.ok) throw new Error(result.error);
+      return result.catalog.models;
+    };
+    if (action.op === "models") return { ok: true, models: (await load(action.provider ?? provider)).map(m => [m.id, m.efforts]) };
+    if (buildRunDialog.open || worktreeDeleteDialog.open || worktreeRecycleDialog.open || worktreeCreateDialog.open)
+      throw new Error("Finish the current dialog first");
+    let target = directory ?? controlProject(group, (action.op === "workspace" ? action.base : action.op === "terminal" ? undefined : action.target) ?? project.id);
+    if (action.op === "terminal" || action.op === "session") {
+      const launch = action.op === "session" ? (await resolveControlPlan(action, { provider, model: admin ? undefined : model, env }, children,
+        admin ? () => adminEnv : getProviderEnv, buildProviderBaseStartupCmd, load, authorized))[0] : undefined;
+      const winPath = action.dir && !directory ? controlDirectory(action.dir, launch?.envOverride ?? env, /^win/i.test(navigator.platform)) : target.winPath;
+      const completion = action.op === "session" && launch ? launchNotice(action, launch.providerId) : "";
+      const distro = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)/i.exec(winPath)?.[1];
+      if (distro && launch?.envOverride.terminal === "wsl" && launch.envOverride.distro.toLowerCase() !== distro.toLowerCase())
+        throw new Error("Project belongs to another WSL distribution");
+      // 目录、显示名和项目编号按同一组判断。未匹配的目录不能借用默认项目的权限。
+      const adding = !!action.dir && !directory;
+      const keys = controlReviews(action, allowed, { child, adding, outside: !group.includes(target) });
+      if (keys.length) {
+        const message = [sourceLabel + " → " + winPath, adding && t("projects:aiControlAdd"),
+          admin && t("projects:aiControlAdmin"), launch?.providerId, launch?.launchModel?.id, launch?.launchModel?.effort, launch?.prompt, completion].filter(Boolean).join("\n");
+        if (!await review(keys, "projects:aiControlConfirm", message))
+          return { ok: false, error: "Canceled by user" };
+      }
+      if (!await authorized()) throw new Error("Session ended");
+      if (adding || admin || target.id !== project.id) {
+        const check = await window.host.utils.pathExists(winPath, true);
+        if (!check.ok || !check.isDirectory || !await authorized()) throw new Error("Directory or session unavailable");
+      }
+      if (adding) {
+        const added = await window.host.projects.add({ winPath });
+        if (!added.ok || !added.project) throw new Error("Failed to add directory");
+        target = added.project;
+        upsertProjectInList(target);
+      }
+      const result = launch ? await startProviderInstanceInProject({ project: target, ...launch, admin })
+        : await openProviderConsoleInProject({ project: target, providerId: "terminal", admin: true, envOverride: adminEnv, startupCmd: "", authorized });
+      if (result.ok) unhideProject(target);
+      if (result.ok && result.tabId && action.op === "terminal") focusTabFromNotification(result.tabId, false);
+      if (result.ok && launch && result.tabId) return { ...result, state: "opened", provider: launch.providerId, project: target.id,
+        ...(completion && { recipient: ptyByTabRef.current[result.tabId], label: getDirNodeLabel(target) + " · " + launch.providerId }) };
+      return result;
+    }
+    if (action.op === "build" || action.op === "run") {
+      const resolved = await resolveEffectiveBuildRunCommand(target, action.op);
+      const previous = cloneBuildRunCommandConfig(resolved.effective);
+      const draft = normalizeBuildRunCommandDraft({ ...previous, commandText: action.command, cwd: action.cwd ?? previous.cwd }, false);
+      if (action.save && !await review(controlReviews(action, allowed), "projects:aiControlSaveCommand",
+        [sourceLabel + " → " + getDirNodeLabel(target), action.op, draft.cwd, draft.commandText].filter(Boolean).join("\n")))
+        return { ok: false, error: "Canceled by user" };
+      if (!await authorized()) throw new Error("Session ended");
+      if (action.save) {
+        const ok = await persistBuildRunConfig(target.winPath, { [action.op]: draft }, action.op);
+        return ok ? { ok, state: "saved; not executed", project: target.id } : { ok, error: "Save failed" };
+      }
+      setBuildRunDialog(prev => prev.open ? prev : {
+        open: true, action: action.op, projectId: target.id, saveScope: "self", parentProjectId: resolved.parentProjectId,
+        advanced: false, draft,
+      });
+      return { ok: true, state: "draft awaiting user save; not executed" };
+    }
+    if (action.op !== "workspace") {
+      if (!childIds.has(target.id) || !await authorized()) throw new Error("Only managed child worktrees can be changed");
+      const opened = action.op === "merge" ? await openWorktreeRecycleDialog(target)
+        : await openWorktreeDeleteDialog(target, false, action.op);
+      return opened ? { ok: true, state: "awaiting user review; not executed" } : { ok: false, error: "Canceled or busy" };
+    }
+    const plans = await resolveControlPlan(action, { provider, model, env }, children, getProviderEnv, buildProviderBaseStartupCmd, load, authorized);
+    const fresh = plans.filter(p => !p.reuse);
+    let baseBranch = "";
+    if (fresh.length) {
+      const info = await window.host.gitWorktree?.listBranches(target.winPath);
+      baseBranch = action.branch ?? info?.current ?? "";
+      if (!info?.ok || info.unborn || !baseBranch || !info.branches?.includes(baseBranch))
+        throw new Error("Choose an existing local branch with a commit");
+    }
+    const setup = baseBranch && resolveWorktreePostSetupOwnerProject(target)?.worktreePostSetup?.command;
+    const keys = controlReviews(action, allowed, { child, setup: !!setup });
+    if (keys.length) {
+      const message = plans.map(p => [getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, !p.reuse && setup, p.remark,
+        p.providerId, p.launchModel?.id, p.launchModel?.effort, p.prompt, launchNotice(action.items[p.index], p.providerId)].filter(Boolean).join(" · ")).join("\n");
+      if (!await review(keys, "projects:aiControlConfirm", sourceLabel + " → " + message))
+        return { ok: false, error: "Canceled by user" };
+    }
+    if (!await authorized()) throw new Error("Session ended");
+    const reused = [];
+    for (const plan of plans) {
+      // 复用与新建分开执行，回执和策略始终按原始列表对应。
+      if (hasEvents(action.items[plan.index])) plan.attach = async (project, tabId) => {
+        const recipient = ptyByTabRef.current[tabId];
+        if (!recipient) return { ok: false, error: "Agent not linked" };
+        return window.host.aiControl.attach(id, { index: plan.index, recipient, tabId, label: getDirNodeLabel(project) + " · " + plan.providerId });
+      };
+      if (!plan.reuse) continue;
+      const result = await startProviderInstanceInProject({ project: plan.reuse, ...plan });
+      if (result.ok) unhideProject(plan.reuse);
+      const subscription = result.ok && result.tabId ? await plan.attach?.(plan.reuse, result.tabId) : undefined;
+      reused.push({ project: plan.reuse.id, item: plan.index + 1, ...result, subscription });
+    }
+    const created = fresh.length && await authorized() ? await createWorktreesAndStartAgents({ repoProject: target, baseBranch,
+      instances: fresh.map(p => ({ providerId: p.providerId, count: 1 })), controlQueue: fresh,
+      remarkBaseName: action.remarkBase === true ? resolveDefaultWorktreeRemarkBaseName(target) : action.remarkBase || undefined }) : undefined;
+    return { ...created, ok: (!fresh.length || !!created?.ok) && reused.every(r => r.ok && r.subscription?.ok !== false), reused };
+  }
+
+  // 页面频繁重绘时保持一个监听器，领取后使用最新的项目和弹窗状态。
+  const controlHandler = useRef(applyControl);
+  useEffect(() => { controlHandler.current = applyControl; });
+  /** 一次只处理一个变更，防止不同终端覆盖同一个确认框或草稿。 */
+  useEffect(() => window.host.aiControl?.onOffer(async offer => {
+    if (!controlOwner(offer.ptyId)) return;
+    const request = await window.host.aiControl.claim(offer.id);
+    if (!request) return;
+    const write = !["status", "models", "tabs", "deliver", "respond", "stopTurn"].includes(request.action.op);
+    if (write && controlBusy.current) return window.host.aiControl.finish(offer.id, { ok: false, error: "Busy" });
+    if (write) controlBusy.current = true;
+    let result: ControlResult;
+    try {
+      result = await controlHandler.current(offer, request);
+    } catch (error) {
+      result = { ok: false, error: String(error).slice(0, 300) };
+    } finally {
+      if (write) controlBusy.current = false;
+    }
+    // 主进程可能立即把后续操作交还同一窗口，回执前先释放占用。
+    await window.host.aiControl.finish(offer.id, result);
+  }), [currentWindowId]);
+
 
   /**
    * 关闭“删除 worktree / 重置到目标分支”对话框。
@@ -14621,9 +15128,9 @@ export default function CodexFlowManagerUI() {
               </>
             ) : (
               <>
-                <div className="flex min-w-0 flex-[0_1_auto] items-center gap-1 overflow-visible">
+                <div className="flex min-w-0 flex-[0_1_auto] items-center gap-1.5 overflow-visible">
                   {GitWorkbenchTabButton}
-            {tabs.map((tab) => {
+            {tabs.map((tab, index) => {
               const pendingCount = pendingCompletions[tab.id] ?? 0;
               const hasPending = pendingCount > 0;
               const isWorking = agentTurnTimerByTab[tab.id]?.status === "working";
@@ -14634,7 +15141,7 @@ export default function CodexFlowManagerUI() {
                 <div
                   key={tab.id}
                   className={cn(
-                    "group/tab relative flex h-6 min-w-[44px] max-w-[10rem] flex-[0_1_auto] items-center select-none",
+                    "group/tab relative flex h-6 min-w-[44px] max-w-[10rem] flex-[0_1_auto] items-center select-none data-[state=active]:min-w-[64px]",
                     draggingTabId === tab.id ? "opacity-35" : "",
                   )}
                   data-state={isActiveTab ? 'active' : 'inactive'}
@@ -14661,23 +15168,24 @@ export default function CodexFlowManagerUI() {
                 >
                   <TabsTrigger
                     value={tab.id}
-                    title={editingTabId === tab.id ? undefined : tab.name}
+                    title={editingTabId === tab.id ? undefined : aiControl ? (index + 1) + " · " + tab.name : tab.name}
                     compact
-                    className="flex-1 min-w-0 items-center gap-2 px-2 pr-6"
+                    className="flex-1 min-w-0 items-center gap-[7px] pl-[9px] pr-3 transition-colors data-[state=active]:pr-[26px] data-[state=active]:text-[var(--cf-text-primary)]"
                     onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); startEditTab(tab.id, tab.name); }}
                     onContextMenu={(e) => openTabContextMenu(e, tab.id, "tab-trigger")}
                   >
+                    {aiControl && <span className="-mr-[3px] shrink-0 text-[10px] tabular-nums text-[var(--cf-text-secondary)]">{index + 1}</span>}
                     {isGitTab ? (
-                      <GitBranch className="mr-1.5 h-3.5 w-3.5 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
+                      <GitBranch className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
                     ) : providerIconSrc ? (
                       <img
                         src={providerIconSrc}
-                        className="mr-1.5 h-3.5 w-3.5 shrink-0 object-contain"
+                        className="h-3.5 w-3.5 shrink-0 object-contain"
                         alt={tab.providerId}
                         draggable={false}
                       />
                     ) : (
-                      <TerminalSquare className="mr-1.5 h-3.5 w-3.5 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
+                      <TerminalSquare className="h-3.5 w-3.5 shrink-0 text-[var(--cf-text-secondary)] group-data-[state=active]/tab:text-[var(--cf-text-primary)]" />
                     )}
                     {editingTabId === tab.id ? (
                       <input
@@ -14735,7 +15243,14 @@ export default function CodexFlowManagerUI() {
                     aria-label={closeTabLabel}
                     title={closeTabLabel}
                     data-cf-no-tab-drag="true"
-                    className={`pointer-events-auto absolute right-1 top-1/2 inline-flex h-[18px] w-[18px] -translate-y-1/2 items-center justify-center rounded-full border border-transparent text-[var(--cf-text-secondary)] transition-all duration-apple ease-apple opacity-0 scale-90 group-hover/tab:opacity-100 group-hover/tab:scale-100 group-focus-within/tab:opacity-100 group-focus-within/tab:scale-100 hover:bg-[var(--cf-tab-pill-hover)] hover:text-[var(--cf-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--cf-app-bg)] ${isActiveTab ? 'opacity-100 scale-100 bg-[var(--cf-tab-pill-hover)] text-[var(--cf-text-primary)]' : ''}`}
+                    className={cn(
+                      "absolute right-[3px] top-1/2 inline-flex h-[18px] w-[18px] -translate-y-1/2 items-center justify-center rounded-full border border-transparent text-[var(--cf-text-primary)] transition-all duration-apple ease-apple",
+                      "focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--cf-app-bg)]",
+                      isActiveTab
+                        ? "bg-[var(--cf-tab-pill-hover)]"
+                        : "pointer-events-none scale-90 opacity-0 group-hover/tab:pointer-events-auto group-hover/tab:scale-100 group-hover/tab:opacity-100 group-focus-within/tab:pointer-events-auto group-focus-within/tab:scale-100 group-focus-within/tab:opacity-100 " +
+                          "[--close-bg:color-mix(in_srgb,var(--cf-surface-solid),white_10%)] bg-[var(--close-bg)] shadow-[-10px_0_8px_2px_var(--close-bg)]",
+                    )}
                     onMouseDown={(e) => { e.stopPropagation(); }}
                     onClick={(e) => { e.stopPropagation(); requestCloseTab(tab.id, "manual"); }}
                   >
@@ -15239,6 +15754,7 @@ export default function CodexFlowManagerUI() {
             winPath: targetProject.winPath,
             cols: 80,
             rows: 24,
+            aiSession: canChooseModel(providerId, buildProviderBaseStartupCmd(providerId)) ? "user" : undefined,
             startupCmd,
             codexPrimaryCmd: codexResumePrimaryCmd,
             codexResumeFile: codexResumePrimaryCmd ? filePath : undefined,
@@ -19013,6 +19529,8 @@ export default function CodexFlowManagerUI() {
           includeWslHistory,
           claudeCodeDisableNonessentialTraffic,
           defaultYoloForNewEngines,
+          aiControl: confirmedStartupOptionsRef.current?.includes("aiControl") ? aiControl : undefined,
+          aiControlAutoAllow,
           codexUltrafastMenu: codexUltrafastMenu === true,
           gitWorktree: {
             gitPath: gitWorktreeGitPath,
@@ -19058,6 +19576,7 @@ export default function CodexFlowManagerUI() {
           const codexUltrafastChanged = v.codexUltrafastMenu !== (codexUltrafastMenu === true);
           const changedStartupOptions = [
             ...(v.defaultYoloForNewEngines !== defaultYoloForNewEngines ? ["yolo"] : []),
+            ...(v.aiControl !== aiControl ? ["aiControl"] : []),
             ...(codexUltrafastChanged ? ["codexUltrafast"] : []),
           ];
           // 先切换语言（内部会写入 settings 并广播），再持久化其它字段
@@ -19101,6 +19620,8 @@ export default function CodexFlowManagerUI() {
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
               defaultYoloForNewEngines: v.defaultYoloForNewEngines,
+              ...(v.aiControl !== aiControl ? { aiControl: v.aiControl } : {}),
+              ...(v.aiControlAutoAllow ? { aiControlAutoAllow: v.aiControlAutoAllow } : {}),
               // 在设置里改过的选项视为已确认，启动时不再询问。
               ...(changedStartupOptions.length ? { confirmedStartupOptions: changedStartupOptions } : {}),
               ...(codexUltrafastChanged ? { codexUltrafastMenu: v.codexUltrafastMenu } : {}),
@@ -19112,7 +19633,10 @@ export default function CodexFlowManagerUI() {
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setIncludeWslHistory(saved.history?.includeWslRoots === true);
+            if (v.aiControlAutoAllow && Object.entries(v.aiControlAutoAllow).some(([key, value]) => saved.aiControlAutoAllow?.[key as ControlPermission] !== value))
+              showNotice(t("settings:controlPermissions.saveError"));
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);
+            setAiControl(saved.aiControl === true);
             setCodexUltrafastMenu(saved.codexUltrafastMenu);
             if (codexUltrafastChanged && saved.codexUltrafastMenu === v.codexUltrafastMenu) {
               setCodexUltrafastSaveState((state) => state === "error" ? "idle" : state);
@@ -19120,7 +19644,10 @@ export default function CodexFlowManagerUI() {
             const savedShortcut = saved.messageSendShortcut ?? "ctrl_enter";
             setMessageSendShortcut(savedShortcut);
             try { window.localStorage.setItem(MESSAGE_SEND_SHORTCUT_STORAGE_KEY, savedShortcut); } catch {}
-          } catch (e) { console.warn('settings.update failed', e); }
+          } catch (e) {
+            if (v.aiControlAutoAllow) showNotice(t("settings:controlPermissions.saveError"));
+            console.warn('settings.update failed', e);
+          }
           try {
             const legacyTerminal = normalizeTerminalMode((nextProviders as any)?.env?.codex?.terminal ?? providerEnvById.codex?.terminal ?? terminalMode);
             const legacyDistro = String((nextProviders as any)?.env?.codex?.distro ?? providerEnvById.codex?.distro ?? wslDistro);

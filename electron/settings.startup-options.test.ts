@@ -26,11 +26,62 @@ it("保存发送快捷键，旧设置或无效值沿用 Ctrl+Enter", () => {
   }
 });
 
+it("联动默认允许跨项目交流、持续回传和代答，已有手动选择和其他设置互不覆盖", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-approvals-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    expect(getSettings().aiControlAutoAllow).toMatchObject({
+      create: true, local: true, crossMessage: true, continuous: true, answer: true, approve: false, admin: false,
+    });
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { crossMessage: false, answer: false } }), "utf8");
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ crossMessage: false, answer: false, continuous: true });
+    updateSettings({ aiControlAutoAllow: { local: false } });
+    updateSettings({ aiControlAutoAllow: { crossMessage: true } });
+    updateSettings({ sendMode: "write_only" });
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ local: false, continuous: true, crossMessage: true, answer: false, approve: false });
+    updateSettings({ aiControlAutoAllow: { continuous: false } });
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ continuous: false, crossMessage: true });
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { approve: "true", admin: 1, unknown: true } }), "utf8");
+    const saved = getSettings().aiControlAutoAllow;
+    expect(saved).toMatchObject({ approve: false, admin: false });
+    expect(saved).not.toHaveProperty("unknown");
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it("联动只在确认开启后生效，旧版自动写入的开启值、其他选项和无效值都不能授权", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-control-consent-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    const file = path.join(dir, "settings.json");
+    expect(getSettings().aiControl).toBe(false);
+    fs.writeFileSync(file, JSON.stringify({ aiControl: true, confirmedStartupOptions: ["yolo"] }), "utf8");
+    expect(getSettings().aiControl).toBe(false);
+    updateSettings({ aiControl: true, confirmedStartupOptions: ["claudeNonessentialTraffic"] });
+    expect(getSettings().aiControl).toBe(false);
+    updateSettings({ aiControl: true, confirmedStartupOptions: ["aiControl"] });
+    expect(getSettings().aiControl).toBe(true);
+    updateSettings({ sendMode: "write_only" });
+    expect(getSettings().aiControl).toBe(true);
+    updateSettings({ aiControl: false });
+    expect(getSettings().aiControl).toBe(false);
+    expect(getSettings().confirmedStartupOptions).toContain("aiControl");
+    fs.writeFileSync(file, JSON.stringify({ aiControl: "true", confirmedStartupOptions: ["aiControl"] }), "utf8");
+    expect(getSettings().aiControl).toBe(false);
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("启动选项与设置一起保存，后续修改和新增确认不丢失旧确认", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-startup-options-"));
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
   try {
     expect(getSettings().confirmedStartupOptions).toEqual([]);
+    expect(getSettings().aiControl).toBe(false);
     updateSettings({ claudeCode: { readAgentHistory: true } });
     updateSettings({
       claudeCode: { disableNonessentialTraffic: false },
@@ -41,6 +92,7 @@ it("启动选项与设置一起保存，后续修改和新增确认不丢失旧�
     updateSettings({ confirmedStartupOptions: ["antigravityYolo", "yolo", "bad value"] });
     expect(getSettings()).toMatchObject({
       claudeCode: { readAgentHistory: true, disableNonessentialTraffic: true },
+      aiControl: false,
       confirmedStartupOptions: ["claudeNonessentialTraffic", "yolo", "antigravityYolo"],
     });
   } finally {
