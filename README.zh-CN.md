@@ -18,9 +18,10 @@
 
 # CodexFlow
 
-> 在 CodexFlow 里按项目管理 AI 会话。可以让不同 AI 互相传话，在独立工作区并行改代码，最后一起看改动、做提交。
+> 为 **AI 编程代理** 打造的"统一工作台"——一键切换 **Codex / Claude / Gemini / Antigravity CLI / Grok Build**（及自定义引擎），按**项目目录**组织会话与历史，通过 **Git Worktree** 并行多任务，用完整 **Git 面板**审查代码，Markdown 渲染浏览与继续历史对话，并为 CLI 提供图形输入框，支持**粘贴图片 / 拖拽文件 / @项目文件 / 全屏输入**，让 Prompt 编写更高效。
 
-[下载应用](https://github.com/lulu-sk/CodexFlow/releases) · [快速开始](#-快速开始) · [启动选项与首次提醒](./docs/startup-options.zh-CN.md) · [文档目录](./docs/README.md)
+- 平台建议：**Windows 11 + WSL** 与 **Windows 11 + PowerShell 7** 都推荐。
+- 项目结构：**UI 宿主与最小终端桥接**(Electron + React + Vite + node-pty + xterm)。
 
 ---
 
@@ -45,13 +46,26 @@
 
 ## ✨ 核心特性
 
-- **按项目切换引擎**　支持 Codex、Claude Code、Gemini CLI、Antigravity CLI、Grok Build、普通终端和自定义引擎。各引擎可分别设置启动命令和运行环境。
-- **让 AI 互相传话**　开启[会话联动](./docs/session-status.zh-CN.md)后，可以让当前 AI 新开会话、把任务交给另一个 AI，再把回答带回来。
-- **并行开发和审查**　用 Git worktree（独立工作区）同时做几件事，分别选择模型和推理强度。在 Git 面板对比改动、暂存、提交、推送或查看分支历史。
-- **输入和草稿**　粘贴图片、拖入文件或用 `@` 引用文件和规则。长消息可以全屏编辑、暂存或定时发送。
-- **查找过去的对话**　按项目搜索历史正文、收藏或改名。任务完成后，可从通知跳回对应标签。
+1. **多引擎统一工作台（Codex / Claude / Gemini / Antigravity CLI / Grok Build / Terminal + 自定义引擎）**
+   顶栏一键切换引擎；内置引擎支持**用量展示**与**完成通知**（任务栏徽标/系统通知/提示音）。每个引擎可独立配置**启动命令**（`codex`、`claude`、`gemini`、`agy`、`grok` 或自定义命令）、**亮/暗图标**与**运行环境**（WSL / PowerShell 7 / Windows PowerShell / CMD / 指定 WSL 发行版），并支持自定义引擎扩展。
+2. **跨引擎历史中心**
+   只读增量索引多引擎（Codex / Claude / Gemini / Antigravity CLI / Grok Build）原生会话记录（Windows + WSL 路径全读取），按项目目录聚合展示，可一键新增会话；支持筛选、**摘要与正文全文搜索、收藏与改名**，以及时间分组预览。详情页支持 **Markdown 渲染**（代码高亮）与**页内查找高亮**，高效历史记录查询。
+3. **原生 Git worktree 并行工作流（为并行 Agent 设计，推荐用法）**
+   以分支为入口（分支徽标 `⎇`）一键创建/复用 worktree：支持**单**或**多引擎（Codex / Claude / Gemini / Antigravity CLI / Grok Build）混合并行工作**（并发进度面板、取消、回滚清理），创建时可为每个实例单独选择模型与推理强度。完成后支持一键回收，形成“创建 → 运行 → 合并 → 清理”的闭环。
+4. **完整 Git 面板：审查、提交与历史**
+   不离开 CodexFlow 就能处理本地改动：查看左右对比差异、精确暂存、编写提交、拉取/获取/推送、检查分支与 worktree、浏览提交图谱，并查看提交详情中的变更文件和补丁上下文。它能把 Agent 产出的改动变成清晰的“审查 → 提交”流程，而不是一堆终端命令。
+5. **为 CLI 提供图形输入框：@文件 / @规则 / 图片 / 拖拽**
+   输入框支持**粘贴图片（内联预览）**、拖拽**或粘贴系统复制的**文件/目录、`@` 快速选择项目文件/目录；支持全屏展开编辑，适配长 Prompt；提供定时/循环发送功能；可**暂存草稿**（跨项目、重启后可取回），并在输入框里**切换模型与推理强度**。
+6. **一键继续历史会话**
+   兼容不同 CLI 的继续策略；处理 WSL/Windows 路径差异；支持在应用内或外部控制台一键继续对话；Windows 下可按需以管理员身份新建或继续会话。
+7. **引擎完成通知**
+   系统通知、提示音、任务栏徽标与项目定位打通：引擎完成后可直接回到对应项目与标签页，不错过完成消息。
+8. **用量与账号管理**
+   顶栏实时监控各引擎配额/用量；支持多账号配置与快速切换（按引擎维度独立管理历史与会话）。
+9. **高完成度体验与深度可定制**
+   亮/暗/跟随系统主题；终端字体、主题与滚动条等外观定制；项目排序/隐藏/拖拽分组与备注名；网络代理支持，并可设置新终端是否继承代理。
 
----
+------
 
 ## 🖼️ 界面一览
 
@@ -79,32 +93,42 @@
 
 ### 环境准备
 - 推荐 **Windows 11 + WSL** 或 **Windows 11 + PowerShell 7**。
-- 在要使用的环境里装好至少一个 AI 命令行工具，例如 `codex` 或 `claude`。使用 WSL（Linux 子系统）可参考[安装教程](./docs/setup-wsl-codex.zh-CN.md)。
+- 至少有一个 AI 编程代理 CLI 可在 WSL 或 PowerShell 中运行（例如 `codex`、`claude`、`gemini`、`agy`、`grok`）。
+
+### WSL 环境准备教程
+- [在 Windows 安装 WSL(Ubuntu)并在 WSL 安装 Codex CLI](./docs/setup-wsl-codex.zh-CN.md)
 
 ### 安装
-- 前往[发布页](https://github.com/lulu-sk/CodexFlow/releases)下载对应版本，或按下文「开发与构建」在本地打包。
-- Windows x64 绿色版从 1.0 起支持[应用内更新](./docs/in-app-update-design.zh-CN.md)。从 0.x 升级需手动下载一次。
+- 若仓库已有发布版本,请前往 **[Releases](https://github.com/lulu-sk/CodexFlow/releases)** 下载最新安装包。
+- Windows x64 绿色版从 1.0 起支持**在应用内下载并安装更新**。从 0.x 升级需手动下载一次。
+- 若暂无发布,可按下文"开发与构建"在本地打包。
 
 ### 初次使用
-1. 首次打开时，选择适用的[启动选项](./docs/startup-options.zh-CN.md)并保存。要让 AI 互相发消息，请勾选「允许 AI 在 CodexFlow 里协作」。
-2. 在右上角「设置」里为引擎选好运行环境。使用 WSL 时，选择安装了该引擎的发行版。
-3. 在顶栏选择引擎，选择或添加项目目录，点 **+** 新建会话。
-4. 按终端提示登录，然后在输入框里写下要做的事。
+1. 点击界面右上角的 **设置**（齿轮）配置执行环境：选择 **WSL / PowerShell 7 / Windows PowerShell / CMD**，需要 WSL 时指定正确的发行版后保存。
+2. 在顶部栏选择所需引擎（Codex / Claude / Gemini / Antigravity CLI / Grok Build / Terminal / 自定义）。
+3. 选择(或添加)一个项目目录,点击 **+** 新建会话。
+4. 在终端中登录或使用 API 凭据,按需完成初始设置。
+5. 在输入框中粘贴图片、@项目文件、@规则文件、拖拽文件,开始你的对话与协作。
 
 ---
 
 ## 🧪 使用小贴士
-- **继续对话**　在历史里对可恢复的会话点「继续」。Claude 子任务没有独立的恢复编号，请回到主会话继续。
-- **新建工作区**　仓库至少要有一次提交。默认从已提交的版本开始，当前没提交的改动不会自动带过去。
-- **标签没有自动改名**　手动起的名字会保留。其他情况见[会话标题来源](./docs/cli-session-titles-2026-11-05.zh-CN.md)。
-- **多开** 在设置的「实验性功能」中开启「允许多开（实验性）」，保存并重启。再次打开应用会分配独立环境，也可用 `CodexFlow.exe --profile work` 指定环境。
+- **历史一键继续**　在历史列表中选择可恢复的会话，点击「继续对话」。如需继续 Claude 子任务，请回到主会话。
+- **历史筛选与复制**：支持筛选并直接复制所见内容,历史支持 Markdown 渲染方便阅读。
+- **输入增强**：粘贴图片自动内联预览；使用全屏模式编写长 Prompt。
+- **Git 面板**：Agent 改了什么先看清楚，再选择要提交的内容；分支历史、提交信息和推送都能在同一个面板里完成。
+- **Worktree 工作流**：从项目侧边栏创建 worktree,并行运行 Agent,然后将成果合并回基分支。仓库至少要有一次提交才能创建 worktree。
+- **多项目切换**：左侧项目区显示活跃会话数,利于多任务掌控。
+- **多实例（独立配置）**　在设置中开启「允许多开（实验性）」，保存并重启。再次启动应用即可多开。要固定使用某个配置，可用 `--profile <name>`，例如 `CodexFlow.exe --profile work`。
+- **键盘快捷键**：悬停列表项可查看可用快捷键；弹窗支持键盘操作。
 
 ---
 
 ## 🛠️ 开发与构建
 
 ### 开发环境
-- Node.js 20 或更高版本。仅使用 WSL（Linux 子系统）时需要安装对应发行版。
+- 推荐使用 Node.js 20，与持续集成环境一致。
+- 仅在使用 WSL 开发时需要安装 Linux 发行版，默认为 `Ubuntu-24.04`。
 
 ### 启动开发
 ```bash
@@ -113,62 +137,192 @@ npm i
 
 # 同时启动 Vite(web)与 Electron(主进程)
 npm run dev
-# 默认自动选择可用端口，可用 npm run dev -- --port 5188 指定
+# 开发服务器会自动选择空闲端口，也可用 npm run dev -- --port 5188 指定端口
 ```
 
-下载 Electron 超时或原生模块版本不匹配时，见[贡献指南](./CONTRIBUTING.zh-CN.md#开发流程)。
+* Electron 二进制缺失时会自动下载，默认最多等待 15 分钟；可通过 `CODEXFLOW_ELECTRON_INSTALL_TIMEOUT_MS` 设置等待毫秒数（至少 1000）。下载慢时可临时配置 `ELECTRON_MIRROR`；使用 npmmirror 时同时设置 `ELECTRON_CUSTOM_DIR={{ version }}`，保留安装包校验。
 
 ### 生产构建
 
 ```bash
-# 编译主进程和前端，再打包桌面应用
+# 编译 Electron 主进程和前端，再打包桌面应用
 npm run build
 ```
 
+* 构建前的 `postinstall` 会将主进程编译到 `dist/electron`,并重建原生模块(如 `node-pty`)。
 * Windows 可执行 `build-release.bat`(传入 `skip-install` 可跳过重新安装依赖)。
+* 修改 `/electron/*` 下的源码后，运行 `npm run build:electron` 更新 `dist/electron` 中的主进程和辅助程序。若 `node-pty` 报 ABI（原生模块接口）版本不匹配，运行 `npm run postinstall` 重建原生依赖。
+* 原生模块 ABI 会自动切换：`npm run test` 会为 Node 准备 `better-sqlite3`，Electron 开发命令会恢复 Electron 兼容的原生模块。
 
 ### 常用脚本
 
 ```bash
-npm run test        # 准备原生模块、检查前端类型并运行测试
-npm run i18n:check  # 对照英文资源检查翻译键，缺少键时失败
+npm run test        # 准备 Node ABI 并使用 Vitest 执行单元测试
+npm run i18n:report # 检查与英文基线的语言键差异
+npm run i18n:check  # CI 使用的严格语言键校验
 ```
 
 ---
 
 ## 🌐 多语言(i18n)
 
-在设置中切换界面语言。新增语言时，复制[英文资源](./web/src/locales/en)并翻译文件中的值。外置语言包的放置位置和校验方法见[多语言指南](./docs/i18n.md)。
+* 多语言功能使用 **i18next + react-i18next + ICU**，模块命名空间包括 `common`、`settings`、`projects`、`terminal`、`history`、`at` 等。
+* 组件内示例：
+
+```ts
+import { useTranslation } from 'react-i18next'
+const { t } = useTranslation('settings')
+t('settings:language.label')
+```
+* 资源目录：`web/src/locales/<lng>/<namespace>.json`
+* 在设置的「界面语言」中切换语言，也可以在开发者工具中执行 `await window.host.i18n.setLocale('zh')`。
+
+### 扫描与校验
+
+```bash
+# 报告与英文基线(en)的键差异
+npm run i18n:report
+
+# 严格校验缺失键(CI 使用)
+npm run i18n:check
+```
+
+* 通过环境变量 `BASE_LNG=xx` 指定基线语言(默认 `en`)。
+* 若某键缺失,会回退到 `en`,且避免渲染空字符串(`returnNull/returnEmptyString=false`)。
+
+### 外置语言包(无需改代码亦可自定义)
+
+* Windows：`%APPDATA%/codexflow/locales/<lng>/<namespace>.json`
+例：`C:\Users\you\AppData\Roaming\codexflow\locales\ja\common.json`
+* WSL：`/mnt/c/Users/you/AppData/Roaming/codexflow/locales/ja/common.json`
+
+> 设置页语言列表会自动合并"打包内语言"与"用户目录语言"；用户目录优先级更高,可用于本地覆盖。
 
 ---
 
 ## 📁 目录结构(摘要)
 
-| 要找什么 | 入口 |
-| --- | --- |
-| 应用启动、主进程和界面通信 | [启动入口](./electron/entry.ts) · [主进程](./electron/main.ts) · [预加载桥接](./electron/preload.ts) |
-| 界面与设置 | [主窗口](./web/src/App.tsx) · [功能模块](./web/src/features) · [设置存储](./electron/settings.ts) |
-| 终端与 AI 会话联动 | [终端进程](./electron/pty.ts) · [终端管理](./web/src/lib/TerminalManager.ts) · [联动与权限](./electron/aiControl) |
-| 会话历史与项目 | [会话解析](./electron/agentSessions) · [详情加载](./electron/history-detail) · [项目](./electron/projects/index.ts) |
-| Git 与工作区 | [主进程操作](./electron/git) · [界面](./web/src/features/git) · [本地存储](./electron/stores) |
-| 构建与排查 | [构建命令](./package.json) · [前端配置](./web/vite.config.mts) · [文档目录](./docs/README.md) |
+```
+/electron/
+  main.ts
+  preload.ts
+  pty.ts
+  wsl.ts                        # Windows/WSL 路径与发行版工具
+  i18n.ts                       # 主进程语言状态与 IPC 桥
+  history.ts                    # 历史读取(JSONL)
+  indexer.ts                    # 历史索引器(增量缓存 + 监听)
+  fileIndex.ts                  # 文件/目录索引(ripgrep + chokidar)
+  notifications.ts              # 系统通知管理
+  storage.ts                    # 应用数据与缓存管理
+  debugConfig.ts                # 统一调试配置(debug.config.jsonc)
+  security/
+    rendererHeaders.ts          # CSP 与安全响应头
+  git/
+    exec.ts                     # Git 命令执行封装
+    worktreeOps.ts              # Worktree 创建/回收/删除
+    worktreeCreateTasks.ts      # 并发创建任务
+    worktreeRecycleTasks.ts     # 合并回收任务
+    worktreeStateSnapshot.ts    # 事务化状态快照
+  codex/
+    bridge.ts                   # Codex CLI 桥接(认证、用量、频率限制)
+    authBackups.ts              # 多账号备份与切换
+    config.ts                   # Codex config.toml 管理
+  antigravity/
+    usage.ts                    # Antigravity CLI 用量快照探测
+    notifications.ts            # Antigravity 完成通知支持
+  grok/
+    usage.ts                    # Grok Build 账号用量
+    notifications.ts            # Grok Build 完成通知支持
+  agentSessions/
+    antigravity/                # Antigravity CLI 会话发现与解析
+    claude/                     # Claude 会话发现与解析
+    gemini/                     # Gemini 会话发现与解析
+    grok/                       # Grok Build 会话发现与解析
+  providers/
+    runtime.ts                  # 引擎运行时解析
+  projects/
+    index.ts                    # 统一入口(默认 fast 实现)
+  stores/
+    dirTreeStore.ts             # 目录树持久化
+    worktreeMetaStore.ts        # Worktree 元数据持久化
+    buildRunStore.ts            # Build/Run 配置持久化
+/web/
+  index.html
+  src/
+    App.tsx
+    main.tsx
+    index.css
+    boot/theme-bootstrap.ts     # 主题预加载(消除首帧闪烁)
+    i18n/setup.ts
+    adapters/TerminalAdapter.tsx
+    features/
+      git/                      # Git 面板：改动、分支、提交图谱、更新流程
+      settings/settings-dialog.tsx
+      history/
+        renderers/history-markdown.tsx   # Markdown + Shiki 渲染
+        find/history-find.ts             # 页内搜索高亮
+    components/
+      topbar/
+        provider-switcher.tsx            # 引擎切换器
+        codex-status.tsx                 # Codex 用量面板
+        claude-status.tsx                # Claude 用量面板
+        gemini-status.tsx                # Gemini 用量面板
+        antigravity-status.tsx           # Antigravity 用量面板
+        grok-status.tsx                  # Grok Build 用量面板
+      ui/*
+    lib/
+      providers/                # 引擎定义与 YOLO 预设
+      theme.ts                  # 主题管理
+      font-utils.ts             # 字体枚举与检测
+      engine-rules.ts           # 规则文件路径解析
+      shell.ts                  # Shell 命令构建器
+      dir-tree-dnd.ts           # 目录树拖拽排序
+    providers/
+      antigravity/commands.ts
+      codex/commands.ts
+      claude/commands.ts
+      gemini/commands.ts
+      grok/commands.ts
+    types/host.d.ts
+  vite.config.mts
+/tailwind.config.js
+/postcss.config.js
+/package.json
+/tsconfig.json
+/.gitignore
+/docs/
+  i18n.md
+  diagnostics.md
+```
 
 ---
 
 ## ⚙️ 运行时要点与索引
 
-- [运行环境](./electron/settings.ts)按引擎保存，支持 WSL、PowerShell 7、Windows PowerShell 和 CMD。在 Windows 运行 `wsl -l -v` 核对发行版名称，实际名称可能与默认的 `Ubuntu-24.04` 不同。
-- [会话索引](./electron/indexer.ts)在后台更新历史记录。[文件索引](./electron/fileIndex.ts)用于搜索项目文件，两者分开排查。
-- [工作区操作](./electron/git/worktreeOps.ts)负责创建和移除工作区，[工作区记录](./electron/stores/worktreeMetaStore.ts)保存关联信息。
+* 发行版默认：`distro = 'Ubuntu-24.04'`
+* 终端模式：`terminal = 'wsl' | 'pwsh' | 'windows' | 'cmd'`（WSL、PowerShell 7、Windows PowerShell 5 或 CMD）
+* 引擎命令：每个引擎独立存储启动命令（如 `codex`、`claude`、`gemini`、`agy`、`grok`），可选 YOLO 预设
+
+* WSL：`bash -lc "<engineCmd>"`
+* PowerShell 7：可用时通过 `pwsh` 执行
+* Windows PowerShell / CMD：用于兼容已有 Windows 环境
+* 项目路径示例：`wslPath = '/mnt/c/Users/you/code/demo'`
+* 历史索引：`electron/indexer.ts` 后台增量索引所有引擎的会话并写入本地缓存；渲染端经 IPC 访问,支持分页加载
+* 文件索引：`electron/fileIndex.ts` 使用 **ripgrep** 进行初次全量扫描,配合 **chokidar** 增量更新(建议将 ripgrep 放至 `vendor/bin/rg.exe`)。搜索在主进程执行以避免大仓库卡顿
+* Git Worktree：`electron/git/worktreeOps.ts` 管理 worktree 生命周期并使用事务化状态快照。元数据存储在 `electron/stores/worktreeMetaStore.ts`
+* 项目模块通过 `electron/projects/index.ts` 统一加载，默认使用 `projects.fast.ts`。开启诊断后，应用启动时会将实际使用的实现写入 `perf.log`。
 
 ---
 
 ## ✅ 验证步骤(建议自检)
 
-1. 选择 Terminal（终端）并新建会话，确认出现命令提示符。
-2. 在 PowerShell 或 WSL 中输入 `pwd`，在 CMD 中输入 `cd`，确认显示当前目录。
-3. 调整窗口大小，确认终端跟随变化。切换引擎，确认新会话可以启动。
-4. 如需并行开发，创建工作区，核对新会话目录，再打开 Git 面板查看改动、分支和历史。
+1. 选择 Terminal（终端），点击「新建终端」，确认出现命令提示符。
+2. 在 WSL 或 PowerShell 中运行 `pwd`，在 CMD 中运行 `cd`，确认显示当前目录。
+3. 窗口缩放：终端内容自动铺满(FitAddon 生效)
+4. 切换引擎：在顶部栏选择不同引擎,验证新会话正常启动
+5. 可选：从侧边栏创建 worktree,验证 Agent 在新 worktree 目录中启动
+6. 可选：打开 Git 面板，确认所选项目的本地改动、差异、分支和提交历史可正常加载
+7. 可选：若已安装相应的命令行工具，运行 `codex` 或 `agy`，确认能正常启动并接受输入。
 
 ---
 
@@ -182,25 +336,35 @@ npm run i18n:check  # 对照英文资源检查翻译键，缺少键时失败
 
 ## 🩺 诊断与日志
 
-在当前配置目录的 `debug.config.jsonc` 中把 `global.diagLog` 设为 `true`，复现后查看同目录的 `perf.log`。详见[日志开关与故障排查](./docs/diagnostics.md)。
+* 详见 `docs/diagnostics.md`
+
+* 统一调试配置：在应用数据目录放置 `debug.config.jsonc` 即可启用逐模块诊断
+* 在 `debug.config.jsonc` 中把 `global.diagLog` 设为 `true`，主进程和渲染进程都会将日志写入同目录的 `perf.log`，默认路径为 `%APPDATA%/codexflow/perf.log`。
 
 ---
 
 ## 🤝 交流与贡献
 
-在 [GitHub 讨论区](https://github.com/lulu-sk/CodexFlow/discussions)提问。报告故障或提出需求请用[问题模板](https://github.com/lulu-sk/CodexFlow/issues/new/choose)，提交代码或翻译前请看[贡献指南](./CONTRIBUTING.zh-CN.md)。
+* 💬 Q&A / 讨论：GitHub Discussions
+* 🐞 Bug / 功能请求：GitHub Issues(请附带系统信息与复现步骤,并使用模板)
+* 🤲 贡献流程：详见 `CONTRIBUTING.md` 或 `CONTRIBUTING.zh-CN.md`
+* 🔐 安全问题：请见 `SECURITY.md`(勿在公开 Issue 披露)
+* 🔏 隐私政策：参阅 `PRIVACY.md`
 
-安全问题请按[安全报告指南](./SECURITY.md)私下提交。数据处理方式见[隐私说明](./PRIVACY.md)。
+欢迎 Star ⭐、PR 与翻译语言包。
 
 ---
 
 ## 📄 许可证
 
-项目采用 [Apache License 2.0](./LICENSE) 开源。再分发时请保留 [NOTICE](./NOTICE) 中的附加声明。
+项目基于 **Apache License 2.0** 开源,详见仓库根目录的 `LICENSE`; 若再分发,请保留 `NOTICE` 中的附加声明。
 
 ---
 
 ## 🧾 资源与约定(可直接复制)
 
-- [应用截图](./assets/screenshots)使用 `assets/screenshots/<功能名>.(gif|png)`。
-- 品牌名称统一写作 **CodexFlow**，不缩写。
+- 应用截图：`assets/screenshots/<feature-name>.(gif|png)`
+- 品牌命名：统一使用 **CodexFlow**，不做缩写
+- 引用链接：
+  - 仓库：https://github.com/lulu-sk/CodexFlow
+  - 发布页：https://github.com/lulu-sk/CodexFlow/releases
