@@ -56,7 +56,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
 
   if (hidden) return null;
   return (
-    <div className="relative z-30 mt-0.5 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
+    <div className="relative z-30 mt-2 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
       <div
         role="separator"
         tabIndex={0}
@@ -68,7 +68,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
         aria-valuenow={Math.min(max, height ?? defaultHeight)}
         aria-keyshortcuts="Enter"
         title={label}
-        className="group/handle absolute -top-1.5 left-1/2 z-40 flex h-3 w-20 -translate-x-1/2 cursor-row-resize touch-none select-none items-center justify-center rounded focus-visible:outline focus-visible:outline-1 focus-visible:outline-[var(--cf-accent)]"
+        className="absolute inset-x-0 -top-2 h-2 cursor-row-resize touch-none select-none outline-none after:absolute after:inset-x-0 after:top-1/2 after:h-px hover:after:bg-[var(--cf-border-strong)] active:after:bg-[var(--cf-accent)] focus-visible:after:bg-[var(--cf-accent)]"
         onPointerDown={(event) => {
           if (event.button !== 0 || !event.isPrimary || !panel.current) return;
           event.preventDefault();
@@ -104,9 +104,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
           event.preventDefault();
           resize((panel.current?.clientHeight ?? defaultHeight) + (event.key === "ArrowUp" ? 16 : -16));
         }}
-      >
-        <span aria-hidden="true" className="h-0.5 w-8 rounded-full bg-[var(--cf-border-strong)] group-hover/handle:bg-[var(--cf-accent)] group-focus-visible/handle:bg-[var(--cf-accent)]" />
-      </div>
+      />
       {scheduled}
       <div ref={panel} id={panelId} className="relative flex min-h-0 w-full flex-col" style={{ height: height ?? defaultHeight }}>
         {children}
