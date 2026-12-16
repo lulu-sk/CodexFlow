@@ -105,6 +105,7 @@
   "build": {
     "appId": "com.codexflow.app",
     "productName": "CodexFlow",
+    "beforePack": "./scripts/before-pack.js",
     "afterPack": "./scripts/after-pack.js",
     "afterAllArtifactBuild": "./scripts/assert-release-assets.cjs",
     "files": [
