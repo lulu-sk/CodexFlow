@@ -24,6 +24,19 @@ describe("renderer-draft-recovery（渲染刷新草稿恢复）", () => {
     window.localStorage.clear();
   });
 
+  it("旧会话引用迁移后只保留引擎、会话编号和默认标题", () => {
+    const historySession = { providerId: "codex" as const, id: "example", title: "构建日志" };
+    const saved = serializeRecoveryPathChips([{ wslPath: "/history/example.jsonl", historySession: { ...historySession, iconSrc: "old.svg" } }]);
+    expect(restoreRecoveryPathChips(saved)[0].reference).toEqual({ kind: "history", ...historySession });
+  });
+
+  it.each(["project", "worktree"] as const)("恢复 %s 引用时保留目录与备注，忽略临时字段", (kind) => {
+    const reference = { kind, id: "example", title: "构建脚本" };
+    const saved = serializeRecoveryPathChips([{ wslPath: "/examples/example", isDir: true, reference: { ...reference, extra: "临时字段" } }]);
+    expect(restoreRecoveryPathChips(saved)[0].reference).toEqual(reference);
+    expect(saved[0]).toMatchObject({ wslPath: "/examples/example", isDir: true });
+  });
+
   it("同一 bootId 下可恢复 tab 输入与 worktree 创建面板的图片 chips", () => {
     const chips = serializeRecoveryPathChips([
       {

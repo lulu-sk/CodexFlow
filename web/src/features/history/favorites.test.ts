@@ -48,6 +48,29 @@ function deferred<T>() {
 }
 
 describe("历史收藏控制器", () => {
+  it("批量收藏只补缺失项，取消收藏不会反向添加已移除的会话", async () => {
+    const first = { filePath: "/sessions/first.jsonl" };
+    const second = { filePath: "/sessions/second.jsonl" };
+    let items = applyHistoryFavoriteChange([], first, true);
+    const api = {
+      listFavorites: async () => ({ ok: true, items }),
+      setFavorite: vi.fn(async (args: { filePath: string; favorite: boolean }) => {
+        items = applyHistoryFavoriteChange(items, args, args.favorite);
+        return { ok: true, items };
+      }),
+    };
+    const controller = createHistoryFavoritesController(api, vi.fn(), vi.fn());
+    await controller.toggle(first, true);
+    await controller.toggle(second, true);
+    expect(api.setFavorite).toHaveBeenCalledOnce();
+    expect(items).toHaveLength(2);
+    await controller.toggle(first, false);
+    await controller.toggle(first, false);
+    await controller.toggle(second, false);
+    expect(items).toEqual([]);
+    expect(api.setFavorite).toHaveBeenCalledTimes(3);
+  });
+
   it("连续切换同一条记录时立即反馈，并按顺序保存最新意图", async () => {
     const first = deferred<{ ok: boolean; items: HistoryFavoriteEntry[] }>();
     let visible: HistoryFavoriteEntry[] = [];

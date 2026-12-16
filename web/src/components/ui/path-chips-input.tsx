@@ -5,9 +5,10 @@ import { showNotice } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
+import { FolderGit2, GitBranch, FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
 import { copyTextCrossPlatform, readClipboardFiles, readPromptClipboard, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
+import type { PathReference } from "@/lib/renderer-draft-recovery";
 import AtCommandPalette, { type PaletteLevel } from "@/components/at-mention-new/AtCommandPalette";
 import type { AtCategoryId, AtItem, SearchScope } from "@/types/at";
 import type { MessageSendShortcut } from "@/types/host";
@@ -39,6 +40,8 @@ export type PathChip = SavedImage & {
   // SavedImage 已包含：id、previewUrl、winPath、wslPath、fileName、fromPaste
   chipKind?: "file" | "image" | "rule";
   rulePath?: string;
+  isDir?: boolean;
+  reference?: PathReference;
 };
 
 export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange"> {
@@ -48,6 +51,7 @@ export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTML
   onDraftChange: (v: string) => void;
   /** 按对话保存历史，并允许外部操作与输入编辑共享撤销顺序。 */
   history?: PathChipsHistory;
+  getReferenceDisplay?: (reference: PathReference) => { label: string; iconSrc?: string; kind?: PathReference["kind"] };
   /** Windows 项目根与名称（用于持久化图片归档） */
   winRoot?: string;
   /** 项目的 WSL 根路径（绝对 WSL 路径，如 /home/you/project） */
@@ -80,6 +84,7 @@ export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTML
 
 export type BuildPathChipFromPathOptions = {
   rawPath: string;
+  reference?: PathReference;
   probe?: WinPathProbeResult | null;
   runEnv?: PathChipsInputProps["runEnv"];
   winRoot?: string;
@@ -335,8 +340,8 @@ export function buildPathChipFromPath(args: BuildPathChipFromPathOptions): PathC
     winRoot: args.winRoot,
     projectPathStyle: args.projectPathStyle,
   });
-  const probe = args.probe || null;
-  const isDir = probe?.kind === "directory";
+  const { reference } = args;
+  const isDir = reference ? reference.kind !== "history" : args.probe?.kind === "directory";
   const isImage = !isDir && isImageFileName(rawPath);
   const labelBase = (paths.pathText === ".")
     ? (rawPath.split(/[/\\]/).pop() || ".")
@@ -354,8 +359,9 @@ export function buildPathChipFromPath(args: BuildPathChipFromPathOptions): PathC
     fileName: labelBase || fallbackName || "path",
     fromPaste: false,
     isDir,
-    chipKind: resolvePathChipKind({ fileName: labelBase || fallbackName, isImage }),
-  } as any;
+    reference,
+    chipKind: reference ? "file" : resolvePathChipKind({ fileName: labelBase || fallbackName, isImage }),
+  };
 }
 
 /**
@@ -366,16 +372,16 @@ export function mergePathChips(current: PathChip[], incoming: PathChip[]): PathC
     ...(Array.isArray(current) ? current : []),
     ...(Array.isArray(incoming) ? incoming.map((chip) => ({ ...(chip as any) })) : []),
   ];
-  const seen = new Set<string>();
-  const unique: PathChip[] = [];
+  const unique = new Map<string, PathChip>();
   for (const chip of merged) {
-    const key = buildPathChipDedupeKey(chip) || buildChipStableKey(chip, String(unique.length));
-    const sig = `k:${key}`;
-    if (seen.has(sig)) continue;
-    seen.add(sig);
-    unique.push(chip);
+    const key = buildPathChipDedupeKey(chip) || buildChipStableKey(chip, String(unique.size));
+    const existing = unique.get(key);
+    if (!existing) unique.set(key, chip);
+    // 同一路径从普通附件升级为引用，保留原来的位置和发送路径。
+    else if (chip.reference && existing.chipKind !== "rule")
+      unique.set(key, { ...existing, reference: chip.reference, isDir: chip.reference.kind !== "history", chipKind: "file" });
   }
-  return unique;
+  return [...unique.values()];
 }
 
 const MAX_INPUT_HISTORY_ENTRIES = 120;
@@ -507,6 +513,8 @@ function buildChipsStateSignature(chips: PathChip[]): string {
         String(chipAny?.previewUrl || ""),
         String(chipAny?.chipKind || ""),
         String(chipAny?.rulePath || ""),
+        chip.reference?.kind, chip.reference?.id, chip.reference?.title,
+        chip.reference?.kind === "history" ? chip.reference.providerId : "",
         typeof chipAny?.isDir === "boolean" ? (chipAny.isDir ? "1" : "0") : "",
         chipAny?.fromPaste ? "1" : "0",
         String(chipAny?.fingerprint || ""),
@@ -584,6 +592,7 @@ export function toWindowsFilePreviewUrl(winPath?: string): string {
  * 中文说明：判断给定 Chip 是否应按图片附件语义处理。
  */
 export function isImageChip(chip?: Partial<PathChip>): boolean {
+  if (chip?.reference) return false;
   const chipAny = chip as any;
   const fileName = String(chipAny?.fileName || "").trim();
   const type = String(chipAny?.type || "").trim().toLowerCase();
@@ -639,6 +648,7 @@ export default function PathChipsInput({
   draft,
   onDraftChange,
   history,
+  getReferenceDisplay,
   className,
   winRoot,
   projectWslRoot,
@@ -1611,11 +1621,15 @@ export default function PathChipsInput({
             const preferredPathText = isRule
               ? (resolveChipPreferredPath(chipAny) || chipAny.rulePath || "")
               : resolveChipPreferredPath(chipAny);
-            const tooltip = preferredPathText;
+            const reference = chip.reference;
+            const display = reference && getReferenceDisplay?.(reference);
+            const referenceLabel = display?.label || reference?.title;
+            const referenceKind = display?.kind ?? reference?.kind;
+            const tooltip = [referenceLabel, preferredPathText].filter(Boolean).join("\n");
             const ruleLabel = chipAny.rulePath?.split(/[/\\]/).pop() || chipAny.rulePath || chipAny.fileName || t('common:files.rule');
             const labelText = isRule
               ? ruleLabel
-              : chip.fileName || (chip as any)?.wslPath || t('common:files.image');
+              : referenceLabel || chip.fileName || chip.wslPath || t('common:files.image');
             const isDir = isChipDir(chipAny);
             const copyChipNameLabel = isDir ? copyFolderNameLabel : copyFileNameLabel;
             const previewSrc = resolveChipPreviewSrc(chip);
@@ -1665,6 +1679,12 @@ export default function PathChipsInput({
                   >
                     <img {...imageProps} className="h-3.5 w-3.5 rounded object-cover" />
                   </button>
+                ) : referenceKind === "worktree" ? (
+                  <GitBranch className="h-3.5 w-3.5 shrink-0 opacity-90" />
+                ) : referenceKind === "project" ? (
+                  <FolderGit2 className="h-3.5 w-3.5 shrink-0 opacity-90" />
+                ) : reference?.kind === "history" && display?.iconSrc ? (
+                  <img src={display.iconSrc} alt={reference.providerId} className="h-3.5 w-3.5 shrink-0 opacity-90" />
                 ) : (
                   <>
                     {isRule ? <ScrollText className="h-3.5 w-3.5 text-slate-600" /> : null}

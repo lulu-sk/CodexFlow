@@ -18,6 +18,11 @@ import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId, type BuiltInAgen
 
 export type RecoveryProviderId = BuiltInAgentProviderId;
 
+/** 只持久化引用身份和备用名称，图标与最新备注由界面解析。 */
+export type PathReference =
+  | { kind: "history"; providerId: BuiltInAgentProviderId; id: string; title: string }
+  | { kind: "project" | "worktree"; id: string; title: string };
+
 export type PersistedRecoveryPathChip = {
   chipKind?: "file" | "image" | "rule";
   winPath?: string;
@@ -25,6 +30,7 @@ export type PersistedRecoveryPathChip = {
   fileName?: string;
   isDir?: boolean;
   rulePath?: string;
+  reference?: PathReference;
   type?: string;
   size?: number;
   saved?: boolean;
@@ -165,9 +171,18 @@ function normalizeRecoveryChipKind(value: unknown): PersistedRecoveryPathChip["c
   return undefined;
 }
 
-/**
- * 中文说明：归一化图片/路径 chip 列表，只保留 reload 后仍可重建的稳定字段。
- */
+/** 兼容旧草稿的 historySession，忽略无效引用和临时显示字段。 */
+function readPathReference(chip: Record<string, unknown>): PathReference | undefined {
+  const value = chip.reference ?? chip.historySession;
+  if (!value || typeof value !== "object") return;
+  const { kind, id, title, providerId } = value as Record<string, unknown>;
+  if (typeof id !== "string" || !id.trim() || typeof title !== "string") return;
+  if (chip.reference && (kind === "project" || kind === "worktree")) return { kind, id, title };
+  if ((!chip.reference || kind === "history") && isBuiltInAgentProviderId(providerId))
+    return { kind: "history", id, title, providerId };
+}
+
+/** 归一化图片和路径列表，只保留刷新后仍可重建的稳定字段。 */
 function normalizeRecoveryPathChips(value: unknown): PersistedRecoveryPathChip[] {
   const source = Array.isArray(value) ? value : [];
   const out: PersistedRecoveryPathChip[] = [];
@@ -188,6 +203,7 @@ function normalizeRecoveryPathChips(value: unknown): PersistedRecoveryPathChip[]
     const fingerprint = toNonEmptyString(chip.fingerprint);
     out.push({
       chipKind: normalizeRecoveryChipKind(chip.chipKind),
+      reference: readPathReference(chip),
       winPath: winPath || undefined,
       wslPath: wslPath || undefined,
       fileName: fileName || undefined,
@@ -232,6 +248,7 @@ export function restoreRecoveryPathChips(chips: PersistedRecoveryPathChip[] | nu
       fileName: chip.fileName,
       isDir: chip.isDir,
       rulePath: chip.rulePath,
+      reference: chip.reference,
       fingerprint: chip.fingerprint,
       chipKind: chip.chipKind,
     });

@@ -2,7 +2,7 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { Check, Copy, createLucideIcon, Inbox, Paperclip, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import { isAbsoluteWindowsPath, isImageChip, resolveChipWindowsFullPath, toWindowsFilePreviewUrl, type PathChipsValueState } from "@/components/ui/path-chips-input";
+import { isAbsoluteWindowsPath, isImageChip, resolveChipWindowsFullPath, toWindowsFilePreviewUrl, type PathChipsInputProps, type PathChipsValueState } from "@/components/ui/path-chips-input";
 import { copyPrompt } from "@/lib/clipboard";
 import { confirmAction } from "@/lib/message-dialog";
 import { projectPathKey } from "@/lib/project-identity";
@@ -43,7 +43,8 @@ export function resolveDraftChips(item: SavedInput, project?: { winPath?: string
 }
 
 /** 同一个入口保存或取回，右键可在编辑时直接打开列表。 */
-function DraftBox({ saved, hasInput, onDraft, project }: {
+function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
+  getReferenceDisplay?: PathChipsInputProps["getReferenceDisplay"];
   saved: SavedInput[];
   hasInput: boolean;
   onDraft: (action: DraftAction) => boolean;
@@ -110,7 +111,10 @@ function DraftBox({ saved, hasInput, onDraft, project }: {
             const source = item.projectPath ? project : null;
             const path = image && resolveChipWindowsFullPath(image, source?.winPath, source?.wslPath);
             const preview = path && isAbsoluteWindowsPath(path) && toWindowsFilePreviewUrl(path);
-            const files = item.chips.map((chip) => chip.fileName || chip.winPath || chip.wslPath || chip.rulePath).join(" · ");
+            const files = item.chips.map((chip) => {
+              const ref = chip.reference;
+              return (ref && getReferenceDisplay?.(ref).label) || ref?.title || chip.fileName || chip.winPath || chip.wslPath || chip.rulePath;
+            }).join(" · ");
             return <div key={item.id} className="group flex items-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)] focus-within:bg-[var(--cf-surface-hover)]">
               <button type="button" autoFocus={index === 0} className="flex min-w-0 flex-1 items-center gap-2 rounded-apple-sm p-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)]"
                 onClick={() => {
@@ -152,7 +156,8 @@ function DraftBox({ saved, hasInput, onDraft, project }: {
 }
 
 /** 普通输入、全屏编辑和工作区初始提示词共用复制操作。 */
-export function PromptActions({ draft, chips, project, saved, onDraft }: PathChipsValueState & {
+export function PromptActions({ draft, chips, project, saved, onDraft, getReferenceDisplay }: PathChipsValueState & {
+  getReferenceDisplay?: PathChipsInputProps["getReferenceDisplay"];
   project?: { winPath?: string; wslPath?: string } | null;
   saved?: SavedInput[];
   onDraft?: (action: DraftAction) => boolean;
@@ -180,6 +185,6 @@ export function PromptActions({ draft, chips, project, saved, onDraft }: PathChi
       {feedback === "copied" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
       <span aria-live="polite">{feedback === "copied" ? t("terminal:promptCopied") : feedback === "copyFailed" ? t("terminal:promptCopyFailed") : t("terminal:copyPrompt")}</span>
     </button>
-    {saved && onDraft && <DraftBox saved={saved} hasInput={hasInput} onDraft={onDraft} project={project} />}
+    {saved && onDraft && <DraftBox saved={saved} hasInput={hasInput} onDraft={onDraft} project={project} getReferenceDisplay={getReferenceDisplay} />}
   </div>;
 }

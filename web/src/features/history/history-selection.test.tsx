@@ -24,6 +24,7 @@ function Sidebar({ items, scope }: { items: HistorySession[]; scope: string }) {
     <input />
     {items.map((item) => <button id={item.id} key={item.id}
       aria-pressed={!!model.selection?.paths.has(item.filePath!)}
+      onContextMenu={() => model.onRowContextMenu(item)}
       onClick={(event) => model.onRowClick(event, item, () => open(item))}>{item.title}</button>)}
   </div>;
 }
@@ -41,6 +42,11 @@ function render(items = sessions, scope = "project") {
 /** 发送一次带可选修饰键的鼠标点击。 */
 function click(selector: string, options: MouseEventInit = {}) {
   act(() => { document.querySelector(selector)!.dispatchEvent(new MouseEvent("click", { ...options, bubbles: true })); });
+}
+
+/** 在指定行触发右键菜单。 */
+function rightClick(selector: string) {
+  act(() => { document.querySelector(selector)!.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true, button: 2 })); });
 }
 
 /** 从指定元素发出键盘操作。 */
@@ -69,6 +75,22 @@ it("普通单击打开历史，Ctrl 点选、Shift 连选和整行取消勾选�
   expect(document.querySelector('[aria-label="history:multiSelect"]')).toBeTruthy();
 });
 
+it("右键已选行保留整组，右键未选行只选该行，顶部不再出现删除按钮", () => {
+  render();
+  rightClick("#first");
+  expect(document.querySelector('[aria-label="history:multiSelect"]')).toBeTruthy();
+  click("#last", { ctrlKey: true });
+  click("#first");
+  rightClick("#last");
+  expect(document.querySelector('[aria-label="history:deleteSelected"]')).toBeNull();
+  key("#last", "Delete");
+  expect(remove).toHaveBeenCalledWith([sessions[0], sessions[2]], true);
+  rightClick("#middle");
+  key("#middle", "Delete");
+  expect(remove).toHaveBeenLastCalledWith([sessions[1]], true);
+  expect(open).not.toHaveBeenCalled();
+});
+
 it("全选不自动追加新页，折叠项退出选择，部分删除后只保留失败项", () => {
   render(sessions.slice(0, 3));
   click('[aria-label="history:multiSelect"]');
@@ -76,8 +98,8 @@ it("全选不自动追加新页，折叠项退出选择，部分删除后只保�
   render();
   expect(document.querySelector("#extra")?.getAttribute("aria-pressed")).toBe("false");
   render(sessions.slice(1));
-  click('[aria-label="history:deleteSelected"]');
-  expect(remove).toHaveBeenCalledWith(sessions.slice(1, 3), false);
+  key("#middle", "Delete");
+  expect(remove).toHaveBeenCalledWith(sessions.slice(1, 3), true);
   render(sessions.slice(2));
   key("#last", "Delete");
   expect(remove).toHaveBeenLastCalledWith([sessions[2]], true);

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useLayoutEffect, useMemo, useState, type KeyboardEvent, type MouseEvent } from "react";
-import { Check, ListChecks, Minus, Trash2, X } from "lucide-react";
+import { Check, ListChecks, Minus, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import type { HistorySession } from "@/app/app-shared";
 
@@ -43,6 +43,13 @@ export function useHistorySelection(rows: Row[], scope: string, activeId: string
     setSelection({ paths, anchor: path });
   }
 
+  /** 右键已选行保留整组，右键未选行只针对该行。 */
+  function onRowContextMenu(item: HistorySession) {
+    const path = item.filePath;
+    if (selection && path && !selection.paths.has(path))
+      setSelection({ paths: new Set([path]), anchor: path });
+  }
+
   /** 全选只覆盖本次已加载、已展开的行，不自动勾选后续加载的记录。 */
   function selectAll(checked: boolean) {
     setSelection({ paths: new Set(checked ? items.map((item) => item.filePath!) : []) });
@@ -65,7 +72,7 @@ export function useHistorySelection(rows: Row[], scope: string, activeId: string
   }
 
   return {
-    selection, selected, total: items.length, onRowClick, onKeyDown, selectAll,
+    selection, selected, total: items.length, onRowClick, onRowContextMenu, onKeyDown, selectAll,
     /** 退出多选时清空勾选。 */
     toggle: () => setSelection(selection ? null : { paths: new Set() }),
     /** 鼠标操作不启用回车快捷确认。 */
@@ -90,7 +97,7 @@ export function HistorySelectionBar({ model }: { model: ReturnType<typeof useHis
   const all = count > 0 && count === model.total;
   const label = all ? t("history:deselectAll") : t("history:selectAll");
   return <>
-    {model.selection && <>
+    {model.selection && (
       <button type="button" role="checkbox" aria-checked={all || (count ? "mixed" : false)}
         aria-label={label} title={all ? label : t("history:selectExpanded")}
         className="flex min-w-0 items-center gap-1.5 rounded py-1 text-xs text-[var(--cf-text-secondary)] hover:text-[var(--cf-accent)]"
@@ -98,11 +105,7 @@ export function HistorySelectionBar({ model }: { model: ReturnType<typeof useHis
         <HistoryCheck checked={all || (count ? "mixed" : false)} />
         <span className="truncate tabular-nums" aria-live="polite">{count ? t("history:selectedCount", { count }) : label}</span>
       </button>
-      <button type="button" className={`${iconButton} ml-auto text-[var(--cf-red)]`} disabled={!count}
-        aria-label={t("history:deleteSelected")} title={t("history:deleteSelected")} onClick={model.remove}>
-        <Trash2 size={15} />
-      </button>
-    </>}
+    )}
     <button type="button" className={`${iconButton} text-[var(--cf-text-muted)] hover:text-[var(--cf-text-primary)]`}
       disabled={!model.selection && !model.total} onClick={model.toggle}
       aria-label={model.selection ? t("common:cancel") : t("history:multiSelect")}

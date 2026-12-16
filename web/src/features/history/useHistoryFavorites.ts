@@ -26,8 +26,8 @@ export function useHistoryFavorites(onError: (error: unknown) => void) {
   }, []);
 
   /** 使用控制器中的最新状态切换，避免同一渲染周期内重复点击读到旧快照。 */
-  const toggleHistoryFavorite = useCallback(async (target: Parameters<ReturnType<typeof createHistoryFavoritesController>["toggle"]>[0]): Promise<void> => {
-    await controllerRef.current?.toggle(target);
+  const toggleHistoryFavorite = useCallback(async (...args: Parameters<ReturnType<typeof createHistoryFavoritesController>["toggle"]>): Promise<void> => {
+    await controllerRef.current?.toggle(...args);
   }, []);
   const isHistoryFavorite = useMemo(() => createHistoryFavoriteMatcher(state.entries), [state.entries]);
   return { isHistoryFavorite, toggleHistoryFavorite, historyFavoritesRevision: state.revision };
