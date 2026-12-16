@@ -1273,6 +1273,7 @@ export default function CodexFlowManagerUI() {
 	    error: undefined,
 	  }));
 	  const [worktreeCreatePromptFullscreenOpen, setWorktreeCreatePromptFullscreenOpen] = useState<boolean>(false);
+  const worktreePromptHistory = useRef<PathChipsHistory>(createPathChipsHistory());
 	  /** worktree 创建任务中的 taskId（按同一主工作区的管理作用域复用，避免主/子级并发创建）。 */
 	  const worktreeCreateRunningTaskIdByScopeIdRef = useRef<Record<string, string>>({});
 	  /** worktree 创建面板的“上次设置”缓存：按 repoProjectId 隔离，避免不同项目互相覆盖。 */
@@ -10578,11 +10579,12 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 存入和取回都先保存目标，再清空来源，避免存储失败时丢失输入。 */
-  function handleSavedInput(tab: ConsoleTab, action: DraftAction): boolean {
-    if (!selectedProject || tab.id !== activeTabId) return false;
-    const tabId = tab.id;
-    const history = getInputHistory(tabId);
-    if (history.busy || pendingCommandSendByTabRef.current.has(tabId)) return false;
+  function handleSavedInput(action: DraftAction, project: Project | null | undefined, tab?: ConsoleTab): boolean {
+    if (!project) return false;
+    if (tab ? tab.id !== activeTabId || pendingCommandSendByTabRef.current.has(tab.id)
+      : worktreeCreateDialog.creating || worktreeCreateDialog.repoProjectId !== project.id) return false;
+    const history = tab ? getInputHistory(tab.id) : worktreePromptHistory.current;
+    if (history.busy) return false;
     /** 另一窗口可能已取回同一条内容，失败时同步列表。 */
     const failed = () => {
       setSavedInputs(loadSavedInputs());
@@ -10591,8 +10593,18 @@ export default function CodexFlowManagerUI() {
     };
     /** 同步更新输入框，退出前的保存也能立即读取新值。 */
     const apply = (value: PathChipsValueState) => {
-      setDraftByTab((current) => ({ ...current, [tabId]: value.draft }));
-      setChipsByTab((current) => ({ ...current, [tabId]: value.chips }));
+      if (tab) {
+        setDraftByTab((current) => ({ ...current, [tab.id]: value.draft }));
+        setChipsByTab((current) => ({ ...current, [tab.id]: value.chips }));
+        return flushDraftsRef.current();
+      }
+      // 取回前写入创建面板偏好和恢复快照，避免旧的延迟写入覆盖提示词。
+      const prompt = { promptDraft: value.draft, promptChips: value.chips };
+      const next = { ...worktreeCreateDialog, ...prompt };
+      clearWorktreeCreatePrefsPersistTimer(project.id);
+      worktreeCreateDraftByRepoIdRef.current[project.id] = next;
+      setWorktreeCreateDialog((prev) => ({ ...prev, ...prompt }));
+      return saveWorktreeCreatePrefs(project.id, buildWorktreeCreatePrefsFromDialog(next)) && flushDraftsRef.current();
     };
     try {
       if (action.type !== "store" && (!savedInputs.includes(action.item)
@@ -10602,24 +10614,23 @@ export default function CodexFlowManagerUI() {
         return true;
       }
       const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
-      const before = { draft: draftByTab[tabId] || "", chips: chipsByTab[tabId] || [] };
+      const before = tab ? { draft: draftByTab[tab.id] || "", chips: chipsByTab[tab.id] || [] }
+        : { draft: worktreeCreateDialog.promptDraft, chips: worktreeCreateDialog.promptChips };
       const storing = action.type === "store";
       const item = storing ? createSavedInput({
-        ...before, projectId: selectedProject.id, projectPath: selectedProject.winPath || selectedProject.wslPath, tabName: tab.name,
+        ...before, projectId: project.id, projectPath: project.winPath || project.wslPath, tabName: tab?.name ?? t("projects:worktreeInitialPrompt"),
       }) : action.item;
       const after = storing ? { draft: "", chips: [] } : {
         draft: [before.draft, item.draft].filter(Boolean).join("\n"),
-        chips: mergePathChips(before.chips, restoreRecoveryPathChips(resolveDraftChips(item, selectedProject))),
+        chips: mergePathChips(before.chips, restoreRecoveryPathChips(resolveDraftChips(item, project))),
       };
       const added = storing ? addSavedInput(item) : null;
-      apply(after);
       try {
-        if (!flushDraftsRef.current()) throw new Error("输入框保存失败");
+        if (!apply(after)) throw new Error("输入框保存失败");
         setSavedInputs(added ?? removeSavedInput(item.id));
       } catch {
-        apply(before);
-        if (added) removeSavedInput(item.id);
-        flushDraftsRef.current();
+        try { if (added) removeSavedInput(item.id); }
+        finally { apply(before); }
         return failed();
       }
       recordPathChipsHistoryChange(history, before, after, {
@@ -10633,7 +10644,8 @@ export default function CodexFlowManagerUI() {
         },
       });
       requestAnimationFrame(() => {
-        const editor = document.getElementById("cf-console-input-" + tabId)?.querySelector("textarea");
+        const id = tab ? "cf-console-input-" + tab.id : worktreeCreatePromptFullscreenOpen ? "cf-worktree-prompt-full" : "cf-worktree-prompt";
+        const editor = document.getElementById(id)?.querySelector("textarea");
         editor?.focus({ preventScroll: true });
         editor?.setSelectionRange(editor.value.length, editor.value.length);
       });
@@ -11565,6 +11577,7 @@ export default function CodexFlowManagerUI() {
 	      multiCounts[singleProviderId] = 1;
 	    }
       const remarkBaseName = resolveDefaultWorktreeRemarkBaseName(repoProject, restored?.remarkBaseName);
+      worktreePromptHistory.current = createPathChipsHistory();
 
 	    setWorktreeCreateDialog({
 	      open: true,
@@ -14747,7 +14760,7 @@ export default function CodexFlowManagerUI() {
             const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
             const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
               saved={savedInputs}
-              onDraft={(action) => handleSavedInput(tab, action)} />;
+              onDraft={(action) => handleSavedInput(action, selectedProject, tab)} />;
             const inputStatusBar = renderAgentTurnClock(tab, actions, "mb-0.5 px-1");
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
@@ -17095,6 +17108,9 @@ export default function CodexFlowManagerUI() {
               setWorktreeCreateDialog((prev) => ({ ...prev, ...(patch as any) }));
             };
 
+            const promptActions = <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft}
+              saved={savedInputs} onDraft={(action) => handleSavedInput(action, repo)} />;
+
             const setMultiCount = (pid: GitWorktreeProviderId, nextValue: number) => {
               const v = Math.max(0, Math.min(8, Math.floor(Number(nextValue) || 0)));
               setWorktreeCreateDialog((prev) => ({ ...prev, multiCounts: { ...(prev.multiCounts as any), [pid]: v } }));
@@ -17492,10 +17508,12 @@ export default function CodexFlowManagerUI() {
                 <div className="space-y-1">
                   <div className="flex items-center text-xs font-semibold text-slate-700 dark:text-[var(--cf-text-primary)]">
                     {t("projects:worktreeInitialPrompt", "初始提示词") as string}
-                    <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft} />
+                    {promptActions}
                   </div>
                   <div className="relative w-full">
                     <PathChipsInput
+                      id="cf-worktree-prompt"
+                      history={worktreePromptHistory.current}
                       placeholder={`${t("terminal:inputPlaceholder")} ${t("terminal:inputSendHint.ctrl_enter")}`}
                       multiline
                       onSubmitShortcut={() => { void submit(); }}
@@ -17569,16 +17587,18 @@ export default function CodexFlowManagerUI() {
                     }}
                   >
                     <div className="flex h-full w-full flex-col">
-                      <div className="px-6 pt-5 pb-4 border-b border-slate-100/80 dark:border-slate-800/60">
+                      <div className="px-6 pt-5 pb-2">
                         <div className="flex items-center pr-6 text-sm font-semibold text-slate-800 dark:text-[var(--cf-text-primary)]">
                           {t("projects:worktreeInitialPrompt", "初始提示词") as string}
-                          <PromptActions project={repo} chips={worktreeCreateDialog.promptChips} draft={worktreeCreateDialog.promptDraft} />
+                          {promptActions}
                         </div>
                       </div>
 
-                      <div className="flex flex-1 min-h-0 p-4">
+                      <div className="flex flex-1 min-h-0 px-4 pb-4">
                         <div className="relative flex flex-1 min-h-0">
                           <PathChipsInput
+                            id="cf-worktree-prompt-full"
+                            history={worktreePromptHistory.current}
                             placeholder={`${t("terminal:inputPlaceholder")} ${t("terminal:inputSendHint.ctrl_enter")}`}
                             multiline
                             onSubmitShortcut={() => { void submit(); }}
