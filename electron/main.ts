@@ -140,7 +140,7 @@ import * as repoWatch from "./git/repoWatch";
 import { initGitRepositoryAsync } from "./git/repoInit";
 import { activateWindowPreservingState } from "./windowActivation";
 import { installWindowInputFocusRecovery, recoverWindowInputFocus } from "./windowInputFocus";
-import { dispatchGitFeatureAction } from "./git/featureService";
+import { dispatchGitFeatureAction, gitFeatureRequestKey } from "./git/featureService";
 import { installMainEventLoopDiagnostics, installMainIpcTimingDiagnostics } from "./runtimeDiagnostics";
 import { autoCommitWorktreeIfDirtyAsync, createWorktreesAsync, listLocalBranchesAsync, recycleWorktreeAsync, removeWorktreeAsync } from "./git/worktreeOps";
 import { applyWorktreePostSetupAsync, normalizeWorktreePostSetupConfig } from "./git/worktreePostSetup";
@@ -418,7 +418,7 @@ const gitFeatureReadActions = new Set<string>([
 let gitFeatureReadRunning = 0;
 const gitFeatureReadQueue: Array<{
   action: string;
-  requestId: number;
+  requestKey: string;
   enqueuedAt: number;
   timeout: ReturnType<typeof setTimeout>;
   reject: (error: Error) => void;
@@ -448,10 +448,9 @@ function pumpGitFeatureReadQueue(): void {
 /**
  * 取消尚未开始的 Git 读取任务，避免过期请求稍后才启动。
  */
-function cancelQueuedGitFeatureReadRequest(requestId: number, reason?: string): boolean {
-  const normalizedRequestId = Math.max(0, Math.floor(Number(requestId) || 0));
-  if (!normalizedRequestId) return false;
-  const index = gitFeatureReadQueue.findIndex((item) => item.requestId === normalizedRequestId);
+function cancelQueuedGitFeatureReadRequest(requestKey: string, reason?: string): boolean {
+  if (!requestKey) return false;
+  const index = gitFeatureReadQueue.findIndex((item) => item.requestKey === requestKey);
   if (index < 0) return false;
   const [item] = gitFeatureReadQueue.splice(index, 1);
   if (!item) return false;
@@ -463,7 +462,7 @@ function cancelQueuedGitFeatureReadRequest(requestId: number, reason?: string): 
 /**
  * 在主进程侧限制 Git 读取请求并发；写操作不排队，保证提交/推送等用户命令不被读任务拖住。
  */
-async function runGitFeatureWithScheduler<T>(action: string, requestId: number, task: () => Promise<T>): Promise<T> {
+async function runGitFeatureWithScheduler<T>(action: string, requestKey: string, task: () => Promise<T>): Promise<T> {
   if (resolveGitFeatureTaskPriority(action) !== "git-read")
     return await task();
   if (gitFeatureReadRunning < GIT_FEATURE_READ_CONCURRENCY) {
@@ -504,7 +503,7 @@ async function runGitFeatureWithScheduler<T>(action: string, requestId: number, 
     };
     gitFeatureReadQueue.push({
       action,
-      requestId: Math.max(0, Math.floor(Number(requestId) || 0)),
+      requestKey,
       enqueuedAt: Date.now(),
       timeout,
       reject,
@@ -4231,9 +4230,10 @@ ipcMain.handle("gitFeature.call", async (event, args: { action: string; payload?
     const cfg = settings.getSettings() as any;
     const gitPath = String(cfg?.gitWorktree?.gitPath || "").trim() || "git";
     const requestId = Math.max(0, Math.floor(Number(args?.requestId) || 0));
+    const requestScope = `${event.sender.id}:${event.processId}:${event.frameId}`;
     if (action === "request.cancel") {
       const targetRequestId = Math.max(0, Math.floor(Number(args?.payload?.targetRequestId ?? args?.payload?.requestId) || 0));
-      const queuedCancelled = cancelQueuedGitFeatureReadRequest(targetRequestId, String(args?.payload?.reason || "").trim());
+      const queuedCancelled = cancelQueuedGitFeatureReadRequest(gitFeatureRequestKey(requestScope, targetRequestId), String(args?.payload?.reason || "").trim());
       if (queuedCancelled) {
         return {
           ok: true,
@@ -4244,12 +4244,13 @@ ipcMain.handle("gitFeature.call", async (event, args: { action: string; payload?
         };
       }
     }
-    return await runGitFeatureWithScheduler(action, requestId, async () => {
+    return await runGitFeatureWithScheduler(action, gitFeatureRequestKey(requestScope, requestId), async () => {
       return await dispatchGitFeatureAction({
         action,
         payload: args?.payload,
         gitPath,
         userDataPath: app.getPath("userData"),
+        requestScope,
         requestId,
         emitProgress: (payload) => {
           try {
