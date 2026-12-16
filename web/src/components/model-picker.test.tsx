@@ -145,8 +145,10 @@ it("恢复会话不采信重放的切换提示，选择默认必须收到本次�
       return true;
     });
     await act(async () => el.querySelector<HTMLButtonElement>(".cf-model-restore")!.click());
-    await act(async () => { await vi.advanceTimersByTimeAsync(11000); });
+    // 第一条回执使组件进入单独的调档阶段，先让本次渲染完成。
+    await act(async () => { await vi.advanceTimersByTimeAsync(1000); });
     expect(send).toHaveBeenLastCalledWith("/effort medium");
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
     expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("opusMedium");
   } finally {
     await act(async () => root.unmount());
@@ -160,7 +162,7 @@ it("切换途中返回恢复的终端，只补收本次回执，不重复发送"
   const models = ["opus", "sonnet"].map(id => ({ id, name: id, efforts: [] }));
   const started = Date.now();
   const sessions = new Map([["one", { catalog: { models }, loadedAt: started, current: { id: "opus" },
-    pending: { id: "sonnet", started } }]]);
+    pending: { id: "sonnet", started, sent: Promise.resolve(true), effortOnly: false, deferred: false } }]]);
   const modelReceipt = vi.fn()
     .mockResolvedValueOnce({ ok: true, receipt: { at: started - 1, model: "Sonnet" } })
     .mockResolvedValue({ ok: true, receipt: { at: started + 1, model: "Sonnet" } });
@@ -285,6 +287,164 @@ it("速度以终端回显为准，保留推理档位，失败不点亮双闪电"
     expect(el.querySelector(".cf-speed-badge")).toBeNull();
   } finally {
     await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("回复中预选模型和档位只保留最后一次，支持撤销，回到原终端空闲后才提交", async () => {
+  vi.useFakeTimers();
+  const models = ["a", "b"].map(id => ({
+    id: "gpt-" + id, name: id.toUpperCase(), efforts: ["low", "medium", "high"], defaultEffort: "low",
+  }));
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { providers: { listModels: async () => ({ ok: true, catalog: { models } }) } });
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  const sessions = new Map();
+  const send = vi.fn().mockResolvedValue(true);
+  let screen = "GPT-a low · demo";
+  /** 模拟切换活动终端及本轮工作状态。 */
+  const render = (id: string, busy: boolean) => act(async () => root.render(
+    <ModelPicker key={id} sessions={sessions} ptyId={id} providerId="codex" terminal="pwsh" projectId="demo"
+      appearance={DEFAULT_EFFORT_APPEARANCE} busy={busy} screen={() => screen} send={send}/>));
+  /** 推进目录加载、提交和回显。 */
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  /** 点击面板中的操作。 */
+  const click = (selector: string) => act(async () => el.querySelector<HTMLButtonElement>(selector)!.click());
+  /** 模拟滑杆移到指定刻度。 */
+  const setLevel = (index: number) => act(async () => {
+    const input = el.querySelector("input")!;
+    input.valueAsNumber = index;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  try {
+    await render("one", true);
+    await advance(500);
+    el.querySelector(".cf-model-panel")!.matches = () => true;
+    await setLevel(1);
+    await advance(1000);
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("AMedium");
+    expect(el.querySelector(".cf-model-name span")?.textContent).toBe("modelPicker.deferred");
+    await setLevel(0);
+    expect(el.querySelector(".cf-model-waiting")).toBeNull();
+    await click(".cf-model-name");
+    await click('[title="gpt-b"]');
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("BLow");
+    await click('[aria-label="modelPicker.cancelDeferred"]');
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("ALow");
+    await render("one", false);
+    await advance(500);
+    expect(send).not.toHaveBeenCalled();
+
+    await render("one", true);
+    await click(".cf-model-name");
+    await click('[title="gpt-b"]');
+    await setLevel(1);
+    await setLevel(2);
+    await advance(3000);
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("BHigh");
+    expect(sessions.get("one").current.id).toBe("gpt-a");
+    await render("two", false);
+    await advance(1000);
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("ALow");
+    await render("one", false);
+    await advance(100);
+    await render("one", true);
+    await advance(1000);
+    expect(el.querySelector(".cf-model-waiting")).toBeTruthy();
+    expect(send).not.toHaveBeenCalled();
+    await render("one", false);
+    await advance(300);
+    expect(send).toHaveBeenCalledWith("/model gpt-b --reasoning=high");
+    expect(el.querySelector(".cf-model-trigger")?.textContent).toBe("BHigh");
+    expect(sessions.get("one").queued).toBeUndefined();
+    expect(el.querySelector(".cf-model-waiting")).toBeTruthy();
+    expect(sessions.get("one").current.id).toBe("gpt-a");
+    screen = "GPT-b high · demo";
+    await advance(1000);
+    expect(sessions.get("one").current).toMatchObject({ id: "gpt-b", effort: "high" });
+    expect(el.querySelector(".cf-model-waiting")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(1);
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
+it.each(["codex", "claude", "gemini"] as const)("%s 切换中离开保留后续操作，失败可重试，无档位时书签跟随预选", async providerId => {
+  vi.useFakeTimers();
+  const levels = providerId === "gemini" ? [] : ["low", "medium", "high"];
+  const ids = providerId === "claude" ? ["opus", "sonnet"] : providerId === "gemini" ? ["auto", "flash"] : ["gpt-a", "gpt-b"];
+  const models = ids.map(id => ({ id, name: id, efforts: levels }));
+  const sessions = new Map();
+  sessions.set("one", { catalog: { models }, loadedAt: Date.now(), current: { id: ids[0], effort: levels[0] } });
+  const send = vi.fn().mockResolvedValue(true);
+  const modelReceipt = vi.fn().mockResolvedValue({ ok: false });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { providers: { modelReceipt } });
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  const key = modelPreferenceKey("demo", providerId, "pwsh");
+  /** 模拟离开并重新打开同一终端。 */
+  const render = async (busy?: boolean) => {
+    await act(async () => root.render(busy === undefined ? null : <ModelPicker sessions={sessions} ptyId="one"
+      providerId={providerId} terminal="pwsh" projectId="demo" appearance={DEFAULT_EFFORT_APPEARANCE}
+      busy={busy} screen={() => ""} send={send}/>));
+    if (busy !== undefined) el.querySelector(".cf-model-panel")!.matches = () => true;
+  };
+  /** 等待写入或回执轮询。 */
+  const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+  /** 操作当前菜单。 */
+  const click = (selector: string) => act(async () => el.querySelector<HTMLButtonElement>(selector)!.click());
+  /** 提交新刻度。 */
+  const level = (index: number) => act(async () => {
+    const input = el.querySelector("input")!;
+    input.valueAsNumber = index;
+    input.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  try {
+    await render(true);
+    if (providerId === "codex") await level(1);
+    else {
+      if (providerId === "claude") await click(".cf-model-name");
+      await click('[title="' + ids[1] + '"]');
+      if (providerId === "claude") await level(2);
+      else {
+        await click('[aria-label="modelPicker.save"]');
+        expect(JSON.parse(localStorage.getItem(key)!)).toEqual({ id: "flash" });
+        send.mockResolvedValueOnce(false);
+      }
+    }
+    await render(false);
+    await advance(260);
+    if (providerId === "codex") await level(2);
+    await render();
+    modelReceipt.mockResolvedValue({ ok: true, receipt: { at: Date.now(), ...(providerId === "claude"
+      ? { model: "Sonnet" } : { provider: providerId, model: ids[0], effort: "medium" }) } });
+    await render(false);
+    await advance(1000);
+    if (providerId === "gemini") {
+      expect(el.querySelector(".cf-model-failed")).toBeTruthy();
+      expect(send).toHaveBeenCalledOnce();
+      await click(".cf-model-retry button");
+    }
+    await advance(300);
+    const commands = providerId === "claude" ? ["/model sonnet", "/effort high"] : providerId === "codex"
+      ? ["/model --reasoning=medium", "/model --reasoning=high"] : ["/model set flash", "/model set flash"];
+    expect(send.mock.calls.map(([command]) => command)).toEqual(commands);
+    await render();
+    modelReceipt.mockResolvedValue({ ok: true, receipt: { at: Date.now(), ...(providerId === "claude" ? { effort: "high" }
+      : providerId === "codex" ? { provider: providerId, model: ids[0], effort: "high" } : { provider: providerId, model: "flash" }) } });
+    await render(false);
+    await advance(1100);
+    expect(sessions.get("one").current).toMatchObject({ id: providerId === "codex" ? ids[0] : ids[1], effort: levels[2] });
+    expect(el.querySelector(".cf-model-waiting, .cf-model-failed")).toBeNull();
+    expect(send).toHaveBeenCalledTimes(2);
+  } finally {
+    await act(async () => root.unmount());
+    localStorage.removeItem(key);
     vi.useRealTimers();
     vi.unstubAllGlobals();
   }

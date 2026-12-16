@@ -110,7 +110,7 @@ import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction }
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
-import { sendNativeModelCommand } from "@/lib/providers/model-terminal";
+import { agentPromptReady, modelResponseChecks, sendNativeModelCommand } from "@/lib/providers/model-terminal";
 import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
@@ -1910,11 +1910,14 @@ export default function CodexFlowManagerUI() {
   const ptyByTabRef = useRef<Record<string, string>>(initialPtyByTab);
   const [ptyByTab, setPtyByTab] = useState<Record<string, string>>(() => initialPtyByTab);
   const modelSessions = useRef(new Map<string, ModelSession>());
+  const modelInputRevision = useRef(new Map<string, number | undefined>());
+  const waitingForModel = useRef(new Set<string>());
   const worktreeModels = useRef<WorktreeModelPlan>(new Map());
   // 会话只存在当前窗口内，终端关闭或重启后释放对应记录。
   useEffect(() => {
     const live = new Set(Object.values(ptyByTab));
     for (const id of modelSessions.current.keys()) if (!live.has(id)) modelSessions.current.delete(id);
+    for (const id of modelInputRevision.current.keys()) if (!live.has(id)) modelInputRevision.current.delete(id);
   }, [ptyByTab]);
   const ptyAliveRef = useRef<Record<string, boolean>>(initialPtyAlive);
   const [ptyAlive, setPtyAlive] = useState<Record<string, boolean>>(() => initialPtyAlive);
@@ -7813,6 +7816,10 @@ export default function CodexFlowManagerUI() {
       resetCodexErrorScanForTab(id, "auto-continue-missing-pty");
       return;
     }
+    if (modelSendState(id, ptyId)) {
+      clearCodexErrorAutoContinueTimer(id, "model-switch");
+      return;
+    }
 
     const nextAttempts = previousAttempts + 1;
     if (typeof state.autoContinueTimerId === "number") window.clearTimeout(state.autoContinueTimerId);
@@ -7879,6 +7886,10 @@ export default function CodexFlowManagerUI() {
     const ptyId = ptyByTabRef.current[id];
     if (!ptyId) {
       notifyLog(`codexError.manualContinue.skip tab=${id} reason=missing-pty`);
+      return;
+    }
+    if (modelSendState(id, ptyId)) {
+      showNotice({ title: t("terminal:sendFailedTitle"), message: t("terminal:modelPicker.blocked") });
       return;
     }
 
@@ -8535,7 +8546,8 @@ export default function CodexFlowManagerUI() {
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
   const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), (task) => {
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
-    return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId && !pendingCommandSendByTabRef.current.has(task.tabId);
+    return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId
+      && !pendingCommandSendByTabRef.current.has(task.tabId) && !waitingForModel.current.has(task.ptyId) && !modelSendState(task.tabId, task.ptyId);
   });
   const [inputFullscreenByTab, setInputFullscreenByTab] = useState<Record<string, boolean>>({});
   const [inputFullscreenClosingTabs, setInputFullscreenClosingTabs] = useState<Record<string, boolean>>({});
@@ -10448,6 +10460,22 @@ export default function CodexFlowManagerUI() {
     else requestInputFullscreenOpen(tabId);
   }, [inputFullscreenByTab, inputFullscreenClosingTabs, requestInputFullscreenClose, requestInputFullscreenOpen]);
 
+  /** 切换未确认时保留正文。中途写入过按键的终端必须重新看到空输入框才能放行。 */
+  function modelSendState(id: string, pid: string): "blocked" | (ModelChoice & { nextSpeed?: string }) | undefined {
+    const session = modelSessions.current.get(pid);
+    if (session?.queued?.failed) return "blocked";
+    if (session?.queued && agentTurnTimerByTabRef.current[id]?.status !== "working") return session.queued.choice;
+    if (session?.pending) return session.pending;
+    if (!modelInputRevision.current.has(pid)) return;
+    const provider = resolveTabProviderId(id);
+    const revision = modelInputRevision.current.get(pid);
+    if (!isBuiltInSessionProviderId(provider) || !tm.isPtyBound(id, pid) || tm.hasPendingTerminalOutput(id)
+      || tm.isPtyResizeReplayWindowActive(id) || (revision !== undefined && tm.getTerminalScreenRevision(id) === revision)) return "blocked";
+    const screen = tm.readTerminalCursorTextSnapshot(id, { physicalLines: true, linesBefore: 32, linesAfter: 24 });
+    if (!screen || !agentPromptReady(screen, provider)) return "blocked";
+    modelInputRevision.current.delete(pid);
+  }
+
   /**
    * 将输入区内容发送到当前标签页终端，并在首条发送时启动“Working 计时”。
    */
@@ -10462,7 +10490,30 @@ export default function CodexFlowManagerUI() {
     const attachmentPaths = scheduled ? scheduled.attachmentPaths : collectGrokAttachmentPaths(targetTab.id);
     if (!text.trim() && attachmentPaths.length <= 0) return false;
     const pid = ptyByTabRef.current[targetTab.id];
-    if (!pid) return false;
+    if (!pid || waitingForModel.current.has(pid)) return false;
+    let switchState = modelSendState(targetTab.id, pid);
+    if (switchState && scheduled) return false;
+    if (switchState && switchState !== "blocked") {
+      waitingForModel.current.add(pid);
+      try {
+        for await (const _ of modelResponseChecks(45_000)) {
+          if (activeTabIdRef.current !== targetTab.id || ptyByTabRef.current[targetTab.id] !== pid) break;
+          const expected = switchState;
+          switchState = modelSendState(targetTab.id, pid);
+          if (switchState === "blocked") break;
+          if (switchState) continue;
+          // 撤销或手动切换失败也会清空等待状态，只有目标确实生效才能发送。
+          const actual = modelSessions.current.get(pid)?.current;
+          if (actual?.id !== expected.id || (expected.effort && actual.effort !== expected.effort)
+            || (expected.nextSpeed && actual.speed !== expected.nextSpeed)) switchState = "blocked";
+          break;
+        }
+      } finally { waitingForModel.current.delete(pid); }
+    }
+    if (switchState) {
+      showNotice({ title: t("terminal:sendFailedTitle"), message: t("terminal:modelPicker.sendHeld") });
+      return false;
+    }
     const targetProject = scheduled
       ? { id: scheduled.projectId, winPath: scheduled.projectWinRoot, wslPath: scheduled.projectWslRoot, name: scheduled.projectName }
       : selectedProject;
@@ -10476,12 +10527,17 @@ export default function CodexFlowManagerUI() {
       } catch {}
     }
     // 在异步准备后再次检查，防止对话关闭或被其他发送入口占用。
-    if (pendingCommandSendByTabRef.current.has(targetTab.id) || ptyByTabRef.current[targetTab.id] !== pid) return false;
+    if (pendingCommandSendByTabRef.current.has(targetTab.id) || ptyByTabRef.current[targetTab.id] !== pid || modelSendState(targetTab.id, pid)) return false;
     pendingCommandSendByTabRef.current.add(targetTab.id);
     delete resumeCompletionGuardByTabRef.current[targetTab.id];
-    resetCodexErrorScanForTab(targetTab.id, "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
-    if (shouldEnableAgentTimerForProvider(targetTab.providerId)) startAgentTurnTimer(targetTab.id);
-    else cancelAgentTurnTimer(targetTab.id, "provider-not-supported");
+    // 工作中按回车可能补充当前任务，也可能由引擎排队。两种情况都保留当前轮次。
+    const timer = agentTurnTimerByTabRef.current[targetTab.id];
+    const duringTurn = timer?.status === "working" && !timer.manual;
+    if (!duringTurn) {
+      resetCodexErrorScanForTab(targetTab.id, "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
+      if (shouldEnableAgentTimerForProvider(targetTab.providerId)) startAgentTurnTimer(targetTab.id);
+      else cancelAgentTurnTimer(targetTab.id, "provider-not-supported");
+    }
     try {
       const sendOptions = {
         providerId: targetTab.providerId,
@@ -10502,7 +10558,7 @@ export default function CodexFlowManagerUI() {
     } catch (error) {
       // 定时发送不执行未知失败后的兜底，避免部分粘贴完成后再次写入。
       if (scheduled || error instanceof TerminalPasteError) {
-        cancelAgentTurnTimer(targetTab.id, "paste-failed");
+        if (!duringTurn) cancelAgentTurnTimer(targetTab.id, "paste-failed");
         if (!scheduled) {
           const messageKey = error instanceof TerminalPasteError && error.message === "clipboard-format-unavailable"
             ? "terminal:sendFailedClipboardFormat"
@@ -14786,8 +14842,10 @@ export default function CodexFlowManagerUI() {
                   const stopWatching = tm.watchTerminalInput(id, () => { interrupted = true; });
                   /** 每步核对活动终端，避免异步按键落到其他会话。 */
                   const read = () => {
-                    if (interrupted || activeTabIdRef.current !== id || ptyByTabRef.current[id] !== pid
+                    if (interrupted || ptyByTabRef.current[id] !== pid
                       || agentTurnTimerByTabRef.current[id]?.status === "working") return null;
+                    // 已输入一半时仅等待原标签重新激活，不能向后台发送剩余按键。
+                    if (activeTabIdRef.current !== id) return revision === undefined ? null : undefined;
                     const status = provider === "codex" ? codexProgramByTabRef.current[id] : tm.readTerminalProgramStatus(id);
                     if (status?.state === "working" || status?.state === "blocked") return null;
                     const version = tm.getTerminalScreenRevision(id);
@@ -14803,7 +14861,12 @@ export default function CodexFlowManagerUI() {
                   };
                   pendingCommandSendByTabRef.current.add(id);
                   try {
-                    return await sendNativeModelCommand(provider, command, read, data => window.host.pty.write(pid, data), target);
+                    const sent = await sendNativeModelCommand(provider, command, read, data => {
+                      modelInputRevision.current.set(pid, revision);
+                      window.host.pty.write(pid, data);
+                    }, target);
+                    if (sent) modelInputRevision.current.delete(pid);
+                    return sent;
                   } finally {
                     stopWatching?.();
                     pendingCommandSendByTabRef.current.delete(id);

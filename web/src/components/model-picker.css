@@ -18,6 +18,21 @@
   background: color-mix(in srgb, currentColor 8%, transparent);
 }
 .cf-model-level { color: var(--cf-text-secondary); transition: color .2s; }
+.cf-model-waiting {
+  flex: none;
+  width: 5px;
+  height: 5px;
+  margin-left: 1px;
+  border-radius: 50%;
+  background: var(--cf-accent);
+}
+.cf-model-waiting:not([data-motion=off]) { animation: cf-model-breathe 1.6s ease-in-out infinite; }
+@keyframes cf-model-breathe { 50% { opacity: .3; } }
+.cf-model-failed, .cf-model-retry { font-size: 12px; }
+.cf-model-failed { color: #bc3d14; font-weight: 600; }
+.dark .cf-model-failed { color: #ff9472; }
+.cf-model-retry { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 7px 12px 0; }
+.cf-model-panel .cf-model-retry button { flex: none; padding-inline: 6px; color: var(--cf-accent); font-weight: 600; }
 .cf-model-panel {
   position: fixed;
   inset: auto;
@@ -286,7 +301,7 @@
 }
 @media (prefers-reduced-motion: reduce) {
   /* 弹层仍遵循系统偏好，轨道内的动效由基础体验中的平滑、轻快、关闭控制。 */
-  .cf-model-trigger, .cf-model-level, .cf-model-panel, .cf-model-header *, .cf-model-list, .cf-model-controls {
+  .cf-model-trigger, .cf-model-level, .cf-model-waiting, .cf-model-panel, .cf-model-header *, .cf-model-list, .cf-model-controls {
     animation: none !important;
     transition: none !important;
   }
