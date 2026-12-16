@@ -7,6 +7,7 @@ import { BrowserWindow } from "electron";
 import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getClaudeRootCandidatesFastAsync } from "../agentSessions/claude/discovery";
+import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const CLAUDE_HOOK_FILENAME = "codexflow_stop_notify.js";
@@ -14,7 +15,6 @@ const CLAUDE_HOOK_TIMEOUT_MS = 5000;
 const CLAUDE_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
 const CLAUDE_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const CLAUDE_NOTIFY_POLL_INTERVAL_MS = 1200;
-const CLAUDE_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 
 const CLAUDE_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
@@ -312,12 +312,13 @@ if (data.hook_event_name === "UserPromptSubmit" || data.hook_event_name === "Sto
 if (data.hook_event_name === "Notification" || data.hook_event_name === "PreToolUse") {
   const isQuestion = data.hook_event_name === "PreToolUse" && data.tool_name === "AskUserQuestion";
   const isPrompt = data.hook_event_name === "Notification" && /^(permission_prompt|elicitation_dialog)$/.test(data.notification_type || "");
-  if (isQuestion || isPrompt) {
+  if ((isQuestion || isPrompt) && !data.agent_id && !data.agent_type) {
+    const inputKind = isQuestion || data.notification_type === "elicitation_dialog" ? "question" : "approval";
     const questions = Array.isArray(data.tool_input?.questions) ? data.tool_input.questions : [];
     const preview = clip(stripControlChars(isQuestion
       ? questions.map((item) => String(item?.question || "")).filter(Boolean).join("\n") || "Claude needs your response."
       : String(data.message || "Claude needs your approval.")), 240);
-    appendNotifyLine({ ...buildNotifyPayload({ preview, sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "attention" });
+    appendNotifyLine({ ...buildNotifyPayload({ preview, sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "attention", inputKind });
   }
   try { process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true })); } catch {}
   process.exit(0);
@@ -339,7 +340,7 @@ const payload = collapsePreviewForOsc(preview) || "agent-turn-complete";
 const osc = ESC + "]9;" + payload + BEL;
 
 const notifyPayload = buildNotifyPayload({
-  preview,
+  preview: process.env.CF_LINK ? stripControlChars(previewSource) : preview,
   sessionId: typeof data.session_id === "string" ? data.session_id : "",
   cwd: typeof data.cwd === "string" ? data.cwd : "",
   transcriptPath,
@@ -587,6 +588,7 @@ export async function ensureAllClaudeNotifications(): Promise<void> {
 }
 
 type ClaudeNotifyEntry = {
+  inputKind?: "question" | "approval";
   notificationKind?: "attention" | "started" | "failed";
   v?: number;
   eventId?: string;
@@ -605,7 +607,6 @@ type ClaudeNotifySource = {
   isActive?: () => boolean;
   filePath: string;
   offset: number;
-  remainder: string;
 };
 
 const claudeNotifySources = new Map<string, ClaudeNotifySource>();
@@ -652,7 +653,7 @@ async function syncClaudeNotifySources(paths: string[], generation = claudeNotif
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== claudeNotifyBridgeGeneration) return;
-    if (isActive?.() !== false) claudeNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
+    if (isActive?.() !== false) claudeNotifySources.set(key, { filePath: p, offset, isActive });
     try { logClaudeNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -669,52 +670,6 @@ function parseClaudeNotifyLine(line: string): ClaudeNotifyEntry | null {
     return obj as ClaudeNotifyEntry;
   } catch {
     return null;
-  }
-}
-
-/**
- * 中文说明：从通知文件中读取新增内容并解析为事件列表。
- */
-async function readClaudeNotifyEntries(source: ClaudeNotifySource): Promise<ClaudeNotifyEntry[]> {
-  try {
-    const st = await fsp.stat(source.filePath);
-    if (!st || !st.isFile || !st.isFile()) return [];
-    const size = typeof st.size === "number" ? st.size : 0;
-    if (size < source.offset) {
-      source.offset = 0;
-      source.remainder = "";
-    }
-    if (size === source.offset) return [];
-
-    let start = source.offset;
-    let length = size - start;
-    if (length > CLAUDE_NOTIFY_READ_LIMIT_BYTES) {
-      start = Math.max(0, size - CLAUDE_NOTIFY_READ_LIMIT_BYTES);
-      length = size - start;
-      source.remainder = "";
-      logClaudeNotification(`notify tail read: path=${source.filePath} len=${length}`);
-    }
-
-    const fd = await fsp.open(source.filePath, "r");
-    const buf = Buffer.alloc(length);
-    let bytesRead = 0;
-    try {
-      const result = await fd.read(buf, 0, length, start);
-      bytesRead = result.bytesRead;
-    } finally { try { await fd.close(); } catch {} }
-    source.offset = start + bytesRead;
-
-    const text = source.remainder + buf.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    source.remainder = lines.pop() || "";
-    const out: ClaudeNotifyEntry[] = [];
-    for (const line of lines) {
-      const entry = parseClaudeNotifyLine(line);
-      if (entry) out.push(entry);
-    }
-    return out;
-  } catch {
-    return [];
   }
 }
 
@@ -738,6 +693,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
   if (providerId && providerId !== "claude") return;
   const payload: {
     notificationKind?: "attention" | "started" | "failed";
+    inputKind?: ClaudeNotifyEntry["inputKind"];
     providerId: "claude";
     tabId: string;
     envLabel: string;
@@ -755,7 +711,10 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
   };
-  if (entry.notificationKind === "attention") payload.notificationKind = "attention";
+  if (entry.notificationKind === "attention") {
+    payload.notificationKind = "attention";
+    if (entry.inputKind === "question" || entry.inputKind === "approval") payload.inputKind = entry.inputKind;
+  }
   if (entry.notificationKind === "started") payload.notificationKind = "started";
   if (entry.notificationKind === "failed") payload.notificationKind = "failed";
   if (typeof entry.previewEscapedWhitespace === "boolean")
@@ -782,7 +741,7 @@ async function pollClaudeNotifyFiles(): Promise<void> {
         claudeNotifySources.delete(key);
         continue;
       }
-      const entries = await readClaudeNotifyEntries(source);
+      const entries = await readNotifyEntries(source, parseClaudeNotifyLine);
       if (generation !== claudeNotifyBridgeGeneration) return;
       if (!entries.length) continue;
       for (const entry of entries) {

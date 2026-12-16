@@ -96,17 +96,17 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     const rows = [{ type: "gemini", content: "旧回答" }, { type: "user" }, { $rewindTo: "prompt" },
       { type: "error", content: "错误详情" }, { type: "info" }, { $set: { lastUpdated: 1 } }];
     for (const success of [false, true]) {
-      if (success) rows.push({ type: "user" }, { type: "gemini", content: "新回答" });
+      if (success) rows.push({ type: "user" }, { type: "gemini", content: "新回答".repeat(1000) });
       fs.writeFileSync(transcript, rows.map(row => JSON.stringify(row)).join("\n"), "utf8");
       const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_after_agent_notify.js")], {
         input: JSON.stringify({ hook_event_name: "AfterAgent", transcript_path: transcript, prompt_response: "[no response text]" }),
-        env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
+        env: { ...process.env, CF_LINK: "fixture", GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
       });
       expect(result.status).toBe(0);
     }
     const events = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8")
       .trim().split("\n").map(line => JSON.parse(line));
-    expect(events).toMatchObject([{ notificationKind: "failed", preview: "" }, { preview: "新回答" }]);
+    expect(events).toMatchObject([{ notificationKind: "failed", preview: "" }, { preview: "新回答".repeat(1000) }]);
     expect(events[1]).not.toHaveProperty("notificationKind");
   });
 
@@ -151,15 +151,20 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     const config = JSON.parse(first);
     expect(config.hooks.Notification[0]).toEqual(custom);
     expect(config.hooks.Notification[1].matcher).toBe("ToolPermission");
-    for (const notificationType of ["ToolPermission", "Other"]) {
+    for (const [notificationType, type] of [["ToolPermission", "ask_user"], ["ToolPermission", "exec"], ["Other", "ask_user"]]) {
       const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_after_agent_notify.js")], {
-        input: JSON.stringify({ hook_event_name: "Notification", notification_type: notificationType, message: "请选择环境", session_id: "session-example" }),
+        input: JSON.stringify({ hook_event_name: "Notification", notification_type: notificationType, message: "请求确认", session_id: "session-example",
+          details: { type, title: "请选择环境", command: "private-content" } }),
         env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
       });
       expect(result.status).toBe(0);
       expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
     }
-    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
-    expect(event).toMatchObject({ notificationKind: "attention", tabId: "tab-example", preview: "请选择环境", sessionId: "session-example" });
+    const lines = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim();
+    expect(lines).not.toContain("private-content");
+    expect(lines.split("\n").map(line => JSON.parse(line))).toMatchObject([
+      { notificationKind: "attention", inputKind: "question", tabId: "tab-example", preview: "请选择环境", sessionId: "session-example" },
+      { notificationKind: "attention", inputKind: "approval", preview: "请求确认" },
+    ]);
   });
 });

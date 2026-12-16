@@ -5,6 +5,7 @@ import { BrowserWindow } from "electron";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { getGrokRootCandidatesFastAsync } from "../agentSessions/grok/discovery";
+import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
@@ -15,7 +16,6 @@ const GROK_WSL_HOOK_FILENAME = "codexflow-notify.sh";
 const GROK_NOTIFY_DIRNAME = "codexflow";
 const GROK_NOTIFY_FILENAME = "after-agent-notify.jsonl";
 const GROK_NOTIFY_POLL_INTERVAL_MS = 1000;
-const GROK_NOTIFY_READ_LIMIT_BYTES = 256 * 1024;
 
 const GROK_WINDOWS_HOOK_SCRIPT = [
   "# SPDX-License-Identifier: Apache-2.0",
@@ -73,7 +73,6 @@ type GrokNotifySource = {
   isActive?: () => boolean;
   filePath: string;
   offset: number;
-  remainder: string;
 };
 
 type GrokHookEvent = {
@@ -269,7 +268,7 @@ async function syncNotifySources(paths: string[], generation: number, isActive?:
     if (notifySources.has(key) || isActive?.() === false) continue;
     const stat = await fsp.stat(filePath).catch(() => null);
     if (generation === notifyGeneration && isActive?.() !== false)
-      notifySources.set(key, { filePath, offset: Number(stat?.size || 0), remainder: "", isActive });
+      notifySources.set(key, { filePath, offset: Number(stat?.size || 0), isActive });
   }
 }
 
@@ -358,12 +357,10 @@ function parseNotifyLine(line: string): { tabId: string; envLabel: string; provi
 }
 
 /**
- * 清理通知预览中的不可见控制字符并限制长度。
+ * 清理通知正文中的不可见控制字符。
  */
 function normalizePreview(value: unknown): string {
-  const text = String(value || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ").trim();
-  const chars = Array.from(text);
-  return chars.length <= 1200 ? text : `${chars.slice(0, 1200).join("")}...`;
+  return String(value || "").replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, " ").trim();
 }
 
 /**
@@ -446,27 +443,8 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
  * 读取单个通知文件自上次 offset 之后的新增内容。
  */
 async function pollNotifySource(source: GrokNotifySource, generation: number): Promise<void> {
-  const stat = await fsp.stat(source.filePath).catch(() => null);
-  if (!stat?.isFile()) return;
-  if (stat.size < source.offset) {
-    source.offset = 0;
-    source.remainder = "";
-  }
-  if (stat.size <= source.offset) return;
-  const end = Math.min(stat.size, source.offset + GROK_NOTIFY_READ_LIMIT_BYTES);
-  const handle = await fsp.open(source.filePath, "r");
-  try {
-    const length = Math.max(0, end - source.offset);
-    const buffer = Buffer.alloc(length);
-    const read = await handle.read(buffer, 0, length, source.offset);
-    source.offset += read.bytesRead;
-    const text = source.remainder + buffer.subarray(0, read.bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    source.remainder = lines.pop() || "";
-    for (const line of lines) emitNotifyRecord(parseNotifyLine(line), source.filePath, generation);
-  } finally {
-    await handle.close().catch(() => {});
-  }
+  const entries = await readNotifyEntries(source, parseNotifyLine);
+  for (const entry of entries) emitNotifyRecord(entry, source.filePath, generation);
 }
 
 /**

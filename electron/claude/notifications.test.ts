@@ -103,6 +103,7 @@ describe("electron/claude/notifications（多行预览保真）", () => {
       { hook_event_name: "Notification", notification_type: "permission_prompt", message: "请确认命令" },
       { hook_event_name: "Notification", notification_type: "elicitation_dialog", message: "请补充信息" },
       { hook_event_name: "Notification", notification_type: "idle_prompt", message: "不应通知" },
+      { hook_event_name: "Notification", notification_type: "permission_prompt", agent_id: "child", message: "子任务" },
       { hook_event_name: "PreToolUse", tool_name: "Read" },
     ];
     for (const event of events) {
@@ -115,6 +116,7 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     }
     const eventsWritten = fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim().split("\n").map((line) => JSON.parse(line));
     expect(eventsWritten.map((event) => event.preview)).toEqual(["请选择环境", "请确认命令", "请补充信息"]);
+    expect(eventsWritten.map((event) => event.inputKind)).toEqual(["question", "approval", "question"]);
     expect(eventsWritten.every((event) => event.notificationKind === "attention" && event.tabId === "tab-example" && event.sessionId === "session-example")).toBe(true);
   });
 
@@ -161,15 +163,15 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     const mod = await loadClaudeNotificationsModule(root);
     await mod.ensureAllClaudeNotifications();
     const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
-      input: JSON.stringify({ hook_event_name: "Stop", stop_hook_active: true, session_id: "session-example", last_assistant_message: "检查完成。\n验证通过。", assistant_response: "旧兼容字段" }),
-      env: { ...process.env, CLAUDE_CODEXFLOW_TAB_ID: "tab-example" },
+      input: JSON.stringify({ hook_event_name: "Stop", stop_hook_active: true, session_id: "session-example", last_assistant_message: "检查完成。\n验证通过。".repeat(500), assistant_response: "旧兼容字段" }),
+      env: { ...process.env, CF_LINK: "fixture", CLAUDE_CODEXFLOW_TAB_ID: "tab-example" },
       encoding: "utf8",
       timeout: 5000,
     });
     expect(result.status).toBe(0);
     expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
     const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
-    expect(event).toMatchObject({ tabId: "tab-example", sessionId: "session-example", preview: "检查完成。\n验证通过。" });
+    expect(event).toMatchObject({ tabId: "tab-example", sessionId: "session-example", preview: "检查完成。\n验证通过。".repeat(500) });
   });
 
   it("读取已有 hook 脚本失败时不应改写 settings.json", async () => {

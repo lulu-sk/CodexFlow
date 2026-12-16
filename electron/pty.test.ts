@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import os from 'node:os';
 
 const settingsMock = vi.hoisted(() => ({
   terminalCapabilities: {
@@ -60,6 +61,19 @@ import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
 import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
 
 describe('PTYManager', () => {
+  it("本地 POSIX 联动会话在指定项目启动，普通终端不受影响", async () => {
+    const platform = vi.spyOn(os, "platform").mockReturnValue("linux");
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn).mockReset().mockImplementation(() => createPtyStub() as any);
+    try {
+      for (const controlled of [true, false]) {
+        const { id } = await manager.openWSLConsole({ winPath: "\\workspace\\demo", env: controlled ? { CF_LINK: "fixture" } : {} });
+        expect(spawn.mock.lastCall?.[2]?.cwd).toBe(controlled ? "/workspace/demo" : undefined);
+        manager.close(id);
+      }
+    } finally { platform.mockRestore(); }
+  });
+
   it("终端关闭后丢弃迟到的 Codex 能力探测结果", async () => {
     const manager = new PTYManager(() => []);
     vi.mocked(pty.spawn).mockReset().mockReturnValue(createPtyStub() as any);

@@ -298,7 +298,7 @@ export class PTYManager {
   private pausedPtyIds = new Set<string>();
   private getWindows: () => BrowserWindow[];
 
-  constructor(getWindows: () => BrowserWindow[]) {
+  constructor(getWindows: () => BrowserWindow[], private readonly onClosed?: (id: string) => void) {
     this.getWindows = getWindows;
   }
 
@@ -489,6 +489,7 @@ export class PTYManager {
     try { this.flushPtyData(key); } catch {}
     this.clearPendingWindowsStartup(key);
     this.sessions.delete(key);
+    this.onClosed?.(key);
     try { this.clearPendingPtyData(key); } catch {}
     try { this.backlogs.get(key)?.clear(); } catch {}
     this.backlogs.delete(key);
@@ -667,12 +668,14 @@ export class PTYManager {
       // 在非 Windows 环境使用本地 shell 便于开发调试
       const shell = process.env.SHELL || '/bin/bash';
       const args: string[] = [];
+      // 联动指定的项目路径经过宿主路径规范化，在本地 POSIX 终端还原分隔符。
+      const projectPath = winPath.replace(/\\/g, "/");
       selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
       proc = pty.spawn(shell, args, {
         name: 'xterm-256color',
         cols,
         rows,
-        cwd: undefined,
+        cwd: opts.env?.CF_LINK && projectPath.startsWith("/") ? projectPath : undefined,
         env
       });
     } else if (termMode === 'windows' || termMode === 'pwsh' || termMode === 'cmd') {
@@ -703,7 +706,7 @@ export class PTYManager {
       if (os.platform() === 'win32') {
         const blockedProxyKeys = new Set(TERMINAL_PROXY_ENV_KEYS.map((key) => key.toLowerCase()));
         const keys = [
-          ...Object.keys(opts.env || {}),
+          ...Object.keys(opts.env || {}).map(key => key === "CFCTL" ? "CFCTL/p" : key),
           ...capabilityEnvKeys,
         ].map((key) => String(key || "").trim())
           .filter(Boolean)
@@ -888,6 +891,7 @@ export class PTYManager {
     if (p) {
       try { p.kill(); } catch { /* noop */ }
       this.sessions.delete(id);
+      this.onClosed?.(id);
     }
     this.clearPendingWindowsStartup(id);
     // 中文说明：关闭时尽量把最后的 pending 输出发送出去，避免 UI 看到“少一截”。
@@ -941,6 +945,7 @@ export class PTYManager {
       try { p.kill(); } catch {}
       this.clearPendingWindowsStartup(id);
       this.sessions.delete(id);
+      this.onClosed?.(id);
       // 中文说明：同 close(id)，在全量清理时也尽量 flush 尾部输出。
       try { this.flushPtyData(id); } catch {}
       try { this.clearPendingPtyData(id); } catch {}

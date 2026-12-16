@@ -47,6 +47,7 @@
   "newTerminal": "新建终端",
   "newOptions": "更多新建选项",
   "renameTab": "重命名标签页",
+  "copyAgentReference": "复制会话引用",
   "inputPlaceholder": "输入消息（支持粘贴图片、@ 搜索文件、@/ 搜索文件夹、拖拽文件）。",
   "inputSendHint": {
     "ctrl_enter": "Ctrl+Enter 发送，Enter 换行。",

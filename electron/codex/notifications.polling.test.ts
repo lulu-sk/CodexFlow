@@ -42,6 +42,22 @@ async function appendCompletion(file: string, eventId: string): Promise<void> {
 }
 
 describe("Codex 通知来源独立轮询", () => {
+  it("长回复在汉字中间分次写入，只在完整换行后转发一次", async () => {
+    const { localFile, send, window } = await createBridge();
+    await startCodexNotificationBridge(() => window);
+    const preview = "第一段\n" + "正文🌸".repeat(16000) + "结尾";
+    const bytes = Buffer.from(JSON.stringify({ tabId: "tab-1", eventId: "long", preview }) + "\r\n");
+    const split = bytes.indexOf("结尾") + 1;
+    await fs.appendFile(localFile, bytes.subarray(0, split));
+    await __testing.pollCodexNotifyFiles();
+    expect(send).not.toHaveBeenCalled();
+    await fs.appendFile(localFile, bytes.subarray(split));
+    await __testing.pollCodexNotifyFiles();
+    await __testing.pollCodexNotifyFiles();
+    expect(send).toHaveBeenCalledOnce();
+    expect(send.mock.calls[0][1].preview).toBe(preview);
+  });
+
   it.each(["localFile", "remoteFile"] as const)("%s 的独立开始文件完整转发，完成文件继续兼容旧通知", async (source) => {
     const bridge = await createBridge();
     await startCodexNotificationBridge(() => bridge.window, bridge.wsl);

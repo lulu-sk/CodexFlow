@@ -11,7 +11,7 @@ export function MessageDialogHost() {
   const request = useSyncExternalStore(messageDialogs.subscribe, messageDialogs.current);
   const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
-  const action = useRef<HTMLButtonElement>(null);
+  const [checked, setChecked] = React.useState<number[]>([]);
   const open = !!request;
 
   useLayoutEffect(() => {
@@ -27,6 +27,7 @@ export function MessageDialogHost() {
   }, [open]);
 
   useLayoutEffect(() => {
+    setChecked([]);
     cancel.current?.focus({ preventScroll: true });
   }, [request]);
 
@@ -41,8 +42,9 @@ export function MessageDialogHost() {
           event.stopPropagation();
           if (event.key !== "Tab") return;
           event.preventDefault();
-          const next = event.target === cancel.current && action.current ? action : cancel;
-          next.current?.focus();
+          const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input, button"));
+          const index = items.indexOf(event.target as HTMLElement);
+          items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
         }}>
         <DialogTitle id={id} className="text-base font-semibold leading-6 [overflow-wrap:anywhere]">
           {title || t("notice")}
@@ -51,13 +53,20 @@ export function MessageDialogHost() {
           className="mt-2 max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">
           {message}
         </DialogDescription>}
+        {request.checks?.map(({ label }, index) => (
+          <label key={index} className="mt-3 flex cursor-pointer items-start gap-2 text-xs leading-5">
+            <input type="checkbox" className="mt-1 shrink-0" checked={checked.includes(index)}
+              onChange={event => setChecked(event.target.checked ? [...checked, index] : checked.filter(i => i !== index))} />
+            {label}
+          </label>
+        ))}
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button ref={cancel} data-cf-dialog-cancel="true" variant={confirmLabel ? "outline" : "default"}
             className="h-9 min-w-20" onClick={() => messageDialogs.finish(request, false)}>
             {confirmLabel ? t("cancel") : t("close")}
           </Button>
-          {confirmLabel && <Button ref={action} variant="danger" className="h-9 min-w-20 max-w-full truncate"
-            onClick={() => messageDialogs.finish(request, true)}>{confirmLabel}</Button>}
+          {confirmLabel && <Button variant="danger" className="h-9 min-w-20 max-w-full truncate"
+            onClick={() => messageDialogs.finish(request, true, checked)}>{confirmLabel}</Button>}
         </div>
       </DialogContent>
     </Dialog>

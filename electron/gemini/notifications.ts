@@ -7,6 +7,7 @@ import { BrowserWindow } from "electron";
 import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getGeminiRootCandidatesFastAsync } from "../agentSessions/gemini/discovery";
+import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const GEMINI_HOOK_FILENAME = "codexflow_after_agent_notify.js";
@@ -14,7 +15,6 @@ const GEMINI_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
 const GEMINI_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const GEMINI_HOOK_TIMEOUT_MS = 8000;
 const GEMINI_NOTIFY_POLL_INTERVAL_MS = 1200;
-const GEMINI_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 
 const GEMINI_HOOK_SCRIPT = String.raw`#!/usr/bin/env node
 // SPDX-License-Identifier: Apache-2.0
@@ -345,8 +345,11 @@ if (data.hook_event_name === "BeforeAgent") {
 }
 if (data.hook_event_name === "Notification") {
   if (data.notification_type === "ToolPermission") {
-    const preview = clip(stripControlChars(String(data.message || "Gemini needs your response or approval.")), 240);
-    appendNotifyLine({ ...buildNotifyPayload({ preview, sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "attention" });
+    // Gemini 将 ask_user 也放在 ToolPermission 中，只转发标题，不写出完整工具参数。
+    const inputKind = data.details?.type === "ask_user" ? "question" : "approval";
+    const title = inputKind === "question" && data.details?.title;
+    const preview = clip(stripControlChars(String(title || data.message || "Gemini needs your response or approval.")), 240);
+    appendNotifyLine({ ...buildNotifyPayload({ preview, sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind: "attention", inputKind });
   }
   try { process.stdout.write(JSON.stringify({ continue: true, suppressOutput: true })); } catch {}
   process.exit(0);
@@ -365,7 +368,7 @@ const payload = collapsePreviewForOsc(preview) || "agent-turn-complete";
 const osc = ESC + "]9;" + payload + BEL;
 
 const notifyPayload = buildNotifyPayload({
-  preview,
+  preview: process.env.CF_LINK ? stripControlChars(previewSource) : preview,
   sessionId: typeof data.session_id === "string" ? data.session_id : "",
   cwd: typeof data.cwd === "string" ? data.cwd : "",
   transcriptPath,
@@ -709,6 +712,7 @@ export async function ensureAllGeminiNotifications(): Promise<void> {
 }
 
 type GeminiNotifyEntry = {
+  inputKind?: "question" | "approval";
   notificationKind?: "attention" | "started" | "failed";
   v?: number;
   eventId?: string;
@@ -727,7 +731,6 @@ type GeminiNotifySource = {
   isActive?: () => boolean;
   filePath: string;
   offset: number;
-  remainder: string;
 };
 
 const geminiNotifySources = new Map<string, GeminiNotifySource>();
@@ -780,7 +783,7 @@ async function syncGeminiNotifySources(paths: string[], generation = geminiNotif
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== geminiNotifyBridgeGeneration) return;
-    if (isActive?.() !== false) geminiNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
+    if (isActive?.() !== false) geminiNotifySources.set(key, { filePath: p, offset, isActive });
     try { logGeminiNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -797,52 +800,6 @@ function parseGeminiNotifyLine(line: string): GeminiNotifyEntry | null {
     return obj as GeminiNotifyEntry;
   } catch {
     return null;
-  }
-}
-
-/**
- * 中文说明：从通知文件中读取新增内容并解析为事件列表。
- */
-async function readGeminiNotifyEntries(source: GeminiNotifySource): Promise<GeminiNotifyEntry[]> {
-  try {
-    const st = await fsp.stat(source.filePath);
-    if (!st || !st.isFile || !st.isFile()) return [];
-    const size = typeof st.size === "number" ? st.size : 0;
-    if (size < source.offset) {
-      source.offset = 0;
-      source.remainder = "";
-    }
-    if (size === source.offset) return [];
-
-    let start = source.offset;
-    let length = size - start;
-    if (length > GEMINI_NOTIFY_READ_LIMIT_BYTES) {
-      start = Math.max(0, size - GEMINI_NOTIFY_READ_LIMIT_BYTES);
-      length = size - start;
-      source.remainder = "";
-      logGeminiNotification(`notify tail read: path=${source.filePath} len=${length}`);
-    }
-
-    const fd = await fsp.open(source.filePath, "r");
-    const buf = Buffer.alloc(length);
-    let bytesRead = 0;
-    try {
-      const result = await fd.read(buf, 0, length, start);
-      bytesRead = result.bytesRead;
-    } finally { try { await fd.close(); } catch {} }
-    source.offset = start + bytesRead;
-
-    const text = source.remainder + buf.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    source.remainder = lines.pop() || "";
-    const out: GeminiNotifyEntry[] = [];
-    for (const line of lines) {
-      const entry = parseGeminiNotifyLine(line);
-      if (entry) out.push(entry);
-    }
-    return out;
-  } catch {
-    return [];
   }
 }
 
@@ -866,6 +823,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
   if (providerId && providerId !== "gemini") return;
   const payload: {
     notificationKind?: GeminiNotifyEntry["notificationKind"];
+    inputKind?: GeminiNotifyEntry["inputKind"];
     providerId: "gemini";
     tabId: string;
     envLabel: string;
@@ -883,7 +841,10 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
   };
-  if (entry.notificationKind === "attention") payload.notificationKind = "attention";
+  if (entry.notificationKind === "attention") {
+    payload.notificationKind = "attention";
+    payload.inputKind = entry.inputKind === "question" ? "question" : "approval";
+  }
   if (entry.notificationKind === "started") payload.notificationKind = "started";
   if (entry.notificationKind === "failed") payload.notificationKind = "failed";
   if (typeof entry.previewEscapedWhitespace === "boolean")
@@ -910,7 +871,7 @@ async function pollGeminiNotifyFiles(): Promise<void> {
         geminiNotifySources.delete(key);
         continue;
       }
-      const entries = await readGeminiNotifyEntries(source);
+      const entries = await readNotifyEntries(source, parseGeminiNotifyLine);
       if (generation !== geminiNotifyBridgeGeneration) return;
       if (!entries.length) continue;
       for (const entry of entries) {

@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import fs from "node:fs";
+import { createHash } from "node:crypto";
+import { createServer } from "node:net";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -17,6 +19,17 @@ import { applyWorktreePostSetupAsync, type WorktreePostSetupConfig } from "./wor
 import { buildNextWorktreeMeta, deleteWorktreeMeta, getWorktreeMeta, setWorktreeMeta, type WorktreeMeta } from "../stores/worktreeMetaStore";
 import type { BuiltInAgentProviderId } from "../providers/ids";
 import { isWindowsDirectoryInUseAsync } from "../windowsPathEnvironment";
+
+/** 所有实例按主工作区互斥分配目录编号，进程退出时由系统释放。 */
+export async function reserveWorktreePool(root: string): Promise<Disposable | undefined> {
+  const key = createHash("sha256").update(toFsPathKey(root)).digest("hex").slice(0, 32);
+  const address = process.platform === "win32" ? "\\\\.\\pipe\\cf-wt-" + key : path.join(os.tmpdir(), "cf-wt-" + key);
+  const lock = createServer(socket => socket.destroy());
+  return new Promise(resolve => {
+    lock.once("error", () => resolve(undefined));
+    lock.listen(address, () => resolve({ [Symbol.dispose]: () => lock.close() }));
+  });
+}
 
 export type GitWorktreeBranchInfo = {
   ok: boolean;
@@ -501,6 +514,8 @@ export async function createWorktreesAsync(req: CreateWorktreesRequest): Promise
     mainWorktree: toFsPathAbs(String(wtList[0]?.worktree || repoRoot).trim() || repoRoot) || toFsPathAbs(repoRoot),
   };
   const mainWorktreePath = String(worktreeSnapshot.mainWorktree || repoRoot).trim() || repoRoot;
+  using reservation = await reserveWorktreePool(mainWorktreePath);
+  if (!reservation) return { ok: false, error: "Worktree creation already running in another window or instance" };
   const baseRepoMainPath = pickRepoMainPathFromSnapshot({
     snapshot: worktreeSnapshot,
     branch: baseBranch,

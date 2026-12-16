@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: Apache-2.0
+import { BUILT_IN_AGENT_PROVIDER_IDS, type BuiltInAgentProviderId } from "../providers/ids";
+import { MODEL_ID } from "../providers/modelCatalog";
+
+export type AgentPlan = {
+  provider?: BuiltInAgentProviderId;
+  model?: string;
+  effort?: string;
+  task?: string;
+  reuse?: string;
+  remark?: string;
+};
+type Mode = "none" | "notify" | "reply";
+export type CompletionPlan = { onComplete?: Mode; onQuestion?: Mode; onApproval?: Mode; onError?: Mode; followUp?: string; continuous?: boolean };
+type TabTarget = { dir?: string; tabId?: string; index?: number; name?: string; windowId?: string };
+export type Answer = { requestId: string; decision?: "allow" | "deny"; choice?: number; answers?: (string | string[])[] };
+export type InputKind = "question" | "approval";
+export type SessionInfo = { startedAt?: number; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
+export type ControlAction =
+  | { op: "status" }
+  | { op: "models"; provider?: BuiltInAgentProviderId }
+  | { op: "tabs"; dir?: string }
+  | ({ op: "send"; text: string; timing?: "now" | "idle" } & TabTarget & CompletionPlan)
+  | ({ op: "watch" } & TabTarget & CompletionPlan)
+  | ({ op: "answer" } & Answer)
+  | { op: "cancel"; tabId: string }
+  | { op: "interrupt"; tabId: string }
+  | ({ op: "latest" } & TabTarget)
+  | { op: "rename"; tabId: string; name: string }
+  | { op: "close"; tabId: string }
+  | ({ op: "session"; target?: string; dir?: string; admin?: boolean; agent: AgentPlan } & CompletionPlan)
+  | { op: "terminal"; dir?: string; admin: true }
+  | { op: "workspace"; base?: string; branch?: string; items: (AgentPlan & CompletionPlan)[]; remarkBase?: string | boolean }
+  | { op: "delete" | "reset" | "merge"; target: string }
+  | { op: "build" | "run"; target?: string; command: string; cwd?: string; save?: boolean };
+export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
+export type ControlOffer = { id: string; ptyId: string };
+// 仅主进程能生成投递操作，命令行无法指定终端编号或伪造回执。
+export type Delivery = { op: "deliver"; mode: "send" | "notify" | "reply"; tabId?: string; text: string; label: string; followUp?: string; failed?: boolean;
+  event?: InputKind | "done" | "failed" | "interrupted" | "unsent"; requestId?: string; fromTabId?: string; activeTurn?: number };
+export type TerminalAction = { op: "respond"; startedAt: number; kind: InputKind; prompt: string; answer: Answer }
+  | { op: "editTab"; tabId: string; name?: string }
+  | { op: "stopTurn"; startedAt: number };
+export type ControlRequest = { action: ControlAction | Delivery | TerminalAction; child: boolean; approvedTabs?: string[] };
+export type WorkspaceAgent = { index: number; recipient: string; tabId: string; label: string };
+export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
+
+const help = {
+  help: "CodexFlow: session [provider], workspace [count] [provider], status, models, terminal (admin), tabs, rename, close, latest, send, watch, answer, cancel, interrupt, build, run, delete/reset/merge ID. help <command>. Options as JSON or UTF-8 stdin with <command> -.",
+  status: "status returns project IDs in this group. Only use those IDs. Omitted targets default to this session's project.",
+  models: "models [codex|claude|gemini|antigravity|grok] lists model IDs and effort levels.",
+  session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. Prompts follow AI control settings. Events: help watch.',
+  terminal: 'terminal {"admin":true,"dir":"optional absolute path or project name"} Opens an empty local Windows admin shell. Windows may prompt. For an agent use session with admin:true.',
+  tabs: 'tabs {"dir":"absolute path or exact project name"} Omit dir for current project. Index counts ALL visible tabs starting at 1 in each window. Only linked agents are listed. tabId is stable. input: codex-menu, gemini-menu (single choice only, approval alerts only), claude-hook, events-only or none. interrupt indicates support.',
+  send: 'send {"index":3,"text":"...","timing":"now"} Select by tabId, exact name or index. Optional dir, windowId. now submits corrections like Enter without cancelling: Codex can steer, Claude can read between tools, Gemini queues unless steering is enabled, Grok queues. submitted means input sent, not read. idle (default) waits for a separate turn. New event subscriptions (help watch) wait too. Keep existing replies by omitting events. Never resend queued or submitted messages. For long text pipe UTF-8 JSON to send - or session -.',
+  latest: 'latest {"tabId":"ID"} or dir + index or exact name. Last successful reply, null if unavailable. Separate from the active turn. No subscription required.',
+  rename: 'rename {"tabId":"ID","name":"New label"} changes a live tab label only.',
+  close: 'close {"tabId":"ID"} closes another live session. Active turns and drafts require review in the target window.',
+  watch: 'watch {"tabId":"ID"} or dir + index or exact name (optional windowId), also for send. One current or next main turn. Optional fields on watch/send/session/workspace items: onComplete, onQuestion, onApproval, onError, each none|notify (user)|reply (event data to caller when idle). Bare watch defaults to completion notification. Errors notify on completion watches by default. continuous:true spans turns until cancel, source failure/interruption, disconnect or disable. Continuous reply permission includes plain sends to this same agent. followUp is optional text for completion reply only. events-only forwards alerts without answers. Only live requestId prompts accept answers.',
+  answer: 'answer {"requestId":"ID","choice":2} for a numbered Codex or Gemini question, {"requestId":"ID","answers":["label",["A","B"]]} for Claude in question order (text or multiple labels), or {"requestId":"ID","decision":"allow"} (allow once or deny) for approval. Only the subscribed caller can use a live requestId once.',
+  cancel: 'cancel {"tabId":"ID"} removes your subscription and pending replies for this tab. Does not stop the task.',
+  interrupt: 'interrupt {"tabId":"ID"} requests interruption of the active turn. Does not close the tab.',
+  workspace: 'workspace [count] [provider] creates 1-8 worktrees with a tab each, e.g. workspace 2 claude. Defaults: one, current provider, current committed tip (no dirty edits). Options instead: {"base":"ID","branch":"local-branch","remarkBase":"name","items":[{"provider":"codex","model":"ID","effort":"high","task":"...","remark":"A","onComplete":"reply"},{"reuse":"ID"}]}. Use count instead of items for copies. Events: help watch. remarkBase: true numbers the base label, string sets prefix, false/omitted skips naming. reuse keeps branch and label.',
+  build: 'build or run {"command":"npm run build","cwd":".","target":"ID","save":true} Only command required. Default opens a draft. save:true saves only this action on this project. Never executes.',
+  delete: 'delete, reset or merge ID opens the native review dialog for a child worktree. User must confirm. Never report completion from this result.',
+};
+
+/** 拒绝未知字段，防止打错基底或模型时静默回退。 */
+function fields(value: unknown, allowed: string[]): Record<string, unknown> {
+  if (!value || Array.isArray(value) || typeof value !== "object" || Object.keys(value).some(k => !allowed.includes(k)))
+    throw new Error("Expected JSON object with fields: " + allowed.join(", "));
+  return value as Record<string, unknown>;
+}
+
+/** 标识符和操作参数使用有长度限制的单行文本。 */
+function str(value: unknown, key: string, limit = 160): string | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !value.trim() || value.length > limit || /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(value))
+    throw new Error("Invalid " + key + " (use a single line, max " + limit + ")");
+  return value.trim();
+}
+
+/** 消息保留多行和缩进，禁止注入终端按键或方向控制符。 */
+function message(value: unknown): string | undefined {
+  if (value === undefined) return;
+  if (typeof value !== "string" || !value.trim() || /\r(?!\n)|[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/.test(value))
+    throw new Error("Invalid message");
+  return value.replace(/\r\n/g, "\n");
+}
+
+/** 校验引擎枚举，不允许指定任意可执行文件。 */
+function provider(value: unknown): BuiltInAgentProviderId | undefined {
+  if (value === undefined) return;
+  const id = BUILT_IN_AGENT_PROVIDER_IDS.find(p => p === value);
+  if (!id) throw new Error("Unknown provider. Use " + BUILT_IN_AGENT_PROVIDER_IDS.join(", "));
+  return id;
+}
+
+const agentFields = ["provider", "model", "effort", "task"];
+/** 模型与强度的组合稍后再按目标引擎的实际目录校验。 */
+function agent(input: Record<string, unknown>): AgentPlan {
+  const model = str(input.model, "model");
+  const effort = str(input.effort, "effort");
+  if ((model && !MODEL_ID.test(model)) || (effort && !/^[a-z]{1,20}$/.test(effort))) throw new Error("Invalid model or effort");
+  const reuse = str(input.reuse, "reuse");
+  const remark = str(input.remark, "remark", 60);
+  if (reuse && remark) throw new Error("Cannot rename reused worktrees");
+  return { provider: provider(input.provider), model, effort, reuse, remark, task: message(input.task) };
+}
+
+const events = ["onComplete", "onQuestion", "onApproval", "onError"] as const;
+const eventFields = [...events, "followUp", "continuous"];
+/** 未指定事件时，普通发送和新建会话都不建立订阅。 */
+export function hasEvents(plan: CompletionPlan, mode?: Mode) {
+  return events.some(key => mode ? plan[key] === mode : !!plan[key] && plan[key] !== "none");
+}
+/** 只有空订阅沿用原先的完成通知。各类事件互不隐含代答权限。 */
+function completion(data: Record<string, unknown>, watch = false): CompletionPlan {
+  const plan: CompletionPlan = { onComplete: watch && !events.some(key => key in data) ? "notify" : "none" };
+  for (const key of events) {
+    const mode = data[key];
+    if (mode === undefined) continue;
+    if (mode !== "none" && mode !== "reply" && mode !== "notify") throw new Error("Invalid " + key);
+    plan[key] = mode;
+  }
+  if (data.continuous !== undefined && typeof data.continuous !== "boolean") throw new Error("Expected boolean continuous");
+  if ((watch || data.continuous) && !hasEvents(plan)) throw new Error("No events specified");
+  if (data.continuous) plan.continuous = true;
+  const followUp = message(data.followUp);
+  if (followUp && plan.onComplete !== "reply") throw new Error("followUp requires reply");
+  return { ...plan, followUp };
+}
+
+/** 只接受题目对应的数据，客户端无权指定按键、命令或授权范围。 */
+function parseAnswer(body: unknown): Answer {
+  const data = fields(body, ["requestId", "decision", "choice", "answers"]);
+  const requestId = str(data.requestId, "requestId");
+  if (!requestId || Object.keys(data).length !== 2) throw new Error("Expected requestId and one answer");
+  if (data.decision === "allow" || data.decision === "deny") return { requestId, decision: data.decision };
+  if (typeof data.choice === "number" && Number.isInteger(data.choice) && data.choice >= 1 && data.choice <= 9)
+    return { requestId, choice: data.choice };
+  if (!Array.isArray(data.answers) || !data.answers.length || data.answers.length > 8) throw new Error("Invalid answer");
+  const answers = data.answers.map(item => {
+    if (!Array.isArray(item)) return str(item, "answer", 2048)!;
+    if (!item.length || item.length > 16 || new Set(item).size !== item.length) throw new Error("Invalid choices");
+    return item.map(value => str(value, "choice", 512)!);
+  });
+  return { requestId, answers };
+}
+
+/** 命令只映射到固定的应用操作，不接受脚本或通用 IPC 方法名作为操作。 */
+export function parseControl(args: unknown): ControlAction | string {
+  if (!Array.isArray(args) || args.length > 3 || args.some(x => typeof x !== "string")) throw new Error("Invalid arguments");
+  const [op = "help", input, engine] = args as string[];
+  const counted = op === "workspace" && /^\d+$/.test(input);
+  const namedSession = op === "session" && engine !== undefined && /^[a-z]+$/i.test(input);
+  if (engine !== undefined && !counted && !namedSession) throw new Error("Invalid arguments");
+  if (op === "help" || op === "--help") {
+    const topic = input === "run" ? "build" : ["reset", "merge"].includes(input) ? "delete" : input;
+    return Object.prototype.hasOwnProperty.call(help, topic) ? help[topic as keyof typeof help] : help.help;
+  }
+  if (op === "status" && input === undefined) return { op };
+  if (op === "models") return { op, provider: provider(input) };
+  if (op === "delete" || op === "reset" || op === "merge") {
+    const target = str(input, "target");
+    if (!target) throw new Error("Missing target ID");
+    return { op, target };
+  }
+  // 短命令和完整参数共用同一套校验、授权与重试去重。
+  const body: unknown = namedSession ? JSON.parse(engine) : input === undefined ? {} : counted ? { count: Number(input), provider: engine?.toLowerCase() }
+    : (op === "session" || op === "workspace") && /^[a-z]+$/i.test(input) ? { provider: input.toLowerCase() }
+    : JSON.parse(input);
+  if (op === "answer") return { op, ...parseAnswer(body) };
+  if (op === "cancel" || op === "interrupt" || op === "close" || op === "rename") {
+    const data = fields(body, op === "rename" ? ["tabId", "name"] : ["tabId"]);
+    const tabId = str(data.tabId, "tabId");
+    if (!tabId) throw new Error("Missing tabId");
+    if (op === "rename") {
+      const name = str(data.name, "name", 80);
+      if (!name) throw new Error("Missing name");
+      return { op, tabId, name };
+    }
+    return { op, tabId };
+  }
+  if (op === "tabs" || op === "terminal") {
+    const data = fields(body, op === "tabs" ? ["dir"] : ["dir", "admin"]);
+    const dir = str(data.dir, "dir", 1024);
+    if (op === "tabs") return { op, dir };
+    if (data.admin !== true) throw new Error("Expected admin:true");
+    return { op, dir, admin: true };
+  }
+  if (op === "send" || op === "watch" || op === "latest") {
+    const data = fields(body, ["dir", "tabId", "index", "name", "windowId", ...(op === "latest" ? [] : eventFields), ...(op === "send" ? ["text", "timing"] : [])]);
+    const tabId = str(data.tabId, "tabId");
+    const name = str(data.name, "name");
+    const index = data.index;
+    if ([tabId, name, index].filter(item => item !== undefined).length !== 1 || (index !== undefined && (typeof index !== "number" || !Number.isSafeInteger(index) || index < 1)))
+      throw new Error("Specify tabId, exact name or a 1-based index");
+    const target = { tabId, name, index: index as number | undefined, dir: str(data.dir, "dir", 1024), windowId: str(data.windowId, "windowId") };
+    if (op === "latest") return { op, ...target };
+    if (op === "watch") return { op, ...target, ...completion(data, true) };
+    const text = message(data.text);
+    if (!text || /^\s*[/!]/.test(text)) throw new Error("Expected a message, not a command");
+    const timing = data.timing;
+    if (timing !== undefined && timing !== "now" && timing !== "idle") throw new Error("Expected timing now or idle");
+    return { op, ...target, text, timing: timing ?? "idle", ...completion(data) };
+  }
+  if (op === "session") {
+    const data = fields(body, [...agentFields, "target", "dir", "admin", ...eventFields]);
+    // 兼容模型把空会话简写与任务参数连用，两个引擎名不能冲突。
+    if (namedSession) {
+      if (data.provider !== undefined && data.provider !== input.toLowerCase()) throw new Error("Conflicting providers");
+      data.provider = input.toLowerCase();
+    }
+    if (data.admin !== undefined && typeof data.admin !== "boolean") throw new Error("Expected boolean admin");
+    if (data.dir !== undefined && data.target !== undefined) throw new Error("Use dir or target");
+    return { op, target: str(data.target, "target"), dir: str(data.dir, "dir", 1024), admin: data.admin, agent: agent(data), ...completion(data) };
+  }
+  if (op === "workspace") {
+    const data = fields(body, ["base", "branch", "items", "count", "remarkBase", ...agentFields, ...eventFields]);
+    const count = data.count === undefined ? 1 : data.count;
+    if (typeof count !== "number" || !Number.isInteger(count) || count < 1 || count > 8) throw new Error("Expected 1-8 worktrees");
+    if (data.items !== undefined && ["count", ...agentFields, ...eventFields].some(k => k in data)) throw new Error("Use items or count with agent options");
+    if (data.items !== undefined && (!Array.isArray(data.items) || !data.items.length || data.items.length > 8))
+      throw new Error("Expected 1-8 items");
+    const entries = Array.isArray(data.items)
+      ? data.items.map(x => fields(x, [...agentFields, ...eventFields, "reuse", "remark"]))
+      : Array.from({ length: count }, () => data);
+    const items = entries.map(item => ({ ...agent(item), ...completion(item) }));
+    const ids = items.filter(x => x.reuse).map(x => x.reuse);
+    if (new Set(ids).size !== ids.length) throw new Error("Duplicate reuse ID");
+    return { op, items, base: str(data.base, "base"), branch: str(data.branch, "branch", 512), remarkBase: typeof data.remarkBase === "boolean" ? data.remarkBase : str(data.remarkBase, "remarkBase", 60) };
+  }
+  if (op === "build" || op === "run") {
+    const data = fields(body, ["target", "command", "cwd", "save"]);
+    if (data.save !== undefined && typeof data.save !== "boolean") throw new Error("Expected boolean save");
+    const command = str(data.command, "command", 4096);
+    if (!command) throw new Error("Missing command");
+    return { op, command, target: str(data.target, "target"), cwd: str(data.cwd, "cwd", 1024), save: data.save };
+  }
+  throw new Error("Use help");
+}

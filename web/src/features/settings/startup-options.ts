@@ -9,7 +9,7 @@ import {
   normalizeCliCommandForCompare,
 } from "@/lib/providers/yolo";
 
-export type StartupOptionId = "claudeNonessentialTraffic" | "yolo" | "codexUltrafast";
+export type StartupOptionId = "claudeNonessentialTraffic" | "yolo" | "codexUltrafast" | "aiControl";
 export type StartupOptionValues = Partial<Record<StartupOptionId, boolean>>;
 export type StartupOptions = { values: StartupOptionValues; confirmed: Set<string>; applyYoloToExisting: boolean };
 
@@ -41,6 +41,8 @@ export function getStartupOptions(
     });
   }
   if (codexUltrafastAvailable && !confirmed.has("codexUltrafast")) values.codexUltrafast = false;
+  // 只在弹窗里预选，用户保存开启选择和确认记录后才允许联动。
+  if (!confirmed.has("aiControl")) values.aiControl = true;
   return { values, confirmed, applyYoloToExisting };
 }
 

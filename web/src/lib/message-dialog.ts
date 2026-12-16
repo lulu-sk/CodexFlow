@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 
 type Notice = { title?: string; message?: string };
-type Confirmation = Notice & { title: string; confirmLabel: string };
-type Request = Notice & { confirmLabel?: string; resolve?: (accepted: boolean) => void };
+type Confirmation = Notice & { title: string; confirmLabel: string; checks?: { label: string; onConfirm: () => void }[] };
+type Request = Partial<Confirmation> & { resolve?: (accepted: boolean) => void };
 
 const queue: Request[] = [];
 const listeners = new Set<() => void>();
@@ -34,9 +34,10 @@ export const messageDialogs = {
     return queue[0];
   },
   /** 旧按钮的重复事件不能替下一条消息作答。 */
-  finish(request: Request, accepted: boolean) {
+  finish(request: Request, accepted: boolean, checked: number[] = []) {
     if (queue[0] !== request) return;
     queue.shift();
+    if (accepted) for (const index of checked) request.checks?.[index]?.onConfirm();
     request.resolve?.(accepted);
     listeners.forEach((notify) => notify());
   },

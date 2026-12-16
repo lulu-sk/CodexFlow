@@ -7,7 +7,7 @@ const { contextBridge, ipcRenderer } = require('electron');
 import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
 type BuiltInSessionProviderId = import("./providers/engineRules").BuiltInSessionProviderId;
-type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string };
+type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" };
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
@@ -195,6 +195,30 @@ contextBridge.exposeInMainWorld('host', {
       ipcRenderer.on("update:state", listener);
       return () => ipcRenderer.removeListener("update:state", listener);
     },
+  },
+  aiControl: {
+    /** 其他窗口保存联动权限后，立即更新本窗口。 */
+    onAutoAllow(callback: (value: import("./aiControl/permissions").ControlAutoAllow) => void) {
+      const listener = (_: unknown, value: import("./aiControl/permissions").ControlAutoAllow) => callback(value);
+      ipcRenderer.on("aiControl.autoAllow", listener);
+      return () => ipcRenderer.removeListener("aiControl.autoAllow", listener);
+    },
+    /** 只公开领取和回报接口，终端授权始终留在主进程。 */
+    onOffer(callback: (offer: import("./aiControl/protocol").ControlOffer) => void) {
+      const listener = (_: unknown, offer: import("./aiControl/protocol").ControlOffer) => callback(offer);
+      ipcRenderer.on("aiControl.offer", listener);
+      return () => ipcRenderer.removeListener("aiControl.offer", listener);
+    },
+    needsHint: (ptyId: string) => ipcRenderer.invoke("aiControl.needsHint", ptyId),
+    /** 查询已授权终端的实际联动能力和主轮次。 */
+    sessionInfo: (ptyId: string) => ipcRenderer.invoke("aiControl.sessionInfo", ptyId),
+    /** 只上报主任务的轮次变化，不转发终端输出流。 */
+    signal: (ptyId: string, event: import("./aiControl/protocol").TurnSignal) => ipcRenderer.invoke("aiControl.signal", ptyId, event),
+    /** 仅允许领取批量请求的页面绑定刚启动的会话。 */
+    attach: (id: string, agent: import("./aiControl/protocol").WorkspaceAgent) => ipcRenderer.invoke("aiControl.attach", id, agent),
+    claim: (id: string) => ipcRenderer.invoke("aiControl.claim", id),
+    valid: (id: string) => ipcRenderer.invoke("aiControl.valid", id),
+    finish: (id: string, result: import("./aiControl/protocol").ControlResult) => ipcRenderer.invoke("aiControl.finish", id, result),
   },
   scheduledMessages: {
     /** 读取本次应用运行中的预约列表。 */
@@ -523,9 +547,9 @@ contextBridge.exposeInMainWorld('host', {
     get: async (dir: string) => {
       return await ipcRenderer.invoke("buildRun.get", { dir });
     },
-    /** 写入某目录的 Build/Run 配置（整包覆盖）。 */
-    set: async (dir: string, cfg: any) => {
-      return await ipcRenderer.invoke("buildRun.set", { dir, cfg });
+    /** 写入目录配置，指定动作时保留另一条命令。 */
+    set: async (dir: string, cfg: any, only?: "build" | "run") => {
+      return await ipcRenderer.invoke("buildRun.set", { dir, cfg, only });
     },
     /** 在外部终端执行 Build/Run（硬性：不走内置 PTY）。 */
     exec: async (args: any) => {

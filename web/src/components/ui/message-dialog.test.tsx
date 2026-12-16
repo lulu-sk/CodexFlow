@@ -43,6 +43,39 @@ it("嵌套提示按顺序显示，回车不误删，Esc 只取消顶层并恢复
   }
 });
 
+it("勾选后取消不授权，下一条默认不勾选，确认时只记住选中的操作", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  const remember = vi.fn();
+  const other = vi.fn();
+  const options = { title: "允许联动？", confirmLabel: "允许", checks: [
+    { label: "自动回传", onConfirm: remember }, { label: "代审批", onConfirm: other },
+  ] };
+  try {
+    await act(async () => root.render(<MessageDialogHost />));
+    await act(async () => { void confirmAction(options); void confirmAction(options); });
+    const first = document.querySelector<HTMLInputElement>('[role="alertdialog"] input')!;
+    await act(async () => first.click());
+    await act(async () => document.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
+    expect(remember).not.toHaveBeenCalled();
+    expect(first.checked).toBe(false);
+    expect(document.activeElement?.textContent).toBe("cancel");
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    expect(document.activeElement?.textContent).toBe("允许");
+    document.activeElement?.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", bubbles: true }));
+    expect(document.activeElement).toBe(first);
+    first.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab", shiftKey: true, bubbles: true }));
+    expect(document.activeElement?.textContent).toBe("允许");
+    await act(async () => first.click());
+    await act(async () => document.querySelector<HTMLButtonElement>('[role="alertdialog"] [data-cf-danger]')!.click());
+    expect(remember).toHaveBeenCalledOnce();
+    expect(other).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("删除暂存内容先收起列表，取消保留内容，明确确认后才删除", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const container = document.createElement("div");

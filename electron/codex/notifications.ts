@@ -6,13 +6,13 @@ import path from "node:path";
 import os from "node:os";
 import { BrowserWindow } from "electron";
 import { perfLogger } from "../log";
+import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 import { getCodexNotifyStateDecision, type CodexNotifyStateDecision, type CodexNotifyStateEntry } from "./notifyState";
 
 const CODEX_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
 const CODEX_START_NOTIFY_FILENAME = "codexflow_start_notify.jsonl";
 const CODEX_NOTIFY_POLL_INTERVAL_MS = 250;
-const CODEX_NOTIFY_READ_LIMIT_BYTES = 128 * 1024;
 const CODEX_SUBAGENT_DUPLICATE_WINDOW_MS = 8_000;
 const CODEX_RECENT_SUBAGENT_MAX = 32;
 
@@ -39,7 +39,6 @@ type CodexNotifyEntry = {
 type CodexNotifySource = {
   filePath: string;
   offset: number;
-  remainder: string;
   polling?: boolean;
   isActive?: () => boolean;
 };
@@ -104,7 +103,7 @@ async function addCodexNotifySources(paths: string[], generation: number, isActi
       if (st && st.isFile && st.isFile()) offset = typeof st.size === "number" ? st.size : 0;
     } catch {}
     if (generation !== codexNotifyBridgeGeneration || isActive?.() === false || codexNotifySources.has(key)) return;
-    codexNotifySources.set(key, { filePath: p, offset, remainder: "", isActive });
+    codexNotifySources.set(key, { filePath: p, offset, isActive });
     try { logCodexNotification(`notify source added path=${p} offset=${offset}`); } catch {}
   }));
 }
@@ -295,53 +294,6 @@ function buildCodexNotifyDispatch(entry: CodexNotifyEntry, now = Date.now(), sou
 }
 
 /**
- * 中文说明：从通知文件读取新增内容并解析为事件列表。
- */
-async function readCodexNotifyEntries(source: CodexNotifySource): Promise<CodexNotifyEntry[]> {
-  try {
-    const st = await fsp.stat(source.filePath);
-    if (!st || !st.isFile || !st.isFile() || source.isActive?.() === false) return [];
-    const size = typeof st.size === "number" ? st.size : 0;
-    if (size < source.offset) {
-      source.offset = 0;
-      source.remainder = "";
-    }
-    if (size === source.offset) return [];
-
-    let start = source.offset;
-    let length = size - start;
-    if (length > CODEX_NOTIFY_READ_LIMIT_BYTES) {
-      start = Math.max(0, size - CODEX_NOTIFY_READ_LIMIT_BYTES);
-      length = size - start;
-      source.remainder = "";
-      logCodexNotification(`notify tail read: path=${source.filePath} len=${length}`);
-    }
-
-    const fd = await fsp.open(source.filePath, "r");
-    const buf = Buffer.alloc(length);
-    let bytesRead = 0;
-    try {
-      if (source.isActive?.() === false) return [];
-      const result = await fd.read(buf, 0, length, start);
-      bytesRead = result.bytesRead;
-    } finally { try { await fd.close(); } catch {} }
-    source.offset = start + bytesRead;
-
-    const text = source.remainder + buf.subarray(0, bytesRead).toString("utf8");
-    const lines = text.split(/\r?\n/);
-    source.remainder = lines.pop() || "";
-    const out: CodexNotifyEntry[] = [];
-    for (const line of lines) {
-      const entry = parseCodexNotifyLine(line);
-      if (entry) out.push(entry);
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-/**
  * 中文说明：将 Codex 通知事件转发给渲染进程，并提示索引器抢先刷新最近历史。
  */
 function emitCodexNotify(entry: CodexNotifyEntry, sourcePath?: string): void {
@@ -379,7 +331,7 @@ async function pollCodexNotifySource(source: CodexNotifySource, generation: numb
   if (source.polling || generation !== codexNotifyBridgeGeneration || source.isActive?.() === false) return;
   source.polling = true;
   try {
-    const entries = await readCodexNotifyEntries(source);
+    const entries = await readNotifyEntries(source, parseCodexNotifyLine);
     const key = source.filePath.replace(/\\/g, "/").toLowerCase();
     if (generation !== codexNotifyBridgeGeneration || codexNotifySources.get(key) !== source) return;
     for (const entry of entries) {

@@ -1,10 +1,23 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
+import { createInstance } from "i18next";
+import ICU from "i18next-icu";
+import projects from "../locales/zh/projects.json";
+import settings from "../locales/zh/settings.json";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPasteError } from "./terminal-send";
+import { controlHint } from "../../../electron/aiControl/hint";
+import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
+import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
+import type { confirmAction } from "./message-dialog";
 import { agentPromptReady } from "./providers/model-terminal";
+import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
+import { isTabOwnedByWindow } from "./tab-window";
+import { isBuiltInAgentProviderId } from "./providers/ids";
+import { cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft } from "./build-run-config";
+import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
 import type { ScheduledMessage } from "@/types/host";
 
 /** 提取应用真实入口，避免用测试中的重写逻辑代替失败处理。 */
@@ -29,6 +42,485 @@ function readAppFunction(name: string): string {
 
 const sendSource = readAppFunction("modelSendState") + readAppFunction("sendCommand");
 
+const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl") + readAppFunction("applyControl");
+
+/** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
+function createControlHarness(t = (key: string) => key) {
+  const tab = { id: "agent", providerId: "codex", windowId: "main" };
+  const projects = [{ id: "source", winPath: "source" }, { id: "child", winPath: "child" }, { id: "other", winPath: "/other" }];
+  const other = ["terminal", "codex", "claude"].map((providerId, i) => ({ providerId, windowId: "other-window", id: "tab" + i }));
+  const valid = vi.fn(async () => true);
+  const add = vi.fn(async ({ winPath }) => ({ ok: true, project: { id: "added", winPath } }));
+  const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
+  const sessionInfo = vi.fn(async (id: string): Promise<{ input: string; interrupt: boolean } | undefined> => ({ input: id === "third" ? "claude-hook" : "codex-menu", interrupt: true }));
+  const aiControlAutoAllow = controlAutoAllow();
+  const update = vi.fn(async (patch: { aiControlAutoAllow: ControlAutoAllow }) => {
+    Object.assign(aiControlAutoAllow, patch.aiControlAutoAllow);
+    return { aiControlAutoAllow };
+  });
+  (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
+  const deps = {
+    aiControlAutoAllow, controlReviews,
+    isTabOwnedByWindow, isBuiltInAgentProviderId, controlProject, resolveControlPlan, cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft, hasEvents,
+    editingTabIdRef: { current: null as string | null }, closeWorkingTabConfirm: { open: false }, renameTab: vi.fn(), closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(),
+    tabsByProject: { source: [tab], other },
+    persistBuildRunConfig: vi.fn(async () => true),
+    controlDirectory, controlTabs, findControlProject, resolveControlTab, agentPromptReady, canElevate: () => true, upsertProjectInList: vi.fn(),
+    currentWindowId: "main", projectsRef: { current: projects }, tabsByProjectRef: { current: { source: [tab], other } },
+    ptyByTabRef: { current: { agent: "pty", tab1: "second", tab2: "third", created: "new" } }, tabExecEnvByTabRef: { current: {} }, modelSessions: { current: new Map() },
+    getProviderEnv: () => ({ terminal: "pwsh" }), buildProviderBaseStartupCmd: (id: string) => id,
+    resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: () => ["child"],
+    buildRunDialog: {}, worktreeDeleteDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
+    resolveEffectiveBuildRunCommand: async () => ({ parentProjectId: "source", effective: { commandText: "previous" } }),
+    setBuildRunDialog: vi.fn(), openWorktreeDeleteDialog: vi.fn(async () => true), openWorktreeRecycleDialog: vi.fn(async () => true),
+    unhideProject: vi.fn(), startProviderInstanceInProject: vi.fn(async () => ({ ok: true, tabId: "created" })),
+    openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "empty" })), focusTabFromNotification: vi.fn(),
+    sendCommand: vi.fn(async () => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
+    modelSendState: vi.fn(), waitingForModel: { current: new Set() },
+    agentTurnTimerByTabRef: { current: {} as Record<string, { status: string; startedAt?: number }> },
+    menuAnswerKey, codexInput, geminiInput, captureControlInput: vi.fn(), codexProgramByTabRef: { current: {} as Record<string, unknown> },
+    /** 单次读取真实输入框判定逻辑，不在测试中等待界面重绘。 */
+    async *modelResponseChecks() { yield; },
+    tm: { watchTerminalInput: vi.fn(), isPtyBound: () => true, readTerminalProgramStatus: vi.fn(), hasPendingTerminalOutput: () => false,
+      isPtyResizeReplayWindowActive: () => false, readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 })) },
+    createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), resolveWorktreePostSetupOwnerProject: vi.fn(),
+    confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => p.id, t,
+  };
+  const apply = new Function(...Object.keys(deps), controlSource + "\nreturn applyControl;")(...Object.values(deps));
+  const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[]) => apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs });
+  const deliver = new Function(...Object.keys(deps), controlSource + "\nreturn deliverControl;")(...Object.values(deps));
+  return { deps, run, tab, valid, add, pathExists, sessionInfo, deliver, update };
+}
+
+describe("应用内联动入口", () => {
+  afterEach(() => { delete (window as any).host; });
+
+  it("按题面和轮次校验，确认期间人工答过、切题和无效选项不写入", async () => {
+    const { run, deps } = createControlHarness();
+    const write = vi.fn();
+    (window as any).host.pty = { write };
+    deps.agentTurnTimerByTabRef.current.agent = { status: "working", startedAt: 1 };
+    deps.codexProgramByTabRef.current.agent = { state: "blocked", kind: "question", app: "codex", id: "" };
+    const lines = ["Question 1/1 (1 unanswered)", "选哪个？", "› 1. A", "  2. B", "tab to add notes | enter to submit answer | esc to interrupt"];
+    const action = { op: "respond", startedAt: 1, kind: "question", prompt: lines.join("\n"), answer: { requestId: "id", choice: 2 } } as const;
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines, cursorAbsY: 4, startAbsY: 0 });
+    await expect(run({ ...action, startedAt: 2 })).rejects.toThrow("Turn changed");
+    await expect(run({ ...action, answer: { requestId: "id", choice: 3 } })).rejects.toThrow("Answer");
+    deps.tm.watchTerminalInput.mockImplementationOnce((_, interrupt) => { interrupt(); });
+    await expect(run(action)).rejects.toThrow("Terminal not ready");
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(write).toHaveBeenCalledWith("pty", "2");
+    lines[1] = "下一题";
+    await expect(run(action)).rejects.toThrow("Prompt changed");
+    deps.codexProgramByTabRef.current.agent = { state: "working", app: "codex" };
+    await expect(run(action)).rejects.toThrow("Prompt changed");
+    expect(write).toHaveBeenCalledOnce();
+    await expect(run({ op: "stopTurn", startedAt: 1 })).resolves.toMatchObject({ ok: true });
+    expect(write).toHaveBeenLastCalledWith("pty", "\x1b");
+  });
+
+  it("Gemini 只选完整单选页已有编号，转入多选或菜单消失后不发送", async () => {
+    const { run, deps, tab } = createControlHarness();
+    tab.providerId = "gemini";
+    const write = vi.fn();
+    (window as any).host.pty = { write };
+    deps.agentTurnTimerByTabRef.current.agent = { status: "working", startedAt: 1 };
+    const lines = ["╭────╮", "│ Answer Questions │", "│ 环境？ │", "│ ● 1.  A │", "│   2.  B │",
+      "│   3.  Enter a custom value │", "│ Enter to select · ↑/↓ to navigate · Esc to cancel │", "╰────╯"];
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines, cursorAbsY: 7, startAbsY: 0 });
+    const action = { op: "respond", startedAt: 1, kind: "question", prompt: "环境？\n1. A\n2. B", answer: { requestId: "q", choice: 2 } } as const;
+    await expect(run({ ...action, answer: { requestId: "q", choice: 3 } })).rejects.toThrow("Answer");
+    await expect(run(action)).resolves.toMatchObject({ state: "submitted" });
+    expect(write).toHaveBeenCalledWith("pty", "2");
+    expect(geminiInput([...lines, "切回输入框"])).toBeUndefined();
+    expect(geminiInput(lines.slice(1))).toBeUndefined();
+    lines[2] = "│ 另一题 │";
+    await expect(run(action)).rejects.toThrow("Prompt changed");
+    lines[2] = "│ (Select all that apply) │";
+    await expect(run(action)).rejects.toThrow("Prompt changed");
+    expect(write).toHaveBeenCalledOnce();
+  });
+
+  it("仅完整命令授权页可以单次允许或拒绝，不能把永久放权选项当回答", () => {
+    const status = { app: "codex", state: "blocked", id: "", kind: "permission", receivedAt: 1, message: "" } as const;
+    const lines = ["Would you like to run the following command?", "  $ echo ok", "› 1. Yes, proceed (y)",
+      "  2. Yes, and don't ask again (p)", "  3. No, and tell Codex what to do differently (esc)", "Press enter to confirm or esc to cancel"];
+    const input = codexInput(status, lines)!;
+    expect(menuAnswerKey(input.kind, input.prompt, { requestId: "test", choice: 2 })).toBeUndefined();
+    expect(menuAnswerKey(input.kind, input.prompt, { requestId: "test", decision: "allow" })).toBe("y");
+    expect(menuAnswerKey(input.kind, input.prompt, { requestId: "test", decision: "deny" })).toBe("\x1b");
+    expect(codexInput({ ...status, kind: "auth" }, lines)).toBeUndefined();
+    expect(codexInput(status, lines.slice(1))).toBeUndefined();
+    expect(codexInput(status, [...lines, "PS >"])).toBeUndefined();
+  });
+
+  it("Windows Claude 的光标可能在页脚，只接受有双边框和原生页脚的空输入框", () => {
+    const lines = ["──────────", "> ", "──────────", "  ⏸ manual mode on · ? for shortcuts · ← for agents"];
+    const screen = { lines, cursorAbsY: 3, startAbsY: 0 };
+    expect(agentPromptReady(screen, "claude")).toBe(true);
+    lines[1] = "> 未发的内容";
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+    lines[1] = ">";
+    lines[3] = "manual mode on · esc to interrupt";
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+    lines[3] = ">";
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+  });
+
+  it("新会话延迟登记时整段提交一次，换绑后不投递", async () => {
+    const { deps, deliver, valid } = createControlHarness();
+    const action = { op: "deliver", mode: "send", tabId: "created", label: "", text: "第一行\n" + "长文".repeat(3000) };
+    valid.mockImplementationOnce(async () => {
+      deps.tabsByProjectRef.current.source.push({ id: "created", providerId: "codex", windowId: "main" });
+      return true;
+    });
+    expect(await deliver("new", action, valid, true)).toMatchObject({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: "created" }), true);
+    deps.ptyByTabRef.current.created = "replacement";
+    expect(await deliver("new", action, valid, true)).toMatchObject({ ok: false });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it("转述原文不附加内容，普通回信不携带内部编号", async () => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { projects } } });
+    const { run, deps } = createControlHarness(language.t.bind(language));
+    await run({ op: "deliver", mode: "send", tabId: "agent", label: "", text: "BACC" });
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "BACC" }), true);
+    await run({ op: "deliver", mode: "reply", event: "done", fromTabId: "private-id", label: "示例", text: "海边拾光" });
+    expect(deps.sendCommand).toHaveBeenLastCalledWith(expect.objectContaining({ text: "海边拾光" }), true);
+    for (const text of ["", "  /exit", "\n!命令"]) {
+      expect(await run({ op: "deliver", mode: "reply", event: "done", label: "示例", text })).toMatchObject({ ok: false });
+    }
+    expect(deps.sendCommand).toHaveBeenCalledTimes(2);
+  });
+
+  it("代答时保留请求编号和完整题面，未明确附带指令时不安排下一步", async () => {
+    const { run, deps } = createControlHarness();
+    const event = { event: "question", tabId: "target", from: "示例", requestId: "prompt", preview: "目标？\n1. 示例" };
+    const result = await run({ op: "deliver", mode: "reply", event: "question", fromTabId: event.tabId, label: event.from,
+      requestId: event.requestId, text: event.preview });
+    expect(result.ok).toBe(true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "projects:aiControlEvent " + JSON.stringify(event) }), true);
+  });
+
+  it.each([
+    ["codex", ["──────", "› Build anything", "──────"], 1],
+    ["claude", ["──────", "❯", "──────", "? for shortcuts"], 1],
+    ["gemini", ["▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀", "sandbox /model"], 1],
+    ["grok", ["╭──────╮", "│ ❯  │", "╰── Demo (low) ──╯"], 1],
+    ["antigravity", ["──────", ">", "──────", "? for shortcuts  Gemini"], 1],
+  ] as const)("%s 作为来源只向空闲输入框回传，拒绝草稿和退出后的命令行", async (provider, lines, row) => {
+    const { deps, run, tab } = createControlHarness();
+    tab.providerId = provider;
+    const event = { op: "deliver", mode: "reply", event: "done", label: "审查", text: "已完成" } as const;
+    const screen = { lines: [...lines] as string[], startAbsY: 0, cursorAbsY: row };
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue(screen);
+    expect(await run(event)).toMatchObject({ ok: true });
+    screen.lines[row] = "草稿";
+    expect(await run(event)).toMatchObject({ ok: false });
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ ...screen, lines: [...lines, "PS >"], cursorAbsY: lines.length });
+    expect(await run(event)).toMatchObject({ ok: false });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["codex", ["Working (esc to interrupt)", "──────", "› Build anything", "──────"]],
+    ["claude", ["", "──────", "❯", "──────", "shift+tab to cycle · esc to interrupt"]],
+    ["gemini", ["(esc to cancel, 5s)", "▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀", "sandbox /model"]],
+    ["grok", ["esc to stop", "╭──────╮", "│ ❯  │", "╰── Demo (low) ──╯"]],
+  ] as const)("%s 只在原轮次允许补充，菜单、草稿、换轮和自动回传不插话", async (provider, lines) => {
+    const { deps, run, tab } = createControlHarness();
+    tab.providerId = provider;
+    const screen = { lines: [...lines] as string[], startAbsY: 0, cursorAbsY: 2 };
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue(screen);
+    deps.tm.readTerminalProgramStatus.mockReturnValue({ state: "working" });
+    deps.codexProgramByTabRef.current.agent = { state: "working" };
+    deps.agentTurnTimerByTabRef.current.agent = { status: "working", startedAt: 7 };
+    const message = { op: "deliver", mode: "send", label: "", text: "换成鲸鱼", activeTurn: 7 } as const;
+    expect(agentPromptReady(screen, provider)).toBe(false);
+    expect(await run(message)).toMatchObject({ ok: true });
+    expect(await run({ ...message, activeTurn: 6 })).toMatchObject({ ok: false, deferred: true });
+    expect(await run({ ...message, mode: "reply", event: "done" })).toMatchObject({ ok: false });
+    screen.lines.push("Enter to confirm");
+    expect(await run(message)).toMatchObject({ ok: false, deferred: true });
+    screen.lines.pop();
+    screen.lines[2] += " 草稿";
+    expect(await run(message)).toMatchObject({ ok: false });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it("仅提醒的会话在确认前说明能力，拒绝不支持的中断和已撤权终端", async () => {
+    const { deps, run, sessionInfo } = createControlHarness();
+    sessionInfo.mockResolvedValue({ input: "events-only", interrupt: false });
+    await run({ op: "watch", tabId: "tab2", onQuestion: "reply", onApproval: "reply" });
+    expect(deps.confirmAction).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("projects:aiControlQuestionEvent") }));
+    await expect(run({ op: "interrupt", tabId: "tab2" })).rejects.toThrow("unsupported");
+    sessionInfo.mockResolvedValueOnce(undefined);
+    expect((await run({ op: "tabs", dir: "other" })).tabs).toMatchObject([{ index: 3, input: "events-only", interrupt: false }]);
+    expect(deps.confirmAction).toHaveBeenCalledOnce();
+  });
+
+  it("按显示顺序选择第三个标签，确认期间重排不改目标，终端被替换则拒发", async () => {
+    const { deps, run } = createControlHarness();
+    deps.aiControlAutoAllow.crossMessage = false;
+    expect((await run({ op: "tabs", dir: "other" })).tabs).toMatchObject([{ index: 2 }, { index: 3, provider: "claude" }]);
+    const action = { op: "send", dir: "/other", index: 3, text: "核对", onComplete: "reply" } as const;
+    await expect(run(action)).resolves.toMatchObject({ ok: false });
+    deps.confirmAction.mockImplementationOnce(async () => { deps.tabsByProjectRef.current.other.reverse(); return true; });
+    await expect(run(action)).resolves.toMatchObject({ ok: true, recipient: "third", tabId: "tab2" });
+    deps.confirmAction.mockImplementationOnce(async () => { deps.ptyByTabRef.current.tab2 = "replacement"; return true; });
+    await expect(run({ op: "watch", tabId: "tab2" })).rejects.toThrow("Session ended");
+  });
+
+  it("在已存在的任意目录确认后添加项目，传入首条任务并绑定新终端", async () => {
+    const { deps, run, add, pathExists } = createControlHarness();
+    const action = { op: "session", dir: "/workspace/example", agent: { task: "核对" }, onComplete: "reply" } as const;
+    await expect(run(action)).resolves.toMatchObject({ ok: false });
+    expect(pathExists).not.toHaveBeenCalled();
+    deps.confirmAction.mockResolvedValue(true);
+    pathExists.mockResolvedValueOnce({ ok: true, isDirectory: false });
+    await expect(run(action)).rejects.toThrow("Directory");
+    expect(add).not.toHaveBeenCalled();
+    await expect(run(action)).resolves.toMatchObject({ ok: true, recipient: "new", tabId: "created" });
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "added", winPath: action.dir }, prompt: "核对" }));
+    expect(deps.upsertProjectInList).toHaveBeenCalledOnce();
+  });
+
+  it("管理员空终端不带启动指令，管理员会话强制本地环境并显示确认", async () => {
+    const { deps, run } = createControlHarness();
+    await expect(run({ op: "terminal", admin: true })).resolves.toMatchObject({ ok: false });
+    expect(deps.openProviderConsoleInProject).not.toHaveBeenCalled();
+    deps.confirmAction.mockResolvedValue(true);
+    await run({ op: "terminal", admin: true });
+    expect(deps.openProviderConsoleInProject).toHaveBeenCalledWith(expect.objectContaining({ providerId: "terminal", admin: true, startupCmd: "" }));
+    expect(deps.focusTabFromNotification).toHaveBeenCalledWith("empty", false);
+    await run({ op: "session", dir: "other", admin: true, agent: { task: "检查" } });
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ admin: true, envOverride: { terminal: "windows", distro: "" }, prompt: "检查" }));
+    expect(deps.confirmAction).toHaveBeenCalledTimes(3);
+  });
+
+  it("投递须有空白代理输入框，普通命令行、草稿、忙碌、审批均不回车", async () => {
+    const { deps, run } = createControlHarness();
+    const message = { op: "deliver", mode: "send", tabId: "agent", label: "", text: "核对" } as const;
+    await expect(run(message)).resolves.toMatchObject({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "核对", ptyId: "pty" }), true);
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValueOnce({ lines: ["PS >"], cursorAbsY: 0, startAbsY: 0 });
+    await expect(run(message)).resolves.toMatchObject({ ok: false });
+    deps.codexProgramByTabRef.current.agent = { state: "blocked" };
+    await expect(run(message)).resolves.toMatchObject({ ok: false });
+    delete deps.codexProgramByTabRef.current.agent;
+    deps.hasPendingPromptInputForTab.mockReturnValueOnce(true);
+    await expect(run({ ...message, mode: "reply" })).resolves.toMatchObject({ ok: false });
+    deps.agentTurnTimerByTabRef.current.agent = { status: "working" };
+    await expect(run(message)).resolves.toMatchObject({ ok: false });
+    await expect(run({ ...message, mode: "notify" })).resolves.toMatchObject({ ok: true });
+    expect(deps.showNotice).toHaveBeenCalledTimes(2);
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it("绑定来源终端，拒绝跨项目组操作、已移动的标签及确认期间失效的会话", async () => {
+    const { deps, run, tab, valid } = createControlHarness();
+    await expect(run({ op: "session", target: "other", agent: {} })).rejects.toThrow("Unknown project");
+    await run({ op: "session", agent: {} });
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "source", winPath: "source" } }));
+    await expect(run({ op: "session", agent: {} }, true)).resolves.toMatchObject({ ok: false });
+    valid.mockResolvedValue(false);
+    await expect(run({ op: "session", agent: {} })).rejects.toThrow("Session ended");
+    tab.windowId = "detached";
+    await expect(run({ op: "status" })).rejects.toThrow("Session moved");
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledTimes(1);
+  });
+
+  it("省略目录、当前绝对路径和同组项目均直接启动，按回执识别引擎，不探测当前目录", async () => {
+    const { run, deps, pathExists } = createControlHarness();
+    deps.projectsRef.current[0].winPath = "/workspace/example";
+    const action = { op: "session", agent: { provider: "claude" } } as const;
+    for (const dir of [undefined, "/workspace/example/", "source"]) {
+      await expect(run({ ...action, dir })).resolves.toMatchObject({ ok: true, tabId: "created", state: "opened", provider: "claude", project: "source" });
+    }
+    expect(pathExists).not.toHaveBeenCalled();
+    await expect(run({ ...action, target: "child" })).resolves.toMatchObject({ project: "child" });
+    await expect(run({ ...action, dir: "child", agent: { task: "检查" }, onComplete: "reply" })).resolves.toMatchObject({ recipient: "new" });
+    await expect(run({ ...action, onComplete: "notify" })).resolves.toMatchObject({ recipient: "new" });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+  });
+
+  it("默认允许跨项目交流、持续回传和代答，追加代审批时只询问代审批", async () => {
+    const { run, deps } = createControlHarness();
+    const plan = { onComplete: "reply", continuous: true, onQuestion: "reply" } as const;
+    await expect(run({ op: "session", agent: { task: "写个故事" }, ...plan })).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "send", tabId: "tab2", text: "帮我看看结尾", ...plan })).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "watch", tabId: "tab2", ...plan })).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    await expect(run({ op: "watch", tabId: "tab2", ...plan, onApproval: "reply" })).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toHaveLength(1);
+  });
+
+  it("跨组创建、原生命令、代审批、单独读取回复和初始化命令仍须确认，拒绝时不启动", async () => {
+    const { run, deps } = createControlHarness();
+    const action = { op: "session", agent: { task: "检查" } } as const;
+    for (const options of [{ dir: "/other" }, { agent: { task: "!command" } }, { onApproval: "reply" },
+      { onComplete: "reply", agent: {} }, { onComplete: "reply", followUp: "继续" }] as const)
+      await expect(run({ ...action, ...options })).resolves.toMatchObject({ ok: false });
+    const workspace: ControlAction = { op: "workspace", items: [{}] };
+    await expect(run(workspace, true)).resolves.toMatchObject({ ok: false });
+    deps.resolveWorktreePostSetupOwnerProject.mockReturnValue({ worktreePostSetup: { command: "setup" } });
+    await expect(run(workspace)).resolves.toMatchObject({ ok: false });
+    expect(deps.startProviderInstanceInProject).not.toHaveBeenCalled();
+    expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+  });
+
+  it("同时请求回传和代审批时只记住回传，其他权限继续询问，改回手动后重新询问", async () => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { projects, settings } } });
+    const { run, deps, update } = createControlHarness(language.t.bind(language));
+    deps.aiControlAutoAllow.continuous = false;
+    const action = { op: "session", agent: { task: "写个故事" }, onComplete: "reply", continuous: true } as const;
+    deps.confirmAction.mockImplementationOnce(async ({ checks }) => {
+      expect(checks?.map(c => c.label)).toEqual([expect.stringContaining("持续回传"), expect.stringContaining("允许或拒绝")]);
+      checks![0].onConfirm();
+      return true;
+    });
+    await expect(run({ ...action, onApproval: "reply" })).resolves.toMatchObject({ ok: true });
+    expect(update).toHaveBeenCalledWith({ aiControlAutoAllow: { continuous: true } });
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).toHaveBeenCalledOnce();
+    await expect(run({ ...action, onApproval: "reply" })).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.calls[1][0].checks).toHaveLength(1);
+    deps.aiControlAutoAllow.continuous = false;
+    await expect(run(action)).resolves.toMatchObject({ ok: false });
+    expect(update).toHaveBeenCalledOnce();
+  });
+
+  it("只同意本次不保存，过期或换目标不记住，设置写入失败仍只允许本次", async () => {
+    const { run, deps, update } = createControlHarness();
+    deps.aiControlAutoAllow.crossMessage = false;
+    const action = { op: "send", tabId: "tab2", text: "帮我看看" } as const;
+    deps.confirmAction.mockResolvedValueOnce(true);
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(update).not.toHaveBeenCalled();
+    deps.confirmAction.mockImplementationOnce(async ({ checks }) => {
+      checks![0].onConfirm();
+      deps.ptyByTabRef.current.tab2 = "replacement";
+      return true;
+    });
+    await expect(run(action)).rejects.toThrow("Session ended");
+    expect(update).not.toHaveBeenCalled();
+    deps.confirmAction.mockImplementationOnce(async ({ checks }) => { checks![0].onConfirm(); return true; });
+    update.mockRejectedValueOnce(new Error("unavailable"));
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(deps.showNotice).toHaveBeenCalledWith("settings:controlPermissions.saveError");
+    await expect(run(action)).resolves.toMatchObject({ ok: false });
+  });
+
+  it("普通操作可以改为手动，跨项目、管理员和批量任务的权限分开判断", async () => {
+    const { run, deps } = createControlHarness();
+    Object.assign(deps.aiControlAutoAllow, { create: false, local: false, save: false, answer: false });
+    await expect(run({ op: "session", agent: {} })).resolves.toMatchObject({ ok: false });
+    await expect(run({ op: "rename", tabId: "agent", name: "你好" })).resolves.toMatchObject({ ok: false });
+    await expect(run({ op: "run", command: "check", save: true })).resolves.toMatchObject({ ok: false });
+    expect(deps.persistBuildRunConfig).not.toHaveBeenCalled();
+    await expect(run({ op: "send", tabId: "tab2", text: "你好" })).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "send", tabId: "tab2", text: "你好", onApproval: "reply" })).resolves.toMatchObject({ ok: false });
+    const workspace = { op: "workspace" as const, items: [{ onQuestion: "reply" as const }, { onQuestion: "reply" as const }] };
+    await expect(run(workspace)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toHaveLength(2);
+    Object.assign(deps.aiControlAutoAllow, { create: true, answer: true });
+    await expect(run(workspace)).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "session", admin: true, agent: {} })).resolves.toMatchObject({ ok: false });
+    deps.aiControlAutoAllow.admin = true;
+    await expect(run({ op: "session", admin: true, agent: {} })).resolves.toMatchObject({ ok: true });
+  });
+
+  it("同项目普通会话可以互发并收取单轮结果，提权、读取历史、自动追问和代审批仍需授权", async () => {
+    const { run, deps } = createControlHarness();
+    deps.tabsByProjectRef.current.source.push({ id: "tab1", providerId: "codex", windowId: "main" });
+    await expect(run({ op: "rename", tabId: "agent", name: "新名称" })).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "watch", tabId: "tab1", onComplete: "notify" })).resolves.toMatchObject({ ok: true });
+    const action = { op: "send", tabId: "tab1", text: "继续", onComplete: "reply" } as const;
+    await expect(run(action, true)).resolves.toMatchObject({ ok: true });
+    await expect(run({ ...action, onComplete: "none" })).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    await expect(run({ op: "latest", tabId: "tab1" })).resolves.toMatchObject({ ok: false });
+    for (const option of [{ followUp: "继续" }, { onApproval: "reply" }] as const)
+      await expect(run({ ...action, ...option })).resolves.toMatchObject({ ok: false });
+    for (const tab of deps.tabsByProjectRef.current.source) {
+      Object.assign(tab, { admin: true });
+      await expect(run(action)).resolves.toMatchObject({ ok: false });
+      Object.assign(tab, { admin: false });
+    }
+  });
+
+  it("复用和新建共用同一份计划，分支来自所选基底，同组普通任务不弹窗", async () => {
+    const { run, deps } = createControlHarness();
+    await run({ op: "workspace", base: "child", items: [{ remark: "A", task: "first" }, { reuse: "child", task: "second" }] });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" } }]);
+    expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A" }] }]);
+  });
+
+  it("持续授权只复用当前目标，改名、关闭由持有真实终端的窗口执行", async () => {
+    const { run, deps } = createControlHarness();
+    deps.aiControlAutoAllow.crossMessage = false;
+    await expect(run({ op: "send", tabId: "tab2", text: "核对" }, false, ["tab2"])).resolves.toMatchObject({ reusedConsent: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    await expect(run({ op: "latest", tabId: "tab1" }, false, ["tab2"])).resolves.toMatchObject({ ok: false });
+    deps.confirmAction.mockResolvedValue(true);
+    await expect(run({ op: "rename", tabId: "tab2", name: "校对" })).resolves.toMatchObject({ recipient: "third" });
+    expect(deps.renameTab).not.toHaveBeenCalled();
+    await run({ op: "editTab", tabId: "agent", name: "校对" });
+    expect(deps.renameTab).toHaveBeenCalledWith("source", "agent", "校对");
+    await expect(run({ op: "editTab", tabId: "tab2" })).rejects.toThrow("Tab moved");
+    deps.editingTabIdRef.current = "agent";
+    await expect(run({ op: "editTab", tabId: "agent" })).rejects.toThrow("edited");
+    deps.editingTabIdRef.current = null;
+    deps.hasPendingPromptInputForTab.mockReturnValue(true);
+    await expect(run({ op: "editTab", tabId: "agent" })).resolves.toMatchObject({ state: "awaiting user review" });
+    expect(deps.setCloseWorkingTabConfirm).toHaveBeenCalledWith(expect.objectContaining({ tabId: "agent", ptyId: "pty", projectId: "source", hasPromptInput: true }));
+    expect(deps.closeTab).not.toHaveBeenCalled();
+    deps.hasPendingPromptInputForTab.mockReturnValue(false);
+    await expect(run({ op: "editTab", tabId: "agent" })).resolves.toMatchObject({ state: "closed" });
+    expect(deps.closeTab).toHaveBeenCalledWith("agent", "source");
+  });
+
+  it("复用项按原序号订阅，新建项保留自己的订阅，确认前不得建立", async () => {
+    const { run, deps } = createControlHarness();
+    deps.aiControlAutoAllow.answer = false;
+    const attach = vi.fn(async () => ({ ok: true }));
+    (window as any).host.aiControl.attach = attach;
+    const action = { op: "workspace", items: [{ onQuestion: "reply" }, { reuse: "child", onComplete: "notify", continuous: true }] } as const;
+    await run({ ...action, items: [...action.items] });
+    expect(attach).not.toHaveBeenCalled();
+    deps.confirmAction.mockResolvedValue(true);
+    const result = await run({ ...action, items: [...action.items] });
+    expect(result.reused[0]).toMatchObject({ item: 2, subscription: { ok: true } });
+    expect(attach).toHaveBeenCalledWith("request", expect.objectContaining({ index: 1, recipient: "new", tabId: "created" }));
+    expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ controlQueue: [{ index: 0, attach: expect.any(Function) }] }]);
+  });
+
+  it("直接保存仅写目标工作区指定命令，不执行或打开弹窗，持久化失败返回失败", async () => {
+    const { run, deps } = createControlHarness();
+    const action = { op: "build", target: "child", command: "npm run build", cwd: "src", save: true } as const;
+    await expect(run(action)).resolves.toMatchObject({ ok: true, project: "child" });
+    expect(deps.persistBuildRunConfig).toHaveBeenCalledWith("child", { build: expect.objectContaining({ commandText: action.command, mode: "simple", cwd: action.cwd }) }, "build");
+    expect(deps.setBuildRunDialog).not.toHaveBeenCalled();
+    deps.persistBuildRunConfig.mockResolvedValue(false);
+    await expect(run({ ...action, op: "run" })).resolves.toMatchObject({ ok: false });
+  });
+
+  it("仅填写当前节点的命令草稿，删除、重置和合并只打开原有确认框", async () => {
+    const { run, deps } = createControlHarness();
+    await run({ op: "run", command: "npm start", target: "child" });
+    expect(deps.setBuildRunDialog.mock.calls[0][0]({})).toMatchObject({ projectId: "child", saveScope: "self", draft: { commandText: "npm start" } });
+    await expect(run({ op: "delete", target: "source" })).rejects.toThrow();
+    for (const op of ["merge", "delete", "reset"] as const)
+      await expect(run({ op, target: "child" })).resolves.toMatchObject({ ok: true, state: expect.stringContaining("not executed") });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledTimes(2);
+    expect(deps.openWorktreeRecycleDialog).toHaveBeenCalledOnce();
+  });
+});
+
 /** 为真实发送入口提供独立状态与宿主桩，观察草稿、计时和兜底写入。 */
 function createSendHarness(send: () => Promise<boolean>) {
   const draftByTab = { example: "待发送正文" };
@@ -40,6 +532,7 @@ function createSendHarness(send: () => Promise<boolean>) {
   (window as any).host = { pty: { write } };
   const deps = {
     activeTab: { id: "example", providerId: "codex" },
+    controlHint, needsControlHint,
     tabsByProjectRef: { current: { project: [{ id: "example", providerId: "codex", windowId: "main" }] } },
     currentWindowId: "main",
     isTabOwnedByWindow: (tab: { windowId: string }, windowId: string) => tab.windowId === windowId,
@@ -131,6 +624,22 @@ describe("应用发送入口的失败与并发处理", () => {
     h.deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 });
     expect(await h.sendCommand()).toBe(true);
     expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
+  });
+
+  it("缺少原生提示时只给有效会话的联动请求补充说明，关闭后保持原文", async () => {
+    const harness = createSendHarness(async () => true);
+    const needsHint = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(false);
+    (window as any).host.aiControl = { needsHint };
+    harness.deps.activeTab.providerId = "gemini";
+    harness.editDraft("新增工作区");
+    await harness.sendCommand();
+    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", expect.stringContaining("CFCTL"), expect.anything());
+    harness.editDraft("再开一个会话");
+    await harness.sendCommand();
+    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenLastCalledWith("example", "再开一个会话", expect.anything());
+    harness.editDraft("测试");
+    await harness.sendCommand();
+    expect(needsHint).toHaveBeenCalledTimes(2);
   });
 
   it("原生粘贴失败保留草稿、停止计时，不触发危险兜底或自动提交", async () => {

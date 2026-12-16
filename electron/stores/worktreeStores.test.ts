@@ -18,6 +18,16 @@ afterEach(() => {
   fs.rmSync(userDataDir, { recursive: true, force: true });
 });
 
+it("单独保存构建或运行只更新指定动作，不覆盖另一个窗口刚保存的值", () => {
+  const dir = path.join(userDataDir, "project");
+  const build = { mode: "simple" as const, commandText: "build" };
+  const run = { mode: "advanced" as const, cmd: "start", args: ["--example"] };
+  setDirBuildRunConfig(dir, { run });
+  expect(setDirBuildRunConfig(dir, { build }, "build")).toEqual({ build, run });
+  setDirBuildRunConfig(dir, { run, build: { ...build, commandText: "old" } }, "run");
+  expect(getDirBuildRunConfig(dir)).toEqual({ build, run });
+});
+
 describe.each([
   { file: "worktree-meta.json", get: getWorktreeMeta, set: setWorktreeMeta, value: { repoMainPath: "/workspace/main", baseBranch: "main", wtBranch: "feature", createdAt: 1 } },
   { file: "build-run.json", get: getDirBuildRunConfig, set: setDirBuildRunConfig, value: { run: { mode: "simple" as const, commandText: "npm run dev" } } },

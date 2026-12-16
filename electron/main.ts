@@ -15,6 +15,9 @@ import { readWindowsDesktopVersion } from "./windowsDesktopVersion";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
 import { readWindowsClipboardFiles } from "./clipboardFiles";
 import { ScheduledMessageQueue } from "./scheduledMessages";
+import { ControlBridge } from "./aiControl/bridge";
+import { withControlHint } from "./aiControl/hint";
+import { canHintCodex } from "./aiControl/codex";
 import opentype from 'opentype.js';
 import iconv from 'iconv-lite';
 import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index";
@@ -975,7 +978,31 @@ type RuntimeEnvRepairEntry = {
 const APP_USER_MODEL_ID = 'com.codexflow.app';
 const DEV_APP_USER_MODEL_ID = 'com.codexflow.app.dev';
 const PROTOCOL_SCHEME = 'codexflow';
-const ptyManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()));
+// 从另一个实例的子进程打开应用时，不让旧授权流入无关终端。
+if (process.env.CF_LINK?.slice(64).includes("cf-")) {
+  delete process.env.CF_LINK;
+  delete process.env.CFCTL;
+}
+const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => aiBridge.revoke(id));
+const aiBridge = new ControlBridge(id => ptyManager.hasSession(id), offer => {
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!appWindowMetaByWindow.has(win) || win.isDestroyed()) continue;
+    try { win.webContents.send("aiControl.offer", offer); } catch {}
+  }
+});
+app.on("will-quit", () => aiBridge.stop());
+for (const method of ["claim", "valid", "finish", "attach", "needsHint", "signal", "sessionInfo"] as const) {
+  ipcMain.handle("aiControl." + method, (event, id, result) => {
+    const win = BrowserWindow.fromWebContents(event.sender);
+    if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame || typeof id !== "string") return;
+    if (method === "signal") return aiBridge.signal(id, result);
+    if (method === "sessionInfo") return aiBridge.sessionInfo(id);
+    if (method === "needsHint") return aiBridge.needsHint(id);
+    if (method === "attach") return aiBridge.attach(id, event.sender.id, result);
+    if (method === "finish") return aiBridge.finish(id, event.sender.id, result);
+    return aiBridge[method](id, event.sender.id);
+  });
+}
 const wslPtySessions = new Map<string, Set<string>>();
 const wslExternalSessions = new Map<string, Set<() => boolean>>();
 const wslProviderNotifications = {
@@ -3339,6 +3366,7 @@ ipcMain.handle('pty:open', async (_event, args: {
   admin?: boolean;
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
   codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string;
+  aiSession?: "user" | "child";
 }) => {
   // 直接按请求环境启动，Codex 只读取已在后台准备好的清单。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
@@ -3368,6 +3396,23 @@ ipcMain.handle('pty:open', async (_event, args: {
   if (admin && !allowAdminTerminal(_event, requestedTerminal ?? "wsl"))
     return { ok: false, error: "Administrator terminal unavailable" };
   const frame = admin ? _event.senderFrame : null;
+  const windows = process.platform === "win32";
+  const client = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), windows ? "cfctl.exe" : "aiControl/client.js");
+  const source = BrowserWindow.fromWebContents(_event.sender);
+  const control = (args.aiSession === "user" || args.aiSession === "child") && source && appWindowMetaByWindow.has(source)
+    && _event.senderFrame === _event.sender.mainFrame && isBuiltInAgentProviderId(provider)
+    && settings.getSettings().aiControl === true && fs.existsSync(client)
+    ? await aiBridge.prepare(args.aiSession === "child", provider).catch(() => undefined) : undefined;
+  let allowHint = !isCodex;
+  /** 启动检查、模型回执和清单匹配仍使用原始命令。 */
+  const withHint = (cmd: string, terminal?: string) => {
+    if (!control || !provider || !allowHint) return cmd;
+    // 缺少随包脚本时仍可启动 Claude，保留原生交互和已有通知。
+    const hooks = provider === "claude" && !!terminal && fs.existsSync(client + ".json") && fs.existsSync(client + ".cjs");
+    const result = withControlHint(cmd, provider, windows, terminal ?? requestedTerminal, hooks);
+    if (result !== cmd) control.markHinted(!cmd.includes("--settings") && result.includes("--settings"));
+    return result;
+  };
   const opened = await ptyManager.openWSLConsole({
     admin,
     terminal: requestedTerminal,
@@ -3376,17 +3421,19 @@ ipcMain.handle('pty:open', async (_event, args: {
     winPath: args?.winPath,
     cols: args?.cols ?? 80,
     rows: args?.rows ?? 24,
-    startupCmd: grokSession?.command ?? launch.startupCmd,
-    env: launch.env,
+    startupCmd: withHint(grokSession?.command ?? launch.startupCmd),
+    env: control ? { ...launch.env, CFCTL: client, CF_LINK: control.link } : launch.env,
     modelProvider: isBuiltInAgentProviderId(provider) ? provider : undefined,
     probeCodexTranscriptJump: isCodex ? (target) => probeCodexTranscriptJump(codexCommand, target) : undefined,
     readModelReceipt: isCodex ? createCodexModelReader(codexCommand, args?.codexResumeFile) : claudeSession?.read ?? grokSession?.read,
     baseEnvironment: cfg ? restoreClaudeProxyEnvironment(process.env) : undefined,
     prepareLaunch: cfg ? (terminal, env) => prepareClaudeLaunch({
-      command: claudeSession?.command ?? launch.startupCmd, terminal, env,
+      command: withHint(claudeSession?.command ?? launch.startupCmd, terminal), terminal, env,
       network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
       resolveSystemProxy: resolveSystemProxySpec,
     }) : isCodex ? async (terminal, env) => {
+      if (control && (!windows || terminal !== "wsl"))
+        allowHint = await canHintCodex(args.winPath || "").catch(() => false);
       const notifyEnv = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
       const launchEnv = { ...env, ...notifyEnv };
       if (terminal === "wsl")
@@ -3395,7 +3442,10 @@ ipcMain.handle('pty:open', async (_event, args: {
     } : undefined,
     onWslStopped: releaseWslPtySession,
     onWslStarted: (id) => {
-      const init = prepareStartedWslSession(requestedDistro, id, isCodex ? codexCommand : undefined, wslNotify).catch(() => {});
+      const init = Promise.all([
+        prepareStartedWslSession(requestedDistro, id, isCodex ? codexCommand : undefined, wslNotify).catch(() => {}),
+        control && isCodex ? canHintCodex(args.wslPath || "", requestedDistro).then(ok => { allowHint = ok; }).catch(() => {}) : undefined,
+      ]).then(() => {});
       if (!isCodex && !wslNotify) {
         void init;
         return;
@@ -3409,8 +3459,9 @@ ipcMain.handle('pty:open', async (_event, args: {
         terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
       }, args?.codexPrimaryCmd) : () => launch.startupCmd;
       return () => {
-        const command = select();
-        if (command !== launch.startupCmd) markUltrafast();
+        const original = select();
+        if (original !== launch.startupCmd) markUltrafast();
+        const command = withHint(original, terminal);
         if (process.platform !== "win32" || terminal !== "wsl") return command;
         const { CODEXFLOW_NOTIFY_LEGACY } = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
         return `export CODEXFLOW_NOTIFY_LEGACY=${CODEXFLOW_NOTIFY_LEGACY}\n${command}`;
@@ -3422,6 +3473,7 @@ ipcMain.handle('pty:open', async (_event, args: {
     ptyManager.close(opened.id);
     return { ok: false, error: "Window closed" };
   }
+  control?.bind(opened.id);
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
     id: opened.id,
@@ -3990,16 +4042,18 @@ ipcMain.handle("buildRun.get", async (_e, args: { dir: string }) => {
 });
 
 /**
- * Build/Run：写入指定目录的持久化配置（整包覆盖；避免复杂 merge 逻辑散落）。
+ * Build/Run：可只更新指定动作，避免跨窗口保存时覆盖另一条命令。
  */
-ipcMain.handle("buildRun.set", async (_e, args: { dir: string; cfg: any }) => {
+ipcMain.handle("buildRun.set", async (_e, args: { dir: string; cfg: any; only?: "build" | "run" }) => {
   try {
     const dir = String(args?.dir || "").trim();
     if (!dir) return { ok: false, error: "missing dir" };
     const cfg = args?.cfg;
     if (!cfg || typeof cfg !== "object") return { ok: false, error: "invalid cfg" };
-    setDirBuildRunConfig(dir, cfg as any);
-    return { ok: true };
+    const only = args.only;
+    if (only !== undefined && ((only !== "build" && only !== "run") || !cfg[only] || typeof cfg[only] !== "object"))
+      return { ok: false, error: "invalid action" };
+    return { ok: true, cfg: setDirBuildRunConfig(dir, cfg, only) };
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e) };
   }
@@ -7863,6 +7917,15 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
   })();
 
   const next = settings.updateSettings(cleanPartial || {});
+  if (next.aiControl === false) aiBridge.stop();
+  if (cleanPartial?.aiControlAutoAllow) {
+    for (const win of BrowserWindow.getAllWindows()) {
+      if (!appWindowMetaByWindow.has(win) || win.isDestroyed()) continue;
+      try { win.webContents.send("aiControl.autoAllow", next.aiControlAutoAllow); } catch {}
+    }
+    // 在确认框里只记住勾选项时，无需重新探测各引擎的运行环境。
+    if (Object.keys(partial).length === 1) return next;
+  }
   if (cleanPartial?.codexUltrafastMenu === false) clearCodexUltrafastCatalogCache();
   const nextClaudeAgentHistory = !!(next as any)?.claudeCode?.readAgentHistory;
   const nextCodexAccountRecordEnabled = !!(next as any)?.codexAccount?.recordEnabled;

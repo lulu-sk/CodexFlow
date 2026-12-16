@@ -50,7 +50,8 @@ describe("通知文件到界面的会话编号", () => {
         stop = mod.stopAntigravityNotificationBridge;
         await mod.startAntigravityNotificationBridge(() => win);
       }
-      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview: "任务完成", hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: "任务完成", ...(notificationKind ? { notificationKind } : {}) };
+      const preview = notificationKind ? "任务完成" : "开始\n" + "长正文🌸".repeat(12000) + "\n结束";
+      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview, hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: preview, ...(notificationKind ? { notificationKind } : {}) };
       const line = providerId === "grok"
         ? ["v1", ...[event.tabId, "PowerShell", providerId, JSON.stringify(event)].map((text) => Buffer.from(text, "utf8").toString("base64"))].join("\t")
         : JSON.stringify(event);
@@ -63,7 +64,7 @@ describe("通知文件到界面的会话编号", () => {
 
       await vi.waitFor(() => expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({
         providerId, tabId: "tab-1", threadId: "session-1",
-        ...(notificationKind ? { notificationKind } : {}),
+        ...(notificationKind ? { notificationKind } : { preview }),
       })), { timeout: 4_000, interval: 50 });
       expect(send).toHaveBeenCalledTimes(1);
     } finally {

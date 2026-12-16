@@ -14,6 +14,7 @@ import * as settings from "./codex-error-handling-settings";
 import * as completion from "./codex-turn-completion";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-turn-state";
 import { parseTerminalProgramStatus, type TerminalProgramStatus } from "./terminal-program-status";
+import { codexInput, geminiInput, controlAttentionKind } from "./ai-control-input";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 import { isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
@@ -29,7 +30,7 @@ const RUNTIME_NAMES = new Set([
   "clearCodexErrorAutoContinueTimer", "resetCodexErrorScanForTab", "startAgentTurnTimer", "markAgentTurnReconnecting",
   "clearAgentTurnReconnecting", "resumeAgentTurnTimer", "restoreFailedAgentTurnToReconnecting", "restoreFailedAgentTurnToWorking",
   "renderAgentTurnStatusBar", "resolveAgentTurnStatusText", "renderAgentTimerMenu", "setAgentTurnTimerPaused",
-  "resolveAgentTurnElapsedMs", "formatElapsedClock",
+  "resolveAgentTurnElapsedMs", "formatElapsedClock", "signalControlTurn",
   "interruptAgentTurnTimer", "failAgentTurnTimer", "acknowledgeAgentTurnFailure",
   "rememberHandledCodexError", "resolveCodexReplayDecision", "settleCodexIdleWithoutFinalError",
   "shouldTrustCodexIdleScreenForCurrentTurn", "scheduleCodexPendingFinalIdleScreenCheck", "shouldTrustCodexRuntimeStatus",
@@ -39,8 +40,9 @@ const RUNTIME_NAMES = new Set([
   "sendCodexAutoContinue", "sendCodexManualContinue", "scheduleCodexAutoContinue",
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
   "resolveExternalTabId", "handleExternalAgentCompletion",
+  "armPendingOscCompletion", "clearPendingOscCompletion",
   "handleAgentAttention",
-  "processPtyNotificationChunk", "processCodexProgramStatus",
+  "processPtyNotificationChunk", "processCodexProgramStatus", "captureControlInput",
   "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer",
 ]);
 
@@ -78,6 +80,48 @@ function readRuntimeSource(): string {
 const runtimeSource = readRuntimeSource();
 
 describe("外部开始钩子实际调用链", () => {
+  it("只在主会话明确等待提问且菜单稳定时发送题面，恢复时撤销旧题", async () => {
+    const ctx = createRuntime();
+    const send = ctx.runtime.processPtyNotificationChunk;
+    const signal = ctx.bindings.window.host.aiControl.signal;
+    const prompt = "Question 1/1 (1 unanswered)\n目标？\n› 1. A\n  2. B\ntab to add notes | enter to submit answer | esc to interrupt";
+    ctx.setScreen("私有历史\n" + prompt);
+    send("pty", "\x1b]7501;state=blocked:app=codex:kind=question:id=child\x07");
+    expect(signal).not.toHaveBeenCalled();
+    send("pty", "\x1b]7501;state=blocked:app=codex:kind=question\x07");
+    await vi.waitFor(() => expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "input", kind: "question", prompt })));
+    send("pty", "\x1b]7501;state=working:app=codex\x07");
+    expect(signal).toHaveBeenLastCalledWith("pty", expect.objectContaining({ state: "resumed" }));
+    expect(ctx.timers.current.tab.status).toBe("working");
+  });
+
+  it("Gemini 原生问题钩子配合完整稳定单选菜单，回传题面时排除历史和自定义输入", async () => {
+    const ctx = createRuntime("gemini");
+    const signal = ctx.bindings.window.host.aiControl.signal;
+    ctx.setScreen(["早前对话", "╭────╮", "│ Answer Questions │", "│ 选择环境 │", "│ ● 1.  A │", "│   2.  B │",
+      "│   3.  Enter a custom value │", "│ Enter to select · ↑/↓ to navigate · Esc to cancel │", "╰────╯"].join("\n"));
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "gemini", tabId: "tab", notificationKind: "attention", inputKind: "question", preview: "Ask User" });
+    await vi.waitFor(() => expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "input", kind: "question", prompt: "选择环境\n1. A\n2. B" })));
+  });
+
+  it("主轮次跨窗口恢复后仍按原编号回传一次，审批、子任务和重复完成不产生联动", () => {
+    const ctx = createRuntime();
+    delete ctx.timers.current.tab;
+    const signal = ctx.bindings.window.host.aiControl.signal;
+    const send = ctx.runtime.processPtyNotificationChunk;
+    send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=blocked:app=codex\x07");
+    send("pty", "\x1b]7501;state=done:app=codex:id=child\x07");
+    const restoredAt = ctx.timers.current.tab.startedAt;
+    expect(signal).toHaveBeenCalledOnce();
+    expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "working", startedAt: restoredAt }));
+    const other = createRuntime();
+    delete other.timers.current.tab;
+    other.runtime.startAgentTurnTimer("tab", { restoredAt });
+    other.runtime.processPtyNotificationChunk("pty", "\x1b]7501;state=done:app=codex:msg=b2s=\x07\x1b]7501;state=done:app=codex\x07");
+    expect(other.bindings.window.host.aiControl.signal).toHaveBeenCalledOnce();
+    expect(other.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", { state: "done", startedAt: restoredAt, preview: "ok" });
+  });
+
   it("共享服务下按终端分片接收开始、等待、完成和继续，不让旧标签钩子串到另一轮", () => {
     const ctx = createRuntime();
     delete ctx.timers.current.tab;
@@ -457,7 +501,7 @@ function createRuntime(providerId = "codex") {
   let foreground = false;
   let screen = FINAL_SCREEN;
   let screenRevision = 0;
-  const readScreen = vi.fn(() => ({ text: screen }));
+  const readScreen = vi.fn(() => ({ text: screen, lines: screen.split("\n") }));
   let programStatus: TerminalProgramStatus | null = null;
   let pendingOutput = false;
   let resizing = false;
@@ -484,6 +528,7 @@ function createRuntime(providerId = "codex") {
   let nextTimerId = 0;
   const timerHandles = new Map<number, ReturnType<typeof setTimeout>>();
   const browserTimers = {
+    host: { aiControl: { signal: vi.fn(async () => {}) } },
     /** 浏览器计时器返回数字，避免 Node 假时钟的对象句柄改变生产分支。 */
     setTimeout(callback: () => void, delay: number): number {
       const id = ++nextTimerId;
@@ -504,10 +549,13 @@ function createRuntime(providerId = "codex") {
     agentTurnTimerByTab: timers.current, agentTurnHistoryByTab: histories.current,
     openAgentTurnContextMenu: vi.fn(), scheduleFocusForTab: vi.fn(), setCenterMode: vi.fn(),
     parseTerminalProgramStatus, codexProgramByTabRef: { current: {} }, pendingOscCompletionPreviewRef: { current: {} },
+    /** 等待画面稳定时使用微任务，不依赖真实时钟。 */
+    async *modelResponseChecks() { yield; yield; },
+    codexInput, geminiInput, controlAttentionKind,
     isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, trimOscBuffer,
     OSC_NOTIFICATION_PREFIX: oscBufferDefaults.prefix, OSC_TERMINATOR_BEL: "\u0007", OSC_TERMINATOR_ST: "\u001b\\",
     MAX_OSC_BUFFER_LENGTH: oscBufferDefaults.maxLength, OSC_BUFFER_SOFT_LIMIT: oscBufferDefaults.maxLength * 0.75,
-    OSC_TAIL_WINDOW: oscBufferDefaults.tailWindow, ptyNotificationBuffersRef: { current: {} }, armPendingOscCompletion: vi.fn(),
+    OSC_TAIL_WINDOW: oscBufferDefaults.tailWindow, ptyNotificationBuffersRef: { current: {} }, pendingOscCompletionTimersRef: { current: {} },
     ...classifier, ...replay, ...settings, ...completion, isCodexHistoryBrowsingScreen, resolveAgentCompletionTab, inspectClaudeTurnState, inspectClaudeProgramStatus,
     claudeTurnProbeByTabRef: claudeProbes, claudeCompletionCandidateByTabRef: claudeCandidates,
     claudeFreshOutputByTabRef: claudeFreshOutput,
@@ -526,7 +574,8 @@ function createRuntime(providerId = "codex") {
     normalizeCompletionPreview: (value: string) => value.trim(),
     isEquivalentCompletionPreview: (a: string, b: string) => a === b,
     shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion,
-    clearPendingOscCompletion: vi.fn(), consumeResumeCompletionGuardIfNeeded: () => false, resumeCompletionGuardByTabRef: { current: {} },
+    hasMeaningfulCompletionPreview: (value: string) => !!value.trim(), CODEX_OSC_EXTERNAL_WAIT_MS: 1500, CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS: 3000,
+    consumeResumeCompletionGuardIfNeeded: () => false, resumeCompletionGuardByTabRef: { current: {} },
     shouldEnableAgentTimerForProvider: () => true, notificationPrefsRef: { current: { sound: true } },
     playCompletionChime: chime, enqueueAutoCommit: autoCommit, tabProjectRef: { current: { tab: "project" } },
     emitCodexRateRefresh: vi.fn(), emitClaudeUsageRefresh: vi.fn(), emitGeminiUsageRefresh: vi.fn(),
@@ -570,6 +619,39 @@ function createRuntime(providerId = "codex") {
 describe("Codex 报错处理实际调用链", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each([true, false])("新会话按本轮核对回复，正文先到=%s 时也只回传一次", async (early) => {
+    const ctx = createRuntime();
+    ctx.tabs.current.project[0].historySessionId = "";
+    const event = { providerId: "codex", tabId: "tab", cwd: "/workspace/work", threadId: "current", turnId: "turn", timestamp: new Date().toISOString() };
+    const send = ctx.runtime.handleExternalAgentCompletion;
+    ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    send({ ...event, notificationKind: "started" });
+    const preview = early ? "BACC" : "第一段\n\n" + "正文".repeat(1800) + "\n结尾";
+    if (early) send({ ...event, preview });
+    ctx.runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    send({ ...event, threadId: "other", preview: "错误会话" });
+    send({ ...event, turnId: "old", preview: "上一轮" });
+    await vi.advanceTimersByTimeAsync(250);
+    send({ ...event, preview });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledOnce();
+    expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview }));
+    expect(ctx.bindSession).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("正文缺失时及时收尾，下一轮立即开始=%s 时不误结束新任务", async (nextTurn) => {
+    const ctx = createRuntime();
+    ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", cwd: "/workspace/work", threadId: "work-session",
+      turnId: "turn", notificationKind: "started", timestamp: new Date().toISOString() });
+    ctx.runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    expect(ctx.timers.current.tab.status).toBe("working");
+    if (nextTurn) ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    await vi.advanceTimersByTimeAsync(700);
+    expect(ctx.timers.current.tab.status).toBe(nextTurn ? "working" : "done");
+    expect(ctx.histories.current.tab).toHaveLength(1);
+  });
 
   it("静止 60 秒不重复读屏，密集输出合并读取，末帧无后续输出仍确认失败", async () => {
     const ctx = createRuntime();
@@ -660,6 +742,36 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.timers.current.tab).toMatchObject({ status: "failed", autoContinueAttempt: 1 });
     await vi.advanceTimersByTimeAsync(5100);
     expect(ctx.send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([["gemini", "Notification", "approval"], ["grok", "notification", "approval"], ["grok", "pretooluse", "question"], ["grok", "pre_tool_use", "question"]])("%s 的 %s 只转发提醒，不能自行生成代答权限", (providerId, hookEventName, kind) => {
+    const ctx = createRuntime(providerId);
+    ctx.runtime.handleExternalAgentCompletion({ providerId, tabId: "tab", notificationKind: "attention", hookEventName, preview: "请确认" });
+    expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", { state: "input", kind, preview: "请确认", startedAt: ctx.timers.current.tab.startedAt });
+  });
+
+  it.each(["9;Gemini CLI needs your attention | ", "777;notify;Gemini CLI needs your attention;"])("Gemini %s 分片提问与钩子去重，同轮审批可单独回传", prefix => {
+    const ctx = createRuntime("gemini");
+    const signal = ctx.bindings.window.host.aiControl.signal;
+    ctx.runtime.processPtyNotificationChunk("pty", "\x1b]" + prefix.slice(0, 6));
+    ctx.runtime.processPtyNotificationChunk("pty", prefix.slice(6) + "Answer requested by agent | 环境\x07");
+    expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ kind: "question", state: "input" }));
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "gemini", tabId: "tab", notificationKind: "attention", inputKind: "question", preview: "选择环境" });
+    expect(signal).toHaveBeenCalledOnce();
+    ctx.runtime.handleExternalAgentCompletion({ providerId: "gemini", tabId: "tab", notificationKind: "attention", inputKind: "approval", preview: "选择环境" });
+    expect(signal).toHaveBeenLastCalledWith("pty", expect.objectContaining({ kind: "approval", state: "input" }));
+    expect(ctx.notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("Claude 的子任务和过期问题不回传，主任务沿用钩子分类", () => {
+    const ctx = createRuntime("claude");
+    const signal = ctx.bindings.window.host.aiControl.signal;
+    const event = { providerId: "claude", tabId: "tab", notificationKind: "attention", inputKind: "question", preview: "请选择" };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, agentId: "child" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date(Date.now() - 10000).toISOString() });
+    expect(signal).not.toHaveBeenCalled();
+    ctx.runtime.handleExternalAgentCompletion(event);
+    expect(signal).toHaveBeenCalledWith("pty", expect.objectContaining({ kind: "question", state: "input" }));
   });
 
   it.each(["codex", "claude", "gemini", "grok"])("%s 等待回答通知保持任务运行，重复事件不重复提示", (providerId) => {

@@ -80,13 +80,14 @@ export function getDirBuildRunConfig(dirPath: string): DirBuildRunConfig | null 
 }
 
 /**
- * 写入指定目录的 Build/Run 配置（按“目录绝对路径 key”覆盖）。
+ * 按目录写入配置，单项保存基于磁盘最新值合并。
  */
-export function setDirBuildRunConfig(dirPath: string, cfg: DirBuildRunConfig): void {
+export function setDirBuildRunConfig(dirPath: string, cfg: DirBuildRunConfig, only?: "build" | "run"): DirBuildRunConfig {
   const abs = toFsPathAbs(dirPath);
   const key = toFsPathKey(abs);
-  if (!key) return;
+  if (!key) throw new Error("无效目录");
   const store = loadStore();
-  store.items[key] = cfg;
+  store.items[key] = only ? { ...store.items[key], [only]: cfg[only] } : cfg;
   saveStore(store);
+  return store.items[key];
 }
