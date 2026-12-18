@@ -116,7 +116,9 @@
   "searchPlaceholderHint": "按标题、路径或输入首条历史内容搜索历史记录",
   "searchContent": "搜索消息正文",
   "searchContentMatch": "正文匹配",
-  "searchContentProgress": "正在建立正文索引，已处理 {processed, number} / {total, number} 个已发现的会话。",
+  "searchContentProgress": "首次建立正文索引，已完成 {processed, number} / {total, number}。",
+  "searchContentUpgrading": "正在升级正文索引，还剩 {remaining, number} 个会话。结果会自动更新。",
+  "searchContentUpdating": "后台还在更新 {remaining, number} 个会话，结果会自动补齐。",
   "searchContentStatus": {
     "pending": "正在查询消息正文…",
     "indexing": "正在建立正文索引，匹配结果会自动更新。",
@@ -125,7 +127,7 @@
     "lowDisk": "磁盘剩余空间不足，正文索引已暂停。当前结果可能不完整。"
   },
   "searchPending": "正在查询历史索引…",
-  "searchSummaryPending": "正在补齐历史索引，匹配结果会自动更新。",
+  "searchSummaryPending": "正在核对会话列表，结果会自动更新。",
   "searchFailed": "历史搜索失败，请修改搜索词后重试。",
   "searchLimited": "已显示最近 300 条匹配；可缩小范围或使用更具体的搜索词。",
   "scrollForMore": "向下滚动加载更多历史",

@@ -21,11 +21,13 @@ it("两路查询只显示一条加载提示，正文进度随批次更新并在�
     .toBe(`<div>${history.searchPending}</div>`);
   const pending = { summarySearching: false, summaryPending: true };
   const indexing = render({ ...pending, bodyStatus: "indexing", bodyProgress: { processed: 12, total: 40 } });
-  expect(indexing).toContain("已处理 12 / 40 个已发现的会话");
+  expect(indexing).toContain("后台还在更新 28 个会话");
   expect(indexing).not.toContain("<progress");
   expect(indexing).not.toContain(history.searchSummaryPending);
-  expect(render({ ...pending, bodyStatus: "indexing", bodyProgress: { processed: 31, total: 50 } }))
-    .toContain("已处理 31 / 50 个已发现的会话");
+  expect(render({ ...pending, bodyStatus: "indexing", bodyProgress: { processed: 31, total: 50, upgrading: true } }))
+    .toContain("正在升级正文索引，还剩 19 个会话");
+  expect(render({ ...pending, bodyStatus: "indexing", bodyProgress: { processed: 0, total: 50, initial: true } }))
+    .toContain("已完成 0 / 50");
   expect(render({ ...pending, bodyStatus: "ready" })).toBe(`<div>${history.searchSummaryPending}</div>`);
   expect(render({ ...pending, summaryPending: false, bodyStatus: "ready" })).toBe("");
   expect(render({ ...pending, summaryPending: false, bodyStatus: "lowDisk" }))

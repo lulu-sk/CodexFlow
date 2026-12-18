@@ -746,8 +746,14 @@ contextBridge.exposeInMainWorld('host', {
     }) => {
       return await ipcRenderer.invoke('history.list', args);
     },
-    /** 关闭正文搜索时停止当前窗口的索引请求。 */
-    cancelBodySearch: () => ipcRenderer.invoke("history.cancelBodySearch"),
+    /** 正文索引跟随开关，不受搜索面板显隐影响。 */
+    setBodySearchEnabled: (enabled: boolean) => ipcRenderer.invoke("history.setBodySearchEnabled", enabled),
+    /** 正文发生提交或本轮结束后刷新可见查询。 */
+    onBodyIndexUpdated: (handler: () => void) => {
+      const listener = () => handler();
+      ipcRenderer.on("history:body:updated", listener);
+      return () => ipcRenderer.removeListener("history:body:updated", listener);
+    },
     read: async (args: { filePath: string; providerId?: "codex" | "claude" | "gemini" | "antigravity" | "grok"; forceParse?: boolean }) => {
       return await ipcRenderer.invoke('history.read', args);
     },
