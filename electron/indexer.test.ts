@@ -678,6 +678,22 @@ describe("electron/indexer Codex preview", () => {
 
     expect(commitIndexedHistoryFilesRemovedAfterSweep("codex", candidates, () => true)).toBe(1);
     expect((global as any).__indexer.index.files[key]).toBeUndefined();
+    expect(listIndexedHistoryFilesForRemovalAfterSweep("codex", parentDir, new Set())).toEqual([]);
+  });
+
+  it("目录映射建立后纳入新增文件，常规扫描不重复枚举整个索引", async () => {
+    const filePath = await createCodexSessionFile([{ type: "session_meta", payload: { id: "new-session", cwd: "/workspace/project" } }]);
+    const parent = path.dirname(filePath);
+    const index = (global as any).__indexer.index;
+    const ownKeys = vi.fn(Reflect.ownKeys);
+    index.files = new Proxy(index.files, { ownKeys });
+    expect(listIndexedHistoryFilesForRemovalAfterSweep("codex", parent, new Set())).toEqual([]);
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    ownKeys.mockClear();
+    expect(listIndexedHistoryFilesForRemovalAfterSweep("codex", parent, new Set())).toEqual([filePath]);
+    expect(listIndexedHistoryFilesForRemovalAfterSweep("codex", path.dirname(parent), new Set())).toEqual([]);
+    expect(ownKeys).not.toHaveBeenCalled();
+    expect(listIndexedHistoryFilesForRemovalAfterSweep("codex", path.dirname(parent), new Set(), true)).toEqual([filePath]);
   });
 
   it.each([false, true])("格式切换扫掉旧路径后补发当前摘要，恢复原文=%s", async (restore) => {
