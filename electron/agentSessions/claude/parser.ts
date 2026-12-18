@@ -12,7 +12,7 @@ import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/pa
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
 import { claudeAgentParent } from "../shared/relations";
 import { HistoryQuestions } from "../shared/questions";
-import { splitClaudeUserContext } from "./user-context";
+import { normalizeClaudeHistoryRecord, splitClaudeUserContext } from "./user-context";
 import type { HistoryLineLocation } from "../../historyLineReader";
 
 export type ClaudeParseOptions = {
@@ -163,14 +163,12 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         }
         let obj: any;
         try {
-          obj = JSON.parse(trimmed);
+          obj = normalizeClaudeHistoryRecord(JSON.parse(trimmed));
         } catch {
           return;
         }
 
-        // 接口请求快照会重放对话并附带系统指令，不属于新的历史消息。
-        if (/^api-request(?:-|$)/i.test(String(obj?.type || ""))) return;
-        if (!obj || typeof obj !== "object") return;
+        if (!obj) return;
         if (location) {
           // 只缓存重放所需字段，避免复制工具结果的冗余原文、系统快照和调用统计。
           const { type, uuid, timestamp, ts, time, cwd, project, workingDirectory, working_dir, sessionId, session_id, session,

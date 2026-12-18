@@ -52,12 +52,13 @@ afterEach(async () => {
 });
 
 describe("历史正文索引兼容", () => {
-  it("Claude 追加作答后重放问题、排除请求快照，改写前缀则丢弃旧记录", async () => {
+  it("Claude 追加作答后重放用户补充和问题、排除请求快照，改写前缀则丢弃旧记录", async () => {
     const question = { type: "tool_use", id: "ask1", name: "AskUserQuestion", input: { questions: [
       { question: "选哪项", options: [{ label: "甲" }, { label: "乙" }] }, { question: "补充" },
     ] } };
     const { directory, source, cache } = await fixture([
       { type: "user", turnPromptId: "turn", turnOrigin: "human", message: { role: "user", content: "开始" } },
+      { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", origin: { kind: "human" }, prompt: "途中补充" } },
       { type: "api-request-v2", message: { role: "assistant", content: "不能重放" } },
       { type: "assistant", message: { role: "assistant", stop_reason: "tool_use", content: [question] } },
     ]);
@@ -72,7 +73,8 @@ describe("历史正文索引兼容", () => {
     };
     const first = await open(cache);
     assert.equal(first.messages.at(-1)?.content[0].interaction, "pending");
-    assert.equal(first.messages.length, 2);
+    assert.equal(first.messages.length, 3);
+    assert.equal(first.messages[1].content[0].text, "途中补充");
     await fs.appendFile(source, [
       { type: "user", message: { role: "user", content: [{ type: "tool_result", tool_use_id: "ask1", content: "工具原文" }] },
         toolUseResult: { answers: { 选哪项: ["甲", "乙"], 补充: "已确认" }, annotations: { 选哪项: { notes: "批注" } } } },
@@ -82,10 +84,12 @@ describe("历史正文索引兼容", () => {
     ].map((record) => JSON.stringify(record)).join("\n") + "\n");
     const next = path.join(directory, "next");
     const { store, messages, snapshot } = await open(next, cache);
-    assert.deepEqual(messages.slice(1, 3).map((m) => m.content[0].interaction), ["question", "answer"]);
-    assert.match(messages[2].content[0].text, /甲、乙[\s\S]*批注[\s\S]*已确认/);
-    assert.equal(messages[2].turnId, "turn");
-    assert.equal(messages[3].phase, "final_answer");
+    assert.equal(messages[1].content[0].text, "途中补充");
+    assert.equal(store.query({ filter: snapshot.types, search: "途中补充", mode: "message" }, "capability").matches.length, 1);
+    assert.deepEqual(messages.slice(2, 4).map((m) => m.content[0].interaction), ["question", "answer"]);
+    assert.match(messages[3].content[0].text, /甲、乙[\s\S]*批注[\s\S]*已确认/);
+    assert.equal(messages[3].turnId, "turn");
+    assert.equal(messages[4].phase, "final_answer");
     assert.equal(messages.at(-1)?.content[0].background, "task_notification");
     assert.equal(store.query({ filter: snapshot.types, search: "批注", mode: "message" }, "capability").matches.length, 1);
     assert.doesNotMatch([...store.textChunks(snapshot.types)].join(""), /不能重放|工具原文/);

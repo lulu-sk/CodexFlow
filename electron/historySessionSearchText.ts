@@ -21,8 +21,9 @@ const TEXT_TYPES = new Set(["text", "input_text", "output_text"]);
 
 type SourceVersion = { stat: Stats; signature: string; auxiliarySize: number };
 
-/** 旧解析规则可能收录保密回答，升级前不把旧正文用于搜索。 */
+/** 解析规则变化时按来源重建正文，升级前不使用旧版搜索结果。 */
 export function historyBodyFormat(provider: SessionSearchSource["providerId"]): string {
+  if (provider === "claude") return "claude-v2|";
   return provider === "codex" ? "questions-v2|" : "questions-v1|";
 }
 
