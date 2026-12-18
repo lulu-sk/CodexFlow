@@ -56,7 +56,7 @@ export function ConsoleInputPanel({ initialHeight, onHeightChange, hidden, compa
 
   if (hidden) return null;
   return (
-    <div className="relative z-30 mt-0.5 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
+    <div data-capture-group="input" className="relative z-30 mt-0.5 flex w-full shrink-0 flex-col" style={{ maxHeight: `${MAX_INPUT_SHARE * 100}%` }}>
       <div
         role="separator"
         tabIndex={0}

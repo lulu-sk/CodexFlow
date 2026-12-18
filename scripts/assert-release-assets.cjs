@@ -63,6 +63,7 @@ function checkBeforePack() {
   requireRepoFile("dist/electron/update/apply.js", "更新助手");
   requireRepoFile("dist/electron/windows-environment.exe", "Windows 更新进程与路径检查");
   requireRepoFile("dist/electron/terminal-admin.exe", "Windows 管理员终端");
+  requireRepoFile("dist/electron/desktop-capture.exe", "Windows 桌面截图");
   requireRepoFile("dist/electron/preload.js", "预加载脚本");
   requireRepoFile("web/dist/index.html", "前端入口");
 }
@@ -87,6 +88,7 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/terminal-admin.exe")), "Windows 管理员终端");
   for (const file of ["cfctl.exe", "cfctl.exe.cjs", "cfctl.exe.json"])
     requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron", file)), "应用内 AI 联动");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/desktop-capture.exe")), "Windows 桌面截图");
   requireAsarFile(archivePath, "dist\\electron\\preload.js", "预加载脚本");
   requireAsarFile(archivePath, "web\\dist\\index.html", "前端入口");
   const { UPDATE_MANIFEST } = require("../dist/electron/update/types");

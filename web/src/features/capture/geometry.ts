@@ -1,0 +1,80 @@
+import type { Rect } from "./privacy";
+
+/** 鼠标下最小的可遮挡单元。 */
+export function unitAt<T extends { box: Rect }>(units: T[], x: number, y: number): T | null {
+  let best: T | null = null;
+  for (const u of units) if (inside(u.box, x, y) && (!best || u.box.w * u.box.h < best.box.w * best.box.h)) best = u;
+  return best;
+}
+
+/** 规范化任意拖动方向，裁剪由画布负责。 */
+export function normRect(x1: number, y1: number, x2: number, y2: number): Rect {
+  return { x: Math.min(x1,x2), y: Math.min(y1,y2), w: Math.abs(x2-x1), h: Math.abs(y2-y1) };
+}
+/** 滚轮每格向四边各增减一个物理像素，贴边时不超出桌面。 */
+export function wheelRect(r: Rect, full: Rect, step: number, sx: number, sy: number, lock: boolean) {
+  const dx=step/sx, dy=lock ? dx*r.h/r.w : step/sy;
+  if (r.w+dx*2 < 1/sx || r.h+dy*2 < 1/sy) return r;
+  const x=Math.max(0,r.x-dx), y=Math.max(0,r.y-dy);
+  const w=Math.min(full.w,r.x+r.w+dx)-x, h=Math.min(full.h,r.y+r.h+dy)-y;
+  if (!lock) return { x,y,w,h };
+  const factor=Math.min(w/r.w,h/r.h);
+  return { x,y,w:r.w*factor,h:r.h*factor };
+}
+
+/** 只沿当前可见控件的父级向上查找，跳过后方窗口和重复矩形。 */
+export function hoverStack(regions: Rect[], full: Rect, x:number,y:number) {
+  const stack: Rect[]=[];
+  for (const r of [...regions,full]) {
+    if (!inside(r,x,y)) continue;
+    const last=stack.at(-1);
+    if (!last || (r.w*r.h>last.w*last.h && inside(r,last.x,last.y) && inside(r,last.x+last.w,last.y+last.h))) stack.push(r);
+  }
+  return stack;
+}
+export const directions = ["nw","n","ne","e","se","s","sw","w"];
+/** 方向和控制点共用同一顺序。 */
+export function handlesOf(r: Rect): Array<[number, number]> {
+  return directions.map(d => [r.x + (d.includes("w") ? 0 : d.includes("e") ? r.w : r.w/2),
+    r.y + (d.includes("n") ? 0 : d.includes("s") ? r.h : r.h/2)]);
+}
+
+/** 选区外按下时拖动相邻的边或角。 */
+export function outsideEdge(r: Rect, x: number, y: number) {
+  return (y < r.y ? "n" : y > r.y+r.h ? "s" : "") + (x < r.x ? "w" : x > r.x+r.w ? "e" : "");
+}
+
+/** 点是否在矩形内。 */
+export function inside(r: Rect, x: number, y: number) {
+  return x >= r.x && x <= r.x + r.w && y >= r.y && y <= r.y + r.h;
+}
+
+/** 数值夹在区间内。 */
+export function clamp(v: number, min: number, max: number) {
+  return Math.max(min, Math.min(max, v));
+}
+
+/** 获取拖动的边或角。 */
+export function edge(r: Rect, x: number, y: number) {
+  if (!inside({ x: r.x - 6, y: r.y - 6, w: r.w + 12, h: r.h + 12 }, x, y)) return "";
+  const h = Math.abs(x - r.x) < 6 ? "w" : Math.abs(x - r.x - r.w) < 6 ? "e" : "";
+  const v = Math.abs(y - r.y) < 6 ? "n" : Math.abs(y - r.y - r.h) < 6 ? "s" : "";
+  return v + h;
+}
+
+/** 对边固定，锁定比例时根据可用空间收缩。 */
+export function resize(r: Rect, handle: string, x: number, y: number, lock: boolean, full: Rect) {
+  const left = handle.includes("w") ? r.x + r.w : r.x, top = handle.includes("n") ? r.y + r.h : r.y;
+  const horizontal = /w|e/.test(handle), vertical = /n|s/.test(handle);
+  const west = horizontal && (x < left || (x === left && handle.includes("w")));
+  const north = vertical && (y < top || (y === top && handle.includes("n")));
+  const maxW = west ? left : full.w - left, maxH = north ? top : full.h - top;
+  let w = horizontal ? clamp(Math.abs(x-left), 1, maxW) : r.w;
+  let h = vertical ? clamp(Math.abs(y-top), 1, maxH) : r.h;
+  if (lock) {
+    const ratio = r.w / r.h;
+    w = Math.min(/w|e/.test(handle) ? w : h * ratio, maxW, maxH * ratio);
+    h = w / ratio;
+  }
+  return { x: west ? left - w : left, y: north ? top - h : top, w, h };
+}

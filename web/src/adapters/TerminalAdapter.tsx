@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
+import { terminalViews } from "@/features/capture/terminal";
 
 import { showNotice } from "@/lib/message-dialog";
 import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider } from "@xterm/xterm";
@@ -2900,6 +2901,18 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       try { removeAppLevelListeners?.(); } catch {} finally { removeAppLevelListeners = null; }
       container = el;
       term!.open(el);
+      const screen = el.querySelector(".xterm-screen");
+      if (screen) terminalViews.set(screen, {
+        get rows() { return term?.rows ?? 0; },
+        blank: row => {
+          const buffer = term?.buffer.active;
+          return !!buffer && buffer.getLine(buffer.viewportY + row)?.translateToString(true) === "";
+        },
+        get revision() { return screenRevision; },
+        get top() { return term?.buffer.active.viewportY ?? 0; },
+        get bottom() { return term?.buffer.active.baseY ?? 0; },
+        scroll: line => term?.scrollToLine(line),
+      });
       try { dlog(`[adapter] mount.open dpr=${window.devicePixelRatio || 1}`); } catch {}
       try { installViewportScrollDebugListener(); } catch {}
       try { logCurrentScrollState("mount.open", `dpr=${(window.devicePixelRatio || 1).toFixed(2)}`); } catch {}

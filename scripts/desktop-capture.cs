@@ -1,0 +1,227 @@
+// Windows 虚拟桌面使用物理像素，避免跨屏时按各显示器缩放后出现接缝。
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.IO;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+
+internal static class DesktopCapture {
+  [StructLayout(LayoutKind.Sequential)]
+  struct Bounds { public int Left, Top, Right, Bottom; }
+  [StructLayout(LayoutKind.Sequential)]
+  struct BitmapInfo {
+    public int Size, Width, Height;
+    public short Planes, Bits;
+    public int Compression, ImageSize, XPels, YPels, Used, Important;
+  }
+  [DllImport("user32.dll")] static extern IntPtr GetDC(IntPtr window);
+  [DllImport("user32.dll")] static extern int ReleaseDC(IntPtr window, IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateCompatibleDC(IntPtr dc);
+  [DllImport("gdi32.dll")] static extern IntPtr CreateDIBSection(IntPtr dc, ref BitmapInfo info, uint usage, out IntPtr data, IntPtr section, uint offset);
+  [DllImport("gdi32.dll")] static extern IntPtr SelectObject(IntPtr dc, IntPtr bitmap);
+  [DllImport("gdi32.dll")] static extern bool BitBlt(IntPtr dc, int x, int y, int w, int h, IntPtr source, int sx, int sy, uint mode);
+  [DllImport("gdi32.dll")] static extern bool GdiFlush();
+  [DllImport("gdi32.dll")] static extern bool DeleteObject(IntPtr bitmap);
+  [DllImport("gdi32.dll")] static extern bool DeleteDC(IntPtr dc);
+  delegate bool Visitor(IntPtr window, IntPtr data);
+  [DllImport("kernel32.dll")] static extern IntPtr GetStdHandle(int id);
+  [DllImport("kernel32.dll")] static extern bool PeekNamedPipe(IntPtr pipe, IntPtr buffer, int size, IntPtr read, out int available, IntPtr remaining);
+  [DllImport("kernel32.dll")] static extern bool WriteFile(IntPtr handle, IntPtr data, int length, out int written, IntPtr overlapped);
+  [DllImport("user32.dll")] static extern IntPtr SetThreadDpiAwarenessContext(IntPtr context);
+  [DllImport("user32.dll")] static extern bool EnumWindows(Visitor visit, IntPtr data);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr parent, Visitor visit, IntPtr data);
+  [DllImport("user32.dll")] static extern bool GetWindowRect(IntPtr window, out Bounds rect);
+  [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
+  [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
+  [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
+  [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Bounds rect);
+  [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int key, out Bounds rect, int size);
+  [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int key, out int value, int size);
+
+  // 固定四个整数，避免把任何窗口标题或进程信息带到渲染层。
+  static void WriteRect(BinaryWriter output, Rectangle rect) {
+    output.Write(rect.X);
+    output.Write(rect.Y);
+    output.Write(rect.Width);
+    output.Write(rect.Height);
+  }
+
+  // 只取可见且未最小化的窗口，保留从前到后的顺序。
+  static List<Rectangle> Regions(Rectangle desktop, IntPtr owner, out int front) {
+    var regions = new List<Rectangle>();
+    int above = -1;
+    EnumWindows(delegate(IntPtr window, IntPtr data) {
+      if (window == owner) above = regions.Count;
+      Bounds box;
+      int hidden;
+      if (IsWindowVisible(window) && !IsIconic(window) &&
+          DwmGetWindowAttribute(window, 14, out hidden, 4) == 0 && hidden == 0 &&
+          DwmGetWindowAttribute(window, 9, out box, 16) == 0) {
+        var rect = Rectangle.Intersect(desktop, Rectangle.FromLTRB(box.Left, box.Top, box.Right, box.Bottom));
+        if (rect.Width > 8 && rect.Height > 8 && rect != desktop) {
+          // 保持顶层窗口遮挡顺序，同一窗口内先命中最小的可见控件。
+          var children = new List<Rectangle>();
+          EnumChildWindows(window, delegate(IntPtr child, IntPtr unused) {
+            Bounds item;
+            if (IsWindowVisible(child) && GetWindowRect(child, out item)) {
+              var part = Rectangle.Intersect(rect, Rectangle.FromLTRB(item.Left, item.Top, item.Right, item.Bottom));
+              if (part.Width > 8 && part.Height > 8 && part != rect) children.Add(part);
+            }
+            return children.Count < 256;
+          }, IntPtr.Zero);
+          children.Sort((a,b) => (a.Width*a.Height).CompareTo(b.Width*b.Height));
+          regions.AddRange(children);
+          regions.Add(rect);
+        }
+      }
+      return true;
+    }, IntPtr.Zero);
+    front = Math.Max(0, above);
+    return regions;
+  }
+
+  // 桌面不含透明像素，用高字节记录连续同色像素数，边压缩边传输。
+  static void WriteDesktop(BinaryWriter output, IntPtr data, int length) {
+    var pixels = new int[131072];
+    var bytes = new byte[pixels.Length * 4];
+    for (int offset = 0; offset < length; offset += pixels.Length) {
+      int count = Math.Min(length - offset, pixels.Length), used = 0;
+      Marshal.Copy(IntPtr.Add(data, offset * 4), pixels, 0, count);
+      for (int i = 0; i < count;) {
+        int color = pixels[i], start = i++;
+        while (i < count && pixels[i] == color && i - start < 255) i++;
+        pixels[used++] = ((i - start) << 24) | (color & 0xffffff);
+      }
+      Buffer.BlockCopy(pixels, 0, bytes, 0, used * 4);
+      output.Write(bytes, 0, used * 4);
+    }
+  }
+
+  // 由主进程传入本应用的窗口句柄；滚动模式只抓用户指定的矩形。
+  static int Main(string[] args) {
+    try {
+      if (args.Length == 1 && args[0] == "ocr") return DesktopOcr.Run();
+      SetThreadDpiAwarenessContext(new IntPtr(-4));
+      // 混合缩放跨屏时 Electron 会再次换算尺寸。窗口换屏后再按物理像素定位。
+      if (args.Length == 3 && args[0] == "pin") {
+        var pin = new IntPtr(long.Parse(args[1]));
+        int process;
+        if (GetWindowThreadProcessId(pin, out process) == 0 || process != int.Parse(args[2]) || IsWindowVisible(pin)) return 3;
+        // 仅在该贴图存活时接收物理位置，避免每次缩放都重新启动进程。
+        bool first = true;
+        for (;;) {
+          string request = Console.ReadLine();
+          if (request == null) return 0;
+          var fields = request.Split(' ');
+          if (fields.Length != 4) return 3;
+          int x = int.Parse(fields[0]), y = int.Parse(fields[1]), w = int.Parse(fields[2]), h = int.Parse(fields[3]);
+          if (w < 1 || h < 1 || GetWindowThreadProcessId(pin, out process) == 0 || process != int.Parse(args[2])) return 3;
+          for (int pass = 0; pass < 2; pass++) {
+            // 不让系统在窗口尺寸变更前把小贴图强制撑到默认最小尺寸。
+            if (!SetWindowPos(pin, IntPtr.Zero, x, y, w, h, 0x0414)) return 3;
+            Bounds b;
+            if (GetWindowRect(pin, out b) && b.Left == x && b.Top == y && b.Right == x+w && b.Bottom == y+h) break;
+            if (pass == 1) return 3;
+          }
+          if (first) { Console.WriteLine("ready"); first = false; }
+        }
+      }
+      // 预热时只初始化系统组件，收到请求后才读取窗口和像素。
+      bool streaming = args.Length == 3 && args[0] == "wait";
+      if (streaming) {
+        // 指令已在管道中时立即取帧，空闲等待时才提前加载显示器组件。
+        int available;
+        if (PeekNamedPipe(GetStdHandle(-10), IntPtr.Zero, 0, IntPtr.Zero, out available, IntPtr.Zero) &&
+            available == 0 && Screen.AllScreens.Length == 0) return 2;
+        var pending = new IntPtr(long.Parse(args[1]));
+        int pid;
+        if (GetWindowThreadProcessId(pending,out pid) == 0 || pid != int.Parse(args[2]) || IsWindowVisible(pending)) return 3;
+        var desktop = SystemInformation.VirtualScreen;
+        if (!SetWindowPos(pending,IntPtr.Zero,desktop.X,desktop.Y,desktop.Width,desktop.Height,0x0014)) return 3;
+        var request = Console.ReadLine();
+        if (request == null) return 0;
+        args = request.Split(' ');
+        if (args.Length != 2 || long.Parse(args[1]) != pending.ToInt64()) return 2;
+      }
+      var area = SystemInformation.VirtualScreen;
+      Screen[] screens = null;
+      var owner = Rectangle.Empty;
+      var regions = new List<Rectangle>();
+      System.Threading.Thread listing = null;
+      int front = 0;
+      if (args.Length == 2) {
+        var window = new IntPtr(long.Parse(args[0]));
+        var overlay = new IntPtr(long.Parse(args[1]));
+        var pos = Point.Empty;
+        Bounds bounds;
+        if (!ClientToScreen(window, ref pos) || !GetClientRect(window, out bounds)) return 2;
+        owner = new Rectangle(pos.X, pos.Y, bounds.Right, bounds.Bottom);
+        // 枚举窗口和显卡读回互不依赖，不能让枚举延迟桌面冻结。
+        listing = new System.Threading.Thread(() => {
+          SetThreadDpiAwarenessContext(new IntPtr(-4));
+          regions = Regions(area, window, out front);
+          try { screens = Screen.AllScreens; } catch { /* 主线程读回后重试。 */ }
+        });
+        listing.Start();
+        // 在预热后换屏时重新定位，正常截图无需再触发一次跨屏布局。
+        Bounds actual;
+        if (!GetWindowRect(overlay,out actual) || Rectangle.FromLTRB(actual.Left,actual.Top,actual.Right,actual.Bottom) != area)
+          if (!SetWindowPos(overlay, new IntPtr(-1), area.X, area.Y, area.Width, area.Height, 0x0010)) return 3;
+      } else if (args.Length == 4) {
+        var crop = new Rectangle(int.Parse(args[0]), int.Parse(args[1]), int.Parse(args[2]), int.Parse(args[3]));
+        if (!area.Contains(crop)) return 4;
+        area = crop;
+      } else return 5;
+      if ((long)area.Width * area.Height > 32000000) return 6;
+      // 负高度让扫描行从上到下排列，直接写管道，无需锁图和复制像素。
+      var info = new BitmapInfo { Size = 40, Width = area.Width, Height = -area.Height, Planes = 1, Bits = 32 };
+      var screenDC = GetDC(IntPtr.Zero);
+      if (screenDC == IntPtr.Zero) return 7;
+      var dc = CreateCompatibleDC(screenDC);
+      IntPtr data;
+      var bitmap = CreateDIBSection(screenDC, ref info, 0, out data, IntPtr.Zero, 0);
+      var old = SelectObject(dc, bitmap);
+      try {
+        using (var output = new BinaryWriter(Console.OpenStandardOutput())) {
+          // 先发尺寸，编辑器可在系统读回期间分配画布。
+          WriteRect(output, area);
+          output.Flush();
+          if (old == IntPtr.Zero || data == IntPtr.Zero ||
+              !BitBlt(dc, 0, 0, area.Width, area.Height, screenDC, area.X, area.Y, 0x00CC0020) || !GdiFlush()) return 7;
+          if (listing != null) listing.Join();
+          WriteRect(output, owner);
+          output.Write(regions.Count);
+          if (screens == null) screens = Screen.AllScreens;
+          if (screens.Length == 0) return 2;
+          output.Write(screens.Length);
+          output.Write(front);
+          foreach (var screen in screens) WriteRect(output, screen.Bounds);
+          foreach (var rect in regions) WriteRect(output, rect);
+          output.Flush();
+          if (streaming) {
+            WriteDesktop(output, data, area.Width * area.Height);
+            // 零长度游程表示画面已齐，主进程无需等待系统释放图形资源。
+            output.Write(0);
+            return 0;
+          }
+          var pipe = GetStdHandle(-11);
+          int length = area.Width * area.Height * 4;
+          for (int offset = 0; offset < length;) {
+            int written;
+            if (!WriteFile(pipe, IntPtr.Add(data, offset), Math.Min(1048576, length-offset), out written, IntPtr.Zero) || written <= 0) return 7;
+            offset += written;
+          }
+        }
+      } finally {
+        if (old != IntPtr.Zero) SelectObject(dc, old);
+        DeleteObject(bitmap);
+        DeleteDC(dc);
+        ReleaseDC(IntPtr.Zero, screenDC);
+      }
+      return 0;
+    } catch { return 1; }
+  }
+}
