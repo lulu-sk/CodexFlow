@@ -587,13 +587,19 @@ describe("输入框暂存", () => {
     expect(resolveDraftChips({ ...item, projectPath: "/example" }, target)[0].wslPath).toBe("/example/docs/note.txt");
   });
 
-  it("同一入口保存和取回，不显示数量，编辑时可右键追加", async () => {
+  it("存入和暂存始终分开，不显示数量，支持悬停和方向键预览后追加", async () => {
     const mounted = createMountedRoot();
     const onDraft = vi.fn(() => true);
     const item = { id: "one", savedAt: 1, draft: "待取回", projectPath: "C:\\Source", chips: [{ fileName: "notes.png", winPath: "notes.png" }] };
     try {
       await act(async () => mounted.root.render(<PromptActions chips={[]} draft="" saved={[]} onDraft={onDraft} />));
       const trigger = mounted.host.querySelector<HTMLButtonElement>("button[popovertarget]")!;
+      const [copy, store, list] = mounted.host.querySelectorAll("button");
+      expect(copy.disabled).toBe(true);
+      expect(store.disabled).toBe(true);
+      expect(list.disabled).toBe(false);
+      expect(trigger.childElementCount).toBe(1);
+      expect(trigger.textContent).toBe("savedDrafts");
       expect(trigger.querySelector("svg.lucide-inbox")).toBeTruthy();
       const panel = mounted.host.querySelector<HTMLElement>('[role="dialog"]')!;
       panel.showPopover = vi.fn();
@@ -605,10 +611,15 @@ describe("输入框暂存", () => {
       const legacy = { ...item, id: "legacy", projectPath: undefined };
       await act(async () => mounted.root.render(<PromptActions project={{ winPath: "C:\\Target" }} chips={[]} draft="正在写" saved={[item, legacy]} onDraft={onDraft} />));
       expect(trigger.querySelector("svg.lucide-inbox-full")).toBeTruthy();
-      expect(trigger.childElementCount).toBe(1);
       expect(trigger.textContent).toBe("savedDrafts");
-      expect(mounted.host.querySelectorAll("button")).toHaveLength(2);
-      await act(async () => trigger.click());
+      expect(copy.disabled).toBe(false);
+      expect(store.disabled).toBe(false);
+      expect(copy.textContent).toBe("terminal:copyPrompt");
+      expect(store.textContent).toBe("");
+      expect(store.getAttribute("aria-label")).toBe("storeDraft");
+      expect(store.closest('[role="group"]')?.contains(trigger)).toBe(true);
+      expect(list).toBe(trigger);
+      await act(async () => store.click());
       expect(onDraft).toHaveBeenCalledWith({ type: "store" });
       expect(panel.showPopover).toHaveBeenCalledOnce();
       await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
@@ -617,7 +628,14 @@ describe("输入框暂存", () => {
       expect(panel.textContent).toContain("notes.png");
       expect(panel.querySelectorAll("img")).toHaveLength(1);
       expect(panel.querySelector("img")?.getAttribute("src")).toBe("file:///C:/Source/notes.png");
-      await act(async () => panel.querySelector("button")!.click());
+      const rows = panel.querySelectorAll<HTMLButtonElement>("button[aria-current]");
+      await act(async () => { rows[1].dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+      expect(panel.querySelector("img")).toBeNull();
+      await act(async () => { rows[1].focus(); });
+      await act(async () => { rows[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
+      expect(rows[0].getAttribute("aria-current")).toBe("true");
+      expect(panel.querySelector("img")).toBeTruthy();
+      await act(async () => Array.from(panel.querySelectorAll("button")).find(button => button.textContent === "appendDraft")!.click());
       expect(onDraft).toHaveBeenLastCalledWith({ type: "take", item });
       expect(panel.hidePopover).toHaveBeenCalledOnce();
       await act(async () => mounted.root.render(<PromptActions chips={[]} draft="待取回" saved={[]} onDraft={onDraft} />));
