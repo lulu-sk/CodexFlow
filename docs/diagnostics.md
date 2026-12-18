@@ -1,5 +1,7 @@
 # 诊断日志与卡顿排查
 
+运行几天后打字、切标签、滚动一起变慢时，先按[连续运行 72 小时复查](./electron-72h-diagnosis.zh-CN.md)保留现场并只读采样。提前卡顿可以立即查。
+
 在当前配置目录打开 `debug.config.jsonc`。Windows 默认位置为 `%APPDATA%/codexflow/debug.config.jsonc`。保留其他设置，按需调整以下两项。
 
 - 把 `global` 下的 `diagLog` 设为 `true`，主进程和界面会开始记录详细日志。保存后生效。
