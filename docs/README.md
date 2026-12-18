@@ -16,6 +16,7 @@
 | 历史缓存占多少空间？清理会删原文吗？ | [缓存位置、迁移和清理](./history-detail-cache-design.zh-CN.md) · [Codex 压缩历史与删除边界](./codex-compressed-history.zh-CN.md) |
 | 升级后如何检查项目顺序、收藏和工作区？ | [保存位置与兼容规则](./project-layout-upgrade-compatibility.zh-CN.md) |
 | 更新失败怎样恢复？怎样预览更新说明？ | [应用内更新](./in-app-update-design.zh-CN.md) |
+| 运行几天后打字、切标签、滚动都卡？ | [连续运行 72 小时复查与现场采样](./electron-72h-diagnosis.zh-CN.md) |
 | 界面卡住，去哪里找日志？ | [诊断日志与卡顿排查](./diagnostics.md) · [Windows 画面合成补丁说明](../vendor/chromium-patches/README.zh-CN.md) |
 | 怎样加一种语言？ | [多语言指南](./i18n.md) · [当前英文模板](../web/src/locales/en) |
 | Git 操作怎样避免覆盖未保存的改动？ | [推送、冲突、变基和工作树安全检查](./git-upstream-history-2026-11-16.zh-CN.md) |
