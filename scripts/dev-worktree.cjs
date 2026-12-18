@@ -201,19 +201,11 @@ function resolveNpmRunner() {
  * 获取当前平台的 Electron 可执行文件路径（优先使用本地 node_modules）。
  */
 function resolveElectronCommand(projectRoot) {
-  try {
-    // 说明：在 Node 环境下，electron npm 包会导出“electron 可执行文件路径”字符串
-    // 这样可以规避 Windows 下 `.cmd` shim 以及 PATH 搜索带来的不确定性
-    const electron = require("electron");
-    if (typeof electron === "string" && electron.trim()) return electron.trim();
-  } catch {}
-
-  // 回退：直接指向 electron 包内的 dist 二进制（跨平台）
-  if (process.platform === "darwin") {
-    return path.join(projectRoot, "node_modules", "electron", "dist", "Electron.app", "Contents", "MacOS", "Electron");
-  }
-  const bin = process.platform === "win32" ? "electron.exe" : "electron";
-  return path.join(projectRoot, "node_modules", "electron", "dist", bin);
+  // 新版 require("electron") 在缺失时会同步下载，绕过下方的安装超时。
+  const dist = process.env.ELECTRON_OVERRIDE_DIST_PATH || path.join(projectRoot, "node_modules", "electron", "dist");
+  if (process.platform === "darwin" || process.platform === "mas")
+    return path.join(dist, "Electron.app", "Contents", "MacOS", "Electron");
+  return path.join(dist, process.platform === "win32" ? "electron.exe" : "electron");
 }
 
 /**

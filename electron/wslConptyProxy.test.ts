@@ -1,6 +1,6 @@
 import { EventEmitter } from "node:events";
 import { describe, expect, it, vi } from "vitest";
-import type { WslConptyHostCommand } from "./wslConptyProtocol";
+import { forwardTerminalOutput, type WslConptyHostCommand } from "./wslConptyProtocol";
 import {
   spawnIsolatedWslConpty,
   type ForkWslConptyHost,
@@ -12,7 +12,7 @@ type FakeHost = EventEmitter & WslConptyHostProcess & {
 };
 
 /** 创建可观察命令并主动模拟宿主事件的工具进程桩。 */
-function createFakeHost(): FakeHost {
+function createFakeHost(pid = 42): FakeHost {
   const host = new EventEmitter() as FakeHost;
   host.posted = [];
   host.postMessage = vi.fn((command: WslConptyHostCommand) => {
@@ -22,7 +22,7 @@ function createFakeHost(): FakeHost {
     queueMicrotask(() => {
       host.emit("message", {
         type: "ready",
-        pid: 42,
+        pid,
         cols: 120,
         rows: 30,
         process: "wsl.exe",
@@ -60,6 +60,20 @@ function createFork(host: FakeHost): ForkWslConptyHost {
 }
 
 describe("IsolatedWslConptyPty", () => {
+  it("连接后首次输出补发进程号，后续输出保持原格式", async () => {
+    const host = createFakeHost(0);
+    const terminal = await spawnIsolatedWslConpty(createOptions(), createFork(host));
+    const inner = { pid: 0, onData: vi.fn() };
+    const send = vi.fn(event => host.emit("message", event));
+    forwardTerminalOutput(inner, send);
+    inner.pid = 42;
+    const [output] = inner.onData.mock.calls[0];
+    output("first");
+    output("second");
+    expect(terminal.pid).toBe(42);
+    expect(send).toHaveBeenLastCalledWith({ type: "data", data: "second" });
+  });
+
   it("应等待独立宿主就绪并保留 WSL ConPTY 元数据", async () => {
     const host = createFakeHost();
     const fork = createFork(host);

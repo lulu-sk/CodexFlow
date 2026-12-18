@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-import type { IWindowsPtyForkOptions } from "node-pty";
+import type { IPty, IWindowsPtyForkOptions } from "node-pty";
 import type {
   TerminalPaletteColors,
   WslConptyBackend,
@@ -38,8 +38,19 @@ export type WslConptyHostEvent =
       backend: WslConptyBackend;
       fallbackReason?: string;
     }
-  | { type: "data"; data: string }
+  | { type: "data"; data: string; pid?: number }
   | { type: "exit"; exitCode: number; signal?: number }
   | { type: "fallback"; reason: string }
   | { type: "diagnostic"; message: string }
   | { type: "init-error"; error: string };
+
+/** Windows 终端异步连接，首次输出时补发启动阶段尚未分配的进程号。 */
+export function forwardTerminalOutput(terminal: Pick<IPty, "pid" | "onData">, send: (event: WslConptyHostEvent) => void): void {
+  let needsPid = !terminal.pid;
+  terminal.onData(data => {
+    if (needsPid && terminal.pid > 0) {
+      needsPid = false;
+      send({ type: "data", data, pid: terminal.pid });
+    } else send({ type: "data", data });
+  });
+}

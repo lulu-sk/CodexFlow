@@ -557,7 +557,7 @@ export class HistoryDetailService {
     await Promise.all([this.reader.stop(), this.writer.stop(), this.maintenance.stop(), this.imageWorker.stop()]);
   }
 
-  /** 原图复制校验窗口归属，复用图片服务预检后交给隔离进程写剪贴板。 */
+  /** 原图复制校验窗口归属，复用图片服务预检后再写剪贴板。 */
   async copyImage(owner: number, sources: string[]): Promise<void> {
     let error: unknown;
     for (const source of sources) {

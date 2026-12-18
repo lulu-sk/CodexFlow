@@ -2,71 +2,77 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { randomUUID } from "node:crypto";
-import type { Clipboard } from "electron";
+import { ClipboardItem, type Clipboard } from "electron";
 import { hasVirtualClipboardFiles } from "./clipboardFiles";
 
-type ClipboardPort = Pick<Clipboard, "availableFormats" | "has" | "readText" | "readHTML" | "readRTF" | "readImage" | "readBookmark" | "write" | "writeText">;
-type ClipboardSnapshot = Parameters<Clipboard["write"]>[0];
+type ClipboardPort = Pick<Clipboard, "read" | "has" | "readText" | "write" | "writeText" | "clear">;
 type PasteResult = { ok: boolean; token?: string; error?: string };
-const RESTORABLE_FORMATS = new Set(["text/plain", "text/html", "text/rtf", "image/png", "image/bmp", "image/jpeg", "text/x-moz-url"]);
+const RESTORABLE_FORMATS = new Set(["text/plain", "text/html", "text/rtf", "image/png", "image/jpeg", "image/bmp", "text/x-moz-url", "electron application/bookmark"]);
 const PASTE_LEASE_TIMEOUT_MS = 10_000;
+
+/** 读取端对象不能直接写回。先取全受支持的内容，再允许借用剪贴板。 */
+export async function snapshotClipboard(clipboard: Pick<Clipboard, "read" | "has">): Promise<ClipboardItem[] | null> {
+  if (process.platform === "win32" && await hasVirtualClipboardFiles(clipboard)) return null;
+  const items = await clipboard.read();
+  const snapshot: ClipboardItem[] = [];
+  for (const item of items) {
+    const data: Record<string, Blob | Electron.ClipboardBookmark> = {};
+    for (const type of item.types) {
+      if (!RESTORABLE_FORMATS.has(type)) return null;
+      data[type] = await item.getType(type);
+    }
+    if (item.types.length) snapshot.push(new ClipboardItem(data));
+  }
+  return snapshot;
+}
 
 /** 为终端原生粘贴临时借用剪贴板，并保护原内容和期间发生的用户复制。 */
 export class TerminalClipboardPasteManager {
-  private lease: { id: string; token: string; text: string; snapshot: ClipboardSnapshot; timer: ReturnType<typeof setTimeout> } | null = null;
+  private lease: { id: string; token: string; text: string; snapshot: ClipboardItem[]; timer: ReturnType<typeof setTimeout> } | null = null;
+  private pending?: Promise<PasteResult>;
 
   /** 注入剪贴板接口，使租借和恢复逻辑可独立验证。 */
   constructor(private readonly clipboard: ClipboardPort) {}
 
-  /** 保存可恢复的原内容；并发粘贴或不支持的格式保持原剪贴板不动。 */
-  begin(id: string, text: string): PasteResult {
-    if (this.lease)
-      return { ok: false, error: "clipboard-busy" };
-    if (!id || !text || text.length > 4_000_000)
-      return { ok: false, error: "invalid-paste" };
-    try {
-      if (this.clipboard.availableFormats().some((format) => !RESTORABLE_FORMATS.has(format))
-        || (process.platform === "win32" && hasVirtualClipboardFiles(this.clipboard)))
-        return { ok: false, error: "clipboard-format-unavailable" };
-      const snapshot: ClipboardSnapshot = {
-        text: this.clipboard.readText(),
-        html: this.clipboard.readHTML(),
-        rtf: this.clipboard.readRTF(),
-        image: this.clipboard.readImage(),
-        bookmark: this.clipboard.readBookmark().title,
-      };
+  /** 从首次异步读取到写入结束都独占剪贴板，禁止两个终端同时借用。 */
+  async begin(id: string, text: string): Promise<PasteResult> {
+    if (this.pending || this.lease) return { ok: false, error: "clipboard-busy" };
+    if (!id || !text || text.length > 4_000_000) return { ok: false, error: "invalid-paste" };
+    return this.run(async () => {
+      const snapshot = await snapshotClipboard(this.clipboard);
+      if (!snapshot) return { ok: false, error: "clipboard-format-unavailable" };
       const token = randomUUID();
-      const timer = setTimeout(() => this.finish(id, token), PASTE_LEASE_TIMEOUT_MS);
+      await this.clipboard.writeText(text);
+      const timer = setTimeout(() => void this.finish(id, token), PASTE_LEASE_TIMEOUT_MS);
       timer.unref?.();
       this.lease = { id, token, text, snapshot, timer };
-      this.clipboard.writeText(text);
       return { ok: true, token };
-    } catch (error) {
-      this.dispose();
-      return { ok: false, error: String(error) };
-    }
+    });
   }
 
-  /** 只释放对应终端的租借；用户已复制新内容时保留新内容，并报告粘贴未能确认。 */
-  finish(id: string, token: string): PasteResult {
+  /** 仅恢复当前租借，用户新复制的内容优先。 */
+  async finish(id: string, token: string): Promise<PasteResult> {
     const lease = this.lease;
-    if (!lease || lease.id !== id || lease.token !== token)
-      return { ok: false, error: "paste-expired" };
+    if (!lease || lease.id !== id || lease.token !== token) return { ok: false, error: "paste-expired" };
     this.lease = null;
     clearTimeout(lease.timer);
-    try {
-      if (this.clipboard.readText() !== lease.text)
-        return { ok: false, error: "clipboard-changed" };
-      this.clipboard.write(lease.snapshot);
+    return this.run(async () => {
+      if (await this.clipboard.readText() !== lease.text) return { ok: false, error: "clipboard-changed" };
+      if (lease.snapshot.length) await this.clipboard.write(lease.snapshot);
+      else await this.clipboard.clear();
       return { ok: true };
-    } catch (error) {
-      return { ok: false, error: String(error) };
-    }
+    });
   }
 
-  /** 退出应用或准备失败时立即恢复仍由本次粘贴持有的剪贴板。 */
-  dispose(): void {
-    if (this.lease)
-      this.finish(this.lease.id, this.lease.token);
+  /** 保存正在执行的读写，退出时等它完成再决定是否需要恢复。 */
+  private run(operation: () => Promise<PasteResult>): Promise<PasteResult> {
+    this.pending = operation().catch(error => ({ ok: false, error: String(error) })).finally(() => { this.pending = undefined; });
+    return this.pending;
+  }
+
+  /** 只有存在待恢复内容时才推迟应用退出。 */
+  dispose(): Promise<unknown> | undefined {
+    if (this.pending) return this.pending.then(() => this.dispose());
+    if (this.lease) return this.finish(this.lease.id, this.lease.token);
   }
 }

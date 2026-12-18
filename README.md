@@ -127,7 +127,7 @@
 ## 🛠️ Development & Build
 
 ### Development Environment
-- Node.js 20 recommended (used in CI)
+- Node.js 22.12 or later required for Electron. Node.js 24 is recommended and used in CI.
 - For WSL development only, install a distro (default: `Ubuntu-24.04`)
 
 ### Start Development

@@ -1103,7 +1103,7 @@ export default function PathChipsInput({
       try {
         if (needImagePreviewKeys.size > 0) {
           for (const f of droppedFiles) {
-            const p = String((f as any).path || "").trim();
+            const p = window.host?.utils?.getPathForFile?.(f)?.trim();
             if (!p) continue;
             const k = normalizeWindowsPathForDedupe(p);
             if (!needImagePreviewKeys.has(k)) continue;

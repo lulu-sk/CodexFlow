@@ -705,14 +705,16 @@ describe("PathChipsInput 文件粘贴", () => {
       const isDirectory = entry.endsWith("documents");
       return { ok: true, exists, isDirectory, isFile: exists && !isDirectory };
     });
-    vi.stubGlobal("host", { utils: { readClipboardFiles, pathExists } });
+    const files = paths.map((path) => new File([], path.split("\\").pop()!));
+    const getPathForFile = vi.fn((file: File) => paths[files.indexOf(file)] || "");
+    vi.stubGlobal("host", { utils: { readClipboardFiles, pathExists, getPathForFile } });
     try {
       await act(async () => mounted.root.render(<Harness initialDraft="已有草稿" />));
       const editor = getEditor(mounted.host);
       const paste = new Event("paste", { bubbles: true, cancelable: true });
       Object.defineProperty(paste, "clipboardData", { value: {
         types: ["Files", "text/plain"],
-        files: source === "事件路径" ? paths.map((path) => ({ path })) : [],
+        files: source === "事件路径" ? files : [],
         getData: (type: string) => type === "text/plain" ? "录屏 01.mp4" : "",
       } });
       await act(async () => {
@@ -727,10 +729,11 @@ describe("PathChipsInput 文件粘贴", () => {
       expect(editor.value).toBe("已有草稿");
       const drop = new Event("drop", { bubbles: true, cancelable: true });
       Object.defineProperty(drop, "dataTransfer", { value: {
-        files: [{ path: paths[0] }],
+        files: [files[0]],
         getData: () => "",
       } });
       await act(async () => { editor.dispatchEvent(drop); });
+      expect(getPathForFile).toHaveBeenCalledWith(files[0]);
       expect(getChipCount(mounted.host)).toBe(2);
       await dispatchKeyDown(editor, { key: "z", ctrlKey: true });
       expect(getChipCount(mounted.host)).toBe(0);

@@ -1116,7 +1116,12 @@ async function prepareStartedWslSession(
   }
 }
 const terminalClipboardPaste = new TerminalClipboardPasteManager(clipboard);
-app.on("will-quit", () => terminalClipboardPaste.dispose());
+app.once("will-quit", (event) => {
+  const restoring = terminalClipboardPaste.dispose();
+  if (!restoring) return;
+  event.preventDefault();
+  void Promise.race([restoring, new Promise(resolve => setTimeout(resolve, 3000))]).finally(() => app.quit());
+});
 const scheduledMessages = new ScheduledMessageQueue((id) => ptyManager.hasSession(id), () => {
   const tasks = scheduledMessages.list();
   for (const win of BrowserWindow.getAllWindows()) {
@@ -2701,23 +2706,25 @@ function createWindow(options?: CreateWindowOptions): void {
     const wc = win.webContents;
     wc.on('did-start-loading', () => { logWhiteScreenDiagnostic('[WC] did-start-loading'); });
     wc.on('dom-ready', () => { logWhiteScreenDiagnostic('[WC] dom-ready'); });
-    wc.on('did-finish-load', () => { logWhiteScreenDiagnostic('[WC] did-finish-load'); });
+    wc.on('did-finish-load', () => {
+      logWhiteScreenDiagnostic(`[WC] did-finish-load window=${windowId} main=${process.pid} renderer=${wc.getOSProcessId()} electron=${process.versions.electron} chrome=${process.versions.chrome}`);
+    });
     wc.on('did-frame-finish-load', (_e, isMain) => { logWhiteScreenDiagnostic(`[WC] did-frame-finish-load main=${isMain}`); });
     wc.on('did-navigate', (_e, url) => { logWhiteScreenDiagnostic(`[WC] did-navigate url=${url}`); });
     wc.on('did-navigate-in-page', (_e, url) => { logWhiteScreenDiagnostic(`[WC] did-navigate-in-page url=${url}`); });
     if (DIAG) {
-      wc.on('console-message', (_e, level, message, line, sourceId) => {
+      wc.on('console-message', ({ level, message, lineNumber: line, sourceId }) => {
         try { perfLogger.log(`[WC.console] level=${level} ${sourceId}:${line} ${message}`); } catch {}
       });
     }
   } catch {}
   try {
     const wc = win.webContents;
-    wc.on("did-start-navigation", (_event, url, isInPlace, isMainFrame) => {
+    wc.on("did-start-navigation", ({ url, isSameDocument: isInPlace, isMainFrame }) => {
       if (!isMainFrame) return;
       logWhiteScreenDiagnostic(`[WC] did-start-navigation url=${url} inPlace=${isInPlace ? 1 : 0}`);
     });
-    wc.on("will-navigate", (_event, url) => {
+    wc.on("will-navigate", ({ url }) => {
       logWhiteScreenDiagnostic(`[WC] will-navigate url=${url}`);
     });
   } catch {}
@@ -6253,7 +6260,7 @@ ipcMain.handle('history.trash', async (_e, args: { filePath?: string }) => {
 
 // Utils: clipboard + save-as
 ipcMain.handle('utils.copyText', async (_e, { text }: { text: string }) => {
-  try { clipboard.writeText(String(text ?? '')); return { ok: true }; } catch (e: any) { return { ok: false, error: String(e) }; }
+  try { await clipboard.writeText(String(text ?? '')); return { ok: true }; } catch (e: any) { return { ok: false, error: String(e) }; }
 });
 
 /**
@@ -6297,7 +6304,7 @@ ipcMain.handle('utils.normalizePathForClipboard', async (_e, { path: p }: { path
 
 ipcMain.handle('utils.readText', async () => {
   try {
-    const text = clipboard.readText();
+    const text = await clipboard.readText();
     return { ok: true, text };
   } catch (e: any) {
     return { ok: false, error: String(e) };
@@ -6511,7 +6518,7 @@ ipcMain.handle('utils.copyFileContents', async (_e, { path: p }: { path: string 
         const stat = await fsp.stat(cand);
         if (!stat.isFile()) continue;
         const text = await fsp.readFile(cand, 'utf8');
-        clipboard.writeText(text);
+        await clipboard.writeText(text);
         return { ok: true };
       } catch {}
     }
@@ -6586,7 +6593,7 @@ ipcMain.handle('images.saveDataURL', async (_e, {
 });
 
 ipcMain.handle('images.clipboardHasImage', async () => {
-  try { return { ok: true, has: images.clipboardHasImage() }; } catch (e: any) { return { ok: false, error: String(e) }; }
+  try { return { ok: true, has: await images.clipboardHasImage() }; } catch (e: any) { return { ok: false, error: String(e) }; }
 });
 
 ipcMain.handle('images.saveFromClipboard', async (_e, {
@@ -7288,7 +7295,7 @@ ipcMain.handle('utils.getWindowsInfo', async () => {
       if (m && m[1]) buildNumber = Math.max(0, Number(m[1]));
     } catch {}
     const conptyAvailable = typeof buildNumber === 'number' ? (buildNumber >= 18362) : true;
-    const backend = conptyAvailable ? 'conpty' : 'winpty';
+    const backend = conptyAvailable ? 'conpty' : undefined;
     return { ok: true, platform, buildNumber, backend, conptyAvailable } as const;
   } catch (e: any) {
     return { ok: false, error: String(e) } as const;
