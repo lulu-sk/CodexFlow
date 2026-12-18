@@ -25,11 +25,12 @@ type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
 type LocalImageLocator = { id: string; mime: string; localPath: string; pointer?: string };
-const SCHEMA = 15;
+const SCHEMA = { codex: 15, claude: 16 };
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {
   private db: Database;
+  private readonly schema: number;
   private messages: Message[] = [];
   private claudeFilePaths?: Promise<Map<string, string>>;
   private closed = false;
@@ -54,6 +55,7 @@ export class HistoryDetailStore {
 
   /** 打开本地派生数据库；数据库路径由服务端计算，界面不能指定。 */
   constructor(readonly directory: string, readonly sourcePath: string, private previousDirectory?: string, indexBytes = DETAIL_INDEX_BYTES, private provider: DetailProvider = "codex", readonlyMode = false) {
+    this.schema = SCHEMA[provider];
     if (!readonlyMode) fs.mkdirSync(directory, { recursive: true });
     const SQLite = require("better-sqlite3");
     this.db = new SQLite(path.join(directory, "index.sqlite"), { readonly: readonlyMode, fileMustExist: readonlyMode, timeout: 1000 });
@@ -102,7 +104,7 @@ export class HistoryDetailStore {
     const cached = this.db.prepare("SELECT value FROM metadata WHERE key='snapshot'").get();
     if (!cached) return undefined;
     const value = JSON.parse(cached.value);
-    return value.schema === SCHEMA && Array.isArray(value.dependencies) && value.dependencies.length && typeof value.version === "string" ? value : undefined;
+    return value.schema === this.schema && Array.isArray(value.dependencies) && value.dependencies.length && typeof value.version === "string" ? value : undefined;
   }
 
   /** 校验所有实际来源版本，防止回退、删除或替换后继续提供旧资源。 */
@@ -156,9 +158,9 @@ export class HistoryDetailStore {
     await this.seedAppend(stream, signal);
     const journal = this.db.prepare("SELECT value FROM metadata WHERE key='journal'").get();
     const checkpoint = journal && JSON.parse(journal.value);
-    const valid = checkpoint?.schema === SCHEMA && checkpoint.provider === this.provider && areCodexHistoryDependenciesCurrent(checkpoint.dependencies);
+    const valid = checkpoint?.schema === this.schema && checkpoint.provider === this.provider && areCodexHistoryDependenciesCurrent(checkpoint.dependencies);
     if (!valid) this.db.exec("DELETE FROM records; DELETE FROM resources;");
-    this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
+    this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: this.schema, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
     const last = this.db.prepare("SELECT offset FROM records ORDER BY offset DESC LIMIT 1").get();
     let resumeOffset = last?.offset || 0;
     const ordinary = stream.codexHistoryDependencies.length === 1 && !/\.zst$/i.test(stream.codexHistoryFilePath);
@@ -292,14 +294,14 @@ export class HistoryDetailStore {
       const snapshot = previous.prepare("SELECT value FROM metadata WHERE key='snapshot'").get();
       const prefix = previous.prepare("SELECT value FROM metadata WHERE key IN ('prefix','proof') ORDER BY key LIMIT 1").get();
       const journal = previous.prepare("SELECT value FROM metadata WHERE key='journal'").get();
-      if (!prefix || !(snapshot ? JSON.parse(snapshot.value).schema === SCHEMA : journal && JSON.parse(journal.value).schema === SCHEMA)) return;
+      if (!prefix || !(snapshot ? JSON.parse(snapshot.value).schema === this.schema : journal && JSON.parse(journal.value).schema === this.schema)) return;
       if (!journal || JSON.parse(journal.value).provider !== this.provider) return;
       const old = JSON.parse(prefix.value);
       const stat = stream.codexHistoryStat;
       if (!(stat.size >= old.size) || stat.dev !== old.dev || stat.ino !== old.ino || await this.hashPrefix(stream.codexHistoryFilePath, old.size, signal) !== old.hash) return;
       this.db.prepare("ATTACH DATABASE ? AS previous").run(path.join(this.previousDirectory, "index.sqlite"));
       this.db.exec("INSERT INTO records(offset,length,terminated,json) SELECT offset,length,terminated,json FROM previous.records; INSERT INTO resources(id,offset,length,pointer,mime,localPath) SELECT id,offset,length,pointer,mime,localPath FROM previous.resources;");
-      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: SCHEMA, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
+      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('journal',?)").run(JSON.stringify({ schema: this.schema, provider: this.provider, dependencies: stream.codexHistoryDependencies }));
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES ('proof',?)").run(JSON.stringify(old));
     } finally { previous.close(); }
   }
@@ -373,7 +375,7 @@ export class HistoryDetailStore {
         if (catalogueBytes > DETAIL_MAX_CATALOGUE_BYTES) throw new Error("历史轻量目录超过安全预算");
         insert.run(index, json);
       }
-      this.metadata = { schema: SCHEMA, version: crypto.randomUUID(), id: parsed.id, title: parsed.title, date: parsed.date,
+      this.metadata = { schema: this.schema, version: crypto.randomUUID(), id: parsed.id, title: parsed.title, date: parsed.date,
         messageCount: parsed.messages.length, textSize, skippedLines: parsed.skippedLines,
         types: this.normalizeTypes(types), dependencies: parsed.codexHistoryDependencies || [], prefix: this.prefix } as any;
       if (!this.prefix) this.assertCurrent();
@@ -598,9 +600,10 @@ export async function inspectHistoryIndex(directory: string, normalize = false, 
     if (normalize && db.pragma("journal_mode = DELETE", { simple: true }) !== "delete") throw new Error("历史索引需要恢复写入日志");
     const entries = new Map(db.prepare("SELECT key,value FROM metadata WHERE key IN ('snapshot','journal','prefix','proof')").all().map((row: any) => [row.key, JSON.parse(row.value)]));
     const snapshot = entries.get("snapshot") as DetailSnapshot & { schema?: number } | undefined;
-    const journal = entries.get("journal") as { provider?: string; schema: number; dependencies: DetailSnapshot["dependencies"] } | undefined;
-    result.complete = snapshot?.schema === SCHEMA && typeof snapshot.version === "string" && !!snapshot.dependencies?.length;
-    const deps = result.complete ? snapshot!.dependencies : journal?.schema === SCHEMA ? journal.dependencies : undefined;
+    const journal = entries.get("journal") as { provider?: DetailProvider; schema: number; dependencies: DetailSnapshot["dependencies"] } | undefined;
+    const schema = SCHEMA[journal?.provider ?? "codex"];
+    result.complete = snapshot?.schema === schema && typeof snapshot.version === "string" && !!snapshot.dependencies?.length;
+    const deps = result.complete ? snapshot!.dependencies : journal?.schema === schema ? journal.dependencies : undefined;
     if (!deps?.length) return result;
     const proof = (entries.get(result.complete ? "prefix" : "proof") || snapshot?.prefix) as DetailSnapshot["prefix"];
     const source = proof?.filePath ?? deps[0].filePath;

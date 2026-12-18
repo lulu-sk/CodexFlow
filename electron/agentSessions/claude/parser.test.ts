@@ -51,6 +51,30 @@ describe("parseClaudeSessionFile（本地命令 transcript 分类）", () => {
     ]);
   });
 
+  it("只在实际投递时显示用户中途补充，保留原轮次和时间", async () => {
+    const prompt = "请只保留必要步骤";
+    const timestamp = "2026-01-01T00:00:01Z";
+    const attachment = { type: "queued_command", commandMode: "prompt", origin: { kind: "human" }, humanTurn: true, prompt };
+    const fp = await writeTempJsonl([
+      { type: "user", turnPromptId: "turn", message: { role: "user", content: "给个方案" } },
+      { type: "queue-operation", operation: "enqueue", content: prompt },
+      { type: "queue-operation", operation: "remove", reason: "absorbed_mid_turn", content: prompt },
+      { type: "attachment", uuid: "delivery", timestamp, attachment, rendered: [{ content: "系统提醒" }] },
+      { type: "api-request-blob", message: { role: "user", content: prompt } },
+      { type: "attachment", attachment: { ...attachment, origin: { kind: "task_notification" }, prompt: "后台通知" } },
+      { type: "attachment", attachment: { ...attachment, humanTurn: false, prompt: "自动提示" } },
+      { type: "queue-operation", operation: "enqueue", content: "尚未发送" },
+      { type: "assistant", message: { role: "assistant", content: "精简方案" } },
+    ]);
+    const details = await parseClaudeSessionFile(fp, await fs.promises.stat(fp));
+    expect(details.preview).toBe("给个方案");
+    expect(details.messages).toEqual([
+      { role: "user", turnId: "turn", content: [{ type: "input_text", text: "给个方案" }] },
+      { role: "user", turnId: "turn", timestamp, content: [{ type: "input_text", text: prompt }] },
+      { role: "assistant", turnId: "turn", content: [{ type: "output_text", text: "精简方案" }] },
+    ]);
+  });
+
   it.each([false, true])("拆开连续系统提醒和同一消息里的提问（仅摘要：%s）", async (summaryOnly) => {
     const context = "<system-reminder>多行\n系统指令</system-reminder>";
     const notification = "<task-notification>后台任务完成</task-notification>";

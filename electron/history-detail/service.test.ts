@@ -64,10 +64,13 @@ it("两种格式的近期预览只返回有限的用户和助理文字", async (
   await fs.writeFile(source, [
     { type: "user", message: { role: "user", content: "问题" } },
     { type: "assistant", message: { role: "assistant", content: [{ type: "text", text: "长".repeat(30000) }, { type: "thinking", thinking: "hidden" }] } },
+    { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", origin: { kind: "human" }, prompt: [{ type: "text", text: "补充" }] } },
+    { type: "api-request-blob", message: { role: "user", content: "补充" } },
   ].map((row) => JSON.stringify(row)).join("\n") + "\n{unfinished");
   const recent = await readHistoryDetailPreview(source, "claude");
-  expect(recent).toHaveLength(1);
-  expect(recent[0].message.content).toEqual([{ type: "output_text", text: "长".repeat(24000) }]);
+  expect(recent).toHaveLength(2);
+  expect(recent[0].message.content).toEqual([{ type: "output_text", text: "长".repeat(23998) }]);
+  expect(recent[1].message).toEqual({ role: "user", content: [{ type: "input_text", text: "补充" }] });
 });
 
 it.each(["读完", "取消响应", "中止请求", "暂停读取后读完"])("图片传输%s后关闭文件并只释放一次", async (outcome) => {

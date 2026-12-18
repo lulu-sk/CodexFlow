@@ -14,6 +14,7 @@ import { uncToWsl } from "../wsl";
 import { cacheHash, ensureCacheRoot, historyCacheRoot, readCacheValue, writeCacheValue } from "./cache-layout";
 import { HistoryCacheMigration } from "./cache-migration";
 import { openCodexHistoryStream } from "../codexRollout";
+import { normalizeClaudeHistoryRecord } from "../agentSessions/claude/user-context";
 
 type Pending = { resolve: (value: any) => void; reject: (error: Error) => void; timer: ReturnType<typeof setTimeout>; abort?: () => void };
 type Handle = { token: string; owner: number; source: string; directory: string; snapshot: DetailSnapshot; release: () => void; outputs: number };
@@ -591,7 +592,9 @@ export async function readHistoryDetailPreview(source: string, provider: DetailP
   const views: DetailView[] = [];
   for (const [index, line] of lines.entries()) {
     try {
-      const record = JSON.parse(line.replace(/^\uFEFF/, ""));
+      const raw = JSON.parse(line.replace(/^\uFEFF/, ""));
+      const record = provider === "claude" ? normalizeClaudeHistoryRecord(raw) : raw;
+      if (!record) continue;
       const item = provider === "claude" ? record.message : record.type === "response_item" ? record.payload : record;
       const role = provider === "claude" ? item?.role || record.type : item?.role;
       if (!item || !["user", "assistant"].includes(role) || (provider === "codex" && item.type !== "message")) continue;

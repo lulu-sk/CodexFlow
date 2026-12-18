@@ -183,6 +183,8 @@ it("Claude 问答可按题目和批注搜索，不收录请求快照或其他工
 it("读取各引擎的正文和辅助日志，跳过注入、思考及工具内容", async () => {
   const claude = records("claude.jsonl", [
     { type: "user", message: { role: "user", content: "<system-reminder>internal-only</system-reminder>\nClaude 正文" } },
+    { type: "queue-operation", operation: "enqueue", content: "internal-only" },
+    { type: "attachment", attachment: { type: "queued_command", commandMode: "prompt", origin: { kind: "human" }, prompt: "途中补充" } },
     { type: "assistant", message: { role: "assistant", content: [{ type: "thinking", thinking: "internal-only" }] } },
   ]);
   const gemini = records("gemini.json", [{ messages: [{ type: "user", content: "Gemini 正文" }] }]);
@@ -200,6 +202,7 @@ it("读取各引擎的正文和辅助日志，跳过注入、思考及工具内�
     { providerId: "grok", filePath: grok },
   ];
   expect(await search("正文", { sources })).toEqual({ positions: [0, 1, 2, 3], status: "ready" });
+  expect(await search("途中补充")).toEqual({ positions: [0], status: "ready" });
   expect(await search("internal-only")).toEqual({ positions: [], status: "ready" });
   records("grok/updates.jsonl", [update("新答复")]);
   expect(await search("新答复", { sources })).toEqual({ positions: [3], status: "ready" });

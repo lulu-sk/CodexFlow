@@ -9,6 +9,17 @@ type ClaudeUserMetadata = {
   promptSource?: string;
 };
 
+/** 只认实际投递的用户补充，跳过队列操作和会重复对话的请求快照。 */
+export function normalizeClaudeHistoryRecord(record: any) {
+  if (!record || typeof record !== "object" || record.type === "queue-operation" || /^api-request(?:-|$)/i.test(record.type)) return;
+  if (record.type !== "attachment" || record.attachment?.type !== "queued_command") return record;
+  const { commandMode, origin, humanTurn, prompt } = record.attachment;
+  if (commandMode !== "prompt" || origin?.kind !== "human" || humanTurn === false) return;
+  const content = Array.isArray(prompt) ? prompt.filter((part) => part?.type === "text" && typeof part.text === "string") : prompt;
+  // 保留 attachment 类型以沿用当前轮次，正文随 message 一起缓存和重放。
+  return { ...record, message: { role: "user", content } };
+}
+
 /** 拆分用户消息前缀里的自动上下文，保留真实提问及原始系统文本供筛选查看。 */
 export function splitClaudeUserContext(text: string, metadata: ClaudeUserMetadata): MessageContent[] {
   let rest = text.trim();
