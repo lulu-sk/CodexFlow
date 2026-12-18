@@ -6,6 +6,7 @@ import type { Terminal } from "@xterm/xterm";
 import * as clipboard from "@/lib/clipboard";
 import type { TerminalMode } from "@/lib/shell";
 import { PROGRAM_STATUS_CAPABILITY_REPLY } from "@/lib/terminal-program-status";
+import { createCodexReplaySnapshot } from "../../../electron/codex/terminalReplay";
 
 vi.mock("@/i18n/setup", () => ({
   default: { t: (key: string) => key },
@@ -70,10 +71,208 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
   }
 
   /** 等待真实终端写入完成，避免在模式尚未生效时点击滚动按钮。 */
-  async function renderTerminal(text: string): Promise<void> {
-    adapter.write(text);
+  async function renderTerminal(text: string, snapshot?: boolean): Promise<void> {
+    adapter.write(text, snapshot);
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
+
+  it.each([false, true])("Codex 首帧前窗口变矮，宽屏旧画面不混入历史，全屏指令被截断=%s", async (truncated) => {
+    term.resize(247, 73);
+    term.resize(169, 50);
+    const frame = "x".repeat(247 * 50) + "\x1b[H标题";
+    const tail = "49h" + "\x1b[0m".repeat(Math.floor((300_000 - frame.length - 3) / 4)) + frame;
+    await renderTerminal("\x1b[?2004;1003;1006h\x1b[?10" + (truncated ? tail.padEnd(300_000) : "49h" + frame));
+    expect(term.buffer.active.type).toBe("alternate");
+    expect(term.buffer.active.baseY).toBe(0);
+    expect(term.buffer.active.length).toBe(term.rows);
+    expect(term.buffer.normal.baseY).toBe(0);
+    expect(term.modes.mouseTrackingMode).toBe("any");
+    expect(term.modes.bracketedPasteMode).toBe(true);
+    expect(outbound).toEqual([]);
+    await renderTerminal("\x1b[2;1H增量\x1b[6n");
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toMatch(/^标题/);
+    expect(term.buffer.active.getLine(1)?.translateToString(true)).toMatch(/^增量/);
+    expect(outbound).toEqual(["\x1b[2;5R"]);
+  });
+
+  it("首帧前连续裁剪拆开退出全屏指令，仍能回到普通终端", async () => {
+    adapter.write("\x1b[?1049h\x1b[?1049l" + "\x1b[0m".repeat(74_998));
+    adapter.write("1234");
+    await renderTerminal("5678");
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("12345678");
+  });
+
+  it.each([false, true])("回放中实时输出挤满队列，退出全屏并恢复滚动和输入，跨帧拆分=%s", async (split) => {
+    term.resize(169, 50);
+    const enter = "\x1b[?2004;1003;1006h\x1b[?1049h";
+    const disable = "\x1b[?1003;1006;2004l";
+    const exit = "\x1b[?1049l";
+    const fill = "\x1b[0m";
+    // 第二组把关闭鼠标和退出全屏分别拆在第一、二帧末尾。
+    const history = split
+      ? enter.padEnd(119_995, "\0") + disable.padEnd(120_000, "\0") + exit + "\0".repeat(50_000)
+      : enter + fill.repeat(201_000 / 4) + disable + exit + fill.repeat(176_000 / 4);
+    const snapshot = createCodexReplaySnapshot(history + "prompt$ ");
+    const live = fill.repeat(129_400 / 4) + "line\r\n".repeat(100);
+    const write = term.write.bind(term);
+    let frame = 0;
+    const calls = vi.spyOn(term, "write").mockImplementation((data, done) => write(data, () => {
+      // xterm 已解析本帧，适配器尚未调度下一帧。
+      frame++;
+      if (frame === 1) {
+        if (split) adapter.write(live.slice(0, 120_008));
+        adapter.write(split ? live.slice(120_008) : live);
+      }
+      if (split && frame === 2) adapter.write(fill.repeat(32_500));
+      done?.();
+    }));
+    await renderTerminal(snapshot, true);
+    expect(calls.mock.calls[0][0]).toHaveLength(120_000);
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.active.baseY).toBe(51);
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe("prompt$ line");
+    expect(term.buffer.active.getLine(99)?.translateToString(true)).toBe("line");
+    expect(term.modes.mouseTrackingMode).toBe("none");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    adapter.paste("text");
+    expect(outbound).toEqual(["text"]);
+  });
+
+  it.each([0, 1])("Codex 回放第 %i 帧后实时输出自身超限，仍能关闭输入模式并退出全屏", async (afterFrame) => {
+    term.resize(169, 50);
+    const fill = "\x1b[0m";
+    const snapshot = "\x1b[?2004;1003;1006h\x1b[?1049h" + fill.repeat(250_000 / 4) + "\x1b[Htitle";
+    /** 两个实时包各自未超限，合并后恰好裁掉全部关闭指令和一万字符填充。 */
+    function pushLive() {
+      adapter.write("\x1b[?1003;1006;2004l\x1b[?1049l" + fill.repeat(150_000 / 4));
+      adapter.write(fill.repeat(159_400 / 4) + "line\r\n".repeat(100));
+    }
+    const write = term.write.bind(term);
+    const calls = vi.spyOn(term, "write");
+    if (afterFrame) calls.mockImplementationOnce((data, done) => write(data, () => {
+      pushLive();
+      done?.();
+    }));
+    adapter.write(snapshot, true);
+    if (!afterFrame) pushLive();
+    await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.normal.baseY).toBe(51);
+    expect(term.buffer.normal.getLine(0)?.translateToString(true)).toBe("line");
+    expect(term.modes.mouseTrackingMode).toBe("none");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    expect(calls.mock.calls.every(([data]) => data.length <= 120_000)).toBe(true);
+  });
+
+  it.each([false, true])("Codex 第三帧已写入部分实时输出，回调中再次裁剪仍能退出全屏，关闭指令跨帧=%s", async (split) => {
+    term.resize(169, 50);
+    const snapshot = "\x1b[?2004;1003;1006h\x1b[?1049h" + "\0".repeat(250_000);
+    const exit = "\x1b[?1003;1006;2004l\x1b[?1049l";
+    // 第二组让第三帧只写出关闭指令的前五个字符。
+    const beforeExit = split ? 3 * 120_000 - snapshot.length - 5 : 110_000;
+    const write = term.write.bind(term);
+    let frame = 0;
+    const calls = vi.spyOn(term, "write").mockImplementation((data, done) => write(data, () => {
+      if (++frame === 3) {
+        adapter.write("\0".repeat(145_000));
+        adapter.write("\0".repeat(144_400) + "line\r\n".repeat(100));
+      }
+      done?.();
+    }));
+    adapter.write(snapshot, true);
+    await renderTerminal("\0".repeat(beforeExit) + exit + "\0".repeat(15_000));
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.normal.baseY).toBe(51);
+    expect(term.buffer.normal.getLine(0)?.translateToString(true)).toBe("line");
+    expect(term.modes.mouseTrackingMode).toBe("none");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    expect(calls.mock.calls.every(([data]) => data.length <= 120_000)).toBe(true);
+    const rest = calls.mock.calls.slice(3).map(([data]) => data).join("");
+    expect(rest.slice(0, -300_000)).toBe("\x1b[?1049;1003;1006;2004l");
+  });
+
+  it.each([
+    ["混合开关", "\x1b[?1003;1004;1006;2004;1049l", 5],
+    ["整屏重置", "\x1bc", 1],
+  ] as const)("Codex 实时裁剪切开%s时只补四类模式，丢弃指令残片", async (_, reset, cut) => {
+    term.resize(169, 50);
+    /** 用空格补足余数，让裁剪点精确落在指令内部。 */
+    const fill = (n: number) => "\x1b[0m".repeat(Math.floor(n / 4)).padEnd(n);
+    const snapshot = "\x1b[?2004;1003;1006h\x1b[?1049h" + fill(250_000) + "\x1b[Htitle";
+    const lines = "line\r\n".repeat(100);
+    const padding = 150_000 - lines.length - reset.length + cut;
+    const second = fill(padding) + lines;
+    const calls = vi.spyOn(term, "write");
+    adapter.write(snapshot, true);
+    adapter.write(fill(10_000) + reset + fill(150_000));
+    await renderTerminal(second);
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.normal.baseY).toBe(51);
+    expect(term.buffer.normal.getLine(0)?.translateToString(true)).toBe(" ".repeat(padding % 4) + "line");
+    expect(term.modes.mouseTrackingMode).toBe("none");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    // 交接处不应出现未知的 1004 开关、清屏动作或多余字符。
+    const output = calls.mock.calls.map(([data]) => data).join("");
+    expect(output.slice(snapshot.length, -150_000 - second.length)).toBe("\x1b[?1049;1003;1006;2004l");
+  });
+
+  it("关闭指令跨快照和两次实时裁剪，退出指令的尾部又跨两个保留块", async () => {
+    // 快照只给补偿指令留一个字符，须推迟到下一帧再交接。
+    adapter.write("\x1b[?2004;1003;1006h\x1b[?1049h".padEnd(119_994, "\0") + "\x1b[?10", true);
+    const second = "006;2004l\x1b[?10";
+    adapter.write("03;1");
+    adapter.write(second);
+    adapter.write("4");
+    adapter.write("9l");
+    adapter.write("\0".repeat(150_000));
+    adapter.write("\0".repeat(150_000 - 3 - second.length));
+    await renderTerminal("ok".padStart(second.length, "\0"));
+    expect(term.buffer.active.type).toBe("normal");
+    expect(term.buffer.normal.getLine(0)?.translateToString(true)).toBe("ok");
+    expect(term.modes.mouseTrackingMode).toBe("none");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+  });
+
+  it("反复切换只补最后的模式，不重放被裁掉的正文和查询，也不影响交接后的实时裁剪", async () => {
+    const calls = vi.spyOn(term, "write");
+    const snapshot = "\x1b[?2004h".padEnd(500, "\0");
+    adapter.write(snapshot, true);
+    adapter.write("丢弃\x1b[6n\x1b[?1003;2004h\x1b[?1003;2004l\x1b[?1002h".repeat(2_000));
+    adapter.write("\0".repeat(150_000));
+    await renderTerminal("ok".padStart(150_000, "\0"));
+    expect(calls.mock.calls.reduce((total, [data]) => total + data.length, 0)).toBeLessThan(snapshot.length + 300_050);
+    expect(term.buffer.normal.getLine(0)?.translateToString(true)).toBe("ok");
+    expect(term.modes.mouseTrackingMode).toBe("drag");
+    expect(term.modes.bracketedPasteMode).toBe(false);
+    expect(outbound).toEqual([]);
+    adapter.write("\x1b[?2004h" + "\0".repeat(150_000));
+    await renderTerminal("\0".repeat(150_000));
+    expect(term.modes.bracketedPasteMode).toBe(false);
+  });
+
+  it.each([
+    ["codex", true, "快照末尾"],
+    ["codex", false, "末尾"],
+    ["", true, "末尾"],
+  ] as const)("只保护 Codex 快照，实时队列仍限 30 万字符，提供方=%s，快照=%s", async (provider, snapshot, expected) => {
+    providerId = provider;
+    adapter.write("快照".padEnd(500, "\0"), snapshot);
+    adapter.write("丢弃整块\x1b[?2004h");
+    adapter.write("丢弃前缀" + "\0".repeat(150_000));
+    await renderTerminal("末尾".padStart(150_000, "\0"));
+    expect(term.buffer.active.getLine(0)?.translateToString(true)).toBe(expected);
+    expect(term.modes.bracketedPasteMode).toBe(provider === "codex" && snapshot);
+  });
+
+  it.each([0, 5])("旧查询不应答，实时背景色、样式查询和按键各发送一次，跨快照字符数=%i", async (split) => {
+    const queries = "\x1b]11;?\x07\x1bP$qm\x1b\\";
+    adapter.write(createCodexReplaySnapshot("\x1b[0m".repeat(1_000) + queries + queries.slice(0, split)), true);
+    pressKey("Enter", 13);
+    adapter.write(queries.slice(split, -2));
+    await renderTerminal(queries.slice(-2));
+    expect(outbound).toEqual(["\r", expect.stringMatching(/^\x1b\]11;rgb:/), "\x1bP1$r0m\x1b\\"]);
+  });
 
   it.each([
     ["windows", "'C:\\example\\录屏 01.mp4'"],

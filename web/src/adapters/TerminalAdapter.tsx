@@ -6,6 +6,7 @@ import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider } from "@x
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
+import { CodexReplayModes, TERM_WRITE_MAX_PENDING_CHARS } from "../../../electron/codex/terminalReplay";
 import i18n from "@/i18n/setup";
 import { copyTextCrossPlatform, readClipboardFiles, readTextCrossPlatform, snapshotClipboardFiles } from "@/lib/clipboard";
 import { bashSingleQuote, cmdArgToken, powerShellArgToken, powerShellSingleQuote, type TerminalMode } from "@/lib/shell";
@@ -30,7 +31,7 @@ export type TerminalAdapterAPI = {
   /** 读取程序上报的主任务状态，避免依赖终端画面或停止钩子推测。 */
   readProgramStatus?: () => TerminalProgramStatus | null;
   mount: (el: HTMLElement) => { cols: number; rows: number };
-  write: (data: string) => void;
+  write: (data: string, snapshot?: boolean) => void;
   // 通过 xterm 的粘贴接口注入文本；在启用 Bracketed Paste 模式的应用中可避免逐字清洗
   // 若环境不支持 paste，则回退为 write
   paste: (data: string) => void;
@@ -364,12 +365,13 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   const deferredResizeListeners = new Set<() => void>();
 
   // 输出写入合并：避免在高频输出/多终端并发时把大量小片段直接灌入 xterm，导致写入队列膨胀与 UI 假死。
-  const TERM_WRITE_MAX_PENDING_CHARS = 300_000;
   const TERM_WRITE_MAX_CHARS_PER_FLUSH = 120_000;
   const TERM_WRITE_IMMEDIATE_CHARS = 256;
   let pendingWriteChunks: string[] = [];
   let pendingWriteChars = 0;
   let pendingWriteDroppedChars = 0;
+  let replayAtHead = false;
+  let handoffModes: CodexReplayModes | undefined;
   let pendingWriteScheduled: number | null = null;
   let pendingWriteFlushSeq = 0;
   let pendingWriteDoneSeq = 0;
@@ -485,13 +487,23 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     captureViewportReadAnchor("write.before");
     const limit = TERM_WRITE_MAX_CHARS_PER_FLUSH;
     let remaining = limit;
+    let wroteLive = false;
     const out: string[] = [];
     while (pendingWriteChunks.length > 0 && remaining > 0) {
+      // 快照写完后，每帧只在第一段实时输出前补一次被裁掉的开关。
+      if (!replayAtHead && handoffModes && !wroteLive) {
+        const prefix = handoffModes.livePrefix();
+        if (prefix.length >= remaining) break;
+        out.push(prefix);
+        remaining -= prefix.length;
+        wroteLive = true;
+      }
       const chunk = pendingWriteChunks[0] || "";
       if (!chunk) { pendingWriteChunks.shift(); continue; }
       if (chunk.length <= remaining) {
         out.push(chunk);
         pendingWriteChunks.shift();
+        replayAtHead = false;
         pendingWriteChars -= chunk.length;
         remaining -= chunk.length;
         continue;
@@ -507,7 +519,16 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     if (dropped > 0) {
       try { dlog(`[adapter] write.drop chars=${dropped}`); } catch {}
     }
-    let payload = out.join("");
+    const payload = out.join("");
+    // 积压未清空时，下一帧前仍可能裁剪。只带上帧尾的半条指令，避免重复补偿。
+    if (wroteLive) handoffModes = pendingWriteChars > 0 ? new CodexReplayModes(payload) : undefined;
+    if (!pendingWriteFlushSeq && options?.getProviderId?.() === "codex") {
+      // xterm 5.5 缩小时会跳过空的备用屏，首次写入前仅校正过大的空缓冲，不动已有行。
+      try {
+        const lines = (term as any)._core?.buffers?.alt?.lines;
+        if (lines?.length === 0 && lines.maxLength > term.rows) lines.maxLength = term.rows;
+      } catch {}
+    }
     const tx = viewportResizeTransaction;
     const controlSummary = tx && dbgEnabled() ? summarizeTerminalControlSequences(payload) : "";
     const flushSeq = ++pendingWriteFlushSeq;
@@ -548,7 +569,11 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
 
   /** 短提示和协议询问不等绘制帧；积压时仍合并输出，一次只交给终端一批。 */
   function schedulePendingWrites(): void {
-    if (!pendingWriteChars || termWriteInFlight > 0 || pendingWriteScheduled !== null) return;
+    if (!pendingWriteChars) {
+      handoffModes = undefined;
+      return;
+    }
+    if (termWriteInFlight > 0 || pendingWriteScheduled !== null) return;
     if (pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS) {
       flushPendingWrites();
       return;
@@ -560,35 +585,45 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
    * 中文说明：追加输出到待写入队列，并触发一次分帧 flush。
    * @param data - PTY 输出片段
    */
-  const enqueueWrite = (data: string) => {
+  const enqueueWrite = (data: string, snapshot?: boolean) => {
     if (!term) return;
-    const s = String(data || "");
+    let s = String(data || "");
     if (!s) return;
     touchViewportBottomFollow("write.enqueue", true);
     const tx = viewportResizeTransaction;
     touchViewportResizeTransaction("write.enqueue", true);
     captureViewportReadAnchor("write.enqueue");
+    // 兼容未标记的旧快照，实时单包上限为 28 万，不会超过写入上限。
+    const isSnapshot = snapshot ?? (!pendingWriteFlushSeq && s.length > TERM_WRITE_MAX_PENDING_CHARS);
+    if (isSnapshot && !pendingWriteChars && options?.getProviderId?.() === "codex") {
+      if (s.length > TERM_WRITE_MAX_PENDING_CHARS) {
+        const before = s.length;
+        s = new CodexReplayModes().trim(s);
+        pendingWriteDroppedChars += Math.max(0, before - s.length);
+      }
+      replayAtHead = true;
+      handoffModes = new CodexReplayModes(s);
+    }
     pendingWriteChunks.push(s);
     pendingWriteChars += s.length;
     if (tx && dbgEnabled()) {
       logScrollDiagnostic(`write.enqueue len=${s.length} ${formatViewportResizeTransaction(tx)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
     }
-    // 过载保护：仅保留尾部，避免内存无限增长
+    // 实时输出仍只保留尾部，不截断 xterm 正在分帧解析的快照。
     if (pendingWriteChars > TERM_WRITE_MAX_PENDING_CHARS) {
-      let overflow = pendingWriteChars - TERM_WRITE_MAX_PENDING_CHARS;
-      while (overflow > 0 && pendingWriteChunks.length > 0) {
-        const first = pendingWriteChunks[0] || "";
-        if (first.length <= overflow) {
-          pendingWriteChunks.shift();
-          overflow -= first.length;
-          pendingWriteChars -= first.length;
-          pendingWriteDroppedChars += first.length;
-          continue;
-        }
-        pendingWriteChunks[0] = first.slice(overflow);
-        pendingWriteChars -= overflow;
-        pendingWriteDroppedChars += overflow;
-        overflow = 0;
+      const index = replayAtHead ? 1 : 0;
+      let overflow = pendingWriteChars - TERM_WRITE_MAX_PENDING_CHARS - (replayAtHead ? pendingWriteChunks[0].length : 0);
+      while (overflow > 0 && pendingWriteChunks.length > index) {
+        const first = pendingWriteChunks[index];
+        const count = Math.min(first.length, overflow);
+        handoffModes?.discard(first.slice(0, count));
+        if (count === first.length) pendingWriteChunks.splice(index, 1);
+        else pendingWriteChunks[index] = first.slice(count);
+        pendingWriteChars -= count;
+        pendingWriteDroppedChars += count;
+        overflow -= count;
+        // 跨裁剪点的指令整条按已裁处理，尾部可能还跨多个实时块。
+        if (!overflow && handoffModes) overflow = handoffModes.liveModeTailLength(pendingWriteChunks, index);
       }
     }
     schedulePendingWrites();
@@ -3489,9 +3524,9 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     // 说明：采用 xterm 的自定义按键处理，在 mount 后即生效。
     // 注意：保持默认行为——无选区时允许 ^C 传递（用于进程中断）。
     // 将逻辑放在 write/onData 之外，避免业务层重复判断。
-    write: (data: string) => {
+    write: (data: string, snapshot?: boolean) => {
       if (!term) ensure();
-      enqueueWrite(data);
+      enqueueWrite(data, snapshot);
     },
     // 粘贴：优先调用 xterm 内置 paste（若目标应用已启用 bracketed paste，将以原子粘贴的方式送入，减少应用层清洗）
     paste: (data: string) => {
@@ -3658,6 +3693,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       pendingWriteChunks = [];
       pendingWriteChars = 0;
       pendingWriteDroppedChars = 0;
+      replayAtHead = false;
+      handoffModes = undefined;
       // 先移除所有监听与覆盖层，再置空 container，避免移除阶段拿不到宿主元素
       try { removeDprListener?.(); } catch {}
       dprMedia = null;

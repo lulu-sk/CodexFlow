@@ -40,7 +40,7 @@ describe("TerminalManager（PTY 尾部回放）", () => {
   function createHostPtyStub() {
     const unsubscribe = vi.fn();
     return {
-      onData: vi.fn((_ptyId: string, _handle: (text: string) => void, _includeBacklog?: boolean) => unsubscribe),
+      onData: vi.fn((_ptyId: string, _handle: (text: string, snapshot?: boolean) => void, _includeBacklog?: boolean) => unsubscribe),
       unsubscribe, write: vi.fn(), ready: vi.fn(), resize: vi.fn(), close: vi.fn(), pause: vi.fn(), resume: vi.fn(),
     };
   }
@@ -54,6 +54,10 @@ describe("TerminalManager（PTY 尾部回放）", () => {
     manager.setPty("tab-a", "pty-a");
     expect(host.onData).toHaveBeenCalledTimes(1);
     expect(host.onData).toHaveBeenCalledWith("pty-a", expect.any(Function), true);
+    const [, output] = host.onData.mock.calls[0];
+    output("快照", true);
+    output("实时");
+    expect(adapter.write.mock.calls).toEqual([["快照", true], ["实时"]]);
     expect(host.ready).toHaveBeenCalledTimes(1);
     manager.disposeTab("tab-a", false);
     expect(host.unsubscribe).toHaveBeenCalledTimes(1);
