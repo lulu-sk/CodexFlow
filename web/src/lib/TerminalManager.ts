@@ -134,7 +134,7 @@ export interface HostPtyAPI {
   /** 为整段原生粘贴准备和释放剪贴板租借。 */
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
-  onData: (id: string, handler: (data: string) => void, includeBacklog?: boolean) => (() => void);
+  onData: (id: string, handler: (data: string, snapshot?: boolean) => void, includeBacklog?: boolean) => (() => void);
   write: (id: string, data: string) => void;
   /** 通知主进程 xterm.js 已完成双向绑定，并同步当前终端主题色。 */
   ready?: (id: string, colors?: { foreground: string; background: string }) => void;
@@ -2786,7 +2786,7 @@ export default class TerminalManager {
     if (!adapter) return;
     try { this.unsubByTab[tabId]?.(); } catch {}
     try { this.inputUnsubByTab[tabId]?.(); } catch {}
-    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, (data) => adapter.write(data), true);
+    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, adapter.write, true);
     this.inputUnsubByTab[tabId] = adapter.onData((data) => this.hostPty.write(ptyId, data));
     this.boundPtyByTab[tabId] = ptyId;
     adapter.setCodexTranscriptJump?.(undefined);

@@ -428,7 +428,7 @@ contextBridge.exposeInMainWorld('host', {
     pause: (id: string) => { ipcRenderer.send('pty:pause', { id }); },
     resume: (id: string) => { ipcRenderer.send('pty:resume', { id }); },
     clear: (id: string) => { ipcRenderer.send('pty:clear', { id }); },
-    onData: (id: string, handler: (data: string) => void, includeBacklog = false) => {
+    onData: (id: string, handler: (data: string, snapshot?: boolean) => void, includeBacklog = false) => {
       ensurePtyDataDispatcher();
       const key = String(id || '');
       if (!key) return () => {};
@@ -439,7 +439,7 @@ contextBridge.exposeInMainWorld('host', {
         let set = ptyDataHandlersById.get(key);
         if (!set) ptyDataHandlersById.set(key, set = new Set());
         set.add(handler);
-        if (snapshot) { try { handler(snapshot); } catch {} }
+        if (snapshot) { try { handler(snapshot, true); } catch {} }
       };
       let channel = "";
       if (includeBacklog) {

@@ -318,6 +318,66 @@ describe('PTYManager', () => {
     } finally { manager.disposeAll(); }
   });
 
+  it.each([350_000, 950_000, 1_300_000])("Codex 在 %i 字符后接手，保留全屏、输入模式和画面，不重发旧查询", async (length) => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "codex" });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      output("\x1b[?2004h\x1b[?10");
+      output("49h\x1b[?1003;1006h");
+      output("x".repeat(length));
+      output("\x1b[6n\x1b[H空闲画面");
+      const snapshot = manager.snapshotForAttach(id);
+      expect(snapshot.startsWith("\x1b[?1049;1003;1006;2004h")).toBe(true);
+      expect(snapshot.endsWith("\x1b[H空闲画面")).toBe(true);
+      expect(snapshot.includes("\x1b[6n")).toBe(false);
+      expect(manager.snapshotForAttach(id) === snapshot).toBe(true);
+      expect(manager.getBacklog(id, 20).endsWith("\x1b[6n\x1b[H空闲画面")).toBe(true);
+      output("\x1b[?1049l提示符>");
+      expect(manager.snapshotForAttach(id).endsWith("\x1b[?1049l提示符>")).toBe(true);
+    } finally { manager.disposeAll(); }
+  });
+
+  it.each([undefined, "codex"] as const)("%s 在普通屏幕开始回放时保持原文，后续进入全屏不影响之前的历史", async (modelProvider) => {
+    const manager = new PTYManager(() => []);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      const entry = "\x1b[?1049h";
+      output("普通输出" + entry + "短会话");
+      expect(manager.snapshotForAttach(id)).toBe("普通输出" + entry + "短会话");
+      output("x".repeat(350_000));
+      if (!modelProvider) expect(manager.snapshotForAttach(id) === manager.getBacklog(id)).toBe(true);
+      for (const reset of ["\x1b[?1049l", "\x1bc"]) {
+        output(reset + "y".repeat(350_000) + "普通历史" + entry + "全屏");
+        expect(manager.snapshotForAttach(id) === manager.getBacklog(id, 900_000)).toBe(true);
+      }
+    } finally { manager.disposeAll(); }
+  });
+
+  it.each([undefined, "codex"] as const)("%s 只在 Codex 快照中去掉完整旧查询，不改颜色设置、原文和实时流", async (modelProvider) => {
+    const { win, send } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider });
+    const [output] = proc.onData.mock.calls[0];
+    const queries = "\x1b]11;?\x07\x1b]11;?\x1b\\\x1bP$qm\x1b\\";
+    const keep = "\x1b]11;#123456\x07内容\x1b]11;?";
+    try {
+      output(queries.slice(0, 4));
+      output(queries.slice(4, -2));
+      output(queries.slice(-2) + keep);
+      expect(manager.snapshotForAttach(id)).toBe(modelProvider ? keep : queries + keep);
+      expect(manager.getBacklog(id)).toBe(queries + keep);
+      expect(send.mock.calls.map(([, packet]) => packet.data)).toEqual([queries + keep]);
+    } finally { manager.disposeAll(); }
+  });
+
   it("普通终端的早到提示符、未分发片段和后续输入回显以快照为界", async () => {
     vi.useFakeTimers();
     const { win, send } = createWindowStub();

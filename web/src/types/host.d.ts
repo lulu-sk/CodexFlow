@@ -494,7 +494,7 @@ export interface PtyAPI {
   ready?: (id: string, colors?: { foreground: string; background: string }) => void;
   resize(id: string, cols: number, rows: number): void;
   close(id: string): void;
-  onData(id: string, handler: (data: string) => void, includeBacklog?: boolean): () => void;
+  onData(id: string, handler: (data: string, snapshot?: boolean) => void, includeBacklog?: boolean): () => void;
   onExit?: (handler: (payload: { id: string; exitCode?: number }) => void) => () => void;
   // 可选：为 ConPTY/xterm 重排期间做握手控制
   pause?: (id: string) => void;

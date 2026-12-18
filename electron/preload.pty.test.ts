@@ -16,7 +16,7 @@ const compiled = ts.transpileModule(fs.readFileSync("electron/preload.ts", "utf8
 function createBridge() {
   const invoke = vi.fn(async (_channel: string, _args?: unknown) => undefined);
   const ipc = Object.assign(new EventEmitter(), { invoke });
-  let pty!: { onData: (id: string, receive: (data: string) => void, replay?: boolean) => () => void };
+  let pty!: { onData: (id: string, receive: (data: string, snapshot?: boolean) => void, replay?: boolean) => () => void };
   vm.runInNewContext(compiled, {
     process: { env: {}, argv: [] }, module: { exports: {} }, exports: {}, crypto: webcrypto, performance, window: new EventTarget(),
     require: () => ({ ipcRenderer: ipc, contextBridge: { exposeInMainWorld: (_name: string, host: { pty: typeof pty }) => { pty = host.pty; } } }),
@@ -42,7 +42,7 @@ describe("终端首屏与实时输出的交接", () => {
     reply(0, "旧快照");
     reply(1, "提示符>");
     ipc.emit("pty:data", {}, { id: "shell", data: "第一段回显" });
-    expect(screen.mock.calls.flat()).toEqual(["提示符>", "第一段回显"]);
+    expect(screen.mock.calls).toEqual([["提示符>", true], ["第一段回显"]]);
     expect(notify.mock.calls.flat()).toEqual(["提示符", ">", "第一段回显"]);
     expect(abandoned).not.toHaveBeenCalled();
   });

@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from 'node:os';
+import { CodexReplayModes, createCodexReplaySnapshot } from './codex/terminalReplay';
 import { parseModelOutput, type ModelReceiptReader } from './providers/modelReceipt';
 import type { BuiltInAgentProviderId } from './providers/ids';
 import settings from './settings.js';
@@ -69,6 +70,7 @@ class PtyBacklogBuffer {
   private maxChars: number;
   private afterEnter = 0;
   private enteredAt = 0;
+  private discardedModes?: CodexReplayModes;
 
   /** 只记本次提交的边界，不保存按键或另存终端输出。 */
   markEnter(): void {
@@ -145,11 +147,18 @@ class PtyBacklogBuffer {
     return parts.join("");
   }
 
+  /** 只处理 Codex 的接手快照，原始缓存和实时输出不变。 */
+  snapshotForAttach(): string {
+    if (this.provider !== "codex") return this.readTail(900_000);
+    return createCodexReplaySnapshot(this.readTail(), this.discardedModes);
+  }
+
   /**
    * 清空缓冲（释放内存）。
    */
   clear(): void {
     this.chunks = [];
+    this.discardedModes = undefined;
     this.afterEnter = this.enteredAt = 0;
     this.totalChars = 0;
   }
@@ -164,6 +173,8 @@ class PtyBacklogBuffer {
     while (this.chunks.length > 0 && this.totalChars > this.maxChars) {
       const first = this.chunks[0] || "";
       const overflow = this.totalChars - this.maxChars;
+      if (this.provider === "codex")
+        (this.discardedModes ??= new CodexReplayModes()).discard(first.slice(0, overflow));
       // 需要裁剪的溢出量小于首块长度：只裁剪首块前缀并结束
       if (overflow < first.length) {
         this.chunks[0] = first.slice(overflow);
@@ -606,7 +617,7 @@ export class PTYManager {
   /** 先分发已合并的输出，再取同一时刻的屏幕快照；此后到达的片段只属于实时流。 */
   snapshotForAttach(id: string): string {
     this.flushPtyData(id);
-    return this.getBacklog(id, 900_000);
+    return this.backlogs.get(id)?.snapshotForAttach() ?? "";
   }
 
   /**
