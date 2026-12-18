@@ -3860,7 +3860,7 @@ export default function CodexFlowManagerUI() {
           onContextMenu={e => { e.preventDefault(); screenshot.setMenu({ x: e.clientX, y: e.clientY }); }}>
           <Crop className="h-3.5 w-3.5" />
         </button>
-        {!working && shouldEnableAgentTimerForProvider(tab.providerId) && (
+        {!statusText && shouldEnableAgentTimerForProvider(tab.providerId) && (
           <button type="button" className={promptActionClass} onClick={() => resumeAgentTurnTimer(id)}
             title={t("terminal:startTimer")} aria-label={t("terminal:startTimer")}>
             <Timer className="h-3.5 w-3.5" aria-hidden="true" />

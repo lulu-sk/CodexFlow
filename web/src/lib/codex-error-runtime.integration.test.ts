@@ -599,6 +599,7 @@ function createRuntime(providerId = "codex") {
   };
   const bindings = {
     React, Timer: "svg", HistoryIcon: "svg", ScrollArea: "div", promptActionClass: "",
+    Crop: "svg", captureSettings: { shortcuts: { insert: "" } }, screenshot: { start: vi.fn(), setMenu: vi.fn() },
     Pause: "svg", Play: "svg", X: "svg", agentTurnCtxMenu: { tabId: "tab", x: 0, y: 0 },
     agentTurnCtxMenuRef: { current: null }, setAgentTurnCtxMenu: vi.fn(),
     activeTabId: "tab", centerMode: "console", selectedProjectId: "project",
@@ -1239,7 +1240,7 @@ describe("Codex 报错处理实际调用链", () => {
     await vi.advanceTimersByTimeAsync(5000);
     renderBar();
     expect(bar.textContent).toContain("terminal:manualTimer");
-    expect(bar.querySelector("button")).toBeNull();
+    expect(bar.querySelector('button[aria-label="terminal:startTimer"]')).toBeNull();
     expect(ctx.bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({});
     expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
     expect(ctx.bindings.scheduleHistoryBindingRetry).not.toHaveBeenCalled();
@@ -1253,10 +1254,14 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.bindings.prefetchHistoryForTabSilently).toHaveBeenCalledWith("tab", true);
     renderBar();
     expect(bar.textContent).toContain("terminal:agentWorking");
-    expect(bar.querySelector("button")).toBeNull();
+    expect(bar.querySelector('button[aria-label="terminal:startTimer"]')).toBeNull();
     tab.historySessionId = "new-session";
     renderBar();
     expect(bar.querySelector('button[aria-label="terminal:viewSessionHistory"]')).not.toBeNull();
+    ctx.timers.current.tab = { status: "done", startedAt, elapsedMs: 8000 };
+    renderBar();
+    expect(bar.textContent).toContain("terminal:agentDone");
+    expect(bar.querySelector('button[aria-label="terminal:startTimer"]')).toBeNull();
   });
 
   it("计时菜单可暂停、继续和取消，暂停时不发送消息或触发历史查找", () => {
