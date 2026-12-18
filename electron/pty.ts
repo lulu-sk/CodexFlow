@@ -289,7 +289,7 @@ export type PtyOpenResult = {
 export class PTYManager {
   private sessions = new Map<string, IPty>();
   private codexTranscriptJump = new WeakMap<IPty, Promise<boolean | undefined>>();
-  private ultrafastPtys = new WeakSet<IPty>();
+  private ultrafastCatalogs = new WeakMap<IPty, Promise<string | undefined>>();
   private modelReceipts = new WeakMap<IPty, ModelReceiptReader>();
   private bundledWindowsCodexPtys = new WeakSet<IPty>();
   private backlogs = new Map<string, PtyBacklogBuffer>();
@@ -312,10 +312,21 @@ export class PTYManager {
     return receipt ?? this.backlogs.get(id)?.readModelResult();
   }
 
-  /** 只标记实际加载过兼容清单的终端，设置变更不影响已有会话。 */
-  hasUltrafastCatalog(id: string): boolean {
+  /** 菜单可能先于启动命令就绪，等终端选定清单，超时也不能猜用全局目录。 */
+  async getUltrafastCatalog(id: string): Promise<string | undefined> {
     const session = this.sessions.get(id);
-    return !!session && this.ultrafastPtys.has(session);
+    const catalog = session && this.ultrafastCatalogs.get(session);
+    if (!catalog) return;
+    let timer: NodeJS.Timeout | undefined;
+    const timeout = new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error("终端尚未启动")), 6_000);
+    });
+    try {
+      const file = await Promise.race([catalog, timeout]);
+      if (this.sessions.get(id) === session) return file;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /** 只返回仍在运行的会话的 Codex 首尾跳转能力。 */
@@ -610,7 +621,7 @@ export class PTYManager {
     readModelReceipt?: ModelReceiptReader;
     modelProvider?: BuiltInAgentProviderId;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
-    prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv, markUltrafast: () => void) => () => string;
+    prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv, markUltrafast: (file: string) => void) => () => string;
     onWslStarted?: (id: string) => Promise<void> | void;
     onWslStopped?: (id: string) => void;
   }): Promise<PtyOpenResult> {
@@ -662,8 +673,9 @@ export class PTYManager {
 
     // 根据设置选择 WSL 或 Windows 本地终端
     let proc: IPty;
+    let catalogFile: string | undefined;
     /** 仅在终端就绪、真正选定启动命令时记录兼容清单。 */
-    const markUltrafast = () => { this.ultrafastPtys.add(proc); };
+    const markUltrafast = (file: string) => { catalogFile = file; };
     if (os.platform() !== 'win32') {
       // 在非 Windows 环境使用本地 shell 便于开发调试
       const shell = process.env.SHELL || '/bin/bash';
@@ -748,6 +760,17 @@ export class PTYManager {
     }
 
     this.sessions.set(id, proc);
+    if (selectStartupCmd && startupCmd) {
+      const select = selectStartupCmd;
+      this.ultrafastCatalogs.set(proc, new Promise(resolve => {
+        // 没有注入清单时也要通知已在等待的菜单使用原生目录。
+        selectStartupCmd = () => {
+          const command = select();
+          resolve(catalogFile);
+          return command;
+        };
+      }));
+    }
     if (opts.readModelReceipt) this.modelReceipts.set(proc, opts.readModelReceipt);
     const probe = opts.probeCodexTranscriptJump;
     if (probe) {

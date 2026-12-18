@@ -113,7 +113,7 @@ import type { CleanupWorkerTask } from "./codexStateCleanupWorker";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
-import { ULTRAFAST_MODEL_SLUGS, clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
+import { clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
 import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
 import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
@@ -3073,6 +3073,7 @@ if (!gotLock) {
   app.whenReady().then(async () => {
     void readWindowsDesktopVersion();
     if (!isolatedStartup) {
+      app.on("browser-window-focus", refreshDueUltrafastCatalogs);
       const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);
       claudeUpdateTimer.unref();
       app.once("will-quit", () => clearInterval(claudeUpdateTimer));
@@ -3457,10 +3458,9 @@ ipcMain.handle('pty:open', async (_event, args: {
       const cwd = process.platform !== "win32" ? process.cwd() : terminal === "wsl" ? args?.wslPath : args?.winPath;
       const select = codexUltrafast ? prepareCodexUltrafastStartupCommand({
         terminal, distro: requestedDistro, cwd, env, startupCmd: launch.startupCmd,
-      }, args?.codexPrimaryCmd) : () => launch.startupCmd;
+      }, args?.codexPrimaryCmd, markUltrafast) : () => launch.startupCmd;
       return () => {
         const original = select();
-        if (original !== launch.startupCmd) markUltrafast();
         const command = withHint(original, terminal);
         if (process.platform !== "win32" || terminal !== "wsl") return command;
         const { CODEXFLOW_NOTIFY_LEGACY } = codexLegacyNotifyEnvironment(terminal, requestedDistro, codexCommand);
@@ -7716,15 +7716,10 @@ ipcMain.handle("providers.models", async (_e, args: ModelListRequest): Promise<M
     const inherited = process.platform === "win32" && !wsl ? await refreshWindowsEnvironment(process.env) : process.env;
     const env = cfg.network?.terminalProxyEnabled === false ? stripTerminalProxyEnvironment(inherited as Record<string, string>) : inherited;
     const profile = providerId === "antigravity" ? listAntigravityKeyProfiles().activeId : undefined;
-    const result = await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, profile, refresh: args.refresh === true });
-    // 兼容清单只属于当前终端，不能修改跨会话共用的模型缓存。
-    if (result.ok && providerId === "codex" && typeof args.ptyId === "string" && ptyManager.hasUltrafastCatalog(args.ptyId)) {
-      const models = result.catalog.models.map(model =>
-        ULTRAFAST_MODEL_SLUGS.has(model.id) && !model.speeds?.includes("ultrafast")
-          ? { ...model, speeds: [...(model.speeds ?? []), "ultrafast" as const] } : model);
-      return { ok: true, catalog: { ...result.catalog, models } };
-    }
-    return result;
+    // 只使用主进程实际注入的清单，不接受渲染进程指定文件。
+    const codexCatalog = providerId === "codex" && typeof args.ptyId === "string"
+      ? await ptyManager.getUltrafastCatalog(args.ptyId) : undefined;
+    return await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, profile, codexCatalog, refresh: args.refresh === true });
   } catch {
     return { ok: false, error: "unavailable" };
   }

@@ -417,6 +417,7 @@ describe('PTYManager', () => {
     else if (terminal === 'cmd') expect(command).toBe('agent resume example || exit\r');
     else expect(command).toContain('agent resume example; if (!$? -or $LASTEXITCODE) { if ($LASTEXITCODE) { exit $LASTEXITCODE }');
     expect(command).not.toContain('\x1b');
+    expect(await manager.getUltrafastCatalog(id)).toBeUndefined();
     proc.onData.mock.calls[0][0]('tail');
     proc.onExit.mock.calls[0][0]({ exitCode: 37 });
     expect(send).toHaveBeenNthCalledWith(1, 'pty:data', { id, data: expect.stringContaining('tail\x18\x1b[?2026l') });
@@ -449,7 +450,7 @@ describe('PTYManager', () => {
     const select = vi.fn(() => 'codex --yolo');
     const opened = await manager.openWSLConsole({
       terminal: 'pwsh', startupCmd: 'codex',
-      prepareStartupCommand: (_, __, markUltrafast) => () => { markUltrafast(); return select(); },
+      prepareStartupCommand: (_, __, markUltrafast) => () => { markUltrafast('models.json'); return select(); },
     });
     manager.pause(opened.id);
     manager.ready(opened.id);
@@ -457,14 +458,15 @@ describe('PTYManager', () => {
 
     expect(proc.write).not.toHaveBeenCalled();
     expect(select).not.toHaveBeenCalled();
-    expect(manager.hasUltrafastCatalog(opened.id)).toBe(false);
+    const pendingCatalog = manager.getUltrafastCatalog(opened.id);
     manager.resume(opened.id);
     await new Promise<void>((resolve) => setImmediate(resolve));
     expect(proc.write).toHaveBeenCalledTimes(1);
     expect(proc.write).toHaveBeenCalledWith('codex --yolo\r');
-    expect(manager.hasUltrafastCatalog(opened.id)).toBe(true);
+    expect(await pendingCatalog).toBe('models.json');
+    expect(await manager.getUltrafastCatalog(opened.id)).toBe('models.json');
     manager.close(opened.id);
-    expect(manager.hasUltrafastCatalog(opened.id)).toBe(false);
+    expect(await manager.getUltrafastCatalog(opened.id)).toBeUndefined();
   });
 
   it('旧渲染层未发送 ready 时应在 2 秒后兜底启动原生终端命令', async () => {
