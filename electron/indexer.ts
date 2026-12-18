@@ -85,6 +85,28 @@ type PersistIndex = {
 };
 
 const codexFileKeysByIndex = new WeakMap<PersistIndex, Map<string, string | Set<string>>>();
+const directoryKeysByIndex = new WeakMap<PersistIndex, Map<string, Set<string>>>();
+
+/** 按直接父目录维护路径，避免扫描每个日期目录时都遍历全部会话。 */
+function updateDirectoryKeys(directories: Map<string, Set<string>>, key: string, present: boolean): void {
+  const prefix = key.slice(0, key.lastIndexOf("/") + 1);
+  const keys = directories.get(prefix);
+  if (present) {
+    if (keys) keys.add(key);
+    else directories.set(prefix, new Set([key]));
+  } else if (keys?.delete(key) && !keys.size) directories.delete(prefix);
+}
+
+/** 首次按目录复核时建立映射，后续增删由写入入口同步。 */
+function indexedKeysInDirectory(ix: PersistIndex, prefix: string): Iterable<string> {
+  let directories = directoryKeysByIndex.get(ix);
+  if (!directories) {
+    directories = new Map();
+    for (const key in ix.files) updateDirectoryKeys(directories, key, true);
+    directoryKeysByIndex.set(ix, directories);
+  }
+  return directories.get(prefix) ?? [];
+}
 
 /** 使用与列表去重一致的会话编号，兼容旧摘要没有引擎字段的情况。 */
 function codexIndexId(summary?: IndexSummary): string {
@@ -99,8 +121,10 @@ function addCodexFileKey(keys: Map<string, string | Set<string>>, id: string, ke
   else keys.set(id, previous && previous !== key ? new Set([previous, key]) : key);
 }
 
-/** 同步维护文件记录和已建立的 Codex 编号映射。 */
+/** 同步维护文件记录和已建立的目录、会话编号映射。 */
 function writeIndexedFile(ix: PersistIndex, key: string, entry?: PersistIndex["files"][string]): void {
+  const directories = directoryKeysByIndex.get(ix);
+  if (directories && !!entry !== !!ix.files[key]) updateDirectoryKeys(directories, key, !!entry);
   const keys = codexFileKeysByIndex.get(ix);
   if (keys) {
     const before = codexIndexId(ix.files[key]?.summary);
@@ -1179,7 +1203,8 @@ export function listIndexedHistoryFilesForRemovalAfterSweep(
   // Antigravity 的 transcript 嵌在 brain/<id>/ 下，整个会话目录被删后不会再遍历到，需在扫描 brain 根时一并复核。
   const nested = providerId === "antigravity" && path.basename(parentKey) === "brain";
   const candidates: string[] = [];
-  for (const key in ix.files) {
+  const keys = nested || reviewChildren ? Object.keys(ix.files) : indexedKeysInDirectory(ix, prefix);
+  for (const key of keys) {
     if (!key.startsWith(prefix) || observedPaths.has(key)) continue;
     const { summary } = ix.files[key];
     if ((summary?.providerId || "codex") !== providerId || !summary?.filePath) continue;

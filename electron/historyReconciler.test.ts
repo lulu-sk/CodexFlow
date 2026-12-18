@@ -427,6 +427,29 @@ describe("electron/historyReconciler", () => {
     expect(reconcileFile).toHaveBeenCalledTimes(1);
   });
 
+  it("同一文件大小写不同的通知等待运行中任务结束后再校对", async () => {
+    const reconcileFile = vi.fn(async () => {
+      await new Promise<void>((resolve) => setTimeout(resolve, 50));
+      return "updated" as const;
+    });
+    __testing.setIndexPort({
+      getSnapshot: () => createSnapshot(),
+      reconcileFile,
+      resolveAccessibleFilePath: (filePath) => filePath,
+      normalizeFileAnchor: (_providerId, filePath) => filePath,
+    });
+    const generation = await beginHistoryReconcilerInitialization();
+    markHistoryReconcilerReady(generation);
+    const filePath = path.join("history", "Session.jsonl");
+    requestHistoryFastRefresh({ providerId: "codex", filePath });
+    await advance(15);
+    requestHistoryFastRefresh({ providerId: "codex", filePath: filePath.toLowerCase() });
+    await advance(15);
+    expect(reconcileFile).toHaveBeenCalledTimes(1);
+    await advance(100);
+    expect(reconcileFile).toHaveBeenCalledTimes(2);
+  });
+
   it("会话标识恢复只扫描指定 Provider，不扩散到其他 Provider", async () => {
     const openedDirectories: string[] = [];
     const codexRoot = "C:\\history\\codex";

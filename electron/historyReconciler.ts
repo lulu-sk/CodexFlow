@@ -140,7 +140,7 @@ type ActiveFileTask = {
   generation: number;
   lane: SweepLane;
   providerId: ProviderId;
-  filePath: string;
+  fileKey: string;
   priority: PendingFile["priority"];
   rootKey: string;
   promise: Promise<HistoryReconcileResult>;
@@ -605,8 +605,9 @@ function enqueueFile(
   priority: "notification" | "sweep" = "notification",
 ): void {
   const anchor = indexPort.normalizeFileAnchor(providerId, filePath);
-  const key = `${providerId}|${canonicalPathKey(anchor)}`;
-  if (!anchor || !canonicalPathKey(anchor) || !indexPort.canAccessPath(providerId, anchor)) return;
+  const pathKey = canonicalPathKey(anchor);
+  if (!anchor || !pathKey || !indexPort.canAccessPath(providerId, anchor)) return;
+  const key = `${providerId}|${pathKey}`;
   const previous = state.pendingFiles.get(key);
   if (previous) {
     previous.retryMissing ||= retryMissing;
@@ -798,10 +799,9 @@ function hasCurrentUncProviderTask(providerId: ProviderId): boolean {
 /**
  * 判断同一代次是否已有相同文件在解析，防止通知与周期扫描重复工作。
  */
-function hasCurrentFileTask(providerId: ProviderId, filePath: string): boolean {
-  const key = canonicalPathKey(filePath);
+function hasCurrentFileTask(key: string): boolean {
   for (const task of state.activeFileTasks.values()) {
-    if (task.generation === state.generation && task.providerId === providerId && canonicalPathKey(task.filePath) === key) return true;
+    if (task.generation === state.generation && task.fileKey === key) return true;
   }
   return false;
 }
@@ -818,7 +818,7 @@ function hasUnsettledFileRoot(root: string): boolean {
 /**
  * 启动一个文件校对任务，并在结束后继续排空队列。
  */
-function startFileTask(file: PendingFile): void {
+function startFileTask(fileKey: string, file: PendingFile): void {
   const generation = state.generation;
   const lane: SweepLane = isNetworkPath(file.filePath) ? "unc" : "local";
   const taskRootKey = fileTaskRootKey(file.providerId, file.filePath);
@@ -830,7 +830,7 @@ function startFileTask(file: PendingFile): void {
     generation,
     lane,
     providerId: file.providerId,
-    filePath: file.filePath,
+    fileKey,
     priority: file.priority,
     rootKey: taskRootKey,
     promise,
@@ -862,13 +862,12 @@ function startEligibleFileTasks(): number {
       continue;
     }
     if (currentAvailable <= 0) break;
-    if (hasCurrentFileTask(file.providerId, file.filePath)) continue;
     if (file.priority === "sweep" && Date.now() < state.nextSweepFileStartAt) continue;
+    if (hasCurrentFileTask(key)) continue;
     const unc = isNetworkPath(file.filePath);
-    const taskRootKey = fileTaskRootKey(file.providerId, file.filePath);
     if (unc) {
       if (uncAvailable <= 0) continue;
-      if (hasCurrentUncProviderTask(file.providerId) || hasUnsettledFileRoot(taskRootKey)) continue;
+      if (hasCurrentUncProviderTask(file.providerId) || hasUnsettledFileRoot(fileTaskRootKey(file.providerId, file.filePath))) continue;
       uncAvailable--;
     } else {
       if (localAvailable <= 0) continue;
@@ -876,7 +875,7 @@ function startEligibleFileTasks(): number {
     }
     state.pendingFiles.delete(key);
     if (file.priority === "sweep") state.nextSweepFileStartAt = Date.now() + timing.sweepFileStartIntervalMs;
-    startFileTask(file);
+    startFileTask(key, file);
     started++;
     currentAvailable--;
   }
@@ -890,8 +889,8 @@ function hasRunnableNotificationFile(): boolean {
   if (currentGenerationFileTaskCount() >= MAX_CURRENT_FILE_TASKS) return false;
   let localAvailable = Math.max(0, MAX_LOCAL_FILE_TASKS - currentLocalFileTaskCount());
   let uncAvailable = Math.max(0, MAX_UNSETTLED_UNC_FILE_TASKS - unsettledUncFileTaskCount());
-  for (const file of state.pendingFiles.values()) {
-    if (file.priority !== "notification" || hasCurrentFileTask(file.providerId, file.filePath)) continue;
+  for (const [key, file] of state.pendingFiles) {
+    if (file.priority !== "notification" || hasCurrentFileTask(key)) continue;
     if (!isNetworkPath(file.filePath)) {
       if (localAvailable > 0) return true;
       continue;
