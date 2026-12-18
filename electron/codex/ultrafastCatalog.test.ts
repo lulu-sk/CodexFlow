@@ -8,7 +8,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { app } from "electron";
 import { describe, expect, it, vi } from "vitest";
-import { buildUltrafastCatalog, clearCodexUltrafastCatalogCache, getUltrafastCatalogSource, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
+import { buildUltrafastCatalog, clearCodexUltrafastCatalogCache, getUltrafastCatalogSource, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
 
 const child = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => {
@@ -96,6 +96,8 @@ describe("是否接管模型清单", () => {
     expect(getSource({ ...config, model_providers: { relay: { ...provider, name: "OpenAI" } } })).toBeUndefined();
     expect(getSource({ ...config, model_providers: { relay: { ...provider, name: "OpenAI", base_url: "https://example.com/v1" } } })).toBe("bundled");
     expect(getSource({ ...config, model_providers: { relay: { ...provider, base_url: "https://api.openai.com/v1" } } })).toBeUndefined();
+    expect(getSource({ ...config, model_catalog_url: "https://chatgpt.com/models" })).toBeUndefined();
+    expect(getSource({ ...config, model_providers: { relay: { ...provider, model_catalog_url: "https://api.openai.com/models" } } })).toBeUndefined();
   });
 
   it.each([
@@ -149,12 +151,28 @@ describe("启动命令注入清单参数", () => {
   });
 });
 
+it.runIf(process.platform === "win32")("WSL 协作变量及转发标记不影响预热，其他环境差异仍隔离", () => {
+  const runtime = { cwd: "/work", terminal: "wsl" as const, startupCmd: "codex" };
+  const env = { CODEX_HOME: "/config", WSLENV: "CODEX_HOME/p" };
+  try {
+    const warming = warmCodexUltrafastCatalog({ ...runtime, env });
+    const session = { ...env, CFCTL: "client", CF_LINK: "session", WSLENV: "CODEX_HOME/p:CFCTL/p:CF_LINK" };
+    expect(warmCodexUltrafastCatalog({ ...runtime, env: session })).toBe(warming);
+    expect(warmCodexUltrafastCatalog({ ...runtime, env: { ...env, CODEX_HOME: "/other" } })).not.toBe(warming);
+    expect(warmCodexUltrafastCatalog({ ...runtime, env: { ...env, WSLENV: "CODEX_HOME/p:CF_PROXY" } })).not.toBe(warming);
+  } finally {
+    clearCodexUltrafastCatalogCache();
+  }
+});
+
 it("首个和后续终端直接使用预热清单，未就绪或失效时立即启动", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ultrafast-catalog-"));
   const configFile = path.join(root, "config.toml");
   const authFile = path.join(root, "auth.json");
   const exe = path.join(root, "bin", "codex.exe");
-  const runtime = { cwd: root, terminal: process.platform === "win32" ? "windows" as const : "cmd" as const, startupCmd: "codex --yolo" };
+  const runtime = { cwd: root, terminal: process.platform === "win32" ? "windows" as const : "cmd" as const, startupCmd: "codex --yolo", env: { CODEX_HOME: root } };
+  const first = { ...runtime, env: { ...runtime.env, CFCTL: "client", CF_LINK: "first" } };
+  const second = { ...runtime, env: { ...first.env, CF_LINK: "second" } };
   const appPath = vi.spyOn(app, "getPath").mockReturnValue(root);
   let finishConfigRead!: () => void;
   const configRead = new Promise<void>(resolve => { finishConfigRead = resolve; });
@@ -221,8 +239,8 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     expect(duringWarmup()).toContain("model_catalog_json=");
     let count = child.spawn.mock.calls.length;
     const lookups = child.execFile.mock.calls.length;
-    expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain("model_catalog_json=");
-    expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain("model_catalog_json=");
+    expect(prepareCodexUltrafastStartupCommand(first)()).toBe(duringWarmup());
+    expect(prepareCodexUltrafastStartupCommand(second)()).toBe(duringWarmup());
 
     const primary = "codex --yolo resume 12345678-1234-1234-1234-123456789abc";
     const fallback = runtime.terminal === "windows"
@@ -311,11 +329,14 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     const gatewayModel = { slug: "provider-model", display_name: "Provider Model" };
     remoteModels = catalog([originalModel, gatewayModel]);
     await fs.writeFile(exe, "new executable", "utf8");
-    let selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime);
+    const onCatalog = vi.fn();
+    let selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime, undefined, onCatalog);
     expect(selectAfterUpgrade()).toBe(runtime.startupCmd);
+    expect(onCatalog).not.toHaveBeenCalled();
     expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
     const patchedPath = /model_catalog_json='([^']+)'/.exec(selectAfterUpgrade())?.[1];
     expect(patchedPath).toBeTruthy();
+    expect(onCatalog).toHaveBeenCalledWith(patchedPath);
     expect(JSON.parse(await fs.readFile(patchedPath!, "utf8")).models).toEqual([
       { ...originalModel, service_tiers: [FAST, expect.objectContaining({ id: "ultrafast" })] },
       gatewayModel,
@@ -326,19 +347,26 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     const clock = vi.spyOn(Date, "now").mockImplementation(() => now);
     try {
       clearCodexUltrafastCatalogCache();
-      const readsBeforeRestore = remoteReads;
-      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
-      expect(remoteReads).toBe(readsBeforeRestore);
-      selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime);
       const readsBeforeRefresh = remoteReads;
       let finishModels!: () => void;
       modelGate = new Promise(resolve => { finishModels = resolve; });
       remoteModels = undefined;
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      // 过期的磁盘副本在打开终端之前就开始刷新，慢请求不能阻塞后续启动。
+      await vi.waitFor(() => expect(remoteReads).toBe(readsBeforeRefresh + 1));
+      onCatalog.mockClear();
+      selectAfterUpgrade = prepareCodexUltrafastStartupCommand(runtime, undefined, onCatalog);
       expect(selectAfterUpgrade()).toContain(patchedPath);
       const refresh = warmCodexUltrafastCatalog(runtime);
-      expect(warmCodexUltrafastCatalog(runtime)).toBe(refresh);
-      expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain(patchedPath);
-      await vi.waitFor(() => expect(remoteReads).toBe(readsBeforeRefresh + 1));
+      for (const session of [first, second]) {
+        expect(warmCodexUltrafastCatalog(session)).toBe(refresh);
+        expect(prepareCodexUltrafastStartupCommand(session)()).toContain(patchedPath);
+      }
+      expect(onCatalog).toHaveBeenCalledWith(patchedPath);
+      const requested = { ...runtime, startupCmd: "codex --model gpt-6.3-astra" };
+      onCatalog.mockClear();
+      expect(prepareCodexUltrafastStartupCommand(requested, undefined, onCatalog)()).toBe(requested.startupCmd);
+      expect(onCatalog).not.toHaveBeenCalled();
       finishModels();
       modelGate = undefined;
       expect(await refresh).toBe(true);
@@ -368,6 +396,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
       const newPath = /model_catalog_json='([^']+)'/.exec(selectAfterUpgrade())?.[1];
       expect(newPath).toBeTruthy();
       expect(newPath).not.toBe(patchedPath);
+      expect(onCatalog).toHaveBeenLastCalledWith(newPath);
       expect(JSON.parse(await fs.readFile(newPath!, "utf8")).models[1].display_name).toBe("New description");
 
       now += interval;
@@ -375,6 +404,30 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
       expect(selectAfterUpgrade()).toContain(newPath);
       expect(await warmCodexUltrafastCatalog(runtime)).toBe(false);
       expect(prepareCodexUltrafastStartupCommand(runtime)()).toBe(runtime.startupCmd);
+
+      // 显式指定新型号时绕开旧副本，刷新后的副本只给服务商现有型号补档。
+      now += interval;
+      remoteModels = catalog([originalModel, gatewayModel]);
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      now += interval;
+      const astra = { slug: "gpt-6.3-astra", default_service_tier: "priority", service_tiers: [FAST] };
+      remoteModels = catalog([astra]);
+      const beforeFocus = remoteReads;
+      refreshDueUltrafastCatalogs();
+      refreshDueUltrafastCatalogs();
+      await vi.waitFor(() => expect(remoteReads).toBe(beforeFocus + 1));
+      expect(await warmCodexUltrafastCatalog(runtime)).toBe(true);
+      expect(remoteReads).toBe(beforeFocus + 1);
+      onCatalog.mockClear();
+      const removed = { ...runtime, startupCmd: "& 'codex' '-m' 'gpt-6.2-sol'" };
+      expect(prepareCodexUltrafastStartupCommand(removed, undefined, onCatalog)()).toBe(removed.startupCmd);
+      expect(onCatalog).not.toHaveBeenCalled();
+      expect(prepareCodexUltrafastStartupCommand(requested, undefined, onCatalog)()).toContain("model_catalog_json=");
+      const astraPath = onCatalog.mock.calls[0][0];
+      expect(prepareCodexUltrafastStartupCommand(runtime)()).toContain(astraPath);
+      expect(JSON.parse(await fs.readFile(astraPath, "utf8"))).toEqual({
+        models: [{ ...astra, service_tiers: [FAST, expect.objectContaining({ id: "ultrafast" })] }],
+      });
     } finally {
       clock.mockRestore();
     }
@@ -392,6 +445,10 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
     const selectWithoutCli = prepareCodexUltrafastStartupCommand(runtime);
     expect(selectWithoutCli()).toBe(runtime.startupCmd);
     expect(await warmCodexUltrafastCatalog(runtime)).toBe(false);
+    const lookupsWithoutCli = child.execFile.mock.calls.length;
+    refreshDueUltrafastCatalogs();
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(child.execFile).toHaveBeenCalledTimes(lookupsWithoutCli);
     expect(child.spawn).toHaveBeenCalledTimes(probes);
   } finally {
     clearCodexUltrafastCatalogCache();

@@ -13,7 +13,7 @@ import { resolveWindowsShell, type TerminalMode } from "../shells";
 import { wslToUNC } from "../wsl";
 import { quoteShArg } from "./config";
 
-export const ULTRAFAST_MODEL_SLUGS: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6.2-astra"]);
+const ULTRAFAST_MODEL_SLUGS: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]);
 const ULTRAFAST_TIER = { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." };
 const EXEC_TIMEOUT_MS = 3_000;
 const CACHE_LIMIT = 4;
@@ -36,7 +36,7 @@ type Catalog = { models: { slug?: string; service_tiers?: { id?: string }[]; def
 type ModelProvider = { name?: string; base_url?: unknown; model_catalog_url?: unknown; requires_openai_auth?: unknown; env_key?: unknown;
   experimental_bearer_token?: unknown; auth?: unknown; gateway_oauth?: unknown; aws?: unknown };
 type EffectiveConfig = { model_provider?: string; model_providers?: Record<string, ModelProvider>; profile?: unknown;
-  model_catalog_json?: unknown; features?: { ultrafast_mode?: boolean } };
+  model_catalog_json?: unknown; model_catalog_url?: unknown; features?: { ultrafast_mode?: boolean } };
 type ConfigLayerSource = { type?: string; file?: string; dotCodexFolder?: string };
 type EffectiveConfigResponse = { config?: EffectiveConfig; layers?: { name?: ConfigLayerSource; version?: string }[]; cliVersion?: string };
 
@@ -69,17 +69,20 @@ function matchCodexLaunch(command: string) {
   if (!match || /[\r\n]/.test(command)) return null;
   const [, prefix, token, suffix = ""] = match;
   // PowerShell 的历史恢复命令会给每个参数加单引号。只在检查参数时去掉引号。
-  if (!CODEX_ARGS.test(suffix.replace(/([ \t])'([\w.-]+)'(?=[ \t]|$)/g, "$1$2"))) return null;
+  const args = suffix.replace(/([ \t])'([\w.-]+)'(?=[ \t]|$)/g, "$1$2");
+  if (!CODEX_ARGS.test(args)) return null;
   const executable = token.replace(/^["']|["']$/g, "");
   if (/['"$%\x60!&|<>;()\r\n]/.test(executable)) return null;
   if (!/^(?:(?:[a-z]:[\\/]|\/)[^\r\n]*[\\/])?codex(?:\.exe)?$/i.test(executable)) return null;
-  return { prefix, token, executable, suffix };
+  return { prefix, token, executable, suffix, model: /[ \t](?:-m|--model)[ \t]+([\w.-]+)/.exec(args)?.[1] };
 }
 
 /** 仅在实际命令位置插入会话参数，保留原有参数和空格。 */
-export function injectCodexCatalogArg(command: string, catalogPath: string): string {
+export function injectCodexCatalogArg(command: string, catalogPath: string, modelIds?: string[]): string {
   const launch = matchCodexLaunch(command);
   if (!launch || !catalogPath || /['"$%\x60!\r\n]/.test(catalogPath)) return command;
+  // 新会话可能指定了服务商刚上线的模型，不能用旧副本挡住它。
+  if (launch.model && modelIds && !modelIds.includes(launch.model)) return command;
   return `${launch.prefix}${launch.token} -c "model_catalog_json='${catalogPath}'"${launch.suffix}`;
 }
 
@@ -99,11 +102,12 @@ export function getUltrafastCatalogSource(config: EffectiveConfig | undefined, v
   if (!provider || provider.requires_openai_auth !== false || provider.auth || provider.gateway_oauth || provider.aws) return;
   if (provider.name === "OpenAI" && !provider.base_url) return;
   if (![provider.env_key, provider.experimental_bearer_token].some((value) => typeof value === "string" && value.trim())) return;
-  let remote = Boolean(provider.model_catalog_url);
-  if (provider.base_url != null) {
-    if (typeof provider.base_url !== "string") return;
+  let remote = Boolean(provider.model_catalog_url || config.model_catalog_url);
+  for (const address of [provider.base_url, provider.model_catalog_url, config.model_catalog_url]) {
+    if (address == null) continue;
+    if (typeof address !== "string") return;
     try {
-      const url = new URL(provider.base_url);
+      const url = new URL(address);
       const host = url.hostname.toLowerCase().replace(/\.$/, "");
       if (url.username || url.password || url.href.includes("#") || !["http:", "https:"].includes(url.protocol)) return;
       if (/(?:^|\.)(?:openai\.com|chatgpt\.com)$/.test(host)) return;
@@ -236,7 +240,7 @@ function runtimeKey(runtime: Runtime, shared = false): string | null {
   const wsl = process.platform === "win32" && runtime.terminal === "wsl";
   const cwd = !shared && runtime.cwd ? (wsl ? path.posix : path).normalize(runtime.cwd.trim()) : "";
   const env = runtime.env;
-  // 注入的终端通知信息随会话变化，与 Codex 的程序和配置选择无关。
+  // 会话变量及其 WSL 转发标记不参与缓存匹配，终端仍保留原值。
   const entries = env && Object.keys(env).sort().flatMap(name => {
     if (isSessionEnv(name)) return [];
     if (!wsl || name !== "WSLENV") return [[name, env[name]]];
@@ -246,9 +250,9 @@ function runtimeKey(runtime: Runtime, shared = false): string | null {
   return createHash("sha256").update(JSON.stringify([runtime.terminal, wsl ? runtime.distro || "" : "", cwd, launch.executable, entries])).digest("hex");
 }
 
-/** 排除通知和终端颜色相关变量，保留会改变 Codex 运行环境的变量。 */
+/** 排除通知、协作和终端颜色相关变量，保留会改变 Codex 运行环境的变量。 */
 function isSessionEnv(name: string): boolean {
-  return /^(?:CODEXFLOW_|TERM$|COLORTERM$|FORCE_COLOR$|NO_COLOR$|CLICOLOR(?:_FORCE)?$)/i.test(name);
+  return /^(?:CODEXFLOW_|CF_LINK$|CFCTL$|TERM$|COLORTERM$|FORCE_COLOR$|NO_COLOR$|CLICOLOR(?:_FORCE)?$)/i.test(name);
 }
 
 /** 收集 Codex 返回的配置来源以及管理员配置。 */
@@ -304,18 +308,26 @@ type CatalogScope = { wsl: boolean; distro?: string; pathApi: typeof path.posix;
 type CatalogInputs = Record<string, string | null>;
 type CatalogRecord = {
   executable: string; cwd: string; launchFile: string; filename: string; inputs: CatalogInputs;
-  shared: boolean; refreshAfter?: number; fromServer: boolean;
+  shared: boolean; refreshAfter?: number; fromServer: boolean; modelIds: string[];
 };
 type CatalogConfig = ReturnType<typeof catalogConfig>;
 type CatalogInput = { file: string; stamp: string | null; config?: CatalogConfig };
 type CatalogInputCheck = "same" | "changed" | "unavailable";
 type CatalogCacheEntry = {
   record?: CatalogRecord; local?: CatalogInput[]; remote?: CatalogInput[];
+  refreshOnFocus?: () => void;
   recordKey?: string; nextAttemptAt: number; dispose?: () => void; done?: Promise<boolean>; refresh?: Promise<boolean>;
 };
 const catalogCache = new Map<string, CatalogCacheEntry>();
 const catalogRefreshes = new Map<string, Promise<CatalogRecord | null | undefined>>();
 let cacheGeneration = 0;
+
+/** 回到窗口时只刷新已确认的第三方动态清单，不轮询未安装或官方环境。 */
+export function refreshDueUltrafastCatalogs(): void {
+  for (const entry of catalogCache.values()) {
+    if (Date.now() >= entry.nextAttemptAt) entry.refreshOnFocus?.();
+  }
+}
 
 /** 收集实际项目及其上级配置，包括链接指向的真实目录。 */
 async function getCatalogScope(runtime: Runtime): Promise<CatalogScope> {
@@ -467,6 +479,7 @@ async function checkCatalogInputs(inputs: CatalogInput[], afterRetry = false): P
 /** 验证缓存没有更换程序、修改配置或丢失清单。 */
 async function validateRecord(record: CatalogRecord, runtime: Runtime, scope: CatalogScope): Promise<CatalogInputs | undefined> {
   if (!record || typeof record.shared !== "boolean" || typeof record.cwd !== "string" || typeof record.fromServer !== "boolean"
+    || !Array.isArray(record.modelIds) || !record.modelIds.every(id => typeof id === "string")
     || (record.refreshAfter !== undefined && !Number.isFinite(record.refreshAfter))
     || !/^[a-f0-9]{16}\.json$/.test(record.filename) || !scope.pathApi.isAbsolute(record.executable)
     || typeof record.launchFile !== "string" || !record.inputs?.[record.executable] || !record.inputs[record.launchFile]
@@ -556,7 +569,8 @@ async function probeCatalog(runtime: Runtime, scope: CatalogScope, previous?: Ca
   }
   inputs[launchFile] = catalogStamp;
   const refreshAfter = source === "remote" ? Date.now() + REMOTE_CATALOG_REFRESH_MS : undefined;
-  return { executable, cwd: runtime.cwd ?? "", launchFile, filename: path.basename(file), inputs, shared, refreshAfter, fromServer };
+  const modelIds = parsed.models.flatMap(model => typeof model?.slug === "string" ? [model.slug] : []);
+  return { executable, cwd: runtime.cwd ?? "", launchFile, filename: path.basename(file), inputs, shared, refreshAfter, fromServer, modelIds };
 }
 
 /** 丢弃指定的缓存与监听，避免旧探测清理掉同一项目的新结果。 */
@@ -720,6 +734,7 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
     entry.record = record;
     entry.recordKey = record.shared ? sharedKey : key;
     entry.nextAttemptAt = record.refreshAfter ?? Infinity;
+    entry.refreshOnFocus = record.refreshAfter ? () => { void warmCodexUltrafastCatalog(runtime); } : undefined;
     if (!fromDisk) await writeCacheFile(catalogFile(`v2-${entry.recordKey}.json`), JSON.stringify(record)).catch(() => {});
     return catalogCache.get(key) === entry;
   };
@@ -738,14 +753,18 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
     if (!entry.record) {
       entry.dispose?.();
       entry.dispose = undefined;
+      entry.refreshOnFocus = undefined;
       entry.nextAttemptAt = Date.now() + RETRY_MS;
+    } else if (catalogCache.get(key) === entry && Date.now() >= entry.nextAttemptAt) {
+      // 磁盘恢复的清单可能早已过期，预热阶段就开始更新。
+      void warmCodexUltrafastCatalog(runtime);
     }
   });
   return entry.done;
 }
 
 /** 远程文件与 shell 并行核对，发送命令前轻量确认本机文件。 */
-export function prepareCodexUltrafastStartupCommand(runtime: Runtime, primaryCmd?: string): () => string {
+export function prepareCodexUltrafastStartupCommand(runtime: Runtime, primaryCmd?: string, onCatalog?: (file: string) => void): () => string {
   const original = runtime.startupCmd;
   const resumeSeparator = runtime.terminal === "windows" || runtime.terminal === "pwsh"
     ? "; if ($LASTEXITCODE -ne 0) { " : " || ";
@@ -758,7 +777,7 @@ export function prepareCodexUltrafastStartupCommand(runtime: Runtime, primaryCmd
   const generation = cacheGeneration;
   const prepared = catalogCache.get(key);
   const preparedRecord = prepared?.record;
-  if (!prepared?.record) void warmCodexUltrafastCatalog(runtime);
+  if (!prepared?.record || Date.now() >= prepared.nextAttemptAt) void warmCodexUltrafastCatalog(runtime);
   let remoteReady = false;
   if (prepared?.remote?.length) {
     void checkCatalogInputs(prepared.remote).then(state => {
@@ -776,7 +795,10 @@ export function prepareCodexUltrafastStartupCommand(runtime: Runtime, primaryCmd
     const state = checkLocalCatalogInputs(entry.local);
     if (state === "same") {
       if (Date.now() >= entry.nextAttemptAt) void warmCodexUltrafastCatalog(runtime);
-      return injectCodexCatalogArg(runtime.startupCmd, entry.record.launchFile) + original.slice(runtime.startupCmd.length);
+      // 刷新期间继续使用已核对的副本，模型菜单始终跟随实际启动的清单。
+      const command = injectCodexCatalogArg(runtime.startupCmd, entry.record.launchFile, entry.record.modelIds);
+      if (command !== runtime.startupCmd) onCatalog?.(entry.record.launchFile);
+      return command + original.slice(runtime.startupCmd.length);
     }
     if (state === "changed") {
       forgetCatalog(key, entry);

@@ -13769,7 +13769,8 @@ export default function CodexFlowManagerUI() {
     };
     /** 只向引擎返回确实可用的模型和档位。 */
     const load = async (providerId: GitWorktreeProviderId) => {
-      const same = providerId === provider && !admin && !directory;
+      // 新会话按目标环境校验模型，不能受发起终端启动时的旧清单限制。
+      const same = action.op === "models" && providerId === provider && !admin && !directory;
       const result = await window.host.providers.listModels({ providerId, projectId: directory?.id ?? project.id, ptyId: same ? ptyId : undefined,
         ...(providerId === provider || admin ? env : getProviderEnv(providerId)) });
       if (!result.ok) throw new Error(result.error);

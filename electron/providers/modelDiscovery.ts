@@ -11,7 +11,7 @@ import { execInWslAsync } from "../wsl";
 import { readUsageAuthConfig } from "./usageAuth";
 import { MODEL_ID, parseCatalog, type ModelCatalog, type ModelListRequest, type ModelListResult } from "./modelCatalog";
 
-type Runtime = ModelListRequest & { cwd: string; env: NodeJS.ProcessEnv; profile?: string };
+type Runtime = ModelListRequest & { cwd: string; env: NodeJS.ProcessEnv; profile?: string; codexCatalog?: string };
 type Entry = { catalog?: ModelCatalog; expires: number; pending?: Promise<ModelListResult> };
 const cache = new Map<string, Entry>();
 const names = { codex: "codex", claude: "claude", gemini: "gemini", antigravity: "agy", grok: "grok" };
@@ -39,7 +39,7 @@ async function catalogKey(runtime: Runtime, file: string) {
   const files = terminal === "wsl" ? [] : [file, path.join(dir, auth), path.join(dir, config), path.join(cwd, path.basename(dir), config)];
   const stamps = await Promise.all(files.map(f => fs.stat(f).then(s => [s.size, s.mtimeMs], () => null)));
   const identity = Object.entries(env).filter(([key]) => /^(OPENAI|ANTHROPIC|GEMINI|GOOGLE_GEMINI|XAI|GROK)_(API_KEY|BASE_URL|AUTH_TOKEN)$/.test(key));
-  return createHash("sha256").update(JSON.stringify([providerId, terminal, distro, cwd, profile, file, dir, stamps, identity])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([providerId, terminal, distro, cwd, profile, runtime.codexCatalog, file, dir, stamps, identity])).digest("hex");
 }
 
 /** 仅从宿主 PATH 定位内置命令，避免在项目目录执行同名文件。 */
@@ -189,9 +189,13 @@ async function discover(runtime: Runtime, file: string): Promise<ModelCatalog> {
     "-p", "--settings", '{"disableAllHooks":true}', "--input-format", "stream-json", "--output-format", "stream-json",
     "--verbose", "--no-session-persistence", "--strict-mcp-config", "--tools", "",
   ], true));
+  // 会话固定了清单时，内置目录可能包含该终端无法切换的模型。
+  const args = ["app-server", "--stdio"];
+  if (runtime.codexCatalog) args.unshift("-c", `model_catalog_json='${runtime.codexCatalog}'`);
   try {
-    return parseCatalog(id, await query(runtime, file, ["app-server", "--stdio"], true));
-  } catch {
+    return parseCatalog(id, await query(runtime, file, args, true));
+  } catch (error) {
+    if (runtime.codexCatalog) throw error;
     return parseCatalog(id, JSON.parse(await query(runtime, file, ["debug", "models", "--bundled"])), true);
   }
 }
