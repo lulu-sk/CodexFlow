@@ -1,0 +1,98 @@
+import { contextBridge, ipcRenderer } from "electron";
+import type { DesktopFrame, DesktopLayout } from "./desktop";
+
+// 独立截图窗口无法调用反馈、文件、终端等主窗口接口。
+contextBridge.exposeInMainWorld("host", {
+  capture: {
+    copy: (bytes: Uint8Array) => ipcRenderer.invoke("capture.copy", bytes),
+    save: (bytes: Uint8Array) => ipcRenderer.invoke("capture.save", bytes),
+    ocr: (bytes: Uint8Array) => ipcRenderer.invoke("capture.ocr", bytes),
+    selectWords: (bytes: Uint8Array) => ipcRenderer.invoke("capture.selectWords",bytes),
+    translationLocales: () => ipcRenderer.invoke("capture.translationLocales"),
+    translate: (value:import("./feedback/translationLanguages").TranslationRequest) => ipcRenderer.invoke("capture.translate",value),
+    detect: (bytes: Uint8Array) => ipcRenderer.invoke("capture.detect", bytes),
+  },
+  i18n: { getLocale: () => ipcRenderer.invoke("i18n.getLocale") },
+});
+const channel = process.argv.find(arg => arg.startsWith("--capture-pin="))?.split("=")[1];
+if (channel) {
+  // 预载页只等一次分配，图片直接随启动消息到达。
+  let assigned: Promise<unknown> | undefined = new Promise(resolve => ipcRenderer.once("pin:start", (_,image) => resolve(image)));
+  contextBridge.exposeInMainWorld("capturePin", (action: string, value?: unknown) => {
+    if (action !== "init") return ipcRenderer.invoke(channel, action, value);
+    // 交给贴图后不再由预加载脚本持有原图和成图。
+    const image = assigned;
+    assigned = undefined;
+    return image;
+  });
+} else contextBridge.exposeInMainWorld("desktopCapture", {
+  init: async (index = 0) => {
+    let frame = await start;
+    if (index) {
+      // 翻页时响应与像素分属不同队列，必须等最后一块像素到达。
+      const delivered = new Promise<void>(resolve => ipcRenderer.once("desktop:end",()=>resolve()));
+      frame = await ipcRenderer.invoke("desktop.action", "init", index);
+      await delivered;
+    }
+    if (frame && !frame.pixels.length) {
+      if (!pixels || tail.length || offset !== pixels.length || offset !== frame.area.w*frame.area.h*4) throw Error("pixels");
+      if (!canvas || !drawn) throw Error("frame");
+      canvas.hidden = true;
+      canvas.id = "desktop-freeze";
+      document.body.appendChild(canvas);
+      canvas = undefined;
+      pixels = undefined;
+    }
+    return frame;
+  },
+  clearHistory: () => ipcRenderer.invoke("desktop.action", "clearHistory"),
+  ready: () => ipcRenderer.invoke("desktop.action", "ready"),
+  finish: (value: unknown) => ipcRenderer.invoke("desktop.action", "finish", value),
+  aperture: (box: unknown) => ipcRenderer.invoke("desktop.action", "aperture", box),
+  strip: () => ipcRenderer.invoke("desktop.action", "strip"),
+  scroll: process.platform === "win32",
+});
+// 在页面脚本执行前订阅，避免冷启动时错过消息。
+let pixels: Uint8Array | undefined, offset = 0, tail = new Uint8Array(0);
+let canvas: HTMLCanvasElement | undefined, drawn = false;
+const start = channel ? undefined : new Promise<DesktopFrame & {layout:DesktopLayout;count:number}>(resolve => {
+  ipcRenderer.on("desktop:size",(_,width: number,height: number) => {
+    canvas = document.createElement("canvas");
+    canvas.width=width;
+    canvas.height=height;
+    canvas.getContext("2d",{willReadFrequently:true})!.fillRect(0,0,width,height);
+    pixels = new Uint8Array(width*height*4);
+    drawn = false;
+    offset = 0;
+    tail = new Uint8Array(0);
+  });
+  ipcRenderer.on("desktop:pixels",(_,chunk: Uint8Array) => {
+    if (!pixels) return;
+    // 管道可能在任意字节分段，交接处最多残留三个字节。
+    if (tail.length || chunk.byteOffset % 4) {
+      const joined = new Uint8Array(tail.length+chunk.length);
+      joined.set(tail);
+      joined.set(chunk,tail.length);
+      chunk = joined;
+    }
+    tail = chunk.slice(chunk.length - chunk.length%4);
+    const runs = new Uint32Array(chunk.buffer,chunk.byteOffset,Math.floor(chunk.length/4));
+    const words = new Uint32Array(pixels.buffer);
+    let at = offset/4;
+    for (let i=0; i<runs.length; i++) {
+      const v = runs[i], end = at+(v>>>24);
+      if (!v && at===words.length && i===runs.length-1) break;
+      if (end <= at || end > words.length) { pixels = undefined; return; }
+      const color = 0xff000000 | ((v & 255)<<16) | (v & 0xff00) | ((v>>>16) & 255);
+      if (end-at > 12) { words.fill(color,at,end); at=end; }
+      else while (at < end) words[at++] = color;
+    }
+    offset = at*4;
+    if (!drawn && offset === pixels.length && canvas) {
+      const image = new ImageData(new Uint8ClampedArray(pixels.buffer as ArrayBuffer),canvas.width,canvas.height);
+      canvas.getContext("2d")!.putImageData(image,0,0);
+      drawn=true;
+    }
+  });
+  ipcRenderer.once("desktop:start", (_,frame) => resolve(frame));
+});

@@ -1163,7 +1163,39 @@ contextBridge.exposeInMainWorld('host', {
       try { return await ipcRenderer.invoke('utils.detectPwsh'); } catch (e: any) { return { ok: false, available: false, error: String(e) }; }
     }
   }
+  , capture: {
+    desktop: (layout: unknown) => ipcRenderer.invoke("capture.desktop", layout),
+    detect: (bytes: Uint8Array) => ipcRenderer.invoke("capture.detect", bytes),
+    frame: () => ipcRenderer.invoke("capture.frame"),
+    info: () => ipcRenderer.invoke("capture.info"),
+    submit: (data: unknown) => ipcRenderer.invoke("capture.submit", data),
+    issue: (id: number) => ipcRenderer.invoke("capture.issue", id),
+    copy: (bytes: Uint8Array) => ipcRenderer.invoke("capture.copy", bytes),
+    save: (bytes: Uint8Array) => ipcRenderer.invoke("capture.save", bytes),
+    storage: () => ipcRenderer.invoke("capture.storage"),
+    clearHistory: () => ipcRenderer.invoke("capture.clearHistory"),
+    bind: () => ipcRenderer.invoke("capture.bind"),
+    onShortcutConflict: (callback: (keys: string[]) => void) => {
+      /** 只向页面传递最终注册失败的组合键。 */
+      const listener = (_: Electron.IpcRendererEvent, keys: string[]) => callback(keys);
+      ipcRenderer.on("capture:conflict", listener);
+      return () => { ipcRenderer.off("capture:conflict", listener); };
+    },
+    throughPins: (restore = false) => ipcRenderer.invoke("capture.throughPins", restore),
+    onShortcut: (callback: (mode: "input" | "pin") => void) => {
+      /** 只传递已知操作，不暴露事件对象。 */
+      const listener = (_: Electron.IpcRendererEvent, mode: "input" | "pin") => callback(mode);
+      ipcRenderer.on("capture:shortcut",listener);
+      return () => { ipcRenderer.off("capture:shortcut",listener); };
+    },
+    pin: (bytes?: Uint8Array) => ipcRenderer.invoke("capture.pin", bytes),
+    ocr: (bytes: Uint8Array) => ipcRenderer.invoke("capture.ocr", bytes),
+    selectWords: (bytes: Uint8Array) => ipcRenderer.invoke("capture.selectWords",bytes),
+    translationLocales: () => ipcRenderer.invoke("capture.translationLocales"),
+    translate: (value:import("./feedback/translationLanguages").TranslationRequest) => ipcRenderer.invoke("capture.translate",value),
+  }
   , images: {
+    saveCapture: (args: unknown) => ipcRenderer.invoke("images.saveCapture", args),
     /** 仅通知主进程保留草稿正在使用的图片。 */
     retainDrafts: (paths: string[]) => ipcRenderer.send("images.retainDrafts", paths),
     saveDataURL: async (args: { dataURL: string; projectWinRoot?: string; projectWslRoot?: string; projectName?: string; ext?: string; prefix?: string; providerId?: string; runtimeEnv?: TerminalMode; distro?: string }) => {

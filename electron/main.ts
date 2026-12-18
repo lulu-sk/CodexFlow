@@ -99,6 +99,8 @@ import i18n from "./i18n";
 import wsl from "./wsl";
 import fileIndex from "./fileIndex";
 import images from "./images";
+import { checkImage, registerCapture } from "./feedback/client";
+import { setDesktopHistoryLimit } from "./desktop";
 import { cleanupPreviousImages } from "./draftImages";
 import { historyImageTransport, isHistoryImageReference } from "./history-image-transport";
 import { normalizePathOpenCandidate } from "./pathOpen";
@@ -2769,7 +2771,8 @@ function createWindow(options?: CreateWindowOptions): void {
 // 统一应用标题栏主题色（Windows）
 function applyTitleBarTheme(mode: 'light' | 'dark', source?: SettingsThemeSetting) {
   try {
-    const windows = BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed());
+    // 截图、贴图和拖动预览依赖透明背景，换主题时只为应用主窗口着色。
+    const windows = BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && appWindowMetaByWindow.has(win));
     if (windows.length <= 0) return;
     const themeSource: SettingsThemeSetting | undefined = (source === 'light' || source === 'dark' || source === 'system') ? source : undefined;
     if (themeSource) {
@@ -6258,6 +6261,8 @@ ipcMain.handle('history.trash', async (_e, args: { filePath?: string }) => {
 
 // (trimmed) removed unused history.roots/listSplit/debugInfo handlers
 
+registerCapture(win => appWindowMetaByWindow.has(win), settings);
+
 // Utils: clipboard + save-as
 ipcMain.handle('utils.copyText', async (_e, { text }: { text: string }) => {
   try { await clipboard.writeText(String(text ?? '')); return { ok: true }; } catch (e: any) { return { ok: false, error: String(e) }; }
@@ -6553,6 +6558,14 @@ ipcMain.handle('utils.showInFolder', async (_e, { path: p }: { path: string }) =
 });
 
 // Images API：粘贴图片保存 & 剪贴板读取
+ipcMain.handle("images.saveCapture", async (event, { bytes, options }) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
+  const result = await images.saveFromBuffer(checkImage(bytes), { ...options, prefix: "capture", ext: "png" });
+  if (result.ok) sessionPastedImages.add(result.winPath);
+  return result;
+});
+
 ipcMain.handle('images.saveDataURL', async (_e, {
   dataURL,
   projectWinRoot,
@@ -7966,6 +7979,7 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
       if (!partial || typeof partial !== "object") return {};
       const clone = { ...(partial as any) };
       if (Object.prototype.hasOwnProperty.call(clone, "experimental")) delete (clone as any).experimental;
+      delete clone.captureLastSaveFolder;
       return clone;
     } catch {
       return partial || {};
@@ -7978,6 +7992,7 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
     broadcastAiControl("aiControl.settings", next.aiControl === true, next.aiControlAutoAllow);
   // 在确认框里只记住勾选项时，无需重新探测各引擎的运行环境。
   if (cleanPartial?.aiControlAutoAllow && Object.keys(partial).length === 1) return next;
+  if (cleanPartial?.capture && next.capture) setDesktopHistoryLimit(next.capture.historyLimit);
   if (cleanPartial?.codexUltrafastMenu === false) clearCodexUltrafastCatalogCache();
   const nextClaudeAgentHistory = !!(next as any)?.claudeCode?.readAgentHistory;
   const nextCodexAccountRecordEnabled = !!(next as any)?.codexAccount?.recordEnabled;

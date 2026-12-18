@@ -22,6 +22,7 @@ export default defineConfig({
   },
   build: {
     outDir: "dist",
+    rollupOptions: { input: [path.join(__dirname, "index.html"), path.join(__dirname, "capture.html")] },
     emptyOutDir: true
   },
   server: {

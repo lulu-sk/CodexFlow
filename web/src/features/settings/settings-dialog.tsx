@@ -19,6 +19,9 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "./settings-layout";
 import "./settings-dialog.css";
+import { Crop } from "lucide-react";
+import { CaptureSettingsSection } from "../capture/capture-settings";
+import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
@@ -129,6 +132,7 @@ function normalizeNotificationPrefs(value: Partial<NotificationPrefs> | null | u
 
 export type SettingsDialogProps = {
   open: boolean;
+  captureFocus?: string;
   onOpenChange: (v: boolean) => void;
   onPreviewColors?: (colors: { theme: ThemeSetting; terminalTheme: TerminalThemeId }) => void;
   values: {
@@ -149,6 +153,7 @@ export type SettingsDialogProps = {
     network?: NetworkPrefs;
     codexAccount: CodexAccountPrefs;
     defaultIde: IdeOpenPrefs;
+    capture?: CaptureSettings;
     terminalFontFamily: string;
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
@@ -181,6 +186,7 @@ export type SettingsDialogProps = {
     network: NetworkPrefs;
     codexAccount: CodexAccountPrefs;
     defaultIde: IdeOpenPrefs;
+    capture?: CaptureSettings;
     terminalFontFamily: string;
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
@@ -235,9 +241,9 @@ type AutoProfilesInfo = {
 
 type WorktreeProfilesInfo = AutoProfilesInfo;
 
-type SectionKey = "basic" | "providers" | "gitWorktree" | "notifications" | "terminal" | "networkAccount" | "data";
+type SectionKey = "basic" | "providers" | "gitWorktree" | "notifications" | "terminal" | "capture" | "networkAccount" | "data";
 
-const NAV_ORDER: SectionKey[] = ["basic", "providers", "gitWorktree", "terminal", "notifications", "networkAccount", "data"];
+const NAV_ORDER: SectionKey[] = ["basic", "providers", "gitWorktree", "terminal", "capture", "notifications", "networkAccount", "data"];
 
 const DEFAULT_LANGS = ["zh", "en"];
 // 移除推荐逻辑：仅保留纯字母序
@@ -317,12 +323,14 @@ function createCustomProviderId(name: string, existingIds: Set<string>): string 
 export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
   onOpenChange,
+  captureFocus,
   onPreviewColors,
   values,
   onSave,
 }) => {
   const { t } = useTranslation(["settings", "common", "providers"]);
   const [activeSection, setActiveSection] = useState<SectionKey>("basic");
+  const [capture, setCapture] = useState(DEFAULT_CAPTURE);
   const [availableLangs, setAvailableLangs] = useState<string[]>(DEFAULT_LANGS);
   const [pwshAvailable, setPwshAvailable] = useState<boolean | null | "unknown">(null);
   const [pwshPath, setPwshPath] = useState<string>("");
@@ -731,6 +739,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
     if (initFromValuesOnceRef.current) return;
     initFromValuesOnceRef.current = true;
+    setCapture(values.capture ?? DEFAULT_CAPTURE);
+    if (captureFocus) setActiveSection("capture");
 
     const activeId = String(values.providers?.activeId || "codex").trim() || "codex";
     setProvidersActiveId(activeId);
@@ -2150,6 +2160,12 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           ),
         };
       }
+      if (key === "capture") return {
+        key,
+        title: t("capture:title"),
+        description: t("capture:settings"),
+        content: <CaptureSettingsSection focus={captureFocus} value={capture} onChange={setCapture} />,
+      };
       if (key === "terminal") {
         return {
           key,
@@ -2863,6 +2879,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     refreshWorktreeProfilesInfo,
     handleScanOrphanedSubagents,
     t,
+    capture,
+    captureFocus,
     terminalFontFamily,
     terminalTheme,
     terminalCapabilities,
@@ -2925,6 +2943,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       providers: <Cpu />,
       gitWorktree: <GitBranch />,
       terminal: <TerminalIcon />,
+      capture: <Crop />,
       notifications: <Bell />,
       networkAccount: <Globe />,
       data: <Database />,
@@ -3020,6 +3039,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             autoCommitEnabled: gitWorktreeAutoCommitEnabled,
                             copyRulesOnCreate: gitWorktreeCopyRulesOnCreate,
                           },
+                          capture,
 	                        terminalFontFamily: normalizeTerminalFontFamily(terminalFontFamily),
 	                        terminalTheme,
                           terminalCapabilities,

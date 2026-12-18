@@ -1,0 +1,657 @@
+import { BrowserWindow, desktopCapturer, ipcMain, Menu, screen } from "electron";
+import { execFile, spawn } from "node:child_process";
+import path from "node:path";
+import { randomUUID } from "node:crypto";
+import { promisify } from "node:util";
+import { DEFAULT_CAPTURE, type CaptureSettings } from "./captureSettings";
+
+export type Box = { x: number; y: number; w: number; h: number };
+export type DesktopLayout = {
+  full: Box;
+  regions?: Box[];
+  copyOnly?: boolean;
+  units: Array<{ id: string; box: Box; group: import("./captureSettings").Group; blank?: boolean }>;
+  settings: CaptureSettings;
+};
+export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
+export type DesktopResult = { png: Uint8Array; pin: boolean; bounds?: Box; original?: Uint8Array } | null;
+type Snapshot = { id:string; frame: DesktopFrame; chunks: Buffer[]; edit: string; bytes: number };
+const histories = new WeakMap<BrowserWindow, Snapshot[]>();
+const HISTORY_BYTES = 96 * 1024 * 1024;
+let historyLimit = DEFAULT_CAPTURE.historyLimit;
+
+/** 保存设置后立即收紧所有窗口的上限，关掉再打开也不会恢复旧画面。 */
+export function setDesktopHistoryLimit(limit: CaptureSettings["historyLimit"]) {
+  if (limit === historyLimit) return;
+  historyLimit = limit;
+  for (const owner of BrowserWindow.getAllWindows()) {
+    const history = histories.get(owner);
+    if (history && history.length > limit) history.length = limit;
+  }
+}
+
+/** 设置页仅能查询或清空发起窗口的记录，不向它返回全屏图像。 */
+export function desktopHistoryCount(owner: BrowserWindow, clear = false) {
+  const history = histories.get(owner);
+  if (clear && history) history.length = 0;
+  return history?.length ?? 0;
+}
+
+export const desktopHelper = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "desktop-capture.exe");
+const windows = process.platform === "win32";
+const transparentFrames = new WeakSet<BrowserWindow>();
+let overlay: BrowserWindow | undefined;
+
+/** 预热进程只定位自己的空窗，窗口释放时随之关闭。 */
+function prepareGrab(win: BrowserWindow, pin = false) {
+  const args = [pin ? "pin" : "wait",String(win.getNativeWindowHandle().readUInt32LE()),String(process.pid)];
+  const child = spawn(desktopHelper,args,{ windowsHide:true, stdio:["pipe","pipe","ignore"] });
+  child.on("error",() => child.kill());
+  child.stdin.on("error",() => child.kill());
+  win.once("closed", () => { if (child.exitCode === null) child.kill(); });
+  return child;
+}
+
+/** 分块传给当前编辑器，避免主进程拼接和重复复制整张桌面。 */
+async function streamDesktop(child: ReturnType<typeof prepareGrab>, win: BrowserWindow, chunks: Buffer[]) {
+  const timeout = setTimeout(() => child.kill(),8000);
+  try {
+    let header = Buffer.alloc(0), size = 0, total = 0;
+    let complete = false;
+    for await (const data of child.stdout) {
+      total += data.length;
+      if (total > 129000000 || win.isDestroyed()) throw Error("frame");
+      let chunk: Buffer = data;
+      if (!size) {
+        const previous = header.length;
+        header = Buffer.concat([header,chunk]);
+        if (previous < 16 && header.length >= 16) {
+          const width = header.readUInt32LE(8), height = header.readUInt32LE(12);
+          if (!width || !height || width*height > 32000000) throw Error("size");
+          win.webContents.send("desktop:size",width,height);
+          // 只允许已实际合成透明帧的窗口提前显示，首帧未准备好时保持隐藏。
+          if (transparentFrames.has(win)) {
+            win.setIgnoreMouseEvents(true);
+            win.showInactive();
+          }
+        }
+        if (header.length < 44) continue;
+        const length = 44+16*(header.readUInt32LE(32)+header.readUInt32LE(36));
+        if (length > 1000000) throw Error("header");
+        if (header.length < length) continue;
+        size = length;
+        chunk = header.subarray(size);
+        header = header.subarray(0,size);
+      }
+      if (chunk.length) {
+        chunks.push(chunk);
+        win.webContents.send("desktop:pixels",chunk);
+        // 每个四字节游程的末字节都是长度，零只可能出现在结束标记。
+        if ((total-size)%4===0 && !chunk[chunk.length-1]) { complete=true; break; }
+      }
+    }
+    if (!size || !complete) throw Error("header");
+    // 展开后的实际像素总数由接收端逐块校验。
+    return parseFrame(header,size+header.readUInt32LE(8)*header.readUInt32LE(12)*4);
+  } finally { clearTimeout(timeout); }
+}
+
+/** 滚动窗口只传回用户选定的小块。 */
+async function grab(args: string[]): Promise<DesktopFrame> {
+  const { stdout } = await promisify(execFile)(desktopHelper, args, { encoding: "buffer", windowsHide: true, timeout: 8000, maxBuffer: 129000000 });
+  return parseFrame(stdout,stdout.length);
+}
+
+/** 校验实际像素长度和元数据。 */
+function parseFrame(stdout: Buffer, total: number): DesktopFrame {
+  /** 读取有符号物理坐标，允许副屏位于主屏左侧或上方。 */
+  function box(i: number) {
+    return { x: stdout.readInt32LE(i), y: stdout.readInt32LE(i+4), w: stdout.readInt32LE(i+8), h: stdout.readInt32LE(i+12) };
+  }
+  const area = box(0), count = stdout.readUInt32LE(32), screens = stdout.readUInt32LE(36);
+  const front = stdout.readUInt32LE(40);
+  const offset = 44 + screens * 16;
+  if (area.w <= 0 || area.h <= 0 || total !== offset + count * 16 + area.w * area.h * 4) throw Error("frame");
+  const displays = Array.from({ length: screens }, (_, i) => box(44 + i * 16));
+  const regions = Array.from({ length: count }, (_, i) => box(offset + i * 16));
+  return { area, owner: box(16), front, displays, regions, pixels: stdout.subarray(offset + count * 16) };
+}
+
+/** 其他桌面平台由系统采集显示器，按逻辑坐标拼接。 */
+async function portable(owner: BrowserWindow, win: BrowserWindow): Promise<DesktopFrame> {
+  const regions = screen.getAllDisplays().map(({ bounds: b }) => ({ x: b.x, y: b.y, w: b.width, h: b.height }));
+  const x = Math.min(...regions.map(r => r.x)), y = Math.min(...regions.map(r => r.y));
+  const w = Math.max(...regions.map(r => r.x + r.w)) - x, h = Math.max(...regions.map(r => r.y + r.h)) - y;
+  if (w * h > 32000000) throw Error("size");
+  const sources = await desktopCapturer.getSources({ types: ["screen"], thumbnailSize: { width: w, height: h } });
+  const pixels = Buffer.alloc(w * h * 4);
+  for (const r of regions) {
+    const id = screen.getDisplayMatching({ x: r.x, y: r.y, width: r.w, height: r.h }).id;
+    const source = sources.find(s => s.display_id === String(id)) ?? (regions.length === 1 ? sources[0] : undefined);
+    if (!source || source.thumbnail.isEmpty()) throw Error("display");
+    const bytes = source.thumbnail.resize({ width: r.w, height: r.h }).toBitmap();
+    for (let row = 0; row < r.h; row++) bytes.copy(pixels, ((r.y - y + row) * w + r.x - x) * 4, row * r.w * 4, (row + 1) * r.w * 4);
+  }
+  win.setBounds({ x, y, width: w, height: h });
+  const b = owner.getContentBounds();
+  return { area: { x, y, w, h }, owner: { x: b.x, y: b.y, w: b.width, h: b.height }, front: 0, displays: regions, regions: [], pixels };
+}
+
+const pins = new Map<Electron.WebContents, number>();
+const through = new Set<BrowserWindow>();
+
+/** 穿透时贴图接收不到右键，主窗口可以统一恢复操作。 */
+export function throughPins(restore: boolean) {
+  if (restore) {
+    for (const win of through) win.setIgnoreMouseEvents(false);
+    through.clear();
+  }
+  return through.size;
+}
+
+export type PinItem = { label:string; action?:string; checked?:boolean; key?:string; items?:PinItem[] };
+
+/** 只允许有限深度的本地菜单，禁用角色、系统命令和全局快捷键。 */
+function pinMenu(win: BrowserWindow, items: PinItem[]) {
+  return new Promise<string>(resolve => {
+    /** 仅向发起贴图返回动作名，窗口大小不限制菜单尺寸。 */
+    function build(list: PinItem[],depth=0): Electron.MenuItemConstructorOptions[] {
+      if (!Array.isArray(list) || list.length>110 || depth>2) throw Error("menu");
+      return list.map(({label,action,checked,key,items}) => {
+        if (typeof label !== "string" || label.length>140) throw Error("label");
+        if (!label) return { type:"separator" };
+        if (items) return { label,submenu:build(items,depth+1) };
+        if (typeof action !== "string" || action.length>48) throw Error("action");
+        const accelerator = typeof key === "string" && /^(Ctrl\+|Shift\+)?([A-Z0-9]|Space|F2|Escape)$/.test(key) ? key : undefined;
+        return { label, type:checked === undefined ? "normal" : "checkbox", checked:checked === true,
+          accelerator,registerAccelerator:false,click:() => resolve(action) };
+      });
+    }
+    Menu.buildFromTemplate(build(items)).popup({ window:win,callback:() => setImmediate(() => resolve("")) });
+  });
+}
+
+/** 创建独立、置顶、仅拥有截图能力的窗口。 */
+function createSurface(owner: BrowserWindow, channel?: string) {
+  const pin = !!channel;
+  const win = new BrowserWindow({ frame: false, show: false, skipTaskbar: true, hasShadow: pin, thickFrame: false,
+    enableLargerThanScreen: true, alwaysOnTop: true, transparent:pin || windows, resizable:!pin, backgroundColor:"#00000000",
+    webPreferences: { sandbox: true, contextIsolation: true, preload: path.join(__dirname, "desktop-preload.js"),
+      additionalArguments: channel ? ["--capture-pin=" + channel] : [], backgroundThrottling: false } });
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
+  win.webContents.on("will-navigate", e => e.preventDefault());
+  const url = new URL("capture.html",owner.webContents.getURL());
+  url.search = pin ? "?capturePin=1" : "?desktopCapture=1";
+  url.hash = "";
+  /** 空窗与发起窗口一起释放，页面崩溃时也不能滞留。 */
+  const close = () => { if (!win.isDestroyed()) win.destroy(); };
+  owner.once("closed",close);
+  win.webContents.once("render-process-gone",close);
+  win.once("closed",() => {
+    owner.off("closed",close);
+    if (!owner.isDestroyed()) owner.webContents.off("did-start-loading",close);
+    if (standby?.win === win) standby = undefined;
+    if (pinStandby?.win === win) pinStandby = undefined;
+  });
+  owner.webContents.once("did-start-loading",close);
+  return { owner, win, channel, close, loaded: win.loadURL(url.href).catch(close), child: windows ? prepareGrab(win,pin) : undefined };
+}
+
+let standby: ReturnType<typeof createSurface> | undefined;
+let pinStandby: ReturnType<typeof createSurface> | undefined;
+/** 只保留一个未分配的贴图窗口，预热阶段不读取剪贴板或桌面。 */
+function preparePin(owner: BrowserWindow) {
+  if (pinStandby && pinStandby.owner !== owner) pinStandby.close();
+  return pinStandby ??= createSurface(owner,"capture.pin." + randomUUID());
+}
+/** 页面加载完时合成表面可能还不存在，等下一帧再试，不能把读回失败算作透明。 */
+async function surfaceAlpha(win:BrowserWindow) {
+  try {
+    const image=await win.webContents.capturePage({x:0,y:0,width:1,height:1});
+    if (!image.isEmpty()) return image.toBitmap()[3];
+  } catch { /* 冷启动或切换显示器时，系统可能暂时没有可读表面。 */ }
+  await new Promise(resolve=>setTimeout(resolve,16));
+  return -1;
+}
+
+/** 在隐藏窗口验证合成器确实画过一帧再清空，不能把尚未绘制的空白当作透明帧。 */
+async function primeSurface(win:BrowserWindow) {
+  if (standby?.win!==win) return;
+  const page=win.webContents;
+  const key=await page.insertCSS('html::before{content:"";position:fixed;inset:0;background:rgba(0,0,0,.25)}');
+  let painted=false;
+  try {
+    for (let i=0;i<8 && standby?.win===win;i++) {
+      const alpha=await surfaceAlpha(win);
+      if (alpha>0 && alpha<255) { painted=true; break; }
+    }
+  } finally { if (!page.isDestroyed()) await page.removeInsertedCSS(key); }
+  for (let i=0;painted && i<8 && standby?.win===win;i++) {
+    if (await surfaceAlpha(win)===0 && standby?.win===win) { transparentFrames.add(win); break; }
+  }
+}
+
+/** 预载空白编辑器，不在按快捷键前读取桌面。 */
+export function prepareDesktop(owner: BrowserWindow) {
+  if (standby || owner.isDestroyed() || !owner.webContents.getURL()) return;
+  standby = createSurface(owner);
+  const {win,loaded}=standby;
+  if (windows) void loaded.then(()=>primeSurface(win)).catch(()=>{ /* 改为就绪时检查不透明帧。 */ });
+  preparePin(owner);
+}
+
+/** 贴图只能调整自己的大小、位置和置顶状态，源窗口关闭时释放。 */
+export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: Uint8Array) => Promise<import("./feedback/ocr").PinWord[][]>, bounds?: Box, original?: Uint8Array, historyId?:string) {
+  const surface = preparePin(owner);
+  pinStandby = undefined;
+  const { win, loaded, close, child } = surface;
+  const channel = surface.channel!;
+  owner.webContents.off("did-start-loading",close);
+  const sender = win.webContents;
+  win.setMinimumSize(1,1);
+  let painted: () => void;
+  const ready = new Promise<void>(resolve => { painted = resolve; win.once("closed",resolve); });
+  const hidden = new Set<BrowserWindow>();
+  /** 只恢复由本贴图隐藏的窗口。 */
+  function restorePeers() {
+    for (const peer of hidden) if (!peer.isDestroyed()) peer.showInactive();
+    hidden.clear();
+  }
+  let dragging: ReturnType<typeof setInterval> | undefined;
+  let follow: (() => void) | undefined;
+  /** 松开或失焦后停止跟随。 */
+  function stop() {
+    clearInterval(dragging);
+    dragging = undefined;
+    follow = undefined;
+  }
+  win.on("blur",stop);
+  let w = png.readUInt32BE(16), h = png.readUInt32BE(20);
+  const origin = bounds && (windows ? screen.screenToDipPoint({ x:bounds.x,y:bounds.y }) : bounds);
+  const display = screen.getDisplayNearestPoint(origin ?? screen.getCursorScreenPoint());
+  const area = display.workArea;
+  let ratio = windows ? display.scaleFactor : 1;
+  // 原位贴图按选区物理像素缩放，剪贴板贴图保留原来的逻辑尺寸。
+  const fitX = bounds ? bounds.w/w : ratio, fitY = bounds ? bounds.h/h : ratio;
+  const initial = bounds ? 1 : Math.min(1,area.width*.8/w,area.height*.8/h);
+  let rotated = false, locked = false;
+  let beforePanel: Electron.Rectangle | undefined;
+  const target = bounds ?? (windows ? { ...screen.dipToScreenPoint({x:area.x+32,y:area.y+32}),
+    w:Math.max(1,Math.round(w*initial*ratio)),h:Math.max(1,Math.round(h*initial*ratio)) } : undefined);
+  let physical = windows && target ? { ...target } : undefined;
+  let anchor: { x:number; y:number; box:Electron.Rectangle } | undefined;
+  let positioner: ReturnType<typeof spawn> | undefined;
+  let pendingZoom: Box | undefined;
+  let settle: ReturnType<typeof setTimeout> | undefined;
+  /** 全程保留物理矩形，确保进出编辑和反向缩放不会累计取整误差。 */
+  function place(box: Box) {
+    if (!positioner?.stdin?.writable) return false;
+    physical = box;
+    positioner.stdin.write([box.x,box.y,box.w,box.h].join(" ")+"\n");
+    return true;
+  }
+  /** 连续滚动结束或开始拖动、编辑时，将系统窗口收齐到贴图四边。 */
+  function settleZoom() {
+    clearTimeout(settle);
+    if (pendingZoom) place(pendingZoom);
+    pendingZoom = undefined;
+  }
+  /** 首次贴在原选区，后续缩放以指针为中心。 */
+  function zoom(scale: number, first=false, wheel=false) {
+    const native = !!physical && !first;
+    const factor = native ? scale : scale/ratio;
+    const width = Math.max(1, Math.round((rotated ? h*fitY : w*fitX)*factor));
+    const height = Math.max(1, Math.round((rotated ? w*fitX : h*fitY)*factor));
+    const p = screen.getCursorScreenPoint();
+    const cursor = native ? screen.dipToScreenPoint(p) : p;
+    // 同一指针位置的连续缩放从第一档计算，避免每档取整使图片逐渐偏移。
+    if (!anchor || anchor.x!==cursor.x || anchor.y!==cursor.y) {
+      const current = pendingZoom ?? physical;
+      const box = native && current ? { x:current.x,y:current.y,width:current.w,height:current.h } : win.getBounds();
+      anchor = { ...cursor,box };
+    }
+    const b = anchor.box;
+    const fx = Math.max(0,Math.min(1,(cursor.x-b.x)/b.width)), fy = Math.max(0,Math.min(1,(cursor.y-b.y)/b.height));
+    const x = first ? origin?.x ?? area.x+32 : b.x+Math.round(fx*(b.width-width));
+    const y = first ? origin?.y ?? area.y+32 : b.y+Math.round(fy*(b.height-height));
+    if (wheel && native && physical && positioner?.stdin?.writable) {
+      // 系统窗口逐帧改尺寸会阻塞合成。只在装不下时扩展，透明余量最多留半张图。
+      if (x<physical.x || y<physical.y || x+width>physical.x+physical.w || y+height>physical.y+physical.h) {
+        const extra = Math.min(.5, Math.max(0,Math.sqrt(16000000/(width*height))-1));
+        const dx = Math.floor(width*extra), dy = Math.floor(height*extra);
+        place({x:x-Math.round(fx*dx),y:y-Math.round(fy*dy),w:width+dx,h:height+dy});
+      }
+      clearTimeout(settle);
+      pendingZoom = width===physical.w && height===physical.h ? undefined : {x,y,w:width,h:height};
+      if (!pendingZoom) return;
+      settle = setTimeout(settleZoom,100);
+      // 停止滚动后窗口收缩，剩余空间归零，图片仍在原位。
+      return {x:(x-physical.x)/Math.max(1,physical.w-width),y:(y-physical.y)/Math.max(1,physical.h-height),w:width,h:height};
+    }
+    if (native && place({ x,y,w:width,h:height })) return;
+    win.setBounds({ x:Math.round(x),y:Math.round(y),width,height });
+  }
+  win.once("closed", () => {
+    stop();
+    through.delete(win);
+    clearTimeout(settle);
+    pins.delete(sender);
+    restorePeers();
+    if (![...pins.keys()].some(w => BrowserWindow.fromWebContents(w)?.isVisible()))
+      for (const other of pins.keys()) BrowserWindow.fromWebContents(other)?.showInactive();
+    ipcMain.removeHandler(channel);
+  });
+  ipcMain.handle(channel, (e, action, value) => {
+    if (e.sender !== sender || e.senderFrame !== sender.mainFrame) throw Error("forbidden");
+    if (action !== "wheel" && pendingZoom) settleZoom();
+    switch (action) {
+      case "ready": return painted();
+      case "panel": {
+        if (value === true && !beforePanel) {
+          beforePanel = win.getBounds();
+          const a = screen.getDisplayMatching(beforePanel).workArea;
+          const width = Math.min(a.width,Math.max(880,beforePanel.width));
+          const height = Math.min(a.height,Math.max(480,beforePanel.height));
+          win.setBounds({ width,height,x:Math.max(a.x,Math.min(a.x+a.width-width,beforePanel.x)),
+            y:Math.max(a.y,Math.min(a.y+a.height-height,beforePanel.y)) });
+        } else if (value === false && beforePanel) {
+          if (!physical || !place(physical)) win.setBounds(beforePanel);
+          beforePanel = undefined;
+        }
+        return win.getContentSize();
+      }
+      case "commit": {
+        const {width,height} = value ?? {};
+        if (!beforePanel || !Number.isInteger(width) || !Number.isInteger(height) || width<1 || height<1 || width*height>32000000) throw Error("size");
+        // 编辑时旋转已合入新图，裁剪时按原来的缩放比例恢复窗口。
+        beforePanel.width=Math.max(1,Math.round(beforePanel.width*width/(rotated ? h : w)));
+        beforePanel.height=Math.max(1,Math.round(beforePanel.height*height/(rotated ? w : h)));
+        anchor = undefined;
+        if (physical) {
+          physical.w=Math.max(1,Math.round(physical.w*width/(rotated ? h : w)));
+          physical.h=Math.max(1,Math.round(physical.h*height/(rotated ? w : h)));
+        }
+        w=width; h=height; rotated=false;
+        return;
+      }
+      case "lock": locked = value === true; if (locked) stop(); return;
+      case "title": if (typeof value === "string" && value.length<=120) win.setTitle(value); return;
+      case "menu": return pinMenu(win,value);
+      case "rotate": rotated = value === true; return;
+      case "words": return words(value);
+      case "wheel":
+      case "zoom":
+        if (!locked && Number.isFinite(value) && value >= .01 && value <= 5 && Math.max(w,h)*value <= 32768) return zoom(value,false,action === "wheel");
+        return;
+      case "top": return win.setAlwaysOnTop(value === true, "screen-saver");
+      case "shadow": return win.setHasShadow(value === true);
+      case "opacity":
+        if (Number.isFinite(value) && value >= .15 && value <= 1) win.setOpacity(value);
+        return;
+      case "through":
+        stop();
+        win.setIgnoreMouseEvents(true);
+        through.add(win);
+        win.blur();
+        return;
+      case "groups": return [...new Set([1,...pins.values()])].sort((a,b)=>a-b);
+      case "destroy": {
+        const history = histories.get(owner);
+        const index = history?.findIndex(item => item.id === historyId) ?? -1;
+        if (index>=0) history!.splice(index,1);
+        return close();
+      }
+      case "group":
+        if (Number.isInteger(value) && value>=1 && value<=101) pins.set(sender,value);
+        return;
+      case "others":
+        if (!value) return restorePeers();
+        for (const [other,group] of pins) {
+          if (other === sender || (value === "group" && group !== pins.get(sender))) continue;
+          const peer = BrowserWindow.fromWebContents(other);
+          if (peer?.isVisible()) { hidden.add(peer); peer.hide(); }
+        }
+        return;
+      case "move": {
+        if (value === undefined) follow?.();
+        stop();
+        // 125% 和 150% 屏上的指针坐标包含小数，最后交给窗口时才取整。
+        if (!Number.isFinite(value?.x) || !Number.isFinite(value?.y) || Math.abs(value.x)+Math.abs(value.y)>32768) return;
+        if (locked) return;
+        let last = screen.getCursorScreenPoint();
+        const start = physical && screen.dipToScreenPoint(last), startBox = physical;
+        follow = () => {
+          const point = screen.getCursorScreenPoint();
+          if (point.x === last.x && point.y === last.y) return;
+          last = point;
+          anchor = undefined;
+          if (physical && start && startBox) {
+            const pos = screen.dipToScreenPoint(point);
+            if (place({ ...startBox,x:startBox.x+pos.x-start.x,y:startBox.y+pos.y-start.y })) return;
+          }
+          win.setPosition(Math.round(point.x-value.x),Math.round(point.y-value.y));
+        };
+        dragging = setInterval(follow,1);
+        return;
+      }
+      case "close": return close();
+    }
+  });
+  const timeout = setTimeout(close,10000);
+  try {
+    if (child && target) {
+      positioner = child;
+      await new Promise<void>(resolve => {
+        const timer = setTimeout(() => child.kill(),2500);
+        /** 原生定位失效时继续使用窗口接口，仍可拖动和关闭。 */
+        function fallback() {
+          clearTimeout(timer);
+          clearTimeout(settle);
+          pendingZoom = undefined;
+          if (physical && !win.isDestroyed() && !beforePanel) {
+            const {x,y,w,h}=physical;
+            win.setBounds(screen.screenToDipRect(win,{x,y,width:w,height:h}));
+          }
+          anchor = undefined;
+          physical = undefined;
+          resolve();
+        }
+        child.once("error",fallback);
+        child.once("exit",fallback);
+        child.stdout.once("data",() => { clearTimeout(timer); resolve(); });
+        if (!place(target)) fallback();
+      });
+      ratio = screen.getDisplayMatching(win.getBounds()).scaleFactor;
+    } else {
+      child?.kill();
+      zoom(initial,true);
+    }
+    await loaded;
+    // 隐藏窗口的刷新回调可能被系统暂停，先以完全透明的空页参与合成。
+    win.showInactive();
+    sender.send("pin:start",{png,initial,original});
+    await ready;
+    if (win.isDestroyed()) throw Error("pin");
+    // 图片加载回调早于窗口合成，只读回一个像素等待这张贴图的首帧提交。
+    if (windows) await sender.capturePage({x:0,y:0,width:1,height:1});
+    pins.set(sender,1);
+    win.focus();
+    if (!overlay) scheduleWarmup(owner);
+  } catch (error) { close(); throw error; }
+  finally { clearTimeout(timeout); }
+}
+
+/** 用户框选时预热下一次采集。只准备一组空窗，旧任务不能抢占下一次截图。 */
+function scheduleWarmup(owner:BrowserWindow) {
+  const active = overlay;
+  setTimeout(() => {
+    if (!owner.isDestroyed() && !owner.webContents.isLoading() && overlay === active && (!standby || standby.owner === owner)) {
+      prepareDesktop(owner);
+      preparePin(owner);
+    }
+  },active ? 100 : 0);
+}
+
+/** 贴图聚焦时仍可发起下一次截图。 */
+export function isPin(sender: Electron.WebContents) {
+  return pins.has(sender);
+}
+
+/** 截图子窗口仅有本次操作需要的权限。 */
+export function isEditor(sender: Electron.WebContents) {
+  return isPin(sender) || (!!overlay && !overlay.isDestroyed() && overlay.webContents === sender);
+}
+
+/** 只允许发起截图的窗口接收最终成图；窗口关闭、崩溃或换屏立即释放原图。 */
+export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, validate: (png: Uint8Array) => Buffer,
+  words: Parameters<typeof openPin>[2]): Promise<DesktopResult> {
+  if (overlay || owner.isDestroyed()) throw Error("busy");
+  if (!owner.isVisible() || owner.isMinimized()) layout = { ...layout, units: [], regions: [] };
+  if (standby && standby.owner !== owner) standby.win.destroy();
+  // 连续截图来不及预热时，先启动采集，贴图窗口可在选区就绪后再准备。
+  const { win, loaded, child } = standby ?? createSurface(owner);
+  standby = undefined;
+  overlay = win;
+  let result: DesktopResult = null;
+  let crop: Box | undefined;
+  /** 让滚轮直接到选区下的真实窗口，工具条留在选区外。 */
+  function aperture(box?: Box) {
+    if (!windows) throw Error("platform");
+    if (!box) {
+      win.setShape([]);
+      win.focus();
+      crop = undefined;
+      return;
+    }
+    const { x, y, w, h } = box;
+    const [width, height] = win.getContentSize();
+    if (![x,y,w,h].every(Number.isInteger) || x < 0 || y < 0 || w < 24 || h < 48 || x+w > width || y+h > height || Math.max(y,height-y-h,x,width-x-w) < 56) throw Error("crop");
+    win.setShape([{ x: 0, y: 0, width, height: y }, { x: 0, y: y+h, width, height: height-y-h },
+      { x: 0, y, width: x, height: h }, { x: x+w, y, width: width-x-w, height: h }].filter(b => b.width > 0 && b.height > 0));
+    crop = box;
+  }
+  /** 句柄只由主进程从本地窗口读取。 */
+  const handle = (w: BrowserWindow) => String(w.getNativeWindowHandle().readUInt32LE());
+  /** 关闭时同步结束待处理的调用。 */
+  const close = () => { if (!win.isDestroyed()) win.destroy(); };
+  const done = new Promise<void>(resolve => win.once("closed", () => resolve()));
+  const timeout = setTimeout(close, 15000);
+  screen.on("display-metrics-changed", close);
+  screen.on("display-added", close);
+  screen.on("display-removed", close);
+  try {
+    // 先令助手冻结桌面。冷启动时管道暂存首批像素，编辑器装好监听器后再转发。
+    const args = [handle(owner),handle(win)];
+    const stream = child && child.exitCode === null && child.stdin.writable ? child : undefined;
+    if (stream) stream.stdin.end(args.join(" ")+"\n");
+    await loaded;
+    if (win.isDestroyed()) throw Error("window");
+    const chunks: Buffer[] = [];
+    const frame = stream ? await streamDesktop(stream,win,chunks) : windows ? await grab(args) : await portable(owner,win);
+    const { area } = frame;
+    // 全屏窗口只有一个缩放比例，记录各物理屏的比例供选区导出时使用。
+    if (windows) for (const display of frame.displays) {
+      const center = { x: display.x + Math.floor(display.w / 2), y: display.y + Math.floor(display.h / 2) };
+      display.scaleFactor = screen.getDisplayNearestPoint(screen.screenToDipPoint(center)).scaleFactor;
+    }
+    // 历史仅属于发起窗口，显示器布局变化后不沿用旧坐标。
+    const history = (histories.get(owner) ?? []).filter(item => JSON.stringify(item.frame.displays) === JSON.stringify(frame.displays));
+    if (!histories.has(owner)) owner.once("closed",() => histories.delete(owner));
+    histories.set(owner,history);
+    /** 只记录成功输出的截图，整屏数据留在内存并受总量和条数双重限制。 */
+    function remember(edit: unknown,index: number,id: string) {
+      if (!historyLimit || !Number.isInteger(index) || index < 0 || index > history.length) return;
+      if (typeof edit !== "string" || !edit || edit.length > 16000000) return;
+      const source = index ? history[index-1] : { frame,chunks };
+      const bytes = source.chunks.reduce((sum,b) => sum+b.length,source.frame.pixels.length)+edit.length*2;
+      // 单张超出上限时跳过它，保留仍可用的旧截图。
+      if (bytes > HISTORY_BYTES) return;
+      if (index) history.splice(index-1,1);
+      history.unshift({ ...source,edit,bytes,id });
+      let total = 0, count = 0;
+      while (count < Math.min(history.length,historyLimit) && (total += history[count].bytes) <= HISTORY_BYTES) count++;
+      history.length = count;
+    }
+    ipcMain.handle("desktop.action", async (event, name, value) => {
+      if (win.isDestroyed() || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
+      switch (name) {
+        case "init": {
+          if (!Number.isInteger(value) || value < 1 || value > history.length) throw Error("index");
+          const index = value;
+          const item = history[index-1];
+          if (item.chunks.length) {
+            win.webContents.send("desktop:size",area.w,area.h);
+            for (const chunk of item.chunks) win.webContents.send("desktop:pixels",chunk);
+          }
+          win.webContents.send("desktop:end");
+          return { ...item.frame, edit:item.edit };
+        }
+        case "ready":
+          // 空页完全透明，冻结后的桌面不透明。首次读回仍可能拿到空帧。
+          if (windows && !transparentFrames.has(win)) {
+            while (!win.isDestroyed() && await surfaceAlpha(win)!==255) { /* 超时由截图窗口统一回收。 */ }
+            if (win.isDestroyed()) return;
+          }
+          clearTimeout(timeout);
+          if (win.isVisible()) win.setIgnoreMouseEvents(false);
+          else win.showInactive();
+          win.focus();
+          scheduleWarmup(owner);
+          return;
+        case "finish": {
+          const id = randomUUID();
+          if (value?.png) {
+            const png = validate(value.png);
+            let bounds: Box | undefined;
+            let original: Buffer | undefined;
+            if (value.pin === true && value.bounds) {
+              const { x,y,w,h } = value.bounds;
+              if (![x,y,w,h].every(Number.isInteger) || w<1 || h<1 || w>area.w+128 || h>area.h+128 ||
+                x<area.x-64 || y<area.y-64 || x+w>area.x+area.w+64 || y+h>area.y+area.h+64) throw Error("bounds");
+              bounds = { x,y,w,h };
+              if (value.original) original = validate(value.original);
+            }
+            // 等贴图已绘制且原位显示，再交还桌面。失败时保留编辑器供重试。
+            if (value.pin === true) {
+              await openPin(owner,png,words,bounds,original,id);
+              if (win.isDestroyed()) return;
+              win.hide();
+            } else result = { png:value.png,pin:false };
+          }
+          remember(value?.edit,value?.index ?? 0,id);
+          close();
+          return;
+        }
+        case "clearHistory": desktopHistoryCount(owner,true); return;
+        case "aperture": return aperture(value);
+        case "strip": {
+          if (!crop) throw Error("crop");
+          const [width, height] = win.getContentSize();
+          const sx = area.w / width, sy = area.h / height;
+          return grab([area.x + Math.round(crop.x*sx), area.y + Math.round(crop.y*sy), Math.round(crop.w*sx), Math.round(crop.h*sy)].map(String));
+        }
+        default: throw Error("invalid");
+      }
+    });
+    // 首次冻结随像素结束标记发出，省去整屏画完后再往返查询一次。
+    if (!win.isDestroyed()) {
+      const cursor = screen.getCursorScreenPoint();
+      const pointer = windows ? screen.dipToScreenPoint(cursor) : cursor;
+      // 其他主窗口可能刚刚关掉了历史，按主进程当前配置决定是否需要序列化标注。
+      const settings = { ...layout.settings, historyLimit };
+      win.webContents.send("desktop:start",{ ...frame,layout: { ...layout, settings },count:history.length,pointer });
+    }
+    await done;
+    return result;
+  } finally {
+    clearTimeout(timeout);
+    ipcMain.removeHandler("desktop.action");
+    screen.off("display-metrics-changed", close);
+    screen.off("display-added", close);
+    screen.off("display-removed", close);
+    close();
+    overlay = undefined;
+    scheduleWarmup(owner);
+  }
+}

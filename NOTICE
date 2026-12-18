@@ -12,6 +12,10 @@ This distribution bundles components including (examples):
 - node-pty (MIT)
 - xterm.js (MIT)
 - zstd-napi (Apache-2.0), bundling Zstandard (BSD-3-Clause)
+- PP-OCRv6 small detection and recognition models, PaddlePaddle Authors,
+  converted to ONNX by RapidAI, redistributed unchanged (Apache-2.0)
+- ONNX Runtime, Copyright (c) Microsoft Corporation (MIT)
+- paddleocr.js, x3zvawq (MIT)
 
 Git/VCS workbench attribution:
 
@@ -37,6 +41,8 @@ History message indexing design adapted from CC Switch
 MIT License
 
 Copyright (c) 2025 Jason Young
+Copyright (c) Microsoft Corporation (ONNX Runtime)
+Copyright (c) x3zvawq (paddleocr.js)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal

@@ -1,0 +1,117 @@
+// @vitest-environment jsdom
+import React, { act } from "react";
+import { createRoot } from "react-dom/client";
+import { expect, it, vi } from "vitest";
+import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
+import { useScreenshot } from "./entry";
+
+vi.mock("i18next", () => ({ t: (key: string) => key }));
+vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+it("普通截图在按键回调内即请求取帧，弹窗、反馈和重复按键不提前读取桌面", async () => {
+  const desktop = vi.fn().mockResolvedValue(null), onShortcut = vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut, desktop } });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const settings = { ...DEFAULT_CAPTURE, shortcuts: { insert: "F8", pin: null, feedback: "F9" } };
+  /** 只挂载入口，故意让截图编辑器保持未加载。 */
+  function Main() {
+    useScreenshot(settings, () => undefined, () => {});
+    return null;
+  }
+  /** 模拟用户自行设置的快捷键。 */
+  function press(code: string, repeat = false) {
+    window.dispatchEvent(new KeyboardEvent("keydown", { code, key: code, repeat, cancelable: true }));
+  }
+  const modal = document.createElement("dialog");
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  try {
+    await act(async () => root.render(<Main/>));
+    modal.open = true;
+    document.body.append(modal);
+    press("F8");
+    // 启动选项可能在全局按键绑定后才弹出。
+    const globalKey = onShortcut.mock.calls[0][0];
+    globalKey("input");
+    modal.remove();
+    press("F8", true);
+    expect(desktop).not.toHaveBeenCalled();
+    visibility.mockReturnValue("hidden");
+    await act(async () => globalKey("input"));
+    expect(desktop).toHaveBeenCalledOnce();
+    visibility.mockReturnValue("visible");
+    desktop.mockClear();
+    await act(async () => root.render(<Main key="local"/>));
+    await act(async () => {
+      press("F8");
+      expect(desktop).toHaveBeenCalledWith(expect.objectContaining({ copyOnly: true, settings }));
+    });
+    await act(async () => root.render(<Main key="feedback"/>));
+    await act(async () => press("F9"));
+    expect(desktop).toHaveBeenCalledOnce();
+  } finally {
+    visibility.mockRestore();
+    modal.remove();
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
+it("录制期间忽略排队的全局按键，后台占用提示随注册结果更新", async () => {
+  const onShortcut = vi.fn(), onShortcutConflict = vi.fn(), unsubscribe = vi.fn();
+  const desktop = vi.fn(), pin = vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: onShortcutConflict.mockReturnValue(unsubscribe), onShortcut, desktop, pin } });
+  const host = document.createElement("div");
+  document.body.append(host);
+  const root = createRoot(host);
+  /** 将录制框和冲突提示挂在同一个页面中。 */
+  function Main() {
+    const { overlay } = useScreenshot(DEFAULT_CAPTURE, () => undefined, () => {});
+    return <><button data-cf-shortcut-recorder="insert"/>{overlay}</>;
+  }
+  try {
+    await act(async () => root.render(<Main/>));
+    host.querySelector("button")!.focus();
+    onShortcut.mock.calls[0][0]("input");
+    onShortcut.mock.calls[0][0]("pin");
+    expect(desktop).not.toHaveBeenCalled();
+    expect(pin).not.toHaveBeenCalled();
+    await act(async () => onShortcutConflict.mock.calls[0][0](["F8"]));
+    expect(host.textContent).toContain("reserved F8");
+    await act(async () => onShortcutConflict.mock.calls[0][0]([]));
+    expect(host.textContent).toBe("");
+  } finally {
+    await act(async () => root.unmount());
+    host.remove();
+    vi.unstubAllGlobals();
+  }
+  expect(unsubscribe).toHaveBeenCalledOnce();
+});
+
+it("只有贴图穿透时才提供恢复入口，点击恢复后重新打开菜单不再显示", async () => {
+  const throughPins = vi.fn().mockResolvedValueOnce(2).mockResolvedValue(0);
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut: vi.fn(), throughPins } });
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  /** 模拟主窗口打开截图菜单。 */
+  function Main() {
+    const { overlay, setMenu } = useScreenshot(DEFAULT_CAPTURE, () => undefined, () => {});
+    return <><button onClick={() => setMenu({x:10,y:400})}/>{overlay}</>;
+  }
+  try {
+    await act(async () => root.render(<Main/>));
+    await act(async () => host.querySelector("button")!.click());
+    const restore = [...document.querySelectorAll("button")].find(b => b.textContent === "capture:restoreMouse (2)");
+    expect(restore).toBeDefined();
+    await act(async () => restore!.click());
+    expect(throughPins).toHaveBeenLastCalledWith(true);
+    await act(async () => host.querySelector("button")!.click());
+    expect(document.querySelector("[data-cf-capture-menu]")!.textContent).not.toContain("capture:restoreMouse");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});

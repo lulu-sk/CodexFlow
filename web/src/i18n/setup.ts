@@ -85,9 +85,8 @@ function detectedCompiledNamespaces(): string[] {
  * - 支持从用户目录覆盖语言包
  * @returns i18next 实例
  */
-export async function initI18n(): Promise<I18nInstance> {
+export async function initI18n(allNamespaces = detectedCompiledNamespaces()): Promise<I18nInstance> {
   const lng = await detectInitialLanguage();
-  const allNamespaces = detectedCompiledNamespaces();
   if (i18next.isInitialized) {
     try { await i18next.changeLanguage(lng); } catch {}
     try { await i18next.loadNamespaces(allNamespaces); } catch {}

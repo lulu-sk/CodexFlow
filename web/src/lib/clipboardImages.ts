@@ -234,7 +234,7 @@ export async function blobToDataURL(blob: Blob): Promise<string> {
 /**
  * 中文说明：将图片列表持久化到磁盘；仅当 provider 为 Gemini 时才透传其专用保存上下文。
  */
-export async function persistImages(images: PastedImage[], options: PersistImagesOptions = {}): Promise<SavedImage[]> {
+export async function persistImages(images: PastedImage[], options: PersistImagesOptions = {}, capture = false): Promise<SavedImage[]> {
   const list = dedupePastedImagesByFingerprint(images);
   const slots: Array<SavedImage | null> = [];
   const pending: PastedImage[] = [];
@@ -252,9 +252,8 @@ export async function persistImages(images: PastedImage[], options: PersistImage
   const newlySaved: SavedImage[] = [];
   for (const it of pending) {
     try {
-      const dataURL = await blobToDataURL(it.blob);
-      const res: any = await (window as any).host?.images?.saveDataURL?.({
-        dataURL,
+      const res = capture ? await window.host.images?.saveCapture({ bytes: new Uint8Array(await it.blob.arrayBuffer()), options }) : await window.host.images?.saveDataURL({
+        dataURL: await blobToDataURL(it.blob),
         projectWinRoot: options.projectWinRoot,
         projectWslRoot: options.projectWslRoot,
         projectName: options.projectName,

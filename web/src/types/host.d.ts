@@ -81,6 +81,7 @@ export type EffortAppearance = {
 };
 
 export type AppSettings = {
+  capture?: import("../../../electron/captureSettings").CaptureSettings;
   terminal?: TerminalMode;
   terminalTheme?: TerminalThemeId;
   /** 内置终端向 CLI 声明的兼容性与颜色能力。 */
@@ -1399,6 +1400,7 @@ export interface GitRepoWatchAPI {
 }
 
 export interface ImagesAPI {
+  saveCapture(args: { bytes: Uint8Array; options: Omit<Parameters<ImagesAPI["saveDataURL"]>[0], "dataURL"> }): ReturnType<ImagesAPI["saveDataURL"]>;
   /** 更新未发送草稿引用的图片路径。 */
   retainDrafts(paths: string[]): void;
   saveDataURL(args: { dataURL: string; projectWinRoot?: string; projectWslRoot?: string; projectName?: string; ext?: string; prefix?: string; providerId?: string; runtimeEnv?: TerminalMode; distro?: string }): Promise<{ ok: boolean; winPath?: string; wslPath?: string; fileName?: string; error?: string }>;
@@ -1531,6 +1533,27 @@ declare global {
       wsl?: WslAPI;
       fileIndex?: FileIndexAPI;
       gitRepoWatch?: GitRepoWatchAPI;
+      capture: {
+        desktop(layout: import("../../../electron/desktop").DesktopLayout): Promise<import("../../../electron/desktop").DesktopResult>;
+        detect(bytes: Uint8Array): Promise<import("../../../electron/feedback/ocr").TextBox[]>;
+        frame(): Promise<{ png: Uint8Array } | { bgra: Uint8Array; width: number; height: number }>;
+        info(): Promise<{ enabled: boolean; version: string; system: string }>;
+        submit(data: import("../../../electron/feedback/client").Feedback): Promise<number>;
+        issue(id: number): Promise<void>;
+        copy(bytes: Uint8Array): Promise<void>;
+        save(bytes: Uint8Array): Promise<boolean>;
+        storage(): Promise<{ ok: boolean; lastFolder: string; attachments: string; historyCount: number }>;
+        clearHistory(): Promise<{ ok: boolean }>;
+        bind(): Promise<void>;
+        onShortcutConflict(callback: (keys: string[]) => void): () => void;
+        throughPins(restore?: boolean): Promise<number>;
+        onShortcut(callback: (mode: "input" | "pin") => void): () => void;
+        pin(bytes?: Uint8Array): Promise<void>;
+        ocr(bytes: Uint8Array): Promise<string>;
+        selectWords(bytes: Uint8Array): Promise<import("../../../electron/feedback/ocr").PinWord[][]>;
+        translationLocales(): Promise<string[]>;
+        translate(value:import("../../../electron/feedback/translationLanguages").TranslationRequest): Promise<import("../../../electron/feedback/translationLanguages").TranslationResult>;
+      };
       images?: ImagesAPI;
       tabDragPreview?: TabDragPreviewAPI;
       debug?: {

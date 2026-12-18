@@ -255,6 +255,9 @@ import {
 } from "@/lib/engine-rules";
 import { bashSingleQuote, buildCmdCall, buildPowerShellCall, isCmdTerminal, powerShellArgToken, splitCommandLineToArgv } from "@/lib/shell";
 import SettingsDialog from "@/features/settings/settings-dialog";
+import { Crop, MessageSquareText } from "lucide-react";
+import { useScreenshot } from "@/features/capture/entry";
+import { DEFAULT_CAPTURE, normalizeCapture } from "../../electron/captureSettings";
 import { StartupOptionsDialog } from "@/features/settings/startup-options-dialog";
 import { applyStartupOptions, getStartupOptions, type StartupOptionValues, type StartupOptions } from "@/features/settings/startup-options";
 import {
@@ -1907,6 +1910,20 @@ export default function CodexFlowManagerUI() {
   // Terminal adapters 与 PTY 状态
   const [terminalMode, setTerminalMode] = useState<TerminalMode>(() => /^win/i.test(navigator.platform) ? "pwsh" : "wsl");
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(DEFAULT_TERMINAL_FONT_FAMILY);
+  const [captureSettings, setCaptureSettings] = useState(DEFAULT_CAPTURE);
+  const [captureFocus, setCaptureFocus] = useState<string>();
+  const screenshot = useScreenshot(captureSettings, () => {
+    const tab = tabs.find(item => item.id === activeTabId);
+    const input = document.getElementById("cf-console-input-" + activeTabId)?.querySelector("textarea");
+    if (!tab || !selectedProject || !input || !input.getClientRects().length) return;
+    const env = getTabExecEnv(tab.id, tab.providerId);
+    return {
+      key: JSON.stringify([selectedProjectId, tab.id]), input,
+      options: { projectWinRoot: selectedProject.winPath, projectWslRoot: selectedProject.wslPath,
+        projectName: selectedProject.name, providerId: tab.providerId, runtimeEnv: env.terminal, distro: env.distro },
+      append: image => setChipsByTab(prev => ({ ...prev, [tab.id]: [...(prev[tab.id] ?? []), image] })),
+    };
+  }, focus => { setCaptureFocus(focus); setSettingsOpen(true); });
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(DEFAULT_TERMINAL_THEME_ID);
   // 预览色与已保存的配色分开，避免取消后仍写入主题缓存。
   const [previewColors, setPreviewColors] = useState<{ theme: ThemeSetting; terminalTheme: TerminalThemeId } | null>(null);
@@ -3838,6 +3855,11 @@ export default function CodexFlowManagerUI() {
             </ScrollArea>
           </div>
         </div> : null}
+        <button type="button" className={promptActionClass} title={[t("capture:toInput"), captureSettings.shortcuts.insert].filter(Boolean).join("  ")}
+          aria-label={t("capture:toInput")} onMouseDown={e => e.preventDefault()} onClick={() => screenshot.start("input")}
+          onContextMenu={e => { e.preventDefault(); screenshot.setMenu({ x: e.clientX, y: e.clientY }); }}>
+          <Crop className="h-3.5 w-3.5" />
+        </button>
         {!working && shouldEnableAgentTimerForProvider(tab.providerId) && (
           <button type="button" className={promptActionClass} onClick={() => resumeAgentTurnTimer(id)}
             title={t("terminal:startTimer")} aria-label={t("terminal:startTimer")}>
@@ -3869,7 +3891,7 @@ export default function CodexFlowManagerUI() {
         </div>
       </div>
     );
-  }, [activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, resumeAgentTurnTimer, scheduleFocusForTab, selectedProjectId, setCenterMode, shouldEnableAgentTimerForProvider, t]);
+  }, [screenshot, captureSettings, activeTabId, agentTurnHistoryByTab, agentTurnTimerByTab, centerMode, openAgentTurnContextMenu, prefetchHistoryForTabSilently, resolveAgentTurnStatusText, resumeAgentTurnTimer, scheduleFocusForTab, selectedProjectId, setCenterMode, shouldEnableAgentTimerForProvider, t]);
 
   /** 在状态栏内部更新秒表，避免牵动项目列表、历史列表和输入框。 */
   function renderAgentTurnClock(tab: ConsoleTab, actions: React.ReactNode, wrapperClassName: string) {
@@ -9208,6 +9230,7 @@ export default function CodexFlowManagerUI() {
           setNotificationPrefs(normalizeCompletionPrefs((s as any).notifications));
           setCodexErrorHandlingPrefs(normalizeCodexErrorHandlingPrefs((s as any).codexErrorHandling));
           setTerminalFontFamily(normalizeTerminalFontFamily((s as any).terminalFontFamily));
+          setCaptureSettings(normalizeCapture(s.capture));
           setTerminalTheme(normalizeTerminalTheme((s as any).terminalTheme));
           setTerminalCapabilities({
             normalizeTerm: (s as any)?.terminalCapabilities?.normalizeTerm !== false,
@@ -14569,7 +14592,7 @@ export default function CodexFlowManagerUI() {
   // ---------- Renderers ----------
 
   const Sidebar = (
-    <div className="flex h-full min-h-0 min-w-0 flex-col border-r bg-white/50 dark:border-slate-800 dark:bg-slate-900/40">
+    <div data-capture-group="projects" className="flex h-full min-h-0 min-w-0 flex-col border-r bg-white/50 dark:border-slate-800 dark:bg-slate-900/40">
 	      <div className="flex items-center gap-2 px-3 py-3">
 	        <DropdownMenu>
 	          <DropdownMenuTrigger>
@@ -15026,6 +15049,10 @@ export default function CodexFlowManagerUI() {
         })}
         </div>
       </ScrollArea>
+      <button className="mx-2 mb-2 flex shrink-0 items-center gap-2 rounded-apple px-3 py-2 text-xs text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)]"
+        title={[t("capture:feedback"), captureSettings.shortcuts.feedback].filter(Boolean).join("  ")} onClick={() => screenshot.start("feedback")}>
+        <MessageSquareText size={15} />{t("capture:feedback")}
+      </button>
     </div>
   );
 
@@ -15174,7 +15201,7 @@ export default function CodexFlowManagerUI() {
     })();
   }, []);
   const DetachedWindowTopBar = (
-    <div className="cf-window-drag relative z-40 flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] bg-white/82 px-3 py-1.5 shadow-[0_1px_0_rgba(15,23,42,0.035)] backdrop-blur-xl dark:border-white/10 dark:bg-slate-950/72">
+    <div data-capture-group="tabs" className="cf-window-drag relative z-40 flex min-h-[44px] items-center justify-between gap-3 border-b border-black/[0.06] bg-white/82 px-3 py-1.5 shadow-[0_1px_0_rgba(15,23,42,0.035)] backdrop-blur-xl dark:border-white/10 dark:bg-slate-950/72">
       <div className="flex min-w-0 flex-1 items-center gap-2.5">
         <div className="flex h-7 w-7 shrink-0 items-center justify-center overflow-hidden rounded-lg bg-white/60 shadow-[inset_0_0_0_1px_rgba(15,23,42,0.08),0_1px_2px_rgba(15,23,42,0.06)] dark:bg-white/10 dark:shadow-[inset_0_0_0_1px_rgba(255,255,255,0.12)]">
           {appBrandIconSrc ? (
@@ -15270,7 +15297,7 @@ export default function CodexFlowManagerUI() {
         onValueChange={(v) => setActiveTab(v ?? null, { focusMode: "immediate", allowDuringRename: true, delay: 0 })}
         className="flex w-full flex-1 min-h-0 min-w-0 flex-col"
       >
-        <div className="min-w-0 rounded-md bg-white/90 border border-slate-100 px-2 py-1 dark:border-slate-700 dark:bg-slate-900/90">
+        <div data-capture-group="tabs" className="min-w-0 rounded-md bg-white/90 border border-slate-100 px-2 py-1 dark:border-slate-700 dark:bg-slate-900/90">
           <TabsList ref={tabsListRef} className="w-full min-w-0 h-8 flex items-center justify-start overflow-visible whitespace-nowrap">
             {tabs.length === 0 ? (
               <>
@@ -15459,7 +15486,7 @@ export default function CodexFlowManagerUI() {
                   value={tab.id}
                   className="mt-1 flex flex-1 min-h-0 flex-col space-y-1"
                 >
-                  <Card className="relative flex flex-1 min-h-0 flex-col overflow-hidden">
+                  <Card data-capture-group="projects" className="relative flex flex-1 min-h-0 flex-col overflow-hidden">
                     <React.Suspense fallback={<div className="flex h-full items-center justify-center text-xs text-[var(--cf-text-secondary)]">{t("projects:gitModuleLoading", "正在加载 Git 模块...") as string}</div>}>
                       <GitWorkbench
                         tabId={tab.id}
@@ -15556,7 +15583,7 @@ export default function CodexFlowManagerUI() {
               >
                 <Card className="flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden">
                   <CardContent className="relative flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden p-0">
-                    <div className={`relative flex-1 min-h-0 min-w-0 overflow-hidden transition-opacity ${isInputFullscreen ? 'pointer-events-none select-none opacity-35' : ''}`}>
+                    <div data-capture-group="terminal" className={`relative flex-1 min-h-0 min-w-0 overflow-hidden transition-opacity ${isInputFullscreen ? 'pointer-events-none select-none opacity-35' : ''}`}>
                       <TerminalView
                         logs={tab.logs}
                         tabId={tab.id}
@@ -15570,7 +15597,7 @@ export default function CodexFlowManagerUI() {
                     </div>
 
                     {showFullscreenInput ? (
-                      <div
+                      <div data-capture-group="input"
                         data-state={fullscreenState}
                         className={`absolute inset-0 z-20 flex flex-col rounded-none overflow-hidden p-0 backdrop-blur-apple shadow-apple-xl transition-all bg-transparent ${isInputClosing ? 'pointer-events-none' : 'pointer-events-auto'} animate-[cfFullscreenOverlayEnter_260ms_cubic-bezier(0.4,0,0.2,1)_both] data-[state=closing]:animate-[cfFullscreenOverlayExit_220ms_cubic-bezier(0.4,0,0.2,1)_forwards]`}
                       >
@@ -16328,7 +16355,7 @@ export default function CodexFlowManagerUI() {
     && visibleHistorySessions.some(({ filePath }) => /^[\\/]{2}(?:\?[/\\]UNC[/\\])?wsl(?:\.localhost|\$)[/\\]/i.test(filePath || ""));
 
   const HistorySidebar = (
-    <div className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60"
+    <div data-capture-group="history" className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60"
       onKeyDown={historySelection.onKeyDown}>
       <div className="flex min-w-0 items-center justify-between border-b border-slate-100 pl-3 pr-14 pb-4 pt-3 dark:border-slate-700/50">
         {!selectingHistory && <div className="flex min-w-0 items-center gap-2 font-medium">
@@ -16836,6 +16863,7 @@ export default function CodexFlowManagerUI() {
   return (
     <EditorChanged.Provider value={setDefaultIdePrefs}>
     <TooltipProvider>
+      {screenshot.overlay}
       {historyRenameTarget && <HistoryRenameDialog
         currentTitle={historyCustomTitles.get(historyCustomTitleKey(historyRenameTarget))}
         automaticTitle={historySessionLabel(historyRenameTarget)}
@@ -16870,7 +16898,7 @@ export default function CodexFlowManagerUI() {
                           {ConsoleArea}
                         </div>
                       ) : null}
-                      <div key="history-detail" className="h-full min-h-0 min-w-0 overflow-hidden">
+                      <div key="history-detail" data-capture-group="history" className="h-full min-h-0 min-w-0 overflow-hidden">
                     <HistoryDetail
                       sessions={historySessions}
                       selectedHistoryId={selectedHistoryId}
@@ -19718,10 +19746,11 @@ export default function CodexFlowManagerUI() {
       )}
 
       <SettingsDialog
+        captureFocus={captureFocus}
         open={settingsOpen}
         onPreviewColors={setPreviewColors}
         onOpenChange={(open) => {
-          if (!open) setPreviewColors(null);
+          if (!open) { setPreviewColors(null); setCaptureFocus(undefined); }
           setSettingsOpen(open);
         }}
         values={{
@@ -19739,6 +19768,7 @@ export default function CodexFlowManagerUI() {
           network: networkPrefs,
           codexAccount: { recordEnabled: codexAccountRecordEnabled },
           defaultIde: defaultIdePrefs,
+          capture: captureSettings,
           terminalFontFamily,
           terminalTheme,
           terminalCapabilities,
@@ -19833,6 +19863,7 @@ export default function CodexFlowManagerUI() {
                 autoCommitEnabled: nextGitWorktreeAutoCommitEnabled,
                 copyRulesOnCreate: nextGitWorktreeCopyRulesOnCreate,
               },
+              capture: v.capture,
               terminalFontFamily: nextFontFamily,
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
@@ -19848,6 +19879,7 @@ export default function CodexFlowManagerUI() {
               },
               history: { includeWslRoots: v.includeWslHistory },
             });
+            setCaptureSettings(normalizeCapture(saved.capture));
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setIncludeWslHistory(saved.history?.includeWslRoots === true);
             if (v.aiControlAutoAllow && Object.entries(v.aiControlAutoAllow).some(([key, value]) => saved.aiControlAutoAllow?.[key as ControlPermission] !== value))

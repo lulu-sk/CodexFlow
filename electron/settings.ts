@@ -3,6 +3,7 @@
 
 import { normalizeIdeOpenPrefs, type IdeOpenSettings } from "./editorPreferences";
 import { controlAutoAllow, type ControlAutoAllow } from "./aiControl/permissions";
+import { normalizeCapture, type CaptureSettings } from "./captureSettings";
 export type { BuiltinIdeId, IdeOpenSettings } from "./editorPreferences";
 import fs from 'node:fs';
 import path from 'node:path';
@@ -142,6 +143,9 @@ export type ProvidersSettings = {
 };
 
 export type AppSettings = {
+  capture?: CaptureSettings;
+  /** 仅由另存成功更新，独立于设置弹窗内的草稿。 */
+  captureLastSaveFolder?: string;
   /** 终端类型：WSL 或 Windows 本地终端（PowerShell/PowerShell 7） */
   terminal?: TerminalMode;
   /** 终端配色主题 */
@@ -632,6 +636,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   // 旧版可能在用户看到弹窗前写入了默认开启值，必须同时有确认记录和明确的开启选择。
   merged.aiControl = merged.confirmedStartupOptions.includes("aiControl") && raw.aiControl === true;
   merged.gitWorktree = normalizeGitWorktreeSettings((raw as any)?.gitWorktree);
+  merged.capture = normalizeCapture(raw?.capture);
   merged.ideOpen = normalizeIdeOpenPrefs(raw?.ideOpen);
 
   // 与旧字段保持双写兼容：codex provider 的 env/cmd 同步写回 legacy 字段

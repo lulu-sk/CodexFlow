@@ -1,0 +1,1028 @@
+import { t as translate } from "i18next";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff,
+  GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, ChevronDown, Droplet } from "lucide-react";
+import { Translation, type TranslationOutput } from "./translation";
+import { MASK_GROUPS as GROUPS, intersect, isMasked, renderBase, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
+import { detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
+import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, hoverStack, wheelRect } from "./geometry";
+import { constrain, fitTextTip, handles, hits, labelCaret, labelRect, translateShape } from "./objects";
+import { Label, type LabelShape } from "./label";
+import { stitch } from "./scroll";
+import { useTranslation } from "react-i18next";
+
+import { defaults, colors, Options, type Style } from "./options";
+import { desktopScroll } from "./desktop-scroll";
+/** 用带圈数字区分序号工具与井号。 */
+function NumberIcon({ className }: { className?:string }) {
+  return <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
+    <circle cx="10" cy="10" r="8.3"/><path d="M7.6 7.8 10.4 6v8" strokeLinejoin="round" strokeLinecap="round"/>
+  </svg>;
+}
+const TOOLS: Array<{ id: Tool; icon: React.ElementType; label: string; key: string; digit?:number }> = [
+  { id: "rect", icon: Square, get label() { return translate("capture:rect"); }, key: "R",digit:1 },
+  { id: "pen", icon: PenLine, get label() { return translate("capture:pen"); }, key: "P",digit:5 },
+  { id: "arrow", icon: ArrowUpRight, get label() { return translate("capture:arrow"); }, key: "A",digit:3 },
+  { id: "text", icon: Type, get label() { return translate("capture:text"); }, key: "T",digit:8 },
+  { id: "num", icon: NumberIcon, get label() { return translate("capture:num"); }, key: "N",digit:4 },
+  { id: "mosaic", icon: Grid3x3, get label() { return translate("capture:mosaic"); }, key: "M",digit:7 },
+  { id: "solid", icon: Shield, get label() { return translate("capture:solid"); }, key: "S" },
+];
+const ACCENT = "#0a84ff";
+type State = Capture & { selected: boolean; nextNumber?: number };
+type Props = {
+  initial: Capture;
+  initialPointer?: Point;
+  feedback: boolean;
+  copyOnly?: boolean;
+  onCancel: () => void;
+  onConfirm: (value: Capture, blob?: Blob) => Promise<void>;
+  selectedInitially?: boolean;
+  onClearHistory?: () => Promise<void>;
+  onBrowse?: (delta: number, state: State) => Promise<void>;
+  onExport?: (state: Capture) => Promise<void>;
+  onPin: (blob: Blob, state: Capture, translated?:boolean) => void;
+};
+
+type Point = { x: number; y: number };
+type Output = "copy" | "pin" | "save";
+type ScrollAction = Output | "edit" | "crop" | "cancel";
+
+/** 两个入口共用冻结图、撤销记录和成图路径。 */
+export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, onConfirm, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
+  const { t } = useTranslation("capture");
+  const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
+  // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
+  const right=current.rect.x+current.rect.w;
+  const state=useMemo(()=>({...current,shapes:current.shapes.map(s=>s.type === "text" && s.right !== right ? {...s,right} : s)}),[current,right]);
+  const { shot, privacy, shapes } = state;
+  const rect = state.selected ? state.rect : null;
+  const past = useRef<State[]>([]), future = useRef<State[]>([]);
+  const [pending, setPending] = useState<boolean | "copyText">(false);
+  const [busy,setBusy]=useState(false);
+  useEffect(() => {
+    if (pending !== true) { setBusy(false); return; }
+    // 快速输出时不在成图中间闪过一次进度提示。
+    const timer=setTimeout(() => setBusy(true),250);
+    return () => clearTimeout(timer);
+  },[pending]);
+  const [notice, setNotice] = useState("");
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => setNotice(""), 3200);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  const [ocr, setOcr] = useState<string>();
+  const [translation,setTranslation] = useState<Blob>();
+  const translated=useRef<TranslationOutput>(null);
+  // 仅复用当前成图。移动选区、编辑或修改隐私遮挡都会更换状态。
+  const translationSource=useRef<Blob>();
+  useLayoutEffect(()=>{ translationSource.current=undefined; },[state]);
+  const [lock, setLock] = useState(false);
+  const point = useRef<Point>();
+  const lens = useRef<(p?: Point) => void>();
+  const [rgb, setRgb] = useState(true);
+  const [relative, setRelative] = useState(false);
+  const root = useRef<HTMLDivElement>(null);
+  // 独立截图窗在主进程取得焦点，重复聚焦会在铺底图前强制布局。
+  useLayoutEffect(() => { if (!shot.desktop) root.current?.focus(); }, []);
+  const [cursorEdge, setCursorEdge] = useState("");
+  const [hidden, setHidden] = useState(false);
+  // 第一帧直接高亮指针下的窗口，避免先把整屏压暗再恢复。
+  const [hover, setHover] = useState<Rect | null>(() => initialPointer ? detectRegion(initialPointer.x,initialPointer.y) : null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [draft, setDraft] = useState<Shape | null>(null);
+  const [tool, setTool] = useState<Tool | null>(null);
+  const [textMenu,setTextMenu]=useState(false);
+  const mark:Watermark=state.watermark ?? {text:"",position:"tile",style:{...defaults,opacity:42},color:"#505050"};
+  const [tints, setTints] = useState<Partial<Record<Tool,string>>>({ solid: colors[4] });
+  const color = tool==="watermark" ? mark.color : tool && tints[tool] || colors[0];
+  const [active, setActive] = useState<number>();
+  const selected = active === undefined ? undefined : shapes[active];
+  const [smart, setSmart] = useState(false);
+  const [sync, setSync] = useState(false);
+  const [moving, setMoving] = useState(false);
+  const [floating, setFloating] = useState<{ right: number; top: number; up: boolean }>();
+  const [overShape, setOverShape] = useState(false);
+  const [direction, setDirection] = useState<"down" | "up">("down");
+  const scrollDirection = useRef(direction);
+  const [writing,setWriting] = useState<LabelShape>();
+  const caret = useRef<number>();
+  const [preview,setPreview] = useState<LabelShape>();
+  const [hoverLabel,setHoverLabel] = useState<LabelShape>();
+  const label = writing ?? preview ?? (selected?.type === "text" || (selected?.type === "num" && selected.caption) ? selected : undefined);
+  const [styles, setStyles] = useState<Partial<Record<Tool, Style>>>({ mosaic: { ...defaults, width: 24 } });
+  const style = tool==="watermark" ? mark.style : tool && styles[tool] || defaults;
+  const [effect, setEffect] = useState<"radius" | "strength">();
+  const [clearing, setClearing] = useState(false);
+  const [scrolling, setScrolling] = useState<{ h: number; preview: string }>();
+  const stopScroll = useRef<(action: ScrollAction) => void>();
+  // 翻回旧截图时让工具栏和提示回到选区所在屏幕。
+  const [monitor, setMonitor] = useState(() => {
+    const screens = shot.monitors;
+    if (initialPointer) return screens?.find(m => inside(m,initialPointer.x,initialPointer.y)) ?? screens?.[0];
+    return (rect && screens?.find(m => inside(m,rect.x+rect.w/2,rect.y+rect.h/2))) ??
+      screens?.find(m => m.x === -(shot.origin?.x ?? 0) && m.y === -(shot.origin?.y ?? 0)) ?? screens?.[0];
+  });
+  const offset = shot.long && monitor ? monitor : { x: 0, y: 0, w: innerWidth, h: innerHeight };
+  const area = shot.monitors && monitor || { ...offset, x: 0, y: 0 };
+  const center = { left: area.x + area.w/2, top: area.y + area.h/2 };
+  const nextNumber = state.nextNumber ?? (shapes.reduce((last,s) => s.type === "num" ? s.n : last,0)+1);
+  /** 同一工具再点一次退出标注。 */
+  function choose(next: Tool) {
+    setTranslation(undefined);
+    setTextMenu(false);
+    setEffect(undefined);
+    setTool(tool === next ? null : next);
+    setActive(undefined);
+    setHoverUnit(null);
+    setCursorEdge("");
+  }
+
+  const [hoverUnit, setHoverUnit] = useState<{ unit: Unit; x: number; y: number } | null>(null);
+  const [hoverGroup, setHoverGroup] = useState<Group | null>(null);
+  const base = useMemo(() => renderBase(shot.bitmap, shot.full, shot.units, privacy), [shot, privacy]);
+  const drag = useRef<{ kind: "new" | "move" | "resize" | "draw" | "adjust" | "object" | "edit" | "mask"; caption?: boolean; node?: number; sx: number; sy: number; start: State; handle?: string; moved?: boolean } | null>(null);
+  const dpr = devicePixelRatio;
+  const vw = shot.full.w, vh = shot.full.h;
+  const units = useMemo(() => shot.units.filter(u => !u.blank && (!rect || intersect(u.box, rect))), [shot, rect]);
+  const { sx, sy, width, height, pad } = dimensions(shot.desktop ? { ...state,native:true } : state);
+  const hints = useRef<HTMLDivElement>(null);
+  const clickable = units;
+  /** 实色遮挡始终位于其余对象之上。 */
+  function hitAt(x: number, y: number) {
+    if (!rect || !inside(rect,x,y)) return -1;
+    for (const solid of [true,false]) for (let i=shapes.length-1; i>=0; i--)
+      if ((shapes[i].type === "solid") === solid && hits(shapes[i],x,y)) return i;
+    return -1;
+  }
+  /** 删除序号时收紧后续编号，撤销可恢复原顺序。 */
+  function remove(index: number) {
+    const target = shapes[index];
+    change({ nextNumber:target.type === "num" && target.n < nextNumber ? nextNumber-1 : nextNumber,
+      shapes: shapes.filter((_,i) => i !== index).map((s,i) =>
+      target.type === "num" && s.type === "num" && i >= index && s.n > target.n ? { ...s, n: s.n-1 } : s) });
+    setActive(undefined);
+  }
+  /** 手动遮挡上禁止透视与切换底下的自动层。 */
+  function targetAt(x: number, y: number) {
+    if (shapes.some(s => s.type === "solid" && inside(normRect(s.x1,s.y1,s.x2,s.y2), x, y))) return null;
+    return unitAt(clickable.filter(u => isMasked(u,privacy)),x,y) ?? unitAt(clickable,x,y);
+  }
+  const confirmLabel = t(feedback ? "done" : "insert");
+  const extra = useRef(new Set<Capture["shot"]["bitmap"]>());
+  const running = useRef(false);
+  /** 释放已被撤销历史淘汰的外图。 */
+  useEffect(() => {
+    const used = new Set<Capture["shot"]["bitmap"]>();
+    for (const entry of [state, ...past.current, ...future.current]) {
+      used.add(entry.shot.bitmap);
+      for (const shape of entry.shapes) if (shape.type === "image") used.add(shape.bitmap);
+    }
+    for (const image of extra.current) if (!used.has(image)) {
+      extra.current.delete(image);
+      image.close();
+    }
+  }, [state]);
+  useEffect(() => () => { for (const bitmap of extra.current) bitmap.close(); }, []);
+  /** 记录轻量数据，不复制底图。 */
+  function change(patch: Partial<State>, start = state) {
+    past.current.push(start);
+    if (past.current.length > 60) past.current.shift();
+    future.current = [];
+    set({ ...state, ...patch });
+    setHoverUnit(null);
+  }
+  /** 双向回放一次编辑。 */
+  function undo(redo = false) {
+    setTranslation(undefined);
+    const value = (redo ? future : past).current.pop();
+    if (!value) return;
+    (redo ? past : future).current.push(state);
+    set(value.shot.bitmap === shot.bitmap ? { ...value, rect:state.rect, selected:state.selected } : value);
+    setActive(undefined);
+    setHover(null);
+    setHoverUnit(null);
+  }
+  /** 保留外图所有权直到用户确认。 */
+  async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "long" | "detect" | Blob) {
+    if (!rect || running.current) return;
+    if (copyOnly && action === "confirm") action = "copy";
+    if (action==="translate" && translation) { setTranslation(undefined);return; }
+    const outputView=action==="confirm" || action==="copy" || action==="pin" || action==="save";
+    if (translation && !outputView) setTranslation(undefined);
+    running.current = true;
+    setPending(action === "copyText" ? "copyText" : true);
+    setNotice("");
+    try {
+      if (action === "long") {
+        let next: Capture | undefined;
+        if (shot.desktop) {
+          setScrolling({ h: 0, preview: "" });
+          let choice: ScrollAction = "edit";
+          const decision = new Promise<boolean>(resolve => { stopScroll.current = value => { choice = value; resolve(value !== "cancel"); }; });
+          next = await desktopScroll(state, area, (h,preview) => setScrolling({ h, preview }), decision, () => scrollDirection.current);
+          const output = choice as ScrollAction;
+          if (next && (output === "copy" || output === "pin" || output === "save")) {
+            try { await exportImage(output, await encode(next),next); }
+            finally { next.shot.bitmap.close(); }
+            return;
+          }
+          if (next && output === "crop") setNotice(t("cropHint"));
+        } else {
+          setHidden(true);
+          next = await stitch(state);
+        }
+        if (!next) return;
+        setTool(null);
+        setActive(undefined);
+        setFloating(undefined);
+        extra.current.add(next.shot.bitmap);
+        change(next);
+        return;
+      }
+      if (action === "detect") {
+        const result = await detectText(state,base);
+        if (result) { change(result); setSmart(true); setActive(undefined); setNotice(t("checkMasks")); }
+        else setNotice(t("emptyText"));
+        return;
+      }
+      if (action instanceof Blob) {
+        const bitmap = await decode(action);
+        const pixels = Array.from(extra.current).reduce((total, image) => total + image.width * image.height, 0);
+        if (pixels + bitmap.width * bitmap.height > 32000000) {
+          bitmap.close();
+          throw Error("size");
+        }
+        extra.current.add(bitmap);
+        const k = Math.min(1, rect.w / bitmap.width, rect.h / bitmap.height);
+        const w = bitmap.width * k, h = bitmap.height * k;
+        const box = { x: rect.x + (rect.w - w) / 2, y: rect.y + (rect.h - h) / 2, w, h };
+        setTool(null);
+        setActive(shapes.length);
+        change({ shapes: [...shapes, { type: "image", bitmap, box }] });
+        setNotice(t("external"));
+        return;
+      }
+      if (action === "translate") {
+        setTool(null);setEffect(undefined);setActive(undefined);setTextMenu(false);setHoverLabel(undefined);
+        root.current?.focus();
+        translationSource.current ??= await encode({...state,native:true},base);
+        setTranslation(translationSource.current);
+        return;
+      }
+      const image=translation && outputView
+        ? await translated.current?.image(action==="pin" && shot.desktop ? undefined : dimensions(state).width) : undefined;
+      if (action === "confirm") {
+        await onConfirm(state, image ?? (feedback ? undefined : await encode(state, base)));
+        extra.current.delete(shot.bitmap);
+        for (const shape of shapes) if (shape.type === "image") extra.current.delete(shape.bitmap);
+        return;
+      }
+      // 原位贴图需要一对一的物理像素，附件和复制仍遵循用户的保存尺寸。
+      const output = action === "copy" || action === "save" || (action === "pin" && !shot.desktop) ? state : { ...state,native:true };
+      const blob = image ?? await encode(output,base);
+      if (action === "copyText" || action === "ocr") {
+        const recognized=await window.host.capture.ocr(new Uint8Array(await blob.arrayBuffer()));
+        if (!recognized) return setNotice(t("emptyText"));
+        if (action !== "copyText") return setOcr(recognized);
+        await navigator.clipboard.writeText(recognized);
+        if (onExport) await onExport(state); else onCancel();
+      } else await exportImage(action,blob,output,!!image);
+    } catch {
+      setNotice(t(action === "ocr" || action === "translate" || action === "detect" ? "ocrError" : action === "long" ? "scrollError" : "failed"));
+    } finally {
+      setScrolling(undefined);
+      stopScroll.current = undefined;
+      running.current = false;
+      setHidden(false);
+      setPending(false);
+    }
+  }
+  /** 长截图和普通截图共享最终输出。 */
+  async function exportImage(action: Output, blob: Blob, value: Capture = state, translated=false) {
+    if (action === "pin") return await onPin(blob,value,translated);
+    const bytes = new Uint8Array(await blob.arrayBuffer());
+    if (action === "save") {
+      if (!await window.host.capture.save(bytes)) return;
+    } else await window.host.capture.copy(bytes);
+    if (onExport) await onExport(value); else onCancel();
+  }
+  /** 控制选区移动，界面和原始像素换算分别处理。 */
+  function move(r: Rect, dx: number, dy: number) {
+    return { ...r, x: clamp(r.x + dx, 0, vw - r.w), y: clamp(r.y + dy, 0, vh - r.h) };
+  }
+  /** 粘贴只处理图像，阻止事件落到草稿输入框。 */
+  function paste(e: ClipboardEvent) {
+    if (translation) return;
+    if (writing || ocr !== undefined || clearing || e.target instanceof HTMLInputElement) return;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+    const file = e.clipboardData?.files[0];
+    if (file) void perform(file);
+  }
+  useLayoutEffect(() => {
+    /** 截图期间由编辑器独占按键。 */
+    function key(e: KeyboardEvent) {
+      if (translation || writing || e.isComposing) return;
+      if (scrolling) {
+        if (e.key === "Escape") stopScroll.current?.("cancel");
+        if (e.ctrlKey && e.key === "c") stopScroll.current?.("copy");
+        return;
+      }
+      if (clearing) { if (e.key === "Escape") setClearing(false); return; }
+      if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && !["Escape","Enter"].includes(e.key)) return;
+      e.stopImmediatePropagation();
+      const k = e.key.toLowerCase();
+      if (ocr !== undefined) { if (k === "escape") setOcr(undefined); return; }
+      if (textMenu && k === "escape") { setTextMenu(false); return; }
+      if (e.target instanceof HTMLInputElement && tool==="watermark") { e.target.blur(); return; }
+      if (e.ctrlKey && k === "v") return;
+      e.preventDefault();
+      if (pending || drag.current) return;
+      if (k === "escape") {
+        if (active !== undefined) setActive(undefined);
+        else onCancel();
+      }
+      else if (onBrowse && !shot.long && !e.ctrlKey && !e.altKey && [",",".","<",">"].includes(k)) {
+        setPending(true);
+        void onBrowse(k === "," || k === "<" ? 1 : -1,state).catch(() => setNotice(t("failed"))).finally(() => setPending(false));
+      }
+      else if (onClearHistory && !rect && e.ctrlKey && e.shiftKey && k === "delete") void onClearHistory().then(() => setNotice(t("historyCleared")));
+      else if (k === "delete" && active !== undefined) remove(active);
+      else if (rect && e.ctrlKey && k === "t") void perform("pin");
+      else if (rect && e.shiftKey && !e.ctrlKey && k === "c") void perform("copyText");
+      else if (rect && e.shiftKey && !e.ctrlKey && e.code === "Minus") choose("watermark");
+      else if (rect && !e.ctrlKey && k === "l" && !shapes.length && !mark.text && !shot.long && !shot.external && (!shot.desktop || (window.desktopCapture?.scroll && scrollPanel))) void perform("long");
+      else if (e.ctrlKey && k === "s") void perform("save");
+      else if (k === "enter") void perform("confirm");
+      else if (e.ctrlKey && k === "c") void perform("copy");
+      else if (e.ctrlKey && (k === "z" || k === "y")) undo(k === "y" || e.shiftKey);
+      else if (k === "tab" || (k === "shift" && point.current && !e.repeat)) setRgb(value => !value);
+      else if (k === "p" && point.current && !e.ctrlKey && !e.shiftKey) setRelative(value => !value);
+      else if (k === "c" && point.current) void navigator.clipboard.writeText(sample(base, point.current, sx, sy, rgb)).then(onCancel, () => setNotice(t("failed")));
+      else if (rect && k.startsWith("arrow")) {
+        const dx = k === "arrowleft" ? -1 : k === "arrowright" ? 1 : 0;
+        const dy = k === "arrowup" ? -1 : k === "arrowdown" ? 1 : 0;
+        const grow = e.ctrlKey ? 1 : e.altKey ? -1 : 0;
+        const next = grow ? resize(rect, dx<0 ? "w" : dx>0 ? "e" : dy<0 ? "n" : "s",
+          rect.x+(dx>0 ? rect.w : 0)+grow*dx/sx, rect.y+(dy>0 ? rect.h : 0)+grow*dy/sy, lock, shot.full)
+          : move(rect, dx / sx, dy / sy);
+        set({ ...state, rect: next });
+      } else if (rect && !e.ctrlKey && !e.altKey) {
+        const hit = TOOLS.find(item => item.key === k.toUpperCase() || (e.shiftKey && item.digit && e.code === "Digit"+item.digit));
+        if (hit) choose(hit.id);
+      }
+    }
+    window.addEventListener("keydown", key, true);
+    window.addEventListener("paste", paste, true);
+    return () => {
+      window.removeEventListener("keydown", key, true);
+      window.removeEventListener("paste", paste, true);
+    };
+  });
+  // 冻结底图只在遮挡变化时更新，选区移动只需改变裁剪和外层阴影。
+  const background = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    base.style.width = "100%";
+    base.style.height = "100%";
+    background.current!.replaceChildren(base);
+  }, [base]);
+  const hasLayers = !!(draft || writing || shapes.length || state.watermark?.text || shot.units.some(u => u.group === "detected" && isMasked(u,privacy)));
+  useLayoutEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const ctx = canvas.getContext("2d")!;
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.clearRect(0, 0, vw, vh);
+    const edit = writing ?? preview;
+    const visible = !edit ? shapes : active === undefined ? [...shapes,edit] : shapes.map((s,i) => i === active ? edit : s);
+    drawLayers(ctx, { ...state, shapes: draft ? [...visible,draft] : visible }, base, sx, sy);
+  }, [base, shapes, draft, writing, preview, active, vw, vh, dpr, state.watermark, state.rect]);
+  const outlined = hoverGroup ? units.filter(u => u.group === hoverGroup) : smart && tool === "mosaic"
+    ? units.filter(u => u.group === "detected") : hoverUnit ? [hoverUnit.unit] : [];
+  /** 放大镜自行刷新，移动时不重建整套工具栏。 */
+  function showPoint(p?: Point) {
+    point.current = p;
+    lens.current?.(p);
+  }
+  useLayoutEffect(() => { showPoint(); }, [tool, shot]);
+  useLayoutEffect(() => { if (initialPointer) showPoint(initialPointer); }, []);
+
+  /** 单击优先命中冻结的面板。 */
+  function detectRegion(x: number, y: number) {
+    return shot.regions.find(r => inside(r, x, y)) ?? shot.full;
+  }
+  /** 左右键选中已有对象时同步显示它自己的参数。 */
+  function selectShape(hit: number) {
+    const s = shapes[hit];
+    setActive(hit);
+    if (s.type === "image") setTool(null);
+    else {
+      setTool(s.type);
+      setStyles({ ...styles, [s.type]: { ...s.style ?? defaults, start: styles[s.type]?.start ?? 1 } });
+      setTints({ ...tints, [s.type]: s.color });
+    }
+  }
+  /** 开始框选、移动或标注。 */
+  function onDown(e: React.PointerEvent) {
+    if (textMenu) { setTextMenu(false); return; }
+    if (e.button || pending) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const x = e.clientX-offset.x, y = e.clientY-offset.y;
+    if (!rect && shot.monitors) setMonitor(shot.monitors.find(m => inside(m,x,y)) ?? monitor);
+    const start = { sx: x, sy: y, start: state };
+    // 先由输入框失焦保存上一段，松开时再定位，避免删除空段后索引错位。
+    if (writing) { drag.current = { ...start,kind:"edit" }; return; }
+    if (!rect) { drag.current = { ...start, kind: "new" }; return; }
+    const node = handles(selected).findIndex(([px,py]) => Math.hypot(px-x,py-y) <= 7);
+    if (node >= 0) { drag.current = { ...start, kind: "adjust", node }; return; }
+    const handle = outsideEdge(rect,x,y) || (!tool ? edge(rect,x,y) : "");
+    if (handle) { drag.current = { ...start, kind: "resize", handle }; return; }
+    if (smart && tool === "mosaic" && targetAt(x,y)?.group === "detected") {
+      drag.current = { ...start, kind: "mask" };
+      return;
+    }
+    const hit = hitAt(x,y);
+    if (hit >= 0) {
+      selectShape(hit);
+      const item=shapes[hit];
+      const caption=item.type === "num" && !!item.caption && inside(labelRect(item),x,y);
+      drag.current = { ...start, kind: "object", node: hit, caption };
+      return;
+    }
+    setActive(undefined);
+    if (tool === "watermark") return;
+    if (tool === "text") {
+      if (!inside(rect,x,y)) return;
+      e.preventDefault();
+      setWriting({type:"text",x:Math.max(rect.x+4,Math.min(x,right-style.size-4)),right,
+        y:Math.max(rect.y+3,Math.min(y-style.size*.65,rect.y+rect.h-style.size*1.3-3)),text:"",style,color});
+      return;
+    }
+    if (tool === "num") {
+      drag.current = { kind:"draw",...start };
+      setDraft({ type:"num",color,x,y,style,n:nextNumber });
+      return;
+    }
+    if (tool) {
+      if (!inside(rect, x, y)) return;
+      drag.current = { kind: "draw", ...start };
+      if (tool === "pen") setDraft({ type: "pen", color, style, pts: [[x,y]] });
+      else setDraft({ type: tool, color, style, x1: x, y1: y, x2: x, y2: y,
+        path: tool === "mosaic" && style.brush ? [[x,y]] : undefined });
+      return;
+    }
+    drag.current = { ...start, kind: "move" };
+  }
+  /** 更新指针预览，拖过阈值才改变选区。 */
+  function onMove(e: React.PointerEvent) {
+    const x = clamp(e.clientX-offset.x, 0, vw), y = clamp(e.clientY-offset.y, 0, vh);
+    const panel=hints.current;
+    if (panel) {
+      const near=x<area.x+415 && (panel.style.top ? y<area.y+235 : y>area.y+area.h-176);
+      panel.style.visibility=near ? "hidden" : "";
+    }
+    const d = drag.current;
+    if (shot.monitors && (!rect || d)) setMonitor(shot.monitors.find(m => inside(m,x,y)) ?? monitor);
+    const canSample = !shapes.some(s => s.type === "solid" || s.type === "mosaic" || (s.type === "rect" && s.style?.fill));
+    showPoint(canSample && (!rect || d?.kind === "resize" || (!tool && !d) || e.altKey) ? { x, y } : undefined);
+    if (!d) {
+      if (!rect) return setHover(detectRegion(x, y));
+      const node = handles(selected).findIndex(([px,py]) => Math.hypot(px-x,py-y) <= 7);
+      const handle = node >= 0 ? selected?.type === "arrow" || selected?.type === "num" || selected?.type === "text" ? "" : directions[node] : outsideEdge(rect,x,y) || (!tool ? edge(rect,x,y) : "");
+      setCursorEdge(handle);
+      const u = !handle && (!tool || (smart && tool === "mosaic")) && inside(rect, x, y) ? targetAt(x, y) : null;
+      setHoverUnit(previous => previous?.unit === u ? previous : u ? { unit:u,x,y } : null);
+      const hit = hitAt(x,y), item=shapes[hit];
+      setOverShape(node >= 0 || hit>=0);
+      setHoverLabel(item?.type === "text" || (item?.type === "num" && item.caption && inside(labelRect(item),x,y)) ? item : undefined);
+      return;
+    }
+    setHoverUnit(null);
+    if (Math.abs(x - d.sx) + Math.abs(y - d.sy) > (d.kind === "new" || d.kind === "object" || d.kind === "edit" ? 3 : 0)) d.moved = true;
+    if (!d.moved) return;
+    if (d.kind === "resize" || d.kind === "move") setMoving(true);
+    if (d.kind === "new") setHover(normRect(d.sx, d.sy, x, y));
+    if (d.kind === "resize") set({ ...state, rect: resize(d.start.rect, d.handle!, x, y, lock || e.shiftKey, shot.full) });
+    if (d.kind === "move") set({ ...state, rect: move(d.start.rect, x - d.sx, y - d.sy) });
+    if (d.kind === "object") {
+      const item=d.start.shapes[d.node!];
+      let next:Shape;
+      if (d.caption && item.type === "num") {
+        const b=labelRect(item);
+        next={...item,offset:[b.x-item.x+x-d.sx,b.y+b.h/2-item.y+y-d.sy]};
+      } else next=translateShape(item,x-d.sx,y-d.sy);
+      set({ ...state, shapes: shapes.map((s,i) => i === d.node ? next : s) });
+    }
+    if (d.kind === "adjust" && active !== undefined && d.node !== undefined) {
+      const shape = d.start.shapes[active];
+      let next: Shape;
+      if (shape.type === "image") next = { ...shape, box: resize(shape.box,directions[d.node],x,y,e.shiftKey,shot.full) };
+      else if (shape.type === "num") next = { ...shape,tip:numberTip(shape,x,y,e.shiftKey) };
+      else if (shape.type === "text") next = {...shape,tip:[x,y]};
+      else if (!("x1" in shape)) return;
+      else if (shape.type === "arrow") {
+        next = d.node === 0 ? { ...shape, x1:x, y1:y } : d.node === 2 ? { ...shape, x2:x, y2:y } : { ...shape, bend:[x,y] };
+      } else {
+        const box = resize(normRect(shape.x1,shape.y1,shape.x2,shape.y2), directions[d.node], x,y,e.shiftKey,shot.full);
+        next = { ...shape, x1: box.x, y1: box.y, x2: box.x+box.w, y2: box.y+box.h };
+      }
+      set({ ...state, shapes: shapes.map((s,i) => i === active ? next : s) });
+    }
+    if (d.kind === "draw" && draft) {
+      const [u,v] = e.shiftKey ? constrain(d.sx,d.sy,x-d.sx,y-d.sy,draft.type !== "arrow" && draft.type !== "pen" && draft.type !== "num") : [x,y];
+      const events = e.nativeEvent.getCoalescedEvents?.();
+      if (draft.type === "num") setDraft({ ...draft,tip:numberTip(draft,x,y,e.shiftKey) });
+      else if (draft.type === "pen") {
+        if (e.shiftKey) return setDraft({ ...draft, pts: [[d.sx,d.sy],[u,v]] });
+        for (const p of events?.length ? events : [e]) {
+          if (draft.pts.length >= 65536) break;
+          draft.pts.push([p.clientX-offset.x,p.clientY-offset.y]);
+        }
+        setDraft({ ...draft });
+      } else if (draft.type === "mosaic" && draft.path) {
+        const path = draft.path, r = style.width/2;
+        const next = { ...draft };
+        for (const p of events?.length ? events : [e]) {
+          const a = p.clientX-offset.x, b = p.clientY-offset.y;
+          const [px,py] = path[path.length-1];
+          const steps = Math.ceil(Math.hypot(a-px,b-py)/Math.max(1,style.width/3));
+          for (let i=1; i<=steps && path.length<65536; i++) path.push([px+(a-px)*i/steps,py+(b-py)*i/steps]);
+          next.x1 = Math.min(next.x1,a-r,px-r); next.y1 = Math.min(next.y1,b-r,py-r);
+          next.x2 = Math.max(next.x2,a+r,px+r); next.y2 = Math.max(next.y2,b+r,py+r);
+        }
+        setDraft(next);
+      } else if ("x2" in draft) setDraft({ ...draft, x2: u, y2: v });
+    }
+  }
+  /** 松开时按最终指针确定落点，避免合并移动事件让箭头停在上一帧。 */
+  function numberTip(s: Extract<Shape,{type:"num"}>,x:number,y:number,shift:boolean): [number,number] | undefined {
+    if (Math.hypot(x-s.x,y-s.y)<=style.size+4) return;
+    return shift ? constrain(s.x,s.y,x-s.x,y-s.y,false) : [x,y];
+  }
+  /** 一次拖动只生成一条撤销记录。 */
+  function onUp(e: React.PointerEvent) {
+    const d = drag.current;
+    if (!d) return;
+    drag.current = null;
+    setMoving(false);
+    showPoint(!tool && !shapes.length ? { x: e.clientX-offset.x, y: e.clientY-offset.y } : undefined);
+    if (d.kind === "new") {
+      const next = d.moved ? normRect(d.sx, d.sy, clamp(e.clientX-offset.x, 0, vw), clamp(e.clientY-offset.y, 0, vh)) : hover ?? detectRegion(e.clientX-offset.x, e.clientY-offset.y);
+      // 快速跨屏时最后一次移动和松开可能在不同屏幕，工具栏与译文以最终选区为准。
+      const screen=shot.monitors?.find(m=>inside(m,next.x,next.y) && inside(m,next.x+next.w,next.y+next.h));
+      if (screen) setMonitor(screen);
+      if (next.w >= 1 && next.h >= 1) set({ ...state, rect: next, selected: true });
+      setHover(null);
+    } else if (d.kind === "draw") {
+      if (draft?.type === "num") {
+        setActive(shapes.length);
+        const tip=numberTip(draft,clamp(e.clientX-offset.x,0,vw),clamp(e.clientY-offset.y,0,vh),e.shiftKey);
+        change({ shapes:[...shapes,{ ...draft,tip }],nextNumber:nextNumber+1 });
+      } else if (draft && d.moved) {
+        if (handles(draft).length) setActive(shapes.length);
+        change({ shapes: [...shapes, draft] });
+      }
+      setDraft(null);
+    } else if (d.moved) {
+      if (d.kind === "adjust" || d.kind === "object") change({}, d.start);
+    } else if (d.kind === "object" || d.kind === "edit") {
+      const index=d.node ?? hitAt(d.sx,d.sy),item=shapes[index];
+      if (item?.type === "text" || (item?.type === "num" && item.caption)) {
+        caret.current=labelCaret(item,d.sx,d.sy);
+        if (caret.current !== undefined) {
+          if (d.kind === "edit") selectShape(index);
+          setWriting(item);
+        }
+      }
+    } else if (d.kind === "move" || d.kind === "mask") {
+      const u = targetAt(e.clientX-offset.x, e.clientY-offset.y);
+      if (u && e.detail < 2) {
+        const overrides = { ...privacy.overrides };
+        for (const item of units) if (item === u || (sync && u.match && item.match === u.match)) overrides[item.id] = !isMasked(u,privacy);
+        change({ privacy: { ...privacy, overrides } });
+      }
+    }
+  }
+  /** 悬停换层、选框扩缩、标注调粗细，实色遮挡始终不透明。 */
+  function wheel(e: React.WheelEvent) {
+    if (pending || drag.current || !e.deltaY) return;
+    const step = e.deltaY<0 ? 1 : -1;
+    if (!rect) {
+      const stack = hoverStack(shot.regions,shot.full,e.clientX-offset.x,e.clientY-offset.y);
+      const index = hover ? stack.indexOf(hover) : 0;
+      setHover(stack[clamp(Math.max(0,index)+step,0,stack.length-1)]);
+    } else if (!tool) set({ ...state,rect:wheelRect(rect,shot.full,step,sx,sy,lock) });
+    else if (tool === "solid" || (e.ctrlKey && tool === "rect" && style.fill)) return;
+    else if (tool === "mosaic") {
+      if (style.brush && !e.ctrlKey) updateTool({ width:clamp(style.width+step,2,80) });
+      else updateTool({ block:clamp(style.block+step,3,48) });
+    } else if (e.ctrlKey) {
+      const opacity=clamp(style.opacity+step*5,5,100);
+      updateTool({ opacity });
+      setNotice(t("opacity")+" "+opacity+"%");
+    } else if (tool === "text" || tool === "num" || tool === "watermark") updateTool({ size:clamp(style.size+step,8,tool === "num" ? 96 : 120) });
+    else updateTool({ width:clamp(style.width+step,1,48) });
+  }
+  /** 改当前标号不影响其他对象，下一号只在修改末尾时跟随。 */
+  function numberChange(patch: Partial<Extract<Shape,{ type:"num" }>>) {
+    if (selected?.type !== "num") return;
+    const next = { ...selected,...patch };
+    change({ shapes:shapes.map((s,i) => i === active ? next : s),nextNumber:selected.n+1 === nextNumber ? next.n+1 : nextNumber });
+  }
+  /** 同步更新当前图形与下一笔的工具参数。 */
+  function updateTool(patch: Partial<Style>, tint?: string) {
+    if (!tool) return;
+    const value = { ...style, ...patch };
+    if (tool === "watermark") return change({watermark:{...mark,style:value,color:tint ?? color}});
+    if (patch.start !== undefined) return change({ nextNumber:patch.start });
+    if (tint) setTints({ ...tints, [tool]: tint });
+    setStyles({ ...styles, [tool]: value });
+    if (writing) {
+      setWriting(fitTextTip(writing,{...writing,style:value,color:tint ?? writing.color}));
+      return;
+    }
+    if (selected && selected.type === tool && "color" in selected) {
+      const next = { ...selected, style: value, color: tint ?? selected.color };
+      const updated = next.type === "text" && selected.type === "text" ? fitTextTip(selected,next) : next;
+      change({ shapes: shapes.map((shape,index) => index === active ? updated : shape) });
+    }
+  }
+  /** 拖动只预览，松开时合并为一次可撤销操作。 */
+  function updateLabel(value:LabelShape,final=false) {
+    if (writing) setWriting(value);
+    else if (!final) setPreview(value);
+    else {
+      setPreview(undefined);
+      change({shapes:shapes.map((s,i) => i === active ? value : s)});
+    }
+    if (value.style && value.style !== style) setStyles({...styles,[value.type]:value.style});
+  }
+  /** 调色或拖动滑块后回到原插入点，不重新选中文字。 */
+  function focusLabel() {
+    root.current?.querySelector<HTMLTextAreaElement>("[data-label] textarea")?.focus({preventScroll:true});
+  }
+  /** 清空文字删除文字对象，清空说明保留序号。 */
+  function commitText() {
+    if (!writing) return;
+    caret.current=undefined;
+    setWriting(undefined);
+    if (writing.type === "text" && !writing.text.trim()) {
+      if (active !== undefined) remove(active);
+    } else if (active === undefined) change({shapes:[...shapes,writing]});
+    else if (writing !== selected) change({shapes:shapes.map((s,i) => i === active ? writing : s)});
+    setActive(undefined);
+    setHoverLabel(undefined);
+    root.current?.focus();
+  }
+  const sel = rect || hover;
+  const cursor = cursorEdge ? cursorEdge + "-resize" : overShape ? hoverLabel ? "text" : "move" : !rect ? "crosshair" : tool ? (tool === "text" ? "text" : "crosshair") : hoverUnit ? "pointer" : "move";
+  const maskedCount = units.filter(u => isMasked(u, privacy)).length + manualCount(state);
+  // 选区贴顶时隐私条放到底部；整窗选区上下都占满，就留在顶部。
+  const pillAtBottom = !!rect && rect.y < area.y + 110 && rect.y + rect.h < area.y + area.h - 70;
+  const bar = rect && !moving ? floating ?? toolbarPos(rect,area) : null;
+  const up=bar && (bar.top+140>area.y+area.h || (bar.up && bar.top>area.y+100));
+  const radius = state.rounded ? state.radius ?? 12 : 0;
+  const scrollPanel = rect && (scrollPosition(rect,area) ?? shot.monitors?.map(m => scrollPosition(rect,m)).find(Boolean));
+
+  return (
+    <div ref={root} data-capture-editor tabIndex={-1} className="fixed inset-0 z-[9990] select-none bg-[#101114] outline-none" style={{ cursor, left: offset.x, top: offset.y, width: offset.w, height: offset.h, visibility: hidden ? "hidden" : undefined }}>
+      {pending && <div className="absolute inset-0 z-30 cursor-progress"/>}
+      <div ref={background} style={{ width: vw, height: vh }}/>
+      {hasLayers && <canvas ref={canvasRef} width={vw*dpr} height={vh*dpr} className="pointer-events-none absolute left-0 top-0"
+        style={{ width: vw, height: vh, clipPath: rect ?
+          `inset(${rect.y}px ${vw-rect.x-rect.w}px ${vh-rect.y-rect.h}px ${rect.x}px round ${radius}px)` : undefined }}/>}
+      {outlined.map(({id,box:b}) => <div key={id} className="pointer-events-none absolute border border-dashed border-yellow-400"
+        style={{ left:b.x,top:b.y,width:b.w,height:b.h }}/>) }
+      <div className="pointer-events-none absolute" style={{ left:sel?.x ?? 0, top:sel?.y ?? 0, width:sel?.w ?? 0, height:sel?.h ?? 0,
+        borderRadius:radius, outline:sel ? "2px " + (rect ? "solid " : "dashed ") + ACCENT : undefined,
+        boxShadow: (state.shadow ? "0 4px "+pad+"px #0008, " : "") + "0 0 0 20000px #0008" }}/>
+      {rect && !draft && [...handlesOf(rect), ...handles(writing ? undefined : preview ?? selected)].map(([x,y],i) => <span key={i} data-capture-handle={i}
+        className="pointer-events-none absolute h-2.5 w-2.5 border-2 border-white bg-[#0a84ff]"
+        style={{left:x-5,top:y-5,borderRadius:i<8 || (selected?.type === "arrow" && i===9) ? "50%" : 1}}/>)}
+      <div className="absolute inset-0" data-capture-surface
+        onPointerLeave={() => { if (!drag.current) showPoint(); setHoverLabel(undefined); }}
+        onDragOver={e => e.preventDefault()}
+        onDrop={e => { e.preventDefault(); e.stopPropagation(); if (e.dataTransfer.files[0]) void perform(e.dataTransfer.files[0]); }}
+        onWheel={wheel}
+        onPointerDown={onDown}
+        onPointerMove={onMove}
+        onPointerUp={onUp}
+        onPointerCancel={() => { if (drag.current && drag.current.kind !== "edit") set(drag.current.start); drag.current = null; setDraft(null); setMoving(false); }}
+        onDoubleClick={e => {
+          const x = e.clientX-offset.x, y = e.clientY-offset.y;
+          const index = hitAt(x,y), s = shapes[index];
+          if (s?.type === "num" || s?.type === "text") {
+            selectShape(index);
+            setWriting(s);
+          } else if (!s && rect && !tool && inside(rect,x,y) && !unitAt(clickable,x,y)) void perform("confirm");
+        }}
+        onContextMenu={e => {
+          e.preventDefault();
+          if (!rect) return onCancel();
+          const x=e.clientX-offset.x, y=e.clientY-offset.y;
+          if ((tool || active !== undefined) && inside(rect,x,y)) {
+            const hit=hitAt(x,y);
+            if (hit >= 0 && hit !== active) selectShape(hit);
+            else setActive(undefined);
+            return;
+          }
+          if (effect) return setEffect(undefined);
+          // 框外右键只收起选框，重新框选时保留原位置的标注和当前工具。
+          setActive(undefined);
+          set({ ...state,selected:false });
+          setHoverUnit(null); setCursorEdge(""); setHover(null); setFloating(undefined);
+        }}
+      />
+      {sel && (
+        <div className="pointer-events-none absolute rounded-apple-sm bg-black/90 px-2 py-1 font-mono text-[13px] text-white"
+          style={{ left: clamp(sel.x, area.x+4,area.x+area.w-262), top: Math.max(area.y+4, sel.y - 31) }}>
+          {Math.round(sel.x*sx)+(shot.origin?.x ?? 0)}, {Math.round(sel.y*sy)+(shot.origin?.y ?? 0)} · {" "}
+          {rect ? width : Math.round(sel.w * (shot.desktop || state.native ? sx : 1))} × {rect ? height : Math.round(sel.h * (shot.desktop || state.native ? sy : 1))} px
+        </div>
+      )}
+      {!translation && !scrolling && !pending && !moving && !draft && !clearing && ocr === undefined && area.w>=430 && area.h>=330 &&
+        <div ref={hints} data-capture-hints className="pointer-events-none absolute rounded-lg border border-white/15 bg-black/85 px-3 py-2 text-[13px] leading-6 text-white"
+          style={{left:area.x+12,top:rect && rect.x<area.x+370 && rect.y+rect.h>area.y+area.h-146 && rect.y>area.y+170 ? area.y+60 : undefined,
+            bottom:offset.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
+          <Hints selected={!!rect} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} clear={!!onClearHistory} style={style}/>
+        </div>}
+      {!translation && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
+        <PrivacyPill privacy={privacy} units={units} masked={maskedCount} onToggle={group => change({ privacy: toggleGroup(privacy, units, group) })} onHover={setHoverGroup}
+          style={{ left: center.left, maxWidth: area.w-12, top: area.y + (pillAtBottom ? area.h-60 : 20) }} />
+      )}
+      {hoverUnit && (
+        <div className="pointer-events-none absolute rounded-apple-sm bg-black/80 px-1.5 py-0.5 text-[11px] text-white/90"
+          style={{ left: Math.min(hoverUnit.x+14, area.x+area.w-108), top: Math.min(hoverUnit.y+16,area.y+area.h-36) }}>
+          {hoverUnit.unit.group === "detected" && smart ? t(isMasked(hoverUnit.unit,privacy) ? "unmaskLine" : "maskLine") :
+            isMasked(hoverUnit.unit, privacy) ? translate("capture:show") : translate("capture:hide")}
+        </div>
+      )}
+      {rect && selected?.type === "num" && !writing && !draft && !moving && <div data-number className="absolute text-xs text-white"
+        style={{ left:selected.x,top:selected.y }}>
+        <div className="pointer-events-none absolute -translate-x-1/2 -translate-y-1/2 border border-white" style={{width:style.size*2+6,height:style.size*2+6}}/>
+        {([[-1,-1,"+","increment"],[-1,0,"−","decrement"],[-1,1,"↗","arrow"],[1,-1,"×","deleteObject"],[1,1,"A","text"]] as const).map(([x,y,label,action]) =>
+            <button key={action} title={t(action)} className="absolute h-5 w-5 rounded border border-white bg-blue-600 hover:bg-blue-500"
+              style={{left:x*(style.size+7)-10,top:y*(style.size+7)-10,background:label === "×" ? "#d33" : undefined}}
+              onClick={() => {
+                if (label === "×") remove(active!);
+                else if (label === "A") setWriting(selected);
+                else if (label === "↗") numberChange({tip:selected.tip ? undefined : [Math.min(vw,selected.x+style.size*4),selected.y]});
+                else numberChange({n:clamp(selected.n+(label === "+" ? 1 : -1),1,9999)});
+              }}>{label}</button>)}
+      </div>}
+      {rect && !draft && !moving && (label || (hoverLabel && shapes.includes(hoverLabel))) && <Label label={(label ?? hoverLabel)!} hover={!label}
+        editing={!!writing} caret={caret.current} update={updateLabel} commit={commitText} wheel={wheel}
+        remove={() => { if (active !== undefined) remove(active); caret.current=undefined; setWriting(undefined); }} />}
+      {!translation && rect && bar && !scrolling && <div data-capture-effects className="absolute flex flex-col gap-1 rounded-apple border border-white/10 bg-[#1b1c20]/95 p-1 shadow-apple-dark-lg" style={sidePosition(rect,area,bar.top)}>
+          <ToolButton title={t("lock")} active={lock} onClick={() => setLock(!lock)}><Lock size={15}/></ToolButton>
+          <ToolButton title={t("rounded")} active={state.rounded} onClick={() => { setTool(null); setEffect(state.rounded ? undefined : "radius"); change({ rounded: !state.rounded }); }}><Radius size={15}/></ToolButton>
+          <ToolButton title={t("shadow")} active={state.shadow} onClick={() => { setTool(null); setEffect(state.shadow ? undefined : "strength"); change({ shadow: !state.shadow, strength: state.strength ?? 8 }); }}><Blend size={15}/></ToolButton>
+      </div>}
+      {rect && bar && !scrolling && (
+        <div className="absolute flex max-w-[calc(100vw-8px)] items-center gap-0.5 rounded-apple border border-white/10 bg-[#1b1c20]/95 p-1 shadow-apple-dark-lg backdrop-blur-apple [&_svg]:shrink-0"
+          data-capture-tools style={{ right: offset.w-bar.right, top: bar.top, maxWidth: area.w-8, zIndex:translation?20:undefined }}>
+          {textMenu ? <div className="absolute z-10 flex w-44 flex-col gap-1 rounded-lg bg-[#1b1c20] p-2 text-sm text-white shadow-xl"
+            style={{left:Math.min(104,area.w-190),top:up ? undefined : 44,bottom:up ? 44 : undefined}}>
+            {(["text","watermark"] as const).map(id=><button key={id} className="flex justify-between rounded px-2 py-1 hover:bg-white/15"
+              onClick={()=>{if(tool!==id) choose(id);else setTextMenu(false);}}>{t(id)}<kbd>{id==="text" ? "Shift+8" : "Shift+-"}</kbd></button>)}
+          </div> : (tool || effect) && <div data-capture-options className="absolute right-0 flex w-max items-center gap-2 overflow-x-auto whitespace-nowrap rounded-apple border border-white/10 bg-[#1b1c20]/95 px-3 py-2 text-xs text-white shadow-lg [&>*]:shrink-0"
+            onMouseDown={e => {
+              // 色块间隙和面板边缘也属于编辑区，失焦会把后续改动只应用到下一段。
+              if (writing && !(e.target as Element).closest("input,select")) e.preventDefault();
+            }}
+            onClick={e => { if (writing && (e.target as Element).closest("button,input[type=range]")) focusLabel(); }}
+            onChange={e => { if (writing && (e.target as Element).matches("select,input[type=color]")) focusLabel(); }}
+            onKeyDown={e => {
+              if (!writing || e.nativeEvent.isComposing || (e.key !== "Enter" && e.key !== "Escape")) return;
+              e.preventDefault();
+              focusLabel();
+            }}
+            onBlur={e => { if (writing && !(e.relatedTarget instanceof Element && e.relatedTarget.closest("[data-label],[data-capture-options]"))) commitText(); }}
+            style={{ top: up ? undefined : 44, bottom: up ? 44 : undefined, maxWidth: bar.right-area.x-4 }}>
+            {tool==="watermark" && <>
+              <input autoFocus type="text" maxLength={128} aria-label={t("watermark")} placeholder={t("watermark")} className="w-28 rounded bg-white/10 px-2 py-1"
+                value={mark.text} onChange={e=>change({watermark:{...mark,text:e.target.value}})}/>
+              <select aria-label={t("markPosition")} className="rounded bg-[#30333a] p-1" value={mark.position}
+                onChange={e=>change({watermark:{...mark,position:positions[e.target.selectedIndex]}})}>
+                {positions.map(p=><option value={p} key={p}>{t("mark_"+p)}</option>)}
+              </select>
+            </>}
+            {tool && <Options tool={tool} value={style} next={nextNumber} color={color}
+              setColor={tint => updateTool({}, tint)} update={updateTool} />}
+            {tool === "mosaic" && <>
+              <button onClick={() => choose("solid")}>{t("solid")}</button>
+              <label><input type="checkbox" checked={smart} onChange={() => {
+                if (smart) setSmart(false);
+                else if (units.some(u => u.group === "detected")) setSmart(true);
+                else void perform("detect");
+              }}/> {t("smart")}</label>
+              {smart && <>
+                <label><input type="checkbox" checked={sync} onChange={e => setSync(e.target.checked)}/> {t("sync")}</label>
+                <ToolButton title={t("detect")} onClick={() => perform("detect")}><ShieldCheck size={15}/></ToolButton>
+              </>}
+            </>}
+            {tool && <ToolButton title={t("clear")} disabled={!shapes.length && !mark.text} onClick={() => setClearing(true)}><Trash2 size={15}/></ToolButton>}
+            {effect && <label className="flex items-center gap-2">{t(effect === "radius" ? "opt_radius" : "strength")}
+              <input type="range" min={1} max={effect === "radius" ? 120 : 48} value={state[effect] ?? (effect === "radius" ? 12 : 8)}
+                onChange={e => change({ [effect]: e.target.valueAsNumber })} />{state[effect] ?? (effect === "radius" ? 12 : 8)}</label>}
+          </div>}
+          <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto [&>*]:shrink-0">
+          <ToolButton title={t("move")} style={{cursor:"grab"}} onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)} onPointerMove={e => {
+            if (!e.currentTarget.hasPointerCapture(e.pointerId)) return;
+            const top = clamp(bar.top+e.movementY,area.y+4,area.y+area.h-44);
+            const right = clamp(bar.right+e.movementX,area.x+e.currentTarget.closest<HTMLElement>("[data-capture-tools]")!.offsetWidth+4,area.x+area.w-4);
+            setFloating({ top, right, up:top+100 >= area.y+area.h });
+          }}><GripVertical size={15}/></ToolButton>
+          {TOOLS.filter(item => item.id !== "solid").map(item => (
+            <React.Fragment key={item.id}>
+              {item.id === "text" && tool === "watermark" ? <ToolButton active title={t("watermark")+" Shift+-"} onClick={()=>choose("watermark")}><Droplet size={16}/></ToolButton> :
+                <ToolButton active={tool === item.id} title={item.label+"  "+item.key+(item.digit ? " · Shift+"+item.digit : "")} onClick={() => choose(item.id)}>
+                  <item.icon className="h-4 w-4" />
+                </ToolButton>}
+              {item.id === "text" && <button title={t("text")+" / "+t("watermark")} className="-ml-1 text-white/75" aria-expanded={textMenu} onClick={()=>{setTranslation(undefined);setTextMenu(!textMenu);}}><ChevronDown size={13}/></button>}
+            </React.Fragment>
+          ))}
+          <Divider />
+          <ToolButton title={t("undo")} disabled={!past.current.length} onClick={() => undo()}><Undo2 size={15}/></ToolButton>
+          <Divider />
+          <ToolButton title={t("long")+"  L"} disabled={!!shapes.length || !!mark.text || shot.long || shot.external || (shot.desktop && (!window.desktopCapture?.scroll || !scrollPanel))} onClick={() => perform("long")}><ScrollText size={15}/></ToolButton>
+          <ToolButton title={t("ocr")+" · "+t("copyText")+" Shift+C"} onClick={() => perform("copyText")}><ScanText size={15}/></ToolButton>
+          <button className="-ml-1 text-white/75 hover:text-white" title={t("previewText")} onClick={() => perform("ocr")}><ChevronDown size={13}/></button>
+          <ToolButton active={!!translation} title={translation?t("exitTranslation"):t("translate")+" · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>
+          <ToolButton title={t("pin")+"  Ctrl+T"} onClick={() => perform("pin")}><Pin size={15}/></ToolButton>
+          <ToolButton title={t("save")} onClick={() => perform("save")}><Download size={15}/></ToolButton>
+          </div>
+          <Divider />
+          <ToolButton title={translate("capture:escape")} onClick={onCancel}><X className="h-4 w-4" /></ToolButton>
+          <ToolButton title={t("copy")} onClick={() => perform("copy")}><Copy size={15}/></ToolButton>
+          {!copyOnly && (
+            <button onClick={() => perform("confirm")} title="Enter"
+              className="ml-0.5 inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-apple-sm bg-[var(--cf-accent)] px-2.5 text-xs font-apple-medium text-white hover:bg-[var(--cf-accent-hover)]">
+              <Check className="h-3.5 w-3.5" />{confirmLabel}
+            </button>
+          )}
+        </div>
+      )}
+      {scrolling && scrollPanel && <div className="absolute z-20 flex items-center justify-around gap-2 overflow-auto rounded-apple bg-[#1b1c20] p-2 text-xs text-white" style={{...scrollPanel,flexDirection:scrollPanel.width===144 ? "column" : "row",maxHeight:scrollPanel.width===144 ? area.h-8 : 54}}>
+        {scrolling.preview && <img alt={t("long")} style={{height:scrollPanel.width===144 ? 180 : 38}} src={scrolling.preview} />}
+        <span>{Math.round(state.rect.w*sx)} × {scrolling.h}px</span>
+        <select className="bg-[#30333a]" aria-label={t("direction")} disabled={scrolling.h>Math.round(state.rect.h*sy)} value={direction}
+          onChange={e => { scrollDirection.current = e.target.value === "up" ? "up" : "down"; setDirection(scrollDirection.current); }}>
+          <option value="down">{t("down")}</option><option value="up">{t("up")}</option>
+        </select>
+        {(["crop","edit","pin","save","cancel","copy"] as const).map(action => <button key={action} className="shrink-0 rounded px-1 hover:bg-white/10" onClick={() => stopScroll.current?.(action)}>{t(action)}</button>)}
+      </div>}
+      {clearing && <div className="absolute inset-0 z-20 bg-black/40" onClick={() => setClearing(false)}>
+        <div role="alertdialog" className="absolute -translate-x-1/2 -translate-y-1/2 rounded-apple bg-[#1b1c20] p-4 text-sm text-white shadow-lg" style={center}>
+          <p>{t("clearConfirm")}</p><div className="mt-4 flex justify-end gap-4">
+            <button autoFocus onClick={() => setClearing(false)}>{t("cancel")}</button>
+            <button className="rounded bg-red-600 px-3 py-1" onClick={() => { past.current = []; future.current = []; setClearing(false); setActive(undefined); set({ ...state, shapes: [],watermark:undefined,nextNumber:1 }); }}>{t("clear")}</button>
+          </div>
+        </div>
+      </div>}
+      <Lens {...{ lens, base, sx, sy, rgb, area }} desktop={shot.origin} origin={relative ? rect ?? hover : null} />
+      {!scrolling && (notice || busy || (shot.external && !translation)) && <div role="status" style={center} className="pointer-events-none absolute left-1/2 top-1/2 z-40 -translate-x-1/2 rounded-apple bg-black/80 px-3 py-1 text-xs text-white">{busy ? t("busy") : notice || t("external")}</div>}
+      {translation && rect && bar && <Translation ref={translated} source={translation} action={perform} close={()=>setTranslation(undefined)}
+        selection={{area,bar:{...bar,up:!!up},rect:{x:rect.x-pad/sx,y:rect.y-pad/sy,w:rect.w+2*pad/sx,h:rect.h+2*pad/sy}}}/>}
+      {ocr !== undefined && <div style={center} className="absolute left-1/2 top-1/2 flex w-80 -translate-x-1/2 -translate-y-1/2 flex-col gap-2 rounded-apple bg-[var(--cf-panel-bg)] p-4 shadow-xl">
+        <textarea autoFocus rows={9} value={ocr} onChange={e => setOcr(e.target.value)} className="select-text bg-transparent text-sm" />
+        <button onClick={() => navigator.clipboard.writeText(ocr)}>{t("copyText")}</button>
+        <button onClick={() => setOcr(undefined)}>{t("done")}</button>
+      </div>}
+    </div>
+  );
+}
+/** 用键帽和说明分列，按当前工具显示实际可用的操作。 */
+function Hints({selected,tool,writing,browse,clear,style}: {selected:boolean;tool:Tool|null;writing:boolean;browse:boolean;clear:boolean;style:Style}) {
+  const { t }=useTranslation("capture");
+  const wheel=t("wheel");
+  const rows:string[][]=[];
+  if (!selected) {
+    rows.push([t("clickDrag"),"select"],[wheel,"hoverLevel"]);
+    if (browse) rows.push(["< / >","browse"]);
+    if (clear) rows.push(["Ctrl+Shift+Delete","clearHistory"]);
+    rows.push(["Esc","exitCapture"]);
+  } else if (writing) rows.push(["Enter","newLine"],["Esc / Ctrl+Enter","finishText"],[wheel,"wheelSize"]);
+  else if (!tool) rows.push(["↑ ↓ ← →","moveArea"],["Ctrl / Alt + ↑ ↓ ← →","resizeArea"],[wheel,"growArea"],["Ctrl+T","pin"],["Shift+C","copyText"]);
+  else {
+    if (tool === "num") rows.push([t("clickDrag"),"drawNumber"],[t("captionButton"),"captionHint"]);
+    if (tool === "text") rows.push(["T / Shift+8","text"],[t("text"),"editHint"]);
+    if (tool === "mosaic") rows.push([style.brush ? "Ctrl + "+wheel : wheel,"adjustBlock"]);
+    if (tool !== "solid" && (tool !== "mosaic" || style.brush)) rows.push([wheel,tool === "text" || tool === "num" || tool === "watermark" ? "wheelSize" : "wheelStroke"]);
+    if (tool !== "solid" && tool !== "mosaic" && !(tool === "rect" && style.fill)) rows.push(["Ctrl + "+wheel,"opacity"]);
+    if (tool === "rect" || tool === "pen" || tool === "arrow") rows.push(["Shift","holdShift"]);
+    rows.push([t("rightClick"),"backArea"]);
+  }
+  return <div className="grid grid-cols-[auto_auto] items-center gap-x-3 gap-y-1">
+    {rows.map(([key,name]) => <React.Fragment key={name}>
+      <kbd className="justify-self-end rounded bg-white/95 px-1.5 font-sans text-xs font-semibold leading-5 text-black">{key}</kbd>
+      <span>{t(name)}</span>
+    </React.Fragment>)}
+  </div>;
+}
+
+/** 顶部隐私条：每类一个开关，悬停时在画面上框出对应内容。 */
+function PrivacyPill({ privacy, units, masked, onToggle, onHover, style }: {
+  privacy: Privacy; units: Unit[]; masked: number; onToggle: (g: Group) => void; onHover: (g: Group | null) => void; style: React.CSSProperties;
+}) {
+  return (
+    <div className="absolute left-1/2 flex max-w-[98vw] overflow-x-auto -translate-x-1/2 items-center gap-1 rounded-full border border-white/10 bg-[#1b1c20]/95 py-1 pl-3 pr-1 text-xs shadow-apple-dark-lg backdrop-blur-apple"
+      style={style} onPointerDown={e => e.stopPropagation()} onMouseLeave={() => onHover(null)}>
+      <ShieldCheck className={`h-3.5 w-3.5 ${masked ? "text-[#32d74b]" : "text-white/40"}`} />
+      <span className="mr-1 whitespace-nowrap text-white/70">{masked ? translate("capture:masked", { count: masked }) : translate("capture:none")}</span>
+      {GROUPS.filter(g => units.some(u => u.group === g.id)).map(g => {
+        const list = units.filter(u => u.group === g.id);
+        const n = list.filter(u => isMasked(u, privacy)).length;
+        const state = n === 0 ? "off" : n === list.length ? "on" : "part";
+        return (
+          <button key={g.id} onClick={() => onToggle(g.id)} onMouseEnter={() => onHover(g.id)}
+            title={state !== "on" ? translate("capture:mask") : translate("capture:reveal")}
+            className={`inline-flex h-6 items-center gap-1 whitespace-nowrap rounded-full px-2 transition-colors ${state === "off" ? "text-white/45 hover:bg-white/10 hover:text-white/80" : "bg-white/10 text-white/90 hover:bg-white/15"}`}>
+            {state === "off" ? <Eye className="h-3 w-3" /> : <EyeOff className="h-3 w-3" />}
+            {g.label}{state === "part" && <span className="text-white/45">{n}/{list.length}</span>}
+          </button>
+        );
+      })}
+      {units.length > 0 && <span className="hidden xl:block ml-1 mr-2 whitespace-nowrap text-[11px] text-white/35">{translate("capture:single")}</span>}
+    </div>
+  );
+}
+
+/** 标注工具栏里的图标按钮。 */
+function ToolButton({ active, children, ...rest }: React.ButtonHTMLAttributes<HTMLButtonElement> & { active?: boolean }) {
+  return (
+    <button {...rest}
+      className={`inline-flex h-7 w-7 items-center justify-center rounded-apple-sm transition-colors disabled:opacity-35 ${active ? "bg-[var(--cf-accent)]/20 text-[#4da3ff]" : "text-white/75 hover:bg-white/10 hover:text-white"}`}>
+      {children}
+    </button>
+  );
+}
+
+/** 工具栏中的竖向分隔线。 */
+function Divider() {
+  return <div className="mx-1 h-4 w-px bg-white/15" />;
+}
+
+/** 工具栏优先放在选区右下方，放不下就放上方，再不行贴在选区内部底边。 */
+function toolbarPos(r: Rect, area: Rect) {
+  const bottom = area.y + area.h;
+  const below = r.y+r.h+8;
+  const top = clamp(below+92 < bottom ? below : r.y-96 >= area.y ? r.y-48 : r.y+r.h-48, area.y+4, bottom-44);
+  return { top, up: top+92 >= bottom || top < r.y, right: clamp(r.x+r.w, Math.min(area.x+720, area.x+area.w-4), area.x+area.w-4) };
+}
+
+/** 圆角、比例和阴影跟随选区右侧；贴边时切换到左侧或选区内。 */
+function sidePosition(r: Rect, area: Rect, bar: number) {
+  const end = area.x + area.w;
+  const left = r.x+r.w+48 <= end ? r.x+r.w+8 : r.x-48 >= area.x ? r.x-48 : end-48;
+  const top = clamp(r.y, area.y+4,area.y+area.h-110);
+  return { left, top: top < bar+44 && top+110 > bar ? (bar > area.y+116 ? bar-114 : bar+48) : top };
+}
+
+/** 长截图控制区必须完整留在穿透矩形外。 */
+function scrollPosition(r: Rect, a: Rect) {
+  if (r.x >= a.x+a.w || r.x+r.w <= a.x || r.y >= a.y+a.h || r.y+r.h <= a.y)
+    return { width:144,left:a.x+8,top:a.y+8 };
+  const top = clamp(r.y,a.y+4,a.y+a.h-430);
+  if (r.x+r.w+156 < a.x+a.w) return { width: 144, left: r.x+r.w+6, top };
+  if (r.x > a.x+156) return { width: 144, left: r.x-150, top };
+  if (r.y >= a.y+64) return { width: Math.min(720,a.w-16), left: a.x+8, top: r.y-56 };
+  if (r.y+r.h+64 < a.y+a.h) return { width: Math.min(720,a.w-16), left: a.x+8, top: r.y+r.h+4 };
+  return null;
+}
+
+type LensProps = { point: { x: number; y: number }; base: HTMLCanvasElement; sx: number; sy: number; rgb: boolean };
+/** 从已遮挡的底图读颜色。 */
+function sample(base: HTMLCanvasElement, p: LensProps["point"], sx: number, sy: number, rgb: boolean) {
+  const data = base.getContext("2d")!.getImageData(Math.floor(p.x * sx), Math.floor(p.y * sy), 1, 1).data;
+  const values = Array.from(data.slice(0, 3));
+  return rgb ? "rgb(" + values.join(",") + ")" : "#" + values.map(v => v.toString(16).padStart(2,"0")).join("");
+}
+/** 避开光标显示像素网格。 */
+function Lens({ lens, base, sx, sy, rgb, origin, area, desktop }: Omit<LensProps,"point"> & { lens: React.MutableRefObject<((p?: Point) => void) | undefined>; origin: Rect | null; area: Rect; desktop?: Rect }) {
+  const [point,setPoint] = useState<Point>();
+  lens.current = setPoint;
+  const ref = useRef<HTMLCanvasElement>(null);
+  useLayoutEffect(() => {
+    if (!point) return;
+    const ctx = ref.current!.getContext("2d")!;
+    ctx.clearRect(0,0,120,72);
+    ctx.imageSmoothingEnabled = false;
+    ctx.drawImage(base, Math.floor(point.x * sx) - 7, Math.floor(point.y * sy) - 4, 15, 9, 0, 0, 120, 72);
+    ctx.strokeStyle = ACCENT;
+    ctx.strokeRect(56, 32, 8, 8);
+  });
+  if (!point) return null;
+  const tint = sample(base, point, sx, sy, rgb);
+  return <div className="pointer-events-none absolute w-[212px] rounded-lg border border-white/30 bg-black/95 p-2 text-[13px] leading-5 text-white"
+    style={{ left: point.x > area.x+area.w-236 ? point.x-228 : point.x+16, top:point.y > area.y+area.h-268 ? point.y-258 : point.y+16 }}>
+    <canvas ref={ref} width={120} height={72} className="w-full border border-white/60" style={{imageRendering:"pixelated"}}/>
+    <div className="mt-1 text-center font-mono text-sm text-green-300">{origin ? "Δ" : ""}{Math.floor((point.x - (origin?.x ?? 0)) * sx) + (origin ? 0 : desktop?.x ?? 0)}, {Math.floor((point.y - (origin?.y ?? 0)) * sy) + (origin ? 0 : desktop?.y ?? 0)}</div>
+    <div className="mb-1 flex items-center justify-center gap-2 font-mono text-sm"><span className="h-4 w-4 border" style={{backgroundColor:tint}}/>{tint}</div>
+    {[["Shift","lensShift"],["C","lensCopy"],["P","lensPosition"]].map(([key,name]) => <div key={key} className="flex items-center gap-2">
+      <kbd className="w-10 rounded bg-white/20 text-center font-sans text-xs font-bold">{key}</kbd>{translate("capture:"+name)}
+    </div>)}
+  </div>;
+}

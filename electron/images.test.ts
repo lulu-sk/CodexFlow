@@ -5,8 +5,22 @@ import { pathToFileURL } from "node:url";
 import { app } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { materializeImagePreviewURL, normalizeImageSourceToFilePath, saveFromDataURL } from "./images";
+import { materializeImagePreviewURL, normalizeImageSourceToFilePath, readClipboardAsPNGAndSave, readClipboardPNG, saveFromDataURL, writeClipboardPNG } from "./images";
 import wsl from "./wsl";
+
+// 模拟系统剪贴板，验证异步复制后的图片可以直接贴出。
+vi.mock("electron", async (importOriginal) => {
+  const items: unknown[] = [{ types: ["text/plain"] }];
+  return {
+    ...await importOriginal<typeof import("electron")>(),
+    clipboard: { read: async () => items, write: async (data: unknown[]) => { items.push(...data); } },
+    ClipboardItem: class {
+      constructor(private data: Record<string, Blob>) {}
+      get types() { return Object.keys(this.data); }
+      async getType(type: string) { return this.data[type]; }
+    },
+  };
+});
 
 const cleanupDirs = new Set<string>();
 
@@ -32,6 +46,13 @@ afterEach(async () => {
 });
 
 describe("electron/images", () => {
+  it("剪贴板只有文字时保留原错误，复制图片后可读取原始字节", async () => {
+    expect(await readClipboardAsPNGAndSave()).toEqual({ ok: false, error: "clipboard has no image" });
+    const png = await fs.readFile(await createTempImageFile());
+    await writeClipboardPNG(png);
+    expect(await readClipboardPNG()).toEqual(png);
+  });
+
   it("会把 file URL 规范化为主进程可读取的本地路径", async () => {
     const filePath = await createTempImageFile();
     const fileUrl = pathToFileURL(filePath).toString();

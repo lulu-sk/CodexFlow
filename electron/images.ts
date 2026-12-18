@@ -303,12 +303,19 @@ export async function copyImageToClipboard(args: { localPath?: string; src?: str
   }
 }
 
+/** 贴图与保存附件共用读取逻辑，贴图无需写入磁盘。 */
+export async function readClipboardPNG(): Promise<Buffer | undefined> {
+  const item = (await clipboard.read()).find((entry) => entry.types.includes("image/png"));
+  if (!item) return undefined;
+  const png = await item.getType("image/png");
+  return Buffer.from(await png.arrayBuffer());
+}
+
 export async function readClipboardAsPNGAndSave(opts: SaveOpts = {}) {
   try {
-    const item = (await clipboard.read()).find((entry) => entry.types.includes("image/png"));
-    if (!item) return { ok: false, error: "clipboard has no image" } as const;
-    const png = await item.getType("image/png");
-    return await saveFromBuffer(Buffer.from(await png.arrayBuffer()), { ...opts, ext: "png" });
+    const png = await readClipboardPNG();
+    if (!png) return { ok: false, error: "clipboard has no image" } as const;
+    return await saveFromBuffer(png, { ...opts, ext: "png" });
   } catch (e: any) {
     return { ok: false, error: String(e) } as const;
   }

@@ -7,6 +7,16 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 原生下拉层独立绘制，截图与贴图工具栏在浅色主题下也要有实色底和可读字色。 */
+:is([data-capture-editor], [data-translation]) select {
+  color-scheme: dark;
+  color: #fff;
+}
+:is([data-capture-editor], [data-translation]) select option {
+  background-color: #30333a;
+  color: #fff;
+}
+
 /* 终端容器需撑满可用空间，否则滚动条会在视觉上“悬空” */
 .xterm {
   height: 100%;

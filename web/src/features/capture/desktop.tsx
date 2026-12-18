@@ -1,0 +1,180 @@
+import React, { useLayoutEffect, useRef, useState } from "react";
+import type { Root } from "react-dom/client";
+import type { Box, DesktopFrame, DesktopLayout, DesktopResult } from "../../../../electron/desktop";
+import { Editor } from "./editor";
+import { decodePixels, dimensions, encode, protectedLayers, type Capture } from "./image";
+import { defaultPrivacy, intersect } from "./privacy";
+import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
+
+declare global {
+  interface Window {
+    desktopCapture?: {
+      init(index?: number): Promise<DesktopFrame & { layout: DesktopLayout; edit?: string; count: number }>;
+      clearHistory(): Promise<void>;
+      ready(): Promise<void>;
+      finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number }): Promise<void>;
+      aperture(value?: Box): Promise<void>;
+      strip(): Promise<DesktopFrame>;
+      scroll: boolean;
+    };
+  }
+}
+
+/** 贴入的图片和文字遮挡采样图不能直接序列化，历史中保留无损副本。 */
+function snapshot({ shot, ...edit }: Capture) {
+  return JSON.stringify({ ...edit, shot }, (key,value) => {
+    if (key === "bitmap" && value === shot.bitmap) return;
+    if (!(value instanceof ImageBitmap || value instanceof OffscreenCanvas)) return value;
+    const canvas = document.createElement("canvas");
+    canvas.width=value.width;
+    canvas.height=value.height;
+    canvas.getContext("2d")!.drawImage(value,0,0);
+    return canvas.toDataURL();
+  });
+}
+
+/** 还原编辑对象时，图片只从本次会话保存的内嵌数据读取。 */
+async function restore(edit: string, bitmap: Capture["shot"]["bitmap"]): Promise<Capture> {
+  const state: Capture = JSON.parse(edit);
+  state.shot.bitmap = bitmap;
+  /** 解码历史中的附加图层。 */
+  async function picture(data: unknown) {
+    if (typeof data !== "string" || !data.startsWith("data:image/png;base64,")) throw Error("image");
+    const image = new Image();
+    image.src = data;
+    await image.decode();
+    return createImageBitmap(image);
+  }
+  for (const shape of state.shapes) if (shape.type === "image") shape.bitmap = await picture(shape.bitmap);
+  for (const unit of state.shot.units) if (unit.pattern) {
+    const img = await picture(unit.pattern);
+    unit.pattern = new OffscreenCanvas(img.width,img.height);
+    unit.pattern.getContext("2d")!.drawImage(img,0,0);
+    img.close();
+  }
+  return state;
+}
+
+/** 在独立窗口内切换整屏底图，当前截图和未提交的修改均可返回。 */
+function Desktop({ initial,copyOnly,count,pointer,keepHistory }: { initial: Capture; copyOnly?: boolean; count: number; pointer?: DesktopFrame["pointer"]; keepHistory: boolean }) {
+  const bridge = window.desktopCapture!;
+  const [page,setPage] = useState({ index:0, value:initial, selected:false });
+  const edits = useRef(new Map<number,string>());
+  const [available,setAvailable] = useState(count);
+  useLayoutEffect(() => { void bridge.ready(); }, []);
+  /** 只把最终选区和可安全隐藏标注的底图送到贴图窗口。 */
+  async function finish(state: Capture, blob?: Blob, pin=false, translated=false) {
+    // 长图回看时恢复开始滚动前的整屏画面及原选区。
+    const scroll = state.shot.scrollSource;
+    const source = scroll?.capture ?? state;
+    const edit = keepHistory && source.shot.desktop ? snapshot(source) : undefined;
+    if (!blob) return bridge.finish({ edit,index:page.index });
+    const result: NonNullable<DesktopResult> = { png:new Uint8Array(await blob.arrayBuffer()),pin };
+    if (pin && source.shot.origin) {
+      const { rect } = source;
+      const origin = source.shot.origin;
+      const { sx,sy } = dimensions(source);
+      const { width,height,pad } = dimensions(state);
+      const header = new DataView(result.png.buffer,result.png.byteOffset);
+      const paired=translated && (header.getUint32(16)!==width || header.getUint32(20)!==height);
+      const x = Math.round(rect.x*sx)-pad, y = Math.round(rect.y*sy)-pad;
+      // 长图以滚动起点为锚，超出所在屏时按比例缩小。
+      const monitor = scroll && source.shot.monitors?.find(m => rect.x >= m.x && rect.x < m.x+m.w && rect.y >= m.y && rect.y < m.y+m.h);
+      const bottom = y + Math.round(rect.h*sy)+2*pad;
+      const room = monitor ? scroll?.up ? bottom-monitor.y*sy : (monitor.y+monitor.h)*sy-y : height;
+      const scale = Math.min(1,room/height);
+      const w = Math.max(1,Math.round(width*scale)), h = Math.max(1,Math.round(height*scale));
+      // 拼图尺寸与原选区不同，交给贴图窗口按屏幕适配，避免把两栏压成一栏。
+      if (!paired) result.bounds = { x:origin.x+x,y:origin.y+(scroll?.up ? bottom-h : y),w,h };
+      // 隐藏标注仍须保留所有遮挡和外图，避免复制原图时暴露隐私。
+      const protectedShapes = protectedLayers(state.shapes);
+      if (!translated && protectedShapes.length !== state.shapes.length) result.original = new Uint8Array(await (await encode({ ...state,shapes:protectedShapes })).arrayBuffer());
+    }
+    return bridge.finish({ ...result,edit,index:page.index });
+  }
+  /** 每次只解码要显示的一页，零号页始终是本次按键时冻结的桌面。 */
+  async function browse(delta: number,state: Capture & { selected:boolean }) {
+    const index = page.index+delta;
+    if (index < 0 || index > count) return;
+    edits.current.set(page.index,snapshot(state));
+    const frame = index ? await readFrame(index) : null;
+    const value = await restore(edits.current.get(index) ?? frame!.edit!,frame?.bitmap ?? initial.shot.bitmap);
+    value.native = initial.native;
+    if (page.index) page.value.shot.bitmap.close();
+    for (const s of page.value.shapes) if (s.type === "image") s.bitmap.close();
+    setPage({ index,value,selected:(value as Capture & { selected:boolean }).selected });
+  }
+  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} selectedInitially={page.selected}
+    initialPointer={page.value === initial ? pointer : undefined}
+    onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
+      await bridge.clearHistory(); edits.current.clear(); setAvailable(0);
+    } : undefined}
+    onPin={(blob,state,translated) => finish(state,blob,true,translated)} onConfirm={finish} />;
+}
+
+/** 使用隔离脚本已经画好的冻结帧，避免跨上下文再复制整屏像素。 */
+async function readFrame(index: number) {
+  const frame = await window.desktopCapture!.init(index);
+  const { area,pixels } = frame;
+  if (pixels.length) return { ...frame,bitmap:await decodePixels(pixels,area.w,area.h) };
+  const canvas=document.getElementById("desktop-freeze");
+  if (!(canvas instanceof HTMLCanvasElement) || canvas.width!==area.w || canvas.height!==area.h) throw Error("frame");
+  canvas.remove();
+  canvas.removeAttribute("id");
+  canvas.hidden=false;
+  const bitmap = Object.assign(canvas,{
+    /** 切换历史时及时释放像素。 */
+    close() { canvas.width=canvas.height=1; }
+  });
+  return { ...frame,bitmap };
+}
+
+/** 桌面原图留在临时窗口，应用内的隐私区域从客户区映射到虚拟桌面。 */
+export async function showDesktop(root: Root) {
+  const bridge = window.desktopCapture!;
+  try {
+    // 提前初始化编辑器，但不让空白编辑器进入合成帧。
+    const empty = { x:0,y:0,w:1,h:1 };
+    const blank = await createImageBitmap(new ImageData(1,1));
+    root.render(<div hidden><Editor initial={{ shot:{bitmap:blank,full:empty,regions:[],units:[]},rect:empty,shapes:[],
+      rounded:false,shadow:false,native:true,privacy:defaultPrivacy("input",DEFAULT_CAPTURE) }} feedback={false}
+      onCancel={() => {}} onPin={() => {}} onConfirm={async () => {}} /></div>);
+    const { area,owner,front,regions,displays,layout,bitmap,count,pointer } = await readFrame(0);
+    const full = { x: 0, y: 0, w: innerWidth, h: innerHeight };
+    const sx = full.w / area.w, sy = full.h / area.h;
+    /** 负屏幕坐标先平移再缩放。 */
+    function project(r: Box) {
+      return intersect(full, { x: (r.x-area.x)*sx, y: (r.y-area.y)*sy, w: r.w*sx, h: r.h*sy });
+    }
+    const occluders = regions.slice(0,front).map(project).filter((r): r is Box => !!r);
+    /** 将应用面板映射到实际桌面坐标。 */
+    function panel(r: Box) {
+      const dx = owner.w / layout.full.w, dy = owner.h / layout.full.h;
+      return project({ x: owner.x + r.x*dx, y: owner.y + r.y*dy, w: r.w*dx, h: r.h*dy });
+    }
+    const units = layout.units.flatMap(unit => {
+      const box = panel(unit.box);
+      if (!box) return [];
+      // 其他应用盖住的位置不能按下面的项目或终端行响应点击。
+      let visible = [box];
+      for (const cover of occluders) visible = visible.flatMap(r => {
+        const o = intersect(cover, r);
+        if (!o) return [r];
+        return [ { ...r, h: o.y-r.y }, { ...r, y: o.y+o.h, h: r.y+r.h-o.y-o.h },
+          { ...o, x: r.x, w: o.x-r.x }, { ...o, x: o.x+o.w, w: r.x+r.w-o.x-o.w } ].filter(piece => piece.w>0 && piece.h>0);
+      });
+      return visible.map((piece,index) => ({ ...unit, id: unit.id + ":" + index, box: piece }));
+    });
+    const monitors = displays.flatMap(display => {
+      const box = project(display);
+      return box ? [{ ...box, scaleFactor: display.scaleFactor }] : [];
+    });
+    const shot = { bitmap, units, full, desktop: true, monitors, origin: area,
+      regions: [...occluders, ...(layout.regions ?? []).map(panel), ...regions.slice(front).map(project), ...monitors].filter((r): r is Box => !!r) };
+    root.render(<Desktop count={count} keepHistory={layout.settings.historyLimit > 0} copyOnly={layout.copyOnly} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
+      initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
+      native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);
+  } catch {
+    await bridge.finish();
+  }
+}
