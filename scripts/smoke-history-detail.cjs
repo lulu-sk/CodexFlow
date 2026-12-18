@@ -76,12 +76,22 @@ async function runSmoke() {
   } }]);
   const profile = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-history-ui-"));
   app.setPath("userData", profile);
-  const { HistoryDetailService, readHistoryDetailPreview } = require(path.resolve(process.env.CODEXFLOW_HISTORY_SMOKE_APP || process.cwd(), "dist/electron/history-detail/service.js"));
+  const dist = path.resolve(process.env.CODEXFLOW_HISTORY_SMOKE_APP || process.cwd(), "dist/electron");
+  const { HistoryDetailService, readHistoryDetailPreview } = require(path.join(dist, "history-detail/service.js"));
+  const { snapshotClipboard } = require(path.join(dist, "terminalClipboardPaste.js"));
+  /** 读取新版剪贴板的 PNG 内容，确认复制了完整原图。 */
+  async function clipboardImageSize() {
+    const item = (await clipboard.read()).find(entry => entry.types.includes("image/png"));
+    assert.ok(item, "剪贴板缺少 PNG 图片");
+    const blob = await item.getType("image/png");
+    return require("electron").nativeImage.createFromBuffer(Buffer.from(await blob.arrayBuffer())).getSize();
+  }
   let service; let window; let initialClipboard;
   const timer = setTimeout(() => { console.error("历史界面验证超时"); app.exit(1); }, 180000);
   try {
     await app.whenReady();
-    initialClipboard = { text: clipboard.readText(), html: clipboard.readHTML(), rtf: clipboard.readRTF(), image: clipboard.readImage() };
+    initialClipboard = await snapshotClipboard(clipboard);
+    assert.ok(initialClipboard, "当前剪贴板包含无法恢复的格式，已跳过写入");
     service = new HistoryDetailService();
     const externalSource = process.argv[2];
     const image = await require("sharp")({ create: { width: 1024, height: 768, channels: 3, background: "#f03249" } }).png().toBuffer();
@@ -115,7 +125,7 @@ async function runSmoke() {
     ipcMain.handle("smoke:copyText", (_event, text) => clipboard.writeText(text));
     ipcMain.handle("smoke:copyImage", (event, args) => reply(() => service.copyImage(event.sender.id, [args.src, args.fallbackSrc].filter(Boolean))));
     window = new BrowserWindow({ show: true, focusable: false, skipTaskbar: true, title: "CodexFlow 历史回归验证", width: 1100, height: 800, webPreferences: { preload: path.join(directory, "preload.cjs"), additionalArguments: [`--history-smoke-source=${source}`], backgroundThrottling: false } });
-    window.webContents.on("console-message", (_event, level, message) => { if (level >= 2) console.error("renderer:", message.slice(0, 350)); });
+    window.webContents.on("console-message", ({ level, message }) => { if (level === "warning" || level === "error") console.error("renderer:", message.slice(0, 350)); });
     window.webContents.on("render-process-gone", (_event, details) => { throw new Error(`详情界面进程退出 ${details.reason}`); });
     await window.loadFile(path.join(directory, "index.html"));
     /** 有界轮询真实浏览器状态，超时返回明确错误。 */
@@ -173,7 +183,7 @@ async function runSmoke() {
       await waitFor(`document.querySelector('button[aria-label="Next user input"]') && !document.querySelector('button[title^="下一个 (F3"]')`);
       await window.webContents.executeJavaScript(`document.querySelector('button[aria-label="Next user input"]').click()`);
       await waitFor("document.querySelector('[data-history-message-key].ring-2')?.textContent.includes('最后输入')");
-      await window.webContents.executeJavaScript(`document.querySelector('button[aria-label="Show history beside the terminal"]').click()`);
+      await window.webContents.executeJavaScript(`document.querySelector('button[aria-label="Show history in split view"]').click()`);
       await waitFor(`document.querySelector('button[aria-label="Show history full screen"]')`);
       await window.webContents.executeJavaScript(`document.querySelector('button[aria-label="Show history full screen"]').click()`);
       console.log('真实界面搜索上一处/下一处、类型筛选、用户输入导航和布局切换通过');
@@ -183,7 +193,7 @@ async function runSmoke() {
       await waitFor("document.querySelector('[data-cf-dialog-content] img')?.naturalWidth===1024");
       await window.webContents.executeJavaScript("Array.from(document.querySelectorAll('[role=toolbar] button')).find(button=>button.textContent==='Copy Image').click()");
       await waitFor("document.querySelector('[data-cf-dialog-content] [role=status]')?.textContent.includes('Copied')");
-      assert.deepEqual(clipboard.readImage().getSize(), { width: 1024, height: 768 });
+      assert.deepEqual(await clipboardImageSize(), { width: 1024, height: 768 });
       await window.webContents.executeJavaScript("new Promise(resolve => setTimeout(resolve, 500))");
       fs.writeFileSync(path.join(directory, "image-actions.png"), (await window.webContents.capturePage()).toPNG());
       assert.ok(await window.webContents.executeJavaScript(`(() => { const image=document.querySelector('[data-cf-dialog-content] img'); const event=new WheelEvent('wheel',{deltaY:-100,bubbles:true,cancelable:true,clientX:400,clientY:350}); image.parentElement.parentElement.dispatchEvent(event); const viewport=document.querySelector('.cf-scroll-area'); viewport.dispatchEvent(new WheelEvent('wheel',{deltaY:-1,bubbles:true})); viewport.scrollTop=0; viewport.dispatchEvent(new Event('scroll')); return event.defaultPrevented; })()`));
@@ -227,7 +237,7 @@ async function runSmoke() {
       })()`);
       assert.deepEqual(variants, expected);
       await service.copyImage(window.webContents.id, [src]);
-      assert.deepEqual(clipboard.readImage().getSize(), { width: expected[2][0], height: expected[2][1] });
+      assert.deepEqual(await clipboardImageSize(), { width: expected[2][0], height: expected[2][1] });
     };
     await checkVariants(pairedURL, [[160, 80], [512, 256], [512, 256]]);
     const replacement = await require("sharp")({ create: { width: 240, height: 300, channels: 3, background: "#2277ff" } }).png().toBuffer();
@@ -247,7 +257,7 @@ async function runSmoke() {
     const dimensions = await window.webContents.executeJavaScript(`(async () => { const results=[]; for(const size of ['thumb','preview','original']) { const r=await fetch(${JSON.stringify(url)}+'?size='+size); if(!r.ok) throw new Error(await r.text()); const b=await createImageBitmap(new Blob([await r.arrayBuffer()], { type:r.headers.get('Content-Type') })); results.push([size,b.width,b.height]); b.close(); } return results; })()`);
     assert.deepEqual(dimensions, [["thumb", 160, 120], ["preview", 1024, 768], ["original", 1024, 768]]);
     await service.copyImage(window.webContents.id, [url]);
-    assert.deepEqual(clipboard.readImage().getSize(), { width: 1024, height: 768 });
+    assert.deepEqual(await clipboardImageSize(), { width: 1024, height: 768 });
     const received = await service.image(snapshot.token, new URL(url).pathname.slice(1), "original");
     assert.deepEqual(fs.readFileSync(received.path), image);
     received.release();
@@ -256,7 +266,8 @@ async function runSmoke() {
     }
     assert.equal(fs.existsSync(received.path), false);
     await service.output(window.webContents.id, { token: snapshot.token, action: "copy", filter: snapshot.types, header: "smoke-header" });
-    assert.ok(clipboard.readText().includes("smoke正文 0")); assert.ok(clipboard.readText().includes("smoke末尾正文"));
+    const copiedText = await clipboard.readText();
+    assert.ok(copiedText.includes("smoke正文 0")); assert.ok(copiedText.includes("smoke末尾正文"));
     console.log("图片协议三级尺寸、隔离复制原图、完整文本复制通过");
     console.log(JSON.stringify({beforeRecoveryProcesses:app.getAppMetrics().map(metric=>({type:metric.type,workingSetKiB:metric.memory.workingSetSize,peakKiB:metric.memory.peakWorkingSetSize}))}));
     const originalReader = service.reader.child;
@@ -272,7 +283,8 @@ async function runSmoke() {
     console.log(JSON.stringify({ processes: app.getAppMetrics().map(metric => ({ type: metric.type, workingSetKiB: metric.memory.workingSetSize, peakKiB: metric.memory.peakWorkingSetSize })) }));
   } finally {
     clearTimeout(timer);
-    if (initialClipboard) clipboard.write(initialClipboard);
+    if (initialClipboard?.length) await clipboard.write(initialClipboard);
+    else if (initialClipboard) await clipboard.clear();
     if (window && !window.isDestroyed()) window.destroy();
     service?.stop();
     try { fs.rmSync(profile, { recursive: true, force: true }); } catch {}

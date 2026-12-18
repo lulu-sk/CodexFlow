@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { createInterface } from "node:readline";
 import * as pty from "node-pty";
-import type { WslConptyHostCommand, WslConptyHostEvent } from "./wslConptyProtocol";
+import { forwardTerminalOutput, type WslConptyHostCommand, type WslConptyHostEvent } from "./wslConptyProtocol";
 
 let terminal: pty.IPty | undefined;
 let started = false;
@@ -24,7 +24,7 @@ function dispatch(command: WslConptyHostCommand): void {
       options.useConptyDll = false;
       terminal = pty.spawn(command.file, command.args, options);
     }
-    terminal.onData(data => send({ type: "data", data }));
+    forwardTerminalOutput(terminal, send);
     terminal.onExit(event => send({ type: "exit", ...event }));
     send({
       type: "ready", pid: terminal.pid, process: terminal.process, cols: terminal.cols, rows: terminal.rows,

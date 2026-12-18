@@ -6,7 +6,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { URL } from "node:url";
-import { nativeImage, clipboard, app } from "electron";
+import { nativeImage, clipboard, ClipboardItem, app } from "electron";
 import wsl from "./wsl";
 import { resolveGeminiImageDirWinPath, type GeminiRuntimeEnv } from "./gemini/projectTemp";
 
@@ -185,8 +185,14 @@ export async function saveFromDataURL(dataURL: string, opts: SaveOpts & { mimeHi
   }
 }
 
-export function clipboardHasImage(): boolean {
-  try { return !clipboard.readImage().isEmpty(); } catch { return false; }
+/** 仅检查图片格式，避免为查询状态解码整张图片。 */
+export async function clipboardHasImage(): Promise<boolean> {
+  try { return await clipboard.has("image/png"); } catch { return false; }
+}
+
+/** 统一使用 PNG 写入系统剪贴板。 */
+export async function writeClipboardPNG(png: Buffer): Promise<void> {
+  await clipboard.write([new ClipboardItem({ "image/png": new Blob([new Uint8Array(png)], { type: "image/png" }) })]);
 }
 
 /**
@@ -290,7 +296,7 @@ export async function copyImageToClipboard(args: { localPath?: string; src?: str
   try {
     const image = createNativeImageFromSources(args);
     if (!image || image.isEmpty()) return { ok: false, error: "image source unavailable" };
-    clipboard.writeImage(image);
+    await writeClipboardPNG(image.toPNG());
     return { ok: true };
   } catch (e: any) {
     return { ok: false, error: String(e) };
@@ -299,11 +305,10 @@ export async function copyImageToClipboard(args: { localPath?: string; src?: str
 
 export async function readClipboardAsPNGAndSave(opts: SaveOpts = {}) {
   try {
-    const img = clipboard.readImage();
-    if (!img || img.isEmpty()) return { ok: false, error: "clipboard has no image" } as const;
-    // 统一为 PNG 存储（通用、无损）
-    const png = img.toPNG();
-    return await saveFromBuffer(Buffer.isBuffer(png) ? png : Buffer.from(png), { ...opts, ext: "png" });
+    const item = (await clipboard.read()).find((entry) => entry.types.includes("image/png"));
+    if (!item) return { ok: false, error: "clipboard has no image" } as const;
+    const png = await item.getType("image/png");
+    return await saveFromBuffer(Buffer.from(await png.arrayBuffer()), { ...opts, ext: "png" });
   } catch (e: any) {
     return { ok: false, error: String(e) } as const;
   }

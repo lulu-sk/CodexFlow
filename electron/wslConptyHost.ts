@@ -2,9 +2,10 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { WslConptyPty } from "./wslConpty.js";
-import type {
-  WslConptyHostCommand,
-  WslConptyHostEvent,
+import {
+  forwardTerminalOutput,
+  type WslConptyHostCommand,
+  type WslConptyHostEvent,
 } from "./wslConptyProtocol.js";
 
 type UtilityParentPort = {
@@ -47,7 +48,7 @@ function initializeTerminal(command: Extract<WslConptyHostCommand, { type: "init
       onDiagnostic: (message) => postEvent({ type: "diagnostic", message }),
     });
     terminal = created;
-    created.onData((data) => postEvent({ type: "data", data }));
+    forwardTerminalOutput(created, postEvent);
     created.onExit((event) => {
       postEvent({
         type: "exit",

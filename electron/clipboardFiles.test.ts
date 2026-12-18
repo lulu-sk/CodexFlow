@@ -10,9 +10,9 @@ vi.mock("node:child_process", () => ({ execFile }));
 beforeEach(() => { execFile.mockReset(); });
 
 it("普通文本和虚拟附件不启动 Windows 文件读取进程", async () => {
-  const clipboard = { availableFormats: () => ["text/plain"], has: vi.fn().mockReturnValue(false) };
+  const clipboard = { has: vi.fn().mockResolvedValue(false) };
   await expect(readWindowsClipboardFiles(clipboard, "powershell.exe")).resolves.toEqual({ ok: true, paths: [] });
-  clipboard.has.mockImplementation((format) => format === "FileGroupDescriptorW");
+  clipboard.has.mockImplementation(async (format) => format === 'electron application/osclipboard;format="FileGroupDescriptorW"');
   await expect(readWindowsClipboardFiles(clipboard, "powershell.exe")).resolves.toEqual({ ok: false, error: "unavailable" });
   expect(execFile).not.toHaveBeenCalled();
 });
@@ -23,6 +23,6 @@ it.each([
   [["relative.mp4"], { ok: false, error: "read-failed" }],
 ])("解析 Windows 文件列表 %j", async (paths, expected) => {
   execFile.mockImplementation((_binary, _args, _options, callback) => callback(null, JSON.stringify(paths)));
-  const clipboard = { availableFormats: () => ["text/uri-list"], has: () => false };
+  const clipboard = { has: async (type: string) => type === "text/uri-list" };
   await expect(readWindowsClipboardFiles(clipboard, "powershell.exe")).resolves.toEqual(expected);
 });

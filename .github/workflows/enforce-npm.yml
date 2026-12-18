@@ -29,7 +29,7 @@ jobs:
       - name: Check package.json scripts only use npm
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '24'
         # 以 Node 校验 scripts 中是否引用 yarn/pnpm 命令
       - name: Validate scripts
         run: |

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
-const { contextBridge, ipcRenderer } = require('electron');
+const { contextBridge, ipcRenderer, webUtils } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
@@ -980,6 +980,8 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , utils: {
+    /** 只解析用户拖入或粘贴的本地文件，内存文件返回空串。 */
+    getPathForFile: (file: File): string => webUtils.getPathForFile(file),
     /**
      * 中文说明：普通调试日志。
      * - 受 `global.diagLog` 控制；

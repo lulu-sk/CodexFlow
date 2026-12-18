@@ -14,18 +14,19 @@ const FILE_DROP_COMMAND = [
 ].join("; ");
 
 /** 这些附件由来源应用按需提供内容，只有文件描述而没有可引用的路径。 */
-export function hasVirtualClipboardFiles(clipboard: Pick<Clipboard, "has">): boolean {
-  return clipboard.has("FileGroupDescriptorW") || clipboard.has("FileGroupDescriptor");
+export async function hasVirtualClipboardFiles(clipboard: Pick<Clipboard, "has">): Promise<boolean> {
+  return await clipboard.has('electron application/osclipboard;format="FileGroupDescriptorW"')
+    || await clipboard.has('electron application/osclipboard;format="FileGroupDescriptor"');
 }
 
 /** 使用 Windows 文件剪贴板读取原始路径，普通文本与截图无需启动子进程。 */
 export async function readWindowsClipboardFiles(
-  clipboard: Pick<Clipboard, "availableFormats" | "has">,
+  clipboard: Pick<Clipboard, "has">,
   powershell: string,
 ): Promise<ClipboardFilesResult> {
   try {
-    if (!clipboard.availableFormats().includes("text/uri-list")) {
-      if (hasVirtualClipboardFiles(clipboard))
+    if (!await clipboard.has("text/uri-list")) {
+      if (await hasVirtualClipboardFiles(clipboard))
         return { ok: false, error: "unavailable" };
       return { ok: true, paths: [] };
     }

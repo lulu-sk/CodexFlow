@@ -265,6 +265,7 @@ export class IsolatedWslConptyPty implements IPty {
         this.resolveInitialization();
         break;
       case "data":
+        if (event.pid && !this.currentPid) this.currentPid = event.pid;
         this.emitData(event.data);
         break;
       case "exit":

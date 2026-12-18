@@ -37,7 +37,7 @@ export function extractWinPathsFromDataTransfer(dt: DataTransfer | null, include
     // 1) FileList（最可靠）
     const files = Array.from(dt.files || []);
     for (const f of files) {
-      const p = (f as File & { path?: string }).path || (includePlainText ? f.webkitRelativePath : "");
+      const p = window.host?.utils?.getPathForFile?.(f) || (includePlainText ? f.webkitRelativePath : "");
       if (p && typeof p === "string") out.push(p);
     }
   } catch {}
