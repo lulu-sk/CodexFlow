@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useEffect, useId, useRef, useState } from "react";
-import { Check, Copy, createLucideIcon, Inbox, Paperclip, Trash2 } from "lucide-react";
+import { ArrowDownToLine, Check, Copy, createLucideIcon, Inbox, Paperclip, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { isAbsoluteWindowsPath, isImageChip, resolveChipWindowsFullPath, toWindowsFilePreviewUrl, type PathChipsInputProps, type PathChipsValueState } from "@/components/ui/path-chips-input";
 import { copyPrompt } from "@/lib/clipboard";
+import { cn } from "@/lib/utils";
 import { confirmAction } from "@/lib/message-dialog";
 import { projectPathKey } from "@/lib/project-identity";
 import type { SavedInput } from "@/lib/renderer-draft-recovery";
@@ -42,7 +43,16 @@ export function resolveDraftChips(item: SavedInput, project?: { winPath?: string
   });
 }
 
-/** 同一个入口保存或取回，右键可在编辑时直接打开列表。 */
+const primaryButtonClass = "rounded-md bg-[var(--cf-accent)] px-3 py-1 text-xs font-medium text-white hover:bg-[var(--cf-accent-hover)] focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] focus-visible:ring-offset-1";
+
+/** 附件名单行展示。 */
+function DraftFiles({ files }: { files: string }) {
+  return <span className="mt-1 flex items-center gap-1 text-xs leading-5 text-[var(--cf-text-secondary)]" title={files}>
+    <Paperclip className="h-3 w-3 shrink-0" /><span className="truncate">{files}</span>
+  </span>;
+}
+
+/** 打开暂存列表，预览并取回草稿。 */
 function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
   getReferenceDisplay?: PathChipsInputProps["getReferenceDisplay"];
   saved: SavedInput[];
@@ -54,6 +64,7 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
   const id = useId();
   const panel = useRef<HTMLDivElement>(null);
   const [open, setOpen] = useState(false);
+  const [activeId, setActiveId] = useState<string>();
   useEffect(() => {
     const popup = panel.current;
     if (!popup) return;
@@ -64,28 +75,67 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
   }, []);
 
   /** 根据按钮上下的可用空间定位列表。 */
-  function showList(trigger: HTMLButtonElement) {
+  function showList(trigger: HTMLElement) {
     const popup = panel.current;
     if (!popup) return;
     const rect = trigger.getBoundingClientRect();
     const below = window.innerHeight - rect.bottom;
     const above = rect.top > below;
-    popup.style.right = Math.max(8, window.innerWidth - rect.right) + "px";
+    const width = saved.length ? 640 : 440;
+    popup.style.right = Math.max(8, Math.min(window.innerWidth - rect.right, window.innerWidth - width - 8)) + "px";
     popup.style.top = above ? "auto" : (rect.bottom + 6) + "px";
     popup.style.bottom = above ? (window.innerHeight - rect.top + 6) + "px" : "auto";
     popup.style.maxHeight = Math.max(80, Math.max(rect.top, below) - 16) + "px";
+    setActiveId(undefined);
     popup.showPopover();
     setOpen(true);
   }
 
+  /** 汇总暂存的图片、附件名和来源时间。 */
+  function describe(item: SavedInput) {
+    const image = resolveDraftChips(item, project).find(isImageChip);
+    // 来源目录缺失时仅预览绝对路径，避免误读当前项目的同名文件。
+    const source = item.projectPath ? project : null;
+    const path = image && resolveChipWindowsFullPath(image, source?.winPath, source?.wslPath);
+    const preview = path && isAbsoluteWindowsPath(path) ? toWindowsFilePreviewUrl(path) : "";
+    const files = item.chips.map((chip) => {
+      const ref = chip.reference;
+      return (ref && getReferenceDisplay?.(ref).label) || ref?.title || chip.fileName || chip.winPath || chip.wslPath || chip.rulePath;
+    }).join(" · ");
+    const time = new Date(item.savedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" });
+    return { preview, files, meta: (item.tabName ? item.tabName + " · " : "") + time };
+  }
+
+  /** 原生浮层位于应用提示框之上，先收起才能看到失败原因。 */
+  function take(item: SavedInput) {
+    panel.current?.hidePopover();
+    onDraft({ type: "take", item });
+  }
+
+  /** 删除按钮，确认后才真正删除。 */
+  function discardButton(item: SavedInput, files: string) {
+    return <button type="button" className="rounded p-1.5 text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-red)]"
+      aria-label={t("discardDraft")} title={t("discardDraft")} onClick={async () => {
+        panel.current?.hidePopover();
+        const preview = item.draft.trim() || files;
+        if (await confirmAction({
+          title: t("discardDraftConfirm"),
+          message: preview.length > 120 ? preview.slice(0, 120) + "…" : preview,
+          confirmLabel: t("common:delete"),
+        })) onDraft({ type: "delete", item });
+      }}><Trash2 className="h-3.5 w-3.5" /></button>;
+  }
+
+  const active = saved.find((item) => item.id === activeId) || saved[0];
+  const detail = open && active ? describe(active) : null;
+
   return <>
-    <button type="button" className={promptActionClass} aria-haspopup="dialog" aria-expanded={open}
-      aria-description={saved.length ? t("hasSavedDrafts") : undefined}
-      {...{ popovertarget: id }} aria-keyshortcuts="Alt+ArrowDown" title={hasInput ? t("storeDraftHint") : t("viewDrafts")}
+    <button type="button" {...{ popovertarget: id }} aria-haspopup="dialog" aria-expanded={open}
+      aria-description={saved.length ? t("hasSavedDrafts") : undefined} aria-keyshortcuts="Alt+ArrowDown"
+      className={cn(promptActionClass, "enabled:hover:bg-transparent")} title={t("viewDrafts")}
       onClick={(event) => {
         event.preventDefault();
         if (open) panel.current?.hidePopover();
-        else if (hasInput) onDraft({ type: "store" });
         else showList(event.currentTarget);
       }}
       onContextMenu={(event) => {
@@ -101,50 +151,40 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
       {t("savedDrafts")}
     </button>
     <div ref={panel} id={id} {...{ popover: "auto" }} role="dialog" aria-label={t("savedDrafts")}
-      className="fixed inset-auto m-0 w-[min(340px,calc(100vw-16px))] overflow-y-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-1.5 text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg">
-      {open && (saved.length ? <>
-        <div className="px-2 py-1.5 text-xs text-[var(--cf-text-secondary)]">{hasInput ? t("appendDraftHint") : t("savedDraftsHint")}</div>
-        <div className="max-h-[45vh] overflow-y-auto overscroll-contain">
-          {saved.map((item, index) => {
-            const image = resolveDraftChips(item, project).find(isImageChip);
-            // 来源目录缺失时仅预览绝对路径，避免误读当前项目的同名文件。
-            const source = item.projectPath ? project : null;
-            const path = image && resolveChipWindowsFullPath(image, source?.winPath, source?.wslPath);
-            const preview = path && isAbsoluteWindowsPath(path) && toWindowsFilePreviewUrl(path);
-            const files = item.chips.map((chip) => {
-              const ref = chip.reference;
-              return (ref && getReferenceDisplay?.(ref).label) || ref?.title || chip.fileName || chip.winPath || chip.wslPath || chip.rulePath;
-            }).join(" · ");
-            return <div key={item.id} className="group flex items-center rounded-apple-sm hover:bg-[var(--cf-surface-hover)] focus-within:bg-[var(--cf-surface-hover)]">
-              <button type="button" autoFocus={index === 0} className="flex min-w-0 flex-1 items-center gap-2 rounded-apple-sm p-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)]"
-                onClick={() => {
-                  // 原生浮层位于应用提示框之上，先收起才能看到失败原因。
-                  panel.current?.hidePopover();
-                  onDraft({ type: "take", item });
-                }}>
-                {preview && <img alt="" src={preview} loading="lazy" className="h-11 w-11 shrink-0 rounded-md object-cover" onError={(event) => { event.currentTarget.hidden = true; }} />}
-                <span className="min-w-0">
-                  {item.draft && <span className="line-clamp-2 whitespace-pre-wrap break-all text-sm leading-5">{item.draft}</span>}
-                  {files && <span className="flex items-center gap-1 text-xs leading-5" title={files}>
-                    <Paperclip className="h-3 w-3 shrink-0" /><span className="truncate">{files}</span>
-                  </span>}
-                  <span className="block truncate text-[11px] leading-5 text-[var(--cf-text-secondary)]">
-                    {item.tabName && item.tabName + " · "}{new Date(item.savedAt).toLocaleString(undefined, { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit" })}
-                  </span>
-                </span>
-              </button>
-              <button type="button" className="mr-1 rounded p-1.5 text-[var(--cf-text-secondary)] opacity-0 hover:text-[var(--cf-red)] group-hover:opacity-100 group-focus-within:opacity-100"
-                aria-label={t("discardDraft")} title={t("discardDraft")} onClick={async () => {
-                  panel.current?.hidePopover();
-                  const preview = item.draft.trim() || files;
-                  if (await confirmAction({
-                    title: t("discardDraftConfirm"),
-                    message: preview.length > 120 ? preview.slice(0, 120) + "…" : preview,
-                    confirmLabel: t("common:delete"),
-                  })) onDraft({ type: "delete", item });
-                }}><Trash2 className="h-3.5 w-3.5" /></button>
-            </div>;
-          })}
+      className={cn("fixed inset-auto m-0 overflow-y-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-1.5 text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg",
+        saved.length ? "w-[min(640px,calc(100vw-16px))]" : "w-[min(440px,calc(100vw-16px))]")}>
+      {open && (detail ? <>
+        <p className="px-2 py-1.5 text-xs text-[var(--cf-text-secondary)]">{t(hasInput ? "appendDraftHint" : "savedDraftsHint")}</p>
+        <div className="grid h-[min(52vh,440px)] grid-cols-[min(34%,210px)_minmax(0,1fr)] gap-1.5">
+          <div className="overflow-y-auto overscroll-contain" onKeyDown={(event) => {
+            if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
+            event.preventDefault();
+            const row = event.target as HTMLElement;
+            const next = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
+            if (next instanceof HTMLButtonElement) next.focus();
+          }}>
+            {saved.map((item, index) => {
+              const info = item === active ? detail : describe(item);
+              return <button key={item.id} type="button" autoFocus={index === 0} aria-current={item === active}
+                onMouseEnter={() => setActiveId(item.id)} onFocus={() => setActiveId(item.id)} onClick={() => take(item)}
+                className={cn("block w-full rounded-apple-sm px-2.5 py-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)]", item === active && "bg-[var(--cf-accent-light)]")}>
+                <span className="line-clamp-2 break-words text-[13px] leading-5">{item.draft || info.files}</span>
+                <span className="mt-0.5 block truncate text-[11px] leading-4 text-[var(--cf-text-secondary)]">{info.meta}</span>
+              </button>;
+            })}
+          </div>
+          <div className="flex min-h-0 flex-col rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)]">
+            <div key={active.id} className="min-h-0 flex-1 select-text overflow-y-auto overscroll-contain p-3">
+              <div className="mb-2 truncate text-[11px] leading-4 text-[var(--cf-text-secondary)]">{detail.meta}</div>
+              {detail.preview && <img alt="" src={detail.preview} loading="lazy" className="mb-2 max-h-40 max-w-full rounded-md object-contain" onError={(event) => { event.currentTarget.hidden = true; }} />}
+              {active.draft && <p className="whitespace-pre-wrap break-words text-[13px] leading-[1.7]">{active.draft}</p>}
+              {detail.files && <DraftFiles files={detail.files} />}
+            </div>
+            <div className="flex items-center justify-end gap-1.5 border-t border-[var(--cf-border)] p-2">
+              {discardButton(active, detail.files)}
+              <button type="button" className={primaryButtonClass} onClick={() => take(active)}>{t(hasInput ? "appendDraft" : "takeDraft")}</button>
+            </div>
+          </div>
         </div>
       </> : <div className="flex flex-col items-center gap-1.5 px-5 py-5 text-center">
         <Inbox className="h-6 w-6 text-[var(--cf-text-secondary)]" />
@@ -180,11 +220,19 @@ export function PromptActions({ draft, chips, project, saved, onDraft, getRefere
   }
 
   return <div className="ml-auto flex shrink-0 items-center gap-1">
-    <button type="button" className={promptActionClass} disabled={!draft && !chips.length}
+    <button type="button" disabled={!hasInput} className={cn(promptActionClass, "disabled:pointer-events-none")}
       title={chips.length ? t("terminal:copyPromptHint") : undefined} onClick={copyAll}>
       {feedback === "copied" ? <Check className="h-3 w-3" /> : <Copy className="h-3 w-3" />}
       <span aria-live="polite">{feedback === "copied" ? t("terminal:promptCopied") : feedback === "copyFailed" ? t("terminal:promptCopyFailed") : t("terminal:copyPrompt")}</span>
     </button>
-    {saved && onDraft && <DraftBox saved={saved} hasInput={hasInput} onDraft={onDraft} project={project} getReferenceDisplay={getReferenceDisplay} />}
+    {saved && onDraft && <div role="group" aria-label={t("savedDrafts")} className="inline-flex items-center">
+      <button type="button" disabled={!hasInput} aria-label={t("storeDraft")} title={t("storeDraftHint")}
+        className={cn(promptActionClass, "disabled:pointer-events-none enabled:hover:bg-transparent enabled:hover:text-[var(--cf-accent)]")}
+        onClick={() => onDraft({ type: "store" })}>
+        <ArrowDownToLine className="h-3.5 w-3.5" aria-hidden="true" />
+      </button>
+      <span className="h-3 w-px bg-[var(--cf-border)]" />
+      <DraftBox saved={saved} hasInput={hasInput} onDraft={onDraft} project={project} getReferenceDisplay={getReferenceDisplay} />
+    </div>}
   </div>;
 }
