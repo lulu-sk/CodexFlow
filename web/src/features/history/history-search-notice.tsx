@@ -21,7 +21,10 @@ export function HistorySearchNotice({ summarySearching, summaryPending, bodyStat
 
   return <>
     {bodyIndexing && bodyProgress ? (
-      <div>{t("searchContentProgress", bodyProgress)}</div>
+      <div>{bodyProgress.initial
+        ? t("searchContentProgress", bodyProgress)
+        : t(bodyProgress.upgrading ? "searchContentUpgrading" : "searchContentUpdating",
+          { remaining: bodyProgress.total - bodyProgress.processed })}</div>
     ) : loadingKey ? <div>{t(loadingKey)}</div> : null}
     {bodyWarning ? <div>{t(`searchContentStatus.${bodyStatus}`)}</div> : null}
   </>;

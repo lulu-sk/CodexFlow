@@ -292,6 +292,7 @@ import {
 const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
 const MESSAGE_SEND_SHORTCUT_STORAGE_KEY = "codexflow.messageSendShortcut";
 const HISTORY_DETAIL_LAYOUT_STORAGE_KEY = "codexflow.historyDetailLayout.v1";
+const HISTORY_CONTENT_SEARCH_KEY = "codexflow.historyContentSearch.v1";
 import {
   addSavedInput,
   clearRendererDraftRecovery,
@@ -6312,7 +6313,13 @@ export default function CodexFlowManagerUI() {
   }, [acknowledgeAgentTurnFailure, revealProjectRowInSidebar, selectedProjectId, setActiveTab, setCenterMode, setSelectedHistoryDir, setSelectedHistoryId, setSelectedProjectId]);
 
   const [historyQuery, setHistoryQuery] = useState("");
-  const [historyContentSearch, setHistoryContentSearch] = useState(false);
+  const [historyContentSearch, setHistoryContentSearch] = useState(() => {
+    try { return localStorage.getItem(HISTORY_CONTENT_SEARCH_KEY) === "true"; } catch { return false; }
+  });
+  useEffect(() => {
+    try { localStorage.setItem(HISTORY_CONTENT_SEARCH_KEY, String(historyContentSearch)); } catch {}
+    void window.host?.history?.setBodySearchEnabled?.(historyContentSearch).catch(() => {});
+  }, [historyContentSearch]);
   const [historySearchRevision, setHistorySearchRevision] = useState(0);
   const [historyRemovalRevision, setHistoryRemovalRevision] = useState(0);
   const [historyDetailSearchRequest, setHistoryDetailSearchRequest] = useState<{ sessionId: string; query: string } | null>(null);
@@ -7143,7 +7150,7 @@ export default function CodexFlowManagerUI() {
     }, 800);
   }, []);
 
-  /** 摘要与正文独立展示；正文建索引时，面板可见才继续请求下一批。 */
+  /** 摘要与正文独立查询，只有可见的正文搜索订阅后台更新。 */
   const scheduleHistorySearch = useCallback((
     contentSearch: boolean,
     apply: (result: HistorySearchResult) => void,
@@ -7152,8 +7159,12 @@ export default function CodexFlowManagerUI() {
     const revision = historyRemovalRevisionRef.current;
     const key = contentSearch ? historyBodySearchKey : historySearchKey;
     let cancelled = false;
+    let running = false;
+    let refresh = false;
     /** 查询当前范围，并将已完成的批次立即显示出来。 */
     const search = async () => {
+      running = true;
+      refresh = false;
       const files = contentSearch ? new Map<string, string>() : null;
       if (files) historyBodyFilesRef.current = files;
       try {
@@ -7176,16 +7187,24 @@ export default function CodexFlowManagerUI() {
         apply({ key, bodyStatus: result.bodyStatus, bodyProgress: result.bodyProgress,
           summaryPending: result.summaryPending, searchLimited: result.searchLimited,
           sessions });
-        if (contentSearch && result.bodyStatus === "indexing") timer = window.setTimeout(search, 300);
       } catch {
         if (!cancelled && revision === historyRemovalRevisionRef.current)
           apply({ key, sessions: [], ...(contentSearch ? { bodyStatus: "unavailable" } : { error: true }) });
       } finally {
         if (files && historyBodyFilesRef.current === files) historyBodyFilesRef.current = null;
+        running = false;
+        if (refresh && !cancelled) timer = window.setTimeout(search, 0);
       }
     };
-    let timer = window.setTimeout(search, 220);
-    return () => { cancelled = true; window.clearTimeout(timer); };
+    let timer = window.setTimeout(search, 90);
+    const unsubscribe = contentSearch ? window.host?.history?.onBodyIndexUpdated?.(() => {
+      if (running) refresh = true;
+      else {
+        window.clearTimeout(timer);
+        timer = window.setTimeout(search, 0);
+      }
+    }) : undefined;
+    return () => { cancelled = true; window.clearTimeout(timer); unsubscribe?.(); };
   }, [historySearchText, historySearchKey, historyBodySearchKey, mapHistoryListItemToSession]);
 
   useEffect(() => {
@@ -7203,11 +7222,6 @@ export default function CodexFlowManagerUI() {
     }
     return scheduleHistorySearch(true, setHistoryBodySearchResult);
   }, [historyBodySearchActive, historySearchRevision, scheduleHistorySearch]);
-
-  useEffect(() => {
-    if (!historyBodySearchActive) return;
-    return () => { void window.host.history.cancelBodySearch?.().catch(() => undefined); };
-  }, [historyBodySearchActive]);
 
   /**
    * 解析终端标签的项目、引擎与线程信息，生成可用于校验预取缓存的稳定上下文。

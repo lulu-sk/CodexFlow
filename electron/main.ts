@@ -63,7 +63,10 @@ import { parseCodexRolloutFileName } from "./codexRollout";
 import { createHistoryFavoriteMatcher, listHistoryFavorites, setHistoryFavorite } from "./historyFavorites";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "./agentSessions/shared/sessionSearch";
 import { compareHistoryPageCursors, findHistoryPageStart, getHistoryPageCursor, type HistoryPageCursor } from "./agentSessions/shared/sessionPagination";
-import { searchHistoryBodies, stopHistoryBodySearch } from "./historySessionSearch";
+import { searchHistoryBodies, stopHistoryBodySearch, type SessionSearchSource } from "./historySessionSearch";
+import { HistoryBodyIndexer } from "./historyBodyIndexer";
+import { canReconcileHistoryPath, setHistoryBodyIndexListener } from "./indexer";
+import { safeWindowSend } from "./ipcSafe";
 import {
   buildCodexRelationDeletePlan,
   codexSessionPathKey,
@@ -4956,7 +4959,43 @@ const historyCustomTitles = createHistoryCustomTitleStore(path.join(app.getPath(
 const historyBodyIndexPath = path.join(app.getPath("userData"), "history-body-index-v1.sqlite");
 let historyBodySearchRevision = 0;
 let historyBodySearchPauseCount = 0;
-app.on("will-quit", () => { void stopHistoryBodySearch(); });
+let historyBodyIndexer: HistoryBodyIndexer | undefined;
+let historyBodyRefresh: NodeJS.Timeout | undefined;
+let historyBodyStopping = Promise.resolve();
+let historyBodyEnabled = false;
+
+/** 查询和写入都遵守同一套共享路径访问规则。 */
+function historyBodySource({ providerId, filePath }: SessionSearchSource): SessionSearchSource {
+  return { providerId, filePath, revision: getIndexedHistoryBodyRevision(filePath),
+    ...(!canReconcileHistoryPath(providerId, filePath) && { offline: true }) };
+}
+
+/** 订阅全部已发现的会话，搜索范围只影响展示和优先级。 */
+function startHistoryBodyIndex(): void {
+  if (!historyBodyEnabled || historyBodySearchPauseCount || historyBodyIndexer) return;
+  const indexer = historyBodyIndexer = new HistoryBodyIndexer(historyBodyIndexPath,
+    () => safeWindowSend(mainWindow, "history:body:updated", null), canReconcileHistoryPath);
+  /** 合并连续写入的摘要，避免每条通知都重新整理列表。 */
+  const refresh = () => {
+    historyBodyRefresh = undefined;
+    if (historyBodyIndexer === indexer) indexer.update(getIndexedSummaries().map(historyBodySource), isHistoryInitialSweepComplete());
+  };
+  setHistoryBodyIndexListener(() => { historyBodyRefresh ??= setTimeout(refresh, 1500).unref(); });
+  refresh();
+}
+
+/** 清缓存和关开关都要等待读写进程彻底退出。 */
+function stopHistoryBodyIndex(): Promise<void> {
+  setHistoryBodyIndexListener();
+  clearTimeout(historyBodyRefresh);
+  historyBodyRefresh = undefined;
+  const indexer = historyBodyIndexer;
+  historyBodyIndexer = undefined;
+  historyBodyStopping = Promise.all([historyBodyStopping, stopHistoryBodySearch(), indexer?.stop()]).then(() => {});
+  return historyBodyStopping;
+}
+
+app.on("will-quit", () => { historyBodyEnabled = false; void stopHistoryBodyIndex(); });
 app.on("will-quit", stopEmptyHistoryScan);
 
 /** 清理期间等正文索引释放文件并拦住重建，清理并退出成功后保持暂停。 */
@@ -4965,7 +5004,7 @@ async function withHistoryBodySearchPaused<T extends { ok: boolean }>(cleanup: (
   historyBodySearchRevision++;
   let keepPaused = false;
   try {
-    await stopHistoryBodySearch();
+    await stopHistoryBodyIndex();
     const result = await cleanup();
     keepPaused = untilQuit && result.ok;
     return result;
@@ -4977,10 +5016,15 @@ async function withHistoryBodySearchPaused<T extends { ok: boolean }>(cleanup: (
   }
 }
 
-ipcMain.handle("history.cancelBodySearch", (event) => {
-  if (event.sender !== mainWindow?.webContents) return { ok: false };
-  historyBodySearchRevision++;
-  void stopHistoryBodySearch();
+ipcMain.handle("history.setBodySearchEnabled", async (event, enabled: unknown) => {
+  if (event.sender !== mainWindow?.webContents || typeof enabled !== "boolean") return { ok: false };
+  historyBodyEnabled = enabled;
+  const revision = ++historyBodySearchRevision;
+  if (!enabled) await stopHistoryBodyIndex();
+  else {
+    await Promise.all([historyBodyStopping, ensureHistoryIndexLoaded()]);
+    if (revision === historyBodySearchRevision) startHistoryBodyIndex();
+  }
   return { ok: true };
 });
 
@@ -5352,12 +5396,14 @@ ipcMain.handle('history.list', async (_e, args: {
     const query = typeof args?.query === "string" ? args.query.trim().slice(0, 512).toLowerCase().slice(0, 512) : "";
     if (query) {
       if (args.contentSearch === true) {
-        if (historyBodySearchPauseCount > 0 || bodyRevision !== historyBodySearchRevision)
+        if (!historyBodyEnabled || historyBodySearchPauseCount > 0 || bodyRevision !== historyBodySearchRevision)
           return { ok: true, sessions: [], bodyStatus: "partial" };
-        const pruneEmptyIndex = !all.length && indexComplete && fs.existsSync(historyBodyIndexPath);
-        const body = filtered.length || pruneEmptyIndex ? await searchHistoryBodies(historyBodyIndexPath, query,
-          filtered.map(({ providerId, filePath }) => ({ providerId, filePath, revision: getIndexedHistoryBodyRevision(filePath) })),
-          indexComplete ? all : undefined) : undefined;
+        await historyBodyStopping;
+        if (bodyRevision !== historyBodySearchRevision) return { ok: true, sessions: [], bodyStatus: "partial" };
+        startHistoryBodyIndex();
+        const sources = filtered.map(historyBodySource);
+        const body = sources.length ? await searchHistoryBodies(historyBodyIndexPath, query, sources) : undefined;
+        if (body && bodyRevision === historyBodySearchRevision) historyBodyIndexer?.reconcile(sources, body);
         let matches = (body?.positions ?? []).map((position) => filtered[position]);
         const latest = getIndexedSummaries();
         // 正文核验期间，同一 Codex 会话可能已经换成另一份文件。

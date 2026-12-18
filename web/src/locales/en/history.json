@@ -116,7 +116,9 @@
   "searchPlaceholderHint": "Search history by title, path, or first prompt",
   "searchContent": "Search message text",
   "searchContentMatch": "Message text match",
-  "searchContentProgress": "Indexing message text. Processed {processed, number} of {total, number} sessions found so far.",
+  "searchContentProgress": "Building the message index. Completed {processed, number} of {total, number}.",
+  "searchContentUpgrading": "Upgrading the message index for {remaining, number} more sessions. Results will update automatically.",
+  "searchContentUpdating": "Updating {remaining, number} sessions in the background. Results will update automatically.",
   "searchContentStatus": {
     "pending": "Searching message content…",
     "indexing": "Indexing message text. Matches will update automatically.",
@@ -125,7 +127,7 @@
     "lowDisk": "Disk space is low. Message indexing is paused, and results may be incomplete."
   },
   "searchPending": "Searching history index…",
-  "searchSummaryPending": "History is still being indexed. Matches will update automatically.",
+  "searchSummaryPending": "Checking the session list. Matches will update automatically.",
   "searchFailed": "History search failed. Edit the query to try again.",
   "searchLimited": "Showing the 300 most recent matches. Narrow the scope or enter a more specific query.",
   "scrollForMore": "Scroll down to load more history",

@@ -6,8 +6,8 @@ import os from "node:os";
 import path from "node:path";
 import { HISTORY_SESSION_SEARCH_LIMIT } from "./agentSessions/shared/sessionSearch";
 import { areCodexHistoryDependenciesCurrent, type CodexHistoryDependency } from "./codexHistoryStorage";
-import type { SessionBodySearchResult, SessionSearchSource, SessionSearchStatus, SessionSearchTask } from "./historySessionSearch";
-import { indexHistoryBodyText, readHistoryBodyVersion } from "./historySessionSearchText";
+import type { SessionBodySearchResult, SessionIndexBatch, SessionIndexTask, SessionSearchSource, SessionSearchTask } from "./historySessionSearch";
+import { historyBodyFormat, indexHistoryBodyText, matchesHistoryBodyRevision, readHistoryBodyVersion } from "./historySessionSearchText";
 
 const ROWS_PER_SOURCE = 2 ** 24;
 const MIN_FREE_BYTES = 512 * 1024 * 1024;
@@ -15,7 +15,7 @@ const CHUNK_LENGTH = 16 * 1024;
 const QUERY_OVERLAP = 512;
 
 type Entry = { id: number; signature: string; dependencies: string | null; partial: number };
-type Candidate = { source: SessionSearchSource; checked: boolean; entry?: Entry };
+type Candidate = { source: SessionSearchSource; entry?: Entry };
 
 /** 写入前可用空间仍可能变化，识别文件系统和 SQLite 报告的空间不足。 */
 function isDiskSpaceError(error: unknown): boolean {
@@ -27,25 +27,23 @@ function isDiskSpaceError(error: unknown): boolean {
 export class HistoryBodyIndex {
   private readonly db: any;
   private readonly statements = new Map<string, any>();
-  private scope: Candidate[] = [];
-  private next = 0;
-  private retryFrom = Number.POSITIVE_INFINITY;
-  private diskPausedAt = Number.POSITIVE_INFINITY;
+  private scope: SessionSearchSource[] = [];
+  private readonly entries = new Map<string, Entry & { provider: string }>();
+  private dataVersion = -1;
 
   /** 限制内存缓存页，索引是当前应用档案内可重建的数据。 */
-  constructor(private readonly dbPath: string) {
-    fs.mkdirSync(path.dirname(dbPath), { recursive: true });
+  constructor(private readonly dbPath: string, readonly = false) {
+    if (!readonly) fs.mkdirSync(path.dirname(dbPath), { recursive: true });
     const SQLite = require("better-sqlite3");
-    this.db = new SQLite(dbPath, { timeout: 150 });
+    this.db = new SQLite(dbPath, { timeout: 150, readonly });
     try {
+      this.db.exec("PRAGMA cache_size=-4096; PRAGMA temp_store=FILE; PRAGMA trusted_schema=OFF;");
+      if (readonly) return;
       this.db.exec(`
         PRAGMA auto_vacuum=INCREMENTAL;
         PRAGMA journal_mode=WAL;
         PRAGMA synchronous=NORMAL;
-        PRAGMA cache_size=-4096;
         PRAGMA journal_size_limit=4194304;
-        PRAGMA temp_store=FILE;
-        PRAGMA trusted_schema=OFF;
         CREATE TABLE IF NOT EXISTS sources(
           id INTEGER PRIMARY KEY, provider TEXT NOT NULL, path TEXT NOT NULL,
           signature TEXT NOT NULL, dependencies TEXT, partial INTEGER NOT NULL, UNIQUE(provider, path)
@@ -74,9 +72,10 @@ export class HistoryBodyIndex {
     return statement;
   }
 
-  /** 重建或删除一个会话时，用连续行号定位它的所有正文。 */
+  /** 先从内容表按主键取出分块行号，避免全文虚表在每次删除时做昂贵的范围扫描。 */
   private deleteRows(id: number): void {
-    this.statement("DELETE FROM body_text WHERE rowid >= ? AND rowid < ?").run(id * ROWS_PER_SOURCE, (id + 1) * ROWS_PER_SOURCE);
+    this.statement("DELETE FROM body_text WHERE rowid IN (SELECT id FROM body_text_content WHERE id >= ? AND id < ?)")
+      .run(id * ROWS_PER_SOURCE, (id + 1) * ROWS_PER_SOURCE);
   }
 
   /** 只有摘要扫描完成时才回收消失的会话，避免冷启动误清有效索引。 */
@@ -84,14 +83,16 @@ export class HistoryBodyIndex {
     const live = new Set(paths);
     const removed = this.statement("SELECT id, path FROM sources").all().filter((entry: { path: string }) => !live.has(entry.path));
     if (!removed.length) return;
-    this.db.transaction(() => {
+    const removeBatch = this.db.transaction((entries: { id: number }[]) => {
       const remove = this.statement("DELETE FROM sources WHERE id=?");
-      for (const { id } of removed) {
+      for (const { id } of entries) {
         this.deleteRows(id);
         remove.run(id);
       }
-    })();
+    });
+    for (let offset = 0; offset < removed.length; offset += 32) removeBatch(removed.slice(offset, offset + 32));
     this.db.pragma("incremental_vacuum(64)");
+    this.dataVersion = -1;
   }
 
   /** 校验正文读取时对应的物理文件和 Codex 继承前缀。 */
@@ -100,28 +101,8 @@ export class HistoryBodyIndex {
       && (!entry.dependencies || areCodexHistoryDependenciesCurrent(JSON.parse(entry.dependencies)));
   }
 
-  /** 复用搜索范围时先校验继承前缀，同一父文件版本在本批只查一次。 */
-  private invalidateChangedInheritedSources(): void {
-    const versions = new Map<string, boolean>();
-    for (const [position, candidate] of this.scope.entries()) {
-      const saved = candidate.entry?.dependencies;
-      if (!saved) continue;
-      const dependencies: CodexHistoryDependency[] = JSON.parse(saved);
-      if (dependencies.every((dependency) => {
-        const cached = versions.get(dependency.signature);
-        if (cached !== undefined) return cached;
-        const current = areCodexHistoryDependenciesCurrent([dependency]);
-        versions.set(dependency.signature, current);
-        return current;
-      })) continue;
-      candidate.entry = undefined;
-      candidate.checked = false;
-      this.next = Math.min(this.next, position);
-    }
-  }
-
   /** 只重建修改过的会话，整个会话成功读完并核验后再提交。 */
-  private async syncSource(source: SessionSearchSource, canWrite: () => boolean): Promise<Entry | undefined> {
+  private async syncSource(source: SessionSearchSource, canWrite: () => boolean, batch: SessionIndexBatch): Promise<Entry | undefined> {
     const lookup = this.statement("SELECT id, signature, dependencies, partial FROM sources WHERE provider=? AND path=?");
     const previous: Entry | undefined = lookup.get(source.providerId, source.filePath);
     const version = readHistoryBodyVersion(source);
@@ -153,6 +134,8 @@ export class HistoryBodyIndex {
       this.statement("UPDATE sources SET signature=?, dependencies=?, partial=? WHERE id=?")
         .run(entry.signature, entry.dependencies, entry.partial, id);
       this.db.exec("COMMIT");
+      batch.written++;
+      this.dataVersion = -1;
       return entry;
     } catch (error) {
       if (this.db.inTransaction) this.db.exec("ROLLBACK");
@@ -160,17 +143,48 @@ export class HistoryBodyIndex {
     }
   }
 
-  /** 按现有摘要顺序返回会话级命中，保留短词和符号的精确子串语义。 */
+  /** 来源表和命中行使用同一个只读快照，避免并发删除后行号被新会话复用。 */
+  search({ query, sources }: SessionSearchTask): SessionBodySearchResult {
+    if (sources) this.scope = sources;
+    return this.db.transaction(() => this.find(query))();
+  }
+
+  /** 只读连接按数据库提交版本复用来源表，范围变化不会清空已建索引。 */
   private find(query: string): SessionBodySearchResult {
+    const version = this.db.pragma("data_version", { simple: true });
+    if (this.dataVersion !== version) {
+      this.entries.clear();
+      for (const row of this.statement("SELECT * FROM sources").iterate()) this.entries.set(row.path, row);
+      this.dataVersion = version;
+    }
+    let processed = 0;
+    let upgrading = false;
+    let incomplete = false;
+    const scope: Candidate[] = this.scope.map((source) => {
+      const entry = this.entries.get(source.filePath);
+      if (source.offline) {
+        incomplete = true;
+        return { source };
+      }
+      if (!entry || entry.provider !== source.providerId) return { source };
+      if (!entry.signature.startsWith(historyBodyFormat(source.providerId))) {
+        upgrading = true;
+        return { source };
+      }
+      if (matchesHistoryBodyRevision(entry.signature, source.revision)) processed++;
+      if (entry.partial) incomplete = true;
+      return { source, entry };
+    });
+    query = query.replace(/\0/g, "\uFFFD");
+    const stale: number[] = [];
     let deadline = performance.now() + 700;
     const useTrigram = Array.from(query).length >= 3 && !/\[|\*|\?/.test(query);
     const pattern = `*${query}*`;
     const positions: number[] = [];
-    let incomplete = false;
     let found: Set<number> | undefined;
-    if (useTrigram && this.next > 64) {
+    if (useTrigram && scope.length > 64) {
       found = new Set();
-      const allowed = new Set(this.scope.flatMap(({ entry }) => entry ? [entry.id] : []));
+      const allowed = new Set(scope.flatMap(({ entry }) => entry ? [entry.id] : []));
       const rows = this.statement("SELECT rowid FROM body_text WHERE text GLOB ?").pluck();
       for (const rowid of rows.iterate(pattern)) {
         const id = Math.floor(rowid / ROWS_PER_SOURCE);
@@ -178,14 +192,13 @@ export class HistoryBodyIndex {
         if (found.size === allowed.size) break;
         if (performance.now() > deadline) { incomplete = true; break; }
       }
-      if (incomplete) deadline = performance.now() + 250;
+      if (performance.now() > deadline) deadline = performance.now() + 250;
     }
     const inSource = this.statement(useTrigram
       ? "SELECT rowid FROM body_text WHERE rowid>=? AND rowid<? AND text GLOB ? LIMIT 1"
       : "SELECT id FROM body_text_content WHERE id>=? AND id<? AND instr(c0,?)>0 LIMIT 1");
-    for (let position = 0; position < this.scope.length; position++) {
-      const candidate = this.scope[position];
-      const { source, entry } = candidate;
+    for (let position = 0; position < scope.length; position++) {
+      const { source, entry } = scope[position];
       if (!entry) continue;
       if (performance.now() > deadline) { incomplete = true; break; }
       const { id } = entry;
@@ -197,21 +210,24 @@ export class HistoryBodyIndex {
           continue;
         }
       } catch { /* 文件可能在查询时被移除。 */ }
-      candidate.checked = false;
-      candidate.entry = undefined;
-      this.retryFrom = Math.min(this.retryFrom, position);
+      stale.push(position);
+      if (matchesHistoryBodyRevision(entry.signature, source.revision)) processed--;
     }
-    if (this.next < this.scope.length)
-      return { positions, status: "indexing", progress: { processed: this.next, total: this.scope.length } };
-    let status: SessionSearchStatus = "ready";
-    if (Number.isFinite(this.diskPausedAt)) status = "lowDisk";
-    else if (incomplete || Number.isFinite(this.retryFrom)
-      || this.scope.some(({ checked, entry }) => checked && (!entry || entry.partial))) status = "partial";
-    return { positions, status };
+    const total = scope.reduce((count, item) => count + Number(!item.source.offline), 0);
+    const result: SessionBodySearchResult = { positions, status: incomplete ? "partial" : "ready" };
+    if (stale.length) result.stale = stale;
+    if (processed < total) {
+      result.status = "indexing";
+      result.progress = { processed, total };
+      if (upgrading) result.progress.upgrading = true;
+      else if (!this.entries.size) result.progress.initial = true;
+    }
+    return result;
   }
 
-  /** 每次请求只做一小批工作，切换查询词时沿用同一索引进度。 */
-  async search({ query, sources, catalogue }: SessionSearchTask): Promise<SessionBodySearchResult> {
+  /** 后台按时间片处理队首，单个来源失败不妨碍后面的会话。 */
+  async sync({ sources, catalogue }: SessionIndexTask): Promise<SessionIndexBatch> {
+    const batch: SessionIndexBatch = { processed: 0, written: 0, failed: [], inherited: [] };
     let writeAllowed: boolean | undefined;
     /** 一批只查一次卷余量，缓存命中时跳过这项检查。 */
     const canWrite = () => {
@@ -233,59 +249,47 @@ export class HistoryBodyIndex {
         writeAllowed = false;
       }
     }
-    if (sources) {
-      const previous = new Map(this.scope.map((candidate) => [candidate.source.filePath, candidate]));
-      this.scope = sources.map((source) => {
-        const existing = previous.get(source.filePath);
-        return existing?.entry && !existing.entry.dependencies && source.revision !== undefined
-          && source.providerId === existing.source.providerId && source.revision === existing.source.revision
-          ? existing : { source, checked: false };
-      });
-      this.next = 0;
-      this.diskPausedAt = this.retryFrom = Number.POSITIVE_INFINITY;
-    } else {
-      if (this.next >= this.scope.length) {
-        this.next = Math.min(this.next, this.retryFrom, this.diskPausedAt);
-        this.diskPausedAt = Number.POSITIVE_INFINITY;
-        this.retryFrom = Number.POSITIVE_INFINITY;
-      }
-      this.invalidateChangedInheritedSources();
-    }
-    const deadline = performance.now() + 180;
-    while (this.next < this.scope.length && performance.now() < deadline) {
-      const position = this.next++;
-      const candidate = this.scope[position];
-      if (candidate.checked) continue;
+    const deadline = performance.now() + 150;
+    while (batch.processed < sources.length && performance.now() < deadline) {
+      const position = batch.processed;
       try {
-        candidate.entry = await this.syncSource(candidate.source, canWrite);
-      } catch (error) {
-        if (!isDiskSpaceError(error)) {
-          candidate.checked = true;
-          continue;
+        const entry = await this.syncSource(sources[position], canWrite, batch);
+        if (!entry) break;
+        if (entry.dependencies) {
+          const parents: CodexHistoryDependency[] = JSON.parse(entry.dependencies);
+          batch.inherited.push({ index: position, parents: parents.map((parent) => parent.filePath) });
         }
-        writeAllowed = false;
+      } catch (error) {
+        if (isDiskSpaceError(error)) {
+          writeAllowed = false;
+          break;
+        }
+        batch.failed.push(position);
       }
-      // 暂缓写入时继续检查之后的缓存，下一次查询可以从这里续建。
-      if (candidate.entry) candidate.checked = true;
-      else this.diskPausedAt = Math.min(this.diskPausedAt, position);
+      batch.processed++;
     }
-    return this.find(query.replace(/\0/g, "\uFFFD"));
+    if (writeAllowed === false) batch.lowDisk = true;
+    return batch;
   }
 }
 
-/** 主进程只派发一个批次，子进程退出时释放派生索引连接。 */
+/** 每个子进程只负责读取或写入，退出时关闭本进程的连接。 */
 function serveHistoryBodySearch(): void {
   let index: HistoryBodyIndex | undefined;
   try { os.setPriority(os.constants.priority.PRIORITY_BELOW_NORMAL); } catch {}
-  process.on("message", async (task: SessionSearchTask) => {
-    let result: SessionBodySearchResult;
+  process.on("message", async (task: SessionSearchTask | SessionIndexTask) => {
     try {
-      index ??= new HistoryBodyIndex(task.dbPath);
-      result = await index.search(task);
+      const read = "query" in task;
+      if (read && !index && !fs.existsSync(task.dbPath)) {
+        process.send?.({ positions: [], status: "indexing" });
+        return;
+      }
+      index ??= new HistoryBodyIndex(task.dbPath, read);
+      const result = read ? index.search(task) : await index.sync(task);
+      if (process.connected) process.send?.(result);
     } catch (error) {
-      result = { positions: [], status: isDiskSpaceError(error) ? "lowDisk" : "unavailable" };
+      if (process.connected) process.send?.({ positions: [], status: isDiskSpaceError(error) ? "lowDisk" : "unavailable" });
     }
-    if (process.connected) process.send?.(result);
   });
   process.once("disconnect", () => { index?.close(); });
 }

@@ -21,6 +21,20 @@ const TEXT_TYPES = new Set(["text", "input_text", "output_text"]);
 
 type SourceVersion = { stat: Stats; signature: string; auxiliarySize: number };
 
+/** 旧解析规则可能收录保密回答，升级前不把旧正文用于搜索。 */
+export function historyBodyFormat(provider: SessionSearchSource["providerId"]): string {
+  return provider === "codex" ? "questions-v2|" : "questions-v1|";
+}
+
+/** 用已保存的物理签名对照摘要版本，无需为每次查询逐个读取文件。 */
+export function matchesHistoryBodyRevision(signature: string, revision?: string): boolean {
+  if (!revision) return true;
+  const [, main, aux = ""] = signature.split("|");
+  const [, , size, mtime] = main.split(":");
+  const [, , auxSize, auxMtime] = aux.split(":");
+  return revision === [mtime, size, auxMtime || 0, auxSize || 0].join(":");
+}
+
 /** 使用文件身份和修改时间，识别替换、压缩和只写辅助文件的更新。 */
 export function readHistoryBodyVersion(source: SessionSearchSource): SourceVersion {
   const { providerId, filePath } = source;
@@ -30,7 +44,7 @@ export function readHistoryBodyVersion(source: SessionSearchSource): SourceVersi
     : providerId === "antigravity" && /\.db$/i.test(filePath) ? `${filePath}-wal` : undefined;
   const auxiliary = auxiliaryPath ? fs.statSync(auxiliaryPath, { throwIfNoEntry: false }) : undefined;
   const signature = [main.stat, auxiliary].map((stat) => stat && [stat.dev, stat.ino, stat.size, stat.mtimeMs, stat.ctimeMs].join(":"));
-  return { stat: main.stat, signature: (providerId === "codex" ? "questions-v2|" : "questions-v1|") + signature.join("|"), auxiliarySize: auxiliary?.size || 0 };
+  return { stat: main.stat, signature: historyBodyFormat(providerId) + signature.join("|"), auxiliarySize: auxiliary?.size || 0 };
 }
 
 /** 从 Codex 的消息与旧版事件中取出可见文本块，复用详情的上下文分类。 */

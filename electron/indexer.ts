@@ -590,7 +590,15 @@ export async function ensureHistoryIndexLoaded(): Promise<void> {
  */
 function saveIndex(ix: PersistIndex): void {
   invalidateIndexedSummaryCache();
+  bodyIndexChanged?.();
   try { schedulePersistWrite(ix, undefined); } catch {}
+}
+
+let bodyIndexChanged: (() => void) | undefined;
+
+/** 只通知正文队列索引有变化，由主进程合并同一批摘要更新。 */
+export function setHistoryBodyIndexListener(listener?: () => void): void {
+  bodyIndexChanged = listener;
 }
 
 async function loadDetails(): Promise<PersistDetails> {
@@ -2031,6 +2039,7 @@ export function refreshStartedWslHistory(distro: string, isActive: () => boolean
         if (!isActive()) return;
         if (root.source !== "wsl") continue;
         activeWslHistoryRoots.set(root.path, { providerId, distro: key, isActive });
+        bodyIndexChanged?.();
         requestHistoryFastRefresh({ providerId, sweepRoot: root.path, reason: "wsl-session-started" });
       }
     }));
@@ -2093,6 +2102,7 @@ function publishHistoryRootCandidates(
   existingRoots[providerId] = unique([...existingRoots[providerId], ...candidates.filter((candidate) => candidate.exists).map((candidate) => candidate.path)]);
   missingRoots[providerId] = unique([...missingRoots[providerId], ...candidates.filter((candidate) => !candidate.exists).map((candidate) => candidate.path)]);
   g.__indexer.rootsByProvider = allRoots;
+  bodyIndexChanged?.();
   g.__indexer.existingRootsByProvider = existingRoots;
   g.__indexer.missingRootsByProvider = missingRoots;
   if (providerId === "codex") {
@@ -2182,6 +2192,7 @@ function scheduleHistoryRootDiscovery(
       return;
     }
     reconciler.markHistoryRootDiscoveryComplete(reconcilerGeneration, () => {
+      bodyIndexChanged?.();
       safeWindowSend(getIndexerWindow(), "history:index:invalidate", { reason: "initial-sweep-complete" }, { tag: "indexer", suppressMs: 1000 });
     });
   };
@@ -2237,6 +2248,7 @@ export function startHistoryIndexer(getWindow: () => BrowserWindow | null): Prom
       g.__indexer.existingRoots = [];
       g.__indexer.missingRoots = [];
       g.__indexer.rootsByProvider = createEmptyProviderRoots();
+      bodyIndexChanged?.();
       g.__indexer.existingRootsByProvider = createEmptyProviderRoots();
       g.__indexer.missingRootsByProvider = createEmptyProviderRoots();
 

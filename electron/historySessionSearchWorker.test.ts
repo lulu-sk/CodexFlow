@@ -9,7 +9,7 @@ import { Compressor } from "zstd-napi";
 import { HISTORY_SESSION_SEARCH_LIMIT } from "./agentSessions/shared/sessionSearch";
 import { HistoryBodyIndex } from "./historySessionSearchWorker";
 import * as historyBodyText from "./historySessionSearchText";
-import type { SessionSearchSource, SessionSearchTask } from "./historySessionSearch";
+import type { SessionSearchSource } from "./historySessionSearch";
 
 let root: string;
 let dbPath: string;
@@ -39,12 +39,18 @@ function message(text: string, role = "assistant") {
   return { type: "response_item", payload: { type: "message", role, content: [{ type: "text", text }] } };
 }
 
-/** 重复索引批次直至完成，失败时避免测试无限等待。 */
-async function search(query: string, options?: Pick<SessionSearchTask, "sources" | "catalogue">) {
-  let result = await index.search({ dbPath, query, ...options });
-  for (let attempt = 0; result.status === "indexing" && attempt < 50; attempt++)
-    result = await index.search({ dbPath, query });
-  return result;
+/** 仅在夹具提交变更时驱动后台队列，普通查询只读。 */
+async function search(query: string, options?: { sources: SessionSearchSource[]; catalogue?: string[] }) {
+  if (options) {
+    let offset = 0;
+    do {
+      const batch = await index.sync({ dbPath, sources: options.sources.slice(offset), catalogue: offset ? undefined : options.catalogue });
+      expect(batch.failed).toEqual([]);
+      if (options.sources.length) expect(batch.processed).toBeGreaterThan(0);
+      offset += batch.processed;
+    } while (offset < options.sources.length);
+  }
+  return index.search({ dbPath, query, sources: options?.sources });
 }
 
 it("在空白应用档案自行建索引，按字面匹配长短词、符号和跨块文本", async () => {
@@ -66,7 +72,7 @@ it("在空白应用档案自行建索引，按字面匹配长短词、符号和�
 });
 
 it("重开后复用未变更会话，更新或删除只影响对应会话", async () => {
-  const active = records("active.jsonl", [message("old message")]);
+  const active = records("active.jsonl", [message(`old message ${"x".repeat(40_000)} old tail`)]);
   const retained = records("retained.jsonl", [message("stable message")]);
   const sources: SessionSearchSource[] = [active, retained].map((filePath) => ({ providerId: "codex", filePath }));
   expect(await search("message", { sources })).toEqual({ positions: [0, 1], status: "ready" });
@@ -78,14 +84,16 @@ it("重开后复用未变更会话，更新或删除只影响对应会话", asyn
     expect(parse).not.toHaveBeenCalled();
   } finally { parse.mockRestore(); }
   records("active.jsonl", [message("replacement body")]);
-  expect(await search("old message")).toEqual({ positions: [], status: "partial" });
-  expect(await search("replacement body")).toEqual({ positions: [0], status: "ready" });
+  expect(await search("old message")).toMatchObject({ positions: [], status: "indexing", stale: [0] });
+  expect(await search("replacement body", { sources })).toEqual({ positions: [0], status: "ready" });
+  expect(await search("old tail")).toEqual({ positions: [], status: "ready" });
   fs.unlinkSync(active);
   expect(await search("replacement body", { sources: [sources[1]], catalogue: [retained] })).toEqual({ positions: [], status: "ready" });
   const SQLite = require("better-sqlite3");
   const db = new SQLite(dbPath, { readonly: true });
   try {
     expect(db.prepare("SELECT path FROM sources").pluck().all()).toEqual([retained]);
+    expect(db.prepare("SELECT text FROM body_text").pluck().all()).toEqual(["stable message"]);
   } finally { db.close(); }
 });
 
@@ -101,13 +109,52 @@ it.each(["余量不足", "写入时磁盘满"])("%s时仍搜到已索引的会�
     index = new HistoryBodyIndex(dbPath);
     if (failure === "余量不足") disk.mockReturnValue({ ...volume, bavail: 127999 });
     else parse.mockRejectedValueOnce(Object.assign(new Error("磁盘已满"), { code: "SQLITE_FULL" }));
-    expect(await search("正文", { sources: [added, cached] })).toEqual({ positions: [1], status: "lowDisk" });
+    const sources = [added, cached];
+    expect(await index.sync({ dbPath, sources })).toMatchObject({ processed: 0, lowDisk: true });
+    expect(index.search({ dbPath, query: "正文", sources })).toMatchObject({ positions: [1], status: "indexing" });
     disk.mockReturnValue(volume);
-    expect(await search("正文")).toEqual({ positions: [0, 1], status: "ready" });
+    expect(await search("正文", { sources })).toEqual({ positions: [0, 1], status: "ready" });
   } finally {
     disk.mockRestore();
     parse.mockRestore();
   }
+});
+
+it("独立连接立即读到队尾缓存，排序变化、写入和重启不让进度归零", async () => {
+  const cached: SessionSearchSource = { providerId: "codex", filePath: records("cached.jsonl", [message("缓存命中")]) };
+  const newer: SessionSearchSource = { providerId: "codex", filePath: records("new.jsonl", [message("新增命中")]) };
+  await index.sync({ dbPath, sources: [cached] });
+  const sources = [newer, ...Array.from({ length: 80 }, (_, i) => ({ providerId: "codex" as const, filePath: path.join(root, String(i)) })), cached];
+  const reader = new HistoryBodyIndex(dbPath, true);
+  const parse = vi.spyOn(historyBodyText, "indexHistoryBodyText");
+  try {
+    expect(reader.search({ dbPath, query: "缓存命中", sources })).toEqual({
+      positions: [81], status: "indexing", progress: { processed: 1, total: 82 },
+    });
+    expect(reader.search({ dbPath, query: "命中", sources: [cached] })).toEqual({ positions: [0], status: "ready" });
+    expect(parse).not.toHaveBeenCalled();
+    const write = index.sync({ dbPath, sources: [newer] });
+    expect(reader.search({ dbPath, query: "命中", sources })).toMatchObject({ positions: [81] });
+    await write;
+    expect(reader.search({ dbPath, query: "命中" })).toMatchObject({ positions: [0, 81], progress: { processed: 2, total: 82 } });
+    expect(parse).toHaveBeenCalledOnce();
+  } finally { parse.mockRestore(); reader.close(); }
+});
+
+it("旧版正文在升级完成前不可命中，升级只重写旧版本", async () => {
+  const sources: SessionSearchSource[] = ["old", "current"].map((name) => ({
+    providerId: "codex", filePath: records(name + ".jsonl", [message("共同关键词")]),
+  }));
+  await search("共同关键词", { sources });
+  const SQLite = require("better-sqlite3");
+  const db = new SQLite(dbPath);
+  try { db.prepare("UPDATE sources SET signature = 'legacy' WHERE path = ?").run(sources[0].filePath); }
+  finally { db.close(); }
+  expect(index.search({ dbPath, query: "共同关键词", sources })).toEqual({
+    positions: [1], status: "indexing", progress: { processed: 1, total: 2, upgrading: true },
+  });
+  expect(await index.sync({ dbPath, sources })).toMatchObject({ written: 1 });
+  expect(index.search({ dbPath, query: "共同关键词" })).toEqual({ positions: [0, 1], status: "ready" });
 });
 
 it("Codex 只索引异步回答正文，排除回执、结构字段和保密答案", async () => {
@@ -180,7 +227,8 @@ it("支持压缩的 Codex 继承前缀，父文件变化后失效", async () => 
   expect(await search("前缀正文中", { sources: [{ providerId: "codex", filePath: branch }] })).toEqual({ positions: [0], status: "ready" });
   expect(await search("分叉后的尾部")).toEqual({ positions: [], status: "ready" });
   fs.writeFileSync(compressed, compressor.compress(Buffer.from(body.toString().replace("前缀正文中", "替换后前缀"))));
-  expect(await search("替换后前缀")).toEqual({ positions: [0], status: "ready" });
+  expect(await search("前缀正文中")).toMatchObject({ positions: [], stale: [0] });
+  expect(await search("替换后前缀", { sources: [{ providerId: "codex", filePath: branch }] })).toEqual({ positions: [0], status: "ready" });
   expect(await search("前缀正文中")).toEqual({ positions: [], status: "ready" });
 });
 
@@ -192,17 +240,19 @@ it("跨批次保留进度和最近会话顺序，最多返回上限加一个命�
   const clock = vi.spyOn(performance, "now");
   try {
     clock.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(181);
-    expect(await index.search({ dbPath, query: "needle", sources })).toEqual({
+    await index.sync({ dbPath, sources });
+    expect(index.search({ dbPath, query: "needle", sources })).toEqual({
       positions: [0], status: "indexing", progress: { processed: 1, total: sources.length },
     });
     clock.mockReturnValueOnce(0).mockReturnValueOnce(0).mockReturnValue(181);
-    expect(await index.search({ dbPath, query: "common" })).toEqual({
+    await index.sync({ dbPath, sources: sources.slice(1) });
+    expect(index.search({ dbPath, query: "common" })).toEqual({
       positions: [0, 1], status: "indexing", progress: { processed: 2, total: sources.length },
     });
   } finally {
     clock.mockRestore();
   }
-  expect(await search("common")).toEqual({
+  expect(await search("common", { sources })).toEqual({
     positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, position) => position),
     status: "ready",
   });

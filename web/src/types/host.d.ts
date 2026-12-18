@@ -916,8 +916,10 @@ export interface HistoryAPI {
     searchLimited?: boolean; summaryPending?: boolean;
     bodyStatus?: import("../../../electron/historySessionSearch").SessionSearchStatus;
     bodyProgress?: import("../../../electron/historySessionSearch").SessionSearchProgress; error?: string }>;
-  /** 停止当前窗口的正文搜索。 */
-  cancelBodySearch(): Promise<{ ok: boolean }>;
+  /** 启停当前档案的正文索引。 */
+  setBodySearchEnabled(enabled: boolean): Promise<{ ok: boolean }>;
+  /** 正文更新后通知可见搜索刷新。 */
+  onBodyIndexUpdated(handler: () => void): () => void;
   /** 读取历史收藏列表。 */
   listFavorites(): Promise<{ ok: boolean; items?: HistoryFavoriteEntry[]; error?: string }>;
   /** 读取本应用内的会话别名。 */

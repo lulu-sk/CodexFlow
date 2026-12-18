@@ -53,7 +53,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
   const emptyRoots = async () => [];
   let indexedSessions = indexed ? sessions : [];
   let indexComplete = indexed;
-  const searchHistoryBodies = vi.fn(async (_dbPath, _query, _sources, _catalogue) => ({ positions: [0], status: "ready" }));
+  const searchHistoryBodies = vi.fn(async (_dbPath, _query, _sources) => ({ positions: [0], status: "ready" }));
   const handler = loadHistoryHandler("history.list", {
     ensureHistoryIndexLoaded: async () => {},
     getIndexedSummaries: () => indexedSessions,
@@ -79,7 +79,11 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     historyBodyIndexPath: "/profile/history-body-index-v1.sqlite",
     historyBodySearchRevision: 0,
     historyBodySearchPauseCount: 0,
-    getIndexedHistoryBodyRevision: () => "file-version",
+    historyBodyEnabled: true,
+    historyBodyStopping: Promise.resolve(),
+    historyBodyIndexer: undefined,
+    startHistoryBodyIndex: vi.fn(),
+    historyBodySource: ({ providerId, filePath }: typeof sessions[number]) => ({ providerId, filePath, revision: "file-version" }),
     fs: { existsSync: () => false },
     path,
     selectCurrentHistorySummaries, findClaudeAgentParentFile, historyPageParents, linkAgentSessions,
@@ -438,13 +442,13 @@ describe("历史收藏 IPC 集成", () => {
     });
   });
 
-  it("最后一条历史删除后，已建的正文索引在下次搜索时清理", async () => {
+  it("最后一条历史删除后，空范围查询不触发数据库写入", async () => {
     const { handler, publishIndex, searchHistoryBodies } = createListHandler(true, { fs: { existsSync: () => true } });
     publishIndex([]);
     searchHistoryBodies.mockResolvedValueOnce({ positions: [], status: "ready" });
     expect(await handler(null, { scope: "all_sessions", query: "example", contentSearch: true }))
       .toMatchObject({ ok: true, sessions: [], bodyStatus: "ready" });
-    expect(searchHistoryBodies).toHaveBeenCalledWith("/profile/history-body-index-v1.sqlite", "example", [], []);
+    expect(searchHistoryBodies).not.toHaveBeenCalled();
   });
 
   it.each([true, false])("索引启用=%s：删除同一时间戳的页边界后仍能续页", async (indexed) => {
@@ -482,7 +486,7 @@ describe("历史收藏 IPC 集成", () => {
     expect(searchHistoryBodies).toHaveBeenCalledWith("/profile/history-body-index-v1.sqlite", "680", [
       { providerId: "codex", filePath: "/sessions/650.jsonl", revision: "file-version" },
       { providerId: "codex", filePath: "/sessions/680.jsonl", revision: "file-version" },
-    ], expect.any(Array));
+    ]);
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-650"]);
     const summary = await handler(null, { scope: "current_project", projectWslPath: "/workspace/project", favoritesOnly: true, query: "680" });
     expect(summary.sessions.map((session: any) => session.id)).toEqual(["session-680"]);
