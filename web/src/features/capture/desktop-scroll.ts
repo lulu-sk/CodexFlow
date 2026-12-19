@@ -1,5 +1,6 @@
 import { decodePixels, type Capture } from "./image";
 import { intersect, isMasked, type Rect } from "./privacy";
+import { shiftPoint, type Monitor } from "./screen-layout";
 
 /** 对每行抽样，忽略两侧边框、滚动条和鼠标划过的小块变化。 */
 function signatures(image: ImageData) {
@@ -37,7 +38,7 @@ export function scrollOffset(before: Uint32Array, after: Uint32Array) {
 }
 
 /** 滚轮由真实应用接收。仅在用户进入长截图时轮询选区，完成或取消即封闭窗口。 */
-export async function desktopScroll(c: Capture, area: Rect, progress: (h: number, preview: string) => void,
+export async function desktopScroll(c: Capture, area: Monitor, progress: (h: number, preview: string) => void,
   decision: Promise<boolean>, direction: () => "up" | "down"): Promise<Capture | undefined> {
   const bridge = window.desktopCapture!;
   const crop = { x: Math.round(c.rect.x), y: Math.round(c.rect.y), w: Math.floor(c.rect.w), h: Math.floor(c.rect.h) };
@@ -52,7 +53,8 @@ export async function desktopScroll(c: Capture, area: Rect, progress: (h: number
   const ctx = frame.getContext("2d", { willReadFrequently: true })!;
   let finish: boolean | undefined;
   decision.then(accept => { finish = accept; });
-  await bridge.aperture(crop);
+  const point = shiftPoint(crop,area,true);
+  await bridge.aperture({ ...crop,x:Math.round(point.x),y:Math.round(point.y) });
   try {
     while (finish === undefined) {
       await new Promise(resolve => setTimeout(resolve, 155));

@@ -1,4 +1,4 @@
-import { expect, it } from "vitest";
+import { expect, it, vi } from "vitest";
 import { captureName, normalizeCapture } from "../../../../electron/captureSettings";
 import { classify } from "../../../../electron/feedback/ocr";
 import { scrollOffset } from "./desktop-scroll";
@@ -9,8 +9,68 @@ import { hoverStack, wheelRect, directions, edge, handlesOf, outsideEdge, resize
 import { captionLine, hits, constrain, control, handles, textLeader, textRows, translateShape, turnPoint } from "./objects";
 import { defaultPrivacy, isMasked, toggleGroup, type Unit } from "./privacy";
 import { dimensions, ordered, protectedLayers, type Capture, type Shape } from "./image";
+import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge } from "./screen-layout";
 
 const full = { x: 0, y: 0, w: 800, h: 600 };
+
+it("远程双屏按越界方向拼接，接缝对齐且只从各自可见范围取像素", () => {
+  const main = {x:0,y:1080,w:3840,h:2160,scaleFactor:1.5};
+  const other = {x:1440,y:0,w:1920,h:1080,scaleFactor:1.25};
+  const shot = {desktop:true,full:{x:0,y:0,w:3840,h:3240},monitors:[main,other],regions:[main,other],units:[],
+    bitmap:{width:3840,height:3240,close:vi.fn()},origin:{x:-300,y:-1080,w:3840,h:3240}};
+  const a = {x:3837,y:1623}, b = {x:1447,y:347};
+  const joined = joinScreens(shot,main,other,a,b,1,1)!;
+  expect(joined.full).toEqual({x:0,y:0,w:5760,h:2160});
+  expect(shiftPoint(b,screenAt(joined,b.x,b.y))).toEqual({x:3847,y:543});
+  expect(screenAt(joined,1440,1080)?.source).toBe(main);
+  expect(screenPieces({x:3800,y:500,w:100,h:100},joined.monitors,true)).toEqual([
+    {x:3800,y:1580,w:40,h:100},{x:1440,y:304,w:60,h:100}]);
+  expect(dimensions({shot:joined,rect:joined.full,native:false} as Capture)).toMatchObject({width:5760,height:2160});
+  expect(joinScreens(shot,other,main,b,a,1,1)?.monitors.reverse()).toEqual(joined.monitors);
+  expect(joinScreens(shot,main,other,{x:2000,y:1085},{x:2001,y:1078},1,1)).toBeUndefined();
+  expect(joinScreens(shot,main,other,{x:3838,y:1081},{x:1445,y:1078},1,1)).toBeUndefined();
+  expect(joinScreens({...shot,monitors:[main,other,full]},main,other,a,b,1,1)).toBeUndefined();
+});
+
+it("常规错位左右屏不重排，远程从下沿进入另一屏上沿时支持上下拼接", () => {
+  const left = {...full,y:100}, right = {...full,x:800};
+  const shot = {desktop:true,full:{x:0,y:0,w:1600,h:700},monitors:[right,left],regions:[],units:[],bitmap:{width:1600,height:700,close:vi.fn()}};
+  expect(joinScreens(shot,left,right,{x:792,y:500},{x:802,y:500},1,1)).toBeUndefined();
+  expect(joinScreens(shot,left,right,{x:400,y:698},{x:1100,y:3},1,1)?.monitors[1]).toMatchObject({x:100,y:600});
+  // 两屏高度错开，斜拖后相对各屏的位置从底部变到顶部，实际垂直坐标仍连续。
+  const lower = {...right,y:575};
+  expect(joinScreens({...shot,monitors:[full,lower]},full,lower,{x:650,y:590},{x:920,y:588},1,1)).toBeUndefined();
+});
+
+it("远程上下拼接时，短屏右沿不跳屏，只在跨屏调宽时补齐长屏", () => {
+  const small = {x:0,y:0,w:400,h:600}, big = {...full,x:400};
+  const shot = {desktop:true,full:{...full,w:1200},monitors:[small,big],regions:[],units:[],bitmap:{width:1200,height:600,close:vi.fn()}};
+  const joined = joinScreens(shot,big,small,{x:750,y:599},{x:250,y:0},1,1)!;
+  const raw = {x:400,y:490};
+  keepScreenEdge(raw,small,1,1);
+  const screen = screenAt(joined,raw.x,raw.y)!;
+  expect(shiftPoint(raw,screen)).toEqual({x:499,y:1090});
+  const crop = {x:20,y:30,w:479,h:1060};
+  expect(snapJoinedEdge({...crop},joined,screen,499,1090,1,1,"se")).toEqual({...crop,w:780});
+  expect(snapJoinedEdge({...crop},joined,screen,499,1090,1,1,"s")).toEqual(crop);
+  expect(snapJoinedEdge({...crop,x:100,w:399},joined,screen,100,1090,1,1,"w")).toEqual({...crop,x:0,w:499});
+});
+
+it("控制点按可见边居中，普通单屏和连续双屏不改变几何中点或拖动方向", () => {
+  const main = {x:0,y:1080,w:3840,h:2160}, other = {x:1440,y:0,w:1920,h:1080};
+  const desktop = {x:0,y:0,w:3840,h:3240};
+  const nodes = handlesOf(desktop,[main,other]);
+  expect(nodes[3]).toEqual([3840,1080+1080]);
+  expect(nodes[7]).toEqual([0,1080+1080]);
+  expect(nodes[1]).toEqual([2400,0]);
+  expect(nodes[5]).toEqual([1920,3240]);
+  nodes.forEach(([x,y],i) => expect(edge(desktop,x,y)).toBe(directions[i]));
+  expect(handlesOf(full,[full])).toEqual(handlesOf(full));
+  const wide = {...full,w:1600};
+  expect(handlesOf(wide,[full,{...full,x:800}])).toEqual(handlesOf(wide));
+  expect(handlesOf(wide,[full,{...full,x:800,y:150}])[1]).toEqual([400,0]);
+  expect(handlesOf({...wide,w:2000},[full,{...full,x:1500,w:500}])[1]).toEqual([400,0]);
+});
 const rect = { x: 10, y: 20, w: 200, h: 100 };
 
 it("新配置默认按本地时间命名并保留原始像素，已选的固定名称和缩小选项保留",()=>{

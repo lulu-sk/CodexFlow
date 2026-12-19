@@ -1,5 +1,6 @@
 import { collect, defaultPrivacy, intersect, isMasked, renderBase, type Mode, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
 import type { CaptureSettings } from "../../../../electron/captureSettings";
+import { screenPieces, shiftPoint, type Monitor } from "./screen-layout";
 
 import { defaults, outlineColor, sequence, type Style } from "./options";
 import { captionLine, control, fontOf, labelLayout, labelRect, textLeader, strokePath } from "./objects";
@@ -11,7 +12,7 @@ export type Shape = { style?: Style } & (
   | { type: "pen"; color: string; pts: Array<[number, number]> }
   | { type: "text"; color: string; x: number; y: number; text: string; right?:number; angle?: number; tip?: [number,number] }
   | { type: "num"; color: string; x: number; y: number; n: number; tip?: [number,number]; caption?: string; offset?: [number,number] });
-export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; units: Unit[]; regions: Rect[]; monitors?: (Rect & { scaleFactor?: number })[]; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
+export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Rect[]; monitors?: Monitor[]; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
 export const positions=["tile","bottomRight","bottomLeft","topRight","topLeft","topCenter","bottomCenter","center"] as const;
 export type Watermark={text:string;position:typeof positions[number];style:Style;color:string};
 export type Edit = { rect: Rect; shapes: Shape[]; privacy: Privacy; rounded: boolean; shadow: boolean; radius?: number; strength?: number; watermark?:Watermark };
@@ -89,8 +90,27 @@ export async function decode(file: Blob) {
 
 const samples = new WeakMap<Shape, { src: CanvasImageSource; tiny: OffscreenCanvas }>();
 
+/** 底图保持系统排列，遮挡也先投回原屏再取色、导出。 */
+export function captureBase(shot: Shot, privacy: Privacy) {
+  const units = shot.sourceFull ? shot.units.flatMap(u => screenPieces(u.box,shot.monitors!,true).map(box => ({...u,box}))) : shot.units;
+  return renderBase(shot.bitmap,shot.sourceFull ?? shot.full,units,privacy);
+}
+
+/** 只在输出或取样时按屏裁切，拖动选框不复制底图。 */
+function drawCrop(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, base: CanvasImageSource,
+  r: Rect, sx: number, sy: number, w: number, h: number, pad: number, shot?: Shot) {
+  if (!shot?.sourceFull) return ctx.drawImage(base,r.x*sx,r.y*sy,r.w*sx,r.h*sy,pad,pad,w,h);
+  for (const m of shot.monitors!) {
+    const part = intersect(r,m);
+    if (!part) continue;
+    const source = shiftPoint(part,m,true);
+    ctx.drawImage(base,source.x*sx,source.y*sy,part.w*sx,part.h*sy,
+      pad+(part.x-r.x)*w/r.w,pad+(part.y-r.y)*h/r.h,part.w*w/r.w,part.h*h/r.h);
+  }
+}
+
 /** 把一个标注画到画布上，坐标为视口坐标；马赛克从已遮挡的底图取样，避免漏出原文。 */
-export function drawShape(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, s: Shape, src: CanvasImageSource, scale: number, scaleY = scale) {
+export function drawShape(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, s: Shape, src: CanvasImageSource, scale: number, scaleY = scale, shot?: Shot) {
   ctx.save();
   if (s.type === "image") {
     const { x, y, w, h } = s.box;
@@ -159,7 +179,7 @@ export function drawShape(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderi
       let tiny = cached?.src === src ? cached.tiny : undefined;
       if (!tiny) {
         tiny = new OffscreenCanvas(Math.max(1, Math.ceil(w / block)), Math.max(1, Math.ceil(h / block)));
-        tiny.getContext("2d")!.drawImage(src, x * scale, y * scaleY, w * scale, h * scaleY, 0, 0, tiny.width, tiny.height);
+        drawCrop(tiny.getContext("2d")!,src,{x,y,w,h},scale,scaleY,tiny.width,tiny.height,0,shot);
         samples.set(s,{ src, tiny });
       }
       ctx.imageSmoothingEnabled = false;
@@ -230,12 +250,13 @@ function drawLabel(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingConte
 
 /** 预览和最终成图使用同一套尺寸和图层顺序。 */
 export function dimensions({ shot, rect, native, shadow, strength }: Capture) {
-  const sx = shot.bitmap.width / shot.full.w, sy = shot.bitmap.height / shot.full.h;
+  const source = shot.sourceFull ?? shot.full;
+  const sx = shot.bitmap.width / source.w, sy = shot.bitmap.height / source.h;
   // 混合缩放时只按选区覆盖的屏幕计算。跨不同倍率的选区保留原图，避免接缝和变形。
   let outputX = sx, outputY = sy;
   if (!native && !shot.long) {
     const scales = shot.monitors?.filter(m => intersect(m, rect)).map(m => m.scaleFactor);
-    const scale = scales?.some(s => s !== scales[0]) ? 1 : scales?.[0];
+    const scale = scales?.some(s => s !== scales[0]) || (shot.sourceFull && scales && scales.length > 1) ? 1 : scales?.[0];
     outputX = scale ? sx / scale : Math.min(1, sx);
     outputY = scale ? sy / scale : Math.min(1, sy);
   }
@@ -246,7 +267,7 @@ export function dimensions({ shot, rect, native, shadow, strength }: Capture) {
 }
 
 /** 在原始遮挡底图上合成，手动实色层总在最上方。 */
-export function compose(c: Capture, base = renderBase(c.shot.bitmap, c.shot.full, c.shot.units, c.privacy)) {
+export function compose(c: Capture, base = captureBase(c.shot,c.privacy)) {
   const { sx, sy, w, h, pad, width, height } = dimensions(c);
   if (width * height > 32000000) throw Error("size");
   const output = new OffscreenCanvas(width, height);
@@ -263,7 +284,7 @@ export function compose(c: Capture, base = renderBase(c.shot.bitmap, c.shot.full
   }
   ctx.clip();
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(base, r.x * sx, r.y * sy, r.w * sx, r.h * sy, pad, pad, w, h);
+  drawCrop(ctx,base,r,sx,sy,w,h,pad,c.shot);
   ctx.translate(pad, pad);
   ctx.scale(w / r.w, h / r.h);
   ctx.translate(-r.x, -r.y);
@@ -298,7 +319,7 @@ function drawWatermark(ctx:CanvasRenderingContext2D|OffscreenCanvasRenderingCont
 /** 识别出的敏感文字可能位于粘贴图中，预览和输出都要盖在图层之上。 */
 export function drawLayers(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, c: Capture, base: HTMLCanvasElement, sx: number, sy: number) {
   const shapes = ordered(c.shapes);
-  for (const shape of shapes) if (shape.type !== "solid") drawShape(ctx,shape,base,sx,sy);
+  for (const shape of shapes) if (shape.type !== "solid") drawShape(ctx,shape,base,sx,sy,c.shot);
   if (c.watermark?.text.trim()) drawWatermark(ctx,c.rect,c.watermark);
   ctx.fillStyle = document.documentElement.classList.contains("dark") ? "#171b23" : "#eef1f6";
   for (const u of c.shot.units) {
@@ -346,7 +367,7 @@ export async function detectText(c: Capture, base: HTMLCanvasElement) {
   const scale = Math.min(1, 3800/Math.max(r.w*sx,r.h*sy));
   const out = new OffscreenCanvas(Math.max(1,Math.round(r.w*sx*scale)), Math.max(1,Math.round(r.h*sy*scale)));
   const ctx = out.getContext("2d")!;
-  ctx.drawImage(base, r.x*sx, r.y*sy, r.w*sx, r.h*sy, 0,0,out.width,out.height);
+  drawCrop(ctx,base,r,sx,sy,out.width,out.height,0,c.shot);
   ctx.scale(out.width/r.w,out.height/r.h);
   ctx.translate(-r.x,-r.y);
   drawLayers(ctx,c,base,sx,sy);

@@ -594,6 +594,8 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
             if (win.isDestroyed()) return;
           }
           clearTimeout(timeout);
+          // 铺满虚拟桌面后再锁定尺寸，避免系统把贴边框选当成拖动窗口边框。
+          win.setResizable(false);
           if (win.isVisible()) win.setIgnoreMouseEvents(false);
           else win.showInactive();
           win.focus();
@@ -604,16 +606,16 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           if (value?.png) {
             const png = validate(value.png);
             let bounds: Box | undefined;
-            let original: Buffer | undefined;
             if (value.pin === true && value.bounds) {
               const { x,y,w,h } = value.bounds;
               if (![x,y,w,h].every(Number.isInteger) || w<1 || h<1 || w>area.w+128 || h>area.h+128 ||
                 x<area.x-64 || y<area.y-64 || x+w>area.x+area.w+64 || y+h>area.y+area.h+64) throw Error("bounds");
               bounds = { x,y,w,h };
-              if (value.original) original = validate(value.original);
             }
             // 等贴图已绘制且原位显示，再交还桌面。失败时保留编辑器供重试。
             if (value.pin === true) {
+              // 跨屏拼图由贴图窗自动适配，没有原位边界时也要保留已遮挡的底图。
+              const original = value.original ? validate(value.original) : undefined;
               await openPin(owner,png,words,bounds,original,id);
               if (win.isDestroyed()) return;
               win.hide();

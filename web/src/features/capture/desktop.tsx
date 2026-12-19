@@ -5,6 +5,7 @@ import { Editor } from "./editor";
 import { decodePixels, dimensions, encode, protectedLayers, type Capture } from "./image";
 import { defaultPrivacy, intersect } from "./privacy";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
+import { shiftPoint } from "./screen-layout";
 
 declare global {
   interface Window {
@@ -77,15 +78,17 @@ function Desktop({ initial,copyOnly,count,pointer,keepHistory }: { initial: Capt
       const { width,height,pad } = dimensions(state);
       const header = new DataView(result.png.buffer,result.png.byteOffset);
       const paired=translated && (header.getUint32(16)!==width || header.getUint32(20)!==height);
-      const x = Math.round(rect.x*sx)-pad, y = Math.round(rect.y*sy)-pad;
+      const screen = source.shot.monitors?.find(m => rect.x >= m.x && rect.x+rect.w <= m.x+m.w && rect.y >= m.y && rect.y+rect.h <= m.y+m.h);
+      const point = shiftPoint(rect,screen,true);
+      const x = Math.round(point.x*sx)-pad, y = Math.round(point.y*sy)-pad;
       // 长图以滚动起点为锚，超出所在屏时按比例缩小。
-      const monitor = scroll && source.shot.monitors?.find(m => rect.x >= m.x && rect.x < m.x+m.w && rect.y >= m.y && rect.y < m.y+m.h);
+      const monitor = scroll && (screen?.source ?? screen ?? source.shot.monitors?.find(m => rect.x >= m.x && rect.x < m.x+m.w && rect.y >= m.y && rect.y < m.y+m.h));
       const bottom = y + Math.round(rect.h*sy)+2*pad;
       const room = monitor ? scroll?.up ? bottom-monitor.y*sy : (monitor.y+monitor.h)*sy-y : height;
       const scale = Math.min(1,room/height);
       const w = Math.max(1,Math.round(width*scale)), h = Math.max(1,Math.round(height*scale));
       // 拼图尺寸与原选区不同，交给贴图窗口按屏幕适配，避免把两栏压成一栏。
-      if (!paired) result.bounds = { x:origin.x+x,y:origin.y+(scroll?.up ? bottom-h : y),w,h };
+      if (!paired && (!source.shot.sourceFull || screen)) result.bounds = { x:origin.x+x,y:origin.y+(scroll?.up ? bottom-h : y),w,h };
       // 隐藏标注仍须保留所有遮挡和外图，避免复制原图时暴露隐私。
       const protectedShapes = protectedLayers(state.shapes);
       if (!translated && protectedShapes.length !== state.shapes.length) result.original = new Uint8Array(await (await encode({ ...state,shapes:protectedShapes })).arrayBuffer());
