@@ -185,7 +185,7 @@ export class HistoryDetailStore {
         if (!rows.length) break;
         for (const row of rows) {
           signal?.throwIfAborted();
-          const oversized = this.provider === "claude" && row.json === "#";
+          const oversized = row.length > DETAIL_MAX_RECORD_BYTES || (this.provider === "claude" && row.json === "#");
           if (!onLine(row.json, { offset: row.offset, length: row.length, terminated: !!row.terminated, oversized: oversized || undefined })) return;
           cursor = row.offset;
         }
@@ -226,7 +226,7 @@ export class HistoryDetailStore {
         const fallback = this.provider === "claude" ? (original.oversized ? "#" : line.trim() ? "0" : "") : line;
         this.db.prepare("INSERT OR IGNORE INTO records(offset,length,terminated,json) VALUES (?,?,?,?)").run(original.offset, original.length, Number(original.terminated), fallback);
         return proceed;
-      }, { maxLineBytes: DETAIL_MAX_RECORD_BYTES, skipOversizedLines: this.provider === "claude" });
+      }, { maxLineBytes: DETAIL_MAX_RECORD_BYTES, skipOversizedLines: true });
       if (ordinary) {
         const digest = this.rawHash!.copy().digest("hex");
         if (this.rawBytes !== stream.codexHistoryStat.size || digest !== await this.hashPrefix(stream.codexHistoryFilePath, stream.codexHistoryStat.size, signal)) throw new Error("历史读取期间来源前缀发生改变，请重试");
