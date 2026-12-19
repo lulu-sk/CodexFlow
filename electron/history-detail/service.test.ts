@@ -82,6 +82,9 @@ it("近期预览按提交轮次标记输入，不沿用已完成或已中断的�
     { type: "turn_context", payload: { turn_id: "second" } }, input,
   ].map((row) => JSON.stringify(row)).join("\n"));
   expect((await readHistoryDetailPreview(source)).map((view) => view.message.turnId)).toEqual(["first", undefined, "second"]);
+  const answer = { type: "response_item", payload: { type: "message", role: "assistant", phase: "final_answer", content: [{ type: "output_text", text: "本轮回复" }] } };
+  await fs.appendFile(source, "\n" + JSON.stringify(answer));
+  expect((await readHistoryDetailPreview(source)).at(-1)?.message).toMatchObject({ role: "assistant", phase: "final_answer", turnId: "second" });
   await fs.appendFile(source, "\n" + JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted" } }) + "\n" + JSON.stringify(input));
   expect((await readHistoryDetailPreview(source)).at(-1)?.message.turnId).toBeUndefined();
 });

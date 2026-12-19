@@ -295,6 +295,7 @@
     "taskCompleted": "{tab} completed",
     "taskCompletedWithProject": "{tab} · {project}",
     "openTabHint": "Click to return to the agent tab.",
+    "completedWithoutPreview": "Task complete. No reply preview is available. Click to view the conversation.",
     "workingTabHint": "Agent is working in this tab.",
     "untitledTab": "Agent"
   }

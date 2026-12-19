@@ -610,7 +610,8 @@ export async function readHistoryDetailPreview(source: string, provider: DetailP
       const parts = typeof item.content === "string" && provider === "claude" ? [{ type: "text", text: item.content }] : item.content;
       const content = (Array.isArray(parts) ? parts : []).filter((part: any) => part && ["input_text", "output_text", "text"].includes(part.type) && typeof part.text === "string" && part.text)
         .map((part: any) => ({ type: provider === "claude" ? (role === "user" ? "input_text" : "output_text") : part.type, text: part.text }));
-      if (content.length) views.push({ messageKey: `tail-${start}-${index}`, originalIndex: index, message: { role, content, ...(turnId ? { turnId } : {}) } });
+      const phase = provider === "codex" && item.phase === "final_answer" ? item.phase : undefined;
+      if (content.length) views.push({ messageKey: `tail-${start}-${index}`, originalIndex: index, message: { role, content, ...(turnId ? { turnId } : {}), ...(phase ? { phase } : {}) } });
     } catch {}
   }
   let remaining = 24000;
