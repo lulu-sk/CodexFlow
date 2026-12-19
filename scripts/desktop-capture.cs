@@ -166,10 +166,12 @@ internal static class DesktopCapture {
           try { screens = Screen.AllScreens; } catch { /* 主线程读回后重试。 */ }
         });
         listing.Start();
-        // 在预热后换屏时重新定位，正常截图无需再触发一次跨屏布局。
-        Bounds actual;
-        if (!GetWindowRect(overlay,out actual) || Rectangle.FromLTRB(actual.Left,actual.Top,actual.Right,actual.Bottom) != area)
-          if (!SetWindowPos(overlay, new IntPtr(-1), area.X, area.Y, area.Width, area.Height, 0x0010)) return 3;
+        // 换屏时系统可能按新缩放再次改写窗口大小。正常预热命中时只读一次位置。
+        for (int pass = 0; ; pass++) {
+          Bounds actual;
+          if (GetWindowRect(overlay,out actual) && Rectangle.FromLTRB(actual.Left,actual.Top,actual.Right,actual.Bottom) == area) break;
+          if (pass == 2 || !SetWindowPos(overlay, new IntPtr(-1), area.X, area.Y, area.Width, area.Height, 0x0010)) return 3;
+        }
       } else if (args.Length == 4) {
         var crop = new Rectangle(int.Parse(args[0]), int.Parse(args[1]), int.Parse(args[2]), int.Parse(args[3]));
         if (!area.Contains(crop)) return 4;
