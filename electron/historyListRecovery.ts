@@ -19,12 +19,14 @@ export type HistoryListRecoveryHint = {
   sessionId?: string;
   cwd?: string;
   startedAt?: number;
+  verifyTurn?: boolean;
 };
 
 export type IndexedHistoryRecoveryItem = {
   providerId?: string;
   id?: string;
   resumeId?: string;
+  filePath?: string;
 };
 
 export type HistoryListRecoveryProject = {
@@ -48,25 +50,29 @@ function normalizeRecoveryProviderId(value: unknown): HistoryListRecoveryProvide
 }
 
 /**
- * 在当前项目的完整索引中精确定位目标，供分页外返回与恢复去重复用。
+ * 在项目完整索引中定位目标。null 表示来源冲突，不能退回只查首页或发起补扫。
  */
 export function findIndexedHistoryRecoveryTarget<T extends IndexedHistoryRecoveryItem>(
   hint: HistoryListRecoveryHint | undefined,
   items: ReadonlyArray<T>,
-): T | undefined {
+): T | null | undefined {
   const providerId = normalizeRecoveryProviderId(hint?.providerId);
   if (!providerId) return undefined;
   const identities = new Set(
     [hint?.threadId, hint?.sessionId].map((value) => normalizeRecoveryText(value, 512).toLowerCase()).filter(Boolean),
   );
   if (identities.size === 0) return undefined;
-  return items.find((item) => {
-    if (normalizeRecoveryProviderId(item.providerId) !== providerId) return false;
+  let match: T | undefined;
+  for (const item of items) {
+    if (normalizeRecoveryProviderId(item.providerId) !== providerId) continue;
     const itemIds = [item.id, item.resumeId]
       .map((value) => normalizeRecoveryText(value, 512).toLowerCase())
       .filter(Boolean);
-    return itemIds.some((identity) => identities.has(identity));
-  });
+    if (!itemIds.some((identity) => identities.has(identity))) continue;
+    if (match && (match.id !== item.id || (providerId !== "codex" && match.filePath !== item.filePath))) return null;
+    match ??= item;
+  }
+  return match;
 }
 
 /**
@@ -88,7 +94,7 @@ export function requestHistoryListRecovery(
   const rawStartedAt = Number(hint?.startedAt);
   const startedAt = Number.isFinite(rawStartedAt) && rawStartedAt > 0 ? rawStartedAt : undefined;
   if (identities.size === 0 && !startedAt) return false;
-  if (findIndexedHistoryRecoveryTarget(hint, indexedItems)) return false;
+  if (findIndexedHistoryRecoveryTarget(hint, indexedItems) !== undefined) return false;
 
   const cwd = normalizeRecoveryText(
     hint?.cwd || project.projectWslPath || project.projectWinPath,

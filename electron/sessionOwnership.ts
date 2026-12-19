@@ -1,0 +1,302 @@
+// SPDX-License-Identifier: Apache-2.0
+import { sha256Hex } from "./agentSessions/shared/crypto";
+import { uncToWsl } from "./wsl";
+import { findBestMatchingDirKeyScope, normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
+import type { IndexedHistoryRecoveryItem } from "./historyListRecovery";
+
+export type Notice = {
+  providerId?: string; tabId?: string; threadId?: string; turnId?: string; eventId?: string;
+  timestamp?: string; notificationKind?: string; completionKind?: string | null; hookEventName?: string;
+  agentId?: string; agentType?: string; transcriptPath?: string; cwd?: string; preview?: string; envLabel?: string;
+};
+export type IndexedTurnItem = IndexedHistoryRecoveryItem & { projectHash?: string; date?: number; dirKey?: string; codexRelationship?: { kind?: string } };
+type Item = IndexedTurnItem;
+type Input = { text: string; at: number; through?: number; turnId?: string };
+type Proof = { session: string; file: string; key: string; turnId?: string };
+type Turn = {
+  start: number; end?: number; outcome?: "done" | "failed" | "interrupted"; prompts: Map<string, number>; conflicts: Set<string>;
+  reading: number; versions: Map<string, { date: number; offset?: number }>; proofs: Map<string, Proof>; confirmed?: string; nativeId?: string; last?: Notice; lastAt?: number;
+};
+type Terminal = {
+  id: string; tab: string; provider: string; paths: string[]; owner?: number; session?: string;
+  hashes: string[]; prepared?: { key: string; at: number }; name?: string; turn?: Turn; queue: Notice[]; seen: Set<string>; retired: Set<string>;
+};
+type Pending = { event: Notice; candidates: Map<Terminal, Turn>; expires: number };
+type Delivery = Notice & { ptyId: string; startedAt?: number; binding?: string; restore?: boolean; finishedAt?: number; outcome?: Turn["outcome"] };
+const PENDING_MS = 120_000;
+
+/** 两种 WSL 共享名指向同一文件，发行版及 Linux 文件名大小写仍需区分。 */
+function historyFileKey(file: string) {
+  const info = uncToWsl(file.replace(/\//g, "\\"));
+  return info ? "wsl:" + info.distro.toLowerCase() + info.wslPath : normalizeDirKeyScopeValue(file);
+}
+
+/** 只在内存保留完整输入的摘要，忽略终端换行格式差异。 */
+function digest(text: string) {
+  return sha256Hex(text.trim().replace(/\r\n/g, "\n"));
+}
+
+/** 限制无界增长的事件编号集合。 */
+function remember(set: Set<string>, key: string) {
+  set.add(key);
+  if (set.size > 64) set.delete(set.values().next().value!);
+}
+
+/** 同一个终端跨窗口共享轮次，历史确认与完成消费相互独立。 */
+export class SessionOwnership {
+  private readonly live = new Map<string, Terminal>();
+  private pending: Pending[] = [];
+  private readonly reads = new Map<string, Promise<Input | undefined>>();
+  constructor(private readonly send: (owner: number, message: Delivery) => void) {}
+
+  /** 仅由成功创建终端的主进程登记，启动编号优先于页面快照。 */
+  open(id: string, tab: string, provider: string, paths: string[], owner: number, session?: string, hashes: string[] = []) {
+    if (!tab || !id) return;
+    this.live.set(id, { id, tab, provider, hashes, paths: paths.map(normalizeDirKeyScopeValue).filter(Boolean),
+      owner, session, queue: [], seen: new Set(), retired: new Set() });
+  }
+
+  /** 退出时清除事件，不能把多候选事件转给剩下的终端。 */
+  close(id: string) {
+    const terminal = this.live.get(id);
+    if (!terminal) return;
+    this.live.delete(id);
+    this.retire(terminal);
+  }
+
+  /** 移除已失效的轮次，不连带删除同批次其他终端等待的事件。 */
+  private retire(t: Terminal) {
+    const now = Date.now();
+    this.pending = this.pending.filter(p => {
+      p.candidates.delete(t);
+      return p.expires >= now && p.candidates.size > 0;
+    });
+  }
+
+  /** 页面销毁时终端仍可移回主窗口，交接期间暂存已确认事件。 */
+  releaseWindow(owner: number) {
+    for (const t of this.live.values()) if (t.owner === owner) t.owner = undefined;
+  }
+
+  /** 通知被点击时才查询当前窗口。 */
+  owner(tab: string) {
+    return [...this.live.values()].find(t => t.tab === tab)?.owner;
+  }
+
+  /** 已打开的独立窗口也要收到对应历史正文的增量刷新。 */
+  historyOwners(item: IndexedTurnItem) {
+    const owners = new Set<number>();
+    for (const t of this.live.values()) {
+      if (t.owner !== undefined && t.provider === item.providerId && t.session && (t.session === item.resumeId || t.session === item.id))
+        owners.add(t.owner);
+    }
+    return owners;
+  }
+
+  /** 移交期间只保存已判定归属的少量事件。 */
+  private deliver(t: Terminal, event: Notice, extra?: Partial<Delivery>) {
+    if (t.owner === undefined) {
+      if (!extra) {
+        if (t.queue.length >= 12) t.queue.shift();
+        t.queue.push(event);
+      }
+      return;
+    }
+    this.send(t.owner, { ...event, tabId: t.tab, providerId: t.provider, ptyId: t.id, startedAt: t.turn?.start, ...extra });
+  }
+
+  /** 页面只可上报自己持有的终端，旧页面迟到的结束请求无效。 */
+  action(owner: number, id: string, action: string, at: number, value?: string, name?: string) {
+    const t = this.live.get(id);
+    if (!t || (value !== undefined && (typeof value !== "string" || value.length > 65536))) return false;
+    if (action === "attach") {
+      if (t.owner !== undefined && t.owner !== owner) return false;
+      if (value && value.length <= 512) t.session ||= value;
+      if (typeof name === "string") t.name = name.slice(0, 256);
+      t.owner = owner;
+      const turn = t.turn;
+      this.deliver(t, {}, { restore: true, binding: turn?.confirmed, finishedAt: turn?.end, outcome: turn?.outcome });
+      const queue = t.queue.splice(0);
+      if (turn?.last && !turn.end && !queue.includes(turn.last)) queue.push(turn.last);
+      for (const event of queue) this.deliver(t, event);
+      return true;
+    }
+    if (owner !== t.owner) return false;
+    if (action === "release") {
+      t.owner = undefined;
+      return true;
+    }
+    if (!Number.isSafeInteger(at) || at <= 0 || at > Date.now() + 2000) return false;
+    if (action === "prepare" && value?.trim()) {
+      t.prepared = { key: digest(value), at };
+      return true;
+    }
+    const prepared = action === "start" && t.prepared && at - t.prepared.at <= 10000 && at >= t.prepared.at ? t.prepared : undefined;
+    if (action === "start") {
+      delete t.prepared;
+      if (t.turn && at <= t.turn.start) return false;
+      if (t.turn?.nativeId) remember(t.retired, t.turn.nativeId);
+      this.retire(t);
+      t.turn = { start: at, reading: 0, prompts: new Map(), conflicts: new Set(), versions: new Map(), proofs: new Map() };
+    }
+    const turn = t.turn;
+    if (!turn || turn.start !== at || turn.end) return false;
+    if (action === "finish" || action === "cancel") {
+      turn.end = Date.now();
+      turn.outcome = action === "finish" ? "done" : value === "failed" ? "failed" : "interrupted";
+      delete turn.last;
+      if (action === "cancel") turn.prompts.clear();
+      return true;
+    }
+    if (action !== "start" && action !== "append") return false;
+    const key = value?.trim() ? digest(value) : prepared?.key;
+    if (!key || turn.prompts.size >= 12) return true;
+    if (!turn.prompts.has(key)) turn.prompts.set(key, action === "append" ? Date.now() : value ? at : prepared!.at);
+    for (const peer of this.live.values()) {
+      const other = peer.turn;
+      if (peer === t || !other || peer.provider !== t.provider || !peer.paths.some(p => t.paths.includes(p))) continue;
+      const earliest = t.provider === "antigravity" ? Math.floor(at / 1000) * 1000 : at;
+      if (other.prompts.has(key) && (!other.end || other.end >= earliest)) {
+        other.conflicts.add(key);
+        turn.conflicts.add(key);
+      }
+    }
+    return true;
+  }
+
+  /** 按最具体的项目目录过滤，子目录项目不能被父项目抢走。 */
+  private scope(provider: string, cwd?: string, direct?: Terminal) {
+    const all = [...this.live.values()];
+    const best = cwd && findBestMatchingDirKeyScope(cwd, all.flatMap(t => t.paths));
+    return all.filter(t => t.provider === provider && (best ? t.paths.includes(best)
+      : (!cwd || provider !== "codex") && (direct ? t === direct || t.paths.some(p => direct.paths.includes(p)) : !cwd)));
+  }
+
+  /** 接收五种已经解析的原生事件。未知会话独立等待，不借用任何标签。 */
+  notify(event: Notice) {
+    const provider = event.providerId || "codex";
+    const direct = [...this.live.values()].find(t => t.tab === event.tabId && t.provider === provider);
+    if (event.tabId && !direct) return;
+    const peers = this.scope(provider, event.cwd, direct);
+    const at = Date.parse(event.timestamp || "");
+    const session = event.threadId?.trim();
+    const sub = event.completionKind === "subagent" || event.hookEventName === "SubagentStop" || event.agentId;
+    if (sub) {
+      if (direct && peers.includes(direct) && !event.notificationKind) this.deliver(direct, { ...event, completionKind: "subagent" });
+      return;
+    }
+    if (!direct && (provider === "codex" || peers.filter(t => !event.envLabel || t.name === event.envLabel).length !== 1)) return;
+    const known = peers.filter(t => session && t.session === session);
+    if (known.length > 1 || (!known.length && session && [...this.live.values()].some(t => t.provider === provider && t.session === session))) return;
+    const eligible = peers.filter(t => t.turn && !t.turn.end && (!Number.isFinite(at) || t.turn.start <= at));
+    if (known.length === 1) {
+      this.forward(known[0], event);
+      return;
+    }
+    const target = direct || peers.find(t => !event.envLabel || t.name === event.envLabel);
+    // 重复输入的冲突不会随另一方退出、完成而消失。无会话号的回执也不能越过冲突。
+    const conflict = eligible.length > 1 || eligible.some(t => t.turn?.conflicts.size);
+    if (target && !conflict && peers.includes(target) && (!eligible.length || eligible.includes(target))
+      && (target.turn?.end || !target.turn?.confirmed || !session || target.turn.confirmed === session)) {
+      this.forward(target, event);
+      return;
+    }
+    if (!session || !Number.isFinite(at) || !eligible.length) return;
+    this.pending = this.pending.filter(p => p.expires >= Date.now());
+    if (this.pending.length >= 128) this.pending.shift();
+    this.pending.push({ event, candidates: new Map(eligible.map(t => [t, t.turn!])), expires: Date.now() + PENDING_MS });
+  }
+
+  /** 拒绝已处理轮次、过期回执和重复文件事件。 */
+  private forward(t: Terminal, event: Notice) {
+    const turn = t.turn;
+    const at = Date.parse(event.timestamp || "");
+    const start = event.notificationKind === "started";
+    if ((event.eventId && t.seen.has(event.eventId)) || (event.turnId && t.retired.has(event.turnId))) return;
+    if (turn?.end && event.turnId && event.turnId === turn.nativeId) return;
+    if (turn && (at < turn.start || at < (turn.lastAt || 0) || (turn.end && (!start || !(at > turn.end))))) return;
+    if (turn && !turn.end) {
+      if (turn.nativeId && event.turnId && turn.nativeId !== event.turnId && !start) return;
+      if (start && turn.nativeId && event.turnId && turn.nativeId !== event.turnId) remember(t.retired, turn.nativeId);
+      if (event.turnId) turn.nativeId = event.turnId;
+      if (Number.isFinite(at)) turn.lastAt = at;
+      if (!event.notificationKind || start) turn.last = event;
+    }
+    if (event.eventId) remember(t.seen, event.eventId);
+    this.deliver(t, event);
+  }
+
+  /** 只读取有本轮提交且尚未确认的项目增量，整批核对后再写回。 */
+  async observe(items: readonly Item[], read: (item: Item, cursor: { offset?: number }) => Promise<Input | undefined>) {
+    const now = Date.now();
+    const waiting = [...this.live.values()].filter(t => t.turn?.prompts.size && !t.turn.confirmed && (!t.turn.end || now - t.turn.end < PENDING_MS));
+    if (!waiting.length) return;
+    const batch = new Map<Terminal, Turn>();
+    let overflow = false;
+    const work: Promise<void>[] = [];
+    for (const item of items) {
+      const session = item.resumeId || (item.providerId === "codex" ? item.id : undefined);
+      if (!session || !item.providerId || !item.filePath || !item.dirKey || item.codexRelationship?.kind === "subagent") continue;
+      if (!waiting.some(t => t.provider === item.providerId && Number(item.date) >= t.turn!.start - 2000)) continue;
+      const peers = this.scope(item.providerId, item.dirKey);
+      if (!peers.length && item.providerId === "gemini" && item.projectHash)
+        peers.push(...[...this.live.values()].filter(t => t.provider === "gemini" && t.hashes.includes(item.projectHash!)));
+      const date = Number(item.date);
+      const candidates = peers.filter(t => waiting.includes(t) && date >= t.turn!.start - 2000
+        && (t.turn!.versions.get(item.filePath!)?.date ?? -1) < date);
+      if (!candidates.length) continue;
+      const turns = candidates.map(t => t.turn!);
+      if (work.length >= 24) {
+        overflow = true;
+        break;
+      }
+      for (const [i, t] of candidates.entries()) {
+        if (!batch.has(t)) turns[i].reading++;
+        batch.set(t, turns[i]);
+      }
+      const key = JSON.stringify([item.providerId, item.filePath, date]);
+      const offset = Math.min(...turns.map(turn => turn.versions.get(item.filePath!)?.offset || 0));
+      const cursor = { date, offset };
+      const request = this.reads.get(key) || read({ ...item, resumeId: session }, cursor).finally(() => this.reads.delete(key));
+      this.reads.set(key, request);
+      work.push(request.then(input => {
+        for (const turn of turns) {
+          if (turn.versions.size >= 32) turn.versions.delete(turn.versions.keys().next().value!);
+          const previous = turn.versions.get(item.filePath!);
+          if (!previous || previous.date < date) turn.versions.set(item.filePath!, cursor);
+        }
+        if (!input?.text || !Number.isFinite(input.at)) return;
+        const key = digest(input.text);
+        for (const [i, t] of candidates.entries()) {
+          const turn = turns[i];
+          const submitted = turn.prompts.get(key);
+          if (t.turn !== turn || submitted === undefined || turn.conflicts.has(key)
+            || (input.at < submitted && (!input.through || input.through < submitted || date < submitted))
+            || input.at > (turn.end || Date.now()) || turn.proofs.size >= 12) continue;
+          if (peers.some(peer => peer !== t && peer.session === session)) continue;
+          const file = historyFileKey(item.filePath!);
+          turn.proofs.set(file, { session, file, key, turnId: input.turnId });
+        }
+      }).catch(() => {}));
+    }
+    await Promise.all(work);
+    for (const [t, turn] of batch) {
+      // 列表查询和索引推送可能同时在读不同文件，最后一批返回才有资格确认唯一性。
+      if (--turn.reading || overflow || this.live.get(t.id) !== t || t.turn !== turn || turn.confirmed || turn.proofs.size !== 1) continue;
+      const proof = [...turn.proofs.values()][0];
+      if (!turn.prompts.has(proof.key) || turn.conflicts.has(proof.key)) continue;
+      if (turn.nativeId && proof.turnId && turn.nativeId !== proof.turnId) continue;
+      const events = this.pending.filter(p => p.candidates.get(t) === turn && p.event.threadId === proof.session && p.expires >= Date.now());
+      const notices = events.map(p => p.event);
+      if (turn.last?.threadId === proof.session) notices.push(turn.last);
+      if (turn.last?.threadId && turn.last.threadId !== proof.session && !events.length) continue;
+      if (notices.some(event => (proof.turnId && event.turnId && proof.turnId !== event.turnId)
+        || (t.provider === "gemini" && event.transcriptPath && historyFileKey(event.transcriptPath) !== proof.file))) continue;
+      if ([...this.live.values()].some(peer => peer !== t && peer.provider === t.provider && peer.session === proof.session)) continue;
+      t.session = turn.confirmed = proof.session;
+      this.deliver(t, {}, { binding: proof.session });
+      this.pending = this.pending.filter(p => !events.includes(p));
+      if (!turn.end) for (const { event } of events) this.forward(t, event);
+    }
+  }
+}

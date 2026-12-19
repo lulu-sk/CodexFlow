@@ -312,7 +312,7 @@ import {
   type PersistedRecoveryTabInput,
   type PersistedRecoveryWorktreeCreateDraft,
 } from "@/lib/renderer-draft-recovery";
-import { findBestMatchingProjectScopeKey, pathMatchesProjectScope } from "@/lib/path-scope";
+import { findBestMatchingProjectScopeKey, normalizePathScopeKey, pathMatchesProjectScope } from "@/lib/path-scope";
 import { cn } from "@/lib/utils";
 import {
   cloneBuildRunCommandConfig,
@@ -573,6 +573,7 @@ type HistoryTabLookupContext = {
   projectId: string;
   tab: ConsoleTab;
   project: Project;
+  pendingThreadId?: string;
   signature: string;
 };
 
@@ -580,6 +581,15 @@ type HistoryTabMatchCacheEntry = {
   signature: string;
   sessions: HistorySession[];
   match: HistorySession;
+};
+
+type HistoryTurnInput = { text: string; at: number; turnId?: string };
+type HistoryTurnCandidate = {
+  sessionId: string;
+  turnId: string;
+  at: number;
+  transcriptPath?: string;
+  owners?: { id: string; pty: string; startedAt: number; turn?: number }[];
 };
 
 type HistoryBindingRetryState = {
@@ -686,6 +696,12 @@ type CompletionPreviewNormalizeOptions = {
 };
 
 type ExternalAgentCompletePayload = {
+  ptyId?: string;
+  startedAt?: number;
+  binding?: string;
+  restore?: boolean;
+  finishedAt?: number;
+  outcome?: "failed" | "interrupted" | "done";
   inputKind?: "question" | "approval";
   notificationKind?: "attention" | "started" | "interrupted" | "failed";
   providerId?: string;
@@ -702,6 +718,7 @@ type ExternalAgentCompletePayload = {
   threadId?: string;
   turnId?: string;
   cwd?: string;
+  transcriptPath?: string;
   sqliteHome?: string;
 };
 
@@ -2007,7 +2024,11 @@ export default function CodexFlowManagerUI() {
   });
   const agentTurnCtxMenuRef = useRef<HTMLDivElement | null>(null);
   const completionSnapshotRef = useRef<Record<string, CompletionSnapshot>>({});
-  const externalTurnByTabRef = useRef<Record<string, { turnId: string; threadId?: string; at: number; ended: boolean }>>({});
+  const externalTurnByTabRef = useRef<Record<string, {
+    turnId: string; threadId?: string; at: number; ended: boolean;
+    sourceTabId?: string; pendingHistory?: "direct" | "shared"; checkingHistory?: boolean;
+  }>>({});
+  const historyCandidateByTabRef = useRef<Record<string, HistoryTurnCandidate>>({});
   const codexProgramByTabRef = useRef<Record<string, TerminalProgramStatus>>({});
   const attentionSnapshotRef = useRef<Record<string, { preview: string; ts: number; kind?: string; external: boolean; turn?: number }>>({});
   const codexTurnCompletionProbeByTabRef = useRef<Record<string, {
@@ -2058,11 +2079,6 @@ export default function CodexFlowManagerUI() {
     const safeTabId = String(tabId || "").trim();
     const safeSessionId = String(sessionId || "").trim();
     if (!safeTabId || !safeSessionId) return false;
-    if (completeActiveDiscovery) {
-      delete historyActiveTurnStartedAtByTabRef.current[safeTabId];
-      delete historyMatchByTabRef.current[safeTabId];
-    }
-    agentSessionIdByTabRef.current[safeTabId] = safeSessionId;
     const env = tabExecEnvByTabRef.current[safeTabId];
     const result = bindHistorySessionIdToTabs(
       tabsByProjectRef.current,
@@ -2072,6 +2088,11 @@ export default function CodexFlowManagerUI() {
       env?.terminal === "wsl" && env.distro ? env.distro : toShellLabel(env?.terminal ?? "wsl"),
     );
     if (!result.projectId) return false;
+    if (completeActiveDiscovery) {
+      delete historyActiveTurnStartedAtByTabRef.current[safeTabId];
+      delete historyMatchByTabRef.current[safeTabId];
+    }
+    agentSessionIdByTabRef.current[safeTabId] = safeSessionId;
     tabProjectRef.current[safeTabId] = result.projectId;
     if (!result.changed) return true;
     tabsByProjectRef.current = result.tabsByProject;
@@ -2087,11 +2108,27 @@ export default function CodexFlowManagerUI() {
     const safeTabId = String(tabId || "").trim();
     if (!safeTabId) return;
     const state = historyBindingRetryByTabRef.current.get(safeTabId);
+    // 候选只在本轮等待期内有效，超时后释放占用，保留已确认的历史。
+    if (state && state.expiresAt <= Date.now()) {
+      if (externalTurnByTabRef.current[safeTabId]?.pendingHistory) delete externalTurnByTabRef.current[safeTabId];
+      delete historyCandidateByTabRef.current[safeTabId];
+    }
     if (state?.timerId !== null && state?.timerId !== undefined) {
       try { window.clearTimeout(state.timerId); } catch {}
     }
     historyBindingRetryByTabRef.current.delete(safeTabId);
   }, []);
+
+  /** 窗口移交或终端退出后，旧的异步查询和通知都不能再认领这个标签。 */
+  const clearTerminalHistoryLookup = useCallback((tabId: string) => {
+    clearHistoryBindingRetry(tabId);
+    historyFollowTabIdsRef.current.delete(tabId);
+    delete historyMatchByTabRef.current[tabId];
+    delete historyActiveTurnStartedAtByTabRef.current[tabId];
+    delete externalTurnByTabRef.current[tabId];
+    delete historyCandidateByTabRef.current[tabId];
+    delete agentSessionIdByTabRef.current[tabId];
+  }, [clearHistoryBindingRetry]);
 
   /**
    * 在完成通知后用有限次数短延迟重查历史；次数耗尽后保留标记，等待索引新增事件恢复。
@@ -2180,7 +2217,7 @@ export default function CodexFlowManagerUI() {
           try { registerPtyForTab(next.tabId, next.ptyId); } catch {}
           try { tm.setPty(next.tabId, next.ptyId); } catch {}
           // 主任务开始后拖出窗口，接收方仍需用原始轮次处理完成事件。
-          void window.host.aiControl?.sessionInfo(next.ptyId).then(info => {
+          if (!window.host.notifications?.turn) void window.host.aiControl?.sessionInfo(next.ptyId).then(info => {
             const restoredAt = info?.startedAt;
             if (!restoredAt || ptyByTabRef.current[next.tabId] !== next.ptyId || !isQueuedTabStillVisible(next.tabId, next.windowId)) return;
             const timer = agentTurnTimerByTabRef.current[next.tabId];
@@ -2703,6 +2740,8 @@ export default function CodexFlowManagerUI() {
     const previousTabsByProject = tabsByProjectRef.current;
     const moved = moveTabBetweenWindows(previousTabsByProject, safeTabId, safeWindowId);
     if (!moved.changed || !moved.movedProjectId) return;
+    const pid = ptyByTabRef.current[safeTabId];
+    if (pid && safeWindowId !== currentWindowId) void window.host.notifications?.turn?.(pid, "release").catch(() => {});
 
     const previousActiveTabId = activeTabIdRef.current;
     const nextActiveTabByProject = { ...activeTabByProject };
@@ -3052,6 +3091,8 @@ export default function CodexFlowManagerUI() {
       [nextWindowId]: buildWindowUiStateSnapshot(moved.movedProjectId, { [moved.movedProjectId]: safeTabId }, previousShowHistoryPanel, movedProjectName),
     };
 
+    const pid = ptyByTabRef.current[safeTabId];
+    if (pid) void window.host.notifications?.turn?.(pid, "release").catch(() => {});
     persistConsoleSessionSnapshot(moved.nextTabsByProject, { windowUiStateById: nextWindowUiStateById });
     setTabsByProject(moved.nextTabsByProject);
     if (previousActiveTabId === safeTabId) {
@@ -3075,6 +3116,7 @@ export default function CodexFlowManagerUI() {
       [currentWindowId]: buildWindowUiStateSnapshot(previousSelectedProjectId, previousActiveTabByProject, previousShowHistoryPanel, previousProjectName),
     };
     delete rollbackWindowUiStateById[nextWindowId];
+    if (pid && ptyToTabRef.current[pid] === safeTabId) void window.host.notifications?.turn?.(pid, "attach").catch(() => {});
     persistConsoleSessionSnapshot(previousTabsByProject, { windowUiStateById: rollbackWindowUiStateById });
     setTabsByProject(previousTabsByProject);
     setActiveTabByProject(previousActiveTabByProject);
@@ -3246,15 +3288,15 @@ export default function CodexFlowManagerUI() {
   function signalControlTurn(id: string, timer: AgentTurnTimerState | undefined, state: TurnSignal["state"], preview?: string, input?: Pick<TurnSignal, "kind" | "prompt">) {
     const pid = ptyByTabRef.current[id];
     if (!timer || timer.manual || !pid || ptyToTabRef.current[pid] !== id) return;
+    if (state === "failed" || state === "interrupted")
+      void window.host.notifications?.turn?.(pid, "cancel", timer.startedAt, state).catch(() => {});
     void window.host?.aiControl?.signal(pid, { state, startedAt: timer.startedAt, preview: state === "done" ? preview : preview?.slice(0, 2048), ...input }).catch(() => {});
   }
 
   /** 手动计时不查找会话，真正开始对话时保留秒表起点。 */
-  const startAgentTurnTimer = useCallback((tabId: string, { sessionId, manual, restoredAt }: { sessionId?: string; manual?: boolean; restoredAt?: number } = {}) => {
+  const startAgentTurnTimer = useCallback((tabId: string, { manual, restoredAt, prompt }: { manual?: boolean; restoredAt?: number; prompt?: string } = {}) => {
     const id = String(tabId || "").trim();
     if (!id) return;
-    // 开始通知已确认会话时，首次预取就按编号查询，避免同项目的旧会话接管标签。
-    const historyBound = !!sessionId && bindHistorySessionIdToTab(id, sessionId, true);
     const current = agentTurnTimerByTabRef.current[id];
     if (!restoredAt && current?.status === "working" && (!current.manual || manual)) {
       if (!manual) prefetchHistoryForTabSilently(id, true);
@@ -3262,6 +3304,7 @@ export default function CodexFlowManagerUI() {
     }
     resetCodexErrorScanForTab(id, "timer-start", { keepAttempts: true });
     delete externalTurnByTabRef.current[id];
+    delete historyCandidateByTabRef.current[id];
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
     const now = restoredAt ?? Date.now();
@@ -3278,14 +3321,18 @@ export default function CodexFlowManagerUI() {
     };
     setAgentTurnTimerByTab((prev) => ({ ...prev, [id]: nextState }));
     if (!manual) {
-      if (!historyBound) historyActiveTurnStartedAtByTabRef.current[id] = now;
+      const pid = ptyByTabRef.current[id];
+      if (!restoredAt && pid) {
+        void window.host.notifications?.turn?.(pid, "start", nextState.startedAt, prompt && prompt.length <= 65536 ? prompt : undefined).catch(() => {});
+      }
+      historyActiveTurnStartedAtByTabRef.current[id] = now;
       delete historyMatchByTabRef.current[id];
       scheduleHistoryBindingRetry(id);
       prefetchHistoryForTabSilently(id, true);
     }
     notifyLog(`agentTimer.start tab=${id}`);
     if (!restoredAt) signalControlTurn(id, nextState, "working");
-  }, [bindHistorySessionIdToTab, notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
+  }, [notifyLog, prefetchHistoryForTabSilently, resetCodexErrorScanForTab, resolveTabProviderId, scheduleHistoryBindingRetry, tm]);
 
   /**
    * 在收到代理完成通知时结束计时，并固化本轮总耗时，同时记入历史。
@@ -4088,14 +4135,26 @@ export default function CodexFlowManagerUI() {
 
   useEffect(() => {
     const onKeyDownCapture = (event: KeyboardEvent) => {
-      if (event.key !== "Escape") return;
+      if (event.key !== "Escape" && event.key !== "Enter") return;
       if (!isNodeInsideTerminal(event.target) && !isNodeInsideTerminal(document.activeElement)) return;
       const tabId = activeTabIdRef.current;
-      if (tabId) handleAgentEscape(tabId);
+      if (!tabId) return;
+      if (event.key === "Escape") return handleAgentEscape(tabId);
+      // 直接在终端回车时只取可辨认的单行输入框，不能记录逐键输入或密码提示。
+      const pid = ptyByTabRef.current[tabId];
+      if (!pid || !window.host.notifications?.turn || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
+        || !shouldEnableAgentTimerForProvider(resolveTabProviderId(tabId))) return;
+      const screen = tm.readTerminalCursorTextSnapshot(tabId, { linesBefore: 0, linesAfter: 0, maxChars: 4096 });
+      const prompt = screen?.lines[screen.cursorAbsY - screen.startAbsY]?.match(/^\s*[›❯>]\s+(.+)$/u)?.[1]?.trim();
+      if (!prompt || prompt.length >= 4090) return;
+      const timer = agentTurnTimerByTabRef.current[tabId];
+      if (timer?.status === "working" && !timer.manual)
+        void window.host.notifications.turn(pid, "append", timer.startedAt, prompt).catch(() => {});
+      else void window.host.notifications.turn(pid, "prepare", Date.now(), prompt).catch(() => {});
     };
     document.addEventListener("keydown", onKeyDownCapture, true);
     return () => { document.removeEventListener("keydown", onKeyDownCapture, true); };
-  }, [handleAgentEscape]);
+  }, [handleAgentEscape, resolveTabProviderId, shouldEnableAgentTimerForProvider, tm]);
 
   /**
    * 当标签集合变化时，清理已不存在标签页的计时状态，防止状态泄漏。
@@ -4165,8 +4224,8 @@ export default function CodexFlowManagerUI() {
    */
   function computeRunningTaskTotal(map: Record<string, AgentTurnTimerState>): number {
     let total = 0;
-    for (const state of Object.values(map)) {
-      if (state?.status === "working") total += 1;
+    for (const [tabId, state] of Object.entries(map)) {
+      if (state?.status === "working" && isQueuedTabStillVisible(tabId, currentWindowId)) total += 1;
     }
     return total;
   }
@@ -4176,8 +4235,8 @@ export default function CodexFlowManagerUI() {
    */
   function computeFailedTaskTotal(map: Record<string, AgentTurnTimerState>): number {
     let total = 0;
-    for (const state of Object.values(map)) {
-      if (state?.status === "failed" && !state.errorAcknowledgedAt) total += 1;
+    for (const [tabId, state] of Object.entries(map)) {
+      if (state?.status === "failed" && !state.errorAcknowledgedAt && isQueuedTabStillVisible(tabId, currentWindowId)) total += 1;
     }
     return total;
   }
@@ -4490,13 +4549,13 @@ export default function CodexFlowManagerUI() {
   /**
    * 根据外部通知负载推断对应的 tabId。
    */
-  function resolveExternalTabId(payload: ExternalAgentCompletePayload): string | null {
+  function resolveExternalTabId(payload: ExternalAgentCompletePayload, purpose: "notification" | "local-start" = "notification"): string | null {
     return resolveAgentCompletionTab(payload, {
       tabsByProject: tabsByProjectRef.current,
       projects: projectsRef.current,
       sessionIdByTab: agentSessionIdByTabRef.current,
       timersByTab: agentTurnTimerByTabRef.current,
-    });
+    }, purpose);
   }
 
   /** 复用系统通知及点击跳转，等待输入时使用独立标题。 */
@@ -4799,7 +4858,7 @@ export default function CodexFlowManagerUI() {
   /**
    * 处理代理完成事件，统一刷新通知、铃声、用量与本轮输入计时状态。
    */
-  function handleAgentCompletion(
+  async function handleAgentCompletion(
     tabId: string,
     preview: string,
     source: CompletionEventSource = "unknown",
@@ -4828,11 +4887,18 @@ export default function CodexFlowManagerUI() {
       return;
     }
     const providerId = resolveTabProviderId(tabId);
+    const timer = agentTurnTimerByTabRef.current[tabId];
+    const pid = ptyByTabRef.current[tabId];
+    // 先同步结清本地计时，同一批终端输出中紧接着的 working 才能开始新一轮。
+    const guarded = pid && timer && !timer.manual && shouldEnableAgentTimerForProvider(providerId) && window.host.notifications?.turn;
+    if (guarded && (!hasWorkingTimer || ptyToTabRef.current[pid] !== tabId)) return;
+    const claim = guarded ? guarded(pid, "finish", timer.startedAt) : undefined;
     if (shouldEnableAgentTimerForProvider(providerId)) completeAgentTurnTimer(tabId, cleanedPreview);
     else cancelAgentTurnTimer(tabId, "provider-not-supported");
     prefetchHistoryForTabSilently(tabId, true);
     scheduleHistoryBindingRetry(tabId);
     recordCompletionSnapshot(tabId, cleanedPreview, source);
+    if (claim && !await claim.catch(() => false)) return;
     const foreground = isAppForeground();
     const activeMatch = activeTabIdRef.current === tabId;
     notifyLog(`handleAgentCompletion tab=${tabId} source=${source} previewLength=${cleanedPreview.length} sound=${notificationPrefsRef.current.sound} foreground=${foreground ? '1' : '0'} activeMatch=${activeMatch ? '1' : '0'}`);
@@ -6032,6 +6098,9 @@ export default function CodexFlowManagerUI() {
 
     // 关键：先更新映射，确保此后到达的流量具备正确归属
     ptyToTabRef.current[ptyId] = tabId;
+    const registeredTab = tabsByProjectRef.current[tabProjectRef.current[tabId]]?.find(tab => tab.id === tabId);
+    void window.host.notifications?.turn?.(ptyId, "attach", 0,
+      agentSessionIdByTabRef.current[tabId] || registeredTab?.historySessionId, registeredTab?.name).catch(() => {});
     notifyLog(`registerPtyForTab mapping set tab=${tabId} pty=${ptyId}`);
 
     let off: (() => void) | undefined;
@@ -7266,21 +7335,31 @@ export default function CodexFlowManagerUI() {
       }
     }
     const project = projectsRef.current.find((item) => item.id === projectId) || null;
-    if (!tab || !project) return null;
+    if (!tab || !project || !isTabOwnedByWindow(tab, currentWindowId)) return null;
     const activeTurnStartedAt = Number(historyActiveTurnStartedAtByTabRef.current[safeTabId]);
     const hasActiveDiscovery = Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0;
     const threadId = String(agentSessionIdByTabRef.current[safeTabId] || tab.historySessionId || "").trim().toLowerCase();
+    const turn = externalTurnByTabRef.current[safeTabId];
+    const candidate = historyCandidateByTabRef.current[safeTabId];
+    const pendingThreadId = tab.engineExitCode ? undefined : turn?.pendingHistory ? turn.threadId : candidate?.sessionId;
     const signature = JSON.stringify([
       project.id,
       project.wslPath,
       project.winPath,
       tab.providerId,
       Number(tab.createdAt || 0),
+      tab.windowId,
+      tab.engineExitCode,
+      ptyByTabRef.current[safeTabId],
       hasActiveDiscovery ? activeTurnStartedAt : 0,
       threadId,
+      pendingThreadId,
+      pendingThreadId && (candidate?.turnId || turn?.turnId),
+      candidate?.at,
+      candidate?.transcriptPath,
     ]);
-    return { tabId: safeTabId, projectId, tab, project, signature };
-  }, []);
+    return { tabId: safeTabId, projectId, tab, project, pendingThreadId, signature };
+  }, [currentWindowId]);
 
   /**
    * 保留正在阅读或由终端绑定的会话，避免分页更新中断详情。
@@ -7313,17 +7392,20 @@ export default function CodexFlowManagerUI() {
   const collectHistorySessionIdsBoundToOtherTabs = useCallback((tabId: string): string[] => {
     const safeTabId = String(tabId || "").trim();
     const sessionIds = new Set<string>();
+    const providerId = resolveTabProviderId(safeTabId);
     for (const tabs of Object.values(tabsByProjectRef.current)) {
       for (const tab of tabs || []) {
-        if (tab.id === safeTabId) continue;
+        if (tab.id === safeTabId || tab.providerId !== providerId) continue;
         const storedSessionId = String(tab.historySessionId || "").trim();
         const runtimeSessionId = String(agentSessionIdByTabRef.current[tab.id] || "").trim();
         if (storedSessionId) sessionIds.add(storedSessionId);
         if (runtimeSessionId) sessionIds.add(runtimeSessionId);
+        const turn = externalTurnByTabRef.current[tab.id];
+        if (!tab.engineExitCode && turn?.pendingHistory && turn.threadId) sessionIds.add(turn.threadId);
       }
     }
     return Array.from(sessionIds);
-  }, []);
+  }, [resolveTabProviderId]);
 
   /**
    * 查看终端历史时跟随晚到的绑定；用户手动选择其他历史后停止跟随。
@@ -7353,6 +7435,8 @@ export default function CodexFlowManagerUI() {
     context: HistoryTabLookupContext,
     sessions: HistorySession[],
     mergeIntoVisibleList: boolean,
+    turnPrompt?: string,
+    matchedInput?: HistoryTurnInput,
   ): HistoryTabMatchCacheEntry | null => {
     const currentContext = resolveHistoryTabLookupContext(context.tabId);
     if (!currentContext || currentContext.signature !== context.signature) return null;
@@ -7363,11 +7447,58 @@ export default function CodexFlowManagerUI() {
     if (currentContext.tab.engineExitCode && !currentSessionId) return null;
     const activeTurnStartedAt = Number(historyActiveTurnStartedAtByTabRef.current[currentContext.tabId]);
     const hasActiveDiscovery = Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0;
+    const codex = currentContext.tab.providerId === "codex";
+    const { tabId, pendingThreadId } = currentContext;
+    // 空白标签没有发起过任务，不能仅凭创建时间领走同项目的旧历史。
+    if (!pendingThreadId && !currentSessionId && !hasActiveDiscovery) return null;
+    const timer = agentTurnTimerByTabRef.current[tabId];
+    // 桌面端只有主进程可以确认换号。页面只定位已确认编号，不能从时间或预览猜测。
+    if (window.host.notifications?.turn) {
+      if (!currentSessionId) return null;
+      const match = findBestHistorySessionForTab(sessions, { providerId: currentContext.tab.providerId, currentSessionId, tabCreatedAt: currentContext.tab.createdAt });
+      if (!match || ![match.resumeId, match.id].some(id => id?.toLowerCase() === currentSessionId.toLowerCase())) return null;
+      if (mergeIntoVisibleList && shouldMergeHistoryPrefetchIntoVisibleList(currentContext.projectId, historyScopeDescriptorRef.current))
+        setHistorySessions(current => mergeHistorySessions(current, sessions));
+      if (!currentContext.tab.historySessionId) bindHistorySessionIdToTab(tabId, currentSessionId);
+      const entry = { signature: currentContext.signature, sessions, match };
+      historyMatchByTabRef.current[tabId] = entry;
+      if (!hasActiveDiscovery) clearHistoryBindingRetry(tabId);
+      revealPendingHistoryMatch(currentContext, match);
+      return entry;
+    }
+    const otherUnboundTurns = [];
+    const turn = externalTurnByTabRef.current[tabId];
+    const candidate = historyCandidateByTabRef.current[tabId];
+    let unconfirmedPeer = turn?.pendingHistory === "shared" || (codex && !!candidate);
+    if (codex && (pendingThreadId || !currentSessionId)) {
+      for (const peer of tabsByProjectRef.current[currentContext.projectId]) {
+        if (peer.id === tabId || peer.providerId !== "codex" || peer.engineExitCode) continue;
+        const other = externalTurnByTabRef.current[peer.id];
+        if (other?.pendingHistory) continue;
+        const peerTimer = agentTurnTimerByTabRef.current[peer.id];
+        // 共享通知可能早于真正提交的终端进入工作状态。新旧标签一律核对，除非对方当时已确认别的会话。
+        if (pendingThreadId) {
+          if (!other?.threadId || !peerTimer || peerTimer.manual || peerTimer.startedAt > turn.at
+            || (peerTimer.finishedAt ?? Infinity) < turn.at) unconfirmedPeer = true;
+          continue;
+        }
+        const unbound = !peer.historySessionId && !agentSessionIdByTabRef.current[peer.id];
+        const overlaps = peerTimer && !peerTimer.manual && peerTimer.startedAt <= (timer?.finishedAt ?? Infinity)
+          && (peerTimer.finishedAt ?? Infinity) >= timer?.startedAt;
+        // 已有历史的终端也可能正在切换会话，开始通知到达前不能让另一标签仅凭时间抢先认领。
+        if ((overlaps && !other?.threadId) || ((unbound || !peerTimer) && !timer?.finishedAt))
+          unconfirmedPeer = true;
+        const startedAt = historyActiveTurnStartedAtByTabRef.current[peer.id];
+        if (unbound && startedAt) otherUnboundTurns.push({ startedAt, finishedAt: peerTimer?.finishedAt });
+      }
+    }
     const match = findBestHistorySessionForTab(sessions, {
       providerId: currentContext.tab.providerId,
-      threadId: hasActiveDiscovery ? undefined : currentSessionId,
+      threadId: pendingThreadId || (hasActiveDiscovery ? undefined : currentSessionId),
       tabCreatedAt: currentContext.tab.createdAt,
       activeTurnStartedAt: hasActiveDiscovery ? activeTurnStartedAt : undefined,
+      activeTurnFinishedAt: timer?.finishedAt,
+      otherUnboundTurns,
       currentSessionId,
       excludedSessionIds: collectHistorySessionIdsBoundToOtherTabs(currentContext.tabId),
     });
@@ -7381,25 +7512,105 @@ export default function CodexFlowManagerUI() {
       const cached = historyMatchByTabRef.current[currentContext.tabId];
       return cached?.signature === currentContext.signature ? cached : null;
     }
-    const bindingSessionId = String(
-      hasActiveDiscovery
-        ? (match.resumeId || match.id || "")
-        : (currentSessionId || match.resumeId || match.id || ""),
-    ).trim();
+    let ownerId = tabId;
+    if (!codex && pendingThreadId) {
+      // 通知编号和文件路径都来自引擎，须再核对本地实际提交，不能把两者当作两份独立证明。
+      const path = candidate?.transcriptPath;
+      if (!matchedInput?.text || !candidate || !match.resumeId
+        || match.resumeId.toLowerCase() !== pendingThreadId.toLowerCase()
+        || (path && normalizePathScopeKey(path) !== normalizePathScopeKey(match.filePath || ""))
+        || (matchedInput.turnId && candidate.turnId && matchedInput.turnId !== candidate.turnId)) return null;
+      const owners = candidate.owners?.filter(({ id, pty, startedAt, turn }) => {
+        const active = agentTurnTimerByTabRef.current[id];
+        const scan = codexErrorScanByTabRef.current[id];
+        return ptyByTabRef.current[id] === pty && active?.startedAt === startedAt && !active.manual
+          && startedAt <= matchedInput.at && matchedInput.at <= (active.finishedAt ?? Date.now())
+          && scan?.turn === turn && scan?.currentPrompt?.trim() === matchedInput.text;
+      });
+      if (owners?.length !== 1) return null;
+      ownerId = owners[0].id;
+      const owner = resolveHistoryTabLookupContext(ownerId);
+      if (!owner || owner.projectId !== currentContext.projectId || owner.tab.providerId !== match.providerId || owner.tab.engineExitCode) return null;
+      // 另一条通知可能在读文件期间已确认了该轮次，后到的候选不能再次换绑。
+      const confirmed = externalTurnByTabRef.current[ownerId]?.threadId;
+      if (confirmed && confirmed.toLowerCase() !== pendingThreadId.toLowerCase()) return null;
+    } else if (unconfirmedPeer || turnPrompt) {
+      // 恢复旧会话时首条记录不代表本轮。只在归属冲突时读有限尾部，按轮次核对用户输入。
+      const prompt = codexErrorScanByTabRef.current[tabId]?.currentPrompt?.trim();
+      const firstMatches = turn?.pendingHistory !== "shared" && prompt && match.preview?.trim() === prompt
+        && Date.parse(match.rawDate || match.date) >= timer?.startedAt;
+      if (!firstMatches && !turnPrompt) {
+        if (!pendingThreadId || (!turn?.pendingHistory && !candidate) || !turn?.turnId || turn.checkingHistory || !match.filePath) return null;
+        turn.checkingHistory = true;
+        void window.host.history.detailPreview({ filePath: match.filePath, providerId: "codex" }).then((result) => {
+          if (!result.ok || externalTurnByTabRef.current[tabId] !== turn || (!turn.pendingHistory && !candidate)) return;
+          const input = result.value.slice().reverse().find((view) => view.message.role === "user" && view.message.turnId === turn.turnId);
+          const text = input?.message.content.find((part) => part.type === "input_text")?.text?.trim();
+          if (text) resolveHistoryBindingForTab(context, [match], false, text);
+        }).catch(() => {}).finally(() => { delete turn.checkingHistory; });
+        return null;
+      }
+      const request = turnPrompt || prompt;
+      if (!request) return null;
+      // 共享通知可能投错标签。只比较提交当时的轮次，上一轮残留的相同输入不参与判定。
+      const submittedAt = turn?.at ?? Date.parse(match.rawDate || match.date);
+      const owners = tabsByProjectRef.current[currentContext.projectId].filter((peer) => {
+        if (peer.providerId !== "codex" || peer.engineExitCode) return false;
+        const active = agentTurnTimerByTabRef.current[peer.id];
+        const other = externalTurnByTabRef.current[peer.id];
+        const bothShared = turn?.pendingHistory === "shared" && other?.pendingHistory === "shared";
+        if (peer.id !== tabId && other && !bothShared) return false;
+        // 换位后暂存通知的标签可能启动得更晚，也必须核对提交时刻。
+        if ((peer.id !== tabId || bothShared) && (!active || active.manual || active.startedAt > submittedAt
+          || (active.finishedAt ?? Infinity) < submittedAt)) return false;
+        const scan = codexErrorScanByTabRef.current[peer.id];
+        const local = scan?.currentPrompt?.trim();
+        return local ? local === request : hasCodexCurrentTurnBoundary(scan?.turnOutputText || "", request);
+      });
+      if (owners.length !== 1) return null;
+      ownerId = owners[0].id;
+      // 跨标签改绑必须有准确的轮次记录和本地终端，不能只靠列表摘要。
+      if (ownerId !== tabId && (!turnPrompt || !pendingThreadId || !ptyByTabRef.current[ownerId]
+        || !codexProgramByTabRef.current[ownerId])) return null;
+    }
+    const bindingSessionId = pendingThreadId || currentSessionId || String(match.resumeId || match.id || "").trim();
+    if (ownerId !== tabId && !resolveHistoryTabLookupContext(ownerId)) return null;
     if (!bindingSessionId || !bindHistorySessionIdToTab(
-      currentContext.tabId,
+      ownerId,
       bindingSessionId,
-      hasActiveDiscovery && Date.parse(match.date) >= activeTurnStartedAt,
+      !!pendingThreadId || hasActiveDiscovery,
     )) return null;
-    const boundContext = resolveHistoryTabLookupContext(currentContext.tabId);
+    if (candidate) {
+      // 核对候选时只交换待查编号，不能把任务完成、失败等状态一起交换。
+      const displaced = historyCandidateByTabRef.current[ownerId];
+      delete historyCandidateByTabRef.current[ownerId];
+      if (ownerId !== tabId) {
+        if (displaced) historyCandidateByTabRef.current[tabId] = displaced;
+        else delete historyCandidateByTabRef.current[tabId];
+        prefetchHistoryForTabSilently(tabId, true);
+      }
+      if (!codex && agentTurnTimerByTabRef.current[ownerId]?.status === "working" && !externalTurnByTabRef.current[ownerId]?.ended)
+        externalTurnByTabRef.current[ownerId] = { turnId: candidate.turnId, at: candidate.at, ended: false, threadId: bindingSessionId };
+    }
+    if (turn?.pendingHistory && pendingThreadId) delete turn.pendingHistory;
+    if (codex && ownerId !== tabId) {
+      // 多条通知共用标签号时，被换出的候选仍需独立核对。换对象使旧查询失效。
+      const displaced = externalTurnByTabRef.current[ownerId];
+      externalTurnByTabRef.current[ownerId] = turn;
+      if (displaced?.pendingHistory)
+        externalTurnByTabRef.current[tabId] = { ...displaced, checkingHistory: undefined };
+      else delete externalTurnByTabRef.current[tabId];
+      prefetchHistoryForTabSilently(tabId, true);
+    }
+    const boundContext = resolveHistoryTabLookupContext(ownerId);
     if (!boundContext) return null;
     const entry: HistoryTabMatchCacheEntry = { signature: boundContext.signature, sessions, match };
     historyMatchByTabRef.current[boundContext.tabId] = entry;
     if (!historyActiveTurnStartedAtByTabRef.current[boundContext.tabId])
       clearHistoryBindingRetry(boundContext.tabId);
     revealPendingHistoryMatch(boundContext, match);
-    return entry;
-  }, [bindHistorySessionIdToTab, clearHistoryBindingRetry, collectHistorySessionIdsBoundToOtherTabs, mergeHistorySessions, resolveHistoryTabLookupContext, revealPendingHistoryMatch]);
+    return ownerId === tabId ? entry : null;
+  }, [bindHistorySessionIdToTab, clearHistoryBindingRetry, collectHistorySessionIdsBoundToOtherTabs, currentWindowId, mergeHistorySessions, prefetchHistoryForTabSilently, resolveHistoryTabLookupContext, revealPendingHistoryMatch]);
 
   /**
    * 直接使用索引事件携带的增量摘要绑定等待中的标签，避免再次请求完整历史列表。
@@ -7426,9 +7637,16 @@ export default function CodexFlowManagerUI() {
         return projectMatch?.projectId === context.projectId;
       });
       if (candidates.length === 0) continue;
+      // 单条增量无法证明恢复号在完整索引中唯一，也不包含本轮输入。
+      if (context.tab.providerId !== "codex") {
+        const expected = context.pendingThreadId || agentSessionIdByTabRef.current[tabId] || context.tab.historySessionId;
+        if (expected && candidates.some(item => item.providerId === context.tab.providerId && [item.id, item.resumeId].includes(expected)))
+          prefetchHistoryForTabSilently(tabId, true);
+        continue;
+      }
       resolveHistoryBindingForTab(context, candidates, false);
     }
-  }, [clearHistoryBindingRetry, mapHistoryListItemToSession, resolveHistoryBindingForTab, resolveHistorySessionProjectMatchWithOwners, resolveHistoryTabLookupContext]);
+  }, [clearHistoryBindingRetry, mapHistoryListItemToSession, prefetchHistoryForTabSilently, resolveHistoryBindingForTab, resolveHistorySessionProjectMatchWithOwners, resolveHistoryTabLookupContext]);
 
   /**
    * 在后台查找并缓存终端对应的历史会话；相同标签与上下文的并发请求会自动合并。
@@ -7446,12 +7664,13 @@ export default function CodexFlowManagerUI() {
     const existingRequest = historyPrefetchInFlightRef.current.get(inFlightKey);
     if (existingRequest) return existingRequest;
 
+    let matchedInput: HistoryTurnInput | undefined;
     const request = lookupHistoryWithStableContext({
       getContext: () => resolveHistoryTabLookupContext(tabId),
       load: async (context): Promise<HistorySession[]> => {
         const activeTurnStartedAt = Number(historyActiveTurnStartedAtByTabRef.current[context.tabId]);
         const hasActiveDiscovery = Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0;
-        const recoverySessionId = String(agentSessionIdByTabRef.current[context.tabId] || context.tab.historySessionId || "").trim();
+        const recoverySessionId = String(context.pendingThreadId || agentSessionIdByTabRef.current[context.tabId] || context.tab.historySessionId || "").trim();
         const recoveryHint = hasActiveDiscovery || recoverySessionId
           ? {
               providerId: context.tab.providerId,
@@ -7459,6 +7678,7 @@ export default function CodexFlowManagerUI() {
               sessionId: context.tab.providerId === "codex" ? undefined : recoverySessionId || undefined,
               cwd: context.project.wslPath || context.project.winPath,
               startedAt: hasActiveDiscovery ? activeTurnStartedAt : undefined,
+              verifyTurn: !!historyCandidateByTabRef.current[context.tabId]?.owners?.length,
             }
           : undefined;
         const result = await window.host.history.list({
@@ -7470,12 +7690,18 @@ export default function CodexFlowManagerUI() {
           recoveryHint,
         });
         if (!(result?.ok && Array.isArray(result.sessions))) throw new Error("history.list failed");
+        matchedInput = result.matchedInput;
+        if (result.matchedSession === null) {
+          if (resolveHistoryTabLookupContext(context.tabId)?.signature === context.signature)
+            delete historyMatchByTabRef.current[context.tabId];
+          return [];
+        }
         return mergeHistorySessions(
           result.sessions.concat(result.parents ?? []).map(mapHistoryListItemToSession),
           result.matchedSession ? [mapHistoryListItemToSession(result.matchedSession)] : [],
         );
       },
-      resolve: (context, sessions) => resolveHistoryBindingForTab(context, sessions, true),
+      resolve: (context, sessions) => resolveHistoryBindingForTab(context, sessions, true, undefined, matchedInput),
     });
     historyPrefetchInFlightRef.current.set(inFlightKey, request);
     try {
@@ -9102,6 +9328,7 @@ export default function CodexFlowManagerUI() {
     const orphanTabIds: string[] = [];
     for (const [tabId, ptyId] of Object.entries(ptyByTab)) {
       if (visibleTabIds.has(tabId)) continue;
+      clearTerminalHistoryLookup(tabId);
       try { unregisterPtyListener(ptyId, { forgetCodexErrorHistory: !allTabIds.has(tabId) }); } catch {}
       try { tm.disposeTab(tabId, false); } catch {}
       if (allTabIds.has(tabId)) continue;
@@ -9127,7 +9354,7 @@ export default function CodexFlowManagerUI() {
       for (const tabId of orphanTabIds) delete next[tabId];
       return next;
     });
-  }, [tabsByProject, ptyByTab, currentWindowId, tm]);
+  }, [tabsByProject, ptyByTab, currentWindowId, tm, clearTerminalHistoryLookup]);
 
   useEffect(() => {
     const handleFocus = () => {
@@ -9152,7 +9379,7 @@ export default function CodexFlowManagerUI() {
 
   useEffect(() => {
     syncTaskbarBadge(pendingCompletionsRef.current);
-  }, [agentTurnTimerByTab]);
+  }, [agentTurnTimerByTab, tabsByProject]);
 
   useEffect(() => {
     const aliveTabs = new Set<string>();
@@ -9361,6 +9588,45 @@ export default function CodexFlowManagerUI() {
     return () => { try { off && off(); } catch {} };
   }, [focusTabFromNotification]);
 
+  /** 把同源通知分开暂存。只记录当时输入唯一的终端和轮次，避免关闭一个标签后把相同输入误判为唯一。 */
+  function stageHistoryTurnCandidate(scopeId: string, payload: ExternalAgentCompletePayload): void {
+    const scope = resolveHistoryTabLookupContext(scopeId);
+    if (!scope) return;
+    const at = Date.parse(payload.timestamp || "");
+    const sessionId = String(payload.threadId || "").trim();
+    const pending = historyCandidateByTabRef.current;
+    const peers = tabsByProjectRef.current[scope.projectId].filter(tab => tab.providerId === scope.tab.providerId);
+    const existing = peers.find(tab => pending[tab.id]?.sessionId.toLowerCase() === sessionId.toLowerCase());
+    if (existing) {
+      if (!payload.notificationKind) prefetchHistoryForTabSilently(existing.id, true);
+      return;
+    }
+    const prompts = new Map<string, number>();
+    const working = peers.filter(tab => {
+      const timer = agentTurnTimerByTabRef.current[tab.id];
+      if (tab.engineExitCode || !ptyByTabRef.current[tab.id] || !isTabOwnedByWindow(tab, currentWindowId)
+        || timer?.status !== "working" || timer.manual) return false;
+      const text = codexErrorScanByTabRef.current[tab.id]?.currentPrompt?.trim();
+      if (text && timer.startedAt <= at) prompts.set(text, (prompts.get(text) || 0) + 1);
+      return true;
+    });
+    const owners = working.flatMap(({ id }) => {
+      const scan = codexErrorScanByTabRef.current[id];
+      const startedAt = agentTurnTimerByTabRef.current[id].startedAt;
+      return startedAt <= at && prompts.get(scan?.currentPrompt?.trim() || "") === 1
+        ? [{ id, pty: ptyByTabRef.current[id], startedAt, turn: scan.turn }] : [];
+    });
+    // 晚启动的标签可以暂存早期通知，但不能认领它。否则倒序送达会占满早启动的标签。
+    const free = working.filter(tab => !pending[tab.id] && !externalTurnByTabRef.current[tab.id]?.threadId);
+    const target = free.find(tab => tab.id === payload.tabId) || free[0];
+    if (!target) return;
+    scheduleHistoryBindingRetry(target.id);
+    pending[target.id] = { sessionId, at, turnId: String(payload.turnId || "").trim(), owners,
+      transcriptPath: scope.tab.providerId === "gemini" ? payload.transcriptPath : undefined };
+    delete historyMatchByTabRef.current[target.id];
+    prefetchHistoryForTabSilently(target.id, true);
+  }
+
   /** 核对外部生命周期事件归属后统一处理；会话编号与项目证据必须参与标签解析。 */
   function handleExternalAgentCompletion(payload: ExternalAgentCompletePayload): void {
     const providerId = String(payload?.providerId || "").trim().toLowerCase();
@@ -9375,7 +9641,41 @@ export default function CodexFlowManagerUI() {
         showCompletionNotification(tabId, normalizeCompletionPreview(preview, normalizeOptions), false, true);
       return;
     }
-    const resolvedTabId = resolveExternalTabId({
+    if (window.host.notifications?.turn) {
+      if (!payload.ptyId || ptyByTabRef.current[tabId] !== payload.ptyId || ptyToTabRef.current[payload.ptyId] !== tabId
+        || !resolveHistoryTabLookupContext(tabId)) return;
+      const timer = agentTurnTimerByTabRef.current[tabId];
+      if (payload.startedAt && timer && timer.startedAt > payload.startedAt) return;
+      if (payload.restore && payload.startedAt) {
+        if (payload.finishedAt && payload.outcome) {
+          const restored = { startedAt: payload.startedAt, finishedAt: payload.finishedAt, status: payload.outcome,
+            elapsedMs: Math.max(0, payload.finishedAt - payload.startedAt) };
+          agentTurnTimerByTabRef.current[tabId] = restored;
+          setAgentTurnTimerByTab(current => ({ ...current, [tabId]: restored }));
+        } else if (timer?.startedAt !== payload.startedAt || timer.status !== "working") {
+          startAgentTurnTimer(tabId, { restoredAt: payload.startedAt });
+        } else if (!payload.binding) {
+          // 建窗失败回退时秒表仍在，但移交已清理当前页面的历史查询。
+          historyActiveTurnStartedAtByTabRef.current[tabId] = payload.startedAt;
+          scheduleHistoryBindingRetry(tabId);
+          prefetchHistoryForTabSilently(tabId, true);
+        }
+      }
+      if (payload.binding) {
+        if (bindHistorySessionIdToTab(tabId, payload.binding, true)) prefetchHistoryForTabSilently(tabId, true);
+        return;
+      }
+      if (payload.restore) return;
+    }
+    // 本地终端工作时只记录待核对的主会话编号，避免共享进程沿用的标签号直接改写历史。
+    const codex = !providerId || providerId === "codex";
+    const startCandidate = !payload.ptyId && (payload.notificationKind === "started" || (!codex && !payload.notificationKind)) && payload.threadId
+      && agentSessionIdByTabRef.current[tabId] !== payload.threadId
+      ? resolveExternalTabId(payload, "local-start") : null;
+    if (!codex && startCandidate) stageHistoryTurnCandidate(startCandidate, payload);
+    // 共享服务可能沿用空闲标签号，应校验实际候选终端的本地工作状态。
+    const localStartTabId = codex && startCandidate && codexProgramByTabRef.current[startCandidate]?.state === "working" ? startCandidate : null;
+    const resolvedTabId = payload.ptyId ? tabId : localStartTabId || resolveExternalTabId({
       ...payload,
       providerId: providerId || "codex",
     });
@@ -9393,6 +9693,8 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (!ptyByTabRef.current[resolvedTabId]) return;
+    const context = resolveHistoryTabLookupContext(resolvedTabId);
+    if (!context) return;
     const eventAt = Date.parse(payload?.timestamp || "");
     const currentTimer = agentTurnTimerByTabRef.current[resolvedTabId];
     const isSubagentCompletion = String(payload.completionKind || "").trim().toLowerCase() === "subagent"
@@ -9402,21 +9704,72 @@ export default function CodexFlowManagerUI() {
     const last = externalTurnByTabRef.current[resolvedTabId];
     if (program && (providerId || "codex") === "codex" && !isSubagentCompletion && payload.notificationKind !== "attention") {
       if (currentTimer?.status !== "working" || !payload.threadId || !(eventAt >= currentTimer.startedAt)) return;
-      const bound = agentSessionIdByTabRef.current[resolvedTabId];
-      if (bound && bound !== payload.threadId) return;
+      const bound = agentSessionIdByTabRef.current[resolvedTabId] || context.tab.historySessionId;
+      const started = payload.notificationKind === "started" && !payload.agentId && !payload.agentType && !!turnId;
+      const confirmed = started && bound === payload.threadId;
+      // 原会话的通知先到或后到，都为错投的提交保留一次核对机会。转交的候选仍须验证本轮输入。
+      if (localStartTabId || (confirmed && last?.pendingHistory)) {
+        // 同一次提交可能从不同标签重复送达，只保留一个候选，避免互相占用。
+        const pending = Object.values(externalTurnByTabRef.current).filter((turn) => turn.pendingHistory);
+        if (localStartTabId && pending.some((turn) => turn.threadId === payload.threadId && turn.turnId === turnId)) return;
+        const incoming = { turnId, threadId: payload.threadId, at: eventAt, ended: false, sourceTabId: tabId };
+        // 较晚启动的终端只能核对较晚的通知。按提交时间分配待查记录，不依赖送达顺序。
+        const earlier = localStartTabId && last?.pendingHistory && eventAt < last.at;
+        const candidate = !localStartTabId || earlier ? last : incoming;
+        let target: string | undefined = resolvedTabId;
+        if (last) {
+          if (localStartTabId && (last.threadId === payload.threadId || (!last.pendingHistory && last.threadId !== bound))) return;
+          const peers = tabsByProjectRef.current[context.projectId].filter((peer) => {
+            const timer = agentTurnTimerByTabRef.current[peer.id];
+            return peer.id !== resolvedTabId && peer.providerId === "codex" && !peer.engineExitCode
+              && ptyByTabRef.current[peer.id] && !externalTurnByTabRef.current[peer.id]
+              && codexProgramByTabRef.current[peer.id]?.state === "working"
+              && timer?.status === "working" && !timer.manual && timer.startedAt <= candidate.at;
+          });
+          // 只借用标签暂存待核对的通知，优先留出早启动的标签接收迟到的早期提交。
+          target = peers?.sort((a, b) =>
+            agentTurnTimerByTabRef.current[b.id].startedAt - agentTurnTimerByTabRef.current[a.id].startedAt)[0]?.id;
+        }
+        if (target) {
+          // 原标签可能晚于其他终端启动，先到的通知已暂存在别处。共用来源的通知都要核对本轮输入。
+          const sameSource = localStartTabId && pending.find((turn) => turn.sourceTabId === tabId);
+          if (sameSource) sameSource.pendingHistory = "shared";
+          if (earlier) {
+            externalTurnByTabRef.current[resolvedTabId] = { ...incoming, pendingHistory: "shared" };
+            prefetchHistoryForTabSilently(resolvedTabId, true);
+          } else if (last?.pendingHistory && localStartTabId) last.pendingHistory = "shared";
+          externalTurnByTabRef.current[target] = { ...candidate, checkingHistory: undefined,
+            pendingHistory: last || sameSource || target !== tabId ? "shared" : "direct" };
+          scheduleHistoryBindingRetry(target);
+          prefetchHistoryForTabSilently(target, true);
+        }
+        if (localStartTabId) return;
+      }
+      if (!payload.ptyId && bound && bound !== payload.threadId) return;
       // 新标签可能尚未关联历史。只配对已核对项目、标签、会话和轮次的开始与结束，不凭共享进程的标签号绑定历史。
-      if (payload.notificationKind === "started" && !payload.agentId && !payload.agentType && turnId
-        && (bound || (payload.cwd && tabId === resolvedTabId)) && !last) {
+      if (started && (payload.ptyId || bound || (payload.cwd && tabId === resolvedTabId)) && (!last || (last.pendingHistory && confirmed))) {
         externalTurnByTabRef.current[resolvedTabId] = { turnId, threadId: payload.threadId, at: eventAt, ended: false };
+        if (last?.pendingHistory) prefetchHistoryForTabSilently(resolvedTabId, true);
       } else if (!payload.notificationKind && preview && (last?.threadId
         ? last.threadId === payload.threadId && last.turnId === turnId && eventAt >= last.at
         : bound && eventAt >= program.receivedAt)) {
+        // 多标签间尚未确认归属的完成正文不能发给当前终端。
+        if (last?.pendingHistory && tabsByProjectRef.current[context.projectId].some((peer) =>
+          peer.id !== resolvedTabId && peer.providerId === "codex" && !peer.engineExitCode)) return;
         if (program.state === "working") pendingOscCompletionPreviewRef.current[resolvedTabId] = preview;
         else if (program.state === "done" && pendingOscCompletionTimersRef.current[resolvedTabId] !== undefined)
           handleAgentCompletion(resolvedTabId, preview, "external", normalizeOptions);
       }
       return;
     }
+    const sessionId = String(payload.threadId || "").trim();
+    const { tab } = context;
+    const bound = agentSessionIdByTabRef.current[resolvedTabId] || tab?.historySessionId;
+    const known = !!bound && bound.toLowerCase() === sessionId.toLowerCase();
+    const candidate = !payload.ptyId && codex && !known && sessionId && tabId.trim() && Number.isFinite(eventAt)
+      && !payload.agentId && !payload.agentType && !isSubagentCompletion
+      ? { sessionId, at: eventAt, turnId } : undefined;
+    const pending = historyCandidateByTabRef.current[resolvedTabId];
     // 开始和结束可能由不同文件乱序送达，旧轮次不能重开计时或结束新一轮。
     if (!isSubagentCompletion && payload.notificationKind !== "attention") {
       const started = payload.notificationKind === "started";
@@ -9429,8 +9782,15 @@ export default function CodexFlowManagerUI() {
       const afterEnd = last?.ended && last.at > 0 && eventAt > last.at;
       if (started && !afterEnd && currentTimer && eventAt < (currentTimer.finishedAt || currentTimer.startedAt)) return;
       if (currentTimer?.status === "working" && eventAt < currentTimer.startedAt - 2000) return;
-      if (!started)
-        externalTurnByTabRef.current[resolvedTabId] = { turnId, at: Number.isFinite(eventAt) ? eventAt : 0, ended: true };
+      if (!started) {
+        if (codex && pending && sessionId && pending.sessionId !== sessionId) return;
+        if (candidate && !pending && currentTimer?.status === "working" && !payload.notificationKind)
+          historyCandidateByTabRef.current[resolvedTabId] = candidate;
+        externalTurnByTabRef.current[resolvedTabId] = {
+          turnId, at: Number.isFinite(eventAt) ? eventAt : 0, ended: true,
+          threadId: known ? bound : undefined,
+        };
+      }
     }
     if (payload.notificationKind === "started") {
       if (isSubagentCompletion) return;
@@ -9441,8 +9801,17 @@ export default function CodexFlowManagerUI() {
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
       }
-      startAgentTurnTimer(resolvedTabId, { sessionId: (providerId || "codex") === "codex" ? payload.threadId : undefined });
-      externalTurnByTabRef.current[resolvedTabId] = { turnId, at: Number.isFinite(eventAt) ? eventAt : 0, ended: false };
+      startAgentTurnTimer(resolvedTabId);
+      // 未确认的共享通知不能覆盖其他标签的轮次号。核对成功后才给真实终端登记轮次。
+      if (!codex && !known && startCandidate && (last?.threadId || pending?.sessionId !== sessionId
+        || pending.owners?.length !== 1 || pending.owners[0].id !== resolvedTabId)) return;
+      externalTurnByTabRef.current[resolvedTabId] = { turnId, at: Number.isFinite(eventAt) ? eventAt : 0, ended: false, threadId: known ? bound : undefined };
+      if (candidate) {
+        delete historyMatchByTabRef.current[resolvedTabId];
+        scheduleHistoryBindingRetry(resolvedTabId);
+        historyCandidateByTabRef.current[resolvedTabId] = candidate;
+        prefetchHistoryForTabSilently(resolvedTabId, true);
+      }
       return;
     }
     if (payload.notificationKind === "failed" || payload.notificationKind === "interrupted") {
@@ -9466,11 +9835,9 @@ export default function CodexFlowManagerUI() {
       return;
     }
     const cleanedPreview = normalizeCompletionPreview(preview, normalizeOptions);
-    const sessionId = String(payload?.threadId || "").trim();
-    // 解析已核对会话和项目归属，不能再用未经核对的环境变量编号固化绑定。
-    if (!isSubagentCompletion && sessionId && String(payload?.tabId || "").trim()
-      && bindHistorySessionIdToTab(resolvedTabId, sessionId, true)) {
-      // 绑定恢复不受完成通知去重或恢复期守卫影响，避免真实编号已到达却没有后续查询。
+    // 历史验证与计时、提醒和自动提交分开。完成通知只唤醒查找，不能凭标签号写回。
+    if (!isSubagentCompletion && sessionId && tabId.trim() && (known || historyCandidateByTabRef.current[resolvedTabId])) {
+      if (known && tab?.historySessionId) agentSessionIdByTabRef.current[resolvedTabId] = bound!;
       prefetchHistoryForTabSilently(resolvedTabId, true);
       scheduleHistoryBindingRetry(resolvedTabId);
     }
@@ -9491,7 +9858,7 @@ export default function CodexFlowManagerUI() {
       off = window.host.notifications?.onExternalAgentComplete?.(handleExternalAgentCompletion);
     } catch {}
     return () => { try { off && off(); } catch {} };
-  }, [bindHistorySessionIdToTab, failAgentTurnTimer, handleAgentCompletion, handleSubagentCompletion, interruptAgentTurnTimer, notifyLog, prefetchHistoryForTabSilently, resolveExternalTabId, scheduleHistoryBindingRetry, t]);
+  }, [failAgentTurnTimer, handleAgentCompletion, handleSubagentCompletion, interruptAgentTurnTimer, notifyLog, prefetchHistoryForTabSilently, resolveExternalTabId, resolveHistoryTabLookupContext, scheduleHistoryBindingRetry, t]);
 
   // 退出也用同一套确认。写入失败时，优先提醒用户复制内容。
   useEffect(() => window.host.app?.onQuitConfirm?.(async ({ token, count }) => {
@@ -9823,6 +10190,7 @@ export default function CodexFlowManagerUI() {
       geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
+      if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
       ptyId = openRes.id;
     } catch (e) {
       if (e instanceof Error && e.message === "UAC_CANCELLED") return;
@@ -10167,6 +10535,7 @@ export default function CodexFlowManagerUI() {
       geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
+      if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
       ptyId = openRes.id;
     } catch {
       return false;
@@ -10461,12 +10830,11 @@ export default function CodexFlowManagerUI() {
       unregisterPtyListener(id, { forgetCodexErrorHistory: true });
       clearPendingOscCompletion(tabId, "pty-exit");
       cancelAgentTurnTimer(tabId, "pty-exit");
+      clearTerminalHistoryLookup(tabId);
       if (!exitCode) return;
       const context = resolveHistoryTabLookupContext(tabId);
       if (!context || !isBuiltInSessionProviderId(context.tab.providerId)) return;
       const { projectId } = context;
-      clearHistoryBindingRetry(tabId);
-      delete historyActiveTurnStartedAtByTabRef.current[tabId];
       // 同步更新查找快照，同时保留排队中的改名和其他标签变更。
       const markExited = (current: Record<string, ConsoleTab[]>) => current[projectId] ? {
         ...current,
@@ -10475,7 +10843,7 @@ export default function CodexFlowManagerUI() {
       tabsByProjectRef.current = markExited(tabsByProjectRef.current);
       setTabsByProject(markExited);
     });
-  }, [cancelAgentTurnTimer, clearHistoryBindingRetry, resolveHistoryTabLookupContext]);
+  }, [cancelAgentTurnTimer, clearTerminalHistoryLookup, resolveHistoryTabLookupContext]);
 
   /**
    * 收集 Grok 图片附件的绝对路径；官方 TUI 要求每张图片作为独立粘贴事件发送。
@@ -10771,9 +11139,11 @@ export default function CodexFlowManagerUI() {
     // 工作中按回车可能补充当前任务，也可能由引擎排队。两种情况都保留当前轮次。
     const timer = agentTurnTimerByTabRef.current[targetTab.id];
     const duringTurn = timer?.status === "working" && !timer.manual;
+    if (duringTurn && text.length <= 65536 && effectiveSendMode === "write_and_enter")
+      void window.host.notifications?.turn?.(pid, "append", timer.startedAt, text).catch(() => {});
     if (!duringTurn) {
       resetCodexErrorScanForTab(targetTab.id, "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
-      if (shouldEnableAgentTimerForProvider(targetTab.providerId)) startAgentTurnTimer(targetTab.id);
+      if (shouldEnableAgentTimerForProvider(targetTab.providerId)) startAgentTurnTimer(targetTab.id, { prompt: text });
       else cancelAgentTurnTimer(targetTab.id, "provider-not-supported");
     }
     try {
@@ -11104,11 +11474,7 @@ export default function CodexFlowManagerUI() {
       delete next[key];
       return next;
     });
-    clearHistoryBindingRetry(tabId);
-    historyFollowTabIdsRef.current.delete(tabId);
-    delete agentSessionIdByTabRef.current[tabId];
-    delete historyActiveTurnStartedAtByTabRef.current[tabId];
-    delete historyMatchByTabRef.current[tabId];
+    clearTerminalHistoryLookup(tabId);
     clearPendingForTab(tabId);
     cancelAgentTurnTimer(tabId, "close-tab");
     unregisterTabProject(tabId);
@@ -12024,6 +12390,7 @@ export default function CodexFlowManagerUI() {
       geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
+      if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
       ptyId = openRes.id;
     } catch (e: any) {
       return { ok: false, error: String(e?.message || e) };
@@ -15941,6 +16308,7 @@ export default function CodexFlowManagerUI() {
           geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
           geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
           geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
+          if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
           ptyId = openRes.id;
         } catch (err) {
           if (err instanceof Error && err.message === "UAC_CANCELLED") return "cancelled";
@@ -16860,6 +17228,59 @@ export default function CodexFlowManagerUI() {
     </div>
   );
 
+  const centerArea = centerMode === 'console' ? (
+    ConsoleArea
+  ) : (
+    <div className={cn(
+      "h-full min-h-0 min-w-0",
+      resolvedHistoryDetailLayout.mode === "split" && "grid grid-cols-[minmax(0,1fr)_minmax(320px,1fr)]",
+    )}>
+      {resolvedHistoryDetailLayout.mode === "split" ? (
+        <div key="history-console" className="min-h-0 min-w-0 overflow-hidden border-r border-[var(--cf-border)]">
+          {ConsoleArea}
+        </div>
+      ) : null}
+      <div key="history-detail" data-capture-group="history" className="h-full min-h-0 min-w-0 overflow-hidden">
+        <HistoryDetail
+          sessions={historySessions}
+          selectedHistoryId={selectedHistoryId}
+          searchRequest={historyDetailSearchRequest}
+          historyDetailRefreshNonce={historyDetailRefreshNonce}
+          projectWinPath={selectedHistoryDetailProject?.winPath}
+          onOpenGit={selectedHistoryDetailProject ? openSelectedHistoryGitWorkbench : undefined}
+          layoutMode={resolvedHistoryDetailLayout.mode}
+          canSplitLayout={resolvedHistoryDetailLayout.canSplit}
+          onLayoutModeChange={changeHistoryLayout}
+          scrollStateKey={selectedTabHistoryViewStateKey}
+          scrollProgress={selectedTabHistoryViewState.detailScrollProgress}
+          onScrollProgressChange={setHistoryDetailScrollProgress}
+          scrollToBottomRequest={historyDetailBottomRequest}
+          onScrollToBottomRequestHandled={consumeHistoryDetailBottomRequest}
+          onBack={() => {
+            dumpOverlayDiagnostics('onBack.enter');
+            // 返回控制台：先关闭任意可能遗留的全屏遮罩，避免拦截点击/键盘事件
+            try { setHistoryCtxMenu((m) => ({ ...m, show: false })); } catch {}
+            try { setProjectCtxMenu((m) => ({ ...m, show: false })); } catch {}
+            try { setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null })); } catch {}
+            // 释放可能卡死的鼠标捕获：主动派发一次 mouseup/pointerup
+            try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
+            try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
+            // 切回控制台视图
+            setCenterMode('console');
+            // 下一帧主动刷新并聚焦活跃终端，修复可能的焦点丢失
+            try {
+              const id = activeTabId;
+              requestAnimationFrame(() => {
+                try { scheduleFocusForTab(id, { immediate: true, allowDuringRename: true }); } catch {}
+                try { (window as any).focus?.(); } catch {}
+                dumpOverlayDiagnostics('onBack.afterFocus');
+              });
+            } catch {}
+          }} onResume={resumeHistory} getResumeShellLabel={resolveResumeShellLabel} />
+      </div>
+    </div>
+  );
+
   return (
     <EditorChanged.Provider value={setDefaultIdePrefs}>
     <TooltipProvider>
@@ -16875,7 +17296,7 @@ export default function CodexFlowManagerUI() {
         <div className="grid h-screen min-h-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-white/60 dark:bg-slate-900/40 dark:text-slate-100">
           {DetachedWindowTopBar}
           <div className="min-h-0 h-full">
-            {ConsoleArea}
+            {centerArea}
           </div>
         </div>
       ) : (
@@ -16886,58 +17307,7 @@ export default function CodexFlowManagerUI() {
               {TopBar}
               {selectedProject || centerMode === 'history' ? (
                 <div className="min-h-0 min-w-0 h-full">
-                  {centerMode === 'console' ? (
-                    ConsoleArea
-                  ) : (
-                    <div className={cn(
-                      "h-full min-h-0 min-w-0",
-                      resolvedHistoryDetailLayout.mode === "split" && "grid grid-cols-[minmax(0,1fr)_minmax(320px,1fr)]",
-                    )}>
-                      {resolvedHistoryDetailLayout.mode === "split" ? (
-                        <div key="history-console" className="min-h-0 min-w-0 overflow-hidden border-r border-[var(--cf-border)]">
-                          {ConsoleArea}
-                        </div>
-                      ) : null}
-                      <div key="history-detail" data-capture-group="history" className="h-full min-h-0 min-w-0 overflow-hidden">
-                    <HistoryDetail
-                      sessions={historySessions}
-                      selectedHistoryId={selectedHistoryId}
-                      searchRequest={historyDetailSearchRequest}
-                      historyDetailRefreshNonce={historyDetailRefreshNonce}
-                      projectWinPath={selectedHistoryDetailProject?.winPath}
-                      onOpenGit={selectedHistoryDetailProject ? openSelectedHistoryGitWorkbench : undefined}
-                      layoutMode={resolvedHistoryDetailLayout.mode}
-                      canSplitLayout={resolvedHistoryDetailLayout.canSplit}
-                      onLayoutModeChange={changeHistoryLayout}
-                      scrollStateKey={selectedTabHistoryViewStateKey}
-                      scrollProgress={selectedTabHistoryViewState.detailScrollProgress}
-                      onScrollProgressChange={setHistoryDetailScrollProgress}
-                      scrollToBottomRequest={historyDetailBottomRequest}
-                      onScrollToBottomRequestHandled={consumeHistoryDetailBottomRequest}
-                      onBack={() => {
-                  dumpOverlayDiagnostics('onBack.enter');
-                  // 返回控制台：先关闭任意可能遗留的全屏遮罩，避免拦截点击/键盘事件
-                  try { setHistoryCtxMenu((m) => ({ ...m, show: false })); } catch {}
-                  try { setProjectCtxMenu((m) => ({ ...m, show: false })); } catch {}
-                  try { setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null })); } catch {}
-                  // 释放可能卡死的鼠标捕获：主动派发一次 mouseup/pointerup
-                  try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
-                  try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
-                  // 切回控制台视图
-                  setCenterMode('console');
-                  // 下一帧主动刷新并聚焦活跃终端，修复可能的焦点丢失
-                  try {
-                    const id = activeTabId;
-                    requestAnimationFrame(() => {
-                      try { scheduleFocusForTab(id, { immediate: true, allowDuringRename: true }); } catch {}
-                      try { (window as any).focus?.(); } catch {}
-                      dumpOverlayDiagnostics('onBack.afterFocus');
-                    });
-                  } catch {}
-                    }} onResume={resumeHistory} getResumeShellLabel={resolveResumeShellLabel} />
-                      </div>
-                    </div>
-                  )}
+                  {centerArea}
                 </div>
               ) : (
                 <EmptyState onCreate={() => { try { openProjectPicker(); } catch {} }} />

@@ -214,7 +214,7 @@ export function readAntigravityIndexedSummary(anchor: AntigravityAnchor): Summar
 /**
  * agy 把用户输入包在 `<USER_REQUEST>` 中并追加自己的上下文标签，只保留用户实际输入的部分。
  */
-function extractUserRequest(content: string): string {
+export function extractUserRequest(content: string): string {
   const match = String(content || "").match(/<USER_REQUEST>([\s\S]*?)<\/USER_REQUEST>/);
   const inner = match ? match[1].trim() : "";
   return inner || String(content || "").trim();

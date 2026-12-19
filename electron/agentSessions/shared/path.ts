@@ -2,7 +2,19 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import path from "node:path";
-import { isUNCPath, uncToWsl } from "../../wsl";
+import { isUNCPath, uncToWsl, wslToUNC } from "../../wsl";
+
+/** 索引和会话归属按通知文件所在的发行版解析 Linux 历史路径。 */
+export function resolveAccessibleHistoryFilePath(filePath: string, sourcePath?: string): string {
+  const raw = String(filePath || "").trim();
+  try {
+    if (sourcePath && raw.startsWith("/") && !raw.startsWith("//")) {
+      const info = uncToWsl(sourcePath);
+      if (info?.distro) return wslToUNC(raw, info.distro) || raw;
+    }
+  } catch {}
+  return raw;
+}
 
 /**
  * 中文说明：去掉路径尾部分隔符，但保留“根目录”语义。

@@ -52,6 +52,7 @@ function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, st
     resolveHistoryTabLookupContext: (id: string) => ({ projectId: "project", tab: tabsByProject.project.find(tab => tab.id === id) }),
     isBuiltInSessionProviderId: (id: string) => id === "codex",
     clearHistoryBindingRetry: vi.fn(),
+    clearTerminalHistoryLookup: vi.fn(),
     historyActiveTurnStartedAtByTabRef: { current: {} },
     clearPendingOscCompletion: vi.fn(),
     cancelAgentTurnTimer: vi.fn(),
@@ -108,6 +109,7 @@ describe("应用终端与标签页的生命周期", () => {
     exit({ id: "old", exitCode });
     expect(deps.ptyByTab).toEqual({});
     expect(deps.cancelAgentTurnTimer).toHaveBeenCalledWith("chat", "pty-exit");
+    expect(deps.clearTerminalHistoryLookup).toHaveBeenCalledWith("chat");
     expect(deps.clearPendingOscCompletion).toHaveBeenCalledWith("chat", "pty-exit");
     expect(deps.tabsByProjectRef.current.project[0].engineExitCode).toBe(providerId === "codex" && exitCode ? exitCode : undefined);
     deps.ptyByTabRef.current.chat = "new";

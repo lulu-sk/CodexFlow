@@ -67,5 +67,5 @@ export function createClaudeModelSession(command: string, cwd: string | undefine
       return parseClaudeReceipt(tail, id, resumedAt);
     } catch { return undefined; }
   };
-  return { command: resumeId ? command : command + " --session-id " + id, read };
+  return { id, command: resumeId ? command : command + " --session-id " + id, read };
 }

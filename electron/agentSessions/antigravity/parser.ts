@@ -524,9 +524,10 @@ function collectCwdCandidatesFromText(text: string): CwdCandidate[] {
     out.push({ path: cleaned, score: scoreCwdCandidate(cleaned, value, explicitScore) });
   };
 
-  const fileUriPattern = /file:\/\/\/([a-zA-Z]:\/[^"'\r\n\t<>|?*\s]+)/g;
+  // Linux 的 file:/// 路径要保留根斜杠，只有 Windows 盘符前的斜杠需要去掉。
+  const fileUriPattern = /file:\/\/(\/[^"'\r\n\t<>|?*\s]+)/gi;
   for (const match of value.matchAll(fileUriPattern))
-    add(match[1], 105);
+    add(match[1].replace(/^\/(?=[a-z]:\/)/i, ""), 105);
 
   const keyedPattern = /(?:DirectoryPath|directoryPath|workspaceRoot|workspace|currentDirectory|current_directory|cwd|projectPath|project_path|root)\s*["']?\s*[:=]\s*["']?([a-zA-Z]:(?:\\\\|\\|\/)[^"'\r\n\t<>|?*]+)/g;
   for (const match of value.matchAll(keyedPattern))
@@ -536,7 +537,7 @@ function collectCwdCandidatesFromText(text: string): CwdCandidate[] {
   for (const match of value.matchAll(keyedPosixPattern))
     add(match[1], 110);
 
-  const windowsPattern = /[a-zA-Z]:(?:\\\\|\\|\/)[^\s"'<>\u0000-\u001F|?*]+/g;
+  const windowsPattern = /(?<![a-zA-Z])[a-zA-Z]:(?:\\\\|\\|\/)[^\s"'<>\u0000-\u001F|?*]+/g;
   for (const match of value.matchAll(windowsPattern))
     add(match[0], 20);
 

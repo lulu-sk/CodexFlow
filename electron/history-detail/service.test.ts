@@ -73,6 +73,19 @@ it("两种格式的近期预览只返回有限的用户和助理文字", async (
   expect(recent[1].message).toEqual({ role: "user", content: [{ type: "input_text", text: "补充" }] });
 });
 
+it("近期预览按提交轮次标记输入，不沿用已完成或已中断的编号", async () => {
+  const source = path.join(runtime.directory, "turns.jsonl");
+  const input = { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "问题" }] } };
+  await fs.writeFile(source, [
+    { type: "event_msg", payload: { type: "task_started", turn_id: "first" } }, input,
+    { type: "event_msg", payload: { type: "task_complete" } }, input,
+    { type: "turn_context", payload: { turn_id: "second" } }, input,
+  ].map((row) => JSON.stringify(row)).join("\n"));
+  expect((await readHistoryDetailPreview(source)).map((view) => view.message.turnId)).toEqual(["first", undefined, "second"]);
+  await fs.appendFile(source, "\n" + JSON.stringify({ type: "event_msg", payload: { type: "turn_aborted" } }) + "\n" + JSON.stringify(input));
+  expect((await readHistoryDetailPreview(source)).at(-1)?.message.turnId).toBeUndefined();
+});
+
 it.each(["读完", "取消响应", "中止请求", "暂停读取后读完"])("图片传输%s后关闭文件并只释放一次", async (outcome) => {
   const picture = path.join(runtime.directory, "fixture.bin");
   const contents = Buffer.alloc(64 * 1024 + 1, 7);

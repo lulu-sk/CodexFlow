@@ -4,6 +4,7 @@
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { BrowserWindow } from "electron";
+import { dispatchAgentNotice } from "../sessionEvents";
 import { perfLogger } from "../log";
 import { isNetworkPath, type SessionsRootCandidate } from "../wsl";
 import { getAntigravityRootCandidatesFastAsync } from "../agentSessions/antigravity/discovery";
@@ -825,6 +826,7 @@ async function emitAntigravityNotify(entry: AntigravityNotifyEntry, sourcePath?:
     timestamp: string;
     eventId: string;
     threadId: string;
+    cwd?: string;
   } = {
     providerId: "antigravity",
     tabId: entry.tabId ? String(entry.tabId) : "",
@@ -833,12 +835,13 @@ async function emitAntigravityNotify(entry: AntigravityNotifyEntry, sourcePath?:
     timestamp: entry.timestamp ? String(entry.timestamp) : "",
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
+    cwd: entry.cwd,
   };
   if (entry.notificationKind) payload.notificationKind = entry.notificationKind;
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {
-    win.webContents.send("notifications:externalAgentComplete", payload);
+    dispatchAgentNotice(win, payload);
     logAntigravityNotification(`notify event tab=${payload.tabId || "n/a"} previewLen=${payload.preview.length}`);
   } catch (error) {
     logAntigravityNotification(`emit notify failed: ${String(error)}`);

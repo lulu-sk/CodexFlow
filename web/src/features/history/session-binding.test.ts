@@ -66,22 +66,51 @@ describe("findBestHistorySessionForTab", () => {
     expect(result).toBeNull();
   });
 
-  it("新一轮开始后会用唯一正在写入的新会话替换过期绑定", () => {
-    const expected = createSession({
-      id: "active-new-session",
-      date: new Date(BASE_TIME + 5_000).toISOString(),
-    });
-    const result = findBestHistorySessionForTab([
-      createSession({ id: "bound-session", date: new Date(BASE_TIME - 1_000).toISOString() }),
-      expected,
-    ], {
-      providerId: "codex",
-      tabCreatedAt: BASE_TIME - 60 * 60_000,
-      activeTurnStartedAt: BASE_TIME,
-      currentSessionId: "bound-session",
-    });
+  it("长轮次结束后，另一个标签首次写入的全量或增量历史不能接管当前 Codex 会话", () => {
+    const current = createSession({ id: "current", date: new Date(BASE_TIME - 68 * 60_000).toISOString() });
+    const other = createSession({ id: "other", date: new Date(BASE_TIME + 10 * 60_000).toISOString() });
+    const context = { providerId: "codex", currentSessionId: current.id, tabCreatedAt: BASE_TIME - 90 * 60_000,
+      activeTurnStartedAt: BASE_TIME, activeTurnFinishedAt: BASE_TIME + 7 * 60_000 };
+    expect(findBestHistorySessionForTab([other, current], context)).toBe(current);
+    expect(findBestHistorySessionForTab([other], context)).toBeNull();
+    expect(findBestHistorySessionForTab([other], { ...context, currentSessionId: "" })).toBeNull();
+  });
 
-    expect(result).toBe(expected);
+  it("两个标签几乎同时发消息时，另一份更新不能凭时间替换已有编号", () => {
+    const current = createSession({ id: "current", date: new Date(BASE_TIME - 60_000).toISOString() });
+    const other = createSession({ id: "other", date: new Date(BASE_TIME + 300).toISOString() });
+    const context = { providerId: "codex", currentSessionId: current.id, tabCreatedAt: BASE_TIME - 60_000, activeTurnStartedAt: BASE_TIME };
+    expect(findBestHistorySessionForTab([other, current], context)).toBe(current);
+    expect(findBestHistorySessionForTab([other], context)).toBeNull();
+    expect(findBestHistorySessionForTab([other], { ...context, threadId: other.id })).toBe(other);
+  });
+
+  it("未绑定的 Codex 只按本轮首条记录查找，排除刚更新的旧文件", () => {
+    const old = createSession({ id: "old", rawDate: new Date(BASE_TIME - 60_000).toISOString() });
+    const fresh = createSession({ id: "fresh", rawDate: new Date(BASE_TIME + 300).toISOString(), date: new Date(BASE_TIME + 60_000).toISOString() });
+    const context = { providerId: "codex", tabCreatedAt: BASE_TIME, activeTurnStartedAt: BASE_TIME };
+    expect(findBestHistorySessionForTab([old], context)).toBeNull();
+    expect(findBestHistorySessionForTab([old, fresh], context)).toBe(fresh);
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 时间不能替换已有绑定或认领空标签，确认切换后才换绑", (providerId) => {
+    const old = createSession({ providerId, id: "old", date: new Date(BASE_TIME - 60_000).toISOString() });
+    const fresh = createSession({ providerId, id: "new", date: new Date(BASE_TIME + 500).toISOString() });
+    const context = { providerId, tabCreatedAt: BASE_TIME, activeTurnStartedAt: BASE_TIME, currentSessionId: old.id };
+    expect(findBestHistorySessionForTab([fresh, old], context)).toBe(old);
+    expect(findBestHistorySessionForTab([fresh], context)).toBeNull();
+    expect(findBestHistorySessionForTab([fresh], { ...context, currentSessionId: "" })).toBeNull();
+    expect(findBestHistorySessionForTab([fresh], { ...context, threadId: fresh.id })).toBe(fresh);
+    expect(findBestHistorySessionForTab([fresh], { ...context, threadId: fresh.id, excludedSessionIds: [fresh.id] })).toBeNull();
+  });
+
+  it("同一来源重复返回允许合并，不同来源共用恢复号则等待", () => {
+    const item = createSession({ providerId: "gemini", id: "one", resumeId: "same", filePath: "/history/one.jsonl" });
+    const context = { providerId: item.providerId, threadId: "same", tabCreatedAt: BASE_TIME };
+    expect(findBestHistorySessionForTab([item, { ...item }], context)).toEqual(item);
+    expect(findBestHistorySessionForTab([item, { ...item, id: "two", filePath: "/history/two.jsonl" }], context)).toBeNull();
+    expect(findBestHistorySessionForTab([{ ...item, filePath: "/history/same.jsonl", resumeId: "other" }], context)).toBeNull();
+    expect(findBestHistorySessionForTab([{ ...item, codexRelationship: { kind: "subagent" } }], context)).toBeNull();
   });
 
   it("当前绑定会话在本轮继续写入时保持原绑定", () => {
@@ -142,13 +171,30 @@ describe("findBestHistorySessionForTab", () => {
     })).toBe(expected);
   });
 
-  it("先显示尚未刷新的旧绑定，晚到的新会话仍能接管", () => {
+  it("待确认编号不能认领子代理或已被其他标签占用的别名", () => {
+    const context = { providerId: "codex", threadId: "new", currentSessionId: "old", tabCreatedAt: BASE_TIME };
+    const session = createSession({ id: "summary", resumeId: "new" });
+    expect(findBestHistorySessionForTab([session], { ...context, excludedSessionIds: ["SUMMARY"] })).toBeNull();
+    expect(findBestHistorySessionForTab([{ ...session, codexRelationship: { kind: "subagent" } }], context)).toBeNull();
+  });
+
+  it("已结束且时间不重叠的未绑定标签不会挡住后续会话", () => {
+    const session = createSession({ rawDate: new Date(BASE_TIME + 15_000).toISOString() });
+    const context = { providerId: "codex", tabCreatedAt: BASE_TIME, activeTurnStartedAt: BASE_TIME };
+    expect(findBestHistorySessionForTab([session], { ...context, otherUnboundTurns: [{ startedAt: BASE_TIME }] })).toBeNull();
+    expect(findBestHistorySessionForTab([session], { ...context, otherUnboundTurns: [
+      { startedAt: BASE_TIME, finishedAt: BASE_TIME + 3_000 },
+    ] })).toBe(session);
+  });
+
+  it("先显示尚未刷新的旧绑定，晚到的明确会话编号仍能接管", () => {
     const previous = createSession({ id: "previous", date: new Date(BASE_TIME - 60_000).toISOString() });
     const next = createSession({ id: "next", date: new Date(BASE_TIME + 1_000).toISOString() });
     const context = { providerId: "codex", currentSessionId: "previous", tabCreatedAt: BASE_TIME - 60_000, activeTurnStartedAt: BASE_TIME };
 
     expect(findBestHistorySessionForTab([previous], context)).toBe(previous);
-    expect(findBestHistorySessionForTab([previous, next], context)).toBe(next);
+    expect(findBestHistorySessionForTab([previous, next], context)).toBe(previous);
+    expect(findBestHistorySessionForTab([previous, next], { ...context, threadId: next.id })).toBe(next);
   });
 
   it("文件更新时间略早于计时起点时仍能发现当前会话", () => {

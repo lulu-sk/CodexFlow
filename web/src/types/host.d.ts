@@ -482,7 +482,7 @@ export type HistoryMessage = {
 
 // ---- Host API 声明 ----
 export interface PtyAPI {
-  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string }>;
+  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string }>;
   codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
@@ -903,6 +903,7 @@ export interface HistoryAPI {
       sessionId?: string;
       cwd?: string;
       startedAt?: number;
+      verifyTurn?: boolean;
     };
     /** 仅返回已收藏的历史（在分页前过滤）。 */
     favoritesOnly?: boolean;
@@ -910,7 +911,8 @@ export interface HistoryAPI {
     query?: string;
     /** 正文独立查询，摘要结果先返回。 */
     contentSearch?: boolean;
-  }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary;
+  }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary | null;
+    matchedInput?: { at: number; text: string; turnId?: string };
     /** 本页子代理需要的页外父会话，不占用分页名额。 */
     parents?: HistorySummary[];
     nextCursor?: import("../../../electron/agentSessions/shared/sessionPagination").HistoryPageCursor;
@@ -1228,12 +1230,13 @@ export interface GrokAPI {
 export type ProjectPreferredIde = BuiltinIdeId;
 
 export interface NotificationsAPI {
+  turn?(id: string, action: "attach" | "release" | "prepare" | "start" | "append" | "finish" | "cancel", at?: number, value?: string, name?: string): Promise<boolean>;
   setBadgeCount(count: number): void;
   /** 同步任务栏角标状态；错误优先，其次完成数量，最后运行中提示。 */
   setTaskbarBadgeState?(state: { errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
   showAgentCompletion(payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
   /** 监听外部完成及等待输入通知，通过 notificationKind 区分，复用现有会话路由。 */
-  onExternalAgentComplete?(handler: (payload: { inputKind?: "question" | "approval"; notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; sqliteHome?: string }) => void): () => void;
+  onExternalAgentComplete?(handler: (payload: { inputKind?: "question" | "approval"; notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; transcriptPath?: string; sqliteHome?: string }) => void): () => void;
   onFocusTab?(handler: (payload: { tabId: string }) => void): () => void;
 }
 

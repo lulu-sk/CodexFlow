@@ -13,6 +13,55 @@ vi.mock("./log", () => ({ perfLogger: { log: vi.fn() } }));
 
 describe("通知文件到界面的会话编号", () => {
   it.each([
+    ["//wsl.localhost/Example/home/sample/chat.jsonl", true],
+    ["//wsl$/Example/home/sample/chat.jsonl", true],
+    ["//wsl.localhost/Other/home/sample/chat.jsonl", false],
+    ["//wsl.localhost/Example/home/sample/Chat.jsonl", false],
+  ] as const)("Gemini 移交后按通知来源核对历史 %s", async (filePath, matches) => {
+    const { SessionOwnership } = await import("./sessionOwnership");
+    const { sessionEvents } = await import("./sessionEvents");
+    const discovery = await import("./agentSessions/gemini/discovery");
+    const lines = await import("./notifyLines");
+    const mod = await import("./gemini/notifications");
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "history-wsl-"));
+    const original = lines.readNotifyEntries;
+    const spy = vi.spyOn(lines, "readNotifyEntries").mockImplementation(async (source, parse) => {
+      const entries = await original(source, parse);
+      if (entries.length) source.filePath = "\\\\wsl$\\Example\\home\\sample\\hooks\\events.jsonl";
+      return entries;
+    });
+    const send = vi.fn();
+    const ledger = new SessionOwnership(send);
+    const now = Date.now() - 500;
+    const cwd = "/home/sample/project";
+    const previous = sessionEvents.ownership;
+    try {
+      sessionEvents.ownership = ledger;
+      ledger.open("pty", "tab", "gemini", [cwd], 1);
+      ledger.action(1, "pty", "start", now, "hello");
+      vi.mocked(discovery.getGeminiRootCandidatesFastAsync).mockResolvedValue([{ path: path.join(root, "tmp"), exists: true, source: "windows", kind: "local" }]);
+      await mod.startGeminiNotificationBridge(() => ({} as BrowserWindow));
+      fs.mkdirSync(path.join(root, "hooks"), { recursive: true });
+      fs.writeFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), JSON.stringify({
+        tabId: "tab", sessionId: "session", cwd, transcriptPath: "/home/sample/chat.jsonl", notificationKind: "started", timestamp: new Date(now + 10).toISOString(),
+      }) + "\n", "utf8");
+      await vi.waitFor(() => expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ notificationKind: "started" })), { timeout: 4000 });
+      ledger.action(1, "pty", "release", 0);
+      ledger.action(2, "pty", "attach", 0);
+      const row = { providerId: "gemini", resumeId: "session", dirKey: cwd, date: now + 100 };
+      const read = async () => ({ at: now + 20, text: "hello" });
+      await ledger.observe([{ ...row, filePath }], read);
+      expect(send.mock.calls.filter(([, message]) => message.binding).map(([owner, message]) => [owner, message.binding]))
+        .toEqual(matches ? [[2, "session"]] : []);
+    } finally {
+      mod.stopGeminiNotificationBridge();
+      sessionEvents.ownership = previous;
+      spy.mockRestore();
+      fs.rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
     ["claude", undefined, "stop"], ["gemini", undefined, "stop"], ["grok", undefined, "stop"], ["antigravity", undefined, "stop"],
     ["claude", "attention", "notification"], ["gemini", "attention", "notification"], ["grok", "attention", "notification"], ["grok", "attention", "pre_tool_use"],
     ["claude", "started", "UserPromptSubmit"], ["gemini", "started", "BeforeAgent"], ["grok", "started", "user_prompt_submit"],
@@ -51,7 +100,7 @@ describe("通知文件到界面的会话编号", () => {
         await mod.startAntigravityNotificationBridge(() => win);
       }
       const preview = notificationKind ? "任务完成" : "开始\n" + "长正文🌸".repeat(12000) + "\n结束";
-      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", preview, hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: preview, ...(notificationKind ? { notificationKind } : {}) };
+      const event = { providerId, tabId: "tab-1", sessionId: "session-1", cwd: "/workspace/project", transcriptPath: "/history/sample.jsonl", preview, hookEventName, toolName: "AskUserQuestion", notificationType: "permission_prompt", reason: "end_turn", lastAssistantMessage: preview, ...(notificationKind ? { notificationKind } : {}) };
       const line = providerId === "grok"
         ? ["v1", ...[event.tabId, "PowerShell", providerId, JSON.stringify(event)].map((text) => Buffer.from(text, "utf8").toString("base64"))].join("\t")
         : JSON.stringify(event);
@@ -63,7 +112,8 @@ describe("通知文件到界面的会话编号", () => {
       fs.appendFileSync(notifyPath, `${line}\n`, "utf8");
 
       await vi.waitFor(() => expect(send).toHaveBeenCalledWith("notifications:externalAgentComplete", expect.objectContaining({
-        providerId, tabId: "tab-1", threadId: "session-1",
+        providerId, tabId: "tab-1", threadId: "session-1", cwd: event.cwd,
+        ...(providerId === "gemini" ? { transcriptPath: event.transcriptPath } : {}),
         ...(notificationKind ? { notificationKind } : { preview }),
       })), { timeout: 4_000, interval: 50 });
       expect(send).toHaveBeenCalledTimes(1);

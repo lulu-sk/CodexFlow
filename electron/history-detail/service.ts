@@ -590,18 +590,27 @@ export async function readHistoryDetailPreview(source: string, provider: DetailP
   const lines = buffer.toString("utf8").split(/\r?\n/);
   if (start > 0) lines.shift();
   const views: DetailView[] = [];
+  let turnId: string | undefined;
   for (const [index, line] of lines.entries()) {
     try {
       const raw = JSON.parse(line.replace(/^\uFEFF/, ""));
       const record = provider === "claude" ? normalizeClaudeHistoryRecord(raw) : raw;
       if (!record) continue;
       const item = provider === "claude" ? record.message : record.type === "response_item" ? record.payload : record;
+      // 只使用用户轮次事件，不把模型内部请求编号当成终端提交编号。
+      if (provider === "codex") {
+        const event = record.type === "event_msg" ? record.payload?.type : undefined;
+        if (event === "task_started" || record.type === "turn_context")
+          turnId = String(record.payload?.turn_id || record.payload?.turnId || "").trim() || undefined;
+        else if (event === "task_complete" || event === "turn_aborted" || record.type === "session_meta")
+          turnId = undefined;
+      }
       const role = provider === "claude" ? item?.role || record.type : item?.role;
       if (!item || !["user", "assistant"].includes(role) || (provider === "codex" && item.type !== "message")) continue;
       const parts = typeof item.content === "string" && provider === "claude" ? [{ type: "text", text: item.content }] : item.content;
       const content = (Array.isArray(parts) ? parts : []).filter((part: any) => part && ["input_text", "output_text", "text"].includes(part.type) && typeof part.text === "string" && part.text)
         .map((part: any) => ({ type: provider === "claude" ? (role === "user" ? "input_text" : "output_text") : part.type, text: part.text }));
-      if (content.length) views.push({ messageKey: `tail-${start}-${index}`, originalIndex: index, message: { role, content } });
+      if (content.length) views.push({ messageKey: `tail-${start}-${index}`, originalIndex: index, message: { role, content, ...(turnId ? { turnId } : {}) } });
     } catch {}
   }
   let remaining = 24000;

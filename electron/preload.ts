@@ -8,7 +8,7 @@ import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
 type BuiltInSessionProviderId = import("./providers/engineRules").BuiltInSessionProviderId;
 type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" };
-type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string };
+type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
 type PtyDataPayload = { id: string; data: string };
@@ -739,6 +739,7 @@ contextBridge.exposeInMainWorld('host', {
         sessionId?: string;
         cwd?: string;
         startedAt?: number;
+        verifyTurn?: boolean;
       };
       favoritesOnly?: boolean;
       query?: string;
@@ -957,6 +958,9 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , notifications: {
+    // 轮次上报与联动功能无关，完成前由主进程确认只消费一次。
+    turn: (id: string, action: string, at = 0, value?: string, name?: string): Promise<boolean> =>
+      ipcRenderer.invoke("notifications.turn", id, action, at, value, name),
     setBadgeCount: (count: number) => {
       ipcRenderer.send('notifications:setBadge', { count });
     },

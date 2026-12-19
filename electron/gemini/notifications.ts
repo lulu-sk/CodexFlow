@@ -4,6 +4,8 @@
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { BrowserWindow } from "electron";
+import { dispatchAgentNotice } from "../sessionEvents";
+import { resolveAccessibleHistoryFilePath } from "../agentSessions/shared/path";
 import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getGeminiRootCandidatesFastAsync } from "../agentSessions/gemini/discovery";
@@ -832,6 +834,8 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
     timestamp: string;
     eventId: string;
     threadId: string;
+    cwd?: string;
+    transcriptPath?: string;
   } = {
     providerId: "gemini" as const,
     tabId: entry.tabId ? String(entry.tabId) : "",
@@ -840,6 +844,8 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
     timestamp: entry.timestamp ? String(entry.timestamp) : "",
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
+    cwd: entry.cwd,
+    transcriptPath: entry.transcriptPath && resolveAccessibleHistoryFilePath(entry.transcriptPath, sourcePath),
   };
   if (entry.notificationKind === "attention") {
     payload.notificationKind = "attention";
@@ -850,7 +856,7 @@ function emitGeminiNotify(entry: GeminiNotifyEntry, sourcePath?: string): void {
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {
-    win.webContents.send("notifications:externalAgentComplete", payload);
+    dispatchAgentNotice(win, payload);
     logGeminiNotification(`notify event tab=${payload.tabId || "n/a"} previewLen=${payload.preview.length}`);
   } catch (error) {
     logGeminiNotification(`emit notify failed: ${String(error)}`);

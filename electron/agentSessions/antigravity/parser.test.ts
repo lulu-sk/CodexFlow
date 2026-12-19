@@ -289,6 +289,15 @@ describe("parseAntigravitySessionFile", () => {
     expect(details.dirKey).toBe("/mnt/f/workspace/workspace/sample");
   });
 
+  it("Linux 工作区地址保留根路径，不把 file 的末字母识别成盘符", async () => {
+    const fp = await createSessionDb([{
+      idx: 1, stepType: 14, contentField: 19, text: "测试", texts: ["file:///tmp/project%20sample/fixture"],
+    }]);
+    const details = await parseAntigravitySessionFile(fp, await fs.promises.stat(fp), { summaryOnly: true });
+    expect(details.cwd).toBe("/tmp/project sample/fixture");
+    expect(details.dirKey).toBe("/tmp/project sample/fixture");
+  });
+
   it("能把 Antigravity 内部 file URI 解码成真实工作区，避免中文路径乱码和盘符错位", async () => {
     const fp = await createSessionDb([
       {

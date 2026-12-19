@@ -7,6 +7,7 @@ import { createClaudeModelSession, parseClaudeReceipt } from "./modelReceipt";
 it("只给内置新会话分配独立编号，保留历史恢复和自定义参数", () => {
   const launch = "claude --dangerously-skip-permissions --model fable --effort xhigh";
   const first = createClaudeModelSession(launch, "sample", false);
+  expect(first?.command).toBe(launch + " --session-id " + first?.id);
   expect(first?.command).toMatch(/ --session-id [a-f0-9-]{36}$/);
   expect(first?.command).not.toBe(createClaudeModelSession(launch, "sample", false)?.command);
   expect(createClaudeModelSession("claude --resume existing", "sample", false)).toBeUndefined();

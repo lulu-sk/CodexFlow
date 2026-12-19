@@ -12,6 +12,8 @@ it("Grok 用新建或明确恢复的编号读取同一项目下各自的摘要",
     const a = createGrokModelSession("grok --yolo", cwd, false)!;
     const b = createGrokModelSession("grok --model demo --effort low", cwd, false)!;
     const id = a.command.split(" --session-id ")[1];
+    expect(a.id).toBe(id);
+    expect(b.id).not.toBe(id);
     const dir = path.join(home, "sessions", "sample%20%28demo%29", id);
     await mkdir(dir, { recursive: true });
     const row = { info: { id }, current_model_id: "demo", reasoning_effort: "high", updated_at: new Date().toISOString() };
@@ -22,6 +24,7 @@ it("Grok 用新建或明确恢复的编号读取同一项目下各自的摘要",
     const resume = "& 'grok' '--resume' '" + id + "'";
     const restored = createGrokModelSession(resume, cwd, false)!;
     expect(restored.command).toBe(resume);
+    expect(restored.id).toBe(id);
     expect(await restored.read()).toEqual(await a.read());
     await writeFile(file, JSON.stringify({ ...row, info: { id: "other" } }));
     expect(await a.read()).toBeUndefined();

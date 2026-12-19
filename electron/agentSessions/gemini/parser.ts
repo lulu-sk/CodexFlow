@@ -564,7 +564,7 @@ function normalizeGeminiJsonlRole(raw: unknown): "user" | "assistant" | "system"
  * @param text 候选消息文本
  * @returns 是否自动会话上下文
  */
-function isGeminiSessionContextText(text: unknown): boolean {
+export function isGeminiSessionContextText(text: unknown): boolean {
   const value = String(text || "").trimStart().toLowerCase();
   return value.startsWith("<session_context>");
 }
@@ -980,7 +980,7 @@ function normalizeGeminiRole(raw: string): "user" | "assistant" | "system" | "to
 /**
  * 从单条 item 中提取可展示文本（尽量容错）。
  */
-function extractGeminiText(item: any): string {
+export function extractGeminiText(item: any): string {
   try {
     if (!item) return "";
     if (typeof item === "string") return item.trim();

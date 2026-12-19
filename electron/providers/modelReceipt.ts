@@ -16,13 +16,16 @@ export type ModelReceipt = {
 export type ModelReceiptReader = () => Promise<ModelReceipt | undefined>;
 
 /** 只读会话尾部，文件还未创建、已轮换或暂不可用时不阻塞终端。 */
-export async function readModelTail(filePath: string, limit = 16 * 1024) {
+export async function readModelTail(filePath: string, limit = 16 * 1024, cursor?: { offset?: number }) {
   const file = await open(filePath, "r").catch(() => undefined);
   if (!file) return;
   try {
     const { size } = await file.stat();
-    const length = Math.min(size, limit);
+    const from = cursor?.offset && cursor.offset < size ? cursor.offset : 0;
+    const length = Math.min(size - from, limit);
     const { buffer, bytesRead } = await file.read(Buffer.alloc(length), 0, length, size - length);
+    // 仅在完整行之后推进，下一次补读未写完的行；文件被覆盖或变短时回退到有限尾部。
+    if (cursor) cursor.offset = size - length + buffer.subarray(0, bytesRead).lastIndexOf(10) + 1;
     return buffer.toString("utf8", 0, bytesRead);
   } catch { return; }
   finally { await file.close().catch(() => {}); }

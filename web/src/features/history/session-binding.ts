@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import type { PersistedConsoleTab } from "@/lib/console-session";
+import { historySessionKey } from "./session-key";
 
 const DEFAULT_SESSION_START_TOLERANCE_MS = 20 * 60_000;
 const DEFAULT_ACTIVE_SESSION_START_TOLERANCE_MS = 2_000;
@@ -10,6 +11,7 @@ export type HistorySessionBindingCandidate = {
   id: string;
   providerId: string;
   date: string;
+  rawDate?: string;
   resumeId?: string;
   filePath?: string;
   codexRelationship?: { kind: string };
@@ -21,6 +23,8 @@ export type HistorySessionBindingContext = {
   tabCreatedAt: number;
   startToleranceMs?: number;
   activeTurnStartedAt?: number;
+  activeTurnFinishedAt?: number;
+  otherUnboundTurns?: readonly { startedAt: number; finishedAt?: number }[];
   currentSessionId?: string;
   excludedSessionIds?: readonly string[];
   activityStartToleranceMs?: number;
@@ -117,7 +121,7 @@ export function bindHistorySessionIdToTabs<T extends HistorySessionBindableTab>(
 }
 
 /**
- * 为终端选择历史：已知编号优先，缺少编号时只接受同引擎、未被占用且无歧义的时间候选。
+ * 优先使用明确的会话编号。只有 Codex 的首条记录时间能参与新会话查找。
  */
 export function findBestHistorySessionForTab<T extends HistorySessionBindingCandidate>(
   sessions: T[],
@@ -125,45 +129,56 @@ export function findBestHistorySessionForTab<T extends HistorySessionBindingCand
 ): T | null {
   const providerId = normalizeSessionBindingId(context.providerId);
   const providerSessions = sessions.filter((session) => normalizeSessionBindingId(session.providerId) === providerId);
-  const threadId = normalizeSessionBindingId(context.threadId);
-  if (threadId) {
-    const exact = providerSessions.find((session) => collectHistorySessionBindingIds(session).has(threadId));
-    return exact || null;
-  }
-
   const currentSessionId = normalizeSessionBindingId(context.currentSessionId);
-  const current = providerSessions.find((session) => collectHistorySessionBindingIds(session).has(currentSessionId));
+  // 增量里缺少当前会话也不能改绑；只有经过核对的切换编号能替代它。
+  const threadId = normalizeSessionBindingId(context.threadId) || currentSessionId;
   const excludedSessionIds = new Set(
     (context.excludedSessionIds || []).map((sessionId) => normalizeSessionBindingId(sessionId)).filter(Boolean),
   );
-  // 时间只能用于无歧义的兜底，不能抢占其他终端或把子代理当成主会话。
-  const availableSessions = providerSessions.filter((session) => {
+  // 候选在通知发出后仍可能被另一标签认领，写回前按所有别名复核。
+  const isAvailable = (session: T) => {
     if (session.codexRelationship?.kind === "subagent") return false;
     for (const sessionId of collectHistorySessionBindingIds(session)) {
       if (excludedSessionIds.has(sessionId)) return false;
     }
     return true;
-  });
+  };
+  if (threadId) {
+    let exact: T | null = null;
+    // 回退后文件名可能仍包含旧编号。只有没有显式命中时才使用文件名别名。
+    const named = providerSessions.filter(session => [session.id, session.resumeId].some(id => normalizeSessionBindingId(id) === threadId));
+    for (const session of named.length ? named : providerSessions) {
+      if (!named.length && providerId !== "codex" && session.resumeId) continue;
+      if (!named.length && !collectHistorySessionBindingIds(session).has(threadId)) continue;
+      if (session.codexRelationship?.kind === "subagent" || (threadId !== currentSessionId && !isAvailable(session))) return null;
+      if (exact && historySessionKey(exact) !== historySessionKey(session)) return null;
+      exact = session;
+    }
+    return exact;
+  }
+
+  // 其他引擎的历史时间通常是最后写入时间，无法代表本轮起点。
+  if (providerId !== "codex") return null;
+  const availableSessions = providerSessions.filter(isAvailable);
 
   const activeTurnStartedAt = Number(context.activeTurnStartedAt);
   if (Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0) {
-    // 已绑定会话仍在本轮写入时优先保留，避免被其他终端的较新文件抢走。
-    if (current && Date.parse(current.date) >= activeTurnStartedAt) return current;
     const configuredToleranceMs = Number(
       context.activityStartToleranceMs ?? DEFAULT_ACTIVE_SESSION_START_TOLERANCE_MS,
     );
     const activityStartToleranceMs = Number.isFinite(configuredToleranceMs)
       ? Math.max(0, configuredToleranceMs)
       : DEFAULT_ACTIVE_SESSION_START_TOLERANCE_MS;
-    const candidates = availableSessions
-      .map((session) => ({ session, timestamp: Date.parse(session.date) }))
-      .filter((entry) => Number.isFinite(entry.timestamp))
-      .filter((entry) => entry.timestamp >= activeTurnStartedAt - activityStartToleranceMs);
-    const freshCandidates = candidates.filter((entry) => entry.timestamp >= activeTurnStartedAt);
-    if (freshCandidates.length === 1) return freshCandidates[0].session;
-    // 文件尚未刷新时可先查看已知历史，但调用方需继续发现本轮会话。
-    if (current) return current;
-    return candidates.length === 1 ? candidates[0].session : null;
+    // 索引可能迟到。按首条记录是否在本轮内判断，不用文件修改时间推断旧会话归属。
+    const candidates = availableSessions.filter((session) => {
+      const startedAt = Date.parse(session.rawDate || session.date);
+      // 另一标签也可能在同一时刻首次写入。
+      const withinTurn = (start: number, end?: number) => startedAt >= start - activityStartToleranceMs
+        && (end === undefined || startedAt <= end);
+      return withinTurn(activeTurnStartedAt, context.activeTurnFinishedAt)
+        && !context.otherUnboundTurns?.some((turn) => withinTurn(turn.startedAt, turn.finishedAt));
+    });
+    return candidates.length === 1 ? candidates[0] : null;
   }
 
   const tabCreatedAt = Number(context.tabCreatedAt);
