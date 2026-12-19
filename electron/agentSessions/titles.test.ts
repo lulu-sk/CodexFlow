@@ -58,7 +58,15 @@ describe("明确会话标题读取", () => {
     expect((await read(summary))[0]?.title).toBe("修复 问题");
   });
 
-  it("无明确标题、未索引编号及损坏文件均不使用首条消息兜底", async () => {
+  it("Claude 短会话只沿用已索引的预览，生成标题后使用新标题", async () => {
+    const summary = await fixture("claude", '{"type":"user","message":{"content":"原文"}}\n');
+    summary.preview = "你好\n世界";
+    expect((await read(summary))[0]?.title).toBe("你好 世界");
+    await fs.appendFile(summary.filePath, '{"type":"ai-title","aiTitle":"回应问候"}\n', "utf8");
+    expect((await read(summary))[0]?.title).toBe("回应问候");
+  });
+
+  it("无预览、未索引编号及损坏文件均不使用首条消息兜底", async () => {
     const summary = await fixture("claude", '{"type":"summary","summary":"压缩摘要"}\n');
     expect(await read(summary)).toEqual([]);
     expect(await readAgentSessionTitles([{ providerId: "claude", sessionId: "unknown" }], [summary])).toEqual([]);
