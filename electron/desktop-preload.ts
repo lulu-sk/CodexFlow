@@ -33,6 +33,28 @@ if (channel) {
       const delivered = new Promise<void>(resolve => ipcRenderer.once("desktop:end",()=>resolve()));
       frame = await ipcRenderer.invoke("desktop.action", "init", index);
       await delivered;
+    } else if (frame && process.platform === "win32") {
+      // 换屏时像素可能先于窗口尺寸到达，等视口覆盖物理桌面再固定选区坐标。
+      const { w, h } = frame.area;
+      /** 按窗口当前缩放换算，允许一个逻辑像素的取整误差。 */
+      function fits() {
+        const scale = window.devicePixelRatio;
+        return Math.abs(window.innerWidth - w / scale) <= 1 && Math.abs(window.innerHeight - h / scale) <= 1;
+      }
+      if (!fits()) await new Promise<void>((resolve, reject) => {
+        /** 跨屏可能连续调整尺寸，只接受最终布局。 */
+        function resized() {
+          if (!fits()) return;
+          clearTimeout(timer);
+          window.removeEventListener("resize", resized);
+          resolve();
+        }
+        const timer = setTimeout(() => {
+          window.removeEventListener("resize", resized);
+          reject(Error("layout"));
+        }, 1000);
+        window.addEventListener("resize", resized);
+      });
     }
     if (frame && !frame.pixels.length) {
       if (!pixels || tail.length || offset !== pixels.length || offset !== frame.area.w*frame.area.h*4) throw Error("pixels");
