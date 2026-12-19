@@ -20,7 +20,7 @@ import { isTabOwnedByWindow } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab } from "../features/history/session-binding";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
-import { isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
+import { isAgentAttentionMessage, isAgentCompletionMessage, normalizeCompletionPreview, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
 import { oscBufferDefaults, trimOscBuffer } from "./oscNotificationBuffer";
 
 const ERROR = "unexpected status 502 Bad Gateway: upstream unavailable";
@@ -127,7 +127,9 @@ describe("外部开始钩子实际调用链", () => {
     expect(other.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", { state: "done", startedAt: restoredAt, preview: "ok" });
   });
 
-  it("共享服务下按终端分片接收开始、等待、完成和继续，不让旧标签钩子串到另一轮", () => {
+  it("共享服务下按终端分片接收开始、等待、完成和继续，不让旧标签钩子串到另一轮", async ({ onTestFinished }) => {
+    vi.useFakeTimers();
+    onTestFinished(() => { vi.useRealTimers(); });
     const ctx = createRuntime();
     delete ctx.timers.current.tab;
     const send = ctx.runtime.processPtyNotificationChunk;
@@ -141,6 +143,7 @@ describe("外部开始钩子实际调用链", () => {
     ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab", preview: "其它会话" });
     expect(ctx.notify).not.toHaveBeenCalled();
     send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x1b\\");
+    await vi.advanceTimersByTimeAsync(600);
     expect(ctx.timers.current.tab.status).toBe("done");
     expect(ctx.timers.current["other-tab"].status).toBe("working");
     send("pty", "\x1b]7501;state=done:app=codex\x07\x1b]7501;state=idle:app=codex\x07");
@@ -148,6 +151,7 @@ describe("外部开始钩子实际调用链", () => {
     expect(ctx.timers.current.tab.status).toBe("done");
     send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]7501;state=done:app=codex\x07");
     send("second", "\x1b]7501;state=idle:app=codex\x07");
+    await vi.advanceTimersByTimeAsync(600);
     expect(ctx.timers.current["other-tab"].status).toBe("interrupted");
     expect(ctx.notify).toHaveBeenCalledTimes(2);
     expect(ctx.histories.current.tab).toHaveLength(2);
@@ -1219,12 +1223,12 @@ function createRuntime(providerId = "codex") {
     bindHistorySessionIdToTabs, tabExecEnvByTabRef: { current: {} }, toShellLabel: () => "PowerShell",
     setTabsByProject: vi.fn(), handleSubagentCompletion: vi.fn(),
     COMPLETION_DEDUPE_WINDOW_MS: 1600, COMPLETION_CROSS_SOURCE_WINDOW_MS: 5000,
-    normalizeCompletionPreview: (value: string) => value.trim(),
+    normalizeCompletionPreview,
     isEquivalentCompletionPreview: (a: string, b: string) => a === b,
     shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion,
     hasMeaningfulCompletionPreview: (value: string) => !!value.trim(), CODEX_OSC_EXTERNAL_WAIT_MS: 1500, CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS: 3000,
     consumeResumeCompletionGuardIfNeeded: () => false, resumeCompletionGuardByTabRef: { current: {} },
-    shouldEnableAgentTimerForProvider: () => true, notificationPrefsRef: { current: { sound: true } },
+    shouldEnableAgentTimerForProvider: () => true, notificationPrefsRef: { current: { sound: true, system: true } },
     playCompletionChime: chime, enqueueAutoCommit: autoCommit, tabProjectRef: { current: { tab: "project" } },
     emitCodexRateRefresh: vi.fn(), emitClaudeUsageRefresh: vi.fn(), emitGeminiUsageRefresh: vi.fn(),
     emitAntigravityUsageRefresh: vi.fn(), emitGrokUsageRefresh: vi.fn(), getProviderLabel: (id: string) => id,
@@ -1294,6 +1298,88 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledOnce();
     expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview }));
     expect(ctx.sessions.current).toEqual({});
+  });
+
+  it.each(["先到", "后到", "终端补发"])("没有开始钩子时正文%s，空信号不抢先提醒或覆盖正文", async (order) => {
+    const ctx = createRuntime();
+    const send = ctx.runtime.processPtyNotificationChunk;
+    const event = { providerId: "codex", tabId: "tab", threadId: "work-session", turnId: "turn", timestamp: new Date().toISOString() };
+    send("pty", "\x1b]7501;state=working:app=codex\x07");
+    if (order === "先到") ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "本轮回复" });
+    send("pty", "\x1b]7501;state=working:app=codex\x07\x1b]9;agent-turn-complete\x07\x1b]9;\x07");
+    await vi.advanceTimersByTimeAsync(100);
+    send("pty", "\x1b]7501;state=done:app=codex\x07");
+    send("pty", "\x1b]7501;state=idle:app=codex\x07");
+    ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "agent-turn-complete" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, threadId: "other", preview: "其他会话" });
+    if (order === "后到") ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "本轮回复" });
+    if (order === "终端补发") send("pty", "\x1b]9;本轮回复\x07");
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(ctx.notify).toHaveBeenCalledOnce();
+    expect(ctx.notify).toHaveBeenCalledWith("tab", "本轮回复");
+    expect(ctx.histories.current.tab).toHaveLength(1);
+  });
+
+  it.each(["本轮", "旧轮次", "过程消息", "其他会话", "钩子补发"])("没有通知正文时只从本轮最终回复补齐，场景为%s", async (scenario) => {
+    const ctx = createRuntime();
+    const event = { providerId: "codex", tabId: "tab", threadId: "work-session", turnId: "turn", timestamp: new Date().toISOString() };
+    ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    ctx.bindings.historyMatchByTabRef.current = { tab: { match: {
+      providerId: "codex", id: scenario === "其他会话" ? "other" : event.threadId, filePath: "example.jsonl",
+    } } };
+    ctx.bindings.window.host.history.detailPreview.mockResolvedValue({ ok: true, value: [{ message: {
+      role: "assistant", phase: scenario === "过程消息" ? "commentary" : "final_answer", turnId: scenario === "旧轮次" ? "old" : "turn",
+      content: [{ type: "output_text", text: "历史回复" }],
+    } }] });
+    ctx.runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    if (scenario === "钩子补发") ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "通知回复" });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(ctx.notify).toHaveBeenCalledOnce();
+    expect(ctx.notify).toHaveBeenCalledWith("tab", scenario === "本轮" ? "历史回复" : scenario === "钩子补发" ? "通知回复" : "");
+    if (scenario === "本轮") {
+      expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "");
+      expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview: "" }));
+    }
+  });
+
+  it("清除终端状态后迟到的本轮开始通知仍能配对正文", async () => {
+    const ctx = createRuntime();
+    const event = { providerId: "codex", tabId: "tab", threadId: "work-session", turnId: "first", timestamp: new Date().toISOString() };
+    ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    await vi.advanceTimersByTimeAsync(100);
+    ctx.runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    ctx.runtime.processCodexProgramStatus("tab", "state=clear");
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, turnId: "other", preview: "其他轮次" });
+    expect(ctx.notify).not.toHaveBeenCalled();
+    ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "本轮正文" });
+    await vi.advanceTimersByTimeAsync(700);
+    expect(ctx.notify).toHaveBeenCalledOnce();
+    expect(ctx.notify).toHaveBeenCalledWith("tab", "本轮正文");
+    expect(ctx.timers.current.tab.status).toBe("done");
+  });
+
+  it.each(["终端开始", "外部开始", "补发正文"])("完成后清除终端状态，%s 时仍只结算上一轮一次", async (next) => {
+    const ctx = createRuntime();
+    const send = ctx.runtime.processCodexProgramStatus;
+    send("tab", "state=working:app=codex");
+    const startedAt = ctx.timers.current.tab.startedAt;
+    send("tab", "state=done:app=codex");
+    send("tab", "state=clear");
+    await vi.advanceTimersByTimeAsync(100);
+    expect(ctx.notify).not.toHaveBeenCalled();
+    if (next === "终端开始") send("tab", "state=working:app=codex");
+    else if (next === "外部开始") ctx.runtime.handleExternalAgentCompletion({ providerId: "codex", tabId: "tab",
+      notificationKind: "started", threadId: "work-session", turnId: "next", timestamp: new Date().toISOString() });
+    else ctx.runtime.processPtyNotificationChunk("pty", "\x1b]9;本轮回复\x07");
+    await vi.advanceTimersByTimeAsync(700);
+    expect(ctx.notify).toHaveBeenCalledOnce();
+    expect(ctx.notify).toHaveBeenCalledWith("tab", next === "补发正文" ? "本轮回复" : "");
+    expect(ctx.autoCommit).toHaveBeenCalledOnce();
+    expect(ctx.histories.current.tab).toHaveLength(1);
+    expect(ctx.timers.current.tab.status).toBe(next === "补发正文" ? "done" : "working");
+    if (next !== "补发正文") expect(ctx.timers.current.tab.startedAt).toBeGreaterThan(startedAt);
   });
 
   it.each([false, true])("正文缺失时及时收尾，下一轮立即开始=%s 时不误结束新任务", async (nextTurn) => {

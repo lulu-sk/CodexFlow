@@ -295,6 +295,7 @@
     "taskCompleted": "{tab} 已完成",
     "taskCompletedWithProject": "{tab} · {project} 已完成",
     "openTabHint": "点击查看对应的终端标签页。",
+    "completedWithoutPreview": "任务已完成，暂时没有回复预览。点击查看会话。",
     "workingTabHint": "该标签页代理正在工作中。",
     "untitledTab": "代理"
   }

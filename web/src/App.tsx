@@ -2042,7 +2042,7 @@ export default function CodexFlowManagerUI() {
   const claudeFreshOutputByTabRef = useRef<Record<string, boolean>>({});
   const checkClaudeTurnStateRef = useRef<(() => void) | null>(null);
   const checkCodexTurnCompletionsRef = useRef<(() => void) | null>(null);
-  const pendingOscCompletionTimersRef = useRef<Record<string, number>>({});
+  const pendingOscCompletionTimersRef = useRef<Record<string, { timerId: number; done?: TerminalProgramStatus }>>({});
   const pendingOscCompletionPreviewRef = useRef<Record<string, string>>({});
   const resumeCompletionGuardByTabRef = useRef<Record<string, number>>({});
   const ptyNotificationBuffersRef = useRef<Record<string, string>>({});
@@ -2262,7 +2262,7 @@ export default function CodexFlowManagerUI() {
   useEffect(() => { buildRunCfgByDirKeyRef.current = buildRunCfgByDirKey; }, [buildRunCfgByDirKey]);
   useEffect(() => {
     return () => {
-      for (const timerId of Object.values(pendingOscCompletionTimersRef.current)) {
+      for (const { timerId } of Object.values(pendingOscCompletionTimersRef.current)) {
         try { window.clearTimeout(timerId); } catch {}
       }
       pendingOscCompletionTimersRef.current = {};
@@ -4035,11 +4035,12 @@ export default function CodexFlowManagerUI() {
       // 局部重绘可能从未输出完整错误文案；用本轮稳定的新错误块补入原有确认链路。
       if (result.failed && !scan?.pendingFinalScreenCheck)
         confirmCodexFinalErrorFromIdleScreen(id, screenText, "turn-screen");
-      if (!result.completed || program?.state === "blocked" || program?.state === "error") continue;
+      if (!result.completed || program?.state === "blocked" || program?.state === "error"
+        || pendingOscCompletionTimersRef.current[id] !== undefined) continue;
       // 兜底先结束计时后，迟到的新通知不能被上一轮相同文案误去重。
       if ((completionSnapshotRef.current[id]?.ts ?? Infinity) < timer.startedAt)
         delete completionSnapshotRef.current[id];
-      handleAgentCompletion(id, "", "screen");
+      handleAgentCompletion(id, pendingOscCompletionPreviewRef.current[id] || "", "screen");
       notifyLog(`agentTimer.done tab=${id} source=stable-codex-completion-screen`);
     }
   }
@@ -4418,7 +4419,7 @@ export default function CodexFlowManagerUI() {
   function clearPendingOscCompletion(tabId: string, reason: string): void {
     const safeId = String(tabId || "").trim();
     if (!safeId) return;
-    const timerId = pendingOscCompletionTimersRef.current[safeId];
+    const timerId = pendingOscCompletionTimersRef.current[safeId]?.timerId;
     const hadPreview = typeof pendingOscCompletionPreviewRef.current[safeId] === "string";
     if (typeof timerId !== "number" && !hadPreview) return;
     if (typeof timerId === "number") {
@@ -4432,24 +4433,42 @@ export default function CodexFlowManagerUI() {
   /**
    * 为 Codex 的 OSC 完成事件设置短时缓冲，优先等待更完整的 external 预览。
    */
-  function armPendingOscCompletion(tabId: string, preview: string, timeout?: number): void {
+  function armPendingOscCompletion(tabId: string, preview: string, done?: TerminalProgramStatus): void {
     const safeId = String(tabId || "").trim();
     if (!safeId) return;
     const pendingPreview = String(preview || "");
     const normalizedPreview = normalizeCompletionPreview(pendingPreview);
-    const waitMs = timeout ?? (hasMeaningfulCompletionPreview(normalizedPreview)
+    const pending = pendingOscCompletionTimersRef.current[safeId];
+    if (!normalizedPreview && pending && (!done || pending.done)) return;
+    const waitMs = done ? 600 : (hasMeaningfulCompletionPreview(normalizedPreview)
       ? CODEX_OSC_EXTERNAL_WAIT_MS
       : CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS);
     clearPendingOscCompletion(safeId, "replace");
     pendingOscCompletionPreviewRef.current[safeId] = pendingPreview;
-    pendingOscCompletionTimersRef.current[safeId] = window.setTimeout(() => {
+    let historyPreview = "";
+    const timerId = window.setTimeout(() => {
       const bufferedPreview = pendingOscCompletionPreviewRef.current[safeId];
       delete pendingOscCompletionTimersRef.current[safeId];
       delete pendingOscCompletionPreviewRef.current[safeId];
       if (typeof bufferedPreview !== "string") return;
       notifyLog(`pendingOsc.flush tab=${safeId} waitMs=${waitMs}`);
-      handleAgentCompletion(safeId, bufferedPreview, "osc");
+      handleAgentCompletion(safeId, bufferedPreview, "osc", { notificationFallback: historyPreview });
     }, waitMs);
+    // 终端清空状态后，仍要区分已确认完成的轮次与旧版终端的普通通知。
+    pendingOscCompletionTimersRef.current[safeId] = { timerId, done };
+    // 正文钩子丢失时只用已绑定会话的本轮最终答复，不延长等待时间。
+    const turn = externalTurnByTabRef.current[safeId];
+    const match = historyMatchByTabRef.current[safeId]?.match;
+    if (notificationPrefsRef.current.system && !normalizedPreview && turn?.turnId && turn.threadId && !turn.pendingHistory && match?.providerId === "codex"
+      && match.filePath && [match.resumeId, match.id].includes(turn.threadId)) {
+      const timer = pendingOscCompletionTimersRef.current[safeId];
+      void window.host.history.detailPreview({ filePath: match.filePath, providerId: "codex" }).then(reply => {
+        if (!reply.ok || pendingOscCompletionTimersRef.current[safeId] !== timer || externalTurnByTabRef.current[safeId] !== turn) return;
+        const message = reply.value.at(-1)?.message;
+        if (message?.role === "assistant" && message.phase === "final_answer" && message.turnId === turn.turnId)
+          historyPreview = message.content.filter(part => part.type === "output_text").map(part => part.text).join("\n");
+      }).catch(() => {});
+    }
     notifyLog(`pendingOsc.arm tab=${safeId} waitMs=${waitMs} hasDetail=${hasMeaningfulCompletionPreview(normalizedPreview) ? "1" : "0"}`);
   }
 
@@ -4585,7 +4604,9 @@ export default function CodexFlowManagerUI() {
     const header = [providerLabel || appTitle, tabName, attention ? t("common:notifications.inputRequired") : ""].filter(Boolean).join(' · ') || appTitle;
     // 系统通知只展示摘要，会话间投递保留整段正文。
     const normalizedPreview = preview.trim().slice(0, 2048);
-    const body = normalizedPreview || (t('common:notifications.openTabHint', '点击查看详情') as string);
+    const body = normalizedPreview || (providerId === "codex" && !attention
+      ? t("common:notifications.completedWithoutPreview")
+      : t("common:notifications.openTabHint"));
     try {
       notifyLog(`showCompletionNotification tab=${tabId} project=${projectName || 'n/a'} title="${header}" bodyPreview="${body.slice(0, 60)}"`);
       window.host.notifications?.showAgentCompletion?.({
@@ -4862,7 +4883,7 @@ export default function CodexFlowManagerUI() {
     tabId: string,
     preview: string,
     source: CompletionEventSource = "unknown",
-    normalizeOptions?: CompletionPreviewNormalizeOptions,
+    normalizeOptions?: CompletionPreviewNormalizeOptions & { notificationFallback?: string },
     claudeScreenConfirmed = false,
   ) {
     if (!tabId) return;
@@ -4910,7 +4931,7 @@ export default function CodexFlowManagerUI() {
       const next = { ...current, [tabId]: (current[tabId] ?? 0) + 1 };
       applyPending(next);
     }
-    showCompletionNotification(tabId, cleanedPreview);
+    showCompletionNotification(tabId, cleanedPreview || normalizeOptions?.notificationFallback || "");
     void playCompletionChime();
     // 无论通知开关如何，均请求刷新各内置引擎用量（由顶部栏组件自行做 1 分钟冷却）
     try { emitCodexRateRefresh('agent-complete'); } catch {}
@@ -4947,7 +4968,6 @@ export default function CodexFlowManagerUI() {
     const displayPreview = cleanedPreview
       ? `子代理完成${agentLabel}\n${cleanedPreview}`
       : `子代理完成${agentLabel}`;
-    clearPendingOscCompletion(tabId, "subagent-external-arrived");
     notifyLog(`subagentCompletion notify tab=${tabId} agentType=${agentType || "n/a"} agentId=${agentId || "n/a"} previewLen=${cleanedPreview.length}`);
     showCompletionNotification(tabId, displayPreview);
     void playCompletionChime();
@@ -5840,7 +5860,7 @@ export default function CodexFlowManagerUI() {
     if (resolveTabProviderId(tabId).toLowerCase() !== "codex") return;
     const status = parseTerminalProgramStatus(payload);
     if (!status || status.id) return;
-    const previous = codexProgramByTabRef.current[tabId];
+    const previous = codexProgramByTabRef.current[tabId] ?? pendingOscCompletionTimersRef.current[tabId]?.done;
     if (previous?.state === "blocked" && (status.app === "codex" || status.state === "clear")
       && (status.state !== "blocked" || previous.kind !== status.kind))
       signalControlTurn(tabId, agentTurnTimerByTabRef.current[tabId], "resumed");
@@ -5854,10 +5874,12 @@ export default function CodexFlowManagerUI() {
       handleAgentCompletion(tabId, pendingOscCompletionPreviewRef.current[tabId] || "", "screen");
     const timer = agentTurnTimerByTabRef.current[tabId];
     const working = timer?.status === "working";
+    // 完成后紧跟的空闲状态仍属于同一轮，保留正文接收窗口。
+    if (status.state === "idle" && previous?.state === "done" && pendingOscCompletionTimersRef.current[tabId] !== undefined) return;
     if (status.state === "idle" && previous?.state === "error" && working) return;
     codexProgramByTabRef.current[tabId] = status;
     if (status.state === "working") {
-      clearPendingOscCompletion(tabId, "codex-working");
+      if (previous?.state !== "working" || !working) clearPendingOscCompletion(tabId, "codex-working");
       delete resumeCompletionGuardByTabRef.current[tabId];
       if (!working || timer.manual) {
         delete completionSnapshotRef.current[tabId];
@@ -5866,10 +5888,9 @@ export default function CodexFlowManagerUI() {
       }
     } else if (status.state === "done" && working) {
       const preview = pendingOscCompletionPreviewRef.current[tabId] || status.message;
-      // 完成状态常比正文早一个通知轮询周期。只为已收到本轮开始通知的会话短暂等候。
-      if (!preview && externalTurnByTabRef.current[tabId]?.threadId) {
-        if (pendingOscCompletionTimersRef.current[tabId] === undefined) armPendingOscCompletion(tabId, "", 600);
-      } else handleAgentCompletion(tabId, preview, "screen");
+      // 完成状态和正文走不同通道，窗口移交后也可能只有完成通知。
+      if (!normalizeCompletionPreview(preview)) armPendingOscCompletion(tabId, "", status);
+      else handleAgentCompletion(tabId, preview, "screen");
     } else if (status.state === "idle" && working && (previous?.state === "working" || previous?.state === "blocked")) {
       clearPendingOscCompletion(tabId, "codex-interrupted");
       interruptAgentTurnTimer(tabId, "codex-idle");
@@ -5966,9 +5987,14 @@ export default function CodexFlowManagerUI() {
         const activeMatch = activeTabIdRef.current === tabId;
         const providerId = resolveTabProviderId(tabId);
         notifyLog(`processPtyNotificationChunk hit tab=${tabId} provider=${providerId || "unknown"} active=${activeMatch ? '1' : '0'} message="${message.slice(0, 80)}"`);
-        if (providerId === "codex" && codexProgramByTabRef.current[tabId]) {
-          if (codexProgramByTabRef.current[tabId].state === "working")
+        const program = codexProgramByTabRef.current[tabId] ?? pendingOscCompletionTimersRef.current[tabId]?.done;
+        if (providerId === "codex" && program) {
+          const state = program.state;
+          if (!normalizeCompletionPreview(message)) continue;
+          if (state === "working" && !pendingOscCompletionPreviewRef.current[tabId])
             pendingOscCompletionPreviewRef.current[tabId] = message;
+          else if (state === "done" && pendingOscCompletionTimersRef.current[tabId] !== undefined)
+            handleAgentCompletion(tabId, message, "screen");
         } else if (shouldDelayOscCompletionForExternalFallback(providerId))
           armPendingOscCompletion(tabId, message);
         else
@@ -9699,9 +9725,13 @@ export default function CodexFlowManagerUI() {
     const currentTimer = agentTurnTimerByTabRef.current[resolvedTabId];
     const isSubagentCompletion = String(payload.completionKind || "").trim().toLowerCase() === "subagent"
       || String(payload.hookEventName || "").trim() === "SubagentStop";
-    const program = codexProgramByTabRef.current[resolvedTabId];
     const turnId = String(payload.turnId || "").trim();
     const last = externalTurnByTabRef.current[resolvedTabId];
+    const pendingDone = pendingOscCompletionTimersRef.current[resolvedTabId]?.done;
+    // 清空状态后，迟到的开始通知仍归上一轮，只有更新的提交才能另起计时。
+    const lateStart = pendingDone && payload.notificationKind === "started"
+      && (!(eventAt > pendingDone.receivedAt) || (turnId && turnId === last?.turnId));
+    const program = codexProgramByTabRef.current[resolvedTabId] ?? (!payload.notificationKind || lateStart ? pendingDone : undefined);
     if (program && (providerId || "codex") === "codex" && !isSubagentCompletion && payload.notificationKind !== "attention") {
       if (currentTimer?.status !== "working" || !payload.threadId || !(eventAt >= currentTimer.startedAt)) return;
       const bound = agentSessionIdByTabRef.current[resolvedTabId] || context.tab.historySessionId;
@@ -9750,9 +9780,9 @@ export default function CodexFlowManagerUI() {
       if (started && (payload.ptyId || bound || (payload.cwd && tabId === resolvedTabId)) && (!last || (last.pendingHistory && confirmed))) {
         externalTurnByTabRef.current[resolvedTabId] = { turnId, threadId: payload.threadId, at: eventAt, ended: false };
         if (last?.pendingHistory) prefetchHistoryForTabSilently(resolvedTabId, true);
-      } else if (!payload.notificationKind && preview && (last?.threadId
+      } else if (!payload.notificationKind && normalizeCompletionPreview(preview, normalizeOptions) && (last?.threadId
         ? last.threadId === payload.threadId && last.turnId === turnId && eventAt >= last.at
-        : bound && eventAt >= program.receivedAt)) {
+        : bound === payload.threadId)) {
         // 多标签间尚未确认归属的完成正文不能发给当前终端。
         if (last?.pendingHistory && tabsByProjectRef.current[context.projectId].some((peer) =>
           peer.id !== resolvedTabId && peer.providerId === "codex" && !peer.engineExitCode)) return;
@@ -9794,9 +9824,10 @@ export default function CodexFlowManagerUI() {
     }
     if (payload.notificationKind === "started") {
       if (isSubagentCompletion) return;
+      if (codex && pendingDone) handleAgentCompletion(resolvedTabId, "", "screen");
       clearPendingOscCompletion(resolvedTabId, "external-started");
       delete resumeCompletionGuardByTabRef.current[resolvedTabId];
-      if (currentTimer?.status !== "working" || currentTimer.manual) {
+      if (pendingDone || currentTimer?.status !== "working" || currentTimer.manual) {
         delete completionSnapshotRef.current[resolvedTabId];
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
@@ -9846,6 +9877,7 @@ export default function CodexFlowManagerUI() {
       handleSubagentCompletion(resolvedTabId, preview, payload?.agentType, payload?.agentId, normalizeOptions);
       return;
     }
+    if (codex && !cleanedPreview && pendingOscCompletionTimersRef.current[resolvedTabId] !== undefined) return;
     clearPendingOscCompletion(resolvedTabId, "external-arrived");
     notifyLog(`externalCompletion ok tab=${resolvedTabId} previewLen=${cleanedPreview.length}`);
     handleAgentCompletion(resolvedTabId, preview, "external", normalizeOptions);
