@@ -206,6 +206,23 @@ describe("历史正文索引兼容", () => {
     }
   });
 
+  it("Codex 跳过超大记录，追加后仍能查找并导出前后消息", async () => {
+    const { directory, source, cache } = await fixture([message("user", "前文")]);
+    await fs.appendFile(source, Buffer.alloc(32 * 1024 * 1024 + 1, "x"));
+    await fs.appendFile(source, "\r\n" + JSON.stringify(message("assistant", "后文")) + "\n");
+    const first = createStore(cache, source);
+    const snapshot = await first.open();
+    assert.equal(snapshot.skippedLines, 1);
+    assert.equal(snapshot.messageCount, 2);
+    first.close();
+    await fs.appendFile(source, JSON.stringify(message("user", "追加")) + "\n");
+    const next = new HistoryDetailStore(path.join(directory, "next"), source, cache);
+    stores.push(next);
+    assert.equal((await next.open()).skippedLines, 1);
+    assert.equal(next.query({ filter: { other: true }, search: "后文", mode: "message" }, "test").matches.length, 1);
+    assert.match([...next.textChunks({ other: true })].join(""), /前文[\s\S]*后文[\s\S]*追加/);
+  });
+
   it("Claude 跳过超出 32 MiB 的单条记录，继续索引后续正文和图片位置", async () => {
     const { source, cache } = await fixture([{ role: "user", content: "超限前正文" }]);
     const record = await fs.open(source, "a");

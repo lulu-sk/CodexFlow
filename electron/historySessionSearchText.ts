@@ -76,12 +76,17 @@ function codexBodyText(record: any): string {
 }
 
 /** 流式读取逻辑会话，沿用压缩和分叉前缀规则，逐条交付正文。 */
-async function readCodexBody(filePath: string, write: (text: string) => void): Promise<CodexHistoryDependency[]> {
+async function readCodexBody(filePath: string, write: (text: string) => void) {
   const stream = await openCodexHistoryStream(filePath, 128 * 1024, { rawBytes: true, signal: AbortSignal.timeout(5000) });
   const questions = new HistoryQuestions();
   let previous = "";
+  let partial = false;
   try {
-    await readBufferHistoryLines(stream, (line) => {
+    await readBufferHistoryLines(stream, (line, location) => {
+      if (location.oversized) {
+        partial = true;
+        return true;
+      }
       let record: unknown;
       try { record = JSON.parse(line); }
       catch { return true; }
@@ -93,8 +98,8 @@ async function readCodexBody(filePath: string, write: (text: string) => void): P
         previous = text;
       }
       return true;
-    }, { maxLineBytes: MAX_CODEX_RECORD_BYTES });
-    return stream.codexHistoryDependencies;
+    }, { maxLineBytes: MAX_CODEX_RECORD_BYTES, skipOversizedLines: true });
+    return { dependencies: stream.codexHistoryDependencies, partial };
   } finally { stream.destroy(); }
 }
 
@@ -104,7 +109,7 @@ export async function indexHistoryBodyText(source: SessionSearchSource, version:
   partial: boolean;
 }> {
   const { providerId, filePath } = source;
-  if (providerId === "codex") return { dependencies: await readCodexBody(filePath, write), partial: false };
+  if (providerId === "codex") return readCodexBody(filePath, write);
   const { stat, auxiliarySize } = version;
   /** 留下可见的文本块，跳过图片、工具记录、思考和注入上下文。 */
   const collect = (message: Message) => {

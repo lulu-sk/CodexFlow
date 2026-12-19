@@ -22284,6 +22284,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
     const preserveCurrentDetail = lastLoadedHistoryIdRef.current === selectedHistoryId && hasMessages;
     if (!preserveCurrentDetail) {
       setLoaded(false);
+      setSkipped(0);
       setTypeFilter({});
     }
     (async () => {
@@ -22657,6 +22658,11 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
       </div>
 
       <div className="relative group/history-detail flex flex-col flex-1 min-h-0 min-w-0 overflow-hidden">
+        {selectedHistoryId && loaded && skipped > 0 && (
+          <div role="status" className="mx-2 mt-2 rounded border border-[var(--cf-border)] p-2 text-sm text-[var(--cf-text-secondary)]">
+            {t("history:skippedLines", { count: skipped })}
+          </div>
+        )}
         {useIndexedHistory && (indexedSource.error || indexedSource.snapshot?.staleReason || indexedQuery.error || indexedActionError) ? (
           <div role="alert" className="mx-2 mt-2 flex flex-wrap items-center gap-2 rounded border border-red-400 bg-[var(--cf-bg-secondary)] p-2 text-sm">
             {indexedSource.error || indexedSource.snapshot?.staleReason || indexedQuery.error || indexedActionError}
@@ -22716,7 +22722,6 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
                     </div>
                   ) : renderHistoryBlocks(detailRenderSession, filteredMessages, detailRenderOptions)
                 ) : null}
-                {loaded && skipped > 0 && <div className="text-xs text-[var(--cf-text-secondary)] font-apple-regular">{t('history:skippedLines', { count: skipped })}</div>}
               </div>
             )
           ) : (

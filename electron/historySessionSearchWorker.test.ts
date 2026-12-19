@@ -71,6 +71,14 @@ it("在空白应用档案自行建索引，按字面匹配长短词、符号和�
   expect(await search("other-scope", { sources: [scope[1]] })).toEqual({ positions: [], status: "ready" });
 });
 
+it("Codex 超大记录之后的正文仍可搜索，并提示结果不完整", async () => {
+  const filePath = records("large.jsonl", [message("前文")]);
+  fs.appendFileSync(filePath, Buffer.alloc(32 * 1024 * 1024 + 1, "x"));
+  fs.appendFileSync(filePath, "\n" + JSON.stringify(message("后文")) + "\n");
+  const sources: SessionSearchSource[] = [{ providerId: "codex", filePath }];
+  expect(await search("后文", { sources })).toEqual({ positions: [0], status: "partial" });
+});
+
 it("重开后复用未变更会话，更新或删除只影响对应会话", async () => {
   const active = records("active.jsonl", [message(`old message ${"x".repeat(40_000)} old tail`)]);
   const retained = records("retained.jsonl", [message("stable message")]);

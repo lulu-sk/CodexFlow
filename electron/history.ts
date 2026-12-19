@@ -2502,6 +2502,10 @@ export async function readHistoryFile(filePath: string, opts?: HistoryDetailRead
   }
 
   function parseLine(line: string, lineIndex: number, location?: HistoryLineLocation) {
+    if (location?.oversized) {
+      skipped++;
+      return lineIndex + 1;
+    }
     if (!line.trim()) return lineIndex;
     try {
       const decoded = JSON.parse(line.replace(/^\uFEFF/, ''));
