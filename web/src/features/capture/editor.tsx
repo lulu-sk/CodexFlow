@@ -5,6 +5,7 @@ import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2
 import { Translation, type TranslationOutput } from "./translation";
 import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
 import { captureBase, detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
+import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
 import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, type Monitor } from "./screen-layout";
 import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, hoverStack, wheelRect } from "./geometry";
 import { constrain, fitTextTip, handles, hits, labelCaret, labelRect, translateShape } from "./objects";
@@ -36,6 +37,7 @@ type Props = {
   initialPointer?: Point;
   feedback: boolean;
   copyOnly?: boolean;
+  doubleClick?: CaptureSettings["doubleClick"];
   onCancel: () => void;
   onConfirm: (value: Capture, blob?: Blob) => Promise<void>;
   selectedInitially?: boolean;
@@ -60,7 +62,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 }
 
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
-export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, onConfirm, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
+export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
   const { t } = useTranslation("capture");
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
   // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
@@ -219,11 +221,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     setHoverUnit(null);
   }
   /** 保留外图所有权直到用户确认。 */
-  async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "long" | "detect" | Blob) {
+  async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "both" | "long" | "detect" | Blob) {
     if (!rect || running.current) return;
     if (copyOnly && action === "confirm") action = "copy";
     if (action==="translate" && translation) { setTranslation(undefined);return; }
-    const outputView=action==="confirm" || action==="copy" || action==="pin" || action==="save";
+    const outputView=action==="confirm" || action==="both" || action==="copy" || action==="pin" || action==="save";
     if (translation && !outputView) setTranslation(undefined);
     running.current = true;
     setPending(action === "copyText" ? "copyText" : true);
@@ -287,8 +289,13 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
       }
       const image=translation && outputView
         ? await translated.current?.image(action==="pin" && shot.desktop ? undefined : dimensions(state).width) : undefined;
-      if (action === "confirm") {
-        await onConfirm(state, image ?? (feedback ? undefined : await encode(state, base)));
+      if (action === "confirm" || action === "both") {
+        const blob = image ?? (feedback ? undefined : await encode(state, base));
+        if (action === "both" && blob) {
+          try { await window.host.capture.copy(new Uint8Array(await blob.arrayBuffer())); }
+          catch { return setNotice(t("copyFailed")); }
+        }
+        await onConfirm(state, blob);
         extra.current.delete(shot.bitmap);
         for (const shape of shapes) if (shape.type === "image") extra.current.delete(shape.bitmap);
         return;
@@ -841,7 +848,9 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
           if (s?.type === "num" || s?.type === "text") {
             selectShape(index);
             setWriting(s);
-          } else if (!s && rect && !tool && inside(rect,x,y) && !unitAt(clickable,x,y)) void perform("confirm");
+          } else if (!s && rect && !tool && inside(rect,x,y) && !unitAt(clickable,x,y)) {
+            void perform(feedback || copyOnly || doubleClick === "insert" ? "confirm" : doubleClick);
+          }
         }}
         onContextMenu={e => {
           e.preventDefault();

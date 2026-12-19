@@ -74,7 +74,10 @@ it("控制点按可见边居中，普通单屏和连续双屏不改变几何中�
 const rect = { x: 10, y: 20, w: 200, h: 100 };
 
 it("新配置默认按本地时间命名并保留原始像素，已选的固定名称和缩小选项保留",()=>{
-  expect(normalizeCapture()).toMatchObject({saveFolder:"",datedName:true,resolution:"native",historyLimit:8});
+  expect(normalizeCapture()).toMatchObject({saveFolder:"",datedName:true,resolution:"native",historyLimit:8,doubleClick:"both"});
+  expect(normalizeCapture({ doubleClick: "unknown" as never }).doubleClick).toBe("both");
+  for (const doubleClick of ["insert", "copy"] as const)
+    expect(normalizeCapture({ doubleClick }).doubleClick).toBe(doubleClick);
   expect(normalizeCapture({datedName:false,resolution:"ui",historyLimit:0})).toMatchObject({datedName:false,resolution:"ui",historyLimit:0});
   expect(normalizeCapture({historyLimit:99 as never}).historyLimit).toBe(8);
   expect(normalizeCapture({saveFolder:"invalid\0folder"}).saveFolder).toBe("");

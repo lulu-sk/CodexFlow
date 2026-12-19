@@ -8,6 +8,7 @@ export type CaptureSettings = {
   mask: { feedback: Group[]; input: Group[] };
   /** ui：按界面尺寸保存（高分屏缩到 1x）；native：保留原始像素。 */
   resolution: "ui" | "native";
+  doubleClick: "both" | "insert" | "copy";
   saveFolder: string;
   datedName: boolean;
   /** 只保存在本窗口内存中，0 表示禁用。 */
@@ -19,6 +20,7 @@ export const DEFAULT_CAPTURE: CaptureSettings = {
   shortcuts: { insert: null, feedback: null, pin: null },
   mask: { feedback: ["projects", "tabs", "terminal", "history", "input"], input: [] },
   resolution: "native",
+  doubleClick: "both",
   saveFolder: "",
   datedName: true,
   historyLimit: 8,
@@ -44,6 +46,7 @@ export function normalizeCapture(raw?: Partial<CaptureSettings>): CaptureSetting
   return {
     shortcuts, mask, saveFolder,
     resolution: raw?.resolution === "ui" ? "ui" : "native",
+    doubleClick: raw?.doubleClick === "insert" || raw?.doubleClick === "copy" ? raw.doubleClick : DEFAULT_CAPTURE.doubleClick,
     datedName: raw?.datedName !== false,
     historyLimit: historyLimits.find(n => n === raw?.historyLimit) ?? DEFAULT_CAPTURE.historyLimit,
   };
