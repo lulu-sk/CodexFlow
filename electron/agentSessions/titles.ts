@@ -156,7 +156,9 @@ export async function readAgentSessionTitles(requests: unknown, summaries: reado
       const title = request.providerId === "codex"
         ? titles.get(request.sessionId)
         : titles.get("custom") || titles.get("auto");
-      if (title) result.push({ providerId: request.providerId, sessionId: request.sessionId, title });
+      // Claude 短会话可能一直没有生成标题，此时沿用历史列表已显示的预览。
+      const label = title || (request.providerId === "claude" ? cleanTitle(summary.preview) : "");
+      if (label) result.push({ providerId: request.providerId, sessionId: request.sessionId, title: label });
     } catch { /* 文件缺失、不可访问或尚未写完时保留现有标签。 */ }
   }
   return result;
