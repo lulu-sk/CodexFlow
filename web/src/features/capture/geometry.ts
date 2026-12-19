@@ -34,9 +34,31 @@ export function hoverStack(regions: Rect[], full: Rect, x:number,y:number) {
 }
 export const directions = ["nw","n","ne","e","se","s","sw","w"];
 /** 方向和控制点共用同一顺序。 */
-export function handlesOf(r: Rect): Array<[number, number]> {
-  return directions.map(d => [r.x + (d.includes("w") ? 0 : d.includes("e") ? r.w : r.w/2),
+export function handlesOf(r: Rect, screens?: Rect[]): Array<[number, number]> {
+  const nodes = directions.map<[number,number]>(d => [r.x + (d.includes("w") ? 0 : d.includes("e") ? r.w : r.w/2),
     r.y + (d.includes("n") ? 0 : d.includes("s") ? r.h : r.h/2)]);
+  if (!screens || screens.length < 2) return nodes;
+  // 只调整四条边的中点。连续跨屏的边仍整体居中，屏幕间有缺口时优先放在最长可见段。
+  for (let i=1; i<8; i+=2) {
+    const horizontal = i === 1 || i === 5;
+    const axis = horizontal ? "x" : "y", size = horizontal ? "w" : "h";
+    const cross = horizontal ? "y" : "x", span = horizontal ? "h" : "w";
+    const pos = nodes[i][horizontal ? 1 : 0];
+    let start = Infinity, end = -Infinity, total = 0, longest = 0, middle = 0;
+    for (const m of screens) {
+      // 共边按选区内侧判断，避免把相邻屏的空白也算入边长。
+      const lo = m[cross], hi = lo+m[span];
+      if (i === 3 || i === 5 ? pos <= lo || pos > hi : pos < lo || pos >= hi) continue;
+      const a = Math.max(r[axis],m[axis]), b = Math.min(r[axis]+r[size],m[axis]+m[size]);
+      if (b <= a) continue;
+      start = Math.min(start,a);
+      end = Math.max(end,b);
+      total += b-a;
+      if (b-a > longest) { longest = b-a; middle = (a+b)/2; }
+    }
+    if (total) nodes[i][horizontal ? 0 : 1] = end-start > total+.01 ? middle : (start+end)/2;
+  }
+  return nodes;
 }
 
 /** 选区外按下时拖动相邻的边或角。 */

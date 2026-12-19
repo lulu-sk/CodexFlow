@@ -3,8 +3,9 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff,
   GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, ChevronDown, Droplet } from "lucide-react";
 import { Translation, type TranslationOutput } from "./translation";
-import { MASK_GROUPS as GROUPS, intersect, isMasked, renderBase, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
-import { detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
+import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
+import { captureBase, detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
+import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, type Monitor } from "./screen-layout";
 import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, hoverStack, wheelRect } from "./geometry";
 import { constrain, fitTextTip, handles, hits, labelCaret, labelRect, translateShape } from "./objects";
 import { Label, type LabelShape } from "./label";
@@ -48,6 +49,16 @@ type Point = { x: number; y: number };
 type Output = "copy" | "pin" | "save";
 type ScrollAction = Output | "edit" | "crop" | "cancel";
 
+/** 系统窗口和显示器可能分别上报同一个矩形。 */
+function sameRect(a: Rect, b: Rect) {
+  return a.x === b.x && a.y === b.y && a.w === b.w && a.h === b.h;
+}
+
+/** 最后一列和最后一行的鼠标坐标比裁切边界少一个物理像素。 */
+function selectionEdge(value: number, end: number, scale: number) {
+  return Math.round((end-value)*scale) === 1 ? end : value;
+}
+
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
 export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, onConfirm, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
   const { t } = useTranslation("capture");
@@ -80,6 +91,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
   useLayoutEffect(()=>{ translationSource.current=undefined; },[state]);
   const [lock, setLock] = useState(false);
   const point = useRef<Point>();
+  const pointerScreen = useRef<Monitor>();
   const lens = useRef<(p?: Point) => void>();
   const [rgb, setRgb] = useState(true);
   const [relative, setRelative] = useState(false);
@@ -120,11 +132,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
   // 翻回旧截图时让工具栏和提示回到选区所在屏幕。
   const [monitor, setMonitor] = useState(() => {
     const screens = shot.monitors;
-    if (initialPointer) return screens?.find(m => inside(m,initialPointer.x,initialPointer.y)) ?? screens?.[0];
+    if (initialPointer) return screenAt(shot,initialPointer.x,initialPointer.y) ?? screens?.[0];
     return (rect && screens?.find(m => inside(m,rect.x+rect.w/2,rect.y+rect.h/2))) ??
       screens?.find(m => m.x === -(shot.origin?.x ?? 0) && m.y === -(shot.origin?.y ?? 0)) ?? screens?.[0];
   });
-  const offset = shot.long && monitor ? monitor : { x: 0, y: 0, w: innerWidth, h: innerHeight };
+  const offset = shot.long && monitor ? monitor.source ?? monitor : { x: 0, y: 0, w: innerWidth, h: innerHeight };
   const area = shot.monitors && monitor || { ...offset, x: 0, y: 0 };
   const center = { left: area.x + area.w/2, top: area.y + area.h/2 };
   const nextNumber = state.nextNumber ?? (shapes.reduce((last,s) => s.type === "num" ? s.n : last,0)+1);
@@ -141,10 +153,12 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
 
   const [hoverUnit, setHoverUnit] = useState<{ unit: Unit; x: number; y: number } | null>(null);
   const [hoverGroup, setHoverGroup] = useState<Group | null>(null);
-  const base = useMemo(() => renderBase(shot.bitmap, shot.full, shot.units, privacy), [shot, privacy]);
-  const drag = useRef<{ kind: "new" | "move" | "resize" | "draw" | "adjust" | "object" | "edit" | "mask"; caption?: boolean; node?: number; sx: number; sy: number; start: State; handle?: string; moved?: boolean } | null>(null);
+  // 切换拼接布局只平移坐标，继续使用已遮挡的原屏底图。识别新增遮挡时会同时更新 privacy。
+  const base = useMemo(() => captureBase(shot,privacy), [shot.bitmap,privacy]);
+  const drag = useRef<{ kind: "new" | "move" | "resize" | "draw" | "adjust" | "object" | "edit" | "mask"; caption?: boolean; node?: number; sx: number; sy: number; start: State; handle?: string; moved?: boolean; last?: Point; from?: Monitor } | null>(null);
   const dpr = devicePixelRatio;
   const vw = shot.full.w, vh = shot.full.h;
+  const source = shot.sourceFull ?? shot.full;
   const units = useMemo(() => shot.units.filter(u => !u.blank && (!rect || intersect(u.box, rect))), [shot, rect]);
   const { sx, sy, width, height, pad } = dimensions(shot.desktop ? { ...state,native:true } : state);
   const hints = useRef<HTMLDivElement>(null);
@@ -309,8 +323,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     if (onExport) await onExport(value); else onCancel();
   }
   /** 控制选区移动，界面和原始像素换算分别处理。 */
-  function move(r: Rect, dx: number, dy: number) {
-    return { ...r, x: clamp(r.x + dx, 0, vw - r.w), y: clamp(r.y + dy, 0, vh - r.h) };
+  function move(r: Rect, dx: number, dy: number, full = shot.full) {
+    return { ...r, x: clamp(r.x + dx, 0, full.w - r.w), y: clamp(r.y + dy, 0, full.h - r.h) };
   }
   /** 粘贴只处理图像，阻止事件落到草稿输入框。 */
   function paste(e: ClipboardEvent) {
@@ -349,6 +363,15 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         void onBrowse(k === "," || k === "<" ? 1 : -1,state).catch(() => setNotice(t("failed"))).finally(() => setPending(false));
       }
       else if (onClearHistory && !rect && e.ctrlKey && e.shiftKey && k === "delete") void onClearHistory().then(() => setNotice(t("historyCleared")));
+      else if (shot.desktop && e.ctrlKey && !e.shiftKey && !e.altKey && k === "a" && !e.repeat) {
+        // 首次选择鼠标所在屏，再次全选整个桌面。放大镜隐藏时也沿用最近的指针位置。
+        const screen = pointerScreen.current ?? monitor;
+        const next = screen && !(rect && sameRect(rect,screen)) ? screen : shot.full;
+        if (screen) setMonitor(screen);
+        setFloating(undefined);
+        setHover(null);
+        set({ ...state,rect:next,selected:true });
+      }
       else if (k === "delete" && active !== undefined) remove(active);
       else if (rect && e.ctrlKey && k === "t") void perform("pin");
       else if (rect && e.shiftKey && !e.ctrlKey && k === "c") void perform("copyText");
@@ -394,10 +417,22 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     if (!canvas) return;
     const ctx = canvas.getContext("2d")!;
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-    ctx.clearRect(0, 0, vw, vh);
+    ctx.clearRect(0, 0, source.w, source.h);
     const edit = writing ?? preview;
     const visible = !edit ? shapes : active === undefined ? [...shapes,edit] : shapes.map((s,i) => i === active ? edit : s);
-    drawLayers(ctx, { ...state, shapes: draft ? [...visible,draft] : visible }, base, sx, sy);
+    const layers = { ...state, shapes: draft ? [...visible,draft] : visible };
+    if (!shot.sourceFull) return drawLayers(ctx,layers,base,sx,sy);
+    for (const m of shot.monitors!) {
+      const part = intersect(m,state.rect);
+      if (!part) continue;
+      ctx.save();
+      ctx.translate(m.source!.x-m.x,m.source!.y-m.y);
+      ctx.beginPath();
+      ctx.rect(part.x,part.y,part.w,part.h);
+      ctx.clip();
+      drawLayers(ctx,layers,base,sx,sy);
+      ctx.restore();
+    }
   }, [base, shapes, draft, writing, preview, active, vw, vh, dpr, state.watermark, state.rect]);
   const outlined = hoverGroup ? units.filter(u => u.group === hoverGroup) : smart && tool === "mosaic"
     ? units.filter(u => u.group === "detected") : hoverUnit ? [hoverUnit.unit] : [];
@@ -406,12 +441,55 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     point.current = p;
     lens.current?.(p);
   }
-  useLayoutEffect(() => { showPoint(); }, [tool, shot]);
+  useLayoutEffect(() => { showPoint(); }, [tool, shot.bitmap]);
   useLayoutEffect(() => { if (initialPointer) showPoint(initialPointer); }, []);
 
-  /** 单击优先命中冻结的面板。 */
-  function detectRegion(x: number, y: number) {
-    return shot.regions.find(r => inside(r, x, y)) ?? shot.full;
+  /** 只在切屏时检查合并事件，找到真正穿过接缝的相邻两点。 */
+  function alignDrag(d: NonNullable<typeof drag.current>, to: Monitor, raw: Point, events?: PointerEvent[]) {
+    const from = d.from!;
+    let a = d.last!, b = raw;
+    for (const p of events ?? []) {
+      const m = screenAt(shot,p.clientX,p.clientY);
+      if (m === from) a = {x:p.clientX,y:p.clientY};
+      if (m === to) { b = {x:p.clientX,y:p.clientY}; break; }
+    }
+    const joined = joinScreens(shot,from,to,a,b,sx,sy);
+    if (!joined || shapes.length || shot.units.some(u => u.group === "detected")) return;
+    // 不搬动已画的标注；仅改过隐私等选项的撤销记录可共用新布局。
+    const history = [...past.current,...future.current];
+    if (history.some(s => s.shot !== shot || s.shapes.length)) return;
+    const r = d.start.rect;
+    const pieces = screenPieces(r,joined.monitors);
+    if (d.kind !== "new" && !sameRect(r,shot.full) && pieces.length !== 1) return;
+    const start = shiftPoint({x:d.sx,y:d.sy},joined.monitors[0]);
+    d.sx = start.x;
+    d.sy = start.y;
+    d.moved = true;
+    d.start = { ...d.start,shot:joined,rect:pieces.length === 1 ? pieces[0] : joined.full };
+    for (const entry of history) entry.shot = joined;
+    setFloating(undefined);
+  }
+  /** 统一换算指针、笔迹和松手位置。一次拖动只在离开起始屏时判断布局。 */
+  function pointer(e: {clientX:number;clientY:number}, d?: typeof drag.current, native?: PointerEvent) {
+    const raw = { x:clamp(e.clientX-offset.x,0,source.w), y:clamp(e.clientY-offset.y,0,source.h) };
+    const selecting = d && (d.kind === "new" || d.kind === "resize" || d.kind === "move");
+    const previous = pointerScreen.current?.source;
+    if (selecting && previous) keepScreenEdge(raw,previous,sx,sy);
+    const screen = screenAt(shot,raw.x,raw.y);
+    if (selecting && d.from && screen && !shot.sourceFull && shot.monitors?.length === 2) {
+      if (d.from === screen) d.last = raw;
+      else {
+        alignDrag(d,screen,raw,native?.getCoalescedEvents?.());
+        d.from = undefined;
+      }
+    }
+    const target = d?.start.shot.sourceFull && d.start.shot !== shot ? screenAt(d.start.shot,raw.x,raw.y) : screen;
+    if (target) pointerScreen.current = target;
+    return { ...shiftPoint(raw,target),screen:target,raw };
+  }
+  /** 优先选中指针下的面板和窗口，空白桌面只选当前屏。 */
+  function detectRegion(x: number, y: number, screen = screenAt(shot,x,y)) {
+    return shot.regions.find(r => x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h) ?? screen ?? shot.full;
   }
   /** 左右键选中已有对象时同步显示它自己的参数。 */
   function selectShape(hit: number) {
@@ -429,12 +507,19 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     if (textMenu) { setTextMenu(false); return; }
     if (e.button || pending) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const x = e.clientX-offset.x, y = e.clientY-offset.y;
-    if (!rect && shot.monitors) setMonitor(shot.monitors.find(m => inside(m,x,y)) ?? monitor);
-    const start = { sx: x, sy: y, start: state };
+    const { x,y,screen,raw } = pointer(e);
+    const start = { sx:x, sy:y, start:state, last:raw, from:screen };
     // 先由输入框失焦保存上一段，松开时再定位，避免删除空段后索引错位。
     if (writing) { drag.current = { ...start,kind:"edit" }; return; }
-    if (!rect) { drag.current = { ...start, kind: "new" }; return; }
+    if (!rect) {
+      if (screen) {
+        setMonitor(screen);
+        start.sx = selectionEdge(x,screen.x+screen.w,sx);
+        start.sy = selectionEdge(y,screen.y+screen.h,sy);
+      }
+      drag.current = { ...start, kind: "new" };
+      return;
+    }
     const node = handles(selected).findIndex(([px,py]) => Math.hypot(px-x,py-y) <= 7);
     if (node >= 0) { drag.current = { ...start, kind: "adjust", node }; return; }
     const handle = outsideEdge(rect,x,y) || (!tool ? edge(rect,x,y) : "");
@@ -475,20 +560,36 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     }
     drag.current = { ...start, kind: "move" };
   }
+  /** 松手和移动共用拖动阈值，避免移动事件被合并后误选悬停窗口。 */
+  function hasMoved(d: NonNullable<typeof drag.current>, x: number, y: number) {
+    return d.moved || Math.abs(x-d.sx) + Math.abs(y-d.sy) > (d.kind === "new" || d.kind === "object" || d.kind === "edit" ? 3 : 0);
+  }
+  /** 拖动期间始终以按下时的选区和整个桌面计算，换屏不改变锚点。 */
+  function dragRect(d: NonNullable<typeof drag.current>, x: number, y: number, shift: boolean, screen?: Monitor) {
+    const full = d.start.shot.full;
+    if (d.kind === "move") return move(d.start.rect,x-d.sx,y-d.sy,full);
+    if (screen) {
+      x = selectionEdge(x,screen.x+screen.w,sx);
+      y = selectionEdge(y,screen.y+screen.h,sy);
+    }
+    const fixed = d.kind === "resize" && (lock || shift);
+    const next = d.kind === "new" ? normRect(d.sx,d.sy,x,y) : resize(d.start.rect,d.handle!,x,y,fixed,full);
+    return screen?.source && !fixed ? snapJoinedEdge(next,d.start.shot,screen,x,y,sx,sy,d.handle) : next;
+  }
   /** 更新指针预览，拖过阈值才改变选区。 */
   function onMove(e: React.PointerEvent) {
-    const x = clamp(e.clientX-offset.x, 0, vw), y = clamp(e.clientY-offset.y, 0, vh);
+    const d = drag.current;
+    const { x,y,screen,raw } = pointer(e,d,e.nativeEvent);
     const panel=hints.current;
     if (panel) {
       const near=x<area.x+415 && (panel.style.top ? y<area.y+235 : y>area.y+area.h-176);
       panel.style.visibility=near ? "hidden" : "";
     }
-    const d = drag.current;
-    if (shot.monitors && (!rect || d)) setMonitor(shot.monitors.find(m => inside(m,x,y)) ?? monitor);
+    if (screen && screen !== monitor && (!rect || d)) setMonitor(screen);
     const canSample = !shapes.some(s => s.type === "solid" || s.type === "mosaic" || (s.type === "rect" && s.style?.fill));
-    showPoint(canSample && (!rect || d?.kind === "resize" || (!tool && !d) || e.altKey) ? { x, y } : undefined);
+    showPoint(canSample && (!rect || d?.kind === "resize" || (!tool && !d) || e.altKey) ? raw : undefined);
     if (!d) {
-      if (!rect) return setHover(detectRegion(x, y));
+      if (!rect) return setHover(detectRegion(x,y,screen));
       const node = handles(selected).findIndex(([px,py]) => Math.hypot(px-x,py-y) <= 7);
       const handle = node >= 0 ? selected?.type === "arrow" || selected?.type === "num" || selected?.type === "text" ? "" : directions[node] : outsideEdge(rect,x,y) || (!tool ? edge(rect,x,y) : "");
       setCursorEdge(handle);
@@ -500,12 +601,16 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
       return;
     }
     setHoverUnit(null);
-    if (Math.abs(x - d.sx) + Math.abs(y - d.sy) > (d.kind === "new" || d.kind === "object" || d.kind === "edit" ? 3 : 0)) d.moved = true;
-    if (!d.moved) return;
-    if (d.kind === "resize" || d.kind === "move") setMoving(true);
-    if (d.kind === "new") setHover(normRect(d.sx, d.sy, x, y));
-    if (d.kind === "resize") set({ ...state, rect: resize(d.start.rect, d.handle!, x, y, lock || e.shiftKey, shot.full) });
-    if (d.kind === "move") set({ ...state, rect: move(d.start.rect, x - d.sx, y - d.sy) });
+    if (!hasMoved(d,x,y)) return;
+    d.moved = true;
+    if (d.kind === "new") {
+      if (d.start.shot !== shot) set(d.start);
+      return setHover(dragRect(d,x,y,e.shiftKey,screen));
+    }
+    if (d.kind === "resize" || d.kind === "move") {
+      setMoving(true);
+      return set({ ...d.start, rect:dragRect(d,x,y,e.shiftKey,screen) });
+    }
     if (d.kind === "object") {
       const item=d.start.shapes[d.node!];
       let next:Shape;
@@ -538,14 +643,15 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         if (e.shiftKey) return setDraft({ ...draft, pts: [[d.sx,d.sy],[u,v]] });
         for (const p of events?.length ? events : [e]) {
           if (draft.pts.length >= 65536) break;
-          draft.pts.push([p.clientX-offset.x,p.clientY-offset.y]);
+          const {x,y} = pointer(p);
+          draft.pts.push([x,y]);
         }
         setDraft({ ...draft });
       } else if (draft.type === "mosaic" && draft.path) {
         const path = draft.path, r = style.width/2;
         const next = { ...draft };
         for (const p of events?.length ? events : [e]) {
-          const a = p.clientX-offset.x, b = p.clientY-offset.y;
+          const {x:a,y:b} = pointer(p);
           const [px,py] = path[path.length-1];
           const steps = Math.ceil(Math.hypot(a-px,b-py)/Math.max(1,style.width/3));
           for (let i=1; i<=steps && path.length<65536; i++) path.push([px+(a-px)*i/steps,py+(b-py)*i/steps]);
@@ -567,18 +673,23 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     if (!d) return;
     drag.current = null;
     setMoving(false);
-    showPoint(!tool && !shapes.length ? { x: e.clientX-offset.x, y: e.clientY-offset.y } : undefined);
-    if (d.kind === "new") {
-      const next = d.moved ? normRect(d.sx, d.sy, clamp(e.clientX-offset.x, 0, vw), clamp(e.clientY-offset.y, 0, vh)) : hover ?? detectRegion(e.clientX-offset.x, e.clientY-offset.y);
-      // 快速跨屏时最后一次移动和松开可能在不同屏幕，工具栏与译文以最终选区为准。
-      const screen=shot.monitors?.find(m=>inside(m,next.x,next.y) && inside(m,next.x+next.w,next.y+next.h));
+    const { x,y,screen:release,raw } = pointer(e,d,e.nativeEvent);
+    showPoint(!tool && !shapes.length ? raw : undefined);
+    const moved = hasMoved(d,x,y);
+    if (d.kind === "new" || (moved && (d.kind === "move" || d.kind === "resize"))) {
+      const next = moved ? dragRect(d,x,y,e.shiftKey,release) : hover ?? detectRegion(x,y,release);
+      // 跨屏选区的工具栏跟随松手位置，单屏选区留在对应屏幕。
+      const screen = d.start.shot.monitors?.find(m => inside(m,next.x,next.y) && inside(m,next.x+next.w,next.y+next.h))
+        ?? release;
       if (screen) setMonitor(screen);
-      if (next.w >= 1 && next.h >= 1) set({ ...state, rect: next, selected: true });
+      // 已画过最终选区时不再触发整层标注重绘。
+      if (rect && d.start.shot === shot && sameRect(rect,next)) return;
+      if (next.w >= 1 && next.h >= 1) set({ ...d.start, rect: next, selected: true });
       setHover(null);
     } else if (d.kind === "draw") {
       if (draft?.type === "num") {
         setActive(shapes.length);
-        const tip=numberTip(draft,clamp(e.clientX-offset.x,0,vw),clamp(e.clientY-offset.y,0,vh),e.shiftKey);
+        const tip=numberTip(draft,x,y,e.shiftKey);
         change({ shapes:[...shapes,{ ...draft,tip }],nextNumber:nextNumber+1 });
       } else if (draft && d.moved) {
         if (handles(draft).length) setActive(shapes.length);
@@ -597,7 +708,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         }
       }
     } else if (d.kind === "move" || d.kind === "mask") {
-      const u = targetAt(e.clientX-offset.x, e.clientY-offset.y);
+      const u = targetAt(x,y);
       if (u && e.detail < 2) {
         const overrides = { ...privacy.overrides };
         for (const item of units) if (item === u || (sync && u.match && item.match === u.match)) overrides[item.id] = !isMasked(u,privacy);
@@ -610,7 +721,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
     if (pending || drag.current || !e.deltaY) return;
     const step = e.deltaY<0 ? 1 : -1;
     if (!rect) {
-      const stack = hoverStack(shot.regions,shot.full,e.clientX-offset.x,e.clientY-offset.y);
+      const {x,y} = pointer(e);
+      const stack = hoverStack(shot.regions,shot.full,x,y);
       const index = hover ? stack.indexOf(hover) : 0;
       setHover(stack[clamp(Math.max(0,index)+step,0,stack.length-1)]);
     } else if (!tool) set({ ...state,rect:wheelRect(rect,shot.full,step,sx,sy,lock) });
@@ -684,24 +796,37 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
   const bar = rect && !moving ? floating ?? toolbarPos(rect,area) : null;
   const up=bar && (bar.top+140>area.y+area.h || (bar.up && bar.top>area.y+100));
   const radius = state.rounded ? state.radius ?? 12 : 0;
-  const scrollPanel = rect && (scrollPosition(rect,area) ?? shot.monitors?.map(m => scrollPosition(rect,m)).find(Boolean));
+  const scrollPanel = rect && (shot.sourceFull
+    ? inside(area,rect.x,rect.y) && inside(area,rect.x+rect.w,rect.y+rect.h) && scrollPosition(rect,area)
+    : scrollPosition(rect,area) ?? shot.monitors?.map(m => scrollPosition(rect,m)).find(Boolean));
+  const ui = shiftPoint({x:0,y:0},shot.sourceFull ? monitor : undefined,true);
+  // 提示和工具栏按拼接图排版，接收鼠标的表面仍覆盖原始系统桌面。
+  const bounds = shot.sourceFull ? shot.full : offset;
+  const origin = sel && shot.sourceFull ? shiftPoint(sel,screenAt(shot,sel.x,sel.y,true),true) : sel;
 
-  return (
-    <div ref={root} data-capture-editor tabIndex={-1} className="fixed inset-0 z-[9990] select-none bg-[#101114] outline-none" style={{ cursor, left: offset.x, top: offset.y, width: offset.w, height: offset.h, visibility: hidden ? "hidden" : undefined }}>
-      {pending && <div className="absolute inset-0 z-30 cursor-progress"/>}
-      <div ref={background} style={{ width: vw, height: vh }}/>
-      {hasLayers && <canvas ref={canvasRef} width={vw*dpr} height={vh*dpr} className="pointer-events-none absolute left-0 top-0"
-        style={{ width: vw, height: vh, clipPath: rect ?
-          `inset(${rect.y}px ${vw-rect.x-rect.w}px ${vh-rect.y-rect.h}px ${rect.x}px round ${radius}px)` : undefined }}/>}
+  const outline = <>
       {outlined.map(({id,box:b}) => <div key={id} className="pointer-events-none absolute border border-dashed border-yellow-400"
         style={{ left:b.x,top:b.y,width:b.w,height:b.h }}/>) }
       <div className="pointer-events-none absolute" style={{ left:sel?.x ?? 0, top:sel?.y ?? 0, width:sel?.w ?? 0, height:sel?.h ?? 0,
         borderRadius:radius, outline:sel ? "2px " + (rect ? "solid " : "dashed ") + ACCENT : undefined,
         boxShadow: (state.shadow ? "0 4px "+pad+"px #0008, " : "") + "0 0 0 20000px #0008" }}/>
-      {rect && !draft && [...handlesOf(rect), ...handles(writing ? undefined : preview ?? selected)].map(([x,y],i) => <span key={i} data-capture-handle={i}
+      {rect && !draft && [...handlesOf(rect,shot.monitors), ...handles(writing ? undefined : preview ?? selected)].map(([x,y],i) => <span key={i} data-capture-handle={i}
         className="pointer-events-none absolute h-2.5 w-2.5 border-2 border-white bg-[#0a84ff]"
         style={{left:x-5,top:y-5,borderRadius:i<8 || (selected?.type === "arrow" && i===9) ? "50%" : 1}}/>)}
-      <div className="absolute inset-0" data-capture-surface
+  </>;
+  return (
+    <div ref={root} data-capture-editor tabIndex={-1} className="fixed inset-0 z-[9990] select-none bg-[#101114] outline-none" style={{ cursor, left: offset.x, top: offset.y, width: offset.w, height: offset.h, visibility: hidden ? "hidden" : undefined }}>
+      {pending && <div className="absolute inset-0 z-30 cursor-progress"/>}
+      <div ref={background} style={{ width:source.w, height:source.h }}/>
+      {hasLayers && <canvas ref={canvasRef} width={source.w*dpr} height={source.h*dpr} className="pointer-events-none absolute left-0 top-0"
+        style={{ width:source.w, height:source.h, clipPath: rect && !shot.sourceFull ?
+          `inset(${rect.y}px ${vw-rect.x-rect.w}px ${vh-rect.y-rect.h}px ${rect.x}px round ${radius}px)` : undefined }}/>}
+      {shot.sourceFull ? shot.monitors!.map((m,i) => <div key={i} className="pointer-events-none absolute overflow-hidden"
+        style={{left:m.source!.x,top:m.source!.y,width:m.w,height:m.h}}>
+        <div className="absolute" style={{left:-m.x,top:-m.y}}>{outline}</div>
+      </div>) : outline}
+      <div style={shot.sourceFull ? {position:"absolute",left:ui.x,top:ui.y,width:bounds.w,height:bounds.h} : {display:"contents"}}>
+      <div className="absolute inset-0" data-capture-surface style={shot.sourceFull ? {left:-ui.x,top:-ui.y,width:offset.w,height:offset.h} : undefined}
         onPointerLeave={() => { if (!drag.current) showPoint(); setHoverLabel(undefined); }}
         onDragOver={e => e.preventDefault()}
         onDrop={e => { e.preventDefault(); e.stopPropagation(); if (e.dataTransfer.files[0]) void perform(e.dataTransfer.files[0]); }}
@@ -711,7 +836,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         onPointerUp={onUp}
         onPointerCancel={() => { if (drag.current && drag.current.kind !== "edit") set(drag.current.start); drag.current = null; setDraft(null); setMoving(false); }}
         onDoubleClick={e => {
-          const x = e.clientX-offset.x, y = e.clientY-offset.y;
+          const {x,y} = pointer(e);
           const index = hitAt(x,y), s = shapes[index];
           if (s?.type === "num" || s?.type === "text") {
             selectShape(index);
@@ -721,7 +846,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         onContextMenu={e => {
           e.preventDefault();
           if (!rect) return onCancel();
-          const x=e.clientX-offset.x, y=e.clientY-offset.y;
+          const {x,y} = pointer(e);
           if ((tool || active !== undefined) && inside(rect,x,y)) {
             const hit=hitAt(x,y);
             if (hit >= 0 && hit !== active) selectShape(hit);
@@ -735,17 +860,17 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
           setHoverUnit(null); setCursorEdge(""); setHover(null); setFloating(undefined);
         }}
       />
-      {sel && (
+      {sel && origin && (
         <div className="pointer-events-none absolute rounded-apple-sm bg-black/90 px-2 py-1 font-mono text-[13px] text-white"
           style={{ left: clamp(sel.x, area.x+4,area.x+area.w-262), top: Math.max(area.y+4, sel.y - 31) }}>
-          {Math.round(sel.x*sx)+(shot.origin?.x ?? 0)}, {Math.round(sel.y*sy)+(shot.origin?.y ?? 0)} · {" "}
+          {Math.round(origin.x*sx)+(shot.origin?.x ?? 0)}, {Math.round(origin.y*sy)+(shot.origin?.y ?? 0)} · {" "}
           {rect ? width : Math.round(sel.w * (shot.desktop || state.native ? sx : 1))} × {rect ? height : Math.round(sel.h * (shot.desktop || state.native ? sy : 1))} px
         </div>
       )}
       {!translation && !scrolling && !pending && !moving && !draft && !clearing && ocr === undefined && area.w>=430 && area.h>=330 &&
         <div ref={hints} data-capture-hints className="pointer-events-none absolute rounded-lg border border-white/15 bg-black/85 px-3 py-2 text-[13px] leading-6 text-white"
           style={{left:area.x+12,top:rect && rect.x<area.x+370 && rect.y+rect.h>area.y+area.h-146 && rect.y>area.y+170 ? area.y+60 : undefined,
-            bottom:offset.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
+            bottom:bounds.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
           <Hints selected={!!rect} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} clear={!!onClearHistory} style={style}/>
         </div>}
       {!translation && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
@@ -782,7 +907,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
       </div>}
       {rect && bar && !scrolling && (
         <div className="absolute flex max-w-[calc(100vw-8px)] items-center gap-0.5 rounded-apple border border-white/10 bg-[#1b1c20]/95 p-1 shadow-apple-dark-lg backdrop-blur-apple [&_svg]:shrink-0"
-          data-capture-tools style={{ right: offset.w-bar.right, top: bar.top, maxWidth: area.w-8, zIndex:translation?20:undefined }}>
+          data-capture-tools style={{ right: bounds.w-bar.right, top: bar.top, maxWidth: area.w-8, zIndex:translation?20:undefined }}>
           {textMenu ? <div className="absolute z-10 flex w-44 flex-col gap-1 rounded-lg bg-[#1b1c20] p-2 text-sm text-white shadow-xl"
             style={{left:Math.min(104,area.w-190),top:up ? undefined : 44,bottom:up ? 44 : undefined}}>
             {(["text","watermark"] as const).map(id=><button key={id} className="flex justify-between rounded px-2 py-1 hover:bg-white/15"
@@ -882,7 +1007,6 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
           </div>
         </div>
       </div>}
-      <Lens {...{ lens, base, sx, sy, rgb, area }} desktop={shot.origin} origin={relative ? rect ?? hover : null} />
       {!scrolling && (notice || busy || (shot.external && !translation)) && <div role="status" style={center} className="pointer-events-none absolute left-1/2 top-1/2 z-40 -translate-x-1/2 rounded-apple bg-black/80 px-3 py-1 text-xs text-white">{busy ? t("busy") : notice || t("external")}</div>}
       {translation && rect && bar && <Translation ref={translated} source={translation} action={perform} close={()=>setTranslation(undefined)}
         selection={{area,bar:{...bar,up:!!up},rect:{x:rect.x-pad/sx,y:rect.y-pad/sy,w:rect.w+2*pad/sx,h:rect.h+2*pad/sy}}}/>}
@@ -891,6 +1015,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, onCancel, 
         <button onClick={() => navigator.clipboard.writeText(ocr)}>{t("copyText")}</button>
         <button onClick={() => setOcr(undefined)}>{t("done")}</button>
       </div>}
+      </div>
+      <Lens {...{ lens, base, sx, sy, rgb, area }} shot={shot} origin={relative ? rect ?? hover : null} />
     </div>
   );
 }
@@ -1001,7 +1127,7 @@ function sample(base: HTMLCanvasElement, p: LensProps["point"], sx: number, sy: 
   return rgb ? "rgb(" + values.join(",") + ")" : "#" + values.map(v => v.toString(16).padStart(2,"0")).join("");
 }
 /** 避开光标显示像素网格。 */
-function Lens({ lens, base, sx, sy, rgb, origin, area, desktop }: Omit<LensProps,"point"> & { lens: React.MutableRefObject<((p?: Point) => void) | undefined>; origin: Rect | null; area: Rect; desktop?: Rect }) {
+function Lens({ lens, base, sx, sy, rgb, origin, area, shot }: Omit<LensProps,"point"> & { lens: React.MutableRefObject<((p?: Point) => void) | undefined>; origin: Rect | null; area: Rect; shot: Capture["shot"] }) {
   const [point,setPoint] = useState<Point>();
   lens.current = setPoint;
   const ref = useRef<HTMLCanvasElement>(null);
@@ -1015,6 +1141,10 @@ function Lens({ lens, base, sx, sy, rgb, origin, area, desktop }: Omit<LensProps
     ctx.strokeRect(56, 32, 8, 8);
   });
   if (!point) return null;
+  const screen = screenAt(shot,point.x,point.y);
+  area = screen?.source ?? screen ?? area;
+  const desktop = shot.origin;
+  if (origin) origin = { ...origin,...shiftPoint(origin,screen,true) };
   const tint = sample(base, point, sx, sy, rgb);
   return <div className="pointer-events-none absolute w-[212px] rounded-lg border border-white/30 bg-black/95 p-2 text-[13px] leading-5 text-white"
     style={{ left: point.x > area.x+area.w-236 ? point.x-228 : point.x+16, top:point.y > area.y+area.h-268 ? point.y-258 : point.y+16 }}>
