@@ -32,5 +32,5 @@ export function createGrokModelSession(command: string, cwd: string | undefined,
     return { provider: "grok", at, model: row.current_model_id,
       effort: typeof effort === "string" && /^[a-z]{1,20}$/.test(effort) ? effort : undefined };
   };
-  return { command: resume ? command : command + " --session-id " + id, read };
+  return { id, command: resume ? command : command + " --session-id " + id, read };
 }

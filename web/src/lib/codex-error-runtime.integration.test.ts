@@ -16,6 +16,9 @@ import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-tur
 import { parseTerminalProgramStatus, type TerminalProgramStatus } from "./terminal-program-status";
 import { codexInput, geminiInput, controlAttentionKind } from "./ai-control-input";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
+import { isTabOwnedByWindow } from "./tab-window";
+import { normalizePathScopeKey } from "./path-scope";
+import { bindHistorySessionIdToTabs, findBestHistorySessionForTab } from "../features/history/session-binding";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 import { isAgentAttentionMessage, isAgentCompletionMessage, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
 import { oscBufferDefaults, trimOscBuffer } from "./oscNotificationBuffer";
@@ -39,7 +42,9 @@ const RUNTIME_NAMES = new Set([
   "flushCodexPendingFinalError", "processCodexPtyErrorFrame", "processCodexPtyErrorChunk",
   "sendCodexAutoContinue", "sendCodexManualContinue", "scheduleCodexAutoContinue",
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
-  "resolveExternalTabId", "handleExternalAgentCompletion",
+  "resolveExternalTabId", "stageHistoryTurnCandidate", "handleExternalAgentCompletion",
+  "bindHistorySessionIdToTab", "clearHistoryBindingRetry",
+  "resolveHistoryTabLookupContext", "collectHistorySessionIdsBoundToOtherTabs", "resolveHistoryBindingForTab", "bindPendingHistoryFromIndexItems", "openHistoryForTab",
   "armPendingOscCompletion", "clearPendingOscCompletion",
   "handleAgentAttention",
   "processPtyNotificationChunk", "processCodexProgramStatus", "captureControlInput",
@@ -219,6 +224,181 @@ describe("外部开始钩子实际调用链", () => {
     expect(ctx.histories.current.tab).toBeUndefined();
   });
 
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 收到陌生会话时不写回，保留正常完成处理", (providerId) => {
+    const ctx = createRuntime(providerId);
+    const event = { providerId, tabId: "tab", threadId: "unknown", timestamp: new Date().toISOString() };
+    ctx.runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    ctx.runtime.handleExternalAgentCompletion({ ...event, preview: "完成" });
+    expect(ctx.tabs.current.project[0].historySessionId).toBe("work-session");
+    if (providerId === "claude") {
+      expect(ctx.claudeCandidates.current.tab.preview).toBe("完成");
+      expect(ctx.autoCommit).not.toHaveBeenCalled();
+    } else {
+      expect(ctx.timers.current.tab.status).toBe("done");
+      expect(ctx.notify).toHaveBeenCalledOnce();
+      expect(ctx.autoCommit).toHaveBeenCalledOnce();
+    }
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 缺失开始通知时完成照常处理，索引晚到后仍可确认本轮输入", providerId => {
+    const { runtime, tabs, notify, claudeCandidates, autoCommit } = createRuntime(providerId);
+    const date = new Date().toISOString();
+    runtime.handleExternalAgentCompletion({ providerId, timestamp: date, tabId: "tab", threadId: "new", preview: "完成" });
+    expect(tabs.current.project[0].historySessionId).toBe("work-session");
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    runtime.resolveHistoryBindingForTab(context, [{ id: "item", providerId, resumeId: "new", date }], true,
+      undefined, { text: "continue", at: Date.now() });
+    expect(tabs.current.project[0].historySessionId).toBe("new");
+    if (providerId === "claude") expect(claudeCandidates.current.tab.preview).toBe("完成");
+    else expect(notify).toHaveBeenCalledOnce();
+    expect(autoCommit).toHaveBeenCalledTimes(providerId === "claude" ? 0 : 1);
+  });
+
+  it("更换终端后不能使用同一标签旧请求的结果", () => {
+    const ctx = createRuntime("gemini");
+    const previous = ctx.runtime.resolveHistoryTabLookupContext("tab");
+    ctx.bindings.ptyByTabRef.current.tab = "replacement";
+    expect(ctx.runtime.resolveHistoryBindingForTab(previous, [{ id: "work-session", providerId: "gemini" }], true)).toBeNull();
+    expect(ctx.sessions.current).toEqual({});
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 只有真实本轮输入能确认新会话和切换，拒绝旧输入或另一轮", (providerId) => {
+    for (const previous of ["", "old"]) {
+      const { runtime, bindings, tabs, sessions } = createRuntime(providerId);
+      tabs.current.project[0].historySessionId = previous;
+      const date = new Date().toISOString();
+      const row = { id: "index", resumeId: "new", providerId, date, filePath: "/history/session.jsonl" };
+      const event = { providerId, tabId: "tab", threadId: "new", notificationKind: "started", timestamp: date,
+        transcriptPath: row.filePath, turnId: "this" };
+      runtime.handleExternalAgentCompletion(event);
+      const lookup = runtime.resolveHistoryTabLookupContext("tab");
+      const proof = { text: "continue", at: Date.now(), turnId: "this" };
+      for (const input of [undefined, { ...proof, at: Date.now() - 3000 }, { ...proof, turnId: "other" }, { ...proof, text: "无关" }])
+        expect(runtime.resolveHistoryBindingForTab(lookup, [row], true, undefined, input)).toBeNull();
+      if (providerId === "gemini")
+        expect(runtime.resolveHistoryBindingForTab(lookup, [{ ...row, filePath: "/history/other.jsonl" }], true, undefined, proof)).toBeNull();
+      expect(tabs.current.project[0].historySessionId).toBe(previous);
+      expect(bindings.setTabsByProject).not.toHaveBeenCalled();
+      expect(runtime.resolveHistoryBindingForTab(lookup, [row], true, undefined, proof)?.match).toBe(row);
+      expect(sessions.current.tab).toBe("new");
+      expect(tabs.current.project[0].historySessionId).toBe("new");
+      expect(runtime.resolveHistoryBindingForTab(lookup, [row], true, undefined, proof)).toBeNull();
+    }
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 已有三条绑定时纠正共用标签号的通知并保持完成副作用次数", (providerId) => {
+    const { runtime, tabs, bindings, timers, notify, autoCommit, claudeCandidates } = createRuntime(providerId);
+    const ids = ["tab", "b", "c"];
+    for (const id of ids.slice(1)) {
+      tabs.current.project.push({ ...tabs.current.project[0], id, historySessionId: id + "-session" });
+      bindings.ptyByTabRef.current[id] = id + "-pty";
+      Object.assign(bindings.tabProjectRef.current, { [id]: "project" });
+    }
+    const events = tabs.current.project.map(({ id, historySessionId }) => ({ providerId, tabId: "tab", threadId: historySessionId,
+      turnId: id + "-turn", timestamp: new Date().toISOString(), preview: id + " 已完成" }));
+    for (const event of [...events].reverse()) runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    for (const event of events) runtime.handleExternalAgentCompletion(event);
+    expect(bindings.setTabsByProject).not.toHaveBeenCalled();
+    for (const id of ids) {
+      if (providerId === "claude") expect(claudeCandidates.current[id].preview).toBe(id + " 已完成");
+      else {
+        expect(timers.current[id].status).toBe("done");
+        expect(notify).toHaveBeenCalledWith(id, id + " 已完成");
+      }
+    }
+    expect(autoCommit).toHaveBeenCalledTimes(providerId === "claude" ? 0 : 3);
+  });
+
+  it.each(["claude", "gemini", "grok", "antigravity"].flatMap(providerId =>
+    ["顺序", "倒序", "先发标签倒序", "后发标签倒序", "部分同样输入", "原会话先到", "原会话后到"].map(order => ({ providerId, order })),
+  ))("$providerId 三条开始通知共用标签号，$order，索引晚到时逐条核对", async ({ providerId, order }) => {
+    const { runtime, tabs, bindings, scans, timers, notify, autoCommit, claudeCandidates } = createRuntime(providerId);
+    const ids = ["tab", "b", "c"];
+    const shared = order === "后发标签倒序" ? "c" : "tab";
+    const duplicate = order === "部分同样输入";
+    const rows = ids.map((id, i) => ({ id: "item-" + id, providerId, date: new Date().toISOString(),
+      resumeId: !i && order.startsWith("原会话") ? "work-session" : "new-" + id }));
+    const events = ids.map((id, i) => {
+      if (i) tabs.current.project.push({ ...tabs.current.project[0], id, historySessionId: "old-" + id });
+      bindings.ptyByTabRef.current[id] = id + "-pty";
+      const at = Date.now() - (order.includes("标签") ? (2 - i) * 3000 : 0);
+      timers.current[id] = { ...timers.current.tab, startedAt: at };
+      scans.current[id] = { currentPrompt: duplicate && i < 2 ? "继续" : "请求-" + id };
+      return { providerId, tabId: shared, threadId: rows[i].resumeId, turnId: "turn-" + id, timestamp: new Date(at).toISOString() };
+    });
+    const original = tabs.current.project.map(tab => tab.historySessionId);
+    for (const event of order === "顺序" || order === "原会话先到" ? events : [...events].reverse()) {
+      runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+      runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+    }
+    expect(tabs.current.project.map(tab => tab.historySessionId)).toEqual(original);
+    bindings.prefetchHistoryForTabSilently.mockImplementation(async id => {
+      const context = runtime.resolveHistoryTabLookupContext(id);
+      const i = rows.findIndex(row => row.resumeId === context.pendingThreadId);
+      if (i < 0) return;
+      await Promise.resolve();
+      runtime.resolveHistoryBindingForTab(context, rows, true, undefined, {
+        text: scans.current[ids[i]].currentPrompt, at: Date.parse(events[i].timestamp), turnId: events[i].turnId,
+      });
+    });
+    for (const id of ids) bindings.historyBindingRetryByTabRef.current.set(id, { expiresAt: Date.now() + 60_000 });
+    runtime.bindPendingHistoryFromIndexItems(rows);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tabs.current.project.map(tab => tab.historySessionId)).toEqual(rows.map((row, i) => duplicate && i < 2 ? original[i] : row.resumeId));
+    if (duplicate) return;
+    for (const [i, event] of events.entries()) {
+      const preview = "完成-" + ids[i];
+      runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date().toISOString(), preview });
+      if (providerId === "claude") expect(claudeCandidates.current[ids[i]].preview).toBe(preview);
+      else expect(notify).toHaveBeenCalledWith(ids[i], preview);
+    }
+    expect(autoCommit).toHaveBeenCalledTimes(providerId === "claude" ? 0 : 3);
+  });
+
+  it.each(["窗口移交", "新轮次", "换终端", "候选过期"])("错投的待查输入遇到%s不会写入新上下文", scenario => {
+    const { runtime, tabs, bindings, timers, scans } = createRuntime("gemini");
+    const peer = { ...tabs.current.project[0], id: "b", historySessionId: "old", windowId: "main" };
+    tabs.current.project.push(peer);
+    bindings.ptyByTabRef.current.b = "pty-b";
+    timers.current.b = { ...timers.current.tab };
+    scans.current.b = { currentPrompt: "任务", turn: 1 };
+    const date = new Date().toISOString();
+    runtime.handleExternalAgentCompletion({ providerId: "gemini", tabId: "tab", notificationKind: "started", timestamp: date, threadId: "new" });
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    if (scenario === "窗口移交") peer.windowId = "other";
+    if (scenario === "新轮次") scans.current.b.turn++;
+    if (scenario === "换终端") bindings.ptyByTabRef.current.b = "other";
+    if (scenario === "候选过期") {
+      bindings.historyBindingRetryByTabRef.current.set("tab", { expiresAt: Date.now() });
+      runtime.clearHistoryBindingRetry("tab");
+    }
+    runtime.resolveHistoryBindingForTab(context, [{ id: "item", providerId: "gemini", resumeId: "new", date }], true,
+      undefined, { text: "任务", at: Date.now() });
+    expect(bindings.setTabsByProject).not.toHaveBeenCalled();
+  });
+
+  it.each(["gemini", "antigravity"])("%s 先核对错投的输入，相同输入不转交，确认后再按新编号完成", (providerId) => {
+    for (const same of [true, false]) {
+      const { runtime, tabs, bindings, timers, scans, notify } = createRuntime(providerId);
+      tabs.current.project.push({ ...tabs.current.project[0], id: "b", historySessionId: "old" });
+      bindings.ptyByTabRef.current.b = "pty-b";
+      timers.current.b = { ...timers.current.tab };
+      scans.current.b = { currentPrompt: "请求" };
+      if (same) scans.current.tab.currentPrompt = "请求";
+      const timestamp = new Date().toISOString();
+      const event = { providerId, tabId: "tab", timestamp, threadId: "new" };
+      runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started" });
+      const context = runtime.resolveHistoryTabLookupContext("tab");
+      runtime.resolveHistoryBindingForTab(context, [{ id: "item", providerId, resumeId: "new", date: timestamp }], true,
+        undefined, { text: "请求", at: Date.now() });
+      expect(tabs.current.project.map(tab => tab.historySessionId)).toEqual(["work-session", same ? "old" : "new"]);
+      if (same) continue;
+      runtime.handleExternalAgentCompletion({ ...event, preview: "完成" });
+      expect(notify).toHaveBeenCalledWith("b", "完成");
+      expect(timers.current.tab.status).toBe("working");
+    }
+  });
+
   it("已完成后可从终端开启新一轮，过期、子代理与无法归属的事件不启动计时", async () => {
     const ctx = createRuntime();
     ctx.runtime.completeAgentTurnTimer("tab");
@@ -237,6 +417,411 @@ describe("外部开始钩子实际调用链", () => {
     expect(ctx.notify).not.toHaveBeenCalled();
   });
 
+  it("长任务结束后收到另一个标签的索引推送，点击查看会话历史仍打开原对话", async () => {
+    const ctx = createRuntime();
+    const { runtime, tabs, bindings } = ctx;
+    const second = { ...tabs.current.project[0], id: "second", historySessionId: "" };
+    tabs.current.project.push(second);
+    delete ctx.timers.current.tab;
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const current = { id: "work-session", providerId: "codex", date: new Date(Date.now() - 60 * 60_000).toISOString() };
+    await vi.advanceTimersByTimeAsync(7 * 60_000);
+    runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    await vi.advanceTimersByTimeAsync(3 * 60_000);
+    runtime.processCodexProgramStatus("second", "state=working:app=codex");
+    const incoming = { ...current, id: "second-session", date: new Date().toISOString() };
+    for (const id of ["tab", "second"]) bindings.historyBindingRetryByTabRef.current.set(id, { expiresAt: Date.now() + 60_000 });
+    runtime.bindPendingHistoryFromIndexItems([incoming]);
+    expect(ctx.sessions.current).toEqual({ second: incoming.id });
+    const entry = runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [incoming, current], true);
+    expect(entry.match).toBe(current);
+    expect(ctx.sessions.current.tab).toBe(current.id);
+    expect(runtime.resolveExternalTabId({ providerId: "codex", tabId: "tab", cwd: "/workspace/work", threadId: current.id })).toBe("tab");
+    bindings.openHistoryForTabRef.current = runtime.openHistoryForTab;
+    const bar = document.createElement("div");
+    const root = createRoot(bar);
+    try {
+      flushSync(() => root.render(runtime.renderAgentTurnStatusBar(tabs.current.project[0], null, "")));
+      bar.querySelector<HTMLButtonElement>('button[aria-label="terminal:viewSessionHistory"]')!.click();
+      expect(bindings.openHistorySession).toHaveBeenCalledWith(current, "today", "tab");
+      expect(bindings.prefetchHistoryForTab).not.toHaveBeenCalled();
+    } finally {
+      root.unmount();
+    }
+  });
+
+  it("两个同项目的新标签同时等待首轮时，一条增量不能让先遍历的标签抢走会话", () => {
+    const { runtime, tabs, timers, bindings, sessions } = createRuntime();
+    tabs.current.project[0].historySessionId = "";
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second" });
+    for (const id of ["tab", "second"]) {
+      bindings.historyActiveTurnStartedAtByTabRef.current[id] = Date.now();
+      bindings.historyBindingRetryByTabRef.current.set(id, { expiresAt: Date.now() + 60_000 });
+    }
+    runtime.bindPendingHistoryFromIndexItems([{ id: "new", providerId: "codex", date: new Date().toISOString() }]);
+    timers.current.second = { ...timers.current.tab };
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: "new", turnId: "turn", timestamp: new Date().toISOString() });
+    runtime.bindPendingHistoryFromIndexItems([{ id: "new", providerId: "codex", date: new Date().toISOString() }]);
+    expect(sessions.current).toEqual({});
+  });
+
+  it.each(["增量", "整页"])("已有绑定的标签切换会话，%s索引先到也不能被正在首发的标签抢走", (source) => {
+    const { runtime, tabs, bindings, scans } = createRuntime();
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second", historySessionId: "" });
+    bindings.ptyByTabRef.current.second = "second-pty";
+    for (const id of ["tab", "second"]) {
+      runtime.processCodexProgramStatus(id, "state=working:app=codex");
+      scans.current[id].currentPrompt = id + " 的任务";
+      bindings.historyBindingRetryByTabRef.current.set(id, { expiresAt: Date.now() + 60_000 });
+    }
+    const row = { id: "new", providerId: "codex", date: new Date().toISOString(), preview: scans.current.tab.currentPrompt };
+    if (source === "增量") runtime.bindPendingHistoryFromIndexItems([row]);
+    else runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("second"), [row], true);
+    expect(tabs.current.project[1].historySessionId).toBe("");
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "turn", timestamp: row.date });
+    runtime.bindPendingHistoryFromIndexItems([row]);
+    runtime.bindPendingHistoryFromIndexItems([{ ...row, id: "own", preview: scans.current.second.currentPrompt }]);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual(["new", "own"]);
+  });
+
+  it.each([true, false])("共享通知借用空闲标签号，只有当前终端轮次输入匹配时才接管，匹配=%s", async (matches) => {
+    const { runtime, tabs, bindings, scans } = createRuntime();
+    tabs.current.project.push({ ...tabs.current.project[0], id: "idle", historySessionId: "idle-session" });
+    bindings.ptyByTabRef.current.idle = "idle-pty";
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const row = { id: "next", filePath: "next.jsonl", providerId: "codex", date: new Date(Date.now() - 60_000).toISOString() };
+    bindings.window.host.history.detailPreview.mockResolvedValue({ ok: true, value: [{ message: { role: "user", turnId: "turn",
+      content: [{ type: "input_text", text: matches ? scans.current.tab.currentPrompt : "其他任务" }] } }] });
+    runtime.handleExternalAgentCompletion({ tabId: "idle", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "turn", timestamp: new Date().toISOString() });
+    runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [row], true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual([matches ? "next" : "work-session", "idle-session"]);
+  });
+
+  it("另一标签尚未发送时，当前标签明确提交的首条消息仍能确认切换", () => {
+    const { runtime, tabs, sessions, scans } = createRuntime();
+    tabs.current.project.push({ ...tabs.current.project[0], historySessionId: "", id: "second" });
+    scans.current.tab.currentPrompt = "检查本轮的队列顺序";
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const row = { id: "new", providerId: "codex", date: new Date().toISOString(), preview: scans.current.tab.currentPrompt };
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "turn", timestamp: row.date });
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    expect(runtime.resolveHistoryBindingForTab(context, [{ ...row, preview: "另一轮输入" }], true)).toBeNull();
+    expect(runtime.resolveHistoryBindingForTab(context, [row], true)?.match).toBe(row);
+    expect(sessions.current).toEqual({ tab: row.id });
+  });
+
+  it("双新标签的共享通知和索引早于另一终端状态时，不提前认领它的会话", () => {
+    const { runtime, tabs, bindings, sessions } = createRuntime();
+    tabs.current.project[0].historySessionId = "";
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second" });
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    bindings.historyBindingRetryByTabRef.current.set("tab", { expiresAt: Date.now() + 60_000 });
+    const row = { id: "other", providerId: "codex", date: new Date().toISOString() };
+    runtime.bindPendingHistoryFromIndexItems([row]);
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "another", timestamp: row.date });
+    runtime.bindPendingHistoryFromIndexItems([row]);
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work",
+      threadId: row.id, turnId: "another", timestamp: row.date, preview: "另一个标签的回复" });
+    expect(bindings.pendingOscCompletionPreviewRef.current).toEqual({});
+    expect(sessions.current).toEqual({});
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual(["", ""]);
+  });
+
+  it.each(["仅新标签提交", "另一标签提交", "两边提交相同内容"])("新标签收到早于另一标签工作状态的恢复通知，%s", async (scenario) => {
+    const { runtime, tabs, bindings, scans } = createRuntime();
+    tabs.current.project[0].historySessionId = "";
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second", historySessionId: "prior" });
+    bindings.ptyByTabRef.current.second = "second-pty";
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const row = { id: "resume", providerId: "codex", filePath: "resume.jsonl", date: new Date(Date.now() - 60_000).toISOString() };
+    const text = scenario === "另一标签提交" ? "另一标签的新任务" : scans.current.tab.currentPrompt;
+    if (scenario === "两边提交相同内容") {
+      // 与输入框发送顺序一致，提交时已记录输入并启动计时，但终端还未报告工作状态。
+      runtime.resetCodexErrorScanForTab("second", "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
+      runtime.startAgentTurnTimer("second");
+      expect(bindings.codexProgramByTabRef.current).not.toHaveProperty("second");
+    }
+    bindings.window.host.history.detailPreview.mockResolvedValue({ ok: true, value: [{ message: { role: "user", turnId: "resume-turn",
+      content: [{ type: "input_text", text }] } }] });
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "resume-turn", timestamp: new Date().toISOString() });
+    runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [row], true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual([scenario === "仅新标签提交" ? row.id : "", "prior"]);
+    if (scenario !== "另一标签提交") return;
+    runtime.processCodexProgramStatus("second", "state=working:app=codex");
+    scans.current.second.currentPrompt = text;
+    runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [row], true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual(["", row.id]);
+  });
+
+  it("从未发过消息的空白标签不能按创建时间认领唯一的旧记录", () => {
+    const { runtime, tabs, sessions } = createRuntime();
+    Object.assign(tabs.current.project[0], { historySessionId: "", createdAt: Date.now() });
+    const prior = { id: "prior", providerId: "codex", date: new Date(Date.now() - 30_000).toISOString() };
+    expect(runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [prior], true)).toBeNull();
+    expect(sessions.current).toEqual({});
+  });
+
+  it.each(["并行", "空闲", "错标签", "旧轮次", "过期"])("恢复旧会话时按本轮输入核对共享通知，另一标签或通知状态为%s", async (scenario) => {
+    const { runtime, tabs, sessions, bindings, scans } = createRuntime();
+    const previous = scenario === "空闲" ? "" : "prior";
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second", historySessionId: previous });
+    scans.current.tab.currentPrompt = "检查这个任务的进度";
+    if (previous) runtime.processCodexProgramStatus("second", "state=working:app=codex");
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: "resumed", turnId: "turn", timestamp: new Date().toISOString() });
+    const row = { id: "resumed", providerId: "codex", filePath: "session.jsonl", date: new Date().toISOString(), rawDate: new Date(Date.now() - 60_000).toISOString() };
+    const preview = bindings.window.host.history.detailPreview;
+    preview.mockResolvedValue({ ok: true, value: [{ message: { role: "user", turnId: scenario === "旧轮次" ? "past" : "turn",
+      content: [{ type: "input_text", text: scenario === "错标签" ? "另一个任务" : scans.current.tab.currentPrompt }] } }] });
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    for (let i = 0; i < 2; i++) expect(runtime.resolveHistoryBindingForTab(context, [row], true)).toBeNull();
+    expect(preview).toHaveBeenCalledOnce();
+    if (scenario === "过期") {
+      bindings.historyBindingRetryByTabRef.current.set("tab", { expiresAt: Date.now() });
+      runtime.clearHistoryBindingRetry("tab");
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const accept = scenario === "并行" || scenario === "空闲";
+    expect(sessions.current.tab).toBe(accept ? row.id : undefined);
+    expect(tabs.current.project[0].historySessionId).toBe(accept ? row.id : "work-session");
+    expect(tabs.current.project[1].historySessionId).toBe(previous);
+  });
+
+  it.each(["只收到错投", "原通知先到", "原通知后到", "输入相同", "上轮相同", "重复通知", "查询中完成", "查询中换轮"])("按提交时刻和本轮输入确认恢复会话的标签，%s", async (scenario) => {
+    const { runtime, tabs, timers, bindings, scans } = createRuntime();
+    const previous = { ...tabs.current.project[0], id: "second", historySessionId: "prior" };
+    tabs.current.project.push(previous);
+    bindings.ptyByTabRef.current.second = "second-pty";
+    runtime.processCodexProgramStatus("second", "state=working:app=codex");
+    scans.current.second.currentPrompt = "继续";
+    const finished = scenario === "上轮相同";
+    if (finished) {
+      runtime.completeAgentTurnTimer("second");
+      await vi.advanceTimersByTimeAsync(1000);
+    }
+    delete timers.current.tab;
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    scans.current.tab.currentPrompt = scenario.endsWith("相同") ? "继续" : "整理改动";
+    const event = { tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", timestamp: new Date().toISOString() };
+    const original = { ...event, threadId: "work-session", turnId: "own" };
+    const row = { id: "resumed", providerId: "codex", filePath: "resumed.jsonl", date: new Date(Date.now() - 60_000).toISOString() };
+    bindings.window.host.history.detailPreview.mockResolvedValue({ ok: true, value: [
+      { message: { role: "user", turnId: "recovery", content: [{ type: "input_text", text: "继续" }] } },
+    ] });
+    if (scenario === "原通知先到") runtime.handleExternalAgentCompletion(original);
+    const recovery = { ...event, threadId: row.id, turnId: "recovery" };
+    runtime.handleExternalAgentCompletion(recovery);
+    if (scenario === "重复通知") runtime.handleExternalAgentCompletion({ ...recovery, tabId: "second" });
+    if (scenario === "原通知后到") runtime.handleExternalAgentCompletion(original);
+    const page = [row, { ...row, id: "work-session" }, { ...row, id: "prior" }];
+    for (const tab of tabs.current.project)
+      runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext(tab.id), page, true);
+    if (scenario.startsWith("查询中")) {
+      runtime.processCodexProgramStatus("second", "state=done:app=codex");
+      if (scenario === "查询中换轮") {
+        vi.setSystemTime(Date.now() + 1000);
+        runtime.processCodexProgramStatus("second", "state=working:app=codex");
+      }
+    }
+    await vi.advanceTimersByTimeAsync(0);
+    const ambiguous = scenario === "输入相同" || scenario === "查询中换轮";
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual([
+      finished ? row.id : "work-session", finished || ambiguous ? "prior" : row.id,
+    ]);
+    if (ambiguous) return;
+    const owner = finished ? "tab" : "second";
+    await runtime.openHistoryForTab(owner);
+    expect(bindings.openHistorySession).toHaveBeenCalledWith(row, "today", owner);
+    expect(runtime.resolveHistoryTabLookupContext("tab").pendingThreadId).toBeUndefined();
+  });
+
+  const sharedStarts = ["顺序", "倒序", "同样输入", "先发标签顺序", "先发标签倒序", "后发标签顺序", "后发标签倒序"];
+  const tripleStarts = ["末发标签顺序", "末发标签倒序", "部分同样输入", "末发标签同样输入", "末发标签换位顺序"];
+  it.each([
+    ...sharedStarts.map((scenario) => ({ count: 2, scenario })),
+    ...[...sharedStarts, ...tripleStarts].map((scenario) => ({ count: 3, scenario })),
+  ])("$count 条恢复通知都投到同一标签时按轮次区分，$scenario", async ({ count, scenario }) => {
+    const { runtime, tabs, bindings, scans } = createRuntime();
+    const ids = ["tab", "second", "third"].slice(0, count);
+    for (const id of ids.slice(1)) {
+      tabs.current.project.push({ ...tabs.current.project[0], id, historySessionId: id + "-prior" });
+      bindings.ptyByTabRef.current[id] = id + "-pty";
+    }
+    const previous = tabs.current.project.map((tab) => tab.historySessionId);
+    const ambiguous = scenario === "部分同样输入" ? ["tab", "second"] : scenario.endsWith("同样输入") ? ids : [];
+    const rows = ids.map((id) => ({ id: id + "-resumed", providerId: "codex", filePath: id + ".jsonl",
+      date: new Date(Date.now() - 60_000).toISOString() }));
+    const timestamps: string[] = [];
+    for (const id of ids) {
+      // 前两条同时提交，第三个标签晚启动，确保借出的标签号本身也要核对输入。
+      const stagger = scenario === "末发标签同样输入" ? id === "third" : scenario.includes("标签");
+      if (stagger) await vi.advanceTimersByTimeAsync(3000);
+      runtime.processCodexProgramStatus(id, "state=working:app=codex");
+      timestamps.push(new Date().toISOString());
+      scans.current[id].currentPrompt = ambiguous.includes(id) ? "继续" : id + " 的任务";
+    }
+    if (scenario === "末发标签换位顺序") {
+      // 第一条提交较晚，确认后第二条会转到第三个标签。两者输入相同，但第二条提交时第三个还没启动。
+      timestamps[0] = timestamps[2];
+      scans.current.third.currentPrompt = scans.current.second.currentPrompt;
+    }
+    bindings.window.host.history.detailPreview.mockImplementation(async ({ filePath }) => {
+      const id = filePath.split(".")[0];
+      return { ok: true, value: [{ message: { role: "user", turnId: id + "-turn",
+        content: [{ type: "input_text", text: scans.current[id].currentPrompt }] } }] };
+    });
+    // 模拟真实预取异步返回，包含候选重新归属后发起的复查。
+    bindings.prefetchHistoryForTabSilently.mockImplementation(async (id) => {
+      const context = runtime.resolveHistoryTabLookupContext(id);
+      await Promise.resolve();
+      runtime.resolveHistoryBindingForTab(context, rows, true);
+    });
+    const tabId = scenario.startsWith("后发") ? "second" : scenario.startsWith("末发") ? "third" : "tab";
+    const order = [...ids.keys()];
+    if (!scenario.endsWith("顺序")) order.reverse();
+    for (const i of order)
+      runtime.handleExternalAgentCompletion({ providerId: "codex", tabId, cwd: "/workspace/work", notificationKind: "started",
+        hookEventName: "UserPromptSubmit", threadId: rows[i].id, turnId: ids[i] + "-turn", timestamp: timestamps[i] });
+    await vi.advanceTimersByTimeAsync(0);
+    const expected = rows.map((row, i) => ambiguous.includes(ids[i]) ? previous[i] : row.id);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual(expected);
+    for (const [i, id] of ids.entries()) {
+      if (ambiguous.includes(id)) continue;
+      await runtime.openHistoryForTab(id);
+      expect(bindings.openHistorySession).toHaveBeenLastCalledWith(rows[i], "today", id);
+    }
+  });
+
+  it("候选过期后释放占用，过期查询和子代理记录都不能改绑", () => {
+    const { runtime, sessions, bindings } = createRuntime();
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const row = { id: "new", providerId: "codex", date: new Date().toISOString() };
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: row.id, turnId: "turn", timestamp: row.date });
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    expect(runtime.collectHistorySessionIdsBoundToOtherTabs("another")).toContain(row.id);
+    expect(runtime.resolveHistoryBindingForTab(context, [{ ...row, codexRelationship: { kind: "subagent" } }], true)).toBeNull();
+    bindings.historyBindingRetryByTabRef.current.set("tab", { expiresAt: Date.now() });
+    runtime.clearHistoryBindingRetry("tab");
+    expect(runtime.collectHistorySessionIdsBoundToOtherTabs("another")).not.toContain(row.id);
+    expect(runtime.resolveHistoryBindingForTab(context, [row], true)).toBeNull();
+    expect(sessions.current).toEqual({});
+  });
+
+  it("终端内切换 Codex 会话时，只有本地工作状态和本轮提交一致才接受新编号", () => {
+    const ctx = createRuntime();
+    ctx.sessions.current.tab = "work-session";
+    ctx.runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const start = { providerId: "codex", tabId: "tab", cwd: "/workspace/work", threadId: "new-session", turnId: "new-turn",
+      hookEventName: "UserPromptSubmit", notificationKind: "started", timestamp: new Date().toISOString() };
+    for (const change of [{ tabId: "shared-tab" }, { cwd: "/workspace/other" }, { threadId: "other-session" },
+      { timestamp: new Date(Date.now() - 5_000).toISOString() }, { turnId: "" }, { agentId: "child" }])
+      ctx.runtime.handleExternalAgentCompletion({ ...start, ...change });
+    expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
+    ctx.runtime.handleExternalAgentCompletion(start);
+    expect(ctx.sessions.current.tab).toBe("work-session");
+    expect(ctx.bindings.prefetchHistoryForTabSilently).toHaveBeenCalledWith("tab", true);
+    const context = ctx.runtime.resolveHistoryTabLookupContext("tab");
+    const session = { id: start.threadId, providerId: "codex", date: new Date().toISOString() };
+    expect(ctx.runtime.resolveHistoryBindingForTab(context, [session], true)?.match).toBe(session);
+    ctx.runtime.handleExternalAgentCompletion({ ...start, threadId: "late" });
+    expect(ctx.sessions.current.tab).toBe(start.threadId);
+    expect(ctx.timers.current.tab.status).toBe("working");
+    expect(ctx.notify).not.toHaveBeenCalled();
+  });
+
+  it.each([false, true])("共享服务沿用旧标签号，先收到另一标签的索引=%s 时也不抢走历史", async (earlyIndex) => {
+    const { runtime, tabs, timers, bindings, sessions } = createRuntime();
+    const second = { ...tabs.current.project[0], id: "second", historySessionId: "" };
+    tabs.current.project.push(second);
+    bindings.ptyByTabRef.current.second = "second-pty";
+    delete timers.current.tab;
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const event = { providerId: "codex", tabId: "tab", cwd: "/workspace/work", notificationKind: "started", hookEventName: "UserPromptSubmit" };
+    await vi.advanceTimersByTimeAsync(1300);
+    const incoming = { id: "other", providerId: "codex", date: new Date().toISOString() };
+    runtime.handleExternalAgentCompletion({ ...event, threadId: incoming.id, turnId: "another", timestamp: incoming.date });
+    if (earlyIndex) runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [incoming], true);
+    expect(tabs.current.project[0].historySessionId).toBe("work-session");
+    await vi.advanceTimersByTimeAsync(50);
+    runtime.processCodexProgramStatus("second", "state=working:app=codex");
+    runtime.handleExternalAgentCompletion({ ...event, threadId: "work-session", turnId: "own", timestamp: new Date().toISOString() });
+    const page = [incoming, { ...incoming, id: "work-session", date: new Date(Date.now() - 60_000).toISOString() }];
+    for (const tab of tabs.current.project)
+      runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext(tab.id), page, true);
+    expect(sessions.current).toEqual({ tab: "work-session", second: incoming.id });
+  });
+
+  it.each([false, true])("两个标签并发提交，独立通知和乱序索引分别认领历史，已有绑定=%s", async (switching) => {
+    const { runtime, tabs, timers, bindings, sessions } = createRuntime();
+    if (!switching) tabs.current.project[0].historySessionId = "";
+    tabs.current.project.push({ ...tabs.current.project[0], id: "second", historySessionId: switching ? "prior" : "" });
+    bindings.ptyByTabRef.current.second = "second-pty";
+    delete timers.current.tab;
+    const ids = ["tab", "second"];
+    for (const id of ids) {
+      runtime.processCodexProgramStatus(id, "state=working:app=codex");
+      bindings.historyBindingRetryByTabRef.current.set(id, { expiresAt: Date.now() + 60_000 });
+      await vi.advanceTimersByTimeAsync(200);
+    }
+    const rows = ids.map((id) => ({ id: id + "-new", providerId: "codex", date: new Date().toISOString() }));
+    runtime.bindPendingHistoryFromIndexItems([rows[1]]);
+    expect(sessions.current).toEqual({});
+    for (const [i, tabId] of ids.entries())
+      runtime.handleExternalAgentCompletion({ tabId, providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+        notificationKind: "started", threadId: rows[i].id, turnId: tabId + "-turn", timestamp: new Date().toISOString() });
+    for (const row of rows.reverse()) runtime.bindPendingHistoryFromIndexItems([row]);
+    expect(tabs.current.project.map((tab) => tab.historySessionId)).toEqual(["tab-new", "second-new"]);
+    expect(bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({});
+    expect(bindings.historyBindingRetryByTabRef.current.size).toBe(0);
+  });
+
+  it.each([5000, 5001, 15000])("切换会话后通知在第 %i 毫秒生成，旧查询不能盖过新编号", async (delay) => {
+    const { runtime, timers, tabs, bindings } = createRuntime();
+    delete timers.current.tab;
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    const old = { id: "work-session", providerId: "codex", date: new Date(Date.now() - 60_000).toISOString() };
+    runtime.resolveHistoryBindingForTab(runtime.resolveHistoryTabLookupContext("tab"), [old], true);
+    const stale = runtime.resolveHistoryTabLookupContext("tab");
+    await vi.advanceTimersByTimeAsync(delay);
+    runtime.handleExternalAgentCompletion({ tabId: "tab", providerId: "codex", cwd: "/workspace/work", hookEventName: "UserPromptSubmit",
+      notificationKind: "started", threadId: "new", turnId: "new-turn", timestamp: new Date().toISOString() });
+    expect(runtime.resolveHistoryBindingForTab(stale, [old], true)).toBeNull();
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    expect(runtime.resolveHistoryBindingForTab(context, [old], true)).toBeNull();
+    const next = { ...old, id: "new", date: new Date().toISOString() };
+    expect(runtime.resolveHistoryBindingForTab(context, [old, next], true)?.match).toBe(next);
+    expect(tabs.current.project[0].historySessionId).toBe("new");
+    expect(bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({});
+  });
+
+  it("没有开始通知时，迟到的索引按本轮起止时间核对首次写入", async () => {
+    const { runtime, timers, tabs } = createRuntime();
+    tabs.current.project[0].historySessionId = "";
+    delete timers.current.tab;
+    runtime.processCodexProgramStatus("tab", "state=working:app=codex");
+    await vi.advanceTimersByTimeAsync(10001);
+    const mine = { id: "mine", providerId: "codex", rawDate: new Date().toISOString(), date: new Date().toISOString() };
+    runtime.processCodexProgramStatus("tab", "state=done:app=codex");
+    await vi.advanceTimersByTimeAsync(3000);
+    const other = { ...mine, id: "later", rawDate: new Date().toISOString() };
+    const context = runtime.resolveHistoryTabLookupContext("tab");
+    expect(runtime.resolveHistoryBindingForTab(context, [other], true)).toBeNull();
+    expect(runtime.resolveHistoryBindingForTab(context, [other, mine], true)?.match).toBe(mine);
+  });
+
   it("同项目旧会话晚到的完成通知不能抢走刚开始的会话历史", async () => {
     const ctx = createRuntime();
     ctx.tabs.current.project[0].historySessionId = "";
@@ -248,6 +833,12 @@ describe("外部开始钩子实际调用链", () => {
     ctx.runtime.handleExternalAgentCompletion({
       ...shared, threadId: "previous-session", hookEventName: "Stop", timestamp: new Date().toISOString(),
     });
+    // 共享来源的标签号只能暂存候选，真正写入仍要等本轮输入和索引吻合。
+    const context = ctx.runtime.resolveHistoryTabLookupContext("tab");
+    expect(context.pendingThreadId).toBe("current-session");
+    expect(ctx.sessions.current.tab).toBeUndefined();
+    ctx.runtime.resolveHistoryBindingForTab(context, [{ id: "current-session", providerId: "codex",
+      date: new Date().toISOString(), preview: "continue" }], true);
     expect(ctx.sessions.current.tab).toBe("current-session");
     expect(ctx.timers.current.tab.status).toBe("working");
     expect(ctx.notify).not.toHaveBeenCalled();
@@ -580,11 +1171,10 @@ function createRuntime(providerId = "codex") {
     other: [{ id: "other-tab", providerId: "codex", name: "PowerShell", historySessionId: "other-session" }],
   } };
   const sessions = { current: {} as Record<string, string> };
-  const bindSession = vi.fn((tabId: string, sessionId: string) => { sessions.current[tabId] = sessionId; return true; });
   let nextTimerId = 0;
   const timerHandles = new Map<number, ReturnType<typeof setTimeout>>();
   const browserTimers = {
-    host: { aiControl: { signal: vi.fn(async () => {}) } },
+    host: { aiControl: { signal: vi.fn(async () => {}) }, history: { detailPreview: vi.fn() } },
     /** 浏览器计时器返回数字，避免 Node 假时钟的对象句柄改变生产分支。 */
     setTimeout(callback: () => void, delay: number): number {
       const id = ++nextTimerId;
@@ -621,12 +1211,13 @@ function createRuntime(providerId = "codex") {
     codexErrorHandlingPrefsRef: prefs, agentTurnTimerByTabRef: timers,
     agentTurnHistoryByTabRef: histories, codexTurnCompletionProbeByTabRef: probes,
     completionSnapshotRef: snapshots, attentionSnapshotRef: { current: {} }, externalTurnByTabRef: { current: {} }, hasWorkingAgentTimer: true,
-    tabsByProjectRef: tabs, agentSessionIdByTabRef: sessions,
+    tabsByProjectRef: tabs, agentSessionIdByTabRef: sessions, historyCandidateByTabRef: { current: {} }, isTabOwnedByWindow, currentWindowId: "main", normalizePathScopeKey,
     projectsRef: { current: [
       { id: "project", winPath: "", wslPath: "/workspace/work" },
       { id: "other", winPath: "", wslPath: "/workspace/other" },
     ] },
-    bindHistorySessionIdToTab: bindSession, handleSubagentCompletion: vi.fn(),
+    bindHistorySessionIdToTabs, tabExecEnvByTabRef: { current: {} }, toShellLabel: () => "PowerShell",
+    setTabsByProject: vi.fn(), handleSubagentCompletion: vi.fn(),
     COMPLETION_DEDUPE_WINDOW_MS: 1600, COMPLETION_CROSS_SOURCE_WINDOW_MS: 5000,
     normalizeCompletionPreview: (value: string) => value.trim(),
     isEquivalentCompletionPreview: (a: string, b: string) => a === b,
@@ -637,8 +1228,16 @@ function createRuntime(providerId = "codex") {
     playCompletionChime: chime, enqueueAutoCommit: autoCommit, tabProjectRef: { current: { tab: "project" } },
     emitCodexRateRefresh: vi.fn(), emitClaudeUsageRefresh: vi.fn(), emitGeminiUsageRefresh: vi.fn(),
     emitAntigravityUsageRefresh: vi.fn(), emitGrokUsageRefresh: vi.fn(), getProviderLabel: (id: string) => id,
-    historyActiveTurnStartedAtByTabRef: { current: {} }, historyMatchByTabRef: { current: {} },
-    ptyByTabRef: { current: { tab: "pty" } }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
+    historyActiveTurnStartedAtByTabRef: { current: {} as Record<string, number> }, historyMatchByTabRef: { current: {} },
+    findBestHistorySessionForTab, historyBindingRetryByTabRef: { current: new Map() },
+    revealPendingHistoryMatch: vi.fn(), mapHistoryListItemToSession: (item: unknown) => item,
+    resolveHistorySessionProjectMatchWithOwners: () => ({ projectId: "project" }), projectGeminiHashOwnersRef: { current: {} },
+    mergeHistorySessions: vi.fn(), historyScopeDescriptorRef: { current: {} }, shouldMergeHistoryPrefetchIntoVisibleList: () => false,
+    openHistoryForTabRef: { current: null }, historyOpenInFlightTabIdsRef: { current: new Set() }, historyFollowTabIdsRef: { current: new Set() },
+    openHistorySession: vi.fn(), prefetchHistoryForTab: vi.fn(), requestHistoryDetailBottom: vi.fn(), setSelectedHistoryDir: vi.fn(),
+    setSelectedHistoryId: vi.fn(), setHistoryDetailLayoutMode: vi.fn(), readHistoryDetailLayoutMode: () => "split",
+    historyTimelineGroupKey: () => "today", setExpandedGroups: vi.fn(),
+    ptyByTabRef: { current: { tab: "pty" } as Record<string, string> }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
     activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
     resolveTabProviderId: () => providerId, resolveCodexErrorKindLabel: classifier.getCodexCliErrorKindLabel,
     modelSendState: vi.fn(),
@@ -659,7 +1258,7 @@ function createRuntime(providerId = "codex") {
   const runtime = new Function(...Object.keys(bindings), runtimeSource)(...Object.values(bindings));
   scans.current.tab = runtime.createCodexErrorScanState({ turn: 1, currentPrompt: "continue" });
   return {
-    runtime, timers, histories, scans, handled, prefs, notify, send, probes, snapshots, chime, autoCommit, tabs, sessions, bindSession,
+    runtime, timers, histories, scans, handled, prefs, notify, send, probes, snapshots, chime, autoCommit, tabs, sessions,
     bindings,
     claudeProbes, claudeCandidates, claudeFreshOutput,
     setForeground: (value: boolean) => { foreground = value; },
@@ -694,7 +1293,7 @@ describe("Codex 报错处理实际调用链", () => {
     await vi.advanceTimersByTimeAsync(1000);
     expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledOnce();
     expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview }));
-    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.sessions.current).toEqual({});
   });
 
   it.each([false, true])("正文缺失时及时收尾，下一轮立即开始=%s 时不误结束新任务", async (nextTurn) => {
@@ -841,7 +1440,7 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.chime).toHaveBeenCalledTimes(1);
     expect(ctx.timers.current.tab.status).toBe("working");
     expect(ctx.autoCommit).not.toHaveBeenCalled();
-    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.sessions.current).toEqual({});
     expect(ctx.snapshots.current).toEqual({});
   });
 
@@ -901,7 +1500,7 @@ describe("Codex 报错处理实际调用链", () => {
     ctx.runtime.handleExternalAgentCompletion(event);
     expect(ctx.timers.current.tab.status).toBe("done");
     expect(ctx.timers.current["other-tab"].status).toBe("working");
-    expect(ctx.bindSession).toHaveBeenCalledWith("tab", "work-session", true);
+    expect(ctx.sessions.current.tab).toBe("work-session");
     expect(ctx.notify).toHaveBeenCalledWith("tab", "已完成。");
     expect(ctx.chime).toHaveBeenCalledTimes(1);
     expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "已完成。");
@@ -913,7 +1512,7 @@ describe("Codex 报错处理实际调用链", () => {
     const ctx = createRuntime();
     ctx.tabs.current.project = [];
     ctx.runtime.handleExternalAgentCompletion({ tabId: "other-tab", providerId: "codex", threadId: "work-session", cwd: "/workspace/work", completionKind: "agent" });
-    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.sessions.current).toEqual({});
     expect(ctx.notify).not.toHaveBeenCalled();
     expect(ctx.timers.current.tab.status).toBe("working");
   });
@@ -1244,7 +1843,7 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.bindings.historyActiveTurnStartedAtByTabRef.current).toEqual({});
     expect(ctx.bindings.prefetchHistoryForTabSilently).not.toHaveBeenCalled();
     expect(ctx.bindings.scheduleHistoryBindingRetry).not.toHaveBeenCalled();
-    expect(ctx.bindSession).not.toHaveBeenCalled();
+    expect(ctx.sessions.current).toEqual({});
     expect(ctx.send).not.toHaveBeenCalled();
 
     ctx.runtime.processPtyNotificationChunk("pty", "\x1b]7501;state=working:app=codex\x07");

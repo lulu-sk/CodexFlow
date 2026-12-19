@@ -158,7 +158,7 @@ function getUserPromptIndex(update: any): number | undefined {
 /**
  * 判断用户消息块是否属于宿主内部轮次。
  */
-function isHostTurnUpdate(update: any): boolean {
+export function isHostTurnUpdate(update: any): boolean {
   return update?._meta?.hostTurn === true || update?.content?._meta?.hostTurn === true;
 }
 
@@ -191,7 +191,7 @@ function endUserRun(tracker: UserRunTurnTracker): void {
 /**
  * 判断更新是否不应显示在历史滚动区。
  */
-function isHiddenFromScrollback(update: any): boolean {
+export function isHiddenFromScrollback(update: any): boolean {
   return update?._meta?.hideFromScrollback === true || update?.content?._meta?.hideFromScrollback === true;
 }
 

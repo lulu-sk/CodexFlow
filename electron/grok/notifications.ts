@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { BrowserWindow } from "electron";
+import { dispatchAgentNotice } from "../sessionEvents";
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { getGrokRootCandidatesFastAsync } from "../agentSessions/grok/discovery";
@@ -427,13 +428,14 @@ function emitNotifyRecord(record: ReturnType<typeof parseNotifyLine>, sourcePath
     timestamp,
     eventId: `${sessionId || "grok"}-${hookEventName}-${timestamp}`,
     threadId: sessionId.trim(),
+    cwd: record.event.cwd || record.event.workspaceRoot,
     hookEventName,
     completionKind,
     agentType: resolveGrokAgentType(record.event),
     agentId: String(record.event.subagentId || record.event.agentId || ""),
   };
   try {
-    win.webContents.send("notifications:externalAgentComplete", payload);
+    dispatchAgentNotice(win, payload);
   } catch (error) {
     logGrokNotification(`emit failed error=${String(error)}`);
   }

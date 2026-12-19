@@ -414,6 +414,7 @@ function shouldMuteSystemNotificationSound(): boolean {
 }
 
 type NotificationOptions = {
+  terminalWindow?: (tabId: string) => BrowserWindow | null;
   appUserModelId?: string;
   protocolScheme?: string;
   profileId?: string;
@@ -485,13 +486,29 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
   /**
    * 接收渲染进程推送的任务栏角标状态。
    */
+  const counts = new Map<Electron.WebContents, { errorCount: number; completedCount: number; runningCount: number }>();
+  /** 聚合所有窗口，关闭时移除该页面的贡献。 */
+  const refreshCounts = () => {
+    let errors = 0, completed = 0, running = 0;
+    for (const entry of counts.values()) {
+      errors += entry.errorCount;
+      completed += entry.completedCount;
+      running += entry.runningCount;
+    }
+    setHistoryReconcilerActiveTaskCount(running);
+    updateBadge(errors, completed, running);
+  };
   const onSetBadge = (_event: Electron.IpcMainEvent, payload: BadgePayload) => {
     const errorCount = payload?.hasError ? Math.max(1, coerceCount(payload?.errorCount)) : coerceCount(payload?.errorCount);
     const completedCount = coerceCount(typeof payload?.completedCount === 'number' ? payload.completedCount : payload?.count);
     const runningCount = payload?.hasRunningTask ? Math.max(1, coerceCount(payload?.runningCount)) : coerceCount(payload?.runningCount);
-    setHistoryReconcilerActiveTaskCount(runningCount);
+    const sender = _event.sender;
+    if (!counts.has(sender)) sender?.once?.("destroyed", () => {
+      if (counts.delete(sender)) refreshCounts();
+    });
+    counts.set(sender, { errorCount, completedCount, runningCount });
     logNotification(`setBadge IPC error=${errorCount} completed=${completedCount} running=${runningCount}`);
-    updateBadge(errorCount, completedCount, runningCount);
+    refreshCounts();
   };
 
   const onAgentComplete = (_event: Electron.IpcMainEvent, payload: CompletionPayload) => {
@@ -582,7 +599,7 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
       if (!activated) {
         activated = true;
         logNotification(`notification focus source=${source} tabId=${payload.tabId}`);
-        const win = getWindow();
+        const win = options?.terminalWindow?.(payload.tabId) ?? getWindow();
         if (win) {
           try {
             const activation = activateWindowPreservingState(win);
@@ -649,6 +666,7 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
   ipcMain.on('notifications:setBadge', onSetBadge);
   ipcMain.on('notifications:agentComplete', onAgentComplete);
   removeIpcListeners = () => {
+    counts.clear();
     try { ipcMain.removeListener('notifications:setBadge', onSetBadge); } catch {}
     try { ipcMain.removeListener('notifications:agentComplete', onAgentComplete); } catch {}
   };

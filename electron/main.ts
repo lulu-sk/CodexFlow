@@ -33,6 +33,9 @@ import { selectCurrentHistorySummaries } from "./codexRollout";
 import { findClaudeAgentParentFile, geminiAgentParent, historyPageParents, linkAgentSessions } from "./agentSessions/shared/relations";
 import { isHistoryInitialSweepComplete, pauseHistoryReconciler } from "./historyReconciler";
 import { findIndexedHistoryRecoveryTarget, requestHistoryListRecovery, type HistoryListRecoveryHint } from "./historyListRecovery";
+import { readHistoryTurnInput } from "./historyTurnInput";
+import { SessionOwnership } from "./sessionOwnership";
+import { sessionEvents } from "./sessionEvents";
 import { getSessionsRootsFastAsync } from "./wsl";
 import { getDefaultEngineRoot, getGlobalRuleFilePath, isRuleProvider, normalizeEngineRootPaths } from "./providers/engineRules";
 import { isWslSharePath, shouldDiscoverWslRoots } from "./wslAccessPolicy";
@@ -988,7 +991,35 @@ if (process.env.CF_LINK?.slice(64).includes("cf-")) {
   delete process.env.CF_LINK;
   delete process.env.CFCTL;
 }
-const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => aiBridge.revoke(id));
+/** 在发送时定位当前持有页面，不保留已关闭的窗口对象。 */
+function terminalWindow(tab: string) {
+  const id = ownership.owner(tab);
+  return BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents.id === id) || mainWindow;
+}
+const ownership = new SessionOwnership((owner, message) => {
+  const win = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.webContents.id === owner);
+  safeWindowSend(win, "notifications:externalAgentComplete", message);
+});
+sessionEvents.ownership = ownership;
+sessionEvents.indexed = item => {
+  void ownership.observe([item], readHistoryTurnInput).catch(() => {});
+  const owners = ownership.historyOwners(item);
+  owners.delete(mainWindow?.webContents.id ?? -1);
+  if (!owners.size) return;
+  for (const win of BrowserWindow.getAllWindows()) {
+    if (!win.isDestroyed() && owners.has(win.webContents.id)) safeWindowSend(win, "history:index:update", { item });
+  }
+};
+const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => {
+  ownership.close(id);
+  aiBridge.revoke(id);
+});
+ipcMain.handle("notifications.turn", (event, id, action, at, value, name) => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame
+    || typeof id !== "string" || id.length > 128 || !ptyManager.hasSession(id)) return false;
+  return ownership.action(event.sender.id, id, action, at, value, name);
+});
 /** 只向应用窗口同步联动状态和请求，排除预览窗口。 */
 function broadcastAiControl(channel: string, ...args: unknown[]) {
   for (const win of BrowserWindow.getAllWindows()) {
@@ -2557,7 +2588,7 @@ function focusTabFromProtocol(rawUrl?: string | null) {
       else dispatch();
     };
     if (mainWindow) {
-      handleWindow(mainWindow);
+      handleWindow(terminalWindow(tabId) || mainWindow);
       return;
     }
     app.once('browser-window-created', (_event, win) => {
@@ -2619,6 +2650,8 @@ function createWindow(options?: CreateWindowOptions): void {
     show: !deferShowUntilReady
   });
   appWindowMetaByWindow.set(win, { windowId, windowMode });
+  const pageId = win.webContents.id;
+  win.webContents.once("destroyed", () => ownership.releaseWindow(pageId));
   if (isMainAppWindow) {
     mainWindow = win;
     win.on("session-end", () => updateLifecycle?.sessionEnd());
@@ -3162,7 +3195,7 @@ if (!gotLock) {
       try { await configureOrUpdateProxy(); } catch {}
       try { perfLogger.log(`[BOOT] proxy ready`); } catch {}
       const appUserModelId = setupWindowsNotifications();
-      try { registerNotificationIPC(() => mainWindow, { appUserModelId, protocolScheme: PROTOCOL_SCHEME, profileId: instanceProfile.profileId }); } catch {}
+      try { registerNotificationIPC(() => mainWindow, { terminalWindow, appUserModelId, protocolScheme: PROTOCOL_SCHEME, profileId: instanceProfile.profileId }); } catch {}
       // 通知读取不依赖脚本安装和其它引擎初始化，先并发启动以接收已有会话的完成事件。
       void Promise.allSettled([
         startCodexNotificationBridge(() => mainWindow),
@@ -3494,10 +3527,17 @@ ipcMain.handle('pty:open', async (_event, args: {
     ptyManager.close(opened.id);
     return { ok: false, error: "Window closed" };
   }
+  if (provider && source && isBuiltInAgentProviderId(provider) && ptyManager.hasSession(opened.id)) {
+    const key = provider === "codex" ? "CODEXFLOW_NOTIFY_TAB_ID" : wslProviderNotifications[provider].env.replace(/PROVIDER_ID$/, "TAB_ID");
+    const paths = [args.winPath || "", args.wslPath || ""];
+    ownership.open(opened.id, launch.env?.[key] || "", provider, paths, source.webContents.id,
+      claudeSession?.id ?? grokSession?.id, provider === "gemini" ? paths.flatMap(deriveGeminiProjectHashCandidatesFromPath) : []);
+  }
   control?.bind(opened.id);
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
     id: opened.id,
+    launchSessionId: claudeSession?.id ?? grokSession?.id,
     terminal: opened.terminal || requestedTerminal,
     distro: opened.distro || requestedDistro,
     fallbackReason: opened.fallbackReason,
@@ -5438,11 +5478,16 @@ ipcMain.handle('history.list', async (_e, args: {
       return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT), searchLimited: matches.length > HISTORY_SESSION_SEARCH_LIMIT,
         summaryPending: !indexComplete };
     }
+    if (scope === "current_project" && args.recoveryHint?.startedAt)
+      void ownership.observe(filtered, readHistoryTurnInput).catch(() => {});
     // 精确目标独立于列表分页返回，避免较旧会话已在索引中却永远落不到首屏。
     const matchedSession = scope === 'current_project'
       ? findIndexedHistoryRecoveryTarget(args?.recoveryHint, filtered)
       : undefined;
-    const recoveryRequested = scope === 'current_project'
+    // 只读索引提供的路径，通知携带的文件名不能用于读取。输入仅用于本轮核对，不写入缓存。
+    const matchedInput = matchedSession && matchedSession.providerId !== "codex" && args.recoveryHint?.verifyTurn === true && matchedSession.codexRelationship?.kind !== "subagent"
+      ? await readHistoryTurnInput(matchedSession).catch(() => undefined) : undefined;
+    const recoveryRequested = scope === 'current_project' && matchedSession === undefined
       ? requestHistoryListRecovery(args?.recoveryHint, filtered, {
           projectWslPath: args?.projectWslPath,
           projectWinPath: args?.projectWinPath,
@@ -5480,7 +5525,7 @@ ipcMain.handle('history.list', async (_e, args: {
       const nextCursor = !indexComplete && args.limit && last
         ? { ...getHistoryPageCursor(last), fallback: true as const, provisional: true as const }
         : indexedPage.nextCursor;
-      return { ok: true, sessions: mapped, parents: indexedPage.parents.map(normalizeHistorySummary), matchedSession, nextCursor, summaryPending: !indexComplete };
+      return { ok: true, sessions: mapped, parents: indexedPage.parents.map(normalizeHistorySummary), matchedSession, matchedInput, nextCursor, summaryPending: !indexComplete };
     }
     // 终端绑定预取由协调器异步恢复，避免索引为空时在 IPC 内同步扫描全部历史目录。
     if (recoveryRequested) return { ok: true, sessions: [] };
@@ -5493,7 +5538,7 @@ ipcMain.handle('history.list', async (_e, args: {
       const indexed = item.providerId === "codex" ? getIndexedCodexDisplaySummary(item) : undefined;
       return indexed ? { ...item, title: indexed.title, preview: indexed.preview } : item;
     });
-    return { ok: true, sessions, parents: page.parents, matchedSession, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
+    return { ok: true, sessions, parents: page.parents, matchedSession, matchedInput, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }

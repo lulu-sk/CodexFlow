@@ -8,8 +8,10 @@ import path from "node:path";
 import { BrowserWindow } from "electron";
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
-import { getSessionsRootCandidatesFastAsync, isUNCPath, uncToWsl, wslToUNC, type SessionsRootCandidate, type WslProbeFailure } from "./wsl";
+import { getSessionsRootCandidatesFastAsync, type SessionsRootCandidate, type WslProbeFailure } from "./wsl";
+export { resolveAccessibleHistoryFilePath } from "./agentSessions/shared/path";
 import { safeWindowSend } from "./ipcSafe";
+import { sessionEvents } from "./sessionEvents";
 import { detectResumeInfo, detectRuntimeShell, detectRuntimeShellFromContent } from "./history";
 import type { HistorySummary, Message, MessageContent, RuntimeShell } from "./history";
 import settings from "./settings";
@@ -753,26 +755,6 @@ function normalizeAntigravityWatchPath(filePath: string): string {
 }
 
 /**
- * 将通知里携带的 transcriptPath 规范化为主进程可直接访问的路径。
- */
-export function resolveAccessibleHistoryFilePath(filePath: string, sourcePath?: string): string {
-  try {
-    const raw = String(filePath || "").trim();
-    if (!raw) return "";
-    if (raw.startsWith("/") && sourcePath && isUNCPath(sourcePath)) {
-      const info = uncToWsl(sourcePath);
-      if (info?.distro) {
-        const mapped = wslToUNC(raw, info.distro);
-        if (mapped) return mapped;
-      }
-    }
-    return raw;
-  } catch {
-    return String(filePath || "").trim();
-  }
-}
-
-/**
  * 解析指定 Provider 的历史详情（快速刷新场景统一走摘要模式）。
  */
 async function parseDetailsForProvider(
@@ -1070,6 +1052,7 @@ async function upsertIndexedFile(
     if (previousSummary && !previousSummary.geminiContextOnly)
       safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
   } else if (item) {
+    sessionEvents.indexed?.(item);
     safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
   }
   return "updated";

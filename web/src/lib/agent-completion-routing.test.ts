@@ -23,6 +23,26 @@ function createContext() {
 const EVENT = { tabId: "foreign-window-tab", providerId: "codex", threadId: "work-session", cwd: "/workspace/work", timestamp: "1970-01-01T00:00:20Z" };
 
 describe("完成通知的会话与项目归属", () => {
+  it.each(["claude", "gemini", "grok", "antigravity"])("%s 只用唯一会话纠正错投，拒绝过期和跨项目冲突", (providerId) => {
+    const context = createContext();
+    const work = context.tabsByProject.work;
+    work[0].providerId = providerId;
+    work.push({ ...work[0], id: "second", historySessionId: "second-session" });
+    context.timersByTab.second = { status: "working", startedAt: 10_000 };
+    const event = { ...EVENT, providerId, tabId: "second" };
+    expect(resolveAgentCompletionTab(event, context)).toBe("work-tab");
+    expect(resolveAgentCompletionTab({ ...event, cwd: "/workspace/other" }, context)).toBeNull();
+    expect(resolveAgentCompletionTab({ ...event, timestamp: "1970-01-01T00:00:01Z" }, context)).toBeNull();
+    expect(resolveAgentCompletionTab({ ...event, threadId: "unknown" }, context)).toBe("second");
+    expect(resolveAgentCompletionTab({ ...event, threadId: "unknown", cwd: "/temporary/unregistered" }, context)).toBe("second");
+    expect(resolveAgentCompletionTab({ ...event, completionKind: "subagent" }, context)).toBe("second");
+    context.timersByTab["work-tab"].status = "done";
+    expect(resolveAgentCompletionTab(event, context)).toBeNull();
+    context.timersByTab["work-tab"].status = "working";
+    work.push({ ...work[0], id: "third" });
+    expect(resolveAgentCompletionTab(event, context)).toBeNull();
+  });
+
   it("标签环境变量属于另一窗口时，用已绑定会话找到当前任务", () => {
     expect(resolveAgentCompletionTab(EVENT, createContext())).toBe("work-tab");
   });

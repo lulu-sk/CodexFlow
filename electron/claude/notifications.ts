@@ -4,6 +4,7 @@
 import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { BrowserWindow } from "electron";
+import { dispatchAgentNotice } from "../sessionEvents";
 import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getClaudeRootCandidatesFastAsync } from "../agentSessions/claude/discovery";
@@ -302,7 +303,7 @@ function writeOscToControllingTty(oscText) {
 const raw = safeReadStdin();
 const data = safeParseJson(raw) || {};
 if (data.hook_event_name === "UserPromptSubmit" || data.hook_event_name === "StopFailure") {
-  if (!data.agent_id && !data.agent_type) {
+  if (!data.agent_id) {
     const notificationKind = data.hook_event_name === "StopFailure" ? "failed" : "started";
     appendNotifyLine({ ...buildNotifyPayload({ sessionId: data.session_id, cwd: data.cwd, transcriptPath: data.transcript_path }), notificationKind });
   }
@@ -312,7 +313,7 @@ if (data.hook_event_name === "UserPromptSubmit" || data.hook_event_name === "Sto
 if (data.hook_event_name === "Notification" || data.hook_event_name === "PreToolUse") {
   const isQuestion = data.hook_event_name === "PreToolUse" && data.tool_name === "AskUserQuestion";
   const isPrompt = data.hook_event_name === "Notification" && /^(permission_prompt|elicitation_dialog)$/.test(data.notification_type || "");
-  if ((isQuestion || isPrompt) && !data.agent_id && !data.agent_type) {
+  if ((isQuestion || isPrompt) && !data.agent_id) {
     const inputKind = isQuestion || data.notification_type === "elicitation_dialog" ? "question" : "approval";
     const questions = Array.isArray(data.tool_input?.questions) ? data.tool_input.questions : [];
     const preview = clip(stripControlChars(isQuestion
@@ -702,6 +703,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
     timestamp: string;
     eventId: string;
     threadId: string;
+    cwd?: string;
   } = {
     providerId: "claude" as const,
     tabId: entry.tabId ? String(entry.tabId) : "",
@@ -710,6 +712,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
     timestamp: entry.timestamp ? String(entry.timestamp) : "",
     eventId: entry.eventId ? String(entry.eventId) : "",
     threadId: String(entry.sessionId || "").trim(),
+    cwd: entry.cwd,
   };
   if (entry.notificationKind === "attention") {
     payload.notificationKind = "attention";
@@ -720,7 +723,7 @@ function emitClaudeNotify(entry: ClaudeNotifyEntry, sourcePath?: string): void {
   if (typeof entry.previewEscapedWhitespace === "boolean")
     payload.previewEscapedWhitespace = entry.previewEscapedWhitespace;
   try {
-    win.webContents.send("notifications:externalAgentComplete", payload);
+    dispatchAgentNotice(win, payload);
     logClaudeNotification(`notify event tab=${payload.tabId || "n/a"} previewLen=${payload.preview.length}`);
   } catch (error) {
     logClaudeNotification(`emit notify failed: ${String(error)}`);

@@ -143,9 +143,14 @@ describe("electron/claude/notifications（多行预览保真）", () => {
       expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
     }
     expect(fs.existsSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"))).toBe(false);
-    const event = JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), "utf8").trim());
-    expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
-    expect(event).not.toHaveProperty("prompt");
+    // 主线程使用 --agent 也带类型，只有带子任务编号的提交应被排除。
+    const events = fs.readFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), "utf8").trim().split(/\r?\n/);
+    expect(events).toHaveLength(2);
+    for (const line of events) {
+      const event = JSON.parse(line);
+      expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", sessionId: "session-example", preview: "" });
+      expect(event).not.toHaveProperty("prompt");
+    }
     for (const extra of [{ agent_id: "child" }, {}]) {
       const result = spawnSync(process.execPath, [path.join(root, "hooks", "codexflow_stop_notify.js")], {
         input: JSON.stringify({ hook_event_name: "StopFailure", session_id: "session-example", ...extra }),

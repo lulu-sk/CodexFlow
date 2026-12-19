@@ -5,6 +5,7 @@ import { promises as fsp } from "node:fs";
 import path from "node:path";
 import os from "node:os";
 import { BrowserWindow } from "electron";
+import { dispatchAgentNotice } from "../sessionEvents";
 import { perfLogger } from "../log";
 import { readNotifyEntries } from "../notifyLines";
 import { requestHistoryFastRefresh } from "../historyReconciler";
@@ -319,7 +320,7 @@ function emitCodexNotify(entry: CodexNotifyEntry, sourcePath?: string): void {
     return;
   }
   try {
-    win.webContents.send("notifications:externalAgentComplete", payload);
+    dispatchAgentNotice(win, payload);
     logCodexNotification(`notify event tab=${payload.tabId || "n/a"} kind=${payload.completionKind || "agent"} agentType=${payload.agentType || "n/a"} agentId=${payload.agentId || "n/a"} previewLen=${payload.preview.length}`);
   } catch (error) {
     logCodexNotification(`emit notify failed: ${String(error)}`);
