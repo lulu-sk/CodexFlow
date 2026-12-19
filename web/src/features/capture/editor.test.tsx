@@ -4,9 +4,58 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { Editor } from "./editor";
+import * as captureImage from "./image";
 import { defaultPrivacy } from "./privacy";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+it.each([
+  [undefined, false, false, 1, 1],
+  ["insert", false, false, 1, 0],
+  ["copy", false, false, 0, 1],
+  ["insert", true, false, 0, 1],
+  [undefined, false, true, 1, 0],
+] as const)("双击选区动作 %s，仅复制模式 %s，反馈 %s", async (doubleClick, copyOnly, feedback, inserts, copies) => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const full = { x:0, y:0, w:600, h:400 };
+  const bitmap = Object.assign(document.createElement("canvas"), { width:600, height:400, close:vi.fn() });
+  const copy = vi.fn(), confirm = vi.fn(), cancel = vi.fn();
+  vi.stubGlobal("host", { capture: { copy } });
+  const blob = Object.assign(new Blob(), { arrayBuffer: vi.fn().mockResolvedValue(Uint8Array.of(1,2,3).buffer) });
+  const encode = vi.spyOn(captureImage, "encode").mockResolvedValue(blob);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    clearRect:vi.fn(), drawImage:vi.fn(), strokeRect:vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+  try {
+    act(() => root.render(<Editor initial={{ shot:{ bitmap,full,regions:[],units:[],desktop:true },
+      rect:full, privacy:defaultPrivacy("input",DEFAULT_CAPTURE), shapes:[], native:true, shadow:false, rounded:false }}
+      selectedInitially doubleClick={doubleClick} copyOnly={copyOnly} feedback={feedback} onCancel={cancel} onConfirm={confirm} onPin={vi.fn()}/>));
+    const surface = host.querySelector<HTMLElement>("[data-capture-surface]")!;
+    /** 在选区中间双击，避开工具栏和控制点。 */
+    const click = () => act(async () => { surface.dispatchEvent(new MouseEvent("dblclick", { bubbles:true, clientX:300, clientY:200 })); });
+    if (inserts && copies) {
+      copy.mockRejectedValueOnce(new Error("busy"));
+      await click();
+      expect(host.textContent).toContain("copyFailed");
+      expect(confirm).not.toHaveBeenCalled();
+      expect(cancel).not.toHaveBeenCalled();
+      vi.clearAllMocks();
+    }
+    await click();
+    expect(encode).toHaveBeenCalledTimes(feedback ? 0 : 1);
+    expect(confirm).toHaveBeenCalledTimes(inserts);
+    expect(copy).toHaveBeenCalledTimes(copies);
+    if (copies) expect(copy).toHaveBeenCalledWith(Uint8Array.of(1,2,3));
+    if (inserts && !feedback) expect(confirm).toHaveBeenCalledWith(expect.anything(), blob);
+    expect(cancel).toHaveBeenCalledTimes(1 - inserts);
+  } finally {
+    act(() => root.unmount());
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("跨屏松手时即使移动事件被合并，框选、调边和移动也以最终落点为准", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

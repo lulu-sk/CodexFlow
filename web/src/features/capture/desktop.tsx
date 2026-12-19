@@ -57,7 +57,8 @@ async function restore(edit: string, bitmap: Capture["shot"]["bitmap"]): Promise
 }
 
 /** 在独立窗口内切换整屏底图，当前截图和未提交的修改均可返回。 */
-function Desktop({ initial,copyOnly,count,pointer,keepHistory }: { initial: Capture; copyOnly?: boolean; count: number; pointer?: DesktopFrame["pointer"]; keepHistory: boolean }) {
+function Desktop({ initial,copyOnly,count,pointer,settings }: { initial: Capture; copyOnly?: boolean; count: number; pointer?: DesktopFrame["pointer"]; settings: DesktopLayout["settings"] }) {
+  const keepHistory = settings.historyLimit > 0;
   const bridge = window.desktopCapture!;
   const [page,setPage] = useState({ index:0, value:initial, selected:false });
   const edits = useRef(new Map<number,string>());
@@ -107,7 +108,7 @@ function Desktop({ initial,copyOnly,count,pointer,keepHistory }: { initial: Capt
     for (const s of page.value.shapes) if (s.type === "image") s.bitmap.close();
     setPage({ index,value,selected:(value as Capture & { selected:boolean }).selected });
   }
-  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} selectedInitially={page.selected}
+  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} selectedInitially={page.selected}
     initialPointer={page.value === initial ? pointer : undefined}
     onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
       await bridge.clearHistory(); edits.current.clear(); setAvailable(0);
@@ -174,7 +175,7 @@ export async function showDesktop(root: Root) {
     });
     const shot = { bitmap, units, full, desktop: true, monitors, origin: area,
       regions: [...occluders, ...(layout.regions ?? []).map(panel), ...regions.slice(front).map(project), ...monitors].filter((r): r is Box => !!r) };
-    root.render(<Desktop count={count} keepHistory={layout.settings.historyLimit > 0} copyOnly={layout.copyOnly} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
+    root.render(<Desktop count={count} settings={layout.settings} copyOnly={layout.copyOnly} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
       initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);
   } catch {

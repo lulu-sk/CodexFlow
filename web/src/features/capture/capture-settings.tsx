@@ -157,6 +157,16 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
       </section>
       <section className="settings-group">
         <h3 className="settings-heading">{translate("capture:picture")}</h3>
+        <SettingsRow label={translate("capture:doubleClick")} help={translate("capture:doubleClickHelp")}>
+          <Select value={s.doubleClick} onValueChange={v => setCapture({ doubleClick: v === "insert" || v === "copy" ? v : "both" })}>
+            <SelectTrigger aria-label={translate("capture:doubleClick")}><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectItem value="both">{translate("capture:insertAndCopy")}</SelectItem>
+              <SelectItem value="insert">{translate("capture:insertOnly")}</SelectItem>
+              <SelectItem value="copy">{translate("capture:copyOnly")}</SelectItem>
+            </SelectContent>
+          </Select>
+        </SettingsRow>
         <SettingsRow label={translate("capture:resolution")} help={translate("capture:resHelp")}>
           <Select value={s.resolution} onValueChange={v => setCapture({ resolution: v === "native" ? "native" : "ui" })}>
             <SelectTrigger aria-label={translate("capture:resolution")}><SelectValue /></SelectTrigger>
