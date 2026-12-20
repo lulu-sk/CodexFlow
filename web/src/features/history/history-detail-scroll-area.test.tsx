@@ -4,23 +4,32 @@ import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { showNotice } from "@/lib/message-dialog";
+import { HistoryBlockHeader } from "@/components/history/history-copy-button";
 import { HistoryDetailScrollArea } from "./history-detail-scroll-area";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/lib/message-dialog", () => ({ showNotice: vi.fn() }));
 const copyText = vi.fn();
+const openMarkdown = vi.fn();
+const message = "前文**选中**后文\n\n~~~js\n  first\n  second\n~~~";
+const codeText = "  first\n  second";
 let root: Root;
 
 beforeEach(() => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { utils: { copyText: copyText.mockResolvedValue({ ok: true }) } });
+  vi.stubGlobal("host", {
+    utils: { copyText: copyText.mockResolvedValue({ ok: true }) },
+    history: { openMarkdown: openMarkdown.mockResolvedValue({ ok: true }) },
+  });
   root = createRoot(document.body.appendChild(document.createElement("div")));
   act(() => root.render(<>
     <aside>侧栏</aside>
     <HistoryDetailScrollArea tabIndex={0}>
+      <HistoryBlockHeader text={message}>output</HistoryBlockHeader>
       <div data-history-search-scope>
         <p>前文<strong>选中</strong>后文</p>
-        <pre><code>{"  first\n  second"}</code></pre>
+        <HistoryBlockHeader text={codeText} nested>js</HistoryBlockHeader>
+        <pre><code>{codeText}</code></pre>
         <a onContextMenu={event => event.preventDefault()}>文件路径</a>
         <input />
         <p>另一段</p>
@@ -42,6 +51,40 @@ function rightClick(selector: string) {
   act(() => { document.querySelector(selector)!.dispatchEvent(event); });
   return event.defaultPrevented;
 }
+
+it("左键直接复制原文，右键打开整条消息，不受正文选区影响", async () => {
+  const selector = 'button[aria-label="history:copyBlock"]';
+  const copy = document.querySelector<HTMLButtonElement>(selector)!;
+  await act(async () => copy.click());
+  expect(copyText).toHaveBeenCalledWith(message);
+  expect(document.querySelector("[role=menu]")).toBeNull();
+  document.getSelection()!.selectAllChildren(document.querySelector("strong")!);
+  expect(rightClick(selector)).toBe(true);
+  const open = document.querySelector<HTMLButtonElement>("[role=menuitem]:last-child")!;
+  expect(open.textContent).toBe("openMarkdown");
+  await act(async () => open.click());
+  expect(openMarkdown).toHaveBeenCalledWith(message);
+  expect(copyText).toHaveBeenCalledTimes(1);
+  expect(document.activeElement).toBe(copy);
+});
+
+it("代码块箭头可再次点击收起，打开失败时提示，传入的仅是代码", async () => {
+  const arrow = document.querySelectorAll<HTMLButtonElement>('[aria-haspopup="menu"]')[1];
+  act(() => arrow.click());
+  expect(arrow.getAttribute("aria-expanded")).toBe("true");
+  act(() => {
+    arrow.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true }));
+    arrow.click();
+  });
+  expect(document.querySelector("[role=menu]")).toBeNull();
+  expect(arrow.getAttribute("aria-expanded")).toBe("false");
+  act(() => arrow.click());
+  openMarkdown.mockResolvedValueOnce({ ok: false });
+  await act(async () => document.querySelector<HTMLButtonElement>("[role=menuitem]:last-child")!.click());
+  expect(openMarkdown).toHaveBeenCalledWith(codeText);
+  expect(showNotice).toHaveBeenCalledWith("openMarkdownFailed");
+  expect(document.activeElement).toBe(arrow);
+});
 
 it("在焦点和选区改变后仍按右键时的原文复制，保留换行与缩进", async () => {
   const code = document.querySelector("code")!.firstChild!;

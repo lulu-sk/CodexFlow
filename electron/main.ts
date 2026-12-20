@@ -25,6 +25,7 @@ import projects, { IMPLEMENTATION_NAME as PROJECTS_IMPL } from "./projects/index
 import type { Project } from "./projects.fast";
 import history, { purgeHistoryCacheIfOutdated } from "./history";
 import { HistoryDetailService, readHistoryDetailPreview } from "./history-detail/service";
+import { cleanHistoryMarkdownCopies, openHistoryMarkdown } from "./history-detail/open-markdown";
 import { isHistoryLookupPath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
@@ -5745,6 +5746,7 @@ function getHistoryDetailService(): HistoryDetailService {
 }
 // 退出确认可能被取消，只有确定退出后才能停止历史服务。
 app.on("will-quit", () => {
+  cleanHistoryMarkdownCopies();
   void historyDetailService?.stop().catch(() => perfLogger.logAlways("[history.detail] stop failed"));
 });
 
@@ -5800,6 +5802,7 @@ ipcMain.handle("history.resolvePaths", (event, args) => historyDetailReply(async
     gitPath: String(cfg?.gitWorktree?.gitPath || "").trim() || "git",
   });
 }));
+ipcMain.handle("history.openMarkdown", (_event, text: unknown) => historyDetailReply(() => openHistoryMarkdown(text)));
 ipcMain.handle("history.detailOutput", (event, args) => historyDetailReply(async () => {
   if (typeof args?.token !== "string" || !["copy", "export"].includes(args.action) || typeof args.header !== "string" || args.header.length > 65536 || !args.filter || typeof args.filter !== "object") throw new Error("历史完整输出参数无效");
   return getHistoryDetailService().output(event.sender.id, args);

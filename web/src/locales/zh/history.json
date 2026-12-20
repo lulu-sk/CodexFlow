@@ -46,6 +46,8 @@
   "turnDiffUndoFileConfirm": "确定撤销 {filename} 的这次改动吗？文件后续变化会先经过安全校验。",
   "turnDiffFileActionFailed": "文件操作失败。",
   "textActions": "文本操作",
+  "openMarkdown": "用默认应用打开 .md 临时副本",
+  "openMarkdownFailed": "无法打开临时副本，请检查系统是否已设置 .md 文件的默认应用。",
   "selectBlock": "全选本段",
   "copyTextFailed": "无法复制选中的文字。",
   "copyBlock": "复制",

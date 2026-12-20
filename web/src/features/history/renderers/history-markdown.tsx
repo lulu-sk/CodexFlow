@@ -13,7 +13,7 @@ import { ChevronLeft, ChevronRight, Code2, Copy, ExternalLink, FileCode2, FileTe
 import type { BuiltinIdeId } from "@/types/host";
 import { EditorDialog, EditorLabel, quickEditors } from "@/features/settings/editor-picker";
 import type { Data as HastData, Element, Root, RootContent } from "hast";
-import HistoryCopyButton from "@/components/history/history-copy-button";
+import { HistoryBlockHeader } from "@/components/history/history-copy-button";
 import { normalizePathScopeKey } from "@/lib/path-scope";
 import { isHistoryDrivePath, isHistoryRelativePath, type HistoryPathRequest, type HistoryPathTarget } from "../../../../../electron/history-detail/contracts";
 import { cn } from "@/lib/utils";
@@ -966,14 +966,13 @@ function MarkdownPre(props: MarkdownPreProps) {
     ? t("history:codeBlockPlainText")
     : language;
   return (
-    <div className="not-prose max-w-full overflow-hidden rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] shadow-apple-inner">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--cf-border)] px-3 py-1.5 text-xs text-[var(--cf-text-secondary)]">
-        <span data-history-search-ignore className="flex min-w-0 items-center gap-1.5 font-mono">
+    <div className="not-prose max-w-full overflow-clip rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] shadow-apple-inner">
+      <HistoryBlockHeader text={text} nested className="text-[var(--cf-text-secondary)]">
+        <span className="flex min-w-0 items-center gap-1.5 font-mono">
           <Code2 aria-hidden="true" className="h-3.5 w-3.5 shrink-0" />
           <span className="truncate">{languageLabel}</span>
         </span>
-        <HistoryCopyButton text={text} disabled={!text} className="h-7 w-7 shrink-0" iconClassName="h-3.5 w-3.5" />
-      </div>
+      </HistoryBlockHeader>
       <HistoryMarkdownCodeBlockContext.Provider value={true}>
         <pre {...rest} className={cn(CODE_BLOCK_CLASS_NAME, className)}>{children}</pre>
       </HistoryMarkdownCodeBlockContext.Provider>
@@ -1130,7 +1129,7 @@ export function HistoryMarkdown(props: HistoryMarkdownProps) {
       <HistoryMarkdownLinkMenuContext.Provider value={contextValue}>
           <div
             data-history-search-scope
-            className={cn("cf-history-markdown prose prose-sm min-w-0 max-w-none overflow-hidden break-words [overflow-wrap:anywhere] dark:prose-invert", className)}
+            className={cn("cf-history-markdown prose prose-sm min-w-0 max-w-none overflow-clip break-words [overflow-wrap:anywhere] dark:prose-invert", className)}
           >
             {hasCodeBlock ? <MarkdownHooks
               key={processed}

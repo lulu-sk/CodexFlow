@@ -157,7 +157,7 @@ import {
   type CodexErrorHandlingPrefs,
 } from "@/lib/codex-error-handling-settings";
 import { resolveDirRowDropPosition } from "@/lib/dir-tree-dnd";
-import HistoryCopyButton from "@/components/history/history-copy-button";
+import HistoryCopyButton, { HistoryBlockHeader } from "@/components/history/history-copy-button";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../electron/editorPreferences";
 import { EditorChanged } from "@/features/settings/editor-picker";
@@ -20662,11 +20662,8 @@ function ContentRenderer({
         if (inlineImageState?.hiddenTextItemKeys?.has(contentItemKey)) return null;
         if (ty === 'system_context' || ty === 'context_summary') {
           return (
-            <div key={`${kprefix || 'itm'}-context-${i}`} className="min-w-0 overflow-hidden rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-sm text-[var(--cf-text-primary)]">
-              <div className="mb-1 flex min-w-0 items-center justify-between gap-2 text-xs text-[var(--cf-text-secondary)] font-apple-semibold">
-                <span>{ty === 'system_context' ? t('history:typeSystemContext') : t('history:typeContextSummary')}</span>
-                <HistoryCopyButton text={text} />
-              </div>
+            <div key={`${kprefix || 'itm'}-context-${i}`} className="min-w-0 overflow-clip rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-3 text-sm text-[var(--cf-text-primary)]">
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-semibold">{ty === 'system_context' ? t('history:typeSystemContext') : t('history:typeContextSummary')}</HistoryBlockHeader>
               {ty === 'system_context' ? (
                 <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}><code data-history-search-scope>{text}</code></pre>
               ) : (
@@ -20679,10 +20676,7 @@ function ContentRenderer({
           // 展开显示 user_instructions（移除折叠）
           return (
             <div key={`${kprefix || 'itm'}-uinst-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>user_instructions</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">user_instructions</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20694,10 +20688,7 @@ function ContentRenderer({
           // 展开显示 environment_context（移除折叠）
           return (
             <div key={`${kprefix || 'itm'}-env-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>environment_context</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">environment_context</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20708,10 +20699,7 @@ function ContentRenderer({
           // 展开显示 instructions（移除折叠）
           return (
             <div key={`${kprefix || 'itm'}-instr-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>instructions</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">instructions</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20721,7 +20709,7 @@ function ContentRenderer({
         if (ty === 'code') {
           return (
             <div key={`${kprefix || 'itm'}-code-${i}`} className="relative min-w-0">
-              <HistoryCopyButton text={text} variant="secondary" className="absolute right-2 top-2" />
+              <HistoryBlockHeader text={text} className="rounded-apple bg-[var(--cf-surface-muted)]" />
               <pre className="max-w-full overflow-x-auto rounded-apple bg-[var(--cf-surface-muted)] border border-[var(--cf-border)] p-3 text-xs text-[var(--cf-text-primary)] font-mono shadow-apple-inner">
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20732,10 +20720,7 @@ function ContentRenderer({
           // 展开显示 function_call
           return (
             <div key={`${kprefix || 'itm'}-fnc-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-accent-light)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-accent)] font-apple-semibold">
-                <div>function_call</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-accent)] font-apple-semibold">function_call</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20746,10 +20731,7 @@ function ContentRenderer({
           // 展开显示 function_output
           return (
             <div key={`${kprefix || 'itm'}-fno-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-teal-light)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-teal)] font-apple-semibold">
-                <div>function_output</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-teal)] font-apple-semibold">function_output</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20759,10 +20741,7 @@ function ContentRenderer({
         if (ty === 'subagent_notification') {
           return (
             <div key={`${kprefix || 'itm'}-subagent-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-semibold">
-                <div>subagent_notification</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-semibold">subagent_notification</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20772,7 +20751,7 @@ function ContentRenderer({
         if (ty === 'summary') {
           return (
             <div key={`${kprefix || 'itm'}-sum-${i}`} className="relative min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-purple-light)] p-2 text-xs text-[var(--cf-text-primary)] font-apple-regular">
-              <HistoryCopyButton text={text} className="absolute right-2 top-2" />
+              <HistoryBlockHeader text={text} />
               <HistoryTextWithInlineImages
                 text={text}
                 textItemKey={contentItemKey}
@@ -20787,40 +20766,19 @@ function ContentRenderer({
           // 展开显示 git
           return (
             <div key={`${kprefix || 'itm'}-git-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>git</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">git</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
             </div>
           );
         }
-        if (ty === 'input_text') {
+        if (ty === 'input_text' || ty === 'output_text') {
           return (
-            <div key={`${kprefix || 'itm'}-in-${i}`} className="min-w-0 overflow-hidden rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-3 text-sm leading-6 text-[var(--cf-text-primary)] shadow-apple-xs">
-              <div className="mb-1 flex min-w-0 items-center justify-between gap-2 text-xs uppercase tracking-wider text-[var(--cf-text-secondary)] font-apple-semibold">
-                <span>input</span>
-                <HistoryCopyButton text={text} />
-              </div>
-              <HistoryTextWithInlineImages
-                text={text}
-                textItemKey={contentItemKey}
-                projectRootPath={projectWinPath}
-                inlineImageState={inlineImageState}
-                preview={preview}
-              />
-            </div>
-          );
-        }
-        if (ty === 'output_text') {
-          return (
-            <div key={`${kprefix || 'itm'}-out-${i}`} className="min-w-0 overflow-hidden rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-3 text-sm leading-6 text-[var(--cf-text-primary)] shadow-apple-xs">
-              <div className="mb-1 flex min-w-0 items-center justify-between gap-2 text-xs uppercase tracking-wider text-[var(--cf-text-secondary)] font-apple-semibold">
-                <span>output</span>
-                <HistoryCopyButton text={text} />
-              </div>
+            <div key={`${kprefix || 'itm'}-${ty}-${i}`} className="min-w-0 overflow-clip rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-3 text-sm leading-6 text-[var(--cf-text-primary)] shadow-apple-xs">
+              <HistoryBlockHeader text={text} className="uppercase tracking-wider text-[var(--cf-text-secondary)] font-apple-semibold">
+                {ty === 'input_text' ? 'input' : 'output'}
+              </HistoryBlockHeader>
               <HistoryTextWithInlineImages
                 text={text}
                 textItemKey={contentItemKey}
@@ -20835,10 +20793,7 @@ function ContentRenderer({
           // 展开显示 state
           return (
             <div key={`${kprefix || 'itm'}-state-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>state</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">state</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
@@ -20849,20 +20804,17 @@ function ContentRenderer({
           // 展开显示 session_meta
           return (
             <div key={`${kprefix || 'itm'}-meta-${i}`} className="min-w-0 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)] p-2 text-xs text-[var(--cf-text-primary)]">
-              <div className="flex min-w-0 items-center justify-between gap-2 text-[var(--cf-text-secondary)] font-apple-medium">
-                <div>session_meta</div>
-                <HistoryCopyButton text={text} />
-              </div>
+              <HistoryBlockHeader text={text} className="text-[var(--cf-text-secondary)] font-apple-medium">session_meta</HistoryBlockHeader>
               <pre className={HISTORY_DETAIL_PRE_CLASS_NAME}>
                 <code data-history-search-scope>{text}</code>
               </pre>
             </div>
           );
         }
-        // default: treat as plain text, including input_text/output_text etc.
+        // 其余类型按普通文本展示。
         return (
           <div key={`${kprefix || 'itm'}-txt-${i}`} className="relative min-w-0">
-            <HistoryCopyButton text={text} className="absolute right-0 -top-1" />
+            <HistoryBlockHeader text={text} />
             <HistoryTextWithInlineImages
               text={text}
               textItemKey={contentItemKey}
@@ -20984,7 +20936,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
       >
         {regularItems.length > 0 ? (
           <div className={cn(
-            "min-w-0 overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple p-2 shadow-apple-sm text-[var(--cf-text-primary)] transition-all duration-apple hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark",
+            "min-w-0 overflow-clip rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple p-2 shadow-apple-sm text-[var(--cf-text-primary)] transition-all duration-apple hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark",
             isActive && "border-[var(--cf-accent)]/70 bg-[var(--cf-accent)]/5 shadow-apple dark:bg-[var(--cf-accent)]/10",
           )}>
             <div data-history-search-scope className="mb-1 truncate text-xs uppercase tracking-wider font-apple-semibold text-[var(--cf-text-secondary)]">{message.role}</div>
@@ -21020,7 +20972,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
       data-history-message-key={options?.preview ? undefined : messageKey}
       data-history-index={view.originalIndex}
       data-history-body-pending={message.bodyPending || undefined}
-      className={`min-w-0 overflow-hidden rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple p-2 shadow-apple-sm text-[var(--cf-text-primary)] transition-all duration-apple hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark ${isActive ? 'border-[var(--cf-accent)]/70 bg-[var(--cf-accent)]/5 ring-2 ring-[var(--cf-accent)]/85 shadow-apple dark:bg-[var(--cf-accent)]/10 dark:ring-[var(--cf-accent)]/55' : ''}`}
+      className={`min-w-0 overflow-clip rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple p-2 shadow-apple-sm text-[var(--cf-text-primary)] transition-all duration-apple hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark ${isActive ? 'border-[var(--cf-accent)]/70 bg-[var(--cf-accent)]/5 ring-2 ring-[var(--cf-accent)]/85 shadow-apple dark:bg-[var(--cf-accent)]/10 dark:ring-[var(--cf-accent)]/55' : ''}`}
     >
       <div data-history-search-scope className="mb-1 truncate text-xs uppercase tracking-wider font-apple-semibold text-[var(--cf-text-secondary)]">{label ? t(label) : message.role}</div>
       <ContentRenderer
@@ -22699,7 +22651,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         <HistoryInlinePathBaseContext.Provider value={inlinePathContext}>
         <HistoryDetailScrollArea
           ref={detailScrollAreaRef}
-          className="flex-1 min-h-0 min-w-0 p-2 focus-visible:outline-none"
+          className="flex-1 min-h-0 min-w-0 px-2 pb-2 before:block before:h-2 scroll-pt-16 focus-visible:outline-none"
           tabIndex={0}
           onScroll={handleHistoryDetailScroll}
           onPointerDownCapture={focusHistoryDetailViewport}

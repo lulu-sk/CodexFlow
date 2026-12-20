@@ -679,6 +679,19 @@ body {
   -moz-appearance: textfield;
 }
 
+/* 吸顶按钮已在视口内，聚焦时再预留两行标题高度会把正文滚回消息开头。 */
+.cf-history-detail .cf-scroll-area:has(.cf-history-copy-actions :focus) {
+  scroll-padding-top: 0;
+}
+
+/* 给箭头保留位置，避免悬停时复制按钮移位。键盘操作和菜单展开时保持入口可见。 */
+@media (hover: hover) and (pointer: fine) {
+  .cf-history-copy-actions:not(:hover):not(:has(:focus-visible)) > [aria-expanded="false"] {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
 /* 历史详情 Markdown：去掉首尾多余外边距，减少“卡片内留白过大”的观感 */
 .cf-history-markdown > :first-child {
   margin-top: 0;
