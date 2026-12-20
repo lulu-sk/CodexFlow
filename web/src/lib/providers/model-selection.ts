@@ -174,7 +174,7 @@ export function modelPromptReady(line: string, screen: string, provider: BuiltIn
   if (!duringTurn && /esc to (?:interrupt|stop)|正在运行/i.test(screen)) return false;
   // 只有 Gemini 的计时提示可以含有取消字样，其他情况仍按菜单处理。
   if (/esc to cancel/i.test(screen) && !(duringTurn && provider === "gemini" && /esc to cancel, \d/i.test(screen))) return false;
-  if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /╰─+ .+ ─+╯/.test(screen);
+  if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /[╰└]─+ .+ ─+[╯┘]/.test(screen);
   if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
     && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
   if (provider === "antigravity") return /^\s*>\s*$/.test(line) && /\? for shortcuts/.test(screen);

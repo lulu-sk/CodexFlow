@@ -28,14 +28,14 @@ export async function getAllCandidates(root: string): Promise<FileCandidate[]> {
  * 中文说明：主进程侧 @ 搜索（仅返回 topN）。
  * @param args.root - 项目根（Windows/UNC）
  * @param args.query - 查询串（不含 '@'）
- * @param args.scope - all/files/rule
+ * @param args.scope - all/files/dirs/rule
  * @param args.limit - 返回上限
  * @param args.excludes - 额外排除
  */
 export async function searchAt(args: {
   root: string;
   query: string;
-  scope?: "all" | "files" | "rule";
+  scope?: import("@/types/at").SearchScope;
   limit?: number;
   excludes?: string[];
 }): Promise<{ items: AtSearchWireItem[]; total: number; updatedAt: number }> {

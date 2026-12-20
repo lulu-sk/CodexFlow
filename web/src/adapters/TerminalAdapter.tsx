@@ -144,6 +144,7 @@ export type TerminalCursorTextSnapshotOptions = {
 };
 
 export type TerminalCursorTextSnapshot = {
+  cursorX?: number;
   bufferType: string;
   cursorAbsY: number;
   startAbsY: number;
@@ -2476,6 +2477,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       if (text.length > maxChars) text = text.slice(-maxChars);
       return {
         bufferType: String(buf.type || ""),
+        cursorX: buf.cursorX,
         cursorAbsY,
         startAbsY: entries[0]?.startAbsY ?? current.startAbsY,
         endAbsY: entries[entries.length - 1]?.endAbsY ?? current.endAbsY,

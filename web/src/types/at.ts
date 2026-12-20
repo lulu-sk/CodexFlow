@@ -42,7 +42,7 @@ export interface RuleItem extends AtItemBase {
 
 export type AtItem = FileItem | RuleItem;
 
-export type SearchScope = "all" | AtCategoryId;
+export type SearchScope = "all" | "dirs" | AtCategoryId;
 
 export interface SearchResult {
   item: AtItem;

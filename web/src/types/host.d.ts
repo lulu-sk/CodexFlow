@@ -1243,6 +1243,8 @@ export interface NotificationsAPI {
 }
 
 export interface UtilsAPI {
+  inputWindows(): Promise<{ ok: boolean; items?: import("../../../electron/inputTools").InputWindow[] }>;
+  inputSkills(args: Parameters<typeof import("../../../electron/inputTools").listInputSkills>[0]): Promise<{ ok: boolean; items?: import("../../../electron/inputTools").InputSkill[] }>;
   /** 探测当前 Gemini CLI 版本对应的外部编辑器快捷键策略。 */
   resolveGeminiExternalEditorShortcut(args: {
     terminal?: TerminalMode;
@@ -1379,7 +1381,7 @@ export interface FileIndexAPI {
   searchAt(args: {
     root: string;
     query: string;
-    scope?: "all" | "files" | "rule";
+    scope?: "all" | "files" | "dirs" | "rule";
     limit?: number;
     excludes?: string[];
   }): Promise<{

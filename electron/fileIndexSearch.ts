@@ -214,9 +214,8 @@ function scoreRel(rel: string, isDir: boolean, q: QueryInfo): number {
       }
     }
     if (ok > 0) s += ok * 180;
-    if (isDir) s += 160;
+    if (s > 0 && isDir) s += 160;
   } else {
-    if (!isDir) s += 60;
     // 轻量模糊：仅在未命中 contains 时尝试子序列匹配，避免对所有候选做额外扫描
     if (s < 500 && q.needleCodes.length >= 3) {
       const a = scoreSubsequence(base, q.needleCodes);
@@ -224,6 +223,7 @@ function scoreRel(rel: string, isDir: boolean, q: QueryInfo): number {
       const best = Math.max(a, b);
       if (best > 0) s += best;
     }
+    if (s > 0 && !isDir) s += 60;
   }
 
   // 更短路径略优（对分数做轻微惩罚）

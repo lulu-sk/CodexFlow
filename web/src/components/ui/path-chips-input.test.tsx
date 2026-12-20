@@ -14,6 +14,7 @@ import { releasePastedImage } from "@/lib/imageResourceRegistry";
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string) => key,
+    i18n: { t: (key: string) => key },
   }),
 }));
 
@@ -289,6 +290,49 @@ async function dispatchContextMenu(target: HTMLElement): Promise<{ allowed: bool
   });
   return { allowed, defaultPrevented: event.defaultPrevented };
 }
+
+describe("输入框简洁菜单", () => {
+  it("计划开关只在会话菜单中跟随终端状态，未知时不发送", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn().mockResolvedValue(true);
+    const readPlan = vi.fn<() => "normal" | "plan" | undefined>();
+    const unmount = await renderPathChipsInput([], { multiline: true, providerId: "codex", readPlan, onSessionCommand: send });
+    try {
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      expect(readPlan).not.toHaveBeenCalled();
+      await clickElement(document.querySelector('button[title="actions"]')!);
+      const row = document.querySelector<HTMLElement>('[role="option"]')!;
+      expect(row.getAttribute("aria-disabled")).toBe("true");
+      await clickElement(row);
+      expect(send).not.toHaveBeenCalled();
+      for (const mode of ["normal", "plan"] as const) {
+        readPlan.mockReturnValue(mode);
+        await act(async () => { await vi.advanceTimersByTimeAsync(400); });
+        expect(row.getAttribute("aria-checked")).toBe(String(mode === "plan"));
+      }
+      await clickElement(row);
+      expect(send).toHaveBeenCalledWith("/plan", "plan");
+    } finally { unmount(); vi.useRealTimers(); }
+  });
+
+  it.each(["codex", "claude", "gemini", "antigravity", "grok"])("%s 直接管理技能，保留草稿和附件", async providerId => {
+    const send = vi.fn().mockResolvedValue(true);
+    const onDraftChange = vi.fn(), onChipsChange = vi.fn();
+    const unmount = await renderPathChipsInput([createPathChip({ fileName: "readme.md" })], {
+      multiline: true, draft: "保留草稿", onDraftChange, onChipsChange, providerId, onSessionCommand: send,
+    });
+    try {
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      await clickElement(document.querySelector('button[title="actions"]')!);
+      await clickElement(document.querySelector('button[title="manage"]')!);
+      expect(send).toHaveBeenCalledWith("/skills");
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(document.querySelector('[role="listbox"]')).toBeNull();
+      expect(onDraftChange).not.toHaveBeenCalled();
+      expect(onChipsChange).not.toHaveBeenCalled();
+    } finally { unmount(); }
+  });
+});
 
 describe("PathChipsInput 路径 Chip 构造", () => {
   it("可将历史会话文件路径构造成目标终端可发送的文件 Chip", () => {

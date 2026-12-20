@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
+import { isSessionCommand } from "./input-actions";
 import type { AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { BuiltInAgentProviderId } from "./ids";
 import { modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
 
-type Screen = { lines: string[]; startAbsY: number; cursorAbsY: number };
+type Screen = { cursorX?: number; lines: string[]; startAbsY: number; cursorAbsY: number };
 
 /** 快速响应正常回显，慢终端逐步降低检查频率。只等待，不重发按键。 */
 export async function* modelResponseChecks(timeout = 8000) {
@@ -44,16 +45,18 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
   }
   if (provider === "grok") {
     for (let i = lines.length - 1; i >= 2; i--) {
-      if (!/^\s*╰─+ .+ ─+╯\s*$/.test(lines[i])) continue;
+      if (!/^\s*[╰└]─+ .+ ─+[╯┘]\s*$/.test(lines[i])) continue;
       if (cursor !== i - 1 && (cursor < i || lines[cursor]?.trim())) return -1;
-      return /^\s*╭─+╮\s*$/.test(lines[i - 2]) ? i - 1 : -1;
+      return /^\s*[╭┌]─+[╮┐]\s*$/.test(lines[i - 2]) ? i - 1 : -1;
     }
     return -1;
   }
   if (provider !== "gemini") return cursor;
   // 退出后旧输入框仍在滚动区。失焦只允许光标落在空行或模型栏上。
   if (lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) return -1;
-  for (let i = snapshot.lines.length - 1; i >= 2; i--) {
+  for (let i = lines.length - 1; i >= 2; i--) {
+    if (/^\s*─{5,}\s*$/.test(lines[i]) && /^\s*─{5,}\s*$/.test(lines[i - 2]) && /^\s*[>*]/.test(lines[i - 1])
+      && lines.slice(i + 1).some(line => line.includes("/model"))) return i - 1;
     if (/^\s*▀{5}/.test(snapshot.lines[i])) return /^\s*▄{5}/.test(snapshot.lines[i - 2]) ? i - 1 : -1;
     // WSL 无真彩时边框是空行，仍需核对快捷键和单行输入框。
     if (/^\s*(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(snapshot.lines[i]))
@@ -66,19 +69,54 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
 export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
   const row = inputRow(screen, provider);
   if (row < 0 || !screen.lines[row]) return false;
-  const line = screen.lines[row];
+  let line = screen.lines[row];
+  // 光标仍在提示符后时，自动模式说明是占位符，并非已输入的文字。
+  if (provider === "antigravity" && screen.cursorX === 2 && /^> (?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Plan mode: research & plan only) \(shift\+tab to cycle\)\s*$/.test(line)) line = ">";
   if (provider === "gemini" && row !== screen.cursorAbsY - screen.startAbsY && /^\s*[>*]/.test(screen.lines[screen.cursorAbsY - screen.startAbsY])) return false;
   if (provider === "antigravity" && !screen.lines.slice(row + 1).some(text => text.includes("? for shortcuts"))) return false;
   if (provider === "codex" && /^\s*[>❯]\s*$/.test(line) && !readCodexStatus(screen.lines.slice(row + 1).join("\n"))) return false;
   return modelPromptReady(line, screen.lines.slice(Math.max(0, row - 4)).join("\n"), provider, duringTurn);
 }
 
+/** 只读取空输入框旁的模式栏，避免把历史回复当作开关状态。 */
+export function readPlanMode(screen: Screen | null | undefined, provider: BuiltInAgentProviderId) {
+  if (!screen || !agentPromptReady(screen, provider)) return;
+  const row = inputRow(screen, provider);
+  const lines = screen.lines;
+  const footer = lines.slice(row + 1, row + 5).join(" ");
+  if (provider === "codex") {
+    if (/Plan mode\s*\(shift\+tab to cycle\)/i.test(footer)) return "plan";
+    if (/\? for shortcuts/i.test(footer)) return "normal";
+  } else if (provider === "claude") {
+    if (/plan mode on/i.test(footer)) return "plan";
+    if (/auto mode on/i.test(footer)) return "auto";
+    if (/\? for shortcuts|accept edits on|bypass permissions on/i.test(footer)) return "normal";
+  } else if (provider === "gemini") {
+    const bar = lines[row - 2] || "";
+    if (/^\s*plan\s+Shift\+Tab to manual/i.test(bar)) return "plan";
+    if (/^\s*(?:accept edits\s+)?Shift\+Tab to (?:accept edits|plan)/i.test(bar)) return "normal";
+  } else if (provider === "antigravity") {
+    if (/^> Plan mode:/.test(lines[row])) return "plan";
+    if (/^> Auto mode:/.test(lines[row])) return "auto";
+    if (/^> Accept-edits mode:/.test(lines[row])) return "edits";
+    if (/^>\s*$/.test(lines[row]) && !/\b(?:plan|auto|accept-edits) ·/i.test(footer)) return "normal";
+  } else if (provider === "grok" && /Shift\+Tab:mode/i.test(footer)) {
+    const border = lines[row + 1];
+    if (/· plan ─+[╯┘]/i.test(border)) return "plan";
+    if (/· auto-review ─+[╯┘]/i.test(border)) return "auto";
+    if (!border.includes(" · ")) return "normal";
+  }
+}
+
 /** 只操作当前会话的原生输入框；每次追加按键前重新核对回显，超时留给用户处理。 */
 export async function sendNativeModelCommand(
   provider: BuiltInAgentProviderId, command: string, read: () => Screen | null | undefined, write: (text: string) => void,
   target?: { model: AgentModel; choice: ModelChoice },
+  toggleFrom?: ReturnType<typeof readPlanMode>,
 ): Promise<boolean> {
-  if (!/^\/(?:model|effort)(?: [a-zA-Z0-9_.:/+-]+){0,2}(?: --(?:reasoning|speed)=[a-z]+)?$/.test(command)) return false;
+  const session = isSessionCommand(provider, command);
+  if (command === "/plan" && !toggleFrom) return false;
+  if (!session && !/^\/(?:model|effort)(?: [a-zA-Z0-9_.:/+-]+){0,2}(?: --(?:reasoning|speed)=[a-z]+)?$/.test(command)) return false;
   // undefined 表示正在解析输出，null 表示已离开可操作的会话。
   let start = read();
   if (start === undefined) {
@@ -89,10 +127,31 @@ export async function sendNativeModelCommand(
   }
   if (!start) return false;
   if (!agentPromptReady(start, provider)) return false;
+  if (toggleFrom && (command !== "/plan" || readPlanMode(start, provider) !== toggleFrom)) return false;
+  /** Antigravity 按普通、接受编辑、自动、计划轮换，看到预期中间态才继续。 */
+  async function confirmMode() {
+    const steps = provider !== "antigravity" ? [] : toggleFrom === "normal" ? ["edits", "auto"] : toggleFrom === "edits" ? ["auto"] : [];
+    for await (const _ of modelResponseChecks()) {
+      const screen = read();
+      if (screen === null) return false;
+      const mode = readPlanMode(screen, provider);
+      if (!mode) continue;
+      if ((mode === "plan") !== (toggleFrom === "plan")) return true;
+      if (mode === steps[0]) {
+        steps.shift();
+        write("\x1b[Z");
+      }
+    }
+    return false;
+  }
+  if (toggleFrom && (toggleFrom === "plan" || provider === "antigravity")) {
+    write("\x1b[Z");
+    return confirmMode();
+  }
   const row = inputRow(start, provider);
 
   /** 有界等待渲染，切走标签、进入审批或进程退出时中止。 */
-  async function waitFor(matches: (line: string, lines: string[]) => boolean) {
+  async function waitFor(matches: (line: string, lines: string[], cursorX?: number) => boolean) {
     // 长会话在慢机上可能超过八秒才回显，不缩短正常响应的检查间隔。
     for await (const _ of modelResponseChecks(15_000)) {
       const snapshot = read();
@@ -100,7 +159,7 @@ export async function sendNativeModelCommand(
       if (!snapshot) continue;
       const lines = snapshot.lines.map(line => line.trim());
       const index = inputRow(snapshot, provider);
-      if (index >= 0 && matches(lines[index], provider === "gemini" ? lines.slice(index) : lines)) return true;
+      if (index >= 0 && matches(lines[index], provider === "gemini" ? lines.slice(index) : lines, snapshot.cursorX)) return true;
     }
     return false;
   }
@@ -112,7 +171,7 @@ export async function sendNativeModelCommand(
   const echo = (line: string, expected = command) => line.startsWith(prefix)
     && line.slice(prefix.length).replace(/│$/, "").trim() === expected;
   // Gemini 整段粘贴可能被当作问题，必须先收到原生补全并确认补全结果。
-  if (provider === "gemini") {
+  if (provider === "gemini" && !session) {
     const id = command.slice("/model set ".length);
     write("/model set ");
     if (!await waitFor(line => echo(line, "/model set"))) return false;
@@ -122,9 +181,17 @@ export async function sendNativeModelCommand(
     if (!await waitFor((line, lines) => echo(line) && !lines.includes(id))) return false;
   } else {
     write(command);
-    if (!await waitFor(line => echo(line))) return false;
+    // Antigravity 会在光标右侧灰显 reload，必须同时确认光标和选中的原生命令。
+    if (!await waitFor((line, lines, cursorX) => echo(line) || (
+      provider === "antigravity" && command === "/skills" && line === "> /skills reload" && cursorX === 9
+      && lines.some(text => /^> \/skills\s+List available skills$/.test(text))
+      && lines.some(text => text.includes("enter Select"))
+    ))) return false;
   }
   write("\r");
+  if (toggleFrom) return confirmMode();
+  // 会话命令可能直接打开原生菜单，回车后不再向菜单追加按键。
+  if (session) return true;
   // 文件和原生输出都可能先于界面到达，等旧命令消失再允许下一次操作。
   if (provider !== "antigravity" || command !== "/model") return waitFor(line => !echo(line));
   // agy 的 /model 后接文字可能触发提问，只能先打开原生菜单。

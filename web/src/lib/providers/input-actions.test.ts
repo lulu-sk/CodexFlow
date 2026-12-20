@@ -1,0 +1,120 @@
+// SPDX-License-Identifier: Apache-2.0
+import { expect, it, vi } from "vitest";
+import { inputTrigger, sessionCommands } from "./input-actions";
+import { agentPromptReady, readPlanMode, sendNativeModelCommand } from "./model-terminal";
+import type { BuiltInAgentProviderId } from "./ids";
+
+it("行内触发只替换当前词，跳过变量、金额、路径和邮箱", () => {
+  expect(inputTrigger("内容 @/src")).toMatchObject({ page: "files", directory: true, query: "src", start: 3, end: 8 });
+  expect(inputTrigger("内容，$review")?.page).toBe("skills");
+  expect(inputTrigger("/stats")?.page).toBe("actions");
+  for (const value of ["$HOME", "${name}", "$25", "/src/file", "name@example.com", "https://example.org"]) expect(inputTrigger(value)).toBeUndefined();
+});
+
+const cases: [BuiltInAgentProviderId, string, string, string[], string[], string, string][] = [
+  ["codex", "/status", "/compact", ["─────"], ["? for shortcuts"], "› ", "Ask Codex to do anything"],
+  ["claude", "/context", "/compact", ["─────"], ["─────", "? for shortcuts"], "❯ ", ""],
+  ["gemini", "/stats", "/compress", ["Shift+Tab to accept edits", "─────"], ["─────", "sandbox /model"], "> ", "Type your message or @path/to/file"],
+  ["antigravity", "/context", "/compact", ["─────"], ["─────", "? for shortcuts"], "> ", "Auto mode: edits & safe commands auto-approved (shift+tab to cycle)"],
+  ["grok", "/context", "/compact", ["┌─────┐"], ["└───── Demo ─┘"], "│ > ", ""],
+];
+
+it.each(cases)("%s 切换前复核模式，切换后等待真实回显", async (provider, _status, _compact, before, after, prefix, placeholder) => {
+  vi.useFakeTimers();
+  try {
+    const keys: string[] = [];
+    /** 在输入框上方保留旧计划消息，避免误判。 */
+    function screen(on: boolean, command = "") {
+      const top = provider === "gemini" && on ? ["plan Shift+Tab to manual", "─────"] : before;
+      const bottom = provider === "grok" ? [on ? "└───── Demo · plan ─┘" : "└───── Demo ─┘", "Shift+Tab:mode"]
+        : on && provider === "claude" ? ["─────", "⏸ plan mode on (shift+tab to cycle)"]
+        : on && provider === "codex" ? ["? for shortcuts   Plan mode (shift+tab to cycle)"] : after;
+      const value = command || (on && provider === "antigravity" ? "Plan mode: research & plan only (shift+tab to cycle)" : placeholder);
+      return { startAbsY: 0, cursorAbsY: top.length + 1, cursorX: 2,
+        lines: ["Plan mode (shift+tab to cycle)", ...top, prefix + value + (provider === "grok" ? " │" : ""), ...bottom] };
+    }
+    const off = readPlanMode(screen(false), provider);
+    expect(off).toBe(provider === "antigravity" ? "auto" : "normal");
+    expect(readPlanMode(screen(true), provider)).toBe("plan");
+    expect(readPlanMode(screen(true, "draft"), provider)).toBeUndefined();
+    expect(await sendNativeModelCommand(provider, "/plan", () => screen(true), k => keys.push(k), undefined, off)).toBe(false);
+    expect(keys).toEqual([]);
+    for (const entering of [true, false]) {
+      keys.length = 0;
+      const shortcut = !entering || provider === "antigravity";
+      const sent = sendNativeModelCommand(provider, "/plan", () => !keys.length ? screen(!entering)
+        : !shortcut && keys.length === 1 ? screen(false, "/plan") : screen(entering), k => keys.push(k), undefined, entering ? off : "plan");
+      await vi.runAllTimersAsync();
+      expect(await sent).toBe(true);
+      expect(keys).toEqual(shortcut ? ["\x1b[Z"] : ["/plan", "\r"]);
+    }
+    keys.length = 0;
+    const stuck = sendNativeModelCommand(provider, "/plan", () => screen(true), k => keys.push(k), undefined, "plan");
+    await vi.runAllTimersAsync();
+    expect(await stuck).toBe(false);
+    expect(keys).toEqual(["\x1b[Z"]);
+  } finally { vi.useRealTimers(); }
+});
+
+it("Antigravity 逐步核对中间态，重复帧或用户打断时不连按", async () => {
+  vi.useFakeTimers();
+  try {
+    const edits = "Accept-edits mode: file edits auto-approved";
+    const auto = "Auto mode: edits & safe commands auto-approved";
+    const plan = "Plan mode: research & plan only";
+    for (const interrupted of [true, false]) {
+      const keys: string[] = [];
+      const frames = interrupted ? ["", edits, edits] : ["", edits, edits, auto, auto, plan];
+      const sent = sendNativeModelCommand("antigravity", "/plan", () => {
+        const mode = frames.shift();
+        if (mode === undefined) return null;
+        return { startAbsY: 0, cursorAbsY: 0, cursorX: 2,
+          lines: [mode ? "> " + mode + " (shift+tab to cycle)" : ">", "─────", "? for shortcuts"] };
+      }, k => keys.push(k), undefined, "normal");
+      await vi.runAllTimersAsync();
+      expect(await sent).toBe(!interrupted);
+      expect(keys).toEqual(Array(interrupted ? 2 : 3).fill("\x1b[Z"));
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it("Antigravity 只有光标位于 /skills 末尾并选中该命令时才接受灰色补全", async () => {
+  vi.useFakeTimers();
+  try {
+    for (const cursorX of [9, 16]) {
+      const keys: string[] = [];
+      const sent = sendNativeModelCommand("antigravity", "/skills", () => ({
+        lines: keys.length ? ["> /skills reload", "> /skills  List available skills", "enter Select"] : [">", "? for shortcuts"],
+        startAbsY: 0, cursorAbsY: 0, cursorX,
+      }), key => keys.push(key));
+      await vi.runAllTimersAsync();
+      expect(await sent).toBe(cursorX === 9);
+      expect(keys).toEqual(cursorX === 9 ? ["/skills", "\r"] : ["/skills"]);
+    }
+  } finally { vi.useRealTimers(); }
+});
+
+it.each(cases)("%s 仅投递当前引擎支持的会话命令，完整回显后回车一次", async (provider, status, compact, before, after, prefix, placeholder) => {
+  vi.useFakeTimers();
+  try {
+    const commands = [status, compact, provider === "grok" ? "/mcps" : "/mcp", "/skills"];
+    expect(Object.values(sessionCommands(provider))).toEqual(["/plan", ...commands]);
+    const keys: string[] = [];
+    /** 模拟引擎只回显本次输入的命令。 */
+    const screen = (value: string) => ({ startAbsY: 0, cursorAbsY: before.length, cursorX: 2,
+      lines: [...before, prefix + value + (provider === "grok" ? " │" : ""), ...after] });
+    expect(agentPromptReady(screen("draft"), provider)).toBe(false);
+    for (const command of commands) {
+      keys.length = 0;
+      const sent = sendNativeModelCommand(provider, command, () => screen(keys[0] || placeholder), key => keys.push(key));
+      await vi.runAllTimersAsync();
+      expect(await sent).toBe(true);
+      expect(keys).toEqual([command, "\r"]);
+    }
+    keys.length = 0;
+    for (const command of ["/unknown", "/plan", "/plan\r", "/skills reload", provider === "grok" ? "/mcp" : "/mcps"]) {
+      expect(await sendNativeModelCommand(provider, command, () => screen(placeholder), key => keys.push(key))).toBe(false);
+    }
+    expect(keys).toEqual([]);
+  } finally { vi.useRealTimers(); }
+});
