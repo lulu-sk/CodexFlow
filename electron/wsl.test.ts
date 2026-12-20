@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import os from "node:os";
-import { getSessionsRootCandidatesFastAsync, isNetworkPath, isUNCPath, listDistrosAsync, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
+import { getSessionsRootCandidatesFastAsync, isNetworkPath, isUNCPath, listDistrosAsync, listRegisteredWslDistrosAsync, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
 
 const execFile = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -59,6 +59,43 @@ describe("历史 WSL 根目录发现", () => {
   afterEach(() => {
     vi.restoreAllMocks();
     execFile.mockReset();
+  });
+
+  it("区分无发行版、拒绝访问和超时，非英文名称用 UTF-8 读取，全程不运行 wsl.exe", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    /** 模拟一次注册表查询或只读复核。 */
+    const answer = (text: string, error?: object) => execFile.mockImplementationOnce((_file, _args, _options, callback) =>
+      callback(error && Object.assign(new Error("查询失败"), error), text, ""));
+    answer("DistributionName REG_SZ (1) Linux");
+    expect(await listRegisteredWslDistrosAsync()).toEqual(["Linux"]);
+    answer("", { code: 1 });
+    answer("cf:end\r\n");
+    expect(await listRegisteredWslDistrosAsync()).toEqual([]);
+    answer("", { code: 1 });
+    answer("", { code: 1 });
+    await expect(listRegisteredWslDistrosAsync()).rejects.toThrow("查询失败");
+    answer("", { code: 1, killed: true });
+    await expect(listRegisteredWslDistrosAsync()).rejects.toThrow("查询失败");
+    answer("DistributionName REG_SZ (1) ??");
+    answer("测试版\r\ncf:end\r\n");
+    expect(await listRegisteredWslDistrosAsync()).toEqual(["测试版"]);
+    expect(execFile.mock.calls.map(call => call[0].split(/[\\/]/).pop())).toEqual([
+      "reg.exe", "reg.exe", "powershell.exe", "reg.exe", "powershell.exe", "reg.exe", "reg.exe", "powershell.exe",
+    ]);
+  });
+
+  it("版本列表保留非英文名称和结尾数字，能与注册表中的发行版匹配", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    const rows = "NAME  STATE  VERSION\r\n* 测试版  已停止  2\r\n  Debían 1  Running  1\r\n";
+    for (const encoding of ["utf16le", "utf8"] as const) {
+      const data = Buffer.from(rows, encoding);
+      execFile.mockImplementationOnce((_file, _args, options, callback) =>
+        callback(null, options.encoding === "buffer" ? data : data.toString(), ""));
+      expect(await listDistrosAsync()).toEqual([
+        { name: "测试版", state: "已停止", version: "2", isDefault: true },
+        { name: "Debían 1", state: "Running", version: "1", isDefault: false },
+      ]);
+    }
   });
 
   it("只查本地历史时不运行 wsl.exe", async () => {

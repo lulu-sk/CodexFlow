@@ -489,6 +489,19 @@ body {
   opacity: var(--cf-working-ping-opacity, 0.75);
 }
 
+/* 安装步骤、卡片和顶栏共用完成标记动效。 */
+@keyframes cf-install-pop {
+  0% { transform: scale(0.4); opacity: 0; }
+  60% { transform: scale(1.15); opacity: 1; }
+  100% { transform: scale(1); }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .cf-install-pop {
+    animation: cf-install-pop 360ms cubic-bezier(0.2, 0.8, 0.2, 1) both;
+  }
+}
+
 @media (prefers-reduced-motion: reduce) {
   .cf-project-live-badge-working,
   .dark .cf-project-live-badge-working {

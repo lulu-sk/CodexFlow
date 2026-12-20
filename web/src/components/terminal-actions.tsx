@@ -92,7 +92,7 @@ type MenuProps = (ResumeProps & { split: boolean }) | {
   empty: boolean;
   terminalOnly: boolean;
   shell: string;
-  open: (admin: boolean) => void;
+  open: (admin: boolean, anchor: HTMLElement) => void;
 };
 
 /** 主按钮保留普通操作，窄栏仅折叠文字。 */
@@ -108,7 +108,7 @@ export function TerminalMenu(props: MenuProps) {
   // 新建按钮保持完整的圆形或胶囊，更多选项用旁边不抢眼的小箭头；继续对话仍是相连的两段。
   return <div className={history ? "flex shrink-0 items-center gap-px" : "flex shrink-0 items-center gap-0.5"}>
     <Button variant={variant} size="sm" aria-label={label} title={label}
-      onClick={() => history ? props.resume(false, false) : props.open(false)}
+      onClick={event => history ? props.resume(false, false) : props.open(false, event.currentTarget)}
       style={{ height, width: history || props.empty ? "auto" : 24, gap: 4,
         borderRadius: !history ? 13 : more ? "10px 0 0 10px" : 14,
         padding: history && props.split ? "0 7px" : history || props.empty ? "0 10px" : 0 }}>
@@ -127,7 +127,7 @@ export function TerminalMenu(props: MenuProps) {
         <MenuNavigation trigger={trigger}>
           <DropdownMenuItem style={{ padding: 0, background: "transparent", display: "block" }}>
             {history ? <ResumeActions {...props}/> :
-              <button className="flex h-7 w-full items-center gap-1.5 rounded-apple-sm px-2 text-[13px] hover:bg-[var(--cf-surface-hover)]" onClick={() => props.open(true)}>
+              <button className="flex h-7 w-full items-center gap-1.5 rounded-apple-sm px-2 text-[13px] hover:bg-[var(--cf-surface-hover)]" onClick={event => props.open(true, trigger.current ?? event.currentTarget)}>
                 <ShieldCheck size={14} strokeWidth={1.8} className="text-[var(--cf-text-secondary)]"/>{t("terminal:asAdmin", { action: label })}
               </button>}
           </DropdownMenuItem>

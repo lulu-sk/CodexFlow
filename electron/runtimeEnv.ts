@@ -127,9 +127,13 @@ function wslCliCacheKey(distro: string, command: string): string {
   return `${String(distro || "").trim().toLowerCase()}:${command}`;
 }
 
-/**
- * 清理运行环境探测缓存；仅供测试使用。
- */
+/** 安装后立即丢弃目标命令的旧结果，避免刚装完仍被判为缺失。 */
+export function invalidateRuntimeCli(command: string, distro: string): void {
+  if (distro) wslCliCache.delete(wslCliCacheKey(distro, command));
+  else hostCliCache.delete(hostCliCacheKey(command));
+}
+
+/** 清理运行环境探测缓存，仅供测试使用。 */
 export function clearRuntimeEnvProbeCachesForTest(): void {
   runtimeDistroCache.clear();
   runtimeDistroPending.clear();

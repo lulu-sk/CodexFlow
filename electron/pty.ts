@@ -24,6 +24,7 @@ import {
 import { spawnAdminPty } from './adminTerminal.js';
 import { spawnIsolatedWslConpty } from './wslConptyProxy.js';
 import { refreshWindowsEnvironment } from './windowsPathEnvironment.js';
+import { PROXY_ENV_KEYS, stripTerminalProxyEnvironment } from './proxyEnvironment';
 import { readWindowsDesktopVersion } from './windowsDesktopVersion.js';
 
 // 终端日志总开关（主进程）。默认关闭，由统一调试配置控制，也可通过 IPC 置位。
@@ -210,47 +211,6 @@ function mergeExtraEnv(base: Record<string, string>, extra?: Record<string, stri
       }
     }
     next[k] = v;
-  }
-  return next;
-}
-
-const TERMINAL_PROXY_ENV_KEYS = [
-  "CODEXFLOW_PROXY",
-  "HTTP_PROXY",
-  "HTTPS_PROXY",
-  "ALL_PROXY",
-  "http_proxy",
-  "https_proxy",
-  "all_proxy",
-  "npm_config_proxy",
-  "npm_config_https_proxy",
-  "npm_config_noproxy",
-  "GIT_HTTP_PROXY",
-  "GIT_HTTPS_PROXY",
-  "GIT_PROXY_COMMAND",
-  "NO_PROXY",
-  "no_proxy",
-] as const;
-
-/**
- * 清理终端环境中的代理变量，并让常见网络库默认绕过所有地址。
- * @param env - 即将传给 PTY 的环境变量
- */
-export function stripTerminalProxyEnvironment(env: Record<string, string>): Record<string, string> {
-  const next = { ...env };
-  for (const key of TERMINAL_PROXY_ENV_KEYS) delete next[key];
-  next.NO_PROXY = "*";
-  next.no_proxy = "*";
-  if (typeof next.WSLENV === "string") {
-    const blocked = new Set(TERMINAL_PROXY_ENV_KEYS.map((key) => key.toLowerCase()));
-    next.WSLENV = next.WSLENV
-      .split(":")
-      .filter((item) => {
-        const base = String(item || "").split("/")[0].trim().toLowerCase();
-        return base && !blocked.has(base);
-      })
-      .join(":");
-    if (!next.WSLENV) delete next.WSLENV;
   }
   return next;
 }
@@ -727,13 +687,12 @@ export class PTYManager {
         }
       }
       if (os.platform() === 'win32') {
-        const blockedProxyKeys = new Set(TERMINAL_PROXY_ENV_KEYS.map((key) => key.toLowerCase()));
         const keys = [
           ...Object.keys(opts.env || {}).map(key => key === "CFCTL" ? "CFCTL/p" : key),
           ...capabilityEnvKeys,
         ].map((key) => String(key || "").trim())
           .filter(Boolean)
-          .filter((key) => terminalProxyEnabled || !blockedProxyKeys.has(key.toLowerCase()));
+          .filter((key) => terminalProxyEnabled || !PROXY_ENV_KEYS.has(key.toLowerCase()));
         if (keys.length > 0) env.WSLENV = appendWslEnv(env.WSLENV, keys);
       }
       selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);

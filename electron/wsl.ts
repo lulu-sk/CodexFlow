@@ -30,6 +30,13 @@ function decodeBuffer(buf: Buffer): string {
   }
 }
 
+/** 发行版列表可能以 UTF-16LE 输出，先解码再按名称匹配版本。 */
+function decodeDistroList(stdout: Buffer): string {
+  const encoding = stdout.includes(0) || (stdout[0] === 0xff && stdout[1] === 0xfe) ? 'utf16le' : 'utf8';
+  return stdout.toString(encoding).replace(/^\uFEFF/, '');
+}
+
+/** 只去掉默认发行版标记，名称与注册表保持一致。 */
 function parseListDistrosOutput(raw: string): DistroInfo[] {
   const lines = raw.split(/\r?\n/).slice(1).filter(Boolean);
   const result: DistroInfo[] = [];
@@ -42,9 +49,7 @@ function parseListDistrosOutput(raw: string): DistroInfo[] {
     if (parts.length === 0) continue;
     const rawName = parts[0] || '';
     const isDefault = rawName.trim().startsWith('*');
-    // 去掉标识默认的 '*' 以及行尾可能的数字标注，移除奇怪不可见符号
-    const nameStripped = rawName.replace(/^\*\s*/, '').replace(/\s+\d+$/, '');
-    const name = nameStripped.replace(/[^\x20-\x7E\u4E00-\u9FFF\-_.]/g, '').trim();
+    const name = rawName.replace(/^\*\s*/, '').trim();
     if (!name) continue;
     result.push({
       name,
@@ -63,8 +68,7 @@ export function listDistros(): DistroInfo[] {
   if (os.platform() !== 'win32') return [];
   try {
     const outBuf = execFileSync('wsl.exe', ['-l', '-v'], { windowsHide: true, timeout: DEFAULT_WSL_EXEC_TIMEOUT_MS, maxBuffer: DEFAULT_WSL_EXEC_MAX_BUFFER });
-    const out = decodeBuffer(Buffer.isBuffer(outBuf) ? outBuf : Buffer.from(String(outBuf)));
-    return parseListDistrosOutput(out);
+    return parseListDistrosOutput(decodeDistroList(outBuf));
   } catch (e) {
     return [];
   }
@@ -124,9 +128,8 @@ function isWslListUnavailable(error: unknown): boolean {
 export async function listDistrosAsync(onFailure?: WslProbeFailure): Promise<DistroInfo[]> {
   if (os.platform() !== 'win32') return [];
   try {
-    const { stdout } = await execFilePromise('wsl.exe', ['-l', '-v']);
-    const out = decodeBuffer(stdout);
-    return parseListDistrosOutput(out);
+    const { stdout } = await execFilePromise('wsl.exe', ['-l', '-v'], { encoding: 'buffer' });
+    return parseListDistrosOutput(decodeDistroList(stdout));
   } catch (e) {
     if (onFailure && !isWslListUnavailable(e)) onFailure(e);
     return [];
@@ -140,19 +143,39 @@ export async function listRegisteredWslDistrosAsync(): Promise<string[]> {
     const { stdout } = await execFilePromise('reg.exe', [
       'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s', '/v', 'DistributionName', '/z',
     ]);
-    return stdout.toString('utf8').split(/\r?\n/).flatMap((line) => {
+    const names = stdout.toString('utf8').split(/\r?\n/).flatMap((line) => {
       const name = /^\s*DistributionName\s+REG_SZ\s+\(1\)\s+(.+?)\s*$/.exec(line)?.[1];
       return name ? [name] : [];
     });
-  } catch { return []; }
+    // 常见英文名称直接返回，系统代码页可能替换或损坏其他字符。
+    if (names.length && names.every(name => !/[^\x20-\x7e]|\?/.test(name))) return names;
+  } catch (error) {
+    const failure = error as { code?: number; killed?: boolean };
+    if (failure.code !== 1 || failure.killed) throw error;
+  }
+  // reg 退出码 1 无法区分注册项缺失和拒绝访问，用只读注册表接口确认。
+  const shell = path.join(process.env.SystemRoot || "C:\\Windows", "System32", "WindowsPowerShell", "v1.0", "powershell.exe");
+  const script = [
+    "$ErrorActionPreference='Stop'",
+    "[Console]::OutputEncoding=[Text.UTF8Encoding]::new()",
+    "$root=[Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Software\\Microsoft\\Windows\\CurrentVersion\\Lxss')",
+    "if ($root) { foreach ($name in $root.GetSubKeyNames()) {",
+    "  $entry=$root.OpenSubKey($name)",
+    "  if ($entry) { [Console]::WriteLine([string]$entry.GetValue('DistributionName')) }",
+    "} }",
+    "[Console]::WriteLine('cf:end')",
+  ].join("\n");
+  const { stdout } = await execFilePromise(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
+  const names = stdout.toString("utf8").trim().split(/\r?\n/);
+  if (names.pop() !== "cf:end") throw new Error("probe");
+  return names.filter(Boolean);
 }
 
 /** 检查已经运行的发行版，避免一次会话启动唤醒其他发行版。 */
 export async function isWslDistroRunningAsync(distro: string): Promise<boolean> {
   try {
     const { stdout } = await execFilePromise('wsl.exe', ['--list', '--running', '--quiet'], { encoding: 'buffer' });
-    const encoding = stdout.includes(0) || (stdout[0] === 0xff && stdout[1] === 0xfe) ? 'utf16le' : 'utf8';
-    return stdout.toString(encoding).replace(/^\uFEFF/, '').split(/\r?\n/)
+    return decodeDistroList(stdout).split(/\r?\n/)
       .some((name) => name.trim().toLowerCase() === distro.toLowerCase());
   } catch { return false; }
 }

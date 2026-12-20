@@ -903,6 +903,14 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , providers: {
+    inspectInstall: (distro: string) => ipcRenderer.invoke("providers.inspectInstall", distro),
+    install: (request: import("./providers/installPlan").InstallRequest) => ipcRenderer.invoke("providers.install", request),
+    cancelInstall: () => ipcRenderer.invoke("providers.cancelInstall"),
+    onInstallProgress(callback: (progress: import("./providers/installPlan").InstallProgress) => void) {
+      const listener = (_: unknown, progress: import("./providers/installPlan").InstallProgress) => callback(progress);
+      ipcRenderer.on("providers:installProgress", listener);
+      return () => ipcRenderer.removeListener("providers:installProgress", listener);
+    },
     /** 按终端编号读取最近的原生命令结果。 */
     modelReceipt: (id: string) => ipcRenderer.invoke("providers.modelReceipt", id),
     /** 查询内置引擎的模型和推理档位。 */
