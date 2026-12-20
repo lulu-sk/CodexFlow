@@ -5,7 +5,7 @@ import { showNotice } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { FolderGit2, GitBranch, FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
+import { FolderGit2, FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
 import { copyTextCrossPlatform, readClipboardFiles, readPromptClipboard, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import type { PathReference } from "@/lib/renderer-draft-recovery";
@@ -1680,7 +1680,7 @@ export default function PathChipsInput({
                     <img {...imageProps} className="h-3.5 w-3.5 rounded object-cover" />
                   </button>
                 ) : referenceKind === "worktree" ? (
-                  <GitBranch className="h-3.5 w-3.5 shrink-0 opacity-90" />
+                  <FolderOpenDot className="h-3.5 w-3.5 shrink-0 opacity-90" />
                 ) : referenceKind === "project" ? (
                   <FolderGit2 className="h-3.5 w-3.5 shrink-0 opacity-90" />
                 ) : reference?.kind === "history" && display?.iconSrc ? (

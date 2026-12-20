@@ -460,7 +460,7 @@ describe("PathChipsInput（复制名称按钮）", () => {
     expect(project.chipKind).toBe("file");
     cleanup = await renderPathChipsInput(chips, { runEnv: "wsl", getReferenceDisplay: ref =>
       ref.id === "branch" ? { kind: "worktree", label: "界面调优" } : { label: "" } });
-    expect(document.querySelector(".lucide-git-branch")?.parentElement?.title).toBe("界面调优\n/examples/branch");
+    expect(document.querySelector(".lucide-folder-open-dot")?.parentElement?.title).toBe("界面调优\n/examples/branch");
     expect(document.querySelector(".lucide-folder-git2")?.parentElement?.title).toBe("示例工程\n/examples/demo.png");
     expect(document.querySelectorAll('button[aria-label="common:files.copyFolderName"]')).toHaveLength(2);
   });
