@@ -105,6 +105,7 @@
   "feedback": "Feedback",
   "toInput": "Capture to input",
   "toFeedback": "Report with screenshot",
+  "convertToFeedback": "Use this screenshot in feedback",
   "pinClip": "Pin clipboard image",
   "pinHelp": "Show the clipboard image in a floating window.",
   "changeKey": "Edit screenshot shortcut…",

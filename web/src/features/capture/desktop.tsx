@@ -57,7 +57,8 @@ async function restore(edit: string, bitmap: Capture["shot"]["bitmap"]): Promise
 }
 
 /** 在独立窗口内切换整屏底图，当前截图和未提交的修改均可返回。 */
-function Desktop({ initial,copyOnly,count,pointer,settings }: { initial: Capture; copyOnly?: boolean; count: number; pointer?: DesktopFrame["pointer"]; settings: DesktopLayout["settings"] }) {
+function Desktop({ initial,layout,count,pointer }: { initial: Capture; layout: DesktopLayout; count: number; pointer?: DesktopFrame["pointer"] }) {
+  const { settings, copyOnly } = layout;
   const keepHistory = settings.historyLimit > 0;
   const bridge = window.desktopCapture!;
   const [page,setPage] = useState({ index:0, value:initial, selected:false });
@@ -65,14 +66,25 @@ function Desktop({ initial,copyOnly,count,pointer,settings }: { initial: Capture
   const [available,setAvailable] = useState(count);
   useLayoutEffect(() => { void bridge.ready(); }, []);
   /** 只把最终选区和可安全隐藏标注的底图送到贴图窗口。 */
-  async function finish(state: Capture, blob?: Blob, pin=false, translated=false) {
+  async function finish(state: Capture, blob?: Blob, target: "insert" | "feedback" | "pin" = "insert", translated=false) {
     // 长图回看时恢复开始滚动前的整屏画面及原选区。
     const scroll = state.shot.scrollSource;
     const source = scroll?.capture ?? state;
     const edit = keepHistory && source.shot.desktop ? snapshot(source) : undefined;
     if (!blob) return bridge.finish({ edit,index:page.index });
-    const result: NonNullable<DesktopResult> = { png:new Uint8Array(await blob.arrayBuffer()),pin };
-    if (pin && source.shot.origin) {
+    const result: NonNullable<DesktopResult> = { png:new Uint8Array(await blob.arrayBuffer()), pin:target === "pin" };
+    if (target === "feedback") {
+      // 只传选区内的面板位置。手动遮挡已经合成，对照译图的布局不能沿用原坐标。
+      const { rect } = state;
+      const { w,h,pad } = dimensions(state);
+      const sx = w/rect.w, sy = h/rect.h;
+      result.feedback = translated ? [] : state.shot.units.flatMap(({ id, group, blank, box }) => {
+        const r = intersect(box, rect);
+        if (!r || group === "detected") return [];
+        return [{ id, group, blank, box:{ x:pad+(r.x-rect.x)*sx, y:pad+(r.y-rect.y)*sy, w:r.w*sx, h:r.h*sy } }];
+      });
+    }
+    if (result.pin && source.shot.origin) {
       const { rect } = source;
       const origin = source.shot.origin;
       const { sx,sy } = dimensions(source);
@@ -113,7 +125,8 @@ function Desktop({ initial,copyOnly,count,pointer,settings }: { initial: Capture
     onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
       await bridge.clearHistory(); edits.current.clear(); setAvailable(0);
     } : undefined}
-    onPin={(blob,state,translated) => finish(state,blob,true,translated)} onConfirm={finish} />;
+    onFeedback={layout.standalone ? undefined : (state,blob,translated) => finish(state,blob,"feedback",translated)}
+    onPin={(blob,state,translated) => finish(state,blob,"pin",translated)} onConfirm={finish} />;
 }
 
 /** 使用隔离脚本已经画好的冻结帧，避免跨上下文再复制整屏像素。 */
@@ -156,6 +169,9 @@ export async function showDesktop(root: Root) {
       const dx = owner.w / layout.full.w, dy = owner.h / layout.full.h;
       return project({ x: owner.x + r.x*dx, y: owner.y + r.y*dy, w: r.w*dx, h: r.h*dy });
     }
+    // 让弹窗也能单击选中，底下面板的隐私遮挡不能盖住报错。
+    const dialog = layout.dialog && panel(layout.dialog);
+    if (dialog) occluders.push(dialog);
     const units = layout.units.flatMap(unit => {
       const box = panel(unit.box);
       if (!box) return [];
@@ -175,7 +191,7 @@ export async function showDesktop(root: Root) {
     });
     const shot = { bitmap, units, full, desktop: true, monitors, origin: area,
       regions: [...occluders, ...(layout.regions ?? []).map(panel), ...regions.slice(front).map(project), ...monitors].filter((r): r is Box => !!r) };
-    root.render(<Desktop count={count} settings={layout.settings} copyOnly={layout.copyOnly} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
+    root.render(<Desktop count={count} layout={layout} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
       initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);
   } catch {

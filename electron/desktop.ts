@@ -3,18 +3,20 @@ import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { DEFAULT_CAPTURE, type CaptureSettings } from "./captureSettings";
+import { DEFAULT_CAPTURE, groups, type CaptureSettings } from "./captureSettings";
 
 export type Box = { x: number; y: number; w: number; h: number };
 export type DesktopLayout = {
   full: Box;
   regions?: Box[];
+  dialog?: Box;
   copyOnly?: boolean;
+  standalone?: boolean;
   units: Array<{ id: string; box: Box; group: import("./captureSettings").Group; blank?: boolean }>;
   settings: CaptureSettings;
 };
 export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
-export type DesktopResult = { png: Uint8Array; pin: boolean; bounds?: Box; original?: Uint8Array } | null;
+export type DesktopResult = { png: Uint8Array; pin: boolean; feedback?: DesktopLayout["units"]; bounds?: Box; original?: Uint8Array } | null;
 type Snapshot = { id:string; frame: DesktopFrame; chunks: Buffer[]; edit: string; bytes: number };
 const histories = new WeakMap<BrowserWindow, Snapshot[]>();
 const HISTORY_BYTES = 96 * 1024 * 1024;
@@ -503,14 +505,28 @@ export function isEditor(sender: Electron.WebContents) {
   return isPin(sender) || (!!overlay && !overlay.isDestroyed() && overlay.webContents === sender);
 }
 
+/** 反馈只接收成图范围内的分区，重新生成标识，不把编辑器的附加数据交给主窗口。 */
+function feedbackPanels(value: unknown, png: Buffer): DesktopLayout["units"] {
+  if (!Array.isArray(value) || value.length > 10000) throw Error("feedback");
+  const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+  return value.map(({ group, box, blank }, index) => {
+    const { x,y,w,h } = box;
+    if (!groups.includes(group) || ![x,y,w,h].every(Number.isFinite) || x<0 || y<0 || w<=0 || h<=0 ||
+      x+w>width+1 || y+h>height+1) throw Error("feedback");
+    return { id:group+":"+index, group, box:{ x,y,w,h }, blank:blank === true };
+  });
+}
+
 /** 只允许发起截图的窗口接收最终成图；窗口关闭、崩溃或换屏立即释放原图。 */
 export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, validate: (png: Uint8Array) => Buffer,
   words: Parameters<typeof openPin>[2]): Promise<DesktopResult> {
   if (overlay || owner.isDestroyed()) throw Error("busy");
-  if (!owner.isVisible() || owner.isMinimized()) layout = { ...layout, units: [], regions: [] };
+  if (!owner.isVisible() || owner.isMinimized()) layout = { ...layout, units: [], regions: [], dialog: undefined };
   if (standby && standby.owner !== owner) standby.win.destroy();
   // 连续截图来不及预热时，先启动采集，贴图窗口可在选区就绪后再准备。
-  const { win, loaded, child } = standby ?? createSurface(owner);
+  const { win, loaded, child, close: closeSurface } = standby ?? createSurface(owner);
+  // 主界面自愈刷新时，保留不依赖该页面的独立选区。
+  if (layout.standalone) owner.webContents.off("did-start-loading", closeSurface);
   standby = undefined;
   overlay = win;
   let result: DesktopResult = null;
@@ -619,7 +635,14 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
               await openPin(owner,png,words,bounds,original,id);
               if (win.isDestroyed()) return;
               win.hide();
-            } else result = { png:value.png,pin:false };
+            } else if (value.feedback !== undefined) {
+              if (layout.standalone || owner.isDestroyed()) throw Error("feedback");
+              const feedback = feedbackPanels(value.feedback, png);
+              // 从其他应用截图转反馈时，草稿所在窗口可能仍在后台。
+              if (owner.isMinimized()) owner.restore();
+              owner.show();
+              result = { png:value.png, pin:false, feedback };
+            } else result = { png:value.png, pin:false };
           }
           remember(value?.edit,value?.index ?? 0,id);
           close();

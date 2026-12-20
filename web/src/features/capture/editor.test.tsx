@@ -4,10 +4,82 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { Editor } from "./editor";
+import { showDesktop } from "./desktop";
+import Session from "./session";
 import * as captureImage from "./image";
 import { defaultPrivacy } from "./privacy";
 
-vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
+
+it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入、不自动发送", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const full = { x:0, y:0, w:640, h:480 };
+  const settings = { ...DEFAULT_CAPTURE, historyLimit: 0 as const };
+  const canvas = Object.assign(document.createElement("canvas"), { id:"desktop-freeze", width:640, height:480 });
+  document.body.append(canvas);
+  const finish = vi.fn(), submit = vi.fn(), frame = vi.fn(), selectWords = vi.fn().mockResolvedValue([]);
+  const bytes = Uint8Array.of(1,2,3);
+  const blob = Object.assign(new Blob(), { arrayBuffer: async () => bytes.buffer });
+  vi.stubGlobal("desktopCapture", { ready:vi.fn(), finish, init: async () => ({
+    area:full, owner:full, regions:[], displays:[full], front:0, pixels:[], count:0,
+    layout:{ full, units:[{ id:"terminal:0", group:"terminal", box:full }], settings, copyOnly:true,
+      dialog:{ x:0, y:0, w:640, h:240 } },
+  }) });
+  vi.stubGlobal("host", { capture:{ submit, frame, selectWords, translationLocales:async () => ["en"], info:async () => ({ enabled:true }) } });
+  vi.stubGlobal("ImageData", class {});
+  const bitmap = { width:640, height:480, close:vi.fn() } as unknown as ImageBitmap;
+  vi.stubGlobal("createImageBitmap", async () => bitmap);
+  const encode = vi.spyOn(captureImage, "encode").mockResolvedValue(blob);
+  vi.spyOn(captureImage, "decode").mockResolvedValue(bitmap);
+  vi.spyOn(captureImage, "compose").mockReturnValue({ transferToImageBitmap:vi.fn() } as unknown as OffscreenCanvas);
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({ transferFromImageBitmap:vi.fn(), clearRect:vi.fn(), drawImage:vi.fn() } as unknown as CanvasRenderingContext2D);
+  // jsdom 没有实现原生弹窗的打开和关闭。
+  const dialog = HTMLDialogElement.prototype;
+  dialog.showModal = function () { this.open = true; };
+  dialog.close = function () { this.open = false; };
+  /** 只派发编辑器收到的组合键。 */
+  const press = (key:string, options:KeyboardEventInit = {}) => act(async () => {
+    window.dispatchEvent(new KeyboardEvent("keydown", { key, ctrlKey:true, ...options }));
+  });
+  try {
+    await act(async () => showDesktop(root));
+    await press("q");
+    await press("a");
+    await press("q", { repeat:true });
+    await press("q", { shiftKey:true });
+    await press("q", { isComposing:true });
+    expect(encode).not.toHaveBeenCalled();
+    expect(host.querySelector('[title*="Ctrl+Q"]')).toBeTruthy();
+    await press("q");
+    expect(selectWords).toHaveBeenCalledWith(bytes);
+    expect(host.querySelector("[data-translation-view]")).toBeTruthy();
+    await press("Escape", { ctrlKey:false });
+    await act(async () => host.querySelector<HTMLButtonElement>('[aria-label="feedback"]')!.click());
+    const panel = expect.objectContaining({ group:"terminal", box:{ x:0, y:240, w:640, h:240 } });
+    expect(finish).toHaveBeenCalledWith(expect.objectContaining({ feedback:[panel], pin:false, png:bytes }));
+    const desktop = vi.fn().mockResolvedValue(finish.mock.calls[0][0]);
+    const close = vi.fn();
+    await act(async () => root.render(<Session request={{ mode:"input", desktop, focus:null, waitForMenu:false }}
+      settings={settings} current={() => undefined} close={close} onPin={vi.fn()} />));
+    expect(desktop).toHaveBeenCalledOnce();
+    expect(host.querySelector("dialog[data-feedback][open] canvas")).toBeTruthy();
+    expect(captureImage.compose).toHaveBeenCalledWith(expect.objectContaining({
+      privacy:defaultPrivacy("feedback",settings), shot:expect.objectContaining({ units:[panel] }),
+    }));
+    expect(frame).not.toHaveBeenCalled();
+    expect(close).not.toHaveBeenCalled();
+    expect(submit).not.toHaveBeenCalled();
+  } finally {
+    act(() => root.unmount());
+    Reflect.deleteProperty(dialog, "showModal");
+    Reflect.deleteProperty(dialog, "close");
+    canvas.remove();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([
   [undefined, false, false, 1, 1],
