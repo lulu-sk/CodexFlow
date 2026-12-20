@@ -117,7 +117,8 @@ import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction }
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
-import { agentPromptReady, modelResponseChecks, sendNativeModelCommand } from "@/lib/providers/model-terminal";
+import { isSessionCommand } from "@/lib/providers/input-actions";
+import { agentPromptReady, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
 import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
@@ -15927,7 +15928,8 @@ export default function CodexFlowManagerUI() {
             const isInputClosing = !!inputFullscreenClosingTabs[tab.id];
             const showFullscreenInput = isInputFullscreen || isInputClosing;
             const fullscreenState = isInputClosing ? "closing" : "open";
-            const inputPlaceholder = `${t("terminal:inputPlaceholder")} ${t(`terminal:inputSendHint.${messageSendShortcut}`)}`;
+            const placeholder = isBuiltInSessionProviderId(tab.providerId) ? t("terminal:inputTools.placeholder") : t("terminal:inputPlaceholder");
+            const inputPlaceholder = `${placeholder} ${t(`terminal:inputSendHint.${messageSendShortcut}`)}`;
             const sendLabel = t('terminal:send') as string;
             const scheduleButton = (
               <Button variant="secondary" size="icon" aria-label={t("terminal:schedule.title")} title={t("terminal:schedule.title")} disabled={!(draftByTab[tab.id] || "").trim() && !(chipsByTab[tab.id] || []).length || !ptyByTab[tab.id]} onClick={() => openScheduleDialog(tab.id)} className="h-8 w-8 rounded-full shadow-sm">
@@ -15943,6 +15945,58 @@ export default function CodexFlowManagerUI() {
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
             const tabExecEnv = getTabExecEnv(tab.id, tab.providerId);
+            /** 菜单显示和执行时使用相同的终端范围。 */
+            const screenForCommand = () => tm.readTerminalCursorTextSnapshot(tab.id, {
+              physicalLines: true,
+              linesBefore: tab.providerId === "antigravity" || tab.providerId === "gemini" ? 32 : tab.providerId === "claude" ? 3 : 16,
+              linesAfter: tab.providerId === "antigravity" ? 24 : 6,
+            });
+            /** 只显示当前活动会话已完成解析的模式。 */
+            const readPlan = () => isBuiltInSessionProviderId(tab.providerId) && activeTabIdRef.current === tab.id
+              && !pendingCommandSendByTabRef.current.has(tab.id) && !tm.hasPendingTerminalOutput(tab.id)
+              ? readPlanMode(screenForCommand(), tab.providerId) : undefined;
+            /** 复用模型菜单的会话锁和终端输入保护。 */
+            async function sendNative(command: string, target?: Parameters<React.ComponentProps<typeof ModelPicker>["send"]>[1], from?: ReturnType<typeof readPlanMode>) {
+              const id = tab.id;
+              const pid = ptyByTab[id];
+              const provider = tab.providerId;
+              if (!isBuiltInSessionProviderId(provider) || !pid || pendingCommandSendByTabRef.current.has(id)) return false;
+              let revision: number | undefined;
+              let interrupted = false;
+              const stopWatching = tm.watchTerminalInput(id, () => { interrupted = true; });
+              /** 每步核对活动终端，避免异步按键落到其他会话。 */
+              const read = () => {
+                if (interrupted || ptyByTabRef.current[id] !== pid || !tm.isPtyBound(id, pid)
+                  || agentTurnTimerByTabRef.current[id]?.status === "working") return null;
+                // 已输入一半时仅等待原标签重新激活，不能向后台发送剩余按键。
+                if (activeTabIdRef.current !== id) return from || revision === undefined ? null : undefined;
+                const status = provider === "codex" ? codexProgramByTabRef.current[id] : tm.readTerminalProgramStatus(id);
+                if (status?.state === "working" || status?.state === "blocked") return null;
+                const version = tm.getTerminalScreenRevision(id);
+                // 首次必须等积压清空。长历史还在滚动时，后续只核对新解析出的完整命令和菜单。
+                if (tm.isPtyResizeReplayWindowActive(id) || (version !== undefined && version === revision)
+                  || ((revision === undefined || !stopWatching) && tm.hasPendingTerminalOutput(id))) return undefined;
+                revision = version;
+                return screenForCommand();
+              };
+              pendingCommandSendByTabRef.current.add(id);
+              try {
+                const warning = from === "plan" && provider === "grok" ? "planGrokWarning"
+                  : from === "plan" && provider === "claude" ? "planExitWarning"
+                  : (from === "normal" || from === "edits") && provider === "antigravity" ? "planEnterWarning" : undefined;
+                if (warning && !await confirmAction({ title: t("terminal:inputTools.plan"), message: t(`terminal:inputTools.${warning}`), confirmLabel: t("common:continue") })) return false;
+                const sent = await sendNativeModelCommand(provider, command, read, data => {
+                  modelInputRevision.current.set(pid, revision);
+                  window.host.pty.write(pid, data);
+                }, target, from);
+                // 会话菜单回车后仍可能占用终端，等发送入口重新读到空输入框再放行。
+                if (sent && (from || !isSessionCommand(provider, command))) modelInputRevision.current.delete(pid);
+                return sent;
+              } finally {
+                stopWatching?.();
+                pendingCommandSendByTabRef.current.delete(id);
+              }
+            }
             const picker = activeTabId === tab.id && selectedProject && isBuiltInSessionProviderId(tab.providerId)
               && canChooseModel(tab.providerId, buildProviderBaseStartupCmd(tab.providerId)) && ptyByTab[tab.id] ? (
               <ModelPicker key={ptyByTab[tab.id]} sessions={modelSessions.current} ptyId={ptyByTab[tab.id]} providerId={tab.providerId} projectId={selectedProject.id}
@@ -15954,46 +16008,7 @@ export default function CodexFlowManagerUI() {
                   linesBefore: tab.providerId === "claude" ? 96 : 16,
                   maxChars: tab.providerId === "claude" ? 24000 : 4096,
                 })?.text || ""}
-                send={async (command, target) => {
-                  const id = tab.id;
-                  const pid = ptyByTab[id];
-                  const provider = tab.providerId;
-                  if (!isBuiltInSessionProviderId(provider) || !pid || pendingCommandSendByTabRef.current.has(id)) return false;
-                  let revision: number | undefined;
-                  let interrupted = false;
-                  const stopWatching = tm.watchTerminalInput(id, () => { interrupted = true; });
-                  /** 每步核对活动终端，避免异步按键落到其他会话。 */
-                  const read = () => {
-                    if (interrupted || ptyByTabRef.current[id] !== pid
-                      || agentTurnTimerByTabRef.current[id]?.status === "working") return null;
-                    // 已输入一半时仅等待原标签重新激活，不能向后台发送剩余按键。
-                    if (activeTabIdRef.current !== id) return revision === undefined ? null : undefined;
-                    const status = provider === "codex" ? codexProgramByTabRef.current[id] : tm.readTerminalProgramStatus(id);
-                    if (status?.state === "working" || status?.state === "blocked") return null;
-                    const version = tm.getTerminalScreenRevision(id);
-                    // 首次必须等积压清空。长历史还在滚动时，后续只核对新解析出的完整命令和菜单。
-                    if ((version !== undefined && version === revision)
-                      || ((revision === undefined || !stopWatching) && tm.hasPendingTerminalOutput(id))) return undefined;
-                    revision = version;
-                    return tm.readTerminalCursorTextSnapshot(id, {
-                      physicalLines: true,
-                      linesBefore: provider === "antigravity" || provider === "gemini" ? 32 : provider === "claude" ? 3 : 16,
-                      linesAfter: provider === "antigravity" ? 24 : 6,
-                    });
-                  };
-                  pendingCommandSendByTabRef.current.add(id);
-                  try {
-                    const sent = await sendNativeModelCommand(provider, command, read, data => {
-                      modelInputRevision.current.set(pid, revision);
-                      window.host.pty.write(pid, data);
-                    }, target);
-                    if (sent) modelInputRevision.current.delete(pid);
-                    return sent;
-                  } finally {
-                    stopWatching?.();
-                    pendingCommandSendByTabRef.current.delete(id);
-                  }
-                }}
+                send={sendNative}
               />
             ) : null;
 
@@ -16041,6 +16056,8 @@ export default function CodexFlowManagerUI() {
                               history={getInputHistory(tab.id)}
                               getReferenceDisplay={getReferenceDisplay}
                               placeholder={inputPlaceholder}
+                              readPlan={readPlan} onSessionCommand={(command, from) => sendNative(command, undefined, from)}
+                              sessionBusy={!ptyByTab[tab.id] || agentTurnTimerByTab[tab.id]?.status === "working"}
                               chips={chipsByTab[tab.id] || []}
                               onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
                               draft={draftByTab[tab.id] || ""}
@@ -16109,6 +16126,8 @@ export default function CodexFlowManagerUI() {
                         history={getInputHistory(tab.id)}
                         getReferenceDisplay={getReferenceDisplay}
                         placeholder={inputPlaceholder}
+                        readPlan={readPlan} onSessionCommand={(command, from) => sendNative(command, undefined, from)}
+                        sessionBusy={!ptyByTab[tab.id] || agentTurnTimerByTab[tab.id]?.status === "working"}
                         chips={chipsByTab[tab.id] || []}
                         onChipsChange={(next) => setChipsByTab((m) => ({ ...m, [tab.id]: next }))}
                         draft={draftByTab[tab.id] || ""}

@@ -41,6 +41,34 @@ internal static class DesktopCapture {
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int key, out Bounds rect, int size);
   [DllImport("dwmapi.dll")] static extern int DwmGetWindowAttribute(IntPtr window, int key, out int value, int size);
 
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
+  [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder text, int length);
+
+  // 仅在用户打开应用选择器时枚举窗口，不捕获画面。
+  static void ListApplications() {
+    var items = new List<object>();
+    EnumWindows(delegate(IntPtr window, IntPtr data) {
+      int pid, hidden;
+      var title = new System.Text.StringBuilder(512);
+      if (!IsWindowVisible(window) || DwmGetWindowAttribute(window, 14, out hidden, 4) == 0 && hidden != 0 ||
+          GetWindowText(window, title, title.Capacity) == 0 || GetWindowThreadProcessId(window, out pid) == 0) return true;
+      var kind = new System.Text.StringBuilder(256);
+      GetClassName(window, kind, kind.Capacity);
+      if (kind.ToString() == "Progman") return true;
+      try {
+        using (var proc = System.Diagnostics.Process.GetProcessById(pid)) {
+          string path = "";
+          try { path = proc.MainModule.FileName; } catch (System.ComponentModel.Win32Exception) {}
+          items.Add(new { title = title.ToString(), handle = window.ToString(), className = kind.ToString(), pid,
+            app = path.Length > 0 ? Path.GetFileName(path) : proc.ProcessName + ".exe", path });
+        }
+      } catch (ArgumentException) {} catch (InvalidOperationException) {}
+      return true;
+    }, IntPtr.Zero);
+    using (var writer = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)))
+      writer.Write(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(items));
+  }
+
   // 固定四个整数，避免把任何窗口标题或进程信息带到渲染层。
   static void WriteRect(BinaryWriter output, Rectangle rect) {
     output.Write(rect.X);
@@ -103,6 +131,7 @@ internal static class DesktopCapture {
   // 由主进程传入本应用的窗口句柄；滚动模式只抓用户指定的矩形。
   static int Main(string[] args) {
     try {
+      if (args.Length == 1 && args[0] == "applications") { ListApplications(); return 0; }
       if (args.Length == 1 && args[0] == "ocr") return DesktopOcr.Run();
       SetThreadDpiAwarenessContext(new IntPtr(-4));
       // 混合缩放跨屏时 Electron 会再次换算尺寸。窗口换屏后再按物理像素定位。

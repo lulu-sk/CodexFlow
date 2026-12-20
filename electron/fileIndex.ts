@@ -284,6 +284,7 @@ function ensureRuleCandidates(entry: MemEntry): Array<{ rel: string; groupKey: A
   for (const f of entry.files || []) {
     const rel = String(f || "");
     if (!rel) continue;
+    if (/(?:^|\/)(?:AGENTS(?:\.override)?|CLAUDE|GEMINI)\.md$/i.test(rel)) dynamic.push(rel);
     if (rel === ".cursor/index.mdc") { hasPinned = true; continue; }
     if (rel === ".cursorrules") { hasLegacy = true; continue; }
     if (rel.startsWith(".cursor/rules/") && rel.endsWith(".mdc")) dynamic.push(rel);
@@ -322,20 +323,20 @@ function scoreRuleRel(rel: string, query: string): number {
  *
  * @param args.root - 项目根（Windows/UNC）
  * @param args.query - 查询串（不含 '@'，允许包含 '\\'）
- * @param args.scope - 搜索范围：all/files/rule
+ * @param args.scope - 搜索范围：all/files/dirs/rule
  * @param args.limit - 返回上限（默认 30，最大 50）
  * @param args.excludes - 额外排除规则（可选）
  */
 export async function searchAt(args: {
   root: string;
   query: string;
-  scope?: "all" | "files" | "rule";
+  scope?: "all" | "files" | "dirs" | "rule";
   limit?: number;
   excludes?: string[];
 }): Promise<{ items: AtSearchWireItem[]; total?: number; updatedAt?: number }> {
   const root = String(args?.root || "").trim();
   if (!root) return { items: [], total: 0, updatedAt: Date.now() };
-  const scope = (args?.scope === "files" || args?.scope === "rule") ? args.scope : "all";
+  const scope = (args?.scope === "files" || args?.scope === "dirs" || args?.scope === "rule") ? args.scope : "all";
   // 中文说明：limit 允许为 0；仅在传入非法值（NaN/Infinity）时回退到默认值 30。
   const rawLimit = Number(args?.limit ?? 30);
   const limit = Number.isFinite(rawLimit)
@@ -354,7 +355,7 @@ export async function searchAt(args: {
   // files：目录 + 文件
   if (scope !== "rule" && limit > 0) {
     const ranked: RankedRel[] = searchFileIndexCandidates({
-      files: hit.files || [],
+      files: scope === "dirs" ? [] : hit.files || [],
       dirs: hit.dirs || [],
       query,
       limit,
@@ -365,7 +366,7 @@ export async function searchAt(args: {
   }
 
   // rule：只返回规则文件（数量很少）
-  if (scope !== "files" && out.length < limit) {
+  if ((scope === "all" || scope === "rule") && out.length < limit) {
     const rules = ensureRuleCandidates(hit);
     const remaining = Math.max(0, limit - out.length);
     if (remaining <= 0) return { items: out, total, updatedAt: hit.updatedAt };

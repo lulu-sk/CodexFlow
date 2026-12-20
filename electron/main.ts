@@ -4,6 +4,7 @@
 import { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, screen, session, nativeTheme, nativeImage, powerMonitor } from 'electron';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
+import { listInputSkills, listInputWindows } from "./inputTools";
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -106,7 +107,7 @@ import wsl from "./wsl";
 import fileIndex from "./fileIndex";
 import images from "./images";
 import { checkImage, registerCapture } from "./feedback/client";
-import { setDesktopHistory } from "./desktop";
+import { desktopHelper, setDesktopHistory } from "./desktop";
 import { cleanupPreviousImages } from "./draftImages";
 import { historyImageTransport, isHistoryImageReference } from "./history-image-transport";
 import { normalizePathOpenCandidate } from "./pathOpen";
@@ -3949,7 +3950,7 @@ ipcMain.handle('fileIndex.candidates', async (_e, { root }: { root: string }) =>
 });
 
 // @ 搜索：主进程侧只返回 topN，避免把全量候选传到渲染进程导致卡顿/崩溃
-ipcMain.handle('fileIndex.searchAt', async (_e, args: { root: string; query: string; scope?: 'all' | 'files' | 'rule'; limit?: number; excludes?: string[] }) => {
+ipcMain.handle('fileIndex.searchAt', async (_e, args: { root: string; query: string; scope?: 'all' | 'files' | 'dirs' | 'rule'; limit?: number; excludes?: string[] }) => {
   try {
     const root = String((args as any)?.root || '').trim();
     if (!root) return { ok: true, items: [], total: 0, updatedAt: Date.now() };
@@ -6362,6 +6363,21 @@ ipcMain.handle('utils.normalizePathForClipboard', async (_e, { path: p }: { path
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }
+});
+
+ipcMain.handle("utils.inputWindows", async event => {
+  if (event.senderFrame !== event.sender.mainFrame) return { ok: false };
+  try {
+    const items = await listInputWindows(desktopHelper);
+    return { ok: true, items };
+  } catch { return { ok: false }; }
+});
+ipcMain.handle("utils.inputSkills", async (event, args) => {
+  if (event.senderFrame !== event.sender.mainFrame) return { ok: false };
+  try {
+    const items = await listInputSkills(args, projects.listProjectsFromStore().map(project => project.winPath));
+    return { ok: true, items };
+  } catch { return { ok: false }; }
 });
 
 ipcMain.handle('utils.readText', async () => {

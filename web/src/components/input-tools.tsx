@@ -1,0 +1,261 @@
+// SPDX-License-Identifier: Apache-2.0
+import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { createPortal } from "react-dom";
+import { useTranslation } from "react-i18next";
+import { AppWindow, ArrowLeft, AtSign, BookOpen, ChartPie, Check, ChevronRight, FilePlus2, Files, FolderPlus, GitBranch, History, Layers, Map, Minimize2, Plus, Slash, SlidersHorizontal, Unplug, X } from "lucide-react";
+import { Button } from "./ui/button";
+import { inputResources, type InputPage, type InputPath, type InputRow } from "./input-resources";
+import { inputTrigger, sessionCommands } from "@/lib/providers/input-actions";
+import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
+import type { HistorySummary } from "@/types/host";
+
+type Mode = ReturnType<typeof import("@/lib/providers/model-terminal").readPlanMode>;
+export type InputSession = {
+  readPlan?: () => Mode;
+  onSessionCommand?: (command: string, from?: Mode) => Promise<boolean>;
+};
+type Props = {
+  input: React.RefObject<HTMLInputElement | HTMLTextAreaElement | null>;
+  provider: string; root?: string; wsl: boolean; distro?: string; busy?: boolean;
+  readPlan?: InputSession["readPlan"];
+  send: NonNullable<InputSession["onSessionCommand"]>;
+  insert(draft: string, caret: number, resource?: InputPath): void;
+  attach(paths: string[]): Promise<void>;
+};
+
+/** 加号和行内触发共用候选；命令独立投递，其他内容只修改草稿。 */
+export function InputTools({ input, provider, root, wsl, distro, busy, readPlan, send, insert, attach }: Props) {
+  const { t, i18n } = useTranslation("terminal", { keyPrefix: "inputTools" });
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const search = useRef<HTMLInputElement>(null);
+  const origin = useRef({ start: 0, end: 0, typed: false, directory: false, query: "", draft: "" });
+  const [stack, setStack] = useState<InputPage[]>([]);
+  const [query, setQuery] = useState("");
+  const [index, setIndex] = useState(0);
+  const [items, setItems] = useState<InputRow[]>([]);
+  const [selected, setSelected] = useState<InputRow[]>([]);
+  const [session, setSession] = useState<HistorySummary>();
+  const [notice, setNotice] = useState("");
+  const [sending, setSending] = useState(false);
+  const [loading, setLoading] = useState(false);
+  const page = stack.at(-1);
+  const [mode, setMode] = useState<Mode>();
+  useLayoutEffect(() => {
+    if (page !== "actions" || busy || !readPlan) return setMode(undefined);
+    // 只在会话菜单显示时跟踪用户在终端中的手动切换。
+    const refresh = () => setMode(readPlan());
+    refresh();
+    const timer = setInterval(refresh, 350);
+    return () => clearInterval(timer);
+  }, [page, busy, readPlan]);
+  const compact = page === "add";
+  const inline = origin.current.typed && stack.length === 1;
+  const directory = origin.current.directory;
+  const q = query.trim().toLowerCase();
+  const engine = isBuiltInAgentProviderId(provider);
+  const commands = engine ? sessionCommands(provider) : undefined;
+  const disabled = !engine ? t("unavailable") : busy ? t("busy") : undefined;
+  const manage: InputRow = { name: t("manage"), icon: SlidersHorizontal, command: commands?.manage, disabled };
+  const actions: InputRow[] = [
+    { name: t("plan"), icon: Map, command: commands?.plan, disabled: disabled || (!mode ? t("planUnknown") : undefined) },
+    { name: t(provider === "gemini" ? "stats" : provider === "codex" ? "status" : "context"), icon: ChartPie, command: commands?.status, disabled },
+    { name: t("compact"), icon: Minimize2, command: commands?.compact, disabled },
+    { name: t("mcp"), icon: Unplug, command: commands?.mcp, disabled }, manage,
+  ];
+  let rows: InputRow[] = items;
+  if (compact) rows = [
+    { name: t("filesPick"), icon: FilePlus2, pick: "files" }, { name: t("folderPick"), icon: FolderPlus, pick: "folder" },
+    { name: t("windows"), icon: AppWindow, to: "windows" }, { name: t("ref"), icon: AtSign, to: "ref", hint: "@" },
+    { name: t("skills"), icon: Layers, to: "skills", hint: "$", disabled: !engine ? t("unavailable") : undefined },
+    { name: t("actions"), icon: Slash, to: "actions", hint: "/", disabled: !engine ? t("unavailable") : undefined },
+  ];
+  if (page === "ref" && !q) rows = [
+    { name: t("files"), icon: Files, to: "files", hint: "@/" }, { name: t("rules"), icon: BookOpen, to: "rules" },
+    { name: t("history"), icon: History, to: "history" }, { name: t("projects"), icon: GitBranch, to: "projects" },
+  ];
+  if (page === "actions") rows = q ? [...actions, ...items] : [...actions, { name: t("allSkills"), icon: Layers, to: "skills", hint: "$" }];
+  if (page === "skills") rows = loading ? [] : [...items, manage];
+  const remote = page === "files" || page === "rules" || page === "ref" || page === "history";
+  if (!remote && q) rows = rows.filter(row => [row.name, row.skill && page === "actions" ? "" : row.description, row.command, row.hint].join(" ").toLowerCase().includes(q));
+  const lookup = remote ? query : "";
+  const needsData = !!page && !compact && (page !== "ref" && page !== "actions" || !!q);
+  const visible = !!page && !(inline && page === "actions" && q && !rows.length);
+
+  useEffect(() => {
+    setItems([]);
+    setLoading(!!needsData);
+    if (!page || !needsData) return;
+    let active = true;
+    const timer = setTimeout(() => {
+      inputResources(page, lookup, provider, root, wsl, distro, directory, session)
+        .then(result => { if (active) setItems(result); })
+        .catch(() => { if (active) setNotice(t("failed")); })
+        .finally(() => { if (active) setLoading(false); });
+    }, lookup ? 120 : 0);
+    return () => { active = false; clearTimeout(timer); };
+  }, [page, lookup, needsData, provider, root, wsl, distro, directory, session, i18n.language]);
+
+  /** 切换层级时重置选中项和错误提示。 */
+  function navigate(next: InputPage[], value = "") {
+    setStack(next); setQuery(value); setIndex(0); setNotice(""); setSelected([]);
+    if (next.at(-1) !== page || remote) setItems([]);
+    if (!next.length) setSession(undefined);
+  }
+  /** 关闭后恢复输入焦点，不抢走外部点击。 */
+  function close(focus = true) {
+    navigate([]);
+    if (focus) input.current?.focus();
+  }
+  /** 返回手输的首层时还原原查询。 */
+  function back() {
+    if (stack.length < 2) close();
+    else navigate(stack.slice(0, -1), stack.length === 2 ? origin.current.query : "");
+  }
+  /** 只替换触发词或选区，异步返回时不覆盖已修改的草稿。 */
+  function commit(text = "", resource?: InputPath, first = false) {
+    const { start, end, draft } = origin.current;
+    if (input.current?.value !== draft) return close(false);
+    const before = draft.slice(0, start), after = draft.slice(end);
+    if (first && (before + after).trimStart().startsWith("/")) return setNotice(t("conflict"));
+    const next = first ? text + before + after : before + text + after;
+    insert(next, first ? next.length : start + text.length, resource);
+    close();
+  }
+  /** 一次选择只执行一个动作，发送失败保留原文。 */
+  async function choose(row?: InputRow) {
+    if (!row || row.disabled || sending) return;
+    if (row.to) {
+      setSession(row.session); navigate([...stack, row.to]); return;
+    }
+    if (page === "excerpt") {
+      setSelected(prev => prev.includes(row) ? prev.filter(item => item !== row) : [...prev, row]); return;
+    }
+    if (row.skill) return commit(row.skill + " ", undefined, provider !== "codex");
+    if (row.command) {
+      setSending(true);
+      const current = origin.current;
+      const sent = await (row === actions[0] ? send(row.command, mode) : send(row.command)).catch(() => false);
+      setSending(false);
+      if (current !== origin.current) return;
+      if (!sent) return setNotice(t("blocked"));
+      if (origin.current.typed) commit(); else close();
+      return;
+    }
+    if (row.pick) {
+      try {
+        const options = { defaultPath: root, multiSelections: true };
+        const result = row.pick === "files" ? await window.host.utils.chooseFiles(options) : await window.host.utils.chooseFolder(options);
+        if (result.canceled) return close();
+        if (!result.ok) throw Error();
+        await attach(result.paths || []); close();
+      } catch { setNotice(t("failed")); }
+      return;
+    }
+    commit(row.text, row.resource);
+  }
+
+  useEffect(() => {
+    const el = input.current;
+    if (!el) return;
+    /** 中文输入法完成后才匹配触发词。 */
+    function track(event: Event) {
+      if (!el || (event as InputEvent).isComposing || sending) return;
+      const end = el.selectionStart ?? 0;
+      const token = inputTrigger(el.value.slice(0, end));
+      if (!token || (!isBuiltInAgentProviderId(provider) && ["skills", "actions"].includes(token.page))) {
+        if (page) close(false);
+        return;
+      }
+      origin.current = { ...token, typed: true, draft: el.value };
+      navigate([token.page], token.query);
+    }
+    el.addEventListener("input", track); el.addEventListener("compositionend", track);
+    return () => { el.removeEventListener("input", track); el.removeEventListener("compositionend", track); };
+  }, [input, provider, sending, page]);
+
+  useLayoutEffect(() => {
+    if (!visible) return;
+    /** 普通输入向上展开，全屏时利用输入区内部空间。 */
+    function align() {
+      const el = panel.current, anchor = button.current?.getBoundingClientRect();
+      if (!el || !anchor) return;
+      const width = Math.min(compact ? 284 : 414, innerWidth - 24);
+      Object.assign(el.style, { width: width + "px", left: Math.max(12, Math.min(anchor.left, innerWidth - width - 12)) + "px",
+        bottom: innerHeight - anchor.top + 6 + "px", maxHeight: Math.max(100, anchor.top - 18) + "px" });
+    }
+    align(); window.addEventListener("resize", align);
+    if (inline) input.current?.focus();
+    else (search.current || panel.current)?.focus();
+    return () => window.removeEventListener("resize", align);
+  }, [page, compact, inline, visible, input]);
+  useEffect(() => { panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" }); }, [index]);
+  useEffect(() => {
+    if (!visible) return;
+    /** 不截获输入法、提交组合键和未知命令。 */
+    function key(e: KeyboardEvent) {
+      if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
+      if (e.target !== input.current && !panel.current?.contains(e.target as Node)) return;
+      if (e.key === "Escape") back();
+      else if (e.key === "Enter" && (rows[index] || loading) && (e.target as HTMLElement).tagName !== "BUTTON") {
+        if (!e.repeat) void choose(rows[index]);
+      }
+      else if ((e.key === "ArrowUp" || e.key === "ArrowDown") && rows.length) setIndex((index + (e.key === "ArrowUp" ? -1 : 1) + rows.length) % rows.length);
+      else { if (inline && ["ArrowLeft", "ArrowRight", "Home", "End", "Tab"].includes(e.key)) close(false); return; }
+      e.preventDefault(); e.stopPropagation();
+    }
+    /** 点击编辑区重新定位时也要丢弃旧选区。 */
+    function outside(e: Event) {
+      if (sending && (e.target as Element).closest?.("[data-cf-dialog-root]")) return;
+      if (!panel.current?.contains(e.target as Node) && !button.current?.contains(e.target as Node)) close(false);
+    }
+    window.addEventListener("keydown", key, true); window.addEventListener("pointerdown", outside, true);
+    return () => { window.removeEventListener("keydown", key, true); window.removeEventListener("pointerdown", outside, true); };
+  });
+
+  return <>
+    <Button ref={button} type="button" size="icon" variant="secondary" title={t("add")} aria-label={t("add")} aria-expanded={visible}
+      className="absolute bottom-2 left-2 z-[2] h-8 w-8 rounded-full shadow-sm" onClick={() => {
+        const el = input.current;
+        if (!el || visible) return close();
+        origin.current = { start: el.selectionStart ?? 0, end: el.selectionEnd ?? 0, typed: false, directory: false, query: "", draft: el.value };
+        navigate(["add"]);
+      }}><Plus size={16}/></Button>
+    {visible && page && createPortal(<div role="dialog" aria-label={t(page)} ref={panel} tabIndex={-1} style={sending ? { zIndex: 49 } : undefined}
+      className="fixed z-[100000] flex flex-col overflow-hidden rounded-2xl border border-neutral-500/25 bg-[var(--cf-surface-solid)] p-1.5 text-[13px] text-[var(--cf-text-primary)] shadow-xl outline-none">
+      {!compact && <header className="mb-1 flex items-center gap-2 border-b border-neutral-500/20 px-2 py-2">
+        {stack.length > 1 && <button type="button" aria-label={t("back")} onClick={back}><ArrowLeft size={16}/></button>}
+        {inline || page === "excerpt" ? <strong className="flex-1 truncate">{session?.title || t(page)}</strong> :
+          <input ref={search} aria-label={t(page)} placeholder={t(page)} className="min-w-0 flex-1 bg-transparent outline-none" value={query}
+            onChange={e => { setQuery(e.target.value); setIndex(0); setNotice(""); }}/>}
+        <small>{engine ? i18n.t(`providers:items.${provider}`) : provider}</small><button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
+      </header>}
+      <div role="listbox" aria-label={t(page)} aria-multiselectable={page === "excerpt"} className="min-h-0 max-h-[340px] overflow-y-auto">
+        {rows.map((row, i) => <React.Fragment key={i}>
+          {compact && i === 3 && <div className="mx-2 my-1 border-t border-neutral-500/20"/>}
+          <button type="button" role="option" id={id + i} aria-disabled={!!row.disabled || sending} aria-selected={index === i}
+            aria-checked={row === actions[0] && mode ? mode === "plan" : page === "excerpt" ? selected.includes(row) : undefined} title={row.disabled || row.description || row.name}
+            className={"flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left aria-disabled:opacity-55 " + (index === i ? "bg-neutral-500/15" : "")}
+            tabIndex={-1} onPointerMove={() => setIndex(i)} onMouseDown={e => e.preventDefault()} onClick={() => void choose(row)}>
+            <row.icon size={16} className="shrink-0 text-[var(--cf-text-secondary)]"/>
+            <span className="min-w-0 flex-1"><span className="block truncate">{row.name}</span>
+              {(row.disabled || row.description) && <small className={"block text-[var(--cf-text-secondary)] " + (page === "excerpt" ? "whitespace-pre-wrap break-words" : "truncate")}>{row.disabled || row.description}</small>}
+            </span>
+            {row.skill && <small className="max-w-[32%] truncate">{row.skill}</small>}
+            {row === actions[0] ? mode && <small className="flex items-center gap-2">
+              {t(mode === "plan" ? "planOn" : "planOff")}
+              <span aria-hidden className={"flex h-4 w-7 rounded-full p-0.5 " + (mode === "plan" ? "justify-end bg-blue-600" : "bg-neutral-500")}><span className="size-3 rounded-full bg-white"/></span>
+            </small> : <small className="max-w-[38%] truncate text-[var(--cf-text-secondary)]">{row.command || row.hint}</small>}
+            {row.to && <ChevronRight size={14}/>}{selected.includes(row) && <Check size={15}/>}
+          </button>
+        </React.Fragment>)}
+      </div>
+      {(sending || notice || !rows.length) && <div role="status" className="p-2 text-xs">{sending ? t("sending") : notice || t(loading ? "loading" : "empty")}</div>}
+      {!compact && <footer className="mt-1 flex items-center justify-between border-t border-neutral-500/20 px-2 pt-1.5 text-xs text-[var(--cf-text-secondary)]">
+        {t("keys")}{page === "excerpt" && <Button type="button" size="sm" disabled={!selected.length} onClick={() =>
+          commit("「" + session?.providerId + " · " + session?.title + "」\n" + rows.filter(row => selected.includes(row)).map(row => row.name + " · " + row.text).join("\n") + "\n")}>{t("insert", { count: selected.length })}</Button>}
+      </footer>}
+    </div>, document.body)}
+  </>;
+}

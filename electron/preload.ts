@@ -489,7 +489,7 @@ contextBridge.exposeInMainWorld('host', {
     /**
      * 主进程侧 @ 搜索（仅返回 topN，避免全量候选跨进程搬运）。
      */
-    searchAt: async (args: { root: string; query: string; scope?: 'all' | 'files' | 'rule'; limit?: number; excludes?: string[] }) => {
+    searchAt: async (args: { root: string; query: string; scope?: 'all' | 'files' | 'dirs' | 'rule'; limit?: number; excludes?: string[] }) => {
       return await ipcRenderer.invoke('fileIndex.searchAt', args);
     },
     setActiveRoots: async (roots: string[]) => {
@@ -994,6 +994,8 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , utils: {
+    inputWindows: () => ipcRenderer.invoke("utils.inputWindows"),
+    inputSkills: (args: unknown) => ipcRenderer.invoke("utils.inputSkills", args),
     /** 只解析用户拖入或粘贴的本地文件，内存文件返回空串。 */
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),
     /**

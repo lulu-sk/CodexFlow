@@ -12,7 +12,8 @@ import { controlHint } from "../../../electron/aiControl/hint";
 import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import type { confirmAction } from "./message-dialog";
-import { agentPromptReady } from "./providers/model-terminal";
+import { agentPromptReady, sendNativeModelCommand } from "./providers/model-terminal";
+import { isSessionCommand } from "./providers/input-actions";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
 import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
 import { isBuiltInAgentProviderId } from "./providers/ids";
@@ -41,6 +42,7 @@ function readAppFunction(name: string): string {
 }
 
 const sendSource = readAppFunction("modelSendState") + readAppFunction("sendCommand");
+const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl") + readAppFunction("applyControl");
 
@@ -711,6 +713,25 @@ describe("应用发送入口的失败与并发处理", () => {
       expect(h.deps.showNotice).toHaveBeenCalledOnce();
       expect(h.readDraft()).toBe("待发送正文");
     }
+  });
+
+  it("技能管理菜单关闭并显示空输入框后才允许发送正文", async () => {
+    const h = createSendHarness(async () => true);
+    const deps = {
+      ...h.deps, tab: h.deps.activeTab, ptyByTab: h.deps.ptyByTabRef.current,
+      tm: { ...h.deps.tm, watchTerminalInput: vi.fn(), getTerminalScreenRevision: () => h.write.mock.calls.length },
+      codexProgramByTabRef: { current: {} }, sendNativeModelCommand, isSessionCommand,
+      screenForCommand: () => ({ lines: ["──────", h.write.mock.calls.length ? "› /skills" : "› Build anything"], cursorAbsY: 1, startAbsY: 0 }),
+    };
+    const sendNative = new Function(...Object.keys(deps), nativeSource + "\nreturn sendNative;")(...Object.values(deps));
+    expect(await sendNative("/skills")).toBe(true);
+    expect(h.write.mock.calls.map(call => call[1])).toEqual(["/skills", "\r"]);
+    h.deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["Skills", "Enter to select"], cursorAbsY: 1, startAbsY: 0 });
+    expect(await h.sendCommand()).toBe(false);
+    expect(h.readDraft()).toBe("待发送正文");
+    h.deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 });
+    expect(await h.sendCommand()).toBe(true);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
   });
 
   it("切换命令残留时禁止拼接正文，清理后才能发送", async () => {

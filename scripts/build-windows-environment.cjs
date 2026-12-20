@@ -26,7 +26,7 @@ if (process.platform === "win32") {
       path.join(__dirname, "windows-process-directory.cs"),
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
     execFileSync(compiler, [
-      "/nologo", "/optimize+", "/target:winexe", "/reference:System.Drawing.dll", "/reference:System.Windows.Forms.dll",
+      "/nologo", "/optimize+", "/target:winexe", "/reference:System.Web.Extensions.dll", "/reference:System.Drawing.dll", "/reference:System.Windows.Forms.dll",
       "/reference:System.Runtime.dll", "/reference:System.Runtime.WindowsRuntime.dll", "/reference:System.Runtime.InteropServices.WindowsRuntime.dll",
       ...["Data", "Foundation", "Globalization", "Graphics", "Media", "Storage"].map(name =>
         "/reference:" + path.join(process.env.SystemRoot, "System32", "WinMetadata", "Windows." + name + ".winmd")),

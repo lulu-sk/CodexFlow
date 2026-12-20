@@ -9,6 +9,7 @@ import { FolderGit2, FolderOpenDot, FileText, ScrollText, Check, Copy } from "lu
 import { copyTextCrossPlatform, readClipboardFiles, readPromptClipboard, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import type { PathReference } from "@/lib/renderer-draft-recovery";
+import { InputTools, type InputSession } from "../input-tools";
 import AtCommandPalette, { type PaletteLevel } from "@/components/at-mention-new/AtCommandPalette";
 import type { AtCategoryId, AtItem, SearchScope } from "@/types/at";
 import type { MessageSendShortcut } from "@/types/host";
@@ -44,7 +45,7 @@ export type PathChip = SavedImage & {
   reference?: PathReference;
 };
 
-export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange"> {
+export interface PathChipsInputProps extends InputSession, Omit<React.InputHTMLAttributes<HTMLInputElement>, "value" | "onChange"> {
   chips: PathChip[];
   onChipsChange: (next: PathChip[]) => void;
   draft: string; // 当前未生成 Chip 的文本草稿
@@ -64,6 +65,7 @@ export interface PathChipsInputProps extends Omit<React.InputHTMLAttributes<HTML
   /** 发送回调启用后，默认保留 Ctrl+Enter 提交。 */
   submitShortcut?: MessageSendShortcut;
   onSubmitShortcut?: () => void;
+  sessionBusy?: boolean;
   /** 运行环境：决定鼠标悬停时 title 显示路径风格（默认 windows） */
   runEnv?: 'wsl' | 'windows' | 'pwsh' | 'cmd';
   /** 当前输入框所属 Provider；仅 Gemini 会启用专用图片保存策略 */
@@ -657,6 +659,9 @@ export default function PathChipsInput({
   multiline,
   submitShortcut = "ctrl_enter",
   onSubmitShortcut,
+  onSessionCommand,
+  readPlan,
+  sessionBusy,
   runEnv = 'windows',
   providerId,
   distro,
@@ -845,6 +850,7 @@ export default function PathChipsInput({
    * 中文说明：根据当前光标位置刷新 `@` 面板查询状态。
    */
   const syncQueryFromCaret = useCallback(() => {
+    if (onSessionCommand) return;
     const el = inputRef.current;
     if (!el) return;
     const curValue = String((el as HTMLInputElement).value || "");
@@ -866,7 +872,7 @@ export default function PathChipsInput({
     setLevel(curQ.length > 0 ? "results" : "categories");
     try { setAnchor(getCaretViewportPosition(el, caret)); } catch {}
     setOpen(true);
-  }, []);
+  }, [!!onSessionCommand]);
 
   useEffect(() => {
     const el = inputRef.current;
@@ -1362,7 +1368,7 @@ export default function PathChipsInput({
       void moveHistory("redo");
       return;
     }
-    if (e.key === "@") {
+    if (!onSessionCommand && e.key === "@") {
       requestAnimationFrame(() => {
         const el = inputRef.current;
         if (!el) return;
@@ -1942,6 +1948,15 @@ export default function PathChipsInput({
         </DialogContent>
       </Dialog>
 
+      {onSessionCommand && <InputTools input={inputRef} provider={providerId || "terminal"} root={winRoot}
+        wsl={runEnv === "wsl"} distro={distro} busy={sessionBusy} send={onSessionCommand} readPlan={readPlan}
+        attach={paths => addTransferredPaths(paths, [])}
+        insert={(value, caret, resource) => {
+          const chip = resource && buildPathChipFromPath({ rawPath: resource.path, reference: resource.reference, winRoot, runEnv, projectPathStyle });
+          if (chip && resource?.directory) chip.isDir = true;
+          if (chip && resource?.rule) Object.assign(chip, { type: "text/rule", chipKind: "rule", rulePath: resource.path });
+          applyValueChange({ draft: value, selection: createCollapsedSelection(caret), chips: chip ? buildMergedChips([chip]) : undefined });
+        }} />}
       <AtCommandPalette
         open={open}
         anchor={anchor}
