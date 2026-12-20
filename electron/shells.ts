@@ -127,6 +127,12 @@ async function refreshPwshCache(): Promise<string | null> {
   return pwshRefreshPromise;
 }
 
+/** 安装完成后让终端选择立即重新探测 PowerShell。 */
+export function invalidatePwshCache(): void {
+  cachedPwshCheckedAt = 0;
+  lastPwshFailure = null;
+}
+
 export async function detectPwshExecutable(): Promise<string | null> {
   if (process.platform !== "win32") return null;
   if (cacheFresh()) return cachedPwsh;

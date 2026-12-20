@@ -10,7 +10,8 @@ import { promises as fsp } from 'node:fs';
 import path from 'node:path';
 import { Worker } from 'node:worker_threads';
 import { ProxyAgent, setGlobalDispatcher, Agent } from 'undici';
-import { PTYManager, appendWslEnv, setTermDebug, stripTerminalProxyEnvironment } from "./pty";
+import { PTYManager, appendWslEnv, setTermDebug } from "./pty";
+import { stripTerminalProxyEnvironment } from "./proxyEnvironment";
 import { readWindowsDesktopVersion } from "./windowsDesktopVersion";
 import { TerminalClipboardPasteManager } from "./terminalClipboardPaste";
 import { readWindowsClipboardFiles } from "./clipboardFiles";
@@ -98,6 +99,7 @@ import { clearModelCatalogs, listModels } from "./providers/modelDiscovery";
 import type { ModelListRequest, ModelListResult } from "./providers/modelCatalog";
 import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings, type ProviderRuntimeEnv } from "./providers/runtime";
 import { isUsageAuthProvider, usesProviderApiKey } from "./providers/usageAuth";
+import { inspectInstall, installEngine } from "./providers/install";
 import i18n from "./i18n";
 import wsl from "./wsl";
 import fileIndex from "./fileIndex";
@@ -3409,11 +3411,15 @@ function setupAppMenu() {
   } catch {}
 }
 
-/** 提权只接受本应用窗口主框架发起的本地 Windows 请求。 */
-function allowAdminTerminal(event: Electron.IpcMainInvokeEvent, terminal: TerminalMode): boolean {
+/** 安装和提权只接受本应用窗口的主框架请求。 */
+function isAppWindowRequest(event: Electron.IpcMainInvokeEvent): boolean {
   const win = BrowserWindow.fromWebContents(event.sender);
-  return process.platform === "win32" && ["cmd", "windows", "pwsh"].includes(terminal)
-    && !!win && appWindowMetaByWindow.has(win) && event.senderFrame === event.sender.mainFrame;
+  return !!win && appWindowMetaByWindow.has(win) && event.senderFrame === event.sender.mainFrame;
+}
+
+/** 提权仅支持本地 Windows 终端。 */
+function allowAdminTerminal(event: Electron.IpcMainInvokeEvent, terminal: TerminalMode): boolean {
+  return process.platform === "win32" && ["cmd", "windows", "pwsh"].includes(terminal) && isAppWindowRequest(event);
 }
 
 // -------- IPC: PTY bridge (I/O only) --------
@@ -3706,7 +3712,9 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       ? await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg) : undefined;
     const startupCmd = activeProviderId === "gemini" && (terminal === "windows" || terminal === "pwsh")
       ? geminiPowerShellCommand(rawStartupCmd) : launch?.startupCmd ?? rawStartupCmd;
-    const environment = launch?.env;
+    // 外部终端也要能找到本次新装的引擎，保留 Claude 已准备好的环境。
+    const environment = launch?.env ?? (platform === "win32" && terminal !== "wsl" && rawStartupCmd && isBuiltInAgentProviderId(activeProviderId)
+      ? await refreshWindowsEnvironment(process.env) : undefined);
     const wtOptions = environment ? { ...WT_VISIBLE_SPAWN_OPTS, environment } : WT_VISIBLE_SPAWN_OPTS;
     let launchedDistro: string | undefined;
     /** 仅在成功打开终端后，登记这一套 Claude 安装。 */
@@ -7843,6 +7851,35 @@ ipcMain.handle("providers.models", async (_e, args: ModelListRequest): Promise<M
   } catch {
     return { ok: false, error: "unavailable" };
   }
+});
+
+// 安装共享系统依赖时串行处理，只有发起窗口可以取消。
+let activeInstall: { owner: number; controller: AbortController } | undefined;
+ipcMain.handle("providers.inspectInstall", (event, distro: unknown) =>
+  isAppWindowRequest(event) ? inspectInstall(distro, settings.getSettings().network) : { ok: false, error: "invalid" });
+ipcMain.handle("providers.install", async (event, request: unknown) => {
+  if (!isAppWindowRequest(event)) return { ok: false, error: "invalid" };
+  if (activeInstall) return { ok: false, error: "busy" };
+  const owner = BrowserWindow.fromWebContents(event.sender);
+  const controller = new AbortController();
+  /** 发起窗口关闭时不保留无人可取消的安装任务。 */
+  const cancel = () => controller.abort();
+  activeInstall = { owner: event.sender.id, controller };
+  event.sender.once("destroyed", cancel);
+  try {
+    return await installEngine(request, controller.signal, progress => {
+      safeWindowSend(owner, "providers:installProgress", progress);
+    }, settings.getSettings().network);
+  } catch { return { ok: false, error: "failed" }; }
+  finally {
+    event.sender.removeListener("destroyed", cancel);
+    activeInstall = undefined;
+  }
+});
+ipcMain.handle("providers.cancelInstall", event => {
+  if (!isAppWindowRequest(event) || activeInstall?.owner !== event.sender.id) return { ok: false };
+  activeInstall.controller.abort();
+  return { ok: true };
 });
 
 ipcMain.handle("providers.usageAuth", async (_e, providerId: unknown) => {

@@ -10,8 +10,8 @@ export type ProviderEnvironmentRequest = {
 
 /** 判断两个 Provider 运行环境是否表示同一个终端目标。 */
 export function areProviderEnvironmentsEqual(
-  left: Required<ProviderEnv>,
-  right: Required<ProviderEnv>,
+  left: ProviderEnv = {},
+  right: ProviderEnv = {},
 ): boolean {
   return left.terminal === right.terminal
     && String(left.distro || "").trim().toLowerCase() === String(right.distro || "").trim().toLowerCase();

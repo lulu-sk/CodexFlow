@@ -1523,6 +1523,10 @@ declare global {
       utils: UtilsAPI;
       i18n: I18nAPI;
       providers: {
+        inspectInstall(distro: string): Promise<import("../../../electron/providers/installPlan").InstallResult>;
+        install(request: import("../../../electron/providers/installPlan").InstallRequest): Promise<import("../../../electron/providers/installPlan").InstallResult>;
+        cancelInstall(): Promise<{ ok: boolean }>;
+        onInstallProgress(callback: (progress: import("../../../electron/providers/installPlan").InstallProgress) => void): () => void;
         modelReceipt(id: string): Promise<{ ok: true; receipt: import("../../../electron/providers/modelReceipt").ModelReceipt } | { ok: false }>;
         listModels(args: import("../../../electron/providers/modelCatalog").ModelListRequest): Promise<import("../../../electron/providers/modelCatalog").ModelListResult>;
         getUsageAuth(providerId: "codex" | "claude" | "gemini" | "antigravity"): Promise<{ ok: boolean; apiKey?: boolean }>;

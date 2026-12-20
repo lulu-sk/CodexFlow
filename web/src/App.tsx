@@ -87,6 +87,7 @@ import { useHistoryFavorites } from "@/features/history/useHistoryFavorites";
 import AboutSupport from "@/components/about-support";
 import { PanelAlert } from "@/components/ui/panel-alert";
 import { ProviderSwitcher } from "@/components/topbar/provider-switcher";
+import type { InstallGate } from "@/features/engine-install/use-engine-install";
 import { emitCodexRateRefresh } from "@/lib/codex-status";
 import { emitClaudeUsageRefresh } from "@/lib/claude-status";
 import { emitGeminiUsageRefresh } from "@/lib/gemini-status";
@@ -7971,6 +7972,8 @@ export default function CodexFlowManagerUI() {
 
   // Settings
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [networkFocus, setNetworkFocus] = useState(false);
+  const installGate = useRef<InstallGate | null>(null);
   // Provider：决定后续“新建/启动”的命令与环境（与设置面板一致，且可扩展）
   const [activeProviderId, setActiveProviderId] = useState<string>("codex");
   const [providerItems, setProviderItems] = useState<ProviderItem[]>([
@@ -10144,10 +10147,12 @@ export default function CodexFlowManagerUI() {
     } catch {}
   }, [upsertProjectInList]);
 
-  /** 先显示项目终端标签，再异步启动引擎；不在点击路径等待诊断日志。 */
-  async function openConsoleForProject(project: Project, admin = false) {
+  /** 仅缺少内置命令时转到安装卡片，已就绪的引擎直接打开标签。 */
+  async function openConsoleForProject(project: Project, admin = false, anchor?: HTMLElement) {
     if (!project) return;
-    const providerId = activeProviderId;
+    const providerId = activeProviderIdRef.current;
+    const installing = installGate.current?.(providerId, anchor, admin);
+    if (installing && await installing) return;
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
     const env = getProviderEnv(providerId);
     const launchModel = canChooseModel(providerId, buildProviderBaseStartupCmdFromItems(providerId, providerItemsRef.current))
@@ -10289,8 +10294,9 @@ export default function CodexFlowManagerUI() {
   }, [tm]);
 
   /** 在当前项目新建终端，沿用打开项目时的同一条启动路径。 */
-  function openNewConsole(admin: boolean) {
-    if (selectedProject) return openConsoleForProject(selectedProject, admin);
+  function openNewConsole(admin: boolean, anchor?: HTMLElement) {
+    if (selectedProject) return openConsoleForProject(selectedProject, admin, anchor);
+    return openProjectPicker();
   }
 
   /**
@@ -15555,6 +15561,22 @@ export default function CodexFlowManagerUI() {
 		          providers={providerItems}
 		          providerEnvs={providerEnvById}
 		          onChange={changeActiveProvider}
+		          install={{
+		            gate: installGate,
+		            proxy: networkPrefs.proxyEnabled ? networkPrefs.proxyMode : "direct",
+		            openProxy: () => { setNetworkFocus(true); setSettingsOpen(true); },
+		            newAgent: (id, admin) => { changeActiveProvider(id); void openNewConsole(admin); },
+		            useEnvironment: (id, env) => {
+		              if (activeProviderIdRef.current === id) {
+		                void selectActiveProviderEnv(env);
+		                return;
+		              }
+		              const next = { ...providerEnvByIdRef.current, [id]: env };
+		              providerEnvByIdRef.current = next;
+		              setProviderEnvById(next);
+		              queueProviderSettingsPersist();
+		            },
+		          }}
 		          terminalMode={terminalMode}
 		          distro={terminalMode === "wsl" ? wslDistro : undefined}
 		          themeMode={themeMode}
@@ -20149,10 +20171,11 @@ export default function CodexFlowManagerUI() {
 
       <SettingsDialog
         captureFocus={captureFocus}
+        networkFocus={networkFocus}
         open={settingsOpen}
         onPreviewColors={setPreviewColors}
         onOpenChange={(open) => {
-          if (!open) { setPreviewColors(null); setCaptureFocus(undefined); }
+          if (!open) { setPreviewColors(null); setCaptureFocus(undefined); setNetworkFocus(false); }
           setSettingsOpen(open);
         }}
         values={{

@@ -133,6 +133,7 @@ function normalizeNotificationPrefs(value: Partial<NotificationPrefs> | null | u
 export type SettingsDialogProps = {
   open: boolean;
   captureFocus?: string;
+  networkFocus?: boolean;
   onOpenChange: (v: boolean) => void;
   onPreviewColors?: (colors: { theme: ThemeSetting; terminalTheme: TerminalThemeId }) => void;
   values: {
@@ -324,6 +325,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   open,
   onOpenChange,
   captureFocus,
+  networkFocus,
   onPreviewColors,
   values,
   onSave,
@@ -741,6 +743,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     initFromValuesOnceRef.current = true;
     setCapture(values.capture ?? DEFAULT_CAPTURE);
     if (captureFocus) setActiveSection("capture");
+    else if (networkFocus) setActiveSection("networkAccount");
 
     const activeId = String(values.providers?.activeId || "codex").trim() || "codex";
     setProvidersActiveId(activeId);
