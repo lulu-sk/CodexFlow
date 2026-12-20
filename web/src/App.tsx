@@ -172,6 +172,7 @@ import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
 import { buildHistoryActivityGroups, findFinishingHistoryActivity, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
 import { HistoryActivityDisclosure, useHistoryActivityScrollAnchor } from "@/features/history/history-activity-disclosure";
 import { HistorySearchNotice } from "@/features/history/history-search-notice";
+import { HistoryDetailScrollArea } from "@/features/history/history-detail-scroll-area";
 import { useHistoryDetailBottomFollow } from "@/features/history/use-history-detail-bottom-follow";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab, shouldWaitForHistorySessionBinding } from "@/features/history/session-binding";
 import { applyHistoryTabTitle, historyTabTitle, useAgentTabTitles } from "@/features/history/use-agent-tab-titles";
@@ -22696,7 +22697,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
         <HistoryDiffStateProvider key={selectedHistoryId || ""}>
         <IndexedHistoryBodyProvider token={useIndexedHistory ? indexedQuery.snapshot?.token || "" : ""} queryId={indexedQuery.result?.queryId || ""}>
         <HistoryInlinePathBaseContext.Provider value={inlinePathContext}>
-        <ScrollArea
+        <HistoryDetailScrollArea
           ref={detailScrollAreaRef}
           className="flex-1 min-h-0 min-w-0 p-2 focus-visible:outline-none"
           tabIndex={0}
@@ -22750,7 +22751,7 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
           ) : (
             <div className="p-4 text-sm text-[var(--cf-text-secondary)] font-apple-regular">{t('history:selectRightToView')}</div>
           )}
-        </ScrollArea>
+        </HistoryDetailScrollArea>
         </HistoryInlinePathBaseContext.Provider>
         </IndexedHistoryBodyProvider>
         </HistoryDiffStateProvider>
