@@ -1,38 +1,40 @@
 ﻿# Set up WSL on Windows and install an AI engine
 
-If CodexFlow already lists your distribution, select it and click **Check environment**. Opening the install card, choosing WSL, selecting a distribution and refreshing the list leave stopped distributions asleep. Checking, installing or starting a WSL agent may start the selected distribution.
+## 1. Get an Ubuntu distribution ready
 
-Skip to step 3 if you need curl or prefer a manual install. Skip the Codex example if you use another engine.
+Run `wsl -l -v` in Windows PowerShell to see which Linux distributions are already installed.
 
-## 1. Choose the Ubuntu distribution
-
-Run `wsl -l -v` in Windows PowerShell. If you have a distribution, note its name and version. You can use it without installing Ubuntu. For a first installation, run this command in an elevated PowerShell window and reboot if prompted.
+- **One is listed**: note its name and the number in the VERSION column. You can use it as is.
+- **Nothing is listed, or WSL isn't installed**: right-click the Start button, open PowerShell as administrator and run the command below. Restart your PC if asked.
 
 ```powershell
 wsl --install -d Ubuntu
 ```
 
-Open Ubuntu from the Start menu if it doesn't start automatically. Set your Linux username and password. Back in PowerShell, run `wsl -l -v` to check the installed name. See [Microsoft's installation guide][1].
+Ubuntu opens when the installation finishes (if it doesn't, open it from the Start menu). Follow the prompts to create a Linux username and password. Then run `wsl -l -v` again in PowerShell to check its name. See [Microsoft's installation guide][1].
 
-**Install the tool and start the session in the same distribution.** The examples use `Ubuntu`. If the list shows `Ubuntu-24.04`, use that name in both the commands and CodexFlow. If the previous distribution is missing, check the name before choosing another one.
+**Install and use the engine in the same distribution.** The examples below use `Ubuntu`. If your list shows a name like `Ubuntu-24.04`, use that name in the commands and in CodexFlow.
 
-The Codex installer in CodexFlow requires a verified WSL version of 2. If the list already shows 2, refresh or check again in the card. If it shows 1, back up your work and read [Microsoft’s conversion instructions][4] before running `wsl --set-version Ubuntu 2`. Conversion can take time or fail.
+**The one-click Codex install needs WSL 2.** Check the VERSION column:
+
+- `2`: you're all set.
+- `1`: upgrade it first. Upgrading can be slow and can fail, so back up important files, read [Microsoft's notes][4], then run `wsl --set-version Ubuntu 2`.
 
 ---
 
-## 2. Configure a proxy (skip to step 3 if unnecessary)
+## 2. Set up a proxy (no proxy? skip to step 3)
 
-Choose one option. Save your work first because `wsl --shutdown` stops every running distribution.
+Pick one of the two options. Both use `wsl --shutdown`, which closes every running Linux distribution, so save your work in them first.
 
-### Option A — Mirrored networking
+### Option A: Mirrored networking (recommended)
 
-Open the configuration file from PowerShell.
+Linux shares the Windows network and proxy. Open the config file from PowerShell:
 
 ```powershell
 notepad $env:UserProfile\.wslconfig
 ```
 
-Merge these settings and save. If `[wsl2]` already exists, edit that section and keep unrelated settings.
+Add the lines below and save. If the file already has a `[wsl2]` line, put the three settings under it and leave everything else alone.
 
 ```
 [wsl2]
@@ -41,17 +43,19 @@ autoProxy=true
 dnsTunneling=true
 ```
 
-Mirrored networking lets WSL reach Windows services at `127.0.0.1`. Use `autoProxy` to inherit the Windows proxy and `dnsTunneling` for DNS compatibility. Check [Microsoft's networking guide][2] for requirements. Restart WSL from PowerShell.
+These settings let Linux reach a proxy on Windows at `127.0.0.1`, reuse the Windows proxy settings automatically, and fix name resolution on some networks. See [Microsoft's networking guide][2] for details.
+
+Restart WSL from PowerShell to apply them:
 
 ```powershell
 wsl --shutdown
 ```
 
-Reopen the target distribution and check the proxy and DNS as described below.
+Reopen Ubuntu and follow **Check that the proxy works** below.
 
-### Option B — Keep NAT networking
+### Option B: Keep the default network (NAT)
 
-Enable LAN connections in your Windows proxy tool and restrict access to trusted devices. This example uses an HTTP proxy. Replace `7890` with your port and run the following in Ubuntu.
+Leave WSL as is and tell Linux where the proxy is. First turn on **Allow LAN** in your Windows proxy app (only on networks you trust). Then run the following in the Ubuntu terminal, replacing `7890` with your proxy's HTTP port:
 
 ```bash
 PROXY_PORT=7890
@@ -62,68 +66,77 @@ export ALL_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1,.local,.lan"
 ```
 
-These variables apply only to this shell and the processes it starts. CodexFlow cannot inherit temporary proxy settings from another terminal. You can copy the install command from the card into this shell and check again in CodexFlow.
+Note: this proxy only works in this terminal window, and CodexFlow can't use it. So install from this window: click **Copy commands** on the CodexFlow install card, paste it here and run it, then click **Recheck** on the card.
 
-### Check the proxy and DNS
+### Check that the proxy works
 
-Check the proxy variables and name resolution in Ubuntu. A DNS result alone doesn't prove that the proxy works. Remove credentials before sharing the output.
+Run this in Ubuntu:
 
 ```bash
 printenv | grep -i proxy
 getent hosts www.google.com | head -n1
 ```
 
-See the [name lookup reference][3]. To disable automatic proxy configuration, set `autoProxy=false` under `[wsl2]` in `.wslconfig`, save your work and run `wsl --shutdown`.
+If the first command shows your proxy address and the second returns an IP address, you're mostly set. (The second one only shows that names resolve, not that the proxy connects.) Remove usernames and passwords before sharing the output. See the [command reference][3].
+
+If you used Option A and no longer want to follow the Windows proxy, set `autoProxy=false` in `.wslconfig`, save, and run `wsl --shutdown`.
 
 ---
 
-## 3. Check the environment and install the engine
+## 3. Install the engine in CodexFlow
 
-Click a missing engine in CodexFlow and choose **WSL**. Click **Refresh list** if you just installed a distribution. Select the distribution and click **Check environment**. If the engine is already installed, click **Use WSL**. Otherwise review the list and click **Install**.
+1. Click an engine that isn't installed yet and choose **WSL** under **Install on**.
+2. If you just installed a distribution, click **Refresh list**.
+3. Select the distribution and click **Check environment**.
+4. If the engine is already installed there, click **Use WSL**. Otherwise click **Install**.
 
-**If curl is missing**, open the target distribution from PowerShell as your usual Linux user.
+### If curl is missing
+
+curl is the download tool the installer needs. Open the distribution from PowerShell:
 
 ```powershell
 wsl -d Ubuntu
 ```
 
-On Ubuntu or Debian, run the following command and enter your Linux password when prompted. For other distributions, use their package manager. Then check the environment again in the card.
+On Ubuntu or Debian, run the command below and enter your Linux password when asked (nothing appears on screen as you type, which is normal). Other distributions use their own install command. Then click **Recheck** on the card.
 
 ```bash
 sudo apt-get update && sudo apt-get install ca-certificates curl
 ```
 
-**Manual Codex installation (optional)**. Skip this step if installation succeeded in CodexFlow. Review the [official Codex installer][6] and run it as your regular user in the target distribution. This method does not require Node.js.
+### Install Codex manually (only if the one-click install fails)
+
+In that distribution, run the [official Codex install script][6] as your normal user (without `sudo`). Node.js isn't needed.
 
 ```bash
 curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
-Follow any installer instructions to update your search path. Reopen the same distribution, run `codex` and sign in. Check again in CodexFlow, confirm the distribution and start a new agent.
+Follow any on-screen instructions, then close the terminal, reopen the same distribution, run `codex` and sign in. Finally click **Recheck** in CodexFlow and start a new agent.
 
 ---
 
-## 4. Manage distributions and shut down WSL (optional)
+## 4. Handy WSL commands (optional)
 
-Run only the [command][4] you need in PowerShell.
+Run these in PowerShell when needed. See [Microsoft's reference][4] for more.
 
-| Task | Command |
+| What you want | Command |
 | --- | --- |
-| List installed distributions and versions | `wsl -l -v` |
-| Change the default WSL distribution | `wsl --set-default Ubuntu` |
-| Stop all distributions after saving your work | `wsl --shutdown` |
+| See installed distributions and their versions | `wsl -l -v` |
+| Set the default distribution | `wsl --set-default Ubuntu` |
+| Close all distributions (save your work first) | `wsl --shutdown` |
 
 ---
 
-## Corporate certificates and network troubleshooting
+## Company networks: certificates and connection issues
 
-Only install certificates from a verified source. Save the PEM certificate as `/usr/local/share/ca-certificates/your-cert.crt` and update the certificate list.
+Your company network may require an internal certificate. Only install certificates from your IT team: save the PEM file as `/usr/local/share/ca-certificates/your-cert.crt`, then run:
 
 ```bash
 sudo update-ca-certificates
 ```
 
-For VPN or DNS issues, follow [Microsoft’s troubleshooting guide][7] to adjust `dnsTunneling` or temporarily switch back to NAT.
+If websites won't load or names won't resolve while on a VPN, see [Microsoft's troubleshooting guide][7] and try adjusting `dnsTunneling` or switching to Option B for now.
 
 ---
 
