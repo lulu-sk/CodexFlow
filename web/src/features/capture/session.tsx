@@ -3,7 +3,7 @@ import { useTranslation } from "react-i18next";
 import type { CaptureSettings } from "../../../../electron/captureSettings";
 import { FeedbackCenter } from "../feedback/center";
 import { persistImages } from "@/lib/clipboardImages";
-import { defaultPrivacy } from "./privacy";
+import { defaultPrivacy, type Unit } from "./privacy";
 import { freeze, nextPaint, decode, type Capture } from "./image";
 import { Editor } from "./editor";
 import type { Request } from "./entry";
@@ -19,7 +19,7 @@ function release(old?: Capture | null, keep?: Capture | null) {
 /** 限定在触发窗口的一轮截图或反馈。 */
 export default function Session({ request, settings, current, onPin, close }: Props) {
   const { t } = useTranslation("capture");
-  const feedback = request.mode === "feedback";
+  const [feedback, setFeedback] = useState(request.mode === "feedback");
   const [capture, setCapture] = useState<Capture | null>(null);
   const [editing, setEditing] = useState<Capture>();
   const [error, setError] = useState("");
@@ -36,11 +36,12 @@ export default function Session({ request, settings, current, onPin, close }: Pr
   }
   const pendingImage = useRef<Blob>();
   /** 外部图片和已合成的译图都作为新底图，不重复叠加旧标注。 */
-  async function imageCapture(file:Blob):Promise<Capture> {
+  async function imageCapture(file:Blob, panels:Unit[] = []):Promise<Capture> {
     const bitmap=await decode(file);
     const k=Math.min(innerWidth/bitmap.width,innerHeight/bitmap.height,1);
     const full={x:0,y:0,w:bitmap.width*k,h:bitmap.height*k};
-    return {shot:{bitmap,regions:[full],units:[],full,external:true},rect:full,shapes:[],
+    const units = panels.map(({ box, ...unit }) => ({ ...unit, box:{ x:box.x*k, y:box.y*k, w:box.w*k, h:box.h*k } }));
+    return {shot:{bitmap,regions:[full],units,full,external:true},rect:full,shapes:[],
       native:true,shadow:false,rounded:false,privacy:defaultPrivacy("feedback",settings)};
   }
   /** 等待菜单消失，并忽略旧请求。 */
@@ -57,11 +58,18 @@ export default function Session({ request, settings, current, onPin, close }: Pr
           if (result === undefined) throw Error("capture");
           if (!result) return close();
           const blob = new Blob([new Uint8Array(result.png)], { type: "image/png" });
+          if (result.feedback) {
+            // 只接收已合成的选区，沿用外图预览和手动检查提示，不重截桌面。
+            setFeedback(true);
+            const next = await imageCapture(blob, result.feedback);
+            if (ticket !== version.current) return release(next);
+            return replace(next);
+          }
           pendingImage.current = blob;
         }
         return await insert(pendingImage.current);
       }
-      const next=file ? await imageCapture(file) : await freeze(request.mode,settings);
+      const next=file ? await imageCapture(file) : await freeze("feedback",settings);
       if (ticket !== version.current) return release(next);
       if (file) setEditing(next);
       else replace(next);
@@ -98,18 +106,22 @@ export default function Session({ request, settings, current, onPin, close }: Pr
   return <>
     {feedback && <FeedbackCenter capture={capture} setCapture={replace} loading={loading} error={error} visible={!hidden && !editing}
       retake={() => take()} onClose={close} onImage={take} editShot={() => setEditing(capture ?? undefined)} />}
-    {editing && <Editor initial={editing} feedback onPin={blob => {
-      onPin(blob);
-      release(editing, capture);
-      setEditing(undefined);
-    }} onConfirm={async (next,image) => {
-      if (image) {
-        replace(await imageCapture(image));
-        release(next,capture);
-      } else replace(next);
-      setEditing(undefined);
-    }}
-      onCancel={() => { release(editing, capture); setEditing(undefined); }} />}
+    {/* 下层可能仍有原生弹窗，标注也要进入顶层才能接收鼠标和键盘。 */}
+    {editing && <dialog aria-label={t("edit")} className="border-0 bg-transparent p-0 backdrop:bg-transparent" onCancel={e => e.preventDefault()}
+      ref={dialog => { if (dialog && !dialog.open) dialog.showModal(); }}>
+      <Editor initial={editing} feedback onPin={blob => {
+        onPin(blob);
+        release(editing, capture);
+        setEditing(undefined);
+      }} onConfirm={async (next,image) => {
+        if (image) {
+          replace(await imageCapture(image));
+          release(next,capture);
+        } else replace(next);
+        setEditing(undefined);
+      }}
+        onCancel={() => { release(editing, capture); setEditing(undefined); }} />
+    </dialog>}
     {!feedback && !loading && error && <div className="fixed left-1/2 top-10 z-[9999] rounded-apple bg-black/90 p-4 text-white">{error} <button onClick={() => take()}>{t("retry")}</button> <button onClick={close}>×</button></div>}
   </>;
 }

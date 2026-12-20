@@ -107,13 +107,15 @@ function findDialogCancelButton(root: HTMLElement): HTMLButtonElement | null {
  * - Escape：触发“取消按钮”（取消）；若未找到取消按钮则关闭弹窗
  */
 function handleGlobalDialogKeydown(event: KeyboardEvent) {
-  if (!event || event.defaultPrevented) return;
+  if (!event || event.defaultPrevented || (event.key !== "Enter" && event.key !== "Escape")) return;
   // 右键菜单可能通过 Portal 挂在弹窗外，菜单内按键应由菜单处理。
   if (event.target instanceof Element && event.target.closest('[role="menu"], [data-cf-recording="true"]')) return;
 
   try {
     const list = Array.from(document.querySelectorAll<HTMLElement>(DIALOG_CONTENT_SELECTOR));
     if (list.length === 0) return;
+    // 反馈草稿和标注编辑器可能盖在报错弹窗上，回车和退出键只操作顶层。
+    if (document.querySelector("dialog[data-feedback][open], [data-capture-editor]")) return;
     const topmost = list.find((element) => element.getAttribute("role") === "alertdialog") ?? list[list.length - 1];
     if ((event as any).isComposing) return;
     // 让原生弹层先处理退出和确认，避免调档时误关窗口或直接创建工作区。

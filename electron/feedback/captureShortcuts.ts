@@ -7,10 +7,12 @@ import { isEditor, isPin } from "../desktop";
 import { getBaseUserDataDir, getFeatureFlags } from "../featureFlags";
 
 /** 只有最近聚焦过主窗口的实例可以在后台响应截图和贴图。 */
-export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolean, shortcuts: () => CaptureSettings["shortcuts"]) {
+export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolean, shortcuts: () => CaptureSettings["shortcuts"],
+  captureStandalone: (win: BrowserWindow) => void) {
   const directory = getFeatureFlags().multiInstanceEnabled ? getBaseUserDataDir() : undefined;
   const name = "capture-shortcut-owner";
   const registered = new Set<string>();
+  const unresponsive = new WeakMap<BrowserWindow, boolean>();
   let last: BrowserWindow | undefined;
   let token = "";
   let watcher: FSWatcher | undefined;
@@ -43,14 +45,15 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
     registered.clear();
   }
 
-  /** 前台只检测占用，实际按键交给页面，以免打断终端和快捷键录制。 */
+  /** 前台通常只检测占用，页面无响应时由主进程临时接管截图键。 */
   function bind(sender?: BrowserWindow) {
     release();
     if (quitting || !ownsShortcuts()) return;
     const { insert, pin } = shortcuts();
-    const pending = new Set([pin, insert].filter((key): key is string => !!key));
     const focused = BrowserWindow.getFocusedWindow();
-    const probe = focused && !isPin(focused.webContents);
+    const stalled = focused && unresponsive.get(focused);
+    const pending = new Set((stalled ? [insert] : [pin, insert]).filter((key): key is string => !!key));
+    const probe = focused && !stalled && !isPin(focused.webContents);
     if (directory && !probe && pending.size) {
       try {
         const current = watch(directory, { persistent: false }, (_, file) => {
@@ -70,7 +73,9 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
             if (!registered.has(key)) return;
             if (!ownsShortcuts()) return release();
             const win = last && !last.isDestroyed() ? last : BrowserWindow.getAllWindows().find(allowed);
-            if (win && !win.webContents.isDestroyed()) win.webContents.send("capture:shortcut", key === pin ? "pin" : "input");
+            if (!win || win.webContents.isDestroyed()) return;
+            if (key === insert && unresponsive.get(win)) return captureStandalone(win);
+            win.webContents.send("capture:shortcut", key === pin ? "pin" : "input");
           })) {
             registered.add(key);
             pending.delete(key);
@@ -99,6 +104,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
     if (isPin(win.webContents)) return bind();
     release();
     if (allowed(win)) claim(win);
+    if (unresponsive.get(win)) bind();
     if (isEditor(win.webContents) && !win.listeners("closed").includes(restoreShortcuts)) win.once("closed", restoreShortcuts);
   });
   app.on("browser-window-blur", restoreShortcuts);
@@ -106,6 +112,22 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
 
   /** 首次加载时窗口可能早于主窗口登记获得焦点，后台页面加载不能抢占归属。 */
   return (owner: BrowserWindow) => {
+    if (!unresponsive.has(owner)) {
+      unresponsive.set(owner, false);
+      owner.webContents.on("unresponsive", () => {
+        unresponsive.set(owner, true);
+        if (owner.isFocused()) bind();
+      });
+      /** 自动重载也会恢复页面，不能让系统快捷键继续拦截前台按键。 */
+      function resume() {
+        if (!unresponsive.get(owner)) return;
+        unresponsive.set(owner, false);
+        if (owner.isFocused()) release();
+        else if (owner === last && !BrowserWindow.getFocusedWindow()) bind();
+      }
+      owner.webContents.on("responsive", resume);
+      owner.webContents.on("did-finish-load", resume);
+    }
     if (owner !== last && owner.isFocused()) claim(owner);
     last ??= owner;
     bind(owner);

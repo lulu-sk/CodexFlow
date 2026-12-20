@@ -1,7 +1,7 @@
 import { t as translate } from "i18next";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff,
-  GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, ChevronDown, Droplet } from "lucide-react";
+  GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, MessageSquareText, ChevronDown, Droplet } from "lucide-react";
 import { Translation, type TranslationOutput } from "./translation";
 import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
 import { captureBase, detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
@@ -40,6 +40,7 @@ type Props = {
   doubleClick?: CaptureSettings["doubleClick"];
   onCancel: () => void;
   onConfirm: (value: Capture, blob?: Blob) => Promise<void>;
+  onFeedback?: (value: Capture, blob: Blob, translated: boolean) => Promise<void>;
   selectedInitially?: boolean;
   onClearHistory?: () => Promise<void>;
   onBrowse?: (delta: number, state: State) => Promise<void>;
@@ -62,7 +63,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 }
 
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
-export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
+export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
   const { t } = useTranslation("capture");
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
   // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
@@ -221,11 +222,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setHoverUnit(null);
   }
   /** 保留外图所有权直到用户确认。 */
-  async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "both" | "long" | "detect" | Blob) {
+  async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "both" | "feedback" | "long" | "detect" | Blob) {
     if (!rect || running.current) return;
     if (copyOnly && action === "confirm") action = "copy";
     if (action==="translate" && translation) { setTranslation(undefined);return; }
-    const outputView=action==="confirm" || action==="both" || action==="copy" || action==="pin" || action==="save";
+    const outputView=action==="confirm" || action==="both" || action==="feedback" || action==="copy" || action==="pin" || action==="save";
     if (translation && !outputView) setTranslation(undefined);
     running.current = true;
     setPending(action === "copyText" ? "copyText" : true);
@@ -289,6 +290,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       }
       const image=translation && outputView
         ? await translated.current?.image(action==="pin" && shot.desktop ? undefined : dimensions(state).width) : undefined;
+      if (action === "feedback") return await onFeedback?.(state, image ?? await encode(state, base), !!image);
       if (action === "confirm" || action === "both") {
         const blob = image ?? (feedback ? undefined : await encode(state, base));
         if (action === "both" && blob) {
@@ -380,6 +382,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         set({ ...state,rect:next,selected:true });
       }
       else if (k === "delete" && active !== undefined) remove(active);
+      else if (rect && e.ctrlKey && !e.altKey && !e.shiftKey && !e.metaKey && !e.repeat && k === "q") void perform("translate");
       else if (rect && e.ctrlKey && k === "t") void perform("pin");
       else if (rect && e.shiftKey && !e.ctrlKey && k === "c") void perform("copyText");
       else if (rect && e.shiftKey && !e.ctrlKey && e.code === "Minus") choose("watermark");
@@ -984,7 +987,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           <ToolButton title={t("long")+"  L"} disabled={!!shapes.length || !!mark.text || shot.long || shot.external || (shot.desktop && (!window.desktopCapture?.scroll || !scrollPanel))} onClick={() => perform("long")}><ScrollText size={15}/></ToolButton>
           <ToolButton title={t("ocr")+" · "+t("copyText")+" Shift+C"} onClick={() => perform("copyText")}><ScanText size={15}/></ToolButton>
           <button className="-ml-1 text-white/75 hover:text-white" title={t("previewText")} onClick={() => perform("ocr")}><ChevronDown size={13}/></button>
-          <ToolButton active={!!translation} title={translation?t("exitTranslation"):t("translate")+" · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>
+          <ToolButton active={!!translation} aria-keyshortcuts={translation ? "Escape" : "Control+Q"} title={translation?t("exitTranslation"):t("translate")+"  Ctrl+Q · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>
+          {onFeedback && <ToolButton title={t("convertToFeedback")} aria-label={t("feedback")} onClick={() => perform("feedback")}><MessageSquareText size={16}/></ToolButton>}
           <ToolButton title={t("pin")+"  Ctrl+T"} onClick={() => perform("pin")}><Pin size={15}/></ToolButton>
           <ToolButton title={t("save")} onClick={() => perform("save")}><Download size={15}/></ToolButton>
           </div>
@@ -1040,7 +1044,7 @@ function Hints({selected,tool,writing,browse,clear,style}: {selected:boolean;too
     if (clear) rows.push(["Ctrl+Shift+Delete","clearHistory"]);
     rows.push(["Esc","exitCapture"]);
   } else if (writing) rows.push(["Enter","newLine"],["Esc / Ctrl+Enter","finishText"],[wheel,"wheelSize"]);
-  else if (!tool) rows.push(["↑ ↓ ← →","moveArea"],["Ctrl / Alt + ↑ ↓ ← →","resizeArea"],[wheel,"growArea"],["Ctrl+T","pin"],["Shift+C","copyText"]);
+  else if (!tool) rows.push(["↑ ↓ ← →","moveArea"],["Ctrl / Alt + ↑ ↓ ← →","resizeArea"],[wheel,"growArea"],["Ctrl+T","pin"],["Ctrl+Q","translate"],["Shift+C","copyText"]);
   else {
     if (tool === "num") rows.push([t("clickDrag"),"drawNumber"],[t("captionButton"),"captionHint"]);
     if (tool === "text") rows.push(["T / Shift+8","text"],[t("text"),"editHint"]);

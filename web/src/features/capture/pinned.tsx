@@ -10,7 +10,7 @@ import { neutral, processImage, readQr, tableText, formulaText } from "./pin-ima
 
 const shortcuts: Record<string,string> = {selectText:"E",edit:"Space",annotations:"H",shadow:"Y",top:"T",others:"V",thumbnail:"R",pinLock:"L",
   pinTitle:"F2",close:"Escape",destroy:"Shift+Escape",copy:"Ctrl+C",save:"Ctrl+S",newGroup:"G",copyAll:"Shift+C",doc:"Shift+E",table:"Shift+O",
-  formula:"Shift+F",qr:"Shift+D",cw:"1",ccw:"2",flip:"3",vertical:"4",gray:"5",invert:"6",resetImage:"0"};
+  formula:"Shift+F",qr:"Shift+D",translate:"Ctrl+Q",cw:"1",ccw:"2",flip:"3",vertical:"4",gray:"5",invert:"6",resetImage:"0"};
 
 declare global {
   interface Window {

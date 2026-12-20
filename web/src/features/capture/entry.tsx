@@ -10,6 +10,7 @@ import type { DesktopResult } from "../../../../electron/desktop";
 import type { PersistImagesOptions, SavedImage } from "@/lib/clipboardImages";
 
 const Session = React.lazy(() => import("./session"));
+const modalSelector = '[aria-modal="true"],[data-cf-dialog-content],dialog[open]';
 export type Destination = { key: string; input: HTMLTextAreaElement; options: PersistImagesOptions; append: (image: SavedImage) => void };
 export type Request = { mode: Mode; target?: Destination; focus: HTMLElement | null; waitForMenu: boolean; desktop: () => Promise<DesktopResult | undefined> };
 
@@ -25,17 +26,22 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
   const { insert, feedback, pin } = settings.shortcuts;
   /** 冻结目标，禁止异步保存串到另一个标签。 */
   function start(mode: Mode) {
-    if (request || document.querySelector('[aria-modal="true"],[data-cf-dialog-content],dialog[open]')) return;
+    if (request) return;
+    const modal = Array.from(document.querySelectorAll(modalSelector)).at(-1);
+    if (modal && mode === "feedback") return;
     const popovers = document.querySelectorAll<HTMLElement>("[popover]:popover-open");
     const waitForMenu = document.visibilityState === "visible" && document.hasFocus() &&
       (popovers.length > 0 || !!document.querySelector('[role="menu"],[role="tooltip"]'));
     popovers.forEach(el => el.hidePopover());
-    const destination = current.current();
+    // 弹窗下的输入框不可操作，双击只复制，保留原弹窗和草稿。
+    const destination = modal ? undefined : current.current();
     setMenu(undefined);
     /** 普通截图从按键或点击直接发起，不等主界面重绘和编辑模块加载。 */
     async function grab() {
       const { units, full, regions } = collect();
-      return window.host.capture.desktop({ full, units, regions, settings, copyOnly: !destination });
+      const box = modal?.getBoundingClientRect();
+      const dialog = box?.width && box.height ? { x:box.x, y:box.y, w:box.width, h:box.height } : undefined;
+      return window.host.capture.desktop({ full, units, regions, dialog, settings, copyOnly: !destination });
     }
     let first = mode === "input" && !waitForMenu ? grab().catch(() => undefined) : undefined;
     /** 首次消费已在途的截图，失败后重试才重新取帧。 */
@@ -50,18 +56,17 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
     if (request) return;
     /** 输入法和快捷键录制期间让出按键。 */
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.repeat || e.defaultPrevented || document.querySelector('[aria-modal="true"],[data-cf-dialog-content],dialog[open],[data-cf-shortcut-recorder]:focus')) return;
+      if (e.isComposing || e.repeat || e.defaultPrevented) return;
       const combo = shortcutOf(e);
-      if (pin && combo === pin && !(e.target as HTMLElement)?.closest(".xterm")) {
-        e.preventDefault();
-        e.stopImmediatePropagation();
-        void pastePin();
-        return;
-      }
-      if (!combo || (combo !== insert && combo !== feedback) || checkShortcut(combo, combo === insert ? feedback : insert)) return;
+      if (!combo || (combo !== insert && combo !== feedback && combo !== pin)) return;
+      if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
+      if (combo !== insert && document.querySelector(modalSelector)) return;
+      if (combo === pin && e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (combo !== pin && checkShortcut(combo, combo === insert ? feedback : insert)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      start(combo === insert ? "input" : "feedback");
+      if (combo === pin) void pastePin();
+      else start(combo === insert ? "input" : "feedback");
     }
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
@@ -75,7 +80,7 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
   }, [insert,pin]);
   useEffect(() => window.host.capture.onShortcut(mode => {
     // 切回前台前已排队的全局按键也要避开快捷键录制。
-    if (document.querySelector("[data-cf-shortcut-recorder]:focus")) return;
+    if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
     if (mode === "pin") void pastePin(); else start("input");
   }), [request, settings]);
   /** 已完成截图或剪贴板图片在独立置顶窗口中显示。 */

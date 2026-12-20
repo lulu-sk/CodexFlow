@@ -135,6 +135,28 @@ describe("Dialog（全局 Enter 自动确认）", () => {
     expect(confirmed).toBe(1);
   });
 
+  it("在报错上方填写反馈或标注时，回车和退出不操作底层弹窗", async () => {
+    const calls: string[] = [];
+    const mounted = createMountedRoot();
+    cleanup = mounted.unmount;
+    await act(async () => mounted.root.render(<>
+      <Dialog open><DialogContent>
+        <button data-cf-dialog-primary="true" onClick={() => calls.push("confirm")} />
+        <button data-cf-dialog-cancel="true" onClick={() => calls.push("cancel")} />
+      </DialogContent></Dialog>
+      <dialog data-feedback open />
+    </>));
+    const layer = mounted.host.querySelector("dialog")!;
+    for (const key of ["Enter", "Escape"]) layer.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    layer.open = false;
+    layer.dataset.captureEditor = "";
+    for (const key of ["Enter", "Escape"]) layer.dispatchEvent(new KeyboardEvent("keydown", { key, bubbles: true }));
+    expect(calls).toEqual([]);
+    delete layer.dataset.captureEditor;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    expect(calls).toEqual(["confirm"]);
+  });
+
   it("危险主按钮不会被背景回车触发", async () => {
     let confirmed = 0;
     const mounted = createMountedRoot();

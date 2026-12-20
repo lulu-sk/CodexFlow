@@ -65,7 +65,19 @@ async function saveLocation(...folders: (string | undefined)[]) {
 
 /** 桌面采集仅从主窗口发起，反馈截图固定为调用方的可见页面。 */
 export function registerCapture(allowed: (win: BrowserWindow) => boolean, settings: Pick<typeof import("../settings"), "getSettings" | "updateSettings">) {
-  const bind = registerCaptureShortcuts(allowed, () => (settings.getSettings().capture ?? DEFAULT_CAPTURE).shortcuts);
+  /** 普通截图和无响应时的独立截图共用图片校验和贴图识别。 */
+  function desktop(owner: BrowserWindow, layout: DesktopLayout) {
+    return openDesktop(owner, layout, checkImage, data => selectableWords(desktopHelper,checkImage(data)));
+  }
+  const bind = registerCaptureShortcuts(allowed, () => (settings.getSettings().capture ?? DEFAULT_CAPTURE).shortcuts, owner => {
+    const { capture = DEFAULT_CAPTURE } = settings.getSettings();
+    // 无法读取页面布局时，已启用遮挡的用户先保护整个主窗口，可在编辑器中手动揭开。
+    const full = { x: 0, y: 0, w: 1, h: 1 };
+    const group = capture.mask.input[0];
+    const units = group ? [{ id: group + ":window", group, box: full }] : [];
+    void desktop(owner, { full, units, settings: capture, copyOnly: true, standalone: true })
+      .catch(error => console.warn("[capture] 独立截图失败", error));
+  });
   app.on("browser-window-focus", (_, win) => {
     if (isEditor(win.webContents)) {
       try { prepareReader(); } catch { /* 请求时仍能回退系统识别。 */ }
@@ -105,9 +117,9 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
       return true;
     },
     desktop: async (sender: Electron.WebContents, layout: DesktopLayout) => {
-      if (!layout?.full || !Array.isArray(layout.units) || layout.units.length > 10000) throw Error("layout");
+      if (!layout?.full || layout.standalone || !Array.isArray(layout.units) || layout.units.length > 10000) throw Error("layout");
       const owner = BrowserWindow.fromWebContents(sender)!;
-      return openDesktop(owner, layout, checkImage, data => selectableWords(desktopHelper,checkImage(data)));
+      return desktop(owner, layout);
     },
     detect: (_: Electron.WebContents, bytes: Uint8Array) => detect(desktopHelper, checkImage(bytes)),
     frame: async (sender: Electron.WebContents) => {

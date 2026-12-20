@@ -8,16 +8,17 @@ import { useScreenshot } from "./entry";
 vi.mock("i18next", () => ({ t: (key: string) => key }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
-it("普通截图在按键回调内即请求取帧，弹窗、反馈和重复按键不提前读取桌面", async () => {
+it("弹窗前本地和全局截图键都立即取帧且不碰草稿，反馈和重复按键不读取桌面", async () => {
   const desktop = vi.fn().mockResolvedValue(null), onShortcut = vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut, desktop } });
   const host = document.createElement("div");
   const root = createRoot(host);
   const settings = { ...DEFAULT_CAPTURE, shortcuts: { insert: "F8", pin: null, feedback: "F9" } };
+  const target = vi.fn();
   /** 只挂载入口，故意让截图编辑器保持未加载。 */
   function Main() {
-    useScreenshot(settings, () => undefined, () => {});
+    useScreenshot(settings, target, () => {});
     return null;
   }
   /** 模拟用户自行设置的快捷键。 */
@@ -30,15 +31,25 @@ it("普通截图在按键回调内即请求取帧，弹窗、反馈和重复按�
     await act(async () => root.render(<Main/>));
     modal.open = true;
     document.body.append(modal);
-    press("F8");
-    // 启动选项可能在全局按键绑定后才弹出。
-    const globalKey = onShortcut.mock.calls[0][0];
-    globalKey("input");
-    modal.remove();
+    press("F9");
     press("F8", true);
     expect(desktop).not.toHaveBeenCalled();
+    await act(async () => press("F8"));
+    expect(desktop).toHaveBeenCalledWith(expect.objectContaining({ copyOnly: true }));
+    expect(modal.open).toBe(true);
+    modal.remove();
+    const error = document.createElement("div");
+    error.dataset.cfDialogContent = "true";
+    document.body.append(error);
+    await act(async () => root.render(<Main key="dialog"/>));
+    await act(async () => onShortcut.mock.calls.at(-1)![0]("input"));
+    error.remove();
+    expect(target).not.toHaveBeenCalled();
+    expect(desktop).toHaveBeenCalledTimes(2);
+    desktop.mockClear();
     visibility.mockReturnValue("hidden");
-    await act(async () => globalKey("input"));
+    await act(async () => root.render(<Main key="background"/>));
+    await act(async () => onShortcut.mock.calls.at(-1)![0]("input"));
     expect(desktop).toHaveBeenCalledOnce();
     visibility.mockReturnValue("visible");
     desktop.mockClear();

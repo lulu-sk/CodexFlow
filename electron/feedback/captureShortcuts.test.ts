@@ -17,7 +17,7 @@ vi.mock("../featureFlags", () => ({ getBaseUserDataDir: () => dir, getFeatureFla
 let dir: string;
 const send = vi.fn();
 const main = { isDestroyed: () => false, isFocused: () => BrowserWindow.getFocusedWindow() === main,
-  webContents: { isDestroyed: () => false, send } } as unknown as BrowserWindow;
+  webContents: Object.assign(new EventEmitter(), { isDestroyed: () => false, send }) } as unknown as BrowserWindow;
 const pin = { webContents: {} } as BrowserWindow;
 
 beforeEach(() => {
@@ -29,14 +29,15 @@ beforeEach(() => {
 afterEach(() => {
   app.emit("will-quit");
   app.removeAllListeners();
+  main.webContents.removeAllListeners();
   vi.useRealTimers();
   vi.resetAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
 
 /** 模拟两个可全局注册的键和一个仅页面内使用的反馈键。 */
-function setup() {
-  return registerCaptureShortcuts(win => win === main, () => ({ insert: "F8", pin: "F9", feedback: "F10" }));
+function setup(standalone = vi.fn()) {
+  return registerCaptureShortcuts(win => win === main, () => ({ insert: "F8", pin: "F9", feedback: "F10" }), standalone);
 }
 
 /** 只收到主窗口聚焦才允许取得归属。 */
@@ -116,6 +117,33 @@ it("回到前台录制时停止重试，归属路径失效时不注册全局按�
   focus(main);
   await blur();
   expect(globalShortcut.register).toHaveBeenCalledTimes(2);
+});
+
+it.each(["responsive", "did-finish-load"])("主界面无响应时前后台都能独立截图，%s 后交还快捷键", async event => {
+  const standalone = vi.fn();
+  const bind = setup(standalone);
+  focus(main);
+  bind(main);
+  bind(main);
+  expect(main.webContents.listenerCount("unresponsive")).toBe(1);
+  const register = vi.mocked(globalShortcut.register);
+  register.mockClear();
+  main.webContents.emit("unresponsive");
+  expect(register.mock.calls.map(([key]) => key)).toEqual(["F8"]);
+  const trigger = register.mock.calls[0][1];
+  trigger();
+  expect(standalone).toHaveBeenCalledWith(main);
+  main.webContents.emit(event);
+  trigger();
+  expect(standalone).toHaveBeenCalledOnce();
+  await blur();
+  main.webContents.emit("unresponsive");
+  register.mock.calls.at(-1)![1]();
+  expect(standalone).toHaveBeenCalledTimes(2);
+  expect(send).not.toHaveBeenCalledWith("capture:shortcut", "input");
+  main.webContents.emit(event);
+  register.mock.calls.at(-1)![1]();
+  expect(send).toHaveBeenCalledWith("capture:shortcut", "input");
 });
 
 it("单实例保持前台检测后释放、后台注册，不创建共享文件", async () => {
