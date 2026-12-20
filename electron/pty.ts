@@ -6,7 +6,7 @@ import { CodexReplayModes, createCodexReplaySnapshot } from './codex/terminalRep
 import { parseModelOutput, type ModelReceiptReader } from './providers/modelReceipt';
 import type { BuiltInAgentProviderId } from './providers/ids';
 import settings from './settings.js';
-import { resolveWindowsShell, type TerminalMode } from './shells.js';
+import { geminiPowerShellCommand, resolveWindowsShell, type TerminalMode } from './shells.js';
 import type { IPty } from 'node-pty';
 import * as pty from 'node-pty';
 import { BrowserWindow } from 'electron';
@@ -816,6 +816,8 @@ export class PTYManager {
       const isWinShell = mode === 'windows' || mode === 'pwsh' || mode === 'cmd';
       // 只在内置引擎失败时让专用 shell 同步退出，避免后续消息落入命令提示符。
       if (isWinShell) {
+        if (mode !== 'cmd' && opts.modelProvider === 'gemini')
+          startupCmd = geminiPowerShellCommand(startupCmd);
         const onError = mode === 'cmd' ? ' || exit' : '; if (!$? -or $LASTEXITCODE) { if ($LASTEXITCODE) { exit $LASTEXITCODE }; exit 1 }';
         this.queuePendingWindowsStartup(id, {
           startupNotice,

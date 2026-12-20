@@ -459,6 +459,25 @@ describe('PTYManager', () => {
   });
 
   it.each([
+    ['windows', 'gemini', ' --yolo'],
+    ['pwsh', 'gemini', ' --yolo'],
+    ['windows', "& 'gemini'", " '--resume' 'latest'"],
+    ['pwsh', "& 'gemini'", " '-i' 'hello there'"],
+    ['pwsh', "& './bin/gemini.cmd'", " '--resume' 'latest'"],
+  ] as const)('%s 使用 Gemini 的应用入口并保留参数 %s%s', async (terminal, entry, args) => {
+    const { win } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal, modelProvider: 'gemini', startupCmd: entry + args });
+    manager.ready(id);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    const sent = proc.write.mock.calls[0][0];
+    expect(sent).toContain(entry.includes('/') ? entry + args + ';' : '}' + args + ';');
+    expect(sent.includes('Get-Command gemini -CommandType Application')).toBe(!entry.includes('/'));
+  });
+
+  it.each([
     ['windows', 'codex'], ['pwsh', 'claude'], ['cmd', 'gemini'], ['wsl', 'antigravity'], ['cmd', 'grok'],
   ] as const)('%s 下 %s 异常退出后恢复终端、送出末尾输出并停止写入', async (terminal, modelProvider) => {
     const { win, send } = createWindowStub();

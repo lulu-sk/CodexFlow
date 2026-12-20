@@ -13,6 +13,35 @@ export type WindowsShellResolution = {
   kind: WindowsShellKind;
 };
 
+// 直接运行 npm 清单声明的入口，避免批处理再次展开提示词中的环境变量和双引号。
+const geminiLauncher = [
+  "& {",
+  "  $app = (Get-Command gemini -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source;",
+  "  $dir = Split-Path -LiteralPath $app;",
+  "  $pkg = Join-Path $dir 'node_modules/@google/gemini-cli';",
+  "  $manifest = Join-Path $pkg 'package.json';",
+  "  if ($app -like '*.cmd' -and [IO.File]::Exists($manifest)) {",
+  "    $bin = ([IO.File]::ReadAllText($manifest) | ConvertFrom-Json).bin;",
+  "    if ($bin -isnot [string]) { $bin = $bin.gemini };",
+  "    $args = @((Join-Path $pkg $bin)) + $args;",
+  "    $app = Join-Path $dir 'node.exe';",
+  "    if (![IO.File]::Exists($app)) { $app = 'node.exe' }",
+  "  } elseif ($app -match '\\.(cmd|bat)$' -and $args -match '[%\"&|<>^!\\r\\n]') {",
+  "    $app = [IO.Path]::ChangeExtension($app, 'ps1');",
+  "  };",
+  // 旧版 PowerShell 会拆开整句带引号的参数，显式包裹并转义内部双引号和末尾反斜杠。
+  "  if ($app -like '*.exe' -and (Get-Variable PSNativeCommandArgumentPassing -ValueOnly -ErrorAction Ignore) -notin 'Standard','Windows') {",
+  "    $args = @(foreach ($arg in $args) { '\"' + ($arg -replace '(\\\\*)\"', '$1$1\"\"' -replace '(\\\\+)$', '$1$1') + '\"' })",
+  "  };",
+  "  & $app @args",
+  "}",
+].join(" ");
+
+/** 只替换内置 Gemini 的命令名，保留自定义路径和 PowerShell 参数表达式。 */
+export function geminiPowerShellCommand(command: string): string {
+  return command.replace(/^(?:gemini|& 'gemini')(?=\s|$)/, () => geminiLauncher);
+}
+
 export function normalizeTerminal(raw: unknown): TerminalMode {
   const v = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   if (v === "pwsh") return "pwsh";
