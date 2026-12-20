@@ -1,9 +1,10 @@
 export const groups = ["projects", "tabs", "terminal", "history", "input"] as const;
-export const historyLimits = [0, 1, 3, 8, 20] as const;
+export const MAX_HISTORY = 99999;
+export const historyKinds = ["screens", "areas", "pins", "openPins"] as const;
+export type HistoryKind = typeof historyKinds[number];
 export type Group = typeof groups[number];
 export type CaptureSettings = {
-  /** 所有快捷键默认留空，用户设置后才注册。 */
-  shortcuts: { insert: string | null; feedback: string | null; pin: string | null };
+  shortcuts: { insert: string | null; feedback: string | null; pin: string | null; restore?: string | null };
   /** 两个场景各自默认遮挡哪些区域。 */
   mask: { feedback: Group[]; input: Group[] };
   /** ui：按界面尺寸保存（高分屏缩到 1x）；native：保留原始像素。 */
@@ -11,21 +12,37 @@ export type CaptureSettings = {
   doubleClick: "both" | "insert" | "copy";
   saveFolder: string;
   datedName: boolean;
-  /** 只保存在本窗口内存中，0 表示禁用。 */
-  historyLimit: typeof historyLimits[number];
+  /** 截图、选区和每组已关闭的贴图独立计数，0 表示禁用。 */
+  historyLimit: number;
+  areaLimit: number;
+  pinLimit: number;
+  historyFolder: string;
+  historyMaxMB: number;
+  restoreOpenPins: boolean;
+  pinOrder: "closed" | "created";
 };
 
 
 export const DEFAULT_CAPTURE: CaptureSettings = {
-  shortcuts: { insert: null, feedback: null, pin: null },
+  shortcuts: { insert: null, feedback: null, pin: null, restore: "Ctrl+3" },
   mask: { feedback: ["projects", "tabs", "terminal", "history", "input"], input: [] },
   resolution: "native",
   doubleClick: "both",
   saveFolder: "",
   datedName: true,
-  historyLimit: 8,
+  historyLimit: 100,
+  areaLimit: 100,
+  pinLimit: 100,
+  historyFolder: "",
+  historyMaxMB: 1024,
+  restoreOpenPins: true,
+  pinOrder: "closed",
 };
 
+/** 只接受设置页允许的整数，避免负数或小数意外删除记录。 */
+function limit(value: unknown, fallback = 100, min = 0) {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= MAX_HISTORY ? value : fallback;
+}
 
 /** 从旧配置补齐缺项，无效遮挡配置回到安全默认值。 */
 export function normalizeCapture(raw?: Partial<CaptureSettings>): CaptureSettings {
@@ -36,19 +53,27 @@ export function normalizeCapture(raw?: Partial<CaptureSettings>): CaptureSetting
       mask[mode] = groups.filter(id => list.includes(id));
   }
   const shortcuts = { ...DEFAULT_CAPTURE.shortcuts };
-  for (const action of ["insert", "feedback", "pin"] as const) {
+  for (const action of ["insert", "feedback", "pin", "restore"] as const) {
     const key = raw?.shortcuts?.[action];
     if (key === null) shortcuts[action] = null;
     if (typeof key === "string" && /^(?:(?:Ctrl|Alt|Shift)\+)+(?:[A-Z0-9]|F\d{1,2})$|^F(?:[1-9]|1[0-2])$/.test(key))
       shortcuts[action] = key;
   }
-  const saveFolder=typeof raw?.saveFolder==="string" && !/[\x00-\x1f]/.test(raw.saveFolder) ? raw.saveFolder : "";
+  if ([shortcuts.insert, shortcuts.feedback, shortcuts.pin].includes(shortcuts.restore ?? null)) shortcuts.restore = null;
+  /** 目录来自配置文件或目录选择器，主进程使用前再检查绝对路径。 */
+  const folder = (v: unknown) => typeof v === "string" && !/[\x00-\x1f]/.test(v) ? v : "";
   return {
-    shortcuts, mask, saveFolder,
+    shortcuts, mask, saveFolder: folder(raw?.saveFolder), historyFolder: folder(raw?.historyFolder),
     resolution: raw?.resolution === "ui" ? "ui" : "native",
     doubleClick: raw?.doubleClick === "insert" || raw?.doubleClick === "copy" ? raw.doubleClick : DEFAULT_CAPTURE.doubleClick,
     datedName: raw?.datedName !== false,
-    historyLimit: historyLimits.find(n => n === raw?.historyLimit) ?? DEFAULT_CAPTURE.historyLimit,
+    // 旧版默认是每窗口 8 张，升级时仅替换旧默认值，保留已关闭和其他限额。
+    historyLimit: raw?.historyLimit === 8 && raw.areaLimit === undefined ? DEFAULT_CAPTURE.historyLimit : limit(raw?.historyLimit),
+    areaLimit: limit(raw?.areaLimit),
+    pinLimit: limit(raw?.pinLimit),
+    historyMaxMB: limit(raw?.historyMaxMB, DEFAULT_CAPTURE.historyMaxMB, 1),
+    restoreOpenPins: raw?.restoreOpenPins !== false,
+    pinOrder: raw?.pinOrder === "created" ? "created" : "closed",
   };
 }
 

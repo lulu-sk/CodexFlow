@@ -19,6 +19,11 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     listAutoProfiles: vi.fn().mockResolvedValue({ ok: true, items: [] }),
     listWorktreeProfiles: vi.fn().mockResolvedValue({ ok: true, items: [] }),
   };
+  const capture = {
+    storage: vi.fn().mockResolvedValue({history:{folder:"/example/captures",bytes:3145728,limitBytes:4194304,
+      sizes:{screens:786432,pins:262144,openPins:2097152},counts:{screens:1,areas:2,pins:3,openPins:1},revision:"original"}}),
+    clearHistory: vi.fn().mockResolvedValue({ok:true}),
+  };
   const history = {
     findEmptySessions: vi.fn()
       .mockResolvedValueOnce({ ok: true, networkIncomplete: true, candidates: [
@@ -47,7 +52,7 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     .mockResolvedValueOnce({ ok: false, error: "timeout" })
     .mockResolvedValue({ ok: true, available: true, path: "pwsh.exe" });
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { history, storage, debug: { reset }, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition, openPath } });
+  vi.stubGlobal("host", { history, storage, capture, debug: { reset }, settings: { sessionRoots, createGlobalRule }, wsl: { listDistros }, utils: { getHomeDir, detectPwsh, pathExists, openPathAtPosition, openPath } });
   const root = createRoot(document.createElement("div"));
   const values = { locale: "en" } as SettingsDialogProps["values"];
   values.providers = {
@@ -180,6 +185,29 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
       "settings:dataStorage.sessionFiles", "settings:appData.label", "settings:dataStorage.instances",
     ]);
     const cache = document.querySelector("[aria-labelledby='settings-storage-cache']")!;
+    const records = document.querySelector('[aria-label="capture:instanceHistory"]')!;
+    expect(records.textContent).toContain("/example/captures");
+    const meter = records.querySelector('[role="meter"]')!;
+    expect(meter.getAttribute("aria-valuetext")).toBe("1.00 MB / 4.00 MB");
+    expect(meter.getAttribute("aria-valuenow")).toBe("25");
+    expect(records.textContent).toContain("25%");
+    expect(records.textContent).toContain("768 KB");
+    expect(records.textContent).toContain("256 KB");
+    expect(records.querySelector('input[type="checkbox"]')).toBeNull();
+    await clickButton("capture:clearRecords",records);
+    expect(records.querySelectorAll('input:checked')).toHaveLength(0);
+    const boxes = records.querySelectorAll<HTMLInputElement>('input[type="checkbox"]');
+    expect(boxes).toHaveLength(4);
+    await act(async () => boxes[3].click());
+    expect(records.textContent).toContain("capture:removeOpenPins");
+    await act(async () => boxes[3].click());
+    await act(async () => boxes[1].click());
+    await clickButton("capture:clearSelected",records);
+    expect(capture.clearHistory).not.toHaveBeenCalled();
+    expect(records.textContent).not.toContain("capture:removeOpenPins");
+    await clickButton("capture:clearNow",records);
+    expect(capture.clearHistory).toHaveBeenCalledWith(["areas"],"original");
+    expect(records.querySelectorAll('input:checked')).toHaveLength(0);
     expect(cache.textContent).toContain("settings:appData.clean");
     expect(cache.textContent).toContain("historyCache.usage");
     await clickButton("historyCache.clean", cache);

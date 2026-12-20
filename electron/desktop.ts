@@ -1,4 +1,5 @@
-import { BrowserWindow, desktopCapturer, ipcMain, Menu, screen } from "electron";
+import { app, BrowserWindow, desktopCapturer, ipcMain, Menu, screen } from "electron";
+import { CaptureHistory, historyPath, validBox, type PinEntry, type PinState } from "./captureHistory";
 import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
@@ -17,26 +18,34 @@ export type DesktopLayout = {
 };
 export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
 export type DesktopResult = { png: Uint8Array; pin: boolean; feedback?: DesktopLayout["units"]; bounds?: Box; original?: Uint8Array } | null;
-type Snapshot = { id:string; frame: DesktopFrame; chunks: Buffer[]; edit: string; bytes: number };
-const histories = new WeakMap<BrowserWindow, Snapshot[]>();
-const HISTORY_BYTES = 96 * 1024 * 1024;
-let historyLimit = DEFAULT_CAPTURE.historyLimit;
+let historySettings = DEFAULT_CAPTURE;
+let store: CaptureHistory | undefined;
 
-/** 保存设置后立即收紧所有窗口的上限，关掉再打开也不会恢复旧画面。 */
-export function setDesktopHistoryLimit(limit: CaptureSettings["historyLimit"]) {
-  if (limit === historyLimit) return;
-  historyLimit = limit;
-  for (const owner of BrowserWindow.getAllWindows()) {
-    const history = histories.get(owner);
-    if (history && history.length > limit) history.length = limit;
+/** 所有窗口共用当前实例的读写队列，目录仅从主进程配置解析。 */
+export function desktopHistory() {
+  if (store) return store;
+  try {
+    const folder = historyPath(app.getPath("userData"),historySettings.historyFolder);
+    return store = [...pins.values()].find(p => p.history.folder === folder)?.history ?? new CaptureHistory(folder);
+  } catch (error) {
+    // 配置文件中的无效路径只禁用持久化，不把隐私图片改存到其他位置。
+    historyError(error);
+    return store = new CaptureHistory("");
   }
 }
 
-/** 设置页仅能查询或清空发起窗口的记录，不向它返回全屏图像。 */
-export function desktopHistoryCount(owner: BrowserWindow, clear = false) {
-  const history = histories.get(owner);
-  if (clear && history) history.length = 0;
-  return history?.length ?? 0;
+/** 历史不可用时仍允许正常截图、复制和贴图。 */
+export function historyError(error: unknown) {
+  console.warn("[capture] 无法读写截图历史", error);
+}
+
+/** 只在设置变化时切换存储，旧目录中的记录不自动搬移或删除。 */
+export function setDesktopHistory(settings: CaptureSettings) {
+  const changed = settings.historyFolder !== historySettings.historyFolder;
+  const trim = settings.historyMaxMB !== historySettings.historyMaxMB || settings.pinLimit !== historySettings.pinLimit;
+  historySettings = settings;
+  if (changed) store = undefined;
+  if (changed || trim) void desktopHistory().enforce(settings).catch(historyError);
 }
 
 export const desktopHelper = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "desktop-capture.exe");
@@ -139,7 +148,21 @@ async function portable(owner: BrowserWindow, win: BrowserWindow): Promise<Deskt
   return { area: { x, y, w, h }, owner: { x: b.x, y: b.y, w: b.width, h: b.height }, front: 0, displays: regions, regions: [], pixels };
 }
 
-const pins = new Map<Electron.WebContents, number>();
+const pins = new Map<Electron.WebContents, {id:string;group:number;history:CaptureHistory;owner:BrowserWindow}>();
+/** 聚焦贴图时由创建它的主窗口接管本实例的快捷键。 */
+export function pinOwner(sender: Electron.WebContents) {
+  return pins.get(sender)?.owner;
+}
+/** 从贴图触发恢复时优先使用该组，主窗口可以找回所有组的记录。 */
+export function focusedPinGroup() {
+  const win = BrowserWindow.getFocusedWindow();
+  return win && pins.get(win.webContents)?.group || undefined;
+}
+/** 只关闭已确认删除的编号，保留磁盘不足等原因未入库的贴图。 */
+export function clearOpenPins(history: CaptureHistory, ids: ReadonlySet<string>) {
+  for (const [sender,pin] of pins)
+    if (pin.history === history && ids.has(pin.id)) BrowserWindow.fromWebContents(sender)?.destroy();
+}
 const through = new Set<BrowserWindow>();
 
 /** 穿透时贴图接收不到右键，主窗口可以统一恢复操作。 */
@@ -244,7 +267,12 @@ export function prepareDesktop(owner: BrowserWindow) {
 }
 
 /** 贴图只能调整自己的大小、位置和置顶状态，源窗口关闭时释放。 */
-export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: Uint8Array) => Promise<import("./feedback/ocr").PinWord[][]>, bounds?: Box, original?: Uint8Array, historyId?:string) {
+export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: Uint8Array) => Promise<import("./feedback/ocr").PinWord[][]>, validate: (bytes:Uint8Array) => Buffer, bounds?: Box, original?: Uint8Array, restore?: {pin:PinEntry;history:CaptureHistory;startup:boolean}) {
+  const restored = restore?.pin;
+  const history = restore?.history ?? desktopHistory();
+  const id = restored?.id ?? randomUUID();
+  const group = restored?.group ?? 1;
+  let title = typeof restored?.title === "string" ? restored.title.slice(0,120) : "";
   const surface = preparePin(owner);
   pinStandby = undefined;
   const { win, loaded, close, child } = surface;
@@ -282,6 +310,15 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
   const target = bounds ?? (windows ? { ...screen.dipToScreenPoint({x:area.x+32,y:area.y+32}),
     w:Math.max(1,Math.round(w*initial*ratio)),h:Math.max(1,Math.round(h*initial*ratio)) } : undefined);
   let physical = windows && target ? { ...target } : undefined;
+  /** 只记录图片窗口的位置，不记编辑面板临时放大的尺寸。 */
+  function state(): PinState {
+    const b = beforePanel ?? win.getBounds();
+    return {group:pins.get(sender)?.group ?? group, title, bounds:physical ? {...physical} : {x:b.x,y:b.y,w:b.width,h:b.height}};
+  }
+  /** 关闭前先排队写入状态，连续按恢复键时也能读到刚关闭的图。 */
+  function saveState(action: "close" | "destroy" | "update" = "update") {
+    void history.updatePin(historySettings,id,state(),action).catch(historyError);
+  }
   let anchor: { x:number; y:number; box:Electron.Rectangle } | undefined;
   let positioner: ReturnType<typeof spawn> | undefined;
   let pendingZoom: Box | undefined;
@@ -364,6 +401,8 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
         return win.getContentSize();
       }
       case "commit": {
+        const image = validate(value?.png);
+        const clean = value.original ? validate(value.original) : undefined;
         const {width,height} = value ?? {};
         if (!beforePanel || !Number.isInteger(width) || !Number.isInteger(height) || width<1 || height<1 || width*height>32000000) throw Error("size");
         // 编辑时旋转已合入新图，裁剪时按原来的缩放比例恢复窗口。
@@ -375,10 +414,11 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
           physical.h=Math.max(1,Math.round(physical.h*height/(rotated ? w : h)));
         }
         w=width; h=height; rotated=false;
+        void history.savePin(historySettings,id,state(),image,clean).catch(historyError);
         return;
       }
       case "lock": locked = value === true; if (locked) stop(); return;
-      case "title": if (typeof value === "string" && value.length<=120) win.setTitle(value); return;
+      case "title": if (typeof value === "string" && value.length<=120) { title=value; win.setTitle(value); saveState(); } return;
       case "menu": return pinMenu(win,value);
       case "rotate": rotated = value === true; return;
       case "words": return words(value);
@@ -397,26 +437,21 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
         through.add(win);
         win.blur();
         return;
-      case "groups": return [...new Set([1,...pins.values()])].sort((a,b)=>a-b);
-      case "destroy": {
-        const history = histories.get(owner);
-        const index = history?.findIndex(item => item.id === historyId) ?? -1;
-        if (index>=0) history!.splice(index,1);
-        return close();
-      }
+      case "groups": return [...new Set([1,...Array.from(pins.values(),p=>p.group)])].sort((a,b)=>a-b);
+      case "destroy": saveState("destroy"); return close();
       case "group":
-        if (Number.isInteger(value) && value>=1 && value<=101) pins.set(sender,value);
+        if (Number.isInteger(value) && value>=1 && value<=101) { pins.set(sender,{id,group:value,history,owner}); saveState(); }
         return;
       case "others":
         if (!value) return restorePeers();
-        for (const [other,group] of pins) {
-          if (other === sender || (value === "group" && group !== pins.get(sender))) continue;
+        for (const [other,peerPin] of pins) {
+          if (other === sender || (value === "group" && peerPin.group !== pins.get(sender)?.group)) continue;
           const peer = BrowserWindow.fromWebContents(other);
           if (peer?.isVisible()) { hidden.add(peer); peer.hide(); }
         }
         return;
       case "move": {
-        if (value === undefined) follow?.();
+        if (value === undefined && follow) { follow(); saveState(); }
         stop();
         // 125% 和 150% 屏上的指针坐标包含小数，最后交给窗口时才取整。
         if (!Number.isFinite(value?.x) || !Number.isFinite(value?.y) || Math.abs(value.x)+Math.abs(value.y)>32768) return;
@@ -437,7 +472,7 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
         dragging = setInterval(follow,1);
         return;
       }
-      case "close": return close();
+      case "close": saveState("close"); return close();
     }
   });
   const timeout = setTimeout(close,10000);
@@ -472,13 +507,16 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
     await loaded;
     // 隐藏窗口的刷新回调可能被系统暂停，先以完全透明的空页参与合成。
     win.showInactive();
-    sender.send("pin:start",{png,initial,original});
+    if (title) win.setTitle(title);
+    sender.send("pin:start",{png,initial,original,group,title});
     await ready;
     if (win.isDestroyed()) throw Error("pin");
     // 图片加载回调早于窗口合成，只读回一个像素等待这张贴图的首帧提交。
     if (windows) await sender.capturePage({x:0,y:0,width:1,height:1});
-    pins.set(sender,1);
-    win.focus();
+    pins.set(sender,{id,group,history,owner});
+    if (!restored) void history.savePin(historySettings,id,state(),png,original).catch(historyError);
+    // 后台启动恢复只展示贴图，不能抢走其他实例的输入焦点。
+    if (!restore?.startup) win.focus();
     if (!overlay) scheduleWarmup(owner);
   } catch (error) { close(); throw error; }
   finally { clearTimeout(timeout); }
@@ -530,6 +568,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
   standby = undefined;
   overlay = win;
   let result: DesktopResult = null;
+  const history = desktopHistory();
   let crop: Box | undefined;
   /** 让滚轮直接到选区下的真实窗口，工具条留在选区外。 */
   function aperture(box?: Box) {
@@ -571,37 +610,27 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
       const center = { x: display.x + Math.floor(display.w / 2), y: display.y + Math.floor(display.h / 2) };
       display.scaleFactor = screen.getDisplayNearestPoint(screen.screenToDipPoint(center)).scaleFactor;
     }
-    // 历史仅属于发起窗口，显示器布局变化后不沿用旧坐标。
-    const history = (histories.get(owner) ?? []).filter(item => JSON.stringify(item.frame.displays) === JSON.stringify(frame.displays));
-    if (!histories.has(owner)) owner.once("closed",() => histories.delete(owner));
-    histories.set(owner,history);
-    /** 只记录成功输出的截图，整屏数据留在内存并受总量和条数双重限制。 */
-    function remember(edit: unknown,index: number,id: string) {
-      if (!historyLimit || !Number.isInteger(index) || index < 0 || index > history.length) return;
-      if (typeof edit !== "string" || !edit || edit.length > 16000000) return;
-      const source = index ? history[index-1] : { frame,chunks };
-      const bytes = source.chunks.reduce((sum,b) => sum+b.length,source.frame.pixels.length)+edit.length*2;
-      // 单张超出上限时跳过它，保留仍可用的旧截图。
-      if (bytes > HISTORY_BYTES) return;
-      if (index) history.splice(index-1,1);
-      history.unshift({ ...source,edit,bytes,id });
-      let total = 0, count = 0;
-      while (count < Math.min(history.length,historyLimit) && (total += history[count].bytes) <= HISTORY_BYTES) count++;
-      history.length = count;
-    }
+    // 历史盘断开或繁忙时直接进入本次截图，不能拖住快捷键。
+    const key = JSON.stringify(frame.displays);
+    const empty = {screens:[] as string[],areas:[] as Box[]};
+    const pages = await Promise.race([
+      history.pages(key,historySettings).catch(error => { historyError(error); return empty; }),
+      new Promise<typeof empty>(resolve => setTimeout(resolve,350,empty)),
+    ]);
+    let viewed: Awaited<ReturnType<CaptureHistory["screen"]>> & {index:number} | undefined;
     ipcMain.handle("desktop.action", async (event, name, value) => {
       if (win.isDestroyed() || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
       switch (name) {
         case "init": {
-          if (!Number.isInteger(value) || value < 1 || value > history.length) throw Error("index");
-          const index = value;
-          const item = history[index-1];
+          if (!Number.isInteger(value) || value < 1 || value > pages.screens.length || !historySettings.historyLimit) throw Error("index");
+          const item = await history.screen(pages.screens[value-1]);
+          viewed = { ...item,index:value };
           if (item.chunks.length) {
             win.webContents.send("desktop:size",area.w,area.h);
             for (const chunk of item.chunks) win.webContents.send("desktop:pixels",chunk);
           }
           win.webContents.send("desktop:end");
-          return { ...item.frame, edit:item.edit };
+          return { ...frame,pixels:item.pixels,edit:item.edit };
         }
         case "ready":
           // 空页完全透明，冻结后的桌面不透明。首次读回仍可能拿到空帧。
@@ -618,7 +647,6 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           scheduleWarmup(owner);
           return;
         case "finish": {
-          const id = randomUUID();
           if (value?.png) {
             const png = validate(value.png);
             let bounds: Box | undefined;
@@ -632,7 +660,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
             if (value.pin === true) {
               // 跨屏拼图由贴图窗自动适配，没有原位边界时也要保留已遮挡的底图。
               const original = value.original ? validate(value.original) : undefined;
-              await openPin(owner,png,words,bounds,original,id);
+              await openPin(owner,png,words,validate,bounds,original);
               if (win.isDestroyed()) return;
               win.hide();
             } else if (value.feedback !== undefined) {
@@ -644,11 +672,25 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
               result = { png:value.png, pin:false, feedback };
             } else result = { png:value.png, pin:false };
           }
-          remember(value?.edit,value?.index ?? 0,id);
+          if (value && (historySettings.historyLimit || historySettings.areaLimit)) {
+            const index = value.index ?? 0;
+            const source = index === 0 ? { pixels:frame.pixels,chunks } : viewed?.index === index ? viewed : undefined;
+            if (source) {
+              const image = typeof value.edit === "string" && value.edit && historySettings.historyLimit ? {
+                id:randomUUID(),edit:value.edit,pixels:source.pixels,chunks:source.chunks,replaces:pages.screens[index-1],
+              } : undefined;
+              void history.record(historySettings,key,value.rect,image).catch(historyError);
+            }
+          }
           close();
           return;
         }
-        case "clearHistory": desktopHistoryCount(owner,true); return;
+        case "clearHistory": {
+          const {pending} = await history.clear(["screens"]);
+          pages.screens.length=0;
+          viewed=undefined;
+          return {pending};
+        }
         case "aperture": return aperture(value);
         case "strip": {
           if (!crop) throw Error("crop");
@@ -664,8 +706,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
       const cursor = screen.getCursorScreenPoint();
       const pointer = windows ? screen.dipToScreenPoint(cursor) : cursor;
       // 其他主窗口可能刚刚关掉了历史，按主进程当前配置决定是否需要序列化标注。
-      const settings = { ...layout.settings, historyLimit };
-      win.webContents.send("desktop:start",{ ...frame,layout: { ...layout, settings },count:history.length,pointer });
+      win.webContents.send("desktop:start",{ ...frame,layout: { ...layout, settings:historySettings },count:pages.screens.length,areas:pages.areas,pointer });
     }
     await done;
     return result;

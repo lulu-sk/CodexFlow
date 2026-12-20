@@ -547,7 +547,7 @@
   },
   "appData": {
     "label": "Cache and disk usage",
-    "desc": "Clearing the current instance’s cache also clears its history detail cache.",
+    "desc": "Clearing the current instance’s cache also clears the history detail cache. Captures, pins and attachments are preserved.",
     "pathLabel": "Current instance data folder",
     "pathUnknown": "Path unavailable",
     "sizeLabel": "Total disk usage",
@@ -564,7 +564,7 @@
     "fullPurging": "Processing…",
     "cleanConfirmTitle": "Clear current instance cache",
     "cleanConfirmDesc": "This removes cached files under {path}.",
-    "cleanConfirmNote": "Caches regenerate automatically when needed. You do not need to restore them manually.",
+    "cleanConfirmNote": "Captures, selections, pins and attachments are preserved. Clear image history separately.",
     "preserveSettings": {
       "label": "Keep settings (incl. account records)",
       "desc": "When disabled, this also deletes settings.json and recorded account info."
@@ -577,7 +577,7 @@
     "purgeFailed": "Failed to delete all data. Please try again.",
     "fullConfirmTitle": "Delete current instance data and quit",
     "fullConfirmDesc": "This deletes everything inside {path} and then closes CodexFlow.",
-    "fullConfirmNote": "The action cannot be undone. Back up anything important first.",
+    "fullConfirmNote": "This includes capture history, pins and attachments inside the instance folder. External folders are preserved. This cannot be undone.",
     "fullConfirmAction": "Delete and quit",
     "feedbackErrorTitle": "Operation failed",
     "feedbackSuccessTitle": "Operation completed"
@@ -597,7 +597,7 @@
     "notSupported": "Auto profile directory management is not available in this build.",
     "loadFailed": "Unable to load auto profile directory info.",
     "cleanupConfirmTitle": "Reclaim auto profile directories",
-    "cleanupConfirmDesc": "This deletes all unused auto-* profile user data directories (the current instance is not affected).",
+    "cleanupConfirmDesc": "Delete unused auto-* profiles including capture history, pins and attachments inside them. The current instance and external folders are preserved.",
     "cleanupConfirmNote": "This cannot be undone. Directories will be recreated and bootstrapped from the base config when needed.",
     "cleanupConfirmAction": "Reclaim now",
     "cleanupSuccess": "Reclaimed {removed} directories. Skipped {skipped} (busy {busy}, missing {notFound}). Estimated freed {freed}.",
@@ -620,7 +620,7 @@
     "notSupported": "Dev profile directory management is not available in this build.",
     "loadFailed": "Unable to load dev profile directory info.",
     "cleanupConfirmTitle": "Reclaim dev profile directories",
-    "cleanupConfirmDesc": "This deletes all unused wt-* profile user data directories (the current instance is not affected).",
+    "cleanupConfirmDesc": "Delete unused wt-* profiles including capture history, pins and attachments inside them. The current instance and external folders are preserved.",
     "cleanupConfirmNote": "This cannot be undone. Directories will be recreated and bootstrapped from the base config when needed.",
     "cleanupConfirmAction": "Reclaim now",
     "cleanupSuccess": "Reclaimed {removed} directories. Skipped {skipped} (busy {busy}, missing {notFound}). Estimated freed {freed}.",
