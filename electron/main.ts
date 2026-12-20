@@ -88,7 +88,7 @@ import { detectEdition } from "./update/transfer";
 import settings, { ensureSettingsAutodetect, ensureFirstRunTerminalSelection, hasSavedRuntimeEnvSelection, type ThemeSetting as SettingsThemeSetting, type AppSettings } from "./settings";
 import { getOnboardingState, updateOnboardingState, type OnboardingState } from "./onboarding";
 import { openAdminExternal } from "./adminTerminal";
-import { normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
+import { geminiPowerShellCommand, normalizeTerminal, quoteWindowsNativeArgument, resolveWindowsShell, detectPwshExecutable, type TerminalMode } from "./shells";
 import { checkRuntimeCli, extractRuntimeCliName, resolveVisibleRuntimeEnv, type ResolvedRuntimeEnv } from "./runtimeEnv";
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { createClaudeModelSession } from "./claude/modelReceipt";
@@ -3704,7 +3704,8 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
     if (shouldSkipExternalConsoleLaunch(guardKey)) return { ok: true, skipped: true } as const;
     const launch = activeProviderId === "claude" && rawStartupCmd
       ? await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg) : undefined;
-    const startupCmd = launch?.startupCmd ?? rawStartupCmd;
+    const startupCmd = activeProviderId === "gemini" && (terminal === "windows" || terminal === "pwsh")
+      ? geminiPowerShellCommand(rawStartupCmd) : launch?.startupCmd ?? rawStartupCmd;
     const environment = launch?.env;
     const wtOptions = environment ? { ...WT_VISIBLE_SPAWN_OPTS, environment } : WT_VISIBLE_SPAWN_OPTS;
     let launchedDistro: string | undefined;
