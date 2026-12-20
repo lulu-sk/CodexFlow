@@ -15,13 +15,13 @@ const shortcuts: Record<string,string> = {selectText:"E",edit:"Space",annotation
 declare global {
   interface Window {
     capturePin?: {
-      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array }>;
+      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array; group:number; title:string }>;
       (name: "ready"): Promise<void>;
       (name: "wheel", value: number): Promise<Box | undefined>;
       (name: "menu", items: PinItem[]): Promise<string>;
       (name: "groups"): Promise<number[]>;
       (name: "panel", show:boolean): Promise<[number,number]>;
-      (name: "commit", size: {width:number; height:number}): Promise<void>;
+      (name: "commit", size: {width:number; height:number; png:Uint8Array; original?:Uint8Array}): Promise<void>;
       (name: "title", value:string): Promise<void>;
       (name: "others", value:"group"): Promise<void>;
       (name: "words", bytes: Uint8Array): Promise<import("../../../../electron/feedback/ocr").PinWord[][]>;
@@ -76,7 +76,9 @@ export function Pinned() {
   }
   const firstFrame = useRef(true);
   useEffect(() => {
-    void pin("init").then(({ png, initial,original:clean }) => {
+    void pin("init").then(({ png, initial,original:clean,group,title }) => {
+      setGroup(group);
+      setTitle(title);
       zoom.current = initial;
       base.current = new Blob([new Uint8Array(png)], { type:"image/png" });
       original.current = clean ? new Blob([new Uint8Array(clean)],{type:"image/png"}) : base.current;
@@ -110,7 +112,8 @@ export function Pinned() {
       const shapes = protectedLayers(state.shapes);
       const safe = bitmap ? await encode({ ...state,shot:{ ...state.shot,bitmap },shapes }) : next;
       const header = new DataView(await next.slice(0,24).arrayBuffer());
-      await pin("commit",{ width:header.getUint32(16),height:header.getUint32(20) });
+      await pin("commit",{ width:header.getUint32(16),height:header.getUint32(20),png:new Uint8Array(await next.arrayBuffer()),
+        original:safe === next ? undefined : new Uint8Array(await safe.arrayBuffer()) });
       original.current = safe;
     } finally { bitmap?.close(); }
     base.current = next;

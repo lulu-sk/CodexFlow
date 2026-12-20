@@ -3,10 +3,10 @@ import { randomUUID } from "node:crypto";
 import { readFileSync, watch, writeFileSync, type FSWatcher } from "node:fs";
 import { join } from "node:path";
 import type { CaptureSettings } from "../captureSettings";
-import { isEditor, isPin } from "../desktop";
+import { isEditor, isPin, pinOwner } from "../desktop";
 import { getBaseUserDataDir, getFeatureFlags } from "../featureFlags";
 
-/** 只有最近聚焦过主窗口的实例可以在后台响应截图和贴图。 */
+/** 最近聚焦主窗口或贴图的实例可以在后台响应截图和贴图。 */
 export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolean, shortcuts: () => CaptureSettings["shortcuts"],
   captureStandalone: (win: BrowserWindow) => void) {
   const directory = getFeatureFlags().multiInstanceEnabled ? getBaseUserDataDir() : undefined;
@@ -49,10 +49,10 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
   function bind(sender?: BrowserWindow) {
     release();
     if (quitting || !ownsShortcuts()) return;
-    const { insert, pin } = shortcuts();
+    const { insert, pin, restore } = shortcuts();
     const focused = BrowserWindow.getFocusedWindow();
     const stalled = focused && unresponsive.get(focused);
-    const pending = new Set((stalled ? [insert] : [pin, insert]).filter((key): key is string => !!key));
+    const pending = new Set((stalled ? [insert] : [pin, insert, restore]).filter((key): key is string => !!key));
     const probe = focused && !stalled && !isPin(focused.webContents);
     if (directory && !probe && pending.size) {
       try {
@@ -75,7 +75,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
             const win = last && !last.isDestroyed() ? last : BrowserWindow.getAllWindows().find(allowed);
             if (!win || win.webContents.isDestroyed()) return;
             if (key === insert && unresponsive.get(win)) return captureStandalone(win);
-            win.webContents.send("capture:shortcut", key === pin ? "pin" : "input");
+            win.webContents.send("capture:shortcut", key === restore ? "restore" : key === pin ? "pin" : "input");
           })) {
             registered.add(key);
             pending.delete(key);
@@ -101,7 +101,11 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
     setImmediate(() => { if (!BrowserWindow.getFocusedWindow() && !registered.size) bind(); });
   }
   app.on("browser-window-focus", (_, win) => {
-    if (isPin(win.webContents)) return bind();
+    if (isPin(win.webContents)) {
+      const owner = pinOwner(win.webContents);
+      if (owner && !owner.isDestroyed() && allowed(owner)) claim(owner);
+      return bind();
+    }
     release();
     if (allowed(win)) claim(win);
     if (unresponsive.get(win)) bind();

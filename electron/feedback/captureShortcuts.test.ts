@@ -5,13 +5,14 @@ import { join } from "node:path";
 import { app, BrowserWindow, globalShortcut } from "electron";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { getFeatureFlags } from "../featureFlags";
+import { pinOwner } from "../desktop";
 import { registerCaptureShortcuts } from "./captureShortcuts";
 
 vi.mock("electron", () => ({
   app: new EventEmitter(), BrowserWindow: { getFocusedWindow: vi.fn() },
   globalShortcut: { register: vi.fn(), unregister: vi.fn() },
 }));
-vi.mock("../desktop", () => ({ isPin: (sender: unknown) => sender === pin.webContents, isEditor: () => false }));
+vi.mock("../desktop", () => ({ isPin: (sender: unknown) => sender === pin.webContents, pinOwner: vi.fn(), isEditor: () => false }));
 vi.mock("../featureFlags", () => ({ getBaseUserDataDir: () => dir, getFeatureFlags: vi.fn() }));
 
 let dir: string;
@@ -40,7 +41,7 @@ function setup(standalone = vi.fn()) {
   return registerCaptureShortcuts(win => win === main, () => ({ insert: "F8", pin: "F9", feedback: "F10" }), standalone);
 }
 
-/** 只收到主窗口聚焦才允许取得归属。 */
+/** 模拟主窗口或贴图获得输入焦点。 */
 function focus(win: BrowserWindow) {
   vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(win);
   app.emit("browser-window-focus", {}, win);
@@ -53,7 +54,7 @@ async function blur() {
   await new Promise<void>(resolve => setImmediate(resolve));
 }
 
-it("后台启动和贴图不抢归属，切换实例后即使文件通知还未到也不派发旧按键", async () => {
+it("后台启动和无主贴图不抢归属，切换实例后即使文件通知还未到也不派发旧按键", async () => {
   const bind = setup();
   bind(main);
   focus(pin);
@@ -71,6 +72,37 @@ it("后台启动和贴图不抢归属，切换实例后即使文件通知还未�
   expect(globalShortcut.unregister).toHaveBeenCalledTimes(2);
   bind(main);
   expect(calls).toHaveLength(2);
+});
+
+it("恢复贴图键只由最近聚焦实例派发，切到贴图时仍可连续恢复",async () => {
+  registerCaptureShortcuts(win => win === main, () => ({insert:null,pin:null,feedback:null,restore:"Ctrl+3"}),vi.fn());
+  focus(main);
+  focus(pin);
+  const calls = vi.mocked(globalShortcut.register).mock.calls;
+  expect(calls[0][0]).toBe("Ctrl+3");
+  expect(send).toHaveBeenCalledWith("capture:conflict",[]);
+  send.mockClear();
+  calls[0][1]();
+  expect(send).toHaveBeenCalledWith("capture:shortcut","restore");
+  writeFileSync(join(dir,readdirSync(dir)[0]),"other");
+  calls[0][1]();
+  expect(send).toHaveBeenCalledOnce();
+});
+
+it("其他实例取得归属后，点击原实例贴图可重新接管恢复键",async () => {
+  registerCaptureShortcuts(win => win === main, () => ({insert:null,pin:null,feedback:null,restore:"Ctrl+3"}),vi.fn());
+  focus(main);
+  await blur();
+  writeFileSync(join(dir,"capture-shortcut-owner"),"other");
+  const register=vi.mocked(globalShortcut.register);
+  register.mock.calls[0][1]();
+  expect(send).not.toHaveBeenCalledWith("capture:shortcut","restore");
+  vi.mocked(pinOwner).mockReturnValue(main);
+  focus(pin);
+  expect(pinOwner).toHaveBeenCalledWith(pin.webContents);
+  expect(register).toHaveBeenCalledTimes(2);
+  register.mock.calls[1][1]();
+  expect(send).toHaveBeenCalledWith("capture:shortcut","restore");
 });
 
 it("其他实例聚焦时主动释放，重新聚焦后能接替残留归属", async () => {

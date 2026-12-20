@@ -1185,7 +1185,9 @@ contextBridge.exposeInMainWorld('host', {
     copy: (bytes: Uint8Array) => ipcRenderer.invoke("capture.copy", bytes),
     save: (bytes: Uint8Array) => ipcRenderer.invoke("capture.save", bytes),
     storage: () => ipcRenderer.invoke("capture.storage"),
-    clearHistory: () => ipcRenderer.invoke("capture.clearHistory"),
+    historyLocation: (folder: string) => ipcRenderer.invoke("capture.historyLocation", folder),
+    clearHistory: (kinds: string[], revision: string) => ipcRenderer.invoke("capture.clearHistory", { kinds, revision }),
+    restorePin: () => ipcRenderer.invoke("capture.restorePin"),
     bind: () => ipcRenderer.invoke("capture.bind"),
     onShortcutConflict: (callback: (keys: string[]) => void) => {
       /** 只向页面传递最终注册失败的组合键。 */
@@ -1194,9 +1196,9 @@ contextBridge.exposeInMainWorld('host', {
       return () => { ipcRenderer.off("capture:conflict", listener); };
     },
     throughPins: (restore = false) => ipcRenderer.invoke("capture.throughPins", restore),
-    onShortcut: (callback: (mode: "input" | "pin") => void) => {
+    onShortcut: (callback: (mode: "input" | "pin" | "restore") => void) => {
       /** 只传递已知操作，不暴露事件对象。 */
-      const listener = (_: Electron.IpcRendererEvent, mode: "input" | "pin") => callback(mode);
+      const listener = (_: Electron.IpcRendererEvent, mode: "input" | "pin" | "restore") => callback(mode);
       ipcRenderer.on("capture:shortcut",listener);
       return () => { ipcRenderer.off("capture:shortcut",listener); };
     },

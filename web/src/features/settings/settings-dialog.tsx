@@ -20,7 +20,7 @@ import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/
 import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "./settings-layout";
 import "./settings-dialog.css";
 import { Crop } from "lucide-react";
-import { CaptureSettingsSection } from "../capture/capture-settings";
+import { CaptureRecords, CaptureSettingsSection } from "../capture/capture-settings";
 import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -2701,6 +2701,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <HistoryCacheSection disabled={storageClearing || storagePurging} />
               </div>
             </section>
+              <section className="settings-group" role="region" aria-label={t("capture:instanceHistory")}>
+                <CaptureRecords />
+              </section>
               <section className="settings-group" role="region" aria-labelledby="settings-storage-instances">
                 <h3 id="settings-storage-instances" className="settings-heading">{t("settings:dataStorage.instances")}</h3>
                 <div className="settings-body">

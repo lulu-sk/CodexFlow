@@ -101,6 +101,34 @@ it("录制期间忽略排队的全局按键，后台占用提示随注册结果�
   expect(unsubscribe).toHaveBeenCalledOnce();
 });
 
+it("恢复贴图快捷键和右键菜单不读取剪贴板，清除记录仅打开设置", async () => {
+  const onShortcut=vi.fn(),restorePin=vi.fn().mockResolvedValue({ok:true}),pin=vi.fn(),open=vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  vi.stubGlobal("host",{capture:{bind:vi.fn(),onShortcutConflict:vi.fn(),onShortcut,throughPins:vi.fn().mockResolvedValue(0),restorePin,pin}});
+  const host=document.createElement("div"), root=createRoot(host);
+  /** 挂载主窗口截图入口。 */
+  function Main() {
+    const {overlay,setMenu}=useScreenshot(DEFAULT_CAPTURE,()=>undefined,open);
+    return <><button onClick={()=>setMenu({x:0,y:400})}/>{overlay}</>;
+  }
+  /** 每次从菜单选择操作，避免上次关闭的菜单影响测试。 */
+  async function select(label:string) {
+    await act(async()=>host.querySelector("button")!.click());
+    const button=Array.from(document.querySelectorAll<HTMLButtonElement>('[data-cf-capture-menu] button')).find(b=>b.textContent?.startsWith(label));
+    await act(async()=>button!.click());
+  }
+  try {
+    await act(async()=>root.render(<Main/>));
+    await act(async()=>{window.dispatchEvent(new KeyboardEvent("keydown",{code:"Digit3",key:"3",ctrlKey:true}));});
+    await act(async()=>onShortcut.mock.calls[0][0]("restore"));
+    await select("capture:restorePin");
+    await select("capture:clearRecords");
+    expect(restorePin).toHaveBeenCalledTimes(3);
+    expect(pin).not.toHaveBeenCalled();
+    expect(open).toHaveBeenCalledWith("records");
+  } finally { act(()=>root.unmount());vi.unstubAllGlobals(); }
+});
+
 it("只有贴图穿透时才提供恢复入口，点击恢复后重新打开菜单不再显示", async () => {
   const throughPins = vi.fn().mockResolvedValueOnce(2).mockResolvedValue(0);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

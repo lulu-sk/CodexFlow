@@ -105,7 +105,7 @@ import wsl from "./wsl";
 import fileIndex from "./fileIndex";
 import images from "./images";
 import { checkImage, registerCapture } from "./feedback/client";
-import { setDesktopHistoryLimit } from "./desktop";
+import { setDesktopHistory } from "./desktop";
 import { cleanupPreviousImages } from "./draftImages";
 import { historyImageTransport, isHistoryImageReference } from "./history-image-transport";
 import { normalizePathOpenCandidate } from "./pathOpen";
@@ -8075,7 +8075,7 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
     broadcastAiControl("aiControl.settings", next.aiControl === true, next.aiControlAutoAllow);
   // 在确认框里只记住勾选项时，无需重新探测各引擎的运行环境。
   if (cleanPartial?.aiControlAutoAllow && Object.keys(partial).length === 1) return next;
-  if (cleanPartial?.capture && next.capture) setDesktopHistoryLimit(next.capture.historyLimit);
+  if (cleanPartial?.capture && next.capture) setDesktopHistory(next.capture);
   if (cleanPartial?.codexUltrafastMenu === false) clearCodexUltrafastCatalogCache();
   const nextClaudeAgentHistory = !!(next as any)?.claudeCode?.readAgentHistory;
   const nextCodexAccountRecordEnabled = !!(next as any)?.codexAccount?.recordEnabled;

@@ -74,12 +74,15 @@ it("控制点按可见边居中，普通单屏和连续双屏不改变几何中�
 const rect = { x: 10, y: 20, w: 200, h: 100 };
 
 it("新配置默认按本地时间命名并保留原始像素，已选的固定名称和缩小选项保留",()=>{
-  expect(normalizeCapture()).toMatchObject({saveFolder:"",datedName:true,resolution:"native",historyLimit:8,doubleClick:"both"});
+  expect(normalizeCapture()).toMatchObject({saveFolder:"",datedName:true,resolution:"native",historyLimit:100,areaLimit:100,pinLimit:100,historyMaxMB:1024,restoreOpenPins:true,pinOrder:"closed",doubleClick:"both"});
   expect(normalizeCapture({ doubleClick: "unknown" as never }).doubleClick).toBe("both");
   for (const doubleClick of ["insert", "copy"] as const)
     expect(normalizeCapture({ doubleClick }).doubleClick).toBe(doubleClick);
   expect(normalizeCapture({datedName:false,resolution:"ui",historyLimit:0})).toMatchObject({datedName:false,resolution:"ui",historyLimit:0});
-  expect(normalizeCapture({historyLimit:99 as never}).historyLimit).toBe(8);
+  expect(normalizeCapture({historyLimit:99,areaLimit:99999,pinLimit:0})).toMatchObject({historyLimit:99,areaLimit:99999,pinLimit:0});
+  expect(normalizeCapture({historyLimit:8}).historyLimit).toBe(100);
+  expect(normalizeCapture({historyLimit:8,areaLimit:100}).historyLimit).toBe(8);
+  expect(normalizeCapture({historyLimit:100000,areaLimit:-1,pinLimit:0.5,historyMaxMB:0})).toMatchObject({historyLimit:100,areaLimit:100,pinLimit:100,historyMaxMB:1024});
   expect(normalizeCapture({saveFolder:"invalid\0folder"}).saveFolder).toBe("");
   expect(captureName(false)).toBe("Capture.png");
   expect(captureName(true,new Date(2026,0,2,3,4,5))).toBe("CodexFlow_2026-01-02_03-04-05.png");
@@ -140,7 +143,7 @@ it("贴边换行保留空行和原始光标位置，不拆开组合字符", () =
 
 it("旧配置缺项保持反馈全遮、输入框不遮，部分揭开后整类恢复全遮", () => {
   const settings = normalizeCapture();
-  expect(settings.shortcuts).toEqual({ insert:null,feedback:null,pin:null });
+  expect(settings.shortcuts).toEqual({ insert:null,feedback:null,pin:null,restore:"Ctrl+3" });
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:"Ctrl+2" } }).shortcuts.pin).toBe("Ctrl+2");
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:null } }).shortcuts.pin).toBeNull();
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:"Ctrl+Alt+F8" } }).shortcuts.pin).toBe("Ctrl+Alt+F8");

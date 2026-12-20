@@ -81,6 +81,35 @@ it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入�
   }
 });
 
+it("选框历史只复用坐标，R 和 Shift+R 连续翻选，清除全屏历史必须确认", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  const host=document.createElement("div"), root=createRoot(host);
+  const full={ x:0,y:0,w:600,h:400 };
+  const areas=[{x:100,y:50,w:250,h:200},{x:20,y:10,w:300,h:100}];
+  const bitmap=Object.assign(document.createElement("canvas"),{width:600,height:400,close:vi.fn()});
+  const confirm=vi.fn(), clear=vi.fn().mockResolvedValue(undefined);
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({ clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(captureImage,"encode").mockResolvedValue(new Blob());
+  /** 直接向截图编辑器发送历史快捷键。 */
+  const key=(key:string,ctrlKey=false,shiftKey=false) => act(async()=>{window.dispatchEvent(new KeyboardEvent("keydown",{key,ctrlKey,shiftKey}));});
+  try {
+    act(() => root.render(<Editor initial={{ shot:{bitmap,full,regions:[],units:[],desktop:true},rect:full,privacy:defaultPrivacy("input",DEFAULT_CAPTURE),shapes:[],native:true,shadow:false,rounded:false }}
+      areas={areas} feedback={false} onClearHistory={clear} onConfirm={confirm} onPin={vi.fn()} onCancel={vi.fn()}/>));
+    await key("Delete",true,true);
+    expect(clear).not.toHaveBeenCalled();
+    await key("Escape");
+    await key("Delete",true,true);
+    await act(async()=>host.querySelector<HTMLButtonElement>('[role="alertdialog"] button:last-child')!.click());
+    expect(clear).toHaveBeenCalledOnce();
+    await key("r"); await key("r"); await key("Enter");
+    expect(confirm.mock.calls[0][0].rect).toEqual(areas[1]);
+    await key("r",false,true); await key("Enter");
+    expect(confirm.mock.calls[1][0].rect).toEqual(areas[0]);
+  } finally {
+    act(()=>root.unmount());vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
+
 it.each([
   [undefined, false, false, 1, 1],
   ["insert", false, false, 1, 0],

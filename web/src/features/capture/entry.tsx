@@ -1,7 +1,7 @@
 import { t as translate } from "i18next";
 import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { Crop, MessageSquareText, Keyboard, Settings2, Pin, MousePointer2 } from "lucide-react";
+import { Crop, MessageSquareText, Keyboard, Settings2, Pin, MousePointer2, RotateCcw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { checkShortcut, shortcutOf } from "./shortcuts";
 import type { CaptureSettings } from "../../../../electron/captureSettings";
@@ -19,11 +19,11 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
   const { t } = useTranslation("capture");
   const [request, setRequest] = useState<Request>();
   const [menu, setMenu] = useState<{ x: number; y: number }>();
-  const [error, setError] = useState(false);
+  const [error, setError] = useState("");
   const [conflict, setConflict] = useState("");
   const current = useRef(target);
   current.current = target;
-  const { insert, feedback, pin } = settings.shortcuts;
+  const { insert, feedback, pin, restore } = settings.shortcuts;
   /** 冻结目标，禁止异步保存串到另一个标签。 */
   function start(mode: Mode) {
     if (request) return;
@@ -58,14 +58,16 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
     function key(e: KeyboardEvent) {
       if (e.isComposing || e.repeat || e.defaultPrevented) return;
       const combo = shortcutOf(e);
-      if (!combo || (combo !== insert && combo !== feedback && combo !== pin)) return;
+      if (!combo || (combo !== insert && combo !== feedback && combo !== pin && combo !== restore)) return;
       if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
       if (combo !== insert && document.querySelector(modalSelector)) return;
-      if (combo === pin && e.target instanceof Element && e.target.closest(".xterm")) return;
-      if (combo !== pin && checkShortcut(combo, combo === insert ? feedback : insert)) return;
+      const pinAction = combo === pin || combo === restore;
+      if (pinAction && e.target instanceof Element && e.target.closest(".xterm")) return;
+      if (!pinAction && checkShortcut(combo, combo === insert ? feedback : insert)) return;
       e.preventDefault();
       e.stopImmediatePropagation();
-      if (combo === pin) void pastePin();
+      if (combo === restore) void restorePin();
+      else if (combo === pin) void pastePin();
       else start(combo === insert ? "input" : "feedback");
     }
     window.addEventListener("keydown", key, true);
@@ -77,26 +79,32 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
     const unsubscribe = window.host.capture.onShortcutConflict(keys => setConflict(keys.join(", ")));
     void window.host.capture.bind();
     return unsubscribe;
-  }, [insert,pin]);
+  }, [insert,pin,restore]);
   useEffect(() => window.host.capture.onShortcut(mode => {
     // 切回前台前已排队的全局按键也要避开快捷键录制。
     if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
-    if (mode === "pin") void pastePin(); else start("input");
+    if (mode === "restore") void restorePin();
+    else if (mode === "pin") void pastePin(); else start("input");
   }), [request, settings]);
+  /** 没有可恢复贴图时不读取剪贴板。 */
+  async function restorePin() {
+    try { setError((await window.host.capture.restorePin()).ok ? "" : t("noClosedPin")); }
+    catch { setError(t("storageError")); }
+  }
   /** 已完成截图或剪贴板图片在独立置顶窗口中显示。 */
   async function pastePin(blob?: Blob) {
     try {
       await window.host.capture.pin(blob && new Uint8Array(await blob.arrayBuffer()));
-      setError(false);
-    } catch { setError(true); }
+      setError("");
+    } catch { setError(t("emptyClip")); }
   }
   return {
     start, setMenu,
     overlay: <>
       {conflict && <button className="fixed bottom-5 left-5 z-[9999] rounded bg-black/90 p-2 text-white" onClick={() => setConflict("")}>{t("reserved")} {conflict} ×</button>}
-      {menu && <CaptureMenu at={menu} pinKey={pin} insertKey={insert} feedbackKey={feedback} onClose={() => setMenu(undefined)}
+      {menu && <CaptureMenu at={menu} pinKey={pin} restoreKey={restore} onRestore={restorePin} insertKey={insert} feedbackKey={feedback} onClose={() => setMenu(undefined)}
         onInsert={() => start("input")} onFeedback={() => start("feedback")} onSettings={focus => openSettings(focus ?? "capture")} onPin={pastePin}/>}
-      {error && <button className="fixed bottom-5 left-5 z-[9999] rounded-apple bg-black/80 p-2 text-white" onClick={() => setError(false)}>{t("emptyClip")} ×</button>}
+      {error && <button className="fixed bottom-5 left-5 z-[9999] rounded-apple bg-black/80 p-2 text-white" onClick={() => setError("")}>{error} ×</button>}
       {request && <React.Suspense fallback={null}><Session settings={settings} request={request} current={() => current.current()?.key} onPin={pastePin}
         close={() => { setRequest(undefined); request.focus?.focus({ preventScroll: true }); }} /></React.Suspense>}
     </>,
@@ -104,7 +112,8 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
 }
 
 /** 截图按钮的右键菜单。 */
-function CaptureMenu({ onPin, pinKey, at, insertKey, feedbackKey, onClose, onInsert, onFeedback, onSettings }: {
+function CaptureMenu({ onPin, pinKey, onRestore, restoreKey, at, insertKey, feedbackKey, onClose, onInsert, onFeedback, onSettings }: {
+  onRestore: () => void; restoreKey?: string | null;
   onPin: () => void; at: { x: number; y: number }; pinKey: string | null; insertKey: string | null; feedbackKey: string | null;
   onClose: () => void; onInsert: () => void; onFeedback: () => void; onSettings: (focus?: string) => void;
 }) {
@@ -121,7 +130,7 @@ function CaptureMenu({ onPin, pinKey, at, insertKey, feedbackKey, onClose, onIns
   const item = "flex w-full items-center gap-2 rounded-apple-sm px-3 py-1.5 text-left text-sm text-[var(--cf-text-primary)] transition-all duration-apple-fast hover:bg-[var(--cf-surface-hover)]";
   /** 执行后关闭菜单。 */
   const run = (fn: () => void) => () => { onClose(); fn(); };
-  const W = 228, H = through ? 232 : 196;
+  const W = 228, H = through ? 296 : 260;
   return createPortal(
     <div data-cf-capture-menu role="menu" className="fixed z-[1300] min-w-[228px] rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] p-1.5 shadow-apple-lg backdrop-blur-apple dark:shadow-apple-dark-lg"
       style={{ left: Math.min(at.x, innerWidth - W - 8), top: Math.max(8, Math.min(at.y - H, innerHeight - H - 8)) }}>
@@ -134,10 +143,12 @@ function CaptureMenu({ onPin, pinKey, at, insertKey, feedbackKey, onClose, onIns
         {feedbackKey && <span className="ml-auto font-mono text-[11px] text-[var(--cf-text-muted)]">{feedbackKey}</span>}
       </button>
       <button role="menuitem" className={item} onClick={run(onPin)}><Pin size={16}/>{translate("capture:pinClip")}<span className="ml-auto text-xs opacity-60">{pinKey}</span></button>
+      <button role="menuitem" className={item} onClick={run(onRestore)}><RotateCcw size={16}/>{translate("capture:restorePin")}<span className="ml-auto text-xs opacity-60">{restoreKey}</span></button>
       {through > 0 && <button role="menuitem" className={item} onClick={run(() => void window.host.capture.throughPins(true))}>
         <MousePointer2 size={16}/>{translate("capture:restoreMouse")} ({through})
       </button>}
       <div className="mx-2 my-1 h-px bg-[var(--cf-border)]" />
+      <button role="menuitem" className={item} onClick={run(() => onSettings("records"))}><Trash2 size={16}/>{translate("capture:clearRecords")}</button>
       <button role="menuitem" className={item} onClick={run(() => onSettings("shortcut"))}>
         <Keyboard className="h-4 w-4 text-[var(--cf-text-muted)]" />{insertKey ? translate("capture:changeKey") : translate("capture:setKey")}
       </button>

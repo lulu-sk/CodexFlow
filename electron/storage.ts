@@ -770,6 +770,8 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   preserveNames.add('Local Storage');
   // 草稿只记录图片路径，未被引用的图片由启动清理流程回收。
   preserveNames.add('assets');
+  // 截图和贴图是用户记录，由专用的分类清理入口管理。
+  preserveNames.add('capture-history');
   preserveNames.add('debug.config.jsonc');
   // 历史详情缓存由服务按数据库使用权清理。
   preserveNames.add('history-detail-v1');

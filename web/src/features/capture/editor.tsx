@@ -42,6 +42,7 @@ type Props = {
   onConfirm: (value: Capture, blob?: Blob) => Promise<void>;
   onFeedback?: (value: Capture, blob: Blob, translated: boolean) => Promise<void>;
   selectedInitially?: boolean;
+  areas?: Rect[];
   onClearHistory?: () => Promise<void>;
   onBrowse?: (delta: number, state: State) => Promise<void>;
   onExport?: (state: Capture) => Promise<void>;
@@ -63,7 +64,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 }
 
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
-export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially }: Props) {
+export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas }: Props) {
   const { t } = useTranslation("capture");
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
   // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
@@ -71,6 +72,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const state=useMemo(()=>({...current,shapes:current.shapes.map(s=>s.type === "text" && s.right !== right ? {...s,right} : s)}),[current,right]);
   const { shot, privacy, shapes } = state;
   const rect = state.selected ? state.rect : null;
+  const areaPage = useRef(-1);
   const past = useRef<State[]>([]), future = useRef<State[]>([]);
   const [pending, setPending] = useState<boolean | "copyText">(false);
   const [busy,setBusy]=useState(false);
@@ -129,7 +131,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const [styles, setStyles] = useState<Partial<Record<Tool, Style>>>({ mosaic: { ...defaults, width: 24 } });
   const style = tool==="watermark" ? mark.style : tool && styles[tool] || defaults;
   const [effect, setEffect] = useState<"radius" | "strength">();
-  const [clearing, setClearing] = useState(false);
+  const [clearing, setClearing] = useState<false | true | "history">(false);
   const [scrolling, setScrolling] = useState<{ h: number; preview: string }>();
   const stopScroll = useRef<(action: ScrollAction) => void>();
   // 翻回旧截图时让工具栏和提示回到选区所在屏幕。
@@ -371,7 +373,16 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         setPending(true);
         void onBrowse(k === "," || k === "<" ? 1 : -1,state).catch(() => setNotice(t("failed"))).finally(() => setPending(false));
       }
-      else if (onClearHistory && !rect && e.ctrlKey && e.shiftKey && k === "delete") void onClearHistory().then(() => setNotice(t("historyCleared")));
+      else if (onClearHistory && !rect && e.ctrlKey && e.shiftKey && k === "delete") setClearing("history");
+      else if (areas?.length && !shot.long && k === "r" && !e.ctrlKey && !e.altKey && !e.metaKey && (!rect || (areaPage.current >= 0 && sameRect(rect,areas[areaPage.current]) && !tool && !shapes.length))) {
+        const next = areaPage.current + (e.shiftKey ? -1 : 1);
+        const box = areas[next];
+        if (!box || box.x < 0 || box.y < 0 || box.x+box.w > shot.full.w || box.y+box.h > shot.full.h) return;
+        areaPage.current = next;
+        setFloating(undefined);
+        setHover(null);
+        set({ ...state,rect:box,selected:true });
+      }
       else if (shot.desktop && e.ctrlKey && !e.shiftKey && !e.altKey && k === "a" && !e.repeat) {
         // 首次选择鼠标所在屏，再次全选整个桌面。放大镜隐藏时也沿用最近的指针位置。
         const screen = pointerScreen.current ?? monitor;
@@ -883,7 +894,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         <div ref={hints} data-capture-hints className="pointer-events-none absolute rounded-lg border border-white/15 bg-black/85 px-3 py-2 text-[13px] leading-6 text-white"
           style={{left:area.x+12,top:rect && rect.x<area.x+370 && rect.y+rect.h>area.y+area.h-146 && rect.y>area.y+170 ? area.y+60 : undefined,
             bottom:bounds.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
-          <Hints selected={!!rect} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} clear={!!onClearHistory} style={style}/>
+          <Hints selected={!!rect} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} areas={!!areas?.length && !shot.long} clear={!!onClearHistory} style={style}/>
         </div>}
       {!translation && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
         <PrivacyPill privacy={privacy} units={units} masked={maskedCount} onToggle={group => change({ privacy: toggleGroup(privacy, units, group) })} onHover={setHoverGroup}
@@ -1014,9 +1025,16 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       </div>}
       {clearing && <div className="absolute inset-0 z-20 bg-black/40" onClick={() => setClearing(false)}>
         <div role="alertdialog" className="absolute -translate-x-1/2 -translate-y-1/2 rounded-apple bg-[#1b1c20] p-4 text-sm text-white shadow-lg" style={center}>
-          <p>{t("clearConfirm")}</p><div className="mt-4 flex justify-end gap-4">
+          <p>{t(clearing === "history" ? "clearHistoryConfirm" : "clearConfirm")}</p><div className="mt-4 flex justify-end gap-4">
             <button autoFocus onClick={() => setClearing(false)}>{t("cancel")}</button>
-            <button className="rounded bg-red-600 px-3 py-1" onClick={() => { past.current = []; future.current = []; setClearing(false); setActive(undefined); set({ ...state, shapes: [],watermark:undefined,nextNumber:1 }); }}>{t("clear")}</button>
+            <button className="rounded bg-red-600 px-3 py-1" onClick={() => {
+              setClearing(false);
+              if (clearing === "history") {
+                void onClearHistory?.().then(() => setNotice(t("historyCleared")),() => setNotice(t("storageError")));
+                return;
+              }
+              past.current = []; future.current = []; setActive(undefined); set({ ...state, shapes: [],watermark:undefined,nextNumber:1 });
+            }}>{t(clearing === "history" ? "clearNow" : "clear")}</button>
           </div>
         </div>
       </div>}
@@ -1034,13 +1052,14 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   );
 }
 /** 用键帽和说明分列，按当前工具显示实际可用的操作。 */
-function Hints({selected,tool,writing,browse,clear,style}: {selected:boolean;tool:Tool|null;writing:boolean;browse:boolean;clear:boolean;style:Style}) {
+function Hints({selected,tool,writing,browse,areas,clear,style}: {selected:boolean;tool:Tool|null;writing:boolean;browse:boolean;areas:boolean;clear:boolean;style:Style}) {
   const { t }=useTranslation("capture");
   const wheel=t("wheel");
   const rows:string[][]=[];
   if (!selected) {
     rows.push([t("clickDrag"),"select"],[wheel,"hoverLevel"]);
-    if (browse) rows.push(["< / >","browse"]);
+    if (browse) rows.push([", / .","browse"]);
+    if (areas) rows.push(["R / Shift+R","browseAreas"]);
     if (clear) rows.push(["Ctrl+Shift+Delete","clearHistory"]);
     rows.push(["Esc","exitCapture"]);
   } else if (writing) rows.push(["Enter","newLine"],["Esc / Ctrl+Enter","finishText"],[wheel,"wheelSize"]);

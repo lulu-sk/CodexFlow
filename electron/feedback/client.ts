@@ -1,11 +1,12 @@
-import { app, BrowserWindow, dialog, ipcMain, nativeImage, net, shell } from "electron";
+import { app, BrowserWindow, dialog, ipcMain, nativeImage, net, screen, shell } from "electron";
 import { readClipboardPNG, writeClipboardPNG } from "../images";
 import { stat, writeFile } from "node:fs/promises";
 import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { captureName, DEFAULT_CAPTURE } from "../captureSettings";
+import { captureName, DEFAULT_CAPTURE, historyKinds } from "../captureSettings";
+import { historyPath, validBox } from "../captureHistory";
 import { release } from "node:os";
-import { desktopHelper, desktopHistoryCount, isEditor, openDesktop, openPin, prepareDesktop, setDesktopHistoryLimit, throughPins, type DesktopLayout } from "../desktop";
+import { clearOpenPins, desktopHelper, desktopHistory, focusedPinGroup, historyError, isEditor, openDesktop, openPin, prepareDesktop, setDesktopHistory, throughPins, type DesktopLayout } from "../desktop";
 import { registerCaptureShortcuts } from "./captureShortcuts";
 import { detect, selectableWords } from "./ocr";
 import { recentCapture } from "./recentCapture";
@@ -65,9 +66,40 @@ async function saveLocation(...folders: (string | undefined)[]) {
 
 /** 桌面采集仅从主窗口发起，反馈截图固定为调用方的可见页面。 */
 export function registerCapture(allowed: (win: BrowserWindow) => boolean, settings: Pick<typeof import("../settings"), "getSettings" | "updateSettings">) {
+  let started = false;
+  /** 只识别通过签名、尺寸和体积检查的贴图。 */
+  const words = (data: Uint8Array) => selectableWords(desktopHelper,checkImage(data));
+  /** 恢复失败时放回已关闭列表，避免下次启动反复打开坏图。 */
+  async function restore(owner: BrowserWindow, openId?: string) {
+    const config = settings.getSettings().capture ?? DEFAULT_CAPTURE;
+    const history = desktopHistory();
+    const saved = await history.takePin(config.pinOrder,focusedPinGroup(),openId);
+    if (!saved) return {ok:false};
+    const {pin,png,original} = saved;
+    try {
+      const box = pin.bounds;
+      const visible = validBox(box) && box.w <= 32768 && box.h <= 32768 && screen.getAllDisplays().some(d => {
+        const b = process.platform === "win32" ? screen.dipToScreenRect(null,d.bounds) : d.bounds;
+        return box.x < b.x+b.width && box.y < b.y+b.height && box.x+box.w > b.x && box.y+box.h > b.y;
+      });
+      await openPin(owner,checkImage(png),words,checkImage,visible ? box : undefined,original && checkImage(original),{pin,history,startup:!!openId});
+      return {ok:true};
+    } catch (error) {
+      await history.updatePin(config,pin.id,pin,"close");
+      throw error;
+    }
+  }
+  /** 每个实例仅在第一个主窗口就绪后恢复一次。 */
+  async function restoreStartup(owner: BrowserWindow) {
+    const ids = await desktopHistory().startup(settings.getSettings().capture ?? DEFAULT_CAPTURE);
+    for (const id of ids) {
+      if (owner.isDestroyed()) break;
+      await restore(owner,id).catch(historyError);
+    }
+  }
   /** 普通截图和无响应时的独立截图共用图片校验和贴图识别。 */
   function desktop(owner: BrowserWindow, layout: DesktopLayout) {
-    return openDesktop(owner, layout, checkImage, data => selectableWords(desktopHelper,checkImage(data)));
+    return openDesktop(owner, layout, checkImage, words);
   }
   const bind = registerCaptureShortcuts(allowed, () => (settings.getSettings().capture ?? DEFAULT_CAPTURE).shortcuts, owner => {
     const { capture = DEFAULT_CAPTURE } = settings.getSettings();
@@ -88,18 +120,32 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     throughPins: (_: Electron.WebContents, restore: unknown) => throughPins(restore === true),
     bind: (sender: Electron.WebContents) => {
       const owner = BrowserWindow.fromWebContents(sender)!;
-      setDesktopHistoryLimit((settings.getSettings().capture ?? DEFAULT_CAPTURE).historyLimit);
+      setDesktopHistory(settings.getSettings().capture ?? DEFAULT_CAPTURE);
       prepareDesktop(owner);
       bind(owner);
+      if (!started) {
+        started = true;
+        void restoreStartup(owner).catch(historyError);
+      }
     },
-    storage: async (sender: Electron.WebContents) => ({
+    storage: async () => ({
       ok: true,
       lastFolder: await saveLocation(settings.getSettings().captureLastSaveFolder),
       attachments: join(app.getPath("userData"), "assets"),
-      historyCount: desktopHistoryCount(BrowserWindow.fromWebContents(sender)!),
+      history: await desktopHistory().info(settings.getSettings().capture).catch(error => { historyError(error); return undefined; }),
     }),
-    clearHistory: (sender: Electron.WebContents) => {
-      desktopHistoryCount(BrowserWindow.fromWebContents(sender)!, true);
+    historyLocation: (_: Electron.WebContents, folder: unknown) => {
+      if (typeof folder !== "string" || !isAbsolute(folder)) return {ok:false};
+      try { return {ok:true, path:historyPath(app.getPath("userData"),folder)}; }
+      catch { return {ok:false}; }
+    },
+    restorePin: (sender: Electron.WebContents) => restore(BrowserWindow.fromWebContents(sender)!),
+    clearHistory: async (_: Electron.WebContents, request: { kinds?:unknown; revision?:unknown }) => {
+      const {kinds,revision} = request ?? {};
+      if (typeof revision !== "string" || !Array.isArray(kinds) || !kinds.length || kinds.length > historyKinds.length || !kinds.every(k => historyKinds.includes(k))) return {ok:false};
+      const history = desktopHistory();
+      const {openIds} = await history.clear(kinds,revision);
+      if (openIds.size) clearOpenPins(history,openIds);
       return { ok: true };
     },
     save: async (sender: Electron.WebContents, bytes: Uint8Array) => {
@@ -149,7 +195,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     pin: async (sender: Electron.WebContents, bytes?: Uint8Array) => {
       const png = bytes ?? await readClipboardPNG();
       if (!png) throw Error("empty");
-      return openPin(BrowserWindow.fromWebContents(sender)!, checkImage(png), data => selectableWords(desktopHelper,checkImage(data)));
+      return openPin(BrowserWindow.fromWebContents(sender)!, checkImage(png), words,checkImage);
     },
     ocr: (_: Electron.WebContents, bytes: Uint8Array) => readCapture(desktopHelper, checkImage(bytes),false),
     selectWords: (_: Electron.WebContents, bytes: Uint8Array) => readCapture(desktopHelper, checkImage(bytes),true),

@@ -10,10 +10,10 @@ import { shiftPoint } from "./screen-layout";
 declare global {
   interface Window {
     desktopCapture?: {
-      init(index?: number): Promise<DesktopFrame & { layout: DesktopLayout; edit?: string; count: number }>;
-      clearHistory(): Promise<void>;
+      init(index?: number): Promise<DesktopFrame & { layout: DesktopLayout; edit?: string; count: number; areas?: Box[] }>;
+      clearHistory(): Promise<{pending:boolean}>;
       ready(): Promise<void>;
-      finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number }): Promise<void>;
+      finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number; rect?:Box }): Promise<void>;
       aperture(value?: Box): Promise<void>;
       strip(): Promise<DesktopFrame>;
       scroll: boolean;
@@ -34,7 +34,7 @@ function snapshot({ shot, ...edit }: Capture) {
   });
 }
 
-/** 还原编辑对象时，图片只从本次会话保存的内嵌数据读取。 */
+/** 还原编辑对象时，附加图片只从历史内嵌的数据读取。 */
 async function restore(edit: string, bitmap: Capture["shot"]["bitmap"]): Promise<Capture> {
   const state: Capture = JSON.parse(edit);
   state.shot.bitmap = bitmap;
@@ -57,7 +57,7 @@ async function restore(edit: string, bitmap: Capture["shot"]["bitmap"]): Promise
 }
 
 /** 在独立窗口内切换整屏底图，当前截图和未提交的修改均可返回。 */
-function Desktop({ initial,layout,count,pointer }: { initial: Capture; layout: DesktopLayout; count: number; pointer?: DesktopFrame["pointer"] }) {
+function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; layout: DesktopLayout; count: number; pointer?: DesktopFrame["pointer"]; areas?:Box[] }) {
   const { settings, copyOnly } = layout;
   const keepHistory = settings.historyLimit > 0;
   const bridge = window.desktopCapture!;
@@ -71,7 +71,8 @@ function Desktop({ initial,layout,count,pointer }: { initial: Capture; layout: D
     const scroll = state.shot.scrollSource;
     const source = scroll?.capture ?? state;
     const edit = keepHistory && source.shot.desktop ? snapshot(source) : undefined;
-    if (!blob) return bridge.finish({ edit,index:page.index });
+    const history = { edit,index:page.index,rect:settings.areaLimit && source.shot.desktop ? source.rect : undefined };
+    if (!blob) return bridge.finish(history);
     const result: NonNullable<DesktopResult> = { png:new Uint8Array(await blob.arrayBuffer()), pin:target === "pin" };
     if (target === "feedback") {
       // 只传选区内的面板位置。手动遮挡已经合成，对照译图的布局不能沿用原坐标。
@@ -106,12 +107,12 @@ function Desktop({ initial,layout,count,pointer }: { initial: Capture; layout: D
       const protectedShapes = protectedLayers(state.shapes);
       if (!translated && protectedShapes.length !== state.shapes.length) result.original = new Uint8Array(await (await encode({ ...state,shapes:protectedShapes })).arrayBuffer());
     }
-    return bridge.finish({ ...result,edit,index:page.index });
+    return bridge.finish({ ...result,...history });
   }
   /** 每次只解码要显示的一页，零号页始终是本次按键时冻结的桌面。 */
   async function browse(delta: number,state: Capture & { selected:boolean }) {
     const index = page.index+delta;
-    if (index < 0 || index > count) return;
+    if (index < 0 || index > available) return;
     edits.current.set(page.index,snapshot(state));
     const frame = index ? await readFrame(index) : null;
     const value = await restore(edits.current.get(index) ?? frame!.edit!,frame?.bitmap ?? initial.shot.bitmap);
@@ -121,9 +122,12 @@ function Desktop({ initial,layout,count,pointer }: { initial: Capture; layout: D
     setPage({ index,value,selected:(value as Capture & { selected:boolean }).selected });
   }
   return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} selectedInitially={page.selected}
-    initialPointer={page.value === initial ? pointer : undefined}
+    initialPointer={page.value === initial ? pointer : undefined} areas={areas}
     onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
-      await bridge.clearHistory(); edits.current.clear(); setAvailable(0);
+      const {pending} = await bridge.clearHistory();
+      edits.current.clear();
+      setAvailable(0);
+      if (pending) throw Error("pending");
     } : undefined}
     onFeedback={layout.standalone ? undefined : (state,blob,translated) => finish(state,blob,"feedback",translated)}
     onPin={(blob,state,translated) => finish(state,blob,"pin",translated)} onConfirm={finish} />;
@@ -156,7 +160,7 @@ export async function showDesktop(root: Root) {
     root.render(<div hidden><Editor initial={{ shot:{bitmap:blank,full:empty,regions:[],units:[]},rect:empty,shapes:[],
       rounded:false,shadow:false,native:true,privacy:defaultPrivacy("input",DEFAULT_CAPTURE) }} feedback={false}
       onCancel={() => {}} onPin={() => {}} onConfirm={async () => {}} /></div>);
-    const { area,owner,front,regions,displays,layout,bitmap,count,pointer } = await readFrame(0);
+    const { area,owner,front,regions,displays,layout,bitmap,count,pointer,areas } = await readFrame(0);
     const full = { x: 0, y: 0, w: innerWidth, h: innerHeight };
     const sx = full.w / area.w, sy = full.h / area.h;
     /** 负屏幕坐标先平移再缩放。 */
@@ -191,7 +195,7 @@ export async function showDesktop(root: Root) {
     });
     const shot = { bitmap, units, full, desktop: true, monitors, origin: area,
       regions: [...occluders, ...(layout.regions ?? []).map(panel), ...regions.slice(front).map(project), ...monitors].filter((r): r is Box => !!r) };
-    root.render(<Desktop count={count} layout={layout} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
+    root.render(<Desktop count={count} layout={layout} areas={areas} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
       initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);
   } catch {
