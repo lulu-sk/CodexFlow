@@ -880,6 +880,8 @@ export interface HistoryAPI {
   detailPage(args: { token: string; queryId: string; indices: number[]; requestId: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
   /** 批量确认历史正文相对引用，确实未找到时可单独查询 Git。 */
   resolvePaths(args: { base: string; token?: string; trackedOnly?: boolean; items: import("../../../electron/history-detail/contracts").HistoryPathRequest[] }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").HistoryPathResult[]>>;
+  /** 用系统默认应用打开当前历史内容块的临时副本。 */
+  openMarkdown(text: string): Promise<import("../../../electron/history-detail/contracts").DetailReply<void>>;
   detailOutput(args: { token: string; action: "copy" | "export"; filter: Record<string, boolean>; header: string; filename: string }): Promise<import("../../../electron/history-detail/contracts").DetailReply<{ cancelled: boolean }>>;
   detailCancel(args: { requestId: string }): Promise<{ ok: boolean }>;
   detailClose(args: { token: string }): Promise<{ ok: boolean }>;

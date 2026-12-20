@@ -777,6 +777,8 @@ contextBridge.exposeInMainWorld('host', {
     detailPage: (args: unknown) => ipcRenderer.invoke("history.detailPage", args),
     /** 批量确认历史正文相对引用的唯一本地目标。 */
     resolvePaths: (args: unknown) => ipcRenderer.invoke("history.resolvePaths", args),
+    /** 用系统默认应用打开当前历史内容块的临时副本。 */
+    openMarkdown: (text: string) => ipcRenderer.invoke("history.openMarkdown", text),
     /** 完整复制或导出，不经过界面已加载页拼接。 */
     detailOutput: (args: unknown) => ipcRenderer.invoke("history.detailOutput", args),
     /** 取消当前窗口发起的详情请求。 */

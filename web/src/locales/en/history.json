@@ -46,6 +46,8 @@
   "turnDiffUndoFileConfirm": "Undo these changes to {filename}? Later file changes will be checked before applying.",
   "turnDiffFileActionFailed": "Unable to complete the file action.",
   "textActions": "Text actions",
+  "openMarkdown": "Open temporary .md copy in default app",
+  "openMarkdownFailed": "Could not open the temporary copy. Check your default app for .md files.",
   "selectBlock": "Select entire block",
   "copyTextFailed": "Could not copy the selected text.",
   "copyBlock": "Copy",
