@@ -1,8 +1,12 @@
-﻿# Install WSL (Ubuntu) on Windows and set up Codex CLI inside WSL
+﻿# Set up WSL on Windows and install an AI engine
+
+If CodexFlow already lists your distribution, select it and click **Check environment**. Opening the install card, choosing WSL, selecting a distribution and refreshing the list leave stopped distributions asleep. Checking, installing or starting a WSL agent may start the selected distribution.
+
+Skip to step 3 if you need curl or prefer a manual install. Skip the Codex example if you use another engine.
 
 ## 1. Choose the Ubuntu distribution
 
-Run `wsl -l -v` in Windows PowerShell. If Ubuntu is already installed, note its name and skip to step 2. To install it, run this command in an elevated PowerShell window.
+Run `wsl -l -v` in Windows PowerShell. If you have a distribution, note its name and version. You can use it without installing Ubuntu. For a first installation, run this command in an elevated PowerShell window and reboot if prompted.
 
 ```powershell
 wsl --install -d Ubuntu
@@ -10,7 +14,9 @@ wsl --install -d Ubuntu
 
 Open Ubuntu from the Start menu if it doesn't start automatically. Set your Linux username and password. Back in PowerShell, run `wsl -l -v` to check the installed name. See [Microsoft's installation guide][1].
 
-**Install the tool and start the session in the same distribution.** The examples use `Ubuntu`. If your distribution is named `Ubuntu-24.04`, use that name in both the commands and CodexFlow's engine settings.
+**Install the tool and start the session in the same distribution.** The examples use `Ubuntu`. If the list shows `Ubuntu-24.04`, use that name in both the commands and CodexFlow. If the previous distribution is missing, check the name before choosing another one.
+
+The Codex installer in CodexFlow requires a verified WSL version of 2. If the list already shows 2, refresh or check again in the card. If it shows 1, back up your work and read [Microsoft’s conversion instructions][4] before running `wsl --set-version Ubuntu 2`. Conversion can take time or fail.
 
 ---
 
@@ -56,7 +62,7 @@ export ALL_PROXY="$http_proxy"
 export no_proxy="localhost,127.0.0.1,::1,.local,.lan"
 ```
 
-These variables apply only to this shell and the processes it starts. Set them again in a new shell.
+These variables apply only to this shell and the processes it starts. CodexFlow cannot inherit temporary proxy settings from another terminal. You can copy the install command from the card into this shell and check again in CodexFlow.
 
 ### Check the proxy and DNS
 
@@ -71,35 +77,29 @@ See the [name lookup reference][3]. To disable automatic proxy configuration, se
 
 ---
 
-## 3. Install the base tools, Node.js 22 and Codex CLI
+## 3. Check the environment and install the engine
 
-Open the target distribution as root from Windows PowerShell. See [distribution and user options][4].
+Click a missing engine in CodexFlow and choose **WSL**. Click **Refresh list** if you just installed a distribution. Select the distribution and click **Check environment**. If the engine is already installed, click **Use WSL**. Otherwise review the list and click **Install**.
+
+**If curl is missing**, open the target distribution from PowerShell as your usual Linux user.
 
 ```powershell
-wsl -d Ubuntu -u root -- bash
+wsl -d Ubuntu
 ```
 
-If you use option B, set the proxy variables again in this Ubuntu shell. The following commands run the [NodeSource setup script][5] as root. Review the source before running them in the same shell.
+On Ubuntu or Debian, run the following command and enter your Linux password when prompted. For other distributions, use their package manager. Then check the environment again in the card.
 
 ```bash
-(
-  set -eo pipefail
-  export DEBIAN_FRONTEND=noninteractive
-  apt-get update
-  apt-get install -y ca-certificates git curl
-  curl -fsSL https://deb.nodesource.com/setup_22.x | bash -
-  apt-get install -y nodejs
-  npm i -g @openai/codex
-)
+sudo apt-get update && sudo apt-get install ca-certificates curl
 ```
 
-Once all commands succeed, type `exit` to leave the root shell. Open the same distribution as your regular user. Set the proxy variables again if using option B, then start Codex.
+**Manual Codex installation (optional)**. Skip this step if installation succeeded in CodexFlow. Review the [official Codex installer][6] and run it as your regular user in the target distribution. This method does not require Node.js.
 
 ```bash
-codex
+curl -fsSL https://chatgpt.com/codex/install.sh | sh
 ```
 
-Follow the [sign-in prompts][6]. In CodexFlow, set the Codex engine to WSL, choose the same distribution, save and open a new session.
+Follow any installer instructions to update your search path. Reopen the same distribution, run `codex` and sign in. Check again in CodexFlow, confirm the distribution and start a new agent.
 
 ---
 
@@ -131,6 +131,5 @@ For VPN or DNS issues, follow [Microsoft’s troubleshooting guide][7] to adjust
 [2]: https://learn.microsoft.com/en-us/windows/wsl/networking "Accessing network applications with WSL"
 [3]: https://man7.org/linux/man-pages/man1/getent.1.html "getent(1) - Linux manual page"
 [4]: https://learn.microsoft.com/en-us/windows/wsl/basic-commands "Basic commands for WSL"
-[5]: https://deb.nodesource.com/ "Nodesource Node.js DEB"
 [6]: https://developers.openai.com/codex/cli/ "Codex CLI"
 [7]: https://learn.microsoft.com/en-us/windows/wsl/troubleshooting "Troubleshooting Windows Subsystem for Linux"

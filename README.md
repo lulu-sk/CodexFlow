@@ -93,10 +93,10 @@
 
 ### Environment Preparation
 - Recommended: **Windows 11 + WSL** or **Windows 11 + PowerShell 7**.
-- At least one AI Programming Agent CLI runnable in WSL or PowerShell (for example `codex`, `claude`, `gemini`, `agy`, or `grok`).
+- To install a missing built-in engine, select it in the top bar, review the target and dependencies, then click **Install**. You can use an existing installation right away.
 
 ### WSL Setup Tutorial
-- [Install WSL (Ubuntu) and Codex CLI on Windows](./docs/setup-wsl-codex.en.md)
+- [Set up WSL on Windows and install an AI engine](./docs/setup-wsl-codex.en.md)
 
 ### Installation
 - If a release version is available, download the latest installer from **[Releases](https://github.com/lulu-sk/CodexFlow/releases)**.

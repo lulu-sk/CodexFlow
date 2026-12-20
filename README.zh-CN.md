@@ -93,10 +93,10 @@
 
 ### 环境准备
 - 推荐 **Windows 11 + WSL** 或 **Windows 11 + PowerShell 7**。
-- 至少有一个 AI 编程代理 CLI 可在 WSL 或 PowerShell 中运行（例如 `codex`、`claude`、`gemini`、`agy`、`grok`）。
+- 还没安装引擎时，在顶栏点击缺少的内置引擎，确认安装位置和依赖后点 **一键安装**。已安装的引擎可以直接使用。
 
 ### WSL 环境准备教程
-- [在 Windows 安装 WSL(Ubuntu)并在 WSL 安装 Codex CLI](./docs/setup-wsl-codex.zh-CN.md)
+- [在 Windows 准备 WSL（Linux 子系统）并安装 AI 引擎](./docs/setup-wsl-codex.zh-CN.md)
 
 ### 安装
 - 若仓库已有发布版本,请前往 **[Releases](https://github.com/lulu-sk/CodexFlow/releases)** 下载最新安装包。
