@@ -8,7 +8,7 @@
 
 | 引擎 | 启动与恢复 | 模型与档位 | 输入与终端 | 通知与协作 | 账号与额度 | 历史与清理 |
 | --- | --- | --- | --- | --- | --- | --- |
-| [共用流程](#共用流程) | 通01–04、通17 | 通05–06 | 通07–08 | 通09–11 | 通16 | 通12–15 |
+| [共用流程](#共用流程) | 通01–04、通17 | 通05–06 | 通07–08、通18–20 | 通09–11 | 通16 | 通12–15 |
 | [Codex](#codex) | C01–02 | C03–06 | C07–09 | C10–16 | C17–19 | C20–28 |
 | [Claude Code](#claude-code) | L01–03 | L04–05 | L06 | L07–09 | L10–11 | L12–15 |
 | [Gemini CLI](#gemini-cli) | G01 | G02 | G03–05 | G06–07 | G08–09 | G10–12 |
@@ -19,15 +19,15 @@
 
 | 触发 | 什么时候需要维护 | 先查什么 |
 | --- | --- | --- |
-| **升级**（38 项） | 终端画面、提示语、快捷键、模型查询或事件变了 | 对照新旧版本的原始输出，先查按文字、按键、字段或版本号判断的地方。 |
-| **命令**（8 项） | 命令名、启动参数、权限默认值或恢复方式变了 | 新建和恢复分别试，检查是否误开新会话、跳过确认或把参数当成提问。 |
-| **格式**（35 项） | 目录、配置、会话记录或数据库变了 | 对照新旧记录。先查能否认出会话，再查搜索、续接与删除范围。 |
+| **升级**（39 项） | 终端画面、提示语、快捷键、模型查询或事件变了 | 对照新旧版本的原始输出，先查按文字、按键、字段或版本号判断的地方。 |
+| **命令**（9 项） | 命令名、启动参数、权限默认值或恢复方式变了 | 新建和恢复分别试，检查是否误开新会话、跳过确认或把参数当成提问。 |
+| **格式**（36 项） | 目录、配置、会话记录或数据库变了 | 对照新旧记录。先查能否认出会话，再查搜索、续接与删除范围。 |
 | **服务**（12 项） | 模型上下架、套餐、登录或额度接口变了 | 本机没升级也可能出问题。核对实际账号、服务商、请求与返回字段。 |
 | **环境**（5 项） | 安装渠道、程序位置、终端宿主或代理变了 | 只查受影响的安装和平台。 |
 
 **只做联动验证**　定时发送、项目默认模型、跨窗口移交、自动提交、收藏和缓存，随它们依赖的输入或信号变化再[按影响复查](#按影响复查)。布局、图标、截图、翻译、反馈、版本发布及通用 Git（版本管理）操作不列入引擎清单。
 
-**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`。共 98 项，其中 17 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
+**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
 
 ### 五个引擎的启动和完成信号
 
@@ -73,6 +73,9 @@
 | [通06 切换命令与回执](../web/src/lib/providers/model-selection.ts) | 升级 | 新开看启动参数，运行中看[实际回显](../electron/providers/modelReceipt.ts#L35)、状态栏和会话文件。窄屏、补全、已有草稿或审批页要[正确识别输入框](../web/src/lib/providers/model-terminal.ts)。未确认生效前不能发出待发正文。 | 2026-12-16 `ae84c78` |
 | [通07 粘贴、提交和附件](../web/src/lib/terminal-send.ts) | 升级 | 分别试只写入、写入并提交。看多行、长中文和末尾换行是否只产生一条完整消息。再试[带空格的附件路径](../web/src/App.tsx#L10908)和跨系统路径，确认引擎能读到文件。 | 2026-10-18 `c3f05c0` |
 | [通08 全屏历史与选区](../web/src/adapters/TerminalAdapter.tsx#L2493) | 升级 | 终端接管滚动或鼠标时，检查 Codex、Claude、Gemini、Antigravity 首尾跳转。另查[原生选区](../web/src/adapters/TerminalAdapter.tsx#L205)的 Codex 反色、Claude 蓝底和右键复制。 | 2026-12-13 `912fb83` |
+| [通18 技能发现与调用](../electron/inputTools.ts) | 格式 | 核对项目和个人技能目录、同名优先级及 `SKILL.md` 中的手动调用限制。Windows 与 WSL 分开查。选中技能只写入草稿，Codex 用 `$名称`，其余引擎用行首 `/名称`。 | 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f) |
+| [通19 会话操作](../web/src/lib/providers/input-actions.ts) | 命令 | 分别试状态、压缩、工具连接和技能管理。注意 Gemini 用 `/stats` 和 `/compress`，Grok 用 `/mcps`。仅在终端输入为空时写入命令，确认完整回显后才回车。原生菜单未关闭时不得追加待发正文。 | 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f) |
+| [通20 计划模式](../web/src/lib/providers/model-terminal.ts) | 升级 | 核对输入框旁的模式提示。未知时禁用，切换前后都要复核。Antigravity 进入时按 `Shift+Tab` 逐步检查中间模式，其他引擎用 `/plan`。退出时只切换一次，核对 Claude 和 Grok 的权限提示与退出后的实际模式。 | 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f) |
 
 ### 通知、计时和会话联动
 
@@ -181,7 +184,7 @@
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
 | [G01 带任务启动与恢复](../web/src/providers/gemini/commands.ts) | 命令 | 检查 `-i` 或 `--interactive`（交互模式）不重复，恢复优先用 `--resume` 加完整会话号，缺号才走 `latest`。在有多条同目录记录时核对实际打开的会话。内置和外部 [PowerShell（命令行）](../electron/shells.ts#L41) 都要试。用 npm 安装的 Gemini 应由 Node.js 直接运行包清单指定的入口。引号、末尾反斜杠和环境变量占位符应原样传入，自定义路径保持不变。 | 2026-12-20 `db286ab` |
-| [G02 获取模型与切换](../web/src/lib/providers/model-terminal.ts#L114) | 升级 | 核对 `models list --output-format json`（列出模型）、`--model` 和 `/model set`。不追加通用强度参数。分步输入后等原生补全，检查 `Model set to`、宽窄屏显示及实际路由型号。 | 2026-12-16 `ae84c78` |
+| [G02 获取模型与切换](../web/src/lib/providers/model-terminal.ts#L174) | 升级 | 核对 `models list --output-format json`（列出模型）、`--model` 和 `/model set`。不追加通用强度参数。分步输入后等原生补全，检查 `Model set to`、宽窄屏显示及实际路由型号。 | 2026-12-16 `ae84c78` |
 | [G03 外部编辑器快捷键](../electron/gemini/version.ts#L212) | 升级 | 核对版本探测和缓存。当前按 `0.38.0` 分界，新版用 Ctrl+G，旧版用 Ctrl+X，未知时依次探测。改键后验证没有重复打开或提交。 | 2026-05-28 `120d30c` |
 | [G04 长消息编辑和粘贴回退](../web/src/lib/TerminalManager.ts#L1942) | 升级 | 检查 [Windows 编辑器](../electron/gemini/windowsEditor.ts)与 [WSL 超长消息通道](../electron/gemini/wslEditor.ts)的 `EDITOR`、`VISUAL`、临时文件和回执。仅写入不走编辑器。回退粘贴时核对 `Pasted Text`（行数或字符数）和回车延迟，防止提交变成换行。 | 2026-05-28 `120d30c` |
 | [G05 图片保存与引用](../electron/gemini/projectTemp.ts) | 格式 | 用 `projects.json`、`.project_root` 识别临时目录，检查项目重名、`tmp/项目/images` 和 [`@路径` 转义](../web/src/lib/gemini-attachments.ts)。核对 WSL、空格和历史 `inlineData` 内嵌图。 | 2026-12-10 `b854263` |
@@ -209,7 +212,7 @@
 | [A03 本地用量服务发现](../electron/antigravity/usage.ts) | 升级 | 核对应用、运行中的 `agy` 和 IDE（开发工具）进程、监听端口、`--csrf_token` 与扩展服务参数。验证连接时不要记录令牌。找不到可用服务时，检查临时启动程序的路径、就绪、超时和退出。 | 2026-12-02 `183e7a7` |
 | [A04 额度接口与分组](../electron/antigravity/usage.ts) | 服务 | 核对 `RetrieveUserQuotaSummary`、`GetUserStatus`、`GetCommandModelConfigs` 的回退顺序、套餐、剩余比例和重置时间。检查 Gemini 与 Claude/GPT 的归组及图像、补全模型过滤。 | 2026-12-02 `183e7a7` |
 | [A05 模型清单与强度变体](../electron/providers/modelCatalog.ts#L55) | 升级 | `agy models` 按制表符分列，强度可能藏在型号后缀中。检查 `--model` 传完整编号、旧书签对应正确变体。密钥模式应在[隔离目录取清单](../electron/providers/modelDiscovery.ts#L146)。 | 2026-12-13 `cd428b5` |
-| [A06 原生切换菜单](../web/src/lib/providers/model-terminal.ts#L136) | 升级 | `/model` 后直接加文本可能变成提问。核对 `Switch Model` 菜单、搜索框、选中圆点、左右键和 `/effort`。检查 `⎿ Model set to` 与 `⎿ Effort set to`（切换提示），恢复历史刷屏时不能丢回执。 | 2026-12-16 `ae84c78` |
+| [A06 原生切换菜单](../web/src/lib/providers/model-terminal.ts#L200) | 升级 | `/model` 后直接加文本可能变成提问。核对 `Switch Model` 菜单、搜索框、选中圆点、左右键和 `/effort`。检查 `⎿ Model set to` 与 `⎿ Effort set to`（切换提示），恢复历史刷屏时不能丢回执。 | 2026-12-16 `ae84c78` |
 | [A07 长文本与图片](../web/src/lib/TerminalManager.ts) | 升级 | 复用 Gemini 类分块、粘贴占位和延迟回车，图片用 `@路径`。单独核对转义和文件可读性。Gemini 的专用外部编辑器不适用于这里。 | 2026-06-22 `8a523c3` |
 
 ### 会话、通知与删除
@@ -260,7 +263,7 @@
 | --- | --- |
 | 命令、权限或安装包 | 核对[内置、外部和管理员终端](../electron/main.ts#L3661)的执行目录与权限。在 Windows 装好引擎后，检查能否直接启动，无需重启应用。使用代理时核对绕过名单和日志脱敏。[异常退出恢复](../web/src/lib/console-session.ts)应保留草稿和原会话。Windows 10 的 Codex 和 Windows 的 Claude 另查[终端宿主](../electron/pty.ts#L331)。 |
 | 型号或回执 | 试[项目默认与多实例](../web/src/components/worktree-model-picker.tsx)、[忙时预约切换](../web/src/components/model-picker.tsx)和协作终端。切换超时保留正文，恢复会话不套新默认值，自定义命令不乱加参数。 |
-| 发送或粘贴 | 试[定时、重复和延长任务](../electron/scheduledMessages.ts)、带图首问和自动回信。移窗或终端退出后，不能重复提交或发给别的标签。 |
+| 发送或粘贴 | 试[定时、重复和延长任务](../electron/scheduledMessages.ts)、带图首问和自动回信。会话菜单占用终端时应保留待发消息。移窗或终端退出后，不能重复提交或发给别的标签。 |
 | 开始、等待、结束信号 | 两条同目录会话同时工作，再移窗、追问、中断。分开核对计时、通知、用量刷新和回信。若开启[非主工作树自动提交](../web/src/App.tsx#L14637)，只在测试工作树验证主任务完成与[第二次起的用户输入](../web/src/App.tsx#L11252)，排除子任务结束和代理代发。 |
 | 联动指令或原生菜单 | 查[启动提示](../electron/aiControl/hint.ts)和[代答按键](../web/src/lib/ai-control-input.ts)。试拒绝、超时与菜单消失。仅 Codex、Claude、Grok 有专用启动提示参数。回信核对[首行过滤](../electron/aiControl/bridge.ts#L40)，普通引用和正文要完整。 |
 | 账号或目录 | 换账号或发行版后让旧请求最后返回，确认[顶栏](../web/src/components/topbar/provider-switcher.tsx)、设置页和模型清单都属于新账号。未登录、不可用、缓存、已用与剩余要分清。 |
@@ -274,7 +277,7 @@
 | --- | --- |
 | 安装与复检 | [安装命令、依赖和代理](../electron/providers/install.test.ts) · [发行版枚举](../electron/wsl.test.ts) · [目标选择和重试](../web/src/features/engine-install/install-card.test.tsx) |
 | 新开和继续 | [命令探测](../electron/runtimeEnv.test.ts) · [启动预设](../web/src/lib/providers/yolo.test.ts) · [工作树首问](../web/src/app/app-shared.worktree.test.ts) · [退出恢复](../web/src/lib/console-pty-lifecycle.integration.test.ts) |
-| 模型和输入 | [发现模型](../electron/providers/modelDiscovery.test.ts) · [解析清单](../electron/providers/modelCatalog.test.ts) · [回执](../electron/providers/modelReceipt.test.ts) · [启动参数与读屏](../web/src/lib/providers/model-selection.test.ts) · [切换](../web/src/components/model-picker.test.tsx) · [长文与图片](../web/src/lib/terminal-manager-send.test.ts) · [预约](../electron/scheduledMessages.test.ts) |
+| 模型和输入 | [发现模型](../electron/providers/modelDiscovery.test.ts) · [解析清单](../electron/providers/modelCatalog.test.ts) · [回执](../electron/providers/modelReceipt.test.ts) · [启动参数与读屏](../web/src/lib/providers/model-selection.test.ts) · [切换](../web/src/components/model-picker.test.tsx) · [技能元数据](../electron/inputTools.test.ts) · [会话命令与计划模式](../web/src/lib/providers/input-actions.test.ts) · [输入菜单](../web/src/components/ui/path-chips-input.test.tsx) · [长文与图片](../web/src/lib/terminal-manager-send.test.ts) · [预约](../electron/scheduledMessages.test.ts) |
 | 程序状态与提醒 | [状态字段](../web/src/lib/terminal-program-status.test.ts) · [终端握手和按键](../web/src/adapters/terminal-adapter-keyboard.test.ts) · [待答文案](../web/src/app/app-shared.notify.test.ts) · [事件路由](../web/src/lib/agent-completion-routing.test.ts) · [跨轮次与代答](../web/src/lib/codex-error-runtime.integration.test.ts) |
 | 任务归属和协作 | [会话归属](../electron/sessionOwnership.test.ts) · [终端输入匹配](../electron/historyTurnInput.test.ts) · [通知绑定](../electron/notifications.session-binding.test.ts) · [代答与回传](../electron/aiControl/bridge.test.ts) · [输入框联动](../web/src/lib/terminal-send-app.integration.test.ts) |
 | 历史和清理 | [项目扫描](../electron/projects.fast.test.ts) · [索引](../electron/indexer.test.ts) · [父子关系](../web/src/features/history/session-tree.test.ts) · [自动标题](../electron/agentSessions/titles.test.ts) · [搜索](../electron/historySessionSearchWorker.test.ts) · [详情](../electron/history-detail/store.test.ts) · [空会话](../electron/historyEmptySessions.test.ts) · [删除](../electron/historyDelete.test.ts) |
