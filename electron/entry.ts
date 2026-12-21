@@ -12,7 +12,7 @@ async function startEntry(): Promise<void> {
   // 历史图片协议必须在 Electron ready 之前声明，目录互斥可能让主进程晚于 ready 加载。
   protocol.registerSchemesAsPrivileged([{ scheme: "codexflow-history", privileges: {
     standard: true, secure: true, supportFetchAPI: true, stream: true, corsEnabled: true,
-  } }]);
+  } }, {scheme:"cfmovie",privileges:{standard:true,secure:true,supportFetchAPI:true,stream:true,corsEnabled:true}}]);
   await (await import("./update/startup")).startNormalApp();
 }
 

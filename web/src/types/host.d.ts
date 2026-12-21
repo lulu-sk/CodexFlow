@@ -1478,6 +1478,7 @@ export interface I18nAPI {
 
 declare global {
   interface Window {
+    recorder?: { call<T=void>(op:string,value?:unknown):Promise<T>; listen(callback:(state:Record<string,unknown>)=>void):void };
     host: {
       aiControl: {
         onSettings(callback: (enabled: boolean, value: import("../../../electron/aiControl/permissions").ControlAutoAllow) => void): () => void;
@@ -1545,6 +1546,9 @@ declare global {
       fileIndex?: FileIndexAPI;
       gitRepoWatch?: GitRepoWatchAPI;
       capture: {
+        takeRecoveryNotices(): Promise<{ title: string; message: string }[]>;
+        recording(action: "pause" | "stop" | "restore"): void;
+        onRecording(callback: (state: import("../../../electron/recording/region").RecordingStatus | null) => void): () => void;
         desktop(layout: import("../../../electron/desktop").DesktopLayout): Promise<import("../../../electron/desktop").DesktopResult>;
         detect(bytes: Uint8Array): Promise<import("../../../electron/feedback/ocr").TextBox[]>;
         frame(): Promise<{ png: Uint8Array } | { bgra: Uint8Array; width: number; height: number }>;

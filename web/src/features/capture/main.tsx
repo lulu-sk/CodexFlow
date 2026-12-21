@@ -13,7 +13,10 @@ async function start() {
   applyTheme(getCachedThemeSetting() ?? "system");
   await initI18n(["common", "capture"]);
   const root = createRoot(document.getElementById("root")!);
-  if (window.capturePin) root.render(<Pinned />);
+  if (window.recorder) {
+    const { Recorder }=await import("./recorder");
+    root.render(<Recorder />);
+  } else if (window.capturePin) root.render(<Pinned />);
   else if (window.desktopCapture) await showDesktop(root);
 }
 

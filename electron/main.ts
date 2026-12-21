@@ -3129,6 +3129,15 @@ if (!gotLock) {
 
   app.whenReady().then(async () => {
     void readWindowsDesktopVersion();
+    // 恢复可能早于界面加载完成，等主窗口就绪后一次性领取提示。
+    const recovery = !isolatedStartup && process.platform === "win32"
+      ? import("./recording/session").then(m => m.recoverRecordings()) : Promise.resolve([]);
+    ipcMain.handle("capture.takeRecoveryNotices", async event => {
+      if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame) return [];
+      const notices = await recovery;
+      if (event.sender.isDestroyed() || event.senderFrame !== event.sender.mainFrame) return [];
+      return notices.splice(0);
+    });
     if (!isolatedStartup) {
       app.on("browser-window-focus", refreshDueUltrafastCatalogs);
       const claudeUpdateTimer = setInterval(() => void tickClaudeUpdate().catch(() => {}), 60_000);

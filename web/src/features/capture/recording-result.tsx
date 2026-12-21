@@ -1,0 +1,451 @@
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useTranslation } from "react-i18next";
+import { Check, Copy, Download, FolderOpen, Headphones, Link2, Loader2, MoreHorizontal, MousePointerClick, Pause, Play, Scissors, Trash2, Volume2, VolumeX, X } from "lucide-react";
+import type { Config } from "../../../../electron/recording/region";
+import type { Status } from "./recorder";
+import { useRecorderShape } from "./recorder-shape";
+import { audition, input, overlay, safeCut, visibleEvents, type Cut, type Style } from "./recording-media";
+
+import { Btn, Confirm, Pop, Slider, Switch, Tip } from "./recorder-controls";
+import Timeline, { clock } from "./recording-timeline";
+
+const originalStyle: Style = { size: 32, color: "#ff5533", duration: 1000, bottom: 40, clicks: true, keys: true };
+const swatches = ["#ff5533", "#ffd60a", "#30d158", "#0a84ff", "#ffffff"];
+const button = "flex items-center justify-center gap-1.5 rounded-apple-sm bg-white/[0.08] py-1.5 text-xs hover:bg-white/15";
+const section = "border-t border-white/[0.07] px-4 py-3";
+const heading = "mb-2 flex items-center gap-2 text-[12px] font-apple-semibold text-white/85";
+const check = <span className="flex size-5 items-center justify-center rounded-full bg-[#30d158]"><Check size={13} strokeWidth={3} className="text-black" /></span>;
+
+/** 主片与导出副本始终是不同的文件。 */
+export default function Result({ s, c }: { s: Status; c: Config }) {
+  const { t } = useTranslation("capture"),
+    api = window.recorder!,
+    label = (name: string) => t("rec." + name);
+  const [editing, edit] = useState(false),
+    [note, notify] = useState("");
+  const events = s.events;
+  const [style, setStyle] = useState<Style>(originalStyle);
+  const [time, at] = useState(0), [playing, play] = useState(false);
+  const [menu, open] = useState(false), [confirming, setConfirming] = useState(false);
+  const [hasMix, foundMix] = useState(false);
+  const duration = s.elapsed / 1000, aspect = c.box.w / c.box.h;
+  const mixed = !s.tracks.length && hasMix && s.warning !== "stems";
+  const tracks = useMemo(() => mixed ? [-1] : s.tracks, [s.tracks, mixed]);
+  const audio = s.url + (mixed ? "video" : "tracks");
+  const [range, select] = useState([0, s.elapsed / 1000]),
+    [cut, setCut] = useState<Cut | null>(null),
+    [mix, adjust] = useState<(number | undefined)[]>();
+  // 仅覆盖实际调过的轨道，其余轨道沿用录制时的音量曲线。
+  const curves = useMemo(() => tracks.map((source, i) => {
+    if (mix?.[i] !== undefined) return [[0, mix[i]]];
+    if (source === -1) return [[0, 100]];
+    const steps = (s.changes ?? []).filter(([, id]) => id === source).map(([ms, , gain]) => [ms, gain]);
+    return [[0, c.gains[source]], ...steps];
+  }), [tracks, s.changes, mix, c.gains]);
+  const [progress, setProgress] = useState<number>(),
+    [saved, save] = useState({ key: "", path: "", bytes: 0 });
+  const video = useRef<HTMLVideoElement>(null),
+    canvas = useRef<HTMLCanvasElement>(null),
+    controller = useRef<AbortController>();
+  const movie = useMemo(() => input(s.url + "video"), [s.url]);
+  const [solo, listen] = useState<number>();
+  const [stageWidth, fit] = useState(560);
+  const stage = useRef<HTMLDivElement>(null);
+  const reviewPanel = useRef<HTMLDivElement>(null);
+  const busy = progress !== undefined;
+  // 删除确认期间屏蔽整个剪辑页，包括键盘焦点与辅助功能操作。
+  useLayoutEffect(() => {
+    if (reviewPanel.current) reviewPanel.current.inert = confirming;
+  }, [confirming, editing]);
+  useLayoutEffect(() => {
+    if (!editing || !stage.current) return;
+    const observer = new ResizeObserver(([{ contentRect }]) => fit(Math.min(contentRect.width, contentRect.height * aspect)));
+    observer.observe(stage.current);
+    return () => observer.disconnect();
+  }, [editing, aspect]);
+  const card = useRecorderShape(true, editing || confirming || menu, note);
+  useEffect(() => {
+    if (!note) return;
+    const timer = setTimeout(() => notify(""), 3500);
+    return () => clearTimeout(timer);
+  }, [note]);
+  useEffect(() => {
+    let active = true;
+    if (!s.tracks.length) void movie.getPrimaryAudioTrack().then(track => { if (active) foundMix(!!track); }).catch(() => {});
+    return () => { active = false; };
+  }, [s.tracks, movie]);
+  useEffect(() => {
+    const v = video.current;
+    if (!editing || !v || !cut || !tracks.length || (!mix && solo === undefined)) return;
+    const gains = solo === undefined ? curves : tracks.map((_, i) => [[0, solo === i ? 100 : 0]]);
+    let abort: AbortController | undefined;
+    const stop = () => abort?.abort();
+    /** 跳转后重新以播放器当前时间为准。 */
+    function play() {
+      stop();
+      if (v!.paused) return;
+      abort = new AbortController();
+      void audition(v!, audio, gains, cut!.end, abort.signal).catch(() => notify("audio"));
+    }
+    v.muted = true;
+    v.addEventListener("playing", play);
+    v.addEventListener("seeking", stop);
+    v.addEventListener("pause", stop);
+    play();
+    return () => {
+      stop();
+      v.muted = false;
+      v.removeEventListener("playing", play);
+      v.removeEventListener("seeking", stop);
+      v.removeEventListener("pause", stop);
+    };
+  }, [mix, solo, editing, cut, tracks, curves, audio]);
+  useEffect(() => () => movie.dispose(), [movie]);
+  useEffect(() => {
+    if (!tracks.length) {
+      adjust(undefined);
+      listen(undefined);
+    }
+  }, [tracks.length]);
+  useEffect(() => {
+    let active = true;
+    setCut(null);
+    const timer = setTimeout(() => void safeCut(movie, range[0], range[1])
+      .then((value) => {
+        if (active) setCut(value);
+      })
+      .catch(() => { if (active) notify("failed"); }), 30);
+    return () => {
+      clearTimeout(timer);
+      active = false;
+    };
+  }, [movie, range]);
+  useEffect(() => {
+    const v = video.current;
+    if (!v || !cut || !editing) return;
+    if (v.currentTime < cut.start || v.currentTime > cut.end) v.currentTime = cut.start;
+  }, [cut, editing]);
+  useEffect(() => {
+    const v = video.current, ctx = canvas.current?.getContext("2d");
+    if (!v || !ctx || !editing) return;
+    let id = 0;
+    /** 仅在播放或跳转时重绘，不在暂停时持续刷新 4K 画布。 */
+    function paint() {
+      cancelAnimationFrame(id);
+      if (cut && v!.currentTime >= cut.end) v!.pause();
+      ctx!.clearRect(0, 0, c.box.w, c.box.h);
+      if (cut) overlay(ctx!, events, style, v!.currentTime, cut.start);
+      if (!v!.paused) id = requestAnimationFrame(paint);
+    }
+    paint();
+    v.addEventListener("seeked", paint);
+    v.addEventListener("play", paint);
+    return () => {
+      cancelAnimationFrame(id);
+      v.removeEventListener("seeked", paint);
+      v.removeEventListener("play", paint);
+    };
+  }, [editing, events, style, cut, c.box]);
+  const visible = useMemo(
+    () => visibleEvents(events, cut, style),
+    [events, cut, style],
+  );
+  const changed = !!mix || range[0] > 0 || range[1] < s.elapsed / 1000;
+  const key = useMemo(() => JSON.stringify({ cut, visible, style, mix }), [cut, visible, style, mix]),
+    version = saved.key === key ? saved.path : "",
+    needsExport = !version && (visible.length > 0 || changed);
+  /** 文件丢失和剪贴板被占用均明确提示。 */
+  async function action(op: string, value?: string | number) {
+    try {
+      const ok = await api.call<boolean | void>(op, value);
+      notify(op === "copy" || op === "path" ? "copied" : ok === true ? "saved" : "");
+    } catch (error) {
+      if (value && value === version && /missing$/.test(String(error))) save({ key: "", path: "", bytes: 0 });
+      notify(op === "saveAs" ? "failed" : "missing");
+    }
+  }
+  /** 导出前固定编辑快照，取消后保留原片。 */
+  async function generate(solo?: number, after = "copy") {
+    if (!cut || controller.current) return;
+    video.current?.pause();
+    setProgress(0);
+    notify("");
+    const abort = (controller.current = new AbortController());
+    let worker: Worker | undefined;
+    try {
+      const job = (worker = new Worker(new URL("./recording-export.worker.ts", import.meta.url), { type: "module" }));
+      const path = await new Promise<string>((resolve, reject) => {
+        job.onerror = reject;
+        job.onmessage = async ({ data }) => {
+          if (data.failed) return reject(Error("export"));
+          if (data.path) return resolve(data.path);
+          if (data.progress !== undefined) return setProgress(data.progress);
+          if (!["create", "write", "seal", "publish", "cancel"].includes(data.op)) return reject(Error("invalid"));
+          try {
+            if (abort.signal.aborted && data.op !== "cancel") throw Error("cancel");
+            job.postMessage({ ok: true, value: await api.call(data.op, data.value) });
+          } catch {
+            job.postMessage({ ok: false });
+          }
+        };
+        abort.signal.onabort = () => job.postMessage({ abort: true });
+        job.postMessage({
+          op: "start",
+          url: s.url,
+          cut,
+          events: visible,
+          style,
+          gains: solo === undefined && mix ? curves : undefined,
+          solo, mixed,
+        });
+      });
+      if (solo !== undefined) notify("saved");
+      else {
+        const bytes = await api.call<number>("fileBytes", path);
+        save({ key, path, bytes });
+        if (!abort.signal.aborted) await action(after, path);
+      }
+    } catch {
+      await api.call("cancel").catch(() => {});
+      if (!abort.signal.aborted) notify("failed");
+    } finally {
+      controller.current = undefined;
+      worker?.terminate();
+      setProgress(undefined);
+    }
+  }
+  const trimmed = range[0] > 0 || range[1] < duration;
+  const len = cut ? cut.end - cut.start : 0;
+  const source = version || s.file;
+  const name = source.split(/[\\/]/).pop();
+  const folder = s.file.slice(0, Math.max(s.file.lastIndexOf("/"), s.file.lastIndexOf("\\")));
+  const bytes = version ? saved.bytes : s.fileBytes;
+  const info = <>{c.box.w} × {c.box.h}{s.fps && <> · {s.fps} {t("reviewA.frames")}</>}{!!bytes && <> · {(bytes / 1048576).toFixed(1)} MB</>}</>;
+  const lanes = tracks.map((id, i) => {
+    const active = c.gains.flatMap((g, j) => g >= 0 ? [j] : []);
+    const sourceId = id === -1 && active.length === 1 ? active[0] : id;
+    return {
+      name: sourceId < 0 ? t("reviewA.mix") : label([active.includes(1) ? "other" : "system", "appSound", "mic"][sourceId]),
+      gain: curves[i][0][1], curve: curves[i], muted: solo !== undefined && solo !== i,
+    };
+  });
+  /** 只在用户实际修改音量时改写录制曲线。 */
+  function gain(i: number, value: number) {
+    adjust(tracks.map((_, k) => k === i ? value : mix?.[k]));
+  }
+  /** 选区拖动期间预览实际拖到的帧，松开后再校正为安全切点。 */
+  function seek(time: number) {
+    const v = video.current;
+    if (!v || busy) return;
+    v.pause();
+    v.currentTime = time;
+    at(time);
+  }
+  /** 修改端点时阻止旧的安全切点被用于导出。 */
+  function trim(next: number[], end = false) {
+    if (busy) return;
+    setCut(null);
+    select(next);
+    seek(next[end ? 1 : 0]);
+  }
+  /** 播放只在实际可导出的完整帧区间内循环起播。 */
+  function toggle() {
+    const v = video.current;
+    if (!v || !cut || busy) return;
+    if (!v.paused) return v.pause();
+    if (v.currentTime >= cut.end - 0.001 || v.currentTime < cut.start) v.currentTime = cut.start;
+    void v.play().catch(() => notify("failed"));
+  }
+  /** 卡片与剪辑窗口共用修改和导出状态，关闭剪辑只停止播放。 */
+  function review(on: boolean) {
+    video.current?.pause();
+    play(false);
+    listen(undefined);
+    open(false);
+    at(cut?.start ?? 0);
+    edit(on);
+  }
+  useEffect(() => {
+    /** 键盘操作按弹层、剪辑、卡片顺序逐层退出。 */
+    function key(e: KeyboardEvent) {
+      if (e.key === "Escape" && !busy) {
+        if (confirming) setConfirming(false);
+        else if (menu) open(false);
+        else if (editing) review(false);
+        else void action("close");
+      } else if (e.code === "Space" && editing && !confirming && !(e.target instanceof HTMLInputElement)) {
+        e.preventDefault();
+        if (!e.repeat) toggle();
+      }
+    }
+    window.addEventListener("keydown", key);
+    return () => window.removeEventListener("keydown", key);
+  });
+  /** 原片始终保留。需要提示或剪辑时先生成，再把实际发布的文件交给复制或另存。 */
+  function output(op: "copy" | "saveAs" | "path") {
+    open(false);
+    if (busy || !cut) return;
+    if (needsExport) void generate(undefined, op);
+    else void action(op, version);
+  }
+  const copy = <button data-rec="copy" disabled={busy || !cut} onClick={() => output("copy")}
+    className={"primary relative flex items-center justify-center overflow-hidden bg-[var(--cf-accent)] font-apple-medium text-white hover:bg-[var(--cf-accent-hover)] disabled:cursor-default " + (editing ? "h-10 w-full gap-2 rounded-apple text-[14px]" : "h-8 flex-1 gap-1.5 rounded-apple-sm text-[13px]")}>
+    {busy ? <><span className="absolute inset-y-0 left-0 bg-white/20" style={{ width: progress * 100 + "%" }} /><Loader2 size={14} className="animate-spin" />{t("reviewA.exporting")} {Math.round(progress * 100)}%</>
+      : <><Copy size={editing ? 15 : 14} />{editing && needsExport ? t(changed ? "reviewA.cutCopy" : "reviewA.effectsCopy") : label("copy")}</>}
+  </button>;
+  const cancel = <button data-rec="copy-cancel" onClick={() => controller.current?.abort()} className="w-full rounded-apple-sm py-1 text-xs text-white/60 hover:bg-white/10">{t("reviewA.cancel")}</button>;
+  const warnings = <div className="empty:hidden text-xs text-[#ffb098]">
+    {s.warning && <p role="alert">{label(s.warning === "stems" ? "stemsError" : s.warning)}</p>}
+    {s.audioIssue && <p role="alert">{label(["system", "appSound", "mic"][s.audioIssue.source])} · {(s.audioIssue.ms / 1000).toFixed(2)} s</p>}
+    {!!s.retained && <button onClick={() => action("retained")}>{label("retained")} · {(s.retained / 1048576).toFixed(2)} MB</button>}
+  </div>;
+  return <div className="pf-root dark fixed inset-0 select-none text-white antialiased">
+    <section ref={card} data-rec="card" aria-hidden={editing} className={"pf-slide absolute bottom-5 right-5 max-h-[calc(100vh-40px)] w-[340px] max-w-[calc(100vw-40px)] overflow-auto rounded-apple-xl border border-white/10 bg-[#1b1c20]/[0.97] shadow-apple-dark-xl backdrop-blur-apple " + (editing ? "pointer-events-none" : "pointer-events-auto")}>
+      <fieldset className="min-w-0" disabled={editing || busy || confirming}>
+        <button className="group relative block w-full overflow-hidden bg-black" onClick={() => review(true)} aria-label={label("preview")}>
+          <div className="w-[340px] max-w-[calc(100vw-40px)]" style={{ aspectRatio: Math.max(aspect, 1.3) }}>
+          {!editing && <video muted src={s.url + "video"} className="block size-full object-cover"
+            onLoadedMetadata={e => { e.currentTarget.currentTime = cut ? (cut.start + cut.end) / 2 : duration / 2; }} />}
+          </div>
+          <span className="absolute inset-0 flex items-center justify-center bg-black/10 transition-colors group-hover:bg-black/35">
+            <span className="flex size-11 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/20 backdrop-blur transition-transform group-hover:scale-110"><Play size={18} fill="currentColor" className="ml-0.5" /></span>
+          </span>
+          <span className="absolute bottom-2 right-2 rounded bg-black/70 px-1.5 text-[11px] tabular-nums text-white">{clock(len || duration)}</span>
+        </button>
+        <div className="p-3.5">
+          <div className="flex items-center gap-2">{check}
+            <span className="flex-1 text-[14px] font-apple-semibold">{t("reviewA.complete")}</span>
+            <button data-rec="close" aria-label={t("close")} onClick={() => action("close")} className="rounded-apple-sm p-1 text-white/50 hover:bg-white/10 hover:text-white"><X size={15} /></button>
+          </div>
+          <div className="mt-1.5 truncate select-text text-xs text-white/75" title={source}>{name}</div>
+          <div className="mt-0.5 text-[11px] tabular-nums text-white/45">{info}</div>
+          {warnings}
+          {needsExport && <div className="mt-2.5 flex items-center gap-1.5 rounded-apple-sm bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/65">
+            <MousePointerClick size={13} className="text-[#4da3ff]" />{changed ? t("reviewA.cardChanges") : t("reviewA.cardHints", { total: visible.length })}
+          </div>}
+          {s.burned && <div className="mt-2.5 text-[11px] text-white/45">{t("reviewA.burned")}</div>}
+          <div className="mt-3 flex items-center gap-1.5">
+            {!editing && copy}
+            <Btn data-rec="edit" tip={label("preview")} onClick={() => review(true)} className="!h-8 bg-white/[0.08] !px-2.5"><Scissors size={14} />{t("reviewA.edit")}</Btn>
+            <Btn tip={t("reviewA.reveal")} onClick={() => action("reveal", version)} className="!h-8 bg-white/[0.08]"><FolderOpen size={15} /></Btn>
+            <div className="relative">
+              <Btn data-rec="card-more" tip={label("more")} active={menu} onClick={() => open(!menu)} className="!h-8 bg-white/[0.08]"><MoreHorizontal size={15} /></Btn>
+              <Pop open={menu} onClose={() => open(false)} up align="right" className="w-60 !p-1.5">
+                {([[Copy, s.burned ? label("clean") : t("reviewA.original"), "copy"], [Link2, t("reviewA.filePath"), "path"],
+                  [Download, t("reviewA.saveAs"), "saveAs"], [Trash2, t("reviewA.removeData"), "delete"]] as const).map(([Icon, text, op]) =>
+                  <button key={op} data-rec={"menu-" + op} disabled={op === "delete" ? !s.bytes : (op === "saveAs" || op === "path") && !cut} onClick={() => {
+                    open(false);
+                    if (op === "delete") setConfirming(true);
+                    else if (op === "saveAs" || op === "path") output(op);
+                    else void action(op);
+                  }} className="flex w-full items-center gap-2.5 rounded-apple-sm px-2.5 py-1.5 text-left text-[13px] hover:bg-white/10 disabled:opacity-40"><Icon size={14} className="text-white/60" />{text}</button>)}
+              </Pop>
+            </div>
+          </div>
+        </div>
+      </fieldset>
+      {!editing && busy && cancel}
+    </section>
+    {editing && <div ref={reviewPanel} data-rec="review" className="pointer-events-auto absolute inset-0 flex items-center justify-center bg-black/55 backdrop-blur-[3px]">
+      <div role="dialog" aria-modal aria-label={label("preview")} className="pf-pop flex h-[min(760px,94vh)] w-[min(1180px,96vw)] flex-col overflow-hidden rounded-apple-xl border border-white/10 bg-[#1b1c20] shadow-apple-dark-xl">
+        <div className="flex items-center gap-2.5 border-b border-white/[0.07] px-4 py-2.5">
+          {check}<span className="text-[14px] font-apple-semibold">{label("preview")}</span><span className="text-xs text-white/40">·</span>
+          <span className="min-w-0 flex-1 truncate text-xs text-white/55" title={source}>{name}</span>
+          <Tip text={t("close")} kbd="Esc" up={false}><button data-rec="close-review" aria-label={t("close")} onClick={() => review(false)} disabled={busy || confirming} className="rounded-apple-sm p-1 text-white/55 hover:bg-white/10 hover:text-white"><X size={16} /></button></Tip>
+        </div>
+        <div className="flex min-h-0 flex-1 max-[700px]:flex-col max-[700px]:overflow-y-auto">
+          <fieldset disabled={busy || confirming} className="flex min-w-0 flex-1 flex-col p-4 max-[700px]:min-h-[420px] disabled:pointer-events-none">
+            <div ref={stage} className="flex min-h-0 flex-1 items-center justify-center">
+              <button className="group relative cursor-pointer overflow-hidden rounded-apple bg-black shadow-apple-dark" aria-label={playing ? label("pause") : t("reviewA.play")} onClick={toggle} style={{ width: stageWidth, aspectRatio: aspect }}>
+                <video className="block size-full" ref={video} src={s.url + "video"} onError={() => notify("failed")}
+                  onPlay={() => play(true)} onPause={() => play(false)} onTimeUpdate={e => at(e.currentTarget.currentTime)}
+                  onLoadedMetadata={e => { e.currentTarget.currentTime = cut?.start ?? 0; }} />
+                <canvas className="pointer-events-none absolute inset-0 size-full" width={c.box.w} height={c.box.h} ref={canvas} />
+                {!playing && <span className="absolute inset-0 flex items-center justify-center"><span className="flex size-14 items-center justify-center rounded-full bg-black/55 ring-1 ring-white/20 backdrop-blur transition-transform group-hover:scale-105"><Play size={24} fill="currentColor" className="ml-1" /></span></span>}
+              </button>
+            </div>
+            <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
+              <Btn data-rec="play" tip={playing ? label("pause") : t("reviewA.play")} kbd={t("reviewA.space")} onClick={toggle} disabled={!cut} className="!rounded-full bg-white/10">{playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}</Btn>
+              <span className="tabular-nums text-white/80">{clock(Math.max(0, time - (cut?.start ?? 0)), true)}<span className="text-white/40"> / {clock(len, true)}</span></span>
+              <span className="ml-auto flex items-center gap-1">
+                <button onClick={() => trim([Math.min(time, range[1]), range[1]])} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 hover:text-white">[ {t("reviewA.startHere")}</button>
+                <button onClick={() => trim([range[0], Math.max(range[0], Math.min(duration, time))], true)} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 hover:text-white">{t("reviewA.endHere")} ]</button>
+                {trimmed && <button onClick={() => trim([0, duration])} className="rounded-apple-sm px-2 py-1 text-[#4da3ff] hover:bg-white/10">{t("reviewA.reset")}</button>}
+              </span>
+            </div>
+            <div className="mt-2 rounded-apple bg-black/25 p-3">
+              <Timeline movie={movie} duration={duration} range={range} aspect={aspect} time={time} trim={trim} seek={seek} audio={audio} lanes={lanes} events={events} style={style} remove={i => action("removeCue", i)} />
+              {(trimmed || !cut) && <div className="mt-2 text-[11px] text-white/60">{cut ? label("actual") + " " + cut.start.toFixed(3) + " – " + cut.end.toFixed(3) + "s" : label("short")}</div>}
+            </div>
+          </fieldset>
+          <aside className="flex w-[300px] shrink-0 flex-col border-l border-white/[0.07] bg-black/15 max-[700px]:w-full">
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <div className="space-y-2 p-4">
+                <div className="text-[11px] tabular-nums text-white/45">{clock(version ? len : duration)} · {info}</div>
+                {copy}
+                {busy ? cancel : <div className="grid grid-cols-2 gap-1.5">
+                  <button onClick={() => action("reveal", version)} className={button}><FolderOpen size={13} />{t("reviewA.folder")}</button>
+                  <button data-rec="path" disabled={!cut} onClick={() => output("path")} className={button}><Link2 size={13} />{label("path")}</button>
+                </div>}
+                {(!!events.length || changed) && <button disabled={busy} onClick={() => action("copy")} className="w-full text-center text-[11px] text-white/45 hover:text-white/80">{events.length ? t("reviewA.clean") : label("clean")}</button>}
+                {needsExport && !busy && <div className="rounded-apple-sm bg-[var(--cf-accent)]/10 px-2.5 py-2 text-[11px] leading-4 text-[#8cc4ff]">
+                  {t(changed ? "reviewA.changed" : "reviewA.hints")}
+                  {(changed || !!s.removed || style !== originalStyle) && <button onClick={() => {
+                    trim([0, duration]); adjust(undefined); listen(undefined); setStyle(originalStyle);
+                    if (s.removed) void action("restoreCues");
+                  }} className="ml-1 underline">{t("reviewA.discard")}</button>}
+                </div>}
+                {warnings}
+              </div>
+              <fieldset disabled={busy || confirming}>
+                {(!!events.length || !!s.removed || s.burned) && <section className={section}>
+                  <div className={heading}><MousePointerClick size={14} className="text-white/50" />{t("reviewA.input")}<span className="ml-auto text-[11px] font-normal text-white/45">{!s.burned && t("reviewA.count", { total: visible.length })}</span></div>
+                  {s.burned ? <div className="text-[11px] text-white/45">{t("reviewA.burned")}</div> : <>
+                    <div className="mb-2 flex items-center gap-4 text-[13px]">
+                      {(["clicks", "keys"] as const).map(k => <label key={k} className="flex items-center gap-2"><Switch on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />{t("reviewA." + k)}</label>)}
+                    </div>
+                    <div className="mb-2 flex items-center gap-2 text-xs text-white/60"><label className="relative w-14 cursor-pointer">{label("color")}<input type="color" aria-label={label("color")} value={style.color} onChange={e => setStyle({ ...style, color: e.target.value })} className="absolute inset-0 size-full cursor-pointer opacity-0" /></label>
+                      {swatches.map(color => <button key={color} aria-label={label("color") + " " + color} onClick={() => setStyle({ ...style, color })}
+                        className={"size-5 rounded-full ring-offset-2 ring-offset-[#18191c] " + (style.color === color ? "ring-2 ring-white/80" : "")} style={{ background: color }} />)}
+                    </div>
+                    {([["size", 12, 100, ""], ["duration", 100, 5000, "ms"], ["bottom", 12, c.box.h, "px"]] as const).map(([k, min, max, unit]) => (
+                      <label key={k} className="flex items-center gap-2 py-1 text-xs text-white/60"><span className="w-14 shrink-0">{t("reviewA." + k)}</span>
+                        <Slider className="min-w-0 flex-1" value={style[k]} min={min} max={max} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />
+                        <span className="w-12 text-right tabular-nums text-white/45">{style[k]}{unit}</span></label>
+                    ))}
+                    <div className="mt-1.5 text-[11px] text-white/40">{t("reviewA.removeHint")}{!!s.removed && <button data-rec="restore-cues" className="text-[#4da3ff] hover:underline" onClick={() => action("restoreCues")}>{t("reviewA.restore", { total: s.removed })}</button>}</div>
+                  </>}
+                </section>}
+                <section className={section}>
+                  <div className={heading}><Volume2 size={14} className="text-white/50" />{t("reviewA.sound")}<span className="ml-auto text-[11px] font-normal text-white/45">{lanes.length ? t("reviewA.tracks", { total: lanes.length }) : t("reviewA.none")}</span></div>
+                  {lanes.length ? lanes.map((lane, i) => <div key={i} className="py-1">
+                    <div className="flex items-center gap-1 text-[13px]">
+                      <span className="flex-1 truncate">{lane.name}</span>
+                      <Btn tip={t("reviewA.solo")} active={solo === i} onClick={() => { listen(solo === i ? undefined : i); if (!playing) toggle(); }}><Headphones size={14} /></Btn>
+                      <Btn tip={lane.gain ? label("mute") : t("reviewA.unmute")} onClick={() => gain(i, lane.gain ? 0 : 100)}>{lane.gain ? <Volume2 size={14} /> : <VolumeX size={14} className="text-[#ff6961]" />}</Btn>
+                      <Btn data-rec={"audio-" + i} tip={label("audioOnly")} disabled={!cut} onClick={() => generate(i)}><Download size={14} /></Btn>
+                    </div>
+                    <div className="flex items-center gap-2"><Slider id={"track-" + i} className="min-w-0 flex-1" value={lane.gain} max={200} onChange={v => gain(i, v)} label={lane.name} />
+                      <span className="w-9 text-right text-[11px] tabular-nums text-white/45">{lane.gain}%</span></div>
+                  </div>) : <div className="text-[11px] text-white/45">{s.warning === "stems" ? label("stemsError") : t("reviewA.noSound")}</div>}
+                </section>
+              </fieldset>
+            </div>
+            <div className="flex items-center justify-between gap-2 border-t border-white/[0.07] px-4 py-2.5 text-[11px] text-white/40">
+              <span className="truncate" title={folder}>{t("reviewA.savedIn", { folder })}</span>
+              {!!s.bytes && <button data-rec="delete-data" disabled={busy} onClick={() => setConfirming(true)} className="shrink-0 hover:text-[#ff6961]">{t("reviewA.delete")}</button>}
+            </div>
+          </aside>
+        </div>
+      </div>
+    </div>}
+    {confirming && <div className="absolute inset-0 z-50 grid place-items-center bg-black/45">
+      <div className="rounded-apple-lg border border-white/10 bg-[#1b1c20] p-4 shadow-apple-dark-xl">
+        <Confirm text={label("delete") + " · " + (s.bytes / 1048576).toFixed(2) + " MB"} ok={t("reviewA.delete")} onCancel={() => setConfirming(false)} onOk={() => {
+          video.current?.pause(); setConfirming(false); void action("delete");
+        }} />
+      </div>
+    </div>}
+    {note && <span role="status" className="pointer-events-none absolute left-1/2 top-10 z-50 -translate-x-1/2 rounded-full bg-black/90 px-4 py-2 text-sm shadow-apple-dark">{label(note)}</span>}
+  </div>;
+}

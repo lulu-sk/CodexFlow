@@ -158,7 +158,7 @@ it.each([
   }
 });
 
-it("跨屏松手时即使移动事件被合并，框选、调边和移动也以最终落点为准", () => {
+it("跨屏松手时即使移动事件被合并，框选、调边和移动也以最终落点为准", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const host = document.createElement("div");
   const root = createRoot(host);
@@ -231,7 +231,8 @@ it("跨屏松手时即使移动事件被合并，框选、调边和移动也以�
     pointer("pointerup",450,600);
     expect(corners()).toEqual([[0,0],[1200,1000]]);
     reset();
-    pointer("pointermove",150,500);
+    // 快速跨屏点击时旧悬停框不包含落点。
+    pointer("pointermove",500,300);
     pointer("pointerdown",150,500);
     pointer("pointerup",150,500);
     expect(corners()).toEqual([[20,440],[320,640]]);
@@ -285,7 +286,10 @@ it("跨屏松手时即使移动事件被合并，框选、调边和移动也以�
     privacy.groups.input = true;
     const context = {clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn(),fillRect:vi.fn(),getImageData:()=>({data:[0,0,0,255]})};
     vi.mocked(HTMLCanvasElement.prototype.getContext).mockReturnValue(context as unknown as CanvasRenderingContext2D);
-    act(() => root.render(<Editor key="fast" initial={{ shot:{ bitmap,full,monitors,regions:[],units:[{id:"input:1",group:"input",box:panel,blank:true}],desktop:true },
+    const record = vi.fn().mockResolvedValue({x: 753, y: -372, w: 1683, h: 303});
+    vi.stubGlobal("desktopCapture",{record});
+    const origin = {x:0,y:-600,w:1800,h:1500};
+    act(() => root.render(<Editor key="fast" liveDesktop initial={{ shot:{ bitmap,full,monitors,origin,regions:[],units:[{id:"input:1",group:"input",box:panel,blank:true}],desktop:true },
       rect:full, privacy, shapes:[], native:true, shadow:false, rounded:false }}
       feedback={false} onCancel={vi.fn()} onConfirm={vi.fn()} onPin={vi.fn()}/>));
     const fast = host.querySelector<HTMLElement>("[data-capture-surface]")!;
@@ -300,6 +304,12 @@ it("跨屏松手时即使移动事件被合并，框选、调边和移动也以�
     expect(corners()).toEqual([[500,150],[1620,350]]);
     expect(host.querySelector("canvas")).toBe(masked);
     expect(context.fillRect).toHaveBeenCalledTimes(1);
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"g"})); });
+    expect(record).toHaveBeenCalledWith({x:750,y:-375,w:1680,h:300},[],[
+      {x:0,y:-600,w:1800,h:900,source:{x:0,y:0,w:1800,h:900}},
+      {x:1800,y:-555,w:1200,h:600,source:{x:450,y:-600,w:1200,h:600}},
+    ]);
+    expect(corners()).toEqual([[502,152],[1624,354]]);
   } finally {
     act(() => root.unmount());
     vi.restoreAllMocks();

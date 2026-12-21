@@ -20,6 +20,7 @@ declare global {
       aperture(value?: Box): Promise<void>;
       strip(): Promise<DesktopFrame>;
       scroll: boolean;
+      record?(box:Box,masks:import("../../../../electron/recording/region").Mark[],joined?:Monitor[]):Promise<Box | undefined>;
     };
   }
 }
