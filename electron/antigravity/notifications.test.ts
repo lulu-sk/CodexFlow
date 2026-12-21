@@ -51,7 +51,7 @@ describe("electron/antigravity/notifications", () => {
   });
 
   it("ensureAllAntigravityNotifications：写入 Antigravity Stop hook 和通知脚本", async () => {
-    const geminiRoot = createTempDir("antigravity-notify-root-");
+    const geminiRoot = createTempDir("antigravity 测试' ");
     tempDirs.push(geminiRoot);
     const root = path.join(geminiRoot, "antigravity-cli");
     fs.mkdirSync(path.join(root, "conversations"), { recursive: true });
@@ -71,11 +71,32 @@ describe("electron/antigravity/notifications", () => {
     const stopHook = hooksJson["codexflow-notify"]?.Stop?.[0];
     expect(hooksJson["codexflow-notify"]?.enabled).toBe(true);
     expect(stopHook?.type).toBe("command");
-    expect(stopHook?.command).toBe("node ../antigravity-cli/hooks/codexflow_stop_notify.js");
+    const launcher = path.join(root, "hooks", "codexflow_stop_notify.ps1");
+    if (process.platform === "win32") {
+      expect(stopHook.command).toMatch(/^powershell\.exe .* -File \.\.\/antigravity-cli\/hooks\/codexflow_stop_notify\.ps1$/);
+      const script = fs.readFileSync(launcher, "utf8");
+      expect(script.startsWith("\uFEFF")).toBe(true);
+      expect(script).toContain(process.execPath.replace(/'/g, "''"));
+    } else {
+      expect(stopHook.command).toBe("node ../antigravity-cli/hooks/codexflow_stop_notify.js");
+      expect(fs.existsSync(launcher)).toBe(false);
+    }
     expect(stopHook?.command).not.toContain("\"");
     expect(stopHook?.timeout).toBe(8);
     expect(hooksJson["codexflow-notify"].PreInvocation).toEqual([stopHook]);
-  });
+
+    const [exe, ...args] = stopHook.command.split(" ");
+    const result = spawnSync(exe, args, {
+      cwd: path.dirname(hooksJsonPath),
+      input: JSON.stringify({ hookEventName: "Stop", conversationId: "sample", terminationReason: "NO_TOOL_CALL" }),
+      env: { ...process.env, ANTIGRAVITY_CODEXFLOW_TAB_ID: "tab", ELECTRON_RUN_AS_NODE: undefined },
+      encoding: "utf8", timeout: 8000, windowsHide: true,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ decision: "" });
+    expect(JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_after_agent_notify.jsonl"), "utf8")))
+      .toMatchObject({ tabId: "tab", sessionId: "sample" });
+  }, 10000);
 
   it("真实脚本区分首次请求、工具续调、子会话、取消、失败和正常结束", async () => {
     const dir = createTempDir("antigravity-events-");
@@ -109,35 +130,65 @@ describe("electron/antigravity/notifications", () => {
     expect(JSON.parse(done)).toMatchObject({ tabId: "fixture", sessionId: "example", preview: "" });
   });
 
-  it("ensureAllAntigravityNotifications：清理旧 AfterAgent/重复 Stop hook", async () => {
+  it("只清理本目录的旧命令，保留禁用、超时和自定义命令", async () => {
     const geminiRoot = createTempDir("antigravity-notify-root-");
     tempDirs.push(geminiRoot);
     const root = path.join(geminiRoot, "antigravity-cli");
     fs.mkdirSync(path.join(root, "conversations"), { recursive: true });
     const hooksJsonPath = path.join(geminiRoot, "config", "hooks.json");
     fs.mkdirSync(path.dirname(hooksJsonPath), { recursive: true });
+    const legacy = { type: "command", command: "node ../antigravity-cli/hooks/codexflow_after_agent_notify.js" };
+    const custom = [{ type: "command", command: "node ../old/hooks/codexflow_after_agent_notify.js" },
+      { type: "command", command: "node ../antigravity-cli/hooks/codexflow_stop_notify.js --custom" }];
     fs.writeFileSync(hooksJsonPath, JSON.stringify({
       "codexflow-notify": {
-        enabled: true,
+        enabled: false,
         Stop: [
-          { type: "command", command: `node \"${path.join(root, "hooks", "codexflow_stop_notify.js")}\"`, timeout: 8 },
-          { type: "command", command: "node ../old/hooks/codexflow_after_agent_notify.js", timeout: 8 },
+          { type: "command", command: `node "${path.join(root, "hooks", "codexflow_stop_notify.js")}"`, timeout: 16 },
+          legacy, ...custom,
         ],
-        AfterAgent: [
-          { type: "command", command: "node ../old/hooks/codexflow_after_agent_notify.js", timeout: 8 },
-        ],
+        AfterAgent: [legacy],
       },
     }, null, 2), "utf8");
 
     const mod = await loadAntigravityNotificationsModule(root);
     await mod.ensureAllAntigravityNotifications();
 
-    const hooksJson = JSON.parse(fs.readFileSync(hooksJsonPath, "utf8"));
-    const entry = hooksJson["codexflow-notify"];
+    const first = fs.readFileSync(hooksJsonPath, "utf8");
+    await mod.ensureAllAntigravityNotifications();
+    expect(fs.readFileSync(hooksJsonPath, "utf8")).toBe(first);
+    const entry = JSON.parse(first)["codexflow-notify"];
     expect(entry.AfterAgent).toBeUndefined();
-    expect(entry.Stop).toHaveLength(1);
+    expect(entry.enabled).toBe(false);
+    expect(entry.Stop).toEqual([{ ...entry.PreInvocation[0], timeout: 16 }, ...custom]);
+  });
+
+  it("WSL 仍用相对路径调用发行版的 Node.js", async () => {
+    const dir = createTempDir("antigravity-wsl-");
+    tempDirs.push(dir);
+    const root = path.join(dir, "antigravity-cli");
+    const mod = await loadAntigravityNotificationsModule(root);
+    const discovery = await import("../agentSessions/antigravity/discovery");
+    vi.mocked(discovery.getAntigravityRootCandidatesFastAsync).mockResolvedValue([
+      { path: path.join(root, "conversations"), exists: true, source: "wsl", kind: "unc" },
+    ]);
+    await mod.ensureAllAntigravityNotifications();
+    const entry = JSON.parse(fs.readFileSync(path.join(dir, "config", "hooks.json"), "utf8"))["codexflow-notify"];
     expect(entry.Stop[0].command).toBe("node ../antigravity-cli/hooks/codexflow_stop_notify.js");
-    expect(entry.Stop[0].command).not.toContain("\"");
+    expect(fs.existsSync(path.join(root, "hooks", "codexflow_stop_notify.ps1"))).toBe(false);
+  });
+
+  it.runIf(process.platform === "win32")("已有同名用户启动脚本时不覆盖，也不改写钩子配置", async () => {
+    const dir = createTempDir("antigravity-user-");
+    tempDirs.push(dir);
+    const root = path.join(dir, "antigravity-cli");
+    fs.mkdirSync(path.join(root, "hooks"), { recursive: true });
+    const launcher = path.join(root, "hooks", "codexflow_stop_notify.ps1");
+    fs.writeFileSync(launcher, "# custom", "utf8");
+    const mod = await loadAntigravityNotificationsModule(root);
+    await mod.ensureAllAntigravityNotifications();
+    expect(fs.readFileSync(launcher, "utf8")).toBe("# custom");
+    expect(fs.existsSync(path.join(dir, "config", "hooks.json"))).toBe(false);
   });
 
   it("读取已有 hook 脚本失败时不应改写 hooks.json", async () => {

@@ -86,6 +86,72 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     expect(event).not.toHaveProperty("prompt");
   });
 
+  it.runIf(process.platform === "win32")("用配置中的 PowerShell 命令执行内置运行程序，兼容带空格和单引号的路径", async () => {
+    const root = createTempDir("gemini 测试' ");
+    tempDirs.push(root);
+    const mod = await loadGeminiNotificationsModule(root);
+    await mod.ensureAllGeminiNotifications();
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8"));
+    const command = hooks.BeforeAgent[0].hooks[0].command;
+    expect(hooks.AfterAgent[0].hooks[0].command).toBe(command);
+    expect(hooks.Notification[0].hooks[0].command).toBe(command);
+    expect(command).toContain(process.execPath.replace(/'/g, "''"));
+    const result = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+      input: JSON.stringify({ hook_event_name: "BeforeAgent", session_id: "sample" }),
+      env: { ...process.env, GEMINI_CLI_CODEXFLOW_TAB_ID: "tab", ELECTRON_RUN_AS_NODE: undefined },
+      encoding: "utf8", timeout: 8000, windowsHide: true,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toEqual({ continue: true, suppressOutput: true });
+    expect(JSON.parse(fs.readFileSync(path.join(root, "hooks", "codexflow_start_notify.jsonl"), "utf8")))
+      .toMatchObject({ tabId: "tab", notificationKind: "started" });
+  }, 10000);
+
+  it("仅合并默认组的旧命令，保留禁用、超时和用户配置", async () => {
+    const root = createTempDir("gemini-migrate-");
+    tempDirs.push(root);
+    const settings = path.join(root, "settings.json");
+    const script = path.join(root, "hooks", "codexflow_after_agent_notify.js");
+    const old = { type: "command", command: 'node "' + script + '"', timeout: 4321 };
+    const custom = [{ ...old, command: old.command + " --custom" },
+      { ...old, command: 'node "' + path.join(root, "other", path.basename(script)) + '"' }];
+    const other = { matcher: "Other", hooks: [old] };
+    fs.writeFileSync(settings, JSON.stringify({
+      hooksConfig: { enabled: false, disabled: [old.command, "example"] },
+      hooks: { disabled: ["example", "another"], AfterAgent: [{ hooks: [old, ...custom] }, { hooks: [old] }, other] },
+    }), "utf8");
+    const mod = await loadGeminiNotificationsModule(root);
+    await mod.ensureAllGeminiNotifications();
+    const first = fs.readFileSync(settings, "utf8");
+    await mod.ensureAllGeminiNotifications();
+    expect(fs.readFileSync(settings, "utf8")).toBe(first);
+    const { hooksConfig, hooks } = JSON.parse(first);
+    const command = hooks.BeforeAgent[0].hooks[0].command;
+    expect(hooks.AfterAgent).toEqual([{ hooks: [{ ...old, command }, ...custom] }, other]);
+    expect(hooksConfig.enabled).toBe(false);
+    expect(hooksConfig.disabled).toEqual([...new Set([command, old.command, "example", "another"])]);
+    expect(hooks).not.toHaveProperty("disabled");
+  });
+
+  it("WSL 使用发行版路径，并继承旧版关闭钩子的设置", async () => {
+    const root = createTempDir("gemini-wsl-");
+    tempDirs.push(root);
+    const settings = path.join(root, "settings.json");
+    fs.writeFileSync(settings, JSON.stringify({ tools: { enableHooks: false } }), "utf8");
+    const mod = await loadGeminiNotificationsModule(root);
+    const { getGeminiRootCandidatesFastAsync } = await import("../agentSessions/gemini/discovery");
+    const { uncToWsl } = await import("../wsl");
+    vi.mocked(getGeminiRootCandidatesFastAsync).mockResolvedValue([
+      { path: path.join(root, "tmp"), exists: true, source: "wsl", kind: "unc" },
+    ]);
+    vi.mocked(uncToWsl).mockReturnValueOnce({ distro: "Example", wslPath: "/home/user/.gemini" });
+    await mod.ensureAllGeminiNotifications();
+    const config = JSON.parse(fs.readFileSync(settings, "utf8"));
+    expect(config.hooksConfig.enabled).toBe(false);
+    expect(config.tools).not.toHaveProperty("enableHooks");
+    expect(config.hooks.AfterAgent[0].hooks[0].command).toBe('node "/home/user/.gemini/hooks/codexflow_after_agent_notify.js"');
+  });
+
   it("逐行记录只识别当轮错误，下一轮成功后恢复正常通知", async () => {
     const root = createTempDir("gemini-result-");
     tempDirs.push(root);
