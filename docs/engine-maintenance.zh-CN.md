@@ -27,7 +27,7 @@
 
 **只做联动验证**　定时发送、项目默认模型、跨窗口移交、自动提交、收藏和缓存，随它们依赖的输入或信号变化再[按影响复查](#按影响复查)。布局、图标、截图、翻译、反馈、版本发布及通用 Git（版本管理）操作不列入引擎清单。
 
-**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)，模型切换核对至 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c)，Antigravity 密钥核对至 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
+**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)，模型切换核对至 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c)，Antigravity 密钥核对至 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb)，Codex 和 Claude Code 通知钩子核对至 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
 
 ### 五个引擎的启动和完成信号
 
@@ -81,7 +81,7 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [通09 回调和终端通知](../web/src/App.tsx#L4883) | 升级 | 核对[回调配置](../electron/main.ts#L3215)、脚本参数和[事件文件](../electron/notifyLines.ts)，保留用户已有配置。区分开始、失败和取消。事件分片、换行或多源重复时，[区分待答与完成](../web/src/app/app-shared.tsx#L1762)，一轮只报一次完成。 | 2026-12-13 `ed9ecce` |
+| [通09 回调和终端通知](../web/src/App.tsx#L4877) | 升级 | 核对[回调配置](../electron/main.ts#L3226)、脚本参数和[事件文件](../electron/notifyLines.ts)，保留用户已有配置。Windows 优先找到旧版 Node.js 时，确认 Codex 和 Claude Code 的[通知钩子](../electron/notificationHook.ts#L8)仍用内置 Node.js，应用路径失效时跳过执行，WSL 仍用发行版内的 Node.js。区分开始、失败和取消。事件分片、换行或多源重复时，[区分待答与完成](../web/src/app/app-shared.tsx#L1765)，一轮只报一次完成。 | 2026-12-21 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8) |
 | [通10 消息属于哪个标签](../web/src/lib/agent-completion-routing.ts) | 格式 | 核对会话号、轮次、标签、时间和目录。历史能打开也要查[本轮输入匹配](../electron/historyTurnInput.ts)与[会话归属](../electron/sessionOwnership.ts)。同目录双开、终端内切会话或旧事件迟到时，不得串台。 | 2026-12-19 `da66d44` |
 | [通11 忙时补充、代答和中断](../electron/aiControl/bridge.ts) | 升级 | 核对各引擎的[排队和代答能力](./session-status.zh-CN.md#对方忙时怎么办)。代为中断只支持 Codex 和 Claude，按 Esc（退出键）可能只关菜单。[确认任务状态](../web/src/App.tsx#L14162)后再回报。提问或审批菜单变动时，识别不清就交给用户。 | 2026-12-16 `188c70a` |
 
@@ -120,7 +120,7 @@
 | [C07 Windows 多行和超长文](../web/src/lib/TerminalManager.ts#L2973) | 升级 | 多行靠 Alt+Enter（插入换行）传输。检查短文防连击、长文 `Pasted Content`（已粘贴字符数），超过 4096 个 UTF-16 码元（程序计数单位）走原生粘贴。验证剪贴板还原、失败保留草稿、没有多发回车。 | 2026-10-18 `c3f05c0` |
 | [C08 全屏历史与答题按键](../web/src/lib/codex-tui-screen.ts) | 升级 | 首尾跳转[按 `0.156.0` 分界](../electron/codex/config.ts#L926)，再看是否由引擎接管屏幕。检查普通提示框、历史视图、窄窗口和问答菜单，Alt 加方向键不能被终端改码。 | 2026-12-13 `912fb83` |
 | [C09 长会话重放与接管](../electron/codex/terminalReplay.ts) | 升级 | 全屏或鼠标控制序列变化时，恢复长会话再移窗，检查粘贴、光标和颜色状态。更换[终端宿主](../electron/pty.ts#L331)时另查 Windows 10 的缩放和颜色应答，不能把应答当成输入。 | 2026-12-18 `e78153b` |
-| [C10 回调能力与旧通知配置](../electron/codex/config.ts#L36) | 升级 | 按 `--version` 判断 `Stop`（0.116.0）、`UserPromptSubmit`（0.117.0）、`SubagentStop`（0.133.0）。未知版本和已知旧版分别测。检查 `notify`、`[tui]` 的 `osc9`、审批和异步提问开关，以及[回调信任记录](../electron/codex/config.ts#L1836)的来源、顺序与 `trusted_hash`。 | 2026-12-10 `25cac8c` |
+| [C10 回调能力与旧通知配置](../electron/codex/config.ts#L37) | 升级 | 按 `--version` 判断 `Stop`（0.116.0）、`UserPromptSubmit`（0.117.0）、`SubagentStop`（0.133.0）。未知版本和已知旧版分别测。检查 `notify`、`[tui]` 的 `osc9`、审批和异步提问开关。用 `node` 和绝对路径重复注册同一默认脚本，[迁移后](../electron/codex/config.ts#L1887)每个事件只保留一次，保留禁用状态和自定义组。核对[信任记录](../electron/codex/config.ts#L1852)的来源、索引与 `trusted_hash`。 | 2026-12-21 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8) |
 | [C11 主任务、子代理与持续目标](../electron/codex/notifyState.ts#L243) | 格式 | 检查 `state` 和 `goals` 数据库版本选择、`thread_spawn_edges` 和 `thread_goals`。子任务停止、目标处于 `active` 或 `budget_limited` 时不能误报主任务完成。另测 [WSL 跳过同步查库的路径](../electron/codex/notifications.ts#L261)。 | 2026-07-19 `1486598` |
 | [C12 通知来源与归属](../web/src/App.tsx#L5860) | 升级 | [桌面客户端也会读取同一份配置](../electron/codex/notifications.ts#L129)。无标签、旧文件和迟到事件不能误绑。共享服务下，当前终端的 OSC 7501 状态按 `app=codex` 且无子任务 `id` 判断。核对开始、阻塞、完成、中断、报错以及 `clear`（清空状态）。 | 2026-12-20 `00bca50` |
 | [C13 最终回答与连续任务](../web/src/App.tsx#L4437) | 升级 | 核对 OSC 9 正文与 7501 状态的先后顺序。正文缺失时，[系统通知](../web/src/App.tsx#L4463)只取已绑定会话、同轮 `turnId` 的末条 `final_answer` 中的 `output_text`，不能拿进度消息代替。[读屏兜底](../web/src/lib/codex-turn-completion.ts#L78)另查 `Worked for`（耗时）、折叠行、输入提示和重连，确认属于本轮且画面稳定至少一秒。 | 2026-12-20 `00bca50` |
@@ -162,7 +162,7 @@
 | [L04 发现可用模型](../electron/providers/modelDiscovery.ts#L191) | 升级 | 查询用 `-p` 和 `stream-json`（逐行消息），核对初始化请求、`control_response`、`resolvedModel`（实际型号）、[上下文长度后缀](../electron/providers/modelCatalog.ts#L37)和默认别名。模型探测不能执行用户回调或新增历史。 | 2026-12-13 `cd428b5` |
 | [L05 切换强度与真实型号](../electron/claude/modelReceipt.ts) | 升级 | 新开用 `--model` 和 `--effort`，运行中核对 `/model`、`/effort`。提交前忙碌或等待审批时不发命令，回车后短暂忙碌只等回显，不重复提交。从 `local-command-stdout`、来源和父命令确认结果，恢复时看主会话最后的回复型号。跟随默认、手动选同款、旧命令和子代理回执要分开。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [L06 Windows 长文本](../web/src/lib/TerminalManager.ts#L1739) | 升级 | 核对 `Pasted text`（已粘贴）占位的编号、增加行数、尾部和回显稳定时间，覆盖终端粘贴与底层写入两条路径，长文不能少一截。 | 2026-03-25 `aaede7a` |
-| [L07 开始、停止和权限提醒](../electron/claude/notifications.ts) | 升级 | 核对 `settings.json` 内 `UserPromptSubmit`、`Stop`、`StopFailure`、`PreToolUse`、`Notification` 及权限、提问类型。按 `agent_id` 区分子任务，查最后回答与记录回退。 | 2026-12-19 `da66d44` |
+| [L07 开始、停止和权限提醒](../electron/claude/notifications.ts#L518) | 升级 | 核对 `settings.json` 内 `UserPromptSubmit`、`Stop`、`StopFailure`、`PreToolUse`、`Notification` 及权限、提问类型。重复安装后，五个事件各有一条默认通知命令，保留其他目录的同名脚本和带自定义参数的命令。按 `agent_id` 区分子任务，查最后回答与记录回退。 | 2026-12-21 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8) |
 | [L08 主任务完成判断](../web/src/lib/claude-turn-state.ts) | 升级 | 核对 [OSC 7501 能力应答](../web/src/adapters/TerminalAdapter.tsx#L2817)和 `app=claude-code`。主任务 `done` 需稳定 2.5 秒。缺信号时检查 `Stop` 候选、页脚和输入提示。权限等待、中断、工具调用和自动续跑不能提前报完成。 | 2026-12-18 `61b6288` |
 | [L09 联动与专用审批](../electron/aiControl/interaction.ts) | 升级 | 核对 `--append-system-prompt`、`--settings` 与[随包脚本](../scripts/claude-input.cjs)。已有 `--settings` 时不重复注入。检查 `PermissionRequest` 单次决策、`AskUserQuestion` 多题、敏感项、超时与用户已有设置。回调不可用时保留原生交互。 | 2026-12-16 `188c70a` |
 
