@@ -48,6 +48,8 @@
 
 1. **Unified Multi-Engine Workbench (Codex / Claude / Gemini / Antigravity CLI / Grok Build / Terminal + Custom)**
    Switch engines instantly via the top bar. Built-in engines support **usage monitoring** and **completion notifications** (taskbar badges/system notifications/alert sounds). Each engine can be independently configured with **startup commands** (`codex`, `claude`, `gemini`, `agy`, `grok`, or your own command), **light/dark icons**, and **execution environments** (WSL / PowerShell 7 / Windows PowerShell / CMD / specific WSL distro), with support for custom engine extensions.
+
+   In the Antigravity menu, choose **Save and activate** to use the new key for future terminals. Choose **Use CLI configuration** to switch back to CC Switch or your existing sign-in. Open terminals keep their original settings.
 2. **Cross-Engine History Center**
    Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting) and **in-page search highlighting** for efficient history lookups.
 3. **Native Git Worktree Parallel Workflow (Designed for Parallel Agents, Recommended)**
@@ -58,6 +60,8 @@
    The input box supports **pasting images (with inline previews)**, dragging **or pasting copied** files/directories, and `@` quick selection for project files/directories. Supports full-screen expansion for crafting long and complex prompts, along with scheduled and repeating messages. **Stash drafts** to pick up in any project, even after a restart, and **switch models and reasoning effort** right in the input box.
 
    Click `+` to attach files or window details. Type `@` to reference files, project rules, past messages or worktrees, or `@/` to search folders only. With the five built-in agents, use `$` to insert a skill into your draft and `/` to check session status, manage skills or toggle plan mode. Review any changes to approval permissions before switching modes.
+
+   Screenshot tools remember annotation styles, mosaic options, rounded corners and shadows. New captures start with no text or watermark content, and numbering starts over.
 6. **One-Click Resume for History Sessions**
    Compatible with various CLI resume strategies; handles WSL/Windows path differences gracefully. Allows resuming conversations within the app or in an external console with one click. On Windows, new or resumed sessions can run as administrator when needed.
 7. **Engine Completion Notifications**
