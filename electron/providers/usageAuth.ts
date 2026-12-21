@@ -12,7 +12,7 @@ const PROVIDERS = {
   codex: { home: '${CODEX_HOME:-$HOME/.codex}', variables: ["CODEX_API_KEY", "OPENAI_API_KEY"] },
   claude: { home: '${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}', variables: ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"] },
   gemini: { home: '${GEMINI_HOME:-${GEMINI_CLI_HOME:-$HOME}/.gemini}', variables: ["GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI", "GOOGLE_GENAI_USE_GCA"] },
-  antigravity: { home: '$HOME/.gemini', variables: ["GEMINI_API_KEY"] },
+  antigravity: { home: '$HOME/.gemini', variables: ["GEMINI_API_KEY", "AGY_LLM_GATEWAY_URL"] },
 } as const;
 
 export type UsageAuthProvider = keyof typeof PROVIDERS;
@@ -112,7 +112,8 @@ export async function usesProviderApiKey(provider: UsageAuthProvider, runtime: P
 
   if (provider === "codex") return await usesCodexKey(home, hasEnv);
   if (provider === "antigravity") {
-    const settings = await readJson(home, "antigravity-cli", "settings.json");
+    const [settings, config] = await Promise.all([readJson(home, "antigravity-cli", "settings.json"), readJson(home, "config", "config.json")]);
+    if (config?.gateway?.enabled === true || await hasEnv("AGY_LLM_GATEWAY_URL")) return true;
     return settings?.modelProvider === "gemini" && await hasEnv("GEMINI_API_KEY");
   }
 

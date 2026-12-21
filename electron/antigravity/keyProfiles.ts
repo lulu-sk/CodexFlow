@@ -6,6 +6,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { app, safeStorage } from "electron";
 import { readStoredJson, writeStoredJson } from "../stores/jsonFileStore";
+import { prepareAntigravityKeyDirectory, privateAntigravityDir, type AgyProfile } from "./keyDirectory";
 
 /** 渲染进程可见的 Key 配置：不含明文或密文 Key。 */
 export type AntigravityKeyProfile = {
@@ -17,7 +18,7 @@ export type AntigravityKeyProfile = {
 };
 
 export type AntigravityKeyProfilesState = {
-  /** 空串表示使用 agy 自身的官方登录。 */
+  /** 空串表示跟随 agy 原有配置。 */
   activeId: string;
   profiles: AntigravityKeyProfile[];
 };
@@ -89,7 +90,7 @@ export function listAntigravityKeyProfiles(): AntigravityKeyProfilesState {
 }
 
 /**
- * 新增或更新一个 Key 配置；编辑时 apiKey 留空表示保留原 Key。
+ * 新增时同时启用，编辑不切换，留空密钥沿用原值。
  */
 export function saveAntigravityKeyProfile(input: { id?: string; name?: string; apiKey?: string; baseUrl?: string; model?: string }): AntigravityKeyProfilesState {
   const name = String(input?.name || "").trim();
@@ -100,6 +101,7 @@ export function saveAntigravityKeyProfile(input: { id?: string; name?: string; a
   if (baseUrl && !/^https?:\/\/\S+$/i.test(baseUrl)) throw new Error("base URL must start with http:// or https://");
   const store = readStore(true);
   const existing = store.profiles.find((p) => p.id === input?.id);
+  if (input?.id && !existing) throw new Error("Antigravity key profile no longer exists");
   if (!existing && !apiKey) throw new Error("API key is required");
   if (apiKey && !safeStorage.isEncryptionAvailable()) throw new Error("system encryption is unavailable, refusing to store the key in plain text");
   const next: StoredProfile = {
@@ -110,12 +112,13 @@ export function saveAntigravityKeyProfile(input: { id?: string; name?: string; a
     key: apiKey ? safeStorage.encryptString(apiKey).toString("base64") : existing!.key,
     keyHint: apiKey ? maskKey(apiKey) : existing!.keyHint,
   };
-  store.profiles = existing ? store.profiles.map((p) => (p.id === next.id ? next : p)) : [...store.profiles, next];
+  store.profiles = existing ? store.profiles.map((p) => (p.id === next.id ? next : p)) : [next, ...store.profiles];
+  if (!existing) store.activeId = next.id;
   return writeStore(store);
 }
 
 /**
- * 删除一个 Key 配置；删除的是当前启用项时回到官方登录。
+ * 删除当前配置时改为跟随 CLI。
  */
 export function removeAntigravityKeyProfile(id: string): AntigravityKeyProfilesState {
   const store = readStore(true);
@@ -125,7 +128,7 @@ export function removeAntigravityKeyProfile(id: string): AntigravityKeyProfilesS
 }
 
 /**
- * 切换新开 Antigravity 终端使用的 Key；空串表示官方登录。
+ * 切换新开 Antigravity 终端使用的 Key；空串表示跟随 CLI。
  */
 export function setActiveAntigravityKeyProfile(id: string): AntigravityKeyProfilesState {
   const store = readStore(true);
@@ -133,17 +136,14 @@ export function setActiveAntigravityKeyProfile(id: string): AntigravityKeyProfil
   return writeStore(store);
 }
 
-/**
- * 为启用了 Key 的 Antigravity 终端补上 Key 环境变量与 `--settings`。
- * agy 只从进程环境读取 Key，`modelProvider` 通过 `--settings` 仅对本次会话生效、不写 settings.json，
- * 所以其它终端里直接运行 agy 仍是官方登录，会话也照常写入默认目录。
- */
-export function applyAntigravityKeyToLaunch(args: { terminal: string; startupCmd: string; env?: Record<string, string> }): { startupCmd: string; env?: Record<string, string> } {
+/** 密钥只传入当前进程，配置目录同时交给这个终端的模型菜单。 */
+export async function applyAntigravityKeyToLaunch(args: { terminal: string; distro?: string; startupCmd: string; env?: Record<string, string> }): Promise<{ startupCmd: string; env?: Record<string, string>; agy?: AgyProfile }> {
   const { terminal, startupCmd, env } = args;
   if (String(env?.[PROVIDER_ENV_KEY] || "").toLowerCase() !== "antigravity" || !startupCmd.trim()) return { startupCmd, env };
-  const store = readStore();
+  const store = readStore(true);
   const profile = store.profiles.find((p) => p.id === store.activeId);
-  if (!profile) return { startupCmd, env };
+  const privateDir = terminal === "wsl" ? undefined : await privateAntigravityDir(startupCmd);
+  if (!profile) return privateDir ? { startupCmd, env, agy: { dir: privateDir, customKey: false } } : { startupCmd, env };
   let apiKey = "";
   // 解密失败时 agy 会直接退回命令行，无法发出结束钩子。
   try { apiKey = safeStorage.decryptString(Buffer.from(profile.key, "base64")); } catch {}
@@ -157,9 +157,13 @@ export function applyAntigravityKeyToLaunch(args: { terminal: string; startupCmd
     fs.writeFileSync(settingsValue, settingsJson, "utf8");
   }
   // 参数值经环境变量中转，命令行里不出现 Key，也避开非 ASCII 路径在 ConPTY 输入时的编码问题。
-  const settingsArg = terminal === "cmd" ? `"%${SETTINGS_ENV_KEY}%"` : terminal === "wsl" ? `"$${SETTINGS_ENV_KEY}"` : `$env:${SETTINGS_ENV_KEY}`;
+  const dir = await prepareAntigravityKeyDirectory(terminal, args.distro, privateDir);
+  /** 按终端引用单个环境变量，兼容带空格的路径。 */
+  const ref = (name: string) => terminal === "cmd" ? '"%' + name + '%"' : terminal === "wsl" || process.platform !== "win32" ? '"$' + name + '"' : "$env:" + name;
   return {
-    startupCmd: `${startupCmd} --settings ${settingsArg}`,
-    env: { ...env, GEMINI_API_KEY: apiKey, GOOGLE_GEMINI_BASE_URL: profile.baseUrl, [SETTINGS_ENV_KEY]: settingsValue },
+    agy: { dir, customKey: true },
+    startupCmd: (terminal === "wsl" ? "unset AGY_LLM_GATEWAY_URL; " : "") + startupCmd + " --gemini_dir " + ref("CODEXFLOW_AGY_DIR") + " --settings " + ref(SETTINGS_ENV_KEY),
+    env: { ...env, GEMINI_API_KEY: apiKey, GOOGLE_GEMINI_BASE_URL: profile.baseUrl, AGY_LLM_GATEWAY_URL: "",
+      CODEXFLOW_AGY_DIR: dir, [SETTINGS_ENV_KEY]: settingsValue },
   };
 }

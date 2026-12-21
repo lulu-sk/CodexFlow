@@ -217,13 +217,13 @@
     }
   },
   "antigravityKeys": {
-    "official": "官方登录",
+    "saveAndUse": "保存并启用",
     "cliDefault": "跟随 CLI 配置",
     "sectionTitle": "新开终端的登录方式",
     "manage": "管理",
     "dialogTitle": "Antigravity API Key",
-    "dialogDesc": "悬停顶栏的 Antigravity 图标即可切换，之后新开的终端会用选中的 Key 启动。",
-    "isolationHint": "Key 只传给 CodexFlow 新开的 agy 进程，不写入任何 Antigravity 配置文件；在其它终端直接运行 agy 仍是官方登录。已打开的终端不受影响。",
+    "dialogDesc": "添加后自动启用，供新开的终端使用。编辑已有密钥不会切换当前选择。",
+    "isolationHint": "自定义密钥只在 CodexFlow 新开的终端中生效。要使用 CC Switch 或原有登录方式，请在顶栏选择“跟随 CLI 配置”。",
     "empty": "还没有保存 API Key",
     "inUse": "使用中",
     "officialEndpoint": "Google 官方接口",

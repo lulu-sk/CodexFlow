@@ -9,10 +9,12 @@ import { clearModelCatalogs, listModels } from "./modelDiscovery";
 const spawn = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async importOriginal => ({ ...await importOriginal<typeof import("node:child_process")>(), spawn }));
 
-it.each(process.platform === "win32" ? ["exe", "cmd"] : ["exe"])("Agy %s 带密钥配置沿用实际登录环境，按全局参数查目录，不传实际密钥", async ext => {
+it.each(process.platform === "win32" ? ["exe", "cmd"] : ["exe"])("Agy %s 自定义密钥隔离全局网关与模型缓存，不传真实密钥", async ext => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "agy-models-"));
-  const runtime = { cwd, env: { Path: cwd, HOME: cwd, USERPROFILE: cwd, GEMINI_API_KEY: "test-only" },
-    providerId: "antigravity" as const, terminal: "pwsh", projectId: "test", profile: "demo" };
+  const agyKeyDir = path.join(cwd, "demo & test");
+  spawn.mockClear();
+  const runtime = { cwd, env: { Path: cwd, HOME: cwd, USERPROFILE: cwd, GEMINI_API_KEY: "test-only", AGY_LLM_GATEWAY_URL: "test" },
+    providerId: "antigravity" as const, terminal: "pwsh", projectId: "test", agy: { dir: agyKeyDir, customKey: true } };
   spawn.mockImplementation((_: string, args: string[]) => {
     const child = Object.assign(new EventEmitter(), {
       stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: 0,
@@ -27,10 +29,23 @@ it.each(process.platform === "win32" ? ["exe", "cmd"] : ["exe"])("Agy %s 带密�
     const file = path.join(cwd, "agy." + ext);
     await fs.writeFile(file, "");
     expect(await listModels(runtime)).toMatchObject({ ok: true, catalog: { models: [{ id: "fixed", name: "Demo (Medium)", efforts: [] }] } });
-    const args = ext === "cmd" ? ["/d", "/v:off", "/s", "/c", '""' + file + '" --settings "{\\"modelProvider\\":\\"gemini\\"}" models"']
-      : ["--settings", '{"modelProvider":"gemini"}', "models"];
+    const args = ext === "cmd" ? ["/d", "/v:off", "/s", "/c", '""' + file + '" --gemini_dir "%CODEXFLOW_AGY_DIR%" --settings "{\\"modelProvider\\":\\"gemini\\"}" models"']
+      : ["--gemini_dir", agyKeyDir, "--settings", '{"modelProvider":"gemini"}', "models"];
     expect(spawn).toHaveBeenCalledWith(ext === "cmd" ? "cmd.exe" : expect.any(String), args,
-      expect.objectContaining({ cwd, env: expect.objectContaining({ HOME: cwd, USERPROFILE: cwd, GEMINI_API_KEY: "catalog-only" }) }));
+      expect.objectContaining({ cwd, env: expect.objectContaining({ HOME: cwd, USERPROFILE: cwd, GEMINI_API_KEY: "catalog-only", CODEXFLOW_AGY_DIR: agyKeyDir }) }));
+    expect(spawn.mock.calls.every(([, , opts]) => !opts.env.AGY_LLM_GATEWAY_URL)).toBe(true);
+    await listModels(runtime);
+    expect(spawn).toHaveBeenCalledTimes(2);
+    await listModels({ ...runtime, agy: undefined });
+    expect(spawn).toHaveBeenCalledTimes(4);
+    expect(spawn.mock.calls[2][2].env.AGY_LLM_GATEWAY_URL).toBe("test");
+    await listModels({ ...runtime, agy: undefined, env: { ...runtime.env, AGY_LLM_GATEWAY_URL: "changed" } });
+    expect(spawn).toHaveBeenCalledTimes(6);
+    await listModels({ ...runtime, agy: { dir: agyKeyDir, customKey: false } });
+    expect(spawn).toHaveBeenCalledTimes(8);
+    expect(spawn.mock.calls[6][1].join(" ")).toContain("--gemini_dir");
+    expect(spawn.mock.calls[6][1].join(" ")).not.toContain("--settings");
+    expect(spawn.mock.calls[6][2].env.AGY_LLM_GATEWAY_URL).toBe("test");
   } finally {
     clearModelCatalogs();
     await fs.rm(cwd, { recursive: true, force: true });

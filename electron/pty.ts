@@ -4,6 +4,7 @@
 import os from 'node:os';
 import { CodexReplayModes, createCodexReplaySnapshot } from './codex/terminalReplay';
 import { parseModelOutput, type ModelReceiptReader } from './providers/modelReceipt';
+import type { AgyProfile } from "./antigravity/keyDirectory";
 import type { BuiltInAgentProviderId } from './providers/ids';
 import settings from './settings.js';
 import { geminiPowerShellCommand, resolveWindowsShell, type TerminalMode } from './shells.js';
@@ -261,6 +262,7 @@ export class PTYManager {
   private sessions = new Map<string, IPty>();
   private codexTranscriptJump = new WeakMap<IPty, Promise<boolean | undefined>>();
   private ultrafastCatalogs = new WeakMap<IPty, Promise<string | undefined>>();
+  private agyProfiles = new WeakMap<IPty, AgyProfile>();
   private modelReceipts = new WeakMap<IPty, ModelReceiptReader>();
   private bundledWindowsCodexPtys = new WeakSet<IPty>();
   private backlogs = new Map<string, PtyBacklogBuffer>();
@@ -271,6 +273,12 @@ export class PTYManager {
 
   constructor(getWindows: () => BrowserWindow[], private readonly onClosed?: (id: string) => void) {
     this.getWindows = getWindows;
+  }
+
+  /** 同时记录会话目录和登录方式，私有历史也能跟随原命令行配置。 */
+  getAgyProfile(id: string) {
+    const session = this.sessions.get(id);
+    return session && this.agyProfiles.get(session);
   }
 
   /** 只允许读取仍绑定在这个终端上的命令回执。 */
@@ -591,6 +599,7 @@ export class PTYManager {
     probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<boolean | undefined>;
     readModelReceipt?: ModelReceiptReader;
     modelProvider?: BuiltInAgentProviderId;
+    agy?: AgyProfile;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
     prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv, markUltrafast: (file: string) => void) => () => string;
     onWslStarted?: (id: string) => Promise<void> | void;
@@ -713,6 +722,8 @@ export class PTYManager {
         proc = wslPty;
         dlog(`[pty] WSL ConPTY backend=${wslPty.backend} host=isolated`);
       } catch (error: any) {
+        // Linux 配置路径和启动参数无法用于 PowerShell，不能带着密钥回退。
+        if (opts.agy?.customKey) throw error;
         env = await prepareEnvironment(await refreshWindowsEnvironment({ ...(opts.baseEnvironment ?? process.env) }), 'windows');
         const resolved = await resolveWindowsShell('windows');
         termMode = 'windows';
@@ -730,6 +741,7 @@ export class PTYManager {
     }
 
     this.sessions.set(id, proc);
+    if (opts.modelProvider === "antigravity") this.agyProfiles.set(proc, opts.agy ?? { dir: "", customKey: false });
     if (selectStartupCmd && startupCmd) {
       const select = selectStartupCmd;
       this.ultrafastCatalogs.set(proc, new Promise(resolve => {

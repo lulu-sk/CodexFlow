@@ -229,7 +229,7 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
                 <AntigravityUsageHoverCard
                   loadPolicy="ifMissing"
                   runtimeApiKey={waitingForAuth ? null : apiKeyMode}
-                  footer={<AntigravityKeySection runtimeApiKey={apiKeyMode} />}
+                  footer={<AntigravityKeySection />}
                   renderTrigger={({ percentLabel, summaryLabel, usageState }) => renderButton({
                     percentLabel,
                     summaryLabel: percentLabel ? undefined : summaryLabel,

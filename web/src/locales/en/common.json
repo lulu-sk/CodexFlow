@@ -217,13 +217,13 @@
     }
   },
   "antigravityKeys": {
-    "official": "Official sign-in",
+    "saveAndUse": "Save and activate",
     "cliDefault": "Use CLI configuration",
     "sectionTitle": "Sign-in for new terminals",
     "manage": "Manage",
     "dialogTitle": "Antigravity API Keys",
-    "dialogDesc": "Hover the Antigravity icon in the top bar to switch. New terminals start with the selected key.",
-    "isolationHint": "The key is only passed to agy processes started by CodexFlow and is never written to Antigravity config files. Running agy in other terminals still uses the official sign-in. Terminals that are already open are not affected.",
+    "dialogDesc": "New keys are selected automatically for new terminals. Editing a key keeps your current selection.",
+    "isolationHint": "Custom keys apply only to new terminals in CodexFlow. To use CC Switch or your existing sign-in, select “Use CLI configuration” in the top bar.",
     "empty": "No API keys saved yet",
     "inUse": "In use",
     "officialEndpoint": "Google official endpoint",
