@@ -8,8 +8,125 @@ import { showDesktop } from "./desktop";
 import Session from "./session";
 import * as captureImage from "./image";
 import { defaultPrivacy } from "./privacy";
+import { readMarkOptions } from "./preferences";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
+
+it("取消后新截图共享标注颜色与透明度，分别记忆工具样式，不继承序号和水印正文", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host = document.createElement("div");
+  const root = createRoot(host);
+  const full = { x:0, y:0, w:800, h:600 };
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({
+    clearRect:vi.fn(), drawImage:vi.fn(), strokeRect:vi.fn(), setTransform:vi.fn(),
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(captureImage, "drawLayers").mockImplementation(() => {});
+  /** 独立挂载另一张底图，避免复用组件状态。 */
+  function open(index: number) {
+    const bitmap = Object.assign(document.createElement("canvas"), { width:800, height:600, close:vi.fn() });
+    act(() => root.render(<Editor key={index} initial={{ shot:{bitmap,full,regions:[],units:[],desktop:true}, rect:full,
+      privacy:defaultPrivacy("input",DEFAULT_CAPTURE), shapes:[], native:true, shadow:false, rounded:false }}
+      selectedInitially feedback={false} onCancel={vi.fn()} onConfirm={vi.fn()} onPin={vi.fn()}/>));
+  }
+  /** 快捷键与点击工具栏使用同一入口。 */
+  function choose(key: string) {
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown", { key, code:key === "-" ? "Minus" : "", shiftKey:key === "-" })); });
+  }
+  /** 通过原生输入事件修改选项。 */
+  function field(type: string, value?: string) {
+    const input = host.querySelector<HTMLInputElement>("[data-capture-options] input[type="+type+"]")!;
+    if (value !== undefined) act(() => {
+      Object.getOwnPropertyDescriptor(HTMLInputElement.prototype,"value")!.set!.call(input,value);
+      input.dispatchEvent(new Event("input", {bubbles:true}));
+    });
+    return input.value;
+  }
+  try {
+    open(1);
+    choose("r"); field("number", "11"); field("color", "#135790"); field("range", "67");
+    choose("p"); field("number", "8");
+    choose("s"); field("color", "#123456");
+    choose("n"); field("number", "9");
+    choose("-"); field("text", "只留在本图"); field("number", "28"); field("color", "#765432");
+    act(() => host.querySelector<HTMLButtonElement>('[title="clear"]')!.click());
+    act(() => host.querySelector<HTMLButtonElement>('[role="alertdialog"] button:last-child')!.click());
+    expect(field("text")).toBe(""); expect(field("color")).toBe("#765432");
+    field("text", "只留在本图");
+    choose("Escape");
+    expect(localStorage.getItem("capture.mark")).not.toContain("只留在本图");
+    open(2);
+    choose("p"); expect(field("color")).toBe("#135790"); expect(field("number")).toBe("8");
+    choose("r"); expect(field("number")).toBe("11"); expect(field("range")).toBe("67");
+    choose("s"); expect(field("color")).toBe("#123456");
+    choose("n"); expect(field("number")).toBe("1");
+    choose("-"); expect(field("text")).toBe(""); expect(field("number")).toBe("28"); expect(field("color")).toBe("#765432");
+    localStorage.setItem("capture.mark", JSON.stringify({"rect.width":-5,"text.font":"unknown","text.bold":false,"common.color":"red"}));
+    expect(readMarkOptions()).toMatchObject({color:"#ff453a",styles:{rect:{width:3},text:{font:"Microsoft YaHei",bold:false}}});
+    localStorage.setItem("capture.mark", "{");
+    expect(readMarkOptions().styles.text?.bold).toBe(true);
+  } finally {
+    act(() => root.unmount());
+    localStorage.removeItem("capture.mark");
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  }
+});
+
+it("回看收起选区的旧图保留原效果，切换阴影不覆盖新图的强度", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  const host=document.createElement("div"), root=createRoot(host);
+  const full={ x:0,y:0,w:600,h:400 };
+  const bitmap=Object.assign(document.createElement("canvas"),{width:600,height:400,close:vi.fn()});
+  const confirm=vi.fn();
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({ clearRect:vi.fn(),drawImage:vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(captureImage,"encode").mockResolvedValue(new Blob());
+  try {
+    localStorage.setItem("capture.mark", JSON.stringify({"effects.strength":24}));
+    act(() => root.render(<Editor initial={{ shot:{bitmap,full,regions:[],units:[],desktop:true},rect:full,
+      privacy:defaultPrivacy("input",DEFAULT_CAPTURE),shapes:[],native:true,shadow:false,rounded:true,radius:32,strength:8 }}
+      selectedInitially={false} feedback={false} onConfirm={confirm} onPin={vi.fn()} onCancel={vi.fn()}/>));
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"a",ctrlKey:true})); });
+    act(() => host.querySelector<HTMLButtonElement>('[title="shadow"]')!.click());
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter"})); });
+    expect(confirm.mock.calls[0][0]).toMatchObject({rounded:true,radius:32,shadow:true,strength:8});
+    expect(readMarkOptions().effects).toMatchObject({rounded:false,shadow:true,strength:24});
+  } finally {
+    act(()=>root.unmount());localStorage.removeItem("capture.mark");vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
+
+it("输入文字时拖动缩放仅在松手时记忆字号，取消不写入", () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  vi.stubGlobal("OffscreenCanvas",class { getContext = () => ({measureText:() => ({width:16})}); });
+  const host=document.createElement("div"), root=createRoot(host);
+  const full={ x:0,y:0,w:600,h:400 };
+  const bitmap=Object.assign(document.createElement("canvas"),{width:600,height:400,close:vi.fn()});
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({ clearRect:vi.fn(),drawImage:vi.fn(),setTransform:vi.fn() } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(captureImage,"drawLayers").mockImplementation(() => {});
+  /** 逐帧送入移动和松手事件，确保两次事件之间完成渲染。 */
+  function pointer(target:HTMLElement,type:string,x:number) {
+    target.setPointerCapture=vi.fn();
+    act(() => { target.dispatchEvent(new PointerEvent(type,{bubbles:true,clientX:x,clientY:100,pointerId:1})); });
+  }
+  try {
+    act(() => root.render(<Editor initial={{ shot:{bitmap,full,regions:[],units:[],desktop:true},rect:full,
+      privacy:defaultPrivacy("input",DEFAULT_CAPTURE),shapes:[],native:true,shadow:false,rounded:false }}
+      selectedInitially feedback={false} onConfirm={vi.fn()} onPin={vi.fn()} onCancel={vi.fn()}/>));
+    act(() => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"t"})); });
+    pointer(host.querySelector("[data-capture-surface]")!,"pointerdown",100);
+    const handle=host.querySelector<HTMLElement>('[title="scaleText"]')!;
+    for (const end of ["pointercancel","pointerup"]) {
+      pointer(handle,"pointerdown",100);
+      pointer(handle,"pointermove",155);
+      expect(localStorage.getItem("capture.mark")).toBeNull();
+      pointer(handle,end,155);
+      if (end === "pointercancel") expect(localStorage.getItem("capture.mark")).toBeNull();
+    }
+    expect(readMarkOptions().styles.text?.size).toBeGreaterThan(16);
+  } finally {
+    act(()=>root.unmount());localStorage.removeItem("capture.mark");vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
 
 it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入、不自动发送", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

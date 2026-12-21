@@ -10,7 +10,7 @@ type Label = Extract<Shape, { type: "text" | "num" }>;
 
 /** 用同一字体测量和绘制多行文字。 */
 export function fontOf(style: Style) {
-  return (style.italic ? "italic " : "") + (style.bold ? "700 " : "400 ") + style.size + "px '" + style.font + "', sans-serif";
+  return (style.italic ? "italic " : "") + (style.bold ? "700 " : "400 ") + style.size + "px/1.3 '" + style.font + "', sans-serif";
 }
 
 const graphemes = new Intl.Segmenter(undefined,{granularity:"grapheme"});

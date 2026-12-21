@@ -13,7 +13,8 @@ import { Label, type LabelShape } from "./label";
 import { stitch } from "./scroll";
 import { useTranslation } from "react-i18next";
 
-import { defaults, colors, Options, type Style } from "./options";
+import { defaults, Options, type Style } from "./options";
+import { readMarkOptions, remember } from "./preferences";
 import { desktopScroll } from "./desktop-scroll";
 import { useHdr } from "./hdr";
 import { pixelBox } from "../../../../electron/captureGeometry";
@@ -69,6 +70,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
 export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas, liveDesktop }: Props) {
   const { t } = useTranslation("capture");
+  const [prefs] = useState(readMarkOptions);
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
   // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
   const right=current.rect.x+current.rect.w;
@@ -114,13 +116,13 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const [draft, setDraft] = useState<Shape | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
   const [textMenu,setTextMenu]=useState(false);
-  const mark:Watermark=state.watermark ?? {text:"",position:"tile",style:{...defaults,opacity:42},color:"#505050"};
-  const [tints, setTints] = useState<Partial<Record<Tool,string>>>({ solid: colors[4] });
-  const color = tool==="watermark" ? mark.color : tool && tints[tool] || colors[0];
+  const mark:Watermark=state.watermark ?? prefs.watermark;
+  const [tints, setTints] = useState({ solid: prefs.solid, common: prefs.color });
+  const [opacity, setOpacity] = useState(prefs.opacity);
   const [active, setActive] = useState<number>();
   const selected = active === undefined ? undefined : shapes[active];
-  const [smart, setSmart] = useState(false);
-  const [sync, setSync] = useState(false);
+  const [smart, setSmart] = useState(prefs.smart);
+  const [sync, setSync] = useState(prefs.sync);
   const [moving, setMoving] = useState(false);
   const [floating, setFloating] = useState<{ right: number; top: number; up: boolean }>();
   const [overShape, setOverShape] = useState(false);
@@ -131,8 +133,10 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const [preview,setPreview] = useState<LabelShape>();
   const [hoverLabel,setHoverLabel] = useState<LabelShape>();
   const label = writing ?? preview ?? (selected?.type === "text" || (selected?.type === "num" && selected.caption) ? selected : undefined);
-  const [styles, setStyles] = useState<Partial<Record<Tool, Style>>>({ mosaic: { ...defaults, width: 24 } });
-  const style = tool==="watermark" ? mark.style : tool && styles[tool] || defaults;
+  const [styles, setStyles] = useState(prefs.styles);
+  const editing = writing ?? (selected?.type === tool ? selected : undefined);
+  const color = tool === "watermark" ? mark.color : editing?.color ?? (tool === "solid" ? tints.solid : tints.common);
+  const style = tool === "watermark" ? mark.style : editing?.style ?? { ...(tool && styles[tool] || defaults), opacity };
   const [effect, setEffect] = useState<"radius" | "strength">();
   const [clearing, setClearing] = useState<false | true | "history">(false);
   const [scrolling, setScrolling] = useState<{ h: number; preview: string }>();
@@ -154,9 +158,16 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setTextMenu(false);
     setEffect(undefined);
     setTool(tool === next ? null : next);
+    // 仅在打开马赛克时为新图重新识别，绝不跨图复用识别区域。
+    if (next === "mosaic" && tool !== next && smart) detectIfNeeded();
     setActive(undefined);
     setHoverUnit(null);
     setCursorEdge("");
+  }
+
+  /** 识别结果只属于本图，已经识别过的区域可直接复用。 */
+  function detectIfNeeded() {
+    if (!units.some(u => u.group === "detected")) void perform("detect");
   }
 
   const [hoverUnit, setHoverUnit] = useState<{ unit: Unit; x: number; y: number } | null>(null);
@@ -533,12 +544,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   function selectShape(hit: number) {
     const s = shapes[hit];
     setActive(hit);
-    if (s.type === "image") setTool(null);
-    else {
-      setTool(s.type);
-      setStyles({ ...styles, [s.type]: { ...s.style ?? defaults, start: styles[s.type]?.start ?? 1 } });
-      setTints({ ...tints, [s.type]: s.color });
-    }
+    setTool(s.type === "image" ? null : s.type);
   }
   /** 开始框选、移动或标注。 */
   function onDown(e: React.PointerEvent) {
@@ -786,10 +792,22 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   function updateTool(patch: Partial<Style>, tint?: string) {
     if (!tool) return;
     const value = { ...style, ...patch };
-    if (tool === "watermark") return change({watermark:{...mark,style:value,color:tint ?? color}});
     if (patch.start !== undefined) return change({ nextNumber:patch.start });
-    if (tint) setTints({ ...tints, [tool]: tint });
-    setStyles({ ...styles, [tool]: value });
+    if (tool === "watermark") {
+      remember(tool, tint ? { color:tint } : patch);
+      return change({watermark:{...mark,style:value,color:tint ?? color}});
+    }
+    if (tint) {
+      const group = tool === "solid" ? "solid" : "common";
+      remember(group, { color:tint });
+      setTints({ ...tints, [group]:tint });
+    } else if (patch.opacity !== undefined) {
+      remember("common", patch);
+      setOpacity(patch.opacity);
+    } else {
+      remember(tool, patch);
+      setStyles({ ...styles, [tool]: { ...styles[tool] ?? defaults, ...patch } });
+    }
     if (writing) {
       setWriting(fitTextTip(writing,{...writing,style:value,color:tint ?? writing.color}));
       return;
@@ -801,14 +819,22 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     }
   }
   /** 拖动只预览，松开时合并为一次可撤销操作。 */
-  function updateLabel(value:LabelShape,final=false) {
+  function updateLabel(value:LabelShape,final=false,resized=false) {
     if (writing) setWriting(value);
     else if (!final) setPreview(value);
     else {
       setPreview(undefined);
       change({shapes:shapes.map((s,i) => i === active ? value : s)});
     }
-    if (value.style && value.style !== style) setStyles({...styles,[value.type]:value.style});
+    if (final && resized && value.style) {
+      remember("text", { size:value.style.size });
+      setStyles({...styles,text:{ ...styles.text ?? defaults, size:value.style.size }});
+    }
+  }
+  /** 圆角、阴影的开关与强度分别记忆，关闭后仍保留上次的数值。 */
+  function updateEffect(patch: Pick<Partial<State>, "rounded" | "radius" | "shadow" | "strength">) {
+    remember("effects", patch);
+    change(patch.shadow && state.strength === undefined ? { ...patch, strength:8 } : patch);
   }
   /** 调色或拖动滑块后回到原插入点，不重新选中文字。 */
   function focusLabel() {
@@ -980,8 +1006,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         remove={() => { if (active !== undefined) remove(active); caret.current=undefined; setWriting(undefined); }} />}
       {!translation && rect && bar && !scrolling && <div data-capture-effects className="absolute flex flex-col gap-1 rounded-apple border border-white/10 bg-[#1b1c20]/95 p-1 shadow-apple-dark-lg" style={sidePosition(rect,area,bar.top)}>
           <ToolButton title={t("lock")} active={lock} onClick={() => setLock(!lock)}><Lock size={15}/></ToolButton>
-          <ToolButton title={t("rounded")} active={state.rounded} onClick={() => { setTool(null); setEffect(state.rounded ? undefined : "radius"); change({ rounded: !state.rounded }); }}><Radius size={15}/></ToolButton>
-          <ToolButton title={t("shadow")} active={state.shadow} onClick={() => { setTool(null); setEffect(state.shadow ? undefined : "strength"); change({ shadow: !state.shadow, strength: state.strength ?? 8 }); }}><Blend size={15}/></ToolButton>
+          <ToolButton title={t("rounded")} active={state.rounded} onClick={() => { setTool(null); setEffect(state.rounded ? undefined : "radius"); updateEffect({ rounded: !state.rounded }); }}><Radius size={15}/></ToolButton>
+          <ToolButton title={t("shadow")} active={state.shadow} onClick={() => { setTool(null); setEffect(state.shadow ? undefined : "strength"); updateEffect({ shadow: !state.shadow }); }}><Blend size={15}/></ToolButton>
       </div>}
       {rect && bar && !scrolling && (
         <div className="absolute flex max-w-[calc(100vw-8px)] items-center gap-0.5 rounded-apple border border-white/10 bg-[#1b1c20]/95 p-1 shadow-apple-dark-lg backdrop-blur-apple [&_svg]:shrink-0"
@@ -1008,7 +1034,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
               <input autoFocus type="text" maxLength={128} aria-label={t("watermark")} placeholder={t("watermark")} className="w-28 rounded bg-white/10 px-2 py-1"
                 value={mark.text} onChange={e=>change({watermark:{...mark,text:e.target.value}})}/>
               <select aria-label={t("markPosition")} className="rounded bg-[#30333a] p-1" value={mark.position}
-                onChange={e=>change({watermark:{...mark,position:positions[e.target.selectedIndex]}})}>
+                onChange={e=>{
+                  const position = positions[e.target.selectedIndex];
+                  remember("watermark", { position });
+                  change({watermark:{...mark,position}});
+                }}>
                 {positions.map(p=><option value={p} key={p}>{t("mark_"+p)}</option>)}
               </select>
             </>}
@@ -1016,20 +1046,23 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
               setColor={tint => updateTool({}, tint)} update={updateTool} />}
             {tool === "mosaic" && <>
               <button onClick={() => choose("solid")}>{t("solid")}</button>
-              <label><input type="checkbox" checked={smart} onChange={() => {
-                if (smart) setSmart(false);
-                else if (units.some(u => u.group === "detected")) setSmart(true);
-                else void perform("detect");
+              <label><input type="checkbox" checked={smart} onChange={e => {
+                remember("mosaic", { smart:e.target.checked });
+                setSmart(e.target.checked);
+                if (e.target.checked) detectIfNeeded();
               }}/> {t("smart")}</label>
               {smart && <>
-                <label><input type="checkbox" checked={sync} onChange={e => setSync(e.target.checked)}/> {t("sync")}</label>
+                <label><input type="checkbox" checked={sync} onChange={e => {
+                  remember("mosaic", { sync:e.target.checked });
+                  setSync(e.target.checked);
+                }}/> {t("sync")}</label>
                 <ToolButton title={t("detect")} onClick={() => perform("detect")}><ShieldCheck size={15}/></ToolButton>
               </>}
             </>}
             {tool && <ToolButton title={t("clear")} disabled={!shapes.length && !mark.text} onClick={() => setClearing(true)}><Trash2 size={15}/></ToolButton>}
             {effect && <label className="flex items-center gap-2">{t(effect === "radius" ? "opt_radius" : "strength")}
               <input type="range" min={1} max={effect === "radius" ? 120 : 48} value={state[effect] ?? (effect === "radius" ? 12 : 8)}
-                onChange={e => change({ [effect]: e.target.valueAsNumber })} />{state[effect] ?? (effect === "radius" ? 12 : 8)}</label>}
+                onChange={e => updateEffect({ [effect]: e.target.valueAsNumber })} />{state[effect] ?? (effect === "radius" ? 12 : 8)}</label>}
           </div>}
           <div className="flex min-w-0 items-center gap-0.5 overflow-x-auto [&>*]:shrink-0">
           <ToolButton title={t("move")} style={{cursor:"grab"}} onPointerDown={e => e.currentTarget.setPointerCapture(e.pointerId)} onPointerMove={e => {
@@ -1090,7 +1123,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
                 void onClearHistory?.().then(() => setNotice(t("historyCleared")),() => setNotice(t("storageError")));
                 return;
               }
-              past.current = []; future.current = []; setActive(undefined); set({ ...state, shapes: [],watermark:undefined,nextNumber:1 });
+              past.current = []; future.current = []; setActive(undefined);
+              set({ ...state, shapes: [], watermark:state.watermark && { ...mark, text:"" }, nextNumber:1 });
             }}>{t(clearing === "history" ? "clearNow" : "clear")}</button>
           </div>
         </div>
