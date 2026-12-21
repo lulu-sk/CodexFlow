@@ -60,10 +60,10 @@ export function labelRect(s:Label) {
 }
 
 /** 将旋转后的点击位置换成输入框的字符偏移，连线不进入编辑。 */
-export function labelCaret(s:Label,x:number,y:number) {
+export function labelCaret(s:Label,x:number,y:number,extend=false) {
   const {box,rows}=labelLayout(s);
   const [u,v]=turnPoint(box,x,y,s.type === "text" ? -(s.angle ?? 0) : 0);
-  if (!inside(box,u,v)) return;
+  if (!extend && !inside(box,u,v)) return;
   const style=s.style ?? defaults;
   const row=rows[Math.max(0,Math.min(rows.length-1,Math.floor((v-box.y-3)/(style.size*1.3))))];
   const ctx=measure!;
@@ -189,7 +189,7 @@ export function hits(s: Shape, x: number, y: number) {
   }
   if (s.type === "text") {
     const box=labelRect(s), arrow=textLeader(s,box);
-    return inside(box,...turnPoint(box,x,y,-(s.angle ?? 0))) || !!arrow && onSegment(x,y,[arrow.x1,arrow.y1],[arrow.x2,arrow.y2]);
+    return inside({x:box.x-7,y:box.y-7,w:box.w+14,h:box.h+14},...turnPoint(box,x,y,-(s.angle ?? 0))) || !!arrow && onSegment(x,y,[arrow.x1,arrow.y1],[arrow.x2,arrow.y2]);
   }
   const ctx = measure ??= new OffscreenCanvas(1,1).getContext("2d")!;
   if ("x1" in s && s.type !== "arrow" && !s.path) {

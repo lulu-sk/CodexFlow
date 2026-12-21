@@ -130,7 +130,7 @@ it("贴图合并同帧滚轮，拖边沿用当前比例并隐藏百分比", asyn
   }
 });
 
-it("输入文字时拖动缩放仅在松手时记忆字号，取消不写入", () => {
+it("输入文字时拖边移动，拖角缩放仅在松手时记忆字号，取消不写入", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
   vi.stubGlobal("OffscreenCanvas",class { getContext = () => ({measureText:() => ({width:16})}); });
   const host=document.createElement("div"), root=createRoot(host);
@@ -149,6 +149,17 @@ it("输入文字时拖动缩放仅在松手时记忆字号，取消不写入", (
       selectedInitially feedback={false} onConfirm={vi.fn()} onPin={vi.fn()} onCancel={vi.fn()}/>));
     act(() => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"t"})); });
     pointer(host.querySelector("[data-capture-surface]")!,"pointerdown",100);
+    const border=host.querySelector<HTMLElement>("[data-label-border]")!;
+    const left=parseFloat(border.parentElement!.style.left);
+    pointer(border,"pointerdown",100);
+    pointer(border,"pointermove",130);
+    expect(parseFloat(border.parentElement!.style.left)).toBe(left+30);
+    pointer(border,"pointercancel",130);
+    expect(parseFloat(border.parentElement!.style.left)).toBe(left);
+    pointer(border,"pointerdown",100);
+    pointer(border,"pointerup",120);
+    expect(parseFloat(border.parentElement!.style.left)).toBe(left+20);
+    expect(host.querySelector("[data-label] textarea")).toBeTruthy();
     const handle=host.querySelector<HTMLElement>('[title="scaleText"]')!;
     for (const end of ["pointercancel","pointerup"]) {
       pointer(handle,"pointerdown",100);
@@ -158,6 +169,19 @@ it("输入文字时拖动缩放仅在松手时记忆字号，取消不写入", (
       if (end === "pointercancel") expect(localStorage.getItem("capture.mark")).toBeNull();
     }
     expect(readMarkOptions().styles.text?.size).toBeGreaterThan(16);
+    const input=host.querySelector<HTMLTextAreaElement>("[data-label] textarea")!;
+    act(()=>{
+      Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype,"value")!.set!.call(input,"abcd");
+      input.dispatchEvent(new Event("input",{bubbles:true}));
+    });
+    act(()=>{input.dispatchEvent(new KeyboardEvent("keydown",{key:"Escape",bubbles:true}));});
+    const surface=host.querySelector<HTMLElement>("[data-capture-surface]")!;
+    pointer(surface,"pointerdown",120);
+    pointer(surface,"pointermove",180);
+    pointer(surface,"pointerup",180);
+    const edit=host.querySelector<HTMLTextAreaElement>("[data-label] textarea")!;
+    expect([edit.selectionStart,edit.selectionEnd]).toEqual([0,4]);
+    expect(parseFloat(edit.parentElement!.style.left)).toBe(left+20);
   } finally {
     act(()=>root.unmount());localStorage.removeItem("capture.mark");vi.restoreAllMocks();vi.unstubAllGlobals();
   }

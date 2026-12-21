@@ -553,8 +553,20 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     e.currentTarget.setPointerCapture(e.pointerId);
     const { x,y,screen,raw } = pointer(e);
     const start = { sx:x, sy:y, start:state, last:raw, from:screen };
-    // 先由输入框失焦保存上一段，松开时再定位，避免删除空段后索引错位。
-    if (writing) { drag.current = { ...start,kind:"edit" }; return; }
+    // 文字工具首次按下就能选字或拖框，切换段落时先保存上一段。
+    const hit=hitAt(x,y), target=shapes[hit];
+    if (tool==="text" && rect && inside(rect,x,y) && (!target || target.type==="text")) {
+      e.preventDefault();
+      const removedBefore=writing?.type==="text" && !writing.text.trim() && active!==undefined && active<hit;
+      if (writing) commitText(false);
+      if (target) {
+        setActive(removedBefore ? hit-1 : hit);
+        caret.current=labelCaret(target,x,y);
+        setWriting(target);
+        drag.current={...start,kind:"edit",node:hit};
+        return;
+      }
+    } else if (writing) { drag.current = { ...start,kind:"edit" }; return; }
     if (!rect) {
       if (screen) {
         setMonitor(screen);
@@ -572,7 +584,6 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       drag.current = { ...start, kind: "mask" };
       return;
     }
-    const hit = hitAt(x,y);
     if (hit >= 0) {
       selectShape(hit);
       const item=shapes[hit];
@@ -647,6 +658,16 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setHoverUnit(null);
     if (!hasMoved(d,x,y)) return;
     d.moved = true;
+    if (d.kind==="edit" && d.node!==undefined && writing?.type==="text") {
+      if (caret.current===undefined) {
+        const item=translateShape(d.start.shapes[d.node],x-d.sx,y-d.sy);
+        if (item.type==="text") setWriting(item);
+      } else {
+        const a=caret.current,b=labelCaret(writing,x,y,true)!;
+        root.current?.querySelector<HTMLTextAreaElement>("[data-label] textarea")?.setSelectionRange(Math.min(a,b),Math.max(a,b),a>b ? "backward" : "forward");
+      }
+      return;
+    }
     if (d.kind === "new") {
       if (d.start.shot !== shot) set(d.start);
       return setHover(dragRect(d,x,y,e.shiftKey,screen));
@@ -743,7 +764,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       setDraft(null);
     } else if (d.moved) {
       if (d.kind === "adjust" || d.kind === "object") change({}, d.start);
-    } else if (d.kind === "object" || d.kind === "edit") {
+    } else if (d.kind === "object" || (d.kind === "edit" && !writing)) {
       const index=d.node ?? hitAt(d.sx,d.sy),item=shapes[index];
       if (item?.type === "text" || (item?.type === "num" && item.caption)) {
         caret.current=labelCaret(item,d.sx,d.sy);
@@ -841,7 +862,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     root.current?.querySelector<HTMLTextAreaElement>("[data-label] textarea")?.focus({preventScroll:true});
   }
   /** 清空文字删除文字对象，清空说明保留序号。 */
-  function commitText() {
+  function commitText(focus=true) {
     if (!writing) return;
     caret.current=undefined;
     setWriting(undefined);
@@ -851,10 +872,10 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     else if (writing !== selected) change({shapes:shapes.map((s,i) => i === active ? writing : s)});
     setActive(undefined);
     setHoverLabel(undefined);
-    root.current?.focus();
+    if (focus) root.current?.focus();
   }
   const sel = rect || hover;
-  const cursor = cursorEdge ? cursorEdge + "-resize" : overShape ? hoverLabel ? "text" : "move" : !rect ? "crosshair" : tool ? (tool === "text" ? "text" : "crosshair") : hoverUnit ? "pointer" : "move";
+  const cursor = cursorEdge ? cursorEdge + "-resize" : overShape ? hoverLabel && tool==="text" ? "text" : "move" : !rect ? "crosshair" : tool ? (tool === "text" ? "text" : "crosshair") : hoverUnit ? "pointer" : "move";
   const maskedCount = units.filter(u => isMasked(u, privacy)).length + manualCount(state);
   const canRecord=liveDesktop&&rect&&shot.desktop&&!shot.external&&!shot.long&&!feedback&&!translation&&!writing&&!draft&&!pending&&!scrolling&&!textMenu&&window.desktopCapture?.record;
   /** 固定选区转换为物理坐标，遮挡边缘向外取整。 */

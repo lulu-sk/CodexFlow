@@ -71,7 +71,10 @@ export function Label({ label, editing, hover, caret, update, commit, remove, wh
     onPointerMove={e => adjust(e)} onPointerUp={e => adjust(e,true)}
     onPointerCancel={() => { if (drag.current) update(drag.current.start,true); drag.current=undefined; }}
     style={{left:box.x,top:box.y,width:box.w,height:box.h,transform:"rotate("+angle+"rad)",
-      outline:label.type === "num" && !hover && !editing ? undefined : "1px "+(hover ? "dashed" : "solid")+" white",outlineOffset:2}}>
+      outline:label.type === "text" ? "1px "+(hover ? "dashed" : "solid")+" black" : hover || editing ? "1px solid white" : undefined,
+      outlineOffset:1,boxShadow:label.type==="text" ? "0 0 0 1px white" : undefined}}>
+    {editing && label.type === "text" && <div data-label-border className="peer pointer-events-auto absolute -inset-2 cursor-move"
+      onPointerDown={e => begin(e,"move")}/>}
     {editing && <textarea ref={input} autoFocus wrap={label.type === "text" ? "soft" : "off"} rows={1} aria-label={t("text")} spellCheck={false}
       maxLength={label.type === "num" ? 1024 : undefined} value={value}
       onChange={e => update(label.type === "text" ? fitTextTip(label,{...label,text:e.target.value}) : {...label,caption:e.target.value})}
@@ -81,11 +84,11 @@ export function Label({ label, editing, hover, caret, update, commit, remove, wh
         if (e.nativeEvent.isComposing) return;
         if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) { e.preventDefault(); commit(); }
       }}
-      className="pointer-events-auto absolute inset-0 h-full w-full resize-none select-text overflow-hidden border-0 bg-transparent text-transparent outline-none"
+      className="pointer-events-auto absolute inset-0 h-full w-full resize-none select-text overflow-hidden border-0 bg-transparent text-transparent outline-none selection:bg-[#0078d7] selection:text-white"
       style={{font:fontOf(style),padding:"3px 4px",lineBreak:"anywhere",caretColor:"#181818",
         // 给原生插入光标加白边，保留系统闪烁、选区和输入法定位。
         filter:"drop-shadow(1px 0 white) drop-shadow(-1px 0 white) drop-shadow(0 1px white) drop-shadow(0 -1px white)"}}/>}
-    {!hover && <div onMouseDown={e => e.preventDefault()}>
+    {!hover && <div className={editing && label.type==="text" ? "opacity-0 peer-hover:opacity-100 hover:opacity-100 focus-within:opacity-100" : undefined} onMouseDown={e => e.preventDefault()}>
       {tip && <button className={button+" cursor-move"} title={t("moveTip")} style={{left:tip[0]-box.x-8,top:tip[1]-box.y-8}}
         onPointerDown={e => begin(e,"tip")}><Move size={12}/></button>}
       {label.type === "text" && <>
@@ -94,7 +97,7 @@ export function Label({ label, editing, hover, caret, update, commit, remove, wh
         <button className={button+" -bottom-2 -left-2"} title={t("arrow")} onClick={toggleArrow}><ArrowUpRight size={13}/></button>
         <button className={button+" -bottom-2 -right-2 cursor-nwse-resize"} title={t("scaleText")} onPointerDown={e => begin(e,"scale")}><MoveDiagonal2 size={12}/></button>
       </>}
-      {editing && <button className={button+" left-1/2 -translate-x-1/2 cursor-move "+(box.w < 36 ? "-top-7" : "-top-5")} title={t("move")} onPointerDown={e => begin(e,"move")}><Move size={12}/></button>}
+      {editing && label.type==="num" && <button className={button+" left-1/2 -translate-x-1/2 cursor-move "+(box.w < 36 ? "-top-7" : "-top-5")} title={t("move")} onPointerDown={e => begin(e,"move")}><Move size={12}/></button>}
     </div>}
   </div>;
 }
