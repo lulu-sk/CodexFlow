@@ -9,6 +9,7 @@ import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getClaudeRootCandidatesFastAsync } from "../agentSessions/claude/discovery";
 import { readNotifyEntries } from "../notifyLines";
+import { isNotificationHook, windowsNotificationCommand, type NotificationHook } from "../notificationHook";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const CLAUDE_HOOK_FILENAME = "codexflow_stop_notify.js";
@@ -431,32 +432,26 @@ async function writeJsonFile(filePath: string, data: any): Promise<boolean> {
 }
 
 /**
- * 中文说明：判断 hook 是否已指向 CodexFlow 的 Claude 通知脚本。
- */
-function isClaudeHookCommand(command: unknown): boolean {
-  // 中文说明：兼容历史遗留的 .sh/.ps1 版本：统一识别并替换为当前 .js hook，避免旧 hook 失败或重复触发。
-  return typeof command === "string" && command.toLowerCase().includes("codexflow_stop_notify");
-}
-
-/**
  * 中文说明：构造 Claude Stop hook 的执行命令（区分 Windows/WSL）。
  */
-function buildClaudeHookCommand(rootPath: string, candidate: SessionsRootCandidate): string | null {
+function buildClaudeHookCommand(rootPath: string, candidate: SessionsRootCandidate): NotificationHook | null {
   const isWsl = candidate.source === "wsl" || candidate.kind === "unc";
   if (isWsl) {
     const wsl = uncToWsl(rootPath);
     if (!wsl?.wslPath) return null;
-    const posixPath = path.posix.join(wsl.wslPath, "hooks", CLAUDE_HOOK_FILENAME);
-    return `node "${posixPath}"`;
+    const scriptPath = path.posix.join(wsl.wslPath, "hooks", CLAUDE_HOOK_FILENAME);
+    return { scriptPath, command: `node "${scriptPath}"` };
   }
-  const winPath = path.join(rootPath, "hooks", CLAUDE_HOOK_FILENAME);
-  return `node "${winPath}"`;
+  const scriptPath = path.join(rootPath, "hooks", CLAUDE_HOOK_FILENAME);
+  const command = process.platform === "win32" ? windowsNotificationCommand(scriptPath, "bash") : `node "${scriptPath}"`;
+  return { scriptPath, command };
 }
 
 /**
  * 按事件匹配条件维护 CodexFlow 通知钩子，保留用户自己的钩子。
  */
-function ensureClaudeHooks(groups: HookGroup[], command: string, matcher = ""): { groups: HookGroup[]; changed: boolean } {
+function ensureClaudeHooks(groups: HookGroup[], target: NotificationHook, matcher = ""): { groups: HookGroup[]; changed: boolean } {
+  const { command } = target;
   const nextGroups: HookGroup[] = [];
   let changed = false;
   let found = false;
@@ -471,7 +466,7 @@ function ensureClaudeHooks(groups: HookGroup[], command: string, matcher = ""): 
     const nextHooks: HookItem[] = [];
 
     for (const rawHook of rawHooks) {
-      if (rawHook && typeof rawHook === "object" && isClaudeHookCommand(rawHook.command)) {
+      if (rawHook && typeof rawHook === "object" && isNotificationHook(rawHook.command, target)) {
         if (!found && String(group.matcher || "") === matcher) {
           const needsUpdate = rawHook.type !== "command" || rawHook.command !== command || rawHook.timeout !== CLAUDE_HOOK_TIMEOUT_MS;
           const updated: HookItem = { ...rawHook, type: "command", command, timeout: CLAUDE_HOOK_TIMEOUT_MS };
@@ -520,17 +515,17 @@ function ensureClaudeHooks(groups: HookGroup[], command: string, matcher = ""): 
 /**
  * 确保 Claude 设置包含开始、完成与等待输入钩子。
  */
-function ensureClaudeSettings(raw: any, command: string): { next: any; changed: boolean } {
+function ensureClaudeSettings(raw: any, target: NotificationHook): { next: any; changed: boolean } {
   const base = raw && typeof raw === "object" ? { ...raw } : {};
   const hooks = base.hooks && typeof base.hooks === "object" ? { ...(base.hooks as any) } : {};
   const stopGroups = Array.isArray(hooks.Stop) ? hooks.Stop as HookGroup[] : [];
-  const { groups: nextGroups, changed: hooksChanged } = ensureClaudeHooks(stopGroups, command);
+  const { groups: nextGroups, changed: hooksChanged } = ensureClaudeHooks(stopGroups, target);
 
   if (!Array.isArray(hooks.Stop)) hooks.Stop = [];
   hooks.Stop = nextGroups;
   let attentionChanged = false;
   for (const [event, matcher] of [["UserPromptSubmit", ""], ["StopFailure", ""], ["PreToolUse", "^AskUserQuestion$"], ["Notification", "^(permission_prompt|elicitation_dialog)$"]]) {
-    const result = ensureClaudeHooks(Array.isArray(hooks[event]) ? hooks[event] : [], command, matcher);
+    const result = ensureClaudeHooks(Array.isArray(hooks[event]) ? hooks[event] : [], target, matcher);
     hooks[event] = result.groups;
     attentionChanged = attentionChanged || result.changed;
   }
@@ -548,8 +543,8 @@ async function ensureClaudeNotificationsAtRoot(candidate: SessionsRootCandidate)
 
   const scriptPath = path.join(rootPath, "hooks", CLAUDE_HOOK_FILENAME);
   const settingsPath = path.join(rootPath, "settings.json");
-  const command = buildClaudeHookCommand(rootPath, candidate);
-  if (!command) return;
+  const target = buildClaudeHookCommand(rootPath, candidate);
+  if (!target) return;
 
   const scriptResult = await writeFileIfChanged(scriptPath, CLAUDE_HOOK_SCRIPT);
   if (!scriptResult.ok) return;
@@ -557,7 +552,7 @@ async function ensureClaudeNotificationsAtRoot(candidate: SessionsRootCandidate)
   const current = await readJsonFile(settingsPath);
   if (current == null) return;
 
-  const { next, changed } = ensureClaudeSettings(current, command);
+  const { next, changed } = ensureClaudeSettings(current, target);
   const settingsChanged = changed ? await writeJsonFile(settingsPath, next) : false;
 
   if (scriptChanged || settingsChanged) {

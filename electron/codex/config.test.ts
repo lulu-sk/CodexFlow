@@ -406,6 +406,54 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
+  it.runIf(process.platform === "win32")("同一事件的绝对路径和裸 node 只迁移一次，保留用户命令、禁用状态和索引", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const dir = path.join(home, ".codex");
+      const script = path.join(dir, "codexflow_lifecycle_notify.cjs");
+      const config = path.join(dir, "config.toml");
+      const events = [["Stop", "stop"], ["UserPromptSubmit", "user_prompt_submit"], ["SubagentStop", "subagent_stop"]];
+      const user = `node "${path.join(home, "other", path.basename(script))}"`;
+      const pinned = `"${path.join(home, "runtime bin", "node.exe")}" "${script}"`;
+      const bare = `node "${script}"`;
+      const original = events.flatMap(([name, key]) => [
+        ...[[pinned, bare], [user], [bare]].flatMap(commands => [
+          `[[hooks.${name}]]`,
+          ...commands.flatMap(command => [`[[hooks.${name}.hooks]]`, 'type = "command"', `command = ${JSON.stringify(command)}`, ""]),
+        ]),
+        `[hooks.state.${JSON.stringify(`${config}:${key}:0:0`)}]`, "enabled = false",
+        `[hooks.state.${JSON.stringify(`${config}:${key}:1:0`)}]`, 'trusted_hash = "sha256:user"',
+        `[hooks.state.${JSON.stringify(`${config}:${key}:2:0`)}]`, 'trusted_hash = "sha256:old"', "",
+      ]);
+      writeCodexConfigToml(home, original.join("\n"));
+      const mod = await loadConfigModule("codex 0.178.0");
+      await mod.ensureAllCodexNotifications();
+      const first = readCodexConfigToml(home);
+      await mod.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(first);
+      const { hooks } = parse(first) as { hooks: Record<string, { hooks: { command: string }[] }[]> & { state: Record<string, unknown> } };
+      for (const [name, key] of events) {
+        expect(hooks[name]).toHaveLength(2);
+        expect(hooks[name][0].hooks[0].command).toBe(user);
+        expect(hooks[name][1].hooks).toHaveLength(1);
+        expect(hooks[name][1].hooks[0].command).toContain("ELECTRON_RUN_AS_NODE");
+        expect(hooks.state[`${config}:${key}:0:0`]).toEqual({ trusted_hash: "sha256:user" });
+        expect(hooks.state[`${config}:${key}:1:0`]).toEqual({ enabled: false, trusted_hash: expect.stringMatching(/^sha256:[a-f0-9]{64}$/) });
+      }
+      expect(Object.keys(hooks.state)).toHaveLength(6);
+      const stop = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", hooks.Stop[1].hooks[0].command], {
+        input: JSON.stringify({ hook_event_name: "Stop", last_assistant_message: "done" }),
+        env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "test", CODEXFLOW_NOTIFY_DIR: dir },
+        encoding: "utf8", timeout: 5000, windowsHide: true,
+      });
+      expect(stop.status, stop.stderr).toBe(0);
+      expect(JSON.parse(stop.stdout)).toEqual({ continue: true, suppressOutput: true });
+      expect(JSON.parse(fs.readFileSync(path.join(dir, "codexflow_after_agent_notify.jsonl"), "utf8"))).toMatchObject({ preview: "done" });
+    } finally {
+      cleanup();
+    }
+  });
+
   it("不同实例维护时保留 Codex 已保存的钩子状态和后续设置", async () => {
     const { home, cleanup } = createTempHome();
     try {
@@ -516,6 +564,22 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const { hooks } = parse(mixed) as { hooks: { Stop: { hooks: unknown[] }[] } };
       expect(hooks.Stop).toHaveLength(1);
       expect(hooks.Stop[0].hooks).toHaveLength(2);
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("同一脚本带有用户自定义选项时不重建或追加钩子", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const mod = await loadConfigModule("codex 0.116.0");
+      await mod.ensureAllCodexNotifications();
+      const custom = readCodexConfigToml(home)
+        .replace(/^command = .+$/m, 'command = "node codexflow_lifecycle_notify.cjs"')
+        .replace("timeout = 5", "timeout = 30");
+      writeCodexConfigToml(home, custom);
+      await mod.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(custom);
     } finally {
       cleanup();
     }
@@ -784,6 +848,8 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       expect(body).toContain("[[hooks.SubagentStop]]");
       expect(body).toContain("codexflow_lifecycle_notify.cjs");
       expect(body).not.toContain("[[hooks.UserPromptSubmit]]");
+      expect(body.match(/codexflow_lifecycle_notify\.cjs/g)).toHaveLength(2);
+      expect(body).not.toContain("ELECTRON_RUN_AS_NODE");
       expect(body).not.toContain("codexflow_after_agent_notify.ps1");
       expect(body).not.toContain("notify = ");
     } finally {
