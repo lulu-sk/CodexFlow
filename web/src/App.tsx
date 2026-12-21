@@ -12519,9 +12519,12 @@ export default function CodexFlowManagerUI() {
       const sendGrokPromptAfterStartup = providerId === "grok" && attachmentPaths.length > 0;
       // 长文和多行消息不能放进启动命令，避免命令行长度限制及换行丢失。
       const sendLinkedPrompt = args.authorized && (prompt.length > 2048 || /[\n\t]/.test(prompt));
-      const startupCmd = sendGrokPromptAfterStartup || sendLinkedPrompt
+      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt;
+      // 启动参数和会话核对使用同一份正文，CMD 的命令行会把换行替换为空格。
+      const initialPrompt = !sendAfterStartup && isCmdTerminal(prepared.env.terminal) ? prompt.replace(/\r\n?|\n/g, " ").trim() : prompt;
+      const startupCmd = sendAfterStartup
         ? prepared.startupCmd
-        : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal as any, baseCmd: prepared.startupCmd, prompt });
+        : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal, baseCmd: prepared.startupCmd, prompt: initialPrompt });
       const started = await openProviderConsoleInProject({
         project, providerId, startupCmd, launchModel, envOverride: prepared.env,
         aiChild: !!args.authorized, admin: args.admin, authorized: args.authorized,
@@ -12554,7 +12557,7 @@ export default function CodexFlowManagerUI() {
       }
       const hasInitialPrompt = String(prompt || "").trim().length > 0 || attachmentPaths.length > 0;
       if (started.ok && tabId && hasInitialPrompt && shouldEnableAgentTimerForProvider(providerId))
-        startAgentTurnTimer(tabId);
+        startAgentTurnTimer(tabId, { prompt: initialPrompt });
       return started;
     } catch (e: any) {
       return { ok: false, error: String(e?.message || e) };

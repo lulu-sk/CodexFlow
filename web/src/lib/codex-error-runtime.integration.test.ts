@@ -19,8 +19,9 @@ import { resolveAgentCompletionTab } from "./agent-completion-routing";
 import { isTabOwnedByWindow } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab } from "../features/history/session-binding";
+import { isCmdTerminal } from "./shell";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
-import { isAgentAttentionMessage, isAgentCompletionMessage, normalizeCompletionPreview, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
+import { buildProviderStartupCmdWithInitialPrompt, compileWorktreePromptText, isAgentAttentionMessage, isAgentCompletionMessage, normalizeCompletionPreview, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
 import { oscBufferDefaults, trimOscBuffer } from "./oscNotificationBuffer";
 
 const ERROR = "unexpected status 502 Bad Gateway: upstream unavailable";
@@ -31,6 +32,7 @@ const RUNTIME_NAMES = new Set([
   "CODEX_FINAL_ERROR_SCREEN_CONFIRM_MAX_CHECKS", "CODEX_FINAL_ERROR_SCREEN_CONFIRM_STABLE_CHECKS",
   "CODEX_RECONNECT_AFTER_ERROR_GRACE_MS",
   "clearCodexErrorAutoContinueTimer", "resetCodexErrorScanForTab", "startAgentTurnTimer", "markAgentTurnReconnecting",
+  "buildWorktreePromptForProvider", "startProviderInstanceInProject",
   "clearAgentTurnReconnecting", "resumeAgentTurnTimer", "restoreFailedAgentTurnToReconnecting", "restoreFailedAgentTurnToWorking",
   "renderAgentTurnStatusBar", "resolveAgentTurnStatusText", "renderAgentTimerMenu", "setAgentTurnTimerPaused",
   "resolveAgentTurnElapsedMs", "formatElapsedClock", "signalControlTurn",
@@ -85,6 +87,21 @@ function readRuntimeSource(): string {
 const runtimeSource = readRuntimeSource();
 
 describe("外部开始钩子实际调用链", () => {
+  it.each(["pwsh", "cmd"])("%s 工作树首轮按实际传给引擎的截图路径和正文登记，空白启动不登记", async (terminal) => {
+    const ctx = createRuntime();
+    delete ctx.timers.current.tab;
+    const turn = vi.fn(async () => true);
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    const args = { project: { id: "project" }, providerId: "codex", envOverride: { terminal, distro: "" } };
+    await ctx.runtime.startProviderInstanceInProject(args);
+    expect(turn).not.toHaveBeenCalled();
+    const promptSource = { chips: [{ winPath: "screen.png", fileName: "screen.png" }], draft: "检查截图" };
+    expect(await ctx.runtime.startProviderInstanceInProject({ ...args, promptSource })).toMatchObject({ ok: true });
+    const prompt = "`screen.png`" + (terminal === "cmd" ? "  " : "\n\n") + "检查截图";
+    expect(turn).toHaveBeenCalledWith("pty", "start", ctx.timers.current.tab.startedAt, prompt);
+    expect(turn).toHaveBeenCalledTimes(1);
+  });
+
   it("只在主会话明确等待提问且菜单稳定时发送题面，恢复时撤销旧题", async () => {
     const ctx = createRuntime();
     const send = ctx.runtime.processPtyNotificationChunk;
@@ -1192,6 +1209,11 @@ function createRuntime(providerId = "codex") {
     },
   };
   const bindings = {
+    buildProviderStartupCmdWithInitialPrompt, compileWorktreePromptText, isCmdTerminal, codexUltrafastMenu: false,
+    buildProviderStartupCmdForWorktreeCreate: () => "codex", getProviderEnv: vi.fn(),
+    resolveVisibleProviderEnv: async (_provider: string, env: unknown) => env,
+    prepareProviderLaunch: async ({ requestedEnv }: { requestedEnv: unknown }) => ({ ok: true, env: requestedEnv, startupCmd: "codex" }),
+    openProviderConsoleInProject: async () => ({ ok: true, tabId: "tab" }),
     React, Timer: "svg", HistoryIcon: "svg", ScrollArea: "div", promptActionClass: "",
     Crop: "svg", captureSettings: { shortcuts: { insert: "" } }, screenshot: { start: vi.fn(), setMenu: vi.fn() },
     Pause: "svg", Play: "svg", X: "svg", agentTurnCtxMenu: { tabId: "tab", x: 0, y: 0 },
