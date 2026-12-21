@@ -3,6 +3,21 @@
 
 import type { MessageContent } from "../../history";
 
+/** 只在 Claude 的本地命令和技能说明明确配对时还原原文，手写同形标签不做转换。 */
+export function claudeSkillInput(command: any, companion: any) {
+  if (companion?.type !== "user" || !companion.sessionId || companion.isSidechain || companion.isMeta !== true
+    || companion.turnCompanion !== true || companion.rowSource !== "local" || companion.sourceToolUseID) return;
+  if (command?.type !== "user" || command.isSidechain || command.isMeta || command.promptSource || command.sourceToolUseID
+    || command.rowSource !== "local" || command.sessionId !== companion.sessionId
+    || typeof command.uuid !== "string" || !command.uuid || command.uuid !== companion.parentUuid
+    || typeof command.promptId !== "string" || !command.promptId || command.promptId !== companion.promptId
+    || (command.turnPromptId && command.turnPromptId !== command.promptId)) return;
+  const body = command.message?.content;
+  if (typeof body !== "string") return;
+  const match = /^<command-message>([^<>\s]+)<\/command-message>\r?\n<command-name>\/\1<\/command-name>(?:\r?\n<command-args>([\s\S]*)<\/command-args>)?$/.exec(body);
+  if (match) return "/" + match[1] + (match[2] ? " " + match[2] : "");
+}
+
 type ClaudeUserMetadata = {
   isMeta?: boolean;
   isCompactSummary?: boolean;

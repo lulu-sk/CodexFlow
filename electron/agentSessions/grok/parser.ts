@@ -151,7 +151,7 @@ function readNonNegativeInteger(value: unknown): number | undefined {
 /**
  * 读取用户消息块的官方 promptIndex 元数据。
  */
-function getUserPromptIndex(update: any): number | undefined {
+export function getUserPromptIndex(update: any): number | undefined {
   return readNonNegativeInteger(update?._meta?.promptIndex ?? update?.content?._meta?.promptIndex);
 }
 
