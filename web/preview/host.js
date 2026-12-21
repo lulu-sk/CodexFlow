@@ -4,6 +4,10 @@ import { saveConsoleSession } from "@/lib/console-session";
 import { filterHistoryMessages } from "@/features/history/detail-query";
 import icon from "../../build/icons/icon-64.png";
 
+const recording = new URLSearchParams(location.search).get("recording");
+document.head.append(Object.assign(document.createElement("link"), { rel: "icon", href: icon }));
+const demo = recording ? await import("./recording/mount.jsx") : null;
+
 const projects = ["sample-app", "docs-site", "web-client", "tools"].map((name, index) => ({
   name, id: "project-" + index, winPath: "C:\\workspace\\" + name,
   wslPath: "/mnt/c/workspace/" + name, hasDotCodex: true, explicitlyAdded: true,
@@ -84,7 +88,7 @@ const pty = {
     const banner = admin
       ? "\x1b[33m管理员权限 · 仅本次会话（模拟）\x1b[0m"
       : "普通权限 · 模拟会话";
-    const history = [
+    const history = demo && !shell && !previous && !admin ? demo.terminal : [
       "\x1b[1m" + title + "\x1b[0m  ·  " + winPath,
       banner, "",
       ...(previous ? [
@@ -139,6 +143,19 @@ const pty = {
 async function listProjects() { return { ok: true, projects }; }
 const bootId = crypto.randomUUID();
 const modules = {
+  capture: {
+    bind: async () => {}, onShortcut: () => () => {}, onShortcutConflict: () => () => {},
+    /** 浏览器预览没有原生录制会话，保留主窗口的订阅和清理接口。 */
+    takeRecoveryNotices: async () => [],
+    onRecording: () => () => {}, recording: () => {},
+    throughPins: async () => 0,
+    /** 浏览器里只打开模拟选区，永远不请求桌面权限。 */
+    async desktop() {
+      if (demo) demo.selectArea();
+      else showNotice("请在录屏交互预览中试用框选和录屏。");
+      return null;
+    }
+  },
   app: { bootId, getBrandAssets: async () => ({ok:true, iconDataUrl:icon}) },
   settings: { get: async () => settings, update: async patch => Object.assign(settings,patch) },
   env: { getMeta: async () => ({ok:true, isDev:false}) },
@@ -172,3 +189,4 @@ saveConsoleSession({
   windowUiStateById: { main: { selectedProjectId: projects[0].id, activeTabIdByProject: {}, showHistoryPanel: true } }
 });
 await import("../src/main.tsx");
+demo?.mount(recording);
