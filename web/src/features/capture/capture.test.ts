@@ -1,6 +1,7 @@
 import { expect, it, vi } from "vitest";
 import { applyVolume, exportBitrate, visibleEvents } from "./recording-media";
 import { recordingBitrate } from "../../../../electron/recording/encoding";
+import { pinAnchor } from "../../../../electron/captureGeometry";
 
 it("录前估算遵守上下限，导出按实测帧率独立选档", () => {
   expect(recordingBitrate(640, 360, 15)).toBe(1200000);
@@ -35,7 +36,20 @@ import { scrollOffset } from "./desktop-scroll";
 import { defaults, outlineColor, sequence } from "./options";
 import { comparisonRects, splitTranslation, translationRegions, translationRows } from "./translation-image";
 import { formulaText, tableText } from "./pin-image";
-import { hoverStack, wheelRect, directions, edge, handlesOf, outsideEdge, resize } from "./geometry";
+import { hoverStack, wheelRect, directions, edge, handlesOf, outsideEdge, resize, pinScale } from "./geometry";
+
+it("贴图八个方向等比缩放，拖边忽略平行位移", () => {
+  expect(pinAnchor("")).toEqual({x:0,y:0});
+  expect(pinAnchor("nw")).toEqual({x:1,y:1});
+  expect(pinAnchor("e")).toEqual({x:0,y:0});
+  expect(pinAnchor("n")).toEqual({x:0,y:1});
+  for (const handle of directions) {
+    const dx=handle.includes("w") ? -20 : handle.includes("e") ? 20 : 70;
+    const dy=handle.includes("n") ? -10 : handle.includes("s") ? 10 : 70;
+    expect(pinScale(handle,200,100,dx,dy)).toBeCloseTo(1.1);
+    expect(pinScale(handle,200,100,-dx,-dy)).toBeCloseTo(.9);
+  }
+});
 import { captionLine, hits, constrain, control, handles, textLeader, textRows, translateShape, turnPoint } from "./objects";
 import { defaultPrivacy, isMasked, toggleGroup, type Unit } from "./privacy";
 import { dimensions, ordered, protectedLayers, type Capture, type Shape } from "./image";

@@ -84,6 +84,13 @@ export function edge(r: Rect, x: number, y: number) {
   return v + h;
 }
 
+/** 将拖动距离投影到贴图的边或对角线，保持原图比例。 */
+export function pinScale(handle:string, width:number, height:number, dx:number, dy:number) {
+  const x=handle.includes("w") ? -width : handle.includes("e") ? width : 0;
+  const y=handle.includes("n") ? -height : handle.includes("s") ? height : 0;
+  return 1+(x*dx+y*dy)/Math.max(1,x*x+y*y);
+}
+
 /** 对边固定，锁定比例时根据可用空间收缩。 */
 export function resize(r: Rect, handle: string, x: number, y: number, lock: boolean, full: Rect) {
   const left = handle.includes("w") ? r.x + r.w : r.x, top = handle.includes("n") ? r.y + r.h : r.y;
