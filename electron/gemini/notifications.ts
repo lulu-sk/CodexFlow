@@ -10,6 +10,7 @@ import { perfLogger } from "../log";
 import { uncToWsl, type SessionsRootCandidate } from "../wsl";
 import { getGeminiRootCandidatesFastAsync } from "../agentSessions/gemini/discovery";
 import { readNotifyEntries } from "../notifyLines";
+import { isNotificationHook, windowsNotificationCommand, type NotificationHook } from "../notificationHook";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const GEMINI_HOOK_FILENAME = "codexflow_after_agent_notify.js";
@@ -465,52 +466,40 @@ async function writeJsonFile(filePath: string, data: any): Promise<boolean> {
   }
 }
 
-/**
- * 中文说明：判断 hook 是否已指向 CodexFlow 的 Gemini 通知脚本。
- */
-function isGeminiHookCommand(command: unknown): boolean {
-  return typeof command === "string" && command.toLowerCase().includes(GEMINI_HOOK_FILENAME);
-}
-
-/**
- * 中文说明：构造 Gemini AfterAgent hook 的执行命令（区分 Windows/WSL）。
- */
-function buildGeminiHookCommand(rootPath: string, candidate: SessionsRootCandidate): string | null {
+/** Gemini 在 Windows 下用 PowerShell，WSL 仍从发行版内运行脚本。 */
+function buildGeminiHookCommand(rootPath: string, candidate: SessionsRootCandidate): NotificationHook | null {
   const isWsl = candidate.source === "wsl" || candidate.kind === "unc";
-  if (isWsl) {
-    const wsl = uncToWsl(rootPath);
-    if (!wsl?.wslPath) return null;
-    const posixPath = path.posix.join(wsl.wslPath, "hooks", GEMINI_HOOK_FILENAME);
-    return `node "${posixPath}"`;
-  }
-  const winPath = path.join(rootPath, "hooks", GEMINI_HOOK_FILENAME);
-  return `node "${winPath}"`;
+  const root = isWsl ? uncToWsl(rootPath)?.wslPath : rootPath;
+  if (!root) return null;
+  const scriptPath = (isWsl ? path.posix : path).join(root, "hooks", GEMINI_HOOK_FILENAME);
+  const command = !isWsl && process.platform === "win32" ? windowsNotificationCommand(scriptPath, "powershell") : `node "${scriptPath}"`;
+  return { scriptPath, command };
 }
 
 /**
  * 按事件匹配条件维护 CodexFlow 通知钩子，保留用户自己的钩子。
  */
-function ensureGeminiHooks(groups: HookGroup[], command: string, matcher = "*"): { groups: HookGroup[]; changed: boolean } {
+function ensureGeminiHooks(groups: HookGroup[], target: NotificationHook, matcher: string, migrated: Set<string>): { groups: HookGroup[]; changed: boolean } {
+  const { command } = target;
   const nextGroups: HookGroup[] = [];
   let changed = false;
   let found = false;
 
   for (const rawGroup of groups) {
-    if (!rawGroup || typeof rawGroup !== "object") {
-      nextGroups.push(rawGroup as HookGroup);
+    if (!Array.isArray(rawGroup?.hooks) || (rawGroup.matcher || "*") !== matcher) {
+      nextGroups.push(rawGroup);
       continue;
     }
-    const group: HookGroup = { ...rawGroup };
-    const rawHooks = Array.isArray(group.hooks) ? group.hooks : [];
+    const rawHooks = rawGroup.hooks;
     const nextHooks: HookItem[] = [];
 
     for (const rawHook of rawHooks) {
-      if (rawHook && typeof rawHook === "object" && isGeminiHookCommand(rawHook.command)) {
-        if (!found && String(group.matcher || "*") === matcher) {
-          const needsUpdate = rawHook.type !== "command" || rawHook.command !== command || rawHook.timeout !== GEMINI_HOOK_TIMEOUT_MS;
-          const updated: HookItem = { ...rawHook, type: "command", command, timeout: GEMINI_HOOK_TIMEOUT_MS };
-          nextHooks.push(updated);
-          if (needsUpdate) changed = true;
+      if (rawHook?.type === "command" && isNotificationHook(rawHook.command, target)) {
+        if (rawHook.command && rawHook.command !== command) migrated.add(rawHook.command);
+        if (!found) {
+          const timeout = rawHook.timeout ?? GEMINI_HOOK_TIMEOUT_MS;
+          nextHooks.push({ ...rawHook, command, timeout });
+          if (rawHook.command !== command || rawHook.timeout !== timeout) changed = true;
           found = true;
         } else {
           changed = true;
@@ -520,16 +509,8 @@ function ensureGeminiHooks(groups: HookGroup[], command: string, matcher = "*"):
       nextHooks.push(rawHook);
     }
 
-    if (!Array.isArray(group.hooks)) {
-      changed = true;
-      group.hooks = nextHooks;
-    } else if (nextHooks.length !== rawHooks.length) {
-      changed = true;
-      group.hooks = nextHooks;
-    } else if (nextHooks !== rawHooks) {
-      group.hooks = nextHooks;
-    }
-    nextGroups.push(group);
+    if (rawHooks.length > 0 && nextHooks.length === 0) continue;
+    nextGroups.push({ ...rawGroup, hooks: nextHooks });
   }
 
   if (!found) {
@@ -546,7 +527,7 @@ function ensureGeminiHooks(groups: HookGroup[], command: string, matcher = "*"):
 /**
  * 确保 Gemini 设置包含开始、完成与等待输入钩子。
  */
-function ensureGeminiSettings(raw: any, command: string): { next: any; changed: boolean } {
+function ensureGeminiSettings(raw: any, target: NotificationHook): { next: any; changed: boolean } {
   const base = raw && typeof raw === "object" ? { ...raw } : {};
   const rawTools = base.tools;
   const tools = rawTools && typeof rawTools === "object" && !Array.isArray(rawTools) ? { ...(rawTools as any) } : null;
@@ -557,8 +538,8 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
 
   // 中文说明：Gemini CLI 新版配置中，hooks 开关位于 hooksConfig.enabled。
   // CodexFlow 旧实现写入了 tools.enableHooks 与 hooks.enabled，会触发 Gemini CLI 的配置校验错误。
-  if (hooksConfig.enabled !== true) {
-    hooksConfig.enabled = true;
+  if (typeof hooksConfig.enabled !== "boolean") {
+    hooksConfig.enabled = hooks.enabled !== false && tools?.enableHooks !== false;
     changed = true;
   }
 
@@ -566,15 +547,6 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
   if ("disabled" in hooksConfig && !Array.isArray(hooksConfig.disabled)) {
     delete (hooksConfig as any).disabled;
     changed = true;
-  }
-  if (Array.isArray(hooksConfig.disabled)) {
-    const rawList = hooksConfig.disabled;
-    const cleaned = rawList.filter((v: unknown) => typeof v === "string");
-    const deduped = Array.from(new Set(cleaned));
-    if (deduped.length !== rawList.length) {
-      hooksConfig.disabled = deduped;
-      changed = true;
-    }
   }
 
   // 中文说明：兼容旧字段迁移/清理：
@@ -591,32 +563,40 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
   }
 
   if ("disabled" in hooks) {
-    const legacyDisabled = (hooks as any).disabled;
-    // 中文说明：若旧字段是 string[]，则迁移到 hooksConfig.disabled。
-    if (Array.isArray(legacyDisabled)) {
-      const items = legacyDisabled.filter((v: unknown) => typeof v === "string");
-      if (items.length) {
-        const current = Array.isArray(hooksConfig.disabled) ? hooksConfig.disabled.filter((v: unknown) => typeof v === "string") : [];
-        const merged = Array.from(new Set([...current, ...items]));
-        if (!Array.isArray(hooksConfig.disabled) || merged.length !== current.length) {
-          hooksConfig.disabled = merged;
-          changed = true;
-        }
-      }
-    }
+    if (Array.isArray(hooks.disabled)) hooksConfig.disabled = [...(hooksConfig.disabled ?? []), ...hooks.disabled];
     delete (hooks as any).disabled;
     changed = true;
   }
 
-  const afterGroups = Array.isArray(hooks.AfterAgent) ? hooks.AfterAgent as HookGroup[] : [];
-  const { groups: nextGroups, changed: hooksChanged } = ensureGeminiHooks(afterGroups, command);
-  const attentionHooks = ensureGeminiHooks(Array.isArray(hooks.Notification) ? hooks.Notification : [], command, "ToolPermission");
-  hooks.Notification = attentionHooks.groups;
-  const startHooks = ensureGeminiHooks(Array.isArray(hooks.BeforeAgent) ? hooks.BeforeAgent : [], command);
-  hooks.BeforeAgent = startHooks.groups;
+  const migrated = new Set<string>();
+  for (const event of ["AfterAgent", "Notification", "BeforeAgent"]) {
+    const groups = Array.isArray(hooks[event]) ? hooks[event] : [];
+    const result = ensureGeminiHooks(groups, target, event === "Notification" ? "ToolPermission" : "*", migrated);
+    hooks[event] = result.groups;
+    if (result.changed) changed = true;
+  }
 
-  if (!Array.isArray(hooks.AfterAgent)) changed = true;
-  hooks.AfterAgent = nextGroups;
+  // Gemini 用完整命令标识未命名的禁用钩子。自定义组仍引用旧命令时，两条都要保留。
+  if (Array.isArray(hooksConfig.disabled)) {
+    const current: unknown[] = hooksConfig.disabled;
+    const disabled = new Set<string>();
+    for (const item of current) {
+      if (typeof item !== "string") continue;
+      if (migrated.has(item)) {
+        disabled.add(target.command);
+        const stillUsed = Object.values(hooks).some(groups => Array.isArray(groups) && groups.some(group =>
+          Array.isArray(group?.hooks) && group.hooks.some((hook: HookItem) => hook?.command === item)));
+        if (!stillUsed) continue;
+      }
+      disabled.add(item);
+    }
+    const next = [...disabled];
+    if (next.length !== current.length || next.some((item, i) => item !== current[i])) {
+      hooksConfig.disabled = next;
+      changed = true;
+    }
+  }
+
   if (tools) base.tools = tools;
   else if ("tools" in base) {
     // 中文说明：若 tools 非对象（例如 null/boolean/string），会触发 Gemini CLI schema 校验错误；此处直接移除。
@@ -626,7 +606,7 @@ function ensureGeminiSettings(raw: any, command: string): { next: any; changed: 
   base.hooksConfig = hooksConfig;
   base.hooks = hooks;
 
-  return { next: base, changed: changed || hooksChanged || attentionHooks.changed || startHooks.changed };
+  return { next: base, changed };
 }
 
 /**
@@ -667,8 +647,8 @@ async function ensureGeminiNotificationsAtRoot(candidate: SessionsRootCandidate)
 
   const scriptPath = path.join(rootPath, "hooks", GEMINI_HOOK_FILENAME);
   const settingsPath = path.join(rootPath, "settings.json");
-  const command = buildGeminiHookCommand(rootPath, candidate);
-  if (!command) return;
+  const target = buildGeminiHookCommand(rootPath, candidate);
+  if (!target) return;
 
   const scriptResult = await writeFileIfChanged(scriptPath, GEMINI_HOOK_SCRIPT);
   if (!scriptResult.ok) return;
@@ -676,7 +656,7 @@ async function ensureGeminiNotificationsAtRoot(candidate: SessionsRootCandidate)
   const current = await readJsonFile(settingsPath);
   if (current == null) return;
 
-  const { next, changed } = ensureGeminiSettings(current, command);
+  const { next, changed } = ensureGeminiSettings(current, target);
   const settingsChanged = changed ? await writeJsonFile(settingsPath, next) : false;
 
   if (scriptChanged || settingsChanged) {

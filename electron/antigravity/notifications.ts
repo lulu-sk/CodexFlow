@@ -10,9 +10,11 @@ import { isNetworkPath, type SessionsRootCandidate } from "../wsl";
 import { getAntigravityRootCandidatesFastAsync } from "../agentSessions/antigravity/discovery";
 import { parseAntigravitySessionFile } from "../agentSessions/antigravity/parser";
 import { readNotifyEntries } from "../notifyLines";
+import { legacyNotificationScript, windowsNotificationCommand, type NotificationHook } from "../notificationHook";
 import { requestHistoryFastRefresh } from "../historyReconciler";
 
 const ANTIGRAVITY_HOOK_FILENAME = "codexflow_stop_notify.js";
+const LAUNCHER_HEADER = "\uFEFF# CodexFlow Antigravity 通知钩子\r\n";
 const ANTIGRAVITY_NAMED_HOOK_ID = "codexflow-notify";
 const ANTIGRAVITY_NOTIFY_FILENAME = "codexflow_after_agent_notify.jsonl";
 const ANTIGRAVITY_STATE_FILENAME = "codexflow_turn_state.jsonl";
@@ -231,6 +233,7 @@ process.exit(0);
 `;
 
 type HookItem = { type?: string; command?: string; timeout?: number };
+type AntigravityHook = NotificationHook & { configDir: string };
 
 type AntigravityNotifyEntry = {
   notificationKind?: "started" | "failed" | "interrupted";
@@ -279,10 +282,11 @@ async function ensureDir(dirPath: string): Promise<void> {
 /**
  * 仅在内容变化时写入文件，避免频繁刷新 hook 脚本修改时间。
  */
-async function writeFileIfChanged(filePath: string, content: string): Promise<WriteFileResult> {
+async function writeFileIfChanged(filePath: string, content: string, header?: string): Promise<WriteFileResult> {
   try {
     const current = await fsp.readFile(filePath, "utf8");
     if (current === content) return { ok: true, changed: false };
+    if (header && !current.startsWith(header)) return { ok: false, changed: false };
   } catch (error) {
     if ((error as NodeJS.ErrnoException)?.code !== "ENOENT") return { ok: false, changed: false };
   }
@@ -328,13 +332,15 @@ async function writeJsonFile(filePath: string, data: any): Promise<boolean> {
   }
 }
 
-/**
- * 判断命令是否是 CodexFlow 的 Antigravity 通知 hook。
- */
-function isAntigravityHookCommand(command: unknown): boolean {
+/** 相对命令以 hooks.json 所在目录为准，只迁移本目录下的新旧通知脚本。 */
+function isAntigravityHookCommand(command: unknown, target: AntigravityHook): boolean {
   if (typeof command !== "string") return false;
-  const text = command.toLowerCase();
-  return text.includes("codexflow_stop_notify") || text.includes("codexflow_after_agent_notify");
+  if (command === target.command) return true;
+  const script = legacyNotificationScript(command);
+  if (!script) return false;
+  const actual = path.resolve(target.configDir, script);
+  const legacy = path.join(path.dirname(target.scriptPath), "codexflow_after_agent_notify.js");
+  return path.relative(target.scriptPath, actual) === "" || path.relative(legacy, actual) === "";
 }
 
 /**
@@ -350,28 +356,10 @@ function resolveAntigravityHooksJsonPath(rootPath: string): string {
 }
 
 /**
- * 构造 Antigravity Stop hook 执行命令。
- *
- * Antigravity 的 JSON hook 当前不会按 shell 规则剥离引号；使用相对路径可避免
- * `config\"C:\...\script.js"` 这类路径拼接错误。
- */
-function buildAntigravityHookCommand(scriptPath: string, hooksJsonPath: string): string {
-  const configDir = path.dirname(hooksJsonPath);
-  let commandPath = "";
-  try {
-    commandPath = path.relative(configDir, scriptPath);
-  } catch {
-    commandPath = scriptPath;
-  }
-  if (!commandPath) commandPath = scriptPath;
-  commandPath = commandPath.replace(/\\/g, "/");
-  return `node ${commandPath}`;
-}
-
-/**
  * 保留用户的事件处理器，只更新或追加本应用的处理器。
  */
-function ensureAntigravityEventHooks(rawHooks: unknown, command: string): { hooks: HookItem[]; changed: boolean } {
+function ensureAntigravityEventHooks(rawHooks: unknown, target: AntigravityHook): { hooks: HookItem[]; changed: boolean } {
+  const { command } = target;
   const hooks = Array.isArray(rawHooks) ? rawHooks : [];
   const nextHooks: HookItem[] = [];
   let changed = false;
@@ -380,12 +368,12 @@ function ensureAntigravityEventHooks(rawHooks: unknown, command: string): { hook
   if (!Array.isArray(rawHooks)) changed = true;
 
   for (const rawHook of hooks) {
-    if (rawHook && typeof rawHook === "object" && isAntigravityHookCommand((rawHook as HookItem).command)) {
+    if (rawHook?.type === "command" && isAntigravityHookCommand(rawHook.command, target)) {
       if (!found) {
         const item = rawHook as HookItem;
-        const needsUpdate = item.type !== "command" || item.command !== command || item.timeout !== ANTIGRAVITY_HOOK_TIMEOUT_SECONDS;
-        nextHooks.push({ ...item, type: "command", command, timeout: ANTIGRAVITY_HOOK_TIMEOUT_SECONDS });
-        if (needsUpdate) changed = true;
+        const timeout = item.timeout ?? ANTIGRAVITY_HOOK_TIMEOUT_SECONDS;
+        nextHooks.push({ ...item, command, timeout });
+        if (item.command !== command || item.timeout !== timeout) changed = true;
         found = true;
       } else {
         changed = true;
@@ -406,30 +394,30 @@ function ensureAntigravityEventHooks(rawHooks: unknown, command: string): { hook
 /**
  * 清理不再监听的事件中的旧脚本，避免重复触发。
  */
-function removeLegacyAntigravityHookItems(rawHooks: unknown): { hooks: HookItem[]; changed: boolean } {
+function removeLegacyAntigravityHookItems(rawHooks: unknown, target: AntigravityHook): { hooks: HookItem[]; changed: boolean } {
   if (!Array.isArray(rawHooks)) return { hooks: [], changed: false };
-  const next = rawHooks.filter((hook) => !(hook && typeof hook === "object" && isAntigravityHookCommand((hook as HookItem).command))) as HookItem[];
+  const next = rawHooks.filter(hook => hook?.type !== "command" || !isAntigravityHookCommand(hook.command, target));
   return { hooks: next, changed: next.length !== rawHooks.length };
 }
 
 /**
  * 配置首次模型调用和执行结束事件。
  */
-function ensureAntigravityHooksFile(raw: any, command: string): { next: any; changed: boolean } {
+function ensureAntigravityHooksFile(raw: any, target: AntigravityHook): { next: any; changed: boolean } {
   const base = raw && typeof raw === "object" ? { ...raw } : {};
   const rawEntry = base[ANTIGRAVITY_NAMED_HOOK_ID];
   const entry = rawEntry && typeof rawEntry === "object" && !Array.isArray(rawEntry) ? { ...(rawEntry as any) } : {};
   let changed = false;
 
   if (!rawEntry || typeof rawEntry !== "object" || Array.isArray(rawEntry)) changed = true;
-  if (entry.enabled !== true) {
+  if (typeof entry.enabled !== "boolean") {
     entry.enabled = true;
     changed = true;
   }
 
   for (const key of Object.keys(entry)) {
     if (key === "enabled" || key === "Stop" || key === "PreInvocation") continue;
-    const { hooks, changed: cleaned } = removeLegacyAntigravityHookItems(entry[key]);
+    const { hooks, changed: cleaned } = removeLegacyAntigravityHookItems(entry[key], target);
     if (!cleaned) continue;
     changed = true;
     if (hooks.length > 0) entry[key] = hooks;
@@ -437,7 +425,7 @@ function ensureAntigravityHooksFile(raw: any, command: string): { next: any; cha
   }
 
   for (const key of ["PreInvocation", "Stop"]) {
-    const result = ensureAntigravityEventHooks(entry[key], command);
+    const result = ensureAntigravityEventHooks(entry[key], target);
     entry[key] = result.hooks;
     if (result.changed) changed = true;
   }
@@ -493,13 +481,24 @@ async function ensureAntigravityNotificationsAtRoot(candidate: SessionsRootCandi
   if (!rootPath) return;
   const scriptPath = path.join(rootPath, "hooks", ANTIGRAVITY_HOOK_FILENAME);
   const hooksJsonPath = resolveAntigravityHooksJsonPath(rootPath);
-  const command = buildAntigravityHookCommand(scriptPath, hooksJsonPath);
   const scriptResult = await writeFileIfChanged(scriptPath, ANTIGRAVITY_HOOK_SCRIPT);
   if (!scriptResult.ok) return;
-  const scriptChanged = scriptResult.changed;
+  let scriptChanged = scriptResult.changed;
+  const configDir = path.dirname(hooksJsonPath);
+  const windows = process.platform === "win32" && candidate.source !== "wsl" && candidate.kind !== "unc";
+  // Antigravity 不剥离参数引号，使用相对路径启动脚本，含空格的程序路径留在脚本内部。
+  const launcher = windows ? scriptPath.replace(/\.js$/, ".ps1") : scriptPath;
+  if (windows) {
+    const content = LAUNCHER_HEADER + windowsNotificationCommand(scriptPath, "powershell") + "\r\n";
+    const result = await writeFileIfChanged(launcher, content, LAUNCHER_HEADER);
+    if (!result.ok) return;
+    scriptChanged ||= result.changed;
+  }
+  const relative = path.relative(configDir, launcher).replace(/\\/g, "/");
+  const command = windows ? `powershell.exe -NoProfile -NonInteractive -ExecutionPolicy RemoteSigned -File ${relative}` : `node ${relative}`;
   const current = await readJsonFile(hooksJsonPath);
   if (current == null) return;
-  const { next, changed } = ensureAntigravityHooksFile(current, command);
+  const { next, changed } = ensureAntigravityHooksFile(current, { command, scriptPath, configDir });
   const hooksChanged = changed ? await writeJsonFile(hooksJsonPath, next) : false;
   if (scriptChanged || hooksChanged)
     logAntigravityNotification(`ensure notifications root=${rootPath} script=${scriptChanged ? "1" : "0"} hooks=${hooksChanged ? "1" : "0"}`);
