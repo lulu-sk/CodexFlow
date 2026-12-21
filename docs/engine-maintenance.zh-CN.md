@@ -27,7 +27,7 @@
 
 **只做联动验证**　定时发送、项目默认模型、跨窗口移交、自动提交、收藏和缓存，随它们依赖的输入或信号变化再[按影响复查](#按影响复查)。布局、图标、截图、翻译、反馈、版本发布及通用 Git（版本管理）操作不列入引擎清单。
 
-**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
+**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)，模型切换核对至 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c)，Antigravity 密钥核对至 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
 
 ### 五个引擎的启动和完成信号
 
@@ -59,7 +59,7 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [通01 找到正确的引擎](../electron/runtimeEnv.ts) | 环境 | 新建和恢复时，核对本机和指定 WSL（Linux 子系统）实际找到的程序。在安装卡片中[切换或刷新发行版](../web/src/features/engine-install/use-engine-install.ts#L118)只读注册表，主动检测、安装或新建时才访问所选发行版。检测失败不能当作未安装，新建时沿用原启动流程，发行版消失时重新选择。 | 2026-12-20 `91d65ba` |
+| [通01 找到正确的引擎](../electron/runtimeEnv.ts) | 环境 | 新建和恢复时，核对本机和指定 WSL（Linux 子系统）实际找到的程序。[执行 WSL 脚本](../electron/wsl.ts#L201)时，确认目录变量只由目标 `sh`（命令解释器）展开一次。在安装卡片中[切换或刷新发行版](../web/src/features/engine-install/use-engine-install.ts#L118)只读注册表，主动检测、安装或新建时才访问所选发行版。检测失败不能当作未安装，新建时沿用原启动流程，发行版消失时重新选择。 | 2026-12-21 [`e019781`](https://github.com/lulu-sk/CodexFlow/commit/e0197812acad6fda35cf6ecf1e90bd1900c83392) |
 | [通02 免确认模式](../electron/providers/yolo-presets.ts) | 命令 | 检查 YOLO（跳过权限确认）预设和关闭后的命令。Codex、Gemini、Grok 用 `--yolo`，Claude、Antigravity 用 `--dangerously-skip-permissions`。关闭后不应再带免确认参数。 | 2026-12-02 `5379f23` |
 | [通03 全局规则与配置](../electron/providers/engineRules.ts) | 格式 | Codex 与 Grok 用 `AGENTS.md`、`config.toml`。Claude 用 `CLAUDE.md`、`settings.json`。Gemini 与 Antigravity 共用 `GEMINI.md`，配置分别在 `settings.json` 和 `antigravity-cli/settings.json`。改名时同步检查[规则补建](../web/src/features/settings/engine-files.tsx)及[工作树复制](../electron/git/worktreePostSetup.ts#L433)。 | 2026-12-14 `5bfce01` |
 | [通04 带任务新建工作树](../web/src/app/app-shared.tsx#L1372) | 命令 | Codex 加 `--` 分隔，Claude 和 Grok 用位置参数，Gemini 和 Antigravity 进交互模式 `-i`。验证中文、引号、短横线开头和多行。核对[图文首轮](../web/src/App.tsx#L12513)登记的正文与实际发送内容一致，尤其是 CMD（命令提示符）启动参数中的换行会变成空格。空白启动不登记输入。 | 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964) |
@@ -69,8 +69,8 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [通05 型号与推理档位](../electron/providers/modelCatalog.ts) | 服务 | 普通新型号能随清单自动出现时，无需逐个添加。改了别名、隐藏标记、默认值、强度或速度字段时，核对[清单来源](../electron/providers/modelDiscovery.ts)与旧书签，防止下架后误选。 | 2026-12-13 `cd428b5` |
-| [通06 切换命令与回执](../web/src/lib/providers/model-selection.ts) | 升级 | 新开看启动参数，运行中看[实际回显](../electron/providers/modelReceipt.ts#L35)、状态栏和会话文件。窄屏、补全、已有草稿或审批页要[正确识别输入框](../web/src/lib/providers/model-terminal.ts)。未确认生效前不能发出待发正文。 | 2026-12-16 `ae84c78` |
+| [通05 型号与推理档位](../electron/providers/modelCatalog.ts) | 服务 | 普通新型号能随清单自动出现时，无需逐个添加。改了别名、隐藏标记、默认值、强度或速度字段时，核对[清单来源](../electron/providers/modelDiscovery.ts)与旧书签，防止下架后误选。冷启动时先打开[列表](../web/src/components/model-picker.tsx)，当前型号晚到也不能打断点选。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
+| [通06 切换命令与回执](../web/src/lib/providers/model-selection.ts) | 升级 | 新开看启动参数，运行中看[实际回显](../electron/providers/modelReceipt.ts#L35)、状态栏和会话文件。冷启动、失焦、窄屏和补全时要[正确识别输入框](../web/src/lib/providers/model-terminal.ts)。草稿、审批页和退出后的命令行不能自动回车。未确认生效前不能发出待发正文。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [通07 粘贴、提交和附件](../web/src/lib/terminal-send.ts) | 升级 | 分别试只写入、写入并提交。看多行、长中文和末尾换行是否只产生一条完整消息。再试[带空格的附件路径](../web/src/App.tsx#L10908)和跨系统路径，确认引擎能读到文件。 | 2026-10-18 `c3f05c0` |
 | [通08 全屏历史与选区](../web/src/adapters/TerminalAdapter.tsx#L2493) | 升级 | 终端接管滚动或鼠标时，检查 Codex、Claude、Gemini、Antigravity 首尾跳转。另查[原生选区](../web/src/adapters/TerminalAdapter.tsx#L205)的 Codex 反色、Claude 蓝底和右键复制。 | 2026-12-13 `912fb83` |
 | [通18 技能发现与调用](../electron/inputTools.ts) | 格式 | 核对项目和个人技能目录、同名优先级及 `SKILL.md` 中的手动调用限制。Windows 与 WSL 分开查。选中技能只写入草稿，Codex 用 `$名称`，其余引擎用行首 `/名称`。 | 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f) |
@@ -98,7 +98,7 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [通16 订阅与密钥模式](../electron/providers/usageAuth.ts) | 服务 | 登录方式或服务商改变后，核对配置目录、环境变量和凭据优先级。密钥模式应隐藏订阅额度。Grok 走[独立判断](../electron/grok/usage.ts)，其余四个引擎共用入口。 | 2026-12-02 `140fb93` |
+| [通16 订阅与密钥模式](../electron/providers/usageAuth.ts) | 服务 | 登录方式或服务商改变后，核对配置目录、环境变量和凭据优先级。密钥模式应隐藏订阅额度。Antigravity 另测启用 `gateway.enabled` 或设置 `AGY_LLM_GATEWAY_URL` 的情况。Grok 走[独立判断](../electron/grok/usage.ts)，其余四个引擎共用入口。 | 2026-12-21 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb) |
 
 ## Codex
 
@@ -159,8 +159,8 @@
 | [L01 恢复与新会话编号](../electron/claude/modelReceipt.ts#L44) | 命令 | [恢复入口](../web/src/App.tsx#L16202)先取记录编号，再从文件名提取，都没有才用 `--continue`。有编号用 [`--resume`（按号恢复）](../web/src/providers/claude/commands.ts)。只有支持的内置新会话才追加 `--session-id` 并绑定标签。子任务需回到主会话继续。 | 2026-12-19 `da66d44` |
 | [L02 后台自动更新](../electron/claude/update.ts) | 环境 | 核对 `claude update`、WinGet 与 Homebrew（系统包管理器）的包名、路径、已是最新版的返回码。检查 `DISABLE_UPDATES`、`DISABLE_AUTOUPDATER`（禁用更新）、限制联网开关、进程占用和各发行版的更新调度。 | 2026-12-02 `283a755` |
 | [L03 代理和隐私设置](../electron/claude/launch.ts) | 环境 | 分别检查启动、后台更新及 WSL 用量兜底的系统代理、直连、自定义服务地址和 `CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC`（关闭非必要联网）。避免把其他引擎的代理带入 Claude。 | 2026-12-02 `283a755` |
-| [L04 发现可用模型](../electron/providers/modelDiscovery.ts#L183) | 升级 | 查询用 `-p` 和 `stream-json`（逐行消息），核对初始化请求、`control_response`、`resolvedModel`（实际型号）、[上下文长度后缀](../electron/providers/modelCatalog.ts#L37)和默认别名。模型探测不能执行用户回调或新增历史。 | 2026-12-13 `cd428b5` |
-| [L05 切换强度与真实型号](../electron/claude/modelReceipt.ts) | 升级 | 新开用 `--model` 和 `--effort`，运行中核对 `/model`、`/effort`。从 `local-command-stdout`、来源和父命令确认结果，恢复时看主会话最后的回复型号。跟随默认、手动选同款、旧命令和子代理回执要分开。 | 2026-12-13 `cd428b5` |
+| [L04 发现可用模型](../electron/providers/modelDiscovery.ts#L191) | 升级 | 查询用 `-p` 和 `stream-json`（逐行消息），核对初始化请求、`control_response`、`resolvedModel`（实际型号）、[上下文长度后缀](../electron/providers/modelCatalog.ts#L37)和默认别名。模型探测不能执行用户回调或新增历史。 | 2026-12-13 `cd428b5` |
+| [L05 切换强度与真实型号](../electron/claude/modelReceipt.ts) | 升级 | 新开用 `--model` 和 `--effort`，运行中核对 `/model`、`/effort`。提交前忙碌或等待审批时不发命令，回车后短暂忙碌只等回显，不重复提交。从 `local-command-stdout`、来源和父命令确认结果，恢复时看主会话最后的回复型号。跟随默认、手动选同款、旧命令和子代理回执要分开。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [L06 Windows 长文本](../web/src/lib/TerminalManager.ts#L1739) | 升级 | 核对 `Pasted text`（已粘贴）占位的编号、增加行数、尾部和回显稳定时间，覆盖终端粘贴与底层写入两条路径，长文不能少一截。 | 2026-03-25 `aaede7a` |
 | [L07 开始、停止和权限提醒](../electron/claude/notifications.ts) | 升级 | 核对 `settings.json` 内 `UserPromptSubmit`、`Stop`、`StopFailure`、`PreToolUse`、`Notification` 及权限、提问类型。按 `agent_id` 区分子任务，查最后回答与记录回退。 | 2026-12-19 `da66d44` |
 | [L08 主任务完成判断](../web/src/lib/claude-turn-state.ts) | 升级 | 核对 [OSC 7501 能力应答](../web/src/adapters/TerminalAdapter.tsx#L2817)和 `app=claude-code`。主任务 `done` 需稳定 2.5 秒。缺信号时检查 `Stop` 候选、页脚和输入提示。权限等待、中断、工具调用和自动续跑不能提前报完成。 | 2026-12-18 `61b6288` |
@@ -184,7 +184,7 @@
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
 | [G01 带任务启动与恢复](../web/src/providers/gemini/commands.ts) | 命令 | 检查 `-i` 或 `--interactive`（交互模式）不重复，恢复优先用 `--resume` 加完整会话号，缺号才走 `latest`。在有多条同目录记录时核对实际打开的会话。内置和外部 [PowerShell（命令行）](../electron/shells.ts#L41) 都要试。用 npm 安装的 Gemini 应由 Node.js 直接运行包清单指定的入口。引号、末尾反斜杠和环境变量占位符应原样传入，自定义路径保持不变。 | 2026-12-20 `db286ab` |
-| [G02 获取模型与切换](../web/src/lib/providers/model-terminal.ts#L174) | 升级 | 核对 `models list --output-format json`（列出模型）、`--model` 和 `/model set`。不追加通用强度参数。分步输入后等原生补全，检查 `Model set to`、宽窄屏显示及实际路由型号。 | 2026-12-16 `ae84c78` |
+| [G02 获取模型与切换](../web/src/lib/providers/model-terminal.ts#L186) | 升级 | 核对 `models list --output-format json`（列出模型）、`--model` 和 `/model set`。不追加通用强度参数。分别测试无彩色边框、长候选列表和光标移到模型值行。分步输入后等原生补全，检查 `Model set to`、宽窄屏显示及实际路由型号。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [G03 外部编辑器快捷键](../electron/gemini/version.ts#L212) | 升级 | 核对版本探测和缓存。当前按 `0.38.0` 分界，新版用 Ctrl+G，旧版用 Ctrl+X，未知时依次探测。改键后验证没有重复打开或提交。 | 2026-05-28 `120d30c` |
 | [G04 长消息编辑和粘贴回退](../web/src/lib/TerminalManager.ts#L1942) | 升级 | 检查 [Windows 编辑器](../electron/gemini/windowsEditor.ts)与 [WSL 超长消息通道](../electron/gemini/wslEditor.ts)的 `EDITOR`、`VISUAL`、临时文件和回执。仅写入不走编辑器。回退粘贴时核对 `Pasted Text`（行数或字符数）和回车延迟，防止提交变成换行。 | 2026-05-28 `120d30c` |
 | [G05 图片保存与引用](../electron/gemini/projectTemp.ts) | 格式 | 用 `projects.json`、`.project_root` 识别临时目录，检查项目重名、`tmp/项目/images` 和 [`@路径` 转义](../web/src/lib/gemini-attachments.ts)。核对 WSL、空格和历史 `inlineData` 内嵌图。 | 2026-12-10 `b854263` |
@@ -195,7 +195,7 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [G08 登录来源与令牌续期](../electron/gemini/oauthClient.ts) | 服务 | [登录方式](../electron/providers/usageAuth.ts#L127)看 `security.auth.selectedType`、`.env`、网关和云平台。续期检查 `oauth_creds.json`、手动配置与安装包中的 `oauth2.js`、`bundle/gemini.js` 或 `chunk-*.js`。即使登录仍有效，也要核对安装版本生成的 `User-Agent`（客户端标识）和 401 后的一次重试。 | 2026-10-18 `f93e622` |
+| [G08 登录来源与令牌续期](../electron/gemini/oauthClient.ts) | 服务 | [登录方式](../electron/providers/usageAuth.ts#L128)看 `security.auth.selectedType`、`.env`、网关和云平台。续期检查 `oauth_creds.json`、手动配置与安装包中的 `oauth2.js`、`bundle/gemini.js` 或 `chunk-*.js`。即使登录仍有效，也要核对安装版本生成的 `User-Agent`（客户端标识）和 401 后的一次重试。 | 2026-10-18 `f93e622` |
 | [G09 项目初始化与模型额度](../electron/gemini/usage.ts) | 服务 | 按顺序核对 `loadCodeAssist`、必要时 `onboardUser` 和轮询、`retrieveUserQuota`。区分账号待验证、项目缺失与不符合资格。[顶栏](../web/src/components/topbar/gemini-status.tsx#L176)按 `1 − remainingFraction` 换算，取各组最高已用比例，分组核对重置时间。 | 2026-10-18 `f93e622` |
 | [G10 项目目录和会话发现](../electron/agentSessions/gemini/discovery.ts) | 格式 | 核对 `.gemini/tmp`、可读目录或哈希名、可选 `chats`、`session-*` 和 [`projectHash` 映射](../web/src/lib/gemini-hash.ts)。在 Windows 设置 `GEMINI_CLI_HOME` 时，历史直接在其下找 `tmp`，[图片](../electron/gemini/projectTemp.ts#L282)用该目录，[用量](../electron/gemini/usage.ts#L149)在未设 `GEMINI_HOME` 时还会附加 `.gemini`。三处分别验证。 | 2026-12-13 `60d18c3` |
 | [G11 新旧记录与空会话](../electron/agentSessions/gemini/parser.ts) | 格式 | 同时覆盖旧 JSON（整份记录）、新 JSONL（逐行记录）、大文件、重复编号、`$set` 更新和 `$rewindTo` 回退。只有能确认全是 `session_context` 上下文才隐藏。 | 2026-12-11 `73c4043` |
@@ -207,12 +207,12 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [A01 账号目录与恢复](../web/src/providers/antigravity/commands.ts) | 命令 | 核对 `agy -i` 和 `--conversation`。缺号时只启动引擎。Windows 私有账号目录需补 `--gemini_dir`，WSL 不能直接套用这个路径。检查与 Gemini 共用规则时配置仍各自独立。 | 2026-12-02 `18ecaf3` |
-| [A02 密钥切换与注入](../electron/antigravity/keyProfiles.ts#L141) | 服务 | 检查 `modelProvider=gemini`、`GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL` 和模型覆盖。`--settings` 在 Windows 传文件，WSL 传配置文本。切换只影响新终端，解密失败应停止启动，密钥不得进入命令行。 | 2026-12-13 `ed9ecce` |
+| [A01 账号目录与恢复](../web/src/providers/antigravity/commands.ts) | 命令 | 核对 `agy -i` 和 `--conversation`。缺号时只启动引擎。Windows 私有账号目录需补 `--gemini_dir`，WSL 不能直接套用这个路径。与 Gemini 共用规则时配置仍各自独立。恢复私有会话时检查[密钥隔离目录](../electron/antigravity/keyDirectory.ts)，历史、规则和工具仍可用，原网关配置保持不变。 | 2026-12-21 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb) |
+| [A02 密钥切换与注入](../electron/antigravity/keyProfiles.ts#L140) | 服务 | 新增密钥应置顶并启用，编辑不切换，删除当前项后跟随 CLI（命令行）配置。自定义密钥优先于 CC Switch 网关。检查 `modelProvider=gemini`、`GEMINI_API_KEY`、`GOOGLE_GEMINI_BASE_URL` 和模型覆盖。`--settings` 在 Windows 传文件，WSL 传配置文本。切换只影响新终端，目录准备或解密失败应停止启动，密钥不得进入命令行。 | 2026-12-21 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb) |
 | [A03 本地用量服务发现](../electron/antigravity/usage.ts) | 升级 | 核对应用、运行中的 `agy` 和 IDE（开发工具）进程、监听端口、`--csrf_token` 与扩展服务参数。验证连接时不要记录令牌。找不到可用服务时，检查临时启动程序的路径、就绪、超时和退出。 | 2026-12-02 `183e7a7` |
 | [A04 额度接口与分组](../electron/antigravity/usage.ts) | 服务 | 核对 `RetrieveUserQuotaSummary`、`GetUserStatus`、`GetCommandModelConfigs` 的回退顺序、套餐、剩余比例和重置时间。检查 Gemini 与 Claude/GPT 的归组及图像、补全模型过滤。 | 2026-12-02 `183e7a7` |
-| [A05 模型清单与强度变体](../electron/providers/modelCatalog.ts#L55) | 升级 | `agy models` 按制表符分列，强度可能藏在型号后缀中。检查 `--model` 传完整编号、旧书签对应正确变体。密钥模式应在[隔离目录取清单](../electron/providers/modelDiscovery.ts#L146)。 | 2026-12-13 `cd428b5` |
-| [A06 原生切换菜单](../web/src/lib/providers/model-terminal.ts#L200) | 升级 | `/model` 后直接加文本可能变成提问。核对 `Switch Model` 菜单、搜索框、选中圆点、左右键和 `/effort`。检查 `⎿ Model set to` 与 `⎿ Effort set to`（切换提示），恢复历史刷屏时不能丢回执。 | 2026-12-16 `ae84c78` |
+| [A05 模型清单与强度变体](../electron/providers/modelCatalog.ts#L55) | 升级 | `agy models` 按制表符分列，强度可能藏在型号后缀中。检查 `--model` 传完整编号、旧书签对应正确变体。[刷新清单](../electron/providers/modelDiscovery.ts#L156)要沿用各终端启动时的配置。自定义密钥查询用占位值，企业网关的固定档位按完整型号区分。 | 2026-12-21 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb) |
+| [A06 原生切换菜单](../web/src/lib/providers/model-terminal.ts#L212) | 升级 | `/model` 后直接加文本可能变成提问。核对 `Switch Model` 菜单、搜索框、选中圆点、左右键和 `/effort`。只在支持变体的型号上调档。编排模式应显示 `Orchestrator`，不能误选规划或执行型号。检查 `⎿ Model set to` 与 `⎿ Effort set to`（切换提示），恢复历史刷屏时不能丢回执。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [A07 长文本与图片](../web/src/lib/TerminalManager.ts) | 升级 | 复用 Gemini 类分块、粘贴占位和延迟回车，图片用 `@路径`。单独核对转义和文件可读性。Gemini 的专用外部编辑器不适用于这里。 | 2026-06-22 `8a523c3` |
 
 ### 会话、通知与删除
@@ -236,8 +236,8 @@
 | [X01 启动、续接和编号](../electron/grok/modelReceipt.ts#L11) | 命令 | 检查[按号恢复和无号继续](../web/src/providers/grok/commands.ts)的 `--resume`、`--continue`。支持的直接启动命令才追加 `--session-id`。项目路径编码后超过 255 个字符时，新开不追加编号，也不靠摘要确认切换，改看终端切换结果。 | 2026-12-19 `da66d44` |
 | [X02 账号和服务商优先级](../electron/grok/usage.ts) | 服务 | 检查 `GROK_HOME`、`GROK_AUTH_PATH`、`auth.json`、当前模型的 `api_key` 或 `env_key` 与 `XAI_API_KEY`。当前只查个人登录额度，团队和密钥模式不支持。不要跨发行版借用身份。 | 2026-12-02 `be4298d` |
 | [X03 计费、余额与缓存](../electron/grok/usage.ts) | 服务 | 查 `GROK_CLI_CHAT_PROXY_BASE_URL`、`/billing?format=credits` 与客户端请求头。核对新百分比、旧金额（分）、周期、预付和按需额度。普通失败只复用同身份五分钟内的结果，401 或 403 清缓存。 | 2026-10-18 `b2521f8` |
-| [X04 模型目录与服务商别名](../electron/providers/modelDiscovery.ts#L161) | 升级 | 检查 `grok agent stdio` 初始化的 `_meta.modelState.availableModels`，无数据时检查 `_x.ai/models/list`。核对 `config.toml` 里的本地别名、实际编号、强度和默认型号。 | 2026-12-13 `cd428b5` |
-| [X05 切换模型与强度](../electron/grok/modelReceipt.ts) | 升级 | 新开传 `--model` 和 `--effort`，会话用 `/model 型号 档位`。核对 `Switched to`（切换提示）和 `summary.json` 中 `current_model_id`、`reasoning_effort`、`updated_at`，避免旧回执误判。 | 2026-12-13 `cd428b5` |
+| [X04 模型目录与服务商别名](../electron/providers/modelDiscovery.ts#L164) | 升级 | 检查 `grok agent stdio` 初始化的 `_meta.modelState.availableModels`，无数据时检查 `_x.ai/models/list`。核对 `config.toml` 里的本地别名、实际编号、强度和默认型号。 | 2026-12-13 `cd428b5` |
+| [X05 切换模型与强度](../electron/grok/modelReceipt.ts) | 升级 | 新开传 `--model` 和 `--effort`，会话用 `/model 型号 档位`。分别在方角和圆角边框下核对 `Switched to`（切换提示）和 `summary.json` 中 `current_model_id`、`reasoning_effort`、`updated_at`，避免旧回执误判。 | 2026-12-21 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c) |
 | [X06 长文、单图和多图](../web/src/lib/TerminalManager.ts#L1108) | 升级 | 检查超过 10000 字节或至少四行时的 `Pasted`（粘贴提示）。每张图片独立粘贴，再发正文。纯图、定时任务和[工作树带图首发](../web/src/App.tsx#L12513)要等正确输入框就绪。 | 2026-07-25 `6786db6` |
 | [X07 完成、失败与取消](../electron/grok/notifications.ts) | 升级 | 核对 `UserPromptSubmit` 和各种 `Stop` 事件，按 `promptId` 区分轮次。`idle_prompt` 算中断，`permission_prompt` 算审批，`PreToolUse` 中 `ask_user_question` 或 `AskUserQuestion` 算提问。检查损坏正文回退，无标签事件只刷新历史。 | 2026-12-13 `ed9ecce` |
 | [X08 授权协作](../electron/aiControl/hint.ts) | 命令 | 检查 [`hooks/codexflow-notifications.json` 回调配置](../electron/grok/notifications.ts#L180)、`--rules`（追加联动提示）和忙时原生排队。提问、审批只提醒，不能误作已授权或已答复。 | 2026-12-16 `188c70a` |
@@ -266,7 +266,7 @@
 | 发送或粘贴 | 试[定时、重复和延长任务](../electron/scheduledMessages.ts)、带图首问和自动回信。会话菜单占用终端时应保留待发消息。移窗或终端退出后，不能重复提交或发给别的标签。 |
 | 开始、等待、结束信号 | 两条同目录会话同时工作，再移窗、追问、中断。分开核对计时、通知、用量刷新和回信。若开启[非主工作树自动提交](../web/src/App.tsx#L14637)，只在测试工作树验证主任务完成与[第二次起的用户输入](../web/src/App.tsx#L11252)，排除子任务结束和代理代发。 |
 | 联动指令或原生菜单 | 查[启动提示](../electron/aiControl/hint.ts)和[代答按键](../web/src/lib/ai-control-input.ts)。试拒绝、超时与菜单消失。仅 Codex、Claude、Grok 有专用启动提示参数。回信核对[首行过滤](../electron/aiControl/bridge.ts#L40)，普通引用和正文要完整。 |
-| 账号或目录 | 换账号或发行版后让旧请求最后返回，确认[顶栏](../web/src/components/topbar/provider-switcher.tsx)、设置页和模型清单都属于新账号。未登录、不可用、缓存、已用与剩余要分清。 |
+| 账号或目录 | 换账号或发行版后让旧请求最后返回，确认[顶栏](../web/src/components/topbar/provider-switcher.tsx)、设置页和新终端的模型清单都属于新账号。Antigravity 已开终端刷新清单时仍应使用原登录方式。未登录、不可用、缓存、已用与剩余要分清。 |
 | 会话或工具记录 | 对照列表、[归属与补查](../electron/historyListRecovery.ts)、正文搜索、图片、跨页子任务、改名与收藏。WSL 不可达时保留已有记录。撤销、判空、删除只用临时副本，保留一条相邻会话作对照，核实误删风险和索引残留。 |
 
 ### 按变化选现有测试
