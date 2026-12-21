@@ -13,6 +13,8 @@ import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/hist
 import { IndexedHistoryBodyProvider, IndexedHistoryRow } from "@/features/history/indexed-history-body";
 import { HistoryContentLoading } from "@/features/history/history-content-loading";
 import { AppSidebarColumn } from "@/components/app-sidebar-column";
+import { autoCommitNotices } from "@/features/git/auto-commit";
+import { AutoCommitNotice, AutoCommitWarning } from "@/features/git/auto-commit-notice";
 import { ActionPair, AdminMark, canElevate, ResumeActions, TerminalMenu } from "@/components/terminal-actions";
 import { HistoryRenameDialog } from "@/components/history/history-rename-dialog";
 import { readHistoryReadingAnchor, saveHistoryReadingAnchor } from "@/features/history/reading-anchor";
@@ -2065,6 +2067,7 @@ export default function CodexFlowManagerUI() {
   const audioContextRef = useRef<AudioContext | null>(null);
   const userInputCountByTabIdRef = useRef<Record<string, number>>({});
   const autoCommitQueueByProjectIdRef = useRef<Record<string, Promise<void>>>({});
+  const [commitNotices, reportCommit] = React.useReducer(autoCommitNotices, { failures: new Map(), queue: [] });
   const RESUME_COMPLETION_GUARD_MS = 8_000;
   const CODEX_OSC_EXTERNAL_WAIT_MS = 1_500;
   const CODEX_OSC_EXTERNAL_WAIT_NO_DETAIL_MS = 3_000;
@@ -4946,7 +4949,7 @@ export default function CodexFlowManagerUI() {
     // worktree 自动提交：每次 agent 完成输出后，若有变更则提交一次（仅对非主 worktree 生效）
     try {
       const projectId = tabProjectRef.current[tabId];
-      if (projectId) enqueueAutoCommit(projectId, "agent", cleanedPreview);
+      if (projectId) enqueueAutoCommit(projectId, "agent", cleanedPreview, tabId);
     } catch {}
   }
 
@@ -10089,6 +10092,7 @@ export default function CodexFlowManagerUI() {
    */
   const removeProjectFromUIList = useCallback((project: Project | null) => {
     if (!project) return;
+    reportCommit({ type: "clear", path: project.winPath });
     setProjects((prev) => prev.filter((p) => p.id !== project.id));
     setDirTreeStore((prev) => removeDirTreeProject(prev, project.id));
     setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, false));
@@ -11258,7 +11262,7 @@ export default function CodexFlowManagerUI() {
       if (projectId) {
         const nextCount = (userInputCountByTabIdRef.current[targetTab.id] || 0) + 1;
         userInputCountByTabIdRef.current[targetTab.id] = nextCount;
-        if (nextCount >= 2) enqueueAutoCommit(projectId, "user", text);
+        if (nextCount >= 2) enqueueAutoCommit(projectId, "user", text, targetTab.id);
       }
     } catch {}
     return true;
@@ -13814,6 +13818,7 @@ export default function CodexFlowManagerUI() {
 		        const pre: any = await (window as any).host?.gitWorktree?.autoCommit?.({ worktreePath: project.winPath, message: preCommitMessage });
 		        if (!(pre && pre.ok)) throw new Error(pre?.error || (t("projects:worktreeAutoCommitFailed", "worktree 自动提交失败") as string));
 		        preCommitted = pre?.committed === true;
+            reportCommit({ type: "clear", path: project.winPath });
 
             // 启动回收后台任务：主进程执行，并持续产生日志
             const start: any = await (window as any).host?.gitWorktree?.recycleTaskStart?.({
@@ -14636,7 +14641,7 @@ export default function CodexFlowManagerUI() {
 	  /**
 	   * 若当前项目满足“worktree 自动提交”条件，则将一次自动提交加入队列（同一项目串行执行，避免 git lock 冲突）。
 	   */
-	  const enqueueAutoCommit = useCallback((projectId: string, source: "user" | "agent", text: string) => {
+	  const enqueueAutoCommit = useCallback((projectId: string, source: "user" | "agent", text: string, tabId: string) => {
 	    if (!gitWorktreeAutoCommitEnabled) return;
 	    const pid = String(projectId || "").trim();
 	    if (!pid) return;
@@ -14654,18 +14659,49 @@ export default function CodexFlowManagerUI() {
 	      .catch(() => {})
 	      .then(async () => {
 	        try {
-	          const res: any = await (window as any).host?.gitWorktree?.autoCommit?.({ worktreePath: project.winPath, message });
-	          if (res && res.ok) return;
-	          throw new Error(res?.error || "autoCommit failed");
-	        } catch (e: any) {
-	          showGitActionErrorDialog({
-	            title: t("projects:autoCommitFailedTitle", "自动提交失败") as string,
-	            message: String(e?.message || e),
-	            dir: project.winPath,
-	          });
+	          const res = await window.host.gitWorktree?.autoCommit({ worktreePath: project.winPath, message });
+	          if (!res?.ok) throw new Error(res?.error || t("projects:autoCommitFailedTitle"));
+	          reportCommit({ type: "clear", path: project.winPath, committed: res.committed });
+	        } catch (error) {
+	          if (!projectsRef.current.some(p => p.id === pid && p.winPath === project.winPath)) return;
+	          reportCommit({ type: "failure", path: project.winPath, tabId, message: String(error instanceof Error ? error.message : error) });
 	        }
 	      });
-	  }, [gitWorktreeAutoCommitEnabled, showGitActionErrorDialog, t]);
+	  }, [gitWorktreeAutoCommitEnabled, t]);
+
+  const noticePath = commitNotices.queue[0];
+  const noticeProject = noticePath ? projects.find(p => p.winPath === noticePath) : undefined;
+  const noticeFailure = noticePath ? commitNotices.failures.get(noticePath) : undefined;
+  const closeCommitNotice = useCallback(() => {
+    if (noticePath) reportCommit({ type: "dismiss", path: noticePath });
+  }, [noticePath]);
+
+  /** 只向发起提交的本窗口 AI 会话追加可撤销的草稿，不启动命令或自动发送。 */
+  function draftCommitFix(prompt: string) {
+    const id = noticeFailure?.tabId;
+    if (!id || !noticeProject) return;
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
+    const draft = draftByTab[id] || "";
+    if (!draft.includes(prompt)) {
+      const chips = chipsByTab[id] || [];
+      const after = { chips, draft: draft ? draft + "\n\n" + prompt : prompt };
+      recordPathChipsHistoryChange(getInputHistory(id), { draft, chips }, after);
+      setDraftByTab(prev => ({ ...prev, [id]: after.draft }));
+    }
+    closeCommitNotice();
+    focusTabFromNotification(id, false);
+    requestAnimationFrame(() => {
+      const input = document.getElementById("cf-console-input-" + id)?.querySelector("textarea");
+      input?.focus({ preventScroll: true });
+      input?.setSelectionRange(input.value.length, input.value.length);
+    });
+  }
+
+  /** 项目行和独立窗口共用同一份失败记录。 */
+  function commitWarning(path: string) {
+    const failure = commitNotices.failures.get(path);
+    return failure && <AutoCommitWarning count={failure.count} onOpen={() => reportCommit({ type: "show", path, expanded: true })} />;
+  }
 
   /** 重新确认会话和标签页状态后，从项目列表移除目录。 */
   const removeProjectDirRecord = useCallback(async (target: Project | null) => {
@@ -15346,6 +15382,7 @@ export default function CodexFlowManagerUI() {
                           {getDirNodeLabel(p)}
                         </span>
                       )}
+                      {commitWarning(p.winPath)}
                       {!exists ? (
                         <span className="inline-flex items-center" title={t('terminal:dirMissing') as string}>
                           <TriangleAlert className="h-3.5 w-3.5 text-amber-500" />
@@ -15637,6 +15674,7 @@ export default function CodexFlowManagerUI() {
           <span className="min-w-0 truncate text-sm font-semibold text-[var(--cf-text-primary)]" title={detachedWindowProjectName}>
             {detachedWindowProjectName}
           </span>
+          {selectedProject && commitWarning(selectedProject.winPath)}
           <span className="h-1 w-1 shrink-0 rounded-full bg-[var(--cf-text-muted)]/50" />
           <span className="min-w-0 truncate text-xs font-apple-medium text-[var(--cf-text-secondary)]" title={detachedWindowTabName}>
             {detachedWindowTabName}
@@ -17359,6 +17397,14 @@ export default function CodexFlowManagerUI() {
     <EditorChanged.Provider value={setDefaultIdePrefs}>
     <TooltipProvider>
       {screenshot.overlay}
+      {noticeProject && <AutoCommitNotice key={JSON.stringify([noticePath, noticeFailure?.message])}
+        path={noticeProject.winPath} name={getDirNodeLabel(noticeProject)} failure={noticeFailure}
+        expanded={!!commitNotices.expanded} activeTabId={activeTabId} onClose={closeCommitNotice}
+        inputFullscreen={!!activeTabId && !!(inputFullscreenByTab[activeTabId] || inputFullscreenClosingTabs[activeTabId])}
+        onExpand={expanded => reportCommit({ type: "show", path: noticeProject.winPath, expanded })}
+        onDraft={noticeFailure && tabsByProject[noticeProject.id]?.some(tab => tab.id === noticeFailure.tabId
+          && tab.kind !== "git" && isBuiltInSessionProviderId(tab.providerId) && isTabOwnedByWindow(tab, currentWindowId)
+          && ptyAlive[tab.id] && tab.engineExitCode === undefined) ? draftCommitFix : undefined} />}
       {historyRenameTarget && <HistoryRenameDialog
         currentTitle={historyCustomTitles.get(historyCustomTitleKey(historyRenameTarget))}
         automaticTitle={historySessionLabel(historyRenameTarget)}
