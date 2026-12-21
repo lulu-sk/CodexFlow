@@ -23,7 +23,8 @@ export function inputTrigger(left: string) {
   if (!match) return;
   const [, marker, value] = match;
   if (marker === "$" && /^(?:[\d{(]|[A-Z_]+$)/.test(value)) return;
-  if (marker === "/" && /[/:.\\]/.test(value)) return;
+  // 插件和命令子目录使用冒号分隔，普通文件路径仍不触发菜单。
+  if (marker === "/" && value && !/^[\p{L}\p{N}_-]+(?::[\p{L}\p{N}_-]*)*$/u.test(value)) return;
   const directory = marker === "@" && value.startsWith("/");
   const page = directory ? "files" : marker === "@" ? "ref" : marker === "$" ? "skills" : "actions";
   return { page, directory, query: directory ? value.slice(1) : value, start: left.length - value.length - 1, end: left.length } as const;

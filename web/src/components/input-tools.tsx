@@ -8,6 +8,7 @@ import { inputResources, type InputPage, type InputPath, type InputRow } from ".
 import { inputTrigger, sessionCommands } from "@/lib/providers/input-actions";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import type { HistorySummary } from "@/types/host";
+import "./input-tools.css";
 
 type Mode = ReturnType<typeof import("@/lib/providers/model-terminal").readPlanMode>;
 export type InputSession = {
@@ -78,10 +79,13 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
   if (page === "actions") rows = q ? [...actions, ...items] : [...actions, { name: t("allSkills"), icon: Layers, to: "skills", hint: "$" }];
   if (page === "skills") rows = loading ? [] : [...items, manage];
   const remote = page === "files" || page === "rules" || page === "ref" || page === "history";
-  if (!remote && q) rows = rows.filter(row => [row.name, row.skill && page === "actions" ? "" : row.description, row.command, row.hint].join(" ").toLowerCase().includes(q));
+  if (!remote && q) rows = rows.filter(row => (row.searchText ?? [row.name, row.description, row.command, row.hint].join(" ").toLowerCase()).includes(q));
   const lookup = remote ? query : "";
   const needsData = !!page && !compact && (page !== "ref" && page !== "actions" || !!q);
   const visible = !!page && !(inline && page === "actions" && q && !rows.length);
+  const skillList = page === "skills" || (page === "actions" && rows.some(row => row.skill));
+  // 列表末尾的管理入口不计入技能数。
+  const matchingSkills = rows.at(-1) === manage ? rows.length - 1 : rows.length;
 
   useEffect(() => {
     setItems([]);
@@ -175,22 +179,32 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     return () => { el.removeEventListener("input", track); el.removeEventListener("compositionend", track); };
   }, [input, provider, sending, page]);
 
+  /** 筛选或在单双行之间切换后，选中项也要留在视野内。 */
+  function revealSelection() {
+    panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
+  }
   useLayoutEffect(() => {
     if (!visible) return;
-    /** 普通输入向上展开，全屏时利用输入区内部空间。 */
+    const editor = skillList ? input.current?.closest<HTMLElement>("[data-path-chips-input]") : null;
+    /** 技能列表对齐输入框，普通模式避开草稿，全屏模式仍从加号向上展开。 */
     function align() {
       const el = panel.current, anchor = button.current?.getBoundingClientRect();
       if (!el || !anchor) return;
-      const width = Math.min(compact ? 284 : 414, innerWidth - 24);
-      Object.assign(el.style, { width: width + "px", left: Math.max(12, Math.min(anchor.left, innerWidth - width - 12)) + "px",
-        bottom: innerHeight - anchor.top + 6 + "px", maxHeight: Math.max(100, anchor.top - 18) + "px" });
+      const frame = editor?.getBoundingClientRect();
+      const width = Math.min(skillList ? 760 : compact ? 284 : 414, frame?.width || innerWidth, innerWidth - 24);
+      const top = frame && editor?.dataset.stableLayout === "true" ? frame.top : anchor.top;
+      Object.assign(el.style, { width: width + "px", left: Math.max(12, Math.min(frame?.left ?? anchor.left, innerWidth - width - 12)) + "px",
+        bottom: innerHeight - top + 6 + "px", maxHeight: Math.max(100, top - 18) + "px" });
+      if (skillList) revealSelection();
     }
     align(); window.addEventListener("resize", align);
+    const observer = editor && typeof ResizeObserver !== "undefined" ? new ResizeObserver(align) : null;
+    if (editor) observer?.observe(editor);
     if (inline) input.current?.focus();
     else (search.current || panel.current)?.focus();
-    return () => window.removeEventListener("resize", align);
-  }, [page, compact, inline, visible, input]);
-  useEffect(() => { panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" }); }, [index]);
+    return () => { observer?.disconnect(); window.removeEventListener("resize", align); };
+  }, [page, compact, inline, visible, input, skillList]);
+  useEffect(revealSelection, [index, query]);
   useEffect(() => {
     if (!visible) return;
     /** 不截获输入法、提交组合键和未知命令。 */
@@ -223,30 +237,36 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
         navigate(["add"]);
       }}><Plus size={16}/></Button>
     {visible && page && createPortal(<div role="dialog" aria-label={t(page)} ref={panel} tabIndex={-1} style={sending ? { zIndex: 49 } : undefined}
-      className="fixed z-[100000] flex flex-col overflow-hidden rounded-2xl border border-neutral-500/25 bg-[var(--cf-surface-solid)] p-1.5 text-[13px] text-[var(--cf-text-primary)] shadow-xl outline-none">
+      className={"fixed z-[100000] flex flex-col overflow-hidden rounded-2xl border border-neutral-500/25 bg-[var(--cf-surface-solid)] p-1.5 text-[13px] text-[var(--cf-text-primary)] shadow-xl outline-none" + (skillList ? " cf-skill-menu" : "")}>
       {!compact && <header className="mb-1 flex items-center gap-2 border-b border-neutral-500/20 px-2 py-2">
         {stack.length > 1 && <button type="button" aria-label={t("back")} onClick={back}><ArrowLeft size={16}/></button>}
-        {inline || page === "excerpt" ? <strong className="flex-1 truncate">{session?.title || t(page)}</strong> :
+        {inline || page === "excerpt" ? <strong className="truncate">{session?.title || t(page)}</strong> :
           <input ref={search} aria-label={t(page)} placeholder={t(page)} className="min-w-0 flex-1 bg-transparent outline-none" value={query}
             onChange={e => { setQuery(e.target.value); setIndex(0); setNotice(""); }}/>}
-        <small>{engine ? i18n.t(`providers:items.${provider}`) : provider}</small><button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
+        {page === "skills" && !loading && items.length > 0 && <small className="rounded-full bg-neutral-500/10 px-1.5 tabular-nums text-[var(--cf-text-secondary)]">
+          {q && matchingSkills + " / "}{items.length}
+        </small>}
+        <small className="ml-auto">{engine ? i18n.t(`providers:items.${provider}`) : provider}</small><button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
       </header>}
-      <div role="listbox" aria-label={t(page)} aria-multiselectable={page === "excerpt"} className="min-h-0 max-h-[340px] overflow-y-auto">
+      <div role="listbox" aria-label={t(page)} aria-multiselectable={page === "excerpt"}
+        className={"min-h-0 overflow-y-auto " + (skillList ? "cf-skill-list overscroll-contain" : "max-h-[340px]")}>
         {rows.map((row, i) => <React.Fragment key={i}>
           {compact && i === 3 && <div className="mx-2 my-1 border-t border-neutral-500/20"/>}
           <button type="button" role="option" id={id + i} aria-disabled={!!row.disabled || sending} aria-selected={index === i}
-            aria-checked={row === actions[0] && mode ? mode === "plan" : page === "excerpt" ? selected.includes(row) : undefined} title={row.disabled || row.description || row.name}
-            className={"flex w-full items-center gap-2.5 rounded-[10px] px-2.5 py-2 text-left aria-disabled:opacity-55 " + (index === i ? "bg-neutral-500/15" : "")}
+            aria-checked={row === actions[0] && mode ? mode === "plan" : page === "excerpt" ? selected.includes(row) : undefined}
+            title={row.skill ? [row.skill, row.hint, row.disabled, row.description || row.shortDescription].filter(Boolean).join("\n") : row.disabled || row.description || row.name}
+            className={"flex w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left aria-disabled:opacity-55 " +
+              (row.skill ? "py-1.5 leading-5 aria-selected:bg-[var(--cf-accent-light)]" : "py-2 aria-selected:bg-neutral-500/15")}
             tabIndex={-1} onPointerMove={() => setIndex(i)} onMouseDown={e => e.preventDefault()} onClick={() => void choose(row)}>
-            <row.icon size={16} className="shrink-0 text-[var(--cf-text-secondary)]"/>
-            <span className="min-w-0 flex-1"><span className="block truncate">{row.name}</span>
-              {(row.disabled || row.description) && <small className={"block text-[var(--cf-text-secondary)] " + (page === "excerpt" ? "whitespace-pre-wrap break-words" : "truncate")}>{row.disabled || row.description}</small>}
+            {row.skill ? <span className="w-4 shrink-0 text-center font-mono text-[var(--cf-text-secondary)]">{row.skill[0]}</span> :
+              <row.icon size={16} className="shrink-0 text-[var(--cf-text-secondary)]"/>}
+            <span className={row.skill ? "cf-skill-details" : "min-w-0 flex-1"}><span className="block truncate">{row.name}</span>
+              {(row.disabled || row.shortDescription || row.description) && <small className={"block text-[var(--cf-text-secondary)] " + (page === "excerpt" ? "whitespace-pre-wrap break-words" : "truncate")}>{row.disabled || row.shortDescription || row.description}</small>}
             </span>
-            {row.skill && <small className="max-w-[32%] truncate">{row.skill}</small>}
             {row === actions[0] ? mode && <small className="flex items-center gap-2">
               {t(mode === "plan" ? "planOn" : "planOff")}
               <span aria-hidden className={"flex h-4 w-7 rounded-full p-0.5 " + (mode === "plan" ? "justify-end bg-blue-600" : "bg-neutral-500")}><span className="size-3 rounded-full bg-white"/></span>
-            </small> : <small className="max-w-[38%] truncate text-[var(--cf-text-secondary)]">{row.command || row.hint}</small>}
+            </small> : <small className={"max-w-[38%] truncate text-[var(--cf-text-secondary)]" + (row.skill ? " text-xs" : "")}>{row.command || row.hint}</small>}
             {row.to && <ChevronRight size={14}/>}{selected.includes(row) && <Check size={15}/>}
           </button>
         </React.Fragment>)}
