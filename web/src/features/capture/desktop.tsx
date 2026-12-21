@@ -2,6 +2,7 @@ import React, { useLayoutEffect, useRef, useState } from "react";
 import type { Root } from "react-dom/client";
 import type { Box, DesktopFrame, DesktopLayout, DesktopResult } from "../../../../electron/desktop";
 import { Editor } from "./editor";
+import { readMarkOptions } from "./preferences";
 import { decodePixels, dimensions, encode, protectedLayers, type Capture } from "./image";
 import { defaultPrivacy, intersect } from "./privacy";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
@@ -202,7 +203,7 @@ export async function showDesktop(root: Root) {
     const shot = { bitmap, units, full, desktop: true, monitors, origin: area, hdr: {hdrMode,hdrFormat,hdrTone},
       regions: [...occluders, ...(layout.regions ?? []).map(panel), ...windows.slice(front), ...monitors].filter((r): r is Box => !!r) };
     root.render(<Desktop count={count} layout={layout} areas={areas} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
-      initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
+      initial={{ shot, rect: full, shapes: [], ...readMarkOptions().effects,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);
   } catch {
     await bridge.finish();

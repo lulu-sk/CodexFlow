@@ -10,7 +10,7 @@ export type LabelShape = Extract<Shape,{type:"text" | "num"}>;
 type Action = "move" | "rotate" | "scale" | "tip";
 type Props = {
   label: LabelShape; editing: boolean; hover?: boolean; caret?:number;
-  update: (value: LabelShape, final?: boolean) => void;
+  update: (value: LabelShape, final?: boolean, resized?: boolean) => void;
   commit: () => void; remove: () => void; wheel: React.WheelEventHandler;
 };
 
@@ -57,7 +57,7 @@ export function Label({ label, editing, hover, caret, update, commit, remove, wh
       const [x,y]=turnPoint(b,b.x+b.w/2+dx,b.y+b.h/2+dy,-(s.angle ?? 0));
       const ratio=Math.hypot(x-b.x+b.w/2,y-b.y+b.h/2)/Math.hypot(b.w,b.h);
       const size=clamp(Math.round(initial.size*ratio),8,120);
-      update(fitTextTip(s,{...s,style:{...initial,size}}),final);
+      update(fitTextTip(s,{...s,style:{...initial,size}}),final,size !== initial.size);
     }
   }
   /** 文字箭头可反复开关，端点由画布控制点调整。 */
@@ -82,7 +82,7 @@ export function Label({ label, editing, hover, caret, update, commit, remove, wh
         if (e.key === "Escape" || (e.key === "Enter" && (e.ctrlKey || e.metaKey))) { e.preventDefault(); commit(); }
       }}
       className="pointer-events-auto absolute inset-0 h-full w-full resize-none select-text overflow-hidden border-0 bg-transparent text-transparent outline-none"
-      style={{font:fontOf(style),lineHeight:1.3,padding:"3px 4px",lineBreak:"anywhere",caretColor:"#181818",
+      style={{font:fontOf(style),padding:"3px 4px",lineBreak:"anywhere",caretColor:"#181818",
         // 给原生插入光标加白边，保留系统闪烁、选区和输入法定位。
         filter:"drop-shadow(1px 0 white) drop-shadow(-1px 0 white) drop-shadow(0 1px white) drop-shadow(0 -1px white)"}}/>}
     {!hover && <div onMouseDown={e => e.preventDefault()}>

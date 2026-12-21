@@ -4,6 +4,14 @@ import { Bold, ChevronDown, Italic, SquareDashed, Type } from "lucide-react";
 import type { Tool } from "./image";
 
 export const colors = ["#ff453a", "#ffd60a", "#32d74b", "#0a84ff", "#15171c", "#ffffff"];
+export const fonts = {
+  text: ["Microsoft YaHei","SimSun","SimHei","KaiTi","FangSong","Segoe UI","Arial","Consolas","Times New Roman"],
+  num: ["Microsoft YaHei", "SimSun", "Segoe UI", "Arial"],
+  watermark: ["Microsoft YaHei","SimSun","Arial","Consolas"],
+};
+export const heads = { arrow: ["→", "●→", "—●", "↔", "←", "⇒", "⇔"], num: ["→", "●→", "—●", "⇒", "↔", "—"] };
+export const dashes = ["━━━━", "┄┄┄", "······"];
+export const formats = ["123", "ABC", "abc"];
 export const defaults = {
   width: 3, dash: "━━━━", fill: false, radius: 0, heads: "→", block: 9, brush: false,
   size: 16, font: "Microsoft YaHei", bold: true, italic: false, outline: true, background: false,
@@ -74,7 +82,7 @@ function TextOptions({value,color,setColor,update}:Props) {
             onClick={()=>setPanel(panel===key ? undefined : key)}><ChevronDown size={12}/></button>}
         </div>)}
       <select aria-label={t("opt_font")} className="w-32 rounded bg-[#30333a] p-1" value={value.font} onChange={e=>update({font:e.target.value})}>
-        {["Microsoft YaHei","SimSun","SimHei","KaiTi","FangSong","Segoe UI","Arial","Consolas","Times New Roman"].map(font=>
+        {fonts.text.map(font=>
           <option key={font} style={{fontFamily:font}} value={font}>{font}</option>)}
       </select>
       <label>{t("opt_size")} <NumberField decimal min={8} max={120} value={value.size} update={size=>update({size})}/></label>
@@ -117,14 +125,14 @@ export function Options({ tool, value, color, next, setColor, update }: Props) {
       onChange={e => update({ block: e.target.valueAsNumber })}/>{value.block}</label>
   </>;
   return <>
-    {tool === "watermark" && <>{toggle("outline")}{select("font",["Microsoft YaHei","SimSun","Arial","Consolas"])}{number("size",8,120)}</>}
+    {tool === "watermark" && <>{toggle("outline")}{select("font",fonts.watermark)}{number("size",8,120)}</>}
     {tool === "rect" && toggle("fill")}
-    {tool === "arrow" && select("heads", ["→", "●→", "—●", "↔", "←", "⇒", "⇔"])}
-    {(["rect","arrow","pen"].includes(tool)) && <>{select("dash", ["━━━━", "┄┄┄", "······"])}{number("width",1,48)}</>}
+    {tool === "arrow" && select("heads", heads.arrow)}
+    {(["rect","arrow","pen"].includes(tool)) && <>{select("dash", dashes)}{number("width",1,48)}</>}
     {tool === "rect" && number("radius",0,100)}
-    {tool === "num" && <>{number("start",1,9999)}{select("format", ["123", "ABC", "abc"])}{number("size",8,96)}
-      {select("font", ["Microsoft YaHei", "SimSun", "Segoe UI", "Arial"])}{toggle("outline")}{select("heads", ["→", "●→", "—●", "⇒", "↔", "—"])}</>}
-    {tool !== "solid" && !(tool === "rect" && value.fill) && <label className="flex items-center gap-1">{t("opacity")}<input className="w-16" type="range" min={5} max={100} step={5} value={value.opacity}
+    {tool === "num" && <>{number("start",1,9999)}{select("format", formats)}{number("size",8,96)}
+      {select("font", fonts.num)}{toggle("outline")}{select("heads", heads.num)}</>}
+    {tool !== "solid" && !(tool === "rect" && value.fill) && <label className="flex items-center gap-1">{t("opacity")}<input className="w-16" type="range" min={5} max={100} value={value.opacity}
       onChange={e => update({ opacity:e.target.valueAsNumber })}/>{value.opacity}%</label>}
     <input type="color" className="h-6 w-6 cursor-pointer bg-transparent" aria-label={t("color")} value={color} onChange={e => setColor(e.target.value)} />
     {colors.map(c => <button key={c} title={t("color") + " " + c} onClick={() => setColor(c)}
