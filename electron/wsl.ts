@@ -205,7 +205,8 @@ export async function execInWslAsync(
 ): Promise<string | null> {
   if (os.platform() !== 'win32') return null;
   try {
-    const args = distro ? ['-d', distro, '--', 'sh', '-lc', cmd] : ['--', 'sh', '-lc', cmd];
+    // 只让指定的 sh 展开变量，避免默认 shell 提前把脚本内部定义的路径替换成空串。
+    const args = [...(distro ? ['-d', distro] : []), '--exec', 'sh', '-lc', cmd];
     const { stdout } = await execFilePromise('wsl.exe', args, { timeoutMs: options?.timeoutMs });
     const raw = decodeBuffer(stdout);
     const cleaned = raw.replace(/\x1B\[[0-9;]*[A-Za-z]/g, '');
