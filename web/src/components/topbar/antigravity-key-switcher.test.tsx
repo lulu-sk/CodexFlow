@@ -59,7 +59,7 @@ it("悬停面板里切换 Key 后顶栏显示钥匙标记，并可在管理弹�
   await click("Relay••••3456");
   expect(keys.setActive).toHaveBeenCalledWith({ id: "p1" });
   expect(indicator()).not.toBeNull();
-  await click("官方登录");
+  await click("跟随 CLI 配置");
   expect(indicator()).toBeNull();
 
   await click("管理");
@@ -67,6 +67,11 @@ it("悬停面板里切换 Key 后顶栏显示钥匙标记，并可在管理弹�
   const inputs = document.body.querySelectorAll("input");
   await fill(inputs[0] as HTMLInputElement, "New relay");
   await fill(inputs[1] as HTMLInputElement, "secret-key");
-  await click("保存");
+  keys.save.mockResolvedValueOnce({ ok: true, state: { activeId: "p2", profiles: [relay, { ...relay, id: "p2", name: "New relay" }] } });
+  await click("保存并启用");
+  expect(indicator()?.getAttribute("aria-label")).toBe("New relay");
+  expect(document.querySelector('[data-cf-dialog-content="true"]')?.textContent).toContain("New relay使用中");
+  expect(container.querySelector('[role="radio"][aria-checked=true]')?.textContent).toContain("New relay");
+  expect(keys.setActive).toHaveBeenCalledTimes(2);
   expect(keys.save).toHaveBeenCalledWith({ name: "New relay", apiKey: "secret-key", baseUrl: "", model: "" });
 });

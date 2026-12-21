@@ -80,7 +80,7 @@ export const AntigravityKeyIndicator: React.FC = () => {
 /**
  * 用量悬停面板底部的登录方式切换，只影响之后新开的 Antigravity 终端。
  */
-export const AntigravityKeySection: React.FC<{ runtimeApiKey?: boolean }> = ({ runtimeApiKey }) => {
+export const AntigravityKeySection: React.FC = () => {
   const { t } = useTranslation(["common"]);
   const { keys } = useAntigravityKeyStore();
   const [error, setError] = useState("");
@@ -93,9 +93,8 @@ export const AntigravityKeySection: React.FC<{ runtimeApiKey?: boolean }> = ({ r
   /** 切换启用的 Key；空串表示跟随 CLI 配置。 */
   const select = async (id: string) => setError(await runAntigravityKeyAction(() => window.host.antigravity.keys.setActive({ id })));
 
-  const defaultLabel = runtimeApiKey ? t("common:antigravityKeys.cliDefault", "跟随 CLI 配置") : t("common:antigravityKeys.official", "官方登录");
   const options = [
-    { id: "", name: defaultLabel, hint: "" },
+    { id: "", name: t("common:antigravityKeys.cliDefault", "跟随 CLI 配置"), hint: "" },
     ...keys.profiles.map((p) => ({ id: p.id, name: p.name, hint: p.keyHint })),
   ];
   return (
@@ -186,12 +185,12 @@ export const AntigravityKeyManagerDialog: React.FC = () => {
       <DialogContent className="max-w-lg">
         <DialogHeader>
           <DialogTitle>{t("common:antigravityKeys.dialogTitle", "Antigravity API Key")}</DialogTitle>
-          <DialogDescription>{t("common:antigravityKeys.dialogDesc", "悬停顶栏的 Antigravity 图标即可切换，之后新开的终端会用选中的 Key 启动。")}</DialogDescription>
+          <DialogDescription>{t("common:antigravityKeys.dialogDesc", "添加后自动启用，供新开的终端使用。编辑已有密钥不会切换当前选择。")}</DialogDescription>
         </DialogHeader>
 
         <div className="mb-4 flex items-start gap-2 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] px-3 py-2.5 text-xs text-[var(--cf-text-secondary)]">
           <Info className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-          <span>{t("common:antigravityKeys.isolationHint", "Key 只传给 CodexFlow 新开的 agy 进程，不写入任何 Antigravity 配置文件；在其它终端直接运行 agy 仍是官方登录。已打开的终端不受影响。")}</span>
+          <span>{t("common:antigravityKeys.isolationHint", "自定义密钥只在 CodexFlow 新开的终端中生效。要使用 CC Switch 或原有登录方式，请在顶栏选择“跟随 CLI 配置”。")}</span>
         </div>
 
         {draft ? (
@@ -238,7 +237,7 @@ export const AntigravityKeyManagerDialog: React.FC = () => {
                 {t("common:cancel", "取消")}
               </Button>
               <Button data-cf-dialog-primary="true" disabled={busy || !draft.name.trim() || (!draft.id && !draft.apiKey.trim())} onClick={() => void saveDraft()}>
-                {t("common:save", "保存")}
+                {draft.id ? t("common:save", "保存") : t("common:antigravityKeys.saveAndUse", "保存并启用")}
               </Button>
             </>
           ) : (

@@ -6,12 +6,13 @@ import path from "node:path";
 import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
+import type { AgyProfile } from "../antigravity/keyDirectory";
 import { quoteShArg } from "../codex/config";
 import { execInWslAsync } from "../wsl";
 import { readUsageAuthConfig } from "./usageAuth";
 import { MODEL_ID, parseCatalog, type ModelCatalog, type ModelListRequest, type ModelListResult } from "./modelCatalog";
 
-type Runtime = ModelListRequest & { cwd: string; env: NodeJS.ProcessEnv; profile?: string; codexCatalog?: string };
+type Runtime = ModelListRequest & { cwd: string; env: NodeJS.ProcessEnv; agy?: AgyProfile; codexCatalog?: string };
 type Entry = { catalog?: ModelCatalog; expires: number; pending?: Promise<ModelListResult> };
 const cache = new Map<string, Entry>();
 const names = { codex: "codex", claude: "claude", gemini: "gemini", antigravity: "agy", grok: "grok" };
@@ -25,22 +26,25 @@ export function clearModelCatalogs() {
 
 /** 只取文件元数据识别更新和账号切换，密钥及网关地址不写入缓存。 */
 async function catalogKey(runtime: Runtime, file: string) {
-  const { providerId, terminal, distro, cwd, profile, env } = runtime;
+  const { providerId, terminal, distro, cwd, agy, env } = runtime;
   const home = os.homedir();
   const dirs = {
     codex: env.CODEX_HOME || path.join(home, ".codex"),
     claude: env.CLAUDE_CONFIG_DIR || path.join(home, ".claude"),
     grok: env.GROK_HOME || path.join(home, ".grok"),
     gemini: env.GEMINI_HOME || path.join(env.GEMINI_CLI_HOME || home, ".gemini"),
-    antigravity: path.join(home, ".gemini", "antigravity-cli"),
+    antigravity: path.join(agy?.dir || path.join(home, ".gemini"), "antigravity-cli"),
   };
   const dir = dirs[providerId];
   const auth = providerId === "claude" ? ".credentials.json" : providerId === "gemini" ? "oauth_creds.json" : "auth.json";
   const config = providerId === "codex" || providerId === "grok" ? "config.toml" : "settings.json";
   const files = terminal === "wsl" ? [] : [file, path.join(dir, auth), path.join(dir, config), path.join(cwd, path.basename(dir), config)];
+  if (providerId === "antigravity" && terminal !== "wsl" && !agy?.customKey)
+    files.push(path.join(path.dirname(dir), "config", "config.json"));
   const stamps = await Promise.all(files.map(f => fs.stat(f).then(s => [s.size, s.mtimeMs], () => null)));
-  const identity = Object.entries(env).filter(([key]) => /^(OPENAI|ANTHROPIC|GEMINI|GOOGLE_GEMINI|XAI|GROK)_(API_KEY|BASE_URL|AUTH_TOKEN)$/.test(key));
-  return createHash("sha256").update(JSON.stringify([providerId, terminal, distro, cwd, profile, runtime.codexCatalog, file, dir, stamps, identity])).digest("hex");
+  const identity = Object.entries(env).filter(([key]) => (providerId === "antigravity" && key.toUpperCase() === "AGY_LLM_GATEWAY_URL")
+    || /^(OPENAI|ANTHROPIC|GEMINI|GOOGLE_GEMINI|XAI|GROK)_(API_KEY|BASE_URL|AUTH_TOKEN)$/.test(key));
+  return createHash("sha256").update(JSON.stringify([providerId, terminal, distro, cwd, agy, runtime.codexCatalog, file, dir, stamps, identity])).digest("hex");
 }
 
 /** 仅从宿主 PATH 定位内置命令，避免在项目目录执行同名文件。 */
@@ -65,8 +69,8 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
   const wsl = process.platform === "win32" && runtime.terminal === "wsl";
   const batch = !wsl && file.endsWith(".cmd");
   if (wsl) {
-    const prefix = providerId === "antigravity" && runtime.profile && args.at(-1) === "models"
-      ? 'export GEMINI_API_KEY=catalog-only GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1; ' : "";
+    const prefix = providerId === "antigravity" && runtime.agy?.customKey
+      ? 'unset AGY_LLM_GATEWAY_URL; export GEMINI_API_KEY=catalog-only GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1; ' : "";
     args = [...(distro ? ["-d", distro] : []), "--cd", cwd, "--exec", "bash", "-lc",
       prefix + "exec " + [file, ...args].map(quoteShArg).join(" ")];
     file = "wsl.exe";
@@ -74,6 +78,7 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
   } else if (batch) {
     // 只允许 Agy 的固定配置含引号。批处理透传给原生程序时需保留 JSON 内部的双引号。
     args = args.map(arg => {
+      if (providerId === "antigravity" && arg === runtime.agy?.dir) return '"%CODEXFLOW_AGY_DIR%"';
       if (providerId === "antigravity" && arg === agySettings) return JSON.stringify(arg);
       if (!/^[\w.-]+$/.test(arg)) throw new Error("unsupported");
       return arg;
@@ -147,11 +152,11 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
   });
 }
 
-/** --settings 是全局参数。保留实际登录环境，企业网关会覆盖密钥模式的内置目录。 */
+/** 自定义密钥模式与终端共用无网关目录，列出内置模型不需要真实密钥。 */
 async function agyModels(runtime: Runtime, file: string) {
-  if (!runtime.profile) return parseCatalog("antigravity", await query(runtime, file, ["models"]));
-  const env = { ...runtime.env, GEMINI_API_KEY: "catalog-only", GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:1" };
-  const output = await query({ ...runtime, env }, file, ["--settings", agySettings, "models"]);
+  const args = runtime.agy?.dir ? ["--gemini_dir", runtime.agy.dir] : [];
+  if (runtime.agy?.customKey) args.push("--settings", agySettings);
+  const output = await query(runtime, file, [...args, "models"]);
   return parseCatalog("antigravity", output);
 }
 
@@ -200,6 +205,17 @@ async function discover(runtime: Runtime, file: string): Promise<ModelCatalog> {
 
 /** 同一环境合并并发请求。短时缓存只驻留内存，避免把私有网关模型写到磁盘。 */
 export async function listModels(runtime: Runtime): Promise<ModelListResult> {
+  if (runtime.providerId === "antigravity" && runtime.agy?.dir) {
+    const env = { ...runtime.env };
+    for (const key of Object.keys(env))
+      if (key.toUpperCase() === "CODEXFLOW_AGY_DIR" || (runtime.agy.customKey && /^(AGY_LLM_GATEWAY_URL|GEMINI_API_KEY|GOOGLE_GEMINI_BASE_URL)$/i.test(key))) delete env[key];
+    env.CODEXFLOW_AGY_DIR = runtime.agy.dir;
+    if (runtime.agy.customKey) {
+      env.GEMINI_API_KEY = "catalog-only";
+      env.GOOGLE_GEMINI_BASE_URL = "http://127.0.0.1:1";
+    }
+    runtime = { ...runtime, env };
+  }
   const file = await locate(runtime).catch(() => "");
   if (!file) return { ok: false, error: "unavailable" };
   const key = await catalogKey(runtime, file);

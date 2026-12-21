@@ -133,6 +133,7 @@ import { ensureAllAntigravityNotifications, startAntigravityNotificationBridge, 
 import { ensureAllGrokNotifications, startGrokNotificationBridge, stopGrokNotificationBridge } from "./grok/notifications";
 import { getGrokUsageSnapshotAsync } from "./grok/usage";
 import { getAntigravityUsageSnapshotAsync } from "./antigravity/usage";
+import { prepareAntigravityKeyDirectory, type AgyProfile } from "./antigravity/keyDirectory";
 import {
   applyAntigravityKeyToLaunch,
   listAntigravityKeyProfiles,
@@ -3443,8 +3444,9 @@ ipcMain.handle('pty:open', async (_event, args: {
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
   const requestedDistro = String(args?.distro || "").trim();
   // Antigravity 启用 API Key 时由主进程注入，Key 不经过渲染进程。
-  const launch = applyAntigravityKeyToLaunch({
+  const launch = await applyAntigravityKeyToLaunch({
     terminal: requestedTerminal || settings.getSettings().terminal || 'wsl',
+    distro: requestedDistro,
     startupCmd: args?.startupCmd ?? '',
     env: args?.env,
   });
@@ -3493,6 +3495,7 @@ ipcMain.handle('pty:open', async (_event, args: {
     cols: args?.cols ?? 80,
     rows: args?.rows ?? 24,
     startupCmd: withHint(grokSession?.command ?? launch.startupCmd),
+    agy: launch.agy,
     env: control ? { ...launch.env, CFCTL: client, CF_LINK: control.link } : launch.env,
     modelProvider: isBuiltInAgentProviderId(provider) ? provider : undefined,
     probeCodexTranscriptJump: isCodex ? (target) => probeCodexTranscriptJump(codexCommand, target) : undefined,
@@ -7870,11 +7873,20 @@ ipcMain.handle("providers.models", async (_e, args: ModelListRequest): Promise<M
       return { ok: false, error: "unavailable" };
     const inherited = process.platform === "win32" && !wsl ? await refreshWindowsEnvironment(process.env) : process.env;
     const env = cfg.network?.terminalProxyEnabled === false ? stripTerminalProxyEnvironment(inherited as Record<string, string>) : inherited;
-    const profile = providerId === "antigravity" ? listAntigravityKeyProfiles().activeId : undefined;
+    // 已开终端按启动时的配置查模型，只有预选模型才读当前选择。
+    let agy: AgyProfile | undefined;
+    if (providerId === "antigravity") {
+      if (args.ptyId) {
+        agy = ptyManager.getAgyProfile(args.ptyId);
+        if (!agy) return { ok: false, error: "unavailable" };
+      } else if (listAntigravityKeyProfiles().activeId) {
+        agy = { dir: await prepareAntigravityKeyDirectory(terminal, distro), customKey: true };
+      }
+    }
     // 只使用主进程实际注入的清单，不接受渲染进程指定文件。
     const codexCatalog = providerId === "codex" && typeof args.ptyId === "string"
       ? await ptyManager.getUltrafastCatalog(args.ptyId) : undefined;
-    return await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, profile, codexCatalog, refresh: args.refresh === true });
+    return await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, agy, codexCatalog, refresh: args.refresh === true });
   } catch {
     return { ok: false, error: "unavailable" };
   }

@@ -301,6 +301,17 @@ describe('PTYManager', () => {
     } finally { manager.disposeAll(); }
   });
 
+  it("Antigravity 的目录仅跟随各自的存活终端", async () => {
+    const manager = new PTYManager(() => []);
+    vi.mocked(pty.spawn).mockReset().mockImplementation(() => createPtyStub() as any);
+    const custom = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "antigravity", agy: { dir: "fixture", customKey: true } });
+    const cli = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "antigravity" });
+    expect(manager.getAgyProfile(custom.id)).toEqual({ dir: "fixture", customKey: true });
+    expect(manager.getAgyProfile(cli.id)).toEqual({ dir: "", customKey: false });
+    manager.disposeAll();
+    expect(manager.getAgyProfile(custom.id)).toBeUndefined();
+  });
+
   it("Antigravity 切换后继续重放长历史，跨片段的回执仍可用且不跨回车", async () => {
     const manager = new PTYManager(() => []);
     const proc = createPtyStub();

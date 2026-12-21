@@ -214,7 +214,7 @@ it("Grok 的 API Key 模式只显示中性提示", async () => {
   expect(container.textContent).not.toContain("刷新");
 });
 
-it("Antigravity 选中本地 Key 时仍可在悬停面板切换回官方登录", async () => {
+it("Antigravity 选中本地 Key 时仍可在悬停面板切换回命令行配置", async () => {
   hover.open = true;
   const getUsage = vi.fn().mockResolvedValue({ ok: true, snapshot: { windows: [] } });
   const profiles = [{ id: "relay", name: "Relay", keyHint: "••••" }];
@@ -227,7 +227,7 @@ it("Antigravity 选中本地 Key 时仍可在悬停面板切换回官方登录",
   await render(<ProviderSwitcher activeId="antigravity" providers={[]} onChange={() => undefined} />);
   expect(container.textContent).toContain("API Key 模式");
   expect(getUsage).not.toHaveBeenCalled();
-  const official = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]')).find((button) => button.textContent === "官方登录");
+  const official = Array.from(container.querySelectorAll<HTMLButtonElement>('button[role="radio"]')).find((button) => button.textContent === "跟随 CLI 配置");
   expect(official).toBeDefined();
   await act(async () => official!.click());
   expect(getUsage).toHaveBeenCalledTimes(1);

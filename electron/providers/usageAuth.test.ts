@@ -86,3 +86,14 @@ it("Antigravity 的 Gemini Key 只在选中对应模型供应商时生效", asyn
   expect(await usesProviderApiKey("antigravity", native)).toBe(true);
   expect(isUsageAuthProvider("__proto__")).toBe(false);
 });
+
+it("跟随 Antigravity 网关时不查询个人订阅用量，关闭网关后恢复", async () => {
+  const dir = path.join(home, ".gemini", "config");
+  await mkdir(dir, { recursive: true });
+  for (const enabled of [true, false]) {
+    await writeFile(path.join(dir, "config.json"), JSON.stringify({ gateway: { enabled, url: "https://example.test" } }));
+    expect(await usesProviderApiKey("antigravity", native)).toBe(enabled);
+  }
+  mocks.env.mockResolvedValue({ AGY_LLM_GATEWAY_URL: "https://example.test" });
+  expect(await usesProviderApiKey("antigravity", native)).toBe(true);
+});
