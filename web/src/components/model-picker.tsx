@@ -85,7 +85,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const loadedAt = useRef(restored?.loadedAt ?? 0);
   const [current, setCurrent] = useState<ModelStatus | undefined>(restored?.current ?? initial);
   const [previous, setPrevious] = useState(restored?.previous);
-  const [waitingForStatus, setWaitingForStatus] = useState(!current);
+  const [waitingForStatus, setWaitingForStatus] = useState(!current && providerId !== "antigravity" && providerId !== "gemini");
   const [saved, setSaved] = useState(() => readModelChoice(key));
   const [list, showList] = useState(false);
   const [loading, setLoading] = useState(false);
@@ -118,7 +118,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   }, [sessions, ptyId, catalog, current, previous, pending, queue]);
   useEffect(() => {
     if (catalog && Date.now() - loadedAt.current < 300_000) return;
-    const timer = setTimeout(() => void load(), 450);
+    const timer = setTimeout(() => void load(), providerId === "antigravity" ? 0 : 450);
     return () => clearTimeout(timer);
   }, [key]);
   // 启动时只读已渲染的几行状态栏，不另起引擎进程。
@@ -135,9 +135,12 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       const status = readStatus(catalog.models, current, receipt);
       if (status || i === 5) setWaitingForStatus(false);
       if (missingEffort && (!status?.effort || status.id !== current.id)) return;
-      if (status && (missingEffort || !panel.current?.matches(":popover-open"))) {
+      if (status) {
+        // 先打开列表时仍要补上当前项，不能把正在点选的列表换成滑轨。
+        const open = !missingEffort && !!panel.current?.matches(":popover-open");
+        if (open && current) return;
         setCurrent(status);
-        if (!missingEffort) showList(false);
+        if (!missingEffort) showList(open);
         timers.forEach(clearTimeout);
       }
     }, delay));
@@ -210,7 +213,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       const status = refresh || !current ? readStatus(next.models, current, receipt) : undefined;
       if (status) setCurrent(status);
       setCatalog(next);
-      showList(refresh);
+      showList(refresh || (!catalog && providerId === "antigravity" && !!panel.current?.matches(":popover-open")));
       setSaved(readModelChoice(key));
     } catch {
       if (valid()) setMessage(t("modelPicker.unavailable"));
@@ -355,8 +358,9 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     setQueue(changed ? { choice: next, effortOnly: queue?.effortOnly ?? true } : undefined);
   }
 
-  // 首次读取期间不显示入口；失败后保留可重试的图标。
-  if ((!catalog && !message) || (catalog && !current && waitingForStatus)) return null;
+  // Agy 与 Gemini 的目录可先于当前型号展示。Agy 冷启动时也提供加载反馈。
+  const starting = !catalog && !message;
+  if ((starting && providerId !== "antigravity") || (catalog && !current && waitingForStatus)) return null;
 
   /** 过期书签不能遮挡可用的回退入口。 */
   function destination(option?: ModelChoice) {
@@ -402,11 +406,12 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
           {saved ? <button type="button" title={t("modelPicker.reset")} aria-label={t("modelPicker.reset")} onClick={() => save()}><BookmarkCheck size={15}/></button>
             : choice && !levels.length && <button type="button" title={bookmark} aria-label={bookmark} onClick={() => save(choice)}><Bookmark size={15}/></button>}
           {restoreButton}
-          <button type="button" disabled={locked} title={[t("modelPicker.refresh"), catalog?.version].filter(Boolean).join(" · ")} aria-label={t("modelPicker.refresh")} onClick={() => void load(true)}>
+          <button type="button" disabled={locked || starting} title={[t("modelPicker.refresh"), catalog?.version].filter(Boolean).join(" · ")} aria-label={t("modelPicker.refresh")} onClick={() => void load(true)}>
             <RefreshCw size={14}/>
           </button>
         </div>
-        {(message || (!failed && deferredHint)) && <p role="status">{message || deferredHint}</p>}
+        {starting ? <p role="status">{t("modelPicker.loading")}</p>
+          : (message || (!failed && deferredHint)) && <p role="status">{message || deferredHint}</p>}
         {catalog?.bundled && <p>{t("modelPicker.bundled")}</p>}
         {catalog?.stale && <p>{t("modelPicker.stale")}</p>}
         {warning && <p>{warning}</p>}

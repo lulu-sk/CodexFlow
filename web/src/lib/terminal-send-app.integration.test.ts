@@ -97,6 +97,35 @@ function createControlHarness(t = (key: string) => key) {
 describe("应用内联动入口", () => {
   afterEach(() => { delete (window as any).host; });
 
+  it("Claude 调档只在提交后等待短暂忙碌，不重复回车，也不在忙碌或审批时开始发送", async () => {
+    const { deps, tab } = createControlHarness();
+    tab.providerId = "claude";
+    const write = vi.fn(), command = "/effort xhigh";
+    (window as any).host.pty = { write };
+    const context = { ...deps, tab, sendNativeModelCommand, isSessionCommand, screenForCommand: deps.tm.readTerminalCursorTextSnapshot, isBuiltInSessionProviderId: isBuiltInAgentProviderId,
+      activeTabIdRef: { current: tab.id }, ptyByTab: deps.ptyByTabRef.current,
+      pendingCommandSendByTabRef: { current: new Set() }, modelInputRevision: { current: new Map() },
+      tm: { ...deps.tm, getTerminalScreenRevision: () => write.mock.calls.length } };
+    const send = new Function(...Object.keys(context), nativeSource + "\nreturn sendNative;")(...Object.values(context));
+    deps.tm.readTerminalProgramStatus.mockReturnValueOnce({ state:"working" }).mockReturnValueOnce({ state:"blocked" });
+    expect(await send(command)).toBe(false);
+    expect(await send(command)).toBe(false);
+    expect(write).not.toHaveBeenCalled();
+    deps.tm.readTerminalCursorTextSnapshot.mockImplementation(() => ({
+      lines:["──────", "❯ " + (write.mock.calls.length === 1 ? command : "")], cursorAbsY:1, startAbsY:0,
+    }));
+    write.mockImplementation((_, key) => {
+      if (key === "\r") deps.tm.readTerminalProgramStatus.mockReturnValueOnce({ state:"working" });
+    });
+    vi.useFakeTimers();
+    try {
+      const sent = send(command);
+      await vi.runAllTimersAsync();
+      expect(await sent).toBe(true);
+      expect(write.mock.calls).toEqual([["pty",command],["pty","\r"]]);
+    } finally { vi.useRealTimers(); }
+  });
+
   it("只复制已接入会话的稳定标识，连接失效或换绑时保留原剪贴板", async () => {
     const { deps, tab, sessionInfo } = createControlHarness();
     const copyText = vi.fn(async () => ({ ok: true }));

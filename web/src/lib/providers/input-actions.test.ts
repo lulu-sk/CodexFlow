@@ -68,8 +68,8 @@ it("Antigravity 逐步核对中间态，重复帧或用户打断时不连按", a
       const sent = sendNativeModelCommand("antigravity", "/plan", () => {
         const mode = frames.shift();
         if (mode === undefined) return null;
-        return { startAbsY: 0, cursorAbsY: 0, cursorX: 2,
-          lines: [mode ? "> " + mode + " (shift+tab to cycle)" : ">", "─────", "? for shortcuts"] };
+        return { startAbsY: 0, cursorAbsY: 1, cursorX: 2,
+          lines: ["─────", mode ? "> " + mode + " (shift+tab to cycle)" : ">", "─────", "? for shortcuts"] };
       }, k => keys.push(k), undefined, "normal");
       await vi.runAllTimersAsync();
       expect(await sent).toBe(!interrupted);
@@ -84,8 +84,8 @@ it("Antigravity 只有光标位于 /skills 末尾并选中该命令时才接受�
     for (const cursorX of [9, 16]) {
       const keys: string[] = [];
       const sent = sendNativeModelCommand("antigravity", "/skills", () => ({
-        lines: keys.length ? ["> /skills reload", "> /skills  List available skills", "enter Select"] : [">", "? for shortcuts"],
-        startAbsY: 0, cursorAbsY: 0, cursorX,
+        lines: keys.length ? ["> /skills reload", "> /skills  List available skills", "enter Select"] : ["─────", ">", "─────", "? for shortcuts"],
+        startAbsY: 0, cursorAbsY: keys.length ? 0 : 1, cursorX,
       }), key => keys.push(key));
       await vi.runAllTimersAsync();
       expect(await sent).toBe(cursorX === 9);

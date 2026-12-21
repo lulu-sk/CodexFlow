@@ -52,12 +52,14 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
     return -1;
   }
   if (provider !== "gemini") return cursor;
-  // 退出后旧输入框仍在滚动区。失焦只允许光标落在空行或模型栏上。
-  if (lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) return -1;
-  for (let i = lines.length - 1; i >= 2; i--) {
-    if (/^\s*─{5,}\s*$/.test(lines[i]) && /^\s*─{5,}\s*$/.test(lines[i - 2]) && /^\s*[>*]/.test(lines[i - 1])
+  // 点菜单失焦后，候选列表可能把光标推到状态栏的值行。必须紧跟原生表头，不能误认退出后的 shell。
+  const onFooter = /\bsandbox\s+\/model\b/.test(lines[cursor - 1] ?? "")
+    && /\s{2,}(?:auto|gemini-[\w.-]+)(?:\s|$)/i.test(lines[cursor]) && !lines.slice(cursor + 1).some(line => line.trim());
+  if (!onFooter && lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) return -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (i >= 2 && /^\s*─{5,}\s*$/.test(lines[i]) && /^\s*─{5,}\s*$/.test(lines[i - 2]) && /^\s*[>*]/.test(lines[i - 1])
       && lines.slice(i + 1).some(line => line.includes("/model"))) return i - 1;
-    if (/^\s*▀{5}/.test(snapshot.lines[i])) return /^\s*▄{5}/.test(snapshot.lines[i - 2]) ? i - 1 : -1;
+    if (/^\s*▀{5}/.test(lines[i])) return i >= 2 && /^\s*▄{5}/.test(lines[i - 2]) ? i - 1 : -1;
     // WSL 无真彩时边框是空行，仍需核对快捷键和单行输入框。
     if (/^\s*(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(snapshot.lines[i]))
       return !snapshot.lines[i + 1]?.trim() && !snapshot.lines[i + 3]?.trim() && /^\s*[>*]/.test(snapshot.lines[i + 2]) ? i + 2 : -1;
@@ -69,11 +71,13 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
 export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
   const row = inputRow(screen, provider);
   if (row < 0 || !screen.lines[row]) return false;
-  let line = screen.lines[row];
-  // 光标仍在提示符后时，自动模式说明是占位符，并非已输入的文字。
-  if (provider === "antigravity" && screen.cursorX === 2 && /^> (?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Plan mode: research & plan only) \(shift\+tab to cycle\)\s*$/.test(line)) line = ">";
+  const line = screen.lines[row];
+  // 只有光标仍在提示符后时，模式说明才是占位符。
+  if (provider === "antigravity" && screen.cursorX !== 2 && line.trim() !== ">") return false;
   if (provider === "gemini" && row !== screen.cursorAbsY - screen.startAbsY && /^\s*[>*]/.test(screen.lines[screen.cursorAbsY - screen.startAbsY])) return false;
-  if (provider === "antigravity" && !screen.lines.slice(row + 1).some(text => text.includes("? for shortcuts"))) return false;
+  if (provider === "antigravity" && (!/^\s*─{5,}\s*$/.test(screen.lines[row - 1] ?? "")
+    || !/^\s*─{5,}\s*$/.test(screen.lines[row + 1] ?? "")
+    || !screen.lines[row + 2]?.trimStart().startsWith("? for shortcuts"))) return false;
   if (provider === "codex" && /^\s*[>❯]\s*$/.test(line) && !readCodexStatus(screen.lines.slice(row + 1).join("\n"))) return false;
   return modelPromptReady(line, screen.lines.slice(Math.max(0, row - 4)).join("\n"), provider, duringTurn);
 }
@@ -118,11 +122,19 @@ export async function sendNativeModelCommand(
   if (command === "/plan" && !toggleFrom) return false;
   if (!session && !/^\/(?:model|effort)(?: [a-zA-Z0-9_.:/+-]+){0,2}(?: --(?:reasoning|speed)=[a-z]+)?$/.test(command)) return false;
   // undefined 表示正在解析输出，null 表示已离开可操作的会话。
+  /** 目录可能先于引擎启动。只等空白光标下的首屏，出现输入行或确认页后立即按正常规则核验。 */
+  function waitingForPrompt(screen: Screen | null | undefined) {
+    if (!screen || session || (provider !== "gemini" && provider !== "antigravity")) return screen === undefined;
+    // PowerShell 启动脚本换行后也可能以 * 或 > 开头，用原生输入框和页脚判断是否已经启动。
+    if (provider === "gemini" && inputRow(screen, provider) >= 0) return false;
+    return !screen.lines[screen.cursorAbsY - screen.startAbsY]?.trim()
+      && !screen.lines.some(line => /\? for shortcuts|enter (?:to )?(?:confirm|select)|do you trust/i.test(line));
+  }
   let start = read();
-  if (start === undefined) {
+  if (waitingForPrompt(start)) {
     for await (const _ of modelResponseChecks()) {
       start = read();
-      if (start !== undefined) break;
+      if (!waitingForPrompt(start)) break;
     }
   }
   if (!start) return false;
@@ -202,7 +214,7 @@ export async function sendNativeModelCommand(
   let steps = 0;
   /** 根据菜单当前圆点的位置移动，避免假设每个模型的默认档位相同。 */
   function selected(_: string, lines: string[]) {
-    if (!lines.some(l => l.startsWith("> ") && l.slice(2).replace(/ \(current.*\)$/, "") === model.name)
+    if (!lines.some(l => l.startsWith("> ") && l.slice(2).replace(/\s+\(current.*\)$/, "") === model.name)
       || !lines.some(l => l.includes("enter Select"))) return false;
     if (!choice.effort) return true;
     const index = lines.findIndex(l => l.startsWith("Effort ") && l.includes("◉"));

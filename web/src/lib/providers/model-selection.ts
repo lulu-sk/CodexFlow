@@ -78,6 +78,14 @@ export function readCodexStatus(screen: string): ModelStatus | undefined {
   return { id: match[1].toLowerCase(), effort: match[2].toLowerCase(), speed: tier === "fast" || tier === "ultrafast" ? tier : "standard" };
 }
 
+/** 企业目录把档位写在固定型号名里，只有带变体的目录才能把档位单独切换。 */
+function agyChoice(models: AgentModel[], name: string, effort?: string) {
+  const label = effort ? name + " (" + effort + ")" : name;
+  const matches = models.filter(m => m.name.toLowerCase() === label.toLowerCase()
+    || ((m.id === name || m.name === name) && (!effort || m.efforts.includes(effort))));
+  if (matches.length === 1) return chooseModel(matches[0], effort);
+}
+
 /** 用引擎状态栏和确认消息识别会话，不能用刚发出的命令证明切换成功。 */
 export function readModelStatus(provider: BuiltInAgentProviderId, screen: string, models: AgentModel[], previous?: ModelStatus, receipt?: ModelReceipt, resumed = false): ModelStatus | undefined {
   // 各引擎可能返回编号、显示名或带档位的变体，只接受本终端目录里能唯一匹配的结果。
@@ -86,6 +94,7 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
     const { model: id, effort, speed } = receipt;
     if (provider === "codex" && id && validId.test(id) && effort)
       return { id: id.toLowerCase(), effort, speed: speed ?? previous?.speed };
+    if (provider === "antigravity" && id) return agyChoice(models, id, effort);
     const matches = models.filter(m => id ? m.id === id || m.name === id || m.targetId === id
       : provider === "antigravity" && effort && Object.values(m.variants ?? {}).includes(previous?.id ?? ""));
     if (matches.length !== 1 || (effort && !matches[0].efforts.includes(effort))) return;
@@ -160,9 +169,19 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
     if (/^gemini-/i.test(name) && validId.test(name)) return { id: name };
     return;
   }
-  const match = provider === "grok"
-    ? /╰─+\s+(.+?)(?: \(([a-z]+)\))?(?: · [^\n]+?)?\s+─+╯/i.exec(tail)
-    : /(?:shortcuts|cancel|^)\s+(.+?)\s+·\s+([a-z]+)\s*$/im.exec(tail);
+  if (provider === "antigravity") {
+    // 从底部找最近的状态栏，先去掉快捷键提示，避免把行首缩进当作分隔符。
+    for (const line of lines.slice(-6).reverse()) {
+      const footer = line.replace(/^.*\b(?:shortcuts|cancel)\s+/i, "").trim();
+      const value = footer.replace(/^(?:auto|plan|accept-edits) +· +/i, "");
+      if (value.startsWith("Orchestrator · ")) return agyChoice(models, "Orchestrator");
+      const match = /^(.+?) +(?:\(([a-z]+)\)|· +([a-z]+))$/i.exec(value);
+      if (match) return agyChoice(models, match[1], (match[2] ?? match[3]).toLowerCase());
+      if (value && (value !== footer || /\? for shortcuts/.test(line))) return agyChoice(models, value);
+    }
+    return;
+  }
+  const match = /[╰└]─+\s+(.+?)(?: \(([a-z]+)\))?(?: · [^\n]+?)?\s+─+[╯┘]/i.exec(tail);
   if (!match) return;
   const model = models.find(m => m.name === match[1].trim() || m.id === match[1].trim());
   if (model) return chooseModel(model, match[2]?.toLowerCase());
@@ -177,7 +196,8 @@ export function modelPromptReady(line: string, screen: string, provider: BuiltIn
   if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /[╰└]─+ .+ ─+[╯┘]/.test(screen);
   if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
     && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
-  if (provider === "antigravity") return /^\s*>\s*$/.test(line) && /\? for shortcuts/.test(screen);
+  if (provider === "antigravity") return /^\s*>(?: +(?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Plan mode: research & plan only) \(shift\+tab to cycle\))?\s*$/.test(line)
+    && /\? for shortcuts/.test(screen);
   if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen)
     || /^\s*>\s*$/.test(line) && /^ *─{5,} *\n *>\s*\n *─{5,} *\n[^\n]*(?:\? for shortcuts|shift\+tab to cycle)/m.test(screen);
   // Codex 在 Ultra 档位使用双箭头 »，其余档位使用 ›。

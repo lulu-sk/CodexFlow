@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { canRestoreModel, chooseModel, modelCommand, modelLaunchCommand, modelPromptReady, readCodexStatus, readModelStatus } from "./model-selection";
-import { sendNativeModelCommand } from "./model-terminal";
+import { agentPromptReady, sendNativeModelCommand } from "./model-terminal";
 
 it("模型或档位失效时不展示一键返回，变体按完整编号验证", () => {
   const model = { id: "test", name: "Test", efforts: ["low", "high"] };
@@ -43,12 +43,16 @@ it("按引擎识别状态，忽略历史里的指令和草稿", () => {
   expect(readModelStatus("claude", "❯ /model sonnet", [model])).toBeUndefined();
   expect(readModelStatus("grok", "╰──── Grok 4.5 (low) ─╯", [{ ...model, id: "grok", name: "Grok 4.5" }])).toEqual({ id: "grok", effort: "low" });
   expect(readModelStatus("grok", "╰──── Grok 4.5 (low) · auto-review ─╯", [{ ...model, id: "grok", name: "Grok 4.5" }])).toEqual({ id: "grok", effort: "low" });
+  expect(readModelStatus("grok", "└──── Grok 4.6 (high) · auto-review ─┘", [{ ...model, id: "grok", name: "Grok 4.6" }])).toEqual({ id: "grok", effort: "high" });
   expect(readModelStatus("claude", "▝▜██▀  Opus 5.5 · API Usage Billing\n◐ low · /effort", [
     { ...model, id: "default", name: "Default", resolvedModel: "claude-opus-5-5" },
   ])).toEqual({ id: "default", displayName: "Opus", effort: "low", inferred: true });
-  expect(readModelStatus("antigravity", "? for shortcuts   Gemini 4 Neon · high", [
-    { ...model, name: "Gemini 4 Neon", variants: { high: "neon-high" } },
-  ])).toEqual({ id: "neon-high", effort: "high" });
+  const agy = [{ ...model, name: "Gemini 4 Neon", variants: { high: "neon-high" } }];
+  for (const prefix of ["? for shortcuts   ", "  ? for shortcuts   ", "  esc to cancel   ", "   "])
+    for (const footer of ["Gemini 4 Neon · high", "auto · Gemini 4 Neon (High)"])
+      expect(readModelStatus("antigravity", "⎿ Model set to Gemini 4 Carbon (Medium)\n>\n" + prefix + footer + "\nproject", agy))
+        .toEqual({ id: "neon-high", effort: "high" });
+  expect(readModelStatus("antigravity", "  ⎿ Model set to Gemini 4 Neon (High)\n> /model", agy)).toBeUndefined();
   expect(readModelStatus("gemini", "sandbox /model\nno sandbox   Auto\n\n", [{ ...model, id: "auto", name: "Auto" }])).toEqual({ id: "auto" });
   expect(modelPromptReady("│ > draft │", "╰──── Grok 4.5 (low) ─╯", "grok")).toBe(false);
   expect(modelPromptReady("> draft", "? for shortcuts", "antigravity")).toBe(false);
@@ -93,6 +97,37 @@ it("按回执精确匹配当前引擎的模型和变体，拒绝歧义、未知�
   expect(readModelStatus("gemini", "", [model], undefined, { provider: "gemini", at: 3, model: "demo" })).toEqual({ id: "demo" });
 });
 
+it("Agy 企业目录按完整名称区分固定档位和编排模式，不把规划模型当成当前项", () => {
+  const models = ["Demo (Medium)", "Demo (High)", "Orchestrator"].map((name, i) => ({ id: String(i), name, efforts: [] }));
+  const receipt = { provider: "antigravity", at: 1, model: "Demo", effort: "medium" } as const;
+  expect(readModelStatus("antigravity", "", models, undefined, receipt)).toEqual({ id: "0" });
+  expect(readModelStatus("antigravity", "", models, undefined, { ...receipt, effort: "low" })).toBeUndefined();
+  expect(readModelStatus("antigravity", "", [...models, models[0]], undefined, receipt)).toBeUndefined();
+  for (const mode of ["auto", "accept-edits", "plan"]) {
+    const prefix = "? for shortcuts    " + mode + " · ";
+    expect(readModelStatus("antigravity", prefix + "Demo (High)", models)).toEqual({ id: "1" });
+    expect(readModelStatus("antigravity", prefix + "Orchestrator · Demo (High)", models)).toEqual({ id: "2" });
+  }
+});
+
+it("Agy 只允许完整输入框内的原生模式提示，拒绝草稿、审批和多行输入", () => {
+  for (const hint of ["Auto mode: edits & safe commands auto-approved", "Accept-edits mode: file edits auto-approved", "Plan mode: research & plan only"]) {
+    const line = "> " + hint + " (shift+tab to cycle)";
+    const lines = ["──────", line, "──────", "? for shortcuts     auto · Demo (High)"];
+    const screen = { lines, startAbsY: 0, cursorAbsY: 1, cursorX: 2 };
+    expect(agentPromptReady(screen, "antigravity")).toBe(true);
+    expect(agentPromptReady({ ...screen, cursorX: line.length }, "antigravity")).toBe(false);
+    lines[1] += " draft";
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+    lines[1] = line;
+    lines.push("Allow once");
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+    lines.pop();
+    lines.splice(2, 0, "draft");
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+  }
+});
+
 it("宽屏 Gemini 按模型列读值，目录外的当前模型只显示不添加", () => {
   const models = [{ id: "auto", name: "Auto", efforts: [] }];
   const header = " workspace  sandbox  /model  context  memory\n";
@@ -100,6 +135,36 @@ it("宽屏 Gemini 按模型列读值，目录外的当前模型只显示不添�
   expect(readModelStatus("gemini", header + " demo  no sandbox  gemini-4-argon  0% used  200 MB", models)).toEqual({ id: "gemini-4-argon" });
   expect(models).toHaveLength(1);
   expect(modelPromptReady("* draft", "YOLO Ctrl+Y\n" + header, "gemini")).toBe(false);
+});
+
+it("Gemini 点菜单失焦后光标落在模型值行，长候选和无彩色边框也能完成整次提交", async () => {
+  vi.useFakeTimers();
+  try {
+    const keys: string[] = [];
+    const id = "gemini-2.5-pro";
+    const command = "/model set " + id;
+    const draft = "Type your message or @path/to/file";
+    let starting = true;
+    /** 光标在最后一行，候选展开时输入行会向上移动。 */
+    function read() {
+      if (starting) return { lines: ["PS > & { ...", "*) ... } --yolo", ""], startAbsY: 0, cursorAbsY: 2 };
+      const input = [draft, "/model set ", command, command, draft][keys.length];
+      const suggestions = keys.length === 1 ? [...Array(8).fill("gemini-demo"), "▼", "(1/20)"] : keys.length === 2 ? [id] : [];
+      const lines = ["YOLO Ctrl+Y", "", "* " + input, "", ...suggestions,
+        "workspace  branch  sandbox  /model  context  memory", "project  main  no sandbox  gemini-3-flash-preview  0% used  100 MB"];
+      return { lines, startAbsY: 0, cursorAbsY: lines.length - 1 };
+    }
+    const sent = sendNativeModelCommand("gemini", command, read, key => keys.push(key));
+    await vi.advanceTimersByTimeAsync(400);
+    expect(keys).toEqual([]);
+    starting = false;
+    await vi.runAllTimersAsync();
+    expect(await sent).toBe(true);
+    expect(keys).toEqual(["/model set ", id, "\t", "\r"]);
+    const screen = read();
+    screen.lines[screen.cursorAbsY] = "PS  >";
+    expect(agentPromptReady(screen, "gemini")).toBe(false);
+  } finally { vi.useRealTimers(); }
 });
 
 it.each([">", "*"])("Gemini 输入符 %s 失焦后只在补全确认后提交，中途切走不再回车", async prefix => {
@@ -125,14 +190,15 @@ it.each([">", "*"])("Gemini 输入符 %s 失焦后只在补全确认后提交，
 it("Grok 切回标签后光标留在页脚，只能提交完整单行框里回显的命令", async () => {
   vi.useFakeTimers();
   try {
-    for (const mode of ["ready", "draft", "multiline", "left"]) {
+    for (const mode of ["ready", "draft", "multiline", "left"]) for (const square of [false, true]) {
       const keys: string[] = [];
       const command = "/model demo high";
       /** 模拟切回后光标落在项目路径下方，用户编辑或切走时中止。 */
       const read = () => {
         if (mode === "left" && keys.length) return null;
         const value = mode === "draft" ? "draft" : keys.length === 1 ? command : "";
-        const lines = ["╭──────────╮", "│ ❯ " + value + " │", "╰── Demo (low) ──╯", "Ctrl+x:shortcuts", "project", ""];
+        const lines = [square ? "┌──────────┐" : "╭──────────╮", "│ ❯ " + value + " │",
+          square ? "└── Demo (low) ──┘" : "╰── Demo (low) ──╯", "Ctrl+x:shortcuts", "project", ""];
         if (mode === "multiline") lines.splice(2, 0, "│ draft │");
         return { lines, startAbsY: 0, cursorAbsY: lines.length - 1 };
       };

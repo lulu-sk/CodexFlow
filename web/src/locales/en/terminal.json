@@ -2,6 +2,7 @@
   "modelPicker": {
     "native": "Select a model in the terminal",
     "title": "Choose model",
+    "loading": "Loading models…",
     "effort": "Reasoning effort",
     "refresh": "Refresh models",
     "reset": "Clear project default",
