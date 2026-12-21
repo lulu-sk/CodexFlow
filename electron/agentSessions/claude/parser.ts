@@ -12,7 +12,7 @@ import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/pa
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
 import { claudeAgentParent } from "../shared/relations";
 import { HistoryQuestions } from "../shared/questions";
-import { normalizeClaudeHistoryRecord, splitClaudeUserContext } from "./user-context";
+import { claudeSkillInput, normalizeClaudeHistoryRecord, splitClaudeUserContext } from "./user-context";
 import type { HistoryLineLocation } from "../../historyLineReader";
 
 export type ClaudeParseOptions = {
@@ -138,6 +138,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
       let lineCount = 0;
       let done = false;
       let skippingLongLine = false;
+      let pendingCommand: unknown;
       let stream: fs.ReadStream | undefined;
 
       /** 停止读取；索引入口需继续等待来源版本核对。 */
@@ -151,6 +152,8 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
       /** 复用完整详情的分类，索引入口同时保留图片所在记录的位置。 */
       const handleLine = (line: string, location?: HistoryLineLocation) => {
         if (done) return;
+        const previous = pendingCommand;
+        pendingCommand = undefined;
         if (lineCount >= maxLines) { skippedLines++; finish(); return; }
         if (location?.oversized) { lineCount++; skippedLines++; return; }
         const trimmed = line.trim();
@@ -169,6 +172,12 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         }
 
         if (!obj) return;
+        // 只有技能命令的首轮也需要预览，否则索引会按仅含助手输出过滤掉整个会话。
+        if (!preview) {
+          // 已确认的斜杠命令不能再按文件路径清洗。
+          if (previous) preview = claudeSkillInput(previous, obj)?.split(/\r?\n/, 1)[0].trim();
+          if (obj.type === "user" && obj.rowSource === "local" && !obj.isMeta) pendingCommand = obj;
+        }
         if (location) {
           // 只缓存重放所需字段，避免复制工具结果的冗余原文、系统快照和调用统计。
           const { type, uuid, timestamp, ts, time, cwd, project, workingDirectory, working_dir, sessionId, session_id, session,

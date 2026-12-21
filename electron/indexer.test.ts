@@ -320,6 +320,40 @@ describe("electron/indexer Antigravity 历史日期", () => {
 });
 
 describe("electron/indexer Codex preview", () => {
+  it("Codex 首轮选择技能后，长输出也只关联提交原文的标签", async () => {
+    const cwd = "/workspace/project";
+    const now = Date.now() - 1000;
+    const timestamp = new Date(now + 10).toISOString();
+    const prompt = "$sample 请处理\n保留原文";
+    const instructions = "<skill>示例说明</skill>";
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "session", cwd } },
+      { type: "response_item", timestamp, payload: { type: "message", role: "user", content: [{ type: "input_text", text: prompt }] } },
+      { type: "event_msg", timestamp, payload: { type: "item_completed", thread_id: "session", turn_id: "turn",
+        item: { type: "UserMessage", content: [{ type: "text", text: prompt }, { type: "skill", name: "sample" }] } } },
+      { type: "response_item", timestamp, payload: { type: "message", role: "user", content: [{ type: "input_text", text: instructions }],
+        internal_chat_message_metadata_passthrough: { content_item_kinds: ["skills.selected_skill_instructions"] } } },
+      { type: "event_msg", timestamp, payload: { type: "tool_output", output: "x".repeat(160 * 1024) } },
+    ]);
+    const send = vi.fn();
+    const ledger = new SessionOwnership(send);
+    ledger.open("one", "a", "codex", [cwd], 1);
+    ledger.open("two", "b", "codex", [cwd], 2);
+    ledger.action(1, "one", "start", now, prompt);
+    ledger.action(2, "two", "start", now, instructions);
+    const observe = vi.spyOn(ledger, "observe");
+    const previous = sessionEvents.ownership;
+    sessionEvents.ownership = ledger;
+    try {
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+      await observe.mock.results.at(-1)?.value;
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ tabId: "a", binding: "session" }));
+    } finally {
+      sessionEvents.ownership = previous;
+    }
+  });
+
   it("Codex 文件时间停在首轮时仍能核对追加输入，工具输出不重复读取或改变列表时间", async () => {
     const now = Date.now() - 1000;
     const modified = new Date(now - 300_000);
