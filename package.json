@@ -17,6 +17,9 @@
   "codexflowUpdateProtocol": 1,
   "type": "commonjs",
   "scripts": {
+    "build:recorder": "node scripts/build-recorder.cjs",
+    "test:recorder": "electron scripts/recorder/e2e.cjs",
+    "test:hdr": "call scripts\\hdr\\verify.cmd && electron scripts/hdr/e2e.cjs",
     "native:electron": "cross-env npm_config_napi_build_version=8 electron-builder install-app-deps",
     "native:node": "node -e \"require('better-sqlite3')(':memory:').close()\"",
     "postinstall": "patch-package && npm run build:electron && npm run native:electron",
@@ -82,6 +85,7 @@
     "jsdom": "^27.0.0",
     "jsqr": "1.4.0",
     "lucide-react": "^0.453.0",
+    "mediabunny": "1.66.8",
     "monaco-editor": "^0.55.1",
     "patch-package": "^8.0.1",
     "postcss": "^8.4.35",
@@ -145,6 +149,8 @@
       "dist/electron/cfctl.exe.{cjs,json}",
       "dist/electron/aiControl/client.js.{cjs,json}",
       "dist/electron/desktop-capture.exe",
+      "dist/electron/hdr/**",
+      "dist/electron/recorder.exe",
       "node_modules/node-pty/build/Release/**",
       "node_modules/node-pty/prebuilds/**",
       "node_modules/better-sqlite3/build/Release/**",
@@ -154,6 +160,10 @@
       "node_modules/zstd-napi/build/Release/**"
     ],
     "extraResources": [
+      {
+        "from": "node_modules/mediabunny/LICENSE",
+        "to": "licenses/mediabunny-MPL-2.0.txt"
+      },
       {
         "from": "build/icon.ico",
         "to": "icon.ico"

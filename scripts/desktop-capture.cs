@@ -134,6 +134,7 @@ internal static class DesktopCapture {
       if (args.Length == 1 && args[0] == "applications") { ListApplications(); return 0; }
       if (args.Length == 1 && args[0] == "ocr") return DesktopOcr.Run();
       SetThreadDpiAwarenessContext(new IntPtr(-4));
+      if (args.Length == 1 && args[0] == "hdr") return DesktopHdr.Available() ? 0 : 1;
       // 混合缩放跨屏时 Electron 会再次换算尺寸。窗口换屏后再按物理像素定位。
       if (args.Length == 3 && args[0] == "pin") {
         var pin = new IntPtr(long.Parse(args[1]));
@@ -160,6 +161,8 @@ internal static class DesktopCapture {
       }
       // 预热时只初始化系统组件，收到请求后才读取窗口和像素。
       bool streaming = args.Length == 3 && args[0] == "wait";
+      int tone = -1;
+      bool keep = false;
       if (streaming) {
         // 指令已在管道中时立即取帧，空闲等待时才提前加载显示器组件。
         int available;
@@ -173,6 +176,11 @@ internal static class DesktopCapture {
         var request = Console.ReadLine();
         if (request == null) return 0;
         args = request.Split(' ');
+        if (args.Length == 3) {
+          tone = int.Parse(args[2]);
+          if (tone < 0 || tone > 2) return 2;
+          Array.Resize(ref args, 2);
+        }
         if (args.Length != 2 || long.Parse(args[1]) != pending.ToInt64()) return 2;
       }
       var area = SystemInformation.VirtualScreen;
@@ -192,7 +200,6 @@ internal static class DesktopCapture {
         listing = new System.Threading.Thread(() => {
           SetThreadDpiAwarenessContext(new IntPtr(-4));
           regions = Regions(area, window, out front);
-          try { screens = Screen.AllScreens; } catch { /* 主线程读回后重试。 */ }
         });
         listing.Start();
         // 换屏时系统可能按新缩放再次改写窗口大小。正常预热命中时只读一次位置。
@@ -220,6 +227,11 @@ internal static class DesktopCapture {
           // 先发尺寸，编辑器可在系统读回期间分配画布。
           WriteRect(output, area);
           output.Flush();
+          int[] tokens = null;
+          if (streaming && tone >= 0 && DesktopHdr.Available()) {
+            screens = Screen.AllScreens;
+            tokens = Array.ConvertAll(screens, s => DesktopHdr.Begin(s,area,tone));
+          }
           if (old == IntPtr.Zero || data == IntPtr.Zero ||
               !BitBlt(dc, 0, 0, area.Width, area.Height, screenDC, area.X, area.Y, 0x00CC0020) || !GdiFlush()) return 7;
           if (listing != null) listing.Join();
@@ -229,21 +241,29 @@ internal static class DesktopCapture {
           if (screens.Length == 0) return 2;
           output.Write(screens.Length);
           output.Write(front);
-          foreach (var screen in screens) WriteRect(output, screen.Bounds);
+          for (int i = 0; i < screens.Length; i++) {
+            var b = screens[i].Bounds;
+            // 区分真 HDR 帧与捕获失败的屏幕，不污染原来的坐标和历史格式。
+            int status = tokens == null ? 0 : tokens[i];
+            if (status > 0) status = DesktopHdr.MapHDR(status,area.Width,data);
+            if (status == 1) { b.Width = -b.Width; keep = true; }
+            if (status == -1) b.Height = -b.Height;
+            WriteRect(output, b);
+          }
           foreach (var rect in regions) WriteRect(output, rect);
           output.Flush();
           if (streaming) {
             WriteDesktop(output, data, area.Width * area.Height);
             // 零长度游程表示画面已齐，主进程无需等待系统释放图形资源。
             output.Write(0);
-            return 0;
-          }
-          var pipe = GetStdHandle(-11);
-          int length = area.Width * area.Height * 4;
-          for (int offset = 0; offset < length;) {
-            int written;
-            if (!WriteFile(pipe, IntPtr.Add(data, offset), Math.Min(1048576, length-offset), out written, IntPtr.Zero) || written <= 0) return 7;
-            offset += written;
+          } else {
+            var pipe = GetStdHandle(-11);
+            int length = area.Width * area.Height * 4;
+            for (int offset = 0; offset < length;) {
+              int written;
+              if (!WriteFile(pipe, IntPtr.Add(data, offset), Math.Min(1048576, length-offset), out written, IntPtr.Zero) || written <= 0) return 7;
+              offset += written;
+            }
           }
         }
       } finally {
@@ -252,6 +272,7 @@ internal static class DesktopCapture {
         DeleteDC(dc);
         ReleaseDC(IntPtr.Zero, screenDC);
       }
+      if (keep) DesktopHdr.Serve();
       return 0;
     } catch { return 1; }
   }
