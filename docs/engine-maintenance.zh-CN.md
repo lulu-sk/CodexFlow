@@ -27,7 +27,7 @@
 
 **只做联动验证**　定时发送、项目默认模型、跨窗口移交、自动提交、收藏和缓存，随它们依赖的输入或信号变化再[按影响复查](#按影响复查)。布局、图标、截图、翻译、反馈、版本发布及通用 Git（版本管理）操作不列入引擎清单。
 
-**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
+**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
 
 ### 五个引擎的启动和完成信号
 
@@ -62,7 +62,7 @@
 | [通01 找到正确的引擎](../electron/runtimeEnv.ts) | 环境 | 新建和恢复时，核对本机和指定 WSL（Linux 子系统）实际找到的程序。在安装卡片中[切换或刷新发行版](../web/src/features/engine-install/use-engine-install.ts#L118)只读注册表，主动检测、安装或新建时才访问所选发行版。检测失败不能当作未安装，新建时沿用原启动流程，发行版消失时重新选择。 | 2026-12-20 `91d65ba` |
 | [通02 免确认模式](../electron/providers/yolo-presets.ts) | 命令 | 检查 YOLO（跳过权限确认）预设和关闭后的命令。Codex、Gemini、Grok 用 `--yolo`，Claude、Antigravity 用 `--dangerously-skip-permissions`。关闭后不应再带免确认参数。 | 2026-12-02 `5379f23` |
 | [通03 全局规则与配置](../electron/providers/engineRules.ts) | 格式 | Codex 与 Grok 用 `AGENTS.md`、`config.toml`。Claude 用 `CLAUDE.md`、`settings.json`。Gemini 与 Antigravity 共用 `GEMINI.md`，配置分别在 `settings.json` 和 `antigravity-cli/settings.json`。改名时同步检查[规则补建](../web/src/features/settings/engine-files.tsx)及[工作树复制](../electron/git/worktreePostSetup.ts#L433)。 | 2026-12-14 `5bfce01` |
-| [通04 带任务新建工作树](../web/src/app/app-shared.tsx#L1372) | 命令 | Codex 加 `--` 分隔，Claude 和 Grok 用位置参数，Gemini 和 Antigravity 进交互模式 `-i`。验证中文、引号、短横线开头和多行。CMD（命令提示符）会把换行压成空格。 | 2026-07-25 `6786db6` |
+| [通04 带任务新建工作树](../web/src/app/app-shared.tsx#L1372) | 命令 | Codex 加 `--` 分隔，Claude 和 Grok 用位置参数，Gemini 和 Antigravity 进交互模式 `-i`。验证中文、引号、短横线开头和多行。核对[图文首轮](../web/src/App.tsx#L12513)登记的正文与实际发送内容一致，尤其是 CMD（命令提示符）启动参数中的换行会变成空格。空白启动不登记输入。 | 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964) |
 | [通17 安装与复检](../electron/providers/installPlan.ts) | 环境 | 核对五个引擎的安装来源、命令和依赖。在 WSL 安装 Codex 要求 WSL 2，安装 Gemini 需要 Node.js 20 及以上和 npm（包管理器）。[安装后在原目标复检](../electron/providers/install.ts#L241)，重试跳过已装项。安装期间切换终端或发行版，完成后应保留新选择。 | 2026-12-20 `91d65ba` |
 
 ### 模型选择和消息发送
@@ -143,7 +143,7 @@
 | [C20 快速列表与状态库](../electron/codexStateSnapshot.ts) | 格式 | 检查 `sessions` 的年月日目录、`rollout` 文件名，以及本地数据库 `threads` 表的路径、目录、标题和首句话。旧库或列缺失时核对磁盘补查，不能混用账号根与历史根。 | 2026-12-02 `a4a4a12` |
 | [C21 续写、回退与压缩记录](../electron/codexRollout.ts) | 格式 | 区分会话号和文件号。检查 `history_base` 的原文字节与记录序号、跨 `archived_sessions` 拼接、[`.jsonl` 与 `.jsonl.zst` 共存](../electron/codexHistoryStorage.ts#L19)、损坏和截断。同一会话只出现一次，旧分支依赖仍可读。 | 2026-10-18 `0d91dd4` |
 | [C22 预览和自动标题](../electron/agentSessions/titles.ts#L35) | 格式 | 标签从 `session_index.jsonl` 取 `thread_name`。历史还要识别[改名事件](../electron/history.ts#L411)、首条实际输入、目标描述，过滤规则文件、环境说明和文件引用前缀。 | 2026-12-02 `3537bc9` |
-| [C23 对话、工具和问答](../electron/history.ts#L2399) | 格式 | 核对 `event_msg.user_message` 与 `response_item` 的用户输入去重、思考、工具和压缩标志。[绑定本轮](../electron/historyTurnInput.ts#L33)还读 `item_completed` 的 `UserMessage`。检查 `request_user_input` 及异步变种的提问、回答和取消。 | 2026-12-13 `1b50400` |
+| [C23 对话、工具和问答](../electron/history.ts#L2399) | 格式 | 核对 `event_msg.user_message` 与 `response_item` 的用户输入去重、思考、工具和压缩标志。[绑定本轮](../electron/historyTurnInput.ts#L10)还读 `item_completed` 的 `UserMessage`。文件修改时间停在首轮、工具输出超过 128 KiB 时，检查[索引](../electron/indexer.ts#L1058)能否用带轮次号的完整输入关联正确标签，并保留列表排序。检查 `request_user_input` 及异步变种的提问、回答和取消。 | 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964) |
 | [C24 历史图片配对](../electron/history.ts#L2340) | 格式 | 检查 `local_images`、`images` 和 `view_image`（查看图片）结果的调用号、文件名和嵌入图。多图顺序、同名文件及本地图删除后仍要对应正确。 | 2026-12-02 `36289be` |
 | [C25 每轮文件改动和撤销](../electron/history/revertTurnDiff.ts) | 格式 | [同轮差异](../electron/history.ts#L2051)依次优先 `turn_diff`、`FileChange`、`apply_patch`，核对重命名、增删、重复补丁及文件后续变化。只有完整且目标仍匹配的差异才允许撤销或重做。 | 2026-10-18 `d815c06` |
 | [C26 大图和超长工具输出](../electron/history-detail/store.ts) | 格式 | 单条记录变大或字段内嵌方式改变时，检查前后消息仍能打开，正文搜索能标明缺失部分。读到一半和确实没有消息要分开处理。 | 2026-12-20 `e819ec5` |
@@ -224,7 +224,7 @@
 | [A10 新版正文与父子关系](../electron/agentSessions/antigravity/transcript.ts) | 格式 | 检查 `brain/编号/.system_generated/logs/transcript_full.jsonl`。同一步取最后记录，提取 `USER_REQUEST`，按调用号配对问答，核对 `parent_conversation_id` 与 `parent_cascade_id`。 | 2026-12-13 `1b50400` |
 | [A11 摘要、活动时间与开发工具记录](../electron/agentSessions/antigravity/transcript.ts#L159) | 格式 | 核对 `conversation_summaries.db` 里的 `last_modified_time`、`workspace_uris`、标题和摘要。开发工具仅存加密记录时只能显示可读摘要，不能据此推定已有正文或支持标签自动改名。 | 2026-12-10 `42e8edb` |
 | [A12 计时与完成正文](../electron/antigravity/notifications.ts) | 升级 | 核对 `.gemini/config/hooks.json`。`rootConversationId` 排除子任务，`PreInvocation` 只计主会话首调。`Stop` 看 `terminationReason` 和 `error`，区分取消、失败和成功。缺正文只尝试不超过 4 MiB 的本机会话库，跳过网络路径，新版逐行记录只触发历史刷新。 | 2026-12-13 `ed9ecce` |
-| [A13 归属与协作](../electron/historyTurnInput.ts#L73) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
+| [A13 归属与协作](../electron/historyTurnInput.ts#L87) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
 | [A14 整组历史删除](../electron/antigravity/deleteConversation.ts#L84) | 格式 | 复核 `brain/编号`、会话库、辅助文件和摘要、全文索引行。拒绝删除开发工具记录及占用中的会话。**回收站失败会直接删除**，用副本验证新增附件和失败后的残留。 | 2026-12-13 `60d18c3` |
 
 ## Grok Build
