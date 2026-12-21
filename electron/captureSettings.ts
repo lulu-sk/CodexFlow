@@ -2,8 +2,14 @@ export const groups = ["projects", "tabs", "terminal", "history", "input"] as co
 export const MAX_HISTORY = 99999;
 export const historyKinds = ["screens", "areas", "pins", "openPins"] as const;
 export type HistoryKind = typeof historyKinds[number];
+export const hdrOptions = {
+  hdrMode: ["auto", "always", "sdr"],
+  hdrFormat: ["jpg", "jxl", "avif"],
+  hdrTone: ["auto", "standard", "cinema"],
+} as const;
+export type HdrSettings = { [K in keyof typeof hdrOptions]: typeof hdrOptions[K][number] };
 export type Group = typeof groups[number];
-export type CaptureSettings = {
+export type CaptureSettings = HdrSettings & {
   shortcuts: { insert: string | null; feedback: string | null; pin: string | null; restore?: string | null };
   /** 两个场景各自默认遮挡哪些区域。 */
   mask: { feedback: Group[]; input: Group[] };
@@ -24,6 +30,7 @@ export type CaptureSettings = {
 
 
 export const DEFAULT_CAPTURE: CaptureSettings = {
+  hdrMode: "auto", hdrFormat: "jpg", hdrTone: "auto",
   shortcuts: { insert: null, feedback: null, pin: null, restore: "Ctrl+3" },
   mask: { feedback: ["projects", "tabs", "terminal", "history", "input"], input: [] },
   resolution: "native",
@@ -64,6 +71,9 @@ export function normalizeCapture(raw?: Partial<CaptureSettings>): CaptureSetting
   const folder = (v: unknown) => typeof v === "string" && !/[\x00-\x1f]/.test(v) ? v : "";
   return {
     shortcuts, mask, saveFolder: folder(raw?.saveFolder), historyFolder: folder(raw?.historyFolder),
+    hdrMode: raw?.hdrMode === "always" || raw?.hdrMode === "sdr" ? raw.hdrMode : "auto",
+    hdrFormat: raw?.hdrFormat === "avif" || raw?.hdrFormat === "jxl" ? raw.hdrFormat : "jpg",
+    hdrTone: raw?.hdrTone === "standard" || raw?.hdrTone === "cinema" ? raw.hdrTone : "auto",
     resolution: raw?.resolution === "ui" ? "ui" : "native",
     doubleClick: raw?.doubleClick === "insert" || raw?.doubleClick === "copy" ? raw.doubleClick : DEFAULT_CAPTURE.doubleClick,
     datedName: raw?.datedName !== false,

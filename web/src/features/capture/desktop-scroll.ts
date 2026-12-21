@@ -41,7 +41,7 @@ export function scrollOffset(before: Uint32Array, after: Uint32Array) {
 export async function desktopScroll(c: Capture, area: Monitor, progress: (h: number, preview: string) => void,
   decision: Promise<boolean>, direction: () => "up" | "down"): Promise<Capture | undefined> {
   const bridge = window.desktopCapture!;
-  const crop = { x: Math.round(c.rect.x), y: Math.round(c.rect.y), w: Math.floor(c.rect.w), h: Math.floor(c.rect.h) };
+  const crop = c.rect;
   if (!bridge.scroll || !intersect(crop, area)) throw Error("crop");
   const parts: ImageBitmap[] = [];
   let last: Uint32Array | undefined;
@@ -54,7 +54,7 @@ export async function desktopScroll(c: Capture, area: Monitor, progress: (h: num
   let finish: boolean | undefined;
   decision.then(accept => { finish = accept; });
   const point = shiftPoint(crop,area,true);
-  await bridge.aperture({ ...crop,x:Math.round(point.x),y:Math.round(point.y) });
+  await bridge.aperture({ ...crop,...point });
   try {
     while (finish === undefined) {
       await new Promise(resolve => setTimeout(resolve, 155));

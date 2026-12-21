@@ -5,6 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { captureName, DEFAULT_CAPTURE, historyKinds } from "../captureSettings";
 import { historyPath, validBox } from "../captureHistory";
+import { hasHdr, type SaveHdr } from "../desktopHdr";
 import { release } from "node:os";
 import { clearOpenPins, desktopHelper, desktopHistory, focusedPinGroup, historyError, isEditor, openDesktop, openPin, prepareDesktop, setDesktopHistory, throughPins, type DesktopLayout } from "../desktop";
 import { registerCaptureShortcuts } from "./captureShortcuts";
@@ -99,7 +100,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
   }
   /** 普通截图和无响应时的独立截图共用图片校验和贴图识别。 */
   function desktop(owner: BrowserWindow, layout: DesktopLayout) {
-    return openDesktop(owner, layout, checkImage, words);
+    return openDesktop(owner, layout, checkImage, words, save);
   }
   const bind = registerCaptureShortcuts(allowed, () => (settings.getSettings().capture ?? DEFAULT_CAPTURE).shortcuts, owner => {
     const { capture = DEFAULT_CAPTURE } = settings.getSettings();
@@ -116,6 +117,22 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     }
   });
   const lastTranslation=recentCapture<TranslationResult>();
+  /** 先确认保存位置再编码。仅桌面截图会话能递交 HDR 编码请求。 */
+  const save = async (
+    sender: Electron.WebContents, format: Parameters<SaveHdr>[1] | "png", encode: () => Promise<Buffer>,
+  ) => {
+    const { capture = DEFAULT_CAPTURE, captureLastSaveFolder } = settings.getSettings();
+    const folder = await saveLocation(capture.saveFolder, captureLastSaveFolder);
+    const name = captureName(capture.datedName).slice(0,-3)+format;
+    const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(sender)!, {
+      defaultPath: join(folder,name), filters: [{ name: format==="jpg" ? "Ultra HDR JPEG" : format.toUpperCase(), extensions: [format] }],
+    });
+    if (result.canceled || !result.filePath) return false;
+    await writeFile(result.filePath,await encode());
+    const savedFolder = dirname(result.filePath);
+    if (savedFolder !== captureLastSaveFolder) settings.updateSettings({ captureLastSaveFolder: savedFolder });
+    return true;
+  };
   const actions = {
     throughPins: (_: Electron.WebContents, restore: unknown) => throughPins(restore === true),
     bind: (sender: Electron.WebContents) => {
@@ -133,6 +150,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
       lastFolder: await saveLocation(settings.getSettings().captureLastSaveFolder),
       attachments: join(app.getPath("userData"), "assets"),
       history: await desktopHistory().info(settings.getSettings().capture).catch(error => { historyError(error); return undefined; }),
+      hdr: await hasHdr(desktopHelper),
     }),
     historyLocation: (_: Electron.WebContents, folder: unknown) => {
       if (typeof folder !== "string" || !isAbsolute(folder)) return {ok:false};
@@ -150,17 +168,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     },
     save: async (sender: Electron.WebContents, bytes: Uint8Array) => {
       const png = checkImage(bytes);
-      const { capture = DEFAULT_CAPTURE, captureLastSaveFolder } = settings.getSettings();
-      const folder = await saveLocation(capture.saveFolder, captureLastSaveFolder);
-      const name = captureName(capture.datedName);
-      const result = await dialog.showSaveDialog(BrowserWindow.fromWebContents(sender)!, {
-        defaultPath: join(folder,name), filters: [{ name: "PNG", extensions: ["png"] }],
-      });
-      if (result.canceled || !result.filePath) return false;
-      await writeFile(result.filePath,png);
-      const savedFolder = dirname(result.filePath);
-      if (savedFolder !== captureLastSaveFolder) settings.updateSettings({ captureLastSaveFolder: savedFolder });
-      return true;
+      return save(sender,"png",async()=>png);
     },
     desktop: async (sender: Electron.WebContents, layout: DesktopLayout) => {
       if (!layout?.full || layout.standalone || !Array.isArray(layout.units) || layout.units.length > 10000) throw Error("layout");

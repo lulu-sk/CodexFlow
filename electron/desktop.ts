@@ -4,7 +4,9 @@ import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { DEFAULT_CAPTURE, groups, type CaptureSettings } from "./captureSettings";
+import { DEFAULT_CAPTURE, groups, hdrOptions, type CaptureSettings } from "./captureSettings";
+import { checkHdr, hdrSession, type SaveHdr } from "./desktopHdr";
+import { pixelBox } from "./captureGeometry";
 
 export type Box = { x: number; y: number; w: number; h: number };
 export type DesktopLayout = {
@@ -16,7 +18,7 @@ export type DesktopLayout = {
   units: Array<{ id: string; box: Box; group: import("./captureSettings").Group; blank?: boolean }>;
   settings: CaptureSettings;
 };
-export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
+export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number; hdr?: boolean; hdrFailed?: boolean })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
 export type DesktopResult = { png: Uint8Array; pin: boolean; feedback?: DesktopLayout["units"]; bounds?: Box; original?: Uint8Array } | null;
 let historySettings = DEFAULT_CAPTURE;
 let store: CaptureHistory | undefined;
@@ -56,7 +58,8 @@ let overlay: BrowserWindow | undefined;
 /** 预热进程只定位自己的空窗，窗口释放时随之关闭。 */
 function prepareGrab(win: BrowserWindow, pin = false) {
   const args = [pin ? "pin" : "wait",String(win.getNativeWindowHandle().readUInt32LE()),String(process.pid)];
-  const child = spawn(desktopHelper,args,{ windowsHide:true, stdio:["pipe","pipe","ignore"] });
+  const child = spawn(desktopHelper,args,{ windowsHide:true, stdio:["pipe","pipe","pipe"] });
+  child.stderr.on("error",()=>child.kill());
   child.on("error",() => child.kill());
   child.stdin.on("error",() => child.kill());
   win.once("closed", () => { if (child.exitCode === null) child.kill(); });
@@ -123,7 +126,12 @@ function parseFrame(stdout: Buffer, total: number): DesktopFrame {
   const front = stdout.readUInt32LE(40);
   const offset = 44 + screens * 16;
   if (area.w <= 0 || area.h <= 0 || total !== offset + count * 16 + area.w * area.h * 4) throw Error("frame");
-  const displays = Array.from({ length: screens }, (_, i) => box(44 + i * 16));
+  const displays = Array.from({ length: screens }, (_, i) => {
+    const b=box(44+i*16);
+    if (b.w<0) return {...b,w:-b.w,hdr:true};
+    if (b.h<0) return {...b,h:-b.h,hdrFailed:true};
+    return b;
+  });
   const regions = Array.from({ length: count }, (_, i) => box(offset + i * 16));
   return { area, owner: box(16), front, displays, regions, pixels: stdout.subarray(offset + count * 16) };
 }
@@ -557,7 +565,7 @@ function feedbackPanels(value: unknown, png: Buffer): DesktopLayout["units"] {
 
 /** 只允许发起截图的窗口接收最终成图；窗口关闭、崩溃或换屏立即释放原图。 */
 export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, validate: (png: Uint8Array) => Buffer,
-  words: Parameters<typeof openPin>[2]): Promise<DesktopResult> {
+  words: Parameters<typeof openPin>[2], saveHdr?: SaveHdr): Promise<DesktopResult> {
   if (overlay || owner.isDestroyed()) throw Error("busy");
   if (!owner.isVisible() || owner.isMinimized()) layout = { ...layout, units: [], regions: [], dialog: undefined };
   if (standby && standby.owner !== owner) standby.win.destroy();
@@ -579,9 +587,12 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
       crop = undefined;
       return;
     }
-    const { x, y, w, h } = box;
     const [width, height] = win.getContentSize();
-    if (![x,y,w,h].every(Number.isInteger) || x < 0 || y < 0 || w < 24 || h < 48 || x+w > width || y+h > height || Math.max(y,height-y-h,x,width-x-w) < 56) throw Error("crop");
+    if (![box.x,box.y,box.w,box.h].every(Number.isFinite) || box.x < 0 || box.y < 0 || box.w < 24 || box.h < 48 ||
+        box.x+box.w > width+1e-6 || box.y+box.h > height+1e-6) throw Error("crop");
+    // 窗口穿透区域向外取整，实际截取仍使用原选区的物理边界。
+    const x=Math.floor(box.x), y=Math.floor(box.y), w=Math.ceil(box.x+box.w)-x, h=Math.ceil(box.y+box.h)-y;
+    if (Math.max(y,height-y-h,x,width-x-w) < 56) throw Error("crop");
     win.setShape([{ x: 0, y: 0, width, height: y }, { x: 0, y: y+h, width, height: height-y-h },
       { x: 0, y, width: x, height: h }, { x: x+w, y, width: width-x-w, height: h }].filter(b => b.width > 0 && b.height > 0));
     crop = box;
@@ -598,13 +609,16 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
   try {
     // 先令助手冻结桌面。冷启动时管道暂存首批像素，编辑器装好监听器后再转发。
     const args = [handle(owner),handle(win)];
-    const stream = child && child.exitCode === null && child.stdin.writable ? child : undefined;
-    if (stream) stream.stdin.end(args.join(" ")+"\n");
+    const stream = child && child.exitCode === null && child.stdin.writable ? child : windows ? prepareGrab(win) : undefined;
+    if (stream) stream.stdin.write([...args,Math.max(0,hdrOptions.hdrTone.indexOf(layout.settings.hdrTone))].join(" ")+"\n");
     await loaded;
     if (win.isDestroyed()) throw Error("window");
     const chunks: Buffer[] = [];
     const frame = stream ? await streamDesktop(stream,win,chunks) : windows ? await grab(args) : await portable(owner,win);
     const { area } = frame;
+    const monitors=frame.displays.filter(d=>d.hdr);
+    const hdr=stream && monitors.length ? hdrSession(stream,monitors,area) : undefined;
+    let savingHdr=false;
     // 全屏窗口只有一个缩放比例，记录各物理屏的比例供选区导出时使用。
     if (windows) for (const display of frame.displays) {
       const center = { x: display.x + Math.floor(display.w / 2), y: display.y + Math.floor(display.h / 2) };
@@ -618,12 +632,28 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
       new Promise<typeof empty>(resolve => setTimeout(resolve,350,empty)),
     ]);
     let viewed: Awaited<ReturnType<CaptureHistory["screen"]>> & {index:number} | undefined;
+    let historyShown=false;
     ipcMain.handle("desktop.action", async (event, name, value) => {
       if (win.isDestroyed() || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
       switch (name) {
+        case "live": historyShown=false;return;
+        case "hdr": {
+          if (!hdr || historyShown || crop || savingHdr) throw Error("hdr");
+          if (value?.format===undefined) return hdr(value);
+          if (!saveHdr || !checkHdr(value,monitors,area)) throw Error("hdr");
+          savingHdr=true;
+          try {
+            return await saveHdr(event.sender,value.format,async()=>{
+              const data=await hdr(value);
+              if (!Buffer.isBuffer(data)) throw Error("hdr");
+              return data;
+            });
+          } finally { savingHdr=false; }
+        }
         case "init": {
           if (!Number.isInteger(value) || value < 1 || value > pages.screens.length || !historySettings.historyLimit) throw Error("index");
           const item = await history.screen(pages.screens[value-1]);
+          historyShown = true;
           viewed = { ...item,index:value };
           if (item.chunks.length) {
             win.webContents.send("desktop:size",area.w,area.h);
@@ -696,7 +726,8 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           if (!crop) throw Error("crop");
           const [width, height] = win.getContentSize();
           const sx = area.w / width, sy = area.h / height;
-          return grab([area.x + Math.round(crop.x*sx), area.y + Math.round(crop.y*sy), Math.round(crop.w*sx), Math.round(crop.h*sy)].map(String));
+          const {x,y,w,h} = pixelBox(crop,sx,sy);
+          return grab([area.x+x,area.y+y,w,h].map(String));
         }
         default: throw Error("invalid");
       }

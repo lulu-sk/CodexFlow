@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "@/features/settings/settings-layout";
 import { checkShortcut, shortcutOf } from "./shortcuts";
-import { captureName, historyKinds, MAX_HISTORY, type CaptureSettings, type Group, type HistoryKind } from "../../../../electron/captureSettings";
+import { captureName, hdrOptions, historyKinds, MAX_HISTORY, type CaptureSettings, type Group, type HistoryKind } from "../../../../electron/captureSettings";
 import type { HistoryInfo } from "../../../../electron/captureHistory";
 import { formatBytes } from "@/lib/utils";
 import { GROUPS } from "./privacy";
@@ -280,6 +280,16 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
             </SelectContent>
           </Select>
         </SettingsRow>
+        {storage?.hdr && (Object.keys(hdrOptions) as (keyof typeof hdrOptions)[]).map(key => (
+          <SettingsRow key={key} label={translate("capture:hdr."+key)} help={translate("capture:hdr."+key+"Help")}>
+            <Select value={s[key] ?? hdrOptions[key][0]} onValueChange={v=>setCapture({[key]:v})}>
+              <SelectTrigger aria-label={translate("capture:hdr."+key)}><SelectValue /></SelectTrigger>
+              <SelectContent>{hdrOptions[key].map(option=><SelectItem key={option} value={option}>
+                {translate("capture:hdr."+option)}
+              </SelectItem>)}</SelectContent>
+            </Select>
+          </SettingsRow>
+        ))}
         <SettingsRow label={translate("capture:resolution")} help={translate("capture:resHelp")}>
           <Select value={s.resolution} onValueChange={v => setCapture({ resolution: v === "native" ? "native" : "ui" })}>
             <SelectTrigger aria-label={translate("capture:resolution")}><SelectValue /></SelectTrigger>

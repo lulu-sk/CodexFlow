@@ -68,7 +68,9 @@ if (channel) {
     return frame;
   },
   clearHistory: () => ipcRenderer.invoke("desktop.action", "clearHistory"),
+  live: () => ipcRenderer.invoke("desktop.action", "live"),
   ready: () => ipcRenderer.invoke("desktop.action", "ready"),
+  hdr: (value: unknown) => ipcRenderer.invoke("desktop.action", "hdr", value),
   finish: (value: unknown) => ipcRenderer.invoke("desktop.action", "finish", value),
   aperture: (box: unknown) => ipcRenderer.invoke("desktop.action", "aperture", box),
   strip: () => ipcRenderer.invoke("desktop.action", "strip"),
