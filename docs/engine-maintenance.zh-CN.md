@@ -143,7 +143,7 @@
 | [C20 快速列表与状态库](../electron/codexStateSnapshot.ts) | 格式 | 检查 `sessions` 的年月日目录、`rollout` 文件名，以及本地数据库 `threads` 表的路径、目录、标题和首句话。旧库或列缺失时核对磁盘补查，不能混用账号根与历史根。 | 2026-12-02 `a4a4a12` |
 | [C21 续写、回退与压缩记录](../electron/codexRollout.ts) | 格式 | 区分会话号和文件号。检查 `history_base` 的原文字节与记录序号、跨 `archived_sessions` 拼接、[`.jsonl` 与 `.jsonl.zst` 共存](../electron/codexHistoryStorage.ts#L19)、损坏和截断。同一会话只出现一次，旧分支依赖仍可读。 | 2026-10-18 `0d91dd4` |
 | [C22 预览和自动标题](../electron/agentSessions/titles.ts#L35) | 格式 | 标签从 `session_index.jsonl` 取 `thread_name`。历史还要识别[改名事件](../electron/history.ts#L411)、首条实际输入、目标描述，过滤规则文件、环境说明和文件引用前缀。 | 2026-12-02 `3537bc9` |
-| [C23 对话、工具和问答](../electron/history.ts#L2399) | 格式 | 核对 `event_msg.user_message` 与 `response_item` 的用户输入去重、思考、工具和压缩标志。[绑定本轮](../electron/historyTurnInput.ts#L10)还读 `item_completed` 的 `UserMessage`。文件修改时间停在首轮、工具输出超过 128 KiB 时，检查[索引](../electron/indexer.ts#L1058)能否用带轮次号的完整输入关联正确标签，并保留列表排序。检查 `request_user_input` 及异步变种的提问、回答和取消。 | 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964) |
+| [C23 对话、工具和问答](../electron/history.ts#L2399) | 格式 | 核对 `event_msg.user_message` 与 `response_item` 的用户输入去重、思考、工具和压缩标志。[绑定本轮](../electron/historyTurnInput.ts#L11)还读 `item_completed` 的 `UserMessage`。首轮用 `$` 调用技能时，核对含 `skill`（技能引用）的消息仍保留原文和轮次号，自动展开的技能说明不会覆盖原文。文件修改时间停在首轮、工具输出超过 128 KiB 时，检查[索引](../electron/indexer.ts#L1058)能否用带轮次号的完整输入关联正确标签，并保留列表排序。检查 `request_user_input` 及异步变种的提问、回答和取消。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
 | [C24 历史图片配对](../electron/history.ts#L2340) | 格式 | 检查 `local_images`、`images` 和 `view_image`（查看图片）结果的调用号、文件名和嵌入图。多图顺序、同名文件及本地图删除后仍要对应正确。 | 2026-12-02 `36289be` |
 | [C25 每轮文件改动和撤销](../electron/history/revertTurnDiff.ts) | 格式 | [同轮差异](../electron/history.ts#L2051)依次优先 `turn_diff`、`FileChange`、`apply_patch`，核对重命名、增删、重复补丁及文件后续变化。只有完整且目标仍匹配的差异才允许撤销或重做。 | 2026-10-18 `d815c06` |
 | [C26 大图和超长工具输出](../electron/history-detail/store.ts) | 格式 | 单条记录变大或字段内嵌方式改变时，检查前后消息仍能打开，正文搜索能标明缺失部分。读到一半和确实没有消息要分开处理。 | 2026-12-20 `e819ec5` |
@@ -173,7 +173,7 @@
 | [L10 登录与订阅额度](../electron/claude/usage.ts#L99) | 服务 | 核对 `CLAUDE_CONFIG_DIR`、`CLAUDE_HOME`、`.credentials.json`、`CLAUDE_CODE_OAUTH_TOKEN` 和 `apiKeyHelper`。检查 `/api/oauth/usage` 的 `anthropic-beta` 版本头、五小时、七天和 Opus 专属窗口，授权失败时丢弃旧缓存。 | 2026-10-18 `7c41427` |
 | [L11 WSL 用量兜底](../build/bin/claude_usage_capture.sh) | 升级 | [用量接口](../electron/claude/usage.ts#L244)返回 401 或 403 时清缓存并报错。其他请求失败先查同凭据五分钟内的缓存。仍无结果时在 WSL 核对 `tmux`（终端复用工具）的 `/usage` 页面、登录提示、百分比和重置文案。 | 2026-10-18 `7c41427` |
 | [L12 项目目录和子代理](../electron/agentSessions/claude/discovery.ts) | 格式 | 核对 `projects` 下的路径编码和 `.jsonl`、`.ndjson`。历史会扫描 `CLAUDE_HOME` 和 `CLAUDE_CONFIG_DIR`，[切模型读回执](../electron/claude/modelReceipt.ts#L54)按后者或默认目录定位。标准 `父编号/subagents/agent-*.jsonl` 自动纳入，散落文件受读取开关控制。 | 2026-12-13 `60d18c3` |
-| [L13 中途补充和上下文](../electron/agentSessions/claude/parser.ts) | 格式 | 还原已投递的 `attachment.queued_command`，跳过排队和请求快照。[系统上下文](../electron/agentSessions/claude/user-context.ts)单独保留供筛选。核对本地命令、压缩摘要、工具结果、预览、正文搜索和用户输入定位。 | 2026-12-19 `4e52707` |
+| [L13 中途补充和上下文](../electron/agentSessions/claude/parser.ts) | 格式 | 还原已投递的 `attachment.queued_command`，跳过排队和请求快照。[系统上下文](../electron/agentSessions/claude/user-context.ts)单独保留供筛选。核对本地命令、压缩摘要、工具结果、预览、正文搜索和用户输入定位。[绑定技能命令](../electron/agentSessions/claude/user-context.ts)时核对同轮的命令与说明，确认首轮只有技能命令时仍有历史预览，覆盖分批写入和用户手写相同标签。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
 | [L14 历史问答与图片](../electron/agentSessions/claude/parser.ts) | 格式 | 按 `tool_use_id` 配对问题、答案、批注与工具结果。检查 `Read`（读取文件）返回的图片、内嵌图回退及[跨仓库路径](../electron/history-detail/store.ts#L419)，防止串到上次调用。 | 2026-12-13 `1b50400` |
 | [L15 自动标题缺失](../electron/agentSessions/titles.ts#L159) | 格式 | 先取 `custom-title`，再取 `ai-title`。两者都缺时使用该会话的历史预览。压缩摘要不能覆盖手动名称。 | 2026-12-20 `ae88692` |
 
@@ -198,7 +198,7 @@
 | [G08 登录来源与令牌续期](../electron/gemini/oauthClient.ts) | 服务 | [登录方式](../electron/providers/usageAuth.ts#L128)看 `security.auth.selectedType`、`.env`、网关和云平台。续期检查 `oauth_creds.json`、手动配置与安装包中的 `oauth2.js`、`bundle/gemini.js` 或 `chunk-*.js`。即使登录仍有效，也要核对安装版本生成的 `User-Agent`（客户端标识）和 401 后的一次重试。 | 2026-10-18 `f93e622` |
 | [G09 项目初始化与模型额度](../electron/gemini/usage.ts) | 服务 | 按顺序核对 `loadCodeAssist`、必要时 `onboardUser` 和轮询、`retrieveUserQuota`。区分账号待验证、项目缺失与不符合资格。[顶栏](../web/src/components/topbar/gemini-status.tsx#L176)按 `1 − remainingFraction` 换算，取各组最高已用比例，分组核对重置时间。 | 2026-10-18 `f93e622` |
 | [G10 项目目录和会话发现](../electron/agentSessions/gemini/discovery.ts) | 格式 | 核对 `.gemini/tmp`、可读目录或哈希名、可选 `chats`、`session-*` 和 [`projectHash` 映射](../web/src/lib/gemini-hash.ts)。在 Windows 设置 `GEMINI_CLI_HOME` 时，历史直接在其下找 `tmp`，[图片](../electron/gemini/projectTemp.ts#L282)用该目录，[用量](../electron/gemini/usage.ts#L149)在未设 `GEMINI_HOME` 时还会附加 `.gemini`。三处分别验证。 | 2026-12-13 `60d18c3` |
-| [G11 新旧记录与空会话](../electron/agentSessions/gemini/parser.ts) | 格式 | 同时覆盖旧 JSON（整份记录）、新 JSONL（逐行记录）、大文件、重复编号、`$set` 更新和 `$rewindTo` 回退。只有能确认全是 `session_context` 上下文才隐藏。 | 2026-12-11 `73c4043` |
+| [G11 新旧记录与空会话](../electron/agentSessions/gemini/parser.ts) | 格式 | 同时覆盖旧 JSON（整份记录）、新 JSONL（逐行记录）、大文件、重复编号、`$set` 更新和 `$rewindTo` 回退。只有能确认全是 `session_context` 上下文才隐藏。[绑定技能命令](../electron/historyTurnInput.ts#L119)优先读 `displayContent`（输入原文），测试另一标签只输入相同参数时不会串绑。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
 | [G12 子任务、摘要和历史问答](../electron/agentSessions/gemini/parser.ts) | 格式 | 子目录按完整父编号、`kind=subagent` 和项目核对。标题看 `summary` 或 `$set.summary`。按 `ask_user` 与 `functionResponse` 还原问答并核对用户输入位置。 | 2026-12-13 `1b50400` |
 
 ## Antigravity CLI
@@ -224,7 +224,7 @@
 | [A10 新版正文与父子关系](../electron/agentSessions/antigravity/transcript.ts) | 格式 | 检查 `brain/编号/.system_generated/logs/transcript_full.jsonl`。同一步取最后记录，提取 `USER_REQUEST`，按调用号配对问答，核对 `parent_conversation_id` 与 `parent_cascade_id`。 | 2026-12-13 `1b50400` |
 | [A11 摘要、活动时间与开发工具记录](../electron/agentSessions/antigravity/transcript.ts#L159) | 格式 | 核对 `conversation_summaries.db` 里的 `last_modified_time`、`workspace_uris`、标题和摘要。开发工具仅存加密记录时只能显示可读摘要，不能据此推定已有正文或支持标签自动改名。 | 2026-12-10 `42e8edb` |
 | [A12 计时与完成正文](../electron/antigravity/notifications.ts) | 升级 | 核对 `.gemini/config/hooks.json`。Windows 从配置目录用相对路径启动 PowerShell 脚本，验证带空格的路径和密钥隔离目录。只合并本目录的默认命令，保留禁用状态和自定义命令。`rootConversationId` 排除子任务，`PreInvocation` 只计主会话首调。`Stop` 看 `terminationReason` 和 `error`，区分取消、失败和成功。缺正文只尝试不超过 4 MiB 的本机会话库，跳过网络路径，新版逐行记录只触发历史刷新。 | 2026-12-21 [`4ceb402`](https://github.com/lulu-sk/CodexFlow/commit/4ceb402a7534608133e7649468e5efb15a17ee16) |
-| [A13 归属与协作](../electron/historyTurnInput.ts#L87) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
+| [A13 归属与协作](../electron/historyTurnInput.ts#L126) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。附加的技能说明不能混入输入原文。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
 | [A14 整组历史删除](../electron/antigravity/deleteConversation.ts#L84) | 格式 | 复核 `brain/编号`、会话库、辅助文件和摘要、全文索引行。拒绝删除开发工具记录及占用中的会话。**回收站失败会直接删除**，用副本验证新增附件和失败后的残留。 | 2026-12-13 `60d18c3` |
 
 ## Grok Build
@@ -248,7 +248,7 @@
 | --- | --- | --- | --- |
 | [X09 会话发现和可见性](../electron/agentSessions/grok/discovery.ts) | 格式 | 核对 `sessions/编码项目/编号/summary.json`、`hidden`、`info.id` 和 `session_kind`。只更新 `updates.jsonl` 时也应刷新正文和搜索。 | 2026-12-13 `60d18c3` |
 | [X10 活动时间与标题](../electron/agentSessions/grok/parser.ts#L448) | 格式 | 原生时间依次看 `last_active_at`、`updated_at`、`created_at`，再与文件有效修改时间取较晚者。[自动标签](../electron/agentSessions/titles.ts#L44)先读 `generated_title`，再试 `session_summary`。 | 2026-12-02 `bcaafb6` |
-| [X11 分块、回退和问答](../electron/agentSessions/grok/parser.ts) | 格式 | 兼容 `params.update` 与旧 `update`。按 `promptIndex` 划分输入轮次和回退范围，分别核对助手分块、思考、图片、工具和用量。按 `toolCallId` 配对问答，检查 `rewind_marker`、`hostTurn` 和隐藏记录。 | 2026-12-13 `1b50400` |
+| [X11 分块、回退和问答](../electron/agentSessions/grok/parser.ts) | 格式 | 兼容 `params.update` 与旧 `update`。按 `promptIndex` 划分输入轮次和回退范围，分别核对助手分块、思考、图片、工具和用量。[绑定本轮](../electron/historyTurnInput.ts#L143)时检查中途补充的 `displayText`（输入原文），旧版分块的技能说明不能拼进命令。按 `toolCallId` 配对问答，检查 `rewind_marker`、`hostTurn` 和隐藏记录。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
 | [X12 子会话与整目录删除](../electron/main.ts#L6004) | 格式 | 核对 `subagents/编号/meta.json` 的双向关系。标准根内按[会话目录](../electron/historyDelete.ts)处理。普通删除入口先判断路径是否含 `.grok`，自定义 `GROK_HOME` 不含该段时要单测范围，避免误删或漏删。 | 2026-12-13 `60d18c3` |
 
 ## 如何验证
