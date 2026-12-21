@@ -181,7 +181,7 @@
   "captionButton": "点右下角 A",
   "moveTip": "拖动箭头端点",
   "captionHint": "添加说明，拖动说明可单独移动",
-  "editHint": "单击插入光标，拖动移动文字",
+  "editHint": "框内拖动选字，拖边框移动文字",
   "autoOutline": "自动描边",
   "watermark": "水印",
   "markPosition": "水印位置",

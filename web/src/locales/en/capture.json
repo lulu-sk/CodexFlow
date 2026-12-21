@@ -181,7 +181,7 @@
   "captionButton": "Click A at bottom right",
   "moveTip": "Drag the arrow tip",
   "captionHint": "Add a caption, drag it independently",
-  "editHint": "Click to insert the caret, drag to move text",
+  "editHint": "Drag inside to select text or drag the border to move it",
   "autoOutline": "Auto outline",
   "watermark": "Watermark",
   "markPosition": "Watermark position",
