@@ -1553,7 +1553,7 @@ declare global {
         issue(id: number): Promise<void>;
         copy(bytes: Uint8Array): Promise<void>;
         save(bytes: Uint8Array): Promise<boolean>;
-        storage(): Promise<{ ok: boolean; lastFolder: string; attachments: string; history?: import("../../../electron/captureHistory").HistoryInfo }>;
+        storage(): Promise<{ ok: boolean; lastFolder: string; attachments: string; hdr?: boolean; history?: import("../../../electron/captureHistory").HistoryInfo }>;
         historyLocation(folder: string): Promise<{ ok: boolean; path?: string }>;
         clearHistory(kinds: import("../../../electron/captureSettings").HistoryKind[], revision: string): Promise<{ ok: boolean }>;
         restorePin(): Promise<{ ok: boolean }>;

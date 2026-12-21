@@ -1,6 +1,7 @@
 import { collect, defaultPrivacy, intersect, isMasked, renderBase, type Mode, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
-import type { CaptureSettings } from "../../../../electron/captureSettings";
+import type { CaptureSettings, HdrSettings } from "../../../../electron/captureSettings";
 import { screenPieces, shiftPoint, type Monitor } from "./screen-layout";
+import { pixelBox } from "../../../../electron/captureGeometry";
 
 import { defaults, outlineColor, sequence, type Style } from "./options";
 import { captionLine, control, fontOf, labelLayout, labelRect, textLeader, strokePath } from "./objects";
@@ -12,7 +13,7 @@ export type Shape = { style?: Style } & (
   | { type: "pen"; color: string; pts: Array<[number, number]> }
   | { type: "text"; color: string; x: number; y: number; text: string; right?:number; angle?: number; tip?: [number,number] }
   | { type: "num"; color: string; x: number; y: number; n: number; tip?: [number,number]; caption?: string; offset?: [number,number] });
-export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Rect[]; monitors?: Monitor[]; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
+export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Rect[]; monitors?: (Monitor & { hdr?: boolean; hdrFailed?: boolean })[]; hdr?: HdrSettings; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
 export const positions=["tile","bottomRight","bottomLeft","topRight","topLeft","topCenter","bottomCenter","center"] as const;
 export type Watermark={text:string;position:typeof positions[number];style:Style;color:string};
 export type Edit = { rect: Rect; shapes: Shape[]; privacy: Privacy; rounded: boolean; shadow: boolean; radius?: number; strength?: number; watermark?:Watermark };
@@ -260,19 +261,21 @@ export function dimensions({ shot, rect, native, shadow, strength }: Capture) {
     outputX = scale ? sx / scale : Math.min(1, sx);
     outputY = scale ? sy / scale : Math.min(1, sy);
   }
-  const w = Math.max(1, Math.round(rect.w * outputX));
-  const h = Math.max(1, Math.round(rect.h * outputY));
+  const pixels = shot.desktop ? pixelBox(rect,sx,sy) : undefined;
+  const crop = pixels && pixels.w > 0 && pixels.h > 0
+    ? { x:pixels.x/sx, y:pixels.y/sy, w:pixels.w/sx, h:pixels.h/sy } : rect;
+  const w = Math.max(1, Math.round(crop.w * outputX));
+  const h = Math.max(1, Math.round(crop.h * outputY));
   const pad = shadow ? strength ?? 18 : 0;
-  return { sx, sy, w, h, pad, width: w + pad * 2, height: h + pad * 2 };
+  return { sx, sy, crop, w, h, pad, width: w + pad * 2, height: h + pad * 2 };
 }
 
 /** 在原始遮挡底图上合成，手动实色层总在最上方。 */
 export function compose(c: Capture, base = captureBase(c.shot,c.privacy)) {
-  const { sx, sy, w, h, pad, width, height } = dimensions(c);
+  const { sx, sy, crop: r, w, h, pad, width, height } = dimensions(c);
   if (width * height > 32000000) throw Error("size");
   const output = new OffscreenCanvas(width, height);
   const ctx = output.getContext("2d")!;
-  const r = c.rect;
   ctx.beginPath();
   ctx.roundRect(pad, pad, w, h, c.rounded ? (c.radius ?? 12) * w/r.w : 0);
   if (c.shadow) {
@@ -362,8 +365,7 @@ export async function encode(c: Capture, base?: HTMLCanvasElement) {
 
 /** 只识别当前选区。合并同一行中被拆开的敏感字块，保留其他文字供单击加遮。 */
 export async function detectText(c: Capture, base: HTMLCanvasElement) {
-  const { sx, sy } = dimensions(c);
-  const r = c.rect;
+  const { sx, sy, crop: r } = dimensions(c);
   const scale = Math.min(1, 3800/Math.max(r.w*sx,r.h*sy));
   const out = new OffscreenCanvas(Math.max(1,Math.round(r.w*sx*scale)), Math.max(1,Math.round(r.h*sy*scale)));
   const ctx = out.getContext("2d")!;

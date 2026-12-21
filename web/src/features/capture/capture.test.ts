@@ -9,9 +9,16 @@ import { hoverStack, wheelRect, directions, edge, handlesOf, outsideEdge, resize
 import { captionLine, hits, constrain, control, handles, textLeader, textRows, translateShape, turnPoint } from "./objects";
 import { defaultPrivacy, isMasked, toggleGroup, type Unit } from "./privacy";
 import { dimensions, ordered, protectedLayers, type Capture, type Shape } from "./image";
-import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge } from "./screen-layout";
+import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, windowRegion } from "./screen-layout";
 
 const full = { x: 0, y: 0, w: 800, h: 600 };
+
+it("自动全屏识别去掉外溢窗口边框，保留真正的跨屏窗口和工作区", () => {
+  const right = { x: 1920, y: 0, w: 1920, h: 1080 };
+  expect(windowRegion({ x: 1915, y: -5, w: 1925, h: 1090 }, [right])).toEqual(right);
+  for (const box of [{ ...right, x: 1700, w: 2140 }, { ...right, h: 1032 }])
+    expect(windowRegion(box, [right])).toEqual(box);
+});
 
 it("远程双屏按越界方向拼接，接缝对齐且只从各自可见范围取像素", () => {
   const main = {x:0,y:1080,w:3840,h:2160,scaleFactor:1.5};
@@ -191,6 +198,13 @@ it("移动粘贴图和曲线不改变历史，箭头中点与曲线经过的点�
   expect(arrow.bend).toEqual([50,40]);
   expect(constrain(10,10,-9,5,true)).toEqual([1,19]);
   expect(constrain(10,10,20,1,false)).toEqual([30,10]);
+});
+
+it("分数缩放时原图与录屏均按两端取整，不额外带入左上角像素", () => {
+  const input = { rect:{x:1,y:1,w:1279,h:719}, native:true, shot:{desktop:true,
+    full:{x:0,y:0,w:1280,h:720}, bitmap:{width:1920,height:1080}} } as Capture;
+  const {crop,width,height}=dimensions(input);
+  expect([crop.x*1.5,crop.y*1.5,width,height]).toEqual([2,2,1918,1078]);
 });
 
 it("分轴计算原图比例，阴影计入尺寸，实色层压住马赛克", () => {

@@ -5,14 +5,17 @@ import { Editor } from "./editor";
 import { decodePixels, dimensions, encode, protectedLayers, type Capture } from "./image";
 import { defaultPrivacy, intersect } from "./privacy";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
-import { shiftPoint } from "./screen-layout";
+import { shiftPoint, windowRegion, type Monitor } from "./screen-layout";
+import type { HdrRequest } from "../../../../electron/desktopHdr";
 
 declare global {
   interface Window {
     desktopCapture?: {
       init(index?: number): Promise<DesktopFrame & { layout: DesktopLayout; edit?: string; count: number; areas?: Box[] }>;
       clearHistory(): Promise<{pending:boolean}>;
+      live():Promise<void>;
       ready(): Promise<void>;
+      hdr(request: HdrRequest): Promise<boolean>;
       finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number; rect?:Box }): Promise<void>;
       aperture(value?: Box): Promise<void>;
       strip(): Promise<DesktopFrame>;
@@ -76,8 +79,7 @@ function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; lay
     const result: NonNullable<DesktopResult> = { png:new Uint8Array(await blob.arrayBuffer()), pin:target === "pin" };
     if (target === "feedback") {
       // 只传选区内的面板位置。手动遮挡已经合成，对照译图的布局不能沿用原坐标。
-      const { rect } = state;
-      const { w,h,pad } = dimensions(state);
+      const { w,h,pad,crop:rect } = dimensions(state);
       const sx = w/rect.w, sy = h/rect.h;
       result.feedback = translated ? [] : state.shot.units.flatMap(({ id, group, blank, box }) => {
         const r = intersect(box, rect);
@@ -97,7 +99,7 @@ function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; lay
       const x = Math.round(point.x*sx)-pad, y = Math.round(point.y*sy)-pad;
       // 长图以滚动起点为锚，超出所在屏时按比例缩小。
       const monitor = scroll && (screen?.source ?? screen ?? source.shot.monitors?.find(m => rect.x >= m.x && rect.x < m.x+m.w && rect.y >= m.y && rect.y < m.y+m.h));
-      const bottom = y + Math.round(rect.h*sy)+2*pad;
+      const bottom = Math.round((point.y+rect.h)*sy)+pad;
       const room = monitor ? scroll?.up ? bottom-monitor.y*sy : (monitor.y+monitor.h)*sy-y : height;
       const scale = Math.min(1,room/height);
       const w = Math.max(1,Math.round(width*scale)), h = Math.max(1,Math.round(height*scale));
@@ -115,13 +117,14 @@ function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; lay
     if (index < 0 || index > available) return;
     edits.current.set(page.index,snapshot(state));
     const frame = index ? await readFrame(index) : null;
+    if(!index)await bridge.live();
     const value = await restore(edits.current.get(index) ?? frame!.edit!,frame?.bitmap ?? initial.shot.bitmap);
     value.native = initial.native;
     if (page.index) page.value.shot.bitmap.close();
     for (const s of page.value.shapes) if (s.type === "image") s.bitmap.close();
     setPage({ index,value,selected:(value as Capture & { selected:boolean }).selected });
   }
-  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} selectedInitially={page.selected}
+  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} liveDesktop={!page.index} selectedInitially={page.selected}
     initialPointer={page.value === initial ? pointer : undefined} areas={areas}
     onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
       const {pending} = await bridge.clearHistory();
@@ -167,7 +170,8 @@ export async function showDesktop(root: Root) {
     function project(r: Box) {
       return intersect(full, { x: (r.x-area.x)*sx, y: (r.y-area.y)*sy, w: r.w*sx, h: r.h*sy });
     }
-    const occluders = regions.slice(0,front).map(project).filter((r): r is Box => !!r);
+    const windows = regions.map(r => project(windowRegion(r,displays)));
+    const occluders = windows.slice(0,front).filter((r): r is Box => !!r);
     /** 将应用面板映射到实际桌面坐标。 */
     function panel(r: Box) {
       const dx = owner.w / layout.full.w, dy = owner.h / layout.full.h;
@@ -191,10 +195,11 @@ export async function showDesktop(root: Root) {
     });
     const monitors = displays.flatMap(display => {
       const box = project(display);
-      return box ? [{ ...box, scaleFactor: display.scaleFactor }] : [];
+      return box ? [{ ...box, scaleFactor: display.scaleFactor, hdr: display.hdr, hdrFailed: display.hdrFailed }] : [];
     });
-    const shot = { bitmap, units, full, desktop: true, monitors, origin: area,
-      regions: [...occluders, ...(layout.regions ?? []).map(panel), ...regions.slice(front).map(project), ...monitors].filter((r): r is Box => !!r) };
+    const {hdrMode,hdrFormat,hdrTone}=layout.settings;
+    const shot = { bitmap, units, full, desktop: true, monitors, origin: area, hdr: {hdrMode,hdrFormat,hdrTone},
+      regions: [...occluders, ...(layout.regions ?? []).map(panel), ...windows.slice(front), ...monitors].filter((r): r is Box => !!r) };
     root.render(<Desktop count={count} layout={layout} areas={areas} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
       initial={{ shot, rect: full, shapes: [], rounded: false, shadow: false,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);

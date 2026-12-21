@@ -15,6 +15,7 @@ import { useTranslation } from "react-i18next";
 
 import { defaults, colors, Options, type Style } from "./options";
 import { desktopScroll } from "./desktop-scroll";
+import { useHdr } from "./hdr";
 /** 用带圈数字区分序号工具与井号。 */
 function NumberIcon({ className }: { className?:string }) {
   return <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
@@ -33,6 +34,7 @@ const TOOLS: Array<{ id: Tool; icon: React.ElementType; label: string; key: stri
 const ACCENT = "#0a84ff";
 type State = Capture & { selected: boolean; nextNumber?: number };
 type Props = {
+  liveDesktop?:boolean;
   initial: Capture;
   initialPointer?: Point;
   feedback: boolean;
@@ -64,7 +66,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 }
 
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
-export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas }: Props) {
+export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas, liveDesktop }: Props) {
   const { t } = useTranslation("capture");
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
   // 拖动选区、撤销、历史回看时按当前裁切边界重新排版，导出使用同一组对象。
@@ -160,6 +162,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const [hoverGroup, setHoverGroup] = useState<Group | null>(null);
   // 切换拼接布局只平移坐标，继续使用已遮挡的原屏底图。识别新增遮挡时会同时更新 privacy。
   const base = useMemo(() => captureBase(shot,privacy), [shot.bitmap,privacy]);
+  const hdr=useHdr(state,!!liveDesktop && !!rect,!!translation,base);
   const drag = useRef<{ kind: "new" | "move" | "resize" | "draw" | "adjust" | "object" | "edit" | "mask"; caption?: boolean; node?: number; sx: number; sy: number; start: State; handle?: string; moved?: boolean; last?: Point; from?: Monitor } | null>(null);
   const dpr = devicePixelRatio;
   const vw = shot.full.w, vh = shot.full.h;
@@ -290,6 +293,15 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         setTranslation(translationSource.current);
         return;
       }
+      if (action==="save" && hdr.save) {
+        try {
+          const saved=await hdr.save();
+          if (saved!==undefined) {
+            if (saved) await onExport?.(state);
+            return;
+          }
+        } catch { setNotice(t("hdr.failed")); return; }
+      }
       const image=translation && outputView
         ? await translated.current?.image(action==="pin" && shot.desktop ? undefined : dimensions(state).width) : undefined;
       if (action === "feedback") return await onFeedback?.(state, image ?? await encode(state, base), !!image);
@@ -349,14 +361,17 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   useLayoutEffect(() => {
     /** 截图期间由编辑器独占按键。 */
     function key(e: KeyboardEvent) {
-      if (translation || writing || e.isComposing) return;
+      if (translation || writing || e.isComposing || e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("[data-cf-shortcut-recorder]")))) return;
       if (scrolling) {
         if (e.key === "Escape") stopScroll.current?.("cancel");
         if (e.ctrlKey && e.key === "c") stopScroll.current?.("copy");
         return;
       }
       if (clearing) { if (e.key === "Escape") setClearing(false); return; }
-      if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && !["Escape","Enter"].includes(e.key)) return;
+      if (e.target instanceof HTMLSelectElement && e.target.hasAttribute("data-hdr")) {
+        // 格式选择框自行处理方向键和回车，保留截图保存、复制快捷键。
+        if (!e.ctrlKey || !["s","c"].includes(e.key.toLowerCase())) return;
+      } else if ((e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement) && !["Escape","Enter"].includes(e.key)) return;
       e.stopImmediatePropagation();
       const k = e.key.toLowerCase();
       if (ocr !== undefined) { if (k === "escape") setOcr(undefined); return; }
@@ -698,7 +713,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     showPoint(!tool && !shapes.length ? raw : undefined);
     const moved = hasMoved(d,x,y);
     if (d.kind === "new" || (moved && (d.kind === "move" || d.kind === "resize"))) {
-      const next = moved ? dragRect(d,x,y,e.shiftKey,release) : hover ?? detectRegion(x,y,release);
+      // 切屏时移动事件可能被合并，旧悬停框不能替代实际点击的窗口。
+      const next = moved ? dragRect(d,x,y,e.shiftKey,release) : hover && inside(hover,x,y) ? hover : detectRegion(x,y,release);
       // 跨屏选区的工具栏跟随松手位置，单屏选区留在对应屏幕。
       const screen = d.start.shot.monitors?.find(m => inside(m,next.x,next.y) && inside(m,next.x+next.w,next.y+next.h))
         ?? release;
@@ -1001,6 +1017,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           <ToolButton active={!!translation} aria-keyshortcuts={translation ? "Escape" : "Control+Q"} title={translation?t("exitTranslation"):t("translate")+"  Ctrl+Q · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>
           {onFeedback && <ToolButton title={t("convertToFeedback")} aria-label={t("feedback")} onClick={() => perform("feedback")}><MessageSquareText size={16}/></ToolButton>}
           <ToolButton title={t("pin")+"  Ctrl+T"} onClick={() => perform("pin")}><Pin size={15}/></ToolButton>
+          {hdr.control}
           <ToolButton title={t("save")} onClick={() => perform("save")}><Download size={15}/></ToolButton>
           </div>
           <Divider />
@@ -1016,8 +1033,8 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       )}
       {scrolling && scrollPanel && <div className="absolute z-20 flex items-center justify-around gap-2 overflow-auto rounded-apple bg-[#1b1c20] p-2 text-xs text-white" style={{...scrollPanel,flexDirection:scrollPanel.width===144 ? "column" : "row",maxHeight:scrollPanel.width===144 ? area.h-8 : 54}}>
         {scrolling.preview && <img alt={t("long")} style={{height:scrollPanel.width===144 ? 180 : 38}} src={scrolling.preview} />}
-        <span>{Math.round(state.rect.w*sx)} × {scrolling.h}px</span>
-        <select className="bg-[#30333a]" aria-label={t("direction")} disabled={scrolling.h>Math.round(state.rect.h*sy)} value={direction}
+        <span>{width-2*pad} × {scrolling.h}px</span>
+        <select className="bg-[#30333a]" aria-label={t("direction")} disabled={scrolling.h>height-2*pad} value={direction}
           onChange={e => { scrollDirection.current = e.target.value === "up" ? "up" : "down"; setDirection(scrollDirection.current); }}>
           <option value="down">{t("down")}</option><option value="up">{t("up")}</option>
         </select>

@@ -4,6 +4,12 @@ import { intersect, type Rect } from "./privacy";
 export type Monitor = Rect & { scaleFactor?: number; source?: Rect };
 type Point = { x: number; y: number };
 
+/** 只修正自动识别的全屏窗口外框，手动跨屏拖选不吸附。 */
+export function windowRegion(r: Rect, displays: Rect[]) {
+  return displays.find(d => r.x <= d.x && r.y <= d.y && r.x+r.w >= d.x+d.w && r.y+r.h >= d.y+d.h &&
+    d.x-r.x <= 8 && d.y-r.y <= 8 && r.x+r.w-d.x-d.w <= 8 && r.y+r.h-d.y-d.h <= 8) ?? r;
+}
+
 /** 共边像素属于右侧或下方屏幕，指针来自系统桌面，选区来自拼接图。 */
 export function screenAt(shot: Shot, x: number, y: number, joined = false) {
   return shot.monitors?.find(m => {
