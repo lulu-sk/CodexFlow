@@ -14,6 +14,7 @@ writeFileSync(client + ".json", JSON.stringify({ hooks: {
 } }));
 
 if (process.platform === "win32") {
+  require("./build-recorder.cjs");
   const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
   if (existsSync(compiler)) {
     execFileSync(compiler, [
@@ -32,6 +33,7 @@ if (process.platform === "win32") {
         "/reference:" + path.join(process.env.SystemRoot, "System32", "WinMetadata", "Windows." + name + ".winmd")),
       "/out:" + path.resolve(__dirname, "../dist/electron/desktop-capture.exe"), path.join(__dirname, "desktop-capture.cs"),
       path.join(__dirname, "desktop-ocr.cs"),
+      path.join(__dirname, "desktop-hdr.cs"),
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
     execFileSync(compiler, [
       "/nologo", "/optimize+", "/target:winexe", "/reference:System.Web.Extensions.dll",
