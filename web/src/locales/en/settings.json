@@ -117,6 +117,7 @@
       "answer": "Let AI answer questions for me",
       "approve": "Let AI choose Allow or Deny for me",
       "command": "Send commands starting with / or !",
+      "manageSetup": "View and edit retained files and worktree setup commands",
       "setup": "Run setup commands in new worktrees",
       "admin": "Open or control administrator sessions and terminals",
       "interrupt": "Interrupt another session’s current task",

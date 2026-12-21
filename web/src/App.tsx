@@ -344,9 +344,11 @@ import {
 } from "@/lib/worktree-delete-prefs";
 import { resolveWorktreeDeleteResetTargetBranch } from "@/lib/worktree-delete";
 import {
+  applySetupChange,
   hasWorktreePostSetupActions,
   isBlockedWorktreePostSetupRelativePath,
   normalizeWorktreePostSetupConfig,
+  readWorktreePostSetup,
   toProjectRelativeWorktreePostSetupPath,
 } from "@/lib/worktree-post-setup";
 import {
@@ -11874,37 +11876,34 @@ export default function CodexFlowManagerUI() {
     });
   }, [t]);
 
-  /**
-   * 解析 worktree 后置设置的配置所属项目。
-   */
-  const resolveWorktreePostSetupOwnerProject = useCallback((project: Project | null | undefined): Project | null => {
-    const pid = String(project?.id || "").trim();
-    if (!pid) return null;
-    const parentId = resolveWorktreeManagementParentProjectId(pid);
-    if (parentId && parentId !== pid) {
-      const parent = projectsRef.current.find((item) => item.id === parentId) || null;
-      if (parent) return parent;
-    }
-    return project || null;
-  }, [resolveWorktreeManagementParentProjectId]);
+  /** 界面和命令行共用保存入口，清空设置时也要移除窗口里的旧值。 */
+  const persistWorktreePostSetup = useCallback(async (id: string, config: WorktreePostSetupConfig, expected?: WorktreePostSetupConfig) => {
+    const res = await window.host.projects.updateWorktreePostSetup({ id, config, expected });
+    if (res.error === "setup_changed") throw new Error(t("projects:worktreePostSetupChanged"));
+    if (!res.ok || !res.project) throw new Error(res.error || t("projects:buildRunSaveFailed"));
+    upsertProjectInList({ ...res.project, worktreePostSetup: res.project.worktreePostSetup });
+  }, [t, upsertProjectInList]);
 
   /**
    * 打开项目级 worktree 后置设置对话框。
    */
-  const openWorktreePostSetupDialog = useCallback((project: Project | null | undefined) => {
-    const owner = resolveWorktreePostSetupOwnerProject(project);
-    if (!owner) return;
-    const cfg = normalizeWorktreePostSetupConfig((owner as any).worktreePostSetup);
-    setWorktreePostSetupDialog({
-      open: true,
-      projectId: owner.id,
-      itemsDraft: (cfg.items || []).map((item) => item.relativePath).join("\n"),
-      commandDraft: cfg.command || "",
-      applyAfterReset: cfg.applyAfterReset !== false,
-      saving: false,
-      error: undefined,
-    });
-  }, [resolveWorktreePostSetupOwnerProject]);
+  const openWorktreePostSetupDialog = useCallback(async (project: Project | null | undefined) => {
+    if (!project) return;
+    try {
+      const { owner, config } = await readWorktreePostSetup(resolveWorktreeManagementParentProjectId(project.id));
+      setWorktreePostSetupDialog({
+        open: true,
+        projectId: owner.id,
+        expected: owner.worktreePostSetup ?? {},
+        itemsDraft: (config.items || []).map((item) => item.relativePath).join("\n"),
+        commandDraft: config.command || "",
+        applyAfterReset: config.applyAfterReset !== false,
+        saving: false,
+      });
+    } catch (error) {
+      showNotice({ title: t("projects:worktreePostSetupTitle"), message: String(error) });
+    }
+  }, [resolveWorktreeManagementParentProjectId, t]);
 
   /**
    * 关闭项目级 worktree 后置设置对话框。
@@ -11953,14 +11952,12 @@ export default function CodexFlowManagerUI() {
 
     setWorktreePostSetupDialog((prev) => ({ ...prev, saving: true, error: undefined }));
     try {
-      const res: any = await window.host.projects.updateWorktreePostSetup({ id: project.id, config });
-      if (!(res && res.ok)) throw new Error(res?.error || "save failed");
-      if (res.project) upsertProjectInList(res.project as Project);
+      await persistWorktreePostSetup(project.id, config, dlg.expected);
       setWorktreePostSetupDialog((prev) => ({ ...prev, open: false, saving: false, error: undefined }));
     } catch (e: any) {
       setWorktreePostSetupDialog((prev) => ({ ...prev, saving: false, error: String(e?.message || e) }));
     }
-  }, [parseWorktreePostSetupItemsDraft, t, upsertProjectInList, worktreePostSetupDialog]);
+  }, [parseWorktreePostSetupItemsDraft, persistWorktreePostSetup, t, worktreePostSetupDialog]);
 
   /**
    * 选择项目内文件/文件夹并追加到保留项草稿。
@@ -12563,6 +12560,8 @@ export default function CodexFlowManagerUI() {
     instances: Array<{ providerId: GitWorktreeProviderId; count: number }>;
     modelQueue?: (ModelChoice | undefined)[];
     controlQueue?: ControlLaunch[];
+    /** 联动请求只执行本次授权时读取的设置。 */
+    reviewedPostSetup?: WorktreePostSetupConfig;
     prompt?: string;
     promptSource?: WorktreePromptSource;
     /** 新建子 worktree 的备注基名；为空则不自动写入备注。 */
@@ -12624,8 +12623,7 @@ export default function CodexFlowManagerUI() {
     // 启动后台任务（主进程执行 git worktree add，并持续产生日志）
     let taskId = "";
     try {
-      const postSetupOwner = resolveWorktreePostSetupOwnerProject(repoProject);
-      const postSetup = normalizeWorktreePostSetupConfig((postSetupOwner as any)?.worktreePostSetup);
+      const postSetup = args.reviewedPostSetup ?? (await readWorktreePostSetup(managementParentProjectId)).config;
       const res: any = await (window as any).host?.gitWorktree?.createTaskStart?.({
         repoDir: repoProject.winPath,
         baseBranch,
@@ -12950,7 +12948,7 @@ export default function CodexFlowManagerUI() {
         && sessions.every(s => s.subscription?.ok !== false);
       return { ok, sessions, warnings: warnings.length, error: ok ? undefined : "Check workspace progress in CodexFlow before retrying" };
     }
-  }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, resolveWorktreePostSetupOwnerProject, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
+  }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
 
   /**
    * Ctrl+单击：快速创建（不弹确认/不打开面板）。
@@ -14304,6 +14302,22 @@ export default function CodexFlowManagerUI() {
       return result.catalog.models;
     };
     if (action.op === "models") return { ok: true, models: (await load(action.provider ?? provider)).map(m => [m.id, m.efforts]) };
+    if (action.op === "setup") {
+      const { owner, config } = await readWorktreePostSetup(parentId);
+      const next = action.change ? applySetupChange(config, action.change) : config;
+      const items = (next.items ?? []).map(item => item.relativePath);
+      const title = t(action.change ? "projects:aiControlSaveSetup" : "projects:aiControlReadSetup", { source });
+      const message = [sourceLabel, [t("projects:aiControlTarget"), getDirNodeLabel(owner), owner.winPath].join(" · ")].join("\n");
+      const details = action.change ? [
+        { label: t("projects:worktreePostSetupItemsLabel"), text: items.join("\n") || "—", expanded: true },
+        { label: t("projects:worktreePostSetupCommandLabel"), text: next.command || "—", expanded: true },
+        { label: t("projects:worktreePostSetupApplyAfterReset"), text: next.applyAfterReset ? "✓" : "✗", expanded: true },
+      ] : undefined;
+      if (!await review(controlReviews(action, allowed), title, message, details)) return { ok: false, error: "Canceled by user" };
+      if (!await authorized()) throw new Error("Session ended");
+      if (action.change) await persistWorktreePostSetup(owner.id, next, owner.worktreePostSetup ?? {});
+      return { ok: true, project: owner.id, state: action.change ? "saved; not executed" : "read", items, command: next.command, applyAfterReset: next.applyAfterReset };
+    }
     if (buildRunDialog.open || worktreeDeleteDialog.open || worktreeRecycleDialog.open || worktreeCreateDialog.open)
       throw new Error("Finish the current dialog first");
     let target = directory ?? controlProject(group, (action.op === "workspace" ? action.base : action.op === "terminal" ? undefined : action.target) ?? project.id);
@@ -14380,7 +14394,8 @@ export default function CodexFlowManagerUI() {
       if (!info?.ok || info.unborn || !baseBranch || !info.branches?.includes(baseBranch))
         throw new Error("Choose an existing local branch with a commit");
     }
-    const setup = baseBranch && resolveWorktreePostSetupOwnerProject(target)?.worktreePostSetup?.command;
+    const reviewedPostSetup = fresh.length ? (await readWorktreePostSetup(resolveWorktreeManagementParentProjectId(target.id))).config : undefined;
+    const setup = reviewedPostSetup?.command;
     const keys = controlReviews(action, allowed, { child, setup: !!setup });
     if (keys.length) {
       const message = plans.map(p => [p.index + 1, getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, p.remark,
@@ -14405,7 +14420,7 @@ export default function CodexFlowManagerUI() {
       const subscription = result.ok && result.tabId ? await plan.attach?.(plan.reuse, result.tabId) : undefined;
       reused.push({ project: plan.reuse.id, item: plan.index + 1, ...result, subscription });
     }
-    const created = fresh.length && await authorized() ? await createWorktreesAndStartAgents({ repoProject: target, baseBranch,
+    const created = fresh.length && await authorized() ? await createWorktreesAndStartAgents({ repoProject: target, baseBranch, reviewedPostSetup,
       instances: fresh.map(p => ({ providerId: p.providerId, count: 1 })), controlQueue: fresh,
       remarkBaseName: action.remarkBase === true ? resolveDefaultWorktreeRemarkBaseName(target) : action.remarkBase || undefined }) : undefined;
     return { ...created, ok: (!fresh.length || !!created?.ok) && reused.every(r => r.ok && r.subscription?.ok !== false), reused };
@@ -14506,14 +14521,13 @@ export default function CodexFlowManagerUI() {
           setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? { ...prev, running: false, error: t("projects:worktreeDeleteResetBranchRequired", "请选择要重置到的目标分支。") as string } : prev));
           return;
         }
+        const { owner, config: postSetup } = await readWorktreePostSetup(resolveWorktreeManagementParentProjectId(pid));
         const res: any = await (window as any).host?.gitWorktree?.reset?.({
           worktreePath: project.winPath,
           targetRef,
           force: opts?.forceResetWorktree === true,
         });
         if (res && res.ok) {
-          const owner = resolveWorktreePostSetupOwnerProject(project);
-          const postSetup = normalizeWorktreePostSetupConfig((owner as any)?.worktreePostSetup);
           if (owner?.winPath && postSetup.applyAfterReset !== false && hasWorktreePostSetupActions(postSetup)) {
             setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? {
               ...prev,
@@ -14628,7 +14642,7 @@ export default function CodexFlowManagerUI() {
     } finally {
       setWorktreeDeleteInFlight(project.id, false);
     }
-  }, [gitInfoByProjectId, refreshGitInfoForProjectIds, resolveWorktreePostSetupOwnerProject, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
+  }, [gitInfoByProjectId, refreshGitInfoForProjectIds, resolveWorktreeManagementParentProjectId, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
 
 	  /**
 	   * 若当前项目满足“worktree 自动提交”条件，则将一次自动提交加入队列（同一项目串行执行，避免 git lock 冲突）。

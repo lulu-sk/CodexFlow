@@ -769,13 +769,16 @@ export type UpdateProjectWorktreePostSetupResult = {
 /**
  * 更新指定项目的 worktree 后置设置。
  */
-export function updateProjectWorktreePostSetupById(id: string, config: WorktreePostSetupConfig | null | undefined): UpdateProjectWorktreePostSetupResult {
+export function updateProjectWorktreePostSetupById(id: string, config: WorktreePostSetupConfig | null | undefined, expected?: WorktreePostSetupConfig): UpdateProjectWorktreePostSetupResult {
   try {
     const pid = String(id || "").trim();
     if (!pid) return { ok: false, project: null, error: "invalid id" };
     const store = loadStore();
     const idx = store.findIndex((s) => String(s?.id || "").trim() === pid);
     if (idx < 0) return { ok: false, project: null, error: "project not found" };
+    // 对话框或授权等待期间，其他窗口可能已保存了新设置。
+    if (expected && JSON.stringify(normalizeProjectWorktreePostSetup(store[idx].worktreePostSetup)) !== JSON.stringify(normalizeProjectWorktreePostSetup(expected)))
+      return { ok: false, error: "setup_changed" };
     const normalized = normalizeProjectWorktreePostSetup(config);
     const next: Project = { ...(store[idx] as any) };
     if (normalized) next.worktreePostSetup = normalized;

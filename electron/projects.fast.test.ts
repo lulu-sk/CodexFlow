@@ -34,7 +34,7 @@ vi.mock("./debugConfig", () => ({ getDebugConfig: () => ({ projects: { debug: fa
 vi.mock("./settings", () => ({ default: { getSettings: () => ({}) } }));
 vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () => []) }));
 
-import { addProjectByWinPath, listProjectsFromStore, removeProjectDirRecordById, scanProjectsAsync, type Project } from "./projects.fast";
+import { addProjectByWinPath, listProjectsFromStore, removeProjectDirRecordById, scanProjectsAsync, updateProjectWorktreePostSetupById, type Project } from "./projects.fast";
 import { getCodexRootsFastAsync } from "./wsl";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { getGeminiRootCandidatesFastAsync, discoverGeminiSessionFiles } from "./agentSessions/gemini/discovery";
@@ -75,6 +75,17 @@ async function writeStore(projects: Project[]): Promise<void> {
 }
 
 describe("项目扫描与目录保留", () => {
+  it("保存工作区设置后可以立即读到，旧窗口不能覆盖新设置", async () => {
+    const project = await createStoredProject("repo");
+    await writeStore([project]);
+    const config = { command: "npm ci", applyAfterReset: false };
+    expect(updateProjectWorktreePostSetupById(project.id, config, {}).ok).toBe(true);
+    expect(updateProjectWorktreePostSetupById(project.id, {}, {})).toMatchObject({ ok: false, error: "setup_changed" });
+    expect(listProjectsFromStore()[0].worktreePostSetup).toMatchObject(config);
+    expect(updateProjectWorktreePostSetupById(project.id, {}, config).ok).toBe(true);
+    expect(listProjectsFromStore()[0].worktreePostSetup).toBeUndefined();
+  });
+
   it.each([false, true])("Codex 数据库快照和日志都不会用子代理目录创建项目，日志压缩=%s", async (compressed) => {
     const cwd = "C:\\workspace\\nested";
     vi.mocked(loadCodexStateSnapshot).mockResolvedValueOnce([{

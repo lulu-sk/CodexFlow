@@ -281,6 +281,7 @@ type WorktreeDeleteDialogState = {
 type WorktreePostSetupDialogState = {
   open: boolean;
   projectId: string;
+  expected?: Project["worktreePostSetup"];
   itemsDraft: string;
   commandDraft: string;
   applyAfterReset: boolean;

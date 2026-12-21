@@ -4059,11 +4059,9 @@ ipcMain.handle('projects.add', async (_e, { winPath, dirRecord }: { winPath: str
   }
 });
 
-ipcMain.handle('projects.updateWorktreePostSetup', async (_e, { id, config }: { id: string; config?: any }) => {
+ipcMain.handle('projects.updateWorktreePostSetup', async (_e, { id, config, expected }: { id: string; config?: Project["worktreePostSetup"] | null; expected?: Project["worktreePostSetup"] }) => {
   try {
-    const fn = (projects as any).updateProjectWorktreePostSetupById;
-    if (typeof fn !== "function") return { ok: false, project: null, error: "project update not supported" };
-    return fn.call(projects, String(id || "").trim(), config ?? null);
+    return projects.updateProjectWorktreePostSetupById(id, config, expected);
   } catch (e: any) {
     return { ok: false, project: null, error: String(e?.message || e) };
   }

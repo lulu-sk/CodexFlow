@@ -47,6 +47,8 @@ export function controlReviews(action: ControlAction, allowed: ControlAutoAllow,
     if (context.setup) check("setup");
     if (action.op === "session") reviewPlan(action, action.agent.task);
     if (action.op === "workspace") for (const item of action.items) reviewPlan(item, item.task);
+  } else if (action.op === "setup") {
+    check("manageSetup");
   } else if (action.op === "build" || action.op === "run") {
     if (action.save) check("save");
   } else {
@@ -163,5 +165,5 @@ export async function resolveControlPlan(
 /** 只给缺少启动提示的引擎补充应用内操作说明，不改写原生命令。 */
 export function needsControlHint(provider: string, text: string): boolean {
   return isBuiltInAgentProviderId(provider) && !/^\s*[/!]/.test(text)
-    && /工作区|工作空间|工作树|会话|对话|线程|标签页?|页签|终端|管理员|订阅|智能体|完成后|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|联系|通知|找|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity|\d+\s*号|#\d+)|(?:构建|运行|编译|build|run)\s*(?:命令|配置)|codexflow|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?|(?:build|run) commands?)\b/i.test(text);
+    && /工作区|工作空间|保留项|初始化命令|工作树|会话|对话|线程|标签页?|页签|终端|管理员|订阅|智能体|完成后|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|联系|通知|找|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity|\d+\s*号|#\d+)|(?:构建|运行|编译|build|run)\s*(?:命令|配置)|codexflow|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?|(?:build|run|setup) commands?|retained (?:files?|folders?))\b/i.test(text);
 }

@@ -19,7 +19,8 @@ import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
-import type { ScheduledMessage } from "@/types/host";
+import type { ScheduledMessage, WorktreePostSetupConfig } from "@/types/host";
+import { applySetupChange, readWorktreePostSetup } from "./worktree-post-setup";
 
 /** 提取应用真实入口，避免用测试中的重写逻辑代替失败处理。 */
 function readAppFunction(name: string): string {
@@ -60,7 +61,9 @@ function createControlHarness(t = (key: string) => key) {
     Object.assign(aiControlAutoAllow, patch.aiControlAutoAllow);
     return { aiControlAutoAllow };
   });
-  (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
+  const stored = { ...projects[0], worktreePostSetup: {} as WorktreePostSetupConfig };
+  const list = vi.fn(async () => ({ ok: true, projects: [stored] }));
+  (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
     aiControlAutoAllow, controlReviews, getProviderLabel: (id: string) => id,
     isTabOwnedByWindow, isBuiltInAgentProviderId, controlProject, resolveControlPlan, cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft, hasEvents,
@@ -85,13 +88,14 @@ function createControlHarness(t = (key: string) => key) {
     async *modelResponseChecks() { yield; },
     tm: { watchTerminalInput: vi.fn(), isPtyBound: () => true, readTerminalProgramStatus: vi.fn(), hasPendingTerminalOutput: () => false,
       isPtyResizeReplayWindowActive: () => false, readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 })) },
-    createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), resolveWorktreePostSetupOwnerProject: vi.fn(),
+    createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), readWorktreePostSetup, applySetupChange,
+    persistWorktreePostSetup: vi.fn(async (_id: string, config: WorktreePostSetupConfig) => { stored.worktreePostSetup = config; }),
     confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => p.id, t,
   };
   const apply = new Function(...Object.keys(deps), controlSource + "\nreturn applyControl;")(...Object.values(deps));
   const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[]) => apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs });
   const deliver = new Function(...Object.keys(deps), controlSource + "\nreturn deliverControl;")(...Object.values(deps));
-  return { deps, run, tab, valid, add, pathExists, sessionInfo, deliver, update };
+  return { deps, run, tab, valid, add, pathExists, sessionInfo, deliver, update, stored, list };
 }
 
 describe("应用内联动入口", () => {
@@ -451,8 +455,44 @@ describe("应用内联动入口", () => {
     expect(deps.confirmAction.mock.lastCall?.[0].checks).toHaveLength(1);
   });
 
+  it("子工作区只更新主项目的保留项，立即回读并用于下一次创建，保存不触发命令", async () => {
+    const { run, deps, stored, tab } = createControlHarness();
+    Object.assign(deps.tabsByProjectRef.current, { source: [], child: [tab] });
+    const previous = { items: [{ relativePath: "rules" }], command: "npm ci", applyAfterReset: false };
+    stored.worktreePostSetup = previous;
+    const action: ControlAction = { op: "setup", change: { add: [".tmp/cache", "RULES"] } };
+    await expect(run(action)).resolves.toMatchObject({ ok: false });
+    expect(deps.persistWorktreePostSetup).not.toHaveBeenCalled();
+    deps.aiControlAutoAllow.manageSetup = true;
+    const expected = { ok: true, project: "source", items: ["rules", ".tmp/cache"], command: "npm ci", applyAfterReset: false };
+    await expect(run(action)).resolves.toMatchObject(expected);
+    expect(deps.persistWorktreePostSetup).toHaveBeenCalledWith("source", stored.worktreePostSetup, previous);
+    await expect(run({ op: "setup" })).resolves.toMatchObject(expected);
+    expect(deps.persistWorktreePostSetup).toHaveBeenCalledTimes(1);
+    expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+    deps.confirmAction.mockImplementationOnce(async () => {
+      stored.worktreePostSetup = { command: "changed" };
+      return true;
+    });
+    await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: true });
+    expect(deps.createWorktreesAndStartAgents.mock.lastCall).toMatchObject([{ reviewedPostSetup: {
+      items: [{ relativePath: "rules" }, { relativePath: ".tmp/cache" }], command: "npm ci", applyAfterReset: false,
+    } }]);
+  });
+
+  it("读取失败或会话失效时，不能使用旧设置、写入命令或创建工作区", async () => {
+    const { run, deps, valid, list } = createControlHarness();
+    list.mockResolvedValueOnce({ ok: false, projects: [] });
+    await expect(run({ op: "workspace", items: [{}] })).rejects.toThrow("unavailable");
+    deps.aiControlAutoAllow.manageSetup = true;
+    valid.mockResolvedValue(false);
+    await expect(run({ op: "setup", change: { command: "npm ci" } })).rejects.toThrow("Session ended");
+    expect(deps.persistWorktreePostSetup).not.toHaveBeenCalled();
+    expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+  });
+
   it("跨组创建、继续分工和读取回复默认放行，命令和初始化仍须确认", async () => {
-    const { run, deps } = createControlHarness();
+    const { run, deps, stored } = createControlHarness();
     const action = { op: "session", agent: { task: "检查" } } as const;
     for (const options of [{ dir: "/other" }, { onApproval: "reply" },
       { onComplete: "reply", agent: {} }, { onComplete: "reply", followUp: "继续" }] as const)
@@ -465,7 +505,7 @@ describe("应用内联动入口", () => {
     const command = "!command " + "a".repeat(100);
     await expect(run({ ...action, agent: { task: command } })).resolves.toMatchObject({ ok: false });
     expect(deps.confirmAction.mock.lastCall?.[0].details).toMatchObject([{ text: command, expanded: true }]);
-    deps.resolveWorktreePostSetupOwnerProject.mockReturnValue({ worktreePostSetup: { command: "setup" } });
+    stored.worktreePostSetup = { command: "setup" };
     await expect(run(workspace)).resolves.toMatchObject({ ok: false });
     expect(deps.startProviderInstanceInProject).not.toHaveBeenCalled();
     expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();

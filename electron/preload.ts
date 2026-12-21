@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
+import type { WorktreePostSetupConfig } from "./projects/worktreePostSetupConfig";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
 type BuiltInSessionProviderId = import("./providers/engineRules").BuiltInSessionProviderId;
 type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" };
@@ -529,7 +530,7 @@ contextBridge.exposeInMainWorld('host', {
     add: async (args: { winPath: string; dirRecord?: { providerId: string; recordedAt?: number } }) => {
       return await ipcRenderer.invoke('projects.add', args);
     },
-    updateWorktreePostSetup: async (args: { id: string; config?: any }) => {
+    updateWorktreePostSetup: async (args: { id: string; config?: WorktreePostSetupConfig | null; expected?: WorktreePostSetupConfig }) => {
       return await ipcRenderer.invoke('projects.updateWorktreePostSetup', args);
     },
     removeDirRecord: async (args: { id: string }) => {
