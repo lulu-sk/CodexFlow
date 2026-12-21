@@ -6,6 +6,28 @@ import { antigravityAnchorPath, extractUserRequest, resolveAntigravityAnchor } f
 import { readModelTail } from "./providers/modelReceipt";
 import type { IndexedHistoryRecoveryItem } from "./historyListRecovery";
 
+/** 索引和尾部回读使用同一规则。无关记录返回 undefined，不完整的用户消息返回 null 以清除上一条。 */
+export function parseCodexTurnInput(row: any, resumeId: string) {
+  const payload = row?.payload;
+  let text: unknown;
+  if (row?.type === "event_msg" && payload?.type === "item_completed" && payload.item?.type === "UserMessage") {
+    if (payload.thread_id && payload.thread_id !== resumeId) return null;
+    const parts = payload.item.content;
+    if (!Array.isArray(parts) || parts.length !== 1 || parts[0]?.type !== "text") return null;
+    text = parts[0].text;
+  } else if (row?.type === "event_msg" && payload?.type === "user_message") {
+    text = payload.message;
+  } else if (row?.type === "response_item" && payload?.type === "message" && payload.role === "user") {
+    const parts = payload.content;
+    if (!Array.isArray(parts) || parts.length !== 1 || parts[0]?.type !== "input_text") return null;
+    text = parts[0].text;
+  } else return;
+  const at = Date.parse(row.timestamp);
+  if (!Number.isFinite(at) || typeof text !== "string" || text.length > 65536 || !text.trim()) return null;
+  const turnId = payload.turn_id || payload.turnId;
+  return { at, text: text.trim(), turnId: typeof turnId === "string" ? turnId : undefined };
+}
+
 /** 只核对索引已定位的主会话尾部。遇到撤回、截断或无时间的输入，不能倒退取上一轮。 */
 export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cursor?: { offset?: number }) {
   const { providerId, filePath, resumeId } = item;
@@ -26,25 +48,11 @@ export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cur
     if (!lines[i].trim()) continue;
     let row;
     try { row = JSON.parse(lines[i]); } catch { return; }
-    let text: string;
-    let at = Date.parse(row?.timestamp);
-    let through: number | undefined;
-    let turnId: string | undefined;
     if (providerId === "codex") {
-      const payload = row?.payload;
-      if (row?.type === "event_msg" && payload?.type === "item_completed" && payload.item?.type === "UserMessage") {
-        if (payload.thread_id && payload.thread_id !== resumeId) return;
-        const parts = payload.item.content;
-        if (!Array.isArray(parts) || parts.length !== 1 || parts[0]?.type !== "text") return;
-        text = parts[0].text;
-      } else if (row?.type === "event_msg" && payload?.type === "user_message") {
-        text = payload.message;
-      } else if (row?.type === "response_item" && payload?.type === "message" && payload.role === "user") {
-        const parts = payload.content;
-        if (!Array.isArray(parts) || parts.length !== 1 || parts[0]?.type !== "input_text") return;
-        text = parts[0].text;
-      } else continue;
-      turnId = payload.turn_id || payload.turnId;
+      const input = parseCodexTurnInput(row, resumeId);
+      if (input === undefined) continue;
+      if (!input) return;
+      let turnId = input.turnId;
       // 新版的用户事件通常不重复携带轮次号，向前只找本轮上下文。
       for (let j = i - 1; j >= 0 && !turnId; j--) {
         let prior;
@@ -55,7 +63,13 @@ export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cur
         }
         if (prior.payload?.type === "task_complete" || prior.payload?.type === "turn_aborted") break;
       }
-    } else if (providerId === "claude") {
+      return { ...input, turnId: typeof turnId === "string" ? turnId : undefined };
+    }
+    let text: string;
+    let at = Date.parse(row?.timestamp);
+    let through: number | undefined;
+    let turnId: string | undefined;
+    if (providerId === "claude") {
       if (row?.type !== "user") continue;
       if (row.sessionId !== resumeId || row.isSidechain || row.isMeta) return;
       const body = row.message?.content;

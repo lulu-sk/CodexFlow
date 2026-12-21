@@ -25,6 +25,11 @@ type Pending = { event: Notice; candidates: Map<Terminal, Turn>; expires: number
 type Delivery = Notice & { ptyId: string; startedAt?: number; binding?: string; restore?: boolean; finishedAt?: number; outcome?: Turn["outcome"] };
 const PENDING_MS = 120_000;
 
+/** 已提交的轮次在结束后仍可短暂等待索引补齐。 */
+function waitingForHistory(turn: Turn | undefined, now: number) {
+  return !!turn?.prompts.size && !turn.confirmed && (!turn.end || now - turn.end < PENDING_MS);
+}
+
 /** 两种 WSL 共享名指向同一文件，发行版及 Linux 文件名大小写仍需区分。 */
 function historyFileKey(file: string) {
   const info = uncToWsl(file.replace(/\//g, "\\"));
@@ -226,10 +231,19 @@ export class SessionOwnership {
     this.deliver(t, event);
   }
 
+  /** 没有标签等待关联时，索引器无需解析本轮输入。 */
+  needsTurnInput(provider: string) {
+    const now = Date.now();
+    for (const t of this.live.values()) {
+      if (t.provider === provider && waitingForHistory(t.turn, now)) return true;
+    }
+    return false;
+  }
+
   /** 只读取有本轮提交且尚未确认的项目增量，整批核对后再写回。 */
   async observe(items: readonly Item[], read: (item: Item, cursor: { offset?: number }) => Promise<Input | undefined>) {
     const now = Date.now();
-    const waiting = [...this.live.values()].filter(t => t.turn?.prompts.size && !t.turn.confirmed && (!t.turn.end || now - t.turn.end < PENDING_MS));
+    const waiting = [...this.live.values()].filter(t => waitingForHistory(t.turn, now));
     if (!waiting.length) return;
     const batch = new Map<Terminal, Turn>();
     let overflow = false;

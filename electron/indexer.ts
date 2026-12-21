@@ -12,6 +12,7 @@ import { getSessionsRootCandidatesFastAsync, type SessionsRootCandidate, type Ws
 export { resolveAccessibleHistoryFilePath } from "./agentSessions/shared/path";
 import { safeWindowSend } from "./ipcSafe";
 import { sessionEvents } from "./sessionEvents";
+import { parseCodexTurnInput, readHistoryTurnInput } from "./historyTurnInput";
 import { detectResumeInfo, detectRuntimeShell, detectRuntimeShellFromContent } from "./history";
 import type { HistorySummary, Message, MessageContent, RuntimeShell } from "./history";
 import settings from "./settings";
@@ -78,6 +79,7 @@ type Details = {
   runtimeShell?: RuntimeShell;
   codexRelationship?: CodexSessionRelationship;
   codexHistoryDependencies?: CodexHistoryDependency[];
+  codexInput?: ReturnType<typeof parseCodexTurnInput>;
 };
 
 type PersistIndex = {
@@ -492,7 +494,7 @@ function getIndexerWindow(): BrowserWindow | null {
 }
 
 function stripDetailsForPersist(details: Details): Details {
-  const { messages, ...rest } = details as Details & { messages?: Message[] };
+  const { messages, codexInput, ...rest } = details;
   return { ...rest, messages: [] };
 }
 
@@ -1052,6 +1054,11 @@ async function upsertIndexedFile(
     if (previousSummary && !previousSummary.geminiContextOnly)
       safeWindowSend(getIndexerWindow(), "history:index:remove", { filePath: before.filePath }, { tag: "indexer", suppressMs: 1000 });
   } else if (item) {
+    // Windows 持续写入时修改时间可能停在首轮。仅为归属核对补充输入时间，不改变列表排序。
+    const input = item.filePath === before.filePath ? details.codexInput : undefined;
+    const candidate = input && input.at > item.date ? { ...item, date: input.at } : item;
+    // 有明确轮次时复用刚解析的输入，避免长输出把它挤出文件尾部。正文不写入索引或发给窗口。
+    void sessionEvents.ownership?.observe([candidate], input?.turnId ? async () => input : readHistoryTurnInput).catch(() => {});
     sessionEvents.indexed?.(item);
     safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
   }
@@ -1395,6 +1402,8 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
   let prefixAcc: string = ""; // 前缀累积用于提取 <cwd> 或 CWD 行
   const chunk = 256 * 1024;
   const historyStream = await openCodexHistoryStream(fp, chunk);
+  const needsInput = sessionEvents.ownership?.needsTurnInput("codex");
+  let codexInput: Details["codexInput"];
   // 说明类去重：会话头 instructions 与用户 <user_instructions> 可能重复
   const __seenInstructions = new Set<string>();
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1440,6 +1449,10 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
           if (!line) continue;
           try {
             const obj = JSON.parse(line);
+            if (needsInput) {
+              const input = parseCodexTurnInput(obj, resumeId || id);
+              if (input !== undefined) codexInput = input;
+            }
             const threadName = extractCodexThreadNameFromRecord(obj);
             if (threadName) {
               title = threadName;
@@ -1664,7 +1677,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
             } else {
               pushMessage({ role: String(obj.role || obj.type || 'unknown'), content: [{ type: String(obj.type || 'unknown'), text: pretty(obj) }] });
             }
-          } catch { skipped++; }
+          } catch { skipped++; codexInput = undefined; }
           finally { lineIndex++; }
         }
       };
@@ -1727,7 +1740,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         const finalResumeId = resumeId || id;
         // 在生成标题前复制短预览，避免 V8 的字符串切片让整条长消息常驻索引。
         if (preview) preview = structuredClone(preview);
-        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexHistoryDependencies: historyStream.codexHistoryDependencies });
+        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexInput, codexHistoryDependencies: historyStream.codexHistoryDependencies });
       });
       rs.on('error', (error) => {
         if (error instanceof CodexHistoryReadLimitError) {

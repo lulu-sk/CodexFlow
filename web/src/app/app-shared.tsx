@@ -1382,20 +1382,18 @@ function buildProviderStartupCmdWithInitialPrompt(args: {
   const promptSeparator = args.providerId === "codex" ? " -- " : " ";
 
   if (isCmdTerminal(args.terminalMode)) {
-    const flattenedPrompt = prompt.replace(/\r\n/g, " ").replace(/\r/g, " ").replace(/\n/g, " ").trim();
-    if (!flattenedPrompt) return base;
     if (args.providerId === "claude") {
       const baseArgv = splitCommandLineToArgv(base);
       const argv = baseArgv.length > 0 ? baseArgv : ["claude"];
-      return buildCmdCall([...argv, flattenedPrompt]);
+      return buildCmdCall([...argv, prompt]);
     }
     if (args.providerId === "gemini" || args.providerId === "antigravity") {
       const baseArgv = splitCommandLineToArgv(base);
       const argv = baseArgv.length > 0 ? baseArgv : [args.providerId === "antigravity" ? "agy" : "gemini"];
       const hasI = argv.includes("-i") || argv.includes("--interactive");
-      return buildCmdCall(hasI ? [...argv, flattenedPrompt] : [...argv, "-i", flattenedPrompt]);
+      return buildCmdCall(hasI ? [...argv, prompt] : [...argv, "-i", prompt]);
     }
-    return `${base}${promptSeparator}${cmdArgToken(flattenedPrompt)}`.trim();
+    return `${base}${promptSeparator}${cmdArgToken(prompt)}`.trim();
   }
 
   if (args.terminalMode !== "wsl") {

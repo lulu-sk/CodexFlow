@@ -4,6 +4,9 @@ import os from "node:os";
 import path from "node:path";
 import { Compressor } from "zstd-napi";
 import { CodexHistorySource } from "./codexHistoryStorage";
+import { sessionEvents } from "./sessionEvents";
+import { SessionOwnership } from "./sessionOwnership";
+import * as turnInputs from "./historyTurnInput";
 import { loadCodexStateSnapshot, type CodexStateSnapshotEntry } from "./codexStateSnapshot";
 
 vi.mock("./codexStateSnapshot", () => ({ loadCodexStateSnapshot: vi.fn(async () => []) }));
@@ -317,6 +320,50 @@ describe("electron/indexer Antigravity 历史日期", () => {
 });
 
 describe("electron/indexer Codex preview", () => {
+  it("Codex 文件时间停在首轮时仍能核对追加输入，工具输出不重复读取或改变列表时间", async () => {
+    const now = Date.now() - 1000;
+    const modified = new Date(now - 300_000);
+    const cwd = "/workspace/project";
+    const filePath = await createCodexSessionFile([{ type: "session_meta", payload: { id: "session", cwd } }]);
+    const send = vi.fn();
+    const ledger = new SessionOwnership(send);
+    ledger.open("pty", "tab", "codex", [cwd], 1);
+    ledger.action(1, "pty", "start", now, "本轮输入");
+    const read = vi.spyOn(turnInputs, "readHistoryTurnInput");
+    const parse = vi.spyOn(turnInputs, "parseCodexTurnInput");
+    const observe = vi.spyOn(ledger, "observe");
+    const previous = sessionEvents.ownership;
+    sessionEvents.ownership = ledger;
+    /** 模拟 Windows 上持续写入同一个文件，关闭前修改时间不变。 */
+    const append = async (at: number, ...payloads: unknown[]) => {
+      await fsp.appendFile(filePath, payloads.map(payload => JSON.stringify({ type: "event_msg", timestamp: new Date(at).toISOString(), payload }) + "\n").join(""));
+      await fsp.utimes(filePath, modified, modified);
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+      await observe.mock.results.at(-1)?.value;
+    };
+    try {
+      const message = { type: "item_completed", thread_id: "session", turn_id: "turn",
+        item: { type: "UserMessage", content: [{ type: "text", text: "本轮输入" }] } };
+      await append(now + 5, message, { ...message, thread_id: "other" });
+      expect(send).not.toHaveBeenCalled();
+      await append(now + 10, { type: "user_message", message: "其他输入" });
+      await append(now + 20, { type: "token_count" });
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      await append(now + 30, message, { type: "tool_output", output: "x".repeat(160 * 1024) });
+      expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ binding: "session" }));
+      expect(JSON.stringify((global as any).__indexer.details)).not.toContain("本轮输入");
+      parse.mockClear();
+      await append(now + 40, { type: "token_count" });
+      expect(parse).not.toHaveBeenCalled();
+      expect(read).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+      expect(getIndexedSummaries()[0].date).toBeCloseTo(modified.getTime(), 0);
+    } finally {
+      sessionEvents.ownership = previous;
+    }
+  });
+
   it("长消息只复制首行预览，仍能识别后续记录里的终端类型", async () => {
     const preview = "请检查这份很长的日志并总结其中的问题";
     const filePath = await createCodexSessionFile([

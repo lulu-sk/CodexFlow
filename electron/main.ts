@@ -1006,7 +1006,6 @@ const ownership = new SessionOwnership((owner, message) => {
 });
 sessionEvents.ownership = ownership;
 sessionEvents.indexed = item => {
-  void ownership.observe([item], readHistoryTurnInput).catch(() => {});
   const owners = ownership.historyOwners(item);
   owners.delete(mainWindow?.webContents.id ?? -1);
   if (!owners.size) return;
