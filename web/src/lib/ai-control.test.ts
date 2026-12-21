@@ -42,6 +42,8 @@ it("不在普通消息和原生命令上附加提示", () => {
   expect(needsControlHint("gemini", "给第三个页签改名")).toBe(true);
   expect(needsControlHint("gemini", "start a new chat")).toBe(true);
   expect(needsControlHint("antigravity", "填写 build 命令")).toBe(true);
+  expect(needsControlHint("gemini", "把缓存加到保留项")).toBe(true);
+  expect(needsControlHint("antigravity", "调整初始化命令")).toBe(true);
   expect(needsControlHint("antigravity", "写一个函数")).toBe(false);
   expect(needsControlHint("gemini", "/session")).toBe(false);
   expect(needsControlHint("gemini", "请问一下第三个标签页")).toBe(true);

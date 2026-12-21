@@ -509,7 +509,7 @@ export interface ProjectsAPI {
   scan(args?: { roots?: string[] }): Promise<{ ok: boolean; projects?: Project[]; error?: string }>;
   add(args: { winPath: string; dirRecord?: { providerId: string; recordedAt?: number } }): Promise<{ ok: boolean; project?: Project | null; error?: string }>;
   /** 更新项目级 worktree 后置设置。 */
-  updateWorktreePostSetup(args: { id: string; config?: WorktreePostSetupConfig | null }): Promise<{ ok: boolean; project?: Project | null; error?: string }>;
+  updateWorktreePostSetup(args: { id: string; config?: WorktreePostSetupConfig | null; expected?: WorktreePostSetupConfig }): Promise<{ ok: boolean; project?: Project | null; error?: string }>;
   /** 移除“自定义引擎目录记录”。若项目已确认存在内置会话，仅清空记录；否则从列表移除该项目。 */
   removeDirRecord(args: { id: string }): Promise<{ ok: boolean; removed: boolean; project?: Project | null; error?: string }>;
   touch(id: string): void;

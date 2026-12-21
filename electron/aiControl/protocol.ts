@@ -15,6 +15,7 @@ export type CompletionPlan = { onComplete?: Mode; onQuestion?: Mode; onApproval?
 type TabTarget = { dir?: string; tabId?: string; tabNumber?: number; index?: number; name?: string; windowId?: string };
 export type Answer = { requestId: string; decision?: "allow" | "deny"; choice?: number; answers?: (string | string[])[] };
 export type InputKind = "question" | "approval";
+export type SetupChange = { items?: string[]; add?: string[]; command?: string; applyAfterReset?: boolean };
 export type SessionInfo = { startedAt?: number; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
 export type ControlAction =
   | { op: "status" }
@@ -31,6 +32,7 @@ export type ControlAction =
   | ({ op: "session"; target?: string; dir?: string; admin?: boolean; agent: AgentPlan } & CompletionPlan)
   | { op: "terminal"; dir?: string; admin: true }
   | { op: "workspace"; base?: string; branch?: string; items: (AgentPlan & CompletionPlan)[]; remarkBase?: string | boolean }
+  | { op: "setup"; change?: SetupChange }
   | { op: "delete" | "reset" | "merge"; target: string }
   | { op: "build" | "run"; target?: string; command: string; cwd?: string; save?: boolean };
 export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
@@ -46,7 +48,7 @@ export type WorkspaceAgent = { index: number; recipient: string; tabId: string; 
 export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
 
 const help = {
-  help: "CodexFlow: session [provider], workspace [count] [provider], status, models, terminal (admin), tabs, rename, close, latest, send, watch, answer, cancel, interrupt, build, run, delete/reset/merge ID. help <command>. Options as JSON or UTF-8 stdin with <command> -.",
+  help: "CodexFlow: session [provider], workspace [count] [provider], setup (worktree settings), status, models, terminal (admin), tabs, rename, close, latest, send, watch, answer, cancel, interrupt, build, run, delete/reset/merge ID. help <command>. Options as JSON or UTF-8 stdin with <command> -.",
   status: "status returns project IDs in this group. Only use those IDs. Omitted targets default to this session's project.",
   models: "models [codex|claude|gemini|antigravity|grok] lists model IDs and effort levels.",
   session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. Prompts follow AI control settings. Events: help watch.',
@@ -60,7 +62,8 @@ const help = {
   answer: 'answer {"requestId":"ID","choice":2} for a numbered Codex or Gemini question, {"requestId":"ID","answers":["label",["A","B"]]} for Claude in question order (text or multiple labels), or {"requestId":"ID","decision":"allow"} (allow once or deny) for approval. Only the subscribed caller can use a live requestId once.',
   cancel: 'cancel {"tabId":"ID"} removes your subscription and pending replies for this tab. Does not stop the task.',
   interrupt: 'interrupt {"tabId":"ID"} requests interruption of the active turn. Does not close the tab.',
-  workspace: 'workspace [count] [provider] creates 1-8 worktrees with a tab each, e.g. workspace 2 claude. Defaults: one, current provider, current committed tip (no dirty edits). Options instead: {"base":"ID","branch":"local-branch","remarkBase":"name","items":[{"provider":"codex","model":"ID","effort":"high","task":"...","remark":"A","onComplete":"reply"},{"reuse":"ID"}]}. Use count instead of items for copies. Events: help watch. remarkBase: true numbers the base label, string sets prefix, false/omitted skips naming. reuse keeps branch and label.',
+  workspace: 'workspace [count] [provider] creates 1-8 worktrees with a tab each, e.g. workspace 2 claude. Defaults: one, current provider, current committed tip (no dirty edits). Options instead: {"base":"ID","branch":"local-branch","remarkBase":"name","items":[{"provider":"codex","model":"ID","effort":"high","task":"...","remark":"A","onComplete":"reply"},{"reuse":"ID"}]}. Use count instead of items for copies. Events: help watch. remarkBase: true numbers the base label, string sets prefix, false/omitted skips naming. reuse keeps branch and label. For retained files and initialization commands use help setup.',
+  setup: 'setup reads the current group’s main project worktree settings. setup {"add":[".tmp/hdr-sdk"]} appends retained files or folders. Use items instead of add to replace the list ([] clears it). Optional command ("" clears it) and applyAfterReset (boolean). Only supplied fields change. Saves immediately after permission, never runs the command. Use project-relative paths.',
   build: 'build or run {"command":"npm run build","cwd":".","target":"ID","save":true} Only command required. Default opens a draft. save:true saves only this action on this project. Never executes.',
   delete: 'delete, reset or merge ID opens the native review dialog for a child worktree. User must confirm. Never report completion from this result.',
 };
@@ -171,6 +174,24 @@ export function parseControl(args: unknown): ControlAction | string {
     : (op === "session" || op === "workspace") && /^[a-z]+$/i.test(input) ? { provider: input.toLowerCase() }
     : JSON.parse(input);
   if (op === "answer") return { op, ...parseAnswer(body) };
+  if (op === "setup") {
+    const data = fields(body, ["items", "add", "command", "applyAfterReset"]);
+    if (!Object.keys(data).length) return { op };
+    if ("items" in data && "add" in data) throw new Error("Use items or add");
+    const change: SetupChange = {};
+    for (const key of ["items", "add"] as const) {
+      const paths = data[key];
+      if (paths === undefined) continue;
+      if (!Array.isArray(paths) || (key === "add" && !paths.length)) throw new Error("Expected paths in " + key);
+      change[key] = paths.map(path => str(path, key, 1024)!);
+    }
+    if ("command" in data) change.command = data.command === "" ? "" : str(data.command, "command", 4096);
+    if ("applyAfterReset" in data) {
+      if (typeof data.applyAfterReset !== "boolean") throw new Error("Expected boolean applyAfterReset");
+      change.applyAfterReset = data.applyAfterReset;
+    }
+    return { op, change };
+  }
   if (op === "cancel" || op === "interrupt" || op === "close" || op === "rename") {
     const data = fields(body, op === "rename" ? ["tabId", "name"] : ["tabId"]);
     const tabId = str(data.tabId, "tabId");

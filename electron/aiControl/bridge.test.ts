@@ -645,6 +645,18 @@ describe("应用内联动", () => {
     } finally { bridge.stop(); }
   });
 
+  it("工作区设置支持查询和局部修改，拒绝歧义参数、跨项目请求和多行命令", () => {
+    expect(parseControl(["help"])).toContain("setup");
+    expect(parseControl(["help", "workspace"])).toContain("help setup");
+    expect(parseControl(["help", "setup"])).toContain("add");
+    expect(parseControl(["setup"])).toEqual({ op: "setup" });
+    for (const change of [{ add: [".tmp/cache"] }, { items: [], command: "", applyAfterReset: false }])
+      expect(parseControl(["setup", JSON.stringify(change)])).toEqual({ op: "setup", change });
+    for (const invalid of [{ target: "other" }, { add: [], items: [] }, { items: [null] }, { add: "file" },
+      { command: "one\ntwo" }, { command: 1 }, { applyAfterReset: 1 }, { execute: true }])
+      expect(() => parseControl(["setup", JSON.stringify(invalid)])).toThrow();
+  });
+
   it("只解析白名单操作和字段，拒绝歧义与越权选项", () => {
     for (const args of [["rename", '{"tabId":"a","name":" "}'], ["close", '{"index":1}'], ["editTab"], ["latest", '{"tabId":"a","text":"no"}'],
       ["watch", '{"tabId":"b","continuous":"yes"}'], ["session", '{"continuous":true}'], ["build", '{"command":"build","save":1}'],
@@ -704,6 +716,7 @@ describe("应用内联动", () => {
     expect(hint).toContain("onComplete=reply");
     expect(hint).toContain("timing=now");
     expect(hint).toContain("workspace [count] [provider]");
+    expect(hint).toContain("help setup");
     expect(withControlHint('codex --model demo -- "task"', "codex", true, "pwsh")).toBe("codex -c 'developer_instructions=" + hint + "' --model demo -- \"task\"");
     expect(withControlHint("codex", "codex", true, "wsl")).toContain('"$CFCTL"');
     expect(withControlHint("codex", "codex", false)).toContain('node "$CFCTL"');

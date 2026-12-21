@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  applySetupChange,
   hasWorktreePostSetupActions,
   isBlockedWorktreePostSetupRelativePath,
   normalizeWorktreePostSetupConfig,
@@ -9,6 +10,15 @@ import {
 } from "./worktree-post-setup";
 
 describe("worktree-post-setup", () => {
+  it("命令行可清空或替换指定字段，拒绝越界或禁止复制的保留项", () => {
+    const current = normalizeWorktreePostSetupConfig({ items: ["rules"], command: "npm ci" });
+    expect(applySetupChange(current, { command: "", applyAfterReset: false })).toEqual({ ...current, command: "", applyAfterReset: false });
+    expect(applySetupChange(current, { items: [] })).toEqual({ ...current, items: [] });
+    expect(applySetupChange(current, { add: [".tmp\\cache"] }).items?.[1].relativePath).toBe(".tmp/cache");
+    for (const path of [".", "../other", "/absolute", ".git/hooks", "node_modules", "web/dist", ".git.\\hooks", "file:stream"])
+      expect(() => applySetupChange(current, { items: ["rules", path] })).toThrow("blocked");
+  });
+
   it("应只接受项目内相对路径", () => {
     expect(normalizeWorktreePostSetupRelativePath("config/local.json")).toBe("config/local.json");
     expect(normalizeWorktreePostSetupRelativePath("config\\local.json")).toBe("config/local.json");

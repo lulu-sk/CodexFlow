@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import type { WorktreePostSetupConfig, WorktreePostSetupItem } from "@/types/host";
+import type { SetupChange } from "../../../electron/aiControl/protocol";
 
 export const WORKTREE_POST_SETUP_BLOCKED_PATHS = new Set([
   ".git",
@@ -82,4 +83,27 @@ export function normalizeWorktreePostSetupConfig(input: unknown): WorktreePostSe
 export function hasWorktreePostSetupActions(config: WorktreePostSetupConfig | null | undefined): boolean {
   const normalized = normalizeWorktreePostSetupConfig(config);
   return (normalized.items?.length || 0) > 0 || !!String(normalized.command || "").trim();
+}
+
+/** 按需读取主项目已保存的配置，不依赖窗口启动时的项目列表，也不触发目录扫描。 */
+export async function readWorktreePostSetup(ownerId: string) {
+  const result = await window.host.projects.list();
+  const owner = result.projects?.find(project => project.id === ownerId);
+  if (!result.ok || !owner) throw new Error(result.error || "Worktree settings unavailable");
+  return { owner, config: normalizeWorktreePostSetupConfig(owner.worktreePostSetup) };
+}
+
+/** 仅合并命令行明确指定的字段，拒绝无效路径，避免替换列表时静默丢项。 */
+export function applySetupChange(current: WorktreePostSetupConfig, change: SetupChange): WorktreePostSetupConfig {
+  const paths = change.items ?? change.add ?? [];
+  for (const path of paths) {
+    const normalized = normalizeWorktreePostSetupRelativePath(path);
+    if (isBlockedWorktreePostSetupRelativePath(normalized) || /[:*?"<>|]|\.(?:\/|$)/.test(normalized))
+      throw new Error("Invalid or blocked worktree path: " + path);
+  }
+  return normalizeWorktreePostSetupConfig({
+    items: change.items ?? [...(current.items ?? []), ...paths],
+    command: change.command ?? current.command,
+    applyAfterReset: change.applyAfterReset ?? current.applyAfterReset,
+  });
 }

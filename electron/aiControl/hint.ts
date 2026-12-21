@@ -12,6 +12,7 @@ export function controlHint(windows: boolean, terminal?: string, provider?: stri
     + " Relay only the exact message. Delegate only the current step. Use names or tab numbers, never adding IDs, headers or progress."
     + " Corrections/context: send timing=now (native Enter, may queue). Known follow-up after completion: session WITHOUT onComplete, then immediately send timing=idle (default, waits automatically) with onComplete=reply for the final answer only."
     + " If you need an answer to decide the next step, include onComplete=reply on that step and end your turn to receive it. Omit it for onward delivery. Never just promise to wait or resend queued/submitted messages."
+    + " For worktree retained files (保留项), initialization commands and reset settings use setup directly. Run help setup for edits (add appends paths)."
     + " Other commands: workspace [count] [provider], tabs, status, help [command]. ok confirms creation.";
 }
 
