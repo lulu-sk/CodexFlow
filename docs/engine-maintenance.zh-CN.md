@@ -27,7 +27,7 @@
 
 **只做联动验证**　定时发送、项目默认模型、跨窗口移交、自动提交、收藏和缓存，随它们依赖的输入或信号变化再[按影响复查](#按影响复查)。布局、图标、截图、翻译、反馈、版本发布及通用 Git（版本管理）操作不列入引擎清单。
 
-**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)，模型切换核对至 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c)，Antigravity 密钥核对至 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb)，Codex 和 Claude Code 通知钩子核对至 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
+**核对基线**　CodexFlow 1.1.0，初始代码快照 `e819ec5`，安装与启动核对至 `91d65ba`，输入菜单核对至 2026-12-21 [`ae16e29`](https://github.com/lulu-sk/CodexFlow/commit/ae16e29eb904d1f7947f61367d584aa4993b2d5f)，会话关联核对至 2026-12-21 [`e3375b4`](https://github.com/lulu-sk/CodexFlow/commit/e3375b4eec77e9084c5838e683f15b78b5f1b964)，模型切换核对至 [`5ddd76a`](https://github.com/lulu-sk/CodexFlow/commit/5ddd76a679860578f30de8eb851e88cf2f5a997c)，Antigravity 密钥核对至 [`764149a`](https://github.com/lulu-sk/CodexFlow/commit/764149aa4caf3ad306cecfc8d4cde2466639e8cb)，Codex 和 Claude Code 通知钩子核对至 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8)，Gemini 和 Antigravity 通知钩子核对至 [`4ceb402`](https://github.com/lulu-sk/CodexFlow/commit/4ceb402a7534608133e7649468e5efb15a17ee16)。共 101 项，其中 20 项共用、81 项为引擎专属。每行只标主要触发条件。日期为该行为的相关提交日（`%cs`），可能是首次接入或一次修复。变基会改变日期，不能据此推断上游发版日或最后实测时间。版本号和型号来自初始快照。
 
 ### 五个引擎的启动和完成信号
 
@@ -81,7 +81,7 @@
 
 | 维护项（点击查看依据） | 触发 | 具体查什么 | 相关提交 |
 | --- | --- | --- | --- |
-| [通09 回调和终端通知](../web/src/App.tsx#L4877) | 升级 | 核对[回调配置](../electron/main.ts#L3226)、脚本参数和[事件文件](../electron/notifyLines.ts)，保留用户已有配置。Windows 优先找到旧版 Node.js 时，确认 Codex 和 Claude Code 的[通知钩子](../electron/notificationHook.ts#L8)仍用内置 Node.js，应用路径失效时跳过执行，WSL 仍用发行版内的 Node.js。区分开始、失败和取消。事件分片、换行或多源重复时，[区分待答与完成](../web/src/app/app-shared.tsx#L1765)，一轮只报一次完成。 | 2026-12-21 [`dadcba7`](https://github.com/lulu-sk/CodexFlow/commit/dadcba73af10a49ad9683d6f0bae614ab83ce8d8) |
+| [通09 回调和终端通知](../web/src/App.tsx#L4877) | 升级 | 核对[回调配置](../electron/main.ts#L3226)、脚本参数和[事件文件](../electron/notifyLines.ts)，保留用户已有配置。Windows 优先找到旧版 Node.js 时，确认 Codex、Claude Code、Gemini 和 Antigravity 的[通知钩子](../electron/notificationHook.ts#L8)仍用内置 Node.js，应用路径失效时跳过执行，WSL 仍用发行版内的 Node.js。区分开始、失败和取消。事件分片、换行或多源重复时，[区分待答与完成](../web/src/app/app-shared.tsx#L1765)，一轮只报一次完成。 | 2026-12-21 [`4ceb402`](https://github.com/lulu-sk/CodexFlow/commit/4ceb402a7534608133e7649468e5efb15a17ee16) |
 | [通10 消息属于哪个标签](../web/src/lib/agent-completion-routing.ts) | 格式 | 核对会话号、轮次、标签、时间和目录。历史能打开也要查[本轮输入匹配](../electron/historyTurnInput.ts)与[会话归属](../electron/sessionOwnership.ts)。同目录双开、终端内切会话或旧事件迟到时，不得串台。 | 2026-12-19 `da66d44` |
 | [通11 忙时补充、代答和中断](../electron/aiControl/bridge.ts) | 升级 | 核对各引擎的[排队和代答能力](./session-status.zh-CN.md#对方忙时怎么办)。代为中断只支持 Codex 和 Claude，按 Esc（退出键）可能只关菜单。[确认任务状态](../web/src/App.tsx#L14162)后再回报。提问或审批菜单变动时，识别不清就交给用户。 | 2026-12-16 `188c70a` |
 
@@ -188,7 +188,7 @@
 | [G03 外部编辑器快捷键](../electron/gemini/version.ts#L212) | 升级 | 核对版本探测和缓存。当前按 `0.38.0` 分界，新版用 Ctrl+G，旧版用 Ctrl+X，未知时依次探测。改键后验证没有重复打开或提交。 | 2026-05-28 `120d30c` |
 | [G04 长消息编辑和粘贴回退](../web/src/lib/TerminalManager.ts#L1942) | 升级 | 检查 [Windows 编辑器](../electron/gemini/windowsEditor.ts)与 [WSL 超长消息通道](../electron/gemini/wslEditor.ts)的 `EDITOR`、`VISUAL`、临时文件和回执。仅写入不走编辑器。回退粘贴时核对 `Pasted Text`（行数或字符数）和回车延迟，防止提交变成换行。 | 2026-05-28 `120d30c` |
 | [G05 图片保存与引用](../electron/gemini/projectTemp.ts) | 格式 | 用 `projects.json`、`.project_root` 识别临时目录，检查项目重名、`tmp/项目/images` 和 [`@路径` 转义](../web/src/lib/gemini-attachments.ts)。核对 WSL、空格和历史 `inlineData` 内嵌图。 | 2026-12-10 `b854263` |
-| [G06 回调配置和通知](../electron/gemini/notifications.ts) | 升级 | 核对 `hooksConfig.enabled`、禁用列表和旧字段迁移。`BeforeAgent` 开始，`AfterAgent` 结束。优先读取当轮历史，检查 `prompt_response` 回退。历史以错误结束且返回空或 `[no response text]` 时应报失败。 | 2026-12-13 `ed9ecce` |
+| [G06 回调配置和通知](../electron/gemini/notifications.ts) | 升级 | 核对 `hooksConfig.enabled` 和旧字段迁移。Windows 用 PowerShell 调用内置 Node.js。合并重复命令后，按命令禁用的钩子应保持禁用，自定义组、参数和超时不变。`BeforeAgent` 开始，`AfterAgent` 结束。优先读取当轮历史，检查 `prompt_response` 回退。历史以错误结束且返回空或 `[no response text]` 时应报失败。 | 2026-12-21 [`4ceb402`](https://github.com/lulu-sk/CodexFlow/commit/4ceb402a7534608133e7649468e5efb15a17ee16) |
 | [G07 提问与工具审批](../web/src/lib/ai-control-input.ts#L43) | 升级 | `Notification` 中 `ToolPermission` 的 `details.type=ask_user` 表示提问。另核对 [OSC 9 与 777](../web/src/App.tsx#L5922) 的 `Gemini CLI needs your attention`（等待处理）及分片。只代答完整、稳定的单选菜单，审批只提醒。 | 2026-12-16 `188c70a` |
 
 ### 登录、额度和历史
@@ -223,7 +223,7 @@
 | [A09 旧版会话数据库](../electron/agentSessions/antigravity/parser.ts) | 格式 | 核对 `steps`、`trajectory_meta` 和 `step_payload` 的二进制字段编号、步骤类型、工具文本和工作目录。共享盘读锁冲突时检查只读副本、未合并写入和中文路径。 | 2026-12-13 `b0c4a8b` |
 | [A10 新版正文与父子关系](../electron/agentSessions/antigravity/transcript.ts) | 格式 | 检查 `brain/编号/.system_generated/logs/transcript_full.jsonl`。同一步取最后记录，提取 `USER_REQUEST`，按调用号配对问答，核对 `parent_conversation_id` 与 `parent_cascade_id`。 | 2026-12-13 `1b50400` |
 | [A11 摘要、活动时间与开发工具记录](../electron/agentSessions/antigravity/transcript.ts#L159) | 格式 | 核对 `conversation_summaries.db` 里的 `last_modified_time`、`workspace_uris`、标题和摘要。开发工具仅存加密记录时只能显示可读摘要，不能据此推定已有正文或支持标签自动改名。 | 2026-12-10 `42e8edb` |
-| [A12 计时与完成正文](../electron/antigravity/notifications.ts) | 升级 | 核对 `.gemini/config/hooks.json`。`rootConversationId` 排除子任务，`PreInvocation` 只计主会话首调。`Stop` 看 `terminationReason` 和 `error`，区分取消、失败和成功。缺正文只尝试不超过 4 MiB 的本机会话库，跳过网络路径，新版逐行记录只触发历史刷新。 | 2026-12-13 `ed9ecce` |
+| [A12 计时与完成正文](../electron/antigravity/notifications.ts) | 升级 | 核对 `.gemini/config/hooks.json`。Windows 从配置目录用相对路径启动 PowerShell 脚本，验证带空格的路径和密钥隔离目录。只合并本目录的默认命令，保留禁用状态和自定义命令。`rootConversationId` 排除子任务，`PreInvocation` 只计主会话首调。`Stop` 看 `terminationReason` 和 `error`，区分取消、失败和成功。缺正文只尝试不超过 4 MiB 的本机会话库，跳过网络路径，新版逐行记录只触发历史刷新。 | 2026-12-21 [`4ceb402`](https://github.com/lulu-sk/CodexFlow/commit/4ceb402a7534608133e7649468e5efb15a17ee16) |
 | [A13 归属与协作](../electron/historyTurnInput.ts#L87) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
 | [A14 整组历史删除](../electron/antigravity/deleteConversation.ts#L84) | 格式 | 复核 `brain/编号`、会话库、辅助文件和摘要、全文索引行。拒绝删除开发工具记录及占用中的会话。**回收站失败会直接删除**，用副本验证新增附件和失败后的残留。 | 2026-12-13 `60d18c3` |
 
