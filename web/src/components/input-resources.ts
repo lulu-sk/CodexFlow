@@ -6,13 +6,14 @@ import type { PathReference } from "@/lib/renderer-draft-recovery";
 import type { HistorySummary } from "@/types/host";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import i18n from "@/i18n/setup";
+import { inputScorer } from "../../../electron/inputSearch";
 
 export type InputPage = "add" | "ref" | "skills" | "actions" | "files" | "rules" | "history" | "projects" | "excerpt" | "windows";
 export type InputPath = { path: string; directory?: boolean; rule?: boolean; reference?: PathReference };
 export type InputRow = {
   name: string; icon: LucideIcon; hint?: string; description?: string; disabled?: string;
   to?: InputPage; pick?: "files" | "folder"; resource?: InputPath; session?: HistorySummary;
-  text?: string; skill?: string; command?: string; shortDescription?: string; searchText?: string;
+  text?: string; skill?: string; skillPath?: string; command?: string; shortDescription?: string; searchText?: string; alias?: string;
 };
 
 /** Codex 未提供显示名时，把调用名分词展示，保留插件前缀和常见缩写。 */
@@ -23,6 +24,18 @@ function codexTitle(name: string) {
   });
 }
 
+/** 标题、命令和应用名按最高分排序，路径、进程号等仍可直接搜索。 */
+export function rankInputRows(rows: InputRow[], query: string) {
+  const score = inputScorer(query);
+  const needle = query.trim().toLowerCase();
+  return rows.map(row => {
+    const name = row.command?.slice(1) || row.skill?.slice(1) || row.hint;
+    const value = Math.max(score(row.name), score(name), score(row.alias), score(row.resource?.path));
+    return { row, value: value || ((row.searchText ?? row.description?.toLowerCase())?.includes(needle) ? 0.5 : 0) };
+  }).filter(item => item.value > 0).sort((a, b) => b.value - a.value ||
+    (a.row.name < b.row.name ? -1 : a.row.name > b.row.name ? 1 : 0)).map(item => item.row);
+}
+
 /** 仅为当前打开的来源读取数据，历史正文等选定会话后再加载。 */
 export async function inputResources(page: InputPage, query: string, provider: string, root?: string, wsl?: boolean,
   distro?: string, directory?: boolean, session?: HistorySummary): Promise<InputRow[]> {
@@ -31,27 +44,29 @@ export async function inputResources(page: InputPage, query: string, provider: s
   if (page === "windows") {
     const result = await utils.inputWindows();
     if (!result.ok) throw Error();
+    const unknown = t("unknown");
     return (result.items || []).map(item => {
-      const description = t("windowInfo", { ...item, pid: String(item.pid), path: item.path || t("unknown") });
-      return { name: item.title, icon: AppWindow, hint: item.app, description, text: description + "\n" };
+      const description = t("windowInfo", { ...item, pid: String(item.pid), path: item.path || unknown });
+      return { name: item.title, icon: AppWindow, hint: item.app, description, searchText: description.toLowerCase(), text: description + "\n" };
     });
   }
   if (page === "skills" || page === "actions") {
     if (!isBuiltInAgentProviderId(provider)) return [];
     const result = await utils.inputSkills({ provider, root, wsl, distro });
     if (!result.ok) throw Error();
+    const codex = provider === "codex";
+    const builtin = t("builtin"), project = t("project"), personal = t(codex ? "localFile" : "personal"), disabled = t("disabled");
     return (result.items || []).map(item => {
-      const codex = provider === "codex";
       const name = item.displayName || (codex ? codexTitle(item.name) : item.name);
       const skill = (codex ? "$" : "/") + item.name;
       const { origin, sourceName, description, shortDescription } = item;
-      const hint = origin === "system" || origin === "bundled" ? t("builtin")
+      const hint = origin === "system" || origin === "bundled" ? builtin
         : sourceName ? t(provider === "gemini" ? "extensionSource" : "pluginSource", { name: sourceName })
-        : t(origin || (item.project ? "project" : codex ? "localFile" : "personal"));
+        : origin ? t(origin) : item.project ? project : personal;
       // 长介绍只在载入列表时处理一次，移动选中项和逐字筛选都复用结果。
       const searchText = [name, skill, hint, page === "skills" ? shortDescription : "", page === "skills" ? description : ""].join(" ").toLowerCase();
-      return { name, icon: Layers, skill, hint, description, shortDescription, searchText,
-        disabled: item.disabled ? t("disabled") : undefined };
+      return { name, icon: Layers, skill, skillPath: item.skillPath, hint, description, shortDescription, searchText,
+        disabled: item.disabled ? disabled : undefined };
     });
   }
   if (page === "ref" && query) {
@@ -59,8 +74,7 @@ export async function inputResources(page: InputPage, query: string, provider: s
       inputResources("files", query, provider, root), inputResources("rules", query, provider, root),
       inputResources("history", query, provider, root).catch(() => []), inputResources("projects", query, provider, root).catch(() => []),
     ]);
-    const needle = query.toLowerCase();
-    const matches = paths.filter(row => (row.name + " " + row.description).toLowerCase().includes(needle));
+    const matches = rankInputRows(paths, query);
     return [...rules, ...files.filter(file => !rules.some(rule => rule.resource?.path === file.resource?.path)).slice(0, 20),
       ...sessions.slice(0, 10), ...matches.slice(0, 10)];
   }
@@ -85,15 +99,16 @@ export async function inputResources(page: InputPage, query: string, provider: s
     const [result, git] = await Promise.all([projects.list(), root ? gitWorktree?.statusBatch([root]) : undefined]);
     if (!result.ok) throw Error();
     const entries = new Map<string, InputRow>();
+    const projectLabel = t("project"), treeLabel = t("tree");
     for (const p of result.projects || []) {
-      entries.set(p.winPath.replaceAll("/", "\\").toLowerCase(), { name: p.name, description: p.winPath, icon: Folder, hint: t("project"),
+      entries.set(p.winPath.replaceAll("/", "\\").toLowerCase(), { name: p.name, description: p.winPath, icon: Folder, hint: projectLabel,
         resource: { path: p.winPath, reference: { id: p.id, title: p.name, kind: "project" } } });
     }
     for (const tree of git?.items?.[0]?.worktrees || []) {
       if (tree.prune) continue;
       const path = tree.worktree.replaceAll("/", "\\"), key = path.toLowerCase();
       const name = tree.branch?.replace(/^refs\/heads\//, "") || path.split("\\").pop() || path;
-      entries.set(key, { name, description: path, icon: GitBranch, hint: t("tree"), resource: { path,
+      entries.set(key, { name, description: path, icon: GitBranch, hint: treeLabel, alias: entries.get(key)?.name, resource: { path,
         reference: { id: entries.get(key)?.resource?.reference?.id || path, title: name, kind: "worktree" } } });
     }
     return [...entries.values()];

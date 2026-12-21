@@ -145,6 +145,7 @@ it("Codex 递归到仓库边界和系统目录，按配置选择插件版本并�
   expect(list.map(s => s.name)).toEqual(["local:demo", "nested", "other", "tools:check", "builtin"]);
   expect(list.filter(s => s.disabled).map(s => s.name)).toEqual(["tools:check", "builtin"]);
   expect(list[0]).toMatchObject({ sourceName: "local", project: true });
+  expect(list[1].skillPath).toBe(path.join(group, "nested", "SKILL.md"));
   expect(list.at(-1)?.origin).toBe("system");
 });
 

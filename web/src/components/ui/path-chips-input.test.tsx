@@ -294,6 +294,39 @@ async function dispatchContextMenu(target: HTMLElement): Promise<{ allowed: bool
 }
 
 describe("输入框简洁菜单", () => {
+  it("Codex 带附件输入 $SU 时首选超级工作，回车仅替换查询", async () => {
+    vi.useFakeTimers();
+    const items = [
+      { name: "visualize:visualize", displayName: "Visualize" },
+      { name: "su", disabled: true },
+      { name: "super-work", displayName: "超级工作" },
+    ];
+    vi.stubGlobal("host", { utils: { inputSkills: vi.fn().mockResolvedValue({ ok: true, items }) } });
+    const mounted = createMountedRoot();
+    const onChipsChange = vi.fn(), send = vi.fn();
+    /** 由父组件保存草稿，模拟实际输入和回车插入。 */
+    function SkillInput() {
+      const [draft, setDraft] = useState("");
+      return <PathChipsInput multiline stableLayout providerId="codex" onSessionCommand={send}
+        chips={[createPathChip({ fileName: "example.png" })]} onChipsChange={onChipsChange}
+        draft={draft} onDraftChange={setDraft} />;
+    }
+    try {
+      await act(async () => mounted.root.render(<SkillInput />));
+      const editor = getEditor(mounted.host);
+      await dispatchInput(editor, "请 $SU", "insertText");
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const rows = document.querySelectorAll('[role="option"]');
+      expect(rows).toHaveLength(2);
+      expect(rows[0].textContent).toContain("超级工作");
+      expect(rows[1].textContent).toContain("Visualize");
+      await dispatchKeyDown(editor, { key: "Enter" });
+      expect(editor.value).toBe("请 $super-work ");
+      expect(send).not.toHaveBeenCalled();
+      expect(onChipsChange).not.toHaveBeenCalled();
+    } finally { mounted.unmount(); vi.unstubAllGlobals(); vi.useRealTimers(); }
+  });
+
   it("技能菜单对齐输入框，筛选只统计技能，键盘可直接插入选中的命令", async () => {
     vi.useFakeTimers();
     const items = Array.from({ length: 38 }, (_, i) => ({

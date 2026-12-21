@@ -4,8 +4,9 @@ import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
 import { AppWindow, ArrowLeft, AtSign, BookOpen, ChartPie, Check, ChevronRight, FilePlus2, Files, FolderPlus, GitBranch, History, Layers, Map, Minimize2, Plus, Slash, SlidersHorizontal, Unplug, X } from "lucide-react";
 import { Button } from "./ui/button";
-import { inputResources, type InputPage, type InputPath, type InputRow } from "./input-resources";
+import { inputResources, rankInputRows, type InputPage, type InputPath, type InputRow } from "./input-resources";
 import { inputTrigger, sessionCommands } from "@/lib/providers/input-actions";
+import { codexSkillMatches } from "@/lib/providers/codex-skill-search";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import type { HistorySummary } from "@/types/host";
 import "./input-tools.css";
@@ -76,13 +77,21 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     { name: t("files"), icon: Files, to: "files", hint: "@/" }, { name: t("rules"), icon: BookOpen, to: "rules" },
     { name: t("history"), icon: History, to: "history" }, { name: t("projects"), icon: GitBranch, to: "projects" },
   ];
-  if (page === "actions") rows = q ? [...actions, ...items] : [...actions, { name: t("allSkills"), icon: Layers, to: "skills", hint: "$" }];
+  if (page === "actions" && !q) rows = [...actions, { name: t("allSkills"), icon: Layers, to: "skills", hint: "$" }];
   if (page === "skills") rows = loading ? [] : [...items, manage];
   const remote = page === "files" || page === "rules" || page === "ref" || page === "history";
-  if (!remote && q) rows = rows.filter(row => (row.searchText ?? [row.name, row.description, row.command, row.hint].join(" ").toLowerCase()).includes(q));
+  const codexSkills = inline && page === "skills" && provider === "codex";
+  const matches = React.useMemo(() => {
+    if (codexSkills) return codexSkillMatches(items, query);
+    if (query.trim() && (page === "projects" || page === "windows" || page === "actions")) return rankInputRows(items, query);
+    return null;
+  }, [codexSkills, page, items, query]);
+  // 命令排在技能前，保持对象引用以便识别计划开关。
+  if (matches) rows = page === "actions" ? [...rankInputRows(actions, query), ...matches] : matches;
+  else if (!remote && q) rows = rows.filter(row => (row.searchText ?? [row.name, row.description, row.command, row.hint].join(" ").toLowerCase()).includes(q));
   const lookup = remote ? query : "";
   const needsData = !!page && !compact && (page !== "ref" && page !== "actions" || !!q);
-  const visible = !!page && !(inline && page === "actions" && q && !rows.length);
+  const visible = !!page && !(inline && q && !rows.length && (page === "actions" || codexSkills && !loading && !notice));
   const skillList = page === "skills" || (page === "actions" && rows.some(row => row.skill));
   // 列表末尾的管理入口不计入技能数。
   const matchingSkills = rows.at(-1) === manage ? rows.length - 1 : rows.length;
@@ -97,7 +106,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
         .then(result => { if (active) setItems(result); })
         .catch(() => { if (active) setNotice(t("failed")); })
         .finally(() => { if (active) setLoading(false); });
-    }, lookup ? 120 : 0);
+    }, !lookup ? 0 : page === "ref" || page === "files" ? 60 : 120);
     return () => { active = false; clearTimeout(timer); };
   }, [page, lookup, needsData, provider, root, wsl, distro, directory, session, i18n.language]);
 
@@ -167,7 +176,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     function track(event: Event) {
       if (!el || (event as InputEvent).isComposing || sending) return;
       const end = el.selectionStart ?? 0;
-      const token = inputTrigger(el.value.slice(0, end));
+      const token = inputTrigger(el.value.slice(0, end), provider);
       if (!token || (!isBuiltInAgentProviderId(provider) && ["skills", "actions"].includes(token.page))) {
         if (page) close(false);
         return;
@@ -244,7 +253,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
           <input ref={search} aria-label={t(page)} placeholder={t(page)} className="min-w-0 flex-1 bg-transparent outline-none" value={query}
             onChange={e => { setQuery(e.target.value); setIndex(0); setNotice(""); }}/>}
         {page === "skills" && !loading && items.length > 0 && <small className="rounded-full bg-neutral-500/10 px-1.5 tabular-nums text-[var(--cf-text-secondary)]">
-          {q && matchingSkills + " / "}{items.length}
+          {q && matchingSkills + " / "}{codexSkills ? items.filter(item => !item.disabled).length : items.length}
         </small>}
         <small className="ml-auto">{engine ? i18n.t(`providers:items.${provider}`) : provider}</small><button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
       </header>}

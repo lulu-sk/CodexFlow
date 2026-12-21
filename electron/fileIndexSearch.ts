@@ -1,17 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { wordStart } from "./inputSearch";
+
 export type RankedRel = {
   rel: string;
   isDir: boolean;
   score: number;
-};
-
-type QueryInfo = {
-  raw: string;
-  needleCodes: number[];
-  hasSlash: boolean;
-  slashSegs: number[][];
 };
 
 /**
@@ -53,20 +48,20 @@ export function searchFileIndexCandidates(args: {
     return out;
   }
 
-  const info = buildQueryInfo(q);
+  const scoreRel = fileScorer(q);
   const top: RankedRel[] = [];
 
   for (const d of (Array.isArray(args.dirs) ? args.dirs : [])) {
     if (!d) continue;
     const rel = String(d);
-    const score = scoreRel(rel, true, info);
+    const score = scoreRel(rel, true);
     if (score <= 0) continue;
     insertTopK(top, { rel, isDir: true, score }, limit);
   }
   for (const f of (Array.isArray(args.files) ? args.files : [])) {
     if (!f) continue;
     const rel = String(f);
-    const score = scoreRel(rel, false, info);
+    const score = scoreRel(rel, false);
     if (score <= 0) continue;
     insertTopK(top, { rel, isDir: false, score }, limit);
   }
@@ -89,146 +84,74 @@ function clampLimit(limit: number): number {
   return Math.max(0, Math.min(50, Math.floor(n)));
 }
 
-/**
- * 中文说明：构造查询的预处理信息（ASCII 大小写不敏感）。
- */
-function buildQueryInfo(q: string): QueryInfo {
-  const needleCodes = toNeedleCodes(q);
-  const hasSlash = q.includes("/");
-  const slashSegs = hasSlash
-    ? q.split("/").filter(Boolean).map((seg) => toNeedleCodes(seg))
-    : [];
-  return { raw: q, needleCodes, hasSlash, slashSegs };
-}
-
-/**
- * 中文说明：将字符串转换为 ASCII 小写码点数组（仅对 A-Z 做折叠）。
- */
-function toNeedleCodes(s: string): number[] {
-  const out: number[] = [];
-  const str = String(s || "");
-  for (let i = 0; i < str.length; i++) {
-    out.push(toLowerAsciiCode(str.charCodeAt(i)));
-  }
-  return out;
-}
-
-/**
- * 中文说明：ASCII 大小写折叠（仅处理 A-Z）。
- */
-function toLowerAsciiCode(code: number): number {
-  if (code >= 65 && code <= 90) return code + 32;
-  return code;
-}
-
-/**
- * 中文说明：判断 hay 是否以 needle 开头（ASCII 大小写不敏感）。
- */
-function startsWithIgnoreCaseAscii(hay: string, needle: number[]): boolean {
-  if (!needle || needle.length === 0) return true;
-  const s = String(hay || "");
-  if (s.length < needle.length) return false;
+/** 普通缩写只扫描词首，避免主进程给每条路径分配回溯状态。 */
+function abbreviationScore(rel: string, path: string, needle: string, boundary: boolean[], from: number) {
+  let at = from - 1, first = -1, gaps = 0;
   for (let i = 0; i < needle.length; i++) {
-    const hc = toLowerAsciiCode(s.charCodeAt(i));
-    if (hc !== needle[i]) return false;
+    const char = needle[i];
+    if (char === " " || char === "*") continue;
+    let next = path[at + 1] === char ? at + 1 : path.indexOf(char, at + 1);
+    if (next < 0) return 0;
+    const contiguous = first >= 0 && next === at + 1 && needle[i - 1] !== " ";
+    if (!contiguous && boundary[i] && next !== from && path[next - 1] !== "/") {
+      while (next >= 0 && !wordStart(rel, next)) next = path.indexOf(char, next + 1);
+      if (next < 0) return 0;
+    }
+    if (first < 0) first = next;
+    else gaps += next - at - 1;
+    at = next;
+  }
+  return (first === from ? 90000 : 9000) - Math.min(gaps, 8000);
+}
+
+/** 缩写被中间目录或单词抢走首字母时，按顺序查找完整片段。 */
+function matchesParts(path: string, parts: string[], rel?: string) {
+  let from = 0;
+  for (const part of parts) {
+    let at = path.indexOf(part, from);
+    if (rel && /[a-z0-9]/.test(part[0])) {
+      while (at >= 0 && !wordStart(rel, at)) at = path.indexOf(part, at + 1);
+    }
+    if (at < 0) return false;
+    from = at + part.length;
   }
   return true;
 }
 
-/**
- * 中文说明：在 hay 中查找 needle 的首次位置（ASCII 大小写不敏感）。
- */
-function indexOfIgnoreCaseAscii(hay: string, needle: number[], fromIndex = 0): number {
-  if (!needle || needle.length === 0) return 0;
-  const s = String(hay || "");
-  const n = needle.length;
-  const start = Math.max(0, Math.min(s.length, Math.floor(fromIndex)));
-  if (n > s.length - start) return -1;
-  for (let i = start; i <= s.length - n; i++) {
-    let ok = true;
-    for (let j = 0; j < n; j++) {
-      const hc = toLowerAsciiCode(s.charCodeAt(i + j));
-      if (hc !== needle[j]) { ok = false; break; }
+/** 连续命中优先，路径和多词查询按完整片段匹配。 */
+function fileScorer(query: string) {
+  const needle = query.toLowerCase();
+  const pathQuery = needle.includes("/");
+  const required = needle.replace(/[ *]/g, "");
+  if (!required) return () => 0;
+  const chars = needle.split("");
+  const boundary = chars.map((char, i) => needle[i - 1] !== "*" && /[a-z0-9]/.test(char));
+  const loose = !pathQuery && required === needle && needle.length >= 3;
+  const parts = pathQuery || required !== needle ? needle.match(/[^ */]+|\//g) ?? [] : [];
+  const leafFirst = pathQuery ? required[required.lastIndexOf("/") + 1] : "";
+  const retry = parts.length > 1 && parts.some(part => part.length > 1);
+  return (rel: string, directory: boolean) => {
+    const path = rel.toLowerCase();
+    if (path.length < required.length || !path.includes(required[required.length - 1])) return 0;
+    if (leafFirst && !path.includes(leafFirst)) return 0;
+    const start = path.lastIndexOf("/") + 1;
+    let value = 0;
+    if (path === needle && (!directory || pathQuery)) value = 500000;
+    else if (path.startsWith(needle, start)) value = 400000;
+    else if (path.startsWith(needle)) value = 300000;
+    else if (path.includes(needle, start)) value = 200000;
+    else {
+      // 仅宽松缩写需要额外验证字符顺序，路径和多词由下方扫描直接判定。
+      if (loose && !matchesParts(path, chars)) return 0;
+      if (!pathQuery && path.includes(required[0], start)) value = abbreviationScore(rel, path, needle, boundary, start);
+      if (value) value += 100000;
+      else if (path.includes(needle)) value = 10000;
+      else if (start || pathQuery) value = abbreviationScore(rel, path, needle, boundary, 0);
+      // 保留 cfg → config 这类非词首缩写作为末位候选。
+      if (!value && (loose || (retry && matchesParts(path, parts, rel)))) value = 0.5;
     }
-    if (ok) return i;
-  }
-  return -1;
-}
-
-/**
- * 中文说明：获取路径的 basename（以 "/" 为分隔符）。
- */
-function basename(rel: string): string {
-  const s = String(rel || "");
-  const i = s.lastIndexOf("/");
-  return i >= 0 ? s.slice(i + 1) : s;
-}
-
-/**
- * 中文说明：子序列匹配得分（ASCII 大小写不敏感）。
- * - 返回 -1 表示不匹配；
- * - 返回越大表示越紧凑/越靠前。
- */
-function scoreSubsequence(hay: string, needle: number[]): number {
-  if (!needle || needle.length === 0) return -1;
-  const s = String(hay || "");
-  let j = 0;
-  let first = -1;
-  let last = -1;
-  for (let i = 0; i < s.length && j < needle.length; i++) {
-    const hc = toLowerAsciiCode(s.charCodeAt(i));
-    if (hc === needle[j]) {
-      if (first < 0) first = i;
-      last = i;
-      j++;
-    }
-  }
-  if (j !== needle.length) return -1;
-  const span = Math.max(1, last - first + 1);
-  const tight = Math.max(0, 200 - span);
-  const startBonus = Math.max(0, 60 - first);
-  return 220 + tight + startBonus;
-}
-
-/**
- * 中文说明：对单个候选路径评分（越大越靠前）。
- */
-function scoreRel(rel: string, isDir: boolean, q: QueryInfo): number {
-  const base = basename(rel);
-  let s = 0;
-
-  if (startsWithIgnoreCaseAscii(base, q.needleCodes)) s += 1200;
-  if (startsWithIgnoreCaseAscii(rel, q.needleCodes)) s += 900;
-  if (indexOfIgnoreCaseAscii(rel, q.needleCodes) >= 0) s += 500;
-
-  if (q.hasSlash && q.slashSegs.length > 0) {
-    let start = 0;
-    let ok = 0;
-    for (const seg of q.slashSegs) {
-      const idx = indexOfIgnoreCaseAscii(rel, seg, start);
-      if (idx >= 0) {
-        ok += 1;
-        start = idx + seg.length;
-      } else {
-        break;
-      }
-    }
-    if (ok > 0) s += ok * 180;
-    if (s > 0 && isDir) s += 160;
-  } else {
-    // 轻量模糊：仅在未命中 contains 时尝试子序列匹配，避免对所有候选做额外扫描
-    if (s < 500 && q.needleCodes.length >= 3) {
-      const a = scoreSubsequence(base, q.needleCodes);
-      const b = scoreSubsequence(rel, q.needleCodes);
-      const best = Math.max(a, b);
-      if (best > 0) s += best;
-    }
-    if (s > 0 && !isDir) s += 60;
-  }
-
-  // 更短路径略优（对分数做轻微惩罚）
-  s -= rel.length * 0.3;
-  return s;
+    return value > 0 ? value + (directory === pathQuery ? 0.25 : 0) : 0;
+  };
 }
 
 /**

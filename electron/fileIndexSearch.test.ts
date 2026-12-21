@@ -10,6 +10,31 @@ vi.mock("chokidar", () => ({ default: { watch: () => ({ on: vi.fn(), close: vi.f
 vi.mock("./debugConfig", () => ({ getDebugConfig: () => ({ fileIndex: { debug: false } }) }));
 
 describe("electron/fileIndexSearch", () => {
+  it("中间目录或单词同首字母时仍能找到完整片段", () => {
+    for (const [query, rel] of [
+      ["src/Main.ts", "src/Module/Main.ts"], ["build report", "Build Result Report.md"],
+      ["lib/index.ts", "lib/internal/index.ts"], ["src/Panel", "src/pages/QuickPanel.tsx"],
+      ["src/Main.ts", "src/Module/MyMain.ts"],
+    ])
+      expect(searchFileIndexCandidates({ files: [rel], dirs: [], query, limit: 1 })[0]?.rel).toBe(rel);
+  });
+
+  it("完整路径和路径前缀优先，文件名缩写不受同名目录首字母干扰", () => {
+    const files = Array.from({ length: 60 }, (_, i) => "src/old-" + i + ".ts");
+    files.push("src/SearchOptions.ts", "src/Module/Main.ts", "src/Main.ts", "src/QuickPanel.ts", "src/QP.ts");
+    for (const [query, expected] of [["SO", "src/SearchOptions.ts"], ["src/Main.ts", "src/Main.ts"], ["src/QP", "src/QP.ts"]])
+      expect(searchFileIndexCandidates({ files, dirs: [], query, limit: 1 })[0]?.rel).toBe(expected);
+  });
+
+  it("截取前识别两字母词首、空格和路径，不返回仅匹配父目录的项", () => {
+    const files = Array.from({ length: 100 }, (_, i) => "src/module" + i + ".ts");
+    files.push("src/QuickPanel.tsx", "src/Build Report.md", "src/Square.ts");
+    for (const [query, expected] of [["QP", "src/QuickPanel.tsx"], ["src\\QP", "src/QuickPanel.tsx"], ["bu rep", "src/Build Report.md"]])
+      expect(searchFileIndexCandidates({ files, dirs: [], query, limit: 1 })[0]?.rel).toBe(expected);
+    for (const query of ["src/missing", "qr"])
+      expect(searchFileIndexCandidates({ files, dirs: [], query, limit: 1 })).toEqual([]);
+  });
+
   it("@/ 在截取结果前排除文件和规则，普通检索仍返回文件", async () => {
     const files = Array.from({ length: 60 }, (_, i) => "docs-" + i + ".md");
     const cache = vi.spyOn(fsp, "readFile").mockResolvedValueOnce(JSON.stringify({ files: [...files, "docs/AGENTS.md"], dirs: ["docs"] }));
