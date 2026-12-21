@@ -33,7 +33,7 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
     expect(getSettings().aiControlAutoAllow).toEqual({
       create: true, local: true, save: true, crossMessage: true, crossCreate: true, nested: true, read: true,
       continuous: true, followUp: true, answer: true, approve: true,
-      addProject: false, command: false, manageSetup: false, setup: false, admin: false, interrupt: false, close: false,
+      addProject: false, command: false, readCommand: false, manageSetup: false, setup: false, admin: false, interrupt: false, close: false,
     });
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { crossMessage: false, answer: false, approve: false } }), "utf8");
     expect(getSettings().aiControlAutoAllow).toMatchObject({ crossMessage: false, answer: false, continuous: true });

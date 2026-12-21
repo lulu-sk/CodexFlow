@@ -1,4 +1,5 @@
-import type { BuildRunCommandConfig, DirBuildRunConfig } from "@/types/host";
+import type { BuildRunCommandConfig } from "@/types/host";
+import type { BuildRunActionRequest } from "../../../electron/aiControl/protocol";
 
 /**
  * 中文说明：构造一个空的 Build/Run 命令草稿，作为对话框默认值。
@@ -74,25 +75,37 @@ export function normalizeBuildRunCommandDraft(
   return nextCmd;
 }
 
-/**
- * 中文说明：写入指定动作的 Build/Run 配置，并保留另一动作已有配置。
- */
-export function upsertBuildRunCommandConfig(
-  cfg: DirBuildRunConfig | null | undefined,
-  action: "build" | "run",
-  command: BuildRunCommandConfig,
-): DirBuildRunConfig {
-  return { ...(cfg || {}), [action]: command };
+/** 每次操作读最新设置，读取失败时不能当成空命令继续继承或覆盖。 */
+export async function readBuildRunCommand(dir: string, action: "build" | "run") {
+  const result = await window.host.buildRun?.get(dir);
+  if (!result?.ok) throw new Error("Build/run settings unavailable");
+  return result.cfg?.[action] ?? null;
 }
 
-/**
- * 中文说明：移除指定动作的 Build/Run 配置，用于恢复继承父项目命令。
- */
-export function removeBuildRunCommandConfig(
-  cfg: DirBuildRunConfig | null | undefined,
-  action: "build" | "run",
-): DirBuildRunConfig {
-  const next: DirBuildRunConfig = { ...(cfg || {}) };
-  delete (next as Record<string, unknown>)[action];
-  return next;
+/** 按字段修改生效命令，沿用界面的模式切换和保存规则。 */
+export function applyBuildRunChange(current: BuildRunCommandConfig | null, change: BuildRunActionRequest) {
+  const draft = cloneBuildRunCommandConfig(current);
+  if (change.command !== undefined) {
+    draft.mode = "simple";
+    draft.commandText = change.command;
+  }
+  if (change.cmd !== undefined) {
+    draft.mode = "advanced";
+    draft.cmd = change.cmd;
+  }
+  if (change.args) {
+    if (draft.mode !== "advanced") throw new Error("args requires an advanced command");
+    draft.args = change.args;
+  }
+  if (change.cwd !== undefined) draft.cwd = change.cwd;
+  if (change.backend) draft.backend = change.backend === "wsl"
+    ? { kind: "wsl", distro: change.distro ?? (draft.backend?.kind === "wsl" ? draft.backend.distro : undefined) }
+    : { kind: change.backend };
+  if (change.env) {
+    const env = change.env;
+    draft.env = draft.env?.filter(row => !Object.prototype.hasOwnProperty.call(env, row.key.trim())) ?? [];
+    for (const [key, value] of Object.entries(env)) if (value !== null) draft.env.push({ key, value });
+  }
+  if (!hasBuildRunCommand(draft)) throw new Error("Missing command");
+  return normalizeBuildRunCommandDraft(draft, draft.mode === "advanced");
 }

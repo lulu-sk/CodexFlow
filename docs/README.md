@@ -8,7 +8,7 @@
 | --- | --- |
 | 第一次打开或升级后会问哪些问题？ | [启动选项与首次提醒](./startup-options.zh-CN.md)列出 4 个弹窗选项和历史栏的 WSL（Linux 子系统）提醒，含触发条件、默认值和源码 |
 | 怎样让两个 AI 传话？对方忙时会排队吗？ | [自然语言示例](./session-status.zh-CN.md) · [五个引擎的忙时处理](./session-status.zh-CN.md#对方忙时怎么办) |
-| 开了联动为什么还要确认？ | [17 项审批默认值、持续回传和代审批](./session-status.zh-CN.md#为什么还会问我) |
+| 开了联动为什么还要确认？ | [审批默认值、持续回传和代审批](./session-status.zh-CN.md#为什么还会问我) |
 | 怎样安装 WSL 和 Codex？ | [中文步骤](./setup-wsl-codex.zh-CN.md) · [English instructions](./setup-wsl-codex.en.md) |
 | 任务为什么一直计时、提前完成或重复提醒？ | [五个引擎的开始、完成和异常判断](./session-status.zh-CN.md#为什么还在计时或提前显示完成) |
 | 标签名从哪里来？为什么没变？ | [会话标题来源与手动改名](./cli-session-titles-2026-11-05.zh-CN.md) |

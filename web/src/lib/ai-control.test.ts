@@ -44,6 +44,10 @@ it("不在普通消息和原生命令上附加提示", () => {
   expect(needsControlHint("antigravity", "填写 build 命令")).toBe(true);
   expect(needsControlHint("gemini", "把缓存加到保留项")).toBe(true);
   expect(needsControlHint("antigravity", "调整初始化命令")).toBe(true);
+  for (const prompt of ["把运行按钮改成执行测试", "改构建工作目录", "恢复继承父项目的运行配置", "重置后不要执行", "查看2号的回复", "刚新开的呢", "edit build settings"])
+    expect(needsControlHint("gemini", prompt)).toBe(true);
+  for (const prompt of ["在当前工作区修复这个函数", "阅读 CodexFlow 源码", "运行单元测试", "检查多线程代码"])
+    expect(needsControlHint("gemini", prompt)).toBe(false);
   expect(needsControlHint("antigravity", "写一个函数")).toBe(false);
   expect(needsControlHint("gemini", "/session")).toBe(false);
   expect(needsControlHint("gemini", "请问一下第三个标签页")).toBe(true);

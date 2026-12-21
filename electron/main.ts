@@ -165,7 +165,7 @@ import { resolveWorktreeForkPointAsync, searchForkPointCommitsAsync, validateFor
 import { WorktreeCreateTaskManager } from "./git/worktreeCreateTasks";
 import { WorktreeRecycleTaskManager } from "./git/worktreeRecycleTasks";
 import { loadDirTreeStore, saveDirTreeStore } from "./stores/dirTreeStore";
-import { getDirBuildRunConfig, setDirBuildRunConfig } from "./stores/buildRunStore";
+import { getDirBuildRunConfig, setDirBuildRunConfig, type BuildRunGuard } from "./stores/buildRunStore";
 import { getWorktreeMeta } from "./stores/worktreeMetaStore";
 import { buildRiderExecutableCandidates, parseRiderRegistryInstallLocations } from "./riderPaths";
 import {
@@ -4125,16 +4125,17 @@ ipcMain.handle("buildRun.get", async (_e, args: { dir: string }) => {
 /**
  * Build/Run：可只更新指定动作，避免跨窗口保存时覆盖另一条命令。
  */
-ipcMain.handle("buildRun.set", async (_e, args: { dir: string; cfg: any; only?: "build" | "run" }) => {
+ipcMain.handle("buildRun.set", async (_e, args: { dir: string; cfg: any; only: "build" | "run"; guard: BuildRunGuard }) => {
   try {
     const dir = String(args?.dir || "").trim();
     if (!dir) return { ok: false, error: "missing dir" };
-    const cfg = args?.cfg;
-    if (!cfg || typeof cfg !== "object") return { ok: false, error: "invalid cfg" };
-    const only = args.only;
-    if (only !== undefined && ((only !== "build" && only !== "run") || !cfg[only] || typeof cfg[only] !== "object"))
+    const { cfg, only, guard } = args;
+    const clear = guard?.clearOverride;
+    if ((only !== "build" && only !== "run") || guard?.expected === undefined
+      || (clear !== undefined && (typeof clear?.dir !== "string" || !clear.dir.trim() || clear.expected === undefined))
+      || (cfg !== null && (!cfg?.[only] || typeof cfg[only] !== "object" || Array.isArray(cfg[only]))))
       return { ok: false, error: "invalid action" };
-    return { ok: true, cfg: setDirBuildRunConfig(dir, cfg, only) };
+    return { ok: true, cfg: setDirBuildRunConfig(dir, cfg, only, guard) };
   } catch (e: any) {
     return { ok: false, error: String(e?.message || e) };
   }

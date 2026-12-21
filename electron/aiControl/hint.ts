@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 /** 给出可直接执行的常用命令，复杂参数按需查询。 */
-export function controlHint(windows: boolean, terminal?: string, provider?: string): string {
+export function controlHint(windows: boolean, terminal?: string, provider?: string, brief = false): string {
   // Claude 的 Bash 工具与启动 Claude 的 PowerShell 使用不同的环境变量语法。
   const run = !windows ? 'node "$CFCTL"' : terminal === "cmd" ? "the CFCTL env executable"
     : provider === "claude" ? 'in Bash use "$CFCTL"' : terminal === "wsl" ? '"$CFCTL"' : "& $env:CFCTL";
-  return "Default to CodexFlow in-app sessions/tabs, workspaces/worktrees, messaging, events, admin terminals and build/run settings unless explicitly external."
-    + " No probes. Empty chat: " + run + " session claude (omit or replace claude). With task: session with one JSON argument (provider,task,optional model,effort)."
-    + " Existing: 2号 or #2 means tabNumber=2 across project windows. Use index only for explicit positions like 从左数第二个."
-    + " Check tabs, then send (JSON tabId,text). 刚才那个/刚新开的 means the same existing chat. Reuse tabId for follow-ups. If gone, report it. Never substitute another tab. Clarify only if ambiguous."
-    + " Relay only the exact message. Delegate only the current step. Use names or tab numbers, never adding IDs, headers or progress."
-    + " Corrections/context: send timing=now (native Enter, may queue). Known follow-up after completion: session WITHOUT onComplete, then immediately send timing=idle (default, waits automatically) with onComplete=reply for the final answer only."
-    + " If you need an answer to decide the next step, include onComplete=reply on that step and end your turn to receive it. Omit it for onward delivery. Never just promise to wait or resend queued/submitted messages."
-    + " For worktree retained files (保留项), initialization commands and reset settings use setup directly. Run help setup for edits (add appends paths)."
-    + " Other commands: workspace [count] [provider], tabs, status, help [command]. ok confirms creation.";
+  const guide = "Default to CodexFlow. Use " + run + " <command> one call at a time, help [command] as needed. Report unsupported/denied actions. No probes, GUI or config-file workarounds."
+    + " Worktrees: workspace, setup (保留项/初始化/重置后), build/run (settings, save:true). Chats: session, tabs then send. 2号/#2=tabNumber, position=index. Reuse tabId for 刚才那个, never substitute. Relay verbatim.";
+  if (brief) return guide + " See help send for timing and help watch for replies.";
+  return guide + " session [provider] or one JSON (provider,task,model?,effort?). workspace [count] [provider]. Also status, models, terminal (admin), delete/reset/merge, rename/close/interrupt, latest/watch/answer/cancel."
+    + " Send only current step, no IDs or headers. Corrections timing=now, follow-ups idle (default). Never resend queued/submitted. Only for a needed reply set onComplete=reply then end turn.";
 }
 
 /** 在直接启动命令的程序名后插入静态参数，避免拼到初始任务或恢复参数内。 */

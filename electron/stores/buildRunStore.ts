@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import path from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { app } from "electron";
 import { toFsPathAbs, toFsPathKey } from "../git/pathKey";
 import { readStoredJson, writeStoredJson } from "./jsonFileStore";
@@ -35,6 +36,11 @@ export type BuildRunCommandConfig = {
 export type DirBuildRunConfig = {
   build?: BuildRunCommandConfig;
   run?: BuildRunCommandConfig;
+};
+
+export type BuildRunGuard = {
+  expected: BuildRunCommandConfig | null;
+  clearOverride?: { dir: string; expected: BuildRunCommandConfig | null };
 };
 
 type StoreShape = {
@@ -80,14 +86,30 @@ export function getDirBuildRunConfig(dirPath: string): DirBuildRunConfig | null 
 }
 
 /**
- * 按目录写入配置，单项保存基于磁盘最新值合并。
+ * 只比较正在编辑的动作。保存父命令和清除子项覆盖共用一次原子写入。
  */
-export function setDirBuildRunConfig(dirPath: string, cfg: DirBuildRunConfig, only?: "build" | "run"): DirBuildRunConfig {
-  const abs = toFsPathAbs(dirPath);
-  const key = toFsPathKey(abs);
-  if (!key) throw new Error("无效目录");
+export function setDirBuildRunConfig(dirPath: string, cfg: DirBuildRunConfig | null, only?: "build" | "run", guard?: BuildRunGuard): DirBuildRunConfig {
   const store = loadStore();
-  store.items[key] = only ? { ...store.items[key], [only]: cfg[only] } : cfg;
+  /** 缺失项和空值统一表示尚未配置。 */
+  function checkedKey(dir: string, expected?: BuildRunCommandConfig | null) {
+    const key = toFsPathKey(toFsPathAbs(dir));
+    if (!key) throw new Error("无效目录");
+    if (only && expected !== undefined && !isDeepStrictEqual(store.items[key]?.[only] ?? null, expected))
+      throw new Error("command_changed");
+    return key;
+  }
+  const key = checkedKey(dirPath, guard?.expected);
+  if (only) {
+    if (guard?.clearOverride) {
+      const child = checkedKey(guard.clearOverride.dir, guard.clearOverride.expected);
+      if (child === key) throw new Error("无效父目录");
+      delete store.items[child]?.[only];
+    }
+    if (cfg?.[only]) store.items[key] = { ...store.items[key], [only]: cfg[only] };
+    else if (cfg === null && guard) delete store.items[key]?.[only];
+    else throw new Error("无效命令");
+  } else if (cfg) store.items[key] = cfg;
+  else throw new Error("无效配置");
   saveStore(store);
-  return store.items[key];
+  return store.items[key] ?? {};
 }

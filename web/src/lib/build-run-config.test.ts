@@ -1,14 +1,13 @@
 import { describe, expect, it } from "vitest";
 
-import type { BuildRunCommandConfig, DirBuildRunConfig } from "@/types/host";
+import type { BuildRunCommandConfig } from "@/types/host";
 
 import {
   cloneBuildRunCommandConfig,
   createEmptyBuildRunCommandConfig,
   hasBuildRunCommand,
   normalizeBuildRunCommandDraft,
-  removeBuildRunCommandConfig,
-  upsertBuildRunCommandConfig,
+  applyBuildRunChange,
 } from "./build-run-config";
 
 /**
@@ -21,15 +20,6 @@ function createSimpleCommand(commandText: string): BuildRunCommandConfig {
     cwd: "",
     env: [],
     backend: { kind: "system" },
-  };
-}
-
-/**
- * 中文说明：构造目录级配置，减少测试中的重复样板。
- */
-function createDirConfig(partial?: Partial<DirBuildRunConfig>): DirBuildRunConfig {
-  return {
-    ...(partial || {}),
   };
 }
 
@@ -90,18 +80,17 @@ describe("build-run-config（Build/Run 配置辅助逻辑）", () => {
     expect(hasBuildRunCommand({ mode: "advanced", cmd: "   ", args: [], env: [], backend: { kind: "system" } })).toBe(false);
   });
 
-  it("移除当前 worktree 的动作配置时会保留另一动作", () => {
-    const source = createDirConfig({
-      build: createSimpleCommand("npm run build"),
-      run: createSimpleCommand("npm run dev"),
-    });
-
-    expect(removeBuildRunCommandConfig(source, "build")).toEqual({
-      run: createSimpleCommand("npm run dev"),
-    });
-    expect(upsertBuildRunCommandConfig(source, "build", createSimpleCommand("pnpm build"))).toEqual({
-      build: createSimpleCommand("pnpm build"),
-      run: createSimpleCommand("npm run dev"),
-    });
+  it("联动局部调整命令、后端与环境变量时保留未指定的值", () => {
+    const before = applyBuildRunChange(null, { op: "run", cmd: "node", args: ["demo.js"], cwd: "src",
+      env: { KEEP: "a", OLD: "b" }, backend: "wsl", distro: "demo" });
+    const next = applyBuildRunChange(before, { op: "run", env: { OLD: null, NEW: "" }, cwd: "" });
+    expect(next).toMatchObject({ mode: "advanced", cmd: "node", args: ["demo.js"], cwd: "", backend: { kind: "wsl", distro: "demo" },
+      env: [{ key: "KEEP", value: "a" }, { key: "NEW", value: "" }] });
+    expect(before.env?.[1].key).toBe("OLD");
+    const simple = applyBuildRunChange(next, { op: "run", command: "one\r\ntwo", backend: "system" });
+    expect(simple).toMatchObject({ mode: "simple", commandText: "one\ntwo", backend: { kind: "system" } });
+    expect(simple.args).toBeUndefined();
+    expect(() => applyBuildRunChange(simple, { op: "run", args: [] })).toThrow("advanced");
+    expect(() => applyBuildRunChange(null, { op: "run", cwd: "src" })).toThrow("Missing");
   });
 });

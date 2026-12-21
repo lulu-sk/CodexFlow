@@ -17,20 +17,25 @@ import { isSessionCommand } from "./providers/input-actions";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
 import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
 import { isBuiltInAgentProviderId } from "./providers/ids";
-import { cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft } from "./build-run-config";
+import { applyBuildRunChange, cloneBuildRunCommandConfig, createEmptyBuildRunCommandConfig, hasBuildRunCommand, normalizeBuildRunCommandDraft, readBuildRunCommand } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
 import type { ScheduledMessage, WorktreePostSetupConfig } from "@/types/host";
 import { applySetupChange, readWorktreePostSetup } from "./worktree-post-setup";
 
+const source = readFileSync("web/src/App.tsx", "utf8");
+const file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+
 /** 提取应用真实入口，避免用测试中的重写逻辑代替失败处理。 */
 function readAppFunction(name: string): string {
-  const source = readFileSync("web/src/App.tsx", "utf8");
-  const file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
   let result = "";
   /** 仅定位目标函数，保留完整生产函数体。 */
   function visit(node: ts.Node): void {
     if (ts.isFunctionDeclaration(node) && node.name?.text === name) {
       result = source.slice(node.getStart(file), node.getEnd());
+      return;
+    }
+    if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.name.text === name && node.initializer) {
+      result = "const " + name + " = " + node.initializer.getText(file) + ";";
       return;
     }
     if (!result)
@@ -66,17 +71,19 @@ function createControlHarness(t = (key: string) => key) {
   (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
     aiControlAutoAllow, controlReviews, getProviderLabel: (id: string) => id,
+    liveControlPermissions: { current: undefined as ControlAutoAllow | undefined },
     isTabOwnedByWindow, isBuiltInAgentProviderId, controlProject, resolveControlPlan, cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft, hasEvents,
     editingTabIdRef: { current: null as string | null }, closeWorkingTabConfirm: { open: false }, renameTab: vi.fn(), closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(),
     tabsByProject: { source: [tab], other },
-    persistBuildRunConfig: vi.fn(async () => true),
+    applyBuildRunChange, persistBuildRunConfig: vi.fn(async () => {}),
     controlDirectory, controlTabs, findControlProject, resolveControlTab, agentPromptReady, canElevate: () => true, upsertProjectInList: vi.fn(),
     currentWindowId: "main", projectsRef: { current: projects }, tabsByProjectRef: { current: { source: [tab], other } },
     ptyByTabRef: { current: { agent: "pty", tab1: "second", tab2: "third", created: "new" } }, tabExecEnvByTabRef: { current: {} }, modelSessions: { current: new Map() },
     getProviderEnv: () => ({ terminal: "pwsh" }), buildProviderBaseStartupCmd: (id: string) => id,
     resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: () => ["child"],
     buildRunDialog: {}, worktreeDeleteDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
-    resolveEffectiveBuildRunCommand: async () => ({ parentProjectId: "source", effective: { commandText: "previous" } }),
+    resolveEffectiveBuildRunCommand: vi.fn(async () => ({ parentProjectId: "source", inherited: true, selfCommand: null,
+      effective: { mode: "simple", commandText: "previous", env: [{ key: "EXAMPLE", value: "hidden-value" }] } })),
     setBuildRunDialog: vi.fn(), openWorktreeDeleteDialog: vi.fn(async () => true), openWorktreeRecycleDialog: vi.fn(async () => true),
     unhideProject: vi.fn(), startProviderInstanceInProject: vi.fn(async () => ({ ok: true, tabId: "created" })),
     openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "empty" })), focusTabFromNotification: vi.fn(),
@@ -668,14 +675,65 @@ describe("应用内联动入口", () => {
     expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ controlQueue: [{ index: 0, attach: expect.any(Function) }] }]);
   });
 
+  it("手动保存后联动立即读到，联动保存后点击执行使用最新命令，读取失败不执行", async () => {
+    const { deps } = createControlHarness();
+    const { persistBuildRunConfig, resolveEffectiveBuildRunCommand, ...rest } = deps;
+    Object.assign(deps.aiControlAutoAllow, { readCommand: true });
+    const config = { build: createEmptyBuildRunCommandConfig() };
+    const exec = vi.fn(async () => ({ ok: true }));
+    const get = vi.fn(async () => ({ ok: true, cfg: structuredClone(config) }));
+    (window as any).host.buildRun = { exec, get, set: async (_dir: string, cfg: typeof config) => {
+      config.build = cfg.build;
+      return { ok: true };
+    } };
+    const context = { ...rest, dirTreeStore: { parentById: {} }, useCallback: (fn: unknown) => fn,
+      showBuildRunNotice: vi.fn(), readBuildRunCommand, createEmptyBuildRunCommandConfig, hasBuildRunCommand };
+    const callbacks = ["persistBuildRunConfig", "resolveEffectiveBuildRunCommand", "triggerBuildRun", "saveBuildRunDialog"].map(readAppFunction).join("\n");
+    const app = new Function(...Object.keys(context), callbacks + controlSource + "\nreturn { triggerBuildRun, saveBuildRunDialog, applyControl };")(...Object.values(context));
+    const project = deps.projectsRef.current[0];
+    await app.triggerBuildRun(project, "build", true);
+    Object.assign(deps.buildRunDialog, deps.setBuildRunDialog.mock.calls[0][0], { draft: { commandText: "from dialog" } });
+    await app.saveBuildRunDialog();
+    const offer = { id: "request", ptyId: "pty" };
+    const read = await app.applyControl(offer, { action: { op: "build", read: true } });
+    expect(read.config.command).toBe("from dialog");
+    await app.applyControl(offer, { action: { op: "build", cmd: "node", args: ["demo.js"], save: true } });
+    expect(exec).not.toHaveBeenCalled();
+    await app.triggerBuildRun(project, "build");
+    expect(exec).toHaveBeenCalledWith(expect.objectContaining({ command: expect.objectContaining({ mode: "advanced", cmd: "node", args: ["demo.js"] }) }));
+    get.mockRejectedValueOnce(new Error("unavailable"));
+    await app.triggerBuildRun(project, "build");
+    expect(exec).toHaveBeenCalledTimes(1);
+    expect(context.showBuildRunNotice).toHaveBeenCalledWith("build", "projects:buildRunLoadFailed");
+  });
+
   it("直接保存仅写目标工作区指定命令，不执行或打开弹窗，持久化失败返回失败", async () => {
     const { run, deps } = createControlHarness();
     const action = { op: "build", target: "child", command: "npm run build", cwd: "src", save: true } as const;
     await expect(run(action)).resolves.toMatchObject({ ok: true, project: "child" });
-    expect(deps.persistBuildRunConfig).toHaveBeenCalledWith("child", { build: expect.objectContaining({ commandText: action.command, mode: "simple", cwd: action.cwd }) }, "build");
+    expect(deps.persistBuildRunConfig).toHaveBeenCalledWith("child", "build", expect.objectContaining({ commandText: action.command, mode: "simple", cwd: action.cwd }), null);
     expect(deps.setBuildRunDialog).not.toHaveBeenCalled();
-    deps.persistBuildRunConfig.mockResolvedValue(false);
-    await expect(run({ ...action, op: "run" })).resolves.toMatchObject({ ok: false });
+    deps.persistBuildRunConfig.mockRejectedValue(new Error("Save failed"));
+    await expect(run({ ...action, op: "run" })).rejects.toThrow("Save failed");
+  });
+
+  it("查看命令单独授权，遵循刚广播的权限并隐藏环境变量值", async () => {
+    const { run, deps } = createControlHarness();
+    const read = { op: "build", read: true, target: "child" } as const;
+    await expect(run(read)).resolves.toMatchObject({ ok: false });
+    expect(deps.resolveEffectiveBuildRunCommand).not.toHaveBeenCalled();
+    deps.liveControlPermissions.current = { readCommand: true, save: false };
+    const result = await run(read);
+    expect(result).toMatchObject({ inherited: true, config: { command: "previous", envKeys: ["EXAMPLE"] } });
+    expect(JSON.stringify(result)).not.toContain("hidden-value");
+    const inherit = { op: "build", target: "child", inherit: true, save: true } as const;
+    await expect(run(inherit)).resolves.toMatchObject({ ok: false });
+    expect(deps.persistBuildRunConfig).not.toHaveBeenCalled();
+    deps.liveControlPermissions.current = { save: true };
+    await expect(run(inherit)).resolves.toMatchObject({ ok: true });
+    expect(deps.persistBuildRunConfig).toHaveBeenCalledWith("child", "build", null, null);
+    await expect(run({ ...inherit, target: "source" })).rejects.toThrow("child");
+    await expect(run({ ...read, target: "other" })).rejects.toThrow("Unknown project");
   });
 
   it("仅填写当前节点的命令草稿，删除、重置和合并只打开原有确认框", async () => {

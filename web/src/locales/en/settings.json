@@ -106,7 +106,8 @@
     "items": {
       "create": "Open sessions or create worktrees in the same project group",
       "local": "Message, get replies, set alerts or rename tabs in the same project",
-      "save": "Save build or run commands without running them",
+      "save": "Save build or run settings or restore inheritance without executing",
+      "readCommand": "View build or run settings with environment values hidden",
       "crossMessage": "Send messages to or manage sessions in other projects",
       "crossCreate": "Open sessions or terminals in another project group",
       "addProject": "Add a new project and open a session or terminal",
