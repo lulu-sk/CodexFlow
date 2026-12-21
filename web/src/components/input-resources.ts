@@ -12,8 +12,16 @@ export type InputPath = { path: string; directory?: boolean; rule?: boolean; ref
 export type InputRow = {
   name: string; icon: LucideIcon; hint?: string; description?: string; disabled?: string;
   to?: InputPage; pick?: "files" | "folder"; resource?: InputPath; session?: HistorySummary;
-  text?: string; skill?: string; command?: string;
+  text?: string; skill?: string; command?: string; shortDescription?: string; searchText?: string;
 };
+
+/** Codex 未提供显示名时，把调用名分词展示，保留插件前缀和常见缩写。 */
+function codexTitle(name: string) {
+  return name.replace(/[-_]+/g, " ").replace(/:/g, ": ").replace(/\b[a-z]+\b/g, (word, index) => {
+    if (word === "cli" || word === "pr") return word.toUpperCase();
+    return index && word === "to" ? word : word[0].toUpperCase() + word.slice(1);
+  });
+}
 
 /** 仅为当前打开的来源读取数据，历史正文等选定会话后再加载。 */
 export async function inputResources(page: InputPage, query: string, provider: string, root?: string, wsl?: boolean,
@@ -32,9 +40,19 @@ export async function inputResources(page: InputPage, query: string, provider: s
     if (!isBuiltInAgentProviderId(provider)) return [];
     const result = await utils.inputSkills({ provider, root, wsl, distro });
     if (!result.ok) throw Error();
-    return (result.items || []).map(skill => ({ name: skill.name, icon: Layers, description: skill.description,
-      skill: (provider === "codex" ? "$" : "/") + skill.name, hint: t(skill.project ? "project" : "personal"),
-      disabled: skill.disabled ? t("disabled") : undefined }));
+    return (result.items || []).map(item => {
+      const codex = provider === "codex";
+      const name = item.displayName || (codex ? codexTitle(item.name) : item.name);
+      const skill = (codex ? "$" : "/") + item.name;
+      const { origin, sourceName, description, shortDescription } = item;
+      const hint = origin === "system" || origin === "bundled" ? t("builtin")
+        : sourceName ? t(provider === "gemini" ? "extensionSource" : "pluginSource", { name: sourceName })
+        : t(origin || (item.project ? "project" : codex ? "localFile" : "personal"));
+      // 长介绍只在载入列表时处理一次，移动选中项和逐字筛选都复用结果。
+      const searchText = [name, skill, hint, page === "skills" ? shortDescription : "", page === "skills" ? description : ""].join(" ").toLowerCase();
+      return { name, icon: Layers, skill, hint, description, shortDescription, searchText,
+        disabled: item.disabled ? t("disabled") : undefined };
+    });
   }
   if (page === "ref" && query) {
     const [files, rules, sessions, paths] = await Promise.all([

@@ -11,6 +11,8 @@ import { PromptActions, resolveDraftChips } from "@/components/prompt-actions";
 import { persistImages } from "@/lib/clipboardImages";
 import { releasePastedImage } from "@/lib/imageResourceRegistry";
 
+vi.mock("@/i18n/setup", () => ({ default: { getFixedT: () => (key: string) => key } }));
+
 vi.mock("react-i18next", () => ({
   useTranslation: () => ({
     t: (key: string) => key,
@@ -292,6 +294,60 @@ async function dispatchContextMenu(target: HTMLElement): Promise<{ allowed: bool
 }
 
 describe("输入框简洁菜单", () => {
+  it("技能菜单对齐输入框，筛选只统计技能，键盘可直接插入选中的命令", async () => {
+    vi.useFakeTimers();
+    const items = Array.from({ length: 38 }, (_, i) => ({
+      name: i === 1 ? "tools:publish" : "tool-" + i, description: i < 2 ? "检查变更" : "整理文件", project: i === 0, disabled: i === 0,
+      displayName: i === 1 ? "交付助手" : undefined, shortDescription: i === 1 ? "整理提交" : undefined,
+      sourceName: i === 1 ? "Suite" : undefined, origin: i === 2 ? "bundled" : undefined,
+    }));
+    const inputSkills = vi.fn().mockResolvedValue({ ok: true, items });
+    vi.stubGlobal("host", { utils: { inputSkills } });
+    const onDraftChange = vi.fn(), send = vi.fn();
+    const unmount = await renderPathChipsInput([], {
+      multiline: true, stableLayout: true, providerId: "codex", onDraftChange, onSessionCommand: send,
+    });
+    try {
+      const editor = document.querySelector<HTMLElement>("[data-path-chips-input]")!;
+      vi.spyOn(editor, "getBoundingClientRect").mockReturnValue(new DOMRect(120, 600, 700, 120));
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      await clickElement(document.querySelector('button[title="skills"]')!);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      const menu = document.querySelector<HTMLElement>('[role="dialog"][aria-label="skills"]')!;
+      expect(menu.style.width).toBe("700px");
+      expect(menu.style.left).toBe("120px");
+      expect(menu.style.bottom).toBe(window.innerHeight - 600 + 6 + "px");
+      expect(menu.querySelectorAll('[role="option"]')).toHaveLength(39);
+      const options = menu.querySelectorAll<HTMLElement>('[role="option"]');
+      expect(options[0].textContent).toContain("project");
+      expect(options[1].textContent).toContain("pluginSource");
+      expect(options[2].textContent).toContain("builtin");
+      expect(options[3].textContent).toContain("localFile");
+      expect(options[3].textContent).toContain("Tool 3");
+      const search = getEditor(menu);
+      for (const query of ["交付助手", "整理提交", "tools:publish"]) {
+        await dispatchInput(search, query, "insertText");
+        expect(menu.querySelectorAll('[role="option"]')).toHaveLength(1);
+        expect(menu.querySelector('[role="option"]')?.textContent).toContain("交付助手");
+      }
+      await dispatchInput(search, "检查", "insertText");
+      expect(menu.querySelector("header")?.textContent).toContain("2 / 38");
+      expect(menu.querySelectorAll('[role="option"]')).toHaveLength(2);
+      expect(menu.querySelector('[role="option"]')?.getAttribute("aria-disabled")).toBe("true");
+      await dispatchKeyDown(search, { key: "ArrowDown" });
+      const selected = menu.querySelector<HTMLElement>('[aria-selected="true"]')!;
+      expect(selected.textContent).toContain("交付助手");
+      expect(selected.textContent).toContain("整理提交");
+      expect(selected.textContent).not.toContain("检查变更");
+      expect(selected.title).toContain("检查变更");
+      expect(selected.title).toContain("$tools:publish");
+      await dispatchKeyDown(search, { key: "Enter" });
+      expect(onDraftChange).toHaveBeenCalledWith("$tools:publish ");
+      expect(send).not.toHaveBeenCalled();
+      expect(inputSkills).toHaveBeenCalledTimes(1);
+    } finally { unmount(); vi.unstubAllGlobals(); vi.useRealTimers(); }
+  });
+
   it("计划开关只在会话菜单中跟随终端状态，未知时不发送", async () => {
     vi.useFakeTimers();
     const send = vi.fn().mockResolvedValue(true);

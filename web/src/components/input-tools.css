@@ -1,0 +1,35 @@
+/* 按菜单实际宽度切换布局，分栏后也能读清技能名称。 */
+.cf-skill-menu {
+  container-type: inline-size;
+}
+
+.cf-skill-list {
+  max-height: round(nearest, min(384px, 44vh), 48px);
+}
+
+.cf-skill-details {
+  min-width: 0;
+  flex: 1;
+}
+
+.cf-skill-details small {
+  font-size: 12px;
+  line-height: 16px;
+}
+
+@container (min-width: 520px) {
+  .cf-skill-list {
+    max-height: round(nearest, min(384px, 44vh), 32px);
+  }
+
+  .cf-skill-details {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+  }
+
+  .cf-skill-details > span:not(:only-child) {
+    flex: none;
+    max-width: 58%;
+  }
+}

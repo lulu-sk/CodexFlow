@@ -8,6 +8,7 @@ it("行内触发只替换当前词，跳过变量、金额、路径和邮箱", (
   expect(inputTrigger("内容 @/src")).toMatchObject({ page: "files", directory: true, query: "src", start: 3, end: 8 });
   expect(inputTrigger("内容，$review")?.page).toBe("skills");
   expect(inputTrigger("/stats")?.page).toBe("actions");
+  expect(inputTrigger("/tools:review")).toMatchObject({ page: "actions", query: "tools:review" });
   for (const value of ["$HOME", "${name}", "$25", "/src/file", "name@example.com", "https://example.org"]) expect(inputTrigger(value)).toBeUndefined();
 });
 
