@@ -1,6 +1,6 @@
 import { describe, it, expect, vi, afterEach } from "vitest";
 import os from "node:os";
-import { getSessionsRootCandidatesFastAsync, isNetworkPath, isUNCPath, listDistrosAsync, listRegisteredWslDistrosAsync, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
+import { execInWslAsync, getSessionsRootCandidatesFastAsync, isNetworkPath, isUNCPath, listDistrosAsync, listRegisteredWslDistrosAsync, uncToWsl, winToWsl, wslToUNC, normalizeWinPath } from "./wsl";
 
 const execFile = vi.hoisted(() => vi.fn());
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -11,6 +11,14 @@ vi.mock("node:child_process", async (importOriginal) => ({
 describe("wsl 路径工具（UNC 兼容）", () => {
   afterEach(() => {
     try { vi.restoreAllMocks(); } catch {}
+  });
+
+  it("脚本内的目录变量只能由目标 shell 展开一次", async () => {
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    execFile.mockImplementationOnce((_, __, ___, callback) => callback(null, "ok", ""));
+    const script = 'root="$HOME/.gemini"; echo "$root/config"';
+    expect(await execInWslAsync("demo", script)).toBe("ok");
+    expect(execFile).toHaveBeenCalledWith("wsl.exe", ["-d", "demo", "--exec", "sh", "-lc", script], expect.anything(), expect.any(Function));
   });
 
   it("isUNCPath 识别 \\\\wsl.localhost 与 \\\\wsl$ 前缀", () => {
