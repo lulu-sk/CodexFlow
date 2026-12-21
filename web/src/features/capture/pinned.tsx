@@ -1,7 +1,9 @@
 import React, { useEffect, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
+import { PIN_MARGIN, pinAnchor } from "../../../../electron/captureGeometry";
 import { Editor } from "./editor";
+import { clamp, directions, pinScale } from "./geometry";
 import { Translation } from "./translation";
 import { decode, encode, nextPaint, protectedLayers, type Capture } from "./image";
 import { defaultPrivacy } from "./privacy";
@@ -15,9 +17,9 @@ const shortcuts: Record<string,string> = {selectText:"E",edit:"Space",annotation
 declare global {
   interface Window {
     capturePin?: {
-      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array; group:number; title:string }>;
+      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array; group:number; title:string; native:boolean }>;
       (name: "ready"): Promise<void>;
-      (name: "wheel", value: number): Promise<Box | undefined>;
+      (name: "wheel", value: {scale:number;edge:string}): Promise<Box | undefined>;
       (name: "menu", items: PinItem[]): Promise<string>;
       (name: "groups"): Promise<number[]>;
       (name: "panel", show:boolean): Promise<[number,number]>;
@@ -65,18 +67,41 @@ export function Pinned() {
     timer.current = setTimeout(() => setHint(""),duration);
   }
   const zoom = useRef(1);
+  const [native,setNative]=useState(false);
   const [preview,setPreview] = useState<Box>();
-  const settle = useRef<ReturnType<typeof setTimeout>>();
-  /** 只在滚动期间约束图片大小。系统窗口收齐后恢复自适应布局。 */
-  async function wheelZoom(scale:number) {
-    const box = await pin("wheel",scale);
-    clearTimeout(settle.current);
-    setPreview(box);
-    if (box) settle.current = setTimeout(() => setPreview(undefined),220);
+  const resizing = useRef<{edge:string; x:number; y:number; width:number; height:number; scale:number}>();
+  const frameId = useRef<number>();
+  const revision = useRef(0);
+  /** 先限制图片尺寸，再扩展透明窗口，避免旧画面被瞬间拉满。每帧只提交最后一个比例。 */
+  function scheduleZoom(e:React.MouseEvent<HTMLDivElement>, scale:number, handle="") {
+    // 小图仍可还原到原尺寸，常规贴图给短边留足再次抓取的空间。
+    const img=e.currentTarget.querySelector("img");
+    const short=img && Math.min(img.naturalWidth,img.naturalHeight);
+    zoom.current=clamp(scale,short ? clamp(32/short,.05,1) : .05,5);
+    setThumbnail(false);
+    if (!preview) {
+      const b=e.currentTarget.getBoundingClientRect();
+      const anchor=pinAnchor(handle);
+      setPreview({...anchor,w:b.width*devicePixelRatio,h:b.height*devicePixelRatio});
+    }
+    if (frameId.current !== undefined) cancelAnimationFrame(frameId.current);
+    frameId.current=requestAnimationFrame(async () => {
+      frameId.current=undefined;
+      const id=++revision.current;
+      const box=await pin("wheel",{scale:zoom.current,edge:handle});
+      if (id===revision.current) setPreview(box);
+    });
+  }
+  /** 使用屏幕坐标，避免窗口左上角移动时重复计入位移。 */
+  function resizePin(e:React.PointerEvent<HTMLDivElement>) {
+    const d=resizing.current;
+    if (!d) return;
+    scheduleZoom(e,d.scale*pinScale(d.edge,d.width,d.height,e.screenX-d.x,e.screenY-d.y),d.edge);
   }
   const firstFrame = useRef(true);
   useEffect(() => {
-    void pin("init").then(({ png, initial,original:clean,group,title }) => {
+    void pin("init").then(({ png, initial,original:clean,group,title,native }) => {
+      setNative(native);
       setGroup(group);
       setTitle(title);
       zoom.current = initial;
@@ -158,6 +183,8 @@ export function Pinned() {
   /** 贴图右键和快捷键复用同一组动作。 */
   async function run(action: string) {
     if (!blob || !original.current || recognizing.current) return;
+    if (frameId.current !== undefined) cancelAnimationFrame(frameId.current);
+    revision.current++;
     setPreview(undefined);
     const source = action === "copyOriginal" || action === "saveOriginal" ? original.current : blob;
     // 快速识别无需展开面板，慢任务只显示提示，避免窗口先放大再缩回。
@@ -269,19 +296,23 @@ export function Pinned() {
   // 以剩余空间的比例定位，窗口收齐时偏移自动归零，避免多缩放一次。
   const frame = preview && {width:preview.w/devicePixelRatio,height:preview.h/devicePixelRatio,
     left:preview.x*100+"%",top:preview.y*100+"%",transform:"translate("+(-preview.x*100)+"%,"+(-preview.y*100)+"%)"};
-  return <div className="fixed max-h-full max-w-full select-none text-white" style={frame ?? {inset:0}} onContextMenu={e => {
+  const margin=showPanel ? 0 : PIN_MARGIN/(native ? devicePixelRatio : 1);
+  const grip=Math.min(7,margin);
+  return <div className="fixed pointer-events-none" style={{inset:margin}}>
+  <div className="absolute pointer-events-auto max-h-full max-w-full select-none text-white" style={frame ?? {inset:0}}
+    onPointerMove={resizePin} onLostPointerCapture={() => { resizing.current=undefined; }}
+    onPointerUp={e => { resizePin(e); resizing.current=undefined; }} onContextMenu={e => {
     e.preventDefault();
     if (!showPanel && !recognizing.current) void menu().catch(() => flash(t("failed")));
   }} onWheel={e => {
-        if (locked || showPanel || !e.deltaY) return;
+        if (locked || showPanel || resizing.current || !e.deltaY) return;
         const step = e.deltaY < 0 ? 1 : -1;
         if (e.ctrlKey) {
           setOpacity(opacity.current+step*.05);
           return;
         }
-        setThumbnail(false);
-        zoom.current = Math.min(5,Math.max(.05,zoom.current+step*(e.altKey ? .01 : .1)));
-        void wheelZoom(zoom.current);
+        const current=thumbnail ? .2 : zoom.current;
+        scheduleZoom(e,e.altKey ? current+step*.01 : (Math.round(current*10)+step)/10);
         flash(t("zoom")+" "+Math.round(zoom.current*100)+"%");
       }}>
     {url && <img data-pin src={url} draggable={false} className="h-full w-full cursor-move object-contain"
@@ -301,9 +332,19 @@ export function Pinned() {
         {line.map(({text,x,y,w,h},j) => <tspan key={j} x={x} y={y+h*.88} fontSize={h} textLength={w} lengthAdjust="spacingAndGlyphs">{text}</tspan>)}
       </text>)}
     </svg>}
-    {url && shadow && <div className="pointer-events-none absolute inset-0 border border-blue-300/70 shadow-[inset_0_0_8px_#0a84ff80]"/>}
-    {(busy || hint) && <span role="status" className="pointer-events-none absolute left-1 top-1 rounded bg-black/75 px-2 py-1 text-xs">{busy ? t("busy") : hint}</span>}
+    {url && shadow && <div className="pointer-events-none absolute inset-0 shadow-[0_0_12px_#0007]"/>}
+    {(busy || hint) && <span role="status" className="pointer-events-none absolute left-0 top-0 whitespace-nowrap border border-white bg-black/70 px-2 py-1 text-sm leading-4">{busy ? t("busy") : hint}</span>}
     <button title={t("close")} className="absolute right-1 top-1 h-6 w-6 rounded bg-black/60 opacity-0 hover:opacity-100 focus-visible:opacity-100" onClick={() => run("close")}>×</button>
+    {url && !locked && !showPanel && directions.map(handle => <div key={handle} className="absolute" onPointerDown={e => {
+      if (e.button!==0) return;
+      const {width,height}=e.currentTarget.parentElement!.getBoundingClientRect();
+      e.currentTarget.setPointerCapture(e.pointerId);
+      setHint("");
+      resizing.current={edge:handle,x:e.screenX,y:e.screenY,width,height,scale:thumbnail ? .2 : zoom.current};
+    }} style={{cursor:handle+"-resize",background:"rgba(0,0,0,.005)",zIndex:handle.length,
+      left:handle.includes("e") ? undefined : -grip,right:handle.includes("w") ? undefined : -grip,
+      top:handle.includes("s") ? undefined : -grip,bottom:handle.includes("n") ? undefined : -grip,
+      width:/[we]/.test(handle) ? grip : undefined,height:/[ns]/.test(handle) ? grip : undefined}}/>)}
     {naming ? <input autoFocus aria-label={t("pinTitle")} defaultValue={title} placeholder={t("pinTitle")} maxLength={120}
       className="absolute left-1 top-1 w-[calc(100%-36px)] rounded bg-black/80 px-1 text-sm" onBlur={e => {
         const value=e.target.value.trim(); setTitle(value); void pin("title",value); setNaming(false);
@@ -314,5 +355,5 @@ export function Pinned() {
     {text && <div className="absolute inset-0 flex flex-col bg-[#1b1c20] p-2 text-sm"><textarea autoFocus onChange={e => setText(e.target.value)} className="min-h-0 flex-1 select-text bg-transparent" value={text}/>
       <div className="flex justify-around"><button onClick={() => navigator.clipboard.writeText(text)}>{t("copyText")}</button>
       <button onClick={() => setText("")}>{t("done")}</button></div></div>}
-  </div>;
+  </div></div>;
 }

@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { DEFAULT_CAPTURE, groups, hdrOptions, type CaptureSettings } from "./captureSettings";
 import { checkHdr, hdrSession, type SaveHdr } from "./desktopHdr";
-import { pixelBox } from "./captureGeometry";
+import { PIN_MARGIN, pinAnchor, pixelBox } from "./captureGeometry";
 
 export type Box = { x: number; y: number; w: number; h: number };
 export type DesktopLayout = {
@@ -318,16 +318,19 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
   const target = bounds ?? (windows ? { ...screen.dipToScreenPoint({x:area.x+32,y:area.y+32}),
     w:Math.max(1,Math.round(w*initial*ratio)),h:Math.max(1,Math.round(h*initial*ratio)) } : undefined);
   let physical = windows && target ? { ...target } : undefined;
+  /** 原生定位不可用时，从窗口边界还原图片边界。 */
+  function imageBounds() {
+    const b=beforePanel ?? win.getBounds();
+    return {x:b.x+PIN_MARGIN,y:b.y+PIN_MARGIN,w:b.width-2*PIN_MARGIN,h:b.height-2*PIN_MARGIN};
+  }
   /** 只记录图片窗口的位置，不记编辑面板临时放大的尺寸。 */
   function state(): PinState {
-    const b = beforePanel ?? win.getBounds();
-    return {group:pins.get(sender)?.group ?? group, title, bounds:physical ? {...physical} : {x:b.x,y:b.y,w:b.width,h:b.height}};
+    return {group:pins.get(sender)?.group ?? group, title, bounds:{...pendingZoom ?? physical ?? imageBounds()}};
   }
   /** 关闭前先排队写入状态，连续按恢复键时也能读到刚关闭的图。 */
   function saveState(action: "close" | "destroy" | "update" = "update") {
     void history.updatePin(historySettings,id,state(),action).catch(historyError);
   }
-  let anchor: { x:number; y:number; box:Electron.Rectangle } | undefined;
   let positioner: ReturnType<typeof spawn> | undefined;
   let pendingZoom: Box | undefined;
   let settle: ReturnType<typeof setTimeout> | undefined;
@@ -335,7 +338,7 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
   function place(box: Box) {
     if (!positioner?.stdin?.writable) return false;
     physical = box;
-    positioner.stdin.write([box.x,box.y,box.w,box.h].join(" ")+"\n");
+    positioner.stdin.write([box.x-PIN_MARGIN,box.y-PIN_MARGIN,box.w+2*PIN_MARGIN,box.h+2*PIN_MARGIN].join(" ")+"\n");
     return true;
   }
   /** 连续滚动结束或开始拖动、编辑时，将系统窗口收齐到贴图四边。 */
@@ -344,24 +347,16 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
     if (pendingZoom) place(pendingZoom);
     pendingZoom = undefined;
   }
-  /** 首次贴在原选区，后续缩放以指针为中心。 */
-  function zoom(scale: number, first=false, wheel=false) {
+  /** 缩放只改变图片边界，透明窗口的余量不参与计算。 */
+  function zoom(scale: number, first=false, wheel=false, edge="") {
     const native = !!physical && !first;
     const factor = native ? scale : scale/ratio;
     const width = Math.max(1, Math.round((rotated ? h*fitY : w*fitX)*factor));
     const height = Math.max(1, Math.round((rotated ? w*fitX : h*fitY)*factor));
-    const p = screen.getCursorScreenPoint();
-    const cursor = native ? screen.dipToScreenPoint(p) : p;
-    // 同一指针位置的连续缩放从第一档计算，避免每档取整使图片逐渐偏移。
-    if (!anchor || anchor.x!==cursor.x || anchor.y!==cursor.y) {
-      const current = pendingZoom ?? physical;
-      const box = native && current ? { x:current.x,y:current.y,width:current.w,height:current.h } : win.getBounds();
-      anchor = { ...cursor,box };
-    }
-    const b = anchor.box;
-    const fx = Math.max(0,Math.min(1,(cursor.x-b.x)/b.width)), fy = Math.max(0,Math.min(1,(cursor.y-b.y)/b.height));
-    const x = first ? origin?.x ?? area.x+32 : b.x+Math.round(fx*(b.width-width));
-    const y = first ? origin?.y ?? area.y+32 : b.y+Math.round(fy*(b.height-height));
+    const b = pendingZoom ?? physical ?? imageBounds();
+    const {x:fx,y:fy}=pinAnchor(edge);
+    const x = first ? origin?.x ?? area.x+32 : b.x+fx*(b.w-width);
+    const y = first ? origin?.y ?? area.y+32 : b.y+fy*(b.h-height);
     if (wheel && native && physical && positioner?.stdin?.writable) {
       // 系统窗口逐帧改尺寸会阻塞合成。只在装不下时扩展，透明余量最多留半张图。
       if (x<physical.x || y<physical.y || x+width>physical.x+physical.w || y+height>physical.y+physical.h) {
@@ -371,13 +366,13 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
       }
       clearTimeout(settle);
       pendingZoom = width===physical.w && height===physical.h ? undefined : {x,y,w:width,h:height};
-      if (!pendingZoom) return;
-      settle = setTimeout(settleZoom,100);
+      if (pendingZoom) settle = setTimeout(settleZoom,200);
       // 停止滚动后窗口收缩，剩余空间归零，图片仍在原位。
-      return {x:(x-physical.x)/Math.max(1,physical.w-width),y:(y-physical.y)/Math.max(1,physical.h-height),w:width,h:height};
+      return {x:physical.w===width ? fx : (x-physical.x)/(physical.w-width),
+        y:physical.h===height ? fy : (y-physical.y)/(physical.h-height),w:width,h:height};
     }
     if (native && place({ x,y,w:width,h:height })) return;
-    win.setBounds({ x:Math.round(x),y:Math.round(y),width,height });
+    win.setBounds({ x:x-PIN_MARGIN,y:y-PIN_MARGIN,width:width+2*PIN_MARGIN,height:height+2*PIN_MARGIN });
   }
   win.once("closed", () => {
     stop();
@@ -414,9 +409,9 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
         const {width,height} = value ?? {};
         if (!beforePanel || !Number.isInteger(width) || !Number.isInteger(height) || width<1 || height<1 || width*height>32000000) throw Error("size");
         // 编辑时旋转已合入新图，裁剪时按原来的缩放比例恢复窗口。
-        beforePanel.width=Math.max(1,Math.round(beforePanel.width*width/(rotated ? h : w)));
-        beforePanel.height=Math.max(1,Math.round(beforePanel.height*height/(rotated ? w : h)));
-        anchor = undefined;
+        const previous=imageBounds();
+        beforePanel.width=2*PIN_MARGIN+Math.max(1,Math.round(previous.w*width/(rotated ? h : w)));
+        beforePanel.height=2*PIN_MARGIN+Math.max(1,Math.round(previous.h*height/(rotated ? w : h)));
         if (physical) {
           physical.w=Math.max(1,Math.round(physical.w*width/(rotated ? h : w)));
           physical.h=Math.max(1,Math.round(physical.h*height/(rotated ? w : h)));
@@ -431,9 +426,12 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
       case "rotate": rotated = value === true; return;
       case "words": return words(value);
       case "wheel":
-      case "zoom":
-        if (!locked && Number.isFinite(value) && value >= .01 && value <= 5 && Math.max(w,h)*value <= 32768) return zoom(value,false,action === "wheel");
+      case "zoom": {
+        const {scale,edge}=action==="wheel" ? value ?? {} : {scale:value,edge:""};
+        if (!locked && Number.isFinite(scale) && scale>=.01 && scale<=5 && Math.max(w,h)*scale<=32768 &&
+          typeof edge==="string" && /^[ns]?[we]?$/.test(edge)) return zoom(scale,false,action==="wheel",edge);
         return;
+      }
       case "top": return win.setAlwaysOnTop(value === true, "screen-saver");
       case "shadow": return win.setHasShadow(value === true);
       case "opacity":
@@ -470,7 +468,6 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
           const point = screen.getCursorScreenPoint();
           if (point.x === last.x && point.y === last.y) return;
           last = point;
-          anchor = undefined;
           if (physical && start && startBox) {
             const pos = screen.dipToScreenPoint(point);
             if (place({ ...startBox,x:startBox.x+pos.x-start.x,y:startBox.y+pos.y-start.y })) return;
@@ -496,9 +493,9 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
           pendingZoom = undefined;
           if (physical && !win.isDestroyed() && !beforePanel) {
             const {x,y,w,h}=physical;
-            win.setBounds(screen.screenToDipRect(win,{x,y,width:w,height:h}));
+            const b=screen.screenToDipRect(win,{x,y,width:w,height:h});
+            win.setBounds({x:b.x-PIN_MARGIN,y:b.y-PIN_MARGIN,width:b.width+2*PIN_MARGIN,height:b.height+2*PIN_MARGIN});
           }
-          anchor = undefined;
           physical = undefined;
           resolve();
         }
@@ -516,7 +513,7 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
     // 隐藏窗口的刷新回调可能被系统暂停，先以完全透明的空页参与合成。
     win.showInactive();
     if (title) win.setTitle(title);
-    sender.send("pin:start",{png,initial,original,group,title});
+    sender.send("pin:start",{png,initial,original,group,title,native:!!physical});
     await ready;
     if (win.isDestroyed()) throw Error("pin");
     // 图片加载回调早于窗口合成，只读回一个像素等待这张贴图的首帧提交。

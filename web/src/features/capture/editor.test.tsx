@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { Editor } from "./editor";
+import { Pinned } from "./pinned";
 import { showDesktop } from "./desktop";
 import Session from "./session";
 import * as captureImage from "./image";
@@ -92,6 +93,40 @@ it("回看收起选区的旧图保留原效果，切换阴影不覆盖新图的�
     expect(readMarkOptions().effects).toMatchObject({rounded:false,shadow:true,strength:24});
   } finally {
     act(()=>root.unmount());localStorage.removeItem("capture.mark");vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
+
+it("贴图合并同帧滚轮，拖边沿用当前比例并隐藏百分比", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  const host=document.createElement("div"),root=createRoot(host);
+  const pin=vi.fn(async (name:string) => name==="init" ? {png:new Uint8Array(),initial:1,group:1,title:""} : {x:.5,y:.5,w:240,h:120});
+  vi.stubGlobal("capturePin",pin);
+  vi.stubGlobal("URL",class extends URL { static createObjectURL=()=>"blob:pin"; static revokeObjectURL=vi.fn(); });
+  vi.useFakeTimers();
+  try {
+    await act(async () => root.render(<Pinned/>));
+    const frame=host.querySelector("[data-pin]")!.parentElement!;
+    frame.getBoundingClientRect=()=>new DOMRect(0,0,200,100);
+    act(() => {
+      for (let i=0;i<2;i++) frame.dispatchEvent(new WheelEvent("wheel",{bubbles:true,deltaY:-1}));
+    });
+    expect(frame.style.width).toBe("200px");
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(pin).toHaveBeenCalledTimes(2);
+    expect(frame.style.width).toBe("240px");
+    expect(host.textContent).toContain("120%");
+    frame.getBoundingClientRect=()=>new DOMRect(0,0,240,120);
+    const handle=host.querySelector<HTMLElement>('[style*="cursor: e-resize"]')!;
+    handle.setPointerCapture=vi.fn();
+    act(() => {
+      handle.dispatchEvent(new PointerEvent("pointerdown",{bubbles:true,screenX:240}));
+      handle.dispatchEvent(new PointerEvent("pointerup",{bubbles:true,screenX:260}));
+    });
+    await act(async () => { await vi.advanceTimersByTimeAsync(20); });
+    expect(pin).toHaveBeenLastCalledWith("wheel",{edge:"e",scale:expect.closeTo(1.3)});
+    expect(host.textContent).not.toContain("%");
+  } finally {
+    act(()=>root.unmount());vi.useRealTimers();vi.unstubAllGlobals();
   }
 });
 
