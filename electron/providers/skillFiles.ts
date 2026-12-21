@@ -12,7 +12,7 @@ type SkillOrigin = {
 };
 export type InputSkill = SkillOrigin & {
   name: string; description: string; project: boolean; disabled: boolean;
-  displayName?: string; shortDescription?: string;
+  displayName?: string; shortDescription?: string; skillPath?: string;
 };
 export type SkillSource = SkillOrigin & {
   dir: string; project: boolean; depth: number; self?: boolean; commands?: boolean;
@@ -257,6 +257,7 @@ async function readCandidate(provider: BuiltInAgentProviderId, candidate: Candid
   if (!safeName.test(skill.name) || (source.plugin && !safeName.test(source.plugin))) return;
   if (source.plugin && !skill.name.startsWith(source.plugin + ":")) skill.name = source.plugin + ":" + skill.name;
   if (source.origin) skill.origin = source.origin;
+  if (provider === "codex") skill.skillPath = file;
   if (source.sourceName || source.plugin) skill.sourceName = source.sourceName || source.plugin;
   if (options.rules.length) {
     const key = toFsPathKey(file);

@@ -1,10 +1,44 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from "vitest";
 import { inputTrigger, sessionCommands } from "./input-actions";
+import { codexSkillMatches } from "./codex-skill-search";
+import { Layers } from "lucide-react";
 import { agentPromptReady, readPlanMode, sendNativeModelCommand } from "./model-terminal";
 import type { BuiltInAgentProviderId } from "./ids";
 
+it("Codex 技能可用大写、括号和多词查询，排除金额，后输入的引用优先", () => {
+  expect(inputTrigger("内容（$SU", "codex")).toMatchObject({ page: "skills", query: "SU", start: 3, end: 6 });
+  expect(inputTrigger("$Super Work", "codex")?.query).toBe("Super Work");
+  expect(inputTrigger("$SU @src", "codex")?.page).toBe("ref");
+  expect(inputTrigger("$SU /plan", "codex")?.page).toBe("actions");
+  expect(inputTrigger("$SU", "claude")).toBeUndefined();
+  for (const text of ["$25", "$１２，０００", "$ test", "a$SU"]) expect(inputTrigger(text, "codex")).toBeUndefined();
+});
+
+it("Codex 按词首和间距排序，支持目录别名和路径，不按介绍或来源匹配", () => {
+  const items = [
+    { name: "Sum Work", skill: "$sum-work" },
+    { name: "超级工作", skill: "$super-work", skillPath: "repo/skills/group/alias/SKILL.md" },
+    { name: "Visualize", skill: "$visualize:visualize" },
+    { name: "Other", skill: "$other", searchText: "su", hint: "SU" },
+  ].map(item => ({ ...item, icon: Layers }));
+  expect(codexSkillMatches(items, "SU")).toEqual([items[0], items[1], items[2]]);
+  expect(codexSkillMatches(items, "sw")).toEqual([items[0], items[1]]);
+  for (const term of ["超级", "alias", "group/alias", "group\\alias", "s*per"])
+    expect(codexSkillMatches(items, term)).toEqual([items[1]]);
+  expect(codexSkillMatches(items, "uw")).toEqual([]);
+  expect(codexSkillMatches(items, "*")).toEqual([]);
+});
+
 it("行内触发只替换当前词，跳过变量、金额、路径和邮箱", () => {
+  expect(inputTrigger("读 @Build Report")?.query).toBe("Build Report");
+  expect(inputTrigger("(@/Quick Panels")).toMatchObject({ page: "files", query: "Quick Panels", start: 1 });
+  expect(inputTrigger("@file $SU", "codex")?.page).toBe("skills");
+  expect(inputTrigger("@file /status", "codex")?.page).toBe("actions");
+  expect(inputTrigger("@file，$review", "claude")).toMatchObject({ page: "skills", query: "review", start: 6 });
+  expect(inputTrigger("@file（/status", "codex")).toMatchObject({ page: "actions", start: 6 });
+  expect(inputTrigger("$SU，@file", "codex")).toMatchObject({ page: "ref", start: 4 });
+  expect(inputTrigger("@file\nnext")).toBeUndefined();
   expect(inputTrigger("内容 @/src")).toMatchObject({ page: "files", directory: true, query: "src", start: 3, end: 8 });
   expect(inputTrigger("内容，$review")?.page).toBe("skills");
   expect(inputTrigger("/stats")?.page).toBe("actions");
