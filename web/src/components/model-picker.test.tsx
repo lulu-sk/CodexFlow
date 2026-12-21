@@ -9,6 +9,39 @@ import { ModelPicker } from "./model-picker";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
+it("Agy 立即显示加载入口，目录先到可直接查看，打开时也能补齐企业型号", async () => {
+  vi.useFakeTimers();
+  const models = [{ id: "demo", name: "Demo (High)", efforts: [] }];
+  const listModels = vi.fn().mockResolvedValue({ ok: true, catalog: { models } });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { providers: { listModels } });
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  let screen = "";
+  try {
+    await act(async () => root.render(<ModelPicker providerId="antigravity" terminal="pwsh" projectId="demo"
+      appearance={DEFAULT_EFFORT_APPEARANCE} busy={false} screen={() => screen} send={vi.fn()}/>));
+    const trigger = el.querySelector<HTMLButtonElement>(".cf-model-trigger")!;
+    expect(el.querySelector('[role="status"]')?.textContent).toBe("modelPicker.loading");
+    const panel = el.querySelector(".cf-model-panel")!;
+    panel.matches = () => false;
+    await act(async () => trigger.click());
+    panel.matches = () => true;
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(el.querySelector(".cf-model-option")?.textContent).toBe("Demo (High)");
+    screen = "? for shortcuts    auto · Demo (High)";
+    await act(async () => { await vi.advanceTimersByTimeAsync(250); });
+    expect(trigger.textContent).toBe("Demo (High)");
+    expect(el.querySelector('.cf-model-option[aria-pressed="true"]')?.textContent).toBe("Demo (High)");
+    expect(el.querySelector('input[type="range"]')).toBeNull();
+    expect(listModels).toHaveBeenCalledOnce();
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("一键回到项目书签的模型和档位，保留书签并等待终端确认", async () => {
   vi.useFakeTimers();
   const key = modelPreferenceKey("demo", "codex", "pwsh");

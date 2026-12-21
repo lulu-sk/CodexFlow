@@ -2,6 +2,7 @@
   "modelPicker": {
     "native": "请在终端选定模型",
     "title": "选择模型",
+    "loading": "正在加载模型列表…",
     "effort": "推理强度",
     "refresh": "刷新模型列表",
     "reset": "取消项目默认设置",

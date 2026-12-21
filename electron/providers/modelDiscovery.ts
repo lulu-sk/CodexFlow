@@ -16,6 +16,7 @@ type Entry = { catalog?: ModelCatalog; expires: number; pending?: Promise<ModelL
 const cache = new Map<string, Entry>();
 const names = { codex: "codex", claude: "claude", gemini: "gemini", antigravity: "agy", grok: "grok" };
 const clientInfo = { name: "codexflow", version: "1.0.0" };
+const agySettings = '{"modelProvider":"gemini"}';
 
 /** 显式切换登录时立即丢弃上个账号的列表。 */
 export function clearModelCatalogs() {
@@ -64,15 +65,19 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
   const wsl = process.platform === "win32" && runtime.terminal === "wsl";
   const batch = !wsl && file.endsWith(".cmd");
   if (wsl) {
-    const prefix = providerId === "antigravity" && runtime.profile && args[0] === "models"
-      ? 'export HOME="$PWD" GEMINI_API_KEY=catalog-only GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1; ' : "";
+    const prefix = providerId === "antigravity" && runtime.profile && args.at(-1) === "models"
+      ? 'export GEMINI_API_KEY=catalog-only GOOGLE_GEMINI_BASE_URL=http://127.0.0.1:1; ' : "";
     args = [...(distro ? ["-d", distro] : []), "--cd", cwd, "--exec", "bash", "-lc",
       prefix + "exec " + [file, ...args].map(quoteShArg).join(" ")];
     file = "wsl.exe";
     cwd = process.cwd();
   } else if (batch) {
-    // 批处理仅接收固定、安全的参数，拒绝拼入 JSON 等特殊字符。
-    if (args.some(arg => !/^[\w.-]+$/.test(arg))) throw new Error("unsupported");
+    // 只允许 Agy 的固定配置含引号。批处理透传给原生程序时需保留 JSON 内部的双引号。
+    args = args.map(arg => {
+      if (providerId === "antigravity" && arg === agySettings) return JSON.stringify(arg);
+      if (!/^[\w.-]+$/.test(arg)) throw new Error("unsupported");
+      return arg;
+    });
     args = ["/d", "/v:off", "/s", "/c", `""${file}" ${args.join(" ")}"`];
     file = "cmd.exe";
   }
@@ -142,19 +147,12 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
   });
 }
 
-/** 密钥模式的 models 子命令不接受 --settings，使用隔离目录读取客户端目录，不接触用户密钥。 */
+/** --settings 是全局参数。保留实际登录环境，企业网关会覆盖密钥模式的内置目录。 */
 async function agyModels(runtime: Runtime, file: string) {
   if (!runtime.profile) return parseCatalog("antigravity", await query(runtime, file, ["models"]));
-  const home = await fs.mkdtemp(path.join(os.tmpdir(), "codexflow-models-"));
-  try {
-    const dir = path.join(home, ".gemini", "antigravity-cli");
-    await fs.mkdir(dir, { recursive: true });
-    await fs.writeFile(path.join(dir, "settings.json"), JSON.stringify({ modelProvider: "gemini" }));
-    const env = { ...runtime.env, HOME: home, USERPROFILE: home, GEMINI_API_KEY: "catalog-only", GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:1" };
-    return parseCatalog("antigravity", await query({ ...runtime, env, cwd: home }, file, ["models"]), true);
-  } finally {
-    await fs.rm(home, { recursive: true, force: true, maxRetries: 4 }).catch(() => {});
-  }
+  const env = { ...runtime.env, GEMINI_API_KEY: "catalog-only", GOOGLE_GEMINI_BASE_URL: "http://127.0.0.1:1" };
+  const output = await query({ ...runtime, env }, file, ["--settings", agySettings, "models"]);
+  return parseCatalog("antigravity", output);
 }
 
 /** Grok 的协议只返回本地别名，仅读取配置中的目标编号，不把密钥和网关带到界面。 */

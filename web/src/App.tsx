@@ -15992,16 +15992,19 @@ export default function CodexFlowManagerUI() {
               const provider = tab.providerId;
               if (!isBuiltInSessionProviderId(provider) || !pid || pendingCommandSendByTabRef.current.has(id)) return false;
               let revision: number | undefined;
+              let submitted = false;
               let interrupted = false;
               const stopWatching = tm.watchTerminalInput(id, () => { interrupted = true; });
               /** 每步核对活动终端，避免异步按键落到其他会话。 */
               const read = () => {
-                if (interrupted || ptyByTabRef.current[id] !== pid || !tm.isPtyBound(id, pid)
-                  || agentTurnTimerByTabRef.current[id]?.status === "working") return null;
+                if (interrupted || ptyByTabRef.current[id] !== pid || !tm.isPtyBound(id, pid)) return null;
                 // 已输入一半时仅等待原标签重新激活，不能向后台发送剩余按键。
                 if (activeTabIdRef.current !== id) return from || revision === undefined ? null : undefined;
                 const status = provider === "codex" ? codexProgramByTabRef.current[id] : tm.readTerminalProgramStatus(id);
-                if (status?.state === "working" || status?.state === "blocked") return null;
+                if (status?.state === "blocked") return null;
+                // Claude 调档回车后可能短暂忙碌，此时只等回显，不再追加按键。
+                if (status?.state === "working" || agentTurnTimerByTabRef.current[id]?.status === "working")
+                  return submitted ? undefined : null;
                 const version = tm.getTerminalScreenRevision(id);
                 // 首次必须等积压清空。长历史还在滚动时，后续只核对新解析出的完整命令和菜单。
                 if (tm.isPtyResizeReplayWindowActive(id) || (version !== undefined && version === revision)
@@ -16017,6 +16020,7 @@ export default function CodexFlowManagerUI() {
                 if (warning && !await confirmAction({ title: t("terminal:inputTools.plan"), message: t(`terminal:inputTools.${warning}`), confirmLabel: t("common:continue") })) return false;
                 const sent = await sendNativeModelCommand(provider, command, read, data => {
                   modelInputRevision.current.set(pid, revision);
+                  if (provider === "claude" && data === "\r" && !isSessionCommand(provider, command)) submitted = true;
                   window.host.pty.write(pid, data);
                 }, target, from);
                 // 会话菜单回车后仍可能占用终端，等发送入口重新读到空输入框再放行。

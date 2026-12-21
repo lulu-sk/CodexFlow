@@ -47,7 +47,10 @@ export function parseModelOutput(provider: BuiltInAgentProviderId, output: strin
     const result = text.slice(text.lastIndexOf("⎿"));
     const effort = /^⎿ Effort set to ([a-z]+)(?=\s)/.exec(result);
     if (effort) return { provider, at, effort: effort[1] };
-    const model = /^⎿ Model set to ([\w .()+/-]{1,100}?)(?: \(([a-z]+)\))? with a[n]? /i.exec(result);
+    // 编排模式在冒号后列出规划和执行模型，两者都不是选中的菜单项。
+    if (result.startsWith("⎿ Model set to Orchestrator: ")) return { provider, at, model: "Orchestrator" };
+    // 只认上下文提示或行尾前的档位，保留模型名自身的括号。
+    const model = /^⎿ Model set to ([\w .()+/-]{1,100}?)(?: \(([a-z]+)\)(?= with an? | *(?:[\r\n]|$))| with an? )/i.exec(result);
     if (model) return { provider, at, model: model[1], effort: model[2]?.toLowerCase() };
   }
 }
