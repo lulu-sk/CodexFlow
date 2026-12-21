@@ -1338,7 +1338,7 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.notify).toHaveBeenCalledOnce();
     expect(ctx.notify).toHaveBeenCalledWith("tab", scenario === "本轮" ? "历史回复" : scenario === "钩子补发" ? "通知回复" : "");
     if (scenario === "本轮") {
-      expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "");
+      expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "", "tab");
       expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview: "" }));
     }
   });
@@ -1589,7 +1589,7 @@ describe("Codex 报错处理实际调用链", () => {
     expect(ctx.sessions.current.tab).toBe("work-session");
     expect(ctx.notify).toHaveBeenCalledWith("tab", "已完成。");
     expect(ctx.chime).toHaveBeenCalledTimes(1);
-    expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "已完成。");
+    expect(ctx.autoCommit).toHaveBeenCalledWith("project", "agent", "已完成。", "tab");
     ctx.runtime.handleExternalAgentCompletion({ ...event, hookEventName: undefined, completionKind: undefined });
     expect(ctx.notify).toHaveBeenCalledTimes(1);
   });
