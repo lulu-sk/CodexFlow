@@ -15,7 +15,13 @@ contextBridge.exposeInMainWorld("host", {
   i18n: { getLocale: () => ipcRenderer.invoke("i18n.getLocale") },
 });
 const channel = process.argv.find(arg => arg.startsWith("--capture-pin="))?.split("=")[1];
-if (channel) {
+const recorder=process.argv.find(arg=>arg.startsWith("--recorder="))?.split("=")[1];
+if (recorder) {
+  contextBridge.exposeInMainWorld("recorder", {
+    call:(op:string,value?:unknown)=>ipcRenderer.invoke(recorder,op,value),
+    listen:(callback:(state:unknown)=>void)=>{ipcRenderer.on(recorder,(_,state)=>callback(state));},
+  });
+} else if (channel) {
   // 预载页只等一次分配，图片直接随启动消息到达。
   let assigned: Promise<unknown> | undefined = new Promise(resolve => ipcRenderer.once("pin:start", (_,image) => resolve(image)));
   contextBridge.exposeInMainWorld("capturePin", (action: string, value?: unknown) => {
@@ -75,11 +81,12 @@ if (channel) {
   aperture: (box: unknown) => ipcRenderer.invoke("desktop.action", "aperture", box),
   strip: () => ipcRenderer.invoke("desktop.action", "strip"),
   scroll: process.platform === "win32",
+  record: process.platform === "win32" ? (box:unknown,masks:unknown,joined?:unknown) => ipcRenderer.invoke("desktop.action","record",{box,masks,joined}) : undefined,
 });
 // 在页面脚本执行前订阅，避免冷启动时错过消息。
 let pixels: Uint8Array | undefined, offset = 0, tail = new Uint8Array(0);
 let canvas: HTMLCanvasElement | undefined, drawn = false;
-const start = channel ? undefined : new Promise<DesktopFrame & {layout:DesktopLayout;count:number}>(resolve => {
+const start = channel || recorder ? undefined : new Promise<DesktopFrame & {layout:DesktopLayout;count:number}>(resolve => {
   ipcRenderer.on("desktop:size",(_,width: number,height: number) => {
     canvas = document.createElement("canvas");
     canvas.width=width;

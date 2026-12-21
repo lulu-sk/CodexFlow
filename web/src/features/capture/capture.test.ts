@@ -1,4 +1,34 @@
 import { expect, it, vi } from "vitest";
+import { applyVolume, exportBitrate, visibleEvents } from "./recording-media";
+import { recordingBitrate } from "../../../../electron/recording/encoding";
+
+it("录前估算遵守上下限，导出按实测帧率独立选档", () => {
+  expect(recordingBitrate(640, 360, 15)).toBe(1200000);
+  expect(recordingBitrate(7680, 4320, 60)).toBe(50000000);
+  expect(recordingBitrate(1920, 1080, 60, 45)).toBe(124416000);
+  expect(exportBitrate(1920, 1080, 15, "source")).toBe(8294400);
+  expect(exportBitrate(1920, 1080, 30, "current")).toBe(8294400);
+  expect(exportBitrate(1920, 1080, 30, "middle")).toBe(5702400);
+  expect(exportBitrate(1920, 1080, 60, "source")).toBe(6220800);
+  expect(exportBitrate(1920, 1080, NaN, "source")).toBe(8294400);
+});
+
+it("只保留启用且位于裁剪区间内的提示", () => {
+  const style = { color: "red", size: 20, bottom: 10, duration: 500, clicks: false, keys: true };
+  const events = ["L", "Ctrl+C", "Ctrl+V"].map((label, time) => ({ label, time, x: 0, y: 0 }));
+  expect(visibleEvents(events, { start: 0.001, end: 0.002 }, style)).toEqual([events[1]]);
+  expect(visibleEvents(events, null, { ...style, keys: false })).toEqual([]);
+});
+
+it("重混按原时间轴恢复分段音量，裁剪不重置静音", () => {
+  const curve = [[0, 100], [1, 20], [2, 0], [3, 100]];
+  const data = new Float32Array(384).fill(5);
+  applyVolume(data, 2, 0, curve);
+  expect([data[95], data[96], data[192], data[288]]).toEqual([5, 1, 0, 5]);
+  const clip = new Float32Array(96).fill(5);
+  applyVolume(clip, 1, 0.002, curve);
+  expect([clip[47], clip[48]]).toEqual([0, 5]);
+});
 import { captureName, normalizeCapture } from "../../../../electron/captureSettings";
 import { classify } from "../../../../electron/feedback/ocr";
 import { scrollOffset } from "./desktop-scroll";

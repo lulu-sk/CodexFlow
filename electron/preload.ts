@@ -1193,6 +1193,15 @@ contextBridge.exposeInMainWorld('host', {
     clearHistory: (kinds: string[], revision: string) => ipcRenderer.invoke("capture.clearHistory", { kinds, revision }),
     restorePin: () => ipcRenderer.invoke("capture.restorePin"),
     bind: () => ipcRenderer.invoke("capture.bind"),
+    takeRecoveryNotices: () => ipcRenderer.invoke("capture.takeRecoveryNotices"),
+    recording: (action: "pause" | "stop" | "restore") => ipcRenderer.send("capture.recording", action),
+    onRecording: (callback: (value: import("./recording/region").RecordingStatus | null) => void) => {
+      // 重新加载主窗口时补取当前录制状态。
+      const listener = (_: Electron.IpcRendererEvent, value: import("./recording/region").RecordingStatus | null) => callback(value);
+      ipcRenderer.on("capture.recording", listener);
+      ipcRenderer.send("capture.recording", "status");
+      return () => { ipcRenderer.off("capture.recording", listener); };
+    },
     onShortcutConflict: (callback: (keys: string[]) => void) => {
       /** 只向页面传递最终注册失败的组合键。 */
       const listener = (_: Electron.IpcRendererEvent, keys: string[]) => callback(keys);

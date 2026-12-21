@@ -4,9 +4,44 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { useScreenshot } from "./entry";
+import { messageDialogs } from "@/lib/message-dialog";
 
 vi.mock("i18next", () => ({ t: (key: string) => key }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
+
+it("主窗口独立显示录制时间、恢复浮条、暂停、继续和停止，结束时移除", async () => {
+  const recording = vi.fn(), onRecording = vi.fn(), dispose = vi.fn();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const notices = [{ title: "已恢复", message: "video.mp4" }, { title: "空间不足", message: "part.mp4" }];
+  vi.stubGlobal("host", { capture: { recording, onRecording: onRecording.mockReturnValue(dispose), takeRecoveryNotices: async () => notices, bind: vi.fn(), onShortcut: vi.fn(), onShortcutConflict: vi.fn() } });
+  const host = document.createElement("div"), root = createRoot(host);
+  /** 使用应用实际挂载的截图入口。 */
+  function Main() {
+    return useScreenshot(DEFAULT_CAPTURE, () => undefined, () => {}).overlay;
+  }
+  try {
+    await act(async () => root.render(<Main/>));
+    for (const notice of notices) {
+      const current = messageDialogs.current();
+      expect(current).toEqual(notice);
+      messageDialogs.finish(current!, true, []);
+    }
+    expect(messageDialogs.current()).toBeUndefined();
+    const change = onRecording.mock.calls[0][0];
+    await act(async () => change({ seconds: 65, keys: [], paused: false }));
+    expect(host.textContent).toContain("01:05");
+    host.querySelectorAll("button").forEach(button => button.click());
+    expect(recording.mock.calls).toEqual([["restore"], ["pause"], ["stop"]]);
+    await act(async () => change({ seconds: 66, keys: [], paused: true }));
+    expect(host.textContent).toContain("rec.resume");
+    await act(async () => change(null));
+    expect(host.textContent).toBe("");
+  } finally {
+    await act(async () => root.unmount());
+    vi.unstubAllGlobals();
+  }
+  expect(dispose).toHaveBeenCalledOnce();
+});
 
 it("弹窗前本地和全局截图键都立即取帧且不碰草稿，反馈和重复按键不读取桌面", async () => {
   const desktop = vi.fn().mockResolvedValue(null), onShortcut = vi.fn();
@@ -73,7 +108,7 @@ it("录制期间忽略排队的全局按键，后台占用提示随注册结果�
   const onShortcut = vi.fn(), onShortcutConflict = vi.fn(), unsubscribe = vi.fn();
   const desktop = vi.fn(), pin = vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: onShortcutConflict.mockReturnValue(unsubscribe), onShortcut, desktop, pin } });
+  vi.stubGlobal("host", { capture: { onRecording: vi.fn(), bind: vi.fn(), onShortcutConflict: onShortcutConflict.mockReturnValue(unsubscribe), onShortcut, desktop, pin } });
   const host = document.createElement("div");
   document.body.append(host);
   const root = createRoot(host);
@@ -104,7 +139,7 @@ it("录制期间忽略排队的全局按键，后台占用提示随注册结果�
 it("恢复贴图快捷键和右键菜单不读取剪贴板，清除记录仅打开设置", async () => {
   const onShortcut=vi.fn(),restorePin=vi.fn().mockResolvedValue({ok:true}),pin=vi.fn(),open=vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
-  vi.stubGlobal("host",{capture:{bind:vi.fn(),onShortcutConflict:vi.fn(),onShortcut,throughPins:vi.fn().mockResolvedValue(0),restorePin,pin}});
+  vi.stubGlobal("host",{capture:{onRecording:vi.fn(),bind:vi.fn(),onShortcutConflict:vi.fn(),onShortcut,throughPins:vi.fn().mockResolvedValue(0),restorePin,pin}});
   const host=document.createElement("div"), root=createRoot(host);
   /** 挂载主窗口截图入口。 */
   function Main() {
@@ -132,7 +167,7 @@ it("恢复贴图快捷键和右键菜单不读取剪贴板，清除记录仅打�
 it("只有贴图穿透时才提供恢复入口，点击恢复后重新打开菜单不再显示", async () => {
   const throughPins = vi.fn().mockResolvedValueOnce(2).mockResolvedValue(0);
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
-  vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut: vi.fn(), throughPins } });
+  vi.stubGlobal("host", { capture: { onRecording: vi.fn(), bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut: vi.fn(), throughPins } });
   const host = document.createElement("div");
   const root = createRoot(host);
   /** 模拟主窗口打开截图菜单。 */

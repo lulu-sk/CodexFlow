@@ -3,6 +3,7 @@ import React, { useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { Crop, MessageSquareText, Keyboard, Settings2, Pin, MousePointer2, RotateCcw, Trash2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
+import { showNotice } from "@/lib/message-dialog";
 import { checkShortcut, shortcutOf } from "./shortcuts";
 import type { CaptureSettings } from "../../../../electron/captureSettings";
 import { collect, type Mode } from "./privacy";
@@ -101,6 +102,7 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
   return {
     start, setMenu,
     overlay: <>
+      <RecordingControls />
       {conflict && <button className="fixed bottom-5 left-5 z-[9999] rounded bg-black/90 p-2 text-white" onClick={() => setConflict("")}>{t("reserved")} {conflict} ×</button>}
       {menu && <CaptureMenu at={menu} pinKey={pin} restoreKey={restore} onRestore={restorePin} insertKey={insert} feedbackKey={feedback} onClose={() => setMenu(undefined)}
         onInsert={() => start("input")} onFeedback={() => start("feedback")} onSettings={focus => openSettings(focus ?? "capture")} onPin={pastePin}/>}
@@ -109,6 +111,27 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
         close={() => { setRequest(undefined); request.focus?.focus({ preventScroll: true }); }} /></React.Suspense>}
     </>,
   };
+}
+
+/** 独立订阅秒级状态，避免整个主窗口跟着计时器重绘。 */
+function RecordingControls() {
+  const { t } = useTranslation("capture");
+  const [state, setState] = useState<import("../../../../electron/recording/region").RecordingStatus | null>(null);
+  useEffect(() => window.host.capture.onRecording(setState), []);
+  useEffect(() => {
+    void window.host.capture.takeRecoveryNotices?.().then(notices => notices.forEach(showNotice));
+  }, []);
+  if (!state) return null;
+  const { seconds, paused, lost, keys } = state;
+  const time = [Math.floor(seconds / 60), seconds % 60].map(n => String(n).padStart(2, "0")).join(":");
+  const { recording } = window.host.capture;
+  return <div className="fixed left-1/2 top-2 z-[9999] flex w-max max-w-full -translate-x-1/2 flex-wrap items-center gap-2 rounded-xl border border-white/15 bg-zinc-900 px-3 py-1.5 text-xs text-white shadow-lg [-webkit-app-region:no-drag]">
+    <span className={paused ? "text-amber-400" : "text-red-400"}>● {t(paused ? "rec.paused" : "barA.recording")}</span>
+    <span className="tabular-nums">{time}</span>
+    <button className="hover:underline" title={t("barA.remoteDesc")} onClick={() => recording("restore")}>{t("barA.restoreBar")}</button>
+    <button className="hover:underline disabled:opacity-50" disabled={lost} title={keys.find(k => k.endsWith("F9"))} onClick={() => recording("pause")}>{t(paused ? "rec.resume" : "rec.pause")}</button>
+    <button className="rounded-lg bg-red-600 px-2 py-1 hover:bg-red-500" title={keys.find(k => k.endsWith("F10"))} onClick={() => recording("stop")}>{t("rec.stop")}</button>
+  </div>;
 }
 
 /** 截图按钮的右键菜单。 */

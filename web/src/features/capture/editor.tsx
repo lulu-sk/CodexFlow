@@ -1,6 +1,6 @@
 import { t as translate } from "i18next";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff,
+import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff, Video,
   GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, MessageSquareText, ChevronDown, Droplet } from "lucide-react";
 import { Translation, type TranslationOutput } from "./translation";
 import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
@@ -16,6 +16,7 @@ import { useTranslation } from "react-i18next";
 import { defaults, colors, Options, type Style } from "./options";
 import { desktopScroll } from "./desktop-scroll";
 import { useHdr } from "./hdr";
+import { pixelBox } from "../../../../electron/captureGeometry";
 /** 用带圈数字区分序号工具与井号。 */
 function NumberIcon({ className }: { className?:string }) {
   return <svg className={className} viewBox="0 0 20 20" fill="none" stroke="currentColor" strokeWidth="1.8" aria-hidden="true">
@@ -412,6 +413,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       else if (rect && e.ctrlKey && k === "t") void perform("pin");
       else if (rect && e.shiftKey && !e.ctrlKey && k === "c") void perform("copyText");
       else if (rect && e.shiftKey && !e.ctrlKey && e.code === "Minus") choose("watermark");
+      else if (canRecord && k === "g" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) void record();
       else if (rect && !e.ctrlKey && k === "l" && !shapes.length && !mark.text && !shot.long && !shot.external && (!shot.desktop || (window.desktopCapture?.scroll && scrollPanel))) void perform("long");
       else if (e.ctrlKey && k === "s") void perform("save");
       else if (k === "enter") void perform("confirm");
@@ -828,6 +830,43 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const sel = rect || hover;
   const cursor = cursorEdge ? cursorEdge + "-resize" : overShape ? hoverLabel ? "text" : "move" : !rect ? "crosshair" : tool ? (tool === "text" ? "text" : "crosshair") : hoverUnit ? "pointer" : "move";
   const maskedCount = units.filter(u => isMasked(u, privacy)).length + manualCount(state);
+  const canRecord=liveDesktop&&rect&&shot.desktop&&!shot.external&&!shot.long&&!feedback&&!translation&&!writing&&!draft&&!pending&&!scrolling&&!textMenu&&window.desktopCapture?.record;
+  /** 固定选区转换为物理坐标，遮挡边缘向外取整。 */
+  async function record(){
+    if(!canRecord||!rect||!shot.origin)return;
+    const origin=shot.origin;
+    /** 端点分别取整，让相邻屏在分数缩放下仍共用一条边。 */
+    function physical(r:Rect) {
+      const {x,y,w,h}=pixelBox(r,sx,sy);
+      return {x:origin.x+x,y:origin.y+y,w,h};
+    }
+    const box=physical(rect), x=box.x-origin.x, y=box.y-origin.y;
+    const joined=shot.sourceFull ? shot.monitors!.map(m=>({...physical(m),source:physical(m.source!)})) : undefined;
+    const boxes=units.filter(u=>isMasked(u,privacy)).map(({box:b})=>({x:b.x-1,y:b.y-1,w:b.w+2,h:b.h+2}));
+    for(const s of shapes){
+      if(s.type==="image"||(s.type==="mosaic"&&s.path?.length)){setNotice(t("rec.mask"));return;}
+      if(s.type==="solid"||s.type==="mosaic"||(s.type==="rect"&&s.style?.fill)){
+        const b=normRect(s.x1,s.y1,s.x2,s.y2),pad=s.type==="rect"?s.style!.width/2:0;
+        boxes.push(s.type==="solid"?{x:Math.floor(b.x)-1,y:Math.floor(b.y)-1,w:Math.ceil(b.w)+3,h:Math.ceil(b.h)+3}:
+          {x:b.x-pad,y:b.y-pad,w:b.w+pad*2,h:b.h+pad*2});
+      }
+    }
+    const masks=boxes.flatMap(b=>{
+      const a=intersect(b,rect);if(!a)return [];
+      return [{kind:"mask" as const,x:Math.max(0,Math.floor(a.x*sx)-x),y:Math.max(0,Math.floor(a.y*sy)-y),
+        u:Math.min(box.w,Math.ceil((a.x+a.w)*sx)-x),v:Math.min(box.h,Math.ceil((a.y+a.h)*sy)-y)}];
+    });
+    try{
+      const back=await canRecord(box,masks,joined);
+      if(!back || sameRect(box,back)) return;
+      const next={x:(back.x-origin.x)/sx,y:(back.y-origin.y)/sy,w:back.w/sx,h:back.h/sy};
+      const target=screenAt(shot,next.x+next.w/2,next.y+next.h/2,true);
+      if(target) setMonitor(target);
+      setFloating(undefined);
+      set({...state,rect:next});
+    }
+    catch(e){setNotice(t(String(e).includes("bounds")?"rec.bounds":"rec.helper"));}
+  }
   // 选区贴顶时隐私条放到底部；整窗选区上下都占满，就留在顶部。
   const pillAtBottom = !!rect && rect.y < area.y + 110 && rect.y + rect.h < area.y + area.h - 70;
   const bar = rect && !moving ? floating ?? toolbarPos(rect,area) : null;
@@ -1012,6 +1051,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           <ToolButton title={t("undo")} disabled={!past.current.length} onClick={() => undo()}><Undo2 size={15}/></ToolButton>
           <Divider />
           <ToolButton title={t("long")+"  L"} disabled={!!shapes.length || !!mark.text || shot.long || shot.external || (shot.desktop && (!window.desktopCapture?.scroll || !scrollPanel))} onClick={() => perform("long")}><ScrollText size={15}/></ToolButton>
+          {canRecord&&<ToolButton title={t("rec.title")+"  G"} onClick={record}><Video size={15}/></ToolButton>}
           <ToolButton title={t("ocr")+" · "+t("copyText")+" Shift+C"} onClick={() => perform("copyText")}><ScanText size={15}/></ToolButton>
           <button className="-ml-1 text-white/75 hover:text-white" title={t("previewText")} onClick={() => perform("ocr")}><ChevronDown size={13}/></button>
           <ToolButton active={!!translation} aria-keyshortcuts={translation ? "Escape" : "Control+Q"} title={translation?t("exitTranslation"):t("translate")+"  Ctrl+Q · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>

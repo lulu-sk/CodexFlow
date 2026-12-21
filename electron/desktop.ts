@@ -650,6 +650,11 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
             });
           } finally { savingHdr=false; }
         }
+        case "record": {
+          if (!windows || crop || historyShown) throw Error("invalid");
+          const session = await (await import("./recording/session")).prepareRecording(win,frame.displays,value.box,value.masks,close,owner,value.joined);
+          return session.closed;
+        }
         case "init": {
           if (!Number.isInteger(value) || value < 1 || value > pages.screens.length || !historySettings.historyLimit) throw Error("index");
           const item = await history.screen(pages.screens[value-1]);

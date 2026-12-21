@@ -1,0 +1,74 @@
+.pf-in{animation:pf-in .18s cubic-bezier(.2,.8,.2,1)}
+@keyframes pf-in{from{opacity:0;transform:translateY(4px) scale(.98)}}
+.pf-in.-translate-x-1\/2{animation-name:pf-in-c}
+@keyframes pf-in-c{from{opacity:0;transform:translate(-50%,4px) scale(.98)}}
+.pf-pop{animation:pf-pop .32s cubic-bezier(.2,.9,.25,1.2)}
+@keyframes pf-pop{from{opacity:0;transform:scale(.92)}}
+.pf-slide{animation:pf-slide .32s cubic-bezier(.2,.8,.2,1)}
+@keyframes pf-slide{from{opacity:0;transform:translateX(24px)}}
+.pf-dot{animation:pf-dot 1.2s ease-in-out infinite}
+/* 录制时系统按浮条矩形裁剪窗口，外阴影会在圆角外留下方形暗边。 */
+[data-rec="bar"]:is([data-phase="recording"],[data-phase="paused"]) > .shadow-apple-dark-lg{box-shadow:none}
+@keyframes pf-dot{50%{opacity:.35}}
+.pf-ring{animation:pf-ring 1.6s ease-out infinite}
+@keyframes pf-ring{from{box-shadow:0 0 0 0 rgba(10,132,255,.7)}to{box-shadow:0 0 0 10px rgba(10,132,255,0)}}
+.pf-count{animation:pf-count 1s ease-out}
+@keyframes pf-count{from{transform:scale(1.35);opacity:0}20%{opacity:1}}
+.pf-ants{background:linear-gradient(90deg,#fff 50%,transparent 0) repeat-x top/10px 1.5px,linear-gradient(90deg,#fff 50%,transparent 0) repeat-x bottom/10px 1.5px,linear-gradient(0deg,#fff 50%,transparent 0) repeat-y left/1.5px 10px,linear-gradient(0deg,#fff 50%,transparent 0) repeat-y right/1.5px 10px;animation:pf-ants .6s linear infinite;filter:drop-shadow(0 0 1px #000)}
+@keyframes pf-ants{to{background-position:10px 0,-10px 100%,0 -10px,100% 10px}}
+.pf-range{appearance:none;height:16px;background:transparent;cursor:pointer;min-width:60px}
+.pf-range::-webkit-slider-runnable-track{height:4px;border-radius:99px;background:linear-gradient(90deg,var(--cf-accent) var(--pf),rgba(255,255,255,.16) var(--pf))}
+.pf-range::-webkit-slider-thumb{appearance:none;width:14px;height:14px;margin-top:-5px;border-radius:50%;background:#fff;box-shadow:0 1px 3px rgba(0,0,0,.5)}
+.pf-root{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}
+@media (prefers-reduced-motion: reduce) { .pf-root :is(.pf-in,.pf-pop,.pf-slide,.pf-dot,.pf-count,.pf-ants) { animation:none } }
+.rec-panel {
+  background: #1b1c20fa;
+  color: #eee;
+  border: 1px solid #ffffff24;
+  border-radius: 12px;
+  box-shadow: 0 8px 28px #0005;
+  padding: 10px;
+  font:
+    13px/1.7 "Segoe UI",
+    sans-serif;
+}
+.rec-panel :is(button, select, input[type="text"], input[type="number"]) {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  white-space: nowrap;
+  background: #32343c;
+  color: inherit;
+  padding: 5px 9px;
+  border-radius: 7px;
+  cursor: pointer;
+}
+.rec-panel label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px;
+}
+.rec-panel button:hover,
+.rec-panel button[aria-pressed="true"] {
+  background: #484c58;
+}
+.rec-panel button.primary {
+  background: #cb3545;
+  color: white;
+}
+.rec-panel button:disabled {
+  opacity: 0.45;
+  cursor: default;
+}
+.rec-panel p,
+.rec-panel small {
+  color: #c1c4d0;
+}
+.rec-panel [role="alert"] {
+  color: #ffb098;
+}
+.rec-panel input {
+  accent-color: #5e9dff;
+}
