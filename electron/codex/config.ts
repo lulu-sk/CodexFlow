@@ -11,6 +11,7 @@ import { parse, type TomlTable } from "smol-toml";
 import { perfLogger } from "../log";
 import { getDistroCodexUNCAsync, uncToWsl, execInWslAsync } from "../wsl";
 import { resolveWindowsShell } from "../shells";
+import { isNotificationHook, legacyNotificationScript, windowsNotificationCommand, type NotificationHook } from "../notificationHook";
 import { resolveProviderStartupCmdFromSettings } from "../providers/runtime";
 import type { AppSettings } from "../settings";
 
@@ -326,13 +327,13 @@ const CODEX_HOOK_JS_SCRIPT = [
 
 type NormalizeResult = { updated: string; changed: boolean };
 type CodexNotifyCommandSpec = { scriptPath: string; scriptBody: string; commandArgv: string[] };
-type CodexHookCommandSpec = { scriptPath: string; scriptBody: string; command: string; commandWindows?: string };
+type CodexHookCommandSpec = NotificationHook & { scriptBody: string; commandWindows?: string };
 type CodexCliHookSupport = { supportsStop: boolean; supportsSubagentStop: boolean; supportsUserPromptSubmit: boolean; version?: string; source: string };
 type CodexLifecycleHookEventName = keyof typeof CODEX_LIFECYCLE_HOOK_EVENT_KEYS;
 type CodexLifecycleHookEventKey = typeof CODEX_LIFECYCLE_HOOK_EVENT_KEYS[CodexLifecycleHookEventName];
 type CodexLifecycleHookStateRef = { eventKey: CodexLifecycleHookEventKey; groupIndex: number };
 type ParsedCodexLifecycleHookStateKey = CodexLifecycleHookStateRef & { sourcePath: string; handlerIndex: number };
-type CodexLifecycleHookHandler = { type?: string; command?: string; commandWindows?: string; command_windows?: string };
+type CodexLifecycleHookHandler = { type?: string; command?: string; commandWindows?: string; command_windows?: string; timeout?: number; async?: boolean };
 type CodexLifecycleHookGroup = { hooks?: CodexLifecycleHookHandler[] };
 type CodexLifecycleHookGroups = Partial<Record<CodexLifecycleHookEventName, CodexLifecycleHookGroup[]>>;
 type CodexFlowLifecycleHookBlock = CodexLifecycleHookStateRef & { eventName: CodexLifecycleHookEventName; start: number; end: number; group: CodexLifecycleHookGroup };
@@ -1562,7 +1563,7 @@ function resolveCodexHookCommandSpec(configPath: string): CodexHookCommandSpec |
     return {
       scriptPath,
       scriptBody: CODEX_HOOK_JS_SCRIPT,
-      command: `node ${quoteCmdArg(scriptPath)}`,
+      command: windowsNotificationCommand(scriptPath, "powershell"),
     };
   }
 
@@ -1611,16 +1612,24 @@ function readCodexNotificationConfig(content: string): TomlTable | undefined {
 /**
  * 识别由 CodexFlow 安装的通知脚本命令。
  */
-function isCodexFlowLifecycleHook(handler: CodexLifecycleHookHandler): boolean {
-  if (handler?.type !== "command" || typeof handler.command !== "string") return false;
-  const scriptName = handler.command.match(/^node\s+(.+)$/)?.[1].replace(/["']$/u, "").split(/[/\\]/u).pop()?.replace(/^["']/u, "");
-  return scriptName === CODEX_HOOK_JS_FILENAME;
+function isCodexFlowLifecycleHook(handler: CodexLifecycleHookHandler, spec: CodexHookCommandSpec): boolean {
+  return handler?.type === "command" && isNotificationHook(handler.command, spec);
+}
+
+/** 仅重建默认通知组，保留自定义匹配条件、超时、平台覆盖和同组用户命令。 */
+function isManagedHookGroup(group: CodexLifecycleHookGroup, spec: CodexHookCommandSpec): boolean {
+  if (!Array.isArray(group?.hooks) || !group.hooks.length || Object.keys(group).length !== 1) return false;
+  return group.hooks.every(hook => {
+    if (!isCodexFlowLifecycleHook(hook, spec)) return false;
+    const { type, command, timeout = CODEX_HOOK_TIMEOUT_SECONDS, async: background = false, ...other } = hook;
+    return timeout === CODEX_HOOK_TIMEOUT_SECONDS && background === false && Object.keys(other).length === 0;
+  });
 }
 
 /**
- * 找到 CodexFlow 的单钩子组及其原始位置，遇到其它配置表即结束该组。
+ * 找到 CodexFlow 的钩子组及其原始位置，遇到其它配置表即结束该组。
  */
-function* findCodexFlowLifecycleHookGroups(lines: string[]): Generator<CodexFlowLifecycleHookBlock> {
+function* findCodexFlowLifecycleHookGroups(lines: string[], spec: CodexHookCommandSpec): Generator<CodexFlowLifecycleHookBlock> {
   const groupIndices = { stop: 0, subagent_stop: 0, user_prompt_submit: 0 };
   for (let start = 0; start < lines.length; start++) {
     const header = parseCodexLifecycleHookHeader(splitInlineComment(lines[start]).code.trim());
@@ -1640,7 +1649,7 @@ function* findCodexFlowLifecycleHookGroups(lines: string[]): Generator<CodexFlow
     }
 
     const group = readCodexLifecycleHookGroups(lines.slice(start, end).join("\n"))?.[eventName]?.[0];
-    if (group?.hooks?.length === 1 && isCodexFlowLifecycleHook(group.hooks[0])) {
+    if (group && isManagedHookGroup(group, spec)) {
       let blockEnd = end;
       while (blockEnd > start + 1 && !splitInlineComment(lines[blockEnd - 1]).code.trim()) blockEnd--;
       yield { start, end: blockEnd, eventName, eventKey, groupIndex, group };
@@ -1652,12 +1661,17 @@ function* findCodexFlowLifecycleHookGroups(lines: string[]): Generator<CodexFlow
 /**
  * 中文说明：探测现有配置中 CodexFlow lifecycle hook 的安装状态。
  */
-function detectCodexFlowLifecycleHookSupport(normalized: string): Pick<CodexCliHookSupport, "supportsStop" | "supportsSubagentStop" | "supportsUserPromptSubmit"> {
+function detectCodexFlowLifecycleHookSupport(normalized: string, spec: CodexHookCommandSpec): Pick<CodexCliHookSupport, "supportsStop" | "supportsSubagentStop" | "supportsUserPromptSubmit"> {
   const groups = readCodexLifecycleHookGroups(normalized);
+  // 从其他用户目录迁来的钩子也能说明版本支持该事件，但不据此改写它。
+  const installedHook = (hook: CodexLifecycleHookHandler) => isCodexFlowLifecycleHook(hook, spec) || (
+    hook?.type === "command" && typeof hook.command === "string" &&
+    path.win32.basename(legacyNotificationScript(hook.command)) === CODEX_HOOK_JS_FILENAME
+  );
   const installed = new Set(groups ? Object.keys(CODEX_LIFECYCLE_HOOK_EVENT_KEYS).filter((name) => {
     const eventGroups = groups[name as CodexLifecycleHookEventName];
-    return Array.isArray(eventGroups) && eventGroups.some((group) => Array.isArray(group?.hooks) && group.hooks.some(isCodexFlowLifecycleHook));
-  }) : Array.from(findCodexFlowLifecycleHookGroups(normalized.split("\n")), ({ eventName }) => eventName));
+    return Array.isArray(eventGroups) && eventGroups.some((group) => Array.isArray(group?.hooks) && group.hooks.some(installedHook));
+  }) : Array.from(findCodexFlowLifecycleHookGroups(normalized.split("\n"), spec), ({ eventName }) => eventName));
   return {
     supportsStop: installed.has("Stop"),
     supportsSubagentStop: installed.has("SubagentStop"),
@@ -1878,11 +1892,11 @@ function appendCodexLifecycleHookBlocks(
 ): NormalizeResult {
   const rawLines = normalized.length > 0 ? normalized.split("\n") : [];
   const existingGroups = readCodexLifecycleHookGroups(normalized);
-  const ownedBlocks = Array.from(findCodexFlowLifecycleHookGroups(rawLines)).filter(({ eventName, groupIndex, group }) =>
+  const ownedBlocks = Array.from(findCodexFlowLifecycleHookGroups(rawLines, spec)).filter(({ eventName, groupIndex, group }) =>
     !existingGroups || stringifyCanonicalJson(existingGroups[eventName]?.[groupIndex]) === stringifyCanonicalJson(group));
   const requested = new Set<CodexLifecycleHookEventName>();
   for (const [eventName, enabled] of [["Stop", support.supportsStop], ["SubagentStop", support.supportsSubagentStop], ["UserPromptSubmit", support.supportsUserPromptSubmit]] as const) {
-    if (enabled) requested.add(eventName);
+    if (enabled && (support.version || ownedBlocks.some(block => block.eventName === eventName))) requested.add(eventName);
   }
   const tableEvents = new Set(rawLines.flatMap((line) => {
     const header = parseCodexLifecycleHookHeader(splitInlineComment(line).code.trim());
@@ -1892,7 +1906,7 @@ function appendCodexLifecycleHookBlocks(
     const groups = existingGroups?.[eventName];
     // 用户用数组值定义事件时不能追加同名的数组表。
     if (Array.isArray(groups) && (!tableEvents.has(eventName) || groups.some((group, groupIndex) =>
-      Array.isArray(group?.hooks) && group.hooks.some(isCodexFlowLifecycleHook) &&
+      Array.isArray(group?.hooks) && group.hooks.some(hook => isCodexFlowLifecycleHook(hook, spec)) &&
       !ownedBlocks.some((block) => block.eventName === eventName && block.groupIndex === groupIndex))))
       requested.delete(eventName);
   }
@@ -1905,8 +1919,8 @@ function appendCodexLifecycleHookBlocks(
   }
   const removedHooks = removeCodexFlowLifecycleHookBlocks(rawLines, ownedBlocks, ({ eventName, eventKey, groupIndex, group }) => {
     if (!requested.has(eventName)) return true;
-    if (!pending.has(eventName)) return false;
-    const handler = group.hooks?.[0];
+    if (!pending.has(eventName) || group.hooks?.length !== 1) return false;
+    const handler = group.hooks[0];
     if (handler?.command !== spec.command || (handler.commandWindows ?? handler.command_windows) !== spec.commandWindows)
       return false;
     if ([configPath, stateSourcePath].some((source) => (stateCounts.get(codexHookStateKey(source, eventKey, groupIndex)) ?? 0) > 1))
@@ -1984,10 +1998,10 @@ async function ensureNotificationsAtConfigTarget(
       let changed = false;
       let notifyReady = false;
       let configMode = support.supportsStop ? "hooks" : "legacy";
-      const installedSupport = support.supportsStop ? null : detectCodexFlowLifecycleHookSupport(updated);
+      const hookSpec = resolveCodexHookCommandSpec(configPath);
+      const installedSupport = support.supportsStop || !hookSpec ? null : detectCodexFlowLifecycleHookSupport(updated, hookSpec);
       if (support.supportsStop || installedSupport?.supportsStop) {
         configMode = support.supportsStop ? "hooks" : "hooks-existing";
-        const hookSpec = resolveCodexHookCommandSpec(configPath);
         const hookScriptReady = hookSpec ? await ensureCodexHookScript(hookSpec, source) : false;
         notifyReady = hookScriptReady;
         if (!isActive()) return false;

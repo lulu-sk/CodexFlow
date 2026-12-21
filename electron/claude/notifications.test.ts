@@ -83,6 +83,50 @@ describe("electron/claude/notifications（多行预览保真）", () => {
     expect(fs.readFileSync(settingsPath, "utf8")).toBe(original);
   });
 
+  it.runIf(process.platform === "win32")("五个事件只迁移本目录的通知命令，保留同名脚本和自定义命令", async () => {
+    const root = createTempDir("claude hook's $test-");
+    tempDirs.push(root);
+    const settingsPath = path.join(root, "settings.json");
+    const script = path.join(root, "hooks", "codexflow_stop_notify.js");
+    const custom = [
+      { type: "command", command: `node "${path.join(root, "other", path.basename(script))}"` },
+      { type: "command", command: `node "${script}" --custom` },
+      { type: "command", command: "node codexflow_stop_notify_backup.js" },
+    ];
+    const old = { type: "command", command: `node "${script}"` };
+    const pinned = { ...old, command: `"${path.join(root, "runtime bin", "node.exe")}" "${script}"` };
+    const legacy = { ...old, command: `powershell.exe -NoProfile -File "${script.replace(/\.js$/, ".ps1")}"` };
+    fs.writeFileSync(settingsPath, JSON.stringify({ hooks: { Stop: [{ hooks: [...custom, old, pinned, legacy] }] } }));
+    const mod = await loadClaudeNotificationsModule(root);
+    await mod.ensureAllClaudeNotifications();
+    const first = fs.readFileSync(settingsPath, "utf8");
+    await mod.ensureAllClaudeNotifications();
+    expect(fs.readFileSync(settingsPath, "utf8")).toBe(first);
+    const { hooks } = JSON.parse(first);
+    expect(hooks.Stop[0].hooks.slice(0, -1)).toEqual(custom);
+    const command = hooks.Stop[0].hooks.at(-1).command;
+    expect(command).toContain("ELECTRON_RUN_AS_NODE=1");
+    for (const event of ["Stop", "StopFailure", "UserPromptSubmit", "PreToolUse", "Notification"]) {
+      expect(hooks[event]).toHaveLength(1);
+      expect(hooks[event][0].hooks.at(-1).command).toBe(command);
+    }
+  });
+
+  it("WSL 钩子仍在发行版内执行，不写入 Windows 程序路径", async () => {
+    const root = createTempDir("claude-wsl-");
+    tempDirs.push(root);
+    const mod = await loadClaudeNotificationsModule(root);
+    const discovery = await import("../agentSessions/claude/discovery");
+    const { uncToWsl } = await import("../wsl");
+    vi.mocked(discovery.getClaudeRootCandidatesFastAsync).mockResolvedValueOnce([
+      { path: root, exists: true, source: "wsl", kind: "unc" },
+    ]);
+    vi.mocked(uncToWsl).mockReturnValueOnce({ distro: "Example", wslPath: "/home/user/.claude" });
+    await mod.ensureAllClaudeNotifications();
+    const { hooks } = JSON.parse(fs.readFileSync(path.join(root, "settings.json"), "utf8"));
+    expect(hooks.Stop[0].hooks[0].command).toBe('node "/home/user/.claude/hooks/codexflow_stop_notify.js"');
+  });
+
   it("提问及权限钩子保留用户配置，重复安装不增加钩子，实际脚本只发等待通知", async () => {
     const root = createTempDir("claude-attention-");
     tempDirs.push(root);
