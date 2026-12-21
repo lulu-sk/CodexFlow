@@ -557,7 +557,7 @@ export type DirBuildRunConfig = {
 
 export interface BuildRunAPI {
   get(dir: string): Promise<{ ok: boolean; cfg?: DirBuildRunConfig | null; error?: string }>;
-  set(dir: string, cfg: DirBuildRunConfig, only?: "build" | "run"): Promise<{ ok: boolean; cfg?: DirBuildRunConfig; error?: string }>;
+  set(dir: string, cfg: DirBuildRunConfig | null, only: "build" | "run", guard: import("../../../electron/stores/buildRunStore").BuildRunGuard): Promise<{ ok: boolean; cfg?: DirBuildRunConfig; error?: string }>;
   exec(args: any): Promise<{ ok: boolean; error?: string }>;
 }
 

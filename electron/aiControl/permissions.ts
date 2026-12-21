@@ -15,6 +15,7 @@ export const DEFAULT_CONTROL_AUTO_ALLOW = {
   approve: true,
   addProject: false,
   command: false,
+  readCommand: false,
   manageSetup: false,
   setup: false,
   admin: false,

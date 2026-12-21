@@ -172,7 +172,7 @@ describe("跨终端联动", () => {
     for (const fields of [{ onApproval: "yes" }, { onQuestion: true }, { name: "also" }, { manage: true }])
       expect(() => parseControl(["watch", JSON.stringify({ tabId: "b", ...fields })])).toThrow();
     expect(withControlHint("claude", "claude", true, "pwsh")).toContain('$env:CFCTL.json');
-    expect(withControlHint("claude", "claude", true, "pwsh")).toContain('in Bash use "$CFCTL" session claude');
+    expect(withControlHint("claude", "claude", true, "pwsh")).toContain('in Bash use "$CFCTL" <command>');
     expect(withControlHint("claude", "claude", true, "wsl")).toContain('$CFCTL.json');
     expect(withControlHint("claude --settings custom", "claude", true, "cmd")).not.toContain("CFCTL%.json");
   });
@@ -657,6 +657,21 @@ describe("应用内联动", () => {
       expect(() => parseControl(["setup", JSON.stringify(invalid)])).toThrow();
   });
 
+  it("构建和运行可读取、局部修改及恢复继承，拒绝含混操作或执行请求", () => {
+    for (const op of ["build", "run"]) {
+      expect(parseControl([op])).toMatchObject({ op, read: true });
+      expect(parseControl([op, '{"target":"child"}'])).toMatchObject({ read: true, target: "child" });
+      expect(parseControl(["help", op])).toContain("inherit");
+      for (const change of [{ command: "one\ntwo" }, { cmd: "node", args: ["test.js"] }, { cwd: "", save: true },
+        { backend: "wsl", distro: "demo", env: { KEY: "value", OLD: null } }, { inherit: true, save: true }])
+        expect(parseControl([op, JSON.stringify(change)])).toMatchObject(change);
+      for (const invalid of [{ save: true }, { inherit: true }, { inherit: true, save: true, cwd: "." }, { command: "one", args: [] },
+        { args: [null] }, { cmd: "one\ntwo" }, { command: "a\x1bb" }, { backend: "custom" }, { distro: "x" }, { env: { X: 1 } },
+        { env: { "X=Y": "v" } }, { env: { X: "x\ny" } }, { env: [] }, { read: true }, { exec: true }])
+        expect(() => parseControl([op, JSON.stringify(invalid)])).toThrow();
+    }
+  });
+
   it("只解析白名单操作和字段，拒绝歧义与越权选项", () => {
     for (const args of [["rename", '{"tabId":"a","name":" "}'], ["close", '{"index":1}'], ["editTab"], ["latest", '{"tabId":"a","text":"no"}'],
       ["watch", '{"tabId":"b","continuous":"yes"}'], ["session", '{"continuous":true}'], ["build", '{"command":"build","save":1}'],
@@ -705,18 +720,29 @@ describe("应用内联动", () => {
   it("追加提示保留模型、任务和恢复参数，不修改脚本", () => {
     const hint = controlHint(true, "pwsh");
     expect(hint).toContain("& $env:CFCTL");
-    expect(hint).toContain("session claude");
-    expect(hint).toContain("session with one JSON argument");
-    expect(hint).toContain("only the exact message");
-    expect(hint).toContain("never adding IDs");
-    expect(hint).toContain("tabNumber=2");
+    expect(hint.length).toBeLessThan(850);
+    expect(hint).toContain("help [command]");
+    expect(hint).toContain("session [provider]");
+    expect(hint).toContain("Relay verbatim");
+    expect(hint).toContain("no IDs");
+    expect(hint).toContain("2号/#2=tabNumber");
     expect(hint).toContain("Reuse tabId");
-    expect(hint).toContain("刚才那个/刚新开的 means the same existing chat");
-    expect(hint).toContain("Omit it for onward delivery");
+    expect(hint).toContain("never substitute");
+    expect(hint).toContain("No probes");
     expect(hint).toContain("onComplete=reply");
     expect(hint).toContain("timing=now");
     expect(hint).toContain("workspace [count] [provider]");
-    expect(hint).toContain("help setup");
+    expect(hint).toContain("setup (保留项");
+    expect(hint).toContain("build/run");
+    const brief = controlHint(true, "pwsh", "gemini", true);
+    expect(brief.length).toBeLessThan(450);
+    expect(brief).toContain("& $env:CFCTL <command> one call at a time");
+    expect(brief).toContain("setup");
+    for (const command of ["status", "models", "terminal", "session", "workspace", "setup", "tabs", "send", "watch", "latest",
+      "answer", "cancel", "interrupt", "rename", "close", "build", "run", "delete", "reset", "merge"]) {
+      expect(hint).toContain(command);
+      expect(parseControl(["help", command])).not.toBe(parseControl(["help"]));
+    }
     expect(withControlHint('codex --model demo -- "task"', "codex", true, "pwsh")).toBe("codex -c 'developer_instructions=" + hint + "' --model demo -- \"task\"");
     expect(withControlHint("codex", "codex", true, "wsl")).toContain('"$CFCTL"');
     expect(withControlHint("codex", "codex", false)).toContain('node "$CFCTL"');

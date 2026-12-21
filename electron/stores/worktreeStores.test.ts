@@ -28,6 +28,24 @@ it("单独保存构建或运行只更新指定动作，不覆盖另一个窗口�
   expect(getDirBuildRunConfig(dir)).toEqual({ build, run });
 });
 
+it("同一命令有冲突时不写入，父子项目同时更新且保留另一动作", () => {
+  const parent = path.join(userDataDir, "parent");
+  const child = path.join(userDataDir, "child");
+  const run = { mode: "simple" as const, commandText: "serve" };
+  const build = { mode: "simple" as const, commandText: "compile" };
+  setDirBuildRunConfig(child, { build, run });
+  const guard = { expected: null, clearOverride: { dir: child, expected: null } };
+  expect(() => setDirBuildRunConfig(parent, { build }, "build", guard)).toThrow("command_changed");
+  expect(getDirBuildRunConfig(parent)).toBeNull();
+  expect(getDirBuildRunConfig(child)).toEqual({ build, run });
+  setDirBuildRunConfig(parent, { build }, "build", { expected: null, clearOverride: { dir: child, expected: build } });
+  expect(getDirBuildRunConfig(child)).toEqual({ run });
+  expect(() => setDirBuildRunConfig(parent, null, "build", { expected: null })).toThrow("command_changed");
+  expect(getDirBuildRunConfig(parent)).toEqual({ build });
+  setDirBuildRunConfig(child, null, "run", { expected: run });
+  expect(getDirBuildRunConfig(child)).toEqual({});
+});
+
 describe.each([
   { file: "worktree-meta.json", get: getWorktreeMeta, set: setWorktreeMeta, value: { repoMainPath: "/workspace/main", baseBranch: "main", wtBranch: "feature", createdAt: 1 } },
   { file: "build-run.json", get: getDirBuildRunConfig, set: setDirBuildRunConfig, value: { run: { mode: "simple" as const, commandText: "npm run dev" } } },

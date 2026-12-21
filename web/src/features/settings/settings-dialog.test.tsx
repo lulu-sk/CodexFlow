@@ -336,6 +336,9 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("answer")).toBe(true);
     expect(checked("approve")).toBe(true);
     expect(checked("read")).toBe(true);
+    expect(checked("readCommand")).toBe(false);
+    expect(checked("manageSetup")).toBe(false);
+    expect(checked("save")).toBe(true);
     expect(checked("admin")).toBe(false);
     await click("common:cancel");
     expect(onSave).not.toHaveBeenCalled();

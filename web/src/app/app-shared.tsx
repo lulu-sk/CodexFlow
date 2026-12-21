@@ -146,6 +146,9 @@ type BuildRunDialogState = {
   saveScope: "self" | "parent";
   /** 若 saveScope=parent，记录父节点 id */
   parentProjectId?: string;
+  /** 打开对话框时的命令，用于防止旧草稿覆盖其他窗口的修改。 */
+  selfCommand?: BuildRunCommandConfig | null;
+  parentCommand?: BuildRunCommandConfig | null;
   /** 当前编辑草稿 */
   draft: BuildRunCommandConfig;
   /** 是否显示高级模式 */

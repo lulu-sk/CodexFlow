@@ -323,8 +323,8 @@ import {
   createEmptyBuildRunCommandConfig,
   hasBuildRunCommand,
   normalizeBuildRunCommandDraft,
-  removeBuildRunCommandConfig,
-  upsertBuildRunCommandConfig,
+  applyBuildRunChange,
+  readBuildRunCommand,
 } from "@/lib/build-run-config";
 import {
   clearWorktreeCreateTransientPrefs,
@@ -360,7 +360,6 @@ import type {
   AppSettings,
   OnboardingSettings,
   BuildRunCommandConfig,
-  DirBuildRunConfig,
   DirTreeStore,
   GitDirInfo,
   Project,
@@ -1266,8 +1265,6 @@ export default function CodexFlowManagerUI() {
   }));
   const dirTreeStoreRef = useRef<DirTreeStore | null>(null);
   const [gitInfoByProjectId, setGitInfoByProjectId] = useState<Record<string, GitDirInfo>>({});
-  const [buildRunCfgByDirKey, setBuildRunCfgByDirKey] = useState<Record<string, DirBuildRunConfig | null>>({});
-  const buildRunCfgByDirKeyRef = useRef<Record<string, DirBuildRunConfig | null>>({});
   const [dirDrag, setDirDrag] = useState<{ draggingId: string; overId?: string; position?: "before" | "after" | "asChild" | "root-end" } | null>(null);
   const [buildRunDialog, setBuildRunDialog] = useState<BuildRunDialogState>(() => ({
     open: false,
@@ -2260,7 +2257,6 @@ export default function CodexFlowManagerUI() {
   useEffect(() => { tabsByProjectRef.current = tabsByProject; }, [tabsByProject]);
   useEffect(() => { projectsRef.current = projects; }, [projects]);
   useEffect(() => { dirTreeStoreRef.current = dirTreeStore; }, [dirTreeStore]);
-  useEffect(() => { buildRunCfgByDirKeyRef.current = buildRunCfgByDirKey; }, [buildRunCfgByDirKey]);
   useEffect(() => {
     return () => {
       for (const { timerId } of Object.values(pendingOscCompletionTimersRef.current)) {
@@ -8003,8 +7999,11 @@ export default function CodexFlowManagerUI() {
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
   const [aiControl = false, setAiControl] = useState<boolean>();
   const [aiControlAutoAllow, setAiControlAutoAllow] = useState<ControlAutoAllow>();
+  const liveControlPermissions = useRef<ControlAutoAllow>();
   const [linkedPtys, setLinkedPtys] = useState<Set<string>>(() => new Set());
   useEffect(() => window.host.aiControl?.onSettings?.((enabled, permissions) => {
+    // 下一条请求可能早于界面重绘到达。
+    liveControlPermissions.current = permissions;
     setAiControl(enabled);
     setAiControlAutoAllow(permissions);
   }), []);
@@ -11197,7 +11196,7 @@ export default function CodexFlowManagerUI() {
       if (effectiveSendMode === "write_and_enter") {
         const hint = !linked && needsControlHint(targetTab.providerId, text) && await window.host.aiControl?.needsHint(pid).catch(() => false);
         if (ptyByTabRef.current[targetTab.id] !== pid) throw new TerminalPasteError("terminal-unavailable");
-        const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[" + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId) + "]" : text, sendOptions);
+        const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[" + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId, true) + "]" : text, sendOptions);
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {
@@ -11795,72 +11794,28 @@ export default function CodexFlowManagerUI() {
     });
   }, [dirTreeRows]);
 
-  /**
-   * 读取并缓存某个目录的 Build/Run 配置（Key=目录绝对路径）。
-   */
-  const ensureBuildRunConfigLoaded = useCallback(async (winPath: string): Promise<DirBuildRunConfig | null> => {
-    const dir = String(winPath || "").trim();
-    if (!dir) return null;
-    const key = toDirKeyForCache(dir);
-    if (!key) return null;
-    const cached = buildRunCfgByDirKeyRef.current[key];
-    if (cached !== undefined) return cached;
-    try {
-      const res: any = await (window as any).host?.buildRun?.get?.(dir);
-      const cfg = res && res.ok ? ((res.cfg as DirBuildRunConfig) || null) : null;
-      setBuildRunCfgByDirKey((prev) => ({ ...prev, [key]: cfg }));
-      return cfg;
-    } catch {
-      setBuildRunCfgByDirKey((prev) => ({ ...prev, [key]: null }));
-      return null;
-    }
-  }, []);
+  /** 界面与联动只保存当前动作，恢复继承时同时清除子项目覆盖。 */
+  const persistBuildRunConfig = useCallback(async (dir: string, action: BuildRunAction, command: BuildRunCommandConfig | null,
+    expected: BuildRunCommandConfig | null, clearOverride?: { dir: string; expected: BuildRunCommandConfig | null }) => {
+    const result = await window.host.buildRun?.set(dir, command && { [action]: command }, action, { expected, clearOverride });
+    if (!result?.ok) throw new Error(t(result?.error === "command_changed" ? "projects:buildRunChanged" : "projects:buildRunSaveFailed"));
+  }, [t]);
 
-  /**
-   * 保存某个目录的 Build/Run 配置，并同步更新本地缓存。
-   */
-  const persistBuildRunConfig = useCallback(async (winPath: string, cfg: DirBuildRunConfig, only?: BuildRunAction): Promise<boolean> => {
-    const dir = String(winPath || "").trim();
-    if (!dir) return false;
-    const key = toDirKeyForCache(dir);
-    if (!key) return false;
-    try {
-      const res = await window.host?.buildRun?.set(dir, cfg, only);
-      if (!res?.ok) return false;
-      setBuildRunCfgByDirKey((prev) => ({ ...prev, [key]: res.cfg ?? cfg }));
-      return true;
-    } catch {
-      return false;
-    }
-  }, []);
-
-  /**
-   * 解析某节点在当前动作（Build/Run）下的“生效配置”：
-   * - 先读自身配置
-   * - 若自身无配置且为子节点，则继承父节点配置
-   */
-  const resolveEffectiveBuildRunCommand = useCallback(async (project: Project, action: BuildRunAction): Promise<{
-    effective: BuildRunCommandConfig | null;
-    inherited: boolean;
-    parentProjectId?: string;
-    defaultSaveScope: "self" | "parent";
-  }> => {
-    const selfCfg = await ensureBuildRunConfigLoaded(project.winPath);
-    const selfCmd = (selfCfg as any)?.[action] as BuildRunCommandConfig | undefined;
-    if (hasBuildRunCommand(selfCmd)) return { effective: selfCmd, inherited: false, defaultSaveScope: "self" };
-
-    const parentId = String(dirTreeStore.parentById[project.id] || "").trim();
-    if (parentId) {
-      const parent = projectsRef.current.find((x) => x.id === parentId) || null;
-      if (parent) {
-        const parentCfg = await ensureBuildRunConfigLoaded(parent.winPath);
-        const parentCmd = (parentCfg as any)?.[action] as BuildRunCommandConfig | undefined;
-        if (hasBuildRunCommand(parentCmd)) return { effective: parentCmd, inherited: true, parentProjectId: parentId, defaultSaveScope: "parent" };
-        return { effective: null, inherited: false, parentProjectId: parentId, defaultSaveScope: "parent" };
-      }
-    }
-    return { effective: null, inherited: false, defaultSaveScope: "self" };
-  }, [dirTreeStore.parentById, ensureBuildRunConfigLoaded]);
+  /** 每次编辑或执行都从最新设置解析，只有当前项目没配命令才继承。 */
+  const resolveEffectiveBuildRunCommand = useCallback(async (project: Project, action: BuildRunAction) => {
+    const selfCommand = await readBuildRunCommand(project.winPath, action);
+    const parentId = dirTreeStore.parentById[project.id];
+    const parent = parentId && projectsRef.current.find(item => item.id === parentId);
+    const useParent = !!parent && !hasBuildRunCommand(selfCommand);
+    const parentCommand = parent && useParent ? await readBuildRunCommand(parent.winPath, action) : null;
+    const command = useParent ? parentCommand : selfCommand;
+    return {
+      selfCommand, parentCommand, parentProjectId: parent ? parent.id : undefined,
+      effective: hasBuildRunCommand(command) ? command : null,
+      inherited: useParent && hasBuildRunCommand(parentCommand),
+      defaultSaveScope: useParent ? "parent" as const : "self" as const,
+    };
+  }, [dirTreeStore.parentById]);
 
   /**
    * 统一使用应用内提示弹窗展示 Build/Run 相关错误，避免原生 alert 破坏弹窗交互与焦点状态。
@@ -12032,42 +11987,24 @@ export default function CodexFlowManagerUI() {
     const parentId = String(snapshot.parentProjectId || parentIdFromTree || "").trim();
     const parent = parentId ? (projectsRef.current.find((item) => item.id === parentId) || null) : null;
 
-    if (nextScope === "parent") {
-      if (!parentId || !parent) return;
-      const parentCfg = await ensureBuildRunConfigLoaded(parent.winPath);
-      const parentCmd = (parentCfg as any)?.[snapshot.action] as BuildRunCommandConfig | undefined;
-      const nextDraft = hasBuildRunCommand(parentCmd)
-        ? cloneBuildRunCommandConfig(parentCmd)
-        : createEmptyBuildRunCommandConfig();
+    const owner = nextScope === "parent" ? parent : target;
+    if (!owner) return;
+    try {
+      const command = await readBuildRunCommand(owner.winPath, snapshot.action);
       setBuildRunDialog((prev) => {
-        if (!prev.open || prev.projectId !== snapshot.projectId || prev.action !== snapshot.action)
-          return prev;
+        if (!prev.open || prev.projectId !== snapshot.projectId || prev.action !== snapshot.action) return prev;
+        const keepDraft = nextScope === "self" && !hasBuildRunCommand(command);
+        const draft = keepDraft ? prev.draft : cloneBuildRunCommandConfig(command);
         return {
-          ...prev,
-          saveScope: "parent",
-          parentProjectId: parentId,
-          draft: nextDraft,
-          advanced: nextDraft.mode === "advanced",
+          ...prev, saveScope: nextScope, parentProjectId: parentId, draft,
+          ...(nextScope === "self" ? { selfCommand: command } : { parentCommand: command }),
+          advanced: keepDraft ? prev.advanced : draft.mode === "advanced",
         };
       });
-      return;
+    } catch {
+      showBuildRunNotice(snapshot.action, t("projects:buildRunLoadFailed"));
     }
-
-    const selfCfg = await ensureBuildRunConfigLoaded(target.winPath);
-    const selfCmd = (selfCfg as any)?.[snapshot.action] as BuildRunCommandConfig | undefined;
-    setBuildRunDialog((prev) => {
-      if (!prev.open || prev.projectId !== snapshot.projectId || prev.action !== snapshot.action)
-        return prev;
-      const nextDraft = hasBuildRunCommand(selfCmd) ? cloneBuildRunCommandConfig(selfCmd) : prev.draft;
-      return {
-        ...prev,
-        saveScope: "self",
-        parentProjectId: parentId || prev.parentProjectId,
-        draft: nextDraft,
-        advanced: hasBuildRunCommand(selfCmd) ? nextDraft.mode === "advanced" : prev.advanced,
-      };
-    });
-  }, [buildRunDialog, dirTreeStore.parentById, ensureBuildRunConfigLoaded]);
+  }, [buildRunDialog, dirTreeStore.parentById, showBuildRunNotice, t]);
 
   /**
    * 触发 Build/Run：
@@ -12078,7 +12015,8 @@ export default function CodexFlowManagerUI() {
   const triggerBuildRun = useCallback(async (project: Project, action: BuildRunAction, edit = false) => {
     const p = project;
     if (!p?.id || !p?.winPath) return;
-    const resolved = await resolveEffectiveBuildRunCommand(p, action);
+    const resolved = await resolveEffectiveBuildRunCommand(p, action).catch(() => null);
+    if (!resolved) return showBuildRunNotice(action, t("projects:buildRunLoadFailed"));
     const effective = resolved.effective;
     if (edit || !effective) {
       const draft = effective ? cloneBuildRunCommandConfig(effective) : createEmptyBuildRunCommandConfig();
@@ -12089,6 +12027,8 @@ export default function CodexFlowManagerUI() {
         projectId: p.id,
         saveScope: resolved.defaultSaveScope,
         parentProjectId: resolved.parentProjectId,
+        selfCommand: resolved.selfCommand,
+        parentCommand: resolved.parentCommand,
         draft,
         advanced,
       });
@@ -12106,7 +12046,7 @@ export default function CodexFlowManagerUI() {
         String((t("projects:buildRunFailed", "执行失败：{{error}}") as any) || "").replace("{{error}}", String(e?.message || e)),
       );
     }
-  }, [createEmptyBuildRunCommandConfig, getDirNodeLabel, resolveEffectiveBuildRunCommand, showBuildRunNotice]);
+  }, [getDirNodeLabel, resolveEffectiveBuildRunCommand, showBuildRunNotice, t]);
 
   /**
    * 保存 Build/Run 配置对话框的草稿到本地持久化存储。
@@ -12118,59 +12058,26 @@ export default function CodexFlowManagerUI() {
     const target = projectsRef.current.find((x) => x.id === dlg.projectId) || null;
     if (!target) return;
 
-    const parentIdFromTree = String(dirTreeStore.parentById[target.id] || "").trim();
-    const parentId = String(dlg.parentProjectId || parentIdFromTree || "").trim();
-
-    const saveProject = (() => {
-      if (dlg.saveScope !== "parent") return target;
-      if (!parentId) return target;
-      return projectsRef.current.find((x) => x.id === parentId) || target;
-    })();
-
     const nextCmd = normalizeBuildRunCommandDraft(dlg.draft, dlg.advanced);
-    const hasCommand = hasBuildRunCommand(nextCmd);
-    const selfExisting = (await ensureBuildRunConfigLoaded(target.winPath)) || {};
-    const parentExisting = saveProject.id === target.id
-      ? selfExisting
-      : ((await ensureBuildRunConfigLoaded(saveProject.winPath)) || {});
-    const parentCurrentCmd = (parentExisting as any)?.[dlg.action] as BuildRunCommandConfig | undefined;
-
-    if (dlg.saveScope === "self" && !hasCommand) {
-      showBuildRunNotice(dlg.action, t("projects:buildRunMissingCmd", "请输入命令") as string);
-      return;
+    const savingParent = dlg.saveScope === "parent";
+    const parent = savingParent && dlg.parentProjectId && dirTreeStore.parentById[target.id] === dlg.parentProjectId
+      ? projectsRef.current.find(item => item.id === dlg.parentProjectId) : undefined;
+    if (savingParent && !parent) return showBuildRunNotice(dlg.action, t("projects:buildRunChanged"));
+    const command = hasBuildRunCommand(nextCmd) ? nextCmd : null;
+    if (!command && (!parent || hasBuildRunCommand(dlg.parentCommand)))
+      return showBuildRunNotice(dlg.action, t("projects:buildRunMissingCmd"));
+    try {
+      if (parent) {
+        await persistBuildRunConfig(parent.winPath, dlg.action, command, dlg.parentCommand ?? null,
+          { dir: target.winPath, expected: dlg.selfCommand ?? null });
+      } else {
+        await persistBuildRunConfig(target.winPath, dlg.action, command, dlg.selfCommand ?? null);
+      }
+      setBuildRunDialog((prev) => ({ ...prev, open: false }));
+    } catch (error) {
+      showBuildRunNotice(dlg.action, error instanceof Error ? error.message : t("projects:buildRunSaveFailed"));
     }
-
-    if (dlg.saveScope === "parent" && saveProject.id !== target.id && !hasCommand && hasBuildRunCommand(parentCurrentCmd)) {
-      showBuildRunNotice(dlg.action, t("projects:buildRunMissingCmd", "请输入命令") as string);
-      return;
-    }
-
-    if (dlg.saveScope === "self") {
-      const nextCfg = upsertBuildRunCommandConfig(selfExisting, dlg.action, nextCmd);
-      const ok = await persistBuildRunConfig(target.winPath, nextCfg);
-      if (!ok) {
-        showBuildRunNotice(dlg.action, t("projects:buildRunSaveFailed", "保存失败") as string);
-        return;
-      }
-    } else {
-      let parentOk = true;
-      let selfOk = true;
-      if (saveProject.id !== target.id && hasCommand) {
-        const nextParentCfg = upsertBuildRunCommandConfig(parentExisting, dlg.action, nextCmd);
-        parentOk = await persistBuildRunConfig(saveProject.winPath, nextParentCfg);
-      }
-      if (saveProject.id !== target.id && parentOk) {
-        const nextSelfCfg = removeBuildRunCommandConfig(selfExisting, dlg.action);
-        selfOk = await persistBuildRunConfig(target.winPath, nextSelfCfg);
-      }
-      if (!(parentOk && selfOk)) {
-        showBuildRunNotice(dlg.action, t("projects:buildRunSaveFailed", "保存失败") as string);
-        return;
-      }
-    }
-
-    setBuildRunDialog((prev) => ({ ...prev, open: false }));
-  }, [buildRunDialog, dirTreeStore.parentById, ensureBuildRunConfigLoaded, persistBuildRunConfig, showBuildRunNotice, t]);
+  }, [buildRunDialog, dirTreeStore.parentById, persistBuildRunConfig, showBuildRunNotice, t]);
 
   /**
    * 关闭 Build/Run 配置对话框（不保存）。
@@ -14233,7 +14140,7 @@ export default function CodexFlowManagerUI() {
       }
       return true;
     };
-    const allowed = aiControlAutoAllow ?? {};
+    const allowed = liveControlPermissions.current ?? aiControlAutoAllow ?? {};
     const directory = "dir" in action && action.dir ? findControlProject(projectsRef.current, action.dir, getDirNodeLabel) : undefined;
     if (action.op === "tabs" || action.op === "send" || action.op === "watch" || action.op === "interrupt"
       || action.op === "latest" || action.op === "rename" || action.op === "close") {
@@ -14318,7 +14225,8 @@ export default function CodexFlowManagerUI() {
       if (action.change) await persistWorktreePostSetup(owner.id, next, owner.worktreePostSetup ?? {});
       return { ok: true, project: owner.id, state: action.change ? "saved; not executed" : "read", items, command: next.command, applyAfterReset: next.applyAfterReset };
     }
-    if (buildRunDialog.open || worktreeDeleteDialog.open || worktreeRecycleDialog.open || worktreeCreateDialog.open)
+    const configOnly = (action.op === "build" || action.op === "run") && (action.read || action.save);
+    if (!configOnly && (buildRunDialog.open || worktreeDeleteDialog.open || worktreeRecycleDialog.open || worktreeCreateDialog.open))
       throw new Error("Finish the current dialog first");
     let target = directory ?? controlProject(group, (action.op === "workspace" ? action.base : action.op === "terminal" ? undefined : action.target) ?? project.id);
     if (action.op === "terminal" || action.op === "session") {
@@ -14362,20 +14270,41 @@ export default function CodexFlowManagerUI() {
       return result;
     }
     if (action.op === "build" || action.op === "run") {
+      const title = t(action.read ? "projects:aiControlReadCommand" : action.inherit ? "projects:aiControlInheritCommand" : "projects:aiControlSaveCommand", { source });
+      const message = [sourceLabel, [t("projects:aiControlTarget"), getDirNodeLabel(target), target.winPath, t(`projects:${action.op}`)].join(" · ")].join("\n");
+      const keys = controlReviews(action, allowed);
+      if (action.read && !await review(keys, title, message)) return { ok: false, error: "Canceled by user" };
       const resolved = await resolveEffectiveBuildRunCommand(target, action.op);
-      const previous = cloneBuildRunCommandConfig(resolved.effective);
-      const draft = normalizeBuildRunCommandDraft({ ...previous, commandText: action.command, cwd: action.cwd ?? previous.cwd }, false);
-      if (action.save && !await review(controlReviews(action, allowed), t("projects:aiControlSaveCommand", { source }),
-        [sourceLabel, [t("projects:aiControlTarget"), getDirNodeLabel(target), t(`projects:${action.op}`), draft.cwd].filter(Boolean).join(" · "), draft.commandText].join("\n")))
-        return { ok: false, error: "Canceled by user" };
+      const { effective, selfCommand, parentProjectId } = resolved;
+      if (action.read) {
+        if (!await authorized()) throw new Error("Session ended");
+        return { ok: true, project: target.id, inherited: resolved.inherited, parent: parentProjectId,
+          config: effective ? {
+            ...(effective.mode === "advanced" ? { cmd: effective.cmd, args: effective.args } : { command: effective.commandText }),
+            cwd: effective.cwd, backend: effective.backend?.kind ?? "system", distro: effective.backend?.kind === "wsl" ? effective.backend.distro : undefined,
+            envKeys: effective.env?.map(row => row.key) ?? [],
+          } : null };
+      }
+      if (action.inherit && (!parentProjectId || !childIds.has(target.id))) throw new Error("Only a child worktree can inherit");
+      const draft = action.inherit ? null : applyBuildRunChange(effective, action);
+      if (action.save && keys.length) {
+        const details = draft ? [
+          { label: t("projects:buildRunCommandLabel"), text: draft.commandText ?? JSON.stringify([draft.cmd, ...(draft.args ?? [])]), expanded: true },
+          { label: t("projects:buildRunCwd"), text: draft.cwd || target.winPath, expanded: true },
+          { label: t("projects:buildRunBackend"), text: JSON.stringify(draft.backend), expanded: true },
+          ...(action.env ? [{ label: t("projects:buildRunEnv"), text: JSON.stringify(action.env), expanded: true }] : []),
+        ] : undefined;
+        if (!await review(keys, title, message, details)) return { ok: false, error: "Canceled by user" };
+      }
       if (!await authorized()) throw new Error("Session ended");
       if (action.save) {
-        const ok = await persistBuildRunConfig(target.winPath, { [action.op]: draft }, action.op);
-        return ok ? { ok, state: "saved; not executed", project: target.id } : { ok, error: "Save failed" };
+        await persistBuildRunConfig(target.winPath, action.op, draft, selfCommand);
+        return { ok: true, state: "saved; not executed", project: target.id };
       }
+      if (!draft) throw new Error("Missing draft");
       setBuildRunDialog(prev => prev.open ? prev : {
-        open: true, action: action.op, projectId: target.id, saveScope: "self", parentProjectId: resolved.parentProjectId,
-        advanced: false, draft,
+        open: true, action: action.op, projectId: target.id, saveScope: "self", parentProjectId, selfCommand,
+        advanced: draft.mode === "advanced", draft,
       });
       return { ok: true, state: "draft awaiting user save; not executed" };
     }

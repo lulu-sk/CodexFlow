@@ -16,6 +16,11 @@ type TabTarget = { dir?: string; tabId?: string; tabNumber?: number; index?: num
 export type Answer = { requestId: string; decision?: "allow" | "deny"; choice?: number; answers?: (string | string[])[] };
 export type InputKind = "question" | "approval";
 export type SetupChange = { items?: string[]; add?: string[]; command?: string; applyAfterReset?: boolean };
+export type BuildRunActionRequest = {
+  op: "build" | "run"; target?: string; read?: true; save?: boolean; inherit?: true;
+  command?: string; cmd?: string; args?: string[]; cwd?: string; env?: Record<string, string | null>;
+  backend?: "system" | "pwsh" | "git_bash" | "wsl"; distro?: string;
+};
 export type SessionInfo = { startedAt?: number; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
 export type ControlAction =
   | { op: "status" }
@@ -34,7 +39,7 @@ export type ControlAction =
   | { op: "workspace"; base?: string; branch?: string; items: (AgentPlan & CompletionPlan)[]; remarkBase?: string | boolean }
   | { op: "setup"; change?: SetupChange }
   | { op: "delete" | "reset" | "merge"; target: string }
-  | { op: "build" | "run"; target?: string; command: string; cwd?: string; save?: boolean };
+  | BuildRunActionRequest;
 export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
 export type ControlOffer = { id: string; ptyId: string };
 // 仅主进程能生成投递操作，命令行无法指定终端编号或伪造回执。
@@ -48,10 +53,10 @@ export type WorkspaceAgent = { index: number; recipient: string; tabId: string; 
 export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
 
 const help = {
-  help: "CodexFlow: session [provider], workspace [count] [provider], setup (worktree settings), status, models, terminal (admin), tabs, rename, close, latest, send, watch, answer, cancel, interrupt, build, run, delete/reset/merge ID. help <command>. Options as JSON or UTF-8 stdin with <command> -.",
+  help: "CodexFlow help <command>. Chats: session, models, tabs, rename, close, interrupt, terminal (admin). Messages/events: send, latest, watch, answer, cancel. Projects: status, workspace, delete/reset/merge ID. Settings: setup (retained paths, initialization, after reset), build, run. Options: one JSON argument or UTF-8 stdin via <command> -.",
   status: "status returns project IDs in this group. Only use those IDs. Omitted targets default to this session's project.",
   models: "models [codex|claude|gemini|antigravity|grok] lists model IDs and effort levels.",
-  session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. Prompts follow AI control settings. Events: help watch.',
+  session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. For a known follow-up omit onComplete, then immediately send it with timing=idle and onComplete=reply only if the final reply is needed. Events: help watch.',
   terminal: 'terminal {"admin":true,"dir":"optional absolute path or project name"} Opens an empty local Windows admin shell. Windows may prompt. For an agent use session with admin:true.',
   tabs: 'tabs {"dir":"absolute path or exact project name"} Omit dir for current project. tabNumber is the fixed displayed number across windows of a project (2号 = tabNumber 2). index counts ALL visible tabs from the left starting at 1 per window. Only linked agents are listed. Reuse tabId for follow-ups. Never substitute a missing target. input: codex-menu, gemini-menu (single choice only, approval alerts only), claude-hook, events-only or none. interrupt indicates support.',
   send: 'send {"tabNumber":3,"text":"...","timing":"now"} Select by tabId, fixed tabNumber, exact name or explicit position (index). Optional dir, windowId. now submits corrections like Enter without cancelling: Codex can steer, Claude can read between tools, Gemini queues unless steering is enabled, Grok queues. submitted means input sent, not read. idle (default) waits for a separate turn. New event subscriptions (help watch) wait too. Keep existing replies by omitting events. Never resend queued or submitted messages. For long text pipe UTF-8 JSON to send - or session -.',
@@ -64,7 +69,7 @@ const help = {
   interrupt: 'interrupt {"tabId":"ID"} requests interruption of the active turn. Does not close the tab.',
   workspace: 'workspace [count] [provider] creates 1-8 worktrees with a tab each, e.g. workspace 2 claude. Defaults: one, current provider, current committed tip (no dirty edits). Options instead: {"base":"ID","branch":"local-branch","remarkBase":"name","items":[{"provider":"codex","model":"ID","effort":"high","task":"...","remark":"A","onComplete":"reply"},{"reuse":"ID"}]}. Use count instead of items for copies. Events: help watch. remarkBase: true numbers the base label, string sets prefix, false/omitted skips naming. reuse keeps branch and label. For retained files and initialization commands use help setup.',
   setup: 'setup reads the current group’s main project worktree settings. setup {"add":[".tmp/hdr-sdk"]} appends retained files or folders. Use items instead of add to replace the list ([] clears it). Optional command ("" clears it) and applyAfterReset (boolean). Only supplied fields change. Saves immediately after permission, never runs the command. Use project-relative paths.',
-  build: 'build or run {"command":"npm run build","cwd":".","target":"ID","save":true} Only command required. Default opens a draft. save:true saves only this action on this project. Never executes.',
+  build: 'build or run reads effective settings (env names only). Optional target ID from status, default current project. Edit: {"command":"npm run build","cwd":".","save":true}. command allows multiple lines. For advanced mode use cmd and args (string array). Patch cwd (empty resets), backend (system|pwsh|git_bash|wsl, optional distro for wsl), env (map of names to strings, null removes a key). Omitted fields stay. Default opens a draft. save:true saves immediately on the target only. {"inherit":true,"save":true} removes a child override. Never executes.',
   delete: 'delete, reset or merge ID opens the native review dialog for a child worktree. User must confirm. Never report completion from this result.',
 };
 
@@ -255,11 +260,42 @@ export function parseControl(args: unknown): ControlAction | string {
     return { op, items, base: str(data.base, "base"), branch: str(data.branch, "branch", 512), remarkBase: typeof data.remarkBase === "boolean" ? data.remarkBase : str(data.remarkBase, "remarkBase", 60) };
   }
   if (op === "build" || op === "run") {
-    const data = fields(body, ["target", "command", "cwd", "save"]);
+    const data = fields(body, ["target", "command", "cmd", "args", "cwd", "backend", "distro", "env", "save", "inherit"]);
+    const request: BuildRunActionRequest = { op, target: str(data.target, "target") };
+    const changes = Object.keys(data).filter(key => key !== "target" && key !== "save");
+    if (!changes.length && data.save === undefined) return { ...request, read: true };
+    if (!changes.length) throw new Error("Missing changes");
     if (data.save !== undefined && typeof data.save !== "boolean") throw new Error("Expected boolean save");
-    const command = str(data.command, "command", 4096);
-    if (!command) throw new Error("Missing command");
-    return { op, command, target: str(data.target, "target"), cwd: str(data.cwd, "cwd", 1024), save: data.save };
+    request.save = data.save;
+    if ("inherit" in data) {
+      if (data.inherit !== true || !data.save || changes.length !== 1) throw new Error("Use inherit:true with save:true only");
+      return { ...request, inherit: true };
+    }
+    if ("command" in data && ("cmd" in data || "args" in data)) throw new Error("Use command or cmd/args");
+    request.command = message(data.command);
+    if (request.command && request.command.length > 4096) throw new Error("Command too long");
+    request.cmd = str(data.cmd, "cmd", 4096);
+    if ("args" in data) {
+      if (!Array.isArray(data.args)) throw new Error("Expected args array");
+      request.args = data.args.map(arg => str(arg, "arg", 4096)!);
+    }
+    request.cwd = data.cwd === "" ? "" : str(data.cwd, "cwd", 1024);
+    const backend = data.backend;
+    if (backend !== undefined && backend !== "system" && backend !== "pwsh" && backend !== "git_bash" && backend !== "wsl")
+      throw new Error("Invalid backend");
+    if ("distro" in data && backend !== "wsl") throw new Error("Distro requires wsl");
+    request.backend = backend;
+    request.distro = data.distro === "" ? "" : str(data.distro, "distro");
+    if ("env" in data) {
+      const env = data.env;
+      if (!env || typeof env !== "object" || Array.isArray(env) || !Object.keys(env).length) throw new Error("Expected env changes");
+      for (const [key, value] of Object.entries(env)) {
+        if (!/^[A-Za-z_][A-Za-z_0-9]*$/.test(key) || key === "__proto__" || (value !== null && (typeof value !== "string" || /[\x00-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]/.test(value))))
+          throw new Error("Invalid environment variable");
+      }
+      request.env = env as Record<string, string | null>;
+    }
+    return request;
   }
   throw new Error("Use help");
 }

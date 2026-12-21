@@ -556,8 +556,8 @@ contextBridge.exposeInMainWorld('host', {
       return await ipcRenderer.invoke("buildRun.get", { dir });
     },
     /** 写入目录配置，指定动作时保留另一条命令。 */
-    set: async (dir: string, cfg: any, only?: "build" | "run") => {
-      return await ipcRenderer.invoke("buildRun.set", { dir, cfg, only });
+    set: async (dir: string, cfg: any, only: "build" | "run", guard: import("./stores/buildRunStore").BuildRunGuard) => {
+      return await ipcRenderer.invoke("buildRun.set", { dir, cfg, only, guard });
     },
     /** 在外部终端执行 Build/Run（硬性：不走内置 PTY）。 */
     exec: async (args: any) => {
