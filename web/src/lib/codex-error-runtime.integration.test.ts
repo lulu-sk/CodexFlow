@@ -464,11 +464,23 @@ describe("外部开始钩子实际调用链", () => {
     try {
       flushSync(() => root.render(runtime.renderAgentTurnStatusBar(tabs.current.project[0], null, "")));
       bar.querySelector<HTMLButtonElement>('button[aria-label="terminal:viewSessionHistory"]')!.click();
+      expect(bindings.setHistoryDetailLayoutMode).toHaveBeenCalledWith("split");
       expect(bindings.openHistorySession).toHaveBeenCalledWith(current, "today", "tab");
       expect(bindings.prefetchHistoryForTab).not.toHaveBeenCalled();
     } finally {
       root.unmount();
     }
+  });
+
+  it.each(["codex", "claude", "gemini", "grok", "antigravity"])("%s 查看未缓存的历史时先分屏，加载完成不重置手动布局", async (providerId) => {
+    const { runtime, bindings } = createRuntime(providerId);
+    const match = { id: "work-session", providerId };
+    bindings.prefetchHistoryForTab.mockResolvedValue({ match });
+    const opening = runtime.openHistoryForTab("tab");
+    expect(bindings.setHistoryDetailLayoutMode).toHaveBeenCalledWith("split");
+    await opening;
+    expect(bindings.openHistorySession).toHaveBeenCalledWith(match, "today", "tab");
+    expect(bindings.setHistoryDetailLayoutMode).toHaveBeenCalledTimes(1);
   });
 
   it("两个同项目的新标签同时等待首轮时，一条增量不能让先遍历的标签抢走会话", () => {
@@ -1261,7 +1273,7 @@ function createRuntime(providerId = "codex") {
     mergeHistorySessions: vi.fn(), historyScopeDescriptorRef: { current: {} }, shouldMergeHistoryPrefetchIntoVisibleList: () => false,
     openHistoryForTabRef: { current: null }, historyOpenInFlightTabIdsRef: { current: new Set() }, historyFollowTabIdsRef: { current: new Set() },
     openHistorySession: vi.fn(), prefetchHistoryForTab: vi.fn(), requestHistoryDetailBottom: vi.fn(), setSelectedHistoryDir: vi.fn(),
-    setSelectedHistoryId: vi.fn(), setHistoryDetailLayoutMode: vi.fn(), readHistoryDetailLayoutMode: () => "split",
+    setSelectedHistoryId: vi.fn(), setHistoryDetailLayoutMode: vi.fn(),
     historyTimelineGroupKey: () => "today", setExpandedGroups: vi.fn(),
     ptyByTabRef: { current: { tab: "pty" } as Record<string, string> }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
     activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },

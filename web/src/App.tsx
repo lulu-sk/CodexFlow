@@ -299,7 +299,6 @@ import {
 
 const CONSOLE_SESSION_STORAGE_KEY = "codexflow.consoleSession.v1";
 const MESSAGE_SEND_SHORTCUT_STORAGE_KEY = "codexflow.messageSendShortcut";
-const HISTORY_DETAIL_LAYOUT_STORAGE_KEY = "codexflow.historyDetailLayout.v1";
 const HISTORY_CONTENT_SEARCH_KEY = "codexflow.historyContentSearch.v1";
 import {
   addSavedInput,
@@ -995,12 +994,6 @@ function buildStartupGitStatusQueue(projects: Project[]): Array<{ id: string; di
       seen.add(id);
       return [{ id, dir }];
     });
-}
-
-/** 终端的「查看会话历史」沿用上次手动切换的布局。 */
-function readHistoryDetailLayoutMode(): HistoryDetailLayoutMode {
-  try { return localStorage.getItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY) === "split" ? "split" : "full"; }
-  catch { return "full"; }
 }
 
 /** 用原始毫秒值还原分页边界，避免 ISO 转换截断小数。 */
@@ -2669,12 +2662,8 @@ export default function CodexFlowManagerUI() {
   useEffect(() => {
     try { localStorage.setItem(PROJECT_CENTER_VIEW_STATE_STORAGE_KEY, JSON.stringify(projectCenterViewStateById)); } catch {}
   }, [projectCenterViewStateById]);
-  const [historyDetailLayoutMode, setHistoryDetailLayoutMode] = useState<HistoryDetailLayoutMode>(readHistoryDetailLayoutMode);
-  /** 只有手动切换才记住布局，侧栏的自动分屏不改写终端入口的偏好。 */
-  const changeHistoryLayout = useCallback((mode: HistoryDetailLayoutMode) => {
-    setHistoryDetailLayoutMode(mode);
-    try { localStorage.setItem(HISTORY_DETAIL_LAYOUT_STORAGE_KEY, mode); } catch {}
-  }, []);
+  // 手动切换只影响当前查看，窗口内没有项目标签时由布局判断自动铺满。
+  const [historyDetailLayoutMode, setHistoryDetailLayoutMode] = useState<HistoryDetailLayoutMode>("split");
   const resolvedHistoryDetailLayout = resolveHistoryDetailLayout(historyDetailLayoutMode, tabs);
   const tabPointerDragStateRef = useRef<TabPointerDragState | null>(null);
   const tabDragPreviewRef = useRef<HTMLDivElement | null>(null);
@@ -7760,7 +7749,7 @@ export default function CodexFlowManagerUI() {
     }
 
     const cached = historyMatchByTabRef.current[safeTabId];
-    setHistoryDetailLayoutMode(readHistoryDetailLayoutMode());
+    setHistoryDetailLayoutMode("split");
     historyFollowTabIdsRef.current.add(safeTabId);
     historyOpenInFlightTabIdsRef.current.add(safeTabId);
     try {
@@ -17365,7 +17354,7 @@ export default function CodexFlowManagerUI() {
           onOpenGit={selectedHistoryDetailProject ? openSelectedHistoryGitWorkbench : undefined}
           layoutMode={resolvedHistoryDetailLayout.mode}
           canSplitLayout={resolvedHistoryDetailLayout.canSplit}
-          onLayoutModeChange={changeHistoryLayout}
+          onLayoutModeChange={setHistoryDetailLayoutMode}
           scrollStateKey={selectedTabHistoryViewStateKey}
           scrollProgress={selectedTabHistoryViewState.detailScrollProgress}
           onScrollProgressChange={setHistoryDetailScrollProgress}
