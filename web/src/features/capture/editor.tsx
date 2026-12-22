@@ -7,7 +7,7 @@ import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, ty
 import { captureBase, detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
 import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
 import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, type Monitor } from "./screen-layout";
-import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, hoverStack, wheelRect } from "./geometry";
+import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, containsRegion, hitsRegion, hoverStack, wheelRect } from "./geometry";
 import { constrain, fitTextTip, handles, hits, labelCaret, labelRect, translateShape } from "./objects";
 import { Label, type LabelShape } from "./label";
 import { stitch } from "./scroll";
@@ -34,6 +34,8 @@ const TOOLS: Array<{ id: Tool; icon: React.ElementType; label: string; key: stri
   { id: "solid", icon: Shield, get label() { return translate("capture:solid"); }, key: "S" },
 ];
 const ACCENT = "#0a84ff";
+// 近乎铺满父级的内容区默认保留外框，仍允许用滚轮选取。
+const CONTENT_RATIO = .8;
 type State = Capture & { selected: boolean; nextNumber?: number };
 type Props = {
   liveDesktop?:boolean;
@@ -111,8 +113,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   useLayoutEffect(() => { if (!shot.desktop) root.current?.focus(); }, []);
   const [cursorEdge, setCursorEdge] = useState("");
   const [hidden, setHidden] = useState(false);
-  // 第一帧直接高亮指针下的窗口，避免先把整屏压暗再恢复。
-  const [hover, setHover] = useState<Rect | null>(() => initialPointer ? detectRegion(initialPointer.x,initialPointer.y) : null);
+  const hasWindows = useMemo(() => shot.regions.some(r => r.window), [shot.regions]);
+  const [windowOnly,setWindowOnly] = useState(false);
+  const choice = useRef<{base:Rect;rect:Rect;element?:Rect}>();
+  const lookup = useRef<number>();
+  const [hover, setHover] = useState<Rect | null>(() => initialPointer ? regionAt(initialPointer.x,initialPointer.y).rect : null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [draft, setDraft] = useState<Shape | null>(null);
   const [tool, setTool] = useState<Tool | null>(null);
@@ -431,6 +436,12 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       else if (k === "enter") void perform("confirm");
       else if (e.ctrlKey && k === "c") void perform("copy");
       else if (e.ctrlKey && (k === "z" || k === "y")) undo(k === "y" || e.shiftKey);
+      else if (k === "tab" && !rect && hasWindows && !e.ctrlKey && !e.altKey && !e.metaKey) {
+        if (e.repeat) return;
+        setWindowOnly(!windowOnly);
+        choice.current=undefined;
+        if (point.current) previewRegion(point.current.x,point.current.y,0,!windowOnly);
+      }
       else if (k === "tab" || (k === "shift" && point.current && !e.repeat)) setRgb(value => !value);
       else if (k === "p" && point.current && !e.ctrlKey && !e.shiftKey) setRelative(value => !value);
       else if (k === "c" && point.current) void navigator.clipboard.writeText(sample(base, point.current, sx, sy, rgb)).then(onCancel, () => setNotice(t("failed")));
@@ -492,7 +503,14 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     lens.current?.(p);
   }
   useLayoutEffect(() => { showPoint(); }, [tool, shot.bitmap]);
-  useLayoutEffect(() => { if (initialPointer) showPoint(initialPointer); }, []);
+  // 首帧立即画窗口，细分控件不阻塞截图显示。
+  useLayoutEffect(() => {
+    if (initialPointer) {
+      showPoint(initialPointer);
+      if (!rect) previewRegion(initialPointer.x,initialPointer.y);
+    }
+  }, []);
+  useLayoutEffect(() => () => { stopLookup(); choice.current=undefined; }, [shot,!!rect]);
 
   /** 只在切屏时检查合并事件，找到真正穿过接缝的相邻两点。 */
   function alignDrag(d: NonNullable<typeof drag.current>, to: Monitor, raw: Point, events?: PointerEvent[]) {
@@ -537,9 +555,44 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     if (target) pointerScreen.current = target;
     return { ...shiftPoint(raw,target),screen:target,raw };
   }
-  /** 优先选中指针下的面板和窗口，空白桌面只选当前屏。 */
-  function detectRegion(x: number, y: number, screen = screenAt(shot,x,y)) {
-    return shot.regions.find(r => x >= r.x && x < r.x+r.w && y >= r.y && y < r.y+r.h) ?? screen ?? shot.full;
+  /** 已经发出的请求也要失效，避免旧结果覆盖拖选或滚轮选择。 */
+  function stopLookup() {
+    if (lookup.current===undefined) return;
+    window.clearTimeout(lookup.current);
+    lookup.current=undefined;
+  }
+  /** 终端等应用的内容区几乎铺满窗口时优先整窗，滚轮仍可选回内容区。 */
+  function regionAt(x:number,y:number,only=windowOnly) {
+    const stack=hoverStack(shot.regions,shot.full,x,y,screenAt(shot,x,y,true),hasWindows && only);
+    const base=stack[0], win=stack.find(r=>r.window);
+    const saved=choice.current?.base===base ? choice.current : undefined;
+    const element=saved?.element && hitsRegion(saved.element,x,y) ? saved.element : undefined;
+    if (element) stack.unshift(element);
+    const preferred=win && base.w*base.h>=win.w*win.h*CONTENT_RATIO ? win : base;
+    return { stack,base,win,element,rect:saved && hitsRegion(saved.rect,x,y) ? saved.rect : preferred };
+  }
+  /** 移动时只查冻结的矩形，停稳后再向当前窗口询问一次控件位置。 */
+  function previewRegion(x:number,y:number,step=0,only=windowOnly) {
+    stopLookup();
+    const {stack,base,win,element,rect:next}=regionAt(x,y,only);
+    if (step) {
+      const picked=stack[clamp(stack.indexOf(next)+step,0,stack.length-1)];
+      choice.current={base,rect:picked,element};
+      return setHover(picked);
+    }
+    setHover(next);
+    if (choice.current?.base===base && choice.current.rect===next) return;
+    choice.current=undefined;
+    const find=window.desktopCapture?.element;
+    if (!find || !win || only || !liveDesktop || shot.sourceFull) return;
+    const id=lookup.current=window.setTimeout(async () => {
+      const box=await find({x:Math.floor(x*sx),y:Math.floor(y*sy)}).catch(()=>undefined);
+      if (!box || lookup.current!==id || drag.current) return;
+      const r={x:box.x/sx,y:box.y/sy,w:box.w/sx,h:box.h/sy};
+      if (!hitsRegion(r,x,y) || !containsRegion(base,r) || r.w*r.h>=base.w*base.h*CONTENT_RATIO) return;
+      choice.current={base,rect:r,element:r};
+      setHover(r);
+    },120);
   }
   /** 左右键选中已有对象时同步显示它自己的参数。 */
   function selectShape(hit: number) {
@@ -551,6 +604,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   function onDown(e: React.PointerEvent) {
     if (textMenu) { setTextMenu(false); return; }
     if (e.button || pending) return;
+    stopLookup();
     e.currentTarget.setPointerCapture(e.pointerId);
     const { x,y,screen,raw } = pointer(e);
     const start = { sx:x, sy:y, start:state, last:raw, from:screen };
@@ -645,7 +699,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     const canSample = !shapes.some(s => s.type === "solid" || s.type === "mosaic" || (s.type === "rect" && s.style?.fill));
     showPoint(canSample && (!rect || d?.kind === "resize" || (!tool && !d) || e.altKey) ? raw : undefined);
     if (!d) {
-      if (!rect) return setHover(detectRegion(x,y,screen));
+      if (!rect) return previewRegion(x,y);
       const node = handles(selected).findIndex(([px,py]) => Math.hypot(px-x,py-y) <= 7);
       const handle = node >= 0 ? selected?.type === "arrow" || selected?.type === "num" || selected?.type === "text" ? "" : directions[node] : outsideEdge(rect,x,y) || (!tool ? edge(rect,x,y) : "");
       setCursorEdge(handle);
@@ -744,7 +798,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     const moved = hasMoved(d,x,y);
     if (d.kind === "new" || (moved && (d.kind === "move" || d.kind === "resize"))) {
       // 切屏时移动事件可能被合并，旧悬停框不能替代实际点击的窗口。
-      const next = moved ? dragRect(d,x,y,e.shiftKey,release) : hover && inside(hover,x,y) ? hover : detectRegion(x,y,release);
+      const next = moved ? dragRect(d,x,y,e.shiftKey,release) : regionAt(x,y).rect;
       // 跨屏选区的工具栏跟随松手位置，单屏选区留在对应屏幕。
       const screen = d.start.shot.monitors?.find(m => inside(m,next.x,next.y) && inside(m,next.x+next.w,next.y+next.h))
         ?? release;
@@ -789,9 +843,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     const step = e.deltaY<0 ? 1 : -1;
     if (!rect) {
       const {x,y} = pointer(e);
-      const stack = hoverStack(shot.regions,shot.full,x,y);
-      const index = hover ? stack.indexOf(hover) : 0;
-      setHover(stack[clamp(Math.max(0,index)+step,0,stack.length-1)]);
+      previewRegion(x,y,step);
     } else if (!tool) set({ ...state,rect:wheelRect(rect,shot.full,step,sx,sy,lock) });
     else if (tool === "solid" || (e.ctrlKey && tool === "rect" && style.fill)) return;
     else if (tool === "mosaic") {
@@ -958,7 +1010,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       </div>) : outline}
       <div style={shot.sourceFull ? {position:"absolute",left:ui.x,top:ui.y,width:bounds.w,height:bounds.h} : {display:"contents"}}>
       <div className="absolute inset-0" data-capture-surface style={shot.sourceFull ? {left:-ui.x,top:-ui.y,width:offset.w,height:offset.h} : undefined}
-        onPointerLeave={() => { if (!drag.current) showPoint(); setHoverLabel(undefined); }}
+        onPointerLeave={() => { stopLookup(); if (!drag.current) showPoint(); setHoverLabel(undefined); }}
         onDragOver={e => e.preventDefault()}
         onDrop={e => { e.preventDefault(); e.stopPropagation(); if (e.dataTransfer.files[0]) void perform(e.dataTransfer.files[0]); }}
         onWheel={wheel}
@@ -1004,7 +1056,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         <div ref={hints} data-capture-hints className="pointer-events-none absolute rounded-lg border border-white/15 bg-black/85 px-3 py-2 text-[13px] leading-6 text-white"
           style={{left:area.x+12,top:rect && rect.x<area.x+370 && rect.y+rect.h>area.y+area.h-146 && rect.y>area.y+170 ? area.y+60 : undefined,
             bottom:bounds.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
-          <Hints selected={!!rect} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} areas={!!areas?.length && !shot.long} clear={!!onClearHistory} style={style}/>
+          <Hints selected={!!rect} windowOnly={hasWindows ? windowOnly : undefined} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} areas={!!areas?.length && !shot.long} clear={!!onClearHistory} style={style}/>
         </div>}
       {!translation && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
         <PrivacyPill privacy={privacy} units={units} masked={maskedCount} onToggle={group => change({ privacy: toggleGroup(privacy, units, group) })} onHover={setHoverGroup}
@@ -1172,12 +1224,13 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   );
 }
 /** 用键帽和说明分列，按当前工具显示实际可用的操作。 */
-function Hints({selected,tool,writing,browse,areas,clear,style}: {selected:boolean;tool:Tool|null;writing:boolean;browse:boolean;areas:boolean;clear:boolean;style:Style}) {
+function Hints({selected,windowOnly,tool,writing,browse,areas,clear,style}: {selected:boolean;windowOnly?:boolean;tool:Tool|null;writing:boolean;browse:boolean;areas:boolean;clear:boolean;style:Style}) {
   const { t }=useTranslation("capture");
   const wheel=t("wheel");
   const rows:string[][]=[];
   if (!selected) {
     rows.push([t("clickDrag"),"select"],[wheel,"hoverLevel"]);
+    if (windowOnly!==undefined) rows.push(["Tab",windowOnly ? "detectElements" : "windowOnly"]);
     if (browse) rows.push([", / .","browse"]);
     if (areas) rows.push(["R / Shift+R","browseAreas"]);
     if (clear) rows.push(["Ctrl+Shift+Delete","clearHistory"]);

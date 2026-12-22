@@ -28,7 +28,7 @@ if (process.platform === "win32") {
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
     execFileSync(compiler, [
       "/nologo", "/optimize+", "/target:winexe", "/reference:System.Web.Extensions.dll", "/reference:System.Drawing.dll", "/reference:System.Windows.Forms.dll",
-      "/reference:System.Runtime.dll", "/reference:System.Runtime.WindowsRuntime.dll", "/reference:System.Runtime.InteropServices.WindowsRuntime.dll",
+      "/reference:Accessibility.dll", "/reference:System.Runtime.dll", "/reference:System.Runtime.WindowsRuntime.dll", "/reference:System.Runtime.InteropServices.WindowsRuntime.dll",
       ...["Data", "Foundation", "Globalization", "Graphics", "Media", "Storage"].map(name =>
         "/reference:" + path.join(process.env.SystemRoot, "System32", "WinMetadata", "Windows." + name + ".winmd")),
       "/out:" + path.resolve(__dirname, "../dist/electron/desktop-capture.exe"), path.join(__dirname, "desktop-capture.cs"),

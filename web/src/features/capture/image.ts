@@ -2,6 +2,7 @@ import { collect, defaultPrivacy, intersect, isMasked, renderBase, type Mode, ty
 import type { CaptureSettings, HdrSettings } from "../../../../electron/captureSettings";
 import { screenPieces, shiftPoint, type Monitor } from "./screen-layout";
 import { pixelBox } from "../../../../electron/captureGeometry";
+import type { Region } from "./geometry";
 
 import { defaults, outlineColor, sequence, type Style } from "./options";
 import { captionLine, control, fontOf, labelLayout, labelRect, textLeader, strokePath } from "./objects";
@@ -13,7 +14,7 @@ export type Shape = { style?: Style } & (
   | { type: "pen"; color: string; pts: Array<[number, number]> }
   | { type: "text"; color: string; x: number; y: number; text: string; right?:number; angle?: number; tip?: [number,number] }
   | { type: "num"; color: string; x: number; y: number; n: number; tip?: [number,number]; caption?: string; offset?: [number,number] });
-export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Rect[]; monitors?: (Monitor & { hdr?: boolean; hdrFailed?: boolean })[]; hdr?: HdrSettings; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
+export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Region[]; monitors?: (Monitor & { hdr?: boolean; hdrFailed?: boolean })[]; hdr?: HdrSettings; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
 export const positions=["tile","bottomRight","bottomLeft","topRight","topLeft","topCenter","bottomCenter","center"] as const;
 export type Watermark={text:string;position:typeof positions[number];style:Style;color:string};
 export type Edit = { rect: Rect; shapes: Shape[]; privacy: Privacy; rounded: boolean; shadow: boolean; radius?: number; strength?: number; watermark?:Watermark };

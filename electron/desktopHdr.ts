@@ -21,7 +21,7 @@ export function checkHdr(request: HdrRequest, monitors: Box[], area: Box) {
   return id;
 }
 /** 单帧助手的控制请求按序发送，避免快速改变选区时串读响应。 */
-export function hdrSession(child: ChildProcess, monitors: Box[], area: Box) {
+export function desktopSession(child: ChildProcess, monitors: Box[], area: Box) {
   let tail = Promise.resolve();
   const replies = child.stderr![Symbol.asyncIterator]();
   let rest: Buffer = Buffer.alloc(0);
@@ -41,28 +41,43 @@ export function hdrSession(child: ChildProcess, monitors: Box[], area: Box) {
     }
     return result;
   }
-  /** 每个请求均有超时，助手崩溃后仍可继续复制 SDR。 */
-  async function send(request: HdrRequest, id: number) {
-    if (!child.stdin?.writable || child.killed || child.exitCode !== null) throw Error("hdr");
-    const timer=setTimeout(()=>child.kill(),id ? 90000 : 4000);
-    try {
-      const {box:{x,y,w,h},overlay}=request;
-      const packet=Buffer.alloc(24);
-      [id,x,y,w,h,overlay?.length ?? 0].forEach((v,i)=>packet.writeInt32LE(v,4*i));
-      child.stdin.write(packet);
-      if (overlay) child.stdin.write(overlay);
+  /** 命中查询与 HDR 共用现有助手，按请求顺序读完各自的回包。 */
+  function send<T>(id: number, {x,y,w,h}: Box, overlay: Uint8Array | undefined, read: () => Promise<T>) {
+    const reply=tail.then(async () => {
+      if (!child.stdin?.writable || child.killed || child.exitCode !== null) throw Error("capture");
+      const timer=setTimeout(()=>child.kill(),id > 0 ? 90000 : 4000);
+      try {
+        const packet=Buffer.alloc(24);
+        [id,x,y,w,h,overlay?.length ?? 0].forEach((v,i)=>packet.writeInt32LE(v,4*i));
+        child.stdin.write(packet);
+        if (overlay) child.stdin.write(overlay);
+        return await read();
+      } finally { clearTimeout(timer); }
+    });
+    tail=reply.then(()=>{},()=>{});
+    return reply;
+  }
+  /** 仅请求桌面内一个像素，助手返回绝对坐标，渲染层只接收桌面相对坐标。 */
+  function element({x,y}: Electron.Point) {
+    if (!Number.isInteger(x) || !Number.isInteger(y) || x<0 || y<0 || x>=area.w || y>=area.h) throw Error("point");
+    return send(-1,{x,y,w:0,h:0},undefined,async () => {
+      const b=await receive(16);
+      const left=b.readInt32LE()-area.x, top=b.readInt32LE(4)-area.y, w=b.readInt32LE(8), h=b.readInt32LE(12);
+      if (left<0 || top<0 || left+w>area.w || top+h>area.h || x<left || x>=left+w || y<top || y>=top+h) return;
+      return { x:left,y:top,w,h };
+    });
+  }
+  /** 只允许当前 HDR 显示器内的选区。 */
+  function hdr(request: HdrRequest) {
+    const id=checkHdr(request,monitors,area);
+    return send(id,request.box,request.overlay,async () => {
       const size=(await receive(4)).readInt32LE();
       if (!id && (size===1 || size===2)) return size===2;
       if (!id || size<12 || size>268435456) throw Error("hdr");
       const data=await receive(size);
       if (id===1 ? data.readUInt16BE()!==0xffd8 : id===2 ? data.readUInt16BE()!==0xff0a && data.toString("ascii",4,8)!=="JXL " : data.toString("ascii",4,12)!=="ftypavif") throw Error("hdr");
       return data;
-    } finally { clearTimeout(timer); }
+    });
   }
-  return (request: HdrRequest) => {
-    const id=checkHdr(request,monitors,area);
-    const reply=tail.then(()=>send(request,id));
-    tail=reply.then(()=>{},()=>{});
-    return reply;
-  };
+  return { hdr, element };
 }

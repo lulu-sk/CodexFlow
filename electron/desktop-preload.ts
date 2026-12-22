@@ -76,6 +76,7 @@ if (recorder) {
   clearHistory: () => ipcRenderer.invoke("desktop.action", "clearHistory"),
   live: () => ipcRenderer.invoke("desktop.action", "live"),
   ready: () => ipcRenderer.invoke("desktop.action", "ready"),
+  element: process.platform === "win32" ? (point: Electron.Point) => ipcRenderer.invoke("desktop.action", "element", point) : undefined,
   hdr: (value: unknown) => ipcRenderer.invoke("desktop.action", "hdr", value),
   finish: (value: unknown) => ipcRenderer.invoke("desktop.action", "finish", value),
   aperture: (box: unknown) => ipcRenderer.invoke("desktop.action", "aperture", box),

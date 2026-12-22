@@ -196,6 +196,8 @@
   "clickDrag": "Click / Drag",
   "wheel": "Wheel",
   "hoverLevel": "Cycle detected regions",
+  "windowOnly": "Select windows only",
+  "detectElements": "Detect controls again",
   "growArea": "Resize selection",
   "moveArea": "Move selection",
   "resizeArea": "Expand / shrink edges",

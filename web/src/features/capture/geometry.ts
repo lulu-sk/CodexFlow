@@ -22,14 +22,36 @@ export function wheelRect(r: Rect, full: Rect, step: number, sx: number, sy: num
   return { x,y,w:r.w*factor,h:r.h*factor };
 }
 
-/** 只沿当前可见控件的父级向上查找，跳过后方窗口和重复矩形。 */
-export function hoverStack(regions: Rect[], full: Rect, x:number,y:number) {
-  const stack: Rect[]=[];
-  for (const r of [...regions,full]) {
-    if (!inside(r,x,y)) continue;
+export type Region = Rect & { window?: boolean };
+
+/** 共边归右侧或下侧，悬停、滚轮和松手使用相同规则。 */
+export function hitsRegion(r: Rect, x: number, y: number) {
+  return x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h;
+}
+
+/** 不同缩放下同一条物理边可能有浮点误差。 */
+export function containsRegion(outer: Rect, inner: Rect) {
+  return outer.x<=inner.x+.001 && outer.y<=inner.y+.001 &&
+    outer.x+outer.w>=inner.x+inner.w-.001 && outer.y+outer.h>=inner.y+inner.h-.001;
+}
+
+/** 遇到第一个命中窗口就停止，后方窗口即使完整包住它也不是父级。 */
+export function hoverStack(regions: Region[], full: Rect, x:number,y:number, screen?: Rect, windowOnly=false) {
+  const stack: Region[]=[];
+  /** 同一边界只保留一次，优先保留窗口标记。 */
+  function add(r: Region) {
     const last=stack.at(-1);
-    if (!last || (r.w*r.h>last.w*last.h && inside(r,last.x,last.y) && inside(r,last.x+last.w,last.y+last.h))) stack.push(r);
+    if (last && !containsRegion(r,last)) return;
+    if (!last || !containsRegion(last,r)) stack.push(r);
+    else if (r.window) stack[stack.length-1]=r;
   }
+  for (const r of regions) {
+    if ((windowOnly && !r.window) || !hitsRegion(r,x,y)) continue;
+    add(r);
+    if (r.window) break;
+  }
+  if (screen) add(screen);
+  add(full);
   return stack;
 }
 export const directions = ["nw","n","ne","e","se","s","sw","w"];

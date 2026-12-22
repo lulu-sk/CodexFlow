@@ -196,6 +196,8 @@
   "clickDrag": "单击 / 拖动",
   "wheel": "滚轮",
   "hoverLevel": "切换识别范围",
+  "windowOnly": "只识别整窗",
+  "detectElements": "恢复控件识别",
   "growArea": "放大或缩小选区",
   "moveArea": "移动选区",
   "resizeArea": "扩边 / 收边",
