@@ -13,6 +13,7 @@ import { copyTextCrossPlatform, readClipboardFiles, readTextCrossPlatform, snaps
 import { bashSingleQuote, cmdArgToken, powerShellArgToken, powerShellSingleQuote, type TerminalMode } from "@/lib/shell";
 import { toWSLForInsert } from "@/lib/wsl";
 import { isCodexOwnedTranscriptScreen } from "@/lib/codex-tui-screen";
+import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "@/lib/providers/ids";
 import { parseTerminalProgramStatus, PROGRAM_STATUS_CAPABILITY_REPLY, type TerminalProgramStatus } from "@/lib/terminal-program-status";
 import {
   DEFAULT_TERMINAL_FONT_FAMILY,
@@ -193,19 +194,20 @@ function readTerminalContextLink(term: Terminal | null, event: MouseEvent): stri
 }
 
 type NativeMouseSelection = {
-  provider: "codex" | "claude";
+  provider: BuiltInAgentProviderId;
   bufferType: IBuffer["type"];
   viewportY: number;
   cols: number;
   rows: number;
   start: number;
   end: number;
-  highlightedBefore: Set<number>;
+  stylesBefore: Int32Array;
 };
 
-/** Codex 用反色，Claude 全屏会话用蓝色背景绘制原生选区。 */
-function isNativeSelectionCell(cell: IBufferCell, provider: NativeMouseSelection["provider"]): boolean {
-  return provider === "codex" ? !!cell.isInverse() : cell.isBgRGB() && cell.getBgColor() === 0x264f78;
+/** 引擎可用反色或任意主题底色绘制选区，默认底色不算高亮。 */
+function nativeSelectionStyle(cell: IBufferCell): number {
+  if (cell.isInverse()) return -1;
+  return cell.isBgDefault() ? 0 : cell.getBgColorMode() | cell.getBgColor();
 }
 
 /** 记下引擎接管左键前已有的高亮，避免把菜单焦点或其它样式当成拖选。 */
@@ -215,7 +217,7 @@ function beginNativeMouseSelection(term: Terminal, event: MouseEvent, provider: 
   const buffer = term.buffer.active;
   const { viewportY, type } = buffer;
   const { cols, rows } = term;
-  const highlightedBefore = new Set<number>();
+  const stylesBefore = new Int32Array(cols * rows);
   const prior = previous?.provider === provider && readNativeMouseSelection(term, previous) ? previous : null;
   const priorFirst = prior ? Math.min(prior.start, prior.end) : -1;
   const priorLast = prior ? Math.max(prior.start, prior.end) : -1;
@@ -225,13 +227,13 @@ function beginNativeMouseSelection(term: Terminal, event: MouseEvent, provider: 
     if (!line) continue;
     for (let x = 0; x < cols; x++) {
       const index = y * cols + x;
-      if (line.getCell(x, cell) && isNativeSelectionCell(cell, provider)
-          && (index < priorFirst || index > priorLast || prior?.highlightedBefore.has(index)))
-        highlightedBefore.add(index);
+      // 重选同一段时，旧高亮可能还没擦除，沿用上次拖选前的底色。
+      if (prior && index >= priorFirst && index <= priorLast) stylesBefore[index] = prior.stylesBefore[index];
+      else if (line.getCell(x, cell)) stylesBefore[index] = nativeSelectionStyle(cell);
     }
   }
   const start = (coords[1] - 1) * cols + coords[0] - 1;
-  return { provider, bufferType: type, viewportY, cols, rows, start, end: start, highlightedBefore };
+  return { provider, bufferType: type, viewportY, cols, rows, start, end: start, stylesBefore };
 }
 
 /** 读取引擎在本次拖动范围内绘制的选区，跳过没有出现新高亮的手势。 */
@@ -243,7 +245,6 @@ function readNativeMouseSelection(term: Terminal, selection: NativeMouseSelectio
   const first = Math.min(selection.start, selection.end);
   const last = Math.max(selection.start, selection.end);
   const cell = buffer.getNullCell();
-  let hasNewHighlight = false;
   let text = "";
   for (let y = Math.floor(first / cols); y <= Math.floor(last / cols); y++) {
     const line = buffer.getLine(viewportY + y);
@@ -251,16 +252,21 @@ function readNativeMouseSelection(term: Terminal, selection: NativeMouseSelectio
     let start = -1;
     let end = -1;
     for (let x = Math.max(0, first - y * cols); x <= Math.min(cols - 1, last - y * cols); x++) {
-      if (!line.getCell(x, cell) || !isNativeSelectionCell(cell, selection.provider)) continue;
-      if (!selection.highlightedBefore.has(y * cols + x)) hasNewHighlight = true;
-      if (start < 0) start = x;
+      if (!line.getCell(x, cell)) continue;
+      const style = nativeSelectionStyle(cell);
+      if (!style || style === selection.stylesBefore[y * cols + x]) continue;
+      // 拖选起点落在汉字等双宽字符的后半格时，从字符首格取字。
+      if (start < 0) start = cell.getWidth() === 0 ? Math.max(0, x - 1) : x;
       end = x + Math.max(1, cell.getWidth());
     }
     if (start < 0) continue;
     if (text && !line.isWrapped) text += "\n";
-    text += line.translateToString(false, start, Math.min(end, cols));
+    // Claude 跨行高亮会用空格填满整行，保留下一行的缩进和软换行处的空格。
+    const segment = line.translateToString(true, start, Math.min(end, cols));
+    text += end >= cols && y < Math.floor(last / cols) && !buffer.getLine(viewportY + y + 1)?.isWrapped
+      ? segment.trimEnd() : segment;
   }
-  return hasNewHighlight ? text : "";
+  return text;
 }
 
 export function createTerminalAdapter(options?: TerminalAdapterOptions): TerminalAdapterAPI {
@@ -3000,9 +3006,12 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
           } catch {}
           return true;
         };
-        const getXtermSelection = (): string => {
-          try { if (term && (term as any).hasSelection?.()) return (term as any).getSelection?.() || ''; } catch {}
-          return '';
+        let nativeMouseSelection: NativeMouseSelection | null = null;
+        /** 菜单、复制快捷键和系统复制事件共用本次选区，优先读取终端本地拖选。 */
+        const getCopySelection = (): string => {
+          if (!term) return "";
+          return term.getSelection() || (nativeMouseSelection && options?.getProviderId?.() === nativeMouseSelection.provider
+            ? readNativeMouseSelection(term, nativeMouseSelection) : "");
         };
         const readClipboardText = async (): Promise<string> => {
           try {
@@ -3218,8 +3227,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             maybeMarkCtrlKeydown(e);
             if (!getBoundaryScrollAction(e) && isHistoryScrollKey(e)) markViewportUserScroll("key.history");
             if (handleBoundaryScrollAction(e)) return false;
-            if (isCopyCombo(e)) {
-              const sel = getXtermSelection();
+            if (e.type === "keydown" && isCopyCombo(e)) {
+              const sel = getCopySelection();
               if (sel && sel.length > 0) {
                 copyText(sel);
                 // 阻止交由 xterm 处理，从而避免向 PTY 发送 ^C
@@ -3246,7 +3255,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
               return;
             }
             if (isCopyCombo(e)) {
-              const text = getXtermSelection();
+              const text = getCopySelection();
               if (text && text.length > 0) {
                 e.preventDefault(); e.stopPropagation();
                 copyText(text);
@@ -3286,7 +3295,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
               e.stopPropagation();
             }
             else if (isCopyCombo(e)) {
-              const text = getXtermSelection();
+              const text = getCopySelection();
               if (text && text.length > 0) {
                 e.preventDefault(); e.stopPropagation();
                 copyText(text);
@@ -3311,7 +3320,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         // 处理浏览器级的 copy 事件：当用户触发系统复制（菜单/快捷键）时，将 xterm 选区放入剪贴板。
         const onCopyEvent = async (e: ClipboardEvent) => {
           try {
-            const text = getXtermSelection();
+            const text = getCopySelection();
             if (text && text.length > 0) {
               // 优先使用 ClipboardEvent 接口写入，失败则走主进程兜底
               let wrote = false;
@@ -3426,19 +3435,20 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
           };
         };
         let localRightPress = false;
-        let nativeMouseSelection: NativeMouseSelection | null = null;
-        /** 本地选区优先，引擎绘制的选区用于右键复制。 */
-        const getContextSelection = () => getXtermSelection()
-          || (term && nativeMouseSelection && options?.getProviderId?.() === nativeMouseSelection.provider
-            ? readNativeMouseSelection(term, nativeMouseSelection) : "");
-        /** 键盘输入和滚动会更换引擎当前显示的区域。 */
-        const clearNativeMouseSelection = () => { nativeMouseSelection = null; };
+        let rightPressSelection = "";
+        /** 复制前会先按下修饰键，只有实际输入或滚动才丢弃拖选记录。 */
+        const clearNativeMouseSelection = (e: KeyboardEvent | WheelEvent) => {
+          if (e instanceof KeyboardEvent && (isCopyCombo(e) || ["Control", "Meta", "Shift", "Alt"].includes(e.key))) return;
+          nativeMouseSelection = null;
+          rightPressSelection = "";
+        };
         /** 记录引擎原生拖选，有选区或链接时由菜单接管右键，避免引擎清掉选区。 */
         const onContextMouseButton = (e: MouseEvent) => {
           if (e.button === 0 && term) {
             if (e.type === "mousedown") {
+              rightPressSelection = "";
               const provider = options?.getProviderId?.();
-              nativeMouseSelection = !e.shiftKey && (provider === "codex" || provider === "claude") && term.modes.mouseTrackingMode !== "none"
+              nativeMouseSelection = !e.shiftKey && isBuiltInAgentProviderId(provider) && term.modes.mouseTrackingMode !== "none"
                 ? beginNativeMouseSelection(term, e, provider, nativeMouseSelection) : null;
             } else if (nativeMouseSelection) {
               const coords = readTerminalMouseCell(term, e);
@@ -3448,7 +3458,10 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
             return;
           }
           if (e.button !== 2) return;
-          if (e.type === "mousedown") localRightPress = !!getContextSelection() || !!readTerminalContextLink(term, e);
+          if (e.type === "mousedown") {
+            rightPressSelection = getCopySelection();
+            localRightPress = !!rightPressSelection || !!readTerminalContextLink(term, e);
+          }
           if (!localRightPress) return;
           if (e.type === "mouseup") localRightPress = false;
           e.preventDefault();
@@ -3456,13 +3469,14 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         };
         /** 全量鼠标上报也会因光标移动清掉选区，保留移动到右键位置的这段本地操作。 */
         const onSelectionMouseMove = (e: MouseEvent) => {
-          if (e.buttons === 0 && term?.modes.mouseTrackingMode === "any" && getContextSelection()) e.stopPropagation();
+          if (e.buttons === 0 && term?.modes.mouseTrackingMode === "any" && getCopySelection()) e.stopPropagation();
         };
         /** 在 xterm 的原生右键处理之前读取当前选区和链接。 */
         const onContextMenu = (e: MouseEvent) => {
           e.preventDefault();
           e.stopPropagation();
-          openCtxMenu(e.clientX, e.clientY, readTerminalContextLink(term, e), getContextSelection());
+          openCtxMenu(e.clientX, e.clientY, readTerminalContextLink(term, e), rightPressSelection || getCopySelection());
+          rightPressSelection = "";
         };
         const hostForContextMenu = container!;
         hostForContextMenu.addEventListener('mousedown', onContextMouseButton, true);
