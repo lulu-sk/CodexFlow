@@ -309,18 +309,21 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
       screen.dispatchEvent(new MouseEvent(type, { button: 2, buttons: type === "mousedown" ? 2 : 0, bubbles: true, cancelable: true }));
   }
 
-  it.each(["", "\x1b[?1003;1006h"])("右键复制前保留 xterm 选区（鼠标模式 %j）", async (mode) => {
+  it.each([["gemini", ""], ["antigravity", ""], ["codex", "\x1b[?1003;1006h"]])("%s 右键和快捷键优先复制 xterm 选区", async (provider, mode) => {
+    providerId = provider;
     const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
     const mouse = (term as any)._core._mouseService;
     vi.spyOn(mouse, "getMouseReportCoords").mockReturnValue({ col: 1, row: 0, x: 8, y: 0 });
     await renderTerminal(`selected text${mode}`);
     term.select(0, 0, 8);
+    pressKey("c", 67, { ctrlKey: true });
     term.element!.querySelector(".xterm-screen")!.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
     openRightClickMenu();
     expect(term.getSelection()).toBe("selected");
     expect(outbound).toEqual([]);
     Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
     expect(copy).toHaveBeenCalledWith("selected", { preferBrowser: true });
+    expect(copy).toHaveBeenCalledTimes(2);
 
     term.clearSelection();
     openRightClickMenu();
@@ -332,6 +335,10 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     ["codex", "\x1b[7m", false],
     ["claude", "\x1b[48;2;38;79;120m", true],
     ["claude", "\x1b[48;2;38;79;120m", false],
+    ["claude", "\x1b[48;2;25;76;127m", true],
+    ["claude", "\x1b[7m", true],
+    ["grok", "\x1b[48;2;49;62;115m", true],
+    ["grok", "\x1b[48;2;49;62;115m", false],
   ] as const)("右键只复制 %s 本次拖选的高亮（样式 %j，新高亮 %s）", async (provider, highlight, newSelection) => {
     providerId = provider;
     const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
@@ -349,6 +356,13 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
 
     expect(term.hasSelection()).toBe(false);
     outbound.length = 0;
+    if (newSelection) {
+      pressKey("Control", 17, { ctrlKey: true });
+      expect(pressKey("c", 67, { ctrlKey: true }).defaultPrevented).toBe(true);
+      expect(copy).toHaveBeenCalledWith("native", { preferBrowser: true });
+      copy.mockClear();
+      screen.dispatchEvent(new MouseEvent("mousemove", { bubbles: true }));
+    }
     openRightClickMenu();
     Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
     expect(outbound).toEqual(newSelection ? [] : ["\x1b[<2;2;1M", "\x1b[<2;2;1m"]);
@@ -366,6 +380,30 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     openRightClickMenu();
     Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copy")!.click();
     expect(copy.mock.calls.map(([text]) => text)).toEqual(["native", "native"]);
+  });
+
+  it("反向拖选中文时不混入原有底色，右键按下后重绘仍复制原选区", async () => {
+    providerId = "claude";
+    const copy = vi.spyOn(clipboard, "copyTextCrossPlatform").mockResolvedValue(true);
+    const mouse = (term as any)._core._mouseService;
+    const coords = vi.spyOn(mouse, "getCoords").mockReturnValue([8, 2]);
+    vi.spyOn(mouse, "getMouseReportCoords").mockReturnValue({ col: 2, row: 0, x: 16, y: 0 });
+    const screen = term.element!.querySelector(".xterm-screen")!;
+    await renderTerminal("\x1b[?1049h\x1b[?1003;1006h\x1b[48;2;20;20;20m前中文\r\n 第二行后");
+    screen.dispatchEvent(new MouseEvent("mousedown", { button: 0, buttons: 1, bubbles: true }));
+    coords.mockReturnValue([4, 1]);
+    screen.dispatchEvent(new MouseEvent("mouseup", { button: 0, bubbles: true }));
+    await renderTerminal("\x1b[1;3H\x1b[48;2;25;76;127m中文" + " ".repeat(term.cols - 6) + "\r\n 第二行\x1b[0m");
+    outbound.length = 0;
+    screen.dispatchEvent(new MouseEvent("mousedown", { button: 2, buttons: 2, bubbles: true }));
+    await renderTerminal("\x1b[2J");
+    for (const type of ["mouseup", "contextmenu"])
+      screen.dispatchEvent(new MouseEvent(type, { button: 2, bubbles: true }));
+    document.querySelector("button")!.click();
+    expect(outbound).toEqual([]);
+    expect(copy).toHaveBeenCalledWith("中文\n 第二行", { preferBrowser: true });
+    pressKey("c", 67, { ctrlKey: true });
+    expect(outbound).toEqual(["\x03"]);
   });
 
   it.each([
