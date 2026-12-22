@@ -126,6 +126,7 @@
 - **Worktree Workflow**: Create worktrees from the project sidebar to run agents in parallel, then merge results back to the base branch. The repository needs at least one commit before a worktree can be created.
 - **Multi-Project Management**: The left sidebar shows active session counts, helping you keep track of multiple tasks.
 - **Multiple Instances (Profiles)**: Enable "Allow multiple instances (Experimental)" in settings (requires restart) to open multiple application instances. For a persistent profile, use `--profile <name>` (e.g., `CodexFlow.exe --profile work`).
+- **System Tray**: Close the main window to the tray and your tasks keep running. Right-click the tray icon to view tasks, open recent sessions, take screenshots, or control screen recording. Change the close behavior or launch at login in settings. Windows only for now.
 - **Keyboard Shortcuts**: Hover over list items to see available shortcuts; dialogs support keyboard navigation.
 
 ---
