@@ -100,7 +100,7 @@ it("弹窗前本地和全局截图键都立即取帧且不碰草稿，反馈和�
   vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut, desktop } });
   const host = document.createElement("div");
   const root = createRoot(host);
-  const settings = { ...DEFAULT_CAPTURE, shortcuts: { insert: "F8", pin: null, feedback: "F9" } };
+  const settings = { ...DEFAULT_CAPTURE, shortcuts: { insert: "F8", pin: null, feedback: "F9", record: "F7" } };
   const target = vi.fn();
   /** 只挂载入口，故意让截图编辑器保持未加载。 */
   function Main() {
@@ -147,6 +147,14 @@ it("弹窗前本地和全局截图键都立即取帧且不碰草稿，反馈和�
     await act(async () => root.render(<Main key="feedback"/>));
     await act(async () => press("F9"));
     expect(desktop).toHaveBeenCalledOnce();
+    modal.remove();
+    await act(async () => root.render(<Main key="record"/>));
+    await act(async () => press("F7"));
+    expect(desktop).toHaveBeenLastCalledWith(expect.objectContaining({ record: true }));
+    await act(async () => root.render(<Main key="global-record"/>));
+    await act(async () => onShortcut.mock.calls.at(-1)![0]("record"));
+    expect(desktop).toHaveBeenCalledTimes(3);
+    expect(desktop).toHaveBeenLastCalledWith(expect.objectContaining({ record: true }));
   } finally {
     visibility.mockRestore();
     modal.remove();
@@ -188,13 +196,14 @@ it("录制期间忽略排队的全局按键，后台占用提示随注册结果�
 });
 
 it("恢复贴图快捷键和右键菜单不读取剪贴板，清除记录仅打开设置", async () => {
+  const settings={...DEFAULT_CAPTURE,shortcuts:{...DEFAULT_CAPTURE.shortcuts,restore:"Ctrl+3"}};
   const onShortcut=vi.fn(),restorePin=vi.fn().mockResolvedValue({ok:true}),pin=vi.fn(),open=vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
   vi.stubGlobal("host",{capture:{onRecording:vi.fn(),bind:vi.fn(),onShortcutConflict:vi.fn(),onShortcut,throughPins:vi.fn().mockResolvedValue(0),restorePin,pin}});
   const host=document.createElement("div"), root=createRoot(host);
   /** 挂载主窗口截图入口。 */
   function Main() {
-    const {overlay,setMenu}=useScreenshot(DEFAULT_CAPTURE,()=>undefined,open);
+    const {overlay,setMenu}=useScreenshot(settings,()=>undefined,open);
     return <><button onClick={()=>setMenu({x:0,y:400})}/>{overlay}</>;
   }
   /** 每次从菜单选择操作，避免上次关闭的菜单影响测试。 */

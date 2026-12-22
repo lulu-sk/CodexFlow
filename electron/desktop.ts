@@ -15,6 +15,7 @@ export type DesktopLayout = {
   dialog?: Box;
   copyOnly?: boolean;
   standalone?: boolean;
+  record?: boolean;
   units: Array<{ id: string; box: Box; group: import("./captureSettings").Group; blank?: boolean }>;
   settings: CaptureSettings;
 };

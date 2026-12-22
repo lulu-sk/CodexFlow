@@ -20,6 +20,7 @@ import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/
 import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "./settings-layout";
 import "./settings-dialog.css";
 import { Crop } from "lucide-react";
+import { RecordingStorage } from "../capture/recording-settings";
 import { CaptureRecords, CaptureSettingsSection } from "../capture/capture-settings";
 import { TraySection } from "./tray-section";
 import type { TraySettings } from "../../../../electron/trayState";
@@ -338,7 +339,15 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [activeSection, setActiveSection] = useState<SectionKey>("basic");
   const [tray, setTray] = useState<Partial<TraySettings>>({});
   const [captureDraft, setCapture] = useState<CapturePatch>({});
-  const capture = useMemo(() => mergeCapture(values.capture ?? DEFAULT_CAPTURE, captureDraft), [values.capture, captureDraft]);
+  const [savedRecording, setSavedRecording] = useState<CaptureSettings["recording"]>();
+  const capture = useMemo(() => mergeCapture(mergeCapture(values.capture ?? DEFAULT_CAPTURE, { recording: savedRecording }), captureDraft), [values.capture, savedRecording, captureDraft]);
+  // 录屏面板会直接写入偏好，打开设置时读取最新值。
+  useEffect(() => {
+    if (!open) return;
+    let active = true;
+    void window.host?.settings?.get?.().then(current => { if (active) setSavedRecording(current.capture?.recording); }).catch(() => {});
+    return () => { active = false; };
+  }, [open]);
   const [availableLangs, setAvailableLangs] = useState<string[]>(DEFAULT_LANGS);
   const [pwshAvailable, setPwshAvailable] = useState<boolean | null | "unknown">(null);
   const [pwshPath, setPwshPath] = useState<string>("");
@@ -2173,7 +2182,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
       }
       if (key === "capture") return {
         key,
-        title: t("capture:title"),
+        title: t("capture:settingsTitle"),
         description: t("capture:settings"),
         content: <CaptureSettingsSection focus={captureFocus} value={capture} onChange={patch => setCapture(prev => mergeCapture(prev, patch))} />,
       };
@@ -2709,6 +2718,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                 <HistoryCacheSection disabled={storageClearing || storagePurging} />
               </div>
             </section>
+              <RecordingStorage />
               <section className="settings-group" role="region" aria-label={t("capture:instanceHistory")}>
                 <CaptureRecords />
               </section>

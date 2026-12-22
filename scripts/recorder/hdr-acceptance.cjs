@@ -166,6 +166,7 @@ async function blocked(cwd) {
 /** 每个场景独占数据目录，失败不阻断后续场景。 */
 async function run() {
   const cases = {
+    preferences: ["--fixture", "--preferences"],
     recover: ["--fixture", "--recover-fixture"], slow: [], lock: ["--fixture", "--hdr", "--recheck", "--lock-start"],
     pauseStall: ["--fixture", "--stall", "--pause-stall"], retryStart: ["--fixture", "--retry-start"], diskQuery: ["--fixture", "--disk-query"],
     latePacket: ["--fixture", "--hdr", "--late-packet"],

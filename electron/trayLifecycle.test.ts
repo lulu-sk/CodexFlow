@@ -217,7 +217,7 @@ it("M06 I05 实际汇总入口拒绝迟到和伪造的页面，销毁时扣除�
 
 it("K02 K80 录屏快捷键禁用、恢复、旧回调、结束释放", () => {
   const calls = new Map<string, () => void>();
-  const scope = { recordingTray: { disabled: true }, stop: vi.fn(), pause: vi.fn(), reportConflicts: vi.fn(),
+  const scope = { shortcuts: { stop: "Alt+F8", pause: "Ctrl+Alt+F9" }, recordingTray: { disabled: true }, stop: vi.fn(), pause: vi.fn(), reportConflicts: vi.fn(),
     ipcMain: new EventEmitter(), screen: new EventEmitter(), powerMonitor: new EventEmitter(), control: vi.fn(), publishStatus: vi.fn(),
     globalShortcut: { register: (k: string, fn: () => void) => calls.set(k, fn), unregister: (k: string) => calls.delete(k), isRegistered: (k: string) => calls.has(k) } };
   const [bind, release] = new Function(...Object.keys(scope), "let keys=[],phase='recording',timer,tray;" +
@@ -226,7 +226,7 @@ it("K02 K80 录屏快捷键禁用、恢复、旧回调、结束释放", () => {
   scope.recordingTray.disabled = false; bind(); const stale = [...calls.values()]; expect(stale.length).toBe(2);
   scope.recordingTray.disabled = true; bind(); expect(calls.size).toBe(0);
   scope.recordingTray.disabled = false; bind(); bind(); stale.forEach(fn => fn());
-  calls.get("Ctrl+Alt+F9")!(); calls.get("Ctrl+Alt+F10")!();
+  calls.get("Ctrl+Alt+F9")!(); calls.get("Alt+F8")!();
   expect(scope.pause).toHaveBeenCalledOnce(); expect(scope.stop).toHaveBeenCalledOnce();
   release(); expect(calls.size).toBe(0);
 });
@@ -318,12 +318,12 @@ it("S07 仅正常持锁的正式实例每次启动都重新登记", async () => 
 
 it("R01 R02 段切换及窗口卸载后旧菜单不再发送命令", () => {
   const controller = {}, recordingTray = { current: controller, labels: {} };
-  const scope = { controller, recordingTray, stop: vi.fn(), pause: vi.fn(), restoreBar: vi.fn(), send: vi.fn(),
+  const scope = { shortcuts: { stop: "Alt+F8", pause: "Ctrl+Alt+F9" }, controller, recordingTray, stop: vi.fn(), pause: vi.fn(), restoreBar: vi.fn(), send: vi.fn(),
     devices: [{ pid: 42, birth: "sample", name: "sample" }] };
-  const run = new Function(...Object.keys(scope), "let phase='paused',warning='app',keys=['Ctrl+Alt+F9','Ctrl+Alt+F10'],gate={};" + nested("electron/recording/session.ts", ["menu"]) +
+  const run = new Function(...Object.keys(scope), "let phase='paused',warning='app',keys=['Ctrl+Alt+F9','Alt+F8'],gate={};" + nested("electron/recording/session.ts", ["menu"]) +
     ";return () => {const items=menu();gate={};return [items,menu()]}")(...Object.values(scope));
   const [old, live] = run();
-  expect(live.slice(0, 2).map((i: any) => [i.accelerator, i.registerAccelerator])).toEqual([["Ctrl+Alt+F10", false], ["Ctrl+Alt+F9", false]]);
+  expect(live.slice(0, 2).map((i: any) => [i.accelerator, i.registerAccelerator])).toEqual([["Alt+F8", false], ["Ctrl+Alt+F9", false]]);
   const fire = (items: any[]) => items.forEach(item => (item.submenu?.[0] ?? item).click());
   fire(old); fire(live); recordingTray.current = {}; fire(live);
   for (const fn of [scope.stop, scope.pause, scope.restoreBar, scope.send]) expect(fn).toHaveBeenCalledOnce();

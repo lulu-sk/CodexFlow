@@ -126,7 +126,7 @@ function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; lay
     for (const s of page.value.shapes) if (s.type === "image") s.bitmap.close();
     setPage({ index,value,selected:(value as Capture & { selected:boolean }).selected });
   }
-  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} liveDesktop={!page.index} selectedInitially={page.selected}
+  return <Editor key={page.index} initial={page.value} feedback={false} copyOnly={copyOnly} doubleClick={settings.doubleClick} liveDesktop={!page.index} recordAfterSelection={layout.record && !page.index} selectedInitially={page.selected}
     initialPointer={page.value === initial ? pointer : undefined} areas={areas}
     onBrowse={available ? browse : undefined} onCancel={() => bridge.finish()} onExport={state => finish(state)} onClearHistory={available && !page.index ? async () => {
       const {pending} = await bridge.clearHistory();

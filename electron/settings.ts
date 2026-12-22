@@ -3,6 +3,7 @@
 
 import { normalizeIdeOpenPrefs, type IdeOpenSettings } from "./editorPreferences";
 import { controlAutoAllow, type ControlAutoAllow } from "./aiControl/permissions";
+import { recordingPreferences } from "./recording/preferences";
 import { normalizeCapture, type CaptureSettings } from "./captureSettings";
 export type { BuiltinIdeId, IdeOpenSettings } from "./editorPreferences";
 import fs from 'node:fs';
@@ -639,6 +640,10 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   merged.aiControl = merged.confirmedStartupOptions.includes("aiControl") && raw.aiControl === true;
   merged.gitWorktree = normalizeGitWorktreeSettings((raw as any)?.gitWorktree);
   merged.capture = normalizeCapture(raw?.capture);
+  if (!raw?.capture?.recording) merged.capture.recording = recordingPreferences(undefined, name => {
+    try { return fs.readFileSync(path.join(app.getPath("userData"), name), "utf8").trim(); }
+    catch { return ""; }
+  });
   merged.ideOpen = normalizeIdeOpenPrefs(raw?.ideOpen);
 
   // 与旧字段保持双写兼容：codex provider 的 env/cmd 同步写回 legacy 字段

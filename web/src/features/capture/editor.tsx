@@ -46,6 +46,7 @@ type Props = {
   onConfirm: (value: Capture, blob?: Blob) => Promise<void>;
   onFeedback?: (value: Capture, blob: Blob, translated: boolean) => Promise<void>;
   selectedInitially?: boolean;
+  recordAfterSelection?: boolean;
   areas?: Rect[];
   onClearHistory?: () => Promise<void>;
   onBrowse?: (delta: number, state: State) => Promise<void>;
@@ -68,7 +69,7 @@ function selectionEdge(value: number, end: number, scale: number) {
 }
 
 /** 两个入口共用冻结图、撤销记录和成图路径。 */
-export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas, liveDesktop }: Props) {
+export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClick = DEFAULT_CAPTURE.doubleClick, onCancel, onConfirm, onFeedback, onPin, onBrowse, onClearHistory, onExport, selectedInitially, areas, liveDesktop, recordAfterSelection }: Props) {
   const { t } = useTranslation("capture");
   const [prefs] = useState(readMarkOptions);
   const [current, set] = useState<State>({ ...initial, selected: selectedInitially ?? feedback });
@@ -914,6 +915,13 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     }
     catch(e){setNotice(t(String(e).includes("bounds")?"rec.bounds":"rec.helper"));}
   }
+  // 快捷键只在首次框选结束后打开准备面板，返回编辑时不重复进入。
+  const pendingRecord = useRef(recordAfterSelection);
+  useEffect(() => {
+    if (!pendingRecord.current || !canRecord || moving) return;
+    pendingRecord.current = false;
+    void record();
+  }, [canRecord, moving]);
   // 选区贴顶时隐私条放到底部；整窗选区上下都占满，就留在顶部。
   const pillAtBottom = !!rect && rect.y < area.y + 110 && rect.y + rect.h < area.y + area.h - 70;
   const bar = rect && !moving ? floating ?? toolbarPos(rect,area) : null;
