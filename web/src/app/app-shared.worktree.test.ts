@@ -94,8 +94,17 @@ describe("app-shared（worktree 初始提示词编译）", () => {
       projectWinRoot: "X:\\workspace",
       projectWslRoot: "/mnt/x/workspace",
       terminalMode: "pwsh",
-      excludeImageChips: true,
+      providerId: "grok",
     })).toBe("`docs/task.md`\n\n请结合截图处理");
+  });
+
+  it("工作树首条消息保留原有技能顺序和行内位置", () => {
+    const chips = [{ fileName: "note.md", winPath: "note.md" } as any];
+    for (const providerId of ["claude", "antigravity", "grok", "gemini"] as const) {
+      const draft = providerId === "gemini" ? "/first 任务" : "/first /second 任务";
+      expect(compileWorktreePromptText({ providerId, chips, draft, terminalMode: "pwsh" })).toBe(draft + "\n\n`note.md`");
+      expect(compileWorktreePromptText({ providerId, chips, draft: "123 /first", terminalMode: "pwsh" })).toBe("`note.md`\n\n123 /first");
+    }
   });
 
   it("resolveGrokAttachmentPaths：按目标终端解析图片绝对路径并去重", () => {

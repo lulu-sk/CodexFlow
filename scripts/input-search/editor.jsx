@@ -8,14 +8,16 @@ import terminal from "@/locales/zh/terminal.json";
 import PathChipsInput from "@/components/ui/path-chips-input";
 import { setActiveFileIndexRoot } from "@/lib/atSearch";
 
-const state = {};
+const state = { submissions: [] };
 /** 命令仅记录到测试端，不投递给实际终端。 */
 function Editor({ root }) {
   const [draft, setDraft] = useState("");
   const [chips, setChips] = useState([]);
-  Object.assign(state, { draft, chips, setDraft, setChips });
+  const [provider, setProvider] = useState("codex");
+  Object.assign(state, { draft, chips, setDraft, setChips, provider, setProvider });
   return <PathChipsInput draft={draft} onDraftChange={setDraft} chips={chips} onChipsChange={setChips}
-    multiline stableLayout winRoot={root} providerId="codex" readPlan={() => "normal"}
+    multiline stableLayout winRoot={root} providerId={provider} readPlan={() => "normal"}
+    submitShortcut="enter" onSubmitShortcut={() => state.submissions.push(draft)}
     onSessionCommand={async command => { state.command = command; return true; }} />;
 }
 
@@ -105,5 +107,45 @@ window.verify = async root => {
     await new Promise(resolve => setTimeout(resolve, 100));
     if (!selected() || state.draft !== "@QG" || state.command || state.chips.length) failures.add("旧结果覆盖或误提交");
   }
-  return { failures: [...failures], timings };
+  // 第一次回车只补全，第二次回车才提交整份草稿。Gemini 不允许覆盖已有命令。
+  const skills = [];
+  for (const [provider, input, expected] of [
+    ["claude", "123 /sup", "123 /super-work "],
+    ["codex", "123 $ski", "123 $skill-demo "],
+    ["codex", "1223 $", "1223 $skill-demo "],
+    ["codex", "$sample-review $sup", "$sample-review $super-work "],
+    ["claude", "/sample-review /sup", "/sample-review /super-work "],
+    ["antigravity", "/sample-review /sup", "/sample-review /super-work "],
+    ["grok", "/sample-review /sup", "/sample-review /super-work "],
+    ["gemini", "123 /sup", "/super-work 123 "],
+    ["gemini", "/sample-review /sup", null],
+  ]) {
+    state.setProvider(provider);
+    state.command = "";
+    state.submissions = [];
+    await wait(() => state.provider === provider);
+    type(editor, input);
+    if (input === "1223 $") {
+      if (!await wait(() => document.querySelector('[role="option"][title^="$skill-demo"]'))) failures.add("Codex 空查询");
+      type(editor, input + "ski");
+    }
+    const target = expected?.includes("skill-demo") ? "$skill-demo" : provider === "codex" ? "$super-work" : "/super-work";
+    const ready = await wait(() => document.querySelector('[role="option"][aria-selected="true"]')?.title.startsWith(target));
+    /** 让输入框自行判断是确认候选还是发送。 */
+    const enter = () => editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true, cancelable: true }));
+    if (ready) enter();
+    const ok = ready && await wait(() => state.draft === (expected ?? input) && (!expected
+      ? document.querySelector('[role="status"]')?.textContent.includes("Gemini")
+      : !document.querySelector('[role="dialog"]') && editor.selectionStart === expected.length));
+    if (!ok || state.command || state.submissions.length) failures.add(provider + " 技能补全 " + input);
+    if (ok && expected) {
+      enter();
+      if (state.submissions.length !== 1 || state.submissions[0] !== expected) failures.add(provider + " 提交");
+    }
+    skills.push({ provider, input, draft: state.draft, notice: document.querySelector('[role="status"]')?.textContent, submits: state.submissions.length });
+    editor.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    type(editor, "");
+    await wait(() => !state.draft && !document.querySelector('[role="dialog"]'));
+  }
+  return { failures: [...failures], timings, skills };
 };

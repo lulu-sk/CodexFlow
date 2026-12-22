@@ -100,7 +100,7 @@
     "unavailable": "Requires an agent session",
     "busy": "Wait for the agent to become idle",
     "disabled": "Manual invocation disabled",
-    "conflict": "Resolve the existing slash command first",
+    "conflict": "Gemini recognizes only one leading command. Remove the existing command to switch skills.",
     "blocked": "Delivery unconfirmed. Check terminal input, authorization and agent status.",
     "sending": "Checking terminal…",
     "back": "Back",
