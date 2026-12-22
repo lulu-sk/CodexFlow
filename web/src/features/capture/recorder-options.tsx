@@ -240,7 +240,7 @@ export function RecorderOptions({
   function toggleInput() {
     if (input) {
       inputBeforeMute.current = { clicks: c.clicks, keys: c.keys };
-      set({ clicks: false, keys: false });
+      set({ clicks: false, keys: false, allKeys: false });
     } else set(inputBeforeMute.current);
   }
   /** 各快捷按钮共用弹层定位与切换逻辑。 */
@@ -383,8 +383,19 @@ export function RecorderOptions({
           title={t("barA.keys")}
           desc={t("barA.keyDesc")}
           on={c.keys}
-          onChange={(v) => set({ keys: v })}
+          onChange={(v) => set({ keys: v, allKeys: false })}
         />
+        {c.keys && c.editable && (
+          <Seg
+            className="mb-1 w-full"
+            value={!!c.allKeys}
+            onChange={(v) => set({ allKeys: v })}
+            options={[
+              { v: false, id: "shortcuts-only", label: t("barA.shortcutsOnly") },
+              { v: true, id: "all-keys", label: t("barA.allKeys") },
+            ]}
+          />
+        )}
         <Row
           id="cursor"
           icon={MousePointer2}
@@ -398,7 +409,7 @@ export function RecorderOptions({
             <Seg
               className="w-full"
               value={c.editable}
-              onChange={(v) => set({ editable: v })}
+              onChange={(v) => set({ editable: v, allKeys: v && c.allKeys })}
               options={[
                 { v: true, id: "editable", label: t("barA.editable") },
                 { v: false, id: "direct", label: t("barA.direct") },
@@ -406,7 +417,7 @@ export function RecorderOptions({
             />
             <div className="mt-2 flex gap-1.5 rounded-apple-sm bg-[#ff9f0a]/10 p-2 text-[11px] leading-4 text-[#ffcf80]">
               <AlertTriangle size={13} className="mt-px shrink-0" />
-              {t(c.editable ? "barA.editHint" : "barA.directHint")}
+              {t(c.allKeys ? "barA.allHint" : c.editable ? "barA.editHint" : "barA.directHint")}
             </div>
           </>
         )}

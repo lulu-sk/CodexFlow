@@ -62,6 +62,15 @@ bool typesText(const RAWKEYBOARD &key, bool shift, HKL layout) {
   wchar_t text[8];
   return ToUnicodeEx(key.VKey, key.MakeCode, state, text, 8, 4, layout) != 0;
 }
+// 系统控件能核对密码状态，网页和自绘界面无法识别。查询失败或超时按密码框处理。
+bool passwordField(HWND focus) {
+  wchar_t name[64]{};
+  if (!GetClassNameW(focus, name, 64)) return true;
+  if (!wcsstr(CharLowerW(name), L"edit")) return false;
+  DWORD_PTR mark = 0;
+  return (GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD) ||
+         !SendMessageTimeoutW(focus, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 10, &mark) || mark;
+}
 
 // 修饰键只从同一焦点下按顺序收到的原始按键推断，不能用出队时的状态补按键。
 struct ShortcutState {
@@ -73,8 +82,8 @@ struct ShortcutState {
   void observe(HWND next, DWORD now) {
     if (!next || next != focus) *this = { next, now };
   }
-  // 只放行带 Ctrl、Alt、Win 的组合和单独的 F1–F12、Esc。过滤先于写入事件和画面，打字内容不会留下记录。
-  std::wstring take(HANDLE source, const RAWKEYBOARD &key, DWORD stamp, DWORD now, HKL layout, bool typed) {
+  // 默认只放行带 Ctrl、Alt、Win 的组合和单独的 F1–F12、Esc。过滤先于写入事件和画面，打字内容不会留下记录。
+  std::wstring take(HANDLE source, const RAWKEYBOARD &key, DWORD stamp, DWORD now, HKL layout, bool typed, bool all = false) {
     if (device != source) *this = { focus, since, source };
     if (!source || key.MakeCode == 0xff || key.VKey == 0xff || !focus || now - stamp > 80 || LONG(stamp - since) <= 0) {
       ctrl = shift = alt = win = rightAlt = false;
@@ -89,16 +98,18 @@ struct ShortcutState {
       rightAlt = down && extended;
     }
     if (k == VK_LWIN || k == VK_RWIN) win = down;
-    const bool alone = (k >= VK_F1 && k <= VK_F12) || k == VK_ESCAPE;
+    const bool alone = all || (k >= VK_F1 && k <= VK_F12) || k == VK_ESCAPE;
     if (!down || (!alone && !ctrl && !alt && !win)) return {};
-    if (typed && alt && (ctrl || rightAlt)) return {};
+    if (!all && typed && alt && (ctrl || rightAlt)) return {};
     // Alt 加小键盘用来输入字符编码。关闭数字锁定时，小键盘发出不带扩展标记的方向键。
     const bool numpad = (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) ||
                         (!extended && ((k >= VK_PRIOR && k <= VK_DOWN) || k == VK_INSERT));
-    if (numpad && alt && !ctrl && !win) return {};
+    if (!all && numpad && alt && !ctrl && !win) return {};
     const auto name = keyName(k, layout);
     if (name.empty()) return {};
-    return std::wstring(win ? L"Win+" : L"") + (ctrl ? L"Ctrl+" : L"") + (alt ? L"Alt+" : L"") + (shift ? L"Shift+" : L"") + name;
+    const auto held = std::wstring(win ? L"Win+" : L"") + (ctrl ? L"Ctrl+" : L"") + (alt ? L"Alt+" : L"") + (shift ? L"Shift+" : L"");
+    // 单个字符表示鼠标提示，单独按下的字符前补分隔符以便区分。
+    return (held.empty() && name.size() == 1 ? L"+" : held) + name;
   }
 };
 
@@ -111,8 +122,8 @@ void recordHint(std::deque<Hint> &hints, const JsonArray &marks, bool editable, 
     pushHint(hints, h);
 }
 
-// 打字内容、录屏自身的快捷键、浮条、区域外操作和不确定的焦点均不产生事件。
-void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart> &parts, const JsonArray &marks, HWND bar, int64_t time, bool editable, bool clicks, bool keys, const std::set<std::wstring> &ownKeys) {
+// 录屏自身的快捷键、浮条、区域外操作和不确定的焦点均不产生事件，打字内容按所选范围过滤。
+void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart> &parts, const JsonArray &marks, HWND bar, int64_t time, bool editable, bool clicks, bool keys, bool allKeys, const std::set<std::wstring> &ownKeys) {
   static ShortcutState shortcut;
   shortcut.observe(keys && time >= 0 ? inputWindow(bar) : nullptr, GetTickCount());
   MSG msg;
@@ -155,7 +166,8 @@ void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart>
       // 控制台窗口可能查不到布局，使用本进程的布局。
       if (!layout) layout = GetKeyboardLayout(0);
       const auto &key = in.data.keyboard;
-      label = shortcut.take(in.header.hDevice, key, msg.time, GetTickCount(), layout, typesText(key, shortcut.shift, layout));
+      label = shortcut.take(in.header.hDevice, key, msg.time, GetTickCount(), layout, typesText(key, shortcut.shift, layout),
+                            allKeys && !passwordField(shortcut.focus));
       if (label.empty() || ownKeys.contains(label) || !keysVisible(shortcut.focus, parts, marks)) continue;
       p = {(area.left + area.right) / 2, area.bottom - 52};
     }

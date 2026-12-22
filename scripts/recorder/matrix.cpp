@@ -20,14 +20,14 @@ void checkKeys() {
   const auto layout = GetKeyboardLayout(0);
   DWORD clock = 10;
   // 在本线程查询实际焦点，使用与原始输入消息相同的按下、松开标记。
-  auto press = [&](HWND control, WORD value, USHORT flags = 0, DWORD late = 0, bool typed = false) {
+  auto press = [&](HWND control, WORD value, USHORT flags = 0, DWORD late = 0, bool typed = false, bool all = false) {
     SetFocus(control);
     assert(GetFocus() == control);
     clock += 100;
     state.observe(GetFocus(), clock - 1);
     key.VKey = value;
     key.Flags = flags;
-    return state.take(device, key, clock, clock + late, layout, typed);
+    return state.take(device, key, clock, clock + late, layout, typed, all && !passwordField(control));
   };
   const USHORT up = RI_KEY_BREAK, extended = RI_KEY_E0;
   // 打字和单独的编辑键不显示，密码框内外规则相同。
@@ -53,6 +53,16 @@ void checkKeys() {
   // Alt 加小键盘输入字符编码，独立方向键不受影响。
   assert(press(edit, VK_NUMPAD6).empty() && press(edit, VK_RIGHT).empty() && press(edit, VK_RIGHT, extended) == L"Alt+→");
   assert(press(edit, VK_MENU, up).empty() && press(edit, 'C').empty());
+  // 全部按键模式显示打字和编辑键，单个字符带前缀，系统密码框仍按默认规则处理。
+  auto typing = [&](HWND control, WORD value, USHORT flags = 0) { return press(control, value, flags, 0, true, true); };
+  assert(typing(edit, 'L') == L"+L" && typing(edit, VK_UP, extended) == L"+↑" && typing(edit, VK_RETURN) == L"Enter");
+  assert(typing(edit, VK_SHIFT).empty() && typing(edit, 'L') == L"Shift+L" && typing(edit, VK_SHIFT, up).empty());
+  assert(typing(password, 'L').empty() && typing(password, VK_RETURN).empty() && typing(password, VK_F1) == L"F1");
+  assert(typing(password, VK_CONTROL).empty() && typing(password, 'V') == L"Ctrl+V" && typing(password, VK_CONTROL, up).empty());
+  SendMessageW(edit, EM_SETPASSWORDCHAR, '*', 0);
+  assert(typing(edit, 'L').empty());
+  SendMessageW(edit, EM_SETPASSWORDCHAR, 0, 0);
+  assert(typing(host, 'L') == L"+L" && passwordField(nullptr));
   // 本机当前布局的真实查询结果。
   key.VKey = 'A';
   key.MakeCode = MapVirtualKeyExW('A', MAPVK_VK_TO_VSC, layout);
