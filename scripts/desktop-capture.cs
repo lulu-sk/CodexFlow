@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 internal static class DesktopCapture {
@@ -35,6 +36,9 @@ internal static class DesktopCapture {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int index);
+  [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr window, out uint key, out byte alpha, out uint flags);
+  [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible item);
   [DllImport("user32.dll")] static extern bool ClientToScreen(IntPtr window, ref Point point);
   [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr window, out Bounds rect);
   [DllImport("user32.dll")] static extern bool SetWindowPos(IntPtr window, IntPtr after, int x, int y, int w, int h, uint flags);
@@ -70,45 +74,116 @@ internal static class DesktopCapture {
   }
 
   // 固定四个整数，避免把任何窗口标题或进程信息带到渲染层。
-  static void WriteRect(BinaryWriter output, Rectangle rect) {
+  internal static void WriteRect(BinaryWriter output, Rectangle rect) {
     output.Write(rect.X);
     output.Write(rect.Y);
     output.Write(rect.Width);
     output.Write(rect.Height);
   }
 
+  struct Region {
+    public Rectangle Box;
+    public IntPtr Window;
+    public bool Uncertain;
+  }
+
+  // 分层窗口只有明确穿透或完全透明时才跳过，保留终端等半透明窗口。
+  static bool PassThrough(IntPtr window) {
+    int style = GetWindowLong(window, -20);
+    uint key, flags;
+    byte alpha;
+    return (style & 0x80000) != 0 && ((style & 0x20) != 0 ||
+      GetLayeredWindowAttributes(window, out key, out alpha, out flags) && (flags & 2) != 0 && alpha == 0);
+  }
+
+  // 优先取不含隐形缩放边框的可见范围，部分普通窗口没有合成器边界。
+  static Rectangle WindowBox(IntPtr window, Rectangle desktop, out bool uncertain) {
+    Bounds box;
+    int hidden;
+    uncertain = DwmGetWindowAttribute(window, 14, out hidden, 4) != 0;
+    if (!uncertain && hidden != 0) return Rectangle.Empty;
+    if (DwmGetWindowAttribute(window, 9, out box, 16) != 0 || box.Right <= box.Left || box.Bottom <= box.Top) {
+      uncertain = true;
+      if (!GetWindowRect(window, out box)) return Rectangle.Empty;
+    }
+    return Rectangle.Intersect(desktop, Rectangle.FromLTRB(box.Left, box.Top, box.Right, box.Bottom));
+  }
+
   // 只取可见且未最小化的窗口，保留从前到后的顺序。
-  static List<Rectangle> Regions(Rectangle desktop, IntPtr owner, out int front) {
-    var regions = new List<Rectangle>();
+  static List<Region> Regions(Rectangle desktop, IntPtr owner, IntPtr overlay, out int front) {
+    var regions = new List<Region>();
+    var kind = new System.Text.StringBuilder(64);
     int above = -1;
     EnumWindows(delegate(IntPtr window, IntPtr data) {
       if (window == owner) above = regions.Count;
-      Bounds box;
-      int hidden;
-      if (IsWindowVisible(window) && !IsIconic(window) &&
-          DwmGetWindowAttribute(window, 14, out hidden, 4) == 0 && hidden == 0 &&
-          DwmGetWindowAttribute(window, 9, out box, 16) == 0) {
-        var rect = Rectangle.Intersect(desktop, Rectangle.FromLTRB(box.Left, box.Top, box.Right, box.Bottom));
-        if (rect.Width > 8 && rect.Height > 8 && rect != desktop) {
-          // 保持顶层窗口遮挡顺序，同一窗口内先命中最小的可见控件。
-          var children = new List<Rectangle>();
-          EnumChildWindows(window, delegate(IntPtr child, IntPtr unused) {
-            Bounds item;
-            if (IsWindowVisible(child) && GetWindowRect(child, out item)) {
-              var part = Rectangle.Intersect(rect, Rectangle.FromLTRB(item.Left, item.Top, item.Right, item.Bottom));
-              if (part.Width > 8 && part.Height > 8 && part != rect) children.Add(part);
-            }
-            return children.Count < 256;
-          }, IntPtr.Zero);
-          children.Sort((a,b) => (a.Width*a.Height).CompareTo(b.Width*b.Height));
-          regions.AddRange(children);
-          regions.Add(rect);
-        }
+      if (window == overlay || !IsWindowVisible(window) || IsIconic(window) || PassThrough(window)) return true;
+      bool uncertain;
+      var rect = WindowBox(window, desktop, out uncertain);
+      if (rect.Width <= 8 || rect.Height <= 8) return true;
+      // 不能按桌面大小过滤，全屏应用也会铺满单屏桌面。
+      if (GetClassName(window, kind, kind.Capacity) > 0) {
+        string name = kind.ToString();
+        if (name == "Progman" || name == "WorkerW" || name == "SysShadow") return true;
       }
+      int start = regions.Count;
+      EnumChildWindows(window, delegate(IntPtr child, IntPtr unused) {
+        Bounds item;
+        if (IsWindowVisible(child) && GetWindowRect(child, out item)) {
+          var part = Rectangle.Intersect(rect, Rectangle.FromLTRB(item.Left, item.Top, item.Right, item.Bottom));
+          if (part.Width > 8 && part.Height > 8 && part != rect && !PassThrough(child)) regions.Add(new Region { Box = part });
+        }
+        return regions.Count-start < 256;
+      }, IntPtr.Zero);
+      regions.Sort(start, regions.Count-start, ByArea);
+      regions.Add(new Region { Box = rect, Window = window, Uncertain = uncertain || rect == desktop });
       return true;
     }, IntPtr.Zero);
     front = Math.Max(0, above);
     return regions;
+  }
+
+  // 同一窗口内先命中最小控件，顶层窗口始终紧随自己的控件。
+  static readonly IComparer<Region> ByArea = Comparer<Region>.Create((a,b) => (a.Box.Width*a.Box.Height).CompareTo(b.Box.Width*b.Box.Height));
+
+  // 从冻结时的窗口向下命中，避免辅助功能把置顶的截图层当成目标。只读取坐标。
+  static Rectangle ElementAt(Region target, Rectangle desktop, Point point) {
+    try {
+      SetThreadDpiAwarenessContext(new IntPtr(-4));
+      bool uncertain;
+      if (!IsWindowVisible(target.Window) || IsIconic(target.Window) || WindowBox(target.Window, desktop, out uncertain) != target.Box) return Rectangle.Empty;
+      var iid = typeof(Accessibility.IAccessible).GUID;
+      Accessibility.IAccessible item;
+      const uint Client = 0xfffffffc;
+      if (AccessibleObjectFromWindow(target.Window, Client, ref iid, out item) != 0) return Rectangle.Empty;
+      for (int depth = 0; item != null && depth < 12; depth++) {
+        object hit = item.accHitTest(point.X, point.Y);
+        if (hit is int) {
+          int x, y, w, h;
+          item.accLocation(out x, out y, out w, out h, hit);
+          var box = new Rectangle(x, y, w, h);
+          if (w > 8 && h > 8 && box.Contains(point) && target.Box.Contains(box)) return box;
+          break;
+        }
+        item = hit as Accessibility.IAccessible;
+      }
+    } catch (Exception) { /* 应用退出或不支持辅助功能时沿用窗口选区。 */ }
+    return Rectangle.Empty;
+  }
+
+  // 只询问最前面的窗口。无响应的应用最多占用一个后台任务，不拖住后续导出。
+  static Func<int,int,Rectangle> ElementFinder(List<Region> regions, Rectangle desktop, IntPtr owner) {
+    Task<Rectangle> pending = null;
+    return (x,y) => {
+      if (pending != null && !pending.IsCompleted) return Rectangle.Empty;
+      var point = new Point(desktop.X+x, desktop.Y+y);
+      foreach (var r in regions) {
+        if (r.Window == IntPtr.Zero || !r.Box.Contains(point)) continue;
+        if (r.Window == owner) break;
+        pending = Task.Run(() => ElementAt(r, desktop, point));
+        return pending.Wait(150) ? pending.Result : Rectangle.Empty;
+      }
+      return Rectangle.Empty;
+    };
   }
 
   // 桌面不含透明像素，用高字节记录连续同色像素数，边压缩边传输。
@@ -186,11 +261,12 @@ internal static class DesktopCapture {
       var area = SystemInformation.VirtualScreen;
       Screen[] screens = null;
       var owner = Rectangle.Empty;
-      var regions = new List<Rectangle>();
+      var window = IntPtr.Zero;
+      var regions = new List<Region>();
       System.Threading.Thread listing = null;
       int front = 0;
       if (args.Length == 2) {
-        var window = new IntPtr(long.Parse(args[0]));
+        window = new IntPtr(long.Parse(args[0]));
         var overlay = new IntPtr(long.Parse(args[1]));
         var pos = Point.Empty;
         Bounds bounds;
@@ -199,7 +275,7 @@ internal static class DesktopCapture {
         // 枚举窗口和显卡读回互不依赖，不能让枚举延迟桌面冻结。
         listing = new System.Threading.Thread(() => {
           SetThreadDpiAwarenessContext(new IntPtr(-4));
-          regions = Regions(area, window, out front);
+          regions = Regions(area, window, overlay, out front);
         });
         listing.Start();
         // 换屏时系统可能按新缩放再次改写窗口大小。正常预热命中时只读一次位置。
@@ -250,7 +326,13 @@ internal static class DesktopCapture {
             if (status == -1) b.Height = -b.Height;
             WriteRect(output, b);
           }
-          foreach (var rect in regions) WriteRect(output, rect);
+          foreach (var region in regions) {
+            var rect = region.Box;
+            // 负宽标记顶层窗口，负高标记仅可选取、不可据此移除隐私遮挡的范围。
+            if (region.Window != IntPtr.Zero) rect.Width = -rect.Width;
+            if (region.Uncertain) rect.Height = -rect.Height;
+            WriteRect(output, rect);
+          }
           output.Flush();
           if (streaming) {
             WriteDesktop(output, data, area.Width * area.Height);
@@ -272,7 +354,7 @@ internal static class DesktopCapture {
         DeleteDC(dc);
         ReleaseDC(IntPtr.Zero, screenDC);
       }
-      if (keep) DesktopHdr.Serve();
+      if (streaming) DesktopHdr.Serve(keep, ElementFinder(regions, area, window));
       return 0;
     } catch { return 1; }
   }

@@ -16,6 +16,7 @@ declare global {
       clearHistory(): Promise<{pending:boolean}>;
       live():Promise<void>;
       ready(): Promise<void>;
+      element?(point: {x:number;y:number}): Promise<Box | undefined>;
       hdr(request: HdrRequest): Promise<boolean>;
       finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number; rect?:Box }): Promise<void>;
       aperture(value?: Box): Promise<void>;
@@ -172,8 +173,13 @@ export async function showDesktop(root: Root) {
     function project(r: Box) {
       return intersect(full, { x: (r.x-area.x)*sx, y: (r.y-area.y)*sy, w: r.w*sx, h: r.h*sy });
     }
-    const windows = regions.map(r => project(windowRegion(r,displays)));
-    const occluders = windows.slice(0,front).filter((r): r is Box => !!r);
+    const windows = regions.map(r => {
+      const box=project(windowRegion(r,displays));
+      return box && r.window ? { ...box,window:true } : box;
+    });
+    // 子控件已在外框内。后备边界和全桌面窗口只用于选区，不能据此移除隐私遮挡。
+    const above = windows.slice(0,front);
+    const occluders = above.filter((r,i): r is Box => !!r && !!regions[i].window && !regions[i].uncertain);
     /** 将应用面板映射到实际桌面坐标。 */
     function panel(r: Box) {
       const dx = owner.w / layout.full.w, dy = owner.h / layout.full.h;
@@ -201,7 +207,7 @@ export async function showDesktop(root: Root) {
     });
     const {hdrMode,hdrFormat,hdrTone}=layout.settings;
     const shot = { bitmap, units, full, desktop: true, monitors, origin: area, hdr: {hdrMode,hdrFormat,hdrTone},
-      regions: [...occluders, ...(layout.regions ?? []).map(panel), ...windows.slice(front), ...monitors].filter((r): r is Box => !!r) };
+      regions: [...above, dialog, ...(layout.regions ?? []).map(panel), ...windows.slice(front), ...monitors].filter((r): r is Box => !!r) };
     root.render(<Desktop count={count} layout={layout} areas={areas} pointer={pointer && {x:(pointer.x-area.x)*sx,y:(pointer.y-area.y)*sy}}
       initial={{ shot, rect: full, shapes: [], ...readMarkOptions().effects,
       native: layout.settings.resolution === "native", privacy: defaultPrivacy("input", layout.settings) }} />);

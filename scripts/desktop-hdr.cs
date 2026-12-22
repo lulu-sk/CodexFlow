@@ -29,14 +29,19 @@ internal static class DesktopHdr {
     var b = screen.Bounds;
     return BeginHDR(screen.DeviceName,b.X,b.Y,b.Width,b.Height,b.X-area.X,b.Y-area.Y,area.Width,area.Height,tone);
   }
-  // 只在主通道发完 SDR 图后处理二进制命令，副通道只返回判断结果或已编码图片。
-  public static void Serve() {
+  // 画面传完后复用同一条控制管道，普通桌面只响应控件位置查询。
+  public static void Serve(bool hdr, Func<int,int,Rectangle> element) {
     using (var input = new BinaryReader(Console.OpenStandardInput()))
     using (var reply = new BinaryWriter(Console.OpenStandardError())) {
       for (;;) {
         int format = input.ReadInt32(), x = input.ReadInt32(), y = input.ReadInt32(), w = input.ReadInt32(), h = input.ReadInt32();
         int length = input.ReadInt32();
-        if (format < 0 || format > 3 || x < 0 || y < 0 || w <= 0 || h <= 0 || (long)w*h > 32000000 ||
+        if (format == -1 && x >= 0 && y >= 0 && w == 0 && h == 0 && length == 0) {
+          DesktopCapture.WriteRect(reply, element(x,y));
+          reply.Flush();
+          continue;
+        }
+        if (!hdr || format < 0 || format > 3 || x < 0 || y < 0 || w <= 0 || h <= 0 || (long)w*h > 32000000 ||
             (length != 0 && (format == 0 || length != w*h*4))) return;
         byte[] overlay = length == 0 ? null : input.ReadBytes(length);
         if (overlay != null && overlay.Length != length) return;

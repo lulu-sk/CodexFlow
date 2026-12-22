@@ -290,6 +290,18 @@ it("滚动只追加新增高度，重复帧和纯色区域不增长", () => {
   expect(scrollOffset(new Uint32Array(100),new Uint32Array(100))).toBe(0);
 });
 
+it("前景窗口截断遮挡链，当前屏与桌面仍可选，共边只命中右侧窗口", () => {
+  const win={...rect,window:true};
+  const screen={...full,w:400};
+  const behind={...screen,h:300,window:true};
+  const child={x:30,y:30,w:60,h:30};
+  const regions=[child,win,behind];
+  expect(hoverStack(regions,full,40,40,screen)).toEqual([child,win,screen,full]);
+  expect(hoverStack(regions,full,40,40,screen,true)).toEqual([win,screen,full]);
+  expect(hoverStack(regions,full,210,40,screen)).toEqual([behind,screen,full]);
+  expect(hoverStack([child,{...full,window:true},win],full,40,40)).toEqual([child,{...full,window:true}]);
+});
+
 it("滚轮逐层选择控件，选区按物理像素收放，锁定比例不越界", () => {
   const child={x:30,y:30,w:60,h:30};
   expect(hoverStack([child,child,{...child,x:36},rect],full,40,40)).toEqual([child,rect,full]);

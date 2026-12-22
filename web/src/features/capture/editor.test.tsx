@@ -199,7 +199,8 @@ it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入�
   const bytes = Uint8Array.of(1,2,3);
   const blob = Object.assign(new Blob(), { arrayBuffer: async () => bytes.buffer });
   vi.stubGlobal("desktopCapture", { ready:vi.fn(), finish, init: async () => ({
-    area:full, owner:full, regions:[], displays:[full], front:0, pixels:[], count:0,
+    // 无法确认的窗口及其子控件仍可选取，但不能据此移除终端的隐私遮挡。
+    area:full, owner:full, regions:[{...full,h:400},{...full,window:true,uncertain:true}], displays:[full], front:2, pixels:[], count:0,
     layout:{ full, units:[{ id:"terminal:0", group:"terminal", box:full }], settings, copyOnly:true,
       dialog:{ x:0, y:0, w:640, h:240 } },
   }) });
@@ -221,6 +222,7 @@ it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入�
   });
   try {
     await act(async () => showDesktop(root));
+    expect(host.querySelector("[data-capture-hints]")?.textContent).toContain("windowOnly");
     await press("q");
     await press("a");
     await press("q", { repeat:true });
@@ -331,6 +333,108 @@ it.each([
     act(() => root.unmount());
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
+  }
+});
+
+it("双屏混合缩放下，首次悬停、移回和直接单击都选中前方小窗，忽略后方迟到的结果", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  const host=document.createElement("div"), root=createRoot(host);
+  const area={x:0,y:0,w:3840,h:1080}, left={...area,w:1920,scaleFactor:1.25};
+  const win={x:2064,y:224,w:440,h:290,window:true}, back={x:1960,y:24,w:1510,h:1025,window:true};
+  const pointer={x:2251,y:355};
+  const canvas=Object.assign(document.createElement("canvas"),{id:"desktop-freeze",width:area.w,height:area.h});
+  document.body.append(canvas);
+  vi.stubGlobal("innerWidth",area.w/left.scaleFactor);
+  vi.stubGlobal("innerHeight",area.h/left.scaleFactor);
+  vi.stubGlobal("ImageData",class {});
+  vi.stubGlobal("createImageBitmap",async ()=>canvas);
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn(),
+    getImageData:()=>({data:[0,0,0,255]})} as unknown as CanvasRenderingContext2D);
+  let resolve!:(box:typeof back)=>void;
+  const element=vi.fn().mockResolvedValue(undefined).mockResolvedValueOnce(undefined).mockImplementationOnce(()=>new Promise(done=>{resolve=done;}));
+  vi.stubGlobal("desktopCapture",{ready:vi.fn(),element,init:async ()=>({area,owner:left,pointer,regions:[win,back],front:2,
+    displays:[left,{...left,x:1920,scaleFactor:1.5}],pixels:[],count:0,layout:{full:left,units:[],settings:DEFAULT_CAPTURE}})});
+  try {
+    await act(async ()=>showDesktop(root));
+    const surface=host.querySelector<HTMLElement>("[data-capture-surface]")!;
+    surface.setPointerCapture=vi.fn();
+    /** 传入截图层坐标，系统指针和窗口边界使用物理像素。 */
+    function send(type:string,x=pointer.x) {
+      act(()=>{surface.dispatchEvent(new PointerEvent(type,{bubbles:true,clientX:Math.round(x/left.scaleFactor),clientY:pointer.y/left.scaleFactor,pointerId:1}));});
+    }
+    const expected=/^2064, 224 · +440 × 290 px$/;
+    expect(surface.nextElementSibling?.textContent).toMatch(expected);
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(125);});
+    expect(element).toHaveBeenCalledWith(pointer);
+    send("pointermove",2900);
+    expect(surface.nextElementSibling?.textContent).toContain("1510 × 1025");
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(125);});
+    send("pointermove");
+    await act(async ()=>{resolve({...back,x:2200,y:300,w:750,h:150});});
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(350);});
+    expect(surface.nextElementSibling?.textContent).toMatch(expected);
+    send("pointerdown");
+    send("pointerup");
+    expect(surface.nextElementSibling?.textContent).toMatch(expected);
+  } finally {
+    act(()=>root.unmount());canvas.remove();vi.restoreAllMocks();vi.unstubAllGlobals();vi.useRealTimers();
+  }
+});
+
+it("非全屏终端优先整窗，停稳后细分，滚轮、Tab 和手动拖选优先于异步结果", async () => {
+  vi.useFakeTimers();
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const host=document.createElement("div"), root=createRoot(host);
+  const full={x:0,y:0,w:800,h:600}, win={x:50,y:60,w:500,h:400,window:true};
+  const client={x:50,y:100,w:500,h:360};
+  const bitmap=Object.assign(document.createElement("canvas"),{width:1200,height:900,close:vi.fn()});
+  const button={x:150,y:165,w:120,h:60};
+  const element=vi.fn().mockResolvedValue(button);
+  vi.stubGlobal("desktopCapture",{element});
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue({clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn(),
+    getImageData:()=>({data:[0,0,0,255]})} as unknown as CanvasRenderingContext2D);
+  try {
+    act(()=>root.render(<Editor initial={{shot:{bitmap,full,regions:[client,win],units:[],desktop:true},rect:full,
+      privacy:defaultPrivacy("input",DEFAULT_CAPTURE),shapes:[],native:true,shadow:false,rounded:false}}
+      liveDesktop initialPointer={{x:110,y:120}} feedback={false} onCancel={vi.fn()} onConfirm={vi.fn()} onPin={vi.fn()}/>));
+    const surface=host.querySelector<HTMLElement>("[data-capture-surface]")!;
+    surface.setPointerCapture=vi.fn();
+    /** 同一位置依次模拟轻微移动、单击和拖框。 */
+    function pointer(type:string,clientX=110,clientY=120) {
+      act(()=>{surface.dispatchEvent(new PointerEvent(type,{bubbles:true,clientX,clientY,pointerId:1}));});
+    }
+    /** 悬停和确认都显示原始物理像素尺寸。 */
+    function size() { return surface.nextElementSibling?.textContent; }
+    /** 按键由编辑器的全局监听器接收。 */
+    function tab() { act(()=>{window.dispatchEvent(new KeyboardEvent("keydown",{key:"Tab"}));}); }
+    expect(size()).toContain("750 × 600");
+    for (let x=100;x<=110;x++) pointer("pointermove",x);
+    expect(element).not.toHaveBeenCalled();
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(125);});
+    expect(element).toHaveBeenCalledOnce();
+    expect(element).toHaveBeenCalledWith({x:165,y:180});
+    expect(size()).toContain("120 × 60");
+    act(()=>{surface.dispatchEvent(new WheelEvent("wheel",{bubbles:true,deltaY:-1,clientX:110,clientY:120}));});
+    pointer("pointermove",111);
+    expect(size()).toContain("750 × 540");
+    tab();
+    pointer("pointermove",140);
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(250);});
+    expect(element).toHaveBeenCalledOnce();
+    expect(size()).toContain("750 × 600");
+    let finish!:(box:typeof button)=>void;
+    element.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve;}));
+    tab();
+    await act(async ()=>{await vi.advanceTimersByTimeAsync(125);});
+    pointer("pointerdown",140);
+    pointer("pointermove",340,320);
+    await act(async ()=>{finish(button);});
+    expect(size()).toContain("300 × 300");
+    pointer("pointerup",340,320);
+    expect(size()).toContain("300 × 300");
+  } finally {
+    act(()=>root.unmount());vi.restoreAllMocks();vi.unstubAllGlobals();vi.useRealTimers();
   }
 });
 

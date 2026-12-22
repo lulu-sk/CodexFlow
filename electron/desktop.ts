@@ -5,7 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 import { DEFAULT_CAPTURE, groups, hdrOptions, type CaptureSettings } from "./captureSettings";
-import { checkHdr, hdrSession, type SaveHdr } from "./desktopHdr";
+import { checkHdr, desktopSession, type SaveHdr } from "./desktopHdr";
 import { PIN_MARGIN, pinAnchor, pixelBox } from "./captureGeometry";
 
 export type Box = { x: number; y: number; w: number; h: number };
@@ -19,7 +19,7 @@ export type DesktopLayout = {
   units: Array<{ id: string; box: Box; group: import("./captureSettings").Group; blank?: boolean }>;
   settings: CaptureSettings;
 };
-export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number; hdr?: boolean; hdrFailed?: boolean })[]; regions: Box[]; pixels: Uint8Array; pointer?: Electron.Point };
+export type DesktopFrame = { area: Box; owner: Box; front: number; displays: (Box & { scaleFactor?: number; hdr?: boolean; hdrFailed?: boolean })[]; regions: (Box & { window?: boolean; uncertain?: boolean })[]; pixels: Uint8Array; pointer?: Electron.Point };
 export type DesktopResult = { png: Uint8Array; pin: boolean; feedback?: DesktopLayout["units"]; bounds?: Box; original?: Uint8Array } | null;
 let historySettings = DEFAULT_CAPTURE;
 let store: CaptureHistory | undefined;
@@ -133,7 +133,10 @@ function parseFrame(stdout: Buffer, total: number): DesktopFrame {
     if (b.h<0) return {...b,h:-b.h,hdrFailed:true};
     return b;
   });
-  const regions = Array.from({ length: count }, (_, i) => box(offset + i * 16));
+  const regions = Array.from({ length: count }, (_, i) => {
+    const b=box(offset + i * 16);
+    return b.w<0 ? { ...b,w:-b.w,h:Math.abs(b.h),window:true,uncertain:b.h<0 } : b;
+  });
   return { area, owner: box(16), front, displays, regions, pixels: stdout.subarray(offset + count * 16) };
 }
 
@@ -615,8 +618,9 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
     const frame = stream ? await streamDesktop(stream,win,chunks) : windows ? await grab(args) : await portable(owner,win);
     const { area } = frame;
     const monitors=frame.displays.filter(d=>d.hdr);
-    const hdr=stream && monitors.length ? hdrSession(stream,monitors,area) : undefined;
-    let savingHdr=false;
+    const session=stream && desktopSession(stream,monitors,area);
+    const hdr=monitors.length ? session?.hdr : undefined;
+    let savingHdr=false, finding=false;
     // 全屏窗口只有一个缩放比例，记录各物理屏的比例供选区导出时使用。
     if (windows) for (const display of frame.displays) {
       const center = { x: display.x + Math.floor(display.w / 2), y: display.y + Math.floor(display.h / 2) };
@@ -635,6 +639,10 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
       if (win.isDestroyed() || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
       switch (name) {
         case "live": historyShown=false;return;
+        case "element":
+          if (!session || historyShown || crop || savingHdr || finding) return;
+          finding=true;
+          try { return await session.element(value); } finally { finding=false; }
         case "hdr": {
           if (!hdr || historyShown || crop || savingHdr) throw Error("hdr");
           if (value?.format===undefined) return hdr(value);
