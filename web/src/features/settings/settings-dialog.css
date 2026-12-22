@@ -1,7 +1,8 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 
 /* 设置独享尺寸与层级，避免改变其他对话框的共用控件。 */
-.cf-settings {
+.cf-panel.cf-settings {
+  overflow: hidden;
   height: min(82vh, 800px);
   min-height: min(650px, calc(100vh - 3rem));
 }
@@ -51,6 +52,8 @@
 .cf-settings footer { background: var(--cf-panel-side); }
 
 .cf-settings .settings-scroll {
+  /* 让绝对定位的无障碍标题随内容滚动，不撑高外层弹窗。 */
+  position: relative;
   padding: 0 24px 16px;
   overflow-wrap: anywhere;
   container-type: inline-size;
