@@ -11,6 +11,7 @@ import { activateWindowPreservingState } from './windowActivation';
 import { setHistoryReconcilerActiveTaskCount } from './historyReconciler';
 
 type BadgePayload = {
+  tasks?: unknown;
   count?: number;
   errorCount?: number;
   hasError?: boolean;
@@ -20,6 +21,7 @@ type BadgePayload = {
 };
 
 type CompletionPayload = {
+  turn?: number;
   tabId: string;
   tabName?: string;
   projectName?: string;
@@ -414,7 +416,8 @@ function shouldMuteSystemNotificationSound(): boolean {
 }
 
 type NotificationOptions = {
-  terminalWindow?: (tabId: string) => BrowserWindow | null;
+  tasks?: (event: Electron.IpcMainEvent, value: unknown, refresh: (counts: ReturnType<typeof import("./trayTasks").taskCounts>) => void) => ReturnType<typeof import("./trayTasks").taskCounts> | null;
+  terminalWindow?: (tabId: string, turn?: number) => BrowserWindow | null;
   appUserModelId?: string;
   protocolScheme?: string;
   profileId?: string;
@@ -499,6 +502,16 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
     updateBadge(errors, completed, running);
   };
   const onSetBadge = (_event: Electron.IpcMainEvent, payload: BadgePayload) => {
+    const aggregate = options?.tasks?.(_event, payload?.tasks, next => {
+      setHistoryReconcilerActiveTaskCount(next.runningCount);
+      updateBadge(next.errorCount, next.completedCount, next.runningCount);
+    });
+    if (aggregate === null) return;
+    if (aggregate) {
+      setHistoryReconcilerActiveTaskCount(aggregate.runningCount);
+      updateBadge(aggregate.errorCount, aggregate.completedCount, aggregate.runningCount);
+      return;
+    }
     const errorCount = payload?.hasError ? Math.max(1, coerceCount(payload?.errorCount)) : coerceCount(payload?.errorCount);
     const completedCount = coerceCount(typeof payload?.completedCount === 'number' ? payload.completedCount : payload?.count);
     const runningCount = payload?.hasRunningTask ? Math.max(1, coerceCount(payload?.runningCount)) : coerceCount(payload?.runningCount);
@@ -542,6 +555,7 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
         try {
           const u = new URL(`${scheme}://focus-tab`);
           u.searchParams.set('tabId', String(payload.tabId));
+          if (Number.isSafeInteger(payload.turn)) u.searchParams.set('turn', String(payload.turn));
           if (profileId) u.searchParams.set('profile', profileId);
           return u.toString();
         } catch {
@@ -599,7 +613,7 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
       if (!activated) {
         activated = true;
         logNotification(`notification focus source=${source} tabId=${payload.tabId}`);
-        const win = options?.terminalWindow?.(payload.tabId) ?? getWindow();
+        const win = options?.terminalWindow ? options.terminalWindow(payload.tabId, payload.turn) : getWindow();
         if (win) {
           try {
             const activation = activateWindowPreservingState(win);

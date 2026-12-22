@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canHintCodex } from "./codex";
 import { describe, expect, it, vi } from "vitest";
+import { SessionOwnership } from "../sessionOwnership";
 import { ControlBridge } from "./bridge";
 import { parseControl, type ControlOffer, type ControlResult, type Delivery } from "./protocol";
 import { controlHint, withControlHint } from "./hint";
@@ -44,6 +45,30 @@ async function setupAgents(provider = "codex", claudeHook = true) {
 }
 
 describe("跨终端联动", () => {
+  it("I05 主进程核实换轮后，旧回执不释放空闲消息，新轮完成只投递一次", async () => {
+    const { bridge, deliveries, a } = await setupAgents();
+    try {
+      const ledger = new SessionOwnership(vi.fn(), undefined, (id, previous, next) => bridge.replaceTurn(id, previous, next));
+      const first = Date.now() - 500, second = first + 100;
+      ledger.open("b", "b", "codex", ["/sample"], 2, "session");
+      ledger.action(2, "b", "start", first, undefined, "first");
+      bridge.signal("b", { state: "working", startedAt: first });
+      bridge.signal("b", { state: "input", startedAt: first, kind: "question", prompt: "旧题" });
+      expect(await send(a, "send", '{"tabId":"b","text":"等空闲","timing":"idle"}')).toMatchObject({ state: "queued" });
+      ledger.releaseWindow(2);
+      ledger.notify({ providerId: "codex", tabId: "b", threadId: "session", notificationKind: "started", turnId: "next",
+        timestamp: new Date(second).toISOString(), cwd: "/sample" });
+      ledger.action(3, "b", "attach", 0);
+      bridge.signal("b", { state: "done", startedAt: first });
+      expect(bridge.sessionInfo("b")?.startedAt).toBe(second);
+      expect(deliveries).toHaveLength(0);
+      bridge.signal("b", { state: "done", startedAt: second });
+      bridge.signal("b", { state: "done", startedAt: second });
+      expect(deliveries.map(item => item.text)).toEqual(["等空闲"]);
+      expect(bridge.sessionInfo("b")?.startedAt).toBeUndefined();
+    } finally { bridge.stop(); }
+  });
+
   it("窗口只收到已接入的终端编号，关闭再开启不恢复旧连接", async () => {
     const changed = vi.fn();
     const bridge = new ControlBridge(id => id !== "gone", vi.fn(), changed);

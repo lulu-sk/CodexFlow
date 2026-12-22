@@ -16,6 +16,7 @@ import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-tur
 import { parseTerminalProgramStatus, type TerminalProgramStatus } from "./terminal-program-status";
 import { codexInput, geminiInput, controlAttentionKind } from "./ai-control-input";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
+import { codexIdleEvent, codexPrior, taskStep } from "../../../electron/trayState";
 import { isTabOwnedByWindow } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab } from "../features/history/session-binding";
@@ -35,7 +36,7 @@ const RUNTIME_NAMES = new Set([
   "buildWorktreePromptForProvider", "startProviderInstanceInProject",
   "clearAgentTurnReconnecting", "resumeAgentTurnTimer", "restoreFailedAgentTurnToReconnecting", "restoreFailedAgentTurnToWorking",
   "renderAgentTurnStatusBar", "resolveAgentTurnStatusText", "renderAgentTimerMenu", "setAgentTurnTimerPaused",
-  "resolveAgentTurnElapsedMs", "formatElapsedClock", "signalControlTurn",
+  "resolveAgentTurnElapsedMs", "formatElapsedClock", "signalControlTurn", "resumeOwnedTurn",
   "interruptAgentTurnTimer", "failAgentTurnTimer", "acknowledgeAgentTurnFailure",
   "rememberHandledCodexError", "resolveCodexReplayDecision", "settleCodexIdleWithoutFinalError",
   "shouldTrustCodexIdleScreenForCurrentTurn", "scheduleCodexPendingFinalIdleScreenCheck", "shouldTrustCodexRuntimeStatus",
@@ -46,7 +47,7 @@ const RUNTIME_NAMES = new Set([
   "checkCodexTurnCompletions", "completeAgentTurnTimer", "handleAgentCompletion", "isDuplicateCompletion", "recordCompletionSnapshot",
   "resolveExternalTabId", "stageHistoryTurnCandidate", "handleExternalAgentCompletion",
   "bindHistorySessionIdToTab", "clearHistoryBindingRetry",
-  "resolveHistoryTabLookupContext", "collectHistorySessionIdsBoundToOtherTabs", "resolveHistoryBindingForTab", "bindPendingHistoryFromIndexItems", "openHistoryForTab",
+  "ownedTabContext", "sendTrayEvent", "resolveHistoryTabLookupContext", "collectHistorySessionIdsBoundToOtherTabs", "resolveHistoryBindingForTab", "bindPendingHistoryFromIndexItems", "openHistoryForTab",
   "armPendingOscCompletion", "clearPendingOscCompletion",
   "handleAgentAttention",
   "processPtyNotificationChunk", "processCodexProgramStatus", "captureControlInput",
@@ -98,7 +99,7 @@ describe("外部开始钩子实际调用链", () => {
     const promptSource = { chips: [{ winPath: "screen.png", fileName: "screen.png" }], draft: "检查截图" };
     expect(await ctx.runtime.startProviderInstanceInProject({ ...args, promptSource })).toMatchObject({ ok: true });
     const prompt = "`screen.png`" + (terminal === "cmd" ? "  " : "\n\n") + "检查截图";
-    expect(turn).toHaveBeenCalledWith("pty", "start", ctx.timers.current.tab.startedAt, prompt);
+    expect(turn).toHaveBeenCalledWith("pty", "start", ctx.timers.current.tab.startedAt, prompt, undefined);
     expect(turn).toHaveBeenCalledTimes(1);
   });
 
@@ -1244,6 +1245,7 @@ function createRuntime(providerId = "codex") {
     ...classifier, ...replay, ...settings, ...completion, isCodexHistoryBrowsingScreen, resolveAgentCompletionTab, inspectClaudeTurnState, inspectClaudeProgramStatus,
     claudeTurnProbeByTabRef: claudeProbes, claudeCompletionCandidateByTabRef: claudeCandidates,
     claudeFreshOutputByTabRef: claudeFreshOutput,
+    trayTurns: { current: {} as Record<string, number> }, codexIdleEvent, codexPrior, taskStep, syncTaskbarBadge: vi.fn(),
     window: browserTimers, useCallback: (fn: unknown) => fn, MAX_AGENT_TURN_HISTORY: 30,
     codexErrorScanByTabRef: scans, codexHandledErrorKeysByPtyRef: handled,
     codexErrorHandlingPrefsRef: prefs, agentTurnTimerByTabRef: timers,
@@ -2135,4 +2137,128 @@ describe("Codex 报错处理实际调用链", () => {
     await pending;
     expect(ctx.timers.current.tab.status).toBe("working");
   });
+});
+
+it.each(["换轮", "移窗"])("TRAY-06 完成回执晚于%s时不把旧正文发给新目标", async reason => {
+  const ctx = createRuntime();
+  let resolve!: (ok: boolean) => void;
+  const turn = () => new Promise<boolean>(done => { resolve = done; });
+  Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+  const result = ctx.runtime.handleAgentCompletion("tab", "完成", "external");
+  if (reason === "换轮") ctx.timers.current.tab.startedAt++;
+  else ctx.tabs.current.project = [];
+  resolve(true); await result;
+  expect(ctx.notify).not.toHaveBeenCalled(); expect(ctx.bindings.applyPending).not.toHaveBeenCalled();
+});
+it.each(["claude", "gemini", "antigravity", "grok", "codex"])("I05 W01–05 %s 项目尚未就绪时交接消息仍按终端归属处理", providerId => {
+  const { runtime, bindings, timers } = createRuntime(providerId);
+  bindings.projectsRef.current = [];
+  const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });
+  const startedAt = timers.current.tab.startedAt;
+  const event = { tabId: "tab", providerId, ptyId: "pty", startedAt, timestamp: new Date().toISOString() };
+  runtime.handleExternalAgentCompletion({ ...event, restore: true, finishedAt: Date.now(), outcome: "done",
+    tray: { timerHidden: true, turn: startedAt, elapsedMs: 80, state: "idle" } });
+  expect(timers.current.tab).toMatchObject({ status: "done", elapsedMs: 80, timerHidden: true });
+  runtime.handleExternalAgentCompletion({ ...event, notificationKind: "attention", preview: "permission_prompt" });
+  expect(turn).toHaveBeenCalledWith("pty", "tray", startedAt, "notice");
+  bindings.syncTaskbarBadge.mockClear();
+  runtime.handleExternalAgentCompletion({ ...event, notificationKind: "interrupted" });
+  expect(turn).toHaveBeenCalledWith("pty", "tray", startedAt, "boundary");
+});
+it("W01 手动秒表不清除可靠等待", () => {
+  const { runtime, bindings, timers } = createRuntime(); delete timers.current.tab;
+  const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });
+  runtime.sendTrayEvent("tab", "approval"); runtime.startAgentTurnTimer("tab", { manual: true });
+  runtime.sendTrayEvent("tab", "view");
+  runtime.cancelAgentTurnTimer("tab", "context-menu"); runtime.sendTrayEvent("tab", "view");
+  expect(turn.mock.calls).toEqual(["approval", "view", "view"].map(event => ["pty", "tray", 0, event]));
+});
+
+it.each(["后台", "前台", "另一标签"])("I05 %s 收到交接时的完成回执，按可见性恢复未读", mode => {
+  const { runtime, bindings, timers, setForeground } = createRuntime();
+  const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });
+  const startedAt = timers.current.tab.startedAt;
+  setForeground(mode !== "后台"); if (mode === "另一标签") bindings.activeTabIdRef.current = "other";
+  runtime.handleExternalAgentCompletion({ tabId: "tab", ptyId: "pty", providerId: "codex", restore: true, startedAt,
+    finishedAt: startedAt + 100, outcome: "done", tray: { unread: 1, running: false, state: "completed", turn: startedAt } });
+  expect(timers.current.tab.elapsedMs).toBe(100);
+  if (mode === "前台") expect(bindings.clearPendingForTab).toHaveBeenCalledWith("tab");
+  else expect(bindings.applyPending).toHaveBeenCalledWith({ tab: 1 });
+  expect(turn).toHaveBeenCalledTimes(Number(mode === "前台"));
+});
+
+it("I05 完成认领晚于移回同一标签时，恢复的未读不重复增加", async () => {
+  const { runtime, bindings, timers, notify } = createRuntime();
+  let resolve!: (ok: boolean) => void;
+  const turn = (_id: string, op: string) => op === "finish" ? new Promise<boolean>(done => { resolve = done; }) : Promise.resolve(true);
+  Object.assign(bindings.window.host, { notifications: { turn } });
+  const startedAt = timers.current.tab.startedAt;
+  const result = runtime.handleAgentCompletion("tab", "完成", "external");
+  runtime.handleExternalAgentCompletion({ tabId: "tab", ptyId: "pty", providerId: "codex", restore: true, startedAt,
+    finishedAt: startedAt + 100, outcome: "done", tray: { turn: startedAt, unread: 1, state: "done" } });
+  resolve(true); await result;
+  expect(bindings.applyPending).toHaveBeenCalledOnce(); expect(notify).not.toHaveBeenCalled();
+});
+it("W01 旧结束时间不覆盖新手动秒表上的审批", () => {
+  const { runtime, bindings, timers } = createRuntime();
+  Object.assign(bindings.window.host, { notifications: { turn: vi.fn(async () => true) } });
+  const startedAt = timers.current.tab.startedAt;
+  runtime.handleExternalAgentCompletion({ tabId: "tab", ptyId: "pty", providerId: "codex", restore: true, startedAt,
+    finishedAt: startedAt + 100, outcome: "done", tray: { turn: startedAt, clock: startedAt + 200, manual: true, running: true, state: "approval" } });
+  expect(timers.current.tab).toMatchObject({ manual: true, startedAt: startedAt + 200 });
+  expect(bindings.trayTurns.current.tab).toBe(startedAt);
+});
+it("W03 已结束计时器之后的新提醒收到普通完成时清除，不重复认领", async () => {
+  const { runtime, bindings } = createRuntime("gemini");
+  const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });
+  runtime.completeAgentTurnTimer("tab"); runtime.sendTrayEvent("tab", "notice");
+  expect(turn).toHaveBeenLastCalledWith("pty", "tray", expect.any(Number), "notice");
+  await runtime.handleAgentCompletion("tab", "新的正文", "external");
+  expect(turn).toHaveBeenLastCalledWith("pty", "tray", expect.any(Number), "boundary");
+  expect(turn).not.toHaveBeenCalledWith("pty", "finish", expect.anything(), expect.anything());
+});
+it.each([true, false])("W01 误判失败后通知主进程恢复原轮次，重连=%s", reconnect => {
+  const { runtime, bindings, timers } = createRuntime();
+  const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });
+  const startedAt = timers.current.tab.startedAt;
+  runtime.failAgentTurnTimer("tab", { matchedText: "error" });
+  if (reconnect) runtime.restoreFailedAgentTurnToReconnecting("tab", { matchedText: "retry" }, "test");
+  else runtime.restoreFailedAgentTurnToWorking("tab", "test");
+  expect(turn).toHaveBeenLastCalledWith("pty", "resume", startedAt);
+});
+
+it.each(["approval", "question", "running"])("T01 I05 接入 %s 后首条空闲信号中断原轮", state => {
+  const { runtime, bindings, timers } = createRuntime();
+  const turn = vi.fn(async () => true), startedAt = Date.now() - 500;
+  Object.assign(bindings.window.host, { notifications: { turn } });
+  runtime.handleExternalAgentCompletion({ tabId: "tab", ptyId: "pty", providerId: "codex", restore: true, startedAt,
+    tray: { turn: startedAt, running: true, state } });
+  runtime.processCodexProgramStatus("tab", "app=codex:state=idle");
+  expect(timers.current.tab.status).toBe("interrupted");
+  expect(turn).toHaveBeenCalledWith("pty", "cancel", startedAt, "interrupted");
+});
+
+it("I05 只发完成钩子的 Codex 移窗后仍能结算短回复", async () => {
+  const { runtime, bindings, timers, setForeground } = createRuntime();
+  const turn = vi.fn(async () => true), startedAt = timers.current.tab.startedAt;
+  Object.assign(bindings.window.host, { notifications: { turn } });
+  setForeground(false);
+  const source = { tabId: "tab", ptyId: "pty", providerId: "codex", startedAt };
+  runtime.handleExternalAgentCompletion({ ...source, restore: true, tray: { turn: startedAt, running: true, state: "running" } });
+  runtime.handleExternalAgentCompletion({ ...source, timestamp: new Date().toISOString(), preview: "已完成" });
+  expect(timers.current.tab.status).toBe("done");
+  expect(turn).toHaveBeenCalledWith("pty", "finish", startedAt, "unread");
+  await Promise.resolve();
+});
+
+it.each(["idle", "error", "done"])("W01 接入后的 %s 清除普通提醒，不中断独立秒表", state => {
+  const { runtime, bindings, timers, setForeground } = createRuntime();
+  const turn = vi.fn(async () => true);
+  Object.assign(bindings.window.host, { notifications: { turn } });
+  setForeground(false);
+  runtime.handleExternalAgentCompletion({ tabId: "tab", ptyId: "pty", providerId: "codex", restore: true,
+    tray: { turn: 0, manual: true, clock: Date.now() - 500, running: true, state: "notice" } });
+  runtime.processCodexProgramStatus("tab", "app=codex:state=" + state);
+  expect(turn).toHaveBeenCalledWith("pty", "tray", 0, "boundary");
+  expect(timers.current.tab).toMatchObject({ manual: true, status: "working" });
 });

@@ -16,6 +16,22 @@ function fixture(providerId = "gemini") {
   return { ledger, send, event, row, read, now };
 }
 
+it("I05 迁出再移回同一轮，晚到的旧窗口不能覆盖未读与审批", () => {
+  const { ledger, send, now } = fixture("codex");
+  ledger.action(1, "one", "start", now, "test");
+  const row = { tab: "a", turn: now, provider: "codex", session: "old", project: "sample", name: "tab",
+    at: now, unread: 1, state: "approval" as const, running: true };
+  ledger.action(1, "one", "tray", now, "approval"); ledger.action(1, "one", "tray", now, "unread");
+  ledger.rememberTray(1, new Map([["a", row]]));
+  ledger.action(1, "one", "release", 0);
+  ledger.action(3, "one", "attach", 0);
+  expect(send).toHaveBeenLastCalledWith(3, expect.objectContaining({ tray: expect.objectContaining({ ...row, at: expect.any(Number) }) }));
+  ledger.rememberTray(1, new Map([["a", { ...row, state: "idle", unread: 0 }]]));
+  ledger.releaseWindow(3);
+  ledger.action(1, "one", "attach", 0);
+  expect(send).toHaveBeenLastCalledWith(1, expect.objectContaining({ tray: expect.objectContaining({ ...row, at: expect.any(Number) }) }));
+});
+
 for (const provider of ["codex", "claude", "gemini", "grok", "antigravity"]) {
   it(provider + " 两窗口相同输入，关闭其中一个也不能认领另一方的历史或完成", async () => {
     const { ledger, send, event, row, read, now } = fixture(provider);
@@ -131,4 +147,103 @@ it("两个历史同文、子任务、跨项目和过期输入均不能绑定", a
   await ledger.observe([row], async () => ({ at: now - 1, text: "second" }));
   await ledger.observe([{ ...row, date: now + 81 }, { ...row, filePath: "/history/other", resumeId: "other" }], read);
   expect(send).not.toHaveBeenCalled();
+});
+
+it("I05 尚无计时轮次的普通提醒随终端移交", () => {
+  const { ledger, send, now } = fixture();
+  const row = { tab: "a", turn: 0, provider: "gemini", session: "old", project: "sample", name: "tab",
+    at: now, unread: 0, state: "notice" as const, running: false };
+  ledger.action(1, "one", "tray", 0, "notice");
+  ledger.rememberTray(1, new Map([["a", row]]));
+  ledger.action(1, "one", "release", 0);
+  ledger.action(3, "one", "attach", 0);
+  expect(send).toHaveBeenLastCalledWith(3, expect.objectContaining({ tray: expect.objectContaining({ ...row, at: expect.any(Number) }) }));
+});
+
+it("W01–W05 同轮重复开始保留等待，不同原生轮次隔离旧等待与回执", () => {
+  const { ledger, send, now, event } = fixture();
+  ledger.action(1, "one", "start", now, undefined, "first");
+  const start = { ...event, threadId: "old", notificationKind: "started" };
+  ledger.notify({ ...start, turnId: "first" });
+  expect(send).toHaveBeenLastCalledWith(1, expect.objectContaining({ startedAt: now }));
+  ledger.notify(start);
+  expect(send).toHaveBeenLastCalledWith(1, expect.objectContaining({ startedAt: now + 50 }));
+  ledger.notify({ ...start, notificationKind: "attention", turnId: "first" });
+  expect(send).toHaveBeenCalledTimes(2);
+  expect(ledger.action(1, "one", "finish", now)).toBe(false);
+  expect(ledger.action(1, "one", "finish", now + 50)).toBe(true);
+});
+
+it.each(["claude", "antigravity"])("W02 W04 %s 无编号新请求淘汰交接前的旧事件", provider => {
+  for (const notificationKind of ["attention", "failed", "interrupted", undefined]) {
+    const { ledger, send, event, now } = fixture(provider);
+    ledger.action(1, "one", "start", now);
+    const start = { ...event, threadId: "old", turnId: undefined, notificationKind: "started" };
+    ledger.notify(start); ledger.notify(start);
+    expect(send).toHaveBeenLastCalledWith(1, expect.objectContaining({ startedAt: now }));
+    ledger.action(1, "one", "release", 0); send.mockClear();
+    ledger.notify({ ...start, notificationKind });
+    ledger.notify({ ...start, timestamp: new Date(now + 100).toISOString() });
+    ledger.action(2, "one", "attach", 0);
+    expect(send.mock.calls.map(([, e]) => [e.startedAt, e.notificationKind])).toEqual([[now + 100, undefined], [now + 100, "started"]]);
+  }
+});
+it("I05 手动秒表及取消后的零起点覆盖旧轮次快照", () => {
+  const { ledger, send, now } = fixture();
+  ledger.action(1, "one", "start", now); ledger.action(1, "one", "finish", now);
+  ledger.action(1, "one", "tray", now, "notice");
+  for (const manual of [true, false]) {
+    const row = { tab: "a", provider: "gemini", session: "old", project: "", name: "", turn: now, clock: manual ? now + 1 : 0,
+      at: now, unread: 0, state: "notice" as const, running: manual, manual, timerHidden: true };
+    ledger.rememberTray(1, new Map([["a", row]]));
+    ledger.action(1, "one", "release", 0); ledger.action(1, "one", "attach", 0);
+    expect(send).toHaveBeenLastCalledWith(1, expect.objectContaining({ tray: expect.objectContaining({ ...row, at: expect.any(Number) }) }));
+  }
+});
+
+it.each(["claude", "gemini", "antigravity", "grok", "codex"])("I05 W01–05 %s 上轮结束后交接时的下一轮及后续提醒不丢", provider => {
+  for (const notificationKind of ["attention", "failed", "interrupted", undefined]) {
+    const { ledger, send, now, event } = fixture(provider);
+    ledger.action(1, "one", "start", now, undefined, "previous");
+    ledger.action(1, "one", "finish", now); ledger.action(1, "one", "release", 0);
+    const at = Date.now() + 100;
+    const next = { ...event, threadId: "old", turnId: provider === "codex" ? "new" : undefined, timestamp: new Date(at).toISOString() };
+    ledger.notify({ ...next, notificationKind: "started" }); ledger.notify({ ...next, notificationKind });
+    ledger.action(3, "one", "attach", 0);
+    expect(send.mock.calls.map(([, e]) => [e.startedAt, e.notificationKind])).toEqual([[at, undefined], [at, "started"], [at, notificationKind]]);
+    expect(ledger.action(3, "one", "finish", at)).toBe(true);
+  }
+});
+it("I05 完成回包前迁出再移回，只有持有页面能确认未读已经同步", () => {
+  const { ledger, send, now } = fixture();
+  ledger.action(1, "one", "start", now); ledger.action(1, "one", "finish", now, "unread");
+  for (const owner of [1, 2]) {
+    ledger.action(owner, "one", "release", 0); ledger.action(3 - owner, "one", "attach", 0);
+    expect(ledger.action(owner, "one", "tray", now, "view")).toBe(false);
+    expect(send).toHaveBeenLastCalledWith(3 - owner, expect.objectContaining({ outcome: "done", tray: expect.objectContaining({ unread: 1 }) }));
+  }
+  expect(ledger.action(1, "one", "tray", now, "view")).toBe(true);
+  ledger.action(1, "one", "attach", 0); expect(send.mock.calls.at(-1)![1].tray.unread).toBe(0);
+});
+
+it.each(["claude", "gemini", "antigravity", "grok", "codex"])("I05 %s 首次开始和关注均在移交期间到达，按原始时间回放", provider => {
+  const { ledger, send, event } = fixture(provider);
+  ledger.action(1, "one", "release", 0);
+  const at = Date.now() - 5000;
+  const next = { ...event, threadId: "old", timestamp: new Date(at).toISOString() };
+  ledger.notify({ ...next, notificationKind: "started" });
+  ledger.notify({ ...next, timestamp: new Date(at + 100).toISOString(), notificationKind: "attention" });
+  ledger.action(3, "one", "attach", 0);
+  expect(send.mock.calls.map(([, e]) => [e.startedAt, e.notificationKind])).toEqual([[at, undefined], [at, "started"], [at, "attention"]]);
+});
+it("W01 Codex 仅当前持有者可恢复同一失败轮次，移窗后可以正常完成", () => {
+  const { ledger, send, now } = fixture("codex");
+  ledger.action(1, "one", "start", now); ledger.action(1, "one", "cancel", now, "failed");
+  expect(ledger.action(2, "one", "resume", now)).toBe(false);
+  expect(ledger.action(1, "one", "resume", now + 1)).toBe(false);
+  expect(ledger.action(1, "one", "resume", now)).toBe(true);
+  ledger.action(1, "one", "release", 0); ledger.action(3, "one", "attach", 0);
+  expect(send.mock.calls.at(-1)![1]).toMatchObject({ startedAt: now, outcome: undefined, finishedAt: undefined });
+  expect(ledger.action(3, "one", "finish", now)).toBe(true);
+  expect(ledger.action(3, "one", "resume", now)).toBe(false);
 });

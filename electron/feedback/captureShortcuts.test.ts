@@ -41,6 +41,30 @@ function setup(standalone = vi.fn()) {
   return registerCaptureShortcuts(win => win === main, () => ({ insert: "F8", pin: "F9", feedback: "F10" }), standalone);
 }
 
+it("I02 K80 禁用后迟到事件、重试和贴图聚焦都不抢占，恢复仅绑定新配置", async () => {
+  let disabled = false, insert = "F8";
+  const bind = registerCaptureShortcuts(w => w === main, () => ({ insert, pin: null, feedback: null }), vi.fn(), () => disabled);
+  focus(main);
+  await blur();
+  const fire = vi.mocked(globalShortcut.register).mock.calls[0][1];
+  disabled = true;
+  bind(main);
+  expect(globalShortcut.unregister).toHaveBeenCalledWith("F8");
+  const file = join(dir, readdirSync(dir)[0]);
+  writeFileSync(file, "other");
+  vi.mocked(pinOwner).mockReturnValue(main);
+  focus(main); focus(pin); await blur();
+  main.webContents.emit("unresponsive");
+  send.mockClear(); fire();
+  expect(send).not.toHaveBeenCalled();
+  expect(globalShortcut.register).toHaveBeenCalledOnce();
+  expect((await import("node:fs")).readFileSync(file, "utf8")).toBe("other");
+  insert = "F7";
+  disabled = false;
+  focus(main); await blur();
+  expect(globalShortcut.register).toHaveBeenLastCalledWith("F7", expect.any(Function));
+});
+
 /** 模拟主窗口或贴图获得输入焦点。 */
 function focus(win: BrowserWindow) {
   vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(win);
@@ -187,4 +211,16 @@ it("单实例保持前台检测后释放、后台注册，不创建共享文件"
   await blur();
   expect(globalShortcut.register).toHaveBeenCalledTimes(4);
   expect(readdirSync(dir)).toEqual([]);
+});
+
+it("I02 K80 禁用打断冲突重试，分离窗聚焦不再认领", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  let disabled = false;
+  const other = { ...main, isFocused: () => true, webContents: new EventEmitter() } as unknown as BrowserWindow;
+  vi.mocked(globalShortcut.register).mockReturnValue(false);
+  const bind = registerCaptureShortcuts(w => w === main || w === other, () => ({ insert: "F8", pin: null, feedback: null }), vi.fn(), () => disabled);
+  focus(main); await blur(); expect(vi.getTimerCount()).toBeGreaterThan(0);
+  disabled = true; bind(main); focus(other); bind(other);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(globalShortcut.register).toHaveBeenCalledOnce(); expect(vi.getTimerCount()).toBe(0);
 });

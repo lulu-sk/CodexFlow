@@ -259,6 +259,8 @@ import {
   type BuiltInRuleProviderId,
 } from "@/lib/engine-rules";
 import { bashSingleQuote, buildCmdCall, buildPowerShellCall, isCmdTerminal, powerShellArgToken, splitCommandLineToArgv } from "@/lib/shell";
+import { codexIdleEvent, codexPrior, taskStep, traySettings, type TrayTask, type PageEvent } from "../../electron/trayState";
+
 import SettingsDialog from "@/features/settings/settings-dialog";
 import { Crop, MessageSquareText } from "lucide-react";
 import { useScreenshot } from "@/features/capture/entry";
@@ -521,6 +523,18 @@ type HistoryScopeOption = {
   disabled?: boolean;
 };
 
+/** 历史分页和托盘使用同一组范围参数。 */
+function historyScopeArgs(descriptor: HistoryScopeDescriptor) {
+  return {
+    scope: descriptor.effectiveScope,
+    projectWslPath: descriptor.primaryProject?.wslPath,
+    projectWinPath: descriptor.primaryProject?.winPath,
+    groupProjectWslPaths: descriptor.scopeProjects.map((project) => String(project.wslPath || "").trim()),
+    groupProjectWinPaths: descriptor.scopeProjects.map((project) => String(project.winPath || "").trim()),
+    favoritesOnly: descriptor.favoritesOnly,
+  };
+}
+
 type HistoryScopeDescriptor = {
   requestedScope: HistorySearchScope;
   effectiveScope: HistorySearchScope;
@@ -554,6 +568,7 @@ type AgentTurnTimerStatus = "working" | "done" | "interrupted" | "failed";
 type AgentTurnTimerState = {
   status: AgentTurnTimerStatus;
   manual?: boolean;
+  attached?: boolean;
   timerHidden?: boolean;
   startedAt: number;
   pausedAt?: number;
@@ -701,6 +716,7 @@ type CompletionPreviewNormalizeOptions = {
 };
 
 type ExternalAgentCompletePayload = {
+  tray?: TrayTask;
   ptyId?: string;
   startedAt?: number;
   binding?: string;
@@ -1924,7 +1940,23 @@ export default function CodexFlowManagerUI() {
   // Terminal adapters 与 PTY 状态
   const [terminalMode, setTerminalMode] = useState<TerminalMode>(() => /^win/i.test(navigator.platform) ? "pwsh" : "wsl");
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(DEFAULT_TERMINAL_FONT_FAMILY);
+  const [trayPrefs, setTrayPrefs] = useState(() => traySettings({ shortcutsDisabled: true }));
+
+  useEffect(() => {
+    if (isDetachedTabWindow || !window.matchMedia) return;
+    const motion = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const report = () => window.host.app?.reportReducedMotion?.(motion.matches);
+    report();
+    motion.addEventListener("change", report);
+    return () => motion.removeEventListener("change", report);
+  }, [isDetachedTabWindow]);
   const [captureSettings, setCaptureSettings] = useState(DEFAULT_CAPTURE);
+  const trayBroadcastReceived = useRef(false);
+  useEffect(() => window.host.settings.onTray?.(value => {
+    trayBroadcastReceived.current = true;
+    setTrayPrefs(traySettings(value));
+    if (value.capture) setCaptureSettings(normalizeCapture(value.capture));
+  }), []);
   const [captureFocus, setCaptureFocus] = useState<string>();
   const screenshot = useScreenshot(captureSettings, () => {
     const tab = tabs.find(item => item.id === activeTabId);
@@ -1937,7 +1969,7 @@ export default function CodexFlowManagerUI() {
         projectName: selectedProject.name, providerId: tab.providerId, runtimeEnv: env.terminal, distro: env.distro },
       append: image => setChipsByTab(prev => ({ ...prev, [tab.id]: [...(prev[tab.id] ?? []), image] })),
     };
-  }, focus => { setCaptureFocus(focus); setSettingsOpen(true); });
+  }, focus => { setCaptureFocus(focus); setSettingsOpen(true); }, trayPrefs.shortcutsDisabled);
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(DEFAULT_TERMINAL_THEME_ID);
   // 预览色与已保存的配色分开，避免取消后仍写入主题缓存。
   const [previewColors, setPreviewColors] = useState<{ theme: ThemeSetting; terminalTheme: TerminalThemeId } | null>(null);
@@ -2027,6 +2059,15 @@ export default function CodexFlowManagerUI() {
   }>>({});
   const historyCandidateByTabRef = useRef<Record<string, HistoryTurnCandidate>>({});
   const codexProgramByTabRef = useRef<Record<string, TerminalProgramStatus>>({});
+  const trayTurns = useRef<Record<string, number>>({});
+  /** 只上报已验证的事件，等待、失败与完成未读均由主进程按标签和轮次保存。 */
+  function sendTrayEvent(id: string, event: PageEvent) {
+    const pid = ptyByTabRef.current[id];
+    if (!pid || ptyToTabRef.current[pid] !== id) return;
+    const timer = agentTurnTimerByTabRef.current[id];
+    const turn = timer && !timer.manual ? timer.startedAt : trayTurns.current[id] ?? 0;
+    void window.host.notifications?.turn?.(pid, "tray", turn, event).catch(() => {});
+  }
   const attentionSnapshotRef = useRef<Record<string, { preview: string; ts: number; kind?: string; external: boolean; turn?: number }>>({});
   const codexTurnCompletionProbeByTabRef = useRef<Record<string, {
     startedAt: number;
@@ -3286,8 +3327,15 @@ export default function CodexFlowManagerUI() {
     void window.host?.aiControl?.signal(pid, { state, startedAt: timer.startedAt, preview: state === "done" ? preview : preview?.slice(0, 2048), ...input }).catch(() => {});
   }
 
+  /** 误判失败后继续原轮次，使移窗与后续完成仍能认领。 */
+  function resumeOwnedTurn(id: string, timer: AgentTurnTimerState) {
+    const pid = ptyByTabRef.current[id];
+    if (!timer.manual && pid && ptyToTabRef.current[pid] === id)
+      void window.host.notifications?.turn?.(pid, "resume", timer.startedAt).catch(() => {});
+  }
+
   /** 手动计时不查找会话，真正开始对话时保留秒表起点。 */
-  const startAgentTurnTimer = useCallback((tabId: string, { manual, restoredAt, prompt }: { manual?: boolean; restoredAt?: number; prompt?: string } = {}) => {
+  const startAgentTurnTimer = useCallback((tabId: string, { manual, restoredAt, prompt, nativeId }: { nativeId?: string; manual?: boolean; restoredAt?: number; prompt?: string } = {}) => {
     const id = String(tabId || "").trim();
     if (!id) return;
     const current = agentTurnTimerByTabRef.current[id];
@@ -3314,9 +3362,10 @@ export default function CodexFlowManagerUI() {
     };
     setAgentTurnTimerByTab((prev) => ({ ...prev, [id]: nextState }));
     if (!manual) {
+      trayTurns.current[id] = nextState.startedAt;
       const pid = ptyByTabRef.current[id];
       if (!restoredAt && pid) {
-        void window.host.notifications?.turn?.(pid, "start", nextState.startedAt, prompt && prompt.length <= 65536 ? prompt : undefined).catch(() => {});
+        void window.host.notifications?.turn?.(pid, "start", nextState.startedAt, prompt && prompt.length <= 65536 ? prompt : undefined, nativeId).catch(() => {});
       }
       historyActiveTurnStartedAtByTabRef.current[id] = now;
       delete historyMatchByTabRef.current[id];
@@ -3337,10 +3386,9 @@ export default function CodexFlowManagerUI() {
     delete claudeTurnProbeByTabRef.current[id];
     const now = Date.now();
 
-    // 获取当前状态，避免在 updater 内部执行副作用
     const current = agentTurnTimerByTabRef.current[id];
+    if (!current || current.manual) sendTrayEvent(id, "boundary");
     if (!current || current.status !== "working") return;
-
     signalControlTurn(id, current, "done", preview);
     const finished: AgentTurnTimerState = {
       ...current,
@@ -3487,6 +3535,7 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "failed") return;
 
+    resumeOwnedTurn(id, current);
     clearCodexErrorAutoContinueTimer(id, `restore-reconnecting:${source}`);
     const restored: AgentTurnTimerState = {
       status: "working",
@@ -3534,6 +3583,7 @@ export default function CodexFlowManagerUI() {
     const current = agentTurnTimerByTabRef.current[id];
     if (!current || current.status !== "failed") return;
 
+    resumeOwnedTurn(id, current);
     clearCodexErrorAutoContinueTimer(id, `restore-working:${source}`);
     const restored: AgentTurnTimerState = {
       status: "working",
@@ -3634,9 +3684,11 @@ export default function CodexFlowManagerUI() {
     if (!current || current.status !== "working") return;
 
     signalControlTurn(id, current, "failed", classification.matchedText);
+    if (isAppForeground() && activeTabIdRef.current === id) sendTrayEvent(id, "view");
     const failed: AgentTurnTimerState = {
       ...current,
       status: "failed",
+      errorAcknowledgedAt: isAppForeground() && activeTabIdRef.current === id ? now : undefined,
       timerHidden: false,
       elapsedMs: resolveAgentTurnElapsedMs(current, now),
       finishedAt: now,
@@ -3685,6 +3737,7 @@ export default function CodexFlowManagerUI() {
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
     delete claudeFreshOutputByTabRef.current[id];
+    if (source !== "context-menu" && source !== "restore" && !current) sendTrayEvent(id, "boundary");
     if (current) {
       if (current.status === "working") signalControlTurn(id, current, "interrupted");
       const nextRef = { ...agentTurnTimerByTabRef.current };
@@ -3708,7 +3761,7 @@ export default function CodexFlowManagerUI() {
     const id = String(tabId || "").trim();
     if (!id) return;
     const current = agentTurnTimerByTabRef.current[id];
-    if (!current || current.status !== "failed") return;
+    if (!current || current.status !== "failed" || !isAppForeground() || activeTabIdRef.current !== id) return;
     const acknowledged: AgentTurnTimerState = {
       ...current,
       errorAcknowledgedAt: Date.now(),
@@ -4193,7 +4246,7 @@ export default function CodexFlowManagerUI() {
       if (trackedTabIdSet.has(tabId)) continue;
       delete resumeCompletionGuardByTabRef.current[tabId];
     }
-    for (const map of [claudeTurnProbeByTabRef.current, claudeCompletionCandidateByTabRef.current, claudeFreshOutputByTabRef.current, attentionSnapshotRef.current, externalTurnByTabRef.current]) {
+    for (const map of [trayTurns.current, claudeTurnProbeByTabRef.current, claudeCompletionCandidateByTabRef.current, claudeFreshOutputByTabRef.current, attentionSnapshotRef.current, externalTurnByTabRef.current]) {
       for (const tabId of Object.keys(map)) {
         if (!trackedTabIdSet.has(tabId)) delete map[tabId];
       }
@@ -4243,13 +4296,26 @@ export default function CodexFlowManagerUI() {
       const effective = prefs ?? notificationPrefsRef.current;
       const rawTotal = computePendingTotal(map);
       const rawFailed = computeFailedTaskTotal(agentTurnTimerByTabRef.current);
-      const failed = effective.badge ? rawFailed : 0;
-      const total = effective.badge && failed <= 0 ? rawTotal : 0;
-      const rawRunning = computeRunningTaskTotal(agentTurnTimerByTabRef.current);
-      const running = effective.badge && failed <= 0 && total <= 0 ? rawRunning : 0;
-      notifyLog(`syncTaskbarBadge raw=${rawTotal} failedRaw=${rawFailed} runningRaw=${rawRunning} effectiveFailed=${failed} effective=${total} running=${running} enabled=${effective.badge}`);
+      const total = rawTotal;
+      const running = computeRunningTaskTotal(agentTurnTimerByTabRef.current);
+      const tasks: TrayTask[] = [];
+      const short = (value = "") => value.split(/[\\/]/).pop()!.slice(0, 48);
+      for (const [projectId, list] of Object.entries(tabsByProjectRef.current)) {
+        const project = short(projectsRef.current.find(p => p.id === projectId)?.name);
+        for (const tab of list) {
+          if (tab.kind === "git" || !isTabOwnedByWindow(tab, currentWindowId)) continue;
+          const timer = agentTurnTimerByTabRef.current[tab.id];
+          const turn = timer && !timer.manual ? timer.startedAt : trayTurns.current[tab.id] ?? 0;
+          const working = timer?.status === "working";
+          tasks.push({ tab: tab.id, clock: timer?.manual ? timer.startedAt : !timer ? 0 : undefined, manual: timer?.manual, timerHidden: timer?.timerHidden, elapsedMs: timer?.elapsedMs,
+            pausedAt: timer?.pausedAt, pausedMs: timer?.pausedMs, provider: tab.providerId || "codex", project, name: short(tab.name), turn, state: "idle",
+            session: agentSessionIdByTabRef.current[tab.id] || tab.historySessionId || "", running: working, unread: 0,
+            at: turn });
+        }
+      }
+      notifyLog("syncTaskbarBadge " + JSON.stringify({ rawFailed, total, running, enabled: effective.badge }));
       if (window.host.notifications?.setTaskbarBadgeState) {
-        window.host.notifications.setTaskbarBadgeState({ errorCount: failed, hasError: failed > 0, completedCount: total, runningCount: running, hasRunningTask: running > 0 });
+        window.host.notifications.setTaskbarBadgeState({ tasks, errorCount: rawFailed, hasError: rawFailed > 0, completedCount: total, runningCount: running, hasRunningTask: running > 0 });
       } else {
         window.host.notifications?.setBadgeCount?.(total);
       }
@@ -4604,6 +4670,7 @@ export default function CodexFlowManagerUI() {
       notifyLog(`showCompletionNotification tab=${tabId} project=${projectName || 'n/a'} title="${header}" bodyPreview="${body.slice(0, 60)}"`);
       window.host.notifications?.showAgentCompletion?.({
         tabId,
+        turn: trayTurns.current[tabId] ?? 0,
         tabName,
         projectName,
         preview: normalizedPreview,
@@ -4752,12 +4819,14 @@ export default function CodexFlowManagerUI() {
     const doTestBadgePlus = () => {
       const current = { ...pendingCompletionsRef.current };
       const id = tabId || "mock";
+      sendTrayEvent(id, "unread");
       current[id] = (current[id] ?? 0) + 1;
       applyPending(current);
       notifyLog(`ctx.badge.plus id=${id} val=${current[id]}`);
       close("badge-plus");
     };
     const doBadgeClear = () => {
+      for (const id of Object.keys(pendingCompletionsRef.current)) sendTrayEvent(id, "read");
       applyPending({});
       notifyLog("ctx.badge.clear");
       close("badge-clear");
@@ -4865,6 +4934,7 @@ export default function CodexFlowManagerUI() {
       signalControlTurn(tabId, timer, "input", cleanedPreview, { kind });
     if (duplicate) return;
     if (isAppForeground() && activeTabIdRef.current === tabId) return;
+    if (timer?.status !== "failed" || payload || timer.errorAcknowledgedAt) sendTrayEvent(tabId, "notice");
     showCompletionNotification(tabId, cleanedPreview, true);
     void playCompletionChime();
   }
@@ -4905,27 +4975,38 @@ export default function CodexFlowManagerUI() {
     const pid = ptyByTabRef.current[tabId];
     // 先同步结清本地计时，同一批终端输出中紧接着的 working 才能开始新一轮。
     const guarded = pid && timer && !timer.manual && shouldEnableAgentTimerForProvider(providerId) && window.host.notifications?.turn;
-    if (guarded && (!hasWorkingTimer || ptyToTabRef.current[pid] !== tabId)) return;
-    const claim = guarded ? guarded(pid, "finish", timer.startedAt) : undefined;
+    if (guarded && ptyToTabRef.current[pid] !== tabId) return;
+    if (guarded && !hasWorkingTimer) {
+      sendTrayEvent(tabId, "boundary");
+      return;
+    }
+    const claim = guarded ? guarded(pid, "finish", timer.startedAt, isAppForeground() && activeTabIdRef.current === tabId ? undefined : "unread") : undefined;
     if (shouldEnableAgentTimerForProvider(providerId)) completeAgentTurnTimer(tabId, cleanedPreview);
     else cancelAgentTurnTimer(tabId, "provider-not-supported");
     prefetchHistoryForTabSilently(tabId, true);
     scheduleHistoryBindingRetry(tabId);
     recordCompletionSnapshot(tabId, cleanedPreview, source);
+    const completedTimer = agentTurnTimerByTabRef.current[tabId];
     if (claim && !await claim.catch(() => false)) return;
-    const foreground = isAppForeground();
-    const activeMatch = activeTabIdRef.current === tabId;
-    notifyLog(`handleAgentCompletion tab=${tabId} source=${source} previewLength=${cleanedPreview.length} sound=${notificationPrefsRef.current.sound} foreground=${foreground ? '1' : '0'} activeMatch=${activeMatch ? '1' : '0'}`);
-    const current = pendingCompletionsRef.current;
-    if (foreground && activeMatch) {
-      notifyLog(`handleAgentCompletion auto-clear tab=${tabId}`);
-      autoClearActiveTabIfForeground('agent-complete');
-    } else {
-      const next = { ...current, [tabId]: (current[tabId] ?? 0) + 1 };
-      applyPending(next);
+    // 等待认领期间可能换轮或移窗。旧回复不再发通知，仍保留该次完成的用量刷新和自动提交。
+    if (!claim || (ptyByTabRef.current[tabId] === pid && ptyToTabRef.current[pid] === tabId && ownedTabContext(tabId)
+      && agentTurnTimerByTabRef.current[tabId] === completedTimer && completedTimer?.startedAt === timer?.startedAt)) {
+      const foreground = isAppForeground();
+      const activeMatch = activeTabIdRef.current === tabId;
+      notifyLog(`handleAgentCompletion tab=${tabId} source=${source} previewLength=${cleanedPreview.length} sound=${notificationPrefsRef.current.sound} foreground=${foreground ? '1' : '0'} activeMatch=${activeMatch ? '1' : '0'}`);
+      const current = pendingCompletionsRef.current;
+      if (foreground && activeMatch) {
+        notifyLog(`handleAgentCompletion auto-clear tab=${tabId}`);
+        autoClearActiveTabIfForeground('agent-complete');
+      } else {
+        const next = { ...current, [tabId]: (current[tabId] ?? 0) + 1 };
+        applyPending(next);
+      }
+      if (foreground && activeMatch) sendTrayEvent(tabId, "view");
+      else if (!guarded) sendTrayEvent(tabId, "unread");
+      showCompletionNotification(tabId, cleanedPreview || normalizeOptions?.notificationFallback || "");
+      void playCompletionChime();
     }
-    showCompletionNotification(tabId, cleanedPreview || normalizeOptions?.notificationFallback || "");
-    void playCompletionChime();
     // 无论通知开关如何，均请求刷新各内置引擎用量（由顶部栏组件自行做 1 分钟冷却）
     try { emitCodexRateRefresh('agent-complete'); } catch {}
     try { emitClaudeUsageRefresh('agent-complete'); } catch {}
@@ -5277,6 +5358,7 @@ export default function CodexFlowManagerUI() {
       autoClearActiveTabIfForeground("codex-error");
     } else {
       const current = pendingCompletionsRef.current;
+      sendTrayEvent(id, "unread");
       applyPending({ ...current, [id]: (current[id] ?? 0) + 1 });
     }
     showCompletionNotification(id, notificationBody);
@@ -5857,6 +5939,14 @@ export default function CodexFlowManagerUI() {
     if (previous?.state === "blocked" && (status.app === "codex" || status.state === "clear")
       && (status.state !== "blocked" || previous.kind !== status.kind))
       signalControlTurn(tabId, agentTurnTimerByTabRef.current[tabId], "resumed");
+    if (status.app === "codex" || status.state === "clear") {
+      if (status.state === "blocked" && (status.kind === "question" || status.kind === "permission"))
+        sendTrayEvent(tabId, status.kind === "question" ? "question" : "approval");
+      else if (previous?.state === "blocked" || status.state === "clear" || status.state === "working") sendTrayEvent(tabId, "resumed");
+    }
+    if (status.app === "codex" && ["idle", "done", "error"].includes(status.state)
+      && codexIdleEvent(agentTurnTimerByTabRef.current[tabId]) === "boundary")
+      sendTrayEvent(tabId, "boundary");
     if (status.state === "clear") {
       delete codexProgramByTabRef.current[tabId];
       return;
@@ -5884,7 +5974,8 @@ export default function CodexFlowManagerUI() {
       // 完成状态和正文走不同通道，窗口移交后也可能只有完成通知。
       if (!normalizeCompletionPreview(preview)) armPendingOscCompletion(tabId, "", status);
       else handleAgentCompletion(tabId, preview, "screen");
-    } else if (status.state === "idle" && working && (previous?.state === "working" || previous?.state === "blocked")) {
+    } else if (status.state === "idle" && codexIdleEvent(timer) === "interrupt"
+      && (previous?.state === "working" || previous?.state === "blocked" || (!previous && timer?.attached))) {
       clearPendingOscCompletion(tabId, "codex-interrupted");
       interruptAgentTurnTimer(tabId, "codex-idle");
     } else if (status.state === "error" || status.state === "blocked") {
@@ -6713,6 +6804,7 @@ export default function CodexFlowManagerUI() {
   useLayoutEffect(() => {
     historyScopeDescriptorRef.current = historyScopeDescriptor;
     selectedHistoryCacheKeyRef.current = historyScopeDescriptor.cacheKey;
+    if (!isDetachedTabWindow) window.host.app?.reportHistoryScope?.(historyScopeArgs(historyScopeDescriptor));
   }, [historyScopeDescriptor]);
 
   /**
@@ -7156,7 +7248,7 @@ export default function CodexFlowManagerUI() {
       syncHistoryTargetProjectSelection(synchronousTarget.project, synchronousTarget.projectMatch);
       return;
     }
-    if (historyTabId !== undefined && initialOwnerProjectId)
+    if (historyTabId !== undefined && (initialOwnerProjectId || historyTabId === null))
       applyHistoryViewSelection(session.id, resolvedGroupKey, initialOwnerProjectId, initialOwnerTabId);
     const { project, projectMatch } = await resolveHistoryActionTargetAsync(session.filePath || session.id, session);
     if (historyOpenResolveSeqRef.current !== nextSeq) return;
@@ -7178,16 +7270,11 @@ export default function CodexFlowManagerUI() {
    */
   const fetchHistoryPage = useCallback(async (descriptor: HistoryScopeDescriptor, limit: number, after?: HistoryPageCursor, verifyPage = false) => {
     const args = {
-      scope: descriptor.effectiveScope,
-      projectWslPath: descriptor.primaryProject?.wslPath,
-      projectWinPath: descriptor.primaryProject?.winPath,
-      groupProjectWslPaths: descriptor.scopeProjects.map((project) => String(project.wslPath || "").trim()),
-      groupProjectWinPaths: descriptor.scopeProjects.map((project) => String(project.winPath || "").trim()),
+      ...historyScopeArgs(descriptor),
       limit,
       after,
       verifyPage,
       preferIndex: !after && !verifyPage,
-      favoritesOnly: descriptor.favoritesOnly,
     };
     const changes = { scopeKey: descriptor.cacheKey, items: new Map<string, HistorySession | null>() };
     historyPageChangesRef.current = changes;
@@ -7279,12 +7366,7 @@ export default function CodexFlowManagerUI() {
       if (files) historyBodyFilesRef.current = files;
       try {
         const result = await window.host.history.list({
-          scope: descriptor.effectiveScope,
-          projectWslPath: descriptor.primaryProject?.wslPath,
-          projectWinPath: descriptor.primaryProject?.winPath,
-          groupProjectWslPaths: descriptor.scopeProjects.map((project) => String(project.wslPath || "").trim()),
-          groupProjectWinPaths: descriptor.scopeProjects.map((project) => String(project.winPath || "").trim()),
-          favoritesOnly: descriptor.favoritesOnly,
+          ...historyScopeArgs(descriptor),
           query: historySearchText,
           contentSearch,
         });
@@ -7333,10 +7415,8 @@ export default function CodexFlowManagerUI() {
     return scheduleHistorySearch(true, setHistoryBodySearchResult);
   }, [historyBodySearchActive, historySearchRevision, scheduleHistorySearch]);
 
-  /**
-   * 解析终端标签的项目、引擎与线程信息，生成可用于校验预取缓存的稳定上下文。
-   */
-  const resolveHistoryTabLookupContext = useCallback((tabId: string): HistoryTabLookupContext | null => {
+  /** 终端交接时标签会先于项目列表到达，核对窗口归属不依赖历史加载。 */
+  function ownedTabContext(tabId: string) {
     const safeTabId = String(tabId || "").trim();
     if (!safeTabId) return null;
 
@@ -7353,8 +7433,16 @@ export default function CodexFlowManagerUI() {
         break;
       }
     }
-    const project = projectsRef.current.find((item) => item.id === projectId) || null;
-    if (!tab || !project || !isTabOwnedByWindow(tab, currentWindowId)) return null;
+    return tab && isTabOwnedByWindow(tab, currentWindowId) ? { tab, projectId, tabId: safeTabId } : null;
+  }
+
+  /** 历史预取还需要项目与线程信息，生成用于校验缓存的稳定上下文。 */
+  const resolveHistoryTabLookupContext = useCallback((tabId: string): HistoryTabLookupContext | null => {
+    const owned = ownedTabContext(tabId);
+    if (!owned) return null;
+    const { projectId, tab, tabId: safeTabId } = owned;
+    const project = projectsRef.current.find((item) => item.id === projectId);
+    if (!project) return null;
     const activeTurnStartedAt = Number(historyActiveTurnStartedAtByTabRef.current[safeTabId]);
     const hasActiveDiscovery = Number.isFinite(activeTurnStartedAt) && activeTurnStartedAt > 0;
     const threadId = String(agentSessionIdByTabRef.current[safeTabId] || tab.historySessionId || "").trim().toLowerCase();
@@ -7862,15 +7950,16 @@ export default function CodexFlowManagerUI() {
   }, [applyHistoryIndexChanges, fetchHistoryPage, HISTORY_PAGE_SIZE, mergeHistorySessions, reconcileLatestHistorySelection, retainBoundHistorySessionInList, setHistoryCache]);
 
   /** 每次从项目历史打开都优先分屏，实际布局由目标项目在当前窗口的标签决定。 */
-  const openHistorySidebarSession = useCallback((session: HistorySession, groupKey?: string) => {
+  const openHistorySidebarSession = useCallback((session: HistorySession, groupKey?: string, fromTray = false) => {
     setHistoryDetailLayoutMode("split");
     const bodyMatch = bodyMatchedHistorySessions.has(historySessionPageCursor(session).key);
     setHistoryDetailSearchRequest(bodyMatch ? { sessionId: session.id, query: historySearchText } : null);
     openedHistorySessionRef.current = { scopeKey: selectedHistoryCacheKeyRef.current, session };
     if (historySearchText)
       setHistorySessions((current) => mergeHistorySessions(current, [session]));
-    void openHistorySession(session, groupKey);
-  }, [bodyMatchedHistorySessions, historySearchText, mergeHistorySessions, openHistorySession]);
+    // 首页没有项目时，显式选用首页自己的详情状态，等异步归属解析后再决定是否切项目。
+    void openHistorySession(session, groupKey, fromTray && !selectedProjectId ? null : undefined);
+  }, [bodyMatchedHistorySessions, historySearchText, mergeHistorySessions, openHistorySession, selectedProjectId]);
 
   /** 滚到接近末尾时才续页；折叠分组导致列表无法滚动时仍接受向下操作。 */
   const continueHistoryBrowsing = useCallback((element: HTMLDivElement) => {
@@ -7964,6 +8053,20 @@ export default function CodexFlowManagerUI() {
 
   // Settings
   const [settingsOpen, setSettingsOpen] = useState(false);
+  const [requestedProject, setRequestedProject] = useState("");
+  useEffect(() => window.host.app?.onTrayCommand?.(command => {
+    if (command.action === "settings") setSettingsOpen(true);
+    if (command.action === "project") setRequestedProject(command.path);
+    if (command.action === "notice") showNotice(command.message);
+    if (command.action === "history") {
+      setShowHistoryPanel(true);
+      if (command.item) {
+        const item = mapHistoryListItemToSession(command.item);
+        setHistorySessions(current => mergeHistorySessions(current, [item]));
+        openHistorySidebarSession(item, undefined, true);
+      }
+    }
+  }), [mapHistoryListItemToSession, mergeHistorySessions, openHistorySidebarSession]);
   const [networkFocus, setNetworkFocus] = useState(false);
   const installGate = useRef<InstallGate | null>(null);
   // Provider：决定后续“新建/启动”的命令与环境（与设置面板一致，且可扩展）
@@ -9321,8 +9424,9 @@ export default function CodexFlowManagerUI() {
   useEffect(() => {
     activeTabIdRef.current = activeTabId;
     if (!activeTabId) return;
-    if (isAppForeground())
-      acknowledgeAgentTurnFailure(activeTabId, "active-tab");
+    if (!isAppForeground()) return;
+    sendTrayEvent(activeTabId, "view");
+    acknowledgeAgentTurnFailure(activeTabId, "active-tab");
     if (!pendingCompletionsRef.current[activeTabId]) return;
     const next = { ...pendingCompletionsRef.current };
     delete next[activeTabId];
@@ -9385,8 +9489,10 @@ export default function CodexFlowManagerUI() {
       try { autoClearActiveTabIfForeground('window-focus'); } catch {}
       try {
         const tabId = activeTabIdRef.current;
-        if (tabId && isAppForeground())
+        if (tabId && isAppForeground()) {
+          sendTrayEvent(tabId, "view");
           acknowledgeAgentTurnFailure(tabId, "window-focus");
+        }
       } catch {}
     };
     window.addEventListener('focus', handleFocus);
@@ -9403,7 +9509,7 @@ export default function CodexFlowManagerUI() {
 
   useEffect(() => {
     syncTaskbarBadge(pendingCompletionsRef.current);
-  }, [agentTurnTimerByTab, tabsByProject]);
+  }, [agentTurnTimerByTab, tabsByProject, ptyByTab, projects]);
 
   useEffect(() => {
     const aliveTabs = new Set<string>();
@@ -9481,7 +9587,10 @@ export default function CodexFlowManagerUI() {
           setNotificationPrefs(normalizeCompletionPrefs((s as any).notifications));
           setCodexErrorHandlingPrefs(normalizeCodexErrorHandlingPrefs((s as any).codexErrorHandling));
           setTerminalFontFamily(normalizeTerminalFontFamily((s as any).terminalFontFamily));
-          setCaptureSettings(normalizeCapture(s.capture));
+          if (!trayBroadcastReceived.current) {
+            setTrayPrefs(traySettings(s));
+            setCaptureSettings(normalizeCapture(s.capture));
+          }
           setTerminalTheme(normalizeTerminalTheme((s as any).terminalTheme));
           setTerminalCapabilities({
             normalizeTerm: (s as any)?.terminalCapabilities?.normalizeTerm !== false,
@@ -9611,6 +9720,7 @@ export default function CodexFlowManagerUI() {
     } catch {}
     return () => { try { off && off(); } catch {} };
   }, [focusTabFromNotification]);
+  useEffect(() => { window.host.app?.trayReady?.(); }, []);
 
   /** 把同源通知分开暂存。只记录当时输入唯一的终端和轮次，避免关闭一个标签后把相同输入误判为唯一。 */
   function stageHistoryTurnCandidate(scopeId: string, payload: ExternalAgentCompletePayload): void {
@@ -9667,13 +9777,37 @@ export default function CodexFlowManagerUI() {
     }
     if (window.host.notifications?.turn) {
       if (!payload.ptyId || ptyByTabRef.current[tabId] !== payload.ptyId || ptyToTabRef.current[payload.ptyId] !== tabId
-        || !resolveHistoryTabLookupContext(tabId)) return;
+        // 分离窗口可能先恢复终端，随后才收到项目列表。绑定回执已由主进程核验。
+        || !ownedTabContext(tabId)) return;
       const timer = agentTurnTimerByTabRef.current[tabId];
-      if (payload.startedAt && timer && timer.startedAt > payload.startedAt) return;
-      if (payload.restore && payload.startedAt) {
+      if (!payload.restore && payload.startedAt && timer && !timer.manual && timer.startedAt > payload.startedAt) return;
+      // 主进程已核实新的原生轮次，上一轮不一定有结束回执。
+      if (payload.notificationKind === "started" && payload.startedAt && (!timer || payload.startedAt > timer.startedAt)) {
+        delete codexProgramByTabRef.current[tabId];
+        clearPendingOscCompletion(tabId, "external-started");
+        clearPendingForTab(tabId);
+        startAgentTurnTimer(tabId, { restoredAt: payload.startedAt });
+        signalControlTurn(tabId, agentTurnTimerByTabRef.current[tabId], "working");
+      }
+      if (payload.restore) trayTurns.current[tabId] = payload.startedAt ?? 0;
+      const snapshot = payload.restore ? payload.tray : undefined;
+      if (snapshot && providerId === "codex") {
+        const prior = codexPrior(snapshot);
+        if (prior) codexProgramByTabRef.current[tabId] = { app: "codex", id: "", message: "", receivedAt: snapshot.at,
+          state: "blocked", kind: prior };
+      }
+      if (snapshot && (snapshot.manual || snapshot.clock === 0 || !snapshot.turn)) {
+        if (snapshot.manual && snapshot.clock) {
+          const restored: AgentTurnTimerState = { manual: true, status: snapshot.running ? "working" : "done",
+            startedAt: snapshot.clock, elapsedMs: snapshot.elapsedMs ?? 0 };
+          agentTurnTimerByTabRef.current[tabId] = restored;
+          setAgentTurnTimerByTab(prev => ({ ...prev, [tabId]: restored }));
+        } else if (timer) cancelAgentTurnTimer(tabId, "restore");
+      } else if (payload.restore && payload.startedAt) {
         if (payload.finishedAt && payload.outcome) {
-          const restored = { startedAt: payload.startedAt, finishedAt: payload.finishedAt, status: payload.outcome,
-            elapsedMs: Math.max(0, payload.finishedAt - payload.startedAt) };
+          const restored = { startedAt: payload.startedAt, finishedAt: payload.finishedAt, status: payload.outcome, timerHidden: snapshot?.timerHidden,
+            errorAcknowledgedAt: payload.outcome === "failed" && payload.tray?.turn === payload.startedAt && !payload.tray.running && payload.tray.state !== "failed" ? payload.finishedAt : undefined,
+            elapsedMs: (!snapshot?.running ? snapshot?.elapsedMs : undefined) ?? Math.max(0, (snapshot?.pausedAt ?? payload.finishedAt) - payload.startedAt - (snapshot?.pausedMs ?? 0)) };
           agentTurnTimerByTabRef.current[tabId] = restored;
           setAgentTurnTimerByTab(current => ({ ...current, [tabId]: restored }));
         } else if (timer?.startedAt !== payload.startedAt || timer.status !== "working") {
@@ -9685,6 +9819,26 @@ export default function CodexFlowManagerUI() {
           prefetchHistoryForTabSilently(tabId, true);
         }
       }
+      if (snapshot) {
+        const row = snapshot;
+        const restoredTimer = agentTurnTimerByTabRef.current[tabId];
+        if (restoredTimer?.status === "working") {
+          const restored = { ...restoredTimer, attached: true, timerHidden: row.timerHidden, pausedAt: row.pausedAt, pausedMs: row.pausedMs };
+          agentTurnTimerByTabRef.current[tabId] = restored;
+          setAgentTurnTimerByTab(prev => ({ ...prev, [tabId]: restored }));
+        }
+      }
+      if (payload.restore) {
+        const visible = isAppForeground() && activeTabIdRef.current === tabId;
+        const row = visible && snapshot ? taskStep(snapshot, "view", snapshot.turn, Date.now()) : snapshot;
+        if (row?.unread) applyPending({ ...pendingCompletionsRef.current, [tabId]: row.unread });
+        else clearPendingForTab(tabId);
+        if (visible) {
+          sendTrayEvent(tabId, "view");
+          acknowledgeAgentTurnFailure(tabId, "restore");
+        }
+      }
+      if (payload.restore) syncTaskbarBadge(pendingCompletionsRef.current);
       if (payload.binding) {
         if (bindHistorySessionIdToTab(tabId, payload.binding, true)) prefetchHistoryForTabSilently(tabId, true);
         return;
@@ -9717,7 +9871,7 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (!ptyByTabRef.current[resolvedTabId]) return;
-    const context = resolveHistoryTabLookupContext(resolvedTabId);
+    const context = payload.ptyId ? ownedTabContext(resolvedTabId) : resolveHistoryTabLookupContext(resolvedTabId);
     if (!context) return;
     const eventAt = Date.parse(payload?.timestamp || "");
     const currentTimer = agentTurnTimerByTabRef.current[resolvedTabId];
@@ -9830,7 +9984,7 @@ export default function CodexFlowManagerUI() {
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
       }
-      startAgentTurnTimer(resolvedTabId);
+      startAgentTurnTimer(resolvedTabId, { nativeId: payload.ptyId ? turnId : undefined });
       // 未确认的共享通知不能覆盖其他标签的轮次号。核对成功后才给真实终端登记轮次。
       if (!codex && !known && startCandidate && (last?.threadId || pending?.sessionId !== sessionId
         || pending.owners?.length !== 1 || pending.owners[0].id !== resolvedTabId)) return;
@@ -9844,7 +9998,9 @@ export default function CodexFlowManagerUI() {
       return;
     }
     if (payload.notificationKind === "failed" || payload.notificationKind === "interrupted") {
-      if (isSubagentCompletion || currentTimer?.status !== "working") return;
+      if (isSubagentCompletion) return;
+      if (currentTimer?.status !== "working") sendTrayEvent(resolvedTabId, "boundary");
+      if (currentTimer?.status !== "working") return;
       clearPendingOscCompletion(resolvedTabId, "external-ended");
       if (payload.notificationKind === "interrupted") {
         interruptAgentTurnTimer(resolvedTabId, "external-interrupted");
@@ -9891,19 +10047,26 @@ export default function CodexFlowManagerUI() {
   }, [failAgentTurnTimer, handleAgentCompletion, handleSubagentCompletion, interruptAgentTurnTimer, notifyLog, prefetchHistoryForTabSilently, resolveExternalTabId, resolveHistoryTabLookupContext, scheduleHistoryBindingRetry, t]);
 
   // 退出也用同一套确认。写入失败时，优先提醒用户复制内容。
-  useEffect(() => window.host.app?.onQuitConfirm?.(async ({ token, count }) => {
+  useEffect(() => window.host.app?.onQuitConfirm?.(async ({ token, count, canHide, ask, phase, flushOnly, draftFailed }) => {
     if (!token) return;
-    let accepted = false;
+    if (flushOnly) {
+      await window.host.app.respondQuitConfirm?.(token, { action: "cancel", remember: false, draftSaved: flushDraftsRef.current() });
+      return;
+    }
+    let accepted = false, hide = false, remember = false;
     try {
-      const saved = flushDraftsRef.current();
+      const saved = flushDraftsRef.current() && !draftFailed;
       accepted = await confirmAction({
         title: t("common:quitConfirm.title"),
-        message: [t("common:quitConfirm.message", { count }),
-          t(saved ? "common:quitConfirm.detail" : "common:quitConfirm.draftFailed")].join("\n"),
-        confirmLabel: t("common:quitConfirm.quit"),
+        message: [count > 0 && t("common:quitConfirm.message", { count }),
+          (phase === "recording" || phase === "paused") && t("common:tray.saveBeforeQuit"),
+          (!saved || count > 0) && t(saved ? "common:quitConfirm.detail" : "common:quitConfirm.draftFailed")].filter(Boolean).join("\n"),
+        checks: ask ? [{ label: t("common:tray.remember"), onConfirm: () => { remember = true; } }] : undefined,
+        alternative: ask ? { label: t("common:tray.hide"), disabled: !canHide, choose: () => { hide = true; } } : undefined,
+        confirmLabel: t("common:tray.quit"),
       });
     } finally {
-      await window.host.app.respondQuitConfirm?.(token, accepted);
+      await window.host.app.respondQuitConfirm?.(token, { action: accepted ? hide ? "hide" : "quit" : "cancel", remember });
     }
   }), [t]);
 
@@ -10076,6 +10239,7 @@ export default function CodexFlowManagerUI() {
     if (!project) return;
     setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, false));
   }, []);
+
 
   /**
    * 移除列表条目并将其子项目提升到顶层。
@@ -10314,6 +10478,19 @@ export default function CodexFlowManagerUI() {
     }
     return target;
   }, [upsertProjectInList]);
+  useEffect(() => {
+    if (!requestedProject) return;
+    let cancelled = false;
+    void resolveProjectByPathAsync(requestedProject).then(project => {
+      if (cancelled) return;
+      setRequestedProject("");
+      if (!project) return;
+      unhideProject(project);
+      suppressAutoSelectRef.current = true;
+      setSelectedProjectId(project.id);
+    });
+    return () => { cancelled = true; };
+  }, [requestedProject, resolveProjectByPathAsync, unhideProject]);
 
   /**
    * 为指定项目打开（或激活）Git 工作台标签。
@@ -20198,6 +20375,7 @@ export default function CodexFlowManagerUI() {
           network: networkPrefs,
           codexAccount: { recordEnabled: codexAccountRecordEnabled },
           defaultIde: defaultIdePrefs,
+          tray: trayPrefs,
           capture: captureSettings,
           terminalFontFamily,
           terminalTheme,
@@ -20293,7 +20471,8 @@ export default function CodexFlowManagerUI() {
                 autoCommitEnabled: nextGitWorktreeAutoCommitEnabled,
                 copyRulesOnCreate: nextGitWorktreeCopyRulesOnCreate,
               },
-              capture: v.capture,
+              ...v.tray,
+              ...(v.capture ? { capture: v.capture } : {}),
               terminalFontFamily: nextFontFamily,
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
@@ -20309,7 +20488,6 @@ export default function CodexFlowManagerUI() {
               },
               history: { includeWslRoots: v.includeWslHistory },
             });
-            setCaptureSettings(normalizeCapture(saved.capture));
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setIncludeWslHistory(saved.history?.includeWslRoots === true);
             if (v.aiControlAutoAllow && Object.entries(v.aiControlAutoAllow).some(([key, value]) => saved.aiControlAutoAllow?.[key as ControlPermission] !== value))

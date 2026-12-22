@@ -4,6 +4,7 @@ type Notice = { title?: string; message?: string };
 type Confirmation = Notice & {
   title: string;
   confirmLabel: string;
+  alternative?: { label: string; disabled?: boolean; choose: () => void };
   details?: { label: string; text: string; expanded?: boolean; hidePreview?: boolean }[];
   checksLabel?: string;
   checks?: { label: string; onConfirm: () => void }[];

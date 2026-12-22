@@ -21,7 +21,9 @@ import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "./settings-
 import "./settings-dialog.css";
 import { Crop } from "lucide-react";
 import { CaptureRecords, CaptureSettingsSection } from "../capture/capture-settings";
-import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
+import { TraySection } from "./tray-section";
+import type { TraySettings } from "../../../../electron/trayState";
+import { DEFAULT_CAPTURE, mergeCapture, type CapturePatch, type CaptureSettings } from "../../../../electron/captureSettings";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
@@ -154,6 +156,7 @@ export type SettingsDialogProps = {
     network?: NetworkPrefs;
     codexAccount: CodexAccountPrefs;
     defaultIde: IdeOpenPrefs;
+    tray?: Partial<TraySettings>;
     capture?: CaptureSettings;
     terminalFontFamily: string;
     terminalTheme: TerminalThemeId;
@@ -187,7 +190,8 @@ export type SettingsDialogProps = {
     network: NetworkPrefs;
     codexAccount: CodexAccountPrefs;
     defaultIde: IdeOpenPrefs;
-    capture?: CaptureSettings;
+    tray?: Partial<TraySettings>;
+    capture?: CapturePatch;
     terminalFontFamily: string;
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
@@ -332,7 +336,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
 }) => {
   const { t } = useTranslation(["settings", "common", "providers"]);
   const [activeSection, setActiveSection] = useState<SectionKey>("basic");
-  const [capture, setCapture] = useState(DEFAULT_CAPTURE);
+  const [tray, setTray] = useState<Partial<TraySettings>>({});
+  const [captureDraft, setCapture] = useState<CapturePatch>({});
+  const capture = useMemo(() => mergeCapture(values.capture ?? DEFAULT_CAPTURE, captureDraft), [values.capture, captureDraft]);
   const [availableLangs, setAvailableLangs] = useState<string[]>(DEFAULT_LANGS);
   const [pwshAvailable, setPwshAvailable] = useState<boolean | null | "unknown">(null);
   const [pwshPath, setPwshPath] = useState<string>("");
@@ -741,7 +747,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
     if (initFromValuesOnceRef.current) return;
     initFromValuesOnceRef.current = true;
-    setCapture(values.capture ?? DEFAULT_CAPTURE);
+    setTray({});
+    setCapture({});
     if (captureFocus) setActiveSection("capture");
     else if (networkFocus) setActiveSection("networkAccount");
 
@@ -1437,6 +1444,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   <EditorSettingsButton value={defaultIde} onChange={setDefaultIde} />
                 </SettingsRow>
               </section>
+              <TraySection current={values.tray} changes={tray} change={setTray} open={open}/>
               <section className="settings-group">
                 <h3 className="settings-heading">{t("settings:experimental.title")}</h3>
                 <div className="settings-body">
@@ -2167,7 +2175,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
         key,
         title: t("capture:title"),
         description: t("capture:settings"),
-        content: <CaptureSettingsSection focus={captureFocus} value={capture} onChange={setCapture} />,
+        content: <CaptureSettingsSection focus={captureFocus} value={capture} onChange={patch => setCapture(prev => mergeCapture(prev, patch))} />,
       };
       if (key === "terminal") {
         return {
@@ -2885,6 +2893,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     refreshWorktreeProfilesInfo,
     handleScanOrphanedSubagents,
     t,
+    tray, values.tray, open,
     capture,
     captureFocus,
     terminalFontFamily,
@@ -3045,7 +3054,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                             autoCommitEnabled: gitWorktreeAutoCommitEnabled,
                             copyRulesOnCreate: gitWorktreeCopyRulesOnCreate,
                           },
-                          capture,
+                          tray, ...(Object.keys(captureDraft).length ? { capture: captureDraft } : {}),
 	                        terminalFontFamily: normalizeTerminalFontFamily(terminalFontFamily),
 	                        terminalTheme,
                           terminalCapabilities,

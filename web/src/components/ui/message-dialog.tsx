@@ -81,6 +81,8 @@ export function MessageDialogHost() {
             className="h-9 min-w-20" onClick={() => messageDialogs.finish(request, false)}>
             {confirmLabel ? t("cancel") : t("close")}
           </Button>
+          {request.alternative && <Button variant="outline" className="h-9 min-w-20" disabled={request.alternative.disabled}
+            onClick={() => { request.alternative?.choose(); messageDialogs.finish(request, true, checked); }}>{request.alternative.label}</Button>}
           {confirmLabel && <Button variant={request.checks?.length ? "default" : "danger"} className="h-9 min-w-20 max-w-full truncate"
             onClick={() => messageDialogs.finish(request, true, checked)}>{confirmLabel}</Button>}
         </div>

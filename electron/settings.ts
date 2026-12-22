@@ -142,7 +142,9 @@ export type ProvidersSettings = {
   env: Record<ProviderId, ProviderEnv>;
 };
 
-export type AppSettings = {
+import { traySettings, type TraySettings } from "./trayState";
+export type AppSettings = Partial<TraySettings> & {
+  loginPath?: string;
   capture?: CaptureSettings;
   /** 仅由另存成功更新，独立于设置弹窗内的草稿。 */
   captureLastSaveFolder?: string;
@@ -570,7 +572,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
     gitWorktree: { ...DEFAULT_GIT_WORKTREE },
     ideOpen: { ...DEFAULT_IDE_OPEN },
   };
-  const merged = Object.assign({}, defaults, raw);
+  const merged = Object.assign({}, defaults, raw, traySettings(raw));
   merged.messageSendShortcut = raw.messageSendShortcut === "enter" ? "enter" : "ctrl_enter";
   // experimental 由主进程统一维护（全局共享），不写入/不读取 profile settings.json，避免各 profile 状态不一致。
   try { delete (merged as any).experimental; } catch {}

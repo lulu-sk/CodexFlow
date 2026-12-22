@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { pageEvents, replacesActiveTurn, taskStep, type PageEvent, type TaskEvent, type TrayTask } from "./trayState";
 import { sha256Hex } from "./agentSessions/shared/crypto";
 import { uncToWsl } from "./wsl";
 import { findBestMatchingDirKeyScope, normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
@@ -14,15 +15,16 @@ type Item = IndexedTurnItem;
 type Input = { text: string; at: number; through?: number; turnId?: string };
 type Proof = { session: string; file: string; key: string; turnId?: string };
 type Turn = {
-  start: number; end?: number; outcome?: "done" | "failed" | "interrupted"; prompts: Map<string, number>; conflicts: Set<string>;
-  reading: number; versions: Map<string, { date: number; offset?: number }>; proofs: Map<string, Proof>; confirmed?: string; nativeId?: string; last?: Notice; lastAt?: number;
+  start: number; end?: number; prompts: Map<string, number>; conflicts: Set<string>;
+  reading: number; versions: Map<string, { date: number; offset?: number }>; proofs: Map<string, Proof>; confirmed?: string; nativeId?: string; receivedStart?: boolean; last?: Notice; lastAt?: number;
 };
 type Terminal = {
+  tray: TrayTask;
   id: string; tab: string; provider: string; paths: string[]; owner?: number; session?: string;
   hashes: string[]; prepared?: { key: string; at: number }; name?: string; turn?: Turn; queue: Notice[]; seen: Set<string>; retired: Set<string>;
 };
 type Pending = { event: Notice; candidates: Map<Terminal, Turn>; expires: number };
-type Delivery = Notice & { ptyId: string; startedAt?: number; binding?: string; restore?: boolean; finishedAt?: number; outcome?: Turn["outcome"] };
+type Delivery = Notice & { tray?: TrayTask;  ptyId: string; startedAt?: number; binding?: string; restore?: boolean; finishedAt?: number; outcome?: TrayTask["outcome"] };
 const PENDING_MS = 120_000;
 
 /** 已提交的轮次在结束后仍可短暂等待索引补齐。 */
@@ -52,25 +54,45 @@ export class SessionOwnership {
   private readonly live = new Map<string, Terminal>();
   private pending: Pending[] = [];
   private readonly reads = new Map<string, Promise<Input | undefined>>();
-  constructor(private readonly send: (owner: number, message: Delivery) => void) {}
+  constructor(private readonly send: (owner: number, message: Delivery) => void, private readonly changed?: () => void,
+    private readonly replaceTurn?: (id: string, previous: number, next: number) => void) {}
+
+  /** 每个标签只保留当前轮。页面换手期间也从这里读取。 */
+  tasks() {
+    return Array.from(this.live.values(), t => t.tray);
+  }
+
+  /** 全部语义事件串行落入同一份状态，页面不写回等待、失败或未读快照。 */
+  private step(t: Terminal, event: TaskEvent, turn = t.tray.turn) {
+    const next = taskStep(t.tray, event, turn, Date.now());
+    if (!next) this.live.delete(t.id);
+    else if (next === t.tray) return;
+    else {
+      const previous = t.tray;
+      t.tray = next;
+      if (replacesActiveTurn(previous, next)) this.replaceTurn?.(t.id, previous.turn, next.turn);
+    }
+    this.changed?.();
+  }
 
   /** 仅由成功创建终端的主进程登记，启动编号优先于页面快照。 */
   open(id: string, tab: string, provider: string, paths: string[], owner: number, session?: string, hashes: string[] = []) {
     if (!tab || !id) return;
     this.live.set(id, { id, tab, provider, hashes, paths: paths.map(normalizeDirKeyScopeValue).filter(Boolean),
-      owner, session, queue: [], seen: new Set(), retired: new Set() });
+      owner, session, tray: { tab, provider, session: session || "", project: "", name: "", state: "idle", turn: 0, at: 0, running: false, unread: 0 }, queue: [], seen: new Set(), retired: new Set() });
   }
 
   /** 退出时清除事件，不能把多候选事件转给剩下的终端。 */
   close(id: string) {
     const terminal = this.live.get(id);
     if (!terminal) return;
-    this.live.delete(id);
+    this.step(terminal, "close");
     this.retire(terminal);
   }
 
   /** 移除已失效的轮次，不连带删除同批次其他终端等待的事件。 */
   private retire(t: Terminal) {
+    t.queue.length = 0;
     const now = Date.now();
     this.pending = this.pending.filter(p => {
       p.candidates.delete(t);
@@ -80,7 +102,20 @@ export class SessionOwnership {
 
   /** 页面销毁时终端仍可移回主窗口，交接期间暂存已确认事件。 */
   releaseWindow(owner: number) {
-    for (const t of this.live.values()) if (t.owner === owner) t.owner = undefined;
+    for (const t of this.live.values()) if (t.owner === owner) {
+      this.step(t, "reload");
+      t.owner = undefined;
+    }
+  }
+
+  /** 摘要只提供名称和秒表。重载后的空页面不能抹掉任何任务。 */
+  rememberTray(owner: number, tasks: Map<string, TrayTask>) {
+    for (const t of this.live.values()) if (t.owner === owner) {
+      const row = tasks.get(t.tab);
+      if (!row || row.turn !== t.tray.turn) continue;
+      t.tray = { ...taskStep(t.tray, "clock", row.turn, row.at, row)!, name: row.name, project: row.project,
+        session: row.session || t.session || t.tray.session };
+    }
   }
 
   /** 通知被点击时才查询当前窗口。 */
@@ -120,7 +155,8 @@ export class SessionOwnership {
       if (typeof name === "string") t.name = name.slice(0, 256);
       t.owner = owner;
       const turn = t.turn;
-      this.deliver(t, {}, { restore: true, binding: turn?.confirmed, finishedAt: turn?.end, outcome: turn?.outcome });
+      this.step(t, "attach");
+      this.deliver(t, {}, { restore: true, tray: t.tray, binding: turn?.confirmed, finishedAt: turn?.end, outcome: t.tray.outcome });
       const queue = t.queue.splice(0);
       if (turn?.last && !turn.end && !queue.includes(turn.last)) queue.push(turn.last);
       for (const event of queue) this.deliver(t, event);
@@ -128,7 +164,14 @@ export class SessionOwnership {
     }
     if (owner !== t.owner) return false;
     if (action === "release") {
+      this.step(t, "release");
       t.owner = undefined;
+      return true;
+    }
+    if (action === "tray") {
+      if (at !== t.tray.turn || !pageEvents.includes(value as PageEvent)) return false;
+      if ((value === "approval" || value === "question" || value === "resumed") && t.provider !== "codex") return false;
+      this.step(t, value as PageEvent, at);
       return true;
     }
     if (!Number.isSafeInteger(at) || at <= 0 || at > Date.now() + 2000) return false;
@@ -142,13 +185,20 @@ export class SessionOwnership {
       if (t.turn && at <= t.turn.start) return false;
       if (t.turn?.nativeId) remember(t.retired, t.turn.nativeId);
       this.retire(t);
-      t.turn = { start: at, reading: 0, prompts: new Map(), conflicts: new Set(), versions: new Map(), proofs: new Map() };
+      this.step(t, "start", at);
+      t.turn = this.newTurn(at, typeof name === "string" && name.length <= 512 ? name : undefined);
     }
     const turn = t.turn;
-    if (!turn || turn.start !== at || turn.end) return false;
+    if (!turn || turn.start !== at) return false;
+    if (action === "resume" && t.provider === "codex" && t.tray.outcome === "failed") {
+      delete turn.end;
+      this.step(t, "resume");
+      return true;
+    }
+    if (turn.end) return false;
     if (action === "finish" || action === "cancel") {
       turn.end = Date.now();
-      turn.outcome = action === "finish" ? "done" : value === "failed" ? "failed" : "interrupted";
+      this.step(t, action === "finish" ? value === "unread" ? "finish" : "visible" : value === "failed" ? "fail" : "interrupt");
       delete turn.last;
       if (action === "cancel") turn.prompts.clear();
       return true;
@@ -212,17 +262,38 @@ export class SessionOwnership {
     this.pending.push({ event, candidates: new Map(eligible.map(t => [t, t.turn!])), expires: Date.now() + PENDING_MS });
   }
 
+  /** 已核实的原生换轮和本地提交使用相同的空白轮次。 */
+  private newTurn(start: number, nativeId?: string): Turn {
+    return { start, nativeId, reading: 0, prompts: new Map(), conflicts: new Set(), versions: new Map(), proofs: new Map() };
+  }
+
   /** 拒绝已处理轮次、过期回执和重复文件事件。 */
   private forward(t: Terminal, event: Notice) {
-    const turn = t.turn;
+    let turn = t.turn;
     const at = Date.parse(event.timestamp || "");
     const start = event.notificationKind === "started";
     if ((event.eventId && t.seen.has(event.eventId)) || (event.turnId && t.retired.has(event.turnId))) return;
+    // 移交窗口期间没有页面建立首轮计时，按原生起点回放，避免排队时间被算成事件延迟。
+    if (!turn && start && t.owner === undefined && Number.isFinite(at) && at > 0 && at <= Date.now() + 2000 && !event.agentType) {
+      this.retire(t);
+      this.step(t, "start", at);
+      turn = t.turn = this.newTurn(at, event.turnId);
+    }
     if (turn?.end && event.turnId && event.turnId === turn.nativeId) return;
     if (turn && (at < turn.start || at < (turn.lastAt || 0) || (turn.end && (!start || !(at > turn.end))))) return;
-    if (turn && !turn.end) {
+    if (turn) {
       if (turn.nativeId && event.turnId && turn.nativeId !== event.turnId && !start) return;
-      if (start && turn.nativeId && event.turnId && turn.nativeId !== event.turnId) remember(t.retired, turn.nativeId);
+      // 无轮次号时只认新的主请求，工具回传不会产生 started。
+      const freshPrompt = !event.turnId && !turn.nativeId && (t.provider === "claude" || t.provider === "antigravity")
+        && at > (turn.lastAt ?? turn.start) && (turn.receivedStart || t.tray?.state === "notice" || t.queue.some(e => e.notificationKind === "attention"));
+      if (start && (turn.end || freshPrompt || turn.nativeId && event.turnId && turn.nativeId !== event.turnId)) {
+        if (!Number.isFinite(at) || at <= turn.start || at > Date.now() + 2000 || event.agentType) return;
+        if (turn.nativeId) remember(t.retired, turn.nativeId);
+        this.retire(t);
+        this.step(t, "start", at);
+        turn = t.turn = this.newTurn(at, event.turnId);
+      }
+      if (start) turn.receivedStart = true;
       if (event.turnId) turn.nativeId = event.turnId;
       if (Number.isFinite(at)) turn.lastAt = at;
       if (!event.notificationKind || start) turn.last = event;

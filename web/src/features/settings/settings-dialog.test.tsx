@@ -8,6 +8,7 @@ import { previewAppLanguage } from "@/i18n/setup";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
+import { TraySection } from "./tray-section";
 import { loadEngineRoots } from "./engine-files";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
@@ -463,4 +464,33 @@ it("没有会话时仍能找到已存在的本机规则目录", async () => {
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it("S05 系统禁用的登记可以直接移除或显式恢复", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { settings: { getLoginStatus: async () => ({ supported: true, status: "loginDisabled" }) } });
+  const node = document.createElement("div"), root = createRoot(node), change = vi.fn();
+  try {
+    await act(async () => root.render(<TraySection current={{ launchAtLogin: true }} changes={{}} change={change} open/>));
+    const label = Array.from(node.querySelectorAll("label")).find(l => l.textContent?.includes("tray.loginDisabled"))!;
+    const input = label.querySelector("input")!;
+    expect(input.checked).toBe(true);
+    await act(async () => input.click());
+    expect(change).toHaveBeenCalledWith({ launchAtLogin: false, hideOnLogin: false });
+    await act(async () => Array.from(node.querySelectorAll("button")).find(b => b.textContent === "tray.loginRestore")!.click());
+    expect(change).toHaveBeenLastCalledWith({ launchAtLogin: true });
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});
+
+it.each(["loginOn", "loginDisabled"])("S05 %s 系统有登记但本地未开启时静默选项不误恢复禁用项", async status => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { settings: { getLoginStatus: async () => ({ supported: true, status }) } });
+  const node = document.createElement("div"), root = createRoot(node), change = vi.fn();
+  try {
+    await act(async () => root.render(<TraySection current={{ launchAtLogin: false }} changes={{}} change={change} open/>));
+    const input = Array.from(node.querySelectorAll("label")).find(l => l.textContent?.includes("tray.hideOnLogin"))!.querySelector("input")!;
+    await act(async () => input.click());
+    if (status === "loginOn") expect(change).toHaveBeenCalledWith({ launchAtLogin: true, hideOnLogin: true });
+    else expect(change).not.toHaveBeenCalled();
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
 });

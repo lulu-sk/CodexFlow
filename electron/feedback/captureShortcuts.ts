@@ -8,10 +8,10 @@ import { getBaseUserDataDir, getFeatureFlags } from "../featureFlags";
 
 /** 最近聚焦主窗口或贴图的实例可以在后台响应截图和贴图。 */
 export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolean, shortcuts: () => CaptureSettings["shortcuts"],
-  captureStandalone: (win: BrowserWindow) => void) {
+  captureStandalone: (win: BrowserWindow) => void, disabled = () => false, conflicts?: (keys: string[]) => void) {
   const directory = getFeatureFlags().multiInstanceEnabled ? getBaseUserDataDir() : undefined;
   const name = "capture-shortcut-owner";
-  const registered = new Set<string>();
+  let registered = new Set<string>();
   const unresponsive = new WeakMap<BrowserWindow, boolean>();
   let last: BrowserWindow | undefined;
   let token = "";
@@ -21,6 +21,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
 
   /** 每次聚焦使用新标识，崩溃遗留的标识不会被新进程复用。 */
   function claim(win: BrowserWindow) {
+    if (disabled()) return;
     last = win;
     if (!directory) return;
     token = randomUUID();
@@ -42,13 +43,13 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
     watcher?.close();
     watcher = undefined;
     for (const key of registered) globalShortcut.unregister(key);
-    registered.clear();
+    registered = new Set<string>();
   }
 
   /** 前台通常只检测占用，页面无响应时由主进程临时接管截图键。 */
   function bind(sender?: BrowserWindow) {
     release();
-    if (quitting || !ownsShortcuts()) return;
+    if (quitting || disabled() || !ownsShortcuts()) return;
     const { insert, pin, restore } = shortcuts();
     const focused = BrowserWindow.getFocusedWindow();
     const stalled = focused && unresponsive.get(focused);
@@ -65,13 +66,14 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
     }
     /** 旧实例可能还没收到文件通知，只重试被占用的键。 */
     function attempt(remaining: number) {
-      if (!ownsShortcuts()) return release();
+      if (quitting || disabled() || !ownsShortcuts()) return release();
+      const active = registered;
       for (const key of pending) {
         try {
           if (globalShortcut.register(key, () => {
             // 通知可能晚于按键到达，派发前再核对一次。
-            if (!registered.has(key)) return;
-            if (!ownsShortcuts()) return release();
+            if (registered !== active || !registered.has(key)) return;
+            if (quitting || disabled() || !ownsShortcuts()) return release();
             const win = last && !last.isDestroyed() ? last : BrowserWindow.getAllWindows().find(allowed);
             if (!win || win.webContents.isDestroyed()) return;
             if (key === insert && unresponsive.get(win)) return captureStandalone(win);
@@ -88,6 +90,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
         return;
       }
       retry = undefined;
+      conflicts?.([...pending]);
       const win = sender ?? last;
       if ((sender || directory) && win && !win.isDestroyed() && !win.webContents.isDestroyed()) {
         win.webContents.send("capture:conflict", [...pending]);
@@ -132,7 +135,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
       owner.webContents.on("responsive", resume);
       owner.webContents.on("did-finish-load", resume);
     }
-    if (owner !== last && owner.isFocused()) claim(owner);
+    if (owner.isFocused() && (owner !== last || !ownsShortcuts())) claim(owner);
     last ??= owner;
     bind(owner);
   };

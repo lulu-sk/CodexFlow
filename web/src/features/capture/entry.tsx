@@ -16,12 +16,22 @@ export type Destination = { key: string; input: HTMLTextAreaElement; options: Pe
 export type Request = { mode: Mode; target?: Destination; focus: HTMLElement | null; waitForMenu: boolean; desktop: () => Promise<DesktopResult | undefined> };
 
 /** 应用内入口，快捷键避开终端和输入法。 */
-export function useScreenshot(settings: CaptureSettings, target: () => Destination | undefined, openSettings: (focus: string) => void) {
+export function useScreenshot(settings: CaptureSettings, target: () => Destination | undefined, openSettings: (focus: string) => void, disabled = false) {
+  const disabledRef = useRef(disabled);
+  disabledRef.current = disabled;
   const { t } = useTranslation("capture");
   const [request, setRequest] = useState<Request>();
   const [menu, setMenu] = useState<{ x: number; y: number }>();
-  const [error, setError] = useState("");
-  const [conflict, setConflict] = useState("");
+  const [error, displayError] = useState("");
+  /** 同一贴图错误反复出现时也要恢复隐藏窗口。 */
+  function setError(message: string) {
+    displayError(message);
+    if (message) window.host.app?.revealCaptureError?.();
+  }
+  const [captureConflict, setConflict] = useState("");
+  const [recordConflict, setRecordConflict] = useState("");
+  const conflict = [captureConflict, recordConflict].filter(Boolean).join(", ");
+
   const current = useRef(target);
   current.current = target;
   const { insert, feedback, pin, restore } = settings.shortcuts;
@@ -57,7 +67,7 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
     if (request) return;
     /** 输入法和快捷键录制期间让出按键。 */
     function key(e: KeyboardEvent) {
-      if (e.isComposing || e.repeat || e.defaultPrevented) return;
+      if (disabledRef.current || e.isComposing || e.repeat || e.defaultPrevented) return;
       const combo = shortcutOf(e);
       if (!combo || (combo !== insert && combo !== feedback && combo !== pin && combo !== restore)) return;
       if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
@@ -77,11 +87,17 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
   useEffect(() => {
     if (insert) void import("./session");
     setConflict("");
-    const unsubscribe = window.host.capture.onShortcutConflict(keys => setConflict(keys.join(", ")));
+    const unsubscribe = window.host.capture.onShortcutConflict((keys, source) => (source === "recording" ? setRecordConflict : setConflict)(keys.join(", ")));
     void window.host.capture.bind();
     return unsubscribe;
   }, [insert,pin,restore]);
+  useEffect(() => window.host.app?.onTrayCommand?.(({ action }) => {
+    if (action === "input") start("input");
+    if (action === "pin") void pastePin();
+    if (action === "restore") void restorePin();
+  }), [request, settings]);
   useEffect(() => window.host.capture.onShortcut(mode => {
+    if (disabledRef.current) return;
     // 切回前台前已排队的全局按键也要避开快捷键录制。
     if (document.activeElement?.hasAttribute("data-cf-shortcut-recorder")) return;
     if (mode === "restore") void restorePin();
@@ -103,7 +119,7 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
     start, setMenu,
     overlay: <>
       <RecordingControls />
-      {conflict && <button className="fixed bottom-5 left-5 z-[9999] rounded bg-black/90 p-2 text-white" onClick={() => setConflict("")}>{t("reserved")} {conflict} ×</button>}
+      {!disabled && conflict && <button className="fixed bottom-5 left-5 z-[9999] rounded bg-black/90 p-2 text-white" onClick={() => { setConflict(""); setRecordConflict(""); }}>{t("reserved")} {conflict} ×</button>}
       {menu && <CaptureMenu at={menu} pinKey={pin} restoreKey={restore} onRestore={restorePin} insertKey={insert} feedbackKey={feedback} onClose={() => setMenu(undefined)}
         onInsert={() => start("input")} onFeedback={() => start("feedback")} onSettings={focus => openSettings(focus ?? "capture")} onPin={pastePin}/>}
       {error && <button className="fixed bottom-5 left-5 z-[9999] rounded-apple bg-black/80 p-2 text-white" onClick={() => setError("")}>{error} ×</button>}

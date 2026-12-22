@@ -299,13 +299,25 @@ contextBridge.exposeInMainWorld('host', {
     /**
      * 监听主进程发起的“退出确认”请求（用于渲染进程自定义弹窗样式）。
      */
-    onQuitConfirm: (handler: (payload: { token: string; count: number }) => void) => {
-      const listener = async (_: unknown, payload: { token: string; count: number }) => {
+    revealCaptureError: () => ipcRenderer.send("app.revealCaptureError"),
+    trayReady: () => ipcRenderer.send("tray.ready"),
+    onTrayCommand: (handler: (command: import("./trayState").TrayCommand) => void) => {
+      const listener = (_: unknown, command: import("./trayState").TrayCommand) => {
+        if (["settings", "history", "project", "notice", "input", "pin", "restore"].includes(command?.action)) handler(command);
+      };
+      ipcRenderer.on("tray:command", listener);
+      return () => ipcRenderer.off("tray:command", listener);
+    },
+    reportHistoryScope: (args: import("./trayState").TrayHistoryScope) => ipcRenderer.send("tray.historyScope", args),
+    reportReducedMotion: (value: boolean) => ipcRenderer.send("app.reportReducedMotion", value),
+    onQuitConfirm: (handler: (payload: import("./quitConfirmBridge").QuitConfirmRequestPayload) => void) => {
+      const listener = async (_: unknown, payload: import("./quitConfirmBridge").QuitConfirmRequestPayload) => {
         try {
+          if (payload.flushOnly) return await handler(payload);
           const result = await ipcRenderer.invoke("app.quitConfirm.accept", payload.token);
           if (result?.ok) await handler(payload);
         } catch {
-          await ipcRenderer.invoke("app.quitConfirm.respond", { token: payload.token, ok: false }).catch(() => {});
+          await ipcRenderer.invoke("app.quitConfirm.respond", { token: payload.token, action: "cancel" }).catch(() => {});
         }
       };
       ipcRenderer.on('app:quitConfirm', listener);
@@ -322,8 +334,8 @@ contextBridge.exposeInMainWorld('host', {
     /**
      * 回复主进程的“退出确认”结果。
      */
-    respondQuitConfirm: async (token: string, ok: boolean): Promise<{ ok: boolean; error?: string }> => {
-      try { return await ipcRenderer.invoke('app.quitConfirm.respond', { token, ok }); } catch (e) { return { ok: false, error: String(e) } as any; }
+    respondQuitConfirm: async (token: string, choice: import("./trayState").QuitChoice): Promise<{ ok: boolean; error?: string }> => {
+      try { return await ipcRenderer.invoke('app.quitConfirm.respond', { token, ...choice }); } catch (e) { return { ok: false, error: String(e) } as any; }
     },
     createDetachedTabWindow: async (options?: { windowId?: string; x?: number; y?: number }): Promise<{ ok: boolean; windowId?: string; error?: string }> => {
       try { return await ipcRenderer.invoke("app.createDetachedTabWindow", options || null); } catch (e) { return { ok: false, error: String(e) } as any; }
@@ -843,6 +855,12 @@ contextBridge.exposeInMainWorld('host', {
     
   },
   settings: {
+    getLoginStatus: () => ipcRenderer.invoke("settings.loginStatus"),
+    onTray: (handler: (value: import("./trayState").TraySettings & { capture?: import("./captureSettings").CaptureSettings }) => void) => {
+      const listener = (_: unknown, value: import("./trayState").TraySettings & { capture?: import("./captureSettings").CaptureSettings }) => handler(value);
+      ipcRenderer.on("tray:settings", listener);
+      return () => ipcRenderer.off("tray:settings", listener);
+    },
     get: async () => {
       return await ipcRenderer.invoke('settings.get');
     },
@@ -976,10 +994,10 @@ contextBridge.exposeInMainWorld('host', {
       ipcRenderer.send('notifications:setBadge', { count });
     },
     // 同步任务栏角标状态，错误优先，其次完成数量，最后运行中提示。
-    setTaskbarBadgeState: (state: { errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }) => {
+    setTaskbarBadgeState: (state: { tasks?: import("./trayState").TrayTask[]; errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }) => {
       ipcRenderer.send('notifications:setBadge', state);
     },
-    showAgentCompletion: (payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
+    showAgentCompletion: (payload: { tabId: string; turn?: number; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
       ipcRenderer.send('notifications:agentComplete', payload);
     },
     // 监听外部完成及等待输入通知（各引擎 hook -> JSONL 桥接）。
@@ -1203,9 +1221,9 @@ contextBridge.exposeInMainWorld('host', {
       ipcRenderer.send("capture.recording", "status");
       return () => { ipcRenderer.off("capture.recording", listener); };
     },
-    onShortcutConflict: (callback: (keys: string[]) => void) => {
+    onShortcutConflict: (callback: (keys: string[], source?: "recording") => void) => {
       /** 只向页面传递最终注册失败的组合键。 */
-      const listener = (_: Electron.IpcRendererEvent, keys: string[]) => callback(keys);
+      const listener = (_: Electron.IpcRendererEvent, keys: string[], source?: "recording") => callback(keys, source);
       ipcRenderer.on("capture:conflict", listener);
       return () => { ipcRenderer.off("capture:conflict", listener); };
     },

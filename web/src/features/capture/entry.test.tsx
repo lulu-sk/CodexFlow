@@ -9,6 +9,32 @@ import { messageDialogs } from "@/lib/message-dialog";
 vi.mock("i18next", () => ({ t: (key: string) => key }));
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
+it.each(["F6", "F7", "F8", "F9"])("K44 %s 禁用不吞键，恢复可用，鼠标不受影响", async code => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const onShortcut = vi.fn(), onTrayCommand = vi.fn(), pin = vi.fn(), restorePin = vi.fn().mockResolvedValue({ ok: true });
+  vi.stubGlobal("host", { app: { onTrayCommand }, capture: { bind: vi.fn(), onShortcutConflict: vi.fn(), onShortcut, pin, restorePin, desktop: vi.fn() } });
+  const root = createRoot(document.createElement("div"));
+  const settings = { ...DEFAULT_CAPTURE, shortcuts: { insert: "F6", feedback: "F7", restore: "F8", pin: "F9" } };
+  /** 挂载真实的前台监听。 */
+  function Entry({ disabled }: { disabled: boolean }) {
+    useScreenshot(settings, () => undefined, () => {}, disabled);
+    return null;
+  }
+  const press = () => window.dispatchEvent(new KeyboardEvent("keydown", { key: code, code, cancelable: true }));
+  try {
+    await act(async () => root.render(<Entry disabled={false}/>));
+    const delayed = onShortcut.mock.calls[0][0];
+    await act(async () => root.render(<Entry disabled/>));
+    expect(press()).toBe(true);
+    delayed("pin");
+    expect(pin).not.toHaveBeenCalled();
+    await act(async () => onTrayCommand.mock.calls[0][0]({ action: "pin" }));
+    expect(pin).toHaveBeenCalledOnce();
+    await act(async () => root.render(<Entry disabled={false}/>));
+    await act(async () => { expect(press()).toBe(false); });
+  } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});
+
 it("主窗口独立显示录制时间、恢复浮条、暂停、继续和停止，结束时移除", async () => {
   const recording = vi.fn(), onRecording = vi.fn(), dispose = vi.fn();
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

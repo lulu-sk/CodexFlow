@@ -6,7 +6,7 @@ import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectValue } from "@/components/ui/select";
 import { SettingsRow, SettingsSelectTrigger as SelectTrigger } from "@/features/settings/settings-layout";
 import { checkShortcut, shortcutOf } from "./shortcuts";
-import { captureName, hdrOptions, historyKinds, MAX_HISTORY, type CaptureSettings, type Group, type HistoryKind } from "../../../../electron/captureSettings";
+import { captureName, hdrOptions, historyKinds, MAX_HISTORY, type CapturePatch, type CaptureSettings, type Group, type HistoryKind } from "../../../../electron/captureSettings";
 import type { HistoryInfo } from "../../../../electron/captureHistory";
 import { formatBytes } from "@/lib/utils";
 import { GROUPS } from "./privacy";
@@ -208,9 +208,9 @@ export function CaptureRecords({ focus, initial, title }: { focus?:boolean; init
 }
 
 /** “截图”栏目正文；focus 为 "shortcut" 时自动进入快捷键录制。 */
-export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: string; value: CaptureSettings; onChange: (value: CaptureSettings) => void }) {
+export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: string; value: CaptureSettings; onChange: (value: CapturePatch) => void }) {
   /** 修改设置页草稿。 */
-  const setCapture = (patch: Partial<CaptureSettings>) => onChange({ ...s, ...patch });
+  const setCapture = onChange;
   const [storage, setStorage] = useState<Awaited<ReturnType<typeof window.host.capture.storage>>>();
   const [error, setError] = useState("");
   const folder = s.saveFolder || storage?.lastFolder;
@@ -244,7 +244,7 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
     } catch { setError(translate("capture:folderError")); }
   }
   /** 改某一个快捷键。 */
-  const setShortcut = (which: keyof CaptureSettings["shortcuts"], v: string | null) => setCapture({ shortcuts: { ...s.shortcuts, [which]: v } });
+  const setShortcut = (which: keyof CaptureSettings["shortcuts"], v: string | null) => setCapture({ shortcuts: { [which]: v } });
   return (
     <div className="space-y-3">
       <section className="settings-group">

@@ -342,7 +342,7 @@ function schedulePersistWrite(index?: PersistIndex, details?: PersistDetails): v
  * 中文说明：使历史摘要派生缓存失效，确保索引变更后下次读取重新生成。
  */
 function invalidateIndexedSummaryCache(): void {
-  try { delete g.__indexer.indexedSummaryCache; } catch {}
+  try { delete g.__indexer.indexedSummaryCache; sessionEvents.historyChanged?.(); } catch {}
 }
 
 /** 安排一次缓存持久化队列处理，兼顾空闲去抖与持续写入的最大等待时间。 */
