@@ -124,6 +124,7 @@ export function useScreenshot(settings: CaptureSettings, target: () => Destinati
         onInsert={() => start("input")} onFeedback={() => start("feedback")} onSettings={focus => openSettings(focus ?? "capture")} onPin={pastePin}/>}
       {error && <button className="fixed bottom-5 left-5 z-[9999] rounded-apple bg-black/80 p-2 text-white" onClick={() => setError("")}>{error} ×</button>}
       {request && <React.Suspense fallback={null}><Session settings={settings} request={request} current={() => current.current()?.key} onPin={pastePin}
+        dismiss={() => setRequest(undefined)}
         close={() => { setRequest(undefined); request.focus?.focus({ preventScroll: true }); }} /></React.Suspense>}
     </>,
   };

@@ -237,7 +237,7 @@ it("选区用 Ctrl+Q 翻译，转反馈只预览成图，不重截、不插入�
     expect(finish).toHaveBeenCalledWith(expect.objectContaining({ feedback:[panel], pin:false, png:bytes }));
     const desktop = vi.fn().mockResolvedValue(finish.mock.calls[0][0]);
     const close = vi.fn();
-    await act(async () => root.render(<Session request={{ mode:"input", desktop, focus:null, waitForMenu:false }}
+    await act(async () => root.render(<Session dismiss={vi.fn()} request={{ mode:"input", desktop, focus:null, waitForMenu:false }}
       settings={settings} current={() => undefined} close={close} onPin={vi.fn()} />));
     expect(desktop).toHaveBeenCalledOnce();
     expect(host.querySelector("dialog[data-feedback][open] canvas")).toBeTruthy();
