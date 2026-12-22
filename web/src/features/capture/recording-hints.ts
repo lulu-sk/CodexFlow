@@ -3,12 +3,17 @@ import type { Style } from "./recording-media";
 
 // 点击圆环与键帽提示。尺寸、颜色和时间须与录制端 scripts/recorder/hints.h 保持一致。
 type Context = CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D;
-export type Hint = { event: Cue; age: number; count: number };
+/** steady 表示接着上一条显示，不重放入场动画。 */
+export type Hint = { event: Cue; age: number; count: number; steady: boolean };
 
 /** 快捷键、滚轮和鼠标按键分开处理。 */
 function kindOf(label: string) {
   return label.length > 1 ? "keys" : label === "↑" || label === "↓" ? "wheel" : "button";
 }
+/** 去掉单个字符键用来区分鼠标提示的前缀。 */
+export const cueText = (label: string) => label.replace(/^\+/, "");
+/** 判断是否为打字产生的按键，鼠标提示、快捷键和功能键除外。 */
+export const isTyping = (label: string) => label.length > 1 && !/^(?:(?:Win|Ctrl|Alt)\+|(?:Shift\+)?(?:F\d|Esc))/.test(label);
 /** 点击提示比快捷键短，两者随同一个停留设置等比变化。 */
 function lifeOf(kind: string, style: Style) {
   return kind === "keys" ? style.duration : style.duration * 760 / 1400;
@@ -27,17 +32,18 @@ export function activeHints(events: Cue[], style: Style, time: number, start: nu
     const event = events[i], age = now - event.time, kind = kindOf(event.label), life = lifeOf(kind, style);
     if (event.time < from || age >= style.duration) break;
     if (age >= life || !(kind === "keys" ? style.keys : style.clicks)) continue;
-    let count = 1;
+    let count = 1, steady = false;
     if (kind !== "button") {
       if (result.some(h => kindOf(h.event.label) === kind)) continue;
       for (let j = i - 1, last = event.time; j >= 0 && events[j].time >= from && last - events[j].time < life; j--) {
         if (kindOf(events[j].label) !== kind) continue;
+        steady = events[j].label === event.label || steady || isTyping(event.label);
         if (events[j].label !== event.label) break;
         last = events[j].time;
         count++;
       }
     }
-    result.push({ event, age, count });
+    result.push({ event, age, count, steady });
   }
   return result;
 }
@@ -48,10 +54,10 @@ const unit = (v: number) => Math.min(1, Math.max(0, v));
 const eased = (t: number) => 1 - (1 - unit(t)) ** 3;
 
 /** 圆环亮起的一侧表示按下的键，滚轮在外侧加箭头。 */
-export function drawClick(ctx: Context, { event, age, count }: Hint, style: Style) {
+export function drawClick(ctx: Context, { event, age, steady }: Hint, style: Style) {
   const { label } = event, life = lifeOf("button", style), wheel = kindOf(label) === "wheel";
-  const scale = style.size / 20 * (count > 1 ? 1 : 1 + 0.26 * (1 - eased(age / 170)));
-  const alpha = (count > 1 ? 1 : unit(age / 50)) * unit((life - age) / Math.min(260, life / 2));
+  const scale = style.size / 20 * (steady ? 1 : 1 + 0.26 * (1 - eased(age / 170)));
+  const alpha = (steady ? 1 : unit(age / 50)) * unit((life - age) / Math.min(260, life / 2));
   /** 按当前线宽和颜色画一段圆弧。 */
   const ring = (width: number, color: string, angle = Math.PI) => {
     ctx.lineWidth = width;
@@ -85,12 +91,12 @@ export function drawClick(ctx: Context, { event, age, count }: Hint, style: Styl
 
 let layer: OffscreenCanvas | undefined;
 /** 整排键帽在底部居中，先合成再统一淡出，避免透出内部图层。 */
-export function drawKeys(ctx: Context, { event, age, count }: Hint, style: Style) {
+export function drawKeys(ctx: Context, { event, age, count, steady }: Hint, style: Style) {
   layer ??= new OffscreenCanvas(1, 1);
   const g = layer.getContext("2d")!, font = '600 20px "Segoe UI", sans-serif', edge = 24, top = 78;
   g.font = font;
   let total = -8;
-  const row = event.label.split("+").map(name => {
+  const row = cueText(event.label).split("+").map(name => {
     const x = total + 8, w = Math.max(54, g.measureText(name).width + 40);
     total = x + w;
     return { name, x, w };
@@ -143,9 +149,9 @@ export function drawKeys(ctx: Context, { event, age, count }: Hint, style: Style
     g.fillStyle = "#fff";
     g.fillText(text, 0, 4.7);
   }
-  const enter = count > 1 ? 1 : eased(age / 150);
+  const enter = steady ? 1 : eased(age / 150);
   ctx.save();
-  ctx.globalAlpha = (count > 1 ? 1 : unit(age / 80)) * unit((style.duration - age) / Math.min(240, style.duration / 2));
+  ctx.globalAlpha = (steady ? 1 : unit(age / 80)) * unit((style.duration - age) / Math.min(240, style.duration / 2));
   ctx.drawImage(layer, Math.round((ctx.canvas.width - layer.width) / 2),
     Math.round(base - top * scale + 10 * (1 - enter) * scale));
   ctx.restore();

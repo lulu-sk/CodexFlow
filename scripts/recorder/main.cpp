@@ -224,6 +224,8 @@ void record(JsonObject cfg, bool test) {
   auto window = CreateWindow(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
   bool clicks = cfg.GetNamedBoolean(L"clicks", false), keys = cfg.GetNamedBoolean(L"keys", false),
        editable = cfg.GetNamedBoolean(L"editable", true), lost = false;
+  // 全部按键可能包含密码，只写入可删除的提示，不允许直接画进视频。
+  const bool allKeys = editable && cfg.GetNamedBoolean(L"allKeys", false);
   auto marks = cfg.GetNamedArray(L"marks", JsonArray());
   std::deque<Hint> hints;
   // shortcut: 沿用开始录制时的停止键和暂停键，录制中改键后新键会显示，需要时再增加更新指令。
@@ -439,7 +441,7 @@ void record(JsonObject cfg, bool test) {
             }
             hints.clear();
             if (!test) {
-              messages(hints, area, parts, marks, bar, -1, editable, false, false, ownKeys);
+              messages(hints, area, parts, marks, bar, -1, editable, false, false, false, ownKeys);
               subscribe(window, !paused && fresh && clicks, !paused && fresh && keys);
             } else if (!paused) {
               fresh = true;
@@ -465,7 +467,7 @@ void record(JsonObject cfg, bool test) {
           }
           puts("lost");
         }
-        if (!test) messages(hints, area, parts, marks, bar, paused || !fresh ? -1 : start, editable, clicks, keys, ownKeys);
+        if (!test) messages(hints, area, parts, marks, bar, paused || !fresh ? -1 : start, editable, clicks, keys, allKeys, ownKeys);
         // 普通录制沿用系统的显示变更通知，白电平只参与高动态范围转换。
         if (route && t >= nextCheck) {
           for (auto &name : names) require(whiteLevel(name.c_str()) == sdrWhite, "display");

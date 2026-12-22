@@ -19,6 +19,7 @@ import { finalize, headerOnly, idr, studio709 } from "./indexer";
 import { packetLimit, recordingFrameLimit, recordingIssue, checkVideo, encodingModes, probeAccepted, probeDelay, selectEncoding } from "./encoding";
 import { fragmentView, mediaResponse } from "./mediaResponse";
 import { recordingScreens, region, validConfig, validMarks } from "./region";
+import { panelPreferences } from "./preferences";
 
 const monitor = { x: -1920, y: -1080, w: 1920, h: 1080 };
 const helper = resolve("dist/electron/recorder.exe");
@@ -144,6 +145,11 @@ describe("录屏选区和来源", () => {
     expect(validConfig(config, devices)).toBe(true);
     expect(validConfig({ ...config, showControls: true }, devices)).toBe(true);
     expect(validConfig({ ...config, showControls: 1 } as any, devices)).toBe(false);
+    // 全部按键可能含密码，不能直接画进视频，也不会存为下次的默认值。
+    expect(validConfig({ ...config, editable: true, allKeys: true }, devices)).toBe(true);
+    expect(validConfig({ ...config, editable: false, allKeys: true }, devices)).toBe(false);
+    expect(validConfig({ ...config, allKeys: 1 } as any, devices)).toBe(false);
+    expect(panelPreferences({ allKeys: true })).toEqual({});
     expect(validConfig({ ...config, fps: 120, output: "hdr" }, devices)).toBe(true);
     for (const change of [{ pid: 0 }, { birth: "3" }, { gains: [100, 201, 0] }, { fps: 240 }, { output: "fake" as never }, { mic: "unknown" }])
       expect(validConfig({ ...config, ...change }, devices)).toBe(false);

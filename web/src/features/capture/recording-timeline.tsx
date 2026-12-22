@@ -5,6 +5,7 @@ import { Mouse, MousePointerClick, X } from "lucide-react";
 import type { Cue } from "../../../../electron/recording/region";
 import { clamp } from "./geometry";
 import { input, type Style } from "./recording-media";
+import { cueText } from "./recording-hints";
 
 /** 时间轴和卡片都按录制时钟显示分秒。 */
 export function clock(s: number, fine = false) {
@@ -124,10 +125,10 @@ function CueLane({ events, style, remove, seek, duration, width }: Pick<Props, "
             const click = e.label.length === 1;
             // 越过淡入时间再定位，暂停画面才能看到提示。
             const at = Math.min(duration, (e.time + Math.min(80, style.duration / 4)) / 1000);
-            const title = e.time / 1000 + "s " + e.label;
+            const text = cueText(e.label), title = e.time / 1000 + "s " + text;
             return <span key={i} className="group/cue relative flex items-center">
               <button onClick={() => seek(at)} title={title} aria-label={title} className={(open ? "min-w-0 flex-1 truncate rounded px-1 py-1 text-left text-[11px] hover:bg-white/10 " : "flex items-center gap-0.5 whitespace-nowrap rounded-full border border-white/10 bg-[#2a2c33] px-1 text-[9px] leading-4 text-white/80 ") + (style[click ? "clicks" : "keys"] ? "" : "opacity-30")}>
-                {open ? title : click ? (e.label === "L" || e.label === "R" ? <MousePointerClick className="my-[3px]" size={10} /> : <Mouse className="my-[3px]" size={10} />) : e.label}
+                {open ? title : click ? (e.label === "L" || e.label === "R" ? <MousePointerClick className="my-[3px]" size={10} /> : <Mouse className="my-[3px]" size={10} />) : text}
                 {!open && count > 1 && <span>×{count}</span>}
               </button>
               <button data-rec={"remove-cue-" + i} aria-label={t("reviewA.remove") + " " + title} title={title} onClick={() => remove(i)} className={(open ? "flex" : "absolute -right-2 -top-2 hidden group-hover/cue:flex group-focus-within/cue:flex") + " size-4 items-center justify-center rounded-full bg-[#ff453a] text-white"}><X size={10} /></button>

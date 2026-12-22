@@ -8,6 +8,7 @@ export type Mark = {
   label?: string;
 };
 export type Source = { name: string; id?: string; mic?: boolean; pid?: number; birth?: string };
+/** 单个字符是鼠标提示，单独按下的字符键以加号开头，例如 +L。 */
 export type Cue = { time: number; x: number; y: number; label: string };
 export type ToolbarMode = "auto" | "show" | "hide";
 export type RecordingStatus = { seconds: number; paused: boolean; lost: boolean; pauseKey?: string | null; keys: string[] };
@@ -19,6 +20,8 @@ export type Config = {
   showControls?: boolean;
   clicks: boolean;
   keys: boolean;
+  /** 仅对本次录制有效，可能录到密码，只允许与可删除的提示同用。 */
+  allKeys?: boolean;
   editable: boolean;
   gains: number[];
   stems: boolean;
@@ -96,6 +99,7 @@ export function validConfig(c: Config, devices: Source[]) {
     (c.output === undefined || c.output === "share" || c.output === "hdr") &&
     [15, 30, 60, 120].includes(c.fps) &&
     [c.cursor, c.clicks, c.keys, c.editable, c.stems].every((x) => typeof x === "boolean") &&
+    (c.allKeys === undefined || c.allKeys === false || (c.allKeys === true && c.editable)) &&
     (c.showControls === undefined || typeof c.showControls === "boolean") &&
     Array.isArray(c.gains) &&
     c.gains.length === 3 &&

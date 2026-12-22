@@ -1092,7 +1092,7 @@ export function Recorder() {
                       <Row
                         key={id}
                         id={id}
-                        title={label(id)}
+                        title={id === "keys" && c.allKeys ? t("barA.allKeys") : label(id)}
                         disabled={!allowed.current[id]}
                         on={c[id]}
                         onChange={(v) => input(id, v)}

@@ -1,6 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { applyVolume, exportBitrate, visibleEvents } from "./recording-media";
-import { activeHints } from "./recording-hints";
+import { activeHints, cueText, isTyping } from "./recording-hints";
 import { recordingBitrate } from "../../../../electron/recording/encoding";
 import { pinAnchor } from "../../../../electron/captureGeometry";
 
@@ -38,6 +38,21 @@ it("快捷键和滚轮只显示最新一条并合并连续次数，点击各自�
   expect(at(0.6, 0, { keys: false })).toEqual(["↓2", "L1", "L1"]);
   expect(at(0.6, 0, { clicks: false })).toEqual(["Ctrl+Z2"]);
   expect(at(3.3)).toEqual([]);
+});
+
+it("单独按下的字母不会当成鼠标点击，连续打字时直接换键帽", () => {
+  const style = { color: "", size: 20, bottom: 36, duration: 1400, clicks: true, keys: true };
+  const events = ([[0, "+L"], [200, "+↑"], [400, "Shift+F"], [600, "Ctrl+C"], [800, "Ctrl+V"]] as const).map(([time, label]) => ({ time, label, x: 0, y: 0 }));
+  /** 取某一时刻的提示，确认同一时刻只有一组键帽。 */
+  const at = (time: number) => activeHints(events, { ...style, clicks: false }, time, 0).map(h => [cueText(h.event.label), h.steady]);
+  expect(at(0.1)).toEqual([["L", false]]);
+  expect(at(0.3)).toEqual([["↑", true]]);
+  expect(at(0.5)).toEqual([["Shift+F", true]]);
+  // 快捷键仍有各自的入场动画。
+  expect(at(0.9)).toEqual([["Ctrl+V", false]]);
+  expect(activeHints(events, { ...style, keys: false }, 0.3, 0)).toEqual([]);
+  // 剪辑页据此提醒录屏含有打字内容，重新打开的录屏也适用。
+  expect(["+L", "Enter", "Shift+F", "L", "↑", "Ctrl+C", "Shift+F2", "Esc"].filter(isTyping)).toEqual(["+L", "Enter", "Shift+F"]);
 });
 
 it("重混按原时间轴恢复分段音量，裁剪不重置静音", () => {

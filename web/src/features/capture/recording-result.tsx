@@ -7,6 +7,7 @@ import { useRecorderShape } from "./recorder-shape";
 import { audition, input, overlay, safeCut, visibleEvents, type Cut, type Style } from "./recording-media";
 
 import { Btn, Confirm, Pop, Slider, Switch, Tip } from "./recorder-controls";
+import { isTyping } from "./recording-hints";
 import Timeline, { clock } from "./recording-timeline";
 
 // 空值表示左键、右键和滚轮各用一种颜色。
@@ -410,7 +411,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                   <div className={heading}><MousePointerClick size={14} className="text-white/50" />{t("reviewA.input")}<span className="ml-auto text-[11px] font-normal text-white/45">{!s.burned && t("reviewA.count", { total: visible.length })}</span></div>
                   {s.burned ? <div className="text-[11px] text-white/45">{t("reviewA.burned")}</div> : <>
                     <div className="mb-2 flex items-center gap-4 text-[13px]">
-                      {(["clicks", "keys"] as const).map(k => <label key={k} className="flex items-center gap-2"><Switch id={"hint-" + k} on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />{t("reviewA." + k)}</label>)}
+                      {([["clicks", t("reviewA.clicks")], ["keys", t(events.some(e => isTyping(e.label)) ? "barA.allKeys" : "reviewA.keys")]] as const).map(([k, text]) => <label key={k} className="flex items-center gap-2"><Switch id={"hint-" + k} on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={text} />{text}</label>)}
                     </div>
                     <div className="mb-2 flex items-center gap-2 text-xs text-white/60"><label className="relative w-14 cursor-pointer">{label("color")}<input type="color" aria-label={label("color")} value={style.color || "#3b9cff"} onChange={e => setStyle({ ...style, color: e.target.value })} className="absolute inset-0 size-full cursor-pointer opacity-0" /></label>
                       {swatches.map(color => <button key={color} title={color ? undefined : t("reviewA.byButton")} aria-label={label("color") + " " + (color || t("reviewA.byButton"))} aria-pressed={style.color === color} onClick={() => setStyle({ ...style, color })}
