@@ -1,6 +1,6 @@
 #pragma once
-#include <imm.h>
-#pragma comment(lib, "imm32.lib")
+#include <map>
+#include <set>
 // 仅为显式启用的类别注册原始输入。
 void subscribe(HWND window, bool clicks, bool keys) {
   RAWINPUTDEVICE devices[] = {{1, 2, DWORD(clicks ? RIDEV_INPUTSINK : RIDEV_REMOVE), clicks ? window : nullptr},
@@ -19,16 +19,48 @@ bool hiddenInput(const JsonArray &marks, RECT area) {
   }
   return false;
 }
-// 只接受能核对密码状态的原生控件。浏览器和自绘焦点无法证明输入安全时跳过。
-bool trustedFocus(HWND focus) {
-  wchar_t name[64]{};
-  if (!focus || !GetClassNameW(focus, name, 64)) return false;
-  if (!_wcsicmp(name, L"Button") || !_wcsicmp(name, L"ListBox") || !_wcsicmp(name, L"SysListView32") ||
-      !_wcsicmp(name, L"SysTreeView32")) return true;
-  if (_wcsicmp(name, L"Edit") && _wcsicmp(name, L"RichEdit20W") && _wcsicmp(name, L"RICHEDIT50W")) return false;
-  DWORD_PTR password = 0;
-  return !(GetWindowLongW(focus, GWL_STYLE) & ES_PASSWORD) &&
-         SendMessageTimeoutW(focus, EM_GETPASSWORDCHAR, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 10, &password) && !password;
+// 当前接收按键的窗口。界面框架未报告焦点控件时使用活动窗口。
+HWND inputWindow(HWND bar) {
+  GUITHREADINFO ui{sizeof(ui)};
+  if (!GetGUIThreadInfo(0, &ui) || ui.hwndActive == bar) return nullptr;
+  return ui.hwndFocus ? ui.hwndFocus : ui.hwndActive;
+}
+// 窗口与录制范围有重叠，且没有碰到遮挡时才显示按键。
+bool keysVisible(HWND window, const std::vector<CapturePart> &parts, const JsonArray &marks) {
+  RECT r{};
+  // 部分界面框架的焦点窗口没有尺寸，改用所在的顶层窗口。
+  if (!GetWindowRect(window, &r) || IsRectEmpty(&r)) GetWindowRect(GetAncestor(window, GA_ROOT), &r);
+  bool visible = false;
+  for (const auto &part : parts) {
+    RECT overlap;
+    if (!IntersectRect(&overlap, &r, &part.crop)) continue;
+    OffsetRect(&overlap, part.left - part.crop.left, part.top - part.crop.top);
+    if (hiddenInput(marks, overlap)) return false;
+    visible = true;
+  }
+  return visible;
+}
+// 键帽上的名称，没有通用名称的键返回空。
+std::wstring keyName(USHORT k, HKL layout) {
+  if ((k >= 'A' && k <= 'Z') || (k >= '0' && k <= '9')) return std::wstring(1, wchar_t(k));
+  if (k >= VK_F1 && k <= VK_F24) return L"F" + std::to_wstring(k - VK_F1 + 1);
+  static const std::map<USHORT, const wchar_t *> names{
+      {VK_ESCAPE, L"Esc"}, {VK_TAB, L"Tab"}, {VK_RETURN, L"Enter"}, {VK_SPACE, L"Space"}, {VK_BACK, L"Backspace"},
+      {VK_DELETE, L"Del"}, {VK_INSERT, L"Ins"}, {VK_HOME, L"Home"}, {VK_END, L"End"}, {VK_PRIOR, L"PgUp"},
+      {VK_NEXT, L"PgDn"}, {VK_LEFT, L"←"}, {VK_UP, L"↑"}, {VK_RIGHT, L"→"}, {VK_DOWN, L"↓"}, {VK_SNAPSHOT, L"PrtSc"}};
+  if (auto name = names.find(k); name != names.end()) return name->second;
+  const auto c = MapVirtualKeyExW(k, MAPVK_VK_TO_CHAR, layout) & 0x7fffffff;
+  if (c <= L' ' || c == 0x7f || c > 0xffff) return {};
+  // 加号是组合的分隔符，改用全角避免拆错。
+  return std::wstring(1, c == L'+' ? L'＋' : wchar_t(c));
+}
+// 部分键盘布局用右 Alt 或 Ctrl+Alt 输入 @、€ 等符号。查询时不改变系统的键盘状态。
+bool typesText(const RAWKEYBOARD &key, bool shift, HKL layout) {
+  BYTE state[256]{};
+  state[VK_CONTROL] = state[VK_MENU] = 0x80;
+  if (shift) state[VK_SHIFT] = 0x80;
+  wchar_t text[8];
+  return ToUnicodeEx(key.VKey, key.MakeCode, state, text, 8, 4, layout) != 0;
 }
 
 // 修饰键只从同一焦点下按顺序收到的原始按键推断，不能用出队时的状态补按键。
@@ -36,31 +68,37 @@ struct ShortcutState {
   HWND focus{};
   DWORD since{};
   HANDLE device{};
-  bool ctrl{}, shift{}, alt{}, win{};
-  // 失焦、暂停、延迟或设备切换都会使旧修饰键失效。
+  bool ctrl{}, shift{}, alt{}, win{}, rightAlt{};
+  // 失焦、暂停、延迟或设备切换都会使旧修饰键失效，避免把随后打的字误当成快捷键。
   void observe(HWND next, DWORD now) {
     if (!next || next != focus) *this = { next, now };
   }
-  // 过滤先于写入事件和画面，永不把普通键转换成文字。
-  std::wstring take(HANDLE source, const RAWKEYBOARD &key, DWORD stamp, DWORD now, bool ime) {
+  // 只放行带 Ctrl、Alt、Win 的组合和单独的 F1–F12、Esc。过滤先于写入事件和画面，打字内容不会留下记录。
+  std::wstring take(HANDLE source, const RAWKEYBOARD &key, DWORD stamp, DWORD now, HKL layout, bool typed) {
     if (device != source) *this = { focus, since, source };
-    if (!source || key.MakeCode == 0xff || key.VKey == 0xff || !focus || ime || !trustedFocus(focus) || now - stamp > 80 || LONG(stamp - since) <= 0) {
-      ctrl = shift = alt = win = false;
+    if (!source || key.MakeCode == 0xff || key.VKey == 0xff || !focus || now - stamp > 80 || LONG(stamp - since) <= 0) {
+      ctrl = shift = alt = win = rightAlt = false;
       return {};
     }
     const auto k = key.VKey;
-    const bool down = !(key.Flags & RI_KEY_BREAK);
+    const bool down = !(key.Flags & RI_KEY_BREAK), extended = key.Flags & RI_KEY_E0;
     if (k == VK_CONTROL) ctrl = down;
     if (k == VK_SHIFT) shift = down;
-    if (k == VK_MENU) alt = down;
+    if (k == VK_MENU) {
+      alt = down;
+      rightAlt = down && extended;
+    }
     if (k == VK_LWIN || k == VK_RWIN) win = down;
-    if (!down || alt || win) return {};
-    std::wstring label = ctrl ? L"Ctrl+" : L"";
-    if (shift) label += L"Shift+";
-    if (k >= VK_F1 && k <= VK_F12) label += L"F" + std::to_wstring(k - VK_F1 + 1);
-    else if (ctrl && k && wcschr(L"ACVXZYSFP", k)) label += wchar_t(k);
-    else return {};
-    return label;
+    const bool alone = (k >= VK_F1 && k <= VK_F12) || k == VK_ESCAPE;
+    if (!down || (!alone && !ctrl && !alt && !win)) return {};
+    if (typed && alt && (ctrl || rightAlt)) return {};
+    // Alt 加小键盘用来输入字符编码。关闭数字锁定时，小键盘发出不带扩展标记的方向键。
+    const bool numpad = (k >= VK_NUMPAD0 && k <= VK_NUMPAD9) ||
+                        (!extended && ((k >= VK_PRIOR && k <= VK_DOWN) || k == VK_INSERT));
+    if (numpad && alt && !ctrl && !win) return {};
+    const auto name = keyName(k, layout);
+    if (name.empty()) return {};
+    return std::wstring(win ? L"Win+" : L"") + (ctrl ? L"Ctrl+" : L"") + (alt ? L"Alt+" : L"") + (shift ? L"Shift+" : L"") + name;
   }
 };
 
@@ -73,11 +111,10 @@ void recordHint(std::deque<Hint> &hints, const JsonArray &marks, bool editable, 
     pushHint(hints, h);
 }
 
-// 普通字符、输入法、浮条、区域外操作和不确定的焦点均不产生事件。
-void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart> &parts, const JsonArray &marks, HWND bar, int64_t time, bool editable, bool clicks, bool keys) {
+// 打字内容、录屏自身的快捷键、浮条、区域外操作和不确定的焦点均不产生事件。
+void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart> &parts, const JsonArray &marks, HWND bar, int64_t time, bool editable, bool clicks, bool keys, const std::set<std::wstring> &ownKeys) {
   static ShortcutState shortcut;
-  GUITHREADINFO ui{sizeof(ui)};
-  shortcut.observe(keys && time >= 0 && GetGUIThreadInfo(0, &ui) && ui.hwndActive != bar ? ui.hwndFocus : nullptr, GetTickCount());
+  shortcut.observe(keys && time >= 0 ? inputWindow(bar) : nullptr, GetTickCount());
   MSG msg;
   while (PeekMessage(&msg, nullptr, 0, 0, PM_REMOVE)) {
     RAWINPUT in{};
@@ -110,26 +147,16 @@ void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart>
       else if (f & RI_MOUSE_WHEEL)
         label = short(in.data.mouse.usButtonData) > 0 ? L"↑" : L"↓";
     } else if (in.header.dwType == RIM_TYPEKEYBOARD && keys) {
-      GUITHREADINFO current{sizeof(current)};
-      const auto thread = GetWindowThreadProcessId(shortcut.focus, nullptr);
-      if (!thread || !GetGUIThreadInfo(0, &current) || current.hwndFocus != shortcut.focus || current.hwndActive == bar) {
+      if (!shortcut.focus || inputWindow(bar) != shortcut.focus) {
         shortcut.observe(nullptr, GetTickCount());
         continue;
       }
-      label = shortcut.take(in.header.hDevice, in.data.keyboard, msg.time, GetTickCount(), ImmIsIME(GetKeyboardLayout(thread)));
-      RECT r;
-      if (label.empty() || !GetWindowRect(shortcut.focus, &r)) continue;
-      // 焦点窗必须完全位于采集到的物理范围，不能把拼接后的矩形当作系统坐标。
-      int64_t covered = 0;
-      for (const auto &part : parts) {
-        RECT overlap;
-        if (IntersectRect(&overlap, &r, &part.crop)) {
-          OffsetRect(&overlap, part.left - part.crop.left, part.top - part.crop.top);
-          if (hiddenInput(marks, overlap)) { covered = 0; break; }
-          covered += int64_t(overlap.right - overlap.left) * (overlap.bottom - overlap.top);
-        }
-      }
-      if (!covered || covered != int64_t(r.right - r.left) * (r.bottom - r.top)) continue;
+      auto layout = GetKeyboardLayout(GetWindowThreadProcessId(shortcut.focus, nullptr));
+      // 控制台窗口可能查不到布局，使用本进程的布局。
+      if (!layout) layout = GetKeyboardLayout(0);
+      const auto &key = in.data.keyboard;
+      label = shortcut.take(in.header.hDevice, key, msg.time, GetTickCount(), layout, typesText(key, shortcut.shift, layout));
+      if (label.empty() || ownKeys.contains(label) || !keysVisible(shortcut.focus, parts, marks)) continue;
       p = {(area.left + area.right) / 2, area.bottom - 52};
     }
     if (label.empty())
