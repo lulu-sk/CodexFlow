@@ -4,6 +4,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { useScreenshot } from "./entry";
+import Session from "./session";
 import { messageDialogs } from "@/lib/message-dialog";
 
 vi.mock("i18next", () => ({ t: (key: string) => key }));
@@ -33,6 +34,30 @@ it.each(["F6", "F7", "F8", "F9"])("K44 %s 禁用不吞键，恢复可用，鼠�
     await act(async () => root.render(<Entry disabled={false}/>));
     await act(async () => { expect(press()).toBe(false); });
   } finally { await act(async () => root.unmount()); vi.unstubAllGlobals(); }
+});
+
+it("无图片时失败提示到时释放截图入口，不抢焦点，待插入图片保留重试", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  const host = document.createElement("div"), root = createRoot(host);
+  const dismiss = vi.fn(), close = vi.fn();
+  try {
+    for (const pending of [false, true]) {
+      const request = { mode:"input" as const, focus:null, waitForMenu:false,
+        desktop: async () => pending ? { png:new Uint8Array([1]), pin:false } : undefined };
+      await act(async () => root.render(<Session key={String(pending)} request={request} settings={DEFAULT_CAPTURE}
+        current={() => undefined} onPin={vi.fn()} close={close} dismiss={dismiss}/>));
+      expect(host.textContent).toContain("retry");
+      await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+      expect(dismiss).toHaveBeenCalledTimes(pending ? 0 : 1);
+      expect(close).not.toHaveBeenCalled();
+      dismiss.mockClear();
+    }
+  } finally {
+    await act(async () => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("主窗口独立显示录制时间、恢复浮条、暂停、继续和停止，结束时移除", async () => {

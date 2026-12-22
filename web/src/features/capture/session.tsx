@@ -8,7 +8,7 @@ import { freeze, nextPaint, decode, type Capture } from "./image";
 import { Editor } from "./editor";
 import type { Request } from "./entry";
 
-type Props = { request: Request; settings: CaptureSettings; current: () => string | undefined; onPin: (blob: Blob) => void; close: () => void };
+type Props = { request: Request; settings: CaptureSettings; current: () => string | undefined; onPin: (blob: Blob) => void; close: () => void; dismiss: () => void };
 /** 标注、重截和移除共用释放路径，保留新版本仍在用的位图。 */
 function release(old?: Capture | null, keep?: Capture | null) {
   if (!old) return;
@@ -17,7 +17,7 @@ function release(old?: Capture | null, keep?: Capture | null) {
 }
 
 /** 限定在触发窗口的一轮截图或反馈。 */
-export default function Session({ request, settings, current, onPin, close }: Props) {
+export default function Session({ request, settings, current, onPin, close, dismiss }: Props) {
   const { t } = useTranslation("capture");
   const [feedback, setFeedback] = useState(request.mode === "feedback");
   const [capture, setCapture] = useState<Capture | null>(null);
@@ -86,6 +86,12 @@ export default function Session({ request, settings, current, onPin, close }: Pr
     queueMicrotask(() => { if (ticket === version.current) void take(); });
     return () => { version.current++; release(saved.current); };
   }, []);
+  // 取图失败不能一直占用截图入口。待插入的图片仍保留，供用户重试或明确关闭。
+  useEffect(() => {
+    if (feedback || loading || !error || pendingImage.current) return;
+    const timer = window.setTimeout(dismiss, 10000);
+    return () => window.clearTimeout(timer);
+  }, [feedback, loading, error]);
   /** 通过已有的附件保存逻辑写入当前草稿。 */
   async function insert(blob: Blob) {
     const target = request.target;
