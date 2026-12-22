@@ -1220,7 +1220,7 @@ export async function prepareRecording(
       });
     });
     const maxFrames = recordingFrameLimit(c.fps, c.gains.some(g => g >= 0));
-    proc.stdin.write(JSON.stringify({ ...c, ...checked, parts, ...encoding, maxFrames, pipe: mux?.id, bar }) + "\n");
+    proc.stdin.write(JSON.stringify({ ...c, ...checked, parts, ...encoding, maxFrames, pipe: mux?.id, bar, ownKeys: keys }) + "\n");
     setTimeout(() => {
       if (child === proc && phase === "starting") {
         error = "native";

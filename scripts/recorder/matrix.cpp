@@ -17,46 +17,68 @@ void checkKeys() {
   ShortcutState state;
   RAWKEYBOARD key{};
   HANDLE device = host;
+  const auto layout = GetKeyboardLayout(0);
+  DWORD clock = 10;
   // 在本线程查询实际焦点，使用与原始输入消息相同的按下、松开标记。
-  auto press = [&](HWND control, WORD value, DWORD stamp, DWORD now, bool ime = false) {
+  auto press = [&](HWND control, WORD value, USHORT flags = 0, DWORD late = 0, bool typed = false) {
     SetFocus(control);
     assert(GetFocus() == control);
-    state.observe(GetFocus(), now - 1);
+    clock += 100;
+    state.observe(GetFocus(), clock - 1);
     key.VKey = value;
-    return state.take(device, key, stamp, now, ime);
+    key.Flags = flags;
+    return state.take(device, key, clock, clock + late, layout, typed);
   };
-  assert(press(edit, 'C', 10, 10).empty());
-  assert(press(edit, VK_CONTROL, 11, 11).empty());
-  assert(press(edit, 'C', 12, 12) == L"Ctrl+C");
-  assert(press(password, VK_CONTROL, 13, 13).empty());
-  assert(press(password, 'C', 14, 14).empty());
-  assert(press(password, VK_F2, 15, 15).empty());
-  assert(press(edit, 'C', 16, 16).empty());
-  assert(press(edit, VK_F1, 16, 200).empty());
-  assert(press(edit, VK_F1, 201, 201, true).empty());
-  assert(press(host, VK_F1, 202, 202).empty());
-  assert(press(edit, VK_F1, 201, 205).empty());
-  assert(press(edit, VK_F1, 206, 206) == L"F1");
-  // 拔出或丢包时不会再收到旧设备的松开消息。
-  assert(press(edit, VK_CONTROL, 206, 206).empty());
+  const USHORT up = RI_KEY_BREAK, extended = RI_KEY_E0;
+  // 打字和单独的编辑键不显示，密码框内外规则相同。
+  for (auto control : {edit, password})
+    for (WORD value : {WORD('C'), WORD('7'), WORD(VK_OEM_1), WORD(VK_NUMPAD5), WORD(VK_RETURN), WORD(VK_BACK), WORD(VK_SPACE), WORD(VK_TAB), WORD(VK_LEFT)})
+      assert(press(control, value).empty());
+  assert(press(edit, VK_SHIFT).empty() && press(edit, 'C').empty());
+  assert(press(edit, VK_F2) == L"Shift+F2");
+  assert(press(edit, VK_SHIFT, up).empty());
+  assert(press(edit, VK_F1) == L"F1" && press(host, VK_ESCAPE) == L"Esc" && press(edit, VK_F13).empty());
+  // 组合键在任意窗口显示，修饰键顺序与设置中的快捷键一致。
+  assert(press(host, VK_CONTROL).empty() && press(host, 'K') == L"Ctrl+K");
+  assert(press(host, VK_LEFT, extended) == L"Ctrl+←" && press(host, VK_OEM_PLUS) == (L"Ctrl+" + keyName(VK_OEM_PLUS, layout)));
+  assert(press(host, VK_ADD) == L"Ctrl+＋");
+  assert(press(host, VK_MENU).empty() && press(host, VK_SHIFT).empty() && press(host, VK_F10) == L"Ctrl+Alt+Shift+F10");
+  assert(press(host, VK_LWIN).empty() && press(host, 'S') == L"Win+Ctrl+Alt+Shift+S");
+  // 切换焦点后旧修饰键失效，紧接着打的字不会显示。
+  assert(press(edit, 'C').empty());
+  // 右 Alt 和 Ctrl+Alt 在能打出符号时隐藏，否则正常显示。
+  assert(press(edit, VK_MENU, extended).empty() && press(edit, 'Q', 0, 0, true).empty() && press(edit, 'Q') == L"Alt+Q");
+  assert(press(edit, VK_CONTROL).empty() && press(edit, 'E', 0, 0, true).empty() && press(edit, 'E') == L"Ctrl+Alt+E");
+  assert(press(edit, VK_CONTROL, up).empty());
+  // Alt 加小键盘输入字符编码，独立方向键不受影响。
+  assert(press(edit, VK_NUMPAD6).empty() && press(edit, VK_RIGHT).empty() && press(edit, VK_RIGHT, extended) == L"Alt+→");
+  assert(press(edit, VK_MENU, up).empty() && press(edit, 'C').empty());
+  // 本机当前布局的真实查询结果。
+  key.VKey = 'A';
+  key.MakeCode = MapVirtualKeyExW('A', MAPVK_VK_TO_VSC, layout);
+  if (PRIMARYLANGID(LOWORD(layout)) == LANG_CHINESE) assert(!typesText(key, false, layout));
+  key.MakeCode = 0;
+  // 延迟、换设备、丢包和无设备来源的模拟按键都使修饰键失效。
+  assert(press(edit, VK_CONTROL).empty() && press(edit, 'C', 0, 90).empty() && press(edit, 'C').empty());
+  assert(press(edit, VK_CONTROL).empty());
   device = edit;
-  assert(press(edit, 'C', 206, 206).empty());
-  assert(press(edit, VK_CONTROL, 206, 206).empty());
+  assert(press(edit, 'C').empty() && press(edit, VK_CONTROL).empty());
   // Windows 键盘队列溢出仍会给出完整长度的原始包。
   key.MakeCode = 0xff;
-  assert(press(edit, 0, 206, 206).empty());
+  assert(press(edit, 0).empty());
   key.MakeCode = 0;
-  assert(press(edit, 'C', 206, 206).empty());
-  assert(press(edit, VK_CONTROL, 206, 206).empty());
-  key.Flags = RI_KEY_BREAK;
-  assert(press(edit, VK_CONTROL, 206, 206).empty());
-  key.Flags = 0;
-  assert(press(edit, 'C', 206, 206).empty());
+  assert(press(edit, 'C').empty());
   device = nullptr;
-  assert(press(edit, VK_F1, 206, 206).empty());
-  device = host;
-  SendMessageW(edit, EM_SETPASSWORDCHAR, '*', 0);
-  assert(press(edit, VK_F1, 207, 207).empty());
+  assert(press(edit, VK_F1).empty());
+  // 窗口部分位于录制范围即可，碰到遮挡或完全在外时不显示。
+  std::vector<CapturePart> parts(1);
+  const auto mask = JsonArray::Parse(LR"([{"kind":"mask","x":0,"y":0,"u":20,"v":20}])");
+  parts[0].crop = {100, 50, 400, 300};
+  assert(keysVisible(host, parts, JsonArray()) && !keysVisible(host, parts, mask));
+  assert(!keysVisible(edit, parts, JsonArray()));
+  // 遮挡位于窗口以外时不影响。
+  parts[0].crop = {-100, -100, 400, 300};
+  assert(keysVisible(host, parts, mask));
   assert(DestroyWindow(host));
   assert(SetThreadDesktop(prior) && CloseDesktop(desk));
 }

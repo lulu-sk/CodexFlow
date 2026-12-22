@@ -226,6 +226,9 @@ void record(JsonObject cfg, bool test) {
        editable = cfg.GetNamedBoolean(L"editable", true), lost = false;
   auto marks = cfg.GetNamedArray(L"marks", JsonArray());
   std::deque<Hint> hints;
+  // shortcut: 沿用开始录制时的停止键和暂停键，录制中改键后新键会显示，需要时再增加更新指令。
+  std::set<std::wstring> ownKeys;
+  for (auto key : cfg.GetNamedArray(L"ownKeys", JsonArray())) ownKeys.emplace(key.GetString());
   int64_t epoch = now();
   winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
   const auto format = route ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float :
@@ -436,7 +439,7 @@ void record(JsonObject cfg, bool test) {
             }
             hints.clear();
             if (!test) {
-              messages(hints, area, parts, marks, bar, -1, editable, false, false);
+              messages(hints, area, parts, marks, bar, -1, editable, false, false, ownKeys);
               subscribe(window, !paused && fresh && clicks, !paused && fresh && keys);
             } else if (!paused) {
               fresh = true;
@@ -462,7 +465,7 @@ void record(JsonObject cfg, bool test) {
           }
           puts("lost");
         }
-        if (!test) messages(hints, area, parts, marks, bar, paused || !fresh ? -1 : start, editable, clicks, keys);
+        if (!test) messages(hints, area, parts, marks, bar, paused || !fresh ? -1 : start, editable, clicks, keys, ownKeys);
         // 普通录制沿用系统的显示变更通知，白电平只参与高动态范围转换。
         if (route && t >= nextCheck) {
           for (auto &name : names) require(whiteLevel(name.c_str()) == sdrWhite, "display");
