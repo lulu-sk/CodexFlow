@@ -296,6 +296,48 @@ async function dispatchContextMenu(target: HTMLElement): Promise<{ allowed: bool
 }
 
 describe("输入框简洁菜单", () => {
+  it("Claude 行内补全等候候选，不误发，支持撤销和从加号替换选区", async () => {
+    vi.useFakeTimers();
+    const send = vi.fn(), submit = vi.fn(), onChipsChange = vi.fn();
+    const items = [{ name: "super-work" }, { name: "tools:review" }];
+    vi.stubGlobal("host", { utils: { inputSkills: vi.fn().mockResolvedValue({ ok: true, items }) } });
+    const mounted = createMountedRoot();
+    /** 全屏输入和普通输入共用相同的草稿编辑逻辑。 */
+    function Editor() {
+      const [draft, setDraft] = useState("");
+      return <PathChipsInput multiline providerId="claude" onSessionCommand={send}
+        submitShortcut="enter" onSubmitShortcut={submit} draft={draft} onDraftChange={setDraft}
+        chips={[createPathChip({ fileName: "note.md" })]} onChipsChange={onChipsChange} />;
+    }
+    try {
+      await act(async () => mounted.root.render(<Editor />));
+      const editor = getEditor(mounted.host);
+      const input = "/sample-review /sup";
+      await dispatchInput(editor, input, "insertText");
+      await dispatchKeyDown(editor, { key: "Enter" });
+      expect(submit).not.toHaveBeenCalled();
+      expect(editor.value).toBe(input);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await dispatchKeyDown(editor, { key: "Enter" });
+      expect(editor.value).toBe("/sample-review /super-work ");
+      await dispatchKeyDown(editor, { key: "z", ctrlKey: true });
+      expect(editor.value).toBe(input);
+      await dispatchInput(editor, input + " 后文", "insertText");
+      await dispatchKeyDown(editor, { key: "Escape" });
+      editor.setSelectionRange(input.indexOf("/sup"), input.length);
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      await clickElement(document.querySelector('button[title="skills"]')!);
+      await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+      await clickElement(document.querySelector('[role="option"][title^="/tools:review"]')!);
+      await act(async () => { await vi.advanceTimersByTimeAsync(32); });
+      expect(editor.value).toBe("/sample-review /tools:review 后文");
+      expect(editor.selectionStart).toBe(editor.value.indexOf("后文"));
+      expect(onChipsChange).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(submit).not.toHaveBeenCalled();
+    } finally { mounted.unmount(); vi.unstubAllGlobals(); vi.useRealTimers(); }
+  });
+
   it("Codex 带附件输入 $SU 时首选超级工作，回车仅替换查询", async () => {
     vi.useFakeTimers();
     const items = [

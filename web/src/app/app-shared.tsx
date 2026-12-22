@@ -11,6 +11,7 @@ import PathChipsInput, { type PathChip } from "@/components/ui/path-chips-input"
 import { retainPreviewUrl, releasePreviewUrl } from "@/lib/previewUrlRegistry";
 import { retainPastedImage, releasePastedImage, requestTrashWinPath } from "@/lib/imageResourceRegistry";
 import { isGeminiImageChip } from "@/lib/gemini-attachments";
+import { composeInputText } from "@/lib/providers/input-actions";
 import { normalizePathScopeKey } from "@/lib/path-scope";
 import { projectPathKey } from "@/lib/project-identity";
 import { setActiveFileIndexRoot } from "@/lib/atSearch";
@@ -1342,31 +1343,20 @@ function compileWorktreePromptText(args: {
   projectWinRoot?: string;
   projectWslRoot?: string;
   terminalMode?: TerminalMode;
-  /** Grok 图片会通过独立粘贴事件发送，正文中不再重复插入图片路径。 */
-  excludeImageChips?: boolean;
+  providerId?: GitWorktreeProviderId;
 }): string {
-  const chips = (Array.isArray(args.chips) ? args.chips : [])
-    .filter((chip) => !args.excludeImageChips || !isGeminiImageChip(chip));
-  const draft = String(args.draft || "");
-  const parts: string[] = [];
-  if (chips.length > 0) {
-    parts.push(
-      chips
-        .map((c) => {
-          const raw = resolveWorktreePromptChipPath({ chip: c, terminalMode: args.terminalMode });
-          const p = toWorktreePromptRelPath({ pathText: raw, projectWinRoot: args.projectWinRoot, projectWslRoot: args.projectWslRoot });
-          return p ? ("`" + p + "`") : "";
-        })
-        .filter(Boolean)
-        .join("\n"),
-    );
-  }
-  const trimmedDraft = draft.replace(/\r\n/g, "\n").replace(/\r/g, "\n").trim();
-  if (trimmedDraft) {
-    if (parts.length > 0) parts.push("");
-    parts.push(trimmedDraft);
-  }
-  return parts.join("\n");
+  // Grok 图片通过独立粘贴事件发送，正文不再重复插入图片路径。
+  const chipText = (Array.isArray(args.chips) ? args.chips : [])
+    .filter((chip) => args.providerId !== "grok" || !isGeminiImageChip(chip))
+    .map((chip) => {
+      const raw = resolveWorktreePromptChipPath({ chip, terminalMode: args.terminalMode });
+      const p = toWorktreePromptRelPath({ pathText: raw, projectWinRoot: args.projectWinRoot, projectWslRoot: args.projectWslRoot });
+      return p ? ("`" + p + "`") : "";
+    })
+    .filter(Boolean)
+    .join("\n");
+  const draft = String(args.draft || "").replace(/\r\n?/g, "\n");
+  return composeInputText(args.providerId, draft, chipText);
 }
 
 /**

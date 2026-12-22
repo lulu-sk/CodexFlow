@@ -13,7 +13,10 @@ import { controlDirectory, controlProject, controlReviews, controlTabs, findCont
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import type { confirmAction } from "./message-dialog";
 import { agentPromptReady, sendNativeModelCommand } from "./providers/model-terminal";
-import { isSessionCommand } from "./providers/input-actions";
+import { composeInputText, isSessionCommand } from "./providers/input-actions";
+import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "./gemini-attachments";
+import { isWindowsLikeTerminal } from "./shell";
+import { toWSLForInsert } from "./wsl";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
 import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
 import { isBuiltInAgentProviderId } from "./providers/ids";
@@ -47,7 +50,7 @@ function readAppFunction(name: string): string {
   return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-const sendSource = readAppFunction("modelSendState") + readAppFunction("sendCommand");
+const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl") + readAppFunction("applyControl");
@@ -751,14 +754,15 @@ describe("应用内联动入口", () => {
 /** 为真实发送入口提供独立状态与宿主桩，观察草稿、计时和兜底写入。 */
 function createSendHarness(send: () => Promise<boolean>) {
   const draftByTab = { example: "待发送正文" };
-  const chipsByTab = { example: [] as string[] };
+  const chipsByTab = { example: [] as { winPath: string; type?: string }[] };
   let drafts = draftByTab;
   let chips = chipsByTab;
   const pendingCommandSendByTabRef = { current: new Set<string>() };
   const write = vi.fn();
   (window as any).host = { pty: { write } };
+  const activeTab = { id: "example", providerId: "codex" };
   const deps = {
-    activeTab: { id: "example", providerId: "codex" },
+    activeTab, tabs: [activeTab],
     controlHint, needsControlHint,
     tabsByProjectRef: { current: { project: [{ id: "example", providerId: "codex", windowId: "main" }] } },
     currentWindowId: "main",
@@ -769,7 +773,8 @@ function createSendHarness(send: () => Promise<boolean>) {
     resolveTabProviderId: () => "codex", isBuiltInSessionProviderId: () => true, agentPromptReady,
     /** 模拟等待期间前后两次检查切换结果。 */
     async *modelResponseChecks() { yield; yield; },
-    compileTextFromChipsAndDraft: () => drafts.example,
+    getTabExecEnv: () => ({ terminal: "pwsh" }), isWindowsLike: isWindowsLikeTerminal, toWSLForInsert,
+    composeInputText, buildGeminiImageAttachmentToken, isGeminiImageChip,
     collectGrokAttachmentPaths: () => [],
     ptyByTabRef: { current: { example: "pty-example" } },
     tabExecEnvByTabRef: { current: { example: { terminal: "pwsh" } } },
@@ -919,6 +924,21 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(harness.write).not.toHaveBeenCalled();
   });
 
+  it.each(["claude", "antigravity", "grok", "gemini", "codex"])("%s 带附件发送只投递一次，保留技能顺序和参数", async provider => {
+    const h = createSendHarness(async () => true);
+    h.deps.activeTab.providerId = provider;
+    const draft = provider === "codex" ? "123 $first $second" : provider === "gemini" ? "/first 任务" : "/first /second 任务";
+    const image = provider === "gemini" || provider === "antigravity";
+    h.deps.chipsByTab.example.push(image ? { winPath: "shot.png", type: "image/png" } : { winPath: "note.md" });
+    h.editDraft(draft);
+    const path = image ? "@shot.png" : "`note.md`";
+    const text = provider === "codex" ? path + "\n\n" + draft : draft + "\n\n" + path;
+    expect(await h.sendCommand()).toBe(true);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledOnce();
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", text, expect.objectContaining({ providerId: provider }));
+    expect(h.readDraft()).toBe("");
+  });
+
   it("父组件尚未刷新时，立即发送也使用最新输入并清空已发送的草稿", async () => {
     const harness = createSendHarness(async () => true);
     harness.editDraft("刚输入的最新正文");
@@ -948,6 +968,22 @@ function scheduledTask(): ScheduledMessage {
 
 describe("真实发送入口的预约行为", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("预约保存完整技能链和附件，触发时不覆盖新草稿", async () => {
+    const h = createSendHarness(async () => true);
+    h.deps.activeTab.providerId = h.deps.tabsByProjectRef.current.project[0].providerId = "claude";
+    h.deps.chipsByTab.example.push({ winPath: "note.md" });
+    h.editDraft("/first /second 任务");
+    const deps = { ...h.deps, selectedProject: { id: "project" }, setScheduleDialog: vi.fn() };
+    const source = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("openScheduleDialog");
+    new Function(...Object.keys(deps), source + 'openScheduleDialog("example");')(...Object.values(deps));
+    const { input } = deps.setScheduleDialog.mock.calls[0][0];
+    expect(input.text).toBe("/first /second 任务\n\n`note.md`");
+    h.editDraft("新草稿");
+    expect(await h.sendCommand({ ...scheduledTask(), ...input })).toBe(true);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", input.text, expect.any(Object));
+    expect(h.readDraft()).toBe("新草稿");
+  });
 
   it("工作中提交失败不重置当前任务", async () => {
     const h = createSendHarness(async () => false);

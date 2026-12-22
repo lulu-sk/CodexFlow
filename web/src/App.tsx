@@ -119,7 +119,7 @@ import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction }
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
-import { isSessionCommand } from "@/lib/providers/input-actions";
+import { composeInputText, isSessionCommand } from "@/lib/providers/input-actions";
 import { agentPromptReady, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
 import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
@@ -8833,7 +8833,7 @@ export default function CodexFlowManagerUI() {
       projectWinRoot: args.promptSource.projectWinRoot,
       projectWslRoot: args.promptSource.projectWslRoot,
       terminalMode: env.terminal as any,
-      excludeImageChips: args.providerId === "grok",
+      providerId: args.providerId,
     });
   }, [getProviderEnv]);
 
@@ -11084,9 +11084,9 @@ export default function CodexFlowManagerUI() {
     const execTerminal = execEnv.terminal as any;
     const chips = chipsByTab[tabId] || [];
     const draft = draftByTab[tabId] || "";
-    const parts: string[] = [];
+    let chipText = "";
     if (chips.length > 0) {
-      const chipText = chips
+      chipText = chips
           .map((c) => {
             if (isGrokTab && isGeminiImageChip(c)) return "";
             const wslPath = c.wslPath || (c.fromPaste && c.winPath ? toWSLForInsert(c.winPath) : "");
@@ -11124,13 +11124,8 @@ export default function CodexFlowManagerUI() {
           })
           .filter(Boolean)
           .join("\n");
-      if (chipText) parts.push(chipText);
     }
-    if (draft && draft.trim()) {
-      if (parts.length > 0) parts.push("");
-      parts.push(draft.trim());
-    }
-    return parts.join("\n");
+    return composeInputText(targetTab?.providerId, draft, chipText);
   }
 
   /** 历史列表和输入框引用共用当前主题的引擎图标和最新的自定义标题。 */

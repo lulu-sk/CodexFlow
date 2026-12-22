@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it, vi } from "vitest";
-import { inputTrigger, sessionCommands } from "./input-actions";
+import { composeInputText, inputTrigger, insertInputSkill, sessionCommands } from "./input-actions";
 import { codexSkillMatches } from "./codex-skill-search";
 import { Layers } from "lucide-react";
 import { agentPromptReady, readPlanMode, sendNativeModelCommand } from "./model-terminal";
@@ -13,6 +13,35 @@ it("Codex 技能可用大写、括号和多词查询，排除金额，后输入�
   expect(inputTrigger("$SU /plan", "codex")?.page).toBe("actions");
   expect(inputTrigger("$SU", "claude")).toBeUndefined();
   for (const text of ["$25", "$１２，０００", "$ test", "a$SU"]) expect(inputTrigger(text, "codex")).toBeUndefined();
+});
+
+it("补全保留前文、后缀和分隔符，光标不跳到文末", () => {
+  for (const provider of ["claude", "antigravity", "grok", "codex"]) {
+    const marker = provider === "codex" ? "$" : "/";
+    const before = marker + "first 之前\n";
+    const skill = marker + "tools:review";
+    const left = before + skill;
+    expect(insertInputSkill(provider, skill, before, " 之后")).toEqual({ draft: left + " 之后", caret: left.length + 1 });
+    expect(insertInputSkill(provider, skill, before, "\n之后")).toEqual({ draft: left + "\n之后", caret: left.length });
+    expect(insertInputSkill(provider, skill, "123", "之后")?.draft).toBe("123 " + skill + " 之后");
+  }
+  expect(insertInputSkill("claude", "/second", "任务，", "")?.draft).toBe("任务，/second ");
+  expect(insertInputSkill("grok", "/second", "任务，", "")?.draft).toBe("任务， /second ");
+});
+
+it("Gemini 保留已有命令，路径和注释不占用命令位置", () => {
+  for (const prefix of ["/first ", "  /tools:review 参数\n", "/plan "])
+    expect(insertInputSkill("gemini", "/second", prefix, "")).toBeUndefined();
+  for (const prefix of ["/src/file ", "// 注释 ", "/* 内容 */ "])
+    expect(insertInputSkill("gemini", "/second", prefix, "")?.draft).toBe("/second " + prefix);
+});
+
+it("附件不改变普通文本、路径、普通终端和 Codex 的拼接顺序", () => {
+  for (const provider of ["terminal", "codex", undefined])
+    expect(composeInputText(provider, "/first /second", "附件")).toBe("附件\n\n/first /second");
+  for (const text of ["/src/file", "内容 /first", "// 注释", "/* 内容 */"])
+    expect(composeInputText("claude", text, "附件")).toBe("附件\n\n" + text);
+  expect(composeInputText("gemini", "  /tools:review 参数  ", "@image.png")).toBe("/tools:review 参数\n\n@image.png");
 });
 
 it("Codex 按词首和间距排序，支持目录别名和路径，不按介绍或来源匹配", () => {

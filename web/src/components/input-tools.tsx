@@ -5,7 +5,7 @@ import { useTranslation } from "react-i18next";
 import { AppWindow, ArrowLeft, AtSign, BookOpen, ChartPie, Check, ChevronRight, FilePlus2, Files, FolderPlus, GitBranch, History, Layers, Map, Minimize2, Plus, Slash, SlidersHorizontal, Unplug, X } from "lucide-react";
 import { Button } from "./ui/button";
 import { inputResources, rankInputRows, type InputPage, type InputPath, type InputRow } from "./input-resources";
-import { inputTrigger, sessionCommands } from "@/lib/providers/input-actions";
+import { inputTrigger, insertInputSkill, sessionCommands } from "@/lib/providers/input-actions";
 import { codexSkillMatches } from "@/lib/providers/codex-skill-search";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import type { HistorySummary } from "@/types/host";
@@ -91,7 +91,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
   else if (!remote && q) rows = rows.filter(row => (row.searchText ?? [row.name, row.description, row.command, row.hint].join(" ").toLowerCase()).includes(q));
   const lookup = remote ? query : "";
   const needsData = !!page && !compact && (page !== "ref" && page !== "actions" || !!q);
-  const visible = !!page && !(inline && q && !rows.length && (page === "actions" || codexSkills && !loading && !notice));
+  const visible = !!page && !(inline && q && !rows.length && (page === "actions" || codexSkills) && !loading && !notice);
   const skillList = page === "skills" || (page === "actions" && rows.some(row => row.skill));
   // 列表末尾的管理入口不计入技能数。
   const matchingSkills = rows.at(-1) === manage ? rows.length - 1 : rows.length;
@@ -127,13 +127,13 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     else navigate(stack.slice(0, -1), stack.length === 2 ? origin.current.query : "");
   }
   /** 只替换触发词或选区，异步返回时不覆盖已修改的草稿。 */
-  function commit(text = "", resource?: InputPath, first = false) {
+  function commit(text = "", resource?: InputPath, skill?: string) {
     const { start, end, draft } = origin.current;
     if (input.current?.value !== draft) return close(false);
     const before = draft.slice(0, start), after = draft.slice(end);
-    if (first && (before + after).trimStart().startsWith("/")) return setNotice(t("conflict"));
-    const next = first ? text + before + after : before + text + after;
-    insert(next, first ? next.length : start + text.length, resource);
+    const next = skill ? insertInputSkill(provider, skill, before, after) : { draft: before + text + after, caret: start + text.length };
+    if (!next) return setNotice(t("conflict"));
+    insert(next.draft, next.caret, resource);
     close();
   }
   /** 一次选择只执行一个动作，发送失败保留原文。 */
@@ -145,7 +145,6 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     if (page === "excerpt") {
       setSelected(prev => prev.includes(row) ? prev.filter(item => item !== row) : [...prev, row]); return;
     }
-    if (row.skill) return commit(row.skill + " ", undefined, provider !== "codex");
     if (row.command) {
       setSending(true);
       const current = origin.current;
@@ -166,7 +165,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
       } catch { setNotice(t("failed")); }
       return;
     }
-    commit(row.text, row.resource);
+    commit(row.text, row.resource, row.skill);
   }
 
   useEffect(() => {
