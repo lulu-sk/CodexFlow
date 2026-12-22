@@ -16,7 +16,7 @@ self.onmessage = ({ data }) => {
   if (data.op === "start") {
     const { url, cut, events, style, gains, solo, mixed } = data;
     void render({ call }, url, cut, events, style, gains, solo, abort.signal, (progress) =>
-      self.postMessage({ progress }), "source", mixed,
+      self.postMessage({ progress }), "source", mixed, data.share,
     )
       .then((path) => self.postMessage({ path }))
       .catch(() => self.postMessage({ failed: true }));

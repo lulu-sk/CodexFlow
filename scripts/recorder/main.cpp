@@ -14,6 +14,8 @@
 #include <iostream>
 #include <algorithm>
 #include <vector>
+#include <atomic>
+#include <memory>
 #include <cmath>
 using Microsoft::WRL::ComPtr;
 using namespace winrt::Windows::Data::Json;
@@ -38,10 +40,18 @@ struct CapturePart {
   HMONITOR monitor{};
   RECT screen{}, crop{};
   LONG left{}, top{};
-  int64_t stamp = -1;
+  int64_t stamp = -1, refreshed = 0;
+  bool sameRate = false;
+  GraphicsCaptureItem item{nullptr};
+  std::shared_ptr<std::atomic_bool> closed = std::make_shared<std::atomic_bool>(false);
   Direct3D11CaptureFramePool pool{nullptr};
   GraphicsCaptureSession session{nullptr};
 };
+// 静止桌面重建帧池后也可能没有新帧。只请求一次刷新，关闭事件才表示源已断开。
+bool refreshSource(bool closed, int64_t t, int64_t stamp, int64_t refreshed) {
+  require(!closed, "display");
+  return !refreshed && stamp >= 0 && t - stamp >= 50000000;
+}
 #include "input.h"
 #include "files.h"
 
@@ -115,19 +125,44 @@ void record(JsonObject cfg, bool test) {
   require(bool(lock), "folderError");
   int x = cfg.GetNamedNumber(L"x"), y = cfg.GetNamedNumber(L"y"), w = cfg.GetNamedNumber(L"w"),
       h = cfg.GetNamedNumber(L"h"), fps = cfg.GetNamedNumber(L"fps");
-  require(w >= 64 && h >= 64 && fps >= 15 && fps <= 60, "bounds");
+  require(w >= 64 && h >= 64 && fps >= 15 && fps <= 120 && 48000 % fps == 0, "bounds");
   auto parts = captureParts(cfg);
   RECT area{x, y, x + w, y + h};
   const bool bt709 = cfg.GetNamedBoolean(L"bt709", false);
   const int minQP = cfg.GetNamedNumber(L"minQP", 0);
-  for (size_t i = 1; i < parts.size(); ++i) Screen::findAdapter(parts[i].monitor);
-  Screen gpu(parts.front().monitor, w + w % 2, h + h % 2, fps, bt709, test && cfg.GetNamedBoolean(L"intelTest", false));
+  route = int(cfg.GetNamedNumber(L"color", 0));
+  sdrWhite = float(cfg.GetNamedNumber(L"white", 0));
+  require(route >= 0 && route <= 2 && (!route || (parts.size() == 1 && sdrWhite >= 1 && sdrWhite <= 10)), "hdr");
+  if (route == 2) {
+    ring = 3;
+    channel.open(cfg.GetNamedString(L"pipe").c_str());
+    channel.shiftFirst = test && cfg.GetNamedBoolean(L"shiftFirst", false);
+    // 通过真实管道验证首包时间戳拒绝路径。
+    if (test && cfg.GetNamedBoolean(L"badFirstPacket", false)) {
+      channel.send("x", 1, 1, 1);
+      throw "fragment";
+    }
+  }
+  std::vector<std::wstring> names;
+  if (!test) for (auto &part : parts) {
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    require(GetMonitorInfoW(part.monitor, &mi), "display");
+    DEVMODEW mode{};
+    mode.dmSize = sizeof(mode);
+    part.sameRate = fps == 60 && EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &mode) &&
+                    (mode.dmDisplayFrequency == 59 || mode.dmDisplayFrequency == 60);
+    if (route) names.emplace_back(mi.szDevice);
+    // 查不到颜色状态时不拦普通录制，下方创建显卡设备时仍会拒绝 HDR 屏幕。
+    require(std::max(whiteLevel(mi.szDevice), 0.f) == sdrWhite && bool(route) == bool(sdrWhite), "hdr");
+  }
+  Screen gpu(parts.front().monitor, w + w % 2, h + h % 2, fps, bt709, test && cfg.GetNamedBoolean(L"intelTest", false), test);
   // NV12 需要偶数宽高，奇数尾边和屏幕间隙只补黑，不读取相邻像素。
   ComPtr<ID3D11RenderTargetView> background;
   OK(gpu.dev->CreateRenderTargetView(gpu.base.Get(), nullptr, &background));
   const float black[] = {0, 0, 0, 1};
   gpu.ctx->ClearRenderTargetView(background.Get(), black);
-  auto file = writer(L"part.mp4", gpu.manager.Get());
+  auto file = route == 2 ? ComPtr<IMFSinkWriter>{} : writer(L"part.mp4", gpu.manager.Get());
   ComPtr<IMFSinkWriter> stems;
   auto gains = cfg.GetNamedArray(L"gains");
   Sound sounds[3];
@@ -152,8 +187,11 @@ void record(JsonObject cfg, bool test) {
   if (count > 1 && cfg.GetNamedBoolean(L"stems"))
     stems = writer(L"tracks.mp4");
   if (count) {
-    OK(file->AddStream(audio(true).Get(), &mix));
-    OK(file->SetInputMediaType(mix, audio(false).Get(), nullptr));
+    if (route == 2) mixEncoder.open(audio(false).Get(), audio(true).Get());
+    else {
+      OK(file->AddStream(audio(true).Get(), &mix));
+      OK(file->SetInputMediaType(mix, audio(false).Get(), nullptr));
+    }
     if (stems) {
       for (int i = 0; i < 3; i++)
         if (gains.GetNumberAt(i) >= 0) {
@@ -170,14 +208,15 @@ void record(JsonObject cfg, bool test) {
   require(!quality || (!legacy && fps >= 30 && (quality == 45 || quality == 40)), "invalid");
   const int peak = test ? cfg.GetNamedNumber(L"peak", 0) : 0;
   require(!peak || (!legacy && !quality && (peak == 125 || peak == 150)), "invalid");
-  require(!bt709 || (!legacy && (fps == 30 || fps == 60 || (test && fps == 50)) && !quality && !peak), "invalid");
+  require(!bt709 || (!legacy && (fps == 15 || fps == 30 || fps == 60 || fps == 120 || (test && fps == 50)) && !quality && !peak), "invalid");
   require(!minQP || (bt709 && (minQP == 28 || minQP == 30)), "invalid");
   int look = cfg.GetNamedNumber(L"look", 0), icq = cfg.GetNamedNumber(L"icq", 0);
   bool reference = test && cfg.GetNamedBoolean(L"reference", false);
   bool nv = cfg.GetNamedBoolean(L"nv", false);
   require(!look || (nv && look == 16), "invalid");
   require(!icq || (!nv && !minQP && (icq == 23 || icq == 28)), "invalid");
-  require(!nv || minQP || reference, "invalid");
+  require(route != 2 || (nv && !look && bt709), "hdr");
+  require(!nv || minQP || reference || route == 2, "invalid");
   if (nv || icq) gpu.beginNative(file.Get(), fps, minQP, look, reference, icq);
   else gpu.begin(file.Get(), fps, fps == 15, quality, legacy, peak, minQP);
   auto bar = (HWND)(uintptr_t)cfg.GetNamedNumber(L"bar", 0);
@@ -188,6 +227,30 @@ void record(JsonObject cfg, bool test) {
   auto marks = cfg.GetNamedArray(L"marks", JsonArray());
   std::deque<Hint> hints;
   int64_t epoch = now();
+  winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
+  const auto format = route ? winrt::Windows::Graphics::DirectX::DirectXPixelFormat::R16G16B16A16Float :
+                              winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized;
+  // 继续录制时若桌面完全静止，原会话可能一直不发帧。重启该屏的采集以取得暂停后的真实画面。
+  auto startCapture = [&](CapturePart &part) {
+    if (part.session) {
+      part.session.Close();
+      part.pool.Close();
+    }
+    part.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(device, format, 3, part.item.Size());
+    part.session = part.pool.CreateCaptureSession(part.item);
+    part.session.IsCursorCaptureEnabled(cfg.GetNamedBoolean(L"cursor"));
+    // 系统默认间隔可能略长于一次刷新，导致连续动画隔几帧就跳号。
+    if (fps >= 60) {
+      if (auto timing = part.session.try_as<IGraphicsCaptureSession5>()) {
+        try {
+          timing.MinUpdateInterval(std::chrono::milliseconds(500 / fps));
+        } catch (const winrt::hresult_error &) {
+          // 旧驱动保留系统节奏，写入时钟仍按目标帧率运行。
+        }
+      }
+    }
+    part.session.StartCapture();
+  };
   if (!test) {
     DWORD affinity = 0;
     require(showControls || !IsWindowVisible(bar) || (GetWindowDisplayAffinity(bar, &affinity) && affinity == WDA_EXCLUDEFROMCAPTURE),
@@ -195,31 +258,17 @@ void record(JsonObject cfg, bool test) {
     auto factory = winrt::get_activation_factory<GraphicsCaptureItem, IGraphicsCaptureItemInterop>();
     ComPtr<IDXGIDevice> dx;
     OK(gpu.dev.As(&dx));
-    winrt::Windows::Graphics::DirectX::Direct3D11::IDirect3DDevice device{nullptr};
     OK(CreateDirect3D11DeviceFromDXGIDevice(dx.Get(), reinterpret_cast<IInspectable **>(winrt::put_abi(device))));
     DwmFlush();
     for (auto &part : parts) {
-      GraphicsCaptureItem item{nullptr};
+      auto &item = part.item;
       OK(factory->CreateForMonitor(part.monitor, winrt::guid_of<GraphicsCaptureItem>(), winrt::put_abi(item)));
-      part.pool = Direct3D11CaptureFramePool::CreateFreeThreaded(
-          device, winrt::Windows::Graphics::DirectX::DirectXPixelFormat::B8G8R8A8UIntNormalized, 3, item.Size());
-      part.session = part.pool.CreateCaptureSession(item);
-      part.session.IsCursorCaptureEnabled(cfg.GetNamedBoolean(L"cursor"));
-      // 系统默认间隔可能略长于一次刷新，导致连续动画隔几帧就跳号。
-      if (fps == 60) {
-        if (auto timing = part.session.try_as<IGraphicsCaptureSession5>()) {
-          try {
-            timing.MinUpdateInterval(std::chrono::milliseconds(8));
-          } catch (const winrt::hresult_error &) {
-            // 旧驱动保留系统节奏，写入时钟仍按目标帧率运行。
-          }
-        }
-      }
-      part.session.StartCapture();
+      item.Closed([flag = part.closed](auto const &, auto const &) { flag->store(true); });
+      startCapture(part);
     }
   }
   int64_t origin = epoch, frame = 0, cursor = 0, lastKey = -10000000, heartbeat = epoch;
-  bool fresh = test, paused = false;
+  bool fresh = test, paused = false, stoppedEmpty = false;
   const bool trace = cfg.GetNamedBoolean(L"traceFrames", false);
   int64_t lastSource = -1, arrival = 0, serial = 0;
   bool redrawn = true, dirty = true;
@@ -227,11 +276,19 @@ void record(JsonObject cfg, bool test) {
   const int testFrames = test ? int(std::round(fps * std::clamp(cfg.GetNamedNumber(L"seconds", 3), 1., 28800.))) : 0;
   const int resumeFrame = test ? cfg.GetNamedNumber(L"resumeFrame", 0) : 0;
   const bool periodic = cfg.GetNamedBoolean(L"periodic", true);
+  // 隔离验收仅替换媒体源，重用命令、进程监控和收尾路径。
+  const bool controlled = test && cfg.GetNamedBoolean(L"controlled", false);
+  if (controlled && process && cfg.GetNamedBoolean(L"waitTarget", false)) {
+    puts("targetReady");
+    require(WaitForSingleObject(process.get(), 5000) == WAIT_OBJECT_0, "app");
+  }
+  const bool cueTest = test && cfg.GetNamedBoolean(L"cueTest", false);
+  const bool audioFault = test && cfg.GetNamedBoolean(L"audioFault", false);
   const bool paced = test && cfg.GetNamedBoolean(L"paced", false);
   // 仅测试入口可读取固定名称的无损帧文件，不允许指定路径。
   winrt::handle source;
   std::vector<uint32_t> pixels;
-  if (test && cfg.GetNamedBoolean(L"raw", false)) {
+  if (test && !route && cfg.GetNamedBoolean(L"raw", false)) {
     source.attach(CreateFileW(L"source.bgra", GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr));
     require(bool(source) && uint64_t(w) * h <= 3840 * 2160, "source");
     pixels.resize(size_t(w) * h);
@@ -247,8 +304,10 @@ void record(JsonObject cfg, bool test) {
       for (int i = 0; i < 3; i++)
         if (gains.GetNumberAt(i) >= 0) {
           auto &s = sounds[i];
-          if (!test && !paused && s.input)
+          const bool failRead = audioFault && ((i == 0 && (cursor == 9600 || cursor == 19200)) || (i == 2 && cursor == 14400));
+          if (failRead || (!test && !paused && s.input))
             try {
+              if (failRead) throw "audio";
               s.drain(origin, cursor);
             } catch (...) {
               s.input.Reset();
@@ -283,11 +342,17 @@ void record(JsonObject cfg, bool test) {
       cursor += n;
     }
   };
-  timeBeginPeriod(1);
+  winrt::handle timer;
+  if (fps > 60) timer.attach(CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS));
+  int64_t nextCheck = epoch, prevSerial = 0, prevRepeated = 0, prevDropped = 0;
+  int64_t firstSent = 0;
+  const auto maxFrames = int64_t(cfg.GetNamedNumber(L"maxFrames", 22000000));
+  require(maxFrames > 0 && maxFrames <= 22000000, "invalid");
+  const bool fineTimer = timeBeginPeriod(1) == TIMERR_NOERROR;
   try {
     for (;;) {
       int64_t t = now(), start = frame * 10000000 / fps, end = (frame + 1) * 10000000 / fps;
-      if (!test) {
+      if (!test || controlled) {
         DWORD bytes = 0;
         if (!PeekNamedPipe(GetStdHandle(STD_INPUT_HANDLE), nullptr, 0, nullptr, &bytes, nullptr) ||
             t - heartbeat > 120000000)
@@ -296,8 +361,11 @@ void record(JsonObject cfg, bool test) {
           auto cmd = command();
           heartbeat = t;
           auto op = cmd.GetNamedString(L"op");
-          if (op == L"stop")
+          if (op == L"ping" && paused) puts("paused");
+          if (op == L"stop") {
+            stoppedEmpty = !frame;
             break;
+          }
           if (op == L"restoreBar") {
             showControls = true;
             dirty = true;
@@ -324,7 +392,7 @@ void record(JsonObject cfg, bool test) {
               pid = next;
               process = std::move(candidate);
               lost = false;
-              puts("selected");
+              printf("selected %lu %s\n", pid, winrt::to_string(cmd.GetNamedString(L"birth")).c_str());
             } else
               puts("lost");
           }
@@ -334,6 +402,7 @@ void record(JsonObject cfg, bool test) {
           }
           if (op == L"pause" || op == L"resume" || op == L"input") {
             if (op == L"input") {
+              dirty = true;
               clicks = cmd.GetNamedBoolean(L"clicks");
               keys = cmd.GetNamedBoolean(L"keys");
             } else {
@@ -342,6 +411,7 @@ void record(JsonObject cfg, bool test) {
               paused = op == L"pause";
               fresh = false;
               epoch = t;
+              for (auto &part : parts) part.refreshed = 0;
               lastKey = -10000000;
               for (int i = 0; i < 3; i++)
                 if (gains.GetNumberAt(i) >= 0) {
@@ -352,7 +422,7 @@ void record(JsonObject cfg, bool test) {
                       s.client->Stop();
                     s.input.Reset();
                     s.client.Reset();
-                  } else {
+                  } else if (!test) {
                     require(!process || WaitForSingleObject(process.get(), 0) == WAIT_TIMEOUT, "app");
                     try {
                       s.open(i, pid, cfg.GetNamedString(i == 2 ? L"mic" : L"device", L""));
@@ -365,8 +435,14 @@ void record(JsonObject cfg, bool test) {
                 }
             }
             hints.clear();
-            messages(hints, area, parts, bar, -1, editable, false, false);
-            subscribe(window, !paused && fresh && clicks, !paused && fresh && keys);
+            if (!test) {
+              messages(hints, area, parts, marks, bar, -1, editable, false, false);
+              subscribe(window, !paused && fresh && clicks, !paused && fresh && keys);
+            } else if (!paused) {
+              fresh = true;
+              origin = t - start;
+            }
+            if (paused) puts("paused");
           }
           continue;
         }
@@ -376,7 +452,7 @@ void record(JsonObject cfg, bool test) {
           fresh = false;
           lastKey = -10000000;
           hints.clear();
-          subscribe(window, false, false);
+          if (!test) subscribe(window, false, false);
           for (auto &s : sounds) {
             if (s.client)
               s.client->Stop();
@@ -386,14 +462,26 @@ void record(JsonObject cfg, bool test) {
           }
           puts("lost");
         }
-        messages(hints, area, parts, bar, paused || !fresh ? -1 : start, editable, clicks, keys);
+        if (!test) messages(hints, area, parts, marks, bar, paused || !fresh ? -1 : start, editable, clicks, keys);
+        // 普通录制沿用系统的显示变更通知，白电平只参与高动态范围转换。
+        if (route && t >= nextCheck) {
+          for (auto &name : names) require(whiteLevel(name.c_str()) == sdrWhite, "display");
+          nextCheck = t + 10000000;
+        }
+        for (const auto &part : parts) require(!part.closed->load(), "display");
         if (paused) {
           Sleep(10);
           continue;
         }
+      }
+      if (!test) {
         if (t - origin < start && fresh) {
           // 留一毫秒给消息和采集，避免整帧期间反复空轮询。
-          Sleep(DWORD(std::clamp((start + origin - t) / 10000 - 1, 1LL, 5LL)));
+          LARGE_INTEGER due;
+          due.QuadPart = t - origin - start;
+          if (timer && SetWaitableTimer(timer.get(), &due, 0, nullptr, nullptr, FALSE))
+            WaitForSingleObject(timer.get(), 10);
+          else Sleep(DWORD(std::clamp((start + origin - t) / 10000 - 1, 1LL, 5LL)));
           continue;
         }
         bool changed = false, complete = true;
@@ -414,9 +502,22 @@ void record(JsonObject cfg, bool test) {
             arrival = serial;
             if (latest) dropped++;
             latest = next;
+            // 同频时保留下一张给下一拍，避免一次抖动造成连续的重复和跳帧。
+            // 落后两帧以上仍追到最新画面，不额外排队或复制纹理。
+            if (part.sameRate && fresh && t - stamp < 2 * (end - start)) break;
           }
           complete &= part.stamp >= epoch;
-          if (!latest) continue;
+          if (!latest) {
+            if (!fresh && frame && part.stamp < epoch && !part.refreshed && t - epoch >= 1000000) {
+              startCapture(part);
+              part.refreshed = t;
+            } else if (fresh && refreshSource(part.closed->load(), t, part.stamp, part.refreshed)) {
+              part.pool.Recreate(device, format, 3, part.item.Size());
+              part.refreshed = t;
+            }
+            continue;
+          }
+          part.refreshed = 0;
           changed = true;
           auto size = latest.ContentSize();
           const auto &screen = part.screen, &crop = part.crop;
@@ -449,12 +550,19 @@ void record(JsonObject cfg, bool test) {
           Sleep(2);
           continue;
         }
-        backlog = std::max(backlog, now() - origin - start);
+        const auto lag = now() - origin - start;
+        backlog = std::max(backlog, lag);
+        // 保护阈值沿用采集前时刻，避免本次取帧的等待使普通录制更早停止。
         require(t - origin - start < 20000000, "slow");
       }
       if (paced && t - origin < start) {
         Sleep(1);
         continue;
+      }
+      if (cueTest && editable) {
+        if (clicks && frame == fps / 5) recordHint(hints, marks, true, {2000000, 50, 50, L"L"});
+        if (keys && frame == fps * 2 / 5) recordHint(hints, marks, true, {4000000, 200, 150, L"Ctrl+C"});
+        if (clicks && frame == fps * 11 / 10) recordHint(hints, marks, true, {11000000, 130, 120, L"L"});
       }
       if (test && clicks && !editable && frame == fps / 2)
         hints.push_back({start, w / 2, h / 2, L"L"});
@@ -466,10 +574,12 @@ void record(JsonObject cfg, bool test) {
         D3D11_BOX box{0, 0, 0, UINT(w), UINT(h), 1};
         gpu.ctx->UpdateSubresource(gpu.base.Get(), 0, &box, pixels.data(), w * 4, 0);
       }
+      if (redrawn && route) gpu.pass.prepare(float(frame), test);
       if (redrawn) draw(gpu, marks, hints, start, test && !source, showControls && IsWindowVisible(bar));
       bool key = lastKey < 0 || frame == resumeFrame || (periodic && start - lastKey >= 10000000);
       const auto before = trace ? now() : 0;
       gpu.send(file.Get(), start, end, key);
+      if (test && !frame) firstSent = now();
       if (trace) printf("frame %lld %lld %lld %lld %lld %lld\n", frame, arrival, lastSource, origin + start, before, now());
       if (key)
         lastKey = start;
@@ -479,7 +589,22 @@ void record(JsonObject cfg, bool test) {
         printf("time %lld %lld %d\n", end / 10000, backlog / 10000, sounds[2].gain ? micPeak * 100 / 32768 : 0);
         micPeak = 0;
       }
+      if (!test && (frame + 1) % fps == 0) {
+        DXGI_QUERY_VIDEO_MEMORY_INFO memory{};
+        ComPtr<IDXGIDevice> device;
+        ComPtr<IDXGIAdapter> adapter;
+        ComPtr<IDXGIAdapter3> budget;
+        if (SUCCEEDED(gpu.dev.As(&device)) && SUCCEEDED(device->GetAdapter(&adapter)) && SUCCEEDED(adapter.As(&budget)))
+          budget->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &memory);
+        printf("health %lld %lld %lld %lld %lld %llu\n", serial-prevSerial, lastSource, dropped-prevDropped,
+               repeated-prevRepeated, gpu.native ? frame+1-gpu.native->written : 0, memory.Budget-std::min(memory.CurrentUsage,memory.Budget));
+        prevSerial = serial; prevRepeated = repeated; prevDropped = dropped;
+      }
       frame++;
+      if (frame >= maxFrames) {
+        puts("warning recordLimit");
+        break;
+      }
       if (test && frame == testFrames)
         break;
     }
@@ -488,6 +613,8 @@ void record(JsonObject cfg, bool test) {
   } catch (...) {
     puts("warning display");
   }
+  if (fineTimer) timeEndPeriod(1);
+  if (window) DestroyWindow(window);
   for (auto &part : parts) if (part.session) {
     part.session.Close();
     part.pool.Close();
@@ -500,17 +627,24 @@ void record(JsonObject cfg, bool test) {
   for (auto &s : sounds)
     if (s.client)
       s.client->Stop();
+  // 主动停止且从未提交过一帧，不能把空编码器收尾当作启动失败。
+  if (stoppedEmpty) {
+    puts("stoppedEmpty");
+    return;
+  }
   if (gpu.native) {
     const auto stop = now();
     gpu.native->drain();
     require(gpu.native->written == frame, "timeline");
     printf("drain %lld\n", (now() - stop) / 10000);
   }
-  OK(file->Finalize());
+  if (file) OK(file->Finalize());
+  else if (count) mixEncoder.finish();
   printf("force %u %u %08lx\n", gpu.requests, gpu.failed, gpu.forceResult);
   printf("stats %lld %lld %lld %lld %lld\n", frame, captured, repeated, dropped, backlog / 10000);
   if (stems && FAILED(stems->Finalize()))
     puts("warning stems");
+  if (test) printf("encodeMs %lld\n", (now() - firstSent) / 10000);
   require(frame > 0, "empty");
 }
 // 入口只输出控制状态，禁止输出画面、按键流水或窗口信息到日志。
@@ -530,17 +664,23 @@ int wmain(int argc, wchar_t **argv) {
       protect();
     else if (op == L"meter")
       meter(command());
-    else if ((op == L"verify" || op == L"verify-stems") && argc == 3)
-      verify(argv[2], op == L"verify-stems");
-    else if (op == L"remux")
-      remux();
+    else if ((op == L"verify" || op == L"verify-hdr" || op == L"verify-mapped" || op == L"verify-color" || op == L"verify-stems") && (argc == 3 || argc == 4))
+      verify(argv[2], op == L"verify-stems", op == L"verify-hdr" ? 2 : op == L"verify-mapped" ? 1 : op == L"verify-color" ? 3 : 0, argc == 4 ? _wtoi64(argv[3]) : -1);
+    else if (op == L"remux" || op == L"remux-recover")
+      remux(argc == 3 ? _wtoi(argv[2]) : 0, op == L"remux-recover");
     else if (op == L"sources")
       sources();
     else if (op == L"copy" && argc == 3)
       copyFile(argv[2]);
     else if (op == L"adapter") {
       auto cfg = command();
-      for (auto &part : captureParts(cfg)) Screen::findAdapter(part.monitor);
+      LUID previous{};
+      for (auto &part : captureParts(cfg)) {
+        DXGI_ADAPTER_DESC1 info{};
+        OK(Screen::findAdapter(part.monitor)->GetDesc1(&info));
+        require((!previous.HighPart && !previous.LowPart) || !memcmp(&previous, &info.AdapterLuid, sizeof(previous)), "hardware");
+        previous = info.AdapterLuid;
+      }
     } else if (op == L"record" || op == L"test")
       record(command(), op == L"test");
     else

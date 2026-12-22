@@ -2,7 +2,8 @@
 // 编译头来自 nv-codec-headers n12.1.14.0，不随应用分发驱动。
 #include "sdk/nvEncodeAPI.h"
 
-// 仅加载系统驱动。输出仍交给现有分片写入器，不创建第二份视频。
+// 无预看时最多积压两张十位纹理。
+int ring = 1;
 struct NativeEncoder {
   HMODULE library{};
   IMFSinkWriter *sink{};
@@ -18,6 +19,10 @@ struct NativeEncoder {
   // 固定顺序写入，实际独立帧另由索引器核对。
   void packet(const void *bytes, DWORD length, bool key) {
     require(length && bytes, "hardware");
+    if (route == 2) {
+      channel.send(bytes, length, key ? 1 : 0, written++);
+      return;
+    }
     ComPtr<IMFMediaBuffer> buffer;
     OK(MFCreateMemoryBuffer(length, &buffer));
     BYTE *dst;
@@ -72,7 +77,7 @@ struct NvidiaEncoder final : NativeEncoder {
     params.apiVersion = NVENCAPI_VERSION;
     check(fn.nvEncOpenEncodeSessionEx(&params, &session));
     NV_ENC_INITIALIZE_PARAMS init{NV_ENC_INITIALIZE_PARAMS_VER};
-    init.encodeGUID = NV_ENC_CODEC_H264_GUID;
+    init.encodeGUID = route == 2 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
     init.presetGUID = NV_ENC_PRESET_P5_GUID;
     init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
     init.darWidth = init.encodeWidth = width;
@@ -85,9 +90,19 @@ struct NvidiaEncoder final : NativeEncoder {
     cfg.version = NV_ENC_CONFIG_VER;
     check(fn.nvEncGetEncodePresetConfigEx(session, init.encodeGUID, init.presetGUID, init.tuningInfo, &preset));
     init.encodeConfig = &cfg;
-    cfg.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+    cfg.profileGUID = route==2 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
     cfg.gopLength = fps;
     cfg.frameIntervalP = 1;
+    if(route==2) {
+      auto &h=cfg.encodeCodecConfig.hevcConfig;
+      h.idrPeriod=fps; h.repeatSPSPPS=1; h.pixelBitDepthMinus8=2; h.chromaFormatIDC=1;
+      auto &v=h.hevcVUIParameters;
+      v.videoSignalTypePresentFlag=v.colourDescriptionPresentFlag=1;
+      v.videoFullRangeFlag=0;v.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
+      v.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
+      v.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
+      v.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+    }else{
     auto &avc = cfg.encodeCodecConfig.h264Config;
     avc.idrPeriod = fps;
     avc.repeatSPSPPS = 1;
@@ -98,6 +113,7 @@ struct NvidiaEncoder final : NativeEncoder {
     vui.colourPrimaries = NV_ENC_VUI_COLOR_PRIMARIES_BT709;
     vui.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
     vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
+    }
     auto &rc = cfg.rcParams;
     rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
     rc.enableAQ = 1;
@@ -115,7 +131,7 @@ struct NvidiaEncoder final : NativeEncoder {
       rc.minQP = {floor, floor, floor};
     }
     check(fn.nvEncInitializeEncoder(session, &init));
-    slots.resize(look ? look + 4 : 1);
+    slots.resize(look ? look + 4 : ring);
     for (auto &slot : slots) {
       NV_ENC_CREATE_BITSTREAM_BUFFER out{NV_ENC_CREATE_BITSTREAM_BUFFER_VER};
       check(fn.nvEncCreateBitstreamBuffer(session, &out));
@@ -153,7 +169,7 @@ struct NvidiaEncoder final : NativeEncoder {
       reg.resourceToRegister = texture;
       reg.width = width;
       reg.height = height;
-      reg.bufferFormat = NV_ENC_BUFFER_FORMAT_NV12;
+      reg.bufferFormat = route == 2 ? NV_ENC_BUFFER_FORMAT_YUV420_10BIT : NV_ENC_BUFFER_FORMAT_NV12;
       check(fn.nvEncRegisterResource(session, &reg));
       slot.resource = reg.registeredResource;
     }
@@ -173,7 +189,7 @@ struct NvidiaEncoder final : NativeEncoder {
     auto status = fn.nvEncEncodePicture(session, &pic);
     if (status != NV_ENC_ERR_NEED_MORE_INPUT) check(status);
     ++sent;
-    if (status == NV_ENC_SUCCESS) receive();
+    if (status == NV_ENC_SUCCESS && sent - written >= ring) receive();
   }
   // 通知驱动不再输入，排空预看。
   void drain() override {

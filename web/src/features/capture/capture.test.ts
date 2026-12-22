@@ -29,6 +29,10 @@ it("重混按原时间轴恢复分段音量，裁剪不重置静音", () => {
   const clip = new Float32Array(96).fill(5);
   applyVolume(clip, 1, 0.002, curve);
   expect([clip[47], clip[48]]).toEqual([0, 5]);
+  const long = Array.from({ length: 100000 }, (_, i) => [i, 50]);
+  long.push([99999, 0]);
+  applyVolume(clip, 1, 99.999, long);
+  expect(clip[95]).toBe(0);
 });
 import { captureName, normalizeCapture } from "../../../../electron/captureSettings";
 import { classify } from "../../../../electron/feedback/ocr";

@@ -38,35 +38,7 @@ struct Pixel {
 };
 #include "encode.h"
 
-// 以当前活动路径的设备名匹配屏幕，不能把支持 HDR 当作已开启 HDR。
-float whiteLevel(const wchar_t *name) {
-#ifdef HDR_FIXTURE
-  return 2.f;
-#endif
-  UINT32 count=0, modes=0;
-  if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS,&count,&modes)) return 0;
-  std::vector<DISPLAYCONFIG_PATH_INFO> paths(count);
-  std::vector<DISPLAYCONFIG_MODE_INFO> info(modes);
-  if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS,&count,paths.data(),&modes,info.data(),nullptr)) return 0;
-  for (UINT32 i=0;i<count;i++) {
-    auto &src=paths[i].sourceInfo;
-    auto &dst=paths[i].targetInfo;
-    DISPLAYCONFIG_SOURCE_DEVICE_NAME device{{DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME,sizeof(device),src.adapterId,src.id}};
-    if (DisplayConfigGetDeviceInfo(&device.header) || (name && _wcsicmp(device.viewGdiDeviceName,name))) continue;
-    DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO_2 state{{DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO_2,sizeof(state),dst.adapterId,dst.id}};
-    if (!DisplayConfigGetDeviceInfo(&state.header)) {
-      if (state.activeColorMode!=DISPLAYCONFIG_ADVANCED_COLOR_MODE_HDR) continue;
-    } else {
-      DISPLAYCONFIG_GET_ADVANCED_COLOR_INFO legacy{{DISPLAYCONFIG_DEVICE_INFO_GET_ADVANCED_COLOR_INFO,sizeof(legacy),dst.adapterId,dst.id}};
-      if (DisplayConfigGetDeviceInfo(&legacy.header) || !legacy.advancedColorEnabled || legacy.wideColorEnforced) continue;
-    }
-    DISPLAYCONFIG_SDR_WHITE_LEVEL white{{DISPLAYCONFIG_DEVICE_INFO_GET_SDR_WHITE_LEVEL,sizeof(white),dst.adapterId,dst.id}};
-    if (!DisplayConfigGetDeviceInfo(&white.header) && white.SDRWhiteLevel>=1000 && white.SDRWhiteLevel<=10000)
-      return white.SDRWhiteLevel/1000.f;
-    return 1.f;
-  }
-  return 0;
-}
+#include "white.h"
 #define EXPORT extern "C" __declspec(dllexport)
 // 设置页面只查询状态，不初始化显卡或读取画面。
 EXPORT int HasHDR() try { return whiteLevel(nullptr)>0; } catch (...) { return 0; }
@@ -161,7 +133,7 @@ static std::vector<std::future<Screen>> pending;
 // 各屏并发启动捕获，同期由托管助手读回 GDI 底图。
 EXPORT int BeginHDR(const wchar_t *name,int left,int top,int w,int h,int x,int y,int stride,int height,int tone) try {
   float white=whiteLevel(name);
-  if (!white) return 0;
+  if (white<=0) return 0;
   check(w>0 && h>0 && x>=0 && y>=0 && x+w<=stride && y+h<=height && int64_t(stride)*height<=32000000);
   auto monitor=MonitorFromPoint({left,top},MONITOR_DEFAULTTONULL);
   check(monitor);

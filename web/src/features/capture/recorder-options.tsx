@@ -447,14 +447,24 @@ export function RecorderOptions({
             className="w-full"
             value={c.fps}
             onChange={(v) => set({ fps: v })}
-            options={[60, 30, 15].map((v) => ({
+            options={[120, 60, 30, 15].map((v) => ({
               v,
               id: "fps-" + v,
               label: t("barA.fps", { n: v }),
-              sub: t("barA.rate" + v),
+              sub: v === c.fps ? t("barA.rate" + v) : undefined,
             }))}
           />
           {c.fps === 15 && <div className="mt-1.5 text-[11px] text-white/45">{t("barA.compat")}</div>}
+          <Label>{t("barA.output")}</Label>
+          <Seg<"share" | "hdr">
+            className="w-full"
+            value={c.output ?? "share"}
+            onChange={(output) => set({ output })}
+            options={[
+              { v: "share", id: "share", label: t("barA.share") },
+              { v: "hdr", id: "hdr", label: t("barA.preserve") },
+            ]}
+          />
           <Label>{t("barA.delay")}</Label>
           <Seg
             className="w-full"

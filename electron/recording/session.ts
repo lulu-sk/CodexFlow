@@ -22,10 +22,16 @@ import { basename, join } from "node:path";
 import { createInterface } from "node:readline";
 import { promisify } from "node:util";
 import { Worker } from "node:worker_threads";
-import { mediaResponse } from "./mediaResponse";
+import { headerOnly } from "./indexer";
+import { fragmentView, mediaResponse } from "./mediaResponse";
 import type { Box } from "../desktop";
-import { encodingModes, probeAccepted, selectEncoding } from "./encoding";
+import { checkVideo, encodingModes, recordingFrameLimit, recordingIssue, probeAccepted, probeDelay, selectEncoding } from "./encoding";
 import { extent, recordingScreens, region, validConfig, validMarks, type Config, type Mark, type Source, type Cue, type RecordingScreen } from "./region";
+
+/** 将最后一帧的起点换算成系统解码器的百纳秒时间戳。 */
+function lastStamp(count: number, seconds: number) {
+  return String(Math.round(seconds * (count - 1) / count * 10000000));
+}
 
 const helper = join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "../recorder.exe");
 const run = promisify(execFile);
@@ -53,6 +59,70 @@ async function identity(path: string) {
   if (!stat.isFile()) throw Error("missing");
   return [stat.dev, stat.ino, stat.size, stat.mtimeNs].join(":");
 }
+/** 只清理本次独占创建的文件，首写和刷盘都成功后才交给后续流程。 */
+async function writeNew(file: string, data: string) {
+  const handle = await fs.open(file, "wx");
+  try {
+    try {
+      await handle.writeFile(data);
+      await handle.sync();
+    } finally {
+      await handle.close();
+    }
+  } catch (error) {
+    await fs.unlink(file).catch(() => {});
+    throw error;
+  }
+}
+
+/** 线程强制退出时不会执行自身清理。仅移除本段可从原片重建的缓存。 */
+async function clearScanCache(dir: string) {
+  for (const name of await fs.readdir(dir).catch(() => [])) {
+    if (/^(?:part|tracks|(?:recover-)?[a-f0-9-]{36})\.mp4\.(?:progress|[a-f0-9-]{36}\.(?:sizes|offsets|runs|keys))$/.test(name))
+      await fs.unlink(join(dir, name)).catch(() => {});
+  }
+}
+
+/** 未产出媒体的启动失败可撤销登记。任何未知文件、分片或回滚记录均保留。 */
+async function cleanupEmpty(dir: string, entry: string) {
+  const names = await fs.readdir(dir);
+  for (const name of names) {
+    if (name === "pending") continue;
+    if (name !== "part.mp4" && name !== "tracks.mp4") return false;
+    const file = join(dir, name), stat = await fs.lstat(file);
+    if (!stat.isFile() || stat.size > 1048576 || !headerOnly(await fs.readFile(file))) return false;
+  }
+  for (const name of names) if (name !== "pending") await fs.unlink(join(dir, name));
+  if (entry) await fs.rm(entry, { force: true });
+  await fs.rm(join(dir, "pending"), { force: true });
+  await fs.rmdir(dir);
+  return true;
+}
+
+type RemuxPlan = { fps: number; expected: number; frames?: number; elapsed: number };
+/** 正常另存和异常恢复共用轨道、帧数与时长校验。 */
+async function convert(dir: string, plan: RemuxPlan, progress?: (ms: number) => void) {
+  const { fps, expected, frames, elapsed } = plan;
+  if (![15, 30, 50, 60, 120].includes(fps) || ![1, 2].includes(expected)) throw Error("fragment");
+  const job = run(helper, [progress ? "remux" : "remux-recover", String(fps)],
+    { cwd: dir, windowsHide: true, timeout: 3600000, maxBuffer: 16777216 });
+  if (progress) createInterface({ input: job.child.stdout! }).on("line", line => {
+    if (line.startsWith("progress ")) progress(Number(line.slice(9)));
+  });
+  const done = /^converted ([0-9]+) ([0-9]+) ([0-9]+)$/m.exec((await job).stdout);
+  if (!done || +done[2] !== expected || !+done[3] || (frames !== undefined &&
+      (+done[3] !== frames || +done[3] * 1000 / fps + 1 < elapsed))) throw Error("fragment");
+  return { last: lastStamp(+done[3], +done[3] / fps), seconds: +done[1] / 1000 };
+}
+
+/** 发布校验通过后撤销登记，原件和回滚记录继续保留。 */
+async function retireRecovery(dir: string, entry: string) {
+  await fs.unlink(entry);
+  if (existsSync(join(dir, "remux.json"))) await fs.unlink(join(dir, "converted.mp4")).catch(() => {});
+  for (const name of ["pending", "remux.json.tmp", "remux.json"])
+    await fs.unlink(join(dir, name)).catch(() => {});
+}
+
 /** 只检查本实例登记的中断任务，复制后修复，不改写原始分片。 */
 export async function recoverRecordings() {
   const notices: { title: string; message: string }[] = [];
@@ -66,8 +136,9 @@ export async function recoverRecordings() {
       const folder = await fs.readFile(entry, "utf8"),
         dir = join(folder, ".CodexFlow", id),
         part = join(dir, "part.mp4");
-      if (existsSync(join(dir, "active")) || !existsSync(part) || !existsSync(join(dir, "pending"))) continue;
-      const pid = Number(await fs.readFile(join(dir, "pending"), "utf8"));
+      if (existsSync(join(dir, "active")) || !existsSync(join(dir, "pending"))) continue;
+      const [owner, fallback] = (await fs.readFile(join(dir, "pending"), "utf8")).split("\n");
+      const pid = Number(owner);
       if (Number.isInteger(pid) && pid > 0) {
         try {
           process.kill(pid, 0);
@@ -76,23 +147,66 @@ export async function recoverRecordings() {
           /* 原进程已退出。 */
         }
       }
-      if (!(await fs.lstat(part)).isFile()) continue;
+      await clearScanCache(dir);
+      const published = join(folder, "CodexFlow-" + id + ".mp4");
+      if (existsSync(published)) {
+        const source = existsSync(join(dir, "converted.mp4")) ? join(dir, "converted.mp4") : part;
+        if (!existsSync(source) || await identity(source) === await identity(published)) {
+          await retireRecovery(dir, entry);
+          continue;
+        }
+      }
+      if (await cleanupEmpty(dir, entry)) continue;
+      if (!existsSync(part) || !(await fs.lstat(part)).isFile()) continue;
       original = part;
-      if ((await space(folder)) < (await fs.stat(part)).size + reserve) throw Error("space");
-      const temp = join(dir, randomUUID() + ".mp4"),
+      const plan = join(dir, "remux.json");
+      const remux = existsSync(plan);
+      let temp = join(dir, remux ? "retry.mp4" : "recover-" + id + ".mp4"),
         dest = join(folder, "CodexFlow-recovered-" + id + ".mp4");
+      // 发布后仍有相同的硬链接，说明只差撤销登记，不能重复复制或覆盖成片。
+      const linked = existsSync(temp) && existsSync(dest) && await identity(temp) === await identity(dest);
+      if (linked) {
+        await retireRecovery(dir, entry);
+        notices.push({ title: zh ? "已恢复主视频。" : "Video recovered.", message: dest + "\n" + part });
+        for (const suffix of ["", ".undo", ".undo.tmp"]) await fs.rm(temp + suffix, { force: true }).catch(() => {});
+        continue;
+      }
+      for (const suffix of ["", ".undo", ".undo.tmp"]) await fs.rm(temp + suffix, { force: true });
+      if ((await space(folder)) < (await fs.stat(part)).size + reserve) throw Error("space");
+      let publishedCopy = false;
       try {
-        await fs.copyFile(part, temp, 1);
-        if (existsSync(part + ".undo")) await fs.copyFile(part + ".undo", temp + ".undo", 1);
-        const info = await index(temp);
-        await run(helper, ["verify", temp], { windowsHide: true, timeout: 20000 });
+        let seconds: number, last: string;
+        if (remux) {
+          // 未验证的另存文件可能只有前半段，按原登记从原件重新生成。
+          ({ seconds, last } = await convert(dir, JSON.parse(await fs.readFile(plan, "utf8"))));
+        } else {
+          await fs.copyFile(part, temp, 1);
+          if (existsSync(part + ".undo")) await fs.copyFile(part + ".undo", temp + ".undo", 1);
+          try {
+            const info = await index(temp);
+            const video = info.tracks.find(t => t.video)!;
+            seconds = info.seconds;
+            last = lastStamp(video.count, video.seconds);
+          } catch (reason) {
+            // 磁盘写满时可能连另存登记都未落盘。只对启动时登记的普通分片兜底。
+            if (!fallback || (reason as Error).message === "timeline" || existsSync(part + ".undo") || existsSync(temp + ".undo")) throw reason;
+            await fs.unlink(temp);
+            await fs.rm(plan + ".tmp", { force: true });
+            await writeNew(plan + ".tmp", fallback);
+            await fs.rename(plan + ".tmp", plan);
+            temp = join(dir, "retry.mp4");
+            ({ seconds, last } = await convert(dir, JSON.parse(fallback)));
+          }
+        }
+        await run(helper, ["verify", temp, last], { windowsHide: true, timeout: 20000 });
         await fs.link(temp, dest);
-        await fs.unlink(entry);
+        publishedCopy = true;
+        await retireRecovery(dir, entry);
         const stems = existsSync(join(dir, "tracks.mp4"));
         notices.push({
           title:
             (zh ? "已恢复主视频，编辑资料可能不完整。" : "Video recovered. Editing data may be incomplete. ") +
-            info.seconds.toFixed(2) +
+            seconds.toFixed(2) +
             " s",
           message: [dest, zh ? "保留的原件" : "Retained source", part,
             stems ? (zh ? "分轨已保留，尚未验证。" : "Separate tracks retained but unverified.") :
@@ -100,12 +214,13 @@ export async function recoverRecordings() {
             zh ? "恢复片不含可编辑提示。" : "Editable hints are unavailable."].join("\n"),
         });
       } finally {
-        await fs.rm(temp, { force: true });
-        await fs.rm(temp + ".undo", { force: true });
+        if (!publishedCopy || !existsSync(entry)) await fs.rm(temp, { force: true }).catch(() => {});
+        await fs.rm(temp + ".undo", { force: true }).catch(() => {});
+        await fs.rm(temp + ".undo.tmp", { force: true }).catch(() => {});
       }
     } catch (error) {
       if (original) notices.push({
-        title: (error as Error).message === "space"
+        title: (error as Error).message === "space" || (error as NodeJS.ErrnoException).code === "ENOSPC"
           ? (zh ? "恢复空间不足，释放空间后重启重试。" : "Free up space and restart to retry recovery.")
           : (zh ? "恢复未完成，原件已保留，下次启动重试。" : "Recovery incomplete. Source retained for the next launch."),
         message: original,
@@ -113,6 +228,33 @@ export async function recoverRecordings() {
     }
   }
   return notices;
+}
+/** 十位片独占写入线程。助手退出后等管道排空，超时只保留完整分片。 */
+async function openMux(dir: string, size: Box, fps: number, sound: boolean) {
+  const id = randomUUID();
+  const worker = new Worker(join(__dirname, "mux.js"), { workerData: {
+    file: join(dir, "part.mp4"), id, fps, sound, width: size.w + size.w % 2, height: size.h + size.h % 2,
+  } });
+  let done = false;
+  worker.on("message", (msg) => { if (msg === "done") done = true; });
+  const result = new Promise<string>(resolve => {
+    worker.once("exit", code => resolve(!code && done ? "" : "fragment"));
+    worker.once("error", e => resolve(["slow", "timeline"].includes(e.message) ? e.message : (e as NodeJS.ErrnoException).code === "ENOSPC" ? "space" : "fragment"));
+  });
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => { void worker.terminate(); reject(Error("slow")); }, 5000);
+    worker.once("message", () => { clearTimeout(timer); resolve(); });
+    void result.then(() => { clearTimeout(timer); reject(Error("hardware")); });
+  });
+  return {
+    id,
+    cancel: () => worker.terminate(),
+    /** 管道未连接或写入阻塞时也能结束。 */
+    async finish() {
+      const timeout = setTimeout(() => void worker.terminate(), 5000);
+      try { return await result; } finally { clearTimeout(timeout); }
+    },
+  };
 }
 /** 后台只处理本次录制的文件，避免阻塞界面。 */
 function index(file: string, worker = watch(file)) {
@@ -134,8 +276,15 @@ function watch(file: string) {
 /** 验证本地目录可独占创建文件，拒绝网络共享。 */
 async function space(folder: string) {
   if (!/^[a-z]:[\\/]/i.test(folder)) throw Error("folder");
-  const disk = await fs.statfs(folder);
-  return disk.bavail * disk.bsize;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const disk = await Promise.race([fs.statfs(folder), new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(Error("space")), 5000);
+    })]);
+    return disk.bavail * disk.bsize;
+  } catch {
+    throw Error("space");
+  } finally { clearTimeout(timer); }
 }
 /** 目录选择由主进程持有，渲染页只能使用会话内的文件编号。 */
 export async function prepareRecording(
@@ -163,8 +312,14 @@ export async function prepareRecording(
   }
   /** 未报告刷新率的屏幕沿用默认档位，跨屏取各屏共同支持的上限。 */
   function maxFps(targets: Electron.Display[]) {
-    return Math.min(60, ...targets.map(d => d.displayFrequency > 0 ? Math.round(d.displayFrequency) : 60));
+    // Windows 可将 59.95 Hz 报成整数 59，和原生同频采集使用同一档。
+    return Math.min(120, ...targets.map(d => d.displayFrequency === 59 ? 60 : d.displayFrequency > 0 ? Math.round(d.displayFrequency) : 60));
   }
+  // 物理屏幕换位或缩放后旧遮挡坐标不再可靠，需要重新选区。
+  function topology() {
+    return JSON.stringify(screen.getAllDisplays().map(d => [d.id, d.bounds, d.scaleFactor, d.rotation]).sort());
+  }
+  const initialLayout = topology();
   const targets = parts.map(displayAt);
   const limit = maxFps(targets);
   // 浮条放在选区占比最大的屏幕，任务栏只约束浮条。
@@ -270,7 +425,8 @@ export async function prepareRecording(
       data = JSON.parse(await fs.readFile(ref, "utf8"));
     if (data.hash !== (await fingerprint(source))) throw Error("missing");
     const target = join(data.folder, ".CodexFlow", id);
-    const edit = JSON.parse(await fs.readFile(join(target, "edit.json"), "utf8"));
+    const edit = data.gains ? { events: [], tracks: [], gains: data.gains, changes: [] }
+      : JSON.parse(await fs.readFile(join(target, "edit.json"), "utf8"));
     if (!Array.isArray(edit.events) || !Array.isArray(edit.tracks) || !Array.isArray(edit.gains))
       throw Error("missing");
     const stems = join(target, "tracks.mp4");
@@ -286,15 +442,16 @@ export async function prepareRecording(
     file = source;
     elapsed = data.elapsed;
     tracks = edit.tracks;
-    if (data.audioIssue) audioIssue = data.audioIssue;
+    audioIssues = data.audioIssues ?? (data.audioIssue ? [data.audioIssue] : []);
+    cueLimit = !!data.cueLimit;
     if (data.stemsFailed) warning = "stems";
     changes = Array.isArray(edit.changes) ? edit.changes : [];
     events = edit.events;
     finish();
-    await showResult(data.box, edit.gains, data.fps, data.burned);
+    await showResult(data.box, edit.gains, data.fps, data.burned, data.hdr);
   }
   /** 分享与剪辑窗口不阻塞下一次录制。 */
-  async function showResult(size: Box, gains: number[], fps?: number, burned?: boolean) {
+  async function showResult(size: Box, gains: number[], fps?: number, burned?: boolean, hdr = false) {
     phase = recordingStep(phase, "publish");
     active = "";
     win.setAlwaysOnTop(false);
@@ -309,14 +466,16 @@ export async function prepareRecording(
     if (tracks.length) stemId = await identity(join(dir, "tracks.mp4"));
     originalEvents = events;
     const fileBytes = (await fs.stat(file)).size;
-    emit({ file, events, tracks, changes, bytes, retained, url: "cfmovie://" + token + "/", size, gains, fileBytes, fps, burned });
+    emit({ file, events, tracks, changes, stemsFailed, cueLimit, bytes, retained, url: "cfmovie://" + token + "/", size, gains, fileBytes, fps, burned, hdr });
   }
   let meter: ChildProcessWithoutNullStreams | undefined;
+  let meterWarning = false;
   let scan: Worker | undefined;
   let stemScan: Worker | undefined;
-  let audioIssue: { source: number; ms: number } | undefined;
+  let audioIssues: { source: number; ms: number }[] = [];
+  let lastProgress = 0;
   let stemId = "";
-  let stemsFailed = false;
+  let stemsFailed = false, cueLimit = false;
   let changes: number[][] = [];
   let hiddenOnly = false,
     restoring = false,
@@ -335,42 +494,65 @@ export async function prepareRecording(
   /** 先识别显卡、驱动和颜色模式，再复用同盘试写结果。 */
   async function checkMode(c: Config) {
     if (!ready || !validConfig(c, devices)) throw Error("invalid");
+    if (topology() !== initialLayout) throw Error("display");
     const { box: size, parts } = region(c.box, screens);
     const targets = parts.map(displayAt);
     if (c.fps > maxFps(targets)) throw Error("refresh");
-    const modes = encodingModes(c.fps, process.env.CF_RECORDER_QUALITY);
     const query = run(helper, ["adapter"], { windowsHide: true, timeout: 4000 });
     query.child.stdin?.on("error", () => {});
     query.child.stdin?.end(JSON.stringify({ ...size, parts }) + "\n");
     const adapter = await query.then((r) => r.stdout.trim(), (e) => {
       throw Error(/error hdr/.test(e.stdout) ? "hdr" : "hardware");
     });
-    const mode = JSON.stringify([folder, targets.map(d => [d.id,d.displayFrequency]), adapter, size.w, size.h, c.fps, modes]);
-    const cached = checkedModes.get(mode);
-    if (cached) return cached;
+    const levels = Array.from(adapter.matchAll(/^white ([\d.]+)/gm), m => Number(m[1]));
+    if (levels.length !== parts.length || levels.some(w => !Number.isFinite(w) || (w && parts.length > 1))) throw Error("hdr");
+    const modes = encodingModes(c.fps, process.env.CF_RECORDER_QUALITY, levels[0], c.output === "hdr");
+    const gains = c.gains.map(g => g >= 0 ? 100 : -1);
+    const stems = c.stems && gains.filter(g => g >= 0).length > 1;
     if ((await space(folder)) < reserve * 2) throw Error("space");
-    const selected = await selectEncoding(modes, (encoding) => probeMode({ ...size, parts }, c.fps, encoding));
-    checkedModes.set(mode, selected);
-    return selected;
+    const mode = JSON.stringify([folder, gains, stems, targets.map(d => [d.id,d.displayFrequency]), adapter, size.w, size.h, c.fps, modes]);
+    return selectEncoding(modes, (encoding) => probeMode({ ...size, parts }, c.fps, encoding, gains, stems),
+      { modes: checkedModes, key: mode }).catch(error => {
+      if (c.output === "hdr" && error.message === "hardware") throw Error("hdr");
+      throw error;
+    });
   }
   /** 试写、索引和首尾解码全部通过才允许复用策略。 */
-  async function probeMode(size: Box & { parts: typeof parts }, fps: number, encoding: ReturnType<typeof encodingModes>[number]) {
+  async function probeMode(size: Box & { parts: typeof parts }, fps: number, encoding: ReturnType<typeof encodingModes>[number], gains: number[], stems: boolean) {
     const cwd = join(folder, ".CodexFlow", randomUUID());
     await fs.mkdir(cwd);
     try {
+      const hdr = encoding.color === 2;
+      const sound = gains.some(g => g >= 0);
+      const mux = hdr ? await openMux(cwd, size, fps, sound) : undefined;
       const probe = run(helper, ["test"], { cwd, windowsHide: true, timeout: 12000 });
       probe.child.stdin?.on("error", () => {});
       // 多写两帧，防止把自然独立的首帧误认为每秒都能裁剪。
-      probe.child.stdin?.end(JSON.stringify({ ...size, ...encoding, fps, seconds: 1 + 2 / fps, gains: [-1, -1, -1] }) + "\n");
-      const result = await probe.catch((e) => {
+      probe.child.stdin?.end(JSON.stringify({ ...size, ...encoding, pipe: mux?.id, fps, seconds: 1 + 2 / fps, gains, stems }) + "\n");
+      const result = await probe.catch(async (e) => {
+        const reason = await mux?.finish();
+        if (reason === "space") throw Error(reason);
+        if (e.killed) throw Error("slow");
+        if (reason === "slow" || reason === "timeline") throw Error(reason);
+        if (/warning slow|error slow/.test(e.stdout)) throw Error("slow");
         throw Error(/error hdr/.test(e.stdout) ? "hdr" : "hardware");
       });
+      const reason = await mux?.finish();
+      if (reason) throw Error(reason);
+      // 原生助手安全收尾后可能正常退出，但没有写满试录帧数。
+      if (/^warning slow\r?$/m.test(result.stdout)) throw Error("slow");
       if (!probeAccepted(result.stdout, encoding.legacy)) throw Error("hardware");
       const path = join(cwd, "part.mp4");
       const info = await index(path);
-      if (info.tracks[0]?.count !== fps + 2 || info.tracks[0].maxKeyGap > fps) throw Error("hardware");
-      if (encoding.bt709 && !info.tracks[0].bt709) throw Error("hardware");
-      await run(helper, ["verify", path], { windowsHide: true, timeout: 5000 });
+      checkVideo(info.tracks[0], fps, fps + 2);
+      if (info.tracks.length !== 1 + Number(sound) || (hdr ? !info.tracks[0].hevc : encoding.bt709 && !info.tracks[0].bt709)) throw Error("hardware");
+      await run(helper, [hdr ? "verify-hdr" : encoding.color ? "verify-mapped" : "verify-color", path, lastStamp(fps + 2, (fps + 2) / fps)], { windowsHide: true, timeout: 5000 });
+      if (stems) {
+        const file = join(cwd, "tracks.mp4");
+        if ((await index(file)).tracks.length !== gains.filter(g => g >= 0).length) throw Error("hardware");
+        await run(helper, ["verify-stems", file], { windowsHide: true, timeout: 5000 });
+      }
+      return probeDelay(result.stdout, fps);
     } finally {
       await fs.rm(cwd, { recursive: true, force: true });
     }
@@ -388,13 +570,18 @@ export async function prepareRecording(
     createInterface({ input: proc.stdout }).on("line", (line) => {
       if (meter !== proc) return;
       if (line.startsWith("levels ")) {
-        warning = "";
+        // 回到准备页后，电平预览只能撤销自己的告警。
+        if (meterWarning && warning === "audio") warning = "";
+        meterWarning = false;
         emit({ levels: line.split(" ").slice(1).map(Number) });
       }
     });
     proc.once("close", () => {
       if (meter === proc) {
-        warning = "audio";
+        if (!warning) {
+          warning = "audio";
+          meterWarning = true;
+        }
         emit({ levels: null });
       }
     });
@@ -419,14 +606,23 @@ export async function prepareRecording(
       updateTray();
       recordingTray.changed?.();
     }
-    if (!win.isDestroyed()) web.send(channel, { phase, elapsed, warning, audioIssue, keys, shortcutsDisabled: recordingTray.disabled, ...extra });
+    if (!win.isDestroyed()) web.send(channel, { phase, elapsed, warning, audioIssues, keys, shortcutsDisabled: recordingTray.disabled, ...extra });
   }
+  /** 准备期间屏幕参数可能变化，重新查询当前选区。 */
+  function refreshDisplay() {
+    if (phase === "prepare") emit({ recheck: true });
+  }
+  screen.on("display-metrics-changed", refreshDisplay);
+  screen.on("display-removed", refreshDisplay);
+  screen.on("display-added", refreshDisplay);
   /** 控制消息只传验证后的字段。 */
   function send(op: string, fields: object = {}) {
     if (child?.stdin.writable) child.stdin.write(JSON.stringify({ op, ...fields }) + "\n");
   }
+  let cancelled = false;
   /** 停止命令幂等，超时保留完整分片。 */
   function stop() {
+    if (phase === "starting" && !child) cancelled = true;
     if (!child || phase === "saving") return;
     phase = recordingStep(phase, "stop");
     send("stop");
@@ -441,6 +637,7 @@ export async function prepareRecording(
     if (phase !== "recording" && phase !== "paused") return;
     if (warning === "app") return;
     phase = recordingStep(phase, "toggle");
+    lastProgress = performance.now();
     send(phase === "paused" ? "pause" : "resume");
     emit({ closing: false });
   }
@@ -585,6 +782,7 @@ export async function prepareRecording(
     saving = undefined;
     if (path) await fs.unlink(path).catch(() => {});
   }
+  const views = new Map<string, ReturnType<typeof fragmentView>>();
   /** 结果页仅能按固定别名读取本次原件和分轨。 */
   web.session.protocol.handle("cfmovie", async (req) => {
     const url = new URL(req.url),
@@ -598,10 +796,42 @@ export async function prepareRecording(
             ? partial
             : "";
     if (url.hostname !== token || phase !== "result" || !path) return new Response(null, { status: 403 });
+    if (name !== "/export" && url.search === "?fragments") {
+      if (!views.has(path)) views.set(path, fragmentView(path));
+      try {
+        return await mediaResponse(req, path, await views.get(path));
+      } catch {
+        views.delete(path);
+        return new Response(null, { status: 404 });
+      }
+    }
     return mediaResponse(req, path);
   });
+  /** 新段校验并交给发布或下一次重录后，才可删除前一段。 */
+  async function retirePrevious() {
+    if (!previous) return;
+    const old = previous;
+    previous = undefined;
+    await fs.rm(old.dir, { recursive: true }).then(() => fs.unlink(old.entry)).catch(() => { warning = "failed"; });
+  }
+  /** 空段和有媒体的段使用同一套重录配置和失败回退。 */
+  async function restartSegment() {
+    phase = recordingStep(phase, "reset");
+    elapsed = 0;
+    // 录制中对音量、键鼠和标注的改动只属于旧段。新段沿用开录时的配置。
+    const next = { ...config, ...allowed, gains: initialGains.slice(), marks: initialMarks };
+    win.showInactive();
+    try {
+      await start(next);
+    } catch (reason) {
+      if (child) throw reason;
+      warning = reason instanceof Error && /^(space|mask|bounds|protection|hardware|refresh|hdr|display|slow)$/.test(reason.message)
+        ? reason.message : "failed";
+      await resetStart();
+    }
+  }
   /** 分轨失败不影响主片，发布前核实轨道数量。 */
-  async function complete(error: string) {
+  async function complete(error: string, frames: number) {
     phase = recordingStep(phase, "stop");
     release();
     child = undefined;
@@ -613,62 +843,65 @@ export async function prepareRecording(
       scan = undefined;
       await fs.rm(entry, { force: true });
       await fs.rm(dir, { recursive: true, force: true });
+      await retirePrevious();
       win.destroy();
       return;
     }
-    if (error) warning = error;
+    if (error && !["space", "slow", "display"].includes(warning)) warning = error;
     const expected = 1 + Number(config.gains.some((g) => g >= 0));
+    // 分轨与主片同时建索引和解码，分轨失败仍保留主片。
+    const stemFile = join(dir, "tracks.mp4");
+    // 主片和分轨都可能需要重建分页，空间不足时优先保住主片。
+    const enough = !ids.length || (await space(folder).catch(() => 0)) >= reserve + Math.ceil(elapsed / 1000) * (config.fps + (ids.length + 1) * 47) * 48;
+    /** 索引并解码分轨，失败时返回空值。 */
+    const readStem = () => index(stemFile, stemScan?.threadId === -1 ? undefined : stemScan).then(async stem => {
+      await run(helper, ["verify-stems", stemFile], { windowsHide: true, timeout: 20000 });
+      return stem;
+    }).catch(() => undefined);
+    const pendingStem = enough && ids.length && !stemsFailed && !(restart && !warning) ? readStem() : undefined;
     let publish = part,
-      seconds: number;
+      last: string, seconds: number;
     try {
       const result = await index(part, scan?.threadId === -1 ? undefined : scan);
       if (result.tracks.filter((t) => t.video).length !== 1 || result.tracks.length !== expected)
         throw Error("fragment");
+      const video = result.tracks.find(t => t.video)!;
+      checkVideo(video, config.fps, error ? undefined : frames);
+      if (!error && video.seconds * 1000 + 1 < elapsed) throw Error("timeline");
+      last = lastStamp(video.count, video.seconds);
       seconds = result.seconds;
     } catch (reason) {
-      if ((reason as Error).message === "timeline" || restart) throw reason;
+      if (config.output === "hdr" || (reason as Error).message === "timeline" || restart) throw reason;
       // 文件头已开始切换时只允许走恢复记录，不再尝试按原始分片读取。
       if (existsSync(part + ".undo")) throw Error("fragment");
       const required = (await fs.stat(part)).size + reserve;
       emit({ required, converted: 0 });
-      if ((await space(folder)) < required) throw Error("space");
       publish = join(dir, "converted.mp4");
-      const job = run(helper, ["remux"], { cwd: dir, windowsHide: true, timeout: 3600000, maxBuffer: 4194304 });
-      createInterface({ input: job.child.stdout! }).on("line", (line) => {
-        if (line.startsWith("progress ")) emit({ converted: Number(line.slice(9)) });
-      });
-      const done = /^converted (\d+) (\d+)$/m.exec((await job).stdout);
-      if (!done || +done[2] !== expected || +done[1] < elapsed - 500) throw Error("fragment");
-      seconds = +done[1] / 1000;
+      const plan = { fps: config.fps, expected, frames: error ? undefined : frames, elapsed };
+      const marker = join(dir, "remux.json");
+      await writeNew(marker + ".tmp", JSON.stringify(plan));
+      await fs.rename(marker + ".tmp", marker);
+      if ((await space(folder)) < required) throw Error("space");
+      ({ seconds, last } = await convert(dir, plan, converted => emit({ converted })));
     }
     scan = undefined;
-    await run(helper, ["verify", publish], { windowsHide: true, timeout: 20000 });
+    await run(helper, ["verify", publish, last], { windowsHide: true, timeout: 20000 });
     if (restart && !warning && !gate.requested) {
-      // 旧段已可播放，保留恢复登记直到新段确实开始。
+      await retirePrevious();
       await stemScan?.terminate();
       stemScan = undefined;
     }
     // 等待分轨期间可能收到退出请求，此时必须发布当前段。
     if (restart && !warning && !gate.requested) {
       previous = { entry, dir };
-      phase = recordingStep(phase, "reset");
-      elapsed = 0;
-      // 录制中对音量、键鼠和标注的改动只属于旧段。新段沿用开录时的配置。
-      const next = { ...config, ...allowed, gains: initialGains.slice(), marks: initialMarks };
-      win.showInactive();
-      try {
-        await start(next);
-      } catch (reason) {
-        if (child) throw reason;
-        warning = reason instanceof Error && /^(space|mask|bounds|protection|hardware|refresh|hdr)$/.test(reason.message)
-          ? reason.message : "failed";
-        await resetStart();
-      }
+      await restartSegment();
       return;
     }
     if (ids.length && !stemsFailed)
       try {
-        const stem = await index(join(dir, "tracks.mp4"), stemScan?.threadId === -1 ? undefined : stemScan);
+        // 重录被退出请求取消时，分轨还没开始读取。
+        const stem = await (pendingStem ?? (enough ? readStem() : undefined));
+        if (!stem) throw Error("stems");
         tracks = stem.tracks.map((t) => ids.indexOf(t.id));
         if (
           stem.tracks.some((t, i) => t.video || t.id !== i + 2) || tracks.some((i) => i < 0) ||
@@ -676,67 +909,73 @@ export async function prepareRecording(
           stem.tracks.some((t) => Math.abs(t.seconds - seconds) > 0.08)
         )
           throw Error();
-        await run(helper, ["verify-stems", join(dir, "tracks.mp4")], { windowsHide: true, timeout: 20000 });
       } catch {
         tracks = [];
-        warning = "stems";
+        stemsFailed = true;
       }
-    if (stemsFailed) warning = "stems";
+    if (stemsFailed && !warning) warning = "stems";
+    if (!pendingStem) await stemScan?.terminate();
+    await clearScanCache(dir);
     await fs.link(publish, file);
     published = true;
-    await fs.unlink(publish);
-    if (publish === part) await fs.unlink(part + ".undo");
-    await fs.unlink(entry);
-    await fs.unlink(join(dir, "pending"));
+    await retirePrevious();
+    // 成片已经发布。撤销登记失败时保留源链接，让恢复流程能核对身份。
+    if (await fs.unlink(entry).then(() => true, () => false)) {
+      await fs.unlink(publish).catch(() => {});
+      if (publish !== part) await fs.unlink(join(dir, "remux.json")).catch(() => {});
+      if (publish === part) await fs.unlink(part + ".undo").catch(() => {});
+      await fs.unlink(join(dir, "pending")).catch(() => {});
+    }
+    if (!warning) for (const name of ["health-0.log", "health-1.log"])
+      await fs.rm(join(dir, name), { force: true }).catch(() => {});
     elapsed = Math.ceil(seconds * 1000);
     const burned = !config.editable && (allowed.clicks || allowed.keys);
     // 编码器只接受偶数尺寸，预览和导出用补边后的实际帧大小。
     const { w, h } = config.box;
     const size = { x: 0, y: 0, w: w + w % 2, h: h + h % 2 };
-    if (events.length || tracks.length || warning === "stems")
-      try {
-        await fs.writeFile(join(dir, "edit.json"), JSON.stringify({ events, tracks, gains: initialGains, changes }));
-        if (tracks.length) await fs.unlink(join(dir, "tracks.mp4.undo"));
-        await fs.mkdir(projects, { recursive: true });
-        project = join(projects, basename(dir));
-        await fs.writeFile(
-          project,
-          JSON.stringify({
-            hash: await fingerprint(file),
-            stemId: tracks.length ? await identity(join(dir, "tracks.mp4")) : undefined,
-            stemsFailed: warning === "stems",
-            audioIssue,
-            fps: config.fps,
-            burned,
-            folder,
-            elapsed,
-            box: size,
-          }),
-        );
-      } catch {
-        warning = "failed";
-      }
-    await showResult(size, initialGains, config.fps, burned);
-  }
-  /** 启动失败只撤销本轮空登记，有录制数据时保留恢复入口。 */
-  async function cleanupStart(directory: string, registration: string) {
-    if (!directory) return;
-    const names = await fs.readdir(directory);
-    if (names.some((name) => name !== "pending")) return;
-    await fs.rm(join(directory, "pending"), { force: true });
-    await fs.rmdir(directory);
-    if (registration) await fs.rm(registration, { force: true });
+    const hasEdit = !!(events.length || tracks.length || stemsFailed);
+    try {
+      if (hasEdit) await writeNew(join(dir, "edit.json"), JSON.stringify({ events, tracks, gains: initialGains, changes }));
+      if (tracks.length) await fs.unlink(join(dir, "tracks.mp4.undo")).catch(() => {});
+      await fs.mkdir(projects, { recursive: true });
+      project = join(projects, basename(dir));
+      await writeNew(
+        project,
+        JSON.stringify({
+          hash: await fingerprint(file),
+          gains: hasEdit ? undefined : initialGains,
+          stemId: tracks.length ? await identity(join(dir, "tracks.mp4")) : undefined,
+          stemsFailed, cueLimit,
+          audioIssues,
+          fps: config.fps,
+          hdr: config.output === "hdr",
+          burned,
+          folder,
+          elapsed,
+          box: size,
+        }),
+      );
+    } catch {
+      warning ||= "failed";
+    }
+    await showResult(size, initialGains, config.fps, burned, config.output === "hdr");
   }
   /** 恢复准备页，只清理新段空目录。旧段仍由启动恢复登记保护。 */
   async function resetStart() {
-    if (dir !== previous?.dir) await cleanupStart(dir, entry).catch(() => {});
+    const retained = !!previous;
+    // 失败即撤销自动重录的删除权限，下一次普通开始不再拥有旧段。
+    const old = previous;
+    previous = undefined;
+    if (dir !== old?.dir && dir) await cleanupEmpty(dir, entry).catch(() => {});
+    // 首帧前失败时可能仍在录制或暂停状态，先结束再回到准备页。
+    phase = recordingStep(recordingStep(phase, "stop"), "reset");
+    release();
+    finishSave(gate, !elapsed && !retained);
+    if (win.isDestroyed()) return;
     win.setContentProtection(false);
     win.setIgnoreMouseEvents(false);
-    release();
-    phase = recordingStep(phase, "reset");
-    finishSave(gate, !elapsed && !previous);
     win.show();
-    emit({ restartRetained: !!previous });
+    emit({ restartRetained: retained });
   }
   /** 每段使用新编号，禁止覆盖同名原片。 */
   async function start(c: Config) {
@@ -748,20 +987,28 @@ export async function prepareRecording(
     )
       throw Error("mask");
     phase = recordingStep(phase, "start");
+    cancelled = false;
+    screen.on("display-removed", stop);
+    screen.on("display-metrics-changed", stop);
+    powerMonitor.on("suspend", stop);
+    powerMonitor.on("lock-screen", stop);
     // 检查设备期间就锁定参数，防止浮条展示的设置和实际录制不一致。
     preview();
     dir = entry = "";
     controls();
-    emit({ restartConfig: previous ? c : undefined, restartRetained: false, closing: false });
-    const encoding = await checkMode(c);
-    warning = "";
+    emit({ restartConfig: restart || previous ? c : undefined, restartRetained: false, closing: false });
     discard = restart = false;
+    const encoding = await checkMode(c);
+    if (cancelled || win.isDestroyed()) throw Error("display");
+    warning = "";
+    meterWarning = false;
+    elapsed = 0;
     events = [];
     ids = [];
     tracks = [];
     changes = [];
-    audioIssue = undefined;
-    stemsFailed = false;
+    audioIssues = [];
+    stemsFailed = cueLimit = false;
     stemScan = undefined;
     config = c;
     initialGains = c.gains.slice();
@@ -778,14 +1025,11 @@ export async function prepareRecording(
     await fs.mkdir(directory);
     dir = directory;
     await run(helper, ["protect"], { cwd: dir, windowsHide: true, timeout: 5000 });
-    await fs.writeFile(join(dir, "pending"), String(process.pid), { flag: "wx" });
-    await fs.writeFile(registration, folder, { flag: "wx" });
+    const fallback = encoding.color === 2 ? "" : "\n" + JSON.stringify({ fps: c.fps, expected: 1 + Number(c.gains.some(g => g >= 0)), elapsed: 0 });
+    await writeNew(join(dir, "pending"), process.pid + fallback);
+    await writeNew(registration, folder);
     entry = registration;
     hiddenOnly = !c.showControls && !(await shield());
-    screen.on("display-removed", stop);
-    screen.on("display-metrics-changed", stop);
-    powerMonitor.on("suspend", stop);
-    powerMonitor.on("lock-screen", stop);
     if (hiddenOnly) {
       if (!keys.includes("Ctrl+Alt+F10") && !tray && !recordingTray.icon) throw Error("protection");
       win.hide();
@@ -795,7 +1039,21 @@ export async function prepareRecording(
     win.setIgnoreMouseEvents(true);
     // 交还输入焦点后，全屏应用可能重新盖住浮条。
     if (!hiddenOnly) win.moveTop();
-    const proc = (child = spawn(helper, ["record"], { cwd: dir, windowsHide: true }));
+    const mux = encoding.color === 2 ? await openMux(dir, checked, c.fps, c.gains.some(g => g >= 0)) : undefined;
+    if (cancelled || win.isDestroyed() || topology() !== initialLayout) {
+      await mux?.cancel();
+      throw Error("display");
+    }
+    let proc: ChildProcessWithoutNullStreams;
+    try {
+      proc = child = spawn(helper, ["record"], { cwd: dir, windowsHide: true });
+    } catch (reason) {
+      await mux?.cancel();
+      throw reason;
+    }
+    let logging = false, logged = 0;
+    let frames = 0, initialized = false, stoppedEmpty = false;
+    const lastChange = [-1, -1, -1];
     let error = "", backlogMs = 0, peakRate = 0, previousBytes = 0, previousTime = Date.now();
     proc.stdin.on("error", () => {});
     proc.stderr.resume();
@@ -804,15 +1062,28 @@ export async function prepareRecording(
     });
     createInterface({ input: proc.stdout }).on("line", (line) => {
       const [op, a, b, d, label] = line.split(" ");
-      if (op === "error") error = a;
+      if (op === "health" && !logging && /^health(?: -?\d+){6}$/.test(line)) {
+        // 每秒采集数、源时间、替换、重复、编码队列、可用显存、累计写盘和积压毫秒。
+        logging = true;
+        // 只保留最近两批各一小时的诊断数据。
+        const log = join(directory, "health-" + (Math.floor(logged / 3600) % 2) + ".log");
+        void fs.writeFile(log, line + " " + previousBytes + " " + backlogMs + "\n", { flag: logged++ % 3600 ? "a" : "w" })
+          .catch(() => {}).finally(() => { logging = false; });
+      }
+      if (op === "stoppedEmpty") stoppedEmpty = true;
+      if (op === "stats") frames = Number(a);
+      if (op === "paused" && phase === "paused") lastProgress = performance.now();
+      if (op === "error") error = recordingIssue(a);
       if (op === "warning") {
-        warning = a;
+        if (!["space", "slow", "display"].includes(warning)) warning = recordingIssue(a);
         if (a === "stems") stemsFailed = true;
-        if ((a === "stems" || a === "audio") && b && d) audioIssue = { source: +b, ms: +d };
+        if (a === "audio" && b && d && !audioIssues.some(issue => issue.source === +b))
+          audioIssues.push({ source: +b, ms: +d });
         emit();
       }
       if (op === "lost" && phase !== "saving") {
         phase = recordingStep(phase, "lost");
+        lastProgress = performance.now();
         warning = "app";
         if (!hiddenOnly) showBar();
         emit({ hidden: hiddenOnly });
@@ -829,7 +1100,10 @@ export async function prepareRecording(
           })
           .catch(() => {});
       }
-      if (op === "selected") {
+      if (op === "selected" && phase === "paused" && /^[0-9]+$/.test(a) && /^[0-9]+$/.test(b)) {
+        // 只采用助手实际打开的进程，浮条与托盘重选共用这一份身份。
+        config.pid = Number(a);
+        config.birth = b;
         warning = "";
         updateTray();
         emit();
@@ -837,11 +1111,23 @@ export async function prepareRecording(
       if (op === "track") ids[+a] = +b;
       if (op === "marks") acknowledge?.(true);
       if (op === "gain") {
-        config.gains[+b] = +d;
-        if (ids.length) changes.push([+a, +b, +d]);
+        const source = +b, previous = changes[lastChange[source]];
+        if (ids.length && config.gains[source] !== +d) {
+          if (previous?.[0] === +a) previous[2] = +d;
+          else if (changes.length < 100000) {
+            lastChange[source] = changes.length;
+            changes.push([+a, source, +d]);
+          } else {
+            // 主片仍保留实际混音，避免用不完整的曲线重建声音。
+            stemsFailed = true;
+            warning ||= "stems";
+            emit();
+          }
+        }
+        config.gains[source] = +d;
       }
       if (
-        op === "event" &&
+        op === "event" && !cueLimit &&
         c.editable &&
         label &&
         (label.length === 1 ? c.clicks : c.keys) &&
@@ -849,22 +1135,23 @@ export async function prepareRecording(
         +b >= 0 &&
         +b < c.box.w &&
         +d >= 0 &&
-        +d < c.box.h
-      )
-        events.push({ time: +a, x: +b, y: +d, label });
+        +d < c.box.h &&
+        !config.marks.some(m => m.kind === "mask" && +b >= Math.min(m.x, m.u) && +b <= Math.max(m.x, m.u) &&
+          +d >= Math.min(m.y, m.v) && +d <= Math.max(m.y, m.v))
+      ) {
+        // 限制结果页事件列表和保存时的序列化峰值，视频仍可继续录制。
+        if (events.length >= 100000) {
+          cueLimit = true;
+          emit({ cueLimit });
+        } else events.push({ time: +a, x: +b, y: +d, label });
+      }
       if (op === "time") {
+        lastProgress = performance.now();
         backlogMs = Number(b) || 0;
-        if (phase === "starting") {
+        if (!initialized && ["starting", "recording", "paused"].includes(phase)) {
+          initialized = true;
           phase = recordingStep(phase, "ready");
           emit({ hidden: hiddenOnly });
-          if (previous) {
-            const old = previous;
-            previous = undefined;
-            void fs.rm(old.dir, { recursive: true }).then(() => fs.unlink(old.entry)).catch(() => {
-              warning = "failed";
-              emit();
-            });
-          }
           scan = watch(join(dir, "part.mp4"));
           if (ids.length) stemScan = watch(join(dir, "tracks.mp4"));
           finish();
@@ -874,47 +1161,87 @@ export async function prepareRecording(
         emit({ micPeak: Number(d) || 0 });
       }
     });
-    proc.once("close", (code) => {
+    proc.once("close", async (code) => {
+      if (mux) {
+        const reason = await mux.finish();
+        if (reason && (!error || error === "fragment" || reason === "space" || reason === "slow")) error = reason;
+      }
       acknowledge?.(false);
       ink?.destroy();
       win.setShape([]);
       win.setContentProtection(false);
       win.setIgnoreMouseEvents(false);
-      if (!elapsed && (error || (previous && phase === "starting"))) {
+      const segment = gate;
+      if (stoppedEmpty && !elapsed && phase === "saving" && !code) {
+        child = undefined;
+        release();
+        if (discard) {
+          await cleanupEmpty(dir, entry).catch(() => {});
+          await retirePrevious();
+          win.destroy();
+        } else if (restart && warning !== "app") {
+          await cleanupEmpty(dir, entry).catch(() => {});
+          // 空段没有内容可存，也要结算，否则退出会一直等待。
+          await restartSegment().finally(() => segment.finish(true));
+        } else {
+          warning = "empty";
+          await resetStart();
+        }
+        return;
+      }
+      if (!elapsed && (error || code !== 0 || previous || !frames)) {
         child = undefined;
         warning = error || "failed";
         void resetStart();
         return;
       }
-      const segment = gate;
-      const completedStemScan = stemScan;
-      void complete(error || (code !== 0 ? "interrupted" : "")).catch((reason) => {
+      const completedScan = scan, completedStemScan = stemScan, completedDir = dir;
+      void complete(error || (code !== 0 ? "interrupted" : ""), frames).catch((reason) => {
         phase = recordingStep(phase, "failure");
-        warning = reason?.message === "space" ? "space" : "fragment";
+        if (!["space", "slow", "display"].includes(warning)) warning = reason?.message === "space" ? "space" :
+          error || (reason?.message === "timeline" ? "timeline" : "fragment");
         win.show();
         emit({ file: dir });
-      }).finally(() => { finishSave(segment, published); void completedStemScan?.terminate(); });
+      }).finally(async () => {
+        finishSave(segment, published);
+        // 重录可能已启动下一段，始终按本轮捕获的句柄收尾。
+        await Promise.allSettled([completedScan?.terminate(), completedStemScan?.terminate()]);
+        await clearScanCache(completedDir);
+      });
     });
-    proc.stdin.write(JSON.stringify({ ...c, ...checked, parts, ...encoding, bar }) + "\n");
+    const maxFrames = recordingFrameLimit(c.fps, c.gains.some(g => g >= 0));
+    proc.stdin.write(JSON.stringify({ ...c, ...checked, parts, ...encoding, maxFrames, pipe: mux?.id, bar }) + "\n");
     setTimeout(() => {
       if (child === proc && phase === "starting") {
         error = "native";
         proc.kill();
       }
     }, 15000).unref();
+    let checkingSpace = false;
     timer = setInterval(async () => {
+      if (child !== proc) return;
+      // 录制看帧进度，暂停看助手在主循环内对心跳的应答。
+      if ((phase === "recording" || phase === "paused") && performance.now() - lastProgress > 10000) {
+        warning = "slow";
+        stop();
+        return;
+      }
       send("ping");
+      if (checkingSpace || phase === "saving") return;
+      checkingSpace = true;
       const free = await space(folder).catch(() => 0);
       if (child !== proc) return;
       const bytes =
         (await fs.stat(join(dir, "part.mp4")).catch(() => ({ size: 0 }))).size +
         (ids.length ? (await fs.stat(join(dir, "tracks.mp4")).catch(() => ({ size: 0 }))).size : 0);
+      checkingSpace = false;
+      if (child !== proc) return;
       const now = Date.now();
       peakRate = Math.max(peakRate, ((bytes - previousBytes) * 1000) / Math.max(1, now - previousTime));
       previousBytes = bytes;
       previousTime = now;
       // 每包预留 64 位偏移、大小和最坏情况下的独立时长表项。
-      const indexBytes = Math.ceil(elapsed / 1000) * (c.fps + (ids.length + 1) * 47) * 24;
+      const indexBytes = Math.ceil(elapsed / 1000) * (c.fps + (ids.length + 1) * 47) * 48;
       if (free < reserve + indexBytes + peakRate * (5 + backlogMs / 1000)) {
         warning = "space";
         stop();
@@ -952,7 +1279,7 @@ export async function prepareRecording(
           free: await space(folder),
           config,
           allowed,
-          status: { phase, elapsed, warning, keys, shortcutsDisabled: recordingTray.disabled, file, events, tracks, changes, hidden: !win.isVisible(), url: "cfmovie://" + token + "/" },
+          status: { phase, elapsed, warning, audioIssues, keys, shortcutsDisabled: recordingTray.disabled, file, events, tracks, changes, hidden: !win.isVisible(), url: "cfmovie://" + token + "/" },
         };
       }
       if (phase === "prepare") {
@@ -963,7 +1290,7 @@ export async function prepareRecording(
         }
         if (op === "checkMode") {
           const mode = await checkMode(v);
-          return mode.icq || (mode.nv ? mode.minQP : mode.quality);
+          return { free: await space(folder), quality: mode.color === 2 ? 1 : mode.icq || (mode.nv ? mode.minQP : mode.quality), color: mode.color };
         }
         if (op === "reopen") {
           await reopen();
@@ -1104,7 +1431,7 @@ export async function prepareRecording(
           });
         } finally {
           updating = false;
-          await fs.rm(temp, { force: true });
+          await fs.rm(temp, { force: true }).catch(() => {});
         }
         return;
       }
@@ -1125,8 +1452,14 @@ export async function prepareRecording(
         if (tracks.length && stemId !== await identity(stems)) throw Error("missing");
         if (await space(folder) < reserve) throw Error("space");
         output = join(folder, "CodexFlow-" + randomUUID() + (v ? ".m4a" : ".mp4"));
-        partial = join(dir, randomUUID() + ".mp4");
-        saving = await fs.open(partial, "wx");
+        const target = join(dir, randomUUID() + ".mp4");
+        partial = target;
+        try {
+          saving = await fs.open(target, "wx");
+        } catch (error) {
+          partial = "";
+          throw error;
+        }
         return;
       }
       if (
@@ -1181,13 +1514,14 @@ export async function prepareRecording(
         await resetStart();
       }
       throw Error(
-        e instanceof Error && /^(space|mask|markFailed|missing|bounds|protection|hardware|refresh|hdr)$/.test(e.message)
+        e instanceof Error && /^(space|mask|markFailed|missing|bounds|protection|hardware|refresh|hdr|display|slow)$/.test(e.message)
           ? e.message
           : "failed",
       );
     }
   });
   win.on("close", (e) => {
+    if (phase === "starting") stop();
     if (!published && (child || phase === "saving" || phase === "starting")) {
       e.preventDefault();
       if (phase === "recording") pause();
@@ -1195,6 +1529,10 @@ export async function prepareRecording(
     }
   });
   win.once("closed", () => {
+    cancelled = true;
+    screen.off("display-metrics-changed", refreshDisplay);
+    screen.off("display-removed", refreshDisplay);
+    screen.off("display-added", refreshDisplay);
     ink?.destroy();
     if (active === token) active = "";
     finishSave(gate, published);

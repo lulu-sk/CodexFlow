@@ -15,9 +15,9 @@ import {
 import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { finalize, idr, studio709 } from "./indexer";
-import { encodingModes, probeAccepted, selectEncoding } from "./encoding";
-import { mediaResponse } from "./mediaResponse";
+import { finalize, headerOnly, idr, studio709 } from "./indexer";
+import { packetLimit, recordingFrameLimit, recordingIssue, checkVideo, encodingModes, probeAccepted, probeDelay, selectEncoding } from "./encoding";
+import { fragmentView, mediaResponse } from "./mediaResponse";
 import { recordingScreens, region, validConfig, validMarks } from "./region";
 
 const monitor = { x: -1920, y: -1080, w: 1920, h: 1080 };
@@ -30,6 +30,35 @@ describe("录屏选区和来源", () => {
     }
     expect(probeAccepted("force 1 0 00000000\r\nstats 60", false)).toBe(true);
     expect(probeAccepted("warning audio\nforce 1 0 00000000", false)).toBe(false);
+  });
+  it("每轨保留排空余量并覆盖 48 小时，低帧率还要限制音频包数", () => {
+    for (const fps of [15, 30, 60, 120]) {
+      const frames = recordingFrameLimit(fps, true);
+      expect(frames).toBeGreaterThan(48 * 3600 * fps);
+      expect(frames + fps * 2).toBeLessThanOrEqual(packetLimit);
+      expect(Math.ceil(frames / fps * 48000 / 1024) + 2).toBeLessThan(packetLimit);
+    }
+    expect(recordingFrameLimit(15, false)).toBeGreaterThan(recordingFrameLimit(15, true));
+  });
+  it("原生错误都有两种语言的文案，未知键只能回退", () => {
+    const keys = new Set(["timeline", "recordLimit", "input", "invalid", "source", "stems", "space"]);
+    for (const file of ["main.cpp", "native.h", "channel.h", "audio.h", "files.h", "input.h", "media.h", "color.h"]) {
+      const source = readFileSync(resolve("scripts/recorder", file), "utf8");
+      for (const match of source.matchAll(/(?:throw |, |puts\("warning )"?([a-zA-Z]+)"\)?;/g)) keys.add(match[1]);
+    }
+    for (const lang of ["zh", "en"]) {
+      const rec = JSON.parse(readFileSync(resolve("web/src/locales", lang, "capture.json"), "utf8")).rec;
+      for (const key of keys) expect(rec[recordingIssue(key) === "stems" ? "stemsError" : recordingIssue(key)], key).toBeTruthy();
+    }
+    expect(recordingIssue("timeline")).toBe("timeline");
+    expect(recordingIssue("unexpected")).toBe("failed");
+  });
+  it("仅允许撤销无媒体的启动文件", () => {
+    const header = Buffer.from("0000000866747970000000086d6f6f76", "hex");
+    expect(headerOnly(Buffer.alloc(0))).toBe(true);
+    expect(headerOnly(header)).toBe(true);
+    expect(headerOnly(header.subarray(0, 12))).toBe(false);
+    expect(headerOnly(Buffer.concat([header, Buffer.from("000000086d6f6f66", "hex")]))).toBe(false);
   });
   it("按区间读取媒体并拒绝越界请求", async () => {
     const dir = mkdtempSync(join(tmpdir(), "recording-"));
@@ -55,6 +84,9 @@ describe("录屏选区和来源", () => {
       expect(modes[0].quality).toBe(0);
       expect(modes[0].look).toBe(request === "nv16" ? 16 : 0);
       expect(modes.slice(1)).toEqual(encodingModes(60, "709"));
+      await expect(selectEncoding(modes, async mode => {
+        throw Error(mode === modes[0] ? "slow" : "hardware");
+      })).resolves.toBe(modes[0]);
       const tried: boolean[] = [];
       expect(await selectEncoding(modes, async (mode) => {
         tried.push(mode.bt709);
@@ -112,7 +144,8 @@ describe("录屏选区和来源", () => {
     expect(validConfig(config, devices)).toBe(true);
     expect(validConfig({ ...config, showControls: true }, devices)).toBe(true);
     expect(validConfig({ ...config, showControls: 1 } as any, devices)).toBe(false);
-    for (const change of [{ pid: 0 }, { birth: "3" }, { gains: [100, 201, 0] }, { fps: 120 }, { mic: "unknown" }])
+    expect(validConfig({ ...config, fps: 120, output: "hdr" }, devices)).toBe(true);
+    for (const change of [{ pid: 0 }, { birth: "3" }, { gains: [100, 201, 0] }, { fps: 240 }, { output: "fake" as never }, { mic: "unknown" }])
       expect(validConfig({ ...config, ...change }, devices)).toBe(false);
     expect(validMarks([{ kind: "mask", x: -1, y: 0, u: 5, v: 5 }], monitor)).toBe(false);
     for (const n of [4095, 4096, 4097])
@@ -125,12 +158,55 @@ describe("录屏选区和来源", () => {
     box[29] |= 0x80;
     expect(studio709(box)).toBe(false);
   });
+  it("全部偏慢选写出且最快的档，超时或降档不污染下次开录", async () => {
+    for (const modes of [encodingModes(60), encodingModes(60, undefined, 2), encodingModes(120), encodingModes(60, undefined, 2, true)]) {
+      const cache = { modes: new Map(), key: "screen" };
+      const timeout = Object.assign(Error("timeout"), { killed: true });
+      expect(await selectEncoding(modes, async () => { throw timeout; }, cache)).toBe(modes[0]);
+      expect(await selectEncoding(modes, async m => 1800 - modes.indexOf(m) * 100, cache)).toBe(modes.at(-1));
+      expect(await selectEncoding(modes, async m => m === modes[0] ? 1550 : 0, cache)).toBe(modes[1] ?? modes[0]);
+      expect(cache.modes.size).toBe(0);
+      expect(await selectEncoding(modes, async () => 0, cache)).toBe(modes[0]);
+      expect(cache.modes.size).toBe(1);
+      if (modes.length > 1) expect(await selectEncoding(modes, async m => {
+        if (m === modes[0]) throw timeout;
+        return 1400;
+      })).toBe(modes[1]);
+    }
+  });
+  it("保留高光只能使用十位硬编，禁止伪造或降级", async () => {
+    expect(() => encodingModes(60, undefined, 0, true)).toThrow("hdr");
+    expect(() => checkVideo({ count: 1, seconds: 1 / 30, maxKeyGap: 1 }, 60, 1)).toThrow("timeline");
+    expect(() => checkVideo({ count: 60, seconds: 1, maxKeyGap: 60 }, 60, 120)).toThrow("timeline");
+    expect(probeDelay("encodeMs 1000", 120)).toBe(0);
+    expect(probeDelay("encodeMs 1200", 120)).toBe(1200);
+    const modes = encodingModes(120, "icq23", 2, true);
+    expect(modes).toMatchObject([{ color: 2, white: 2, nv: true, legacy: false }]);
+    await expect(selectEncoding(modes, async () => { throw Error("hardware"); })).rejects.toThrow("hardware");
+    await expect(selectEncoding(modes, async () => { throw Error("slow"); })).resolves.toBe(modes[0]);
+    expect(encodingModes(60, undefined, 2).every(m => m.color === 1 && m.bt709)).toBe(true);
+    for (const type of [1, 19, 20, 21])
+      expect(idr(Uint8Array.of(0, 0, 0, 2, type << 1, 1), true)).toBe(type === 19 || type === 20);
+    expect(() => idr(Uint8Array.of(0, 0, 0, 2, 38, 1, 0), true)).toThrow();
+  });
   it("忽略非独立帧并拒绝伪造长度", () => {
     expect(idr(Uint8Array.of(0, 0, 0, 1, 1))).toBe(false);
     expect(idr(Uint8Array.of(0, 0, 0, 1, 9, 0, 0, 0, 1, 101))).toBe(true);
     expect(() => idr(Uint8Array.of(0, 0, 0, 2, 5))).toThrow();
   });
 });
+
+it.skipIf(process.platform !== "win32" || !existsSync(helper))("缩小索引上限后自动收尾并可从原分片再次恢复", () => {
+  const cwd = mkdtempSync(join(tmpdir(), "recording-"));
+  try {
+    const maxFrames = recordingFrameLimit(60, true, 240);
+    const log = execFileSync(helper, ["test"], { cwd, windowsHide: true, timeout: 15000,
+      input: JSON.stringify({ x: 0, y: 0, w: 640, h: 360, fps: 60, gains: [100, -1, -1], maxFrames }) + "\n" });
+    expect(log.toString()).toContain("warning recordLimit");
+    const path = join(cwd, "part.mp4");
+    for (let i = 0; i < 2; i++) expect(finalize(path).tracks.find(t => t.video)?.count).toBe(maxFrames);
+  } finally { rmSync(cwd, { recursive: true, force: true }); }
+}, 20000);
 
 it.skipIf(process.platform !== "win32" || !existsSync(helper))(
   "合成编码、分轨、残片、重复收尾和超过 4 GB 的索引",
@@ -146,6 +222,18 @@ it.skipIf(process.platform !== "win32" || !existsSync(helper))(
       const part = join(cwd, "part.mp4"),
         raw = readFileSync(part),
         broken = join(cwd, "broken.mp4");
+      const shifted = Buffer.from(raw), time = shifted.indexOf("trun") + 16;
+      shifted.writeUInt32BE(shifted.readUInt32BE(time) + 1, time);
+      shifted.writeUInt32BE(shifted.readUInt32BE(time + 16) - 1, time + 16);
+      writeFileSync(broken, shifted);
+      expect(() => finalize(broken)).toThrow("timeline");
+      const duplicate = Buffer.from(raw);
+      let secondRun = raw.indexOf("trun");
+      while (secondRun > 0 && !raw.readUInt32BE(secondRun + 12)) secondRun = raw.indexOf("trun", secondRun + 4);
+      expect(secondRun).toBeGreaterThan(0);
+      duplicate.writeUInt32BE(0, secondRun + 12);
+      writeFileSync(broken, duplicate);
+      expect(() => finalize(broken)).toThrow("fragment");
       for (const source of [part, join(cwd, "tracks.mp4")]) {
         const bytes = readFileSync(source);
         for (let i = bytes.indexOf("tfhd"); i >= 0; i = bytes.indexOf("tfhd", i + 4)) {
@@ -171,10 +259,30 @@ it.skipIf(process.platform !== "win32" || !existsSync(helper))(
       expect(finalize(broken)).toEqual(recovered);
       execFileSync(helper, ["verify", broken], options);
       const info = finalize(part);
+      const view = await fragmentView(part);
+      expect(view?.size).toBe(raw.length);
+      for (const [start, end] of [[0, 110], [85, 94], [90, 110], [raw.length - 16, raw.length + 8]]) {
+        const request = new Request("https://example.invalid/video", { headers: { range: "bytes=" + start + "-" + end } });
+        const response = await mediaResponse(request, part, view);
+        expect(Buffer.from(await response.arrayBuffer()).equals(raw.subarray(start, end + 1))).toBe(true);
+      }
       expect(info.tracks.map((t) => t.count)).toEqual([180, 141]);
       execFileSync(helper, ["verify", part], options);
       // 分别模拟恢复记录、追加索引和切换文件头时中断。
       const finished = readFileSync(part);
+      // 系统跳转表前移一刻度时，分片视图必须仍对齐原始包时间。
+      const rounded = Buffer.from(finished), table = rounded.indexOf("tfra"), second = table + 40;
+      expect(table).toBeGreaterThan(0);
+      const step = BigInt(raw.readUInt32BE(raw.indexOf("trun") + 16));
+      const stamp = rounded.readBigUInt64BE(second);
+      const aligned = (stamp + 1n) / step * step;
+      rounded.writeBigUInt64BE(aligned - 1n, second);
+      const shiftedFile = join(cwd, "rounded.mp4");
+      writeFileSync(shiftedFile, rounded);
+      const request = new Request("https://example.invalid/video", { headers: { range: "bytes=" + second + "-" + (second + 7) } });
+      const adjusted = await mediaResponse(request, shiftedFile, await fragmentView(shiftedFile));
+      expect(Buffer.from(await adjusted.arrayBuffer()).readBigUInt64BE()).toBe(aligned);
+      expect(readFileSync(shiftedFile).equals(rounded)).toBe(true);
       for (const stage of ["log", "index", "header"]) {
         const file = join(cwd, stage + ".mp4");
         const bytes = Buffer.from(raw);
@@ -211,6 +319,10 @@ it.skipIf(process.platform !== "win32" || !existsSync(helper))(
       }
       expect(statSync(large).size).toBeGreaterThan(2 ** 32);
       expect(finalize(large)).toEqual(info);
+      expect((await fragmentView(large))?.size).toBe(raw.length + gap);
+      // 用稀疏尾部模拟几百兆索引，编辑器不应读取这张表。
+      truncateSync(part, raw.length + 350 * 1024 * 1024);
+      expect((await fragmentView(part))?.size).toBe(raw.length);
       const movie = new Input({ formats: [MP4], source: new FilePathSource(large) });
       try {
         const track = (await movie.getPrimaryVideoTrack())!;
