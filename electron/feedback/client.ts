@@ -145,6 +145,12 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
         void restoreStartup(owner).catch(historyError);
       }
     },
+    recordingStorage: async (_: Electron.WebContents, revision?: unknown) => {
+      if (revision !== undefined && typeof revision !== "string") throw Error("invalid");
+      const folder = settings.getSettings().capture?.recording?.folder || app.getPath("videos");
+      const { recordingStorage } = await import("../recording/storage");
+      return recordingStorage(app.getPath("userData"), folder, revision);
+    },
     storage: async () => ({
       ok: true,
       lastFolder: await saveLocation(settings.getSettings().captureLastSaveFolder),

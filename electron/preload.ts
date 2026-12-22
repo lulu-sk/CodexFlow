@@ -1207,6 +1207,7 @@ contextBridge.exposeInMainWorld('host', {
     issue: (id: number) => ipcRenderer.invoke("capture.issue", id),
     copy: (bytes: Uint8Array) => ipcRenderer.invoke("capture.copy", bytes),
     save: (bytes: Uint8Array) => ipcRenderer.invoke("capture.save", bytes),
+    recordingStorage: (revision?: string) => ipcRenderer.invoke("capture.recordingStorage", revision),
     storage: () => ipcRenderer.invoke("capture.storage"),
     historyLocation: (folder: string) => ipcRenderer.invoke("capture.historyLocation", folder),
     clearHistory: (kinds: string[], revision: string) => ipcRenderer.invoke("capture.clearHistory", { kinds, revision }),
@@ -1228,9 +1229,9 @@ contextBridge.exposeInMainWorld('host', {
       return () => { ipcRenderer.off("capture:conflict", listener); };
     },
     throughPins: (restore = false) => ipcRenderer.invoke("capture.throughPins", restore),
-    onShortcut: (callback: (mode: "input" | "pin" | "restore") => void) => {
+    onShortcut: (callback: (mode: "input" | "pin" | "restore" | "record") => void) => {
       /** 只传递已知操作，不暴露事件对象。 */
-      const listener = (_: Electron.IpcRendererEvent, mode: "input" | "pin" | "restore") => callback(mode);
+      const listener = (_: Electron.IpcRendererEvent, mode: "input" | "pin" | "restore" | "record") => callback(mode);
       ipcRenderer.on("capture:shortcut",listener);
       return () => { ipcRenderer.off("capture:shortcut",listener); };
     },

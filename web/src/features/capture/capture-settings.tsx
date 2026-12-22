@@ -9,11 +9,12 @@ import { checkShortcut, shortcutOf } from "./shortcuts";
 import { captureName, hdrOptions, historyKinds, MAX_HISTORY, type CapturePatch, type CaptureSettings, type Group, type HistoryKind } from "../../../../electron/captureSettings";
 import type { HistoryInfo } from "../../../../electron/captureHistory";
 import { formatBytes } from "@/lib/utils";
+import { RecordingSettings } from "./recording-settings";
 import { GROUPS } from "./privacy";
 
 /** 快捷键录制框：点一下开始录，Esc 取消，Backspace 清除；不合规的组合就地说明原因。 */
-function ShortcutRecorder({ id, value, other, onChange, autoFocus }: {
-  id: string; value: string | null; other: (string | null)[]; onChange: (v: string | null) => void; autoFocus?: boolean;
+function ShortcutRecorder({ id, value, other, onChange, autoFocus, required }: {
+  id: string; value: string | null; other: (string | null)[]; onChange: (v: string | null) => void; autoFocus?: boolean; required?: boolean;
 }) {
   const [recording, setRecording] = useState(false);
   const [error, setError] = useState("");
@@ -25,7 +26,10 @@ function ShortcutRecorder({ id, value, other, onChange, autoFocus }: {
     e.preventDefault();
     e.stopPropagation();
     if (e.key === "Escape") return void (setRecording(false), setError(""));
-    if (e.key === "Backspace" || e.key === "Delete") return void (onChange(null), setRecording(false), setError(""));
+    if (e.key === "Backspace" || e.key === "Delete") {
+      if (!required) onChange(null);
+      return void (setRecording(false), setError(""));
+    }
     const combo = shortcutOf(e.nativeEvent);
     if (!combo) return;
     const special = (id === "pin" && combo === "Ctrl+2") || (id === "restore" && combo === "Ctrl+3");
@@ -47,7 +51,7 @@ function ShortcutRecorder({ id, value, other, onChange, autoFocus }: {
             {recording ? translate("capture:record") : value || translate("capture:blank")}
           </span>
         </button>
-        {value && !recording && (
+        {value && !recording && !required && (
           <button type="button" title={translate("capture:clearKey")} onClick={() => onChange(null)}
             className="rounded p-1 text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)]">
             <X className="h-3.5 w-3.5" />
@@ -243,6 +247,8 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
       if (!info.isDirectory || !(await window.host.utils.openPath(path)).ok) setError(translate("capture:folderError"));
     } catch { setError(translate("capture:folderError")); }
   }
+  /** 所有截图和录屏快捷键共享冲突检查。 */
+  const others = (id: string) => Object.entries(s.shortcuts).filter(([key]) => key !== id).map(([,v]) => v ?? null);
   /** 改某一个快捷键。 */
   const setShortcut = (which: keyof CaptureSettings["shortcuts"], v: string | null) => setCapture({ shortcuts: { [which]: v } });
   return (
@@ -250,16 +256,16 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
       <section className="settings-group">
         <h3 className="settings-heading">{translate("capture:keys")}</h3>
         <SettingsRow label={translate("capture:toInput")} help={translate("capture:attach")}>
-          <ShortcutRecorder id="insert" value={s.shortcuts.insert} other={[s.shortcuts.feedback,s.shortcuts.pin,s.shortcuts.restore ?? null]} onChange={v => setShortcut("insert", v)} autoFocus={focus === "shortcut"} />
+          <ShortcutRecorder id="insert" value={s.shortcuts.insert} other={others("insert")} onChange={v => setShortcut("insert", v)} autoFocus={focus === "shortcut"} />
         </SettingsRow>
         <SettingsRow label={translate("capture:toFeedback")} help={translate("capture:full")}>
-          <ShortcutRecorder id="feedback" value={s.shortcuts.feedback} other={[s.shortcuts.insert,s.shortcuts.pin,s.shortcuts.restore ?? null]} onChange={v => setShortcut("feedback", v)} />
+          <ShortcutRecorder id="feedback" value={s.shortcuts.feedback} other={others("feedback")} onChange={v => setShortcut("feedback", v)} />
         </SettingsRow>
         <SettingsRow label={translate("capture:pinClip")} help={translate("capture:pinHelp")}>
-          <ShortcutRecorder id="pin" value={s.shortcuts.pin} other={[s.shortcuts.insert,s.shortcuts.feedback,s.shortcuts.restore ?? null]} onChange={v => setShortcut("pin",v)} />
+          <ShortcutRecorder id="pin" value={s.shortcuts.pin} other={others("pin")} onChange={v => setShortcut("pin",v)} />
         </SettingsRow>
         <SettingsRow label={translate("capture:restorePin")} help={translate("capture:restoreHelp")}>
-          <ShortcutRecorder id="restore" value={s.shortcuts.restore ?? null} other={[s.shortcuts.insert,s.shortcuts.feedback,s.shortcuts.pin]} onChange={v => setShortcut("restore",v)} />
+          <ShortcutRecorder id="restore" value={s.shortcuts.restore ?? null} other={others("restore")} onChange={v => setShortcut("restore",v)} />
         </SettingsRow>
         <p className="mt-2">{translate("capture:instructions")}</p>
       </section>
@@ -355,8 +361,15 @@ export function CaptureSettingsSection({ focus, value: s, onChange }: { focus?: 
             <FolderOpen size={15}/>{translate("capture:openAttachments")}
           </button>
         </SettingsRow>
-        {error && <p role="alert" className="text-[var(--cf-red)]">{error}</p>}
       </section>
+      <RecordingSettings value={s} onChange={setCapture} onError={setError}>
+        {(["record", "pause", "stop"] as const).map(id => (
+          <SettingsRow key={id} label={translate("capture:recordPrefs." + id)} help={id === "stop" ? translate("capture:recordPrefs.stopHelp") : undefined}>
+            <ShortcutRecorder id={id} value={s.shortcuts[id] ?? null} other={others(id)} onChange={v => setShortcut(id,v)} required={id === "stop"} />
+          </SettingsRow>
+        ))}
+      </RecordingSettings>
+      {error && <p role="alert" className="text-[var(--cf-red)]">{error}</p>}
     </div>
   );
 }

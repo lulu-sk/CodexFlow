@@ -198,9 +198,10 @@ it("贴边换行保留空行和原始光标位置，不拆开组合字符", () =
 
 it("旧配置缺项保持反馈全遮、输入框不遮，部分揭开后整类恢复全遮", () => {
   const settings = normalizeCapture();
-  expect(settings.shortcuts).toEqual({ insert:null,feedback:null,pin:null,restore:"Ctrl+3" });
+  expect(settings.shortcuts).toEqual({ insert:null,feedback:null,pin:null,restore:null,record:null,pause:"Ctrl+Alt+F9",stop:"Ctrl+Alt+F10" });
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:"Ctrl+2" } }).shortcuts.pin).toBe("Ctrl+2");
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:null } }).shortcuts.pin).toBeNull();
+  expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,restore:"Ctrl+3" } }).shortcuts.restore).toBe("Ctrl+3");
   expect(normalizeCapture({ shortcuts:{ ...settings.shortcuts,pin:"Ctrl+Alt+F8" } }).shortcuts.pin).toBe("Ctrl+Alt+F8");
   const p = defaultPrivacy("feedback", settings);
   const units: Unit[] = [0, 1].map(i => ({ box: rect, id: "terminal:" + i, group: "terminal" }));

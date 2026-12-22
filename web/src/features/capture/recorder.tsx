@@ -39,6 +39,9 @@ import "./recorder.css";
 const Result = React.lazy(() => import("./recording-result"));
 const bridge = window.recorder!;
 type Init = {
+  defaults?: import("../../../../electron/recording/preferences").RecordingPreferences;
+  pauseKey?: string | null;
+  stopKey?: string | null;
   fps: number;
   work: Box;
   viewport: Box;
@@ -160,7 +163,8 @@ export function Recorder() {
   const bar = useRecorderShape(live && !s.hidden, !!tool || !!panel, position, size);
   /** 操作失败时保留选区。 */
   async function call(op: string, value?: unknown) {
-    fail("");
+    // 启动失败回到准备阶段会自动重开音量表，不能清掉刚收到的失败原因。
+    if (op !== "meter" && op !== "preferences") fail("");
     try {
       await bridge.call(op, value);
     } catch (e) {
@@ -179,7 +183,13 @@ export function Recorder() {
         set(info.status);
         update(info.config);
         allowed.current = info.allowed ?? info.config;
-      } else if (op === "init" || !init) update((v) => ({ ...v, box: info.box, marks: info.masks, fps: info.fps }));
+      } else if (op === "init" || !init) {
+        const p = info.defaults;
+        if (p) count(p.delay);
+        update(v => ({ ...v, box: info.box, marks: info.masks, fps: info.fps,
+          ...(p && { cursor: p.cursor, clicks: p.clicks, keys: p.keys, editable: p.editable, stems: p.stems,
+            output: p.output, gains: [p.system ? 100 : -1, -1, p.microphone ? 100 : -1] }) }));
+      }
       fail("");
     } catch {
       fail("folderError");
@@ -222,6 +232,7 @@ export function Recorder() {
             set(v => ({ ...v, free: value.free }));
             setQuality(value.quality);
             setColor(value.color);
+            if (!value.color && c.output === "hdr") notify(t("recordPrefs.fallback"));
             setChecked(mode);
           }
         },
@@ -653,7 +664,7 @@ export function Recorder() {
         </div>
       )}
       {s.cueLimit && <span role="alert">{label("cueLimit")}</span>}
-      {(warning || s.restartRetained || low || (live && !s.shortcutsDisabled && s.keys.length < 2) || !!s.audioIssues?.length || (ready && seconds <= 0)) && (
+      {(warning || s.restartRetained || low || (live && !s.shortcutsDisabled && s.keys.length < Number(!!init?.pauseKey) + Number(!!init?.stopKey)) || !!s.audioIssues?.length || (ready && seconds <= 0)) && (
         <div
           role="alert"
           className={
@@ -667,7 +678,7 @@ export function Recorder() {
             {s.restartRetained && t("barA.restartRetained")} {" "}
             {warning && label(warning)}{" "}
             {s.audioIssues?.map(issue => label(["system", "appSound", "mic"][issue.source]) + " · " + clock(issue.ms)).join(" / ")}
-            {live && !s.shortcutsDisabled && s.keys.length < 2 && label("keyConflict")} {(low || (ready && seconds <= 0)) && label("space")}
+            {live && !s.shortcutsDisabled && s.keys.length < Number(!!init?.pauseKey) + Number(!!init?.stopKey) && label("keyConflict")} {(low || (ready && seconds <= 0)) && label("space")}
           </span>
           {ready && ((modeError && mode !== checked) || seconds <= 0) && (
             <Btn data-rec="retry-mode" onClick={() => recheck(n => n + 1)}>{t("retry")}</Btn>
@@ -921,8 +932,11 @@ export function Recorder() {
                   up={popUp}
                   panel={panel}
                   open={open}
-                  set={setConfig}
-                  count={count}
+                  set={patch => {
+                    setConfig(patch);
+                    void call("preferences", patch);
+                  }}
+                  count={delay => { count(delay); void call("preferences", { delay }); }}
                   draw={() => {
                     open("");
                     choose("rect");
@@ -985,7 +999,7 @@ export function Recorder() {
                 tone={paused ? "blue" : undefined}
                 disabled={s.warning === "app"}
                 tip={label(paused ? "resume" : "pause")}
-                kbd={s.keys.find((k) => k.endsWith("F9"))}
+                kbd={s.keys.find((k) => k === init?.pauseKey)}
                 up={!popUp}
                 onClick={() => call("pause")}
                 className={paused ? "!px-2.5" : ""}
@@ -1002,7 +1016,7 @@ export function Recorder() {
               <Btn
                 data-rec="stop"
                 tip={label("stop")}
-                kbd={s.keys.find((k) => k.endsWith("F10"))}
+                kbd={s.keys.find((k) => k !== init?.pauseKey)}
                 up={!popUp}
                 onClick={() => call("stop")}
                 className="!px-2.5 !text-white hover:!bg-[#ff453a]/25"
@@ -1098,7 +1112,7 @@ export function Recorder() {
                     {s.keys.map((key) => (
                       <div key={key}>
                         <Kbd>{key}</Kbd>{" "}
-                        {key.endsWith("F9") ? label("pause") + " / " + label("resume") : t("barA.done")}
+                        {key === init?.pauseKey ? label("pause") + " / " + label("resume") : t("barA.done")}
                       </div>
                     ))}
                   </div>
@@ -1110,7 +1124,7 @@ export function Recorder() {
             <div className="flex h-8 min-w-64 items-center gap-2.5 px-2 text-[13px]">
               <Loader2 size={15} className="animate-spin text-white/70" />
               <span>{t(busy ? "barA.starting" : "barA.saving")}</span>
-              {busy && <span className="whitespace-normal text-xs">{s.keys.map(k => label(k.endsWith("F10") ? "stop" : "pause") + " " + k + " · ")}{t("barA.recovery")}</span>}
+              {busy && <span className="whitespace-normal text-xs">{s.keys.map(k => label(k !== init?.pauseKey ? "stop" : "pause") + " " + k + " · ")}{t("barA.recovery")}</span>}
               <div
                 role="progressbar"
                 aria-valuenow={progress}

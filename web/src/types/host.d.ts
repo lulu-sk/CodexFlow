@@ -1565,6 +1565,7 @@ declare global {
         issue(id: number): Promise<void>;
         copy(bytes: Uint8Array): Promise<void>;
         save(bytes: Uint8Array): Promise<boolean>;
+        recordingStorage(revision?: string): ReturnType<typeof import("../../../electron/recording/storage").recordingStorage>;
         storage(): Promise<{ ok: boolean; lastFolder: string; attachments: string; hdr?: boolean; history?: import("../../../electron/captureHistory").HistoryInfo }>;
         historyLocation(folder: string): Promise<{ ok: boolean; path?: string }>;
         clearHistory(kinds: import("../../../electron/captureSettings").HistoryKind[], revision: string): Promise<{ ok: boolean }>;
@@ -1572,7 +1573,7 @@ declare global {
         bind(): Promise<void>;
         onShortcutConflict(callback: (keys: string[], source?: "recording") => void): () => void;
         throughPins(restore?: boolean): Promise<number>;
-        onShortcut(callback: (mode: "input" | "pin" | "restore") => void): () => void;
+        onShortcut(callback: (mode: "input" | "pin" | "restore" | "record") => void): () => void;
         pin(bytes?: Uint8Array): Promise<void>;
         ocr(bytes: Uint8Array): Promise<string>;
         selectWords(bytes: Uint8Array): Promise<import("../../../electron/feedback/ocr").PinWord[][]>;

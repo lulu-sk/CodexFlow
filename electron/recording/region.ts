@@ -10,7 +10,7 @@ export type Mark = {
 export type Source = { name: string; id?: string; mic?: boolean; pid?: number; birth?: string };
 export type Cue = { time: number; x: number; y: number; label: string };
 export type ToolbarMode = "auto" | "show" | "hide";
-export type RecordingStatus = { seconds: number; paused: boolean; lost: boolean; keys: string[] };
+export type RecordingStatus = { seconds: number; paused: boolean; lost: boolean; pauseKey?: string | null; keys: string[] };
 export type Config = {
   box: Box;
   fps: number;

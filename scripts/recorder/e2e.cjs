@@ -137,6 +137,14 @@ if (fixture || direct || visual) {
         if (muxTimeline && round === 1) cfg.badFirstPacket = true;
         if (latePacket && round === 2) cfg.shiftFirst = true;
         if (diskQuery) Object.assign(cfg, { controlled: true, seconds: 600 });
+        if (process.argv.includes("--preferences")) {
+          const { globalShortcut } = require("electron");
+          assert(globalShortcut.isRegistered("F7") && globalShortcut.isRegistered("F8"));
+          assert(!globalShortcut.isRegistered("Ctrl+Alt+F10"));
+          assert.equal(cfg.fps, 30);
+          assert.equal(cfg.gains[2], -1);
+          assert.equal(cfg.color, 0);
+        }
         cfg.cueTest = fixture;
         cfg.audioFault = remux;
         return write(JSON.stringify(cfg) + "\n", ...args);
@@ -641,10 +649,56 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await sleep(150);
     }
     await press("settings");
+    if (fixture && process.argv.includes("--preferences")) {
+      await press("fps-30");
+      await press("delay-3");
+      await press("hdr");
+      await press("settings");
+      await press("system");
+      await press("system-panel");
+      await press("sys-toggle");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")).capture.recording.system, false);
+      await press("sys-toggle");
+      await press("system-panel");
+      await press("mic");
+      const stored = JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")).capture.recording;
+      assert.equal(stored.microphone, false);
+      assert.equal(stored.system, true);
+      assert.equal(stored.fps, 30);
+      assert.equal(stored.delay, 3);
+      assert.equal(stored.output, "hdr");
+      const { getSettings, updateSettings } = require(path.join(root, "dist/electron/settings"));
+      const capture = getSettings().capture;
+      updateSettings({ capture: { ...capture, shortcuts: { ...capture.shortcuts, pause: "F7", stop: "F8" } } });
+      win.destroy();
+      const { prepareRecording } = require(path.join(root, "dist/electron/recording/session"));
+      const { x, y } = screen.dipToScreenPoint(display.bounds);
+      const area = { x, y, w: 640, h: 360 };
+      await prepareRecording(editor, [area], area, [], () => { starts++; }, editor);
+      win = await find("recording=1");
+      await control("start");
+      assert.equal(await js('document.querySelector("[data-rec=mic]").getAttribute("aria-pressed")'), "false");
+      assert.equal(await js('document.querySelector("[data-rec=system]").getAttribute("aria-pressed")'), "true");
+      await press("start");
+      if (await js('!!document.querySelector("dialog[open] [data-rec=choose-show]")')) await press("choose-show");
+      await control("cancel-delay");
+      await control("card");
+      await js('new Promise(resolve => {const v = document.querySelector("video"); if (v.readyState) resolve(true); else v.onloadedmetadata = () => resolve(true)})');
+      assert.equal(await js('document.querySelector("video").videoWidth'), 640);
+      win.destroy();
+      clean();
+      const { globalShortcut } = require("electron");
+      assert(!globalShortcut.isRegistered("F7") && !globalShortcut.isRegistered("F8"));
+      console.log("PASS panel preferences and SDR fallback");
+      app.exit(0);
+      return;
+    }
     if (hdr) await press("hdr");
     if (unavailable) {
-      await control("retry-mode");
-      assert(await js('document.querySelector("[data-rec=start]").disabled'));
+      // 普通屏幕按 SDR 开录，保留 HDR 偏好以便重新检查屏幕时恢复。
+      await wait("本次按普通方式录制");
+      await control("start");
+      assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")).capture.recording.output, "hdr");
       unavailable = false;
       const list = screen.getAllDisplays;
       screen.getAllDisplays = () => displays.map(d => ({ ...d, id: d.id + 1 }));
@@ -1045,7 +1099,7 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
           assert(await js('!!document.querySelector("dialog[open]")'));
           await js('document.querySelector("[name=remember]").click()');
           await press("choose-hide");
-          assert.equal(fs.readFileSync(path.join(dir, "recording-toolbar.txt"), "utf8"), "hide");
+          assert.equal(JSON.parse(fs.readFileSync(path.join(dir, "settings.json"), "utf8")).capture.recording.toolbar, "hide");
         }
       }
       await control("bar", "recording");

@@ -10,6 +10,22 @@ import { getSettings, updateSettings } from "./settings";
 
 vi.mock("./wsl.js", () => ({ listDistrosAsync: async () => [] }));
 
+it("录屏旧偏好随设置迁移，后续面板写入不受旧文件影响", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "record-preferences-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    fs.writeFileSync(path.join(dir, "recording-folder.txt"), "D:/Videos", "utf8");
+    fs.writeFileSync(path.join(dir, "recording-toolbar.txt"), "hide", "utf8");
+    expect(getSettings().capture?.recording).toMatchObject({ folder:"D:/Videos", toolbar:"hide" });
+    const capture = updateSettings({}).capture!;
+    updateSettings({ capture: { ...capture, recording: { ...capture.recording!, folder:"", toolbar:"auto" } } });
+    expect(getSettings().capture?.recording).toMatchObject({ folder:"", toolbar:"auto" });
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive:true, force:true });
+  }
+});
+
 it("保存发送快捷键，旧设置或无效值沿用 Ctrl+Enter", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-message-shortcut-"));
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);

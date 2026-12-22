@@ -65,6 +65,16 @@ it("I02 K80 禁用后迟到事件、重试和贴图聚焦都不抢占，恢复�
   expect(globalShortcut.register).toHaveBeenLastCalledWith("F7", expect.any(Function));
 });
 
+it("后台只注册开始录屏键，暂停和停止留给录制会话", async () => {
+  registerCaptureShortcuts(win => win === main, () => ({insert:null, pin:null, feedback:null, record:"F7", pause:"F8", stop:"F9"}), vi.fn());
+  focus(main);
+  await blur();
+  const calls = vi.mocked(globalShortcut.register).mock.calls;
+  expect(calls.map(([key]) => key)).toEqual(["F7"]);
+  calls[0][1]();
+  expect(send).toHaveBeenCalledWith("capture:shortcut", "record");
+});
+
 /** 模拟主窗口或贴图获得输入焦点。 */
 function focus(win: BrowserWindow) {
   vi.mocked(BrowserWindow.getFocusedWindow).mockReturnValue(win);

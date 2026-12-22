@@ -1,4 +1,7 @@
-import { getSettings } from "../settings";
+import { recordingWindows } from "./storage";
+import { getSettings, updateSettings } from "../settings";
+import { DEFAULT_CAPTURE, mergeCapture } from "../captureSettings";
+import { defaultRecording, panelPreferences, preserveHdr, type RecordingPreferences } from "./preferences";
 import { recordingSave, recordingStep, recordingTray, type RecordingPhase } from "../trayRecording";
 import { trayLabels } from "../trayLabels";
 import {
@@ -301,11 +304,15 @@ export async function prepareRecording(
   if (!validMarks(masks, initial) || masks.some((m) => m.kind !== "mask")) throw Error("mask");
   const token = randomUUID(),
     channel = "recording." + token;
-  const settings = join(app.getPath("userData"), "recording-folder.txt");
-  const preference = join(app.getPath("userData"), "recording-toolbar.txt");
-  const saved = await fs.readFile(preference, "utf8").catch(() => "auto");
-  let toolbar = saved === "show" || saved === "hide" ? saved : "auto";
-  let folder = await fs.readFile(settings, "utf8").catch(() => app.getPath("videos"));
+  const { recording: defaults = defaultRecording, shortcuts } = getSettings().capture ?? DEFAULT_CAPTURE;
+  let toolbar = defaults.toolbar;
+  let folder = defaults.folder || app.getPath("videos");
+  /** 只合并用户刚改动的字段，保留其他窗口保存的设置。 */
+  function remember(patch: Partial<RecordingPreferences>) {
+    if (!Object.keys(patch).length) return;
+    const saved = updateSettings({ capture: mergeCapture(getSettings().capture ?? DEFAULT_CAPTURE, { recording: patch }) }).capture?.recording;
+    if (!saved || Object.keys(patch).some(k => saved[k as keyof RecordingPreferences] !== patch[k as keyof RecordingPreferences])) throw Error("invalid");
+  }
   /** 取交集内部的点，避免共边和负坐标屏的缩放舍入。 */
   function displayAt(p: Box) {
     return screen.getDisplayNearestPoint(screen.screenToDipPoint({ x: p.x + Math.floor(p.w / 2), y: p.y + Math.floor(p.h / 2) }));
@@ -327,7 +334,7 @@ export async function prepareRecording(
   const corner = screen.dipToScreenPoint(workArea);
   const work = { x: corner.x - viewport.x, y: corner.y - viewport.y,
     w: Math.round(workArea.width * scaleFactor), h: Math.round(workArea.height * scaleFactor) };
-  const geometry = { work, box, monitor, viewport, joined: joined ? screens : undefined, fps: limit >= 60 ? 60 : limit >= 30 ? 30 : 15 };
+  const geometry = { work, box, monitor, viewport, joined: joined ? screens : undefined, fps: [120, 60, 30, 15].find(f => f <= defaults.fps && f <= limit) ?? 15 };
   if (active || editor.isDestroyed() || !existsSync(helper)) throw Error("helper");
   const win = new BrowserWindow({
     ...bounds,
@@ -351,6 +358,7 @@ export async function prepareRecording(
     },
   });
   active = token;
+  recordingWindows.add(token);
   let back: Box | undefined;
   const closed = new Promise<Box | undefined>(resolve => win.once("closed", () => resolve(back)));
   win.setAlwaysOnTop(true, "screen-saver");
@@ -506,14 +514,15 @@ export async function prepareRecording(
     });
     const levels = Array.from(adapter.matchAll(/^white ([\d.]+)/gm), m => Number(m[1]));
     if (levels.length !== parts.length || levels.some(w => !Number.isFinite(w) || (w && parts.length > 1))) throw Error("hdr");
-    const modes = encodingModes(c.fps, process.env.CF_RECORDER_QUALITY, levels[0], c.output === "hdr");
+    const preserve = preserveHdr(c.output, levels[0]);
+    const modes = encodingModes(c.fps, process.env.CF_RECORDER_QUALITY, levels[0], preserve);
     const gains = c.gains.map(g => g >= 0 ? 100 : -1);
     const stems = c.stems && gains.filter(g => g >= 0).length > 1;
     if ((await space(folder)) < reserve * 2) throw Error("space");
     const mode = JSON.stringify([folder, gains, stems, targets.map(d => [d.id,d.displayFrequency]), adapter, size.w, size.h, c.fps, modes]);
     return selectEncoding(modes, (encoding) => probeMode({ ...size, parts }, c.fps, encoding, gains, stems),
       { modes: checkedModes, key: mode }).catch(error => {
-      if (c.output === "hdr" && error.message === "hardware") throw Error("hdr");
+      if (preserve && error.message === "hardware") throw Error("hdr");
       throw error;
     });
   }
@@ -593,7 +602,7 @@ export async function prepareRecording(
     if (!owner || owner.isDestroyed()) return;
     const seconds = Math.floor(elapsed / 1000);
     const state = (phase === "recording" || phase === "paused")
-      ? { seconds, paused: phase === "paused", lost: warning === "app", keys } : null;
+      ? { seconds, paused: phase === "paused", lost: warning === "app", pauseKey: shortcuts.pause, keys } : null;
     const next = JSON.stringify(state);
     if (force || next !== lastStatus) owner.webContents.send("capture.recording", state);
     lastStatus = next;
@@ -677,7 +686,8 @@ export async function prepareRecording(
     if (recordingTray.disabled || phase === "saving") return reportConflicts([]);
     const activeKeys = keys;
     const conflicts: string[] = [];
-    for (const [key, fn] of [["Ctrl+Alt+F10", stop], ["Ctrl+Alt+F9", pause]] as const) {
+    for (const [key, fn] of [[shortcuts.stop, stop], [shortcuts.pause, pause]] as const) {
+      if (!key) continue;
       try {
         if (!globalShortcut.isRegistered(key) && globalShortcut.register(key, () => {
           if (!recordingTray.disabled && activeKeys === keys && keys.includes(key)) fn();
@@ -703,10 +713,10 @@ export async function prepareRecording(
       if (segment === gate && recordingTray.current === controller) action();
     };
     // 快捷键由录屏控制器独占注册，菜单只显示实际可用的按键。
-    const hint = (suffix: string) => keys.find(key => key.endsWith(suffix));
+    const hint = (combo?: string | null) => keys.find(key => key === combo);
     return [
-      { label: l.stop, accelerator: hint("F10"), registerAccelerator: false, enabled: active, click: current(stop) },
-      { label: phase === "paused" ? l.resume : l.pause, accelerator: hint("F9"), registerAccelerator: false, enabled: active && warning !== "app", click: current(pause) },
+      { label: l.stop, accelerator: hint(shortcuts.stop), registerAccelerator: false, enabled: active, click: current(stop) },
+      { label: phase === "paused" ? l.resume : l.pause, accelerator: hint(shortcuts.pause), registerAccelerator: false, enabled: active && warning !== "app", click: current(pause) },
       ...(warning === "app" ? [{ label: l.reselect, submenu: devices.filter(d => d.pid).map(({ pid, birth, name }) => ({
         label: name + " " + pid, click: current(() => { if (phase === "paused" && warning === "app") send("target", { pid, birth }); }),
       })) }] : []),
@@ -1010,7 +1020,7 @@ export async function prepareRecording(
     audioIssues = [];
     stemsFailed = cueLimit = false;
     stemScan = undefined;
-    config = c;
+    config = { ...c, output: encoding.color === 2 ? "hdr" : "share" };
     initialGains = c.gains.slice();
     initialMarks = c.marks;
     allowed = { clicks: c.clicks, keys: c.keys };
@@ -1031,7 +1041,7 @@ export async function prepareRecording(
     entry = registration;
     hiddenOnly = !c.showControls && !(await shield());
     if (hiddenOnly) {
-      if (!keys.includes("Ctrl+Alt+F10") && !tray && !recordingTray.icon) throw Error("protection");
+      if (!keys.includes(shortcuts.stop ?? "") && !tray && !recordingTray.icon) throw Error("protection");
       win.hide();
     }
     // Windows 会吞掉不可聚焦窗口的鼠标按下消息，只交还焦点，保留浮条点击。
@@ -1279,15 +1289,17 @@ export async function prepareRecording(
           free: await space(folder),
           config,
           allowed,
+          pauseKey: shortcuts.pause, stopKey: shortcuts.stop,
           status: { phase, elapsed, warning, audioIssues, keys, shortcutsDisabled: recordingTray.disabled, file, events, tracks, changes, hidden: !win.isVisible(), url: "cfmovie://" + token + "/" },
         };
       }
       if (phase === "prepare") {
         if (op === "toolbar" && (v === "auto" || v === "show" || v === "hide")) {
-          await fs.writeFile(preference, v);
+          remember({ toolbar: v });
           toolbar = v;
           return;
         }
+        if (op === "preferences") return remember(panelPreferences(v));
         if (op === "checkMode") {
           const mode = await checkMode(v);
           return { free: await space(folder), quality: mode.color === 2 ? 1 : mode.icq || (mode.nv ? mode.minQP : mode.quality), color: mode.color };
@@ -1307,7 +1319,7 @@ export async function prepareRecording(
             if (!r.canceled) {
               await space(r.filePaths[0]);
               folder = r.filePaths[0];
-              await fs.writeFile(settings, folder);
+              remember({ folder });
             }
           }
           if (!/^[a-z]:[\\/]/i.test(folder)) throw Error("folderError");
@@ -1323,7 +1335,7 @@ export async function prepareRecording(
           devices = JSON.parse((await run(helper, ["sources"], { windowsHide: true, timeout: 5000 })).stdout);
           const free = await space(folder);
           ready = true;
-          return { ...geometry, masks, folder, devices, free, toolbar };
+          return { ...geometry, masks, folder, devices, free, toolbar, defaults, pauseKey: shortcuts.pause, stopKey: shortcuts.stop };
         }
         if (op === "start") {
           await start(v);
@@ -1534,6 +1546,7 @@ export async function prepareRecording(
     screen.off("display-removed", refreshDisplay);
     screen.off("display-added", refreshDisplay);
     ink?.destroy();
+    recordingWindows.delete(token);
     if (active === token) active = "";
     finishSave(gate, published);
     ipcMain.removeHandler(channel);

@@ -50,10 +50,10 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
   function bind(sender?: BrowserWindow) {
     release();
     if (quitting || disabled() || !ownsShortcuts()) return;
-    const { insert, pin, restore } = shortcuts();
+    const { insert, pin, restore, record } = shortcuts();
     const focused = BrowserWindow.getFocusedWindow();
     const stalled = focused && unresponsive.get(focused);
-    const pending = new Set((stalled ? [insert] : [pin, insert, restore]).filter((key): key is string => !!key));
+    const pending = new Set((stalled ? [insert] : [pin, insert, restore, record]).filter((key): key is string => !!key));
     const probe = focused && !stalled && !isPin(focused.webContents);
     if (directory && !probe && pending.size) {
       try {
@@ -77,7 +77,7 @@ export function registerCaptureShortcuts(allowed: (win: BrowserWindow) => boolea
             const win = last && !last.isDestroyed() ? last : BrowserWindow.getAllWindows().find(allowed);
             if (!win || win.webContents.isDestroyed()) return;
             if (key === insert && unresponsive.get(win)) return captureStandalone(win);
-            win.webContents.send("capture:shortcut", key === restore ? "restore" : key === pin ? "pin" : "input");
+            win.webContents.send("capture:shortcut", key === record ? "record" : key === restore ? "restore" : key === pin ? "pin" : "input");
           })) {
             registered.add(key);
             pending.delete(key);

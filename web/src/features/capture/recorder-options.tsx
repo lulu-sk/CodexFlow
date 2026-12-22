@@ -307,7 +307,7 @@ export function RecorderOptions({
             <Switch
               id="sys-toggle"
               on={sys}
-              onChange={(v) => gain(0, v ? 100 : -1)}
+              onChange={(v) => set({ gains: [v ? 100 : -1, c.gains[1], c.gains[2]] })}
               label={t(app ? "rec.other" : "barA.playback")}
             />
           }

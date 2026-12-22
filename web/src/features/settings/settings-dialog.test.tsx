@@ -11,6 +11,8 @@ import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
 import { TraySection } from "./tray-section";
 import { readFileSync } from "node:fs";
 import { loadEngineRoots } from "./engine-files";
+import { CaptureSettingsSection } from "../capture/capture-settings";
+import { normalizeCapture } from "../../../../electron/captureSettings";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en", "zh"], previewAppLanguage: vi.fn() }));
@@ -29,6 +31,35 @@ it("滚动只发生在设置正文，无障碍标题的定位不能逃到弹窗�
     expect(getComputedStyle(dialog).overflow).toBe("hidden");
     expect(getComputedStyle(dialog.firstElementChild!).position).toBe("relative");
   } finally { style.remove(); dialog.remove(); }
+});
+
+it("停止录屏的快捷键不能清空，暂停键可以", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { capture: { storage: vi.fn().mockRejectedValue(Error("missing")) } });
+  const box = document.body.appendChild(document.createElement("div"));
+  const root = createRoot(box);
+  const onChange = vi.fn();
+  /** 对指定快捷键框按下退格键。 */
+  const erase = async (id: string) => {
+    const field = box.querySelector<HTMLButtonElement>(`[data-cf-shortcut-recorder="${id}"]`)!;
+    await act(async () => field.click());
+    await act(async () => { field.dispatchEvent(new KeyboardEvent("keydown", { key: "Backspace", bubbles: true })); });
+    return field;
+  };
+  try {
+    await act(async () => root.render(<CaptureSettingsSection value={normalizeCapture()} onChange={onChange} />));
+    const stop = await erase("stop");
+    expect(onChange).not.toHaveBeenCalled();
+    expect(stop.dataset.cfRecording).toBe("false");
+    expect(stop.parentElement!.querySelectorAll("button")).toHaveLength(1);
+    const pause = await erase("pause");
+    expect(onChange).toHaveBeenCalledTimes(1);
+    expect(pause.parentElement!.querySelectorAll("button")).toHaveLength(2);
+  } finally {
+    act(() => root.unmount());
+    box.remove();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("按栏目探测环境，回显快捷开关，并保留数据与存储各组的操作入口", async () => {
