@@ -459,6 +459,34 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(outbound).toEqual(["\x1b[?1;2c"]);
   });
 
+  it("自动投递只被真实按键、粘贴和输入法上屏中断，启动查询的回复仍送往终端", async () => {
+    const { default: TerminalManager } = await import("@/lib/TerminalManager");
+    const manager = new TerminalManager(() => "pty", {} as any, {});
+    Object.assign(manager["adapters"], { tab: adapter });
+    const interrupt = vi.fn();
+    const stop = manager.watchTerminalInput("tab", interrupt);
+    providerId = "claude";
+    await renderTerminal("\x1b]7501;?\x1b\\\x1b[c");
+    expect(outbound).toEqual([PROGRAM_STATUS_CAPABILITY_REPLY, "\x1b[?1;2c"]);
+    expect(interrupt).not.toHaveBeenCalled();
+    providerId = "codex";
+    await renderTerminal("\x1b[6n\x1b[?25$p\x1b]11;?\x07");
+    expect(outbound.length).toBeGreaterThan(2);
+    expect(interrupt).not.toHaveBeenCalled();
+    pressKey("Enter", 13);
+    expect(interrupt).toHaveBeenCalledTimes(1);
+    adapter.paste("\x1b[?1;2c");
+    expect(interrupt).toHaveBeenCalledTimes(2);
+    textarea.dispatchEvent(new CompositionEvent("compositionstart"));
+    textarea.value = "中文";
+    textarea.dispatchEvent(new CompositionEvent("compositionend", { data: "中文" }));
+    await vi.waitFor(() => expect(outbound.at(-1)).toBe("中文"));
+    expect(interrupt).toHaveBeenCalledTimes(3);
+    stop?.();
+    adapter.paste("结束");
+    expect(interrupt).toHaveBeenCalledTimes(3);
+  });
+
   it("真实 xterm 回应 Claude 状态探测，并解析逐字分片的主任务完成状态", async () => {
     providerId = "claude";
     await renderTerminal("\x1b]7501;?\x1b\\");

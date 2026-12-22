@@ -551,11 +551,11 @@ export default class TerminalManager {
     return !!id && this.adapterHasPendingWriteWork(id);
   }
 
-  /** 仅在自动命令执行期间监听真实输入，忽略终端的焦点与鼠标移动报告。 */
+  /** xterm 也把鼠标移动报告标为用户输入，自动命令无需为此中断。 */
   watchTerminalInput(tabId: string, interrupt: () => void): (() => void) | undefined {
     return this.adapters[tabId]?.onData(data => {
-      if (!/^\x1b\[(?:[IO]|<35;\d+;\d+M)$/.test(data)) interrupt();
-    });
+      if (!/^\x1b\[<35;\d+;\d+M$/.test(data)) interrupt();
+    }, true);
   }
 
   /** 获取当前适配器的屏幕版本，未提供版本时调用方仍可直接读屏。 */
