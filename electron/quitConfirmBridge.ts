@@ -4,14 +4,16 @@
 import { ipcMain, type BrowserWindow } from "electron";
 import { perfLogger } from "./log";
 
-export type QuitConfirmRequestPayload = {
+import type { QuitOptions, QuitChoice } from "./trayState";
+export type QuitConfirmRequestPayload = QuitOptions & {
   token: string;
   count: number;
 };
 
 type Pending = {
+  payload: QuitConfirmRequestPayload;
   sender: Electron.WebContents;
-  resolve: (ok: boolean | null) => void;
+  resolve: (ok: QuitChoice | null) => void;
   timer: NodeJS.Timeout | null;
 };
 
@@ -36,22 +38,27 @@ export function registerQuitConfirmIPC(): void {
   ipcMain.removeHandler("app.quitConfirm.accept");
   ipcMain.handle("app.quitConfirm.accept", (event, token: string) => {
     const pending = pendingByToken.get(token);
-    if (!pending?.timer || pending.sender !== event.sender) return { ok: false };
+    if (!pending?.timer || pending.payload.flushOnly || pending.sender !== event.sender) return { ok: false };
     clearTimeout(pending.timer);
     pending.timer = null;
     return { ok: true };
   });
   try { ipcMain.removeHandler("app.quitConfirm.respond"); } catch {}
-  ipcMain.handle("app.quitConfirm.respond", async (event, args: { token: string; ok: boolean }) => {
+  ipcMain.handle("app.quitConfirm.respond", async (event, args: { token: string } & QuitChoice) => {
     try {
       const token = String(args?.token || "");
-      const ok = args?.ok === true;
+      const ok = args?.action === "quit";
       const p = pendingByToken.get(token);
+      if (p?.payload.flushOnly && p.sender === event.sender) {
+        p.resolve({ action: "cancel", remember: false, draftSaved: args.draftSaved === true });
+        return { ok: true };
+      }
       if (!p || p.sender !== event.sender || p.timer) {
         logQuitConfirmBridge(`respond token=${token || "empty"} ok=${ok ? 1 : 0} result=not_found`);
         return { ok: false, error: "not_found" };
       }
-      p.resolve(ok);
+      if (args.action !== "cancel" && !ok && !(args.action === "hide" && p.payload.canHide)) return { ok: false };
+      p.resolve({ action: args.action, remember: args.action !== "cancel" && p.payload.ask && args.remember === true });
       logQuitConfirmBridge(`respond token=${token} ok=${ok ? 1 : 0}`);
       return { ok: true };
     } catch (e: any) {
@@ -63,14 +70,14 @@ export function registerQuitConfirmIPC(): void {
 
 /**
  * 通过渲染进程弹窗请求用户确认（可自定义 UI 样式）。
- * - 返回 `true/false` 表示用户明确选择
+ * - 返回 动作和记住选项 表示用户明确选择
  * - 返回 `null` 表示渲染进程不可用/超时，应回退到原生确认框
  */
 export async function requestQuitConfirmFromRenderer(
   win: BrowserWindow | null,
   count: number,
-  opts: { timeoutMs?: number } = {},
-): Promise<boolean | null> {
+  opts: { timeoutMs?: number; options?: QuitOptions } = {},
+): Promise<QuitChoice | null> {
   try {
     const target = win && !win.isDestroyed() ? win : null;
     if (!target) {
@@ -83,15 +90,15 @@ export async function requestQuitConfirmFromRenderer(
     }
 
     const token = uidToken();
-    const payload: QuitConfirmRequestPayload = { token, count: Math.max(0, Math.floor(Number(count) || 0)) };
+    const payload: QuitConfirmRequestPayload = { source: "quit", phase: "idle", canHide: false, ask: false, ...opts.options, token, count: Math.max(0, Math.floor(Number(count) || 0)) };
     const timeoutMs = Math.max(1500, Math.min(120_000, Number(opts.timeoutMs) || 30_000));
 
-    const done = await new Promise<boolean | null>((resolve) => {
+    const done = await new Promise<QuitChoice | null>((resolve) => {
       const sender = target.webContents;
       /** 原页面消失后不能继续等它的答复。 */
       const unavailable = () => finish(null);
       /** 用户答复、窗口销毁和接收超时共用清理路径。 */
-      const finish = (answer: boolean | null) => {
+      const finish = (answer: QuitChoice | null) => {
         if (!pendingByToken.delete(token)) return;
         clearTimeout(timer);
         sender.off("destroyed", unavailable);
@@ -103,7 +110,7 @@ export async function requestQuitConfirmFromRenderer(
         logQuitConfirmBridge(`timeout token=${token} timeoutMs=${timeoutMs}`);
         unavailable();
       }, timeoutMs);
-      pendingByToken.set(token, { sender, resolve: finish, timer });
+      pendingByToken.set(token, { sender, resolve: finish, timer, payload });
       try {
         sender.once("destroyed", unavailable);
         sender.once("render-process-gone", unavailable);

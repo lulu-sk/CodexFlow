@@ -120,6 +120,7 @@
     "files": [
       "dist/electron/**",
       "web/dist/**",
+      "web/src/locales/{en,zh}/{common,capture,settings}.json",
       "package.json",
       "LICENSE",
       "NOTICE",
@@ -191,6 +192,7 @@
       "files": [
         "dist/electron/**",
         "web/dist/**",
+      "web/src/locales/{en,zh}/{common,capture,settings}.json",
         "package.json",
         "LICENSE",
         "NOTICE",

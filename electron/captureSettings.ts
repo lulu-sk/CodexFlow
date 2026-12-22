@@ -29,6 +29,13 @@ export type CaptureSettings = HdrSettings & {
 };
 
 
+export type CapturePatch = Partial<Omit<CaptureSettings, "shortcuts">> & { shortcuts?: Partial<CaptureSettings["shortcuts"]> };
+
+/** 只合并本窗口编辑的字段，保留其他窗口刚保存的按键。 */
+export function mergeCapture<T extends CapturePatch>(current: T, patch: CapturePatch) {
+  return { ...current, ...patch, shortcuts: { ...current.shortcuts, ...patch.shortcuts } };
+}
+
 export const DEFAULT_CAPTURE: CaptureSettings = {
   hdrMode: "auto", hdrFormat: "jpg", hdrTone: "auto",
   shortcuts: { insert: null, feedback: null, pin: null, restore: "Ctrl+3" },

@@ -80,7 +80,8 @@ export type EffortAppearance = {
   burst: boolean;
 };
 
-export type AppSettings = {
+import type { TraySettings, TrayTask, TrayCommand, QuitOptions, QuitChoice, LoginStatus } from "../../../electron/trayState";
+export type AppSettings = Partial<TraySettings> & {
   capture?: import("../../../electron/captureSettings").CaptureSettings;
   terminal?: TerminalMode;
   terminalTheme?: TerminalThemeId;
@@ -952,8 +953,10 @@ export interface HistoryAPI {
 }
 
 export interface SettingsAPI {
+  getLoginStatus?(): Promise<{ status: LoginStatus; supported: boolean }>;
+  onTray?(handler: (value: TraySettings & Pick<AppSettings, "capture">) => void): () => void;
   get(): Promise<AppSettings>;
-  update(partial: Partial<AppSettings>): Promise<AppSettings>;
+  update(partial: Partial<Omit<AppSettings, "capture">> & { capture?: import("../../../electron/captureSettings").CapturePatch }): Promise<AppSettings>;
   resolveRuntimeEnv?(args: { terminal?: TerminalMode; distro?: string }): Promise<{ ok: boolean; terminal?: TerminalMode; distro?: string; changed?: boolean; reason?: string; availableDistros?: string[]; error?: string }>;
   checkRuntimeCli?(args: { terminal?: TerminalMode; distro?: string; startupCmd?: string }): Promise<{ ok: boolean; cli?: string; terminal?: TerminalMode; distro?: string; reason?: string; error?: string }>;
   codexRoots(): Promise<string[]>;
@@ -1232,11 +1235,11 @@ export interface GrokAPI {
 export type ProjectPreferredIde = BuiltinIdeId;
 
 export interface NotificationsAPI {
-  turn?(id: string, action: "attach" | "release" | "prepare" | "start" | "append" | "finish" | "cancel", at?: number, value?: string, name?: string): Promise<boolean>;
+  turn?(id: string, action: "attach" | "release" | "prepare" | "start" | "append" | "finish" | "tray" | "resume" | "cancel", at?: number, value?: string, name?: string): Promise<boolean>;
   setBadgeCount(count: number): void;
   /** 同步任务栏角标状态；错误优先，其次完成数量，最后运行中提示。 */
-  setTaskbarBadgeState?(state: { errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
-  showAgentCompletion(payload: { tabId: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
+  setTaskbarBadgeState?(state: { tasks?: TrayTask[]; errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
+  showAgentCompletion(payload: { tabId: string; turn?: number; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
   /** 监听外部完成及等待输入通知，通过 notificationKind 区分，复用现有会话路由。 */
   onExternalAgentComplete?(handler: (payload: { inputKind?: "question" | "approval"; notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; transcriptPath?: string; sqliteHome?: string }) => void): () => void;
   onFocusTab?(handler: (payload: { tabId: string }) => void): () => void;
@@ -1441,9 +1444,14 @@ export interface AppAPI {
   /** 监听当前窗口状态变化。 */
   onWindowStateChanged?(handler: (payload: AppWindowStatePayload) => void): () => void;
   /** 主进程发起的“退出确认”请求（用于渲染进程自定义弹窗样式） */
-  onQuitConfirm?(handler: (payload: { token: string; count: number }) => void): () => void;
+  revealCaptureError?(): void;
+  trayReady?(): void;
+  onTrayCommand?(handler: (command: TrayCommand) => void): () => void;
+  reportHistoryScope?(args: import("../../../electron/trayState").TrayHistoryScope): void;
+  reportReducedMotion?(value: boolean): void;
+  onQuitConfirm?(handler: (payload: QuitOptions & { token: string; count: number }) => void): () => void;
   /** 回复主进程的“退出确认”结果 */
-  respondQuitConfirm?(token: string, ok: boolean): Promise<{ ok: boolean; error?: string }>;
+  respondQuitConfirm?(token: string, choice: QuitChoice): Promise<{ ok: boolean; error?: string }>;
   /** 创建一个用于承载独立标签页的新窗口。 */
   createDetachedTabWindow?(options?: CreateDetachedTabWindowOptions): Promise<{ ok: boolean; windowId?: string; error?: string }>;
   /** 创建桌面级标签拖拽预览浮层。 */
@@ -1562,7 +1570,7 @@ declare global {
         clearHistory(kinds: import("../../../electron/captureSettings").HistoryKind[], revision: string): Promise<{ ok: boolean }>;
         restorePin(): Promise<{ ok: boolean }>;
         bind(): Promise<void>;
-        onShortcutConflict(callback: (keys: string[]) => void): () => void;
+        onShortcutConflict(callback: (keys: string[], source?: "recording") => void): () => void;
         throughPins(restore?: boolean): Promise<number>;
         onShortcut(callback: (mode: "input" | "pin" | "restore") => void): () => void;
         pin(bytes?: Uint8Array): Promise<void>;

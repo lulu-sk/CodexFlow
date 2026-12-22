@@ -1,3 +1,6 @@
+import { getSettings } from "../settings";
+import { recordingSave, recordingStep, recordingTray, type RecordingPhase } from "../trayRecording";
+import { trayLabels } from "../trayLabels";
 import {
   app,
   BrowserWindow,
@@ -221,7 +224,7 @@ export async function prepareRecording(
     }
   });
   web.on("will-navigate", (e) => e.preventDefault());
-  let phase = "prepare",
+  let phase: RecordingPhase = "prepare",
     dir = "",
     file = "",
     output = "",
@@ -292,7 +295,7 @@ export async function prepareRecording(
   }
   /** 分享与剪辑窗口不阻塞下一次录制。 */
   async function showResult(size: Box, gains: number[], fps?: number, burned?: boolean) {
-    phase = "result";
+    phase = recordingStep(phase, "publish");
     active = "";
     win.setAlwaysOnTop(false);
     if (screens.length > 1) win.setBounds(bounds);
@@ -399,9 +402,10 @@ export async function prepareRecording(
   let lastStatus = "";
   /** 主窗口只接收秒级状态，不传递录制内容或文件路径。 */
   function publishStatus(force = false) {
+    if (recordingTray.current && recordingTray.current !== controller) return;
     if (!owner || owner.isDestroyed()) return;
     const seconds = Math.floor(elapsed / 1000);
-    const state = tray && (phase === "recording" || phase === "paused")
+    const state = (phase === "recording" || phase === "paused")
       ? { seconds, paused: phase === "paused", lost: warning === "app", keys } : null;
     const next = JSON.stringify(state);
     if (force || next !== lastStatus) owner.webContents.send("capture.recording", state);
@@ -410,7 +414,12 @@ export async function prepareRecording(
   /** 同步浮条和主窗口。 */
   function emit(extra: object = {}) {
     publishStatus();
-    if (!win.isDestroyed()) web.send(channel, { phase, elapsed, warning, audioIssue, keys, ...extra });
+    if (recordingTray.current === controller && lastPhase !== phase && (phase === "recording" || phase === "paused" || phase === "saving")) {
+      lastPhase = phase;
+      updateTray();
+      recordingTray.changed?.();
+    }
+    if (!win.isDestroyed()) web.send(channel, { phase, elapsed, warning, audioIssue, keys, shortcutsDisabled: recordingTray.disabled, ...extra });
   }
   /** 控制消息只传验证后的字段。 */
   function send(op: string, fields: object = {}) {
@@ -419,7 +428,7 @@ export async function prepareRecording(
   /** 停止命令幂等，超时保留完整分片。 */
   function stop() {
     if (!child || phase === "saving") return;
-    phase = "saving";
+    phase = recordingStep(phase, "stop");
     send("stop");
     emit();
     const pending = child;
@@ -431,7 +440,7 @@ export async function prepareRecording(
   function pause() {
     if (phase !== "recording" && phase !== "paused") return;
     if (warning === "app") return;
-    phase = phase === "paused" ? "recording" : "paused";
+    phase = recordingStep(phase, "toggle");
     send(phase === "paused" ? "pause" : "resume");
     emit({ closing: false });
   }
@@ -461,42 +470,97 @@ export async function prepareRecording(
     if (action === "stop") stop();
     if (action === "restore") restoreBar();
   }
-  /** 窗口不可用时仍保留独立停止入口。 */
-  function controls() {
-    ipcMain.on("capture.recording", control);
-    for (const [key, fn] of [
-      ["Ctrl+Alt+F10", stop],
-      ["Ctrl+Alt+F9", pause],
-    ] as const) {
-      if (!globalShortcut.isRegistered(key) && globalShortcut.register(key, fn)) keys.push(key);
+  let lastPhase = "", published = false;
+  let keyConflicts: string[] = [];
+  let gate = recordingSave(stop);
+  /** 切换按键不会拆除鼠标控制。 */
+  function bindKeys() {
+    for (const key of keys) globalShortcut.unregister(key);
+    keys = [];
+    if (recordingTray.disabled || phase === "saving") return reportConflicts([]);
+    const activeKeys = keys;
+    const conflicts: string[] = [];
+    for (const [key, fn] of [["Ctrl+Alt+F10", stop], ["Ctrl+Alt+F9", pause]] as const) {
+      try {
+        if (!globalShortcut.isRegistered(key) && globalShortcut.register(key, () => {
+          if (!recordingTray.disabled && activeKeys === keys && keys.includes(key)) fn();
+        })) { keys.push(key); continue; }
+      } catch { /* 继续尝试其他键。 */ }
+      conflicts.push(key);
     }
-    const icon = nativeImage.createFromBitmap(Buffer.from([55, 55, 225, 255]), { width: 1, height: 1 });
-    tray = new Tray(icon.resize({ width: 16, height: 16 }));
-    tray.setToolTip("CodexFlow ● " + keys.join(" / "));
+    reportConflicts(conflicts);
+  }
+  /** 录屏冲突独立清除，避免覆盖截图键的提示。 */
+  function reportConflicts(conflicts: string[]) {
+    if (recordingTray.current && recordingTray.current !== controller) return;
+    keyConflicts = conflicts;
+    if (owner && !owner.isDestroyed()) owner.webContents.send("capture:conflict", conflicts, "recording");
+  }
+  /** 两种托盘共用同一份实时控制菜单。 */
+  function menu(): Electron.MenuItemConstructorOptions[] {
+    const l = recordingTray.labels ?? trayLabels(app.getLocale());
+    const active = phase === "paused" || phase === "recording";
+    const segment = gate;
+    /** 重录沿用窗口，旧菜单只能控制打开菜单时的片段。 */
+    const current = (action: () => void) => () => {
+      if (segment === gate && recordingTray.current === controller) action();
+    };
+    // 快捷键由录屏控制器独占注册，菜单只显示实际可用的按键。
+    const hint = (suffix: string) => keys.find(key => key.endsWith(suffix));
+    return [
+      { label: l.stop, accelerator: hint("F10"), registerAccelerator: false, enabled: active, click: current(stop) },
+      { label: phase === "paused" ? l.resume : l.pause, accelerator: hint("F9"), registerAccelerator: false, enabled: active && warning !== "app", click: current(pause) },
+      ...(warning === "app" ? [{ label: l.reselect, submenu: devices.filter(d => d.pid).map(({ pid, birth, name }) => ({
+        label: name + " " + pid, click: current(() => { if (phase === "paused" && warning === "app") send("target", { pid, birth }); }),
+      })) }] : []),
+      { label: l.toolbar, enabled: active, click: current(restoreBar) },
+    ];
+  }
+  /** 先接通新入口才销毁旧图标。 */
+  function updateTray() {
+    if (recordingTray.icon && !recordingTray.icon.isDestroyed() || phase === "saving") {
+      tray?.destroy();
+      tray = undefined;
+      return;
+    }
+    if (!tray || tray.isDestroyed()) {
+      const icon = nativeImage.createFromBitmap(Buffer.from([55, 55, 225, 255]), { width: 1, height: 1 });
+      tray = new Tray(icon.resize({ width: 16, height: 16 }));
+    }
+    tray.setToolTip(("CodexFlow ● " + keys.join(" / ")).trim());
+    tray.setContextMenu(Menu.buildFromTemplate(menu()));
+  }
+  /** 保存和加载结果期间仍需等待退出，但不得重新申请录制资源。 */
+  function refreshControls(rebind = false) {
+    if (phase === "saving" && keys.length && rebind) bindKeys();
+    if (recordingStep(phase, "refresh") !== "controls") return;
+    if (rebind) bindKeys();
+    updateTray();
+    emit();
+  }
+  let controller = {
+    phase: () => phase as import("../trayState").TrayPhase,
+    seconds: () => Math.floor(elapsed / 1000), menu, conflicts: () => keyConflicts,
+    refresh: refreshControls,
+    save: gate.save,
+  };
+  /** 每段录制独立结算，保存期间继续提供退出等待入口。 */
+  function controls() {
+    published = false;
+    gate = recordingSave(() => { restart = false; stop(); });
+    controller = { ...controller, save: gate.save };
+    recordingTray.current = controller;
+    ipcMain.on("capture.recording", control);
+    bindKeys();
     updateTray();
   }
-  /** 排除浮条失败时，仍可在托盘重选应用并手动继续。 */
-  function updateTray() {
-    const zh = app.getLocale().startsWith("zh");
-    tray?.setContextMenu(
-      Menu.buildFromTemplate([
-        { label: zh ? "停止并保存" : "Stop and save", click: stop },
-        { label: zh ? "暂停 / 继续" : "Pause / Resume", click: pause },
-        ...(warning === "app" ? [{
-          label: zh ? "重新选择应用" : "Reselect application",
-          submenu: devices.filter((d) => d.pid).map(({ pid, birth, name }) => ({
-            label: name + " " + pid,
-            click: () => {
-              if (phase === "paused" && warning === "app") send("target", { pid, birth });
-            },
-          })),
-        }] : []),
-        {
-          label: zh ? "恢复浮条（重叠部分会被录制）" : "Restore toolbar (overlap will be recorded)",
-          click: restoreBar,
-        },
-      ]),
-    );
+  /** 完成后仅解除当前段，不影响重录的新段。 */
+  function finishSave(segment: typeof gate, success: boolean) {
+    segment.finish(success);
+    if (segment === gate && recordingTray.current === controller) {
+      recordingTray.current = undefined;
+      recordingTray.changed?.();
+    }
   }
   /** 释放本会话成功申请的资源。 */
   function release() {
@@ -504,6 +568,7 @@ export async function prepareRecording(
     clearInterval(timer);
     for (const key of keys) globalShortcut.unregister(key);
     keys = [];
+    reportConflicts([]);
     tray?.destroy();
     tray = undefined;
     publishStatus();
@@ -537,9 +602,9 @@ export async function prepareRecording(
   });
   /** 分轨失败不影响主片，发布前核实轨道数量。 */
   async function complete(error: string) {
+    phase = recordingStep(phase, "stop");
     release();
     child = undefined;
-    phase = "saving";
     emit();
     const part = join(dir, "part.mp4");
     if (discard) {
@@ -578,12 +643,15 @@ export async function prepareRecording(
     }
     scan = undefined;
     await run(helper, ["verify", publish], { windowsHide: true, timeout: 20000 });
-    if (restart && !warning) {
+    if (restart && !warning && !gate.requested) {
       // 旧段已可播放，保留恢复登记直到新段确实开始。
       await stemScan?.terminate();
       stemScan = undefined;
+    }
+    // 等待分轨期间可能收到退出请求，此时必须发布当前段。
+    if (restart && !warning && !gate.requested) {
       previous = { entry, dir };
-      phase = "prepare";
+      phase = recordingStep(phase, "reset");
       elapsed = 0;
       // 录制中对音量、键鼠和标注的改动只属于旧段。新段沿用开录时的配置。
       const next = { ...config, ...allowed, gains: initialGains.slice(), marks: initialMarks };
@@ -615,6 +683,7 @@ export async function prepareRecording(
       }
     if (stemsFailed) warning = "stems";
     await fs.link(publish, file);
+    published = true;
     await fs.unlink(publish);
     if (publish === part) await fs.unlink(part + ".undo");
     await fs.unlink(entry);
@@ -664,7 +733,8 @@ export async function prepareRecording(
     win.setContentProtection(false);
     win.setIgnoreMouseEvents(false);
     release();
-    phase = "prepare";
+    phase = recordingStep(phase, "reset");
+    finishSave(gate, !elapsed && !previous);
     win.show();
     emit({ restartRetained: !!previous });
   }
@@ -677,7 +747,7 @@ export async function prepareRecording(
       (masks.length && ["x", "y", "w", "h"].some((k) => checked[k as keyof Box] !== box[k as keyof Box]))
     )
       throw Error("mask");
-    phase = "starting";
+    phase = recordingStep(phase, "start");
     // 检查设备期间就锁定参数，防止浮条展示的设置和实际录制不一致。
     preview();
     dir = entry = "";
@@ -717,7 +787,7 @@ export async function prepareRecording(
     powerMonitor.on("suspend", stop);
     powerMonitor.on("lock-screen", stop);
     if (hiddenOnly) {
-      if (!keys.includes("Ctrl+Alt+F10")) throw Error("protection");
+      if (!keys.includes("Ctrl+Alt+F10") && !tray && !recordingTray.icon) throw Error("protection");
       win.hide();
     }
     // Windows 会吞掉不可聚焦窗口的鼠标按下消息，只交还焦点，保留浮条点击。
@@ -742,7 +812,7 @@ export async function prepareRecording(
         emit();
       }
       if (op === "lost" && phase !== "saving") {
-        phase = "paused";
+        phase = recordingStep(phase, "lost");
         warning = "app";
         if (!hiddenOnly) showBar();
         emit({ hidden: hiddenOnly });
@@ -751,8 +821,9 @@ export async function prepareRecording(
             if (child === proc) {
               devices = JSON.parse(r.stdout);
               updateTray();
-              if (hiddenOnly) tray?.displayBalloon({ title: "CodexFlow", content: app.getLocale().startsWith("zh")
-                ? "录制已暂停，请在托盘重新选择应用或停止保存。" : "Paused. Reselect an app or stop from the tray." });
+              const prefs = getSettings().notifications;
+              if (hiddenOnly && prefs?.system !== false) (recordingTray.icon ?? tray)?.displayBalloon({ title: "CodexFlow",
+                content: (recordingTray.labels ?? trayLabels(app.getLocale())).lost, noSound: prefs?.sound === false });
               emit({ devices });
             }
           })
@@ -784,7 +855,7 @@ export async function prepareRecording(
       if (op === "time") {
         backlogMs = Number(b) || 0;
         if (phase === "starting") {
-          phase = "recording";
+          phase = recordingStep(phase, "ready");
           emit({ hidden: hiddenOnly });
           if (previous) {
             const old = previous;
@@ -797,6 +868,7 @@ export async function prepareRecording(
           scan = watch(join(dir, "part.mp4"));
           if (ids.length) stemScan = watch(join(dir, "tracks.mp4"));
           finish();
+          if (gate.requested) stop();
         }
         elapsed = +a;
         emit({ micPeak: Number(d) || 0 });
@@ -814,13 +886,14 @@ export async function prepareRecording(
         void resetStart();
         return;
       }
+      const segment = gate;
       const completedStemScan = stemScan;
       void complete(error || (code !== 0 ? "interrupted" : "")).catch((reason) => {
-        phase = "failed";
+        phase = recordingStep(phase, "failure");
         warning = reason?.message === "space" ? "space" : "fragment";
         win.show();
         emit({ file: dir });
-      }).finally(() => { void completedStemScan?.terminate(); });
+      }).finally(() => { finishSave(segment, published); void completedStemScan?.terminate(); });
     });
     proc.stdin.write(JSON.stringify({ ...c, ...checked, parts, ...encoding, bar }) + "\n");
     setTimeout(() => {
@@ -879,7 +952,7 @@ export async function prepareRecording(
           free: await space(folder),
           config,
           allowed,
-          status: { phase, elapsed, warning, keys, file, events, tracks, changes, hidden: !win.isVisible(), url: "cfmovie://" + token + "/" },
+          status: { phase, elapsed, warning, keys, shortcutsDisabled: recordingTray.disabled, file, events, tracks, changes, hidden: !win.isVisible(), url: "cfmovie://" + token + "/" },
         };
       }
       if (phase === "prepare") {
@@ -953,6 +1026,7 @@ export async function prepareRecording(
           return win.hide();
         }
         if (op === "discard" || op === "restart") {
+          if (gate.requested) return;
           discard = op === "discard";
           restart = op === "restart";
           return stop();
@@ -1114,7 +1188,7 @@ export async function prepareRecording(
     }
   });
   win.on("close", (e) => {
-    if (child || phase === "saving" || phase === "starting") {
+    if (!published && (child || phase === "saving" || phase === "starting")) {
       e.preventDefault();
       if (phase === "recording") pause();
       if (phase === "paused") emit({ closing: true });
@@ -1123,6 +1197,7 @@ export async function prepareRecording(
   win.once("closed", () => {
     ink?.destroy();
     if (active === token) active = "";
+    finishSave(gate, published);
     ipcMain.removeHandler(channel);
     preview();
     release();

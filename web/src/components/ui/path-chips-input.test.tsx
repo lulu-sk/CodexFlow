@@ -6,6 +6,8 @@ import { createRoot, type Root } from "react-dom/client";
 import PathChipsInput, { buildPathChipFromPath, mergePathChips, createPathChipsHistory, recordPathChipsHistoryChange, type PathChip, type PathChipsValueState } from "./path-chips-input";
 import { ScheduledMessageQueue, type ScheduledMessageResult, type ScheduledMessageRepeatEnd } from "../../../../electron/scheduledMessages";
 import { createConsoleInputStore } from "@/lib/console-input-store";
+import { useScreenshot } from "@/features/capture/entry";
+import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { PromptActions, resolveDraftChips } from "@/components/prompt-actions";
 import { persistImages } from "@/lib/clipboardImages";
@@ -542,6 +544,23 @@ describe("PathChipsInput（发送快捷键）", () => {
     } finally {
       mounted.unmount();
     }
+  });
+
+  it("K81 禁用和恢复截图快捷键时 Enter 都只发送一次", async () => {
+    const mounted = createMountedRoot(), send = vi.fn();
+    vi.stubGlobal("host", { capture: { bind: vi.fn(), onShortcut: vi.fn(), onShortcutConflict: vi.fn() } });
+    /** 将前台按键监听与真实输入框挂在同一窗口。 */
+    function Input({ disabled }: { disabled: boolean }) {
+      useScreenshot(DEFAULT_CAPTURE, () => undefined, () => {}, disabled);
+      return <PathChipsInput multiline draft="发送测试" chips={[]} onDraftChange={() => {}} onChipsChange={() => {}} submitShortcut="enter" onSubmitShortcut={send}/>;
+    }
+    try {
+      for (const disabled of [true, false]) {
+        await act(async () => mounted.root.render(<Input disabled={disabled}/>));
+        await dispatchKeyDown(getEditor(mounted.host), { key: "Enter", code: "Enter" });
+        expect(send).toHaveBeenCalledOnce(); send.mockClear();
+      }
+    } finally { mounted.unmount(); vi.unstubAllGlobals(); }
   });
 
   it("打开 @ 文件选择时，Enter 不发送草稿", async () => {

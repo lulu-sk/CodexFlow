@@ -46,7 +46,7 @@ export function normalizeProfileId(raw: unknown): string {
 /**
  * 从命令行参数中解析 profile（支持：--profile <id> / --profile=<id>）。
  */
-function parseProfileFromArgv(argv: readonly string[]): string | null {
+export function parseProfileFromArgv(argv: readonly string[]): string | null {
   try {
     for (let i = 0; i < argv.length; i++) {
       const arg = argv[i];
@@ -127,6 +127,7 @@ function bootstrapProfileUserData(baseUserDataDir: string, profileUserDataDir: s
     if (!fs.existsSync(to)) {
       const obj = readJsonObjectSafe(from);
       if (obj) {
+        for (const key of ["launchAtLogin", "hideOnLogin", "loginPath", "trayHintShown"]) delete (obj as any)[key];
         try { if (Object.prototype.hasOwnProperty.call(obj, "experimental")) delete (obj as any).experimental; } catch {}
         try { fs.writeFileSync(to, JSON.stringify(obj, null, 2), "utf8"); } catch {}
       }

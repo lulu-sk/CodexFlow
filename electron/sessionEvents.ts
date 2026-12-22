@@ -5,6 +5,7 @@ import type { IndexedTurnItem, Notice, SessionOwnership } from "./sessionOwnersh
 /** 主进程启动时接通一次，桥重启和 WSL 补注册共用同一路由。 */
 export const sessionEvents: {
   ownership?: SessionOwnership;
+  historyChanged?: () => void;
   indexed?: (item: IndexedTurnItem) => void;
 } = {};
 

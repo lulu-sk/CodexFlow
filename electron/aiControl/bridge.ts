@@ -417,6 +417,15 @@ export class ControlBridge {
     return { ok: true, state: "cancelled" };
   }
 
+  /** 仅接受主进程核实的换轮，撤回旧问题，队列留到新轮结束。 */
+  replaceTurn(ptyId: string, previous: number, next: number) {
+    const session = this.binding(ptyId);
+    if (!session || session.turn !== previous || next <= previous) return;
+    session.lastTurn = previous;
+    session.turn = next;
+    this.clearInput(session);
+  }
+
   /** 同一主轮次可多次等待输入，但只结束一次。 */
   signal(ptyId: string, event: TurnSignal) {
     const session = this.binding(ptyId);

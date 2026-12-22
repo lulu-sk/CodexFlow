@@ -34,7 +34,8 @@ function loadHistoryHandler(channel: string, dependencies: Record<string, unknow
   if (!statement) throw new Error(`缺少 IPC 注册：${channel}`);
   let handler!: (event: unknown, args: Record<string, unknown>) => Promise<any>;
   const context = { ...dependencies, ipcMain: { handle: (_channel: string, callback: typeof handler) => { handler = callback; } } };
-  const compiled = ts.transpileModule(statement.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  const scope = ast.statements.find(node => ts.isFunctionDeclaration(node) && node.name?.text === "historyVisibility");
+  const compiled = ts.transpileModule((scope?.getText(ast) ?? "") + statement.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
   new Function(...Object.keys(context), compiled)(...Object.values(context));
   return handler;
 }

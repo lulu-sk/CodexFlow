@@ -15,7 +15,7 @@ import { runUpdateCheck } from "./verification";
 type UpdateHost = {
   mainWindow: () => BrowserWindow | null;
   isAppWindow: (win: BrowserWindow) => boolean;
-  activeSessions: () => number; forceQuit: () => boolean;
+  activeSessions: () => number; forceQuit: () => boolean | Promise<boolean>;
   args: () => string[]; locale: () => string;
 };
 
@@ -239,7 +239,7 @@ export function registerUpdateIPC(host: UpdateHost): { sessionEnd: () => void; m
         if (quitting || sessionEnding) throw new UpdateFailure("busy");
         writeJson(reserve, { ...identity, taskId: ready.taskId });
         restart = ready;
-        if (!host.forceQuit()) {
+        if (!await host.forceQuit()) {
           restart = undefined;
           disk.rmSync(reserve, { force: true });
           throw new UpdateFailure("busy");

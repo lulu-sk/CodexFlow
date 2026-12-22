@@ -148,7 +148,14 @@ import { resolveGeminiExternalEditorShortcut } from "./gemini/version";
 import { getGeminiQuotaSnapshotAsync } from "./gemini/usage";
 import storage from "./storage";
 import { registerNotificationIPC, unregisterNotificationIPC } from "./notifications";
-import { applyInstanceProfile, normalizeProfileId, resolveProfileUserDataDir } from "./instance";
+import { loginItems } from "./loginItems";
+import { createTray } from "./tray";
+import { recordingTray, closePlan, recordingStep } from "./trayRecording";
+import { trayLabels } from "./trayLabels";
+import { mergeCapture } from "./captureSettings";
+import { traySettings, type TrayHistoryScope, type QuitOptions, type QuitChoice, type TrayTask } from "./trayState";
+import { readTasks, taskCounts } from "./trayTasks";
+import { parseProfileFromArgv, applyInstanceProfile, normalizeProfileId, resolveProfileUserDataDir } from "./instance";
 import { getBaseUserDataDir, getFeatureFlags, updateFeatureFlags } from "./featureFlags";
 import { readDebugConfig, getDebugConfig, onDebugChanged, watchDebugConfig, updateDebugConfig, resetDebugConfig, unwatchDebugConfig } from "./debugConfig";
 import { getGitDirInfoBatchAsync, invalidateGitDirInfoCache } from "./git/status";
@@ -330,8 +337,10 @@ const CODEXFLOW_APP_BOOT_ID = randomUUID();
 let mainWindow: BrowserWindow | null = null;
 let DIAG = false;
 let quitConfirmed = false;
+let systemEnding = false;
+let hiddenToTray = false, pendingManualOpen = false;
+let systemTray: ReturnType<typeof createTray> | undefined;
 let updateLifecycle: ReturnType<typeof registerUpdateIPC> | undefined;
-let quitConfirming = false;
 let gpuFallbackActive = false;
 
 type SettingsMaintenanceRequest = {
@@ -997,14 +1006,28 @@ if (process.env.CF_LINK?.slice(64).includes("cf-")) {
   delete process.env.CFCTL;
 }
 /** 在发送时定位当前持有页面，不保留已关闭的窗口对象。 */
-function terminalWindow(tab: string) {
+function terminalWindow(tab: string, turn?: number) {
   const id = ownership.owner(tab);
-  return BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents.id === id) || mainWindow;
+  const win = BrowserWindow.getAllWindows().find(win => !win.isDestroyed() && win.webContents.id === id);
+  const row = win && ownership.tasks().find(task => task.tab === tab);
+  if (!win || !row || turn !== undefined && row.turn !== turn) return null;
+  return win;
+}
+/** 过期通知不得落到当前选中的另一个标签。 */
+function notificationWindow(tab: string, turn?: number) {
+  const win = terminalWindow(tab, turn);
+  if (!win) {
+    systemTray?.refreshRecent();
+    trayError(trayLabels(i18n.getCurrentLocale()).expired);
+  }
+  return win;
 }
 const ownership = new SessionOwnership((owner, message) => {
   const win = BrowserWindow.getAllWindows().find(w => !w.isDestroyed() && w.webContents.id === owner);
   safeWindowSend(win, "notifications:externalAgentComplete", message);
-});
+}, () => {
+  if (!quitConfirmed) refreshTaskCounts?.(aggregateTasks());
+}, (id, previous, next) => aiBridge.replaceTurn(id, previous, next));
 sessionEvents.ownership = ownership;
 sessionEvents.indexed = item => {
   const owners = ownership.historyOwners(item);
@@ -1359,33 +1382,100 @@ async function applyMergedGitRepoRootsAsync(): Promise<{ opened: number; closed:
 /**
  * 当仍有终端会话未关闭时，弹出确认框；返回用户是否选择“退出”。
  */
-async function confirmQuitWithActiveTerminals(win: BrowserWindow | null, count: number): Promise<boolean> {
-  try {
-    // 优先使用渲染进程自定义弹窗（保持 UI 风格一致）
-    const rendererRes = await requestQuitConfirmFromRenderer(win, count, { timeoutMs: 6_000 });
-    if (rendererRes !== null) return rendererRes;
-
-    // 回退：原生对话框（渲染进程不可用时）
-    try { perfLogger.logAlways(`[quitConfirm] fallback native count=${count} win=${win && !win.isDestroyed() ? 1 : 0}`); } catch {}
-    const L = getQuitConfirmDialogTextForLocale(i18n.getCurrentLocale?.(), count);
-    const options: Electron.MessageBoxOptions = {
-      type: "warning",
-      title: L.title,
-      message: L.message,
-      detail: L.detail,
-      buttons: [L.cancel, L.quit],
-      defaultId: 0,
-      cancelId: 0,
-      noLink: true,
-      normalizeAccessKeys: true,
-    };
-    const res = win && !win.isDestroyed() ? await dialog.showMessageBox(win, options) : await dialog.showMessageBox(options);
-    try { perfLogger.logAlways(`[quitConfirm] fallback native response=${res.response}`); } catch {}
-    return res.response === 1;
-  } catch {
-    // 无法确认时保留正在运行的会话。
-    return false;
+async function confirmQuitWithActiveTerminals(win: BrowserWindow | null, count: number, options: QuitOptions): Promise<QuitChoice> {
+  const cancel: QuitChoice = { action: "cancel", remember: false };
+  if (win && !win.isDestroyed()) activateWindowPreservingState(win);
+  // 分离窗口依次落盘，避免同时改写共用的草稿快照。只有主窗口弹确认框。
+  for (const peer of BrowserWindow.getAllWindows()) {
+    if (peer.isDestroyed() || appWindowMetaByWindow.get(peer)?.windowMode !== "detached-tab") continue;
+    const result = await requestQuitConfirmFromRenderer(peer, 0, { timeoutMs: 1500, options: { ...options, flushOnly: true } });
+    if (!result?.draftSaved) options.draftFailed = true;
+    if (systemEnding) return cancel;
   }
+  const choice = await requestQuitConfirmFromRenderer(win, count, { timeoutMs: 6000, options });
+  if (choice) return choice;
+  if (systemEnding) return cancel;
+  const locale = i18n.getCurrentLocale();
+  const l = getQuitConfirmDialogTextForLocale(locale, count), labels = trayLabels(locale);
+  const recording = options.phase === "recording" || options.phase === "paused";
+  const box: Electron.MessageBoxOptions = {
+    type: "warning", title: l.title, message: count ? l.message : labels.saveBeforeQuit,
+    detail: [count && labels.draftFailed, count && recording && labels.saveBeforeQuit].filter(Boolean).join("\n"),
+    buttons: [l.cancel, ...(options.canHide ? [labels.hide] : []), labels.quit],
+    checkboxLabel: options.ask ? labels.remember : undefined, defaultId: 0, cancelId: 0, noLink: true,
+  };
+  const result = win && !win.isDestroyed() ? await dialog.showMessageBox(win, box) : await dialog.showMessageBox(box);
+  if (!result.response) return cancel;
+  return { action: options.canHide && result.response === 1 ? "hide" : "quit", remember: !!result.checkboxChecked };
+}
+
+/** 仅恢复主窗口，分离窗口和贴图保持原状。 */
+function openMainWindow() {
+  hiddenToTray = false;
+  if (mainWindow && !mainWindow.isDestroyed()) activateWindowPreservingState(mainWindow);
+}
+/** 错误在主窗口内提示。页面正在加载或无响应时先排队，恢复后补发。 */
+function trayError(message: string) {
+  openMainWindow();
+  pendingCommands.push({ action: "notice", message });
+  deliverProject();
+}
+/** 所有正常退出先锁定决议，保存成功后再让 before-quit 做清理。 */
+async function requestInstanceQuit(source: QuitOptions["source"]) {
+  const phase = recordingTray.current?.phase() ?? "idle";
+  if (systemEnding || quitConfirmed || isRendererRecoveryRecreateInFlight()) return false;
+  const cfg = settings.getSettings(), prefs = traySettings(cfg);
+  const count = ptyManager.getActiveSessionCount();
+  const plan = closePlan(source, prefs.closeAction, count, phase, recordingTray.mode);
+  if (plan === "ignore") return false;
+  recordingTray.beginExit();
+  try {
+    const l = trayLabels(i18n.getCurrentLocale());
+    if (source === "close" && prefs.closeAction === "hide" && !systemTray?.available()) {
+      // 此次关窗只恢复安全默认值，不能把用户的收起操作变成退出。
+      const saved = settings.updateSettings({ closeAction: "ask" });
+      applyTraySettings(saved);
+      trayError(saved.closeAction === "ask" ? l.unavailable : l.settingsFailed);
+      return false;
+    }
+    const ask = source === "close" && prefs.closeAction === "ask";
+    const choice: QuitChoice = plan === "confirm" ? await confirmQuitWithActiveTerminals(mainWindow, count,
+      { phase, source, ask, canHide: ask && !!systemTray?.available() }) : { action: plan, remember: false };
+    const decision = recordingStep(recordingTray.current?.phase() ?? "idle", choice.action === "quit" ? "accept" : choice.action === "hide" ? "minimize" : "cancel", recordingTray.mode);
+    if (decision === "abort" || decision === "ignore" || systemEnding) return false;
+    if (decision === "hide") {
+      if (!systemTray?.available() || !mainWindow) { trayError(l.unavailable); return false; }
+      if (choice.remember && !saveTrayChoice("hide")) return false;
+      hiddenToTray = true;
+      mainWindow.hide();
+      if (!prefs.trayHintShown && cfg.notifications?.system !== false) {
+        recordingTray.icon?.displayBalloon({ title: "CodexFlow", content: l.hint, noSound: cfg.notifications?.sound === false });
+        settings.updateSettings({ trayHintShown: true });
+      }
+      return false;
+    }
+    if (!await recordingTray.saveForExit()) {
+      if (!systemEnding) trayError(l.saveFailed);
+      return false;
+    }
+    if (systemEnding || isRendererRecoveryRecreateInFlight()) return false;
+    if (choice.remember && !saveTrayChoice("quit")) return false;
+    quitConfirmed = true;
+    app.quit();
+    return true;
+  } catch {
+    quitConfirmed = false;
+    if (!systemEnding) trayError(trayLabels(i18n.getCurrentLocale()).saveFailed);
+    return false;
+  } finally { recordingTray.endExit(); }
+}
+/** 记住选择必须以落盘结果为准。 */
+function saveTrayChoice(action: "quit" | "hide") {
+  const saved = settings.updateSettings({ closeAction: action });
+  applyTraySettings(saved);
+  if (saved.closeAction === action) return true;
+  trayError(trayLabels(i18n.getCurrentLocale()).settingsFailed);
+  return false;
 }
 
 /**
@@ -2162,6 +2252,7 @@ function ensureWindowInView(win: BrowserWindow): void {
  * 强制显示并聚焦窗口：处理 Windows “从快捷方式以最小化启动”或“未抢到前台”的情况。
  */
 function forceShowWindow(win: BrowserWindow, reason: string): void {
+  if (win === mainWindow && hiddenToTray && systemTray?.available()) return;
   try {
     const activation = activateWindowPreservingState(win);
     try { perfLogger.log(`[WIN] forceShow reason=${reason} minimized=${activation.wasMinimized ? 1 : 0} visible=${activation.wasVisible ? 1 : 0} fullscreen=${activation.wasFullScreen ? 1 : 0}`); } catch {}
@@ -2307,7 +2398,7 @@ function recreateWindowForRecovery(win: BrowserWindow, reason: string): void {
     try { win.removeAllListeners("close"); } catch {}
     try { win.removeAllListeners("closed"); } catch {}
     try { win.destroy(); } catch {}
-    if (mainWindow === win) mainWindow = null;
+    if (mainWindow === win) { mainWindow = null; }
     createWindow({ restoreBounds, startMaximized, startFullScreen, recoveryReason: reason, windowId, windowMode });
   } catch (e) {
     logWhiteScreenDiagnostic(`[RECOVERY] recreate failed reason=${reason} err=${String(e)}`);
@@ -2357,6 +2448,7 @@ function installMainWindowSelfHealHooks(win: BrowserWindow): void {
     wc.on("responsive", () => {
       logWhiteScreenDiagnostic("[WC] responsive");
       clearWindowUnresponsiveTimer(win);
+      if (win === mainWindow) deliverProject();
     });
     win.on("closed", () => {
       clearRendererRecoveryState(win);
@@ -2580,29 +2672,13 @@ function focusTabFromProtocol(rawUrl?: string | null) {
     if (intent !== 'focus-tab') return;
     const tabId = parsed.searchParams.get('tabId') ?? parsed.searchParams.get('tab') ?? parsed.searchParams.get('id');
     if (!tabId) return;
-    const handleWindow = (target: BrowserWindow) => {
-      const activation = activateWindowPreservingState(target);
-      const wc = target.webContents;
-      const dispatch = () => {
-        try { perfLogger.log(`[notifications] protocol focus tabId=${tabId} minimized=${activation.wasMinimized ? 1 : 0} visible=${activation.wasVisible ? 1 : 0} fullscreen=${activation.wasFullScreen ? 1 : 0}`); } catch {}
-        try { wc.send('notifications:focus-tab', { tabId }); } catch {}
-      };
-      if (wc.isDestroyed()) return;
-      if (wc.isLoading()) wc.once('did-finish-load', dispatch);
-      else dispatch();
-    };
-    if (mainWindow) {
-      handleWindow(terminalWindow(tabId) || mainWindow);
-      return;
-    }
-    app.once('browser-window-created', (_event, win) => {
-      if (!win) return;
-      const deliver = () => handleWindow(win);
-      const wc = win.webContents;
-      if (!wc || wc.isDestroyed()) return;
-      if (wc.isLoading()) wc.once('did-finish-load', deliver);
-      else deliver();
-    });
+    const profile = parsed.searchParams.get("profile");
+    if (profile && profile !== instanceProfile.profileId) return;
+    const turn = parsed.searchParams.get("turn");
+    const win = notificationWindow(tabId, turn === null ? undefined : Number(turn));
+    if (!win) return;
+    activateWindowPreservingState(win);
+    safeWindowSend(win, "notifications:focus-tab", { tabId });
   } catch (error) {
     try { perfLogger.log(`[notifications] protocol focus failed: ${String(error)}`); } catch {}
   }
@@ -2622,7 +2698,8 @@ function createWindow(options?: CreateWindowOptions): void {
   const windowMode: AppWindowMode = options?.windowMode === "detached-tab" ? "detached-tab" : "main";
   const isMainAppWindow = windowMode === "main" || windowId === MAIN_APP_WINDOW_ID;
   const useNativeWindowFrame = isMainAppWindow;
-  const deferShowUntilReady = !isMainAppWindow;
+  const silent = isMainAppWindow && hiddenToTray && systemTray?.available();
+  const deferShowUntilReady = !isMainAppWindow || !!silent;
   try { perfLogger.log(`[WIN] create pid=${process.pid} userData=${app.getPath('userData')}${restoreTag}`); } catch {}
 
   const win = new BrowserWindow({
@@ -2658,9 +2735,29 @@ function createWindow(options?: CreateWindowOptions): void {
   win.webContents.once("destroyed", () => ownership.releaseWindow(pageId));
   if (isMainAppWindow) {
     mainWindow = win;
-    win.on("session-end", () => updateLifecycle?.sessionEnd());
+    win.on("show", () => { hiddenToTray = false; });
+    win.on("query-session-end", () => {
+      // 其他应用可能取消关机，只有 session-end 才能永久放行退出。
+      recordingTray.system("query");
+    });
+    win.on("session-end", () => { systemEnding = quitConfirmed = recordingTray.system("end"); updateLifecycle?.sessionEnd(); });
     win.webContents.once("did-finish-load", () => updateLifecycle?.mainLoaded());
   }
+  const page = win.webContents;
+  /** 重载后需重新收到监听就绪和当前页面的标签摘要。 */
+  function resetTrayPage() {
+    ownership.releaseWindow(pageId);
+    trayPages.delete(page);
+    staleTasks.add(page);
+  }
+  page.on("did-start-navigation", event => {
+    if (event.isMainFrame && !event.isSameDocument) resetTrayPage();
+  });
+  page.on("render-process-gone", resetTrayPage);
+  page.on("did-stop-loading", () => {
+    if (isMainAppWindow) deliverProject();
+    flushTrayFocus();
+  });
   installWindowInputFocusRecovery(win);
   try {
     win.on("maximize", () => sendWindowStateChanged(win));
@@ -2670,8 +2767,8 @@ function createWindow(options?: CreateWindowOptions): void {
   } catch {}
 
   try {
-    if (options?.startMaximized) win.maximize();
-    if (options?.startFullScreen) win.setFullScreen(true);
+    if (!silent && options?.startMaximized) win.maximize();
+    if (!silent && options?.startFullScreen) win.setFullScreen(true);
   } catch {}
 
   win.webContents.on('devtools-opened', () => {
@@ -2736,7 +2833,7 @@ function createWindow(options?: CreateWindowOptions): void {
   }
   try {
     const cfg = getDebugConfig();
-    if (isMainAppWindow && (!!devUrl || cfg?.global?.openDevtools))
+    if (isMainAppWindow && !silent && (!!devUrl || cfg?.global?.openDevtools))
       win.webContents.openDevTools({ mode: 'detach' });
   } catch {}
 
@@ -2776,22 +2873,9 @@ function createWindow(options?: CreateWindowOptions): void {
         logWhiteScreenDiagnostic("[RECOVERY] skip close quit confirm during window recreate");
         return;
       }
-      if (quitConfirmed) return;
-      const count = ptyManager.getActiveSessionCount();
-      if (count <= 0) return;
+      if (quitConfirmed || systemEnding) return;
       event.preventDefault();
-      if (quitConfirming) return;
-      quitConfirming = true;
-      void (async () => {
-        try {
-          const ok = await confirmQuitWithActiveTerminals(win, count);
-          if (!ok) return;
-          quitConfirmed = true;
-          try { app.quit(); } catch {}
-        } finally {
-          quitConfirming = false;
-        }
-      })();
+      void requestInstanceQuit("close");
     } catch {}
   });
 
@@ -3033,7 +3117,139 @@ function installGpuProcessRecoveryHooks(userDataDir: string): void {
 const startupOptionsTestMode = !app.isPackaged && process.env.CODEXFLOW_STARTUP_OPTIONS_TEST === '1';
 const isolatedStartup = startupOptionsTestMode || !!startupUpdate.previewFile;
 const instanceProfile = applyInstanceProfile();
-const gotLock = app.requestSingleInstanceLock({ profileId: instanceProfile.profileId } as any);
+const loginSupported = app.isPackaged && process.platform === "win32" && !isolatedStartup;
+const syncLogin = loginItems(instanceProfile.profileId, loginSupported);
+let refreshTaskCounts: ((counts: ReturnType<typeof taskCounts>) => void) | undefined;
+/** 标签迁移或重载期间没有持有页面，仍按存活终端统计。 */
+function aggregateTasks() {
+  const tasks = ownership.tasks();
+  systemTray?.tasks(tasks);
+  return taskCounts(tasks);
+}
+/** 主框架以外的页面不参与任务计数。 */
+function reportTasks(event: Electron.IpcMainEvent, value: unknown, refresh: (counts: ReturnType<typeof taskCounts>) => void) {
+  const page = event.sender;
+  if (page.isDestroyed() || !isAppWindowRequest(event) || !Array.isArray(value)) return null;
+  refreshTaskCounts = refresh;
+  const rows = readTasks(value, tab => ownership.owner(tab) === page.id);
+  ownership.rememberTray(page.id, rows);
+  staleTasks.delete(page);
+  flushTrayFocus();
+  if (page === mainWindow?.webContents) deliverProject();
+  return aggregateTasks();
+}
+/** 应用持久化结果并同步所有应用窗口，不向截图页面泄露设置。 */
+function applyTraySettings(cfg: AppSettings) {
+  const prefs = traySettings(cfg);
+  if (!prefs.trayEnabled && hiddenToTray) openMainWindow();
+  const changed = recordingTray.disabled !== prefs.shortcutsDisabled;
+  systemTray?.configure(prefs, cfg.capture?.shortcuts);
+  recordingTray.disabled = prefs.shortcutsDisabled;
+  if (changed && mainWindow) {
+    const focused = BrowserWindow.getFocusedWindow();
+    bindCapture(focused && appWindowMetaByWindow.has(focused) ? focused : mainWindow);
+  }
+  for (const win of BrowserWindow.getAllWindows()) if (appWindowMetaByWindow.has(win)) safeWindowSend(win, "tray:settings", { ...prefs, capture: cfg.capture });
+}
+/** 只在正常实例拿锁后接入原生托盘。 */
+function setupTray() {
+  const cfg = settings.getSettings();
+  recordingTray.disabled = !!cfg.shortcutsDisabled;
+  if (process.platform !== "win32") return;
+  systemTray = createTray({
+    icon: resolveAppIcon() || "", profile: instanceProfile.profileId !== "default" || getFeatureFlags().multiInstanceEnabled ? instanceProfile.profileId : "",
+    locale: i18n.getCurrentLocale(), open: openMainWindow, quit: () => void requestInstanceQuit("quit"), error: trayError,
+    toggle() {
+      const shortcutsDisabled = !settings.getSettings().shortcutsDisabled;
+      const saved = settings.updateSettings({ shortcutsDisabled });
+      applyTraySettings(saved);
+      if (saved.shortcutsDisabled !== shortcutsDisabled) trayError(trayLabels(i18n.getCurrentLocale()).settingsFailed);
+    },
+    focus(row) {
+      if (!terminalWindow(row.tab, row.turn)) return false;
+      pendingFocus = row;
+      flushTrayFocus();
+      return true;
+    },
+    command(command) {
+      if (command.action === "settings" || command.action === "history") openMainWindow();
+      pendingCommands.push(command);
+      deliverProject();
+    },
+    history: () => getIndexedSummaries(),
+    async titles() {
+      const titles = await historyCustomTitles.read();
+      return item => titles.get(historyCustomTitleKey(item)) || item.title;
+    },
+  });
+  sessionEvents.historyChanged = systemTray.refreshRecent;
+  i18n.onLocaleChanged(systemTray.locale);
+  applyTraySettings(cfg);
+  hiddenToTray = !pendingProject && !pendingManualOpen && loginStart && !!cfg.launchAtLogin && !!cfg.hideOnLogin && systemTray.available();
+}
+ipcMain.on("app.revealCaptureError", event => {
+  if (!isAppWindowRequest(event)) return;
+  const target = BrowserWindow.fromWebContents(event.sender);
+  if (target && (!target.isVisible() || target.isMinimized())) activateWindowPreservingState(target);
+});
+ipcMain.on("tray.historyScope", (event, args: TrayHistoryScope) => {
+  if (event.sender !== mainWindow?.webContents || event.senderFrame !== event.sender.mainFrame || !systemTray) return;
+  try {
+    if (!args || !["current_project", "project_group", "all_sessions"].includes(args.scope ?? "")
+      || typeof args.favoritesOnly !== "boolean" || ![args.projectWinPath, args.projectWslPath].every(p => p == null || typeof p === "string")
+      || ![args.groupProjectWinPaths, args.groupProjectWslPaths].every(paths => Array.isArray(paths) && paths.every(p => typeof p === "string"))) return;
+    systemTray.historyScope(historyVisibility(args)?.belongsToScope);
+  } catch { systemTray.historyScope(); }
+});
+ipcMain.on("app.reportReducedMotion", (event, value) => {
+  if (event.sender === mainWindow?.webContents && event.senderFrame === event.sender.mainFrame && typeof value === "boolean") systemTray?.motion(value);
+});
+ipcMain.handle("settings.loginStatus", async event => {
+  if (!isAppWindowRequest(event)) throw Error("forbidden");
+  return { supported: loginSupported, status: await syncLogin(undefined, settings.getSettings().loginPath) };
+});
+/** 只转发显式指定的项目目录，不从外部参数执行终端命令。 */
+function projectArgument(argv: readonly string[]) {
+  const index = argv.indexOf("--project");
+  const value = index >= 0 ? argv[index + 1] : argv.find(v => v.startsWith("--project="))?.slice(10);
+  return value && path.isAbsolute(value) ? path.normalize(value) : undefined;
+}
+let pendingProject = projectArgument(process.argv);
+const pendingCommands: import("./trayState").TrayCommand[] = [];
+const trayPages = new WeakSet<Electron.WebContents>();
+const staleTasks = new WeakSet<Electron.WebContents>();
+let pendingFocus: TrayTask | undefined;
+/** 重载期间只保留最后一次定位，发送前重新核验当前窗口与轮次。 */
+function flushTrayFocus() {
+  if (!pendingFocus) return;
+  const { tab, turn } = pendingFocus;
+  const win = terminalWindow(tab, turn);
+  const page = win?.webContents;
+  if (page && (!trayPages.has(page) || staleTasks.has(page) || page.isLoading() || page.isCrashed())) return;
+  pendingFocus = undefined;
+  if (win) {
+    activateWindowPreservingState(win);
+    if (safeWindowSend(win, "notifications:focus-tab", { tabId: tab })) return;
+  }
+  systemTray?.refreshRecent();
+  trayError(trayLabels(i18n.getCurrentLocale()).expired);
+}
+ipcMain.on("tray.ready", event => {
+  if (!isAppWindowRequest(event)) return;
+  trayPages.add(event.sender);
+  if (event.sender === mainWindow?.webContents) deliverProject();
+  flushTrayFocus();
+});
+/** 页面装载期间收到的打开请求在主窗注册监听后依次送达。 */
+function deliverProject() {
+  if (!mainWindow || mainWindow.isDestroyed() || !trayPages.has(mainWindow.webContents) || isRendererRecoveryClosingWindow(mainWindow) || mainWindow.webContents.isLoading() || mainWindow.webContents.isCrashed()
+    || rendererRecoveryStateByWindow.get(mainWindow)?.unresponsiveTimer) return;
+  if (pendingProject && safeWindowSend(mainWindow, "tray:command", { action: "project", path: pendingProject })) pendingProject = undefined;
+  while (pendingCommands.length && safeWindowSend(mainWindow, "tray:command", pendingCommands[0])) pendingCommands.shift();
+}
+const loginStart = process.argv.includes("--login-start");
+const ignoredLogin = loginStart && normalizeProfileId(parseProfileFromArgv(process.argv)) !== instanceProfile.profileId;
+const gotLock = !ignoredLogin && app.requestSingleInstanceLock({ profileId: instanceProfile.profileId } as any);
 try { perfLogger.log(`[INSTANCE] pid=${process.pid} profile=${instanceProfile.profileId} userData=${instanceProfile.userDataDir} gotLock=${gotLock ? 1 : 0}`); } catch {}
 if (!gotLock) {
   // 锁获取失败：必须尽快退出
@@ -3056,12 +3272,7 @@ if (!gotLock) {
     activeSessions: () => ptyManager.getActiveSessionCount(),
     args: () => ["--profile", instanceProfile.profileId, "--user-data-dir", instanceProfile.userDataDir],
     locale: () => i18n.getCurrentLocale() || app.getLocale() || "en",
-    forceQuit: () => {
-      if (quitConfirming || isRendererRecoveryRecreateInFlight()) return false;
-      quitConfirmed = true;
-      app.quit();
-      return true;
-    },
+    forceQuit: () => requestInstanceQuit("update"),
   });
   // 启动早期应用 GPU 回退策略（必须在 app.ready 前执行）
   try { applyGpuFallbackIfArmed(instanceProfile.userDataDir); } catch {}
@@ -3074,6 +3285,7 @@ if (!gotLock) {
    * - 否则聚焦现有窗口（保持单实例体验）
    */
   async function handleSecondInstance(argv: readonly string[], workingDirectory?: string): Promise<void> {
+    if (argv.includes("--login-start")) return;
     const url = extractProtocolUrl(argv as any);
     if (url) {
       focusTabFromProtocol(url);
@@ -3119,9 +3331,10 @@ if (!gotLock) {
         }
       }
     } catch {}
-    if (mainWindow) {
-      activateWindowPreservingState(mainWindow);
-    }
+    pendingProject = projectArgument(argv) ?? pendingProject;
+    deliverProject();
+    if (!mainWindow) pendingManualOpen = true;
+    openMainWindow();
   }
 
   app.on("second-instance", (_event, argv, workingDirectory) => {
@@ -3181,7 +3394,15 @@ if (!gotLock) {
     // 构建应用菜单（包含 Toggle Developer Tools）
     try { setupAppMenu(); } catch {}
     // 尽早预读持久化历史摘要；不等待结果，避免延迟窗口创建。
-    void ensureHistoryIndexLoaded().catch(() => undefined);
+    const startup = settings.getSettings();
+    if (loginSupported && startup.launchAtLogin) {
+      const status = await syncLogin(true, startup.loginPath);
+      if (status === "loginOn" || status === "loginDisabled") settings.updateSettings({ loginPath: process.execPath });
+    }
+    try { setupTray(); } catch { hiddenToTray = false; trayError(trayLabels(i18n.getCurrentLocale()).unavailable); }
+    void ensureHistoryIndexLoaded().then(() => systemTray?.refreshRecent()).catch(() => undefined);
+    const appUserModelId = isolatedStartup ? undefined : setupWindowsNotifications();
+    try { registerNotificationIPC(() => mainWindow, { tasks: reportTasks, terminalWindow: notificationWindow, appUserModelId, protocolScheme: PROTOCOL_SCHEME, profileId: instanceProfile.profileId }); } catch {}
     try { createWindow(); } catch (e) { if (DIAG) { try { perfLogger.log(`[BOOT] createWindow error: ${String(e)}`); } catch {} } }
     void resumeHistoryDeleteCleanup();
     focusTabFromProtocol(extractProtocolUrl(process.argv));
@@ -3207,8 +3428,7 @@ if (!gotLock) {
       // 统一配置/更新全局代理（支持 Codex、fetch 等所有 undici 请求）
       try { await configureOrUpdateProxy(); } catch {}
       try { perfLogger.log(`[BOOT] proxy ready`); } catch {}
-      const appUserModelId = setupWindowsNotifications();
-      try { registerNotificationIPC(() => mainWindow, { terminalWindow, appUserModelId, protocolScheme: PROTOCOL_SCHEME, profileId: instanceProfile.profileId }); } catch {}
+
       // 通知读取不依赖脚本安装和其它引擎初始化，先并发启动以接收已有会话的完成事件。
       void Promise.allSettled([
         startCodexNotificationBridge(() => mainWindow),
@@ -3266,27 +3486,12 @@ if (!gotLock) {
         event.preventDefault();
         return;
       }
-      if (!quitConfirmed) {
-        const count = ptyManager.getActiveSessionCount();
-        if (count > 0) {
-          event.preventDefault();
-          if (quitConfirming) return;
-          quitConfirming = true;
-          const win = mainWindow;
-          void (async () => {
-            try {
-              const ok = await confirmQuitWithActiveTerminals(win, count);
-              if (!ok) return;
-              quitConfirmed = true;
-              try { app.quit(); } catch {}
-            } finally {
-              quitConfirming = false;
-            }
-          })();
-          return;
-        }
+      if (!quitConfirmed && !systemEnding) {
+        event.preventDefault();
+        void requestInstanceQuit("quit");
+        return;
       }
-    } catch {}
+    } catch { event.preventDefault(); return; }
     stopSettingsMaintenance();
     disposeAllPtys();
     disposeCodexBridges();
@@ -3300,6 +3505,7 @@ if (!gotLock) {
   });
 
   app.on('will-quit', () => {
+    systemTray?.destroy(true);
     stopSettingsMaintenance();
     try { stopCodexNotificationBridge(); } catch {}
     try { stopClaudeNotificationBridge(); } catch {}
@@ -3423,7 +3629,7 @@ function setupAppMenu() {
 }
 
 /** 安装和提权只接受本应用窗口的主框架请求。 */
-function isAppWindowRequest(event: Electron.IpcMainInvokeEvent): boolean {
+function isAppWindowRequest(event: Electron.IpcMainInvokeEvent | Electron.IpcMainEvent): boolean {
   const win = BrowserWindow.fromWebContents(event.sender);
   return !!win && appWindowMetaByWindow.has(win) && event.senderFrame === event.sender.mainFrame;
 }
@@ -5099,12 +5305,141 @@ ipcMain.handle("history.setBodySearchEnabled", async (event, enabled: unknown) =
   return { ok: true };
 });
 
-ipcMain.handle('history.list', async (_e, args: {
-  scope?: 'current_project' | 'project_group' | 'all_sessions';
-  projectWslPath?: string;
-  projectWinPath?: string;
-  groupProjectWslPaths?: string[];
-  groupProjectWinPaths?: string[];
+/** 列表与托盘共用同一套项目归属、Gemini 哈希及收藏过滤。 */
+function historyVisibility(args: TrayHistoryScope) {
+  const scope = args?.scope === 'project_group' || args?.scope === 'all_sessions' ? args.scope : 'current_project';
+  // 尝试优先使用索引器（不阻塞 UI）
+  const canon = (p?: string): string => {
+    if (!p) return '';
+    try {
+      let s = String(p).replace(/\\\\+/g, '\\').replace(/^"|"$/g, '');
+      if (/^\\\\wsl\.localhost\\/i.test(s)) {
+        // UNC -> WSL
+        const info = require('./wsl').uncToWsl(s);
+        if (info) return info.wslPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+      }
+      const m = s.match(/^([a-zA-Z]):\\(.*)$/);
+      if (m) return (`/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`).replace(/\/+$/, '').toLowerCase();
+      return normalizeDirKeyScopeValue(s);
+    } catch { return String(p || '').toLowerCase(); }
+  };
+  /**
+   * 中文说明：将当前项目 / 项目组请求参数归一化为一组唯一项目路径对。
+   */
+  const buildProjectPairs = (): Array<{ wslPath?: string; winPath?: string }> => {
+    if (scope === 'all_sessions') return [];
+    const fromGroupWsl = Array.isArray(args?.groupProjectWslPaths) ? args.groupProjectWslPaths : [];
+    const fromGroupWin = Array.isArray(args?.groupProjectWinPaths) ? args.groupProjectWinPaths : [];
+    const rawPairs: Array<{ wslPath?: string; winPath?: string }> = [];
+    if (scope === 'project_group' && (fromGroupWsl.length > 0 || fromGroupWin.length > 0)) {
+      const total = Math.max(fromGroupWsl.length, fromGroupWin.length);
+      for (let i = 0; i < total; i++) {
+        rawPairs.push({
+          wslPath: String(fromGroupWsl[i] || '').trim() || undefined,
+          winPath: String(fromGroupWin[i] || '').trim() || undefined,
+        });
+      }
+    } else {
+      rawPairs.push({
+        wslPath: String(args?.projectWslPath || '').trim() || undefined,
+        winPath: String(args?.projectWinPath || '').trim() || undefined,
+      });
+    }
+    const seen = new Set<string>();
+    const pairs: Array<{ wslPath?: string; winPath?: string }> = [];
+    for (const pair of rawPairs) {
+      const key = [canon(pair.wslPath), canon(pair.winPath)].filter(Boolean).join('|');
+      if (!key || seen.has(key)) continue;
+      seen.add(key);
+      pairs.push(pair);
+    }
+    return pairs;
+  };
+  const projectPairs = buildProjectPairs();
+  const needles = Array.from(new Set(projectPairs.flatMap((pair) => [canon(pair.wslPath), canon(pair.winPath)].filter(Boolean))));
+  const allProjectNeedles = Array.from(new Set([
+    ...needles,
+    ...projects.listProjectsFromStore().flatMap((project) => [canon(project?.wslPath), canon(project?.winPath)].filter(Boolean)),
+  ]));
+  if (scope !== 'all_sessions' && projectPairs.length === 0) return null;
+
+  /**
+   * 兼容 Gemini 的 projectHash：部分会话缺失 cwd 时，需用项目路径反推 hash 来做归属过滤。
+   */
+  const geminiHashNeedles = new Set<string>();
+  /**
+   * 从 Windows 盘符路径推导 WSL 的 /mnt/<drive>/...（仅规则转换）。
+   */
+  const deriveWslFromWinPath = (p?: string): string => {
+    try {
+      const s = String(p || '').trim();
+      if (!s) return '';
+      const m = s.match(/^([a-zA-Z]):\\(.*)$/);
+      if (!m) return '';
+      return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`;
+    } catch {
+      return '';
+    }
+  };
+  /**
+   * 从 WSL 的 /mnt/<drive>/... 推导 Windows 盘符路径（仅规则转换）。
+   */
+  const deriveWinFromWslMountPath = (p?: string): string => {
+    try {
+      const s = String(p || "").trim();
+      if (!s) return "";
+      const m = s.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
+      if (!m) return "";
+      return `${m[1].toUpperCase()}:\\${m[2].replace(/\//g, "\\")}`;
+    } catch {
+      return "";
+    }
+  };
+  /**
+   * 将项目路径加入 Gemini projectHash 候选集合（兼容分隔符/盘符大小写差异）。
+   */
+  const addGeminiHashCandidate = (p?: string) => {
+    try {
+      const raw = typeof p === "string" ? p.trim() : "";
+      if (!raw) return;
+      const hashes = deriveGeminiProjectHashCandidatesFromPath(raw);
+      for (const h of hashes) {
+        if (h) geminiHashNeedles.add(h);
+      }
+    } catch {}
+  };
+  for (const pair of projectPairs) {
+    addGeminiHashCandidate(pair.wslPath);
+    addGeminiHashCandidate(pair.winPath);
+    addGeminiHashCandidate(deriveWslFromWinPath(pair.winPath));
+    addGeminiHashCandidate(deriveWinFromWslMountPath(pair.wslPath));
+  }
+  /**
+   * 中文说明：判断单条历史摘要是否属于当前请求范围。
+   */
+  const historyScopeMatcher = createHistoryScopeMatcher({
+    scope,
+    currentProjectNeedles: needles,
+    allProjectNeedles,
+    geminiHashNeedles,
+    extractGeminiProjectHashFromPath,
+  });
+  // 仅看收藏时在分页前过滤，保证收藏不会因位于未加载的分页而缺失。
+  const favoriteMatcher = args?.favoritesOnly === true ? createHistoryFavoriteMatcher(listHistoryFavorites()) : null;
+  /** 在范围判断前匹配收藏，供索引与回退扫描共用分页前过滤规则。 */
+  const belongsToScope = (item: Pick<import("./history").HistorySummary, 'providerId' | 'dirKey' | 'projectHash' | 'filePath'> & { id?: string }): boolean => {
+    if (favoriteMatcher && !favoriteMatcher(item)) return false;
+    return historyScopeMatcher({
+      providerId: item.providerId,
+      dirKey: item.dirKey,
+      projectHash: item.projectHash,
+      filePath: item.filePath,
+    });
+  };
+  return { scope, needles, favoriteMatcher, belongsToScope };
+}
+
+ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
   limit?: number;
   offset?: number;
   after?: HistoryPageCursor;
@@ -5112,7 +5447,6 @@ ipcMain.handle('history.list', async (_e, args: {
   preferIndex?: boolean;
   historyRoot?: string;
   recoveryHint?: HistoryListRecoveryHint;
-  favoritesOnly?: boolean;
   query?: string;
   contentSearch?: boolean;
 }) => {
@@ -5121,113 +5455,9 @@ ipcMain.handle('history.list', async (_e, args: {
     // 首次列表请求只等待持久化摘要索引，不等待后台目录扫描。
     // 这样应用重开后可立即显示上次缓存，再由索引器增量修正。
     await ensureHistoryIndexLoaded();
-    const scope = args?.scope === 'project_group' || args?.scope === 'all_sessions' ? args.scope : 'current_project';
-    // 尝试优先使用索引器（不阻塞 UI）
-    const canon = (p?: string): string => {
-      if (!p) return '';
-      try {
-        let s = String(p).replace(/\\\\+/g, '\\').replace(/^"|"$/g, '');
-        if (/^\\\\wsl\.localhost\\/i.test(s)) {
-          // UNC -> WSL
-          const info = require('./wsl').uncToWsl(s);
-          if (info) return info.wslPath.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
-        }
-        const m = s.match(/^([a-zA-Z]):\\(.*)$/);
-        if (m) return (`/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`).replace(/\/+$/, '').toLowerCase();
-        return normalizeDirKeyScopeValue(s);
-      } catch { return String(p || '').toLowerCase(); }
-    };
-    /**
-     * 中文说明：将当前项目 / 项目组请求参数归一化为一组唯一项目路径对。
-     */
-    const buildProjectPairs = (): Array<{ wslPath?: string; winPath?: string }> => {
-      if (scope === 'all_sessions') return [];
-      const fromGroupWsl = Array.isArray(args?.groupProjectWslPaths) ? args.groupProjectWslPaths : [];
-      const fromGroupWin = Array.isArray(args?.groupProjectWinPaths) ? args.groupProjectWinPaths : [];
-      const rawPairs: Array<{ wslPath?: string; winPath?: string }> = [];
-      if (scope === 'project_group' && (fromGroupWsl.length > 0 || fromGroupWin.length > 0)) {
-        const total = Math.max(fromGroupWsl.length, fromGroupWin.length);
-        for (let i = 0; i < total; i++) {
-          rawPairs.push({
-            wslPath: String(fromGroupWsl[i] || '').trim() || undefined,
-            winPath: String(fromGroupWin[i] || '').trim() || undefined,
-          });
-        }
-      } else {
-        rawPairs.push({
-          wslPath: String(args?.projectWslPath || '').trim() || undefined,
-          winPath: String(args?.projectWinPath || '').trim() || undefined,
-        });
-      }
-      const seen = new Set<string>();
-      const pairs: Array<{ wslPath?: string; winPath?: string }> = [];
-      for (const pair of rawPairs) {
-        const key = [canon(pair.wslPath), canon(pair.winPath)].filter(Boolean).join('|');
-        if (!key || seen.has(key)) continue;
-        seen.add(key);
-        pairs.push(pair);
-      }
-      return pairs;
-    };
-    const projectPairs = buildProjectPairs();
-    const needles = Array.from(new Set(projectPairs.flatMap((pair) => [canon(pair.wslPath), canon(pair.winPath)].filter(Boolean))));
-    const allProjectNeedles = Array.from(new Set([
-      ...needles,
-      ...projects.listProjectsFromStore().flatMap((project) => [canon(project?.wslPath), canon(project?.winPath)].filter(Boolean)),
-    ]));
-    if (scope !== 'all_sessions' && projectPairs.length === 0) return { ok: true, sessions: [] };
-
-    /**
-     * 兼容 Gemini 的 projectHash：部分会话缺失 cwd 时，需用项目路径反推 hash 来做归属过滤。
-     */
-    const geminiHashNeedles = new Set<string>();
-    /**
-     * 从 Windows 盘符路径推导 WSL 的 /mnt/<drive>/...（仅规则转换）。
-     */
-    const deriveWslFromWinPath = (p?: string): string => {
-      try {
-        const s = String(p || '').trim();
-        if (!s) return '';
-        const m = s.match(/^([a-zA-Z]):\\(.*)$/);
-        if (!m) return '';
-        return `/mnt/${m[1].toLowerCase()}/${m[2].replace(/\\/g, '/')}`;
-      } catch {
-        return '';
-      }
-    };
-    /**
-     * 从 WSL 的 /mnt/<drive>/... 推导 Windows 盘符路径（仅规则转换）。
-     */
-    const deriveWinFromWslMountPath = (p?: string): string => {
-      try {
-        const s = String(p || "").trim();
-        if (!s) return "";
-        const m = s.match(/^\/mnt\/([a-zA-Z])\/(.*)$/);
-        if (!m) return "";
-        return `${m[1].toUpperCase()}:\\${m[2].replace(/\//g, "\\")}`;
-      } catch {
-        return "";
-      }
-    };
-    /**
-     * 将项目路径加入 Gemini projectHash 候选集合（兼容分隔符/盘符大小写差异）。
-     */
-    const addGeminiHashCandidate = (p?: string) => {
-      try {
-        const raw = typeof p === "string" ? p.trim() : "";
-        if (!raw) return;
-        const hashes = deriveGeminiProjectHashCandidatesFromPath(raw);
-        for (const h of hashes) {
-          if (h) geminiHashNeedles.add(h);
-        }
-      } catch {}
-    };
-    for (const pair of projectPairs) {
-      addGeminiHashCandidate(pair.wslPath);
-      addGeminiHashCandidate(pair.winPath);
-      addGeminiHashCandidate(deriveWslFromWinPath(pair.winPath));
-      addGeminiHashCandidate(deriveWinFromWslMountPath(pair.wslPath));
-    }
+    const visibility = historyVisibility(args);
+    if (!visibility) return { ok: true, sessions: [] };
+    const { scope, needles, favoriteMatcher, belongsToScope } = visibility;
     const prefRoot = typeof args.historyRoot === 'string' && args.historyRoot.trim().length > 0 ? args.historyRoot : settings.getSettings().historyRoot;
     const includeClaudeAgentHistory = settings.getSettings().claudeCode?.readAgentHistory === true;
     const requestedCursor = args.after;
@@ -5291,28 +5521,6 @@ ipcMain.handle('history.list', async (_e, args: {
       runtimeShell: item?.runtimeShell === 'windows' || item?.runtimeShell === 'wsl' || item?.runtimeShell === 'unknown' ? item.runtimeShell : undefined,
       codexRelationship: item?.codexRelationship,
     });
-    /**
-     * 中文说明：判断单条历史摘要是否属于当前请求范围。
-     */
-    const historyScopeMatcher = createHistoryScopeMatcher({
-      scope,
-      currentProjectNeedles: needles,
-      allProjectNeedles,
-      geminiHashNeedles,
-      extractGeminiProjectHashFromPath,
-    });
-    // 仅看收藏时在分页前过滤，保证收藏不会因位于未加载的分页而缺失。
-    const favoriteMatcher = args?.favoritesOnly === true ? createHistoryFavoriteMatcher(listHistoryFavorites()) : null;
-    /** 在范围判断前匹配收藏，供索引与回退扫描共用分页前过滤规则。 */
-    const belongsToScope = (item: Pick<FallbackHistorySummary, 'providerId' | 'dirKey' | 'projectHash' | 'filePath'> & { id?: string }): boolean => {
-      if (favoriteMatcher && !favoriteMatcher(item)) return false;
-      return historyScopeMatcher({
-        providerId: item.providerId,
-        dirKey: item.dirKey,
-        projectHash: item.projectHash,
-        filePath: item.filePath,
-      });
-    };
     /**
      * 按 Codex 会话编号和其它提供方的文件路径合并回退结果，分页前移除旧版本。
      */
@@ -5577,7 +5785,9 @@ ipcMain.handle("history.listCustomTitles", async () => {
 /** 仅更新当前实例自己的历史别名文件。 */
 ipcMain.handle("history.renameSession", async (_event, args: Parameters<typeof historyCustomTitles.rename>[0]) => {
   try {
-    return { ok: true, ...await historyCustomTitles.rename(args) };
+    const result = await historyCustomTitles.rename(args);
+    systemTray?.refreshRecent();
+    return { ok: true, ...result };
   } catch (error) {
     return { ok: false, error: String(error) };
   }
@@ -6329,7 +6539,8 @@ ipcMain.handle('history.trash', async (_e, args: { filePath?: string }) => {
 
 // (trimmed) removed unused history.roots/listSplit/debugInfo handlers
 
-registerCapture(win => appWindowMetaByWindow.has(win), settings);
+const bindCapture = registerCapture(win => appWindowMetaByWindow.has(win), settings,
+  () => recordingTray.disabled, keys => systemTray?.conflicts(keys));
 
 // Utils: clipboard + save-as
 ipcMain.handle('utils.copyText', async (_e, { text }: { text: string }) => {
@@ -8101,13 +8312,34 @@ ipcMain.handle('settings.update', async (_e, partial: any) => {
       const clone = { ...(partial as any) };
       if (Object.prototype.hasOwnProperty.call(clone, "experimental")) delete (clone as any).experimental;
       delete clone.captureLastSaveFolder;
+      delete clone.loginPath;
+      delete clone.trayHintShown;
       return clone;
     } catch {
       return partial || {};
     }
   })();
 
+  const trayKeys = Object.keys(traySettings({})) as (keyof ReturnType<typeof traySettings>)[];
+  const changed = trayKeys.filter(key => key in cleanPartial);
+  if (changed.length && (!isAppWindowRequest(_e) || changed.some(key => key === "closeAction"
+    ? !["ask", "hide", "quit"].includes(cleanPartial[key]) : typeof cleanPartial[key] !== "boolean"))) throw Error("invalid");
+  if (!loginSupported) { delete cleanPartial.launchAtLogin; delete cleanPartial.hideOnLogin; }
+  if (cleanPartial.capture) cleanPartial.capture = mergeCapture(settings.getSettings().capture ?? {}, cleanPartial.capture);
   const next = settings.updateSettings(cleanPartial || {});
+  if (changed.length || cleanPartial.capture) {
+    applyTraySettings(next);
+    const expected = traySettings({ ...next, ...cleanPartial });
+    const l = trayLabels(i18n.getCurrentLocale());
+    if (changed.some(key => next[key] !== expected[key])) trayError(l.settingsFailed);
+    else if (typeof cleanPartial.launchAtLogin === "boolean") {
+      const status = await syncLogin(next.launchAtLogin, next.loginPath, true);
+      if (status === (next.launchAtLogin ? "loginOn" : "loginOff"))
+        settings.updateSettings({ loginPath: next.launchAtLogin ? process.execPath : undefined });
+      else trayError(l.loginError);
+    }
+    if (Object.keys(cleanPartial).every(k => changed.includes(k as typeof changed[number]))) return next;
+  }
   if (next.aiControl === false) aiBridge.stop();
   if (cleanPartial?.aiControl !== undefined || cleanPartial?.aiControlAutoAllow)
     broadcastAiControl("aiControl.settings", next.aiControl === true, next.aiControlAutoAllow);

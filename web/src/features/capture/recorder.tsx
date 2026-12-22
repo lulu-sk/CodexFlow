@@ -60,6 +60,7 @@ export type Status = {
   elapsed: number;
   warning: string;
   keys: string[];
+  shortcutsDisabled?: boolean;
   file: string;
   events: Cue[];
   tracks: number[];
@@ -641,7 +642,7 @@ export function Recorder() {
           <Btn onClick={() => open("discard")}>{label("discard")}</Btn>
         </div>
       )}
-      {(warning || s.restartRetained || low || (live && s.keys.length < 2) || s.audioIssue || (ready && seconds <= 0)) && (
+      {(warning || s.restartRetained || low || (live && !s.shortcutsDisabled && s.keys.length < 2) || s.audioIssue || (ready && seconds <= 0)) && (
         <div
           role="alert"
           className={
@@ -655,7 +656,7 @@ export function Recorder() {
             {s.restartRetained && t("barA.restartRetained")} {" "}
             {warning && label(warning)}{" "}
             {s.audioIssue && label(["system", "appSound", "mic"][s.audioIssue.source]) + " · " + clock(s.audioIssue.ms)}
-            {live && s.keys.length < 2 && label("keyConflict")} {(low || (ready && seconds <= 0)) && label("space")}
+            {live && !s.shortcutsDisabled && s.keys.length < 2 && label("keyConflict")} {(low || (ready && seconds <= 0)) && label("space")}
           </span>
           {paused && s.warning === "app" && (
             <div className="w-40">

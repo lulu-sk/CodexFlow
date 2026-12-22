@@ -18,6 +18,13 @@ function harness() {
 }
 
 describe("定时消息队列", () => {
+  it("E14 B02 预约只在本实例内存中，退出后新实例不继承", () => {
+    const old = harness();
+    const task = old.queue.save(input()).task!;
+    expect(old.queue.list()).toHaveLength(1);
+    const next = harness(); next.advance(60000);
+    expect(next.queue.list()).toEqual([]); expect(next.queue.claim(task.id, 1).ok).toBe(false);
+  });
   it("到点前不领取，到点后只允许一个窗口领取并确认", () => {
     const h = harness();
     const task = h.queue.save(input()).task!;

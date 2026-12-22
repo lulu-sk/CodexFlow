@@ -66,7 +66,7 @@ async function saveLocation(...folders: (string | undefined)[]) {
 }
 
 /** 桌面采集仅从主窗口发起，反馈截图固定为调用方的可见页面。 */
-export function registerCapture(allowed: (win: BrowserWindow) => boolean, settings: Pick<typeof import("../settings"), "getSettings" | "updateSettings">) {
+export function registerCapture(allowed: (win: BrowserWindow) => boolean, settings: Pick<typeof import("../settings"), "getSettings" | "updateSettings">, disabled = () => false, conflicts?: (keys: string[]) => void) {
   let started = false;
   /** 只识别通过签名、尺寸和体积检查的贴图。 */
   const words = (data: Uint8Array) => selectableWords(desktopHelper,checkImage(data));
@@ -110,7 +110,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     const units = group ? [{ id: group + ":window", group, box: full }] : [];
     void desktop(owner, { full, units, settings: capture, copyOnly: true, standalone: true })
       .catch(error => console.warn("[capture] 独立截图失败", error));
-  });
+  }, disabled, conflicts);
   app.on("browser-window-focus", (_, win) => {
     if (isEditor(win.webContents)) {
       try { prepareReader(); } catch { /* 请求时仍能回退系统识别。 */ }
@@ -219,6 +219,7 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
       return action(event.sender, value as never);
     });
   }
+  return bind;
 }
 
 /** 检查图片签名和解码上限。 */
