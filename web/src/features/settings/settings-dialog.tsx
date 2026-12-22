@@ -2990,7 +2990,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   };
   return (
     <Dialog open={open} onOpenChange={cancelSettings}>
-      <DialogContent backdropBlur={false} className="cf-panel cf-settings w-[calc(100vw-3rem)] max-w-[1000px] overflow-hidden p-0">
+      <DialogContent backdropBlur={false} className="cf-panel cf-settings w-[calc(100vw-3rem)] max-w-[1000px] p-0">
         <div className="flex h-full">
           <aside className="cf-scroll-area shrink-0 overflow-auto">
             <DialogTitle className="settings-title">{t("settings:title")}</DialogTitle>

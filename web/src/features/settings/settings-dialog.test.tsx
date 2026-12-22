@@ -9,10 +9,27 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
 import { TraySection } from "./tray-section";
+import { readFileSync } from "node:fs";
 import { loadEngineRoots } from "./engine-files";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en", "zh"], previewAppLanguage: vi.fn() }));
+
+it("滚动只发生在设置正文，无障碍标题的定位不能逃到弹窗外层", () => {
+  const style = document.createElement("style");
+  const css = readFileSync("web/src/features/settings/settings-dialog.css", "utf8");
+  // jsdom 不解析容器查询，只装载定位和滚动规则。
+  style.textContent = css.split("@media")[0];
+  const dialog = document.createElement("div");
+  dialog.className = "cf-panel cf-settings";
+  dialog.innerHTML = '<div class="settings-scroll"><legend class="sr-only"></legend></div>';
+  document.head.append(style);
+  document.body.append(dialog);
+  try {
+    expect(getComputedStyle(dialog).overflow).toBe("hidden");
+    expect(getComputedStyle(dialog.firstElementChild!).position).toBe("relative");
+  } finally { style.remove(); dialog.remove(); }
+});
 
 it("按栏目探测环境，回显快捷开关，并保留数据与存储各组的操作入口", async () => {
   const storage = {
