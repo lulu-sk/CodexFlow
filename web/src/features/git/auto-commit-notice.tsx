@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { CheckCircle2, ChevronDown, ChevronUp, Copy, FolderOpen, GitBranch, Sparkles, Terminal, TriangleAlert, X } from "lucide-react";
 import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
@@ -23,7 +23,6 @@ type Props = {
   path: string;
   failure?: AutoCommitFailure;
   expanded: boolean;
-  activeTabId: string | null;
   inputFullscreen: boolean;
   onExpand: (expanded: boolean) => void;
   onClose: () => void;
@@ -31,9 +30,8 @@ type Props = {
 };
 
 /** 后台提交失败只提示一次，用户展开后再显示 Git 原文及处理入口。 */
-export function AutoCommitNotice({ name, path, failure, expanded, activeTabId, inputFullscreen, onExpand, onClose, onDraft }: Props) {
+export function AutoCommitNotice({ name, path, failure, expanded, inputFullscreen, onExpand, onClose, onDraft }: Props) {
   const { t } = useTranslation("projects");
-  const card = useRef<HTMLElement>(null);
   const [hovered, setHovered] = useState(false);
   const [focused, setFocused] = useState(false);
   const [feedback, setFeedback] = useState("");
@@ -43,27 +41,6 @@ export function AutoCommitNotice({ name, path, failure, expanded, activeTabId, i
     const timer = window.setTimeout(onClose, failed ? 9000 : 3000);
     return () => window.clearTimeout(timer);
   }, [hovered, focused, expanded, failed, onClose]);
-
-  useLayoutEffect(() => {
-    const node = card.current;
-    const input = document.getElementById("cf-console-input-" + activeTabId);
-    if (!node) return;
-    /** 优先避开输入区，顶部空间不足时靠右上显示，留出发送按钮。 */
-    const place = () => {
-      const rect = input?.getBoundingClientRect();
-      const overlap = rect?.width && rect.right > window.innerWidth - node.offsetWidth - 16;
-      const topRight = overlap && (inputFullscreen || rect.top < 240);
-      const bottom = overlap ? Math.max(16, window.innerHeight - rect.top + 28) : 16;
-      node.style.top = topRight ? "48px" : "";
-      node.style.bottom = topRight ? "auto" : bottom + "px";
-      node.style.maxHeight = Math.max(0, window.innerHeight - (topRight ? 48 : bottom) - 16) + "px";
-    };
-    const observer = new ResizeObserver(place);
-    if (input) observer.observe(input);
-    observer.observe(document.body);
-    place();
-    return () => observer.disconnect();
-  }, [activeTabId, inputFullscreen]);
 
   /** 原始错误只按纯文本复制或填入草稿，不执行其中的指令。 */
   async function copy(text: string) {
@@ -76,8 +53,8 @@ export function AutoCommitNotice({ name, path, failure, expanded, activeTabId, i
   }
   const prompt = failure ? stripAnsiForCodexErrorScan(t("autoCommit.prompt", { project: name }) + "\n\n" + failure.message) : "";
   const title = t(failed ? "autoCommitFailedTitle" : "autoCommit.recovered");
-  return <aside ref={card} aria-label={title} data-capture-group="projects"
-    className="fixed bottom-4 right-4 z-40 max-h-[calc(100vh-2rem)] w-[314px] max-w-[calc(100vw-2rem)] select-text overflow-auto rounded-2xl border border-[var(--cf-border-strong)] bg-[var(--cf-panel-bg)] p-4 text-[13px] leading-relaxed text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl"
+  return <aside aria-label={title} data-capture-group="projects"
+    className={`fixed right-4 z-40 ${inputFullscreen ? "top-12 max-h-[calc(100vh-4rem)]" : "bottom-4 max-h-[calc(100vh-2rem)]"} w-[314px] max-w-[calc(100vw-2rem)] select-text overflow-auto rounded-2xl border border-[var(--cf-border-strong)] bg-[var(--cf-panel-bg)] p-4 text-[13px] leading-relaxed text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl`}
     onMouseEnter={() => setHovered(true)} onMouseLeave={() => setHovered(false)}
     onFocus={() => setFocused(true)} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget)) setFocused(false); }}
     onKeyDown={event => { if (event.key === "Escape") onClose(); }}>

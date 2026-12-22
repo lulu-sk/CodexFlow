@@ -17338,7 +17338,7 @@ export default function CodexFlowManagerUI() {
       {screenshot.overlay}
       {noticeProject && <AutoCommitNotice key={JSON.stringify([noticePath, noticeFailure?.message])}
         path={noticeProject.winPath} name={getDirNodeLabel(noticeProject)} failure={noticeFailure}
-        expanded={!!commitNotices.expanded} activeTabId={activeTabId} onClose={closeCommitNotice}
+        expanded={!!commitNotices.expanded} onClose={closeCommitNotice}
         inputFullscreen={!!activeTabId && !!(inputFullscreenByTab[activeTabId] || inputFullscreenClosingTabs[activeTabId])}
         onExpand={expanded => reportCommit({ type: "show", path: noticeProject.winPath, expanded })}
         onDraft={noticeFailure && tabsByProject[noticeProject.id]?.some(tab => tab.id === noticeFailure.tabId
