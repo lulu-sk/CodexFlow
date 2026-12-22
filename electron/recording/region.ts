@@ -14,6 +14,7 @@ export type RecordingStatus = { seconds: number; paused: boolean; lost: boolean;
 export type Config = {
   box: Box;
   fps: number;
+  output?: "share" | "hdr";
   cursor: boolean;
   showControls?: boolean;
   clicks: boolean;
@@ -92,7 +93,8 @@ export function validMarks(m: Mark[], b: Box) {
 /** 只允许本次枚举的来源，进程声失败不能扩大为整机。 */
 export function validConfig(c: Config, devices: Source[]) {
   return (
-    [15, 30, 60].includes(c.fps) &&
+    (c.output === undefined || c.output === "share" || c.output === "hdr") &&
+    [15, 30, 60, 120].includes(c.fps) &&
     [c.cursor, c.clicks, c.keys, c.editable, c.stems].every((x) => typeof x === "boolean") &&
     (c.showControls === undefined || typeof c.showControls === "boolean") &&
     Array.isArray(c.gains) &&

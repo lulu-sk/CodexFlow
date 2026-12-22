@@ -7,7 +7,10 @@ const root = path.resolve(
     "../..",
     process.argv.includes("--packaged") ? path.join(process.env.CF_RECORDER_PACK || ".tmp/recorder-pack", "win-unpacked/resources/app.asar") : ".",
   ),
-  dir = fs.mkdtempSync(path.join(require("os").tmpdir(), "cf-recording-"));
+  retryProfile = process.argv.includes("--retry-profile"),
+  dir = retryProfile ? path.join(require("os").tmpdir(), process.argv[process.argv.indexOf("--retry-profile") + 1]) : fs.mkdtempSync(path.join(require("os").tmpdir(), "cf-recording-"));
+// 托盘文案按应用目录读取，测试入口在脚本目录，需指回仓库根目录。
+app.setAppPath(root);
 /** 退出前仅清理本次测试产生的媒体，保留进程仍使用的缓存。 */
 function clean() {
   for (const name of fs.readdirSync(dir))
@@ -15,6 +18,16 @@ function clean() {
   const data = path.join(dir, ".CodexFlow");
   if (fs.existsSync(data)) fs.rmSync(data, { recursive: true, force: true });
 }
+const retryStart = process.argv.includes("--retry-start"), diskQuery = process.argv.includes("--disk-query");
+const scans = [];
+const latePacket = process.argv.includes("--late-packet");
+const zeroAction = ["restart", "stop", "discard"].find(op => process.argv.includes("--zero-" + op));
+const emptyMux = process.argv.includes("--empty-mux"), firstRegister = process.argv.includes("--first-register");
+let speaker, sawPages = false;
+const earlyLost = process.argv.includes("--early-lost"), muxTimeline = process.argv.includes("--mux-timeline");
+const remuxLow = process.argv.includes("--remux-low"), statfs = fs.promises.statfs;
+let starts = 0, scansBeforeClose = 0;
+let launches = 0, held = false, blocked = false, longReady = false;
 const fixture = process.argv.includes("--fixture"),
   visual = process.argv.includes("--visual"),
   badMix = process.argv.includes("--bad-mix"),
@@ -29,6 +42,10 @@ const fixture = process.argv.includes("--fixture"),
   crash = process.argv.includes("--crash"),
   mute = process.argv.includes("--mute"),
   trim = process.argv.includes("--trim");
+const mixOnly = process.argv.includes("--mix-only");
+const hdr = process.argv.includes("--hdr"), mapped = process.argv.includes("--mapped");
+let unavailable = process.argv.includes("--recheck");
+if (hdr || mapped) assert(fixture || direct);
 let recorder;
 if (visual) {
   // 视觉回归只使用受控测试背景和本进程的测试音，禁止监听现场键鼠及麦克风。
@@ -43,6 +60,11 @@ if (!process.argv.includes("--copy-timing")) {
   cp.execFile = Object.assign((...args) => execFile(...args), {
     /** 其他助手命令保留真实子进程及标准输入通道。 */
     [promisify.custom](exe, args, ...rest) {
+      // 只替换测试实例的显示器报告，录制仍走助手合成入口。
+      if ((hdr || mapped) && args?.[0] === "adapter") {
+        const job = execute(exe, args, ...rest);
+        return Object.assign(job.then(r => ({ ...r, stdout: r.stdout.replace(/^white .+$/m, unavailable ? "white 0.000" : "white 2.000") })), { child: job.child });
+      }
       if (args?.[0] !== "copy" || path.basename(exe) !== "recorder.exe") return execute(exe, args, ...rest);
       assert(fs.existsSync(args[1]));
       copiedVideo = args[1];
@@ -51,6 +73,28 @@ if (!process.argv.includes("--copy-timing")) {
   });
 }
 // 仅在测试进程用助手的合成源替代真实设备，避免自动化测试录入现场声音。
+if (fixture || direct) {
+  // 初始化失败直接返回给验收脚本，避免 Electron 弹出阻塞对话框。
+  process.on("uncaughtException", error => { console.error(error); app.exit(1); });
+  // 测试进程不占用桌面快捷键或显示真实托盘。
+  const electron = require("electron"), shortcuts = new Set();
+  electron.globalShortcut.register = key => !shortcuts.has(key) && !!shortcuts.add(key);
+  electron.globalShortcut.isRegistered = key => shortcuts.has(key);
+  electron.globalShortcut.unregister = key => shortcuts.delete(key);
+  const Module = require("node:module"), load = Module._load;
+  const isolated = Object.create(electron, { Tray: { value: class {
+    setToolTip() {}
+    setContextMenu() {}
+    isDestroyed() { return false; }
+    displayBalloon() {}
+    destroy() {}
+  }}});
+  // 只替换录屏会话加载的托盘，不修改 Electron 的只读导出。
+  Module._load = function (name, parent, ...args) {
+    if (name === "electron" && parent?.filename === path.join(root, "dist/electron/recording/session.js")) return isolated;
+    return load.call(this, name, parent, ...args);
+  };
+}
 if (fixture || direct || visual) {
   const cp = require("node:child_process"),
     spawn = cp.spawn;
@@ -68,8 +112,59 @@ if (fixture || direct || visual) {
       proc.stdout.write("levels 5 0 5\n");
       return proc;
     }
+    if (args?.[0] === "record") assert(!process.argv.includes("--lock-start"));
     if (visual || args?.[0] !== "record") return spawn(exe, args, opts);
+    if (process.argv.includes("--cleanup-failure")) {
+      const unlink = fs.promises.unlink;
+      fs.promises.unlink = async file => {
+        if (path.dirname(file) === opts.cwd && ["part.mp4", "part.mp4.undo", "pending", "tracks.mp4.undo"].includes(path.basename(file)))
+          throw Error("busy");
+        return unlink(file);
+      };
+    }
+    ++launches;
     const child = spawn(exe, ["test"], opts);
+    const round = launches, write = child.stdin.write.bind(child.stdin);
+    let configured = false, pauseSent = false;
+    // 只改测试源和故障输入。录制状态、命令应答和退出均由原生助手产生。
+    child.stdin.write = (data, ...args) => {
+      const cfg = JSON.parse(data);
+      if (!configured) {
+        configured = true;
+        if (earlyLost || ((retryStart || latePacket) && round === 1) || stall)
+          Object.assign(cfg, { controlled: true, paced: true, seconds: 60, waitTarget: earlyLost && round === 1 });
+        if ((emptyMux && round === 1) || (retryStart && round === 2)) Object.assign(cfg, { pid: process.pid, birth: "0" });
+        if (muxTimeline && round === 1) cfg.badFirstPacket = true;
+        if (latePacket && round === 2) cfg.shiftFirst = true;
+        if (diskQuery) Object.assign(cfg, { controlled: true, seconds: 600 });
+        cfg.cueTest = fixture;
+        cfg.audioFault = remux;
+        return write(JSON.stringify(cfg) + "\n", ...args);
+      }
+      if (cfg.op === "pause") pauseSent = true;
+      if (stall && held && (!process.argv.includes("--pause-stall") || pauseSent) && (blocked || cfg.op === "ping")) {
+        // 分两次交付命令，让真实助手阻塞在读取中，直到看门狗发出停止。
+        if (cfg.op === "stop") return write("}\n" + data, ...args);
+        if (blocked) return true;
+        blocked = true;
+        return write('{"op":"ping"', ...args);
+      }
+      return write(data, ...args);
+    };
+    if (earlyLost || stall || retryStart || latePacket || diskQuery) queueMicrotask(() => {
+      const lines = require("node:readline").createInterface({ input: child.stdout });
+      lines.on("line", line => {
+        if (line === "targetReady") speaker.send("exit");
+        if (line.startsWith("time ") && Number(line.split(" ")[1]) >= 2000) held = true;
+        if (diskQuery && !longReady && line.startsWith("time ") && Number(line.split(" ")[1]) >= 190000) {
+          longReady = true;
+        }
+      });
+    });
+    if (earlyLost && round === 1) child.once("close", () => { scansBeforeClose = scans.length; });
+    if (diskQuery) child.once("close", () => {
+      fs.promises.statfs = async () => { throw Error("disk unavailable"); };
+    });
     // 显式指定候选时核对实际编码器，避免回退成默认档仍然报通过。
     const expected = process.argv.find((arg) => arg.startsWith("--expect-encoder="))?.slice(17);
     if (expected) {
@@ -92,7 +187,6 @@ if (fixture || direct || visual) {
       }
       fs.writeFileSync(file, data);
     });
-    if (fixture) child.stdout.unshift(Buffer.from("event 400 200 150 Ctrl+C\nevent 1100 130 120 L\n"));
     return child;
   };
 }
@@ -105,6 +199,7 @@ protocol.registerSchemesAsPrivileged([
   },
 ]);
 ipcMain.handle("i18n.getLocale", () => "zh");
+const stall = process.argv.includes("--stall");
 const remux = process.argv.includes("--remux");
 const restartFailure = process.argv.includes("--restart-failure");
 const restartStartFailure = process.argv.includes("--restart-start-failure");
@@ -127,6 +222,7 @@ if (crash || remux || restartFailure || restartStartFailure) {
     // 注入可跳过的未知扩展块，强制走系统另存路径。
     if (remux && args?.[0] === "record")
       p.once("close", () => {
+        if (remuxLow) fs.promises.statfs = async () => ({ bavail: 0, bsize: 4096 });
         fs.appendFileSync(path.join(opts.cwd, "part.mp4"), Buffer.from("0000000878787878", "hex"));
       });
     return p;
@@ -152,11 +248,23 @@ setTimeout(
     console.error("timeout");
     app.exit(2);
   },
-  full || visual ? 60000 : 30000,
+  full || visual || diskQuery ? 60000 : 30000,
 );
 app
   .whenReady()
   .then(async () => {
+    if (retryProfile) {
+      const { recoverRecordings } = require(path.join(root, "dist/electron/recording/session"));
+      const [id] = fs.readdirSync(path.join(dir, "recording-pending"));
+      const cwd = path.join(dir, ".CodexFlow", id);
+      assert((await recoverRecordings())[0]?.message.includes("CodexFlow-recovered-"));
+      assert.equal((await recoverRecordings()).length, 0);
+      assert(fs.existsSync(path.join(cwd, "part.mp4")));
+      assert(!fs.existsSync(path.join(cwd, "pending")));
+      console.log("PASS recovery after actual exit");
+      app.exit(0);
+      return;
+    }
     if (process.argv.includes("--speaker")) {
       const sound = new BrowserWindow({
         width: 100,
@@ -166,6 +274,12 @@ app
       });
       sound.showInactive();
       await sound.loadURL("data:text/html,Test");
+      if (process.argv.includes("--silent-target")) {
+        assert(sound.isVisible());
+        process.on("message", message => { if (message === "exit") app.exit(0); });
+        console.log("playing");
+        return;
+      }
       await sound.webContents.executeJavaScript(
         "window.a=new AudioContext();const o=a.createOscillator(),g=a.createGain();o.frequency.value=880;g.gain.value=.012;o.connect(g).connect(a.destination);o.start();a.resume()",
         true,
@@ -173,16 +287,81 @@ app
       console.log("playing");
       return;
     }
-    let speaker;
-    if (loss) {
-      speaker = require("node:child_process").spawn(process.execPath, [__filename, "--speaker"]);
+    if (loss || earlyLost) {
+      speaker = require("node:child_process").spawn(process.execPath, [__filename, "--speaker", "--user-data-dir=" + path.join(dir, "speaker"), ...(earlyLost ? ["--silent-target"] : [])],
+        earlyLost ? { stdio: ["ignore", "pipe", "pipe", "ipc"] } : {});
       process.on("exit", () => {
-        if (!speaker.killed) speaker.kill();
+        if (speaker.exitCode === null && !speaker.killed) speaker.kill();
       });
       speaker.stderr.pipe(process.stderr);
       for await (const line of require("node:readline").createInterface({ input: speaker.stdout }))
         if (line === "playing") break;
       console.log("target ready");
+    }
+    if (fixture && process.argv.includes("--recover-fixture")) {
+      const registry = path.join(dir, "recording-pending");
+      fs.mkdirSync(registry);
+      const { recoverRecordings } = require(path.join(root, "dist/electron/recording/session"));
+      const { finalize } = require(path.join(root, "dist/electron/recording/indexer"));
+      for (const stage of ["copy", "index", "published", "unlink", "remux", "remuxPartial", "remuxFull", "empty", "header"]) {
+        const id = require("node:crypto").randomUUID();
+        const cwd = path.join(dir, ".CodexFlow", id), temp = path.join(cwd, "recover-" + id + ".mp4");
+        const dest = path.join(dir, "CodexFlow-recovered-" + id + ".mp4");
+        fs.mkdirSync(cwd, { recursive: true });
+        fs.writeFileSync(path.join(registry, id), dir);
+        fs.writeFileSync(path.join(cwd, "pending"), "0");
+        require("node:child_process").execFileSync(path.join(root, "dist/electron/recorder.exe"), ["test"], {
+          cwd, windowsHide: true, timeout: 6000,
+          input: JSON.stringify({ x: 0, y: 0, w: 640, h: 360, fps: 60, gains: [-1, -1, -1] }) + "\n",
+        });
+        const original = path.join(cwd, "part.mp4"), raw = fs.readFileSync(original);
+        if (stage === "empty" || stage === "header") {
+          fs.writeFileSync(original, raw.subarray(0, stage === "empty" ? 0 : raw.indexOf("moof") - 4));
+          assert.equal((await recoverRecordings()).length, 0);
+          assert(!fs.existsSync(cwd) && !fs.readdirSync(registry).length);
+          continue;
+        }
+        if (stage.startsWith("remux")) {
+          fs.appendFileSync(original, Buffer.from("0000000878787878", "hex"));
+          fs.writeFileSync(path.join(cwd, "remux.json"), JSON.stringify({ fps: 60, expected: 1, frames: 180, elapsed: 3000 }));
+          require("node:child_process").execFileSync(path.join(root, "dist/electron/recorder.exe"), ["remux", "60"],
+            { cwd, windowsHide: true, timeout: 10000 });
+          if (stage === "remuxPartial") fs.truncateSync(path.join(cwd, "converted.mp4"), 1024);
+          if (stage === "remuxFull") {
+            fs.unlinkSync(path.join(cwd, "remux.json"));
+            fs.writeFileSync(path.join(cwd, "pending"), '0\n{"fps":60,"expected":1,"elapsed":0}');
+          }
+          const notices = await recoverRecordings();
+          assert(notices[0]?.message.includes(dest) && fs.existsSync(dest));
+          assert.equal((await recoverRecordings()).length, 0);
+          assert(!fs.readdirSync(registry).length);
+          for (const name of ["retry.mp4", "pending", "remux.json", "converted.mp4"]) assert(!fs.existsSync(path.join(cwd, name)));
+          assert(fs.readFileSync(original).subarray(0, raw.length).equals(raw));
+          continue;
+        }
+        fs.writeFileSync(temp, stage === "copy" ? raw.subarray(0, 1024) : raw);
+        if (stage !== "copy") finalize(temp);
+        if (stage === "published") fs.linkSync(temp, dest);
+        if (stage === "unlink") {
+          const unlink = fs.promises.unlink;
+          try {
+            fs.promises.unlink = async file => {
+              if (file === path.join(registry, id)) throw Error("busy");
+              return unlink(file);
+            };
+            await recoverRecordings();
+            assert(fs.existsSync(temp) && fs.existsSync(dest));
+          } finally { fs.promises.unlink = unlink; }
+        }
+        const notices = await recoverRecordings();
+        assert(notices[0]?.message.includes(dest) && fs.existsSync(dest));
+        assert(!fs.readdirSync(registry).length && !fs.readdirSync(cwd).some(n => n.startsWith("recover-")));
+        assert(fs.readFileSync(original).equals(raw));
+      }
+      clean();
+      console.log("PASS recovery interruptions");
+      app.exit(0);
+      return;
     }
     if (process.argv.includes("--recover")) {
       // 只终止本次测试创建的子进程，随后使用它留下的临时登记目录启动恢复。
@@ -254,7 +433,7 @@ app
     const { openDesktop } = require(path.join(root, "dist/electron/desktop"));
     const { DEFAULT_CAPTURE } = require(path.join(root, "dist/electron/captureSettings"));
     // 恢复测试只需要本进程留下的真实录制分片，直接进入准备页，避免跨进程窗口抢焦点。
-    const isolated = visual || process.argv.includes("--orphan") || ((fixture || direct) && display.id !== primary.id);
+    const isolated = visual || process.argv.includes("--orphan") || fixture || direct;
     const result = isolated ? null : openDesktop(
       editor,
       { full: { x: 0, y: 0, w: 800, h: 600 }, units: [], settings: DEFAULT_CAPTURE },
@@ -281,7 +460,7 @@ app
       const monitor = { x, y, w: visual ? 1600 : Math.round(display.bounds.width * scale), h: visual ? 940 : Math.round(display.bounds.height * scale) };
       const box = visual ? { x: x + 432, y: y + 132, w: 800, h: 508 }
         : { x: x + Math.round(100 * scale), y: y + Math.round(100 * scale), w: Math.round(440 * scale), h: Math.round(280 * scale) };
-      await prepareRecording(editor, [monitor], box, [], () => {}, editor);
+      await prepareRecording(editor, [monitor], box, [], () => { starts++; }, editor);
       win = await find("recording=1");
     } else {
       const shot = await find("desktopCapture=1");
@@ -361,7 +540,7 @@ app
         if ((await body()).includes(str)) return;
         await sleep(100);
       }
-      throw Error(str);
+      throw Error(str + " " + (await body()).match(/收尾失败|操作失败|指定应用已退出|音视频时间不连续|可用空间不足|录制中断/g));
     }
     /** 以状态和语义控件等待真实加载，兼容只有图标的按钮。 */
     async function control(id, state = "") {
@@ -462,6 +641,27 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await sleep(150);
     }
     await press("settings");
+    if (hdr) await press("hdr");
+    if (unavailable) {
+      await control("retry-mode");
+      assert(await js('document.querySelector("[data-rec=start]").disabled'));
+      unavailable = false;
+      const list = screen.getAllDisplays;
+      screen.getAllDisplays = () => displays.map(d => ({ ...d, id: d.id + 1 }));
+      screen.emit("display-metrics-changed", {}, display, ["bounds"]);
+      await wait("屏幕已变化");
+      screen.getAllDisplays = list;
+      screen.emit("display-metrics-changed", {}, display, ["colorSpace"]);
+      await control("start");
+      const stat = fs.promises.statfs;
+      fs.promises.statfs = async () => ({ bavail: 400, bsize: 1048576 });
+      screen.emit("display-metrics-changed", {}, display, ["colorSpace"]);
+      await control("retry-mode");
+      fs.promises.statfs = stat;
+      await press("retry-mode");
+      await control("start");
+      if (!await js('!!document.querySelector("[data-rec=draw]")')) await press("settings");
+    }
     if (remote || conflict) {
       await js('(()=>{const el=document.querySelector("[data-rec=remote]");el.value="' + (remote ? "show" : "hide") + '";el.dispatchEvent(new Event("change",{bubbles:true}))})()');
     }
@@ -500,9 +700,9 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       ),
     );
     await press("mark-done");
-    if (process.argv.includes("--app-tone") || loss || dual) {
+    if (process.argv.includes("--app-tone") || loss || dual || earlyLost) {
       await control("start");
-      await back.webContents.executeJavaScript(
+      if (!earlyLost) await back.webContents.executeJavaScript(
         "window.a=new AudioContext();const o=a.createOscillator(),g=a.createGain();o.frequency.value=440;g.gain.value=.015;o.connect(g).connect(a.destination);o.start();a.resume()",
         true,
       );
@@ -518,9 +718,10 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
         await sleep(150);
         await press("sys-toggle");
       }
-      if (loss)
+      if (loss || earlyLost)
         assert.equal(await js('document.querySelector("select[aria-label=指定应用]").value'), String(speaker.pid));
       await press("system-panel");
+      if (earlyLost) await control("start");
     }
     if (direct) {
       await press("input-panel");
@@ -533,12 +734,213 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       for (const item of fs.readdirSync(folder)) assert(!fs.existsSync(path.join(folder, item, "edit.json")));
     } else if (fixture) {
       await press("input");
-      await press("system");
-      await press("mic");
+      if (!earlyLost && !latePacket) await press("system");
+      if (!latePacket) await press("mic");
       await sleep(250);
+      if (process.argv.includes("--lock-start")) {
+        const threads = require("node:worker_threads");
+        threads.Worker = class extends threads.Worker {
+          constructor(file, options) {
+            super(file, options);
+            if (options?.workerData?.id) this.once("message", () => require("electron").powerMonitor.emit("lock-screen"));
+          }
+        };
+        await press("start");
+        await wait("屏幕已变化");
+        await control("start");
+        assert.equal(fs.readdirSync(path.join(dir, "recording-pending")).length, 0);
+        console.log("PASS lock during startup");
+        win.destroy();
+        clean();
+        app.exit(0);
+        return;
+      }
+      if (diskQuery || earlyLost) {
+        const threads = require("node:worker_threads");
+        threads.Worker = class extends threads.Worker {
+          constructor(file, options) {
+            super(file, options);
+            const data = options?.workerData;
+            const source = data?.recorderFile;
+            if (source && fs.existsSync(path.join(path.dirname(source), "pending"))) scans.push(this);
+          }
+        };
+      }
+      if (firstRegister) {
+        const open = fs.promises.open;
+        for (const target of ["pending", "recording-pending"]) {
+          let injected = false;
+          // 实际独占创建后返回只读句柄，让第一次写入由系统拒绝。
+          fs.promises.open = async (file, flags, ...options) => {
+            const handle = await open(file, flags, ...options);
+            if (flags !== "wx" || (target === "pending" ? path.basename(file) !== target : path.basename(path.dirname(file)) !== target)) return handle;
+            await handle.close();
+            injected = true;
+            return open(file, "r");
+          };
+          await press("start");
+          for (let i = 0; i < 100 && !injected; i++) await sleep(50);
+          assert(injected);
+          await wait("操作失败");
+          await control("start");
+          fs.promises.open = open;
+          assert.deepEqual(fs.readdirSync(path.join(dir, "recording-pending")), []);
+          assert.deepEqual(fs.readdirSync(path.join(dir, ".CodexFlow")), []);
+        }
+      }
       await press("start");
+      if (remuxLow || muxTimeline || emptyMux || firstRegister) {
+        if (remuxLow) {
+          await wait("可用空间不足");
+          fs.promises.statfs = statfs;
+          const [id] = fs.readdirSync(path.join(dir, "recording-pending"));
+          assert(fs.existsSync(path.join(dir, ".CodexFlow", id, "remux.json")));
+          console.log("profile=" + path.basename(dir));
+        } else {
+          if (!firstRegister) {
+            await wait(emptyMux ? "指定应用已退出" : "音视频时间不连续");
+            assert.deepEqual(fs.readdirSync(path.join(dir, "recording-pending")), []);
+            await press("start");
+          }
+          await control("card");
+          assert.equal(fs.readdirSync(dir).filter(n => n.endsWith(".mp4")).length, 1);
+          clean();
+        }
+        win.destroy();
+        console.log("PASS initial failure and retry");
+        app.exit(0);
+        return;
+      }
+      if (latePacket) {
+        await control("bar", "recording");
+        for (let i = 0; i < 100 && !held; i++) await sleep(50);
+        assert(held);
+        const registry = path.join(dir, "recording-pending"), [prior] = fs.readdirSync(registry);
+        await js('window.recorder.call("restart")');
+        await wait("音视频时间不连续");
+        assert.equal(starts, 2, "必须在第二段首次计时后失败");
+        assert(fs.readdirSync(registry).includes(prior));
+        const old = path.join(dir, ".CodexFlow", prior, "part.mp4");
+        require("node:child_process").execFileSync(path.join(root, "dist/electron/recorder.exe"), ["verify-hdr", old],
+          { windowsHide: true, timeout: 10000 });
+        win.destroy();
+        clean();
+        console.log("PASS first encoded packet after timer");
+        app.exit(0);
+        return;
+      }
+      if (earlyLost) {
+        await control("bar", "paused");
+        await wait("指定应用已退出");
+        await js('(()=>{const sel=document.querySelector("select[aria-label=指定应用]");sel.value="' + process.pid + '";sel.dispatchEvent(new Event("change",{bubbles:true}))})()');
+        for (let i = 0; i < 80 && (await body()).includes("指定应用已退出"); i++) await sleep(50);
+        assert(!(await body()).includes("指定应用已退出"));
+        if (zeroAction) {
+          assert.equal(starts, 0);
+          const registry = path.join(dir, "recording-pending"), [prior] = fs.readdirSync(registry);
+          await js('window.recorder.call("' + zeroAction + '")');
+          if (zeroAction === "restart") {
+            await control("bar", "recording");
+            await sleep(1300);
+            await js('window.recorder.call("stop")');
+            await control("card");
+            assert.equal(starts, 1);
+          } else if (zeroAction === "stop") {
+            await wait("未收到有效画面");
+            await control("start");
+          } else {
+            for (let i = 0; i < 100 && !win.isDestroyed(); i++) await sleep(50);
+            assert(win.isDestroyed());
+          }
+          assert(!fs.existsSync(path.join(dir, ".CodexFlow", prior)));
+          assert.deepEqual(fs.readdirSync(registry), []);
+          if (!win.isDestroyed()) win.destroy();
+          clean();
+          console.log("PASS zero frames", zeroAction);
+          app.exit(0);
+          return;
+        }
+        await js('window.recorder.call("pause")');
+        await control("bar", "recording");
+        for (let i = 0; i < 100 && !held; i++) await sleep(50);
+        assert(held && starts === 1 && scans.length === 2);
+        await js('window.recorder.call("pause")');
+        await control("bar", "paused");
+        await js('window.recorder.call("restart")');
+        await control("bar", "recording");
+        assert.equal(scansBeforeClose, 2);
+        await sleep(1200);
+        await js('window.recorder.call("pause")');
+        await control("bar", "paused");
+        await js('window.recorder.call("pause")');
+        await control("bar", "recording");
+        await sleep(1200);
+        await js('window.recorder.call("stop")');
+      }
+      if (diskQuery || earlyLost) {
+        if (diskQuery) {
+          await control("bar", "recording");
+          const [id] = fs.readdirSync(path.join(dir, "recording-pending"));
+          const cwd = path.join(dir, ".CodexFlow", id);
+          for (let i = 0; i < 380 && !longReady; i++) await sleep(100);
+          assert(longReady);
+          await js('window.recorder.call("pause")');
+          await control("bar", "paused");
+          for (let i = 0; i < 60 && !sawPages; i++) {
+            await sleep(100);
+            sawPages = longReady && fs.readdirSync(cwd).some(n => /^tracks[.]mp4[.].+[.]offsets$/.test(n));
+          }
+          assert(sawPages, "未观察到分轨落盘分页");
+          await js('window.recorder.call("stop")');
+          await wait("独立音轨写入失败");
+          assert(!fs.readdirSync(cwd).some(n => /[.](sizes|offsets|runs|keys|progress)$/.test(n)));
+        }
+        await control("card");
+        for (let i = 0; i < 50 && scans.some(s => s.threadId !== -1); i++) await sleep(50);
+        assert.equal(scans.length, earlyLost ? 4 : 2);
+        assert.deepEqual(fs.readdirSync(path.join(dir, "recording-pending")), []);
+        assert(scans.every(s => s.threadId === -1));
+        assert.equal(fs.readdirSync(dir).filter(n => n.endsWith(".mp4")).length, 1);
+        win.destroy();
+        clean();
+        console.log(earlyLost ? "PASS early lost" : "PASS disk query");
+        app.exit(0);
+        return;
+      }
+      if (retryStart || process.argv.includes("--pause-stall")) {
+        for (let i = 0; i < 100 && !held; i++) await sleep(50);
+        assert(held);
+        await js('window.recorder.call("pause")');
+        await control("bar", "paused");
+        if (retryStart) {
+          const registry = path.join(dir, "recording-pending"), [prior] = fs.readdirSync(registry);
+          await js('window.recorder.call("restart")');
+          await wait("上一段已保留");
+          assert.deepEqual(fs.readdirSync(registry), [prior]);
+          await press("start");
+          await control("card");
+          assert.deepEqual(fs.readdirSync(registry), [prior]);
+          assert(fs.statSync(path.join(dir, ".CodexFlow", prior, "part.mp4")).size > 0);
+          win.destroy();
+          clean();
+          console.log("PASS retry after failed restart");
+          app.exit(0);
+          return;
+        }
+      }
+      if (stall) {
+        await sleep(9000);
+        await control("card");
+        await wait("编码或写入速度不足");
+        win.destroy();
+        clean();
+        console.log("PASS stall");
+        app.exit(0);
+        return;
+      }
       if (badMix || badStem) {
         await wait(badMix ? "已保留分片" : "独立音轨写入失败");
+        if (badMix) await wait("音视频时间不连续");
         assert.equal(fs.readdirSync(dir).filter((a) => a.endsWith(".mp4")).length, Number(badStem));
         if (badMix) {
           const [id] = fs.readdirSync(path.join(dir, "recording-pending"));
@@ -846,7 +1248,37 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       }
     }
     const reds = [];
-    if (direct) {
+    if (direct && hdr) {
+      // HDR 播放器会映射亮度，按半径核对点击前后红色圆环的覆盖率。
+      const coverage = await js(`(async () => {
+        const v = document.querySelector("video"), g = document.createElement("canvas").getContext("2d");
+        const result = [];
+        v.muted = true;
+        v.currentTime = 0;
+        await v.play();
+        // 等解码帧真正送达，定位结束时画布仍可能读到上一帧。
+        // 底图的移动色块也可能呈红色。点击前取多帧基线，点击后仍要求整圈覆盖。
+        for (const at of [.06, .19, .32, .7]) {
+          let shown = 0;
+          do {
+            shown = await new Promise(resolve => v.requestVideoFrameCallback((_, info) => resolve(info.mediaTime)));
+          } while (shown < at);
+          if (shown > Math.min(at + .2, at < .5 ? .49 : 1)) throw Error("late frame " + shown);
+          g.drawImage(v, v.videoWidth / 2 - 25, v.videoHeight / 2 - 25, 50, 50, 0, 0, 50, 50);
+          const data = g.getImageData(0, 0, 50, 50).data;
+          let red = 0, total = 0;
+          for (let i = 0; i < 2500; i++) {
+            if (Math.abs(Math.hypot(i % 50 - 24.5, Math.floor(i / 50) - 24.5) - 20) > 1.5) continue;
+            if (data[4*i] > Math.max(data[4*i+1], data[4*i+2]) + 35) red++;
+            total++;
+          }
+          result.push(red / total);
+        }
+        v.pause();
+        return result;
+      })()`);
+      assert(coverage[3] > .9 && coverage[3] > Math.min(...coverage.slice(0, 3)) + .1, JSON.stringify(coverage));
+    } else if (direct) {
       const red = await js(
         'new Promise(resolve=>{const v=document.querySelector("video"),c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;v.onseeked=()=>{const g=c.getContext("2d");g.drawImage(v,0,0);const data=g.getImageData(c.width/2-25,c.height/2-25,50,50).data;let count=0;for(let i=0;i<data.length;i+=4)if(data[i]>180 && data[i+1]<120)count++;resolve(count)};v.currentTime=.7})',
       );
@@ -919,6 +1351,10 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await press("audio-0");
       for (let i = 0; i < 40 && !fs.readdirSync(dir).some((f) => f.endsWith(".m4a")); i++) await sleep(100);
       assert(fs.readdirSync(dir).some((f) => f.endsWith(".m4a")));
+      if (mixOnly) {
+        await press("hint-clicks");
+        await press("hint-keys");
+      }
       await adjust("track-1", 0);
     }
     const original = fs.readdirSync(dir).find((a) => a.endsWith(".mp4"));
@@ -926,6 +1362,15 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await assert.rejects(js('window.recorder.call("path","unknown.mp4")'));
       await assert.rejects(js('window.recorder.call("publish")'));
       const before = fs.readFileSync(path.join(dir, original));
+      if (remux) {
+        const open = fs.promises.open;
+        // 导出第一次创建失败后直接重试，不能占住上一次的路径。
+        try {
+          fs.promises.open = (file, flags, ...args) => flags === "wx" && file.endsWith(".mp4")
+            ? open(path.join(file, "missing"), flags) : open(file, flags, ...args);
+          await assert.rejects(js('window.recorder.call("create",false)'));
+        } finally { fs.promises.open = open; }
+      }
       await js('window.recorder.call("create",false)');
       const stat = fs.promises.statfs;
       try {
@@ -941,6 +1386,8 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
     // 复制路径也必须先生成剪辑版，不能向剪贴板泄露未裁剪的原片。
     let copied;
     require("electron").clipboard.writeText = (value) => { copied = value; };
+    if (remux) assert.deepEqual(JSON.parse(fs.readFileSync(path.join(dir, "recording-projects", original.slice(10, -4)), "utf8")).audioIssues,
+      [{ source: 0, ms: 200 }, { source: 2, ms: 300 }]);
     if (remux) assert(fs.existsSync(path.join(dir, ".CodexFlow", original.slice(10, -4), "part.mp4")));
     if (fixture) {
       await press("copy");
@@ -979,7 +1426,11 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       assert(video);
       const rate = process.argv.find((arg) => /^--fps(15|30)$/.test(arg));
       if (rate) assert.equal((await video.computePacketStats()).packetCount, Number(rate.slice(5)) * 2.2);
-      const sourceVideo = new EncodedPacketSink(await source.getPrimaryVideoTrack());
+      const originalTrack = await source.getPrimaryVideoTrack();
+      assert.equal(await originalTrack.getCodec(), hdr ? "hevc" : "avc");
+      assert.equal(await video.getCodec(), hdr && (direct || mixOnly) ? "hevc" : "avc");
+      if (hdr && (direct || mixOnly)) assert.deepEqual((await video.getDecoderConfig()).colorSpace, (await originalTrack.getDecoderConfig()).colorSpace);
+      const sourceVideo = new EncodedPacketSink(originalTrack);
       const first = trim
         ? await sourceVideo.getNextKeyPacket(await sourceVideo.getPacket(0.3), { verifyKeyPackets: true })
         : await sourceVideo.getFirstPacket();
@@ -991,7 +1442,7 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
         (await output.getTracks()).length,
         fixture || loss || dual || process.argv.includes("--app-tone") ? 2 : 1,
       );
-      if (!fixture) {
+      if (!fixture || mixOnly) {
         const iterator = sourceVideo.packets(first);
         for await (const packet of new EncodedPacketSink(video).packets()) {
           const next = await iterator.next();
@@ -999,7 +1450,7 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
         }
         await iterator.return();
         const audio = await output.getPrimaryAudioTrack();
-        if (audio) {
+        if (audio && !mixOnly) {
           const originalAudio = new EncodedPacketSink(await source.getPrimaryAudioTrack());
           const expected = [];
           for await (const p of originalAudio.packets())
@@ -1016,6 +1467,16 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
     } finally {
       output.dispose();
       source.dispose();
+    }
+    if (hdr && direct) {
+      await press("close-review");
+      copiedVideo = undefined;
+      await press("share-copy");
+      for (let i = 0; i < 120 && !copiedVideo; i++) await sleep(60);
+      assert(copiedVideo && copiedVideo !== copied);
+      const share = new Input({ formats: [MP4], source: new FilePathSource(copiedVideo) });
+      try { assert.equal(await (await share.getPrimaryVideoTrack()).getCodec(), "avc"); }
+      finally { share.dispose(); }
     }
     if (fixture) {
       const edited = fs
@@ -1038,8 +1499,10 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       fs.copyFileSync(copied, replacement);
       fs.renameSync(replacement, copied);
       await assert.rejects(js(`window.recorder.call("path",${JSON.stringify(copied)})`), /missing/);
+    }
+    if (fixture || direct) {
       const tracks = path.join(dir, ".CodexFlow", original.slice(10, -4), "tracks.mp4");
-      assert(fs.existsSync(tracks));
+      assert.equal(fs.existsSync(tracks), fixture);
       win.destroy();
       await sleep(150);
       const relocated = path.join(dir, "moved");
@@ -1065,9 +1528,23 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await press("settings");
       await press("reopen");
       await control("card");
+      if (remux) {
+        await wait("0.20 s");
+        await wait("0.30 s");
+      }
       await press("edit");
-      await control("audio-0");
-      assert.equal(await js('document.querySelector("[data-rec=remove-cue-0]").title'), "1.1s L");
+      await control("play");
+      if (fixture) {
+        await control("audio-0");
+        assert.equal(await js('document.querySelector("[data-rec=remove-cue-0]").title'), "1.1s L");
+      } else {
+        await adjust("end", 2.2);
+        await sleep(300);
+        copiedVideo = undefined;
+        await press("copy");
+        for (let i = 0; i < 100 && !copiedVideo; i++) await sleep(60);
+        assert(copiedVideo && copiedVideo !== moved);
+      }
       await js('window.recorder.call("delete")');
       assert(fs.existsSync(moved));
       assert(!fs.existsSync(tracks));

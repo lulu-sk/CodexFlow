@@ -59,6 +59,8 @@ export type Status = {
   phase: string;
   elapsed: number;
   warning: string;
+  stemsFailed?: boolean;
+  cueLimit?: boolean;
   keys: string[];
   shortcutsDisabled?: boolean;
   file: string;
@@ -67,7 +69,7 @@ export type Status = {
   changes?: number[][];
   bytes: number;
   retained?: number;
-  audioIssue?: { source: number; ms: number };
+  audioIssues?: { source: number; ms: number }[];
   url: string;
   free?: number;
   closing?: boolean;
@@ -77,6 +79,7 @@ export type Status = {
   fileBytes?: number;
   fps?: number;
   burned?: boolean;
+  hdr?: boolean;
   removed?: number;
   micPeak?: number;
   restartRetained?: boolean;
@@ -101,7 +104,9 @@ const handles = {
 export function Recorder() {
   const { t } = useTranslation("capture");
   const [caption, setCaption] = useState(""),
+    [revision, recheck] = useState(0),
     [checked, setChecked] = useState(""),
+    [color, setColor] = useState(0),
     [quality, setQuality] = useState(0),
     [modeError, setModeError] = useState(""),
     [levels, level] = useState<number[] | null>();
@@ -159,7 +164,8 @@ export function Recorder() {
     try {
       await bridge.call(op, value);
     } catch (e) {
-      fail(String(e).match(/(protection|missing|space|bounds|mask|hardware|hdr|refresh|audio|busy)$/)?.[1] ?? "failed");
+      if (op === "start" && /(?:space|display|hdr|refresh)$/.test(String(e))) recheck(n => n + 1);
+      fail(String(e).match(/(protection|missing|space|bounds|mask|hardware|hdr|refresh|audio|busy|slow|display)$/)?.[1] ?? "failed");
     }
   }
   /** 刷新目标盘和可用设备。 */
@@ -181,6 +187,7 @@ export function Recorder() {
   }
   useEffect(() => {
     bridge.listen((data) => {
+      if (data.recheck) recheck(n => n + 1);
       if (data.restored) {
         visibleBar.current = true;
         open("");
@@ -202,21 +209,24 @@ export function Recorder() {
     void load("init");
   }, []);
   const selected = c.gains.map((g) => g >= 0).join();
-  const mode = [init?.folder, c.box.x, c.box.y, c.box.w, c.box.h, c.fps].join("|");
+  const mode = [revision, selected, c.stems, c.pid, c.birth, init?.folder, c.box.x, c.box.y, c.box.w, c.box.h, c.fps, c.output].join("|");
   useEffect(() => {
     if (!init || s.phase !== "prepare" || mode === checked) return;
     let active = true;
     setModeError("");
     const timer = setTimeout(() => {
-      void bridge.call<number>("checkMode", { ...c, gains: [-1, -1, -1], pid: 0, device: "", mic: "", marks: [] }).then(
+      void bridge.call<{ quality: number; color: number; free: number }>("checkMode", { ...c, device: "", mic: "", marks: [] }).then(
         (value) => {
           if (active) {
-            setQuality(value);
+            fail("");
+            set(v => ({ ...v, free: value.free }));
+            setQuality(value.quality);
+            setColor(value.color);
             setChecked(mode);
           }
         },
         (e) => {
-          if (active) setModeError(String(e).match(/(hardware|refresh|hdr|space|bounds)$/)?.[1] ?? "failed");
+          if (active) setModeError(String(e).match(/(hardware|refresh|hdr|space|bounds|slow|display)$/)?.[1] ?? "failed");
         },
       );
     }, 220);
@@ -343,7 +353,7 @@ export function Recorder() {
   }
   const active = c.gains.filter((g) => g >= 0).length;
   const seconds = Math.floor(
-    (((s.free ?? init.free) - 268435456) * 8) /
+    (((s.free ?? init.free) - (ready ? 536870912 : 268435456)) * 8) /
       ((live && s.rate ? s.rate * 8 : 0) ||
         recordingBitrate(b.w, b.h, c.fps, quality) +
           (active ? 128000 : 0) +
@@ -471,7 +481,7 @@ export function Recorder() {
   if (s.phase === "failed")
     return (
       <div className="rec-panel fixed left-1/4 top-1/2">
-        {label(s.warning || "fragment")} {s.required ? Math.ceil(s.required / 1048576) + " MB" : ""} {s.file}
+        {s.warning === "timeline" && label("timeline")} {label(s.warning === "timeline" ? "fragment" : s.warning || "fragment")} {s.required ? Math.ceil(s.required / 1048576) + " MB" : ""} {s.file}
         <button onClick={() => call("reveal")}>{label("reveal")}</button>
         <button onClick={() => call("close")}>
           <X />
@@ -642,7 +652,8 @@ export function Recorder() {
           <Btn onClick={() => open("discard")}>{label("discard")}</Btn>
         </div>
       )}
-      {(warning || s.restartRetained || low || (live && !s.shortcutsDisabled && s.keys.length < 2) || s.audioIssue || (ready && seconds <= 0)) && (
+      {s.cueLimit && <span role="alert">{label("cueLimit")}</span>}
+      {(warning || s.restartRetained || low || (live && !s.shortcutsDisabled && s.keys.length < 2) || !!s.audioIssues?.length || (ready && seconds <= 0)) && (
         <div
           role="alert"
           className={
@@ -655,9 +666,12 @@ export function Recorder() {
           <span className="flex-1 whitespace-normal">
             {s.restartRetained && t("barA.restartRetained")} {" "}
             {warning && label(warning)}{" "}
-            {s.audioIssue && label(["system", "appSound", "mic"][s.audioIssue.source]) + " · " + clock(s.audioIssue.ms)}
+            {s.audioIssues?.map(issue => label(["system", "appSound", "mic"][issue.source]) + " · " + clock(issue.ms)).join(" / ")}
             {live && !s.shortcutsDisabled && s.keys.length < 2 && label("keyConflict")} {(low || (ready && seconds <= 0)) && label("space")}
           </span>
+          {ready && ((modeError && mode !== checked) || seconds <= 0) && (
+            <Btn data-rec="retry-mode" onClick={() => recheck(n => n + 1)}>{t("retry")}</Btn>
+          )}
           {paused && s.warning === "app" && (
             <div className="w-40">
               <AppSelect
@@ -756,7 +770,7 @@ export function Recorder() {
       {ready && (
         <div
           className="absolute"
-          style={{ left: clamp(frame.left, work.left, right - 153), top: clamp(frame.top > work.top + 36 ? frame.top - 34 : frame.top + 6, work.top, bottom - 34) }}
+          style={{ left: clamp(frame.left, work.left, right - 310), top: clamp(frame.top > work.top + 36 ? frame.top - 34 : frame.top + 6, work.top, bottom - 34) }}
         >
           <button
             data-rec="size"
@@ -769,6 +783,7 @@ export function Recorder() {
           >
             <Maximize2 size={12} className="text-white/55" />
             {b.w} × {b.h}
+            {mode === checked && <span className="text-white/70">{color === 2 ? "HDR · HEVC Main 10" : color === 1 ? "HDR → SDR · H.264" : "SDR · H.264"}</span>}
             <ChevronDown size={12} className="text-white/45" />
           </button>
           <Pop open={panel === "size"} onClose={() => open("")} className="w-56 !p-1.5">

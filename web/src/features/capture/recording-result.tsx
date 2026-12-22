@@ -29,7 +29,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   const [menu, open] = useState(false), [confirming, setConfirming] = useState(false);
   const [hasMix, foundMix] = useState(false);
   const duration = s.elapsed / 1000, aspect = c.box.w / c.box.h;
-  const mixed = !s.tracks.length && hasMix && s.warning !== "stems";
+  const mixed = !s.tracks.length && hasMix && !s.stemsFailed && s.warning !== "stems";
   const tracks = useMemo(() => mixed ? [-1] : s.tracks, [s.tracks, mixed]);
   const audio = s.url + (mixed ? "video" : "tracks");
   const [range, select] = useState([0, s.elapsed / 1000]),
@@ -165,7 +165,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     }
   }
   /** 导出前固定编辑快照，取消后保留原片。 */
-  async function generate(solo?: number, after = "copy") {
+  async function generate(solo?: number, after = "copy", share = false) {
     if (!cut || controller.current) return;
     video.current?.pause();
     setProgress(0);
@@ -196,13 +196,13 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
           events: visible,
           style,
           gains: solo === undefined && mix ? curves : undefined,
-          solo, mixed,
+          solo, mixed, share,
         });
       });
       if (solo !== undefined) notify("saved");
       else {
         const bytes = await api.call<number>("fileBytes", path);
-        save({ key, path, bytes });
+        if (!share) save({ key, path, bytes });
         if (!abort.signal.aborted) await action(after, path);
       }
     } catch {
@@ -220,7 +220,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   const name = source.split(/[\\/]/).pop();
   const folder = s.file.slice(0, Math.max(s.file.lastIndexOf("/"), s.file.lastIndexOf("\\")));
   const bytes = version ? saved.bytes : s.fileBytes;
-  const info = <>{c.box.w} × {c.box.h}{s.fps && <> · {s.fps} {t("reviewA.frames")}</>}{!!bytes && <> · {(bytes / 1048576).toFixed(1)} MB</>}</>;
+  const info = <>{s.hdr && (version && visible.length ? "SDR · H.264 · " : "HDR · HEVC Main 10 · ")}{c.box.w} × {c.box.h}{s.fps && <> · {s.fps} {t("reviewA.frames")}</>}{!!bytes && <> · {(bytes / 1048576).toFixed(1)} MB</>}</>;
   const lanes = tracks.map((id, i) => {
     const active = c.gains.flatMap((g, j) => g >= 0 ? [j] : []);
     const sourceId = id === -1 && active.length === 1 ? active[0] : id;
@@ -295,8 +295,11 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   </button>;
   const cancel = <button data-rec="copy-cancel" onClick={() => controller.current?.abort()} className="w-full rounded-apple-sm py-1 text-xs text-white/60 hover:bg-white/10">{t("reviewA.cancel")}</button>;
   const warnings = <div className="empty:hidden text-xs text-[#ffb098]">
+    {s.hdr && visible.length > 0 && <p role="status">{t("barA.hdrCopy")}</p>}
+    {s.cueLimit && <p role="alert">{label("cueLimit")}</p>}
+    {s.stemsFailed && s.warning !== "stems" && <p role="alert">{label("stemsError")}</p>}
     {s.warning && <p role="alert">{label(s.warning === "stems" ? "stemsError" : s.warning)}</p>}
-    {s.audioIssue && <p role="alert">{label(["system", "appSound", "mic"][s.audioIssue.source])} · {(s.audioIssue.ms / 1000).toFixed(2)} s</p>}
+    {s.audioIssues?.map(issue => <p key={issue.source} role="alert">{label(["system", "appSound", "mic"][issue.source])} · {(issue.ms / 1000).toFixed(2)} s</p>)}
     {!!s.retained && <button onClick={() => action("retained")}>{label("retained")} · {(s.retained / 1048576).toFixed(2)} MB</button>}
   </div>;
   return <div className="pf-root dark fixed inset-0 select-none text-white antialiased">
@@ -304,7 +307,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       <fieldset className="min-w-0" disabled={editing || busy || confirming}>
         <button className="group relative block w-full overflow-hidden bg-black" onClick={() => review(true)} aria-label={label("preview")}>
           <div className="w-[340px] max-w-[calc(100vw-40px)]" style={{ aspectRatio: Math.max(aspect, 1.3) }}>
-          {!editing && <video muted src={s.url + "video"} className="block size-full object-cover"
+          {!editing && duration <= 600 && <video muted src={s.url + "video"} className="block size-full object-cover"
             onLoadedMetadata={e => { e.currentTarget.currentTime = cut ? (cut.start + cut.end) / 2 : duration / 2; }} />}
           </div>
           <span className="absolute inset-0 flex items-center justify-center bg-black/10 transition-colors group-hover:bg-black/35">
@@ -320,6 +323,8 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
           <div className="mt-1.5 truncate select-text text-xs text-white/75" title={source}>{name}</div>
           <div className="mt-0.5 text-[11px] tabular-nums text-white/45">{info}</div>
           {warnings}
+          {s.hdr && !visible.length && <button data-rec="share-copy" className="mt-2 text-xs text-[#4da3ff]" disabled={busy || !cut}
+            onClick={() => void generate(undefined, "copy", true)}>{t("barA.share")} · SDR / H.264</button>}
           {needsExport && <div className="mt-2.5 flex items-center gap-1.5 rounded-apple-sm bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/65">
             <MousePointerClick size={13} className="text-[#4da3ff]" />{changed ? t("reviewA.cardChanges") : t("reviewA.cardHints", { total: visible.length })}
           </div>}
@@ -402,7 +407,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                   <div className={heading}><MousePointerClick size={14} className="text-white/50" />{t("reviewA.input")}<span className="ml-auto text-[11px] font-normal text-white/45">{!s.burned && t("reviewA.count", { total: visible.length })}</span></div>
                   {s.burned ? <div className="text-[11px] text-white/45">{t("reviewA.burned")}</div> : <>
                     <div className="mb-2 flex items-center gap-4 text-[13px]">
-                      {(["clicks", "keys"] as const).map(k => <label key={k} className="flex items-center gap-2"><Switch on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />{t("reviewA." + k)}</label>)}
+                      {(["clicks", "keys"] as const).map(k => <label key={k} className="flex items-center gap-2"><Switch id={"hint-" + k} on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />{t("reviewA." + k)}</label>)}
                     </div>
                     <div className="mb-2 flex items-center gap-2 text-xs text-white/60"><label className="relative w-14 cursor-pointer">{label("color")}<input type="color" aria-label={label("color")} value={style.color} onChange={e => setStyle({ ...style, color: e.target.value })} className="absolute inset-0 size-full cursor-pointer opacity-0" /></label>
                       {swatches.map(color => <button key={color} aria-label={label("color") + " " + color} onClick={() => setStyle({ ...style, color })}
@@ -427,7 +432,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                     </div>
                     <div className="flex items-center gap-2"><Slider id={"track-" + i} className="min-w-0 flex-1" value={lane.gain} max={200} onChange={v => gain(i, v)} label={lane.name} />
                       <span className="w-9 text-right text-[11px] tabular-nums text-white/45">{lane.gain}%</span></div>
-                  </div>) : <div className="text-[11px] text-white/45">{s.warning === "stems" ? label("stemsError") : t("reviewA.noSound")}</div>}
+                  </div>) : <div className="text-[11px] text-white/45">{s.stemsFailed || s.warning === "stems" ? label("stemsError") : t("reviewA.noSound")}</div>}
                 </section>
               </fieldset>
             </div>

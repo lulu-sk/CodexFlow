@@ -146,14 +146,16 @@ it.each(["space", "remux", "verify", "publish", "stems", "edit"])("R04 注入 %s
   const fail = () => { throw Error(stage); };
   const fallback = stage === "space" || stage === "remux";
   const scope = { recordingStep, phase: "recording", release: vi.fn(), child: undefined, emit: vi.fn(), join: path.join, dir: "sample", discard: false,
-    warning: "", config: { gains: [-1], editable: true, box: {} }, scan: undefined, folder: "video", helper: "helper",
+    warning: "", config: { gains: [-1], fps: 30, editable: true, box: {} }, scan: undefined, folder: "video", helper: "helper",
     index: vi.fn(async (name: string) => fallback || name.endsWith("tracks.mp4") ? fail() : { tracks: [{ video: true }], seconds: 3 }),
-    existsSync: () => false, reserve: 1, space: () => stage === "space" ? 0 : 10, restart: false,
+    existsSync: () => false, reserve: 1, space: async () => stage === "space" ? 0 : 1e9, restart: false,
+    gate: { requested: false }, previous: undefined, retirePrevious: vi.fn(), clearScanCache: vi.fn(), identity: vi.fn(), checkVideo: vi.fn(), lastStamp: vi.fn(),
+    convert: stage === "remux" ? fail : vi.fn(async () => ({ seconds: 3, last: "" })), writeNew: vi.fn(async (name: string) => { if (stage === "edit" && name.endsWith("edit.json")) fail(); }), cueLimit: false, audioIssues: [],
     run: stage === "verify" || stage === "remux" ? fail : vi.fn(), ids: stage === "stems" ? [2] : [], stemScan: undefined,
     tracks: [], stemsFailed: false, file: "output.mp4", published: false, entry: "pending", elapsed: 3000,
-    events: stage === "edit" ? [{}] : [], initialGains: [], changes: [], showResult: vi.fn(),
-    projects: "projects", project: "", basename: path.basename, audioIssue: undefined, fingerprint: vi.fn(),
-    fs: { mkdir: vi.fn(), stat: () => ({ size: 1 }), unlink: vi.fn(), link: stage === "publish" ? fail : vi.fn(), writeFile: stage === "edit" ? fail : vi.fn() } };
+    events: stage === "edit" ? [{}] : [], initialGains: [], changes: [], allowed: {}, showResult: vi.fn(),
+    projects: "projects", project: "", basename: path.basename, fingerprint: vi.fn(),
+    fs: { mkdir: vi.fn(), rename: vi.fn(), rm: vi.fn(async () => {}), stat: () => ({ size: 1 }), unlink: vi.fn(async () => {}), link: stage === "publish" ? fail : vi.fn() } };
   const run = new Function(...Object.keys(scope), completeCode + ";return async()=>{try{await complete('')}catch(e){return [published,e.message]}return [published,warning]}")(...Object.values(scope));
   expect(await run()).toEqual([stage === "edit" || stage === "stems", stage === "edit" ? "failed" : stage]);
   if (!["edit", "stems"].includes(stage)) expect(scope.fs.unlink).not.toHaveBeenCalled();

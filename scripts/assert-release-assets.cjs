@@ -67,6 +67,7 @@ function checkBeforePack() {
   requireRepoFile("dist/electron/desktop-capture.exe", "Windows 桌面截图");
   for (const file of require("./hdr/dependencies.cjs").files) requireRepoFile("dist/electron/hdr/" + file, "HDR 截图");
   requireRepoFile("dist/electron/recorder.exe", "Windows 录屏");
+  requireRepoFile("dist/electron/recording/mux.js", "HDR 分片写入线程");
   requireRepoFile("dist/electron/preload.js", "预加载脚本");
   requireRepoFile("web/dist/index.html", "前端入口");
 }
@@ -96,6 +97,7 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   for (const file of require("./hdr/dependencies.cjs").files)
     requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/hdr", file)), "HDR 截图");
   requireRepoFile(path.relative(repoRoot, recorder), "Windows 录屏");
+  requireAsarFile(archivePath, "dist\\electron\\recording\\mux.js", "HDR 分片写入线程");
   if (process.platform === "win32") require("node:child_process").execFileSync(recorder, ["probe"], { windowsHide:true, timeout:5000 });
   requireAsarFile(archivePath, "dist\\electron\\preload.js", "预加载脚本");
   requireAsarFile(archivePath, "web\\dist\\index.html", "前端入口");

@@ -76,12 +76,17 @@ export function overlay(
 }
 /** 仅读取会话协议分配的文件。 */
 export function input(url: string) {
-  return new Input({ formats: [MP4], source: new UrlSource(url, { getRetryDelay: () => null }) });
+  const source = url.startsWith("cfmovie://") && !url.endsWith("/export") ? url + "?fragments" : url;
+  return new Input({ formats: [MP4], source: new UrlSource(source, { getRetryDelay: () => null }) });
 }
 /** 按原始时间轴逐段调音，试听和导出共用同一采样边界。 */
 export function applyVolume(data: Float32Array, channels: number, time: number, curve: number[][]) {
-  let i = 0;
-  while (i + 1 < curve.length && curve[i + 1][0] <= time * 1000) i++;
+  let i = 0, high = curve.length;
+  while (i + 1 < high) {
+    const mid = (i + high) >>> 1;
+    if (curve[mid][0] <= time * 1000) i = mid;
+    else high = mid;
+  }
   for (let start = 0; start < data.length; i++) {
     const end = i + 1 === curve.length ? data.length :
       Math.min(data.length, Math.round((curve[i + 1][0] - time * 1000) * 48) * channels);
@@ -158,12 +163,13 @@ export async function render(
   progress: (p: number) => void,
   mode: "current" | "middle" | "source" = "source",
   mixed = false,
+  share = false,
 ) {
   const { start, end } = cut,
     source = input(url + "video"),
     stems = gains || solo !== undefined ? input(url + (mixed ? "video" : "tracks")) : undefined;
   const output = new Output({
-    format: new Mp4OutputFormat({ fastStart: false }),
+    format: new Mp4OutputFormat({ fastStart: end - start > 600 ? "fragmented" : false }),
     target: new StreamTarget(new WritableStream({ write: (chunk) => api.call("write", chunk) }), {
       chunked: true,
       chunkSize: 1024 * 1024,
@@ -173,12 +179,15 @@ export async function render(
     const track = (await source.getPrimaryVideoTrack())!,
       sound = solo !== undefined ? (await stems!.getAudioTracks())[solo] : await source.getPrimaryAudioTrack();
     if (solo !== undefined) events = [];
+    const codec = await track.getCodec();
+    if (codec !== "avc" && codec !== "hevc") throw Error("codec");
+    const redraw = !!events.length || (codec === "hevc" && share && solo === undefined);
     const canvas = new OffscreenCanvas(
-      events.length ? await track.getDisplayWidth() : 1,
-      events.length ? await track.getDisplayHeight() : 1,
+      redraw ? await track.getDisplayWidth() : 1,
+      redraw ? await track.getDisplayHeight() : 1,
     );
     const ctx = canvas.getContext("2d")!;
-    const video = events.length
+    const video = redraw
       ? new VideoSampleSource({
           codec: "avc",
           keyFrameInterval: 1,
@@ -186,7 +195,7 @@ export async function render(
             mode === "current" ? 0 : Math.round((await track.computePacketStats(60)).averagePacketRate), mode),
           hardwareAcceleration: "prefer-hardware",
         })
-      : new EncodedVideoPacketSource("avc");
+      : new EncodedVideoPacketSource(codec);
     const audio = gains
       ? new AudioSampleSource({ codec: "aac", bitrate: 128000 })
       : new EncodedAudioPacketSource("aac");
@@ -194,6 +203,19 @@ export async function render(
     if (sound) output.addAudioTrack(audio);
     await api.call("create", solo !== undefined);
     await output.start();
+    // 分片只保留当前段。限制两轨输入进度差，避免快轨积压整段压缩包。
+    const positions = [start, start];
+    let wake: (() => void) | undefined;
+    /** 只有领先的一轨会等待，另一轨推进或结束时唤醒它。 */
+    function pace(id: number, time: number) {
+      positions[id] = time;
+      if (time >= positions[1 - id] - 1) {
+        wake?.();
+        wake = undefined;
+      }
+      if (time > positions[1 - id] + 1 && Number.isFinite(time))
+        return new Promise<void>(resolve => { wake = resolve; });
+    }
     /** 画面特效只渲染用户保留的区间。 */
     async function pictures() {
       if (solo !== undefined) return;
@@ -205,7 +227,7 @@ export async function render(
             if (frame.timestamp < start - 1e-6 || frame.timestamp + frame.duration > end + 1e-6) continue;
             const time = frame.timestamp * 1000, timestamp = Math.max(0, frame.timestamp - start);
             while (next < events.length && events[next].time <= time) next++;
-            if (next && time - events[next - 1].time < style.duration) {
+            if (codec === "hevc" || (next && time - events[next - 1].time < style.duration)) {
               frame.draw(ctx, 0, 0);
               overlay(ctx, events, style, frame.timestamp, start);
               const sample = new VideoSample(canvas, { timestamp, duration: frame.duration });
@@ -218,6 +240,7 @@ export async function render(
               frame.setTimestamp(timestamp);
               await video.add(frame);
             }
+            await pace(0, time / 1000);
             progress(timestamp / (end - start));
           } finally {
             frame.close();
@@ -235,6 +258,7 @@ export async function render(
           if (p.timestamp + p.duration > end + 1e-7) break;
           next = p.timestamp + p.duration;
           await video.add(p.clone({ timestamp: p.timestamp - start }), { decoderConfig });
+          await pace(0, p.timestamp);
           progress((p.timestamp - start) / (end - start));
         }
         if (Math.abs(next - end) > 1e-6) throw Error("cut");
@@ -251,6 +275,7 @@ export async function render(
           signal.throwIfAborted();
           if (p.timestamp < start) continue;
           if (p.timestamp + p.duration > end + 1e-7) break;
+          await pace(1, p.timestamp);
           await audio.add(p.clone({ timestamp: p.timestamp - start }), { decoderConfig });
         }
       } else {
@@ -289,6 +314,7 @@ export async function render(
               timestamp: first.timestamp - start,
             });
             try {
+              await pace(1, first.timestamp);
               await audio.add(sample);
             } finally {
               sample.close();
@@ -300,12 +326,16 @@ export async function render(
       }
       audio.close();
     }
-    await Promise.all([pictures(), sounds()]);
+    await Promise.all([pictures().finally(() => pace(0, Infinity)), sounds().finally(() => pace(1, Infinity))]);
     signal.throwIfAborted();
     await output.finalize();
     await api.call("seal");
+    const before = !redraw && codec === "hevc" ? await track.getColorSpace() : undefined;
+    source.dispose();
+    stems?.dispose();
     const check = input(url + "export");
     try {
+      let finalStamp = 0;
       const tracks = await check.getTracks();
       if (tracks.length !== Number(solo === undefined) + Number(!!sound)) throw Error("tracks");
       for (const t of tracks) {
@@ -317,6 +347,7 @@ export async function render(
           signal.throwIfAborted();
           if (!(p.duration > 0) || p.timestamp < 0 || Math.abs(p.timestamp - next) > (next ? 0 : edge) + 0.0001)
             throw Error("sync");
+          if (t.isVideoTrack()) finalStamp = p.timestamp;
           next = p.timestamp + p.duration;
         }
         if (!next || next > end - start + (gains ? edge * 2 : 0) + 0.0001 || next < end - start - edge * 2 - 0.0001)
@@ -325,10 +356,18 @@ export async function render(
       if (solo === undefined) {
         const v = (await check.getPrimaryVideoTrack())!,
           sink = new VideoSampleSink(v);
-        for (const time of [0, Math.max(0, end - start - 0.01)]) {
-          const sample = await sink.getSample(time);
+        if (await v.getCodec() !== (redraw ? "avc" : codec)) throw Error("codec");
+        if (!redraw && codec === "hevc") {
+          const after = await v.getColorSpace();
+          if (String(after.transfer) !== "pq" || String(after.primaries) !== "bt2020" || String(after.matrix) !== "bt2020-ncl" ||
+            after.fullRange !== false || before?.transfer !== after.transfer) throw Error("color");
+        }
+        for (const time of [0, finalStamp]) {
+          const sample = await sink.getSample(time + 0.000001);
           if (!sample) throw Error("decode");
+          const stamp = sample.timestamp;
           sample.close();
+          if (Math.abs(stamp - time) > 0.00001) throw Error("decode");
         }
       }
     } finally {

@@ -14,6 +14,9 @@
 UINT32 averageBitrate(int w, int h, int fps) {
   return UINT32(std::clamp(1LL * w * h * fps / 20, 1200000LL, 50000000LL));
 }
+#include "../hdr/white.h"
+#include "color.h"
+#include "channel.h"
 #include "native.h"
 #include "intel.h"
 // 生成统一的逐行视频媒体类型。
@@ -71,9 +74,13 @@ void put(IMFSinkWriter *sw, DWORD stream, IMFMediaBuffer *buf, int64_t start, in
   OK(sample->AddBuffer(buf));
   OK(sample->SetSampleTime(start));
   OK(sample->SetSampleDuration(end - start));
-  OK(sw->WriteSample(stream, sample.Get()));
+  if (!sw) {
+    OK(mixEncoder.encoder->ProcessInput(0, sample.Get(), 0));
+    mixEncoder.receive();
+  } else OK(sw->WriteSample(stream, sample.Get()));
 }
 struct Screen {
+  ColorPass pass;
   ComPtr<ID3D11Device> dev;
   ComPtr<ID3D11DeviceContext> ctx;
   ComPtr<ID3D11VideoDevice> vd;
@@ -93,8 +100,8 @@ struct Screen {
   unsigned requests = 0, failed = 0;
   HRESULT forceResult = S_OK;
   DWORD index;
-  // 只选择目标屏幕所在的适配器，拒绝未做色调映射的 HDR。
-  static ComPtr<IDXGIAdapter1> findAdapter(HMONITOR monitor, bool intelTest = false) {
+  // 每次探测都重新枚举，缓存键包括驱动、颜色模式与参考白。
+  static ComPtr<IDXGIAdapter1> findAdapter(HMONITOR monitor, bool intelTest = false, float *level = nullptr) {
     ComPtr<IDXGIFactory1> factory;
     OK(CreateDXGIFactory1(IID_PPV_ARGS(&factory)));
     ComPtr<IDXGIAdapter1> adapter;
@@ -116,7 +123,12 @@ struct Screen {
         DXGI_OUTPUT_DESC1 d;
         OK(current->GetDesc1(&d));
         if (d.Monitor == monitor) {
-          require(d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020, "hdr");
+          float white = whiteLevel(d.DeviceName);
+          // 远程桌面等环境查不到颜色状态。显卡未报告 HDR 时按普通屏幕录制。
+          if (d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) white = std::max(white, 0.f);
+          else require(white > 0, "hdr");
+          if (level) *level = white;
+          printf("white %.3f\n", white);
           adapter = a;
           LARGE_INTEGER driver{};
           a->CheckInterfaceSupport(__uuidof(IDXGIDevice), &driver);
@@ -131,7 +143,7 @@ struct Screen {
   bool bt709;
   UINT vendor;
   // 只有试验入口可在无显示器连接的核显上生成合成画面。
-  Screen(HMONITOR monitor, UINT w, UINT h, UINT fps, bool color, bool intelTest) : bt709(color) {
+  Screen(HMONITOR monitor, UINT w, UINT h, UINT fps, bool color, bool intelTest, bool synthetic) : bt709(color) {
     auto adapter = findAdapter(monitor, intelTest);
     DXGI_ADAPTER_DESC1 info{};
     OK(adapter->GetDesc1(&info));
@@ -145,40 +157,46 @@ struct Screen {
     UINT token;
     OK(MFCreateDXGIDeviceManager(&token, &manager));
     OK(manager->ResetDevice(dev.Get(), token));
-    OK(dev.As(&vd));
-    OK(ctx.As(&vc));
-    D3D11_VIDEO_PROCESSOR_CONTENT_DESC c{};
-    c.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
-    c.InputWidth = c.OutputWidth = w;
-    c.InputHeight = c.OutputHeight = h;
-    c.InputFrameRate = c.OutputFrameRate = {fps, 1};
-    OK(vd->CreateVideoProcessorEnumerator(&c, &formats));
-    OK(vd->CreateVideoProcessor(formats.Get(), 0, &processor));
-    vc->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
-    if (bt709) {
-      constexpr auto rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
-      constexpr auto yuv = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
-      ComPtr<ID3D11VideoProcessorEnumerator1> check;
-      ComPtr<ID3D11VideoContext1> colorContext;
-      OK(formats.As(&check));
-      OK(vc.As(&colorContext));
-      BOOL supported = FALSE;
-      OK(check->CheckVideoProcessorFormatConversion(DXGI_FORMAT_B8G8R8A8_UNORM, rgb, DXGI_FORMAT_NV12, yuv, &supported));
-      require(supported, "hardware");
-      colorContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, rgb);
-      colorContext->VideoProcessorSetOutputColorSpace1(processor.Get(), yuv);
+    if (route != 2) {
+      OK(dev.As(&vd));
+      OK(ctx.As(&vc));
+      D3D11_VIDEO_PROCESSOR_CONTENT_DESC c{};
+      c.InputFrameFormat = D3D11_VIDEO_FRAME_FORMAT_PROGRESSIVE;
+      c.InputWidth = c.OutputWidth = w;
+      c.InputHeight = c.OutputHeight = h;
+      c.InputFrameRate = c.OutputFrameRate = {fps, 1};
+      OK(vd->CreateVideoProcessorEnumerator(&c, &formats));
+      OK(vd->CreateVideoProcessor(formats.Get(), 0, &processor));
+      vc->VideoProcessorSetStreamAutoProcessingMode(processor.Get(), 0, FALSE);
+      if (bt709) {
+        constexpr auto rgb = DXGI_COLOR_SPACE_RGB_FULL_G22_NONE_P709;
+        constexpr auto yuv = DXGI_COLOR_SPACE_YCBCR_STUDIO_G22_LEFT_P709;
+        ComPtr<ID3D11VideoProcessorEnumerator1> check;
+        ComPtr<ID3D11VideoContext1> colorContext;
+        OK(formats.As(&check));
+        OK(vc.As(&colorContext));
+        BOOL supported = FALSE;
+        OK(check->CheckVideoProcessorFormatConversion(DXGI_FORMAT_B8G8R8A8_UNORM, rgb, DXGI_FORMAT_NV12, yuv, &supported));
+        require(supported, "hardware");
+        colorContext->VideoProcessorSetStreamColorSpace1(processor.Get(), 0, rgb);
+        colorContext->VideoProcessorSetOutputColorSpace1(processor.Get(), yuv);
+      }
     }
     desc.Width = w;
     desc.Height = h;
     desc.MipLevels = desc.ArraySize = desc.SampleDesc.Count = 1;
-    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+    desc.Format = route ? DXGI_FORMAT_R16G16B16A16_FLOAT : DXGI_FORMAT_B8G8R8A8_UNORM;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
     OK(dev->CreateTexture2D(&desc, nullptr, &base));
+    desc.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
     OK(dev->CreateTexture2D(&desc, nullptr, &canvas));
-    D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
-    in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
-    OK(vd->CreateVideoProcessorInputView(canvas.Get(), formats.Get(), &in, &input));
-    desc.Format = DXGI_FORMAT_NV12;
+    if (route) pass.init(dev.Get(), ctx.Get(), base.Get(), canvas.Get(), w, h, synthetic);
+    if (route != 2) {
+      D3D11_VIDEO_PROCESSOR_INPUT_VIEW_DESC in{};
+      in.ViewDimension = D3D11_VPIV_DIMENSION_TEXTURE2D;
+      OK(vd->CreateVideoProcessorInputView(canvas.Get(), formats.Get(), &in, &input));
+    }
+    desc.Format = route == 2 ? DXGI_FORMAT_P010 : DXGI_FORMAT_NV12;
     desc.BindFlags = D3D11_BIND_RENDER_TARGET;
     ComPtr<ID2D1Factory> draw;
     OK(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, draw.GetAddressOf()));
@@ -186,7 +204,7 @@ struct Screen {
     OK(canvas.As(&surface));
     auto props =
         D2D1::RenderTargetProperties(D2D1_RENDER_TARGET_TYPE_DEFAULT,
-                                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE), 96, 96);
+                                     D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, route == 2 ? D2D1_ALPHA_MODE_PREMULTIPLIED : D2D1_ALPHA_MODE_IGNORE), 96, 96);
     OK(draw->CreateDxgiSurfaceRenderTarget(surface.Get(), props, &target));
     OK(target->CreateSolidColorBrush(D2D1::ColorF(0u), &brush));
     // 与浮条预览的 8 × 8 箭头按 3 像素线宽换算，每帧仅变换方向和位置。
@@ -218,7 +236,7 @@ struct Screen {
     native->sink = sw;
     if (icq) static_cast<IntelEncoder *>(native.get())->open(dev.Get(), icq);
     else static_cast<NvidiaEncoder *>(native.get())->open(dev.Get(), look, minQP, reference);
-    textures.resize(look ? look + 4 : 1);
+    textures.resize(look ? look + 4 : ring);
     auto allocation = desc;
     if (icq) {
       allocation.Width = (desc.Width + 15) & ~15;
@@ -227,6 +245,10 @@ struct Screen {
       vc->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &crop);
     }
     for (auto &texture : textures) OK(dev->CreateTexture2D(&allocation, nullptr, &texture));
+    if (route == 2) {
+      for (auto &texture : textures) pass.bind(dev.Get(), texture.Get());
+      return;
+    }
     auto type = video(MFVideoFormat_H264, desc.Width, desc.Height, fps, true);
     OK(sw->AddStream(type.Get(), &index));
     native->stream = index;
@@ -331,7 +353,11 @@ struct Screen {
   void send(IMFSinkWriter *sw, int64_t start, int64_t end, bool key) {
     if (native) {
       auto texture = textures[current++ % textures.size()].Get();
-      convert(texture);
+      if (route == 2) {
+        auto slot = (current - 1) % textures.size();
+        pass.draw(pass.luma.Get(), pass.ys[slot].Get());
+        pass.draw(pass.chroma.Get(), pass.uvs[slot].Get(), 2);
+      } else convert(texture);
       native->submit(texture, key);
       if (key) requests++;
       return;
