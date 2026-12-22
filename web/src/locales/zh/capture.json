@@ -57,6 +57,7 @@
     "size": "文字大小",
     "duration": "停留",
     "bottom": "离底部",
+    "byButton": "按键位区分",
     "removeHint": "在时间轴上悬停某条提示可单独删掉。",
     "restore": "恢复 {total} 条",
     "remove": "删除这条提示",

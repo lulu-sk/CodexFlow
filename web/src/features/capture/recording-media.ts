@@ -18,6 +18,8 @@ import {
 } from "mediabunny";
 import type { Cue } from "../../../../electron/recording/region";
 import { recordingBitrate } from "../../../../electron/recording/encoding";
+import { activeHints, drawClick, drawKeys } from "./recording-hints";
+/** 尺寸为成片像素，颜色留空时按鼠标键区分。 */
 export type Style = { color: string; size: number; duration: number; bottom: number; clicks: boolean; keys: boolean };
 export type Cut = { start: number; end: number };
 /** 预览、导出和基准使用同一组可见事件。 */
@@ -42,37 +44,8 @@ export function overlay(
   time: number,
   start: number,
 ) {
-  ctx.save();
-  ctx.strokeStyle = ctx.fillStyle = style.color;
-  ctx.lineWidth = 3;
-  ctx.font = "bold " + style.size + "px Segoe UI";
-  let row = 0;
-  // 事件按录制时间递增，长片跳转时只遍历当前仍可见的提示。
-  let low = 0,
-    high = events.length;
-  while (low < high) {
-    const middle = (low + high) >>> 1;
-    if (events[middle].time <= time * 1000) low = middle + 1;
-    else high = middle;
-  }
-  for (let i = low - 1; i >= 0; i--) {
-    const e = events[i];
-    if (e.time < start * 1000 || time * 1000 - e.time >= style.duration) break;
-    if (e.label.length === 1) {
-      if (!style.clicks) continue;
-      ctx.beginPath();
-      ctx.arc(e.x, e.y, style.size * 0.8, 0, Math.PI * 2);
-      ctx.stroke();
-      ctx.fillText(e.label, e.x + style.size, e.y);
-    } else if (style.keys) {
-      const y = ctx.canvas.height - style.bottom - row++ * (style.size + 12);
-      ctx.fillStyle = "#17181ddd";
-      ctx.fillRect(12, y - style.size, ctx.measureText(e.label).width + 20, style.size + 10);
-      ctx.fillStyle = style.color;
-      ctx.fillText(e.label, 22, y);
-    }
-  }
-  ctx.restore();
+  for (const hint of activeHints(events, style, time, start))
+    (hint.event.label.length === 1 ? drawClick : drawKeys)(ctx, hint, style);
 }
 /** 仅读取会话协议分配的文件。 */
 export function input(url: string) {

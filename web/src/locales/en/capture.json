@@ -57,6 +57,7 @@
     "size": "Text size",
     "duration": "Duration",
     "bottom": "Offset",
+    "byButton": "By button",
     "removeHint": "Hover over a timeline hint to remove it.",
     "restore": "Restore {total}",
     "remove": "Delete hint",

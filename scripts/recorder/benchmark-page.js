@@ -255,7 +255,7 @@ export async function copy(mode, end) {
         original.draw(ref, 0, 0);
         overlay(ref, events, style, original.timestamp, 0);
         frame.draw(actual, 0, 0);
-        const roi = frame.timestamp < 1.5 ? [900, 490, 384, 128] : [0, 952, 384, 128];
+        const roi = frame.timestamp < 1.5 ? [900, 490, 384, 128] : [768, 952, 384, 128];
         scores.push(similarity(ref.getImageData(...roi).data, actual.getImageData(...roi).data));
       } finally {
         frame.close();

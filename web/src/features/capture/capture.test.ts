@@ -1,5 +1,6 @@
 import { expect, it, vi } from "vitest";
 import { applyVolume, exportBitrate, visibleEvents } from "./recording-media";
+import { activeHints } from "./recording-hints";
 import { recordingBitrate } from "../../../../electron/recording/encoding";
 import { pinAnchor } from "../../../../electron/captureGeometry";
 
@@ -19,6 +20,24 @@ it("只保留启用且位于裁剪区间内的提示", () => {
   const events = ["L", "Ctrl+C", "Ctrl+V"].map((label, time) => ({ label, time, x: 0, y: 0 }));
   expect(visibleEvents(events, { start: 0.001, end: 0.002 }, style)).toEqual([events[1]]);
   expect(visibleEvents(events, null, { ...style, keys: false })).toEqual([]);
+});
+
+it("快捷键和滚轮只显示最新一条并合并连续次数，点击各自显示", () => {
+  const style = { color: "", size: 20, bottom: 36, duration: 1400, clicks: true, keys: true };
+  const events = ([[0, "Ctrl+Z"], [100, "L"], [200, "Ctrl+Z"], [300, "L"], [400, "↓"], [500, "↓"], [1700, "Ctrl+Z"], [1800, "Ctrl+C"]] as const)
+    .map(([time, label]) => ({ time, label, x: 0, y: 0 }));
+  /** 列出某一时刻显示的内容与次数。 */
+  const at = (time: number, start = 0, patch = {}) =>
+    activeHints(events, { ...style, ...patch }, time, start).map(h => h.event.label + h.count);
+  expect(at(0.6)).toEqual(["↓2", "L1", "Ctrl+Z2", "L1"]);
+  // 点击先于快捷键消失，裁掉的事件不计数。
+  expect(at(1.5)).toEqual(["Ctrl+Z2"]);
+  expect(at(0.6, 0.15)).toEqual(["↓2", "L1", "Ctrl+Z1"]);
+  expect(at(1.75)).toEqual(["Ctrl+Z1"]);
+  expect(at(1.85)).toEqual(["Ctrl+C1"]);
+  expect(at(0.6, 0, { keys: false })).toEqual(["↓2", "L1", "L1"]);
+  expect(at(0.6, 0, { clicks: false })).toEqual(["Ctrl+Z2"]);
+  expect(at(3.3)).toEqual([]);
 });
 
 it("重混按原时间轴恢复分段音量，裁剪不重置静音", () => {

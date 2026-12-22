@@ -1303,7 +1303,7 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
     }
     const reds = [];
     if (direct && hdr) {
-      // HDR 播放器会映射亮度，按半径核对点击前后红色圆环的覆盖率。
+      // HDR 播放器会映射亮度，按半径核对点击前后左侧蓝色半环的覆盖率。
       const coverage = await js(`(async () => {
         const v = document.querySelector("video"), g = document.createElement("canvas").getContext("2d");
         const result = [];
@@ -1311,32 +1311,33 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
         v.currentTime = 0;
         await v.play();
         // 等解码帧真正送达，定位结束时画布仍可能读到上一帧。
-        // 底图的移动色块也可能呈红色。点击前取多帧基线，点击后仍要求整圈覆盖。
+        // 底图的移动色块也可能呈蓝色。点击前取多帧基线，点击后仍要求整段覆盖。
         for (const at of [.06, .19, .32, .7]) {
           let shown = 0;
           do {
             shown = await new Promise(resolve => v.requestVideoFrameCallback((_, info) => resolve(info.mediaTime)));
           } while (shown < at);
           if (shown > Math.min(at + .2, at < .5 ? .49 : 1)) throw Error("late frame " + shown);
-          g.drawImage(v, v.videoWidth / 2 - 25, v.videoHeight / 2 - 25, 50, 50, 0, 0, 50, 50);
+          g.drawImage(v, v.videoWidth / 2 - 25 * ${display.scaleFactor}, v.videoHeight / 2 - 25 * ${display.scaleFactor}, 50 * ${display.scaleFactor}, 50 * ${display.scaleFactor}, 0, 0, 50, 50);
           const data = g.getImageData(0, 0, 50, 50).data;
-          let red = 0, total = 0;
+          let blue = 0, total = 0;
           for (let i = 0; i < 2500; i++) {
-            if (Math.abs(Math.hypot(i % 50 - 24.5, Math.floor(i / 50) - 24.5) - 20) > 1.5) continue;
-            if (data[4*i] > Math.max(data[4*i+1], data[4*i+2]) + 35) red++;
+            const x = i % 50 - 24.5, y = Math.floor(i / 50) - 24.5;
+            if (x > -10 || Math.abs(Math.hypot(x, y) - 19) > 1.5) continue;
+            if (data[4*i+2] > Math.max(data[4*i], data[4*i+1]) + 35) blue++;
             total++;
           }
-          result.push(red / total);
+          result.push(blue / total);
         }
         v.pause();
         return result;
       })()`);
       assert(coverage[3] > .9 && coverage[3] > Math.min(...coverage.slice(0, 3)) + .1, JSON.stringify(coverage));
     } else if (direct) {
-      const red = await js(
-        'new Promise(resolve=>{const v=document.querySelector("video"),c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;v.onseeked=()=>{const g=c.getContext("2d");g.drawImage(v,0,0);const data=g.getImageData(c.width/2-25,c.height/2-25,50,50).data;let count=0;for(let i=0;i<data.length;i+=4)if(data[i]>180 && data[i+1]<120)count++;resolve(count)};v.currentTime=.7})',
+      const blue = await js(
+        'new Promise(resolve=>{const v=document.querySelector("video"),c=document.createElement("canvas");c.width=v.videoWidth;c.height=v.videoHeight;v.onseeked=()=>{const g=c.getContext("2d"),s=' + display.scaleFactor + ';g.drawImage(v,0,0);const data=g.getImageData(c.width/2-25*s,c.height/2-25*s,25*s,50*s).data;let count=0;for(let i=0;i<data.length;i+=4)if(data[i+2]>200 && data[i]<130)count++;resolve(count)};v.currentTime=.7})',
       );
-      assert(red > 100, "missing embedded click");
+      assert(blue > 100, "missing embedded click " + blue);
     }
     assert(
       await js(
@@ -1402,6 +1403,10 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await press("remove-cue-0");
       await sleep(200);
       assert.equal(await js('document.querySelector("[data-rec=remove-cue-0]").title'), "1.1s L");
+      // 点击时间轴提示后停在暂停画面，也要能看到对应的圆环。
+      await js('document.querySelector("[data-rec=remove-cue-0]").previousElementSibling.click()');
+      await sleep(200);
+      assert(await js('(()=>{const c=document.querySelector("canvas.pointer-events-none"),d=c.getContext("2d").getImageData(0,0,c.width,c.height).data;let n=0;for(let i=3;i<d.length;i+=4)if(d[i]>200)n++;return n})()') > 100, "missing preview click");
       await press("audio-0");
       for (let i = 0; i < 40 && !fs.readdirSync(dir).some((f) => f.endsWith(".m4a")); i++) await sleep(100);
       assert(fs.readdirSync(dir).some((f) => f.endsWith(".m4a")));

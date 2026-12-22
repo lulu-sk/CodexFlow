@@ -122,9 +122,11 @@ function CueLane({ events, style, remove, seek, duration, width }: Pick<Props, "
           {events.slice(first, first + (open ? count : 1)).map((e, offset) => {
             const i = first + offset;
             const click = e.label.length === 1;
+            // 越过淡入时间再定位，暂停画面才能看到提示。
+            const at = Math.min(duration, (e.time + Math.min(80, style.duration / 4)) / 1000);
             const title = e.time / 1000 + "s " + e.label;
             return <span key={i} className="group/cue relative flex items-center">
-              <button onClick={() => seek(e.time / 1000)} title={title} aria-label={title} className={(open ? "min-w-0 flex-1 truncate rounded px-1 py-1 text-left text-[11px] hover:bg-white/10 " : "flex items-center gap-0.5 whitespace-nowrap rounded-full border border-white/10 bg-[#2a2c33] px-1 text-[9px] leading-4 text-white/80 ") + (style[click ? "clicks" : "keys"] ? "" : "opacity-30")}>
+              <button onClick={() => seek(at)} title={title} aria-label={title} className={(open ? "min-w-0 flex-1 truncate rounded px-1 py-1 text-left text-[11px] hover:bg-white/10 " : "flex items-center gap-0.5 whitespace-nowrap rounded-full border border-white/10 bg-[#2a2c33] px-1 text-[9px] leading-4 text-white/80 ") + (style[click ? "clicks" : "keys"] ? "" : "opacity-30")}>
                 {open ? title : click ? (e.label === "L" || e.label === "R" ? <MousePointerClick className="my-[3px]" size={10} /> : <Mouse className="my-[3px]" size={10} />) : e.label}
                 {!open && count > 1 && <span>×{count}</span>}
               </button>
