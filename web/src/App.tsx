@@ -14194,7 +14194,7 @@ export default function CodexFlowManagerUI() {
         if ((state === "working" && !duringTurn) || tm.hasPendingTerminalOutput(tab.id) || tm.isPtyResizeReplayWindowActive(tab.id)
           || waitingForModel.current.has(ptyId) || modelSendState(tab.id, ptyId)) continue;
         const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: 24 });
-        if (!screen || !agentPromptReady(screen, provider, duringTurn)) continue;
+        if (!screen || !agentPromptReady(screen, provider, duringTurn, initial)) continue;
         if (interrupted || hasPendingPromptInputForTab(tab.id)) break;
         const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
           projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [] }, true);

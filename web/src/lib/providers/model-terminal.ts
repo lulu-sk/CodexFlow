@@ -68,10 +68,17 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
 }
 
 /** 联动投递与切换模型共用空输入框识别，禁止在普通命令行或授权页回车。 */
-export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
+export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false, initial = false): boolean {
   const row = inputRow(screen, provider);
   if (row < 0 || !screen.lines[row]) return false;
   const line = screen.lines[row];
+  // Claude 启动后会补绘示例。仅首次投递且光标在起点时按空框核对双边框、页脚和菜单。
+  if (initial && provider === "claude" && row === screen.cursorAbsY - screen.startAbsY && screen.cursorX === 2
+    && /^[>❯]\sTry "[^"\r\n]+"\s*$/.test(line)) {
+    const lines = screen.lines.slice();
+    lines[row] = ">";
+    return agentPromptReady({ ...screen, lines }, provider, duringTurn);
+  }
   // 只有光标仍在提示符后时，模式说明才是占位符。
   if (provider === "antigravity" && screen.cursorX !== 2 && line.trim() !== ">") return false;
   if (provider === "gemini" && row !== screen.cursorAbsY - screen.startAbsY && /^\s*[>*]/.test(screen.lines[screen.cursorAbsY - screen.startAbsY])) return false;

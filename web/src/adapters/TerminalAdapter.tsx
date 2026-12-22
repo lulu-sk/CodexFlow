@@ -39,7 +39,7 @@ export type TerminalAdapterAPI = {
   paste: (data: string) => void;
   /** 根据实际鼠标报告模式构造终端内的原生右键粘贴事件，不操作系统鼠标。 */
   readNativePasteSequence?: () => string | null;
-  onData: (cb: (data: string) => void) => () => void;
+  onData: (cb: (data: string) => void, userOnly?: boolean) => () => void;
   resize: () => { cols: number; rows: number };
   /** 只测量当前 DOM 可容纳的终端行列，不改变 xterm 当前行列。 */
   measureResize?: () => { cols: number; rows: number };
@@ -3564,10 +3564,18 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         if (anyTerm && typeof anyTerm.paste === 'function') anyTerm.paste(String(data ?? '')); else term?.write(String(data ?? ''));
       } catch { try { term?.write(String(data ?? '')); } catch {} }
     },
-    onData: (cb: (data: string) => void) => {
+    onData: (cb: (data: string) => void, userOnly = false) => {
       if (!term) ensure();
-      const d = term!.onData(cb);
-      return () => d.dispose();
+      // xterm 5.5 在用户数据前同步触发 onUserInput。若升级后内部接口缺失，保守地让所有数据中断投递。
+      let userInput = false;
+      const core = userOnly ? (term as any)._core?.coreService : undefined;
+      const source = core?.onUserInput?.(() => { userInput = true; });
+      const d = term!.onData(source ? data => {
+        if (!userInput) return;
+        userInput = false;
+        cb(data);
+      } : cb);
+      return () => { d.dispose(); source?.dispose(); };
     },
     /** 仅在应用接管鼠标时报告光标处的右键按下和释放。 */
     readNativePasteSequence: () => {

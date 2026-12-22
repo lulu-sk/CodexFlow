@@ -235,6 +235,48 @@ describe("应用内联动入口", () => {
     expect(agentPromptReady(screen, "claude")).toBe(false);
   });
 
+  it("只有 Claude 首次投递可识别光标在起点且边框完整的示例提示", async () => {
+    const { deps, tab, deliver, valid } = createControlHarness();
+    tab.providerId = "claude";
+    const action = { op: "deliver", mode: "send", tabId: tab.id, label: "", text: "第一行\n第二行" };
+    const screen = { lines: ["──────", '> Try "run tests"', "──────", "? for shortcuts"], cursorAbsY: 1, cursorX: 2, startAbsY: 0 };
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue(screen);
+    expect(await deliver("pty", action, valid)).toMatchObject({ ok: false });
+    for (const draft of ['> Try "run tests"', '> 我的草稿', '> Try "run tests" extra']) {
+      screen.lines[1] = draft;
+      screen.cursorX = draft.length;
+      expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    }
+    screen.cursorX = 2;
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    screen.lines[1] = '> Try "run tests"';
+    screen.lines[3] = "Enter to confirm";
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    screen.lines[3] = "? for shortcuts";
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it("Claude 首条多行任务只向空输入框提交一次，遇到信任确认、登录或用户输入就停止", async () => {
+    const { deps, tab, deliver, valid } = createControlHarness();
+    tab.providerId = "claude";
+    const action = { op: "deliver", mode: "send", tabId: tab.id, label: "", text: "任务\n" + "正文".repeat(500) };
+    const screen = { lines: ["──────", "❯", "──────", "? for shortcuts"], cursorAbsY: 1, startAbsY: 0 };
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue(screen);
+    deps.tm.readTerminalProgramStatus.mockReturnValueOnce({ state: "blocked", kind: "auth" });
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    screen.lines.unshift("Do you trust this folder?");
+    screen.cursorAbsY++;
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    screen.lines[0] = "";
+    deps.tm.watchTerminalInput.mockImplementationOnce((_, interrupt) => { interrupt(); });
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    expect(deps.sendCommand).not.toHaveBeenCalled();
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: tab.id }), true);
+  });
+
   it("新会话延迟登记时整段提交一次，换绑后不投递", async () => {
     const { deps, deliver, valid } = createControlHarness();
     const action = { op: "deliver", mode: "send", tabId: "created", label: "", text: "第一行\n" + "长文".repeat(3000) };
