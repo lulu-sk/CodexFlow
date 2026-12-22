@@ -61,10 +61,31 @@ void checkKeys() {
   assert(SetThreadDesktop(prior) && CloseDesktop(desk));
 }
 
+// 同一快捷键和滚轮在消失前合并计数，鼠标点击和不同内容各自独立。
+void checkHints() {
+  std::deque<Hint> hints;
+  auto push = [&](int64_t ms, const wchar_t *label) {
+    pushHint(hints, {ms * 10000, 0, 0, label});
+    return hints.back().count;
+  };
+  assert(push(0, L"Ctrl+Z") == 1);
+  assert(push(100, L"L") == 1);
+  assert(push(200, L"Ctrl+Z") == 2);
+  assert(push(300, L"L") == 1);
+  assert(push(1700, L"Ctrl+Z") == 1);
+  assert(push(1800, L"Ctrl+C") == 1);
+  assert(push(1900, L"Ctrl+Z") == 1);
+  assert(push(2000, L"↓") == 1);
+  assert(push(2100, L"↓") == 2);
+  assert(push(2200, L"↑") == 1);
+  assert(push(3000, L"↑") == 1);
+}
+
 // 检查静止、断流、关闭和高帧率首尾相差一帧的组合。
 int main() {
   _set_error_mode(_OUT_TO_STDERR);
   checkKeys();
+  checkHints();
   assert(!refreshSource(false, 100, 90, 0));
   assert(refreshSource(false, 50000001, 1, 0));
   assert(!refreshSource(false, 50000002, 1, 50000001));

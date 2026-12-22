@@ -19,6 +19,7 @@ UINT32 averageBitrate(int w, int h, int fps) {
 #include "channel.h"
 #include "native.h"
 #include "intel.h"
+#include "hints.h"
 // 生成统一的逐行视频媒体类型。
 ComPtr<IMFMediaType> video(GUID fmt, int w, int h, int fps, bool bt709) {
   ComPtr<IMFMediaType> m;
@@ -95,6 +96,7 @@ struct Screen {
   ComPtr<ID2D1SolidColorBrush> brush;
   ComPtr<ID2D1PathGeometry> arrowHead;
   ComPtr<IDWriteTextFormat> font;
+  HintArt art;
   D3D11_TEXTURE2D_DESC desc{};
   ComPtr<ICodecAPI> api;
   unsigned requests = 0, failed = 0;
@@ -220,6 +222,7 @@ struct Screen {
     OK(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory), (IUnknown **)fonts.GetAddressOf()));
     OK(fonts->CreateTextFormat(L"Segoe UI", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
                                DWRITE_FONT_STRETCH_NORMAL, 24, L"", &font));
+    art.init(target.Get(), monitor);
   }
   std::unique_ptr<NativeEncoder> native;
   std::vector<ComPtr<ID3D11Texture2D>> textures;

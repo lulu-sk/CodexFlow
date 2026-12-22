@@ -9,8 +9,8 @@ import { audition, input, overlay, safeCut, visibleEvents, type Cut, type Style 
 import { Btn, Confirm, Pop, Slider, Switch, Tip } from "./recorder-controls";
 import Timeline, { clock } from "./recording-timeline";
 
-const originalStyle: Style = { size: 32, color: "#ff5533", duration: 1000, bottom: 40, clicks: true, keys: true };
-const swatches = ["#ff5533", "#ffd60a", "#30d158", "#0a84ff", "#ffffff"];
+// 空值表示左键、右键和滚轮各用一种颜色。
+const swatches = ["", "#ff5533", "#ffd60a", "#30d158", "#0a84ff", "#ffffff"];
 const button = "flex items-center justify-center gap-1.5 rounded-apple-sm bg-white/[0.08] py-1.5 text-xs hover:bg-white/15";
 const section = "border-t border-white/[0.07] px-4 py-3";
 const heading = "mb-2 flex items-center gap-2 text-[12px] font-apple-semibold text-white/85";
@@ -24,6 +24,9 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   const [editing, edit] = useState(false),
     [note, notify] = useState("");
   const events = s.events;
+  // 与录制端一致，默认大小跟随屏幕缩放。
+  const [originalStyle] = useState<Style>(() => ({ size: Math.round(20 * devicePixelRatio), color: "", duration: 1400,
+    bottom: Math.round(36 * devicePixelRatio), clicks: true, keys: true }));
   const [style, setStyle] = useState<Style>(originalStyle);
   const [time, at] = useState(0), [playing, play] = useState(false);
   const [menu, open] = useState(false), [confirming, setConfirming] = useState(false);
@@ -409,9 +412,9 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                     <div className="mb-2 flex items-center gap-4 text-[13px]">
                       {(["clicks", "keys"] as const).map(k => <label key={k} className="flex items-center gap-2"><Switch id={"hint-" + k} on={style[k]} onChange={v => setStyle({ ...style, [k]: v })} label={t("reviewA." + k)} />{t("reviewA." + k)}</label>)}
                     </div>
-                    <div className="mb-2 flex items-center gap-2 text-xs text-white/60"><label className="relative w-14 cursor-pointer">{label("color")}<input type="color" aria-label={label("color")} value={style.color} onChange={e => setStyle({ ...style, color: e.target.value })} className="absolute inset-0 size-full cursor-pointer opacity-0" /></label>
-                      {swatches.map(color => <button key={color} aria-label={label("color") + " " + color} onClick={() => setStyle({ ...style, color })}
-                        className={"size-5 rounded-full ring-offset-2 ring-offset-[#18191c] " + (style.color === color ? "ring-2 ring-white/80" : "")} style={{ background: color }} />)}
+                    <div className="mb-2 flex items-center gap-2 text-xs text-white/60"><label className="relative w-14 cursor-pointer">{label("color")}<input type="color" aria-label={label("color")} value={style.color || "#3b9cff"} onChange={e => setStyle({ ...style, color: e.target.value })} className="absolute inset-0 size-full cursor-pointer opacity-0" /></label>
+                      {swatches.map(color => <button key={color} title={color ? undefined : t("reviewA.byButton")} aria-label={label("color") + " " + (color || t("reviewA.byButton"))} aria-pressed={style.color === color} onClick={() => setStyle({ ...style, color })}
+                        className={"size-5 rounded-full ring-offset-2 ring-offset-[#18191c] " + (style.color === color ? "ring-2 ring-white/80" : "")} style={{ background: color || "conic-gradient(#ff9500 33%, #30c864 0 66%, #3b9cff 0)" }} />)}
                     </div>
                     {([["size", 12, 100, ""], ["duration", 100, 5000, "ms"], ["bottom", 12, c.box.h, "px"]] as const).map(([k, min, max, unit]) => (
                       <label key={k} className="flex items-center gap-2 py-1 text-xs text-white/60"><span className="w-14 shrink-0">{t("reviewA." + k)}</span>

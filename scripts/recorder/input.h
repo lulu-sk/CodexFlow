@@ -7,11 +7,6 @@ void subscribe(HWND window, bool clicks, bool keys) {
                               {1, 6, DWORD(keys ? RIDEV_INPUTSINK | RIDEV_DEVNOTIFY : RIDEV_REMOVE), keys ? window : nullptr}};
   require(RegisterRawInputDevices(devices, 2, sizeof(RAWINPUTDEVICE)), "input");
 }
-struct Hint {
-  int64_t time;
-  int x, y;
-  std::wstring label;
-};
 // 把点击点和焦点窗口统一投影到成片坐标，拒绝与遮挡相交的输入。
 bool hiddenInput(const JsonArray &marks, RECT area) {
   for (auto value : marks) {
@@ -75,7 +70,7 @@ void recordHint(std::deque<Hint> &hints, const JsonArray &marks, bool editable, 
   if (editable)
     printf("event %lld %d %d %s\n", h.time / 10000, h.x, h.y, winrt::to_string(h.label).c_str());
   else
-    hints.push_back(h);
+    pushHint(hints, h);
 }
 
 // 普通字符、输入法、浮条、区域外操作和不确定的焦点均不产生事件。
@@ -135,7 +130,7 @@ void messages(std::deque<Hint> &hints, RECT area, const std::vector<CapturePart>
         }
       }
       if (!covered || covered != int64_t(r.right - r.left) * (r.bottom - r.top)) continue;
-      p = {area.left + 16, area.bottom - 52};
+      p = {(area.left + area.right) / 2, area.bottom - 52};
     }
     if (label.empty())
       continue;
@@ -158,14 +153,8 @@ void draw(Screen &gpu, JsonArray marks, std::deque<Hint> &hints, int64_t time, b
       g->FillRectangle(D2D1::RectF(i * size.width / 3, .26f * size.height, (i+1) * size.width / 3, .38f * size.height), b);
     }
   }
+  gpu.art.draw(hints, time);
   b->SetColor(D2D1::ColorF(0xff453a));
-  while (!hints.empty() && time - hints.front().time >= 10000000)
-    hints.pop_front();
-  for (auto &h : hints) {
-    if (h.label.size() == 1)
-      g->DrawEllipse(D2D1::Ellipse(D2D1::Point2F(h.x, h.y), 20, 20), b, 4);
-    g->DrawText(h.label.c_str(), UINT(h.label.size()), gpu.font.Get(), D2D1::RectF(h.x, h.y, h.x + 240, h.y + 40), b);
-  }
   for (bool mask : {false, true})
     for (auto value : marks) {
       auto m = value.GetObject();
