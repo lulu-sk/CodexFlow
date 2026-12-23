@@ -2,6 +2,54 @@ import { expect, it, vi } from "vitest";
 import { canRestoreModel, chooseModel, modelCommand, modelLaunchCommand, modelPromptReady, readCodexStatus, readModelStatus } from "./model-selection";
 import { agentPromptReady, sendNativeModelCommand } from "./model-terminal";
 
+it.each([true, false])("Claude 隐藏光标时仍须核对空框和原生页脚，全屏 %s", full => {
+  const screen = { bufferType: full ? "alternate" : "normal", cursorAbsY: 0, startAbsY: 0,
+    lines: ["✻ Working…", "", "──────", "❯ ", "──────", "auto mode on (shift+tab to cycle)" + (full ? "" : " · esc to interrupt")] };
+  expect(agentPromptReady(screen, "claude", !full)).toBe(true);
+  if (!full) expect(agentPromptReady(screen, "claude")).toBe(false);
+  screen.lines[3] = "❯ draft";
+  expect(agentPromptReady(screen, "claude", !full)).toBe(false);
+  screen.lines[3] = "❯";
+  screen.lines[1] = "Do you trust this folder?";
+  expect(agentPromptReady(screen, "claude", !full)).toBe(false);
+});
+
+it("WSL Claude 刚粘贴过长文时，灰字下方的展开提示仍属于空框", () => {
+  const lines = ["──────", "❯\u00a0ok", "──────", "  paste again to expand"];
+  const screen = { lines, bufferType: "alternate", startAbsY: 0, cursorAbsY: 1, cursorX: 2, cursorTailDim: true };
+  expect(agentPromptReady(screen, "claude")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorTailDim: false }, "claude")).toBe(false);
+  for (const [i, value] of [[0, ""], [2, ""], [3, "paste again to expand text"], [3, "Enter to confirm"]] as const) {
+    const copy = lines.slice();
+    copy[i] = value;
+    expect(agentPromptReady({ ...screen, lines: copy }, "claude")).toBe(false);
+  }
+});
+
+it("WSL Gemini 光标留在启动提示时，仍严格核对底部输入框、模型栏和草稿", () => {
+  const lines = ["Tips for getting started:", "1. Create GEMINI.md files", "2. /help for more information",
+    "3. Ask coding questions, edit code or run commands", "4. Be specific for the best results", "✦ ok", "──────",
+    " Shift+Tab to accept edits", "", " >   Type your message or @path/to/file", "", " workspace  sandbox  /model",
+    " ~/work  no sandbox  gemini-2.5-pro", "", "", ""];
+  const screen = { lines, bufferType: "normal", startAbsY: 0, cursorAbsY: 3, cursorX: 0 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorX: 4 }, "gemini")).toBe(false);
+  for (const [i, value] of [[0, ""], [3, "PS >"], [5, "Enter to confirm"], [6, ""], [8, "draft"], [9, "> draft"],
+    [10, "draft"], [11, " /model"], [12, "other"], [13, "shell >"]] as const) {
+    const copy = lines.slice();
+    copy[i] = value;
+    expect(agentPromptReady({ ...screen, lines: copy }, "gemini")).toBe(false);
+  }
+});
+
+it("Antigravity 忙时仅在同一轮次的原生空框允许追加", () => {
+  const screen = { cursorAbsY: 1, startAbsY: 0, cursorX: 2, lines: ["──────", ">", "──────", "esc to cancel   Gemini"] };
+  expect(agentPromptReady(screen, "antigravity")).toBe(false);
+  expect(agentPromptReady(screen, "antigravity", true)).toBe(true);
+  screen.lines[3] = "Enter to confirm · Esc to cancel";
+  expect(agentPromptReady(screen, "antigravity", true)).toBe(false);
+});
+
 it("模型或档位失效时不展示一键返回，变体按完整编号验证", () => {
   const model = { id: "test", name: "Test", efforts: ["low", "high"] };
   const saved = { id: "test", effort: "high" };
@@ -126,6 +174,21 @@ it("Agy 只允许完整输入框内的原生模式提示，拒绝草稿、审批
     lines.splice(2, 0, "draft");
     expect(agentPromptReady(screen, "antigravity")).toBe(false);
   }
+});
+
+it("旧版 Gemini 反向边框只接受原生页脚上方的单行空框", () => {
+  const lines = ["Shift+Tab to accept edits", "▀▀▀▀▀", " >   Type your message or @path/to/file", "▄▄▄▄▄", " workspace  sandbox  /model", " demo  no sandbox  gemini-2.5-pro", ""];
+  const screen = { lines, startAbsY: 0, cursorAbsY: 6 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorAbsY: 5 }, "gemini")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorAbsY: 3 }, "gemini")).toBe(false);
+  for (const [i, value] of [[0, "Enter to confirm"], [1, ""], [2, "> draft"], [3, ""], [4, " /model"]] as const) {
+    const copy = lines.slice();
+    copy[i] = value;
+    expect(agentPromptReady({ ...screen, lines: copy }, "gemini")).toBe(false);
+  }
+  lines.splice(3, 0, "draft");
+  expect(agentPromptReady(screen, "gemini")).toBe(false);
 });
 
 it("宽屏 Gemini 按模型列读值，目录外的当前模型只显示不添加", () => {

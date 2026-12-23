@@ -76,6 +76,16 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
 
+  it("等候发送时主动解析待写输出，保持分块顺序且不产生按键", async () => {
+    adapter.write("x".repeat(5000));
+    adapter.write("end");
+    expect(await adapter.waitForWriteDrain?.(2000)).toBe(true);
+    expect(adapter.hasPendingWriteWork?.()).toBe(false);
+    const buffer = term.buffer.active;
+    expect(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true)).toContain("end");
+    expect(outbound).toEqual([]);
+  });
+
   it.each([false, true])("Codex 首帧前窗口变矮，宽屏旧画面不混入历史，全屏指令被截断=%s", async (truncated) => {
     term.resize(247, 73);
     term.resize(169, 50);
@@ -417,6 +427,15 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     openRightClickMenu();
     Array.from(document.querySelectorAll("button")).find((button) => button.textContent === "terminal:ctx.copyLink")!.click();
     expect(copy).toHaveBeenCalledWith(url, { preferBrowser: true });
+  });
+
+  it("仅将光标后全部灰显的提示识别为建议，保留行首光标后的真草稿", async () => {
+    for (const [tail, dim] of [["\x1b[2mTry \"test\"", true], ["\x1b[2m运行 测试", true], ["运行 测试", false],
+      ["\x1b[2m建议\x1b[0m字", false], ['Try "test"', false], ['\x1b[7mT\x1b[0;2mry "test"', true],
+      ["\x1b[7m字", false], ["\x1b[7m首\x1b[0m字", false], ["\x1b[2m建\x1b[0;7m议", false]] as const) {
+      await renderTerminal("\r\x1b[2K❯\u00a0" + tail + "\x1b[0m\x1b[3G");
+      expect(adapter.readCursorTextSnapshot!({ physicalLines: true })?.cursorTailDim).toBe(dim);
+    }
   });
 
   it("读取输入行时可排除自动折行的全宽分隔线", async () => {
