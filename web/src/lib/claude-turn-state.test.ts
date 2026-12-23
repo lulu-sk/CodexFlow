@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { inspectClaudeTurnState, readClaudeTurnPhase } from "./claude-turn-state";
+import { inspectClaudeTurnState, readClaudeHookRejection, readClaudeTurnPhase } from "./claude-turn-state";
 
 const IDLE = "任务完成。\n────────────────\n❯ \n────────────────\n⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents";
 const WORKING = `${IDLE} · esc to interrupt`;
@@ -9,6 +9,15 @@ describe("Claude 运行状态与停止候选确认", () => {
     expect(readClaudeTurnPhase(WORKING)).toBe("working");
     expect(readClaudeTurnPhase(`Goal not yet met… continuing\n${WORKING}`)).toBe("working");
     expect(readClaudeTurnPhase(`* Noodling… (45m 50s · ↓ 210.0k tokens)\n◎ /goal active (45m)\n${IDLE}`)).toBe("working");
+  });
+
+  it("提交钩子尚未放行时不计工作，拦截原因只取自新的原生空闲帧", () => {
+    expect(readClaudeTurnPhase("✻ Working… (running UserPromptSubmit hook · 1s)\n" + WORKING)).toBe("unknown");
+    const marker = "∷ UserPromptSubmit operation blocked by hook:\r  [example]: blocked\r\r  Original prompt: private";
+    expect(readClaudeHookRejection({}, marker)).toBeUndefined();
+    const probe = {};
+    expect(readClaudeHookRejection(probe, "\x1b]7501;state=idle:app=claude-code\x07\r\x1b[17A" + marker.slice(0, 10))).toBeUndefined();
+    expect(readClaudeHookRejection(probe, marker.slice(10))).toBe("blocked");
   });
 
   it("正文和历史里的运行字样不影响当前空闲页脚", () => {

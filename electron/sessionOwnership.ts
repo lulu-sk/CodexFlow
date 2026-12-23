@@ -18,14 +18,16 @@ type Turn = {
   start: number; end?: number; prompts: Map<string, number>; conflicts: Set<string>;
   reading: number; versions: Map<string, { date: number; offset?: number }>; proofs: Map<string, Proof>; confirmed?: string; nativeId?: string; receivedStart?: boolean; last?: Notice; lastAt?: number;
 };
+type Prompt = { key: string; at: number; conflict?: boolean };
 type Terminal = {
   tray: TrayTask;
   id: string; tab: string; provider: string; paths: string[]; owner?: number; session?: string;
-  hashes: string[]; prepared?: { key: string; at: number }; name?: string; turn?: Turn; queue: Notice[]; seen: Set<string>; retired: Set<string>;
+  hashes: string[]; prepared?: Prompt; name?: string; turn?: Turn; queue: Notice[]; seen: Set<string>; retired: Set<string>;
 };
 type Pending = { event: Notice; candidates: Map<Terminal, Turn>; expires: number };
 type Delivery = Notice & { tray?: TrayTask;  ptyId: string; startedAt?: number; binding?: string; restore?: boolean; finishedAt?: number; outcome?: TrayTask["outcome"] };
 const PENDING_MS = 120_000;
+const PREPARE_MS = 10_000;
 
 /** 已提交的轮次在结束后仍可短暂等待索引补齐。 */
 function waitingForHistory(turn: Turn | undefined, now: number) {
@@ -185,17 +187,13 @@ export class SessionOwnership {
     }
     if (!Number.isSafeInteger(at) || at <= 0 || at > Date.now() + 2000) return false;
     if (action === "prepare" && value?.trim()) {
-      t.prepared = { key: digest(value), at };
+      this.registerPrompt(t, { key: digest(value), at });
       return true;
     }
-    const prepared = action === "start" && t.prepared && at - t.prepared.at <= 10000 && at >= t.prepared.at ? t.prepared : undefined;
     if (action === "start") {
-      delete t.prepared;
       if (t.turn && at <= t.turn.start) return false;
-      if (t.turn?.nativeId) remember(t.retired, t.turn.nativeId);
-      this.retire(t);
-      this.step(t, "start", at);
-      t.turn = this.newTurn(at, typeof name === "string" && name.length <= 512 ? name : undefined);
+      this.startTurn(t, at, typeof name === "string" && name.length <= 512 ? name : undefined, value);
+      return true;
     }
     const turn = t.turn;
     if (!turn || turn.start !== at) return false;
@@ -212,20 +210,34 @@ export class SessionOwnership {
       if (action === "cancel") turn.prompts.clear();
       return true;
     }
-    if (action !== "start" && action !== "append") return false;
-    const key = value?.trim() ? digest(value) : prepared?.key;
-    if (!key || turn.prompts.size >= 12) return true;
-    if (!turn.prompts.has(key)) turn.prompts.set(key, action === "append" ? Date.now() : value ? at : prepared!.at);
+    if (action !== "append") return false;
+    if (value?.trim()) this.registerPrompt(t, { key: digest(value), at: Date.now() }, turn);
+    return true;
+  }
+
+  /** 保留输入时刻，跨标签的相同正文不能作为唯一归属证据。 */
+  private registerPrompt(t: Terminal, prompt: Prompt, turn?: Turn) {
+    const { key, at } = prompt;
+    if (!turn) t.prepared = prompt;
+    else if (turn.prompts.size >= 12) return;
+    else if (!turn.prompts.has(key)) turn.prompts.set(key, at);
+    const from = turn ? Math.min(turn.start, at) : at;
+    const earliest = t.provider === "antigravity" ? Math.floor(from / 1000) * 1000 : from;
     for (const peer of this.live.values()) {
+      if (peer === t || peer.provider !== t.provider || !peer.paths.some(p => t.paths.includes(p))) continue;
+      // 对方可能在开始回执之前关闭，冲突须随待确认输入保留到开轮。
+      const pending = peer.prepared;
+      if (pending?.key === key && Math.abs(pending.at - at) <= PREPARE_MS) {
+        pending.conflict = true;
+        prompt.conflict = true;
+      }
       const other = peer.turn;
-      if (peer === t || !other || peer.provider !== t.provider || !peer.paths.some(p => t.paths.includes(p))) continue;
-      const earliest = t.provider === "antigravity" ? Math.floor(at / 1000) * 1000 : at;
-      if (other.prompts.has(key) && (!other.end || other.end >= earliest)) {
+      if (other?.prompts.has(key) && (!other.end || other.end >= earliest)) {
         other.conflicts.add(key);
-        turn.conflicts.add(key);
+        prompt.conflict = true;
       }
     }
-    return true;
+    if (prompt.conflict) turn?.conflicts.add(key);
   }
 
   /** 按最具体的项目目录过滤，子目录项目不能被父项目抢走。 */
@@ -271,9 +283,19 @@ export class SessionOwnership {
     this.pending.push({ event, candidates: new Map(eligible.map(t => [t, t.turn!])), expires: Date.now() + PENDING_MS });
   }
 
-  /** 已核实的原生换轮和本地提交使用相同的空白轮次。 */
-  private newTurn(start: number, nativeId?: string): Turn {
-    return { start, nativeId, reading: 0, prompts: new Map(), conflicts: new Set(), versions: new Map(), proofs: new Map() };
+  /** 页面开始与原生换轮只消费一次待确认输入，历史可能早于开始回调写入。 */
+  private startTurn(t: Terminal, start: number, nativeId?: string, value?: string): Turn {
+    if (t.turn?.nativeId) remember(t.retired, t.turn.nativeId);
+    this.retire(t);
+    this.step(t, "start", start);
+    const turn: Turn = { start, nativeId, reading: 0, prompts: new Map(), conflicts: new Set(), versions: new Map(), proofs: new Map() };
+    t.turn = turn;
+    const prepared = t.prepared;
+    delete t.prepared;
+    if (value?.trim()) this.registerPrompt(t, { key: digest(value), at: start }, turn);
+    else if (prepared && start >= prepared.at && start - prepared.at <= PREPARE_MS)
+      this.registerPrompt(t, prepared, turn);
+    return turn;
   }
 
   /** 拒绝已处理轮次、过期回执和重复文件事件。 */
@@ -284,12 +306,23 @@ export class SessionOwnership {
     if ((event.eventId && t.seen.has(event.eventId)) || (event.turnId && t.retired.has(event.turnId))) return;
     // 移交窗口期间没有页面建立首轮计时，按原生起点回放，避免排队时间被算成事件延迟。
     if (!turn && start && t.owner === undefined && Number.isFinite(at) && at > 0 && at <= Date.now() + 2000 && !event.agentType) {
-      this.retire(t);
-      this.step(t, "start", at);
-      turn = t.turn = this.newTurn(at, event.turnId);
+      turn = this.startTurn(t, at, event.turnId);
     }
     if (turn?.end && event.turnId && event.turnId === turn.nativeId) return;
-    if (turn && (at < turn.start || at < (turn.lastAt || 0) || (turn.end && (!start || !(at > turn.end))))) return;
+    if (turn && (at < turn.start || at < (turn.lastAt || 0))) return;
+    if (turn?.end) {
+      if (!(at > turn.end)) return;
+      // Claude 提交钩子可能拒绝，快速回复的 Stop 又可能早于轮询。只转交本轮候选，由页面确认后登记计时。
+      if (t.provider === "claude" && t.owner !== undefined) {
+        if (event.agentType || at > Date.now() + 2000) return;
+        const submittedAt = t.prepared?.at;
+        if (!start && (event.notificationKind || !submittedAt || submittedAt <= turn.end || at < submittedAt)) return;
+        if (event.eventId) remember(t.seen, event.eventId);
+        this.deliver(t, event, { startedAt: submittedAt });
+        return;
+      }
+      if (!start) return;
+    }
     if (turn) {
       if (turn.nativeId && event.turnId && turn.nativeId !== event.turnId && !start) return;
       // 无轮次号时只认新的主请求，工具回传不会产生 started。
@@ -297,10 +330,7 @@ export class SessionOwnership {
         && at > (turn.lastAt ?? turn.start) && (turn.receivedStart || t.tray?.state === "notice" || t.queue.some(e => e.notificationKind === "attention"));
       if (start && (turn.end || freshPrompt || turn.nativeId && event.turnId && turn.nativeId !== event.turnId)) {
         if (!Number.isFinite(at) || at <= turn.start || at > Date.now() + 2000 || event.agentType) return;
-        if (turn.nativeId) remember(t.retired, turn.nativeId);
-        this.retire(t);
-        this.step(t, "start", at);
-        turn = t.turn = this.newTurn(at, event.turnId);
+        turn = this.startTurn(t, at, event.turnId);
       }
       if (start) turn.receivedStart = true;
       if (event.turnId) turn.nativeId = event.turnId;

@@ -851,6 +851,8 @@ async function pollGeminiNotifyFiles(): Promise<void> {
   const generation = geminiNotifyBridgeGeneration;
   geminiNotifyPolling = true;
   try {
+    // 两个文件分别记录开始和结束，只对本次增量排序，避免快回复先于开始送达。
+    const batch: { source: GeminiNotifySource; entry: GeminiNotifyEntry; at: number }[] = [];
     for (const [key, source] of Array.from(geminiNotifySources.entries())) {
       if (generation !== geminiNotifyBridgeGeneration) return;
       if (source.isActive?.() === false) {
@@ -859,11 +861,12 @@ async function pollGeminiNotifyFiles(): Promise<void> {
       }
       const entries = await readNotifyEntries(source, parseGeminiNotifyLine);
       if (generation !== geminiNotifyBridgeGeneration) return;
-      if (!entries.length) continue;
-      for (const entry of entries) {
-        if (generation !== geminiNotifyBridgeGeneration) return;
-        emitGeminiNotify(entry, source.filePath);
-      }
+      for (const entry of entries) batch.push({ source, entry, at: Date.parse(entry.timestamp || "") || 0 });
+    }
+    batch.sort((a, b) => a.at - b.at || Number(b.entry.notificationKind === "started") - Number(a.entry.notificationKind === "started"));
+    for (const { source, entry } of batch) {
+      if (generation !== geminiNotifyBridgeGeneration) return;
+      if (source.isActive?.() !== false) emitGeminiNotify(entry, source.filePath);
     }
   } finally {
     if (generation === geminiNotifyBridgeGeneration) geminiNotifyPolling = false;

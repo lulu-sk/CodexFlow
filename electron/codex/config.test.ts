@@ -163,7 +163,16 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     ["", undefined],
   ])("根据 CLI 版本确定自管历史首尾跳转能力（%s）", async (version, expected) => {
     const { probeCodexTranscriptJump } = await loadConfigModule(version);
-    expect(await probeCodexTranscriptJump("codex", { terminal: "windows", env: {} })).toBe(expected);
+    expect((await probeCodexTranscriptJump("codex", { terminal: "windows", env: {} }))?.supported).toBe(expected);
+  });
+
+  it.each([
+    ["0.179.0", "cmd", true], ["0.177.3", "wsl", true], ["0.170.0", "windows", true],
+    ["0.179.0", "wsl", false], ["0.179.0-beta", "windows", false], ["0.180.0", "cmd", false],
+  ] as const)("仅报告实测环境的正文限制 %s %s", async (version, terminal, known) => {
+    const { probeCodexTranscriptJump } = await loadConfigModule("codex-cli " + version);
+    const info = await probeCodexTranscriptJump("codex", { terminal, env: {} });
+    expect(info?.maxPromptPoints).toBe(known ? 1_048_576 : undefined);
   });
 
   it("自定义包装命令使用屏幕判断，避免误用 PATH 中的版本", async () => {

@@ -6,7 +6,7 @@ import { resolveControlPlan, controlProject, controlReviews, needsControlHint, c
 import { controlAutoAllow, type ControlAutoAllow, type ControlPermission } from "../../electron/aiControl/permissions";
 import { controlHint } from "../../electron/aiControl/hint";
 import { codexInput, geminiInput, menuAnswerKey, controlAttentionKind } from "@/lib/ai-control-input";
-import { readClaudeTurnPhase } from "@/lib/claude-turn-state";
+import { readClaudeTurnPhase, readClaudeHookRejection } from "@/lib/claude-turn-state";
 import { hasEvents, type CompletionPlan, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type SessionInfo, type TurnSignal } from "../../electron/aiControl/protocol";
 import { filterHistoryMessages as filterIndexedHistoryMessages } from "@/features/history/detail-query";
 import { useIndexedHistorySource, useIndexedHistoryQuery } from "@/features/history/use-indexed-history-detail";
@@ -102,7 +102,7 @@ import { UpdatePill } from "@/features/update/update-pill";
 import { UpdateDoneToast } from "@/features/update/update-done-toast";
 import { UpdatePreviewBar } from "@/features/update/update-preview-bar";
 import TerminalManager, { type GeminiExternalEditorShortcutSource } from "@/lib/TerminalManager";
-import { TerminalPasteError, isGeminiLikeProvider, isGeminiProvider, writeBracketedPaste, writeBracketedPasteAndEnter } from "@/lib/terminal-send";
+import { TerminalPasteError, isGeminiProvider } from "@/lib/terminal-send";
 import { ScheduleMessageDialog } from "@/features/scheduled-messages/schedule-message-dialog";
 import { ScheduledMessageList } from "@/features/scheduled-messages/scheduled-message-list";
 import { useScheduledMessages } from "@/features/scheduled-messages/use-scheduled-messages";
@@ -2013,9 +2013,9 @@ export default function CodexFlowManagerUI() {
     }
     tabExecEnvByTabRef.current = next;
   }, [restoredConsoleSession]);
-  const geminiWindowsEditorReadyByTabRef = useRef<Record<string, boolean>>({});
   const geminiWslEditorReadyByTabRef = useRef<Record<string, boolean>>({});
   const geminiExternalEditorShortcutByTabRef = useRef<Record<string, GeminiExternalEditorShortcutSource>>({});
+  const [, refreshClaudeBlock] = React.useReducer((value: number) => value + 1, 0);
   const terminalManagerRef = useRef<TerminalManager | null>(null);
   if (!terminalManagerRef.current) {
     terminalManagerRef.current = new TerminalManager(
@@ -2077,8 +2077,13 @@ export default function CodexFlowManagerUI() {
     checkedRevision?: number;
     detectionEnabled?: boolean;
   }>>({});
-  const claudeTurnProbeByTabRef = useRef<Record<string, ClaudeTurnProbe>>({});
+  const claudeTurnProbeByTabRef = useRef<Record<string, ClaudeTurnProbe & { command?: boolean }>>({});
+  /** 两个输入入口只登记本次回车时间和命令标记，不留终端正文。 */
+  function prepareClaudeTurn(tabId: string, text: string, submittedAt: number) {
+    claudeTurnProbeByTabRef.current[tabId] = { submittedAt, command: text.trimStart().startsWith("/") };
+  }
   const claudeCompletionCandidateByTabRef = useRef<Record<string, { preview: string; source: CompletionEventSource }>>({});
+  const claudeBlockedByTabRef = useRef<Record<string, { ptyId: string; reason: string }>>({});
   const claudeFreshOutputByTabRef = useRef<Record<string, boolean>>({});
   const checkClaudeTurnStateRef = useRef<(() => void) | null>(null);
   const checkCodexTurnCompletionsRef = useRef<(() => void) | null>(null);
@@ -3355,7 +3360,7 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 手动计时不查找会话，真正开始对话时保留秒表起点。 */
-  const startAgentTurnTimer = useCallback((tabId: string, { manual, restoredAt, prompt, nativeId }: { nativeId?: string; manual?: boolean; restoredAt?: number; prompt?: string } = {}) => {
+  const startAgentTurnTimer = useCallback((tabId: string, { manual, restoredAt, prompt, nativeId, submittedAt }: { nativeId?: string; manual?: boolean; restoredAt?: number; prompt?: string; submittedAt?: number } = {}) => {
     const id = String(tabId || "").trim();
     if (!id) return;
     const current = agentTurnTimerByTabRef.current[id];
@@ -3368,7 +3373,8 @@ export default function CodexFlowManagerUI() {
     delete historyCandidateByTabRef.current[id];
     delete claudeCompletionCandidateByTabRef.current[id];
     delete claudeTurnProbeByTabRef.current[id];
-    const now = restoredAt ?? Date.now();
+    delete claudeBlockedByTabRef.current[id];
+    const now = restoredAt ?? submittedAt ?? Date.now();
     const nextState: AgentTurnTimerState = !restoredAt && current?.status === "working"
       ? { ...current, manual }
       : { status: "working", manual, startedAt: now, elapsedMs: 0 };
@@ -4126,29 +4132,38 @@ export default function CodexFlowManagerUI() {
       const timer = agentTurnTimerByTabRef.current[id];
       const candidate = claudeCompletionCandidateByTabRef.current[id];
       const freshOutput = !!claudeFreshOutputByTabRef.current[id];
-      const canStartTurn = timer?.status === "done" || (timer?.status === "working" && timer.manual);
-      if (!freshOutput && candidate === undefined && timer?.status !== "working") continue;
+      const submittedAt = claudeTurnProbeByTabRef.current[id]?.submittedAt;
+      const canStartTurn = submittedAt !== undefined || timer?.status === "done" || (timer?.status === "working" && timer.manual);
+      if (!freshOutput && submittedAt === undefined && candidate === undefined && timer?.status !== "working") continue;
       const frame = codexErrorScanByTabRef.current[id]?.outputFrameState;
       const blocked = tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)
         || !!frame?.synchronized;
       const programStatus = tm.readTerminalProgramStatus(id);
       if (programStatus) {
         const requestedAt = claudeTurnProbeByTabRef.current[id]?.interruptRequestedAt;
-        const result = inspectClaudeProgramStatus(programStatus, timer?.startedAt ?? Infinity, blocked, Date.now(), requestedAt);
+        const result = inspectClaudeProgramStatus(programStatus, submittedAt ?? timer?.startedAt ?? Infinity, blocked, Date.now(), requestedAt);
         if (requestedAt !== undefined && programStatus.receivedAt > requestedAt && programStatus.state !== "idle")
           delete claudeTurnProbeByTabRef.current[id];
         if (result.interrupted && timer?.status === "working") {
           interruptAgentTurnTimer(id, "claude-idle");
           continue;
         }
-        if (result.working && freshOutput && canStartTurn
-          && programStatus.receivedAt >= (timer.finishedAt || timer.startedAt)) {
+        // 快速回复或连续重绘可能跨过整个工作阶段。只有提交后的稳定完成状态能补起本轮。
+        const completedAfterSubmit = result.completed && submittedAt !== undefined && programStatus.receivedAt > submittedAt;
+        // /model 等命令会短暂报告工作后回到空闲。只对命令等一次轮询，快速回复仍由稳定完成补记。
+        const commandStarting = submittedAt !== undefined && claudeTurnProbeByTabRef.current[id]?.command
+          && Date.now() - submittedAt < 1000;
+        const working = result.working && freshOutput && canStartTurn && !commandStarting
+          && programStatus.receivedAt >= (timer?.finishedAt ?? timer?.startedAt ?? 0);
+        if (working || completedAfterSubmit) {
+          // Claude 在提交钩子阶段也会短暂发出 working，钩子仍可能拒绝。
+          if (working && tm.readTerminalCursorTextSnapshot(id, { linesBefore: 12, linesAfter: 8, maxChars: 4096 })?.text?.includes("running UserPromptSubmit hook")) continue;
           delete completionSnapshotRef.current[id];
           clearPendingForTab(id);
-          startAgentTurnTimer(id);
+          startAgentTurnTimer(id, { submittedAt });
           notifyLog(`agentTimer.start tab=${id} source=claude-program-status`);
         }
-        if (result.completed && timer?.status === "working") {
+        if (result.completed && (timer?.status === "working" || completedAfterSubmit)) {
           delete claudeCompletionCandidateByTabRef.current[id];
           delete claudeTurnProbeByTabRef.current[id];
           delete claudeFreshOutputByTabRef.current[id];
@@ -4161,13 +4176,13 @@ export default function CodexFlowManagerUI() {
       }
       const snapshot = blocked ? null : tm.readTerminalCursorTextSnapshot(id, { linesBefore: 16, linesAfter: 8, maxChars: 12_000 });
       const result = inspectClaudeTurnState(claudeTurnProbeByTabRef.current[id] || {}, snapshot?.text || "", candidate !== undefined, blocked);
-      claudeTurnProbeByTabRef.current[id] = result.probe;
+      claudeTurnProbeByTabRef.current[id] = submittedAt === undefined ? result.probe : { ...result.probe, submittedAt };
       if (!snapshot) continue;
       delete claudeFreshOutputByTabRef.current[id];
       if (result.working && freshOutput && canStartTurn) {
         delete completionSnapshotRef.current[id];
         clearPendingForTab(id);
-        startAgentTurnTimer(id);
+        startAgentTurnTimer(id, { submittedAt });
         // 新轮 Stop 可能先于画面更新到达，保留它供后续真正空闲时确认。
         if (candidate !== undefined) claudeCompletionCandidateByTabRef.current[id] = candidate;
         notifyLog(`agentTimer.start tab=${id} source=claude-auto-resume`);
@@ -4217,7 +4232,12 @@ export default function CodexFlowManagerUI() {
       const timer = agentTurnTimerByTabRef.current[tabId];
       if (timer?.status === "working" && !timer.manual)
         void window.host.notifications.turn(pid, "append", timer.startedAt, prompt).catch(() => {});
-      else void window.host.notifications.turn(pid, "prepare", Date.now(), prompt).catch(() => {});
+      else {
+        const at = Date.now();
+        // 工作状态可能比提交钩子先到，终端回车也要同步替换上一条本地命令的起点。
+        if (resolveTabProviderId(tabId).toLowerCase() === "claude") prepareClaudeTurn(tabId, prompt, at);
+        void window.host.notifications.turn(pid, "prepare", at, prompt).catch(() => {});
+      }
     };
     document.addEventListener("keydown", onKeyDownCapture, true);
     return () => { document.removeEventListener("keydown", onKeyDownCapture, true); };
@@ -4266,7 +4286,7 @@ export default function CodexFlowManagerUI() {
       if (trackedTabIdSet.has(tabId)) continue;
       delete resumeCompletionGuardByTabRef.current[tabId];
     }
-    for (const map of [trayTurns.current, claudeTurnProbeByTabRef.current, claudeCompletionCandidateByTabRef.current, claudeFreshOutputByTabRef.current, attentionSnapshotRef.current, externalTurnByTabRef.current]) {
+    for (const map of [trayTurns.current, claudeTurnProbeByTabRef.current, claudeCompletionCandidateByTabRef.current, claudeFreshOutputByTabRef.current, claudeBlockedByTabRef.current, attentionSnapshotRef.current, externalTurnByTabRef.current]) {
       for (const tabId of Object.keys(map)) {
         if (!trackedTabIdSet.has(tabId)) delete map[tabId];
       }
@@ -4983,7 +5003,7 @@ export default function CodexFlowManagerUI() {
     if (!claudeScreenConfirmed && resolveTabProviderId(tabId).toLowerCase() === "claude" && source !== "screen" && source !== "manual") {
       // Stop 钩子并行执行，goal 或其它钩子仍可能阻止停止，不能在这里提前完成。
       claudeCompletionCandidateByTabRef.current[tabId] = { preview: normalizeCompletionPreview(preview, normalizeOptions), source };
-      delete claudeTurnProbeByTabRef.current[tabId];
+      if (claudeTurnProbeByTabRef.current[tabId]?.submittedAt === undefined) delete claudeTurnProbeByTabRef.current[tabId];
       notifyLog(`claudeCompletion.candidate tab=${tabId} source=${source}`);
       return;
     }
@@ -5937,6 +5957,13 @@ export default function CodexFlowManagerUI() {
     if (!tabId || !chunk || resolveTabProviderId(tabId).toLowerCase() !== "claude"
       || tm.isPtyResizeReplayWindowActive(tabId)) return;
     claudeFreshOutputByTabRef.current[tabId] = true;
+    const probe = claudeTurnProbeByTabRef.current[tabId];
+    if (probe?.submittedAt === undefined || ptyByTabRef.current[tabId] !== ptyId) return;
+    const reason = readClaudeHookRejection(probe, chunk);
+    if (!reason) return;
+    delete claudeTurnProbeByTabRef.current[tabId];
+    claudeBlockedByTabRef.current[tabId] = { ptyId, reason };
+    refreshClaudeBlock();
   }
 
   /** 状态早于画面到达，只读取本次阻塞期间稳定的原生菜单。连续题按页重新取样。 */
@@ -6245,9 +6272,9 @@ export default function CodexFlowManagerUI() {
 
     let off: (() => void) | undefined;
     try {
-      off = window.host.pty.onData(ptyId, (data) => {
+      off = window.host.pty.onData(ptyId, (data, snapshot) => {
         try { processCodexPtyErrorChunk(ptyId, data); } catch (err) { console.warn('processCodexPtyErrorChunk failed', err); }
-        processClaudePtyActivity(ptyId, data);
+        if (!snapshot) processClaudePtyActivity(ptyId, data);
         try { processPtyNotificationChunk(ptyId, data); } catch (err) { console.warn('processPtyNotificationChunk failed', err); }
       });
     } catch (err) {
@@ -8448,7 +8475,6 @@ export default function CodexFlowManagerUI() {
 
     const tabEnv = getTabExecEnv(id, "codex");
     notifyLog(`codexError.autoContinue.send tab=${id} attempt=${nextAttempts}/${maxAttempts}`);
-    startAgentTurnTimer(id);
     const sentTurn = state.turn + 1;
     try {
       const sent = await tm.sendTextAndEnter(id, "continue", {
@@ -8526,7 +8552,6 @@ export default function CodexFlowManagerUI() {
 
     const tabEnv = getTabExecEnv(id, "codex");
     notifyLog(`codexError.manualContinue.send tab=${id} attempt=${nextAttempts}`);
-    startAgentTurnTimer(id);
     const sentTurn = state.turn + 1;
     try {
       const sent = await tm.sendTextAndEnter(id, "continue", {
@@ -8698,7 +8723,7 @@ export default function CodexFlowManagerUI() {
   /**
    * 构造某个标签页真正打开 PTY 时使用的环境变量。
    * - 默认始终保留 provider 完成通知链路需要的 env；
-   * - `Gemini + Windows/Pwsh` 始终注入 Windows 外部编辑器桥接；
+   * - Windows 编辑器由主进程在终端启动时检查能力并注入；
    * - `Gemini + WSL` 预先注入 WSL 外部编辑器桥接，但仅在超长文本命中阈值时才真正启用；
    * - 若准备失败，则保守回退到普通 env，并显式标记当前 tab 不启用对应策略。
    *
@@ -8715,10 +8740,10 @@ export default function CodexFlowManagerUI() {
     envLabel: string,
     tabEnv: Required<ProviderEnv>,
     startupCmd?: string,
-  ): Promise<{ env: Record<string, string>; geminiWindowsEditorReady: boolean; geminiWslEditorReady: boolean; geminiExternalEditorShortcut: GeminiExternalEditorShortcutSource }> => {
+  ): Promise<{ env: Record<string, string>; geminiWslEditorReady: boolean; geminiExternalEditorShortcut: GeminiExternalEditorShortcutSource }> => {
     const baseEnv = buildProviderNotifyEnv(tabId, providerId, envLabel);
     if (!isGeminiProvider(providerId))
-      return { env: baseEnv, geminiWindowsEditorReady: false, geminiWslEditorReady: false, geminiExternalEditorShortcut: "auto" };
+      return { env: baseEnv, geminiWslEditorReady: false, geminiExternalEditorShortcut: "auto" };
     /** 只在使用长文本外部编辑器时查版本，不与引擎冷启动争用资源。 */
     const geminiExternalEditorShortcut: GeminiExternalEditorShortcutSource = async () => {
       try {
@@ -8735,25 +8760,17 @@ export default function CodexFlowManagerUI() {
       if (tabEnv.terminal === "wsl") {
         const distro = String(tabEnv.distro || "").trim();
         if (!distro)
-          return { env: baseEnv, geminiWindowsEditorReady: false, geminiWslEditorReady: false, geminiExternalEditorShortcut };
+          return { env: baseEnv, geminiWslEditorReady: false, geminiExternalEditorShortcut };
         const res = await window.host.utils.prepareGeminiWslEditorEnv({ tabId, distro });
         if (res && res.ok && res.env && typeof res.env === "object")
-          return { env: { ...baseEnv, ...res.env }, geminiWindowsEditorReady: false, geminiWslEditorReady: true, geminiExternalEditorShortcut };
+          return { env: { ...baseEnv, ...res.env }, geminiWslEditorReady: true, geminiExternalEditorShortcut };
         try {
           await (window as any).host?.utils?.perfLog?.(
             `[ui] geminiWslEditor.prepareEnv skipped tab=${tabId} distro=${distro} error=${String(res?.error || "unknown")}`,
           );
         } catch {}
-        return { env: baseEnv, geminiWindowsEditorReady: false, geminiWslEditorReady: false, geminiExternalEditorShortcut };
+        return { env: baseEnv, geminiWslEditorReady: false, geminiExternalEditorShortcut };
       }
-      const res = await window.host.utils.prepareGeminiWindowsEditorEnv({ tabId });
-      if (res && res.ok && res.env && typeof res.env === "object")
-        return { env: { ...baseEnv, ...res.env }, geminiWindowsEditorReady: true, geminiWslEditorReady: false, geminiExternalEditorShortcut };
-      try {
-        await (window as any).host?.utils?.perfLog?.(
-          `[ui] geminiWindowsEditor.prepareEnv skipped tab=${tabId} error=${String(res?.error || "unknown")}`,
-        );
-      } catch {}
     } catch (error: any) {
       try {
         const prefix = tabEnv.terminal === "wsl" ? "geminiWslEditor" : "geminiWindowsEditor";
@@ -8762,7 +8779,7 @@ export default function CodexFlowManagerUI() {
         );
       } catch {}
     }
-    return { env: baseEnv, geminiWindowsEditorReady: false, geminiWslEditorReady: false, geminiExternalEditorShortcut };
+    return { env: baseEnv, geminiWslEditorReady: false, geminiExternalEditorShortcut };
   }, []);
 
   /**
@@ -9143,7 +9160,7 @@ export default function CodexFlowManagerUI() {
   const inputHistoryByTabRef = useRef(new Map<string, PathChipsHistory>());
   const inputHeightByTabRef = useRef(new Map<string, number>());
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
-  const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), async (task) => {
+  const scheduledMessageTasks = useScheduledMessages((task, held) => sendCommand(task, false, held), async (task) => {
     if (ptyByTabRef.current[task.tabId] !== task.ptyId || !await tm.waitForPromptOutput(task.tabId)) return false;
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
     return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId
@@ -9497,7 +9514,6 @@ export default function CodexFlowManagerUI() {
       delete ptyByTabRef.current[tabId];
       delete ptyAliveRef.current[tabId];
       delete tabExecEnvByTabRef.current[tabId];
-      delete geminiWindowsEditorReadyByTabRef.current[tabId];
       delete geminiWslEditorReadyByTabRef.current[tabId];
       delete geminiExternalEditorShortcutByTabRef.current[tabId];
       clearPendingForTab(tabId);
@@ -9814,6 +9830,17 @@ export default function CodexFlowManagerUI() {
         || !ownedTabContext(tabId)) return;
       const timer = agentTurnTimerByTabRef.current[tabId];
       if (!payload.restore && payload.startedAt && timer && !timer.manual && timer.startedAt > payload.startedAt) return;
+      // Claude 的提交钩子比拦截决定更早，只有随后本终端的工作状态才可启动计时。
+      if (providerId === "claude" && payload.notificationKind === "started") {
+        const at = Date.parse(payload.timestamp || "");
+        // 本地命令可能没有回复。与主进程接收待确认输入的窗口一致，保留同一轮较早的回车时间。
+        const submittedAt = claudeTurnProbeByTabRef.current[tabId]?.submittedAt;
+        if (!payload.agentId && !payload.agentType && !timer?.manual && timer?.status !== "working"
+          && (submittedAt === undefined || at - submittedAt > 10_000)
+          && at > (timer?.finishedAt ?? timer?.startedAt ?? 0) && at <= Date.now() + 2000)
+          claudeTurnProbeByTabRef.current[tabId] = { submittedAt: at };
+        return;
+      }
       // 主进程已核实新的原生轮次，上一轮不一定有结束回执。
       if (payload.notificationKind === "started" && payload.startedAt && (!timer || payload.startedAt > timer.startedAt)) {
         delete codexProgramByTabRef.current[tabId];
@@ -10017,7 +10044,9 @@ export default function CodexFlowManagerUI() {
         clearPendingForTab(resolvedTabId);
         resetCodexErrorScanForTab(resolvedTabId, "external-started", { advanceTurn: true, clearFrameState: true });
       }
-      startAgentTurnTimer(resolvedTabId, { nativeId: payload.ptyId ? turnId : undefined });
+      // 原生开始回调可能晚于快速回复。按引擎时间登记，否则主进程会把本轮完成当成旧事件。
+      const submittedAt = payload.ptyId && !codex && eventAt > 0 && eventAt <= Date.now() + 2000 ? eventAt : undefined;
+      startAgentTurnTimer(resolvedTabId, { nativeId: payload.ptyId ? turnId : undefined, submittedAt });
       // 未确认的共享通知不能覆盖其他标签的轮次号。核对成功后才给真实终端登记轮次。
       if (!codex && !known && startCandidate && (last?.threadId || pending?.sessionId !== sessionId
         || pending.owners?.length !== 1 || pending.owners[0].id !== resolvedTabId)) return;
@@ -10197,7 +10226,6 @@ export default function CodexFlowManagerUI() {
       }
       delete ptyAliveRef.current[tabId];
       delete tabExecEnvByTabRef.current[tabId];
-      delete geminiWindowsEditorReadyByTabRef.current[tabId];
       delete geminiWslEditorReadyByTabRef.current[tabId];
       delete geminiExternalEditorShortcutByTabRef.current[tabId];
       clearPendingForTab(tabId);
@@ -10418,7 +10446,6 @@ export default function CodexFlowManagerUI() {
       }
       void notifyPtyFallbackIfNeeded({ providerId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason }).catch(console.warn);
       tabExecEnvByTabRef.current[tab.id] = actualEnv;
-      geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
       if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
@@ -10777,7 +10804,6 @@ export default function CodexFlowManagerUI() {
         tab.name = buildConsoleTabNameForEnv(actualEnv, target.id);
       await notifyPtyFallbackIfNeeded({ providerId: activeProviderId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason });
       tabExecEnvByTabRef.current[tab.id] = actualEnv;
-      geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
       if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
@@ -11323,9 +11349,9 @@ export default function CodexFlowManagerUI() {
   }
 
   /**
-   * 将输入区内容发送到当前标签页终端，并在首条发送时启动“Working 计时”。
+   * 将输入区内容发送到当前标签页，等待引擎工作信号再开始计时。
    */
-  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName">, linked = false): Promise<boolean> {
+  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks"> & { imagePaths?: string[]; initial?: boolean }, linked = false, held?: (reason: ScheduledMessage["error"]) => void): Promise<boolean> {
     const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
@@ -11337,6 +11363,15 @@ export default function CodexFlowManagerUI() {
     if (!text.trim() && attachmentPaths.length <= 0) return false;
     const pid = ptyByTabRef.current[targetTab.id];
     if (!pid || waitingForModel.current.has(pid)) return false;
+    const boundSession = agentSessionIdByTabRef.current[targetTab.id] || targetTab.historySessionId;
+    // 新会话先绑定终端，已有会话、窗口和引擎在每次异步返回后都要相符。
+    const stillBound = () => {
+      if (ptyByTabRef.current[targetTab.id] !== pid || (!scheduled && activeTabIdRef.current !== targetTab.id)) return false;
+      const projectId = scheduled?.projectId || selectedProject?.id;
+      const tab = projectId ? tabsByProjectRef.current[projectId]?.find(item => item.id === targetTab.id) : targetTab;
+      return !!tab && !tab.engineExitCode && tab.providerId === targetTab.providerId && isTabOwnedByWindow(tab, currentWindowId)
+        && (!boundSession || boundSession === (agentSessionIdByTabRef.current[tab.id] || tab.historySessionId));
+    };
     let switchState = modelSendState(targetTab.id, pid);
     if (switchState && scheduled) return false;
     if (switchState && switchState !== "blocked") {
@@ -11373,28 +11408,29 @@ export default function CodexFlowManagerUI() {
       } catch {}
     }
     // 在异步准备后再次检查，防止对话关闭或被其他发送入口占用。
-    if (pendingCommandSendByTabRef.current.has(targetTab.id) || ptyByTabRef.current[targetTab.id] !== pid || modelSendState(targetTab.id, pid)) return false;
+    if (pendingCommandSendByTabRef.current.has(targetTab.id) || !stillBound() || modelSendState(targetTab.id, pid)) return false;
     pendingCommandSendByTabRef.current.add(targetTab.id);
     delete resumeCompletionGuardByTabRef.current[targetTab.id];
     // 工作中按回车可能补充当前任务，也可能由引擎排队。两种情况都保留当前轮次。
     const timer = agentTurnTimerByTabRef.current[targetTab.id];
     const duringTurn = timer?.status === "working" && !timer.manual;
-    if (duringTurn && text.length <= 65536 && effectiveSendMode === "write_and_enter")
-      void window.host.notifications?.turn?.(pid, "append", timer.startedAt, text).catch(() => {});
-    if (!duringTurn) {
-      resetCodexErrorScanForTab(targetTab.id, "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
-      if (shouldEnableAgentTimerForProvider(targetTab.providerId)) startAgentTurnTimer(targetTab.id, { prompt: text });
-      else cancelAgentTurnTimer(targetTab.id, "provider-not-supported");
-    }
+    let submittedAt: number | undefined;
     try {
       const sendOptions = {
+        // 取真正发出回车的时刻，排除长文填写和异步返回的耗时。
+        onSubmitted: (at: number) => { submittedAt = at; },
+        valid: stillBound,
+        scheduled: !!scheduled && !linked,
         providerId: targetTab.providerId,
         terminalMode: activeEnv.terminal as any,
         projectWinRoot: targetProject?.winPath,
         projectWslRoot: targetProject?.wslPath,
         projectName: targetProject?.name,
         distro: activeEnv.terminal === "wsl" ? activeEnv.distro : undefined,
-        geminiWindowsEditorReady: !!geminiWindowsEditorReadyByTabRef.current[targetTab.id],
+        hasInputBlocks: scheduled ? !!scheduled.hasInputBlocks || !!scheduled.imagePaths?.length : !!chipsByTab[targetTab.id]?.length,
+        duringTurn,
+        initial: scheduled?.initial,
+        requireEmptyPrompt: !!scheduled,
         geminiWslEditorReady: !!geminiWslEditorReadyByTabRef.current[targetTab.id],
         geminiExternalEditorShortcut: geminiExternalEditorShortcutByTabRef.current[targetTab.id] || "auto",
         attachmentPaths,
@@ -11407,39 +11443,48 @@ export default function CodexFlowManagerUI() {
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {
       if (ptyByTabRef.current[targetTab.id] !== pid) return false;
-      // 定时发送不执行未知失败后的兜底，避免部分粘贴完成后再次写入。
-      if (scheduled || error instanceof TerminalPasteError) {
-        if (!duringTurn) cancelAgentTurnTimer(targetTab.id, "paste-failed");
-        if (!scheduled) {
-          const messageKey = error instanceof TerminalPasteError && error.message === "clipboard-format-unavailable"
-            ? "terminal:sendFailedClipboardFormat"
-            : "terminal:sendFailedMessage";
-          showNotice({ title: t("terminal:sendFailedTitle") as string, message: t(messageKey) as string });
-        }
-        return false;
+      const reason = error instanceof TerminalPasteError ? error.message : "";
+      const specific = reason === "codex-limit" ? "codexLimit" : reason === "grok-picture" ? "grokPicture" : reason === "editor-timeout" ? "draftTimeout" : undefined;
+      if (specific) held?.(specific);
+      if (!scheduled || (linked && specific)) {
+        const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
+          : reason === "occupied" || reason === "editor-busy" ? "terminal:draftOccupied"
+          : reason === "grok-offload" ? "terminal:grokOffload"
+          : reason === "agy-lines" ? "terminal:agyLines" : reason === "agy-bytes" ? "terminal:agyBytes"
+          : reason === "agy-paste" ? "terminal:agyPaste"
+          : reason === "different" ? "terminal:draftDifferent" : "terminal:sendHeldMessage";
+        const uncertain = message === "terminal:sendHeldMessage" || message === "terminal:draftTimeout";
+        showNotice({ title: t(uncertain ? "terminal:sendHeldTitle" : "terminal:sendFailedTitle"), message: t(message) });
       }
-      try {
-        if (targetTab.providerId === "grok") {
-          const write = (data: string) => { try { window.host.pty.write(pid, data); } catch {} };
-          for (const attachmentPath of attachmentPaths) writeBracketedPaste(write, attachmentPath);
-          if (text) writeBracketedPaste(write, text);
-          if (effectiveSendMode === "write_and_enter") write("\r");
-        } else if (isGeminiLikeProvider(targetTab.providerId)
-          || (targetTab.providerId === "codex" && isWindowsLike(activeEnv.terminal))) {
-          const write = (data: string) => { try { window.host.pty.write(pid, data); } catch {} };
-          const pasteOptions = { providerId: targetTab.providerId, terminalMode: activeEnv.terminal };
-          if (effectiveSendMode === "write_and_enter") writeBracketedPasteAndEnter(write, text, pasteOptions);
-          else writeBracketedPaste(write, text, pasteOptions);
-        } else {
-          try { window.host.pty.write(pid, text); } catch {}
-          if (effectiveSendMode === "write_and_enter") { try { window.host.pty.write(pid, "\r"); } catch {} }
-        }
-      } catch {}
+      return false;
     } finally {
       pendingCommandSendByTabRef.current.delete(targetTab.id);
     }
     if (ptyByTabRef.current[targetTab.id] !== pid) return false;
+    // 回车只代表已提交。处理计时由终端工作状态或执行事件启动，忙时补充不重开轮次。
+    if (effectiveSendMode === "write_and_enter") {
+      if (claudeBlockedByTabRef.current[targetTab.id]) {
+        delete claudeBlockedByTabRef.current[targetTab.id];
+        refreshClaudeBlock();
+      }
+      const current = agentTurnTimerByTabRef.current[targetTab.id];
+      if (current?.status === "working" && !current.manual) {
+        if (duringTurn && current.startedAt === timer.startedAt && text.length <= 65536) void window.host.notifications?.turn?.(pid, "append", current.startedAt, text).catch(() => {});
+      } else {
+        const at = submittedAt ?? Date.now();
+        if (targetTab.providerId === "claude") prepareClaudeTurn(targetTab.id, text, at);
+        if (text.length <= 65536) void window.host.notifications?.turn?.(pid, "prepare", at, text).catch(() => {});
+        resetCodexErrorScanForTab(targetTab.id, "user-send", { advanceTurn: true, prompt: text, clearFrameState: true });
+      }
+    }
     if (!scheduled) {
+      // 复用输入框的撤销记录，发送期间的新输入不能被旧正文覆盖。
+      const latest = inputValuesByTabRef.current;
+      if (effectiveSendMode === "write_and_enter" && latest.draftByTab[targetTab.id] === draftByTab[targetTab.id]
+        && latest.chipsByTab[targetTab.id] === chipsByTab[targetTab.id]) {
+        recordPathChipsHistoryChange(getInputHistory(targetTab.id),
+          { draft: draftByTab[targetTab.id] || "", chips: chipsByTab[targetTab.id] || [] }, { draft: "", chips: [] });
+      }
       setChipsByTab((m) => m[targetTab.id] === chipsByTab[targetTab.id] ? ({ ...m, [targetTab.id]: [] }) : m);
       setDraftByTab((m) => m[targetTab.id] === draftByTab[targetTab.id] ? ({ ...m, [targetTab.id]: "" }) : m);
       setInputFullscreenState(targetTab.id, false);
@@ -11452,7 +11497,7 @@ export default function CodexFlowManagerUI() {
       }
     }
     // 代理投递不计入用户输入次数，避免触发用户侧自动提交。
-    if (linked) return true;
+    if (linked || effectiveSendMode !== "write_and_enter") return true;
     try {
       const projectId = targetProject?.id;
       if (projectId) {
@@ -11677,7 +11722,6 @@ export default function CodexFlowManagerUI() {
       unregisterPtyListener(pid, { forgetCodexErrorHistory: true });
     }
     delete tabExecEnvByTabRef.current[tabId];
-    delete geminiWindowsEditorReadyByTabRef.current[tabId];
     delete geminiWslEditorReadyByTabRef.current[tabId];
     delete geminiExternalEditorShortcutByTabRef.current[tabId];
     try { delete ptyAliveRef.current[tabId]; setPtyAlive((m) => { const n = { ...m }; delete n[tabId]; return n; }); } catch {}
@@ -12532,7 +12576,6 @@ export default function CodexFlowManagerUI() {
         tab.name = buildConsoleTabNameForEnv(actualEnv, project.id);
       await notifyPtyFallbackIfNeeded({ providerId, requestedEnv: env, actualEnv, fallbackReason: openRes.fallbackReason });
       tabExecEnvByTabRef.current[tab.id] = actualEnv;
-      geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
       geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
       geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
       if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;
@@ -12620,7 +12663,9 @@ export default function CodexFlowManagerUI() {
       const sendGrokPromptAfterStartup = providerId === "grok" && attachmentPaths.length > 0;
       // 长文和多行消息不能放进启动命令，避免命令行长度限制及换行丢失。
       const sendLinkedPrompt = args.authorized && (prompt.length > 2048 || /[\n\t]/.test(prompt));
-      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt;
+      const sendLongPrompt = (isWindowsLike(prepared.env.terminal) || (prepared.env.terminal === "wsl" && providerId === "gemini")) && isBuiltInSessionProviderId(providerId)
+        && !args.promptSource?.chips.length && prompt.length >= 1000 && !/^\s*[/!]/.test(prompt);
+      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt || sendLongPrompt;
       // 启动参数和会话核对使用同一份正文，CMD 的命令行会把换行替换为空格。
       const initialPrompt = !sendAfterStartup && isCmdTerminal(prepared.env.terminal) ? prompt.replace(/\r\n?|\n/g, " ").trim() : prompt;
       const startupCmd = sendAfterStartup
@@ -12632,38 +12677,36 @@ export default function CodexFlowManagerUI() {
         codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
       });
       const tabId = String(started.tabId || "").trim();
-      if (started.ok && tabId && sendLinkedPrompt && args.authorized) {
+      if (started.ok && tabId && !sendGrokPromptAfterStartup && (sendLinkedPrompt || sendLongPrompt)) {
         const pid = ptyByTabRef.current[tabId];
-        const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized, true);
+        const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized ?? (async () => true), true);
+        if (!result.ok && !args.authorized && !tm.hasSubmitted(tabId)) setDraftByTab(prev => prev[tabId] ? prev : { ...prev, [tabId]: prompt });
         return result.ok ? started : { ok: false, tabId, error: result.error };
       }
       if (started.ok && tabId && sendGrokPromptAfterStartup) {
         const ready = await tm.waitForOutputText(tabId, ["New worktree", "Build anything", "minimal · /help"], { timeoutMs: 30_000 });
-        if (!ready) {
-          return {
-            ok: false,
-            tabId,
-            error: t("projects:grokInitialPromptNotReady", "Grok input was not ready; initial attachments were not sent") as string,
-          };
+        const pid = ptyByTabRef.current[tabId];
+        const sent = ready && pid && await sendCommand({ projectId: project.id, projectName: project.name,
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, tabId, ptyId: pid, providerId,
+          text: prompt, attachmentPaths, initial: true }, true);
+        if (!sent) {
+          if (args.promptSource && !args.authorized) {
+            const { draft, chips } = args.promptSource;
+            setDraftByTab(prev => prev[tabId] ? prev : { ...prev, [tabId]: draft });
+            setChipsByTab(prev => prev[tabId]?.length ? prev : { ...prev, [tabId]: chips });
+          }
+          return { ok: false, tabId, error: t(ready ? "terminal:sendHeldMessage" : "projects:grokInitialPromptNotReady") };
         }
-        await tm.sendTextAndEnter(tabId, prompt, {
-          providerId,
-          terminalMode: prepared.env.terminal as any,
-          projectWinRoot: project.winPath,
-          projectWslRoot: project.wslPath,
-          projectName: project.name,
-          distro: prepared.env.terminal === "wsl" ? prepared.env.distro : undefined,
-          attachmentPaths,
-        });
       }
-      const hasInitialPrompt = String(prompt || "").trim().length > 0 || attachmentPaths.length > 0;
-      if (started.ok && tabId && hasInitialPrompt && shouldEnableAgentTimerForProvider(providerId))
-        startAgentTurnTimer(tabId, { prompt: initialPrompt });
+      if (started.ok && tabId && initialPrompt && !sendAfterStartup) {
+        const pid = ptyByTabRef.current[tabId];
+        if (pid && initialPrompt.length <= 65536) void window.host.notifications?.turn?.(pid, "prepare", Date.now(), initialPrompt).catch(() => {});
+      }
       return started;
     } catch (e: any) {
       return { ok: false, error: String(e?.message || e) };
     }
-  }, [buildProviderStartupCmdForWorktreeCreate, buildWorktreePromptForProvider, codexUltrafastMenu, getProviderEnv, openProviderConsoleInProject, prepareProviderLaunch, resolveVisibleProviderEnv, shouldEnableAgentTimerForProvider, startAgentTurnTimer, t, tm]);
+  }, [buildProviderStartupCmdForWorktreeCreate, buildWorktreePromptForProvider, codexUltrafastMenu, getProviderEnv, openProviderConsoleInProject, prepareProviderLaunch, resolveVisibleProviderEnv, t, tm]);
 
   /**
    * 执行创建 worktree，并在每个 worktree 内启动对应引擎 CLI。
@@ -14232,9 +14275,9 @@ export default function CodexFlowManagerUI() {
         if (!screen || !agentPromptReady(screen, provider, duringTurn)) continue;
         if (interrupted || hasPendingPromptInputForTab(tab.id)) break;
         const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
-          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [] }, true);
-        if (sent) return { ok: true };
-        if (action.mode === "send") return { ok: false, error: "Send failed. Check the tab before retrying" };
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial }, true);
+        if (sent) return { ok: true, state: "submitted" };
+        if (action.mode === "send") return { ok: false, state: "unknown", error: "Delivery unconfirmed. Do not resend." };
         break;
       }
     } finally { stop?.(); }
@@ -16140,7 +16183,14 @@ export default function CodexFlowManagerUI() {
               </Button>
             );
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
-            const scheduledList = <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />;
+            const blocked = claudeBlockedByTabRef.current[tab.id];
+            const scheduledList = <>
+              {blocked && blocked.ptyId === ptyByTab[tab.id] && <div role="alert" className="flex items-center gap-2 px-2 text-xs text-[var(--cf-red)]">
+                <span className="min-w-0 break-words">{t("terminal:claudeBlocked", { reason: blocked.reason })}</span>
+                <button type="button" aria-label={t("common:close")} onClick={() => { delete claudeBlockedByTabRef.current[tab.id]; refreshClaudeBlock(); }}>×</button>
+              </div>}
+              <ScheduledMessageList tasks={tabScheduledTasks} onEdit={(task) => openScheduleDialog(tab.id, task)} onCancel={cancelScheduledMessage} onExtend={appendScheduledMessage} />
+            </>;
             const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
               saved={savedInputs} getReferenceDisplay={getReferenceDisplay}
               onDraft={(action) => handleSavedInput(action, selectedProject, tab)} />;
@@ -16586,7 +16636,6 @@ export default function CodexFlowManagerUI() {
             tab.name = buildConsoleTabNameForEnv(actualEnv, targetProject.id);
           void notifyPtyFallbackIfNeeded({ providerId, requestedEnv: visibleExecEnv, actualEnv, fallbackReason: openRes.fallbackReason }).catch(console.warn);
           tabExecEnvByTabRef.current[tab.id] = actualEnv;
-          geminiWindowsEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWindowsEditorReady;
           geminiWslEditorReadyByTabRef.current[tab.id] = launchEnv.geminiWslEditorReady;
           geminiExternalEditorShortcutByTabRef.current[tab.id] = launchEnv.geminiExternalEditorShortcut;
           if (openRes.launchSessionId) agentSessionIdByTabRef.current[tab.id] = openRes.launchSessionId;

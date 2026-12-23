@@ -77,12 +77,12 @@ describe('PTYManager', () => {
   it("终端关闭后丢弃迟到的 Codex 能力探测结果", async () => {
     const manager = new PTYManager(() => []);
     vi.mocked(pty.spawn).mockReset().mockReturnValue(createPtyStub() as any);
-    let finishProbe!: (supported: boolean) => void;
-    const probe = new Promise<boolean>((resolve) => { finishProbe = resolve; });
+    let finishProbe!: (info: { supported: boolean }) => void;
+    const probe = new Promise<{ supported: boolean }>((resolve) => { finishProbe = resolve; });
     const { id } = await manager.openWSLConsole({ terminal: "cmd", probeCodexTranscriptJump: () => probe });
     const pending = manager.getCodexTranscriptJump(id);
     manager.close(id);
-    finishProbe(true);
+    finishProbe({ supported: true });
     expect(await pending).toBeUndefined();
   });
 

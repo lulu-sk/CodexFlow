@@ -415,13 +415,14 @@ contextBridge.exposeInMainWorld('host', {
     }
   },
   pty: {
+    draft: (id: string, req: import("./promptEditor").DraftRequest) => ipcRenderer.invoke("pty:draft", id, req),
     openWSLConsole: async (args: OpenArgs): Promise<OpenResult> => {
       const result = await ipcRenderer.invoke('pty:open', args);
       if (result?.ok === false) throw new Error(result.error);
       return result;
     },
     /** 查询已启动的 Codex 终端是否支持原生历史跳转。 */
-    codexTranscriptJump: (id: string): Promise<{ ok: boolean; supported?: boolean }> => ipcRenderer.invoke('pty:codexTranscriptJump', id),
+    codexTranscriptJump: (id: string): Promise<{ ok: boolean; supported?: boolean; maxPromptPoints?: number }> => ipcRenderer.invoke('pty:codexTranscriptJump', id),
     /**
      * 读取指定 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复滚动区）。
      */
@@ -1064,33 +1065,6 @@ contextBridge.exposeInMainWorld('host', {
     },
     saveText: async (content: string, defaultPath?: string) => {
       return await ipcRenderer.invoke('utils.saveText', { content, defaultPath });
-    },
-    /**
-     * 中文说明：为 Windows/Pwsh 下的 Gemini 会话准备专用外部编辑器 env。
-     * - 仅影响 CodexFlow 打开的当前 PTY；
-     * - 不修改系统全局 `EDITOR/VISUAL`。
-     */
-    prepareGeminiWindowsEditorEnv: async (args: {
-      tabId: string;
-    }) => {
-      return await ipcRenderer.invoke('utils.geminiWindowsEditor.prepareEnv', args);
-    },
-    /**
-     * 中文说明：写入本次 Gemini Windows 外部编辑器发送使用的 source/status 文件。
-     */
-    writeGeminiWindowsEditorSource: async (args: {
-      tabId: string;
-      content: string;
-    }) => {
-      return await ipcRenderer.invoke('utils.geminiWindowsEditor.writeSource', args);
-    },
-    /**
-     * 中文说明：读取指定 tab 的 Gemini Windows 外部编辑器执行状态。
-     */
-    readGeminiWindowsEditorStatus: async (args: {
-      tabId: string;
-    }) => {
-      return await ipcRenderer.invoke('utils.geminiWindowsEditor.readStatus', args);
     },
     /**
      * 中文说明：探测当前 Gemini CLI 版本对应的外部编辑器快捷键策略。

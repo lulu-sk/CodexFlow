@@ -258,9 +258,11 @@ export type PtyOpenResult = {
   fallbackReason?: string;
 };
 
+type CodexTerminalCapabilities = { supported: boolean; maxPromptPoints?: number };
+
 export class PTYManager {
   private sessions = new Map<string, IPty>();
-  private codexTranscriptJump = new WeakMap<IPty, Promise<boolean | undefined>>();
+  private codexTranscriptJump = new WeakMap<IPty, Promise<CodexTerminalCapabilities | undefined>>();
   private ultrafastCatalogs = new WeakMap<IPty, Promise<string | undefined>>();
   private agyProfiles = new WeakMap<IPty, AgyProfile>();
   private modelReceipts = new WeakMap<IPty, ModelReceiptReader>();
@@ -309,7 +311,7 @@ export class PTYManager {
   }
 
   /** 只返回仍在运行的会话的 Codex 首尾跳转能力。 */
-  async getCodexTranscriptJump(id: string): Promise<boolean | undefined> {
+  async getCodexTranscriptJump(id: string): Promise<CodexTerminalCapabilities | undefined> {
     const session = this.sessions.get(id);
     if (!session) return undefined;
     const supported = await this.codexTranscriptJump.get(session);
@@ -599,7 +601,7 @@ export class PTYManager {
     admin?: boolean;
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
-    probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<boolean | undefined>;
+    probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<CodexTerminalCapabilities | undefined>;
     readModelReceipt?: ModelReceiptReader;
     modelProvider?: BuiltInAgentProviderId;
     agy?: AgyProfile;

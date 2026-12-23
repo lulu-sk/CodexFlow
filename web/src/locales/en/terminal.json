@@ -225,6 +225,18 @@
       "missed": "The scheduled time has passed. Automatic sending has stopped; choose a new time."
     }
   },
+  "claudeBlocked": "Claude blocked a message ({reason}). Check the terminal.",
+  "codexLimit": "This version of Codex accepts up to 1,048,576 characters per message. Your text was kept. Send it in smaller parts.",
+  "grokPicture": "Grok may miss the image or part of the text. Your text was kept. Send the image and text separately.",
+  "grokOffload": "Grok may receive only part of this long message. Your text was kept. Send it in smaller parts.",
+  "agyLines": "This message exceeds 10,000 lines. Antigravity may miss some lines. Your text was kept. Send it in smaller parts.",
+  "agyBytes": "Antigravity may cut this message short. Your text was kept. Send it in smaller parts.",
+  "agyPaste": "Antigravity may lose emoji or other special characters. Your text was kept. Remove those characters and try again.",
+  "draftOccupied": "The terminal has a draft or is waiting for input. Your text was kept. Check the terminal first.",
+  "draftDifferent": "The text in the terminal differs from what you entered. Your original text was kept. Check the terminal first.",
+  "draftTimeout": "We couldn't confirm whether your text reached the terminal. Your text was kept. Check the terminal before sending again.",
+  "sendHeldTitle": "Check the terminal",
+  "sendHeldMessage": "Your text was kept. Check the conversation and terminal input before sending again.",
   "sendFailedTitle": "Message was not sent",
   "sendFailedMessage": "Your input has been kept. Return to the Codex input area, enable right-click paste, and try again. If you just updated CodexFlow, restart it first.",
   "sendFailedClipboardFormat": "Your input has been kept. To send the long message, copy some plain text to the clipboard, then try sending again.",

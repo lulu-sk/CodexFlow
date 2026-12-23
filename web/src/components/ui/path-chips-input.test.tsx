@@ -1078,6 +1078,15 @@ describe("PathChipsInput 撤回历史", () => {
     expect(editor.value).toBe("");
     await dispatchKeyDown(editor, { key: "y", ctrlKey: true });
     expect(editor.value).toBe("新输入");
+    // 与发送成功后的清空顺序一致，撤销只恢复原文，不触发提交。
+    await act(async () => {
+      recordPathChipsHistoryChange(history, { draft: editor.value, chips: [] }, { draft: "", chips: [] });
+      store.setChipsByTab({ example: [] });
+      store.setDraftByTab({ example: "" });
+    });
+    expect(editor.value).toBe("");
+    await dispatchKeyDown(editor, { key: "z", ctrlKey: true });
+    expect(editor.value).toBe("新输入");
     await act(async () => store.setDraftByTab({ example: "" }));
     expect(editor.value).toBe("");
     expect(parentRenders).toBe(1);

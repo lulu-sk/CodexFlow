@@ -142,7 +142,7 @@ import {
   setActiveAntigravityKeyProfile,
   type AntigravityKeyProfilesState,
 } from "./antigravity/keyProfiles";
-import geminiWindowsEditor from "./gemini/windowsEditor";
+import { preparePromptEditor, type PromptEditor, type DraftRequest } from "./promptEditor";
 import geminiWslEditor from "./gemini/wslEditor";
 import { resolveGeminiExternalEditorShortcut } from "./gemini/version";
 import { getGeminiQuotaSnapshotAsync } from "./gemini/usage";
@@ -1037,9 +1037,30 @@ sessionEvents.indexed = item => {
     if (!win.isDestroyed() && owners.has(win.webContents.id)) safeWindowSend(win, "history:index:update", { item });
   }
 };
+const promptEditors = new Map<string, PromptEditor>();
 const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => {
   ownership.close(id);
   aiBridge.revoke(id);
+  promptEditors.get(id)?.close();
+  promptEditors.delete(id);
+});
+
+ipcMain.handle("pty:draft", async (event, id: string, req: DraftRequest) => {
+  const editor = promptEditors.get(id);
+  const owner = event.sender.id;
+  const pid = ptyManager.sessionPid(id);
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!editor || !pid || !win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame)
+    return { ok: false, error: "unavailable" };
+  const target = ownership.draftTarget(id, owner, editor.provider);
+  if (!target) return { ok: false, error: "moved" };
+  try {
+    return await editor.request(req, pid, owner, () => {
+      const current = ownership.draftTarget(id, owner, editor.provider);
+      return !event.sender.isDestroyed() && promptEditors.get(id) === editor && current?.tab === target.tab
+        && (!target.session || current.session === target.session);
+    });
+  } catch { return { ok: false, error: "unavailable" }; }
 });
 ipcMain.handle("notifications.turn", (event, id, action, at, value, name) => {
   const win = BrowserWindow.fromWebContents(event.sender);
@@ -3692,8 +3713,16 @@ ipcMain.handle('pty:open', async (_event, args: {
     if (result !== cmd) control.markHinted(!cmd.includes("--settings") && result.includes("--settings"));
     return result;
   };
+  let editor: PromptEditor | undefined;
   const opened = await ptyManager.openWSLConsole({
     admin,
+    prepareEditor: windows && !admin && source && isBuiltInAgentProviderId(provider) ? async env => {
+      const manual = env.VISUAL || env.EDITOR ? "" : await manualPromptEditor(args.winPath || "").catch(() => "");
+      editor = preparePromptEditor(provider, env, manual);
+      // 渲染窗口刷新会丢失快捷键查询函数，仍按这个终端启动时的命令识别版本。
+      if (editor && provider === "gemini")
+        editor.resolveShortcut = async () => (await resolveGeminiExternalEditorShortcut({ terminal: requestedTerminal, startupCmd: launch.startupCmd })).shortcut;
+    } : undefined,
     terminal: requestedTerminal,
     distro: requestedDistro,
     wslPath: args?.wslPath,
@@ -3758,6 +3787,7 @@ ipcMain.handle('pty:open', async (_event, args: {
     ownership.open(opened.id, launch.env?.[key] || "", provider, paths, source.webContents.id,
       claudeSession?.id ?? grokSession?.id, provider === "gemini" ? paths.flatMap(deriveGeminiProjectHashCandidatesFromPath) : []);
   }
+  if (editor && ptyManager.hasSession(opened.id)) promptEditors.set(opened.id, editor);
   control?.bind(opened.id);
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
@@ -3771,7 +3801,7 @@ ipcMain.handle('pty:open', async (_event, args: {
 
 ipcMain.handle('pty:codexTranscriptJump', async (_e, id: unknown) => {
   const supported = typeof id === "string" && id.length <= 128 ? await ptyManager.getCodexTranscriptJump(id) : undefined;
-  return { ok: typeof supported === "boolean", supported };
+  return { ok: !!supported, ...supported };
 });
 
 /**
@@ -6682,55 +6712,6 @@ ipcMain.handle('utils.saveText', async (_e, { content, defaultPath }: { content:
 });
 
 /**
- * 中文说明：为 CodexFlow 启动的 Windows Gemini PTY 预创建外部编辑器桥接环境。
- * - 仅返回当前 PTY 需要注入的 env，不修改系统全局 `EDITOR/VISUAL`；
- * - 供渲染层在打开 Windows/Pwsh 的 Gemini 会话前调用。
- */
-ipcMain.handle('utils.geminiWindowsEditor.prepareEnv', async (_e, args: {
-  tabId: string;
-}) => {
-  try {
-    return await geminiWindowsEditor.prepareGeminiWindowsEditorEnv({
-      tabId: String(args?.tabId || ""),
-    });
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
-
-/**
- * 中文说明：写入本次 Gemini Windows 外部编辑器发送所需的 source/status 文件。
- */
-ipcMain.handle('utils.geminiWindowsEditor.writeSource', async (_e, args: {
-  tabId: string;
-  content: string;
-}) => {
-  try {
-    return await geminiWindowsEditor.writeGeminiWindowsEditorSource({
-      tabId: String(args?.tabId || ""),
-      content: String(args?.content ?? ""),
-    });
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
-
-/**
- * 中文说明：读取指定 tab 的 Gemini Windows 外部编辑器执行状态。
- */
-ipcMain.handle('utils.geminiWindowsEditor.readStatus', async (_e, args: {
-  tabId: string;
-}) => {
-  try {
-    return await geminiWindowsEditor.readGeminiWindowsEditorStatus({
-      tabId: String(args?.tabId || ""),
-    });
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
-
-/**
  * 中文说明：探测当前 Gemini CLI 版本，并返回外部编辑器快捷键策略。
  */
 ipcMain.handle('utils.gemini.versionShortcut', async (_e, args: {
@@ -7243,6 +7224,19 @@ const detectEditor = createEditorResolver(async (id, refresh) => {
   if (common) return common;
   return firstEditorPath(registeredEditorPaths(id, await readRegisteredApps(refresh)));
 });
+
+/** 仅采用能阻塞到文件关闭的编辑命令，保留项目优先级。 */
+async function manualPromptEditor(project: string): Promise<string> {
+  const preference = selectEditor(null, project ? getProjectPreferredIde(project) : null, settings.getSettings().ideOpen);
+  if (preference?.mode === "custom") return /(?:^|\s)--?wait(?:\s|$)/.test(preference.customCommand || "") && !/[{}]/.test(preference.customCommand || "") ? preference.customCommand! : "";
+  const choices = preference?.builtinId ? [preference.builtinId] : ["cursor", "windsurf", "vscode", "rider", "notepadpp", "notepad"] as const;
+  for (const id of choices) {
+    if (id === "other") continue;
+    const file = preference?.paths?.[id] || (id === "notepad" ? path.join(process.env.SystemRoot || "", "System32", "notepad.exe") : await detectEditor(id));
+    if (file && await isFile(file)) return '"' + file + '"' + (id === "notepad" ? "" : id === "notepadpp" ? " -multiInst" : " --wait");
+  }
+  return "";
+}
 
 ipcMain.handle("utils.detectEditor", async (_event, args: { id: BuiltinIdeId; refresh?: boolean }) => {
   try {

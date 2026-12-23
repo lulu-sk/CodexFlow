@@ -43,6 +43,27 @@ describe("electron/gemini/notifications（多行预览保真）", () => {
     }
   });
 
+  it("开始和完成分文件写入同一次轮询时，按实际先后交付两轮事件", async () => {
+    const root = createTempDir("gemini-order-");
+    tempDirs.push(root);
+    fs.mkdirSync(path.join(root, "hooks"));
+    const mod = await loadGeminiNotificationsModule(root);
+    const send = vi.fn();
+    try {
+      await mod.startGeminiNotificationBridge(() => ({ webContents: { send } }) as any);
+      const now = Date.now();
+      for (const [i, kind] of ["start", "after_agent", "start", "after_agent"].entries()) {
+        const event = { eventId: String(i), tabId: "tab", timestamp: new Date(now + i).toISOString(),
+          notificationKind: kind === "start" ? "started" : undefined };
+        fs.appendFileSync(path.join(root, "hooks", `codexflow_${kind}_notify.jsonl`), JSON.stringify(event) + "\n");
+      }
+      await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(4), { timeout: 3500 });
+      expect(send.mock.calls.map(([, event]) => event.eventId)).toEqual(["0", "1", "2", "3"]);
+    } finally {
+      mod.stopGeminiNotificationBridge();
+    }
+  });
+
   it("生成的 Gemini hook 脚本：保留 JSONL 预览中的真实换行，仅在 OSC 兜底时折叠为空单行", async () => {
     const root = createTempDir("gemini-notify-root-");
     tempDirs.push(root);
