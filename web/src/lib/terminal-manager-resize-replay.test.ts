@@ -54,6 +54,32 @@ describe("TerminalManager（PTY 缩放重绘窗口）", () => {
     expect(tm.isPtyResizeReplayWindowActive("tab-a")).toBe(false);
   });
 
+  it("布局复测只在终端行列数会变化时阻止编辑器", () => {
+    const tm = new TerminalManager(() => "pty-a", createHostPtyStub() as any, {});
+    (tm as any).pendingTimerByTab.a = 1;
+    (tm as any).lastSentSizeByTab.a = { cols: 80, rows: 24 };
+    (tm as any).pendingSizeByTab.a = { cols: 80, rows: 24 };
+    expect(tm.isPtyResizeReplayWindowActive("a")).toBe(false);
+    (tm as any).pendingSizeByTab.a.rows--;
+    expect(tm.isPtyResizeReplayWindowActive("a")).toBe(true);
+  });
+
+  it("预约到点早于尺寸通知时，实测新行数并在回放后才允许领取", () => {
+    const tm = new TerminalManager(() => "pty-a", createHostPtyStub() as any, {});
+    const state = tm as any;
+    state.hostElByTab.a = document.createElement("div");
+    state.adapters.a = { measureResize: () => ({ cols: 80, rows: 22 }) };
+    state.lastSentSizeByTab.a = { cols: 80, rows: 24 };
+    vi.spyOn(state, "scheduleResizeSync").mockImplementation(() => {
+      state.pendingPtyResizeTimerByTab.a = 1;
+    });
+    expect(tm.canClaimScheduledMessage("a")).toBe(false);
+    expect(state.scheduleResizeSync).toHaveBeenCalledWith("a", true);
+    delete state.pendingPtyResizeTimerByTab.a;
+    state.lastSentSizeByTab.a.rows = 22;
+    expect(tm.canClaimScheduledMessage("a")).toBe(true);
+  });
+
   it("等待下发 PTY resize 时返回 true", () => {
     const tm = new TerminalManager(() => "pty-a", createHostPtyStub() as any, {});
     (tm as any).pendingPtyResizeTimerByTab["tab-a"] = 1;

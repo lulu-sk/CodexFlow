@@ -4,7 +4,7 @@ import type { AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { BuiltInAgentProviderId } from "./ids";
 import { modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
 
-type Screen = { cursorX?: number; lines: string[]; startAbsY: number; cursorAbsY: number };
+type Screen = { bufferType?: string; cursorX?: number; cursorTailDim?: boolean; lines: string[]; startAbsY: number; cursorAbsY: number };
 
 /** 快速响应正常回显，慢终端逐步降低检查频率。只等待，不重发按键。 */
 export async function* modelResponseChecks(timeout = 8000) {
@@ -16,17 +16,26 @@ export async function* modelResponseChecks(timeout = 8000) {
 }
 
 /** 失焦后光标可能停在页脚，只有完整的单行输入框才允许继续。 */
-function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
+function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn = false) {
   const cursor = snapshot.cursorAbsY - snapshot.startAbsY;
   const lines = snapshot.lines;
   if (cursor < 0 || cursor >= lines.length) return -1;
   // Windows Claude 可能把光标留在页脚。只在双边框和原生页脚都可见时接受 ASCII 提示符。
   if (provider === "claude") {
     const rule = /^\s*─{5,}\s*$/;
+    // 全屏或忙碌时隐藏的光标可能停在动画，改核对底部唯一的空框和原生页脚。
+    if (snapshot.bufferType === "alternate" || duringTurn) {
+      let end = lines.length - 1;
+      while (end >= 0 && !lines[end].trim()) end--;
+      for (let i = end - 2; i >= Math.max(1, end - 3); i--) {
+        if (/^\s*[>❯]\s*$/.test(lines[i]) && rule.test(lines[i - 1]) && rule.test(lines[i + 1])
+          && /\? for shortcuts|shift\+tab to cycle/.test(lines.slice(i + 2).join(" "))) return i;
+      }
+    }
     for (let i = cursor; i >= Math.max(1, cursor - 3); i--) {
       if (!/^\s*[>❯]/.test(lines[i]) || !rule.test(lines[i - 1]) || !rule.test(lines[i + 1])) continue;
       const footer = lines.slice(i + 2).filter(line => line.trim());
-      if (cursor > i && lines[cursor].trim() && !/\? for shortcuts|shift\+tab to cycle/.test(lines[cursor])) continue;
+      if (cursor > i + 1 && lines[cursor].trim() && !/\? for shortcuts|shift\+tab to cycle/.test(lines[cursor])) continue;
       if (footer.length <= 2 && /\? for shortcuts|shift\+tab to cycle/.test(footer.join(" "))) return i;
     }
   }
@@ -44,6 +53,8 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
     return -1;
   }
   if (provider === "grok") {
+    if (snapshot.bufferType === "normal" && /^>\s*$/.test(lines[cursor]) && snapshot.cursorX === 2
+      && /ctrl\+o transcript/i.test(lines[cursor + 1] ?? "")) return cursor;
     for (let i = lines.length - 1; i >= 2; i--) {
       if (!/^\s*[╰└]─+ .+ ─+[╯┘]\s*$/.test(lines[i])) continue;
       if (cursor !== i - 1 && (cursor < i || lines[cursor]?.trim())) return -1;
@@ -52,13 +63,26 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
     return -1;
   }
   if (provider !== "gemini") return cursor;
-  // 点菜单失焦后，候选列表可能把光标推到状态栏的值行。必须紧跟原生表头，不能误认退出后的 shell。
-  const onFooter = /\bsandbox\s+\/model\b/.test(lines[cursor - 1] ?? "")
-    && /\s{2,}(?:auto|gemini-[\w.-]+)(?:\s|$)/i.test(lines[cursor]) && !lines.slice(cursor + 1).some(line => line.trim());
-  if (!onFooter && lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) return -1;
+  /** 点菜单失焦后，光标可能停在模型栏。必须紧跟原生表头，不能误认退出后的 shell。 */
+  const onFooter = (row: number) => /\bsandbox\s+\/model\b/.test(lines[row - 1] ?? "")
+    && /\s{2,}(?:auto|gemini-[\w.-]+)(?:\s|$)/i.test(lines[row]) && !lines.slice(row + 1).some(line => line.trim());
+  if (!onFooter(cursor) && lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) {
+    // WSL Gemini 重绘后光标可能留在启动提示。仅认底部完整的单行空框和模型栏。
+    const tip = /^([1-4])\. /.exec(lines[cursor]);
+    if (snapshot.bufferType !== "normal" || snapshot.cursorX !== 0 || !tip
+      || lines[cursor - Number(tip[1])] !== "Tips for getting started:") return -1;
+    let end = lines.length - 1;
+    while (end > cursor && !lines[end].trim()) end--;
+    const row = end - 3;
+    return row > cursor + 3 && onFooter(end) && /^\s*─{5,}\s*$/.test(lines[row - 3])
+      && /^\s*Shift\+Tab to /.test(lines[row - 2]) && !lines[row - 1].trim() && !lines[row + 1].trim() ? row : -1;
+  }
   for (let i = lines.length - 1; i >= 0; i--) {
     if (i >= 2 && /^\s*─{5,}\s*$/.test(lines[i]) && /^\s*─{5,}\s*$/.test(lines[i - 2]) && /^\s*[>*]/.test(lines[i - 1])
       && lines.slice(i + 1).some(line => line.includes("/model"))) return i - 1;
+    // 旧版 Gemini 上下边线相反，仍须是完整单行框，紧跟原生模型栏。
+    if (i >= 2 && /^\s*▄{5,}\s*$/.test(lines[i]) && /^\s*▀{5,}\s*$/.test(lines[i - 2])
+      && /\bsandbox\s+\/model\b/.test(lines[i + 1] ?? "")) return i - 1;
     if (/^\s*▀{5}/.test(lines[i])) return i >= 2 && /^\s*▄{5}/.test(lines[i - 2]) ? i - 1 : -1;
     // WSL 无真彩时边框是空行，仍需核对快捷键和单行输入框。
     if (/^\s*(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(snapshot.lines[i]))
@@ -68,13 +92,13 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId) {
 }
 
 /** 联动投递与切换模型共用空输入框识别，禁止在普通命令行或授权页回车。 */
-export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false, initial = false): boolean {
-  const row = inputRow(screen, provider);
+export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
+  const row = inputRow(screen, provider, duringTurn);
   if (row < 0 || !screen.lines[row]) return false;
   const line = screen.lines[row];
-  // Claude 启动后会补绘示例。仅首次投递且光标在起点时按空框核对双边框、页脚和菜单。
-  if (initial && provider === "claude" && row === screen.cursorAbsY - screen.startAbsY && screen.cursorX === 2
-    && /^[>❯]\sTry "[^"\r\n]+"\s*$/.test(line)) {
+  // Claude 示例和下一句建议均为暗色。按空框复核边框、页脚及审批状态，不能仅凭示例文案放行。
+  if (provider === "claude" && row === screen.cursorAbsY - screen.startAbsY && screen.cursorX === 2
+    && screen.cursorTailDim && /^[>❯]\s\S/.test(line)) {
     const lines = screen.lines.slice();
     lines[row] = ">";
     return agentPromptReady({ ...screen, lines }, provider, duringTurn);
@@ -84,9 +108,16 @@ export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderI
   if (provider === "gemini" && row !== screen.cursorAbsY - screen.startAbsY && /^\s*[>*]/.test(screen.lines[screen.cursorAbsY - screen.startAbsY])) return false;
   if (provider === "antigravity" && (!/^\s*─{5,}\s*$/.test(screen.lines[row - 1] ?? "")
     || !/^\s*─{5,}\s*$/.test(screen.lines[row + 1] ?? "")
-    || !screen.lines[row + 2]?.trimStart().startsWith("? for shortcuts"))) return false;
+    || (!screen.lines[row + 2]?.trimStart().startsWith("? for shortcuts")
+      && !(duringTurn && screen.lines[row + 2]?.trimStart().startsWith("esc to cancel"))))) return false;
   if (provider === "codex" && /^\s*[>❯]\s*$/.test(line) && !readCodexStatus(screen.lines.slice(row + 1).join("\n"))) return false;
   return modelPromptReady(line, screen.lines.slice(Math.max(0, row - 4)).join("\n"), provider, duringTurn);
+}
+
+/** 反向边框的旧界面不输出同步绘制结束信号，只能在操作前选兼容粘贴。 */
+export function isLegacyGeminiPrompt(screen: Screen): boolean {
+  const row = inputRow(screen, "gemini");
+  return row > 0 && /^\s*▀{5,}\s*$/.test(screen.lines[row - 1]);
 }
 
 /** 只读取空输入框旁的模式栏，避免把历史回复当作开关状态。 */

@@ -47,6 +47,8 @@ export type TerminalAdapterAPI = {
   resizeTo?: (size: { cols: number; rows: number }, source?: string) => { cols: number; rows: number };
   /** 判断是否仍有 PTY 输出等待写入 xterm。 */
   hasPendingWriteWork?: () => boolean;
+  /** 在待写输出全部解析后通知发送方，超时或销毁返回失败。 */
+  waitForWriteDrain?: (timeoutMs: number) => Promise<boolean>;
   /** 读取已解析的输出或尺寸变化版本，不读取缓冲区内容。 */
   getScreenRevision?: () => number;
   /** 中文说明：读取当前滚动快照（用于标签切换/隐藏恢复滚动条位置）。 */
@@ -146,6 +148,7 @@ export type TerminalCursorTextSnapshotOptions = {
 
 export type TerminalCursorTextSnapshot = {
   cursorX?: number;
+  cursorTailDim?: boolean;
   bufferType: string;
   cursorAbsY: number;
   startAbsY: number;
@@ -384,6 +387,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   let pendingWriteFlushSeq = 0;
   let pendingWriteDoneSeq = 0;
   let termWriteInFlight = 0;
+  const drainListeners = new Set<(ok: boolean) => void>();
   let lastTermWriteDoneAt = 0;
 
   /**
@@ -566,6 +570,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         try { scheduleViewportReconcile("write.done"); } catch {}
         if (deferredResizeStartedAt !== null) scheduleDeferredResizeReady("write.done");
         schedulePendingWrites();
+        if (drainListeners.size && !hasPendingTerminalWriteWork())
+          for (const done of drainListeners) done(true);
       });
     } catch {
       termWriteInFlight = Math.max(0, termWriteInFlight - 1);
@@ -582,7 +588,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       return;
     }
     if (termWriteInFlight > 0 || pendingWriteScheduled !== null) return;
-    if (pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS) {
+    if (drainListeners.size || pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS) {
       flushPendingWrites();
       return;
     }
@@ -2478,12 +2484,26 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         probeAbsY = next.endAbsY + 1;
       }
 
+      // 只核对提示符后当前可见行。光标也能被移到真草稿开头，不能单看位置。
+      let cursorTailDim = false;
+      if (options?.physicalLines && buf.cursorX === 2 && /^[>❯]\s\S/.test(current.text)) {
+        const row = buf.getLine(cursorAbsY);
+        for (let x = buf.cursorX; x < term.cols; x++) {
+          const cell = row.getCell(x);
+          if (!cell?.getChars().trim()) continue;
+          // Claude 重绘时反色光标会覆盖首字的暗色，余下仍须有可见灰字。
+          if (x === buf.cursorX && cell.isInverse()) continue;
+          cursorTailDim = !!cell.isDim();
+          if (!cursorTailDim) break;
+        }
+      }
       const lines = entries.map((entry) => entry.text);
       let text = lines.join("\n");
       if (text.length > maxChars) text = text.slice(-maxChars);
       return {
         bufferType: String(buf.type || ""),
         cursorX: buf.cursorX,
+        cursorTailDim,
         cursorAbsY,
         startAbsY: entries[0]?.startAbsY ?? current.startAbsY,
         endAbsY: entries[entries.length - 1]?.endAbsY ?? current.endAbsY,
@@ -3594,6 +3614,25 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       return commitTerminalResize(size, source);
     },
     getScreenRevision: () => screenRevision,
+    // 有待发消息时直接解析已排队的帧。仍按原有分块上限串行写入，后台窗口也不依赖绘制帧。
+    waitForWriteDrain: (timeoutMs) => {
+      if (!hasPendingTerminalWriteWork()) return Promise.resolve(true);
+      const deadline = nowMs() + timeoutMs;
+      return new Promise<boolean>(resolve => {
+        // 只有最后一批解析完成才能放行，过期回调没有提交权限。
+        const done = (ok: boolean) => {
+          drainListeners.delete(done);
+          window.clearTimeout(timer);
+          resolve(ok && nowMs() < deadline);
+        };
+        const timer = window.setTimeout(() => done(false), timeoutMs);
+        drainListeners.add(done);
+        if (pendingWriteScheduled !== null) {
+          window.cancelAnimationFrame(pendingWriteScheduled);
+          flushPendingWrites();
+        }
+      });
+    },
     hasPendingWriteWork: () => {
       return hasPendingTerminalWriteWork();
     },
@@ -3723,6 +3762,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       viewportPointerDragUntil = 0;
       userViewportScrollUntil = 0;
       deferredResizeListeners.clear();
+      for (const done of drainListeners) done(false);
       viewportReconcilePendingFrames = 0;
       programmaticViewportScrollAllowance = 0;
       try { releaseViewportResizeTransaction("dispose"); } catch {}

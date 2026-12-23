@@ -191,15 +191,17 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
 export function modelPromptReady(line: string, screen: string, provider: BuiltInAgentProviderId = "codex", duringTurn = false): boolean {
   if (/allow once|do you (?:trust|want to proceed)|enter to (?:confirm|select)|\baccept changes\?|确认执行/i.test(screen)) return false;
   if (!duringTurn && /esc to (?:interrupt|stop)|正在运行/i.test(screen)) return false;
-  // 只有 Gemini 的计时提示可以含有取消字样，其他情况仍按菜单处理。
-  if (/esc to cancel/i.test(screen) && !(duringTurn && provider === "gemini" && /esc to cancel, \d/i.test(screen))) return false;
+  // 只接受正在执行中的原生取消页脚，不能在菜单内输入。
+  const agyBusy = duringTurn && provider === "antigravity" && /^\s*─{5,}\s*\n\s*esc to cancel\b/im.test(screen);
+  if (/esc to cancel/i.test(screen) && !agyBusy && !(duringTurn && provider === "gemini" && /esc to cancel, \d/i.test(screen))) return false;
+  if (provider === "grok" && /^>\s*$/.test(line)) return /ctrl\+o transcript/i.test(screen);
   if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /[╰└]─+ .+ ─+[╯┘]/.test(screen);
   if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
     && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
   if (provider === "antigravity") return /^\s*>(?: +(?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Plan mode: research & plan only) \(shift\+tab to cycle\))?\s*$/.test(line)
-    && /\? for shortcuts/.test(screen);
+    && (agyBusy || /\? for shortcuts/.test(screen));
   if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen)
-    || /^\s*>\s*$/.test(line) && /^ *─{5,} *\n *>\s*\n *─{5,} *\n[^\n]*(?:\? for shortcuts|shift\+tab to cycle)/m.test(screen);
+    || /^\s*>\s*$/.test(line) && /^ *─{5,} *\n *>\s*\n *─{5,} *\n(?:[^\n]*(?:\? for shortcuts|shift\+tab to cycle)| *paste again to expand *$)/m.test(screen);
   // Codex 在 Ultra 档位使用双箭头 »，其余档位使用 ›。
   if (!/^\s*[›»❯>]\s*(?:Ask Codex to do anything|Build anything|Type your message or @path\/to\/file|Type a message\.\.\.|Try "[^"\r\n]{1,100}"|Ask anything)?\s*$/i.test(line)) return false;
   return /[─━]{5}|\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permissions on|accept edits on|plan mode on|context left|grok-/i.test(screen);

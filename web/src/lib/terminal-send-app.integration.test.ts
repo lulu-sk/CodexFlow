@@ -240,11 +240,11 @@ describe("应用内联动入口", () => {
     expect(agentPromptReady(screen, "claude")).toBe(false);
   });
 
-  it("只有 Claude 首次投递可识别光标在起点且边框完整的示例提示", async () => {
+  it("Claude 首次和后续联动都要求示例为灰字、光标在起点且边框完整", async () => {
     const { deps, tab, deliver, valid } = createControlHarness();
     tab.providerId = "claude";
     const action = { op: "deliver", mode: "send", tabId: tab.id, label: "", text: "第一行\n第二行" };
-    const screen = { lines: ["──────", '> Try "run tests"', "──────", "? for shortcuts"], cursorAbsY: 1, cursorX: 2, startAbsY: 0 };
+    const screen = { lines: ["──────", '> Try "run tests"', "──────", "? for shortcuts"], cursorAbsY: 1, cursorX: 2, startAbsY: 0, cursorTailDim: false };
     deps.tm.readTerminalCursorTextSnapshot.mockReturnValue(screen);
     expect(await deliver("pty", action, valid)).toMatchObject({ ok: false });
     for (const draft of ['> Try "run tests"', '> 我的草稿', '> Try "run tests" extra']) {
@@ -255,11 +255,15 @@ describe("应用内联动入口", () => {
     screen.cursorX = 2;
     expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
     screen.lines[1] = '> Try "run tests"';
+    expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
+    screen.cursorTailDim = true;
     screen.lines[3] = "Enter to confirm";
     expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: false });
     screen.lines[3] = "? for shortcuts";
     expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: true });
-    expect(deps.sendCommand).toHaveBeenCalledOnce();
+    screen.lines[1] = "❯ 下一句建议";
+    expect(await deliver("pty", action, valid)).toMatchObject({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledTimes(2);
   });
 
   it("Claude 首条多行任务只向空输入框提交一次，遇到信任确认、登录或用户输入就停止", async () => {

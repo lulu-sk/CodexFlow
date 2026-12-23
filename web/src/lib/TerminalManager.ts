@@ -532,7 +532,8 @@ export default class TerminalManager {
     const id = String(tabId || "").trim();
     if (!id) return false;
     if (this.isWindowResizeSessionActive(id)) return true;
-    if (typeof this.pendingTimerByTab[id] === "number") return true;
+    // 同尺寸的布局复测不会下发缩放，不能在助手写盘后把它误判为终端回放。
+    if (typeof this.pendingTimerByTab[id] === "number" && !this.isSameTerminalSize(this.pendingSizeByTab[id], this.lastSentSizeByTab[id])) return true;
     if (typeof this.pendingPtyResizeTimerByTab[id] === "number") return true;
     if (typeof this.pendingPtyResizeSinceByTab[id] === "number") return true;
     if (this.resizePtyPauseByTab[id]) return true;
@@ -551,6 +552,14 @@ export default class TerminalManager {
     return !!id && this.adapterHasPendingWriteWork(id);
   }
 
+  /** 只等待已绑定终端的输出，不把换绑、销毁或超时当成空输入框。 */
+  async waitForPromptOutput(tabId: string): Promise<boolean> {
+    const adapter = this.adapters[tabId];
+    if (!this.hasPendingTerminalOutput(tabId)) return true;
+    if (adapter?.waitForWriteDrain && !await adapter.waitForWriteDrain(8000)) return false;
+    return this.adapters[tabId] === adapter && !this.hasPendingTerminalOutput(tabId);
+  }
+
   /** xterm 也把鼠标移动报告标为用户输入，自动命令无需为此中断。 */
   watchTerminalInput(tabId: string, interrupt: () => void): (() => void) | undefined {
     return this.adapters[tabId]?.onData(data => {
@@ -561,6 +570,20 @@ export default class TerminalManager {
   /** 获取当前适配器的屏幕版本，未提供版本时调用方仍可直接读屏。 */
   getTerminalScreenRevision(tabId: string): number | undefined {
     return this.adapters[tabId]?.getScreenRevision?.();
+  }
+
+  /** 预约列表刚挂载时，尺寸观察回调可能还没执行。先用当前布局同步测量，再判断能否领取。 */
+  canClaimScheduledMessage(tabId: string): boolean {
+    if (this.isPtyResizeReplayWindowActive(tabId) || this.hasPendingTerminalOutput(tabId)) return false;
+    const adapter = this.adapters[tabId];
+    if (adapter?.measureResize && this.hostElByTab[tabId]) {
+      const size = this.measureAdapterResize(tabId, adapter, "scheduled");
+      if (size && this.shouldSendResize(tabId, size, true)) {
+        this.scheduleResizeSync(tabId, true);
+        if (this.isPtyResizeReplayWindowActive(tabId)) return false;
+      }
+    }
+    return true;
   }
 
   /**
