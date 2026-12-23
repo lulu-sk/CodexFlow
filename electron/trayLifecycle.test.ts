@@ -215,6 +215,25 @@ it("M06 I05 实际汇总入口拒绝迟到和伪造的页面，销毁时扣除�
   a.sender.isDestroyed.mockReturnValue(true); expect(run(a, [], refresh)).toBeNull();
 });
 
+it("切换静音后立即保存，只拦住自己的系统通知和提示音", async () => {
+  const show = vi.fn(), audio = vi.fn(() => { throw Error("无声卡"); });
+  const scope = { tabsByProjectRef: { current: { p: [{ id: "quiet", name: "甲" }, { id: "loud", name: "乙" }] } },
+    selectedProjectId: "p", setTabsByProject: vi.fn(), persistConsoleSessionSnapshot: vi.fn(),
+    projectsRef: { current: [] }, notificationPrefsRef: { current: { system: true, sound: true } }, audioContextRef: { current: null },
+    notifyLog: vi.fn(), t: (key: string) => key, trayTurns: { current: {} }, getProviderLabel: String,
+    window: { AudioContext: audio, host: { notifications: { showAgentCompletion: show } } } };
+  const [notify, chime, toggle] = new Function(...Object.keys(scope), nested("web/src/App.tsx", ["toggleTabMuted", "isTabMuted", "showCompletionNotification", "playCompletionChime"])
+    + ";return [showCompletionNotification,playCompletionChime,toggleTabMuted]")(...Object.values(scope));
+  toggle("quiet");
+  expect(scope.persistConsoleSessionSnapshot).toHaveBeenCalledWith({ p: [{ id: "quiet", name: "甲", muted: true }, { id: "loud", name: "乙" }] });
+  notify("quiet", "完成"); notify("quiet", "等待确认", true); await chime("quiet");
+  expect(show).not.toHaveBeenCalled(); expect(audio).not.toHaveBeenCalled();
+  notify("loud", "完成"); await chime("loud");
+  expect(show).toHaveBeenCalledWith(expect.objectContaining({ tabId: "loud" })); expect(audio).toHaveBeenCalledOnce();
+  toggle("quiet"); notify("quiet", "恢复后");
+  expect(show).toHaveBeenLastCalledWith(expect.objectContaining({ tabId: "quiet" }));
+});
+
 it("K02 K80 录屏快捷键禁用、恢复、旧回调、结束释放", () => {
   const calls = new Map<string, () => void>();
   const scope = { shortcuts: { stop: "Alt+F8", pause: "Ctrl+Alt+F9" }, recordingTray: { disabled: true }, stop: vi.fn(), pause: vi.fn(), reportConflicts: vi.fn(),

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { pageEvents, replacesActiveTurn, taskStep, type PageEvent, type TaskEvent, type TrayTask } from "./trayState";
+import { pageEvents, quietTask, replacesActiveTurn, taskStep, type PageEvent, type TaskEvent, type TrayTask } from "./trayState";
 import { sha256Hex } from "./agentSessions/shared/crypto";
 import { uncToWsl } from "./wsl";
 import { findBestMatchingDirKeyScope, normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
@@ -59,7 +59,7 @@ export class SessionOwnership {
 
   /** 每个标签只保留当前轮。页面换手期间也从这里读取。 */
   tasks() {
-    return Array.from(this.live.values(), t => t.tray);
+    return Array.from(this.live.values(), t => quietTask(t.tray));
   }
 
   /** 全部语义事件串行落入同一份状态，页面不写回等待、失败或未读快照。 */
@@ -112,7 +112,10 @@ export class SessionOwnership {
   rememberTray(owner: number, tasks: Map<string, TrayTask>) {
     for (const t of this.live.values()) if (t.owner === owner) {
       const row = tasks.get(t.tab);
-      if (!row || row.turn !== t.tray.turn) continue;
+      if (!row) continue;
+      // 静音跟随标签，换轮瞬间的摘要也要生效。
+      t.tray = { ...t.tray, muted: row.muted };
+      if (row.turn !== t.tray.turn) continue;
       t.tray = { ...taskStep(t.tray, "clock", row.turn, row.at, row)!, name: row.name, project: row.project,
         session: row.session || t.session || t.tray.session };
     }

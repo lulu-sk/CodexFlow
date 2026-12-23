@@ -33,6 +33,12 @@ it("旧标签按项目补号，跨窗和重载保留，关闭最高号或全部�
   expect(await allocateTabNumber("other")).toBe(1);
 });
 
+it("标签静音在跨窗和重载后保留，未静音的标签不受影响", () => {
+  const moved = moveTabBetweenWindows({ project: [{ ...tab, muted: true }, { ...tab, id: "b" }] }, "a", "second").nextTabsByProject;
+  saveConsoleSession({ ...base, tabsByProject: moved });
+  expect(loadConsoleSession()!.tabsByProject.project.map(t => t.muted)).toEqual([true, undefined]);
+});
+
 it("重启不恢复终端，仅相同项目和引擎的原会话可领回一次编号", async () => {
   const tabNumber = await allocateTabNumber("project");
   saveConsoleSession({ ...base, tabsByProject: { project: [{ ...tab, tabNumber }] } });

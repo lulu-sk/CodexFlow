@@ -53,7 +53,7 @@ function readAppFunction(name: string): string {
 const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
-const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
+const controlSource = readAppFunction("isTabMuted") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
   + readAppFunction("withDirLabel") + readAppFunction("applyControl");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
@@ -324,6 +324,31 @@ describe("应用内联动入口", () => {
     await run({ ...event, mode: "notify" });
     expect(deps.showNotice).toHaveBeenCalledWith({ title: text, message: "" });
     expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each([["接收方", "agent"], ["其他窗口的来源", "tab2"]])("%s静音时联动提醒不弹窗，回信照常送达，消息未送出仍要告知", async (_, muted) => {
+    const { run, deps } = createControlHarness();
+    const event = { op: "deliver", mode: "notify", fromTabId: "tab2", label: "示例", text: "正文" } as const;
+    await run({ ...event, event: "done" });
+    expect(deps.showNotice).toHaveBeenCalledOnce();
+    Object.assign(Object.values(deps.tabsByProjectRef.current).flat().find(tab => tab.id === muted)!, { muted: true });
+    for (const kind of ["done", "failed", "interrupted", "question", "approval"] as const)
+      await expect(run({ ...event, event: kind })).resolves.toMatchObject({ ok: true });
+    expect(deps.showNotice).toHaveBeenCalledOnce();
+    await run({ ...event, mode: "reply", event: "done" });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+    await run({ ...event, event: "unsent" });
+    expect(deps.showNotice).toHaveBeenCalledTimes(2);
+  });
+
+  it("等待授权期间切换静音，按最新状态决定是否弹窗", async () => {
+    const { run, deps, tab, valid } = createControlHarness();
+    valid.mockImplementationOnce(async () => {
+      deps.tabsByProjectRef.current = { ...deps.tabsByProjectRef.current, source: [Object.assign({ ...tab }, { muted: true })] };
+      return true;
+    });
+    await run({ op: "deliver", mode: "notify", event: "done", label: "示例", text: "正文" });
+    expect(deps.showNotice).not.toHaveBeenCalled();
   });
 
   it.each(["question", "approval", "failed"] as const)("%s 引用原文，只在可代答时保留请求编号", async event => {

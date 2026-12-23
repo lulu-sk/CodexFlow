@@ -18,6 +18,8 @@ const RESUME_NUMBERS_KEY = "codexflow.resumeNumbers.v1";
 export type PersistedConsoleTab = {
   tabNumber?: number;
   admin?: boolean;
+  /** 不再提醒此标签的通知。 */
+  muted?: boolean;
   id: string;
   name: string;
   /** 手动名称始终优先；旧快照缺失来源时保守保留。 */
@@ -201,7 +203,7 @@ function normalizeTabsByProject(input: unknown): Record<string, PersistedConsole
       const engineExitCode = typeof obj.engineExitCode === "number" && Number.isInteger(obj.engineExitCode) && obj.engineExitCode !== 0
         ? obj.engineExitCode : undefined;
       const tabNumber = validTabNumber(obj.tabNumber) ? obj.tabNumber : undefined;
-      tabs.push({ id, tabNumber, name, nameSource, providerId, kind, windowId, historySessionId, engineExitCode, createdAt, admin: obj.admin === true || undefined });
+      tabs.push({ id, tabNumber, name, nameSource, providerId, kind, windowId, historySessionId, engineExitCode, createdAt, admin: obj.admin === true || undefined, muted: obj.muted === true || undefined });
     }
     out[projectId] = tabs;
   }
