@@ -1292,6 +1292,7 @@ export default function CodexFlowManagerUI() {
     advanced: false,
   }));
   const [dirLabelDialog, setDirLabelDialog] = useState<DirLabelDialogState>(() => ({ open: false, projectId: "", draft: "" }));
+  const editingDirLabelIdRef = useRef("");
   const [gitWorktreeAutoCommitEnabled, setGitWorktreeAutoCommitEnabled] = useState<boolean>(true);
   const [gitWorktreeCopyRulesOnCreate, setGitWorktreeCopyRulesOnCreate] = useState<boolean>(true);
   const [gitWorktreeGitPath, setGitWorktreeGitPath] = useState<string>("");
@@ -2291,6 +2292,7 @@ export default function CodexFlowManagerUI() {
   }
 
   useEffect(() => { editingTabIdRef.current = editingTabId; }, [editingTabId]);
+  useEffect(() => { editingDirLabelIdRef.current = dirLabelDialog.projectId; }, [dirLabelDialog.projectId]);
   useEffect(() => { notificationPrefsRef.current = notificationPrefs; }, [notificationPrefs]);
   useEffect(() => { codexErrorHandlingPrefsRef.current = codexErrorHandlingPrefs; }, [codexErrorHandlingPrefs]);
   useEffect(() => { agentTurnTimerByTabRef.current = agentTurnTimerByTab; }, [agentTurnTimerByTab]);
@@ -11769,21 +11771,23 @@ export default function CodexFlowManagerUI() {
     setDirLabelDialog({ open: false, projectId: "", draft: "" });
   }, []);
 
-  /**
-   * 保存目录节点备注名：为空则清空备注并回退默认显示名。
-   */
+  /** 手动编辑、新建和联动共用备注更新，清空时恢复项目原名。 */
+  function withDirLabel(prev: DirTreeStore, pid: string, label: string): DirTreeStore {
+    if ((prev.labelById[pid] ?? "") === label) return prev;
+    const labelById = { ...prev.labelById };
+    if (label) labelById[pid] = label;
+    else delete labelById[pid];
+    return { ...prev, labelById };
+  }
+
+  /** 保存手动编辑的目录备注。 */
   const submitDirLabelDialog = useCallback((draftOverride?: string) => {
     const dlg = dirLabelDialog;
     if (!dlg.open) return;
     const pid = String(dlg.projectId || "").trim();
     if (!pid) { closeDirLabelDialog(); return; }
     const nextLabel = String(draftOverride ?? dlg.draft ?? "").trim();
-    setDirTreeStore((prev) => {
-      const next: DirTreeStore = { ...prev, labelById: { ...(prev.labelById || {}) } };
-      if (nextLabel) next.labelById[pid] = nextLabel;
-      else delete next.labelById[pid];
-      return next;
-    });
+    setDirTreeStore(prev => withDirLabel(prev, pid, nextLabel));
     closeDirLabelDialog();
   }, [closeDirLabelDialog, dirLabelDialog]);
 
@@ -12774,10 +12778,7 @@ export default function CodexFlowManagerUI() {
       const number = args.controlQueue ? nextWorktreeRemarkIndex + args.controlQueue.slice(0, index).filter(p => !p.remark).length
         : nextWorktreeRemarkIndex++;
       const nextLabel = explicit || `${number}.${remarkBaseName}`;
-      setDirTreeStore((prev) => {
-        if (String(prev.labelById?.[pid] || "").trim() === nextLabel) return prev;
-        return { ...prev, labelById: { ...(prev.labelById || {}), [pid]: nextLabel } };
-      });
+      setDirTreeStore(prev => withDirLabel(prev, pid, nextLabel));
     };
 
     /**
@@ -14371,6 +14372,20 @@ export default function CodexFlowManagerUI() {
       ok: true, current: project.id, provider, model: model?.id, effort: model?.effort,
       projects: group.map(p => ({ id: p.id, name: getDirNodeLabel(p), branch: gitInfoByProjectId[p.id]?.branch, child: childIds.has(p.id) })),
     };
+    if (action.op === "remark") {
+      // 分离窗口持有独立快照，整棵写回可能覆盖主窗口的目录树。
+      if (isDetachedTabWindow) throw new Error("Use remark from the main window");
+      if (!projectsHydrated || !dirTreeHydrated) throw new Error("Workspace list not ready");
+      const target = action.target ? controlProject(group, action.target) : directory;
+      if (!target) throw new Error("Unknown workspace. Specify an existing project");
+      const previous = dirTreeStoreRef.current?.labelById[target.id];
+      if (!await authorized()) throw new Error("Session ended");
+      if (editingDirLabelIdRef.current === target.id || dirTreeStoreRef.current?.labelById[target.id] !== previous
+        || !projectsRef.current.some(p => p.id === target.id && p.winPath === target.winPath && p.wslPath === target.wslPath))
+        throw new Error("Workspace changed or being edited");
+      setDirTreeStore(prev => withDirLabel(prev, target.id, action.name));
+      return { ok: true, project: target.id, previous: previous ?? "", name: action.name || target.name, state: action.name ? "updated" : "cleared" };
+    }
     /** 只向引擎返回确实可用的模型和档位。 */
     const load = async (providerId: GitWorktreeProviderId) => {
       // 新会话按目标环境校验模型，不能受发起终端启动时的旧清单限制。
