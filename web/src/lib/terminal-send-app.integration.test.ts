@@ -1039,7 +1039,7 @@ describe("应用发送入口的失败与并发处理", () => {
     harness.deps.activeTab.providerId = "gemini";
     harness.editDraft("新增工作区");
     await harness.sendCommand();
-    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", expect.stringContaining("CFCTL"), expect.anything());
+    expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", expect.stringMatching(/^新增工作区\n\[App note, do not forward: .*CFCTL.*\]$/), expect.anything());
     harness.editDraft("再开一个会话");
     await harness.sendCommand();
     expect(harness.deps.tm.sendTextAndEnter).toHaveBeenLastCalledWith("example", "再开一个会话", expect.anything());

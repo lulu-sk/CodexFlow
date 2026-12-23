@@ -32,10 +32,16 @@ it("找不到指定工作区或模型时整批拒绝，按模型目录选用真�
 
 it("不在普通消息和原生命令上附加提示", () => {
   expect(needsControlHint("gemini", "新开 3 个工作区")).toBe(true);
+  expect(needsControlHint("gemini", "源码工作区的备注改成验收")).toBe(true);
+  expect(needsControlHint("antigravity", "给 wt2 改个备注")).toBe(true);
+  expect(needsControlHint("gemini", "修改订单备注")).toBe(false);
   expect(needsControlHint("gemini", "开个 Claude")).toBe(true);
   expect(needsControlHint("gemini", "你跟claude说BACC")).toBe(true);
   expect(needsControlHint("gemini", "让1号跟2号说话")).toBe(true);
   expect(needsControlHint("antigravity", "告诉 #2 先等一下")).toBe(true);
+  expect(needsControlHint("gemini", "2号还在跑，马上纠正它：先别发布，只做检查。")).toBe(true);
+  expect(needsControlHint("codex", "马上纠正 #2")).toBe(true);
+  expect(needsControlHint("gemini", "纠正这段翻译")).toBe(false);
   expect(needsControlHint("antigravity", "问问 Codex 明天吃啥")).toBe(true);
   expect(needsControlHint("gemini", "BACC")).toBe(false);
   expect(needsControlHint("gemini", "新建工作空间")).toBe(true);
