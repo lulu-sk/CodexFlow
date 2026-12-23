@@ -101,6 +101,7 @@ function createControlHarness(t = (key: string) => key) {
     menuAnswerKey, codexInput, geminiInput, captureControlInput: vi.fn(), codexProgramByTabRef: { current: {} as Record<string, unknown> },
     /** 单次读取真实输入框判定逻辑，不在测试中等待界面重绘。 */
     async *modelResponseChecks() { yield; },
+    scheduledMessageTasks: [],
     tm: { watchTerminalInput: vi.fn(), isPtyBound: () => true, readTerminalProgramStatus: vi.fn(), hasPendingTerminalOutput: () => false,
       isPtyResizeReplayWindowActive: () => false, readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 })) },
     createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), readWorktreePostSetup, applySetupChange,
@@ -1223,7 +1224,7 @@ describe("取消预约后的草稿恢复", () => {
   afterEach(() => { delete (window as any).host; });
 
   /** 为实际取消入口提供可观察的草稿和附件状态。 */
-  function createCancelHarness(ok: boolean) {
+  function createCancelHarness(ok: boolean, status = "pending") {
     let drafts: Record<string, string> = { example: "正在编辑的新草稿" };
     let chips: Record<string, string[]> = { example: ["已有附件"] };
     const inputValuesByTabRef = { current: { draftByTab: drafts, chipsByTab: chips } };
@@ -1231,7 +1232,7 @@ describe("取消预约后的草稿恢复", () => {
     const record = vi.fn();
     (window as any).host = { scheduledMessages: { cancel: vi.fn(async () => ({ ok, historyToken: ok ? "history-example" : undefined })) } };
     const deps = {
-      scheduledMessageTasks: [scheduledTask()],
+      scheduledMessageTasks: [{ ...scheduledTask(), status }],
       getInputHistory: () => history,
       recordPathChipsHistoryChange: record,
       inputValuesByTabRef,
@@ -1256,6 +1257,13 @@ describe("取消预约后的草稿恢复", () => {
     expect(h.chips()).toEqual(["已有附件", "/attachments/example.png"]);
     expect(h.record).toHaveBeenCalledWith(h.history, { draft: "正在编辑的新草稿", chips: ["已有附件"] }, { draft: h.drafts(), chips: h.chips() }, expect.objectContaining({ restore: expect.any(Function) }));
     expect(h.history.busy).toBe(false);
+  });
+
+  it("移除超时记录不恢复可能已投递的正文", async () => {
+    const h = createCancelHarness(true, "unknown");
+    expect((await h.cancel("scheduled-example")).ok).toBe(true);
+    expect(h.drafts()).toBe("正在编辑的新草稿");
+    expect(h.record).not.toHaveBeenCalled();
   });
 
   it("任务已开始发送导致取消失败时，不重复恢复正文", async () => {

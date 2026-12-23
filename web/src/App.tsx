@@ -9143,9 +9143,12 @@ export default function CodexFlowManagerUI() {
   const inputHistoryByTabRef = useRef(new Map<string, PathChipsHistory>());
   const inputHeightByTabRef = useRef(new Map<string, number>());
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
-  const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), (task) => {
+  const scheduledMessageTasks = useScheduledMessages((task) => sendCommand(task), async (task) => {
+    if (ptyByTabRef.current[task.tabId] !== task.ptyId || !await tm.waitForPromptOutput(task.tabId)) return false;
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
     return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId
+      // 预约栏本身会改变终端高度。先等缩放和回放结束，再领取，避免中途取消已写入的草稿。
+      && tm.canClaimScheduledMessage(task.tabId)
       && !pendingCommandSendByTabRef.current.has(task.tabId) && !waitingForModel.current.has(task.ptyId) && !modelSendState(task.tabId, task.ptyId);
   });
   const [inputFullscreenByTab, setInputFullscreenByTab] = useState<Record<string, boolean>>({});
@@ -11473,7 +11476,7 @@ export default function CodexFlowManagerUI() {
     if (!text.trim() && !attachmentPaths.length) return;
     const chips = chipsByTab[tabId] || [];
     setScheduleDialog({
-      input: { tabId, tabName: tab.name, providerId: tab.providerId, projectId: selectedProject.id, projectName: selectedProject.name, projectWinRoot: selectedProject.winPath || "", projectWslRoot: selectedProject.wslPath || "", ptyId, text, attachmentPaths, imagePaths: chips.filter(isGeminiImageChip).map((chip) => chip.winPath || "").filter(Boolean), scheduledAt: Date.now() + 10 * 60_000 },
+      input: { tabId, tabName: tab.name, providerId: tab.providerId, projectId: selectedProject.id, projectName: selectedProject.name, projectWinRoot: selectedProject.winPath || "", projectWslRoot: selectedProject.wslPath || "", ptyId, text, attachmentPaths, ...(chips.length ? { hasInputBlocks: true } : {}), imagePaths: chips.filter(isGeminiImageChip).map((chip) => chip.winPath || "").filter(Boolean), scheduledAt: Date.now() + 10 * 60_000 },
       draft: draftByTab[tabId], chips: chipsByTab[tabId],
     });
   }
@@ -11613,7 +11616,7 @@ export default function CodexFlowManagerUI() {
     } finally { history.busy = false; }
   }
 
-  /** 取消预约后把正文放回输入框，并追加到已有草稿，避免丢失任何输入。 */
+  /** 只恢复明确未投递的预约，避免把可能已提交的内容混入下一条。 */
   async function cancelScheduledMessage(id: string) {
     const task = scheduledMessageTasks.find((item) => item.id === id);
     if (!task) return { ok: false };
@@ -11622,7 +11625,7 @@ export default function CodexFlowManagerUI() {
     history.busy = true;
     try {
       const result = await window.host.scheduledMessages.cancel(id);
-      if (result.ok) {
+      if (result.ok && task.status !== "unknown") {
         const env = tabExecEnvByTabRef.current[task.tabId] || getProviderEnv(task.providerId);
         const attachments = task.attachmentPaths.map((rawPath) => buildPathChipFromPath({ rawPath, runEnv: env.terminal as any, winRoot: task.projectWinRoot, projectPathStyle: "absolute" })).filter((chip): chip is PathChip => !!chip);
         recordScheduledMessageChange(task.tabId, result.historyToken, (current) => ({ draft: [current.draft, task.text].filter(Boolean).join("\n\n"), chips: mergePathChips(current.chips, attachments) }));
@@ -11643,9 +11646,9 @@ export default function CodexFlowManagerUI() {
    */
   function hasPendingPromptInputForTab(tabId: string): boolean {
     const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
-    const draft = String(draftByTab[tabId] || "").trim();
+    const draft = String(draftByTab[tabId] || "");
     const chips = chipsByTab[tabId] || [];
-    return draft.length > 0 || chips.length > 0 || scheduledMessageTasks.some((task) => task.tabId === tabId);
+    return draft.length > 0 || chips.length > 0 || scheduledMessageTasks.some((task) => task.tabId === tabId && task.status !== "unknown");
   }
 
   /**
@@ -11751,7 +11754,7 @@ export default function CodexFlowManagerUI() {
     }
     const timerState = agentTurnTimerByTabRef.current[tabId];
     const isWorking = timerState?.status === "working";
-    const hasPromptInput = hasPendingPromptInputForTab(tabId);
+    const hasPromptInput = hasPendingPromptInputForTab(tabId) || scheduledMessageTasks.some(task => task.tabId === tabId && task.status === "unknown");
     if (!isWorking && !hasPromptInput) {
       closeTab(tabId, projectId);
       return "closed";

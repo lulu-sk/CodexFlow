@@ -35,6 +35,9 @@ describe("定时消息队列", () => {
     expect(h.queue.finish(task.id, 2, true).ok).toBe(false);
     expect(h.queue.finish(task.id, 1, true).ok).toBe(true);
     expect(h.queue.list()).toEqual([]);
+    expect(h.queue.save(input(START + 120_000), task.id).ok).toBe(false);
+    expect(h.queue.extend(task.id, 60_000).ok).toBe(false);
+    expect(h.queue.cancel(task.id).ok).toBe(false);
   });
 
   it("取消后不会发送，修改时间后遵守新时间", () => {
@@ -102,17 +105,28 @@ describe("定时消息队列", () => {
     expect(h.queue.list()[0]).toMatchObject({ status: "failed", error: "sendFailed" });
     expect(h.queue.claim(task.id, 1).ok).toBe(false);
   });
-
-  it("页面刷新后的未知发送结果保持失败，不再次发送", () => {
+  it.each([119999, 120000, 120001])("预约在 %i 毫秒回报，本轮成功只推进到下一个未来时刻", delay => {
     const h = harness();
-    const task = h.queue.save(input()).task!;
+    const task = h.queue.save({ ...input(), repeatEveryMs: 60_000 }).task!;
     h.advance(60_000);
     h.queue.claim(task.id, 1);
-    h.advance(2 * 60_000 + 1);
-    expect(h.queue.list()[0].error).toBe("interrupted");
+    h.advance(delay);
+    expect(h.queue.list()[0].status).toBe(delay < 120000 ? "sending" : "unknown");
     expect(h.queue.claim(task.id, 2).ok).toBe(false);
+    expect(h.queue.finish(task.id, 2, true).ok).toBe(false);
+    expect(h.queue.finish(task.id, 1, true).ok).toBe(true);
+    expect(h.queue.list()).toHaveLength(1);
+    const [next] = h.queue.list();
+    expect(next).toMatchObject({ status: "pending", sentCount: 1, text: task.text, scheduledAt: START + (delay < 120000 ? 180000 : 240000) });
+    expect(next.error).toBeUndefined();
+    expect(next.id).not.toBe(task.id);
+    h.advance(next.scheduledAt - START - 60000 - delay);
+    expect(h.queue.claim(task.id, 1).ok).toBe(false);
+    expect(h.queue.claim(next.id, 1).ok).toBe(true);
     expect(h.queue.finish(task.id, 1, true).ok).toBe(false);
+    expect(h.queue.list()[0].status).toBe("sending");
   });
+
 
   it("保护预约和可撤销取消中的图片，关闭终端后解除保护", () => {
     const h = harness();
@@ -170,22 +184,24 @@ describe("定时消息队列", () => {
     expect(h.queue.list()[0].error).toBe("sendFailed");
   });
 
-  it("循环成功后仍保留同一任务和图片，到下次时刻才再次允许领取", () => {
+  it("循环成功后只保留下一轮和图片，旧回执不能影响新一轮", () => {
     const h = harness();
     const task = h.queue.save({ ...input(), repeatEveryMs: 10 * 60_000, imagePaths: ["/attachments/example.png"] }).task!;
     h.advance(60_000);
     h.queue.claim(task.id, 1);
     h.advance(5000);
     h.queue.finish(task.id, 1, true);
-    expect(h.queue.list()).toEqual([{ ...task, scheduledAt: START + 11 * 60_000, sentCount: 1 }]);
+    expect(h.queue.list()).toEqual([{ ...task, id: expect.any(String), scheduledAt: START + 11 * 60_000, sentCount: 1 }]);
+    expect(h.queue.list()[0].id).not.toBe(task.id);
     expect(h.queue.protectsImage("/attachments/example.png")).toBe(true);
     expect(h.queue.claim(task.id, 2).ok).toBe(false);
     expect(h.queue.finish(task.id, 1, true).ok).toBe(false);
     h.advance(10 * 60_000 - 5000);
-    expect(h.queue.claim(task.id, 2).ok).toBe(true);
-    h.queue.finish(task.id, 2, true);
+    const next = h.queue.list()[0];
+    expect(h.queue.claim(next.id, 2).ok).toBe(true);
+    h.queue.finish(next.id, 2, true);
     expect(h.queue.list()[0].scheduledAt).toBe(START + 21 * 60_000);
-    h.queue.cancel(task.id);
+    h.queue.cancel(h.queue.list()[0].id);
     h.queue.cancelForPty("pty-example");
     expect(h.queue.protectsImage("/attachments/example.png")).toBe(false);
   });
@@ -261,7 +277,7 @@ describe("定时消息队列", () => {
     expect(h.queue.restoreHistory(created.historyToken!, "undo").ok).toBe(false);
     h.queue.finish(created.task!.id, 1, true);
     expect(h.queue.restoreHistory(created.historyToken!, "undo").ok).toBe(false);
-    const canceled = h.queue.cancel(created.task!.id);
+    const canceled = h.queue.cancel(h.queue.list()[0].id);
     expect(h.queue.restoreHistory(canceled.historyToken!, "undo").ok).toBe(true);
     expect(h.queue.list()[0]).toMatchObject({ scheduledAt: START + 11 * 60_000, sentCount: 1 });
   });
@@ -280,13 +296,13 @@ describe("定时消息队列", () => {
   it.each([1, 3])("按成功次数结束：总共发送 %i 次，完成后不再领取", (count) => {
     const h = harness();
     const created = h.queue.save({ ...input(), repeatEveryMs: 60_000, repeatEnd: { mode: "count", count } });
-    const id = created.task!.id;
+    let id = created.task!.id;
     for (let index = 0; index < count; index++) {
       h.advance(60_000);
       expect(h.queue.claim(id, 1).ok).toBe(true);
       expect(h.queue.claim(id, 2).ok).toBe(false);
       h.queue.finish(id, 1, true);
-      if (index < count - 1) expect(h.queue.list()[0].sentCount).toBe(index + 1);
+      if (index < count - 1) { expect(h.queue.list()[0].sentCount).toBe(index + 1); id = h.queue.list()[0].id; }
     }
     expect(h.queue.list()).toEqual([]);
     h.advance(60_000);
@@ -303,11 +319,12 @@ describe("定时消息队列", () => {
     h.queue.finish(task.id, 1, true);
     const next = h.queue.list()[0];
     expect(next).toMatchObject({ scheduledAt: START + 240_000, sentCount: 1 });
-    expect(h.queue.save({ ...next, repeatEnd: { mode: "count", count: 1 } }, task.id)).toMatchObject({ ok: false, error: "invalidEnd" });
-    expect(h.queue.save({ ...next, repeatEnd: { mode: "count", count: 2 } }, task.id).task?.sentCount).toBe(1);
+    expect(h.queue.save({ ...next, repeatEnd: { mode: "count", count: 1 } }, next.id)).toMatchObject({ ok: false, error: "invalidEnd" });
+    expect(h.queue.save({ ...next, repeatEnd: { mode: "count", count: 2 } }, next.id).task?.sentCount).toBe(1);
     h.advance(60_000);
-    h.queue.claim(task.id, 1);
-    h.queue.finish(task.id, 1, false);
+    h.queue.claim(next.id, 1);
+    expect(h.queue.finish(task.id, 1, true).ok).toBe(false);
+    h.queue.finish(next.id, 1, false);
     expect(h.queue.list()[0]).toMatchObject({ status: "failed", sentCount: 1, repeatEnd: { mode: "count", count: 2 } });
   });
 
@@ -318,10 +335,11 @@ describe("定时消息队列", () => {
     h.queue.claim(task.id, 1);
     h.queue.finish(task.id, 1, true);
     h.advance(60_000);
-    expect(h.queue.claim(task.id, 1).ok).toBe(true);
+    const last = h.queue.list()[0];
+    expect(h.queue.claim(last.id, 1).ok).toBe(true);
     h.advance(1000);
     expect(h.queue.list()[0].status).toBe("sending");
-    h.queue.finish(task.id, 1, true);
+    h.queue.finish(last.id, 1, true);
     expect(h.queue.list()).toEqual([]);
   });
 
@@ -348,7 +366,7 @@ describe("定时消息队列", () => {
       if (result === "success") expect(h.queue.list()).toEqual([]);
       else {
         h.advance(180_000);
-        expect(h.queue.list()[0]).toMatchObject({ status: "failed", sentCount: 0, text: "预约正文", error: result === "timeout" ? "interrupted" : "sendFailed" });
+        expect(h.queue.list()[0]).toMatchObject({ status: result === "timeout" ? "unknown" : "failed", sentCount: 0, text: "预约正文", error: result === "timeout" ? "interrupted" : "sendFailed" });
       }
     }
   });

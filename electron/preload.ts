@@ -242,7 +242,7 @@ contextBridge.exposeInMainWorld('host', {
     /** 原子领取预约，防止多窗口重复发送。 */
     claim: (id: string) => ipcRenderer.invoke("scheduledMessages.claim", { id }),
     /** 回报发送结果，失败时保留快照。 */
-    finish: (id: string, success: boolean) => ipcRenderer.invoke("scheduledMessages.finish", { id, success }),
+    finish: (id: string, success: boolean, reason?: string) => ipcRenderer.invoke("scheduledMessages.finish", { id, success, reason }),
     /** 订阅队列状态，并返回解绑入口。 */
     onChanged: (callback: (tasks: import("./scheduledMessages").ScheduledMessage[]) => void) => {
       const listener = (_event: unknown, tasks: import("./scheduledMessages").ScheduledMessage[]) => callback(tasks);
