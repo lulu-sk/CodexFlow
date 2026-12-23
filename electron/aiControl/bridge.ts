@@ -61,6 +61,7 @@ function inputMode(row: Watch, kind: InputKind) {
 export class ControlBridge {
   private sessions = new Map<string, Binding>();
   private pending = new Map<string, Pending>();
+  private late = new Map<string, { owner: number; result: ControlResult }>();
   private watches = new Set<Watch>();
   private server?: ReturnType<typeof createServer>;
   private address?: Promise<string>;
@@ -176,7 +177,7 @@ export class ControlBridge {
       }
       if (result.ok && (action.op === "send" || action.op === "watch" || action.op === "session" && result.recipient))
         result = await this.route(session, action, result, requested);
-      if (mutation && (result.ok || "sessions" in result || "reused" in result))
+      if (mutation && (result.ok || result.state === "unknown" || "sessions" in result || "reused" in result))
         session.last = { key, result, until: Date.now() + 60000 };
       return result;
     } catch (error) {
@@ -288,7 +289,7 @@ export class ControlBridge {
         }
       }
     }
-    return { ok: true, tabId, state: action.op === "send" ? "sent" : action.op === "watch" ? "subscribed" : "opened", input, onComplete, onQuestion, onApproval, onError, continuous: watch?.continuous };
+    return { ok: true, tabId, state: action.op === "send" ? "submitted" : action.op === "watch" ? "subscribed" : "opened", input, onComplete, onQuestion, onApproval, onError, continuous: watch?.continuous };
   }
 
   /** 快速结束和正常结束共用同一套回传规则，只消费单轮订阅。 */
@@ -523,7 +524,7 @@ export class ControlBridge {
       const [action] = session.queue.splice(index, 1);
       if (action.op === "queuedSend") {
         const sent = await this.route(action.source, action.action, action.result, action.requested, true);
-        if (!sent.ok) this.notifyUnsent(action);
+        if (!sent.ok && sent.state !== "unknown") this.notifyUnsent(action);
         return;
       }
       const sent = await this.dispatch(session.ptyId, { action, child: true });
@@ -544,7 +545,15 @@ export class ControlBridge {
     row.owner = owner;
     clearTimeout(row.timer);
     const timeout = row.request.action.op === "editTab" ? 5000 : row.request.action.op === "deliver" ? 60000 : 41 * 60000;
-    row.timer = setTimeout(() => row.finish({ ok: false, error: "Timed out. Check the app before retrying" }), timeout);
+    row.timer = setTimeout(() => {
+      const action = row.request.action;
+      if (action.op !== "deliver" || action.mode === "notify") return row.finish({ ok: false, error: "Timed out" });
+      // 释放占用，保留同一请求的回执引用，迟到只更新短期去重结果。
+      const result = { ok: false, state: "unknown", tabId: action.tabId, error: "Delivery result unknown. Do not resend." };
+      this.late.set(id, { owner, result });
+      setTimeout(() => this.late.delete(id), 60_000).unref();
+      row.finish(result);
+    }, timeout);
     return row.request;
   }
 
@@ -557,7 +566,16 @@ export class ControlBridge {
   /** 仅接收领取窗口的回执。 */
   finish(id: string, owner: number, result: ControlResult) {
     const row = this.pending.get(id);
-    if (row?.owner === owner && typeof result?.ok === "boolean") row.finish(result);
+    if (typeof result?.ok !== "boolean") return;
+    if (row?.owner === owner) return row.finish(result);
+    const late = this.late.get(id);
+    if (late?.owner !== owner) return;
+    this.late.delete(id);
+    if (result.ok) {
+      delete late.result.error;
+      late.result.ok = true;
+      late.result.state = "submitted";
+    }
   }
 
   /** 只有仍有效且没有原生提示的终端才需要输入框补充说明。 */
@@ -593,6 +611,7 @@ export class ControlBridge {
       this.linksChanged?.([]);
     }
     this.watches.clear();
+    this.late.clear();
     for (const row of this.pending.values()) row.finish({ ok: false, error: "Disabled" });
   }
 }
