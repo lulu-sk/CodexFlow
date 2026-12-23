@@ -670,6 +670,15 @@ describe("应用内联动", () => {
     } finally { bridge.stop(); }
   });
 
+  it("已有工作区备注必须指定唯一目标，只有显式空串才清除", () => {
+    expect(parseControl(["help"])).toContain("remark");
+    expect(parseControl(["remark", '{"target":"child","name":" 验收 "}'])).toMatchObject({ op: "remark", target: "child", name: "验收" });
+    expect(parseControl(["remark", '{"dir":"/example","name":""}'])).toMatchObject({ op: "remark", dir: "/example", name: "" });
+    for (const input of [{ name: "A" }, { target: "a", dir: "/b", name: "A" }, { tabId: "a", name: "A" }, { target: "a" },
+      { dir: "", name: "A" }, ...[null, " ", "a\nb", "a".repeat(61)].map(name => ({ target: "a", name }))])
+      expect(() => parseControl(["remark", JSON.stringify(input)])).toThrow();
+  });
+
   it("工作区设置支持查询和局部修改，拒绝歧义参数、跨项目请求和多行命令", () => {
     expect(parseControl(["help"])).toContain("setup");
     expect(parseControl(["help", "workspace"])).toContain("help setup");

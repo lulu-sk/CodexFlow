@@ -53,7 +53,8 @@ function readAppFunction(name: string): string {
 const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
-const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl") + readAppFunction("applyControl");
+const controlSource = readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
+  + readAppFunction("withDirLabel") + readAppFunction("applyControl");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
 function createControlHarness(t = (key: string) => key) {
@@ -65,6 +66,7 @@ function createControlHarness(t = (key: string) => key) {
   const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
   const sessionInfo = vi.fn(async (id: string): Promise<{ input: string; interrupt: boolean } | undefined> => ({ input: id === "third" ? "claude-hook" : "codex-menu", interrupt: true }));
   const aiControlAutoAllow = controlAutoAllow();
+  const dirTreeStoreRef = { current: { labelById: {} as Record<string, string> } };
   const update = vi.fn(async (patch: { aiControlAutoAllow: ControlAutoAllow }) => {
     Object.assign(aiControlAutoAllow, patch.aiControlAutoAllow);
     return { aiControlAutoAllow };
@@ -74,6 +76,9 @@ function createControlHarness(t = (key: string) => key) {
   (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
     aiControlAutoAllow, controlReviews, getProviderLabel: (id: string) => id,
+    dirTreeStoreRef, projectsHydrated: true, dirTreeHydrated: true, isDetachedTabWindow: false, editingDirLabelIdRef: { current: "" },
+    /** 立即应用真实目录树更新，供下一条命令回读。 */
+    setDirTreeStore: vi.fn((update: (prev: typeof dirTreeStoreRef.current) => typeof dirTreeStoreRef.current) => { dirTreeStoreRef.current = update(dirTreeStoreRef.current); }),
     liveControlPermissions: { current: undefined as ControlAutoAllow | undefined },
     isTabOwnedByWindow, isBuiltInAgentProviderId, controlProject, resolveControlPlan, cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft, hasEvents,
     editingTabIdRef: { current: null as string | null }, closeWorkingTabConfirm: { open: false }, renameTab: vi.fn(), closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(),
@@ -100,7 +105,7 @@ function createControlHarness(t = (key: string) => key) {
       isPtyResizeReplayWindowActive: () => false, readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 })) },
     createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), readWorktreePostSetup, applySetupChange,
     persistWorktreePostSetup: vi.fn(async (_id: string, config: WorktreePostSetupConfig) => { stored.worktreePostSetup = config; }),
-    confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => p.id, t,
+    confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => dirTreeStoreRef.current.labelById[p.id] || p.id, t,
   };
   const apply = new Function(...Object.keys(deps), controlSource + "\nreturn applyControl;")(...Object.values(deps));
   const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[]) => apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs });
@@ -505,6 +510,42 @@ describe("应用内联动入口", () => {
     deps.aiControlAutoAllow.approve = false;
     await expect(run({ op: "watch", tabId: "tab2", ...plan, onApproval: "reply" })).resolves.toMatchObject({ ok: false });
     expect(deps.confirmAction.mock.lastCall?.[0].checks).toHaveLength(1);
+  });
+
+  it("跨项目改备注不单独询问，清空后恢复原名", async () => {
+    const { run, deps, add } = createControlHarness();
+    deps.liveControlPermissions.current = {};
+    Object.assign(deps.projectsRef.current[2], { name: "other" });
+    const action = { op: "remark", dir: "/other", name: "验收" } as const;
+    await expect(run(action)).resolves.toMatchObject({ ok: true, project: "other", name: "验收" });
+    await expect(run({ op: "remark", target: "child", name: "联调" })).resolves.toMatchObject({ project: "child" });
+    expect(deps.dirTreeStoreRef.current.labelById).toEqual({ other: "验收", child: "联调" });
+    await expect(run({ op: "remark", dir: "验收", name: "" })).resolves.toMatchObject({ state: "cleared", name: "other", previous: "验收" });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    expect(deps.dirTreeStoreRef.current.labelById).toEqual({ child: "联调" });
+    expect(deps.renameTab).not.toHaveBeenCalled();
+    expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+    expect(add).not.toHaveBeenCalled();
+  });
+
+  it("目标失效、重名、正在编辑或会话检查期间已修改时不覆盖备注", async () => {
+    const { run, deps, valid } = createControlHarness();
+    const action = { op: "remark", dir: "/other", name: "新备注" } as const;
+    await expect(run({ ...action, dir: "/missing" })).rejects.toThrow("Unknown workspace");
+    await expect(run({ op: "remark", target: "other", name: "A" })).rejects.toThrow("Unknown project");
+    deps.dirTreeStoreRef.current.labelById = { other: "同名", child: "同名" };
+    await expect(run({ ...action, dir: "同名" })).rejects.toThrow("Ambiguous");
+    deps.editingDirLabelIdRef.current = "other";
+    await expect(run(action)).rejects.toThrow("being edited");
+    deps.editingDirLabelIdRef.current = "";
+    valid.mockImplementationOnce(async () => {
+      deps.dirTreeStoreRef.current.labelById.other = "手动改名";
+      return true;
+    });
+    await expect(run(action)).rejects.toThrow("Workspace changed");
+    valid.mockResolvedValueOnce(false);
+    await expect(run(action)).rejects.toThrow("Session ended");
+    expect(deps.setDirTreeStore).not.toHaveBeenCalled();
   });
 
   it("子工作区只更新主项目的保留项，立即回读并用于下一次创建，保存不触发命令", async () => {

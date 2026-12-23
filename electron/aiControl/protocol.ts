@@ -37,6 +37,7 @@ export type ControlAction =
   | ({ op: "session"; target?: string; dir?: string; admin?: boolean; agent: AgentPlan } & CompletionPlan)
   | { op: "terminal"; dir?: string; admin: true }
   | { op: "workspace"; base?: string; branch?: string; items: (AgentPlan & CompletionPlan)[]; remarkBase?: string | boolean }
+  | { op: "remark"; target?: string; dir?: string; name: string }
   | { op: "setup"; change?: SetupChange }
   | { op: "delete" | "reset" | "merge"; target: string }
   | BuildRunActionRequest;
@@ -53,7 +54,7 @@ export type WorkspaceAgent = { index: number; recipient: string; tabId: string; 
 export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
 
 const help = {
-  help: "CodexFlow help <command>. Chats: session, models, tabs, rename, close, interrupt, terminal (admin). Messages/events: send, latest, watch, answer, cancel. Projects: status, workspace, delete/reset/merge ID. Settings: setup (retained paths, initialization, after reset), build, run. Options: one JSON argument or UTF-8 stdin via <command> -.",
+  help: "CodexFlow help <command>. Chats: session, models, tabs, rename, close, interrupt, terminal (admin). Messages/events: send, latest, watch, answer, cancel. Projects: status, workspace, remark, delete/reset/merge ID. Settings: setup (retained paths, initialization, after reset), build, run. Options: one JSON argument or UTF-8 stdin via <command> -.",
   status: "status returns project IDs in this group. Only use those IDs. Omitted targets default to this session's project.",
   models: "models [codex|claude|gemini|antigravity|grok] lists model IDs and effort levels.",
   session: 'session [provider] opens a tab here, e.g. session claude. Default: current provider. Options instead: {"provider":"codex","task":"...","model":"ID","effort":"high","dir":"absolute path or project name","admin":false}. All optional. Omit dir here. Or use target ID from status. For a known follow-up omit onComplete, then immediately send it with timing=idle and onComplete=reply only if the final reply is needed. Events: help watch.',
@@ -62,6 +63,7 @@ const help = {
   send: 'send {"tabNumber":3,"text":"...","timing":"now"} Select by tabId, fixed tabNumber, exact name or explicit position (index). Optional dir, windowId. now submits corrections like Enter without cancelling: Codex can steer, Claude can read between tools, Gemini queues unless steering is enabled, Grok queues. submitted means input sent, not read. idle (default) waits for a separate turn. New event subscriptions (help watch) wait too. Keep existing replies by omitting events. Never resend queued or submitted messages. For long text pipe UTF-8 JSON to send - or session -.',
   latest: 'latest {"tabId":"ID"} or fixed tabNumber, exact name or explicit position (index). Optional dir, windowId. Last successful reply, null if unavailable. Separate from the active turn. No subscription required.',
   rename: 'rename {"tabId":"ID","name":"New label"} changes a live tab label only.',
+  remark: 'remark {"dir":"absolute path or exact project name","name":"New label"} edits an existing workspace display label only. Or use target ID from status instead of dir. Use name:"" to clear. Run from the main window.',
   close: 'close {"tabId":"ID"} closes another live session. Active turns and drafts require review in the target window.',
   watch: 'watch {"tabId":"ID"} or fixed tabNumber, exact name or explicit position (index), optional dir and windowId, also for send. One current or next main turn. Optional fields on watch/send/session/workspace items: onComplete, onQuestion, onApproval, onError, each none|notify (user)|reply (event data to caller when idle). Bare watch defaults to completion notification. Errors notify on completion watches by default. continuous:true spans turns until cancel, source failure/interruption, disconnect or disable. Continuous reply permission includes plain sends to this same agent. followUp is optional text for completion reply only. events-only forwards alerts without answers. Only live requestId prompts accept answers.',
   answer: 'answer {"requestId":"ID","choice":2} for a numbered Codex or Gemini question, {"requestId":"ID","answers":["label",["A","B"]]} for Claude in question order (text or multiple labels), or {"requestId":"ID","decision":"allow"} (allow once or deny) for approval. Only the subscribed caller can use a live requestId once.',
@@ -112,7 +114,7 @@ function agent(input: Record<string, unknown>): AgentPlan {
   if ((model && !MODEL_ID.test(model)) || (effort && !/^[a-z]{1,20}$/.test(effort))) throw new Error("Invalid model or effort");
   const reuse = str(input.reuse, "reuse");
   const remark = str(input.remark, "remark", 60);
-  if (reuse && remark) throw new Error("Cannot rename reused worktrees");
+  if (reuse && remark) throw new Error("Cannot rename reused worktrees here. Use help remark");
   return { provider: provider(input.provider), model, effort, reuse, remark, task: message(input.task) };
 }
 
@@ -179,6 +181,15 @@ export function parseControl(args: unknown): ControlAction | string {
     : (op === "session" || op === "workspace") && /^[a-z]+$/i.test(input) ? { provider: input.toLowerCase() }
     : JSON.parse(input);
   if (op === "answer") return { op, ...parseAnswer(body) };
+  if (op === "remark") {
+    const data = fields(body, ["target", "dir", "name"]);
+    const target = str(data.target, "target");
+    const dir = str(data.dir, "dir", 1024);
+    if (!!target === !!dir) throw new Error("Specify exactly one of target or dir");
+    const name = data.name === "" ? "" : str(data.name, "name", 60);
+    if (name === undefined) throw new Error("Missing name");
+    return { op, target, dir, name };
+  }
   if (op === "setup") {
     const data = fields(body, ["items", "add", "command", "applyAfterReset"]);
     if (!Object.keys(data).length) return { op };
