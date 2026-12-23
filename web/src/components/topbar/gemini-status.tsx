@@ -127,21 +127,22 @@ function useGeminiUsageCached(envKey: string): [FetchState<GeminiQuotaSnapshot>,
         GEMINI_USAGE_CACHE.set(envKey, entry);
         setState({ loading: false, error: null, data: entry.data });
       } else {
-        const errorText = formatGeminiUsageErrorText(res.error, t);
+        const errorText = res.error ?? "";
         const entry: GeminiUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
         GEMINI_USAGE_CACHE.set(envKey, entry);
         setState({ loading: false, error: errorText, data: null });
       }
     } catch (err) {
       if (!isCurrent()) return;
-      const errorText = formatGeminiUsageErrorText(err, t);
+      const errorText = String(err ?? "");
       const entry: GeminiUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
       GEMINI_USAGE_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey, t]);
+  }, [beginRequest, envKey]);
 
-  return [state, fetchUsage];
+  const error = state.error === null ? null : formatGeminiUsageErrorText(state.error, t);
+  return [{ ...state, error }, fetchUsage];
 }
 
 type GeminiUsageLoadPolicy = "always" | "ifMissing" | "never";

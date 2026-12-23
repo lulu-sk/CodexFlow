@@ -82,7 +82,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
   const lastRefreshAtRef = useRef(0);
   const envKey = terminalMode === "wsl" ? `wsl:${distro ?? ""}` : terminalMode ?? "default";
   const beginRequest = useLatestRequest(envKey);
-  const [usageState, setUsageState] = useState<FetchState>({ loading: false, error: null, data: null });
+  const [state, setUsageState] = useState<FetchState>({ loading: false, error: null, data: null });
 
   useEffect(() => {
     setUsageState({ loading: false, error: null, data: null });
@@ -101,12 +101,12 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
         setUsageState({ loading: false, error: null, data: result.snapshot ?? null, apiKey: result.apiKey });
         return;
       }
-      setUsageState({ loading: false, error: formatGrokUsageErrorText(result.error, t), data: null });
+      setUsageState({ loading: false, error: result.error ?? "", data: null });
     } catch (reason) {
       if (!isCurrent()) return;
-      setUsageState({ loading: false, error: formatGrokUsageErrorText(reason, t), data: null });
+      setUsageState({ loading: false, error: String(reason ?? ""), data: null });
     }
-  }, [beginRequest, t]);
+  }, [beginRequest]);
 
   useEffect(() => {
     reloadUsage();
@@ -130,6 +130,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
     };
   }, [reloadUsage]);
 
+  const usageState = { ...state, error: state.error === null ? null : formatGrokUsageErrorText(state.error, t) };
   const snapshot = usageState.data;
   const quota = snapshot?.quota;
   const percentLabel = usageState.apiKey ? "" : formatPercent(quota?.usedPercent);

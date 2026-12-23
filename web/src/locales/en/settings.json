@@ -483,6 +483,12 @@
       },
       "loadFailed": "Failed to load backups",
       "switchSuccess": "auth.json updated",
+      "environmentChanged": "The runtime environment changed. Switch accounts again.",
+      "missingBackup": "Backup not found. Refresh the backup list and try again.",
+      "invalidBackup": "Unable to verify the backup. Record the account again.",
+      "accountChanged": "The account changed. No credentials were overwritten. Refresh and try again.",
+      "preserveFailed": "Could not back up the current account. The account was not switched.",
+      "authPathFailed": "Unable to locate the authentication file. Check CODEX_HOME.",
       "switchFailed": "Switch failed"
     }
   },

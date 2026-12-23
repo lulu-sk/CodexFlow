@@ -120,21 +120,22 @@ function useClaudeUsageCached(envKey: string): [FetchState<ClaudeUsageSnapshot>,
         CLAUDE_USAGE_CACHE.set(envKey, entry);
         setState({ loading: false, error: null, data: entry.data });
       } else {
-        const errorText = formatClaudeUsageErrorText(res.error, t);
+        const errorText = res.error ?? "";
         const entry: ClaudeUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
         CLAUDE_USAGE_CACHE.set(envKey, entry);
         setState({ loading: false, error: errorText, data: null });
       }
     } catch (err) {
       if (!isCurrent()) return;
-      const errorText = formatClaudeUsageErrorText(err, t);
+      const errorText = String(err ?? "");
       const entry: ClaudeUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
       CLAUDE_USAGE_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey, t]);
+  }, [beginRequest, envKey]);
 
-  return [state, fetchUsage];
+  const error = state.error === null ? null : formatClaudeUsageErrorText(state.error, t);
+  return [{ ...state, error }, fetchUsage];
 }
 
 type ClaudeUsageLoadPolicy = "always" | "ifMissing" | "never";

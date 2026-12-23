@@ -483,6 +483,12 @@
       },
       "loadFailed": "备份列表获取失败",
       "switchSuccess": "已覆盖写入 auth.json",
+      "environmentChanged": "运行环境已变更，请重新切换账号。",
+      "missingBackup": "未找到备份，请刷新备份列表后重试。",
+      "invalidBackup": "无法确认备份账号，请重新记录账号。",
+      "accountChanged": "账号已变化，未覆盖当前凭据。请刷新后重试。",
+      "preserveFailed": "无法备份当前账号，未切换账号。",
+      "authPathFailed": "无法定位认证文件，请检查 CODEX_HOME。",
       "switchFailed": "切换失败"
     }
   },

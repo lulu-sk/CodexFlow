@@ -127,20 +127,21 @@ function useAntigravityUsageCached(cacheKey: string): [FetchState<AntigravityUsa
         ANTIGRAVITY_USAGE_CACHE.set(cacheKey, entry);
         setState({ loading: false, error: null, data: entry.data });
       } else {
-        const errorText = formatAntigravityUsageErrorText(res.error, t);
+        const errorText = res.error ?? "";
         const entry: AntigravityUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
         ANTIGRAVITY_USAGE_CACHE.set(cacheKey, entry);
         setState({ loading: false, error: errorText, data: null });
       }
     } catch (err) {
-      const errorText = formatAntigravityUsageErrorText(err, t);
+      const errorText = String(err ?? "");
       const entry: AntigravityUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
       ANTIGRAVITY_USAGE_CACHE.set(cacheKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [cacheKey, t]);
+  }, [cacheKey]);
 
-  return [state, fetchUsage];
+  const error = state.error === null ? null : formatAntigravityUsageErrorText(state.error, t);
+  return [{ ...state, error }, fetchUsage];
 }
 
 type AntigravityUsageLoadPolicy = "always" | "ifMissing" | "never";
