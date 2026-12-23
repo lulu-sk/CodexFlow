@@ -257,7 +257,8 @@ function pickLastProgressLineFromChunk(chunk: Buffer | string): string {
  * 按当前平台选择执行用户命令的 shell。
  */
 function buildPostSetupShellCommand(command: string): { file: string; args: string[] } {
-  if (process.platform === "win32") return { file: "cmd.exe", args: ["/d", "/s", "/c", command] };
+  // cmd /s 去掉最外层引号，内层引号必须原样传给用户命令。
+  if (process.platform === "win32") return { file: "cmd.exe", args: ["/d", "/s", "/c", `"${command}"`] };
   return { file: "/bin/sh", args: ["-lc", command] };
 }
 
@@ -359,6 +360,7 @@ async function runPostSetupCommandAsync(
       child = spawn(shell.file, shell.args, {
         cwd,
         windowsHide: true,
+        windowsVerbatimArguments: process.platform === "win32",
         stdio: ["ignore", "pipe", "pipe"],
         env: {
           ...process.env,

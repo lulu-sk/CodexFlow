@@ -60,7 +60,7 @@ describe("worktreePostSetup", () => {
     await fsp.mkdir(source, { recursive: true });
     await fsp.mkdir(target, { recursive: true });
     const command = process.platform === "win32"
-      ? "echo ok>post.txt"
+      ? `node -e "require('fs').writeFileSync('post.txt','ok')"`
       : "printf ok > post.txt";
 
     const res = await applyWorktreePostSetupAsync({
