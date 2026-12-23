@@ -265,8 +265,8 @@
 | 型号或回执 | 试[项目默认与多实例](../web/src/components/worktree-model-picker.tsx)、[忙时预约切换](../web/src/components/model-picker.tsx)和协作终端。切换超时保留正文，恢复会话不套新默认值，自定义命令不乱加参数。 |
 | 发送或粘贴 | 试[定时、重复和延长任务](../electron/scheduledMessages.ts)、带图首问和自动回信。会话菜单占用终端时应保留待发消息。移窗或终端退出后，不能重复提交或发给别的标签。 |
 | 开始、等待、结束信号 | 两条同目录会话同时工作，再移窗、追问、中断。分开核对计时、通知、用量刷新和回信，并核对托盘的待处理、运行中和已完成分组。若开启[非主工作树自动提交](../web/src/App.tsx#L14637)，只在测试工作树验证主任务完成与[第二次起的用户输入](../web/src/App.tsx#L11252)，排除子任务结束和代理代发。 |
-| 联动指令或原生菜单 | 查[启动提示](../electron/aiControl/hint.ts)和[代答按键](../web/src/lib/ai-control-input.ts)。试拒绝、超时与菜单消失。仅 Codex、Claude、Grok 有专用启动提示参数。回信核对[首行过滤](../electron/aiControl/bridge.ts#L40)，普通引用和正文要完整。 |
-| 联动设置或权限 | 用自然语言让 AI 通过[内置命令](../electron/aiControl/protocol.ts)逐项修改工作区、构建和运行设置。核对[默认权限](./session-status.zh-CN.md#为什么还会问我)，拒绝后设置不变。界面和 AI 交替保存，下一次操作应读到新值，旧草稿不能覆盖新设置。保存不执行命令，读取只返回环境变量名。 |
+| 联动指令或原生菜单 | 仅 Codex、Claude、Grok 有专用[启动提示](../electron/aiControl/hint.ts)参数。未注入时检查[简短提示](../web/src/lib/ai-control.ts)按需追加。远程排查不应误用当前应用的命令。原样传话要保留标题和编号、不夹带附注，要求回信时再核对[首行过滤](../electron/aiControl/bridge.ts#L40)和正文。检查[代答按键](../web/src/lib/ai-control-input.ts)，试拒绝、超时与菜单消失。 |
+| 联动设置或权限 | 核对[默认权限和升级后的选择](./session-status.zh-CN.md#为什么还会问我)，拒绝后设置不变。让 AI 用[内置命令](../electron/aiControl/protocol.ts)修改和清空工作区备注。按名称查到多个目标或用户正在编辑时应停止。界面和 AI 交替保存工作区、构建和运行设置，下次读取应得到新值且不显示环境变量值，旧草稿不能覆盖新设置。保存不执行命令。用带引号的初始化命令验证新建执行一次、复用不执行。关闭有草稿的会话仍需确认。 |
 | 账号或目录 | 换账号或发行版后让旧请求最后返回，确认[顶栏](../web/src/components/topbar/provider-switcher.tsx)、设置页和新终端的模型清单都属于新账号。Antigravity 已开终端刷新清单时仍应使用原登录方式。未登录、不可用、缓存、已用与剩余要分清。 |
 | 会话或工具记录 | 对照列表、[归属与补查](../electron/historyListRecovery.ts)、正文搜索、图片、跨页子任务、改名与收藏。WSL 不可达时保留已有记录。撤销、判空、删除只用临时副本，保留一条相邻会话作对照，核实误删风险和索引残留。 |
 
