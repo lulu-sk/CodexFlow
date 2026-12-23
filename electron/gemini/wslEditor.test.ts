@@ -75,7 +75,41 @@ describe("Gemini WSL 外部编辑器桥接", () => {
     const wrapperContent = await fsp.readFile(wrapperPath, "utf8");
     expect(helperContent.startsWith("#!/bin/sh\n")).toBe(true);
     expect(helperContent).toContain("resolve_buffer_path()");
+    expect(helperContent).toContain('[ -s "$buffer_path" ]');
+    expect(helperContent).toContain('[ "$age" -lt -2000 ] || [ "$age" -ge 15000 ]');
+    expect(helperContent).toContain('mv "$source_path" "$claimed"');
+    expect(helperContent).toContain('cmp -s "$claimed" "$buffer_path"');
+    expect(helperContent).toContain('mktemp "$status_path.XXXXXX"');
+    expect(helperContent).toContain('source_path="$source_path.$request_id"');
+    expect(helperContent).toContain('[ "$(read_request_id "$status_path")" = "$request_id" ] &&\n    mv -f -- "$status_tmp" "$status_path"');
+    expect(helperContent).not.toContain('> "$status_path"');
     expect(wrapperContent).toContain('exec sh "${CF_GEMINI_WSL_EDITOR_HELPER}" "$@"');
+  });
+
+  it.each([15_000, 3_600_000])("未领取请求过期 %i 毫秒后，只允许发布新的正文", async delay => {
+    const root = createTempDir("gemini-wsl-editor-");
+    tempDirs.push(root);
+    const options = { tabId: "tab", distro: "test-expired-" + delay };
+    getDistroHomeSubPathUNCAsyncMock.mockResolvedValue(root);
+    uncToWslMock.mockReturnValue({ wslPath: "/tmp/editor" });
+    const start = Date.now();
+    const clock = vi.spyOn(Date, "now").mockReturnValue(start);
+    const write = (content: string) => writeGeminiWslEditorSource({ ...options, content });
+    const first = await write("旧文");
+    if (!first.ok) throw Error(first.error);
+    clock.mockReturnValue(start + 14_999);
+    expect(await write("抢占")).toMatchObject({ ok: false, error: "editor-busy" });
+    expect(await fsp.readFile(first.sourcePath, "utf8")).toBe("旧文");
+    clock.mockReturnValue(start + delay);
+    const [next, concurrent] = await Promise.all([write("新文"), write("并发")]);
+    expect(concurrent).toMatchObject({ ok: false, error: "editor-busy" });
+    if (!next.ok) throw Error(next.error);
+    expect(next.requestId).not.toBe(first.requestId);
+    expect(next.sourcePath).not.toBe(first.sourcePath);
+    expect(fs.existsSync(first.sourcePath)).toBe(false);
+    expect(await write("第三条")).toMatchObject({ ok: false, error: "editor-busy" });
+    expect(await fsp.readFile(next.sourcePath, "utf8")).toBe("新文");
+    expect(await readGeminiWslEditorStatus(options)).toMatchObject({ status: { state: "pending", requestId: next.requestId } });
   });
 
   it("写入 source/status 后，可读取到当前 requestId 的 pending 状态", async () => {
@@ -108,5 +142,8 @@ describe("Gemini WSL 外部编辑器桥接", () => {
     if (!statusRes.ok) return;
     expect(statusRes.status?.state).toBe("pending");
     expect(statusRes.status?.requestId).toBe(writeRes.requestId);
+    expect(await writeGeminiWslEditorSource({ tabId: "tab-gemini-wsl", distro: "Ubuntu-24.04-test-b", content: "后一条" }))
+      .toMatchObject({ ok: false, error: "editor-busy" });
+    expect(await fsp.readFile(writeRes.sourcePath, "utf8")).toBe(sourceContent);
   });
 });
