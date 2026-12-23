@@ -629,7 +629,17 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
-  merged.aiControlAutoAllow = controlAutoAllow(raw?.aiControlAutoAllow);
+  // 合并旧权限时，任一项要求确认就保留确认。早期版本的初始化设置共用读写开关。
+  const permissions = raw?.aiControlAutoAllow as (ControlAutoAllow & { nested?: boolean; readSetup?: boolean; readCommand?: boolean; setup?: boolean }) | undefined;
+  const allowed = controlAutoAllow(permissions);
+  if (permissions?.nested !== undefined && permissions.nested !== true) allowed.create = false;
+  // 已保存的命令改为随新工作区运行，旧版要求先问时保留修改前的确认。
+  if (permissions?.setup !== undefined && permissions.setup !== true) allowed.manageSetup = false;
+  if (permissions && permissions.readSettings === undefined) {
+    const readSetup = permissions.readSetup === undefined ? permissions.manageSetup : permissions.readSetup;
+    allowed.readSettings = [permissions.readCommand, readSetup].every(value => value === undefined || value === true);
+  }
+  merged.aiControlAutoAllow = allowed;
   merged.codexUltrafastMenu = typeof raw?.codexUltrafastMenu === 'boolean' ? raw.codexUltrafastMenu : undefined;
   merged.providers = normalizeProviders(merged);
   merged.claudeCode = normalizeClaudeCodeSettings((merged as any).claudeCode);

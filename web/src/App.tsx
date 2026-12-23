@@ -12643,7 +12643,7 @@ export default function CodexFlowManagerUI() {
     instances: Array<{ providerId: GitWorktreeProviderId; count: number }>;
     modelQueue?: (ModelChoice | undefined)[];
     controlQueue?: ControlLaunch[];
-    /** 联动请求只执行本次授权时读取的设置。 */
+    /** 联动创建在启动前读取设置，避免等待其他确认时换成不同命令。 */
     reviewedPostSetup?: WorktreePostSetupConfig;
     prompt?: string;
     promptSource?: WorktreePromptSource;
@@ -14409,7 +14409,11 @@ export default function CodexFlowManagerUI() {
       ] : undefined;
       if (!await review(controlReviews(action, allowed), title, message, details)) return { ok: false, error: "Canceled by user" };
       if (!await authorized()) throw new Error("Session ended");
-      if (action.change) await persistWorktreePostSetup(owner.id, next, owner.worktreePostSetup ?? {});
+      if (action.change) {
+        await persistWorktreePostSetup(owner.id, next, owner.worktreePostSetup ?? {});
+        // 只允许修改时，保存回执不带出原有的路径和命令。
+        if (!allowed.readSettings) return { ok: true, project: owner.id, state: "saved; not executed" };
+      }
       return { ok: true, project: owner.id, state: action.change ? "saved; not executed" : "read", items, command: next.command, applyAfterReset: next.applyAfterReset };
     }
     const configOnly = (action.op === "build" || action.op === "run") && (action.read || action.save);
@@ -14512,7 +14516,7 @@ export default function CodexFlowManagerUI() {
     }
     const reviewedPostSetup = fresh.length ? (await readWorktreePostSetup(resolveWorktreeManagementParentProjectId(target.id))).config : undefined;
     const setup = reviewedPostSetup?.command;
-    const keys = controlReviews(action, allowed, { child, setup: !!setup });
+    const keys = controlReviews(action, allowed, { child });
     if (keys.length) {
       const message = plans.map(p => [p.index + 1, getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, p.remark,
         getProviderLabel(p.providerId), p.launchModel?.id, p.launchModel?.effort].filter(Boolean).join(" · ")
