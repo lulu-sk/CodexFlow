@@ -47,10 +47,31 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
   try {
     expect(getSettings().aiControlAutoAllow).toEqual({
-      create: true, local: true, save: true, crossMessage: true, crossCreate: true, nested: true, read: true,
-      continuous: true, followUp: true, answer: true, approve: true,
-      addProject: false, command: false, readCommand: false, manageSetup: false, setup: false, admin: false, interrupt: false, close: false,
+      create: true, local: true, readSettings: true, save: true, crossMessage: true, crossCreate: true,
+      read: true, continuous: true, answer: true, approve: true,
+      addProject: false, command: false, manageSetup: false, admin: false, interrupt: false,
     });
+    for (const [legacy, create, readSettings] of [
+      [{ create: true, nested: false, readCommand: true, readSetup: false }, false, false],
+      [{ create: false, nested: true, readCommand: true, readSetup: true }, false, true],
+      [{ create: true, nested: true, readCommand: false, readSetup: true }, true, false],
+      [{ create: true, nested: true, readCommand: true, readSetup: true, manageSetup: false }, true, true],
+      [{ nested: "true", readCommand: true, manageSetup: false }, false, false],
+    ] as const) {
+      const aiControlAutoAllow = { ...legacy, remark: false, followUp: false, setup: true, close: true };
+      fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow }), "utf8");
+      const permissions = getSettings().aiControlAutoAllow!;
+      expect(permissions).toMatchObject({ create, readSettings, manageSetup: false });
+      expect(Object.keys(permissions)).toHaveLength(15);
+    }
+    updateSettings({ aiControlAutoAllow: { create: true, readSettings: true } });
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ create: true, readSettings: true, manageSetup: false });
+    for (const setup of [false, true]) {
+      fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { manageSetup: true, setup } }), "utf8");
+      expect(getSettings().aiControlAutoAllow?.manageSetup).toBe(setup);
+      updateSettings({ aiControlAutoAllow: { manageSetup: true } });
+      expect(getSettings().aiControlAutoAllow?.manageSetup).toBe(true);
+    }
     fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { crossMessage: false, answer: false, approve: false } }), "utf8");
     expect(getSettings().aiControlAutoAllow).toMatchObject({ crossMessage: false, answer: false, continuous: true });
     updateSettings({ aiControlAutoAllow: { local: false } });

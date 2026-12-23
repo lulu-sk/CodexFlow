@@ -23,7 +23,7 @@ export type ControlLaunch = {
 
 /** 一次请求可能涉及多项授权，批量创建也只问一次。范围由实际匹配到的项目和终端决定。 */
 export function controlReviews(action: ControlAction, allowed: ControlAutoAllow,
-  context: { outside?: boolean; adding?: boolean; admin?: boolean; child?: boolean; setup?: boolean } = {}) {
+  context: { outside?: boolean; adding?: boolean; admin?: boolean; child?: boolean } = {}) {
   const pending = new Set<ControlPermission>();
   /** 单项放行不能连带授权同一请求中的其他操作。 */
   const check = (key: ControlPermission) => {
@@ -34,29 +34,26 @@ export function controlReviews(action: ControlAction, allowed: ControlAutoAllow,
     if (/^\s*[/!]/.test(prompt ?? "")) check("command");
     if (plan.continuous && (action.op === "send" || hasEvents(plan, "reply"))) check("continuous");
     if (!prompt && !plan.continuous && (plan.onComplete === "reply" || plan.onError === "reply")) check("read");
-    if (plan.followUp) check("followUp");
     if (plan.onQuestion === "reply") check("answer");
     if (plan.onApproval === "reply") check("approve");
   };
   if (context.admin || (action.op === "session" || action.op === "terminal") && action.admin) check("admin");
   if (action.op === "session" || action.op === "terminal" || action.op === "workspace") {
-    if (context.child) check("nested");
+    if (context.child || (!context.adding && !context.outside && action.op !== "terminal")) check("create");
     if (context.adding) check("addProject");
     else if (context.outside) check("crossCreate");
-    else if (action.op !== "terminal") check("create");
-    if (context.setup) check("setup");
     if (action.op === "session") reviewPlan(action, action.agent.task);
     if (action.op === "workspace") for (const item of action.items) reviewPlan(item, item.task);
   } else if (action.op === "setup") {
-    check("manageSetup");
+    check(action.change ? "manageSetup" : "readSettings");
   } else if (action.op === "build" || action.op === "run") {
-    if (action.read) check("readCommand");
+    if (action.read) check("readSettings");
     if (action.save) check("save");
   } else {
     if (context.outside) check("crossMessage");
-    else if (action.op === "send" || action.op === "watch" || action.op === "rename") check("local");
+    else if (action.op === "send" || action.op === "watch" || action.op === "rename" || action.op === "close") check("local");
     if (action.op === "latest") check("read");
-    if (action.op === "close" || action.op === "interrupt") check(action.op);
+    if (action.op === "interrupt") check("interrupt");
     if (action.op === "send" || action.op === "watch") reviewPlan(action, action.op === "send" ? action.text : undefined);
   }
   return [...pending];

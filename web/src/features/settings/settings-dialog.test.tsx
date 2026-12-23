@@ -378,6 +378,8 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     await click("controlPermissions.askAll");
     expect(checked("local")).toBe(false);
     expect(checked("continuous")).toBe(false);
+    expect(checked("readSettings")).toBe(false);
+    expect(checked("create")).toBe(false);
     await click("controlPermissions.reset");
     expect(checked("local")).toBe(true);
     expect(checked("continuous")).toBe(true);
@@ -385,8 +387,11 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("answer")).toBe(true);
     expect(checked("approve")).toBe(true);
     expect(checked("read")).toBe(true);
-    expect(checked("readCommand")).toBe(false);
+    expect(checked("readSettings")).toBe(true);
+    expect(checked("create")).toBe(true);
     expect(checked("manageSetup")).toBe(false);
+    for (const key of ["nested", "readCommand", "readSetup", "setup", "remark", "followUp", "close"])
+      expect(document.body.textContent).not.toContain("controlPermissions.items." + key);
     expect(checked("save")).toBe(true);
     expect(checked("admin")).toBe(false);
     await click("common:cancel");

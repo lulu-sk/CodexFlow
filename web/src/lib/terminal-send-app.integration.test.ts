@@ -476,8 +476,12 @@ describe("应用内联动入口", () => {
     await expect(run({ op: "session", target: "other", agent: {} })).rejects.toThrow("Unknown project");
     await run({ op: "session", agent: {} });
     expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "source", winPath: "source" } }));
-    deps.aiControlAutoAllow.nested = false;
-    await expect(run({ op: "session", agent: {} }, true)).resolves.toMatchObject({ ok: false });
+    deps.aiControlAutoAllow.create = false;
+    for (const child of [false, true]) {
+      await expect(run({ op: "session", agent: {} }, child)).resolves.toMatchObject({ ok: false });
+      expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.create" }]);
+    }
+    deps.aiControlAutoAllow.create = true;
     valid.mockResolvedValue(false);
     await expect(run({ op: "session", agent: {} })).rejects.toThrow("Session ended");
     tab.windowId = "detached";
@@ -510,6 +514,16 @@ describe("应用内联动入口", () => {
     deps.aiControlAutoAllow.approve = false;
     await expect(run({ op: "watch", tabId: "tab2", ...plan, onApproval: "reply" })).resolves.toMatchObject({ ok: false });
     expect(deps.confirmAction.mock.lastCall?.[0].checks).toHaveLength(1);
+  });
+
+  it("跨组开会话沿用跨组权限，AI 新开的会话继续创建还要看创建权限", async () => {
+    const { run, deps } = createControlHarness();
+    const action = { op: "session", dir: "/other", agent: {} } as const;
+    deps.aiControlAutoAllow.create = false;
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    await expect(run(action, true)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.create" }]);
   });
 
   it("跨项目改备注不单独询问，清空后恢复原名", async () => {
@@ -553,8 +567,11 @@ describe("应用内联动入口", () => {
     Object.assign(deps.tabsByProjectRef.current, { source: [], child: [tab] });
     const previous = { items: [{ relativePath: "rules" }], command: "npm ci", applyAfterReset: false };
     stored.worktreePostSetup = previous;
+    await expect(run({ op: "setup" })).resolves.toMatchObject({ state: "read", items: ["rules"], command: "npm ci" });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
     const action: ControlAction = { op: "setup", change: { add: [".tmp/cache", "RULES"] } };
     await expect(run(action)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.manageSetup" }]);
     expect(deps.persistWorktreePostSetup).not.toHaveBeenCalled();
     deps.aiControlAutoAllow.manageSetup = true;
     const expected = { ok: true, project: "source", items: ["rules", ".tmp/cache"], command: "npm ci", applyAfterReset: false };
@@ -563,14 +580,34 @@ describe("应用内联动入口", () => {
     await expect(run({ op: "setup" })).resolves.toMatchObject(expected);
     expect(deps.persistWorktreePostSetup).toHaveBeenCalledTimes(1);
     expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+    deps.aiControlAutoAllow.create = false;
     deps.confirmAction.mockImplementationOnce(async () => {
       stored.worktreePostSetup = { command: "changed" };
       return true;
     });
     await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.create" }]);
     expect(deps.createWorktreesAndStartAgents.mock.lastCall).toMatchObject([{ reviewedPostSetup: {
       items: [{ relativePath: "rules" }, { relativePath: ".tmp/cache" }], command: "npm ci", applyAfterReset: false,
     } }]);
+  });
+
+  it("查看项目设置共用开关，单独放行修改时不返回原设置，新建时自动应用已保存的命令", async () => {
+    const { run, deps, stored } = createControlHarness();
+    stored.worktreePostSetup = { command: "npm ci" };
+    Object.assign(deps.aiControlAutoAllow, { readSettings: false, manageSetup: true });
+    await expect(run({ op: "setup", change: { add: ["cache"] } })).resolves.toEqual({ ok: true, project: "source", state: "saved; not executed" });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    for (const read of [{ op: "setup" }, { op: "build", read: true }, { op: "run", read: true }] as const) {
+      await expect(run(read)).resolves.toMatchObject({ ok: false });
+      expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.readSettings" }]);
+    }
+    deps.confirmAction.mockResolvedValueOnce(true);
+    await expect(run({ op: "setup" })).resolves.toMatchObject({ items: ["cache"], command: "npm ci" });
+    deps.confirmAction.mockClear();
+    await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    expect(deps.createWorktreesAndStartAgents.mock.lastCall).toMatchObject([{ reviewedPostSetup: { command: "npm ci" } }]);
   });
 
   it("读取失败或会话失效时，不能使用旧设置、写入命令或创建工作区", async () => {
@@ -584,7 +621,7 @@ describe("应用内联动入口", () => {
     expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
   });
 
-  it("跨组创建、继续分工和读取回复默认放行，命令和初始化仍须确认", async () => {
+  it("跨组创建、继续分工和读取回复默认放行，初始任务中的特殊命令仍须确认", async () => {
     const { run, deps, stored } = createControlHarness();
     const action = { op: "session", agent: { task: "检查" } } as const;
     for (const options of [{ dir: "/other" }, { onApproval: "reply" },
@@ -599,7 +636,8 @@ describe("应用内联动入口", () => {
     await expect(run({ ...action, agent: { task: command } })).resolves.toMatchObject({ ok: false });
     expect(deps.confirmAction.mock.lastCall?.[0].details).toMatchObject([{ text: command, expanded: true }]);
     stored.worktreePostSetup = { command: "setup" };
-    await expect(run(workspace)).resolves.toMatchObject({ ok: false });
+    await expect(run({ op: "workspace", items: [{ task: command }] }, true)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.command" }]);
     expect(deps.startProviderInstanceInProject).not.toHaveBeenCalled();
     expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
   });
@@ -693,7 +731,7 @@ describe("应用内联动入口", () => {
     await expect(run({ op: "session", admin: true, agent: {} })).resolves.toMatchObject({ ok: true });
   });
 
-  it("读取历史、自动追问和代审批可单独改为询问，管理员会话仍需授权", async () => {
+  it("回信附带下一步指令不单独询问，读取历史、代审批和管理员会话仍受各自权限控制", async () => {
     const { run, deps } = createControlHarness();
     deps.tabsByProjectRef.current.source.push({ id: "tab1", providerId: "codex", windowId: "main" });
     await expect(run({ op: "rename", tabId: "agent", name: "新名称" })).resolves.toMatchObject({ ok: true });
@@ -703,10 +741,11 @@ describe("应用内联动入口", () => {
     await expect(run({ ...action, onComplete: "none" })).resolves.toMatchObject({ ok: true });
     await expect(run({ op: "latest", tabId: "tab1" })).resolves.toMatchObject({ ok: true });
     expect(deps.confirmAction).not.toHaveBeenCalled();
-    Object.assign(deps.aiControlAutoAllow, { read: false, followUp: false, approve: false });
+    Object.assign(deps.aiControlAutoAllow, { read: false, approve: false });
+    await expect(run({ ...action, followUp: "继续" })).resolves.toMatchObject({ ok: true });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
     await expect(run({ op: "latest", tabId: "tab1" })).resolves.toMatchObject({ ok: false });
-    for (const option of [{ followUp: "继续" }, { onApproval: "reply" }] as const)
-      await expect(run({ ...action, ...option })).resolves.toMatchObject({ ok: false });
+    await expect(run({ ...action, onApproval: "reply" })).resolves.toMatchObject({ ok: false });
     for (const tab of deps.tabsByProjectRef.current.source) {
       Object.assign(tab, { admin: true });
       await expect(run(action)).resolves.toMatchObject({ ok: false });
@@ -720,6 +759,36 @@ describe("应用内联动入口", () => {
     expect(deps.confirmAction).not.toHaveBeenCalled();
     expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" } }]);
     expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A" }] }]);
+  });
+
+  it("关闭不单独审批，运行中、草稿、附件和定时消息仍由目标窗口确认", async () => {
+    const { run, deps } = createControlHarness();
+    deps.tabsByProjectRef.current.source.push({ id: "tab1", providerId: "codex", windowId: "main" });
+    const local = { op: "close", tabId: "tab1" } as const;
+    await expect(run(local)).resolves.toMatchObject({ ok: true, recipient: "second" });
+    const close = { op: "close", tabId: "tab2" } as const;
+    await expect(run(close)).resolves.toMatchObject({ ok: true, recipient: "third" });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    deps.aiControlAutoAllow.local = false;
+    await expect(run(local)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.local" }]);
+    deps.aiControlAutoAllow.crossMessage = false;
+    await expect(run(close)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.crossMessage" }]);
+    deps.aiControlAutoAllow.crossMessage = true;
+    Object.assign(deps.tabsByProjectRef.current.other[2], { admin: true });
+    await expect(run(close)).resolves.toMatchObject({ ok: false });
+    expect(deps.confirmAction.mock.lastCall?.[0].checks).toMatchObject([{ label: "settings:controlPermissions.items.admin" }]);
+
+    const checkInput = new Function("inputValuesByTabRef", "scheduledMessageTasks", readAppFunction("hasPendingPromptInputForTab") + "\nreturn hasPendingPromptInputForTab;");
+    for (const reason of ["working", "draft", "chips", "scheduled"]) {
+      deps.agentTurnTimerByTabRef.current.agent = { status: reason === "working" ? "working" : "done" };
+      const current = { draftByTab: { agent: reason === "draft" ? "未发送" : "" }, chipsByTab: { agent: reason === "chips" ? [{}] : [] } };
+      deps.hasPendingPromptInputForTab.mockImplementation(checkInput({ current }, reason === "scheduled" ? [{ tabId: "agent" }] : []));
+      await expect(run({ op: "editTab", tabId: "agent" })).resolves.toMatchObject({ state: "awaiting user review" });
+    }
+    expect(deps.setCloseWorkingTabConfirm).toHaveBeenCalledTimes(4);
+    expect(deps.closeTab).not.toHaveBeenCalled();
   });
 
   it("持续授权只复用当前目标，改名、关闭由持有真实终端的窗口执行", async () => {
@@ -764,7 +833,6 @@ describe("应用内联动入口", () => {
   it("手动保存后联动立即读到，联动保存后点击执行使用最新命令，读取失败不执行", async () => {
     const { deps } = createControlHarness();
     const { persistBuildRunConfig, resolveEffectiveBuildRunCommand, ...rest } = deps;
-    Object.assign(deps.aiControlAutoAllow, { readCommand: true });
     const config = { build: createEmptyBuildRunCommandConfig() };
     const exec = vi.fn(async () => ({ ok: true }));
     const get = vi.fn(async () => ({ ok: true, cfg: structuredClone(config) }));
@@ -806,9 +874,13 @@ describe("应用内联动入口", () => {
   it("查看命令单独授权，遵循刚广播的权限并隐藏环境变量值", async () => {
     const { run, deps } = createControlHarness();
     const read = { op: "build", read: true, target: "child" } as const;
+    await expect(run({ ...read, op: "run" })).resolves.toMatchObject({ ok: true, config: { envKeys: ["EXAMPLE"] } });
+    expect(deps.confirmAction).not.toHaveBeenCalled();
+    deps.resolveEffectiveBuildRunCommand.mockClear();
+    deps.aiControlAutoAllow.readSettings = false;
     await expect(run(read)).resolves.toMatchObject({ ok: false });
     expect(deps.resolveEffectiveBuildRunCommand).not.toHaveBeenCalled();
-    deps.liveControlPermissions.current = { readCommand: true, save: false };
+    deps.liveControlPermissions.current = { readSettings: true, save: false };
     const result = await run(read);
     expect(result).toMatchObject({ inherited: true, config: { command: "previous", envKeys: ["EXAMPLE"] } });
     expect(JSON.stringify(result)).not.toContain("hidden-value");
