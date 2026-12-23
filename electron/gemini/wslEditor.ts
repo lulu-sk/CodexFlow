@@ -48,6 +48,8 @@ type GeminiWslEditorResolvedPaths = {
 };
 
 const geminiWslEditorRootByDistro = new Map<string, GeminiWslEditorRoots>();
+const pendingLifetimeMs = 15_000;
+const writingSessions = new Set<string>();
 
 /**
  * 中文说明：将 tabId 归一化为安全目录名，避免出现非法路径字符。
@@ -152,7 +154,7 @@ async function resolveGeminiWslEditorPaths(
 
 /**
  * 中文说明：返回 Gemini WSL 外部编辑器 helper 的 Shell 脚本内容。
- * - 仅依赖 POSIX `sh`、`sed`、`mkdir`、`cat`、`date`；
+ * - 用 WSL 的标准工具按请求号领取来源并复核空草稿；
  * - 不依赖脚本可执行位，由 wrapper 显式使用 `sh` 调起。
  *
  * @returns helper 脚本文本
@@ -188,8 +190,13 @@ function getGeminiWslEditorHelperScriptContent(): string {
     "  escaped_buffer_path=$(json_escape \"$buffer_path\")",
     "  escaped_message=$(json_escape \"$message\")",
     "  updated_at=$(date -u +\"%Y-%m-%dT%H:%M:%SZ\")",
+    // Windows 会同时轮询，先在同一目录写完再替换，避免读到半条回执。
+    "  status_tmp=$(mktemp \"$status_path.XXXXXX\")",
     "  printf '{\"state\":\"%s\",\"requestId\":\"%s\",\"bufferPath\":\"%s\",\"message\":\"%s\",\"updatedAt\":\"%s\"}' \\",
-    "    \"$state\" \"$escaped_request_id\" \"$escaped_buffer_path\" \"$escaped_message\" \"$updated_at\" > \"$status_path\"",
+    "    \"$state\" \"$escaped_request_id\" \"$escaped_buffer_path\" \"$escaped_message\" \"$updated_at\" > \"$status_tmp\" &&",
+    // 旧助手写完临时文件后，再核对当前请求号。
+    "    [ \"$(read_request_id \"$status_path\")\" = \"$request_id\" ] &&",
+    "    mv -f -- \"$status_tmp\" \"$status_path\" || { rm -f -- \"$status_tmp\"; exit 1; }",
     "}",
     "",
     "resolve_buffer_path() {",
@@ -231,12 +238,37 @@ function getGeminiWslEditorHelperScriptContent(): string {
     "  write_status \"$status_path\" \"error\" \"$request_id\" \"$buffer_path\" \"missing buffer path\"",
     "  exit 1",
     "fi",
-    "",
-    "mkdir -p \"$(dirname \"$buffer_path\")\"",
-    "if [ -f \"$source_path\" ]; then",
-    "  cat \"$source_path\" > \"$buffer_path\"",
-    "else",
-    "  : > \"$buffer_path\"",
+    "# 只有 Gemini 当前请求能领取原文。Git 和手动编辑不能消费来源文件。",
+    "case \"$buffer_path\" in",
+    "  */gemini-edit-*/buffer.txt) ;;",
+    "  *) request_id=\"\" ;;",
+    "esac",
+    "if [ -z \"$request_id\" ] || ! grep -q '\"state\":\"pending\"' \"$status_path\"; then",
+    "  unset EDITOR VISUAL",
+    "  if command -v editor >/dev/null 2>&1; then exec editor \"$@\"; fi",
+    "  exec vi \"$@\"",
+    "fi",
+    "case \"$request_id\" in *[!a-z0-9-]*) exit 1 ;; esac",
+    "source_path=\"$source_path.$request_id\"",
+    "issued=\"${request_id#req-}\"",
+    "issued=${issued%%-*}",
+    "case \"$issued\" in ''|*[!0-9]*) exit 1 ;; esac",
+    "age=$(($(date +%s%3N) - issued))",
+    // 两侧时钟有小幅偏差，允许 WSL 略慢。提交期限另由发送端单调时钟把关。
+    `if [ "$age" -lt -2000 ] || [ "$age" -ge ${pendingLifetimeMs} ]; then`,
+    "  write_status \"$status_path\" \"error\" \"$request_id\" \"$buffer_path\" \"expired: $age ms\"",
+    "  exit 1",
+    "fi",
+    "if [ ! -f \"$buffer_path\" ] || [ -L \"$buffer_path\" ] || [ -s \"$buffer_path\" ] || [ ! -s \"$source_path\" ]; then",
+    "  write_status \"$status_path\" \"error\" \"$request_id\" \"$buffer_path\" \"missing source or occupied buffer\"",
+    "  exit 1",
+    "fi",
+    "claimed=\"$source_path.claimed.$$\"",
+    "mv \"$source_path\" \"$claimed\" || exit 1",
+    "trap 'rm -f -- \"$claimed\"' EXIT",
+    "if [ \"$(read_request_id \"$status_path\")\" != \"$request_id\" ] || [ -s \"$buffer_path\" ] || ! cat \"$claimed\" > \"$buffer_path\" || ! cmp -s \"$claimed\" \"$buffer_path\"; then",
+    "  write_status \"$status_path\" \"error\" \"$request_id\" \"$buffer_path\" \"draft mismatch\"",
+    "  exit 1",
     "fi",
     "",
     "write_status \"$status_path\" \"done\" \"$request_id\" \"$buffer_path\" \"\"",
@@ -350,18 +382,32 @@ export async function prepareGeminiWslEditorEnv(
 export async function writeGeminiWslEditorSource(
   options: GeminiWslEditorWriteOptions,
 ): Promise<{ ok: true; requestId: string; sourcePath: string; statusPath: string } | { ok: false; error: string }> {
+  const busy = { ok: false, error: "editor-busy" } as const;
+  const session = JSON.stringify([options.distro.trim(), sanitizeTabId(options.tabId)]);
+  if (writingSessions.has(session)) return busy;
+  writingSessions.add(session);
+  let sourcePath: string | undefined;
   try {
     const paths = await ensureGeminiWslEditorSessionFiles(options);
-    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
-    await writeTextFileAtomic(paths.sourcePathWin, String(options.content ?? ""));
+    const previous = normalizeGeminiWslEditorStatus(JSON.parse(await fsp.readFile(paths.statusPathWin, "utf8")));
+    const issued = /^req-(\d{13})-[a-z0-9]+$/.exec(previous.requestId ?? "");
+    if (previous.state === "pending" && (!issued || Date.now() - Number(issued[1]) < pendingLifetimeMs)) return busy;
+    // 来源按编号隔离，旧助手即使已读过请求号，也无法移动或写入新正文。
+    if (issued && previous.state !== "done") await fsp.rm(`${paths.sourcePathWin}.${previous.requestId}`, { force: true });
+    const requestId = `req-${Date.now()}-${Math.random().toString(36).slice(2, 8) || "0"}`;
+    sourcePath = `${paths.sourcePathWin}.${requestId}`;
+    await writeTextFileAtomic(sourcePath, String(options.content ?? ""));
     await writeGeminiWslEditorStatusFile(paths.statusPathWin, {
       state: "pending",
       requestId,
       updatedAt: new Date().toISOString(),
     });
-    return { ok: true, requestId, sourcePath: paths.sourcePathWin, statusPath: paths.statusPathWin };
+    return { ok: true, requestId, sourcePath, statusPath: paths.statusPathWin };
   } catch (error: any) {
+    if (sourcePath) await fsp.rm(sourcePath, { force: true }).catch(() => {});
     return { ok: false, error: String(error) };
+  } finally {
+    writingSessions.delete(session);
   }
 }
 
