@@ -145,6 +145,7 @@
     "asarUnpack": [
       "dist/electron/windows-environment.exe",
       "dist/electron/terminal-admin.exe",
+      "dist/electron/cf-prompt-editor.exe",
       "dist/electron/cfctl.exe",
       "dist/electron/aiControl/client.js",
       "dist/electron/cfctl.exe.{cjs,json}",

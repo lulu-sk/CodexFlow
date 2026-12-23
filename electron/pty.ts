@@ -571,6 +571,9 @@ export class PTYManager {
     return this.sessions.has(id);
   }
 
+  /** 只供主进程核对编辑器所属的终端进程树。 */
+  sessionPid(id: string) { return this.sessions.get(id)?.pid; }
+
   /**
    * 中文说明：读取指定 PTY 的尾部输出缓存（用于渲染进程 reload 后恢复终端内容）。
    * @param id - PTY id
@@ -600,6 +603,7 @@ export class PTYManager {
     readModelReceipt?: ModelReceiptReader;
     modelProvider?: BuiltInAgentProviderId;
     agy?: AgyProfile;
+    prepareEditor?: (env: Record<string, string>) => Promise<void>;
     prepareLaunch?: (terminal: TerminalMode, env: NodeJS.ProcessEnv) => Promise<{ startupCmd: string; env: NodeJS.ProcessEnv }>;
     prepareStartupCommand?: (terminal: TerminalMode, env: NodeJS.ProcessEnv, markUltrafast: (file: string) => void) => () => string;
     onWslStarted?: (id: string) => Promise<void> | void;
@@ -673,6 +677,7 @@ export class PTYManager {
     } else if (termMode === 'windows' || termMode === 'pwsh' || termMode === 'cmd') {
       // Windows 本地终端（Windows PowerShell / PowerShell 7 / CMD）
       const resolved = await resolveWindowsShell(termMode);
+      await opts.prepareEditor?.(env);
       const shell = resolved.command;
       const args: string[] = termMode === 'cmd' ? ['/d', '/v:off'] : ['-NoLogo'];
       const cwd = winPath && winPath.trim().length > 0 ? winPath : undefined;
