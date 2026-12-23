@@ -11370,7 +11370,7 @@ export default function CodexFlowManagerUI() {
       if (effectiveSendMode === "write_and_enter") {
         const hint = !linked && needsControlHint(targetTab.providerId, text) && await window.host.aiControl?.needsHint(pid).catch(() => false);
         if (ptyByTabRef.current[targetTab.id] !== pid) throw new TerminalPasteError("terminal-unavailable");
-        const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[" + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId, true) + "]" : text, sendOptions);
+        const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[App note, do not forward: " + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId, true) + "]" : text, sendOptions);
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {

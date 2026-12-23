@@ -164,6 +164,6 @@ export async function resolveControlPlan(
 export function needsControlHint(provider: string, text: string): boolean {
   if (!isBuiltInAgentProviderId(provider) || /^\s*[/!]/.test(text)) return false;
   return /保留项|初始化命令|重置后|(?:构建|运行|编译|build|run)\s*(?:命令|配置|设置|参数|按钮|工作目录|环境变量)|\b(?:build|run|setup) (?:commands?|settings?|config)|retained (?:files?|folders?)\b/i.test(text)
-    || /(?:新建|创建|新增|打开|启动|开|建|加|删|重置|合并|复用|回收|改|设置|配置|管理|查看|列出).{0,12}(?:工作区|工作空间|工作树|worktrees?|workspaces?)|(?:工作区|工作树|worktrees?).{0,6}(?:保留|初始化|设置|配置|重置|合并|删除|继承)/i.test(text)
-    || /会话|对话|标签页?|页签|终端|管理员|订阅|智能体|刚才那个|刚新开的|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|联系|通知|找|中断|关闭|改名|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity|\d+\s*号|#\d+)|(?:\d+\s*号|#\d+).{0,8}(?:回复|进度|任务|改名|说)|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?)\b/i.test(text);
+    || /(?:新建|创建|新增|打开|启动|开|建|加|删|重置|合并|复用|回收|改|设置|配置|管理|查看|列出).{0,12}(?:工作区|工作空间|工作树|worktrees?|workspaces?)|(?:工作区|工作树|worktrees?).{0,6}(?:保留|初始化|设置|配置|重置|合并|删除|继承)|(?:工作区|工作空间|工作树|wt\d+).{0,12}备注/i.test(text)
+    || /会话|对话|标签页?|页签|终端|管理员|订阅|智能体|刚才那个|刚新开的|(?:新建|创建|打开|启动|开|跟|给|告诉|问|转告|发给|让|联系|通知|找|纠正|中断|关闭|改名|\b(?:tell|ask|message|send to)\b).{0,8}(?:codex|claude|gemini|grok|antigravity|\d+\s*号|#\d+)|(?:\d+\s*号|#\d+).{0,8}(?:回复|进度|任务|改名|纠正|说)|\b(?:agents?|tabs?|terminals?|subscribe|worktrees?|workspaces?|sessions?|chats?|threads?)\b/i.test(text);
 }

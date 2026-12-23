@@ -762,17 +762,31 @@ describe("应用内联动", () => {
     expect(hint).toContain("2号/#2=tabNumber");
     expect(hint).toContain("Reuse tabId");
     expect(hint).toContain("never substitute");
-    expect(hint).toContain("No probes");
-    expect(hint).toContain("onComplete=reply");
-    expect(hint).toContain("timing=now");
     expect(hint).toContain("workspace [count] [provider]");
     expect(hint).toContain("setup (保留项");
     expect(hint).toContain("build/run");
     const brief = controlHint(true, "pwsh", "gemini", true);
-    expect(brief.length).toBeLessThan(450);
-    expect(brief).toContain("& $env:CFCTL <command> one call at a time");
+    expect(brief.length).toBeLessThan(600);
+    expect(hint.startsWith(brief)).toBe(true);
+    expect(brief).toContain("CodexFlow instance hosting this chat");
+    expect(brief).toContain("unsupported/denied CodexFlow commands without bypassing them");
+    expect(brief).toContain("New AI tab: session [provider]");
+    expect(brief).toContain("send, tabs if unclear");
+    expect(brief).toContain("remark");
+    expect(brief).toContain("从左数第二个=index 2");
+    expect(brief).toContain("Set onComplete=reply only if asked for the answer, then end turn");
+    expect(brief).toContain("send timing=now without events (reply? help send first)");
+    expect(hint).toContain("When drafting for another tab: current step only");
+    expect(hint).not.toMatch(/Default to CodexFlow|No probes/);
+    const sendHelp = String(parseControl(["help", "send"]));
+    const example = sendHelp.match(/^send (\{.*?\}) /)?.[1];
+    expect(parseControl(["send", example!])).toMatchObject({ timing: "idle", onComplete: "none" });
+    expect(sendHelp).toContain('first watch {"tabNumber":3,"onComplete":"reply"}');
+    expect(sendHelp).toContain("use idle with onComplete=reply");
+    expect(brief).toContain("Never resend queued/submitted");
+    expect(brief).toContain("& $env:CFCTL <command>. Never chain calls.");
     expect(brief).toContain("setup");
-    for (const command of ["status", "models", "terminal", "session", "workspace", "setup", "tabs", "send", "watch", "latest",
+    for (const command of ["status", "models", "terminal", "session", "workspace", "remark", "setup", "tabs", "send", "watch", "latest",
       "answer", "cancel", "interrupt", "rename", "close", "build", "run", "delete", "reset", "merge"]) {
       expect(hint).toContain(command);
       expect(parseControl(["help", command])).not.toBe(parseControl(["help"]));
