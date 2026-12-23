@@ -45,6 +45,26 @@ async function setupAgents(provider = "codex", claudeHook = true) {
 }
 
 describe("跨终端联动", () => {
+  it.each([59999, 60000, 60001])("联动在 %i 毫秒返回只投递一次", async delay => {
+    vi.useFakeTimers();
+    const offer = vi.fn(({ id }: ControlOffer) => {
+      bridge.claim(id, 2);
+
+    });
+    const bridge = new ControlBridge(() => true, offer);
+    try {
+      const result = (bridge as any).dispatch("target", { action: { op: "deliver", mode: "send", text: "正文" } });
+      const id = offer.mock.calls[0][0].id;
+      vi.advanceTimersByTime(delay);
+      if (delay < 60000) bridge.finish(id, 2, { ok: true, state: "submitted" });
+      const receipt = await result;
+      expect(receipt.state).toBe(delay < 60000 ? "submitted" : "unknown");
+      bridge.finish(id, 2, { ok: true, state: "submitted" });
+      await vi.advanceTimersByTimeAsync(10);
+      expect(receipt.state).toBe("submitted");
+      expect(offer).toHaveBeenCalledOnce();
+    } finally { bridge.stop(); vi.useRealTimers(); }
+  });
   it("I05 主进程核实换轮后，旧回执不释放空闲消息，新轮完成只投递一次", async () => {
     const { bridge, deliveries, a } = await setupAgents();
     try {
@@ -383,7 +403,7 @@ describe("跨终端联动", () => {
     try {
       bridge.signal("a", { state: "working", startedAt: 1 });
       const input = '{"tabId":"b","text":"检查","onComplete":"reply","followUp":"继续验收"}';
-      expect(await send(a, "send", input)).toEqual({ ok: true, tabId: "b", state: "sent", onComplete: "reply", input: "codex-menu" });
+      expect(await send(a, "send", input)).toEqual({ ok: true, tabId: "b", state: "submitted", onComplete: "reply", input: "codex-menu" });
       expect(await send(a, "send", input)).toMatchObject({ replay: true });
       bridge.signal("b", { state: "working", startedAt: 2 });
       expect(bridge.sessionInfo("b")).toEqual({ startedAt: 2, input: "codex-menu", interrupt: true });
