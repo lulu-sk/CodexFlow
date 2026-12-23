@@ -90,7 +90,6 @@ function useCodexAccountCached(envKey: string, showUsage: boolean): [
   () => void,
   { attempted: boolean },
 ] {
-  const { t } = useTranslation(["settings"]);
   const beginRequest = useLatestRequest(envKey);
   const [attempted, setAttempted] = useState<boolean>(() => readCodexAccountCache(envKey).attemptedAt != null);
   const [state, setState] = useState<FetchState<CodexAccountInfo>>(() => {
@@ -117,19 +116,19 @@ function useCodexAccountCached(envKey: string, showUsage: boolean): [
         CODEX_ACCOUNT_CACHE.set(envKey, entry);
         setState({ loading: false, error: null, data: entry.data });
       } else {
-        const errorText = t("settings:codexAccount.statusError", "账号信息不可用") as string;
+        const errorText = "settings:codexAccount.statusError";
         const entry: CodexAccountCacheEntry = { attemptedAt: now, error: errorText, data: null };
         CODEX_ACCOUNT_CACHE.set(envKey, entry);
         setState({ loading: false, error: errorText, data: null });
       }
     } catch {
       if (!isCurrent()) return;
-      const errorText = t("settings:codexAccount.statusError", "账号信息不可用") as string;
+      const errorText = "settings:codexAccount.statusError";
       const entry: CodexAccountCacheEntry = { attemptedAt: now, error: errorText, data: null };
       CODEX_ACCOUNT_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey, t]);
+  }, [beginRequest, envKey]);
 
   // 监听“账号已切换”事件：清空缓存并立即重新拉取
   useEffect(() => {
@@ -152,7 +151,6 @@ function useCodexAccountCached(envKey: string, showUsage: boolean): [
 function useCodexAccount(
   envKey: string,
   auto = true,
-  translateError?: (error: unknown) => string,
 ): [FetchState<CodexAccountInfo>, () => void] {
   const beginRequest = useLatestRequest(envKey);
   const [state, setState] = useState<FetchState<CodexAccountInfo>>({
@@ -160,15 +158,6 @@ function useCodexAccount(
     error: null,
     data: null,
   });
-  const resolveError = useCallback(
-    (error: unknown) => {
-      if (translateError) return translateError(error);
-      if (error == null) return "Unable to load account information";
-      const text = String(error).trim();
-      return text || "Unable to load account information";
-    },
-    [translateError],
-  );
   const fetchAccount = useCallback(async () => {
     const isCurrent = beginRequest();
     setState((prev) => ({ ...prev, loading: true, error: null }));
@@ -180,7 +169,7 @@ function useCodexAccount(
       } else {
         setState({
           loading: false,
-          error: resolveError(res.error),
+          error: res.error ?? "",
           data: null,
         });
       }
@@ -188,11 +177,11 @@ function useCodexAccount(
       if (!isCurrent()) return;
       setState({
         loading: false,
-        error: resolveError(err),
+        error: String(err ?? ""),
         data: null,
       });
     }
-  }, [beginRequest, resolveError]);
+  }, [beginRequest]);
   useEffect(() => {
     setState({ loading: false, error: null, data: null });
   }, [envKey]);
@@ -212,44 +201,6 @@ function useCodexAccount(
   return [state, fetchAccount];
 }
 
-function useCodexRate(auto = true): [FetchState<CodexRateLimitSnapshot>, () => void] {
-  const { t } = useTranslation(["common"]);
-  const resolveErrorMessage = useCallback(
-    (error: unknown) => translateRateLimitError(error, t),
-    [t],
-  );
-  const [state, setState] = useState<FetchState<CodexRateLimitSnapshot>>({
-    loading: false,
-    error: null,
-    data: null,
-  });
-  const fetchRate = useCallback(async () => {
-    setState((prev) => ({ ...prev, loading: true, error: null }));
-    try {
-      const res = await window.host.codex.getRateLimit();
-      if (res.ok) {
-        setState({ loading: false, error: null, data: res.snapshot ?? null });
-      } else {
-        setState({
-          loading: false,
-          error: resolveErrorMessage(res.error),
-          data: null,
-        });
-      }
-    } catch (err) {
-      setState({
-        loading: false,
-        error: resolveErrorMessage(err),
-        data: null,
-      });
-    }
-  }, [resolveErrorMessage]);
-  useEffect(() => {
-    if (auto) fetchRate();
-  }, [auto, fetchRate]);
-  return [state, fetchRate];
-}
-
 type CodexRateLoadPolicy = "always" | "ifMissing" | "never";
 
 /**
@@ -262,11 +213,6 @@ function useCodexRateCached(envKey: string, showUsage = true): [
 ] {
   const { t } = useTranslation(["common"]);
   const beginRequest = useLatestRequest(envKey);
-  const resolveErrorMessage = useCallback(
-    (error: unknown) => translateRateLimitError(error, t),
-    [t],
-  );
-
   const [attempted, setAttempted] = useState<boolean>(() => readCodexRateCache(envKey).attemptedAt != null);
   const [state, setState] = useState<FetchState<CodexRateLimitSnapshot>>(() => {
     const cached = readCodexRateCache(envKey);
@@ -300,19 +246,19 @@ function useCodexRateCached(envKey: string, showUsage = true): [
         CODEX_RATE_CACHE.set(envKey, entry);
         setState({ loading: false, error: null, data: entry.data });
       } else {
-        const errorText = resolveErrorMessage(res.error);
+        const errorText = res.error ?? "";
         const entry: CodexRateCacheEntry = { attemptedAt: now, error: errorText, data: null };
         CODEX_RATE_CACHE.set(envKey, entry);
         setState({ loading: false, error: errorText, data: null });
       }
     } catch (err) {
       if (!isCurrent()) return;
-      const errorText = resolveErrorMessage(err);
+      const errorText = String(err ?? "");
       const entry: CodexRateCacheEntry = { attemptedAt: now, error: errorText, data: null };
       CODEX_RATE_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey, resolveErrorMessage]);
+  }, [beginRequest, envKey]);
 
   // 监听“账号已切换”事件：清空缓存并立即重新拉取用量
   useEffect(() => {
@@ -329,7 +275,9 @@ function useCodexRateCached(envKey: string, showUsage = true): [
     return () => window.removeEventListener(CODEX_AUTH_CHANGED_EVENT, onAuthChanged as any);
   }, [envKey, fetchRate, showUsage]);
 
-  return [state, fetchRate, { attempted }];
+  // 缓存只存原始错误，设置和顶栏共用时按当前语言显示。
+  const error = state.error === null ? null : translateRateLimitError(state.error, t);
+  return [{ ...state, error }, fetchRate, { attempted }];
 }
 
 /**
@@ -536,7 +484,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
     if (accountState.loading && !accountState.data) {
       return t("settings:codexAccount.statusLoading", "正在读取账号信息…") as string;
     }
-    if (accountState.error) {
+    if (accountState.error !== null) {
       return t("settings:codexAccount.statusError", "账号信息不可用") as string;
     }
     return resolveAccountLabel(accountState.data, t);
@@ -761,24 +709,8 @@ export const CodexAccountInline: React.FC<{
   expanded?: boolean;
 }> = ({ className, auto = true, terminalMode, distro, expanded = false }) => {
   const { t } = useTranslation(["settings", "common"]);
-  const errorTranslator = useCallback(
-    (error: unknown) => {
-      // 尝试使用多语言翻译
-      const translated = translateCodexBridgeError(error, t, {
-        fallbackKey: "common:codexUsage.errorAccountInfoFailed",
-        fallbackDefault: "无法读取账号信息",
-      });
-      // 如果翻译结果等于原错误消息，说明没有匹配到模式，使用账号特定错误键
-      const errorMsg = String(error || "").trim();
-      if (translated === errorMsg) {
-        return t("settings:codexAccount.statusError", "账号信息不可用");
-      }
-      return translated;
-    },
-    [t],
-  );
   const envKey = useMemo(() => resolveCodexEnvKey(terminalMode, distro), [terminalMode, distro]);
-  const [accountState, reloadAccount] = useCodexAccount(envKey, auto, errorTranslator);
+  const [accountState, reloadAccount] = useCodexAccount(envKey, auto);
   const [rateState, reloadRate, rateMeta] = useCodexRateCached(envKey);
   const hover = useHoverCard();
 
@@ -800,7 +732,7 @@ export const CodexAccountInline: React.FC<{
     if (accountState.loading && !accountState.data) {
       return t("settings:codexAccount.statusLoading", "正在读取账号信息...");
     }
-    if (accountState.error) {
+    if (accountState.error !== null) {
       return t("settings:codexAccount.statusError", "账号信息不可用");
     }
     return resolveAccountLabel(accountState.data, t);
@@ -808,8 +740,11 @@ export const CodexAccountInline: React.FC<{
 
   const details = (
     <>
-      {accountState.error ? (
-        <div className="text-[var(--cf-red)]">{accountState.error}</div>
+      {accountState.error !== null ? (
+        <div className="text-[var(--cf-red)]">{translateCodexBridgeError(accountState.error, t, {
+          fallbackKey: "common:codexUsage.errorAccountInfoFailed",
+          fallbackDefault: "无法读取账号信息",
+        })}</div>
       ) : accountState.loading && !accountState.data ? (
         <div className="text-[var(--cf-text-secondary)]">
           {t("settings:codexAccount.statusLoading", "正在读取账号信息…")}

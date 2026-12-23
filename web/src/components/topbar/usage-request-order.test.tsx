@@ -1,6 +1,9 @@
 // @vitest-environment jsdom
 
 import React, { act } from "react";
+import { createInstance } from "i18next";
+import en from "@/locales/en/common.json";
+import zh from "@/locales/zh/common.json";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CodexAccountInline, CodexUsageHoverCard } from "./codex-status";
@@ -96,6 +99,38 @@ afterEach(() => {
   act(() => root.unmount());
   container.remove();
   delete (window as any).host;
+});
+
+it.each([...cases, { id: "antigravity" as const, component: null }])("$id 缓存的错误随界面语言切换，不重复查询", async ({ id, component: Component }) => {
+  const i18n = createInstance();
+  await i18n.init({ lng: "zh", resources: { zh: { common: zh }, en: { common: en } } });
+  const original = localization.t;
+  // Antigravity 的缓存不区分运行环境，单独加载模块以免污染其他用例。
+  if (id === "antigravity") vi.resetModules();
+  const Card: React.ComponentType<any> = Component ?? (await import("./antigravity-status")).AntigravityUsageHoverCard;
+  const request = id === "antigravity" ? vi.fn() : query[id];
+  if (id === "antigravity") (window as any).host.antigravity = { getUsage: request };
+  request.mockResolvedValue({ ok: false, error: "ChatGPT authentication required" });
+  const distro = `TestLinux-${++serial}`;
+  const props = { loadPolicy: "always", renderTrigger: renderState, ...(id === "antigravity" ? {} : { terminalMode: "wsl", distro }) };
+  try {
+    localization.t = i18n.getFixedT("zh") as typeof original;
+    await render(<Card {...props} />);
+    expect(readState().error).toMatch(/[一-龥]/);
+    localization.t = i18n.getFixedT("en") as typeof original;
+    await render(<Card {...props} />);
+    expect(readState().error).toMatch(/^[A-Za-z]/);
+    if (id === "codex") {
+      await render(<CodexAccountInline terminalMode="wsl" distro={distro} expanded />);
+      expect(container.textContent).toContain(en.codexUsage.errorNotLoggedIn);
+      localization.t = i18n.getFixedT("zh") as typeof original;
+      await render(<CodexAccountInline terminalMode="wsl" distro={distro} expanded />);
+      expect(container.textContent).toContain(zh.codexUsage.errorNotLoggedIn);
+    }
+    expect(request).toHaveBeenCalledTimes(1);
+  } finally {
+    localization.t = original;
+  }
 });
 
 describe.each(cases)("$id 用量请求顺序", ({ id, component: Component, event }) => {

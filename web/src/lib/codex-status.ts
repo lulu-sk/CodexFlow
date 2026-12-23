@@ -48,10 +48,6 @@ const WSL_PATH_CONVERSION_FAILED_PATTERNS = [
   /无法转换.*codex.*cli.*路径.*wsl/i,
   /unable.*convert.*codex.*cli.*path.*wsl/i,
 ];
-const RATE_LIMIT_FETCH_FAILED_PATTERNS = [
-  /请求速率限制失败/i,
-  /rate\s+limit\s+request\s+failed/i,
-];
 
 export function computeRefreshInterval(snapshot: CodexRateLimitSnapshot | null | undefined): number {
   if (!snapshot) return MIN_INTERVAL_MS;
@@ -197,6 +193,19 @@ function normalizeCodexError(raw: unknown): string {
   return normalized || text;
 }
 
+/** 只保留备份操作的提示键，避免直接显示后台错误和本地路径。 */
+export function codexBackupErrorKey(raw: unknown, fallback: "loadFailed" | "switchFailed" | "deleteFailed"): string {
+  const message = normalizeCodexError(raw);
+  const prefix = "settings:codexAccount.switch.";
+  if (/运行环境已变更/.test(message)) return prefix + "environmentChanged";
+  if (/备份账号|不可备份|不是可备份/.test(message)) return prefix + "invalidBackup";
+  if (/账号已变化/.test(message)) return prefix + "accountChanged";
+  if (/保存当前账号失败|无法确认.*认证文件/.test(message)) return prefix + "preserveFailed";
+  if (/backup auth not found|invalid backup ?id/i.test(message)) return prefix + "missingBackup";
+  if (/CODEX_HOME|认证文件路径|missing (target)?authJsonPath/i.test(message)) return prefix + "authPathFailed";
+  return prefix + fallback;
+}
+
 export function translateCodexBridgeError(
   raw: unknown,
   t: TFunction,
@@ -243,12 +252,7 @@ export function translateCodexBridgeError(
     return t("common:codexErrors.wslPathConversionFailed", "无法转换 codex CLI 路径以供 WSL 使用");
   }
   
-  // 速率限制获取失败（通用）
-  if (RATE_LIMIT_FETCH_FAILED_PATTERNS.some((pattern) => pattern.test(message))) {
-    return fallback;
-  }
-  
-  return message || fallback;
+  return fallback;
 }
 
 export function translateRateLimitError(raw: unknown, t: TFunction): string {

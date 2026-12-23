@@ -1,11 +1,18 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { TFunction } from "i18next";
-import { formatResetTime, formatWindowLabel, isCodexAccountSignedIn } from "./codex-status";
+import { codexBackupErrorKey, formatResetTime, formatWindowLabel, isCodexAccountSignedIn, translateRateLimitError } from "./codex-status";
 
 afterEach(() => { vi.useRealTimers(); });
 const translate = ((key: string, fallback?: string) => fallback || key) as TFunction;
 
 describe("Codex 账号与重置时间展示", () => {
+  it("识别备份保护提示，未知错误按操作回退", () => {
+    expect(codexBackupErrorKey(new Error("无法确认现有认证文件的账号，未覆盖当前凭据"), "switchFailed")).toBe("settings:codexAccount.switch.preserveFailed");
+    expect(codexBackupErrorKey("backup auth not found", "switchFailed")).toBe("settings:codexAccount.switch.missingBackup");
+    expect(codexBackupErrorKey("EACCES", "deleteFailed")).toBe("settings:codexAccount.switch.deleteFailed");
+    expect(translateRateLimitError("Error: Codex rate limits unavailable", translate)).toBe("无法获取速率限制");
+  });
+
   it("官方接口明确已登录但没有邮箱或 ID 时仍显示已登录", () => {
     expect(isCodexAccountSignedIn({ authMode: "chatgpt", accountId: null, userId: null, email: null, plan: "business" })).toBe(true);
     expect(isCodexAccountSignedIn({ authMode: null, accountId: null, userId: null, email: null, plan: null })).toBe(false);

@@ -8,7 +8,7 @@ import { useTranslation } from "react-i18next";
 import { Button } from "@/components/ui/button";
 import { Select, SelectContent, SelectItem, SelectTrigger } from "@/components/ui/select";
 import type { CodexAuthBackupItem } from "@/types/host";
-import { emitCodexAuthChanged } from "@/lib/codex-status";
+import { codexBackupErrorKey, emitCodexAuthChanged } from "@/lib/codex-status";
 
 export type CodexAuthSwitchProps = {
   open: boolean;
@@ -55,7 +55,7 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
   const [selectedId, setSelectedId] = useState<string>("");
   const [switching, setSwitching] = useState(false);
   const [deleting, setDeleting] = useState(false);
-  const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ ok: boolean; key: string } | null>(null);
 
   const refreshList = useCallback(async () => {
     setFeedback(null);
@@ -72,17 +72,17 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
       }
       setState({
         loading: false,
-        error: (res && res.error) ? String(res.error) : (t("settings:codexAccount.switch.loadFailed") as string),
+        error: codexBackupErrorKey(res?.error, "loadFailed"),
         items: [],
       });
     } catch (e) {
       setState({
         loading: false,
-        error: String(e || t("settings:codexAccount.switch.loadFailed")),
+        error: codexBackupErrorKey(e, "loadFailed"),
         items: [],
       });
     }
-  }, [t]);
+  }, []);
 
   useEffect(() => {
     if (!open) return;
@@ -106,19 +106,19 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
     try {
       const res = await window.host.codex.applyAuthBackup({ id: selectedId });
       if (res && res.ok) {
-        setFeedback({ ok: true, text: t("settings:codexAccount.switch.switchSuccess") as string });
+        setFeedback({ ok: true, key: "settings:codexAccount.switch.switchSuccess" });
         // 通知全局：账号已切换，强制刷新顶部栏用量与设置面板账号状态
         emitCodexAuthChanged("settings-switch");
         await refreshList();
       } else {
-        setFeedback({ ok: false, text: (res && res.error) ? String(res.error) : (t("settings:codexAccount.switch.switchFailed") as string) });
+        setFeedback({ ok: false, key: codexBackupErrorKey(res?.error, "switchFailed") });
       }
     } catch (e) {
-      setFeedback({ ok: false, text: String(e || t("settings:codexAccount.switch.switchFailed")) });
+      setFeedback({ ok: false, key: codexBackupErrorKey(e, "switchFailed") });
     } finally {
       setSwitching(false);
     }
-  }, [canSwitch, refreshList, selectedId, t]);
+  }, [canSwitch, refreshList, selectedId]);
 
   /**
    * 删除当前选中的备份（同时删除 meta 与 auth 文件）。
@@ -138,13 +138,13 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
     try {
       const res = await window.host.codex.deleteAuthBackup({ id: selectedId });
       if (res && res.ok) {
-        setFeedback({ ok: true, text: t("settings:codexAccount.switch.deleteSuccess") as string });
+        setFeedback({ ok: true, key: "settings:codexAccount.switch.deleteSuccess" });
         await refreshList();
       } else {
-        setFeedback({ ok: false, text: (res && res.error) ? String(res.error) : (t("settings:codexAccount.switch.deleteFailed") as string) });
+        setFeedback({ ok: false, key: codexBackupErrorKey(res?.error, "deleteFailed") });
       }
     } catch (e) {
-      setFeedback({ ok: false, text: String(e || t("settings:codexAccount.switch.deleteFailed")) });
+      setFeedback({ ok: false, key: codexBackupErrorKey(e, "deleteFailed") });
     } finally {
       setDeleting(false);
     }
@@ -219,10 +219,10 @@ export const CodexAuthSwitch: React.FC<CodexAuthSwitchProps> = ({ open, recordEn
       </div>
 
       {state.error ? (
-        <div className="text-xs text-[var(--cf-red)]">{state.error}</div>
+        <div className="text-xs text-[var(--cf-red)]">{t(state.error)}</div>
       ) : feedback ? (
         <div className={`text-xs ${feedback.ok ? "text-slate-600 dark:text-[var(--cf-text-secondary)]" : "text-[var(--cf-red)]"}`}>
-          {feedback.text}
+          {t(feedback.key)}
         </div>
       ) : null}
     </div>
