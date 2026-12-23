@@ -32,7 +32,12 @@ export type QuitOptions = { flushOnly?: boolean; draftFailed?: boolean; source: 
 export type QuitChoice = { draftSaved?: boolean; action: "cancel" | "hide" | "quit"; remember: boolean };
 export const states = ["approval", "question", "notice", "failed", "running", "completed", "idle"] as const;
 export type TrayTask = { outcome?: "failed" | "done" | "interrupted"; clock?: number; manual?: boolean; timerHidden?: boolean; elapsedMs?: number; pausedMs?: number; pausedAt?: number; tab: string; turn: number; provider: string; session: string; project: string; name: string;
-  state: typeof states[number]; at: number; running: boolean; unread: number };
+  state: typeof states[number]; at: number; running: boolean; unread: number; muted?: boolean };
+
+/** 静音只收起提醒，保留原始状态供换窗和取消静音后恢复。 */
+export function quietTask(row: TrayTask): TrayTask {
+  return row.muted ? { ...row, unread: 0, state: row.running ? "running" : "idle" } : row;
+}
 
 /** 接入时由当前轮恢复协议前态，不依赖旧窗口的终端输出回放。 */
 export function codexPrior(row: TrayTask) {
@@ -59,7 +64,7 @@ export type TaskEvent = PageEvent | "start" | "finish" | "visible" | "fail" | "i
 export function taskStep(row: TrayTask, event: TaskEvent, turn: number, at: number, clock?: TrayTask): TrayTask | undefined {
   if (event === "start") {
     if (turn <= row.turn) return row;
-    return { tab: row.tab, provider: row.provider, session: row.session, name: row.name, project: row.project,
+    return { tab: row.tab, provider: row.provider, session: row.session, name: row.name, project: row.project, muted: row.muted,
       turn, at: turn, state: "running", running: true, unread: 0 };
   }
   if (turn !== row.turn) return row;

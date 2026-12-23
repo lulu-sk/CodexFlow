@@ -262,7 +262,7 @@ import { bashSingleQuote, buildCmdCall, buildPowerShellCall, isCmdTerminal, powe
 import { codexIdleEvent, codexPrior, taskStep, traySettings, type TrayTask, type PageEvent } from "../../electron/trayState";
 
 import SettingsDialog from "@/features/settings/settings-dialog";
-import { Crop, MessageSquareText } from "lucide-react";
+import { Bell, BellOff, Crop, MessageSquareText } from "lucide-react";
 import { useScreenshot } from "@/features/capture/entry";
 import { DEFAULT_CAPTURE, normalizeCapture } from "../../electron/captureSettings";
 import { StartupOptionsDialog } from "@/features/settings/startup-options-dialog";
@@ -1880,6 +1880,7 @@ export default function CodexFlowManagerUI() {
         providerId: tab.providerId,
         windowId: resolveTabWindowId(tab),
         admin: tab.admin,
+        muted: tab.muted,
         historySessionId: tab.historySessionId,
         engineExitCode: tab.engineExitCode,
         createdAt: tab.createdAt,
@@ -2385,6 +2386,7 @@ export default function CodexFlowManagerUI() {
             providerId: tab.providerId,
             windowId: resolveTabWindowId(tab),
             admin: tab.admin,
+            muted: tab.muted,
             historySessionId: tab.historySessionId,
             engineExitCode: tab.engineExitCode,
             createdAt: tab.createdAt,
@@ -2442,6 +2444,7 @@ export default function CodexFlowManagerUI() {
               providerId: tab.providerId,
               windowId: resolveTabWindowId(tab),
               admin: tab.admin,
+              muted: tab.muted,
               historySessionId: tab.historySessionId,
               engineExitCode: tab.engineExitCode,
               createdAt: tab.createdAt,
@@ -2620,6 +2623,21 @@ export default function CodexFlowManagerUI() {
       const list = (m[projKey] || []).map((x) => x.id === tabId ? { ...x, name: newName, nameSource: "manual" as const } : x);
       return { ...m, [projKey]: list };
     });
+  }
+
+  /** 切换当前项目中某个标签的通知静音，立即保存以免其他窗口或重载后的页面读到旧状态。 */
+  function toggleTabMuted(tabId: string) {
+    const current = tabsByProjectRef.current;
+    const next = { ...current,
+      [selectedProjectId]: (current[selectedProjectId] || []).map((x) => x.id === tabId ? { ...x, muted: !x.muted || undefined } : x) };
+    tabsByProjectRef.current = next;
+    setTabsByProject(next);
+    persistConsoleSessionSnapshot(next);
+  }
+
+  /** 判断标签是否已静音，供系统通知、提示音和联动弹窗共用。 */
+  function isTabMuted(tabId?: string): boolean {
+    return !!tabId && Object.values(tabsByProjectRef.current).flat().some((tab) => tab.id === tabId && tab.muted);
   }
 
   /** 提交编辑，恢复当前标签的终端焦点。 */
@@ -4311,7 +4329,7 @@ export default function CodexFlowManagerUI() {
           const working = timer?.status === "working";
           tasks.push({ tab: tab.id, clock: timer?.manual ? timer.startedAt : !timer ? 0 : undefined, manual: timer?.manual, timerHidden: timer?.timerHidden, elapsedMs: timer?.elapsedMs,
             pausedAt: timer?.pausedAt, pausedMs: timer?.pausedMs, provider: tab.providerId || "codex", project, name: short(tab.name), turn, state: "idle",
-            session: agentSessionIdByTabRef.current[tab.id] || tab.historySessionId || "", running: working, unread: 0,
+            session: agentSessionIdByTabRef.current[tab.id] || tab.historySessionId || "", running: working, unread: 0, muted: tab.muted,
             at: turn });
         }
       }
@@ -4372,8 +4390,8 @@ export default function CodexFlowManagerUI() {
     delete tabProjectRef.current[tabId];
   }
 
-  async function playCompletionChime() {
-    if (!notificationPrefsRef.current.sound) return;
+  async function playCompletionChime(tabId?: string) {
+    if (!notificationPrefsRef.current.sound || isTabMuted(tabId)) return;
     try {
       const AudioCtor: typeof AudioContext | undefined =
         (window as any).AudioContext || (window as any).webkitAudioContext;
@@ -4644,6 +4662,10 @@ export default function CodexFlowManagerUI() {
       notifyLog(`showCompletionNotification skipped tab=${tabId} reason=systemDisabled`);
       return;
     }
+    if (isTabMuted(tabId)) {
+      notifyLog(`showCompletionNotification skipped tab=${tabId} reason=tabMuted`);
+      return;
+    }
     let tabName = '';
     let providerId = '';
     let projectName: string | undefined;
@@ -4870,6 +4892,12 @@ export default function CodexFlowManagerUI() {
               {t("terminal:renameTab")}
             </button>
           )}
+          {currentTab && currentTab.kind !== "git" && (
+            <button className={menuItemClass} onClick={() => { close("toggle-mute"); toggleTabMuted(currentTab.id); }}>
+              {currentTab.muted ? <Bell className="h-4 w-4 text-[var(--cf-text-muted)]" /> : <BellOff className="h-4 w-4 text-[var(--cf-text-muted)]" />}
+              {t(currentTab.muted ? "terminal:unmuteTab" : "terminal:muteTab")}
+            </button>
+          )}
           {currentTab && isLinkedTab(currentTab) && (
             <button className={menuItemClass} onClick={() => { close("copy-agent"); void copyAgentReference(currentTab.id); }}>
               <CopyIcon className="h-4 w-4 text-[var(--cf-text-muted)]" />
@@ -4938,7 +4966,7 @@ export default function CodexFlowManagerUI() {
     if (isAppForeground() && activeTabIdRef.current === tabId) return;
     if (timer?.status !== "failed" || payload || timer.errorAcknowledgedAt) sendTrayEvent(tabId, "notice");
     showCompletionNotification(tabId, cleanedPreview, true);
-    void playCompletionChime();
+    void playCompletionChime(tabId);
   }
 
   /**
@@ -5007,7 +5035,7 @@ export default function CodexFlowManagerUI() {
       if (foreground && activeMatch) sendTrayEvent(tabId, "view");
       else if (!guarded) sendTrayEvent(tabId, "unread");
       showCompletionNotification(tabId, cleanedPreview || normalizeOptions?.notificationFallback || "");
-      void playCompletionChime();
+      void playCompletionChime(tabId);
     }
     // 无论通知开关如何，均请求刷新各内置引擎用量（由顶部栏组件自行做 1 分钟冷却）
     try { emitCodexRateRefresh('agent-complete'); } catch {}
@@ -5046,7 +5074,7 @@ export default function CodexFlowManagerUI() {
       : `子代理完成${agentLabel}`;
     notifyLog(`subagentCompletion notify tab=${tabId} agentType=${agentType || "n/a"} agentId=${agentId || "n/a"} previewLen=${cleanedPreview.length}`);
     showCompletionNotification(tabId, displayPreview);
-    void playCompletionChime();
+    void playCompletionChime(tabId);
   }
 
   /**
@@ -10078,6 +10106,7 @@ export default function CodexFlowManagerUI() {
     for (const [projectId, list] of Object.entries(tabsByProject)) {
       let sum = 0;
       for (const tab of list || []) {
+        if (tab.muted) continue;
         const pending = pendingCompletions[tab.id];
         if (typeof pending === 'number' && pending > 0) {
           sum += pending;
@@ -14163,6 +14192,8 @@ export default function CodexFlowManagerUI() {
     const message = [summary || action.label, action.text].filter(Boolean).join("\n");
     if (action.mode === "notify") {
       if (!await authorized()) return { ok: false, error: "Session ended" };
+      // 接收方或事件来源已静音时不弹窗。消息没送出去属于异常，仍要告知。
+      if (action.event !== "unsent" && (isTabMuted(tab.id) || isTabMuted(action.fromTabId))) return { ok: true };
       showNotice({ title: summary || t(action.event === "unsent" ? "projects:aiControlQueuedUnsent" : "projects:aiControlDone"),
         message: summary ? action.text : message });
       return { ok: true };
@@ -15904,7 +15935,7 @@ export default function CodexFlowManagerUI() {
             {tabs.map((tab) => {
               const linked = isLinkedTab(tab);
               const pendingCount = pendingCompletions[tab.id] ?? 0;
-              const hasPending = pendingCount > 0;
+              const hasPending = pendingCount > 0 && !tab.muted;
               const isWorking = agentTurnTimerByTab[tab.id]?.status === "working";
               const isActiveTab = activeTabId === tab.id;
               const isGitTab = tab.kind === "git";
@@ -15995,6 +16026,11 @@ export default function CodexFlowManagerUI() {
                       <span className="flex min-w-0 flex-1 items-center gap-1">
                         <span id={`tab-label-${tab.id}`} className="truncate max-w-[8rem]">{tab.name}</span>
                         {tab.admin && <AdminMark/>}
+                        {tab.muted && (
+                          <span className="inline-flex shrink-0" role="img" aria-label={t("terminal:tabMuted") as string} title={t("terminal:tabMuted") as string}>
+                            <BellOff className="h-3 w-3 text-[var(--cf-text-muted)]" />
+                          </span>
+                        )}
                         {isWorking ? (
                           <span
                             className="cf-project-child-indicator-working ml-0.5 inline-flex h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--cf-accent)] ring-1 ring-white/10 dark:ring-slate-900 shadow-sm"
@@ -21284,6 +21320,7 @@ function serializeConsoleTabsByProject(
       providerId: tab.providerId,
       windowId: resolveTabWindowId(tab),
       admin: tab.admin,
+      muted: tab.muted,
       historySessionId: tab.historySessionId,
       engineExitCode: tab.engineExitCode,
       createdAt: tab.createdAt,

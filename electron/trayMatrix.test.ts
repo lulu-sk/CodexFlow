@@ -4,6 +4,7 @@ import { expect, it, vi } from "vitest";
 import { replacesActiveTurn, codexIdleEvent, codexPrior, taskStep, type TaskEvent, type TrayTask } from "./trayState";
 import { RecordingTray, recordingSave, recordingStep, type RecordingEvent, type ExitMode, type RecordingPhase } from "./trayRecording";
 import { SessionOwnership } from "./sessionOwnership";
+import { readTasks, taskCounts, taskGroups } from "./trayTasks";
 
 const spec = readFileSync("docs/system-tray-acceptance.zh-CN.md", "utf8");
 /** 直接读取文档中独立写出的预期，不从生产代码生成答案。 */
@@ -89,6 +90,28 @@ it.each(["question", "approval", "notice", "failed", "completed"])("T01 %s 在�
   ledger.action(1, "pty", "start", 30);
   expect(ledger.action(1, "pty", "tray", 10, "approval")).toBe(false);
   expect(ledger.tasks()[0]).toMatchObject({ state: "running", turn: 30, unread: 0 });
+});
+
+it.each(["approval", "notice", "failed", "completed"])("标签静音后 %s 不再计入提醒，换轮和换窗保持，取消后恢复", state => {
+  const send = vi.fn(), ledger = new SessionOwnership(send);
+  ledger.open("pty", "a", "codex", [], 1); ledger.action(1, "pty", "start", 10);
+  const page = (muted: boolean, turn = 10) => ledger.rememberTray(1, readTasks([{ ...ledger.tasks()[0], turn, muted }], () => true));
+  page(true);
+  if (state === "completed") ledger.action(1, "pty", "finish", 10, "unread");
+  else if (state === "failed") ledger.action(1, "pty", "cancel", 10, "failed");
+  else ledger.action(1, "pty", "tray", 10, state);
+  const running = state === "approval" || state === "notice";
+  expect(taskGroups(ledger.tasks()).pending).toEqual([]);
+  expect(taskCounts(ledger.tasks())).toEqual({ runningCount: Number(running), completedCount: 0, errorCount: 0 });
+  // 换窗回执仍带原始状态，等待审批不能因静音丢失。
+  ledger.releaseWindow(1); ledger.action(1, "pty", "attach", 0);
+  expect(send.mock.calls.at(-1)![1].tray.state).toBe(state);
+  page(false);
+  expect(ledger.tasks()[0].state).toBe(state);
+  // 摘要轮次落后时静音也要立即生效，新一轮继续沿用。
+  page(true, 9);
+  ledger.action(1, "pty", "start", 30); ledger.action(1, "pty", "finish", 30, "unread");
+  expect(taskCounts(ledger.tasks()).completedCount).toBe(0);
 });
 
 it.each([true, false])("T02 关机询问与更新共享保存，系统最终结束=%s", async end => {

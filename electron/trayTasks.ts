@@ -16,7 +16,7 @@ export function readTasks(value: unknown, owns: (tab: string) => boolean) {
       || !row.tab || !row.provider || ![row.turn, row.at, row.unread].every(n => Number.isSafeInteger(n) && n >= 0)
       || [row.clock, row.pausedAt, row.pausedMs, row.elapsedMs].some(n => n !== undefined && (!Number.isSafeInteger(n) || n < 0))
       || typeof row.running !== "boolean" || !owns(row.tab)) continue;
-    tasks.set(row.tab, { tab: row.tab, turn: row.turn, clock: row.clock, manual: row.manual === true || undefined, timerHidden: row.timerHidden === true || undefined,
+    tasks.set(row.tab, { tab: row.tab, turn: row.turn, clock: row.clock, manual: row.manual === true || undefined, timerHidden: row.timerHidden === true || undefined, muted: row.muted === true || undefined,
       elapsedMs: row.elapsedMs, pausedAt: row.pausedAt, pausedMs: row.pausedMs, at: row.at, state: row.state, running: row.running, unread: row.unread,
       name: shortName(row.name), provider: shortName(row.provider), project: shortName(row.project), session: row.session });
   }

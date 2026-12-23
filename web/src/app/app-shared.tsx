@@ -118,6 +118,8 @@ type ConsoleTab = {
   /** 本次启动提交的模型参数，不用历史会话推断。 */
   launchModel?: import("@/lib/providers/model-selection").ModelChoice;
   admin?: boolean;
+  /** 不再提醒此标签的通知，任务状态照常更新。 */
+  muted?: boolean;
   id: string;
   name: string;
   /** 标签名称来源，决定是否跟随历史标题或代理标题。 */
