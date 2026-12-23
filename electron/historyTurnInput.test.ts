@@ -63,6 +63,18 @@ it("Codex 尾部回读跳过标明来源的技能说明，保留用户自己写�
   }
 });
 
+it("Claude 首问后有大型请求和附件记录时仍在有限尾部核对正文", async () => {
+  const filePath = path.join(root, "session.jsonl");
+  const session = { providerId: "claude", filePath, resumeId: "session" };
+  const input = { sessionId: "session", type: "user", message: { content: text }, timestamp };
+  const attachment = { type: "attachment", content: "x".repeat(68 * 1024) };
+  const rows = [input, { type: "api-request-shape", content: "y".repeat(60 * 1024) }, attachment, attachment];
+  await writeFile(filePath, rows.map(row => JSON.stringify(row)).join("\n"));
+  expect(await readHistoryTurnInput(session, {})).toMatchObject({ text, at });
+  await writeFile(filePath, [...rows, attachment].map(row => JSON.stringify(row)).join("\n"));
+  expect(await readHistoryTurnInput(session, {})).toBeUndefined();
+});
+
 const command = "/sample " + text;
 const claudeEcho = "<command-message>sample</command-message>\n<command-name>/sample</command-name>";
 const claudeCommand = { type: "user", sessionId: "session", rowSource: "local", promptId: "turn", timestamp,

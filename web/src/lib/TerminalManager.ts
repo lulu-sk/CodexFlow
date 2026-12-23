@@ -9,6 +9,10 @@ import {
   type TerminalScrollSnapshot,
   type TerminalScrollToBottomOptions,
 } from '@/adapters/TerminalAdapter';
+import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./providers/ids";
+import { agentPromptReady, isLegacyGeminiPrompt } from "./providers/model-terminal";
+import { fillPrompt, planWindowsDraft, wantsEditor } from "./prompt-editor";
+import { readClaudeTurnPhase } from "./claude-turn-state";
 import { isWindowsLikeTerminal, type TerminalMode } from '@/lib/shell';
 import type { TerminalProgramStatus } from '@/lib/terminal-program-status';
 import {
@@ -28,7 +32,7 @@ import {
   isGeminiProvider,
   isGrokProvider,
   stripTrailingNewlines,
-  writeBracketedPaste,
+
 } from '@/lib/terminal-send';
 
 type TerminalSendScreenAckMatch = {
@@ -44,11 +48,10 @@ type TerminalSendScreenAckProbe = {
 
 type GeminiPasteChunkPlan = {
   chunks: string[];
-  ackText: string;
   dispatchDurationMs: number;
 };
 
-type GeminiExternalEditorKind = "windows" | "wsl";
+type GeminiExternalEditorKind = "wsl";
 type GeminiExternalEditorShortcut = "ctrlG" | "ctrlX" | "auto";
 export type GeminiExternalEditorShortcutSource = GeminiExternalEditorShortcut | (() => Promise<GeminiExternalEditorShortcut>);
 
@@ -59,13 +62,19 @@ type GeminiExternalEditorTransport = {
 };
 
 type TerminalSendOptions = {
+  onSubmitted?: (at: number) => void;
+  scheduled?: boolean;
+  valid?: () => boolean;
   providerId?: string | null;
   terminalMode?: TerminalMode | null;
   projectWinRoot?: string;
   projectWslRoot?: string;
   projectName?: string;
   distro?: string;
-  geminiWindowsEditorReady?: boolean;
+  hasInputBlocks?: boolean;
+  duringTurn?: boolean;
+  initial?: boolean;
+  requireEmptyPrompt?: boolean;
   geminiWslEditorReady?: boolean;
   geminiExternalEditorShortcut?: GeminiExternalEditorShortcutSource;
   /** Grok 图片附件路径；每个路径必须作为独立 paste 事件发送。 */
@@ -91,9 +100,9 @@ const GEMINI_HUGE_PASTE_FINAL_CHUNK_SIZE = 80;
 const GEMINI_HUGE_PASTE_CHUNK_DELAY_MS = 96;
 const GEMINI_HUGE_PASTE_CHUNK_YIELD_EVERY = 4;
 const GEMINI_HUGE_PASTE_CHUNK_YIELD_MS = 384;
-const GEMINI_WINDOWS_EDITOR_STATUS_POLL_MS = 40;
-const GEMINI_WINDOWS_EDITOR_STATUS_TIMEOUT_MS = 15000;
-const GEMINI_EXTERNAL_EDITOR_AUTO_PROBE_TIMEOUT_MS = 3000;
+const GEMINI_WSL_EDITOR_STATUS_POLL_MS = 40;
+const GEMINI_WSL_EDITOR_STATUS_TIMEOUT_MS = 15000;
+
 const GEMINI_WSL_EDITOR_TRIGGER_CHAR_THRESHOLD = 12000;
 const GEMINI_WSL_EDITOR_TRIGGER_DISPATCH_THRESHOLD_MS = 2500;
 const GROK_PASTE_CHIP_DISPLAY_BYTES = 10_000;
@@ -129,8 +138,9 @@ const NON_TEXT_INPUT_TYPES = new Set([
  * 渲染进程侧的 PTY 接口抽象，便于将 TerminalManager 从具体的 window.host.pty 解耦以实现复用。
  */
 export interface HostPtyAPI {
+  draft?: import("../../../electron/promptEditor").DraftTransport;
   /** 查询当前 PTY 的 Codex 首尾跳转能力。 */
-  codexTranscriptJump?: (id: string) => Promise<{ ok: boolean; supported?: boolean }>;
+  codexTranscriptJump?: (id: string) => Promise<{ ok: boolean; supported?: boolean; maxPromptPoints?: number }>;
   /** 为整段原生粘贴准备和释放剪贴板租借。 */
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
@@ -277,6 +287,11 @@ export default class TerminalManager {
     }
   }
   private sendTraceSeq = 0;
+  private editorRecovery = new Map<string, { pending: boolean; pasteScope?: string }>();
+  private sending = new Map<string, () => void>();
+  private codexLimits = new Map<string, Promise<number | undefined>>();
+  private submittedPtyByTab = new Map<string, string>();
+  private pasting = new Set<string>();
   private adapters: Record<string, TerminalAdapterAPI | null> = {};
   private containers: Record<string, HTMLDivElement | null> = {};
   private scrollSnapshotByTab: Record<string, TerminalScrollSnapshot | null> = {};
@@ -543,6 +558,20 @@ export default class TerminalManager {
     return Math.max(0, this.nowMs() - lastPtyResizeAt) <= TERMINAL_PTY_RESIZE_REPLAY_GUARD_MS;
   }
 
+  /** 预约列表刚挂载时，尺寸观察回调可能还没执行。先用当前布局同步测量，再判断能否领取。 */
+  canClaimScheduledMessage(tabId: string): boolean {
+    if (this.isPtyResizeReplayWindowActive(tabId) || this.hasPendingTerminalOutput(tabId)) return false;
+    const adapter = this.adapters[tabId];
+    if (adapter?.measureResize && this.hostElByTab[tabId]) {
+      const size = this.measureAdapterResize(tabId, adapter, "scheduled");
+      if (size && this.shouldSendResize(tabId, size, true)) {
+        this.scheduleResizeSync(tabId, true);
+        if (this.isPtyResizeReplayWindowActive(tabId)) return false;
+      }
+    }
+    return true;
+  }
+
   /**
    * 判断指定终端是否仍有 PTY 输出等待 xterm 解析。
    * @param tabId tab 标识
@@ -570,20 +599,6 @@ export default class TerminalManager {
   /** 获取当前适配器的屏幕版本，未提供版本时调用方仍可直接读屏。 */
   getTerminalScreenRevision(tabId: string): number | undefined {
     return this.adapters[tabId]?.getScreenRevision?.();
-  }
-
-  /** 预约列表刚挂载时，尺寸观察回调可能还没执行。先用当前布局同步测量，再判断能否领取。 */
-  canClaimScheduledMessage(tabId: string): boolean {
-    if (this.isPtyResizeReplayWindowActive(tabId) || this.hasPendingTerminalOutput(tabId)) return false;
-    const adapter = this.adapters[tabId];
-    if (adapter?.measureResize && this.hostElByTab[tabId]) {
-      const size = this.measureAdapterResize(tabId, adapter, "scheduled");
-      if (size && this.shouldSendResize(tabId, size, true)) {
-        this.scheduleResizeSync(tabId, true);
-        if (this.isPtyResizeReplayWindowActive(tabId)) return false;
-      }
-    }
-    return true;
   }
 
   /**
@@ -942,17 +957,6 @@ export default class TerminalManager {
   }
 
   /**
-   * 中文说明：生成用于日志的局部屏幕快照预览，避免 perf.log 写入整段长文本。
-   * @param snapshot 局部屏幕快照
-   * @returns 折叠空白并截断后的尾部预览
-   */
-  private formatSendScreenAckSnapshotPreview(snapshot: TerminalCursorTextSnapshot | null | undefined): string {
-    const collapsed = this.collapseSendProbeWhitespace(snapshot?.text || "");
-    if (!collapsed) return "";
-    return collapsed.slice(-Math.min(160, collapsed.length));
-  }
-
-  /**
    * 中文说明：为 Gemini 的超长文本构造分块粘贴计划，降低单次 paste 过大时 CLI 卡顿风险。
    * - 允许输入区逐步出现半截内容；
    * - 但提交键只会在最后一块稳定落到输入区后才发送。
@@ -960,13 +964,16 @@ export default class TerminalManager {
    * @param text 已规范化的待发送文本
    * @returns 分块计划；短文本时仅返回单块
    */
-  private createGeminiPasteChunkPlan(text: string): GeminiPasteChunkPlan {
+  private createGeminiPasteChunkPlan(text: string, options?: TerminalSendOptions): GeminiPasteChunkPlan {
     const normalized = this.normalizeSendProbeText(text);
+    // Grok 全屏在分块间隔过长时会提前结束粘贴，把下一处换行当作提交。
+    // Windows 上附件仍独立粘贴，正文和只填草稿都一次写完，避免在粘贴内部等待。
+    if (isGrokProvider(options?.providerId) && options?.terminalMode && isWindowsLikeTerminal(options.terminalMode))
+      return { chunks: [normalized.replace(/\n/g, "\r")], dispatchDurationMs: 0 };
     const codePoints = Array.from(normalized);
     if (codePoints.length <= GEMINI_HUGE_PASTE_CHUNK_THRESHOLD) {
       return {
         chunks: [normalized],
-        ackText: normalized,
         dispatchDurationMs: 0,
       };
     }
@@ -1004,100 +1011,31 @@ export default class TerminalManager {
       if (tail) chunks.push(tail);
     }
 
-    const finalChunk = chunks[chunks.length - 1] || normalized;
     const gapCount = Math.max(0, chunks.length - 1);
     const yieldCount = Math.floor(gapCount / GEMINI_HUGE_PASTE_CHUNK_YIELD_EVERY);
     return {
       chunks,
-      ackText: finalChunk || normalized,
       dispatchDurationMs: gapCount * GEMINI_HUGE_PASTE_CHUNK_DELAY_MS + yieldCount * GEMINI_HUGE_PASTE_CHUNK_YIELD_MS,
     };
   }
 
-  /**
-   * 中文说明：逐块发送 Gemini 文本，并按固定节奏平滑灌入后续 chunk。
-   * 设计目标：
-   * - 允许半截内容先显示在输入区；
-   * - 避免忽快忽慢的 ACK/超时抖动；
-   * - 也避免“塞太多、塞太快”把 Gemini CLI 卡死。
-   *
-   * @param chunks 待发送文本块
-   * @param adapter 当前终端适配器
-   * @param sendChunk 单块发送函数
-   * @param traceId 单次发送 traceId
-   */
-  private dispatchGeminiPasteChunks(
-    chunks: string[],
-    _adapter: TerminalAdapterAPI | null,
-    sendChunk: (chunk: string) => void,
-    traceId?: string | null,
-    onComplete?: () => void,
-  ): void {
-    const total = Math.max(0, chunks.length);
-    if (total === 0) return;
-    const dispatchAt = (index: number) => {
-      const chunk = chunks[index] || "";
-      if (!chunk) return;
-      this.logSendDiagnostic(traceId, `trigger.chunk index=${index + 1}/${total} chars=${chunk.length}`);
-      sendChunk(chunk);
-      if (index + 1 >= total) {
-        try { onComplete?.(); } catch {}
-        return;
-      }
-      const dispatchedCount = index + 1;
-      const needsYieldPause = dispatchedCount % GEMINI_HUGE_PASTE_CHUNK_YIELD_EVERY === 0;
-      const delayMs = GEMINI_HUGE_PASTE_CHUNK_DELAY_MS + (needsYieldPause ? GEMINI_HUGE_PASTE_CHUNK_YIELD_MS : 0);
-      this.logSendDiagnostic(
-        traceId,
-        `trigger.chunk.defer index=${index + 1}/${total} mode=steady delayMs=${delayMs} yield=${needsYieldPause ? 1 : 0}`
-      );
-      window.setTimeout(() => {
-        dispatchAt(index + 1);
-      }, delayMs);
-    };
-    dispatchAt(0);
+  /** 只打开一次括号粘贴，逐块等待真实写入，异常时也闭合边界。 */
+  private pasteGeminiChunks(ptyId: string, chunks: string[], adapter: TerminalAdapterAPI | null, mode?: TerminalMode | null): void | Promise<void> {
+    if (chunks.length <= 1) return this.pasteOnce(ptyId, adapter, chunks[0] ?? "");
+    // 分块绕过了 xterm.paste，Windows 控制台会吞掉裸 LF。按终端粘贴约定传递 CR。
+    return this.streamPaste(ptyId, mode && isWindowsLikeTerminal(mode) ? chunks.map(chunk => chunk.replace(/\n/g, "\r")) : chunks);
   }
 
-  /**
-   * 中文说明：为 Gemini 的超长文本创建“单次 bracketed paste 会话”的流式写入器。
-   *
-   * 设计目标：
-   * - 连续多次 `adapter.paste()` 会形成多次独立 paste 完成事件，目标 CLI 可能把中间某一段当成已完成输入；
-   * - 这里改为只发送一次 `ESC[200~` 开始标记，正文分块持续灌入，最后再统一发送 `ESC[201~`；
-   * - 这样在整段文本灌完前，Gemini 始终只会看到“同一次 paste 仍在进行中”，避免半路误发送。
-   *
-   * @param ptyId 当前 PTY id
-   * @param traceId 单次发送 traceId
-   * @returns 连续 paste 会话的正文写入器与收尾器
-   */
-  private createGeminiStreamedPasteWriter(
-    ptyId: string,
-    traceId?: string | null,
-  ): { sendChunk: (chunk: string) => void; finish: () => void } {
-    let started = false;
-    let finished = false;
-    const ensureStarted = () => {
-      if (started) return;
-      started = true;
-      this.hostPty.write(ptyId, BRACKETED_PASTE_START);
-      this.logSendDiagnostic(traceId, "trigger.mode=host.stream-start");
-    };
-
-    return {
-      sendChunk: (chunk: string) => {
-        if (!chunk) return;
-        ensureStarted();
-        this.hostPty.write(ptyId, chunk);
-        this.logSendDiagnostic(traceId, `trigger.mode=host.stream-chunk chars=${chunk.length}`);
-      },
-      finish: () => {
-        if (finished) return;
-        finished = true;
-        ensureStarted();
-        this.hostPty.write(ptyId, BRACKETED_PASTE_END);
-        this.logSendDiagnostic(traceId, "trigger.mode=host.stream-end");
-      },
-    };
+  /** 每次让出执行权后重新检查终端及用户输入。 */
+  private async streamPaste(ptyId: string, chunks: string[]): Promise<void> {
+    this.hostPty.write(ptyId, BRACKETED_PASTE_START);
+    try {
+      for (let i = 0; i < chunks.length; i++) {
+        if (i) await this.sleep(GEMINI_HUGE_PASTE_CHUNK_DELAY_MS + (i % GEMINI_HUGE_PASTE_CHUNK_YIELD_EVERY ? 0 : GEMINI_HUGE_PASTE_CHUNK_YIELD_MS));
+        this.sending.get(ptyId)?.();
+        this.hostPty.write(ptyId, chunks[i]);
+      }
+    } finally { this.hostPty.write(ptyId, BRACKETED_PASTE_END); }
   }
 
   /**
@@ -1239,8 +1177,11 @@ export default class TerminalManager {
     if (markers.length === 0) return null;
     const readSnapshot = () => {
       return adapter.readCursorTextSnapshot?.({
-        linesBefore: 2,
-        linesAfter: 1,
+        // Gemini 隐藏光标时光标可能在输入框上方，也可能落在下方的状态栏。
+        linesBefore: providerId === "gemini" ? 12 : isGrokProvider(providerId) ? 6 : 2,
+        // Windows 会把全屏边框行标成自动续行，按物理行保留边框分界。
+        physicalLines: isGrokProvider(providerId),
+        linesAfter: providerId === "gemini" ? 12 : 1,
         maxChars: 2048,
       }) ?? null;
     };
@@ -1251,30 +1192,28 @@ export default class TerminalManager {
       read: () => {
         const snapshot = readSnapshot();
         if (!snapshot || !snapshot.text) return null;
-        const haystack = this.collapseSendProbeWhitespace(snapshot.text);
+        // Grok 全屏把边框和滚动条画进每行，折行时它们会打断同一条回显。
+        const framed = isGrokProvider(providerId) && snapshot.bufferType === "alternate";
+        const border = /[ \t]*(?:[▁-█] )?│[ \t]*\n[ \t]*│[ \t]*/g;
+        const visible = framed ? snapshot.text.replace(border, " ") : snapshot.text;
+        const haystack = this.collapseSendProbeWhitespace(visible);
         if (!haystack) return null;
         for (const marker of markers) {
           if (haystack.includes(marker)) return { matchedMarker: marker, snapshot };
+        }
+        // 无空格长词可能在字符之间折行，仍须完整匹配原来的末段。
+        if (framed && visible !== snapshot.text) {
+          const joined = this.collapseSendProbeWhitespace(snapshot.text.replace(border, ""));
+          for (const marker of markers) {
+            if (joined.includes(marker)) return { matchedMarker: marker, snapshot };
+          }
         }
         return null;
       },
     };
   }
 
-  /**
-   * 中文说明：执行“发送文本 -> 等待 PTY 回显静默 -> 补发真实 Enter”的保守提交流程。
-   *
-   * 设计背景：
-   * - 在某些终端/CLI 组合里，“前端已经把 paste 发出去”并不等于“目标 CLI 已完整接收并可提交”；
-   * - 若可读取 xterm 光标附近的局部屏幕文本，则优先等待“输入区已出现目标占位符/尾部文本”的屏幕 ACK；
-   * - 可通过 `screenAckSettleMs` 在屏幕 ACK 稳定后继续等待，避免目标 CLI 的粘贴保护窗口把 Enter 当成正文换行；
-   * - 若拿不到屏幕 ACK，则退回到 PTY 回显静默与最终超时兜底；
-   * - 可选的 provider 级额外延迟仍通过 `getPasteEnterDelayMs` 叠加，兼容 Gemini 这类防误触窗口。
-   *
-   * @param ptyId 当前标签页绑定的 PTY id
-   * @param text 已规范化的待发送文本（不含尾随换行）
-   * @param options 发送选项（包含发送触发器、屏幕 ACK、静默窗口与超时）
-   */
+  /** 屏幕标记或实时回显稳定后才放行，所有计时器都随本次发送结束。 */
   private sendTextAndEnterAfterPtyQuiet(
     ptyId: string,
     text: string,
@@ -1286,212 +1225,75 @@ export default class TerminalManager {
       minWaitMs?: number;
       screenAckProbe?: TerminalSendScreenAckProbe | null;
       screenAckSettleMs?: number;
-      screenAckCanFinish?: (() => boolean) | null;
+
       traceId?: string | null;
       strategy?: string;
       terminalMode?: TerminalMode | null;
-      triggerSend: (normalizedText: string) => void;
+      triggerSend: (normalizedText: string) => void | Promise<void>;
     }
-  ): void {
-    const allowQuietSubmit = options.allowQuietSubmit !== false;
-    const enterDelayMs = getPasteEnterDelayMs(options.providerId);
-    const echoQuietWindowMs = typeof options.echoQuietWindowMs === 'number' ? Math.max(16, Math.floor(options.echoQuietWindowMs)) : 32;
-    const hardTimeoutMs = typeof options.hardTimeoutMs === 'number' ? Math.max(200, Math.floor(options.hardTimeoutMs)) : 1200;
-    const minWaitMs = typeof options.minWaitMs === 'number' ? Math.max(0, Math.floor(options.minWaitMs)) : 0;
-    const screenAckProbe = options.screenAckProbe ?? null;
-    const screenAckSettleMs = typeof options.screenAckSettleMs === "number"
-      ? Math.max(0, Math.floor(options.screenAckSettleMs))
-      : 0;
-    const screenAckCanFinish = options.screenAckCanFinish ?? null;
-    const traceId = options.traceId ?? null;
-    const strategy = String(options.strategy || "quiet-submit");
-    const startedAt = Date.now();
-    let idleTimer: number | undefined;
-    let hardTimer: number | undefined;
-    let gateTimer: number | undefined;
-    let screenAckTimer: number | undefined;
-    let done = false;
-    let unsub: (() => void) | undefined;
-    let dataEventCount = 0;
-    let screenAckStableCount = 0;
-    let screenAckReadyAt: number | null = null;
-    let lastScreenAckMarker = "";
-    let lastScreenAckBlockedMarker = "";
-
-    this.logSendDiagnostic(
-      traceId,
-      `start strategy=${strategy} provider=${String(options.providerId || "")} terminal=${String(options.terminalMode || "")} pty=${ptyId} chars=${text.length} minWaitMs=${minWaitMs} quietMs=${echoQuietWindowMs} hardMs=${hardTimeoutMs} enterDelayMs=${enterDelayMs} allowQuiet=${allowQuietSubmit ? 1 : 0} screenAck=${screenAckProbe ? 1 : 0} screenAckMarkers=${screenAckProbe?.markers.length || 0} screenAckSettleMs=${screenAckSettleMs}`
-    );
-
-    const sendEnter = () => {
-      this.logSendDiagnostic(traceId, `enter elapsedMs=${Math.max(0, Date.now() - startedAt)} dataEvents=${dataEventCount}`);
-      try { this.hostPty.write(ptyId, "\r"); } catch {}
-    };
-    const clearTimers = () => {
-      if (idleTimer) {
-        try { window.clearTimeout(idleTimer); } catch {}
-        idleTimer = undefined;
-      }
-      if (hardTimer) {
-        try { window.clearTimeout(hardTimer); } catch {}
-        hardTimer = undefined;
-      }
-      if (gateTimer) {
-        try { window.clearTimeout(gateTimer); } catch {}
-        gateTimer = undefined;
-      }
-      if (screenAckTimer) {
-        try { window.clearInterval(screenAckTimer); } catch {}
-        screenAckTimer = undefined;
-      }
-    };
-    const finish = (reason: string) => {
-      if (done) return;
-      done = true;
-      try { unsub?.(); } catch {}
-      clearTimers();
-       this.logSendDiagnostic(
-        traceId,
-        `finish reason=${reason} elapsedMs=${Math.max(0, Date.now() - startedAt)} dataEvents=${dataEventCount} enterDelayMs=${enterDelayMs}`
-      );
-      if (enterDelayMs > 0) {
-        try { window.setTimeout(sendEnter, enterDelayMs); } catch { sendEnter(); }
-        return;
-      }
-      sendEnter();
-    };
-    const attemptFinish = (reason: string, notBeforeAt = startedAt) => {
-      if (done) return;
-      const now = Date.now();
-      const elapsedMs = Math.max(0, now - startedAt);
-      const remainMs = Math.max(0, minWaitMs - elapsedMs, notBeforeAt - now);
-      if (remainMs <= 0) {
-        finish(reason);
-        return;
-      }
-      if (gateTimer) {
-        try { window.clearTimeout(gateTimer); } catch {}
-      }
-      this.dlog(`submit.defer pty=${ptyId} reason=${reason} remain=${remainMs}`);
-      this.logSendDiagnostic(traceId, `gate reason=${reason} elapsedMs=${elapsedMs} remainMs=${remainMs}`);
-      gateTimer = window.setTimeout(() => {
-        gateTimer = undefined;
-        finish(`${reason}+minwait`);
-      }, remainMs);
-    };
-    const scheduleIdle = () => {
-      if (!allowQuietSubmit) return;
-      if (idleTimer) {
-        try { window.clearTimeout(idleTimer); } catch {}
-      }
-      if (gateTimer) {
-        try { window.clearTimeout(gateTimer); } catch {}
-        gateTimer = undefined;
-      }
-      idleTimer = window.setTimeout(() => {
-        attemptFinish('quiet');
-      }, echoQuietWindowMs);
-    };
-    const startScreenAckPolling = () => {
-      if (!screenAckProbe) return;
-      screenAckTimer = window.setInterval(() => {
-        if (done) return;
-        let match: TerminalSendScreenAckMatch | null = null;
-        try {
-          match = screenAckProbe.read() ?? null;
-        } catch {}
-        if (!match) {
-          screenAckStableCount = 0;
-          screenAckReadyAt = null;
-          lastScreenAckMarker = "";
-          lastScreenAckBlockedMarker = "";
-          return;
-        }
-        if (match.matchedMarker !== lastScreenAckMarker) {
-          lastScreenAckMarker = match.matchedMarker;
-          screenAckStableCount = 1;
-          screenAckReadyAt = null;
-          lastScreenAckBlockedMarker = "";
-          this.logSendDiagnostic(
-            traceId,
-            `screen-ack.hit elapsedMs=${Math.max(0, Date.now() - startedAt)} stable=${screenAckStableCount} buffer=${match.snapshot.bufferType} cursorAbsY=${match.snapshot.cursorAbsY} marker=${match.matchedMarker}`
-          );
-          return;
-        }
-        screenAckStableCount += 1;
-        if (screenAckStableCount < TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS) return;
-        if (screenAckCanFinish && !screenAckCanFinish()) {
-          if (lastScreenAckBlockedMarker !== match.matchedMarker) {
-            lastScreenAckBlockedMarker = match.matchedMarker;
-            this.logSendDiagnostic(
-              traceId,
-              `screen-ack.blocked elapsedMs=${Math.max(0, Date.now() - startedAt)} stable=${screenAckStableCount} marker=${match.matchedMarker} reason=await-dispatch`
-            );
-          }
-          return;
-        }
-        lastScreenAckBlockedMarker = "";
-        if (screenAckReadyAt === null)
-          screenAckReadyAt = Date.now();
-        this.logSendDiagnostic(
-          traceId,
-          `screen-ack.ready elapsedMs=${Math.max(0, Date.now() - startedAt)} stable=${screenAckStableCount} settleMs=${screenAckSettleMs} buffer=${match.snapshot.bufferType} cursorAbsY=${match.snapshot.cursorAbsY} marker=${match.matchedMarker}`
-        );
-        attemptFinish('screen-ack', screenAckReadyAt + screenAckSettleMs);
-      }, TERMINAL_SEND_SCREEN_ACK_POLL_MS);
-    };
-
-    unsub = this.hostPty.onData(ptyId, (data) => {
-      if (!data) return;
-      dataEventCount += 1;
-      if (dataEventCount <= 3 || data.includes("[Pasted Content")) {
-        this.logSendDiagnostic(
-          traceId,
-          `pty-data index=${dataEventCount} elapsedMs=${Math.max(0, Date.now() - startedAt)} len=${data.length} pastedMarker=${data.includes("[Pasted Content") ? 1 : 0}`
-        );
-      }
-      scheduleIdle();
+  ): Promise<void> {
+    const started = Date.now();
+    const earliest = started + (options.minWaitMs ?? 0);
+    const probe = options.screenAckProbe;
+    const initial = probe?.read()?.matchedMarker;
+    let last = "";
+    let stable = 0;
+    let changed = !initial;
+    let dispatched = false;
+    let quiet: number | undefined;
+    let screen: number | undefined;
+    let deadline: number | undefined;
+    let poll: number | undefined;
+    let off: (() => void) | undefined;
+    return new Promise<void>((resolve, reject) => {
+      // 只等本次实际写完后的回显；回放和超时都不能授权提交。
+      off = this.hostPty.onData(ptyId, (data, snapshot) => {
+        if (!data || snapshot || options.allowQuietSubmit === false || !dispatched) return;
+        window.clearTimeout(quiet);
+        quiet = window.setTimeout(resolve, Math.max(options.echoQuietWindowMs ?? 32, earliest - Date.now()));
+      });
+      // 分块未结束时不启动回车倒计时，也不消费旧屏幕标记。
+      const listen = (minimumMs = 200) => {
+        dispatched = true;
+        deadline = window.setTimeout(() => reject(new TerminalPasteError("paste-timeout")),
+          Math.max(minimumMs, (options.hardTimeoutMs ?? 1200) - (Date.now() - started), earliest - Date.now() + 200));
+        if (!probe) return;
+        poll = window.setInterval(() => {
+          try {
+            const marker = probe.read()?.matchedMarker ?? "";
+            if (marker !== initial) changed = true;
+            if (marker !== last || !marker) {
+              window.clearTimeout(screen);
+              screen = undefined;
+              stable = 0;
+              last = marker;
+            }
+            if (!changed || !marker || ++stable < TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS || screen !== undefined) return;
+            screen = window.setTimeout(resolve, Math.max(0, options.screenAckSettleMs ?? 0, earliest - Date.now()));
+          } catch (error) { reject(error); }
+        }, TERMINAL_SEND_SCREEN_ACK_POLL_MS);
+      };
+      dispatched = true;
+      const pending = options.triggerSend(text);
+      if (pending) {
+        dispatched = false;
+        window.clearTimeout(quiet);
+        // 慢机分块调度可能超出预计总时长，最后一块写完后仍要给本次回显完整的观察时间。
+        pending.then(() => listen(probe ? 3000 : 200), reject);
+      } else listen();
+    }).finally(() => {
+      off?.();
+      window.clearTimeout(quiet);
+      window.clearTimeout(screen);
+      window.clearTimeout(deadline);
+      window.clearInterval(poll);
+    }).then(() => {
+      const delay = getPasteEnterDelayMs(options.providerId);
+      if (delay) return this.sleep(delay);
     });
-
-    try {
-      options.triggerSend(text);
-      this.logSendDiagnostic(traceId, `trigger.sent elapsedMs=${Math.max(0, Date.now() - startedAt)}`);
-      startScreenAckPolling();
-    } catch {
-      this.logSendDiagnostic(traceId, `trigger.error elapsedMs=${Math.max(0, Date.now() - startedAt)}`);
-      try { unsub?.(); } catch {}
-      clearTimers();
-      return;
-    }
-
-    hardTimer = window.setTimeout(() => {
-      if (screenAckProbe) {
-        try {
-          const snapshot = screenAckProbe.readSnapshot();
-          const preview = this.formatSendScreenAckSnapshotPreview(snapshot);
-          this.logSendDiagnostic(
-            traceId,
-            `screen-ack.timeout elapsedMs=${Math.max(0, Date.now() - startedAt)} preview=${preview || "<empty>"}`
-          );
-        } catch {}
-      }
-      attemptFinish('hard-timeout');
-    }, hardTimeoutMs);
   }
 
-  /**
-   * 中文说明：Gemini 提交时，优先走 xterm paste 通道，再等待 PTY 回显稳定后补发真实 Enter。
-   *
-   * 设计背景：
-   * - Gemini CLI 在“不可信终端”中，会把“paste 完成后 40ms 内”的 Enter 当作换行而非提交。
-   * - 长文本通过 PTY 进入子进程时，真正被 Gemini CLI 完整接收并渲染到输入区，可能晚于我们开始写入的时刻。
-   * - 因此优先通过 `adapter.paste()` 走更接近真实粘贴的链路，并等待输入区出现占位符或原文尾部等“局部屏幕 ACK”；若拿不到，再走超时兜底。
-   *
-   * @param ptyId 当前标签页绑定的 PTY id
-   * @param text 已规范化的待发送文本（不含尾随换行）
-   * @param adapter 当前 tab 绑定的终端适配器（用于读取局部屏幕 ACK）
-   * @param providerId providerId（用于复用 provider 级延迟策略）
-   */
+  /** Gemini 和 Antigravity 的兼容粘贴仍保留防误触间隔。 */
   private async sendGeminiTextAndEnter(
     ptyId: string,
     text: string,
@@ -1499,50 +1301,22 @@ export default class TerminalManager {
     options?: TerminalSendOptions,
     traceId?: string | null,
   ): Promise<void> {
-    const chunkPlan = this.createGeminiPasteChunkPlan(text);
+    const chunkPlan = this.createGeminiPasteChunkPlan(text, options);
     const minWaitMs = getPasteSubmitMinWaitMs({ providerId: options?.providerId, textLength: text.length }) + chunkPlan.dispatchDurationMs;
-    const screenAckProbe = this.createSendScreenAckProbe(adapter, options?.providerId, chunkPlan.ackText);
+    // 所有分块共用一对粘贴边界，终端展示的是整段的行数或字数。
+    const screenAckProbe = this.createSendScreenAckProbe(adapter, options?.providerId, text);
     const hardTimeoutMs = screenAckProbe ? Math.max(5000, minWaitMs + 3000) : Math.max(2200, minWaitMs);
-    let screenAckCanFinish = chunkPlan.chunks.length <= 1;
-    this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
+    return this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
       allowQuietSubmit: !screenAckProbe,
       providerId: options?.providerId,
       echoQuietWindowMs: 32,
       hardTimeoutMs,
       minWaitMs,
       screenAckProbe,
-      screenAckCanFinish: screenAckProbe ? () => screenAckCanFinish : null,
       traceId,
       strategy: 'gemini-paste-quiet',
       terminalMode: options?.terminalMode,
-      triggerSend: () => {
-        if (chunkPlan.chunks.length > 1) {
-          const streamWriter = this.createGeminiStreamedPasteWriter(ptyId, traceId);
-          this.dispatchGeminiPasteChunks(chunkPlan.chunks, adapter, (chunk) => {
-            streamWriter.sendChunk(chunk);
-          }, traceId, () => {
-            streamWriter.finish();
-            screenAckCanFinish = true;
-            this.logSendDiagnostic(traceId, `trigger.chunk.complete total=${chunkPlan.chunks.length}`);
-          });
-          return;
-        }
-        const sendChunk = (chunk: string) => {
-          if (adapter && typeof (adapter as any).paste === 'function') {
-            try {
-              (adapter as any).paste(chunk);
-              this.logSendDiagnostic(traceId, `trigger.mode=adapter.paste chars=${chunk.length}`);
-              return;
-            } catch {}
-          }
-          this.logSendDiagnostic(traceId, `trigger.mode=host.write chars=${chunk.length}`);
-          this.hostPty.write(ptyId, buildBracketedPastePayload(chunk));
-        };
-        this.dispatchGeminiPasteChunks(chunkPlan.chunks, adapter, sendChunk, traceId, () => {
-          screenAckCanFinish = true;
-          this.logSendDiagnostic(traceId, `trigger.chunk.complete total=${chunkPlan.chunks.length}`);
-        });
-      },
+      triggerSend: () => this.pasteGeminiChunks(ptyId, chunkPlan.chunks, adapter, options?.terminalMode),
     });
   }
 
@@ -1559,18 +1333,7 @@ export default class TerminalManager {
       .map((item) => String(item || "").trim())
       .filter(Boolean)));
     for (const attachmentPath of paths) {
-      let sent = false;
-      if (adapter && typeof (adapter as any).paste === "function") {
-        try {
-          (adapter as any).paste(attachmentPath);
-          sent = true;
-          this.logSendDiagnostic(traceId, `grok.attachment.mode=adapter.paste chars=${attachmentPath.length}`);
-        } catch {}
-      }
-      if (!sent) {
-        this.hostPty.write(ptyId, buildBracketedPastePayload(attachmentPath));
-        this.logSendDiagnostic(traceId, `grok.attachment.mode=host.bracketed chars=${attachmentPath.length}`);
-      }
+      this.pasteOnce(ptyId, adapter, attachmentPath);
       await new Promise<void>((resolve) => window.setTimeout(resolve, GROK_ATTACHMENT_PASTE_GAP_MS));
     }
     return paths.length;
@@ -1583,7 +1346,7 @@ export default class TerminalManager {
    * - Codex TUI 的 Windows paste-burst 保护会在最后一批正文到达后的短窗口内把 Enter 当作正文换行；
    * - 固定从调用开始计时无法覆盖主进程或 ConPTY 偶发繁忙，因此还需等待 PTY 回显安静或输入区正文稳定；
    * - 所有短文本统一使用显式 bracketed paste，正文换行另编码为 Windows 可识别的 Alt+Enter；
-   * - 正常链路仍在原有最小等待时间后提交；只有正文较晚落地时才自适应延后，并以短超时兜底。
+   * - 正常链路仍在原有最小等待时间后提交；只有正文较晚落地时才自适应延后，超时停止。
    *
    * @param ptyId 当前标签页绑定的 PTY id
    * @param text 已规范化的待发送文本（不含尾随换行）
@@ -1597,14 +1360,14 @@ export default class TerminalManager {
     adapter: TerminalAdapterAPI | null,
     terminalMode: TerminalMode,
     traceId?: string | null,
-  ): void {
+  ): Promise<void> {
     const normalizedText = String(text ?? "");
     const submitDelayMs = Math.max(
       CODEX_WINDOWS_FAST_SUBMIT_DELAY_MS,
       getPasteSubmitMinWaitMs({ providerId: "codex", terminalMode, textLength: normalizedText.length }),
     );
     const screenAckProbe = this.createSendScreenAckProbe(adapter, "codex", normalizedText);
-    this.sendTextAndEnterAfterPtyQuiet(ptyId, normalizedText, {
+    return this.sendTextAndEnterAfterPtyQuiet(ptyId, normalizedText, {
       allowQuietSubmit: true,
       providerId: "codex",
       echoQuietWindowMs: CODEX_WINDOWS_PASTE_BURST_SETTLE_MS,
@@ -1621,15 +1384,7 @@ export default class TerminalManager {
           this.hostPty.write(ptyId, buildBracketedPastePayload(textToSend, { providerId: "codex", terminalMode }));
           return;
         }
-        if (adapter && typeof (adapter as any).paste === "function") {
-          try {
-            (adapter as any).paste(textToSend);
-            this.logSendDiagnostic(traceId, `trigger.mode=adapter.paste.fast chars=${textToSend.length}`);
-            return;
-          } catch {}
-        }
-        this.logSendDiagnostic(traceId, `trigger.mode=host.write.fast chars=${textToSend.length}`);
-        this.hostPty.write(ptyId, textToSend);
+        this.pasteOnce(ptyId, adapter, textToSend);
       },
     });
   }
@@ -1641,18 +1396,18 @@ export default class TerminalManager {
    * - 仅监听 xterm 的 outbound 数据，只能说明“前端已把 paste 发出”，不能说明 Codex CLI 已真正消化完成；
    * - 长文本下，PowerShell / ConPTY 链路里常出现“paste 已发出但 CLI 尚未可提交”的时间差；
    * - Windows 输入后端不能仅靠粘贴边界保护换行，因此正文换行另编码为 Alt+Enter，避免丢失或提前提交；
-   * - 因此这里优先等待输入区出现 `[Pasted Content ...]` 等局部屏幕 ACK，再补 Enter；屏幕 ACK 缺失时再走超时兜底。
+   * - 因此这里优先等待输入区出现 `[Pasted Content ...]` 等局部屏幕 ACK，再补 Enter；屏幕 ACK 缺失时停止。
    *
    * @param ptyId 当前标签页绑定的 PTY id
    * @param text 已规范化的待发送文本（不含尾随换行）
    * @param adapter 当前 tab 绑定的终端适配器
    * @param terminalMode 当前终端类型
    */
-  private sendCodexWindowsTextAndEnter(ptyId: string, text: string, adapter: TerminalAdapterAPI | null, terminalMode: TerminalMode, traceId?: string | null): void {
+  private sendCodexWindowsTextAndEnter(ptyId: string, text: string, adapter: TerminalAdapterAPI | null, terminalMode: TerminalMode, traceId?: string | null): Promise<void> {
     const minWaitMs = getPasteSubmitMinWaitMs({ providerId: 'codex', terminalMode, textLength: text.length });
     const screenAckProbe = this.createSendScreenAckProbe(adapter, 'codex', text);
     const hardTimeoutMs = screenAckProbe ? Math.max(4500, minWaitMs + 2800) : Math.max(2200, minWaitMs);
-    this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
+    return this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
       allowQuietSubmit: !screenAckProbe,
       providerId: 'codex',
       echoQuietWindowMs: CODEX_WINDOWS_PASTE_BURST_SETTLE_MS,
@@ -1669,15 +1424,7 @@ export default class TerminalManager {
           this.hostPty.write(ptyId, buildBracketedPastePayload(normalizedText, { providerId: "codex", terminalMode }));
           return;
         }
-        if (adapter && typeof (adapter as any).paste === 'function') {
-          try {
-            (adapter as any).paste(normalizedText);
-            this.logSendDiagnostic(traceId, `trigger.mode=adapter.paste chars=${normalizedText.length}`);
-            return;
-          } catch {}
-        }
-        this.logSendDiagnostic(traceId, `trigger.mode=host.write chars=${normalizedText.length}`);
-        this.hostPty.write(ptyId, normalizedText);
+        this.pasteOnce(ptyId, adapter, normalizedText);
       },
     });
   }
@@ -1688,7 +1435,6 @@ export default class TerminalManager {
     ptyId: string,
     text: string,
     adapter: TerminalAdapterAPI | null,
-    submit: boolean,
     traceId?: string | null,
   ): Promise<void> {
     let token: string | undefined;
@@ -1711,6 +1457,7 @@ export default class TerminalManager {
       if (this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter)
         throw new TerminalPasteError("native-paste-terminal-changed");
       this.logSendDiagnostic(traceId, `trigger.mode=codex.native-paste chars=${text.length}`);
+      this.sending.get(ptyId)?.();
       this.hostPty.write(ptyId, sequence);
       const deadline = Date.now() + CODEX_WINDOWS_NATIVE_PASTE_TIMEOUT_MS;
       let readyAt: number | null = null;
@@ -1726,9 +1473,6 @@ export default class TerminalManager {
               throw new TerminalPasteError(released.error || "native-paste-release-failed");
             if (this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter || !readMarker())
               throw new TerminalPasteError("native-paste-input-changed");
-            if (submit)
-              this.hostPty.write(ptyId, "\r");
-            this.logSendDiagnostic(traceId, `native-paste.confirmed submit=${submit ? 1 : 0}`);
             return;
           }
         } else {
@@ -1751,7 +1495,7 @@ export default class TerminalManager {
    * 设计背景：
    * - Claude CLI 在长文本 paste 后，输入区常会先显示 `[Pasted text #... +... lines]` 占位符；
    * - 若 Enter 抢跑，CLI 可能仍停留在 paste 占位态，导致文本看似已注入但没有真正提交；
-   * - 因此这里复用 PTY 静默 + 局部屏幕 ACK + 最终超时兜底的组合策略，避免 PowerShell / ConPTY 下的时序抢跑。
+   * - 因此这里复用 PTY 静默与局部屏幕 ACK的组合策略，避免 PowerShell / ConPTY 下的时序抢跑。
    *
    * @param ptyId 当前标签页绑定的 PTY id
    * @param text 已规范化的待发送文本（不含尾随换行）
@@ -1759,11 +1503,11 @@ export default class TerminalManager {
    * @param terminalMode 当前终端类型
    * @param traceId 可选诊断 trace id
    */
-  private sendClaudeWindowsTextAndEnter(ptyId: string, text: string, adapter: TerminalAdapterAPI | null, terminalMode: TerminalMode, traceId?: string | null): void {
+  private sendClaudeWindowsTextAndEnter(ptyId: string, text: string, adapter: TerminalAdapterAPI | null, terminalMode: TerminalMode, traceId?: string | null): Promise<void> {
     const minWaitMs = getPasteSubmitMinWaitMs({ providerId: "claude", terminalMode, textLength: text.length });
     const screenAckProbe = this.createSendScreenAckProbe(adapter, "claude", text);
     const hardTimeoutMs = screenAckProbe ? Math.max(5000, minWaitMs + 3000) : Math.max(2400, minWaitMs + 400);
-    this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
+    return this.sendTextAndEnterAfterPtyQuiet(ptyId, text, {
       allowQuietSubmit: !screenAckProbe,
       providerId: "claude",
       echoQuietWindowMs: 32,
@@ -1773,17 +1517,7 @@ export default class TerminalManager {
       traceId,
       strategy: "claude-paste-quiet",
       terminalMode,
-      triggerSend: (normalizedText) => {
-        if (adapter && typeof (adapter as any).paste === "function") {
-          try {
-            (adapter as any).paste(normalizedText);
-            this.logSendDiagnostic(traceId, `trigger.mode=adapter.paste chars=${normalizedText.length}`);
-            return;
-          } catch {}
-        }
-        this.logSendDiagnostic(traceId, `trigger.mode=host.write chars=${normalizedText.length}`);
-        this.hostPty.write(ptyId, normalizedText);
-      },
+      triggerSend: value => this.pasteOnce(ptyId, adapter, value),
     });
   }
 
@@ -1811,20 +1545,6 @@ export default class TerminalManager {
     const utils = (window as any).host?.utils;
     if (!utils)
       return null;
-    if (kind === "windows") {
-      if (
-        typeof utils.writeGeminiWindowsEditorSource !== "function"
-        || typeof utils.readGeminiWindowsEditorStatus !== "function"
-      ) {
-        return null;
-      }
-      return {
-        kind,
-        writeSource: async (args) => await utils.writeGeminiWindowsEditorSource(args),
-        readStatus: async (args) => await utils.readGeminiWindowsEditorStatus(args),
-      };
-    }
-
     const normalizedDistro = String(distro || "").trim();
     if (
       !normalizedDistro
@@ -1854,10 +1574,10 @@ export default class TerminalManager {
     tabId: string,
     requestId: string,
     traceId?: string | null,
-    timeoutMs = GEMINI_WINDOWS_EDITOR_STATUS_TIMEOUT_MS,
+    timeoutMs = GEMINI_WSL_EDITOR_STATUS_TIMEOUT_MS,
   ): Promise<{ state: "done" | "error" | "timeout"; message?: string }> {
     const startedAt = Date.now();
-    const waitTimeoutMs = Math.max(GEMINI_WINDOWS_EDITOR_STATUS_POLL_MS, Number(timeoutMs) || GEMINI_WINDOWS_EDITOR_STATUS_TIMEOUT_MS);
+    const waitTimeoutMs = Math.max(GEMINI_WSL_EDITOR_STATUS_POLL_MS, Number(timeoutMs) || GEMINI_WSL_EDITOR_STATUS_TIMEOUT_MS);
     while (Date.now() - startedAt < waitTimeoutMs) {
       try {
         const res = await transport.readStatus({ tabId });
@@ -1881,7 +1601,7 @@ export default class TerminalManager {
       } catch (error: any) {
         this.logSendDiagnostic(traceId, `gemini.editor.status.read.error kind=${transport.kind} error=${String(error?.message || error)}`);
       }
-      await this.sleep(GEMINI_WINDOWS_EDITOR_STATUS_POLL_MS);
+      await this.sleep(GEMINI_WSL_EDITOR_STATUS_POLL_MS);
     }
 
     this.logSendDiagnostic(
@@ -1891,187 +1611,31 @@ export default class TerminalManager {
     return { state: "timeout" };
   }
 
-  /**
-   * 中文说明：按版本策略选择外部编辑器快捷键序列。
-   * @param shortcut 已解析的快捷键策略
-   * @returns 需要依次尝试的快捷键序列
-   */
-  private getGeminiExternalEditorShortcutSequence(shortcut?: GeminiExternalEditorShortcut | null): GeminiExternalEditorShortcut[] {
-    if (shortcut === "ctrlX") return ["ctrlX"];
-    if (shortcut === "auto") return ["ctrlG", "ctrlX"];
-    return ["ctrlG"];
-  }
-
-  /**
-   * 中文说明：向 PTY 写入指定的 Gemini 外部编辑器快捷键。
-   * @param ptyId 当前 PTY id
-   * @param transport 已绑定参数的桥接读写通道
-   * @param shortcut 快捷键类型
-   * @param traceId 诊断 trace id
-   * @returns 是否写入成功
-   */
-  private triggerGeminiExternalEditorShortcut(
-    ptyId: string,
-    transport: GeminiExternalEditorTransport,
-    shortcut: Exclude<GeminiExternalEditorShortcut, "auto">,
-    traceId?: string | null,
-  ): boolean {
+  /** 只触发一次选定的快捷键，领取状态不明时绝不改用粘贴。 */
+  private async fillGeminiEditor(transport: GeminiExternalEditorTransport, tabId: string, ptyId: string,
+    text: string, options?: TerminalSendOptions, traceId?: string | null): Promise<void> {
+    const source = options?.geminiExternalEditorShortcut;
+    const shortcut = typeof source === "function" ? await source() : source;
+    this.sending.get(ptyId)?.();
+    const deadline = this.nowMs() + GEMINI_WSL_EDITOR_STATUS_TIMEOUT_MS;
+    // 写入或回读可能在期限后才返回，计时结束只能停止等待。
+    let timer: number | undefined;
+    const expired = new Promise<never>((_, reject) => {
+      timer = window.setTimeout(() => reject(new TerminalPasteError("editor-timeout")), GEMINI_WSL_EDITOR_STATUS_TIMEOUT_MS);
+    });
     try {
-      const data = shortcut === "ctrlX" ? "\x18" : "\x07";
-      this.hostPty.write(ptyId, data);
-      this.logSendDiagnostic(traceId, `trigger.mode=host.write ${shortcut}=1 kind=${transport.kind}`);
-      return true;
-    } catch (error: any) {
-      this.logSendDiagnostic(
-        traceId,
-        `gemini.editor.${shortcut}.failed kind=${transport.kind} error=${String(error?.message || error)}`,
-      );
-      return false;
+      const result = await Promise.race([transport.writeSource({ tabId, content: text }), expired]);
+      if (this.nowMs() >= deadline) throw new TerminalPasteError("editor-timeout");
+      if (!result?.ok || !result.requestId) throw new TerminalPasteError("editor-unavailable");
+      this.sending.get(ptyId)?.();
+      this.hostPty.write(ptyId, shortcut === "ctrlX" ? "\x18" : "\x07");
+      const status = await Promise.race([this.waitForGeminiExternalEditorStatus(transport, tabId, result.requestId, traceId, deadline - this.nowMs()), expired]);
+      if (status.state !== "done") throw new TerminalPasteError("editor-" + status.state);
+      await Promise.race([this.sleep(getPasteEnterDelayMs(options?.providerId)), expired]);
+      if (this.nowMs() >= deadline) throw new TerminalPasteError("editor-timeout");
+    } finally {
+      window.clearTimeout(timer);
     }
-  }
-
-  /**
-   * 中文说明：Gemini 通过版本匹配的快捷键打开外部编辑器后发送正文。
-   * - Windows 下用于彻底绕开 PowerShell/ConPTY 的超长 paste 链路；
-   * - WSL 下仅在超长文本命中阈值时启用，用于降低超大分块 paste 的等待成本；
-   * - 失败时统一自动回退到当前的 paste 策略。
-   *
-   * @param transport 已绑定参数的桥接读写通道
-   * @param tabId 标签页 id
-   * @param ptyId 当前 PTY id
-   * @param text 待发送文本
-   * @param adapter 当前 tab 终端适配器
-   * @param options 发送上下文
-   * @param traceId 诊断 trace id
-   * @returns 是否已接管本次发送
-   */
-  private sendGeminiExternalEditorTextAndEnter(
-    transport: GeminiExternalEditorTransport,
-    tabId: string,
-    ptyId: string,
-    text: string,
-    adapter: TerminalAdapterAPI | null,
-    options?: TerminalSendOptions,
-    traceId?: string | null,
-  ): boolean {
-    void (async () => {
-      try {
-        const writeRes = await transport.writeSource({ tabId, content: text });
-        if (!writeRes || !writeRes.ok || !writeRes.requestId) {
-          this.logSendDiagnostic(
-            traceId,
-            `gemini.editor.writeSource.failed kind=${transport.kind} error=${String(writeRes?.error || "unknown")}`,
-          );
-          await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-          return;
-        }
-
-        const requestId = String(writeRes.requestId);
-        this.logSendDiagnostic(
-          traceId,
-          `gemini.editor.writeSource.ok kind=${transport.kind} requestId=${requestId} chars=${text.length}`,
-        );
-
-        let status: { state: "done" | "error" | "timeout"; message?: string } = { state: "timeout" };
-        const source = options?.geminiExternalEditorShortcut;
-        const shortcutSequence = this.getGeminiExternalEditorShortcutSequence(typeof source === "function" ? await source() : source);
-        if (this.getPtyId(tabId) !== ptyId) return;
-        for (let index = 0; index < shortcutSequence.length; index++) {
-          const shortcut = shortcutSequence[index] as Exclude<GeminiExternalEditorShortcut, "auto">;
-          if (!this.triggerGeminiExternalEditorShortcut(ptyId, transport, shortcut, traceId)) {
-            await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-            return;
-          }
-          const timeoutMs = shortcutSequence.length > 1 && index === 0
-            ? GEMINI_EXTERNAL_EDITOR_AUTO_PROBE_TIMEOUT_MS
-            : GEMINI_WINDOWS_EDITOR_STATUS_TIMEOUT_MS;
-          status = await this.waitForGeminiExternalEditorStatus(transport, tabId, requestId, traceId, timeoutMs);
-          if (status.state === "done" || status.state === "error")
-            break;
-          this.logSendDiagnostic(traceId, `gemini.editor.shortcut.timeout kind=${transport.kind} shortcut=${shortcut}`);
-        }
-        if (status.state === "error") {
-          this.logSendDiagnostic(
-            traceId,
-            `gemini.editor.helper.error kind=${transport.kind} message=${String(status.message || "")}`,
-          );
-          await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-          return;
-        }
-        if (status.state !== "done") {
-          await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-          return;
-        }
-
-        const settleMs = Math.max(16, getPasteEnterDelayMs(options?.providerId));
-        await this.sleep(settleMs);
-        try {
-          this.hostPty.write(ptyId, "\r");
-          this.logSendDiagnostic(traceId, `gemini.editor.enter kind=${transport.kind} settleMs=${settleMs}`);
-        } catch (error: any) {
-          this.logSendDiagnostic(
-            traceId,
-            `gemini.editor.enter.failed kind=${transport.kind} error=${String(error?.message || error)}`,
-          );
-        }
-      } catch (error: any) {
-        this.logSendDiagnostic(
-          traceId,
-          `gemini.editor.unhandled kind=${transport.kind} error=${String(error?.message || error)}`,
-        );
-        await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-      }
-    })();
-
-    return true;
-  }
-
-  /**
-   * 中文说明：Gemini 在 Windows/Pwsh 下使用外部编辑器桥接发送正文。
-   * @param tabId 标签页 id
-   * @param ptyId 当前 PTY id
-   * @param text 待发送文本
-   * @param adapter 当前 tab 终端适配器
-   * @param options 发送上下文
-   * @param traceId 诊断 trace id
-   * @returns 是否已接管本次发送
-   */
-  private sendGeminiWindowsTextAndEnter(
-    tabId: string,
-    ptyId: string,
-    text: string,
-    adapter: TerminalAdapterAPI | null,
-    options?: TerminalSendOptions,
-    traceId?: string | null,
-  ): boolean {
-    const transport = this.getGeminiExternalEditorTransport("windows");
-    if (!transport)
-      return false;
-    return this.sendGeminiExternalEditorTextAndEnter(transport, tabId, ptyId, text, adapter, options, traceId);
-  }
-
-  /**
-   * 中文说明：Gemini 在 WSL 超长文本场景下使用外部编辑器桥接发送正文。
-   * @param tabId 标签页 id
-   * @param ptyId 当前 PTY id
-   * @param text 待发送文本
-   * @param adapter 当前 tab 终端适配器
-   * @param options 发送上下文
-   * @param traceId 诊断 trace id
-   * @returns 是否已接管本次发送
-   */
-  private sendGeminiWslTextAndEnter(
-    tabId: string,
-    ptyId: string,
-    text: string,
-    adapter: TerminalAdapterAPI | null,
-    options?: TerminalSendOptions,
-    traceId?: string | null,
-  ): boolean {
-    const transport = this.getGeminiExternalEditorTransport("wsl", options?.distro);
-    if (!transport)
-      return false;
-    return this.sendGeminiExternalEditorTextAndEnter(transport, tabId, ptyId, text, adapter, options, traceId);
   }
 
   /**
@@ -2133,24 +1697,6 @@ export default class TerminalManager {
     const normalized = this.normalizeSendProbeText(text || "");
     const lineCount = normalized ? normalized.split("\n").length : 0;
     return lineCount > CLAUDE_LARGE_PASTE_LINE_THRESHOLD || normalized.length > CLAUDE_LARGE_PASTE_CHAR_THRESHOLD;
-  }
-
-  /**
-   * 中文说明：判断当前 Gemini 发送是否应启用 Windows 外部编辑器策略。
-   * @param providerId providerId
-   * @param terminalMode 当前标签页运行终端类型
-   * @param geminiWindowsEditorReady 当前 tab 是否已成功注入专用 `EDITOR/VISUAL`
-   * @returns 是否启用 `Ctrl+G + 外部编辑器` 发送
-   */
-  private shouldUseGeminiWindowsEditorStrategy(
-    providerId?: string | null,
-    terminalMode?: TerminalMode | null,
-    geminiWindowsEditorReady?: boolean,
-  ): boolean {
-    return isGeminiProvider(providerId)
-      && !!terminalMode
-      && isWindowsLikeTerminal(terminalMode)
-      && geminiWindowsEditorReady === true;
   }
 
   /**
@@ -2813,10 +2359,13 @@ export default class TerminalManager {
     this.inputUnsubByTab[tabId] = adapter.onData((data) => this.hostPty.write(ptyId, data));
     this.boundPtyByTab[tabId] = ptyId;
     adapter.setCodexTranscriptJump?.(undefined);
-    void this.hostPty.codexTranscriptJump?.(ptyId).then(({ ok, supported }) => {
-      if (ok && this.getPtyId(tabId) === ptyId && this.boundPtyByTab[tabId] === ptyId && this.adapters[tabId] === adapter)
+    const limit = this.hostPty.codexTranscriptJump?.(ptyId).then(({ ok, supported, maxPromptPoints }) => {
+      if (ok && this.getPtyId(tabId) === ptyId && this.boundPtyByTab[tabId] === ptyId && this.adapters[tabId] === adapter) {
         adapter.setCodexTranscriptJump?.(supported);
-    }).catch(() => {});
+        return maxPromptPoints;
+      }
+    }).catch(() => undefined);
+    if (limit) this.codexLimits.set(tabId, limit);
     // 先发出首次 resize 的 pause/resize，再通知 ready；主进程会等对应 resume 后启动原生 Codex。
     try { this.scheduleResizeSync(tabId, true); } catch {}
     try { this.notifyPtyFrontendReady(ptyId); } catch {}
@@ -2911,210 +2460,231 @@ export default class TerminalManager {
     });
   }
 
-  /**
-   * 发送一段文本到指定 tab 对应的终端：
-   * - 优先走 xterm 的 paste 通道（若可用，可触发 bracketed paste，避免应用层对逐字输入做清洗）。
-   * - Codex 在 Windows/PowerShell 下发送正文时，会统一改走显式 bracketed paste，避免正文退化成快速按键输入。
-   * - Windows Codex 超过 4096 字符时复用原生整段粘贴，完整回显确认前不返回成功。
-   * - 若 adapter 不存在或 paste 不可用，则回退为直接写入 PTY。
-   * - `sendText()` 仅负责“写入正文”，不会走 Gemini 外部编辑器提交链路；该链路只在 `sendTextAndEnter()` 中启用。
-   */
+  /** 只记录当前终端是否已提交，避免首条消息被重复放回输入框。 */
+  hasSubmitted(tabId: string): boolean {
+    const id = this.getPtyId(tabId);
+    return !!id && this.submittedPtyByTab.get(tabId) === id;
+  }
+
+  /** 只填草稿也要等最后一块写完。 */
   async sendText(tabId: string, text: string, options?: TerminalSendOptions): Promise<void> {
-    const adapter = this.adapters[tabId];
+    if (!await this.sendTerminalText(tabId, text, false, options)) throw new TerminalPasteError("terminal-unavailable");
+  }
+
+  /** 成功只表示提交键已发出，不能据此认定引擎已处理。 */
+  async sendTextAndEnter(tabId: string, raw: string, options?: TerminalSendOptions): Promise<boolean> {
+    return this.sendTerminalText(tabId, raw, true, options);
+  }
+
+  /** 所有入口共用终端占用、输入抢占和唯一的正文提交点。 */
+  private async sendTerminalText(tabId: string, raw: string, submit: boolean, options?: TerminalSendOptions): Promise<boolean> {
+    const text = submit ? stripTrailingNewlines(raw) : raw;
     const ptyId = this.getPtyId(tabId);
-    const traceId = this.shouldTraceSendDiagnostics(options?.providerId) ? this.nextSendTraceId(options?.providerId) : null;
-    if (this.shouldUseCodexWindowsSubmitStrategy(options?.providerId, options?.terminalMode) && text.length > CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD) {
-      if (!ptyId)
-        throw new TerminalPasteError("terminal-unavailable");
-      await this.sendCodexWindowsNativePaste(tabId, ptyId, text, adapter, false, traceId);
-      return;
-    }
-    if (ptyId && isGrokProvider(options?.providerId)) {
-      await this.sendGrokAttachments(ptyId, adapter, options?.attachmentPaths, traceId);
-      if (!String(text ?? "")) return;
-    }
-    if (ptyId && isGeminiLikeProvider(options?.providerId)) {
-      const chunkPlan = this.createGeminiPasteChunkPlan(String(text ?? ""));
-      if (chunkPlan.chunks.length > 1) {
-        const streamWriter = this.createGeminiStreamedPasteWriter(ptyId, traceId);
-        this.dispatchGeminiPasteChunks(chunkPlan.chunks, adapter, (chunk) => {
-          streamWriter.sendChunk(chunk);
-        }, traceId, () => {
-          streamWriter.finish();
-        });
-        return;
-      }
-      this.dispatchGeminiPasteChunks(chunkPlan.chunks, adapter, (chunk) => {
-        if (adapter && typeof (adapter as any).paste === 'function') {
-          try {
-            (adapter as any).paste(chunk);
-            this.logSendDiagnostic(traceId, `trigger.mode=adapter.paste chars=${chunk.length}`);
-            return;
-          } catch {}
+    if (!ptyId || this.sending.has(ptyId)) return false;
+    const adapter = this.adapters[tabId];
+    const interruption = new AbortController();
+    const stop = adapter?.onData ? this.watchTerminalInput(tabId, () => {
+      if (!this.pasting.has(ptyId)) interruption.abort();
+    }) : undefined;
+    // 中途换绑、用户接手或标签归属变化后，禁止继续输入。
+    const check = () => {
+      if (interruption.signal.aborted || this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter || options?.valid?.() === false)
+        throw new TerminalPasteError("terminal-changed");
+    };
+    // 只有本轮填写通过核对才能走到这里。
+    const finish = (edited = false) => {
+      check();
+      if (submit) {
+        const at = Date.now();
+        this.hostPty.write(ptyId, "\r");
+        options?.onSubmitted?.(at);
+        // 只填、粘贴超时和中途接管都不解除空闲限制。成功后仍保留粘贴通道选择。
+        const recovery = this.editorRecovery.get(ptyId);
+        if (recovery && text) {
+          if (edited || !recovery.pasteScope) this.editorRecovery.delete(ptyId);
+          else recovery.pending = false;
         }
-        this.logSendDiagnostic(traceId, `trigger.mode=host.write chars=${chunk.length}`);
-        writeBracketedPaste((data) => this.hostPty.write(ptyId, data), chunk);
-      }, traceId);
-      return;
-    }
-    if (ptyId && this.shouldForceCodexWindowsBracketedPaste(options?.providerId, options?.terminalMode, text)) {
-      const normalizedText = String(text ?? "");
-      this.logSendDiagnostic(traceId, `trigger.mode=host.bracketed chars=${normalizedText.length}`);
-      this.hostPty.write(ptyId, buildBracketedPastePayload(normalizedText, options));
-      return;
-    }
-    if (adapter && typeof (adapter as any).paste === 'function') {
-      try { (adapter as any).paste(String(text ?? "")); return; } catch { /* 回退 */ }
-    }
-    if (ptyId) {
-      try { this.hostPty.write(ptyId, String(text ?? "")); } catch {}
+        if (!options?.scheduled) this.submittedPtyByTab.set(tabId, ptyId);
+      }
+      return true;
+    };
+    this.sending.set(ptyId, check);
+    try {
+      check();
+      const provider = options?.providerId;
+      const mode = options?.terminalMode;
+      const traceId = this.shouldTraceSendDiagnostics(provider) ? this.nextSendTraceId(provider) : null;
+      const draft = this.hostPty.draft;
+      const windows = mode && isWindowsLikeTerminal(mode);
+      const attachments = !!(options?.hasInputBlocks || options?.attachmentPaths?.length);
+      // 原生终端发起的任务没有应用计时器。Claude 普通补充必须同时看到主任务工作状态和当前工作画面。
+      const activePrompt = (lines: string[]) => options?.duringTurn
+        || (provider === "claude" && !options?.initial && !options?.scheduled && !options?.requireEmptyPrompt
+          && this.readTerminalProgramStatus(tabId)?.state === "working" && readClaudeTurnPhase(lines.join("\n")) === "working")
+        || (provider === "gemini" && !options?.initial
+        && (!options?.requireEmptyPrompt || options.scheduled) && lines.some((line, i) =>
+          /Thinking\.\.\. \(esc to cancel, \d+s\)/.test(line) && /^\s*─{5,}\s*$/.test(lines[i + 1])
+          && /^\s*Shift\+Tab to /.test(lines[i + 2]) && /^\s*[▄▀]{5,}\s*$/.test(lines[i + 3])
+          && /^\s*>\s+Type your message or @path\/to\/file\s*$/.test(lines[i + 4])));
+      if (submit && provider === "codex" && text.length > 1_048_576 && this.boundPtyByTab[tabId] === ptyId) {
+        const max = await this.codexLimits.get(tabId);
+        check();
+        if (max) {
+          // 按实际提交正文逐个数码点，避免把代理对算两遍或为百万字符分配数组。
+          let count = 0;
+          for (const _ of text.trimEnd()) if (++count > max) throw new TerminalPasteError("codex-limit");
+        }
+      }
+      // 原生图片在先时无法再次导出，长多行可能被拆成多个粘贴块，末行匹配也不能证明完整。
+      if (windows && provider === "grok" && options?.attachmentPaths?.length && /[\r\n]/.test(text) && text.length > 1000)
+        throw new TerminalPasteError("grok-picture");
+      const planned = windows ? planWindowsDraft(provider, raw) : raw;
+      const useEditor = wantsEditor(provider, raw, attachments);
+      // 回退、预约和联动共用空框核对。仅首次恢复时要求引擎空闲。
+      const requirePrompt = (agent: BuiltInAgentProviderId, pasteOnly = false) => {
+        check();
+        const screen = this.readTerminalCursorTextSnapshot(tabId, { physicalLines: true, linesBefore: 32, linesAfter: agent === "claude" ? 160 : 24 });
+        const scope = [ptyId, agent, mode, screen?.bufferType].join(":");
+        if (pasteOnly && !this.editorRecovery.get(ptyId)?.pasteScope)
+          this.editorRecovery.set(ptyId, { pending: true, pasteScope: scope });
+        if (!screen || this.hasPendingTerminalOutput(tabId) || this.isPtyResizeReplayWindowActive(tabId)) throw new TerminalPasteError("occupied");
+        const active = activePrompt(screen.lines);
+        if (!agentPromptReady(screen, agent, active)) throw new TerminalPasteError("occupied");
+        if (this.editorRecovery.get(ptyId)?.pending && (active || this.readTerminalProgramStatus(tabId)?.state === "working"))
+          throw new TerminalPasteError("editor-busy");
+        return { screen, scope };
+      };
+      // 旧操作可能留下长草稿，下一条即使很短也要复查同一终端。
+      if (draft && windows && (useEditor || this.editorRecovery.has(ptyId)) && isBuiltInAgentProviderId(provider)) {
+        const source = options?.geminiExternalEditorShortcut;
+        const needShortcut = provider === "gemini" && (!source || source === "auto");
+        const capability = await draft(ptyId, { op: "capability", needShortcut });
+        check();
+        if (!capability.ok && (capability.error !== "unavailable" || this.editorRecovery.has(ptyId))) throw new TerminalPasteError("editor-busy");
+        const shortcut = !capability.ok || capability.pasteOnly ? undefined : provider !== "gemini" ? "ctrlG"
+          : typeof source === "function" ? await source() : capability.shortcut ?? source;
+        // 查询能力和快捷键时可能发生重绘。无助手的粘贴也要等解析完成后再核对空框。
+        if (!await this.waitForPromptOutput(tabId)) throw new TerminalPasteError("occupied");
+        if (!capability.ok) requirePrompt(provider);
+        else {
+          // 核对真实输入框，菜单、用户草稿、重绘和缩放期间均不得启动。
+          const current = () => {
+            check();
+            const state = this.readTerminalProgramStatus(tabId)?.state;
+            if (state === "blocked" || state === "error" || this.isPtyResizeReplayWindowActive(tabId))
+              throw new TerminalPasteError("editor-busy");
+          };
+          current();
+          const { screen, scope } = requirePrompt(provider, capability.pasteOnly);
+          const legacy = provider === "gemini" && isLegacyGeminiPrompt(screen);
+          if (useEditor && !legacy && (shortcut === "ctrlG" || shortcut === "ctrlX") && this.editorRecovery.get(ptyId)?.pasteScope !== scope) {
+            try {
+              // Grok 仅全屏使用面板。每次按键后等待当前屏幕完成解析。
+              const panel = provider === "grok" && screen.bufferType === "alternate" ? () => {
+                if (this.hasPendingTerminalOutput(tabId)) return;
+                const view = this.readTerminalCursorTextSnapshot(tabId, { physicalLines: true, linesBefore: 160, linesAfter: 160 });
+                if (view?.bufferType !== "alternate") throw new TerminalPasteError("terminal-changed");
+                return view.lines;
+              } : undefined;
+              const match = await fillPrompt({ id: ptyId, provider, draft, panel, signal: interruption.signal, check: current,
+                write: key => this.hostPty.write(ptyId, key), subscribe: cb => this.hostPty.onData(ptyId, cb) }, planned,
+                shortcut === "ctrlX" ? "\x18" : "\x07");
+              current();
+              if (match !== "paste") {
+                this.logSendDiagnostic(traceId, "draft=" + (planned === raw ? match : "formatted"));
+                return finish(true);
+              }
+            } catch (error) {
+              const fallback = error instanceof TerminalPasteError && ["editor-timeout", "editor-unavailable", "unsafe"].includes(error.message);
+              this.editorRecovery.set(ptyId, { pending: true, pasteScope: fallback ? scope : undefined });
+              throw error;
+            }
+            // 本次启动失败前未发键，只记住粘贴通道，保留旧操作可能留下的空闲限制。
+            this.editorRecovery.set(ptyId, { pending: this.editorRecovery.get(ptyId)?.pending ?? false, pasteScope: scope });
+            if (!await this.waitForPromptOutput(tabId)) throw new TerminalPasteError("occupied");
+            current();
+            requirePrompt(provider);
+          }
+        }
+      }
+      if (options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider)) requirePrompt(provider);
+      if (windows && provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(raw))
+        throw new TerminalPasteError("agy-paste");
+      if (isGrokProvider(provider)) {
+        await this.sendGrokAttachments(ptyId, adapter, options?.attachmentPaths, traceId);
+        check();
+      }
+      const codex = this.shouldUseCodexWindowsSubmitStrategy(provider, mode);
+      if (text && codex && text.length > CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD) {
+        await this.sendCodexWindowsNativePaste(tabId, ptyId, text, adapter, traceId);
+      } else if (text && !submit) {
+        if (isGeminiLikeProvider(provider)) await this.pasteGeminiChunks(ptyId, this.createGeminiPasteChunkPlan(text, options).chunks, adapter, mode);
+        else if (this.shouldForceCodexWindowsBracketedPaste(provider, mode, text)) this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
+        else if (text) this.pasteOnce(ptyId, adapter, text);
+      } else if (text && isGeminiLikeProvider(provider)) {
+        const transport = this.shouldUseGeminiWslEditorStrategy(provider, mode, options?.geminiWslEditorReady, text)
+            ? this.getGeminiExternalEditorTransport("wsl", options?.distro) : null;
+        if (transport) await this.fillGeminiEditor(transport, tabId, ptyId, text, options, traceId);
+        else {
+          try { await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId); }
+          catch (error) {
+            if (provider === "grok" && options?.attachmentPaths?.length && error instanceof TerminalPasteError && error.message === "paste-timeout")
+              throw new TerminalPasteError("grok-picture");
+            throw error;
+          }
+        }
+      } else if (this.shouldUseClaudeWindowsSubmitStrategy(provider, mode, text)) {
+        await this.sendClaudeWindowsTextAndEnter(ptyId, text, adapter, mode!, traceId);
+      } else if (this.shouldUseCodexWindowsQuietSubmitStrategy(provider, mode, text)) {
+        await this.sendCodexWindowsTextAndEnter(ptyId, text, adapter, mode!, traceId);
+      } else if (codex) {
+        await this.sendCodexWindowsFastTextAndEnter(ptyId, text, adapter, mode!, traceId);
+      } else if (text) {
+        if (adapter?.paste) await this.waitForOutboundPaste(ptyId, adapter, text);
+        else this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
+      }
+      return finish();
+    } finally {
+      this.sending.delete(ptyId);
+      stop?.();
     }
   }
 
-  /**
-   * 发送文本，并在“粘贴完成”后可靠触发回车。
-   *
-   * 设计目标：
-   * - 优先通过 `adapter.paste()` 走终端粘贴通道，避免 bracketed paste 模式下内嵌的 `CR` 被应用层吞掉。
-   * - 仅在“文本已被目标 CLI 正常接收”的合适时机发送真正的 `'\r'`(Enter)，保证应用正确解析。
-   * - 原生大文本粘贴失败会明确抛错，交由输入框保留草稿；其它策略继续沿用原有兜底。
-   * - Gemini：使用“xterm paste + 局部屏幕 ACK/超时兜底 + 延迟回车”策略，避开 40ms paste 防误触窗口。
-   * - Codex + Windows/PowerShell：正文统一使用显式 bracketed paste，短文本保持快速提交，长文本继续等待屏幕 ACK；Claude 仍使用原有静默等待策略。
-   *
-   * @param tabId 目标标签页标识，用于定位对应 PTY 与终端适配器
-   * @param raw 待发送的原始文本；方法内部会规范化并去除尾随换行
-   * @param options 可选发送上下文（providerId/terminalMode）
-   * @returns 是否已安排发送；终端不存在时返回 false，不代表命令已执行完成。
-   */
-  async sendTextAndEnter(tabId: string, raw: string, options?: TerminalSendOptions): Promise<boolean> {
-    const ptyId = this.getPtyId(tabId);
-    if (!ptyId) return false;
-    const adapter = this.adapters[tabId];
-    const text = stripTrailingNewlines(String(raw ?? ""));
-    const BRACKET_END = '\x1b[201~';
-    const traceId = this.shouldTraceSendDiagnostics(options?.providerId) ? this.nextSendTraceId(options?.providerId) : null;
-    if (this.shouldUseCodexWindowsSubmitStrategy(options?.providerId, options?.terminalMode) && text.length > CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD) {
-      await this.sendCodexWindowsNativePaste(tabId, ptyId, text, adapter, true, traceId);
-      return true;
-    }
-    if (isGrokProvider(options?.providerId)) {
-      const attachmentCount = await this.sendGrokAttachments(ptyId, adapter, options?.attachmentPaths, traceId);
-      if (!text && attachmentCount > 0) {
-        try { this.hostPty.write(ptyId, "\r"); } catch {}
-        return true;
-      }
-    }
-    const selectedStrategy = this.shouldUseGeminiWindowsEditorStrategy(options?.providerId, options?.terminalMode, options?.geminiWindowsEditorReady)
-      ? "gemini-windows-editor"
-      : this.shouldUseGeminiWslEditorStrategy(options?.providerId, options?.terminalMode, options?.geminiWslEditorReady, text)
-      ? "gemini-wsl-editor"
-      : isGeminiLikeProvider(options?.providerId)
-      ? "gemini-paste-quiet"
-      : this.shouldUseClaudeWindowsSubmitStrategy(options?.providerId, options?.terminalMode, text)
-        ? "claude-paste-quiet"
-      : this.shouldUseCodexWindowsQuietSubmitStrategy(options?.providerId, options?.terminalMode, text)
-        ? "codex-paste-quiet"
-      : this.shouldUseCodexWindowsSubmitStrategy(options?.providerId, options?.terminalMode)
-        ? "codex-fast-submit"
-        : "default-outbound";
+  /** xterm 会把自身同步发出的粘贴也报告为用户输入。 */
+  private pasteOnce(ptyId: string, adapter: TerminalAdapterAPI | null, text: string): void {
+    this.sending.get(ptyId)?.();
+    if (!adapter?.paste) return this.hostPty.write(ptyId, buildBracketedPastePayload(text));
+    this.pasting.add(ptyId);
+    try { adapter.paste(text); } finally { this.pasting.delete(ptyId); }
+  }
 
-    this.logSendDiagnostic(
-      traceId,
-      `select tab=${tabId} pty=${ptyId} provider=${String(options?.providerId || "")} terminal=${String(options?.terminalMode || "")} chars=${text.length} strategy=${selectedStrategy}`
-    );
-
-    if (this.shouldUseGeminiWindowsEditorStrategy(options?.providerId, options?.terminalMode, options?.geminiWindowsEditorReady)) {
-      if (this.sendGeminiWindowsTextAndEnter(tabId, ptyId, text, adapter, options, traceId))
-        return true;
-    }
-    if (this.shouldUseGeminiWslEditorStrategy(options?.providerId, options?.terminalMode, options?.geminiWslEditorReady, text)) {
-      if (this.sendGeminiWslTextAndEnter(tabId, ptyId, text, adapter, options, traceId))
-        return true;
-    }
-    if (isGeminiLikeProvider(options?.providerId)) {
-      await this.sendGeminiTextAndEnter(ptyId, text, adapter, options, traceId);
-      return true;
-    }
-    if (this.shouldUseClaudeWindowsSubmitStrategy(options?.providerId, options?.terminalMode, text)) {
-      this.sendClaudeWindowsTextAndEnter(ptyId, text, adapter, options!.terminalMode!, traceId);
-      return true;
-    }
-    if (this.shouldUseCodexWindowsQuietSubmitStrategy(options?.providerId, options?.terminalMode, text)) {
-      this.sendCodexWindowsTextAndEnter(ptyId, text, adapter, options!.terminalMode!, traceId);
-      return true;
-    }
-    if (this.shouldUseCodexWindowsSubmitStrategy(options?.providerId, options?.terminalMode)) {
-      this.sendCodexWindowsFastTextAndEnter(ptyId, text, adapter, options!.terminalMode!, traceId);
-      return true;
-    }
-
-    const sendEnter = () => {
-      try {
-        this.hostPty.write(ptyId, '\r');
-      } catch {}
-    };
-
-    // 无 adapter 或不支持 paste：直接写入并回车
-    if (!adapter || typeof (adapter as any).paste !== 'function') {
-      try { this.hostPty.write(ptyId, text); } catch {}
-      sendEnter();
-      return true;
-    }
-
-    // 默认路径：监听 xterm -> PTY 的 outbound 数据；检测到 paste 结束或短暂静默后补回车。
-    let buffer = '';
-    let idleTimer: number | undefined;
-    let hardTimer: number | undefined;
-    const clearTimers = () => {
-      if (idleTimer) {
-        try { window.clearTimeout(idleTimer); } catch {}
-        idleTimer = undefined;
-      }
-      if (hardTimer) {
-        try { window.clearTimeout(hardTimer); } catch {}
-        hardTimer = undefined;
-      }
-    };
-    const scheduleIdle = () => {
-      if (idleTimer) {
-        try { window.clearTimeout(idleTimer); } catch {}
-      }
-      idleTimer = window.setTimeout(() => {
-        try { unsub?.(); } catch {}
-        clearTimers();
-        sendEnter();
-      }, 24);
-    };
-    const onOutbound = (chunk: string) => {
-      try {
-        buffer = (buffer + chunk).slice(-32);
-        if (buffer.includes(BRACKET_END)) {
-          try { unsub?.(); } catch {}
-          clearTimers();
-          sendEnter();
-          return;
-        }
-        scheduleIdle();
-      } catch {}
-    };
-    const unsub = adapter.onData(onOutbound);
-
+  /** 先订阅再粘贴，等粘贴调用正常返回。超时只能结束等待。 */
+  private async waitForOutboundPaste(ptyId: string, adapter: TerminalAdapterAPI, text: string): Promise<void> {
+    let idle: number | undefined;
+    let limit: number | undefined;
+    let stop: (() => void) | undefined;
     try {
-      (adapter as any).paste(text);
-    } catch {
-      try { unsub?.(); } catch {}
-      clearTimers();
-      try { this.hostPty.write(ptyId, text); } catch {}
-      sendEnter();
-      return true;
+      const complete = new Promise<void>((resolve, reject) => {
+        let tail = "";
+        let bracketed = false;
+        stop = adapter.onData(chunk => {
+          if (!chunk) return;
+          window.clearTimeout(idle);
+          const data = tail + chunk;
+          bracketed ||= data.includes(BRACKETED_PASTE_START);
+          tail = data.slice(-6);
+          if (data.endsWith(BRACKETED_PASTE_END)) resolve();
+          else if (!bracketed) idle = window.setTimeout(resolve, 24);
+        });
+        limit = window.setTimeout(() => reject(new TerminalPasteError("paste-timeout")), 800);
+      });
+      this.pasteOnce(ptyId, adapter, text);
+      await complete;
+    } finally {
+      stop?.();
+      window.clearTimeout(idle);
+      window.clearTimeout(limit);
     }
-
-    hardTimer = window.setTimeout(() => {
-      try { unsub?.(); } catch {}
-      clearTimers();
-      sendEnter();
-    }, 800);
-    return true;
   }
 
   /** 只认已经接通输入和输出的会话；空面板不算绑定。 */
@@ -3278,6 +2848,10 @@ export default class TerminalManager {
    * 销毁某个 tab 的持久化资源；如果 alsoClosePty 为 true，则同时请求关闭关联的 PTY
    */
   disposeTab(tabId: string, alsoClosePty = true): void {
+    this.submittedPtyByTab.delete(tabId);
+    this.codexLimits.delete(tabId);
+    const target = this.getPtyId(tabId);
+    if (target) this.editorRecovery.delete(target);
     if (this.lastFocusedTabId === tabId) {
       this.lastFocusedTabId = null;
     }

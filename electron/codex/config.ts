@@ -901,7 +901,7 @@ async function probeCodexCliHookSupport(target: CodexConfigTarget): Promise<Code
 export async function probeCodexTranscriptJump(
   startupCmd: string,
   target: { terminal: string; distro?: string; cwd?: string; env: NodeJS.ProcessEnv },
-): Promise<boolean | undefined> {
+): Promise<{ supported: boolean; maxPromptPoints?: number } | undefined> {
   const { command, args, assumed } = resolveCodexVersionCommand(startupCmd);
   if (assumed || /^[A-Za-z_]\w*=/.test(startupCmd.trim())) return undefined;
   try {
@@ -924,7 +924,11 @@ export async function probeCodexTranscriptJump(
       output = await execFileText(command, args, target);
     }
     const version = parseCodexCliVersion(output);
-    return version ? compareSemverCore(version, "0.156.0") >= 0 : undefined;
+    if (!version) return undefined;
+    // 只采用同一启动命令已验证的正式版边界，未知、自定义和预发布版本不继承。
+    const measured = target.terminal === "wsl" ? version === "0.177.3"
+      : ["0.162.1", "0.170.0", "0.174.0", "0.175.0", "0.177.1", "0.177.3", "0.177.4", "0.179.0"].includes(version);
+    return { supported: compareSemverCore(version, "0.156.0") >= 0, ...(measured ? { maxPromptPoints: 1_048_576 } : {}) };
   } catch {
     return undefined;
   }

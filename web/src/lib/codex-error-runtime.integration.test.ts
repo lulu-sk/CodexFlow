@@ -12,15 +12,17 @@ import * as classifier from "./codex-cli-error-classifier";
 import * as replay from "./codex-error-replay-guard";
 import * as settings from "./codex-error-handling-settings";
 import * as completion from "./codex-turn-completion";
-import { inspectClaudeProgramStatus, inspectClaudeTurnState } from "./claude-turn-state";
+import { inspectClaudeProgramStatus, inspectClaudeTurnState, readClaudeHookRejection } from "./claude-turn-state";
 import { parseTerminalProgramStatus, type TerminalProgramStatus } from "./terminal-program-status";
 import { codexInput, geminiInput, controlAttentionKind } from "./ai-control-input";
 import { resolveAgentCompletionTab } from "./agent-completion-routing";
+import { SessionOwnership } from "../../../electron/sessionOwnership";
 import { codexIdleEvent, codexPrior, taskStep } from "../../../electron/trayState";
 import { isTabOwnedByWindow } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
 import { bindHistorySessionIdToTabs, findBestHistorySessionForTab } from "../features/history/session-binding";
-import { isCmdTerminal } from "./shell";
+import { isBuiltInAgentProviderId } from "./providers/ids";
+import { isCmdTerminal, isWindowsLikeTerminal } from "./shell";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 import { buildProviderStartupCmdWithInitialPrompt, compileWorktreePromptText, isAgentAttentionMessage, isAgentCompletionMessage, normalizeCompletionPreview, shouldDelayOscCompletionForExternalFallback, shouldDedupeRepeatedExternalCompletion, shouldDedupeCrossSourceCompletion } from "../app/app-shared";
 import { oscBufferDefaults, trimOscBuffer } from "./oscNotificationBuffer";
@@ -51,7 +53,7 @@ const RUNTIME_NAMES = new Set([
   "armPendingOscCompletion", "clearPendingOscCompletion",
   "handleAgentAttention",
   "processPtyNotificationChunk", "processCodexProgramStatus", "captureControlInput",
-  "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer", "handleAgentEscape",
+  "checkClaudeTurnState", "processClaudePtyActivity", "cancelAgentTurnTimer", "handleAgentEscape", "onKeyDownCapture", "prepareClaudeTurn",
 ]);
 
 /** 从实际应用抽取报错闭包，替换宿主边界，不在测试中重写状态机。 */
@@ -88,7 +90,7 @@ function readRuntimeSource(): string {
 const runtimeSource = readRuntimeSource();
 
 describe("外部开始钩子实际调用链", () => {
-  it.each(["pwsh", "cmd"])("%s 工作树首轮按实际传给引擎的截图路径和正文登记，空白启动不登记", async (terminal) => {
+  it.each(["pwsh", "cmd"])("%s 启动首条参数本身不能证明引擎工作中", async (terminal) => {
     const ctx = createRuntime();
     delete ctx.timers.current.tab;
     const turn = vi.fn(async () => true);
@@ -99,8 +101,19 @@ describe("外部开始钩子实际调用链", () => {
     const promptSource = { chips: [{ winPath: "screen.png", fileName: "screen.png" }], draft: "检查截图" };
     expect(await ctx.runtime.startProviderInstanceInProject({ ...args, promptSource })).toMatchObject({ ok: true });
     const prompt = "`screen.png`" + (terminal === "cmd" ? "  " : "\n\n") + "检查截图";
-    expect(turn).toHaveBeenCalledWith("pty", "start", ctx.timers.current.tab.startedAt, prompt, undefined);
+    expect(turn).toHaveBeenCalledWith("pty", "prepare", expect.any(Number), prompt);
     expect(turn).toHaveBeenCalledTimes(1);
+    expect(ctx.timers.current.tab).toBeUndefined();
+  });
+
+  it.each(["codex", "gemini", "claude", "grok", "antigravity"])("Windows %s 首条长文只交给就绪后的发送入口", async providerId => {
+    const ctx = createRuntime();
+    const prompt = "示例\n" + "文".repeat(997);
+    const result = await ctx.runtime.startProviderInstanceInProject({ project: { id: "project" }, providerId, prompt, envOverride: { terminal: "pwsh", distro: "" } });
+    expect(result).toMatchObject({ ok: true });
+    expect(ctx.bindings.openProviderConsoleInProject).toHaveBeenCalledWith(expect.objectContaining({ startupCmd: "codex" }));
+    expect(ctx.bindings.deliverControl).toHaveBeenCalledOnce();
+    expect(ctx.bindings.deliverControl).toHaveBeenCalledWith("pty", expect.objectContaining({ text: prompt, tabId: "tab" }), expect.any(Function), true);
   });
 
   it("只在主会话明确等待提问且菜单稳定时发送题面，恢复时撤销旧题", async () => {
@@ -897,12 +910,225 @@ describe("外部开始钩子实际调用链", () => {
   });
 });
 
+describe("同一终端切换会话的主进程和页面联动", () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
+  afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each(["codex", "gemini", "grok", "antigravity", "claude", "claude-local", "claude-enter"])("%s 第二轮换号仍只计时、完成和通知一次", async mode => {
+    const providerId = mode.startsWith("claude") ? "claude" : mode;
+    const ctx = createRuntime(providerId);
+    delete ctx.timers.current.tab;
+    ctx.tabs.current.project[0].historySessionId = "";
+    ctx.setScreen("");
+    const bindings: string[] = [];
+    const starts: number[] = [];
+    const ledger = new SessionOwnership((_owner, message) => {
+      if (message.binding) bindings.push(message.binding);
+      ctx.runtime.handleExternalAgentCompletion(message);
+    }, () => {
+      // 原生事件直接开始的轮次不再通过页面回报 start，在主进程核对真实起点。
+      const task = ledger.tasks()[0];
+      if (task?.running) starts.push(task.turn);
+    });
+    const cwd = "/workspace/work";
+    ledger.open("pty", "tab", providerId, [cwd], 1);
+    const turn = vi.fn(async (id: string, action: string, at: number, value?: string, name?: string) =>
+      ledger.action(1, id, action, at, value, name));
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    for (const threadId of ["first", "second"]) {
+      const enter = mode === "claude-enter" && threadId === "second";
+      const direct = enter || (mode === "claude-local" && threadId === "second");
+      if (direct) {
+        ledger.action(1, "pty", "prepare", Date.now(), "/model opus");
+        ctx.runtime.prepareClaudeTurn("tab", "/model opus", Date.now());
+        ctx.runtime.processClaudePtyActivity("pty", "Set model");
+        await vi.advanceTimersByTimeAsync(enter ? 5000 : 600_000);
+        ctx.runtime.checkClaudeTurnState();
+      }
+      const text = "问题 " + threadId;
+      const submittedAt = Date.now();
+      if (enter) {
+        // 本地命令后很快直接回车，工作状态还可能早于提交钩子。
+        const screen = { text, lines: ["❯ " + text], cursorAbsY: 0, startAbsY: 0 };
+        ctx.readScreen.mockReturnValueOnce(screen);
+        ctx.runtime.onKeyDownCapture({ key: "Enter" });
+        expect(turn).toHaveBeenCalledWith("pty", "prepare", submittedAt, text);
+        ctx.setProgramStatus("working");
+        ctx.runtime.processClaudePtyActivity("pty", "开始");
+        ctx.runtime.checkClaudeTurnState();
+      } else expect(ledger.action(1, "pty", "prepare", submittedAt, text)).toBe(true);
+      if (providerId === "claude" && !direct) ctx.runtime.prepareClaudeTurn("tab", text, submittedAt);
+      await vi.advanceTimersByTimeAsync(300);
+      const start = Date.now();
+      const event = { tabId: "tab", providerId, cwd, threadId };
+      ledger.notify({ ...event, notificationKind: "started", timestamp: new Date().toISOString() });
+      if (providerId === "claude" && !enter) {
+        ctx.setProgramStatus("working");
+        ctx.runtime.processClaudePtyActivity("pty", "开始");
+        ctx.runtime.checkClaudeTurnState();
+      }
+      const startedAt = providerId === "claude" && (!direct || enter) ? submittedAt : start;
+      expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt });
+      await vi.advanceTimersByTimeAsync(700);
+      await ledger.observe([{ providerId, resumeId: threadId, dirKey: cwd, filePath: "/history/" + threadId, date: Date.now() }],
+        async () => ({ at: start + 5, text }));
+      ledger.notify({ ...event, timestamp: new Date().toISOString(), preview: "回复 " + threadId });
+      if (providerId === "claude") {
+        ctx.setProgramStatus("done", "回复 " + threadId);
+        ctx.runtime.processClaudePtyActivity("pty", "完成");
+        await vi.advanceTimersByTimeAsync(2500);
+        ctx.runtime.checkClaudeTurnState();
+      }
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ctx.timers.current.tab).toMatchObject({ status: "done", startedAt });
+      expect(ctx.notify).toHaveBeenCalledOnce();
+      expect(starts.splice(0)).toEqual([startedAt]);
+      expect(turn.mock.calls.filter(([, action]) => action === "finish").map(([, , at]) => at)).toEqual([startedAt]);
+      expect(ledger.tasks()[0].running).toBe(false);
+      expect(ctx.sessions.current.tab).toBe(threadId);
+      expect(ctx.tabs.current.project[0].historySessionId).toBe(threadId);
+      ctx.notify.mockClear();
+      turn.mockClear();
+    }
+    expect(bindings).toEqual(["first", "second"]);
+  });
+});
+
 describe("Claude 完成与 goal 续跑实际调用链", () => {
   const idle = "任务完成。\n────────────────\n❯ \n────────────────\n⏵⏵ bypass permissions on (shift+tab to cycle) · ← for agents";
   const busy = `${idle} · esc to interrupt`;
 
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(new Date("2026-01-01T00:00:00Z")); });
   afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+  it.each(["常规", "两次轮询间完成", "工作时始终有待解析输出", "工作早于提交记录", "提交钩子迟到", "停止钩子先到"])("Claude %s 仍从提交起算且只完成一次", async mode => {
+    const ctx = createRuntime("claude");
+    ctx.setScreen("");
+    ctx.setProgramStatus("done", "上一轮");
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab.status).toBe("done");
+    await vi.advanceTimersByTimeAsync(20_000);
+    ctx.notify.mockClear();
+    ctx.autoCommit.mockClear();
+    const turn = vi.fn(async (_pty: string, _event: string, _at: number) => true);
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    if (mode === "工作早于提交记录") {
+      ctx.setProgramStatus("working");
+      ctx.runtime.processClaudePtyActivity("pty", "开始");
+      await vi.advanceTimersByTimeAsync(60);
+    }
+    const submittedAt = Date.now();
+    ctx.claudeProbes.current.tab = { submittedAt };
+    await vi.advanceTimersByTimeAsync(50);
+    if (mode !== "工作早于提交记录") {
+      ctx.setProgramStatus("working");
+      ctx.runtime.processClaudePtyActivity("pty", "开始");
+    }
+    if (mode === "提交钩子迟到") {
+      await vi.advanceTimersByTimeAsync(80);
+      ctx.runtime.handleExternalAgentCompletion({ providerId: "claude", tabId: "tab", ptyId: "pty", notificationKind: "started", timestamp: new Date().toISOString() });
+    }
+    ctx.setPendingOutput(mode === "工作时始终有待解析输出");
+    if (mode === "两次轮询间完成" || mode === "停止钩子先到") await vi.advanceTimersByTimeAsync(800);
+    else for (let i = 0; i < 4; i++) {
+      await vi.advanceTimersByTimeAsync(1000);
+      ctx.runtime.checkClaudeTurnState();
+    }
+    if (mode === "工作早于提交记录" || mode === "提交钩子迟到") expect(ctx.timers.current.tab.status).toBe("working");
+    ctx.setPendingOutput(false);
+    ctx.setProgramStatus("done", "本轮回复");
+    ctx.runtime.processClaudePtyActivity("pty", "完成");
+    if (mode === "停止钩子先到") await ctx.runtime.handleAgentCompletion("tab", "本轮回复", "external");
+    await vi.advanceTimersByTimeAsync(2499);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.notify).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(1);
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.notify).toHaveBeenCalledOnce();
+    expect(ctx.autoCommit).toHaveBeenCalledOnce();
+    expect(ctx.timers.current.tab).toMatchObject({ status: "done", startedAt: submittedAt });
+    expect(turn.mock.calls.map(([, event, at]) => [event, at])).toEqual([["start", submittedAt], ["finish", submittedAt]]);
+  });
+
+  it.each(["应用", "终端"])("Claude 在%s输入本地命令短暂工作后回到空闲，不得占用下一次终端回车", async entry => {
+    const ctx = createRuntime("claude");
+    delete ctx.timers.current.tab;
+    const turn = vi.fn(async () => true);
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    const command = "/model sonnet";
+    if (entry === "应用") {
+      ctx.runtime.prepareClaudeTurn("tab", command, Date.now());
+    } else {
+      const screen = { text: command, lines: ["❯ " + command], cursorAbsY: 0, startAbsY: 0 };
+      ctx.readScreen.mockReturnValueOnce(screen);
+      ctx.runtime.onKeyDownCapture({ key: "Enter" });
+      expect(turn).toHaveBeenCalledWith("pty", "prepare", Date.now(), command);
+      turn.mockClear();
+    }
+    await vi.advanceTimersByTimeAsync(24);
+    ctx.setProgramStatus("working");
+    ctx.runtime.processClaudePtyActivity("pty", "开始");
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(93);
+    ctx.setProgramStatus("idle");
+    ctx.runtime.processClaudePtyActivity("pty", "Set model to Sonnet");
+    await vi.advanceTimersByTimeAsync(31_000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toBeUndefined();
+    expect(turn).not.toHaveBeenCalled();
+    const screen = { text: "❯ 新问题", lines: ["❯ 新问题"], cursorAbsY: 0, startAbsY: 0 };
+    ctx.readScreen.mockReturnValueOnce(screen);
+    ctx.runtime.onKeyDownCapture({ key: "Enter" });
+    const submittedAt = Date.now();
+    expect(turn).toHaveBeenCalledWith("pty", "prepare", submittedAt, "新问题");
+    ctx.setProgramStatus("working");
+    ctx.runtime.processClaudePtyActivity("pty", "开始");
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt: submittedAt });
+  });
+
+  it("Claude 持续工作的斜杠命令在下一次轮询仍从本次提交计时", async () => {
+    const ctx = createRuntime("claude");
+    delete ctx.timers.current.tab;
+    const submittedAt = Date.now();
+    ctx.runtime.prepareClaudeTurn("tab", "/review", submittedAt);
+    ctx.setProgramStatus("working");
+    ctx.runtime.processClaudePtyActivity("pty", "开始");
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(1000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt: submittedAt });
+  });
+
+  it.each(["钩子拒绝", "上一轮完成"])("Claude %s 不得启动或结算新一轮", async mode => {
+    const ctx = createRuntime("claude");
+    delete ctx.timers.current.tab;
+    const turn = vi.fn(async () => true);
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    ctx.setProgramStatus("done", "旧回复");
+    await vi.advanceTimersByTimeAsync(4000);
+    ctx.claudeProbes.current.tab = { submittedAt: Date.now() };
+    ctx.runtime.processClaudePtyActivity("pty", "输入回显");
+    if (mode === "钩子拒绝") {
+      ctx.setProgramStatus("working");
+      ctx.setScreen("Working… (running UserPromptSubmit hook)");
+      ctx.runtime.checkClaudeTurnState();
+      ctx.setProgramStatus("idle");
+      ctx.runtime.processClaudePtyActivity("pty", "\x1b]7501;state=idle:app=claude-code\x07\r∷ UserPromptSubmit operation blocked by hook:\r  [example]: blocked\r\r  Original prompt: test");
+      expect(ctx.bindings.refreshClaudeBlock).toHaveBeenCalledOnce();
+    }
+    await vi.advanceTimersByTimeAsync(4000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.timers.current.tab).toBeUndefined();
+    expect(turn).not.toHaveBeenCalled();
+    expect(ctx.notify).not.toHaveBeenCalled();
+    expect(ctx.autoCommit).not.toHaveBeenCalled();
+  });
 
   it("官方完成状态不依赖 Stop、结束耗时行或输入框；迟到通知不重复完成", async () => {
     const ctx = createRuntime("claude");
@@ -1222,11 +1448,12 @@ function createRuntime(providerId = "codex") {
     },
   };
   const bindings = {
-    buildProviderStartupCmdWithInitialPrompt, compileWorktreePromptText, isCmdTerminal, codexUltrafastMenu: false,
+    buildProviderStartupCmdWithInitialPrompt, compileWorktreePromptText, isCmdTerminal, isWindowsLike: isWindowsLikeTerminal, isBuiltInSessionProviderId: isBuiltInAgentProviderId, codexUltrafastMenu: false,
     buildProviderStartupCmdForWorktreeCreate: () => "codex", getProviderEnv: vi.fn(),
     resolveVisibleProviderEnv: async (_provider: string, env: unknown) => env,
     prepareProviderLaunch: async ({ requestedEnv }: { requestedEnv: unknown }) => ({ ok: true, env: requestedEnv, startupCmd: "codex" }),
-    openProviderConsoleInProject: async () => ({ ok: true, tabId: "tab" }),
+    openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "tab" })),
+    deliverControl: vi.fn(async () => ({ ok: true, state: "submitted" })),
     React, Timer: "svg", HistoryIcon: "svg", ScrollArea: "div", promptActionClass: "",
     Crop: "svg", captureSettings: { shortcuts: { insert: "" } }, screenshot: { start: vi.fn(), setMenu: vi.fn() },
     Pause: "svg", Play: "svg", X: "svg", agentTurnCtxMenu: { tabId: "tab", x: 0, y: 0 },
@@ -1242,8 +1469,8 @@ function createRuntime(providerId = "codex") {
     OSC_NOTIFICATION_PREFIX: oscBufferDefaults.prefix, OSC_TERMINATOR_BEL: "\u0007", OSC_TERMINATOR_ST: "\u001b\\",
     MAX_OSC_BUFFER_LENGTH: oscBufferDefaults.maxLength, OSC_BUFFER_SOFT_LIMIT: oscBufferDefaults.maxLength * 0.75,
     OSC_TAIL_WINDOW: oscBufferDefaults.tailWindow, ptyNotificationBuffersRef: { current: {} }, pendingOscCompletionTimersRef: { current: {} },
-    ...classifier, ...replay, ...settings, ...completion, isCodexHistoryBrowsingScreen, resolveAgentCompletionTab, inspectClaudeTurnState, inspectClaudeProgramStatus,
-    claudeTurnProbeByTabRef: claudeProbes, claudeCompletionCandidateByTabRef: claudeCandidates,
+    ...classifier, ...replay, ...settings, ...completion, isCodexHistoryBrowsingScreen, resolveAgentCompletionTab, inspectClaudeTurnState, inspectClaudeProgramStatus, readClaudeHookRejection, refreshClaudeBlock: vi.fn(),
+    claudeTurnProbeByTabRef: claudeProbes, claudeCompletionCandidateByTabRef: claudeCandidates, claudeBlockedByTabRef: { current: {} },
     claudeFreshOutputByTabRef: claudeFreshOutput,
     trayTurns: { current: {} as Record<string, number> }, codexIdleEvent, codexPrior, taskStep, syncTaskbarBadge: vi.fn(),
     window: browserTimers, useCallback: (fn: unknown) => fn, MAX_AGENT_TURN_HISTORY: 30,
@@ -1278,7 +1505,7 @@ function createRuntime(providerId = "codex") {
     setSelectedHistoryId: vi.fn(), setHistoryDetailLayoutMode: vi.fn(),
     historyTimelineGroupKey: () => "today", setExpandedGroups: vi.fn(),
     ptyByTabRef: { current: { tab: "pty" } as Record<string, string> }, ptyToTabRef: { current: { pty: "tab", second: "other-tab" } },
-    activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
+    isNodeInsideTerminal: () => true, activeTabIdRef: { current: "tab" }, pendingCompletionsRef: { current: {} },
     resolveTabProviderId: () => providerId, resolveCodexErrorKindLabel: classifier.getCodexCliErrorKindLabel,
     modelSendState: vi.fn(),
     getTabExecEnv: () => ({ terminal: "powershell", distro: "" }),
@@ -1795,7 +2022,7 @@ describe("Codex 报错处理实际调用链", () => {
     ctx.runtime.processCodexPtyErrorChunk("pty", `■ ${ERROR}\n`);
     await vi.advanceTimersByTimeAsync(5500);
     expect(ctx.send).toHaveBeenCalledTimes(1);
-    expect(ctx.timers.current.tab.status).toBe("interrupted");
+    expect(ctx.timers.current.tab.status).toBe("failed");
   });
 
   it("手动继续未发送也不能留下工作中状态", async () => {
@@ -2165,6 +2392,20 @@ it.each(["claude", "gemini", "antigravity", "grok", "codex"])("I05 W01–05 %s �
   runtime.handleExternalAgentCompletion({ ...event, notificationKind: "interrupted" });
   expect(turn).toHaveBeenCalledWith("pty", "tray", startedAt, "boundary");
 });
+it.each(["gemini", "grok", "antigravity"])("%s 延迟收到开始回调仍按原生时刻登记，随后到达的快速完成不能被当成旧事件", async providerId => {
+  const { runtime, bindings, timers, notify } = createRuntime(providerId);
+  delete timers.current.tab;
+  const turn = vi.fn(async (_pty: string, _event: string, _at: number) => true);
+  Object.assign(bindings.window.host, { notifications: { turn } });
+  const start = Date.now() - 3500;
+  const event = { tabId: "tab", providerId, ptyId: "pty", turnId: "test" };
+  runtime.handleExternalAgentCompletion({ ...event, notificationKind: "started", timestamp: new Date(start).toISOString() });
+  expect(timers.current.tab).toMatchObject({ status: "working", startedAt: start });
+  runtime.handleExternalAgentCompletion({ ...event, timestamp: new Date(start + 400).toISOString(), preview: "本轮回复" });
+  await vi.waitFor(() => expect(notify).toHaveBeenCalledOnce());
+  expect(turn.mock.calls.map(([, action, at]) => [action, at])).toEqual([["start", start], ["finish", start]]);
+});
+
 it("W01 手动秒表不清除可靠等待", () => {
   const { runtime, bindings, timers } = createRuntime(); delete timers.current.tab;
   const turn = vi.fn(async () => true); Object.assign(bindings.window.host, { notifications: { turn } });

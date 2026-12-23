@@ -484,11 +484,12 @@ export type HistoryMessage = {
 // ---- Host API 声明 ----
 export interface PtyAPI {
   openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string }>;
-  codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean }>;
+  codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean; maxPromptPoints?: number }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
   write(id: string, data: string): void;
   /** 准备 Windows 终端原生整段粘贴。 */
+  draft?: import("../../../electron/promptEditor").DraftTransport;
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   /** 释放对应粘贴的剪贴板租借。 */
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
@@ -1258,33 +1259,6 @@ export interface UtilsAPI {
     shortcut?: "ctrlG" | "ctrlX" | "auto";
     version?: string;
     command?: string;
-    error?: string;
-  }>;
-  /**
-   * 中文说明：为当前 tab 预创建 Gemini Windows 外部编辑器所需 env 与会话文件。
-   * - 仅影响 CodexFlow 打开的当前 PTY；
-   * - 不修改系统全局 `EDITOR/VISUAL`。
-   */
-  prepareGeminiWindowsEditorEnv(args: {
-    tabId: string;
-  }): Promise<{ ok: boolean; env?: Record<string, string>; sourcePath?: string; statusPath?: string; error?: string }>;
-  /** 写入本次 Gemini Windows 外部编辑器发送使用的 source/status 文件。 */
-  writeGeminiWindowsEditorSource(args: {
-    tabId: string;
-    content: string;
-  }): Promise<{ ok: boolean; requestId?: string; sourcePath?: string; statusPath?: string; error?: string }>;
-  /** 读取指定 tab 的 Gemini Windows 外部编辑器执行状态。 */
-  readGeminiWindowsEditorStatus(args: {
-    tabId: string;
-  }): Promise<{
-    ok: boolean;
-    status?: {
-      state?: "idle" | "pending" | "done" | "error";
-      requestId?: string;
-      bufferPath?: string;
-      message?: string;
-      updatedAt?: string;
-    } | null;
     error?: string;
   }>;
   /**

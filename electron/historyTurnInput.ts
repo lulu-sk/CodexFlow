@@ -60,7 +60,9 @@ export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cur
   // Grok 连续分块可能跨批次，Gemini 旧版为整份 JSON，两者保留有界回读。
   const wholeSession = providerId === "gemini" && source.endsWith(".json");
   const offset = cursor?.offset;
-  const tail = await readModelTail(source, 128 * 1024, providerId === "grok" || wholeSession ? undefined : cursor);
+  // Claude 首问后可能紧跟近 200 KiB 的请求与附件记录，仍只回读有限尾部。
+  const limit = (providerId === "claude" ? 256 : 128) * 1024;
+  const tail = await readModelTail(source, limit, providerId === "grok" || wholeSession ? undefined : cursor);
   if (!tail) return;
   const lines = wholeSession ? [tail] : tail.trim().split(/\r?\n/);
   for (let i = lines.length - 1; i >= 0; i--) {
@@ -162,7 +164,7 @@ export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cur
         text = chunk.content.text + text;
         if (text.length >= 4096) return;
       }
-      if (i === 0 && Buffer.byteLength(tail) >= 128 * 1024) return;
+      if (i === 0 && Buffer.byteLength(tail) >= limit) return;
       if (display !== undefined) text = display;
     } else return;
     if (Number.isFinite(at) && typeof text === "string" && text.trim() && text.length <= 65536)

@@ -8,6 +8,7 @@ import settings from "../locales/zh/settings.json";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPasteError } from "./terminal-send";
+import { createPathChipsHistory, recordPathChipsHistoryChange } from "../components/ui/path-chips-input";
 import { controlHint } from "../../../electron/aiControl/hint";
 import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
@@ -50,7 +51,8 @@ function readAppFunction(name: string): string {
   return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState") + readAppFunction("sendCommand");
+const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState")
+  + readAppFunction("prepareClaudeTurn") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("isTabMuted") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
@@ -938,6 +940,7 @@ describe("应用内联动入口", () => {
 
 /** 为真实发送入口提供独立状态与宿主桩，观察草稿、计时和兜底写入。 */
 function createSendHarness(send: () => Promise<boolean>) {
+  const history = createPathChipsHistory();
   const draftByTab = { example: "待发送正文" };
   const chipsByTab = { example: [] as { winPath: string; type?: string }[] };
   let drafts = draftByTab;
@@ -945,7 +948,7 @@ function createSendHarness(send: () => Promise<boolean>) {
   const pendingCommandSendByTabRef = { current: new Set<string>() };
   const write = vi.fn();
   (window as any).host = { pty: { write } };
-  const activeTab = { id: "example", providerId: "codex" };
+  const activeTab = { id: "example", providerId: "codex", windowId: "main" };
   const deps = {
     activeTab, tabs: [activeTab],
     controlHint, needsControlHint,
@@ -962,17 +965,19 @@ function createSendHarness(send: () => Promise<boolean>) {
     composeInputText, buildGeminiImageAttachmentToken, isGeminiImageChip,
     collectGrokAttachmentPaths: () => [],
     ptyByTabRef: { current: { example: "pty-example" } },
+    agentSessionIdByTabRef: { current: { example: "old" } },
     tabExecEnvByTabRef: { current: { example: { terminal: "pwsh" } } },
     getProviderEnv: () => ({ terminal: "pwsh" }),
     isTerminalFrontendDebugEnabled: () => false,
     resumeCompletionGuardByTabRef: { current: {} },
     agentTurnTimerByTabRef: { current: {} as Record<string, { status: string }> },
-    resetCodexErrorScanForTab: vi.fn(),
+    claudeTurnProbeByTabRef: { current: {} }, resetCodexErrorScanForTab: vi.fn(),
+    claudeBlockedByTabRef: { current: {} }, refreshClaudeBlock: vi.fn(),
+    getInputHistory: () => history, recordPathChipsHistoryChange,
     shouldEnableAgentTimerForProvider: () => true,
     startAgentTurnTimer: vi.fn(),
     cancelAgentTurnTimer: vi.fn(),
     selectedProject: undefined,
-    geminiWindowsEditorReadyByTabRef: { current: {} },
     geminiWslEditorReadyByTabRef: { current: {} },
     geminiExternalEditorShortcutByTabRef: { current: {} },
     sendMode: "write_and_enter",
@@ -997,6 +1002,34 @@ function createSendHarness(send: () => Promise<boolean>) {
 
 describe("应用发送入口的失败与并发处理", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("普通发送只保留输入框撤销记录，关闭空闲标签无需再确认", async () => {
+    const h = createSendHarness(async () => true);
+    h.editDraft("test");
+    expect(await h.sendCommand()).toBe(true);
+    expect(h.readDraft()).toBe("");
+    expect(h.deps.showNotice).not.toHaveBeenCalled();
+    expect(h.deps.getInputHistory().past.at(-1)?.draft).toBe("test");
+    const deps = { ...h.deps, scheduledMessageTasks: [], tabProjectRef: { current: { example: "project" } },
+      closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(), tabsByProject: h.deps.tabsByProjectRef.current };
+    const close = new Function(...Object.keys(deps), readAppFunction("hasPendingPromptInputForTab") + readAppFunction("requestCloseTab") + "return requestCloseTab;")(...Object.values(deps));
+    expect(close("example")).toBe("closed");
+    expect(deps.setCloseWorkingTabConfirm).not.toHaveBeenCalled();
+    h.editDraft("新草稿");
+    expect(close("example")).toBe("awaiting user review");
+    expect(deps.setCloseWorkingTabConfirm).toHaveBeenCalledOnce();
+  });
+
+  it("Claude 新消息提交后清除旧拦截提示，原文不混入下一条", async () => {
+    const h = createSendHarness(async () => true);
+    h.deps.activeTab.providerId = "claude";
+    Object.assign(h.deps.claudeBlockedByTabRef.current, { example: { ptyId: "pty-example", reason: "blocked" } });
+    h.editDraft("下一条");
+    expect(await h.sendCommand()).toBe(true);
+    expect(h.deps.claudeBlockedByTabRef.current).toEqual({});
+    expect(h.deps.refreshClaudeBlock).toHaveBeenCalledOnce();
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", "下一条", expect.any(Object));
+  });
 
   it("预选或切换时提交等到确认才发送一次，失败保留草稿并提示", async () => {
     for (const failed of [false, true]) {
@@ -1078,11 +1111,18 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(needsHint).toHaveBeenCalledTimes(2);
   });
 
+  it("普通异常不得从应用外层补写正文或回车", async () => {
+    const h = createSendHarness(async () => { throw new Error("partial"); });
+    expect(await h.sendCommand()).toBe(false);
+    expect(h.write).not.toHaveBeenCalled();
+    expect(h.readDraft()).toBe("待发送正文");
+  });
+
   it("原生粘贴失败保留草稿、停止计时，不触发危险兜底或自动提交", async () => {
     const harness = createSendHarness(async () => { throw new TerminalPasteError("native-paste-timeout"); });
     await harness.sendCommand();
     expect(harness.readDraft()).toBe("待发送正文");
-    expect(harness.deps.cancelAgentTurnTimer).toHaveBeenCalledWith("example", "paste-failed");
+    expect(harness.deps.startAgentTurnTimer).not.toHaveBeenCalled();
     expect(harness.deps.showNotice).toHaveBeenCalled();
     expect(harness.write).not.toHaveBeenCalled();
     expect(harness.deps.enqueueAutoCommit).not.toHaveBeenCalled();
@@ -1105,7 +1145,7 @@ describe("应用发送入口的失败与并发处理", () => {
     const harness = createSendHarness(async () => false);
     await harness.sendCommand();
     expect(harness.readDraft()).toBe("待发送正文");
-    expect(harness.deps.cancelAgentTurnTimer).toHaveBeenCalledWith("example", "paste-failed");
+    expect(harness.deps.startAgentTurnTimer).not.toHaveBeenCalled();
     expect(harness.write).not.toHaveBeenCalled();
   });
 
@@ -1130,6 +1170,7 @@ describe("应用发送入口的失败与并发处理", () => {
     await harness.sendCommand();
     expect(harness.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", "刚输入的最新正文", expect.any(Object));
     expect(harness.readDraft()).toBe("");
+    expect(harness.deps.startAgentTurnTimer).not.toHaveBeenCalled();
   });
 
   it("等待粘贴期间连续点击只发送一次，完成后保留新输入", async () => {
@@ -1142,6 +1183,7 @@ describe("应用发送入口的失败与并发处理", () => {
     resolve(true);
     await first;
     expect(harness.readDraft()).toBe("粘贴期间的新输入");
+    expect(harness.deps.getInputHistory().past).toHaveLength(0);
     expect(harness.deps.pendingCommandSendByTabRef.current.size).toBe(0);
   });
 });
@@ -1168,6 +1210,18 @@ describe("真实发送入口的预约行为", () => {
     expect(await h.sendCommand({ ...scheduledTask(), ...input })).toBe(true);
     expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", input.text, expect.any(Object));
     expect(h.readDraft()).toBe("新草稿");
+  });
+
+  it("同一终端在发送中更换会话或窗口会使本次授权失效", async () => {
+    const h = createSendHarness(async () => true);
+    await h.sendCommand(scheduledTask());
+    const valid = (h.deps.tm.sendTextAndEnter.mock.calls[0] as any)[2].valid;
+    expect(valid()).toBe(true);
+    h.deps.agentSessionIdByTabRef.current.example = "new";
+    expect(valid()).toBe(false);
+    h.deps.agentSessionIdByTabRef.current.example = "old";
+    h.deps.tabsByProjectRef.current.project[0].windowId = "other";
+    expect(valid()).toBe(false);
   });
 
   it("工作中提交失败不重置当前任务", async () => {
@@ -1205,7 +1259,7 @@ describe("真实发送入口的预约行为", () => {
     expect(await h.sendCommand(scheduledTask())).toBe(false);
     expect(h.write).not.toHaveBeenCalled();
     expect(h.readDraft()).toBe("待发送正文");
-    expect(h.deps.cancelAgentTurnTimer).toHaveBeenCalledWith("example", "paste-failed");
+    expect(h.deps.startAgentTurnTimer).not.toHaveBeenCalled();
     expect(h.deps.pendingCommandSendByTabRef.current.size).toBe(0);
   });
 

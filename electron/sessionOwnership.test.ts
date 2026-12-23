@@ -16,6 +16,33 @@ function fixture(providerId = "gemini") {
   return { ledger, send, event, row, read, now };
 }
 
+it.each([true, false])("Claude 快速连续回复保留本轮正文，排除迟到的旧回复，提交钩子 %s", hook => {
+  const { ledger, now, event, send } = fixture("claude");
+  ledger.action(1, "one", "start", now);
+  ledger.action(1, "one", "finish", now);
+  const submittedAt = Date.now() + 20;
+  ledger.action(1, "one", "prepare", submittedAt, "下一条");
+  const reply = { ...event, threadId: "old", turnId: undefined };
+  if (hook) ledger.notify({ ...reply, notificationKind: "started", timestamp: new Date(submittedAt + 10).toISOString() });
+  send.mockClear();
+  ledger.notify({ ...reply, timestamp: new Date(submittedAt - 5).toISOString(), preview: "旧回复" });
+  ledger.notify({ ...reply, timestamp: new Date(submittedAt + 40).toISOString(), preview: "新回复" });
+  expect(send).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ preview: "新回复", startedAt: submittedAt }));
+});
+
+it("Claude 上一轮结束后，提交钩子不能抢占页面按回车时刻登记的轮次", () => {
+  const { ledger, now, event } = fixture("claude");
+  ledger.action(1, "one", "start", now);
+  ledger.action(1, "one", "finish", now);
+  const submittedAt = Date.now() + 10;
+  ledger.action(1, "one", "prepare", submittedAt, "下一条");
+  ledger.notify({ ...event, threadId: "old", notificationKind: "started", timestamp: new Date(submittedAt + 50).toISOString() });
+  expect(ledger.action(1, "one", "start", submittedAt)).toBe(true);
+  expect(ledger.action(1, "one", "finish", submittedAt)).toBe(true);
+  expect(ledger.action(1, "one", "finish", submittedAt)).toBe(false);
+});
+
 it("编辑器只绑定当前窗口持有的同一终端和引擎", () => {
   const { ledger } = fixture("grok");
   expect(ledger.draftTarget("one", 1, "grok")).toEqual({ tab: "a", session: "old" });
@@ -111,6 +138,54 @@ it("列表与索引同时读取两份相同输入，任一先返回都不能先�
   resume();
   await pending;
   expect(send).not.toHaveBeenCalled();
+});
+
+it.each([10_000, 10_001])("原生开始只接收十秒内的提交，间隔 %i 毫秒", async delay => {
+  const { ledger, event, now, row, read, send } = fixture();
+  ledger.action(1, "one", "start", now - 20_000, "上一轮", "old-turn");
+  ledger.action(1, "one", "prepare", now + 50 - delay, "second");
+  ledger.notify({ ...event, notificationKind: "started" });
+  await ledger.observe([row], read);
+  expect(read).toHaveBeenCalledTimes(delay === 10_000 ? 1 : 0);
+  expect(send.mock.calls.filter(([, m]) => m.binding)).toHaveLength(delay === 10_000 ? 1 : 0);
+});
+
+it("原生换轮接收的输入与另一标签相同，关闭任一方也不得认领历史", async () => {
+  const { ledger, event, now, row, read, send } = fixture();
+  ledger.action(1, "one", "start", now - 1000, "上一轮", "old-turn");
+  ledger.action(2, "two", "start", now, "second");
+  ledger.action(1, "one", "prepare", now, "second");
+  ledger.notify({ ...event, threadId: "old", notificationKind: "started" });
+  ledger.close("one");
+  await ledger.observe([row], read);
+  expect(read).toHaveBeenCalledOnce();
+  expect(send.mock.calls.some(([, message]) => message.binding)).toBe(false);
+});
+
+it.each(["开始后关闭", "开始前关闭", "先发送再关闭", "双方待确认"])("等待开始时另一标签同文，%s 也不能认领它的历史", async mode => {
+  const { ledger, now, row, read, send } = fixture();
+  if (mode === "先发送再关闭") ledger.action(1, "one", "start", now, "second");
+  ledger.action(2, "two", "prepare", now + 5, "second");
+  if (mode === "双方待确认") ledger.action(1, "one", "prepare", now + 10, "second");
+  else {
+    if (mode !== "先发送再关闭") ledger.action(1, "one", "start", now + 10, "second");
+    ledger.action(1, "one", "finish", mode === "先发送再关闭" ? now : now + 10);
+  }
+  if (mode !== "开始后关闭") ledger.close("one");
+  ledger.action(2, "two", "start", Date.now() + 50);
+  if (mode === "开始后关闭") ledger.close("one");
+  await ledger.observe([row], read);
+  expect(read).toHaveBeenCalledOnce();
+  expect(send.mock.calls.some(([, message]) => message.binding)).toBe(false);
+});
+
+it("另一标签过期待确认的同文不妨碍本轮绑定", async () => {
+  const { ledger, now, row, read, send } = fixture();
+  ledger.action(1, "one", "prepare", now - 10_001, "second");
+  ledger.action(2, "two", "prepare", now, "second");
+  ledger.action(2, "two", "start", now + 30);
+  await ledger.observe([row], read);
+  expect(send).toHaveBeenCalledWith(2, expect.objectContaining({ binding: "new" }));
 });
 
 it("直接回车可早于工作状态，重复索引不回读，旧页面不能抢回终端", async () => {

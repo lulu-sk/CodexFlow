@@ -225,6 +225,18 @@
       "missed": "预约时间已过，自动发送已停止，请重新安排时间。"
     }
   },
+  "claudeBlocked": "Claude 拦截了一条消息（{reason}）。请查看终端。",
+  "codexLimit": "此版本 Codex 每条最多支持 1,048,576 个字符。已保留原文，请分段发送。",
+  "grokPicture": "Grok 可能无法同时收到图片和完整正文。已保留原文，请分开发送图片和文字。",
+  "grokOffload": "消息过长，Grok 可能只收到部分内容。已保留原文，请分段发送。",
+  "agyLines": "此消息超过 10,000 行，Antigravity 可能遗漏内容。已保留原文，请分段发送。",
+  "agyBytes": "消息过长，Antigravity 可能截断正文。已保留原文，请分段发送。",
+  "agyPaste": "Antigravity 可能遗漏表情等特殊字符。已保留原文，请移除这些字符后重试。",
+  "draftOccupied": "终端中已有草稿或正在等待操作。已保留原文，请先检查终端。",
+  "draftDifferent": "终端中的文字与原文不一致。已保留原文，请先检查终端。",
+  "draftTimeout": "无法确认正文是否已填入终端。已保留原文，请先检查终端，避免重复发送。",
+  "sendHeldTitle": "请检查终端",
+  "sendHeldMessage": "已保留原文。请先查看对话和终端输入框，避免重复发送。",
   "sendFailedTitle": "消息未发送",
   "sendFailedMessage": "输入内容已保留。请回到 Codex 输入界面，启用右键粘贴后重试。如果刚更新 CodexFlow，请先重启程序。",
   "sendFailedClipboardFormat": "输入内容已保留。请先复制一段普通文本到剪贴板，再重试发送长消息。",
