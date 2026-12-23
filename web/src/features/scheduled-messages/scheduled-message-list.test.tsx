@@ -104,12 +104,29 @@ describe("紧凑定时列表", () => {
     expect(document.querySelector('[role="status"]')?.textContent).toBe("发送中");
     await act(async () => h.queue.finish(h.task.id, 1, true));
     expect(document.querySelector('[role="timer"]')?.textContent).toBe("00:30:00");
+    expect(document.querySelectorAll("[data-schedule-id]")).toHaveLength(1);
     expect(document.body.textContent).toContain("下次");
     await click("查看完整内容");
     expect(document.body.textContent).toContain("已发送 1 次");
     await click("取消并放回输入框");
+    expect(document.querySelector("[data-schedule-id]")).toBeNull();
     expect(h.queue.list()).toEqual([]);
-    expect(document.querySelector('[aria-label="定时消息"]')).toBeNull();
+  });
+
+  it("超时保留原文，迟到成功后只显示下一轮和剩余倒计时", async () => {
+    const h = await mount();
+    await act(async () => { vi.advanceTimersByTime(20 * 60_000); h.queue.tick(); h.queue.claim(h.task.id, 1); });
+    await act(async () => { vi.advanceTimersByTime(120_000); h.queue.tick(); });
+    expect(document.body.textContent).toContain(h.task.text);
+    expect(document.querySelector('button[aria-label="移除记录"]')).not.toBeNull();
+    expect(document.querySelector('button[aria-label="修改时间"]')).toBeNull();
+    await act(async () => h.queue.finish(h.task.id, 1, true));
+    expect(document.querySelectorAll("[data-schedule-id]")).toHaveLength(1);
+    expect(document.querySelector('[role="timer"]')?.textContent).toBe("00:28:00");
+    expect(document.querySelector('button[aria-label="移除记录"]')).toBeNull();
+    expect(document.body.textContent).toContain(h.task.text);
+    expect(h.onCancel).not.toHaveBeenCalled();
+    expect(h.queue.list()[0].id).not.toBe(h.task.id);
   });
 
   it("倒计时正确显示跨天与不足一秒的剩余时间，过期不显示负数", () => {
@@ -126,8 +143,11 @@ describe("紧凑定时列表", () => {
     await click("查看完整内容");
     expect(document.body.textContent).not.toContain("再下一次");
     expect(document.body.textContent).toContain("预计最后发送");
-    await act(async () => { vi.advanceTimersByTime(30 * 60_000); h.queue.claim(h.task.id, 1); h.queue.finish(h.task.id, 1, true); });
+    const next = h.queue.list()[0];
+    await act(async () => { vi.advanceTimersByTime(30 * 60_000); h.queue.claim(next.id, 1); h.queue.finish(next.id, 1, true); });
+    expect(document.querySelector('[role="timer"]')).toBeNull();
     expect(document.querySelector('[aria-label="定时消息"]')).toBeNull();
+    expect(h.queue.list()).toEqual([]);
   });
 
   it("截止循环显示截止时间且只预览范围内的时刻，超时后移除", async () => {

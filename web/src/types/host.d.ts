@@ -1509,7 +1509,7 @@ declare global {
         /** 撤销或重做预约操作，保持原定时间。 */
         restoreHistory(token: string, direction: "undo" | "redo"): Promise<ScheduledMessageResult>;
         claim(id: string): Promise<ScheduledMessageResult>;
-        finish(id: string, success: boolean): Promise<ScheduledMessageResult>;
+        finish(id: string, success: boolean, reason?: ScheduledMessage["error"]): Promise<ScheduledMessageResult>;
         onChanged(callback: (tasks: ScheduledMessage[]) => void): () => void;
       };
       app: AppAPI;

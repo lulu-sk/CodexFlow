@@ -13,6 +13,7 @@ export type ScheduledMessageInput = {
   projectWslRoot: string;
   ptyId: string;
   text: string;
+  hasInputBlocks?: boolean;
   attachmentPaths: string[];
   imagePaths: string[];
   scheduledAt: number;
@@ -25,8 +26,8 @@ export type ScheduledMessage = ScheduledMessageInput & {
   id: string;
   /** 本次循环已成功发送的次数，用于区分首次和下一次发送。 */
   sentCount?: number;
-  status: "pending" | "due" | "sending" | "failed";
-  error?: "unavailable" | "sendFailed" | "interrupted" | "missed";
+  status: "pending" | "due" | "sending" | "failed" | "unknown";
+  error?: "unavailable" | "sendFailed" | "interrupted" | "missed" | "codexLimit" | "grokPicture" | "draftTimeout";
 };
 export type ScheduledMessageResult = { ok: boolean; task?: ScheduledMessage; historyToken?: string; error?: string };
 
@@ -67,7 +68,7 @@ export function parseScheduledMessageInput(value: unknown, now: number): Schedul
     else return null;
   }
   const strings = Object.fromEntries(keys.map((key) => [key, source[key]]));
-  return { ...strings, attachmentPaths: [...source.attachmentPaths as string[]], imagePaths: [...source.imagePaths as string[]], scheduledAt: source.scheduledAt, ...(source.repeatEveryMs === undefined ? {} : { repeatEveryMs: source.repeatEveryMs }), ...(repeatEnd ? { repeatEnd } : {}) } as ScheduledMessageInput;
+  return { ...strings, ...(source.hasInputBlocks === true ? { hasInputBlocks: true } : {}), attachmentPaths: [...source.attachmentPaths as string[]], imagePaths: [...source.imagePaths as string[]], scheduledAt: source.scheduledAt, ...(source.repeatEveryMs === undefined ? {} : { repeatEveryMs: source.repeatEveryMs }), ...(repeatEnd ? { repeatEnd } : {}) } as ScheduledMessageInput;
 }
 
 /** 管理同一次应用运行中的预约；领取后不自动重试，避免重复发送。 */
@@ -92,7 +93,7 @@ export class ScheduledMessageQueue {
     if (!parsed) return { ok: false, error: "invalid" };
     if (!this.alive(parsed.ptyId)) return { ok: false, error: "unavailable" };
     const existing = id ? this.tasks.get(id) : undefined;
-    if (id && (!existing || existing.status === "sending")) return { ok: false, error: "unavailable" };
+    if (id && (!existing || existing.status === "sending" || existing.status === "unknown")) return { ok: false, error: "unavailable" };
     if (existing && (parsed.tabId !== existing.tabId || parsed.ptyId !== existing.ptyId || parsed.projectId !== existing.projectId)) return { ok: false, error: "invalid" };
     if (parsed.repeatEnd?.mode === "count" && parsed.repeatEnd.count <= (existing?.sentCount || 0)) return { ok: false, error: "invalidEnd" };
     if (!id && this.tasks.size >= 100) return { ok: false, error: "limit" };
@@ -116,8 +117,9 @@ export class ScheduledMessageQueue {
   cancel(id: string): ScheduledMessageResult {
     const task = this.tasks.get(id);
     if (!task || task.status === "sending") return { ok: false, error: "unavailable" };
-    const historyToken = this.recordChange(id, task, undefined);
+    const historyToken = task.status === "unknown" ? undefined : this.recordChange(id, task, undefined);
     this.tasks.delete(id);
+    this.claims.delete(id);
     this.changed();
     return { ok: true, historyToken };
   }
@@ -155,7 +157,7 @@ export class ScheduledMessageQueue {
     let task: ScheduledMessage | undefined;
     if (snapshot) {
       task = this.copyTask(snapshot);
-      if (task.scheduledAt <= this.now() && task.status !== "failed") {
+      if (task.scheduledAt <= this.now() && (task.status === "pending" || task.status === "due")) {
         task.status = "failed";
         task.error = "missed";
       }
@@ -191,15 +193,14 @@ export class ScheduledMessageQueue {
     for (const task of this.tasks.values()) {
       const claim = this.claims.get(task.id);
       if (task.status === "sending") {
-        if (claim && now - claim.startedAt > SEND_TIMEOUT_MS) {
-          task.status = "failed";
+        if (claim && now - claim.startedAt >= SEND_TIMEOUT_MS) {
+          task.status = "unknown";
           task.error = "interrupted";
-          this.claims.delete(task.id);
           changed = true;
         }
         continue;
       }
-      if (task.status === "failed") continue;
+      if (task.status !== "pending" && task.status !== "due") continue;
       if (task.repeatEnd?.mode === "at" && now > task.repeatEnd.at) {
         this.tasks.delete(task.id);
         this.invalidateHistory(task.id);
@@ -235,24 +236,28 @@ export class ScheduledMessageQueue {
   }
 
   /** 仅接受领取窗口的结果；循环任务成功后推进到下一时刻，跳过已错过的轮次。 */
-  finish(id: string, senderId: number, success: boolean): ScheduledMessageResult {
+  finish(id: string, senderId: number, success: boolean, reason?: unknown): ScheduledMessageResult {
     const task = this.tasks.get(id);
-    if (!task || this.claims.get(id)?.senderId !== senderId) return { ok: false, error: "unavailable" };
+    const claim = this.claims.get(id);
+    if (!task || !claim || claim.senderId !== senderId) return { ok: false, error: "unavailable" };
     this.claims.delete(id);
-    if (success && task.repeatEveryMs) {
-      const steps = Math.max(1, Math.floor((this.now() - task.scheduledAt) / task.repeatEveryMs) + 1);
-      task.scheduledAt += steps * task.repeatEveryMs;
-      task.sentCount = (task.sentCount || 0) + 1;
-      if ((task.repeatEnd?.mode === "count" && task.sentCount >= task.repeatEnd.count)
-        || (task.repeatEnd?.mode === "at" && task.scheduledAt > task.repeatEnd.at)) this.tasks.delete(id);
-      else {
-        task.status = "pending";
-        delete task.error;
+    // 迟到只结算本轮；新一轮必须有独立编号，旧回执不能结束下一次领取。
+    const late = task.status === "unknown" || this.now() - claim.startedAt >= SEND_TIMEOUT_MS;
+    if (success) {
+      this.tasks.delete(id);
+      if (task.repeatEveryMs) {
+        const interval = task.repeatEveryMs;
+        const scheduledAt = task.scheduledAt + Math.max(1, Math.floor((this.now() - task.scheduledAt) / interval) + 1) * interval;
+        const sentCount = (task.sentCount || 0) + 1;
+        const end = task.repeatEnd;
+        if (!end || (end.mode === "count" ? sentCount < end.count : scheduledAt <= end.at)) {
+          const nextId = `scheduled-${this.now()}-${++this.sequence}`;
+          this.tasks.set(nextId, { ...task, id: nextId, status: "pending", error: undefined, scheduledAt, sentCount });
+        }
       }
-    } else if (success) this.tasks.delete(id);
-    else {
-      task.status = "failed";
-      task.error = "sendFailed";
+    } else {
+      task.status = late ? "unknown" : "failed";
+      task.error = late ? "interrupted" : reason === "codexLimit" || reason === "grokPicture" || reason === "draftTimeout" ? reason : "sendFailed";
     }
     this.changed();
     return { ok: true };

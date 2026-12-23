@@ -1210,7 +1210,7 @@ registerScheduledMessageHandler("cancel", (_senderId, args) => typeof args?.id =
 registerScheduledMessageHandler("extend", (_senderId, args) => typeof args?.id === "string" && args.id.length <= 200 && typeof args?.delayMs === "number" && typeof args?.baseScheduledAt === "number" ? scheduledMessages.extend(args.id, args.delayMs, args.baseScheduledAt) : { ok: false, error: "invalid" });
 registerScheduledMessageHandler("restoreHistory", (_senderId, args) => typeof args?.token === "string" && args.token.length <= 200 && (args?.direction === "undo" || args?.direction === "redo") ? scheduledMessages.restoreHistory(args.token, args.direction) : { ok: false, error: "invalid" });
 registerScheduledMessageHandler("claim", (senderId, args) => typeof args?.id === "string" ? scheduledMessages.claim(args.id, senderId) : { ok: false, error: "invalid" });
-registerScheduledMessageHandler("finish", (senderId, args) => typeof args?.id === "string" && typeof args?.success === "boolean" ? scheduledMessages.finish(args.id, senderId, args.success) : { ok: false, error: "invalid" });
+registerScheduledMessageHandler("finish", (senderId, args) => typeof args?.id === "string" && typeof args?.success === "boolean" ? scheduledMessages.finish(args.id, senderId, args.success, args.reason) : { ok: false, error: "invalid" });
 
 /**
  * 解析请求环境，确保返回一个当前机器可见的终端环境。

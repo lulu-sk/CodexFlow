@@ -26,7 +26,7 @@ function setup(options: Partial<ScheduledMessageInput> = {}) {
 }
 
 /** 挂载真实预约订阅逻辑，代替依赖整个应用的复杂初始化。 */
-async function mount(send: (task: ScheduledMessage) => Promise<boolean>, canSend = () => true) {
+async function mount(send: (task: ScheduledMessage) => Promise<boolean>, canSend: () => boolean | Promise<boolean> = () => true) {
   const host = document.createElement("div");
   document.body.appendChild(host);
   const root = createRoot(host);
@@ -99,6 +99,19 @@ describe("预约页面订阅", () => {
     expect(h.queue.list()[0].status).toBe("due");
   });
 
+  it("等待终端解析时窗口卸载，迟到就绪不能领取或发送", async () => {
+    const h = setup();
+    const send = vi.fn(async () => true);
+    let ready!: (ok: boolean) => void;
+    const root = await mount(send, () => new Promise(resolve => { ready = resolve; }));
+    await act(async () => h.due());
+    await act(async () => root.unmount());
+    roots.splice(roots.indexOf(root), 1);
+    await act(async () => ready(true));
+    expect(h.api.claim).not.toHaveBeenCalled();
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("发送异常回报失败，后续通知不触发自动重试", async () => {
     const h = setup();
     const send = vi.fn(async () => { throw new Error("failed"); });
@@ -124,6 +137,6 @@ describe("预约页面订阅", () => {
     await act(async () => h.queue.cancel(h.queue.list()[0].id));
     await act(async () => h.due(122_000));
     expect(send).toHaveBeenCalledTimes(2);
-    expect(document.body.textContent).toBe("");
+    expect(h.queue.list()).toEqual([]);
   });
 });
