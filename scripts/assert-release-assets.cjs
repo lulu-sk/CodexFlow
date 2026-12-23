@@ -64,6 +64,7 @@ function checkBeforePack() {
   requireRepoFile("dist/electron/update/apply.js", "更新助手");
   requireRepoFile("dist/electron/windows-environment.exe", "Windows 更新进程与路径检查");
   requireRepoFile("dist/electron/terminal-admin.exe", "Windows 管理员终端");
+  requireRepoFile("dist/electron/cf-prompt-editor.exe", "Windows 终端编辑器");
   requireRepoFile("dist/electron/desktop-capture.exe", "Windows 桌面截图");
   for (const file of require("./hdr/dependencies.cjs").files) requireRepoFile("dist/electron/hdr/" + file, "HDR 截图");
   requireRepoFile("dist/electron/recorder.exe", "Windows 录屏");
@@ -90,6 +91,7 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   requireAsarFile(archivePath, "dist\\electron\\update\\apply.js", "更新助手");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/windows-environment.exe")), "Windows 更新进程与路径检查");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/terminal-admin.exe")), "Windows 管理员终端");
+  requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/cf-prompt-editor.exe")), "Windows 终端编辑器");
   for (const file of ["cfctl.exe", "cfctl.exe.cjs", "cfctl.exe.json"])
     requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron", file)), "应用内 AI 联动");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/dist/electron/desktop-capture.exe")), "Windows 桌面截图");

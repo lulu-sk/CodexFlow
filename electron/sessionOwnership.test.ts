@@ -16,6 +16,17 @@ function fixture(providerId = "gemini") {
   return { ledger, send, event, row, read, now };
 }
 
+it("编辑器只绑定当前窗口持有的同一终端和引擎", () => {
+  const { ledger } = fixture("grok");
+  expect(ledger.draftTarget("one", 1, "grok")).toEqual({ tab: "a", session: "old" });
+  expect(ledger.draftTarget("two", 1, "grok")).toBeUndefined();
+  expect(ledger.draftTarget("one", 1, "codex")).toBeUndefined();
+  ledger.action(1, "one", "release", 0);
+  expect(ledger.draftTarget("one", 1, "grok")).toBeUndefined();
+  ledger.action(2, "one", "attach", 0);
+  expect(ledger.draftTarget("one", 2, "grok")?.tab).toBe("a");
+});
+
 it("I05 迁出再移回同一轮，晚到的旧窗口不能覆盖未读与审批", () => {
   const { ledger, send, now } = fixture("codex");
   ledger.action(1, "one", "start", now, "test");

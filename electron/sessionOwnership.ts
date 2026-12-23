@@ -121,6 +121,12 @@ export class SessionOwnership {
     }
   }
 
+  /** 编辑请求只绑定当前窗口拥有的终端和主会话。 */
+  draftTarget(id: string, owner: number, provider: string) {
+    const t = this.live.get(id);
+    if (t?.owner === owner && t.provider === provider) return { tab: t.tab, session: t.session };
+  }
+
   /** 通知被点击时才查询当前窗口。 */
   owner(tab: string) {
     return [...this.live.values()].find(t => t.tab === tab)?.owner;

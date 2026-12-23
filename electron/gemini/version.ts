@@ -20,6 +20,7 @@ export type GeminiVersionProbeResult = {
 };
 
 const GEMINI_CTRL_G_MIN_VERSION = "0.38.0";
+// Windows 冷启动并发加载时版本命令可能超过 2.5 秒。查询仍发生在首次按键之前。
 const GEMINI_VERSION_PROBE_TIMEOUT_MS = 2500;
 const GEMINI_VERSION_PROBE_CACHE_TTL_MS = 60_000;
 
@@ -134,7 +135,7 @@ async function execGeminiVersionCommand(options: GeminiVersionProbeOptions, vers
 
   if (process.platform === "win32") {
     const commandLine = [versionCommand.command, ...versionCommand.args].map(quoteCmdArg).join(" ");
-    const output = await execFileText("cmd.exe", ["/d", "/s", "/c", commandLine]);
+    const output = await execFileText("cmd.exe", ["/d", "/s", "/c", commandLine], 12_000);
     return { output, command: commandLabel };
   }
 
@@ -149,14 +150,14 @@ async function execGeminiVersionCommand(options: GeminiVersionProbeOptions, vers
  * @param args 参数列表
  * @returns 输出文本
  */
-function execFileText(file: string, args: string[]): Promise<string> {
+function execFileText(file: string, args: string[], timeout = GEMINI_VERSION_PROBE_TIMEOUT_MS): Promise<string> {
   return new Promise((resolve, reject) => {
     execFile(
       file,
       args,
       {
         encoding: "utf8",
-        timeout: GEMINI_VERSION_PROBE_TIMEOUT_MS,
+        timeout,
         windowsHide: true,
         maxBuffer: 256 * 1024,
       },

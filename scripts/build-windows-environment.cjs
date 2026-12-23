@@ -18,6 +18,10 @@ if (process.platform === "win32") {
   const compiler = path.join(process.env.SystemRoot, "Microsoft.NET", "Framework", "v4.0.30319", "csc.exe");
   if (existsSync(compiler)) {
     execFileSync(compiler, [
+      "/nologo", "/optimize+", "/platform:anycpu",
+      "/out:" + path.resolve(__dirname, "../dist/electron/cf-prompt-editor.exe"), path.join(__dirname, "prompt-editor.cs"),
+    ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
+    execFileSync(compiler, [
       "/nologo", "/optimize+", "/reference:System.Web.Extensions.dll",
       "/out:" + path.resolve(__dirname, "../dist/electron/cfctl.exe"), path.join(__dirname, "cfctl.cs"),
     ], { stdio: "inherit", windowsHide: true, timeout: 30_000 });
