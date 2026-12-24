@@ -10,18 +10,34 @@ export interface ButtonProps extends React.ButtonHTMLAttributes<HTMLButtonElemen
   size?: 'default' | 'sm' | 'icon' | 'xs' | 'icon-sm';
 }
 
+/** 弹窗容器设为 true，里面的按钮用扁平样式；弹窗外保持带投影的样式。 */
+export const FlatButtonContext = React.createContext(false);
+
 export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
   ({ className, variant = 'default', size = 'default', ...props }, ref) => {
-    const base = 'inline-flex items-center justify-center rounded-lg text-sm font-apple-medium transition-all duration-apple ease-apple focus-visible:outline focus-visible:outline-2 outline-[var(--cf-accent)] disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap active:scale-[0.98]';
+    const flat = React.useContext(FlatButtonContext);
+    const base = cn(
+      'inline-flex items-center justify-center text-sm font-apple-medium transition-all duration-apple ease-apple disabled:opacity-40 disabled:pointer-events-none whitespace-nowrap active:scale-[0.98]',
+      flat
+        ? 'rounded-lg focus-visible:outline focus-visible:outline-2 outline-[var(--cf-accent)]'
+        : 'rounded-apple focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] focus-visible:ring-offset-2 focus-visible:ring-offset-[var(--cf-app-bg)]'
+    );
+    const solid = flat ? 'focus-visible:outline-offset-2' : 'shadow-apple hover:shadow-apple-md dark:shadow-apple-dark dark:hover:shadow-apple-dark-md';
     const variants: Record<NonNullable<ButtonProps['variant']>, string> = {
-      default: 'bg-[var(--cf-accent)] text-white hover:bg-[var(--cf-accent-hover)] focus-visible:outline-offset-2',
-      secondary: 'bg-[var(--cf-surface-solid)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-surface-hover)] border border-[var(--cf-border)] focus-visible:-outline-offset-1',
-      outline: 'border border-[var(--cf-border-strong)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-surface-hover)] focus-visible:-outline-offset-1',
-      ghost: 'focus-visible:-outline-offset-1 text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)]',
-      danger: 'bg-[var(--cf-red)] text-white hover:bg-[var(--cf-red-hover)] focus-visible:outline-offset-2',
-      success: 'bg-[var(--cf-green)] text-white hover:bg-[var(--cf-green-hover)] focus-visible:outline-offset-2',
-      warning: 'bg-[var(--cf-yellow)] text-[var(--cf-warning-foreground)] hover:bg-[var(--cf-yellow-hover)] focus-visible:outline-offset-2',
-      info: 'bg-[var(--cf-teal)] text-white hover:bg-[var(--cf-teal-hover)] focus-visible:outline-offset-2'
+      default: cn('bg-[var(--cf-accent)] text-white hover:bg-[var(--cf-accent-hover)]', solid),
+      secondary: cn(
+        'bg-[var(--cf-surface-solid)] text-[var(--cf-text-primary)] hover:bg-[var(--cf-surface-hover)] border border-[var(--cf-border)]',
+        flat ? 'focus-visible:-outline-offset-1' : 'shadow-apple-sm hover:shadow-apple dark:shadow-apple-dark-sm dark:hover:shadow-apple-dark'
+      ),
+      outline: cn(
+        'border text-[var(--cf-text-primary)] hover:bg-[var(--cf-surface-hover)]',
+        flat ? 'border-[var(--cf-border-strong)] focus-visible:-outline-offset-1' : 'border-[var(--cf-border)] hover:border-[var(--cf-border-strong)]'
+      ),
+      ghost: cn('text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)]', flat && 'focus-visible:-outline-offset-1'),
+      danger: cn('bg-[var(--cf-red)] text-white hover:bg-[var(--cf-red-hover)]', solid),
+      success: cn('bg-[var(--cf-green)] text-white hover:bg-[var(--cf-green-hover)]', solid),
+      warning: cn('bg-[var(--cf-yellow)] text-[var(--cf-warning-foreground)] hover:bg-[var(--cf-yellow-hover)]', solid),
+      info: cn('bg-[var(--cf-teal)] text-white hover:bg-[var(--cf-teal-hover)]', solid)
     };
     const sizes: Record<NonNullable<ButtonProps['size']>, string> = {
       default: 'h-10 px-4 py-2',

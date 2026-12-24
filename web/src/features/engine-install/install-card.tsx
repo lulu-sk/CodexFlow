@@ -2,7 +2,7 @@
 import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { AlertCircle, Check, ChevronRight, Copy, ExternalLink, GitBranch, Globe, Hexagon, KeyRound, Plus, RotateCw, ShieldCheck, TerminalSquare, X } from "lucide-react";
-import { Button } from "@/components/ui/button";
+import { Button, FlatButtonContext } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
 import { copyTextCrossPlatform } from "@/lib/clipboard";
@@ -67,7 +67,7 @@ function Floating({ anchor, width, onClose, label, children }: { anchor: () => H
     <div ref={box} role="dialog" aria-label={label} data-cf-install data-cf-focus-quiet="true" style={{ top: pos.top, left: pos.left, width, maxWidth: "calc(100vw - 24px)", maxHeight: "calc(100vh - " + (pos.top + 12) + "px)" }}
       className={cn("fixed z-[70] origin-top transition-[opacity,transform] duration-apple ease-apple motion-reduce:transition-none",
         shown ? "translate-y-0 scale-100 opacity-100" : "-translate-y-1 scale-[0.985] opacity-0")}>
-      {children}
+      <FlatButtonContext.Provider value={true}>{children}</FlatButtonContext.Provider>
     </div>,
     document.body,
   );
