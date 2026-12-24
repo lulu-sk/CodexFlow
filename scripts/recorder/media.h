@@ -248,8 +248,8 @@ struct Screen {
       vc->VideoProcessorSetStreamDestRect(processor.Get(), 0, TRUE, &crop);
     }
     for (auto &texture : textures) OK(dev->CreateTexture2D(&allocation, nullptr, &texture));
-    if (route == 2) {
-      for (auto &texture : textures) pass.bind(dev.Get(), texture.Get());
+    if (hevc) {
+      if (route == 2) for (auto &texture : textures) pass.bind(dev.Get(), texture.Get());
       return;
     }
     auto type = video(MFVideoFormat_H264, desc.Width, desc.Height, fps, true);

@@ -2,7 +2,7 @@ import { createServer } from "node:net";
 import { parentPort, workerData } from "node:worker_threads";
 import { Output, FilePathTarget, Mp4OutputFormat, EncodedPacket, EncodedVideoPacketSource, EncodedAudioPacketSource } from "mediabunny";
 
-const { id, file, fps, width, height, sound } = workerData;
+const { id, file, fps, width, height, sound, hdr = true } = workerData;
 // 同一会话只有一条有序管道，写盘跟不上时通过管道反压助手。
 const server = createServer(async (socket) => {
   server.close();
@@ -34,8 +34,9 @@ const server = createServer(async (socket) => {
         if (stamp !== frames || (!frames && !kind)) throw Error("timeline");
         if (kind) bytes = 0;
         await video.add(new EncodedPacket(data, kind ? "key" : "delta", stamp / fps, 1 / fps), frames ? undefined : {
-          decoderConfig: { codec: "hev1.2.4.L123.B0", codedWidth: width, codedHeight: height,
-            colorSpace: { primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: false } },
+          decoderConfig: { codec: hdr ? "hev1.2.4.L123.B0" : "hev1.1.6.L180.B0", codedWidth: width, codedHeight: height,
+            colorSpace: hdr ? { primaries: "bt2020", transfer: "pq", matrix: "bt2020-ncl", fullRange: false }
+              : { primaries: "bt709", transfer: "bt709", matrix: "bt709", fullRange: false } },
         });
         frames++;
       }

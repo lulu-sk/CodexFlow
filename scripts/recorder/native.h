@@ -4,6 +4,8 @@
 
 // 无预看时最多积压两张十位纹理。
 int ring = 1;
+// HEVC 同时支持十位 HDR 和超宽桌面的八位标准色，不改变采集色彩路径。
+bool hevc = false;
 struct NativeEncoder {
   HMODULE library{};
   IMFSinkWriter *sink{};
@@ -19,7 +21,7 @@ struct NativeEncoder {
   // 固定顺序写入，实际独立帧另由索引器核对。
   void packet(const void *bytes, DWORD length, bool key) {
     require(length && bytes, "hardware");
-    if (route == 2) {
+    if (hevc) {
       channel.send(bytes, length, key ? 1 : 0, written++);
       return;
     }
@@ -66,8 +68,8 @@ struct NvidiaEncoder final : NativeEncoder {
       throw "hardware";
     }
   }
-  // 同一显卡完成转换、预看和编码，预看关闭时仅需一张输入纹理。
-  void open(ID3D11Device *dev, int look, unsigned floor, bool reference) {
+  // 能力查询与正式编码使用同一块显卡和同一个驱动入口。
+  void connect(ID3D11Device *dev) {
     library = LoadLibraryExW(L"nvEncodeAPI64.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
     require(library, "hardware");
     check(symbol<decltype(&NvEncodeAPICreateInstance)>("NvEncodeAPICreateInstance")(&fn));
@@ -76,9 +78,28 @@ struct NvidiaEncoder final : NativeEncoder {
     params.device = dev;
     params.apiVersion = NVENCAPI_VERSION;
     check(fn.nvEncOpenEncodeSessionEx(&params, &session));
+  }
+  // 只在驱动明确报告超限时优先试 HEVC，旧驱动查询失败仍走原试录顺序。
+  bool exceedsAvc(ID3D11Device *dev, int w, int h) {
+    try {
+      connect(dev);
+      NV_ENC_CAPS_PARAM caps{NV_ENC_CAPS_PARAM_VER};
+      int maxWidth = 0, maxHeight = 0;
+      caps.capsToQuery = NV_ENC_CAPS_WIDTH_MAX;
+      check(fn.nvEncGetEncodeCaps(session, NV_ENC_CODEC_H264_GUID, &caps, &maxWidth));
+      caps.capsToQuery = NV_ENC_CAPS_HEIGHT_MAX;
+      check(fn.nvEncGetEncodeCaps(session, NV_ENC_CODEC_H264_GUID, &caps, &maxHeight));
+      return (maxWidth > 0 && w > maxWidth) || (maxHeight > 0 && h > maxHeight);
+    } catch (const char *) { return false; }
+  }
+  // 同一显卡完成转换、预看和编码，预看关闭时仅需一张输入纹理。
+  void open(ID3D11Device *dev, int look, unsigned floor, bool reference) {
+    connect(dev);
     NV_ENC_INITIALIZE_PARAMS init{NV_ENC_INITIALIZE_PARAMS_VER};
-    init.encodeGUID = route == 2 ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
-    init.presetGUID = NV_ENC_PRESET_P5_GUID;
+    init.encodeGUID = hevc ? NV_ENC_CODEC_HEVC_GUID : NV_ENC_CODEC_H264_GUID;
+    // 超宽高帧率桌面优先保证实时吞吐，普通录制和 HDR 沿用原档位。
+    const bool wideFast = hevc && route == 0 && fps >= 60;
+    init.presetGUID = wideFast ? NV_ENC_PRESET_P3_GUID : NV_ENC_PRESET_P5_GUID;
     init.tuningInfo = NV_ENC_TUNING_INFO_HIGH_QUALITY;
     init.darWidth = init.encodeWidth = width;
     init.darHeight = init.encodeHeight = height;
@@ -90,18 +111,18 @@ struct NvidiaEncoder final : NativeEncoder {
     cfg.version = NV_ENC_CONFIG_VER;
     check(fn.nvEncGetEncodePresetConfigEx(session, init.encodeGUID, init.presetGUID, init.tuningInfo, &preset));
     init.encodeConfig = &cfg;
-    cfg.profileGUID = route==2 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
+    cfg.profileGUID = route == 2 ? NV_ENC_HEVC_PROFILE_MAIN10_GUID : hevc ? NV_ENC_HEVC_PROFILE_MAIN_GUID : NV_ENC_H264_PROFILE_HIGH_GUID;
     cfg.gopLength = fps;
     cfg.frameIntervalP = 1;
-    if(route==2) {
+    if (hevc) {
       auto &h=cfg.encodeCodecConfig.hevcConfig;
-      h.idrPeriod=fps; h.repeatSPSPPS=1; h.pixelBitDepthMinus8=2; h.chromaFormatIDC=1;
+      h.idrPeriod=fps; h.repeatSPSPPS=1; h.pixelBitDepthMinus8=route == 2 ? 2 : 0; h.chromaFormatIDC=1;
       auto &v=h.hevcVUIParameters;
       v.videoSignalTypePresentFlag=v.colourDescriptionPresentFlag=1;
       v.videoFullRangeFlag=0;v.videoFormat=NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED;
-      v.colourPrimaries=NV_ENC_VUI_COLOR_PRIMARIES_BT2020;
-      v.transferCharacteristics=NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084;
-      v.colourMatrix=NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL;
+      v.colourPrimaries=route == 2 ? NV_ENC_VUI_COLOR_PRIMARIES_BT2020 : NV_ENC_VUI_COLOR_PRIMARIES_BT709;
+      v.transferCharacteristics=route == 2 ? NV_ENC_VUI_TRANSFER_CHARACTERISTIC_SMPTE2084 : NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
+      v.colourMatrix=route == 2 ? NV_ENC_VUI_MATRIX_COEFFS_BT2020_NCL : NV_ENC_VUI_MATRIX_COEFFS_BT709;
     }else{
     auto &avc = cfg.encodeCodecConfig.h264Config;
     avc.idrPeriod = fps;
@@ -115,7 +136,7 @@ struct NvidiaEncoder final : NativeEncoder {
     vui.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
     }
     auto &rc = cfg.rcParams;
-    rc.multiPass = NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
+    rc.multiPass = wideFast ? NV_ENC_MULTI_PASS_DISABLED : NV_ENC_TWO_PASS_QUARTER_RESOLUTION;
     rc.enableAQ = 1;
     rc.enableLookahead = look != 0;
     rc.lookaheadDepth = look;

@@ -3,6 +3,7 @@ import {
   AudioSample,
   AudioSampleSink,
   AudioSampleSource,
+  canEncodeVideo,
   VideoSample,
   VideoSampleSource,
   EncodedAudioPacketSource,
@@ -160,13 +161,19 @@ export async function render(
       redraw ? await track.getDisplayHeight() : 1,
     );
     const ctx = canvas.getContext("2d")!;
+    const bitrate = redraw ? exportBitrate(canvas.width, canvas.height,
+      mode === "current" ? 0 : Math.round((await track.computePacketStats(60)).averagePacketRate), mode) : 0;
+    // 浏览器硬编码能力和原生录制不同，按成片实际宽高选择提示版编码，纯剪不探测。
+    const options = { width: canvas.width, height: canvas.height, bitrate, hardwareAcceleration: "prefer-hardware" as const };
+    let outputCodec: "avc" | "hevc" | "vp9" = "avc";
+    if (redraw && !share && !await canEncodeVideo("avc", options))
+      outputCodec = await canEncodeVideo("hevc", options) ? "hevc" : "vp9";
     const video = redraw
       ? new VideoSampleSource({
-          codec: "avc",
+          codec: outputCodec,
           keyFrameInterval: 1,
-          bitrate: exportBitrate(canvas.width, canvas.height,
-            mode === "current" ? 0 : Math.round((await track.computePacketStats(60)).averagePacketRate), mode),
-          hardwareAcceleration: "prefer-hardware",
+          bitrate,
+          hardwareAcceleration: outputCodec === "vp9" ? "no-preference" : "prefer-hardware",
         })
       : new EncodedVideoPacketSource(codec);
     const audio = gains
@@ -329,11 +336,12 @@ export async function render(
       if (solo === undefined) {
         const v = (await check.getPrimaryVideoTrack())!,
           sink = new VideoSampleSink(v);
-        if (await v.getCodec() !== (redraw ? "avc" : codec)) throw Error("codec");
+        if (await v.getCodec() !== (redraw ? outputCodec : codec)) throw Error("codec");
+        if (redraw && (await v.getDisplayWidth() !== canvas.width || await v.getDisplayHeight() !== canvas.height)) throw Error("size");
         if (!redraw && codec === "hevc") {
           const after = await v.getColorSpace();
-          if (String(after.transfer) !== "pq" || String(after.primaries) !== "bt2020" || String(after.matrix) !== "bt2020-ncl" ||
-            after.fullRange !== false || before?.transfer !== after.transfer) throw Error("color");
+          if (!before || after.transfer !== before.transfer || after.primaries !== before.primaries ||
+            after.matrix !== before.matrix || after.fullRange !== false || before.fullRange !== false) throw Error("color");
         }
         for (const time of [0, finalStamp]) {
           const sample = await sink.getSample(time + 0.000001);

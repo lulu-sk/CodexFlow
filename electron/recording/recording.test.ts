@@ -16,7 +16,7 @@ import { execFileSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { finalize, headerOnly, idr, studio709 } from "./indexer";
-import { packetLimit, recordingFrameLimit, recordingIssue, checkVideo, encodingModes, probeAccepted, probeDelay, selectEncoding } from "./encoding";
+import { packetLimit, recordingFrameLimit, recordingIssue, checkVideo, encodingModes, probeAccepted, probeDelay, screenModes, selectEncoding } from "./encoding";
 import { fragmentView, mediaResponse } from "./mediaResponse";
 import { recordingScreens, region, validConfig, validMarks } from "./region";
 import { panelPreferences } from "./preferences";
@@ -76,6 +76,36 @@ describe("录屏选区和来源", () => {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  });
+  it("多屏按试写结果回退，不改变原来可用的编码、单屏、其他显卡和 HDR", async () => {
+    const adapter = "white 0.000\nadapter 10de 1b80";
+    for (const fps of [15,30,60,120]) {
+      const original = encodingModes(fps);
+      const modes = screenModes(original,3,adapter);
+      expect(modes.slice(0,-1)).toEqual(original);
+      expect(screenModes(original,1,adapter)).toBe(original);
+      expect(screenModes(original,2,"adapter 8086 10de")).toBe(original);
+      const hdr = encodingModes(fps,undefined,2,true);
+      expect(screenModes(hdr,2,adapter)).toBe(hdr);
+      expect(await selectEncoding(modes,async () => {})).toBe(original[0]);
+      const fallback = await selectEncoding(modes,async mode => { if (!mode.hevc) throw Error("hardware"); });
+      expect(fallback).toMatchObject({hevc:true,nv:true,color:0,bt709:true,legacy:false});
+      await expect(selectEncoding(modes,async () => { throw Error("hardware"); })).rejects.toThrow("hardware");
+    }
+  });
+  it("三屏任意划区按物理偏移合成，竖排和横排共用逻辑，奇数尾边不扩大取像", () => {
+    const displays = [{x:-1920,y:0,w:1920,h:1080},{x:0,y:-300,w:2560,h:1440},{x:2560,y:80,w:1920,h:1080}];
+    const crop = {x:-1463,y:-21,w:5225,h:903};
+    const expected = [
+      {x:0,y:-21,w:2560,h:903,left:1463,top:0},
+      {x:-1463,y:0,w:1463,h:882,left:0,top:21},
+      {x:2560,y:80,w:1202,h:802,left:4023,top:101},
+    ];
+    /** 交换坐标轴覆盖上下堆叠的三屏。 */
+    const rotate = ({x,y,w,h}: typeof crop) => ({x:y,y:x,w:h,h:w});
+    expect(region(crop,displays).parts).toEqual(expected);
+    expect(region(rotate(crop),displays.map(rotate)).parts).toEqual(expected.map(p => ({...rotate(p),left:p.top,top:p.left})));
+    expect(region({x:-100,y:-200,w:4200,h:100},displays)).toMatchObject({screens:displays,parts:[{w:2560,left:100}]});
   });
   it("兼容档不改策略，质量档失败后重试，磁盘和 HDR 错误直接上报", async () => {
     expect(encodingModes(15, "28")).toMatchObject([{ legacy: true, bt709: false, minQP: 0 }]);
@@ -163,6 +193,52 @@ describe("录屏选区和来源", () => {
     expect(studio709(box.subarray(0, 22))).toBe(false);
     box[29] |= 0x80;
     expect(studio709(box)).toBe(false);
+  });
+  it("重复准备合并试录，只缓存成功档位并限制跨窗口缓存大小", async () => {
+    const modes = encodingModes(60);
+    const cache = { modes:new Map(), pending:new Map(), key:"small" };
+    let probes = 0;
+    /** 每次调用代表一次实际试写。 */
+    async function probe() { probes++; }
+    await Promise.all([selectEncoding(modes,probe,cache),selectEncoding(modes,probe,cache)]);
+    await selectEncoding(modes,probe,cache);
+    expect(probes).toBe(1);
+    expect(cache.pending.size).toBe(0);
+    cache.key = "large";
+    let attempts = 0;
+    await expect(selectEncoding(modes,async () => {
+      attempts++;
+      throw Object.assign(Error("cancel"),{name:"AbortError"});
+    },cache)).rejects.toThrow("cancel");
+    expect(attempts).toBe(1);
+    expect(cache.pending.size).toBe(0);
+    await expect(selectEncoding(modes,async () => { throw Error("space"); },cache)).rejects.toThrow("space");
+    expect(cache.pending.size).toBe(0);
+    await selectEncoding(modes,probe,cache);
+    expect(probes).toBe(2);
+    for (let i=0;i<16;i++) await selectEncoding(modes,probe,{...cache,key:String(i)});
+    expect(cache.modes.size).toBe(16);
+    expect(cache.modes.has("small")).toBe(false);
+  });
+  it("显卡报告超出 AVC 尺寸时先试 HEVC，失败仍尝试兼容档", async () => {
+    const modes = screenModes(encodingModes(60),2,"adapter 10de 1b80");
+    const tried: boolean[] = [];
+    const result = await selectEncoding(modes,async (mode,checkAvc) => {
+      tried.push(mode.hevc);
+      if (checkAvc) throw Error("avcLimit");
+      if (mode.hevc) throw Error("hardware");
+    });
+    expect(tried).toEqual([false,true,false]);
+    expect(result).toBe(modes[0]);
+    tried.length = 0;
+    const cache = { modes:new Map(), key:"wide" };
+    await selectEncoding(modes,async (mode,checkAvc) => {
+      tried.push(mode.hevc);
+      if (checkAvc) throw Error("avcLimit");
+      return 1500;
+    },cache);
+    expect(tried).toEqual([false,true]);
+    expect(cache.modes.get(cache.key)).toBe(modes.at(-1));
   });
   it("全部偏慢选写出且最快的档，超时或降档不污染下次开录", async () => {
     for (const modes of [encodingModes(60), encodingModes(60, undefined, 2), encodingModes(120), encodingModes(60, undefined, 2, true)]) {
