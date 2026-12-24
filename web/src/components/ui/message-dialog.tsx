@@ -41,7 +41,7 @@ export function MessageDialogHost() {
     <Dialog open onOpenChange={() => messageDialogs.finish(request, false)}>
       <DialogContent role="alertdialog" aria-modal="true" aria-labelledby={id}
         aria-describedby={message ? id + "-body" : undefined} data-cf-dialog-enter-auto-confirm="false"
-        className={request.checksLabel ? "w-[min(540px,calc(100vw-2rem))] p-5" : "w-[min(408px,calc(100vw-2rem))] p-5"}
+        className={request.checksLabel ? "cf-panel w-[min(540px,calc(100vw-2rem))] p-5" : "cf-panel w-[min(408px,calc(100vw-2rem))] p-5"}
         onKeyDown={(event) => {
           event.stopPropagation();
           if (event.key !== "Tab") return;
@@ -54,7 +54,7 @@ export function MessageDialogHost() {
           {title || t("notice")}
         </DialogTitle>
         {message && <DialogDescription id={id + "-body"}
-          className="mt-2 max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm leading-6 [overflow-wrap:anywhere]">
+          className="mt-2 max-h-[50vh] overflow-y-auto whitespace-pre-wrap text-sm leading-6 text-[var(--cf-panel-secondary)] [overflow-wrap:anywhere]">
           {message}
         </DialogDescription>}
         {request.details?.map(({ label, text, hidePreview }, index) => (
@@ -70,7 +70,7 @@ export function MessageDialogHost() {
           {request.checksLabel && <legend className="mb-1 text-xs text-[var(--cf-text-secondary)]">{request.checksLabel}</legend>}
           {request.checks.map(({ label }, index) => (
             <label key={index} className="flex cursor-pointer items-start gap-2 py-1 text-sm leading-5">
-              <input type="checkbox" className="mt-1 shrink-0" checked={checked.includes(index)}
+              <input type="checkbox" className="mt-0.5" checked={checked.includes(index)}
                 onChange={event => setChecked(event.target.checked ? [...checked, index] : checked.filter(i => i !== index))} />
               {label}
             </label>

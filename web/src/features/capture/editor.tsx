@@ -1253,7 +1253,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
         move={target => scrollControls.current.move?.(target)} scale={{x:sx,y:sy}}
         resume={() => setReselect(false)} stop={stopScroll} command={action => scrollControls.current.command?.(action)} />}
       {clearing && <div className="absolute inset-0 z-20 bg-black/40" onClick={() => setClearing(false)}>
-        <div role="alertdialog" className="absolute -translate-x-1/2 -translate-y-1/2 rounded-apple bg-[#1b1c20] p-4 text-sm text-white shadow-lg" style={center}>
+        <div role="alertdialog" data-cf-focus-quiet="true" className="absolute -translate-x-1/2 -translate-y-1/2 rounded-apple bg-[#1b1c20] p-4 text-sm text-white shadow-lg" style={center}>
           <p>{t(clearing === "history" ? "clearHistoryConfirm" : "clearConfirm")}</p><div className="mt-4 flex justify-end gap-4">
             <button autoFocus onClick={() => setClearing(false)}>{t("cancel")}</button>
             <button className="rounded bg-red-600 px-3 py-1" onClick={() => {
