@@ -70,7 +70,8 @@ it("重混按原时间轴恢复分段音量，裁剪不重置静音", () => {
 });
 import { captureName, normalizeCapture } from "../../../../electron/captureSettings";
 import { classify } from "../../../../electron/feedback/ocr";
-import { scrollOffset } from "./desktop-scroll";
+import { scrollDelta, scrollOffset, scrollRange } from "./desktop-scroll";
+import { fitScrollBox, scrollPosition, scrollWindows } from "./scroll-layout";
 import { defaults, outlineColor, sequence } from "./options";
 import { comparisonRects, splitTranslation, translationRegions, translationRows } from "./translation-image";
 import { formulaText, tableText } from "./pin-image";
@@ -89,8 +90,34 @@ it("贴图八个方向等比缩放，拖边忽略平行位移", () => {
   }
 });
 import { captionLine, hits, constrain, control, handles, textLeader, textRows, translateShape, turnPoint } from "./objects";
-import { defaultPrivacy, isMasked, toggleGroup, type Unit } from "./privacy";
-import { dimensions, ordered, protectedLayers, type Capture, type Shape } from "./image";
+import { defaultPrivacy, intersect, isMasked, toggleGroup, type Unit } from "./privacy";
+
+it("长截图的独立预览随方向贴边，浮层和拖动后的工具栏避开穿透区域", () => {
+  const area = {x:0,y:0,w:1440,h:900};
+  for (const rect of [{x:200,y:250,w:610,h:430},{x:12,y:8,w:1260,h:880},{x:800,y:300,w:640,h:600}]) {
+    const panel = scrollPosition(rect,area)!;
+    const {bar,slots} = panel;
+    const moved = fitScrollBox(slots,{...bar,x:rect.x+40,y:rect.y+50})!;
+    expect(intersect(rect,moved)).toBeNull();
+    for (const horizontal of [true,false]) {
+      const view = {w:horizontal ? 1400 : 610,h:horizontal ? 430 : 900,horizontal};
+      const {preview,popup} = scrollWindows(panel,bar,view,{x:bar.x+bar.w/2,y:bar.y+bar.h/2});
+      const boxes = [bar,popup!,preview!];
+      for (const [i,b] of boxes.entries()) {
+        expect(b.x).toBeGreaterThanOrEqual(0);
+        expect(b.y).toBeGreaterThanOrEqual(0);
+        expect(b.x+b.w).toBeLessThanOrEqual(area.w);
+        expect(b.y+b.h).toBeLessThanOrEqual(area.h);
+        for (const other of [rect,...boxes.slice(0,i)]) expect(intersect(b,other)).toBeNull();
+      }
+      if (rect.x===200) {
+        if (horizontal) expect(preview!.y+preview!.h).toBeLessThan(rect.y);
+        else expect(preview!.x).toBeGreaterThan(rect.x+rect.w);
+      }
+    }
+  }
+});
+import { decodePixels, dimensions, ordered, protectedLayers, type Capture, type Shape } from "./image";
 import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, windowRegion } from "./screen-layout";
 
 const full = { x: 0, y: 0, w: 800, h: 600 };
@@ -316,12 +343,67 @@ it("邮箱被拆成多个词时保留标签，只返回位置和遮挡建议", (
   expect(units[1]).not.toHaveProperty("text");
 });
 
+it("横纵向回滚只移动视口，两端裁剪保留当前屏幕，继续向前可重新扩展", () => {
+  expect(scrollRange(100,100,0,-30)).toEqual({start:-30,end:100,length:130,position:0});
+  expect(scrollRange(100,160,60,-25)).toMatchObject({length:160,position:35});
+  expect(scrollRange(100,160,60,-25,"end")).toMatchObject({length:135,position:35});
+  expect(scrollRange(100,130,30,-45,"end")).toEqual({start:-15,end:85,length:100,position:0});
+  expect(scrollRange(100,130,0,45,"start")).toEqual({start:45,end:145,length:100,position:0});
+  expect(scrollRange(100,160,35,0,"start")).toMatchObject({length:125,position:0});
+  expect(scrollRange(100,125,0,38)).toMatchObject({length:138,position:38});
+});
+
 it("滚动只追加新增高度，重复帧和纯色区域不增长", () => {
   const rows = Uint32Array.from({ length: 160 }, (_,i) => i * 37);
   const before = rows.slice(0,100);
   expect(scrollOffset(before, rows.slice(60))).toBe(60);
   expect(scrollOffset(before,before)).toBe(0);
   expect(scrollOffset(new Uint32Array(100),new Uint32Array(100))).toBe(0);
+  const repeating = rows.map((_,i) => i%8);
+  expect(scrollOffset(repeating,repeating)).toBe(0);
+  // 等高重复条纹错开三行后，同时能匹配多个滚动距离，不能猜测位移。
+  expect(scrollOffset(repeating,repeating.map(i=>(i+3)%8))).toBe(0);
+  expect(scrollOffset(before,rows.slice(30,120))).toBe(0);
+  expect(scrollOffset(rows.slice(60),before)).toBe(0);
+});
+
+it("动图改变大片像素时用正文定位，原地播放、正反滚动和无法定位的画面分别处理", () => {
+  /** 模拟固定栏、带有重复像素行的正文和滚动中播放的动图。 */
+  const page = (offset:number,frame:number) => Uint32Array.from({length:400},(_,i) => {
+    const y=i+offset;
+    if (i<36 || i>=364) return i;
+    return y>=145 && y<290 ? frame*1000+y : 500+Math.floor(y/3);
+  });
+  const start = page(0,1), moved = page(41,2);
+  expect(scrollOffset(start,moved)).toBe(0);
+  expect(scrollDelta(start,moved)).toBe(41);
+  expect(scrollDelta(moved,start)).toBe(-41);
+  expect(scrollDelta(start,page(0,2))).toBe(0);
+  expect(scrollDelta(start,page(500,2))).toBeUndefined();
+  const stripes = start.map((_,i)=>i%8);
+  expect(scrollDelta(stripes,stripes.map(i=>(i+3)%8))).toBeUndefined();
+});
+
+it("固定页头页脚不影响正文位移，跳过过远或内容不相关的帧", () => {
+  /** 两端各固定十行，中间文档按给定偏移滚动。 */
+  const page = (offset:number) => Uint32Array.from({length:100},(_,i) => i<10 || i>=90 ? i : 100+i+offset);
+  expect(scrollOffset(page(0),page(37))).toBe(37);
+  expect(scrollOffset(page(0),page(95))).toBe(0);
+  expect(scrollOffset(page(0),page(300))).toBe(0);
+});
+
+it("桌面取帧保留字节为零时，快速解码路径也输出不透明像素", async () => {
+  const pixels = new Uint8Array([9,8,7,0,6,5,4,10]);
+  vi.stubGlobal("VideoFrame",class {
+    constructor(readonly bytes: Uint8ClampedArray) {}
+    copyTo() {}
+    close() {}
+  });
+  vi.stubGlobal("createImageBitmap",vi.fn().mockResolvedValue({}));
+  try {
+    await decodePixels(pixels,2,1);
+    expect(createImageBitmap).toHaveBeenCalledWith(expect.objectContaining({ bytes:new Uint8ClampedArray([9,8,7,255,6,5,4,255]) }));
+  } finally { vi.unstubAllGlobals(); }
 });
 
 it("前景窗口截断遮挡链，当前屏与桌面仍可选，共边只命中右侧窗口", () => {

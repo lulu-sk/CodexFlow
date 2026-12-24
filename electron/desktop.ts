@@ -1,11 +1,11 @@
-import { app, BrowserWindow, desktopCapturer, ipcMain, Menu, screen } from "electron";
+import { app, BrowserWindow, desktopCapturer, globalShortcut, ipcMain, Menu, screen } from "electron";
 import { CaptureHistory, historyPath, validBox, type PinEntry, type PinState } from "./captureHistory";
 import { execFile, spawn } from "node:child_process";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
-import { DEFAULT_CAPTURE, groups, hdrOptions, type CaptureSettings } from "./captureSettings";
-import { checkHdr, desktopSession, type SaveHdr } from "./desktopHdr";
+import { DEFAULT_CAPTURE, groups, hdrOptions, scrollShortcuts, type CaptureSettings } from "./captureSettings";
+import { checkHdr, desktopSession, type SaveDesktopImage } from "./desktopHdr";
 import { PIN_MARGIN, pinAnchor, pixelBox } from "./captureGeometry";
 
 export type Box = { x: number; y: number; w: number; h: number };
@@ -111,7 +111,7 @@ async function streamDesktop(child: ReturnType<typeof prepareGrab>, win: Browser
   } finally { clearTimeout(timeout); }
 }
 
-/** 滚动窗口只传回用户选定的小块。 */
+/** 没有常驻助手时使用一次性截图。 */
 async function grab(args: string[]): Promise<DesktopFrame> {
   const { stdout } = await promisify(execFile)(desktopHelper, args, { encoding: "buffer", windowsHide: true, timeout: 8000, maxBuffer: 129000000 });
   return parseFrame(stdout,stdout.length);
@@ -566,7 +566,7 @@ function feedbackPanels(value: unknown, png: Buffer): DesktopLayout["units"] {
 
 /** 只允许发起截图的窗口接收最终成图；窗口关闭、崩溃或换屏立即释放原图。 */
 export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, validate: (png: Uint8Array) => Buffer,
-  words: Parameters<typeof openPin>[2], saveHdr?: SaveHdr): Promise<DesktopResult> {
+  words: Parameters<typeof openPin>[2], saveImage?: SaveDesktopImage): Promise<DesktopResult> {
   if (overlay || owner.isDestroyed()) throw Error("busy");
   if (!owner.isVisible() || owner.isMinimized()) layout = { ...layout, units: [], regions: [], dialog: undefined };
   if (standby && standby.owner !== owner) standby.win.destroy();
@@ -579,24 +579,58 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
   let result: DesktopResult = null;
   const history = desktopHistory();
   let crop: Box | undefined;
+  const scrollKeys: string[] = [];
+  /** 仅释放本次长截图实际注册的按键，不能覆盖用户已有的快捷键。 */
+  function releaseScrollKeys() {
+    crop = undefined;
+    for (const key of scrollKeys) globalShortcut.unregister(key);
+    scrollKeys.length = 0;
+  }
   /** 让滚轮直接到选区下的真实窗口，工具条留在选区外。 */
   function aperture(box?: Box) {
     if (!windows) throw Error("platform");
-    if (!box) {
-      win.setShape([]);
-      win.focus();
-      crop = undefined;
+    if (box === undefined) {
+      releaseScrollKeys();
+      try {
+        win.setShape([]);
+        win.focus();
+      } catch {
+        // 无法恢复鼠标区域时不能遗留置顶的半透明窗口。
+        closeSurface();
+      }
       return;
     }
     const [width, height] = win.getContentSize();
-    if (![box.x,box.y,box.w,box.h].every(Number.isFinite) || box.x < 0 || box.y < 0 || box.w < 24 || box.h < 48 ||
+    if (!box || ![box.x,box.y,box.w,box.h].every(Number.isFinite) || box.x < 0 || box.y < 0 || box.w < 24 || box.h < 48 ||
         box.x+box.w > width+1e-6 || box.y+box.h > height+1e-6) throw Error("crop");
+    // 拖动控制器只允许沿一个轴平移，不重建快捷键，也不放大原选区。
+    if (crop && (crop.w !== box.w || crop.h !== box.h || (crop.x !== box.x && crop.y !== box.y))) throw Error("crop");
     // 窗口穿透区域向外取整，实际截取仍使用原选区的物理边界。
     const x=Math.floor(box.x), y=Math.floor(box.y), w=Math.ceil(box.x+box.w)-x, h=Math.ceil(box.y+box.h)-y;
     if (Math.max(y,height-y-h,x,width-x-w) < 56) throw Error("crop");
+    win.setIgnoreMouseEvents(false);
     win.setShape([{ x: 0, y: 0, width, height: y }, { x: 0, y: y+h, width, height: height-y-h },
       { x: 0, y, width: x, height: h }, { x: x+w, y, width: width-x-w, height: h }].filter(b => b.width > 0 && b.height > 0));
+    if (crop) {
+      crop.x = box.x;
+      crop.y = box.y;
+      return;
+    }
+    return registerScrollKeys(box);
+  }
+  /** 选区不动时可以单独交还系统保存框的按键，取消后恢复。 */
+  function registerScrollKeys(box: Box) {
     crop = box;
+    for (const [key, action] of Object.entries(scrollShortcuts)) {
+      try {
+        if (!globalShortcut.isRegistered(key) && globalShortcut.register(key, () => {
+          if (crop !== box || win.isDestroyed()) return;
+          if (action === "cancel") closeSurface();
+          else win.webContents.send("desktop:scroll", action);
+        })) scrollKeys.push(key);
+      } catch { /* 被占用的键仍可通过窗口内按键或工具栏操作。 */ }
+    }
+    return Object.keys(scrollShortcuts).filter(key => !scrollKeys.includes(key));
   }
   /** 句柄只由主进程从本地窗口读取。 */
   const handle = (w: BrowserWindow) => String(w.getNativeWindowHandle().readUInt32LE());
@@ -621,6 +655,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
     const session=stream && desktopSession(stream,monitors,area);
     const hdr=monitors.length ? session?.hdr : undefined;
     let savingHdr=false, finding=false;
+    let providePng: ((bytes?: Uint8Array) => void) | undefined;
     // 全屏窗口只有一个缩放比例，记录各物理屏的比例供选区导出时使用。
     if (windows) for (const display of frame.displays) {
       const center = { x: display.x + Math.floor(display.w / 2), y: display.y + Math.floor(display.h / 2) };
@@ -635,7 +670,8 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
     ]);
     let viewed: Awaited<ReturnType<CaptureHistory["screen"]>> & {index:number} | undefined;
     let historyShown=false;
-    ipcMain.handle("desktop.action", async (event, name, value) => {
+    let wheelTime = 0;
+    ipcMain.handle("desktop.action", async (event, name, value, auto) => {
       if (win.isDestroyed() || win.webContents !== event.sender || event.senderFrame !== event.sender.mainFrame) throw Error("forbidden");
       switch (name) {
         case "live": historyShown=false;return;
@@ -643,13 +679,33 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           if (!session || historyShown || crop || savingHdr || finding) return;
           finding=true;
           try { return await session.element(value); } finally { finding=false; }
+        case "savePng": {
+          if (!saveImage || !crop || savingHdr || providePng) throw Error("save");
+          const paused = crop;
+          releaseScrollKeys();
+          // 文件位置只留在主进程。选好位置后才写入成图，窗口关闭也会结束等待。
+          const image = new Promise<Uint8Array | undefined>(resolve => { providePng=resolve; });
+          try {
+            return await saveImage(event.sender,"png",async () => {
+              const bytes = await Promise.race([image,done]);
+              if (!bytes || win.isDestroyed()) throw Error("image");
+              return validate(bytes);
+            });
+          } finally {
+            providePng=undefined;
+            if (!win.isDestroyed()) registerScrollKeys(paused);
+          }
+        }
+        case "png":
+          providePng?.(value);
+          return;
         case "hdr": {
           if (!hdr || historyShown || crop || savingHdr) throw Error("hdr");
           if (value?.format===undefined) return hdr(value);
-          if (!saveHdr || !checkHdr(value,monitors,area)) throw Error("hdr");
+          if (!saveImage || providePng || !checkHdr(value,monitors,area)) throw Error("hdr");
           savingHdr=true;
           try {
-            return await saveHdr(event.sender,value.format,async()=>{
+            return await saveImage(event.sender,value.format,async()=>{
               const data=await hdr(value);
               if (!Buffer.isBuffer(data)) throw Error("hdr");
               return data;
@@ -732,12 +788,30 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           viewed=undefined;
           return {pending};
         }
-        case "aperture": return aperture(value);
+        case "aperture":
+          if (providePng || (value !== undefined && (historyShown || savingHdr))) throw Error("invalid");
+          return aperture(value);
+        case "wheel":
         case "strip": {
           if (!crop) throw Error("crop");
           const [width, height] = win.getContentSize();
           const sx = area.w / width, sy = area.h / height;
           const {x,y,w,h} = pixelBox(crop,sx,sy);
+          if (name === "wheel") {
+            const step = ["up", "down", "left", "right"].indexOf(value);
+            if (step < 0 || typeof auto !== "boolean" || !session || !win.isVisible()) throw Error("wheel");
+            if (performance.now() - wheelTime < 100) return false;
+            wheelTime = performance.now();
+            return session.wheel({ x:area.x+x, y:area.y+y, w, h }, step, auto);
+          }
+          if (session) {
+            try { return await session.strip({ x:area.x+x, y:area.y+y, w, h }); }
+            catch (error) {
+              // 退出时窗口和管道会立即关闭，丢弃在途帧，正常采集错误仍上报。
+              if (!crop || win.isDestroyed()) return;
+              throw error;
+            }
+          }
           return grab([area.x+x,area.y+y,w,h].map(String));
         }
         default: throw Error("invalid");
@@ -754,6 +828,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
     return result;
   } finally {
     clearTimeout(timeout);
+    releaseScrollKeys();
     ipcMain.removeHandler("desktop.action");
     screen.off("display-metrics-changed", close);
     screen.off("display-added", close);

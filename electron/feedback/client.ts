@@ -5,7 +5,7 @@ import { dirname, isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { captureName, DEFAULT_CAPTURE, historyKinds } from "../captureSettings";
 import { historyPath, validBox } from "../captureHistory";
-import { hasHdr, type SaveHdr } from "../desktopHdr";
+import { hasHdr, type SaveDesktopImage } from "../desktopHdr";
 import { release } from "node:os";
 import { clearOpenPins, desktopHelper, desktopHistory, focusedPinGroup, historyError, isEditor, openDesktop, openPin, prepareDesktop, setDesktopHistory, throughPins, type DesktopLayout } from "../desktop";
 import { registerCaptureShortcuts } from "./captureShortcuts";
@@ -117,10 +117,8 @@ export function registerCapture(allowed: (win: BrowserWindow) => boolean, settin
     }
   });
   const lastTranslation=recentCapture<TranslationResult>();
-  /** 先确认保存位置再编码。仅桌面截图会话能递交 HDR 编码请求。 */
-  const save = async (
-    sender: Electron.WebContents, format: Parameters<SaveHdr>[1] | "png", encode: () => Promise<Buffer>,
-  ) => {
+  /** 用户确认路径后才写入，取消时不请求编码结果。 */
+  const save: SaveDesktopImage = async (sender, format, encode) => {
     const { capture = DEFAULT_CAPTURE, captureLastSaveFolder } = settings.getSettings();
     const folder = await saveLocation(capture.saveFolder, captureLastSaveFolder);
     const name = captureName(capture.datedName).slice(0,-3)+format;

@@ -10,8 +10,208 @@ import Session from "./session";
 import * as captureImage from "./image";
 import { defaultPrivacy } from "./privacy";
 import { readMarkOptions } from "./preferences";
+import { stitch } from "./scroll";
+import { desktopScroll } from "./desktop-scroll";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key, i18n: { language: "en" } }) }));
+
+it("长截图取帧卡住也能退出，保存期间保留预览，取消或失败后继续同一次拼接", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
+  vi.useFakeTimers();
+  const host = document.createElement("div"), root = createRoot(host);
+  const full = { x:0,y:0,w:800,h:600 }, rect = { x:60,y:90,w:240,h:160 };
+  const bitmap = Object.assign(document.createElement("canvas"),{width:800,height:600,close:vi.fn()});
+  const initial = { shot:{bitmap,full,regions:[],units:[],desktop:true},rect,shapes:[],native:true,rounded:false,shadow:false,privacy:defaultPrivacy("input",DEFAULT_CAPTURE) };
+  const aperture = vi.fn(), strip = vi.fn(() => new Promise(()=>{})), cancel=vi.fn(), copy=vi.fn(), save=vi.fn().mockResolvedValue(false);
+  const pin = vi.fn(), ocr = vi.fn().mockResolvedValue("长图文字"), writeText = vi.fn();
+  const onScrollShortcut = vi.fn(), unsubscribe = vi.fn();
+  onScrollShortcut.mockReturnValue(unsubscribe);
+  let cancelSave!: () => void;
+  const savePng = vi.fn(async (encode:()=>Promise<Uint8Array>) => {
+    await encode();
+    return new Promise<boolean>(resolve => { cancelSave=() => resolve(false); });
+  });
+  vi.stubGlobal("desktopCapture",{scroll:true,aperture,strip,onScrollShortcut,savePng});
+  vi.stubGlobal("host",{capture:{copy,save,ocr}});
+  vi.stubGlobal("navigator",{clipboard:{writeText}});
+  const cropBitmap = vi.fn(async (_canvas:OffscreenCanvas,_x:number,_y:number,width:number,height:number) => ({width,height,close:vi.fn()}));
+  vi.stubGlobal("createImageBitmap",cropBitmap);
+  const ctx = { clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn(),getImageData:()=>({data:new Uint8ClampedArray(rect.w*rect.h*4)}) };
+  vi.stubGlobal("OffscreenCanvas",class {
+    width = rect.w;
+    height = rect.h;
+    getContext = () => ctx;
+    transferToImageBitmap = () => ({width:rect.w,height:rect.h,close:vi.fn()});
+  });
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype,"toDataURL").mockReturnValue("data:image/png;base64,AA==");
+  const encode = vi.spyOn(captureImage,"encode").mockResolvedValue(Object.assign(new Blob(),{arrayBuffer:async()=>new ArrayBuffer(1)}));
+  /** 同时覆盖工具栏和键盘入口。 */
+  const key = (key:string,ctrlKey=false) => window.dispatchEvent(new KeyboardEvent("keydown",{key,ctrlKey}));
+  try {
+    await act(async () => root.render(<Editor initial={initial} liveDesktop selectedInitially feedback={false} onCancel={cancel} onConfirm={vi.fn()} onPin={pin}/>));
+    await act(async () => { key("l"); await vi.advanceTimersByTimeAsync(160); });
+    expect(strip).toHaveBeenCalledOnce();
+    expect(host.querySelector("[data-scroll-preview] canvas")).toBeTruthy();
+    const crop = host.querySelector<HTMLButtonElement>('[data-scroll-capture] [title="crop"]')!;
+    await act(async () => { crop.click(); });
+    expect(crop.getAttribute("aria-expanded")).toBe("true");
+    expect(host.querySelector('[role="group"] [aria-label="trimTop"]')).toBeTruthy();
+    expect(host.querySelector('[data-scroll-capture] [title="save"]')).toBeTruthy();
+    await act(async () => { crop.click(); });
+    await act(async () => { key("a"); });
+    expect(host.querySelector('[data-scroll-capture] [title^="scrollPause"]')).toBeTruthy();
+    await act(async () => { onScrollShortcut.mock.calls[0][0]("auto"); });
+    expect(host.querySelector('[data-scroll-capture] [title^="scrollPlay"]')).toBeTruthy();
+    expect(host.querySelector(".cursor-progress")).toBeNull();
+    await act(async () => { host.querySelector("[data-capture-editor] .cursor-default")!.dispatchEvent(new MouseEvent("contextmenu",{bubbles:true})); });
+    expect(cancel).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-capture-tools]")).toBeTruthy();
+    await act(async () => { key("l"); await vi.advanceTimersByTimeAsync(160); key("Escape"); });
+    expect(cancel).toHaveBeenCalledOnce();
+    expect(aperture.mock.calls).toEqual([[rect],[],[rect],[]]);
+    await act(async () => { key("l"); });
+    const preview = host.querySelector("[data-scroll-preview] canvas");
+    await act(async () => { key("a"); });
+    await act(async () => {
+      host.querySelector<HTMLButtonElement>('[data-scroll-capture] [title="save"]')!.click();
+      key("c",true);
+    });
+    expect(savePng).toHaveBeenCalledOnce();
+    expect(cropBitmap).toHaveBeenCalledWith(expect.any(OffscreenCanvas),0,0,rect.w,rect.h);
+    expect(save).not.toHaveBeenCalled();
+    expect(host.querySelector("[data-capture-tools]")).toBeNull();
+    expect(host.querySelector("[data-scroll-capture] button")).toBeNull();
+    expect(host.querySelector("[data-scroll-capture] [role=status]")?.textContent).toContain("scrollSaving");
+    expect(host.querySelector("[data-scroll-preview] canvas")).toBe(preview);
+    expect(host.contains(bitmap)).toBe(true);
+    await act(async () => { cancelSave(); });
+    expect(host.querySelector("[data-capture-tools]")).toBeNull();
+    expect(host.querySelector('[data-scroll-capture] [title^="scrollPlay"]')).toBeTruthy();
+    expect(host.querySelector("[data-scroll-preview] canvas")).toBe(preview);
+    expect(copy).not.toHaveBeenCalled();
+    const result = encode.mock.calls[0][0];
+    expect(result.shot.long).toBe(true);
+    expect(result.shot.bitmap.close).toHaveBeenCalledOnce();
+    savePng.mockRejectedValueOnce(Error("write"));
+    await act(async () => { key("s",true); });
+    expect(host.querySelector("[data-scroll-capture] [role=status]")?.textContent).toContain("scrollSaveFailed");
+    expect(host.querySelector("[data-scroll-preview] canvas")).toBe(preview);
+    expect(aperture).toHaveBeenCalledTimes(5);
+    await act(async () => { key("c",true); });
+    expect(encode.mock.calls[1][0].shot.long).toBe(true);
+    expect(copy).toHaveBeenCalledOnce();
+    // 撤销长图回到原选区，检查下层窗口获得焦点时传过来的操作。
+    await act(async () => { key("z",true); });
+    await act(async () => { key("l"); });
+    const shortcut = onScrollShortcut.mock.calls[0][0];
+    await act(async () => { shortcut("reselect"); });
+    expect(host.querySelector("[role=alertdialog]")).toBeTruthy();
+    await act(async () => { host.querySelector<HTMLButtonElement>("[role=alertdialog] button:last-child")!.click(); });
+    expect(host.querySelector("[data-capture-tools]")).toBeTruthy();
+    await act(async () => { key("l"); });
+    await act(async () => { shortcut("pin"); shortcut("save"); });
+    expect(pin).toHaveBeenCalledOnce();
+    expect(pin.mock.calls[0][1].shot.long).toBe(true);
+    expect(savePng).toHaveBeenCalledTimes(2);
+    await act(async () => { key("z",true); });
+    await act(async () => { key("l"); });
+    await act(async () => { window.dispatchEvent(new KeyboardEvent("keydown",{key:"C",shiftKey:true})); });
+    expect(ocr).toHaveBeenCalledOnce();
+    expect(writeText).toHaveBeenCalledWith("长图文字");
+    expect(copy).toHaveBeenCalledOnce();
+    act(() => root.render(null));
+    expect(unsubscribe).toHaveBeenCalledOnce();
+  } finally {
+    act(()=>root.unmount());vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
+
+it("连续小步滚动不等静止帧，慢取图不排队，超过 120 帧仍拼接且到底自动停", async () => {
+  vi.useFakeTimers();
+  // 让滚轮节流与模拟取图使用同一个时钟。
+  vi.spyOn(performance,"now").mockImplementation(()=>Date.now());
+  const rect = { x:0,y:0,w:32,h:80 };
+  const bitmap = Object.assign(document.createElement("canvas"),{width:rect.w,height:rect.h,close:vi.fn()});
+  const controls = { auto:true, reverse:false, autoCrop:false };
+  const controller = new AbortController();
+  let offset = 0, height = 0, running = 0, peak = 0;
+  /** 每行中间一个像素标记原文位置。 */
+  function pixels() {
+    const data = new Uint8Array(rect.w*rect.h*4);
+    for (let i=0; i<rect.h; i++) data[4*(i*rect.w+10)+1] = offset+i;
+    return data;
+  }
+  const ctx = { clearRect:vi.fn(),drawImage:vi.fn(),strokeRect:vi.fn(),getImageData:()=>({data:pixels()}) };
+  const wheel = vi.fn().mockResolvedValue(true);
+  const strip = vi.fn(async () => {
+    peak = Math.max(peak,++running);
+    await new Promise(resolve=>setTimeout(resolve,80));
+    running--;
+    offset = Math.min(125,offset+1);
+    return { area:rect,pixels:pixels() };
+  });
+  vi.stubGlobal("desktopCapture",{ scroll:true,aperture:vi.fn(),wheel,strip });
+  vi.stubGlobal("OffscreenCanvas",class {
+    constructor(public width:number,public height:number) {}
+    getContext = () => ctx;
+    transferToImageBitmap = () => bitmap;
+  });
+  vi.spyOn(HTMLCanvasElement.prototype,"getContext").mockReturnValue(ctx as unknown as CanvasRenderingContext2D);
+  vi.spyOn(captureImage,"decodePixels").mockResolvedValue(bitmap as unknown as ImageBitmap);
+  try {
+    const result = desktopScroll({ shot:{bitmap,full:rect,regions:[],units:[]},rect,shapes:[],native:true,rounded:false,shadow:false,
+      privacy:defaultPrivacy("input",DEFAULT_CAPTURE) },rect,view=>{ height=view.h; },controller.signal,controls,vi.fn());
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(wheel.mock.calls.length).toBeGreaterThan(3);
+    expect(strip.mock.calls.length).toBeGreaterThanOrEqual(11);
+    await vi.advanceTimersByTimeAsync(11000);
+    expect(peak).toBe(1);
+    expect(height).toBe(205);
+    expect(controls.auto).toBe(false);
+    controller.abort("cancel");
+    expect(await result).toBeUndefined();
+  } finally {
+    controller.abort("cancel");vi.useRealTimers();vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
+
+it("反馈长截图取消时恢复原滚动位置和模态框，迟到的画面立即释放", async () => {
+  const dialog = document.createElement("dialog"), panel = document.createElement("div");
+  dialog.open = true;
+  dialog.close = () => { dialog.open = false; };
+  dialog.showModal = () => { dialog.open = true; };
+  panel.dataset.captureGroup = "history";
+  panel.style.overflowY = "auto";
+  Object.defineProperties(panel,{scrollHeight:{value:320},clientHeight:{value:160}});
+  panel.scrollTop=160;
+  panel.scrollTo = vi.fn(options => { panel.scrollTop=options.top; });
+  panel.getBoundingClientRect = () => new DOMRect(0,0,240,160);
+  const hit = document.elementsFromPoint;
+  document.elementsFromPoint = () => dialog.open ? [dialog] : [panel];
+  const controller = new AbortController(), close = vi.fn();
+  const rect={x:0,y:0,w:240,h:160};
+  const bitmap=Object.assign(document.createElement("canvas"),{width:240,height:160,close});
+  vi.stubGlobal("OffscreenCanvas",class { getContext = () => ({}); });
+  vi.spyOn(captureImage,"nextPaint").mockResolvedValue();
+  let deliver!: (frame: ImageBitmap) => void;
+  const read = vi.spyOn(captureImage,"readFrame").mockImplementation(()=>new Promise(resolve=>{deliver=resolve;}));
+  try {
+    const result = stitch({shot:{full:rect,bitmap,regions:[],units:[]},rect,shapes:[],native:true,rounded:false,shadow:false,
+      privacy:defaultPrivacy("feedback",DEFAULT_CAPTURE)},controller.signal,dialog);
+    await vi.waitFor(()=>expect(read).toHaveBeenCalledOnce());
+    expect(dialog.open).toBe(true);
+    expect(panel.scrollTop).toBe(0);
+    controller.abort("cancel");
+    await expect(result).rejects.toBe("cancel");
+    expect(panel.scrollTop).toBe(160);
+    deliver({close} as unknown as ImageBitmap);
+    await Promise.resolve();
+    expect(close).toHaveBeenCalledOnce();
+  } finally {
+    document.elementsFromPoint=hit;vi.restoreAllMocks();vi.unstubAllGlobals();
+  }
+});
 
 it("取消后新截图共享标注颜色与透明度，分别记忆工具样式，不继承序号和水印正文", () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);

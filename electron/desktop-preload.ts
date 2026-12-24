@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type { DesktopFrame, DesktopLayout } from "./desktop";
+import type { ScrollShortcut } from "./captureSettings";
 
 // 独立截图窗口无法调用反馈、文件、终端等主窗口接口。
 contextBridge.exposeInMainWorld("host", {
@@ -12,7 +13,15 @@ contextBridge.exposeInMainWorld("host", {
     translate: (value:import("./feedback/translationLanguages").TranslationRequest) => ipcRenderer.invoke("capture.translate",value),
     detect: (bytes: Uint8Array) => ipcRenderer.invoke("capture.detect", bytes),
   },
-  i18n: { getLocale: () => ipcRenderer.invoke("i18n.getLocale") },
+  i18n: {
+    getLocale: () => ipcRenderer.invoke("i18n.getLocale"),
+    // 预热的截图窗口也要跟随主窗口切换语言。
+    onLocaleChanged: (callback: (payload: { locale: string }) => void) => {
+      const listener = (_: unknown, { locale }: { locale: string }) => callback({ locale });
+      ipcRenderer.on("i18n:localeChanged", listener);
+      return () => { ipcRenderer.off("i18n:localeChanged", listener); };
+    },
+  },
 });
 const channel = process.argv.find(arg => arg.startsWith("--capture-pin="))?.split("=")[1];
 const recorder=process.argv.find(arg=>arg.startsWith("--recorder="))?.split("=")[1];
@@ -78,9 +87,27 @@ if (recorder) {
   ready: () => ipcRenderer.invoke("desktop.action", "ready"),
   element: process.platform === "win32" ? (point: Electron.Point) => ipcRenderer.invoke("desktop.action", "element", point) : undefined,
   hdr: (value: unknown) => ipcRenderer.invoke("desktop.action", "hdr", value),
+  /** 选择路径与长图编码同时开始，编码失败也要通知主进程结束等待。 */
+  savePng: async (encode: () => Promise<Uint8Array>) => {
+    let closed = false;
+    const saved = ipcRenderer.invoke("desktop.action","savePng").finally(() => { closed=true; });
+    const encoded = Promise.resolve().then(encode).catch(() => undefined).then(bytes => {
+      // 取消后迟到的图片不能交给下一次保存。
+      if (!closed) return ipcRenderer.invoke("desktop.action","png",bytes);
+    });
+    return Promise.race([saved,encoded.then(() => saved)]);
+  },
   finish: (value: unknown) => ipcRenderer.invoke("desktop.action", "finish", value),
   aperture: (box: unknown) => ipcRenderer.invoke("desktop.action", "aperture", box),
+  /** 只向编辑器传递操作名，切换页面时移除旧监听。 */
+  onScrollShortcut: (callback: (action: ScrollShortcut) => void) => {
+    /** 不向页面暴露跨进程事件对象。 */
+    const listener = (_: Electron.IpcRendererEvent, action: ScrollShortcut) => callback(action);
+    ipcRenderer.on("desktop:scroll",listener);
+    return () => { ipcRenderer.off("desktop:scroll",listener); };
+  },
   strip: () => ipcRenderer.invoke("desktop.action", "strip"),
+  wheel: (direction: string, auto: boolean) => ipcRenderer.invoke("desktop.action", "wheel", direction, auto),
   scroll: process.platform === "win32",
   record: process.platform === "win32" ? (box:unknown,masks:unknown,joined?:unknown) => ipcRenderer.invoke("desktop.action","record",{box,masks,joined}) : undefined,
 });

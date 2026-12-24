@@ -1,11 +1,12 @@
 import { t as translate } from "i18next";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { ArrowUpRight, Check, Grid3x3, PenLine, ShieldCheck, Square, Type, Undo2, X, Eye, EyeOff, Video,
+  ArrowUp, ArrowDown, ArrowLeft, ArrowRight, MoveVertical, MoveHorizontal, CircleArrowDown, Pause, Scissors,
   GripVertical, Download, Trash2, Copy, Lock, ScanText, ScrollText, Radius, Blend, Pin, Shield, Languages, MessageSquareText, ChevronDown, Droplet } from "lucide-react";
 import { Translation, type TranslationOutput } from "./translation";
 import { MASK_GROUPS as GROUPS, intersect, isMasked, toggleGroup, type Group, type Privacy, type Rect, type MaskUnit as Unit } from "./privacy";
 import { captureBase, detectText, decode, dimensions, drawLayers, encode, manualCount, positions, type Capture, type Shape, type Tool, type Watermark } from "./image";
-import { DEFAULT_CAPTURE, type CaptureSettings } from "../../../../electron/captureSettings";
+import { DEFAULT_CAPTURE, scrollShortcuts, type CaptureSettings, type ScrollShortcut } from "../../../../electron/captureSettings";
 import { joinScreens, keepScreenEdge, screenAt, screenPieces, shiftPoint, snapJoinedEdge, type Monitor } from "./screen-layout";
 import { clamp, directions, handlesOf, edge, inside, normRect, outsideEdge, resize, unitAt, containsRegion, hitsRegion, hoverStack, wheelRect } from "./geometry";
 import { constrain, fitTextTip, handles, hits, labelCaret, labelRect, translateShape } from "./objects";
@@ -15,7 +16,8 @@ import { useTranslation } from "react-i18next";
 
 import { defaults, Options, type Style } from "./options";
 import { readMarkOptions, remember } from "./preferences";
-import { desktopScroll } from "./desktop-scroll";
+import { desktopScroll, type ScrollControls, type ScrollCommand, type ScrollPreview } from "./desktop-scroll";
+import { fitScrollBox, scrollPosition, scrollWindows } from "./scroll-layout";
 import { useHdr } from "./hdr";
 import { pixelBox } from "../../../../electron/captureGeometry";
 /** 用带圈数字区分序号工具与井号。 */
@@ -58,7 +60,7 @@ type Props = {
 
 type Point = { x: number; y: number };
 type Output = "copy" | "pin" | "save";
-type ScrollAction = Output | "edit" | "crop" | "cancel";
+type ScrollAction = ScrollShortcut | "back";
 
 /** 系统窗口和显示器可能分别上报同一个矩形。 */
 function sameRect(a: Rect, b: Rect) {
@@ -132,8 +134,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const [moving, setMoving] = useState(false);
   const [floating, setFloating] = useState<{ right: number; top: number; up: boolean }>();
   const [overShape, setOverShape] = useState(false);
-  const [direction, setDirection] = useState<"down" | "up">("down");
-  const scrollDirection = useRef(direction);
+  const scrollControls = useRef<ScrollControls>({auto:false,reverse:false,autoCrop:false});
   const [writing,setWriting] = useState<LabelShape>();
   const caret = useRef<number>();
   const [preview,setPreview] = useState<LabelShape>();
@@ -145,8 +146,33 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const style = tool === "watermark" ? mark.style : editing?.style ?? { ...(tool && styles[tool] || defaults), opacity };
   const [effect, setEffect] = useState<"radius" | "strength">();
   const [clearing, setClearing] = useState<false | true | "history">(false);
-  const [scrolling, setScrolling] = useState<{ h: number; preview: string }>();
-  const stopScroll = useRef<(action: ScrollAction) => void>();
+  const [scrolling, setScrolling] = useState<ScrollPreview>();
+  const [savingScroll, setSavingScroll] = useState(false);
+  const [reselect, setReselect] = useState(false);
+  const scrollController = useRef<AbortController>();
+  /** 只接受首次操作，立即唤醒正在等待取帧的任务。 */
+  function stopScroll(action: ScrollAction) {
+    const controller = scrollController.current;
+    if (!controller || controller.signal.aborted) return;
+    if (action === "auto" || action === "trimStart" || action === "trimEnd") return scrollControls.current.command?.(action);
+    if (action === "reselect") {
+      if (scrollControls.current.auto) scrollControls.current.command?.("auto");
+      return setReselect(true);
+    }
+    if (action === "save") {
+      setReselect(false);
+      setNotice("");
+      setSavingScroll(true);
+    }
+    controller.abort(action);
+  }
+  useEffect(() => () => {
+    scrollController.current?.abort("back");
+    scrollController.current = undefined;
+  }, []);
+  useLayoutEffect(() => {
+    if (liveDesktop) return window.desktopCapture?.onScrollShortcut?.(stopScroll);
+  }, [liveDesktop]);
   // 翻回旧截图时让工具栏和提示回到选区所在屏幕。
   const [monitor, setMonitor] = useState(() => {
     const screens = shot.monitors;
@@ -244,6 +270,27 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setHover(null);
     setHoverUnit(null);
   }
+  /** 保存成功才结束长截图。取消或失败时换一个可响应退出键的取帧信号。 */
+  async function saveScroll(capture: () => Promise<Capture>) {
+    let bitmap: Capture["shot"]["bitmap"] | undefined;
+    try {
+      const image = await capture();
+      bitmap = image.shot.bitmap;
+      const saved = await window.desktopCapture!.savePng(async () => {
+        const blob = await encode(image);
+        return new Uint8Array(await blob.arrayBuffer());
+      });
+      if (saved) {
+        if (onExport) await onExport(image); else onCancel();
+        return;
+      }
+    } catch { setNotice(t("scrollSaveFailed")); }
+    finally { bitmap?.close(); }
+    if (!scrollController.current) return;
+    setSavingScroll(false);
+    scrollController.current = new AbortController();
+    return scrollController.current.signal;
+  }
   /** 保留外图所有权直到用户确认。 */
   async function perform(action: Output | "ocr" | "copyText" | "translate" | "confirm" | "both" | "feedback" | "long" | "detect" | Blob) {
     if (!rect || running.current) return;
@@ -256,29 +303,32 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setNotice("");
     try {
       if (action === "long") {
-        let next: Capture | undefined;
+        const controller = new AbortController();
+        scrollController.current = controller;
+        let next: Capture;
+        let output: ScrollAction | undefined;
         if (shot.desktop) {
-          setScrolling({ h: 0, preview: "" });
-          let choice: ScrollAction = "edit";
-          const decision = new Promise<boolean>(resolve => { stopScroll.current = value => { choice = value; resolve(value !== "cancel"); }; });
-          next = await desktopScroll(state, area, (h,preview) => setScrolling({ h, preview }), decision, () => scrollDirection.current);
-          const output = choice as ScrollAction;
-          if (next && (output === "copy" || output === "pin" || output === "save")) {
-            try { await exportImage(output, await encode(next),next); }
-            finally { next.shot.bitmap.close(); }
-            return;
-          }
-          if (next && output === "crop") setNotice(t("cropHint"));
+          scrollControls.current = {auto:false,reverse:false,autoCrop:false};
+          setScrolling({ ...scrollControls.current, rect, w:0, h:0, horizontal:false, position:0, remaining:0 });
+          const result = await desktopScroll(state, area, setScrolling, controller.signal, scrollControls.current, saveScroll);
+          if (!result || !scrollController.current) return;
+          next = result.capture;
+          output = scrollController.current.signal.reason;
+          if (result.issue) setNotice(t(result.issue));
         } else {
           setHidden(true);
-          next = await stitch(state);
+          next = await stitch(state,controller.signal,root.current?.closest("dialog"));
         }
-        if (!next) return;
         setTool(null);
         setActive(undefined);
         setFloating(undefined);
         extra.current.add(next.shot.bitmap);
+        setScrolling(undefined);
         change(next);
+        if (output === "copy" || output === "pin" || output === "copyText") {
+          try { await exportImage(output,await encode(next),next); }
+          catch { setNotice(t(output === "copyText" ? "ocrError" : output === "copy" ? "copyFailed" : "failed")); }
+        }
         return;
       }
       if (action === "detect") {
@@ -337,28 +387,32 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       // 原位贴图需要一对一的物理像素，附件和复制仍遵循用户的保存尺寸。
       const output = action === "copy" || action === "save" || (action === "pin" && !shot.desktop) ? state : { ...state,native:true };
       const blob = image ?? await encode(output,base);
-      if (action === "copyText" || action === "ocr") {
-        const recognized=await window.host.capture.ocr(new Uint8Array(await blob.arrayBuffer()));
-        if (!recognized) return setNotice(t("emptyText"));
-        if (action !== "copyText") return setOcr(recognized);
-        await navigator.clipboard.writeText(recognized);
-        if (onExport) await onExport(state); else onCancel();
-      } else await exportImage(action,blob,output,!!image);
+      await exportImage(action,blob,output,!!image);
     } catch {
+      if (scrollController.current?.signal.aborted) return;
       setNotice(t(action === "ocr" || action === "translate" || action === "detect" ? "ocrError" : action === "long" ? "scrollError" : "failed"));
     } finally {
+      const exit = shot.desktop && scrollController.current?.signal.reason === "cancel";
       setScrolling(undefined);
-      stopScroll.current = undefined;
+      setSavingScroll(false);
+      setReselect(false);
+      scrollController.current = undefined;
       running.current = false;
       setHidden(false);
       setPending(false);
+      if (exit) onCancel();
     }
   }
   /** 长截图和普通截图共享最终输出。 */
-  async function exportImage(action: Output, blob: Blob, value: Capture = state, translated=false) {
+  async function exportImage(action: Output | "copyText" | "ocr", blob: Blob, value: Capture, translated=false) {
     if (action === "pin") return await onPin(blob,value,translated);
     const bytes = new Uint8Array(await blob.arrayBuffer());
-    if (action === "save") {
+    if (action === "copyText" || action === "ocr") {
+      const recognized = await window.host.capture.ocr(bytes);
+      if (!recognized) return setNotice(t("emptyText"));
+      if (action === "ocr") return setOcr(recognized);
+      await navigator.clipboard.writeText(recognized);
+    } else if (action === "save") {
       if (!await window.host.capture.save(bytes)) return;
     } else await window.host.capture.copy(bytes);
     if (onExport) await onExport(value); else onCancel();
@@ -379,12 +433,18 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   useLayoutEffect(() => {
     /** 截图期间由编辑器独占按键。 */
     function key(e: KeyboardEvent) {
-      if (translation || writing || e.isComposing || e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("[data-cf-shortcut-recorder]")))) return;
-      if (scrolling) {
-        if (e.key === "Escape") stopScroll.current?.("cancel");
-        if (e.ctrlKey && e.key === "c") stopScroll.current?.("copy");
+      if (scrollController.current) {
+        e.stopImmediatePropagation();
+        const key = e.key === "Escape" ? "Escape" : (e.ctrlKey ? "Ctrl+" : "") + (e.shiftKey ? "Shift+" : "") + e.key.toUpperCase();
+        if (key !== "Escape" && (!liveDesktop || e.metaKey || e.altKey || e.isComposing)) return;
+        const action = scrollShortcuts[key as keyof typeof scrollShortcuts];
+        if (!action) return;
+        e.preventDefault();
+        if (action === "cancel" && (!scrolling || savingScroll) && liveDesktop && scrollController.current.signal.aborted) onCancel();
+        else if (!e.repeat) stopScroll(action);
         return;
       }
+      if (translation || writing || e.isComposing || e.target instanceof HTMLTextAreaElement || (e.target instanceof HTMLElement && (e.target.isContentEditable || e.target.closest("[data-cf-shortcut-recorder]")))) return;
       if (clearing) { if (e.key === "Escape") setClearing(false); return; }
       if (e.target instanceof HTMLSelectElement && e.target.hasAttribute("data-hdr")) {
         // 格式选择框自行处理方向键和回车，保留截图保存、复制快捷键。
@@ -431,7 +491,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       else if (rect && e.shiftKey && !e.ctrlKey && k === "c") void perform("copyText");
       else if (rect && e.shiftKey && !e.ctrlKey && e.code === "Minus") choose("watermark");
       else if (canRecord && k === "g" && !e.repeat && !e.ctrlKey && !e.metaKey && !e.shiftKey && !e.altKey) void record();
-      else if (rect && !e.ctrlKey && k === "l" && !shapes.length && !mark.text && !shot.long && !shot.external && (!shot.desktop || (window.desktopCapture?.scroll && scrollPanel))) void perform("long");
+      else if (canScroll && !e.ctrlKey && !e.altKey && !e.metaKey && !e.shiftKey && !e.repeat && k === "l") void perform("long");
       else if (e.ctrlKey && k === "s") void perform("save");
       else if (k === "enter") void perform("confirm");
       else if (e.ctrlKey && k === "c") void perform("copy");
@@ -927,7 +987,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
     setHoverLabel(undefined);
     if (focus) root.current?.focus();
   }
-  const sel = rect || hover;
+  const sel = scrolling?.rect ?? rect ?? hover;
   const cursor = cursorEdge ? cursorEdge + "-resize" : overShape ? hoverLabel && tool==="text" ? "text" : "move" : !rect ? "crosshair" : tool ? (tool === "text" ? "text" : "crosshair") : hoverUnit ? "pointer" : "move";
   const maskedCount = units.filter(u => isMasked(u, privacy)).length + manualCount(state);
   const canRecord=liveDesktop&&rect&&shot.desktop&&!shot.external&&!shot.long&&!feedback&&!translation&&!writing&&!draft&&!pending&&!scrolling&&!textMenu&&window.desktopCapture?.record;
@@ -979,9 +1039,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
   const bar = rect && !moving ? floating ?? toolbarPos(rect,area) : null;
   const up=bar && (bar.top+140>area.y+area.h || (bar.up && bar.top>area.y+100));
   const radius = state.rounded ? state.radius ?? 12 : 0;
-  const scrollPanel = rect && (shot.sourceFull
-    ? inside(area,rect.x,rect.y) && inside(area,rect.x+rect.w,rect.y+rect.h) && scrollPosition(rect,area)
-    : scrollPosition(rect,area) ?? shot.monitors?.map(m => scrollPosition(rect,m)).find(Boolean));
+  const scrollPanel = rect && sel && (shot.sourceFull
+    ? inside(area,sel.x,sel.y) && inside(area,sel.x+sel.w,sel.y+sel.h) && scrollPosition(sel,area)
+    : scrollPosition(sel,area) ?? shot.monitors?.map(m => scrollPosition(sel,m)).find(Boolean));
+  const canScroll = !!rect && !shapes.length && !mark.text && !shot.long && !shot.external && !writing && !translation &&
+    (!shot.desktop || !!(liveDesktop && window.desktopCapture?.scroll && scrollPanel && rect.w>=24 && rect.h>=48 && intersect(rect,area)));
   const ui = shiftPoint({x:0,y:0},shot.sourceFull ? monitor : undefined,true);
   // 提示和工具栏按拼接图排版，接收鼠标的表面仍覆盖原始系统桌面。
   const bounds = shot.sourceFull ? shot.full : offset;
@@ -993,13 +1055,14 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
       <div className="pointer-events-none absolute" style={{ left:sel?.x ?? 0, top:sel?.y ?? 0, width:sel?.w ?? 0, height:sel?.h ?? 0,
         borderRadius:radius, outline:sel ? "2px " + (rect ? "solid " : "dashed ") + ACCENT : undefined,
         boxShadow: (state.shadow ? "0 4px "+pad+"px #0008, " : "") + "0 0 0 20000px #0008" }}/>
-      {rect && !draft && [...handlesOf(rect,shot.monitors), ...handles(writing ? undefined : preview ?? selected)].map(([x,y],i) => <span key={i} data-capture-handle={i}
+      {rect && !scrolling && !draft && [...handlesOf(rect,shot.monitors), ...handles(writing ? undefined : preview ?? selected)].map(([x,y],i) => <span key={i} data-capture-handle={i}
         className="pointer-events-none absolute h-2.5 w-2.5 border-2 border-white bg-[#0a84ff]"
         style={{left:x-5,top:y-5,borderRadius:i<8 || (selected?.type === "arrow" && i===9) ? "50%" : 1}}/>)}
   </>;
   return (
     <div ref={root} data-capture-editor tabIndex={-1} className="fixed inset-0 z-[9990] select-none bg-[#101114] outline-none" style={{ cursor, left: offset.x, top: offset.y, width: offset.w, height: offset.h, visibility: hidden ? "hidden" : undefined }}>
-      {pending && <div className="absolute inset-0 z-30 cursor-progress"/>}
+      {pending && <div className={scrolling ? "absolute inset-0 z-10 cursor-default" : "absolute inset-0 z-30 cursor-progress"}
+        onContextMenu={e => { e.preventDefault(); if (scrolling) stopScroll("back"); }}/>}
       <div ref={background} style={{ width:source.w, height:source.h }}/>
       {hasLayers && <canvas ref={canvasRef} width={source.w*dpr} height={source.h*dpr} className="pointer-events-none absolute left-0 top-0"
         style={{ width:source.w, height:source.h, clipPath: rect && !shot.sourceFull ?
@@ -1045,7 +1108,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           setHoverUnit(null); setCursorEdge(""); setHover(null); setFloating(undefined);
         }}
       />
-      {sel && origin && (
+      {sel && origin && !scrolling && (
         <div className="pointer-events-none absolute rounded-apple-sm bg-black/90 px-2 py-1 font-mono text-[13px] text-white"
           style={{ left: clamp(sel.x, area.x+4,area.x+area.w-262), top: Math.max(area.y+4, sel.y - 31) }}>
           {Math.round(origin.x*sx)+(shot.origin?.x ?? 0)}, {Math.round(origin.y*sy)+(shot.origin?.y ?? 0)} · {" "}
@@ -1058,7 +1121,7 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
             bottom:bounds.h-area.y-area.h+12,height:"fit-content",maxWidth:area.w-24}}>
           <Hints selected={!!rect} windowOnly={hasWindows ? windowOnly : undefined} tool={tool} writing={!!writing} browse={!!onBrowse && !shot.long} areas={!!areas?.length && !shot.long} clear={!!onClearHistory} style={style}/>
         </div>}
-      {!translation && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
+      {!translation && !scrolling && (units.length > 0 || maskedCount > 0 || shot.desktop) && (
         <PrivacyPill privacy={privacy} units={units} masked={maskedCount} onToggle={group => change({ privacy: toggleGroup(privacy, units, group) })} onHover={setHoverGroup}
           style={{ left: center.left, maxWidth: area.w-12, top: area.y + (pillAtBottom ? area.h-60 : 20) }} />
       )}
@@ -1164,11 +1227,11 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           <Divider />
           <ToolButton title={t("undo")} disabled={!past.current.length} onClick={() => undo()}><Undo2 size={15}/></ToolButton>
           <Divider />
-          <ToolButton title={t("long")+"  L"} disabled={!!shapes.length || !!mark.text || shot.long || shot.external || (shot.desktop && (!window.desktopCapture?.scroll || !scrollPanel))} onClick={() => perform("long")}><ScrollText size={15}/></ToolButton>
+          <ToolButton title={t("long")+"  L"} disabled={!canScroll} onClick={() => perform("long")}><ScrollText size={15}/></ToolButton>
           {canRecord&&<ToolButton title={t("rec.title")+"  G"} onClick={record}><Video size={15}/></ToolButton>}
           <ToolButton title={t("ocr")+" · "+t("copyText")+" Shift+C"} onClick={() => perform("copyText")}><ScanText size={15}/></ToolButton>
           <button className="-ml-1 text-white/75 hover:text-white" title={t("previewText")} onClick={() => perform("ocr")}><ChevronDown size={13}/></button>
-          <ToolButton active={!!translation} aria-keyshortcuts={translation ? "Escape" : "Control+Q"} title={translation?t("exitTranslation"):t("translate")+"  Ctrl+Q · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/></ToolButton>
+          <ToolButton active={!!translation} style={{width:"auto",gap:4,padding:"0 6px"}} aria-label={t(translation ? "exitTranslation" : "translate")} aria-keyshortcuts={translation ? "Escape" : "Control+Q"} title={translation?t("exitTranslation"):t("translate")+"  Ctrl+Q · "+t("translatePrivacy")} onClick={() => perform("translate")}><Languages size={16}/><span className="whitespace-nowrap text-xs">{t(translation ? "exitTranslation" : "translateShort")}</span></ToolButton>
           {onFeedback && <ToolButton title={t("convertToFeedback")} aria-label={t("feedback")} onClick={() => perform("feedback")}><MessageSquareText size={16}/></ToolButton>}
           <ToolButton title={t("pin")+"  Ctrl+T"} onClick={() => perform("pin")}><Pin size={15}/></ToolButton>
           {hdr.control}
@@ -1185,15 +1248,10 @@ export function Editor({ initial, initialPointer, feedback, copyOnly, doubleClic
           )}
         </div>
       )}
-      {scrolling && scrollPanel && <div className="absolute z-20 flex items-center justify-around gap-2 overflow-auto rounded-apple bg-[#1b1c20] p-2 text-xs text-white" style={{...scrollPanel,flexDirection:scrollPanel.width===144 ? "column" : "row",maxHeight:scrollPanel.width===144 ? area.h-8 : 54}}>
-        {scrolling.preview && <img alt={t("long")} style={{height:scrollPanel.width===144 ? 180 : 38}} src={scrolling.preview} />}
-        <span>{width-2*pad} × {scrolling.h}px</span>
-        <select className="bg-[#30333a]" aria-label={t("direction")} disabled={scrolling.h>height-2*pad} value={direction}
-          onChange={e => { scrollDirection.current = e.target.value === "up" ? "up" : "down"; setDirection(scrollDirection.current); }}>
-          <option value="down">{t("down")}</option><option value="up">{t("up")}</option>
-        </select>
-        {(["crop","edit","pin","save","cancel","copy"] as const).map(action => <button key={action} className="shrink-0 rounded px-1 hover:bg-white/10" onClick={() => stopScroll.current?.(action)}>{t(action)}</button>)}
-      </div>}
+      {scrolling && scrollPanel && <ScrollToolbar view={scrolling} panel={scrollPanel} reselect={reselect}
+        saving={savingScroll} notice={notice}
+        move={target => scrollControls.current.move?.(target)} scale={{x:sx,y:sy}}
+        resume={() => setReselect(false)} stop={stopScroll} command={action => scrollControls.current.command?.(action)} />}
       {clearing && <div className="absolute inset-0 z-20 bg-black/40" onClick={() => setClearing(false)}>
         <div role="alertdialog" className="absolute -translate-x-1/2 -translate-y-1/2 rounded-apple bg-[#1b1c20] p-4 text-sm text-white shadow-lg" style={center}>
           <p>{t(clearing === "history" ? "clearHistoryConfirm" : "clearConfirm")}</p><div className="mt-4 flex justify-end gap-4">
@@ -1312,16 +1370,145 @@ function sidePosition(r: Rect, area: Rect, bar: number) {
   return { left, top: top < bar+44 && top+110 > bar ? (bar > area.y+116 ? bar-114 : bar+48) : top };
 }
 
-/** 长截图控制区必须完整留在穿透矩形外。 */
-function scrollPosition(r: Rect, a: Rect) {
-  if (r.x >= a.x+a.w || r.x+r.w <= a.x || r.y >= a.y+a.h || r.y+r.h <= a.y)
-    return { width:144,left:a.x+8,top:a.y+8 };
-  const top = clamp(r.y,a.y+4,a.y+a.h-430);
-  if (r.x+r.w+156 < a.x+a.w) return { width: 144, left: r.x+r.w+6, top };
-  if (r.x > a.x+156) return { width: 144, left: r.x-150, top };
-  if (r.y >= a.y+64) return { width: Math.min(720,a.w-16), left: a.x+8, top: r.y-56 };
-  if (r.y+r.h+64 < a.y+a.h) return { width: Math.min(720,a.w-16), left: a.x+8, top: r.y+r.h+4 };
-  return null;
+/** 剪刀朝向要保留的边，横纵两轴共用同一套图形。 */
+function TrimIcon({angle}: {angle:number}) {
+  return <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true" style={{transform:"rotate("+angle+"deg)"}}>
+    <path d="M3 15v5h18v-5M9 8l8 7M15 8l-8 7"/><circle cx="7" cy="6" r="2.5"/><circle cx="17" cy="6" r="2.5"/>
+  </svg>;
+}
+
+/** 主栏、裁剪浮层和独立预览都避开真正穿透的选区。 */
+function ScrollToolbar({view, panel, command, stop, reselect, resume, move, scale, saving, notice}: {
+  saving: boolean; notice: string;
+  view: ScrollPreview; panel: NonNullable<ReturnType<typeof scrollPosition>>; command: (action: ScrollCommand) => void;
+  stop: (action: ScrollAction) => void; reselect: boolean; resume: () => void; move: (r:Rect) => void; scale: Point;
+}) {
+  const {t} = useTranslation("capture");
+  const [menu, setMenu] = useState<"crop" | "axis">();
+  const [floating,setFloating] = useState<Rect>();
+  const [anchor,setAnchor] = useState<Point>();
+  const drag = useRef<{point:Point; start:Rect; moved:boolean}>();
+  const thumb = useRef<HTMLDivElement>(null);
+  const {horizontal, auto, reverse, missed, rect} = view;
+  const {area,slots} = panel;
+  const bar = (floating && fitScrollBox(slots,floating)) || panel.bar;
+  const side = bar.h>bar.w;
+  const confirm = reselect || menu === "axis";
+  const crop = !saving && !confirm && menu === "crop";
+  const {popup,preview} = scrollWindows(panel,bar,view,crop ? anchor : undefined);
+  const Previous = horizontal ? ArrowLeft : ArrowUp, Next = horizontal ? ArrowRight : ArrowDown;
+  const direction = horizontal ? -90 : 0;
+  const status = t(missed ? "scrollMissed" : auto ? "scrollInside" : "scrolling");
+  useLayoutEffect(() => {
+    if (view.preview) thumb.current?.replaceChildren(view.preview);
+  }, [view.preview,!!preview]);
+  useEffect(() => { if (saving) setMenu(undefined); }, [saving]);
+  useEffect(() => {
+    if (!crop) return;
+    /** 点击菜单以外的工具时收起浮层，保留这次点击。 */
+    function dismiss(e: PointerEvent) {
+      if (!(e.target as Element).closest("[data-scroll-crop]")) setMenu(undefined);
+    }
+    window.addEventListener("pointerdown",dismiss,true);
+    return () => window.removeEventListener("pointerdown",dismiss,true);
+  }, [crop]);
+  /** 切换轴会以当前画面重新开始，有拼接内容时先确认。 */
+  function switchAxis() {
+    if (view.position || view.remaining) {
+      if (auto) command("auto");
+      setMenu("axis");
+    } else { setMenu(undefined); command("axis"); }
+  }
+  /** 控制器按物理像素移动，避免缩放取整改变选区宽高。 */
+  function slide(e: React.PointerEvent<HTMLButtonElement>) {
+    const d = drag.current;
+    if (!d || !e.currentTarget.hasPointerCapture(e.pointerId) || !intersect(area,d.start)) return;
+    const axis = horizontal ? "x" : "y", size = horizontal ? "w" : "h";
+    const delta = (horizontal ? e.clientX : e.clientY)-d.point[axis];
+    if (!d.moved && Math.abs(delta)<3) return;
+    d.moved = true;
+    const k = scale[axis], start = d.start[axis];
+    const shift = clamp(Math.round(delta*k),Math.ceil((area[axis]-start)*k),Math.floor((area[axis]+area[size]-start-rect[size])*k));
+    const next = {...d.start,[axis]:start+shift/k};
+    if (pixelBox(next,scale.x,scale.y)[size]===pixelBox(rect,scale.x,scale.y)[size] && scrollPosition(next,area)) move(next);
+  }
+  const surface = "absolute z-40 flex cursor-default items-center justify-evenly rounded-apple border border-white/10 bg-[#1b1c20] text-xs text-white shadow-apple-dark-lg";
+  const start = t(horizontal ? "trimLeft" : "trimTop"), end = t(horizontal ? "trimRight" : "trimBottom");
+  return <>
+    {preview && <div data-scroll-preview role="img" aria-label={t("long")} ref={thumb}
+      className="pointer-events-none absolute z-20 bg-[#1b1c20] shadow-apple-dark-lg outline outline-1 outline-[#0a84ff] [&>canvas]:h-full [&>canvas]:w-full"
+      style={{left:preview.x,top:preview.y,width:preview.w,height:preview.h}}/>}
+    <div data-scroll-capture role="toolbar" aria-label={t("long")} aria-busy={saving} style={{left:bar.x,top:bar.y,width:bar.w,height:bar.h}}
+      className={surface+" p-1 "+(side ? "flex-col" : "")}
+      onContextMenu={e => {e.preventDefault(); stop("back");}}>
+      {saving ? <div role="status" className={"flex items-center gap-2 "+(side ? "flex-col" : "")}>
+        <Download size={16}/><span>{t("scrollSaving")}</span>
+        <span data-scroll-size className="whitespace-nowrap tabular-nums text-white/75">{view.w} × {view.h} px</span>
+      </div> : <>
+      {confirm ? <div role="alertdialog" className="flex min-h-0 flex-wrap items-center justify-center gap-2 overflow-auto">
+        <span>{t(reselect ? "scrollReselect" : "scrollRestart")}</span>
+        <button className="rounded bg-white/10 px-2 py-1" onClick={() => {setMenu(undefined); resume();}}>{t("cancel")}</button>
+        <button className="rounded bg-red-600 px-2 py-1" onClick={() => {setMenu(undefined); if (reselect) stop("back"); else command("axis");}}>{t(reselect ? "scrollBack" : "scrollSwitch")}</button>
+      </div> : <>
+        <div className="flex items-center gap-1">
+          <button title={t("move")} className="cursor-grab text-white/50 hover:text-white active:cursor-grabbing"
+            onPointerDown={e => {e.currentTarget.setPointerCapture(e.pointerId);drag.current={point:{x:e.clientX,y:e.clientY},start:bar,moved:false};}}
+            onPointerMove={e => {
+              const d=drag.current;
+              if (d && e.currentTarget.hasPointerCapture(e.pointerId)) setFloating(fitScrollBox(slots,{...d.start,x:d.start.x+e.clientX-d.point.x,y:d.start.y+e.clientY-d.point.y}));
+            }}><GripVertical size={16}/></button>
+          <span data-scroll-size title={status} className="whitespace-nowrap text-[11px] tabular-nums text-white/75">{view.w} × {view.h} px</span>
+        </div>
+        <div className="flex items-center">
+          <ToolButton title={t("scrollSwitch")+" · "+t("scrollDrag")} style={{cursor:horizontal ? "ew-resize" : "ns-resize"}}
+            onPointerDown={e => {e.currentTarget.setPointerCapture(e.pointerId);drag.current={point:{x:e.clientX,y:e.clientY},start:rect,moved:false};}}
+            onPointerMove={slide} onClick={e => {if (!e.detail || !drag.current?.moved) switchAxis();}}>
+            {horizontal ? <MoveHorizontal size={17}/> : <MoveVertical size={17}/>}
+          </ToolButton>
+          {!side && <Divider/>}
+          <select className="h-6 w-[94px] rounded-full bg-white/10 px-2" aria-label={t("direction")} value={horizontal ? "horizontal" : "vertical"} onChange={switchAxis}>
+            <option value="vertical">{t("scrollVertical")}</option><option value="horizontal">{t("scrollHorizontal")}</option>
+          </select>
+        </div>
+        <div className="flex items-center">
+          <ToolButton title={t(horizontal ? "scrollLeft" : "up")} active={reverse} onClick={() => command("previous")}><Previous size={15}/></ToolButton>
+          <ToolButton title={t(auto ? "scrollPause" : "scrollPlay")+"  A"} active={auto} aria-pressed={auto} onClick={() => command("auto")}>
+            {auto ? <Pause size={16}/> : <CircleArrowDown size={18} style={{transform:"rotate("+(direction+(reverse ? 180 : 0))+"deg)"}}/>}
+          </ToolButton>
+          <ToolButton title={t(horizontal ? "scrollRight" : "down")} active={!reverse} onClick={() => command("next")}><Next size={15}/></ToolButton>
+          <ToolButton data-scroll-crop title={t("crop")} aria-expanded={crop} active={crop} onClick={e => {
+            const b=e.currentTarget.getBoundingClientRect(), parent=e.currentTarget.closest('[role="toolbar"]')!.getBoundingClientRect();
+            setAnchor({x:bar.x+b.x-parent.x+b.width/2,y:bar.y+b.y-parent.y+b.height/2});
+            setMenu(crop ? undefined : "crop");
+          }}><Scissors size={17}/></ToolButton>
+        </div>
+        <div className="flex">
+          <ToolButton title={t("edit")+"  E"} onClick={() => stop("edit")}><PenLine size={16}/></ToolButton>
+          <ToolButton title={t("copyText")+"  Shift+C"} onClick={() => stop("copyText")}><ScanText size={16}/></ToolButton>
+          <ToolButton title={t("pin")+"  Ctrl+T"} onClick={() => stop("pin")}><Pin size={16}/></ToolButton>
+          <ToolButton title={t("save")} onClick={() => stop("save")}><Download size={16}/></ToolButton>
+        </div>
+        {!side && <Divider/>}
+      </>}
+      <div className="flex shrink-0 items-center gap-0.5">
+        <button className="flex h-7 w-7 items-center justify-center rounded-apple-sm hover:bg-red-500/70" title={t("exitCapture")} aria-label={t("escape")} onClick={() => stop("cancel")}><X size={17}/></button>
+        <button className="flex h-7 w-8 items-center justify-center rounded-apple-sm bg-[#0a72df] hover:bg-[#0a84ff]" title={t("copy")} aria-label={t("copy")} onClick={() => stop("copy")}><Copy size={16}/></button>
+      </div>
+      {crop && anchor && <div data-scroll-crop role="group" aria-label={t("crop")} className={surface+" flex-wrap px-2"}
+        style={{left:popup ? popup.x-bar.x-1 : 0,top:popup ? popup.y-bar.y-1 : 0,width:popup?.w ?? (side ? 134 : 210),height:popup?.h ?? (side ? 74 : 40)}}>
+        <ToolButton title={start+"  J"} aria-label={start} disabled={missed || !view.position} onClick={() => command("trimStart")}><TrimIcon angle={direction}/></ToolButton>
+        <ToolButton title={end+"  K"} aria-label={end} disabled={missed || !view.remaining} onClick={() => command("trimEnd")}><TrimIcon angle={direction+180}/></ToolButton>
+        {popup?.h===40 && <Divider/>}
+        <label className="flex cursor-pointer items-center gap-1.5 whitespace-nowrap px-1" title={t("scrollCropHint")}><input type="checkbox" checked={view.autoCrop} onChange={() => command("autoCrop")}/>{t("scrollAutoCrop")}</label>
+        {popup && anchor.x>popup.x && anchor.x<popup.x+popup.w && <span className="pointer-events-none absolute h-2 w-2 rotate-45 bg-[#1b1c20]" style={{left:anchor.x-popup.x-5,top:popup.y<bar.y ? popup.h-5 : -4}}/>}
+      </div>}
+      <div role="status" className={"pointer-events-none absolute w-max rounded-md bg-black/85 px-2 py-1 text-[11px] "+(crop && side ? "sr-only " : "")+(notice || missed || view.conflicts?.length ? "text-amber-300" : "text-white/80")}
+        style={{left:0,maxWidth:side ? bar.w : 210,...((side || bar.y>=rect.y+rect.h) && bar.y+bar.h+50<area.y+area.h ? {top:bar.h+4} : {bottom:bar.h+4})}}>
+        {notice || status}{!!view.conflicts?.length && <> · {t("scrollConflict")} {view.conflicts.join(", ")}</>}
+      </div>
+      </>}
+    </div>
+  </>;
 }
 
 type LensProps = { point: { x: number; y: number }; base: HTMLCanvasElement; sx: number; sy: number; rgb: boolean };
