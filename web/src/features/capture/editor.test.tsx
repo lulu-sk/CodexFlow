@@ -296,21 +296,26 @@ it("回看收起选区的旧图保留原效果，切换阴影不覆盖新图的�
   }
 });
 
-it("贴图合并同帧滚轮，拖边沿用当前比例并隐藏百分比", async () => {
+it("贴图原位首帧保留物理尺寸，合并同帧滚轮，拖边沿用当前比例", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT",true);
   const host=document.createElement("div"),root=createRoot(host);
-  const pin=vi.fn(async (name:string) => name==="init" ? {png:new Uint8Array(),initial:1,group:1,title:""} : {x:.5,y:.5,w:240,h:120});
+  vi.stubGlobal("devicePixelRatio",1.5);
+  const pin=vi.fn(async (name:string) => name==="init" ? {png:new Uint8Array(),initial:1,group:1,title:"",size:{w:1864,h:797}} : {x:.5,y:.5,w:240,h:120});
   vi.stubGlobal("capturePin",pin);
   vi.stubGlobal("URL",class extends URL { static createObjectURL=()=>"blob:pin"; static revokeObjectURL=vi.fn(); });
   vi.useFakeTimers();
   try {
     await act(async () => root.render(<Pinned/>));
     const frame=host.querySelector("[data-pin]")!.parentElement!;
-    frame.getBoundingClientRect=()=>new DOMRect(0,0,200,100);
+    expect(parseFloat(frame.style.width)*1.5).toBeCloseTo(1864);
+    expect(parseFloat(frame.style.height)*1.5).toBeCloseTo(797);
+    vi.stubGlobal("devicePixelRatio",1);
+    act(() => { window.dispatchEvent(new Event("resize")); });
+    expect(frame.style.width).toBe("1864px");
     act(() => {
       for (let i=0;i<2;i++) frame.dispatchEvent(new WheelEvent("wheel",{bubbles:true,deltaY:-1}));
     });
-    expect(frame.style.width).toBe("200px");
+    expect(frame.style.width).toBe("1864px");
     await act(async () => { await vi.advanceTimersByTimeAsync(20); });
     expect(pin).toHaveBeenCalledTimes(2);
     expect(frame.style.width).toBe("240px");

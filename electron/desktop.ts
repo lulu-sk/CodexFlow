@@ -232,7 +232,13 @@ function createSurface(owner: BrowserWindow, channel?: string) {
     if (pinStandby?.win === win) pinStandby = undefined;
   });
   owner.webContents.once("did-start-loading",close);
-  return { owner, win, channel, close, loaded: win.loadURL(url.href).catch(close), child: windows ? prepareGrab(win,pin) : undefined };
+  const child = windows ? prepareGrab(win,pin) : undefined;
+  // 贴图助手先校验隐藏窗口，再应答首次定位。不能把两次回执当作同一次。
+  const checked = pin && child ? new Promise<boolean>(resolve => {
+    child.stdout.once("data",() => resolve(true));
+    child.once("close",() => resolve(false));
+  }) : Promise.resolve(false);
+  return { owner, win, channel, close, loaded: win.loadURL(url.href).catch(close), child, checked };
 }
 
 let standby: ReturnType<typeof createSurface> | undefined;
@@ -292,6 +298,8 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
   owner.webContents.off("did-start-loading",close);
   const sender = win.webContents;
   win.setMinimumSize(1,1);
+  // Windows 首次显示不可拉伸的窗口时会沿用预热尺寸上限，挤小超过 800×600 的贴图。
+  if (windows) win.setMaximumSize(0,0);
   let painted: () => void;
   const ready = new Promise<void>(resolve => { painted = resolve; win.once("closed",resolve); });
   const hidden = new Set<BrowserWindow>();
@@ -375,7 +383,7 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
       return {x:physical.w===width ? fx : (x-physical.x)/(physical.w-width),
         y:physical.h===height ? fy : (y-physical.y)/(physical.h-height),w:width,h:height};
     }
-    if (native && place({ x,y,w:width,h:height })) return;
+    if (native && place({ x,y,w:width,h:height })) return {x:0,y:0,w:width,h:height};
     win.setBounds({ x:x-PIN_MARGIN,y:y-PIN_MARGIN,width:width+2*PIN_MARGIN,height:height+2*PIN_MARGIN });
   }
   win.once("closed", () => {
@@ -505,8 +513,11 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
         }
         child.once("error",fallback);
         child.once("exit",fallback);
-        child.stdout.once("data",() => { clearTimeout(timer); resolve(); });
-        if (!place(target)) fallback();
+        void surface.checked.then(valid => {
+          if (!valid) return fallback();
+          child.stdout.once("data",() => { clearTimeout(timer); resolve(); });
+          if (!place(target)) fallback();
+        });
       });
       ratio = screen.getDisplayMatching(win.getBounds()).scaleFactor;
     } else {
@@ -514,10 +525,11 @@ export async function openPin(owner: BrowserWindow, png: Buffer, words: (bytes: 
       zoom(initial,true);
     }
     await loaded;
-    // 隐藏窗口的刷新回调可能被系统暂停，先以完全透明的空页参与合成。
+    // 框选期间预热的透明窗口此时才接收鼠标。直接贴图仍在这里首次显示。
+    if (windows) win.setIgnoreMouseEvents(false);
     win.showInactive();
     if (title) win.setTitle(title);
-    sender.send("pin:start",{png,initial,original,group,title,native:!!physical});
+    sender.send("pin:start",{png,initial,original,group,title,size:physical && {w:physical.w,h:physical.h}});
     await ready;
     if (win.isDestroyed()) throw Error("pin");
     // 图片加载回调早于窗口合成，只读回一个像素等待这张贴图的首帧提交。
@@ -741,6 +753,15 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
           if (win.isVisible()) win.setIgnoreMouseEvents(false);
           else win.showInactive();
           win.focus();
+          // Windows 首次显示窗口会缩放整层。在框选期间先显示穿透的空页，避免贴图文字跟着变糊。
+          if (windows && !owner.isDestroyed()) {
+            const pin = preparePin(owner);
+            void Promise.all([pin.loaded,pin.checked]).then(([,valid]) => {
+              if (!valid || pinStandby !== pin || overlay !== win || win.isDestroyed()) return;
+              pin.win.setIgnoreMouseEvents(true);
+              pin.win.showInactive();
+            });
+          }
           scheduleWarmup(owner);
           return;
         case "finish": {
@@ -833,6 +854,7 @@ export async function openDesktop(owner: BrowserWindow, layout: DesktopLayout, v
     screen.off("display-metrics-changed", close);
     screen.off("display-added", close);
     screen.off("display-removed", close);
+    if (pinStandby?.win.isVisible()) pinStandby.win.hide();
     close();
     overlay = undefined;
     scheduleWarmup(owner);
