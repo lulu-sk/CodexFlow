@@ -35,6 +35,8 @@
     "original": "复制原片（不含提示）",
     "delete": "删除剪辑资料",
     "removeData": "删除剪辑资料，只留视频",
+    "trash": "删除原视频",
+    "trashConfirm": "将 {{file}} 移到回收站？已导出的副本和剪辑资料会保留。",
     "savedIn": "原片保存在 {folder}",
     "play": "播放",
     "space": "空格",

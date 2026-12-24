@@ -1607,6 +1607,17 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       await js('window.recorder.call("delete")');
       assert(fs.existsSync(moved));
       assert(!fs.existsSync(tracks));
+      // 二次确认前取消不删除，替换过的同名文件和页面传入的任意路径也不能回收。
+      await press("close-review");
+      await press("card-more");
+      await press("menu-trash");
+      await press("cancel-confirm");
+      assert(fs.existsSync(moved));
+      await assert.rejects(js('window.recorder.call("trash", "other.mp4")'), /missing/);
+      fs.copyFileSync(moved, moved + ".new");
+      fs.renameSync(moved + ".new", moved);
+      await assert.rejects(js('window.recorder.call("trash")'), /missing/);
+      assert(fs.existsSync(moved));
       win.destroy();
       await sleep(100);
       fs.unlinkSync(moved);
