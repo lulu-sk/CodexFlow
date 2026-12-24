@@ -231,6 +231,8 @@ internal static class DesktopCapture {
         var pin = new IntPtr(long.Parse(args[1]));
         int process;
         if (GetWindowThreadProcessId(pin, out process) == 0 || process != int.Parse(args[2]) || IsWindowVisible(pin)) return 3;
+        // 确认窗口归属和隐藏状态后，主进程才能提前显示透明空页。
+        Console.WriteLine("checked");
         // 仅在该贴图存活时接收物理位置，避免每次缩放都重新启动进程。
         bool first = true;
         for (;;) {

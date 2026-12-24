@@ -17,8 +17,9 @@ const shortcuts: Record<string,string> = {selectText:"E",edit:"Space",annotation
 declare global {
   interface Window {
     capturePin?: {
-      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array; group:number; title:string; native:boolean }>;
+      (name: "init"): Promise<{ png: Uint8Array; initial: number; original?: Uint8Array; group:number; title:string; size?:Pick<Box,"w"|"h"> }>;
       (name: "ready"): Promise<void>;
+      (name: "zoom", value: number): Promise<Box | undefined>;
       (name: "wheel", value: {scale:number;edge:string}): Promise<Box | undefined>;
       (name: "menu", items: PinItem[]): Promise<string>;
       (name: "groups"): Promise<number[]>;
@@ -27,7 +28,7 @@ declare global {
       (name: "title", value:string): Promise<void>;
       (name: "others", value:"group"): Promise<void>;
       (name: "words", bytes: Uint8Array): Promise<import("../../../../electron/feedback/ocr").PinWord[][]>;
-      (name: "lock" | "destroy" | "rotate" | "opacity" | "shadow" | "others" | "through" | "group" | "zoom" | "move" | "top" | "close", value?: number | boolean | { x: number; y: number }): Promise<void>;
+      (name: "lock" | "destroy" | "rotate" | "opacity" | "shadow" | "others" | "through" | "group" | "move" | "top" | "close", value?: number | boolean | { x: number; y: number }): Promise<void>;
     };
   }
 }
@@ -68,6 +69,7 @@ export function Pinned() {
   }
   const zoom = useRef(1);
   const [native,setNative]=useState(false);
+  const [ratio,setRatio]=useState(devicePixelRatio);
   const [preview,setPreview] = useState<Box>();
   const resizing = useRef<{edge:string; x:number; y:number; width:number; height:number; scale:number}>();
   const frameId = useRef<number>();
@@ -100,8 +102,10 @@ export function Pinned() {
   }
   const firstFrame = useRef(true);
   useEffect(() => {
-    void pin("init").then(({ png, initial,original:clean,group,title,native }) => {
-      setNative(native);
+    void pin("init").then(({ png, initial,original:clean,group,title,size }) => {
+      setNative(!!size);
+      // 分数缩放下视口可能向上取整，多出的一像素不能用来拉伸原图。
+      if (size) setPreview({x:0,y:0,...size});
       setGroup(group);
       setTitle(title);
       zoom.current = initial;
@@ -109,6 +113,10 @@ export function Pinned() {
       original.current = clean ? new Blob([new Uint8Array(clean)],{type:"image/png"}) : base.current;
       setBlob(base.current);
     });
+    /** 贴图跨屏时按新屏幕的缩放比例保持物理尺寸。 */
+    const resize = () => setRatio(devicePixelRatio);
+    window.addEventListener("resize",resize);
+    return () => window.removeEventListener("resize",resize);
   }, []);
   useEffect(() => {
     if (!blob) return;
@@ -142,6 +150,7 @@ export function Pinned() {
       original.current = safe;
     } finally { bitmap?.close(); }
     base.current = next;
+    setPreview(undefined);
     setAdjust(neutral);
     setHide(false);
     setSelection(undefined);
@@ -185,7 +194,6 @@ export function Pinned() {
     if (!blob || !original.current || recognizing.current) return;
     if (frameId.current !== undefined) cancelAnimationFrame(frameId.current);
     revision.current++;
-    setPreview(undefined);
     const source = action === "copyOriginal" || action === "saveOriginal" ? original.current : blob;
     // 快速识别无需展开面板，慢任务只显示提示，避免窗口先放大再缩回。
     const reading = ["copyAll","doc","table","formula","qr"].includes(action) || (action === "selectText" && !selection);
@@ -215,7 +223,7 @@ export function Pinned() {
           const image = await processImage(hidden ? original.current : base.current!,next);
           if (adjust.rotation%2 !== next.rotation%2) {
             await pin("rotate",!!(next.rotation%2));
-            await pin("zoom",thumbnail ? .2 : zoom.current);
+            setPreview(await pin("zoom",thumbnail ? .2 : zoom.current));
           }
           setAdjust(next); setSelection(undefined); setHide(hidden); setBlob(image);
         } finally { manipulating.current=false; }
@@ -235,7 +243,7 @@ export function Pinned() {
         case "through": await pin("through"); flash(t("throughHint"),3500); return;
         case "sameGroup": await pin("others","group"); setOthers(true); return;
         case "others": await pin("others",!others); setOthers(!others); return;
-        case "thumbnail": if (locked) return; await pin("zoom",thumbnail ? zoom.current : .2); setThumbnail(!thumbnail); return;
+        case "thumbnail": if (locked) return; setPreview(await pin("zoom",thumbnail ? zoom.current : .2)); setThumbnail(!thumbnail); return;
         case "qr": setText(await readQr(source) || t("emptyText")); return;
         case "table": setText(tableText(await pin("words",new Uint8Array(await source.arrayBuffer()))) || t("emptyText")); return;
         case "formula": setText(formulaText(await pin("words",new Uint8Array(await source.arrayBuffer()))) || t("emptyText")); return;
@@ -294,9 +302,9 @@ export function Pinned() {
   if (editing) return <Editor initial={editing} feedback onCancel={endEdit} onPin={replace}
     onConfirm={async (value,image) => replace(image ?? await encode(value),value,!!image)}/>;
   // 以剩余空间的比例定位，窗口收齐时偏移自动归零，避免多缩放一次。
-  const frame = preview && {width:preview.w/devicePixelRatio,height:preview.h/devicePixelRatio,
-    left:preview.x*100+"%",top:preview.y*100+"%",transform:"translate("+(-preview.x*100)+"%,"+(-preview.y*100)+"%)"};
-  const margin=showPanel ? 0 : PIN_MARGIN/(native ? devicePixelRatio : 1);
+  const frame = preview && !showPanel ? {width:preview.w/ratio,height:preview.h/ratio,
+    left:preview.x*100+"%",top:preview.y*100+"%",transform:"translate("+(-preview.x*100)+"%,"+(-preview.y*100)+"%)"} : undefined;
+  const margin=showPanel ? 0 : PIN_MARGIN/(native ? ratio : 1);
   const grip=Math.min(7,margin);
   return <div className="fixed pointer-events-none" style={{inset:margin}}>
   <div className="absolute pointer-events-auto max-h-full max-w-full select-none text-white" style={frame ?? {inset:0}}
