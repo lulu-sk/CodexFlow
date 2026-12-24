@@ -4,6 +4,7 @@
 import * as React from 'react';
 import { createPortal } from 'react-dom';
 import { cn } from '@/lib/utils';
+import { FlatButtonContext } from './button';
 
 type Ctx = { open: boolean; setOpen: (v: boolean) => void };
 const DialogContext = React.createContext<Ctx | null>(null);
@@ -288,7 +289,7 @@ export function DialogContent({ className, children, backdropBlur = true, ...res
         data-cf-focus-quiet="true"
         {...rest}
       >
-        {children}
+        <FlatButtonContext.Provider value={true}>{children}</FlatButtonContext.Provider>
       </div>
     </div>,
     document.body

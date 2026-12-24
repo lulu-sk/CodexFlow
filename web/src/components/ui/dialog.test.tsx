@@ -220,6 +220,19 @@ describe("Dialog（全局 Enter 自动确认）", () => {
     }
   });
 
+  it("扁平按钮只用在弹窗内，弹窗外的按钮保留投影", async () => {
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    try {
+      await act(async () => root.render(<><Button>外</Button><Dialog open><DialogContent><Button>内</Button></DialogContent></Dialog></>));
+      expect(host.querySelector("button")!.classList.contains("shadow-apple")).toBe(true);
+      expect(document.querySelector("[data-cf-dialog-content] button")!.classList.contains("shadow-apple")).toBe(false);
+    } finally {
+      safeUnmountRoot(root, host);
+    }
+  });
+
   it("弹窗外的文件菜单拥有 Enter 和 Escape，不触发弹窗确认或取消", async () => {
     let confirmed = 0;
     let cancelled = 0;
