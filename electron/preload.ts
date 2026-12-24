@@ -838,8 +838,8 @@ contextBridge.exposeInMainWorld('host', {
       ipcRenderer.on('history:index:add', listener);
       return () => ipcRenderer.removeListener('history:index:add', listener);
     },
-    onIndexUpdate: (handler: (payload: { item: any }) => void) => {
-      const listener = (_: unknown, payload: { item: any }) => handler(payload);
+    onIndexUpdate: (handler: (payload: { item: any; titleOnly?: boolean }) => void) => {
+      const listener = (_: unknown, payload: { item: any; titleOnly?: boolean }) => handler(payload);
       ipcRenderer.on('history:index:update', listener);
       return () => ipcRenderer.removeListener('history:index:update', listener);
     },

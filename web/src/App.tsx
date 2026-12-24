@@ -1912,7 +1912,6 @@ export default function CodexFlowManagerUI() {
   });
   // 编辑标签名状态
   const [editingTabId, setEditingTabId] = useState<string | null>(null);
-  useAgentTabTitles(tabsByProject, setTabsByProject, currentWindowId, editingTabId);
   const [renameDraft, setRenameDraft] = useState<string>("");
   const [renameWidth, setRenameWidth] = useState<number | null>(null);
   const editInputRef = useRef<HTMLInputElement | null>(null);
@@ -6599,6 +6598,7 @@ export default function CodexFlowManagerUI() {
   const [historyRenameTarget, setHistoryRenameTarget] = useState<HistorySession | null>(null);
   const [historyCustomTitles, setHistoryCustomTitles] = useState<ReadonlyMap<string, string>>(() => new Map());
   const historyCustomTitlesRef = useRef(historyCustomTitles);
+  useAgentTabTitles(tabsByProject, setTabsByProject, currentWindowId, editingTabId, historyCustomTitles);
   useEffect(() => {
     let cancelled = false;
     void window.host.history.listCustomTitles?.().then((result) => {
@@ -6624,7 +6624,7 @@ export default function CodexFlowManagerUI() {
     setTabsByProject((current) => {
       let next = current;
       for (const [projectId, list] of Object.entries(current)) {
-        const updated = list.map((tab) => applyHistoryTabTitle(tab, session, tabTitle));
+        const updated = list.map((tab) => tab.id === editingTabIdRef.current ? tab : applyHistoryTabTitle(tab, session, tabTitle));
         if (updated.some((tab, index) => tab !== list[index])) {
           if (next === current) next = { ...current };
           next[projectId] = updated;
@@ -6999,6 +6999,7 @@ export default function CodexFlowManagerUI() {
       providerId: (it?.providerId === "claude" || it?.providerId === "gemini" || it?.providerId === "antigravity" || it?.providerId === "grok") ? it.providerId : "codex",
       id: String(it?.id || ""),
       title: typeof it?.title === "string" ? it.title : "",
+      agentTitle: typeof it?.agentTitle === "string" ? it.agentTitle : undefined,
       date: normalizeMsToIso(it?.date),
       pageDate: typeof it?.date === "number" ? it.date : undefined,
       rawDate: (typeof it?.rawDate === "string" ? it.rawDate : undefined),
@@ -7053,6 +7054,7 @@ export default function CodexFlowManagerUI() {
       const metadataEqual = previous.providerId === it.providerId
         && previous.id === it.id
         && previous.title === it.title
+        && previous.agentTitle === it.agentTitle
         && previous.date === it.date
         && previous.pageDate === it.pageDate
         && previous.rawDate === it.rawDate
@@ -11054,9 +11056,10 @@ export default function CodexFlowManagerUI() {
       try { upsertSessions(payload?.items || []); } catch {}
       try { bindPendingHistoryFromIndexItems(payload?.items || []); } catch {}
     }) || (() => {});
-    const unsubUpd = window.host.history.onIndexUpdate?.((payload: { item: any }) => {
+    const unsubUpd = window.host.history.onIndexUpdate?.((payload) => {
       const item = payload?.item;
       try { upsertSessions([item]); } catch {}
+      if (payload.titleOnly) return;
       try {
         const itemId = String(item?.id || "").trim();
         const itemProvider = String(item?.providerId || "").trim().toLowerCase();
@@ -11189,7 +11192,7 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 历史列表和输入框引用共用当前主题的引擎图标和最新的自定义标题。 */
-  function getHistoryDisplay(session: Pick<HistorySession, "id" | "providerId" | "title" | "preview">) {
+  function getHistoryDisplay(session: Pick<HistorySession, "id" | "providerId" | "title" | "agentTitle" | "preview">) {
     return {
       label: historySessionLabel(session, historyCustomTitles.get(historyCustomTitleKey(session))),
       iconSrc: getProviderIconSrc(session.providerId, providerItemById, themeMode),

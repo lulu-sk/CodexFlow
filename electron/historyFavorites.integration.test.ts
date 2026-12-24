@@ -58,7 +58,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
   const handler = loadHistoryHandler("history.list", {
     ensureHistoryIndexLoaded: async () => {},
     getIndexedSummaries: () => indexedSessions,
-    getIndexedCodexDisplaySummary: (item: typeof sessions[number]) => indexedSessions.find((indexed) =>
+    getIndexedDisplaySummary: (item: typeof sessions[number]) => indexedSessions.find((indexed) =>
       indexed.filePath === item.filePath && indexed.id === item.id && indexed.date === item.date),
     historyCustomTitleKey,
     historyCustomTitles: { read: async () => new Map() },
@@ -268,12 +268,13 @@ describe("历史收藏 IPC 集成", () => {
   it("回退补页用同版本索引标题，仍保持原分页顺序和边界", async () => {
     const { handler, sessions, publishIndex } = createListHandler(false);
     publishIndex([
-      { ...sessions[0], title: "完整标题", preview: "完整摘要" },
+      { ...sessions[0], title: "完整标题", agentTitle: "引擎标题", preview: "完整摘要" },
       { ...sessions[1], title: "旧版本标题", date: sessions[1].date - 1 },
     ] as typeof sessions, false);
     const result = await handler(null, { scope: "all_sessions", verifyPage: true, limit: 2 });
     expect(result.sessions.map((item: any) => item.title)).toEqual(["完整标题", sessions[1].title]);
     expect(result.sessions[0].preview).toBe("完整摘要");
+    expect(result.sessions[0].agentTitle).toBe("引擎标题");
     expect(result.nextCursor).toEqual({ ...getHistoryPageCursor(sessions[1]), fallback: true });
   });
 
@@ -281,7 +282,8 @@ describe("历史收藏 IPC 集成", () => {
     const { handler, sessions, listHistory } = createListHandler(true, {
       historyCustomTitles: { read: async () => new Map([["codex:session-680", "手动标题"]]) },
     });
-    for (const query of ["手动标题", "session 680"]) {
+    Object.assign(sessions[680], { agentTitle: "引擎标题", preview: "首条消息" });
+    for (const query of ["手动标题", "引擎标题", "首条消息", "session 680"]) {
       const result = await handler(null, { scope: "all_sessions", query });
       expect(result.sessions).toEqual([sessions[680]]);
     }

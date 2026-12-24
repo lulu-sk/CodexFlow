@@ -66,8 +66,10 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   };
 });
 
-import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer } from "./indexer";
+import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedDisplaySummary, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer, updateIndexedAgentTitle } from "./indexer";
 import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
+import { readAgentSessionTitles } from "./agentSessions/titles";
+import { historySessionLabel } from "./agentSessions/shared/sessionLabel";
 import { getClaudeRootCandidatesFastAsync } from "./agentSessions/claude/discovery";
 import { deriveGeminiProjectHashCandidatesFromPath } from "./agentSessions/gemini/parser";
 import { isHistoryInitialSweepComplete, stopHistoryReconciler } from "./historyReconciler";
@@ -161,6 +163,36 @@ async function createPersistedCodexSnapshotFixture({ mtimeDelta = -1_000, sizeDe
 }
 
 describe("electron/indexer 历史列表有效性", () => {
+  it("Claude 晚到的标题推送给历史列表，追加消息不丢标题，旧结果不覆盖新标题", async () => {
+    const send = vi.fn();
+    await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));
+    const file = path.join(userDataDir, "session.jsonl");
+    const input = { type: "user", cwd: "/workspace/project", sessionId: "session", message: { role: "user", content: "首条消息" } };
+    await fsp.writeFile(file, JSON.stringify(input) + "\n");
+    expect(await reconcileIndexedHistoryFile(file, "claude")).toBe("updated");
+    const request = [{ providerId: "claude", sessionId: "session" }];
+    const before = getIndexedSummaries();
+    expect((await readAgentSessionTitles(request, before, updateIndexedAgentTitle))[0].title).toBe("首条消息");
+    expect(before[0].agentTitle).toBeUndefined();
+    send.mockClear();
+    await fsp.appendFile(file, '{"type":"ai-title","aiTitle":"自动标题"}\n');
+    const [tab] = await readAgentSessionTitles(request, before, updateIndexedAgentTitle);
+    const updated = getIndexedSummaries();
+    expect(tab.title).toBe("自动标题");
+    expect(historySessionLabel(updated[0])).toBe(tab.title);
+    expect(updated[0]).toMatchObject({ preview: "首条消息", date: before[0].date });
+    expect(getIndexedDisplaySummary(before[0])?.agentTitle).toBe(tab.title);
+    expect(getIndexedDisplaySummary({ ...before[0], resumeId: "other" })).toBeUndefined();
+    expect(send.mock.calls.filter(([channel]) => channel === "history:index:update")).toMatchObject([
+      ["history:index:update", { titleOnly: true, item: { agentTitle: tab.title, preview: "首条消息" } }],
+    ]);
+    updateIndexedAgentTitle(before[0], "过期结果");
+    await readAgentSessionTitles(request, updated, updateIndexedAgentTitle);
+    expect(getIndexedSummaries()).toBe(updated);
+    expect(await reconcileIndexedHistoryFile(file, "claude")).toBe("updated");
+    expect(historySessionLabel(getIndexedSummaries()[0])).toBe("自动标题");
+  });
+
   it.each(["codex", "claude", "gemini", "grok", "antigravity"] as const)("%s 跨目录代理在增量、列表和父会话恢复时跟随父项目", async (provider) => {
     const send = vi.fn();
     await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));

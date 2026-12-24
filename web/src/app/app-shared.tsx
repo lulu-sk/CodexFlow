@@ -516,6 +516,7 @@ type HistorySession = {
   providerId: "codex" | "claude" | "gemini" | "antigravity" | "grok";
   id: string;
   title: string;
+  agentTitle?: string;
   date: string; // ISO
   pageDate?: number; // 分页保留文件时间的小数精度
   rawDate?: string; // original string from log, if any

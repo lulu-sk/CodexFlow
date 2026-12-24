@@ -10,7 +10,7 @@ export function historyCustomTitleKey(session: { providerId?: string; id: string
 
 export const HISTORY_CUSTOM_TITLE_MAX_LENGTH = 160;
 
-/** 列表默认保留原来的用户预览，日期由单独的时间字段显示。 */
-export function historySessionLabel(session: { title: string; preview?: string }, customTitle?: string): string {
-  return customTitle || session.preview || session.title;
+/** 历史别名优先，其次使用标签已读到的引擎标题，保留原预览供搜索。 */
+export function historySessionLabel(session: { title: string; agentTitle?: string; preview?: string }, customTitle?: string): string {
+  return customTitle || session.agentTitle || session.preview || session.title;
 }
