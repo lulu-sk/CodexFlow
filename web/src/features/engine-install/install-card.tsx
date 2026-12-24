@@ -64,7 +64,7 @@ function Floating({ anchor, width, onClose, label, children }: { anchor: () => H
   }, [onClose, anchor]);
   if (!pos) return null;
   return createPortal(
-    <div ref={box} role="dialog" aria-label={label} data-cf-install style={{ top: pos.top, left: pos.left, width, maxWidth: "calc(100vw - 24px)", maxHeight: "calc(100vh - " + (pos.top + 12) + "px)" }}
+    <div ref={box} role="dialog" aria-label={label} data-cf-install data-cf-focus-quiet="true" style={{ top: pos.top, left: pos.left, width, maxWidth: "calc(100vw - 24px)", maxHeight: "calc(100vh - " + (pos.top + 12) + "px)" }}
       className={cn("fixed z-[70] origin-top transition-[opacity,transform] duration-apple ease-apple motion-reduce:transition-none",
         shown ? "translate-y-0 scale-100 opacity-100" : "-translate-y-1 scale-[0.985] opacity-0")}>
       {children}

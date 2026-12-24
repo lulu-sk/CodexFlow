@@ -18842,7 +18842,7 @@ export default function CodexFlowManagerUI() {
                           >
                             <input
                               type="checkbox"
-                              className="h-3 w-3 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]"
+                              className="h-3 w-3"
                               checked={worktreeCreateDialog.useYolo}
                               onChange={(e) => setDialog({ useYolo: e.target.checked })}
                               disabled={worktreeCreateDialog.creating}
@@ -18852,7 +18852,7 @@ export default function CodexFlowManagerUI() {
                           <label className="flex items-center gap-1.5 text-[10px] text-slate-500 dark:text-[var(--cf-text-secondary)] cursor-pointer select-none hover:text-slate-800 dark:hover:text-slate-300 transition-colors">
                             <input
                               type="checkbox"
-                              className="h-3 w-3 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]"
+                              className="h-3 w-3"
                               checked={worktreeCreateDialog.useMultipleModels}
                               onChange={(e) => setDialog({ useMultipleModels: e.target.checked })}
                               disabled={worktreeCreateDialog.creating}
@@ -18901,7 +18901,7 @@ export default function CodexFlowManagerUI() {
                                       <div className="absolute top-1 left-1">
                                           <input
                                               type="checkbox"
-                                              className="h-3 w-3 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] pointer-events-none"
+                                              className="h-3 w-3 pointer-events-none"
                                               checked={enabledInMulti}
                                               readOnly
                                           />
@@ -18998,7 +18998,7 @@ export default function CodexFlowManagerUI() {
                             >
                               <input
                                 type="checkbox"
-                                className="h-3 w-3 rounded border-slate-300 text-[var(--cf-accent)] focus:ring-[var(--cf-accent)] dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)]"
+                                className="h-3 w-3"
                                 checked={checked}
                                 disabled={disabled}
                                 onChange={() => toggleChildWorktree(p.id)}
@@ -19947,7 +19947,7 @@ export default function CodexFlowManagerUI() {
                     <label className="group flex cursor-pointer items-start gap-2.5">
                       <input
                         type="checkbox"
-                        className="sr-only"
+                        className="mt-px"
                         checked={worktreeDeleteDialog.action === "reset"}
                         disabled={worktreeDeleteDialog.running}
                         onChange={(e) => {
@@ -19965,15 +19965,6 @@ export default function CodexFlowManagerUI() {
                           }));
                         }}
                       />
-                      <span
-                        className={`mt-[1px] flex h-[18px] w-[18px] shrink-0 items-center justify-center rounded-[6px] border transition-all duration-apple ease-apple ${
-                          isReset
-                            ? "border-[var(--cf-accent)] bg-[var(--cf-accent)] text-white shadow-apple-sm"
-                            : "border-[var(--cf-border-strong)] bg-white/80 text-transparent group-hover:border-[var(--cf-accent)]/45 dark:bg-[var(--cf-surface-solid)]"
-                        }`}
-                      >
-                        <Check className={`h-3 w-3 transition-all duration-apple ease-apple ${isReset ? "scale-100 opacity-100" : "scale-75 opacity-0"}`} />
-                      </span>
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
                           <div className="min-w-0">
@@ -22876,32 +22867,12 @@ function HistoryDetail({ sessions, selectedHistoryId, searchRequest, historyDeta
                       key={k}
                       className="flex items-center gap-1 cursor-pointer group hover:bg-white/5 rounded-md px-1 py-0.5 transition-all duration-200 ease-apple"
                     >
-                      {/* 紧凑的复选框 */}
-                      <div className="relative flex-shrink-0">
-                        <input
-                          type="checkbox"
-                          className="sr-only peer"
-                          checked={!!typeFilter[k]}
-                          onChange={(e) => setTypeFilter((cur) => ({ ...cur, [k]: e.target.checked }))}
-                        />
-                        <div className={`w-3.5 h-3.5 rounded border transition-all duration-200 ease-apple ${
-                          typeFilter[k]
-                            ? 'bg-[var(--cf-accent)] border-[var(--cf-accent)] shadow-sm shadow-[var(--cf-accent)]/20'
-                            : 'border-[var(--cf-border)] group-hover:border-[var(--cf-accent)]/50 bg-transparent'
-                        }`}>
-                          {typeFilter[k] && (
-                            <svg
-                              className="w-3.5 h-3.5 text-white"
-                              fill="none"
-                              stroke="currentColor"
-                              strokeWidth="3"
-                              viewBox="0 0 24 24"
-                            >
-                              <path strokeLinecap="round" strokeLinejoin="round" d="M5 13l4 4L19 7" />
-                            </svg>
-                          )}
-                        </div>
-                      </div>
+                      <input
+                        type="checkbox"
+                        className="h-3.5 w-3.5"
+                        checked={!!typeFilter[k]}
+                        onChange={(e) => setTypeFilter((cur) => ({ ...cur, [k]: e.target.checked }))}
+                      />
                       <span className="text-[0.68rem] font-apple-regular text-[var(--cf-text-primary)] truncate leading-tight">
                         {k === "scheduled" || k === "task_notification" ? t(`history:${k}`) : k === "system_context" ? t('history:typeSystemContext') : k === "context_summary" ? t('history:typeContextSummary') : k === "context_compaction" ? t("history:contextCompaction") : k}
                       </span>

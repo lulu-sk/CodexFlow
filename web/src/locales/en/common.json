@@ -104,8 +104,8 @@
     "title": "Quit CodexFlow?",
     "badge": "Sessions: {count}",
     "draftFailed": "Some input wasn’t saved. Cancel and copy anything you want to keep.",
-    "message": "Open sessions ({count}) will stop and won’t reopen automatically.",
-    "detail": "Unsent input is saved automatically. To restore it in any project, select Drafts at the top right of the input box.",
+    "message": "Open sessions ({count}) will stop.",
+    "detail": "Unsent input is saved in Drafts.",
     "quit": "Quit"
   },
   "files": {

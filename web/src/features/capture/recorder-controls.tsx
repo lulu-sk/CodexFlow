@@ -313,7 +313,7 @@ export function Confirm({
 }) {
   const { t } = useTranslation("capture");
   return (
-    <div role="alertdialog" aria-label={text} className="w-60">
+    <div role="alertdialog" data-cf-focus-quiet="true" aria-label={text} className="w-60">
       <div className="mb-3 text-[13px] leading-5 text-white/90">{text}</div>
       <div className="flex justify-end gap-2">
         <button

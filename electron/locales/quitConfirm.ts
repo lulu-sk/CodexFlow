@@ -25,15 +25,15 @@ export type QuitConfirmDialogText = {
 export const QUIT_CONFIRM_LABELS: Record<string, QuitConfirmLabels> = {
   en: {
     title: "Quit CodexFlow?",
-    message: "Open sessions ({{count}}) will stop and won’t reopen automatically.",
-    detail: "Unsent input is saved automatically. To restore it in any project, select Drafts at the top right of the input box.",
+    message: "Open sessions ({{count}}) will stop.",
+    detail: "Unsent input is saved in Drafts.",
     cancel: "Cancel",
     quit: "Quit",
   },
   zh: {
     title: "确定退出吗？",
-    message: "退出将中断 {{count}} 个会话，下次启动不会自动恢复。",
-    detail: "未发送的内容会自动暂存。\n在任意项目的会话中，点输入框右上角的「暂存」即可取回。",
+    message: "将中断 {{count}} 个会话。",
+    detail: "未发送的内容已存入「暂存」。",
     cancel: "取消",
     quit: "退出",
   },

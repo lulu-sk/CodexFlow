@@ -6,6 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { createRoot, type Root } from "react-dom/client";
 import { Dialog, DialogContent } from "./dialog";
 import { Button } from "./button";
+import { installQuietFocus } from "@/lib/quiet-focus";
 
 /**
  * 启用 React 18 的 act 环境标记，避免测试输出告警。
@@ -195,6 +196,28 @@ describe("Dialog（全局 Enter 自动确认）", () => {
     expect(calls).toEqual([]);
     pressEnter();
     expect(calls).toEqual(["current"]);
+  });
+
+  it("自动选中的按钮先不显示焦点框，按 Tab 后恢复，重新渲染也不再隐藏", async () => {
+    const uninstall = installQuietFocus();
+    const host = document.createElement("div");
+    document.body.appendChild(host);
+    const root = createRoot(host);
+    const view = <Dialog open><DialogContent><Button autoFocus>取消</Button></DialogContent></Dialog>;
+    try {
+      await act(async () => root.render(view));
+      const content = document.querySelector("[data-cf-dialog-content]")!;
+      expect(document.activeElement?.textContent).toBe("取消");
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "a" }));
+      expect(content.hasAttribute("data-cf-focus-quiet")).toBe(true);
+      window.dispatchEvent(new KeyboardEvent("keydown", { key: "Tab" }));
+      expect(content.hasAttribute("data-cf-focus-quiet")).toBe(false);
+      await act(async () => root.render(<Dialog open><DialogContent className="w-10"><Button>取消</Button></DialogContent></Dialog>));
+      expect(content.hasAttribute("data-cf-focus-quiet")).toBe(false);
+    } finally {
+      safeUnmountRoot(root, host);
+      uninstall();
+    }
   });
 
   it("弹窗外的文件菜单拥有 Enter 和 Escape，不触发弹窗确认或取消", async () => {

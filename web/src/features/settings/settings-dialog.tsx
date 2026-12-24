@@ -1576,7 +1576,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                               <label key={kind} className="flex cursor-pointer items-center gap-2 py-0.5 text-xs">
                                 <input
                                   type="checkbox"
-                                  className="h-3.5 w-3.5 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+                                  className="h-3.5 w-3.5"
                                   checked={checked}
                                   onChange={(event) => {
                                     setCodexErrorHandling((prev) => {
@@ -2388,7 +2388,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                         >
                           <input
                             type="checkbox"
-                            className="h-3.5 w-3.5 rounded border-slate-300 text-slate-600"
+                            className="h-3.5 w-3.5"
                             checked={showAllFonts}
                             onChange={(e) => setShowAllFonts(e.target.checked)}
                           />
@@ -3103,7 +3103,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           <label className="mt-3 flex items-start gap-3 rounded-lg border border-slate-200/70 bg-white/60 px-3 py-3 shadow-sm dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)] dark:text-[var(--cf-text-primary)]">
             <input
               type="checkbox"
-              className="mt-1 h-4 w-4 rounded border-slate-300 text-slate-600 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-slate-400 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface)] dark:checked:bg-[var(--cf-accent)] dark:focus-visible:ring-[var(--cf-accent)]/40"
+              className="mt-1 h-4 w-4"
               checked={storagePreserveSettings}
               onChange={(event) => setStoragePreserveSettings(event.target.checked)}
             />
@@ -3428,7 +3428,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                     >
                       <input
                         type="checkbox"
-                        className="mt-1 h-4 w-4 shrink-0 accent-slate-700"
+                        className="mt-1 h-4 w-4"
                         checked={checked}
                         disabled={orphanedSubagentRunning}
                         onChange={(event) => {

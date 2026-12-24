@@ -5,7 +5,7 @@ import { showNotice } from "@/lib/message-dialog";
 import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { FolderGit2, FolderOpenDot, FileText, ScrollText, Check, Copy } from "lucide-react";
+import { FolderGit2, FolderOpenDot, FileText, ScrollText, Copy } from "lucide-react";
 import { copyTextCrossPlatform, readClipboardFiles, readPromptClipboard, snapshotClipboardFiles } from "@/lib/clipboard";
 import { cn } from "@/lib/utils";
 import type { PathReference } from "@/lib/renderer-draft-recovery";
@@ -1905,16 +1905,13 @@ export default function PathChipsInput({
           </div>
           <div className="flex items-center justify-between pt-4">
             <label className="flex cursor-pointer items-center gap-2 text-xs text-slate-700 dark:text-[var(--cf-text-secondary)]">
-              <div className="relative flex h-3.5 w-3.5 items-center justify-center">
-                <input
-                  type="checkbox"
-                  className="peer h-3.5 w-3.5 cursor-pointer appearance-none rounded border border-slate-300 bg-white/50 transition-all checked:border-[var(--cf-accent)] checked:bg-[var(--cf-accent)] hover:border-[var(--cf-accent)]/60 focus:outline-none focus:ring-2 focus:ring-[var(--cf-accent)]/30 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)]"
-                  checked={outsideDropDontWarnAgain}
-                  onChange={(event) => setOutsideDropDontWarnAgain(event.target.checked)}
-                  disabled={outsideDropApplying}
-                />
-                <Check className="pointer-events-none absolute h-2.5 w-2.5 text-white opacity-0 transition-opacity peer-checked:opacity-100" />
-              </div>
+              <input
+                type="checkbox"
+                className="h-3.5 w-3.5"
+                checked={outsideDropDontWarnAgain}
+                onChange={(event) => setOutsideDropDontWarnAgain(event.target.checked)}
+                disabled={outsideDropApplying}
+              />
               <span className="select-none">{t("common:dragDrop.outsideProject.dontWarnAgain")}</span>
             </label>
             <div className="flex justify-end gap-2">

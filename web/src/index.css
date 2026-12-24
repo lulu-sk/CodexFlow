@@ -7,6 +7,44 @@
 @tailwind components;
 @tailwind utilities;
 
+/* 全应用的复选框和单选框共用一套外观。未选边框取文字颜色，深浅主题和截图工具栏都清晰。 */
+@layer base {
+  :where(input:is([type="checkbox"], [type="radio"]):not([role="switch"])) {
+    appearance: none;
+    flex: none;
+    width: 16px;
+    height: 16px;
+    border: 1.5px solid color-mix(in srgb, currentColor 45%, transparent);
+    border-radius: 30%;
+    background: transparent center / 100% 100% no-repeat;
+    vertical-align: -3px;
+    cursor: pointer;
+    transition: background-color .12s, border-color .12s;
+  }
+  :where(input[type="radio"]) { border-radius: 50%; }
+  :where(input:is([type="checkbox"], [type="radio"]):not([role="switch"]):is(:hover, :checked):enabled) { border-color: var(--cf-accent); }
+  :where(input:is([type="checkbox"]:is(:checked, :indeterminate), [type="radio"]:checked):not([role="switch"])) {
+    border-color: var(--cf-accent);
+    background-color: var(--cf-accent);
+  }
+  :where(input[type="checkbox"]:checked:not([role="switch"])) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' fill='none' stroke='white' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m3.2 7.3 2.5 2.5 5.1-5.4'/%3E%3C/svg%3E");
+  }
+  :where(input[type="checkbox"]:indeterminate:not([role="switch"])) {
+    background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 14 14' stroke='white' stroke-width='2' stroke-linecap='round'%3E%3Cpath d='M3.8 7h6.4'/%3E%3C/svg%3E");
+  }
+  :where(input[type="radio"]:checked) { background-image: radial-gradient(circle, white 32%, transparent 38%); }
+  :where(input:is([type="checkbox"], [type="radio"]):not([role="switch"]):disabled) { cursor: default; opacity: .4; }
+  :where(input:is([type="checkbox"], [type="radio"]):not([role="switch"]):focus-visible) {
+    outline: 2px solid var(--cf-accent);
+    outline-offset: 2px;
+  }
+  /* 系统高对比度会替换背景色，此时交还系统控件，避免勾选状态看不见。 */
+  @media (forced-colors: active) {
+    :where(input:is([type="checkbox"], [type="radio"]):not([role="switch"])) { appearance: auto; }
+  }
+}
+
 /* 原生下拉层独立绘制，截图与贴图工具栏在浅色主题下也要有实色底和可读字色。 */
 :is([data-capture-editor], [data-translation], .pf-root) select {
   color-scheme: dark;
@@ -26,6 +64,11 @@
 /* 把未缓存字形的同步布局限制在隐藏的测宽容器内。 */
 .xterm-width-cache-measure-container {
   contain: strict;
+}
+
+/* 弹窗刚打开时不突出自动选中的按钮，按 Tab 键后由 installQuietFocus 恢复焦点框。 */
+[data-cf-focus-quiet] button:focus-visible {
+  outline: none;
 }
 
 html, body, #root { height: 100%; }
@@ -308,8 +351,6 @@ html, body, #root { height: 100%; }
   padding: 0 12px;
   border-radius: 7px;
   font-size: 13px;
-  /* 只去掉投影，焦点环仍由 box-shadow 的其余部分绘制 */
-  --tw-shadow: 0 0 #0000 !important;
 }
 
 body {
@@ -1278,6 +1319,10 @@ body {
   height: 14px;
 }
 
+.cf-git-diff-partial-control:is(.cf-git-diff-partial-checkbox, .cf-git-diff-partial-line-checkbox) {
+  box-shadow: none;
+}
+
 .cf-git-diff-partial-checkbox-mark {
   position: relative;
   display: block;
@@ -1313,9 +1358,9 @@ body {
 
 .cf-git-diff-partial-checkbox[data-state="full"],
 .cf-git-diff-partial-line-checkbox[data-state="full"] {
-  border-color: color-mix(in oklab, var(--cf-accent) 48%, transparent);
-  background: color-mix(in oklab, var(--cf-accent-light) 92%, white);
-  color: var(--cf-accent-hover);
+  border-color: var(--cf-accent);
+  background: var(--cf-accent);
+  color: white;
 }
 
 .cf-git-diff-partial-checkbox[data-state="excluded"],

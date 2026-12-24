@@ -285,6 +285,7 @@ export function DialogContent({ className, children, backdropBlur = true, ...res
       <div 
         className={resolveDialogContentClassName(className, isVisible, backdropBlur)}
         data-cf-dialog-content="true"
+        data-cf-focus-quiet="true"
         {...rest}
       >
         {children}
