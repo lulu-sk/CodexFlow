@@ -7923,6 +7923,7 @@ async function warmConfiguredCodexUltrafastCatalog(args: {
     if (!cwd && !args.winPath && !args.wslPath) {
       let recent: Project | undefined;
       for (const project of projects.listProjectsFromStore()) {
+        if (!wsl && isWslSharePath(project.winPath)) continue;
         if ((wsl ? project.wslPath : project.winPath) && (project.lastOpenedAt ?? 0) > (recent?.lastOpenedAt ?? 0)) recent = project;
       }
       cwd = wsl ? recent?.wslPath : recent?.winPath;

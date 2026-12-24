@@ -202,7 +202,7 @@ export type AppSettings = Partial<TraySettings> & {
   gitWorktree?: GitWorktreeSettings;
   /** 默认 IDE 打开策略（用于“文件定位跳转”链路）。 */
   ideOpen?: IdeOpenSettings;
-  /** 启动时更新 WSL 会话，以及是否已经回答过历史列表的提示。 */
+  /** 启动时更新 WSL 项目和会话，以及是否已确认这个偏好。 */
   history?: { includeWslRoots?: boolean; wslStartupPromptAnswered?: boolean };
   /** 兼容已保存的 WSL 自动启动偏好。 */
   wsl?: { autoStartPolicy?: 'lazy' | 'eager' };

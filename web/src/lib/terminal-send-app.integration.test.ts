@@ -23,7 +23,10 @@ import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { applyBuildRunChange, cloneBuildRunCommandConfig, createEmptyBuildRunCommandConfig, hasBuildRunCommand, normalizeBuildRunCommandDraft, readBuildRunCommand } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
-import type { ScheduledMessage, WorktreePostSetupConfig } from "@/types/host";
+import type { DirTreeStore, GitDirInfo, Project, ScheduledMessage, WorktreePostSetupConfig } from "@/types/host";
+import { isWslSharePath } from "../../../electron/wslAccessPolicy";
+import { listManagedWorktreeChildIds } from "./worktree-management";
+import { loadWorktreeDeletePrefs, saveWorktreeDeletePrefs } from "./worktree-delete-prefs";
 import { applySetupChange, readWorktreePostSetup } from "./worktree-post-setup";
 
 const source = readFileSync("web/src/App.tsx", "utf8");
@@ -90,11 +93,12 @@ function createControlHarness(t = (key: string) => key) {
     currentWindowId: "main", projectsRef: { current: projects }, tabsByProjectRef: { current: { source: [tab], other } },
     ptyByTabRef: { current: { agent: "pty", tab1: "second", tab2: "third", created: "new" } }, tabExecEnvByTabRef: { current: {} }, modelSessions: { current: new Map() },
     getProviderEnv: () => ({ terminal: "pwsh" }), buildProviderBaseStartupCmd: (id: string) => id,
-    resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: () => ["child"],
+    resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: vi.fn(() => ["child"]),
     buildRunDialog: {}, worktreeDeleteDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
     resolveEffectiveBuildRunCommand: vi.fn(async () => ({ parentProjectId: "source", inherited: true, selfCommand: null,
       effective: { mode: "simple", commandText: "previous", env: [{ key: "EXAMPLE", value: "hidden-value" }] } })),
     setBuildRunDialog: vi.fn(), openWorktreeDeleteDialog: vi.fn(async () => true), openWorktreeRecycleDialog: vi.fn(async () => true),
+    isWslSharePath, gitInfoByProjectId: {} as Record<string, GitDirInfo>, probeGitInfoForProject: vi.fn(),
     unhideProject: vi.fn(), startProviderInstanceInProject: vi.fn(async () => ({ ok: true, tabId: "created" })),
     openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "empty" })), focusTabFromNotification: vi.fn(),
     sendCommand: vi.fn(async (_message: { text: string }) => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
@@ -791,6 +795,84 @@ describe("应用内联动入口", () => {
     expect(deps.confirmAction).not.toHaveBeenCalled();
     expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" } }]);
     expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A" }] }]);
+  });
+
+  it("按需模式下联动新建 WSL 工作树后，无需选中即可复用、管理并接续编号", async () => {
+    const { run, deps, add } = createControlHarness();
+    const root = "//wsl.localhost/ExampleLinux/repo";
+    const projects = deps.projectsRef.current;
+    projects[0].winPath = root;
+    let gitInfoByProjectId: Record<string, GitDirInfo> = {};
+    deps.listManagedWorktreeChildIds.mockImplementation(() => listManagedWorktreeChildIds({
+      projectId: "source", projects: projects as Project[], store: deps.dirTreeStoreRef.current as DirTreeStore, gitInfoByProjectId,
+    }));
+    // 模拟跨进程调用，确保创建回执不会抢在 Git 状态之前返回。
+    const statusBatch = vi.fn(async ([dir]: string[]) => {
+      await new Promise(resolve => setTimeout(resolve, 0));
+      return { ok: true, items: [{ dir, isWorktree: true, mainWorktree: root }] };
+    });
+    Object.assign(window.host.gitWorktree!, {
+      statusBatch, createTaskStart: async () => ({ ok: true, taskId: "task" }),
+      createTaskGet: async () => ({ ok: true, task: { status: "success", worktreeStates: [
+        { key: "new", status: "success", providerId: "codex", worktreePath: root + "-" + (add.mock.calls.length + 1) },
+      ] } }),
+    });
+    add.mockImplementation(async ({ winPath }) => ({ ok: true, project: { id: "new" + add.mock.calls.length, winPath } }));
+    const { createWorktreesAndStartAgents, ...rest } = deps;
+    const scope = {
+      ...rest, isWslSharePath, includeWslHistory: false, useCallback: (fn: unknown) => fn, gitWorktreeCopyRulesOnCreate: [],
+      worktreeCreateRunningTaskIdByScopeIdRef: { current: {} }, setWorktreeCreateProgress: vi.fn(), setWorktreeCreateDialog: vi.fn(),
+      attachDirChildToParent: vi.fn(), resetWorktreeCreateTransientRecord: vi.fn(), setActiveTab: vi.fn(),
+      setGitInfoByProjectId: (update: (prev: typeof gitInfoByProjectId) => typeof gitInfoByProjectId) => { gitInfoByProjectId = update(gitInfoByProjectId); },
+    };
+    const code = ["withDirLabel", "normalizeWorktreeRemarkBaseName", "parseWorktreeRemarkIndex", "resolveNextWorktreeRemarkIndex",
+      "loadGitInfoBatch", "createWorktreesAndStartAgents"].map(readAppFunction).join("\n");
+    createWorktreesAndStartAgents.mockImplementation(new Function(...Object.keys(scope), code + "return createWorktreesAndStartAgents;")(...Object.values(scope)));
+    for (const n of [1, 2]) {
+      await expect(run({ op: "workspace", items: [{}], remarkBase: "task" })).resolves.toMatchObject({ ok: true });
+      // 刻意让项目列表晚于创建回执更新，确保探测不依赖刚写入的项目编号。
+      projects.push(deps.upsertProjectInList.mock.lastCall![0]);
+      expect(deps.dirTreeStoreRef.current.labelById["new" + n]).toBe(n + ".task");
+      await expect(run({ op: "workspace", items: [{ reuse: "new" + n }] })).resolves.toMatchObject({ ok: true });
+      for (const op of ["merge", "reset", "delete"] as const)
+        await expect(run({ op, target: "new" + n })).resolves.toMatchObject({ ok: true });
+    }
+    expect(statusBatch.mock.calls).toEqual([[[root + "-1"]], [[root + "-2"]]]);
+  });
+
+  it("联动在未读取的 WSL 项目启动会话后补读状态，已读取或启动失败时跳过", async () => {
+    const { run, deps } = createControlHarness();
+    const other = deps.projectsRef.current[2];
+    other.winPath = "//wsl.localhost/ExampleLinux/repo";
+    const action = { op: "session", dir: "other", agent: {} } as const;
+    deps.startProviderInstanceInProject.mockResolvedValueOnce({ ok: false, tabId: "" });
+    await run(action);
+    expect(deps.probeGitInfoForProject).not.toHaveBeenCalled();
+    await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(deps.probeGitInfoForProject.mock.calls).toEqual([[other]]);
+    deps.gitInfoByProjectId.other = { isDirectory: true } as GitDirInfo;
+    await run(action);
+    await run({ op: "session", agent: {} });
+    expect(deps.probeGitInfoForProject).toHaveBeenCalledOnce();
+  });
+
+  it("删除未读取的 WSL 工作树时，沿用同仓库记住的重置选项", async () => {
+    const root = "//wsl.localhost/ExampleLinux/repo", child = { id: "child", winPath: root + "-1" };
+    const toDirKeyForCache = (dir: string) => dir;
+    saveWorktreeDeletePrefs(root, { preferResetToMain: true });
+    const setWorktreeDeleteDialog = vi.fn();
+    const probeGitInfoForProject = vi.fn(async () => ({ isDirectory: true, mainWorktree: root }));
+    const deps = {
+      useCallback: (fn: unknown) => fn, gitInfoByProjectId: {}, isWslSharePath, probeGitInfoForProject, toDirKeyForCache,
+      loadWorktreeDeletePrefs, saveWorktreeDeletePrefs, setWorktreeDeleteDialog, loadWorktreeDeleteBranches: vi.fn(),
+      confirmWorktreeDeleteAndResetByTerminalAgents: async () => true, t: (key: string) => key,
+      worktreeRecycleRunningTaskIdByProjectIdRef: { current: {} }, worktreeDeleteInFlightByProjectIdRef: { current: {} },
+    };
+    const code = readAppFunction("resolveWorktreeDeletePrefsKey") + readAppFunction("openWorktreeDeleteDialog");
+    const open = new Function(...Object.keys(deps), code + "\nreturn openWorktreeDeleteDialog;")(...Object.values(deps));
+    await expect(open(child, false)).resolves.toBe(true);
+    expect(setWorktreeDeleteDialog).toHaveBeenCalledWith(expect.objectContaining({ prefsKey: root, action: "reset" }));
+    expect(loadWorktreeDeletePrefs(child.winPath)).toBeNull();
   });
 
   it("关闭不单独审批，运行中、草稿、附件和定时消息仍由目标窗口确认", async () => {

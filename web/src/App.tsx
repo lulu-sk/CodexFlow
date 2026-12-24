@@ -170,6 +170,7 @@ import { historyCustomTitleKey, historySessionLabel } from "../../electron/agent
 import { compareHistoryPageCursors, getHistoryPageCursor, type HistoryPageCursor } from "../../electron/agentSessions/shared/sessionPagination";
 import { historyPageParents } from "../../electron/agentSessions/shared/relations";
 import { canRemoveProjectEntry } from "../../electron/projects/removalPolicy";
+import { isWslSharePath } from "../../electron/wslAccessPolicy";
 import HistoryPanelToggleButton from "@/components/history/history-panel-toggle-button";
 import HistoryTurnDiffCard from "@/features/history/history-turn-diff-card";
 import { buildHistoryActivityGroups, findFinishingHistoryActivity, resolveHistoryActivityVisibility, type HistoryActivityDisclosureState } from "@/features/history/activity-groups";
@@ -231,6 +232,9 @@ import { toWSLForInsert } from "@/lib/wsl";
 import { extractGeminiProjectHashFromPath, deriveGeminiProjectHashCandidatesFromPath } from "@/lib/gemini-hash";
 import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "@/lib/gemini-attachments";
 import {
+  buildStartupGitStatusQueue,
+  isProjectDirectoryMissing,
+  relatedWslWorktreeIds,
   listManagedWorktreeChildIds as listManagedWorktreeChildIdsFromStore,
   resolveWorktreeManagementParentProjectId as resolveWorktreeManagementParentProjectIdFromStore,
   canValidateWorktreeSelection,
@@ -976,43 +980,6 @@ function resolveNextWorktreeRemarkIndex(args: {
   return maxIndex + 1;
 }
 
-/**
- * 提取项目的“最近活跃时间戳”，用于启动阶段优先刷新更可能被立刻操作的项目。
- */
-function resolveProjectGitStatusPriorityTimestamp(project: Project | null | undefined): number {
-  const lastOpenedAt = Number(project?.lastOpenedAt);
-  if (Number.isFinite(lastOpenedAt) && lastOpenedAt > 0) return lastOpenedAt;
-  const createdAt = Number(project?.createdAt);
-  if (Number.isFinite(createdAt) && createdAt > 0) return createdAt;
-  return 0;
-}
-
-/**
- * 构建启动阶段的 Git 状态探测队列。
- * - 仅保留有效项目 id 与目录路径；
- * - 按最近活跃时间优先，尽快回填用户更可能先点开的项目；
- * - 同优先级下按路径稳定排序，避免刷新顺序抖动。
- */
-function buildStartupGitStatusQueue(projects: Project[]): Array<{ id: string; dir: string }> {
-  const seen = new Set<string>();
-  return [...projects]
-    .sort((left, right) => {
-      const diff = resolveProjectGitStatusPriorityTimestamp(right) - resolveProjectGitStatusPriorityTimestamp(left);
-      if (diff !== 0) return diff;
-      return String(left?.winPath || "").localeCompare(String(right?.winPath || ""), undefined, {
-        sensitivity: "base",
-        numeric: true,
-      });
-    })
-    .flatMap((project) => {
-      const id = String(project?.id || "").trim();
-      const dir = String(project?.winPath || "").trim();
-      if (!id || !dir || seen.has(id)) return [];
-      seen.add(id);
-      return [{ id, dir }];
-    });
-}
-
 /** 用原始毫秒值还原分页边界，避免 ISO 转换截断小数。 */
 function historySessionPageCursor(session: HistorySession): HistoryPageCursor {
   return getHistoryPageCursor({ providerId: session.providerId, id: session.id, filePath: session.filePath, date: session.pageDate ?? (Date.parse(session.date) || 0) });
@@ -1268,6 +1235,7 @@ export default function CodexFlowManagerUI() {
     return out;
   }, [restoredRendererDraftRecovery]);
   const [projects, setProjects] = useState<Project[]>([]);
+  const [includeWslHistory, setIncludeWslHistory] = useState(false);
   const [projectsHydrated, setProjectsHydrated] = useState<boolean>(false);
   const [projectsScanned, setProjectsScanned] = useState(false);
   const [dirTreeHydrated, setDirTreeHydrated] = useState(false);
@@ -1281,6 +1249,7 @@ export default function CodexFlowManagerUI() {
   }));
   const dirTreeStoreRef = useRef<DirTreeStore | null>(null);
   const [gitInfoByProjectId, setGitInfoByProjectId] = useState<Record<string, GitDirInfo>>({});
+  const [loadingWslProjects, setLoadingWslProjects] = useState<Set<string>>(() => new Set());
   const [dirDrag, setDirDrag] = useState<{ draggingId: string; overId?: string; position?: "before" | "after" | "asChild" | "root-end" } | null>(null);
   const [buildRunDialog, setBuildRunDialog] = useState<BuildRunDialogState>(() => ({
     open: false,
@@ -1624,7 +1593,7 @@ export default function CodexFlowManagerUI() {
     // 路径检查完成后自动隐藏无效目录，眼睛按钮可显示；不写入手动隐藏列表。
     return projects.filter((p) => {
       const git = gitInfoByProjectId[p.id];
-      return !hiddenProjectIdSet.has(p.id) && (!git || (git.exists && git.isDirectory));
+      return !hiddenProjectIdSet.has(p.id) && !isProjectDirectoryMissing(git);
     });
   }, [projects, showHiddenProjects, hiddenProjectIdSet, gitInfoByProjectId]);
   const selectedProject = useMemo(
@@ -1726,11 +1695,39 @@ export default function CodexFlowManagerUI() {
     return () => { try { window.clearTimeout(timer); } catch {} };
   }, [dirTreeStore, projectsHydrated, dirTreeHydrated]);
 
+  /** 按传入的路径读取并回填状态，新建工作树时项目列表可能还没更新。 */
+  const loadGitInfoBatch = useCallback(async (batch: Array<{ id: string; dir: string }>, cancelled?: () => boolean) => {
+    if (!batch.length) return [];
+    let res;
+    try {
+      res = await window.host.gitWorktree?.statusBatch(batch.map(item => item.dir));
+    } catch (error) {
+      res = { ok: false, error: String(error) };
+    }
+    if (cancelled?.()) return [];
+    const result = res?.ok && Array.isArray(res.items) ? res.items : [];
+    const items = batch.map(({ dir }, i): GitDirInfo | undefined => {
+      const info = result[i];
+      if (info || !isWslSharePath(dir)) return info;
+      // 整批读取失败时也保留重试入口，避免误把未知状态的工作树当成普通目录。
+      return { dir, wslUnavailable: true, error: res?.error, exists: false, isDirectory: false,
+        isInsideWorkTree: false, isRepoRoot: false, isWorktree: false, detached: false };
+    });
+    setGitInfoByProjectId((prev) => {
+      const next = { ...prev };
+      items.forEach((info, i) => {
+        if (info) next[batch[i].id] = info;
+      });
+      return next;
+    });
+    return items;
+  }, []);
+
   // Git 状态：项目列表一到位就开始分批刷新，优先回填最近项目，避免启动时长时间看不到 worktree 入口
   useEffect(() => {
     let cancelled = false;
-    const orderedPairs = buildStartupGitStatusQueue(projects);
-    const activeIds = new Set(orderedPairs.map((item) => item.id));
+    const orderedPairs = buildStartupGitStatusQueue(projects, includeWslHistory);
+    const activeIds = new Set(projects.map((project) => project.id));
 
     setGitInfoByProjectId((prev) => {
       const next: Record<string, GitDirInfo> = {};
@@ -1749,39 +1746,16 @@ export default function CodexFlowManagerUI() {
       return () => { cancelled = true; };
     }
 
-    /**
-     * 按批次读取 Git 状态，并将结果增量合并到当前缓存。
-     */
-    const loadGitInfoBatch = async (batch: Array<{ id: string; dir: string }>): Promise<void> => {
-      if (batch.length === 0) return;
-      const res: any = await (window as any).host?.gitWorktree?.statusBatch?.(batch.map((item) => item.dir));
-      if (cancelled) return;
-      if (!(res && res.ok && Array.isArray(res.items))) return;
-      const items = res.items as GitDirInfo[];
-      setGitInfoByProjectId((prev) => {
-        const next = { ...prev };
-        let changed = false;
-        for (let i = 0; i < batch.length; i++) {
-          const projectId = batch[i]?.id;
-          const info = items[i];
-          if (!projectId || !info) continue;
-          next[projectId] = info;
-          changed = true;
-        }
-        return changed ? next : prev;
-      });
-    };
-
     (async () => {
       try {
         for (let start = 0; start < orderedPairs.length; start += STARTUP_GIT_STATUS_BATCH_SIZE) {
-          await loadGitInfoBatch(orderedPairs.slice(start, start + STARTUP_GIT_STATUS_BATCH_SIZE));
+          await loadGitInfoBatch(orderedPairs.slice(start, start + STARTUP_GIT_STATUS_BATCH_SIZE), () => cancelled);
           if (cancelled) return;
         }
       } catch {}
     })();
     return () => { cancelled = true; };
-  }, [projects]);
+  }, [projects, includeWslHistory, loadGitInfoBatch]);
 
   /**
    * 解析当前节点所属 worktree 组的“管理父节点”。
@@ -6674,7 +6648,6 @@ export default function CodexFlowManagerUI() {
   type HoverProjectShortcutContext = {
     project: Project;
     isHidden: boolean;
-    canDeleteWorktree: boolean;
   };
   type HoverHistoryShortcutContext = { item: HistorySession; groupKey: string };
   const hoveredProjectShortcutRef = useRef<HoverProjectShortcutContext | null>(null);
@@ -7111,7 +7084,7 @@ export default function CodexFlowManagerUI() {
     return {
       projectId: project.id,
       projectName: project.name,
-      hidden: hiddenProjectIdSet.has(project.id) || !!(git && (!git.exists || !git.isDirectory)),
+      hidden: hiddenProjectIdSet.has(project.id) || isProjectDirectoryMissing(git),
     };
   }, [gitInfoByProjectId, hiddenProjectIdSet]);
   /**
@@ -8155,7 +8128,6 @@ export default function CodexFlowManagerUI() {
   const [codexCmd, setCodexCmd] = useState("codex");
   // Claude Code：是否读取 agent-*.jsonl 等不推荐历史（仅影响历史索引/预览）。
   const [claudeCodeReadAgentHistory, setClaudeCodeReadAgentHistory] = useState<boolean>(false);
-  const [includeWslHistory, setIncludeWslHistory] = useState(false);
   const [wslHistoryPromptAnswered, setWslHistoryPromptAnswered] = useState(true);
   const [claudeCodeDisableNonessentialTraffic, setClaudeCodeDisableNonessentialTraffic] = useState(true);
   const [defaultYoloForNewEngines, setDefaultYoloForNewEngines] = useState<boolean>();
@@ -12950,6 +12922,11 @@ export default function CodexFlowManagerUI() {
         if (!firstNewProjectId) firstNewProjectId = wtProject.id;
         attachDirChildToParent(managementParentProjectId, wtProject.id);
         assignAutoRemarkLabelForWorktree(wtProject.id, index);
+        // 联动创建不会切换选中项目，先补齐该工作树，后续指令才能直接复用。
+        if (plan && isWslSharePath(wtProject.winPath)) {
+          await loadGitInfoBatch([{ id: wtProject.id, dir: wtProject.winPath }]);
+          if (haltPostCreateIfCanceled(worktreeKey, wtProject.id)) return;
+        }
         if (plan && !await plan.authorized()) throw new Error("Session ended");
 
         const started = await startProviderInstanceInProject({
@@ -13106,7 +13083,7 @@ export default function CodexFlowManagerUI() {
         && sessions.every(s => s.subscription?.ok !== false);
       return { ok, sessions, warnings: warnings.length, error: ok ? undefined : "Check workspace progress in CodexFlow before retrying" };
     }
-  }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
+  }, [attachDirChildToParent, gitWorktreeCopyRulesOnCreate, listManagedWorktreeChildIds, loadGitInfoBatch, resetWorktreeCreateTransientRecord, resolveWorktreeManagementParentProjectId, setActiveTab, startProviderInstanceInProject, t, unhideProject, upsertProjectInList]);
 
   /**
    * Ctrl+单击：快速创建（不弹确认/不打开面板）。
@@ -13167,51 +13144,37 @@ export default function CodexFlowManagerUI() {
   }, []);
 
   /**
-   * 主动刷新指定项目的 git 状态（用于 worktree 删除后立即让 UI 降级为普通目录/禁用）。
+   * 打开 WSL 项目或创建面板时先补齐关联工作树，避免把已有的复用选择算成新建。
    */
-  const refreshGitInfoForProjectIds = useCallback(async (projectIds: string[]) => {
-    const ids = Array.from(new Set((projectIds || []).map((x) => String(x || "").trim()).filter(Boolean)));
-    if (ids.length === 0) return;
-    const pairs = ids
-      .map((id) => {
-        const p = projectsRef.current.find((x) => x.id === id) || null;
-        return p?.winPath ? { id, dir: p.winPath } : null;
-      })
-      .filter(Boolean) as Array<{ id: string; dir: string }>;
-    if (pairs.length === 0) return;
-    try {
-      const res: any = await (window as any).host?.gitWorktree?.statusBatch?.(pairs.map((x) => x.dir));
-      if (!(res && res.ok && Array.isArray(res.items))) return;
-      const items = res.items as GitDirInfo[];
-      setGitInfoByProjectId((prev) => {
-        const next = { ...prev };
-        for (let i = 0; i < pairs.length; i++) {
-          const pid = pairs[i].id;
-          const info = items[i];
-          if (pid && info) next[pid] = info;
-        }
-        return next;
-      });
-    } catch {}
-  }, []);
-
-  /**
-   * 主动探测单个项目的最新 Git 状态，并同步写回缓存（点击主按钮时用于“实时分流”）。
-   */
-  const probeGitInfoForProject = useCallback(async (project: Project): Promise<GitDirInfo | null> => {
+  const probeGitInfoForProject = useCallback(async (project: Pick<Project, "id" | "winPath">): Promise<GitDirInfo | null> => {
     const pid = String(project?.id || "").trim();
     const dir = String(project?.winPath || "").trim();
     if (!pid || !dir) return null;
+    const wsl = isWslSharePath(dir);
+    if (wsl) setLoadingWslProjects(prev => new Set(prev).add(pid));
     try {
-      const res: any = await (window as any).host?.gitWorktree?.statusBatch?.([dir]);
-      const info = res && res.ok && Array.isArray(res.items) ? (res.items[0] as GitDirInfo | null) : null;
-      if (!info) return gitInfoByProjectId[pid] || null;
-      setGitInfoByProjectId((prev) => ({ ...prev, [pid]: info }));
+      const [info] = await loadGitInfoBatch([{ id: pid, dir }]);
+      if (!info) return null;
+      const related = new Set(relatedWslWorktreeIds(projectsRef.current, info));
+      if (related.size) await loadGitInfoBatch(projectsRef.current
+        .filter(p => related.has(p.id)).map(p => ({ id: p.id, dir: p.winPath })));
       return info;
-    } catch {
-      return gitInfoByProjectId[pid] || null;
+    } finally {
+      if (wsl) setLoadingWslProjects(prev => {
+        const next = new Set(prev);
+        next.delete(pid);
+        return next;
+      });
     }
-  }, [gitInfoByProjectId]);
+  }, [loadGitInfoBatch]);
+
+  // 仅随选中的路径变化触发，后台刷新项目列表时不重启已关闭的发行版。
+  const selectedWinPath = selectedProject?.winPath;
+  const selectedIsWsl = isWslSharePath(selectedWinPath);
+  useEffect(() => {
+    if (selectedProjectId && selectedWinPath && selectedIsWsl)
+      void probeGitInfoForProject({ id: selectedProjectId, winPath: selectedWinPath });
+  }, [selectedProjectId, selectedWinPath, selectedIsWsl, probeGitInfoForProject]);
 
   /**
    * 打开“创建 Git 仓库”弹窗；若该项目已在创建中，则直接打开进度弹窗。
@@ -13322,7 +13285,7 @@ export default function CodexFlowManagerUI() {
       }
 
       appendGitRepoInitProgressLog(pid, `[STEP 3/3] ${t("projects:initRepoRefreshStatus", "刷新项目 Git 状态…") as string}`);
-      await refreshGitInfoForProjectIds([pid]);
+      await loadGitInfoBatch([{ id: pid, dir: project.winPath }]);
       appendGitRepoInitProgressLog(pid, `[DONE] ${t("projects:initRepoRefreshDone", "项目 Git 状态已刷新") as string}`);
       const successSnapshot: GitRepoInitProgressSnapshot = {
         ...(getGitRepoInitProgressSnapshot(pid) || startSnapshot),
@@ -13347,7 +13310,7 @@ export default function CodexFlowManagerUI() {
     } finally {
       setGitRepoInitInFlight(pid, false);
     }
-  }, [appendGitRepoInitProgressLog, getGitRepoInitProgressSnapshot, gitRepoInitDialog, refreshGitInfoForProjectIds, setGitRepoInitInFlight, setGitRepoInitProgressSnapshot, t]);
+  }, [appendGitRepoInitProgressLog, getGitRepoInitProgressSnapshot, gitRepoInitDialog, loadGitInfoBatch, setGitRepoInitInFlight, setGitRepoInitProgressSnapshot, t]);
 
   /**
    * 目录右侧主按钮入口：每次点击先探测最新 Git 状态，再决定打开“创建 Git 仓库”或“创建工作区”。
@@ -13356,7 +13319,7 @@ export default function CodexFlowManagerUI() {
     const project = args.project;
     const pid = String(project?.id || "").trim();
     if (!pid) return;
-    const info = await probeGitInfoForProject(project);
+    const info = await probeGitInfoForProject(project) ?? gitInfoByProjectId[pid];
     if (!info) return;
     const canOperateOnDir = !!info.exists && !!info.isDirectory;
     const isRepoRoot = !!info.isRepoRoot;
@@ -13377,7 +13340,7 @@ export default function CodexFlowManagerUI() {
         message: t("projects:worktreeCreateNeedRepoRoot", "当前目录不是 Git 仓库根目录，无法创建工作区。") as string,
       });
     }
-  }, [openGitRepoInitDialog, openWorktreeCreateDialog, probeGitInfoForProject, quickCreateWorktree, t]);
+  }, [gitInfoByProjectId, openGitRepoInitDialog, openWorktreeCreateDialog, probeGitInfoForProject, quickCreateWorktree, t]);
 
   /**
    * 统计指定项目仍在运行的终端代理数量（以 tab 是否仍绑定 PTY 为准）。
@@ -13465,14 +13428,16 @@ export default function CodexFlowManagerUI() {
    * - 优先使用主 worktree 路径（同仓库多个子 worktree 共用一份记忆）；
    * - 回退到当前项目路径，保证异常场景下仍可用。
    */
-  const resolveWorktreeDeletePrefsKey = useCallback((project: Project | null): string => {
+  const resolveWorktreeDeletePrefsKey = useCallback(async (project: Project): Promise<string> => {
     const pid = String(project?.id || "").trim();
     if (!pid) return "";
-    const info = gitInfoByProjectId[pid];
+    let info: GitDirInfo | null = gitInfoByProjectId[pid];
+    // 快捷键和 AI 联动可能先于界面读取 WSL 工作树，此时要先取得主工作树路径。
+    if (!info?.isDirectory && isWslSharePath(project.winPath)) info = await probeGitInfoForProject(project);
     const mainWorktree = String(info?.mainWorktree || "").trim();
     const fallback = String(project?.winPath || "").trim();
     return toDirKeyForCache(mainWorktree || fallback);
-  }, [gitInfoByProjectId]);
+  }, [gitInfoByProjectId, probeGitInfoForProject]);
 
   /**
    * 加载删除弹窗里“重置到分支”的可选分支列表，并推断默认目标分支。
@@ -14175,6 +14140,7 @@ export default function CodexFlowManagerUI() {
 		      return;
 		    }
 		    if (!(await confirmWorktreeDeleteAndResetByTerminalAgents(project))) return;
+		    const prefsKey = await resolveWorktreeDeletePrefsKey(project);
 		    if (worktreeDeleteInFlightByProjectIdRef.current[pid]) {
 		      showNotice({
 	        title: t("projects:worktreeDeleteTitle", "删除 worktree") as string,
@@ -14182,7 +14148,6 @@ export default function CodexFlowManagerUI() {
 	      });
 	      return;
 	    }
-	    const prefsKey = resolveWorktreeDeletePrefsKey(project);
 	    const persisted = prefsKey ? loadWorktreeDeletePrefs(prefsKey) : null;
 	    const rememberedAction: "delete" | "reset" = persisted?.preferResetToMain ? "reset" : "delete";
 	    const nextAction: "delete" | "reset" = action === "reset" ? "reset" : action === "delete" ? "delete" : rememberedAction;
@@ -14535,6 +14500,8 @@ export default function CodexFlowManagerUI() {
       const result = launch ? await startProviderInstanceInProject({ project: target, ...launch, admin })
         : await openProviderConsoleInProject({ project: target, providerId: "terminal", admin: true, envOverride: adminEnv, startupCmd: "", authorized });
       if (result.ok) unhideProject(target);
+      // 会话已启动 WSL，顺便读取没打开过的项目，显示它已有的工作树。
+      if (result.ok && launch && isWslSharePath(target.winPath) && !gitInfoByProjectId[target.id]?.isDirectory) void probeGitInfoForProject(target);
       if (result.ok && result.tabId && action.op === "terminal") focusTabFromNotification(result.tabId, false);
       if (result.ok && launch && result.tabId) return { ...result, state: "opened", provider: launch.providerId, project: target.id,
         ...(completion && { recipient: ptyByTabRef.current[result.tabId], label: getDirNodeLabel(target) + " · " + launch.providerId }) };
@@ -14754,7 +14721,7 @@ export default function CodexFlowManagerUI() {
             progress: t("projects:worktreeResetProgressRefreshing", "正在刷新项目状态…") as string,
           } : prev));
           setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? { ...prev, open: false, running: false } : prev));
-          void refreshGitInfoForProjectIds([project.id]);
+          void loadGitInfoBatch([{ id: project.id, dir: project.winPath }]);
           return;
         }
         if (res?.needsForce) {
@@ -14776,7 +14743,7 @@ export default function CodexFlowManagerUI() {
             progress: t("projects:worktreeDeleteProgressRefreshing", "正在刷新项目状态…") as string,
           } : prev));
           setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? { ...prev, open: false, running: false } : prev));
-          void refreshGitInfoForProjectIds([project.id]);
+          void loadGitInfoBatch([{ id: project.id, dir: project.winPath }]);
           if (res.missingDirectory) {
             setHiddenProjects((prev) => applyHiddenProjectChange(prev, project, true));
             return;
@@ -14842,7 +14809,7 @@ export default function CodexFlowManagerUI() {
     } finally {
       setWorktreeDeleteInFlight(project.id, false);
     }
-  }, [gitInfoByProjectId, refreshGitInfoForProjectIds, resolveWorktreeManagementParentProjectId, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
+  }, [gitInfoByProjectId, loadGitInfoBatch, resolveWorktreeManagementParentProjectId, setWorktreeDeleteInFlight, showGitActionErrorDialog, t, worktreeDeleteDialog]);
 
 	  /**
 	   * 若当前项目满足“worktree 自动提交”条件，则将一次自动提交加入队列（同一项目串行执行，避免 git lock 冲突）。
@@ -15151,7 +15118,7 @@ export default function CodexFlowManagerUI() {
      * - 项目列表：H=隐藏/取消隐藏；D=删除 worktree 或移除目录记录
      * - 历史列表：Delete/Del=删除历史对话；F=收藏/取消收藏
      */
-    const handler = (event: KeyboardEvent) => {
+    const handler = async (event: KeyboardEvent) => {
       const k = String(event?.key || "");
       const code = String((event as any)?.code || "");
       const key = k.toLowerCase();
@@ -15204,10 +15171,6 @@ export default function CodexFlowManagerUI() {
         if (!project) return;
 
         const isHidden = cached && cached.project && cached.project.id === hoverId ? cached.isHidden : hiddenProjectIdSet.has(project.id);
-        const canDeleteWorktree =
-          cached && cached.project && cached.project.id === hoverId
-            ? cached.canDeleteWorktree
-            : isLinkedWorktree(gitInfoByProjectId[project.id]);
 
         if (key === "h") {
           event.preventDefault();
@@ -15219,7 +15182,15 @@ export default function CodexFlowManagerUI() {
 
         // Delete/Del：在未命中历史项时，退化为项目列表删除快捷键（等同于 D）
         if (key === "d" || isHistoryDeleteKey) {
-          if (canDeleteWorktree) {
+          // 尚未探测的 WSL 工作树不能直接当成普通目录移除。
+          let git = gitInfoByProjectId[project.id];
+          if ((!git || git.wslUnavailable) && isWslSharePath(project.winPath)) {
+            event.preventDefault();
+            const info = await probeGitInfoForProject(project);
+            if (!info?.isDirectory) return;
+            git = info;
+          }
+          if (isLinkedWorktree(git)) {
             event.preventDefault();
             void openWorktreeDeleteDialog(project, false);
             hoveredProjectShortcutRef.current = null;
@@ -15236,7 +15207,7 @@ export default function CodexFlowManagerUI() {
     };
     window.addEventListener("keydown", handler);
     return () => window.removeEventListener("keydown", handler);
-  }, [gitInfoByProjectId, hiddenProjectIdSet, openHistoryDeleteConfirm, openWorktreeDeleteDialog, projectsScanned, removeProjectDirRecord, shouldIgnoreHoverShortcutEvent, toggleHistoryFavorite, unhideProject]);
+  }, [gitInfoByProjectId, hiddenProjectIdSet, openHistoryDeleteConfirm, openWorktreeDeleteDialog, probeGitInfoForProject, projectsScanned, removeProjectDirRecord, shouldIgnoreHoverShortcutEvent, toggleHistoryFavorite, unhideProject]);
 
   // ---------- Renderers ----------
 
@@ -15448,6 +15419,8 @@ export default function CodexFlowManagerUI() {
             const hasWorkingChild = childWorkingCount > 0;
             const isHidden = hiddenProjectIdSet.has(p.id);
             const git = gitInfoByProjectId[p.id];
+            const loadingWsl = loadingWslProjects.has(p.id);
+            const wslError = git?.wslUnavailable ? [t("projects:wslUnavailable"), git.error].filter(Boolean).join("\n") : "";
             const exists = git ? git.exists && git.isDirectory : true;
             const isRepoRoot = !!git?.isRepoRoot;
             const branchFull = git?.branch || "";
@@ -15471,7 +15444,7 @@ export default function CodexFlowManagerUI() {
                 data-cf-project-row-id={p.id}
                 className={`${rowClass} ${rowPadding} h-14`}
                 onMouseEnter={() => {
-                  hoveredProjectShortcutRef.current = { project: p, isHidden, canDeleteWorktree: isSecondaryWorktree };
+                  hoveredProjectShortcutRef.current = { project: p, isHidden };
                 }}
                 onMouseLeave={() => {
                   const cur = hoveredProjectShortcutRef.current;
@@ -15480,6 +15453,7 @@ export default function CodexFlowManagerUI() {
                 onClick={() => {
                   // 项目独立记住控制台/历史状态，切换时恢复上次视图。
                   suppressAutoSelectRef.current = true;
+                  if (selected && !loadingWsl && isWslSharePath(p.winPath)) void probeGitInfoForProject(p);
                   setSelectedProjectId(p.id);
                   if (isDetachedTabWindow)
                     openGitWorkbenchTabForProjectId(p.id);
@@ -15589,8 +15563,8 @@ export default function CodexFlowManagerUI() {
                         </span>
                       )}
                       {commitWarning(p.winPath)}
-                      {!exists ? (
-                        <span className="inline-flex items-center" title={t('terminal:dirMissing') as string}>
+                      {!exists && !loadingWsl ? (
+                        <span className="inline-flex items-center" title={wslError || t('terminal:dirMissing') as string}>
                           <TriangleAlert className="h-3.5 w-3.5 text-amber-500" />
                         </span>
                       ) : null}
@@ -15608,11 +15582,26 @@ export default function CodexFlowManagerUI() {
 
                 {/* 右侧：动作区（目录缺失时仍允许选择/展开，仅禁用需要真实目录的操作） */}
                 <div className="ml-2 shrink-0 flex items-center gap-1">
-		                  {canOperateOnDir ? (
+                  {loadingWsl && !git?.isDirectory ? (
+                    <span role="status" className="flex w-[47px] justify-center" title={t("projects:loadingWsl")}>
+                      <Loader2 className="h-4 w-4 animate-spin" aria-label={t("projects:loadingWsl")} />
+                    </span>
+                  ) : wslError ? (
+                    <button className="h-7 w-[47px] rounded text-xs text-[var(--cf-accent)] hover:bg-[var(--cf-surface-hover)]"
+                      title={wslError} onClick={(e) => { e.stopPropagation(); void probeGitInfoForProject(p); }}>
+                      {t("projects:retryWsl")}
+                    </button>
+                  ) : canOperateOnDir ? (
 		                    <WorktreeControlPad
 		                      mode={isSecondaryWorktree ? "secondary" : isRepoRoot ? "root" : "normal"}
                       normalPrimaryAction={
-                        !isRepoRoot && canInitGitRepo
+                        !git && !includeWslHistory && isWslSharePath(p.winPath)
+                          ? {
+                              text: "WSL",
+                              title: t("projects:loadWslGitStatus"),
+                              onClick: () => void probeGitInfoForProject(p),
+                            }
+                          : !isRepoRoot && canInitGitRepo
                           ? {
                               text: isGitRepoInitRunning
                                 ? (t("projects:initRepoActionCompactBusy", "进行中") as string)
@@ -15706,7 +15695,10 @@ export default function CodexFlowManagerUI() {
     </div>
   );
 
-  const [projPathExists, setProjPathExists] = useState<boolean | null>(null);
+  const [localPathExists, setLocalPathExists] = useState<boolean | null>(null);
+  // WSL 项目共用同一次目录检查，重试成功时同步恢复终端入口。
+  const selectedWslGit = selectedIsWsl ? gitInfoByProjectId[selectedProjectId] : undefined;
+  const projPathExists = selectedIsWsl ? selectedWslGit?.isDirectory : localPathExists;
   const [aboutOpen, setAboutOpen] = useState(false);
   const [noUpdateDialog, setNoUpdateDialog] = useState(false);
   const [updateErrorDialog, setUpdateErrorDialog] = useState<{ show: boolean; reason: UpdateCheckErrorType; message?: string }>({ show: false, reason: "unknown" });
@@ -15791,12 +15783,12 @@ export default function CodexFlowManagerUI() {
   useEffect(() => {
     (async () => {
       try {
-        if (!selectedProject?.winPath) { setProjPathExists(null); return; }
-        const res: any = await window.host.utils.pathExists(selectedProject.winPath, true);
-        setProjPathExists(!!(res && res.ok && res.exists));
-      } catch { setProjPathExists(null); }
+        if (!selectedWinPath || selectedIsWsl) { setLocalPathExists(null); return; }
+        const res: any = await window.host.utils.pathExists(selectedWinPath, true);
+        setLocalPathExists(!!(res && res.ok && res.exists));
+      } catch { setLocalPathExists(null); }
     })();
-  }, [selectedProject?.winPath]);
+  }, [selectedWinPath, selectedIsWsl]);
 
 	  const TopBar = (
 	    <div className="relative z-40 flex items-center justify-between border-b bg-white/70 px-4 py-3 backdrop-blur dark:border-slate-800 dark:bg-slate-900/60">
@@ -15970,7 +15962,7 @@ export default function CodexFlowManagerUI() {
               <>
                 {GitWorkbenchTabButton}
                 {projPathExists === false ? (
-                  <Badge variant="outline" className="mx-2">{t('terminal:dirMissing')}</Badge>
+                  <Badge variant="outline" className="mx-2">{selectedWslGit?.wslUnavailable ? t("projects:wslUnavailable") : t('terminal:dirMissing')}</Badge>
                 ) : (
                   <div className="px-1">
                     <TerminalMenu empty={!tabs.length} terminalOnly={activeProviderId === "terminal"} shell={getProviderEnv(activeProviderId).terminal} open={openNewConsole}/>
@@ -17053,7 +17045,8 @@ export default function CodexFlowManagerUI() {
   }
 
   const showWslHistoryPrompt = !includeWslHistory && !wslHistoryPromptAnswered
-    && visibleHistorySessions.some(({ filePath }) => /^[\\/]{2}(?:\?[/\\]UNC[/\\])?wsl(?:\.localhost|\$)[/\\]/i.test(filePath || ""));
+    && (visibleProjects.some(({ winPath }) => isWslSharePath(winPath))
+      || visibleHistorySessions.some(({ filePath }) => isWslSharePath(filePath)));
 
   const HistorySidebar = (
     <div data-capture-group="history" className="grid h-full min-h-0 min-w-0 grid-rows-[auto_auto_auto_1fr] overflow-hidden border-l bg-white/70 backdrop-blur-sm dark:border-slate-800 dark:bg-slate-900/60"
@@ -20582,10 +20575,14 @@ export default function CodexFlowManagerUI() {
                 readAgentHistory: nextClaudeAgentHistory,
                 disableNonessentialTraffic: v.claudeCodeDisableNonessentialTraffic,
               },
-              history: { includeWslRoots: v.includeWslHistory },
+              history: {
+                includeWslRoots: v.includeWslHistory,
+                ...(v.includeWslHistory !== includeWslHistory ? { wslStartupPromptAnswered: true } : {}),
+              },
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
             setIncludeWslHistory(saved.history?.includeWslRoots === true);
+            setWslHistoryPromptAnswered(saved.history?.wslStartupPromptAnswered === true);
             if (v.aiControlAutoAllow && Object.entries(v.aiControlAutoAllow).some(([key, value]) => saved.aiControlAutoAllow?.[key as ControlPermission] !== value))
               showNotice(t("settings:controlPermissions.saveError"));
             setDefaultYoloForNewEngines(saved.defaultYoloForNewEngines);

@@ -2,7 +2,53 @@ import { describe, expect, it } from "vitest";
 
 import type { DirTreeStore, GitDirInfo, Project } from "@/types/host";
 
-import { canValidateWorktreeSelection, listManagedWorktreeChildIds, resolveWorktreeManagementParentProjectId } from "./worktree-management";
+import { buildStartupGitStatusQueue, canValidateWorktreeSelection, isProjectDirectoryMissing, listManagedWorktreeChildIds, relatedWslWorktreeIds, resolveWorktreeManagementParentProjectId } from "./worktree-management";
+
+it("仅隐藏确认失效的目录，未检查或暂时不可访问的 WSL 项目仍可见", () => {
+  const missing = createGitInfo("//wsl$/ExampleLinux/repo", { exists: false, isDirectory: false });
+  expect(isProjectDirectoryMissing()).toBe(false);
+  expect(isProjectDirectoryMissing({ ...missing, wslUnavailable: true })).toBe(false);
+  expect(isProjectDirectoryMissing(missing)).toBe(true);
+  expect(isProjectDirectoryMissing(createGitInfo("/workspace/file", { isDirectory: false }))).toBe(true);
+});
+
+it("启动检查跳过各种 WSL 共享路径，保留本地及普通共享项目的优先顺序", () => {
+  const projects = [
+    createProject("local", "/workspace/local"),
+    createProject("legacy", "//wsl$/ExampleLinux/project"),
+    createProject("remote", "\\\\wsl.localhost\\ExampleLinux\\project"),
+    createProject("extended", "//?/UNC/WSL.LOCALHOST/ExampleLinux/project"),
+    { ...createProject("share", "//server/share/project"), lastOpenedAt: 1 },
+  ];
+  expect(buildStartupGitStatusQueue(projects, false)).toEqual([
+    { id: "share", dir: "//server/share/project" },
+    { id: "local", dir: "/workspace/local" },
+  ]);
+  expect(buildStartupGitStatusQueue(projects, true)).toHaveLength(projects.length);
+});
+
+it("从 WSL 主项目或子工作树进入时只补查同发行版、同仓库且已添加的工作树", () => {
+  const root = "//wsl.localhost/ExampleLinux/";
+  const projects = [
+    createProject("main", root + "main"),
+    createProject("child", "\\\\wsl$\\ExampleLinux\\child"),
+    createProject("promoted", "//?/UNC/WSL.LOCALHOST/ExampleLinux/promoted"),
+    createProject("unrelated", root + "other"),
+    createProject("other-distro", "//wsl.localhost/ExampleLinux2/child"),
+    createProject("local", "/workspace/local"),
+  ];
+  const worktrees = [root + "main", root + "child", root + "promoted", root + "missing", projects[4].winPath, projects[5].winPath]
+    .map((worktree) => ({ worktree }));
+  const main = createGitInfo(projects[0].winPath, { worktrees });
+  const child = createGitInfo(projects[1].winPath, { worktrees, mainWorktree: root + "main" });
+  expect(relatedWslWorktreeIds(projects, main)).toEqual(["child", "promoted"]);
+  expect(relatedWslWorktreeIds(projects, child)).toEqual(["main", "promoted"]);
+  expect(relatedWslWorktreeIds(projects, createGitInfo(projects[5].winPath, { worktrees }))).toEqual([]);
+  expect(relatedWslWorktreeIds(projects, createGitInfo(projects[0].winPath))).toEqual([]);
+  const promoted = createGitInfo(projects[2].winPath, { mainWorktree: "//wsl$/ExampleLinux/main" });
+  expect(listManagedWorktreeChildIds({ projectId: "main", projects, store: createDirTreeStore(), gitInfoByProjectId: { main, child, promoted } }))
+    .toEqual(["child", "promoted"]);
+});
 
 it("项目或 Git 信息尚未加载时保留复用选择，加载后才允许校验", () => {
   const projects = [createProject("main", "/workspace/main"), createProject("child", "/workspace/child")];

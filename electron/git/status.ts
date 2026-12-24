@@ -2,6 +2,8 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { promises as fsp } from "node:fs";
+import path from "node:path";
+import { isWslSharePath } from "../wslAccessPolicy";
 import { execGitAsync } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { parseWorktreeListPorcelain, type WorktreeListEntry } from "./worktreeList";
@@ -13,6 +15,8 @@ export type GitDirInfo = {
   exists: boolean;
   /** 是否为目录 */
   isDirectory: boolean;
+  /** WSL 暂时不可访问，不能据此认定目录已删除。 */
+  wslUnavailable?: boolean;
   /** 是否位于 git work tree 内（含子目录） */
   isInsideWorkTree: boolean;
   /** 若 isInsideWorkTree=true，返回仓库顶层目录 */
@@ -92,6 +96,19 @@ export async function getGitDirInfoAsync(args: {
     }
   } catch (e: any) {
     base.error = String(e?.message || e);
+    if (isWslSharePath(args.dir)) {
+      // 父目录可能也已删除。先去掉扩展路径前缀，确认发行版根目录可访问后再复查项目。
+      const unc = path.win32.normalize(args.dir.trim()).replace(/^\\\\\?\\UNC\\/i, "\\\\");
+      const root = path.win32.parse(unc).root;
+      if (e?.code === "ENOENT" && isWslSharePath(root) && await fsp.access(root).then(() => true, () => false)) {
+        try { await fsp.access(abs); } catch (retry) {
+          if ((retry as NodeJS.ErrnoException).code === "ENOENT") return base;
+        }
+      }
+      // 暂时失败不缓存，允许立即重试。
+      base.wslUnavailable = true;
+      return base;
+    }
     cache.set(key, { at: now, value: base });
     return base;
   }

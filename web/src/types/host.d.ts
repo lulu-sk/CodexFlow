@@ -757,6 +757,8 @@ export type GitDirInfo = {
   dir: string;
   exists: boolean;
   isDirectory: boolean;
+  /** WSL 暂时不可访问，允许原地重试。 */
+  wslUnavailable?: boolean;
   isInsideWorkTree: boolean;
   repoRoot?: string;
   isRepoRoot: boolean;
