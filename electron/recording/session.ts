@@ -30,7 +30,7 @@ import { Worker } from "node:worker_threads";
 import { headerOnly } from "./indexer";
 import { fragmentView, mediaResponse } from "./mediaResponse";
 import type { Box } from "../desktop";
-import { checkVideo, encodingModes, recordingFrameLimit, recordingIssue, probeAccepted, probeDelay, selectEncoding } from "./encoding";
+import { checkVideo, encodingModes, recordingFrameLimit, recordingIssue, probeAccepted, probeDelay, screenModes, selectEncoding } from "./encoding";
 import { extent, recordingScreens, region, validConfig, validMarks, type Config, type Mark, type Source, type Cue, type RecordingScreen } from "./region";
 
 /** 将最后一帧的起点换算成系统解码器的百纳秒时间戳。 */
@@ -41,6 +41,9 @@ function lastStamp(count: number, seconds: number) {
 const helper = join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "../recorder.exe");
 const run = promisify(execFile);
 const reserve = 256 * 1024 * 1024;
+type Encoding = ReturnType<typeof encodingModes>[number];
+// 同一应用内重新打开录屏可复用试写，开始时仍重新查询显示器、驱动和磁盘。
+const checkedModes = new Map<string, Encoding>();
 let active = "";
 /** 移动原片后校验文件长度、开头和索引尾部，防止关联错误的操作记录。 */
 async function fingerprint(file: string) {
@@ -234,11 +237,11 @@ export async function recoverRecordings() {
   }
   return notices;
 }
-/** 十位片独占写入线程。助手退出后等管道排空，超时只保留完整分片。 */
-async function openMux(dir: string, size: Box, fps: number, sound: boolean) {
+/** HEVC 独占写入线程。助手退出后等管道排空，超时只保留完整分片。 */
+async function openMux(dir: string, size: Box, fps: number, sound: boolean, hdr: boolean) {
   const id = randomUUID();
   const worker = new Worker(join(__dirname, "mux.js"), { workerData: {
-    file: join(dir, "part.mp4"), id, fps, sound, width: size.w + size.w % 2, height: size.h + size.h % 2,
+    file: join(dir, "part.mp4"), id, fps, sound, hdr, width: size.w + size.w % 2, height: size.h + size.h % 2,
   } });
   let done = false;
   worker.on("message", (msg) => { if (msg === "done") done = true; });
@@ -363,6 +366,9 @@ export async function prepareRecording(
   recordingWindows.add(token);
   let back: Box | undefined;
   const closed = new Promise<Box | undefined>(resolve => win.once("closed", () => resolve(back)));
+  // 试写只属于准备窗口，打开旧视频或退出时不能遗留编码进程和临时文件。
+  const pendingModes = new Map<string, Promise<Encoding>>();
+  const trials = new AbortController();
   win.setAlwaysOnTop(true, "screen-saver");
   const web = win.webContents;
   // 只在有标注时允许一个无输入的同源空白层。交互窗口裁剪后，标注仍能覆盖选区。
@@ -397,7 +403,7 @@ export async function prepareRecording(
     elapsed = 0,
     discard = false,
     restart = false;
-  let config: Config,
+  let config: Config & { hevc: boolean },
     child: ChildProcessWithoutNullStreams | undefined,
     tray: Tray | undefined,
     timer: NodeJS.Timeout | undefined;
@@ -445,6 +451,7 @@ export async function prepareRecording(
       warning = "stems";
     }
     if (phase !== "prepare") return;
+    trials.abort();
     preview();
     dir = target;
     folder = data.folder;
@@ -499,15 +506,14 @@ export async function prepareRecording(
       () => false,
     );
   }
-  // 仅缓存当前窗口、当前显示器和本次驱动环境下通过实测的配置。
-  const checkedModes = new Map<string, ReturnType<typeof encodingModes>[number]>();
   /** 先识别显卡、驱动和颜色模式，再复用同盘试写结果。 */
   async function checkMode(c: Config) {
     if (!ready || !validConfig(c, devices)) throw Error("invalid");
     if (topology() !== initialLayout) throw Error("display");
-    const { box: size, parts } = region(c.box, screens);
+    const { box: size, parts, screens: covered } = region(c.box, screens);
     const targets = parts.map(displayAt);
     if (c.fps > maxFps(targets)) throw Error("refresh");
+    const destination = folder;
     const query = run(helper, ["adapter"], { windowsHide: true, timeout: 4000 });
     query.child.stdin?.on("error", () => {});
     query.child.stdin?.end(JSON.stringify({ ...size, parts }) + "\n");
@@ -517,33 +523,42 @@ export async function prepareRecording(
     const levels = Array.from(adapter.matchAll(/^white ([\d.]+)/gm), m => Number(m[1]));
     if (levels.length !== parts.length || levels.some(w => !Number.isFinite(w) || (w && parts.length > 1))) throw Error("hdr");
     const preserve = preserveHdr(c.output, levels[0]);
-    const modes = encodingModes(c.fps, process.env.CF_RECORDER_QUALITY, levels[0], preserve);
+    const modes = screenModes(encodingModes(c.fps, process.env.CF_RECORDER_QUALITY, levels[0], preserve), covered.length, adapter);
     const gains = c.gains.map(g => g >= 0 ? 100 : -1);
     const stems = c.stems && gains.filter(g => g >= 0).length > 1;
-    if ((await space(folder)) < reserve * 2) throw Error("space");
-    const mode = JSON.stringify([folder, gains, stems, targets.map(d => [d.id,d.displayFrequency]), adapter, size.w, size.h, c.fps, modes]);
-    return selectEncoding(modes, (encoding) => probeMode({ ...size, parts }, c.fps, encoding, gains, stems),
-      { modes: checkedModes, key: mode }).catch(error => {
+    if ((await space(destination)) < reserve * 2) throw Error("space");
+    const key = JSON.stringify([destination, gains, stems, initialLayout, targets.map(d => [d.id,d.displayFrequency]), adapter, size.w, size.h, c.fps, modes]);
+    const encoding = await selectEncoding(modes, (mode,checkAvc) => probeMode(destination, { ...size, parts }, c.fps, mode, gains, stems, checkAvc),
+      { modes:checkedModes, pending:pendingModes, key }).catch(error => {
       if (preserve && error.message === "hardware") throw Error("hdr");
       throw error;
     });
+    if (destination !== folder || topology() !== initialLayout) throw Error("display");
+    return { encoding, key };
   }
   /** 试写、索引和首尾解码全部通过才允许复用策略。 */
-  async function probeMode(size: Box & { parts: typeof parts }, fps: number, encoding: ReturnType<typeof encodingModes>[number], gains: number[], stems: boolean) {
-    const cwd = join(folder, ".CodexFlow", randomUUID());
+  async function probeMode(destination: string, size: Box & { parts: typeof parts }, fps: number, encoding: Encoding, gains: number[], stems: boolean, checkAvc: boolean) {
+    const { signal } = trials;
+    signal.throwIfAborted();
+    const cwd = join(destination, ".CodexFlow", randomUUID());
     await fs.mkdir(cwd);
     try {
       const hdr = encoding.color === 2;
       const sound = gains.some(g => g >= 0);
-      const mux = hdr ? await openMux(cwd, size, fps, sound) : undefined;
-      const probe = run(helper, ["test"], { cwd, windowsHide: true, timeout: 12000 });
+      const mux = encoding.hevc ? await openMux(cwd, size, fps, sound, hdr) : undefined;
+      const probe = run(helper, ["test"], { cwd, signal, windowsHide: true, timeout: 12000 });
       probe.child.stdin?.on("error", () => {});
       // 多写两帧，防止把自然独立的首帧误认为每秒都能裁剪。
-      probe.child.stdin?.end(JSON.stringify({ ...size, ...encoding, pipe: mux?.id, fps, seconds: 1 + 2 / fps, gains, stems }) + "\n");
+      probe.child.stdin?.end(JSON.stringify({ ...size, ...encoding, checkAvc, pipe: mux?.id, fps, seconds: 1 + 2 / fps, gains, stems }) + "\n");
       const result = await probe.catch(async (e) => {
+        if (signal.aborted) {
+          await mux?.cancel();
+          throw signal.reason;
+        }
         const reason = await mux?.finish();
         if (reason === "space") throw Error(reason);
         if (e.killed) throw Error("slow");
+        if (checkAvc && /error avcLimit/.test(e.stdout)) throw Error("avcLimit");
         if (reason === "slow" || reason === "timeline") throw Error(reason);
         if (/warning slow|error slow/.test(e.stdout)) throw Error("slow");
         throw Error(/error hdr/.test(e.stdout) ? "hdr" : "hardware");
@@ -556,16 +571,18 @@ export async function prepareRecording(
       const path = join(cwd, "part.mp4");
       const info = await index(path);
       checkVideo(info.tracks[0], fps, fps + 2);
-      if (info.tracks.length !== 1 + Number(sound) || (hdr ? !info.tracks[0].hevc : encoding.bt709 && !info.tracks[0].bt709)) throw Error("hardware");
-      await run(helper, [hdr ? "verify-hdr" : encoding.color ? "verify-mapped" : "verify-color", path, lastStamp(fps + 2, (fps + 2) / fps)], { windowsHide: true, timeout: 5000 });
+      const video = info.tracks[0];
+      if (info.tracks.length !== 1 + Number(sound) || video.hevc !== encoding.hevc || (encoding.bt709 && video.bt709 === hdr)) throw Error("hardware");
+      await run(helper, [hdr ? "verify-hdr" : encoding.color ? "verify-mapped" : "verify-color", path, lastStamp(fps + 2, (fps + 2) / fps)], { signal, windowsHide: true, timeout: 5000 });
       if (stems) {
         const file = join(cwd, "tracks.mp4");
         if ((await index(file)).tracks.length !== gains.filter(g => g >= 0).length) throw Error("hardware");
-        await run(helper, ["verify-stems", file], { windowsHide: true, timeout: 5000 });
+        await run(helper, ["verify-stems", file], { signal, windowsHide: true, timeout: 5000 });
       }
       return probeDelay(result.stdout, fps);
     } finally {
-      await fs.rm(cwd, { recursive: true, force: true });
+      // Windows 终止进程后可能稍晚才释放试录文件句柄。
+      await fs.rm(cwd, { recursive:true, force:true, maxRetries:5 });
     }
   }
   /** 切换来源和开始录制时立即撤销原设备预览。 */
@@ -886,7 +903,7 @@ export async function prepareRecording(
       last = lastStamp(video.count, video.seconds);
       seconds = result.seconds;
     } catch (reason) {
-      if (config.output === "hdr" || (reason as Error).message === "timeline" || restart) throw reason;
+      if (config.hevc || (reason as Error).message === "timeline" || restart) throw reason;
       // 文件头已开始切换时只允许走恢复记录，不再尝试按原始分片读取。
       if (existsSync(part + ".undo")) throw Error("fragment");
       const required = (await fs.stat(part)).size + reserve;
@@ -1013,7 +1030,22 @@ export async function prepareRecording(
     controls();
     emit({ restartConfig: restart || previous ? c : undefined, restartRetained: false, closing: false });
     discard = restart = false;
-    const encoding = await checkMode(c);
+    const id = randomUUID();
+    const directory = join(folder, ".CodexFlow", id);
+    const registry = join(app.getPath("userData"), "recording-pending");
+    const registration = join(registry, id);
+    /** 同时准备独占目录，所有检查都结束后才允许写入或清理。 */
+    async function protectDirectory() {
+      await Promise.all([fs.mkdir(registry, { recursive:true }), fs.mkdir(join(folder, ".CodexFlow"), { recursive:true })]);
+      await fs.mkdir(directory);
+      dir = directory;
+      await run(helper, ["protect"], { cwd:directory, windowsHide:true, timeout:5000 });
+    }
+    const [mode, protectedDir, barReady] = await Promise.allSettled([checkMode(c), protectDirectory(), c.showControls || shield()]);
+    if (mode.status === "rejected") throw mode.reason;
+    if (protectedDir.status === "rejected") throw protectedDir.reason;
+    if (barReady.status === "rejected") throw barReady.reason;
+    const { encoding, key } = mode.value;
     if (cancelled || win.isDestroyed()) throw Error("display");
     warning = "";
     meterWarning = false;
@@ -1025,26 +1057,17 @@ export async function prepareRecording(
     audioIssues = [];
     stemsFailed = cueLimit = false;
     stemScan = undefined;
-    config = { ...c, output: encoding.color === 2 ? "hdr" : "share" };
+    config = { ...c, hevc: encoding.hevc, output: encoding.color === 2 ? "hdr" : "share" };
     initialGains = c.gains.slice();
     initialMarks = c.marks;
     allowed = { clicks: c.clicks, keys: c.keys };
     if ((await space(folder)) < reserve * 2) throw Error("space");
-    const id = randomUUID();
     file = join(folder, "CodexFlow-" + id + ".mp4");
-    const directory = join(folder, ".CodexFlow", id);
-    const registry = join(app.getPath("userData"), "recording-pending");
-    const registration = join(registry, id);
-    await fs.mkdir(registry, { recursive: true });
-    await fs.mkdir(join(folder, ".CodexFlow"), { recursive: true });
-    await fs.mkdir(directory);
-    dir = directory;
-    await run(helper, ["protect"], { cwd: dir, windowsHide: true, timeout: 5000 });
-    const fallback = encoding.color === 2 ? "" : "\n" + JSON.stringify({ fps: c.fps, expected: 1 + Number(c.gains.some(g => g >= 0)), elapsed: 0 });
+    const fallback = encoding.hevc ? "" : "\n" + JSON.stringify({ fps: c.fps, expected: 1 + Number(c.gains.some(g => g >= 0)), elapsed: 0 });
     await writeNew(join(dir, "pending"), process.pid + fallback);
     await writeNew(registration, folder);
     entry = registration;
-    hiddenOnly = !c.showControls && !(await shield());
+    hiddenOnly = !barReady.value;
     if (hiddenOnly) {
       if (!keys.includes(shortcuts.stop ?? "") && !tray && !recordingTray.icon) throw Error("protection");
       win.hide();
@@ -1054,7 +1077,7 @@ export async function prepareRecording(
     win.setIgnoreMouseEvents(true);
     // 交还输入焦点后，全屏应用可能重新盖住浮条。
     if (!hiddenOnly) win.moveTop();
-    const mux = encoding.color === 2 ? await openMux(dir, checked, c.fps, c.gains.some(g => g >= 0)) : undefined;
+    const mux = encoding.hevc ? await openMux(dir, checked, c.fps, c.gains.some(g => g >= 0), encoding.color === 2) : undefined;
     if (cancelled || win.isDestroyed() || topology() !== initialLayout) {
       await mux?.cancel();
       throw Error("display");
@@ -1090,6 +1113,7 @@ export async function prepareRecording(
       if (op === "paused" && phase === "paused") lastProgress = performance.now();
       if (op === "error") error = recordingIssue(a);
       if (op === "warning") {
+        if (a === "slow" || a === "hardware") checkedModes.delete(key);
         if (!["space", "slow", "display"].includes(warning)) warning = recordingIssue(a);
         if (a === "stems") stemsFailed = true;
         if (a === "audio" && b && d && !audioIssues.some(issue => issue.source === +b))
@@ -1205,6 +1229,7 @@ export async function prepareRecording(
         return;
       }
       if (!elapsed && (error || code !== 0 || previous || !frames)) {
+        checkedModes.delete(key);
         child = undefined;
         warning = error || "failed";
         void resetStart();
@@ -1306,8 +1331,8 @@ export async function prepareRecording(
         }
         if (op === "preferences") return remember(panelPreferences(v));
         if (op === "checkMode") {
-          const mode = await checkMode(v);
-          return { free: await space(folder), quality: mode.color === 2 ? 1 : mode.icq || (mode.nv ? mode.minQP : mode.quality), color: mode.color };
+          const { encoding: mode } = await checkMode(v);
+          return { free: await space(folder), quality: mode.color === 2 ? 1 : mode.icq || (mode.nv ? mode.minQP : mode.quality), color: mode.color, hevc: mode.hevc };
         }
         if (op === "reopen") {
           await reopen();
@@ -1327,18 +1352,10 @@ export async function prepareRecording(
               remember({ folder });
             }
           }
-          if (!/^[a-z]:[\\/]/i.test(folder)) throw Error("folderError");
-          await fs.mkdir(folder, { recursive: true });
-          await fs.access(folder, 2);
-          const probe = join(folder, ".CodexFlow", randomUUID());
-          await fs.mkdir(probe, { recursive: true });
-          try {
-            await run(helper, ["protect"], { cwd: probe, windowsHide: true, timeout: 3000 });
-          } finally {
-            await fs.rmdir(probe);
-          }
-          devices = JSON.parse((await run(helper, ["sources"], { windowsHide: true, timeout: 5000 })).stdout);
-          const free = await space(folder);
+          const setup = op === "init" && initialSetup ? initialSetup : prepareDevices(folder);
+          initialSetup = undefined;
+          const [free, sources] = await setup;
+          devices = JSON.parse(sources.stdout);
           ready = true;
           return { ...geometry, masks, folder, devices, free, toolbar, defaults, pauseKey: shortcuts.pause, stopKey: shortcuts.stop };
         }
@@ -1558,6 +1575,7 @@ export async function prepareRecording(
   });
   win.once("closed", () => {
     cancelled = true;
+    trials.abort();
     screen.off("display-metrics-changed", refreshDisplay);
     screen.off("display-removed", refreshDisplay);
     screen.off("display-added", refreshDisplay);
@@ -1590,6 +1608,27 @@ export async function prepareRecording(
       if (restoring) stop();
     }, 5000).unref();
   });
+  /** 目录保护检查与设备枚举互不依赖，和准备窗口同时开始。 */
+  async function prepareDevices(destination: string) {
+    if (!/^[a-z]:[\\/]/i.test(destination)) throw Error("folderError");
+    return Promise.all([checkFolder(destination), run(helper, ["sources"], { windowsHide:true, timeout:5000 })]);
+  }
+  /** 试验目录必须可安全写入，失败也清理本次空目录。 */
+  async function checkFolder(destination: string) {
+    await fs.mkdir(destination, { recursive:true });
+    await fs.access(destination, 2);
+    const probe = join(destination, ".CodexFlow", randomUUID());
+    await fs.mkdir(probe, { recursive:true });
+    try {
+      await run(helper, ["protect"], { cwd:probe, windowsHide:true, timeout:3000 });
+    } finally {
+      await fs.rmdir(probe);
+    }
+    return space(destination);
+  }
+  let initialSetup: ReturnType<typeof prepareDevices> | undefined = prepareDevices(folder);
+  // 页面加载失败时可能没有接收者，正常路径由 init 原样处理失败。
+  void initialSetup.catch(() => {});
   const url = new URL("capture.html", editor.webContents.getURL());
   url.search = "?recording=1";
   url.hash = "";
@@ -1602,9 +1641,8 @@ export async function prepareRecording(
     );
     place.child.stdin?.on("error", () => {});
     place.child.stdin?.end([viewport.x, viewport.y, viewport.w, viewport.h].join(" ") + "\n");
-    await place;
     // 准备菜单必须能在远程桌面和屏幕共享中操作，开录时才排除浮条。
-    await win.loadURL(url.href);
+    await Promise.all([place,win.loadURL(url.href)]);
     win.show();
     win.moveTop();
     win.focus();

@@ -161,10 +161,16 @@ void verifyTrack(IMFSourceReader *reader, DWORD stream, bool video, int64_t end,
   OK(type->SetGUID(MF_MT_MAJOR_TYPE, video ? MFMediaType_Video : MFMediaType_Audio));
   GUID subtype{};
   if(video){ComPtr<IMFMediaType> track;OK(reader->GetNativeMediaType(stream,0,&track));OK(track->GetGUID(MF_MT_SUBTYPE,&subtype));}
-  OK(type->SetGUID(MF_MT_SUBTYPE, video ? (subtype==MFVideoFormat_HEVC?MFVideoFormat_P010:MFVideoFormat_NV12) : MFAudioFormat_PCM));
+  OK(type->SetGUID(MF_MT_SUBTYPE, video ? (subtype==MFVideoFormat_HEVC && probe!=3 ? MFVideoFormat_P010 : MFVideoFormat_NV12) : MFAudioFormat_PCM));
   OK(reader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE));
   OK(reader->SetStreamSelection(stream, TRUE));
-  OK(reader->SetCurrentMediaType(stream, nullptr, type.Get()));
+  // HEVC 标准色是八位，部分解码器只接受 NV12。十位验色仍严格要求 P010。
+  auto format = reader->SetCurrentMediaType(stream, nullptr, type.Get());
+  if (FAILED(format) && subtype == MFVideoFormat_HEVC && !probe) {
+    OK(type->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_NV12));
+    format = reader->SetCurrentMediaType(stream, nullptr, type.Get());
+  }
+  OK(format);
   ComPtr<IMFSourceReader> tail;
   for (int i = 0; i < 2; i++) {
     if(i&&video){
@@ -188,7 +194,7 @@ void verifyTrack(IMFSourceReader *reader, DWORD stream, bool video, int64_t end,
       OK(reader->ReadSample(stream, 0, nullptr, &flags, &stamp, &frame));
       if (frame && matchesEdge(i != 0, video, stamp, end, last)) {
         if (!i && video && probe) {
-          require(subtype == (probe == 2 ? MFVideoFormat_HEVC : MFVideoFormat_H264), "hdr");
+          require(subtype == (probe == 2 ? MFVideoFormat_HEVC : MFVideoFormat_H264) || (probe == 3 && subtype == MFVideoFormat_HEVC), "hdr");
           verifyHighlights(frame.Get(), reader, stream, probe);
         }
         valid = true;

@@ -181,10 +181,10 @@ function sequence(raw: Buffer) {
   }
   return { bits, code };
 }
-/** 校验单层、无重排的英伟达十位序列，不依据容器推断原色和曲线。 */
-function checkPQ(raw: Buffer, width: number, height: number) {
+/** 同时核对 HEVC 序列和容器的位深、颜色与画面尺寸。 */
+function checkHevcSequence(raw: Buffer, width: number, height: number, hdr: boolean) {
   const { bits, code } = sequence(raw);
-  check(bits(8) === 1 && (bits(8) & 31) === 2);
+  check(bits(8) === 1 && (bits(8) & 31) === (hdr ? 2 : 1));
   bits(32); bits(48); bits(8);
   check(code() === 0 && code() === 1);
   let w = code(), h = code();
@@ -192,7 +192,8 @@ function checkPQ(raw: Buffer, width: number, height: number) {
     w -= 2 * (code() + code());
     h -= 2 * (code() + code());
   }
-  check(w === width && h === height && code() === 2 && code() === 2);
+  const depth = hdr ? 2 : 0;
+  check(w === width && h === height && code() === depth && code() === depth);
   code(); bits(1); code();
   check(!code());
   code();
@@ -215,7 +216,7 @@ function checkPQ(raw: Buffer, width: number, height: number) {
   if (bits(1)) bits(1);
   check(bits(1));
   bits(3);
-  check(!bits(1) && bits(1) && bits(24) === 0x091009);
+  check(!bits(1) && bits(1) && bits(24) === (hdr ? 0x091009 : 0x010101));
 }
 /** 仅认可本助手的高规格逐行序列头。未知布局只淘汰试验档，不阻止恢复旧片。 */
 export function studio709(stsd: Buffer) {
@@ -251,25 +252,26 @@ export function studio709(stsd: Buffer) {
     return false;
   }
 }
-/** 只接受四字节长度、十位 4:2:0 和完整的三组参数集。 */
-export function main10(stsd: Buffer) {
+/** 只接受四字节长度、4:2:0 和完整的三组参数集。 */
+function checkHevc(stsd: Buffer) {
   const entry = stsd.subarray(16);
   check(stsd.readUInt32BE(12) === 1 && entry.readUInt32BE() === entry.length);
   const boxes = entry.subarray(78);
   const h = one(boxes, "hvcC");
-  check(one(boxes, "colr").subarray(8).equals(Buffer.from("6e636c7800090010000900", "hex")));
-  check(h[8] === 1 && (h[9] & 31) === 2 && (h[24] & 3) === 1 && (h[25] & 7) === 2 && (h[26] & 7) === 2);
+  const hdr = (h[9] & 31) === 2, depth = hdr ? 2 : 0;
+  check(one(boxes, "colr").subarray(8).equals(Buffer.from(hdr ? "6e636c7800090010000900" : "6e636c7800010001000100", "hex")));
+  check(h[8] === 1 && (h[9] & 31) === (hdr ? 2 : 1) && (h[24] & 3) === 1 && (h[25] & 7) === depth && (h[26] & 7) === depth);
   check((h[29] & 3) === 3 && h[30] === 3);
   let at = 31;
   for (const type of [32, 33, 34]) {
     check((h[at] & 63) === type && h.readUInt16BE(at + 1) === 1);
     const n = h.readUInt16BE(at + 3);
     check(n >= 3 && h[at + 5] >> 1 === type && (h[at + 6] & 7));
-    if (type === 33) checkPQ(h.subarray(at + 7, at + 5 + n), entry.readUInt16BE(32), entry.readUInt16BE(34));
+    if (type === 33) checkHevcSequence(h.subarray(at + 7, at + 5 + n), entry.readUInt16BE(32), entry.readUInt16BE(34), hdr);
     at += 5 + n;
   }
   check(at === h.length);
-  return true;
+  return hdr;
 }
 /** 每个分片仅保留紧凑的长度、偏移和连续时长表。 */
 class Track {
@@ -308,9 +310,9 @@ class Track {
     this.scale = md.readUInt32BE(20);
     check(this.scale);
     const stsd = one(one(this.info, "stbl"), "stsd");
-    this.hevc = ["hvc1", "hev1"].includes(stsd.toString("ascii", 20, 24)) && main10(stsd);
+    this.hevc = ["hvc1", "hev1"].includes(stsd.toString("ascii", 20, 24));
     this.video = this.hevc || stsd.toString("ascii", 20, 24) === "avc1";
-    this.bt709 = this.video && studio709(stsd);
+    this.bt709 = this.hevc ? !checkHevc(stsd) : this.video && studio709(stsd);
     check(this.video ? this.hevc || stsd.includes("avcC") : stsd.toString("ascii", 20, 24) === "mp4a");
   }
   /** 分片时间线必须连续且无显示顺序重排。 */

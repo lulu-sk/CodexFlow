@@ -150,7 +150,7 @@
     "clean": "Copy original",
     "path": "Copy path",
     "hdr": "Select one HDR display. Keeping HDR requires 10-bit encoding and playback. If the test fails, choose Compatible sharing.",
-    "hardware": "Hardware encoder unavailable. Select compatibility mode.",
+    "hardware": "This selection couldn't be hardware encoded. Try a smaller area, a lower frame rate, or displays connected to the same graphics card.",
     "app": "Target exited or restarted. Select it again.",
     "audio": "Audio device unavailable. Check permissions or select again.",
     "native": "System capture or encoding failed.",

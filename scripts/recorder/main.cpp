@@ -133,7 +133,10 @@ void record(JsonObject cfg, bool test) {
   route = int(cfg.GetNamedNumber(L"color", 0));
   sdrWhite = float(cfg.GetNamedNumber(L"white", 0));
   require(route >= 0 && route <= 2 && (!route || (parts.size() == 1 && sdrWhite >= 1 && sdrWhite <= 10)), "hdr");
-  if (route == 2) {
+  hevc = route == 2 || cfg.GetNamedBoolean(L"hevc", false);
+  // 错位屏之间的空白也属于成片，实际有像素的分块可能只有一个。
+  require(!hevc || route == 2 || !route, "invalid");
+  if (hevc) {
     ring = 3;
     channel.open(cfg.GetNamedString(L"pipe").c_str());
     channel.shiftFirst = test && cfg.GetNamedBoolean(L"shiftFirst", false);
@@ -157,12 +160,14 @@ void record(JsonObject cfg, bool test) {
     require(std::max(whiteLevel(mi.szDevice), 0.f) == sdrWhite && bool(route) == bool(sdrWhite), "hdr");
   }
   Screen gpu(parts.front().monitor, w + w % 2, h + h % 2, fps, bt709, test && cfg.GetNamedBoolean(L"intelTest", false), test);
+  if (test && cfg.GetNamedBoolean(L"checkAvc", false) && gpu.vendor == 0x10de &&
+      NvidiaEncoder().exceedsAvc(gpu.dev.Get(), w + w % 2, h + h % 2)) throw "avcLimit";
   // NV12 需要偶数宽高，奇数尾边和屏幕间隙只补黑，不读取相邻像素。
   ComPtr<ID3D11RenderTargetView> background;
   OK(gpu.dev->CreateRenderTargetView(gpu.base.Get(), nullptr, &background));
   const float black[] = {0, 0, 0, 1};
   gpu.ctx->ClearRenderTargetView(background.Get(), black);
-  auto file = route == 2 ? ComPtr<IMFSinkWriter>{} : writer(L"part.mp4", gpu.manager.Get());
+  auto file = hevc ? ComPtr<IMFSinkWriter>{} : writer(L"part.mp4", gpu.manager.Get());
   ComPtr<IMFSinkWriter> stems;
   auto gains = cfg.GetNamedArray(L"gains");
   Sound sounds[3];
@@ -187,7 +192,7 @@ void record(JsonObject cfg, bool test) {
   if (count > 1 && cfg.GetNamedBoolean(L"stems"))
     stems = writer(L"tracks.mp4");
   if (count) {
-    if (route == 2) mixEncoder.open(audio(false).Get(), audio(true).Get());
+    if (hevc) mixEncoder.open(audio(false).Get(), audio(true).Get());
     else {
       OK(file->AddStream(audio(true).Get(), &mix));
       OK(file->SetInputMediaType(mix, audio(false).Get(), nullptr));
@@ -215,10 +220,8 @@ void record(JsonObject cfg, bool test) {
   bool nv = cfg.GetNamedBoolean(L"nv", false);
   require(!look || (nv && look == 16), "invalid");
   require(!icq || (!nv && !minQP && (icq == 23 || icq == 28)), "invalid");
-  require(route != 2 || (nv && !look && bt709), "hdr");
+  require(!hevc || (nv && !look && bt709), "hdr");
   require(!nv || minQP || reference || route == 2, "invalid");
-  if (nv || icq) gpu.beginNative(file.Get(), fps, minQP, look, reference, icq);
-  else gpu.begin(file.Get(), fps, fps == 15, quality, legacy, peak, minQP);
   auto bar = (HWND)(uintptr_t)cfg.GetNamedNumber(L"bar", 0);
   bool showControls = cfg.GetNamedBoolean(L"showControls", false);
   auto window = CreateWindow(L"STATIC", L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, nullptr, nullptr);
@@ -272,6 +275,9 @@ void record(JsonObject cfg, bool test) {
       startCapture(part);
     }
   }
+  // 用户确认且浮条保护生效后，让系统准备首帧和编码器初始化重叠。取帧时只保留各屏最新画面。
+  if (nv || icq) gpu.beginNative(file.Get(), fps, minQP, look, reference, icq);
+  else gpu.begin(file.Get(), fps, fps == 15, quality, legacy, peak, minQP);
   int64_t origin = epoch, frame = 0, cursor = 0, lastKey = -10000000, heartbeat = epoch;
   bool fresh = test, paused = false, stoppedEmpty = false;
   const bool trace = cfg.GetNamedBoolean(L"traceFrames", false);

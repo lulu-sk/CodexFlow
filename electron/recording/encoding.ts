@@ -31,7 +31,7 @@ export function recordingBitrate(w: number, h: number, fps: number, quality = 0)
 /** 实验参数只由主进程选择，兼容档始终沿用旧策略。 */
 export function encodingModes(fps: number, requested?: string, white = 0, preserve = false) {
   if (preserve && !white) throw Error("hdr");
-  const base = { white, color: preserve ? 2 : white ? 1 : 0, quality: 0, legacy: false, periodic: true, bt709: false, minQP: 0, nv: false, look: 0, icq: 0 };
+  const base = { white, color: preserve ? 2 : white ? 1 : 0, hevc: preserve, quality: 0, legacy: false, periodic: true, bt709: false, minQP: 0, nv: false, look: 0, icq: 0 };
   const legacy = { ...base, legacy: true };
   const color = { ...base, bt709: true };
   if (preserve) return [{ ...color, nv: true }];
@@ -69,21 +69,46 @@ export function probeAccepted(log: string, legacy: boolean) {
 }
 
 type Encoding = ReturnType<typeof encodingModes>[number];
+type Probe = (mode: Encoding, checkAvc: boolean) => Promise<number | void>;
+
+/** 多屏沿用原档位，实际选区试写失败或过慢时，才试同尺寸的八位 HEVC。 */
+export function screenModes(modes: Encoding[], screens: number, adapter: string) {
+  if (screens < 2 || modes[0].color || !/^adapter 10de /im.test(adapter)) return modes;
+  return [...modes, { ...modes[0], hevc: true, nv: true, bt709: true, legacy: false, minQP: 28, icq: 0, look: 0 }];
+}
 
 /** 速度只影响本次排序。完整验证过的档优先，只有超时结果时仍允许实录。 */
 export async function selectEncoding(
   modes: Encoding[],
-  probe: (mode: Encoding) => Promise<number | void>,
-  cache?: { modes: Map<string, Encoding>; key: string },
+  probe: Probe,
+  cache?: { modes: Map<string, Encoding>; key: string; pending?: Map<string, Promise<Encoding>> },
 ) {
   const cached = cache?.modes.get(cache.key);
   if (cached) return cached;
+  const pending = cache?.pending?.get(cache.key);
+  if (pending) return pending;
+  const task = chooseEncoding(modes, probe, cache);
+  cache?.pending?.set(cache.key,task);
+  try { return await task; }
+  finally { cache?.pending?.delete(cache.key); }
+}
+
+/** 只复用完成了试写和解码校验的档位，启动失败或实录积压时由会话移除。 */
+async function chooseEncoding(modes: Encoding[], probe: Probe,
+  cache?: { modes: Map<string, Encoding>; key: string }) {
   let fastest: Encoding | undefined, timedOut: Encoding | undefined, best = Infinity;
-  for (const mode of modes) {
+  const candidates = modes.slice();
+  let avcLimit = false;
+  while (candidates.length) {
+    const mode = candidates.shift()!;
     try {
-      const delay = await probe(mode);
-      if (!delay) {
-        if (!fastest && !timedOut) cache?.modes.set(cache.key, mode);
+      const delay = await probe(mode, !avcLimit && mode === modes[0] && !mode.hevc && candidates.some(m => m.hevc));
+      // 超出硬件 AVC 上限时，HEVC 即便试写偏慢也没有更快的同尺寸硬编可比较。
+      if (!delay || (avcLimit && mode.hevc)) {
+        if (cache && !fastest && !timedOut) {
+          if (cache.modes.size >= 16) cache.modes.delete(cache.modes.keys().next().value!);
+          cache.modes.set(cache.key,mode);
+        }
         return mode;
       }
       if (!fastest || delay < best) {
@@ -91,6 +116,14 @@ export async function selectEncoding(
         best = delay;
       }
     } catch (error) {
+      if ((error as Error)?.name === "AbortError") throw error;
+      // 首次试写前已确认超出显卡的 AVC 尺寸，优先试同尺寸 HEVC，失败仍可回到兼容档。
+      if (!avcLimit && error instanceof Error && error.message === "avcLimit") {
+        avcLimit = true;
+        const index = candidates.findIndex(m => m.hevc);
+        // 能力查询发生在实际试写之前。保留原首选，尤其是仅有一个 AVC 档的低帧率模式。
+        if (index >= 0) candidates.unshift(...candidates.splice(index,1),mode);
+      }
       if (error instanceof Error && ["space", "hdr"].includes(error.message)) throw error;
       if ((error instanceof Error && error.message === "slow") || (error as { killed?: boolean })?.killed)
         timedOut ??= mode;

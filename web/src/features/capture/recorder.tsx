@@ -110,6 +110,7 @@ export function Recorder() {
     [revision, recheck] = useState(0),
     [checked, setChecked] = useState(""),
     [color, setColor] = useState(0),
+    [hevc, setHevc] = useState(false),
     [quality, setQuality] = useState(0),
     [modeError, setModeError] = useState(""),
     [levels, level] = useState<number[] | null>();
@@ -156,6 +157,7 @@ export function Recorder() {
     marking = useRef(false),
     strokes = useRef<number[]>([]),
     launching = useRef(false),
+    checkedOnce = useRef(false),
     allowed = useRef({ clicks: false, keys: false });
   const ready = s.phase === "prepare" && !remaining,
     live = s.phase === "recording" || s.phase === "paused",
@@ -221,17 +223,20 @@ export function Recorder() {
   const selected = c.gains.map((g) => g >= 0).join();
   const mode = [revision, selected, c.stems, c.pid, c.birth, init?.folder, c.box.x, c.box.y, c.box.w, c.box.h, c.fps, c.output].join("|");
   useEffect(() => {
-    if (!init || s.phase !== "prepare" || mode === checked) return;
+    if (!init || s.phase !== "prepare" || mode === checked || (c.gains[1] >= 0 && !c.pid)) return;
     let active = true;
     setModeError("");
+    // 首次打开直接检查，只有后续拖动选区、切换参数才合并连续变化。
     const timer = setTimeout(() => {
-      void bridge.call<{ quality: number; color: number; free: number }>("checkMode", { ...c, device: "", mic: "", marks: [] }).then(
+      checkedOnce.current = true;
+      void bridge.call<{ quality: number; color: number; free: number; hevc: boolean }>("checkMode", { ...c, device: "", mic: "", marks: [] }).then(
         (value) => {
           if (active) {
             fail("");
             set(v => ({ ...v, free: value.free }));
             setQuality(value.quality);
             setColor(value.color);
+            setHevc(value.hevc);
             if (!value.color && c.output === "hdr") notify(t("recordPrefs.fallback"));
             setChecked(mode);
           }
@@ -240,7 +245,7 @@ export function Recorder() {
           if (active) setModeError(String(e).match(/(hardware|refresh|hdr|space|bounds|slow|display)$/)?.[1] ?? "failed");
         },
       );
-    }, 220);
+    }, checkedOnce.current ? 150 : 0);
     return () => {
       active = false;
       clearTimeout(timer);
@@ -643,7 +648,7 @@ export function Recorder() {
   );
   const warning =
     error ||
-    (ready && mode !== checked && modeError) ||
+    (ready && c.gains[1] >= 0 && !c.pid ? "choose" : ready && mode !== checked && modeError) ||
     (s.warning === "stems" ? "stemsError" : s.warning === "audio" && ready && !active ? "" : s.warning);
   const low = live && seconds < 300;
   const warnings = (
@@ -794,7 +799,7 @@ export function Recorder() {
           >
             <Maximize2 size={12} className="text-white/55" />
             {b.w} × {b.h}
-            {mode === checked && <span className="text-white/70">{color === 2 ? "HDR · HEVC Main 10" : color === 1 ? "HDR → SDR · H.264" : "SDR · H.264"}</span>}
+            {mode === checked && <span className="text-white/70">{color === 2 ? "HDR · HEVC Main 10" : color === 1 ? "HDR → SDR · H.264" : hevc ? "SDR · HEVC" : "SDR · H.264"}</span>}
             <ChevronDown size={12} className="text-white/45" />
           </button>
           <Pop open={panel === "size"} onClose={() => open("")} className="w-56 !p-1.5">
