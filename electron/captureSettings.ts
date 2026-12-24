@@ -1,6 +1,13 @@
 import { defaultRecording, recordingPreferences, type RecordingPreferences } from "./recording/preferences";
 
 export const groups = ["projects", "tabs", "terminal", "history", "input"] as const;
+// 穿透选区后焦点会转到下层窗口，两处按键入口使用同一套操作。
+export const scrollShortcuts = {
+  Escape: "cancel", "Ctrl+W": "cancel", L: "reselect", E: "edit",
+  "Ctrl+C": "copy", "Shift+C": "copyText", "Ctrl+S": "save", "Ctrl+T": "pin",
+  A: "auto", J: "trimStart", K: "trimEnd",
+} as const;
+export type ScrollShortcut = typeof scrollShortcuts[keyof typeof scrollShortcuts];
 export const MAX_HISTORY = 99999;
 export const historyKinds = ["screens", "areas", "pins", "openPins"] as const;
 export type HistoryKind = typeof historyKinds[number];

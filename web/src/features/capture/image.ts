@@ -14,7 +14,7 @@ export type Shape = { style?: Style } & (
   | { type: "pen"; color: string; pts: Array<[number, number]> }
   | { type: "text"; color: string; x: number; y: number; text: string; right?:number; angle?: number; tip?: [number,number] }
   | { type: "num"; color: string; x: number; y: number; n: number; tip?: [number,number]; caption?: string; offset?: [number,number] });
-export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Region[]; monitors?: (Monitor & { hdr?: boolean; hdrFailed?: boolean })[]; hdr?: HdrSettings; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean } };
+export type Shot = { bitmap: ImageBitmap | (HTMLCanvasElement & { close(): void }); full: Rect; sourceFull?: Rect; units: Unit[]; regions: Region[]; monitors?: (Monitor & { hdr?: boolean; hdrFailed?: boolean })[]; hdr?: HdrSettings; origin?: Rect; desktop?: boolean; external?: boolean; long?: boolean; scrollSource?: { capture: Capture; up: boolean; horizontal: boolean } };
 export const positions=["tile","bottomRight","bottomLeft","topRight","topLeft","topCenter","bottomCenter","center"] as const;
 export type Watermark={text:string;position:typeof positions[number];style:Style;color:string};
 export type Edit = { rect: Rect; shapes: Shape[]; privacy: Privacy; rounded: boolean; shadow: boolean; radius?: number; strength?: number; watermark?:Watermark };
@@ -36,6 +36,8 @@ export async function readFrame() {
 export function decodePixels(bgra: Uint8Array, width: number, height: number) {
   const bytes = new Uint8ClampedArray(bgra.buffer as ArrayBuffer, bgra.byteOffset, bgra.byteLength);
   if (typeof VideoFrame !== "undefined" && typeof VideoFrame.prototype.copyTo === "function") {
+    // 部分桌面帧的保留字节为零，转成位图后仍会被浏览器当作透明度。
+    for (let i = 3; i < bytes.length; i += 4) bytes[i] = 255;
     const frame = new VideoFrame(bytes, { format: "BGRX", codedWidth: width, codedHeight: height, timestamp: 0 });
     try { return createImageBitmap(frame); } finally { frame.close(); }
   }
@@ -272,7 +274,7 @@ export function dimensions({ shot, rect, native, shadow, strength }: Capture) {
 }
 
 /** 在原始遮挡底图上合成，手动实色层总在最上方。 */
-export function compose(c: Capture, base = captureBase(c.shot,c.privacy)) {
+export function compose(c: Capture, base: CanvasImageSource = c.shot.long && !c.shot.units.length ? c.shot.bitmap : captureBase(c.shot,c.privacy)) {
   const { sx, sy, crop: r, w, h, pad, width, height } = dimensions(c);
   if (width * height > 32000000) throw Error("size");
   const output = new OffscreenCanvas(width, height);
@@ -321,7 +323,7 @@ function drawWatermark(ctx:CanvasRenderingContext2D|OffscreenCanvasRenderingCont
 }
 
 /** 识别出的敏感文字可能位于粘贴图中，预览和输出都要盖在图层之上。 */
-export function drawLayers(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, c: Capture, base: HTMLCanvasElement, sx: number, sy: number) {
+export function drawLayers(ctx: CanvasRenderingContext2D | OffscreenCanvasRenderingContext2D, c: Capture, base: CanvasImageSource, sx: number, sy: number) {
   const shapes = ordered(c.shapes);
   for (const shape of shapes) if (shape.type !== "solid") drawShape(ctx,shape,base,sx,sy,c.shot);
   if (c.watermark?.text.trim()) drawWatermark(ctx,c.rect,c.watermark);

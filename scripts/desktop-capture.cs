@@ -36,6 +36,10 @@ internal static class DesktopCapture {
   [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out int process);
   [DllImport("user32.dll")] static extern bool IsWindowVisible(IntPtr window);
   [DllImport("user32.dll")] static extern bool IsIconic(IntPtr window);
+  [DllImport("user32.dll")] static extern bool GetCursorPos(out Point point);
+  [DllImport("user32.dll")] static extern IntPtr WindowFromPoint(Point point);
+  [DllImport("user32.dll")] static extern bool PostMessage(IntPtr window, uint message, IntPtr keys, IntPtr position);
+  [DllImport("user32.dll")] static extern short GetAsyncKeyState(int key);
   [DllImport("user32.dll")] static extern int GetWindowLong(IntPtr window, int index);
   [DllImport("user32.dll")] static extern bool GetLayeredWindowAttributes(IntPtr window, out uint key, out byte alpha, out uint flags);
   [DllImport("oleacc.dll")] static extern int AccessibleObjectFromWindow(IntPtr window, uint id, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out Accessibility.IAccessible item);
@@ -201,6 +205,18 @@ internal static class DesktopCapture {
       Buffer.BlockCopy(pixels, 0, bytes, 0, used * 4);
       output.Write(bytes, 0, used * 4);
     }
+  }
+
+  // 不移动鼠标或切换前台。手动按钮以选区中心为目标，自动滚动只跟随选区内的指针。
+  public static bool Scroll(Rectangle area, int step) {
+    var point = new Point(area.Left + area.Width / 2, area.Top + area.Height / 2);
+    if (step >= 4 && (!GetCursorPos(out point) || !area.Contains(point))) return false;
+    if (GetAsyncKeyState(17) < 0 || GetAsyncKeyState(18) < 0 || GetAsyncKeyState(1) < 0) return false;
+    var target = WindowFromPoint(point);
+    if (target == IntPtr.Zero) return false;
+    int delta = (step % 4 == 0 || step % 4 == 3) ? 120 : -120;
+    return PostMessage(target, (step & 2) == 0 ? 0x020Au : 0x020Eu,
+      new IntPtr(delta << 16), new IntPtr((point.Y << 16) | (point.X & 65535)));
   }
 
   // 由主进程传入本应用的窗口句柄；滚动模式只抓用户指定的矩形。

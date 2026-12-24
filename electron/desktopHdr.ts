@@ -3,7 +3,7 @@ import type { Box } from "./desktop";
 import { hdrOptions, type HdrSettings } from "./captureSettings";
 
 export type HdrRequest = { box: Box; format?: HdrSettings["hdrFormat"]; overlay?: Uint8Array };
-export type SaveHdr = (sender: Electron.WebContents, format: HdrSettings["hdrFormat"], encode: () => Promise<Buffer>) => Promise<boolean>;
+export type SaveDesktopImage = (sender: Electron.WebContents, format: HdrSettings["hdrFormat"] | "png", encode: () => Promise<Buffer>) => Promise<boolean>;
 /** 仅设置页主动探测，日常截图由助手按当前显示状态决定。 */
 export function hasHdr(helper: string): Promise<boolean> {
   if (process.platform !== "win32") return Promise.resolve(false);
@@ -79,5 +79,19 @@ export function desktopSession(child: ChildProcess, monitors: Box[], area: Box) 
       return data;
     });
   }
-  return { hdr, element };
+  /** 只滚动当前穿透选区，自动模式由原生助手在发送前再次核对鼠标位置。 */
+  function wheel(box: Box, step: number, auto: boolean) {
+    return send(-2-step-(auto ? 4 : 0),box,undefined,async () => (await receive(4)).readInt32LE() === 1);
+  }
+  /** 仅复用本次截图的管道，先校验实际桌面边界和回包大小，再分配像素缓冲区。 */
+  function strip(box: Box) {
+    const { x,y,w,h } = box;
+    if (![x,y,w,h].every(Number.isSafeInteger) || w<=0 || h<=0 || w*h>32000000 || x<area.x || y<area.y ||
+        x+w>area.x+area.w || y+h>area.y+area.h) throw Error("crop");
+    return send(-10,box,undefined,async () => {
+      if ((await receive(4)).readInt32LE() !== w*h*4) throw Error("frame");
+      return { area:box, pixels:await receive(w*h*4) };
+    });
+  }
+  return { hdr, element, wheel, strip };
 }

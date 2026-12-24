@@ -5,7 +5,7 @@ import { Editor } from "./editor";
 import { readMarkOptions } from "./preferences";
 import { decodePixels, dimensions, encode, protectedLayers, type Capture } from "./image";
 import { defaultPrivacy, intersect } from "./privacy";
-import { DEFAULT_CAPTURE } from "../../../../electron/captureSettings";
+import { DEFAULT_CAPTURE, type ScrollShortcut } from "../../../../electron/captureSettings";
 import { shiftPoint, windowRegion, type Monitor } from "./screen-layout";
 import type { HdrRequest } from "../../../../electron/desktopHdr";
 
@@ -18,9 +18,12 @@ declare global {
       ready(): Promise<void>;
       element?(point: {x:number;y:number}): Promise<Box | undefined>;
       hdr(request: HdrRequest): Promise<boolean>;
+      savePng(encode: () => Promise<Uint8Array>): Promise<boolean>;
       finish(value?: Partial<NonNullable<DesktopResult>> & { edit?: string; index?: number; rect?:Box }): Promise<void>;
-      aperture(value?: Box): Promise<void>;
-      strip(): Promise<DesktopFrame>;
+      aperture(value?: Box): Promise<string[] | undefined>;
+      onScrollShortcut(callback: (action: ScrollShortcut) => void): () => void;
+      strip(): Promise<Pick<DesktopFrame, "area" | "pixels">>;
+      wheel(direction: string, auto: boolean): Promise<boolean>;
       scroll: boolean;
       record?(box:Box,masks:import("../../../../electron/recording/region").Mark[],joined?:Monitor[]):Promise<Box | undefined>;
     };
@@ -103,11 +106,14 @@ function Desktop({ initial,layout,count,pointer,areas }: { initial: Capture; lay
       // 长图以滚动起点为锚，超出所在屏时按比例缩小。
       const monitor = scroll && (screen?.source ?? screen ?? source.shot.monitors?.find(m => rect.x >= m.x && rect.x < m.x+m.w && rect.y >= m.y && rect.y < m.y+m.h));
       const bottom = Math.round((point.y+rect.h)*sy)+pad;
-      const room = monitor ? scroll?.up ? bottom-monitor.y*sy : (monitor.y+monitor.h)*sy-y : height;
-      const scale = Math.min(1,room/height);
+      const right = Math.round((point.x+rect.w)*sx)+pad;
+      const leftward = scroll?.horizontal && scroll.up, upward = !scroll?.horizontal && scroll?.up;
+      const room = monitor ? upward ? bottom-monitor.y*sy : (monitor.y+monitor.h)*sy-y : height;
+      const across = monitor ? leftward ? right-monitor.x*sx : (monitor.x+monitor.w)*sx-x : width;
+      const scale = Math.min(1,room/height,across/width);
       const w = Math.max(1,Math.round(width*scale)), h = Math.max(1,Math.round(height*scale));
       // 拼图尺寸与原选区不同，交给贴图窗口按屏幕适配，避免把两栏压成一栏。
-      if (!paired && (!source.shot.sourceFull || screen)) result.bounds = { x:origin.x+x,y:origin.y+(scroll?.up ? bottom-h : y),w,h };
+      if (!paired && (!source.shot.sourceFull || screen)) result.bounds = { x:origin.x+(leftward ? right-w : x),y:origin.y+(upward ? bottom-h : y),w,h };
       // 隐藏标注仍须保留所有遮挡和外图，避免复制原图时暴露隐私。
       const protectedShapes = protectedLayers(state.shapes);
       if (!translated && protectedShapes.length !== state.shapes.length) result.original = new Uint8Array(await (await encode({ ...state,shapes:protectedShapes })).arrayBuffer());
