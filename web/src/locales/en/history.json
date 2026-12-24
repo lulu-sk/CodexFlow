@@ -1,7 +1,7 @@
 {
   "wslStartupPrompt": {
-    "title": "Update WSL sessions when CodexFlow opens?",
-    "description": "Recommended if you often use WSL in other terminals.",
+    "title": "Update WSL projects and sessions when CodexFlow opens?",
+    "description": "Recommended if you often use WSL. Loading branches, worktrees, and recent sessions at startup may start WSL.",
     "enable": "Turn on",
     "dismiss": "No thanks"
   },

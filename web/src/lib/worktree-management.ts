@@ -1,4 +1,48 @@
 import type { DirTreeStore, GitDirInfo, Project } from "@/types/host";
+import { isWslSharePath } from "../../../electron/wslAccessPolicy";
+
+/**
+ * 提取项目的“最近活跃时间戳”，用于启动阶段优先刷新更可能被立刻操作的项目。
+ */
+function resolveProjectGitStatusPriorityTimestamp(project: Project | null | undefined): number {
+  const lastOpenedAt = Number(project?.lastOpenedAt);
+  if (Number.isFinite(lastOpenedAt) && lastOpenedAt > 0) return lastOpenedAt;
+  const createdAt = Number(project?.createdAt);
+  if (Number.isFinite(createdAt) && createdAt > 0) return createdAt;
+  return 0;
+}
+
+/**
+ * 构建启动阶段的 Git 状态探测队列。
+ * - 仅检查目录是否存在也会唤醒 WSL，按需更新时先跳过共享路径；
+ * - 按最近活跃时间优先，尽快回填用户更可能先点开的项目；
+ * - 同优先级下按路径稳定排序，避免刷新顺序抖动。
+ */
+export function buildStartupGitStatusQueue(projects: Project[], includeWsl: boolean): Array<{ id: string; dir: string }> {
+  const seen = new Set<string>();
+  return projects
+    .filter((project) => includeWsl || !isWslSharePath(project?.winPath))
+    .sort((left, right) => {
+      const diff = resolveProjectGitStatusPriorityTimestamp(right) - resolveProjectGitStatusPriorityTimestamp(left);
+      if (diff !== 0) return diff;
+      return String(left?.winPath || "").localeCompare(String(right?.winPath || ""), undefined, {
+        sensitivity: "base",
+        numeric: true,
+      });
+    })
+    .flatMap((project) => {
+      const id = String(project?.id || "").trim();
+      const dir = String(project?.winPath || "").trim();
+      if (!id || !dir || seen.has(id)) return [];
+      seen.add(id);
+      return [{ id, dir }];
+    });
+}
+
+/** 项目列表和历史归属只隐藏已确认失效的目录。 */
+export function isProjectDirectoryMissing(info?: GitDirInfo): boolean {
+  return !!info && !info.wslUnavailable && (!info.exists || !info.isDirectory);
+}
 
 type WorktreeManagementArgs = {
   projectId: string;
@@ -23,10 +67,24 @@ function toPathKey(pathValue: string): string {
   try {
     const raw = String(pathValue || "").trim();
     if (!raw) return "";
-    return raw.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    const key = raw.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+    return key.replace(/^\/\/(?:\?\/unc\/)?wsl(?:\.localhost|\$)\//, "//wsl.localhost/");
   } catch {
     return String(pathValue || "");
   }
+}
+
+/** 仅补查当前发行版中已加入项目列表的同仓库工作树，包含被移到根级的工作树。 */
+export function relatedWslWorktreeIds(projects: Project[], info: GitDirInfo): string[] {
+  if (!isWslSharePath(info.dir) || !info.worktrees?.length) return [];
+  const current = toPathKey(info.dir);
+  const share = current.match(/^\/\/wsl\.localhost\/[^/]+\//)?.[0];
+  if (!share) return [];
+  const paths = new Set(info.worktrees.map((entry) => toPathKey(entry.worktree)));
+  return projects.flatMap((project) => {
+    const key = toPathKey(project.winPath);
+    return key !== current && key.startsWith(share) && paths.has(key) ? [project.id] : [];
+  });
 }
 
 /**

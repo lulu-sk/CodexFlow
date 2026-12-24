@@ -633,8 +633,8 @@
     "feedbackSuccessTitle": "Operation completed"
   },
   "historyCleanup": {
-    "includeWsl": "Update WSL sessions when CodexFlow opens",
-    "includeWslDesc": "By default, WSL sessions update after you start one. Turn this on if you often use WSL in other terminals. CodexFlow may open a little slower.",
+    "includeWsl": "Update WSL projects and sessions when CodexFlow opens",
+    "includeWslDesc": "Automatically load branches, worktrees, and recent sessions. This may start WSL. When off, saved history stays available, worktrees load when you open a project, and history updates when you start a WSL session.",
     "label": "Empty sessions",
     "desc": "Find empty indexed sessions. Review the results before confirming deletion.",
     "scan": "Scan for empty sessions",
