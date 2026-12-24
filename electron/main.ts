@@ -30,7 +30,7 @@ import { cleanHistoryMarkdownCopies, openHistoryMarkdown } from "./history-detai
 import { isHistoryLookupPath } from "./history-detail/contracts";
 import { resolveHistoryRelativePaths } from "./history-detail/relative-paths";
 import { revertHistoryTurnDiff } from "./history/revertTurnDiff";
-import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedCodexDisplaySummary, getIndexedCodexSessionRecords, getIndexedRelationRecords, buildIndexedRelationDeletePlan, verifyIndexedRelationFiles, collectIndexedOrphanedAgents, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
+import { ensureHistoryIndexLoaded, startHistoryIndexer, refreshStartedWslHistory, getIndexedSummaries, getIndexedHistoryBodyRevision, getIndexedDisplaySummary, updateIndexedAgentTitle, getIndexedCodexSessionRecords, getIndexedRelationRecords, buildIndexedRelationDeletePlan, verifyIndexedRelationFiles, collectIndexedOrphanedAgents, getIndexedDetails, getLastIndexerRoots, getLastIndexerRootsByProvider, stopHistoryIndexer, cacheDetails, getCachedDetails, removeFromIndexMany, isCodexRelationIndexReady, observeHistoryFile } from "./indexer";
 import { scanEmptyHistorySessions, stopEmptyHistoryScan } from "./historyEmptySessions";
 import { selectCurrentHistorySummaries } from "./codexRollout";
 import { findClaudeAgentParentFile, geminiAgentParent, historyPageParents, linkAgentSessions } from "./agentSessions/shared/relations";
@@ -1029,12 +1029,12 @@ const ownership = new SessionOwnership((owner, message) => {
   if (!quitConfirmed) refreshTaskCounts?.(aggregateTasks());
 }, (id, previous, next) => aiBridge.replaceTurn(id, previous, next));
 sessionEvents.ownership = ownership;
-sessionEvents.indexed = item => {
+sessionEvents.indexed = (item, titleOnly) => {
   const owners = ownership.historyOwners(item);
   owners.delete(mainWindow?.webContents.id ?? -1);
   if (!owners.size) return;
   for (const win of BrowserWindow.getAllWindows()) {
-    if (!win.isDestroyed() && owners.has(win.webContents.id)) safeWindowSend(win, "history:index:update", { item });
+    if (!win.isDestroyed() && owners.has(win.webContents.id)) safeWindowSend(win, "history:index:update", { item, titleOnly });
   }
 };
 const promptEditors = new Map<string, PromptEditor>();
@@ -3200,7 +3200,7 @@ function setupTray() {
     history: () => getIndexedSummaries(),
     async titles() {
       const titles = await historyCustomTitles.read();
-      return item => titles.get(historyCustomTitleKey(item)) || item.title;
+      return item => titles.get(historyCustomTitleKey(item)) || item.agentTitle || item.title;
     },
   });
   sessionEvents.historyChanged = systemTray.refreshRecent;
@@ -5505,6 +5505,7 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
       providerId: 'codex' | 'claude' | 'gemini' | 'antigravity' | 'grok';
       id: string;
       title: string;
+      agentTitle?: string;
       date: number;
       filePath: string;
       rawDate?: string;
@@ -5540,6 +5541,7 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
       providerId: item?.providerId === 'claude' || item?.providerId === 'gemini' || item?.providerId === 'antigravity' || item?.providerId === 'grok' ? item.providerId : 'codex',
       id: String(item?.id || ''),
       title: String(item?.title || ''),
+      agentTitle: typeof item?.agentTitle === 'string' ? item.agentTitle : undefined,
       date: Number(item?.date || 0),
       filePath: String(item?.filePath || ''),
       rawDate: typeof item?.rawDate === 'string' ? item.rawDate : undefined,
@@ -5769,6 +5771,7 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
         providerId: (x as any).providerId || "codex",
         id: x.id,
         title: x.title,
+        agentTitle: x.agentTitle,
         date: x.date,
         filePath: x.filePath,
         rawDate: x.rawDate,
@@ -5794,8 +5797,8 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
     ]));
     // 磁盘补页只读取有限的前缀；同一文件版本已有完整摘要时，保留它的标题和预览。
     const sessions = page.sessions.map((item) => {
-      const indexed = item.providerId === "codex" ? getIndexedCodexDisplaySummary(item) : undefined;
-      return indexed ? { ...item, title: indexed.title, preview: indexed.preview } : item;
+      const indexed = getIndexedDisplaySummary(item);
+      return indexed ? { ...item, title: indexed.title, agentTitle: indexed.agentTitle, preview: indexed.preview || item.preview } : item;
     });
     return { ok: true, sessions, parents: page.parents, matchedSession, matchedInput, nextCursor: page.nextCursor && { ...page.nextCursor, fallback: true as const } };
   } catch (e: any) {
@@ -5826,7 +5829,8 @@ ipcMain.handle("history.renameSession", async (_event, args: Parameters<typeof h
 /** 标题查询只允许按已索引会话编号读取，避免暴露任意路径读取能力。 */
 ipcMain.handle("history.titles", async (_event, requests: unknown) => {
   try {
-    return { ok: true, titles: await readAgentSessionTitles(requests, getIndexedSummaries()) };
+    const customTitles = await historyCustomTitles.read();
+    return { ok: true, titles: await readAgentSessionTitles(requests, getIndexedSummaries(), updateIndexedAgentTitle, customTitles) };
   } catch (error) {
     return { ok: false, error: String(error) };
   }

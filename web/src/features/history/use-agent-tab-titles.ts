@@ -12,18 +12,21 @@ export function historyTabTitle(session: Parameters<typeof historySessionLabel>[
   return historySessionLabel(session, customTitle).replace(/\s+/g, " ").trim();
 }
 
-/** 历史改名只同步仍绑定该会话、且采用历史名称的标签。 */
+/** 历史改名只同步仍绑定该会话的非手动标签。 */
 export function applyHistoryTabTitle<T extends PersistedConsoleTab>(tab: T, session: { providerId: string; id: string; resumeId?: string }, title: string): T {
-  if (tab.kind === "git" || tab.nameSource !== "history" || tab.providerId !== session.providerId
+  if (tab.kind === "git" || !tab.nameSource || tab.nameSource === "manual" || tab.providerId !== session.providerId
     || !tab.historySessionId || !title || tab.name === title) return tab;
   const key = historyCustomTitleKey({ providerId: tab.providerId, id: tab.historySessionId });
   if (key !== historyCustomTitleKey(session)
     && (!session.resumeId || key !== historyCustomTitleKey({ providerId: session.providerId, id: session.resumeId }))) return tab;
-  return { ...tab, name: title };
+  return { ...tab, name: title, nameSource: "history" };
 }
 
 /** 仅更新自动命名且会话仍匹配的标签；旧版未记录来源的名称也保守保留。 */
 export function applyAgentSessionTitle<T extends PersistedConsoleTab>(tab: T, title: AgentSessionTitle): T {
+  // 只有核对过历史别名的结果才可更新恢复标签，兼容旧主进程只返回引擎标题。
+  if (tab.nameSource === "history" && title.historyId && tab.historySessionId === title.sessionId)
+    return applyHistoryTabTitle(tab, { providerId: title.providerId, id: title.historyId, resumeId: title.sessionId }, title.title);
   if (tab.kind === "git" || (tab.nameSource !== "default" && tab.nameSource !== "agent")
     || tab.providerId !== title.providerId || tab.historySessionId !== title.sessionId
     || !title.title.trim() || tab.name === title.title) return tab;
@@ -36,13 +39,14 @@ export function useAgentTabTitles<T extends PersistedConsoleTab>(
   setTabsByProject: Dispatch<SetStateAction<Record<string, T[]>>>,
   windowId: string,
   editingTabId: string | null,
+  customTitles?: ReadonlyMap<string, string>,
 ): void {
   const pendingRequest = useRef<Promise<unknown> | null>(null);
   const requestsKey = useMemo(() => {
     const requests = Object.values(tabsByProject).flat().filter((tab) =>
       tab.kind !== "git" && isTabOwnedByWindow(tab, windowId) && tab.id !== editingTabId
-      && (tab.nameSource === "default" || tab.nameSource === "agent") && tab.historySessionId
-      && ["codex", "claude", "gemini", "grok"].includes(tab.providerId))
+      && tab.nameSource && tab.nameSource !== "manual" && tab.historySessionId
+      && ["codex", "claude", "gemini", "grok", "antigravity"].includes(tab.providerId))
       .map((tab) => JSON.stringify({ providerId: tab.providerId, sessionId: tab.historySessionId! }));
     return `[${[...new Set(requests)].sort().join(",")}]`;
   }, [tabsByProject, windowId, editingTabId]);
@@ -87,6 +91,7 @@ export function useAgentTabTitles<T extends PersistedConsoleTab>(
       }
     };
     void refresh();
+    // 改历史别名后也要废弃旧请求，避免旧结果覆盖刚保存的名字。
     return () => { cancelled = true; if (timer) clearTimeout(timer); };
-  }, [requestsKey, setTabsByProject, windowId, editingTabId]);
+  }, [requestsKey, setTabsByProject, windowId, editingTabId, customTitles]);
 }

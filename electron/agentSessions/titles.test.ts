@@ -28,6 +28,27 @@ async function read(summary: HistorySummary) {
 }
 
 describe("明确会话标题读取", () => {
+  it("相同恢复编号按引擎隔离，别名覆盖显示但不写入引擎标题，清空后恢复新标题", async () => {
+    const codex = await fixture("codex", '{"id":"session-id","thread_name":"代码标题"}\n');
+    const claude = await fixture("claude", '{"type":"ai-title","aiTitle":"对话标题"}\n');
+    const requests = [codex, claude].map(({ providerId }) => ({ providerId, sessionId: "session-id" }));
+    const saved = vi.fn();
+    const aliases = new Map([["claude:indexed-id", "自定义名称"]]);
+    const titles = await readAgentSessionTitles(requests, [codex, claude], saved, aliases);
+    expect(titles.map((item) => item.title)).toEqual(["代码标题", "自定义名称"]);
+    expect(saved.mock.calls).toEqual([[codex, "代码标题"], [claude, "对话标题"]]);
+    aliases.clear();
+    expect((await readAgentSessionTitles(requests, [codex, claude], saved, aliases))[1].title).toBe("对话标题");
+  });
+
+  it("Antigravity 不读取数据库或拿首条消息自动命名", async () => {
+    const summary = await fixture("antigravity", "非标题文件", "db");
+    summary.preview = "首条消息";
+    const opened = vi.spyOn(fs, "open");
+    expect(await read(summary)).toEqual([]);
+    expect(opened).not.toHaveBeenCalled();
+  });
+
   it("Codex 从独立索引取最新名称，聊天文件不变也能更新", async () => {
     const summary = await fixture("codex", '\uFEFF{"id":"session-id","thread_name":"初始标题"}\n');
     expect((await read(summary))[0]?.title).toBe("初始标题");

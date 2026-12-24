@@ -16,10 +16,10 @@ let container: HTMLDivElement;
 let setTabs: React.Dispatch<React.SetStateAction<Record<string, PersistedConsoleTab[]>>>;
 
 /** 挂载真实状态更新与轮询，用于覆盖异步改名竞态。 */
-function Harness({ editing = null }: { editing?: string | null }) {
+function Harness({ editing = null, aliases }: { editing?: string | null; aliases?: ReadonlyMap<string, string> }) {
   const [tabs, update] = useState<Record<string, PersistedConsoleTab[]>>({ project: [tab] });
   setTabs = update;
-  useAgentTabTitles(tabs, update, "main", editing);
+  useAgentTabTitles(tabs, update, "main", editing, aliases);
   return <span>{tabs.project[0].name}</span>;
 }
 
@@ -47,7 +47,7 @@ describe("标签自动标题", () => {
     }
   });
 
-  it("恢复标签沿用历史显示名，改名和清除别名只影响匹配的恢复标签", () => {
+  it("历史改名和清除别名只同步到绑定同一会话的非手动标签", () => {
     const session = { providerId: "codex", id: "summary", resumeId: "SESSION", title: "自动标题", preview: "首条消息\n下一行" };
     const renamed = historyTabTitle(session, "历史别名");
     expect(renamed).toBe("历史别名");
@@ -60,7 +60,14 @@ describe("标签自动标题", () => {
 
     const automatic = historyTabTitle(session, "");
     expect(applyHistoryTabTitle(restored, session, automatic).name).toBe("首条消息 下一行");
-    for (const other of [{ ...restored, nameSource: "manual" as const }, { ...restored, historySessionId: "other" }, { ...restored, providerId: "claude" }])
+    const generated = historyTabTitle({ ...session, agentTitle: "引擎标题" }, "");
+    expect(generated).toBe("引擎标题");
+    for (const source of ["default", "agent", "history"] as const) {
+      const changed = applyHistoryTabTitle({ ...tab, nameSource: source }, session, renamed);
+      expect(changed.name).toBe(renamed);
+      expect(applyHistoryTabTitle(changed, session, generated).name).toBe(generated);
+    }
+    for (const other of [{ ...restored, nameSource: "manual" as const }, { ...restored, nameSource: undefined }, { ...restored, historySessionId: "other" }, { ...restored, providerId: "claude" }])
       expect(applyHistoryTabTitle(other, session, automatic)).toBe(other);
   });
 
@@ -84,6 +91,20 @@ describe("标签自动标题", () => {
     expect(container.textContent).toBe("修复登录");
     await act(async () => { await vi.advanceTimersByTimeAsync(5000); });
     expect(titles).toHaveBeenCalledTimes(3);
+  });
+
+  it("读取途中修改历史别名，过期标题不会覆盖别名", async () => {
+    let resolve!: (value: unknown) => void;
+    const titles = vi.fn().mockImplementationOnce(() => new Promise((done) => { resolve = done; }))
+      .mockResolvedValue({ ok: true, titles: [] });
+    Object.defineProperty(window, "host", { configurable: true, value: { history: { titles } } });
+    await act(async () => { root.render(<Harness />); });
+    await act(async () => {
+      setTabs({ project: [applyHistoryTabTitle(tab, { providerId: "codex", id: "session" }, "新别名")] });
+      root.render(<Harness aliases={new Map([["codex:session", "新别名"]])} />);
+    });
+    await act(async () => { resolve({ ok: true, titles: [{ ...title, historyId: "session" }] }); });
+    expect(container.textContent).toBe("新别名");
   });
 
   it("读取途中手动改名，旧响应也不能覆盖", async () => {

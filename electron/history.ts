@@ -38,6 +38,7 @@ export type HistorySummary = {
   providerId: ProviderId;
   id: string;
   title: string;
+  agentTitle?: string;
   date: number;
   filePath: string;
   rawDate?: string;

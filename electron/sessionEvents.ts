@@ -6,7 +6,7 @@ import type { IndexedTurnItem, Notice, SessionOwnership } from "./sessionOwnersh
 export const sessionEvents: {
   ownership?: SessionOwnership;
   historyChanged?: () => void;
-  indexed?: (item: IndexedTurnItem) => void;
+  indexed?: (item: IndexedTurnItem, titleOnly?: boolean) => void;
 } = {};
 
 /** 独立的外部 WSL 通知没有应用内终端，沿用原显示路径。 */

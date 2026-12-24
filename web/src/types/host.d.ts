@@ -401,6 +401,7 @@ export type HistorySummary = {
   providerId: "codex" | "claude" | "gemini" | "antigravity" | "grok";
   id: string;
   title: string;
+  agentTitle?: string;
   date: number | string; // 主进程用 mtimeMs（number），前端常转成 ISO string
   filePath: string;
   rawDate?: string;
@@ -871,7 +872,7 @@ export type EmptyHistorySessionCandidate = {
 };
 
 export interface HistoryAPI {
-  /** 只读取已索引会话的明确标题，不生成标题或接收文件路径。 */
+  /** 按已索引编号同步历史别名和引擎标题，不生成标题或接收文件路径。 */
   titles(requests: import("../../../electron/agentSessions/titles").AgentTitleRequest[]): Promise<{ ok: boolean; titles?: import("../../../electron/agentSessions/titles").AgentSessionTitle[]; error?: string }>;
   detailOpen(args: { filePath: string; requestId: string; providerId?: import("../../../electron/history-detail/contracts").DetailProvider }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailSnapshot>>;
   detailPreview(args: { filePath: string; providerId?: import("../../../electron/history-detail/contracts").DetailProvider }): Promise<import("../../../electron/history-detail/contracts").DetailReply<import("../../../electron/history-detail/contracts").DetailView[]>>;
@@ -948,7 +949,7 @@ export interface HistoryAPI {
   trash(args: { filePath: string }): Promise<{ ok: true; notFound?: boolean } | { ok: false; error: string }>;
   trashMany(args: { filePaths: string[]; scope?: "sessions" }): Promise<{ ok: boolean; code?: "stale_plan" | "external_references" | "reference_scan_incomplete"; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   onIndexAdd?(handler: (payload: { items: HistorySummary[] }) => void): () => void;
-  onIndexUpdate?(handler: (payload: { item: HistorySummary }) => void): () => void;
+  onIndexUpdate?(handler: (payload: { item: HistorySummary; titleOnly?: boolean }) => void): () => void;
   onIndexRemove?(handler: (payload: { filePath: string }) => void): () => void;
   onIndexInvalidate?(handler: (payload: { reason?: string }) => void): () => void;
 }

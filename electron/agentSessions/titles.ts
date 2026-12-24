@@ -4,9 +4,10 @@
 import { promises as fs } from "node:fs";
 import path from "node:path";
 import type { HistorySummary } from "../history";
+import { historyCustomTitleKey, historySessionLabel } from "./shared/sessionLabel";
 
 export type AgentTitleRequest = { providerId: string; sessionId: string };
-export type AgentSessionTitle = AgentTitleRequest & { title: string };
+export type AgentSessionTitle = AgentTitleRequest & { title: string; historyId?: string };
 
 const MAX_BYTES = 8 * 1024 * 1024;
 type TitleFileCache = {
@@ -115,19 +116,44 @@ function getSummaryLookup(summaries: readonly HistorySummary[]): Map<string, His
   if (cached) return cached;
   const lookup = new Map<string, HistorySummary>();
   for (const summary of summaries) {
-    const key = `${summary.providerId}:${summary.resumeId || summary.id}`;
+    const key = historyCustomTitleKey({ providerId: summary.providerId, id: summary.resumeId || summary.id });
     if (!lookup.has(key)) lookup.set(key, summary);
   }
   summaryLookups.set(summaries, lookup);
   return lookup;
 }
 
+/** 复用同批文件读取，只解析引擎明确写出的标题。 */
+async function readIndexedTitle(summary: HistorySummary, reads: Map<string, Promise<Map<string, string>>>): Promise<string | undefined> {
+  const { providerId } = summary;
+  // Antigravity 只同步历史别名，不将数据库或加密记录当作标题文件。
+  if (providerId === "antigravity") return;
+  let filePath = summary.filePath;
+  if (providerId === "codex") {
+    const home = filePath.replace(/\\/g, "/").match(/^(.*)\/(?:sessions|archived_sessions)\/.+$/)?.[1];
+    if (!home) return;
+    filePath = path.join(home, "session_index.jsonl");
+  }
+  const fileKey = `${providerId}:${filePath}`;
+  let read = reads.get(fileKey);
+  if (!read) {
+    read = readTitleFile(filePath, providerId);
+    reads.set(fileKey, read);
+  }
+  const titles = await read;
+  return providerId === "codex" ? titles.get(summary.resumeId || summary.id) : titles.get("custom") || titles.get("auto");
+}
+
 /** 按已索引会话的精确编号读取标题，不接受渲染进程提供文件路径。 */
-export async function readAgentSessionTitles(requests: unknown, summaries: readonly HistorySummary[]): Promise<AgentSessionTitle[]> {
+export async function readAgentSessionTitles(
+  requests: unknown, summaries: readonly HistorySummary[],
+  onTitle?: (summary: HistorySummary, title: string) => void,
+  customTitles?: ReadonlyMap<string, string>,
+): Promise<AgentSessionTitle[]> {
   if (!Array.isArray(requests) || requests.length > 64) throw new Error("Invalid title requests");
   const wanted = new Map<string, AgentTitleRequest>();
   for (const item of requests) {
-    if (!item || !["codex", "claude", "gemini", "grok"].includes(item.providerId)
+    if (!item || !["codex", "claude", "gemini", "grok", "antigravity"].includes(item.providerId)
       || typeof item.sessionId !== "string" || !item.sessionId.trim() || item.sessionId.length > 256)
       throw new Error("Invalid title request");
     wanted.set(`${item.providerId}:${item.sessionId}`, item);
@@ -136,30 +162,15 @@ export async function readAgentSessionTitles(requests: unknown, summaries: reado
   if (!wanted.size) return result;
   const lookup = getSummaryLookup(summaries);
   const reads = new Map<string, Promise<Map<string, string>>>();
-  for (const [key, request] of wanted) {
-    const summary = lookup.get(key);
+  for (const request of wanted.values()) {
+    const summary = lookup.get(historyCustomTitleKey({ providerId: request.providerId, id: request.sessionId }));
     if (!summary) continue;
-    try {
-      let filePath = summary.filePath;
-      if (request.providerId === "codex") {
-        const home = filePath.replace(/\\/g, "/").match(/^(.*)\/(?:sessions|archived_sessions)\/.+$/)?.[1];
-        if (!home) continue;
-        filePath = path.join(home, "session_index.jsonl");
-      }
-      const fileKey = `${request.providerId}:${filePath}`;
-      let read = reads.get(fileKey);
-      if (!read) {
-        read = readTitleFile(filePath, request.providerId);
-        reads.set(fileKey, read);
-      }
-      const titles = await read;
-      const title = request.providerId === "codex"
-        ? titles.get(request.sessionId)
-        : titles.get("custom") || titles.get("auto");
-      // Claude 短会话可能一直没有生成标题，此时沿用历史列表已显示的预览。
-      const label = title || (request.providerId === "claude" ? cleanTitle(summary.preview) : "");
-      if (label) result.push({ providerId: request.providerId, sessionId: request.sessionId, title: label });
-    } catch { /* 文件缺失、不可访问或尚未写完时保留现有标签。 */ }
+    const agentTitle = await readIndexedTitle(summary, reads).catch(() => undefined);
+    if (agentTitle && agentTitle !== summary.agentTitle) onTitle?.(summary, agentTitle);
+    // 只有明确的引擎标题写入索引，Claude 短会话仍可临时使用预览。
+    const title = historySessionLabel({ title: "", agentTitle: agentTitle || summary.agentTitle }, customTitles?.get(historyCustomTitleKey(summary)))
+      || (request.providerId === "claude" ? cleanTitle(summary.preview) : "");
+    if (title) result.push({ providerId: request.providerId, sessionId: request.sessionId, historyId: summary.id, title });
   }
   return result;
 }

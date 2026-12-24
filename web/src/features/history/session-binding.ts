@@ -108,7 +108,7 @@ export function bindHistorySessionIdToTabs<T extends HistorySessionBindableTab>(
     const nextTabs = [...tabs];
     const boundTab = { ...currentTab, historySessionId: safeSessionId };
     // 切换到另一个会话后，原历史标题不再描述当前标签。
-    nextTabs[tabIndex] = currentTab.nameSource === "history" && fallbackTabName
+    nextTabs[tabIndex] = (currentTab.nameSource === "history" || currentTab.nameSource === "agent") && fallbackTabName
       ? { ...boundTab, name: fallbackTabName, nameSource: "default" }
       : boundTab;
     return {

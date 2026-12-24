@@ -310,6 +310,7 @@ describe("bindHistorySessionIdToTabs", () => {
       project: [
         { id: "history", historySessionId: "old", name: "旧历史标题", nameSource: "history" as const },
         { id: "manual", historySessionId: "old", name: "手动标题", nameSource: "manual" as const },
+        { id: "agent", historySessionId: "old", name: "旧引擎标题", nameSource: "agent" as const },
       ],
     };
     expect(bindHistorySessionIdToTabs(source, "history", "OLD", "project", "PowerShell").tabsByProject).toBe(source);
@@ -317,6 +318,8 @@ describe("bindHistorySessionIdToTabs", () => {
     expect(changed.tabsByProject.project[0]).toMatchObject({ historySessionId: "new", name: "PowerShell", nameSource: "default" });
     const manual = bindHistorySessionIdToTabs(changed.tabsByProject, "manual", "new", "project", "PowerShell");
     expect(manual.tabsByProject.project[1]).toMatchObject({ historySessionId: "new", name: "手动标题", nameSource: "manual" });
+    const agent = bindHistorySessionIdToTabs(source, "agent", "new", "project", "PowerShell");
+    expect(agent.tabsByProject.project[2]).toMatchObject({ historySessionId: "new", name: "PowerShell", nameSource: "default" });
   });
 });
 

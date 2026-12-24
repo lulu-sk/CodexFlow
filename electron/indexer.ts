@@ -127,6 +127,11 @@ function addCodexFileKey(keys: Map<string, string | Set<string>>, id: string, ke
 
 /** 同步维护文件记录和已建立的目录、会话编号映射。 */
 function writeIndexedFile(ix: PersistIndex, key: string, entry?: PersistIndex["files"][string]): void {
+  // 聊天追加和启动快照只更新摘要，同一会话保留独立读到的引擎标题。
+  const prior = ix.files[key]?.summary;
+  if (entry && prior?.agentTitle && prior.providerId === entry.summary.providerId
+    && prior.id === entry.summary.id && prior.resumeId === entry.summary.resumeId)
+    entry.summary.agentTitle ??= prior.agentTitle;
   const directories = directoryKeysByIndex.get(ix);
   if (directories && !!entry !== !!ix.files[key]) updateDirectoryKeys(directories, key, !!entry);
   const keys = codexFileKeysByIndex.get(ix);
@@ -616,9 +621,9 @@ export async function ensureHistoryIndexLoaded(): Promise<void> {
 /**
  * 请求异步保存索引缓存，不在当前调用栈执行文件 I/O。
  */
-function saveIndex(ix: PersistIndex): void {
+function saveIndex(ix: PersistIndex, bodyChanged = true): void {
   invalidateIndexedSummaryCache();
-  bodyIndexChanged?.();
+  if (bodyChanged) bodyIndexChanged?.();
   try { schedulePersistWrite(ix, undefined); } catch {}
 }
 
@@ -1059,8 +1064,7 @@ async function upsertIndexedFile(
     const candidate = input && input.at > item.date ? { ...item, date: input.at } : item;
     // 有明确轮次时复用刚解析的输入，避免长输出把它挤出文件尾部。正文不写入索引或发给窗口。
     void sessionEvents.ownership?.observe([candidate], input?.turnId ? async () => input : readHistoryTurnInput).catch(() => {});
-    sessionEvents.indexed?.(item);
-    safeWindowSend(getIndexerWindow(), "history:index:update", { item }, { tag: "indexer", suppressMs: 1000 });
+    notifyIndexedSession(item);
   }
   return "updated";
 }
@@ -1784,6 +1788,27 @@ export function getIndexedSummaries(includeGeminiContextOnly = false): IndexSumm
   return summaries;
 }
 
+/** 主窗口和会话所在的独立窗口都要区分标题更新与新消息。 */
+function notifyIndexedSession(item: HistorySummary, titleOnly = false): void {
+  sessionEvents.indexed?.(item, titleOnly);
+  safeWindowSend(getIndexerWindow(), "history:index:update", { item, titleOnly }, { tag: "indexer", suppressMs: 1000 });
+}
+
+/** 将标签发现的新标题同步到原会话，不改预览、排序时间或正文版本。 */
+export function updateIndexedAgentTitle(source: HistorySummary, agentTitle: string): void {
+  const ix: PersistIndex | undefined = g.__indexer?.index;
+  const entry = ix?.files[canonicalKey(source.filePath)];
+  if (!ix || !entry || entry.summary.agentTitle === agentTitle) return;
+  const current = entry.summary;
+  if (current.providerId !== source.providerId || current.id !== source.id || current.resumeId !== source.resumeId
+    || current.date !== source.date || current.agentTitle !== source.agentTitle) return;
+  if (source.providerId === "codex" && getCurrentIndexedCodexSummary(ix, source.id)?.filePath !== source.filePath) return;
+  entry.summary = { ...current, agentTitle };
+  ix.savedAt = Date.now();
+  saveIndex(ix, false);
+  notifyIndexedSession({ ...source, agentTitle }, true);
+}
+
 /** 复用摘要已发现的文件版本，避免正文请求在主进程重新读取文件。 */
 export function getIndexedHistoryBodyRevision(filePath: string): string | undefined {
   const signature: FileSig | undefined = g.__indexer?.index?.files[canonicalKey(filePath)]?.sig;
@@ -1791,10 +1816,12 @@ export function getIndexedHistoryBodyRevision(filePath: string): string | undefi
 }
 
 /** 回退列表只复用同一物理文件和版本的完整摘要，不跨 Codex 回退版本借标题。 */
-export function getIndexedCodexDisplaySummary(item: { filePath: string; id: string; date: number }): IndexSummary | undefined {
+export function getIndexedDisplaySummary(item: Pick<HistorySummary, "providerId" | "filePath" | "id" | "date" | "resumeId">): IndexSummary | undefined {
   const index: PersistIndex | undefined = g.__indexer?.index;
   const summary = index?.files[canonicalKey(item.filePath)]?.summary;
-  return summary?.providerId === "codex" && summary.id === item.id && summary.date === item.date && summary.preview ? summary : undefined;
+  if (!summary || summary.providerId !== item.providerId || summary.id !== item.id || summary.date !== item.date) return;
+  if (item.providerId === "codex" && summary.preview) return summary;
+  return summary.agentTitle && summary.resumeId === item.resumeId ? summary : undefined;
 }
 
 /**
