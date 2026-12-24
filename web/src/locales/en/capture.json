@@ -35,6 +35,8 @@
     "original": "Copy original without hints",
     "delete": "Delete editing data",
     "removeData": "Delete editing data, keep video",
+    "trash": "Delete original video",
+    "trashConfirm": "Move {{file}} to the Recycle Bin? Exported copies and editing data will be kept.",
     "savedIn": "Original in {folder}",
     "play": "Play",
     "space": "Space",

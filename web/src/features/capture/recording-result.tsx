@@ -30,7 +30,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     bottom: Math.round(36 * devicePixelRatio), clicks: true, keys: true }));
   const [style, setStyle] = useState<Style>(originalStyle);
   const [time, at] = useState(0), [playing, play] = useState(false);
-  const [menu, open] = useState(false), [confirming, setConfirming] = useState(false);
+  const [menu, open] = useState(false), [confirming, setConfirming] = useState<false | "delete" | "trash">(false);
   const [hasMix, foundMix] = useState(false);
   const duration = s.elapsed / 1000, aspect = c.box.w / c.box.h;
   const mixed = !s.tracks.length && hasMix && !s.stemsFailed && s.warning !== "stems";
@@ -59,7 +59,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   const busy = progress !== undefined;
   // 删除确认期间屏蔽整个剪辑页，包括键盘焦点与辅助功能操作。
   useLayoutEffect(() => {
-    if (reviewPanel.current) reviewPanel.current.inert = confirming;
+    if (reviewPanel.current) reviewPanel.current.inert = !!confirming;
   }, [confirming, editing]);
   useLayoutEffect(() => {
     if (!editing || !stage.current) return;
@@ -67,7 +67,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     observer.observe(stage.current);
     return () => observer.disconnect();
   }, [editing, aspect]);
-  const card = useRecorderShape(true, editing || confirming || menu, note);
+  const card = useRecorderShape(true, editing || !!confirming || menu, note);
   useEffect(() => {
     if (!note) return;
     const timer = setTimeout(() => notify(""), 3500);
@@ -165,7 +165,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       notify(op === "copy" || op === "path" ? "copied" : ok === true ? "saved" : "");
     } catch (error) {
       if (value && value === version && /missing$/.test(String(error))) save({ key: "", path: "", bytes: 0 });
-      notify(op === "saveAs" ? "failed" : "missing");
+      notify(op === "saveAs" || op === "trash" ? "failed" : "missing");
     }
   }
   /** 导出前固定编辑快照，取消后保留原片。 */
@@ -307,8 +307,8 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     {!!s.retained && <button onClick={() => action("retained")}>{label("retained")} · {(s.retained / 1048576).toFixed(2)} MB</button>}
   </div>;
   return <div className="pf-root dark fixed inset-0 select-none text-white antialiased">
-    <section ref={card} data-rec="card" aria-hidden={editing} className={"pf-slide absolute bottom-5 right-5 max-h-[calc(100vh-40px)] w-[340px] max-w-[calc(100vw-40px)] overflow-auto rounded-apple-xl border border-white/10 bg-[#1b1c20]/[0.97] shadow-apple-dark-xl backdrop-blur-apple " + (editing ? "pointer-events-none" : "pointer-events-auto")}>
-      <fieldset className="min-w-0" disabled={editing || busy || confirming}>
+    <section ref={card} data-rec="card" aria-hidden={editing} className={"pf-slide absolute bottom-5 right-5 max-h-[calc(100vh-40px)] w-[340px] max-w-[calc(100vw-40px)] overflow-auto rounded-apple-xl border border-white/10 bg-[#1b1c20] " + (editing ? "pointer-events-none" : "pointer-events-auto")}>
+      <fieldset className="min-w-0" disabled={editing || busy || !!confirming}>
         <button className="group relative block w-full overflow-hidden bg-black" onClick={() => review(true)} aria-label={label("preview")}>
           <div className="w-[340px] max-w-[calc(100vw-40px)]" style={{ aspectRatio: Math.max(aspect, 1.3) }}>
           {!editing && duration <= 600 && <video muted src={s.url + "video"} className="block size-full object-cover"
@@ -341,10 +341,11 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
               <Btn data-rec="card-more" tip={label("more")} active={menu} onClick={() => open(!menu)} className="!h-8 bg-white/[0.08]"><MoreHorizontal size={15} /></Btn>
               <Pop open={menu} onClose={() => open(false)} up align="right" className="w-60 !p-1.5">
                 {([[Copy, s.burned ? label("clean") : t("reviewA.original"), "copy"], [Link2, t("reviewA.filePath"), "path"],
-                  [Download, t("reviewA.saveAs"), "saveAs"], [Trash2, t("reviewA.removeData"), "delete"]] as const).map(([Icon, text, op]) =>
+                  [Download, t("reviewA.saveAs"), "saveAs"], [Trash2, t("reviewA.removeData"), "delete"],
+                  [Trash2, t("reviewA.trash"), "trash"]] as const).map(([Icon, text, op]) =>
                   <button key={op} data-rec={"menu-" + op} disabled={op === "delete" ? !s.bytes : (op === "saveAs" || op === "path") && !cut} onClick={() => {
                     open(false);
-                    if (op === "delete") setConfirming(true);
+                    if (op === "delete" || op === "trash") setConfirming(op);
                     else if (op === "saveAs" || op === "path") output(op);
                     else void action(op);
                   }} className="flex w-full items-center gap-2.5 rounded-apple-sm px-2.5 py-1.5 text-left text-[13px] hover:bg-white/10 disabled:opacity-40"><Icon size={14} className="text-white/60" />{text}</button>)}
@@ -360,10 +361,10 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
         <div className="flex items-center gap-2.5 border-b border-white/[0.07] px-4 py-2.5">
           {check}<span className="text-[14px] font-apple-semibold">{label("preview")}</span><span className="text-xs text-white/40">·</span>
           <span className="min-w-0 flex-1 truncate text-xs text-white/55" title={source}>{name}</span>
-          <Tip text={t("close")} kbd="Esc" up={false}><button data-rec="close-review" aria-label={t("close")} onClick={() => review(false)} disabled={busy || confirming} className="rounded-apple-sm p-1 text-white/55 hover:bg-white/10 hover:text-white"><X size={16} /></button></Tip>
+          <Tip text={t("close")} kbd="Esc" up={false}><button data-rec="close-review" aria-label={t("close")} onClick={() => review(false)} disabled={busy || !!confirming} className="rounded-apple-sm p-1 text-white/55 hover:bg-white/10 hover:text-white"><X size={16} /></button></Tip>
         </div>
         <div className="flex min-h-0 flex-1 max-[700px]:flex-col max-[700px]:overflow-y-auto">
-          <fieldset disabled={busy || confirming} className="flex min-w-0 flex-1 flex-col p-4 max-[700px]:min-h-[420px] disabled:pointer-events-none">
+          <fieldset disabled={busy || !!confirming} className="flex min-w-0 flex-1 flex-col p-4 max-[700px]:min-h-[420px] disabled:pointer-events-none">
             <div ref={stage} className="flex min-h-0 flex-1 items-center justify-center">
               <button className="group relative cursor-pointer overflow-hidden rounded-apple bg-black shadow-apple-dark" aria-label={playing ? label("pause") : t("reviewA.play")} onClick={toggle} style={{ width: stageWidth, aspectRatio: aspect }}>
                 <video className="block size-full" ref={video} src={s.url + "video"} onError={() => notify("failed")}
@@ -406,7 +407,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                 </div>}
                 {warnings}
               </div>
-              <fieldset disabled={busy || confirming}>
+              <fieldset disabled={busy || !!confirming}>
                 {(!!events.length || !!s.removed || s.burned) && <section className={section}>
                   <div className={heading}><MousePointerClick size={14} className="text-white/50" />{t("reviewA.input")}<span className="ml-auto text-[11px] font-normal text-white/45">{!s.burned && t("reviewA.count", { total: visible.length })}</span></div>
                   {s.burned ? <div className="text-[11px] text-white/45">{t("reviewA.burned")}</div> : <>
@@ -442,7 +443,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
             </div>
             <div className="flex items-center justify-between gap-2 border-t border-white/[0.07] px-4 py-2.5 text-[11px] text-white/40">
               <span className="truncate" title={folder}>{t("reviewA.savedIn", { folder })}</span>
-              {!!s.bytes && <button data-rec="delete-data" disabled={busy} onClick={() => setConfirming(true)} className="shrink-0 hover:text-[#ff6961]">{t("reviewA.delete")}</button>}
+              {!!s.bytes && <button data-rec="delete-data" disabled={busy} onClick={() => setConfirming("delete")} className="shrink-0 hover:text-[#ff6961]">{t("reviewA.delete")}</button>}
             </div>
           </aside>
         </div>
@@ -450,8 +451,8 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     </div>}
     {confirming && <div className="absolute inset-0 z-50 grid place-items-center bg-black/45">
       <div className="rounded-apple-lg border border-white/10 bg-[#1b1c20] p-4 shadow-apple-dark-xl">
-        <Confirm text={label("delete") + " · " + (s.bytes / 1048576).toFixed(2) + " MB"} ok={t("reviewA.delete")} onCancel={() => setConfirming(false)} onOk={() => {
-          video.current?.pause(); setConfirming(false); void action("delete");
+        <Confirm text={confirming === "trash" ? t("reviewA.trashConfirm", { file: s.file.slice(folder.length + 1) }) : label("delete") + " · " + (s.bytes / 1048576).toFixed(2) + " MB"} ok={t("reviewA." + confirming)} onCancel={() => setConfirming(false)} onOk={() => {
+          video.current?.pause(); setConfirming(false); void action(confirming);
         }} />
       </div>
     </div>}

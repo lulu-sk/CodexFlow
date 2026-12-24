@@ -4,6 +4,7 @@ import { DEFAULT_CAPTURE, mergeCapture } from "../captureSettings";
 import { defaultRecording, panelPreferences, preserveHdr, type RecordingPreferences } from "./preferences";
 import { recordingSave, recordingStep, recordingTray, type RecordingPhase } from "../trayRecording";
 import { trayLabels } from "../trayLabels";
+import { iconFrames } from "../trayIcon";
 import {
   app,
   BrowserWindow,
@@ -13,6 +14,7 @@ import {
   ipcMain,
   Menu,
   nativeImage,
+  nativeTheme,
   powerMonitor,
   screen,
   shell,
@@ -731,8 +733,11 @@ export async function prepareRecording(
       return;
     }
     if (!tray || tray.isDestroyed()) {
-      const icon = nativeImage.createFromBitmap(Buffer.from([55, 55, 225, 255]), { width: 1, height: 1 });
-      tray = new Tray(icon.resize({ width: 16, height: 16 }));
+      const assets = app.isPackaged ? process.resourcesPath : join(app.getAppPath(), "build");
+      let icon = nativeImage.createFromPath(join(assets, "icon.png"));
+      if (icon.isEmpty()) icon = nativeImage.createFromPath(join(assets, "icon.ico"));
+      if (icon.isEmpty()) return;
+      tray = new Tray(iconFrames(icon, nativeTheme.shouldUseDarkColors, screen.getPrimaryDisplay().scaleFactor).recording[0]);
     }
     tray.setToolTip(("CodexFlow ● " + keys.join(" / ")).trim());
     tray.setContextMenu(Menu.buildFromTemplate(menu()));
@@ -1445,6 +1450,17 @@ export async function prepareRecording(
           updating = false;
           await fs.rm(temp, { force: true }).catch(() => {});
         }
+        return;
+      }
+      if (op === "trash") {
+        // 仅回收窗口打开时核验过的原片，不接收页面传来的任意路径。
+        if (updating || partial || v !== undefined) throw Error("missing");
+        updating = true;
+        try {
+          if (exports.get(file) !== await identity(file)) throw Error("missing");
+          await shell.trashItem(file);
+          if (!win.isDestroyed()) win.close();
+        } finally { updating = false; }
         return;
       }
       if (op === "delete") {
