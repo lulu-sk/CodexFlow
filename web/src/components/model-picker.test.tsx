@@ -5,7 +5,7 @@ import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
 import { DEFAULT_EFFORT_APPEARANCE } from "@/lib/effort-appearance";
 import { modelPreferenceKey } from "@/lib/providers/model-selection";
-import { ModelPicker } from "./model-picker";
+import { ModelPicker, type ModelSession } from "./model-picker";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
@@ -588,5 +588,298 @@ it("短暂停留不查询，读到实际档位才显示 Codex，只有引擎默�
     await act(async () => root.unmount());
     vi.useRealTimers();
     vi.unstubAllGlobals();
+  }
+});
+
+const grokModels = [
+  { id: "grok-old", name: "Grok Old", efforts: ["low", "high"] },
+  { id: "grok-new", name: "Grok New", efforts: ["low", "high"] },
+  { id: "alias", name: "Alias", efforts: ["low", "high"] },
+];
+
+/** 构造 Grok 原生输入框下边线。 */
+const bar = (text: string) => "│ > │\n╰──── " + text + " · auto-review ─╯";
+
+/** 挂载单个终端的选择器，由用例推进画面和会话回执。 */
+function startPicker(providerId: "grok" | "codex" | "claude", models: object[], props: Partial<React.ComponentProps<typeof ModelPicker>> = {}, catalog = {}) {
+  vi.useFakeTimers();
+  const modelReceipt = vi.fn().mockResolvedValue({ ok: false });
+  const listModels = vi.fn(async () => ({ ok: true, catalog: { models, ...catalog } }));
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { providers: { listModels, modelReceipt } });
+  const el = document.createElement("div");
+  const root = createRoot(el);
+  const screen = vi.fn(() => "");
+  const send = vi.fn().mockResolvedValue(true);
+  const sessions = new Map<string, ModelSession>();
+  let open = false;
+  /** 小步推进，让每次界面更新及时生效，时间线与真实启动一致。 */
+  const advance = async (ms: number, watch?: () => void) => {
+    for (let i = 0; i < ms; i += 100) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(100); });
+      watch?.();
+    }
+  };
+  /** 渲染指定终端，传空值表示切到没有选择器的标签。 */
+  const render = async (ptyId?: string) => {
+    await act(async () => root.render(ptyId ? <ModelPicker key={ptyId} ptyId={ptyId} sessions={sessions} providerId={providerId} terminal="wsl"
+      projectId="demo" appearance={DEFAULT_EFFORT_APPEARANCE} busy={false} screen={screen} send={send} {...props}/> : null));
+  };
+  return {
+    el, listModels, modelReceipt, screen, send, sessions, advance, render,
+    label: () => el.querySelector(".cf-model-trigger")?.textContent,
+    /** 设置会话回执，模拟引擎写入摘要。 */
+    receipt: (model: string, effort?: string) => modelReceipt.mockResolvedValue({ ok: true, receipt: { provider: providerId, at: Date.now(), model, effort } }),
+    /** 点击菜单里的操作，打开状态由用例指定。 */
+    click: async (selector: string, opened = true) => {
+      const panel = el.querySelector(".cf-model-panel");
+      if (panel) panel.matches = () => open;
+      await act(async () => el.querySelector<HTMLButtonElement>(selector)!.click());
+      open = opened;
+    },
+    stop: async () => {
+      await act(async () => root.unmount());
+      vi.useRealTimers();
+      vi.unstubAllGlobals();
+    },
+  };
+}
+
+it("Grok 启动选择在目录中有效时直接采用，不读旧画面，也不被空屏和手动操作改写", async () => {
+  const p = startPicker("grok", grokModels, { initial: { id: "grok-new", effort: "low" } });
+  try {
+    p.receipt("grok-old", "high");
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.render("one");
+    await p.advance(5000);
+    expect(p.label()).toBe("Grok newLow");
+    p.screen.mockReturnValue("");
+    await p.advance(30_000);
+    await p.render();
+    await p.render("one");
+    await p.advance(30_000);
+    expect(p.label()).toBe("Grok newLow");
+    expect(p.screen).not.toHaveBeenCalled();
+    expect(p.modelReceipt).not.toHaveBeenCalled();
+  } finally { await p.stop(); }
+});
+
+it("Grok 启动时没指定档位，只从状态栏补同一型号", async () => {
+  const p = startPicker("grok", grokModels, { initial: { id: "grok-new" } });
+  try {
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.render("one");
+    await p.advance(8000);
+    expect(p.label()).toBe("Grok new");
+    p.screen.mockReturnValue(bar("Grok New (low)"));
+    await p.advance(20_000);
+    expect(p.label()).toBe("Grok newLow");
+  } finally { await p.stop(); }
+});
+
+it.each([
+  ["型号已下架", { id: "grok-gone", effort: "low" }, {}, "Grok Old (high)", "Grok oldHigh"],
+  ["档位不支持", { id: "grok-new", effort: "max" }, {}, "Grok New (max)", "Grok new"],
+  ["目录已过期", { id: "grok-new", effort: "low" }, { stale: true }, "Grok Old (high)", "Grok oldHigh"],
+])("Grok 启动选择%s时按稳定后的状态栏纠正", async (_, initial, catalog, actual, label) => {
+  const p = startPicker("grok", grokModels, { initial }, catalog);
+  try {
+    const before = initial.id === "grok-gone" ? "grok-goneLow" : initial.effort === "max" ? "Grok newMax" : "Grok newLow";
+    await p.render("one");
+    // 引擎先显示上次的型号，最长约三秒。
+    p.screen.mockReturnValue(bar("Alias (high)"));
+    await p.advance(3900);
+    expect(p.label()).toBe(before);
+    p.screen.mockReturnValue(bar(actual));
+    await p.advance(1000);
+    expect(p.label()).toBe(before);
+    // 切走再回来重新等画面稳定，不沿用失效选择。
+    await p.render();
+    await p.render("one");
+    await p.advance(4600);
+    expect(p.label()).toBe(label);
+    await p.advance(30_000);
+    p.screen.mockClear();
+    await p.advance(30_000);
+    expect(p.screen).not.toHaveBeenCalled();
+    expect(p.label()).toBe(label);
+  } finally { await p.stop(); }
+});
+
+it("Grok 恢复会话先认有效摘要，不受状态栏里上次的型号影响", async () => {
+  const p = startPicker("grok", [...grokModels.slice(0, 2), { ...grokModels[2], targetId: "grok-real" }], { resumed: true });
+  try {
+    p.receipt("grok-real", "low");
+    p.screen.mockReturnValue(bar("Grok Old (low)"));
+    await p.render("one");
+    await p.advance(500);
+    expect(p.label()).toBe("Grok realLow");
+    await p.advance(30_000);
+    expect(p.label()).toBe("Grok realLow");
+  } finally { await p.stop(); }
+});
+
+it.each([true, false])("Grok 摘要对不上目录或读不到时，同档位的旧型号不会被认下，有摘要 %s", async hasReceipt => {
+  const p = startPicker("grok", grokModels, { resumed: true });
+  const labels = new Set<string | null | undefined>();
+  /** 推进并记录界面上出现过的型号。 */
+  const watch = (ms: number) => p.advance(ms, () => labels.add(p.label()));
+  try {
+    if (hasReceipt) p.receipt("grok-real", "high");
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.render("one");
+    await watch(3900);
+    p.screen.mockReturnValue("");
+    await watch(300);
+    p.screen.mockReturnValue(bar("Alias (high)"));
+    // 稳定前切走再回来，从头等待。
+    await watch(1500);
+    await p.render();
+    await p.render("one");
+    await watch(4600);
+    expect(p.label()).toBe("AliasHigh");
+    expect(labels).toEqual(new Set([undefined, "AliasHigh"]));
+    p.screen.mockReturnValue("");
+    await p.render();
+    await p.render("one");
+    await p.advance(30_000);
+    expect(p.label()).toBe("AliasHigh");
+  } finally { await p.stop(); }
+});
+
+it("Grok 状态栏中途空屏时重新计时，不与之前的结果合并", async () => {
+  const p = startPicker("grok", grokModels, { resumed: true });
+  try {
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.render("one");
+    await p.advance(2000);
+    p.screen.mockReturnValue("");
+    await p.advance(2000);
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.advance(5000);
+    expect(p.label()).toBe("");
+    await p.advance(2000);
+    expect(p.label()).toBe("Grok oldHigh");
+  } finally { await p.stop(); }
+});
+
+it.each(["一致", "已变化", "空屏", "已切走", "已主动切换"])("Grok 最后一次探测才读到结果时只追加一次复核：%s", async mode => {
+  const p = startPicker("grok", grokModels, { resumed: true });
+  try {
+    await p.render("one");
+    await p.advance(20_000);
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.advance(6000);
+    expect(p.label()).toBe("");
+    if (mode === "已变化") p.screen.mockReturnValue(bar("Alias (high)"));
+    if (mode === "空屏") p.screen.mockReturnValue("");
+    if (mode === "已切走") await p.render();
+    if (mode === "已主动切换") {
+      await p.click('[title="grok-new"]');
+      p.receipt("grok-new", "low");
+      await p.advance(1000);
+    }
+    p.screen.mockClear();
+    await p.advance(4000);
+    expect(p.label()).toBe(mode === "已切走" ? undefined : { 一致: "Grok oldHigh", 已主动切换: "Grok newLow" }[mode] ?? "");
+    if (mode === "已切走" || mode === "已主动切换") expect(p.screen).not.toHaveBeenCalled();
+    else expect(p.screen).toHaveBeenCalled();
+    p.screen.mockClear();
+    await p.advance(60_000);
+    expect(p.screen).not.toHaveBeenCalled();
+  } finally { await p.stop(); }
+});
+
+it("Grok 错过启动探测后，打开面板会重新等画面稳定", async () => {
+  const p = startPicker("grok", grokModels, { resumed: true });
+  try {
+    await p.render("one");
+    await p.advance(30_000);
+    expect(p.label()).toBe("");
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.click(".cf-model-trigger");
+    expect(p.label()).toBe("");
+    await p.advance(2000);
+    p.screen.mockReturnValue(bar("Alias (high)"));
+    await p.advance(3000);
+    expect(p.label()).toBe("");
+    await p.advance(5100);
+    expect(p.label()).toBe("AliasHigh");
+    expect(p.el.querySelector(".cf-model-list")).toBeTruthy();
+  } finally { await p.stop(); }
+});
+
+it("Grok 启动中主动切换不会被后续探测改写，对不上的摘要不算切换成功，手动刷新可纠正", async () => {
+  const p = startPicker("grok", grokModels, { initial: { id: "grok-gone" } });
+  try {
+    p.screen.mockReturnValue(bar("Grok Old (high)"));
+    await p.render("one");
+    await p.advance(1500);
+    await p.click(".cf-model-trigger");
+    await p.click('[title="grok-new"]');
+    expect(p.send).toHaveBeenLastCalledWith("/model grok-new");
+    p.receipt("grok-new", "low");
+    await p.advance(1000);
+    expect(p.label()).toBe("Grok newLow");
+    await p.advance(30_000);
+    expect(p.label()).toBe("Grok newLow");
+    // 摘要写入了目录外的型号，画面仍是切换前的型号，不能算切换成功。
+    await p.click(".cf-model-name");
+    await p.click('[title="alias"]');
+    p.receipt("grok-real", "low");
+    p.screen.mockReturnValue(bar("Grok New (low)"));
+    await p.advance(9000);
+    expect(p.sessions.get("one")).toMatchObject({ current: { id: "grok-new", effort: "low" }, pending: undefined });
+    p.screen.mockReturnValue(bar("Alias (low)"));
+    await p.advance(30_000);
+    expect(p.label()).toBe("Grok newLow");
+    await p.click(".cf-model-name");
+    await p.click('[aria-label="modelPicker.refresh"]');
+    expect(p.label()).toBe("AliasLow");
+    expect(p.send).toHaveBeenCalledTimes(2);
+  } finally { await p.stop(); }
+});
+
+it("Codex 二十五秒内没有结果才在第 40 和 60 秒各补查一次", async () => {
+  const models = [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", efforts: ["low", "xhigh"] }];
+  const p = startPicker("codex", models);
+  try {
+    await p.render("one");
+    await p.advance(30_000);
+    p.screen.mockClear();
+    await p.advance(9000);
+    expect(p.screen).not.toHaveBeenCalled();
+    await p.advance(3000);
+    expect(p.screen).toHaveBeenCalledOnce();
+    p.screen.mockReturnValue("GPT-6.3 Astra xhigh · demo");
+    await p.advance(17_000);
+    expect(p.label()).toBe("");
+    await p.advance(3000);
+    expect(p.label()).toBe("6.3 AstraExtra high");
+    // 已有结果的终端不再补查，两次都没读到也不会继续轮询。
+    await p.render("two");
+    await p.advance(1000);
+    expect(p.label()).toBe("6.3 AstraExtra high");
+    p.screen.mockClear().mockReturnValue("");
+    await p.advance(90_000);
+    expect(p.screen).not.toHaveBeenCalled();
+    await p.render("three");
+    await p.advance(65_000);
+    p.screen.mockClear();
+    await p.advance(300_000);
+    expect(p.screen).not.toHaveBeenCalled();
+  } finally { await p.stop(); }
+});
+
+it("Claude 和 Grok 不增加第 40 和 60 秒的补查", async () => {
+  for (const providerId of ["claude", "grok"] as const) {
+    const p = startPicker(providerId, grokModels);
+    try {
+      await p.render("one");
+      await p.advance(30_000);
+      p.screen.mockClear();
+      await p.advance(60_000);
+      expect(p.screen).not.toHaveBeenCalled();
+    } finally { await p.stop(); }
   }
 });

@@ -31,7 +31,8 @@ export type ModelListResult = { ok: true; catalog: ModelCatalog } | { ok: false;
 
 // CLI 返回的标识还会用于终端输入，只接受单个安全参数。
 export const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,127}$/;
-const ORDER = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "persistent", "max", "ultra"];
+// 终端状态栏也按这份档位区分型号名和强度，引擎新增档位时在这里补上。
+export const EFFORT_ORDER = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "persistent", "max", "ultra"];
 
 /** Claude 的同一型号在目录与会话里可能带有不同的上下文长度后缀。 */
 export function claudeModelId(value: unknown): string | undefined {
@@ -44,8 +45,8 @@ export function claudeModelId(value: unknown): string | undefined {
 function levels(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
   const ids = raw.map(v => typeof v === "string" ? v : v?.reasoningEffort ?? v?.effort ?? v?.id);
-  const extra = ids.filter(id => typeof id === "string" && /^[a-z]{1,20}$/.test(id) && !ORDER.includes(id));
-  return [...ORDER.filter(level => ids.includes(level)), ...new Set(extra)];
+  const extra = ids.filter(id => typeof id === "string" && /^[a-z]{1,20}$/.test(id) && !EFFORT_ORDER.includes(id));
+  return [...EFFORT_ORDER.filter(level => ids.includes(level)), ...new Set(extra)];
 }
 
 /** 各引擎的模型目录统一为可展示的数据，不向渲染进程传递原始初始化响应。 */
@@ -58,7 +59,7 @@ export function parseCatalog(provider: BuiltInAgentProviderId, raw: any, bundled
       if (!MODEL_ID.test(slug) || !label || label.length > 128) continue;
       const split = slug.lastIndexOf("-");
       const suffix = slug.slice(split + 1);
-      const level = split > 0 && ORDER.includes(suffix) ? suffix : undefined;
+      const level = split > 0 && EFFORT_ORDER.includes(suffix) ? suffix : undefined;
       const id = level ? slug.slice(0, split) : slug;
       const model: AgentModel = models.get(id) ?? { id, name: level ? label.replace(/\s*\([^()]+\)$/, "") : label, efforts: [] };
       if (level) {
