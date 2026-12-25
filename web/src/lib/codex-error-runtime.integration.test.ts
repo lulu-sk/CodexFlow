@@ -992,6 +992,40 @@ describe("同一终端切换会话的主进程和页面联动", () => {
     }
     expect(bindings).toEqual(["first", "second"]);
   });
+
+  it("Claude 工作中收到补充后，页面跟随主进程换轮并只完成一次", async () => {
+    const ctx = createRuntime("claude");
+    delete ctx.timers.current.tab;
+    const ledger = new SessionOwnership((_owner, message) => ctx.runtime.handleExternalAgentCompletion(message));
+    const cwd = "/workspace/work";
+    ledger.open("pty", "tab", "claude", [cwd], 1);
+    const turn = vi.fn(async (id: string, action: string, at: number, value?: string, name?: string) =>
+      ledger.action(1, id, action, at, value, name));
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    const event = { tabId: "tab", providerId: "claude", cwd, threadId: "work-session" };
+    const submittedAt = Date.now();
+    ctx.runtime.prepareClaudeTurn("tab", "原任务", submittedAt);
+    ctx.setProgramStatus("working");
+    ctx.runtime.processClaudePtyActivity("pty", "开始");
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(300);
+    ledger.notify({ ...event, notificationKind: "started", timestamp: new Date().toISOString() });
+    expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt: submittedAt });
+    await vi.advanceTimersByTimeAsync(5000);
+    const addedAt = Date.now();
+    ledger.notify({ ...event, notificationKind: "started", timestamp: new Date().toISOString() });
+    expect(ctx.timers.current.tab).toMatchObject({ status: "working", startedAt: addedAt });
+    await vi.advanceTimersByTimeAsync(1000);
+    ledger.notify({ ...event, timestamp: new Date().toISOString(), preview: "按补充完成" });
+    ctx.setProgramStatus("done", "按补充完成");
+    ctx.runtime.processClaudePtyActivity("pty", "完成");
+    await vi.advanceTimersByTimeAsync(2500);
+    ctx.runtime.checkClaudeTurnState();
+    await vi.advanceTimersByTimeAsync(3000);
+    expect(turn.mock.calls.filter(([, action]) => action === "finish").map(([, , at]) => at)).toEqual([addedAt]);
+    expect(ledger.tasks()[0].running).toBe(false);
+    expect(ctx.notify).toHaveBeenCalledOnce();
+  });
 });
 
 describe("Claude 完成与 goal 续跑实际调用链", () => {

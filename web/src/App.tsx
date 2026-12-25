@@ -9811,7 +9811,9 @@ export default function CodexFlowManagerUI() {
       const timer = agentTurnTimerByTabRef.current[tabId];
       if (!payload.restore && payload.startedAt && timer && !timer.manual && timer.startedAt > payload.startedAt) return;
       // Claude 的提交钩子比拦截决定更早，只有随后本终端的工作状态才可启动计时。
-      if (providerId === "claude" && payload.notificationKind === "started") {
+      // 任务中补充时主进程已换到新轮，页面不跟上就无法结算，会一直显示进行中。
+      const replaced = timer?.status === "working" && !timer.manual && (payload.startedAt ?? 0) > timer.startedAt;
+      if (providerId === "claude" && payload.notificationKind === "started" && !replaced) {
         const at = Date.parse(payload.timestamp || "");
         // 本地命令可能没有回复。与主进程接收待确认输入的窗口一致，保留同一轮较早的回车时间。
         const submittedAt = claudeTurnProbeByTabRef.current[tabId]?.submittedAt;
