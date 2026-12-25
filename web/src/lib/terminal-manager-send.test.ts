@@ -702,6 +702,25 @@ describe("TerminalManager（长文本发送策略）", () => {
     tm.disposeAll(false);
   });
 
+  it.each([
+    ["codex", true, "看 @docs/a.md", " "], ["codex", true, "第一行\n用 $skill", " "], ["codex", true, "看@docs", ""],
+    ["codex", false, "看 @docs/a.md", ""], ["claude", true, "看 @docs/a.md", ""],
+  ] as const)("%s 发送（提交 %s）%j 时末尾补 %j，避免回车被选择菜单吃掉", async (providerId, submit, text, tail) => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValue({ ...createAdapterStub(), readCursorTextSnapshot: undefined });
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    tm.setPty("tab", "tty");
+    const sending = tm[submit ? "sendTextAndEnter" : "sendText"]("tab", text, { providerId, terminalMode: "pwsh" }).catch(() => {});
+    await vi.advanceTimersByTimeAsync(10);
+    const pasted = host.write.mock.calls[0][1];
+    expect(pasted).toBe(BRACKETED_PASTE_START + (providerId === "codex" ? text.replace("\n", "\x1b\r") : text) + tail + BRACKETED_PASTE_END);
+    await vi.advanceTimersByTimeAsync(20000);
+    await sending;
+    tm.disposeAll(false);
+  });
+
   it("助手领取前中断，退出后也只在空闲空框粘贴下一条，不能复用快捷键", async () => {
     const host = createHostPtyStub();
     const adapter: any = createAdapterStub();
