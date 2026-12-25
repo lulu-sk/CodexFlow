@@ -76,6 +76,19 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
 
+  it("窗口不可见、没有绘制帧时，大块输出仍会及时解析并应答询问，恢复后不重复写入", async () => {
+    let frame: FrameRequestCallback = () => {};
+    vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => { frame = callback; return 1; });
+    adapter.write("x".repeat(300) + "\x1b[6n");
+    adapter.write("end");
+    expect(adapter.hasPendingWriteWork?.()).toBe(true);
+    await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false), 500);
+    frame(0);
+    const buffer = term.buffer.active;
+    expect(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true)).toMatch(/xend$/);
+    expect(outbound).toHaveLength(1);
+  });
+
   it("等候发送时主动解析待写输出，保持分块顺序且不产生按键", async () => {
     adapter.write("x".repeat(5000));
     adapter.write("end");

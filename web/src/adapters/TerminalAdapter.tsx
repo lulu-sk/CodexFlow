@@ -384,6 +384,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   let replayAtHead = false;
   let handoffModes: CodexReplayModes | undefined;
   let pendingWriteScheduled: number | null = null;
+  let pendingWriteTimer: number | undefined;
   let pendingWriteFlushSeq = 0;
   let pendingWriteDoneSeq = 0;
   let termWriteInFlight = 0;
@@ -484,11 +485,18 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     return found;
   }
 
+  /** 撤销已排队的写入，绘制帧和兜底定时器只会有一个生效。 */
+  function cancelScheduledWrite(): void {
+    if (pendingWriteScheduled !== null) window.cancelAnimationFrame(pendingWriteScheduled);
+    window.clearTimeout(pendingWriteTimer);
+    pendingWriteScheduled = null;
+  }
+
   /**
    * 中文说明：将待写入数据分帧写入 xterm，避免一次性写入过大导致长帧/白屏。
    */
   const flushPendingWrites = () => {
-    pendingWriteScheduled = null;
+    cancelScheduledWrite();
     if (!term) return;
     if (pendingWriteChars <= 0 || pendingWriteChunks.length === 0) return;
     // 等待上一批由 xterm 完成解析和绘制，避免外层分帧后又在 xterm 内部形成无界积压。
@@ -592,7 +600,11 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       flushPendingWrites();
       return;
     }
-    try { pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites); } catch {}
+    try {
+      pendingWriteScheduled = window.requestAnimationFrame(flushPendingWrites);
+      // 窗口不可见时几乎不画帧，到时直接写入。否则发送会读到旧画面，引擎启动时的询问也得不到及时应答。
+      pendingWriteTimer = window.setTimeout(flushPendingWrites, 100);
+    } catch {}
   }
 
   /**
@@ -3627,10 +3639,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         };
         const timer = window.setTimeout(() => done(false), timeoutMs);
         drainListeners.add(done);
-        if (pendingWriteScheduled !== null) {
-          window.cancelAnimationFrame(pendingWriteScheduled);
-          flushPendingWrites();
-        }
+        if (pendingWriteScheduled !== null) flushPendingWrites();
       });
     },
     hasPendingWriteWork: () => {
@@ -3751,7 +3760,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       try { dlog('[adapter] dispose'); if (container) container.style.height = ""; } catch {}
       cancelViewportBottomFollow("dispose");
       // 先取消 pending write，避免在 dispose 后的下一帧仍尝试写入（导致异常或泄漏）。
-      try { if (pendingWriteScheduled !== null) cancelAnimationFrame(pendingWriteScheduled); } catch {}
+      try { cancelScheduledWrite(); } catch {}
       try { if (viewportReconcileRaf !== null) cancelAnimationFrame(viewportReconcileRaf); } catch {}
       try { if (deferredResizeNotifyRaf !== null) cancelAnimationFrame(deferredResizeNotifyRaf); } catch {}
       pendingWriteScheduled = null;
