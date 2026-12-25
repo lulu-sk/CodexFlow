@@ -178,6 +178,11 @@ describe("findBestHistorySessionForTab", () => {
     expect(findBestHistorySessionForTab([{ ...session, codexRelationship: { kind: "subagent" } }], context)).toBeNull();
   });
 
+  it("标签恢复子会话后仍能找到自己绑定的历史", () => {
+    const child = createSession({ id: "child", codexRelationship: { kind: "subagent" } });
+    expect(findBestHistorySessionForTab([child], { providerId: "codex", currentSessionId: "child", tabCreatedAt: BASE_TIME })).toBe(child);
+  });
+
   it("已结束且时间不重叠的未绑定标签不会挡住后续会话", () => {
     const session = createSession({ rawDate: new Date(BASE_TIME + 15_000).toISOString() });
     const context = { providerId: "codex", tabCreatedAt: BASE_TIME, activeTurnStartedAt: BASE_TIME };
