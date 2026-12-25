@@ -15,9 +15,16 @@ export type DraftContext = {
   subscribe: (callback: (data: string, snapshot?: boolean) => void) => () => void;
 };
 
+/** Codex 光标停在末尾的 @路径 或 $技能 时会弹出选择菜单，回车会改写正文而不提交。 */
+export const CODEX_MENU_TAIL = /(?:^|\s)[@$]\S*$/;
+
 /** 仅纯文本可以走助手，命令和附件继续使用原生路径。 */
 export function wantsEditor(provider: string | null | undefined, text: string, attachments: boolean): provider is EditorProvider {
   if (!isBuiltInAgentProviderId(provider) || attachments || !text.trim() || /^\s*[/!]/.test(text)) return false;
+  if (provider === "codex" || provider === "claude") {
+    // 助手填入后菜单会挡住回读并吃掉回车。Claude 粘贴不弹菜单，Codex 粘贴可以补空格关闭，所以改走粘贴。
+    if ((provider === "codex" ? CODEX_MENU_TAIL : /(?:^|\s)@\S*$/).test(text.trimEnd())) return false;
+  }
   return provider === "gemini" || (provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(text))
     || text.length >= 1000;
 }

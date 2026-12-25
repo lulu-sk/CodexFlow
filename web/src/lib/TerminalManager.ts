@@ -11,7 +11,7 @@ import {
 } from '@/adapters/TerminalAdapter';
 import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./providers/ids";
 import { agentPromptReady, isLegacyGeminiPrompt } from "./providers/model-terminal";
-import { fillPrompt, planWindowsDraft, wantsEditor } from "./prompt-editor";
+import { CODEX_MENU_TAIL, fillPrompt, planWindowsDraft, wantsEditor } from "./prompt-editor";
 import { readClaudeTurnPhase } from "./claude-turn-state";
 import { isWindowsLikeTerminal, type TerminalMode } from '@/lib/shell';
 import type { TerminalProgramStatus } from '@/lib/terminal-program-status';
@@ -2475,7 +2475,9 @@ export default class TerminalManager {
 
   /** 所有入口共用终端占用、输入抢占和唯一的正文提交点。 */
   private async sendTerminalText(tabId: string, raw: string, submit: boolean, options?: TerminalSendOptions): Promise<boolean> {
-    const text = submit ? stripTrailingNewlines(raw) : raw;
+    let text = submit ? stripTrailingNewlines(raw) : raw;
+    // 补一个空格关闭 Codex 的选择菜单，它提交时会去掉末尾空白，正文不变。
+    if (submit && isCodexProvider(options?.providerId) && CODEX_MENU_TAIL.test(text)) text += " ";
     const ptyId = this.getPtyId(tabId);
     if (!ptyId || this.sending.has(ptyId)) return false;
     const adapter = this.adapters[tabId];

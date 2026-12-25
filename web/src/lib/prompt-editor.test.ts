@@ -19,6 +19,14 @@ describe("原生草稿编辑器", () => {
     expect(compareDraft("codex", text, text.slice(0, middle) + "?" + text.slice(middle + 1), true).ok).toBe(false);
   });
 
+  it.each(["codex", "claude"] as const)("%s 以引用结尾的长文改走粘贴", provider => {
+    // 末尾的引用会打开选择菜单，挡住助手回读或吃掉回车。
+    for (const tail of ["\n参考 @docs/a.md", "\n@", ...(provider === "codex" ? ["\n$skill "] : [])])
+      expect(wantsEditor(provider, "长".repeat(1000) + tail, false)).toBe(false);
+    expect(wantsEditor(provider, "长".repeat(1000) + "\n看@docs 或 @docs 目录", false)).toBe(true);
+    if (provider === "claude") expect(wantsEditor(provider, "长".repeat(1000) + "\n$skill", false)).toBe(true);
+  });
+
   it("仅 Codex 导入允许移除末尾空白", () => {
     const input = "  前  \n\n后\t ";
     expect(compareDraft("codex", input, input.trimEnd(), true).match).toBe("formatted");
