@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { MODEL_ID as validId, type AgentModel, type CodexSpeed } from "../../../../electron/providers/modelCatalog";
+import { EFFORT_ORDER, MODEL_ID as validId, type AgentModel, type CodexSpeed } from "../../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
 import type { BuiltInAgentProviderId } from "./ids";
 import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
@@ -70,12 +70,18 @@ export function modelCommand(provider: BuiltInAgentProviderId, choice: ModelChoi
 
 /** 只读 Codex 尾部的模型行，忽略命令回显和历史消息。 */
 export function readCodexStatus(screen: string): ModelStatus | undefined {
-  const tail = screen.trimEnd().split("\n").slice(-5).reverse().join("\n");
-  const match = /^[ \t]*(gpt-[\w.-]+)[ \t]+([a-z]+)(?:[ \t]+(fast|ultrafast))?[ \t]+[·│]/im.exec(tail);
-  // 启动时短暂出现的 default 尚未解析成真实档位，继续等待后续状态栏。
-  if (!match || match[2].toLowerCase() === "default") return;
-  const tier = match[3]?.toLowerCase();
-  return { id: match[1].toLowerCase(), effort: match[2].toLowerCase(), speed: tier === "fast" || tier === "ultrafast" ? tier : "standard" };
+  // 先认最新的型号行再校验。它还是 default 或没有档位时继续等，不能向上取旧值。
+  const row = screen.trimEnd().split("\n").slice(-5).reverse().find(line => /^[ \t]*gpt-[\w.-]+(?:\s|$)/i.test(line));
+  const end = row?.search(/[ \t][·│]/) ?? -1;
+  if (!row || end < 0) return;
+  const words = row.slice(0, end).trim().split(/[ \t]+/);
+  const tier = words.at(-1)!.toLowerCase();
+  const speed = tier === "fast" || tier === "ultrafast" ? tier : "standard";
+  if (speed !== "standard") words.pop();
+  const effort = words.pop()?.toLowerCase();
+  // 新版把型号里的连字符显示成空格，后续各段以大写或数字开头，据此排除正文。
+  if (!effort || !EFFORT_ORDER.includes(effort) || !words.length || words.slice(1).some(word => !/^[A-Z\d][\w.-]*$/.test(word))) return;
+  return { id: words.join("-").toLowerCase(), effort, speed };
 }
 
 /** 企业目录把档位写在固定型号名里，只有带变体的目录才能把档位单独切换。 */

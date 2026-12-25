@@ -37,6 +37,9 @@ type Props = ModelListRequest & {
   screen: () => string;
 };
 
+// Grok 启动时会先显示上次的型号，实测最长约 3 秒。满载时可能更久，误认后可手动刷新。
+const GROK_SETTLE_MS = 4000;
+
 /** 缩短引擎已经展示的品牌前缀，保留实际模型编号用于提交。 */
 export function modelLabel(model: AgentModel | string) {
   // Grok 允许任意自定义名称，优先展示目标编号，原名称仍用于匹配终端回显。
@@ -95,6 +98,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const [queue, setQueue] = useState(restored?.queued);
   const queued = queue?.choice;
   const [preview, setPreview] = useState<string>();
+  const [probe, setProbe] = useState(0);
   const latestScreen = useRef(screen);
   latestScreen.current = screen;
   const resumedClaude = providerId === "claude" && !!resumed;
@@ -124,15 +128,36 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   // 启动时只读已渲染的几行状态栏，不另起引擎进程。
   useEffect(() => {
     if (!catalog || pending) return;
+    const known = catalog.models.find(m => m.id === current?.id);
     // 只缺档位时允许补全同一模型，不能因重排把已确认的模型换掉。
-    const missingEffort = current && !current.effort && catalog.models.some(m => m.id === current.id && m.efforts.length);
-    if (current && current !== initial && !missingEffort) return;
-    const delays = [200, 1200, 2300, 3300, 4500, 6500, 10000, 16000, 25000];
+    const missingEffort = current && !current.effort && !!known?.efforts.length;
+    // Grok 的启动选择能在目录验证就直接采用。型号或档位已失效时引擎会改用别的，须按画面纠正。
+    const settled = providerId !== "grok" ? current !== initial
+      : !!current && !!known && canRestoreModel(providerId, known, current) && (current !== initial || !catalog.stale);
+    if (current && settled && !missingEffort) return;
+    // 满载时 Codex 的状态栏可能二十多秒后才出现，仍无结果时再补查两次。
+    const delays = [200, 1200, 2300, 3300, 4500, 6500, 10000, 16000, 25000, ...(providerId === "codex" ? [40000, 60000] : [])];
     let cancelled = false;
-    const timers = delays.map((delay, i) => setTimeout(async () => {
+    let seen: ModelStatus | undefined;
+    let seenAt = 0;
+    /** 读取一次当前型号，确认后停止其余探测。 */
+    const check = async (i: number) => {
       const receipt = !current && hasSessionFile && !resumedClaude ? await readReceipt() : undefined;
       if (cancelled) return;
-      const status = readStatus(catalog.models, current, receipt);
+      let status = readStatus(catalog.models, current, receipt);
+      if (providerId === "grok" && !(receipt && status)) {
+        // 摘要缺失或对不上目录时改看状态栏。连续几次读到的都一致，且首尾隔得够久才采用，空屏重新计时。
+        status = readStatus(catalog.models, current);
+        if (!sameChoice(seen, status)) {
+          seen = status;
+          seenAt = Date.now();
+        }
+        if (status && Date.now() - seenAt < GROK_SETTLE_MS) {
+          // 最后一次探测才读到结果时只追加一次复核，略微延后以免计时器提前触发。
+          if (i === delays.length - 1) timers.push(setTimeout(() => void check(i + 1), GROK_SETTLE_MS + 100));
+          status = undefined;
+        }
+      }
       if (status || i === 5) setWaitingForStatus(false);
       if (missingEffort && (!status?.effort || status.id !== current.id)) return;
       if (status) {
@@ -143,9 +168,10 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
         if (!missingEffort) showList(open);
         timers.forEach(clearTimeout);
       }
-    }, delay));
+    };
+    const timers = delays.map((delay, i) => setTimeout(() => void check(i), delay));
     return () => { cancelled = true; timers.forEach(clearTimeout); };
-  }, [providerId, catalog, current, initial, pending]);
+  }, [providerId, catalog, current, initial, pending, probe]);
   useEffect(() => {
     if (!message || !catalog) return;
     const timer = setTimeout(() => setMessage(""), 2600);
@@ -210,7 +236,10 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       // 自动更新目录不重判会话，手动刷新时才允许从终端重新同步。
       const receipt = hasSessionFile && (refresh || !current) ? await readReceipt() : undefined;
       if (!valid()) return;
-      const status = refresh || !current ? readStatus(next.models, current, receipt) : undefined;
+      let status = refresh || !current ? readStatus(next.models, current, receipt) : undefined;
+      // Grok 摘要对不上目录时，手动刷新可看状态栏纠正。启动中的画面留给探测等它稳定。
+      if (providerId === "grok" && !(receipt && status))
+        status = refresh && current ? readStatus(next.models, current) : undefined;
       if (status) setCurrent(status);
       setCatalog(next);
       showList(refresh || (!catalog && providerId === "antigravity" && !!panel.current?.matches(":popover-open")));
@@ -233,7 +262,10 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     setPreview(undefined);
     if (pending || queued || !catalog) return;
     // 慢启动或等待信任确认可能超过探测窗口。打开时仅补缺失的同模型档位。
-    const status = !current || (!current.effort && active?.efforts.length) ? readStatus(models, current) : undefined;
+    const missing = !current || (!current.effort && !!active?.efforts.length);
+    // Grok 的画面要稳定后才能采用，重新走一轮启动探测。
+    if (missing && providerId === "grok") setProbe(n => n + 1);
+    const status = missing && providerId !== "grok" ? readStatus(models, current) : undefined;
     const value = !current ? status : status?.id === current.id && status.effort ? { ...current, effort: status.effort } : current;
     if (value && value !== current) setCurrent(value);
     showList(false);

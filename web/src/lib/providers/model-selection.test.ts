@@ -273,6 +273,21 @@ it("Grok 切回标签后光标留在页脚，只能提交完整单行框里回�
   } finally { vi.useRealTimers(); }
 });
 
+it.each([
+  ["GPT-6.3 Astra xhigh · demo", "gpt-6.3-astra", "xhigh", "standard"],
+  ["GPT-6.3 Astra High Fast │ demo", "gpt-6.3-astra", "high", "fast"],
+  ["GPT-6.3-Astra off · demo", "gpt-6.3-astra", "off", "standard"],
+  ["GPT-6.2 Sol low · demo\nGPT-6.3 Astra ultra ultrafast · demo\n  ? for shortcuts", "gpt-6.3-astra", "ultra", "ultrafast"],
+])("Codex 型号带空格或连字符都按目录编号识别：%s", (screen, id, effort, speed) => {
+  expect(readCodexStatus(screen)).toEqual({ id, effort, speed });
+});
+
+it.each(["GPT-6.3 Astra default · demo", "GPT-6.3-Astra default · demo", "GPT-6.3 Astra · demo", "GPT-6.3 Astra fast · demo",
+  "GPT-6.3 Astra", "GPT-6.3 Astra high", "GPT-6.3 Astra highs", "GPT-6.3 Astra is high · demo", "gpt-6.3-astra scores very high · demo"])("Codex 最新型号行还不完整时不向上取旧值：%s", row => {
+  expect(readCodexStatus(row)).toBeUndefined();
+  expect(readCodexStatus("GPT-6.2 Sol low · demo\n" + row)).toBeUndefined();
+});
+
 it("Codex 后台重绘后光标留在标题下方，只提交重新回显的完整命令", async () => {
   vi.useFakeTimers();
   try {
@@ -283,7 +298,7 @@ it("Codex 后台重绘后光标留在标题下方，只提交重新回显的完�
       const read = () => {
         const input = mode === "draft" ? "draft" : keys.length === 1 ? command : "Ask Codex to do anything";
         const rule = mode === "background" ? "" : "──────";
-        const lines = [rule, "› " + input, rule, "GPT-test high · demo", "? for shortcuts",
+        const lines = [rule, "› " + input, rule, mode === "background" ? "GPT-6.3 Astra high · demo" : "GPT-test high · demo", "? for shortcuts",
           mode === "stale" ? "other output" : ">_ OpenAI Codex (v1)", mode === "approval" ? "Allow once" : "project",
           "• Model changed to gpt-test high for this session only", "", ""];
         return { lines, startAbsY: 0, cursorAbsY: lines.length - 1 };
