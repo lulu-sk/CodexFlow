@@ -219,6 +219,62 @@ describe("parseClaudeSessionFile（本地命令 transcript 分类）", () => {
     expect(allItems.some((it) => it.type === "input_text" && String(it.text).includes("Caveat:"))).toBe(false);
   });
 
+  it("真人技能命令在正文里完整还原一次，参数中的同形标签和多行原样保留", async () => {
+    const args = "第一行\n<command-name>/model</command-name>\n<system-reminder>引用</system-reminder>\n末行";
+    const command = {
+      type: "user", cwd: CLAUDE_TEST_CWD, uuid: "cmd", promptId: "turn", sessionId: "session", origin: { kind: "human" },
+      message: { role: "user", content: `<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>${args}</command-args>` },
+    };
+    const skill = { type: "user", cwd: CLAUDE_TEST_CWD, parentUuid: "cmd", promptId: "turn", sessionId: "session", isMeta: true, turnCompanion: true, rowSource: "local",
+      message: { role: "user", content: [{ type: "text", text: "技能说明" }] } };
+    const fp = await writeTempJsonl([command, skill], "session.jsonl");
+    const details = await parseClaudeSessionFile(fp, await fs.promises.stat(fp));
+    expect(details.preview).toBe("/sample 第一行");
+    expect(details.messages.filter((message) => message.role === "user")).toEqual([
+      { role: "user", turnId: "turn", content: [{ type: "input_text", text: "/sample " + args }] },
+    ]);
+    expect(details.messages.filter((message) => message.role === "system").map((message) => message.content[0].type)).toEqual(["system_context"]);
+  });
+
+  it("插件触发的多行命令整段归为本地命令，不进预览和用户输入，手写的同形内容不受影响", async () => {
+    const text = "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>第一行\n第二行\n末行</command-args>";
+    const plugin = { type: "user", cwd: CLAUDE_TEST_CWD, origin: { kind: "plugin" }, turnOrigin: "system", message: { role: "user", content: text } };
+    const answer = { type: "assistant", message: { role: "assistant", content: "完成" } };
+    /** 返回预览及各条消息的类型与正文。 */
+    const read = async (record: unknown) => {
+      const fp = await writeTempJsonl([record, answer], "session.jsonl");
+      const details = await parseClaudeSessionFile(fp, await fs.promises.stat(fp));
+      return { preview: details.preview, items: details.messages.map((message) => [message.role, message.content[0].type, message.content[0].text]) };
+    };
+    const reply = ["assistant", "output_text", "完成"];
+    for (const record of [plugin, { ...plugin, rowSource: "local" }, { ...plugin, message: { content: text } }])
+      expect(await read(record)).toEqual({ preview: undefined, items: [["system", "local_command", text], reply] });
+    // 标签不完整或标明手写时，仍按原规则保留后续行。
+    for (const record of [{ ...plugin, message: { role: "user", content: text + "\n补充" } }, { ...plugin, origin: { kind: "human" }, promptSource: "typed" }])
+      expect((await read(record)).preview).toBe("第二行");
+  });
+
+  it("原始日志自带的 skillInput 不可信，格式不符或来源冲突时按普通记录处理", async () => {
+    const text = "/sample <system-reminder>引用</system-reminder>";
+    const base = { type: "user", cwd: CLAUDE_TEST_CWD, uuid: "u", skillInput: true, message: { role: "user", content: text } };
+    const answer = { type: "assistant", message: { role: "assistant", content: "完成" } };
+    /** 返回解析后的预览与各条消息类型。 */
+    const read = async (record: unknown) => {
+      const fp = await writeTempJsonl([record, answer], "session.jsonl");
+      const details = await parseClaudeSessionFile(fp, await fs.promises.stat(fp));
+      return { preview: details.preview, types: details.messages.map((message) => message.content[0].type) };
+    };
+    expect(await read({ ...base, message: { role: "user", content: [{ type: "text", text: "数组正文" }] } })).toEqual({ preview: "数组正文", types: ["input_text", "output_text"] });
+    expect(await read({ ...base, message: undefined, content: "旧结构正文" })).toEqual({ preview: "旧结构正文", types: ["input_text", "output_text"] });
+    for (const record of [
+      { ...base, isMeta: true }, { ...base, promptSource: "system" },
+      { ...base, message: { ...base.message, isMeta: true } }, { ...base, message: { ...base.message, promptSource: "system" } },
+    ]) expect(await read(record)).toEqual({ preview: undefined, types: ["system_context", "output_text"] });
+    // 非布尔标记和非命令正文仍走原来的标签拆分。
+    for (const record of [{ ...base, skillInput: "true" }, { ...base, message: { role: "user", content: text.replace("/sample ", "") } }])
+      expect((await read(record)).preview).not.toBe(text);
+  });
+
   it("summaryOnly 模式下同样应跳过 transcript，并提取后续真实 prompt 作为 preview", async () => {
     const cwd = CLAUDE_TEST_CWD;
     const sessionId = "d9b2555d-bf6e-4a26-b78c-a30174e454c1";

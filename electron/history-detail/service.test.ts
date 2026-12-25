@@ -71,6 +71,13 @@ it("两种格式的近期预览只返回有限的用户和助理文字", async (
   expect(recent).toHaveLength(2);
   expect(recent[0].message.content).toEqual([{ type: "output_text", text: "长".repeat(23998) }]);
   expect(recent[1].message).toEqual({ role: "user", content: [{ type: "input_text", text: "补充" }] });
+  await fs.writeFile(source, [
+    { type: "user", uuid: "cmd", promptId: "turn", origin: { kind: "human" }, message: { role: "user", content: "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>参数</command-args>" } },
+    { type: "user", parentUuid: "cmd", promptId: "turn", isMeta: true, turnCompanion: true, rowSource: "local", message: { role: "user", content: [{ type: "text", text: "技能说明" }] } },
+    { type: "user", origin: { kind: "plugin" }, message: { role: "user", content: "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>插件首行\n插件末行</command-args>" } },
+    { type: "assistant", message: { role: "assistant", content: "完成" } },
+  ].map((row) => JSON.stringify(row)).join("\n"));
+  expect((await readHistoryDetailPreview(source, "claude")).map((view) => view.message.content[0].text)).toEqual(["/sample 参数", "完成"]);
 });
 
 it("近期预览按提交轮次标记输入，不沿用已完成或已中断的编号", async () => {

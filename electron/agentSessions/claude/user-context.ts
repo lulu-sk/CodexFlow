@@ -3,19 +3,42 @@
 
 import type { MessageContent } from "../../history";
 
+/** 只还原命令名一致的完整标签，多行参数原样保留。 */
+function skillCommandText(body: unknown): string | undefined {
+  if (typeof body !== "string") return;
+  const match = /^<command-message>([^<>\s]+)<\/command-message>\r?\n<command-name>\/\1<\/command-name>(?:\r?\n<command-args>([\s\S]*)<\/command-args>)?$/.exec(body);
+  if (match) return "/" + match[1] + (match[2] ? " " + match[2] : "");
+}
+
+/** 命令记录本身不带这些标记，记录或消息任一层出现都说明另有来源。 */
+function hasOtherSource({ isMeta, isCompactSummary, promptSource, message }: any): boolean {
+  return !!(isMeta || isCompactSummary || promptSource || message?.isMeta || message?.isCompactSummary || message?.promptSource);
+}
+
+/** 旧版真人命令标 rowSource，新版只标 origin。来源不明或互相矛盾时不算用户输入。 */
+function isUserCommand(record: any): boolean {
+  const { type, isSidechain, sourceToolUseID, rowSource, origin, turnOrigin } = record;
+  if (type !== "user" || isSidechain || sourceToolUseID || hasOtherSource(record)
+    || (origin && origin.kind !== "human") || (turnOrigin && turnOrigin !== "human")) return false;
+  return rowSource === "local" || (rowSource === undefined && !!origin);
+}
+
+/** 确认已还原的技能命令。原始日志可能自带同名标记，因此同时核对来源和正文。 */
+export function isClaudeSkillInput(record: any): boolean {
+  const content = record.message?.content;
+  return record.skillInput === true && record.type === "user" && (record.message?.role ?? "user") === "user" && !hasOtherSource(record)
+    && typeof content === "string" && /^\/[^<>\s]+(?:\s|$)/.test(content);
+}
+
 /** 只在 Claude 的本地命令和技能说明明确配对时还原原文，手写同形标签不做转换。 */
 export function claudeSkillInput(command: any, companion: any) {
   if (companion?.type !== "user" || !companion.sessionId || companion.isSidechain || companion.isMeta !== true
     || companion.turnCompanion !== true || companion.rowSource !== "local" || companion.sourceToolUseID) return;
-  if (command?.type !== "user" || command.isSidechain || command.isMeta || command.promptSource || command.sourceToolUseID
-    || command.rowSource !== "local" || command.sessionId !== companion.sessionId
+  if (!command || !isUserCommand(command) || command.sessionId !== companion.sessionId
     || typeof command.uuid !== "string" || !command.uuid || command.uuid !== companion.parentUuid
     || typeof command.promptId !== "string" || !command.promptId || command.promptId !== companion.promptId
     || (command.turnPromptId && command.turnPromptId !== command.promptId)) return;
-  const body = command.message?.content;
-  if (typeof body !== "string") return;
-  const match = /^<command-message>([^<>\s]+)<\/command-message>\r?\n<command-name>\/\1<\/command-name>(?:\r?\n<command-args>([\s\S]*)<\/command-args>)?$/.exec(body);
-  if (match) return "/" + match[1] + (match[2] ? " " + match[2] : "");
+  return skillCommandText(command.message?.content);
 }
 
 type ClaudeUserMetadata = {
@@ -24,9 +47,16 @@ type ClaudeUserMetadata = {
   promptSource?: string;
 };
 
-/** 只认实际投递的用户补充，跳过队列操作和会重复对话的请求快照。 */
+/** 只认实际投递的用户补充和真人技能命令，跳过队列操作和会重复对话的请求快照。 */
 export function normalizeClaudeHistoryRecord(record: any) {
   if (!record || typeof record !== "object" || record.type === "queue-operation" || /^api-request(?:-|$)/i.test(record.type)) return;
+  if (record.rowSource === undefined && isUserCommand(record)) {
+    const content = skillCommandText(record.message?.content);
+    // 标记随详情缓存重放，避免还原后的命令再按标签或文件路径清洗。
+    if (content) return { ...record, skillInput: true, message: { ...record.message, content } };
+  }
+  // 插件触发的命令是自动内容，isMeta 随详情缓存重放，多行参数不会被当成真实输入。
+  if (record.type === "user" && record.origin?.kind === "plugin" && !record.promptSource && skillCommandText(record.message?.content)) return { ...record, isMeta: true };
   if (record.type !== "attachment" || record.attachment?.type !== "queued_command") return record;
   const { commandMode, origin, humanTurn, prompt } = record.attachment;
   if (commandMode !== "prompt" || origin?.kind !== "human" || humanTurn === false) return;
@@ -42,6 +72,7 @@ export function splitClaudeUserContext(text: string, metadata: ClaudeUserMetadat
   if (metadata.isCompactSummary === true
     || /^This session is being continued from a previous conversation that ran out of context\.\s+The summary below covers the earlier portion of the conversation\.\s+Summary:/i.test(rest))
     return [{ type: "context_summary", text: rest }];
+  if (metadata.isMeta === true && skillCommandText(rest)) return [{ type: "local_command", text: rest }];
 
   const content: MessageContent[] = [];
   const { promptText, transcriptText } = splitClaudeUserTextForLocalCommandTranscript(rest);

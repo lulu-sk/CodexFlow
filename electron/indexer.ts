@@ -868,8 +868,8 @@ export async function observeHistoryFile(
       auxSize,
       // 子目录先建立、meta.json 后落盘时，外层目录时间不变。
       grokChildren: providerId === "grok" ? await readGrokChildren(path.dirname(anchor), path.basename(path.dirname(anchor))) : undefined,
-      // 升级代理关系和交互问答解析，未修改的旧缓存也需重新核对一次。
-      parserRevision: providerId === "gemini" ? 3 : providerId !== "codex" ? 2 : undefined,
+      // 升级代理关系、交互问答和 Claude 技能命令解析，未修改的旧缓存也需重新核对一次。
+      parserRevision: providerId === "gemini" || providerId === "claude" ? 3 : providerId !== "codex" ? 2 : undefined,
     },
     effectiveMtimeMs: Math.max(Number(stat.mtimeMs || 0), auxMtimeMs),
   };

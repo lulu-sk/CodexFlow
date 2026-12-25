@@ -193,6 +193,30 @@ describe("electron/indexer 历史列表有效性", () => {
     expect(historySessionLabel(getIndexedSummaries()[0])).toBe("自动标题");
   });
 
+  it("Claude 旧索引只重读一次，技能会话进入列表，内置命令会话仍隐藏，引擎标题和其他引擎不变", async () => {
+    const command = { type: "user", cwd: "/workspace/project", sessionId: "session", message: { role: "user", content: "" } };
+    const skill = "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>任务</command-args>";
+    const builtin = "<command-name>/model</command-name>\n            <command-message>model</command-message>\n            <command-args></command-args>";
+    const file = path.join(userDataDir, "skill.jsonl");
+    const hidden = path.join(userDataDir, "builtin.jsonl");
+    const grok = path.join(userDataDir, "grok", "summary.json");
+    await fsp.mkdir(path.dirname(grok));
+    await fsp.writeFile(file, JSON.stringify({ ...command, origin: { kind: "human" }, message: { role: "user", content: skill } }) + "\n");
+    await fsp.writeFile(hidden, JSON.stringify({ ...command, rowSource: "local", message: { role: "user", content: builtin } }) + "\n");
+    await fsp.writeFile(grok, JSON.stringify({ info: { id: "grok", cwd: "/workspace/project" } }));
+    expect(await reconcileIndexedHistoryFile(hidden, "claude")).toBe("filtered");
+    for (const [target, provider] of [[file, "claude"], [grok, "grok"]] as const) {
+      expect(await reconcileIndexedHistoryFile(target, provider)).toBe("updated");
+      const entry = (global as any).__indexer.index.files[target.replace(/\\/g, "/").toLowerCase()];
+      entry.sig.parserRevision = 2;
+      Object.assign(entry.summary, { preview: "旧预览", agentTitle: "引擎标题" });
+    }
+    expect(await reconcileIndexedHistoryFile(grok, "grok")).toBe("unchanged");
+    expect(await reconcileIndexedHistoryFile(file, "claude")).toBe("updated");
+    expect(await reconcileIndexedHistoryFile(file, "claude")).toBe("unchanged");
+    expect(getIndexedSummaries().find((item) => item.filePath === file)).toMatchObject({ preview: "/sample 任务", agentTitle: "引擎标题" });
+  });
+
   it.each(["codex", "claude", "gemini", "grok", "antigravity"] as const)("%s 跨目录代理在增量、列表和父会话恢复时跟随父项目", async (provider) => {
     const send = vi.fn();
     await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));

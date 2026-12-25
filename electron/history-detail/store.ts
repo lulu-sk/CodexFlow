@@ -25,7 +25,7 @@ type Database = any;
 type StoredItem = Omit<MessageContent, "text"> & { bodyId: number; textLength: number };
 type StoredMessage = Omit<Message, "content"> & { content: StoredItem[]; stableId: string };
 type LocalImageLocator = { id: string; mime: string; localPath: string; pointer?: string };
-const SCHEMA = { codex: 15, claude: 16 };
+const SCHEMA = { codex: 15, claude: 17 };
 
 /** 正文只通过当前记录的访问器读取，已扫描的正文不常驻解析器状态。 */
 export class HistoryDetailStore {

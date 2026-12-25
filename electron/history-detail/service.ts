@@ -595,7 +595,8 @@ export async function readHistoryDetailPreview(source: string, provider: DetailP
     try {
       const raw = JSON.parse(line.replace(/^\uFEFF/, ""));
       const record = provider === "claude" ? normalizeClaudeHistoryRecord(raw) : raw;
-      if (!record) continue;
+      // 技能说明等自动内容在正式详情中归为系统信息，这里不能当成用户输入。
+      if (!record || (provider === "claude" && record.isMeta === true)) continue;
       const item = provider === "claude" ? record.message : record.type === "response_item" ? record.payload : record;
       // 只使用用户轮次事件，不把模型内部请求编号当成终端提交编号。
       if (provider === "codex") {

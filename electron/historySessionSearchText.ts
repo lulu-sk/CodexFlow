@@ -23,7 +23,7 @@ type SourceVersion = { stat: Stats; signature: string; auxiliarySize: number };
 
 /** 解析规则变化时按来源重建正文，升级前不使用旧版搜索结果。 */
 export function historyBodyFormat(provider: SessionSearchSource["providerId"]): string {
-  if (provider === "claude") return "claude-v2|";
+  if (provider === "claude") return "claude-v3|";
   return provider === "codex" ? "questions-v2|" : "questions-v1|";
 }
 

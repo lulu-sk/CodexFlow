@@ -98,6 +98,46 @@ describe("历史正文索引兼容", () => {
     assert.equal(updated.messages[0].content[0].text, "重新开始");
   });
 
+  it("Claude 技能命令与说明分批写入后重放一致，旧版缓存重新解析", async () => {
+    const raw = "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>首行\n<command-name>/model</command-name></command-args>";
+    const { directory, source, cache } = await fixture([
+      { type: "user", uuid: "cmd", promptId: "turn", sessionId: "session", origin: { kind: "human" }, message: { role: "user", content: raw } },
+    ]);
+    /** 返回标题和可见正文，用于对照首次读取与重放。 */
+    const open = async (dir: string, previous?: string) => {
+      const store = new HistoryDetailStore(dir, source, previous, DETAIL_INDEX_BYTES, "claude");
+      stores.push(store);
+      const snapshot = await store.open();
+      const result = store.query({ filter: snapshot.types, search: "", mode: "message" }, "capability");
+      const messages = store.page(result.queryId, result.views.map((row) => row.originalIndex), "capability").map((row) => row.message);
+      return { store, title: snapshot.title, inputs: result.inputKeys.length, users: messages.filter((m) => m.role === "user").map((m) => m.content[0].text) };
+    };
+    const expected = { title: "/sample 首行", inputs: 1, users: ["/sample 首行\n<command-name>/model</command-name>"] };
+    const first = await open(cache);
+    assert.deepEqual({ ...first, store: undefined }, { ...expected, store: undefined });
+    await fs.appendFile(source, [
+      { type: "user", parentUuid: "cmd", promptId: "turn", sessionId: "session", isMeta: true, turnCompanion: true, rowSource: "local", message: { role: "user", content: [{ type: "text", text: "技能说明" }] } },
+      { type: "user", uuid: "plugin", promptId: "turn", sessionId: "session", origin: { kind: "plugin" }, message: { role: "user", content: raw.replace("首行", "插件首行\n插件末行") } },
+      { type: "assistant", message: { role: "assistant", stop_reason: "end_turn", content: "完成" } },
+    ].map((record) => JSON.stringify(record)).join("\n") + "\n");
+    const next = path.join(directory, "next");
+    // 追加后命令来自缓存重放，与从头读取的结果逐项一致。
+    const replayed = await open(next, cache);
+    const fresh = await open(path.join(directory, "fresh"));
+    assert.deepEqual({ ...replayed, store: undefined }, { ...expected, store: undefined });
+    assert.deepEqual({ ...fresh, store: undefined }, { ...expected, store: undefined });
+    // 插件命令再经一次缓存重放，仍不算用户输入。
+    await fs.appendFile(source, JSON.stringify({ type: "assistant", message: { role: "assistant", content: "继续" } }) + "\n");
+    assert.deepEqual({ ...await open(path.join(directory, "again"), next), store: undefined }, { ...expected, store: undefined });
+    replayed.store.close();
+    const db = new (require("better-sqlite3"))(path.join(next, "index.sqlite"));
+    try {
+      db.exec("UPDATE metadata SET value = replace(value, '\"schema\":17', '\"schema\":16')");
+      db.exec("UPDATE records SET json = replace(json, '/sample', '/stale')");
+    } finally { db.close(); }
+    assert.deepEqual({ ...await open(next), store: undefined }, { ...expected, store: undefined });
+  });
+
   it("Codex 通过调用编号匹配多选答案并隐藏保密回答", async () => {
     const { source, cache } = await fixture([
       { type: "response_item", payload: { type: "function_call", name: "request_user_input", call_id: "a", arguments: '{"questions":[{"question":"多选"}]}' } },
