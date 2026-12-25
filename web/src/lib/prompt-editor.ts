@@ -11,6 +11,10 @@ export type DraftContext = {
   signal: AbortSignal;
   check: () => void;
   panel?: () => string[] | undefined;
+  /** 引擎让出终端期间暂存用户按键，返回的函数负责交还，参数表示引擎能否正常接收。 */
+  hold?: () => (ready: boolean) => void;
+  /** 放行正文前的最后确认，抛错则正文不进入输入框。 */
+  accept?: () => Promise<void>;
   write: (key: string) => void;
   subscribe: (callback: (data: string, snapshot?: boolean) => void) => () => void;
 };
@@ -18,12 +22,14 @@ export type DraftContext = {
 /** Codex 光标停在末尾的 @路径 或 $技能 时会弹出选择菜单，回车会改写正文而不提交。 */
 export const CODEX_MENU_TAIL = /(?:^|\s)[@$]\S*$/;
 
-/** 仅纯文本可以走助手，命令和附件继续使用原生路径。 */
-export function wantsEditor(provider: string | null | undefined, text: string, attachments: boolean): provider is EditorProvider {
+/** 仅纯文本可以走助手，命令和附件继续使用原生路径。自动发送的多行正文不看长度。 */
+export function wantsEditor(provider: string | null | undefined, text: string, attachments: boolean, auto = false): provider is EditorProvider {
   if (!isBuiltInAgentProviderId(provider) || attachments || !text.trim() || /^\s*[/!]/.test(text)) return false;
   if (provider === "codex" || provider === "claude") {
     // 助手填入后菜单会挡住回读并吃掉回车。Claude 粘贴不弹菜单，Codex 粘贴可以补空格关闭，所以改走粘贴。
     if ((provider === "codex" ? CODEX_MENU_TAIL : /(?:^|\s)@\S*$/).test(text.trimEnd())) return false;
+    // Claude 把长粘贴折叠成占位符，界线随终端高度变化。多行一律走助手，不靠画面判断。
+    if (auto && text.trim().includes("\n")) return true;
   }
   return provider === "gemini" || (provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(text))
     || text.length >= 1000;
@@ -124,8 +130,31 @@ async function openGrokPanel(context: DraftContext) {
       if (!matched) throw new TerminalPasteError("editor-timeout");
     } finally { stop(); }
   }
-  context.check();
-  context.write("\r"); // 选择命令，正文仍由发送器在二次核对后统一提交。
+}
+
+/** 从按下快捷键起跟踪引擎让出终端的状态。失败后先等它恢复再交还按键，否则按键会丢失或结束引擎。 */
+function yieldTerminal(context: DraftContext) {
+  const started = Date.now();
+  let restored: ReturnType<typeof restoration> | undefined, back = false, tail = "";
+  const stop = context.subscribe((data, snapshot) => {
+    if (snapshot || !data) return;
+    const live = tail + data, left = live.lastIndexOf("\x1b[?2004l");
+    tail = live.slice(-7);
+    // 只认最后一次让出之后的恢复，按键前积压的旧画面不算。
+    if (left >= 0) {
+      restored = restoration(context.provider);
+      back = false;
+    }
+    back ||= !!restored?.(left >= 0 ? live.slice(left + 8) : data);
+  });
+  const resume = context.hold?.();
+  return {
+    /** 一直没有让出说明引擎没理会快捷键，不必久等。已让出则最多等到助手放弃领取。 */
+    returned: async () => {
+      for await (const _ of modelResponseChecks(20_000)) if (back || Date.now() - started > (restored ? 20_000 : 3000)) break;
+    },
+    end: () => { stop(); resume?.(back || !restored); },
+  };
 }
 
 /** 写入与再次导出使用独立请求。正文提交仍由终端管理器统一执行。 */
@@ -144,23 +173,29 @@ export async function fillPrompt(context: DraftContext, text: string, key: strin
       throw new TerminalPasteError("terminal-changed");
     }
     // 真实按键到达即撤销尚未领取的正文。
-    const cancel = () => draft(id, { op: "cancel", token }).catch(() => {});
+    let yielded: ReturnType<typeof yieldTerminal> | undefined;
+    const cancel = () => draft(id, { op: "cancel", token, keyed: !!yielded }).catch(() => {});
     context.signal.addEventListener("abort", cancel, { once: true });
     try {
       check();
       if (context.panel) await openGrokPanel(context);
-      else context.write(key);
+      check();
+      yielded = yieldTerminal(context);
+      context.write(context.panel ? "\r" : key); // 面板内只是选择命令，正文仍由发送器在二次核对后统一提交。
       const result = await draft(id, { op: "result", token });
       check();
       if (!result.ok) throw new TerminalPasteError(result.error || "different");
       if (result.match === "formatted") match = "formatted";
+      await context.accept?.();
       await waitForFrame(context, token);
       // Claude 再次打开会给正文添加粘贴标签，写盘核对通过后只等恢复。
       if (context.provider === "claude") break;
     } catch (error) {
       if (!context.signal.aborted) await cancel();
+      await yielded?.returned();
       throw error;
     } finally {
+      yielded?.end();
       context.signal.removeEventListener("abort", cancel);
     }
   }

@@ -76,6 +76,17 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
   }
 
+  it("区分用户按键和终端自动应答，只收用户输入的订阅不含应答", async () => {
+    const all = vi.fn(), userOnly = vi.fn();
+    adapter.onData(all);
+    adapter.onData(userOnly, true);
+    pressKey("Enter", 13);
+    await renderTerminal("\x1b[6n");
+    pressKey("Enter", 13);
+    expect(all.mock.calls).toEqual([["\r", true], ["\x1b[1;1R", false], ["\r", true]]);
+    expect(userOnly.mock.calls).toEqual([["\r", true], ["\r", true]]);
+  });
+
   it("窗口不可见、没有绘制帧时，大块输出仍会及时解析并应答询问，恢复后不重复写入", async () => {
     let frame: FrameRequestCallback = () => {};
     vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => { frame = callback; return 1; });

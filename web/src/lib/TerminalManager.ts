@@ -66,6 +66,8 @@ type GeminiExternalEditorTransport = {
 
 type TerminalSendOptions = {
   onSubmitted?: (at: number) => void;
+  /** 联动请求是否仍然有效，放行正文和提交前各确认一次。 */
+  authorized?: () => Promise<boolean>;
   scheduled?: boolean;
   valid?: () => boolean;
   providerId?: string | null;
@@ -292,6 +294,8 @@ export default class TerminalManager {
     }
   }
   private sendTraceSeq = 0;
+  /** 助手占用终端期间暂存用户按键，引擎恢复后按原顺序交还。 */
+  private heldInput = new Map<string, string[]>();
   private editorRecovery = new Map<string, { pending: boolean; pasteScope?: string }>();
   private sending = new Map<string, () => void>();
   private codexLimits = new Map<string, Promise<number | undefined>>();
@@ -584,6 +588,13 @@ export default class TerminalManager {
   hasPendingTerminalOutput(tabId: string): boolean {
     const id = String(tabId || "").trim();
     return !!id && this.adapterHasPendingWriteWork(id);
+  }
+
+  /** 取消后助手可能还在等引擎来领取，退出前发送必然失败，预约应继续等待。 */
+  async isEditorClosing(ptyId: string): Promise<boolean> {
+    if (!this.editorRecovery.has(ptyId)) return false;
+    const state = await this.hostPty.draft?.(ptyId, { op: "capability" }).catch(() => undefined);
+    return !!state && !state.ok && !state.error;
   }
 
   /** 只等待已绑定终端的输出，不把换绑、销毁或超时当成空输入框。 */
@@ -2353,7 +2364,11 @@ export default class TerminalManager {
     try { this.unsubByTab[tabId]?.(); } catch {}
     try { this.inputUnsubByTab[tabId]?.(); } catch {}
     this.unsubByTab[tabId] = this.hostPty.onData(ptyId, adapter.write, true);
-    this.inputUnsubByTab[tabId] = adapter.onData((data) => this.hostPty.write(ptyId, data));
+    this.inputUnsubByTab[tabId] = adapter.onData((data, user) => {
+      const held = user ? this.heldInput.get(ptyId) : undefined;
+      if (held) held.push(data);
+      else this.hostPty.write(ptyId, data);
+    });
     this.boundPtyByTab[tabId] = ptyId;
     adapter.setCodexTranscriptJump?.(undefined);
     const limit = this.hostPty.codexTranscriptJump?.(ptyId).then(({ ok, supported, maxPromptPoints }) => {
@@ -2507,7 +2522,17 @@ export default class TerminalManager {
       }
       return true;
     };
+    // 确认期间用户可能接手，引擎也可能弹出审批，返回后要再核对一次才能写入或回车。
+    const confirm = async () => {
+      if (!options?.authorized) return;
+      if (!await options.authorized()) throw new TerminalPasteError("terminal-changed");
+      check();
+      const state = this.readTerminalProgramStatus(tabId)?.state;
+      if (state === "blocked" || state === "error") throw new TerminalPasteError("editor-busy");
+    };
     this.sending.set(ptyId, check);
+    // 正文一旦可能进入输入框，之后的失败都不能再说成未发送。
+    let touched = false;
     try {
       check();
       const provider = options?.providerId;
@@ -2538,7 +2563,7 @@ export default class TerminalManager {
       if (windows && provider === "grok" && options?.attachmentPaths?.length && /[\r\n]/.test(text) && text.length > 1000)
         throw new TerminalPasteError("grok-picture");
       const planned = windows ? planWindowsDraft(provider, raw) : raw;
-      const useEditor = wantsEditor(provider, raw, attachments);
+      const useEditor = wantsEditor(provider, raw, attachments, options?.requireEmptyPrompt);
       // 回退、预约和联动共用空框核对。仅首次恢复时要求引擎空闲。
       const requirePrompt = (agent: BuiltInAgentProviderId, pasteOnly = false) => {
         check();
@@ -2586,10 +2611,21 @@ export default class TerminalManager {
                 return view.lines;
               } : undefined;
               const match = await fillPrompt({ id: ptyId, provider, draft, panel, signal: interruption.signal, check: current,
+                hold: () => {
+                  // 只实测过 Codex 和 Claude 在助手拒绝后保留原草稿，其他引擎按可能已写入处理。
+                  touched ||= provider !== "codex" && provider !== "claude";
+                  return this.holdInput(ptyId, options);
+                },
+                accept: async () => {
+                  await confirm();
+                  current();
+                  touched = true;
+                },
                 write: key => this.hostPty.write(ptyId, key), subscribe: cb => this.hostPty.onData(ptyId, cb) }, planned,
                 shortcut === "ctrlX" ? "\x18" : "\x07");
-              current();
               if (match !== "paste") {
+                await confirm();
+                current();
                 this.logSendDiagnostic(traceId, "draft=" + (planned === raw ? match : "formatted"));
                 return finish(true);
               }
@@ -2606,9 +2642,11 @@ export default class TerminalManager {
           }
         }
       }
+      if (options?.authorized) await confirm();
       if (options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider)) requirePrompt(provider);
       if (windows && provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(raw))
         throw new TerminalPasteError("agy-paste");
+      touched = true;
       if (isGrokProvider(provider)) {
         await this.sendGrokAttachments(ptyId, adapter, options?.attachmentPaths, traceId);
         check();
@@ -2642,7 +2680,11 @@ export default class TerminalManager {
         if (adapter?.paste) await this.waitForOutboundPaste(ptyId, adapter, text);
         else this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
       }
+      await confirm();
       return finish();
+    } catch (error) {
+      if (error instanceof TerminalPasteError) error.unsent = !touched;
+      throw error;
     } finally {
       this.sending.delete(ptyId);
       stop?.();
@@ -2684,6 +2726,27 @@ export default class TerminalManager {
       window.clearTimeout(idle);
       window.clearTimeout(limit);
     }
+  }
+
+  /**
+   * 助手占用期间引擎收不到按键，先暂存，结束时交还。
+   * 回车和 Ctrl+C 不代按：前者可能提交没核对完的正文，后者在 Claude 恢复前会直接结束进程。鼠标位置已过时，一并去掉。
+   */
+  private holdInput(ptyId: string, options?: TerminalSendOptions): (ready: boolean) => void {
+    const held: string[] = [];
+    this.heldInput.set(ptyId, held);
+    return ready => {
+      this.heldInput.delete(ptyId);
+      const keys = held.filter(key => key !== "\r" && key !== "\x03" && !key.startsWith("\x1b[<")
+        // 引擎没恢复时不知道按键会落到哪里，只交还普通文字。
+        && (ready || !/[\x00-\x1f\x7f]/.test(key)))
+        // 占用期间终端可能关闭了粘贴标记，多行粘贴要按引擎重新包装，否则换行会被当成回车。
+        .map(key => {
+          const paste = key.match(/^\x1b\[200~([^]*)\x1b\[201~$/)?.[1] ?? (key.length > 1 && key[0] !== "\x1b" ? key : "");
+          return /[\r\n]/.test(paste) ? buildBracketedPastePayload(paste, options) : key;
+        }).join("");
+      if (keys) this.hostPty.write(ptyId, keys);
+    };
   }
 
   /** 只认已经接通输入和输出的会话；空面板不算绑定。 */

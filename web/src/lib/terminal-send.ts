@@ -29,6 +29,9 @@ export const BRACKETED_PASTE_END = "\x1b[201~";
 
 /** 原生粘贴失败后必须保留草稿，禁止回退到可能卡住或误提交的逐键发送。 */
 export class TerminalPasteError extends Error {
+  /** 确认正文没有进入输入框，发送方可以告知用户本次未发送。 */
+  unsent = false;
+
   /** 标识可直接反馈给输入框的发送失败。 */
   constructor(message: string) {
     super(message);

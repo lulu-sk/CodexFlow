@@ -97,6 +97,26 @@ describe.runIf(process.platform === "win32" && fs.existsSync(compiler))("Windows
     return { ...result, exit: await exit };
   }
 
+  it.each([true, false])("取消时快捷键已发出为 %s，已发出则拒绝迟到的引擎，不打开用户的编辑器", async keyed => {
+    const dir = fs.mkdtempSync(path.join(root, "cancel "));
+    const env = { ...manualEnv(dir), EDITOR: "sample-editor" };
+    fs.writeFileSync(path.join(dir, "sample-editor.cmd"), "@echo ran > calls\r\n");
+    const file = path.join(dir, "gemini-edit-test", "buffer.txt");
+    fs.mkdirSync(path.dirname(file));
+    fs.writeFileSync(file, "");
+    const editor = preparePromptEditor("gemini", env, "unused", helper)!;
+    const request = (req: DraftRequest) => editor.request(req, process.pid, 1, () => true);
+    const { token } = await request({ op: "write", text: "不能写" });
+    await request({ op: "cancel", token: token!, keyed });
+    if (!keyed) await expect.poll(async () => (await request({ op: "capability" })).ok, { timeout: 5000 }).toBe(true);
+    const code = await new Promise(resolve => execFile(helper, [file], { cwd: dir, env, windowsHide: true, timeout: 10000 }, error => resolve(error?.code ?? 0)));
+    expect(code).toBe(keyed ? 1 : 0);
+    expect(fs.existsSync(path.join(dir, "calls"))).toBe(!keyed);
+    // 引擎来领取过并被拒绝，就不会再有迟到的快捷键，下一条仍可以用助手。
+    await expect.poll(async () => await request({ op: "capability" }), { timeout: 5000 }).toMatchObject({ ok: true, pasteOnly: !keyed });
+    expect(fs.readFileSync(file, "utf8")).toBe("");
+  }, 15000);
+
   it.for(["TEMP 短路径", "TEMP 联接", "CODEX_HOME 联接", ".codex 联接"])("%s 正确写入和回读", { timeout: 30000 }, async (kind, context) => {
     const base = fs.mkdtempSync(path.join(root, "sample "));
     const gemini = kind.startsWith("TEMP");
