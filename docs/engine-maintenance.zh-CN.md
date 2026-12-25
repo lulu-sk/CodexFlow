@@ -92,7 +92,7 @@
 | [通12 会话发现与项目列表](../electron/projects.fast.ts#L370) | 格式 | 改了目录、扩展名或工作目录字段，分别验证[历史索引](../electron/indexer.ts)、[增量刷新](../electron/historyReconciler.ts)和项目列表。项目快速扫描单独枚举 Codex、Claude、Gemini、Grok，未单独枚举 Antigravity。子任务不能替主会话决定项目。 | 2026-12-14 `362e901` |
 | [通13 标题、问答与图片](../electron/agentSessions/shared/questions.ts) | 格式 | 核对用户输入、上下文、问题与工具结果的配对。检查[图片和路径](../electron/history-detail/relative-paths.ts)、预览和[自动标题](../electron/agentSessions/titles.ts)。手动标签名优先，其余标签和项目历史都先取[历史别名](../electron/agentSessions/shared/sessionLabel.ts)，再取引擎标题。标题晚到时列表要同步更新，排序和正文不变。Antigravity 只同步别名。 | 2026-12-24 [`d74c861`](https://github.com/lulu-sk/CodexFlow/commit/d74c86122a3c8b21ff2ba658c1130e3800975a22) |
 | [通14 正文搜索和详情缓存](../electron/historySessionSearchText.ts#L25) | 格式 | 解析规则改变时分别评估[列表索引版本](../electron/indexer.ts#L500)、正文格式标识和[Codex 与 Claude 详情版本](../electron/history-detail/store.ts#L28)。用旧缓存、半行、超大记录和仅辅助文件变化的样本复查。 | 2026-12-20 `e819ec5` |
-| [通15 判空和删除范围](../electron/main.ts#L6207) | 格式 | [判空](../electron/historyEmptySessionsWorker.ts)要区分解析失败、仅上下文、纯图片和路径。按[父子关系](../electron/agentSessions/shared/relations.ts)核对分支、跨目录子项、孤立项及新增记录。**读不全或归属不明时停止清理，只用副本验证。** | 2026-12-13 `60d18c3` |
+| [通15 判空和删除范围](../electron/main.ts#L6207) | 格式 | [扫描和删除前复查](../electron/historyEmptyCheck.ts)都要区分仅含上下文和仅含路径的记录，保留纯图片、工具交互和损坏记录。在两次确认之间追加正文，确认原文件保留。另测 Codex 网络图片、同名压缩文件，Claude 排队输入、命令和压缩摘要。按[父子关系](../electron/agentSessions/shared/relations.ts)核对分支、跨目录子项、孤立项及新增记录。**读不全或归属不明时停止清理，只用副本验证。** | 2026-12-25 [`c3a7bee`](https://github.com/lulu-sk/CodexFlow/commit/c3a7bee6a2bea1beb520ca92b95c5e775d6fcb2c) |
 
 ### 登录与额度
 
@@ -198,7 +198,7 @@
 | [G08 登录来源与令牌续期](../electron/gemini/oauthClient.ts) | 服务 | [登录方式](../electron/providers/usageAuth.ts#L128)看 `security.auth.selectedType`、`.env`、网关和云平台。续期检查 `oauth_creds.json`、手动配置与安装包中的 `oauth2.js`、`bundle/gemini.js` 或 `chunk-*.js`。即使登录仍有效，也要核对安装版本生成的 `User-Agent`（客户端标识）和 401 后的一次重试。 | 2026-10-18 `f93e622` |
 | [G09 项目初始化与模型额度](../electron/gemini/usage.ts) | 服务 | 按顺序核对 `loadCodeAssist`、必要时 `onboardUser` 和轮询、`retrieveUserQuota`。区分账号待验证、项目缺失与不符合资格。[顶栏](../web/src/components/topbar/gemini-status.tsx#L176)按 `1 − remainingFraction` 换算，取各组最高已用比例，分组核对重置时间。 | 2026-10-18 `f93e622` |
 | [G10 项目目录和会话发现](../electron/agentSessions/gemini/discovery.ts) | 格式 | 核对 `.gemini/tmp`、可读目录或哈希名、可选 `chats`、`session-*` 和 [`projectHash` 映射](../web/src/lib/gemini-hash.ts)。在 Windows 设置 `GEMINI_CLI_HOME` 时，历史直接在其下找 `tmp`，[图片](../electron/gemini/projectTemp.ts#L282)用该目录，[用量](../electron/gemini/usage.ts#L149)在未设 `GEMINI_HOME` 时还会附加 `.gemini`。三处分别验证。 | 2026-12-13 `60d18c3` |
-| [G11 新旧记录与空会话](../electron/agentSessions/gemini/parser.ts) | 格式 | 同时覆盖旧 JSON（整份记录）、新 JSONL（逐行记录）、大文件、重复编号、`$set` 更新和 `$rewindTo` 回退。只有能确认全是 `session_context` 上下文才隐藏。[绑定技能命令](../electron/historyTurnInput.ts#L121)优先读 `displayContent`（输入原文），测试另一标签只输入相同参数时不会串绑。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
+| [G11 新旧记录与空会话](../electron/agentSessions/gemini/parser.ts) | 格式 | 同时覆盖旧 JSON（整份记录）、新 JSONL（逐行记录）、大文件、重复编号、`$set` 更新和 `$rewindTo` 回退。只有能确认全是 `session_context` 上下文才隐藏。[清理](../electron/agentSessions/gemini/empty.ts)单独核对原始记录，覆盖启动上下文加系统通知、图片和回退前的正文。[绑定技能命令](../electron/historyTurnInput.ts#L121)优先读 `displayContent`（输入原文），测试另一标签只输入相同参数时不会串绑。 | 2026-12-25 [`c3a7bee`](https://github.com/lulu-sk/CodexFlow/commit/c3a7bee6a2bea1beb520ca92b95c5e775d6fcb2c) |
 | [G12 子任务、摘要和历史问答](../electron/agentSessions/gemini/parser.ts) | 格式 | 子目录按完整父编号、`kind=subagent` 和项目核对。标题看 `summary` 或 `$set.summary`。按 `ask_user` 与 `functionResponse` 还原问答并核对用户输入位置。 | 2026-12-13 `1b50400` |
 
 ## Antigravity CLI
@@ -225,7 +225,7 @@
 | [A11 摘要、活动时间与开发工具记录](../electron/agentSessions/antigravity/transcript.ts#L159) | 格式 | 核对 `conversation_summaries.db` 里的 `last_modified_time`、`workspace_uris`、标题和摘要。开发工具仅存加密记录时只能显示可读摘要，不能据此推定已有正文或支持标签自动改名。 | 2026-12-10 `42e8edb` |
 | [A12 计时与完成正文](../electron/antigravity/notifications.ts) | 升级 | 核对 `.gemini/config/hooks.json`。Windows 从配置目录用相对路径启动 PowerShell 脚本，验证带空格的路径和密钥隔离目录。只合并本目录的默认命令，保留禁用状态和自定义命令。`rootConversationId` 排除子任务，`PreInvocation` 只计主会话首调，按[引擎事件时间](../web/src/App.tsx#L10047)起算。`Stop` 看 `terminationReason` 和 `error`，区分取消、失败和成功。缺正文只尝试不超过 4 MiB 的本机会话库，跳过网络路径，新版逐行记录只触发历史刷新。 | 2026-12-24 [`05163a8`](https://github.com/lulu-sk/CodexFlow/commit/05163a83c7ab7d64f4b06594d2cb2fe788cacf9f) |
 | [A13 归属与协作](../electron/historyTurnInput.ts#L128) | 格式 | 核对主会话 `USER_INPUT` 中的 `USER_REQUEST` 正文、时间精度和工作区地址。附加的技能说明不能混入输入原文。同目录并发时不能因为时间接近就绑定。忙时等空闲，联动暂不接管原生问答和审批。 | 2026-12-19 `da66d44` |
-| [A14 整组历史删除](../electron/antigravity/deleteConversation.ts#L84) | 格式 | 复核 `brain/编号`、会话库、辅助文件和摘要、全文索引行。拒绝删除开发工具记录及占用中的会话。**回收站失败会直接删除**，用副本验证新增附件和失败后的残留。 | 2026-12-13 `60d18c3` |
+| [A14 整组历史删除](../electron/antigravity/deleteConversation.ts#L74) | 格式 | [清理空会话](../electron/agentSessions/antigravity/empty.ts)前检查同编号的全部文件，缺步骤表、有步骤、有附件或有未清空的事务日志都要保留。复核 `brain/编号`、会话库、辅助文件和摘要、全文索引行。拒绝删除开发工具记录及占用中的会话。**回收站失败会直接删除**，用副本验证新增附件和失败后的残留。 | 2026-12-25 [`c3a7bee`](https://github.com/lulu-sk/CodexFlow/commit/c3a7bee6a2bea1beb520ca92b95c5e775d6fcb2c) |
 
 ## Grok Build
 
@@ -249,7 +249,7 @@
 | [X09 会话发现和可见性](../electron/agentSessions/grok/discovery.ts) | 格式 | 核对 `sessions/编码项目/编号/summary.json`、`hidden`、`info.id` 和 `session_kind`。只更新 `updates.jsonl` 时也应刷新正文和搜索。 | 2026-12-13 `60d18c3` |
 | [X10 活动时间与标题](../electron/agentSessions/grok/parser.ts#L448) | 格式 | 原生时间依次看 `last_active_at`、`updated_at`、`created_at`，再与文件有效修改时间取较晚者。[自动标签](../electron/agentSessions/titles.ts#L45)先读 `generated_title`，再试 `session_summary`。 | 2026-12-02 `bcaafb6` |
 | [X11 分块、回退和问答](../electron/agentSessions/grok/parser.ts) | 格式 | 兼容 `params.update` 与旧 `update`。按 `promptIndex` 划分输入轮次和回退范围，分别核对助手分块、思考、图片、工具和用量。[绑定本轮](../electron/historyTurnInput.ts#L145)时检查中途补充的 `displayText`（输入原文），旧版分块的技能说明不能拼进命令。按 `toolCallId` 配对问答，检查 `rewind_marker`、`hostTurn` 和隐藏记录。 | 2026-12-22 [`df72aba`](https://github.com/lulu-sk/CodexFlow/commit/df72abaf3d3191118d8d9eabcdc2e2f20cf5014e) |
-| [X12 子会话与整目录删除](../electron/main.ts#L6004) | 格式 | 核对 `subagents/编号/meta.json` 的双向关系。标准根内按[会话目录](../electron/historyDelete.ts)处理。普通删除入口先判断路径是否含 `.grok`，自定义 `GROK_HOME` 不含该段时要单测范围，避免误删或漏删。 | 2026-12-13 `60d18c3` |
+| [X12 子会话与整目录删除](../electron/main.ts#L6263) | 格式 | 核对 `subagents/编号/meta.json` 的双向关系。标准根内按[会话目录](../electron/historyDelete.ts)处理。普通删除入口先判断路径是否含 `.grok`，自定义 `GROK_HOME` 不含该段时要单测范围，避免误删或漏删。[清理空会话](../electron/agentSessions/grok/empty.ts)按索引根定位目录。缺少 `updates.jsonl` 时核对零轮次、系统提示和 `chat_history.jsonl` 中的自动提醒，保留含子目录、真实消息或未知文件的记录。 | 2026-12-25 [`c3a7bee`](https://github.com/lulu-sk/CodexFlow/commit/c3a7bee6a2bea1beb520ca92b95c5e775d6fcb2c) |
 
 ## 如何验证
 
