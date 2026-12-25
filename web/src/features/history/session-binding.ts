@@ -150,7 +150,8 @@ export function findBestHistorySessionForTab<T extends HistorySessionBindingCand
     for (const session of named.length ? named : providerSessions) {
       if (!named.length && providerId !== "codex" && session.resumeId) continue;
       if (!named.length && !collectHistorySessionBindingIds(session).has(threadId)) continue;
-      if (session.codexRelationship?.kind === "subagent" || (threadId !== currentSessionId && !isAvailable(session))) return null;
+      // 从历史中恢复的子会话已明确绑定，只有待确认的编号才排除子代理。
+      if (threadId !== currentSessionId && !isAvailable(session)) return null;
       if (exact && historySessionKey(exact) !== historySessionKey(session)) return null;
       exact = session;
     }
