@@ -18,6 +18,9 @@ import { deleteAntigravityConversation } from "./antigravity/deleteConversation"
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import * as codexRelations from "./codexSessionRelations";
 import { detachHistoryPath } from "./historyFastDelete";
+import { isEmptyGrokSession } from "./agentSessions/grok/empty";
+import { isEmptyGeminiSession } from "./agentSessions/gemini/empty";
+import { isEmptyHistoryTarget } from "./historyEmptyCheck";
 import { plainCodexHistoryPath } from "./codexHistoryStorage";
 import * as historyStorage from "./codexHistoryStorage";
 import { execInWslAsync } from "./wsl";
@@ -79,6 +82,7 @@ async function loadBatchDelete(overrides: Record<string, unknown> = {}) {
   if (!declaration) throw new Error("缺少批量历史删除入口");
   const context = {
     ...codexRelations, fsp, process, parseCodexRolloutFileName, plainCodexHistoryPath, expandHistoryDeleteCandidates, resolveAntigravityAnchor, deleteAntigravityConversation, detachHistoryPath,
+    isEmptyHistoryTarget, getIndexedSummaries,
     getLastIndexerRootsByProvider: () => [path.join(state.home, ".grok", "sessions")],
     ensureHistoryIndexLoaded: async () => {}, isCodexRelationIndexReady,
     getIndexedCodexSessionRecords, collectCodexSessionRecords: async () => [], isWslSharePath,
@@ -89,7 +93,7 @@ async function loadBatchDelete(overrides: Record<string, unknown> = {}) {
     ...overrides,
   };
   const compiled = ts.transpileModule(declaration.getText(ast), { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  return new Function(...Object.keys(context), `${compiled}\nreturn trashHistoryFilesMany;`)(...Object.values(context)) as (paths: string[], scope?: "sessions") => Promise<any>;
+  return new Function(...Object.keys(context), `${compiled}\nreturn trashHistoryFilesMany;`)(...Object.values(context)) as (paths: string[], scope?: "sessions" | "empty") => Promise<any>;
 }
 
 /** 执行真实关联删除处理器，复用批量删除入口，仅隔离窗口和状态库收尾。 */
@@ -133,6 +137,38 @@ afterEach(async () => {
 });
 
 describe("跨引擎会话关联删除", () => {
+  it("确认清理前写入的 Grok、Gemini 和 Claude 对话会保留，仍为空的目录正常移走", async () => {
+    const root = path.join(state.home, "custom", "sessions");
+    const paths = [];
+    for (const id of ["started", "empty"]) {
+      const dir = path.join(root, "project", id);
+      await fsp.mkdir(dir, { recursive: true });
+      const file = path.join(dir, "summary.json");
+      await fsp.writeFile(file, JSON.stringify({ info: { id }, num_messages: 0, num_chat_messages: 1, chat_format_version: 1, next_trace_turn: 0, session_summary: "" }));
+      await fsp.writeFile(path.join(dir, "system_prompt.txt"), "启动");
+      await fsp.writeFile(path.join(dir, "chat_history.jsonl"), jsonl([{ type: "system", content: "启动" }]));
+      expect(await isEmptyGrokSession(dir)).toBe(true);
+      paths.push(file);
+    }
+    const gemini = path.join(state.home, "session-example.jsonl");
+    await fsp.writeFile(gemini, jsonl([{ sessionId: "example" }]));
+    expect(await isEmptyGeminiSession(gemini)).toBe(true);
+    const updates = path.join(path.dirname(paths[0]), "updates.jsonl");
+    await fsp.writeFile(updates, jsonl([{ update: { sessionUpdate: "user_message_chunk", content: { text: "请求" } } }]));
+    await fsp.appendFile(gemini, jsonl([{ id: "request", type: "user", content: "请求" }]));
+    const claude = path.join(state.home, "example.ndjson");
+    await fsp.writeFile(claude, jsonl([{ type: "user", message: { content: "请求" } }]));
+    const indexed = [...paths.map((filePath) => ({ filePath, providerId: "grok" })),
+      { filePath: gemini, providerId: "gemini" }, { filePath: claude, providerId: "claude" }];
+    const remove = await loadBatchDelete({ getLastIndexerRootsByProvider: () => [root], getIndexedSummaries: () => indexed });
+    expect((await remove([...paths, gemini, claude], "empty")).summary).toEqual({ ok: 1, notFound: 0, failed: 3 });
+    expect(await fsp.readFile(claude, "utf8")).toContain("请求");
+    expect(await fsp.readFile(updates, "utf8")).toContain("请求");
+    expect(await fsp.readFile(gemini, "utf8")).toContain("请求");
+    await expect(fsp.stat(path.dirname(paths[1]))).rejects.toMatchObject({ code: "ENOENT" });
+    expect(await fsp.readdir(path.join(state.home, "delete-queue"))).toHaveLength(1);
+  });
+
   it("Gemini 不把备份、身份不符或非代理记录加入清理与整树删除", async () => {
     const root = path.join(state.home, "project", "chats");
     const parent = path.join(root, "session-parent.jsonl");
@@ -533,6 +569,22 @@ describe("Codex 压缩历史完整链路", () => {
       await Promise.all(sources.map((source) => source.close()));
       await closed;
     }
+  });
+
+  it("Codex 纯图片和同名的压缩与未压缩记录不能误判为空", async () => {
+    const file = await writeRollout(jsonl([header(), { type: "response_item", payload: { type: "message", role: "user",
+      content: [{ type: "input_image", image_url: "data:image/png;base64,aGk=" }] } }]));
+    expect(await readEmptyCodexHistory(file)).toBeNull();
+    for (const payload of [
+      { type: "message", role: "user", content: [{ type: "input_image", image_url: "https://example.com/photo.png" }] },
+      { type: "function_call", name: "sample" }, { type: "unknown" },
+    ]) {
+      await fsp.writeFile(file, compress(jsonl([header(), { type: "response_item", payload }])));
+      expect(await readEmptyCodexHistory(file)).toBeNull();
+    }
+    await fsp.writeFile(plainCodexHistoryPath(file), jsonl([header()]));
+    expect(await isEmptyHistoryTarget(file, "codex")).toBe(false);
+    expect(await isEmptyHistoryTarget(plainCodexHistoryPath(file), "codex")).toBe(false);
   });
 
   it("可确认的小空会话允许清理，高压缩率大文件、截断读取和坏文件都不能判空", async () => {

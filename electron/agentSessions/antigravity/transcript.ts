@@ -106,6 +106,15 @@ export function antigravityAnchorPath(anchor: AntigravityAnchor, kind: Antigravi
   return path.join(anchor.dataDir, "conversations", `${anchor.conversationId}.${kind}`);
 }
 
+/** 判空与整组删除共用范围，包括正文目录、会话库和辅助文件。 */
+export function listConversationTargets(anchor: AntigravityAnchor): string[] {
+  const conversations = path.join(anchor.dataDir, "conversations", anchor.conversationId);
+  return [
+    path.join(anchor.dataDir, "brain", anchor.conversationId),
+    ...[".db", ".db-wal", ".db-shm", ".db-journal", ".pb"].map((ext) => `${conversations}${ext}`),
+  ];
+}
+
 /**
  * 判断文件是否存在。
  */

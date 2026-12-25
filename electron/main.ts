@@ -52,6 +52,7 @@ import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser"
 import { readAntigravityIndexedDate, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { deleteAntigravityConversation } from "./antigravity/deleteConversation";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
+import { isEmptyHistoryTarget } from "./historyEmptyCheck";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
 import { createHistoryCustomTitleStore, HISTORY_CUSTOM_TITLES_FILE } from "./historyCustomTitles";
@@ -6207,7 +6208,7 @@ function enqueueHistoryDeleteMetadataCleanup(filePaths: readonly string[]): void
  *
  * 删除动作先通过同目录改名把目标从历史目录摘除，改名后的内容再由后台递归清理。
  */
-async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sessions" = "files") {
+async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sessions" | "empty" = "files") {
   try {
     const list = Array.isArray(filePaths) ? filePaths.slice() : [];
     const codexTargets = list.filter((filePath) => !!parseCodexRolloutFileName(filePath));
@@ -6259,7 +6260,11 @@ async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sess
         unique.set(pathKey(item), item);
       list.splice(0, list.length, ...unique.values());
     }
-    const needsGrokSessionRoots = list.some((filePath) => /(?:^|[\\/])\.grok[\\/].*summary\.json$/i.test(String(filePath || "")));
+    const emptyProviders = scope === "empty" ? new Map(getIndexedSummaries(true)
+      .filter((item) => !item.preview?.trim()).map((item) => [item.filePath, item.providerId])) : undefined;
+    const needsGrokSessionRoots = list.some((filePath) => emptyProviders
+      ? emptyProviders.get(filePath) === "grok"
+      : /(?:^|[\\/])\.grok[\\/].*summary\.json$/i.test(String(filePath || "")));
     const indexedGrokRoots = needsGrokSessionRoots ? getLastIndexerRootsByProvider("grok") : [];
     const grokSessionRoots = needsGrokSessionRoots
       ? indexedGrokRoots.length > 0
@@ -6298,8 +6303,12 @@ async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sess
     const handleOne = async (filePath: string) => {
       if (!filePath || typeof filePath !== 'string') return { filePath: String(filePath), ok: false, error: 'invalid filePath' };
       // Antigravity 会话按 agy 自身的删除范围处理（索引记录 + brain 目录 + 会话库），不走通用的单文件删除。
+      const provider = emptyProviders?.get(filePath);
+      if (emptyProviders && !provider) return { filePath, ok: false, error: "stale_plan" };
       const antigravityAnchor = resolveAntigravityAnchor(filePath);
       if (antigravityAnchor) {
+        if (provider && (provider !== "antigravity" || !await isEmptyHistoryTarget(filePath, provider)))
+          return { filePath, ok: false, error: "stale_plan" };
         const deleted = await deleteAntigravityConversation(antigravityAnchor);
         if (!deleted.ok) return { filePath, ok: false, error: deleted.error };
         indexCleanupPaths.add(filePath);
@@ -6344,11 +6353,17 @@ async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sess
         for (const candidate of [p0, ...deleteCandidates]) removedNotificationPaths.add(candidate);
         return { filePath: p0, ok: true, notFound: true };
       }
+      // 扫描后用户可能已开始对话。只核验实际要移走的目标，不允许摘要退化为单文件删除。
+      if (provider && (existingCandidates.length !== 1 || existingCandidates[0].recursive !== (provider === "grok")))
+        return { filePath: p0, ok: false, error: "stale_plan" };
       const detachResults = await Promise.all(existingCandidates.map(async ({ filePath: candidate, recursive }) => {
         try {
           const detached = await detachHistoryPath(
             { filePath: candidate, recursive },
-            { queueDirectory: historyDeleteQueueDirectory },
+            {
+              queueDirectory: historyDeleteQueueDirectory,
+              beforeRename: provider ? (target) => isEmptyHistoryTarget(target, provider) : undefined,
+            },
           );
           if (detached.ok && detached.queuedCleanup) {
             return { candidate, ok: true, cleanup: detached.queuedCleanup };
@@ -6422,10 +6437,10 @@ async function trashHistoryFilesMany(filePaths: string[], scope: "files" | "sess
 }
 
 // 批量彻底删除（逐个尝试）
-ipcMain.handle('history.trashMany', async (_e, args: { filePaths: string[]; scope?: "sessions" }) => {
+ipcMain.handle('history.trashMany', async (_e, args: { filePaths: string[]; scope?: "sessions" | "empty" }) => {
   if (!Array.isArray(args?.filePaths) || args.filePaths.some((file) => typeof file !== "string" || !file.trim()))
     return { ok: false, error: "invalid filePaths" };
-  return await trashHistoryFilesMany(args.filePaths, args.scope === "sessions" ? "sessions" : "files");
+  return await trashHistoryFilesMany(args.filePaths, args.scope === "sessions" || args.scope === "empty" ? args.scope : "files");
 });
 
 /**

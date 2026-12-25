@@ -1035,7 +1035,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setCleanupOpen(false);
     try {
       const filePaths = cleanupList.map((item) => item.filePath);
-      const res: any = await (window as any).host?.history?.trashMany?.({ filePaths });
+      const res = await window.host.history.trashMany({ filePaths, scope: "empty" });
       if (!(res && res.ok)) {
         const message = res && res.error ? String(res.error) : String(t("settings:cleanupConfirm.batchDeleteFailed"));
         setCleanupFeedback({ open: true, message, isError: true });
