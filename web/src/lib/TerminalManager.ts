@@ -28,15 +28,18 @@ import {
   getPasteEnterDelayMs,
   getPasteSubmitMinWaitMs,
   isClaudeProvider,
+  isCodexProvider,
   isGeminiLikeProvider,
   isGeminiProvider,
   isGrokProvider,
   stripTrailingNewlines,
 
 } from '@/lib/terminal-send';
+import { readInputBox, showsEnding, stripEcho } from "./send-echo";
 
 type TerminalSendScreenAckMatch = {
   matchedMarker: string;
+  stablePolls?: number;
   snapshot: TerminalCursorTextSnapshot;
 };
 
@@ -83,8 +86,10 @@ type TerminalSendOptions = {
 
 const TERMINAL_SEND_SCREEN_ACK_POLL_MS = 40;
 const TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS = 2;
-const CLAUDE_LARGE_PASTE_LINE_THRESHOLD = 5;
-const CLAUDE_LARGE_PASTE_CHAR_THRESHOLD = 1000;
+const TERMINAL_SEND_SCROLLED_STABLE_POLLS = 10;
+// Claude 2.1.358 实测，超过三行或 800 字就折叠成占位符。
+const CLAUDE_LARGE_PASTE_LINE_THRESHOLD = 3;
+const CLAUDE_LARGE_PASTE_CHAR_THRESHOLD = 800;
 const CODEX_LARGE_PASTE_CHAR_THRESHOLD = 1000;
 const CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD = 4096;
 const CODEX_WINDOWS_NATIVE_PASTE_TIMEOUT_MS = 4000;
@@ -948,15 +953,6 @@ export default class TerminalManager {
   }
 
   /**
-   * 中文说明：折叠空白字符，降低软换行/重排对局部屏幕匹配的影响。
-   * @param value 原始文本
-   * @returns 折叠空白后的文本
-   */
-  private collapseSendProbeWhitespace(value: string): string {
-    return this.normalizeSendProbeText(value).replace(/\s+/g, " ").trim();
-  }
-
-  /**
    * 中文说明：为 Gemini 的超长文本构造分块粘贴计划，降低单次 paste 过大时 CLI 卡顿风险。
    * - 允许输入区逐步出现半截内容；
    * - 但提交键只会在最后一块稳定落到输入区后才发送。
@@ -1084,41 +1080,32 @@ export default class TerminalManager {
     return null;
   }
 
-  /**
-   * 中文说明：为 Claude 的长文本粘贴构造局部屏幕 ACK 标记。
-   * @param text 已规范化的待发送文本
-   * @returns Claude 输入区可能出现的占位符或稳定后缀
-   */
-  private buildClaudeScreenAckMarkers(text: string): string[] {
-    const normalized = this.normalizeSendProbeText(text);
-    const markers: string[] = [];
-    const pushMarker = (value: string | null | undefined) => {
-      const marker = String(value || "").trim();
-      if (!marker) return;
-      if (!markers.includes(marker)) markers.push(marker);
-    };
-    const lineCount = normalized ? normalized.split("\n").length : 0;
-    if (lineCount > CLAUDE_LARGE_PASTE_LINE_THRESHOLD) {
-      const plusLineCount = Math.max(1, lineCount - 1);
-      pushMarker(`[Pasted text #1 +${plusLineCount} lines]`);
-      pushMarker(`[Pasted text #1 +${lineCount} lines]`);
-      pushMarker(`+${plusLineCount} lines]`);
-      pushMarker(`+${lineCount} lines]`);
-      pushMarker("[Pasted text #");
-      return markers;
-    }
-    if (normalized.length > CLAUDE_LARGE_PASTE_CHAR_THRESHOLD)
-      pushMarker("[Pasted text #");
-    return markers;
+  /** 正文结尾的核对片段。前文出现过同样片段时向前加长到唯一，屏幕只显示到前文不会误判为写完。 */
+  private buildSendTail(text: string, prompted: boolean, rows: number): { full: string; tail: string; marker: string } | null {
+    const trimmed = this.normalizeSendProbeText(text).trim();
+    // 按原长度判断。带空格的短句去空白后很短，也不能退回到任意输出都会回车。
+    if (trimmed.length < 8) return null;
+    const lines = trimmed.split("\n").map((line) => stripEcho(line)).filter(Boolean);
+    const full = lines.join("");
+    const last = lines[lines.length - 1];
+    const near = last.length >= 8 ? last : lines.slice(-rows).join("");
+    // 尾段取短，窄终端折行后仍能整段留在可见区。
+    const tail = near.slice(-24);
+    // 其他引擎只读光标附近几行，加长后也不能超出原来核对的末行。
+    const limit = prompted ? Math.min(1000, full.length) : Math.min(96, near.length);
+    let size = tail.length;
+    while (size < limit && full.indexOf(full.slice(-size)) < full.length - size) size++;
+    return { full, tail, marker: full.slice(-size) };
   }
 
   /**
    * 中文说明：为当前发送构造“局部屏幕 ACK”匹配标记。
    * @param providerId providerId
    * @param text 已规范化的待发送文本
+   * @param tailMarker 正文结尾的核对片段
    * @returns 匹配标记列表；为空表示不启用局部屏幕 ACK
    */
-  private buildSendScreenAckMarkers(providerId: string | null | undefined, text: string): string[] {
+  private buildSendScreenAckMarkers(providerId: string | null | undefined, text: string, tailMarker?: string): string[] {
     const normalized = this.normalizeSendProbeText(text);
     if (!normalized) return [];
     const markers: string[] = [];
@@ -1136,24 +1123,10 @@ export default class TerminalManager {
           ? [this.buildGrokScreenAckMarker(normalized)]
         : provider === "gemini" || provider === "antigravity"
           ? [this.buildGeminiScreenAckMarker(normalized)]
-          : provider === "claude"
-            ? this.buildClaudeScreenAckMarkers(normalized)
-            : [];
+          : [];
     placeholderMarkers.forEach((marker) => pushMarker(marker));
 
-    const lines = normalized
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0);
-    const lastLine = lines[lines.length - 1] || "";
-    if (lastLine.length >= 8) pushMarker(lastLine.slice(-Math.min(96, lastLine.length)));
-    if (lines.length >= 2) {
-      const lastTwoLines = lines.slice(-2).join("\n");
-      if (lastTwoLines.length >= 20) pushMarker(lastTwoLines.slice(-Math.min(160, lastTwoLines.length)));
-    }
-
-    const tail = normalized.trim();
-    if (tail.length >= 24) pushMarker(tail.slice(-Math.min(160, tail.length)));
+    pushMarker(tailMarker);
 
     return markers;
   }
@@ -1171,43 +1144,66 @@ export default class TerminalManager {
     text: string,
   ): TerminalSendScreenAckProbe | null {
     if (!adapter || typeof adapter.readCursorTextSnapshot !== "function") return null;
-    const markers = this.buildSendScreenAckMarkers(providerId, text)
-      .map((marker) => this.collapseSendProbeWhitespace(marker))
+    const prompted = isCodexProvider(providerId) || isClaudeProvider(providerId);
+    // Gemini 隐藏光标时光标可能在输入框上方，也可能落在下方的状态栏。
+    const linesBefore = prompted ? 32 : providerId === "gemini" ? 12 : isGrokProvider(providerId) ? 6 : 2;
+    const ending = this.buildSendTail(text, prompted, linesBefore + 1);
+    const markers = this.buildSendScreenAckMarkers(providerId, text, ending?.marker)
+      .map((marker) => stripEcho(marker))
       .filter((marker) => marker.length > 0);
-    if (markers.length === 0) return null;
+    // Claude 把长粘贴折叠成带行数的占位符，行数按换行计，单行不写行数。框里原有的占位符不算本次。
+    const rows = this.normalizeSendProbeText(text).split("\n").length - 1;
+    if (markers.length === 0 && !(isClaudeProvider(providerId) && rows >= CLAUDE_LARGE_PASTE_LINE_THRESHOLD)) return null;
+    const folds = (value: string): string[] => isClaudeProvider(providerId) ? value.match(/\[Pastedtext#\d+(?:\+\d+lines?)?\]/g) ?? [] : [];
+    const complete = new RegExp(rows ? `\\+${rows}lines?\\]$` : "#\\d+\\]$");
     const readSnapshot = () => {
       return adapter.readCursorTextSnapshot?.({
-        // Gemini 隐藏光标时光标可能在输入框上方，也可能落在下方的状态栏。
-        linesBefore: providerId === "gemini" ? 12 : isGrokProvider(providerId) ? 6 : 2,
+        linesBefore,
         // Windows 会把全屏边框行标成自动续行，按物理行保留边框分界。
-        physicalLines: isGrokProvider(providerId),
+        physicalLines: prompted || isGrokProvider(providerId),
         linesAfter: providerId === "gemini" ? 12 : 1,
-        maxChars: 2048,
+        maxChars: prompted ? 8192 : 2048,
       }) ?? null;
     };
+
+    /** 只看当前输入框，上一条相同的消息不能算作本次回显。 */
+    const readBox = () => {
+      const snapshot = readSnapshot();
+      if (!snapshot || !snapshot.text) return null;
+      // Grok 全屏把边框和滚动条画进每行，折行时它们会打断同一条回显。
+      const framed = isGrokProvider(providerId) && snapshot.bufferType === "alternate";
+      const border = /[ \t]*(?:[▁-█] )?│[ \t]*\n[ \t]*│[ \t]*/g;
+      const box = prompted ? readInputBox(snapshot.text, text) : null;
+      return { snapshot, box, haystack: stripEcho(box ? box.rows.join("") : framed ? snapshot.text.replace(border, "") : snapshot.text) };
+    };
+    const earlier = folds(readBox()?.haystack ?? "");
 
     return {
       markers,
       readSnapshot,
       read: () => {
-        const snapshot = readSnapshot();
-        if (!snapshot || !snapshot.text) return null;
-        // Grok 全屏把边框和滚动条画进每行，折行时它们会打断同一条回显。
-        const framed = isGrokProvider(providerId) && snapshot.bufferType === "alternate";
-        const border = /[ \t]*(?:[▁-█] )?│[ \t]*\n[ \t]*│[ \t]*/g;
-        const visible = framed ? snapshot.text.replace(border, " ") : snapshot.text;
-        const haystack = this.collapseSendProbeWhitespace(visible);
-        if (!haystack) return null;
+        const screen = readBox();
+        if (!screen?.haystack) return null;
+        const { snapshot, box, haystack } = screen;
+        const folded = folds(haystack).filter(fold => !earlier.includes(fold));
+        if (folded.length) {
+          // 折叠后看不到正文，只能靠行数核对。对不上就不能再凭末尾文字放行。
+          const matched = folded.find(fold => complete.test(fold));
+          return matched ? { matchedMarker: matched, snapshot } : null;
+        }
         for (const marker of markers) {
           if (haystack.includes(marker)) return { matchedMarker: marker, snapshot };
         }
-        // 无空格长词可能在字符之间折行，仍须完整匹配原来的末段。
-        if (framed && visible !== snapshot.text) {
-          const joined = this.collapseSendProbeWhitespace(snapshot.text.replace(border, ""));
-          for (const marker of markers) {
-            if (joined.includes(marker)) return { matchedMarker: marker, snapshot };
-          }
-        }
+        if (!box || !ending) return null;
+        // 输入框放不下加长后的片段时，须确认开头已滚出，且每个可见行都与正文结尾对得上。
+        const scrolled = box.scrolled || (haystack.length >= ending.tail.length && !haystack.startsWith(ending.full.slice(0, ending.tail.length)));
+        if (scrolled && showsEnding(this.normalizeSendProbeText(text), box, isCodexProvider(providerId)))
+          // 看不到开头时，没写完的画面也可能恰好像结尾，须等输入框静止一段时间。
+          return {
+            matchedMarker: `${ending.tail}\n${box.rows.join("\n")}`,
+            snapshot,
+            stablePolls: box.scrolled ? TERMINAL_SEND_SCROLLED_STABLE_POLLS : undefined,
+          };
         return null;
       },
     };
@@ -1260,7 +1256,8 @@ export default class TerminalManager {
         if (!probe) return;
         poll = window.setInterval(() => {
           try {
-            const marker = probe.read()?.matchedMarker ?? "";
+            const match = probe.read();
+            const marker = match?.matchedMarker ?? "";
             if (marker !== initial) changed = true;
             if (marker !== last || !marker) {
               window.clearTimeout(screen);
@@ -1268,7 +1265,7 @@ export default class TerminalManager {
               stable = 0;
               last = marker;
             }
-            if (!changed || !marker || ++stable < TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS || screen !== undefined) return;
+            if (!changed || !marker || ++stable < (match?.stablePolls ?? TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS) || screen !== undefined) return;
             screen = window.setTimeout(resolve, Math.max(0, options.screenAckSettleMs ?? 0, earliest - Date.now()));
           } catch (error) { reject(error); }
         }, TERMINAL_SEND_SCREEN_ACK_POLL_MS);

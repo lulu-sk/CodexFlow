@@ -81,6 +81,18 @@ describe("TerminalManager（长文本发送策略）", () => {
     };
   };
 
+  /** 与真实 Claude 一样把长粘贴折叠成占位符，返回的函数在回车后清空输入框。 */
+  function foldClaudePaste(adapter: any, lines: string[]) {
+    let count = 0;
+    const paste = adapter.paste.getMockImplementation();
+    adapter.readCursorTextSnapshot.mockImplementation(() => ({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: 1, cursorX: 2 }));
+    adapter.paste.mockImplementation((text: string) => {
+      paste(text);
+      if (text.length > 800) lines[1] = `❯ [Pasted text #${++count}]`;
+    });
+    return (key: string) => { if (key === "\r") lines[1] = "❯"; };
+  }
+
   it("自动命令只订阅用户输入，忽略鼠标移动，结束时注销", () => {
     const tm = new TerminalManager(() => "pty", createHostPtyStub() as any, {});
     const adapter: any = createAdapterStub();
@@ -531,6 +543,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     const providerId = scenario === "claude" ? "claude" : "gemini";
     const lines = providerId === "gemini" ? ["▄▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀▀", " /model"] : ["──────", "❯", "──────", "? for shortcuts"];
     adapter.readCursorTextSnapshot.mockReturnValue({ lines, startAbsY: 0, cursorAbsY: 1, cursorX: 2 } as any);
+    if (scenario === "claude") foldClaudePaste(adapter, lines);
     let pending = true;
     const waitForWriteDrain = vi.fn(() => new Promise<boolean>(resolve => setTimeout(() => {
       if (scenario === "草稿") lines[1] = "> 新输入";
@@ -566,6 +579,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     const adapter = createAdapterStub();
     const lines = providerId === "gemini" ? ["▄▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀▀", " /model"] : ["──────", "❯", "──────", "? for shortcuts"];
     adapter.readCursorTextSnapshot.mockReturnValue({ lines, startAbsY: 0, cursorAbsY: 1, cursorX: 2 } as any);
+    const submitted = providerId === "claude" ? foldClaudePaste(adapter, lines) : () => {};
     createTerminalAdapterMock.mockReturnValue(adapter);
     const editor = new PromptEditor(providerId, process.execPath + ".missing", "unused", "temp", "home");
     const draft = vi.fn((_: string, req: DraftRequest) => editor.request(req, process.pid, 1, () => true));
@@ -575,6 +589,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
     const texts = [providerId === "gemini" ? "首条" : "长".repeat(1000), "补充", "继续"];
     host.write.mockImplementation((_, key) => {
+      submitted(key);
       if (key.startsWith(BRACKETED_PASTE_START)) setTimeout(() => host.emitData("tty", "实时回显"), 10);
     });
     for (const text of texts) {
@@ -627,6 +642,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     const lines = ["──────", scene === "草稿" ? "❯ 已有输入" : "❯", "──────", "shift+tab to cycle · esc to interrupt"];
     if (scene === "审批") lines.push("Enter to confirm");
     adapter.readCursorTextSnapshot.mockReturnValue({ lines, startAbsY: 0, cursorAbsY: 1, cursorX: 2 } as any);
+    if (scene === "手动") foldClaudePaste(adapter, lines);
     createTerminalAdapterMock.mockReturnValue(adapter);
     const draft = vi.fn(async () => ({ ok: false, error: "unavailable" }));
     const tm = new TerminalManager(() => "tty", { ...host, draft } as any, {});
@@ -647,6 +663,42 @@ describe("TerminalManager（长文本发送策略）", () => {
       await expect(sending).rejects.toThrow("occupied");
       expect(host.write).not.toHaveBeenCalled();
     }
+    tm.disposeAll(false);
+  });
+
+  it.each([
+    ["十二行，行数相符", 12, "", "[Pasted text #2 +11 lines]", true],
+    ["十二行，行数偏少", 12, "", "[Pasted text #2 +7 lines]", false],
+    ["十一行，行数偏多", 11, "", "[Pasted text #2 +11 lines]", false],
+    ["末尾引用对得上，行数偏少", 12, "\n@abc12345", "[Pasted text #2 +7 lines]@abc12345", false],
+    ["超过一千字的两行，行数偏多", 2, "长".repeat(1000), "[Pasted text #2 +90 lines]", false],
+    ["超过一千字的两行，行数相符", 2, "长".repeat(1000), "[Pasted text #2 +1 line]", true],
+    ["超过一千字的单行", 1, "长".repeat(1000), "[Pasted text #2]", true],
+    ["框里只有原来的占位符", 12, "", "", false],
+    ["四行，行数相符", 4, "", "[Pasted text #2 +3 lines]", true],
+    ["四行，行数偏少", 4, "", "[Pasted text #2 +1 line]", false],
+    ["四行，没有折叠但原文完整", 4, "", "第 1 项\n  第 2 项\n  第 3 项\n  第 4 项", true],
+    ["801 字单行，没有回显", 1, "长".repeat(800), "", false],
+  ] as [string, number, string, string, boolean][])("Claude 折叠粘贴只按新占位符的行数核对：%s", async (_, rows, tail, shown, accepted) => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter: any = createAdapterStub();
+    // 人工发送允许框里先有草稿，其中的占位符不能算作本次。
+    const old = "❯ [Pasted text #1 +11 lines]";
+    const lines = ["──────", old, "──────", "? for shortcuts"];
+    adapter.readCursorTextSnapshot.mockImplementation(() => ({ lines: [...lines], text: lines.join("\n"), startAbsY: 0, cursorAbsY: 1, cursorX: 30 }));
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    tm.setPty("tab", "tty");
+    const text = Array.from({ length: rows }, (_, i) => `第 ${i + 1} 项`).join("\n") + tail;
+    const sending = tm.sendTextAndEnter("tab", text, { providerId: "claude", terminalMode: "pwsh" }).catch(() => false);
+    await vi.advanceTimersByTimeAsync(100);
+    lines[1] = old + shown;
+    host.emitData("tty", "frame");
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(await sending).toBe(accepted);
+    expect(host.write.mock.calls.filter(([, key]) => key === "\r")).toHaveLength(accepted ? 1 : 0);
     tm.disposeAll(false);
   });
 
@@ -673,6 +725,8 @@ describe("TerminalManager（长文本发送策略）", () => {
     await expect(tm.sendText("tab", "检查", options)).rejects.toThrow("occupied");
     expect(host.write.mock.calls).toEqual([["tty", "\x07"]]);
     lines[1] = "❯";
+    const submitted = foldClaudePaste(adapter, lines);
+    host.write.mockImplementation((_, key) => submitted(key));
     const next = "新".repeat(1000);
     await tm.sendText("tab", next, options);
     expect(adapter.paste.mock.calls).toEqual([[next]]);
@@ -1154,6 +1208,118 @@ describe("TerminalManager（长文本发送策略）", () => {
     expect(hostPty.write).toHaveBeenCalledWith("pty-codex-short-multi", "\r");
 
     await sending;
+    tm.disposeAll(false);
+  });
+
+  it.each([
+    ["codex", "中文末行在窄终端折行", "› ", ["第一步先看日志", "请核对输入框折行以后的回显内容，", "确认完整后立即提交，不要把正文留在输入框里。"], "第一步先看日志\n请核对输入框折行以后的回显内容，确认完整后立即提交，不要把正文留在输入框里。"],
+    ["codex", "末尾是多个短行", "› ", ["按下面的结果继续处理", "", "{", "  a: [", "    1", "  ]", "}"], "按下面的结果继续处理\n\n{\n\ta: [\n\t\t1\n\t]\n}"],
+    ["claude", "中文末行在窄终端折行", "❯ ", ["一", "二", "三", "四", "五", "请核对输入框折行以后的回显内容，", "确认完整后立即提交。"], "一\n二\n三\n四\n五\n请核对输入框折行以后的回显内容，确认完整后立即提交。"],
+    // 物理行会裁掉尾部空格，空输入框只剩提示符本身。
+    ["codex", "空提示符没有尾空格", "› ", ["第一步先看日志", "请核对输入框折行以后的回显内容，", "确认完整后立即提交。"], "第一步先看日志\n请核对输入框折行以后的回显内容，确认完整后立即提交。", "›"],
+    ["codex", "Ultra 档空提示符没有尾空格", "» ", ["第一步先看日志", "请核对输入框折行以后的回显内容，", "确认完整后立即提交。"], "第一步先看日志\n请核对输入框折行以后的回显内容，确认完整后立即提交。", "»"],
+    ["claude", "空提示符没有尾空格", "❯ ", ["一", "二", "三", "四", "五", "请核对输入框折行以后的回显内容，", "确认完整后立即提交。"], "一\n二\n三\n四\n五\n请核对输入框折行以后的回显内容，确认完整后立即提交。", "❯"],
+    ["claude", "大于号提示符后有提示文字", "> ", ["一", "二", "三", "四", "五", "请核对输入框折行以后的回显内容，", "确认完整后立即提交。"], "一\n二\n三\n四\n五\n请核对输入框折行以后的回显内容，确认完整后立即提交。"],
+    ["claude", "大于号空提示符且正文末行是引用", "> ", ["一", "二", "三", "四", "请按下面这句引用处理", "> 好"], "一\n二\n三\n四\n请按下面这句引用处理\n> 好", ">"],
+  ])("%s %s时，只按本次回显提交一次，不把上一条相同消息当作回显", async (providerId, _name, prompt, rows, text, idle = prompt + "提示文字") => {
+    vi.useFakeTimers();
+    const adapter: any = createAdapterStub();
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const sent = rows.map((row, i) => (i ? "  " : prompt) + row);
+    let input = [idle];
+    adapter.readCursorTextSnapshot.mockImplementation(({ linesBefore }: { linesBefore: number }) => ({
+      bufferType: "alternate", text: [...sent, "", "• 好的", "", ...input].slice(-linesBefore - 1).join("\n"),
+    }));
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", text, { providerId, terminalMode: "pwsh" });
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(host.write).not.toHaveBeenCalledWith("tty", "\r");
+    input = sent;
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(await sending).toBe(true);
+    expect(host.write.mock.calls.filter(([, key]) => key === "\r")).toHaveLength(1);
+    tm.disposeAll(false);
+  });
+
+  const repeatedTail = "第一行mnopqrstuvwxyz0123456789\nabcdefghijklmnopqrstuvwxyz0123456789";
+  const pending = "- 等待人工确认结果";
+  const rule = "─".repeat(40);
+  const topRule = "─── ↑ 9 more ".padEnd(40, "─");
+  const old = ["❯ 一", "  二", "  三", "  四", "  第一行mnopqrstuvwxyz0123456789", "  abcdefghijklmnopqrstuvwxyz0123456789"];
+  /** Codex 滚出后在首行最右列画箭头，表情在字符串里比屏幕上少一列。 */
+  const marked = (row: string, columns = 40) => "› " + row + " ".repeat(columns - 3 - [...row].reduce((n, c) => n + (c > "\u2e80" ? 2 : 1), 0)) + "↑";
+  const middle = "intro\nthese are the previous lines\ncheck this sentence\nmore text\ncheck this sentence";
+  const preface = Array.from({ length: 25 }, (_, i) => `前情说明${i}`);
+  it.each([
+    ["codex", "末行带空格且去空白后很短", "x\na b c d e", ["›"], ["› x", "  a b c d e"]],
+    ["codex", "首行结尾与末行相同", repeatedTail, ["› 第一行mnopqrstuvwxyz0123456789"], ["› 第一行mnopqrstuvwxyz0123456789", "  abcdefghijklmnopqrstuvwxyz0123456789"]],
+    ["codex", "首行结尾与末行相同且窄屏折行", repeatedTail, ["› 第一行mnopqrstuv", "  wxyz0123456789"], ["› 第一行mnopqrstuv", "  wxyz0123456789", "  abcdefghijklmnop", "  qrstuvwxyz012345", "  6789"]],
+    ["codex", "三行完全相同", [pending, pending, pending].join("\n"), ["› " + pending, "  " + pending], ["› " + pending, "  " + pending, "  " + pending]],
+    ["codex", "大量重复行超出输入框高度", ["逐条处理下面的清单", ...Array(40).fill(pending)].join("\n"), ["› 逐条处理下面的清单", ...Array(5).fill("  " + pending)], ["› " + pending, ...Array(17).fill("  " + pending)]],
+    ["codex", "开头已滚出且只显示到前一处相同片段", [...preface, repeatedTail].join("\n"), ["› 前情说明15", ...preface.slice(16).map(v => "  " + v), "  第一行mnopqrstuvwxyz0123456789"], ["› 前情说明16", ...preface.slice(17).map(v => "  " + v), "  第一行mnopqrstuvwxyz0123456789", "  abcdefghijklmnopqrstuvwxyz0123456789"]],
+    ["codex", "无边线的输入框放不下大量重复行", ["逐条处理下面的清单", ...Array(40).fill(pending)].join("\n"), ["› 逐条处理下面的清单", ...Array(5).fill("  " + pending)], ["› " + pending, ...Array(17).fill("  " + pending)], ""],
+    ["codex", "开头已滚出且相同片段后仍有正文", middle, ["› check this sentence", "  more text"], ["› more text", "  check this sentence"]],
+    ["codex", "无边线且相同片段后仍有正文", middle, ["› check this sentence", "", "  more text"], ["› more text", "  check this sentence"], ""],
+    ["claude", "开头已滚出且相同片段后仍有正文", "zero\n" + middle, ["❯ check this sentence", "  more text"], ["❯ more text", "  check this sentence"]],
+    // 以下画面照真实 Codex 0.180 和 Claude 2.1.358 的画法，边线与终端同宽。
+    ["codex", "开头已滚出且停在末尾换行处", ["开头", ...Array(20).fill("- 等待确认")].join("\n"), [marked("- 等待确认"), ...Array(6).fill("  - 等待确认"), ""], [marked("- 等待确认"), ...Array(7).fill("  - 等待确认")], rule],
+    ["codex", "每行恰好占满而多出空行", ["开头", ...Array(9).fill("y".repeat(37))].join("\n"), [marked(""), "  " + "y".repeat(37), "", "  " + "y".repeat(37), "", ""], [marked("y".repeat(37)), "", "  " + "y".repeat(37), "", "  " + "y".repeat(37), ""], rule],
+    ["codex", "末行只写了一半", ["开头", ...Array(9).fill("y".repeat(50))].join("\n"), [marked("y".repeat(37)), "  " + "y".repeat(13), "  " + "y".repeat(37), "  " + "y".repeat(13), "  " + "y".repeat(13)], [marked("y".repeat(13)), "  " + "y".repeat(37), "  " + "y".repeat(13), "  " + "y".repeat(37), "  " + "y".repeat(13)], rule],
+    ["codex", "正文自带箭头和表情", ["开头", ...Array(20).fill("✅ 向上 ↑")].join("\n"), ["› 开头", "  ✅ 向上 ↑", "  ✅ 向上 ↑"], [marked("✅ 向上 ↑", 39), ...Array(5).fill("  ✅ 向上 ↑")], rule],
+    ["claude", "滚出后不画提示符且上方有相同旧消息", "一\n二\n三\n四\n" + repeatedTail, [...old, "● 好的", topRule, "  四", "  第一行mnopqrstuvwxyz0123456789", rule], [...old, "● 好的", topRule, "  第一行mnopqrstuvwxyz0123456789", "  abcdefghijklmnopqrstuvwxyz0123456789", rule], ""],
+    ["claude", "首行结尾与末行相同", "一\n二\n三\n四\n" + repeatedTail, ["❯ 一", "  二", "  三", "  四", "  第一行mnopqrstuvwxyz0123456789"], ["❯ 一", "  二", "  三", "  四", "  第一行mnopqrstuvwxyz0123456789", "  abcdefghijklmnopqrstuvwxyz0123456789"]],
+    ["gemini", "末行带空格且去空白后很短", "x\na b c d e", [" >   Type your message or @path/to/file"], [" > x", "   a b c d e"]],
+    ["antigravity", "末行带空格且去空白后很短", "x\na b c d e", [">"], ["> x", "  a b c d e"]],
+    ["antigravity", "多个短行超出读取范围", "按以下处理\n甲\n乙\n丙\n丁", [">"], ["> 按以下处理", "  甲", "  乙", "  丙", "  丁"]],
+    ["grok", "末行带空格且去空白后很短", "x\na b c d e", ["❯"], ["❯ x", "  a b c d e"]],
+  ])("%s %s时，状态刷新和部分回显都不回车，完整回显后只提交一次", async (providerId, _name, text, partial, complete, footer = "──────") => {
+    vi.useFakeTimers();
+    const adapter: any = createAdapterStub();
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    let input: string[] = [];
+    adapter.readCursorTextSnapshot.mockImplementation(({ linesBefore }: { linesBefore: number }) => ({
+      bufferType: "alternate", text: [...["• 好的", "", ...input].slice(-linesBefore - 1), footer].join("\n"),
+    }));
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", text, { providerId, terminalMode: "pwsh" });
+    // Grok 先处理附件再订阅输出，等粘贴开始后再模拟刷新。
+    await vi.advanceTimersByTimeAsync(0);
+    input = partial;
+    host.emitData("tty", "状态刷新");
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(host.write).not.toHaveBeenCalledWith("tty", "\r");
+    input = complete;
+    host.emitData("tty", "正文回显");
+    await vi.advanceTimersByTimeAsync(1500);
+    expect(host.write.mock.calls.filter(([, key]) => key === "\r")).toHaveLength(1);
+    expect(await sending).toBe(true);
+    tm.disposeAll(false);
+  });
+
+  it("开头已滚出时，画面还在变化就不回车，静止后只提交一次", async () => {
+    vi.useFakeTimers();
+    const adapter: any = createAdapterStub();
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const text = ["开头", ...Array(12).fill("- 甲\n- 等待确认")].join("\n");
+    let input = ["›"];
+    adapter.readCursorTextSnapshot.mockImplementation(() => ({ bufferType: "alternate", text: [...input, rule].join("\n") }));
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", text, { providerId: "codex", terminalMode: "pwsh" });
+    // 慢机逐段重画，每一帧都恰好像是正文结尾。
+    for (const rows of [3, 5, 7, 9]) {
+      input = Array.from({ length: rows }, (_, i) => (i % 2 ? "  - 甲" : i ? "  - 等待确认" : marked("- 等待确认")));
+      await vi.advanceTimersByTimeAsync(320);
+      expect(host.write).not.toHaveBeenCalledWith("tty", "\r");
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(host.write.mock.calls.filter(([, key]) => key === "\r")).toHaveLength(1);
+    expect(await sending).toBe(true);
     tm.disposeAll(false);
   });
 
