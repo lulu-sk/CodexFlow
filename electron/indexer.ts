@@ -30,7 +30,7 @@ import { parseGeminiSessionFile, deriveGeminiProjectHashCandidatesFromPath } fro
 import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
 import { resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile, readGrokChildren } from "./agentSessions/grok/parser";
-import { filterCodexHistoryPreviewText } from "./agentSessions/shared/preview";
+import { filterCodexHistoryPreviewText, isWinOrWslPathLineForPreview } from "./agentSessions/shared/preview";
 import { estimateHistoryDetailBytes, HISTORY_DETAIL_CACHE_BYTES } from "./agentSessions/shared/detail-cache-budget";
 import { isNewerCodexRollout, openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
 import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
@@ -59,7 +59,7 @@ export type FileSig = {
   grokChildren?: string[];
   parserRevision?: number;
 };
-type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean; geminiContextOnly?: boolean };
+type IndexSummary = HistorySummary & { providerId: ProviderId; dirKey: string; projectHash?: string; codexHistoryResolved?: boolean; codexPreviewRevision?: number; geminiContextOnly?: boolean };
 type Details = {
   providerId: ProviderId;
   id: string;
@@ -192,6 +192,7 @@ type DirKeyResolutionState = {
 const DETAILS_CACHE_LIMIT = 8;
 // 历史首条输入预览的索引长度上限：用于搜索匹配（展示仍由前端自行截断）
 const HISTORY_PREVIEW_SEARCH_MAX_CHARS = 240;
+const CODEX_PREVIEW_REVISION = 1;
 
 /**
  * 从 Codex 事件中提取 App Server 生成的线程名。
@@ -987,8 +988,12 @@ async function upsertIndexedFile(
     && !previousSummary.codexHistoryResolved;
   const needsGeminiContextCheck = providerId === "gemini" && previousSummary && !previousSummary.preview
     && previousSummary.geminiContextOnly === undefined && /\.jsonl$/i.test(before.filePath);
+  // 旧解析留下空预览或自动前缀的主会话各重读一次，读完仍无预览也不再重复。
+  const needsCodexPreview = providerId === "codex" && previousSummary && previousSummary.codexPreviewRevision !== CODEX_PREVIEW_REVISION
+    && previousSummary.codexRelationship?.kind !== "subagent"
+    && (!previousSummary.preview || /^<(?:recommended_plugins|image)\b/i.test(previousSummary.preview));
   const dependencies = det.files[k]?.details.codexHistoryDependencies;
-  if (isSameFileSignature(prev, sig) && !needsHistoryBase && !needsGeminiContextCheck
+  if (isSameFileSignature(prev, sig) && !needsHistoryBase && !needsGeminiContextCheck && !needsCodexPreview
     && (providerId !== "codex" || !dependencies || areCodexHistoryDependenciesCurrent(dependencies))) return "unchanged";
 
   if (providerId === "grok") {
@@ -1039,7 +1044,7 @@ async function upsertIndexedFile(
   try { getDetailsCache().delete(k); } catch {}
   det.files[k] = { sig, details: slimDetails };
   const summary = buildIndexSummary(providerId, before.filePath, details);
-  if (providerId === "codex") summary.codexHistoryResolved = true;
+  if (providerId === "codex") Object.assign(summary, { codexHistoryResolved: true, codexPreviewRevision: CODEX_PREVIEW_REVISION });
   writeIndexedFile(ix, k, { sig, summary });
   ix.savedAt = Date.now();
   det.savedAt = Date.now();
@@ -1383,6 +1388,21 @@ function titleFromFilename(filePath: string): string {
 
 const oversizedCodexReads = new Map<string, { error: CodexHistoryReadLimitError; dependencies: CodexHistoryDependency[] }>();
 
+/** 去掉自动插入的插件推荐和图片占位，只用于列表预览，不改变正文和共享过滤规则。 */
+function codexPreviewText(text: string): string {
+  const body = text.replace(/^\s*<recommended_plugins>[\s\S]*?<\/recommended_plugins>/i, "").trim();
+  return /^<\/?image\b[^>]*>$/i.test(body) ? "" : filterCodexHistoryPreviewText(body);
+}
+
+/** 读取其他会话委派给当前会话的任务，忽略当前会话自己派出的任务。 */
+function codexDelegatedTask(record: any, sessionId: string): string {
+  const { type, namespace, name, output } = (record?.type === "response_item" && record.payload) || {};
+  if (type !== "function_call_output" || namespace !== "codex_tui" || typeof output !== "string"
+    || (name !== "create_thread" && name !== "send_message_to_thread")) return "";
+  const match = /^\s*<codex_delegation>\s*<source_thread_id>([^<]+)<\/source_thread_id>\s*<input>([\s\S]*)<\/input>\s*<\/codex_delegation>\s*$/.exec(output);
+  return match && match[1].trim() !== sessionId ? codexPreviewText(match[2]) : "";
+}
+
 /** 解析摘要与详情；未变化的超限来源复用原错误，避免后台反复解压同一大文件。 */
 async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnly?: boolean }): Promise<Details> {
   const failureKey = canonicalKey(fp);
@@ -1399,6 +1419,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
   let cwd: string = "";
   let dirKey: string = "";
   let preview: string | undefined = undefined;
+  let fallbackPreview = ""; // 委派任务或仅有路径的输入，整个会话没有其他预览时才使用
   let resumeMode: 'modern' | 'legacy' | 'unknown' = 'unknown';
   let resumeId: string | undefined = undefined;
   let runtimeShell: RuntimeShell = 'unknown';
@@ -1462,6 +1483,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
               title = threadName;
               preview = threadName.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS);
             }
+            if (!preview && !fallbackPreview) fallbackPreview = codexDelegatedTask(obj, resumeId || id);
             if (runtimeShell === 'unknown') {
               // 数据块到达时已检查过上下文，每行只需补查记录自身。
               const hint = detectRuntimeShellFromContent(obj);
@@ -1590,7 +1612,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
                       const t = String((it as any)?.text || '').trim();
                       if (t) {
                         // 预览行级过滤：跳过路径/空行，直到遇到有效内容
-                        const filtered = filterCodexHistoryPreviewText(t);
+                        const filtered = codexPreviewText(t);
                         if (filtered) { preview = filtered.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS); break; }
                       }
                     }
@@ -1601,8 +1623,10 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
                       if (ty === 'instructions' || ty === 'environment_context') continue;
                       const t = String((it as any)?.text || '').trim();
                       if (t) {
-                        const filtered = filterCodexHistoryPreviewText(t);
+                        const filtered = codexPreviewText(t);
                         if (filtered) { preview = filtered.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS); break; }
+                        const line = t.split(/\r?\n/, 1)[0].trim();
+                        if (!fallbackPreview && isWinOrWslPathLineForPreview(line)) fallbackPreview = line.replace(/^[`"']|[`"']$/g, "");
                       }
                     }
                   }
@@ -1742,6 +1766,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         if (cwd) dirKey = dirKeyFromCwd(cwd); else dirKey = dirKeyOf(fp);
         if (runtimeShell === 'unknown') runtimeShell = detectRuntimeShell(fp);
         const finalResumeId = resumeId || id;
+        preview ||= fallbackPreview.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS) || undefined;
         // 在生成标题前复制短预览，避免 V8 的字符串切片让整条长消息常驻索引。
         if (preview) preview = structuredClone(preview);
         resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexInput, codexHistoryDependencies: historyStream.codexHistoryDependencies });

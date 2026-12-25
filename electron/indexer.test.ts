@@ -1123,6 +1123,61 @@ describe("electron/indexer Codex preview", () => {
     expect(summaries[0].preview || "").not.toContain("# Files mentioned by the user");
   });
 
+  /** 生成一条 Codex 用户消息，每段文字各占一个内容项。 */
+  const codexUserMessage = (...texts: string[]) => ({ type: "response_item", payload: { type: "message", role: "user", content: texts.map((text) => ({ type: "input_text", text })) } });
+  /** 生成一条由其他会话写入的委派记录。 */
+  const codexDelegation = (name: string, source: string, input: string) => ({ type: "response_item", payload: { type: "function_call_output", namespace: "codex_tui", name,
+    output: `<codex_delegation>\n<source_thread_id>${source}</source_thread_id>\n<input>${input}</input>\n</codex_delegation>` } });
+  const codexPlugins = "<recommended_plugins>\n自动推荐\n</recommended_plugins>";
+
+  it.each([
+    ["插件推荐与提问分开", [codexUserMessage(codexPlugins, "修复登录")], "修复登录", true],
+    ["插件推荐与提问合并", [codexUserMessage(codexPlugins + "\n\n修复登录")], "修复登录", true],
+    ["图片占位", [codexUserMessage("<image name=[Image #1]>", "</image>", "看这张图")], "看这张图", true],
+    ["新建会话的委派任务", [codexDelegation("create_thread", "parent", "\n整理文档\n细节")], "整理文档", false],
+    ["发给会话的委派任务", [codexDelegation("send_message_to_thread", "parent", "继续整理")], "继续整理", false],
+    ["只有路径", [codexUserMessage("`docs/plan.md`")], "docs/plan.md", false],
+    ["自己派出的任务", [codexDelegation("create_thread", "session", "派出的任务")], undefined, true],
+    ["只有自动内容", [codexUserMessage(codexPlugins), codexUserMessage("<image name=[Image #1]>", "</image>")], undefined, true],
+  ] as const)("Codex 预览来源：%s，后续提问和线程名仍优先", async (_name, records, preview, keepsFirst) => {
+    const meta = { type: "session_meta", payload: { id: "session", cwd: "/workspace/project" } };
+    const later = codexUserMessage("后续提问");
+    for (const [lines, expected] of [
+      [[meta, ...records], preview],
+      [[meta, ...records, later], keepsFirst && preview ? preview : "后续提问"],
+      [[meta, ...records, later, { type: "event_msg", payload: { type: "thread_name_updated", thread_name: "线程名" } }], "线程名"],
+    ] as const) {
+      const filePath = await createCodexSessionFile([...lines]);
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+      const summary = getIndexedSummaries().find((item) => item.filePath === filePath)!;
+      expect(summary.preview).toBe(expected);
+      expect(historySessionLabel(summary)).toBe(expected ?? "2026-04-29 03:35:01");
+    }
+  });
+
+  it("旧 Codex 索引只重读预览异常的主会话，各一次，引擎标题保留", async () => {
+    const meta = { type: "session_meta", payload: { id: "session", cwd: "/workspace/project" } };
+    for (const [oldPreview, records, kind, preview, refreshed] of [
+      ["<recommended_plugins>", [codexUserMessage(codexPlugins, "修复登录")], "main", "修复登录", true],
+      ["<image name=[Image #1]>", [codexUserMessage("<image name=[Image #1]>", "看图")], undefined, "看图", true],
+      [undefined, [codexDelegation("create_thread", "parent", "整理文档")], "main", "整理文档", true],
+      [undefined, [], "main", undefined, true],
+      [undefined, [codexDelegation("create_thread", "parent", "整理文档")], "subagent", undefined, false],
+      ["正常预览", [codexUserMessage("修复登录")], "main", "正常预览", false],
+    ] as const) {
+      const filePath = await createCodexSessionFile([meta, ...records]);
+      await reconcileIndexedHistoryFile(filePath, "codex");
+      const { summary } = (global as any).__indexer.index.files[filePath.replace(/\\/g, "/").toLowerCase()];
+      delete summary.codexPreviewRevision;
+      Object.assign(summary, { preview: oldPreview, agentTitle: "引擎标题", codexRelationship: kind && { kind } });
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe(refreshed ? "updated" : "unchanged");
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("unchanged");
+      const current = (global as any).__indexer.index.files[filePath.replace(/\\/g, "/").toLowerCase()].summary;
+      expect(current).toMatchObject({ preview, agentTitle: "引擎标题" });
+      expect(historySessionLabel(current)).toBe("引擎标题");
+    }
+  });
+
   it("索引摘要会跳过 goal 内部上下文和前置路径行生成标题", async () => {
     const filePath = await createCodexSessionFile([
       {
