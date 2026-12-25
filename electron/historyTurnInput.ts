@@ -105,7 +105,8 @@ export async function readHistoryTurnInput(item: IndexedHistoryRecoveryItem, cur
         const body = row.message?.content;
         if (Array.isArray(body) && body.every(part => part?.type === "tool_result")) continue;
         text = typeof body === "string" ? body : body?.length === 1 && body[0]?.type === "text" ? body[0].text : "";
-        if (row.rowSource === "local" && !row.promptSource && typeof text === "string" && /^<command-(message|name)>/.test(text)) return;
+        // 命令未等到配对的说明，或由插件触发时，标签原文不能当成手写输入。
+        if ((row.rowSource === "local" || row.origin) && !row.promptSource && typeof text === "string" && /^<command-(message|name)>/.test(text)) return;
       }
     } else if (providerId === "gemini") {
       const session = row?.$set?.sessionId ?? row?.sessionId;

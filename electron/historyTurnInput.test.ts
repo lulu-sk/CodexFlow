@@ -81,6 +81,8 @@ const claudeCommand = { type: "user", sessionId: "session", rowSource: "local", 
   turnPromptId: "turn", uuid: "cmd", message: { content: claudeEcho + "\n<command-args>" + text + "</command-args>" } };
 const claudeSkill = { type: "user", sessionId: "session", rowSource: "local", promptId: "turn", parentUuid: "cmd",
   isMeta: true, turnCompanion: true, timestamp: new Date(at + 10).toISOString(), message: { content: [{ type: "text", text }] } };
+const { rowSource: _rowSource, ...claudeCommandBase } = claudeCommand;
+const claudeHumanCommand = { ...claudeCommandBase, origin: { kind: "human" }, turnOrigin: "human" };
 it("Claude 首轮只有技能命令时索引保留预览，未配对和工具调用仍不算用户输入", async () => {
   const filePath = path.join(root, "session.jsonl");
   for (const companion of [claudeSkill, { ...claudeSkill, parentUuid: "other" }, { ...claudeSkill, sourceToolUseID: "tool" }]) {
@@ -90,12 +92,34 @@ it("Claude 首轮只有技能命令时索引保留预览，未配对和工具调
   }
 });
 
+it("Claude 新版真人命令单行即可预览，插件、手写和来源矛盾的同形记录不算", async () => {
+  const filePath = path.join(root, "session.jsonl");
+  const { turnOrigin: _turnOrigin, ...withoutTurnOrigin } = claudeHumanCommand;
+  for (const [record, preview] of [
+    [claudeHumanCommand, command], [withoutTurnOrigin, command],
+    [{ ...claudeHumanCommand, origin: { kind: "plugin" }, turnOrigin: "system" }, undefined],
+    [{ ...claudeHumanCommand, turnOrigin: "system" }, undefined],
+    [{ ...claudeHumanCommand, promptSource: "typed" }, undefined],
+    [{ ...claudeHumanCommand, rowSource: "harness" }, undefined],
+    [{ ...claudeCommand, origin: { kind: "plugin" } }, undefined],
+    [{ ...claudeHumanCommand, isSidechain: true }, undefined],
+    [{ ...claudeHumanCommand, sourceToolUseID: "tool" }, undefined],
+    [{ ...claudeHumanCommand, message: { ...claudeHumanCommand.message, isMeta: true } }, undefined],
+    [{ ...claudeHumanCommand, message: { ...claudeHumanCommand.message, promptSource: "system" } }, undefined],
+    [claudeCommandBase, undefined],
+  ] as const) {
+    await writeFile(filePath, JSON.stringify(record) + "\n" + JSON.stringify(claudeSkill));
+    expect((await parseClaudeSessionFile(filePath, await stat(filePath), { summaryOnly: true })).preview).toBe(preview);
+  }
+});
+
 const geminiSkill = { type: "user", timestamp, content: [{ text }], displayContent: [{ text: "/sample " }, { text }] };
 const grokInput = { sessionId: "session", _meta: { agentTimestampMs: at }, update: { sessionUpdate: "user_message_chunk",
   _meta: { interjection: true }, content: { type: "text", text: "<user_query>\n" + command + "\n</user_query>", _meta: { displayText: command } } } };
 
 it.each([
   ["claude", "session.jsonl", [claudeCommand, claudeSkill], claudeCommand.message.content],
+  ["claude", "session.jsonl", [claudeHumanCommand, claudeSkill], claudeCommand.message.content],
   ["gemini", "chat.jsonl", [geminiSkill], text],
   ["grok", "updates.jsonl", [{ method: "session/update", params: grokInput }], grokInput.update.content.text],
   ["antigravity", "brain/session/.system_generated/logs/transcript_full.jsonl", [{ type: "USER_INPUT", source: "USER_EXPLICIT",
@@ -114,7 +138,7 @@ it.each([
   expect(deliveries).toEqual([1]);
 });
 
-it("Claude 只还原同轮配对的技能命令，保留无参数、多行、手写标签和分批落盘的原文", async () => {
+it.each([["旧版", claudeCommand], ["新版", claudeHumanCommand]])("Claude %s只还原同轮配对的技能命令，保留无参数、多行、手写标签和分批落盘的原文", async (_name, claudeCommand) => {
   const filePath = path.join(root, "session.jsonl");
   const session = { providerId: "claude", filePath, resumeId: "session" };
   for (const args of ["", "第一行\n<one> & value"]) {
@@ -134,7 +158,11 @@ it("Claude 只还原同轮配对的技能命令，保留无参数、多行、手
     await writeFile(filePath, JSON.stringify(claudeCommand) + "\n" + JSON.stringify({ ...claudeSkill, ...invalid }));
     expect(await readHistoryTurnInput(session)).toBeUndefined();
   }
+  // 插件命令只写入一半时，也不能把标签原文交给恰好输入同样文字的标签。
+  await writeFile(filePath, JSON.stringify({ ...claudeCommand, origin: { kind: "plugin" } }));
+  expect(await readHistoryTurnInput(session)).toBeUndefined();
   for (const invalid of [{ promptSource: "typed" }, { turnPromptId: "other" }, { timestamp: undefined }, { isSidechain: true },
+    { origin: { kind: "plugin" } }, { turnOrigin: "system" }, { rowSource: "harness" },
     { message: { content: claudeEcho.replace("/sample", "/other") } }]) {
     await writeFile(filePath, JSON.stringify({ ...claudeCommand, ...invalid }) + "\n" + JSON.stringify(claudeSkill));
     expect(await readHistoryTurnInput(session)).toBeUndefined();

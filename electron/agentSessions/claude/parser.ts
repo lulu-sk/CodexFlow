@@ -12,7 +12,7 @@ import { dirKeyFromCwd, dirKeyOfFilePath, tidyPathCandidate } from "../shared/pa
 import { isWinOrWslPathLineForPreview } from "../shared/preview";
 import { claudeAgentParent } from "../shared/relations";
 import { HistoryQuestions } from "../shared/questions";
-import { claudeSkillInput, normalizeClaudeHistoryRecord, splitClaudeUserContext } from "./user-context";
+import { claudeSkillInput, isClaudeSkillInput, normalizeClaudeHistoryRecord, splitClaudeUserContext } from "./user-context";
 import type { HistoryLineLocation } from "../../historyLineReader";
 
 export type ClaudeParseOptions = {
@@ -172,7 +172,9 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         }
 
         if (!obj) return;
+        const skillInput = isClaudeSkillInput(obj);
         // 只有技能命令的首轮也需要预览，否则索引会按仅含助手输出过滤掉整个会话。
+        if (!preview && skillInput) preview = obj.message.content.split(/\r?\n/, 1)[0].trim();
         if (!preview) {
           // 已确认的斜杠命令不能再按文件路径清洗。
           if (previous) preview = claudeSkillInput(previous, obj)?.split(/\r?\n/, 1)[0].trim();
@@ -185,7 +187,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
             isMeta, isCompactSummary, promptSource, toolUseResult } = obj;
           opts?.detailIndex?.mapRecord({ type, uuid, timestamp, ts, time, cwd, project, workingDirectory, working_dir, sessionId, session_id, session,
             turnPromptId, turnOrigin, sourceToolAssistantUUID, promptId, message, role, sender, content, text,
-            isMeta, isCompactSummary, promptSource, toolUseResult: toolUseResult?.answers ? { answers: toolUseResult.answers, annotations: toolUseResult.annotations } : undefined }, location);
+            isMeta, isCompactSummary, promptSource, skillInput: skillInput || undefined, toolUseResult: toolUseResult?.answers ? { answers: toolUseResult.answers, annotations: toolUseResult.annotations } : undefined }, location);
         }
 
         trySetRawDate(obj?.timestamp ?? obj?.ts ?? obj?.time);
@@ -210,7 +212,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         const { primaryText, toolBlocks, thinkingText } = extractClaudeContent(messageObj ?? obj, !!opts?.onMessage);
 
         if (role === "user" && primaryText) {
-          const content = splitClaudeUserContext(primaryText, {
+          const content = skillInput ? [{ type: "input_text", text: primaryText }] : splitClaudeUserContext(primaryText, {
             isMeta: obj?.isMeta === true || messageObj?.isMeta === true,
             isCompactSummary: obj?.isCompactSummary === true || messageObj?.isCompactSummary === true,
             promptSource: obj?.promptSource ?? messageObj?.promptSource,

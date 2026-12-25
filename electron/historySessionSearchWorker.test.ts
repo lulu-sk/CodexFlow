@@ -188,6 +188,25 @@ it("Claude 问答可按题目和批注搜索，不收录请求快照或其他工
   expect(await search("内部记录")).toEqual({ positions: [], status: "ready" });
 });
 
+it("Claude 技能命令的首行和后续行都能搜到，技能说明不收录，旧版正文会重建", async () => {
+  const filePath = records("skill.jsonl", [
+    { type: "user", origin: { kind: "human" }, message: { role: "user", content: "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>命令首行\n命令末行</command-args>" } },
+    { type: "user", isMeta: true, message: { role: "user", content: [{ type: "text", text: "技能说明" }] } },
+    { type: "user", origin: { kind: "plugin" }, message: { role: "user", content: "<command-message>sample</command-message>\n<command-name>/sample</command-name>\n<command-args>插件首行\n插件末行</command-args>" } },
+  ]);
+  const sources: SessionSearchSource[] = [{ providerId: "claude", filePath }];
+  expect(await search("/sample 命令首行", { sources })).toEqual({ positions: [0], status: "ready" });
+  expect(await search("命令末行")).toEqual({ positions: [0], status: "ready" });
+  for (const text of ["技能说明", "command-args", "插件首行", "插件末行"]) expect((await search(text)).positions).toEqual([]);
+  const SQLite = require("better-sqlite3");
+  const db = new SQLite(dbPath);
+  try { db.prepare("UPDATE sources SET signature = replace(signature, 'claude-v3|', 'claude-v2|')").run(); }
+  finally { db.close(); }
+  expect(index.search({ dbPath, query: "命令首行", sources })).toMatchObject({ positions: [], status: "indexing" });
+  expect(await index.sync({ dbPath, sources })).toMatchObject({ written: 1 });
+  expect(await search("命令首行")).toEqual({ positions: [0], status: "ready" });
+});
+
 it("读取各引擎的正文和辅助日志，跳过注入、思考及工具内容", async () => {
   const claude = records("claude.jsonl", [
     { type: "user", message: { role: "user", content: "<system-reminder>internal-only</system-reminder>\nClaude 正文" } },
