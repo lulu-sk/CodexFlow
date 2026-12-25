@@ -9141,7 +9141,7 @@ export default function CodexFlowManagerUI() {
   const inputHeightByTabRef = useRef(new Map<string, number>());
   const [scheduleDialog, setScheduleDialog] = useState<{ input: ScheduledMessageInput; id?: string; draft?: string; chips?: PathChip[] } | null>(null);
   const scheduledMessageTasks = useScheduledMessages((task, held) => sendCommand(task, false, held), async (task) => {
-    if (ptyByTabRef.current[task.tabId] !== task.ptyId || !await tm.waitForPromptOutput(task.tabId)) return false;
+    if (ptyByTabRef.current[task.tabId] !== task.ptyId || !await tm.waitForPromptOutput(task.tabId) || await tm.isEditorClosing(task.ptyId)) return false;
     const tab = (tabsByProjectRef.current[task.projectId] || []).find((item) => item.id === task.tabId);
     return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId
       // 预约栏本身会改变终端高度。先等缩放和回放结束，再领取，避免中途取消已写入的草稿。
@@ -11348,7 +11348,7 @@ export default function CodexFlowManagerUI() {
   /**
    * 将输入区内容发送到当前标签页，等待引擎工作信号再开始计时。
    */
-  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks"> & { imagePaths?: string[]; initial?: boolean }, linked = false, held?: (reason: ScheduledMessage["error"]) => void): Promise<boolean> {
+  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks"> & { imagePaths?: string[]; initial?: boolean; authorized?: () => Promise<boolean> }, linked = false, held?: (reason: ScheduledMessage["error"], unsent: boolean) => void): Promise<boolean> {
     const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
@@ -11427,6 +11427,7 @@ export default function CodexFlowManagerUI() {
         hasInputBlocks: scheduled ? !!scheduled.hasInputBlocks || !!scheduled.imagePaths?.length : !!chipsByTab[targetTab.id]?.length,
         duringTurn,
         initial: scheduled?.initial,
+        authorized: scheduled?.authorized,
         requireEmptyPrompt: !!scheduled,
         geminiWslEditorReady: !!geminiWslEditorReadyByTabRef.current[targetTab.id],
         geminiExternalEditorShortcut: geminiExternalEditorShortcutByTabRef.current[targetTab.id] || "auto",
@@ -11442,7 +11443,7 @@ export default function CodexFlowManagerUI() {
       if (ptyByTabRef.current[targetTab.id] !== pid) return false;
       const reason = error instanceof TerminalPasteError ? error.message : "";
       const specific = reason === "codex-limit" ? "codexLimit" : reason === "grok-picture" ? "grokPicture" : reason === "editor-timeout" ? "draftTimeout" : undefined;
-      if (specific) held?.(specific);
+      held?.(specific, error instanceof TerminalPasteError && error.unsent);
       if (!scheduled || (linked && specific)) {
         const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
           : reason === "occupied" || reason === "editor-busy" ? "terminal:draftOccupied"
@@ -14264,10 +14265,15 @@ export default function CodexFlowManagerUI() {
         const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
         if (!screen || !agentPromptReady(screen, provider, duringTurn)) continue;
         if (interrupted || hasPendingPromptInputForTab(tab.id)) break;
+        let unsent = false;
         const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
-          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial }, true);
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial, authorized }, true,
+        (_reason, clean) => { unsent = clean; });
         if (sent) return { ok: true, state: "submitted" };
-        if (action.mode === "send") return { ok: false, state: "unknown", error: "Delivery unconfirmed. Do not resend." };
+        // 确认没有写入时如实告知。快捷键可能已经发出，不自动改为排队补发。
+        if (action.mode === "send") return unsent
+          ? { ok: false, error: "Not sent. The tab was in use or its input was not ready. Check it before retrying" }
+          : { ok: false, state: "unknown", error: "Delivery unconfirmed. Do not resend." };
         break;
       }
     } finally { stop?.(); }

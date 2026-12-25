@@ -290,7 +290,7 @@ describe("应用内联动入口", () => {
     expect(deps.sendCommand).not.toHaveBeenCalled();
     expect(await deliver("pty", action, valid, true)).toMatchObject({ ok: true });
     expect(deps.sendCommand).toHaveBeenCalledOnce();
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: tab.id }), true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: tab.id }), true, expect.any(Function));
   });
 
   it("新会话延迟登记时整段提交一次，换绑后不投递", async () => {
@@ -301,7 +301,7 @@ describe("应用内联动入口", () => {
       return true;
     });
     expect(await deliver("new", action, valid, true)).toMatchObject({ ok: true });
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: "created" }), true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: action.text, tabId: "created" }), true, expect.any(Function));
     deps.ptyByTabRef.current.created = "replacement";
     expect(await deliver("new", action, valid, true)).toMatchObject({ ok: false });
     expect(deps.sendCommand).toHaveBeenCalledOnce();
@@ -312,9 +312,9 @@ describe("应用内联动入口", () => {
     await language.use(ICU).init({ lng: "zh", resources: { zh: { projects } } });
     const { run, deps } = createControlHarness(language.t.bind(language));
     await run({ op: "deliver", mode: "send", tabId: "agent", label: "", text: "BACC" });
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "BACC" }), true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "BACC" }), true, expect.any(Function));
     await run({ op: "deliver", mode: "reply", event: "done", fromTabId: "private-id", label: "示例", text: "海边拾光" });
-    expect(deps.sendCommand).toHaveBeenLastCalledWith(expect.objectContaining({ text: "海边拾光" }), true);
+    expect(deps.sendCommand).toHaveBeenLastCalledWith(expect.objectContaining({ text: "海边拾光" }), true, expect.any(Function));
     for (const text of ["", "  /exit", "\n!命令"]) {
       expect(await run({ op: "deliver", mode: "reply", event: "done", label: "示例", text })).toMatchObject({ ok: false });
     }
@@ -331,7 +331,7 @@ describe("应用内联动入口", () => {
     const event = { op: "deliver", event: "interrupted", fromTabId: "tab2", label, text: "" } as const;
     await run({ ...event, mode: "reply" });
     const text = "【other · claude #3】本轮任务已中断。";
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text }), true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text }), true, expect.any(Function));
     await run({ ...event, mode: "notify" });
     expect(deps.showNotice).toHaveBeenCalledWith({ title: text, message: "" });
     expect(deps.sendCommand).toHaveBeenCalledOnce();
@@ -488,11 +488,21 @@ describe("应用内联动入口", () => {
     expect(deps.confirmAction).toHaveBeenCalledTimes(3);
   });
 
+  it.each([true, false])("发送失败时说明正文是否确定未写入（%s），都不自动排队", async clean => {
+    const { deps, run } = createControlHarness();
+    deps.sendCommand.mockImplementation(async (...args: unknown[]) => { (args[2] as Function)(undefined, clean); return false; });
+    const result = await run({ op: "deliver", mode: "send", tabId: "agent", label: "", text: "核对" });
+    expect(result).toMatchObject(clean ? { ok: false, error: expect.stringContaining("Not sent") } : { ok: false, state: "unknown", error: expect.stringContaining("Do not resend") });
+    expect(result).not.toHaveProperty("deferred");
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ authorized: expect.any(Function) }), true, expect.any(Function));
+    if (clean) expect(result).not.toHaveProperty("state");
+  });
+
   it("投递须有空白代理输入框，普通命令行、草稿、忙碌、审批均不回车", async () => {
     const { deps, run } = createControlHarness();
     const message = { op: "deliver", mode: "send", tabId: "agent", label: "", text: "核对" } as const;
     await expect(run(message)).resolves.toMatchObject({ ok: true });
-    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "核对", ptyId: "pty" }), true);
+    expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ text: "核对", ptyId: "pty" }), true, expect.any(Function));
     deps.tm.readTerminalCursorTextSnapshot.mockReturnValueOnce({ lines: ["PS >"], cursorAbsY: 0, startAbsY: 0 });
     await expect(run(message)).resolves.toMatchObject({ ok: false });
     deps.codexProgramByTabRef.current.agent = { state: "blocked" };
@@ -1111,6 +1121,13 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(h.deps.claudeBlockedByTabRef.current).toEqual({});
     expect(h.deps.refreshClaudeBlock).toHaveBeenCalledOnce();
     expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", "下一条", expect.any(Object));
+  });
+
+  it("联动请求的有效性检查交给终端发送，填写期间撤销才能停下", async () => {
+    const h = createSendHarness(async () => true);
+    const authorized = async () => false;
+    await h.sendCommand({ projectId: "project", tabId: "example", ptyId: "pty-example", providerId: "codex", text: "核对", attachmentPaths: [], authorized } as any);
+    expect(h.deps.tm.sendTextAndEnter).toHaveBeenCalledWith("example", "核对", expect.objectContaining({ authorized }));
   });
 
   it("预选或切换时提交等到确认才发送一次，失败保留草稿并提示", async () => {

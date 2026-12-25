@@ -93,6 +93,34 @@ describe("TerminalManager（长文本发送策略）", () => {
     return (key: string) => { if (key === "\r") lines[1] = "❯"; };
   }
 
+  /** 自动发送多行正文的测试终端。result 默认一直等到取消，传 true 则正常核对通过。 */
+  function holdHarness(providerId: "codex" | "claude", complete = false) {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter: any = createAdapterStub();
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["──────", providerId === "codex" ? "› Build anything" : "❯", "──────", "? for shortcuts"], startAbsY: 0, cursorAbsY: 1, cursorX: 2 });
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    let refuse: (value: { ok: boolean; error: string }) => void = () => {};
+    const draft = vi.fn((_: string, req: DraftRequest) => {
+      if (req.op === "result" && !complete) return new Promise(resolve => { refuse = resolve; });
+      if (req.op === "cancel") refuse({ ok: false, error: "editor-timeout" });
+      if (req.op === "release") host.emitData("tty", "\x1b[?2004h\x1b[?2026l");
+      return Promise.resolve({ ok: true, token: "token", match: "exact" });
+    });
+    const tm = new TerminalManager(() => "tty", { ...host, draft } as any, {});
+    tm.ensurePersistentContainer("tab");
+    tm.setPty("tab", "tty");
+    vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
+    const text = providerId === "codex" ? "第一项内容\n第二项内容核对完毕" : "一\n二\n三\n四\n五\n六";
+    return {
+      host, adapter, draft, tm,
+      input: (data: string, user = true) => adapter.onData.mock.calls.forEach(([listener, userOnly]: any[]) => { if (user || !userOnly) listener(data, user); }),
+      send: (options = {}) => tm.sendTextAndEnter("tab", text, { providerId, terminalMode: "pwsh", requireEmptyPrompt: complete || !("authorized" in options), ...options }).catch(error => error),
+      written: () => host.write.mock.calls.map(([, key]) => key),
+      finish: () => tm.disposeAll(false),
+    };
+  }
+
   it("自动命令只订阅用户输入，忽略鼠标移动，结束时注销", () => {
     const tm = new TerminalManager(() => "pty", createHostPtyStub() as any, {});
     const adapter: any = createAdapterStub();
@@ -438,8 +466,8 @@ describe("TerminalManager（长文本发送策略）", () => {
     const draft = async (_: string, req: { op: string }) => {
       ops.push(req.op);
       if (req.op === "result" && scenario === "occupied") return { ok: false, error: "occupied" };
-      if (req.op === "release") {
-        host.emitData("tty", "\x1b[?2004h\x1b[?1004h" + "x".repeat(99));
+      if (req.op === "release" || req.op === "cancel") {
+        host.emitData("tty", "\x1b[?2004l\x1b[?2004h\x1b[?1004h" + "x".repeat(99));
         if (scenario === "interrupted") adapter.onData.mock.calls.at(-1)[0]("key");
         host.emitData("tty", "x");
       }
@@ -456,7 +484,8 @@ describe("TerminalManager（长文本发送策略）", () => {
       expect(host.write.mock.calls).toEqual([["tty", "\x07"], ["tty", "\r"]]);
       expect(tm.hasSubmitted("tab")).toBe(true);
     } else {
-      await expect(sending).rejects.toThrow(scenario === "occupied" ? "occupied" : "terminal-changed");
+      // 正文导入前失败可以确定没有发出，导入后不行。
+      await expect(sending).rejects.toMatchObject(scenario === "occupied" ? { message: "occupied", unsent: true } : { message: "terminal-changed", unsent: false });
       expect(host.write.mock.calls).toEqual([["tty", "\x07"]]);
       expect(tm.hasSubmitted("tab")).toBe(false);
       lines[1] = "❯ 残留草稿";
@@ -611,7 +640,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     const draft = vi.fn(async (_: string, req: DraftRequest) => {
       if (stage === "unavailable") return { ok: false, error: "unavailable" };
       if (req.op === "result" && stage === "unsafe") return { ok: false, error: "unsafe" };
-      if (req.op === "release") host.emitData("tty", "\x1b[?2004h\x1b[?2026l");
+      if (req.op === "release" || req.op === "cancel") host.emitData("tty", "\x1b[?2004l\x1b[?2004h\x1b[?2026l");
       if (req.op === "read" || (req.op === "write" && stage === "changed")) {
         lines[1] = "> 已有草稿";
         return { ok: false, error: "unavailable", pasteOnly: true };
@@ -663,6 +692,150 @@ describe("TerminalManager（长文本发送策略）", () => {
       await expect(sending).rejects.toThrow("occupied");
       expect(host.write).not.toHaveBeenCalled();
     }
+    tm.disposeAll(false);
+  });
+
+  it.each([
+    ["普通文字", "claude", ["核", "对"], "核对"],
+    ["回车、取消和鼠标点击", "claude", ["甲", "\r", "\x03", "\x1b[<0;3;4M", "乙", "\x1b[D"], "甲乙\x1b[D"],
+    ["只有取消", "claude", ["\x03"], ""],
+    ["多行粘贴", "claude", ["red\rblue"], "\x1b[200~red\rblue\x1b[201~"],
+    ["逐个按下的字母和回车", "codex", ["a", "\r", "b"], "ab"],
+    ["多行粘贴", "codex", ["red\rblue"], "\x1b[200~red\x1b\rblue\x1b[201~"],
+    ["已带标记的多行粘贴", "codex", ["\x1b[200~red\rblue\x1b[201~"], "\x1b[200~red\x1b\rblue\x1b[201~"],
+    ["已带标记的单行粘贴", "claude", ["\x1b[200~red\x1b[201~"], "\x1b[200~red\x1b[201~"],
+  ] as [string, "codex" | "claude", string[], string][])("助手占用终端时先存住%s（%s），引擎恢复后才交还，不代按回车", async (_, providerId, keys, rest) => {
+    const { host, adapter, draft, input, send, written, finish } = holdHarness(providerId);
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(200);
+    // 上一次的恢复画面可能晚到，只能以最后一次让出之后的为准。
+    host.emitData("tty", "\x1b[?2004l\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l");
+    host.emitData("tty", "\x1b[?2004l");
+    // 引擎询问终端状态时仍要立即应答，否则可能一直等待。
+    input("\x1b[0n", false);
+    keys.forEach(key => input(key));
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(written()).toEqual(["\x07", "\x1b[0n"]);
+    expect(draft).toHaveBeenCalledWith("tty", { op: "cancel", token: "token", keyed: true });
+    host.emitData("tty", "\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l");
+    await vi.advanceTimersByTimeAsync(500);
+    expect(await sending).toMatchObject({ message: "terminal-changed", unsent: true });
+    expect(written()).toEqual(["\x07", "\x1b[0n", ...(rest ? [rest] : [])]);
+    input("\x03");
+    expect(host.write).toHaveBeenLastCalledWith("tty", "\x03");
+    expect(adapter.paste).not.toHaveBeenCalled();
+    finish();
+  });
+
+  it.each([[false, 3600, "甲\x1b乙"], [true, 20500, "甲乙"]] as const)("引擎迟迟不恢复（已让出为 %s），到时才交还，已让出则只还普通文字", async (away, limit, rest) => {
+    const { host, input, send, written, finish } = holdHarness("claude");
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(200);
+    // 控制序列可能拆成几块到达。
+    if (away) ["\x1b[", "?200", "4l"].forEach(data => host.emitData("tty", data));
+    ["甲", "\x1b", "\x03"].forEach(key => input(key));
+    await vi.advanceTimersByTimeAsync(away ? 15000 : 1000);
+    input("\x03");
+    input("乙");
+    expect(written()).toEqual(["\x07"]);
+    await vi.advanceTimersByTimeAsync(limit - (away ? 15200 : 1200));
+    expect(written()).toEqual(["\x07", rest]);
+    expect(await sending).toMatchObject({ unsent: true });
+    finish();
+  });
+
+  it.each([["放行前", "blocked"], ["回车前", "blocked"], ["粘贴后", "blocked"], ["放行前", "resize"], ["回车前", "resize"]])("联动%s确认期间引擎进入 %s，不放行也不回车", async (stage, change) => {
+    const { host, adapter, draft, tm, send, written, finish } = holdHarness("codex", stage !== "粘贴后");
+    let calls = 0;
+    const authorized = async () => {
+      if (++calls === (stage === "放行前" ? 1 : stage === "回车前" ? 3 : 2)) {
+        if (change === "blocked") vi.spyOn(tm, "readTerminalProgramStatus").mockReturnValue({ state: "blocked" } as any);
+        else vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(true);
+      }
+      return true;
+    };
+    if (stage === "粘贴后") adapter.paste.mockImplementation(() => {});
+    const sending = send({ authorized });
+    await vi.advanceTimersByTimeAsync(200);
+    if (stage === "粘贴后") {
+      adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["› 第一项内容", "  第二项内容核对完毕"], text: "› 第一项内容\n  第二项内容核对完毕", startAbsY: 0, cursorAbsY: 1, cursorX: 20 });
+      host.emitData("tty", "frame");
+    }
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(await sending).toMatchObject({ message: "editor-busy", unsent: stage === "放行前" });
+    expect(draft.mock.calls.filter(([, req]) => req.op === "release")).toHaveLength(stage === "回车前" ? 2 : 0);
+    expect(written()).not.toContain("\r");
+    finish();
+  });
+
+  it("联动来源在粘贴前已撤销，输入框保持为空", async () => {
+    const { adapter, send, written, finish } = holdHarness("codex");
+    const sending = send({ authorized: async () => false, requireEmptyPrompt: false });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await sending).toMatchObject({ message: "terminal-changed", unsent: true });
+    expect(written()).toEqual([]);
+    expect(adapter.paste).not.toHaveBeenCalled();
+    finish();
+  });
+
+  it("取消后助手仍在等引擎领取时，预约先不领取，退出后恢复", async () => {
+    const { draft, tm, input, send, finish } = holdHarness("claude");
+    expect(await tm.isEditorClosing("tty")).toBe(false);
+    expect(draft).not.toHaveBeenCalled();
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(200);
+    input("甲");
+    await vi.advanceTimersByTimeAsync(4000);
+    await sending;
+    for (const [state, closing] of [[{ ok: false }, true], [{ ok: true, pasteOnly: true }, false], [{ ok: false, error: "unavailable" }, false]] as const) {
+      draft.mockResolvedValueOnce(state);
+      expect(await tm.isEditorClosing("tty")).toBe(closing);
+    }
+    finish();
+  });
+
+  it.each(["放行前", "回车前", "粘贴后"])("联动来源在%s撤销，不再提交，放行前撤销则正文不进输入框", async stage => {
+    const { host, adapter, draft, send, written, finish } = holdHarness("codex", stage !== "粘贴后");
+    let allowed = 0;
+    const authorized = vi.fn(async () => allowed-- > 0);
+    if (stage === "回车前") allowed = 2;
+    if (stage === "粘贴后") allowed = 1;
+    if (stage === "粘贴后") adapter.paste.mockImplementation(() => {});
+    const sending = send({ authorized });
+    await vi.advanceTimersByTimeAsync(200);
+    if (stage === "粘贴后") {
+      adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["› 第一项内容", "  第二项内容核对完毕"], text: "› 第一项内容\n  第二项内容核对完毕", startAbsY: 0, cursorAbsY: 1, cursorX: 20 });
+      host.emitData("tty", "frame");
+    }
+    await vi.advanceTimersByTimeAsync(20000);
+    expect(await sending).toMatchObject({ message: "terminal-changed", unsent: stage === "放行前" });
+    expect(authorized).toHaveBeenCalledTimes(stage === "回车前" ? 3 : stage === "粘贴后" ? 2 : 1);
+    expect(draft.mock.calls.filter(([, req]) => req.op === "release")).toHaveLength(stage === "回车前" ? 2 : 0);
+    expect(written()).not.toContain("\r");
+    finish();
+  });
+
+  it.each([["codex", true, 2], ["codex", false, 0], ["claude", true, 1], ["claude", false, 0]] as const)("%s 的六行短文，自动发送为 %s 时按助手快捷键 %i 次", async (providerId, requireEmptyPrompt, count) => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter: any = createAdapterStub();
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["──────", providerId === "codex" ? "› Build anything" : "❯", "──────", "? for shortcuts"], startAbsY: 0, cursorAbsY: 1, cursorX: 2 });
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const draft = vi.fn(async (_: string, req: DraftRequest) => {
+      if (req.op === "release") host.emitData("tty", "\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l");
+      return { ok: true, token: "token", match: "exact" };
+    });
+    const tm = new TerminalManager(() => "tty", { ...host, draft } as any, {});
+    tm.ensurePersistentContainer("tab");
+    tm.setPty("tab", "tty");
+    vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
+    const sending = tm.sendTextAndEnter("tab", "一\n二\n三\n四\n五\n六", { providerId, terminalMode: "pwsh", requireEmptyPrompt }).catch(error => error);
+    await vi.advanceTimersByTimeAsync(20000);
+    const keys = host.write.mock.calls.map(([, key]) => key);
+    expect(keys.filter(key => key === "\x07")).toHaveLength(count);
+    if (requireEmptyPrompt) expect(await sending).toBe(true);
+    else expect(await sending).toMatchObject({ unsent: false }); // 粘贴后没看到完整内容，不能说成未写入。
+    expect(keys.filter(key => key === "\r")).toHaveLength(requireEmptyPrompt ? 1 : 0);
     tm.disposeAll(false);
   });
 
@@ -729,7 +902,10 @@ describe("TerminalManager（长文本发送策略）", () => {
     createTerminalAdapterMock.mockReturnValue(adapter);
     let stopped = false;
     const draft = vi.fn(async (_: string, req: { op: string }) => {
-      if (req.op === "cancel") stopped = true;
+      if (req.op === "cancel") {
+        stopped = true;
+        host.emitData("tty", "\x1b[?2004l\x1b[?2004h\x1b[?1004h" + "x".repeat(100));
+      }
       return { ok: true, token: "test", pasteOnly: stopped };
     });
     const tm = new TerminalManager(() => "tty", { ...host, draft } as any, {});

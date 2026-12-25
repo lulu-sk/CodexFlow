@@ -27,6 +27,24 @@ describe("原生草稿编辑器", () => {
     if (provider === "claude") expect(wantsEditor(provider, "长".repeat(1000) + "\n$skill", false)).toBe(true);
   });
 
+  it.each(["codex", "claude"] as const)("%s 自动发送满两行就走助手，人工发送不变", provider => {
+    const text = (count: number) => Array(count).fill("核对").join("\n");
+    expect(wantsEditor(provider, text(2), false, true)).toBe(true);
+    expect(wantsEditor(provider, text(2) + "\n\n", false, true)).toBe(true);
+    expect(wantsEditor(provider, text(1) + "\n", false, true)).toBe(false);
+    expect(wantsEditor(provider, text(2), false)).toBe(false);
+    expect(wantsEditor(provider, text(2), true, true)).toBe(false);
+    expect(wantsEditor(provider, "/plan\n" + text(2), false, true)).toBe(false);
+    for (const tail of ["\n参考 @docs/a.md", "\n@", ...(provider === "codex" ? ["\n$skill "] : [])])
+      expect(wantsEditor(provider, text(2) + tail, false, true)).toBe(false);
+    expect(wantsEditor(provider, text(2) + "\n看@docs 或 @docs 目录", false, true)).toBe(true);
+  });
+
+  it("其他引擎自动发送多行时仍按原规则", () => {
+    expect(wantsEditor("grok", "一\n二\n三\n四\n五\n六", false, true)).toBe(false);
+    expect(wantsEditor("antigravity", "一\n二\n三\n四\n五\n六", false, true)).toBe(false);
+  });
+
   it("仅 Codex 导入允许移除末尾空白", () => {
     const input = "  前  \n\n后\t ";
     expect(compareDraft("codex", input, input.trimEnd(), true).match).toBe("formatted");

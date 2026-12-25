@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { isBuiltInAgentProviderId } from "./providers/ids";
 
 export type DraftRequest = { op: "capability"; needShortcut?: boolean } | { op: "write" | "read"; text: string } |
-  { op: "result" | "release" | "cancel"; token: string };
+  { op: "result" | "release" | "cancel"; token: string; keyed?: boolean };
 export type DraftResult = { ok: boolean; token?: string; error?: string; pasteOnly?: boolean; shortcut?: "ctrlG" | "ctrlX" | "auto"; match?: "exact" | "formatted" };
 export type DraftTransport = (id: string, request: DraftRequest) => Promise<DraftResult>;
 
@@ -42,15 +42,20 @@ export function preparePromptEditor(provider: string, env: NodeJS.ProcessEnv, ma
 
 /** 一个终端同一时间只允许一个取件人。终端关闭、撤销及过期都会销毁领取资格。 */
 export class PromptEditor {
-  private active?: { token: string; result: Promise<DraftResult>; release: () => void; cancel: () => void; owner: number };
+  private active?: { token: string; result: Promise<DraftResult>; release: () => void; cancel: (keyed?: boolean) => void; owner: number };
   private fallback?: "closing" | "paste";
+  /** 取消后可能还留着等引擎来领取，终端关闭时要一并结束。 */
+  private child?: ReturnType<typeof spawn>;
   resolveShortcut?: () => Promise<"ctrlG" | "ctrlX" | "auto">;
 
   /** 保存主进程确定的环境，路径不接受渲染进程传入。 */
   constructor(readonly provider: string, private helper: string, private pipe: string, private temp: string, private home: string) {}
 
   /** 页面离开或终端关闭时及时回收等待中的助手。 */
-  close() { this.active?.cancel(); }
+  close() {
+    this.active?.cancel();
+    this.child?.kill();
+  }
 
   /** 按窗口和请求号领取，回执不暴露草稿或磁盘路径。 */
   async request(req: DraftRequest, pid: number, owner: number, valid: () => boolean): Promise<DraftResult> {
@@ -65,7 +70,7 @@ export class PromptEditor {
       if (!entry || entry.token !== req.token || entry.owner !== owner) return unavailable;
       if (req.op === "result") return entry.result;
       if (req.op === "release") entry.release();
-      else if (req.op === "cancel") entry.cancel();
+      else if (req.op === "cancel") entry.cancel(req.keyed === true);
       else return unavailable;
       return { ok: true };
     }
@@ -82,12 +87,13 @@ export class PromptEditor {
       child = spawn(this.helper, ["--serve", this.pipe, String(pid), this.provider, this.temp, this.home, req.op],
         { windowsHide: true, stdio: ["pipe", "pipe", "ignore"] });
     } catch { return failedStart(); }
+    this.child = child;
     let ready!: (value: DraftResult) => void, finish!: (value: DraftResult) => void;
     const started = new Promise<DraftResult>(resolve => { ready = resolve; });
     const result = new Promise<DraftResult>(resolve => { finish = resolve; });
     let claimed = false, prepared = false, answered = false;
     // 旧进程未领取时无法证明不会迟到，本终端不再发布下一份自动请求。
-    const cancel = () => {
+    const cancel = (keyed = false) => {
       if (this.active?.token !== token) return;
       if (prepared && !answered) this.fallback = "closing";
       clearTimeout(timer);
@@ -95,9 +101,10 @@ export class PromptEditor {
       ready(unavailable);
       finish({ ok: false, error: "editor-timeout" });
       child.stdin.end();
-      if (!claimed) child.kill();
+      // 快捷键已发出时引擎随后会来领取。此时结束助手，引擎就会改开用户的编辑器，因此留下它拒绝领取。
+      if (!claimed && !keyed) child.kill();
     };
-    const timer = setTimeout(cancel, 22_000);
+    const timer = setTimeout(() => cancel(), 22_000);
     this.active = { token, owner, result, cancel, release: () => {
       if (!answered || !valid()) return cancel();
       clearTimeout(timer);
@@ -110,12 +117,12 @@ export class PromptEditor {
       cancel();
     };
     child.on("error", stopped);
-    child.on("close", () => {
+    child.on("close", code => {
       stopped();
-      // 本次助手已退出才允许下一条粘贴，不再给迟到的快捷键提供正文。
-      if (prepared && !answered) this.fallback = "paste";
+      // 退出码 5 表示引擎已来领取并被拒绝，不会再有迟到的快捷键。否则只允许粘贴，不再给它提供正文。
+      if (prepared && !answered) this.fallback = code === 5 ? undefined : "paste";
     });
-    child.stdin.on("error", cancel);
+    child.stdin.on("error", () => cancel());
     createInterface({ input: child.stdout }).on("line", line => {
       if (this.active?.token !== token || !valid()) return cancel();
       if (!prepared && line === "ready") {
