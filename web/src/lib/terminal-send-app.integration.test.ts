@@ -1,6 +1,8 @@
 // @vitest-environment jsdom
 
 import { readFileSync } from "node:fs";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { createInstance } from "i18next";
 import ICU from "i18next-icu";
 import projects from "../locales/zh/projects.json";
@@ -8,6 +10,10 @@ import settings from "../locales/zh/settings.json";
 import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPasteError } from "./terminal-send";
+import TerminalManager from "./TerminalManager";
+import { parseTerminalProgramStatus } from "./terminal-program-status";
+import { useScheduledMessages } from "../features/scheduled-messages/use-scheduled-messages";
+import { ScheduledMessageQueue } from "../../../electron/scheduledMessages";
 import { createPathChipsHistory, recordPathChipsHistoryChange } from "../components/ui/path-chips-input";
 import { controlHint } from "../../../electron/aiControl/hint";
 import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
@@ -28,6 +34,9 @@ import { isWslSharePath } from "../../../electron/wslAccessPolicy";
 import { listManagedWorktreeChildIds } from "./worktree-management";
 import { loadWorktreeDeletePrefs, saveWorktreeDeletePrefs } from "./worktree-delete-prefs";
 import { applySetupChange, readWorktreePostSetup } from "./worktree-post-setup";
+
+const createTerminalAdapter = vi.hoisted(() => vi.fn());
+vi.mock("@/adapters/TerminalAdapter", () => ({ createTerminalAdapter }));
 
 const source = readFileSync("web/src/App.tsx", "utf8");
 const file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
@@ -54,11 +63,11 @@ function readAppFunction(name: string): string {
   return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-const sendSource = readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState")
+const sendSource = readAppFunction("readEngineState") + readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState")
   + readAppFunction("prepareClaudeTurn") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
-const controlSource = readAppFunction("isTabMuted") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
+const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
   + readAppFunction("withDirLabel") + readAppFunction("applyControl");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
@@ -1064,7 +1073,7 @@ function createSendHarness(send: () => Promise<boolean>) {
     resumeCompletionGuardByTabRef: { current: {} },
     agentTurnTimerByTabRef: { current: {} as Record<string, { status: string }> },
     claudeTurnProbeByTabRef: { current: {} }, resetCodexErrorScanForTab: vi.fn(),
-    claudeBlockedByTabRef: { current: {} }, refreshClaudeBlock: vi.fn(),
+    claudeBlockedByTabRef: { current: {} }, refreshClaudeBlock: vi.fn(), codexProgramByTabRef: { current: {} },
     getInputHistory: () => history, recordPathChipsHistoryChange,
     shouldEnableAgentTimerForProvider: () => true,
     startAgentTurnTimer: vi.fn(),
@@ -1426,5 +1435,145 @@ describe("取消预约后的草稿恢复", () => {
     expect(h.chips()).toEqual(["已有附件"]);
     expect(h.record).not.toHaveBeenCalled();
     expect(h.history.busy).toBe(false);
+  });
+});
+
+describe("自动发送期间 Codex 状态变化", () => {
+  afterEach(() => { vi.useRealTimers(); createTerminalAdapter.mockReset(); delete (window as any).host; });
+
+  /** 用真实的投递、领取、发送入口和终端管理器搭建，适配器和线上一样只提供 Claude 的状态。 */
+  function createStatusHarness(provider: "codex" | "claude" = "codex") {
+    vi.useFakeTimers();
+    const h = createSendHarness(async () => true);
+    h.deps.activeTab.providerId = h.deps.tabsByProjectRef.current.project[0].providerId = provider;
+    const listeners = new Set<(data: string) => void>();
+    const outputs = new Set<(data: string) => void>();
+    const emit = (data: string) => listeners.forEach(listener => listener(data));
+    const empty = ["──────", provider === "codex" ? "› Build anything" : "❯", "──────", "? for shortcuts"];
+    const mark = empty[1][0] + " ";
+    let lines = empty, filled = 0, adapterState: { state: string } | null = null;
+    const events = { filled: (_count: number) => {} };
+    /** 正文进入输入框后引擎重绘。 */
+    const fill = (text?: string) => {
+      if (text) lines = ["──────", mark + text, "──────"];
+      events.filled(++filled);
+      setTimeout(() => emit("frame"));
+    };
+    // Codex 的粘贴直接写入终端，Claude 的经适配器转交。回车后输入框清空。
+    h.write.mockImplementation((_id: string, data: string) => {
+      const pasted = /^\x1b\[200~(.*)\x1b\[201~$/.exec(data)?.[1];
+      if (pasted) fill(pasted);
+      if (data === "\r") lines = empty;
+    });
+    createTerminalAdapter.mockReturnValue({
+      mount: () => ({ cols: 80, rows: 24 }), resize: () => ({ cols: 80, rows: 24 }), write: vi.fn(),
+      onData: (listener: (data: string) => void) => { outputs.add(listener); return () => { outputs.delete(listener); }; },
+      paste: (text: string) => { outputs.forEach(listener => listener("\x1b[200~" + text + "\x1b[201~")); },
+      getScrollSnapshot: () => null, restoreScrollSnapshot: vi.fn(), readProgramStatus: () => adapterState, focus: vi.fn(), blur: vi.fn(), setAppearance: vi.fn(), dispose: vi.fn(),
+      readCursorTextSnapshot: () => ({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: 1, cursorX: 2 }),
+    });
+    const draft = vi.fn(async (_id: string, req: { op: string }) => {
+      if (req.op === "release") {
+        emit("\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l");
+        fill();
+      }
+      return { ok: true, token: "token", match: "exact" };
+    });
+    const tm = new TerminalManager(() => "pty-example", { write: h.write, draft, resize: vi.fn(), close: vi.fn(),
+      onData: (_id: string, listener: (data: string) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } } as any, {});
+    tm.ensurePersistentContainer("example");
+    tm.setPty("example", "pty-example");
+    vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
+    const deps = { ...h.deps, tm, projectsRef: { current: [{ id: "project" }] }, isBuiltInAgentProviderId, hasPendingPromptInputForTab: () => false, useScheduledMessages,
+      agentTurnTimerByTabRef: { current: provider === "codex" ? { example: { status: "working", startedAt: 1 } } : {} }, codexProgramByTabRef: { current: {} },
+      parseTerminalProgramStatus, pendingOscCompletionTimersRef: { current: {} }, codexIdleEvent: vi.fn(), clearPendingOscCompletion: vi.fn(),
+      signalControlTurn: vi.fn(), sendTrayEvent: vi.fn(), captureControlInput: vi.fn(), prepareClaudeTurn: vi.fn() };
+    const app = new Function(...Object.keys(deps), sendSource + readAppFunction("controlOwner") + readAppFunction("deliverControl")
+      + readAppFunction("processCodexProgramStatus") + "\nfunction Subscriber() {" + readAppFunction("scheduledMessageTasks") + "return null; }"
+      + "\nreturn { sendCommand, deliverControl, processCodexProgramStatus, Subscriber };")(...Object.values(deps));
+    /** Codex 状态经应用层解析，Claude 状态由适配器提供。 */
+    const setState = (state: string) => {
+      if (provider === "codex") app.processCodexProgramStatus("example", "state=" + state + ":app=codex" + (state === "blocked" ? ":kind=permission" : ""));
+      else adapterState = { state };
+    };
+    setState(provider === "codex" ? "working" : "done");
+    return { app, tm, setState, events, filled: () => filled, enters: () => h.write.mock.calls.filter(([, key]) => key === "\r").length };
+  }
+
+  /** 联动在授权确认期间改变状态。预约没有授权确认，在正文进入输入框后改变。 */
+  async function sendWhile(path: "助手" | "粘贴", stage: "放行前" | "回车前", state: string, scheduled?: "codex" | "claude") {
+    const { app, tm, setState, events, filled, enters } = createStatusHarness(scheduled);
+    let sending = false, calls = 0;
+    const send = tm.sendTextAndEnter.bind(tm);
+    vi.spyOn(tm, "sendTextAndEnter").mockImplementation((...args) => { sending = true; return send(...args); });
+    /** 助手路径依次确认打开、放行和回车，粘贴路径只确认粘贴和回车。 */
+    const authorized = async () => {
+      if (sending && ++calls === (stage === "放行前" ? 1 : path === "助手" ? 3 : 2)) setState(state);
+      return true;
+    };
+    const text = path === "助手" ? "第一项\n第二项" : "核对";
+    // Codex 走助手时写入后还会回读一次，正文都已在输入框里。
+    if (scheduled) events.filled = count => { if (count === (path === "助手" && scheduled === "codex" ? 2 : 1)) setState(state); };
+    const result = scheduled ? app.sendCommand({ ...scheduledTask(), providerId: scheduled, text, attachmentPaths: [] })
+      : app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", label: "", text, activeTurn: 1 }, authorized);
+    await vi.advanceTimersByTimeAsync(20000);
+    const outcome = { result: await result, filled: filled(), enters: enters() };
+    tm.disposeAll(false);
+    return outcome;
+  }
+
+  it.each(["助手", "粘贴"] as const)("%s发送中一直正常工作，补充消息只提交一次", async path => {
+    expect(await sendWhile(path, "回车前", "working")).toMatchObject({ result: { ok: true, state: "submitted" }, enters: 1 });
+  });
+
+  it.each([["codex", "助手", "blocked", 0], ["codex", "粘贴", "blocked", 0], ["claude", "助手", "blocked", 0], ["claude", "粘贴", "blocked", 0],
+    ["codex", "助手", "error", 1], ["codex", "粘贴", "error", 1]] as const)("%s 预约经%s发送，回车前变为 %s 时回车 %i 次", async (provider, path, state, enters) => {
+    // 出错后按时续发是预约的正常用法，只有审批菜单不能被回车确认。
+    const sent = await sendWhile(path, "回车前", state, provider);
+    expect(sent).toMatchObject({ result: !!enters, enters });
+    expect(sent.filled).toBeGreaterThan(0);
+  });
+
+  it.each([["codex", "助手"], ["codex", "粘贴"], ["claude", "助手"], ["claude", "粘贴"]] as const)("%s 到点时停在审批，预约经%s等审批解除后只发一次，循环继续", async (provider, path) => {
+    const { app, tm, setState, filled, enters } = createStatusHarness(provider);
+    let notify = (_tasks: ScheduledMessage[]) => {};
+    const queue = new ScheduledMessageQueue(() => true, () => notify(queue.list()));
+    const claim = vi.fn(async (id: string) => queue.claim(id, 1));
+    (window as any).host.scheduledMessages = { claim, list: async () => ({ ok: true, tasks: queue.list() }),
+      finish: async (id: string, success: boolean) => queue.finish(id, 1, success), onChanged: (listener: typeof notify) => { notify = listener; return () => {}; } };
+    const { id: _id, status: _status, ...input } = scheduledTask();
+    expect(queue.save({ ...input, providerId: provider, attachmentPaths: [], text: path === "助手" ? "第一项\n第二项" : "核对",
+      scheduledAt: Date.now() + 2000, repeatEveryMs: 60_000, repeatEnd: { mode: "count", count: 2 } }).ok).toBe(true);
+    const tick = setInterval(() => queue.tick(), 500);
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const root = createRoot(document.createElement("div"));
+    const wait = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+    await act(async () => root.render(createElement(app.Subscriber)));
+    setState("blocked");
+    await wait(20_000);
+    expect(queue.list()).toMatchObject([{ status: "due" }]);
+    expect(claim).not.toHaveBeenCalled();
+    expect(filled()).toBe(0);
+    setState(provider === "codex" ? "working" : "done");
+    await wait(20_000);
+    expect(enters()).toBe(1);
+    expect(queue.list()).toMatchObject([{ status: "pending", sentCount: 1 }]);
+    // 到点状态在上一段等待结束时才渲染，再等一段才会发出。
+    await wait(60_000);
+    await wait(20_000);
+    expect(enters()).toBe(2);
+    expect(queue.list()).toEqual([]);
+    clearInterval(tick);
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+    tm.disposeAll(false);
+  });
+
+  it.each((["助手", "粘贴"] as const).flatMap(path => (["放行前", "回车前"] as const).flatMap(stage =>
+    ["blocked", "error"].map(state => [path, stage, state] as const))))("联动经%s发送，%s变为 %s 时停止", async (path, stage, state) => {
+    const sent = await sendWhile(path, stage, state);
+    expect(sent.enters).toBe(0);
+    if (stage === "放行前") expect(sent).toMatchObject({ filled: 0, result: { ok: false, error: expect.stringMatching(/^Not sent/) } });
+    else expect(sent.result).toMatchObject({ ok: false, state: "unknown" });
   });
 });

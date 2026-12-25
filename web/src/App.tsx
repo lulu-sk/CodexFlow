@@ -9146,6 +9146,8 @@ export default function CodexFlowManagerUI() {
     return !!tab && isTabOwnedByWindow(tab, currentWindowId) && ptyByTabRef.current[task.tabId] === task.ptyId
       // 预约栏本身会改变终端高度。先等缩放和回放结束，再领取，避免中途取消已写入的草稿。
       && tm.canClaimScheduledMessage(task.tabId)
+      // 审批期间继续等待。领取后再拦会记为失败，循环预约也会停止。
+      && readEngineState(tab.id, tab.providerId) !== "blocked"
       && !pendingCommandSendByTabRef.current.has(task.tabId) && !waitingForModel.current.has(task.ptyId) && !modelSendState(task.tabId, task.ptyId);
   });
   const [inputFullscreenByTab, setInputFullscreenByTab] = useState<Record<string, boolean>>({});
@@ -11345,6 +11347,11 @@ export default function CodexFlowManagerUI() {
     modelInputRevision.current.delete(pid);
   }
 
+  /** Codex 的状态只记录在应用层，其他引擎由终端读取。 */
+  function readEngineState(tabId: string, provider?: string) {
+    return (provider === "codex" ? codexProgramByTabRef.current[tabId] : tm.readTerminalProgramStatus(tabId))?.state;
+  }
+
   /**
    * 将输入区内容发送到当前标签页，等待引擎工作信号再开始计时。
    */
@@ -11416,7 +11423,11 @@ export default function CodexFlowManagerUI() {
       const sendOptions = {
         // 取真正发出回车的时刻，排除长文填写和异步返回的耗时。
         onSubmitted: (at: number) => { submittedAt = at; },
-        valid: stillBound,
+        // 自动发送遇到审批就停，否则回车会替用户确认。
+        valid: () => {
+          const state = scheduled && readEngineState(targetTab.id, targetTab.providerId);
+          return stillBound() && state !== "blocked" && !(linked && state === "error");
+        },
         scheduled: !!scheduled && !linked,
         providerId: targetTab.providerId,
         terminalMode: activeEnv.terminal as any,
@@ -14254,7 +14265,7 @@ export default function CodexFlowManagerUI() {
       for await (const _ of modelResponseChecks(initial ? 30_000 : 8000)) {
         if (interrupted || hasPendingPromptInputForTab(tab.id) || !tm.isPtyBound(tab.id, ptyId)) break;
         if (!await authorized()) return { ok: false, error: "Session ended" };
-        const state = (provider === "codex" ? codexProgramByTabRef.current[tab.id] : tm.readTerminalProgramStatus(tab.id))?.state;
+        const state = readEngineState(tab.id, provider);
         const timer = agentTurnTimerByTabRef.current[tab.id];
         const duringTurn = action.mode === "send" && !!action.activeTurn && timer?.status === "working"
           && !timer.manual && timer.startedAt === action.activeTurn;
