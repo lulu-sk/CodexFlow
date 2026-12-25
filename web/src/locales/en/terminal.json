@@ -52,6 +52,7 @@
   "unmuteTab": "Unmute Tab Notifications",
   "tabMuted": "Notifications muted for this tab",
   "copyAgentReference": "Copy session reference",
+  "referenceTabHistory": "Reference session history",
   "agentReferenceCopied": "Session reference copied",
   "agentReferenceUnavailable": "This session is disconnected. Its reference can’t be copied.",
   "inputTools": {

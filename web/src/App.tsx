@@ -4897,6 +4897,12 @@ export default function CodexFlowManagerUI() {
               {t("terminal:copyAgentReference")}
             </button>
           )}
+          {currentTab?.historySessionId?.trim() && (
+            <button className={menuItemClass} onClick={() => { close("reference-history"); void referenceTabHistory(currentTab.id); }}>
+              <FileText className="h-4 w-4 text-[var(--cf-text-muted)]" />
+              {t("terminal:referenceTabHistory")}
+            </button>
+          )}
           {canDetach ? (
             <button className={menuItemClass} onClick={() => { void detachTabToNewWindow(tabId!); close("detach-tab"); }}>
               <ExternalLink className="h-4 w-4 text-[var(--cf-text-muted)]" />
@@ -11226,6 +11232,20 @@ export default function CodexFlowManagerUI() {
       reference: { kind: "history", id: session.id, providerId: session.providerId, title: historySessionLabel(session) || session.filePath || session.id },
     })), String(t("history:referenceInSession")));
   }, [referencePathsInActiveInput, t]);
+
+  // 查询历史期间可能切换标签、打开详情或关闭标签，完成后须按最新页面状态引用。
+  const referenceHistorySessionsRef = useRef(referenceHistorySessionsInActiveInput);
+  referenceHistorySessionsRef.current = referenceHistorySessionsInActiveInput;
+  /** 将标签绑定的会话历史附加到当前输入框。跳过标签的历史缓存，以取得最新标题。 */
+  const referenceTabHistory = async (tabId: string): Promise<void> => {
+    try {
+      const session = (await prefetchHistoryForTab(tabId, true))?.match;
+      if (session?.filePath) referenceHistorySessionsRef.current([session]);
+      else showNotice(String(t("terminal:historySessionNotFound")));
+    } catch {
+      showNotice(String(t("terminal:historySessionLoadFailed")));
+    }
+  };
 
   const requestInputFullscreenOpen = useCallback((tabId: string) => {
     if (!tabId) return;
