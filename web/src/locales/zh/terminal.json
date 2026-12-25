@@ -52,6 +52,7 @@
   "unmuteTab": "恢复此标签通知",
   "tabMuted": "此标签通知已关闭",
   "copyAgentReference": "复制会话引用",
+  "referenceTabHistory": "引用会话历史",
   "agentReferenceCopied": "已复制会话引用",
   "agentReferenceUnavailable": "这个会话已断开，无法复制引用。",
   "inputTools": {
@@ -322,7 +323,7 @@
   "resumeAfterExit": "重新继续对话",
   "hideSessionHistory": "隐藏会话历史",
   "resizeInput": "调整消息输入区高度",
-  "historySessionNotFound": "暂未找到与当前终端匹配的历史会话。",
+  "historySessionNotFound": "暂未找到与该标签页匹配的历史会话。",
   "historySessionLoadFailed": "历史会话加载失败，请稍后重试。",
   "ctx": {
     "copy": "复制",

@@ -23,7 +23,7 @@ const actions = new Map<string, string>();
 /** 提取菜单操作和索引移除回调，不加载桌面宿主。 */
 function collectActions(node: ts.Node): void {
   if (ts.isVariableDeclaration(node) && ts.isIdentifier(node.name) && node.initializer &&
-    ["referencePathsInActiveInput", "referenceHistorySessionsInActiveInput", "referenceProjectInActiveInput", "copyHistoryPaths",
+    ["referencePathsInActiveInput", "referenceHistorySessionsInActiveInput", "referenceTabHistory", "referenceProjectInActiveInput", "copyHistoryPaths",
       "applyDeletedHistoryResults", "removeOne", "requestResume", "buildResumeStartup", "canRecoverTab", "recoverEngineTab", "executeResume"].includes(node.name.text)) {
     actions.set(node.name.text, `const ${node.getText(source)};`);
     return;
@@ -53,6 +53,7 @@ function setup({ tabs = [terminal], layout = "split", centerMode = "history", se
     window: { host: { utils: { normalizePathForClipboard: vi.fn(), copyText: vi.fn().mockResolvedValue({ ok: true }) } } },
     useCallback: (fn: unknown) => fn, t: (key: string) => key, showNotice: vi.fn(),
     tabs, tabsForProject: [...tabs, { id: "detached" }], activeTabId: tabs[0]?.id,
+    prefetchHistoryForTab: vi.fn(), referenceHistorySessionsRef: { current: vi.fn() },
     centerMode, resolvedHistoryDetailLayout: { mode: layout },
     requestAnimationFrame: (fn: () => void) => fn(),
     selectedProjectId: "current", selectedProject: {}, projectPathStyle: "absolute",
@@ -230,6 +231,30 @@ it("未打开详情时，从工作台引用仍会切到接收附件的终端", a
   expect(deps.setActiveTab).toHaveBeenCalledOnce();
   expect(deps.setActiveTab).toHaveBeenCalledWith(terminal.id, expect.anything());
   expect(deps.scheduleFocusForTab).toHaveBeenCalledOnce();
+});
+
+it("标签菜单重新查询其绑定的历史，完成后按最新页面状态引用", async () => {
+  const { run, deps } = setup();
+  deps.prefetchHistoryForTab.mockResolvedValue({ match: session });
+  const stale = deps.referenceHistorySessionsRef.current;
+  const latest = vi.fn();
+  const pending = run.referenceTabHistory("other-tab");
+  // 查询期间切换标签或打开详情会触发重新渲染，旧回调不能再使用。
+  deps.referenceHistorySessionsRef.current = latest;
+  await pending;
+  expect(deps.prefetchHistoryForTab).toHaveBeenCalledWith("other-tab", true);
+  expect(latest).toHaveBeenCalledWith([session]);
+  expect(stale).not.toHaveBeenCalled();
+  expect(deps.showNotice).not.toHaveBeenCalled();
+});
+
+it("标签绑定的历史找不到或读取失败时提示用户，不追加附件", async () => {
+  const { run, deps } = setup();
+  deps.prefetchHistoryForTab.mockResolvedValueOnce(null).mockRejectedValueOnce(new Error("unavailable"));
+  await run.referenceTabHistory("other-tab");
+  await run.referenceTabHistory("other-tab");
+  expect(deps.showNotice.mock.calls).toEqual([["terminal:historySessionNotFound"], ["terminal:historySessionLoadFailed"]]);
+  expect(deps.referenceHistorySessionsRef.current).not.toHaveBeenCalled();
 });
 
 it("本窗口没有终端时提示用户，不向其他窗口写入引用", async () => {
