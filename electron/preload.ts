@@ -830,7 +830,7 @@ contextBridge.exposeInMainWorld('host', {
     trash: async (args: { filePath: string }) => {
       return await ipcRenderer.invoke('history.trash', args);
     },
-    trashMany: async (args: { filePaths: string[]; scope?: "sessions" }) => {
+    trashMany: async (args: { filePaths: string[]; scope?: "sessions" | "empty" }) => {
       return await ipcRenderer.invoke('history.trashMany', args);
     },
     onIndexAdd: (handler: (payload: { items: any[] }) => void) => {

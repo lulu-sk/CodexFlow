@@ -3,15 +3,10 @@
 
 import fs from "node:fs";
 import os from "node:os";
+import path from "node:path";
 import type { EmptyHistorySessionCandidate } from "../web/src/types/host";
 import { isAntigravityHistoryPathKey } from "./agentSessions/antigravity/discovery";
-import { parseAntigravitySessionFile } from "./agentSessions/antigravity/parser";
-import { isAntigravityIdeAnchor, resolveAntigravityAnchor } from "./agentSessions/antigravity/transcript";
-import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
-import { parseGeminiSessionFile } from "./agentSessions/gemini/parser";
-import { parseGrokSessionFile } from "./agentSessions/grok/parser";
-import { hasNonEmptyIOFromMessages } from "./agentSessions/shared/empty";
-import { readEmptyCodexHistory } from "./codexHistoryCleanup";
+import { isEmptyHistoryTarget } from "./historyEmptyCheck";
 import type { ProviderId } from "./history";
 import { MAX_EMPTY_HISTORY_CANDIDATES, type EmptyHistoryScanMessage, type EmptyHistoryScanResult, type EmptyHistoryScanSource, type EmptyHistoryScanTask } from "./historyEmptySessions";
 import settings from "./settings";
@@ -70,8 +65,6 @@ export async function findEmptyHistoryCandidates(
     const { filePath } = source;
     const before = candidates.length;
     try {
-      // IDE 会话由 IDE 自己维护，仍不加入清理候选。
-      if (isAntigravityIdeAnchor(resolveAntigravityAnchor(filePath))) continue;
       const resolved = resolveSessionFile(filePath, distro);
       if (!resolved || resolved.stat.size > SAFE_MAX_BYTES) continue;
       const providerId = inferProvider(source);
@@ -80,28 +73,10 @@ export async function findEmptyHistoryCandidates(
         rawDate: source.rawDate ? String(source.rawDate) : undefined,
         date: Number(source.date || 0), filePath, sizeKB: Math.round(resolved.stat.size / 1024),
       };
-      if (resolved.stat.size === 0 && providerId !== "codex") {
-        candidates.push(candidate);
-        continue;
-      }
-
       const actual = resolved.filePath;
-      const { stat } = resolved;
-      const parsed = providerId === "claude" ? await parseClaudeSessionFile(actual, stat, { summaryOnly: false, maxLines: 8000 })
-        : providerId === "gemini" ? await parseGeminiSessionFile(actual, stat, { summaryOnly: false, maxBytes: SAFE_MAX_BYTES })
-        : providerId === "antigravity" ? await parseAntigravitySessionFile(actual, stat, { summaryOnly: false })
-        : providerId === "grok" ? await parseGrokSessionFile(actual, stat, { summaryOnly: false, maxBytes: SAFE_MAX_BYTES })
-        : await readEmptyCodexHistory(actual);
-      if (!parsed || hasNonEmptyIOFromMessages(parsed.messages)) continue;
-      // 这三种格式的解析器可能返回部分内容，不能用部分结果判空。
-      if (parsed.skippedLines > 0 && (providerId === "claude" || providerId === "antigravity" || providerId === "grok")) continue;
-      candidates.push({
-        ...candidate,
-        id: candidate.id || parsed.id,
-        title: candidate.title || parsed.title,
-        rawDate: candidate.rawDate || ("rawDate" in parsed ? parsed.rawDate : undefined),
-        date: candidate.date || parsed.date,
-      });
+      if (providerId === "grok" && path.basename(actual) !== "summary.json") continue;
+      if (await isEmptyHistoryTarget(providerId === "grok" ? path.dirname(actual) : actual, providerId))
+        candidates.push(candidate);
     } catch {
       // 文件无法读取或解析失败时跳过，避免把有效历史当成空会话。
     } finally {

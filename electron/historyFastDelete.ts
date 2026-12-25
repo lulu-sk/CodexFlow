@@ -17,6 +17,8 @@ export type HistoryDeleteTarget = {
 /** 快速摘除所需的持久化队列配置。 */
 export type HistoryDetachOptions = {
   queueDirectory: string;
+  /** 队列落盘后、改名前复核空会话，避免删除已开始的对话。 */
+  beforeRename?: (filePath: string) => Promise<boolean>;
 };
 
 /** 快速摘除结果；摘除后原路径立即不可见，实际内容由后台清理。 */
@@ -79,6 +81,7 @@ export async function detachHistoryPath(
       filePath: detachedPath,
       recursive,
     });
+    if (options.beforeRename && !await options.beforeRename(filePath)) throw new Error("stale_plan");
     await fsp.rename(filePath, detachedPath);
     return {
       filePath,

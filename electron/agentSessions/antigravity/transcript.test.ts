@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { discoverAntigravitySessionFiles } from "./discovery";
 import { parseAntigravitySessionFile } from "./parser";
 import { readAntigravityIndexedDate } from "./transcript";
+import { isEmptyAntigravitySession } from "./empty";
 
 const Database = require("better-sqlite3") as new (filename: string) => {
   exec(sql: string): void;
@@ -58,6 +59,35 @@ afterEach(() => {
 });
 
 describe("Antigravity transcript 与索引会话", () => {
+  it("空会话清理覆盖整个删除范围，缺表、未解码步骤、同编号正文和附件都保留", async () => {
+    const cli = path.join(home, "antigravity-cli");
+    const conversations = path.join(cli, "conversations");
+    fs.mkdirSync(conversations, { recursive: true });
+    const file = path.join(conversations, "sample.db");
+    const log = writeTranscript(cli, "sample", []);
+    const db = new Database(file);
+    try {
+      db.exec("CREATE TABLE other(id INTEGER)");
+      expect(await isEmptyAntigravitySession(file)).toBe(false);
+      db.exec("CREATE TABLE steps(idx INTEGER, step_payload BLOB)");
+      expect(await isEmptyAntigravitySession(file)).toBe(true);
+      db.exec("INSERT INTO steps VALUES(1, x'ff')");
+      expect(await isEmptyAntigravitySession(log)).toBe(false);
+      db.exec("DELETE FROM steps");
+      db.exec("PRAGMA journal_mode = WAL");
+      db.exec("INSERT INTO steps VALUES(2, x'ff'); DELETE FROM steps");
+      expect(await isEmptyAntigravitySession(file)).toBe(false);
+      db.exec("PRAGMA wal_checkpoint(TRUNCATE)");
+      expect(fs.statSync(file + "-shm").size).toBeGreaterThan(0);
+      expect(await isEmptyAntigravitySession(file)).toBe(true);
+      fs.writeFileSync(log, "正文");
+      expect(await isEmptyAntigravitySession(file)).toBe(false);
+      fs.writeFileSync(log, "");
+      fs.writeFileSync(path.join(cli, "brain", "sample", "attachment.png"), "图片");
+      expect(await isEmptyAntigravitySession(file)).toBe(false);
+    } finally { db.close(); }
+  });
+
   it("仅关联带明确编号的提问、取消与父会话", async () => {
     const file = writeTranscript(path.join(home, "antigravity-cli"), "child", [
       JSON.stringify({ step_index: 1, type: "PLANNER_RESPONSE", parent_cascade_id: "parent",

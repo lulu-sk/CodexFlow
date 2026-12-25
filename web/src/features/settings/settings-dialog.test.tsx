@@ -290,7 +290,14 @@ it("按栏目探测环境，回显快捷开关，并保留数据与存储各组�
     expect(results?.textContent).toContain("示例空会话");
     expect(results?.textContent).toContain("settings:cleanupConfirm.networkIncomplete");
     expect(history.trashMany).not.toHaveBeenCalled();
-    await clickButton("common:cancel", results!);
+    await clickButton("settings:cleanupConfirm.confirm", results!);
+    expect(history.trashMany).not.toHaveBeenCalled();
+    history.trashMany.mockResolvedValueOnce({ ok: true, summary: { ok: 1, notFound: 0, failed: 0 } });
+    await clickButton("settings:cleanupConfirm.warningConfirm");
+    expect(history.trashMany).toHaveBeenCalledWith({ filePaths: ["/workspace/session-example.jsonl"], scope: "empty" });
+    await clickButton("common:ok", Array.from(document.querySelectorAll("[data-cf-dialog-content]")).find((item) =>
+      item.textContent?.includes("settings:historyCleanup.resultTitle"),
+    )!);
 
     await clickButton("settings:historyCleanup.scan");
     expect(document.body.textContent).toContain("settings:historyCleanup.scanFailed");

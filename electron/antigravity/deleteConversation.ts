@@ -7,20 +7,10 @@ import { createHash } from "node:crypto";
 import { shell } from "electron";
 import {
   type AntigravityAnchor,
+  listConversationTargets,
   getSqliteDatabaseConstructor,
   isAntigravityIdeAnchor,
 } from "../agentSessions/antigravity/transcript";
-
-/**
- * 按 agy 自身删除的实测范围列出会话文件：brain/<id> 目录与 conversations 下的会话库（含 SQLite 辅助文件）。
- */
-function listConversationTargets(anchor: AntigravityAnchor): string[] {
-  const conversations = path.join(anchor.dataDir, "conversations", anchor.conversationId);
-  return [
-    path.join(anchor.dataDir, "brain", anchor.conversationId),
-    ...[".db", ".db-wal", ".db-shm", ".db-journal", ".pb"].map((ext) => `${conversations}${ext}`),
-  ];
-}
 
 /** 只在确认删除时核对实际删除范围，包含新建的数据库、辅助文件及目录内的改写。 */
 export async function antigravityDeleteVersion(anchor: AntigravityAnchor): Promise<string> {

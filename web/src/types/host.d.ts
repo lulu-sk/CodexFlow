@@ -949,7 +949,7 @@ export interface HistoryAPI {
   findOrphanedCodexSubagents(): Promise<{ ok: boolean; candidates?: OrphanedCodexSubagentCandidate[]; error?: string }>;
   deleteOrphanedCodexSubagents(args: { filePaths: string[]; versions?: Record<string, string> }): Promise<{ ok: boolean; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number; skipped: number }; error?: string }>;
   trash(args: { filePath: string }): Promise<{ ok: true; notFound?: boolean } | { ok: false; error: string }>;
-  trashMany(args: { filePaths: string[]; scope?: "sessions" }): Promise<{ ok: boolean; code?: "stale_plan" | "external_references" | "reference_scan_incomplete"; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
+  trashMany(args: { filePaths: string[]; scope?: "sessions" | "empty" }): Promise<{ ok: boolean; code?: "stale_plan" | "external_references" | "reference_scan_incomplete"; results?: Array<{ filePath: string; ok: boolean; notFound?: boolean; error?: string }>; summary?: { ok: number; notFound: number; failed: number }; error?: string }>;
   onIndexAdd?(handler: (payload: { items: HistorySummary[] }) => void): () => void;
   onIndexUpdate?(handler: (payload: { item: HistorySummary; titleOnly?: boolean }) => void): () => void;
   onIndexRemove?(handler: (payload: { filePath: string }) => void): () => void;

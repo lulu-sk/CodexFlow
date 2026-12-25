@@ -42,6 +42,8 @@ export type ClaudeSessionDetails = {
   filePath: string;
   messages: Message[];
   skippedLines: number;
+  /** 排队正文和附件可能不会出现在文本详情里。 */
+  hasUnrenderedContent?: boolean;
   rawDate?: string;
   cwd?: string;
   dirKey: string;
@@ -126,6 +128,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
   } catch {}
 
   let skippedLines = 0;
+  let hasUnrenderedContent = false;
   try {
     runtimeShell = detectRuntimeShell(filePath);
   } catch {
@@ -166,8 +169,16 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         }
         let obj: any;
         try {
-          obj = normalizeClaudeHistoryRecord(JSON.parse(trimmed));
+          const record = JSON.parse(trimmed);
+          const content = record?.message?.content ?? record?.attachment?.prompt ?? record?.content;
+          if (!summaryOnly && !opts?.onMessage && !opts?.detailIndex && content != null) {
+            if (typeof content === "string") hasUnrenderedContent ||= record.type === "queue-operation" && !!content.trim();
+            else hasUnrenderedContent ||= record.type === "queue-operation" || !Array.isArray(content)
+              || content.some((block) => typeof block !== "string" && (block?.type !== "text" || typeof block.text !== "string"));
+          }
+          obj = normalizeClaudeHistoryRecord(record);
         } catch {
+          skippedLines++;
           return;
         }
 
@@ -305,10 +316,12 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
         finish();
       });
       stream.on("error", (error) => {
+        skippedLines++;
         if (opts?.onMessage) messageError = { error };
         finish();
       });
     } catch (error) {
+      skippedLines++;
       if (opts?.detailIndex) reject(error);
       else resolve();
     }
@@ -333,6 +346,7 @@ export async function parseClaudeSessionFile(filePath: string, stat: Stats, opts
     filePath,
     messages,
     skippedLines,
+    hasUnrenderedContent,
     rawDate,
     cwd,
     dirKey,
