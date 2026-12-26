@@ -2036,9 +2036,10 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       const afterSyncSnapshot = readScrollSnapshot();
       const afterSyncDom = readDomScrollState();
       const target = afterSyncSnapshot ? resolveViewportAnchorTarget(tx.anchor, afterSyncSnapshot) : tx.anchor.viewportY;
+      // 隐藏后滚动条没有布局，超时后只核对缓冲区的阅读行。
       const drifted = !afterSyncSnapshot
         || Math.abs(afterSyncSnapshot.viewportY - target) > VIEWPORT_ROW_TOLERANCE
-        || hasViewportMismatch(afterSyncSnapshot, afterSyncDom);
+        || ((!txExpired || afterSyncDom?.clientHeight !== 0) && hasViewportMismatch(afterSyncSnapshot, afterSyncDom));
       if (drifted && !forceRelease) {
         logScrollDiagnostic(`resize-anchor.release-read-anchor.post-sync-drift source=${source} target=${target} ${formatViewportResizeTransaction(tx)} anchor=${formatViewportReadAnchor(tx.anchor)} ${formatScrollSnapshot(afterSyncSnapshot)} ${formatDomScrollState(afterSyncDom)}`);
         scheduleViewportReconcile(source);
@@ -2277,7 +2278,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       if (hasViewportMismatch(finalSnapshot, finalDom) || hasDomScrollDelta(beforeDom, finalDom) || hadAnchor) {
         logScrollDiagnostic(`viewport.reconcile source=${source} framesLeft=${viewportReconcilePendingFrames} anchorPending=${viewportReadAnchor ? "1" : "0"} before=${formatScrollSnapshot(beforeSnapshot)} ${formatDomScrollState(beforeDom)} after=${formatScrollSnapshot(finalSnapshot)} ${formatDomScrollState(finalDom)}`);
       }
-      if (viewportReconcilePendingFrames > 0) {
+      // 恢复锚点时可能已同步登记了下一帧。
+      if (viewportReconcilePendingFrames > 0 && viewportReconcileRaf === null) {
         try { viewportReconcileRaf = window.requestAnimationFrame(run); } catch { viewportReconcileRaf = null; }
       }
     };
