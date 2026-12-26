@@ -163,6 +163,7 @@ import { resolveDirRowDropPosition } from "@/lib/dir-tree-dnd";
 import HistoryCopyButton, { HistoryBlockHeader } from "@/components/history/history-copy-button";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../electron/editorPreferences";
+import { DEFAULT_TERMINAL_CAPABILITIES, normalizeTerminalCapabilitySettings } from "../../electron/terminalCapabilities";
 import { EditorChanged } from "@/features/settings/editor-picker";
 import { normalizeHistoryImageContent } from "../../electron/agentSessions/shared/historyImagePath";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
@@ -1949,7 +1950,7 @@ export default function CodexFlowManagerUI() {
   // 预览色与已保存的配色分开，避免取消后仍写入主题缓存。
   const [previewColors, setPreviewColors] = useState<{ theme: ThemeSetting; terminalTheme: TerminalThemeId } | null>(null);
   const visibleTerminalTheme = previewColors?.terminalTheme ?? terminalTheme;
-  const [terminalCapabilities, setTerminalCapabilities] = useState({ normalizeTerm: true, trueColor: false });
+  const [terminalCapabilities, setTerminalCapabilities] = useState(DEFAULT_TERMINAL_CAPABILITIES);
   const terminalThemeDef = useMemo(() => getTerminalTheme(visibleTerminalTheme), [visibleTerminalTheme]);
   const [codexTraceEnabled, setCodexTraceEnabled] = useState(false);
   const initialPtyByTab = useMemo<Record<string, string>>(() => restoredConsoleSession?.ptyByTab || {}, [restoredConsoleSession]);
@@ -9623,10 +9624,7 @@ export default function CodexFlowManagerUI() {
             setCaptureSettings(normalizeCapture(s.capture));
           }
           setTerminalTheme(normalizeTerminalTheme((s as any).terminalTheme));
-          setTerminalCapabilities({
-            normalizeTerm: (s as any)?.terminalCapabilities?.normalizeTerm !== false,
-            trueColor: (s as any)?.terminalCapabilities?.trueColor === true,
-          });
+          setTerminalCapabilities(normalizeTerminalCapabilitySettings(s?.terminalCapabilities));
           setClaudeCodeReadAgentHistory(!!(s as any)?.claudeCode?.readAgentHistory);
           setIncludeWslHistory(s.history?.includeWslRoots === true);
           setWslHistoryPromptAnswered(s.history?.wslStartupPromptAnswered === true);
@@ -20534,10 +20532,7 @@ export default function CodexFlowManagerUI() {
           const nextCodexErrorHandling = normalizeCodexErrorHandlingPrefs((v as any).codexErrorHandling);
           const nextFontFamily = normalizeTerminalFontFamily(v.terminalFontFamily);
           const nextTerminalTheme = normalizeTerminalTheme(v.terminalTheme);
-          const nextTerminalCapabilities = {
-            normalizeTerm: v.terminalCapabilities?.normalizeTerm !== false,
-            trueColor: v.terminalCapabilities?.trueColor === true,
-          };
+          const nextTerminalCapabilities = normalizeTerminalCapabilitySettings(v.terminalCapabilities);
           const nextTheme = normalizeThemeSetting(v.theme);
           // 保存时先接管预览色，避免等待异步写入期间闪回原色。
           setThemeSetting(nextTheme);

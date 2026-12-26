@@ -5,7 +5,7 @@ const settingsMock = vi.hoisted(() => ({
   terminalCapabilities: {
     normalizeTerm: true,
     trueColor: false,
-  },
+  } as { normalizeTerm: boolean; trueColor: boolean; terminalsPerChannel?: 0 | 1 | 4 },
   getSettings: vi.fn(),
   getTerminalCapabilitySettings: vi.fn(),
   getTerminalProxyEnabled: vi.fn(() => true),
@@ -132,6 +132,17 @@ describe('PTYManager', () => {
     expect((spawn.mock.calls[1]?.[2] as { useConptyDll?: boolean }).useConptyDll).toBeUndefined();
   });
 
+  it.each([[undefined, 4], [1, 1], [0, 0]] as const)('输出通道设置为 %s 时，新终端带上限 %s，随包和系统宿主一致', async (saved, conoutShare) => {
+    settingsMock.terminalCapabilities.terminalsPerChannel = saved;
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn);
+    spawn.mockReset();
+    spawn.mockImplementation(() => createPtyStub() as any);
+    await manager.openWSLConsole({ terminal: 'cmd' });
+    await manager.openWSLConsole({ terminal: 'pwsh', env: { CLAUDE_CODEXFLOW_PROVIDER_ID: 'claude' } });
+    expect(spawn.mock.calls.map(([, , options]) => (options as pty.IWindowsPtyForkOptions).conoutShare)).toEqual([conoutShare, conoutShare]);
+  });
+
   it.each<{ session: string; version: 'win10' | 'win11' | null; env?: Record<string, string> }>([
     { session: 'Codex', version: 'win11', env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
     { session: 'Codex', version: null, env: { CODEXFLOW_NOTIFY_PROVIDER_ID: 'codex' } },
@@ -179,6 +190,7 @@ describe('PTYManager', () => {
     vi.mocked(refreshWindowsEnvironment).mockImplementation(async (env) => env);
     settingsMock.terminalCapabilities.normalizeTerm = true;
     settingsMock.terminalCapabilities.trueColor = false;
+    settingsMock.terminalCapabilities.terminalsPerChannel = undefined;
     settingsMock.getSettings.mockClear();
     settingsMock.getTerminalCapabilitySettings.mockClear();
     settingsMock.getTerminalProxyEnabled.mockReset();
@@ -527,6 +539,26 @@ describe('PTYManager', () => {
     proc.onExit.mock.calls[0][0]({ exitCode: 0, signal });
     expect(send).toHaveBeenCalledTimes(signal ? 2 : 1);
     expect(send).toHaveBeenLastCalledWith('pty:exit', { id, exitCode: signal ? 137 : 0 });
+  });
+
+  it('输出通道断开时保留已有输出并留下说明，再报告退出；普通的非零退出不提示', async () => {
+    const platform = vi.spyOn(os, 'platform').mockReturnValue('win32');
+    try {
+      const { win, send } = createWindowStub();
+      const manager = new PTYManager(() => [win as any]);
+      const procs = [createPtyStub(), createPtyStub()];
+      vi.mocked(pty.spawn).mockReset().mockReturnValueOnce(procs[0] as any).mockReturnValueOnce(procs[1] as any);
+      const lost = await manager.openWSLConsole({ terminal: 'cmd' });
+      const failed = await manager.openWSLConsole({ terminal: 'cmd' });
+      procs[0].onData.mock.calls[0][0]('已有输出');
+      procs[0].onExit.mock.calls[0][0]({ exitCode: -1, signal: 13 });
+      procs[1].onExit.mock.calls[0][0]({ exitCode: -1 });
+      expect(send.mock.calls).toEqual([
+        ['pty:data', { id: lost.id, data: expect.stringMatching(/^已有输出[^]*\x1b\[\?1049l[^]*\x1b\[\?7h\x1b\[r\x1b\[999;1H\r\n\x1b\[33mTerminal output was interrupted/) }],
+        ['pty:exit', { id: lost.id, exitCode: -1 }],
+        ['pty:exit', { id: failed.id, exitCode: -1 }],
+      ]);
+    } finally { platform.mockRestore(); }
   });
 
   it('Windows 原生终端在首次 resize 暂停结束前不应启动 Codex', async () => {

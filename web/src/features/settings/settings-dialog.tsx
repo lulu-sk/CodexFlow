@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../../../electron/editorPreferences";
+import { normalizeTerminalCapabilitySettings, type TerminalCapabilitySettings } from "../../../../electron/terminalCapabilities";
 import { CONTROL_PERMISSIONS, DEFAULT_CONTROL_AUTO_ALLOW, type ControlAutoAllow } from "../../../../electron/aiControl/permissions";
 import { EditorSettingsButton } from "./editor-picker";
 import { confirmAction, showNotice } from "@/lib/message-dialog";
@@ -93,10 +94,7 @@ type NotificationPrefs = {
   sound: boolean;
   subagent: boolean;
 };
-type TerminalCapabilitiesPrefs = {
-  normalizeTerm: boolean;
-  trueColor: boolean;
-};
+type TerminalCapabilitiesPrefs = Required<TerminalCapabilitySettings>;
 type ExternalGitToolId = "rider" | "sourcetree" | "fork" | "gitkraken" | "custom";
 type GitWorktreePrefs = {
   gitPath: string;
@@ -647,10 +645,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [effortAppearance, setEffortAppearance] = useState(values.effortAppearance ?? DEFAULT_EFFORT_APPEARANCE);
   const [multiInstanceEnabled, setMultiInstanceEnabled] = useState<boolean>(!!values.multiInstanceEnabled);
   const [terminalTheme, setTerminalTheme] = useState<TerminalThemeId>(values.terminalTheme);
-  const [terminalCapabilities, setTerminalCapabilities] = useState<TerminalCapabilitiesPrefs>({
-    normalizeTerm: values.terminalCapabilities?.normalizeTerm !== false,
-    trueColor: values.terminalCapabilities?.trueColor === true,
-  });
+  const [terminalCapabilities, setTerminalCapabilities] = useState<TerminalCapabilitiesPrefs>(normalizeTerminalCapabilitySettings(values.terminalCapabilities));
   const [systemTheme, setSystemTheme] = useState<ThemeMode>(() => resolveSystemTheme());
   const [availableDistros, setAvailableDistros] = useState<string[]>([]);
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(normalizeTerminalFontFamily(values.terminalFontFamily));
@@ -800,10 +795,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setGitWorktreeCopyRulesOnCreate(values.gitWorktree?.copyRulesOnCreate !== false);
     setTerminalFontFamily(normalizeTerminalFontFamily(values.terminalFontFamily));
     setTerminalTheme(normalizeTerminalTheme(values.terminalTheme));
-    setTerminalCapabilities({
-      normalizeTerm: values.terminalCapabilities?.normalizeTerm !== false,
-      trueColor: values.terminalCapabilities?.trueColor === true,
-    });
+    setTerminalCapabilities(normalizeTerminalCapabilitySettings(values.terminalCapabilities));
   }, [open]);
 
   useEffect(() => {
@@ -2452,6 +2444,37 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                   </div>
                 </details>
               </section>
+
+              {/^win/i.test(navigator.platform) && (
+                <section className="settings-group" role="radiogroup" aria-labelledby="settings-terminal-channel">
+                  <h3 id="settings-terminal-channel" className="settings-subtitle">{t("settings:terminalChannel.label")}</h3>
+                  <p className="mt-0.5">{t("settings:terminalChannel.help")}</p>
+                  <div className="settings-body mt-3">
+                    {([[1, "one"], [4, "four"], [0, "all"]] as const).map(([value, key]) => (
+                      <label key={key} className="settings-toggle">
+                        <input
+                          type="radio"
+                          name="settings-terminal-channel"
+                          className="h-4 w-4 shrink-0"
+                          checked={terminalCapabilities.terminalsPerChannel === value}
+                          onChange={() => setTerminalCapabilities((current) => ({ ...current, terminalsPerChannel: value }))}
+                        />
+                        <div className="min-w-0">
+                          <div className="text-sm font-medium text-slate-800 dark:text-[var(--cf-text-primary)]">
+                            {t(`settings:terminalChannel.${key}.label`)}
+                          </div>
+                          <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">
+                            {t(`settings:terminalChannel.${key}.desc`)}
+                          </p>
+                        </div>
+                      </label>
+                    ))}
+                    <p className="text-xs text-slate-500 dark:text-[var(--cf-text-secondary)]">
+                      {t("settings:terminalChannel.note")}
+                    </p>
+                  </div>
+                </section>
+              )}
 
             </div>
           ),

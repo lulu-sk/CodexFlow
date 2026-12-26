@@ -7,6 +7,7 @@ import { parseModelOutput, type ModelReceiptReader } from './providers/modelRece
 import type { AgyProfile } from "./antigravity/keyDirectory";
 import type { BuiltInAgentProviderId } from './providers/ids';
 import settings from './settings.js';
+import i18n from './i18n';
 import { geminiPowerShellCommand, resolveWindowsShell, type TerminalMode } from './shells.js';
 import type { IPty } from 'node-pty';
 import * as pty from 'node-pty';
@@ -47,6 +48,19 @@ const PTY_IPC_MAX_PENDING_CHARS = 280_000;
 const PTY_STARTUP_READY_FALLBACK_MS = 2_000;
 // 引擎可能在控制序列中途崩溃。取消残片，退出同步输出、鼠标、焦点、粘贴及备用屏，恢复光标。
 const AGENT_EXIT_RESET = "\x18\x1b[?2026l\x1b[?9001;1000;1002;1003;1004;1006;1016;2004;2031l\x1b[?1049l\x1b[0m\x1b[?25h";
+// 输出通道断开时，node-pty 补丁会在退出事件里附带 13（SIGPIPE）。Windows 上进程自己退出从不带信号。
+const OUTPUT_LOST_SIGNAL = 13;
+
+/**
+ * 输出通道断开后留在终端里的说明，否则普通终端看起来只是卡住。
+ * 退出备用屏会把没存过的光标放回左上角，所以先到最后一行再换行，不盖住已有内容。程序可能关了自动换行，要先恢复，否则窄窗口里说明会被截断。
+ */
+function outputLostNotice(): string {
+  const text = i18n.getCurrentLocale() === "zh"
+    ? "终端输出意外中断，这个终端和里面的命令已经结束，请新建终端继续。"
+    : "Terminal output was interrupted. This terminal and its commands have ended. Open a new terminal to continue.";
+  return `\x1b[?7h\x1b[r\x1b[999;1H\r\n\x1b[33m${text}\x1b[0m`;
+}
 
 /**
  * 将字符串转换为 Bash 单引号安全字面量。
@@ -689,7 +703,8 @@ export class PTYManager {
         cols,
         rows,
         cwd,
-        env
+        env,
+        conoutShare: terminalCapabilities.terminalsPerChannel
       }, opts.env, opts.admin);
     } else {
       // WSL 模式
@@ -742,7 +757,8 @@ export class PTYManager {
           cols,
           rows,
           cwd: winPath || undefined,
-          env
+          env,
+          conoutShare: terminalCapabilities.terminalsPerChannel
         }, opts.env);
       }
     }
@@ -780,7 +796,9 @@ export class PTYManager {
     const agent = !!opts.modelProvider && !!startupCmd.trim();
     proc.onExit((evt: { exitCode: number; signal?: number }) => {
       const exitCode = evt.exitCode || (evt.signal ? 128 + evt.signal : evt.exitCode);
-      if (agent && exitCode && this.sessions.get(id) === proc) this.enqueuePtyData(id, AGENT_EXIT_RESET);
+      const outputLost = os.platform() === "win32" && evt.signal === OUTPUT_LOST_SIGNAL;
+      if ((outputLost || agent && exitCode) && this.sessions.get(id) === proc)
+        this.enqueuePtyData(id, AGENT_EXIT_RESET + (outputLost ? outputLostNotice() : ""));
       this.cleanupExitedSession(id, exitCode);
       if (os.platform() === "win32" && termMode === "wsl") opts.onWslStopped?.(id);
     });
