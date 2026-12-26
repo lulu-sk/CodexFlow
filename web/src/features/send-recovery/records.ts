@@ -5,7 +5,8 @@ import type { DraftAction } from "@/components/prompt-actions";
 
 export const defaults = { enabled: true, count: 10, days: 3 };
 export type Limits = typeof defaults;
-const key = "codexflow.recent.v1";
+const key = (import.meta as any).env?.DEV && typeof location !== "undefined" && new URLSearchParams(location.search).get("recovery") === "1"
+  ? "codexflow.preview.recent.v1" : "codexflow.recent.v1";
 export let records = { limits: defaults, items: [] as SavedInput[], ready: false };
 const listeners = new Set<() => void>();
 

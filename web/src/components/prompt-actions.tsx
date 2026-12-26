@@ -17,6 +17,11 @@ export const promptActionClass = "inline-flex h-5 shrink-0 items-center gap-1 ro
 
 export type DraftAction = { type: "store" } | { type: "take" | "delete"; item: SavedInput; transfer?: (restore: boolean) => void };
 
+/** 只有开发预览宿主能提供模拟会话和体验引导。 */
+export function getRecoveryPreview(): typeof import("../../preview/recovery") | undefined {
+  return (import.meta as any).env?.DEV ? (window as any).host?.recoveryPreview : undefined;
+}
+
 const InboxFull = createLucideIcon("InboxFull", [
   ["path", { d: "M4 9l-2 4v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-2-4M2 13h6l2 3h4l2-3h6", key: "tray" }],
   ["path", { d: "M6 2h12l-6 4zM6 4.5l6 4 6-4V11H6z", fill: "currentColor", stroke: "none", key: "letter" }],

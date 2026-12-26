@@ -7,6 +7,7 @@ import icon from "../../build/icons/icon-64.png";
 const recording = new URLSearchParams(location.search).get("recording");
 document.head.append(Object.assign(document.createElement("link"), { rel: "icon", href: icon }));
 const demo = recording ? await import("./recording/mount.jsx") : null;
+const recovery = !recording && new URLSearchParams(location.search).get("recovery") === "1";
 
 const projects = ["sample-app", "docs-site", "web-client", "tools"].map((name, index) => ({
   name, id: "project-" + index, winPath: "C:\\workspace\\" + name,
@@ -105,6 +106,11 @@ const pty = {
       "", prompt
     ].join("\r\n");
     sessions.set(id, { prompt, history, admin, draft: "", listeners: new Set() });
+    if (recovery && !shell && !previous && !admin) {
+      const session = sessions.get(id);
+      session.history = "";
+      session.preview = modules.recoveryPreview.connect(id, text => output(session, text));
+    }
     return { id, terminal };
   },
   /** 绑定现有的终端渲染器。 */
@@ -118,6 +124,7 @@ const pty = {
   write(id, text) {
     const session = sessions.get(id);
     if (!session) return;
+    if (session.preview?.input(text)) return;
     for (const key of text.replace(/\x1b\[[0-9;?]*[a-zA-Z~]/g, "")) {
       if (key === "\r" || key === "\n") {
         let answer = "模拟输入已接收，未执行。";
@@ -135,7 +142,7 @@ const pty = {
     }
   },
   /** 释放已关闭会话。 */
-  close(id) { sessions.delete(id); },
+  close(id) { sessions.get(id)?.preview?.close(); sessions.delete(id); },
   /** 尺寸由浏览器里的终端组件处理。 */
   resize() {}
 };
@@ -184,9 +191,17 @@ const modules = {
 };
 if (window.host || !import.meta.env.DEV) throw new Error("只能在独立开发浏览器中预览");
 window.host = modules;
+if (recovery) {
+  if (new URLSearchParams(location.search).get("theme") === "light") settings.theme = "light";
+  settings.gitWorktree = { autoCommitEnabled: false };
+  modules.previewImage = path => /[\\/]icon-64[.]png$/i.test(path) ? icon : "";
+  modules.recoveryPreview = await import("./recovery");
+  modules.recoveryPreview.prepare(projects[0]);
+}
 saveConsoleSession({
   version: 1, bootId, savedAt: Date.now(), tabsByProject: {}, ptyByTab: {},
   windowUiStateById: { main: { selectedProjectId: projects[0].id, activeTabIdByProject: {}, showHistoryPanel: true } }
 });
 await import("../src/main.tsx");
 demo?.mount(recording);
+modules.recoveryPreview?.mount();

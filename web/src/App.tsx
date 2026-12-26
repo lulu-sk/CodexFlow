@@ -115,7 +115,7 @@ import { createConsoleInputStore } from "@/lib/console-input-store";
 import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
-import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction } from "@/components/prompt-actions";
+import { PromptActions, promptActionClass, resolveDraftChips, getRecoveryPreview, type DraftAction } from "@/components/prompt-actions";
 import { SendNotice } from "@/features/send-recovery/notice";
 import { take as takeRecent } from "@/features/send-recovery/records";
 import { useSendRecovery } from "@/features/send-recovery/use-send-recovery";
@@ -999,6 +999,7 @@ type HistoryBrowsePage = { sessions: HistorySession[]; nextCursor?: HistoryPageC
 type HistoryIndexChanges = Map<string, HistorySession | null>;
 
 export default function CodexFlowManagerUI() {
+  const Recovery = getRecoveryPreview();
   const { t, i18n } = useTranslation(["projects", "history", "terminal", "settings", "common", "about", "git"]);
   const GIT_GRAPH_RUNTIME_PROBE_PROJECT_PATH = String((import.meta as any)?.env?.VITE_GIT_GRAPH_RUNTIME_PROBE_PROJECT_PATH || "").trim();
   const gitGraphProbeAutoOpenRef = useRef(false);
@@ -11426,6 +11427,7 @@ export default function CodexFlowManagerUI() {
       draft: draftByTab[targetTab.id] || "", chips: chipsByTab[targetTab.id] || [], tabName: targetTab.name,
       projectId: targetProject?.id, projectPath: targetProject?.winPath || targetProject?.wslPath,
     } : undefined;
+    const preview = original && Recovery?.connected(pid);
     if (!scheduled) sendRecovery.clear(targetTab.id);
     let before: string[] | undefined;
     let submittedAt: number | undefined;
@@ -11454,7 +11456,9 @@ export default function CodexFlowManagerUI() {
         geminiExternalEditorShortcut: geminiExternalEditorShortcutByTabRef.current[targetTab.id] || "auto",
         attachmentPaths,
       };
-      if (effectiveSendMode === "write_and_enter") {
+      if (Recovery && preview && original) {
+        if (!await Recovery.send(pid, text, original, stillBound)) return false;
+      } else if (effectiveSendMode === "write_and_enter") {
         const hint = !linked && needsControlHint(targetTab.providerId, text) && await window.host.aiControl?.needsHint(pid).catch(() => false);
         if (ptyByTabRef.current[targetTab.id] !== pid) throw new TerminalPasteError("terminal-unavailable");
         if (original) before = sendRecovery.baseline(targetTab.id, original.draft, targetTab.providerId, text);
@@ -11481,7 +11485,7 @@ export default function CodexFlowManagerUI() {
       pendingCommandSendByTabRef.current.delete(targetTab.id);
     }
     if (ptyByTabRef.current[targetTab.id] !== pid) return false;
-    if (original) sendRecovery.submitted(targetTab.id, pid, targetTab.providerId, original, submittedAt ?? Date.now(), duringTurn, before);
+    if (original && !preview) sendRecovery.submitted(targetTab.id, pid, targetTab.providerId, original, submittedAt ?? Date.now(), duringTurn, before);
     // 回车只代表已提交。处理计时由终端工作状态或执行事件启动，忙时补充不重开轮次。
     if (effectiveSendMode === "write_and_enter") {
       if (claudeBlockedByTabRef.current[targetTab.id]) {
@@ -16234,6 +16238,7 @@ export default function CodexFlowManagerUI() {
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const blocked = claudeBlockedByTabRef.current[tab.id];
             const pid = ptyByTab[tab.id];
+            const previewPid = pid && Recovery?.connected(pid) ? pid : undefined;
             const result = sendRecovery.results[tab.id];
             const notice = result && result.pid === pid && result.kind !== "waiting" ? result : undefined;
             /** 找回和暂存走同一个追加与撤销入口。 */
@@ -16246,7 +16251,8 @@ export default function CodexFlowManagerUI() {
               });
             };
             const scheduledList = <>
-              {notice && <SendNotice kind={notice.kind} fullscreen={isInputFullscreen} onClose={() => sendRecovery.clear(tab.id, notice)}
+              {Recovery && previewPid ? <Recovery.Notice pid={previewPid} onDraft={onDraft} fullscreen={isInputFullscreen} onTerminal={viewLatest} />
+                : notice && <SendNotice kind={notice.kind} fullscreen={isInputFullscreen} onClose={() => sendRecovery.clear(tab.id, notice)}
                   onAction={"pending" in notice ? () => {
                     if (onDraft(takeRecent(notice.pending.item, notice.pending.recorded))) sendRecovery.clear(tab.id, notice);
                   } : viewLatest} />}
@@ -16342,6 +16348,8 @@ export default function CodexFlowManagerUI() {
               >
                 <Card className="flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden">
                   <CardContent className="relative flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden p-0">
+                    {Recovery && previewPid && <Recovery.Guide pid={previewPid} onDraft={onDraft}
+                      hasInput={!!draftByTab[tab.id] || !!chipsByTab[tab.id]?.length} />}
                     <div data-capture-group="terminal" data-send-blocked={notice && !("pending" in notice)} className={`relative flex-1 min-h-0 min-w-0 overflow-hidden transition-opacity ${isInputFullscreen ? 'pointer-events-none select-none opacity-35' : ''}`}>
                       <TerminalView
                         logs={tab.logs}
