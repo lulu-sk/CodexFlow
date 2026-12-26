@@ -120,27 +120,6 @@
     "beforePack": "./scripts/before-pack.js",
     "afterPack": "./scripts/after-pack.js",
     "afterAllArtifactBuild": "./scripts/assert-release-assets.cjs",
-    "files": [
-      "dist/electron/**",
-      "web/dist/**",
-      "web/src/locales/{en,zh}/{common,capture,settings}.json",
-      "package.json",
-      "LICENSE",
-      "NOTICE",
-      "!node_modules/node-pty/deps/**",
-      "!node_modules/node-pty/lib/**/*.map",
-      "!node_modules/node-pty/lib/**/*.test.js",
-      "!node_modules/node-pty/node_modules/node-addon-api/**",
-      "!node_modules/node-pty/scripts/**",
-      "!node_modules/node-pty/src/**",
-      "!node_modules/node-pty/third_party/**",
-      "!node_modules/node-pty/**/*.pdb",
-      "!node_modules/{better-sqlite3,zstd-napi}/build/{deps,Release/obj}/**",
-      "!node_modules/{better-sqlite3,zstd-napi}/build/*.{vcxproj,filters,sln,gypi,mk}",
-      "!node_modules/{better-sqlite3,zstd-napi}/build/Makefile",
-      "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
-      "!node_modules/better-sqlite3/build/Release/test_extension.*"
-    ],
     "compression": "maximum",
     "directories": {
       "buildResources": "build"
@@ -185,7 +164,8 @@
         "from": "vendor/bin",
         "to": "bin",
         "filter": [
-          "**/*"
+          "**/*",
+          "!{complete,doc}/**"
         ]
       },
       {
@@ -200,7 +180,7 @@
       "files": [
         "dist/electron/**",
         "web/dist/**",
-      "web/src/locales/{en,zh}/{common,capture,settings}.json",
+        "web/src/locales/{en,zh}/{common,capture,settings}.json",
         "package.json",
         "LICENSE",
         "NOTICE",
@@ -218,15 +198,23 @@
         "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
         "!node_modules/better-sqlite3/build/Release/test_extension.*",
         "!node_modules/better-sqlite3/prebuilds/{darwin-*,linux*,win32-arm64}.node",
-        "!node_modules/node-pty/prebuilds/darwin-*/**",
-        "!node_modules/node-pty/prebuilds/win32-arm64/**",
         "!node_modules/paddleocr/{src,test,.github,.vscode}/**",
         "!node_modules/paddleocr/dist/*.{map,mjs,cts,mts}",
         "!node_modules/onnxruntime-common/{lib,dist/esm}/**",
         "!node_modules/onnxruntime-node/{lib,script}/**",
         "!node_modules/onnxruntime-node/bin/*/{linux,darwin}/**",
         "!node_modules/onnxruntime-node/bin/*/win32/arm64/**",
-        "!node_modules/onnxruntime-node/bin/*/win32/x64/{DirectML,dxcompiler,dxil}.dll"
+        "!node_modules/onnxruntime-node/bin/*/win32/x64/{DirectML,dxcompiler,dxil}.dll",
+        "!node_modules/node-pty/build/**",
+        "!node_modules/node-pty/prebuilds/{darwin-*,linux-*,win32-arm64}/**",
+        "!dist/electron/**/*.test.js",
+        "!dist/electron/{__mocks__,git/testUtils}/**",
+        "!node_modules/better-sqlite3/{deps,src}/**",
+        "!node_modules/zstd-napi/{src/**,deps/zstd.gyp,deps/zstd/lib/**}",
+        "!node_modules/node-addon-api/!(LICENSE.md)",
+        "!node_modules/opentype.js/{bin,src}/**",
+        "!node_modules/opentype.js/dist/opentype.{min,module}.js",
+        "!node_modules/**/*.map"
       ],
       "icon": "build/icon.ico",
       "publisherName": [
@@ -252,6 +240,27 @@
       "category": "public.app-category.developer-tools",
       "target": [
         "dmg"
+      ],
+      "files": [
+        "dist/electron/**",
+        "web/dist/**",
+        "web/src/locales/{en,zh}/{common,capture,settings}.json",
+        "package.json",
+        "LICENSE",
+        "NOTICE",
+        "!node_modules/node-pty/deps/**",
+        "!node_modules/node-pty/lib/**/*.map",
+        "!node_modules/node-pty/lib/**/*.test.js",
+        "!node_modules/node-pty/node_modules/node-addon-api/**",
+        "!node_modules/node-pty/scripts/**",
+        "!node_modules/node-pty/src/**",
+        "!node_modules/node-pty/third_party/**",
+        "!node_modules/node-pty/**/*.pdb",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/{deps,Release/obj}/**",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/*.{vcxproj,filters,sln,gypi,mk}",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Makefile",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
+        "!node_modules/better-sqlite3/build/Release/test_extension.*"
       ]
     },
     "linux": {
@@ -260,7 +269,28 @@
         "AppImage"
       ],
       "maintainer": "Lulu <58587930+lulu-sk@users.noreply.github.com>",
-      "category": "Development"
+      "category": "Development",
+      "files": [
+        "dist/electron/**",
+        "web/dist/**",
+        "web/src/locales/{en,zh}/{common,capture,settings}.json",
+        "package.json",
+        "LICENSE",
+        "NOTICE",
+        "!node_modules/node-pty/deps/**",
+        "!node_modules/node-pty/lib/**/*.map",
+        "!node_modules/node-pty/lib/**/*.test.js",
+        "!node_modules/node-pty/node_modules/node-addon-api/**",
+        "!node_modules/node-pty/scripts/**",
+        "!node_modules/node-pty/src/**",
+        "!node_modules/node-pty/third_party/**",
+        "!node_modules/node-pty/**/*.pdb",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/{deps,Release/obj}/**",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/*.{vcxproj,filters,sln,gypi,mk}",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Makefile",
+        "!node_modules/{better-sqlite3,zstd-napi}/build/Release/*.{exp,iobj,ipdb,lib,pdb}",
+        "!node_modules/better-sqlite3/build/Release/test_extension.*"
+      ]
     },
     "electronLanguages": [
       "en-US",
