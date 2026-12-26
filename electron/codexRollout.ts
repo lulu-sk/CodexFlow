@@ -7,12 +7,13 @@ import readline from "node:readline";
 import { Readable } from "node:stream";
 import { isHistoryDeleteStagingName } from "./historyFastDelete";
 import { compareHistorySummaryOrder } from "./agentSessions/shared/sessionPagination";
-import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, CodexHistoryReadLimitError, type CodexHistorySource, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { openCodexHistorySource, plainCodexHistoryPath, abortCodexHistoryReadOnDestroy, CodexHistoryReadLimitError, type CodexHistorySource, type CodexHistoryDependency, type CodexHistoryMark } from "./codexHistoryStorage";
 
 type RolloutSummary = { providerId?: string; id: string; filePath: string; date: number };
 type HistoryBase = { thread_id: string; end_ordinal_exclusive: number; end_byte_offset: number };
 type Segment = { source: CodexHistorySource; end?: number; ordinalEnd?: number };
-export type CodexHistoryStream = Readable & { codexHistoryDependencies: CodexHistoryDependency[]; codexHistoryStat: fs.Stats; codexHistoryFilePath: string };
+/** codexHistoryStart 是本次读取的起始字节，只有未压缩、无继承的单个文件才有。 */
+export type CodexHistoryStream = Readable & { codexHistoryDependencies: CodexHistoryDependency[]; codexHistoryStat: fs.Stats; codexHistoryFilePath: string; codexHistoryStart?: number };
 const UUID = "[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}";
 const ROLLOUT_NAME = new RegExp(`^rollout-(\\d{4}-\\d{2}-\\d{2}T\\d{2}-\\d{2}-\\d{2})-(${UUID})(?:_(${UUID}))?\\.jsonl(?:\\.zst)?$`, "i");
 
@@ -130,7 +131,7 @@ async function* readSegments(header: string, segments: Segment[], signal?: Abort
 
 /** 打开逻辑会话流，兼容回退与分叉的多层历史前缀；引用缺失时拒绝返回不完整详情。 */
 export async function openCodexHistoryStream(filePath: string, highWaterMark: number, opts?: {
-  rawBytes?: boolean; signal?: AbortSignal; maxBytes?: number; rejectOversizedSource?: boolean;
+  rawBytes?: boolean; signal?: AbortSignal; maxBytes?: number; rejectOversizedSource?: boolean; after?: CodexHistoryMark;
 }): Promise<CodexHistoryStream> {
   const source = await openCodexHistorySource(filePath, opts?.signal);
   const sources = [source];
@@ -159,12 +160,14 @@ export async function openCodexHistoryStream(filePath: string, highWaterMark: nu
       segments.unshift({ source: parent, end: base.end_byte_offset, ordinalEnd });
       base = readHistoryBase(await readHeader(parent, opts?.signal));
     }
+    const plain = segments.length === 1 && !source.compressed;
+    const start = plain && opts?.after && await source.isAppendedAfter(opts.after) ? opts.after.start : 0;
     const controller = new AbortController();
     /** 普通会话保留原始字节，继承会话按序拼接；销毁和外部取消均中止解码。 */
     async function* read(): AsyncGenerator<Buffer> {
-      let total = 0;
+      let total = start;
       try {
-        const chunks = segments.length === 1 ? source.chunks({ ...opts, signal: controller.signal }) : readSegments(header, segments, controller.signal, opts?.maxBytes);
+        const chunks = segments.length === 1 ? source.chunks({ ...opts, start, signal: controller.signal }) : readSegments(header, segments, controller.signal, opts?.maxBytes);
         for await (const chunk of chunks) {
           total += chunk.length;
           if (total > (opts?.maxBytes ?? 1024 * 1024 * 1024)) throw new CodexHistoryReadLimitError("Codex 历史解压后的读取量超过上限");
@@ -177,6 +180,7 @@ export async function openCodexHistoryStream(filePath: string, highWaterMark: nu
     stream.codexHistoryDependencies = sources.map((item) => item.dependency);
     stream.codexHistoryStat = source.stat;
     stream.codexHistoryFilePath = source.filePath;
+    if (plain) stream.codexHistoryStart = start;
     if (!opts?.rawBytes) stream.setEncoding("utf8");
     stream.once("close", () => { void close().catch(() => {}); });
     return stream;
