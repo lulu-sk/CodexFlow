@@ -14,6 +14,7 @@ import { bashSingleQuote, cmdArgToken, powerShellArgToken, powerShellSingleQuote
 import { toWSLForInsert } from "@/lib/wsl";
 import { isCodexOwnedTranscriptScreen } from "@/lib/codex-tui-screen";
 import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "@/lib/providers/ids";
+import { compactScrollback } from "./terminal-scrollback";
 import { parseTerminalProgramStatus, PROGRAM_STATUS_CAPABILITY_REPLY, type TerminalProgramStatus } from "@/lib/terminal-program-status";
 import {
   DEFAULT_TERMINAL_FONT_FAMILY,
@@ -2827,6 +2828,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     }
   };
 
+  let stopCompaction: (() => void) | undefined;
+
   const ensure = () => {
     if (!term) {
       // 终端初始化：尽量与成熟 IDE 的稳定配置对齐
@@ -2857,6 +2860,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       });
       term.onWriteParsed(markScreenChanged);
       term.onResize(markScreenChanged);
+      stopCompaction = compactScrollback(term);
       // xterm 负责分片和终止符解析；回复能力探测后，Claude 才会开始上报状态。
       term.parser.registerOscHandler(7501, (payload) => {
         if (options?.getProviderId?.() !== "claude") return false;
@@ -3815,6 +3819,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       removeViewportScrollDebugListener = null;
       // 释放终端与引用
       term?.dispose();
+      stopCompaction?.();
+      stopCompaction = undefined;
       term = null;
       programStatus = null;
       fitAddon = null;
