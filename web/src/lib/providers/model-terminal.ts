@@ -1,10 +1,80 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSessionCommand } from "./input-actions";
+import { createClaudeFoldCheck, isClaudeLargePaste, stripEcho } from "../send-echo";
 import { codexSpeedId, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { BuiltInAgentProviderId } from "./ids";
 import { modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
 
 type Screen = { bufferType?: string; cursorX?: number; cursorTailDim?: boolean; lines: string[]; startAbsY: number; cursorAbsY: number };
+
+/** 按当前引擎和菜单末尾区分纯选择、可排队的审批和可填写的提问。 */
+export function activeSelection(lines: string[], provider?: string) {
+  const rows = lines.map(line => line.trim().replace(/^[│┃]\s*|\s*[│┃]$/g, "")).filter(Boolean);
+  if (rows.at(-1)?.includes("/model") && /^[╰└]─+[╯┘]$/.test(rows.at(-2) ?? "")) rows.pop();
+  if (/^[╰└]─+[╯┘]$/.test(rows.at(-1) ?? "")) rows.pop();
+  // 窄窗口会把按键说明从单词中间折行。
+  const footer = rows.slice(-4).join("").replace(/\s/g, "");
+  // Claude 的设置、权限、帮助和会话页可能没有选中项，窄屏状态页甚至只剩滚动箭头。
+  if (provider === "claude" && /(?:esctoclose|esctogoback|↓)$/i.test(footer)) {
+    let top = rows.length - 1;
+    while (top >= 0 && !/^[▔─]{5,}$/.test(rows[top])) top--;
+    if (rows[top]?.startsWith("▔") && /^(?:Settings\s+Status\s+Config\b|Permissions\s+Recently blocked\b|Help\s+General\s+Commands\b|Resume session$)/.test(rows[top + 1]))
+      return "occupied";
+  }
+  const decline = provider === "claude" && /esctodecline$/i.test(footer);
+  if (!decline && !/esc(?:ape)?(?:to)?(?:cancel|close|back|goback|interrupt|取消|返回|关闭)$/i.test(footer)) return;
+  let selected = rows.length - 2;
+  while (selected >= 0 && !/^[❯›»>●♦▸▶]\s+\S/.test(rows[selected])) selected--;
+  if (selected < 0) return;
+  // 只在当前菜单里找标题，防止上方历史里的审批、提问或模型列表改变本次判断。
+  let start = selected;
+  while (start > 0 && !/^[─▔]{5,}$/.test(rows[start - 1])) start--;
+  const menu = rows.slice(start);
+  const model = menu.some(row => /^(?:select (?:a )?model(?: and (?:effort|reasoning level))?|选择模型)$/i.test(row));
+  const numbered = /^[❯›>]\s+\d+\.\s+/.test(rows[selected]);
+  if (decline) return "occupied";
+  if (provider === "claude" && !model && numbered && /esctocancel$/i.test(footer)) {
+    // Claude 2.1.358 粘贴后才进入消息框或自定义选项，回车前还要核对实际填入的内容。
+    // 文件名可能折成多行。只看紧邻首个批准选项的标题，标题不完整时也不能代按回车。
+    const yes = menu.findIndex(row => /^(?:❯\s+)?1\. Yes$/.test(row));
+    const title = yes > 0 ? menu.slice(0, yes).join("\n") : "";
+    const amend = /tabtoamend/i.test(footer);
+    if (/(?:^|\n)Do you want to [^?]+\?$/.test(title) && (amend || title.endsWith("Do you want to proceed?"))) return "approval";
+    if (amend) return "occupied";
+    if (/entertoselect/i.test(footer) && menu.some(row => /^Ask\s*·/.test(row))
+      && menu.some(row => /^(?:❯\s+)?\d+\. Type something else$/.test(row))) return "question";
+  }
+  if (!numbered && !model && !/^[●♦▸▶]/.test(rows[selected]) && !/↑.*↓/.test(footer)) return;
+  const confirm = /enter(?:to)?(?:save|confirm|select|submit|确认|选择|保存)/i.test(footer);
+  const approval = numbered && menu.some(row => /^(?:Do you want to proceed|Would you like to run the following command)\?$/i.test(row));
+  if (confirm || approval) return model ? "model-menu" : "occupied";
+}
+
+/** 审批仍选中“允许”或问题仍选中默认项时，绝不能把回车当作发送。 */
+export function claudeReplyReady(lines: string[], kind: "approval" | "question", text: string, before: string[]) {
+  const rows = lines.map(row => row.trim()).filter(Boolean);
+  let selected = rows.length - 1;
+  while (selected >= 0 && !/^❯\s/.test(rows[selected])) selected--;
+  if (selected < 0) return false;
+  const body = stripEcho(text);
+  if (!body) return false;
+  if (kind === "approval") {
+    // 只读审批切换后的消息框，排除上方文件预览、旧回显和仍选中的审批项。
+    const rule = /^─{5,}$/;
+    const hint = rows.slice(Math.max(0, selected - 5), selected - 1).join("").replace(/\s/g, "");
+    // 48 列时只截短快捷键说明，切换到消息框的提示仍须完整。
+    if (!rule.test(rows[selected - 1]) || !/Sendorclearyourmessagetoanswer(?:·ctrl\+s(?:tostash|…))?(?:ctrl\+gtoeditin.+)?$/.test(hint)) return false;
+    let end = rows.length - 1;
+    while (end > selected && !rule.test(rows[end])) end--;
+    if (end <= selected || activeSelection(lines, "claude")) return false;
+    const echo = stripEcho(rows.slice(selected, end).join("").slice(1));
+    if (echo === body) return true;
+    // 矮窗口会提前折叠多行正文。单行短句不能凭不带行数的标记放行。
+    return (/[\r\n]/.test(text) || isClaudeLargePaste(text)) && createClaudeFoldCheck(text, stripEcho(before.join("")))(echo) === echo;
+  }
+  const answer = rows.slice(selected).join("").replace(/\s/g, "").replace(/^❯\d+\./, "");
+  return answer.startsWith(body) && /^(?:↑\/↓tonavigate·)?entertosubmit.*esctocancel$/i.test(answer.slice(body.length));
+}
 
 /** 快速响应正常回显，慢终端逐步降低检查频率。只等待，不重发按键。 */
 export async function* modelResponseChecks(timeout = 8000) {

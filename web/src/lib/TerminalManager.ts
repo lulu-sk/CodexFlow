@@ -10,7 +10,7 @@ import {
   type TerminalScrollToBottomOptions,
 } from '@/adapters/TerminalAdapter';
 import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./providers/ids";
-import { agentPromptReady, isLegacyGeminiPrompt } from "./providers/model-terminal";
+import { activeSelection, agentPromptReady, claudeReplyReady, isLegacyGeminiPrompt, modelResponseChecks } from "./providers/model-terminal";
 import { CODEX_MENU_TAIL, fillPrompt, planWindowsDraft, wantsEditor } from "./prompt-editor";
 import { readClaudeTurnPhase } from "./claude-turn-state";
 import { isWindowsLikeTerminal, type TerminalMode } from '@/lib/shell';
@@ -35,7 +35,7 @@ import {
   stripTrailingNewlines,
 
 } from '@/lib/terminal-send';
-import { readInputBox, showsEnding, stripEcho } from "./send-echo";
+import { createClaudeFoldCheck, isClaudeLargePaste, readInputBox, showsEnding, stripEcho } from "./send-echo";
 
 type TerminalSendScreenAckMatch = {
   matchedMarker: string;
@@ -44,9 +44,8 @@ type TerminalSendScreenAckMatch = {
 };
 
 type TerminalSendScreenAckProbe = {
-  markers: string[];
   read: () => TerminalSendScreenAckMatch | null;
-  readSnapshot: () => TerminalCursorTextSnapshot | null;
+  shortEcho?: () => boolean | undefined;
 };
 
 type GeminiPasteChunkPlan = {
@@ -86,12 +85,10 @@ type TerminalSendOptions = {
   attachmentPaths?: string[];
 };
 
+const TERMINAL_OUTPUT_TIMEOUT_MS = 8000;
 const TERMINAL_SEND_SCREEN_ACK_POLL_MS = 40;
 const TERMINAL_SEND_SCREEN_ACK_STABLE_POLLS = 2;
 const TERMINAL_SEND_SCROLLED_STABLE_POLLS = 10;
-// Claude 2.1.358 实测，超过三行或 800 字就折叠成占位符。
-const CLAUDE_LARGE_PASTE_LINE_THRESHOLD = 3;
-const CLAUDE_LARGE_PASTE_CHAR_THRESHOLD = 800;
 const CODEX_LARGE_PASTE_CHAR_THRESHOLD = 1000;
 const CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD = 4096;
 const CODEX_WINDOWS_NATIVE_PASTE_TIMEOUT_MS = 4000;
@@ -598,11 +595,17 @@ export default class TerminalManager {
   }
 
   /** 只等待已绑定终端的输出，不把换绑、销毁或超时当成空输入框。 */
-  async waitForPromptOutput(tabId: string): Promise<boolean> {
+  async waitForPromptOutput(tabId: string, deadline = this.nowMs() + TERMINAL_OUTPUT_TIMEOUT_MS): Promise<boolean> {
     const adapter = this.adapters[tabId];
-    if (!this.hasPendingTerminalOutput(tabId)) return true;
-    if (adapter?.waitForWriteDrain && !await adapter.waitForWriteDrain(8000)) return false;
-    return this.adapters[tabId] === adapter && !this.hasPendingTerminalOutput(tabId);
+    while (this.hasPendingTerminalOutput(tabId)) {
+      const remaining = deadline - this.nowMs();
+      if (remaining <= 0) return false;
+      if (adapter?.waitForWriteDrain && !await adapter.waitForWriteDrain(remaining)) return false;
+      // 无解析通知或排空时又有新帧，按读屏间隔重查，避免连续空转。
+      if (this.hasPendingTerminalOutput(tabId)) await this.sleep(Math.min(remaining, TERMINAL_SEND_SCREEN_ACK_POLL_MS));
+      if (this.adapters[tabId] !== adapter || this.nowMs() >= deadline) return false;
+    }
+    return true;
   }
 
   /** xterm 也把鼠标移动报告标为用户输入，自动命令无需为此中断。 */
@@ -1162,11 +1165,10 @@ export default class TerminalManager {
     const markers = this.buildSendScreenAckMarkers(providerId, text, ending?.marker)
       .map((marker) => stripEcho(marker))
       .filter((marker) => marker.length > 0);
-    // Claude 把长粘贴折叠成带行数的占位符，行数按换行计，单行不写行数。框里原有的占位符不算本次。
-    const rows = this.normalizeSendProbeText(text).split("\n").length - 1;
-    if (markers.length === 0 && !(isClaudeProvider(providerId) && rows >= CLAUDE_LARGE_PASTE_LINE_THRESHOLD)) return null;
-    const folds = (value: string): string[] => isClaudeProvider(providerId) ? value.match(/\[Pastedtext#\d+(?:\+\d+lines?)?\]/g) ?? [] : [];
-    const complete = new RegExp(rows ? `\\+${rows}lines?\\]$` : "#\\d+\\]$");
+    // 忙时持续重绘，短句要核对完整输入行。关闭选择菜单时补的空格不计入正文。
+    const shortCodex = isCodexProvider(providerId) && !ending && !/[\r\n]/.test(text) && !!text.trim();
+    const claude = isClaudeProvider(providerId) && isClaudeLargePaste(text);
+    if (!shortCodex && !claude && !markers.length) return null;
     const readSnapshot = () => {
       return adapter.readCursorTextSnapshot?.({
         linesBefore,
@@ -1184,24 +1186,28 @@ export default class TerminalManager {
       // Grok 全屏把边框和滚动条画进每行，折行时它们会打断同一条回显。
       const framed = isGrokProvider(providerId) && snapshot.bufferType === "alternate";
       const border = /[ \t]*(?:[▁-█] )?│[ \t]*\n[ \t]*│[ \t]*/g;
-      const box = prompted ? readInputBox(snapshot.text, text) : null;
+      const box = prompted ? readInputBox(shortCodex && snapshot.lines ? snapshot.lines : snapshot.text, text, shortCodex) : null;
       return { snapshot, box, haystack: stripEcho(box ? box.rows.join("") : framed ? snapshot.text.replace(border, "") : snapshot.text) };
     };
-    const earlier = folds(readBox()?.haystack ?? "");
+    const fold = claude ? createClaudeFoldCheck(text, readBox()?.haystack ?? "") : undefined;
+
+    // 无法识别布局时保留静默通道，能识别时只接受光标行完整的本次正文。
+    const shortEcho = (screen = readBox()) => {
+      if (!screen?.box?.prompt) return undefined;
+      const { snapshot, box } = screen;
+      return box.prompt?.row === snapshot.cursorAbsY - snapshot.startAbsY && box.rows.length === 1
+        && !box.scrolled && box.prompt.text === text.trimEnd().replace(/\t/g, " ");
+    };
 
     return {
-      markers,
-      readSnapshot,
+      shortEcho: shortCodex ? shortEcho : undefined,
       read: () => {
         const screen = readBox();
         if (!screen?.haystack) return null;
         const { snapshot, box, haystack } = screen;
-        const folded = folds(haystack).filter(fold => !earlier.includes(fold));
-        if (folded.length) {
-          // 折叠后看不到正文，只能靠行数核对。对不上就不能再凭末尾文字放行。
-          const matched = folded.find(fold => complete.test(fold));
-          return matched ? { matchedMarker: matched, snapshot } : null;
-        }
+        if (shortCodex) return shortEcho(screen) ? { matchedMarker: text, snapshot } : null;
+        const folded = fold?.(haystack);
+        if (folded !== undefined) return folded ? { matchedMarker: folded, snapshot } : null;
         for (const marker of markers) {
           if (haystack.includes(marker)) return { matchedMarker: marker, snapshot };
         }
@@ -1225,7 +1231,7 @@ export default class TerminalManager {
     ptyId: string,
     text: string,
     options: {
-      allowQuietSubmit?: boolean;
+      allowQuietSubmit?: boolean | (() => boolean);
       providerId?: string | null;
       echoQuietWindowMs?: number;
       hardTimeoutMs?: number;
@@ -1257,7 +1263,11 @@ export default class TerminalManager {
       off = this.hostPty.onData(ptyId, (data, snapshot) => {
         if (!data || snapshot || options.allowQuietSubmit === false || !dispatched) return;
         window.clearTimeout(quiet);
-        quiet = window.setTimeout(resolve, Math.max(options.echoQuietWindowMs ?? 32, earliest - Date.now()));
+        quiet = window.setTimeout(() => {
+          try {
+            if (typeof options.allowQuietSubmit !== "function" || options.allowQuietSubmit()) resolve();
+          } catch (error) { reject(error); }
+        }, Math.max(options.echoQuietWindowMs ?? 32, earliest - Date.now()));
       });
       // 分块未结束时不启动回车倒计时，也不消费旧屏幕标记。
       const listen = (minimumMs = 200) => {
@@ -1362,21 +1372,23 @@ export default class TerminalManager {
    * @param terminalMode 当前终端类型
    * @param traceId 可选诊断 trace id
    */
-  private sendCodexWindowsFastTextAndEnter(
+  private async sendCodexWindowsFastTextAndEnter(
     ptyId: string,
     text: string,
     adapter: TerminalAdapterAPI | null,
     terminalMode: TerminalMode,
     traceId?: string | null,
-  ): Promise<void> {
+    duringTurn = false,
+  ): Promise<TerminalSendScreenAckProbe["shortEcho"]> {
     const normalizedText = String(text ?? "");
     const submitDelayMs = Math.max(
       CODEX_WINDOWS_FAST_SUBMIT_DELAY_MS,
       getPasteSubmitMinWaitMs({ providerId: "codex", terminalMode, textLength: normalizedText.length }),
     );
     const screenAckProbe = this.createSendScreenAckProbe(adapter, "codex", normalizedText);
-    return this.sendTextAndEnterAfterPtyQuiet(ptyId, normalizedText, {
-      allowQuietSubmit: true,
+    const shortEcho = duringTurn ? screenAckProbe?.shortEcho : undefined;
+    await this.sendTextAndEnterAfterPtyQuiet(ptyId, normalizedText, {
+      allowQuietSubmit: !shortEcho || (() => shortEcho() === undefined),
       providerId: "codex",
       echoQuietWindowMs: CODEX_WINDOWS_PASTE_BURST_SETTLE_MS,
       hardTimeoutMs: CODEX_WINDOWS_FAST_SUBMIT_MAX_WAIT_MS,
@@ -1395,6 +1407,7 @@ export default class TerminalManager {
         this.pasteOnce(ptyId, adapter, textToSend);
       },
     });
+    return shortEcho;
   }
 
   /**
@@ -1702,9 +1715,7 @@ export default class TerminalManager {
   private shouldUseClaudeWindowsSubmitStrategy(providerId?: string | null, terminalMode?: TerminalMode | null, text?: string): boolean {
     if (!isClaudeProvider(providerId) || !terminalMode || !isWindowsLikeTerminal(terminalMode))
       return false;
-    const normalized = this.normalizeSendProbeText(text || "");
-    const lineCount = normalized ? normalized.split("\n").length : 0;
-    return lineCount > CLAUDE_LARGE_PASTE_LINE_THRESHOLD || normalized.length > CLAUDE_LARGE_PASTE_CHAR_THRESHOLD;
+    return isClaudeLargePaste(text || "");
   }
 
   /**
@@ -2505,10 +2516,79 @@ export default class TerminalManager {
       if (interruption.signal.aborted || this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter || options?.valid?.() === false)
         throw new TerminalPasteError("terminal-changed");
     };
-    // 只有本轮填写通过核对才能走到这里。
-    const finish = (edited = false) => {
+    const manual = !options?.scheduled && !options?.initial && !options?.authorized && !options?.requireEmptyPrompt;
+    // 联动遇到错误也要停止。预约允许在报错后续发，编辑助手仍需等到画面稳定。
+    const checkReady = (edited = false) => {
       check();
+      if (manual && !edited) return;
+      const state = this.readTerminalProgramStatus(tabId)?.state;
+      if (state === "blocked" || ((edited || options?.authorized) && state === "error") || (edited && this.isPtyResizeReplayWindowActive(tabId)))
+        throw new TerminalPasteError("editor-busy");
+    };
+    let reply: { kind: "approval" | "question"; before: string[] } | undefined;
+    // 选择菜单会把正文中的数字和回车当作操作，只有手动输入可以进入 Claude 的文字回答。
+    const checkMenu = (snapshot?: TerminalCursorTextSnapshot, allowReply = false) => {
+      check();
+      if (!isBuiltInAgentProviderId(options?.providerId)) return;
+      const screen = snapshot ?? this.readTerminalCursorTextSnapshot(tabId, { physicalLines: true, linesBefore: 48, linesAfter: 64 });
+      if (!screen) return;
+      const lines = screen.lines ?? screen.text.split("\n");
+      const reason = activeSelection(lines, options.providerId);
+      if (allowReply && (reason === "approval" || reason === "question")) {
+        if (this.isPtyResizeReplayWindowActive(tabId) || this.editorRecovery.get(ptyId)?.pending) throw new TerminalPasteError("occupied");
+        reply = { kind: reason, before: lines };
+      } else if (reason) throw new TerminalPasteError(reason === "model-menu" ? reason : "occupied");
+    };
+    // 审批和提问切换为文字输入后，必须仍能看到本次正文。
+    const replyReady = () => {
+      if (!reply || this.hasPendingTerminalOutput(tabId) || this.isPtyResizeReplayWindowActive(tabId)) return false;
+      const screen = this.readTerminalCursorTextSnapshot(tabId, { physicalLines: true, linesBefore: 48, linesAfter: 64 });
+      return screen && claudeReplyReady(screen.lines, reply.kind, text, reply.before);
+    };
+    let shortEcho: TerminalSendScreenAckProbe["shortEcho"];
+    // 只有本轮填写通过核对才能走到这里。
+    const finish = async (edited = false) => {
+      check();
+      const checkOutput = submit && isBuiltInAgentProviderId(options?.providerId);
+      const deadline = this.nowMs() + TERMINAL_OUTPUT_TIMEOUT_MS;
+      if (checkOutput) {
+        if (this.hasPendingTerminalOutput(tabId) && !await this.waitForPromptOutput(tabId, deadline))
+          throw new TerminalPasteError("occupied");
+        if (reply) {
+          // 粘贴输出可能还没到。只等当前选项切换到本次文字，超时不补按、不重发。
+          for await (const _ of modelResponseChecks(TERMINAL_PTY_RESIZE_REPLAY_GUARD_MS + 1000)) {
+            check();
+            if (replyReady()) break;
+          }
+        }
+      }
+      // 授权往返期间可能又有新帧。只重试解析和授权，共用一次超时，绝不重写正文。
+      if (options?.authorized) {
+        let timer: number | undefined;
+        const expired = new Promise<never>((_, reject) => {
+          timer = window.setTimeout(() => reject(new TerminalPasteError("occupied")), deadline - this.nowMs());
+        });
+        try {
+          while (true) {
+            if (!await Promise.race([options.authorized(), expired])) throw new TerminalPasteError("terminal-changed");
+            checkReady(edited);
+            if (this.nowMs() >= deadline) throw new TerminalPasteError("occupied");
+            if (!checkOutput || !this.hasPendingTerminalOutput(tabId)) break;
+            if (!await Promise.race([this.waitForPromptOutput(tabId, deadline), expired])) throw new TerminalPasteError("occupied");
+            check();
+          }
+        } finally { window.clearTimeout(timer); }
+      } else checkReady(edited);
+      // 最后一次授权通过后，同步核对菜单并回车。
       if (submit) {
+        if (reply) {
+          if (!replyReady()) throw new TerminalPasteError("paste-timeout");
+        } else {
+          if (!options?.authorized && checkOutput && this.hasPendingTerminalOutput(tabId)) throw new TerminalPasteError("occupied");
+          // 静默后排空的新帧可能才显示出未填完的命令。
+          if (shortEcho?.() === false) throw new TerminalPasteError("paste-timeout");
+          checkMenu();
+        }
         const at = Date.now();
         this.hostPty.write(ptyId, "\r");
         options?.onSubmitted?.(at);
@@ -2521,14 +2601,6 @@ export default class TerminalManager {
         if (!options?.scheduled) this.submittedPtyByTab.set(tabId, ptyId);
       }
       return true;
-    };
-    // 确认期间用户可能接手，引擎也可能弹出审批，返回后要再核对一次才能写入或回车。
-    const checkAuthorization = async () => {
-      if (!options?.authorized) return;
-      if (!await options.authorized()) throw new TerminalPasteError("terminal-changed");
-      check();
-      const state = this.readTerminalProgramStatus(tabId)?.state;
-      if (state === "blocked" || state === "error") throw new TerminalPasteError("editor-busy");
     };
     this.sending.set(ptyId, check);
     // 正文一旦可能进入输入框，之后的失败都不能再说成未发送。
@@ -2572,14 +2644,21 @@ export default class TerminalManager {
         if (pasteOnly && !this.editorRecovery.get(ptyId)?.pasteScope)
           this.editorRecovery.set(ptyId, { pending: true, pasteScope: scope });
         if (!screen || this.hasPendingTerminalOutput(tabId) || this.isPtyResizeReplayWindowActive(tabId)) throw new TerminalPasteError("occupied");
+        checkMenu(screen);
         const active = activePrompt(screen.lines);
         if (!agentPromptReady(screen, agent, active)) throw new TerminalPasteError("occupied");
         if (this.editorRecovery.get(ptyId)?.pending && (active || this.readTerminalProgramStatus(tabId)?.state === "working"))
           throw new TerminalPasteError("editor-busy");
         return { screen, scope };
       };
+      // Claude 的审批和提问靠粘贴进入文字输入，不能对着选项启动编辑助手。
+      const checkEditor = draft && windows && (useEditor || this.editorRecovery.has(ptyId));
+      if (!options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider) && (!checkEditor || provider === "claude")) {
+        if (this.hasPendingTerminalOutput(tabId) && !await this.waitForPromptOutput(tabId)) throw new TerminalPasteError("occupied");
+        checkMenu(undefined, manual);
+      }
       // 旧操作可能留下长草稿，下一条即使很短也要复查同一终端。
-      if (draft && windows && (useEditor || this.editorRecovery.has(ptyId)) && isBuiltInAgentProviderId(provider)) {
+      if (!reply && checkEditor && isBuiltInAgentProviderId(provider)) {
         const source = options?.geminiExternalEditorShortcut;
         const needShortcut = provider === "gemini" && (!source || source === "auto");
         const capability = await draft(ptyId, { op: "capability", needShortcut });
@@ -2592,12 +2671,7 @@ export default class TerminalManager {
         if (!capability.ok) requirePrompt(provider);
         else {
           // 核对真实输入框，菜单、用户草稿、重绘和缩放期间均不得启动。
-          const current = () => {
-            check();
-            const state = this.readTerminalProgramStatus(tabId)?.state;
-            if (state === "blocked" || state === "error" || this.isPtyResizeReplayWindowActive(tabId))
-              throw new TerminalPasteError("editor-busy");
-          };
+          const current = () => checkReady(true);
           current();
           const { screen, scope } = requirePrompt(provider, capability.pasteOnly);
           const legacy = provider === "gemini" && isLegacyGeminiPrompt(screen);
@@ -2617,17 +2691,15 @@ export default class TerminalManager {
                   return this.holdInput(ptyId, options);
                 },
                 accept: async () => {
-                  await checkAuthorization();
+                  if (options?.authorized && !await options.authorized()) throw new TerminalPasteError("terminal-changed");
                   current();
                   touched = true;
                 },
                 write: key => this.hostPty.write(ptyId, key), subscribe: cb => this.hostPty.onData(ptyId, cb) }, planned,
                 shortcut === "ctrlX" ? "\x18" : "\x07");
               if (match !== "paste") {
-                await checkAuthorization();
-                current();
                 this.logSendDiagnostic(traceId, "draft=" + (planned === raw ? match : "formatted"));
-                return finish(true);
+                return await finish(true);
               }
             } catch (error) {
               const fallback = error instanceof TerminalPasteError && ["editor-timeout", "editor-unavailable", "unsafe"].includes(error.message);
@@ -2642,7 +2714,11 @@ export default class TerminalManager {
           }
         }
       }
-      if (options?.authorized) await checkAuthorization();
+      if (options?.authorized && !await options.authorized()) throw new TerminalPasteError("terminal-changed");
+      if (!manual) {
+        checkReady();
+        if (!options?.requireEmptyPrompt) checkMenu();
+      }
       if (options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider)) requirePrompt(provider);
       if (windows && provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(raw))
         throw new TerminalPasteError("agy-paste");
@@ -2670,18 +2746,17 @@ export default class TerminalManager {
             throw error;
           }
         }
-      } else if (this.shouldUseClaudeWindowsSubmitStrategy(provider, mode, text)) {
+      } else if (!reply && this.shouldUseClaudeWindowsSubmitStrategy(provider, mode, text)) {
         await this.sendClaudeWindowsTextAndEnter(ptyId, text, adapter, mode!, traceId);
       } else if (this.shouldUseCodexWindowsQuietSubmitStrategy(provider, mode, text)) {
         await this.sendCodexWindowsTextAndEnter(ptyId, text, adapter, mode!, traceId);
       } else if (codex) {
-        await this.sendCodexWindowsFastTextAndEnter(ptyId, text, adapter, mode!, traceId);
+        shortEcho = await this.sendCodexWindowsFastTextAndEnter(ptyId, text, adapter, mode!, traceId, options?.duringTurn);
       } else if (text) {
         if (adapter?.paste) await this.waitForOutboundPaste(ptyId, adapter, text);
         else this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
       }
-      await checkAuthorization();
-      return finish();
+      return await finish();
     } catch (error) {
       if (error instanceof TerminalPasteError) error.unsent = !touched;
       throw error;

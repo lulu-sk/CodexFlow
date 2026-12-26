@@ -121,6 +121,154 @@ describe("TerminalManager（长文本发送策略）", () => {
     };
   }
 
+  it("手动打开 Claude 模型菜单时，普通短文、长文和仅填写都不写入或按键", async () => {
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    const lines = ["Select model", "Your pick is the default for new sessions. For other models, use --model.",
+      "❯ 1. Default (recommended) ✓", "  2. Another model", "Medium effort (default) ←/→ to adjust",
+      "↑/↓ to navigate · s to use this session only · enter to save · esc to cancel", ""];
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines, startAbsY: 0, cursorAbsY: 5 } as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const options = { providerId: "claude", terminalMode: "wsl", onSubmitted: vi.fn() } as const;
+    for (const text of ["1", "输入内容".repeat(300)])
+      await expect(tm.sendTextAndEnter("tab", text, options)).rejects.toThrow("model-menu");
+    await expect(tm.sendText("tab", "2", options)).rejects.toThrow("model-menu");
+    expect(adapter.paste).not.toHaveBeenCalled();
+    expect(host.write).not.toHaveBeenCalled();
+    expect(options.onSubmitted).not.toHaveBeenCalled();
+    lines.push("──────", "❯", "──────", "? for shortcuts");
+    expect(await tm.sendTextAndEnter("tab", "继续", options)).toBe(true);
+    expect(adapter.paste).toHaveBeenCalledOnce();
+    expect(options.onSubmitted).toHaveBeenCalledOnce();
+    tm.disposeAll(false);
+  });
+
+  it.each(["enter to confirm · esc to decline", "enter to confirm · es\nc to dec\nline", "tab to amend · esc to cancel"])("Claude 未识别的确认菜单禁止写入和提交（%s）", async footer => {
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    const lines = ["Make auto mode the default?", "❯ 1. Yes", "2. No", ...footer.split("\n")];
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines } as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const options = { providerId: "claude", terminalMode: "pwsh" } as const;
+    await expect(tm.sendTextAndEnter("tab", "1", options)).rejects.toMatchObject({ message: "occupied", unsent: true });
+    await expect(tm.sendText("tab", "输入正文", options)).rejects.toThrow("occupied");
+    expect(adapter.paste).not.toHaveBeenCalled();
+    expect(host.write).not.toHaveBeenCalled();
+    tm.disposeAll(false);
+  });
+
+  it.each([
+    ["矮窗口三行", "一\n二\n三", "[Pasted text #3 +2 lines]", true],
+    ["三行旧标记", "一\n二\n三", "[Pasted text #2 +2 lines]", false],
+    ["三行换行数不符", "一\n二\n三", "[Pasted text #3 +1 line]", false],
+    ["三行混有原草稿", "一\n二\n三", "旧稿[Pasted text #3 +2 lines]", false],
+    ["四行", "一\r\n二\r\n三\r\n四", "[Pasted text #2 +3 lines]", true],
+    ["七行", "一\n二\n三\n四\n五\n六\n七", "[Pasted text #11 +6 lines]", true],
+    ["单行", "字".repeat(850), "[Pasted text #4]", true],
+    ["达到编辑助手门槛", "字".repeat(1200), "[Pasted text #5]", true],
+    ["原有折叠标记", "一\n二\n三\n四", "[Pasted text #1 +3 lines]", false],
+    ["行数不符", "一\n二\n三\n四", "[Pasted text #2 +4 lines]", false],
+    ["混有原草稿", "字".repeat(850), "旧稿[Pasted text #3]", false],
+    ["短文", "继续", "[Pasted text #3]", false],
+    ["仍选中批准", "字".repeat(850), "[Pasted text #4]", false],
+    ["缺少上边框", "字".repeat(850), "[Pasted text #4]", false],
+  ] as const)("Claude 等待审批时仅接受本次补充消息的完整折叠标记（%s）", async (scene, text, marker, ready) => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const draft = vi.fn();
+    const adapter = createAdapterStub();
+    const approval = ["Do you want to proceed?", "❯ 1. Yes", "2. No", "tab to amend · esc to cancel"];
+    const before = ["❯ [Pasted text #1 +3 lines]", "❯ [Pasted text #2 +2 lines]", "──────", ...approval];
+    const after = ["1. Yes", "2. No", "Send or clear your message to answer · ctrl+s to stash",
+      scene === "缺少上边框" ? "" : "──────", "❯ " + marker, "──────", "paste again to expand"];
+    if (scene === "仍选中批准") after.push(...approval);
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines: before } as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", { ...host, draft } as any, {});
+    tm.ensurePersistentContainer("tab");
+    vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
+    const options = { providerId: "claude", terminalMode: "pwsh", onSubmitted: vi.fn() } as const;
+    const result = tm.sendTextAndEnter("tab", text, options).catch(error => error);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(draft).not.toHaveBeenCalled();
+    expect(adapter.paste.mock.calls).toEqual([[text]]);
+    expect(host.write).toHaveBeenCalledOnce();
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines: after } as any);
+    await vi.advanceTimersByTimeAsync(5000);
+    if (ready) expect(await result).toBe(true);
+    else expect(await result).toMatchObject({ message: "paste-timeout", unsent: false });
+    expect(host.write.mock.calls.slice(1)).toEqual(ready ? [["tty", "\r"]] : []);
+    expect(options.onSubmitted).toHaveBeenCalledTimes(ready ? 1 : 0);
+    tm.disposeAll(false);
+  });
+
+  it.each(["审批", "折行审批", "提问", "仍在审批", "仍在提问"])("Claude 只在补充正文或自定义回答已显示后提交一次（%s）", async scene => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    // Claude 2.1.358 的原生菜单和粘贴后画面。数字也只能作为文字发送。
+    const approval = scene.endsWith("审批");
+    const title = scene === "折行审批" ? ["Do you want to create", "sample-document-with-a-very-long-title-for-a-n", "arrow-approval-screen.txt?"] : ["Do you want to proceed?"];
+    const before = approval ? [...title, "❯ 1. Yes", "2. No", "tab to amend · esc to cancel"]
+      : ["Ask · Choice", "Which color?", "❯ 1. Red", "Warm", "2. Blue", "Cool", "3. Type something else", "↑/↓ to navigate · enter to select · esc to cancel"];
+    const hint = scene === "折行审批" ? "Send or clear your message to answer · ctrl+s…" : "Send or clear your message to answer · ctrl+s to stash";
+    const after = approval ? [...title, "1. Yes", "2. No", hint, "──────", "❯ 1", "──────", "⏸ manual mode on"]
+      : ["Ask · Choice", "Which color?", "1. Red", "2. Blue", "❯ 3. 1", "enter to submit · ctrl+g to edit in Notepad · esc to", "cancel"];
+    adapter.readCursorTextSnapshot.mockReturnValue({ lines: before } as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const options = { providerId: "claude", terminalMode: "pwsh", onSubmitted: vi.fn() } as const;
+    vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
+    await expect(tm.sendTextAndEnter("tab", "1", { ...options, requireEmptyPrompt: true })).rejects.toMatchObject({ unsent: true });
+    for (const automatic of [{ scheduled: true }, { initial: true }, { authorized: async () => true }])
+      await expect(tm.sendTextAndEnter("tab", "1", { ...options, ...automatic })).rejects.toMatchObject({ message: "occupied", unsent: true });
+    const pending = tm.sendTextAndEnter("tab", "1", options);
+    await vi.advanceTimersByTimeAsync(120);
+    expect(adapter.paste.mock.calls).toEqual([["1"]]);
+    const paste = ["tty", BRACKETED_PASTE_START + "1" + BRACKETED_PASTE_END];
+    expect(host.write.mock.calls).toEqual([paste]);
+    if (scene.startsWith("仍在")) {
+      const failed = expect(pending).rejects.toMatchObject({ message: "paste-timeout", unsent: false });
+      await vi.advanceTimersByTimeAsync(4000);
+      await failed;
+      expect(host.write.mock.calls).toEqual([paste]);
+      expect(options.onSubmitted).not.toHaveBeenCalled();
+    } else {
+      adapter.readCursorTextSnapshot.mockReturnValue({ lines: after } as any);
+      await vi.advanceTimersByTimeAsync(250);
+      expect(await pending).toBe(true);
+      expect(host.write.mock.calls).toEqual([paste, ["tty", "\r"]]);
+      expect(options.onSubmitted).toHaveBeenCalledOnce();
+    }
+    tm.disposeAll(false);
+  });
+
+  it.each([true, false])("粘贴后出现确认菜单或等待输出超时都不再回车，也不能说未发送（输出完成 %s）", async drained => {
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    let pending = false;
+    const paste = adapter.paste.getMockImplementation()!;
+    adapter.paste.mockImplementation(text => { paste(text); pending = true; });
+    const waitForWriteDrain = vi.fn(async () => {
+      pending = false;
+      adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["› 1. Yes", "2. No", "Press enter to confirm or esc to cancel"] } as any);
+      return drained;
+    });
+    createTerminalAdapterMock.mockReturnValue({ ...adapter, hasPendingWriteWork: () => pending, waitForWriteDrain });
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    await expect(tm.sendTextAndEnter("tab", "继续", { providerId: "codex", terminalMode: "wsl" })).rejects.toMatchObject({ message: "occupied", unsent: false });
+    expect(adapter.paste).toHaveBeenCalledOnce();
+    expect(waitForWriteDrain).toHaveBeenCalledOnce();
+    expect(host.write).not.toHaveBeenCalledWith("tty", "\r");
+    tm.disposeAll(false);
+  });
+
   it("自动命令只订阅用户输入，忽略鼠标移动，结束时注销", () => {
     const tm = new TerminalManager(() => "pty", createHostPtyStub() as any, {});
     const adapter: any = createAdapterStub();
@@ -768,6 +916,76 @@ describe("TerminalManager（长文本发送策略）", () => {
     finish();
   });
 
+  it.each(["助手", "粘贴"] as const)("联动%s等待输出时保持占用，排空后复查授权、引擎状态和菜单", async path => {
+    for (const change of ["撤权", "接管", "blocked", "error", "菜单", "正常"]) {
+      const { tm, adapter, draft, send, written, input, finish } = holdHarness("codex", true);
+      const edited = path === "助手";
+      let drained = false;
+      let release!: () => void;
+      // 助手回读完毕或粘贴后模拟一段尚未解析的输出。
+      adapter.hasPendingWriteWork = () => !drained && (edited
+        ? draft.mock.calls.filter(([, req]) => req.op === "release").length === 2 : !!adapter.paste.mock.calls.length);
+      adapter.waitForWriteDrain = vi.fn(() => new Promise(resolve => {
+        release = () => { drained = true; resolve(true); };
+      }));
+      const authorized = vi.fn(async () => {
+        if (!drained) return true;
+        if (change === "菜单") adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["› 1. Yes", "2. No", "Press enter to confirm or esc to cancel"] });
+        if (change === "blocked" || change === "error") vi.spyOn(tm, "readTerminalProgramStatus").mockReturnValue({ state: change } as any);
+        return change !== "撤权";
+      });
+      const sending = send({ authorized, terminalMode: edited ? "pwsh" : "wsl" });
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(adapter.waitForWriteDrain).toHaveBeenCalledOnce();
+      expect(authorized).toHaveBeenCalledTimes(edited ? 2 : 1);
+      expect(await tm.sendTextAndEnter("tab", "另一条")).toBe(false);
+      if (change === "接管") input("x");
+      release();
+      await vi.advanceTimersByTimeAsync(100);
+      if (change === "正常") expect(await sending).toBe(true);
+      else expect(await sending).toMatchObject({ unsent: false, message: change === "菜单" ? "occupied"
+        : change === "撤权" || change === "接管" ? "terminal-changed" : "editor-busy" });
+      expect(written().filter(key => key === "\r")).toHaveLength(change === "正常" ? 1 : 0);
+      finish();
+    }
+  });
+
+  it.each(["codex", "claude"] as const)("%s 联动回车前授权遇到新帧时，等解析后重新授权且不重复粘贴", async provider => {
+    for (const scene of ["一次", "无解析通知", "持续", "授权超时", "撤权", "菜单"]) {
+      const { tm, adapter, send, written, finish } = holdHarness(provider, true);
+      // 模拟时钟要同时推进解析计时器和授权的总时限。
+      vi.spyOn(tm as any, "nowMs").mockImplementation(() => Date.now());
+      let pending = false;
+      let calls = 0;
+      adapter.hasPendingWriteWork = () => pending;
+      adapter.waitForWriteDrain = vi.fn((limit: number) => new Promise(resolve => {
+        const delay = scene === "持续" ? 1500 : 5;
+        setTimeout(() => { pending = false; resolve(delay < limit); }, Math.min(delay, limit));
+      }));
+      if (scene === "无解析通知") delete adapter.waitForWriteDrain;
+      // 第一次授权允许粘贴，第二次授权返回时刚好有一帧未解析。
+      const authorized = async () => {
+        if (++calls === 1) return true;
+        pending = calls === 2 || scene === "持续";
+        if (scene === "无解析通知" && pending) setTimeout(() => { pending = false; }, 5);
+        if (scene === "授权超时" && calls === 3) await new Promise(resolve => setTimeout(resolve, 8200));
+        if (calls === 3 && scene === "菜单") adapter.readCursorTextSnapshot.mockReturnValue({ lines: ["› 1. Yes", "2. No", "Press enter to confirm or esc to cancel"] });
+        return calls !== 3 || scene !== "撤权";
+      };
+      const sending = send({ authorized, terminalMode: "wsl", duringTurn: true });
+      await vi.advanceTimersByTimeAsync(8500);
+      expect(calls).toBeGreaterThanOrEqual(3);
+      if (scene === "持续") expect(adapter.waitForWriteDrain.mock.lastCall[0]).toBeLessThanOrEqual(1500);
+      else expect(calls).toBe(3);
+      const submit = scene === "一次" || scene === "无解析通知";
+      if (submit) expect(await sending).toBe(true);
+      else expect(await sending).toMatchObject({ unsent: false, message: scene === "撤权" ? "terminal-changed" : "occupied" });
+      expect(adapter.paste).toHaveBeenCalledOnce();
+      expect(written().filter(key => key === "\r")).toHaveLength(submit ? 1 : 0);
+      finish();
+    }
+  });
+
   it("联动来源在粘贴前已撤销，输入框保持为空", async () => {
     const { adapter, send, written, finish } = holdHarness("codex");
     const sending = send({ authorized: async () => false, requireEmptyPrompt: false });
@@ -1325,6 +1543,90 @@ describe("TerminalManager（长文本发送策略）", () => {
     expect(hostPty.write).toHaveBeenCalledWith("pty-codex-late-echo", "\r");
 
     await sending;
+    tm.disposeAll(false);
+  });
+
+  it.each(["完整", "历史", "前缀", "旧草稿", "动画停顿", "@", "$"])("Codex 忙时短句只按当前输入框新增的完整回显提交（%s）", async scene => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    const padded = scene === "@" || scene === "$";
+    const complete = scene === "完整" || padded;
+    const text = padded ? "补充 " + scene + "abc" : "补充一条";
+    const lines = ["› " + text, "──────", scene === "旧草稿" ? "› " + text : "› ", "──────"];
+    adapter.readCursorTextSnapshot.mockImplementation(() => ({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: 2 }) as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", text, { providerId: "codex", terminalMode: "pwsh", duringTurn: true });
+    const done = complete ? expect(sending).resolves.toBe(true) : expect(sending).rejects.toMatchObject({ message: "paste-timeout", unsent: false });
+    if (complete) lines[2] = "› " + text + "   ";
+    if (scene === "前缀") lines[2] = "› " + text + "旧内容";
+    const animation = window.setInterval(() => host.emitData("tty", "• Working"), 40);
+    if (scene === "动画停顿") window.setTimeout(() => window.clearInterval(animation), 100);
+    await vi.advanceTimersByTimeAsync(1100);
+    window.clearInterval(animation);
+    await done;
+    if (padded) expect(host.write).toHaveBeenCalledWith("tty", BRACKETED_PASTE_START + text + " " + BRACKETED_PASTE_END);
+    expect(host.write.mock.calls.filter(([, data]) => data === "\r")).toHaveLength(complete ? 1 : 0);
+    tm.disposeAll(false);
+  });
+
+  it.each([
+    ["Ultra", "»", "继续", "» 继续", true],
+    ["普通命令", "›", "!ls", "! ls", true],
+    ["Ultra 命令", "»", "!ls", "! ls", true],
+    ["制表符", "›", "a\tb", "› a b", true],
+    ["制表符后少了空格", "»", "a\t b", "» a b", false],
+    ["无边线", "›", "a  b", "› a  b", true],
+    ["无边线内容不符", "»", "a  b", "» a b", false],
+    ["命令未填完", "›", "!ls", "! l", false],
+    ["无法识别", "", "继续", "输出已停止", true],
+  ] as const)("Codex 忙时短句核对当前输入行，只有未知布局可凭静默提交（%s）", async (scene, prompt, text, echo, submit) => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter = createAdapterStub();
+    const border = scene.startsWith("无边线") || !prompt ? "" : "──────";
+    const lines = [border, prompt, border];
+    adapter.readCursorTextSnapshot.mockImplementation(() => ({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: 1 }) as any);
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", text, { providerId: "codex", terminalMode: "pwsh", duringTurn: true }).catch(error => error);
+    lines[1] = echo;
+    host.emitData("tty", "frame");
+    // 可识别且完整的输入框在持续重绘中也能提交，内容不符时即使静默也不能回车。
+    const animation = submit && prompt ? window.setInterval(() => host.emitData("tty", "• Working"), 40) : undefined;
+    await vi.advanceTimersByTimeAsync(1100);
+    window.clearInterval(animation);
+    if (submit) expect(await sending).toBe(true);
+    else expect(await sending).toMatchObject({ message: "paste-timeout", unsent: false });
+    expect(host.write.mock.calls.filter(([, key]) => key === "\r")).toHaveLength(submit ? 1 : 0);
+    tm.disposeAll(false);
+  });
+
+  it("Codex 忙时静默后才解析出未填完的命令，回车前仍须拦截", async () => {
+    vi.useFakeTimers();
+    const host = createHostPtyStub();
+    const adapter: any = createAdapterStub();
+    let pending = false;
+    adapter.hasPendingWriteWork = () => pending;
+    adapter.waitForWriteDrain = vi.fn(async () => {
+      pending = false;
+      const lines = ["──────", "! l", "──────"];
+      adapter.readCursorTextSnapshot.mockReturnValue({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: 1 });
+      return true;
+    });
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => "tty", host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const sending = tm.sendTextAndEnter("tab", "!ls", { providerId: "codex", terminalMode: "pwsh", duringTurn: true }).catch(error => error);
+    pending = true;
+    host.emitData("tty", "frame");
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(adapter.waitForWriteDrain).toHaveBeenCalledOnce();
+    expect(await sending).toMatchObject({ message: "paste-timeout", unsent: false });
+    expect(host.write).not.toHaveBeenCalledWith("tty", "\r");
     tm.disposeAll(false);
   });
 

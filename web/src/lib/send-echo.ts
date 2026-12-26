@@ -5,11 +5,28 @@ const PROMPT = /^[›»❯>](?=\s|$)/;
 const RULE = /^[─━]{3}/;
 const WIDE = /[\u1100-\u115f\u2e80-\ua4cf\uac00-\ud7a3\uf900-\ufaff\ufe30-\ufe6f\uff00-\uff60\uffe0-\uffe6\u{20000}-\u{3fffd}\p{Emoji_Presentation}]/u;
 
-export type InputBox = { rows: string[]; scrolled: boolean; columns: number };
+export type InputBox = { rows: string[]; scrolled: boolean; columns: number; prompt?: { row: number; text: string } };
 
 /** 引擎折行会插入换行和缩进，核对时去掉全部空白。 */
 export function stripEcho(value: string): string {
   return value.replace(/\s+/g, "");
+}
+
+/** Claude 普通输入框按超过三行或 800 字预判折叠，审批框还受窗口高度影响。 */
+export function isClaudeLargePaste(text: string): boolean {
+  const normalized = text.replace(/\r\n?/g, "\n");
+  return normalized.length > 800 || normalized.split("\n").length > 3;
+}
+
+/** 只核对新占位符。没有新标记时继续核对正文，行数不符则禁止凭末尾文字放行。 */
+export function createClaudeFoldCheck(text: string, before: string) {
+  const breaks = text.split(/\r\n|[\r\n]/).length - 1;
+  const complete = new RegExp(breaks ? "\\+" + breaks + "lines?\\]$" : "#\\d+\\]$");
+  return (echo: string) => {
+    const folds = echo.match(/\[Pastedtext#[1-9]\d*(?:\+[1-9]\d*lines?)?\]/g)?.filter(fold => !before.includes(fold));
+    if (!folds?.length) return undefined;
+    return folds.find(fold => complete.test(fold)) ?? null;
+  };
 }
 
 /** 汉字、全角符号和表情占两列，组合符号不占列。 */
@@ -18,10 +35,16 @@ function cells(row: string): number {
 }
 
 /** 取出 Codex 或 Claude 输入框的可见行，去掉提示符、边线和滚动标记。 */
-export function readInputBox(screen: string, text: string): InputBox {
-  const lines = screen.split("\n");
+export function readInputBox(screen: string | string[], text: string, codex = false): InputBox {
+  const lines = typeof screen === "string" ? screen.split("\n") : screen;
   let start = lines.length - 1;
-  while (start >= 0 && !PROMPT.test(lines[start])) start--;
+  // Codex 把命令开头的 ! 移到提示符位置，普通输入框仍按原提示符识别。
+  while (start >= 0 && !PROMPT.test(lines[start]) && !(codex && /^!(?=\s|$)/.test(lines[start]))) start--;
+  // 保留正文内部的空格，只去掉提示符和它占用的两列。命令要还原开头的 !。
+  const prompt = start < 0 ? undefined : {
+    row: start,
+    text: (lines[start].startsWith("!") ? "!" : "") + lines[start].slice(2).trimEnd(),
+  };
   const rules = lines.flatMap((line, i) => i > start && RULE.test(line) ? [i] : []);
   const end = rules.length ? rules[rules.length - 1] : lines.length;
   // Claude 滚出后不画提示符，前面的提示符属于历史消息，应取上下边线之间。
@@ -38,7 +61,7 @@ export function readInputBox(screen: string, text: string): InputBox {
   const arrow = first.endsWith("↑") && (!text.includes("↑") || cells(first) === columns);
   if (arrow) first = first.slice(0, -1);
   if (rows.length) rows[0] = first;
-  return { rows, columns, scrolled: arrow || (top >= 0 && lines[top].includes("↑")) };
+  return { rows, columns, prompt: top >= 0 ? undefined : prompt, scrolled: arrow || (top >= 0 && lines[top].includes("↑")) };
 }
 
 /** 断开处是否在一个单词或数字中间，只有整行占满才会这样折行。 */
