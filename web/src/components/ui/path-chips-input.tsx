@@ -587,6 +587,8 @@ function isRedoShortcut(event: React.KeyboardEvent<any>): boolean {
 export function toWindowsFilePreviewUrl(winPath?: string): string {
   const raw = String(winPath || "").trim();
   if (!raw) return "";
+  // 浏览器示例只能访问预览宿主提供的图片。
+  if ((import.meta as any).env?.DEV && (window as any).host?.previewImage) return (window as any).host.previewImage(raw);
   return `file:///${raw.replace(/\\/g, "/")}`;
 }
 

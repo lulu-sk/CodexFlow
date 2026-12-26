@@ -1052,6 +1052,7 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
   const activeTab = { id: "example", providerId: "codex", windowId: "main" };
   const deps = {
     activeTab, tabs: [activeTab],
+    Recovery: undefined,
     sendRecovery: { block: vi.fn(), clear: vi.fn(), submitted: vi.fn(), baseline: vi.fn(() => []) },
     controlHint, needsControlHint,
     tabsByProjectRef: { current: { project: [{ id: "example", providerId: "codex", windowId: "main" }] } },
