@@ -2,10 +2,11 @@
 // Copyright (c) 2026 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import type { HistoryMessage } from "@/types/host";
+import { attachHistoryOutputFiles } from "./file-citations";
 type HistorySession = { id: string; messages: HistoryMessage[] };
 export type SearchMatch = { id: string; messageKey: string; fieldKey?: string };
 export type HistorySearchMatchMode = "occurrence" | "message";
-export type HistoryMessageView = { messageKey: string; originalIndex: number; message: HistoryMessage };
+export type HistoryMessageView = { messageKey: string; originalIndex: number; message: HistoryMessage; outputFiles?: string[] };
 export type HistoryFilterResult = { messages: HistoryMessageView[]; matches: SearchMatch[] };
 /** 复用历史详情既有筛选与命中规则。 */
 export function canonicalFilterKey(k?: string): string {
@@ -144,5 +145,6 @@ export function filterHistoryMessages(
     }
   }
 
+  attachHistoryOutputFiles(filteredMessages);
   return { messages: filteredMessages, matches };
 }

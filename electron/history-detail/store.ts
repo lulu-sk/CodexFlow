@@ -515,8 +515,9 @@ export class HistoryDetailStore {
   /** 输出轻量占位视图；可见正文由独立页面请求读取，不用摘要参与搜索或文件操作。 */
   private lightView(view: any, token: string): DetailView {
     // 仅相同正文可以跨查询沿用，防止文件重写后相同序号显示旧内容。
-    const bodyVersion = cacheHash(JSON.stringify(view.message));
-    return { ...view, bodyVersion, message: { ...view.message, bodyPending: true, textLength: view.message.content.reduce((n: number, item: any) => n + item.text.length, 0),
+    const { outputFiles, ...summary } = view;
+    const bodyVersion = cacheHash(JSON.stringify(outputFiles ? [view.message, outputFiles] : view.message));
+    return { ...summary, bodyVersion, message: { ...view.message, bodyPending: true, textLength: view.message.content.reduce((n: number, item: any) => n + item.text.length, 0),
       content: view.message.content.map((item: any) => {
         const { text, ...rest } = item;
         return this.resourceURLs({ ...rest, text: text.trim() ? "…" : "" }, token);

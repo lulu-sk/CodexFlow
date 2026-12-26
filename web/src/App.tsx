@@ -214,7 +214,7 @@ import {
   upsertHistoryDetailSessionMessages,
 } from "@/features/history/detail-message-cache";
 import { isHistoryDetailTypeVisibleByDefault, resolveHistoryDetailTypeFilter } from "@/features/history/detail-type-filter";
-import { HistoryInlinePathBaseContext, HistoryMarkdown, resolveHistoryInlinePathBase } from "@/features/history/renderers/history-markdown";
+import { HistoryInlinePathBaseContext, HistoryMarkdown, HistoryOutputFiles, resolveHistoryInlinePathBase } from "@/features/history/renderers/history-markdown";
 import {
   buildHistoryContentItemKey,
   hasVisibleHistoryMessageContent,
@@ -21158,6 +21158,7 @@ type HistoryMessageView = {
   originalIndex: number;
   /** 过滤后的消息内容（会按 typeFilter 裁剪 content）。 */
   message: HistoryMessage & { bodyPending?: boolean };
+  outputFiles?: string[];
 };
 
 type HistoryFilterResult = {
@@ -21239,6 +21240,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
   const isActive = options?.activeMessageKey === messageKey;
   const turnDiffItems = message.bodyPending ? [] : message.content.filter((item) => String(item?.type || '').toLowerCase() === 'turn_diff');
   const regularItems = message.content.filter((item) => String(item?.type || '').toLowerCase() !== 'turn_diff');
+  const outputs = view.outputFiles && !message.bodyPending && <HistoryOutputFiles paths={view.outputFiles} projectRootPath={options?.projectWinPath} />;
   if (turnDiffItems.length > 0) {
     return (
       <div
@@ -21266,6 +21268,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
             />
           </div>
         ) : null}
+        {outputs}
         {turnDiffItems.map((item, index) => (
           <HistoryTurnDiffCard
             key={`${messageKey}-turn-diff-${index}`}
@@ -21298,6 +21301,7 @@ function HistoryMessageContentCard({ view, options }: { view: HistoryMessageView
         preview={options?.preview}
         pending={message.bodyPending}
       />
+      {outputs}
     </div>
   );
 }

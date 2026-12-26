@@ -51,6 +51,41 @@ afterEach(() => {
 });
 
 describe("历史 Markdown 与图片混排", () => {
+  it("成品图按原文件名预览，普通链接和图片仍按网址解码", async () => {
+    const paths = ["X:/example/output%2Fresult.png", "X:/example/图#1.png", "X:/example/output.png#1.png"];
+    const resolvePaths = vi.fn().mockResolvedValue({ ok: true, value: paths.map((path) => ({ path, directory: false })) });
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderText([
+      ...paths.map((path) => ':codex-file-citation{path="' + path + '" purpose="output"}'),
+      "[普通链接](X:/example/output%2Fresult.png)", "![普通图片](X:/example/图%231.png#preview)",
+    ].join("\n\n"));
+    expect(Array.from(host.querySelectorAll("img"), (img) => [img.alt, img.getAttribute("src")])).toEqual([
+      [paths[0], "file:///X:/example/output%252Fresult.png"],
+      [paths[1], "file:///X:/example/%E5%9B%BE%231.png"],
+      [paths[2], "file:///X:/example/output.png%231.png"],
+      ["X:/example/output/result.png", "file:///X:/example/output/result.png"],
+      [paths[1], "file:///X:/example/%E5%9B%BE%231.png"],
+    ]);
+  });
+
+  it("表格里的成品图能点开，整表复制只保留文件名和图片说明", async () => {
+    const path = "X:/example/output/result.png";
+    const copyText = vi.fn().mockResolvedValue({ ok: true });
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
+    const resolvePaths = vi.fn().mockResolvedValue({ ok: true, value: [{ path, directory: false }] });
+    (window as any).host = { history: { resolvePaths }, utils: { copyText, openPath } };
+    const host = await renderText('|成品|对照|\n|---|---|\n|:codex-file-citation{path="' + path + '" purpose="output"}|![示例图](X:/example/demo.png)|');
+    const deadline = Date.now() + 4000;
+    while (!host.querySelector("td a") && Date.now() < deadline)
+      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(host.querySelectorAll("td img")).toHaveLength(2);
+    expect(host.querySelector("td a")?.textContent).toBe("result.png");
+    await act(async () => host.querySelector<HTMLAnchorElement>("td a")?.click());
+    expect(openPath).toHaveBeenCalledWith(path);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="history:copyTable"]')?.click());
+    expect(copyText).toHaveBeenCalledWith("成品\t对照\nresult.png\t示例图");
+  });
+
   it("一条本地图片链接不会让整篇报告失去表格、加粗、引用和连续列表", async () => {
     const openPath = vi.fn().mockResolvedValue({ ok: true });
     const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });

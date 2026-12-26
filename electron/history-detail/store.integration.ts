@@ -327,15 +327,17 @@ describe("历史正文索引兼容", () => {
     }
   });
   it("分页、两种全局搜索、类型筛选和完整导出保持原正文与命中顺序", async () => {
+    const report = ':codex-file-citation{path="reports/review.pdf" purpose="output"}';
+    const reply = "答复 needle\n" + report;
     const records = [
       { type: "session_meta", payload: { id: "test-thread", cwd: "/workspace/project", instructions: "developer rule" } },
       { type: "event_msg", payload: { type: "task_started", turn_id: "turn-a" } },
       message("user", "问题 needle needle"),
       { type: "response_item", payload: { type: "function_call", name: "shell", call_id: "call-a", arguments: "{\"command\":\"echo needle\"}" } },
       { type: "response_item", payload: { type: "function_call_output", call_id: "call-a", output: "工具 needle" } },
-      { type: "event_msg", payload: { type: "turn_diff", turn_id: "turn-a", diff: "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new" } },
-      message("assistant", "答复 needle"),
-      { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-a", last_agent_message: "答复 needle" } },
+      { type: "event_msg", payload: { type: "turn_diff", turn_id: "turn-a", unified_diff: "diff --git a/demo.txt b/demo.txt\n--- a/demo.txt\n+++ b/demo.txt\n@@ -1 +1 @@\n-old\n+new" } },
+      message("assistant", reply),
+      { type: "event_msg", payload: { type: "task_complete", turn_id: "turn-a", last_agent_message: reply } },
       message("user", "另一个问题"), message("assistant", "结束"),
     ];
     const { source, cache } = await fixture(records, "invalid-json\n");
@@ -347,6 +349,10 @@ describe("历史正文索引兼容", () => {
     filter.other = true;
     const query = store.query({ filter, search: "", mode: "message" }, "capability");
     const full = store.page(query.queryId, query.views.map((view) => view.originalIndex), "capability");
+    // 成品跟随同一轮的改动页，轻量目录和原始消息不重复保存路径。
+    const outputs = full.filter((view) => view.outputFiles).map((view) => [view.message.role, view.outputFiles]);
+    assert.deepEqual(outputs, [["change", ["reports/review.pdf"]]]);
+    assert.ok(query.views.every((view) => !view.outputFiles));
     assert.deepEqual(comparable(full.map((view) => view.message)), legacy.messages);
     assert.ok(query.views.every((view) => view.message.content.every((item) => item.text.length <= 1)));
     for (const mode of ["message", "occurrence"] as const) {

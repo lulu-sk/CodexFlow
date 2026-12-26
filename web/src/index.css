@@ -733,7 +733,41 @@ body {
   }
 }
 
-/* 历史详情 Markdown：去掉首尾多余外边距，减少“卡片内留白过大”的观感 */
+/* 历史回复沿用正文字号，只缩小标题与段间空白。 */
+.cf-history-markdown :is(h1, h2, h3, h4) {
+  margin: 1rem 0 .4rem;
+  line-height: 1.4;
+  font-weight: 650;
+}
+.cf-history-markdown h1 { font-size: 1.5em; }
+.cf-history-markdown h2 { font-size: 1.25em; }
+.cf-history-markdown h3 { font-size: 1.125em; }
+.cf-history-markdown :is(p, ul, ol, blockquote, figure) { margin-block: .6em; }
+.cf-history-markdown li { margin-block: .12em; }
+.cf-history-markdown blockquote {
+  padding-inline-start: .85em;
+  font-weight: 400;
+  font-style: normal;
+}
+.cf-history-markdown blockquote p:first-of-type::before,
+.cf-history-markdown blockquote p:last-of-type::after { content: none; }
+.cf-history-markdown .cf-history-table { margin: .35em 0 .75em; }
+.cf-history-markdown .cf-history-table table {
+  margin: 0;
+  width: max-content;
+  min-width: 100%;
+  font-size: 1em;
+  font-variant-numeric: tabular-nums;
+}
+.cf-history-table :is(th, td) {
+  max-width: 32em;
+  padding-block: .5em;
+  overflow-wrap: anywhere;
+}
+.cf-history-table th,
+.cf-history-table td[data-numeric] { max-width: none; white-space: nowrap; }
+
+/* 去掉首尾多余外边距。 */
 .cf-history-markdown > :first-child {
   margin-top: 0;
 }

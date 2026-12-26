@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 export * from "./inline-image-model";
-import { type HistoryInlineImageTextToken, type HistoryInlineImageMatch, type HistoryInlineImageRenderState, extractHistoryInlineImageTokens, doesHistoryInlineImageMatchToken, buildHistoryInlineImageContentFromPath, mergeHistoryInlineImageWithPathFallback } from "./inline-image-model";
+import { type HistoryInlineImageTextToken, type HistoryInlineImageMatch, type HistoryInlineImageRenderState, extractHistoryInlineImageTokens, doesHistoryInlineImageMatchToken, buildHistoryInlineImageContentFromPath, inferHistoryInlineImageMimeType, mergeHistoryInlineImageWithPathFallback } from "./inline-image-model";
 import React, { useMemo } from "react";
 import type { Element, ElementContent, Root, RootContent } from "hast";
 import type { Components } from "react-markdown";
@@ -10,7 +10,7 @@ import { LoaderCircle } from "lucide-react";
 import type { MessageContent } from "@/app/app-shared";
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import InteractiveImagePreview from "@/components/ui/interactive-image-preview";
-import { HistoryMarkdown, resolveHistoryLocalPathLink } from "@/features/history/renderers/history-markdown";
+import { HistoryMarkdown, isLocalAbsolutePath, resolveHistoryLocalPathLink } from "@/features/history/renderers/history-markdown";
 import { normalizeHistoryImageContent, normalizeHistoryImageLocalPath } from "../../../../electron/agentSessions/shared/historyImagePath";
 
 type HistoryInlineImageTextProps = {
@@ -48,7 +48,8 @@ function rehypeHistoryInlineImages({ matches = [] }: { matches?: HistoryInlineIm
         ? match ? mergeHistoryInlineImageWithPathFallback(match.image, token.path) : buildHistoryInlineImageContentFromPath(token.path)
         : match?.image;
       if (!image) return null;
-      return { type: "element", tagName: "span", properties: {}, children: [], data: { historyInlineImage: { displayText, image } } };
+      // 保留图片说明作为文字子节点，让表格复制和纯文本读取不依赖图片组件。
+      return { type: "element", tagName: "span", properties: {}, children: [{ type: "text", value: displayText }], data: { historyInlineImage: { displayText, image } } };
     }
 
     /** 保留已有链接和代码的原文，把图片按钮放在其外侧。 */
@@ -62,6 +63,12 @@ function rehypeHistoryInlineImages({ matches = [] }: { matches?: HistoryInlineIm
     /** 只替换图片片段，保留其余语法树节点及跨行结构。 */
     function transformNode(node: RootContent): RootContent[] {
       if (node.type === "element") {
+        // 文件标记已给出完整路径，不能按网址解码或从文件名中再截取一段路径。
+        if (node.data?.historyCitation) {
+          const { path } = node.data.historyCitation;
+          if (!isLocalAbsolutePath(path) || !inferHistoryInlineImageMimeType(path)) return [node];
+          return [node, ...adjacentImages([{ kind: "path", path, rawText: path, displayText: path, start: 0, end: path.length }])];
+        }
         if (node.tagName === "a" || node.tagName === "img") {
           const link = resolveHistoryLocalPathLink(String(node.properties.href || node.properties.src || ""));
           const pathTokens = link ? extractHistoryInlineImageTokens(link.openPath) : [];

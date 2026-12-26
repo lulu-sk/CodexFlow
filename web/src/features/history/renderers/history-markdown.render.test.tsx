@@ -3,7 +3,8 @@
 import React, { act } from "react";
 import { createRoot, type Root } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { HistoryInlinePathBaseContext, HistoryMarkdown, resolveHistoryInlinePathBase } from "./history-markdown";
+import { HistoryInlinePathBaseContext, HistoryMarkdown, HistoryOutputFiles, resolveHistoryInlinePathBase } from "./history-markdown";
+import { filterHistoryMessages } from "../detail-query";
 import { applyHistoryFindHighlights, setActiveHistoryFindMatch } from "@/features/history/find/history-find";
 
 const highlighterRuns = vi.hoisted(() => ({ count: 0 }));
@@ -38,6 +39,14 @@ vi.mock("react-i18next", () => ({
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 let mountedRoot: Root | undefined;
 
+/** 让异步加载、预览和路径检查在断言前完成。 */
+async function waitForHistoryElements(host: HTMLElement, selector: string, count = 1): Promise<void> {
+  const deadline = Date.now() + 8000;
+  while (host.querySelectorAll(selector).length < count && Date.now() < deadline)
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+  expect(host.querySelectorAll(selector).length).toBeGreaterThanOrEqual(count);
+}
+
 /** 挂载真实历史 Markdown，等待异步语法高亮完成后再检查界面。 */
 async function renderHistoryMarkdown(text: string, selector: string, inlinePathBase?: string, claudeToken?: string): Promise<HTMLDivElement> {
   const host = document.createElement("div");
@@ -51,11 +60,7 @@ async function renderHistoryMarkdown(text: string, selector: string, inlinePathB
       ) : markdown}
     </div>,
   ));
-  const deadline = Date.now() + 8000;
-  while (!host.querySelector(selector) && Date.now() < deadline) {
-    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
-  }
-  if (!host.querySelector(selector)) throw new Error("历史 Markdown 未在限定时间内完成渲染");
+  await waitForHistoryElements(host, selector);
   return host;
 }
 
@@ -79,6 +84,358 @@ afterEach(() => {
 });
 
 describe("HistoryMarkdown 渲染", () => {
+  it("识别成品和来源引用，点击后才打开文件或跳到指定行，保留代码示例和失效路径", async () => {
+    const report = 'X:/example/报告 汇总/选购{一}.pdf';
+    const file = ':codex-file-citation{path="' + report + '" purpose="output"}';
+    const source = ':codex-file-citation{path="src/main.ts" label="评分规则" purpose="source" line_range_start="42" line_range_end="48"}';
+    const missing = ':codex-file-citation{path="gone.pdf" purpose="output"}';
+    const resolvePaths = mockResolvePaths({ [report]: report, "src/main.ts": "X:/example/src/main.ts" });
+    const openPath = vi.fn(async () => ({ ok: true }));
+    const openPathAtPosition = vi.fn(async () => ({ ok: true }));
+    (window as any).host = { history: { resolvePaths }, utils: { openPath, openPathAtPosition } };
+    const remote = file.replace(report, "https://example.org/report.pdf");
+    const text = ["看 " + file + "。", "- " + source, missing, remote, "\\" + file, "\x60" + file + "\x60", "~~~text\n" + file + "\n~~~"].join("\n\n");
+    const host = await renderHistoryMarkdown(text, 'a[title$="main.ts"]', "X:/example");
+    const links = host.querySelectorAll<HTMLAnchorElement>("a");
+    expect(links).toHaveLength(2);
+    expect(links[0].textContent).toBe("选购{一}.pdf");
+    expect(links[1].textContent).toContain("评分规则");
+    expect(host.textContent).toContain(missing);
+    expect(host.textContent).toContain(remote);
+    expect(host.querySelector("pre")?.textContent).toContain(file);
+    expect(openPath).not.toHaveBeenCalled();
+    await act(async () => { links[0].click(); links[1].click(); });
+    expect(openPath).toHaveBeenCalledWith(report);
+    expect(openPathAtPosition).toHaveBeenCalledWith("X:/example/src/main.ts", expect.objectContaining({ line: 42 }));
+  });
+
+  it("成品名允许全角括号、逗号、与号和单引号，普通正文仍按原规则查找", async () => {
+    const files = ["X:/reports/报告（终版）.pdf", "资料，汇总.docx", "a,b.xlsx", "A&B.pdf", "team's.pptx"];
+    const resolvePaths = mockResolvePaths(Object.fromEntries(files.map((name) => [name, name.includes(":") ? name : "X:/example/" + name])));
+    (window as any).host = { history: { resolvePaths } };
+    const refs = files.map((name) => ':codex-file-citation{path="' + name + '" purpose="output"}');
+    const plain = "X:/reports/A&B.pdf，另见 \x60X:/reports/a,b.pdf\x60";
+    const host = await renderHistoryMarkdown([...refs, plain].join("\n\n"), "p", "X:/example");
+    await waitForHistoryElements(host, "a", files.length);
+    expect(Array.from(host.querySelectorAll("a"), (a) => a.textContent)).toEqual(files.map((name) => name.split("/").pop()));
+    expect(resolvePaths.mock.calls.flatMap(([args]) => args.items.map((item) => item.path))).toEqual(files);
+  });
+
+  it.each([["Git 后缀", undefined], ["工具记录", "session-token"]])("成品原址已删除时，只有普通路径和来源能通过%s找到同名旧文件", async (_, claudeToken) => {
+    const base = "X:\\example";
+    const path = "reports/a.pdf";
+    const old = base + "\\archive\\reports\\a.pdf";
+    const output = ':codex-file-citation{path="reports/a.pdf" purpose="output"}';
+    const source = output.replace('purpose="output"', 'purpose="source" label="来源"');
+    const plain = "\x60" + path + "\x60";
+    const text = (claudeToken ? [plain, source, output] : [output, plain, source]).join("\n\n");
+    const resolvePaths = vi.fn(async ({ items, token, trackedOnly }: Parameters<typeof window.host.history.resolvePaths>[0]) => ({
+      ok: true,
+      value: items.map((item) => item.path === "b.pdf" ? { path: base + "\\b.pdf", directory: false }
+        : token || trackedOnly ? { path: old, directory: false } : undefined),
+    }));
+    (window as any).host = { history: { resolvePaths } };
+    const host = document.createElement("div");
+    mountedRoot = createRoot(host);
+    await act(async () => mountedRoot?.render(<HistoryInlinePathBaseContext.Provider value={{ base, claudeToken }}>
+      <HistoryMarkdown text={text} />
+      <HistoryOutputFiles paths={[path, "b.pdf"]} />
+    </HistoryInlinePathBaseContext.Provider>));
+    await waitForHistoryElements(host, "section a");
+    await waitForHistoryElements(host, ".cf-history-markdown a", 2);
+    expect(host.querySelector(".cf-history-markdown")?.textContent).toContain(output);
+    expect(Array.from(host.querySelectorAll("a"), (a) => [a.textContent, a.title])).toEqual([
+      [path, old], ["来源", old], ["b.pdf", base + "\\b.pdf"],
+    ]);
+    expect(resolvePaths).toHaveBeenCalledTimes(2);
+    expect(resolvePaths).toHaveBeenCalledWith({ base, ...(claudeToken ? { token: claudeToken } : { trackedOnly: true }), items: [{ path, hints: [] }] });
+  });
+
+  it("WSL 绝对引用只在当前发行版按原址查找，正文和清单共用结果", async () => {
+    const root = "\\\\wsl.localhost\\SampleDistro\\";
+    const file = "\\\\wsl$\\sampledistro\\home\\sample\\报告（终版）.pdf";
+    const resolvePaths = mockResolvePaths({
+      "home/sample/报告（终版）.pdf": file,
+      "home/sample/other.pdf": "\\\\wsl.localhost\\OtherDistro\\home\\sample\\other.pdf",
+      "home/sample/Case.pdf": root + "home\\sample\\case.pdf",
+    });
+    const openPath = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { resolvePaths }, utils: { openPath } };
+    const paths = ["/home/sample/报告（终版）.pdf", "/home/sample/other.pdf", "/home/sample/Case.pdf"];
+    const text = paths.map((path) => ':codex-file-citation{path="' + path + '" purpose="output"}').join("\n\n");
+    const [view] = filterHistoryMessages({ id: "example", messages: [
+      { role: "assistant", content: [{ type: "output_text", text }] },
+    ] }, { other: true }, "").messages;
+    expect(view.outputFiles).toEqual(paths);
+    const host = document.createElement("div");
+    mountedRoot = createRoot(host);
+    await act(async () => mountedRoot?.render(<HistoryInlinePathBaseContext.Provider value={{ base: root + "home\\sample\\project", claudeToken: "example" }}>
+      <HistoryMarkdown text={text} />
+      <HistoryOutputFiles paths={view.outputFiles!} />
+    </HistoryInlinePathBaseContext.Provider>));
+    await waitForHistoryElements(host, "a", 2);
+    expect(resolvePaths).toHaveBeenCalledTimes(1);
+    expect(resolvePaths).toHaveBeenCalledWith({ base: root, token: undefined, items: paths.map((path) => ({ path: path.slice(1), hints: [] })) });
+    expect(host.querySelectorAll("a")).toHaveLength(2);
+    expect(host.querySelectorAll("section a")).toHaveLength(1);
+    for (const link of Array.from(host.querySelectorAll("a"))) await act(async () => link.click());
+    expect(openPath.mock.calls).toEqual([[file], [file]]);
+  });
+
+  it("Windows 会话不猜测 Linux 发行版，非法引用保留原文且不发起查询", async () => {
+    const resolvePaths = mockResolvePaths({});
+    (window as any).host = { history: { resolvePaths } };
+    const paths = ["/home/sample/report.pdf", "/home/../report.pdf", "//server/share/a.pdf", "\\\\server\\share\\a.pdf", "X:/aux.pdf", "../a.pdf", "X:/x.pdf:data", "https://example.org/a.pdf"];
+    const refs = paths.map((path) => ':codex-file-citation{path="' + path + '" purpose="output"}');
+    const host = await renderHistoryMarkdown(refs.join("\n\n"), "p", "X:/example");
+    await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    expect(Array.from(host.querySelectorAll("p"), (p) => p.textContent)).toEqual(refs);
+    expect(host.querySelector("a")).toBeNull();
+    expect(resolvePaths).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["- 目录\n    - 配置在 ", "X:\\work\\.cache\\_tmp\\a.txt"],
+    ["- 目录\n\t- 配置在 ", "X:\\work\\.cache\\_tmp\\a.txt"],
+    ["1. 目录\n\n    说明 ", "X:\\work\\.cache\\a.txt"],
+  ])("列表里的 Windows 路径显示和点击都保留反斜杠 · %s", async (prefix, file) => {
+    const resolvePaths = mockResolvePaths({ [file]: file });
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { resolvePaths }, utils: { openPathAtPosition } };
+    const host = await renderHistoryMarkdown(prefix + file, "li", "X:/example");
+    expect(host.textContent).toContain(file);
+    await waitForHistoryElements(host, "li a");
+    const link = host.querySelector<HTMLAnchorElement>("li a")!;
+    expect(link.textContent).toBe(file);
+    await act(async () => link.click());
+    expect(openPathAtPosition).toHaveBeenCalledWith(file, expect.anything());
+  });
+
+  it("有序列表空行后的说明文字保留路径和后面的正文", async () => {
+    const line = "说明 X:\\work\\.cache\\a.txt 在这里";
+    const host = await renderHistoryMarkdown("1. 目录\n\n    " + line, "li");
+    expect(host.querySelector("li p:last-child")?.textContent).toBe(line);
+  });
+
+  it.each([
+    ["- 报告\n    - ", 10],
+    ["- 报告\n\t- ", 10],
+    ["-\t报告\n\n      ", 8],
+  ])("列表里的文件标记能点也能列出，列表内的缩进代码跳过 · %j", async (prefix, codeIndent) => {
+    const file = "X:/example/r.pdf";
+    const marker = ':codex-file-citation{path="' + file + '" purpose="output"}';
+    const sample = marker.replace("r.pdf", "sample.pdf");
+    const text = prefix + marker + "\n\n" + " ".repeat(codeIndent) + sample;
+    const [view] = filterHistoryMessages({ id: "example", messages: [
+      { role: "assistant", content: [{ type: "output_text", text }] },
+    ] }, { other: true }, "").messages;
+    expect(view.outputFiles).toEqual([file]);
+    const resolvePaths = mockResolvePaths({ [file]: file });
+    (window as any).host = { history: { resolvePaths } };
+    const host = await renderHistoryMarkdown(text, "li a", "X:/example");
+    expect(host.querySelector("li a")?.textContent).toBe("r.pdf");
+    expect(host.querySelector("pre")?.textContent).toBe(sample);
+    expect(host.querySelector("pre a")).toBeNull();
+  });
+
+  it.each(["    ", "\t", "---\n    ", "-\n\n    "])("缩进代码中的文件标记保留原文，复制时也不出现编码后的字符 · %j", async (prefix) => {
+    const marker = ':codex-file-citation{path="report.pdf" purpose="output"}';
+    const copyText = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { utils: { copyText } };
+    const source = [marker, marker.replace("report.pdf", "report%2e.pdf"), "X:\\work\\.cache\\_tmp\\a.txt"].join("\n");
+    const text = prefix + source.replaceAll("\n", "\n    ");
+    const host = await renderHistoryMarkdown(text, "pre code");
+    // 空列表后解析器会拆出两个代码块，逐块检查复制内容。
+    const blocks = Array.from(host.querySelectorAll("pre"), (pre) => pre.textContent);
+    expect(blocks.join("\n")).toBe(source);
+    for (const button of host.querySelectorAll<HTMLButtonElement>('button[aria-label="history:copyBlock"]'))
+      await act(async () => button.click());
+    expect(copyText.mock.calls.map(([value]) => value)).toEqual(blocks);
+    expect(filterHistoryMessages({ id: "example", messages: [
+      { role: "assistant", content: [{ type: "output_text", text }] },
+    ] }, { other: true }, "").messages[0].outputFiles).toBeUndefined();
+  });
+
+  it("同轮清单放在改动消息上，只列出存在的成品，别名合并而同名文件保留目录", async () => {
+    const file = ':codex-file-citation{path="report.pdf" purpose="output"}';
+    const refs = [file, file, file.replace("report.pdf", "X:/example/report.pdf"), file.replace("report.pdf", "other/report.pdf"),
+      file.replace("report.pdf", "result.png"), file.replace("report.pdf", "gone.pdf"), file.replace("output", "source").replace("report.pdf", "src.ts"),
+      "~~~\n" + file.replace("report.pdf", "code.pdf") + "\n~~~", "\x60" + file.replace("report.pdf", "inline.pdf") + "\x60"].join("\n");
+    const { messages } = filterHistoryMessages({ id: "fixture", messages: [
+      { role: "user", turnId: "one", content: [{ type: "input_text", text: file }] },
+      { role: "assistant", turnId: "one", content: [{ type: "output_text", text: refs }] },
+      { role: "change", turnId: "one", content: [{ type: "turn_diff", text: "change" }] },
+      { role: "assistant", turnId: "two", content: [{ type: "output_text", text: file }] },
+      { role: "change", turnId: "three", content: [{ type: "turn_diff", text: "change" }] },
+      { role: "assistant", turnId: "three", content: [{ type: "output_text", text: file }] },
+    ] }, { other: true }, "");
+    const paths = messages[2].outputFiles!;
+    expect(paths).toEqual(["report.pdf", "X:/example/report.pdf", "other/report.pdf", "result.png", "gone.pdf"]);
+    expect(messages.map((view) => view.outputFiles)).toEqual([undefined, undefined, paths, ["report.pdf"], ["report.pdf"], undefined]);
+    const resolvePaths = mockResolvePaths({ "report.pdf": "X:/example/report.pdf", "X:/example/report.pdf": "X:/example/report.pdf",
+      "gone.pdf": "X:/example/archive/gone.pdf",
+      "other/report.pdf": "X:/example/other/report.pdf", "result.png": "X:\\example\\result.png" });
+    const openPath = vi.fn(async () => ({ ok: true }));
+    (window as any).host = { history: { resolvePaths }, utils: { openPath } };
+    const root = document.createElement("div");
+    mountedRoot = createRoot(root);
+    await act(async () => mountedRoot?.render(<HistoryInlinePathBaseContext.Provider value={{ base: "X:/example" }}>
+      <HistoryOutputFiles paths={paths} />
+    </HistoryInlinePathBaseContext.Provider>));
+    await waitForHistoryElements(root, "a", 3);
+    expect(Array.from(root.querySelectorAll("a"), (link) => link.textContent)).toEqual(["X:/example/report.pdf", "X:/example/other/report.pdf", "result.png"]);
+    await act(async () => root.querySelectorAll("a")[2].click());
+    expect(openPath).toHaveBeenCalledWith("X:\\example\\result.png");
+  });
+
+  it("成品清单保留办公文档和脚本，脚本只能编辑，其他未放行的类型只定位", async () => {
+    const paths = ["report.docx", "table.xlsx", "slides.pptx", "build.py", "tool.exe"];
+    const resolvePaths = mockResolvePaths(Object.fromEntries(paths.map((name) => [name, "X:/example/" + name])));
+    const openPath = vi.fn();
+    const openPathAtPosition = vi.fn().mockResolvedValue({ ok: false });
+    const showInFolder = vi.fn().mockResolvedValue({ ok: true });
+    (window as any).host = { history: { resolvePaths }, utils: { openPath, openPathAtPosition, showInFolder } };
+    const host = document.createElement("div");
+    mountedRoot = createRoot(host);
+    await act(async () => mountedRoot?.render(<HistoryInlinePathBaseContext.Provider value={{ base: "X:/example" }}>
+      <HistoryOutputFiles paths={paths} />
+    </HistoryInlinePathBaseContext.Provider>));
+    await waitForHistoryElements(host, "a", paths.length);
+    const links = Array.from(host.querySelectorAll("a"));
+    expect(links.map((link) => link.textContent)).toEqual(paths);
+    for (const link of links) await act(async () => link.click());
+    expect(openPath).not.toHaveBeenCalled();
+    expect(openPathAtPosition.mock.calls).toEqual([["X:/example/build.py", expect.objectContaining({ editorOnly: true })]]);
+    expect(showInFolder.mock.calls.flat()).toEqual(paths.map((name) => "X:/example/" + name));
+  });
+
+  it("表格按行列复制，识别加粗数字、单位与百分比，不带前后段落或另一张表", async () => {
+    const copyText = vi.fn(async () => ({ ok: true }));
+    (window as any).host = { utils: { copyText } };
+    const host = await renderHistoryMarkdown("正文\n\n|总分|占比|价格|备注|\n|---:|---|---|---|\n|**89.5**|40%|3,824.15 元| |\n\n|其他|\n|---|\n|文字|", "table");
+    expect(host.querySelectorAll("td[data-numeric]")).toHaveLength(3);
+    expect(host.querySelector("table")?.parentElement?.tabIndex).toBe(0);
+    const buttons = host.querySelectorAll<HTMLButtonElement>('button[aria-label="history:copyTable"]');
+    expect(buttons).toHaveLength(2);
+    await act(async () => buttons[0].click());
+    expect(copyText).toHaveBeenCalledWith("总分\t占比\t价格\t备注\n89.5\t40%\t3,824.15 元\t");
+  });
+
+  it("整表复制与正文一致，成品存在时复制文件名，已删除时保留完整标记", async () => {
+    const report = ':codex-file-citation{path="reports/a.pdf" purpose="output"}';
+    const missing = ':codex-file-citation{path="reports/missing.pdf" purpose="output"}';
+    const copyText = vi.fn().mockResolvedValue({ ok: true });
+    const resolvePaths = mockResolvePaths({ "reports/a.pdf": "X:/example/reports/a.pdf" });
+    (window as any).host = { history: { resolvePaths }, utils: { copyText } };
+    const host = await renderHistoryMarkdown("|成品|\n|---|\n|" + report + "、**" + missing + "**|", "td a", "X:/example");
+    expect(host.querySelector("td")?.textContent).toBe("a.pdf、" + missing);
+    await act(async () => host.querySelector<HTMLButtonElement>('button[aria-label="history:copyTable"]')!.click());
+    expect(copyText).toHaveBeenCalledWith("成品\na.pdf、" + missing);
+    expect(resolvePaths).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    ["从 $20 降到 **$30** 左右", "strong", "$30"],
+    ["单价 $5，**重点** 是 $6", "strong", "重点"],
+    ["参数是 $1、*重点*、$*", "em", "重点"],
+    ["**参数是 $1、$***", "p", "参数是 $1、$*"],
+    ["单价 $5，**重点** 是总价 $6", "strong", "重点"],
+    ["原价 $5，见 [官网](https://example.org)，现价 $6", "a[href='https://example.org']", "官网"],
+    ["先写 $HOME，再写 \x60echo hello\x60，再写 $PATH", "code", "echo hello"],
+    ["第一行有 $env:A\n第二行有 $env:B", "br", ""],
+    ["官网 https://example.org/$PATH", "a[href='https://example.org/$PATH']", "https://example.org/$PATH"],
+    ["[官网](https://example.org/$id)，$HOME/$USER/work", "a[href='https://example.org/$id']", "官网"],
+    ["- 价格\n    - 从 **$20** 到 **$30**", "li li strong", "$20"],
+    ["- 说明\n    原价 $5，**重点** 是总价 $6", "li strong", "重点"],
+    ["$变量/$用户/work", "p", "$变量/$用户/work"],
+    ["$HOME/$USER/work", "p", "$HOME/$USER/work"],
+    ["[变量 $x$ 说明](https://example.org)", "a[href='https://example.org']", "变量 $x$ 说明"],
+    ["用 $()、$.ajax 和 $('#a')", "p", "用 $()、$.ajax 和 $('#a')"],
+    ["$()、$", "p", "$()、$"],
+    ["$x$.ajax", "p", "$x$.ajax"],
+    ["用 '$' 或 '$' 开头", "p", "用 '$' 或 '$' 开头"],
+    ["${A}-${B}", "p", "${A}-${B}"],
+  ])("普通美元符号不吃掉排版 · %s", async (text, selector, expected) => {
+    const host = await renderHistoryMarkdown(text, selector);
+    expect(host.querySelector(selector)?.textContent).toBe(expected);
+    expect(host.querySelector("button[aria-pressed]")).toBeNull();
+  });
+
+  it.each([
+    "export PATH=$PATH:$(pwd)/bin", "$PATH:$(pwd)", "A=$B:$(cmd)", "参数是 $1、$@", "参数是 $1、$?", "参数是 $1、$!",
+    "参数是 $1、$#", "参数是 $1、$*", "$x$!", "$x$?",
+  ])("命令替换和特殊变量保留原文，不显示公式按钮 · %s", async (text) => {
+    const host = await renderHistoryMarkdown(text, "p");
+    expect(host.querySelector("p")?.textContent).toBe(text);
+    expect(host.querySelector("button[aria-pressed]")).toBeNull();
+  });
+
+  it.each([
+    ["**$x$**", "strong", 1], ["**$E=mc^2$**", "strong", 1], ["*$x$*", "em", 1], ["**公式 $x$**", "strong", 1],
+    ["**参数 *说明* $x$**", "strong", 1], ["**$x$**，参数是 $1、$*", "p", 1],
+    ["$k$-means", "p", 1], ["（$x$）", "p", 1], ["$x$、$y$", "p", 2], ["$x$：说明", "p", 1],
+  ] as const)("排版和标点不影响公式预览 · %s", async (text, selector, count) => {
+    const host = await renderHistoryMarkdown(text, selector);
+    const buttons = host.querySelectorAll<HTMLButtonElement>(selector + " button[aria-pressed]");
+    expect(buttons).toHaveLength(count);
+    await act(async () => buttons.forEach((button) => button.click()));
+    await waitForHistoryElements(host, selector + " .katex", count);
+  });
+
+  it("句尾和中文括号前的公式可以预览，链接内的公式原样显示", async () => {
+    const host = await renderHistoryMarkdown("[变量 **$x$** 说明](https://example.org) 和 $E=mc^2$（焦耳），$x$，$x$.", "p");
+    expect(host.querySelector("a strong")?.textContent).toBe("$x$");
+    expect(host.querySelectorAll("button[aria-pressed]")).toHaveLength(3);
+    await act(async () => host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]").forEach((button) => button.click()));
+    await waitForHistoryElements(host, ".katex", 3);
+    expect(host.querySelector("a")?.textContent).toBe("变量 $x$ 说明");
+    expect(host.querySelector("p")?.textContent).toMatch(/\.$/);
+  });
+
+  it.each(["$$ 是当前进程号", "$$"])("%s 后面的标题和列表照常显示", async (line) => {
+    const host = await renderHistoryMarkdown(line + "\n\n## 标题\n\n- 列表", ".cf-history-markdown");
+    expect(host.querySelector("p")?.textContent).toBe(line);
+    expect(host.querySelector("h2")?.textContent).toBe("标题");
+    expect(host.querySelector("li")?.textContent).toBe("列表");
+    expect(host.querySelector("button[aria-pressed]")).toBeNull();
+  });
+
+  it("两个价格之间的 Windows 路径只显示单反斜杠且能打开", async () => {
+    const file = "X:\\tmp\\a_b\\c.txt";
+    const resolvePaths = mockResolvePaths({ [file]: file });
+    (window as any).host = { history: { resolvePaths } };
+    const text = "花费 $5，文件在 " + file + "，剩余 $6";
+    const host = await renderHistoryMarkdown(text, "p", "X:/example");
+    expect(host.querySelector("p")?.textContent).toBe(text);
+    await waitForHistoryElements(host, "a");
+    expect(host.querySelector("a")?.title).toBe(file);
+  });
+
+  it("公式和流程图按需预览，切回后原文一致，价格与行内代码不生成按钮", async () => {
+    const text = ["价格 $20 到 $30，公式 $E=mc^2$", "得分 $x^2$，\x60$y$\x60", "$$\n\\frac{1}{2}\n- x\n$$", "~~~mermaid\nflowchart LR\n A[评分] --> B[核对]\n~~~"].join("\n\n");
+    const host = await renderHistoryMarkdown(text, "pre code");
+    expect(host.textContent).toContain("价格 $20 到 $30");
+    expect(host.querySelectorAll("button[aria-pressed]")).toHaveLength(4);
+    expect(host.querySelector(".katex, img")).toBeNull();
+    const before = host.textContent;
+    await act(async () => host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]").forEach((button) => button.click()));
+    await waitForHistoryElements(host, "button[aria-pressed=true]", 4);
+    expect(host.querySelectorAll(".katex")).toHaveLength(3);
+    expect(decodeURIComponent(host.querySelector("img")?.src || "")).toContain("评分");
+    await act(async () => host.querySelectorAll<HTMLButtonElement>("button[aria-pressed=true]").forEach((button) => button.click()));
+    expect(host.textContent).toBe(before);
+  });
+
+  it("公式或流程图写错时保留原文，仍可以重试", async () => {
+    const host = await renderHistoryMarkdown("$\\frac{1}{$\n\n~~~mermaid\nwrong syntax\n~~~", "pre code");
+    await act(async () => host.querySelectorAll<HTMLButtonElement>("button[aria-pressed]").forEach((button) => button.click()));
+    await waitForHistoryElements(host, '[role="status"]', 2);
+    expect(host.querySelectorAll('button[aria-pressed=false]:enabled')).toHaveLength(2);
+    expect(host.textContent).toContain("$\\frac{1}{$");
+    expect(host.querySelector("pre")?.textContent).toContain("wrong syntax");
+    expect(host.querySelector(".katex, img")).toBeNull();
+  });
+
   it("高亮准备期间只显示占位，完成后直接呈现最终排版", async () => {
     let finish!: () => void;
     const pending = new Promise<void>((resolve) => { finish = resolve; });
@@ -92,9 +449,7 @@ describe("HistoryMarkdown 渲染", () => {
     expect(host.textContent).not.toContain("**最终标题**");
     expect(host.textContent).not.toContain("const ready");
     await act(async () => finish());
-    const deadline = Date.now() + 8000;
-    while (!host.querySelector("pre code") && Date.now() < deadline)
-      await act(async () => { await new Promise((resolve) => setTimeout(resolve, 20)); });
+    await waitForHistoryElements(host, "pre code");
     expect(host.querySelector("strong")?.textContent).toBe("最终标题");
     expect(host.querySelector("pre code")?.textContent).toContain("const ready = true;");
     expect(host.querySelector('[aria-busy="true"]')).toBeNull();

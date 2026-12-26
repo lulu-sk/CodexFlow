@@ -7,7 +7,7 @@ import os from "node:os";
 import path from "node:path";
 import { execGitAsync } from "../git/exec";
 import { resolveHistoryRelativePaths } from "./relative-paths";
-import { isHistoryLookupPath } from "./contracts";
+import { isHistoryDrivePath, isHistoryLookupPath, isHistoryRelativePath } from "./contracts";
 
 let root = "";
 let project = "";
@@ -39,6 +39,25 @@ describe("历史相对引用查找", () => {
     expect(isHistoryLookupPath("C:\\workspace\\输出 1\\")).toBe(true);
     for (const input of ["\\\\server\\share\\x", "//server/share", "C:folder", "C:/../a", "C:/bad./a", "C:/nul.txt", "C:/aux", "C:/x:y", "C:/a*", "file:///C:/src", "../file", null])
       expect(isHistoryLookupPath(input)).toBe(false);
+  });
+
+  it("明确引用的文件名可带标点，盘符仍只查原址，自动识别不放宽", async () => {
+    const name = "报告（终版），a,b&team's.pdf";
+    const file = await touch(project, name);
+    expect(isHistoryRelativePath(name)).toBe(false);
+    expect(isHistoryDrivePath("X:/reports/" + name)).toBe(false);
+    expect(isHistoryLookupPath(name)).toBe(true);
+    expect(isHistoryLookupPath("X:/reports/" + name)).toBe(true);
+    for (const prefix of ["//host/share/", "../", "X:/nul/", "X:/a:data/", "https://example.org/"])
+      expect(isHistoryLookupPath(prefix + name)).toBe(false);
+    const result = await resolveHistoryRelativePaths(project, [{ path: name, hints: [] }]);
+    expect(paths(result)).toEqual([file]);
+    if (process.platform === "win32") {
+      const findRecorded = vi.fn(async () => []);
+      const exact = await resolveHistoryRelativePaths(root, [{ path: file, hints: [] }], { findRecorded });
+      expect(paths(exact)).toEqual([file]);
+      expect(findRecorded).not.toHaveBeenCalled();
+    }
   });
 
   it("盘符目标只查原址，明确的目录有重名或已失效时不能改开别处的文件", async () => {
