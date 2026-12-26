@@ -10,7 +10,12 @@ describe("terminalCapabilities", () => {
     expect(normalizeTerminalCapabilitySettings(undefined)).toEqual({
       normalizeTerm: true,
       trueColor: false,
+      terminalsPerChannel: 4,
     });
+  });
+
+  it.each([[0, 0], [1, 1], [4, 4], [2, 4], ["1", 4], [null, 4]])("输出通道设置 %s 应读成 %s，无效值用默认的每 4 个一条", (saved, expected) => {
+    expect(normalizeTerminalCapabilitySettings({ terminalsPerChannel: saved }).terminalsPerChannel).toBe(expected);
   });
 
   it("应清理 dumb 父进程临时注入的禁色变量", () => {

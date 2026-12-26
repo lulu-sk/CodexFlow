@@ -173,7 +173,7 @@ label.settings-toggle { cursor: pointer; }
   outline-offset: 2px;
 }
 
-.cf-settings .settings-select, .cf-settings input:not([type="checkbox"], [type="file"], [type="range"]) {
+.cf-settings .settings-select, .cf-settings input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"]) {
   min-width: 0;
   height: 32px;
   border-radius: 7px;
@@ -185,8 +185,8 @@ label.settings-toggle { cursor: pointer; }
   box-shadow: none;
   transition: border-color .12s;
 }
-.cf-settings :is(.settings-select, input:not([type="checkbox"], [type="file"], [type="range"])):hover { border-color: var(--cf-border-strong); }
-.cf-settings :is(.settings-select, input:not([type="checkbox"], [type="file"], [type="range"])):focus-visible {
+.cf-settings :is(.settings-select, input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"])):hover { border-color: var(--cf-border-strong); }
+.cf-settings :is(.settings-select, input:not([type="checkbox"], [type="radio"], [type="file"], [type="range"])):focus-visible {
   outline: 2px solid var(--cf-accent);
   outline-offset: 1px;
 }

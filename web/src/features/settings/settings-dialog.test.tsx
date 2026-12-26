@@ -466,6 +466,38 @@ it("界面语言与配色即时预览，取消还原，保存保留所选项", a
   }
 });
 
+it("旧设置默认每 4 个终端合用一条输出通道，改选后随保存提交，只在 Windows 显示", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const platform = vi.spyOn(navigator, "platform", "get").mockReturnValue("Win32");
+  const root = createRoot(document.createElement("div"));
+  const onSave = vi.fn();
+  const values = { locale: "en" } as SettingsDialogProps["values"];
+  /** 切换设置的打开状态。 */
+  const render = (open: boolean) => act(async () => root.render(<SettingsDialog open={open} values={values} onOpenChange={vi.fn()} onSave={onSave} />));
+  /** 按翻译键定位栏目或操作按钮。 */
+  const click = (key: string) => act(async () => { Array.from(document.querySelectorAll("button")).find((item) => item.textContent?.includes(key))!.click(); });
+  /** 三个选项当前的选中状态。 */
+  const options = () => Array.from(document.querySelectorAll<HTMLInputElement>('input[name="settings-terminal-channel"]'));
+  try {
+    await render(true);
+    await click("settings:sections.terminal.title");
+    expect(options().map((item) => item.checked)).toEqual([false, true, false]);
+    await act(async () => options()[0].click());
+    expect(options().map((item) => item.checked)).toEqual([true, false, false]);
+    await click("common:save");
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ terminalCapabilities: { normalizeTerm: true, trueColor: false, terminalsPerChannel: 1 } }));
+    await render(false);
+    platform.mockReturnValue("MacIntel");
+    await render(true);
+    await click("settings:sections.terminal.title");
+    expect(options()).toEqual([]);
+  } finally {
+    await act(async () => root.unmount());
+    platform.mockRestore();
+    vi.unstubAllGlobals();
+  }
+});
+
 it("默认编辑器只在展开后探测，重新查找不保留失效位置，外层取消仍保留旧值", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const detectEditor = vi.fn().mockResolvedValue({ ok: true, path: "X:\\New\\notepad++.exe" });

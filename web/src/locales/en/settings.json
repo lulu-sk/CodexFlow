@@ -356,6 +356,23 @@
     },
     "note": "Changes apply only to newly opened terminals. Existing terminals are unchanged."
   },
+  "terminalChannel": {
+    "label": "Terminal output channels",
+    "help": "PowerShell, CMD, and similar terminals show their output through background channels. Sharing a channel saves memory, but if it fails, every terminal sharing it ends.",
+    "one": {
+      "label": "One channel per terminal",
+      "desc": "A failure affects only one terminal. Uses the most memory."
+    },
+    "four": {
+      "label": "One channel for every 4 terminals (recommended)",
+      "desc": "Saves most of the memory. A failure affects at most 4 terminals."
+    },
+    "all": {
+      "label": "One channel for all terminals",
+      "desc": "Uses the least memory. A failure affects every terminal sharing it."
+    },
+    "note": "Changes apply only to newly opened terminals. WSL and administrator terminals are not affected."
+  },
   "loading": "Loading…",
   "codexTrace": {
     "label": "Codex TUI debugging",

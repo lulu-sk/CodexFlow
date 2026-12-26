@@ -6,11 +6,14 @@ export type TerminalCapabilitySettings = {
   normalizeTerm?: boolean;
   /** 缺失且未声明 NO_COLOR 时补齐 COLORTERM=truecolor。 */
   trueColor?: boolean;
+  /** 一条输出通道最多接几个 Windows 终端，0 表示全部合用。 */
+  terminalsPerChannel?: 0 | 1 | 4;
 };
 
 export const DEFAULT_TERMINAL_CAPABILITIES: Required<TerminalCapabilitySettings> = {
   normalizeTerm: true,
   trueColor: false,
+  terminalsPerChannel: 4,
 };
 
 /**
@@ -38,6 +41,7 @@ export function normalizeTerminalCapabilitySettings(raw: unknown): Required<Term
   return {
     normalizeTerm: source.normalizeTerm !== false,
     trueColor: source.trueColor === true,
+    terminalsPerChannel: source.terminalsPerChannel === 0 || source.terminalsPerChannel === 1 ? source.terminalsPerChannel : 4,
   };
 }
 

@@ -85,13 +85,8 @@ export type AppSettings = Partial<TraySettings> & {
   capture?: import("../../../electron/captureSettings").CaptureSettings;
   terminal?: TerminalMode;
   terminalTheme?: TerminalThemeId;
-  /** 内置终端向 CLI 声明的兼容性与颜色能力。 */
-  terminalCapabilities?: {
-    /** 缺失或为 dumb 时补齐 TERM=xterm-256color。 */
-    normalizeTerm?: boolean;
-    /** 缺失且未声明 NO_COLOR 时补齐 COLORTERM=truecolor。 */
-    trueColor?: boolean;
-  };
+  /** 内置终端向 CLI 声明的兼容性与颜色能力，以及输出通道怎么合用。 */
+  terminalCapabilities?: import("../../../electron/terminalCapabilities").TerminalCapabilitySettings;
   distro: string;
   codexCmd: string;
   providers?: ProvidersSettings;
