@@ -3049,6 +3049,12 @@ export default class TerminalManager {
     }
   }
 
+  /** 从输入区跳到当前标签的最新消息，不向程序写入按键。 */
+  viewLatestMessage(tabId: string) {
+    this.scrollToBottom(tabId);
+    this.adapters[tabId]?.focus?.();
+  }
+
   /**
    * 将指定终端滚动到底部；导航场景可持续跟随异步输出与尺寸重排直到稳定。
    * @param tabId 标签页标识
