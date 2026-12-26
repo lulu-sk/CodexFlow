@@ -1039,7 +1039,8 @@ sessionEvents.indexed = (item, titleOnly) => {
   }
 };
 const promptEditors = new Map<string, PromptEditor>();
-const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed()), id => {
+// 终端输出只发给应用窗口，截图、贴图、录屏和拖动预览窗口用不到。
+const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && appWindowMetaByWindow.has(win)), id => {
   ownership.close(id);
   aiBridge.revoke(id);
   promptEditors.get(id)?.close();

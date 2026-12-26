@@ -2400,21 +2400,24 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
 
   /**
    * 中文说明：记录 xterm buffer 滚动事件，限频避免长输出时 perf.log 被刷爆。
+   * 每滚动一行都会触发，返回本次读到的快照供调用方复用，避免重复读取 DOM。
    */
-  const logBufferScrollEvent = (): void => {
+  const logBufferScrollEvent = (): TerminalScrollSnapshot | null => {
     const snapshot = readScrollSnapshot();
-    if (!snapshot) return;
+    if (!snapshot) return null;
     const dom = readDomScrollState();
     rememberViewportBottomEvidence(snapshot, dom);
     wakeViewportBottomFollowOnDrift("buffer.scroll", snapshot, dom);
     const now = nowMs();
     const previousY = lastBufferViewportY;
     const changed = previousY === null || Math.abs(snapshot.viewportY - previousY) > 0.1;
-    if (!changed && now - lastBufferScrollLogAt < 250) return;
+    if (!changed && now - lastBufferScrollLogAt < 250) return snapshot;
     lastBufferScrollLogAt = now;
     lastBufferViewportY = snapshot.viewportY;
-    logScrollDiagnostic(`buffer.scroll prevY=${previousY === null ? "n/a" : Math.round(previousY)} ${formatScrollSnapshot(snapshot)} ${formatDomScrollState(dom)}`);
+    if (dbgEnabled())
+      logScrollDiagnostic(`buffer.scroll prevY=${previousY === null ? "n/a" : Math.round(previousY)} ${formatScrollSnapshot(snapshot)} ${formatDomScrollState(dom)}`);
     scheduleViewportReconcile("buffer.scroll");
+    return snapshot;
   };
 
   /**
@@ -2922,8 +2925,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       }
       try {
         const disp = term.onScroll(() => {
-          lastScrollSnapshot = readStableScrollSnapshot();
-          try { logBufferScrollEvent(); } catch {}
+          try { lastScrollSnapshot = logBufferScrollEvent(); } catch {}
         });
         removeScrollListener = () => disp.dispose();
       } catch {
