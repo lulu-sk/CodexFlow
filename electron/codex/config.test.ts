@@ -2,6 +2,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { parse } from "smol-toml";
 
@@ -453,11 +454,43 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const stop = spawnSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", hooks.Stop[1].hooks[0].command], {
         input: JSON.stringify({ hook_event_name: "Stop", last_assistant_message: "done" }),
         env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "test", CODEXFLOW_NOTIFY_DIR: dir },
-        encoding: "utf8", timeout: 5000, windowsHide: true,
+        encoding: "utf8", timeout: 15_000, windowsHide: true,
       });
+      expect(stop.error).toBeUndefined();
       expect(stop.status, stop.stderr).toBe(0);
       expect(JSON.parse(stop.stdout)).toEqual({ continue: true, suppressOutput: true });
       expect(JSON.parse(fs.readFileSync(path.join(dir, "codexflow_after_agent_notify.jsonl"), "utf8"))).toMatchObject({ preview: "done" });
+    } finally {
+      cleanup();
+    }
+  });
+
+  it("迁移旧的 5 秒同步通知，保留禁用状态并按新超时更新信任", async () => {
+    const { home, cleanup } = createTempHome();
+    try {
+      const config = path.join(home, ".codex", "config.toml");
+      const mod = await loadConfigModule("codex 0.180.0");
+      await mod.ensureAllCodexNotifications();
+      const state = `[hooks.state.${JSON.stringify(`${config}:stop:0:0`)}]`;
+      const legacy = readCodexConfigToml(home).replaceAll("timeout = 15", "timeout = 5")
+        .replace("timeout = 5", "timeout = 5\nasync = false")
+        .replace(state, `${state}\nenabled = false`).replace(/sha256:[a-f0-9]{64}/g, "sha256:old");
+      writeCodexConfigToml(home, legacy);
+      await mod.ensureAllCodexNotifications();
+      const body = readCodexConfigToml(home);
+      const { hooks } = parse(body) as { hooks: Record<string, { hooks: { command: string }[] }[]> & { state: Record<string, unknown> } };
+      for (const [name, event_name] of [["Stop", "stop"], ["SubagentStop", "subagent_stop"], ["UserPromptSubmit", "user_prompt_submit"]]) {
+        expect(hooks[name]).toHaveLength(1);
+        const handler = { async: false, command: hooks[name][0].hooks[0].command, timeout: 15, type: "command" };
+        expect(hooks[name][0].hooks.map(hook => ({ async: false, ...hook }))).toEqual([handler]);
+        const hash = createHash("sha256").update(JSON.stringify({ event_name, hooks: [handler] })).digest("hex");
+        expect(hooks.state[`${config}:${event_name}:0:0`]).toEqual({
+          ...(name === "Stop" ? { enabled: false } : {}), trusted_hash: `sha256:${hash}`,
+        });
+      }
+      const older = await loadConfigModule("codex 0.133.0");
+      await older.ensureAllCodexNotifications();
+      expect(readCodexConfigToml(home)).toBe(body);
     } finally {
       cleanup();
     }
@@ -473,7 +506,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const stopKey = `${configPath}:stop:0:0`;
       const stopState = `[hooks.state.${JSON.stringify(stopKey)}]`;
       const userSettings = '# 用户维护的技能设置\n[[skills.config]]\npath = "example/SKILL.md"\nenabled = false\n';
-      const reviewed = original.replace("timeout = 5", "timeout = 5\nasync = false")
+      const reviewed = original.replace("timeout = 15", "timeout = 15\nasync = false")
         .replace(stopState, `${userSettings}\n[hooks.state.'${stopKey}']\nenabled = false`);
       expect(reviewed).not.toBe(original);
       writeCodexConfigToml(home, reviewed);
@@ -512,9 +545,10 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
           cwd: home,
           env: { ...process.env, ...versionEnv, CODEXFLOW_NOTIFY_TAB_ID: "example-tab" },
           encoding: "utf8",
-          timeout: 5000,
+          timeout: 10_000, windowsHide: true,
         });
-        expect(run.status).toBe(0);
+        expect(run.error).toBeUndefined();
+        expect(run.status, run.stderr).toBe(0);
         expect(fs.existsSync(notifyFile)).toBe(expected);
       }
       expect(JSON.parse(fs.readFileSync(notifyFile, "utf8").trim())).toMatchObject({ tabId: "example-tab" });
@@ -565,7 +599,7 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const initial = parse(original) as { hooks: { Stop: { hooks: { command: string }[] }[] } };
       const command = JSON.stringify(initial.hooks.Stop[0].hooks[0].command);
       const mixed = style === "数组表"
-        ? original.replace("timeout = 5", 'timeout = 5\n\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "node user_stop.js"')
+        ? original.replace("timeout = 15", 'timeout = 5\n\n[[hooks.Stop.hooks]]\ntype = "command"\ncommand = "node user_stop.js"')
         : original.replace(/\[\[hooks\.Stop\]\][\s\S]*?(?=\[hooks\.state\.)/, `[hooks]\nStop = [{ hooks = [{ type = "command", command = ${command}, timeout = 5 }, { type = "command", command = "node user_stop.js" }] }]\n\n`);
       writeCodexConfigToml(home, mixed);
       await mod.ensureAllCodexNotifications();
@@ -578,14 +612,14 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
     }
   });
 
-  it("同一脚本带有用户自定义选项时不重建或追加钩子", async () => {
+  it.each(["timeout = 30", "timeout = 5\nasync = true"])("同一脚本带有用户自定义选项 %s 时不重建或追加钩子", async (options) => {
     const { home, cleanup } = createTempHome();
     try {
       const mod = await loadConfigModule("codex 0.116.0");
       await mod.ensureAllCodexNotifications();
       const custom = readCodexConfigToml(home)
         .replace(/^command = .+$/m, 'command = "node codexflow_lifecycle_notify.cjs"')
-        .replace("timeout = 5", "timeout = 30");
+        .replace("timeout = 15", options);
       writeCodexConfigToml(home, custom);
       await mod.ensureAllCodexNotifications();
       expect(readCodexConfigToml(home)).toBe(custom);
@@ -807,14 +841,21 @@ describe("electron/codex/config（tui 通知配置修复）", () => {
       const event = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_start_notify.jsonl"), "utf8").trim());
       expect(event).toMatchObject({ notificationKind: "started", tabId: "tab-example", threadId: "session-example", turnId: "turn-example", preview: "" });
       expect(event).not.toHaveProperty("prompt");
-      const stopped = spawnSync(process.execPath, [scriptPath], {
-        input: JSON.stringify({ hook_event_name: "Stop", session_id: "session-example", turn_id: "turn-example", last_assistant_message: "已完成检查" }),
-        env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "tab-example" }, encoding: "utf8", timeout: 5000,
-      });
-      expect(stopped.status).toBe(0);
-      const completion = JSON.parse(fs.readFileSync(path.join(home, ".codex", "codexflow_after_agent_notify.jsonl"), "utf8").trim());
-      expect(completion).toMatchObject({ hookEventName: "Stop", completionKind: "agent", preview: "已完成检查" });
-      expect(completion).not.toHaveProperty("notificationKind");
+      const notifyDir = path.join(home, "notices");
+      const notifyFile = path.join(notifyDir, "codexflow_after_agent_notify.jsonl");
+      for (const [scenario, lineCount] of [["新建目录", 1], ["追加", 2], ["超限", 1]] as const) {
+        if (scenario === "超限") fs.writeFileSync(notifyFile, "x".repeat(512 * 1024 + 1));
+        const stopped = spawnSync(process.execPath, [scriptPath], {
+          input: JSON.stringify({ hook_event_name: "Stop", session_id: "session-example", turn_id: "turn-example", last_assistant_message: "已完成检查" }),
+          env: { ...process.env, CODEXFLOW_NOTIFY_TAB_ID: "tab-example", CODEXFLOW_NOTIFY_DIR: notifyDir }, encoding: "utf8", timeout: 5000,
+        });
+        expect(stopped.status).toBe(0);
+        const lines = fs.readFileSync(notifyFile, "utf8").trim().split("\n");
+        expect(lines).toHaveLength(lineCount);
+        const completion = JSON.parse(lines.at(-1)!);
+        expect(completion).toMatchObject({ hookEventName: "Stop", completionKind: "agent", preview: "已完成检查" });
+        expect(completion).not.toHaveProperty("notificationKind");
+      }
 
       const unknown = await loadConfigModule("codex unknown");
       await unknown.ensureAllCodexNotifications();
