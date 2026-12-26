@@ -2583,7 +2583,7 @@ export default function CodexFlowManagerUI() {
         terminalManagerRef.current?.onTabActivated(tabId);
       } catch {}
     };
-    if (delay === 0) run();
+    if (opts?.immediate && delay === 0) run();
     else tabFocusTimerRef.current = window.setTimeout(run, delay);
   }, [terminalManagerRef, notifyLog]);
 
@@ -9379,43 +9379,42 @@ export default function CodexFlowManagerUI() {
   ]);
 
 
-  // 防御性清理：当视图中心从历史切回控制台、或窗口可见性发生变化时，强制关闭所有全屏遮罩
-  useEffect(() => {
-    if (centerMode === 'console') {
-      dumpOverlayDiagnostics('before-clear-onCenterConsole');
-      try { setHistoryCtxMenu((m) => ({ ...m, show: false })); } catch {}
-      try { setProjectCtxMenu((m) => ({ ...m, show: false })); } catch {}
-      try { setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null })); } catch {}
-      // 释放可能残留的指针捕获（例如原生 confirm 期间的鼠标按下未正确收尾）
-      try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
-      try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
-      // 小延迟后尝试恢复焦点（处理 confirm 等同步对话框造成的焦点丢失）
-      try {
-        const id = activeTabId;
-        setTimeout(() => {
-          try { scheduleFocusForTab(id, { immediate: true, allowDuringRename: true }); } catch {}
-          try { (window as any).focus?.(); } catch {}
-          dumpOverlayDiagnostics('after-clear-onCenterConsole');
-        }, 0);
-      } catch {}
-    }
-  }, [centerMode, scheduleFocusForTab, activeTabId]);
+  /** 已关闭的菜单保留原状态，避免切换标签或窗口时重复渲染整页。 */
+  const closeConsoleMenus = useCallback(() => {
+    setHistoryCtxMenu((m) => m.show ? { ...m, show: false } : m);
+    setProjectCtxMenu((m) => m.show ? { ...m, show: false } : m);
+    setAgentTurnCtxMenu((m) => m.show || m.tabId !== null ? { ...m, show: false, tabId: null } : m);
+  }, []);
+
+  const previousCenterMode = useRef(centerMode);
+  // 切换标签已有激活流程。只在从历史页返回时释放残留的指针捕获并恢复焦点。
+  useEffect(function restoreConsoleAfterHistory() {
+    const fromHistory = previousCenterMode.current === 'history';
+    previousCenterMode.current = centerMode;
+    if (centerMode !== 'console') return;
+    closeConsoleMenus();
+    if (!fromHistory) return;
+    dumpOverlayDiagnostics('before-clear-onCenterConsole');
+    try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
+    try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true })); } catch {}
+    const timer = window.setTimeout(() => {
+      scheduleFocusForTab(activeTabId, { immediate: true, allowDuringRename: true });
+      try { window.focus(); } catch {}
+      dumpOverlayDiagnostics('after-clear-onCenterConsole');
+    }, 0);
+    return () => window.clearTimeout(timer);
+  }, [centerMode, activeTabId, closeConsoleMenus, dumpOverlayDiagnostics, scheduleFocusForTab]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      try { setHistoryCtxMenu((m) => ({ ...m, show: false })); } catch {}
-      try { setProjectCtxMenu((m) => ({ ...m, show: false })); } catch {}
-      try { setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null })); } catch {}
-    };
-    document.addEventListener('visibilitychange', onVisibility);
-    window.addEventListener('blur', onVisibility);
-    window.addEventListener('focus', onVisibility);
+    document.addEventListener('visibilitychange', closeConsoleMenus);
+    window.addEventListener('blur', closeConsoleMenus);
+    window.addEventListener('focus', closeConsoleMenus);
     return () => {
-      document.removeEventListener('visibilitychange', onVisibility);
-      window.removeEventListener('blur', onVisibility);
-      window.removeEventListener('focus', onVisibility);
+      document.removeEventListener('visibilitychange', closeConsoleMenus);
+      window.removeEventListener('blur', closeConsoleMenus);
+      window.removeEventListener('focus', closeConsoleMenus);
     };
-  }, []);
+  }, [closeConsoleMenus]);
 
   // Ensure an active tab exists when tabs change
   useEffect(() => {
@@ -14016,7 +14015,7 @@ export default function CodexFlowManagerUI() {
 
 	          // 回收任务开始：记录 taskId，便于侧栏再次点击“回收”时直接打开进度窗口
 	          const wtPid = String(project.id || "").trim();
-	          if (wtPid) worktreeRecycleRunningTaskIdByProjectIdRef.current[wtPid] = taskId;
+	          if (wtPid) worktreeRecycleRunningTaskIdByProjectIdRef.current = { ...worktreeRecycleRunningTaskIdByProjectIdRef.current, [wtPid]: taskId };
 
 	          // 关闭“配置弹窗”，切换到“进度弹窗”
 			      setWorktreeRecycleDialog((prev) => ({ ...prev, open: false, running: false, loading: false }));
@@ -14062,7 +14061,8 @@ export default function CodexFlowManagerUI() {
 	          }
 
 	          // 回收任务结束：允许再次回收（无论成功或失败）
-	          try { delete worktreeRecycleRunningTaskIdByProjectIdRef.current[wtPid]; } catch {}
+	          const { [wtPid]: finishedTask, ...runningTasks } = worktreeRecycleRunningTaskIdByProjectIdRef.current;
+	          worktreeRecycleRunningTaskIdByProjectIdRef.current = runningTasks;
 
 	          const res: any = snapshot?.result;
 	          if (!snapshot || !res) {
@@ -14929,10 +14929,10 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 项目行和独立窗口共用同一份失败记录。 */
-  function commitWarning(path: string) {
+  const commitWarning = useCallback((path: string) => {
     const failure = commitNotices.failures.get(path);
     return failure && <AutoCommitWarning count={failure.count} onOpen={() => reportCommit({ type: "show", path, expanded: true })} />;
-  }
+  }, [commitNotices.failures]);
 
   /** 重新确认会话和标签页状态后，从项目列表移除目录。 */
   const removeProjectDirRecord = useCallback(async (target: Project | null) => {
@@ -15269,6 +15269,13 @@ export default function CodexFlowManagerUI() {
 
   // ---------- Renderers ----------
 
+  // 项目按钮使用最近一次提交的启动配置，切换终端时无需因此重建整棵项目树。
+  const projectActions = useRef({ openGitWorkbenchTabForProjectId, handleProjectGitPrimaryAction });
+  useLayoutEffect(() => {
+    projectActions.current = { openGitWorkbenchTabForProjectId, handleProjectGitPrimaryAction };
+  }, [openGitWorkbenchTabForProjectId, handleProjectGitPrimaryAction]);
+  const runningRecycles = worktreeRecycleRunningTaskIdByProjectIdRef.current;
+
   const Sidebar = (
     <div data-capture-group="projects" className="flex h-full min-h-0 min-w-0 flex-col border-r bg-white/50 dark:border-slate-800 dark:bg-slate-900/40">
 	      <div className="flex items-center gap-2 px-3 py-3">
@@ -15446,7 +15453,7 @@ export default function CodexFlowManagerUI() {
           {dirDrag?.draggingId && dirDrag.position === "root-end" && !dirDrag.overId ? (
             <div className="pointer-events-none absolute left-3 right-3 -bottom-1 h-[2px] rounded-full bg-[var(--cf-accent)]/60" />
           ) : null}
-          {(query.trim() ? filtered.map((p) => ({ project: p, depth: 0 as const })) : dirTreeRows).map((row) => {
+          {useMemo(() => (query.trim() ? filtered.map((p) => ({ project: p, depth: 0 as const })) : dirTreeRows).map((row) => {
             const p = row.project;
             const depth = row.depth;
             const tabsInProject = tabsByProject[p.id] || [];
@@ -15514,7 +15521,7 @@ export default function CodexFlowManagerUI() {
                   if (selected && !loadingWsl && isWslSharePath(p.winPath)) void probeGitInfoForProject(p);
                   setSelectedProjectId(p.id);
                   if (isDetachedTabWindow)
-                    openGitWorkbenchTabForProjectId(p.id);
+                    projectActions.current.openGitWorkbenchTabForProjectId(p.id);
                 }}
                 onContextMenu={(e) => {
                   e.preventDefault();
@@ -15669,7 +15676,7 @@ export default function CodexFlowManagerUI() {
                                 : (t("projects:initRepoHint", "单击：创建 Git 仓库") as string),
                               disabled: false,
                               onClick: () => {
-                                void handleProjectGitPrimaryAction({ project: p, ctrlKey: false });
+                                void projectActions.current.handleProjectGitPrimaryAction({ project: p, ctrlKey: false });
                               },
                             }
                           : undefined
@@ -15677,7 +15684,7 @@ export default function CodexFlowManagerUI() {
 		                      deleteDisabledReason={
 		                        isSecondaryWorktree && !!worktreeDeleteInFlightByProjectId[p.id]
 		                          ? "deleting"
-	                          : isSecondaryWorktree && !!String(worktreeRecycleRunningTaskIdByProjectIdRef.current[p.id] || "").trim()
+	                          : isSecondaryWorktree && !!runningRecycles[p.id]
 	                            ? "recycling"
 	                            : undefined
 	                      }
@@ -15700,7 +15707,7 @@ export default function CodexFlowManagerUI() {
                       }
 		                      onBranchClick={(e) => {
 		                        e.stopPropagation();
-	                        void handleProjectGitPrimaryAction({ project: p, ctrlKey: e.ctrlKey });
+	                        void projectActions.current.handleProjectGitPrimaryAction({ project: p, ctrlKey: e.ctrlKey });
 		                      }}
 	                      onBuild={(isRightClick) => void triggerBuildRun(p, "build", isRightClick)}
 	                      onRun={(isRightClick) => void triggerBuildRun(p, "run", isRightClick)}
@@ -15743,7 +15750,15 @@ export default function CodexFlowManagerUI() {
               ) : null}
             </div>
           );
-        })}
+        }), [
+          query, filtered, dirTreeRows, tabsByProject, ptyAlive, pendingByProject, workingByProject,
+          dirTreeStore, hasDirChildren, isDirChild, hiddenProjectIdSet, selectedProjectId, isDetachedTabWindow,
+          gitInfoByProjectId, loadingWslProjects, includeWslHistory, gitRepoInitRunningByProjectId, probeGitInfoForProject,
+          dirDrag, applyDirDrop, onDirDragStart, onDirDragEnd, toggleDirExpanded, getDirNodeLabel,
+          dirLabelDialog, openDirLabelDialog, closeDirLabelDialog, submitDirLabelDialog, openProjectContextMenu,
+          worktreeDeleteInFlightByProjectId, runningRecycles, openWorktreeDeleteDialog, openWorktreeRecycleDialog,
+          triggerBuildRun, commitWarning, t,
+        ])}
         </div>
       </ScrollArea>
       <button className="mx-2 mb-2 flex shrink-0 items-center gap-2 rounded-apple px-3 py-2 text-xs text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)]"
@@ -16062,8 +16077,9 @@ export default function CodexFlowManagerUI() {
                       providerIconSrc,
                       isGitTab,
                     });
+                    // 等浏览器处理完按钮的默认聚焦，再将焦点交给终端。
                     if (shouldActivateTab && activeTabIdRef.current !== tab.id)
-                      setActiveTab(tab.id, { focusMode: "immediate", allowDuringRename: true, delay: 0 });
+                      setActiveTab(tab.id, { focusMode: "defer", allowDuringRename: true, delay: 0 });
                   }}
                   onDoubleClick={(e) => { e.preventDefault(); e.stopPropagation(); startEditTab(tab.id, tab.name); }}
                   onContextMenu={(e) => openTabContextMenu(e, tab.id, "tabs-header")}
@@ -17660,27 +17676,7 @@ export default function CodexFlowManagerUI() {
           onScrollProgressChange={setHistoryDetailScrollProgress}
           scrollToBottomRequest={historyDetailBottomRequest}
           onScrollToBottomRequestHandled={consumeHistoryDetailBottomRequest}
-          onBack={() => {
-            dumpOverlayDiagnostics('onBack.enter');
-            // 返回控制台：先关闭任意可能遗留的全屏遮罩，避免拦截点击/键盘事件
-            try { setHistoryCtxMenu((m) => ({ ...m, show: false })); } catch {}
-            try { setProjectCtxMenu((m) => ({ ...m, show: false })); } catch {}
-            try { setAgentTurnCtxMenu((m) => ({ ...m, show: false, tabId: null })); } catch {}
-            // 释放可能卡死的鼠标捕获：主动派发一次 mouseup/pointerup
-            try { document.dispatchEvent(new MouseEvent('mouseup', { bubbles: true })); } catch {}
-            try { document.dispatchEvent(new PointerEvent('pointerup', { bubbles: true } as any)); } catch {}
-            // 切回控制台视图
-            setCenterMode('console');
-            // 下一帧主动刷新并聚焦活跃终端，修复可能的焦点丢失
-            try {
-              const id = activeTabId;
-              requestAnimationFrame(() => {
-                try { scheduleFocusForTab(id, { immediate: true, allowDuringRename: true }); } catch {}
-                try { (window as any).focus?.(); } catch {}
-                dumpOverlayDiagnostics('onBack.afterFocus');
-              });
-            } catch {}
-          }} onResume={resumeHistory} getResumeShellLabel={resolveResumeShellLabel} />
+          onBack={() => setCenterMode('console')} onResume={resumeHistory} getResumeShellLabel={resolveResumeShellLabel} />
       </div>
     </div>
   );
