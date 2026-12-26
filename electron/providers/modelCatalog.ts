@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { BuiltInAgentProviderId } from "./ids";
 
-export type CodexSpeed = "standard" | "fast" | "ultrafast";
 export type AgentModel = {
   id: string;
   name: string;
@@ -10,7 +9,8 @@ export type AgentModel = {
   efforts: string[];
   defaultEffort?: string;
   variants?: Record<string, string>;
-  speeds?: CodexSpeed[];
+  speeds?: string[];
+  speedNames?: Record<string, string>;
 };
 export type ModelCatalog = {
   models: AgentModel[];
@@ -18,6 +18,7 @@ export type ModelCatalog = {
   version?: string;
   stale?: boolean;
   bundled?: boolean;
+  claudeFast?: boolean;
 };
 export type ModelListRequest = {
   ptyId?: string;
@@ -44,9 +45,34 @@ export function claudeModelId(value: unknown): string | undefined {
 /** 按原生菜单排序，持续工作模式在进阶档位之前，仅展示引擎实际返回的选项。 */
 function levels(raw: unknown): string[] {
   if (!Array.isArray(raw)) return [];
-  const ids = raw.map(v => typeof v === "string" ? v : v?.reasoningEffort ?? v?.effort ?? v?.id);
+  const ids = raw.map(v => typeof v === "string" ? v : v?.reasoningEffort ?? v?.effort ?? v?.value ?? v?.id);
   const extra = ids.filter(id => typeof id === "string" && /^[a-z]{1,20}$/.test(id) && !EFFORT_ORDER.includes(id));
   return [...EFFORT_ORDER.filter(level => ids.includes(level)), ...new Set(extra)];
+}
+
+/** Codex 的服务编号会进入命令和回执，标准档和快速档各自只保留一个名字。 */
+export function codexSpeedId(id: unknown): string | undefined {
+  if (typeof id !== "string" || !/^[a-z][a-z0-9_-]{0,31}$/.test(id)) return;
+  return id === "priority" ? "fast" : id === "default" ? "standard" : id;
+}
+
+/** 按终端的服务档位显示，旧版没有服务字段时才用旧清单，显式空列表同样有效。 */
+function readCodexSpeeds(model: AgentModel, row: any, disabled: string[]) {
+  const tiers = row.serviceTiers ?? row.service_tiers ?? row.additionalSpeedTiers ?? row.additional_speed_tiers;
+  if (!Array.isArray(tiers)) return;
+  const speeds = new Set<string>();
+  for (const tier of tiers) {
+    const id = codexSpeedId(typeof tier === "string" ? tier : tier?.id);
+    if (!id || id === "standard" || speeds.has(id)) continue;
+    if (id !== "flex" && disabled.includes(id === "ultrafast" ? "ultrafast_mode" : "fast_mode")) continue;
+    const name = tier?.name;
+    if (typeof name === "string" && /^[^\x00-\x1f\x7f]{1,64}$/.test(name) && name.trim()) {
+      (model.speedNames ??= {})[id] = name;
+    } else if (id !== "fast" && id !== "ultrafast") continue;
+    speeds.add(id);
+  }
+  if (speeds.delete("fast")) model.speeds = ["fast", ...speeds];
+  else if (speeds.size) model.speeds = [...speeds];
 }
 
 /** 各引擎的模型目录统一为可展示的数据，不向渲染进程传递原始初始化响应。 */
@@ -75,25 +101,26 @@ export function parseCatalog(provider: BuiltInAgentProviderId, raw: any, bundled
       const id = row.modelId ?? row.model ?? row.value ?? row.slug ?? row.id;
       if (typeof id !== "string" || !MODEL_ID.test(id)) continue;
       const name = String(row.displayName || row.display_name || row.name || id).slice(0, 100);
-      const efforts = levels(row.supportedReasoningEfforts ?? row.supportedEffortLevels ?? row._meta?.reasoningEfforts ?? row.supported_reasoning_levels);
-      const level = row.defaultReasoningEffort ?? row._meta?.reasoningEffort ?? row.default_reasoning_level;
+      const meta = row._meta ?? row.meta;
+      const efforts = levels(row.supportedReasoningEfforts ?? row.supportedEffortLevels ?? meta?.reasoningEfforts ?? row.supported_reasoning_levels);
+      if (provider === "grok") {
+        if (meta?.supportsReasoningEffort === false) efforts.length = 0;
+        // Grok 的旧协议只声明可调，原生菜单此时使用四个内置档位。
+        if (meta?.supportsReasoningEffort === true && !efforts.length) efforts.push("low", "medium", "high", "xhigh");
+      }
+      const level = row.defaultReasoningEffort ?? meta?.reasoningEffort ?? row.default_reasoning_level;
       const model: AgentModel = { id, name, efforts, defaultEffort: efforts.includes(level) ? level : undefined };
       // Claude 的会话记录使用完整型号，菜单使用别名。只用实际型号做匹配，不拿它拼命令。
       if (provider === "claude") model.resolvedModel = claudeModelId(row.resolvedModel);
-      if (provider === "codex") {
-        const tiers = row.serviceTiers ?? row.service_tiers ?? row.additionalSpeedTiers;
-        if (Array.isArray(tiers)) {
-          const ids = tiers.map(tier => typeof tier === "string" ? tier : tier?.id);
-          const speeds: CodexSpeed[] = [];
-          if (ids.includes("priority") || ids.includes("fast")) speeds.push("fast");
-          if (ids.includes("ultrafast")) speeds.push("ultrafast");
-          if (speeds.length) model.speeds = speeds;
-        }
-      }
+      if (provider === "codex") readCodexSpeeds(model, row, Array.isArray(raw.disabledFeatures) ? raw.disabledFeatures : []);
       models.set(id, model);
       if (row.isDefault || id === raw?.currentModelId || id === "default" || id === "auto") defaultId = id;
     }
   }
   if (!models.size) throw new Error("empty");
-  return { models: [...models.values()], defaultId, bundled };
+  const catalog: ModelCatalog = { models: [...models.values()], defaultId, bundled };
+  // Claude 的 /fast 属于会话菜单，可能要求换型号或确认用量，交回原生界面处理。
+  if (provider === "claude" && Array.isArray(raw.commands) && raw.commands.some((c: any) => c?.name === "fast" && c.builtin === true))
+    catalog.claudeFast = true;
+  return catalog;
 }

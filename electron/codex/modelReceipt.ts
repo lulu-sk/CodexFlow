@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import path from "node:path";
-import { MODEL_ID } from "../providers/modelCatalog";
+import { codexSpeedId, MODEL_ID } from "../providers/modelCatalog";
 import { readModelTail, type ModelReceiptReader } from "../providers/modelReceipt";
 
 /** 恢复后的 Codex 会写入实际应用的线程设置，比终端局部重绘的旧提示更可靠。 */
@@ -25,7 +25,7 @@ export function createCodexModelReader(command: string, filePath?: string): Mode
       const { model, reasoning_effort: effort, service_tier: tier } = payload.thread_settings ?? {};
       if (!Number.isFinite(at) || at < launched || typeof model !== "string" || !MODEL_ID.test(model)
         || typeof effort !== "string" || !/^[a-z]{1,20}$/.test(effort)) return;
-      const speed = tier === "priority" || tier === "fast" ? "fast" : tier === "ultrafast" ? "ultrafast" : "standard";
+      const speed = tier == null ? "standard" : codexSpeedId(tier);
       return { provider: "codex", model, effort, speed, at };
     }
   };

@@ -276,6 +276,7 @@ it("Grok 切回标签后光标留在页脚，只能提交完整单行框里回�
 it.each([
   ["GPT-6.3 Astra xhigh · demo", "gpt-6.3-astra", "xhigh", "standard"],
   ["GPT-6.3 Astra High Fast │ demo", "gpt-6.3-astra", "high", "fast"],
+  ["GPT-test Ultra high fast · demo", "gpt-test-ultra", "high", "fast"],
   ["GPT-6.3-Astra off · demo", "gpt-6.3-astra", "off", "standard"],
   ["GPT-6.2 Sol low · demo\nGPT-6.3 Astra ultra ultrafast · demo\n  ? for shortcuts", "gpt-6.3-astra", "ultra", "ultrafast"],
 ])("Codex 型号带空格或连字符都按目录编号识别：%s", (screen, id, effort, speed) => {
@@ -286,6 +287,16 @@ it.each(["GPT-6.3 Astra default · demo", "GPT-6.3-Astra default · demo", "GPT-
   "GPT-6.3 Astra", "GPT-6.3 Astra high", "GPT-6.3 Astra highs", "GPT-6.3 Astra is high · demo", "gpt-6.3-astra scores very high · demo"])("Codex 最新型号行还不完整时不向上取旧值：%s", row => {
   expect(readCodexStatus(row)).toBeUndefined();
   expect(readCodexStatus("GPT-6.2 Sol low · demo\n" + row)).toBeUndefined();
+});
+
+it("Codex 自定义速度只按本型号清单匹配，换型号时不带走旧速度", () => {
+  const model = { id: "gpt-one", name: "One", efforts: ["high"], speeds: ["batch"], speedNames: { batch: "Slow Lane" } };
+  expect(readCodexStatus("GPT-one high slow lane · demo", [model])?.speed).toBe("batch");
+  expect(readCodexStatus("GPT-two high slow lane · demo", [model])).toBeUndefined();
+  const before = { id: model.id, effort: "high", speed: "fast" };
+  const receipt = { at: 1, provider: "codex", model: model.id, effort: "low" } as const;
+  expect(readModelStatus("codex", "", [model], before, receipt)?.speed).toBe("fast");
+  expect(readModelStatus("codex", "", [model], before, { ...receipt, model: "gpt-two" })?.speed).toBeUndefined();
 });
 
 it("Codex 后台重绘后光标留在标题下方，只提交重新回显的完整命令", async () => {

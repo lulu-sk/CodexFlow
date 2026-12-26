@@ -9,6 +9,7 @@ export function sessionCommands(provider: BuiltInAgentProviderId) {
     compact: provider === "gemini" ? "/compress" : "/compact",
     mcp: provider === "grok" ? "/mcps" : "/mcp",
     manage: "/skills",
+    ...(provider === "claude" && { fast: "/fast" }),
   };
 }
 
