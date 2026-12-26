@@ -38,7 +38,9 @@ const CODEX_HOOK_MIN_STOP_VERSION = "0.116.0";
 const CODEX_HOOK_MIN_USER_PROMPT_SUBMIT_VERSION = "0.117.0";
 const CODEX_HOOK_MIN_SUBAGENT_STOP_VERSION = "0.133.0";
 const CODEX_LIFECYCLE_HOOK_EVENT_KEYS = { Stop: "stop", SubagentStop: "subagent_stop", UserPromptSubmit: "user_prompt_submit" } as const;
-const CODEX_HOOK_TIMEOUT_SECONDS = 5;
+// 保持同步，确保完成正文先于终端结束信号送达。超时包含 Windows 启动 PowerShell 的时间。
+const CODEX_HOOK_TIMEOUT_SECONDS = 15;
+const CODEX_HOOK_PREVIOUS_TIMEOUT_SECONDS = 5;
 const CODEX_VERSION_PROBE_TIMEOUT_MS = 2500;
 const CODEX_VERSION_CACHE_TTL_MS = 60_000;
 const CODEX_CONFIG_LOCK_WAIT_MS = 5_000;
@@ -272,14 +274,13 @@ const CODEX_HOOK_JS_SCRIPT = [
   "function appendNotifyLine(payload) {",
   "  // 开始事件单独存放，避免共用配置的旧版程序将它误当作完成。",
   "  const notifyPath = path.join(process.env.CODEXFLOW_NOTIFY_DIR || __dirname, payload.notificationKind === 'started' ? '" + CODEX_START_NOTIFY_JSONL_FILENAME + "' : '" + CODEX_NOTIFY_JSONL_FILENAME + "');",
+  "  let stat;",
   "  try {",
-  "    if (fs.existsSync(notifyPath)) {",
-  "      const stat = fs.statSync(notifyPath);",
-  "      if (stat && stat.isFile() && stat.size > maxBytes) fs.writeFileSync(notifyPath, '', 'utf8');",
-  "    }",
+  "    stat = fs.statSync(notifyPath, { throwIfNoEntry: false });",
+  "    if (stat && stat.isFile() && stat.size > maxBytes) fs.writeFileSync(notifyPath, '', 'utf8');",
   "  } catch {}",
   "  try {",
-  "    fs.mkdirSync(path.dirname(notifyPath), { recursive: true });",
+  "    if (!stat) fs.mkdirSync(path.dirname(notifyPath), { recursive: true });",
   "    fs.appendFileSync(notifyPath, JSON.stringify(payload) + '\\n', 'utf8');",
   "  } catch {}",
   "}",
@@ -1626,7 +1627,8 @@ function isManagedHookGroup(group: CodexLifecycleHookGroup, spec: CodexHookComma
   return group.hooks.every(hook => {
     if (!isCodexFlowLifecycleHook(hook, spec)) return false;
     const { type, command, timeout = CODEX_HOOK_TIMEOUT_SECONDS, async: background = false, ...other } = hook;
-    return timeout === CODEX_HOOK_TIMEOUT_SECONDS && background === false && Object.keys(other).length === 0;
+    return (timeout === CODEX_HOOK_TIMEOUT_SECONDS || timeout === CODEX_HOOK_PREVIOUS_TIMEOUT_SECONDS)
+      && background === false && Object.keys(other).length === 0;
   });
 }
 
@@ -1925,7 +1927,8 @@ function appendCodexLifecycleHookBlocks(
     if (!requested.has(eventName)) return true;
     if (!pending.has(eventName) || group.hooks?.length !== 1) return false;
     const handler = group.hooks[0];
-    if (handler?.command !== spec.command || (handler.commandWindows ?? handler.command_windows) !== spec.commandWindows)
+    if (handler?.command !== spec.command || (handler.commandWindows ?? handler.command_windows) !== spec.commandWindows
+      || handler.timeout === CODEX_HOOK_PREVIOUS_TIMEOUT_SECONDS)
       return false;
     if ([configPath, stateSourcePath].some((source) => (stateCounts.get(codexHookStateKey(source, eventKey, groupIndex)) ?? 0) > 1))
       return false;
