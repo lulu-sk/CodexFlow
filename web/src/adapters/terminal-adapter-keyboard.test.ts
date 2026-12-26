@@ -1,5 +1,7 @@
 // @vitest-environment jsdom
 
+import { setFlagsFromString } from "node:v8";
+import { runInNewContext } from "node:vm";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import type { TerminalAdapterAPI } from "./TerminalAdapter";
 import type { Terminal } from "@xterm/xterm";
@@ -108,6 +110,22 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     const buffer = term.buffer.active;
     expect(buffer.getLine(buffer.baseY + buffer.cursorY)?.translateToString(true)).toContain("end");
     expect(outbound).toEqual([]);
+  });
+
+  it("关闭后即使适配器还被引用，终端和它的历史也能被回收", async () => {
+    setFlagsFromString("--expose_gc");
+    const collect = runInNewContext("gc") as () => void;
+    const lines = new WeakRef((term as any)._core.buffers.normal.lines);
+    adapter.dispose();
+    // 用例自己也不再引用终端，只留着适配器。
+    document.body.replaceChildren();
+    vi.restoreAllMocks();
+    term = textarea = undefined!;
+    await vi.waitFor(() => {
+      collect();
+      // 断言失败时会留住比较的对象，所以只比较真假。
+      expect(lines.deref() === undefined).toBe(true);
+    });
   });
 
   it.each([false, true])("Codex 首帧前窗口变矮，宽屏旧画面不混入历史，全屏指令被截断=%s", async (truncated) => {
