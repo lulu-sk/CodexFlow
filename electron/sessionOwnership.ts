@@ -15,10 +15,10 @@ type Item = IndexedTurnItem;
 type Input = { text: string; at: number; through?: number; turnId?: string };
 type Proof = { session: string; file: string; key: string; turnId?: string };
 type Turn = {
-  start: number; end?: number; prompts: Map<string, number>; conflicts: Set<string>;
+  start: number; end?: number; prompts: Map<string, Prompt>; conflicts: Set<string>;
   reading: number; versions: Map<string, { date: number; offset?: number }>; proofs: Map<string, Proof>; confirmed?: string; nativeId?: string; receivedStart?: boolean; last?: Notice; lastAt?: number;
 };
-type Prompt = { key: string; at: number; conflict?: boolean };
+type Prompt = { key: string; at: number; conflict?: boolean; excludedSessions?: Set<string> };
 type Terminal = {
   tray: TrayTask;
   id: string; tab: string; provider: string; paths: string[]; owner?: number; session?: string;
@@ -220,11 +220,14 @@ export class SessionOwnership {
     const { key, at } = prompt;
     if (!turn) t.prepared = prompt;
     else if (turn.prompts.size >= 12) return;
-    else if (!turn.prompts.has(key)) turn.prompts.set(key, at);
+    else if (!turn.prompts.has(key)) turn.prompts.set(key, prompt);
     const from = turn ? Math.min(turn.start, at) : at;
     const earliest = t.provider === "antigravity" ? Math.floor(from / 1000) * 1000 : from;
-    for (const peer of this.live.values()) {
-      if (peer === t || peer.provider !== t.provider || !peer.paths.some(p => t.paths.includes(p))) continue;
+    const peers = [...this.live.values()].filter(peer => peer !== t && peer.provider === t.provider
+      && peer.paths.some(p => t.paths.includes(p)));
+    // 只有排除已确认轮次时才额外检查慢启动的同文提交，十秒过期不代表引擎已放弃它。
+    const hasPrepared = peers.some(peer => peer.prepared?.key === key);
+    for (const peer of peers) {
       // 对方可能在开始回执之前关闭，冲突须随待确认输入保留到开轮。
       const pending = peer.prepared;
       if (pending?.key === key && Math.abs(pending.at - at) <= PREPARE_MS) {
@@ -233,6 +236,12 @@ export class SessionOwnership {
       }
       const other = peer.turn;
       if (other?.prompts.has(key) && (!other.end || other.end >= earliest)) {
+        if (other.confirmed && !hasPrepared) {
+          // 只排除已确认的会话，防止对方关闭后迟到的同文记录被误领。
+          const current = turn?.prompts.get(key) ?? prompt;
+          (current.excludedSessions ??= new Set()).add(other.confirmed);
+          continue;
+        }
         other.conflicts.add(key);
         prompt.conflict = true;
       }
@@ -269,6 +278,8 @@ export class SessionOwnership {
       this.forward(known[0], event);
       return;
     }
+    // 仅当有候选且都排除了该会话时才丢弃，以免漏掉新标签恢复会话时早到的通知。
+    if (session && eligible.length && eligible.every(t => [...t.turn!.prompts.values()].some(prompt => prompt.excludedSessions?.has(session)))) return;
     const target = direct || peers.find(t => !event.envLabel || t.name === event.envLabel);
     // 重复输入的冲突不会随另一方退出、完成而消失。无会话号的回执也不能越过冲突。
     const conflict = eligible.length > 1 || eligible.some(t => t.turn?.conflicts.size);
@@ -394,8 +405,8 @@ export class SessionOwnership {
         for (const [i, t] of candidates.entries()) {
           const turn = turns[i];
           const submitted = turn.prompts.get(key);
-          if (t.turn !== turn || submitted === undefined || turn.conflicts.has(key)
-            || (input.at < submitted && (!input.through || input.through < submitted || date < submitted))
+          if (t.turn !== turn || !submitted || turn.conflicts.has(key) || submitted.excludedSessions?.has(session)
+            || (input.at < submitted.at && (!input.through || input.through < submitted.at || date < submitted.at))
             || input.at > (turn.end || Date.now()) || turn.proofs.size >= 12) continue;
           if (peers.some(peer => peer !== t && peer.session === session)) continue;
           const file = historyFileKey(item.filePath!);
@@ -408,7 +419,8 @@ export class SessionOwnership {
       // 列表查询和索引推送可能同时在读不同文件，最后一批返回才有资格确认唯一性。
       if (--turn.reading || overflow || this.live.get(t.id) !== t || t.turn !== turn || turn.confirmed || turn.proofs.size !== 1) continue;
       const proof = [...turn.proofs.values()][0];
-      if (!turn.prompts.has(proof.key) || turn.conflicts.has(proof.key)) continue;
+      const prompt = turn.prompts.get(proof.key);
+      if (!prompt || turn.conflicts.has(proof.key) || prompt.excludedSessions?.has(proof.session)) continue;
       if (turn.nativeId && proof.turnId && turn.nativeId !== proof.turnId) continue;
       const events = this.pending.filter(p => p.candidates.get(t) === turn && p.event.threadId === proof.session && p.expires >= Date.now());
       const notices = events.map(p => p.event);

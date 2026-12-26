@@ -97,6 +97,94 @@ for (const provider of ["codex", "claude", "gemini", "grok", "antigravity"]) {
   });
 }
 
+it("Codex 四个标签依次提交同文，前面的任务仍在运行也能各自绑定历史", async () => {
+  const send = vi.fn();
+  const ledger = new SessionOwnership(send);
+  const cwd = "/workspace/sample";
+  const now = Date.now() - 60_000;
+  const prompt = "请对比这两份方案";
+  for (let i = 0; i < 4; i++) {
+    const at = now + i * 12_000;
+    const tabId = "tab-" + i, threadId = "session-" + i, turnId = "turn-" + i;
+    ledger.open(tabId, tabId, "codex", [cwd], 1);
+    ledger.action(1, tabId, "prepare", at, prompt);
+    ledger.action(1, tabId, "start", at + 10);
+    ledger.notify({ tabId, threadId, turnId, cwd, notificationKind: "started", timestamp: new Date(at + 20).toISOString() });
+    await ledger.observe([{ providerId: "codex", resumeId: threadId, dirKey: cwd, filePath: "/history/" + threadId, date: at + 40 }],
+      async () => ({ at: at + 30, text: prompt, turnId }));
+  }
+  expect(send.mock.calls.filter(([, message]) => message.binding).map(([, message]) => [message.tabId, message.binding]))
+    .toEqual([["tab-0", "session-0"], ["tab-1", "session-1"], ["tab-2", "session-2"], ["tab-3", "session-3"]]);
+});
+
+it.each([false, true])("Codex 已确认的轮次追加输入后，新标签首发同文仍能绑定自己的历史，原标签关闭=%s", async close => {
+  const { ledger, send, row, now } = fixture("codex");
+  const first = { ...row, resumeId: "first", filePath: "/history/first" };
+  ledger.action(1, "one", "start", now, "任务一");
+  await ledger.observe([first], async () => ({ at: now + 20, text: "任务一" }));
+  expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ binding: "first" }));
+  expect(ledger.action(1, "one", "append", now, "继续")).toBe(true);
+
+  const at = Date.now();
+  ledger.action(2, "two", "prepare", at, "继续");
+  if (close) ledger.close("one");
+  ledger.action(2, "two", "start", at);
+  await ledger.observe([{ ...first, date: at }], async () => ({ at, text: "继续" }));
+  expect(send).toHaveBeenCalledTimes(1);
+  await ledger.observe([{ ...row, date: at }], async () => ({ at, text: "继续" }));
+  expect(send).toHaveBeenLastCalledWith(2, expect.objectContaining({ binding: "new" }));
+});
+
+it("Codex 已有同文轮次确认时，新标签不能认领等待超过十秒才启动的第三个标签的历史", async () => {
+  const { ledger, send, row, read, now } = fixture("codex");
+  ledger.action(1, "one", "start", now - 12_000, "second");
+  await ledger.observe([{ ...row, resumeId: "first", filePath: "/history/first", date: now - 11_900 }],
+    async () => ({ at: now - 11_900, text: "second" }));
+  expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ binding: "first" }));
+  ledger.open("three", "c", "codex", [row.dirKey], 3);
+  ledger.action(3, "three", "prepare", now - 11_000, "second");
+  ledger.action(2, "two", "prepare", now, "second");
+  ledger.action(2, "two", "start", now + 10);
+  ledger.action(3, "three", "start", now + 15);
+  await ledger.observe([{ ...row, resumeId: "slow", filePath: "/history/slow" }], read);
+  expect(read).toHaveBeenCalledOnce();
+  expect(send).toHaveBeenCalledTimes(1);
+});
+
+it("Claude 原标签关闭后，无标签号的迟到完成不能投给同文标签或阻止它绑定追加输入", async () => {
+  const { ledger, send, row, read, event, now } = fixture("claude");
+  ledger.action(1, "one", "start", now, "second");
+  await ledger.observe([row], read);
+  ledger.action(2, "two", "start", now + 100, "second");
+  ledger.action(2, "two", "append", now + 100, "继续");
+  ledger.close("one");
+  const at = Date.now();
+  ledger.notify({ ...event, tabId: "", turnId: undefined, timestamp: new Date(at).toISOString(), preview: "迟到的回复" });
+  await ledger.observe([{ ...row, resumeId: "other", filePath: "/history/other", date: at }], async () => ({ at, text: "继续" }));
+  expect(send.mock.calls.map(([owner, message]) => [owner, message.binding ?? message.preview]))
+    .toEqual([[1, "new"], [2, "other"]]);
+});
+
+it("Claude 新标签恢复已关闭的会话，确认归属后仍能收到同文标签排除的开始和完成通知", async () => {
+  const { ledger, send, row, read, event, now } = fixture("claude");
+  ledger.action(1, "one", "start", now, "second");
+  await ledger.observe([row], read);
+  expect(send).toHaveBeenCalledWith(1, expect.objectContaining({ binding: "new" }));
+  ledger.action(2, "two", "start", now + 100, "second");
+  ledger.close("one");
+  send.mockClear();
+
+  ledger.open("four", "d", "claude", [row.dirKey], 4);
+  ledger.action(4, "four", "start", now + 150, "恢复后继续");
+  const resumed = { ...event, tabId: "d", turnId: "resumed" };
+  ledger.notify({ ...resumed, timestamp: new Date(now + 200).toISOString(), notificationKind: "started", eventId: "started" });
+  ledger.notify({ ...resumed, timestamp: new Date(now + 250).toISOString(), preview: "回复", eventId: "done" });
+  expect(send).not.toHaveBeenCalled();
+  await ledger.observe([{ ...row, date: now + 300 }], async () => ({ at: now + 180, text: "恢复后继续", turnId: resumed.turnId }));
+  expect(send.mock.calls.map(([owner, message]) => [owner, message.tabId, message.binding || message.eventId]))
+    .toEqual([[4, "d", "new"], [4, "d", "started"], [4, "d", "done"]]);
+});
+
 it("恢复计时与交接中的通知，拒绝旧窗口完成和旧查询", async () => {
   const { ledger, send, event, row, read, now } = fixture();
   ledger.action(2, "two", "start", now, "first");
