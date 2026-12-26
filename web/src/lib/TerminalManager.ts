@@ -2523,7 +2523,7 @@ export default class TerminalManager {
       return true;
     };
     // 确认期间用户可能接手，引擎也可能弹出审批，返回后要再核对一次才能写入或回车。
-    const confirm = async () => {
+    const checkAuthorization = async () => {
       if (!options?.authorized) return;
       if (!await options.authorized()) throw new TerminalPasteError("terminal-changed");
       check();
@@ -2617,14 +2617,14 @@ export default class TerminalManager {
                   return this.holdInput(ptyId, options);
                 },
                 accept: async () => {
-                  await confirm();
+                  await checkAuthorization();
                   current();
                   touched = true;
                 },
                 write: key => this.hostPty.write(ptyId, key), subscribe: cb => this.hostPty.onData(ptyId, cb) }, planned,
                 shortcut === "ctrlX" ? "\x18" : "\x07");
               if (match !== "paste") {
-                await confirm();
+                await checkAuthorization();
                 current();
                 this.logSendDiagnostic(traceId, "draft=" + (planned === raw ? match : "formatted"));
                 return finish(true);
@@ -2642,7 +2642,7 @@ export default class TerminalManager {
           }
         }
       }
-      if (options?.authorized) await confirm();
+      if (options?.authorized) await checkAuthorization();
       if (options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider)) requirePrompt(provider);
       if (windows && provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(raw))
         throw new TerminalPasteError("agy-paste");
@@ -2680,7 +2680,7 @@ export default class TerminalManager {
         if (adapter?.paste) await this.waitForOutboundPaste(ptyId, adapter, text);
         else this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
       }
-      await confirm();
+      await checkAuthorization();
       return finish();
     } catch (error) {
       if (error instanceof TerminalPasteError) error.unsent = !touched;
