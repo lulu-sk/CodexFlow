@@ -2,14 +2,14 @@
 import { open } from "node:fs/promises";
 import { stripVTControlCharacters } from "node:util";
 import type { BuiltInAgentProviderId } from "./ids";
-import type { CodexSpeed } from "./modelCatalog";
+import { codexSpeedId } from "./modelCatalog";
 
 export type ModelReceipt = {
   at: number;
   provider?: BuiltInAgentProviderId;
   model?: string;
   effort?: string;
-  speed?: CodexSpeed;
+  speed?: string;
   followsDefault?: boolean;
   resumedModel?: string;
 };
@@ -35,8 +35,8 @@ export async function readModelTail(filePath: string, limit = 16 * 1024, cursor?
 export function parseModelOutput(provider: BuiltInAgentProviderId, output: string, at: number): ModelReceipt | undefined {
   const text = stripVTControlCharacters(output.replace(/\x1b\[[\d;]*[CGHf]/g, " ")).replace(/[ \t]+/g, " ");
   if (provider === "codex") {
-    const match = /• Model changed to ([\w.:/+-]+) ([a-z]+)(?: (standard|fast|ultrafast))? for this session only\b/.exec(text.slice(text.lastIndexOf("• Model changed to ")));
-    if (match) return { provider, at, model: match[1], effort: match[2], speed: match[3] as CodexSpeed | undefined };
+    const match = /• Model changed to ([\w.:/+-]+) ([a-z]+)(?: ([\w-]+))? for this session only\b/.exec(text.slice(text.lastIndexOf("• Model changed to ")));
+    if (match) return { provider, at, model: match[1], effort: match[2], speed: codexSpeedId(match[3]) };
   } else if (provider === "gemini") {
     const match = /ℹ Model set to ([\w.:/+-]{1,128})(?=\s)/.exec(text.slice(text.lastIndexOf("ℹ Model set to ")));
     if (match) return { provider, at, model: match[1] };

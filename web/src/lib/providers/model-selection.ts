@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { EFFORT_ORDER, MODEL_ID as validId, type AgentModel, type CodexSpeed } from "../../../../electron/providers/modelCatalog";
+import { EFFORT_ORDER, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
 import type { BuiltInAgentProviderId } from "./ids";
 import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
 
 export type ModelChoice = { id: string; effort?: string };
-export type ModelStatus = ModelChoice & { speed?: CodexSpeed; displayName?: string; inferred?: boolean };
+export type ModelStatus = ModelChoice & { speed?: string; displayName?: string; inferred?: boolean };
 
 /** 只对内置直接启动命令追加参数，保留自定义脚本及已有的模型选项。 */
 export function canChooseModel(provider: string, command: string): boolean {
@@ -69,19 +69,25 @@ export function modelCommand(provider: BuiltInAgentProviderId, choice: ModelChoi
 }
 
 /** 只读 Codex 尾部的模型行，忽略命令回显和历史消息。 */
-export function readCodexStatus(screen: string): ModelStatus | undefined {
+export function readCodexStatus(screen: string, models?: AgentModel[]): ModelStatus | undefined {
   // 先认最新的型号行再校验。它还是 default 或没有档位时继续等，不能向上取旧值。
   const row = screen.trimEnd().split("\n").slice(-5).reverse().find(line => /^[ \t]*gpt-[\w.-]+(?:\s|$)/i.test(line));
   const end = row?.search(/[ \t][·│]/) ?? -1;
   if (!row || end < 0) return;
   const words = row.slice(0, end).trim().split(/[ \t]+/);
-  const tier = words.at(-1)!.toLowerCase();
-  const speed = tier === "fast" || tier === "ultrafast" ? tier : "standard";
-  if (speed !== "standard") words.pop();
-  const effort = words.pop()?.toLowerCase();
+  let index = words.length - 1;
+  while (index > 0 && !EFFORT_ORDER.includes(words[index].toLowerCase())) index--;
   // 新版把型号里的连字符显示成空格，后续各段以大写或数字开头，据此排除正文。
-  if (!effort || !EFFORT_ORDER.includes(effort) || !words.length || words.slice(1).some(word => !/^[A-Z\d][\w.-]*$/.test(word))) return;
-  return { id: words.join("-").toLowerCase(), effort, speed };
+  if (index < 1 || words.slice(1, index).some(word => !/^[A-Z\d][\w.-]*$/.test(word))) return;
+  const id = words.slice(0, index).join("-").toLowerCase();
+  const effort = words[index].toLowerCase();
+  const label = words.slice(index + 1).join(" ").toLowerCase();
+  if (!label) return { id, effort, speed: "standard" };
+  // 页脚显示服务名称，回执使用编号。未加载清单的输入框检查仍只接受已知的速度。
+  const model = models?.find(m => m.id === id);
+  const speed = model?.speeds?.find(key => model.speedNames?.[key]?.toLowerCase() === label)
+    ?? (label === "fast" || label === "ultrafast" ? label : undefined);
+  if (speed) return { id, effort, speed };
 }
 
 /** 企业目录把档位写在固定型号名里，只有带变体的目录才能把档位单独切换。 */
@@ -98,15 +104,17 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
   if (receipt?.provider) {
     if (provider !== receipt.provider) return;
     const { model: id, effort, speed } = receipt;
-    if (provider === "codex" && id && validId.test(id) && effort)
-      return { id: id.toLowerCase(), effort, speed: speed ?? previous?.speed };
+    if (provider === "codex" && id && validId.test(id) && effort) {
+      const model = id.toLowerCase();
+      return { id: model, effort, speed: speed ?? (previous?.id === model ? previous.speed : undefined) };
+    }
     if (provider === "antigravity" && id) return agyChoice(models, id, effort);
     const matches = models.filter(m => id ? m.id === id || m.name === id || m.targetId === id
       : provider === "antigravity" && effort && Object.values(m.variants ?? {}).includes(previous?.id ?? ""));
     if (matches.length !== 1 || (effort && !matches[0].efforts.includes(effort))) return;
     return chooseModel(matches[0], effort);
   }
-  if (provider === "codex") return readCodexStatus(screen);
+  if (provider === "codex") return readCodexStatus(screen, models);
   const lines = screen.trimEnd().split("\n");
   const tail = lines.slice(-6).join("\n");
   if (provider === "claude") {

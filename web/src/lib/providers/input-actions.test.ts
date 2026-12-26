@@ -162,6 +162,7 @@ it.each(cases)("%s 仅投递当前引擎支持的会话命令，完整回显后�
   vi.useFakeTimers();
   try {
     const commands = [status, compact, provider === "grok" ? "/mcps" : "/mcp", "/skills"];
+    if (provider === "claude") commands.push("/fast");
     expect(Object.values(sessionCommands(provider))).toEqual(["/plan", ...commands]);
     const keys: string[] = [];
     /** 模拟引擎只回显本次输入的命令。 */
@@ -176,7 +177,8 @@ it.each(cases)("%s 仅投递当前引擎支持的会话命令，完整回显后�
       expect(keys).toEqual([command, "\r"]);
     }
     keys.length = 0;
-    for (const command of ["/unknown", "/plan", "/plan\r", "/skills reload", provider === "grok" ? "/mcp" : "/mcps"]) {
+    for (const command of ["/unknown", "/plan", "/plan\r", "/skills reload", provider === "grok" ? "/mcp" : "/mcps",
+      provider === "claude" ? "/fast on" : "/fast", "/model --speed=fast\nexit"]) {
       expect(await sendNativeModelCommand(provider, command, () => screen(placeholder), key => keys.push(key))).toBe(false);
     }
     expect(keys).toEqual([]);

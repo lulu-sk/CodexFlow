@@ -20,6 +20,40 @@ describe("模型目录", () => {
     const row = { slug: "test", visibility: "list", service_tiers: [{ id: "priority" }] };
     expect(parseCatalog("codex", { models: [row] }, true).models[0].speeds).toEqual(["fast"]);
   });
+  it("Codex 按原生服务档和独立开关显示，保留旧字段兼容，不改原清单", () => {
+    const tiers = [{ id: "priority", name: "Fast" }, { id: "ultrafast", name: "Ultrafast" },
+      { id: "batch", name: "Slow" }, { id: "default", name: "Standard" }, { id: "bad\nexit", name: "Fast" }];
+    const row = { model: "one", serviceTiers: tiers, defaultServiceTier: "priority", isDefault: true };
+    const original = structuredClone(row);
+    const data = [row, { model: "two", serviceTiers: [], additionalSpeedTiers: ["fast"] },
+      { model: "three", additionalSpeedTiers: ["fast"] }];
+    const catalog = parseCatalog("codex", { data, disabledFeatures: ["ultrafast_mode"] });
+    expect(catalog.models.map(m => m.speeds)).toEqual([["fast", "batch"], undefined, ["fast"]]);
+    expect(catalog.models[0].speedNames?.batch).toBe("Slow");
+    expect(parseCatalog("codex", { data, disabledFeatures: ["fast_mode"] }).models[0].speeds).toEqual(["ultrafast"]);
+    expect(catalog.defaultId).toBe("one");
+    expect(row).toEqual(original);
+    const legacy = { slug: "old", visibility: "list", additional_speed_tiers: ["fast", "fast"] };
+    expect(parseCatalog("codex", { models: [legacy] }, true).models[0].speeds).toEqual(["fast"]);
+  });
+  it("Claude 只认引擎列出的内置 /fast，不能把同名技能或其他引擎当成速度开关", () => {
+    const models = [{ value: "demo", supportsFastMode: true }];
+    const commands = [{ name: "fast", builtin: true }];
+    expect(parseCatalog("claude", { models, commands }).claudeFast).toBe(true);
+    expect(parseCatalog("claude", { models, commands: [{ name: "fast", builtin: false }] }).claudeFast).toBeUndefined();
+    expect(parseCatalog("claude", { models }).claudeFast).toBeUndefined();
+    expect(parseCatalog("gemini", models).models[0].speeds).toBeUndefined();
+  });
+  it("Grok 使用档位实际值，尊重禁用标志和旧版原生菜单", () => {
+    const reasoningEfforts = [{ id: "balanced", value: "medium" }, { value: "high" }];
+    const { models } = parseCatalog("grok", { availableModels: [
+      { modelId: "one", meta: { reasoningEfforts, reasoningEffort: "medium", supportsReasoningEffort: true } },
+      { modelId: "two", _meta: { reasoningEfforts, supportsReasoningEffort: false } },
+      { modelId: "three", _meta: { supportsReasoningEffort: true } },
+    ] });
+    expect(models.map(m => m.efforts)).toEqual([["medium", "high"], [], ["low", "medium", "high", "xhigh"]]);
+    expect(models[0].defaultEffort).toBe("medium");
+  });
   it("过滤隐藏、危险选项，保留默认值", () => {
     const catalog = parseCatalog("codex", { data: [
       { model: "hidden", hidden: true }, { model: "unsafe\nexit" },

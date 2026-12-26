@@ -2,10 +2,9 @@
 import React, { useId, useRef } from "react";
 import { Check } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { CodexSpeed } from "../../../electron/providers/modelCatalog";
 
 /** 标准速度用空心入口，加速后分别显示单闪电和双闪电。 */
-export function SpeedIcon({ speed }: { speed: CodexSpeed }) {
+export function SpeedIcon({ speed = "standard" }: { speed?: string }) {
   const double = speed === "ultrafast";
   return <svg width="15" height="14" viewBox="0 0 22 20" aria-hidden="true"
     stroke="currentColor" strokeLinejoin="round" strokeLinecap="round" fill="none">
@@ -16,15 +15,16 @@ export function SpeedIcon({ speed }: { speed: CodexSpeed }) {
 }
 
 /** 原生子浮层保留外层滑杆的位置，按当前模型的目录列出可选速度。 */
-export function SpeedPicker({ speed, speeds, disabled, onSelect }: {
-  speed: CodexSpeed; speeds: CodexSpeed[]; disabled: boolean; onSelect: (value: CodexSpeed) => void;
+export function SpeedPicker({ speed, speeds, names, disabled, onSelect }: {
+  speed?: string; speeds: string[]; names?: Record<string, string>; disabled: boolean; onSelect: (value: string) => void;
 }) {
   const { t } = useTranslation("terminal");
   const id = useId();
   const menu = useRef<HTMLDivElement>(null);
-  const names = { standard: "Standard", fast: "Fast", ultrafast: "Ultrafast" };
-  const title = t("modelPicker.speed") + " · " + names[speed];
-  const options: CodexSpeed[] = ["standard", ...speeds];
+  /** 终端未确认速度时不预选默认档。 */
+  const label = (value: string) => names?.[value] ?? value[0].toUpperCase() + value.slice(1);
+  const title = t("modelPicker.speed") + (speed ? " · " + label(speed) : "");
+  const options = ["standard", ...speeds];
   return <>
     <button type="button" className="cf-speed-trigger" data-speed={speed} disabled={disabled} title={title}
       aria-label={title} {...{ popovertarget: id }} onClick={event => {
@@ -42,7 +42,7 @@ export function SpeedPicker({ speed, speeds, disabled, onSelect }: {
           menu.current?.hidePopover();
           if (speed !== value) onSelect(value);
         }}>
-        <span>{names[value]}<small>{t(`modelPicker.speedHint.${value}`)}</small></span>
+        <span>{label(value)}{["standard", "fast", "ultrafast"].includes(value) && <small>{t(`modelPicker.speedHint.${value}`)}</small>}</span>
         {speed === value && <Check size={15}/>}
       </button>)}
     </div>

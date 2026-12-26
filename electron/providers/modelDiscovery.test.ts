@@ -52,6 +52,45 @@ it.each(process.platform === "win32" ? ["exe", "cmd"] : ["exe"])("Agy %s 自定�
   }
 });
 
+it.each(["early", "late", "unsupported", "silent"])("Codex 同一后台进程并行核对速度开关，分页和缓存不丢失 %s", async timing => {
+  const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "model-discovery-"));
+  const runtime = { cwd, env: { Path: cwd }, providerId: "codex" as const, terminal: "pwsh", projectId: "test" };
+  const requests: string[] = [];
+  spawn.mockClear();
+  spawn.mockImplementation((_: string, args: string[]) => {
+    const child = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(), exitCode: 0,
+    });
+    child.stdin.on("data", chunk => requests.push(JSON.parse(chunk.toString()).method));
+    setImmediate(() => {
+      if (!args.includes("app-server")) return child.emit("close", 0);
+      const settings = { id: 3, result: { data: [{ name: "fast_mode", enabled: false }] } };
+      const serviceTiers = [{ id: "priority" }, { id: "ultrafast" }];
+      const messages: object[] = [{ id: 1, result: {} }];
+      if (timing === "early") messages.push(settings);
+      if (timing === "unsupported") messages.push({ id: 3, error: { code: -32601 } });
+      messages.push({ id: 2, result: { data: [{ model: "one", serviceTiers }], nextCursor: "next" } },
+        { id: 2, result: { data: [{ model: "two", serviceTiers }] } });
+      if (timing === "late") messages.push(settings);
+      for (const message of messages) child.stdout.write(JSON.stringify(message) + "\n");
+    });
+    return child;
+  });
+  try {
+    await fs.writeFile(path.join(cwd, "codex.exe"), "");
+    const [first, second] = await Promise.all([listModels(runtime), listModels(runtime)]);
+    const speeds = timing === "late" || timing === "early" ? ["ultrafast"] : ["fast", "ultrafast"];
+    expect(first).toMatchObject({ ok: true, catalog: { models: [{ id: "one", speeds }, { id: "two", speeds }] } });
+    expect(second).toEqual(first);
+    expect(await listModels(runtime)).toEqual(first);
+    expect(requests).toEqual(["initialize", "initialized", "experimentalFeature/list", "model/list", "model/list"]);
+    expect(spawn).toHaveBeenCalledTimes(2);
+  } finally {
+    clearModelCatalogs();
+    await fs.rm(cwd, { recursive: true, force: true });
+  }
+});
+
 it("同一项目的原生终端与兼容终端按各自清单查询，刷新失败不混用其他目录", async () => {
   const cwd = await fs.mkdtemp(path.join(os.tmpdir(), "model-discovery-"));
   const runtime = { cwd, env: { Path: cwd, CODEX_HOME: cwd }, providerId: "codex" as const, terminal: "pwsh", projectId: "test" };

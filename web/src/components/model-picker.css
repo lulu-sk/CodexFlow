@@ -95,7 +95,7 @@
 .cf-model-header:has(.cf-speed-trigger) { grid-template-columns: 50px minmax(0, 1fr) 50px; }
 .cf-model-header > button:last-child:not(.cf-model-name) { justify-self: end; }
 .cf-model-actions, .cf-speed-badge { display: flex; }
-.cf-model-header .cf-speed-trigger:not([data-speed=standard]) { color: #368cff; }
+.cf-speed-trigger[data-speed]:not([data-speed=standard]) { color: #368cff; }
 .cf-model-panel.cf-speed-menu {
   width: min(224px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);

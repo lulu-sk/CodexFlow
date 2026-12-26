@@ -2,7 +2,7 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Bookmark, BookmarkCheck, Check, ChevronRight, LocateFixed, RefreshCw, SlidersHorizontal, Undo2 } from "lucide-react";
 import { useTranslation } from "react-i18next";
-import type { AgentModel, CodexSpeed, ModelCatalog, ModelListRequest } from "../../../electron/providers/modelCatalog";
+import type { AgentModel, ModelCatalog, ModelListRequest } from "../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../electron/providers/modelReceipt";
 import { canRestoreModel, chooseModel, modelCommand, modelPreferenceKey, readModelStatus, readModelChoice, type ModelStatus, type ModelChoice } from "@/lib/providers/model-selection";
 import { useLatestRequest } from "@/lib/use-latest-request";
@@ -22,7 +22,7 @@ export type ModelSession = {
     sent: Promise<boolean>;
     effortOnly: boolean;
     deferred: boolean;
-    nextSpeed?: CodexSpeed;
+    nextSpeed?: string;
     adjustedModel?: ModelStatus;
   };
 };
@@ -261,13 +261,16 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     popup.style.maxHeight = Math.max(80, rect.top - 15) + "px";
     setPreview(undefined);
     if (pending || queued || !catalog) return;
-    // 慢启动或等待信任确认可能超过探测窗口。打开时仅补缺失的同模型档位。
+    // 慢启动或等待信任确认可能超过探测窗口，手动切换速度也不会写进项目书签。
     const missing = !current || (!current.effort && !!active?.efforts.length);
     // Grok 的画面要稳定后才能采用，重新走一轮启动探测。
     if (missing && providerId === "grok") setProbe(n => n + 1);
-    const status = missing && providerId !== "grok" ? readStatus(models, current) : undefined;
-    const value = !current ? status : status?.id === current.id && status.effort ? { ...current, effort: status.effort } : current;
-    if (value && value !== current) setCurrent(value);
+    const status = (missing || speeds?.length) && providerId !== "grok" ? readStatus(models, current) : undefined;
+    if (!current && status) setCurrent(status);
+    else if (current && status?.id === current.id && status.effort && !current.effort)
+      setCurrent({ ...current, effort: status.effort, speed: status.speed ?? current.speed });
+    else if (current && status?.speed && sameChoice(status, current) && status.speed !== current.speed)
+      setCurrent({ ...current, speed: status.speed });
     showList(false);
     setSaved(readModelChoice(key));
     setMessage("");
@@ -292,7 +295,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   }
 
   /** 忙时只记录目标，提交后把同一次写入交给原终端的回执检查。 */
-  function apply(next: ModelChoice, effortOnly: boolean, nextSpeed?: CodexSpeed) {
+  function apply(next: ModelChoice, effortOnly: boolean, nextSpeed?: string) {
     if (locked || (nextSpeed && (providerId !== "codex" || (nextSpeed !== "standard" && !speeds?.includes(nextSpeed))))) return;
     if (busy) {
       if (nextSpeed) return;
@@ -418,6 +421,19 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     </button>
   );
 
+  // 清单决定入口，回执只决定勾选。书签、固定推理档和只改强度的回执都可能没有速度。
+  const speedLocked = locked || busy || !!queued;
+  const speedButton = providerId === "codex" && current && speeds?.length
+    ? <SpeedPicker speed={speed} speeds={speeds} names={active?.speedNames} disabled={speedLocked}
+        onSelect={value => void apply(current, false, value)}/>
+    : providerId === "claude" && catalog?.claudeFast
+      ? <button type="button" className="cf-speed-trigger" disabled={speedLocked} title={t("modelPicker.speed") + " · /fast"}
+          aria-label={t("modelPicker.speed") + " · /fast"} onClick={async () => {
+            if (await submit("/fast")) panel.current?.hidePopover();
+            else setMessage(t("modelPicker.blocked"));
+          }}><SpeedIcon/></button>
+      : null;
+
   return <>
     <button type="button" ref={trigger} {...{ popovertarget: panelId }} className="cf-model-trigger" aria-haspopup="dialog"
       title={deferredHint || title} aria-label={current || queued ? undefined : title} onClick={prepareOpen}>
@@ -435,6 +451,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       {list || !model || !levels.length ? <div className="cf-model-list">
         <div className="cf-model-heading">
           <strong>{title}</strong>
+          {speedButton}
           {saved ? <button type="button" title={t("modelPicker.reset")} aria-label={t("modelPicker.reset")} onClick={() => save()}><BookmarkCheck size={15}/></button>
             : choice && !levels.length && <button type="button" title={bookmark} aria-label={bookmark} onClick={() => save(choice)}><Bookmark size={15}/></button>}
           {restoreButton}
@@ -456,8 +473,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       </div> : <div className="cf-model-controls" data-motion={appearance.motion} data-level={effort}>
         <div className="cf-model-header">
           <div className="cf-model-actions">
-            {speed && speeds?.length && current ? <SpeedPicker speed={speed} speeds={speeds} disabled={locked || busy || !!queued}
-              onSelect={value => void apply(current, false, value)}/> : null}
+            {speedButton}
             <button type="button" title={bookmark} aria-label={bookmark} aria-pressed={pinned} disabled={locked} onClick={() => save(pinned ? undefined : choice)}>
               <Bookmark size={15} fill={pinned ? "currentColor" : "none"}/>
             </button>

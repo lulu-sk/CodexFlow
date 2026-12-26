@@ -5,6 +5,8 @@ it("Codex 回执支持光标右移分隔、真实档位和速度，不依赖页�
   const message = "• \x1b[22mModel\x1b[1Cchanged\x1b[1Cto\x1b[1Cgpt-a\x1b[1Cultra fast for this session only";
   expect(parseModelOutput("codex", message + "\x1b[31;3HAsk anything", 2)).toEqual({ provider: "codex", at: 2, model: "gpt-a", effort: "ultra", speed: "fast" });
   expect(parseModelOutput("codex", message.slice(0, -3), 2)).toBeUndefined();
+  expect(parseModelOutput("codex", "• Model changed to gpt-a high batch for this session only", 3)?.speed).toBe("batch");
+  expect(parseModelOutput("codex", "• Model changed to gpt-a high for this session only", 3)?.speed).toBeUndefined();
   expect(parseModelOutput("codex", message + "\r\n• Model changed to gpt-b high for this session only", 3)?.model).toBe("gpt-b");
 });
 

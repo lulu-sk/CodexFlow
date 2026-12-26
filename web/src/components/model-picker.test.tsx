@@ -840,6 +840,72 @@ it("Grok 启动中主动切换不会被后续探测改写，对不上的摘要�
   } finally { await p.stop(); }
 });
 
+it("Codex 书签和切档回执都没有速度时仍按当前型号展示闪电，打开时核对页脚", async () => {
+  const id = "gpt-6.3-astra";
+  const models = [{ id, name: "GPT-6.3 Astra", efforts: ["high", "xhigh"], speeds: ["fast"] }];
+  const p = startPicker("codex", models, { initial: { id, effort: "xhigh" } });
+  try {
+    await p.render("one");
+    await p.advance(500);
+    expect(p.el.querySelector(".cf-speed-trigger")).not.toBeNull();
+    expect(p.el.querySelector(".cf-speed-menu [aria-pressed=true]")).toBeNull();
+    expect(p.el.querySelector(".cf-speed-badge")).toBeNull();
+    expect(p.screen).not.toHaveBeenCalled();
+    p.el.querySelector(".cf-model-panel")!.matches = () => true;
+    await act(async () => {
+      const input = p.el.querySelector("input")!;
+      input.valueAsNumber = 0;
+      input.dispatchEvent(new Event("input", { bubbles: true }));
+    });
+    await p.advance(400);
+    p.receipt(id, "high");
+    await p.advance(500);
+    expect(p.sessions.get("one")?.current?.effort).toBe("high");
+    expect(p.el.querySelector(".cf-speed-trigger")).not.toBeNull();
+    p.screen.mockReturnValue("GPT-6.3 Astra high · Context 100% left · Standard");
+    await p.click(".cf-model-trigger", false);
+    expect(p.el.querySelector(".cf-speed-menu [aria-pressed=true]")?.getAttribute("data-speed")).toBe("standard");
+    p.screen.mockReturnValue("GPT-6.3 Astra high fast · demo");
+    await p.click(".cf-model-trigger", false);
+    expect(p.el.querySelector(".cf-speed-badge")?.getAttribute("aria-label")).toBe("fast");
+    expect(p.listModels).toHaveBeenCalledOnce();
+    expect(p.send).toHaveBeenCalledOnce();
+  } finally { await p.stop(); }
+});
+
+it("Codex 固定推理档位也可以选择速度，不借用其他模型的选项", async () => {
+  const p = startPicker("codex", [
+    { id: "gpt-one", name: "One", efforts: [], speeds: ["fast", "batch"], speedNames: { batch: "Slow Lane" } },
+    { id: "gpt-two", name: "Two", efforts: ["high"], speeds: ["ultrafast"] },
+  ], { initial: { id: "gpt-one" } });
+  try {
+    await p.render("one");
+    await p.advance(500);
+    const menu = p.el.querySelector<HTMLElement>(".cf-speed-menu")!;
+    expect(Array.from(menu.querySelectorAll("button"), b => b.dataset.speed)).toEqual(["standard", "fast", "batch"]);
+    expect(menu.textContent).toContain("Slow Lane");
+    menu.hidePopover = vi.fn();
+    await p.click('[data-speed="batch"]');
+    expect(p.send.mock.calls).toEqual([["/model --speed=batch"]]);
+  } finally { await p.stop(); }
+});
+
+it("Claude 只打开原生快速模式菜单，交给用户确认，不自动开关或改模型", async () => {
+  const p = startPicker("claude", [{ id: "demo", name: "Demo", efforts: ["high"] }],
+    { initial: { id: "demo", effort: "high" } }, { claudeFast: true });
+  try {
+    await p.render("one");
+    await p.advance(500);
+    const panel = p.el.querySelector<HTMLElement>(".cf-model-panel")!;
+    panel.hidePopover = vi.fn();
+    await p.click(".cf-speed-trigger");
+    expect(panel.hidePopover).toHaveBeenCalledOnce();
+    expect(p.send.mock.calls).toEqual([["/fast"]]);
+    expect(p.el.querySelector(".cf-speed-badge")).toBeNull();
+    expect(p.sessions.get("one")?.current).toEqual({ id: "demo", effort: "high" });
+  } finally { await p.stop(); }
+});
+
 it("Codex 二十五秒内没有结果才在第 40 和 60 秒各补查一次", async () => {
   const models = [{ id: "gpt-6.3-astra", name: "GPT-6.3 Astra", efforts: ["low", "xhigh"] }];
   const p = startPicker("codex", models);

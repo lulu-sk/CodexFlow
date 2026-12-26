@@ -95,7 +95,9 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
     let text = "";
     let size = 0;
     let login = false;
-    const data: unknown[] = [];
+    const catalog: { data: unknown[]; disabledFeatures: string[] } = { data: [], disabledFeatures: [] };
+    let waitingForFeatures = false;
+    let catalogReady = false;
     /** 收敛超时、失败和正常结束，给协议进程留出清理时间。 */
     function finish(value?: unknown, error?: string) {
       if (done) return;
@@ -121,7 +123,8 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
     child.stderr.on("data", chunk => { if (/please sign in|not logged in/i.test(String(chunk))) login = true; });
     child.stdout.on("data", chunk => { if ((size += chunk.length) > 8 * 1024 * 1024) finish(undefined, "large"); });
     child.on("close", code => {
-      if (code === 0 && !protocol) finish(text.trim());
+      if (catalogReady) finish(catalog);
+      else if (code === 0 && !protocol) finish(text.trim());
       else finish(undefined, login ? "login" : "unavailable");
     });
     lines.on("line", line => {
@@ -129,19 +132,36 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
       if (!protocol) { text += line + "\n"; return; }
       let msg;
       try { msg = JSON.parse(line); } catch { return; }
+      if (providerId === "codex" && msg?.id === 3) {
+        waitingForFeatures = false;
+        const features = msg.result?.data;
+        if (Array.isArray(features)) catalog.disabledFeatures = features.filter(f => f?.enabled === false).map(f => f.name);
+        if (catalogReady) finish(catalog);
+        return;
+      }
       if (msg?.error) return finish(undefined, "unavailable");
       if (providerId === "claude" && msg?.type === "control_response" && msg.response?.request_id === "models")
         return finish(msg.response.response);
       if (providerId === "grok" && msg?.id === 1) {
-        const state = msg.result?._meta?.modelState;
+        const state = msg.result?._meta?.modelState ?? msg.result?.meta?.modelState;
         if (state?.availableModels?.length) return finish(state);
         send({ jsonrpc: "2.0", id: 2, method: "_x.ai/models/list", params: {} });
       } else if (providerId === "grok" && msg?.id === 2) return finish(msg.result?.result ?? msg.result);
       if (providerId !== "codex") return;
-      if (msg?.id === 1) send({ method: "initialized" });
-      else if (msg?.id === 2 && Array.isArray(msg.result?.data)) {
-        data.push(...msg.result.data);
-        if (!msg.result.nextCursor || !msg.result.data.length) return finish({ data });
+      if (msg?.id === 1) {
+        send({ method: "initialized" });
+        // model/list 也会列出已禁用的速度。复用同一后台进程，并行查询两个开关。
+        waitingForFeatures = true;
+        send({ id: 3, method: "experimentalFeature/list", params: { names: ["fast_mode", "ultrafast_mode"] } });
+      } else if (msg?.id === 2 && Array.isArray(msg.result?.data)) {
+        catalog.data.push(...msg.result.data);
+        if (!msg.result.nextCursor || !msg.result.data.length) {
+          if (!waitingForFeatures) return finish(catalog);
+          // 老版本可能不回应可选查询，不能因此丢掉当前终端的清单。
+          catalogReady = true;
+          setTimeout(() => finish(catalog), 50).unref();
+          return;
+        }
       } else return;
       send({ id: 2, method: "model/list", params: { includeHidden: false, cursor: msg.result?.nextCursor } });
     });
