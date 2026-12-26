@@ -116,6 +116,9 @@ import { ConsoleTabInput } from "@/components/console-tab-input";
 import { ConsoleInputPanel } from "@/components/console-input-panel";
 import { AgentTurnClock } from "@/components/agent-turn-clock";
 import { PromptActions, promptActionClass, resolveDraftChips, type DraftAction } from "@/components/prompt-actions";
+import { SendNotice } from "@/features/send-recovery/notice";
+import { take as takeRecent } from "@/features/send-recovery/records";
+import { useSendRecovery } from "@/features/send-recovery/use-send-recovery";
 import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
@@ -2009,6 +2012,7 @@ export default function CodexFlowManagerUI() {
   const pendingCompletionsRef = useRef<Record<string, number>>({});
   const [agentTurnTimerByTab, setAgentTurnTimerByTab] = useState<Record<string, AgentTurnTimerState>>({});
   const agentTurnTimerByTabRef = useRef<Record<string, AgentTurnTimerState>>({});
+  const sendRecovery = useSendRecovery(tm, ptyByTab, agentTurnTimerByTabRef);
   const [agentTurnHistoryByTab, setAgentTurnHistoryByTab] = useState<Record<string, AgentTurnTimerState[]>>({});
   const agentTurnHistoryByTabRef = useRef<Record<string, AgentTurnTimerState[]>>({});
   const agentSessionIdByTabRef = useRef<Record<string, string>>({});
@@ -9159,8 +9163,8 @@ export default function CodexFlowManagerUI() {
 
   // 只在附件变化时更新主进程的保留清单，避免逐字输入产生跨进程通信。
   useEffect(() => {
-    // 转存失败时图片清单不完整，跳过本次启动的自动回收。
-    if (draftArchiveFailed || isDetachedTabWindow || !appBootId || !window.host?.images?.retainDrafts) return;
+    // 主进程首次收到清单就会清理旧图片，必须等两份列表都读取成功。
+    if (draftArchiveFailed || !sendRecovery.ready || isDetachedTabWindow || !appBootId || !window.host?.images?.retainDrafts) return;
     /** 同时保护未打开的历史草稿、工作区初始提示词和所有窗口的在编图片。 */
     const retain = () => {
       try {
@@ -9171,6 +9175,7 @@ export default function CodexFlowManagerUI() {
           ? loadRendererDraftRecovery({ currentBootId: appBootId })?.tabInputsByTab : undefined;
         const lists = [
           ...savedInputs.map((item) => item.chips),
+          ...sendRecovery.items.map((item) => item.chips),
           ...tabs.map((tab) => isTabOwnedByWindow(tab, currentWindowId) ? chipsByTab[tab.id] : inputs?.[tab.id]?.chips),
           ...Object.values(prompts).map((state) => state.promptChips),
         ];
@@ -9187,7 +9192,7 @@ export default function CodexFlowManagerUI() {
     retain();
     window.addEventListener("storage", sync);
     return () => window.removeEventListener("storage", sync);
-  }, [appBootId, currentWindowId, draftArchiveFailed, isDetachedTabWindow, tabsByProject, chipsByTab, savedInputs, worktreeCreateDialog.promptChips]);
+  }, [appBootId, currentWindowId, draftArchiveFailed, isDetachedTabWindow, tabsByProject, chipsByTab, savedInputs, sendRecovery.ready, sendRecovery.items, worktreeCreateDialog.promptChips]);
 
   useEffect(() => {
     return () => {
@@ -11394,7 +11399,7 @@ export default function CodexFlowManagerUI() {
       } finally { waitingForModel.current.delete(pid); }
     }
     if (switchState) {
-      showNotice({ title: t("terminal:sendFailedTitle"), message: t("terminal:modelPicker.sendHeld") });
+      if (ptyByTabRef.current[targetTab.id] === pid) sendRecovery.block(targetTab.id, pid, "model-menu");
       return false;
     }
     const targetProject = scheduled
@@ -11416,6 +11421,13 @@ export default function CodexFlowManagerUI() {
     // 工作中按回车可能补充当前任务，也可能由引擎排队。两种情况都保留当前轮次。
     const timer = agentTurnTimerByTabRef.current[targetTab.id];
     const duringTurn = timer?.status === "working" && !timer.manual;
+    // 手动提交才保留原稿，不能把附加的控制说明、普通命令行输入或后台投递存进去。
+    const original = !scheduled && !linked && effectiveSendMode === "write_and_enter" && targetTab.providerId !== "terminal" ? {
+      draft: draftByTab[targetTab.id] || "", chips: chipsByTab[targetTab.id] || [], tabName: targetTab.name,
+      projectId: targetProject?.id, projectPath: targetProject?.winPath || targetProject?.wslPath,
+    } : undefined;
+    if (!scheduled) sendRecovery.clear(targetTab.id);
+    let before: string[] | undefined;
     let submittedAt: number | undefined;
     try {
       const sendOptions = {
@@ -11445,6 +11457,7 @@ export default function CodexFlowManagerUI() {
       if (effectiveSendMode === "write_and_enter") {
         const hint = !linked && needsControlHint(targetTab.providerId, text) && await window.host.aiControl?.needsHint(pid).catch(() => false);
         if (ptyByTabRef.current[targetTab.id] !== pid) throw new TerminalPasteError("terminal-unavailable");
+        if (original) before = sendRecovery.baseline(targetTab.id, original.draft, targetTab.providerId, text);
         const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[App note, do not forward: " + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId, true) + "]" : text, sendOptions);
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
       } else await tm.sendText(targetTab.id, text, sendOptions);
@@ -11455,19 +11468,20 @@ export default function CodexFlowManagerUI() {
       held?.(specific, error instanceof TerminalPasteError && error.unsent);
       if (!scheduled || (linked && specific)) {
         const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
-          : reason === "occupied" || reason === "editor-busy" ? "terminal:draftOccupied"
           : reason === "grok-offload" ? "terminal:grokOffload"
           : reason === "agy-lines" ? "terminal:agyLines" : reason === "agy-bytes" ? "terminal:agyBytes"
-          : reason === "agy-paste" ? "terminal:agyPaste"
-          : reason === "different" ? "terminal:draftDifferent" : "terminal:sendHeldMessage";
-        const uncertain = message === "terminal:sendHeldMessage" || message === "terminal:draftTimeout";
-        showNotice({ title: t(uncertain ? "terminal:sendHeldTitle" : "terminal:sendFailedTitle"), message: t(message) });
+          : reason === "agy-paste" ? "terminal:agyPaste" : undefined;
+        const unsent = error instanceof TerminalPasteError && (error.unsent || reason === "terminal-unavailable" || reason === "clipboard-format-unavailable");
+        if (!message || (!scheduled && reason === "editor-timeout")) {
+          sendRecovery.block(targetTab.id, pid, unsent || reason === "different" ? reason : "partial");
+        } else showNotice({ title: t(unsent ? "terminal:sendFailedTitle" : "terminal:sendHeldTitle"), message: t(message) });
       }
       return false;
     } finally {
       pendingCommandSendByTabRef.current.delete(targetTab.id);
     }
     if (ptyByTabRef.current[targetTab.id] !== pid) return false;
+    if (original) sendRecovery.submitted(targetTab.id, pid, targetTab.providerId, original, submittedAt ?? Date.now(), duringTurn, before);
     // 回车只代表已提交。处理计时由终端工作状态或执行事件启动，忙时补充不重开轮次。
     if (effectiveSendMode === "write_and_enter") {
       if (claudeBlockedByTabRef.current[targetTab.id]) {
@@ -11569,7 +11583,8 @@ export default function CodexFlowManagerUI() {
       return saveWorktreeCreatePrefs(project.id, buildWorktreeCreatePrefsFromDialog(next)) && flushDraftsRef.current();
     };
     try {
-      if (action.type !== "store" && (!savedInputs.includes(action.item)
+      const transfer = action.type === "take" ? action.transfer : undefined;
+      if (!transfer && action.type !== "store" && (!savedInputs.includes(action.item)
         || !loadSavedInputs().some((draft) => draft.id === action.item.id))) return failed();
       if (action.type === "delete") {
         setSavedInputs(removeSavedInput(action.item.id));
@@ -11589,7 +11604,8 @@ export default function CodexFlowManagerUI() {
       const added = storing ? addSavedInput(item) : null;
       try {
         if (!apply(after)) throw new Error("输入框保存失败");
-        setSavedInputs(added ?? removeSavedInput(item.id));
+        if (transfer) transfer(false);
+        else setSavedInputs(added ?? removeSavedInput(item.id));
       } catch {
         try { if (added) removeSavedInput(item.id); }
         finally { apply(before); }
@@ -11600,7 +11616,8 @@ export default function CodexFlowManagerUI() {
         async restore(direction) {
           try {
             const putBack = direction === "undo" ? !storing : storing;
-            setSavedInputs(putBack ? addSavedInput(item) : removeSavedInput(item.id));
+            if (transfer) transfer(putBack);
+            else setSavedInputs(putBack ? addSavedInput(item) : removeSavedInput(item.id));
             return true;
           } catch { return failed(); }
         },
@@ -15828,7 +15845,7 @@ export default function CodexFlowManagerUI() {
   }, [selectedWinPath, selectedIsWsl]);
 
 	  const TopBar = (
-	    <div className="relative z-40 flex items-center justify-between border-b bg-white/70 px-4 py-3 backdrop-blur dark:border-slate-800 dark:bg-slate-900/60">
+	    <div className="cf-recovery-topbar relative z-40 flex items-center justify-between border-b bg-white/70 px-4 py-3 backdrop-blur dark:border-slate-800 dark:bg-slate-900/60">
 	      <div className="flex min-w-0 items-center gap-3">
 		        <ProviderSwitcher
 		          activeId={activeProviderId}
@@ -16216,7 +16233,23 @@ export default function CodexFlowManagerUI() {
             );
             const tabScheduledTasks = scheduledMessageTasks.filter((task) => task.tabId === tab.id);
             const blocked = claudeBlockedByTabRef.current[tab.id];
+            const pid = ptyByTab[tab.id];
+            const result = sendRecovery.results[tab.id];
+            const notice = result && result.pid === pid && result.kind !== "waiting" ? result : undefined;
+            /** 找回和暂存走同一个追加与撤销入口。 */
+            const onDraft = (action: DraftAction) => handleSavedInput(action, selectedProject, tab);
+            /** 展开原会话的最新消息，不切换标签或代替用户选择。 */
+            const viewLatest = () => {
+              setInputFullscreenState(tab.id, false);
+              requestAnimationFrame(() => {
+                if (activeTabIdRef.current === tab.id && ptyByTabRef.current[tab.id] === pid) tm.viewLatestMessage(tab.id);
+              });
+            };
             const scheduledList = <>
+              {notice && <SendNotice kind={notice.kind} fullscreen={isInputFullscreen} onClose={() => sendRecovery.clear(tab.id, notice)}
+                  onAction={"pending" in notice ? () => {
+                    if (onDraft(takeRecent(notice.pending.item, notice.pending.recorded))) sendRecovery.clear(tab.id, notice);
+                  } : viewLatest} />}
               {blocked && blocked.ptyId === ptyByTab[tab.id] && <div role="alert" className="flex items-center gap-2 px-2 text-xs text-[var(--cf-red)]">
                 <span className="min-w-0 break-words">{t("terminal:claudeBlocked", { reason: blocked.reason })}</span>
                 <button type="button" aria-label={t("common:close")} onClick={() => { delete claudeBlockedByTabRef.current[tab.id]; refreshClaudeBlock(); }}>×</button>
@@ -16225,7 +16258,7 @@ export default function CodexFlowManagerUI() {
             </>;
             const actions = <PromptActions project={selectedProject} draft={draftByTab[tab.id] || ""} chips={chipsByTab[tab.id] || []}
               saved={savedInputs} getReferenceDisplay={getReferenceDisplay}
-              onDraft={(action) => handleSavedInput(action, selectedProject, tab)} />;
+              onDraft={onDraft} />;
             const inputStatusBar = renderAgentTurnClock(tab, actions, "mb-0.5 px-1");
             const adminMark = tab.admin && <AdminMark terminal={tab.providerId === "terminal"}/>;
             const expandLabel = isInputFullscreen ? (t('terminal:collapseInput') as string) : (t('terminal:expandInput') as string);
@@ -16309,7 +16342,7 @@ export default function CodexFlowManagerUI() {
               >
                 <Card className="flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden">
                   <CardContent className="relative flex flex-1 min-h-0 min-w-0 flex-col overflow-hidden p-0">
-                    <div data-capture-group="terminal" className={`relative flex-1 min-h-0 min-w-0 overflow-hidden transition-opacity ${isInputFullscreen ? 'pointer-events-none select-none opacity-35' : ''}`}>
+                    <div data-capture-group="terminal" data-send-blocked={notice && !("pending" in notice)} className={`relative flex-1 min-h-0 min-w-0 overflow-hidden transition-opacity ${isInputFullscreen ? 'pointer-events-none select-none opacity-35' : ''}`}>
                       <TerminalView
                         logs={tab.logs}
                         tabId={tab.id}

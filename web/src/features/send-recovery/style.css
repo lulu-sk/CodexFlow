@@ -1,0 +1,103 @@
+.cf-recovery-guide, .cf-recovery-panel, .cf-recovery-notice {
+  --cf-recovery-warn: color-mix(in srgb, var(--cf-orange-hover) 75%, var(--cf-text-primary));
+  font: inherit; font-size: 12px; line-height: 1.6; color: var(--cf-text-primary);
+}
+.cf-recovery-row { display: flex; align-items: center; flex-wrap: wrap; gap: 5px; }
+.cf-recovery-row button, .cf-recovery-guide select, .cf-recovery-options input { display: inline-flex; align-items: center; justify-content: center; gap: 5px; padding: 4px 8px; color: inherit; font: inherit; white-space: nowrap; border-radius: 6px; }
+.cf-recovery-row button:hover { background: var(--cf-surface-hover); }
+.cf-recovery-row button:disabled { opacity: .5; }
+.cf-recovery-row button:focus-visible, .cf-recovery-row select:focus-visible, .cf-recovery-row input:focus-visible { outline: 2px solid var(--cf-accent); }
+/* 窄窗口保留顶栏图标，避免顶栏撑宽整列，把发送提示挤到历史栏下面。 */
+.cf-recovery-topbar { container-type: inline-size; min-width: 0; }
+@container (width < 430px) {
+  .cf-recovery-topbar > div:last-child > button:nth-last-child(-n+2) { width: 32px; height: 32px; padding: 0; font-size: 0; }
+  .cf-recovery-topbar > div:last-child > button:nth-last-child(-n+2) svg { margin: 0; }
+}
+@container (width < 310px) {
+  .cf-recovery-topbar > div:first-child { overflow-x: auto; scrollbar-width: none; margin-block: -4px; padding-block: 4px; }
+  .cf-recovery-topbar > div:first-child > div { gap: 0; }
+  .cf-recovery-topbar > div:first-child button[aria-pressed=false] { width: 26px; }
+}
+.cf-recovery-guide select, .cf-recovery-options input { background: var(--cf-panel-field); border: 1px solid var(--cf-border); }
+.cf-recovery-tabs .cf-recovery-gear { margin-left: auto; }
+.cf-recovery-tabs .cf-recovery-gear[aria-expanded=true] { background: var(--cf-panel-field); color: var(--cf-text-primary); }
+/* 整条只用一种暖色，左右与消息区、输入框对齐，蓝色留给发送按钮。 */
+.cf-recovery-notice {
+  flex: none; flex-wrap: nowrap; gap: 8px; margin: 5px 0 3px; padding: 3px 4px 3px 11px;
+  border-radius: 9px; line-height: 18px; container-type: inline-size;
+  background: color-mix(in srgb, var(--cf-orange) 10%, transparent);
+}
+.cf-recovery-notice[data-fullscreen=true] { margin-inline: 10px; }
+.cf-recovery-notice > svg { flex: none; color: var(--cf-recovery-warn); }
+.cf-recovery-notice-copy { flex: 1; min-width: 0; container-type: inline-size; color: var(--cf-panel-secondary); text-wrap: balance; }
+.cf-recovery-notice strong { margin-right: 8px; color: var(--cf-text-primary); font-weight: 600; }
+.cf-recovery-notice button { flex: none; height: 24px; padding: 0 7px; transition: background-color .15s; }
+.cf-recovery-notice button:not(:last-child) { padding-inline: 10px; font-weight: 600; color: var(--cf-recovery-warn); background: color-mix(in srgb, var(--cf-orange) 14%, transparent); }
+.cf-recovery-notice button:not(:last-child):hover { background: color-mix(in srgb, var(--cf-orange) 24%, transparent); }
+.cf-recovery-notice button:last-child { width: 24px; padding: 0; color: var(--cf-panel-secondary); }
+.cf-recovery-notice button:last-child:hover { color: var(--cf-text-primary); }
+@container (width < 280px) {
+  .cf-recovery-notice > svg { display: none; }
+  .cf-recovery-notice button { padding-inline: 4px; }
+}
+/* 只折叠补充说明，读屏和悬停仍能查看，保留发送结果和操作。 */
+@container (width < 23em) {
+  .cf-recovery-notice .cf-recovery-more { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+}
+.cf-recovery-save span { color: var(--cf-recovery-warn); }
+.cf-recovery-guide[data-blocked="true"] + [data-capture-group="terminal"]:focus-within::after,
+[data-capture-group="terminal"][data-send-blocked="true"]:focus-within::after {
+  content: ""; position: absolute; inset: 0; z-index: 1; pointer-events: none;
+  border: 1px solid var(--cf-orange); border-radius: 8px; box-shadow: inset 0 0 0 2px var(--cf-orange-light);
+}
+/* 弹层改用应用的面板色，暗色下分段底、列表和正文才分得出层次。 */
+[popover]:has(> .cf-recovery-panel) { padding: 0; background: var(--cf-panel-bg); border-color: var(--cf-border-strong); }
+.cf-recovery-tabs { padding: 10px 12px; }
+.cf-recovery-switcher { padding: 2px; border-radius: 9px; background: var(--cf-panel-field); gap: 2px; }
+.cf-recovery-switcher button { height: 26px; padding: 0 11px; border-radius: 7px; font-weight: 500; color: var(--cf-panel-secondary); transition: color .15s, background-color .15s; }
+.cf-recovery-switcher button:hover { color: var(--cf-text-primary); background: none; }
+.cf-recovery-switcher button[aria-pressed=true] { color: var(--cf-text-primary); background: var(--cf-tab-pill-active-top); box-shadow: 0 1px 2px rgba(0, 0, 0, .12); }
+.cf-recovery-switcher span { font-size: 11px; color: var(--cf-panel-secondary); }
+.cf-recovery-switcher span, .cf-recovery-gear { font-variant-numeric: tabular-nums; }
+.cf-recovery-tabs .cf-recovery-gear { height: 28px; }
+.cf-recovery-tabs .cf-recovery-gear, .cf-recovery-hint, .cf-recovery-settings p, .cf-recovery-empty p { color: var(--cf-panel-secondary); font-size: 12px; }
+.cf-recovery-hint { margin: -2px 14px 10px; }
+/* 左侧列表、右侧正文共用一个面板，只靠底色和一条细线分开。 */
+.cf-recovery-panel > .grid { gap: 0; height: min(46vh, 380px); border-top: 1px solid var(--cf-border); }
+.cf-recovery-panel > .grid > div:first-child { padding: 6px; background: var(--cf-panel-side); border-right: 1px solid var(--cf-border); }
+.cf-recovery-panel > .grid > div:first-child > button + button { margin-top: 2px; }
+.cf-recovery-panel > .grid > div:first-child > button:not([aria-current=true]):hover { background: var(--cf-surface-hover); }
+.cf-recovery-panel > .grid > div:last-child { border: 0; border-radius: 0; background: none; }
+.cf-recovery-panel > .grid > div:last-child > div:first-child { padding: 14px 16px; }
+.cf-recovery-panel > .grid > div:last-child > div:last-child { padding: 8px 10px; }
+.cf-recovery-panel > .grid > div:last-child > div:last-child button { height: 28px; border-radius: 7px; }
+.cf-recovery-panel > .grid > div:last-child > div:last-child > button:last-child { padding-inline: 14px; }
+.cf-recovery-panel .cf-recovery-tools { flex: 1; gap: 2px; }
+.cf-recovery-tools span { margin-right: auto; color: var(--cf-panel-secondary); }
+.cf-recovery-tools button { padding: 0 9px; }
+.cf-recovery-tools .cf-recovery-delete { padding: 0 7px; color: var(--cf-panel-secondary); }
+.cf-recovery-tools .cf-recovery-delete:hover { color: var(--cf-red); }
+.cf-recovery-empty { display: grid; place-content: center; justify-items: center; gap: 6px; min-height: 200px; padding: 22px; border-top: 1px solid var(--cf-border); }
+.cf-recovery-empty svg { color: var(--cf-panel-secondary); }
+.cf-recovery-settings { display: grid; gap: 14px; padding: 16px 16px 12px; border-top: 1px solid var(--cf-border); }
+.cf-recovery-settings label { font-size: 13px; font-weight: 500; gap: 8px; }
+.cf-recovery-settings p { text-spacing-trim: trim-start; }
+.cf-recovery-settings p strong { color: var(--cf-text-primary); font-weight: 500; }
+.cf-recovery-settings label + p { margin-top: -10px; }
+.cf-recovery-options > strong { flex: 1; min-width: 64px; font-size: 13px; font-weight: 500; }
+.cf-recovery-options button { min-width: 52px; }
+.cf-recovery-options input { width: 64px; height: 26px; padding: 0 6px; text-align: center; background: var(--cf-panel-bg); appearance: textfield; }
+.cf-recovery-options input::-webkit-inner-spin-button { display: none; }
+.cf-recovery-save { margin-inline: -16px; border-top: 1px solid var(--cf-border); padding: 12px 16px 0; justify-content: end; }
+.cf-recovery-save span { margin-right: auto; }
+.cf-recovery-save button { height: 28px; padding: 0 12px; border-radius: 7px; }
+.cf-recovery-row .cf-recovery-primary, .cf-recovery-row .cf-recovery-danger { background: var(--cf-accent); color: white; padding: 0 14px; font-weight: 500; }
+.cf-recovery-row .cf-recovery-danger { background: var(--cf-red); }
+.cf-recovery-row .cf-recovery-primary:hover { background: var(--cf-accent-hover); }
+.cf-recovery-row .cf-recovery-danger:hover { background: var(--cf-red-hover); }
+@media (max-width: 570px) {
+  .cf-recovery-panel > .grid { grid-template-columns: 1fr; grid-template-rows: 36% 1fr; }
+  .cf-recovery-panel > .grid > div:first-child { border-right: 0; border-bottom: 1px solid var(--cf-border); }
+  .cf-recovery-panel .cf-recovery-tools { gap: 0; }
+  .cf-recovery-tabs button, .cf-recovery-tools button { padding-inline: 6px; }
+}

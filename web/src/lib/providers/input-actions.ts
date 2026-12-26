@@ -19,7 +19,7 @@ export function isSessionCommand(provider: BuiltInAgentProviderId, command: stri
 }
 
 // 排除 /dir/file、// 注释和 /* 注释，避免把路径和注释当成已有命令。
-const leadingCommand = /^\/[\p{L}\p{N}_][\p{L}\p{N}_.:-]*(?=\s|$)/u;
+export const leadingCommand = /^\/[\p{L}\p{N}_][\p{L}\p{N}_.:-]*(?=\s|$)/u;
 
 /** 保留光标两侧的正文。Gemini 只解析开头的一条命令，其余内容会变成参数。 */
 export function insertInputSkill(provider: string, skill: string, before: string, after: string) {

@@ -781,7 +781,7 @@ describe("输入框暂存", () => {
     expect(resolveDraftChips({ ...item, projectPath: "/example" }, target)[0].wslPath).toBe("/example/docs/note.txt");
   });
 
-  it("存入和暂存始终分开，不显示数量，支持悬停和方向键预览后追加", async () => {
+  it("存入和暂存始终分开，默认显示手动暂存，支持点击和方向键预览后取回", async () => {
     const mounted = createMountedRoot();
     const onDraft = vi.fn(() => true);
     const item = { id: "one", savedAt: 1, draft: "待取回", projectPath: "C:\\Source", chips: [{ fileName: "notes.png", winPath: "notes.png" }] };
@@ -817,19 +817,21 @@ describe("输入框暂存", () => {
       expect(onDraft).toHaveBeenCalledWith({ type: "store" });
       expect(panel.showPopover).toHaveBeenCalledOnce();
       await act(async () => { trigger.dispatchEvent(new MouseEvent("contextmenu", { bubbles: true })); });
-      expect(panel.textContent).toContain("appendDraftHint");
+      expect(panel.textContent).toContain("recovery.append");
+      expect(panel.querySelector('[aria-pressed=true]')?.textContent).toContain("recovery.manual");
       expect(panel.textContent).toContain("待取回");
       expect(panel.textContent).toContain("notes.png");
       expect(panel.querySelectorAll("img")).toHaveLength(1);
       expect(panel.querySelector("img")?.getAttribute("src")).toBe("file:///C:/Source/notes.png");
       const rows = panel.querySelectorAll<HTMLButtonElement>("button[aria-current]");
-      await act(async () => { rows[1].dispatchEvent(new MouseEvent("mouseover", { bubbles: true })); });
+      await act(async () => { rows[1].click(); });
+      expect(onDraft).toHaveBeenCalledOnce();
       expect(panel.querySelector("img")).toBeNull();
       await act(async () => { rows[1].focus(); });
       await act(async () => { rows[1].dispatchEvent(new KeyboardEvent("keydown", { key: "ArrowUp", bubbles: true })); });
       expect(rows[0].getAttribute("aria-current")).toBe("true");
       expect(panel.querySelector("img")).toBeTruthy();
-      await act(async () => Array.from(panel.querySelectorAll("button")).find(button => button.textContent === "appendDraft")!.click());
+      await act(async () => Array.from(panel.querySelectorAll("button")).find(button => button.textContent === "takeDraft")!.click());
       expect(onDraft).toHaveBeenLastCalledWith({ type: "take", item });
       expect(panel.hidePopover).toHaveBeenCalledOnce();
       await act(async () => mounted.root.render(<PromptActions chips={[]} draft="待取回" saved={[]} onDraft={onDraft} />));

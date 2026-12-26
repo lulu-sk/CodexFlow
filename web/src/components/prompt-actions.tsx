@@ -9,10 +9,13 @@ import { confirmAction } from "@/lib/message-dialog";
 import { projectPathKey } from "@/lib/project-identity";
 import type { SavedInput } from "@/lib/renderer-draft-recovery";
 import { toWSLForInsert } from "@/lib/wsl";
+import { Panel, Tools } from "@/features/send-recovery/panel";
+import { take as takeRecent } from "@/features/send-recovery/records";
+import "@/features/send-recovery/style.css";
 
 export const promptActionClass = "inline-flex h-5 shrink-0 items-center gap-1 rounded px-1.5 text-[10px] text-[var(--cf-text-secondary)] transition-colors hover:bg-[var(--cf-surface-muted)] hover:text-[var(--cf-text-primary)] focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)] disabled:opacity-50 sm:text-xs";
 
-export type DraftAction = { type: "store" } | { type: "take" | "delete"; item: SavedInput };
+export type DraftAction = { type: "store" } | { type: "take" | "delete"; item: SavedInput; transfer?: (restore: boolean) => void };
 
 const InboxFull = createLucideIcon("InboxFull", [
   ["path", { d: "M4 9l-2 4v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-2-4M2 13h6l2 3h4l2-3h6", key: "tray" }],
@@ -81,7 +84,7 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
     const rect = trigger.getBoundingClientRect();
     const below = window.innerHeight - rect.bottom;
     const above = rect.top > below;
-    const width = saved.length ? 640 : 440;
+    const width = 640;
     popup.style.right = Math.max(8, Math.min(window.innerWidth - rect.right, window.innerWidth - width - 8)) + "px";
     popup.style.top = above ? "auto" : (rect.bottom + 6) + "px";
     popup.style.bottom = above ? (window.innerHeight - rect.top + 6) + "px" : "auto";
@@ -106,12 +109,6 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
     return { preview, files, meta: (item.tabName ? item.tabName + " · " : "") + time };
   }
 
-  /** 原生浮层位于应用提示框之上，先收起才能看到失败原因。 */
-  function take(item: SavedInput) {
-    panel.current?.hidePopover();
-    onDraft({ type: "take", item });
-  }
-
   /** 删除按钮，确认后才真正删除。 */
   function discardButton(item: SavedInput, files: string) {
     return <button type="button" className="rounded p-1.5 text-[var(--cf-text-secondary)] hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-red)]"
@@ -125,9 +122,6 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
         })) onDraft({ type: "delete", item });
       }}><Trash2 className="h-3.5 w-3.5" /></button>;
   }
-
-  const active = saved.find((item) => item.id === activeId) || saved[0];
-  const detail = open && active ? describe(active) : null;
 
   return <>
     <button type="button" {...{ popovertarget: id }} aria-haspopup="dialog" aria-expanded={open}
@@ -151,10 +145,21 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
       {t("savedDrafts")}
     </button>
     <div ref={panel} id={id} {...{ popover: "auto" }} role="dialog" aria-label={t("savedDrafts")}
-      className={cn("fixed inset-auto m-0 overflow-y-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] p-1.5 text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg",
-        saved.length ? "w-[min(640px,calc(100vw-16px))]" : "w-[min(440px,calc(100vw-16px))]")}>
-      {open && (detail ? <>
-        <p className="px-2 py-1.5 text-xs text-[var(--cf-text-secondary)]">{t(hasInput ? "appendDraftHint" : "savedDraftsHint")}</p>
+      className="fixed inset-auto m-0 w-[min(640px,calc(100vw-16px))] overflow-y-auto rounded-apple-lg border text-[var(--cf-text-primary)] shadow-apple-lg dark:shadow-apple-dark-lg">
+      {open && <Panel saved={saved} hasInput={hasInput} renderList={renderList} />}
+    </div>
+  </>;
+
+  /** 两个列表共用正文、图片、附件和键盘操作。 */
+  function renderList(items: SavedInput[], recent = false) {
+    const active = items.find((item) => item.id === activeId) || items[0];
+    const detail = active && describe(active);
+    /** 原生浮层位于应用提示框之上，先收起才能看到失败原因。 */
+    function take(item: SavedInput) {
+      panel.current?.hidePopover();
+      onDraft(recent ? takeRecent(item) : { type: "take", item });
+    }
+    return detail ? <>
         <div className="grid h-[min(52vh,440px)] grid-cols-[min(34%,210px)_minmax(0,1fr)] gap-1.5">
           <div className="overflow-y-auto overscroll-contain" onKeyDown={(event) => {
             if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return;
@@ -163,10 +168,10 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
             const next = event.key === "ArrowDown" ? row.nextElementSibling : row.previousElementSibling;
             if (next instanceof HTMLButtonElement) next.focus();
           }}>
-            {saved.map((item, index) => {
+            {items.map((item, index) => {
               const info = item === active ? detail : describe(item);
               return <button key={item.id} type="button" autoFocus={index === 0} aria-current={item === active}
-                onMouseEnter={() => setActiveId(item.id)} onFocus={() => setActiveId(item.id)} onClick={() => take(item)}
+                onFocus={() => setActiveId(item.id)} onClick={() => setActiveId(item.id)}
                 className={cn("block w-full rounded-apple-sm px-2.5 py-2 text-left focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-[var(--cf-accent)]", item === active && "bg-[var(--cf-accent-light)]")}>
                 <span className="line-clamp-2 break-words text-[13px] leading-5">{item.draft || info.files}</span>
                 <span className="mt-0.5 block truncate text-[11px] leading-4 text-[var(--cf-text-secondary)]">{info.meta}</span>
@@ -181,8 +186,9 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
               {detail.files && <DraftFiles files={detail.files} />}
             </div>
             <div className="flex items-center justify-end gap-1.5 border-t border-[var(--cf-border)] p-2">
-              {discardButton(active, detail.files)}
-              <button type="button" className={primaryButtonClass} onClick={() => take(active)}>{t(hasInput ? "appendDraft" : "takeDraft")}</button>
+              {!recent && discardButton(active, detail.files)}
+              <Tools key={active.id} item={active} recent={recent} project={project} chips={resolveDraftChips(active, project)} />
+              <button type="button" className={primaryButtonClass} onClick={() => take(active)}>{t("takeDraft")}</button>
             </div>
           </div>
         </div>
@@ -190,9 +196,8 @@ function DraftBox({ saved, hasInput, onDraft, project, getReferenceDisplay }: {
         <Inbox className="h-6 w-6 text-[var(--cf-text-secondary)]" />
         <strong className="text-sm">{t("emptyDrafts")}</strong>
         <p className="text-xs leading-5 text-[var(--cf-text-secondary)]">{t("emptyDraftsHint")}</p>
-      </div>)}
-    </div>
-  </>;
+      </div>;
+  }
 }
 
 /** 普通输入、全屏编辑和工作区初始提示词共用复制操作。 */

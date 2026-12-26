@@ -322,7 +322,11 @@ function normalizeRecoveryWorktreeCreateDrafts(value: unknown): Record<string, P
 function readSavedInputs(): SavedInput[] {
   const raw = getLocalStorageSafe()?.getItem(SAVED_INPUTS_KEY);
   if (!raw) return [];
-  const items: unknown = JSON.parse(raw.replace(/^\uFEFF/, ""));
+  return normalizeSavedInputs(JSON.parse(raw.replace(/^\uFEFF/, "")));
+}
+
+/** 暂存和最近发送共用草稿格式，存储与清理相互独立。 */
+export function normalizeSavedInputs(items: unknown): SavedInput[] {
   if (!Array.isArray(items)) throw new Error("草稿列表格式无效");
   return items.flatMap((item) => {
     const input = normalizeRecoveryTabInput(item);
