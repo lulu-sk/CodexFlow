@@ -11,7 +11,7 @@ import { cn } from "@/lib/utils";
 export const HistoryBlockMenuContext = React.createContext<((trigger: HTMLButtonElement, text: string) => void) | null>(null);
 
 type HistoryCopyButtonProps = {
-  text: string;
+  text: string | (() => string);
   label?: string;
   labelKey?: string;
   copyOptions?: CopyTextOptions;
@@ -27,7 +27,7 @@ const HistoryCopyButton = React.forwardRef<HTMLButtonElement, HistoryCopyButtonP
   const labelText = String(label ?? (labelKey ? t(labelKey) : t("history:copyBlock")) ?? "");
 
   const handleCopy = useCallback(async () => {
-    const success = await copyTextCrossPlatform(text, {
+    const success = await copyTextCrossPlatform(typeof text === "function" ? text() : text, {
       preferBrowser: true,
       ...(copyOptions ?? {})
     });

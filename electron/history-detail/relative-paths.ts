@@ -62,14 +62,14 @@ export async function resolveHistoryRelativePaths(base: string, items: HistoryPa
   const localChecks = Promise.all(items.map(async (item) => {
     const relative = item.path.replace(/[\\/]+$/, "");
     const directoryOnly = relative !== item.path;
-    if (isHistoryDrivePath(item.path)) {
+    if (isHistoryDrivePath(item.path, true)) {
       const target = await checkExact(relative, directoryOnly);
       return target ? [target] : null;
     }
-    const hints = item.hints.filter((hint) => hint !== item.path && !isHistoryDrivePath(hint));
+    const hints = item.hints.filter((hint) => hint !== item.path && !isHistoryDrivePath(hint, true));
     const local = await Promise.all([relative, ...hints.map((hint) => path.join(hint, relative))].map((target) => check(path.join(base, target), directoryOnly)));
     // 明确给出绝对目录后列出的文件名，必须在给出的目录中命中，不能退回其他同名文件。
-    const folders = !/[\\/]/.test(relative) && !directoryOnly ? item.hints.filter(isHistoryDrivePath) : [];
+    const folders = !/[\\/]/.test(relative) && !directoryOnly ? item.hints.filter((hint) => isHistoryDrivePath(hint, true)) : [];
     if (folders.length) {
       const children = await Promise.all(folders.map((folder) => checkExact(path.win32.join(folder, relative), false)));
       if (!children.some(Boolean)) return null;
@@ -80,7 +80,7 @@ export async function resolveHistoryRelativePaths(base: string, items: HistoryPa
       local.push(...await Promise.all(hints.flatMap((parent, i) => hints.slice(i + 1).map((child) => check(path.join(base, parent, child, relative), directoryOnly)))));
     return local;
   }));
-  const relativeItems = items.filter((item) => !isHistoryDrivePath(item.path));
+  const relativeItems = items.filter((item) => !isHistoryDrivePath(item.path, true));
   const recordedChecks = relativeItems.length ? options.findRecorded?.(relativeItems.map((item) => item.path)).then(async (recorded) => {
     const matches = await Promise.all(relativeItems.map((item, index) =>
       Promise.all((recorded[index] || []).map((target) => check(target, /[\\/]$/.test(item.path))))));
@@ -97,7 +97,7 @@ export async function resolveHistoryRelativePaths(base: string, items: HistoryPa
 
 /** 只在本地仓库里模糊查找带扩展名的文件。 */
 function canFindTrackedPath(base: string, relativePath: string): boolean {
-  return !/^[\\/]{2}/.test(base) && !isHistoryDrivePath(relativePath) && /\.[a-z][a-z0-9]*$/i.test(relativePath);
+  return !/^[\\/]{2}/.test(base) && !isHistoryDrivePath(relativePath, true) && /\.[a-z][a-z0-9]*$/i.test(relativePath);
 }
 
 /** 其他来源都没有候选时，在会话所在仓库按路径后缀查找唯一的已跟踪文件。 */

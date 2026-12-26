@@ -70,6 +70,10 @@ The license is in resources/licenses/mediabunny-MPL-2.0.txt.
 Source (including src/) is available from the published archive at
 https://registry.npmjs.org/mediabunny/-/mediabunny-1.66.8.tgz
 
+The history diagram preview includes elkjs 0.11.1 under EPL-2.0.
+The license is in resources/licenses/elkjs-EPL-2.0.txt.
+Source code is available at https://github.com/kieler/elkjs/tree/0.11.1
+
 For a complete list of licenses and attributions, see the licenses
 included with each package in node_modules/**/LICENSE.
 This NOTICE is for attribution only and does not modify the License.

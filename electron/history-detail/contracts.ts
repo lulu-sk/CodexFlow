@@ -6,7 +6,7 @@ import type { CodexHistoryDependency } from "../codexHistoryStorage";
 
 export type DetailProvider = "codex" | "claude";
 export type DetailMessage = Message & { stableId?: string; textLength?: number; bodyPending?: boolean };
-export type DetailView = { bodyVersion?: string; messageKey: string; originalIndex: number; message: DetailMessage };
+export type DetailView = { bodyVersion?: string; messageKey: string; originalIndex: number; message: DetailMessage; outputFiles?: string[] };
 export type DetailQuery = { filter: Record<string, boolean>; search: string; mode: "message" | "occurrence" };
 export type DetailSnapshot = {
   token: string; version: string; id: string; title: string; date: number;
@@ -41,18 +41,20 @@ export type HistoryPathTarget = { path: string; directory: boolean };
 export type HistoryPathResult = HistoryPathTarget | null | undefined;
 
 /** 相对引用只包含普通路径段，避免将协议、盘符或父级跳转当成本地文件。 */
-export function isHistoryRelativePath(value: string): boolean {
-  return value.length <= 4096
-    && /^[\p{L}\p{M}\p{N}_.@%+#() -]+(?:[\\/][\p{L}\p{M}\p{N}_.@%+#() -]+)*[\\/]?$/u.test(value)
+export function isHistoryRelativePath(value: string, explicit = false): boolean {
+  if (value.length > 4096) return false;
+  // 明确标出的文件名可以带标点。只在字符校验时替换，实际查找仍用原名。
+  const candidate = explicit ? value.replace(/[（），,&']/g, "_") : value;
+  return /^[\p{L}\p{M}\p{N}_.@%+#(){} -]+(?:[\\/][\p{L}\p{M}\p{N}_.@%+#(){} -]+)*[\\/]?$/u.test(candidate)
     && !value.split(/[\\/]/).some((part) => /[. ]$|^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(part));
 }
 
 /** 只自动探测普通盘符路径，排除网络共享、设备名、父级跳转和数据流。 */
-export function isHistoryDrivePath(value: string): boolean {
-  return value.length <= 4096 && /^[a-z]:[\\/]/i.test(value) && isHistoryRelativePath(value.slice(3));
+export function isHistoryDrivePath(value: string, explicit = false): boolean {
+  return value.length <= 4096 && /^[a-z]:[\\/]/i.test(value) && isHistoryRelativePath(value.slice(3), explicit);
 }
 
 /** 主进程和正文共用同一组可查路径限制。 */
 export function isHistoryLookupPath(value: unknown): value is string {
-  return typeof value === "string" && (isHistoryRelativePath(value) || isHistoryDrivePath(value));
+  return typeof value === "string" && (isHistoryRelativePath(value, true) || isHistoryDrivePath(value, true));
 }
