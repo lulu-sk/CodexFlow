@@ -2624,21 +2624,12 @@ export default function CodexFlowManagerUI() {
     return !!tabId && Object.values(tabsByProjectRef.current).flat().some((tab) => tab.id === tabId && tab.muted);
   }
 
-  /** 提交编辑，恢复当前标签的终端焦点。 */
-  function commitTabRename(tabId: string, fallbackName: string) {
-    renameTab(selectedProjectId, tabId, String(renameDraft || fallbackName).trim());
+  /** 结束改名，取消时不传原名。点击其他控件时保留用户选择的焦点。 */
+  function finishTabRename(tabId: string, fallbackName?: string, restoreFocus = true) {
+    if (fallbackName !== undefined) renameTab(selectedProjectId, tabId, String(renameDraft || fallbackName).trim());
     setEditingTabId(null);
     setRenameWidth(null);
-    if (activeTabId === tabId) scheduleFocusForTab(tabId, { immediate: true, allowDuringRename: true });
-  }
-
-  /**
-   * 取消标签页名称编辑，并在必要时恢复当前标签页的终端焦点。
-   */
-  function cancelTabRename(tabId: string) {
-    setEditingTabId(null);
-    setRenameWidth(null);
-    if (activeTabId === tabId) scheduleFocusForTab(tabId, { immediate: true, allowDuringRename: true });
+    if (restoreFocus && activeTabId === tabId) scheduleFocusForTab(tabId, { immediate: true, allowDuringRename: true });
   }
 
   // 当开始编辑某个 tab 时，选中文本（只执行一次）
@@ -16116,25 +16107,23 @@ export default function CodexFlowManagerUI() {
                         className="min-w-0 bg-transparent outline-none text-xs"
                         value={renameDraft}
                         onChange={(e) => setRenameDraft(e.target.value)}
-                        onBlur={() => {
+                        onBlur={(e) => {
                           if (tabRenameKeyboardHandledRef.current === tab.id) {
                             tabRenameKeyboardHandledRef.current = null;
                             return;
                           }
-                          commitTabRename(tab.id, tab.name);
+                          // 点击本标签的图标会让外层按钮接收焦点，此时仍应回到终端。
+                          const restoreFocus = !e.relatedTarget || e.relatedTarget === e.currentTarget.closest("button");
+                          finishTabRename(tab.id, tab.name, restoreFocus);
                         }}
                         onKeyDown={(e) => {
-                          if (e.key === 'Enter') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            tabRenameKeyboardHandledRef.current = tab.id;
-                            commitTabRename(tab.id, tab.name);
-                          } else if (e.key === 'Escape') {
-                            e.preventDefault();
-                            e.stopPropagation();
-                            tabRenameKeyboardHandledRef.current = tab.id;
-                            cancelTabRename(tab.id);
-                          }
+                          if (e.key !== 'Enter' && e.key !== 'Escape') return;
+                          e.preventDefault();
+                          e.stopPropagation();
+                          tabRenameKeyboardHandledRef.current = tab.id;
+                          // 先退出编辑框，否则终端会保留编辑焦点，输入框卸载后键盘就落在页面上。
+                          e.currentTarget.blur();
+                          finishTabRename(tab.id, e.key === 'Enter' ? tab.name : undefined);
                         }}
                       />
                     ) : (
