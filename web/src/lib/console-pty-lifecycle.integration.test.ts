@@ -15,16 +15,17 @@ type Tab = { id: string; windowId: string; providerId?: string; engineExitCode?:
 type TabsByProject = Record<string, Tab[]>;
 const roots: Root[] = [];
 
-/** 提取应用真实的终端同步副作用，连同依赖数组验证晚返回的创建结果。 */
-function readReconcileEffect(): string {
+/** 提取应用真实的终端副作用及其依赖数组。 */
+function readConsoleEffects(): string {
   const source = readFileSync("web/src/App.tsx", "utf8");
   const file = ts.createSourceFile("App.tsx", source, ts.ScriptTarget.Latest, true, ts.ScriptKind.TSX);
+  const names = ["restoreConsoleAfterHistory", "reconcileConsolePtyBindings", "observePtyExit"];
   let result = "";
   /** 只定位目标副作用，测试直接执行生产代码。 */
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node) && node.expression.getText(file) === "useEffect") {
       const callback = node.arguments[0];
-      if (callback && ts.isFunctionExpression(callback) && ["reconcileConsolePtyBindings", "observePtyExit"].includes(callback.name?.text || "")) {
+      if (callback && ts.isFunctionExpression(callback) && names.includes(callback.name?.text || "")) {
         result += source.slice(node.getStart(file), node.getEnd()) + ";\n";
         return;
       }
@@ -37,7 +38,7 @@ function readReconcileEffect(): string {
   return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
 }
 
-const effectSource = readReconcileEffect();
+const effectSource = readConsoleEffects();
 
 /** 在真实 React 生命周期中执行应用副作用，观察终端关闭和绑定清理。 */
 function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, string>) {
@@ -46,6 +47,8 @@ function createHarness(tabsByProject: TabsByProject, ptyByTab: Record<string, st
   window.host = { pty: { close, onExit } } as any;
   const deps = {
     useEffect,
+    centerMode: "console", activeTabId: "first", previousCenterMode: { current: "console" },
+    closeConsoleMenus: vi.fn(), dumpOverlayDiagnostics: vi.fn(), scheduleFocusForTab: vi.fn(),
     tabsByProject,
     tabsByProjectRef: { current: tabsByProject },
     setTabsByProject: vi.fn(),
@@ -98,7 +101,40 @@ describe("应用终端与标签页的生命周期", () => {
   afterEach(() => {
     for (const root of roots.splice(0))
       act(() => root.unmount());
+    vi.useRealTimers();
+    vi.restoreAllMocks();
     delete (window as any).host;
+  });
+
+  it("切换标签只关菜单，从历史页返回才释放指针并恢复焦点，快速切走不会抢焦点", () => {
+    vi.useFakeTimers();
+    const focus = vi.spyOn(window, "focus").mockImplementation(() => {});
+    const dispatch = vi.spyOn(document, "dispatchEvent");
+    const { deps, render } = createHarness({ project: [] }, {});
+    render();
+    deps.activeTabId = "second";
+    render();
+    vi.runOnlyPendingTimers();
+    expect(deps.closeConsoleMenus).toHaveBeenCalledTimes(2);
+    expect(dispatch).not.toHaveBeenCalled();
+    expect(deps.scheduleFocusForTab).not.toHaveBeenCalled();
+    /** 进入历史，再通过原来的标签返回控制台。 */
+    function returnFromHistory() {
+      deps.centerMode = "history";
+      render();
+      deps.centerMode = "console";
+      render();
+    }
+    returnFromHistory();
+    vi.runOnlyPendingTimers();
+    expect(dispatch.mock.calls.map(([event]) => event.type)).toEqual(["mouseup", "pointerup"]);
+    expect(deps.scheduleFocusForTab).toHaveBeenCalledWith("second", { immediate: true, allowDuringRename: true });
+    returnFromHistory();
+    deps.activeTabId = "first";
+    render();
+    vi.runOnlyPendingTimers();
+    expect(deps.scheduleFocusForTab).toHaveBeenCalledTimes(1);
+    expect(focus).toHaveBeenCalledTimes(1);
   });
 
   it.each([["codex", 37], ["codex", 0], ["terminal", 37]] as const)("%s 退出码 %s 时解绑并停止计时，仅异常引擎显示恢复入口", (providerId, exitCode) => {
