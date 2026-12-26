@@ -3,7 +3,7 @@
 import { terminalViews } from "@/features/capture/terminal";
 
 import { showNotice } from "@/lib/message-dialog";
-import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider } from "@xterm/xterm";
+import { Terminal, type IBuffer, type IBufferCell, type ILinkProvider, type IMarker } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { Unicode11Addon } from "@xterm/addon-unicode11";
@@ -98,6 +98,7 @@ type TerminalBufferDebugState = {
 };
 
 type ViewportReadAnchor = {
+  marker?: IMarker;
   viewportY: number;
   baseY: number;
   cols: number;
@@ -591,14 +592,14 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     scheduleViewportReconcile("write.after");
   };
 
-  /** 短提示和协议询问不等绘制帧；积压时仍合并输出，一次只交给终端一批。 */
-  function schedulePendingWrites(): void {
+  /** 短提示、协议询问和滚动反馈不等绘制帧，积压时仍合并输出。 */
+  function schedulePendingWrites(scrollUpdate = false): void {
     if (!pendingWriteChars) {
       handoffModes = undefined;
       return;
     }
     if (termWriteInFlight > 0 || pendingWriteScheduled !== null) return;
-    if (drainListeners.size || pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS) {
+    if (drainListeners.size || pendingWriteChars <= TERM_WRITE_IMMEDIATE_CHARS || scrollUpdate) {
       flushPendingWrites();
       return;
     }
@@ -654,7 +655,10 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         if (!overflow && handoffModes) overflow = handoffModes.liveModeTailLength(pendingWriteChunks, index);
       }
     }
-    schedulePendingWrites();
+    // 全屏工具自己处理滚轮。单批实时回显可直接交给终端，快照和积压仍按帧消化。
+    const scrollUpdate = !isSnapshot && pendingWriteChunks.length === 1 && pendingWriteChars <= TERM_WRITE_MAX_CHARS_PER_FLUSH
+      && isViewportUserScrollActive() && term.buffer.active.type === "alternate" && term.modes.mouseTrackingMode !== "none";
+    schedulePendingWrites(scrollUpdate);
   };
 
   /**
@@ -762,6 +766,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     source: string,
   ): void {
     const baseY = Math.max(0, Number(snapshot?.baseY ?? anchor.baseY ?? 0));
+    anchor.marker?.dispose();
     anchor.viewportY = baseY;
     anchor.baseY = baseY;
     anchor.distanceFromBottom = 0;
@@ -783,6 +788,11 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         readScrollSnapshot(),
         `bottom-follow.${viewportBottomFollowRequest.source}.${anchor.source}`,
       );
+    }
+    // 缩放和后续输出都可能淘汰历史行。只在满历史回看期间跟踪正文，避免每次写入都创建标记。
+    if (!anchor.isAtBottom && term && anchor.baseY === term.options.scrollback && term.buffer.active.type === "normal") {
+      const buffer = term.buffer.active;
+      anchor.marker = term.registerMarker(anchor.viewportY - buffer.baseY - buffer.cursorY);
     }
     viewportReadAnchor = anchor;
     viewportResizeTransaction = {
@@ -1325,9 +1335,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       return false;
     }
     const target = resolveViewportAnchorTarget(tx.anchor, snapshot);
-    const restored = tx.anchor.isAtBottom
-      ? isViewportAtStrictBottom(snapshot)
-      : Math.abs(snapshot.viewportY - target) <= VIEWPORT_ROW_TOLERANCE;
+    const restored = isViewportAnchorRestored(tx.anchor, snapshot, target);
     logScrollDiagnostic(`resize-anchor.release-check result=${restored ? "release" : "hold"} target=${target} strictBottom=${isViewportAtStrictBottom(snapshot) ? "1" : "0"} ${formatViewportResizeTransaction(tx)} anchor=${formatViewportReadAnchor(tx.anchor)} ${formatScrollSnapshot(snapshot)} ${formatDomScrollState(readDomScrollState())}`);
     return restored;
   }
@@ -1998,6 +2006,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         if (tx.releaseTimer !== null) {
           try { window.clearTimeout(tx.releaseTimer); } catch {}
         }
+        tx.anchor.marker?.dispose();
         viewportResizeTransaction = null;
         if (viewportReadAnchor === tx.anchor) viewportReadAnchor = null;
         try { syncViewportHeight(`expired.${source}`); } catch {}
@@ -2039,7 +2048,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       const target = afterSyncSnapshot ? resolveViewportAnchorTarget(tx.anchor, afterSyncSnapshot) : tx.anchor.viewportY;
       // 隐藏后滚动条没有布局，超时后只核对缓冲区的阅读行。
       const drifted = !afterSyncSnapshot
-        || Math.abs(afterSyncSnapshot.viewportY - target) > VIEWPORT_ROW_TOLERANCE
+        || !isViewportAnchorRestored(tx.anchor, afterSyncSnapshot, target)
         || ((!txExpired || afterSyncDom?.clientHeight !== 0) && hasViewportMismatch(afterSyncSnapshot, afterSyncDom));
       if (drifted && !forceRelease) {
         logScrollDiagnostic(`resize-anchor.release-read-anchor.post-sync-drift source=${source} target=${target} ${formatViewportResizeTransaction(tx)} anchor=${formatViewportReadAnchor(tx.anchor)} ${formatScrollSnapshot(afterSyncSnapshot)} ${formatDomScrollState(afterSyncDom)}`);
@@ -2049,6 +2058,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       }
       logScrollDiagnostic(`resize-anchor.release-read-anchor source=${source} ${formatViewportResizeTransaction(tx)} anchor=${formatViewportReadAnchor(tx.anchor)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
     }
+    tx.anchor.marker?.dispose();
     viewportResizeTransaction = null;
     if (viewportReadAnchor === tx.anchor) viewportReadAnchor = null;
     logScrollDiagnostic(`resize-anchor.release source=${source} ${formatViewportResizeTransaction(tx)} anchor=${formatViewportReadAnchor(tx.anchor)} ${formatScrollSnapshot(readScrollSnapshot())} ${formatDomScrollState(readDomScrollState())}`);
@@ -2087,6 +2097,19 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     return anchor;
   }
 
+  /** 列数未变时，使用随历史淘汰自动前移的正文行号。 */
+  function trackedViewportLine(anchor: ViewportReadAnchor): number | undefined {
+    if (!anchor.marker || anchor.marker.isDisposed || term?.cols !== anchor.cols || term.buffer.active.type !== "normal") return;
+    return anchor.marker.line;
+  }
+
+  /** 有准确的正文行号时，即使只缩小一行也要恢复到同一行。 */
+  function isViewportAnchorRestored(anchor: ViewportReadAnchor, snapshot: TerminalScrollSnapshot, target: number): boolean {
+    if (anchor.isAtBottom) return isViewportAtStrictBottom(snapshot);
+    const tolerance = trackedViewportLine(anchor) === undefined ? VIEWPORT_ROW_TOLERANCE : 0;
+    return Math.abs(snapshot.viewportY - target) <= tolerance;
+  }
+
   /**
    * 根据当前 buffer 长度计算锚点应恢复到的 viewportY。
    * @param anchor 阅读锚点
@@ -2100,7 +2123,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     if (anchor.isAtBottom) return baseY;
     const currentCols = term?.cols || 0;
     if (!anchor.cols || !currentCols || anchor.cols === currentCols) {
-      return Math.max(0, Math.min(baseY, Math.round(anchor.viewportY)));
+      return Math.max(0, Math.min(baseY, trackedViewportLine(anchor) ?? Math.round(anchor.viewportY)));
     }
     return Math.max(0, Math.min(baseY, Math.round(baseY * anchor.ratio)));
   }
@@ -2134,9 +2157,14 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       else if (tx) waitViewportResizeTransaction(source);
       return false;
     }
-    if (!anchor.isAtBottom && !tx && snapshot.baseY >= anchor.baseY && Math.abs(snapshot.viewportY - anchor.viewportY) <= VIEWPORT_ROW_TOLERANCE) {
-      viewportReadAnchor = null;
-      return true;
+    if (!anchor.isAtBottom && !tx && snapshot.baseY >= anchor.baseY) {
+      // 历史满后 xterm 会随淘汰行数前移视口，停滚后写回旧行号反而会挪走正在读的正文。
+      const trimmed = snapshot.baseY === term.options.scrollback && snapshot.viewportY < anchor.viewportY
+        && term.cols === anchor.cols && term.rows === anchor.rows;
+      if (trimmed || Math.abs(snapshot.viewportY - anchor.viewportY) <= VIEWPORT_ROW_TOLERANCE) {
+        viewportReadAnchor = null;
+        return true;
+      }
     }
     const rebuildReason = tx ? getViewportResizeRebuildReason(snapshot) : null;
     if (tx && rebuildReason) {
@@ -2166,9 +2194,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       return false;
     }
     const target = resolveViewportAnchorTarget(anchor, snapshot);
-    const restored = anchor.isAtBottom
-      ? isViewportAtStrictBottom(snapshot)
-      : Math.abs(snapshot.viewportY - target) <= VIEWPORT_ROW_TOLERANCE;
+    const restored = isViewportAnchorRestored(anchor, snapshot, target);
     if (restored) {
       if (anchor.isAtBottom) {
         try { syncFollowBottomDomScrollbar(`anchor-settled.${source}`); } catch {}
@@ -2204,14 +2230,16 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
   }
 
   /**
-   * 读取当前 xterm 渲染行高。
+   * 读取 xterm 换算滚动位置时使用的行高。
    */
   function readTerminalLineHeightPx(): number {
     try {
       const core: any = (term as any)?._core;
-      const dims = core?._renderService?.dimensions?.css?.cell || {};
-      const cellH = Number(dims?.height || 0);
-      if (cellH && isFinite(cellH)) return cellH;
+      // CSS 行高由取整后的画布高度反推，长历史下累积误差会把正文推移数行。
+      const rowHeight = core?.viewport?._currentRowHeight;
+      if (Number.isFinite(rowHeight) && rowHeight > 0) return rowHeight;
+      const cellHeight = core?._renderService?.dimensions?.css?.cell?.height;
+      if (Number.isFinite(cellHeight) && cellHeight > 0) return cellHeight;
     } catch {}
     const dom = readDomScrollState();
     const snapshot = readScrollSnapshot();
@@ -2325,9 +2353,15 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         try { markViewportUserScroll("viewport.input"); } catch {}
         viewportReadAnchor = null;
       };
-      const onWheelIntent = (_event: WheelEvent) => {
+      const onWheelIntent = (event: WheelEvent) => {
         try { markViewportUserScroll("wheel"); } catch {}
         viewportReadAnchor = null;
+        if (!event.deltaY || event.shiftKey || term?.buffer.active.type !== "normal" || term.modes?.mouseTrackingMode !== "none") return;
+        const view = (term as any)._core?.viewport;
+        // 标记用掉后，新输出仍可能排队刷新滚动条。无待刷新帧时保留同帧前一格的位移。
+        if (typeof view?.syncScrollArea !== "function" || (!view._ignoreNextScrollEvent && view._refreshAnimationFrame == null)) return;
+        view.syncScrollArea(true);
+        view._ignoreNextScrollEvent = false;
       };
       const onPointerDownIntent = (event: PointerEvent) => {
         try { markViewportPointerDragStart("pointerdown", event, viewport); } catch {}
@@ -2593,21 +2627,9 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       if (!viewport) return;
 
       const maxScrollTop = Math.max(0, viewport.scrollHeight - viewport.clientHeight);
-      const baseY = Math.max(0, Number(effective.baseY || 0));
       const viewportY = Math.max(0, Number(effective.viewportY || 0));
-
-      let perLinePx = 0;
-      try {
-        const core: any = (term as any)?._core;
-        const dims = core?._renderService?.dimensions?.css?.cell || {};
-        const cellH = Number(dims?.height || 0);
-        if (cellH && isFinite(cellH)) perLinePx = cellH;
-      } catch {}
-      // 若拿不到 cell 尺寸，则用最大可滚动距离反推每行像素（maxScrollTop ≈ baseY * lineHeightPx）
-      if (!perLinePx && baseY > 0 && maxScrollTop > 0) {
-        perLinePx = maxScrollTop / baseY;
-      }
-      if (!perLinePx || !isFinite(perLinePx) || perLinePx <= 0) return;
+      const perLinePx = readTerminalLineHeightPx();
+      if (!perLinePx) return;
 
       const target = Math.round(viewportY * perLinePx);
       const clamped = Math.max(0, Math.min(target, maxScrollTop));

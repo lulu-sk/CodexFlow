@@ -89,6 +89,142 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(userOnly.mock.calls).toEqual([["\r", true], ["\r", true]]);
   });
 
+  /** 模拟浏览器尚未派发终端写入滚动位置产生的事件。 */
+  async function preparePendingScroll(lagRows = 0) {
+    await renderTerminal("line\r\n".repeat(80));
+    const view = (term as any)._core.viewport;
+    const el = term.element!.querySelector<HTMLElement>(".xterm-viewport")!;
+    Object.defineProperty(el, "offsetParent", { value: term.element });
+    view._currentRowHeight = 23 / 1.5;
+    const top = term.buffer.active.viewportY;
+    el.scrollTop = (top - lagRows) * view._currentRowHeight;
+    view._ignoreNextScrollEvent = true;
+    const screen = term.element!.querySelector(".xterm-screen")!;
+    return { view, el, screen, top };
+  }
+
+  it("小数缩放留下滚动忽略标记时，第一格滚轮仍会移动终端正文", async () => {
+    const { view, el, screen, top } = await preparePendingScroll();
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, shiftKey: true, bubbles: true }));
+    expect(view._ignoreNextScrollEvent).toBe(true);
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    expect(term.buffer.active.viewportY).toBe(top - 5);
+    view._ignoreNextScrollEvent = true;
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: 80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    expect(term.buffer.active.viewportY).toBe(top);
+    expect(outbound).toEqual([]);
+  });
+
+  it("贴底时滚动条落后于输出，继续向下滚仍跟随新行", async () => {
+    const { el, screen, top } = await preparePendingScroll(12);
+    expect(top).toBe(term.buffer.active.baseY);
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: 80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    await renderTerminal("next\r\n");
+    expect(term.buffer.active.baseY).toBeGreaterThan(top);
+    expect(term.buffer.active.viewportY).toBe(term.buffer.active.baseY);
+  });
+
+  /** 填满历史后上翻，保留能核对阅读位置的行号。 */
+  async function prepareFullHistory() {
+    const { view, el, screen } = await preparePendingScroll();
+    await renderTerminal(Array.from({ length: 10000 }, (_, i) => i + "\r\n").join(""));
+    const buffer = term.buffer.active;
+    expect(buffer.baseY).toBe(10000);
+    term.scrollLines(-100);
+    return { view, el, screen, buffer };
+  }
+
+  it.each([true, false])("历史已满时回看，新增 20 行后向上滚一格仍向前读 5 行，忽略标记=%s", async (ignoreNext) => {
+    const { view, el, screen, buffer } = await prepareFullHistory();
+    const top = buffer.viewportY;
+    const first = Number(buffer.getLine(top)!.translateToString(true));
+    // 历史淘汰了最早的 20 行，滚动条仍停在上一帧的位置。
+    await new Promise<void>((done) => term.write("next\r\n".repeat(20), done));
+    expect(buffer.viewportY).toBe(top - 20);
+    expect(view._refreshAnimationFrame).not.toBeNull();
+    el.scrollTop = top * view._currentRowHeight;
+    view._ignoreNextScrollEvent = ignoreNext;
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(String(first - 5));
+  });
+
+  it("满历史回看时暂停滚轮，新输出淘汰旧行后仍停在同一段正文", async () => {
+    const { el, screen, buffer } = await prepareFullHistory();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(10000);
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    expect(buffer.viewportY).toBe(9895);
+    const first = buffer.getLine(buffer.viewportY)!.translateToString(true);
+    await renderTerminal("next\r\n".repeat(3));
+    expect(buffer.viewportY).toBe(9892);
+    expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(first);
+    // 停滚后再执行阅读位置校正，不应写回淘汰前的行号。
+    clock.mockReturnValue(10800);
+    await new Promise<void>((done) => requestAnimationFrame(() => done()));
+    expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(first);
+  });
+
+  it("满历史回看时画布取整导致行高不同，恢复滚动条不挪动正文", async () => {
+    term.resize(term.cols, 29);
+    const { view, el, buffer } = await prepareFullHistory();
+    // 150% 缩放下 29 行的画布取整为 445 像素，滚动仍按每行 23 / 1.5 像素换算。
+    const canvasHeight = Math.round(view._currentRowHeight * term.rows);
+    (term as any)._core._renderService.dimensions.css.cell.height = canvasHeight / term.rows;
+    Object.defineProperties(el, {
+      clientHeight: { value: canvasHeight },
+      scrollHeight: { value: Math.round(buffer.length * view._currentRowHeight) },
+    });
+    view.syncScrollArea(true);
+    el.dispatchEvent(new Event("scroll"));
+    const first = buffer.getLine(buffer.viewportY)!.translateToString(true);
+    adapter.restoreScrollSnapshot(adapter.getScrollSnapshot());
+    el.dispatchEvent(new Event("scroll"));
+    expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(first);
+  });
+
+  it("满历史回看时变矮再变高，持续输出期间仍显示原来的首行", async () => {
+    term.resize(term.cols, 32);
+    const { screen, buffer } = await prepareFullHistory();
+    const first = buffer.getLine(buffer.viewportY)!.translateToString(true);
+    const markers = term.markers.length;
+    for (const rows of [31, 32]) {
+      adapter.resizeTo!({ cols: term.cols, rows });
+      expect(term.rows).toBe(rows);
+      expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(first);
+      await renderTerminal("next\r\n".repeat(3));
+      await new Promise<void>((done) => requestAnimationFrame(() => done()));
+      expect(buffer.getLine(buffer.viewportY)!.translateToString(true)).toBe(first);
+    }
+    // 用户重新滚动后，缩放期间跟踪的行应当释放。
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    expect(term.markers).toHaveLength(markers);
+  });
+
+  it("同一帧内连续向上滚两格，滚动事件派发后累计移动 10 行", async () => {
+    const { el, screen, top } = await preparePendingScroll();
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -80, bubbles: true }));
+    el.dispatchEvent(new Event("scroll"));
+    expect(term.buffer.active.viewportY).toBe(top - 10);
+  });
+
+  it.each([false, true])("全屏滚动只加速实时回显，快照=%s", async (snapshot) => {
+    await renderTerminal("\x1b[?1049h\x1b[?1002h\x1b[?1006h");
+    vi.spyOn((term as any)._core._mouseService, "getMouseReportCoords").mockReturnValue({ col: 1, row: 0, x: 8, y: 0 });
+    const screen = term.element!.querySelector(".xterm-screen")!;
+    screen.dispatchEvent(new WheelEvent("wheel", { deltaY: -1, deltaMode: 1, bubbles: true }));
+    expect(outbound).toHaveLength(1);
+    const write = vi.spyOn(term, "write");
+    adapter.write("x".repeat(2048), snapshot);
+    expect(write).toHaveBeenCalledTimes(snapshot ? 0 : 1);
+    await vi.waitFor(() => expect(adapter.hasPendingWriteWork?.()).toBe(false));
+    expect(write).toHaveBeenCalledTimes(1);
+  });
+
   it("窗口不可见、没有绘制帧时，大块输出仍会及时解析并应答询问，恢复后不重复写入", async () => {
     let frame: FrameRequestCallback = () => {};
     vi.spyOn(window, "requestAnimationFrame").mockImplementation(callback => { frame = callback; return 1; });
