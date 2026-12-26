@@ -412,6 +412,40 @@ describe("TerminalAdapter（持续底部跟随）", () => {
     adapter.dispose();
   });
 
+  it("回翻后隐藏标签，重排超时后不会重复排帧或一直重试", async () => {
+    vi.stubGlobal("performance", { now: Date.now });
+    const { adapter, terminal, viewport } = createMountedAdapter();
+    await vi.advanceTimersByTimeAsync(1000);
+    viewport.dispatchEvent(new WheelEvent("wheel", { deltaY: -120, bubbles: true }));
+    moveAwayFromBottom(terminal, 6);
+    await vi.advanceTimersByTimeAsync(800);
+
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal("requestAnimationFrame", (cb: FrameRequestCallback) => frames.push(cb));
+    adapter.resizeTo?.({ cols: 80, rows: 23 }, "tab-switch");
+    // 可见时仍应校正偏差，但同步重入只能排一帧。
+    terminal.__setViewportScrollTop(0);
+    await vi.advanceTimersByTimeAsync(6000);
+    expect(frames).toHaveLength(1);
+    frames.shift()!(performance.now());
+    expect(frames).toHaveLength(1);
+
+    // 隐藏后浏览器没有可滚动区域，但缓冲区仍停在阅读行。
+    Object.defineProperties(viewport, {
+      clientHeight: { value: 0 },
+      scrollHeight: { value: 0 },
+      scrollTop: { value: 0 },
+    });
+    for (let i = 0; i < 16; i++) {
+      for (const run of frames.splice(0)) run(performance.now());
+      expect(frames.length).toBeLessThanOrEqual(1);
+    }
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(frames).toHaveLength(0);
+    expect(terminal.__activeBuffer.viewportY).toBe(6);
+    adapter.dispose();
+  });
+
   it("尺寸重排期间拖动滚动条不会被底部锚点覆盖", async () => {
     const { adapter, terminal, viewport } = createMountedAdapter();
     mockViewportRect(viewport);
