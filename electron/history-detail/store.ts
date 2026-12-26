@@ -34,7 +34,7 @@ export class HistoryDetailStore {
   private messages: Message[] = [];
   private claudeFilePaths?: Promise<Map<string, string>>;
   private closed = false;
-  private queries = new Map<string, { views: any[]; result: DetailQueryResult }>();
+  private queries = new Map<string, { views: any[] }>();
   private localResources = new Map<string, LocalImageLocator>();
   private metadata!: Omit<DetailSnapshot, "token">;
   private ordinal = 0;
@@ -507,18 +507,21 @@ export class HistoryDetailStore {
       for (const match of matches) match.image = this.resourceURLs({ ...match.image }, token, match.path);
     if (Buffer.byteLength(JSON.stringify(result, (_key, value) => value instanceof Map ? [...value] : value instanceof Set ? [...value] : value)) > DETAIL_MAX_CATALOGUE_BYTES)
       throw new Error("历史查询目录超过安全预算，请缩小筛选范围");
-    this.queries.set(result.queryId, { views, result });
+    this.queries.set(result.queryId, { views });
     while (this.queries.size > 3) this.queries.delete(this.queries.keys().next().value!);
     return result;
   }
 
   /** 输出轻量占位视图；可见正文由独立页面请求读取，不用摘要参与搜索或文件操作。 */
   private lightView(view: any, token: string): DetailView {
+    // 每次访问 text 都会查一次数据库，先取出来，下面三处共用。
+    const items = view.message.content.map((item: any) => ({ ...item }));
     // 仅相同正文可以跨查询沿用，防止文件重写后相同序号显示旧内容。
     const { outputFiles, ...summary } = view;
-    const bodyVersion = cacheHash(JSON.stringify(outputFiles ? [view.message, outputFiles] : view.message));
-    return { ...summary, bodyVersion, message: { ...view.message, bodyPending: true, textLength: view.message.content.reduce((n: number, item: any) => n + item.text.length, 0),
-      content: view.message.content.map((item: any) => {
+    const message = { ...view.message, content: items };
+    const bodyVersion = cacheHash(JSON.stringify(outputFiles ? [message, outputFiles] : message));
+    return { ...summary, bodyVersion, message: { ...view.message, bodyPending: true, textLength: items.reduce((n: number, item: any) => n + item.text.length, 0),
+      content: items.map((item: any) => {
         const { text, ...rest } = item;
         return this.resourceURLs({ ...rest, text: text.trim() ? "…" : "" }, token);
       }) } };

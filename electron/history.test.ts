@@ -20,7 +20,7 @@ vi.mock("./wsl", async (importOriginal) => {
   };
 });
 
-import { listHistory, listHistorySplit, readHistoryFile } from "./history";
+import { detectRuntimeShellFromContent, listHistory, listHistorySplit, readHistoryFile } from "./history";
 
 const tempDirs: string[] = [];
 
@@ -1635,5 +1635,30 @@ describe("electron/history.readHistoryFile", () => {
 
     expect(imageItem).toBeTruthy();
     expect(imageItem?.localPath).toBe(forwardSlashPath);
+  });
+});
+
+describe("从正文识别终端类型", () => {
+  const context = (shell: string) => `<environment_context>\n<shell>${shell}</shell>\n</environment_context>`;
+
+  it.each([
+    ["普通写法", context("powershell"), "windows"],
+    ["换行仍是转义写法", JSON.stringify({ text: context("bash") }), "wsl"],
+    ["标记大写并带属性", '前文 <ENVIRONMENT_CONTEXT a="b"><shell>pwsh</shell></ENVIRONMENT_CONTEXT>', "windows"],
+    ["标记名后面紧跟转义换行", "<environment_context\\n><shell>zsh</shell></environment_context>", "wsl"],
+    ["没有标记", "<shell>bash</shell> 环境说明", "unknown"],
+    ["标记没有结束", "<environment_context><shell>bash</shell>", "unknown"],
+  ])("%s", (_name, text, expected) => {
+    expect(detectRuntimeShellFromContent(undefined, text)).toBe(expected);
+  });
+
+  it("没有标记时不复制整段文字", () => {
+    const replace = vi.spyOn(String.prototype, "replace");
+    try {
+      expect(detectRuntimeShellFromContent(undefined, "正文\\r\\n".repeat(20_000))).toBe("unknown");
+      expect(replace).not.toHaveBeenCalled();
+    } finally {
+      replace.mockRestore();
+    }
   });
 });
