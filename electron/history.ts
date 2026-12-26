@@ -223,7 +223,8 @@ function classifyRuntimeShell(raw?: string): RuntimeShell {
 
 function extractShellFromEnvironmentContext(source?: string): string | null {
   try {
-    if (!source) return null;
+    // 下面的替换会把整段文字复制两遍。大会话里一直没有这个标记时，每读一块都要白做一次，所以先看有没有。
+    if (!source || !/<environment_context/i.test(source)) return null;
     let text = String(source);
     text = text.replace(/\\r/g, '\r').replace(/\\n/g, '\n');
     const envRe = /<environment_context\b[^>]*>([\s\S]*?)<\/environment_context>/gi;

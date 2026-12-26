@@ -15,7 +15,8 @@ import { Compressor } from "zstd-napi";
 import { fork } from "node:child_process";
 import { once } from "node:events";
 import { pathToFileURL } from "node:url";
-import { DETAIL_INDEX_BYTES } from "./contracts";
+import { DETAIL_INDEX_BYTES, type DetailView } from "./contracts";
+import { cacheHash } from "./cache-layout";
 
 const directories: string[] = [];
 const stores: HistoryDetailStore[] = [];
@@ -39,6 +40,18 @@ function message(role: string, text: string) {
 /** 去掉索引专用字段后逐字对照原解析结果。 */
 function comparable(messages: any[]) {
   return messages.map(({ stableId, ...message }) => ({ ...message, content: message.content.map(({ bodyId, textLength, ...item }: any) => item) }));
+}
+
+/** 占位视图的正文版本、长度和空白标记都按完整消息核对。带成品文件的页面，版本要连文件一起算。 */
+function assertLightViews(store: HistoryDetailStore, views: DetailView[]) {
+  const complete: any[] = [...(store as any).queries.values()].at(-1).views;
+  for (const { originalIndex, bodyVersion, message: light } of views) {
+    const full = (store as any).messages[originalIndex];
+    const files = complete.find((view) => view.originalIndex === originalIndex).outputFiles;
+    assert.equal(bodyVersion, cacheHash(JSON.stringify(files ? [full, files] : full)));
+    assert.equal(light.textLength, full.content.reduce((total: number, item: any) => total + item.text.length, 0));
+    assert.deepEqual(light.content.map((item) => item.text), full.content.map((item: any) => item.text.trim() ? "…" : ""));
+  }
 }
 
 /** 登记数据库，断言失败时也释放文件句柄。 */
@@ -354,7 +367,15 @@ describe("历史正文索引兼容", () => {
     assert.deepEqual(outputs, [["change", ["reports/review.pdf"]]]);
     assert.ok(query.views.every((view) => !view.outputFiles));
     assert.deepEqual(comparable(full.map((view) => view.message)), legacy.messages);
-    assert.ok(query.views.every((view) => view.message.content.every((item) => item.text.length <= 1)));
+    assertLightViews(store, query.views);
+    const version = query.views[0].bodyVersion;
+    const { bodyId, text } = (store as any).messages[query.views[0].originalIndex].content[0];
+    for (const body of [" \n", text]) {
+      (store as any).updateBody.run(body, bodyId);
+      const { views } = store.query({ filter, search: "", mode: "message" }, "capability");
+      assertLightViews(store, views);
+      assert.equal(views.some((view) => view.bodyVersion === version), body === text);
+    }
     for (const mode of ["message", "occurrence"] as const) {
       for (const search of ["needle", "user", "function", "不存在"]) {
         const indexed = store.query({ filter, search, mode }, "capability");
@@ -391,6 +412,7 @@ describe("历史正文索引兼容", () => {
     for (const key of Object.keys(filter)) (filter as any)[key] = true;
     const query = store.query({ filter, search: "", mode: "message" }, "capability");
     assert.ok(!JSON.stringify(query).includes(PNG));
+    assertLightViews(store, query.views);
     const pathOnly = [...query.inlineImages.matchesByTextItemKey.values()].flat().find((match) => match.path === "/home/example/unbound-preview.png");
     assert.match(pathOnly?.image.src || "", /^codexflow-history:\/\//);
     assert.equal(store.resource(new URL(pathOnly!.image.src!).pathname.slice(1)).localPath, pathOnly!.path);
