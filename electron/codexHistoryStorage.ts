@@ -6,13 +6,17 @@ import { Readable } from "node:stream";
 import { setImmediate as yieldToEventLoop, setTimeout as delay } from "node:timers/promises";
 
 export type CodexHistoryDependency = { filePath: string; signature: string };
-export type CodexHistoryReadOptions = { end?: number; requireEnd?: boolean; maxBytes?: number; signal?: AbortSignal; text?: boolean };
+/** 上次读完时的进度，保留首块、续读位置前一块和当时末尾的原文，用于核对已读内容没有变化。 */
+export type CodexHistoryMark = { stat: fs.Stats; size: number; start: number; boundary: number; head: Buffer; tail: Buffer; last: Buffer };
+export type CodexHistoryReadOptions = { start?: number; end?: number; requireEnd?: boolean; maxBytes?: number; signal?: AbortSignal; text?: boolean };
 /** 明确区分固定读取预算超限与可重试的临时文件错误。 */
 export class CodexHistoryReadLimitError extends Error {
   /** 保留既有错误文案，供索引器识别无变化文件的确定性失败。 */
   constructor(message: string) { super(message); this.name = "CodexHistoryReadLimitError"; }
 }
 const DEFAULT_MAX_BYTES = 1024 * 1024 * 1024;
+/** 每次读取都落在这个大小的整块边界上，从中间续读时分块与完整读取一致。 */
+export const CODEX_HISTORY_BLOCK_BYTES = 32 * 1024;
 let activeDecoders = 0;
 const decoderWaiters: Array<() => void> = [];
 
@@ -136,7 +140,20 @@ export class CodexHistorySource {
     }
   }
 
-  /** 按原始 JSONL 字节读取；end 是有意的前缀边界，maxBytes 是超限即失败的资源上限。 */
+  /** 判断文件在上次打开后没动过，或只追加过内容，读的过程中追加的也算；换了文件、变短、没变长但动过或原文对不上时都要从头读取。 */
+  async isAppendedAfter(mark: CodexHistoryMark): Promise<boolean> {
+    const { size, mtimeMs, ctimeMs } = this.stat;
+    const untouched = size === mark.stat.size && mtimeMs === mark.stat.mtimeMs && ctimeMs === mark.stat.ctimeMs;
+    if (this.compressed || size < mark.size || (size <= mark.stat.size && !untouched) || !isSameHistoryFileIdentity(this.stat, mark.stat)) return false;
+    for (const [position, expected] of [[0, mark.head], [mark.boundary - mark.tail.length, mark.tail], [mark.boundary, mark.last]] as const) {
+      const actual = Buffer.alloc(expected.length);
+      await this.handle.read(actual, 0, actual.length, position);
+      if (!actual.equals(expected)) return false;
+    }
+    return true;
+  }
+
+  /** 按原始 JSONL 字节读取；start 只用于未压缩文件的续读，end 是有意的前缀边界，maxBytes 是超限即失败的资源上限。 */
   async *chunks(options: CodexHistoryReadOptions = {}): AsyncGenerator<Buffer> {
     const { signal, end, maxBytes = DEFAULT_MAX_BYTES } = options;
     signal?.throwIfAborted();
@@ -147,15 +164,15 @@ export class CodexHistorySource {
       const binding: typeof import("zstd-napi/binding") | undefined = this.compressed ? require("zstd-napi/binding") : undefined;
       const decoder = binding ? new binding.DCtx() : undefined;
       if (decoder && binding) decoder.setParameter(binding.DParameter.windowLogMax, 26);
-      let position = 0;
-      let decodedBytes = 0;
+      let position = options.start ?? 0;
+      let decodedBytes = position;
       let frameRemaining = 0;
       let steps = 0;
       let sawInput = false;
       while (true) {
         signal?.throwIfAborted();
-        const input = Buffer.allocUnsafe(32 * 1024);
-        const { bytesRead } = await this.handle.read(input, 0, input.length, position);
+        const input = Buffer.allocUnsafe(CODEX_HISTORY_BLOCK_BYTES);
+        const { bytesRead } = await this.handle.read(input, 0, input.length - position % input.length, position);
         if (!bytesRead) break;
         sawInput = true;
         position += bytesRead;

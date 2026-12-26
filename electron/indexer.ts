@@ -5,6 +5,7 @@ import fs from "node:fs";
 import { promises as fsp } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { BrowserWindow } from "electron";
 import { perfLogger } from "./log";
 import { getDebugConfig } from "./debugConfig";
@@ -33,7 +34,7 @@ import { parseGrokSessionFile, readGrokChildren } from "./agentSessions/grok/par
 import { filterCodexHistoryPreviewText, isWinOrWslPathLineForPreview } from "./agentSessions/shared/preview";
 import { estimateHistoryDetailBytes, HISTORY_DETAIL_CACHE_BYTES } from "./agentSessions/shared/detail-cache-budget";
 import { isNewerCodexRollout, openCodexHistoryStream, selectCurrentHistorySummaries } from "./codexRollout";
-import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CodexHistoryReadLimitError, type CodexHistoryDependency } from "./codexHistoryStorage";
+import { isCodexHistoryFile, resolveCodexHistoryFileSync, areCodexHistoryDependenciesCurrent, CODEX_HISTORY_BLOCK_BYTES, CodexHistoryReadLimitError, type CodexHistoryDependency, type CodexHistoryMark } from "./codexHistoryStorage";
 import {
   buildCodexRelationDeletePlan,
   extractCodexSessionRelationship,
@@ -80,11 +81,12 @@ type Details = {
   codexRelationship?: CodexSessionRelationship;
   codexHistoryDependencies?: CodexHistoryDependency[];
   codexInput?: ReturnType<typeof parseCodexTurnInput>;
+  codexResumedAt?: number;
 };
 
 type PersistIndex = {
   version: string;
-  files: Record<string, { sig: FileSig; summary: IndexSummary }>; // filePath -> summary
+  files: Record<string, { sig: FileSig; summary: IndexSummary; resumedAt?: number }>; // filePath -> summary，resumedAt 是从头解析之后第一次续读的时间
   savedAt: number;
 };
 
@@ -148,7 +150,10 @@ function writeIndexedFile(ix: PersistIndex, key: string, entry?: PersistIndex["f
     }
   }
   if (entry) ix.files[key] = entry;
-  else delete ix.files[key];
+  else {
+    delete ix.files[key];
+    codexProgress.delete(key);
+  }
 }
 
 /** 增量事件只查该会话的记录版本，列表真正被读取时再全量排序。 */
@@ -213,6 +218,7 @@ const g: any = global as any;
 if (!g.__indexer) g.__indexer = {};
 const PERSIST_DEBOUNCE_MS = 2_000;
 const PERSIST_MAX_WAIT_MS = 15_000;
+const PERSIST_RETRY_MS = 30_000;
 
 type PersistWriteState = {
   timer: NodeJS.Timeout | null;
@@ -221,6 +227,7 @@ type PersistWriteState = {
   pendingDetails: boolean;
   firstPendingAt: number;
   lastPendingAt: number;
+  retryAt: number; // 写入失败后的重试时间，只在没有新变更时用
   index?: PersistIndex;
   details?: PersistDetails;
   waiters: Array<() => void>;
@@ -250,6 +257,7 @@ type CodexRelationIndexState = {
 
 let historyReconcilerRuntimePort: HistoryReconcilerRuntimePort | null = null;
 let historyIndexerLifecycleGeneration = 0;
+let historyIndexerStartedAt = 0;
 let historyIndexerLifecycleQueue: Promise<void> = Promise.resolve();
 let historyRootDiscoveryRetryTimer: NodeJS.Timeout | undefined;
 const activeWslHistoryRoots = new Map<string, { providerId: ProviderId; distro: string; isActive: () => boolean }>();
@@ -315,6 +323,7 @@ function getPersistWriteState(): PersistWriteState {
       pendingDetails: false,
       firstPendingAt: 0,
       lastPendingAt: 0,
+      retryAt: 0,
       waiters: [],
     } as PersistWriteState;
   }
@@ -329,10 +338,8 @@ function getPersistWriteState(): PersistWriteState {
  */
 function schedulePersistWrite(index?: PersistIndex, details?: PersistDetails): void {
   const state = getPersistWriteState();
-  const alreadyPending = state.pendingIndex || state.pendingDetails;
-  const now = Date.now();
-  if (!alreadyPending) state.firstPendingAt = now;
-  state.lastPendingAt = now;
+  state.lastPendingAt = Date.now();
+  if (!state.firstPendingAt) state.firstPendingAt = state.lastPendingAt;
   if (index) {
     state.pendingIndex = true;
     state.index = index;
@@ -355,17 +362,16 @@ function invalidateIndexedSummaryCache(): void {
 function schedulePersistFlush(): void {
   const state = getPersistWriteState();
   if (state.running || (!state.pendingIndex && !state.pendingDetails)) return;
-  const now = Date.now();
-  const firstPendingAt = state.firstPendingAt > 0 ? state.firstPendingAt : now;
-  const lastPendingAt = state.lastPendingAt > 0 ? state.lastPendingAt : now;
-  const deadline = Math.min(lastPendingAt + PERSIST_DEBOUNCE_MS, firstPendingAt + PERSIST_MAX_WAIT_MS);
+  const deadline = state.firstPendingAt
+    ? Math.min(state.lastPendingAt + PERSIST_DEBOUNCE_MS, state.firstPendingAt + PERSIST_MAX_WAIT_MS)
+    : state.retryAt;
   if (state.timer) {
     try { clearTimeout(state.timer); } catch {}
   }
   state.timer = setTimeout(() => {
     state.timer = null;
     void flushPersistWrites();
-  }, Math.max(0, deadline - now));
+  }, Math.max(0, deadline - Date.now()));
 }
 
 /** 让出一次事件循环，避免缓存序列化连续占用主线程。 */
@@ -373,36 +379,35 @@ function yieldPersistSerialization(): Promise<void> {
   return new Promise<void>((resolve) => setImmediate(resolve));
 }
 
+/** 攒够这么多字符才写一次盘：太碎往返多，太大内存冲高。 */
+const PERSIST_CHUNK_CHARS = 32 * 1024;
+
 /** 分段序列化索引缓存，避免对整个大对象执行一次长时间 JSON.stringify。 */
-async function serializeIndexForPersist(index: PersistIndex): Promise<string> {
-  const parts: string[] = [
-    "{\"version\":",
-    JSON.stringify(String(index.version || VERSION)),
-    ",\"files\":{"
-  ];
+async function* serializeIndexForPersist(index: PersistIndex): AsyncGenerator<string> {
+  let part = `{"version":${JSON.stringify(String(index.version || VERSION))},"files":{`;
   const entries = Object.entries(index.files || {});
   let first = true;
   for (let i = 0; i < entries.length; i += 1) {
     const [key, value] = entries[i];
     let serialized = "null";
     try { serialized = JSON.stringify(value) ?? "null"; } catch {}
-    if (!first) parts.push(",");
+    part += `${first ? "" : ","}${JSON.stringify(key)}:${serialized}`;
     first = false;
-    parts.push(JSON.stringify(key), ":", serialized);
-    if ((i + 1) % 32 === 0) await yieldPersistSerialization();
+    if ((i + 1) % 32 === 0) {
+      if (part.length >= PERSIST_CHUNK_CHARS) {
+        yield part;
+        part = "";
+      }
+      await yieldPersistSerialization();
+    }
   }
   const savedAt = Number(index.savedAt);
-  parts.push("},\"savedAt\":", String(Number.isFinite(savedAt) ? savedAt : 0), "}");
-  return parts.join("");
+  yield `${part}},"savedAt":${Number.isFinite(savedAt) ? savedAt : 0}}`;
 }
 
 /** 分段序列化详情缓存，并在每个条目内移除完整消息正文。 */
-async function serializeDetailsForPersist(details: PersistDetails): Promise<string> {
-  const parts: string[] = [
-    "{\"version\":",
-    JSON.stringify(VERSION),
-    ",\"files\":{"
-  ];
+async function* serializeDetailsForPersist(details: PersistDetails): AsyncGenerator<string> {
+  let part = `{"version":${JSON.stringify(VERSION)},"files":{`;
   const entries = Object.entries(details.files || {});
   let first = true;
   for (let i = 0; i < entries.length; i += 1) {
@@ -411,15 +416,32 @@ async function serializeDetailsForPersist(details: PersistDetails): Promise<stri
     const normalizedEntry = { sig: entry.sig, details: stripDetailsForPersist(entry.details) };
     let serialized = "null";
     try { serialized = JSON.stringify(normalizedEntry) ?? "null"; } catch {}
-    if (!first) parts.push(",");
+    part += `${first ? "" : ","}${JSON.stringify(key)}:${serialized}`;
     first = false;
-    parts.push(JSON.stringify(key), ":", serialized);
-    if ((i + 1) % 32 === 0) await yieldPersistSerialization();
+    if ((i + 1) % 32 === 0) {
+      if (part.length >= PERSIST_CHUNK_CHARS) {
+        yield part;
+        part = "";
+      }
+      await yieldPersistSerialization();
+    }
   }
   const rawSavedAt = Number(details.savedAt);
   const savedAt = Number.isFinite(rawSavedAt) && rawSavedAt > 0 ? rawSavedAt : Date.now();
-  parts.push("},\"savedAt\":", String(savedAt), "}");
-  return parts.join("");
+  yield `${part}},"savedAt":${savedAt}}`;
+}
+
+/** 边序列化边写临时文件，完成后再替换正式文件；中途失败或退出时旧缓存仍然完整。 */
+async function writePersistFile(filePath: string, body: AsyncGenerator<string>): Promise<void> {
+  const temporary = `${filePath}.tmp`;
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  try {
+    await fsp.writeFile(temporary, body, "utf8");
+    await fsp.rename(temporary, filePath);
+  } catch (error) {
+    await fsp.rm(temporary, { force: true }).catch(() => {});
+    throw error;
+  }
 }
 
 /**
@@ -444,23 +466,21 @@ async function flushPersistWrites(force = false): Promise<void> {
   state.pendingDetails = false;
   state.firstPendingAt = 0;
   state.lastPendingAt = 0;
+  let failed = false;
+  /** 写入失败后放回待写队列，隔一段时间再试，避免磁盘已满时反复写盘。来了新变更就按新变更的时间写。 */
+  const retryLater = (kind: "pendingIndex" | "pendingDetails") => {
+    failed = state[kind] = true;
+    state.retryAt = Date.now() + PERSIST_RETRY_MS;
+  };
   try {
     // 先让出一次事件循环，确保通知 IPC 和终端输出优先处理。
     await new Promise<void>((resolve) => setImmediate(resolve));
     const tasks: Promise<unknown>[] = [];
     if (writeIndex && state.index) {
-      const currentIndex = state.index;
-      tasks.push(serializeIndexForPersist(currentIndex)
-        .then((body) => fsp.mkdir(path.dirname(indexPath()), { recursive: true })
-          .then(() => fsp.writeFile(indexPath(), body, "utf8")))
-        .catch(() => undefined));
+      tasks.push(writePersistFile(indexPath(), serializeIndexForPersist(state.index)).catch(() => retryLater("pendingIndex")));
     }
     if (writeDetails && state.details) {
-      const currentDetails = state.details;
-      tasks.push(serializeDetailsForPersist(currentDetails)
-        .then((body) => fsp.mkdir(path.dirname(detailsPath()), { recursive: true })
-          .then(() => fsp.writeFile(detailsPath(), body, "utf8")))
-        .catch(() => undefined));
+      tasks.push(writePersistFile(detailsPath(), serializeDetailsForPersist(state.details)).catch(() => retryLater("pendingDetails")));
     }
     if (tasks.length > 0) await Promise.all(tasks);
   } finally {
@@ -471,8 +491,8 @@ async function flushPersistWrites(force = false): Promise<void> {
     }
   }
   if (state.pendingIndex || state.pendingDetails) {
-    if (force) await flushPersistWrites(true);
-    else schedulePersistFlush();
+    if (!force) schedulePersistFlush();
+    else if (!failed) await flushPersistWrites(true);
   }
 }
 
@@ -500,7 +520,7 @@ function getIndexerWindow(): BrowserWindow | null {
 }
 
 function stripDetailsForPersist(details: Details): Details {
-  const { messages, codexInput, ...rest } = details;
+  const { messages, codexInput, codexResumedAt, ...rest } = details;
   return { ...rest, messages: [] };
 }
 
@@ -992,9 +1012,15 @@ async function upsertIndexedFile(
   const needsCodexPreview = providerId === "codex" && previousSummary && previousSummary.codexPreviewRevision !== CODEX_PREVIEW_REVISION
     && previousSummary.codexRelationship?.kind !== "subagent"
     && (!previousSummary.preview || /^<(?:recommended_plugins|image)\b/i.test(previousSummary.preview));
+  // 详情可能没写成盘。继承会话缺了来源清单就看不出父会话有没有变，要重新解析。
   const dependencies = det.files[k]?.details.codexHistoryDependencies;
-  if (isSameFileSignature(prev, sig) && !needsHistoryBase && !needsGeminiContextCheck && !needsCodexPreview
-    && (providerId !== "codex" || !dependencies || areCodexHistoryDependenciesCurrent(dependencies))) return "unchanged";
+  // 续读只核对首尾，看不出中间被改写。到期就从头核对一次，重启不重新计时，错误摘要不会一直留着。刚启动时先不做，不和启动抢资源。
+  const needsReview = isCodexReviewDue(ix.files[k]?.resumedAt) && Math.abs(Date.now() - historyIndexerStartedAt) >= CODEX_REVIEW_STARTUP_MS;
+  // 从头核对时文件又变长，摘要这次提交不了，但进度已经是新的，下次接着它读，不会每次都从头来。
+  if (needsReview && isCodexReviewDue(codexProgress.get(k)?.resumedAt)) codexProgress.delete(k);
+  const upToDate = isSameFileSignature(prev, sig) && !needsHistoryBase && !needsGeminiContextCheck && !needsCodexPreview
+    && (providerId !== "codex" || (dependencies ? areCodexHistoryDependenciesCurrent(dependencies) : !previousSummary?.codexRelationship?.historyBaseThreadId));
+  if (upToDate && !needsReview) return "unchanged";
 
   if (providerId === "grok") {
     const visibility = await getGrokSessionVisibility(before.filePath);
@@ -1041,13 +1067,19 @@ async function upsertIndexedFile(
   }
 
   const slimDetails = stripDetailsForPersist(details);
-  try { getDetailsCache().delete(k); } catch {}
   det.files[k] = { sig, details: slimDetails };
   const summary = buildIndexSummary(providerId, before.filePath, details);
   if (providerId === "codex") Object.assign(summary, { codexHistoryResolved: true, codexPreviewRevision: CODEX_PREVIEW_REVISION });
-  writeIndexedFile(ix, k, { sig, summary });
+  writeIndexedFile(ix, k, { sig, summary, resumedAt: details.codexResumedAt });
   ix.savedAt = Date.now();
   det.savedAt = Date.now();
+  // 到期核对时文件没动、摘要也没变，只记下已经核对过，不清缓存，也不让界面、托盘和正文索引重新读取。
+  const reviewedOnly = upToDate && JSON.stringify(previousSummary) === JSON.stringify(summary);
+  if (reviewedOnly) {
+    schedulePersistWrite(ix, det);
+    return "unchanged";
+  }
+  try { getDetailsCache().delete(k); } catch {}
   saveIndex(ix);
   saveDetails(det);
   const item = groupIndexedAgent(ix, providerId === "codex"
@@ -1403,6 +1435,23 @@ function codexDelegatedTask(record: any, sessionId: string): string {
   return match && match[1].trim() !== sessionId ? codexPreviewText(match[2]) : "";
 }
 
+/** 摘要解析到某个整块边界时的全部状态，未结束的行只记位置，续读时重新读取。 */
+type CodexSummaryState = Pick<Details, "id" | "title" | "rawDate" | "preview" | "resumeId" | "codexRelationship" | "codexInput"> & {
+  cwd: string; skipped: number; lineIndex: number; prefixAcc: string; resumeMode: 'modern' | 'legacy' | 'unknown'; runtimeShell: RuntimeShell; inputKnown: boolean; fallbackPreview: string;
+};
+/** 大会话持续追加时从上次的整块边界接着解析，压缩、继承或被改写的历史仍从头解析。resumedAt 是从头解析之后第一次续读的时间。 */
+const codexProgress = new Map<string, { mark: CodexHistoryMark; state: CodexSummaryState; resumedAt?: number }>();
+const CODEX_PROGRESS_MIN_BYTES = 1024 * 1024;
+/** 续读得出的摘要最多隔这么久就从头核对一次。 */
+const CODEX_REVIEW_MS = 10 * 60_000;
+/** 启动后先空出这么久，再从头核对到期的摘要。 */
+const CODEX_REVIEW_STARTUP_MS = 30_000;
+
+/** 续读得出的内容是否已经到了从头核对的期限。 */
+function isCodexReviewDue(resumedAt?: number): boolean {
+  return !!resumedAt && Math.abs(Date.now() - resumedAt) >= CODEX_REVIEW_MS;
+}
+
 /** 解析摘要与详情；未变化的超限来源复用原错误，避免后台反复解压同一大文件。 */
 async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnly?: boolean }): Promise<Details> {
   const failureKey = canonicalKey(fp);
@@ -1426,9 +1475,19 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
   let codexRelationship: CodexSessionRelationship | undefined;
   let prefixAcc: string = ""; // 前缀累积用于提取 <cwd> 或 CWD 行
   const chunk = 256 * 1024;
-  const historyStream = await openCodexHistoryStream(fp, chunk);
+  const saved = summaryOnly ? codexProgress.get(failureKey) : undefined;
+  codexProgress.delete(failureKey);
+  const historyStream = await openCodexHistoryStream(fp, chunk, { rawBytes: true, after: saved?.mark });
+  const resumed = historyStream.codexHistoryStart ? saved : undefined;
+  const resumedAt = resumed && (resumed.resumedAt ?? Date.now());
+  let tracked = summaryOnly && historyStream.codexHistoryStart !== undefined && historyStream.codexHistoryStat.size >= CODEX_PROGRESS_MIN_BYTES;
   const needsInput = sessionEvents.ownership?.needsTurnInput("codex");
+  // 没有标签等待关联时，从头解析不识别输入，省掉逐行的开销。续读的内容很少，始终识别。
+  const readsInput = needsInput || !!resumed;
+  let inputKnown = readsInput;
   let codexInput: Details["codexInput"];
+  let lineIndex = 0;
+  if (resumed) ({ id, title, rawDate, preview, resumeId, codexRelationship, codexInput, cwd, skipped, lineIndex, prefixAcc, resumeMode, runtimeShell, inputKnown, fallbackPreview } = resumed.state);
   // 说明类去重：会话头 instructions 与用户 <user_instructions> 可能重复
   const __seenInstructions = new Set<string>();
   const __normInstr = (s: string) => String(s || '').replace(/\s+/g, ' ').trim().toLowerCase();
@@ -1464,8 +1523,14 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
   return await new Promise<Details>((resolve, reject) => {
     try {
       const rs = historyStream;
-      let lineIndex = 0;
+      const decoder = new StringDecoder("utf8");
       let buf = "";
+      let position = historyStream.codexHistoryStart ?? 0;
+      const firstLine = position;
+      let lineEnd: { block: Buffer; position: number } | undefined; // 最近一个含换行的分块，记录进度时才用它定位未结束的行
+      let head = resumed?.mark.head;
+      let tail = resumed?.mark.tail;
+      let progress: { mark: Omit<CodexHistoryMark, "size">; state: CodexSummaryState } | undefined;
 
       const pretty = (v: any) => { try { return JSON.stringify(v, null, 2); } catch { return String(v); } };
       const flushLines = (text: string) => {
@@ -1474,9 +1539,9 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
           if (!line) continue;
           try {
             const obj = JSON.parse(line);
-            if (needsInput) {
+            if (readsInput) {
               const input = parseCodexTurnInput(obj, resumeId || id);
-              if (input !== undefined) codexInput = input;
+              if (input !== undefined) { codexInput = input; inputKnown = true; }
             }
             const threadName = extractCodexThreadNameFromRecord(obj);
             if (threadName) {
@@ -1705,12 +1770,13 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
             } else {
               pushMessage({ role: String(obj.role || obj.type || 'unknown'), content: [{ type: String(obj.type || 'unknown'), text: pretty(obj) }] });
             }
-          } catch { skipped++; codexInput = undefined; }
+          } catch { skipped++; codexInput = undefined; inputKnown = readsInput; }
           finally { lineIndex++; }
         }
       };
 
-      rs.on('data', (c) => {
+      /** 识别一段已解码的正文，并解析其中已经结束的行，返回这一段是否含换行。 */
+      const readText = (c: string) => {
         if (!cwd || runtimeShell === 'unknown') {
           prefixAcc += c;
           if (prefixAcc.length > 128 * 1024) prefixAcc = prefixAcc.slice(prefixAcc.length - 128 * 1024);
@@ -1726,9 +1792,43 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
           buf = c.slice(i + 1);
           flushLines(seg);
         } else buf += c;
+        return i >= 0;
+      };
+
+      rs.on('data', (block: Buffer) => {
+        const text = decoder.write(block);
+        if (resumed && position < resumed.mark.boundary) {
+          // 这一段上次已经识别过，只补回当时未结束的行。
+          buf += text;
+          position += block.length;
+          return;
+        }
+        // 只在末尾附近的整块边界记录。文件边读边长会产生零碎分块，终端识别可能与完整读取不同，此后不再记录。
+        tracked &&= position % CODEX_HISTORY_BLOCK_BYTES === 0;
+        if (tracked && head && tail && position + CODEX_HISTORY_BLOCK_BYTES >= historyStream.codexHistoryStat.size) progress = {
+          mark: { stat: historyStream.codexHistoryStat, start: lineEnd ? lineEnd.position + lineEnd.block.lastIndexOf(10) + 1 : firstLine, boundary: position, head, tail, last: block },
+          state: { id, title, rawDate, preview, resumeId, codexRelationship, codexInput, cwd, skipped, lineIndex, prefixAcc: cwd && runtimeShell !== 'unknown' ? "" : prefixAcc, resumeMode, runtimeShell, inputKnown, fallbackPreview: preview ? "" : fallbackPreview.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS) },
+        };
+        head ??= block;
+        tail = block;
+        if (text && readText(text)) lineEnd = { block, position };
+        position += block.length;
       });
       rs.on('end', () => {
+        const rest = decoder.end();
+        if (rest) readText(rest);
+        if (progress) {
+          // 字符串先复制，避免短切片让整段原文常驻。
+          codexProgress.set(failureKey, { mark: { ...progress.mark, size: position }, state: structuredClone(progress.state), resumedAt });
+          if (codexProgress.size > 16) codexProgress.delete(codexProgress.keys().next().value!);
+        }
         if (buf) flushLines(buf);
+        if (needsInput && !inputKnown) {
+          // 续读的部分没有输入，前面读的时候又没识别，只能从头找一次。
+          codexProgress.delete(failureKey);
+          resolve(parseCodexDetails(fp, stat, opts));
+          return;
+        }
         // 从前缀累积中提取 CWD（仅一次正则匹配）
         try {
           if (!cwd) {
@@ -1769,7 +1869,7 @@ async function parseCodexDetails(fp: string, stat: fs.Stats, opts?: { summaryOnl
         preview ||= fallbackPreview.slice(0, HISTORY_PREVIEW_SEARCH_MAX_CHARS) || undefined;
         // 在生成标题前复制短预览，避免 V8 的字符串切片让整条长消息常驻索引。
         if (preview) preview = structuredClone(preview);
-        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexInput, codexHistoryDependencies: historyStream.codexHistoryDependencies });
+        resolve({ providerId: "codex", id, title: resolveCodexDetailsTitle(), date, filePath: fp, messages, skippedLines: skipped, rawDate, cwd, dirKey, preview, resumeMode, resumeId: finalResumeId, runtimeShell, codexRelationship, codexInput: needsInput ? codexInput : undefined, codexResumedAt: resumedAt, codexHistoryDependencies: historyStream.codexHistoryDependencies });
       });
       rs.on('error', (error) => {
         if (error instanceof CodexHistoryReadLimitError) {
@@ -2308,6 +2408,8 @@ export function startHistoryIndexer(getWindow: () => BrowserWindow | null): Prom
       if (!isCurrent()) return;
       g.__indexer.details = details;
       try { getDetailsCache().clear(); } catch {}
+      codexProgress.clear();
+      historyIndexerStartedAt = Date.now();
 
       const claudeCodeReadAgentHistory = getClaudeCodeReadAgentHistorySetting();
       g.__indexer.claudeCodeReadAgentHistory = claudeCodeReadAgentHistory;
@@ -2405,6 +2507,7 @@ export function stopHistoryIndexer(): Promise<void> {
     try { resetCodexRelationIndexState(); } catch {}
     try { await flushPersistWrites(true); } catch {}
     if (historyIndexerLifecycleGeneration !== lifecycleGeneration) return;
+    codexProgress.clear();
     g.__indexer.roots = [];
     g.__indexer.existingRoots = [];
     g.__indexer.missingRoots = [];

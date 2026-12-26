@@ -66,7 +66,7 @@ vi.mock("./agentSessions/antigravity/discovery", async (importOriginal) => {
   };
 });
 
-import { commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedDisplaySummary, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer, updateIndexedAgentTitle } from "./indexer";
+import { cacheDetails, commitIndexedHistoryFilesRemovedAfterSweep, ensureHistoryIndexLoaded, getHistoryReconcileSnapshot, getIndexedCodexSessionRecords, getIndexedDisplaySummary, getIndexedSummaries, getLastIndexerRoots, isCodexRelationIndexReady, listIndexedHistoryFilesForRemovalAfterSweep, observeHistoryFile, reconcileIndexedHistoryFile, refreshStartedWslHistory, requestHistoryFastRefresh, startHistoryIndexer, stopHistoryIndexer, updateIndexedAgentTitle, removeFromIndex, setHistoryBodyIndexListener } from "./indexer";
 import { getSqliteDatabaseConstructor } from "./agentSessions/antigravity/transcript";
 import { readAgentSessionTitles } from "./agentSessions/titles";
 import { historySessionLabel } from "./agentSessions/shared/sessionLabel";
@@ -465,6 +465,116 @@ describe("electron/indexer Codex preview", () => {
     expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
     expect(getIndexedSummaries()[0]).toMatchObject({ title: preview, preview, runtimeShell: "wsl" });
     expect(clone).toHaveBeenCalledWith(preview);
+  });
+
+  it("大会话追加后续读的结果与从头读取逐字段一致，改写或截断后重新从头读取", async () => {
+    const block = 32 * 1024;
+    const rename = (name: string) => JSON.stringify({ type: "event_msg", payload: { type: "thread_name_updated", thread_name: name } }) + "\n";
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "append" } },
+      { type: "message", role: "user", content: "追加解析😀" },
+      { type: "event_msg", timestamp: "2026-04-29T04:00:00Z", payload: { type: "item_completed", thread_id: "append", turn_id: "turn", item: { type: "UserMessage", content: [{ type: "text", text: "本轮输入" }] } } },
+      { type: "event_msg", payload: { type: "agent_message", message: "😀".repeat(300 * 1024) } },
+    ]);
+    // 输入前面有一行坏记录
+    await fsp.writeFile(filePath, (await fsp.readFile(filePath, "utf8")).replace("\n", "\n{坏记录\n"));
+    const reads = vi.spyOn(CodexHistorySource.prototype, "chunks");
+    const previous = sessionEvents.ownership;
+    let input: Promise<unknown> | undefined;
+    let needsInput = false;
+    sessionEvents.ownership = { needsTurnInput: () => needsInput, observe: async ([item]: unknown[], read: (item: unknown) => Promise<unknown>) => { input = read(item); } } as any;
+    /** 索引一个文件，返回正文读取起点，以及除路径和时间外的全部结果。 */
+    const index = async (target: string) => {
+      reads.mockClear();
+      input = undefined;
+      expect(await reconcileIndexedHistoryFile(target, "codex")).toBe("updated");
+      const saved = Object.values<any>((global as any).__indexer.details.files).find((item) => item.details.filePath === target);
+      const { filePath: _path, date, dirKey, codexHistoryDependencies, ...details } = saved.details;
+      return { start: reads.mock.calls.flatMap(([options]) => options?.start ?? []).at(-1), result: { ...details, input: needsInput ? await input : undefined } };
+    };
+    /** 改动文件后分别续读原文件、从头读取它的副本，两份结果必须相同。 */
+    const check = async (name: string, change: () => Promise<unknown>, resumed: boolean, expected: object = {}) => {
+      await change();
+      const actual = await index(filePath);
+      const copy = path.join(path.dirname(filePath), name, path.basename(filePath));
+      await fsp.mkdir(path.dirname(copy));
+      await fsp.copyFile(filePath, copy);
+      const complete = await index(copy);
+      expect(complete.start, name).toBe(0);
+      expect(actual.result, name).toEqual(complete.result);
+      expect(actual.result, name).toMatchObject(expected);
+      expect(Number(actual.start) > 0, name).toBe(resumed);
+    };
+    /** 在末尾追加一段原始字节。 */
+    const append = (body: string | Uint8Array) => () => fsp.appendFile(filePath, body);
+    try {
+      expect((await index(filePath)).start).toBe(0);
+      const line = Buffer.from(rename("改名后😀"));
+      const half = line.indexOf(Buffer.from("😀")) + 2;
+      await check("停在半个字符", append(line.subarray(0, half)), true, { title: "追加解析😀", skippedLines: 2 });
+      await check("补完末行", append(line.subarray(half)), true, { title: "改名后😀", skippedLines: 1 });
+      await check("很短的记录", append("{}\n"), true);
+      const { size } = await fsp.stat(filePath);
+      await check("恰好补满整块", append("{}" + " ".repeat(2 * block - size % block - 3) + "\n"), true);
+      // 完整读取时整块先于单行识别，后追加的环境说明会改变终端类型。
+      await check("单行里的终端", append(JSON.stringify({ type: "state", shell: "bash" }) + "\n"), true, { runtimeShell: "wsl" });
+      await check("同一块里的环境说明", append(JSON.stringify({ type: "state", text: "<environment_context><cwd>/workspace/late</cwd><shell>powershell</shell></environment_context>" }) + "\n"), true,
+        { runtimeShell: "windows", cwd: "/workspace/late" });
+      needsInput = true;
+      await check("开始等待关联，前面没识别过输入", append("{}\n"), false, { input: { text: "本轮输入", turnId: "turn" } });
+      await check("跨多块的长行", append(JSON.stringify({ type: "state", text: "长".repeat(3 * block) }) + "\n" + rename("长行之后")), true, { title: "长行之后", input: { text: "本轮输入" } });
+      const body = await fsp.readFile(filePath, "utf8");
+      await check("等长改写", () => fsp.writeFile(filePath, body.replace("长行之后", "等长改写")), false, { title: "等长改写" });
+      await check("改写首块并追加", () => fsp.writeFile(filePath, body.replace('"append"', '"change"') + "{}\n"), false, { id: "change" });
+      await check("截断", () => fsp.truncate(filePath, Buffer.byteLength(body) - 20), false, { title: "改名后😀", skippedLines: 2 });
+      await check("截断后继续追加", append("\n"), true);
+      await check("重新启动索引后追加", async () => { await stopHistoryIndexer(); await append("{}\n")(); }, false);
+      needsInput = false;
+      await check("移出索引后追加", async () => { removeFromIndex(filePath); await append("{}\n")(); }, false);
+      needsInput = true;
+      await check("追加的内容里就有输入", append(JSON.stringify({ type: "event_msg", timestamp: "2026-04-29T04:01:00Z", payload: { type: "user_message", message: "新的输入" } }) + "\n"), true, { input: { text: "新的输入" } });
+    } finally {
+      sessionEvents.ownership = previous;
+    }
+  });
+
+  it("前面只有路径输入的大会话，追加后续读仍保留备用预览", async () => {
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "path-only" } },
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "C:\\sample\\image.png" }] } },
+      { type: "event_msg", payload: { type: "agent_message", message: "x".repeat(1200 * 1024) } },
+    ]);
+    const reads = vi.spyOn(CodexHistorySource.prototype, "chunks");
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(getIndexedSummaries()[0]).toMatchObject({ preview: "C:\\sample\\image.png" });
+    await fsp.appendFile(filePath, "{}\n");
+    reads.mockClear();
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(Number(reads.mock.calls.flatMap(([options]) => options?.start ?? []).at(-1))).toBeGreaterThan(0);
+    expect(getIndexedSummaries()[0]).toMatchObject({ preview: "C:\\sample\\image.png" });
+  });
+
+  it("很长的备用预览只保存用得到的长度，有正式预览后不再保存", async () => {
+    const task = "委派任务".repeat(50 * 1024);
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "delegated" } },
+      { type: "response_item", payload: { type: "function_call_output", namespace: "codex_tui", name: "create_thread",
+        output: `<codex_delegation><source_thread_id>parent</source_thread_id><input>${task}</input></codex_delegation>` } },
+      { type: "state", text: "x".repeat(1200 * 1024) },
+    ]);
+    const clone = vi.spyOn(globalThis, "structuredClone");
+    /** 更新索引，返回保存下来的备用预览和列表里的预览。 */
+    const index = async () => {
+      clone.mockClear();
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+      return [clone.mock.calls.map(([value]) => value as any).find((value) => "fallbackPreview" in Object(value)).fallbackPreview, getIndexedSummaries()[0].preview];
+    };
+    expect(await index()).toEqual([task.slice(0, 240), task.slice(0, 240)]);
+    await fsp.appendFile(filePath, [
+      { type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "正式提问" }] } },
+      { type: "state", text: "x".repeat(100 * 1024) },
+    ].map((line) => JSON.stringify(line) + "\n").join(""));
+    expect(await index()).toEqual(["", "正式提问"]);
   });
 
   it("超限文件不变时复用错误，文件改小后重新读取并恢复摘要", async () => {
@@ -1019,16 +1129,302 @@ describe("electron/indexer Codex preview", () => {
 
     const cacheWritesBeforeStop = writeFileSpy.mock.calls.filter(([filePath]) => {
       const name = String(filePath || "");
-      return name.endsWith("history.index.v23.json") || name.endsWith("history.details.v23.json");
+      return /history\.(index|details)\.v23\.json/.test(name);
     });
     expect(cacheWritesBeforeStop).toHaveLength(0);
 
     await stopHistoryIndexer();
     const cacheWritesAfterStop = writeFileSpy.mock.calls.filter(([filePath]) => {
       const name = String(filePath || "");
-      return name.endsWith("history.index.v23.json") || name.endsWith("history.details.v23.json");
+      return /history\.(index|details)\.v23\.json/.test(name);
     });
     expect(cacheWritesAfterStop).toHaveLength(2);
+  });
+
+  it("会话中间被改写时，整份重写立即从头读取，只核对首尾发现不了的改写十分钟后纠正，反复重启也不推迟", async () => {
+    const filePath = await createCodexSessionFile([]);
+    /** 改写整份会话。前后都是重复内容，中间是终端和标题。 */
+    const rewrite = (shell: string, title: string, rest = "") => fsp.writeFile(filePath, [
+      { type: "session_meta", payload: { id: "rewrite" } },
+      { type: "state", text: "x".repeat(64 * 1024) },
+      { type: "state", shell },
+      { type: "event_msg", payload: { type: "thread_name_updated", thread_name: title } },
+      { type: "state", text: "x".repeat(1100 * 1024) },
+    ].map((item) => JSON.stringify(item) + "\n").join("") + rest);
+    /** 核对一次，返回结果、标题、终端和是否还要从头复核。 */
+    const index = async () => {
+      const result = await reconcileIndexedHistoryFile(filePath, "codex");
+      const entry = Object.values<any>((global as any).__indexer.index.files)[0];
+      return [result, entry.summary.title, entry.summary.runtimeShell, !!entry.resumedAt];
+    };
+    const now = Date.now();
+    /** 把时钟拨到若干分钟前。只在过去走动，不给校对器留下未来的时间。 */
+    const ago = (minutes: number) => vi.spyOn(Date, "now").mockReturnValue(now - minutes * 60_000);
+
+    ago(60);
+    await startHistoryIndexer(() => null);
+    await rewrite("bash", "旧标题");
+    expect(await index()).toEqual(["updated", "旧标题", "wsl", false]);
+    await rewrite("powershell", "更长的标题");
+    expect(await index()).toEqual(["updated", "更长的标题", "windows", false]);
+
+    await rewrite("bash", "旧标题");
+    await index();
+    await rewrite("pwsh", "新标题", "{}\n");
+    expect(await index()).toEqual(["updated", "旧标题", "wsl", true]);
+    ago(51);
+    expect(await index()).toEqual(["unchanged", "旧标题", "wsl", true]);
+    ago(49);
+    expect(await index()).toEqual(["updated", "新标题", "windows", false]);
+    expect((await index())[0]).toBe("unchanged");
+
+    // 反复重启，期限仍从第一次续读算起。到期后，刚启动的半分钟先不核对，之后立即纠正。
+    await rewrite("bash", "旧标题", "{}\n{}\n");
+    expect(await index()).toEqual(["updated", "新标题", "windows", true]);
+    for (const start of [46, 43, 40, 38]) {
+      await stopHistoryIndexer();
+      (global as any).__indexer = { retries: new Map() };
+      ago(start);
+      await startHistoryIndexer(() => null);
+      expect(await index()).toEqual(["unchanged", "新标题", "windows", true]);
+      ago(start - 0.4);
+      expect(await index()).toEqual(["unchanged", "新标题", "windows", true]);
+    }
+    ago(37.4);
+    expect(await index()).toEqual(["updated", "旧标题", "wsl", false]);
+  });
+
+  it("到期核对后内容没变，只记下已核对，不清缓存，不通知界面、托盘和正文索引", async () => {
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "reviewed", cwd: "/workspace/project" } },
+      { type: "message", role: "user", content: "到期核对" },
+      { type: "state", text: "x".repeat(1200 * 1024) },
+    ]);
+    const now = Date.now();
+    const ago = (minutes: number) => vi.spyOn(Date, "now").mockReturnValue(now - minutes * 60_000);
+    const send = vi.fn(), bodyChanged = vi.fn(), historyChanged = vi.fn();
+    const { historyChanged: previousListener } = sessionEvents;
+    const entry = () => Object.values<any>((global as any).__indexer.index.files)[0];
+    ago(60);
+    await startHistoryIndexer(() => ({ isDestroyed: () => false, webContents: { isDestroyed: () => false, mainFrame: { send } } } as any));
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    await fsp.appendFile(filePath, "{}\n");
+    expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    expect(entry().resumedAt).toBeTruthy();
+    const summary = structuredClone(entry().summary);
+    send.mockClear();
+    setHistoryBodyIndexListener(bodyChanged);
+    sessionEvents.historyChanged = historyChanged;
+    cacheDetails(filePath, { messages: [{ role: "user", content: [{ type: "input_text", text: "到期核对" }] }] } as any);
+    const list = getIndexedSummaries();
+    const reads = vi.spyOn(CodexHistorySource.prototype, "chunks");
+    try {
+      ago(49);
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("unchanged");
+      expect(reads).toHaveBeenCalled();
+      expect(entry()).toMatchObject({ summary, resumedAt: undefined });
+      expect(send).not.toHaveBeenCalled();
+      expect(bodyChanged).not.toHaveBeenCalled();
+      expect(historyChanged).not.toHaveBeenCalled();
+      expect((global as any).__indexer.detailsCache.size).toBe(1);
+      expect(getIndexedSummaries()).toBe(list);
+      reads.mockClear();
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("unchanged");
+      expect(reads).not.toHaveBeenCalled();
+    } finally {
+      setHistoryBodyIndexListener(undefined);
+      sessionEvents.historyChanged = previousListener;
+    }
+  });
+
+  it("到期从头核对时会话还在追加，只从头读一次，之后接着读，摘要与完整读取一致", async () => {
+    const filePath = await createCodexSessionFile([
+      { type: "session_meta", payload: { id: "growing" } },
+      ...Array.from({ length: 1200 }, (_, i) => ({ type: "state", text: `${i} ${"x".repeat(1024)}` })),
+    ]);
+    /** 追加一行改名记录。 */
+    const rename = (name: string) => fsp.appendFile(filePath, JSON.stringify({ type: "event_msg", payload: { type: "thread_name_updated", thread_name: name } }) + "\n");
+    const chunks = CodexHistorySource.prototype.chunks;
+    let growing = false, discarding = false;
+    let start: number | undefined;
+    vi.spyOn(CodexHistorySource.prototype, "chunks").mockImplementation(async function* (this: CodexHistorySource, options = {}) {
+      start = options.start ?? start;
+      let read = 0;
+      for await (const chunk of chunks.call(this, options)) {
+        yield chunk;
+        read += chunk.length;
+        // 读到一半又来了新内容。续读只读末尾，到不了这里。
+        if (growing && read === 512 * 1024) await rename("读到一半");
+      }
+    });
+    /** 索引一个文件，返回结果，以及正文是从头读还是接着读。 */
+    const index = async (target = filePath) => {
+      start = undefined;
+      return [await reconcileIndexedHistoryFile(target, "codex", () => !discarding || start === undefined), start! > 1024 * 1024 ? "续读" : start];
+    };
+    /** 取一个文件的索引详情，不含路径和时间。 */
+    const details = (target: string) => {
+      const { filePath: _path, date, dirKey, codexHistoryDependencies, ...rest } = Object.values<any>((global as any).__indexer.details.files).find((item) => item.details.filePath === target).details;
+      return rest;
+    };
+    const now = Date.now();
+    const ago = (minutes: number) => vi.spyOn(Date, "now").mockReturnValue(now - minutes * 60_000);
+
+    ago(60);
+    await startHistoryIndexer(() => null);
+    expect(await index()).toEqual(["updated", 0]);
+    await rename("续读");
+    expect(await index()).toEqual(["updated", "续读"]);
+
+    growing = true;
+    for (const [minutes, ...expected] of [[49, "retry", 0], [48, "updated", "续读"], [47, "updated", "续读"], [38.5, "updated", "续读"], [37.5, "retry", 0]] as const) {
+      ago(minutes);
+      await rename(`第 ${minutes} 分钟`);
+      expect(await index(), String(minutes)).toEqual(expected);
+    }
+    // 新内容都是读的时候来的，之后没再变长，也接着读。
+    expect(await index()).toEqual(["updated", "续读"]);
+    growing = false;
+    // 读完后文件没动过，只是这次的结果作废，重试也接着读。
+    await rename("最后一次");
+    discarding = true;
+    expect(await index()).toEqual(["retry", "续读"]);
+    discarding = false;
+    expect(await index()).toEqual(["updated", "续读"]);
+    const copy = path.join(path.dirname(filePath), "copy", path.basename(filePath));
+    await fsp.mkdir(path.dirname(copy));
+    await fsp.copyFile(filePath, copy);
+    expect(await index(copy)).toEqual(["updated", 0]);
+    expect(details(filePath)).toEqual(details(copy));
+    expect(details(copy)).toMatchObject({ title: "最后一次" });
+  });
+
+  it("缓存写入或替换失败时保留旧文件，清理临时文件，并在稍后重试", async () => {
+    const filePath = await createCodexSessionFile([{ type: "session_meta", payload: { id: "persist-retry", cwd: "/workspace/project" } }]);
+    const files = ["index", "details"].map((name) => path.join(userDataDir, `history.${name}.v23.json`));
+    /** 读取两份缓存的全文，并确认没有遗留临时文件。 */
+    const read = async () => {
+      expect((await fsp.readdir(userDataDir)).filter((name) => name.endsWith(".tmp"))).toEqual([]);
+      return await Promise.all(files.map((file) => fsp.readFile(file, "utf8")));
+    };
+    /** 给会话改名并更新内存中的索引。 */
+    const rename = async (name: string) => {
+      await fsp.appendFile(filePath, JSON.stringify({ type: "event_msg", payload: { type: "thread_name_updated", thread_name: name } }) + "\n");
+      expect(await reconcileIndexedHistoryFile(filePath, "codex")).toBe("updated");
+    };
+    await rename("第一版");
+    await stopHistoryIndexer();
+    const saved = await read();
+    expect(saved.every((body) => body.includes("第一版") && JSON.parse(body))).toBe(true);
+
+    // 退出时一份写到一半失败，另一份替换失败，都不能破坏旧缓存或反复重试。
+    await rename("第二版");
+    const write = vi.spyOn(fsp, "writeFile").mockImplementationOnce(async (file) => {
+      await fsp.appendFile(String(file), "{");
+      throw new Error("磁盘已满");
+    });
+    const replace = vi.spyOn(fsp, "rename").mockRejectedValueOnce(new Error("文件被占用"));
+    await stopHistoryIndexer();
+    expect(write).toHaveBeenCalledTimes(2);
+    expect(replace).toHaveBeenCalledTimes(1);
+    expect(await read()).toEqual(saved);
+
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+    try {
+      replace.mockClear().mockRejectedValueOnce(new Error("文件被占用")).mockRejectedValueOnce(new Error("文件被占用"));
+      await rename("第三版");
+      /** 推进时间，等到替换达到指定次数且写盘结束。磁盘读写仍使用真实时间。 */
+      const flush = async (ms: number, count: number) => {
+        await vi.advanceTimersByTimeAsync(ms);
+        while (replace.mock.calls.length < count || (global as any).__indexer.persistWriteState.running) await new Promise((resolve) => setImmediate(resolve));
+      };
+      await flush(2_000, 2);
+      expect(await read()).toEqual(saved);
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(replace).toHaveBeenCalledTimes(2);
+      await flush(12_000, 4);
+      expect((await read()).every((body) => body.includes("第三版") && JSON.parse(body))).toBe(true);
+
+      // 失败后来了新变更，按平常的两秒写入，不等重试，写入的也是最新内容。
+      replace.mockClear().mockRejectedValueOnce(new Error("文件被占用")).mockRejectedValueOnce(new Error("文件被占用"));
+      await rename("第四版");
+      await flush(2_000, 2);
+      await rename("第五版");
+      await flush(2_000, 4);
+      expect((await read()).every((body) => body.includes("第五版") && JSON.parse(body))).toBe(true);
+
+      // 写到一半来了新变更，旧写入随后失败，新变更仍按平常的两秒写入。
+      let fail!: () => void;
+      const failure = new Promise<never>((_, reject) => { fail = () => reject(new Error("文件被占用")); });
+      replace.mockClear().mockReturnValueOnce(failure).mockReturnValueOnce(failure);
+      await rename("第六版");
+      await vi.advanceTimersByTimeAsync(2_000);
+      while (replace.mock.calls.length < 2) await new Promise((resolve) => setImmediate(resolve));
+      await rename("第七版");
+      fail();
+      await vi.waitFor(() => expect((global as any).__indexer.persistWriteState.running).toBe(false));
+      await flush(2_000, 4);
+      expect((await read()).every((body) => body.includes("第七版") && JSON.parse(body))).toBe(true);
+
+      // 失败后每秒都有新变更，最长也只等平常的 15 秒，从第一次新变更算起。
+      replace.mockClear().mockRejectedValueOnce(new Error("文件被占用")).mockRejectedValueOnce(new Error("文件被占用"));
+      await rename("第八版");
+      await flush(2_000, 2);
+      for (let second = 0; second < 15; second++) {
+        expect(replace).toHaveBeenCalledTimes(2);
+        await rename(`第九版 ${second}`);
+        await vi.advanceTimersByTimeAsync(1_000);
+      }
+      await flush(0, 4);
+      expect((await read()).every((body) => body.includes("第九版 14") && JSON.parse(body))).toBe(true);
+    } finally { vi.useRealTimers(); }
+
+    // 索引已写入而详情没写成，重启后列表是新内容，核对文件时把详情补上。
+    await rename("第十版");
+    replace.mockImplementation(async (from, to) => {
+      if (String(to) === files[1]) throw new Error("文件被占用");
+      await fsp.copyFile(from, to);
+      await fsp.rm(from);
+    });
+    await stopHistoryIndexer();
+    replace.mockRestore();
+    expect((await read()).map((body) => body.includes("第十版"))).toEqual([true, false]);
+    (global as any).__indexer = { retries: new Map() };
+    await startHistoryIndexer(() => null);
+    expect(getIndexedSummaries()[0].title).toBe("第十版");
+    await reconcileIndexedHistoryFile(filePath, "codex");
+    await stopHistoryIndexer();
+    expect((await read()).every((body) => body.includes("第十版") && JSON.parse(body))).toBe(true);
+  });
+
+  it("继承会话的详情从没写成盘，重启后父会话变了，预览仍会更新", async () => {
+    const parentId = "11111111-1111-4111-8111-111111111111";
+    const created = await createCodexSessionFile([
+      { ordinal: 0, type: "session_meta", payload: { id: parentId, cwd: "/workspace/project" } },
+      { ordinal: 1, type: "response_item", payload: { type: "message", role: "user", content: [{ type: "input_text", text: "旧的提问" }] } },
+    ]);
+    const parent = path.join(path.dirname(created), `rollout-2026-04-29T03-35-01-${parentId}.jsonl`);
+    await fsp.rename(created, parent);
+    const body = await fsp.readFile(parent, "utf8");
+    const child = path.join(path.dirname(parent), "rollout-2026-04-29T03-36-01-22222222-2222-4222-8222-222222222222.jsonl");
+    await fsp.writeFile(child, JSON.stringify({ type: "session_meta", payload: { id: "child", history_base: { thread_id: parentId, end_byte_offset: Buffer.byteLength(body), end_ordinal_exclusive: 2 } } }) + "\n", "utf8");
+    const preview = () => getIndexedSummaries().find((item) => item.filePath === child)?.preview;
+    expect(await reconcileIndexedHistoryFile(child, "codex")).toBe("updated");
+    expect(preview()).toBe("旧的提问");
+    const replace = vi.spyOn(fsp, "rename").mockImplementation(async (from, to) => {
+      if (String(to).includes("history.details")) throw new Error("文件被占用");
+      await fsp.copyFile(from, to);
+      await fsp.rm(from);
+    });
+    await stopHistoryIndexer();
+    replace.mockRestore();
+    expect((await fsp.readdir(userDataDir)).filter((name) => name.startsWith("history."))).toEqual(["history.index.v23.json"]);
+    (global as any).__indexer = { retries: new Map() };
+    await fsp.writeFile(parent, body.replace("旧的提问", "新的提问"), "utf8");
+    await startHistoryIndexer(() => null);
+    await reconcileIndexedHistoryFile(child, "codex");
+    expect(preview()).toBe("新的提问");
+    expect(await reconcileIndexedHistoryFile(child, "codex")).toBe("unchanged");
   });
 
   it("索引摘要优先使用 thread_name_updated 并跳过 Files mentioned 模板标题", async () => {
