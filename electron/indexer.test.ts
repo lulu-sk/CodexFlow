@@ -1115,6 +1115,31 @@ describe("electron/indexer Codex preview", () => {
     expect(detailEntry?.details?.messages).toEqual([]);
   });
 
+  it("跨多个批次保存历史时保留中文和表情，且每批都移除消息和输入内容", async () => {
+    const filePath = await createCodexSessionFile([{
+      timestamp: "2026-04-29T03:35:01.000Z",
+      type: "session_meta",
+      payload: { id: "session-index-chunks", cwd: "/workspace/project" },
+    }]);
+    await startAndRefreshCodexFile(filePath);
+    const state = (global as any).__indexer;
+    const sig = { mtimeMs: 1, size: 100 };
+    // 每 32 条都超过 32K 字符的写入门槛，再留一条验证最后一段。
+    const entries = Array.from({ length: 65 }, (_, i) => ({ key: "记录📝" + i, title: "摘要📝".repeat(256) + i }));
+    for (const { key, title } of entries) {
+      state.index.files[key] = { sig, summary: { title } };
+      state.details.files[key] = { sig, details: { title, messages: ["消息"], codexInput: "输入" } };
+    }
+    await stopHistoryIndexer();
+
+    const index = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.index.v23.json"), "utf8"));
+    const details = JSON.parse(await fsp.readFile(path.join(userDataDir, "history.details.v23.json"), "utf8"));
+    for (const { key, title } of entries) {
+      expect(index.files[key]).toEqual({ sig, summary: { title } });
+      expect(details.files[key]).toEqual({ sig, details: { title, messages: [] } });
+    }
+  });
+
   it("连续索引更新会延迟合并写盘，并在停止时强制刷完", async () => {
     const filePath = await createCodexSessionFile([{
       timestamp: "2026-04-29T03:35:01.000Z",
