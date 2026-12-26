@@ -15596,6 +15596,7 @@ export default function CodexFlowManagerUI() {
                           onChange={(e) => setDirLabelDialog((prev) => ({ ...prev, draft: String(e.target.value || "") }))}
                           onBlur={(e) => submitDirLabelDialog((e.target as HTMLInputElement).value)}
                           onKeyDown={(e) => {
+                            if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                             if (e.key === "Enter") {
                               e.preventDefault();
                               submitDirLabelDialog((e.target as HTMLInputElement).value);
@@ -16117,6 +16118,7 @@ export default function CodexFlowManagerUI() {
                           finishTabRename(tab.id, tab.name, restoreFocus);
                         }}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing || e.nativeEvent.keyCode === 229) return;
                           if (e.key !== 'Enter' && e.key !== 'Escape') return;
                           e.preventDefault();
                           e.stopPropagation();
