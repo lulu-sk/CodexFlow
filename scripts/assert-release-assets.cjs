@@ -53,6 +53,23 @@ function requireAsarFile(archivePath, archiveFilePath, label) {
 }
 
 /**
+ * 断言归档数据全部被文件表引用，防止同一批文件经两个文件集重复写入。
+ */
+function assertNoUnusedArchiveData(archivePath) {
+  const { header, headerSize } = asar.getRawHeader(archivePath);
+  let used = 0;
+  (function walk(node) {
+    for (const item of Object.values(node.files)) {
+      if (item.files) walk(item);
+      else if (!item.unpacked) used += item.size ?? 0;
+    }
+  })(header);
+  // 归档开头是 8 字节长度信息和文件表，其后全是文件内容。
+  const unused = fs.statSync(archivePath).size - 8 - headerSize - used;
+  if (unused !== 0) throw new Error(`应用归档有 ${unused} 字节无引用数据，检查 build.files 与 build.win.files 是否重复声明`);
+}
+
+/**
  * 校验 electron-builder 打包输入产物。
  */
 function checkBeforePack() {
@@ -82,6 +99,9 @@ function checkAfterPack(root = resolveRepoPath("dist/win-unpacked")) {
   requireRepoFile(path.relative(repoRoot, archivePath), "应用归档");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/icon.ico")), "Windows 快捷方式图标");
   requireRepoFile(path.relative(repoRoot, path.join(root, "resources/icon.png")), "Windows 通知图标");
+  assertNoUnusedArchiveData(archivePath);
+  for (const file of ["conpty.node", "conpty/conpty.dll", "conpty/OpenConsole.exe"])
+    requireRepoFile(path.relative(repoRoot, path.join(root, "resources/app.asar.unpacked/node_modules/node-pty/prebuilds/win32-x64", file)), "Windows 终端");
   const pkg = JSON.parse(asar.extractFile(archivePath, "package.json"));
   if (pkg.name !== "codexflow" || pkg.main !== "dist/electron/entry.js" || pkg.codexflowUpdateProtocol !== 1
     || !/^\d+\.\d+\.\d+$/.test(pkg.version)) throw new Error("包内更新入口协议不匹配");

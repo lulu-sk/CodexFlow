@@ -44,4 +44,6 @@ exports.default = async function afterPack(context) {
   const resourcesLocales = path.join(context.appOutDir, "resources", "locales");
   await pruneLocales(localesRoot);
   await pruneLocales(resourcesLocales);
+  // 只供 WebGPU 编译着色器，前端没有使用 WebGPU，界面绘制走 D3D11 与 d3dcompiler_47.dll。
+  await fs.rm(path.join(context.appOutDir, "dxcompiler.dll"), { force: true });
 };
