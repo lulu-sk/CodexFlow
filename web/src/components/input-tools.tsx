@@ -2,9 +2,10 @@
 import React, { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { useTranslation } from "react-i18next";
-import { AppWindow, ArrowLeft, AtSign, BookOpen, ChartPie, Check, ChevronRight, FilePlus2, Files, FolderPlus, GitBranch, History, Layers, Map, Minimize2, Plus, Slash, SlidersHorizontal, Unplug, X } from "lucide-react";
+import { AppWindow, ArrowLeft, AtSign, BookOpen, ChartPie, Check, ChevronRight, CornerDownLeft, Crosshair, FilePlus2, Files, FolderPlus, GitBranch, History, Layers, Map, Minimize2, Plus, Slash, SlidersHorizontal, Unplug, X } from "lucide-react";
 import { Button } from "./ui/button";
-import { inputResources, rankInputRows, type InputPage, type InputPath, type InputRow } from "./input-resources";
+import { applicationInfo, applicationRow, inputResources, rankInputRows, type InputPage, type InputPath, type InputRow } from "./input-resources";
+import { InputApplications } from "./input-applications";
 import { inputTrigger, insertInputSkill, sessionCommands } from "@/lib/providers/input-actions";
 import { codexSkillMatches } from "@/lib/providers/codex-skill-search";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
@@ -36,13 +37,55 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
   const [stack, setStack] = useState<InputPage[]>([]);
   const [query, setQuery] = useState("");
   const [index, setIndex] = useState(0);
-  const [items, setItems] = useState<InputRow[]>([]);
+  const [resources, setResources] = useState<InputRow[]>([]);
+  const windowRequest = useRef<Promise<InputRow[] | null>>();
+  const [picked, setPicked] = useState<InputRow>();
+  const [picking, setPicking] = useState(false);
+  const drag = useRef<{ x: number; y: number; started: boolean }>();
+  // 拾取到的新窗口立即排在首位，列表稍后返回也不覆盖它，保留同进程的其他窗口。
+  const items = React.useMemo(() => {
+    if (!picked?.application) return resources;
+    const { handle, pid } = picked.application;
+    return [picked, ...resources.filter(({ application: app }) => app?.handle ? app.handle !== handle : app?.pid !== pid)];
+  }, [resources, picked]);
   const [selected, setSelected] = useState<InputRow[]>([]);
   const [session, setSession] = useState<HistorySummary>();
   const [notice, setNotice] = useState("");
   const [sending, setSending] = useState(false);
   const [loading, setLoading] = useState(false);
   const page = stack.at(-1);
+  /** 取消时保留筛选和草稿，迟到的结果不再修改菜单。 */
+  function cancelPick() {
+    if (drag.current?.started) window.host.utils.cancelInputWindowPick();
+    drag.current = undefined;
+    setPicking(false);
+  }
+  useEffect(() => {
+    if (page !== "windows") return;
+    window.addEventListener("blur", cancelPick);
+    return () => { window.removeEventListener("blur", cancelPick); cancelPick(); };
+  }, [page]);
+  /** 越过拖动阈值才启动一次原生拾取，移动过程不向主进程逐帧发送坐标。 */
+  async function movePicker(e: React.PointerEvent) {
+    const current = drag.current;
+    if (!current) return;
+    if (e.buttons & 2) return cancelPick();
+    if (current.started || !(e.buttons & 1) || Math.max(Math.abs(e.clientX - current.x), Math.abs(e.clientY - current.y)) < 4) return;
+    current.started = true;
+    setPicking(true); setNotice("");
+    try {
+      const result = await window.host.utils.pickInputWindow();
+      if (current !== drag.current) return;
+      if (!result.ok) return setNotice(t("failed"));
+      if (!result.item) return;
+      setPicked(applicationRow(result.item));
+      setIndex(0); setQuery(""); setNotice("");
+      search.current?.focus();
+    } catch { if (current === drag.current) setNotice(t("failed")); }
+    finally {
+      if (current === drag.current) { drag.current = undefined; setPicking(false); }
+    }
+  }
   const [mode, setMode] = useState<Mode>();
   useLayoutEffect(() => {
     if (page !== "actions" || busy || !readPlan) return setMode(undefined);
@@ -95,15 +138,30 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
   const skillList = page === "skills" || (page === "actions" && rows.some(row => row.skill));
   // 列表末尾的管理入口不计入技能数。
   const matchingSkills = rows.at(-1) === manage ? rows.length - 1 : rows.length;
+  const currentApp = page === "windows" ? rows[index]?.application : undefined;
+
+  /** 用户按下菜单项时就开始读，松手打开面板后复用这一次结果。 */
+  function requestWindows() {
+    return windowRequest.current ??= inputResources("windows", "", provider).catch(() => null);
+  }
 
   useEffect(() => {
-    setItems([]);
+    setResources([]);
     setLoading(!!needsData);
     if (!page || !needsData) return;
     let active = true;
+    if (page === "windows") {
+      void requestWindows().then(result => {
+        if (!active) return;
+        if (result) setResources(result);
+        else setNotice(t("failed"));
+        setLoading(false);
+      });
+      return () => { active = false; };
+    }
     const timer = setTimeout(() => {
       inputResources(page, lookup, provider, root, wsl, distro, directory, session)
-        .then(result => { if (active) setItems(result); })
+        .then(result => { if (active) setResources(result); })
         .catch(() => { if (active) setNotice(t("failed")); })
         .finally(() => { if (active) setLoading(false); });
     }, !lookup ? 0 : page === "ref" || page === "files" ? 60 : 120);
@@ -112,8 +170,11 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
 
   /** 切换层级时重置选中项和错误提示。 */
   function navigate(next: InputPage[], value = "") {
+    if (next.at(-1) === "windows") setLoading(true);
+    else windowRequest.current = undefined;
+    setPicked(undefined);
     setStack(next); setQuery(value); setIndex(0); setNotice(""); setSelected([]);
-    if (next.at(-1) !== page || remote) setItems([]);
+    if (next.at(-1) !== page || remote) setResources([]);
     if (!next.length) setSession(undefined);
   }
   /** 关闭后恢复输入焦点，不抢走外部点击。 */
@@ -165,7 +226,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
       } catch { setNotice(t("failed")); }
       return;
     }
-    commit(row.text, row.resource, row.skill);
+    commit(row.application ? applicationInfo(row.application) + "\n" : row.text, row.resource, row.skill);
   }
 
   useEffect(() => {
@@ -189,6 +250,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
 
   /** 筛选或在单双行之间切换后，选中项也要留在视野内。 */
   function revealSelection() {
+    if (page === "windows") return;
     panel.current?.querySelector('[aria-selected="true"]')?.scrollIntoView?.({ block: "nearest" });
   }
   useLayoutEffect(() => {
@@ -199,7 +261,7 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
       const el = panel.current, anchor = button.current?.getBoundingClientRect();
       if (!el || !anchor) return;
       const frame = editor?.getBoundingClientRect();
-      const width = Math.min(skillList ? 760 : compact ? 284 : 414, frame?.width || innerWidth, innerWidth - 24);
+      const width = Math.min(skillList ? 760 : compact ? 284 : page === "windows" ? 460 : 414, frame?.width || innerWidth, innerWidth - 24);
       const top = frame && editor?.dataset.stableLayout === "true" ? frame.top : anchor.top;
       Object.assign(el.style, { width: width + "px", left: Math.max(12, Math.min(frame?.left ?? anchor.left, innerWidth - width - 12)) + "px",
         bottom: innerHeight - top + 6 + "px", maxHeight: Math.max(100, top - 18) + "px" });
@@ -219,7 +281,11 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
     function key(e: KeyboardEvent) {
       if (e.isComposing || e.keyCode === 229 || e.ctrlKey || e.metaKey || e.altKey || e.shiftKey) return;
       if (e.target !== input.current && !panel.current?.contains(e.target as Node)) return;
-      if (e.key === "Escape") back();
+      if (drag.current) {
+        if (e.key === "Escape") cancelPick();
+        else if (e.key !== "Enter") return;
+      }
+      else if (e.key === "Escape") back();
       else if (e.key === "Enter" && (rows[index] || loading) && (e.target as HTMLElement).tagName !== "BUTTON") {
         if (!e.repeat) void choose(rows[index]);
       }
@@ -249,13 +315,31 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
       {!compact && <header className="mb-1 flex items-center gap-2 border-b border-neutral-500/20 px-2 py-2">
         {stack.length > 1 && <button type="button" aria-label={t("back")} onClick={back}><ArrowLeft size={16}/></button>}
         {inline || page === "excerpt" ? <strong className="truncate">{session?.title || t(page)}</strong> :
-          <input ref={search} aria-label={t(page)} placeholder={t(page)} className="min-w-0 flex-1 bg-transparent outline-none" value={query}
+          <input ref={search} aria-label={t(page)} placeholder={t(page === "windows" ? "windowSearch" : page)} className="min-w-0 flex-1 text-ellipsis bg-transparent outline-none" value={query}
+            {...page === "windows" && { role: "combobox", "aria-expanded": true, "aria-controls": id, "aria-activedescendant": rows[index] ? id + index : undefined }}
             onChange={e => { setQuery(e.target.value); setIndex(0); setNotice(""); }}/>}
         {page === "skills" && !loading && items.length > 0 && <small className="rounded-full bg-neutral-500/10 px-1.5 tabular-nums text-[var(--cf-text-secondary)]">
           {q && matchingSkills + " / "}{codexSkills ? items.filter(item => !item.disabled).length : items.length}
         </small>}
-        <small className="ml-auto">{engine ? i18n.t(`providers:items.${provider}`) : provider}</small><button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
+        {page === "windows" ? <button type="button" aria-label={t("pickWindow")} title={t("pickHint")} aria-busy={picking}
+          className="flex h-7 shrink-0 cursor-grab touch-none select-none items-center gap-1.5 rounded-lg px-2 text-xs text-[var(--cf-panel-secondary)] transition-colors hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)] aria-busy:cursor-crosshair aria-busy:bg-[var(--cf-accent-light)] aria-busy:text-[var(--cf-panel-selected)]"
+          onPointerDown={e => {
+            if (e.button !== 0 || drag.current) return;
+            e.preventDefault();
+            e.currentTarget.setPointerCapture(e.pointerId);
+            drag.current = { x: e.clientX, y: e.clientY, started: false };
+          }} onPointerMove={movePicker} onPointerCancel={cancelPick}
+          onPointerUp={() => {
+            if (drag.current && !drag.current.started) { drag.current = undefined; setNotice(t("pickHint")); }
+          }}
+          onLostPointerCapture={e => { if (e.buttons || !drag.current?.started) cancelPick(); }}
+          onContextMenu={e => { e.preventDefault(); cancelPick(); }} onClick={e => { if (!e.detail) setNotice(t("pickHint")); }}>
+          <Crosshair size={15} strokeWidth={1.75}/>{t("pickDrag")}
+        </button> : <small className="ml-auto">{engine ? i18n.t(`providers:items.${provider}`) : provider}</small>}
+        <button type="button" aria-label={t("close")} onClick={() => close()}><X size={15}/></button>
       </header>}
+      {page === "windows" ? <InputApplications id={id} rows={rows} index={index} label={t(page)} choose={choose}
+        status={picking ? t("picking") : notice || (!rows.length ? t(loading ? "loadingWindows" : "empty") : "")}/> :
       <div role="listbox" aria-label={t(page)} aria-multiselectable={page === "excerpt"}
         className={"min-h-0 overflow-y-auto " + (skillList ? "cf-skill-list overscroll-contain" : "max-h-[340px]")}>
         {rows.map((row, i) => <React.Fragment key={i}>
@@ -265,7 +349,10 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
             title={row.skill ? [row.skill, row.hint, row.disabled, row.description || row.shortDescription].filter(Boolean).join("\n") : row.disabled || row.description || row.name}
             className={"flex w-full items-center gap-2.5 rounded-[10px] px-2.5 text-left aria-disabled:opacity-55 " +
               (row.skill ? "py-1.5 leading-5 aria-selected:bg-[var(--cf-accent-light)]" : "py-2 aria-selected:bg-neutral-500/15")}
-            tabIndex={-1} onPointerMove={() => setIndex(i)} onMouseDown={e => e.preventDefault()} onClick={() => void choose(row)}>
+            tabIndex={-1} onPointerMove={() => setIndex(i)} onMouseDown={e => e.preventDefault()}
+            onPointerDown={row.to === "windows" ? e => { if (e.button === 0) void requestWindows(); } : undefined}
+            onPointerCancel={row.to === "windows" ? () => { windowRequest.current = undefined; } : undefined}
+            onClick={() => void choose(row)}>
             {row.skill ? <span className="w-4 shrink-0 text-center font-mono text-[var(--cf-text-secondary)]">{row.skill[0]}</span> :
               <row.icon size={16} className="shrink-0 text-[var(--cf-text-secondary)]"/>}
             <span className={row.skill ? "cf-skill-details" : "min-w-0 flex-1"}><span className="block truncate">{row.name}</span>
@@ -278,9 +365,16 @@ export function InputTools({ input, provider, root, wsl, distro, busy, readPlan,
             {row.to && <ChevronRight size={14}/>}{selected.includes(row) && <Check size={15}/>}
           </button>
         </React.Fragment>)}
-      </div>
-      {(sending || notice || !rows.length) && <div role="status" className="p-2 text-xs">{sending ? t("sending") : notice || t(loading ? "loading" : "empty")}</div>}
-      {!compact && <footer className="mt-1 flex items-center justify-between border-t border-neutral-500/20 px-2 pt-1.5 text-xs text-[var(--cf-text-secondary)]">
+      </div>}
+      {page !== "windows" && (sending || notice || !rows.length) && <div role="status" className="p-2 text-xs">{sending ? t("sending") : notice || t(loading ? "loading" : "empty")}</div>}
+      {page === "windows" ? <footer className="mt-1 flex shrink-0 items-center justify-between gap-2 border-t border-[var(--cf-border)] px-2 pb-0.5 pt-2 text-xs text-[var(--cf-panel-secondary)]">
+        <span role="status" className="flex min-w-0 items-center gap-1.5">
+          {currentApp && rows[index] === picked ? <><Check size={15} className="shrink-0 text-[var(--cf-panel-selected)]"/>
+            <span className="truncate">{t("pickedWindow", { app: currentApp.app, pid: String(currentApp.pid) })}</span></> : t("windowKeys")}
+        </span>
+        <Button type="button" size="xs" className="gap-1.5 rounded-lg px-3 text-[13px] shadow-none transition-colors" disabled={!currentApp || picking}
+          title={rows[index]?.name} onClick={() => void choose(rows[index])}>{t("attachWindow")}<CornerDownLeft aria-hidden size={14}/></Button>
+      </footer> : !compact && <footer className="mt-1 flex items-center justify-between border-t border-neutral-500/20 px-2 pt-1.5 text-xs text-[var(--cf-text-secondary)]">
         {t("keys")}{page === "excerpt" && <Button type="button" size="sm" disabled={!selected.length} onClick={() =>
           commit("「" + session?.providerId + " · " + session?.title + "」\n" + rows.filter(row => selected.includes(row)).map(row => row.name + " · " + row.text).join("\n") + "\n")}>{t("insert", { count: selected.length })}</Button>}
       </footer>}

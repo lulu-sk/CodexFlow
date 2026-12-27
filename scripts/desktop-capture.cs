@@ -7,7 +7,7 @@ using System.Runtime.InteropServices;
 using System.Threading.Tasks;
 using System.Windows.Forms;
 
-internal static class DesktopCapture {
+internal static partial class DesktopCapture {
   [StructLayout(LayoutKind.Sequential)]
   struct Bounds { public int Left, Top, Right, Bottom; }
   [StructLayout(LayoutKind.Sequential)]
@@ -51,31 +51,6 @@ internal static class DesktopCapture {
 
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetWindowText(IntPtr window, System.Text.StringBuilder text, int length);
   [DllImport("user32.dll", CharSet=CharSet.Unicode)] static extern int GetClassName(IntPtr window, System.Text.StringBuilder text, int length);
-
-  // 仅在用户打开应用选择器时枚举窗口，不捕获画面。
-  static void ListApplications() {
-    var items = new List<object>();
-    EnumWindows(delegate(IntPtr window, IntPtr data) {
-      int pid, hidden;
-      var title = new System.Text.StringBuilder(512);
-      if (!IsWindowVisible(window) || DwmGetWindowAttribute(window, 14, out hidden, 4) == 0 && hidden != 0 ||
-          GetWindowText(window, title, title.Capacity) == 0 || GetWindowThreadProcessId(window, out pid) == 0) return true;
-      var kind = new System.Text.StringBuilder(256);
-      GetClassName(window, kind, kind.Capacity);
-      if (kind.ToString() == "Progman") return true;
-      try {
-        using (var proc = System.Diagnostics.Process.GetProcessById(pid)) {
-          string path = "";
-          try { path = proc.MainModule.FileName; } catch (System.ComponentModel.Win32Exception) {}
-          items.Add(new { title = title.ToString(), handle = window.ToString(), className = kind.ToString(), pid,
-            app = path.Length > 0 ? Path.GetFileName(path) : proc.ProcessName + ".exe", path });
-        }
-      } catch (ArgumentException) {} catch (InvalidOperationException) {}
-      return true;
-    }, IntPtr.Zero);
-    using (var writer = new StreamWriter(Console.OpenStandardOutput(), new System.Text.UTF8Encoding(false)))
-      writer.Write(new System.Web.Script.Serialization.JavaScriptSerializer().Serialize(items));
-  }
 
   // 固定四个整数，避免把任何窗口标题或进程信息带到渲染层。
   internal static void WriteRect(BinaryWriter output, Rectangle rect) {
@@ -225,6 +200,7 @@ internal static class DesktopCapture {
       if (args.Length == 1 && args[0] == "applications") { ListApplications(); return 0; }
       if (args.Length == 1 && args[0] == "ocr") return DesktopOcr.Run();
       SetThreadDpiAwarenessContext(new IntPtr(-4));
+      if (args.Length == 3 && args[0] == "pick-window") return PickWindow(new IntPtr(long.Parse(args[1])), int.Parse(args[2]));
       if (args.Length == 1 && args[0] == "hdr") return DesktopHdr.Available() ? 0 : 1;
       // 混合缩放跨屏时 Electron 会再次换算尺寸。窗口换屏后再按物理像素定位。
       if (args.Length == 3 && args[0] == "pin") {

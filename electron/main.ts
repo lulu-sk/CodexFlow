@@ -4,7 +4,7 @@
 import { app, BrowserWindow, ipcMain, dialog, clipboard, shell, Menu, screen, session, nativeTheme, nativeImage, powerMonitor } from 'electron';
 import os from 'node:os';
 import { randomUUID } from 'node:crypto';
-import { listInputSkills, listInputWindows } from "./inputTools";
+import { listInputSkills, listInputWindows, pickInputWindow } from "./inputTools";
 import { execFile, spawn } from 'node:child_process';
 import fs from 'node:fs';
 import { promises as fsp } from 'node:fs';
@@ -6821,10 +6821,18 @@ ipcMain.handle('utils.normalizePathForClipboard', async (_e, { path: p }: { path
 });
 
 ipcMain.handle("utils.inputWindows", async event => {
-  if (event.senderFrame !== event.sender.mainFrame) return { ok: false };
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame) return { ok: false };
   try {
     const items = await listInputWindows(desktopHelper);
     return { ok: true, items };
+  } catch { return { ok: false }; }
+});
+ipcMain.handle("utils.pickInputWindow", async event => {
+  const win = BrowserWindow.fromWebContents(event.sender);
+  if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame) return { ok: false };
+  try {
+    return { ok: true, item: await pickInputWindow(desktopHelper, win) };
   } catch { return { ok: false }; }
 });
 ipcMain.handle("utils.inputSkills", async (event, args) => {
