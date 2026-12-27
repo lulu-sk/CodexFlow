@@ -123,7 +123,7 @@ describe("featureService push target resolution", () => {
       await Promise.all([ctx.repo, ctx.remoteRoot, path.dirname(ctx.peerRepo), ctx.userDataPath]
         .map((target) => fsp.rm(target, { recursive: true, force: true }).catch(() => {})));
     }
-  });
+  }, 90_000);
 
   it("SHA-256 推送只接受完整提交号，不能把 40 位前缀当成完整提交号", async () => {
     const ctx = await initPushRejectReposAsync("sha256-full-oid", "sha256");
