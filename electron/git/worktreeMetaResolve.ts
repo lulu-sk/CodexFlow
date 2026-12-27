@@ -1,10 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
+import { promises as fsp } from "node:fs";
 import path from "node:path";
 import { execGitAsync } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { parseWorktreeListPorcelain, type WorktreeListEntry } from "./worktreeList";
+
+/** 检查目录是否存在，只有能打开父目录时才把 ENOENT 当作工作树已消失。 */
+export async function inspectWorktreeRemovalPathAsync(dir: string): Promise<"present" | "missing" | "unavailable"> {
+  let missing = false;
+  try {
+    await fsp.lstat(dir);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unavailable";
+    missing = true;
+  }
+  try {
+    const handle = await fsp.opendir(missing ? path.dirname(dir) : dir);
+    await handle.close();
+    return missing ? "missing" : "present";
+  } catch {
+    return "unavailable";
+  }
+}
 
 export type WorktreeListSnapshot = {
   /** 仓库顶层目录（git rev-parse --show-toplevel）。 */

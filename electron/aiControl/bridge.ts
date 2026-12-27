@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { createServer, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { inspectWorktreeRemovalPathAsync } from "../git/worktreeMetaResolve";
 import { claudeDecision, claudeInput, type Interaction } from "./interaction";
 import type { Answer, CompletionPlan, InputKind, SessionInfo, WorkspaceAgent } from "./protocol";
 import { hasEvents, parseControl, type ControlAction, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type TurnSignal } from "./protocol";
@@ -21,6 +22,8 @@ type Binding = {
   queue?: (Delivery | QueuedSend)[];
   sending?: boolean;
   last?: { key: string; result: ControlResult; until: number };
+  removalReviews?: Map<string, string>;
+  removal?: { target: string; turn?: number; path: string; result: ControlResult; until: number };
 };
 type Pending = ControlOffer & { request: ControlRequest; origin?: string; owner?: number; attached?: Set<number>; timer: NodeJS.Timeout; finish: (result: ControlResult) => void };
 type Watch = CompletionPlan & { source: Binding; target: Binding; tabId: string; label: string };
@@ -152,14 +155,42 @@ export class ControlBridge {
       if (action.op === "answer") return this.answer(session, action);
       // 同一轮内重试才复用回执，下一轮可以立刻再建一个或再次发送相同消息。
       const mutation = ["session", "workspace", "send", "terminal"].includes(action.op);
-      const key = mutation ? JSON.stringify([session.turn ?? session.lastTurn, action]) : "";
+      const turn = session.turn ?? session.lastTurn;
+      const key = mutation ? JSON.stringify([turn, action]) : "";
       if (mutation && session.last?.key === key && session.last.until > Date.now()) return { ...session.last.result, replay: true };
+      // 新工作树可以复用编号和路径。只有目录仍缺失或仅剩未登记的残留时才回放。
+      const removal = session.removal;
+      if (action.op === "delete" && removal?.target === action.target && removal.turn === turn && removal.until > Date.now()) {
+        const state = await inspectWorktreeRemovalPathAsync(removal.path);
+        if (state === "missing" || (state === "present" && removal.result.leftover
+          && await inspectWorktreeRemovalPathAsync(join(removal.path, ".git")) === "missing"))
+          return { ...removal.result, replay: true };
+        if (this.binding(session.ptyId) !== session) return { ok: false, error: "Session ended" };
+        session.removal = undefined;
+      }
       const ptyId = session.ptyId;
       if ([...this.pending.values()].some(p => p.ptyId === ptyId || p.origin === ptyId)) return { ok: false, error: "Request in progress" };
       const requested = Date.now();
       const approved = action.op === "send" && !hasEvents(action) || action.op === "latest"
         ? [...this.watches].filter(row => row.source === session && row.continuous && (action.op === "latest" ? row.onComplete === "reply" : hasEvents(row, "reply"))) : [];
-      let result = await this.dispatch(ptyId, { action, child: session.child, approvedTabs: approved.map(row => row.tabId) });
+      const reviewedRemoval = action.op === "delete" && action.force && session.removalReviews?.get(action.target);
+      let result = await this.dispatch(ptyId, { action, child: session.child, approvedTabs: approved.map(row => row.tabId),
+        ...(reviewedRemoval && { reviewedRemoval }) });
+      if (action.op === "delete") {
+        const { worktreeIdentity, removedPath, ...receipt } = result;
+        // 占用等失败不消耗核对记录。重试仍须通过同一工作树的状态核对。
+        const deleted = receipt.ok && receipt.state === "deleted";
+        if (deleted || typeof worktreeIdentity === "string" && worktreeIdentity !== session.removalReviews?.get(action.target))
+          session.removalReviews?.delete(action.target);
+        if (!socket.destroyed && typeof worktreeIdentity === "string" && (receipt.uncommitted || receipt.unmerged)) {
+          const reviews = session.removalReviews ??= new Map<string, string>();
+          reviews.set(action.target, worktreeIdentity);
+          if (reviews.size > 64) reviews.delete(reviews.keys().next().value!);
+        }
+        if (deleted && typeof removedPath === "string" && removedPath)
+          session.removal = { target: action.target, turn, path: removedPath, result: receipt, until: Date.now() + 60_000 };
+        return receipt;
+      }
       if (result.ok && result.reusedConsent && !approved.some(row => this.watches.has(row) && row.tabId === result.tabId && row.target === this.binding(String(result.recipient))))
         return { ok: false, error: "Subscription ended" };
       if (result.ok && (action.op === "latest" || action.op === "rename" || action.op === "close")) {
@@ -211,7 +242,9 @@ export class ControlBridge {
   sessionInfo(ptyId: string): SessionInfo | undefined {
     const session = this.binding(ptyId);
     if (!session) return;
-    return { startedAt: session.turn, input: session.support, interrupt: session.provider === "codex" || session.provider === "claude" };
+    const busy = session.input || session.sending || session.queue?.length || [...this.pending.values()].some(row => row.ptyId === ptyId || row.origin === ptyId);
+    return { startedAt: session.turn, input: session.support, interrupt: session.provider === "codex" || session.provider === "claude",
+      ...(busy && { busy: true as const }) };
   }
 
   /** 每个工作区启动即登记，策略只取已确认请求的原始序号，避免并行完成时错配。 */
@@ -471,6 +504,10 @@ export class ControlBridge {
         if (pending.origin === ptyId && action.op === "deliver" && action.mode === "send")
           pending.finish({ ok: false, error: "Source stopped" });
         if (pending.ptyId !== ptyId) continue;
+        if (action.op === "delete") {
+          pending.finish({ ok: false, state: "unknown", error: "Source stopped" });
+          continue;
+        }
         if (action.op === "watch" || action.op === "workspace" || action.op === "session" || action.op === "send") {
           pending.finish({ ok: false, error: "Source stopped" });
           continue;
@@ -561,6 +598,13 @@ export class ControlBridge {
   valid(id: string, owner: number): boolean {
     const row = this.pending.get(id);
     return row?.owner === owner && this.live(row.ptyId);
+  }
+
+  /** 普通请求不能用于删除，强删还必须匹配本会话回报过的风险。 */
+  validRemoval(id: string, owner: number, forceIdentity?: string): boolean {
+    const request = this.pending.get(id)?.request;
+    return request?.action.op === "delete" && this.valid(id, owner)
+      && (forceIdentity === undefined || request.action.force === true && request.reviewedRemoval === forceIdentity);
   }
 
   /** 仅接收领取窗口的回执。 */

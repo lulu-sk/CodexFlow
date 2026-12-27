@@ -12,7 +12,7 @@ import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, spawnGitStdout
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { withIndexTransaction } from "./indexWriteLock";
 import { parseWorktreeListPorcelain } from "./worktreeList";
-import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
+import { inspectWorktreeRemovalPathAsync, pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
 import { cleanupWorktreeStateSnapshotAsync, createWorktreeStateSnapshotAsync, type WorktreeStateSnapshot } from "./worktreeStateSnapshot";
 import { estimateWorktreeTimeoutAsync, formatWorktreeTimeoutEstimate, type WorktreeTimeoutEstimate } from "./worktreeTimeout";
 import { applyWorktreePostSetupAsync, type WorktreePostSetupConfig } from "./worktreePostSetup";
@@ -182,7 +182,11 @@ export type RemoveWorktreeRequest = {
   forceRemoveWorktree?: boolean;
   /** Git 面板在确认前只读取目标身份，确认后必须带回同一身份。 */
   preview?: boolean;
+  /** 联动先检查风险与目标身份，关闭会话后带回同一身份才能执行。 */
+  checkOnly?: boolean;
   worktreeIdentity?: string;
+  /** 长时间检查结束后再次核对联动请求是否仍有效。 */
+  canRemove?: () => boolean;
   /** Git 面板只能移除当前仓库内的其他工作树。 */
   repoRoot?: string;
   /** 可选的删除命令执行器，用于保留调用方的控制台和取消能力。 */
@@ -194,6 +198,8 @@ export type RemoveWorktreeResult = {
   removedWorktree: boolean;
   removedBranch: boolean;
   missingDirectory?: boolean;
+  /** 删除命令已发出，但无法再次读取 Git 登记。 */
+  outcomeUnknown?: true;
   /** 已解除 Git 登记，但仍无法确认目录已清理，保留 Git 的原始诊断。 */
   cleanupWarning?: { gitError?: string };
   /** 未合并分支需要强确认 */
@@ -243,10 +249,10 @@ const WORKTREE_REMOVE_GIT_OPTIONS = process.platform === "win32" ? ["-c", "core.
  * - 用途：在真正执行 `git worktree remove` 之前，将“需要强制删除”的风险一次性返回给前端；
  * - 判定：只要 `git status --porcelain` 有输出，就视为需要 `--force`。
  */
-async function hasDirtyWorktreeForRemoveAsync(args: {
+async function readWorktreeStatusForRemoveAsync(args: {
   worktreePath: string;
   gitPath?: string;
-}): Promise<{ ok: true; dirty: boolean } | { ok: false; error: string }> {
+}): Promise<{ ok: true; status: string } | { ok: false; error: string }> {
   const worktreePath = toFsPathAbs(args.worktreePath);
   if (!worktreePath) return { ok: false, error: "missing worktreePath" };
 
@@ -261,7 +267,7 @@ async function hasDirtyWorktreeForRemoveAsync(args: {
       error: String(status.error || status.stderr || status.stdout || "git status failed").trim() || "git status failed",
     };
   }
-  return { ok: true, dirty: String(status.stdout || "").trim().length > 0 };
+  return { ok: true, status: status.stdout.trim() };
 }
 
 /**
@@ -330,6 +336,7 @@ async function isWorktreeRegisteredAsync(args: {
 async function deleteCheckedWorktreeBranchAsync(args: {
   repoMainPath: string;
   wtBranch: string;
+  expectedHead?: string;
   isMerged: boolean;
   forceDeleteBranch?: boolean;
   gitPath?: string;
@@ -350,9 +357,15 @@ async function deleteCheckedWorktreeBranchAsync(args: {
    * 执行一次分支删除，并统一抽取可读错误文本。
    */
   const runDeleteAsync = async (mode: "-d" | "-D"): Promise<{ ok: true } | { ok: false; error: string }> => {
+    // 移除大目录期间分支可能已前进，此时旧的合并结论不能再用于删分支。
+    if (args.expectedHead) {
+      const head = await execGitAsync({ gitPath: args.gitPath, argv: ["-C", repoMainPath, "rev-parse", "--verify", "refs/heads/" + wtBranch], timeoutMs: 8000 });
+      if (!head.ok || head.stdout.trim() !== args.expectedHead)
+        return { ok: false, error: head.error || head.stderr.trim() || "Branch changed" };
+    }
     const del = await execGitAsync({
       gitPath: args.gitPath,
-      argv: ["-C", repoMainPath, "branch", mode, wtBranch],
+      argv: ["-C", repoMainPath, "branch", mode, "--", wtBranch],
       timeoutMs: 10_000,
     });
     if (del.ok) return { ok: true };
@@ -1944,24 +1957,6 @@ async function cleanWorktreeDirectoryRemainderAsync(dir: string, expectedIdentit
   if (await readWorktreeDirectoryIdentityAsync(dir) === identity) await fsp.rmdir(dir).catch(() => {});
 }
 
-/** 检查目录是否存在，只有能打开父目录时才把 ENOENT 当作工作树已消失。 */
-async function inspectWorktreeRemovalPathAsync(dir: string): Promise<"present" | "missing" | "unavailable"> {
-  let missing = false;
-  try {
-    await fsp.lstat(dir);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") return "unavailable";
-    missing = true;
-  }
-  try {
-    const handle = await fsp.opendir(missing ? path.dirname(dir) : dir);
-    await handle.close();
-    return missing ? "missing" : "present";
-  } catch {
-    return "unavailable";
-  }
-}
-
 /**
  * 删除 worktree（git worktree remove）并按需删除分支（未合并需强确认）。
  */
@@ -1972,15 +1967,19 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
   const panelRepoKey = req.repoRoot ? toFsPathKey(req.repoRoot) : "";
   if (panelRepoKey === key) return { ok: false, removedWorktree: false, removedBranch: false, error: "无法移除当前工作树" };
   const preview = !!panelRepoKey && req.preview === true;
-  const identity = panelRepoKey ? await readWorktreeRemovalIdentityAsync(wt) : undefined;
+  const control = !panelRepoKey && (req.checkOnly || req.worktreeIdentity !== undefined);
+  const identity = panelRepoKey || control ? await readWorktreeRemovalIdentityAsync(wt) : undefined;
   const changedError = "目标工作树已变化，请刷新后重新确认";
+  const changed = { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
   if (panelRepoKey && (!identity || (!preview && req.worktreeIdentity !== identity))) {
-    return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
+    return changed;
   }
 
   // 幂等/防重：同一路径同时只允许一个删除任务执行
-  const existing = preview ? undefined : removeWorktreeTaskByPathKey.get(key);
-  if (existing) return await existing;
+  const readOnly = preview || req.checkOnly === true;
+  const existing = removeWorktreeTaskByPathKey.get(key);
+  if (existing && control) return { ...changed, error: "WORKTREE_DIRECTORY_IN_USE" };
+  if (existing && !readOnly) return await existing;
 
   const task = (async (): Promise<RemoveWorktreeResult> => {
     const gitPath = req.gitPath;
@@ -2000,6 +1999,10 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (!repo.ok || !repo.snapshot.mainWorktree || toFsPathKey(repo.snapshot.mainWorktree) === key) return unavailable;
       const entry = repo.snapshot.worktrees.slice(1).find((item) => toFsPathKey(path.resolve(repo.snapshot.repoRoot, item.worktree)) === key);
       if (await inspectWorktreeRemovalPathAsync(wt) !== "missing") return unavailable;
+      if (control && entry?.locked) return { ...failure, error: "Worktree locked" };
+      if (readOnly) return { ok: true, removedWorktree: false, removedBranch: false, worktreeIdentity: "missing" };
+      if (control && req.worktreeIdentity !== "missing") return changed;
+      if (req.canRemove && !req.canRemove()) return { ...failure, error: "Session ended" };
       if (entry) {
         // 只解绑目标，并让 Git 自己保护锁定或重新出现且有改动的工作树。
         const rm = await execGitAsync({ gitPath, argv: ["-C", repoDir, ...WORKTREE_REMOVE_GIT_OPTIONS, "worktree", "remove", "--", wt], timeoutMs: 12_000 });
@@ -2018,6 +2021,8 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
 
     // 删除前只采用 Git 当前登记的分支，避免分离状态误删元数据里的旧分支。
     const entry = linked.snapshot.worktrees.find((item) => toFsPathKey(item.worktree) === key);
+    if (control && (!entry?.head || !identity)) return changed;
+    if (control && entry?.locked) return { ...changed, error: "Worktree locked" };
     const wtRef = String(entry?.branch || "");
     const resolvedWtBranch = wtRef.startsWith("refs/heads/") ? wtRef.slice("refs/heads/".length) : "";
     const baseBranch = String(meta?.baseBranch || "").trim();
@@ -2026,7 +2031,11 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     let isMergedWithBaseRef: boolean | null = null;
     const wtBranchForDelete = String(resolvedWtBranch || "").trim();
     const baseRef = String(baseRefForMergedCheck || "").trim() || "HEAD";
-    if (req.deleteBranch && wtBranchForDelete) {
+    // 分离头指针上的提交也可能是唯一副本，不能把没有分支当作已合并。
+    const tip = wtBranchForDelete ? wtRef : control && entry?.detached ? entry.head : undefined;
+    if (control && !tip) return { ...changed, error: "Unsupported HEAD ref" };
+    if (control && wtRef === baseRef) return { ...changed, error: "Base branch checked out" };
+    if (req.deleteBranch && tip) {
       const baseRefValid = await verifyGitCommitRefForRemoveAsync({ repoDir: repoMainPath, ref: baseRef, gitPath, timeoutMs: 8000 });
       if (!baseRefValid.ok) {
         return { ok: false, removedWorktree: false, removedBranch: false, error: baseRefValid.error };
@@ -2034,7 +2043,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (!baseRefValid.valid) {
         isMergedWithBaseRef = false;
       } else {
-        const merged = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", wtRef, baseRef], timeoutMs: 10_000 });
+        const merged = await execGitAsync({ gitPath, argv: ["-C", repoMainPath, "merge-base", "--is-ancestor", tip, baseRef], timeoutMs: 10_000 });
         // merge-base --is-ancestor：0=是祖先（已合并），1=否，其它=错误
         if (merged.exitCode !== 0 && merged.exitCode !== 1) {
           return { ok: false, removedWorktree: false, removedBranch: false, error: merged.error || merged.stderr.trim() || "git merge-base failed" };
@@ -2043,14 +2052,18 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       }
     }
 
-    let needsForceRemoveWorktree = false;
-    if (!req.forceRemoveWorktree) {
-      const dirtyRes = await hasDirtyWorktreeForRemoveAsync({ worktreePath: wt, gitPath });
+    let status = "";
+    if (!req.forceRemoveWorktree || control) {
+      const dirtyRes = await readWorktreeStatusForRemoveAsync({ worktreePath: wt, gitPath });
       if (!dirtyRes.ok) return { ok: false, removedWorktree: false, removedBranch: false, error: dirtyRes.error };
-      needsForceRemoveWorktree = dirtyRes.dirty;
+      status = dirtyRes.status;
     }
 
-    const needsForceDeleteBranch = req.deleteBranch && wtBranchForDelete ? (isMergedWithBaseRef === false && req.forceDeleteBranch !== true) : false;
+    // 只传回摘要，核对登记、提交、合并状态和改动清单，不把文件名带入联动回执。
+    const worktreeIdentity = control ? createHash("sha256").update(JSON.stringify([key, identity, wtRef, entry?.head, isMergedWithBaseRef, status])).digest("hex") : undefined;
+    if (control && !readOnly && worktreeIdentity !== req.worktreeIdentity) return changed;
+    const needsForceRemoveWorktree = !!status && !req.forceRemoveWorktree;
+    const needsForceDeleteBranch = isMergedWithBaseRef === false && !req.forceDeleteBranch;
     if (needsForceRemoveWorktree || needsForceDeleteBranch) {
       return {
         ok: false,
@@ -2058,8 +2071,10 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
         removedBranch: false,
         needsForceRemoveWorktree,
         needsForceDeleteBranch,
+        ...(readOnly && { worktreeIdentity }),
       };
     }
+    if (readOnly) return { ok: true, removedWorktree: false, removedBranch: false, worktreeIdentity };
     // 大仓库/大工作区删除可能很慢（主要耗时在目录移除），需要更长超时避免误判失败。
     const removeTimeoutMs = 15 * 60_000;
 
@@ -2072,10 +2087,9 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     if (await isWindowsDirectoryInUseAsync(wt)) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_DIRECTORY_IN_USE" };
     }
-    if (panelRepoKey && await readWorktreeRemovalIdentityAsync(wt) !== identity) {
-      return { ok: false, removedWorktree: false, removedBranch: false, error: changedError };
-    }
+    if ((panelRepoKey || control) && await readWorktreeRemovalIdentityAsync(wt) !== identity) return changed;
     const directoryIdentity = process.platform === "win32" ? await readWorktreeDirectoryIdentityAsync(wt) : undefined;
+    if (req.canRemove && !req.canRemove()) return { ...changed, error: "Session ended" };
     const rm = req.runRemoveAsync
       ? await req.runRemoveAsync(rmArgv, removeTimeoutMs)
       : await spawnGitAsync({ gitPath, argv: rmArgv, timeoutMs: removeTimeoutMs });
@@ -2088,9 +2102,10 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       // 确认已解绑后才可继续清理残留和分支。
       const alreadyGone = /not a working tree|is not a working tree|unknown worktree|not registered|does not exist|already removed|No such file|no such file/i.test(msg);
       const maybeCleanupOnlyFailure = /Directory not empty|failed to delete/i.test(msg);
-      if (alreadyGone || maybeCleanupOnlyFailure) {
+      // 联动不能根据 Git 报错的语言判断是否已解绑，超时后也要核对实际结果。
+      if (control || alreadyGone || maybeCleanupOnlyFailure) {
         const registeredRes = await isWorktreeRegisteredAsync({ repoDir: repoMainPath, worktreePath: wt, gitPath });
-        if (!registeredRes.ok) return { ok: false, removedWorktree: false, removedBranch: false, error: registeredRes.error || msg };
+        if (!registeredRes.ok) return { ok: false, removedWorktree: false, removedBranch: false, outcomeUnknown: true, error: registeredRes.error || msg };
         if (!registeredRes.registered) {
           removedWorktree = true;
         } else {
@@ -2115,6 +2130,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
         const deleteRes = await deleteCheckedWorktreeBranchAsync({
           repoMainPath,
           wtBranch,
+          expectedHead: entry?.head,
           isMerged,
           forceDeleteBranch: req.forceDeleteBranch,
           gitPath,
@@ -2138,7 +2154,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     return { ok: true, removedWorktree, removedBranch, ...(cleanupWarning ? { cleanupWarning } : {}) };
   })();
 
-  if (preview) return await task;
+  if (readOnly) return await task;
   removeWorktreeTaskByPathKey.set(key, task);
   try {
     return await task;

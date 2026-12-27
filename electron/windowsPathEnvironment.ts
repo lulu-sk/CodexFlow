@@ -26,10 +26,10 @@ export async function isWindowsDirectoryInUseAsync(dir: string): Promise<boolean
 }
 
 /** 查询目录占用和当前登录会话中能定位的进程，助手不可用时返回空结果状态。 */
-export async function inspectWindowsDirectoryUseAsync(dir: string): Promise<{
+export async function inspectWindowsDirectoryUseAsync(dir: string, findTerminal?: (pid: number) => string | undefined): Promise<{
   inUse: boolean;
   blockedPath?: string;
-  processes: Array<{ pid: number; name: string }>;
+  processes: Array<{ pid: number; name: string; terminalId?: string; parentTerminalId?: string }>;
 } | null> {
   if (os.platform() !== "win32") return null;
   return new Promise((resolve) => {
@@ -40,7 +40,20 @@ export async function inspectWindowsDirectoryUseAsync(dir: string): Promise<{
       try {
         const result = JSON.parse(stdout);
         if (typeof result?.inUse !== "boolean" || !Array.isArray(result.processes)) return resolve(null);
-        const processes = result.processes.filter((row: any) => Number.isSafeInteger(row?.pid) && row.pid > 0 && typeof row.name === "string" && row.name.length > 0);
+        const owners: { pid: number; parentPid?: number; name: string }[] = result.processes.filter((row: any) =>
+          Number.isSafeInteger(row?.pid) && row.pid > 0 && typeof row.name === "string" && row.name.length > 0);
+        // 只沿同一占用目录内的父子关系寻找终端，保留手动定位时的直接归属。
+        const processes = owners.map(({ pid, name, parentPid }) => {
+          const terminalId = findTerminal?.(pid);
+          for (let i = 0; !terminalId && parentPid && i < owners.length; i++) {
+            const parent = owners.find(row => row.pid === parentPid);
+            if (!parent) break;
+            const parentTerminalId = findTerminal?.(parent.pid);
+            if (parentTerminalId) return { pid, name, parentTerminalId };
+            parentPid = parent.parentPid;
+          }
+          return { pid, name, terminalId };
+        });
         const blockedPath = result.inUse && typeof result.blockedPath === "string" ? result.blockedPath : undefined;
         resolve({ inUse: result.inUse, processes, ...(blockedPath ? { blockedPath } : {}) });
       } catch {

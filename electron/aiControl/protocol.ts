@@ -21,7 +21,7 @@ export type BuildRunActionRequest = {
   command?: string; cmd?: string; args?: string[]; cwd?: string; env?: Record<string, string | null>;
   backend?: "system" | "pwsh" | "git_bash" | "wsl"; distro?: string;
 };
-export type SessionInfo = { startedAt?: number; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
+export type SessionInfo = { startedAt?: number; busy?: true; input: "codex-menu" | "gemini-menu" | "claude-hook" | "events-only" | "none"; interrupt: boolean };
 export type ControlAction =
   | { op: "status" }
   | { op: "models"; provider?: BuiltInAgentProviderId }
@@ -39,7 +39,8 @@ export type ControlAction =
   | { op: "workspace"; base?: string; branch?: string; items: (AgentPlan & CompletionPlan)[]; remarkBase?: string | boolean }
   | { op: "remark"; target?: string; dir?: string; name: string }
   | { op: "setup"; change?: SetupChange }
-  | { op: "delete" | "reset" | "merge"; target: string }
+  | { op: "delete"; target: string; force?: true }
+  | { op: "reset" | "merge"; target: string }
   | BuildRunActionRequest;
 export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
 export type ControlOffer = { id: string; ptyId: string };
@@ -49,7 +50,7 @@ export type Delivery = { op: "deliver"; mode: "send" | "notify" | "reply"; tabId
 export type TerminalAction = { op: "respond"; startedAt: number; kind: InputKind; prompt: string; answer: Answer }
   | { op: "editTab"; tabId: string; name?: string }
   | { op: "stopTurn"; startedAt: number };
-export type ControlRequest = { action: ControlAction | Delivery | TerminalAction; child: boolean; approvedTabs?: string[] };
+export type ControlRequest = { action: ControlAction | Delivery | TerminalAction; child: boolean; approvedTabs?: string[]; reviewedRemoval?: string };
 export type WorkspaceAgent = { index: number; recipient: string; tabId: string; label: string };
 export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
 
@@ -72,7 +73,7 @@ const help = {
   workspace: 'workspace [count] [provider] creates 1-8 worktrees with a tab each, e.g. workspace 2 claude. Defaults: one, current provider, current committed tip (no dirty edits). Options instead: {"base":"ID","branch":"local-branch","remarkBase":"name","items":[{"provider":"codex","model":"ID","effort":"high","task":"...","remark":"A","onComplete":"reply"},{"reuse":"ID"}]}. Use count instead of items for copies. Events: help watch. remarkBase: true numbers the base label, string sets prefix, false/omitted skips naming. reuse keeps branch and label. For retained files and initialization commands use help setup.',
   setup: 'setup reads the current group’s main project worktree settings. setup {"add":[".tmp/hdr-sdk"]} appends retained files or folders. Use items instead of add to replace the list ([] clears it). Optional command ("" clears it) and applyAfterReset (boolean). Only supplied fields change. Saves immediately after permission, never runs the command. Use project-relative paths.',
   build: 'build or run reads effective settings (env names only). Optional target ID from status, default current project. Edit: {"command":"npm run build","cwd":".","save":true}. command allows multiple lines. For advanced mode use cmd and args (string array). Patch cwd (empty resets), backend (system|pwsh|git_bash|wsl, optional distro for wsl), env (map of names to strings, null removes a key). Omitted fields stay. Default opens a draft. save:true saves immediately on the target only. {"inherit":true,"save":true} removes a child override. Never executes.',
-  delete: 'delete, reset or merge ID opens the native review dialog for a child worktree. User must confirm. Never report completion from this result.',
+  delete: 'Child worktrees: delete ID. Only deleted means done. Review reported losses before delete ID force. reset ID and merge ID require confirmation. Never wait for review.',
 };
 
 /** 拒绝未知字段，防止打错基底或模型时静默回退。 */
@@ -164,7 +165,8 @@ export function parseControl(args: unknown): ControlAction | string {
   const [op = "help", input, engine] = args as string[];
   const counted = op === "workspace" && /^\d+$/.test(input);
   const namedSession = op === "session" && engine !== undefined && /^[a-z]+$/i.test(input);
-  if (engine !== undefined && !counted && !namedSession) throw new Error("Invalid arguments");
+  const force = op === "delete" && engine === "force";
+  if (engine !== undefined && !counted && !namedSession && !force) throw new Error("Invalid arguments");
   if (op === "help" || op === "--help") {
     const topic = input === "run" ? "build" : ["reset", "merge"].includes(input) ? "delete" : input;
     return Object.prototype.hasOwnProperty.call(help, topic) ? help[topic as keyof typeof help] : help.help;
@@ -174,7 +176,7 @@ export function parseControl(args: unknown): ControlAction | string {
   if (op === "delete" || op === "reset" || op === "merge") {
     const target = str(input, "target");
     if (!target) throw new Error("Missing target ID");
-    return { op, target };
+    return force ? { op, target, force } : { op, target };
   }
   // 短命令和完整参数共用同一套校验、授权与重试去重。
   const body: unknown = namedSession ? JSON.parse(engine) : input === undefined ? {} : counted ? { count: Number(input), provider: engine?.toLowerCase() }

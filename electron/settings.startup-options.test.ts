@@ -49,7 +49,7 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
     expect(getSettings().aiControlAutoAllow).toEqual({
       create: true, local: true, readSettings: true, save: true, crossMessage: true, crossCreate: true,
       read: true, continuous: true, answer: true, approve: true,
-      addProject: false, command: false, manageSetup: false, admin: false, interrupt: false,
+      addProject: false, command: false, manageSetup: false, admin: false, remove: false, forceRemove: false, interrupt: false,
     });
     for (const [legacy, create, readSettings] of [
       [{ create: true, nested: false, readCommand: true, readSetup: false }, false, false],
@@ -62,7 +62,7 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
       fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow }), "utf8");
       const permissions = getSettings().aiControlAutoAllow!;
       expect(permissions).toMatchObject({ create, readSettings, manageSetup: false });
-      expect(Object.keys(permissions)).toHaveLength(15);
+      expect(Object.keys(permissions)).toHaveLength(17);
     }
     updateSettings({ aiControlAutoAllow: { create: true, readSettings: true } });
     expect(getSettings().aiControlAutoAllow).toMatchObject({ create: true, readSettings: true, manageSetup: false });

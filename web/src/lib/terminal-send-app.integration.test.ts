@@ -26,6 +26,7 @@ import { isWindowsLikeTerminal } from "./shell";
 import { toWSLForInsert } from "./wsl";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
 import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
+import { normalizePathScopeKey } from "./path-scope";
 import { isBuiltInAgentProviderId } from "./providers/ids";
 import { applyBuildRunChange, cloneBuildRunCommandConfig, createEmptyBuildRunCommandConfig, hasBuildRunCommand, normalizeBuildRunCommandDraft, readBuildRunCommand } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
@@ -46,7 +47,7 @@ function readAppFunction(name: string): string {
   let result = "";
   /** 仅定位目标函数，保留完整生产函数体。 */
   function visit(node: ts.Node): void {
-    if (ts.isFunctionDeclaration(node) && node.name?.text === name) {
+    if ((ts.isFunctionDeclaration(node) || ts.isFunctionExpression(node)) && node.name?.text === name) {
       result = source.slice(node.getStart(file), node.getEnd());
       return;
     }
@@ -60,15 +61,15 @@ function readAppFunction(name: string): string {
   visit(file);
   if (!result)
     throw new Error(`应用函数不存在：${name}`);
-  return ts.transpileModule(result, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
+  return ts.transpileModule(result, { fileName: "App.tsx", compilerOptions: { target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.React } }).outputText;
 }
 
 const sendSource = readAppFunction("readEngineState") + readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState")
   + readAppFunction("prepareClaudeTurn") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
-const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
-  + readAppFunction("withDirLabel") + readAppFunction("applyControl");
+const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("tabCloseState") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
+  + readAppFunction("withDirLabel") + readAppFunction("rememberControl") + readAppFunction("liveTabCloseState") + readAppFunction("removeWorktreeForControl") + readAppFunction("applyControl");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
 function createControlHarness(t = (key: string) => key) {
@@ -78,22 +79,25 @@ function createControlHarness(t = (key: string) => key) {
   const valid = vi.fn(async () => true);
   const add = vi.fn(async ({ winPath }) => ({ ok: true, project: { id: "added", winPath } }));
   const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
-  const sessionInfo = vi.fn(async (id: string): Promise<{ input: string; interrupt: boolean } | undefined> => ({ input: id === "third" ? "claude-hook" : "codex-menu", interrupt: true }));
+  const sessionInfo = vi.fn(async (id: string): Promise<{ input: string; interrupt: boolean; busy?: boolean; startedAt?: number } | undefined> => ({ input: id === "third" ? "claude-hook" : "codex-menu", interrupt: true }));
   const aiControlAutoAllow = controlAutoAllow();
   const dirTreeStoreRef = { current: { labelById: {} as Record<string, string> } };
   const update = vi.fn(async (patch: { aiControlAutoAllow: ControlAutoAllow }) => {
     Object.assign(aiControlAutoAllow, patch.aiControlAutoAllow);
     return { aiControlAutoAllow };
   });
+  const remove = vi.fn(async (request: Record<string, unknown>): Promise<Record<string, unknown>> => request.checkOnly
+    ? { ok: true, worktreeIdentity: "checked" } : { ok: true, removedWorktree: true, removedBranch: true });
+  const inspectDirectoryUse = vi.fn(async (): Promise<{ inUse: boolean; processes: { terminalId?: string; parentTerminalId?: string }[] } | null> => null);
   const stored = { ...projects[0], worktreePostSetup: {} as WorktreePostSetupConfig };
   const list = vi.fn(async () => ({ ok: true, projects: [stored] }));
-  (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
+  (window as any).host = { settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
     aiControlAutoAllow, controlReviews, getProviderLabel: (id: string) => id,
     dirTreeStoreRef, projectsHydrated: true, dirTreeHydrated: true, isDetachedTabWindow: false, editingDirLabelIdRef: { current: "" },
     /** 立即应用真实目录树更新，供下一条命令回读。 */
     setDirTreeStore: vi.fn((update: (prev: typeof dirTreeStoreRef.current) => typeof dirTreeStoreRef.current) => { dirTreeStoreRef.current = update(dirTreeStoreRef.current); }),
-    liveControlPermissions: { current: undefined as ControlAutoAllow | undefined },
+    useRef: (current: unknown) => ({ current }), liveControlPermissions: { current: undefined as ControlAutoAllow | undefined },
     isTabOwnedByWindow, isBuiltInAgentProviderId, controlProject, resolveControlPlan, cloneBuildRunCommandConfig, normalizeBuildRunCommandDraft, hasEvents,
     editingTabIdRef: { current: null as string | null }, closeWorkingTabConfirm: { open: false }, renameTab: vi.fn(), closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(),
     tabsByProject: { source: [tab], other },
@@ -103,7 +107,11 @@ function createControlHarness(t = (key: string) => key) {
     ptyByTabRef: { current: { agent: "pty", tab1: "second", tab2: "third", created: "new" } }, tabExecEnvByTabRef: { current: {} }, modelSessions: { current: new Map() },
     getProviderEnv: () => ({ terminal: "pwsh" }), buildProviderBaseStartupCmd: (id: string) => id,
     resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: vi.fn(() => ["child"]),
-    buildRunDialog: {}, worktreeDeleteDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
+    buildRunDialog: {}, worktreeDeleteDialog: { open: false }, worktreeBlockedDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
+    worktreeDeleteInFlightByProjectIdRef: { current: {} }, worktreeRecycleRunningTaskIdByProjectIdRef: { current: {} }, setWorktreeDeleteInFlight: vi.fn(),
+    worktreeBlockedDialogResolverRef: { current: undefined as unknown }, loadGitInfoBatch: vi.fn(), setHiddenProjects: vi.fn(),
+    normalizePathScopeKey, pendingCommandSendByTabRef: { current: new Set<string>() },
+    ptyAliveRef: { current: {} as Record<string, boolean> }, pendingResumeRequestKeysRef: { current: new Set<string>() },
     resolveEffectiveBuildRunCommand: vi.fn(async () => ({ parentProjectId: "source", inherited: true, selfCommand: null,
       effective: { mode: "simple", commandText: "previous", env: [{ key: "EXAMPLE", value: "hidden-value" }] } })),
     setBuildRunDialog: vi.fn(), openWorktreeDeleteDialog: vi.fn(async () => true), openWorktreeRecycleDialog: vi.fn(async () => true),
@@ -124,9 +132,10 @@ function createControlHarness(t = (key: string) => key) {
     confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => dirTreeStoreRef.current.labelById[p.id] || p.id, t,
   };
   const apply = new Function(...Object.keys(deps), controlSource + "\nreturn applyControl;")(...Object.values(deps));
-  const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[]) => apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs });
+  const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[], reviewedRemoval?: string) =>
+    apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs, reviewedRemoval });
   const deliver = new Function(...Object.keys(deps), controlSource + "\nreturn deliverControl;")(...Object.values(deps));
-  return { deps, run, tab, valid, add, pathExists, sessionInfo, deliver, update, stored, list };
+  return { deps, run, tab, valid, remove, inspectDirectoryUse, add, pathExists, sessionInfo, deliver, update, stored, list };
 }
 
 describe("应用内联动入口", () => {
@@ -837,7 +846,7 @@ describe("应用内联动入口", () => {
       ] } }),
     });
     add.mockImplementation(async ({ winPath }) => ({ ok: true, project: { id: "new" + add.mock.calls.length, winPath } }));
-    const { createWorktreesAndStartAgents, ...rest } = deps;
+    const { createWorktreesAndStartAgents, loadGitInfoBatch: _replaced, ...rest } = deps;
     const scope = {
       ...rest, isWslSharePath, includeWslHistory: false, useCallback: (fn: unknown) => fn, gitWorktreeCopyRulesOnCreate: [],
       worktreeCreateRunningTaskIdByScopeIdRef: { current: {} }, setWorktreeCreateProgress: vi.fn(), setWorktreeCreateDialog: vi.fn(),
@@ -891,6 +900,9 @@ describe("应用内联动入口", () => {
     const open = new Function(...Object.keys(deps), code + "\nreturn openWorktreeDeleteDialog;")(...Object.values(deps));
     await expect(open(child, false)).resolves.toBe(true);
     expect(setWorktreeDeleteDialog).toHaveBeenCalledWith(expect.objectContaining({ prefsKey: root, action: "reset" }));
+    await open(child, false, "delete", undefined, { source: "agent" });
+    expect(setWorktreeDeleteDialog).toHaveBeenLastCalledWith(expect.objectContaining({ action: "delete", controlSource: "agent" }));
+    expect(loadWorktreeDeletePrefs(root)?.preferResetToMain).toBe(true);
     expect(loadWorktreeDeletePrefs(child.winPath)).toBeNull();
   });
 
@@ -1033,9 +1045,273 @@ describe("应用内联动入口", () => {
     expect(deps.setBuildRunDialog.mock.calls[0][0]({})).toMatchObject({ projectId: "child", saveScope: "self", draft: { commandText: "npm start" } });
     await expect(run({ op: "delete", target: "source" })).rejects.toThrow();
     for (const op of ["merge", "delete", "reset"] as const)
-      await expect(run({ op, target: "child" })).resolves.toMatchObject({ ok: true, state: expect.stringContaining("not executed") });
+      await expect(run({ op, target: "child" })).resolves.toMatchObject({ ok: true, state: expect.stringContaining("Review pending") });
     expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledTimes(2);
     expect(deps.openWorktreeRecycleDialog).toHaveBeenCalledOnce();
+  });
+
+  it("未授权的删除交给用户确认，里面有终端时也不让 AI 等待", async () => {
+    const { run, deps, remove } = createControlHarness();
+    deps.openWorktreeDeleteDialog.mockImplementation(() => new Promise(resolve => { deps.worktreeBlockedDialogResolverRef.current = resolve; }));
+    await expect(run({ op: "delete", target: "child", force: true })).resolves.toMatchObject({ ok: true, state: expect.stringContaining("Review pending") });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledWith(deps.projectsRef.current[1], false, "delete", undefined, { source: expect.stringContaining("source") });
+    expect(remove).not.toHaveBeenCalled();
+    await expect(run({ op: "status" })).resolves.toMatchObject({ ok: true });
+    await expect(run({ op: "delete", target: "child" })).rejects.toThrow("current dialog");
+  });
+
+  it("未授权也不能向用户申请删除自身工作区或同一路径的别名", async () => {
+    const { run, deps, remove } = createControlHarness();
+    deps.listManagedWorktreeChildIds.mockReturnValue(["source", "child"]);
+    deps.projectsRef.current[1].winPath = "source/";
+    for (const target of ["source", "child"])
+      await expect(run({ op: "delete", target })).resolves.toMatchObject({ ok: false, error: expect.stringContaining("runs there") });
+    expect(deps.openWorktreeDeleteDialog).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+
+  it("已授权的删除不弹窗，会丢内容时先回报，再按强制权限处理", async () => {
+    const { run, deps, remove } = createControlHarness();
+    deps.aiControlAutoAllow.remove = true;
+    deps.worktreeDeleteDialog.open = true;
+    await expect(run({ op: "delete", target: "child" })).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child" });
+    expect(remove).toHaveBeenLastCalledWith(expect.objectContaining({ worktreePath: "child", forceRemoveWorktree: false, forceDeleteBranch: false }));
+    deps.worktreeDeleteDialog.open = false;
+    const loss = { ok: false, needsForceRemoveWorktree: true, needsForceDeleteBranch: false, worktreeIdentity: "dirty" };
+    remove.mockResolvedValueOnce(loss);
+    await expect(run({ op: "delete", target: "child" })).resolves.toMatchObject({ state: expect.stringContaining("Review pending") });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenLastCalledWith(expect.anything(), false, "delete", undefined, expect.objectContaining({ uncommitted: true }));
+    await run({ op: "delete", target: "child", force: true });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledTimes(2);
+    Object.assign(deps.aiControlAutoAllow, { remove: false, forceRemove: true });
+    remove.mockClear().mockResolvedValueOnce(loss).mockResolvedValueOnce(loss).mockResolvedValueOnce(loss).mockResolvedValueOnce(loss);
+    const force = { op: "delete", target: "child", force: true } as const;
+    await expect(run({ op: "delete", target: "child" })).resolves.toMatchObject({ ok: false, error: expect.stringContaining("force"), uncommitted: true });
+    await expect(run(force)).resolves.toMatchObject({ ok: false, uncommitted: true });
+    await expect(run(force, false, undefined, "stale")).resolves.toMatchObject({ ok: false, uncommitted: true });
+    expect(remove.mock.calls.every(([req]) => req.checkOnly)).toBe(true);
+    await expect(run(force, false, undefined, "dirty")).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child" });
+    expect(remove).toHaveBeenLastCalledWith(expect.objectContaining({ forceRemoveWorktree: true, forceDeleteBranch: false, worktreeIdentity: "dirty" }));
+    deps.listManagedWorktreeChildIds.mockReturnValue(["source"]);
+    await expect(run({ op: "delete", target: "source" })).resolves.toMatchObject({ ok: false, error: expect.stringContaining("runs there") });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledTimes(2);
+  });
+
+  it("确认能删后才收掉空闲会话，任务、草稿、普通终端和无权关闭的会话都原样保留", async () => {
+    const { run, deps, remove, sessionInfo, inspectDirectoryUse } = createControlHarness();
+    deps.aiControlAutoAllow.forceRemove = true;
+    const child = { id: "idle", providerId: "codex", windowId: "main" };
+    Object.assign(deps.tabsByProjectRef.current, { child: [child] });
+    Object.assign(deps.ptyByTabRef.current, { idle: "idle-pty" });
+    const action = { op: "delete", target: "child" } as const;
+    /** 占用中的工作区不检查、不关闭，也不弹窗。 */
+    const kept = async () => {
+      await expect(run(action)).resolves.toMatchObject({ ok: false, error: expect.stringContaining("in use") });
+      expect(remove).not.toHaveBeenCalled();
+    };
+    deps.agentTurnTimerByTabRef.current.idle = { status: "working" };
+    await kept();
+    delete deps.agentTurnTimerByTabRef.current.idle;
+    deps.codexProgramByTabRef.current.idle = { state: "blocked" };
+    await kept();
+    delete deps.codexProgramByTabRef.current.idle;
+    deps.hasPendingPromptInputForTab.mockReturnValueOnce(true);
+    await kept();
+    sessionInfo.mockResolvedValueOnce(undefined);
+    await kept();
+    sessionInfo.mockResolvedValueOnce({ input: "codex-menu", interrupt: true, busy: true });
+    await kept();
+    sessionInfo.mockResolvedValueOnce({ input: "codex-menu", interrupt: true, startedAt: 10 });
+    await kept();
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValueOnce({ lines: ["──────", "› draft"], cursorAbsY: 1, startAbsY: 0 });
+    await kept();
+    deps.pendingCommandSendByTabRef.current.add("idle");
+    await kept();
+    deps.pendingCommandSendByTabRef.current.clear();
+    child.providerId = "terminal";
+    await kept();
+    child.providerId = "codex";
+    child.windowId = "other-window";
+    await kept();
+    child.windowId = "main";
+    deps.aiControlAutoAllow.crossMessage = false;
+    await kept();
+    deps.aiControlAutoAllow.crossMessage = true;
+
+    remove.mockResolvedValueOnce({ ok: false, needsForceDeleteBranch: true });
+    await expect(run(action)).resolves.toMatchObject({ ok: false, unmerged: true });
+    expect(remove).toHaveBeenLastCalledWith(expect.objectContaining({ checkOnly: true }));
+    expect(deps.closeTab).not.toHaveBeenCalled();
+    inspectDirectoryUse.mockResolvedValueOnce({ inUse: true, processes: [{ terminalId: "idle-pty" }, { parentTerminalId: "idle-pty" }] });
+    deps.closeTab.mockImplementation(() => Object.assign(deps.tabsByProjectRef.current, { child: [] }));
+    remove.mockResolvedValueOnce({ ok: true, worktreeIdentity: "checked" }).mockResolvedValueOnce({ ok: false, error: "WORKTREE_DIRECTORY_IN_USE" });
+    await expect(run(action)).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child" });
+    expect(deps.closeTab.mock.calls).toEqual([["idle", "child"]]);
+    expect(deps.setCloseWorkingTabConfirm).not.toHaveBeenCalled();
+    expect(deps.openWorktreeDeleteDialog).not.toHaveBeenCalled();
+    expect(deps.setWorktreeDeleteInFlight).toHaveBeenLastCalledWith("child", false);
+  });
+
+  it("只收掉本窗口已确认退出且无草稿的内置引擎标签，重连中或外部占用时仍跳过", async () => {
+    const { run, deps, remove, sessionInfo, inspectDirectoryUse } = createControlHarness();
+    deps.aiControlAutoAllow.remove = true;
+    const tab = { id: "ended", providerId: "codex", windowId: "main" };
+    const child = [tab];
+    Object.assign(deps.tabsByProjectRef.current, { child });
+    const action = { op: "delete", target: "child" } as const;
+    /** 未确认退出、无权关闭或仍有未发送内容时都要保留标签。 */
+    const kept = async () => {
+      await expect(run(action)).resolves.toMatchObject({ ok: false, error: "Worktree in use" });
+      expect(deps.closeTab).not.toHaveBeenCalled();
+    };
+    await kept();
+    deps.ptyAliveRef.current.ended = true;
+    await kept();
+    deps.ptyAliveRef.current.ended = false;
+    deps.hasPendingPromptInputForTab.mockReturnValueOnce(true);
+    await kept();
+    tab.windowId = "other";
+    await kept();
+    tab.windowId = "main";
+    tab.providerId = "terminal";
+    await kept();
+    tab.providerId = "codex";
+    deps.aiControlAutoAllow.crossMessage = false;
+    await kept();
+    deps.aiControlAutoAllow.crossMessage = true;
+    expect(remove).not.toHaveBeenCalled();
+    inspectDirectoryUse.mockResolvedValueOnce({ inUse: true, processes: [{}] });
+    await kept();
+    inspectDirectoryUse.mockImplementationOnce(async () => {
+      deps.pendingResumeRequestKeysRef.current.add("recover:ended");
+      return null;
+    });
+    await kept();
+    deps.pendingResumeRequestKeysRef.current.clear();
+    expect(remove.mock.calls.every(([request]) => request.checkOnly)).toBe(true);
+    deps.closeTab.mockImplementation(() => { child.length = 0; });
+    await expect(run(action)).resolves.toMatchObject({ ok: true, state: "deleted" });
+    expect(sessionInfo).not.toHaveBeenCalled();
+    expect(deps.closeTab.mock.calls).toEqual([["ended", "child"]]);
+  });
+
+  it.each(["新增会话", "移窗", "换绑", "新增草稿", "外部占用", "关闭权限撤销", "删除权限撤销", "请求失效", "预检中断"])("预检期间%s，不关会话、不执行删除并释放占用", async change => {
+    const { run, deps, remove, valid, inspectDirectoryUse } = createControlHarness();
+    deps.aiControlAutoAllow.remove = true;
+    const idle = { id: "idle", providerId: "codex", windowId: "main" };
+    const child = [idle];
+    Object.assign(deps.tabsByProjectRef.current, { child });
+    Object.assign(deps.ptyByTabRef.current, { idle: "idle-pty" });
+    remove.mockImplementationOnce(async () => {
+      if (change === "新增会话") child.push({ ...idle, id: "new" });
+      if (change === "移窗") idle.windowId = "other";
+      if (change === "换绑") Object.assign(deps.ptyByTabRef.current, { idle: "another" });
+      if (change === "新增草稿") deps.hasPendingPromptInputForTab.mockReturnValue(true);
+      if (change === "外部占用") inspectDirectoryUse.mockResolvedValue({ inUse: true, processes: [{ terminalId: "idle-pty" }, {}] });
+      if (change === "关闭权限撤销") deps.liveControlPermissions.current = { remove: true, crossMessage: false };
+      if (change === "删除权限撤销") deps.liveControlPermissions.current = { remove: false, crossMessage: true };
+      if (change === "请求失效") valid.mockResolvedValue(false);
+      if (change === "预检中断") throw new Error("lost");
+      return { ok: true, worktreeIdentity: "checked" };
+    });
+    await expect(run({ op: "delete", target: "child" })).resolves.toMatchObject({ ok: false });
+    expect(remove).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledWith(expect.objectContaining({ checkOnly: true }));
+    expect(deps.closeTab).not.toHaveBeenCalled();
+    expect(deps.setWorktreeDeleteInFlight).toHaveBeenLastCalledWith("child", false);
+  });
+
+  it.each([
+    ["一直被外部程序占用", async () => ({ ok: false, error: "WORKTREE_DIRECTORY_IN_USE" }), "in use"],
+    ["Git 报错", async () => ({ ok: false, error: "fatal: locked" }), "fatal: locked"],
+    ["无法读取登记", async () => ({ ok: false, outcomeUnknown: true, error: "unavailable" }), "unavailable"],
+    ["调用中断", async () => { throw new Error("lost"); }, "lost"],
+  ])("收掉会话后%s，回执说明实情，下次仍能删除", async (_name, fail, reason) => {
+    vi.useFakeTimers();
+    try {
+      const { run, deps, remove } = createControlHarness();
+      deps.aiControlAutoAllow.remove = true;
+      const tabs: Record<string, unknown[]> = Object.assign(deps.tabsByProjectRef.current, { child: [{ id: "idle", providerId: "codex", windowId: "main" }] });
+      Object.assign(deps.ptyByTabRef.current, { idle: "idle-pty" });
+      deps.closeTab.mockImplementation(() => { tabs.child = []; });
+      remove.mockImplementation(async request => request.checkOnly ? { ok: true, worktreeIdentity: "checked" } : fail());
+      const action = { op: "delete", target: "child" } as const;
+      const result = run(action);
+      await vi.runAllTimersAsync();
+      await expect(result).resolves.toEqual({ ok: false, error: expect.stringContaining(reason), closedSessions: 1,
+        ...((_name === "调用中断" || _name === "无法读取登记") && { state: "unknown" }) });
+      expect(deps.setWorktreeDeleteInFlight).toHaveBeenLastCalledWith("child", false);
+      expect(deps.loadGitInfoBatch).toHaveBeenCalled();
+      remove.mockImplementation(async request => request.checkOnly ? { ok: true, worktreeIdentity: "checked" } : { ok: true, removedWorktree: true });
+      await expect(run(action)).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child" });
+      expect(deps.closeTab).toHaveBeenCalledOnce();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("工作区已移除但留下目录或分支时，仍算删除成功并说明残留", async () => {
+    const { run, deps, remove } = createControlHarness();
+    deps.aiControlAutoAllow.remove = true;
+    remove.mockResolvedValueOnce({ ok: true, worktreeIdentity: "checked" }).mockResolvedValueOnce({ ok: false, removedWorktree: true, cleanupWarning: {}, error: "branch busy" });
+    await expect(run({ op: "delete", target: "child" })).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child", leftover: "child", branchError: "branch busy" });
+    remove.mockResolvedValueOnce({ ok: true, worktreeIdentity: "missing" }).mockResolvedValueOnce({ ok: true, removedWorktree: true, missingDirectory: true, removedBranch: false });
+    await expect(run({ op: "delete", target: "child" })).resolves.toEqual({ ok: true, state: "deleted", removedPath: "child", missingDirectory: true, removedBranch: false });
+  });
+
+  it("删除弹窗仅给 AI 显示来源和未授权项，切到重置清除勾选", () => {
+    const { deps } = createControlHarness();
+    const dialog = { projectId: "child", action: "delete", branches: [], controlSource: "", rememberControl: false, needsForceRemoveWorktree: false };
+    const context = { ...deps, React: { createElement }, Button: "button", GitBranch: "i", ChevronDown: "i", TriangleAlert: "i",
+      closeWorktreeDeleteDialog: vi.fn(), worktreeDeleteDialog: dialog,
+      setWorktreeDeleteDialog: (update: (prev: typeof dialog) => typeof dialog) => Object.assign(dialog, update(dialog)) };
+    const body = new Function(...Object.keys(context), readAppFunction("renderDeleteBody") + "return renderDeleteBody;")(...Object.values(context));
+    const container = document.createElement("div");
+    const root = createRoot(container);
+    /** 重新渲染生产弹窗，按显示顺序取得复选框。 */
+    const render = () => {
+      act(() => root.render(body()));
+      return container.querySelectorAll("input");
+    };
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    try {
+      expect(render()).toHaveLength(1);
+      expect(container.textContent).toMatch(/^projects:worktreePath/);
+      dialog.controlSource = "Agent";
+      expect(render()).toHaveLength(2);
+      expect(container.textContent).toMatch(/^Agentprojects:worktreePath.*aiControlAlwaysDelete/);
+      deps.aiControlAutoAllow.remove = true;
+      expect(render()).toHaveLength(1);
+      dialog.needsForceRemoveWorktree = true;
+      const [reset, remember] = render();
+      expect(container.textContent).toContain("aiControlAlwaysForceDelete");
+      act(() => remember.click());
+      expect(dialog.rememberControl).toBe(true);
+      deps.aiControlAutoAllow.forceRemove = true;
+      expect(render()).toHaveLength(1);
+      deps.aiControlAutoAllow.remove = deps.aiControlAutoAllow.forceRemove = false;
+      act(() => reset.click());
+      expect(dialog).toMatchObject({ action: "reset", rememberControl: false });
+      expect(render()).toHaveLength(1);
+    } finally {
+      act(() => root.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it.each([[undefined, "remove"], [{ forceDeleteBranch: true }, "forceRemove"]])("AI 发起的删除只记住当前这一步的授权（%o）", async (options, key) => {
+    const { deps, remove } = createControlHarness();
+    const rememberControl = vi.fn();
+    const dialog = { open: true, projectId: "child", action: "delete", controlSource: "source", rememberControl: true };
+    const context = { ...deps, useCallback: (fn: unknown) => fn, rememberControl, setWorktreeDeleteDialog: vi.fn(), showGitActionErrorDialog: vi.fn(), worktreeDeleteDialog: dialog };
+    /** 按当前弹窗状态执行真实的提交函数。 */
+    const submit = () => new Function(...Object.keys(context), readAppFunction("submitWorktreeDelete") + "\nreturn submitWorktreeDelete;")(...Object.values(context))(options);
+    await submit();
+    expect(rememberControl.mock.calls).toEqual([[{ [key]: true }]]);
+    dialog.rememberControl = false;
+    await submit();
+    Object.assign(dialog, { rememberControl: true, controlSource: undefined });
+    await submit();
+    expect(rememberControl).toHaveBeenCalledOnce();
+    expect(remove).toHaveBeenCalledTimes(3);
   });
 });
 
@@ -1116,7 +1392,7 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(h.deps.sendRecovery.submitted).toHaveBeenCalledWith("example", "pty-example", "codex", expect.objectContaining({ draft: "test" }), expect.any(Number), false, []);
     const deps = { ...h.deps, scheduledMessageTasks: [], tabProjectRef: { current: { example: "project" } },
       closeTab: vi.fn(), setCloseWorkingTabConfirm: vi.fn(), tabsByProject: h.deps.tabsByProjectRef.current };
-    const close = new Function(...Object.keys(deps), readAppFunction("hasPendingPromptInputForTab") + readAppFunction("requestCloseTab") + "return requestCloseTab;")(...Object.values(deps));
+    const close = new Function(...Object.keys(deps), readAppFunction("hasPendingPromptInputForTab") + readAppFunction("tabCloseState") + readAppFunction("requestCloseTab") + "return requestCloseTab;")(...Object.values(deps));
     expect(close("example")).toBe("closed");
     expect(deps.setCloseWorkingTabConfirm).not.toHaveBeenCalled();
     h.editDraft("新草稿");

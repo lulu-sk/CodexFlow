@@ -4963,7 +4963,7 @@ ipcMain.handle("gitWorktree.recycle", async (_e, args: any) => {
 /**
  * Git：删除 worktree（可选同时删除分支；未合并需强确认）。
  */
-ipcMain.handle("gitWorktree.remove", async (_e, args: any) => {
+ipcMain.handle("gitWorktree.remove", async (event, args: any) => {
   try {
     const worktreePath = String(args?.worktreePath || "").trim();
     if (!worktreePath) return { ok: false, removedWorktree: false, removedBranch: false, error: "missing worktreePath" };
@@ -4973,9 +4973,22 @@ ipcMain.handle("gitWorktree.remove", async (_e, args: any) => {
     const forceRemoveWorktree = args?.forceRemoveWorktree === true;
     const cfg = settings.getSettings() as any;
     const gitPath = String(cfg?.gitWorktree?.gitPath || "").trim() || "git";
-    return await removeWorktreeAsync({ worktreePath, repoMainPathHint, gitPath, deleteBranch, forceDeleteBranch, forceRemoveWorktree });
+    const controlId = args?.controlId;
+    const checkOnly = args?.checkOnly === true;
+    const force = forceRemoveWorktree || forceDeleteBranch;
+    /** 预检和目录占用检查可能很慢，在真正删除前再按最新设置确认。 */
+    const canRemove = () => {
+      if (!aiBridge.validRemoval(controlId, event.sender.id, force ? args.worktreeIdentity : undefined)) return false;
+      const permissions = settings.getSettings().aiControlAutoAllow;
+      return permissions?.forceRemove === true || (!force && permissions?.remove === true);
+    };
+    if (controlId !== undefined && (typeof controlId !== "string" || !aiBridge.validRemoval(controlId, event.sender.id)
+      || (!checkOnly && typeof args.worktreeIdentity !== "string")))
+      return { ok: false, removedWorktree: false, removedBranch: false, error: "Invalid deletion request" };
+    return await removeWorktreeAsync({ worktreePath, repoMainPathHint, gitPath, deleteBranch, forceDeleteBranch, forceRemoveWorktree, checkOnly,
+      ...(controlId && { worktreeIdentity: args.worktreeIdentity, canRemove }) });
   } catch (e: any) {
-    return { ok: false, removedWorktree: false, removedBranch: false, error: String(e?.message || e) };
+    return { ok: false, removedWorktree: false, removedBranch: false, outcomeUnknown: !!args?.controlId && !args?.checkOnly, error: String(e?.message || e) };
   }
 });
 
@@ -4984,11 +4997,7 @@ ipcMain.handle("gitWorktree.inspectDirectoryUse", async (_e, args: { dir?: unkno
   if (process.platform !== "win32" || typeof args?.dir !== "string" || args.dir.length > 32760 || /\0/.test(args.dir)) return null;
   const dir = args.dir.trim();
   if (!/^(?:[a-z]:[\\/]|[\\/]{2}[^?.\\/][^\\/]*[\\/][^\\/]+)/i.test(dir)) return null;
-  const result = await inspectWindowsDirectoryUseAsync(path.resolve(dir));
-  return result && {
-    ...result,
-    processes: result.processes.map((row) => ({ ...row, terminalId: ptyManager.findSessionIdByPid(row.pid) })),
-  };
+  return await inspectWindowsDirectoryUseAsync(path.resolve(dir), pid => ptyManager.findSessionIdByPid(pid));
 });
 
 /** 打开用于定位占用的 Windows 自带工具。 */

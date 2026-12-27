@@ -143,6 +143,8 @@
   "aiControlNewSession": "{project} 里新开的 {target} 会话",
   "aiControlDetails": "查看详情",
   "aiControlAlwaysDelegate": "以后都让 AI 替我选，不再问（所有项目）",
+  "aiControlAlwaysDelete": "以后允许 AI 直接删除工作区，会丢内容时再问我（所有项目）",
+  "aiControlAlwaysForceDelete": "以后允许 AI 强制删除工作区，不再问我（所有项目）",
   "aiControlSource": "来自",
   "aiControlTarget": "目标",
   "aiControlMainWindow": "主窗口",

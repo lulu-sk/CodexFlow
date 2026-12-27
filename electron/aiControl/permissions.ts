@@ -16,6 +16,8 @@ export const DEFAULT_CONTROL_AUTO_ALLOW = {
   command: false,
   manageSetup: false,
   admin: false,
+  remove: false,
+  forceRemove: false,
   interrupt: false,
 };
 export type ControlPermission = keyof typeof DEFAULT_CONTROL_AUTO_ALLOW;
