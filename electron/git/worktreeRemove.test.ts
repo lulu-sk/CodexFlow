@@ -563,6 +563,28 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
     { timeout: 120_000 }
   );
 
+  it.skipIf(process.platform !== "win32")("Windows 删除工作树时保护未跟踪的长路径文件，忽略后能完整清理", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-long-");
+    try {
+      await git(fixture.repo, ["config", "core.longpaths", "false"]);
+      const dir = path.join(fixture.wtDir, "long-path-fixture", "nested-directory/".repeat(16));
+      const file = path.join(dir, "artifact.txt");
+      await fsp.mkdir(dir, { recursive: true });
+      await fsp.writeFile(file, "generated");
+      const request = { worktreePath: fixture.wtDir, deleteBranch: true };
+      expect(await removeWorktreeAsync(request)).toMatchObject({ ok: false, needsForceRemoveWorktree: true });
+      expect(await fsp.readFile(file, "utf8")).toBe("generated");
+
+      await fsp.appendFile(path.join(fixture.repo, ".git", "info", "exclude"), "\n/long-path-fixture/\n");
+      const result = await removeWorktreeAsync(request);
+      expect(result).toEqual({ ok: true, removedWorktree: true, removedBranch: true });
+      await expect(fsp.lstat(fixture.wtDir)).rejects.toMatchObject({ code: "ENOENT" });
+      expect((await git(fixture.repo, ["config", "--get", "core.longpaths"])).trim()).toBe("false");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
   it(
     "Windows 上清理 Git 留下的目录链接与空目录，保留链接目标",
     async () => {

@@ -235,6 +235,9 @@ async function runExclusiveInRepoAsync<T>(repoKey: string, task: () => Promise<T
   }
 }
 
+// Windows 上即使只剩被忽略的长路径，Git 也可能解绑后删不完目录。预检和删除仅对本次命令启用长路径。
+const WORKTREE_REMOVE_GIT_OPTIONS = process.platform === "win32" ? ["-c", "core.longpaths=true"] : [];
+
 /**
  * 删除前检查 worktree 是否存在未提交修改或未跟踪文件。
  * - 用途：在真正执行 `git worktree remove` 之前，将“需要强制删除”的风险一次性返回给前端；
@@ -249,7 +252,7 @@ async function hasDirtyWorktreeForRemoveAsync(args: {
 
   const status = await execGitAsync({
     gitPath: args.gitPath,
-    argv: ["-C", worktreePath, "status", "--porcelain=v1", "--untracked-files=all"],
+    argv: ["-C", worktreePath, ...WORKTREE_REMOVE_GIT_OPTIONS, "status", "--porcelain=v1", "--untracked-files=all"],
     timeoutMs: 10_000,
   });
   if (!status.ok) {
@@ -1999,7 +2002,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
       if (await inspectWorktreeRemovalPathAsync(wt) !== "missing") return unavailable;
       if (entry) {
         // 只解绑目标，并让 Git 自己保护锁定或重新出现且有改动的工作树。
-        const rm = await execGitAsync({ gitPath, argv: ["-C", repoDir, "worktree", "remove", "--", wt], timeoutMs: 12_000 });
+        const rm = await execGitAsync({ gitPath, argv: ["-C", repoDir, ...WORKTREE_REMOVE_GIT_OPTIONS, "worktree", "remove", "--", wt], timeoutMs: 12_000 });
         if (!rm.ok) return { ...failure, error: rm.error || rm.stderr.trim() || "git worktree remove failed" };
       }
       try { deleteWorktreeMeta(wt); } catch {}
@@ -2064,7 +2067,7 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
     // 注意：当“分支未合并需二次确认”时，第一次调用可能已经移除了 worktree；
     // 为支持二次调用强制删分支，需要对“worktree 已不存在/未登记”的错误做幂等处理。
     let removedWorktree = false;
-    const rmArgv = ["-C", repoMainPath, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
+    const rmArgv = ["-C", repoMainPath, ...WORKTREE_REMOVE_GIT_OPTIONS, "worktree", "remove", ...(req.forceRemoveWorktree ? ["--force"] : []), wt];
     // Windows 上被占用的子项也可能让 Git 清理失败，但 Git 仍会解除登记。
     if (await isWindowsDirectoryInUseAsync(wt)) {
       return { ok: false, removedWorktree: false, removedBranch: false, error: "WORKTREE_DIRECTORY_IN_USE" };
