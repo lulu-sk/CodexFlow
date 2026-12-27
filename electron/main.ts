@@ -155,7 +155,7 @@ import { recordingTray, closePlan, recordingStep } from "./trayRecording";
 import { trayLabels } from "./trayLabels";
 import { mergeCapture } from "./captureSettings";
 import { traySettings, type TrayHistoryScope, type QuitOptions, type QuitChoice, type TrayTask } from "./trayState";
-import { readTasks, taskCounts } from "./trayTasks";
+import { matchesTask, readTasks, taskCounts } from "./trayTasks";
 import { parseProfileFromArgv, applyInstanceProfile, normalizeProfileId, resolveProfileUserDataDir } from "./instance";
 import { getBaseUserDataDir, getFeatureFlags, updateFeatureFlags } from "./featureFlags";
 import { readDebugConfig, getDebugConfig, onDebugChanged, watchDebugConfig, updateDebugConfig, resetDebugConfig, unwatchDebugConfig } from "./debugConfig";
@@ -1014,12 +1014,27 @@ function terminalWindow(tab: string, turn?: number) {
   if (!win || !row || turn !== undefined && row.turn !== turn) return null;
   return win;
 }
-/** 过期通知不得落到当前选中的另一个标签。 */
-function notificationWindow(tab: string, turn?: number) {
+/** 只接受索引里的会话，不从通知协议读取文件路径。 */
+async function openNotificationHistory(provider: string, session: string) {
+  try {
+    await ensureHistoryIndexLoaded();
+    const item = getIndexedSummaries().find(row => matchesTask({ provider, session }, row));
+    if (item) {
+      openMainWindow();
+      pendingCommands.push({ action: "history", item });
+      deliverProject();
+      return;
+    }
+  } catch {}
+  trayError(trayLabels(i18n.getCurrentLocale()).expired);
+}
+/** 仅关闭的标签回看历史，仍在使用的标签必须严格匹配轮次。 */
+function notificationWindow(tab: string, turn?: number, provider?: string, session?: string) {
   const win = terminalWindow(tab, turn);
   if (!win) {
     systemTray?.refreshRecent();
-    trayError(trayLabels(i18n.getCurrentLocale()).expired);
+    if (provider && session && !ownership.tasks().some(task => task.tab === tab)) void openNotificationHistory(provider, session);
+    else trayError(trayLabels(i18n.getCurrentLocale()).expired);
   }
   return win;
 }
@@ -2698,7 +2713,8 @@ function focusTabFromProtocol(rawUrl?: string | null) {
     const profile = parsed.searchParams.get("profile");
     if (profile && profile !== instanceProfile.profileId) return;
     const turn = parsed.searchParams.get("turn");
-    const win = notificationWindow(tabId, turn === null ? undefined : Number(turn));
+    const win = notificationWindow(tabId, turn === null ? undefined : Number(turn),
+      parsed.searchParams.get("provider") ?? undefined, parsed.searchParams.get("session") ?? undefined);
     if (!win) return;
     activateWindowPreservingState(win);
     safeWindowSend(win, "notifications:focus-tab", { tabId });

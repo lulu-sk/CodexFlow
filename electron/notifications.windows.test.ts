@@ -29,18 +29,20 @@ it("跨窗口累加角标，关闭后扣除，通知在点击时重新定位", a
   const first = new EventEmitter(), second = new EventEmitter();
   const send = vi.fn();
   let owner: BrowserWindow | null = null;
-  registerNotificationIPC(() => null, { terminalWindow: () => owner });
+  const terminalWindow = vi.fn(() => owner);
+  registerNotificationIPC(() => null, { terminalWindow });
   try {
     ipcMain.emit("notifications:setBadge", { sender: first }, { completedCount: 2, runningCount: 2 });
     ipcMain.emit("notifications:setBadge", { sender: second }, { completedCount: 1, runningCount: 1 });
     expect(hooks.badge).toHaveBeenLastCalledWith(3);
     expect(hooks.active).toHaveBeenLastCalledWith(3);
-    ipcMain.emit("notifications:agentComplete", { sender: first }, { tabId: "task", preview: "完成" });
+    ipcMain.emit("notifications:agentComplete", { sender: first }, { tabId: "task", preview: "完成", turn: 2, provider: "codex", session: "original" });
     first.emit("destroyed");
     expect(hooks.badge).toHaveBeenLastCalledWith(1);
     expect(hooks.active).toHaveBeenLastCalledWith(1);
     owner = { webContents: { send } } as unknown as BrowserWindow;
     hooks.shown.mock.calls[0][0].emit("click");
+    expect(terminalWindow).toHaveBeenCalledWith("task", 2, "codex", "original");
     expect(send).toHaveBeenCalledWith("notifications:focus-tab", { tabId: "task" });
   } finally { unregisterNotificationIPC({ closeNotifications: true }); }
 });
