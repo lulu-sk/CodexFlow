@@ -50,25 +50,29 @@
    Switch engines instantly via the top bar. Built-in engines support **usage monitoring** and **completion notifications** (taskbar badges/system notifications/alert sounds). Each engine can be independently configured with **startup commands** (`codex`, `claude`, `gemini`, `agy`, `grok`, or your own command), **light/dark icons**, and **execution environments** (WSL / PowerShell 7 / Windows PowerShell / CMD / specific WSL distro), with support for custom engine extensions.
 
    In the Antigravity menu, choose **Save and activate** to use the new key for future terminals. Choose **Use CLI configuration** to switch back to CC Switch or your existing sign-in. Open terminals keep their original settings.
-2. **Cross-Engine History Center**
-   Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting) and **in-page search highlighting** for efficient history lookups.
-3. **Native Git Worktree Parallel Workflow (Designed for Parallel Agents, Recommended)**
+2. **AI That Works Together and Runs CodexFlow for You**
+   AI sessions can ask each other questions, hand off work and continue when a reply comes back. You can also tell an AI to open sessions, create worktrees, rename tabs or check on other sessions. Try "Ask Codex to review this change, then fix what it finds."
+
+   Turn on **Allow AI to control CodexFlow** in Settings → Engines & rules, then open a new session. Risky actions such as deleting a worktree ask first by default.
+3. **Cross-Engine History Center**
+   Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting), **in-page search highlighting**, and formula and diagram previews. You can also open files delivered by Codex. Select multiple sessions to favorite them, copy their paths or reference them together.
+4. **Native Git Worktree Parallel Workflow (Designed for Parallel Agents, Recommended)**
    Create or reuse worktrees directly from branches (branch badge `⎇`). Supports **single or hybrid parallel workflows** across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with a concurrent progress panel, cancellation, and rollback cleanup. Each instance can have its own model and reasoning effort. Provides a seamless loop of "Create → Run → Merge → Clean" after task completion.
-4. **Complete Git Panel for Review, Commit, and History**
+5. **Complete Git Panel for Review, Commit, and History**
    Work with local changes without leaving CodexFlow: review side-by-side diffs, stage precise changes, write commits, pull/fetch/push, inspect branches and worktrees, browse the commit graph, and open commit details with changed files and patch context. It turns agent output into a clean review-to-commit workflow instead of a pile of terminal commands.
-5. **GUI Input for CLI: @Files / @Rules / Images / Drag-and-Drop**
+6. **GUI Input for CLI: @Files / @Rules / Images / Drag-and-Drop**
    The input box supports **pasting images (with inline previews)**, dragging **or pasting copied** files/directories, and `@` quick selection for project files/directories. Supports full-screen expansion for crafting long and complex prompts, along with scheduled and repeating messages. **Stash drafts** to pick up in any project, even after a restart, recover what you sent from **Recently sent** (up to 10 messages from the past 3 days by default), and **switch models and reasoning effort** right in the input box.
 
-   Click `+` to attach files or window details. Type `@` to reference files, project rules, past messages or worktrees, or `@/` to search folders only. With the five built-in agents, use `$` to insert a skill into your draft and `/` to check session status, manage skills or toggle plan mode. Review any changes to approval permissions before switching modes.
-
-   Screenshot tools remember annotation styles, mosaic options, rounded corners and shadows. New captures start with no text or watermark content, and numbering starts over.
-6. **One-Click Resume for History Sessions**
+   Click `+` to attach files or window details, or drag the crosshair to pick any window on screen. Type `@` to reference files, project rules, past messages or worktrees, or `@/` to search folders only. With the five built-in agents, use `$` to insert a skill into your draft and `/` to check session status, manage skills or toggle plan mode. Review any changes to approval permissions before switching modes.
+7. **Screenshots and Screen Recording**
+   Capture an area, a window or a scrolling page, then annotate, pin, extract text or translate. Recordings can be trimmed and recovered after an interruption. HDR recording is experimental and requires an NVIDIA GPU.
+8. **One-Click Resume for History Sessions**
    Compatible with various CLI resume strategies; handles WSL/Windows path differences gracefully. Allows resuming conversations within the app or in an external console with one click. On Windows, new or resumed sessions can run as administrator when needed.
-7. **Engine Completion Notifications**
+9. **Engine Completion Notifications**
    Integrated system notifications, alert sounds, and taskbar badges with project-level navigation. When an engine finishes its task, you can jump directly back to the corresponding project and tab, ensuring you never miss a completion message.
-8. **Usage & Account Management**
+10. **Usage & Account Management**
    Real-time monitoring of quotas and usage for each engine in the top bar. Supports multi-account configuration and quick switching (independent management of history and sessions per engine).
-9. **Polished Experience & Deep Customization**
+11. **Polished Experience & Deep Customization**
    Supports Light/Dark/System-matching themes. Customizable terminal fonts, themes, scrollbars, and overall appearance. Project management includes sorting, hiding, drag-and-drop grouping, and custom nicknames. Full network proxy support is included, with a switch to decide whether new terminals inherit the proxy.
 
 ------
@@ -105,7 +109,7 @@
 - [Set up WSL on Windows and install an AI engine](./docs/setup-wsl-codex.en.md)
 
 ### Installation
-- If a release version is available, download the latest installer from **[Releases](https://github.com/lulu-sk/CodexFlow/releases)**.
+- If a release version is available, download the latest portable build from **[Releases](https://github.com/lulu-sk/CodexFlow/releases)**, extract it and run `CodexFlow.exe`.
 - Starting with 1.0, the Windows x64 portable build can **download and install updates in-app**. Upgrading from 0.x requires one manual download.
 - Otherwise, follow the "Development & Build" section below to package it locally.
 
@@ -126,7 +130,7 @@
 - **Worktree Workflow**: Create worktrees from the project sidebar to run agents in parallel, then merge results back to the base branch. The repository needs at least one commit before a worktree can be created.
 - **Multi-Project Management**: The left sidebar shows active session counts, helping you keep track of multiple tasks.
 - **Multiple Instances (Profiles)**: Enable "Allow multiple instances (Experimental)" in settings (requires restart) to open multiple application instances. For a persistent profile, use `--profile <name>` (e.g., `CodexFlow.exe --profile work`).
-- **System Tray**: Close the main window to the tray and your tasks keep running. Right-click the tray icon to view tasks, open recent sessions, take screenshots, or control screen recording. Change the close behavior or launch at login in settings. Windows only for now.
+- **System Tray**: Close the main window to the tray and your tasks keep running. Right-click the tray icon to view tasks, open recent sessions, take screenshots, or control screen recording. Change the close behavior or launch at login in settings.
 - **Keyboard Shortcuts**: Hover over list items to see available shortcuts; dialogs support keyboard navigation.
 
 ---
@@ -345,7 +349,7 @@ npm run i18n:check
 ## 🤝 Community & Contributions
 
 * 💬 **Q&A / Discussions**: GitHub Discussions
-* 🐞 **Bugs / Feature Requests**: GitHub Issues (please use the template and include system info/reproduction steps)
+* 🐞 **Bugs / Feature Requests**: Use Feedback in the app or GitHub Issues (please use the template and include system info/reproduction steps)
 * 🤲 **Contribution Workflow**: See `CONTRIBUTING.md` or `CONTRIBUTING.zh-CN.md`
 * 🔐 **Security Issues**: See `SECURITY.md` (do not disclose in public issues)
 * 🔏 **Privacy Policy**: See `PRIVACY.md`
