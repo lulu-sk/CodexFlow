@@ -39,7 +39,7 @@ export function taskGroups(tasks: TrayTask[]) {
   return { pending, running: tasks.filter(t => t.state === "running"), completed: tasks.filter(t => t.state === "completed") };
 }
 /** 历史记录可能使用恢复编号，匹配时也要核对引擎。 */
-export function matchesTask(t: TrayTask, item: Pick<HistorySummary, "id" | "resumeId" | "providerId">) {
+export function matchesTask(t: Pick<TrayTask, "provider" | "session">, item: Pick<HistorySummary, "id" | "resumeId" | "providerId">) {
   return t.provider === item.providerId && !!t.session && (t.session === item.id || t.session === item.resumeId);
 }
 /** 索引已按日期排序，小缓存只保留补位所需的摘要。 */

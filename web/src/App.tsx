@@ -4658,6 +4658,7 @@ export default function CodexFlowManagerUI() {
     }
     let tabName = '';
     let providerId = '';
+    let session = '';
     let projectName: string | undefined;
     const currentTabs = tabsByProjectRef.current;
     for (const [pid, list] of Object.entries(currentTabs)) {
@@ -4665,6 +4666,7 @@ export default function CodexFlowManagerUI() {
       if (found) {
         tabName = found.name;
         providerId = found.providerId;
+        session = agentSessionIdByTabRef.current[tabId] || found.historySessionId || '';
         const project = projectsRef.current.find((p) => p.id === pid);
         if (project) projectName = project.name;
         break;
@@ -4685,6 +4687,8 @@ export default function CodexFlowManagerUI() {
       window.host.notifications?.showAgentCompletion?.({
         tabId,
         turn: trayTurns.current[tabId] ?? 0,
+        provider: providerId,
+        session,
         tabName,
         projectName,
         preview: normalizedPreview,

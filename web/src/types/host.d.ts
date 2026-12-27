@@ -1239,7 +1239,7 @@ export interface NotificationsAPI {
   setBadgeCount(count: number): void;
   /** 同步任务栏角标状态；错误优先，其次完成数量，最后运行中提示。 */
   setTaskbarBadgeState?(state: { tasks?: TrayTask[]; errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }): void;
-  showAgentCompletion(payload: { tabId: string; turn?: number; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
+  showAgentCompletion(payload: { tabId: string; turn?: number; provider?: string; session?: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }): void;
   /** 监听外部完成及等待输入通知，通过 notificationKind 区分，复用现有会话路由。 */
   onExternalAgentComplete?(handler: (payload: { inputKind?: "question" | "approval"; notificationKind?: "attention" | "started" | "interrupted" | "failed"; providerId?: "codex" | "gemini" | "claude" | "antigravity" | "grok"; tabId?: string; envLabel?: string; preview?: string; previewEscapedWhitespace?: boolean; timestamp?: string; eventId?: string; hookEventName?: string; completionKind?: "agent" | "subagent"; agentType?: string; agentId?: string; threadId?: string; turnId?: string; cwd?: string; transcriptPath?: string; sqliteHome?: string }) => void): () => void;
   onFocusTab?(handler: (payload: { tabId: string }) => void): () => void;

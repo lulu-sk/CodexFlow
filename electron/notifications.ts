@@ -22,6 +22,8 @@ type BadgePayload = {
 
 type CompletionPayload = {
   turn?: number;
+  provider?: string;
+  session?: string;
   tabId: string;
   tabName?: string;
   projectName?: string;
@@ -417,7 +419,7 @@ function shouldMuteSystemNotificationSound(): boolean {
 
 type NotificationOptions = {
   tasks?: (event: Electron.IpcMainEvent, value: unknown, refresh: (counts: ReturnType<typeof import("./trayTasks").taskCounts>) => void) => ReturnType<typeof import("./trayTasks").taskCounts> | null;
-  terminalWindow?: (tabId: string, turn?: number) => BrowserWindow | null;
+  terminalWindow?: (tabId: string, turn?: number, provider?: string, session?: string) => BrowserWindow | null;
   appUserModelId?: string;
   protocolScheme?: string;
   profileId?: string;
@@ -556,6 +558,10 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
           const u = new URL(`${scheme}://focus-tab`);
           u.searchParams.set('tabId', String(payload.tabId));
           if (Number.isSafeInteger(payload.turn)) u.searchParams.set('turn', String(payload.turn));
+          if (payload.provider && payload.session) {
+            u.searchParams.set('provider', payload.provider);
+            u.searchParams.set('session', payload.session);
+          }
           if (profileId) u.searchParams.set('profile', profileId);
           return u.toString();
         } catch {
@@ -613,7 +619,7 @@ export function registerNotificationIPC(getWindow: () => BrowserWindow | null, o
       if (!activated) {
         activated = true;
         logNotification(`notification focus source=${source} tabId=${payload.tabId}`);
-        const win = options?.terminalWindow ? options.terminalWindow(payload.tabId, payload.turn) : getWindow();
+        const win = options?.terminalWindow ? options.terminalWindow(payload.tabId, payload.turn, payload.provider, payload.session) : getWindow();
         if (win) {
           try {
             const activation = activateWindowPreservingState(win);

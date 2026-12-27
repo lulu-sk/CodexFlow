@@ -3,7 +3,7 @@ import fs from "node:fs";
 import ts from "typescript";
 import { it, expect, vi } from "vitest";
 import { EventEmitter } from "node:events";
-import { readTasks, taskCounts } from "./trayTasks";
+import { matchesTask, readTasks, taskCounts } from "./trayTasks";
 import path from "node:path";
 import { SessionOwnership } from "./sessionOwnership";
 import { RecordingTray, closePlan, recordingStep } from "./trayRecording";
@@ -105,6 +105,32 @@ it("M04 通知按当前窗口和轮次匹配，关闭或换轮不误选", () => 
   expect(run("tab", 9)).toBe(windows[1]); expect(run("tab", 8)).toBeNull();
   owner = 0; expect(run("tab", 9)).toBeNull();
 });
+it("点击通知仅在标签已关时按原引擎和恢复编号打开历史；旧轮、缺失和跨实例不误开", async () => {
+  const item = { providerId: "claude", id: "detail", resumeId: "thread", filePath: "history/sample.jsonl" };
+  const scope = { matchesTask, pendingCommands: [] as unknown[], deliverProject: vi.fn(), openMainWindow: vi.fn(),
+    terminalWindow: () => null, ownership: { tasks: vi.fn(() => [] as { tab: string }[]) }, systemTray: { refreshRecent: vi.fn() },
+    ensureHistoryIndexLoaded: vi.fn(async () => {}), getIndexedSummaries: () => [{ ...item, providerId: "codex" }, item],
+    trayError: vi.fn(), trayLabels: () => ({ expired: "expired" }), i18n: { getCurrentLocale: vi.fn() }, instanceProfile: { profileId: "mine" } };
+  const click = new Function(...Object.keys(scope), compiled("focusTabFromProtocol", "notificationWindow", "openNotificationHistory")
+    + ";return focusTabFromProtocol")(...Object.values(scope));
+  const url = "codexflow://focus-tab?tabId=tab&turn=1&provider=claude&session=thread";
+  click(url + "&profile=other");
+  expect(scope.trayError).not.toHaveBeenCalled();
+  scope.ownership.tasks.mockReturnValueOnce([{ tab: "tab" }]);
+  click(url);
+  expect(scope.ensureHistoryIndexLoaded).not.toHaveBeenCalled();
+  expect(scope.trayError).toHaveBeenCalledWith("expired");
+  click(url);
+  await Promise.resolve();
+  expect(scope.pendingCommands).toEqual([{ action: "history", item }]);
+  expect(scope.openMainWindow).toHaveBeenCalledOnce();
+  expect(scope.deliverProject).toHaveBeenCalledOnce();
+  click(url + "-gone");
+  await Promise.resolve();
+  expect(scope.trayError).toHaveBeenCalledTimes(2);
+  expect(scope.pendingCommands).toHaveLength(1);
+});
+
 /** 隔离运行实际事件入口，避免挂载整个应用或启动录屏进程。 */
 function nested(file: string, names: string[]) {
   const text = fs.readFileSync(file, "utf8");
@@ -220,7 +246,7 @@ it("切换静音后立即保存，只拦住自己的系统通知和提示音", a
   const scope = { tabsByProjectRef: { current: { p: [{ id: "quiet", name: "甲" }, { id: "loud", name: "乙" }] } },
     selectedProjectId: "p", setTabsByProject: vi.fn(), persistConsoleSessionSnapshot: vi.fn(),
     projectsRef: { current: [] }, notificationPrefsRef: { current: { system: true, sound: true } }, audioContextRef: { current: null },
-    notifyLog: vi.fn(), t: (key: string) => key, trayTurns: { current: {} }, getProviderLabel: String,
+    notifyLog: vi.fn(), t: (key: string) => key, trayTurns: { current: {} }, agentSessionIdByTabRef: { current: {} }, getProviderLabel: String,
     window: { AudioContext: audio, host: { notifications: { showAgentCompletion: show } } } };
   const [notify, chime, toggle] = new Function(...Object.keys(scope), nested("web/src/App.tsx", ["toggleTabMuted", "isTabMuted", "showCompletionNotification", "playCompletionChime"])
     + ";return [showCompletionNotification,playCompletionChime,toggleTabMuted]")(...Object.values(scope));

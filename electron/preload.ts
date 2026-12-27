@@ -998,7 +998,7 @@ contextBridge.exposeInMainWorld('host', {
     setTaskbarBadgeState: (state: { tasks?: import("./trayState").TrayTask[]; errorCount?: number; hasError?: boolean; completedCount?: number; runningCount?: number; hasRunningTask?: boolean }) => {
       ipcRenderer.send('notifications:setBadge', state);
     },
-    showAgentCompletion: (payload: { tabId: string; turn?: number; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
+    showAgentCompletion: (payload: { tabId: string; turn?: number; provider?: string; session?: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
       ipcRenderer.send('notifications:agentComplete', payload);
     },
     // 监听外部完成及等待输入通知（各引擎 hook -> JSONL 桥接）。
