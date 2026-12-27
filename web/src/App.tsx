@@ -11802,6 +11802,14 @@ export default function CodexFlowManagerUI() {
     });
   }
 
+  /** 任务在跑或有没发出的内容时，关闭前要先问用户。 */
+  function tabCloseState(tabId: string) {
+    return {
+      isWorking: agentTurnTimerByTabRef.current[tabId]?.status === "working",
+      hasPromptInput: hasPendingPromptInputForTab(tabId) || scheduledMessageTasks.some(task => task.tabId === tabId && task.status === "unknown"),
+    };
+  }
+
   /**
    * 请求关闭标签页；若为手动关闭且标签处于 working 状态或输入框有未发送内容，则先弹出确认框。
    */
@@ -11814,9 +11822,7 @@ export default function CodexFlowManagerUI() {
       closeTab(tabId, projectId);
       return;
     }
-    const timerState = agentTurnTimerByTabRef.current[tabId];
-    const isWorking = timerState?.status === "working";
-    const hasPromptInput = hasPendingPromptInputForTab(tabId) || scheduledMessageTasks.some(task => task.tabId === tabId && task.status === "unknown");
+    const { isWorking, hasPromptInput } = tabCloseState(tabId);
     if (!isWorking && !hasPromptInput) {
       closeTab(tabId, projectId);
       return "closed";
@@ -14163,7 +14169,8 @@ export default function CodexFlowManagerUI() {
   /**
    * 打开“删除 worktree / 重置到目标分支”对话框。
    */
-		  const openWorktreeDeleteDialog = useCallback(async (project: Project, afterRecycle?: boolean, action?: "delete" | "reset", afterRecycleHint?: string) => {
+		  const openWorktreeDeleteDialog = useCallback(async (project: Project, afterRecycle?: boolean, action?: "delete" | "reset", afterRecycleHint?: string,
+      control?: { source: string; uncommitted?: true; unmerged?: true }) => {
 		    const pid = String(project?.id || "").trim();
 		    if (!pid) return;
 
@@ -14195,7 +14202,7 @@ export default function CodexFlowManagerUI() {
 	    const persisted = prefsKey ? loadWorktreeDeletePrefs(prefsKey) : null;
 	    const rememberedAction: "delete" | "reset" = persisted?.preferResetToMain ? "reset" : "delete";
 	    const nextAction: "delete" | "reset" = action === "reset" ? "reset" : action === "delete" ? "delete" : rememberedAction;
-	    if (prefsKey) saveWorktreeDeletePrefs(prefsKey, { preferResetToMain: nextAction === "reset" });
+	    if (prefsKey && !control) saveWorktreeDeletePrefs(prefsKey, { preferResetToMain: nextAction === "reset" });
 	    setWorktreeDeleteDialog({
 	      open: true,
 	      projectId: pid,
@@ -14203,13 +14210,14 @@ export default function CodexFlowManagerUI() {
 	      action: nextAction,
 	      afterRecycle: !!afterRecycle,
 	      afterRecycleHint: afterRecycleHint || undefined,
+	      controlSource: control?.source,
 	      branches: [],
 	      resetTargetBranch: "",
 	      loadingBranches: true,
 	      branchLoadError: undefined,
 	      running: false,
-	      needsForceRemoveWorktree: false,
-	      needsForceDeleteBranch: false,
+	      needsForceRemoveWorktree: !!control?.uncommitted,
+	      needsForceDeleteBranch: !!control?.unmerged,
 	      needsForceResetWorktree: false,
 	      progress: undefined,
 	      error: undefined,
@@ -14303,8 +14311,105 @@ export default function CodexFlowManagerUI() {
       error: "Agent busy, input not ready or draft present. Check the tab before retrying" };
   }
 
+  /** 记住用户勾选的联动权限，没存上时提醒。 */
+  async function rememberControl(remember: ControlAutoAllow) {
+    const saved = await window.host.settings.update({ aiControlAutoAllow: remember }).catch(() => undefined);
+    if (Object.keys(remember).some(key => saved?.aiControlAutoAllow?.[key as ControlPermission] !== true))
+      showNotice(t("settings:controlPermissions.saveError"));
+  }
+
+  // 预检期间可能新增定时消息，关闭前用最新渲染的状态复核。
+  const liveTabCloseState = useRef(tabCloseState);
+  useLayoutEffect(() => { liveTabCloseState.current = tabCloseState; });
+
+  /** 只关闭能确认空闲、原本就有权关闭的会话。风险核对和真正删除使用同一份工作树身份。 */
+  async function removeWorktreeForControl(target: Project, controlId: string, allowed: ControlAutoAllow,
+    authorized: () => Promise<boolean>, reviewedRemoval?: string): Promise<ControlResult & { uncommitted?: true; unmerged?: true }> {
+    let closed = 0;
+    let outcomeUnknown = false;
+    /** 调用中断时不能断言工作树还在，已关的会话也要报给发起方。 */
+    const failed = (error: string) => ({ ok: false, error: error.slice(0, 300), ...(outcomeUnknown && { state: "unknown" }), ...(closed && { closedSessions: closed }) });
+    const inUse = "Worktree in use";
+    if (worktreeDeleteInFlightByProjectIdRef.current[target.id] || worktreeRecycleRunningTaskIdByProjectIdRef.current[target.id]
+      || worktreeDeleteDialog.open && worktreeDeleteDialog.projectId === target.id) return failed(inUse);
+    /** 未绑定终端的标签也可能刚启动、已移到其他窗口或保有草稿。 */
+    const sessions = () => (tabsByProjectRef.current[target.id] || []).filter(tab => tab.kind !== "git");
+    const tabs = sessions().map(tab => ({ id: tab.id, pty: ptyByTabRef.current[tab.id] }));
+    /** 异步查询后同步复核整批标签，避免关到刚换绑或刚开始工作的会话。 */
+    const allIdle = async () => {
+      const infos = await Promise.all(tabs.map(({ pty }) => pty && window.host.aiControl.sessionInfo(pty)));
+      const current = sessions();
+      return current.length === tabs.length && current.every((tab, i) => {
+        const { id, pty } = tabs[i];
+        const info = infos[i];
+        if (tab.id !== id || ptyByTabRef.current[id] !== pty
+          || !isBuiltInAgentProviderId(tab.providerId) || !isTabOwnedByWindow(tab, currentWindowId) || editingTabIdRef.current === id
+          || controlReviews({ op: "close", tabId: id }, liveControlPermissions.current ?? allowed, { outside: true, admin: tab.admin }).length) return false;
+        const { isWorking, hasPromptInput } = liveTabCloseState.current(id);
+        if (isWorking || hasPromptInput || pendingCommandSendByTabRef.current.has(id)) return false;
+        // 只有退出事件明确置为 false，启动中、状态未知或正在重连的标签都要保留。
+        if (!pty) return ptyAliveRef.current[id] === false && !pendingResumeRequestKeysRef.current.has("recover:" + id);
+        const state = readEngineState(id, tab.providerId);
+        if (!info || info.startedAt || info.busy || !tm.isPtyBound(id, pty) || state === "working" || state === "blocked"
+          || waitingForModel.current.has(pty) || modelSendState(id, pty) || tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)) return false;
+        const screen = tm.readTerminalCursorTextSnapshot(id, { physicalLines: true, linesBefore: 32, linesAfter: tab.providerId === "claude" ? 160 : 24 });
+        return !!screen && agentPromptReady(screen, tab.providerId);
+      });
+    };
+    const request = { worktreePath: target.winPath, repoMainPathHint: gitInfoByProjectId[target.id]?.mainWorktree, deleteBranch: true, controlId };
+    setWorktreeDeleteInFlight(target.id, true);
+    try {
+      const git = window.host.gitWorktree!;
+      if (!await allIdle()) return failed(inUse);
+      const check = await git.remove({ ...request, checkOnly: true });
+      const { worktreeIdentity, needsForceRemoveWorktree: dirty, needsForceDeleteBranch: unmerged } = check;
+      if (dirty || unmerged) {
+        if (!worktreeIdentity || reviewedRemoval !== worktreeIdentity) return {
+          ok: false, error: "Check losses before delete ID force", worktreeIdentity,
+          ...(dirty && { uncommitted: true }), ...(unmerged && { unmerged: true }),
+        };
+      } else if (!check.ok || !worktreeIdentity) return failed(check.error || "Precheck failed");
+      if (tabs.length) {
+        const use = await git.inspectDirectoryUse(target.winPath);
+        if (use?.inUse && (!use.processes.length || use.processes.some(proc => !tabs.some(tab => tab.pty && tab.pty === (proc.terminalId ?? proc.parentTerminalId))))) return failed(inUse);
+      }
+      if (!await authorized()) return failed("Session ended");
+      if (!await allIdle() || worktreeRecycleRunningTaskIdByProjectIdRef.current[target.id]) return failed(inUse);
+      const permissions = liveControlPermissions.current ?? allowed;
+      if (!permissions.forceRemove && (!permissions.remove || dirty || unmerged)) return failed("Permission changed");
+      for (const tab of tabs) {
+        closeTab(tab.id, target.id);
+        closed++;
+      }
+      // Windows 关闭终端后可能稍晚才释放目录，重试前检查是否新增会话或已撤权。
+      for (let attempt = 0; ; attempt++) {
+        if (attempt) {
+          await new Promise(resolve => setTimeout(resolve, 300));
+          if (!await authorized()) return failed("Session ended");
+        }
+        if (sessions().length) return failed(inUse);
+        outcomeUnknown = true;
+        const res = await git.remove({ ...request, worktreeIdentity, forceRemoveWorktree: !!dirty, forceDeleteBranch: !!unmerged });
+        outcomeUnknown = res.outcomeUnknown === true;
+        if (res.removedWorktree) {
+          if (res.missingDirectory) setHiddenProjects(prev => applyHiddenProjectChange(prev, target, true));
+          return { ok: true, state: "deleted", removedPath: target.winPath, ...(res.cleanupWarning && { leftover: target.winPath }),
+            ...(res.missingDirectory && { missingDirectory: true }), ...(res.removedBranch === false && !res.error && { removedBranch: false }),
+            ...(res.error && { branchError: res.error.slice(0, 300) }) };
+        }
+        if (res.error !== "WORKTREE_DIRECTORY_IN_USE") return failed(res.error || "Not deleted");
+        if (!closed || attempt >= 9) return failed(inUse);
+      }
+    } catch (error) {
+      return failed(String(error));
+    } finally {
+      setWorktreeDeleteInFlight(target.id, false);
+      void loadGitInfoBatch([{ id: target.id, dir: target.winPath }]);
+    }
+  }
+
   /** 复用原有创建、挂树、命令编辑和危险操作确认流程。 */
-  async function applyControl({ id, ptyId }: ControlOffer, { action, child, approvedTabs }: ControlRequest): Promise<ControlResult> {
+  async function applyControl({ id, ptyId }: ControlOffer, { action, child, approvedTabs, reviewedRemoval }: ControlRequest): Promise<ControlResult> {
     const owner = controlOwner(ptyId);
     if (!owner) throw new Error("Session moved");
     const { project, tab, provider } = owner;
@@ -14401,9 +14506,7 @@ export default function CodexFlowManagerUI() {
         confirmLabel: t(action.op === "send" ? "projects:aiControlAllowSend" : "projects:aiControlAllow") })) return false;
       if (keys.some(key => remember[key])) {
         if (!await authorized() || options?.targetValid?.() === false) throw new Error("Session ended");
-        const saved = await window.host.settings.update({ aiControlAutoAllow: remember }).catch(() => undefined);
-        if (keys.some(key => remember[key] && saved?.aiControlAutoAllow?.[key] !== true))
-          showNotice(t("settings:controlPermissions.saveError"));
+        await rememberControl(remember);
       }
       return true;
     };
@@ -14511,8 +14614,14 @@ export default function CodexFlowManagerUI() {
       return { ok: true, project: owner.id, state: action.change ? "saved; not executed" : "read", items, command: next.command, applyAfterReset: next.applyAfterReset };
     }
     const configOnly = (action.op === "build" || action.op === "run") && (action.read || action.save);
-    if (!configOnly && (buildRunDialog.open || worktreeDeleteDialog.open || worktreeRecycleDialog.open || worktreeCreateDialog.open))
-      throw new Error("Finish the current dialog first");
+    // 允许强制删除就包含普通删除。直接删除不弹窗，别的窗口开着也能继续。
+    const direct = action.op === "delete" && (allowed.forceRemove === true || allowed.remove === true && !action.force);
+    /** 同一时间只打开一个待用户处理的窗口。 */
+    const checkDialogs = () => {
+      if (buildRunDialog.open || worktreeDeleteDialog.open || worktreeBlockedDialog.open || worktreeBlockedDialogResolverRef.current || worktreeRecycleDialog.open || worktreeCreateDialog.open)
+        throw new Error("Finish the current dialog first");
+    };
+    if (!configOnly && !direct) checkDialogs();
     let target = directory ?? controlProject(group, (action.op === "workspace" ? action.base : action.op === "terminal" ? undefined : action.target) ?? project.id);
     if (action.op === "terminal" || action.op === "session") {
       const launch = action.op === "session" ? (await resolveControlPlan(action, { provider, model: admin ? undefined : model, env }, children,
@@ -14597,9 +14706,25 @@ export default function CodexFlowManagerUI() {
     }
     if (action.op !== "workspace") {
       if (!childIds.has(target.id) || !await authorized()) throw new Error("Only managed child worktrees can be changed");
-      const opened = action.op === "merge" ? await openWorktreeRecycleDialog(target)
-        : await openWorktreeDeleteDialog(target, false, action.op);
-      return opened ? { ok: true, state: "awaiting user review; not executed" } : { ok: false, error: "Canceled or busy" };
+      if (action.op === "delete" && (target.id === project.id || normalizePathScopeKey(target.winPath) === normalizePathScopeKey(project.winPath)))
+        return { ok: false, error: "This session runs there" };
+      const result = direct ? await removeWorktreeForControl(target, id, allowed, authorized, action.force ? reviewedRemoval : undefined) : undefined;
+      if (result) {
+        if (allowed.forceRemove || !result.uncommitted && !result.unmerged) return result;
+        if (!await authorized()) return { ok: false, error: "Session ended" };
+        checkDialogs();
+      }
+      if (action.op === "delete" && (worktreeRecycleRunningTaskIdByProjectIdRef.current[target.id] || worktreeDeleteInFlightByProjectIdRef.current[target.id]))
+        return { ok: false, error: "Worktree in use" };
+      const opening = action.op === "merge" ? openWorktreeRecycleDialog(target)
+        : openWorktreeDeleteDialog(target, false, action.op, undefined, action.op === "delete" ? {
+          source: sourceLabel, uncommitted: result?.uncommitted, unmerged: result?.unmerged,
+        } : undefined);
+      // 终端提醒已同步打开，剩下的确认交给用户，不占用联动请求。
+      if (action.op !== "merge" && worktreeBlockedDialogResolverRef.current)
+        void opening.catch(error => showNotice(String(error)));
+      else if (!await opening) return { ok: false, error: "Canceled or busy" };
+      return { ok: true, state: "Review pending. Continue other work" };
     }
     const plans = await resolveControlPlan(action, { provider, model, env }, children, getProviderEnv, buildProviderBaseStartupCmd, load, authorized);
     const fresh = plans.filter(p => !p.reuse);
@@ -14721,9 +14846,13 @@ export default function CodexFlowManagerUI() {
     }
 
     setWorktreeDeleteInFlight(project.id, true);
+    // 普通删除和强制删除分开记住，进入下一步时重新勾选。
+    if (dlg.controlSource && dlg.rememberControl && dlg.action === "delete")
+      void rememberControl({ [opts?.forceRemoveWorktree || opts?.forceDeleteBranch ? "forceRemove" : "remove"]: true });
 
     setWorktreeDeleteDialog((prev) => (prev.open && prev.projectId === pid ? {
       ...prev,
+      rememberControl: false,
       running: true,
       progress: dlg.action === "reset"
         ? (t("projects:worktreeResetProgressResetting", "正在重置到目标分支…") as string)
@@ -19984,11 +20113,15 @@ export default function CodexFlowManagerUI() {
             const resetHint = isReset
               ? (t("projects:worktreeDeleteResetHintChecked", "将重置到 {branch} 并清理；不会执行“移除 worktree”。", { branch: selectedResetTargetBranch || (t("projects:worktreeRecycleSelectBranchPlaceholder", "请选择") as string) }) as string)
               : (t("projects:worktreeDeleteResetHint", "保留目录，仅将该 worktree 重置到所选分支并清理；不会执行“移除 worktree”。") as string);
+            const controlPermission: ControlPermission = needForceRemove || needForceBranch ? "forceRemove" : "remove";
             const doSubmit = () =>
               isReset ? void submitWorktreeDelete({ forceResetWorktree: needForceReset }) : void submitWorktreeDelete({ forceRemoveWorktree: needForceRemove, forceDeleteBranch: needForceBranch });
 
 	            return (
 	              <div className="space-y-2">
+                {worktreeDeleteDialog.controlSource && !isReset ? (
+                  <div className="truncate text-[11px] text-[var(--cf-text-secondary)]" title={worktreeDeleteDialog.controlSource}>{worktreeDeleteDialog.controlSource}</div>
+                ) : null}
 	                <div className="flex items-center gap-2 rounded-apple border border-slate-200/60 bg-slate-50/60 px-2.5 py-1.5 dark:border-[var(--cf-border)] dark:bg-[var(--cf-surface-muted)]">
 	                  <div className="shrink-0 rounded-full bg-white/85 px-2 py-0.5 text-[9px] font-apple-semibold uppercase tracking-[0.14em] text-slate-500 shadow-apple-inner dark:bg-[var(--cf-surface-solid)] dark:text-[var(--cf-text-muted)]">
 	                    {t("projects:worktreePath", "PATH") as string}
@@ -20018,6 +20151,7 @@ export default function CodexFlowManagerUI() {
                           setWorktreeDeleteDialog((prev) => ({
                             ...prev,
                             action: preferResetToMain ? "reset" : "delete",
+                            rememberControl: false,
                             needsForceRemoveWorktree: false,
                             needsForceDeleteBranch: false,
                             needsForceResetWorktree: false,
@@ -20116,6 +20250,7 @@ export default function CodexFlowManagerUI() {
                     <TriangleAlert className="h-4 w-4 text-amber-600 shrink-0 mt-0.5" />
                     <div className="text-[10px] text-amber-800 leading-normal font-medium">
 	                    {forceHint}
+                      {worktreeDeleteDialog.controlSource && needForceRemove && needForceBranch ? " " + t("projects:worktreeDeleteForceBranchHint") : null}
 	                  </div>
 	</div>
                 ) : null}
@@ -20130,6 +20265,14 @@ export default function CodexFlowManagerUI() {
                     <TriangleAlert className="h-3.5 w-3.5" />
                     {worktreeDeleteDialog.error}
                   </div>
+                ) : null}
+
+                {worktreeDeleteDialog.controlSource && !isReset && !worktreeDeleteDialog.running && aiControlAutoAllow?.[controlPermission] !== true ? (
+                  <label className="flex cursor-pointer items-start gap-2.5 rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-muted)]/75 px-2.5 py-2 text-[11px] font-apple-semibold leading-[18px] text-[var(--cf-text-primary)] transition-all duration-apple ease-apple hover:border-[var(--cf-border-strong)]">
+                    <input type="checkbox" className="mt-px" checked={worktreeDeleteDialog.rememberControl === true}
+                      onChange={(event) => { const checked = event.target.checked; setWorktreeDeleteDialog((prev) => ({ ...prev, rememberControl: checked })); }} />
+                    <span className="min-w-0">{t(controlPermission === "forceRemove" ? "projects:aiControlAlwaysForceDelete" : "projects:aiControlAlwaysDelete")}</span>
+                  </label>
                 ) : null}
 
                 <div className="flex justify-end gap-2 pt-1 border-t border-slate-100 dark:border-slate-800/50">

@@ -162,6 +162,21 @@ internal static class WindowsEnvironment
         return null;
     }
 
+    /// <summary>启动器可能在别的目录。只沿同一登录会话的存活进程向上找，拒绝已复用的父进程号。</summary>
+    private static int FindOwnerParent(int pid, Dictionary<int, string> owners, Dictionary<int, Tuple<int, DateTime>> parents)
+    {
+        Tuple<int, DateTime> child, parent;
+        if (!parents.TryGetValue(pid, out child)) return 0;
+        for (int i = 0; i < parents.Count; i++)
+        {
+            int parentPid = child.Item1;
+            if (!parents.TryGetValue(parentPid, out parent) || parent.Item2 > child.Item2) return 0;
+            if (owners.ContainsKey(parentPid)) return parentPid;
+            child = parent;
+        }
+        return 0;
+    }
+
     /// <summary>返回占用路径，以及当前登录会话中以该路径为工作目录的进程。</summary>
     private static int ReadDirectoryOwners(string directory)
     {
@@ -182,21 +197,23 @@ internal static class WindowsEnvironment
         target = target.TrimEnd('\\');
         int session;
         using (var current = Process.GetCurrentProcess()) session = current.SessionId;
-        var owners = new List<string>();
+        var owners = new Dictionary<int, string>();
+        var parents = new Dictionary<int, Tuple<int, DateTime>>();
         foreach (var process in Process.GetProcesses())
         {
             using (process)
             {
                 try
                 {
-                    if (owners.Count >= 32 || process.SessionId != session) continue;
-                    string workingDirectory = WindowsProcessDirectory.Read(process.Id);
-                    if (workingDirectory == null || !string.Equals(target, workingDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase)) continue;
-                    string name = process.ProcessName;
-                    if (!name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)) name += ".exe";
-                    var row = new StringBuilder("{\"pid\":").Append(process.Id).Append(",\"name\":");
-                    AppendString(row, name);
-                    owners.Add(row.Append('}').ToString());
+                    if (process.SessionId != session) continue;
+                    int parentPid;
+                    string workingDirectory = WindowsProcessDirectory.Read(process.Id, out parentPid);
+                    if (workingDirectory != null && string.Equals(target, workingDirectory.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
+                    {
+                        string name = process.ProcessName;
+                        owners[process.Id] = name.EndsWith(".exe", StringComparison.OrdinalIgnoreCase) ? name : name + ".exe";
+                    }
+                    if (parentPid > 0) parents[process.Id] = Tuple.Create(parentPid, process.StartTime.ToUniversalTime());
                 }
                 catch (InvalidOperationException) { }
                 catch (System.ComponentModel.Win32Exception) { }
@@ -204,7 +221,16 @@ internal static class WindowsEnvironment
         }
         var result = new StringBuilder("{\"inUse\":true,\"blockedPath\":");
         AppendString(result, target);
-        Console.Write(result.Append(",\"processes\":[").Append(string.Join(",", owners)).Append("]}"));
+        result.Append(",\"processes\":[");
+        foreach (var owner in owners)
+        {
+            int parent = FindOwnerParent(owner.Key, owners, parents);
+            result.Append("{\"pid\":").Append(owner.Key).Append(",\"parentPid\":").Append(parent).Append(",\"name\":");
+            AppendString(result, owner.Value);
+            result.Append("},");
+        }
+        if (owners.Count > 0) result.Length--;
+        Console.Write(result.Append("]}"));
         return 0;
     }
 

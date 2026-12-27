@@ -177,6 +177,114 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
     }
   }, 30_000);
 
+  it("只检查时报告会丢失的内容，不删除目录和分支", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-check-");
+    const request = { worktreePath: fixture.wtDir, deleteBranch: true, checkOnly: true };
+    try {
+      const clean = await removeWorktreeAsync(request);
+      expect(clean).toMatchObject({ ok: true, removedWorktree: false, removedBranch: false, worktreeIdentity: expect.any(String) });
+      const notes = path.join(fixture.wtDir, "notes.txt");
+      await fsp.writeFile(notes, "draft", "utf8");
+      const dirty = await removeWorktreeAsync(request);
+      expect(dirty).toMatchObject({ ok: false, needsForceRemoveWorktree: true, worktreeIdentity: expect.any(String) });
+      const confirmed = { ...request, checkOnly: false, forceRemoveWorktree: true };
+      expect(await removeWorktreeAsync({ ...confirmed, worktreeIdentity: clean.worktreeIdentity })).toMatchObject({ ok: false, removedWorktree: false });
+      expect(await removeWorktreeAsync({ ...confirmed, worktreeIdentity: dirty.worktreeIdentity, canRemove: () => false })).toMatchObject({ ok: false, error: "Session ended" });
+      expect(await removeWorktreeAsync({ ...request, forceRemoveWorktree: true, forceDeleteBranch: true })).toMatchObject({ ok: true, removedWorktree: false });
+      expect(await fsp.readFile(notes, "utf8")).toBe("draft");
+      expect((await git(fixture.repo, ["branch", "--list", "wt"])).trim()).toContain("wt");
+      await fsp.rm(fixture.wtDir, { recursive: true });
+      expect(await removeWorktreeAsync({ ...request, repoMainPathHint: fixture.repo })).toMatchObject({ ok: true, removedWorktree: false });
+      expect(await git(fixture.repo, ["worktree", "list", "--porcelain"])).toContain("branch refs/heads/wt");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("联动拒绝移除基底分支和非本地分支引用时说明真实原因", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-protected-");
+    try {
+      const request = { worktreePath: fixture.wtDir, deleteBranch: true, checkOnly: true };
+      setWorktreeMeta(fixture.wtDir, { repoMainPath: fixture.repo, baseBranch: "wt", wtBranch: "wt", createdAt: Date.now() });
+      expect(await removeWorktreeAsync(request)).toMatchObject({ ok: false, removedWorktree: false, error: "Base branch checked out" });
+      await git(fixture.wtDir, ["tag", "example"]);
+      await git(fixture.wtDir, ["symbolic-ref", "HEAD", "refs/tags/example"]);
+      expect(await removeWorktreeAsync(request)).toMatchObject({ ok: false, removedWorktree: false, error: "Unsupported HEAD ref" });
+      expect(await fsp.readFile(path.join(fixture.wtDir, "a.txt"), "utf8")).toBe("A\n");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("联动预检拒绝锁定工作树，分离提交也要核对，改动清单变化后旧确认失效", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-control-");
+    const request = { worktreePath: fixture.wtDir, deleteBranch: true };
+    try {
+      await git(fixture.repo, ["worktree", "lock", fixture.wtDir]);
+      expect(await removeWorktreeAsync({ ...request, checkOnly: true })).toMatchObject({ ok: false, error: "Worktree locked" });
+      await git(fixture.repo, ["worktree", "unlock", fixture.wtDir]);
+      await git(fixture.wtDir, ["checkout", "--detach"]);
+      await git(fixture.wtDir, ["commit", "--allow-empty", "-m", "detached"]);
+      await fsp.writeFile(path.join(fixture.wtDir, "notes.txt"), "draft");
+      const check = await removeWorktreeAsync({ ...request, checkOnly: true });
+      expect(check).toMatchObject({ needsForceDeleteBranch: true, needsForceRemoveWorktree: true });
+      const force = { ...request, forceDeleteBranch: true, forceRemoveWorktree: true };
+      await fsp.writeFile(path.join(fixture.wtDir, "new.txt"), "more");
+      expect(await removeWorktreeAsync({ ...force, worktreeIdentity: check.worktreeIdentity })).toMatchObject({ ok: false, removedWorktree: false });
+      const next = await removeWorktreeAsync({ ...request, checkOnly: true });
+      expect(await removeWorktreeAsync({ ...force, worktreeIdentity: next.worktreeIdentity })).toMatchObject({ ok: true, removedWorktree: true, removedBranch: false });
+      expect((await git(fixture.repo, ["branch", "--list", "wt"])).trim()).toBe("wt");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("联动删除遇到非英文错误后核对实际登记，查不到结果时不删分支", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-outcome-");
+    try {
+      const request = { worktreePath: fixture.wtDir, deleteBranch: true };
+      const { worktreeIdentity } = await removeWorktreeAsync({ ...request, checkOnly: true });
+      const failure = { ok: false, stdout: "", stderr: "删除中断", exitCode: 1 };
+      const metadata = path.join(fixture.repo, ".git");
+      const unavailable = metadata + "-offline";
+      const unknown = await removeWorktreeAsync({ ...request, worktreeIdentity, runRemoveAsync: async () => {
+        await fsp.rename(metadata, unavailable);
+        return failure;
+      } });
+      expect(unknown).toMatchObject({ ok: false, outcomeUnknown: true, removedBranch: false });
+      await fsp.rename(unavailable, metadata);
+      const retry = await removeWorktreeAsync({ ...request, worktreeIdentity, runRemoveAsync: async argv => {
+        expect((await execGitAsync({ argv })).ok).toBe(true);
+        return failure;
+      } });
+      expect(retry).toEqual({ ok: true, removedWorktree: true, removedBranch: true });
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
+  it("删除目录期间分支已前进时保留新提交并报告分支残留", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-advanced-");
+    try {
+      const request = { worktreePath: fixture.wtDir, deleteBranch: true };
+      const { worktreeIdentity } = await removeWorktreeAsync({ ...request, checkOnly: true });
+      const result = await removeWorktreeAsync({ ...request, worktreeIdentity,
+        // 模拟目录刚被解绑时另一进程在原分支上创建提交。
+        runRemoveAsync: async argv => {
+          const removed = await execGitAsync({ argv });
+          await git(fixture.repo, ["checkout", "wt"]);
+          await git(fixture.repo, ["commit", "--allow-empty", "-m", "new"]);
+          await git(fixture.repo, ["checkout", "main"]);
+          return removed;
+        },
+      });
+      expect(result).toMatchObject({ ok: false, removedWorktree: true, removedBranch: false, error: "Branch changed" });
+      expect((await git(fixture.repo, ["log", "-1", "--format=%s", "wt"])).trim()).toBe("new");
+    } finally {
+      await cleanupFixtureAsync(fixture);
+    }
+  }, 30_000);
+
   it("Git 面板先保护本地改动，再复用工作树删除并保留分支", async () => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-panel-remove-");
     try {
@@ -572,6 +680,7 @@ describe("removeWorktreeAsync（删除预检与兜底）", () => {
       await fsp.mkdir(dir, { recursive: true });
       await fsp.writeFile(file, "generated");
       const request = { worktreePath: fixture.wtDir, deleteBranch: true };
+      expect(await removeWorktreeAsync({ ...request, checkOnly: true })).toMatchObject({ ok: false, needsForceRemoveWorktree: true });
       expect(await removeWorktreeAsync(request)).toMatchObject({ ok: false, needsForceRemoveWorktree: true });
       expect(await fsp.readFile(file, "utf8")).toBe("generated");
 

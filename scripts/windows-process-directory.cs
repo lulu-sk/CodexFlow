@@ -25,14 +25,16 @@ internal static class WindowsProcessDirectory
     private static extern bool ReadProcessMemory(SafeProcessHandle process, IntPtr address, byte[] data, IntPtr size, out IntPtr read);
 
     /// <summary>跨架构读取当前目录，遇到权限受限、进程退出或结构不兼容时跳过。</summary>
-    internal static string Read(int pid)
+    internal static string Read(int pid, out int parentPid)
     {
+        parentPid = 0;
         using (var process = OpenProcess(0x0410, false, pid))
         {
             if (process.IsInvalid) return null;
             var basic = new IntPtr[6];
             int returned;
             if (QueryBasic(process, 0, basic, basic.Length * IntPtr.Size, out returned) != 0) return null;
+            parentPid = basic[5].ToInt32();
             IntPtr wow64 = IntPtr.Zero;
             if (IntPtr.Size == 8 && QueryWow64(process, 26, out wow64, IntPtr.Size, out returned) != 0) return null;
             bool wide = IntPtr.Size == 8 && wow64 == IntPtr.Zero;

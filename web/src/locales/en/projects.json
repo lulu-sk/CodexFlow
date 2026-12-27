@@ -143,6 +143,8 @@
   "aiControlNewSession": "the new {target} session in {project}",
   "aiControlDetails": "View details",
   "aiControlAlwaysDelegate": "Always let AI choose and don’t ask again (all projects)",
+  "aiControlAlwaysDelete": "From now on, let AI delete worktrees and ask me only if something would be lost (all projects)",
+  "aiControlAlwaysForceDelete": "From now on, let AI force delete worktrees without asking me (all projects)",
   "aiControlSource": "From",
   "aiControlTarget": "Target",
   "aiControlMainWindow": "Main window",

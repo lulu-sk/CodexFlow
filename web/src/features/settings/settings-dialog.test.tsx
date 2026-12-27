@@ -376,6 +376,11 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("continuous")).toBe(true);
     expect(checked("crossMessage")).toBe(false);
     expect(checked("approve")).toBe(false);
+    expect(checked("remove")).toBe(false);
+    expect(checked("forceRemove")).toBe(false);
+    await click("controlPermissions.items.remove");
+    expect(checked("remove")).toBe(true);
+    expect(checked("forceRemove")).toBe(false);
     values.aiControl = false;
     await render(true);
     expect(document.body.textContent).not.toContain("settings:controlPermissions.title");
@@ -397,6 +402,8 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("readSettings")).toBe(true);
     expect(checked("create")).toBe(true);
     expect(checked("manageSetup")).toBe(false);
+    expect(checked("remove")).toBe(false);
+    expect(checked("forceRemove")).toBe(false);
     for (const key of ["nested", "readCommand", "readSetup", "setup", "remark", "followUp", "close"])
       expect(document.body.textContent).not.toContain("controlPermissions.items." + key);
     expect(checked("save")).toBe(true);

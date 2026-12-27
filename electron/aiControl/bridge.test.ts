@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { connect } from "node:net";
-import { mkdtemp, writeFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, writeFile, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canHintCodex } from "./codex";
@@ -732,8 +732,10 @@ describe("应用内联动", () => {
       ["workspace", '{"items":[{"recipient":"b"}]}'], ["workspace", '{"items":[{}],"continuous":true}'], ["workspace", '{"count":9}'], ["workspace", '{"count":2,"items":[{}]}'],
       ["workspace", '{"items":[{"reuse":"a"},{"reuse":"a"}]}'], ["session", '{"model":"id & echo"}'],
       ["session", '{"provider":"shell"}'], ["run", '{"command":"test","exec":true}'],
-      ["workspace", '{"baseDir":"."}'], ["delete"], ["reset", "id", "--force"], ["shell"]])
+      ["workspace", '{"baseDir":"."}'], ["delete"], ["reset", "id", "--force"], ["reset", "id", "force"], ["merge", "id", "force"], ["delete", "id", "all"], ["shell"]])
       expect(() => parseControl(args)).toThrow();
+    expect(parseControl(["delete", "id"])).toEqual({ op: "delete", target: "id" });
+    expect(parseControl(["delete", "id", "force"])).toEqual({ op: "delete", target: "id", force: true });
     expect(parseControl(["workspace", '{"count":2,"task":"检查"}'])).toMatchObject({ items: [{ task: "检查" }, { task: "检查" }] });
     expect(parseControl(["build", '{"command":"npm run build"}'])).toMatchObject({ op: "build", command: "npm run build" });
     expect(parseControl(["workspace", '{"remarkBase":true}'])).toMatchObject({ remarkBase: true });
@@ -761,6 +763,168 @@ describe("应用内联动", () => {
       expect(next?.ok).toBe(true);
       expect(next?.replay).toBeUndefined();
     } finally { bridge.stop(); }
+  });
+
+  it("只有同一会话能复用已告知的风险，跨轮仍有效，回执不暴露内部标识", async () => {
+    const reviews: (string | undefined)[] = [];
+    const bridge = new ControlBridge(() => true, offer => {
+      const request = bridge.claim(offer.id, 1)!;
+      reviews.push(request.reviewedRemoval);
+      expect(bridge.validRemoval(offer.id, 1, "snapshot")).toBe(!!request.reviewedRemoval);
+      expect(bridge.validRemoval(offer.id, 1, "different")).toBe(false);
+      expect(bridge.validRemoval(offer.id, 2)).toBe(false);
+      bridge.finish(offer.id, 1, { ok: false, unmerged: true, worktreeIdentity: "snapshot" });
+    });
+    try {
+      const a = await bridge.prepare(false), b = await bridge.prepare(false);
+      a.bind("a"); b.bind("b");
+      bridge.signal("a", { state: "working", startedAt: 1 });
+      expect(await send(a.link, "delete", "child")).toEqual({ ok: false, unmerged: true });
+      await send(b.link, "delete", "child", "force");
+      await send(a.link, "delete", "child", "force");
+      await send(a.link, "delete", "other", "force");
+      bridge.replaceTurn("a", 1, 2);
+      await send(a.link, "delete", "other", "force");
+      expect(reviews).toEqual([undefined, undefined, "snapshot", undefined, "snapshot"]);
+    } finally { bridge.stop(); }
+  });
+
+  it("批量核对后能逐个强删，等待 90 秒或用户下一轮确认均不必重新核对", async () => {
+    const bridge = new ControlBridge(() => true, offer => {
+      const { action, reviewedRemoval } = bridge.claim(offer.id, 1)!;
+      if (action.op !== "delete") throw new Error("unexpected action");
+      const identity = "risk-" + action.target;
+      bridge.finish(offer.id, 1, reviewedRemoval === identity ? { ok: true, state: "deleted" }
+        : { ok: false, uncommitted: true, worktreeIdentity: identity });
+    });
+    const clock = vi.spyOn(Date, "now");
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      bridge.signal("a", { state: "working", startedAt: 1 });
+      const targets = ["w2", "w3", "w4"];
+      for (const id of targets) expect(await send(a.link, "delete", id)).toEqual({ ok: false, uncommitted: true });
+      for (const id of targets) expect(await send(a.link, "delete", id, "force")).toMatchObject({ state: "deleted" });
+      for (const id of ["slow", "next"]) await send(a.link, "delete", id);
+      clock.mockReturnValue(Date.now() + 90_000);
+      expect(await send(a.link, "delete", "slow", "force")).toMatchObject({ state: "deleted" });
+      bridge.signal("a", { state: "done", startedAt: 1 });
+      bridge.signal("a", { state: "working", startedAt: 2 });
+      expect(await send(a.link, "delete", "next", "force")).toMatchObject({ state: "deleted" });
+      expect(await send(a.link, "delete", "slow", "force")).toEqual({ ok: false, uncommitted: true });
+    } finally { clock.mockRestore(); bridge.stop(); }
+  });
+
+  it("风险改变要重新核对，占用解除后可以直接重试，删除成功才清除记录，待核对目标有上限", async () => {
+    let identity = "first";
+    let locked = true;
+    const bridge = new ControlBridge(() => true, offer => {
+      const { reviewedRemoval } = bridge.claim(offer.id, 1)!;
+      bridge.finish(offer.id, 1, reviewedRemoval !== identity ? { ok: false, unmerged: true, worktreeIdentity: identity }
+        : locked ? { ok: false, error: "Worktree in use" } : { ok: true, state: "deleted" });
+    });
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      await send(a.link, "delete", "child");
+      identity = "changed";
+      expect(await send(a.link, "delete", "child", "force")).toEqual({ ok: false, unmerged: true });
+      expect(await send(a.link, "delete", "child", "force")).toEqual({ ok: false, error: "Worktree in use" });
+      locked = false;
+      expect(await send(a.link, "delete", "child", "force")).toEqual({ ok: true, state: "deleted" });
+      expect(await send(a.link, "delete", "child", "force")).toEqual({ ok: false, unmerged: true });
+      for (let i = 0; i < 64; i++) await send(a.link, "delete", "w" + i);
+      expect(await send(a.link, "delete", "child", "force")).toMatchObject({ unmerged: true });
+      expect(await send(a.link, "delete", "w63", "force")).toMatchObject({ state: "deleted" });
+    } finally { bridge.stop(); }
+  }, 20_000);
+
+  it("来源中断时撤销未完成的删除，释放占用并拒绝迟到的成功回执", async () => {
+    const offers: string[] = [];
+    const bridge = new ControlBridge(() => true, ({ id }) => { bridge.claim(id, 1); offers.push(id); });
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      bridge.signal("a", { state: "working", startedAt: 1 });
+      const pending = send(a.link, "delete", "child");
+      await vi.waitFor(() => expect(offers).toHaveLength(1));
+      expect(bridge.sessionInfo("a")?.busy).toBe(true);
+      bridge.signal("a", { state: "interrupted", startedAt: 1 });
+      expect(await pending).toMatchObject({ ok: false, state: "unknown" });
+      expect(bridge.valid(offers[0], 1)).toBe(false);
+      bridge.finish(offers[0], 1, { ok: true, state: "deleted" });
+      const next = send(a.link, "delete", "child");
+      await vi.waitFor(() => expect(offers).toHaveLength(2));
+      bridge.finish(offers[1], 1, { ok: false, error: "locked" });
+      expect(await next).toEqual({ ok: false, error: "locked" });
+    } finally { bridge.stop(); }
+  });
+
+  it("删除太慢导致 AI 断开后，重试能得知已删除，等用户确认的结果不复用", async () => {
+    const root = await mkdtemp(join(tmpdir(), "removed-retry-"));
+    const offers: string[] = [];
+    const bridge = new ControlBridge(() => true, offer => { bridge.claim(offer.id, 1); offers.push(offer.id); });
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      const lost = connect(a.link.slice(64));
+      lost.on("error", () => {});
+      lost.write(a.link.slice(0, 64) + JSON.stringify(["delete", "child"]) + "\n");
+      await vi.waitFor(() => expect(offers).toHaveLength(1));
+      lost.destroy();
+      expect(await send(a.link, "delete", "child")).toMatchObject({ ok: false, error: "Request in progress" });
+      bridge.finish(offers[0], 1, { ok: true, state: "deleted", removedPath: join(root, "child") });
+      await vi.waitFor(async () => expect(await send(a.link, "delete", "child")).toEqual({ ok: true, state: "deleted", replay: true }));
+      expect(offers).toHaveLength(1);
+      for (const count of [2, 3]) {
+        const review = send(a.link, "delete", "other");
+        await vi.waitFor(() => expect(offers).toHaveLength(count));
+        bridge.finish(offers[count - 1], 1, { ok: true, state: "not executed; user reviewing" });
+        expect((await review)?.replay).toBeUndefined();
+      }
+    } finally { bridge.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it.each(["当前会话", "外部"])("同一轮由%s重建同路径同编号工作树后，再删必须重新分发", async source => {
+    const root = await mkdtemp(join(tmpdir(), "removed-reuse-"));
+    const dir = join(root, "child");
+    let deletes = 0;
+    const bridge = new ControlBridge(() => true, offer => {
+      const { action } = bridge.claim(offer.id, 1)!;
+      if (action.op === "workspace") return bridge.finish(offer.id, 1, { ok: true });
+      deletes++;
+      bridge.finish(offer.id, 1, deletes === 1 ? { ok: true, state: "deleted", removedPath: dir }
+        : { ok: false, uncommitted: true, worktreeIdentity: "new" });
+    });
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      bridge.signal("a", { state: "working", startedAt: 1 });
+      expect(await send(a.link, "delete", "child")).toEqual({ ok: true, state: "deleted" });
+      if (source === "当前会话") expect(await send(a.link, "workspace")).toMatchObject({ ok: true });
+      await mkdir(dir);
+      await writeFile(join(dir, ".git"), "gitdir: ../fixture");
+      expect(await send(a.link, "delete", "child")).toEqual({ ok: false, uncommitted: true });
+      expect(deletes).toBe(2);
+    } finally { bridge.stop(); await rm(root, { recursive: true, force: true }); }
+  });
+
+  it("目录残留时仅在未出现新登记的情况下回放，断线回执保留分支错误", async () => {
+    const root = await mkdtemp(join(tmpdir(), "removed-leftover-"));
+    const receipt = { ok: true, state: "deleted", leftover: root, branchError: "Branch changed" };
+    let deletes = 0;
+    const bridge = new ControlBridge(() => true, offer => {
+      bridge.claim(offer.id, 1);
+      bridge.finish(offer.id, 1, ++deletes === 1 ? { ...receipt, removedPath: root } : { ok: false, error: "Worktree locked" });
+    });
+    try {
+      const a = await bridge.prepare(false);
+      a.bind("a");
+      expect(await send(a.link, "delete", "child")).toEqual(receipt);
+      expect(await send(a.link, "delete", "child")).toEqual({ ...receipt, replay: true });
+      await writeFile(join(root, ".git"), "gitdir: ../fixture");
+      expect(await send(a.link, "delete", "child")).toEqual({ ok: false, error: "Worktree locked" });
+    } finally { bridge.stop(); await rm(root, { recursive: true, force: true }); }
   });
 
   it("已有 Codex 自定义指令时不覆盖配置", async () => {

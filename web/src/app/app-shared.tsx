@@ -266,6 +266,9 @@ type WorktreeDeleteDialogState = {
   afterRecycle?: boolean;
   /** 回收流程的额外提示（例如：回收前的自动提交提醒）。 */
   afterRecycleHint?: string;
+  /** 由 AI 发起时，展示来源并允许记住授权。 */
+  controlSource?: string;
+  rememberControl?: boolean;
   /** 重置动作可选的目标分支列表。 */
   branches: string[];
   /** 当前选中的重置目标分支。 */

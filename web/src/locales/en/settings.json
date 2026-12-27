@@ -79,7 +79,7 @@
     "aiControl": {
       "label": "Allow AI to control CodexFlow",
       "enable": "Enable and save",
-      "detail": "When on, new AI sessions can send tasks to each other and read replies by default. Where the engine supports it, AI can also answer questions and choose Allow or Deny for you. Turn it off and save to stop in all windows."
+      "detail": "Sessions can send tasks to each other and read replies. With some engines, AI can also answer questions and choose Allow or Deny for you. Turn it off and save, and AI can no longer control CodexFlow."
     },
     "claudeNonessentialTraffic": {
       "label": "Disable non-essential Claude Code traffic",
@@ -98,7 +98,7 @@
   "controlPermissions": {
     "title": "AI control permissions",
     "detail": "For the actions below, checked items are allowed automatically. Unchecked items ask first. Applies to all projects.",
-    "scope": "Changes apply to later requests. To stop everything now, turn off the switch above and save. System, engine and worktree deletion prompts still appear.",
+    "scope": "Changes apply to later actions. To stop AI from controlling CodexFlow now, turn off the switch above and save.",
     "remember": "Don’t ask again for checked actions (all projects)",
     "saveError": "Could not save AI control permissions. Check Engines & rules in Settings.",
     "askAll": "Ask for all listed actions",
@@ -118,6 +118,8 @@
       "command": "Start a session or worktree with a task beginning with / or !",
       "manageSetup": "Edit retained paths and setup commands that run automatically in new worktrees",
       "admin": "Open or control administrator sessions and terminals",
+      "remove": "Delete worktrees with no uncommitted changes and a merged branch",
+      "forceRemove": "Force delete worktrees, discarding uncommitted changes and unmerged commits",
       "interrupt": "Interrupt another session’s current task"
     }
   },

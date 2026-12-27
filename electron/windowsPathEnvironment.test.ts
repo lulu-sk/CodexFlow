@@ -40,6 +40,18 @@ it("目录占用诊断区分有进程、已释放和无法检查", async () => {
   expect(await inspectWindowsDirectoryUseAsync(dir)).toBeNull();
 });
 
+it("只把同一占用目录内可追溯的子进程归到终端，外部进程和循环不误认", async () => {
+  mockPaths({ inUse: true, processes: [
+    { pid: 3, parentPid: 2, name: "agent" }, { pid: 2, parentPid: 1, name: "launcher" }, { pid: 1, name: "shell" },
+    { pid: 4, parentPid: 5, name: "other" }, { pid: 6, parentPid: 6, name: "cycle" },
+  ] });
+  const result = await inspectWindowsDirectoryUseAsync("fixture", pid => pid === 1 || pid === 5 ? "terminal" : undefined);
+  expect(result?.processes).toEqual([
+    { pid: 3, name: "agent", parentTerminalId: "terminal" }, { pid: 2, name: "launcher", parentTerminalId: "terminal" },
+    { pid: 1, name: "shell", terminalId: "terminal" }, { pid: 4, name: "other" }, { pid: 6, name: "cycle" },
+  ]);
+});
+
 describe("Windows 子进程环境刷新", () => {
   it("补入新安装路径，保留旧顺序、中文、空格和其他变量，不修改输入", async () => {
     mockPaths(["X:\\System;X:\\Tools", "X:\\工具 目录;X:\\Apps\\agy\\bin"], "\uFEFF");
