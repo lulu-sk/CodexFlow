@@ -19,6 +19,7 @@
   "scripts": {
     "build:recorder": "node scripts/build-recorder.cjs",
     "test:recorder": "electron scripts/recorder/e2e.cjs",
+    "test:engines": "node scripts/engine-sim/run.cjs",
     "test:hdr": "call scripts\\hdr\\verify.cmd && electron scripts/hdr/e2e.cjs",
     "native:electron": "cross-env npm_config_napi_build_version=8 electron-builder install-app-deps",
     "native:node": "node -e \"require('better-sqlite3')(':memory:').close()\"",
