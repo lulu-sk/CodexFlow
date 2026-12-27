@@ -123,7 +123,7 @@ import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
 import { composeInputText, isSessionCommand } from "@/lib/providers/input-actions";
-import { agentPromptReady, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
+import { agentPromptHasText, agentPromptReady, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
 import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
@@ -1487,7 +1487,9 @@ export default function CodexFlowManagerUI() {
     archiveWarningPending.current = false;
     showNotice({ title: t("terminal:savedDrafts"), message: t("terminal:archiveDraftFailed") });
   }, [t]);
-  const pendingCommandSendByTabRef = useRef(new Set<string>());
+  // 只有联动需要把写入结果留给正在等待的手动发送，其他发送者只占位。
+  type LinkedWrite = { result?: "submitted" | "partial" };
+  const pendingCommandSendByTabRef = useRef(new Map<string, LinkedWrite | null>());
 	  const [worktreeRecycleDialog, setWorktreeRecycleDialog] = useState<WorktreeRecycleDialogState>(() => ({
 	    open: false,
 	    projectId: "",
@@ -1967,7 +1969,7 @@ export default function CodexFlowManagerUI() {
   const [ptyByTab, setPtyByTab] = useState<Record<string, string>>(() => initialPtyByTab);
   const modelSessions = useRef(new Map<string, ModelSession>());
   const modelInputRevision = useRef(new Map<string, number | undefined>());
-  const waitingForModel = useRef(new Set<string>());
+  const waitingToSend = useRef(new Set<string>());
   const worktreeModels = useRef<WorktreeModelPlan>(new Map());
   // 会话只存在当前窗口内，终端关闭或重启后释放对应记录。
   useEffect(() => {
@@ -9149,7 +9151,7 @@ export default function CodexFlowManagerUI() {
       && tm.canClaimScheduledMessage(task.tabId)
       // 审批期间继续等待。领取后再拦会记为失败，循环预约也会停止。
       && readEngineState(tab.id, tab.providerId) !== "blocked"
-      && !pendingCommandSendByTabRef.current.has(task.tabId) && !waitingForModel.current.has(task.ptyId) && !modelSendState(task.tabId, task.ptyId);
+      && !pendingCommandSendByTabRef.current.has(task.tabId) && !waitingToSend.current.has(task.ptyId) && !modelSendState(task.tabId, task.ptyId);
   });
   const [inputFullscreenByTab, setInputFullscreenByTab] = useState<Record<string, boolean>>({});
   const [inputFullscreenClosingTabs, setInputFullscreenClosingTabs] = useState<Record<string, boolean>>({});
@@ -11353,18 +11355,19 @@ export default function CodexFlowManagerUI() {
   /**
    * 将输入区内容发送到当前标签页，等待引擎工作信号再开始计时。
    */
-  async function sendCommand(scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks"> & { imagePaths?: string[]; initial?: boolean; authorized?: () => Promise<boolean> }, linked = false, held?: (reason: ScheduledMessage["error"], unsent: boolean) => void): Promise<boolean> {
-    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
+  async function sendCommand(
+    scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks">
+      & { imagePaths?: string[]; initial?: boolean; authorized?: () => Promise<boolean> },
+    linked: false | "send" | "reply" = false,
+    held?: (reason: ScheduledMessage["error"], unsent: boolean) => void,
+  ): Promise<boolean> {
     const targetTab = scheduled
       ? (tabsByProjectRef.current[scheduled.projectId] || []).find((tab) => tab.id === scheduled.tabId)
       : activeTab;
     if (!targetTab || targetTab.engineExitCode) return false;
     if (scheduled && (!isTabOwnedByWindow(targetTab, currentWindowId) || targetTab.providerId !== scheduled.providerId || ptyByTabRef.current[targetTab.id] !== scheduled.ptyId)) return false;
-    const text = scheduled ? scheduled.text : compileTextFromChipsAndDraft(targetTab.id);
-    const attachmentPaths = scheduled ? scheduled.attachmentPaths : collectGrokAttachmentPaths(targetTab.id);
-    if (!text.trim() && attachmentPaths.length <= 0) return false;
     const pid = ptyByTabRef.current[targetTab.id];
-    if (!pid || waitingForModel.current.has(pid)) return false;
+    if (!pid || waitingToSend.current.has(pid)) return false;
     const boundSession = agentSessionIdByTabRef.current[targetTab.id] || targetTab.historySessionId;
     // 新会话先绑定终端，已有会话、窗口和引擎在每次异步返回后都要相符。
     const stillBound = () => {
@@ -11374,10 +11377,30 @@ export default function CodexFlowManagerUI() {
       return !!tab && !tab.engineExitCode && tab.providerId === targetTab.providerId && isTabOwnedByWindow(tab, currentWindowId)
         && (!boundSession || boundSession === (agentSessionIdByTabRef.current[tab.id] || tab.historySessionId));
     };
+    // 手动发送只等正在写入的联动让出终端，连按和其他自动发送都不能插队。
+    const afterLinked = scheduled ? null : pendingCommandSendByTabRef.current.get(targetTab.id);
+    if (afterLinked) {
+      waitingToSend.current.add(pid);
+      try {
+        for await (const _ of modelResponseChecks()) {
+          if (!stillBound()) return false;
+          if (!pendingCommandSendByTabRef.current.has(targetTab.id)) break;
+        }
+      } finally { waitingToSend.current.delete(pid); }
+      // 写入失败时回显可能还没到，不能凭上一帧的空框继续粘贴。
+      if (afterLinked.result === "partial") {
+        sendRecovery.block(targetTab.id, pid, "blocked");
+        return false;
+      }
+    }
+    const { draftByTab, chipsByTab } = inputValuesByTabRef.current;
+    const text = scheduled ? scheduled.text : compileTextFromChipsAndDraft(targetTab.id);
+    const attachmentPaths = scheduled ? scheduled.attachmentPaths : collectGrokAttachmentPaths(targetTab.id);
+    if (!text.trim() && attachmentPaths.length <= 0) return false;
     let switchState = modelSendState(targetTab.id, pid);
     if (switchState && scheduled) return false;
     if (switchState && switchState !== "blocked") {
-      waitingForModel.current.add(pid);
+      waitingToSend.current.add(pid);
       try {
         for await (const _ of modelResponseChecks(45_000)) {
           if (activeTabIdRef.current !== targetTab.id || ptyByTabRef.current[targetTab.id] !== pid) break;
@@ -11391,7 +11414,7 @@ export default function CodexFlowManagerUI() {
             || (expected.nextSpeed && actual.speed !== expected.nextSpeed)) switchState = "blocked";
           break;
         }
-      } finally { waitingForModel.current.delete(pid); }
+      } finally { waitingToSend.current.delete(pid); }
     }
     if (switchState) {
       if (ptyByTabRef.current[targetTab.id] === pid) sendRecovery.block(targetTab.id, pid, "model-menu");
@@ -11410,8 +11433,15 @@ export default function CodexFlowManagerUI() {
       } catch {}
     }
     // 在异步准备后再次检查，防止对话关闭或被其他发送入口占用。
-    if (pendingCommandSendByTabRef.current.has(targetTab.id) || !stillBound() || modelSendState(targetTab.id, pid)) return false;
-    pendingCommandSendByTabRef.current.add(targetTab.id);
+    if (!stillBound()) return false;
+    if (pendingCommandSendByTabRef.current.has(targetTab.id)) {
+      if (!scheduled && pendingCommandSendByTabRef.current.get(targetTab.id)) sendRecovery.block(targetTab.id, pid, "blocked");
+      if (linked) held?.(undefined, true);
+      return false;
+    }
+    if (modelSendState(targetTab.id, pid)) return false;
+    const linkedWrite: LinkedWrite | null = linked ? {} : null;
+    pendingCommandSendByTabRef.current.set(targetTab.id, linkedWrite);
     delete resumeCompletionGuardByTabRef.current[targetTab.id];
     // 工作中按回车可能补充当前任务，也可能由引擎排队。两种情况都保留当前轮次。
     const timer = agentTurnTimerByTabRef.current[targetTab.id];
@@ -11432,6 +11462,7 @@ export default function CodexFlowManagerUI() {
         // 自动发送遇到审批就停，否则回车会替用户确认。
         valid: () => {
           const state = scheduled && readEngineState(targetTab.id, targetTab.providerId);
+          if (linked && !duringTurn && (state === "working" || agentTurnTimerByTabRef.current[targetTab.id]?.status === "working")) return false;
           return stillBound() && state !== "blocked" && !(linked && state === "error");
         },
         scheduled: !!scheduled && !linked,
@@ -11442,10 +11473,12 @@ export default function CodexFlowManagerUI() {
         projectName: targetProject?.name,
         distro: activeEnv.terminal === "wsl" ? activeEnv.distro : undefined,
         hasInputBlocks: scheduled ? !!scheduled.hasInputBlocks || !!scheduled.imagePaths?.length : !!chipsByTab[targetTab.id]?.length,
-        duringTurn,
+        // 联动回车后工作画面可能比计时器先到，手动跟发按忙时补充核对空框。
+        duringTurn: duringTurn || afterLinked?.result === "submitted",
         initial: scheduled?.initial,
         authorized: scheduled?.authorized,
-        requireEmptyPrompt: !!scheduled,
+        // 用户可能已经接手终端，跟发前仍要核对空行。
+        requireEmptyPrompt: !!scheduled || !!afterLinked,
         geminiWslEditorReady: !!geminiWslEditorReadyByTabRef.current[targetTab.id],
         geminiExternalEditorShortcut: geminiExternalEditorShortcutByTabRef.current[targetTab.id] || "auto",
         attachmentPaths,
@@ -11458,17 +11491,22 @@ export default function CodexFlowManagerUI() {
         if (original) before = sendRecovery.baseline(targetTab.id, original.draft, targetTab.providerId, text);
         const sent = await tm.sendTextAndEnter(targetTab.id, hint ? text + "\n[App note, do not forward: " + controlHint(/^win/i.test(navigator.platform), activeEnv.terminal, targetTab.providerId, true) + "]" : text, sendOptions);
         if (!sent) throw new TerminalPasteError("terminal-unavailable");
+        if (linkedWrite) linkedWrite.result = "submitted";
       } else await tm.sendText(targetTab.id, text, sendOptions);
     } catch (error) {
       if (ptyByTabRef.current[targetTab.id] !== pid) return false;
       const reason = error instanceof TerminalPasteError ? error.message : "";
       const specific = reason === "codex-limit" ? "codexLimit" : reason === "grok-picture" ? "grokPicture" : reason === "editor-timeout" ? "draftTimeout" : undefined;
-      held?.(specific, error instanceof TerminalPasteError && error.unsent);
-      if (!scheduled || (linked && specific)) {
-        const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
-          : reason === "grok-offload" ? "terminal:grokOffload"
-          : reason === "agy-lines" ? "terminal:agyLines" : reason === "agy-bytes" ? "terminal:agyBytes"
-          : reason === "agy-paste" ? "terminal:agyPaste" : undefined;
+      const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
+        : reason === "grok-offload" ? "terminal:grokOffload"
+        : reason === "agy-lines" ? "terminal:agyLines" : reason === "agy-bytes" ? "terminal:agyBytes"
+        : reason === "agy-paste" ? "terminal:agyPaste" : undefined;
+      // 长度、格式等明确限制不会随空闲解除，不能一直占着回复队首。
+      const clean = error instanceof TerminalPasteError && error.unsent;
+      if (linkedWrite && !clean) linkedWrite.result = "partial";
+      held?.(specific ?? (linked === "reply" && message ? "sendFailed" : undefined), clean);
+      // 回传失败由联动入口展示来源和原文，避免再弹一条要求用户改稿的提示。
+      if (!scheduled || (linked === "send" && specific)) {
         const unsent = error instanceof TerminalPasteError && (error.unsent || reason === "terminal-unavailable" || reason === "clipboard-format-unavailable");
         if (!message || (!scheduled && reason === "editor-timeout")) {
           sendRecovery.block(targetTab.id, pid, unsent || reason === "different" ? reason : "partial");
@@ -12716,7 +12754,7 @@ export default function CodexFlowManagerUI() {
         const pid = ptyByTabRef.current[tabId];
         const sent = ready && pid && await sendCommand({ projectId: project.id, projectName: project.name,
           projectWinRoot: project.winPath, projectWslRoot: project.wslPath, tabId, ptyId: pid, providerId,
-          text: prompt, attachmentPaths, initial: true }, true);
+          text: prompt, attachmentPaths, initial: true }, "send");
         if (!sent) {
           if (args.promptSource && !args.authorized) {
             const { draft, chips } = args.promptSource;
@@ -14231,6 +14269,46 @@ export default function CodexFlowManagerUI() {
 	  }, [confirmWorktreeDeleteAndResetByTerminalAgents, loadWorktreeDeleteBranches, resolveWorktreeDeletePrefsKey, t]);
 
   const controlBusy = useRef(false);
+  type HeldReply = { pid: string; action: Delivery; kind: "replyWaiting" | "replyPartial"; hidden?: boolean };
+  const [heldReplies, setHeldReplies] = useState<Record<string, HeldReply>>({});
+
+  /** 只清除对应的回复，迟到的回执不能清掉下一条。 */
+  function clearReply(tabId: string, replyId?: string) {
+    setHeldReplies(all => {
+      if (!all[tabId] || all[tabId].action.replyId !== replyId) return all;
+      const next = { ...all };
+      delete next[tabId];
+      return next;
+    });
+  }
+  useEffect(() => {
+    for (const [id, reply] of Object.entries(heldReplies)) {
+      if (!aiControl || ptyByTab[id] !== reply.pid || agentTurnTimerByTab[id]?.status === "working") clearReply(id, reply.action.replyId);
+    }
+  }, [heldReplies, aiControl, ptyByTab, agentTurnTimerByTab]);
+
+  /** 通知标记交给队首保存，换窗口、反复检查或改为部分写入也只提醒一次。 */
+  function holdReply(tabId: string, pid: string, action: Delivery, kind: HeldReply["kind"]) {
+    setHeldReplies(all => {
+      const current = all[tabId];
+      if (current?.action.replyId === action.replyId && current?.kind === kind) return all;
+      // 后一条还在等输入时，先让用户核对上一条可能没写全的内容。
+      if (kind === "replyWaiting" && current?.kind === "replyPartial" && !current.hidden) return all;
+      return { ...all, [tabId]: { pid, action, kind } };
+    });
+    if (action.reminded || isTabMuted(action.fromTabId) || (isAppForeground() && activeTabIdRef.current === tabId && centerMode === "console")) return false;
+    const prefix = "terminal:recovery." + kind;
+    showCompletionNotification(tabId, t(prefix, { name: action.label }) + "\n" + t(prefix + "Detail"), true);
+    return true;
+  }
+
+  /** 标签还在时切回原窗口，只有来源已关才展示保留的原文。 */
+  function viewReply(action: Delivery) {
+    const tab = Object.values(tabsByProjectRef.current).flat().find(item => item.id === action.fromTabId);
+    if (!tab) showNotice({ title: t("terminal:recovery.replyTitle", { name: action.label }), message: action.text.trim() ? action.text : t("projects:aiControlNoMessage", { name: action.label }) });
+    else if (isTabOwnedByWindow(tab, currentWindowId)) focusTabFromNotification(tab.id, false);
+    else window.host.notifications.focusTab(tab.id);
+  }
 
   /** 只按终端的当前归属领取请求，窗口焦点与当前选中项目都不参与寻址。 */
   function controlOwner(ptyId: string) {
@@ -14262,47 +14340,60 @@ export default function CodexFlowManagerUI() {
     const message = [summary || action.label, action.text].filter(Boolean).join("\n");
     if (action.mode === "notify") {
       if (!await authorized()) return { ok: false, error: "Session ended" };
+      if (action.event === "partial") {
+        holdReply(tab.id, ptyId, action, "replyPartial");
+        return { ok: true };
+      }
       // 接收方或事件来源已静音时不弹窗。消息没送出去属于异常，仍要告知。
       if (action.event !== "unsent" && (isTabMuted(tab.id) || isTabMuted(action.fromTabId))) return { ok: true };
       showNotice({ title: summary || t(action.event === "unsent" ? "projects:aiControlQueuedUnsent" : "projects:aiControlDone"),
         message: summary ? action.text : message });
       return { ok: true };
     }
-    // 普通回复原样进入输入框，空正文和可能被引擎执行的命令只提醒用户。
-    if (action.event === "done" && (!action.text.trim() || /^\s*[/!]/.test(action.text))) {
-      if (await authorized()) showNotice({ title: t("projects:aiControlUnsent"), message: action.text.trim() ? message
-        : t("projects:aiControlNoMessage", { name: action.label }) });
-      return { ok: false, error: "No safe reply text" };
-    }
-    // 保留代答编号。引用原文时转义控制字符，避免终端把数据当作按键。
-    const text = action.mode === "send" ? action.text : action.event === "done"
-      ? [action.text, action.followUp].filter(Boolean).join("\n")
+    // 命令形状的回复沿用代答引文，附加说明仍在引文外。
+    const reply = action.mode === "reply" && action.event !== "question" && action.event !== "approval";
+    const original = action.event === "done" && !action.text.trim()
+      ? t("projects:aiControlNoMessage", { name: action.label.replace(/[\x00-\x1f\x7f-\x9f]/g, " ") }) : action.text;
+    const body = action.mode === "send" || action.event === "done" && !/^\s*[/!]/.test(original) ? original
       : [summary, action.requestId && t("projects:aiControlRequestId", { id: action.requestId }),
-        action.text && t("projects:aiControlQuotedText"), action.text && action.text.replace(/\r\n?/g, "\n").replace(/^/gm, "> ")]
+        original && t("projects:aiControlQuotedText"), original && original.replace(/\r\n?/g, "\n").replace(/^/gm, "> ")]
         .filter(Boolean).join("\n").replace(/[\x00-\x09\x0b-\x1f\x7f-\x9f]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
+    const text = action.event === "done" && action.followUp ? body + "\n" + action.followUp : body;
     let interrupted = false;
+    let typed = false;
+    let reason: ScheduledMessage["error"];
     const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
     try {
-      // 完成事件可能早于输入框重绘。只等待界面稳定，不重复发送。
-      for await (const _ of modelResponseChecks(initial ? 30_000 : 8000)) {
-        if (interrupted || hasPendingPromptInputForTab(tab.id) || !tm.isPtyBound(tab.id, ptyId)) break;
+      // 每次回传先留一段安静时间给键盘和回显，后续重试只由主进程安排。
+      for await (const _ of modelResponseChecks(initial ? 30_000 : 8000, reply ? 400 : 60)) {
+        if (!tm.isPtyBound(tab.id, ptyId) || interrupted && !reply) break;
         if (!await authorized()) return { ok: false, error: "Session ended" };
         const state = readEngineState(tab.id, provider);
         const timer = agentTurnTimerByTabRef.current[tab.id];
         const duringTurn = action.mode === "send" && !!action.activeTurn && timer?.status === "working"
           && !timer.manual && timer.startedAt === action.activeTurn;
-        if (state === "error") break;
-        if (state === "blocked" || (timer?.status === "working" && !duringTurn)) break;
+        if (state === "error" || state === "blocked" || (timer?.status === "working" && !duringTurn)) break;
         if ((state === "working" && !duringTurn) || tm.hasPendingTerminalOutput(tab.id) || tm.isPtyResizeReplayWindowActive(tab.id)
-          || waitingForModel.current.has(ptyId) || modelSendState(tab.id, ptyId)) continue;
+          || pendingCommandSendByTabRef.current.has(tab.id) || waitingToSend.current.has(ptyId) || modelSendState(tab.id, ptyId)) {
+          if (reply) break;
+          continue;
+        }
         const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
-        if (!screen || !agentPromptReady(screen, provider, duringTurn)) continue;
-        if (interrupted || hasPendingPromptInputForTab(tab.id)) break;
+        if (!screen || !agentPromptReady(screen, provider, duringTurn)) {
+          if (!reply) continue;
+          typed = !!screen && agentPromptHasText(screen, provider);
+          break;
+        }
+        if (interrupted || !tm.isPtyBound(tab.id, ptyId)) break;
         let unsent = false;
         const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
-          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial, authorized }, true,
-        (_reason, clean) => { unsent = clean; });
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial, authorized }, reply ? "reply" : "send",
+        (error, clean) => { reason = error; unsent = clean; });
         if (sent) return { ok: true, state: "submitted" };
+        if (reply && !unsent) {
+          if (await authorized()) holdReply(tab.id, ptyId, action, "replyPartial");
+          return { ok: false, state: "unknown" };
+        }
         // 确认没有写入时如实告知。快捷键可能已经发出，不自动改为排队补发。
         if (action.mode === "send") return unsent
           ? { ok: false, error: "Not sent. The tab was in use or its input was not ready. Check it before retrying" }
@@ -14310,9 +14401,13 @@ export default function CodexFlowManagerUI() {
         break;
       }
     } finally { stop?.(); }
+    if (reply && !reason) {
+      if (!await authorized() || !tm.isPtyBound(tab.id, ptyId)) return { ok: false, error: "Session ended" };
+      return { ok: false, tabId: tab.id, deferred: true, reminded: typed && holdReply(tab.id, ptyId, action, "replyWaiting") };
+    }
     if (action.mode === "reply" && await authorized()) showNotice({ title: t("projects:aiControlUnsent"), message });
     return { ok: false, deferred: action.mode === "send" && !initial && !interrupted && tm.isPtyBound(tab.id, ptyId),
-      error: "Agent busy, input not ready or draft present. Check the tab before retrying" };
+      error: reason ?? "Agent busy or terminal input not ready. Check the tab before retrying" };
   }
 
   /** 记住用户勾选的联动权限，没存上时提醒。 */
@@ -14355,7 +14450,7 @@ export default function CodexFlowManagerUI() {
         if (!pty) return ptyAliveRef.current[id] === false && !pendingResumeRequestKeysRef.current.has("recover:" + id);
         const state = readEngineState(id, tab.providerId);
         if (!info || info.startedAt || info.busy || !tm.isPtyBound(id, pty) || state === "working" || state === "blocked"
-          || waitingForModel.current.has(pty) || modelSendState(id, pty) || tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)) return false;
+          || waitingToSend.current.has(pty) || modelSendState(id, pty) || tm.hasPendingTerminalOutput(id) || tm.isPtyResizeReplayWindowActive(id)) return false;
         const screen = tm.readTerminalCursorTextSnapshot(id, { physicalLines: true, linesBefore: 32, linesAfter: tab.providerId === "claude" ? 160 : 24 });
         return !!screen && agentPromptReady(screen, tab.providerId);
       });
@@ -14776,7 +14871,9 @@ export default function CodexFlowManagerUI() {
   useEffect(() => { controlHandler.current = applyControl; });
   /** 一次只处理一个变更，防止不同终端覆盖同一个确认框或草稿。 */
   useEffect(() => window.host.aiControl?.onOffer(async offer => {
-    if (!controlOwner(offer.ptyId)) return;
+    const owner = controlOwner(offer.ptyId);
+    if (!owner) return;
+    if (offer.clearReply) return clearReply(owner.tab.id, offer.id);
     const request = await window.host.aiControl.claim(offer.id);
     if (!request) return;
     const write = !["status", "models", "tabs", "deliver", "respond", "stopTurn"].includes(request.action.op);
@@ -16390,7 +16487,11 @@ export default function CodexFlowManagerUI() {
                 if (activeTabIdRef.current === tab.id && ptyByTabRef.current[tab.id] === pid) tm.viewLatestMessage(tab.id);
               });
             };
+            const held = heldReplies[tab.id];
             const scheduledList = <>
+              {held && held.pid === pid && !held.hidden && agentTurnTimerByTab[tab.id]?.status !== "working" &&
+                <SendNotice kind={held.kind} name={held.action.label} fullscreen={isInputFullscreen} onAction={() => viewReply(held.action)}
+                  onClose={() => setHeldReplies(all => all[tab.id] === held ? { ...all, [tab.id]: { ...held, hidden: true } } : all)} />}
               {Recovery && previewPid ? <Recovery.Notice pid={previewPid} onDraft={onDraft} fullscreen={isInputFullscreen} onTerminal={viewLatest} />
                 : notice && <SendNotice kind={notice.kind} fullscreen={isInputFullscreen} onClose={() => sendRecovery.clear(tab.id, notice)}
                   onAction={"pending" in notice ? () => {
@@ -16446,7 +16547,7 @@ export default function CodexFlowManagerUI() {
                 revision = version;
                 return screenForCommand();
               };
-              pendingCommandSendByTabRef.current.add(id);
+              pendingCommandSendByTabRef.current.set(id, null);
               try {
                 const warning = from === "plan" && provider === "grok" ? "planGrokWarning"
                   : from === "plan" && provider === "claude" ? "planExitWarning"

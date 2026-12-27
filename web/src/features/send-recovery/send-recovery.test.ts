@@ -1,6 +1,11 @@
 // @vitest-environment jsdom
 import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
+import { createInstance } from "i18next";
+import ICU from "i18next-icu";
+import { I18nextProvider } from "react-i18next";
+import terminal from "@/locales/zh/terminal.json";
+import { SendNotice } from "./notice";
 import { afterEach, expect, it, vi } from "vitest";
 import type TerminalManager from "@/lib/TerminalManager";
 import { activeSelection } from "@/lib/providers/model-terminal";
@@ -15,6 +20,31 @@ afterEach(() => {
   vi.unstubAllGlobals();
   localStorage.clear();
   expire();
+});
+
+it("回复提示共用发送结果栏，普通和全屏都能看原文，收起不会触发查看", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const i18n = createInstance();
+  await i18n.use(ICU).init({ lng: "zh", resources: { zh: { terminal } } });
+  const box = document.createElement("div"), root = createRoot(box);
+  try {
+    for (const [kind, fullscreen, title, detail] of [
+      ["replyWaiting", false, "「示例」的回复到了", "终端里有没发出的文字，发出或清空后自动送达。"],
+      ["replyPartial", true, "「示例」的回复可能没发全", "请看一下终端，不会自动重发。"],
+    ] as const) {
+      const onAction = vi.fn(), onClose = vi.fn();
+      await act(() => root.render(createElement(I18nextProvider, { i18n }, createElement(SendNotice, { kind, name: "示例", fullscreen, onAction, onClose }))));
+      expect(box.querySelector('[role="status"]')?.getAttribute("data-fullscreen")).toBe(String(fullscreen));
+      expect(box.querySelector("strong")?.textContent).toBe(title);
+      expect(box.querySelector(".cf-recovery-notice-copy")?.textContent).toBe(title + detail);
+      const [view, close] = box.querySelectorAll("button");
+      expect(view.textContent).toBe("看原文");
+      view.click();
+      close.click();
+      expect(onAction).toHaveBeenCalledOnce();
+      expect(onClose).toHaveBeenCalledOnce();
+    }
+  } finally { await act(() => root.unmount()); }
 });
 
 it("仅拦截仍在等待选择的画面，保留排队、输入自定义回答和引用菜单说明的能力", () => {

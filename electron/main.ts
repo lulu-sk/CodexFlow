@@ -2702,6 +2702,15 @@ function extractProtocolUrl(argv: string[] | readonly string[] | undefined | nul
   return null;
 }
 
+/** 跨窗口查看原文与通知点击共用已有的标签定位。 */
+ipcMain.on("notifications.focusTab", (event, tab) => {
+  if (!isAppWindowRequest(event) || typeof tab !== "string" || !tab || tab.length > 512) return;
+  const win = terminalWindow(tab);
+  if (!win) return;
+  activateWindowPreservingState(win);
+  safeWindowSend(win, "notifications:focus-tab", { tabId: tab });
+});
+
 function focusTabFromProtocol(rawUrl?: string | null) {
   if (!rawUrl) return;
   try {
