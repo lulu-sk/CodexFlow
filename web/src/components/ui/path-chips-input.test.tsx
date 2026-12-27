@@ -296,6 +296,118 @@ async function dispatchContextMenu(target: HTMLElement): Promise<{ allowed: bool
 }
 
 describe("输入框简洁菜单", () => {
+  it("附加应用按进程号定位，拾取清除筛选但只在确认后写入草稿，取消丢弃迟到结果", async () => {
+    const send = vi.fn(), cancelInputWindowPick = vi.fn();
+    const item = { title: "", handle: "", className: "", pid: 234, app: "worker.exe", path: "" };
+    const items = Array.from({ length: 200 }, (_, i) => ({ ...item, app: "demo.exe", pid: 1000 + i }));
+    items.push(item, { ...item, pid: 42, handle: "234", app: "untitled.exe" });
+    const inputWindows = vi.fn().mockResolvedValue({ ok: true, items });
+    const picked = { ...item, title: "选中的窗口", handle: "55" };
+    let finish!: () => void;
+    const pickInputWindow = vi.fn(() => new Promise(resolve => { finish = () => resolve({ ok: true, item: picked }); }));
+    vi.stubGlobal("host", { utils: { inputWindows, pickInputWindow, cancelInputWindowPick } });
+    const mounted = createMountedRoot();
+    /** 模拟用户原有草稿。 */
+    function Editor() {
+      const [draft, setDraft] = useState("原文");
+      return <PathChipsInput multiline providerId="codex" onSessionCommand={send} draft={draft} onDraftChange={setDraft}
+        chips={[]} onChipsChange={vi.fn()} />;
+    }
+    try {
+      await act(async () => mounted.root.render(<Editor />));
+      const editor = getEditor(mounted.host);
+      editor.setSelectionRange(2, 2);
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      const apps = document.querySelector<HTMLButtonElement>('button[title="windows"]')!;
+      expect(inputWindows).not.toHaveBeenCalled();
+      await act(async () => { apps.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, button: 0 })); });
+      expect(inputWindows).toHaveBeenCalledTimes(1);
+      await clickElement(apps);
+      await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+      const search = document.querySelector<HTMLInputElement>('[role="dialog"] input')!;
+      const picker = document.querySelector<HTMLButtonElement>('button[aria-label="pickWindow"]')!;
+      picker.setPointerCapture = vi.fn();
+      /** 按下并越过阈值，多次移动也只启动一次。 */
+      const drag = () => act(async () => {
+        for (const x of [0, 1, 6, 20]) picker.dispatchEvent(new MouseEvent(x ? "pointermove" : "pointerdown", { bubbles: true, buttons: 1, clientX: x }));
+      });
+      expect(document.querySelectorAll('[role="option"]').length).toBeLessThan(30);
+      expect(document.querySelector('[aria-selected="true"]')?.textContent).toContain("untitled.exe");
+      await dispatchInput(search, "234", "insertText");
+      expect(document.querySelector('[aria-selected="true"]')?.getAttribute("title")).toBe("processInfo");
+      await drag();
+      expect(pickInputWindow).toHaveBeenCalledTimes(1);
+      expect(picker.getAttribute("aria-busy")).toBe("true");
+      expect(document.querySelector<HTMLButtonElement>("footer button")?.disabled).toBe(true);
+      await dispatchKeyDown(search, { key: "Escape" });
+      await act(async () => finish());
+      expect(cancelInputWindowPick).toHaveBeenCalledTimes(1);
+      expect(search.value).toBe("234");
+      await drag();
+      await act(async () => finish());
+      expect(search.value).toBe("");
+      const selected = document.querySelector('[role="option"][aria-selected="true"]');
+      expect(selected?.textContent).toContain(picked.title);
+      expect(selected?.getAttribute("aria-setsize")).toBe(String(items.length));
+      expect(document.querySelector("footer")?.textContent).toContain("pickedWindow");
+      await act(async () => { selected?.nextElementSibling?.dispatchEvent(new MouseEvent("pointermove", { bubbles: true })); });
+      expect(selected?.getAttribute("aria-selected")).toBe("true");
+      expect(editor.value).toBe("原文");
+      await dispatchKeyDown(search, { key: "Enter" });
+      expect(editor.value).toBe("原文windowInfo\n");
+      expect(inputWindows).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+    } finally { mounted.unmount(); vi.unstubAllGlobals(); }
+  });
+
+  it("应用列表还在读取时可以先拾取，按钮只附加到草稿，重新打开时刷新列表", async () => {
+    const send = vi.fn();
+    const item = { title: "窗口", handle: "73", className: "Demo", pid: 12, app: "demo.exe", path: "" };
+    let finish!: () => void;
+    const inputWindows = vi.fn(() => new Promise(resolve => { finish = () => resolve({ ok: true, items: [item] }); }));
+    const pickInputWindow = vi.fn().mockResolvedValue({ ok: true, item });
+    vi.stubGlobal("host", { utils: { inputWindows, pickInputWindow } });
+    const mounted = createMountedRoot();
+    /** 保留输入框的实际草稿更新路径。 */
+    function Editor() {
+      const [draft, setDraft] = useState("");
+      return <PathChipsInput multiline providerId="codex" onSessionCommand={send} draft={draft} onDraftChange={setDraft}
+        chips={[]} onChipsChange={vi.fn()} />;
+    }
+    try {
+      await act(async () => mounted.root.render(<Editor />));
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      await clickElement(document.querySelector('button[title="windows"]')!);
+      const picker = document.querySelector<HTMLButtonElement>('button[aria-label="pickWindow"]')!;
+      const attach = document.querySelector<HTMLButtonElement>("footer button")!;
+      expect(document.body.textContent).toContain("loadingWindows");
+      expect(attach.disabled).toBe(true);
+      picker.setPointerCapture = vi.fn();
+      await act(async () => {
+        picker.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, buttons: 1 }));
+        picker.dispatchEvent(new MouseEvent("pointerup", { bubbles: true }));
+      });
+      expect(document.body.textContent).toContain("pickHint");
+      expect(pickInputWindow).not.toHaveBeenCalled();
+      await act(async () => {
+        picker.dispatchEvent(new MouseEvent("pointerdown", { bubbles: true, buttons: 1 }));
+        picker.dispatchEvent(new MouseEvent("pointermove", { bubbles: true, buttons: 1, clientX: 10 }));
+      });
+      expect(attach.disabled).toBe(false);
+      expect(attach.textContent).toContain("attachWindow");
+      await clickElement(attach);
+      expect(getEditor(mounted.host).value).toBe("windowInfo\n");
+      expect(send).not.toHaveBeenCalled();
+      await act(async () => finish());
+      expect(document.querySelector('[role="dialog"]')).toBeNull();
+      await clickElement(document.querySelector('button[aria-label="add"]')!);
+      await clickElement(document.querySelector('button[title="windows"]')!);
+      expect(inputWindows).toHaveBeenCalledTimes(2);
+      await act(async () => finish());
+      expect(document.querySelector("footer")?.textContent).not.toContain("pickedWindow");
+    } finally { mounted.unmount(); vi.unstubAllGlobals(); }
+  });
+
   it("Claude 行内补全等候候选，不误发，支持撤销和从加号替换选区", async () => {
     vi.useFakeTimers();
     const send = vi.fn(), submit = vi.fn(), onChipsChange = vi.fn();

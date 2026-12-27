@@ -1266,6 +1266,8 @@ export interface NotificationsAPI {
 
 export interface UtilsAPI {
   inputWindows(): Promise<{ ok: boolean; items?: import("../../../electron/inputTools").InputWindow[] }>;
+  pickInputWindow(): Promise<{ ok: boolean; item?: import("../../../electron/inputTools").InputWindow }>;
+  cancelInputWindowPick(): void;
   inputSkills(args: Parameters<typeof import("../../../electron/inputTools").listInputSkills>[0]): Promise<{ ok: boolean; items?: import("../../../electron/inputTools").InputSkill[] }>;
   /** 探测当前 Gemini CLI 版本对应的外部编辑器快捷键策略。 */
   resolveGeminiExternalEditorShortcut(args: {

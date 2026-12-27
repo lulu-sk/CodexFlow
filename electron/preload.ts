@@ -1016,6 +1016,8 @@ contextBridge.exposeInMainWorld('host', {
   }
   , utils: {
     inputWindows: () => ipcRenderer.invoke("utils.inputWindows"),
+    pickInputWindow: () => ipcRenderer.invoke("utils.pickInputWindow"),
+    cancelInputWindowPick: () => ipcRenderer.send("utils.cancelInputWindowPick"),
     inputSkills: (args: unknown) => ipcRenderer.invoke("utils.inputSkills", args),
     /** 只解析用户拖入或粘贴的本地文件，内存文件返回空串。 */
     getPathForFile: (file: File): string => webUtils.getPathForFile(file),

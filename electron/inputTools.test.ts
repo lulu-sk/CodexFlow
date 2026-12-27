@@ -3,8 +3,20 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { mkdir, mkdtemp, rm, symlink, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { inputSkill, listInputSkills } from "./inputTools";
+import { inputSkill, listInputSkills, parseInputWindows } from "./inputTools";
 import * as wsl from "./wsl";
+
+it("应用列表保留同进程的多个窗口、换行标题和无窗口进程，拒绝截断记录", () => {
+  const data = ["示例\n窗口", "100", "Test", "31", "demo.exe", "", "", "101", "Test", "31", "demo.exe", "",
+    "", "", "", "32", "worker.exe", "", ""].join("\0");
+  expect(parseInputWindows(data)).toMatchObject([
+    { title: "示例\n窗口", handle: "100", pid: 31 }, { title: "", handle: "101", pid: 31 },
+    { title: "", handle: "", pid: 32, app: "worker.exe", path: "" },
+  ]);
+  expect(parseInputWindows("")).toEqual([]);
+  expect(() => parseInputWindows(data.slice(0, -1))).toThrow();
+  expect(() => parseInputWindows(data.replace("31", "NaN"))).toThrow();
+});
 
 it("技能只解析头部，尊重引擎的手动调用限制", () => {
   const header = "\uFEFF---\r\nname: review\r\ndescription: '检查修改'\r\ndisable-slash-command: true\r\n---\r\nuser-invocable: false";

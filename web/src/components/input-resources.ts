@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { AppWindow, BookOpen, FileText, Folder, GitBranch, History, Layers, type LucideIcon } from "lucide-react";
+import { AppWindow, BookOpen, Cpu, FileText, Folder, GitBranch, History, Layers, type LucideIcon } from "lucide-react";
 import { joinWinAbs } from "@/lib/wsl";
 import { searchAtItems } from "@/lib/atSearch";
 import type { PathReference } from "@/lib/renderer-draft-recovery";
@@ -7,14 +7,27 @@ import type { HistorySummary } from "@/types/host";
 import { isBuiltInAgentProviderId } from "@/lib/providers/ids";
 import i18n from "@/i18n/setup";
 import { inputScorer } from "../../../electron/inputSearch";
+import type { InputWindow } from "../../../electron/inputTools";
 
 export type InputPage = "add" | "ref" | "skills" | "actions" | "files" | "rules" | "history" | "projects" | "excerpt" | "windows";
 export type InputPath = { path: string; directory?: boolean; rule?: boolean; reference?: PathReference };
 export type InputRow = {
   name: string; icon: LucideIcon; hint?: string; description?: string; disabled?: string;
-  to?: InputPage; pick?: "files" | "folder"; resource?: InputPath; session?: HistorySummary;
+  to?: InputPage; pick?: "files" | "folder"; resource?: InputPath; session?: HistorySummary; application?: InputWindow;
   text?: string; skill?: string; skillPath?: string; command?: string; shortDescription?: string; searchText?: string; alias?: string;
 };
+
+/** 无标题窗口用应用名兜底，只有进程的条目不虚构窗口信息。 */
+export function applicationRow(item: InputWindow): InputRow {
+  return { name: item.title || item.app, icon: item.handle ? AppWindow : Cpu, hint: item.title ? item.app : undefined,
+    application: item, searchText: [item.title, item.app, item.pid, item.handle, item.className, item.path].join(" ").toLowerCase() };
+}
+
+/** 只为可见行和实际插入的应用生成完整说明。 */
+export function applicationInfo(item: InputWindow) {
+  const t = i18n.getFixedT(null, "terminal", "inputTools");
+  return t(item.handle ? "windowInfo" : "processInfo", { ...item, pid: String(item.pid), path: item.path || t("unknown") });
+}
 
 /** Codex 未提供显示名时，把调用名分词展示，保留插件前缀和常见缩写。 */
 function codexTitle(name: string) {
@@ -29,10 +42,12 @@ export function rankInputRows(rows: InputRow[], query: string) {
   const score = inputScorer(query);
   const needle = query.trim().toLowerCase();
   return rows.map(row => {
+    if (row.application && String(row.application.pid) === needle) return { row, value: Number.MAX_SAFE_INTEGER };
     const name = row.command?.slice(1) || row.skill?.slice(1) || row.hint;
     const value = Math.max(score(row.name), score(name), score(row.alias), score(row.resource?.path));
     return { row, value: value || ((row.searchText ?? row.description?.toLowerCase())?.includes(needle) ? 0.5 : 0) };
   }).filter(item => item.value > 0).sort((a, b) => b.value - a.value ||
+    Number(!!b.row.application?.handle) - Number(!!a.row.application?.handle) ||
     (a.row.name < b.row.name ? -1 : a.row.name > b.row.name ? 1 : 0)).map(item => item.row);
 }
 
@@ -44,11 +59,9 @@ export async function inputResources(page: InputPage, query: string, provider: s
   if (page === "windows") {
     const result = await utils.inputWindows();
     if (!result.ok) throw Error();
-    const unknown = t("unknown");
-    return (result.items || []).map(item => {
-      const description = t("windowInfo", { ...item, pid: String(item.pid), path: item.path || unknown });
-      return { name: item.title, icon: AppWindow, hint: item.app, description, searchText: description.toLowerCase(), text: description + "\n" };
-    });
+    // 有标题的窗口保持桌面前后顺序，无窗口进程按应用名排列。
+    return (result.items || []).sort((a, b) => Number(!!b.handle) - Number(!!a.handle) ||
+      Number(!!b.title) - Number(!!a.title) || (a.handle ? 0 : a.app.localeCompare(b.app))).map(applicationRow);
   }
   if (page === "skills" || page === "actions") {
     if (!isBuiltInAgentProviderId(provider)) return [];
