@@ -1,0 +1,21 @@
+{
+  "codex": {
+    "windows": "0.180.0",
+    "wsl": "0.177.3"
+  },
+  "grok": {
+    "windows": "1.0.116",
+    "wsl": "1.0.116"
+  },
+  "claude": {
+    "windows": "2.1.358",
+    "wsl": "2.1.284"
+  },
+  "gemini": {
+    "windows": "0.74.1",
+    "wsl": "0.73.0"
+  },
+  "antigravity": {
+    "windows": "1.6.4"
+  }
+}
