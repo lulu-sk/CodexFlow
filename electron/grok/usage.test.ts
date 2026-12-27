@@ -7,12 +7,19 @@ const wslMocks = vi.hoisted(() => ({
   execInWslAsync: vi.fn(),
 }));
 const windowsMocks = vi.hoisted(() => ({ refreshWindowsEnvironment: vi.fn() }));
+const cli = vi.hoisted(() => vi.fn());
+const probe = vi.hoisted(() => vi.fn());
 
 vi.mock("../wsl", () => wslMocks);
 vi.mock("../windowsPathEnvironment", () => windowsMocks);
+vi.mock("./cli", () => ({ runGrokCli: cli, probeGrokLogin: probe }));
 
+import * as authFiles from "../providers/authFile";
+import { wslEnvProbe } from "../providers/usageAuth";
+import { buildWslLoginProbe } from "../providers/wslLogin";
 import { __grokUsageTest, getGrokUsageSnapshotAsync } from "./usage";
 
+const native = { terminal: "pwsh" } as const;
 let tempRoot = "";
 let fetchMock: ReturnType<typeof vi.fn>;
 
@@ -21,12 +28,18 @@ beforeEach(async () => {
   vi.stubEnv("GROK_AUTH_PATH", "");
   vi.stubEnv("GROK_HOME", tempRoot);
   vi.stubEnv("XAI_API_KEY", "");
+  vi.stubEnv("GROK_API_KEY", "");
+  vi.stubEnv("CURSOR_API_KEY", "");
   vi.stubEnv("GROK_CLI_CHAT_PROXY_BASE_URL", "");
+  cli.mockReset().mockResolvedValue(null);
+  probe.mockReset().mockResolvedValue("legacy");
   wslMocks.execInWslAsync.mockReset();
   windowsMocks.refreshWindowsEnvironment.mockReset().mockImplementation(async () => ({
     GROK_HOME: process.env.GROK_HOME,
     GROK_AUTH_PATH: process.env.GROK_AUTH_PATH,
     XAI_API_KEY: process.env.XAI_API_KEY,
+    GROK_API_KEY: process.env.GROK_API_KEY,
+    CURSOR_API_KEY: process.env.CURSOR_API_KEY,
     GROK_CLI_CHAT_PROXY_BASE_URL: process.env.GROK_CLI_CHAT_PROXY_BASE_URL,
   }));
   fetchMock = vi.fn();
@@ -67,10 +80,19 @@ async function writeAuthFixture(
  * 让模拟 billing 接口返回指定 JSON 数据。
  */
 function mockBillingResponse(data: unknown, status = 200): void {
-  fetchMock.mockResolvedValue(new Response(JSON.stringify(data), {
+  fetchMock.mockImplementation(async () => new Response(JSON.stringify(data), {
     status,
     headers: { "Content-Type": "application/json" },
   }));
+}
+
+/** 在临时目录写新版登录，按需保留旧版凭据来验证两者的优先级。 */
+async function writeServiceFixture(legacy = false) {
+  const file = path.join(tempRoot, "auth.json");
+  if (legacy) await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+  const store = legacy ? JSON.parse(await fs.promises.readFile(file, "utf8")) : {};
+  store["cursor::session"] = { key: "service-token", auth_mode: "oidc", oidc_issuer: "https://cursor.com" };
+  await fs.promises.writeFile(file, JSON.stringify(store), "utf8");
 }
 
 /**
@@ -89,6 +111,17 @@ async function writeBillingLogFixture(home: string, ctx: unknown): Promise<void>
 }
 
 describe("getGrokUsageSnapshotAsync", () => {
+  it.each([["signedOut", "AUTH_REQUIRED"], ["unknown", "AUTH_UNKNOWN"]])("新版只有旧登录且核对结果为 %s 时不查计费、续期或使用旧缓存", async (status, code) => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    mockBillingResponse({ creditUsagePercent: 30 });
+    await getGrokUsageSnapshotAsync(native);
+    fetchMock.mockClear();
+    probe.mockResolvedValue(status);
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_" + code);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
+  });
+
   it("使用 Grok 官方支持的自定义认证文件", async () => {
     const authHome = path.join(tempRoot, "custom-auth");
     await writeAuthFixture(authHome, "oidc");
@@ -101,17 +134,191 @@ describe("getGrokUsageSnapshotAsync", () => {
     await writeAuthFixture(tempRoot, "oidc");
     await writeBillingLogFixture(tempRoot, { config: { creditUsagePercent: 10 } });
     mockBillingResponse({}, 401);
-    await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" })).rejects.toThrow("GROK_USAGE_AUTH_EXPIRED");
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_AUTH_EXPIRED");
+    expect(cli).not.toHaveBeenCalled();
   });
 
-  it("认证失效后清除本进程此前确认成功的额度缓存", async () => {
+  it.each(["401", "临近过期"])("%s 时由官方工具续期，重新读取同一账号的新令牌后查询", async reason => {
+    const expires_at = new Date(Date.now() + (reason === "401" ? 60 : 1) * 60_000).toISOString();
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh", expires_at });
+    cli.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { key: "fresh-token", refresh_token: "next-refresh" });
+      return "";
+    });
+    if (reason === "401") fetchMock.mockResolvedValueOnce(new Response("", { status: 401 }));
+    mockBillingResponse({ config: { creditUsagePercent: 12 } });
+    expect((await getGrokUsageSnapshotAsync(native)).quota.usedPercent).toBe(12);
+    expect(cli.mock.calls).toEqual([[native, "refresh", tempRoot, path.join(tempRoot, "auth.json"), expect.any(Function)]]);
+    expect(fetchMock.mock.calls.map(([, request]) => request.headers.Authorization)).toEqual(
+      reason === "401" ? ["Bearer test-token", "Bearer fresh-token"] : ["Bearer fresh-token"]);
+  });
+
+  it("并发刷新只查询一次，续期未更新令牌时冷却五分钟", async () => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    const auth = path.join(tempRoot, "auth.json");
+    const bytes = await fs.promises.readFile(auth);
+    // 让两个调用在同一轮拿到登录，排除磁盘读取速度对并发顺序的影响。
+    vi.spyOn(authFiles, "readOptionalAuthFile").mockImplementation(async file => file === auth ? bytes : null);
+    mockBillingResponse({}, 401);
+    /** 当前令牌仍未更新，不能误报已登录或复用缓存。 */
+    const query = () => expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_REFRESH_FAILED");
+    await Promise.all([query(), query()]);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    await query();
+    expect(cli).toHaveBeenCalledTimes(1);
+    const later = Date.now() + 5 * 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    await query();
+    expect(cli).toHaveBeenCalledTimes(2);
+  });
+
+  it("续期期间改为另一个用户时不再重试，不能把新账号的额度归给原账号", async () => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    mockBillingResponse({}, 401);
+    cli.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { key: "other-token", user_id: "other-user" });
+      return "";
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_ACCOUNT_CHANGED");
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["test-user", "other-user"])("旧版计费请求返回前登录令牌变化，丢弃迟到的额度（%s）", async user_id => {
     await writeAuthFixture(tempRoot, "oidc");
+    fetchMock.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { user_id, key: "other-token" });
+      return new Response(JSON.stringify({ config: { creditUsagePercent: 50 } }));
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_ACCOUNT_CHANGED");
+    expect(cli).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("等待计费结果时改用密钥，不能返回订阅额度或旧缓存（实时成功 %s）", async success => {
+    await writeAuthFixture(tempRoot, "oidc");
+    mockBillingResponse({ config: { creditUsagePercent: 10 } });
+    await getGrokUsageSnapshotAsync(native);
+    fetchMock.mockImplementationOnce(async () => {
+      await fs.promises.writeFile(path.join(tempRoot, "config.toml"), 'api_key = "fixture"');
+      if (!success) throw new Error("offline");
+      return new Response(JSON.stringify({ creditUsagePercent: 25 }));
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+  });
+
+  it.each([
+    ["home", "ACCOUNT_CHANGED"], ["file", "ACCOUNT_CHANGED"], ["scope", "ACCOUNT_CHANGED"],
+    ["team", "TEAM_UNSUPPORTED"], ["key", "API_KEY_UNSUPPORTED"], ["mixed", "AUTH_UNKNOWN"],
+    ["runtime", "ACCOUNT_CHANGED"], ["root-key", "API_KEY_UNSUPPORTED"], ["GROK_API_KEY", "API_KEY_UNSUPPORTED"],
+  ].flatMap(([change, reason]) => [true, false].map(success => ({ change, reason, success }))))(
+    "同一用户和令牌的 $change 变化时丢弃原额度（实时成功 $success）", async ({ change, reason, success }) => {
+      await writeAuthFixture(tempRoot, "oidc");
+      mockBillingResponse({ creditUsagePercent: 10 });
+      await getGrokUsageSnapshotAsync(native);
+      const auth = path.join(tempRoot, "auth.json");
+      const other = path.join(tempRoot, "other");
+      let current = true;
+      fetchMock.mockImplementationOnce(async () => {
+        if (change === "runtime") current = false;
+        else if (change === "GROK_API_KEY") vi.stubEnv(change, "fixture");
+        else if (change === "home" || change === "file") {
+          await writeAuthFixture(other, "oidc");
+          if (change === "home") vi.stubEnv("GROK_HOME", other);
+          vi.stubEnv("GROK_AUTH_PATH", change === "home" ? auth : path.join(other, "auth.json"));
+        } else if (change === "team") await writeAuthFixture(tempRoot, "oidc", { team_id: success ? 123 : "test-team" });
+        else {
+          const original = JSON.parse(await fs.promises.readFile(auth, "utf8"));
+          const next = change === "scope" ? {} : original;
+          if (change === "key") next["xai::api_key"] = { key: "fixture" };
+          else if (change === "root-key") next.api_key = "fixture";
+          else next["https://auth.x.ai::other"] = original["https://auth.x.ai::test-client"];
+          await fs.promises.writeFile(auth, JSON.stringify(next));
+        }
+        if (success) return new Response(JSON.stringify({ creditUsagePercent: 20 }));
+        throw new Error("offline");
+      });
+      await expect(getGrokUsageSnapshotAsync(native, undefined, async () => current)).rejects.toThrow("GROK_USAGE_" + reason);
+    });
+
+  it("两个窗口合并查询时，后返回的窗口也核对最新授权", async () => {
+    await writeAuthFixture(tempRoot, "oidc");
+    const auth = path.join(tempRoot, "auth.json");
+    const bytes = await fs.promises.readFile(auth);
+    let reads = 0;
+    vi.spyOn(authFiles, "readOptionalAuthFile").mockImplementation(async file => {
+      if (file !== auth) return null;
+      // 两次发起、帮助探测及首个窗口复核后，授权切换成密钥。
+      return ++reads <= 4 ? bytes : Buffer.from('{"xai::api_key":{"key":"fixture"}}');
+    });
+    mockBillingResponse({ creditUsagePercent: 15 });
+    const first = getGrokUsageSnapshotAsync(native);
+    const second = getGrokUsageSnapshotAsync(native);
+    await expect(first).resolves.toMatchObject({ quota: { usedPercent: 15 } });
+    await expect(second).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(fetchMock).toHaveBeenCalledOnce();
+  });
+
+  it("旧请求迟到的权限错误不会清除新账号的有效缓存", async () => {
+    await writeAuthFixture(tempRoot, "oidc");
+    mockBillingResponse({ creditUsagePercent: 23 });
+    fetchMock.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { user_id: "next", key: "next-token" });
+      await getGrokUsageSnapshotAsync(native);
+      return new Response("", { status: 403 });
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_FORBIDDEN");
+    fetchMock.mockRejectedValue(new Error("offline"));
+    expect(await getGrokUsageSnapshotAsync(native)).toMatchObject({ source: "billing-cache", quota: { usedPercent: 23 } });
+  });
+
+  it("复核环境期间缓存被另一个窗口清除时，不返回已失效的旧额度", async () => {
+    await writeAuthFixture(tempRoot, "oidc");
+    mockBillingResponse({ creditUsagePercent: 22 });
+    await getGrokUsageSnapshotAsync(native);
+    let checkingCache = false;
+    fetchMock.mockImplementationOnce(async () => {
+      checkingCache = true;
+      throw new Error("offline");
+    });
+    await expect(getGrokUsageSnapshotAsync(native, undefined, async () => {
+      if (checkingCache) {
+        vi.stubEnv("CURSOR_API_KEY", "fixture");
+        await getGrokUsageSnapshotAsync(native).catch(() => {});
+        vi.stubEnv("CURSOR_API_KEY", "");
+      }
+      return true;
+    })).rejects.toThrow("offline");
+  });
+
+  it("官方工具续期时切换发行版，不更新备份或重试计费", async () => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    let current = true;
+    const onRenew = vi.fn();
+    mockBillingResponse({}, 401);
+    cli.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { key: "fresh" });
+      current = false;
+    });
+    await expect(getGrokUsageSnapshotAsync(native, onRenew, async () => current)).rejects.toThrow("GROK_USAGE_ACCOUNT_CHANGED");
+    expect(onRenew).not.toHaveBeenCalled();
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it("403 无权限时不续期并清除此前确认成功的额度缓存", async () => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
     mockBillingResponse({ config: { creditUsagePercent: 10 } });
     await getGrokUsageSnapshotAsync({ terminal: "pwsh" });
     mockBillingResponse({}, 403);
-    await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" })).rejects.toThrow("GROK_USAGE_AUTH_EXPIRED");
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_FORBIDDEN");
+    expect(cli).not.toHaveBeenCalled();
     fetchMock.mockRejectedValue(new Error("offline"));
     await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" })).rejects.toThrow("offline");
+  });
+
+  it.each([["{invalid", "RESPONSE_INVALID"], ["{}", "NOT_AVAILABLE"]])("旧版计费响应不可用时不触发续期 %s", async (body, error) => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    fetchMock.mockResolvedValueOnce(new Response(body));
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_" + error);
+    expect(cli).not.toHaveBeenCalled();
   });
 
   it("通过官方 OAuth 接口读取新版账号额度", async () => {
@@ -241,7 +448,7 @@ describe("getGrokUsageSnapshotAsync", () => {
     await fs.promises.writeFile(path.join(tempRoot, "config.toml"), '[models]\ndefault = "relay"\n[model.relay]\nenv_key = "RELAY_KEY"\n', "utf8");
     wslMocks.execInWslAsync.mockResolvedValueOnce(`HOME_PATH=${tempRoot}\nAUTH_PATH=${path.join(tempRoot, "auth.json")}`).mockResolvedValueOnce("RELAY_KEY");
     await expect(getGrokUsageSnapshotAsync({ terminal: "wsl", distro: "TestDistro" })).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
-    expect(wslMocks.execInWslAsync).toHaveBeenLastCalledWith("TestDistro", "case \"${RELAY_KEY:-}\" in *[![:space:]]*) printf '%s\\n' 'RELAY_KEY' ;; esac", { timeoutMs: 5000 });
+    expect(wslMocks.execInWslAsync).toHaveBeenLastCalledWith("TestDistro", buildWslLoginProbe(wslEnvProbe("RELAY_KEY")), { timeoutMs: 5000 });
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -298,11 +505,116 @@ describe("getGrokUsageSnapshotAsync", () => {
     await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" })).rejects.toThrow("offline");
   });
 
-  it("无有效 OAuth 登录时返回登录提示错误", async () => {
-    await fs.promises.writeFile(path.join(tempRoot, "auth.json"), "{invalid", "utf8");
+  it.each(["{invalid", "[]", '{"cursor::session":{}}', '{"unknown::login":{"key":"fixture"}}'])("损坏或未知登录不能视作已退出 %s", async raw => {
+    await fs.promises.writeFile(path.join(tempRoot, "auth.json"), raw, "utf8");
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_AUTH_UNKNOWN");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
+  });
 
-    await expect(getGrokUsageSnapshotAsync({ terminal: "pwsh" }))
-      .rejects.toThrow("GROK_USAGE_AUTH_REQUIRED");
+  it.each([false, true])("新版登录只取官方工具的服务额度，不使用旧令牌或绑定邮箱（保留旧版登录 %s）", async legacy => {
+    await writeServiceFixture(legacy);
+    const resetsAt = "2026-06-01T12:00:00Z";
+    cli.mockResolvedValue(JSON.stringify({ status: "ok", plan: "Test", usedPercent: 25, period: "weekly", resetsAt, email: "other@example.test" }));
+    expect(await getGrokUsageSnapshotAsync(native)).toMatchObject({
+      source: "grok-cli", accountEmail: null, subscriptionTier: "Test",
+      quota: { usedPercent: 25, periodType: "WEEKLY", periodEndAt: Date.parse(resetsAt) },
+    });
+    expect(cli.mock.calls).toEqual([[native, "usage", tempRoot, path.join(tempRoot, "auth.json"), expect.any(Function)]]);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([null, "{invalid", '{"status":"error","usedPercent":0}', '{"status":"ok","usedPercent":"1"}', '{"status":"ok","usedPercent":-1}'])(
+    "新版命令不支持或结果不可信时不回退旧账号 %s", async output => {
+      await writeServiceFixture(true);
+      cli.mockResolvedValue(output);
+      await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_CLI_UNAVAILABLE");
+      expect(fetchMock).not.toHaveBeenCalled();
+    });
+
+  it.each(["file", "XAI_API_KEY", "GROK_API_KEY", "CURSOR_API_KEY"])("新版服务与密钥共存时保留密钥路径，不启动官方命令 %s", async source => {
+    await writeServiceFixture();
+    cli.mockResolvedValue('{"status":"ok","usedPercent":17}');
+    if (source === "file") {
+      const file = path.join(tempRoot, "auth.json");
+      const data = JSON.parse(await fs.promises.readFile(file, "utf8"));
+      await fs.promises.writeFile(file, JSON.stringify({ ...data, "xai::api_key": { key: "fixture" } }));
+    } else vi.stubEnv(source, "fixture");
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(cli).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each(["CURSOR", "GROK"])("WSL 已配 %s 密钥时不会使用残留的个人登录", async source => {
+    await writeAuthFixture(tempRoot, "oidc");
+    wslMocks.execInWslAsync.mockResolvedValue(["HOME_PATH=" + tempRoot, "AUTH_PATH=" + path.join(tempRoot, "auth.json"), source + "_KEY=yes"].join("\n"));
+    await expect(getGrokUsageSnapshotAsync({ terminal: "wsl" })).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(wslMocks.execInWslAsync.mock.calls[0][1]).toContain(source + "_API_KEY");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
+  });
+
+  it.each(["已有密钥", "计费被拒", "正在续期"])("旧版个人登录在%s时发现 GROK_API_KEY，不重试计费或同步登录", async phase => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    const onRenew = vi.fn();
+    if (phase === "已有密钥") vi.stubEnv("GROK_API_KEY", "fixture");
+    fetchMock.mockImplementationOnce(async () => {
+      if (phase === "计费被拒") vi.stubEnv("GROK_API_KEY", "fixture");
+      return new Response(null, { status: 401 });
+    });
+    cli.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc", { key: "rotated" });
+      vi.stubEnv("GROK_API_KEY", "fixture");
+    });
+    await expect(getGrokUsageSnapshotAsync(native, onRenew)).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(fetchMock).toHaveBeenCalledTimes(phase === "已有密钥" ? 0 : 1);
+    expect(cli).toHaveBeenCalledTimes(phase === "正在续期" ? 1 : 0);
+    expect(onRenew).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("服务命令期间新增 GROK_API_KEY，阻止启动或舍弃额度（启动前 %s）", async before => {
+    await writeServiceFixture();
+    const usage = vi.fn(() => '{"status":"ok","usedPercent":17}');
+    cli.mockImplementationOnce(async (_env, _action, _home, _file, checkCurrent) => {
+      if (before) vi.stubEnv("GROK_API_KEY", "fixture");
+      await checkCurrent();
+      const result = usage();
+      vi.stubEnv("GROK_API_KEY", "fixture");
+      return result;
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_API_KEY_UNSUPPORTED");
+    expect(usage).toHaveBeenCalledTimes(before ? 0 : 1);
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it("新版命令返回前登录已变化，丢弃本次服务读数", async () => {
+    await writeServiceFixture();
+    cli.mockImplementationOnce(async () => {
+      await writeAuthFixture(tempRoot, "oidc");
+      return '{"status":"ok","usedPercent":20}';
+    });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_ACCOUNT_CHANGED");
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['api_key = "fixture"\nauth_provider_command = "fixture-tool"', "API_KEY_UNSUPPORTED"],
+    ['auth_provider_command = "fixture-tool"', "AUTH_UNKNOWN"],
+    ['[auth.oidc]\nissuer = "https://example.test"', "AUTH_UNKNOWN"],
+  ])("密钥或外部登录存在时不动本地登录 %s", async (config, error) => {
+    await writeServiceFixture(true);
+    await fs.promises.writeFile(path.join(tempRoot, "config.toml"), config, "utf8");
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_" + error);
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
+  });
+
+  it("外部认证环境不能借用本地旧账号", async () => {
+    await writeAuthFixture(tempRoot, "oidc", { refresh_token: "fixture-refresh" });
+    windowsMocks.refreshWindowsEnvironment.mockResolvedValue({ GROK_HOME: tempRoot, CURSOR_AUTH_TOKEN: "fixture" });
+    await expect(getGrokUsageSnapshotAsync(native)).rejects.toThrow("GROK_USAGE_AUTH_UNKNOWN");
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(cli).not.toHaveBeenCalled();
   });
 });
 

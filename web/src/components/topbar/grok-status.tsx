@@ -80,6 +80,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
   const { t, i18n } = useTranslation(["common"]);
   const hover = useHoverCard();
   const lastRefreshAtRef = useRef(0);
+  const followsDefault = terminalMode === "wsl" && !distro?.trim();
   const envKey = terminalMode === "wsl" ? `wsl:${distro ?? ""}` : terminalMode ?? "default";
   const beginRequest = useLatestRequest(envKey);
   const [state, setUsageState] = useState<FetchState>({ loading: false, error: null, data: null });
@@ -93,7 +94,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
    */
   const reloadUsage = useCallback(async () => {
     const isCurrent = beginRequest();
-    setUsageState((previous) => ({ ...previous, loading: true, error: null }));
+    setUsageState((previous) => ({ ...previous, loading: true, error: null, data: followsDefault ? null : previous.data }));
     try {
       const result = await window.host.grok.getUsage();
       if (!isCurrent()) return;
@@ -106,7 +107,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
       if (!isCurrent()) return;
       setUsageState({ loading: false, error: String(reason ?? ""), data: null });
     }
-  }, [beginRequest]);
+  }, [beginRequest, followsDefault]);
 
   useEffect(() => {
     reloadUsage();
@@ -116,9 +117,10 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
     /**
      * 响应任务完成事件，并限制自动刷新频率。
      */
-    const onRefresh = () => {
+    const onRefresh = (event: Event) => {
       const now = Date.now();
-      if (now - lastRefreshAtRef.current < 60_000) return;
+      // 聚焦时系统默认发行版可能已变化，不能沿用上一个发行版的额度。
+      if (!(followsDefault && event.type === "focus") && now - lastRefreshAtRef.current < 60_000) return;
       lastRefreshAtRef.current = now;
       reloadUsage();
     };
@@ -128,7 +130,7 @@ export const GrokUsageHoverCard: React.FC<GrokUsageHoverCardProps> = ({
       window.removeEventListener(GROK_USAGE_REFRESH_EVENT, onRefresh as EventListener);
       window.removeEventListener("focus", onRefresh);
     };
-  }, [reloadUsage]);
+  }, [reloadUsage, followsDefault]);
 
   const usageState = { ...state, error: state.error === null ? null : formatGrokUsageErrorText(state.error, t) };
   const snapshot = usageState.data;

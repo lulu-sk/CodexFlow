@@ -9,6 +9,11 @@ export function isCodexAccountSignedIn(account: CodexAccountInfo | null | undefi
   return !!(account?.authMode || account?.email || account?.accountId || account?.userId);
 }
 
+/** 两次读取都给出来源时必须一致，兼容没有目录标识的旧宿主。 */
+export function codexRuntimeChanged(expected?: string, actual?: string): boolean {
+  return !!expected && !!actual && expected !== actual;
+}
+
 /** 按绝对时间计算剩余秒数，兼容旧版只有相对时间的快照。 */
 function getResetAfterSeconds(window: CodexRateLimitWindow): number | null {
   return typeof window.resetsAt === "number" && Number.isFinite(window.resetsAt)
@@ -194,12 +199,18 @@ function normalizeCodexError(raw: unknown): string {
 }
 
 /** 只保留备份操作的提示键，避免直接显示后台错误和本地路径。 */
-export function codexBackupErrorKey(raw: unknown, fallback: "loadFailed" | "switchFailed" | "deleteFailed"): string {
+export function codexBackupErrorKey(raw: unknown, fallback: "loadFailed" | "switchFailed" | "deleteFailed" | "preserveFailed"): string {
   const message = normalizeCodexError(raw);
   const prefix = "settings:codexAccount.switch.";
+  if (message === "CODEX_SWITCH_BUSY") return prefix + "switchBusy";
+  if (message === "CODEX_SWITCH_POLICY") return prefix + "policyDenied";
+  if (message === "CODEX_SWITCH_LOCK_UNAVAILABLE") return prefix + "lockUnavailable";
+  if (message === "CODEX_SWITCH_SUBSCRIPTION_REQUIRED") return prefix + "subscriptionRequired";
+  if (message === "CODEX_SWITCH_RESTORED") return prefix + "restored";
+  if (message === "CODEX_SWITCH_RECOVERY_REQUIRED") return prefix + "recoveryRequired";
   if (/运行环境已变更/.test(message)) return prefix + "environmentChanged";
   if (/备份账号|不可备份|不是可备份/.test(message)) return prefix + "invalidBackup";
-  if (/账号已变化/.test(message)) return prefix + "accountChanged";
+  if (message === "CODEX_SWITCH_ACCOUNT_CHANGED" || /账号已变化/.test(message)) return prefix + "accountChanged";
   if (/保存当前账号失败|无法确认.*认证文件/.test(message)) return prefix + "preserveFailed";
   if (/backup auth not found|invalid backup ?id/i.test(message)) return prefix + "missingBackup";
   if (/CODEX_HOME|认证文件路径|missing (target)?authJsonPath/i.test(message)) return prefix + "authPathFailed";

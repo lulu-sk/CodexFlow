@@ -6,6 +6,18 @@ afterEach(() => { vi.useRealTimers(); });
 const translate = ((key: string, fallback?: string) => fallback || key) as TFunction;
 
 describe("Codex 账号与重置时间展示", () => {
+  it.each([
+    ["CODEX_SWITCH_BUSY", "switchBusy"],
+    ["CODEX_SWITCH_POLICY", "policyDenied"],
+    ["CODEX_SWITCH_LOCK_UNAVAILABLE", "lockUnavailable"],
+    ["CODEX_SWITCH_SUBSCRIPTION_REQUIRED", "subscriptionRequired"],
+    ["CODEX_SWITCH_ACCOUNT_CHANGED", "accountChanged"],
+    ["CODEX_SWITCH_RESTORED", "restored"],
+    ["CODEX_SWITCH_RECOVERY_REQUIRED", "recoveryRequired"],
+  ])("切换错误 %s 只展示对应的提示", (error, key) => {
+    expect(codexBackupErrorKey(error, "switchFailed")).toBe(`settings:codexAccount.switch.${key}`);
+  });
+
   it("识别备份保护提示，未知错误按操作回退", () => {
     expect(codexBackupErrorKey(new Error("无法确认现有认证文件的账号，未覆盖当前凭据"), "switchFailed")).toBe("settings:codexAccount.switch.preserveFailed");
     expect(codexBackupErrorKey("backup auth not found", "switchFailed")).toBe("settings:codexAccount.switch.missingBackup");

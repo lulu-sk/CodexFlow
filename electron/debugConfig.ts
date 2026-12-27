@@ -5,6 +5,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { app } from "electron";
 import { perfLogger } from "./log";
+import { stripJsonComments } from "./jsonComments";
 
 // 统一调试配置：单文件 JSONC（支持注释），集中替代环境变量/localStorage/flag 文件
 
@@ -57,70 +58,6 @@ function getConfigPath(): string { return path.join(app.getPath("userData"), "de
  */
 function applyRuntimeFlagsFromDebugConfig(cfg: DebugConfig): void {
   try { perfLogger.setEnabled(!!cfg?.global?.diagLog); } catch {}
-}
-
-function stripJsonComments(input: string): string {
-  try {
-    const src = String(input || "");
-    let out = "";
-    let inString = false;
-    let quoteChar = "";
-    let escaped = false;
-    let i = 0;
-    while (i < src.length) {
-      const ch = src[i];
-      if (inString) {
-        out += ch;
-        if (escaped) {
-          escaped = false;
-        } else if (ch === "\\") {
-          escaped = true;
-        } else if (ch === quoteChar) {
-          inString = false;
-          quoteChar = "";
-        }
-        i += 1;
-        continue;
-      }
-
-      if (ch === '"' || ch === '\'') {
-        inString = true;
-        quoteChar = ch;
-        out += ch;
-        i += 1;
-        continue;
-      }
-
-      if (ch === '/' && i + 1 < src.length) {
-        const next = src[i + 1];
-        if (next === '/') {
-          // 跳过单行注释
-          i += 2;
-          while (i < src.length && src[i] !== '\n' && src[i] !== '\r') {
-            i += 1;
-          }
-          continue;
-        }
-        if (next === '*') {
-          // 跳过多行注释
-          i += 2;
-          while (i < src.length - 1 && !(src[i] === '*' && src[i + 1] === '/')) {
-            i += 1;
-          }
-          if (i < src.length - 1) {
-            i += 2; // 跳过结束 */
-          }
-          continue;
-        }
-      }
-
-      out += ch;
-      i += 1;
-    }
-    return out;
-  } catch {
-    return input;
-  }
 }
 
 export function getDefaultDebugConfig(): DebugConfig {

@@ -12,6 +12,7 @@ export function MessageDialogHost() {
   const id = useId();
   const cancel = useRef<HTMLButtonElement>(null);
   const [checked, setChecked] = React.useState<number[]>([]);
+  const [remaining, setRemaining] = React.useState(0);
   const open = !!request;
 
   useLayoutEffect(() => {
@@ -33,6 +34,15 @@ export function MessageDialogHost() {
       item.querySelector("div")?.scrollTo?.(0, 0);
     });
     cancel.current?.focus({ preventScroll: true });
+    // 排队等待的时间不计入确认倒计时。
+    let seconds = request?.confirmDelaySeconds ?? 0;
+    setRemaining(seconds);
+    if (!seconds) return;
+    const timer = window.setInterval(() => {
+      setRemaining(--seconds);
+      if (!seconds) window.clearInterval(timer);
+    }, 1000);
+    return () => window.clearInterval(timer);
   }, [request]);
 
   if (!request) return null;
@@ -46,7 +56,7 @@ export function MessageDialogHost() {
           event.stopPropagation();
           if (event.key !== "Tab") return;
           event.preventDefault();
-          const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input, button, summary, details[open] [tabindex='0']"));
+          const items = Array.from(event.currentTarget.querySelectorAll<HTMLElement>("input:not(:disabled), button:not(:disabled), summary, details[open] [tabindex='0']"));
           const index = items.indexOf(event.target as HTMLElement);
           items[(index + (event.shiftKey ? -1 : 1) + items.length) % items.length]?.focus();
         }}>
@@ -81,10 +91,12 @@ export function MessageDialogHost() {
             className="h-9 min-w-20" onClick={() => messageDialogs.finish(request, false)}>
             {confirmLabel ? t("cancel") : t("close")}
           </Button>
-          {request.alternative && <Button variant="outline" className="h-9 min-w-20" disabled={request.alternative.disabled}
+          {request.alternative && <Button variant="outline" className="h-9 min-w-20" disabled={request.alternative.disabled || remaining > 0}
             onClick={() => { request.alternative?.choose(); messageDialogs.finish(request, true, checked); }}>{request.alternative.label}</Button>}
           {confirmLabel && <Button variant={request.checks?.length ? "default" : "danger"} className="h-9 min-w-20 max-w-full truncate"
-            onClick={() => messageDialogs.finish(request, true, checked)}>{confirmLabel}</Button>}
+            disabled={remaining > 0} onClick={() => messageDialogs.finish(request, true, checked)}>
+            {remaining > 0 ? t("confirmCountdown", { label: confirmLabel, seconds: remaining }) : confirmLabel}
+          </Button>}
         </div>
       </DialogContent>
     </Dialog>

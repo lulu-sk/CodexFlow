@@ -23,10 +23,15 @@ beforeEach(() => {
 afterEach(() => { fs.rmSync(userDataDir, { recursive: true, force: true }); });
 
 describe("普通清缓存保护用户状态", () => {
-  it.each([true, false])("清缓存保留收藏、改名、布局、工作区配置及浏览器本地数据，保留设置=%s", async (preserveSettings) => {
+  it.each([true, false])("清缓存保留项目和浏览器数据，按选项保留设置及账号记录=%s", async (preserveSettings) => {
     const names = ["projects.json", "dir-tree.json", "worktree-meta.json", "build-run.json", "history.favorites.json", "history.custom-titles.json"];
     for (const name of [...names, "settings.json", "history.index.v1.json"])
       fs.writeFileSync(path.join(userDataDir, name), `fixture:${name}`, "utf8");
+    const accountDirs = ["codex-auth-backups", "subscription-accounts"];
+    for (const dir of accountDirs) {
+      fs.mkdirSync(path.join(userDataDir, dir));
+      fs.writeFileSync(path.join(userDataDir, dir, "fixture.json"), "{}", "utf8");
+    }
     fs.mkdirSync(path.join(userDataDir, "Local Storage"));
     fs.writeFileSync(path.join(userDataDir, "Local Storage", "fixture"), "隐藏与创建面板记录", "utf8");
     const image = path.join(userDataDir, "assets", "project", "draft.png");
@@ -46,6 +51,8 @@ describe("普通清缓存保护用户状态", () => {
     expect(fs.readFileSync(image, "utf8")).toBe("草稿图片");
     expect(fs.readFileSync(capture, "utf8")).toBe("截图历史");
     expect(fs.existsSync(path.join(userDataDir, "settings.json"))).toBe(preserveSettings);
+    for (const dir of accountDirs)
+      expect(fs.existsSync(path.join(userDataDir, dir, "fixture.json")), dir).toBe(preserveSettings);
     expect(fs.existsSync(path.join(userDataDir, "Cache"))).toBe(false);
     expect(fs.existsSync(path.join(userDataDir, "history.index.v1.json"))).toBe(false);
     expect(mocks.clearCache).toHaveBeenCalledOnce();

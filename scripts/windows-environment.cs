@@ -7,6 +7,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Runtime.InteropServices;
+using System.Security.Cryptography;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
 
@@ -72,7 +73,7 @@ internal static class WindowsEnvironment
         output.Append('}');
     }
 
-    /// <summary>只向调用方的管道返回系统和用户环境，不读取或写入个人配置文件。</summary>
+    /// <summary>按参数分派系统操作，默认只向调用方的管道返回环境。</summary>
     private static int Main(string[] args)
     {
         if (!Console.IsOutputRedirected) return 1;
@@ -88,6 +89,8 @@ internal static class WindowsEnvironment
                 return ReadDirectoryInUse(args[1]);
             if (args.Length == 2 && args[0] == "--directory-owners")
                 return ReadDirectoryOwners(args[1]);
+            if (args.Length == 3 && (args[0] == "--replace-codex-auth" || args[0] == "--replace-grok-auth" || args[0] == "--replace-auth") && Console.IsInputRedirected)
+                return ReplaceAuth(args[1], args[2], args[0]);
             if (args.Length != 0) return 1;
             var snapshot = new StringBuilder("{\"machine\":");
             AppendScope(snapshot, EnvironmentVariableTarget.Machine);
@@ -99,6 +102,53 @@ internal static class WindowsEnvironment
         catch (Exception)
         {
             return 1;
+        }
+    }
+
+    /// <summary>即使自定义 Grok 登录文件名，也要锁住同目录的 auth.json.lock。</summary>
+    private static int ReplaceAuth(string target, string temporary, string mode)
+    {
+        bool lockCodex = mode == "--replace-codex-auth";
+        Guid id;
+        if (!Path.IsPathRooted(target) || (temporary.Length > 0 && !Guid.TryParseExact(temporary, "D", out id))) return 1;
+        string file = lockCodex ? Path.Combine(target, "auth.json") : target;
+        if (!lockCodex && (file.Length < 4 || file[1] != ':' || file[2] != '\\' || file.IndexOf(':', 2) >= 0)) return 1;
+        string staged = temporary.Length == 0 ? null : file + ".tmp-" + temporary;
+        string previous = file + ".tmp-" + Guid.NewGuid();
+        using (var auth = lockCodex ? File.Open(Path.Combine(target, "auth.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite) : null)
+        using (var json = mode == "--replace-auth" ? null : File.Open(Path.Combine(Path.GetDirectoryName(file), "auth.json.lock"), FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.ReadWrite))
+        using (var sha = SHA256.Create())
+        {
+            try
+            {
+                if (auth != null) auth.Lock(0, 1);
+                if (json != null) json.Lock(0, 1);
+            }
+            catch (IOException) { return 10; }
+            Console.WriteLine("locked");
+            string request = Console.ReadLine();
+            if (String.IsNullOrEmpty(request)) return 0;
+            string[] hashes = request.Split(':');
+            Func<string, string> digest = path => Convert.ToBase64String(sha.ComputeHash(File.ReadAllBytes(path)));
+            if (hashes.Length != 2 || digest(file) != hashes[0] || (staged != null && digest(staged) != hashes[1])) return 11;
+            if (staged == null) File.Move(file, previous);
+            else File.Replace(staged, file, previous);
+            // 有的写入方不遵守文件锁，必须核对实际被替换的文件。
+            if (digest(previous) != hashes[0])
+            {
+                if (staged == null) File.Move(previous, file);
+                else
+                {
+                    if (digest(file) != hashes[1]) return 1;
+                    string displaced = file + ".tmp-" + Guid.NewGuid();
+                    File.Replace(previous, file, displaced);
+                    if (digest(displaced) != hashes[1]) return 1;
+                    File.Delete(displaced);
+                }
+                return 11;
+            }
+            File.Delete(previous);
+            return 0;
         }
     }
 

@@ -56,6 +56,7 @@
   "delete": "Delete",
   "discard": "Discard changes",
   "continue": "Continue",
+  "confirmCountdown": "{label} ({seconds}s)",
   "save": "Save",
   "saving": "Saving…",
   "open": "Open",

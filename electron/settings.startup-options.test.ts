@@ -10,6 +10,21 @@ import { getSettings, updateSettings } from "./settings";
 
 vi.mock("./wsl.js", () => ({ listDistrosAsync: async () => [] }));
 
+it("账号安装检测收到的五个引擎设置均有明确发行版，旧设置空值与空白使用应用默认值", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "settings-wsl-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    const ids = ["codex", "claude", "gemini", "antigravity", "grok"];
+    const env = { codex: { distro: "" }, claude: { distro: "   " }, grok: { distro: "TestLinux" } };
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ terminal: "wsl", distro: "", providers: { env } }), "utf8");
+    const saved = getSettings().providers!.env;
+    for (const id of ids) expect(saved[id]).toEqual({ terminal: "wsl", distro: id === "grok" ? "TestLinux" : "Ubuntu-24.04" });
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("录屏旧偏好随设置迁移，后续面板写入不受旧文件影响", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "record-preferences-"));
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);

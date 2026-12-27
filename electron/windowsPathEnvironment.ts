@@ -12,7 +12,7 @@ type WindowsEnvironmentSnapshot = {
 };
 
 let pendingEnvironment: Promise<WindowsEnvironmentSnapshot | null> | null = null;
-const windowsHelperPath = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
+export const windowsHelperPath = path.join(__dirname.replace(/([\\/]app\.asar)(?=[\\/])/i, "$1.unpacked"), "windows-environment.exe");
 
 /** 检查目录和子项是否存在删除共享冲突，助手不可用时交由 Git 处理。 */
 export async function isWindowsDirectoryInUseAsync(dir: string): Promise<boolean> {
@@ -121,11 +121,12 @@ function queryWindowsEnvironment(file: string, args: string[], timeout: number):
  * 保留父进程中已有的普通变量及空值，仅为缺失项补入用户或系统配置。
  * 补入时用户变量优先；PATH 仅追加缺失目录，显式空 PATH 保持不变。
  * 调用方应在此后应用会话覆盖；自动补齐属于终端宿主的兼容处理。
- * 查询失败沿用原环境，不修改主进程或注册表。
+ * 普通终端查询失败沿用原环境，涉及账号写入时不能猜测登录目录。
  */
-export async function refreshWindowsEnvironment(env: NodeJS.ProcessEnv): Promise<NodeJS.ProcessEnv> {
+export async function refreshWindowsEnvironment(env: NodeJS.ProcessEnv, required = false): Promise<NodeJS.ProcessEnv> {
   if (os.platform() !== "win32") return env;
   const snapshot = await readWindowsEnvironment();
+  if (!snapshot && required) throw new Error("无法确认 Windows 运行环境");
   if (!snapshot) return env;
   const next = { ...env };
   const names = new Map<string, string>();

@@ -4,7 +4,8 @@
 import os from "node:os";
 import path from "node:path";
 import fs from "node:fs/promises";
-import { execFile } from "node:child_process";
+import { readNativeUsageEnv } from "../providers/usageAuth";
+import { probeWslLogin } from "../providers/wslLogin";
 import { perfLogger } from "../log";
 import { resolveGeminiOAuthClientConfigAsync, resolveGeminiUsageUserAgentAsync } from "./oauthClient";
 
@@ -19,6 +20,7 @@ export type GeminiQuotaBucket = {
 export type GeminiQuotaSnapshot = {
   providerId: "gemini";
   collectedAt: number;
+  accountEmail?: string;
   projectId?: string | null;
   tierId?: string | null;
   buckets: GeminiQuotaBucket[];
@@ -142,102 +144,33 @@ async function refreshAccessTokenAsync(
   return { accessToken, expiryDateMs };
 }
 
-/**
- * 解析 Windows 侧 Gemini CLI 的主目录（默认为 `%USERPROFILE%\\.gemini`）。
- */
-function resolveGeminiHomeWindows(): string {
-  const base = String(process.env.GEMINI_HOME || "").trim();
-  return base || path.join(String(process.env.GEMINI_CLI_HOME || "").trim() || os.homedir(), ".gemini");
-}
-
-/**
- * 将 Windows 绝对路径转换为 WSL `/mnt/<drive>/...` 形式（仅用于提示文案）。
- */
-function tryConvertWindowsPathToWslMountPathForHint(winPath: string): string | null {
-  const raw = String(winPath || "").trim();
-  if (!raw) return null;
-  let p = raw;
-  if (p.startsWith("\\\\?\\")) p = p.slice(4);
-  const m = /^([A-Za-z]):[\\/](.*)$/.exec(p);
-  if (!m) return null;
-  const drive = String(m[1] || "").toLowerCase();
-  const rest = String(m[2] || "").replace(/\\/g, "/");
-  if (!drive || !rest) return null;
-  return `/mnt/${drive}/${rest}`;
-}
-
-/**
- * 读取 Windows 侧 `oauth_creds.json`。
- */
-async function readGeminiOauthCredsWindowsAsync(): Promise<GeminiOauthCredsFile | null> {
-  try {
-    const home = resolveGeminiHomeWindows();
-    const p = path.join(home, "oauth_creds.json");
-    const raw = await fs.readFile(p, "utf8");
-    const obj = JSON.parse(String(raw || "").replace(/^\uFEFF/, "")) as GeminiOauthCredsFile;
-    if (!obj || typeof obj !== "object") return null;
-    return obj;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 在 Windows 下执行 wsl.exe 并读取 stdout（带超时）。
- */
-function execWslTextAsync(args: string[], timeoutMs: number): Promise<string> {
-  return new Promise((resolve, reject) => {
-    execFile(
-      "wsl.exe",
-      args,
-      { windowsHide: true, timeout: Math.max(1000, timeoutMs), maxBuffer: 16 * 1024 * 1024 },
-      (err, stdout) => {
-        if (err) return reject(err);
-        resolve(Buffer.isBuffer(stdout) ? stdout.toString("utf8") : String(stdout ?? ""));
-      },
-    );
-  });
-}
-
-/**
- * 读取 WSL 侧 `~/.gemini/oauth_creds.json`。
- */
-async function readGeminiOauthCredsWslAsync(distro?: string): Promise<GeminiOauthCredsFile | null> {
-  if (os.platform() !== "win32") return null;
-  const cmd = 'cat "${GEMINI_HOME:-${GEMINI_CLI_HOME:-$HOME}/.gemini}/oauth_creds.json" 2>/dev/null || true';
-  const args = distro ? ["-d", distro, "--", "sh", "-lc", cmd] : ["--", "sh", "-lc", cmd];
-  try {
-    const raw = await execWslTextAsync(args, 5000);
-    const text = String(raw || "").trim();
-    if (!text) return null;
-    const obj = JSON.parse(text.replace(/^\uFEFF/, "")) as GeminiOauthCredsFile;
-    if (!obj || typeof obj !== "object") return null;
-    return obj;
-  } catch {
-    return null;
-  }
-}
-
-/**
- * 按 Provider 运行环境解析 Gemini 的 OAuth 凭据（不做跨环境回退）。
- */
+/** 读取本次终端会用到的登录和项目，WSL 与本机互不回退。 */
 async function resolveGeminiOauthCredsAsync(env: ProviderRuntimeEnv): Promise<GeminiOauthCredsFile | null> {
-  // 说明：不做跨环境回退，严格按当前 Provider 运行环境读取对应路径。
-  // - terminal=wsl：读取 WSL 内 `~/.gemini/oauth_creds.json`
-  // - terminal=windows/pwsh/cmd：读取 Windows 内 `%USERPROFILE%\\.gemini\\oauth_creds.json`
-  if (env.terminal === "wsl") return readGeminiOauthCredsWslAsync(env.distro);
-  return readGeminiOauthCredsWindowsAsync();
-}
-
-/**
- * 判断文件是否存在。
- */
-async function fileExistsAsync(p: string): Promise<boolean> {
   try {
-    await fs.stat(p);
-    return true;
+    let raw: string;
+    let projectHint: string | undefined;
+    if (env.terminal === "wsl") {
+      // 由同一个登录 shell 返回项目和凭据，避免两次调用读到不同的默认环境。
+      const script = [
+        'printf "project=%s\\n" "${GOOGLE_CLOUD_PROJECT:-$GOOGLE_CLOUD_PROJECT_ID}"',
+        'cat "${GEMINI_HOME:-${GEMINI_CLI_HOME:-$HOME}/.gemini}/oauth_creds.json" 2>/dev/null',
+      ].join("\n");
+      const result = await probeWslLogin(env.distro, script);
+      const match = result?.match(/^project=([^\r\n]*)\r?\n([\s\S]+)$/);
+      if (!match) return null;
+      projectHint = match[1].trim() || undefined;
+      raw = match[2];
+    } else {
+      const readEnv = await readNativeUsageEnv();
+      const home = readEnv("GEMINI_HOME") || path.join(readEnv("GEMINI_CLI_HOME") || os.homedir(), ".gemini");
+      projectHint = readEnv("GOOGLE_CLOUD_PROJECT") || readEnv("GOOGLE_CLOUD_PROJECT_ID") || undefined;
+      raw = await fs.readFile(path.join(home, "oauth_creds.json"), "utf8");
+    }
+    const data = JSON.parse(raw.replace(/^\uFEFF/, ""));
+    if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+    return { ...data, projectHint };
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -325,13 +258,6 @@ async function codeAssistGetAsync(
   throw Object.assign(new Error(`Gemini 操作请求失败：HTTP ${res.status} ${message}`), { status: res.status });
 }
 
-/**
- * 从环境变量推断 Google Cloud 项目提示（可选）。
- */
-function resolveProjectHintFromEnv(): string | undefined {
-  const v = String(process.env.GOOGLE_CLOUD_PROJECT || process.env.GOOGLE_CLOUD_PROJECT_ID || "").trim();
-  return v || undefined;
-}
 
 /**
  * 组装 Code Assist 的 client metadata（尽量保持最小字段以避免后端兼容性问题）。
@@ -427,36 +353,36 @@ async function setupUserProjectAsync(accessToken: string, projectHint: string | 
   throwIneligibleOrProjectRequired(loadRes);
 }
 
+/** 用本次额度请求的令牌核对邮箱，避免把旧的 google_accounts.json 缓存当作当前身份。 */
+async function getVerifiedAccountEmailAsync(accessToken: string): Promise<string | undefined> {
+  try {
+    const { ok, data } = await fetchJsonWithTimeoutAsync("https://www.googleapis.com/oauth2/v2/userinfo", {
+      method: "GET",
+      redirect: "error",
+      headers: { authorization: `Bearer ${accessToken}` },
+    }, 2500);
+    if (!ok || data?.verified_email !== true || typeof data.email !== "string") return undefined;
+    const email = data.email.trim();
+    return /^[^@\s]+@[^@\s]+$/.test(email) ? email : undefined;
+  } catch {
+    // 身份信息不可用时，仍展示已拿到的额度。
+    return undefined;
+  }
+}
+
 /**
  * 获取 Gemini CLI（Code Assist）用量快照：从本地 oauth_creds.json 刷新 token 后调用 Code Assist retrieveUserQuota。
  */
-export async function getGeminiQuotaSnapshotAsync(env: ProviderRuntimeEnv): Promise<GeminiQuotaSnapshot> {
+export async function getGeminiQuotaSnapshotAsync(env: ProviderRuntimeEnv, includeAccountEmail = false): Promise<GeminiQuotaSnapshot> {
   return perfLogger.time("[gemini] quota snapshot", async () => {
+    // 用发起时间判断历史读数的新旧，避免耗时较长的邮箱核对颠倒顺序。
+    const collectedAt = Date.now();
     const creds = await resolveGeminiOauthCredsAsync(env);
-    if (!creds) {
-      const winPath = path.join(resolveGeminiHomeWindows(), "oauth_creds.json");
-      const winExists = await fileExistsAsync(winPath);
-      const winWslPath = tryConvertWindowsPathToWslMountPathForHint(winPath);
-      const wslHint = `~/.gemini/oauth_creds.json（WSL：${env.distro || "default"}）`;
-      if (env.terminal === "wsl") {
-        throw new Error(
-          `未找到 Gemini 登录凭据（oauth_creds.json）。当前 Gemini 运行环境为 WSL，因此只会读取：${wslHint}。` +
-          (winExists
-            ? `（检测到 Windows 侧存在：${winPath}，但当前配置不会读取。请在设置里把 Gemini 环境切换为 Windows/Pwsh，或将该文件复制到 WSL 的 ~/.gemini/oauth_creds.json` +
-              (winWslPath ? `，例如执行：mkdir -p ~/.gemini && cp \"${winWslPath}\" ~/.gemini/oauth_creds.json` : "") +
-              `）`
-            : `（Windows 侧也未检测到：${winPath}）`)
-        );
-      }
-      throw new Error(`未找到 Gemini 登录凭据（oauth_creds.json）。当前 Gemini 运行环境为 Windows，因此只会读取：${winPath}。请先运行 \`gemini\` 并完成登录。`);
-    }
+    if (!creds) throw new Error("未找到 Gemini 登录凭据（oauth_creds.json），请在当前运行环境登录后重试。");
 
     let { accessToken } = await resolveValidAccessTokenAsync(creds, env);
     const userAgent = await resolveGeminiUsageUserAgentAsync(env);
-    const projectHint = env.terminal === "wsl"
-      ? (await execWslTextAsync([...(env.distro ? ["-d", env.distro] : []), "--", "sh", "-lc",
-        'printf "%s" "${GOOGLE_CLOUD_PROJECT:-$GOOGLE_CLOUD_PROJECT_ID}"'], 5000)).trim() || undefined
-      : resolveProjectHintFromEnv();
+    const projectHint = creds.projectHint;
     let project: { projectId: string; tierId: string | null };
     let quota: any;
     try {
@@ -470,9 +396,15 @@ export async function getGeminiQuotaSnapshotAsync(env: ProviderRuntimeEnv): Prom
     }
     const { projectId, tierId } = project;
     const buckets = Array.isArray(quota?.buckets) ? (quota.buckets as GeminiQuotaBucket[]) : [];
+    const accountEmail = includeAccountEmail ? await getVerifiedAccountEmailAsync(accessToken) : undefined;
+    // 接口可能只在内存续期，需对比请求前后的本地登录和计费项目。
+    const current = await resolveGeminiOauthCredsAsync(env);
+    if (!current || current.access_token !== creds.access_token || current.refresh_token !== creds.refresh_token
+      || current.projectHint !== projectHint) throw new Error("Gemini 登录或项目已变化，请刷新额度");
     return {
       providerId: "gemini",
-      collectedAt: Date.now(),
+      collectedAt,
+      ...(accountEmail ? { accountEmail } : {}),
       projectId: projectId || null,
       tierId,
       buckets,

@@ -7,7 +7,11 @@ import { cn } from "@/lib/utils";
 import { useTranslation } from "react-i18next";
 import { copyTextCrossPlatform } from "@/lib/clipboard";
 import { INSTALL_NAMES, installBlocker, type EngineId, type InstallStep } from "../../../../electron/providers/installPlan";
-import { jobProgress, type Installer } from "./use-engine-install";
+import { getBuiltInProviders } from "@/lib/providers/builtins";
+import { resolveProvider } from "@/lib/providers/resolve";
+import type { ThemeMode } from "@/lib/theme";
+import type { ProviderEnv, ProviderItem } from "@/types/host";
+import { jobProgress, useEngineInstall, type Installer, type InstallOptions } from "./use-engine-install";
 
 const card = "max-h-[inherit] overflow-y-auto rounded-apple-lg border border-[var(--cf-border)] bg-[var(--cf-surface)] backdrop-blur-apple-lg text-sm text-[var(--cf-text-primary)] shadow-apple-xl dark:shadow-apple-dark-xl";
 const textBtn = "inline-flex items-center gap-1 rounded-md text-xs text-[var(--cf-text-secondary)] transition-colors hover:text-[var(--cf-text-primary)] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--cf-accent)]";
@@ -119,7 +123,7 @@ function StepRow({ st, idle, first, toggle }: { st: Step; idle: boolean; first: 
         </div>
         {st.state === "running" ? (
           <div className="mt-1.5 flex items-center gap-2">
-            <div className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--cf-surface-hover)]">
+            <div role="progressbar" aria-label={st.name} aria-valuenow={st.progress} className="h-1 flex-1 overflow-hidden rounded-full bg-[var(--cf-surface-hover)]">
               <div className="h-full rounded-full bg-[var(--cf-accent)] transition-[width] duration-150" style={{ width: `${st.progress}%` }} />
             </div>
             <span className="shrink-0 whitespace-nowrap text-right text-[11px] tabular-nums text-[var(--cf-text-muted)]">{st.note} {st.progress}%</span>
@@ -131,6 +135,7 @@ function StepRow({ st, idle, first, toggle }: { st: Step; idle: boolean; first: 
         ) : null}
       </div>
       {st.state === "present" && <span className="mt-0.5 shrink-0 text-[11px] tabular-nums text-[var(--cf-text-muted)]">{st.note}</span>}
+      {st.state === "done" && <span className="shrink-0 text-xs text-[var(--cf-green)]">{t("completed")}</span>}
       {st.optional && idle && !st.present && <MiniSwitch on={st.state !== "off"} onToggle={toggle} label={t("install", { name: st.name })} />}
     </li>
   );
@@ -138,6 +143,17 @@ function StepRow({ st, idle, first, toggle }: { st: Step; idle: boolean; first: 
 
 const vendor = { codex: "OpenAI", claude: "Anthropic", gemini: "Google", antigravity: "Google", grok: "xAI" };
 type Props = { s: Installer; icon: (id: EngineId) => string; select: (id: EngineId) => void };
+
+/** 分离窗口没有引擎顶栏，只托管账号页的安装清单和后台进度。 */
+export function DetachedAccountInstaller({ providers, envs, themeMode, gate, proxy }: Pick<InstallOptions, "gate" | "proxy"> & {
+  providers: ProviderItem[]; envs: Record<string, ProviderEnv>; themeMode: ThemeMode;
+}) {
+  const builtIns = React.useMemo(() => getBuiltInProviders().map(({ id }) =>
+    resolveProvider(providers.find(item => item.id === id) ?? { id }, { themeMode })), [providers, themeMode]);
+  const s = useEngineInstall(builtIns, envs, { gate, proxy });
+  if (!s.card?.account) return null;
+  return <InstallCard key={s.card.id} s={s} icon={id => builtIns.find(item => item.id === id)?.iconSrc || ""} select={s.pick} />;
+}
 
 /** 只展示注册过的名称，选发行版和真正启动检测是两个独立操作。 */
 function WslTarget({ s, distro, checked }: { s: Installer; distro: string | null; checked: boolean }) {
@@ -168,26 +184,28 @@ function WslTarget({ s, distro, checked }: { s: Installer; distro: string | null
 export function InstallCard({ s, icon, select }: Props) {
   const { t, i18n } = useTranslation("install");
   const origin = s.card!;
-  const { id, anchor, distro, done } = origin;
+  const { id, anchor, distro, done, account } = origin;
   const name = INSTALL_NAMES[id];
   const job = s.cardJob;
   const status = done ? "done" : job?.error ? "failed" : job ? "running" : "idle";
   const idle = status === "idle";
   const progress = job ? jobProgress(job) : 0;
+  const active = job?.progress ? Math.max(0, job.items.indexOf(job.progress.item)) : 0;
   const wsl = distro !== "";
   const result = distro === null ? undefined : s.checks[distro];
   const inventory = result?.ok ? result.inventory : job?.inventory;
   const existing = inventory?.versions[id];
-  const alternate = wsl && s.host?.versions[id] ? s.host : undefined;
+  const alternate = !account && wsl && s.host?.versions[id] ? s.host : undefined;
   const [showLog, setShowLog] = useState(false);
   const [copied, setCopied] = useState<boolean>();
   const [geminiAnyway, setGeminiAnyway] = useState(false);
-  const steer = idle && id === "gemini" && !geminiAnyway && !existing;
+  const steer = !account && idle && id === "gemini" && !geminiAnyway && !existing;
   const primary = useRef<HTMLButtonElement>(null);
   useEffect(() => {
+    if (account) return;
     const frame = requestAnimationFrame(() => primary.current?.focus({ preventScroll: true }));
     return () => cancelAnimationFrame(frame);
-  }, [status, steer]);
+  }, [status, steer, account]);
   useEffect(() => {
     setCopied(undefined);
   }, [distro]);
@@ -197,7 +215,7 @@ export function InstallCard({ s, icon, select }: Props) {
     return () => clearTimeout(timer);
   }, [copied]);
   const error = job?.error || (result && !result.ok ? result.error : !existing && inventory && installBlocker(id, inventory));
-  const refreshList = wsl && idle && (distro === null || error === "invalid");
+  const refreshList = !account && wsl && idle && (distro === null || error === "invalid");
   const help = wsl && idle && (!s.distros.length || !!error);
   const needsCheck = wsl && idle && !result && !help;
   const log = job?.progress?.log || "";
@@ -206,7 +224,6 @@ export function InstallCard({ s, icon, select }: Props) {
   const steps: Step[] = (inventory ? s.stepsFor(id, job?.inventory ?? inventory) : []).map(step => {
     const current = job?.progress;
     const index = job?.items.indexOf(step.id) ?? -1;
-    const active = current && job ? job.items.indexOf(current.item) : 0;
     const off = job ? index < 0 : step.off;
     const noWinget = step.optional && !inventory?.winget;
     const state = step.present ? "present" : off ? "off" : !job ? "pending" : index < active ? "done"
@@ -216,19 +233,20 @@ export function InstallCard({ s, icon, select }: Props) {
     const detail = off && !step.present ? t(noWinget ? "noWinget" : "skip") : t(`detail.${detailKey}`);
     const note = state === "failed" ? failedHost ? t("unreachable", { host: failedHost }) : t(`errors.${error}`)
       : state === "present" ? t("present", { version: step.present === "yes" ? "" : step.present })
-      : current?.verifying ? t("verifying") : step.elevation ? t("authorize") : t("working");
+      : !current ? t("checking") : current.verifying ? t("verifying") : step.elevation ? t("authorize") : t("working");
     return { ...step, optional: step.optional && !noWinget, name: INSTALL_NAMES[step.id], detail, state, note, progress: current?.progress || 0, icon: icon(id) };
   });
   const todo = steps.filter(step => !["done", "off", "present"].includes(step.state));
   const targetLabel = distro ? "WSL · " + distro : inventory?.platform === "native" ? t("local") : origin.pwsh ? "PowerShell 7" : "Windows";
   const sub = {
-    idle: anchor && !steer ? t("before") : vendor[id] + " · " + t(`description.${id}`),
+    idle: account ? t("missing") + " · " + targetLabel : anchor && !steer ? t("before") : vendor[id] + " · " + t(`description.${id}`),
     running: t("running", { progress }), failed: t("failed"), done: t("installed", { target: targetLabel }),
   }[status];
+  const position = job && job.items.length > 1 && t("step", { current: active + 1, total: job.items.length });
   /** 手动执行的命令与当前勾选完全相同。 */
   const copy = async () => setCopied(await copyTextCrossPlatform(todo.map(step => step.command).join("\n")));
   /** 转到应用已有的网络设置，保留后台任务。 */
-  function proxy() { s.close(); s.options!.openProxy(); }
+  function proxy() { s.close(); (account?.openProxy ?? s.options!.openProxy)(); }
   /** 复用仓库中英文环境准备教程，不在应用中更改系统配置。 */
   function guide() {
     const lang = i18n.language.startsWith("zh") ? "zh-CN" : "en";
@@ -237,9 +255,8 @@ export function InstallCard({ s, icon, select }: Props) {
   /** 继续用户的原操作，使用原有的项目和权限选择。 */
   function newAgent() { s.close(); s.options!.newAgent(id, origin.admin); }
 
-  return (
-    <Floating anchor={() => anchor?.isConnected ? anchor : s.anchors.current.get(id)} width={368} onClose={s.close} label={t("install", { name })}>
-      <div className={card}>
+  const content = (
+      <div className={account ? "settings-group text-sm" : card}>
         <div className="relative flex items-start gap-3 px-4 pb-3.5 pt-4">
           <span className="relative flex h-10 w-10 shrink-0 items-center justify-center rounded-[11px] border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] shadow-apple-xs dark:shadow-apple-dark-xs">
             <img src={icon(id)} alt="" className="h-5 w-5" />
@@ -247,13 +264,15 @@ export function InstallCard({ s, icon, select }: Props) {
           </span>
           <div className="min-w-0 flex-1 pt-0.5">
             <div className="text-[15px] font-apple-semibold leading-5">{done ? t("ready", { name }) : name}</div>
-            <div className={cn("mt-0.5 text-xs", status === "failed" ? "text-[var(--cf-red)]" : "text-[var(--cf-text-secondary)]")} aria-live="polite">{sub}</div>
+            <div className={cn("mt-0.5 text-xs", status === "failed" ? "text-[var(--cf-red)]" : "text-[var(--cf-text-secondary)]")} aria-live="polite">
+              {position && <span className="mr-2 tabular-nums">{position}</span>}{sub}
+            </div>
           </div>
-          <button className="-mr-1 -mt-1 flex h-6 w-6 items-center justify-center rounded-md text-[var(--cf-text-muted)] transition-colors hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)]" onClick={s.close} aria-label={t("common:close")}>
+          {!account && <button className="-mr-1 -mt-1 flex h-6 w-6 items-center justify-center rounded-md text-[var(--cf-text-muted)] transition-colors hover:bg-[var(--cf-surface-hover)] hover:text-[var(--cf-text-primary)]" onClick={s.close} aria-label={t("common:close")}>
             <X className="h-3.5 w-3.5" />
-          </button>
+          </button>}
           {status === "running" && (
-            <div className="absolute inset-x-0 bottom-0 h-[2px] bg-[var(--cf-border)]">
+            <div role="progressbar" aria-label={t("install", { name })} aria-valuenow={progress} className="absolute inset-x-0 bottom-0 h-[3px] bg-[var(--cf-border)]">
               <div className="h-full bg-[var(--cf-accent)] transition-[width] duration-200" style={{ width: `${progress}%` }} />
             </div>
           )}
@@ -287,7 +306,7 @@ export function InstallCard({ s, icon, select }: Props) {
             <p className="px-0.5 text-[11px] leading-4 text-[var(--cf-text-muted)]">{t("whyGemini")}</p>
           </>}
 
-          {idle && !steer && (s.host?.platform === "windows" || wsl) && (
+          {idle && !account && !steer && (s.host?.platform === "windows" || wsl) && (
             <div className="flex items-center justify-between">
               <span className="text-xs text-[var(--cf-text-secondary)]">{t("target")}</span>
               <div className="grid grid-cols-2 rounded-[8px] bg-[var(--cf-surface-hover)] p-0.5 text-xs" role="radiogroup" aria-label={t("target")}>
@@ -304,7 +323,7 @@ export function InstallCard({ s, icon, select }: Props) {
               </div>
             </div>
           )}
-          {idle && !steer && wsl && <WslTarget s={s} distro={distro} checked={!!result} />}
+          {idle && !account && !steer && wsl && <WslTarget s={s} distro={distro} checked={!!result} />}
           {!steer && existing && <p className="text-xs text-[var(--cf-text-secondary)]">{t("found", { name, target: targetLabel })}</p>}
           {!steer && !help && !existing && steps.length > 0 && <ul className="overflow-hidden rounded-apple border border-[var(--cf-border)] bg-[var(--cf-surface-solid)] shadow-apple-xs dark:shadow-apple-dark-xs">
             {steps.map((st, i) => <StepRow key={st.id} st={st} idle={idle} first={i === 0} toggle={() => s.toggle(st.id)} />)}
@@ -319,15 +338,15 @@ export function InstallCard({ s, icon, select }: Props) {
               <ShieldCheck className="h-3 w-3" />
               <span>{t("official")}</span><span>·</span>
               <span>{t(todo.some(step => step.elevation) ? "permission" : "userOnly")}</span><span>·</span>
-              <button onClick={proxy} className="underline-offset-2 hover:text-[var(--cf-text-secondary)] hover:underline">{t("proxy." + s.options!.proxy)}</button>
+              <button onClick={proxy} className="underline-offset-2 hover:text-[var(--cf-text-secondary)] hover:underline">{t("proxy." + s.proxy)}</button>
             </div>
           )}
 
           {status === "failed" && (
-            <div className="flex gap-2 rounded-apple border border-[color-mix(in_srgb,var(--cf-red)_28%,transparent)] bg-[var(--cf-red-light)] px-3 py-2.5 text-xs leading-[18px]">
+            <div role="alert" className="flex gap-2 rounded-apple border border-[color-mix(in_srgb,var(--cf-red)_28%,transparent)] bg-[var(--cf-red-light)] px-3 py-2.5 text-xs leading-[18px]">
               <AlertCircle className="mt-px h-3.5 w-3.5 shrink-0 text-[var(--cf-red)]" />
               <div className="text-[var(--cf-text-primary)]">
-                {wsl ? <>{t("wslFailed")} <button onClick={guide} className="font-apple-medium text-[var(--cf-accent)] hover:underline">{t("guide")}</button></> :
+                {result && !result.ok ? t("errors." + result.error) : wsl ? <>{t("wslFailed")} <button onClick={guide} className="font-apple-medium text-[var(--cf-accent)] hover:underline">{t("guide")}</button></> :
                   <>{t("checkNetwork")}<button onClick={proxy} className="mx-0.5 font-apple-medium text-[var(--cf-accent)] hover:underline">{t("proxySettings")}</button>{t("retryHint")}</>}
               </div>
             </div>
@@ -391,6 +410,12 @@ export function InstallCard({ s, icon, select }: Props) {
           </div>
         </div>
       </div>
+  );
+  // 账号页直接嵌入清单，不显示与新建代理相关的目标切换和浮层操作。
+  if (account) return createPortal(<div data-cf-install>{content}</div>, account.container);
+  return (
+    <Floating anchor={() => anchor?.isConnected ? anchor : s.anchors.current.get(id)} width={368} onClose={s.close} label={t("install", { name })}>
+      {content}
     </Floating>
   );
 }

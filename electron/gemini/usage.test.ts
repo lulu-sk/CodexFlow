@@ -4,6 +4,9 @@ import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const oauthMock = vi.hoisted(() => ({ resolveGeminiOAuthClientConfigAsync: vi.fn(), resolveGeminiUsageUserAgentAsync: vi.fn() }));
+const runtime = vi.hoisted(() => ({ wsl: vi.fn(), env: vi.fn() }));
+vi.mock("../wsl", () => ({ execInWslAsync: runtime.wsl }));
+vi.mock("../windowsPathEnvironment", () => ({ refreshWindowsEnvironment: runtime.env }));
 vi.mock("./oauthClient", () => oauthMock);
 import { getGeminiQuotaSnapshotAsync } from "./usage";
 
@@ -29,6 +32,8 @@ beforeEach(async () => {
   vi.stubEnv("GOOGLE_CLOUD_PROJECT_ID", "");
   vi.stubEnv("CODE_ASSIST_ENDPOINT", "");
   vi.stubEnv("CODE_ASSIST_API_VERSION", "");
+  runtime.wsl.mockReset();
+  runtime.env.mockReset().mockImplementation(async () => process.env);
   oauthMock.resolveGeminiOAuthClientConfigAsync.mockReset().mockResolvedValue({ clientId: "test-client", clientSecret: "test-secret" });
   oauthMock.resolveGeminiUsageUserAgentAsync.mockReset().mockResolvedValue("GeminiCLI/1.2.3/usage (test-platform; test-arch; terminal) CodexFlow (usage-query)");
   fetchMock = vi.fn();
@@ -43,6 +48,48 @@ afterEach(async () => {
 });
 
 describe("Gemini 用量", () => {
+  it("邮箱核对晚到不会把旧额度标成新读数", async () => {
+    vi.useFakeTimers();
+    const started = Date.now();
+    fetchMock.mockResolvedValueOnce(jsonResponse({ currentTier: { id: "paid-tier" }, cloudaicompanionProject: "test-project" }))
+      .mockResolvedValueOnce(jsonResponse({ buckets: [] }))
+      .mockImplementationOnce(async () => {
+        vi.setSystemTime(started + 2000);
+        return jsonResponse({ email: "first@example.test", verified_email: true });
+      });
+    const result = await getGeminiQuotaSnapshotAsync({ terminal: "pwsh" }, true);
+    expect(result.accountEmail).toBe("first@example.test");
+    expect(result.collectedAt).toBe(started);
+  });
+
+  it("核对邮箱期间发生换号，不再展示原账号的读数", async () => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ currentTier: { id: "paid-tier" }, cloudaicompanionProject: "test-project" }))
+      .mockResolvedValueOnce(jsonResponse({ buckets: [] }))
+      .mockImplementationOnce(async () => {
+        await writeCredentials({ access_token: "other-token" });
+        return jsonResponse({ email: "first@example.test", verified_email: true });
+      });
+    await expect(getGeminiQuotaSnapshotAsync({ terminal: "pwsh" }, true)).rejects.toThrow("登录或项目已变化");
+  });
+
+  it("WSL 始终按所选发行版读取登录和项目，项目变化后拒绝旧读数", async () => {
+    runtime.wsl.mockResolvedValueOnce('project=first\n\uFEFF{"access_token":"wsl-token"}')
+      .mockResolvedValueOnce('project=second\n{"access_token":"wsl-token"}');
+    fetchMock.mockResolvedValueOnce(jsonResponse({ currentTier: { id: "paid-tier" }, cloudaicompanionProject: "first" }))
+      .mockResolvedValueOnce(jsonResponse({ buckets: [] }));
+    await expect(getGeminiQuotaSnapshotAsync({ terminal: "wsl", distro: "TestLinux" })).rejects.toThrow("登录或项目已变化");
+    expect(runtime.wsl.mock.calls.map(args => args[0])).toEqual(["TestLinux", "TestLinux"]);
+    expect(runtime.env).not.toHaveBeenCalled();
+    expect(fetchMock.mock.calls[0][1].headers.authorization).toBe("Bearer wsl-token");
+  });
+
+  it("WSL 无法读取登录时不探测或借用本机凭据", async () => {
+    runtime.wsl.mockResolvedValue(null);
+    await expect(getGeminiQuotaSnapshotAsync({ terminal: "wsl" })).rejects.toThrow("未找到 Gemini 登录凭据");
+    expect(runtime.env).not.toHaveBeenCalled();
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+
   it("访问令牌有效时初始化、轮询与额度请求仍发送同一个客户端标识", async () => {
     vi.useFakeTimers();
     fetchMock.mockResolvedValueOnce(jsonResponse({ allowedTiers: [{ id: "free-tier", isDefault: true }] }))
@@ -72,6 +119,33 @@ describe("Gemini 用量", () => {
       .mockResolvedValueOnce(jsonResponse({ buckets: [{ remainingFraction: 0.8, modelId: "gemini-test" }] }));
     expect(await getGeminiQuotaSnapshotAsync({ terminal: "pwsh" })).toMatchObject({ projectId: "test-project", tierId: "paid-tier", buckets: [{ remainingFraction: 0.8 }] });
     expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ project: "test-project" });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("设置页使用重试后成功查询额度的令牌验证邮箱，忽略过时的账号缓存", async () => {
+    await fs.writeFile(path.join(tempRoot, ".gemini", "google_accounts.json"), JSON.stringify({ active: "stale@example.test" }), "utf8");
+    fetchMock.mockResolvedValueOnce(jsonResponse({}, 401))
+      .mockResolvedValueOnce(jsonResponse({ access_token: "new-token", expires_in: 3600 }))
+      .mockResolvedValueOnce(jsonResponse({ currentTier: { id: "free-tier" }, cloudaicompanionProject: "test-project" }))
+      .mockResolvedValueOnce(jsonResponse({ buckets: [] }))
+      .mockResolvedValueOnce(jsonResponse({ email: "active@example.test", verified_email: true }));
+    const result = await getGeminiQuotaSnapshotAsync({ terminal: "pwsh" }, true);
+    expect(result.accountEmail).toBe("active@example.test");
+    expect(fetchMock.mock.calls[3][1].headers.authorization).toBe("Bearer new-token");
+    expect(fetchMock).toHaveBeenLastCalledWith("https://www.googleapis.com/oauth2/v2/userinfo", expect.objectContaining({
+      method: "GET", redirect: "error", headers: { authorization: "Bearer new-token" },
+    }));
+  });
+
+  it.each(["unverified", "denied", "offline"])("未确认身份时仍保留额度，不展示邮箱（%s）", async (reason) => {
+    fetchMock.mockResolvedValueOnce(jsonResponse({ currentTier: { id: "free-tier" }, cloudaicompanionProject: "test-project" }))
+      .mockResolvedValueOnce(jsonResponse({ buckets: [{ remainingFraction: 0.4 }] }));
+    if (reason === "offline") fetchMock.mockRejectedValueOnce(new Error("offline"));
+    else fetchMock.mockResolvedValueOnce(jsonResponse({ email: "account@example.test", verified_email: reason !== "unverified" }, reason === "denied" ? 403 : 200));
+    const result = await getGeminiQuotaSnapshotAsync({ terminal: "pwsh" }, true);
+    expect(result.buckets).toEqual([{ remainingFraction: 0.4 }]);
+    expect(result).not.toHaveProperty("accountEmail");
+    expect(fetchMock).toHaveBeenCalledTimes(3);
   });
 
   it("部分套餐不可用时仍可初始化服务器允许的套餐", async () => {

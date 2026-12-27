@@ -90,11 +90,13 @@ import AboutSupport from "@/components/about-support";
 import { PanelAlert } from "@/components/ui/panel-alert";
 import { ProviderSwitcher } from "@/components/topbar/provider-switcher";
 import type { InstallGate } from "@/features/engine-install/use-engine-install";
+import { DetachedAccountInstaller } from "@/features/engine-install/install-card";
 import { emitCodexRateRefresh } from "@/lib/codex-status";
 import { emitClaudeUsageRefresh } from "@/lib/claude-status";
 import { emitGeminiUsageRefresh } from "@/lib/gemini-status";
 import { emitAntigravityUsageRefresh } from "@/lib/antigravity-status";
 import { emitGrokUsageRefresh } from "@/lib/grok-status";
+import { notifyAccountChange } from "@/lib/providers/account-usage";
 import type { UpdateCheckErrorType } from "@/lib/about";
 import { useAppUpdate } from "@/features/update/use-app-update";
 import { UpdateDialog } from "@/features/update/update-dialog";
@@ -1934,6 +1936,7 @@ export default function CodexFlowManagerUI() {
   }, [isDetachedTabWindow]);
   const [captureSettings, setCaptureSettings] = useState(DEFAULT_CAPTURE);
   const trayBroadcastReceived = useRef(false);
+  useEffect(() => window.host.codex?.onLoginComplete?.(() => notifyAccountChange("codex", "settings-switch")), []);
   useEffect(() => window.host.settings.onTray?.(value => {
     trayBroadcastReceived.current = true;
     setTrayPrefs(traySettings(value));
@@ -17928,6 +17931,8 @@ export default function CodexFlowManagerUI() {
       {isDetachedTabWindow ? (
         <div className="grid h-screen min-h-0 grid-rows-[auto_minmax(0,1fr)] overflow-hidden bg-white/60 dark:bg-slate-900/40 dark:text-slate-100">
           {DetachedWindowTopBar}
+          <DetachedAccountInstaller providers={providerItems} envs={providerEnvById} gate={installGate}
+            themeMode={themeMode} proxy={networkPrefs.proxyEnabled ? networkPrefs.proxyMode : "direct"} />
           <div className="min-h-0 h-full">
             {centerArea}
           </div>
@@ -20756,6 +20761,7 @@ export default function CodexFlowManagerUI() {
       <SettingsDialog
         captureFocus={captureFocus}
         networkFocus={networkFocus}
+        installGate={installGate}
         open={settingsOpen}
         onPreviewColors={setPreviewColors}
         onOpenChange={(open) => {

@@ -8,6 +8,7 @@ const recording = new URLSearchParams(location.search).get("recording");
 document.head.append(Object.assign(document.createElement("link"), { rel: "icon", href: icon }));
 const demo = recording ? await import("./recording/mount.jsx") : null;
 const recovery = !recording && new URLSearchParams(location.search).get("recovery") === "1";
+const accounts = !demo && !recovery && new URLSearchParams(location.search).has("accounts") ? await import("./accounts/panel.jsx") : null;
 
 const projects = ["sample-app", "docs-site", "web-client", "tools"].map((name, index) => ({
   name, id: "project-" + index, winPath: "C:\\workspace\\" + name,
@@ -89,8 +90,10 @@ const pty = {
     const banner = admin
       ? "\x1b[33m管理员权限 · 仅本次会话（模拟）\x1b[0m"
       : "普通权限 · 模拟会话";
+    const identity = accounts?.terminalLabel(startupCmd);
     const history = demo && !shell && !previous && !admin ? demo.terminal : [
       "\x1b[1m" + title + "\x1b[0m  ·  " + winPath,
+      ...(identity ? [identity] : []),
       banner, "",
       ...(previous ? [
         "已继续对话 · " + previous.title, "",
@@ -190,6 +193,13 @@ const modules = {
   pty
 };
 if (window.host || !import.meta.env.DEV) throw new Error("只能在独立开发浏览器中预览");
+if (accounts) {
+  settings.providers = { activeId: accounts.firstEngine, items: [], env: {} };
+  Object.assign(modules, accounts.previewHost);
+  if (new URLSearchParams(location.search).has("v1")) accounts.useAccountFixtures(modules);
+  modules.app.onTrayCommand = accounts.openSettings;
+  document.title = "CodexFlow · 账号与额度交互预览";
+}
 window.host = modules;
 if (recovery) {
   if (new URLSearchParams(location.search).get("theme") === "light") settings.theme = "light";

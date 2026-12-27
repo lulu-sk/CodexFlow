@@ -10,6 +10,7 @@
 | 怎样让两个 AI 传话？对方忙时会排队吗？ | [自然语言示例](./session-status.zh-CN.md) · [五个引擎的忙时处理](./session-status.zh-CN.md#对方忙时怎么办) |
 | 开了联动为什么还要确认？ | [审批默认值、持续回传和代审批](./session-status.zh-CN.md#为什么还会问我) |
 | 怎样安装 WSL 和 Codex？ | [中文步骤](./setup-wsl-codex.zh-CN.md) · [English instructions](./setup-wsl-codex.en.md) |
+| 额度用完后能否换账号？密钥怎么处理？ | [Orca 源码调研、五个引擎对照和设置页交互预览](./orca-account-switching.zh-CN.md) |
 | 任务为什么一直计时、提前完成或重复提醒？ | [五个引擎的开始、完成和异常判断](./session-status.zh-CN.md#为什么还在计时或提前显示完成) |
 | 标签名从哪里来？为什么没变？ | [会话标题来源与手动改名](./cli-session-titles-2026-11-05.zh-CN.md) |
 | 为什么打开长会话时先看到最近几条？搜索、复制和导出会漏内容吗？ | [历史详情、分页和搜索](./history-detail-bounded-loading-design.zh-CN.md) |

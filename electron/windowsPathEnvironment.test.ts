@@ -147,6 +147,7 @@ describe("Windows 子进程环境刷新", () => {
       return {};
     }) as any);
     expect(await refreshWindowsEnvironment(env)).toBe(env);
+    await expect(refreshWindowsEnvironment(env, true)).rejects.toThrow("无法确认 Windows 运行环境");
     vi.mocked(execFile).mockImplementation(((_file: unknown, _args: unknown, _options: unknown, callback: Function) => {
       callback(null, "invalid json");
       return {};

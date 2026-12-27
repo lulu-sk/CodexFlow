@@ -9,6 +9,7 @@ import { RotateCcw } from "lucide-react";
 import type { AntigravityUsageSnapshot, AntigravityUsageWindow } from "@/types/host";
 import { ANTIGRAVITY_USAGE_REFRESH_EVENT, formatAntigravityUsageErrorText } from "@/lib/antigravity-status";
 import { useHoverCard } from "@/components/topbar/hover-card";
+import { useLatestRequest } from "@/lib/use-latest-request";
 import { useAntigravityKeyStore } from "@/components/topbar/antigravity-key-switcher";
 
 type FetchState<T> = {
@@ -97,6 +98,11 @@ type AntigravityUsageCacheEntry = {
 
 const ANTIGRAVITY_USAGE_CACHE = new Map<string, AntigravityUsageCacheEntry>();
 
+/** 设置页换号时顶栏可能未选中本引擎，清掉旧账号的读数。 */
+export function clearAntigravityUsageCache() {
+  ANTIGRAVITY_USAGE_CACHE.clear();
+}
+
 function readAntigravityUsageCache(cacheKey: string): AntigravityUsageCacheEntry {
   const cached = ANTIGRAVITY_USAGE_CACHE.get(cacheKey);
   if (cached) return cached;
@@ -107,6 +113,7 @@ function readAntigravityUsageCache(cacheKey: string): AntigravityUsageCacheEntry
 
 function useAntigravityUsageCached(cacheKey: string): [FetchState<AntigravityUsageSnapshot>, () => void] {
   const { t } = useTranslation(["common"]);
+  const beginRequest = useLatestRequest(cacheKey);
   const [state, setState] = useState<FetchState<AntigravityUsageSnapshot>>(() => {
     const cached = readAntigravityUsageCache(cacheKey);
     return { loading: false, error: cached.error, data: cached.data };
@@ -118,10 +125,12 @@ function useAntigravityUsageCached(cacheKey: string): [FetchState<AntigravityUsa
   }, [cacheKey]);
 
   const fetchUsage = useCallback(async () => {
+    const isCurrent = beginRequest();
     const now = Date.now();
     setState((prev) => ({ ...prev, loading: true, error: null }));
     try {
       const res = await window.host.antigravity.getUsage();
+      if (!isCurrent()) return;
       if (res.ok) {
         const entry: AntigravityUsageCacheEntry = { attemptedAt: now, error: null, data: res.snapshot ?? null };
         ANTIGRAVITY_USAGE_CACHE.set(cacheKey, entry);
@@ -133,12 +142,13 @@ function useAntigravityUsageCached(cacheKey: string): [FetchState<AntigravityUsa
         setState({ loading: false, error: errorText, data: null });
       }
     } catch (err) {
+      if (!isCurrent()) return;
       const errorText = String(err ?? "");
       const entry: AntigravityUsageCacheEntry = { attemptedAt: now, error: errorText, data: null };
       ANTIGRAVITY_USAGE_CACHE.set(cacheKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [cacheKey]);
+  }, [beginRequest, cacheKey]);
 
   const error = state.error === null ? null : formatAntigravityUsageErrorText(state.error, t);
   return [{ ...state, error }, fetchUsage];
