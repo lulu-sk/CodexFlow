@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import os from 'node:os';
+import path from 'node:path';
 
 const settingsMock = vi.hoisted(() => ({
   terminalCapabilities: {
@@ -210,6 +211,21 @@ describe('PTYManager', () => {
     expect(spawn.mock.calls[0]?.[2]?.env?.Path).toBe('X:\\Apps\\agy\\bin');
     expect(spawn.mock.calls[0]?.[2]?.env?.GEMINI_API_KEY).toBe('user-example');
     expect(process.env.Path).toBe(originalPath);
+  });
+
+  it('Windows 运行中新增 CODEX_HOME 后，只有新建的终端使用刷新后的登录目录', async () => {
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn).mockReset().mockImplementation(() => createPtyStub() as any);
+    const home = path.join(os.tmpdir(), 'codex-home-fixture');
+    const options = { terminal: 'pwsh' as const, baseEnvironment: {} };
+    const first = await manager.openWSLConsole(options);
+    vi.mocked(refreshWindowsEnvironment).mockResolvedValueOnce({ CODEX_HOME: home });
+    const second = await manager.openWSLConsole(options);
+    expect(spawn.mock.calls[0][2]?.env?.CODEX_HOME).toBeUndefined();
+    expect(spawn.mock.calls[1][2]?.env?.CODEX_HOME).toBe(home);
+    expect(options.baseEnvironment).toEqual({});
+    manager.close(first.id);
+    manager.close(second.id);
   });
 
   it.each(['Path', 'PATH', 'path'])('显式指定 %s 时尊重自定义环境', async (key) => {

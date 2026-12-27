@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import os from "node:os";
+import { readFile } from "node:fs/promises";
 import path from "node:path";
 import http from "node:http";
 import https from "node:https";
@@ -49,12 +50,6 @@ type LocalEndpoint = {
   protocol: "https" | "http";
   csrfToken?: string;
   candidate: ProcessCandidate;
-};
-
-type LocalJsonResponse = {
-  status: number;
-  data: any;
-  raw: string;
 };
 
 type WarmAgySession = {
@@ -259,12 +254,12 @@ async function listUnixProcessCandidatesAsync(): Promise<ProcessCandidate[]> {
 /**
  * 列出 Antigravity/AGY 候选进程。
  */
-async function listProcessCandidatesAsync(): Promise<ProcessCandidate[]> {
+async function listProcessCandidatesAsync(includeAccount: boolean): Promise<ProcessCandidate[]> {
   try {
     const list = os.platform() === "win32"
       ? await listWindowsProcessCandidatesAsync()
       : await listUnixProcessCandidatesAsync();
-    return prioritizeProcessCandidates(list);
+    return prioritizeProcessCandidates(list, includeAccount);
   } catch (error) {
     try { perfLogger.log(`[antigravity.usage] process scan failed: ${String(error)}`); } catch {}
     return [];
@@ -272,11 +267,11 @@ async function listProcessCandidatesAsync(): Promise<ProcessCandidate[]> {
 }
 
 /**
- * 对候选进程排序：App 与已运行 AGY 优先，IDE 作为兜底。
+ * 登录操作针对默认 agy，私有目录可能属于密钥档案或其他账号。桌面服务只供顶栏兜底。
  */
-function prioritizeProcessCandidates(list: ProcessCandidate[]): ProcessCandidate[] {
-  const rank = (kind: ProcessKind) => kind === "app" ? 0 : kind === "cli" ? 1 : kind === "ide" ? 2 : 3;
-  return [...list].sort((a, b) => rank(a.kind) - rank(b.kind));
+function prioritizeProcessCandidates(list: ProcessCandidate[], includeAccount: boolean): ProcessCandidate[] {
+  const cli = list.filter(item => item.kind === "cli" && !/--gemini_dir(?:[\s="']|$)/i.test(item.commandLine));
+  return includeAccount ? cli : [...cli, ...list.filter(item => item.kind === "app"), ...list.filter(item => item.kind === "ide")];
 }
 
 /**
@@ -289,7 +284,8 @@ function parseWindowsTcpRows(text: string, pid: number): number[] {
     const owner = asFiniteNumber(row?.OwningProcess);
     if (owner !== pid) continue;
     const state = String(row?.State || "").toLowerCase();
-    if (state && state !== "listen") continue;
+    if (state && state !== "listen" && state !== "2") continue;
+    if (row.LocalAddress !== "127.0.0.1" && row.LocalAddress !== "0.0.0.0") continue;
     const port = asFiniteNumber(row?.LocalPort);
     if (port && port > 0) ports.add(port);
   }
@@ -318,7 +314,7 @@ async function listWindowsListeningPortsNetstatAsync(pid: number): Promise<numbe
   for (const line of String(stdout || "").split(/\r?\n/)) {
     if (!new RegExp(`\\s${Math.floor(pid)}\\s*$`).test(line)) continue;
     if (!/\bLISTENING\b/i.test(line)) continue;
-    const match = /(?:\d+\.\d+\.\d+\.\d+|\[?::1\]?|\[?::\]?|0\.0\.0\.0):(\d+)/.exec(line);
+    const match = /^\s*TCP\s+(?:127\.0\.0\.1|0\.0\.0\.0):(\d+)\s/i.exec(line);
     const port = asFiniteNumber(match?.[1]);
     if (port && port > 0) ports.add(port);
   }
@@ -333,7 +329,7 @@ async function listUnixListeningPortsAsync(pid: number): Promise<number[]> {
   try {
     const stdout = await execFileTextAsync("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-a", "-p", String(Math.floor(pid))], 5000);
     for (const line of String(stdout || "").split(/\r?\n/)) {
-      const match = /(?:127\.0\.0\.1|localhost|\[?::1\]?):(\d+).*LISTEN/i.exec(line);
+      const match = /\sTCP\s+(?:127\.0\.0\.1|localhost):(\d+).*LISTEN/i.exec(line);
       const port = asFiniteNumber(match?.[1]);
       if (port && port > 0) ports.add(port);
     }
@@ -362,15 +358,15 @@ function buildEndpointsForCandidate(candidate: ProcessCandidate, portList: reado
     if (port > 0) ports.add(port);
   }
   const endpoints: LocalEndpoint[] = [];
-  const csrfToken = candidate.kind === "cli" ? undefined : candidate.csrfToken;
   if (candidate.kind === "cli") {
     for (const port of ports) {
-      endpoints.push({ port, protocol: "https", csrfToken, candidate });
-      endpoints.push({ port, protocol: "http", csrfToken, candidate });
+      endpoints.push({ port, protocol: "https", candidate });
+      endpoints.push({ port, protocol: "http", candidate });
     }
     return endpoints;
   }
 
+  const csrfToken = candidate.csrfToken;
   if (csrfToken) {
     for (const port of ports)
       endpoints.push({ port, protocol: "https", csrfToken, candidate });
@@ -389,17 +385,35 @@ function buildEndpointsForCandidate(candidate: ProcessCandidate, portList: reado
   return endpoints;
 }
 
-/**
- * 为候选进程生成本地请求端点列表。
- */
+/** 仅信任系统已确认属于该进程的端口，令牌只随登记的协议发往本机。 */
+async function readAgyEndpoint(candidate: ProcessCandidate, port: number): Promise<LocalEndpoint | null> {
+  const file = path.join(os.homedir(), ".gemini", "antigravity-cli", "daemon", "cli_" + port + ".json");
+  try {
+    const info = JSON.parse((await readFile(file, "utf8")).replace(/^\uFEFF/, ""));
+    if (info?.pid !== candidate.pid || typeof info.csrfToken !== "string" || !/^[!-~]+$/.test(info.csrfToken)) return null;
+    const isHttp = info.httpPort === port;
+    const isHttps = info.httpsPort === port;
+    if (isHttp === isHttps) return null;
+    return { candidate, port, protocol: isHttp ? "http" : "https", csrfToken: info.csrfToken };
+  } catch {
+    // 旧版没有登记文件，写到一半的文件也不能用或记录原文。
+    return null;
+  }
+}
+
+/** 优先使用登记的端点，其他端口沿用旧版无令牌探测。 */
 async function buildEndpointsForCandidateAsync(candidate: ProcessCandidate): Promise<LocalEndpoint[]> {
-  return buildEndpointsForCandidate(candidate, await listListeningPortsAsync(candidate.pid));
+  const ports = await listListeningPortsAsync(candidate.pid);
+  if (candidate.kind !== "cli") return buildEndpointsForCandidate(candidate, ports);
+  const endpoints = await Promise.all(ports.map(port => readAgyEndpoint(candidate, port)));
+  return [...endpoints.filter(endpoint => endpoint !== null),
+    ...buildEndpointsForCandidate(candidate, ports.filter((_, i) => !endpoints[i]))];
 }
 
 /**
  * 请求本机 Antigravity JSON 接口。
  */
-function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, timeoutMs = LOCAL_REQUEST_TIMEOUT_MS): Promise<LocalJsonResponse> {
+function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, timeoutMs = LOCAL_REQUEST_TIMEOUT_MS): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const body = JSON.stringify(ANTIGRAVITY_REQUEST_BODY);
     const headers: Record<string, string | number> = {
@@ -411,6 +425,8 @@ function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, tim
 
     const options: https.RequestOptions = {
       hostname: "127.0.0.1",
+      // 同一端口可能换过进程，带令牌的请求不能复用上一次探测的连接。
+      agent: endpoint.csrfToken ? false : undefined,
       port: endpoint.port,
       path: requestPath,
       method: "POST",
@@ -423,14 +439,11 @@ function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, tim
       const chunks: Buffer[] = [];
       res.on("data", (chunk) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
       res.on("end", () => {
-        const raw = Buffer.concat(chunks).toString("utf8");
-        let data: any = null;
-        try { data = raw ? JSON.parse(raw) : null; } catch {}
         if (res.statusCode !== 200) {
-          reject(Object.assign(new Error(`HTTP ${res.statusCode}: ${raw.slice(0, 200)}`), { httpStatus: res.statusCode || 0 }));
+          reject(Object.assign(new Error("HTTP " + res.statusCode), { httpStatus: res.statusCode || 0 }));
           return;
         }
-        resolve({ status: res.statusCode || 0, data, raw });
+        try { resolve(JSON.parse(Buffer.concat(chunks).toString("utf8"))); } catch { resolve(null); }
       });
     });
     req.on("error", reject);
@@ -442,21 +455,24 @@ function requestLocalJsonAsync(endpoint: LocalEndpoint, requestPath: string, tim
   });
 }
 
-/**
- * 按优先级从一个端点读取用量快照；responded 表示该端口确实按此协议返回了 HTTP 响应。
- */
-async function fetchSnapshotFromEndpointAsync(endpoint: LocalEndpoint, launched: boolean): Promise<{ snapshot: AntigravityUsageSnapshot | null; responded: boolean }> {
-  const attempts: Array<{ path: string; rawSource: AntigravityUsageSnapshot["rawSource"] }> = [
-    { path: QUOTA_SUMMARY_PATH, rawSource: "quota-summary" },
-    { path: GET_USER_STATUS_PATH, rawSource: "user-status" },
-    { path: COMMAND_MODEL_CONFIG_PATH, rawSource: "command-model-configs" },
-  ];
+/** 账号页优先选同一响应同时包含邮箱和额度的接口，顶栏保留分组额度优先。 */
+function usageEndpoints(includeAccount: boolean) {
+  const summary = { path: QUOTA_SUMMARY_PATH, rawSource: "quota-summary" } as const;
+  const status = { path: GET_USER_STATUS_PATH, rawSource: "user-status" } as const;
+  const models = { path: COMMAND_MODEL_CONFIG_PATH, rawSource: "command-model-configs" } as const;
+  return includeAccount ? [status, summary, models] : [summary, status, models];
+}
+
+/** 从单个端点读取用量，不把一个服务的邮箱和另一个服务的额度拼在一起。 */
+async function fetchSnapshotFromEndpointAsync(endpoint: LocalEndpoint, launched: boolean, includeAccount: boolean): Promise<{ snapshot: AntigravityUsageSnapshot | null; responded: boolean }> {
   let responded = false;
-  for (const attempt of attempts) {
+  for (const attempt of usageEndpoints(includeAccount)) {
     try {
-      const res = await requestLocalJsonAsync(endpoint, attempt.path);
+      const data = await requestLocalJsonAsync(endpoint, attempt.path);
       responded = true;
-      const parsed = parseAntigravityUsageResponse(res.data, attempt.rawSource, endpoint.candidate, launched);
+      const parsed = parseAntigravityUsageResponse(data, attempt.rawSource, endpoint.candidate, launched);
+      // 异常服务可能把请求头回显到邮箱、套餐或模型名等可见字段。
+      if (parsed && endpoint.csrfToken && JSON.stringify(parsed).includes(JSON.stringify(endpoint.csrfToken).slice(1, -1))) continue;
       if (parsed && parsed.windows.length > 0) return { snapshot: parsed, responded };
     } catch (error) {
       if ((error as any)?.httpStatus) responded = true;
@@ -468,15 +484,15 @@ async function fetchSnapshotFromEndpointAsync(endpoint: LocalEndpoint, launched:
 /**
  * 从当前已运行的本地服务读取用量。
  */
-async function fetchFromRunningLocalServicesAsync(launched = false): Promise<AntigravityUsageSnapshot | null> {
-  const candidates = await listProcessCandidatesAsync();
+async function fetchFromRunningLocalServicesAsync(launched: boolean, includeAccount: boolean): Promise<AntigravityUsageSnapshot | null> {
+  const candidates = await listProcessCandidatesAsync(includeAccount);
   for (const candidate of candidates) {
     const endpoints = await buildEndpointsForCandidateAsync(candidate);
     // 端口已用 HTTPS 正常应答时不再改用 HTTP 试探：agy 会把这种明文请求记成 TLS handshake error 刷到用户终端里。
     const httpsPorts = new Set<number>();
     for (const endpoint of endpoints) {
       if (endpoint.protocol === "http" && httpsPorts.has(endpoint.port)) continue;
-      const { snapshot, responded } = await fetchSnapshotFromEndpointAsync(endpoint, launched);
+      const { snapshot, responded } = await fetchSnapshotFromEndpointAsync(endpoint, launched, includeAccount);
       if (snapshot) return snapshot;
       if (responded && endpoint.protocol === "https") httpsPorts.add(endpoint.port);
     }
@@ -786,6 +802,8 @@ async function ensureAgyWarmSessionAsync(): Promise<void> {
   const env = await refreshWindowsEnvironment({ ...process.env });
   const agyPath = await resolveAgyPathAsync(env);
   if (!agyPath) throw new Error("ANTIGRAVITY_CLI_NOT_FOUND");
+  // 账号页与顶栏可能同时探测，避免等待路径期间重复启动，遗留无人管理的进程。
+  if (isWarmAgySessionAlive()) return;
 
   const cwd = os.homedir();
   const launch = resolveAgyPtyCommand(agyPath);
@@ -814,12 +832,12 @@ async function ensureAgyWarmSessionAsync(): Promise<void> {
 /**
  * 等待临时启动的 agy 本地额度服务就绪。
  */
-async function waitForLaunchedAgySnapshotAsync(): Promise<AntigravityUsageSnapshot | null> {
+async function waitForLaunchedAgySnapshotAsync(includeAccount: boolean): Promise<AntigravityUsageSnapshot | null> {
   const deadline = Date.now() + AGY_READY_TIMEOUT_MS;
   let lastError: unknown = null;
   while (Date.now() < deadline) {
     try {
-      const snapshot = await fetchFromRunningLocalServicesAsync(true);
+      const snapshot = await fetchFromRunningLocalServicesAsync(true, includeAccount);
       if (snapshot) return snapshot;
     } catch (error) {
       lastError = error;
@@ -835,13 +853,13 @@ async function waitForLaunchedAgySnapshotAsync(): Promise<AntigravityUsageSnapsh
 /**
  * 获取 Antigravity 用量快照：先复用本地服务，失败后临时启动 agy。
  */
-export async function getAntigravityUsageSnapshotAsync(): Promise<AntigravityUsageSnapshot> {
+export async function getAntigravityUsageSnapshotAsync(includeAccount = false): Promise<AntigravityUsageSnapshot> {
   return perfLogger.time("[antigravity] usage snapshot", async () => {
-    const local = await fetchFromRunningLocalServicesAsync(false);
+    const local = await fetchFromRunningLocalServicesAsync(false, includeAccount);
     if (local) return local;
 
     await ensureAgyWarmSessionAsync();
-    const launched = await waitForLaunchedAgySnapshotAsync();
+    const launched = await waitForLaunchedAgySnapshotAsync(includeAccount);
     if (launched) {
       scheduleWarmAgyShutdown();
       return launched;
@@ -851,6 +869,8 @@ export async function getAntigravityUsageSnapshotAsync(): Promise<AntigravityUsa
 }
 
 export const __antigravityUsageTest = {
+  usageEndpoints,
+  prioritizeProcessCandidates,
   buildEndpointsForCandidate,
   fractionToRemainingPercent,
   parseQuotaSummaryWindows,

@@ -94,6 +94,11 @@ type GeminiUsageCacheEntry = {
 
 const GEMINI_USAGE_CACHE = new Map<string, GeminiUsageCacheEntry>();
 
+/** 设置页换号时顶栏可能未选中本引擎，清掉旧账号的读数。 */
+export function clearGeminiUsageCache() {
+  GEMINI_USAGE_CACHE.clear();
+}
+
 function readGeminiUsageCache(envKey: string): GeminiUsageCacheEntry {
   const cached = GEMINI_USAGE_CACHE.get(envKey);
   if (cached) return cached;
@@ -122,6 +127,12 @@ function useGeminiUsageCached(envKey: string): [FetchState<GeminiQuotaSnapshot>,
     try {
       const res = await window.host.gemini.getUsage();
       if (!isCurrent()) return;
+      // 鉴权与额度之间切换了发行版，不能把新读数写入旧环境的缓存。
+      if (res.distro && resolveGeminiEnvKey("wsl", res.distro).toLowerCase() !== envKey.toLowerCase()) {
+        GEMINI_USAGE_CACHE.delete(envKey);
+        setState({ loading: false, error: null, data: null });
+        return;
+      }
       if (res.ok) {
         const entry: GeminiUsageCacheEntry = { attemptedAt: now, error: null, data: res.snapshot ?? null };
         GEMINI_USAGE_CACHE.set(envKey, entry);

@@ -7,6 +7,7 @@ import * as messages from "@/lib/message-dialog";
 import { previewAppLanguage } from "@/i18n/setup";
 import { createRoot } from "react-dom/client";
 import { expect, it, vi } from "vitest";
+import { MessageDialogHost } from "@/components/ui/message-dialog";
 import SettingsDialog, { type SettingsDialogProps } from "./settings-dialog";
 import { TraySection } from "./tray-section";
 import { readFileSync } from "node:fs";
@@ -16,6 +17,93 @@ import { normalizeCapture } from "../../../../electron/captureSettings";
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 vi.mock("@/i18n/setup", () => ({ listAvailableLanguages: async () => ["en", "zh"], previewAppLanguage: vi.fn() }));
+
+it("账号页等三秒再确认，只有勾选不再提醒并继续才保存", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.useFakeTimers({ toFake: ["setInterval", "clearInterval"] });
+  const confirmedStartupOptions = ["aiControl", "experimentalAccounts"];
+  const getUsageAuth = vi.fn().mockResolvedValue({ ok: false });
+  const update = vi.fn(async ({ confirmedStartupOptions: additions }: { confirmedStartupOptions: string[] }) => {
+    confirmedStartupOptions.push(...additions);
+    return { confirmedStartupOptions };
+  });
+  vi.stubGlobal("host", {
+    settings: { get: vi.fn(async () => ({ confirmedStartupOptions })), update },
+    providers: { getUsageAuth },
+  });
+  const root = createRoot(document.createElement("div"));
+  const values = { locale: "en" } as SettingsDialogProps["values"];
+
+  /** 用不同的键重新挂载设置窗口，确认记录来自应用设置。 */
+  const render = (key: number) => act(async () => root.render(<>
+    <SettingsDialog key={key} open values={values} onOpenChange={vi.fn()} onSave={vi.fn()} />
+    <MessageDialogHost />
+  </>));
+  /** 点击指定栏目。 */
+  const select = (name: string) => act(async () => {
+    Array.from(document.querySelectorAll<HTMLButtonElement>("nav button"))
+      .find(button => button.textContent === "settings:sections." + name + ".title")!.click();
+  });
+  /** 读取当前栏目。 */
+  const active = () => document.querySelector('nav [aria-current="page"]')?.textContent;
+  /** 查找设置窗口上方的风险弹窗。 */
+  const popup = () => document.querySelector('[role="alertdialog"]');
+  /** 读取弹窗中的确认按钮及禁用状态。 */
+  const continueButton = () => popup()?.querySelector<HTMLButtonElement>("button:not([data-cf-dialog-cancel])");
+  /** 读取弹窗中不再提醒的勾选项。 */
+  const dontRemind = () => popup()?.querySelector<HTMLInputElement>('input[type="checkbox"]');
+  try {
+    await render(1);
+    await select("notifications");
+    await select("accounts");
+    expect(popup()?.textContent).toContain("settings:accounts.experimentalNotice");
+    expect(popup()?.textContent).toContain("settings:accounts.experimentalDontRemind");
+    expect(dontRemind()?.checked).toBe(false);
+    expect(continueButton()?.disabled).toBe(true);
+    expect(getUsageAuth).not.toHaveBeenCalled();
+    await act(async () => { vi.advanceTimersByTime(2999); });
+    expect(continueButton()?.disabled).toBe(true);
+    await act(async () => continueButton()!.click());
+    expect(update).not.toHaveBeenCalled();
+    await act(async () => dontRemind()!.click());
+    expect(dontRemind()?.checked).toBe(true);
+    await act(async () => popup()!.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
+    expect(popup()).toBeNull();
+    expect(active()).toBe("settings:sections.notifications.title");
+    expect(getUsageAuth).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+
+    await select("accounts");
+    expect(continueButton()?.disabled).toBe(true);
+    expect(dontRemind()?.checked).toBe(false);
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    expect(continueButton()?.disabled).toBe(false);
+    await act(async () => continueButton()!.click());
+    expect(update).not.toHaveBeenCalled();
+    expect(active()).toBe("settings:sections.accounts.title");
+    expect(getUsageAuth).toHaveBeenCalled();
+
+    await render(2);
+    await select("accounts");
+    expect(dontRemind()?.checked).toBe(false);
+    await act(async () => dontRemind()!.click());
+    await act(async () => { vi.advanceTimersByTime(3000); });
+    await act(async () => continueButton()!.click());
+    expect(update.mock.calls).toEqual([[{ confirmedStartupOptions: ["experimentalAccountsDontRemind"] }]]);
+    expect(active()).toBe("settings:sections.accounts.title");
+
+    await render(3);
+    await select("accounts");
+    expect(popup()).toBeNull();
+    expect(active()).toBe("settings:sections.accounts.title");
+    expect(update).toHaveBeenCalledOnce();
+  } finally {
+    if (popup()) await act(async () => popup()!.querySelector<HTMLButtonElement>("[data-cf-dialog-cancel]")!.click());
+    act(() => root.unmount());
+    vi.useRealTimers();
+    vi.unstubAllGlobals();
+  }
+});
 
 it("滚动只发生在设置正文，无障碍标题的定位不能逃到弹窗外层", () => {
   const style = document.createElement("style");

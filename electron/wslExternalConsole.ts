@@ -7,6 +7,9 @@ import os from "node:os";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { quoteShArg } from "./codex/config";
+import { DEFAULT_BILLING_BASE_URL } from "./grok/usage";
+import { CODEX_AUTH_VARIABLES, wslEnvProbe, type WslLoginGuard } from "./providers/usageAuth";
+import { buildWslLoginProbe } from "./providers/wslLogin";
 import { quoteWindowsNativeArgument } from "./shells";
 
 /** 引用 PowerShell 单引号字符串。 */
@@ -14,9 +17,30 @@ function quotePowerShell(value: string): string {
   return `'${value.replace(/'/g, "''")}'`;
 }
 
+/** 在交互外壳加载配置后，用登录程序实际继承的目录和鉴权变量复核放行条件。 */
+function loginProbe(codexPath?: string, grok?: { home: string; file: string }, guard?: WslLoginGuard) {
+  /** 路径转换失败也要停止，不能把空结果当成匹配。 */
+  const samePath = (expression: string, expected: string) =>
+    `dir=$(wslpath -w "${expression}") && [ "$dir" = ${quoteShArg(expected)} ]`;
+  const checks = grok ? [
+    samePath('${GROK_HOME:-$HOME/.grok}', grok.home),
+    samePath('${GROK_AUTH_PATH:-${GROK_HOME:-$HOME/.grok}/auth.json}', grok.file),
+    '[ -z "${XAI_API_KEY:-}${GROK_API_KEY:-}${CURSOR_API_KEY:-}${GROK_OIDC_ISSUER:-}${GROK_OIDC_CLIENT_ID:-}${CURSOR_AUTH_TOKEN:-}" ]',
+    '[ -z "${GROK_CLI_CHAT_PROXY_BASE_URL:-}" ] || [ "${GROK_CLI_CHAT_PROXY_BASE_URL%/}" = ' + quoteShArg(DEFAULT_BILLING_BASE_URL) + ' ]',
+  ] : codexPath ? [
+    samePath('${CODEX_HOME:-$HOME/.codex}/auth.json', codexPath),
+    '[ -z "' + CODEX_AUTH_VARIABLES.map(name => '${' + name + ':-}').join("") + '" ]',
+  ] : guard ? [
+    samePath(guard.homeExpression, guard.home),
+    `[ "$(${guard.variables.map(wslEnvProbe).join("\n")})" = ${quoteShArg(guard.present.join("\n"))} ]`,
+  ] : [];
+  return checks.length ? buildWslLoginProbe(checks.join(" || exit 1\n")) : "";
+}
+
 /** 用 Windows 本地文件握手，记录终端里的实际 wsl.exe PID 并在首条命令前安装通知。 */
 export async function createWslExternalConsole(
   wslExe: string, wslArgs: string[], cdCommand: string, startupCmd: string, useCodexNotifications: boolean,
+  codexLoginAuthPath?: string, grokLogin?: { home: string; file: string }, loginGuard?: WslLoginGuard,
 ) {
   const folder = await fs.mkdtemp(path.join(os.tmpdir(), "codexflow-wsl-"));
   const pidFile = path.join(folder, "pid");
@@ -25,24 +49,28 @@ export async function createWslExternalConsole(
   const legacyFile = path.join(folder, "start-legacy");
   const failedFile = path.join(folder, "failed");
   const tabId = `wsl-external-${randomUUID()}`;
+  const probe = loginProbe(codexLoginAuthPath, grokLogin, loginGuard);
+  const waitForRelease = useCodexNotifications || !!probe;
   const shell = [
     cdCommand,
     `cf_gate=$(wslpath -u ${quoteShArg(folder)}) || cf_gate=`,
-    ...(useCodexNotifications ? ["cf_ready=0"] : []),
+    ...(waitForRelease ? ["cf_ready=0"] : []),
     'if [ -n "$cf_gate" ]',
     'then',
     '  printf "%s" "$WSL_DISTRO_NAME" > "$cf_gate/ready"',
-    ...(useCodexNotifications ? [
+    ...(waitForRelease ? [
       "  for cf_attempt in {1..100}",
       "  do",
-      '    if [ -f "$cf_gate/start-legacy" ]',
-      "    then",
-      "      export CODEXFLOW_NOTIFY_LEGACY=1",
-      "      cf_ready=1",
-      "      break",
-      '    elif [ -f "$cf_gate/start" ]',
-      "    then",
-      "      unset CODEXFLOW_NOTIFY_LEGACY",
+      ...(useCodexNotifications ? [
+        '    if [ -f "$cf_gate/start-legacy" ]',
+        "    then",
+        "      export CODEXFLOW_NOTIFY_LEGACY=1",
+        "      cf_ready=1",
+        "      break",
+        '    elif [ -f "$cf_gate/start" ]',
+        "    then",
+        "      unset CODEXFLOW_NOTIFY_LEGACY",
+      ] : ['    if [ -f "$cf_gate/start" ]', "    then"]),
       "      cf_ready=1",
       "      break",
       '    elif [ -f "$cf_gate/failed" ]',
@@ -51,6 +79,8 @@ export async function createWslExternalConsole(
       "    fi",
       "    sleep 0.25",
       "  done",
+    ] : []),
+    ...(useCodexNotifications ? [
       `  export CODEXFLOW_NOTIFY_TAB_ID=${quoteShArg(tabId)}`,
       "  export CODEXFLOW_NOTIFY_PROVIDER_ID=codex",
       `  if CODEXFLOW_NOTIFY_DIR=$(wslpath -u ${quoteShArg(path.join(os.homedir(), ".codex"))})`,
@@ -64,6 +94,13 @@ export async function createWslExternalConsole(
       "then",
       "  printf '%s\\n' 'CodexFlow: notification setup failed. Start Codex manually.' >&2",
       "  exec bash",
+      "fi",
+    ] : []),
+    ...(probe ? [
+      'if [ "$cf_ready" != 1 ] || ! ' + probe,
+      "then",
+      "  printf '%s\\n' 'CodexFlow: login environment changed. Refresh accounts and retry.' >&2",
+      "  exec bash || exit 1",
       "fi",
     ] : []),
     startupCmd,
@@ -113,7 +150,7 @@ export async function createWslExternalConsole(
     return "";
   }
 
-  /** 通知配置和读取偏移就绪后放行 Codex，并传递旧版回调所需的开关。 */
+  /** 主进程复核后放行命令，Codex 另需传递旧版回调开关。 */
   async function release(legacy: string | null): Promise<void> {
     if (isActive()) await fs.writeFile(legacy === null ? failedFile : legacy === "1" ? legacyFile : startFile, "", "utf8");
   }

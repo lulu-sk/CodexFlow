@@ -17,6 +17,7 @@ import {
   formatWindowLabel,
   resolveDominantUsageWindow,
   isCodexAccountSignedIn,
+  codexRuntimeChanged,
   translateRateLimitError,
   translateCodexBridgeError,
   CODEX_RATE_REFRESH_EVENT,
@@ -71,6 +72,12 @@ type CodexAccountCacheEntry = {
 
 const CODEX_ACCOUNT_CACHE = new Map<string, CodexAccountCacheEntry>();
 
+/** 设置页换号时顶栏可能未选中本引擎，清掉旧账号的读数。 */
+export function clearCodexUsageCache() {
+  CODEX_ACCOUNT_CACHE.clear();
+  CODEX_RATE_CACHE.clear();
+}
+
 /**
  * 读取 Codex 账号缓存（按 envKey 区分），用于避免重复拉取账号信息。
  */
@@ -85,7 +92,7 @@ function readCodexAccountCache(envKey: string): CodexAccountCacheEntry {
 /**
  * 使用带缓存的 Codex 账号状态：用于在顶部栏用量面板展示“状态/套餐”。
  */
-function useCodexAccountCached(envKey: string, showUsage: boolean): [
+function useCodexAccountCached(envKey: string, showUsage: boolean, runtimeId?: string): [
   FetchState<CodexAccountInfo>,
   () => void,
   { attempted: boolean },
@@ -111,6 +118,11 @@ function useCodexAccountCached(envKey: string, showUsage: boolean): [
     try {
       const res = await window.host.codex.getAccountInfo();
       if (!isCurrent()) return;
+      if (codexRuntimeChanged(runtimeId, res.runtimeId)) {
+        CODEX_ACCOUNT_CACHE.delete(envKey);
+        setState({ loading: false, error: null, data: null });
+        return;
+      }
       if (res.ok) {
         const entry: CodexAccountCacheEntry = { attemptedAt: now, error: null, data: res.info ?? null };
         CODEX_ACCOUNT_CACHE.set(envKey, entry);
@@ -128,7 +140,7 @@ function useCodexAccountCached(envKey: string, showUsage: boolean): [
       CODEX_ACCOUNT_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey]);
+  }, [beginRequest, envKey, runtimeId]);
 
   // 监听“账号已切换”事件：清空缓存并立即重新拉取
   useEffect(() => {
@@ -206,7 +218,7 @@ type CodexRateLoadPolicy = "always" | "ifMissing" | "never";
 /**
  * 使用带缓存的 Codex 用量状态：避免组件反复挂载时重复拉取；支持“仅首次无缓存时自动拉取”。
  */
-function useCodexRateCached(envKey: string, showUsage = true): [
+function useCodexRateCached(envKey: string, showUsage = true, runtimeId?: string): [
   FetchState<CodexRateLimitSnapshot>,
   () => void,
   { attempted: boolean },
@@ -241,6 +253,11 @@ function useCodexRateCached(envKey: string, showUsage = true): [
     try {
       const res = await window.host.codex.getRateLimit();
       if (!isCurrent()) return;
+      if (codexRuntimeChanged(runtimeId, res.runtimeId)) {
+        CODEX_RATE_CACHE.delete(envKey);
+        setState({ loading: false, error: null, data: null });
+        return;
+      }
       if (res.ok) {
         const entry: CodexRateCacheEntry = { attemptedAt: now, error: null, data: res.snapshot ?? null };
         CODEX_RATE_CACHE.set(envKey, entry);
@@ -258,7 +275,7 @@ function useCodexRateCached(envKey: string, showUsage = true): [
       CODEX_RATE_CACHE.set(envKey, entry);
       setState({ loading: false, error: errorText, data: null });
     }
-  }, [beginRequest, envKey]);
+  }, [beginRequest, envKey, runtimeId]);
 
   // 监听“账号已切换”事件：清空缓存并立即重新拉取用量
   useEffect(() => {
@@ -359,6 +376,7 @@ export type CodexUsageHoverCardProps = {
   className?: string;
   terminalMode?: TerminalMode;
   distro?: string;
+  runtimeId?: string;
   renderTrigger: (args: CodexUsageHoverCardTriggerArgs) => React.ReactNode;
   panelAlign?: "start" | "end";
   loadPolicy?: CodexRateLoadPolicy;
@@ -379,6 +397,7 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   className,
   terminalMode,
   distro,
+  runtimeId,
   renderTrigger,
   panelAlign = "start",
   loadPolicy = "always",
@@ -388,9 +407,13 @@ export const CodexUsageHoverCard: React.FC<CodexUsageHoverCardProps> = ({
   ultrafast,
 }) => {
   const { t } = useTranslation(["common", "settings"]);
-  const envKey = useMemo(() => resolveCodexEnvKey(terminalMode, distro), [terminalMode, distro]);
-  const [rateState, reloadRate] = useCodexRateCached(envKey, showUsage);
-  const [accountState, reloadAccount, accountMeta] = useCodexAccountCached(envKey, showUsage);
+  // 同一终端切换登录目录后，账号和额度必须同时使用新缓存。
+  const envKey = useMemo(() => {
+    const env = resolveCodexEnvKey(terminalMode, distro);
+    return runtimeId ? JSON.stringify([env, runtimeId]) : env;
+  }, [terminalMode, distro, runtimeId]);
+  const [rateState, reloadRate] = useCodexRateCached(envKey, showUsage, runtimeId);
+  const [accountState, reloadAccount, accountMeta] = useCodexAccountCached(envKey, showUsage, runtimeId);
   const usageVisible = showUsage && accountState.data?.authMode !== "apiKey";
   const hover = useHoverCard();
   const [keyboardOpen, setKeyboardOpen] = useState(false);

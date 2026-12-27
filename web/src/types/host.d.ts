@@ -1107,6 +1107,8 @@ export type ClaudeUsageWindow = {
 
 export type ClaudeUsageSnapshot = {
   providerId: "claude";
+  accountEmail?: string;
+  planName?: string;
   source: "oauth-api" | "oauth-api-cache" | "ccline-cache" | "tmux-capture";
   collectedAt: number;
   cachedAt?: number | null;
@@ -1128,6 +1130,7 @@ export type GeminiQuotaBucket = {
 
 export type GeminiQuotaSnapshot = {
   providerId: "gemini";
+  accountEmail?: string;
   collectedAt: number;
   projectId?: string | null;
   tierId?: string | null;
@@ -1158,7 +1161,8 @@ export type AntigravityUsageSnapshot = {
 
 export type GrokUsageSnapshot = {
   providerId: "grok";
-  source: "billing-api" | "billing-cache";
+  source: "billing-api" | "billing-cache" | "grok-cli";
+  accountId?: string;
   collectedAt: number;
   updatedAt: number;
   accountEmail: string | null;
@@ -1178,25 +1182,39 @@ export type GrokUsageSnapshot = {
   };
 };
 
+export type SubscriptionAccount = {
+  id: string;
+  email?: string | null;
+  plan?: string | null;
+  snapshot?: ClaudeUsageSnapshot | GeminiQuotaSnapshot | AntigravityUsageSnapshot | GrokUsageSnapshot;
+  observedAt?: number;
+  expired?: boolean;
+};
+
 export interface CodexAPI {
-  getAccountInfo(): Promise<{ ok: boolean; info?: CodexAccountInfo; error?: string }>;
-  getRateLimit(): Promise<{ ok: boolean; snapshot?: CodexRateLimitSnapshot; error?: string }>;
+  getAccountInfo(source?: "settings"): Promise<{ ok: boolean; info?: CodexAccountInfo; recovery?: CodexAccountInfo; checkDaemon?: boolean; runtimeId?: string; error?: string }>;
+  getRateLimit(source?: "settings"): Promise<{ ok: boolean; snapshot?: CodexRateLimitSnapshot; info?: CodexAccountInfo; runtimeId?: string; error?: string }>;
   /** 在后台准备当前项目的 Ultrafast 清单。 */
   warmUltrafastCatalog(args: {
     wslPath?: string; winPath?: string; enabling?: boolean; terminal?: string; distro?: string; startupCmd?: string;
     terminalProxyEnabled?: boolean;
   }): Promise<boolean>;
   listAuthBackups(): Promise<{ ok: boolean; items?: CodexAuthBackupItem[]; error?: string }>;
-  applyAuthBackup(args: { id: string }): Promise<{ ok: boolean; error?: string }>;
+  getBackupUsage(id: string): Promise<{ ok: boolean; snapshot?: CodexRateLimitSnapshot; expired?: boolean }>;
+  inspectDaemon(runtimeId?: string): Promise<{ ok: true; ticket: string; runtime: string; terminals: string[] } | { ok: false }>;
+  restartDaemon(ticket: string): Promise<{ ok: boolean }>;
+  beforeLogin(args: { expected: CodexAccountInfo | null; runtimeId?: string }): Promise<{ ok: boolean; error?: string }>;
+  onLoginComplete(callback: () => void): () => void;
+  applyAuthBackup(args: { id: string; expected: CodexAccountInfo | null; runtimeId?: string }): Promise<{ ok: boolean; error?: string }>;
   deleteAuthBackup(args: { id: string }): Promise<{ ok: boolean; error?: string }>;
 }
 
 export interface ClaudeAPI {
-  getUsage(): Promise<{ ok: boolean; snapshot?: ClaudeUsageSnapshot; error?: string }>;
+  getUsage(source?: "settings"): Promise<{ ok: boolean; snapshot?: ClaudeUsageSnapshot; apiKey?: boolean; distro?: string; error?: string }>;
 }
 
 export interface GeminiAPI {
-  getUsage(): Promise<{ ok: boolean; snapshot?: GeminiQuotaSnapshot; error?: string }>;
+  getUsage(source?: "settings"): Promise<{ ok: boolean; snapshot?: GeminiQuotaSnapshot; apiKey?: boolean; distro?: string; error?: string }>;
 }
 
 /** Antigravity API Key 配置（不含 Key 本身，只有掩码提示）。 */
@@ -1217,7 +1235,7 @@ export type AntigravityKeyProfilesState = {
 export type AntigravityKeyProfilesResult = { ok: boolean; state?: AntigravityKeyProfilesState; error?: string };
 
 export interface AntigravityAPI {
-  getUsage(): Promise<{ ok: boolean; snapshot?: AntigravityUsageSnapshot; error?: string }>;
+  getUsage(source?: "settings"): Promise<{ ok: boolean; snapshot?: AntigravityUsageSnapshot; apiKey?: boolean; distro?: string; error?: string }>;
   keys: {
     list(): Promise<AntigravityKeyProfilesResult>;
     /** 编辑时 apiKey 留空表示保留原 Key。 */
@@ -1228,7 +1246,7 @@ export interface AntigravityAPI {
 }
 
 export interface GrokAPI {
-  getUsage(): Promise<{ ok: boolean; snapshot?: GrokUsageSnapshot; apiKey?: boolean; error?: string }>;
+  getUsage(source?: "settings"): Promise<{ ok: boolean; snapshot?: GrokUsageSnapshot; apiKey?: boolean; runtimeId?: string; distro?: string; error?: string }>;
 }
 
 export type ProjectPreferredIde = BuiltinIdeId;
@@ -1314,7 +1332,7 @@ export interface UtilsAPI {
   /** 设置或清除指定项目根目录的 IDE 绑定（清除时需显式传入 null）。 */
   setProjectPreferredIde(projectPath: string, config: ProjectIdePreference | ProjectPreferredIde | null): Promise<{ ok: boolean; error?: string }>;
   openExternalUrl(url: string): Promise<{ ok: boolean; error?: string }>;
-  openExternalConsole(args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }): Promise<{ ok: boolean; error?: string }>;
+  openExternalConsole(args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string; source?: "accountLogin"; loginHint?: string; loginTicket?: string; runtimeId?: string }): Promise<{ ok: boolean; error?: string }>;
   // 兼容旧名
   openExternalWSLConsole?(args: { wslPath?: string; winPath?: string; distro?: string; startupCmd?: string }): Promise<{ ok: boolean; error?: string }>;
   pathExists(p: string, dirOnly?: boolean, windowsTerminal?: 'internal' | 'external'): Promise<{ ok: boolean; exists?: boolean; isDirectory?: boolean; isFile?: boolean; error?: string }>;
@@ -1514,7 +1532,11 @@ declare global {
         onInstallProgress(callback: (progress: import("../../../electron/providers/installPlan").InstallProgress) => void): () => void;
         modelReceipt(id: string): Promise<{ ok: true; receipt: import("../../../electron/providers/modelReceipt").ModelReceipt } | { ok: false }>;
         listModels(args: import("../../../electron/providers/modelCatalog").ModelListRequest): Promise<import("../../../electron/providers/modelCatalog").ModelListResult>;
-        getUsageAuth(providerId: "codex" | "claude" | "gemini" | "antigravity"): Promise<{ ok: boolean; apiKey?: boolean }>;
+        getUsageAuth(providerId: "codex" | "claude" | "gemini" | "antigravity", source?: "settings"): Promise<{ ok: boolean; apiKey?: boolean; distro?: string; runtimeId?: string }>;
+        accounts(request: { providerId: "claude" | "gemini" | "antigravity" | "grok"; action: "list" | "remove" | "beforeLogin" | "apply"; id?: string; expected?: string | null; runtimeId?: string }): Promise<{
+          ok: boolean; items?: SubscriptionAccount[]; current?: string | null; currentEmail?: string | null; service?: boolean;
+          distro?: string; runtimeId?: string; loginTicket?: string; error?: string;
+        }>;
       };
       codex: CodexAPI;
       claude: ClaudeAPI;

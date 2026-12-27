@@ -12,14 +12,15 @@ import { cn } from "@/lib/utils";
 import type { AppSettings, ProviderEnv, ProviderItem } from "@/types/host";
 import { getBuiltInProviders } from "@/lib/providers/builtins";
 import { resolveProvider } from "@/lib/providers/resolve";
+import { ACCOUNT_USAGE_REFRESH } from "@/lib/providers/account-usage";
 import type { ThemeMode } from "@/lib/theme";
-import { CodexUsageHoverCard, type CodexUsageHoverCardProps } from "@/components/topbar/codex-status";
-import { ClaudeUsageHoverCard } from "@/components/topbar/claude-status";
-import { GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
-import { AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
+import { clearCodexUsageCache, CodexUsageHoverCard, type CodexUsageHoverCardProps } from "@/components/topbar/codex-status";
+import { clearClaudeUsageCache, ClaudeUsageHoverCard } from "@/components/topbar/claude-status";
+import { clearGeminiUsageCache, GeminiUsageHoverCard } from "@/components/topbar/gemini-status";
+import { clearAntigravityUsageCache, AntigravityUsageHoverCard } from "@/components/topbar/antigravity-status";
 import { AntigravityKeyIndicator, AntigravityKeyManagerDialog, AntigravityKeySection } from "@/components/topbar/antigravity-key-switcher";
 import { GrokUsageHoverCard } from "@/components/topbar/grok-status";
-import { CODEX_AUTH_CHANGED_EVENT } from "@/lib/codex-status";
+import { CODEX_AUTH_CHANGED_EVENT, codexRuntimeChanged } from "@/lib/codex-status";
 import { useLatestRequest } from "@/lib/use-latest-request";
 
 type TerminalMode = NonNullable<AppSettings["terminal"]>;
@@ -52,36 +53,63 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
   const authProvider = activeId === "codex" || activeId === "claude" || activeId === "gemini" || activeId === "antigravity" ? activeId : null;
   const authTerminal = providerEnvs?.[activeId]?.terminal ?? terminalMode;
   const authDistro = authTerminal === "wsl" ? providerEnvs?.[activeId]?.distro ?? distro : undefined;
-  const authScope = JSON.stringify([authProvider, authTerminal, authDistro?.trim()]);
+  const followsDefault = authTerminal === "wsl" && !authDistro?.trim();
+  // 示例账号可以连续切换，保存后重新挂载用量卡，避免沿用上个账号的缓存和刷新冷却。
+  const previewRevision = (import.meta as any).env.DEV && typeof window !== "undefined"
+    ? (window.host as typeof window.host & { accountPreview?: { revision: number } })?.accountPreview?.revision : undefined;
+  const authScope = JSON.stringify([activeId, authTerminal, authDistro?.trim(), previewRevision]);
   const beginAuthRequest = useLatestRequest(authScope);
-  const [auth, setAuth] = useState<{ scope: string; apiKey: boolean; refreshUsage: boolean } | null>(null);
+  const [auth, setAuth] = useState<{ scope: string; apiKey: boolean; revision: number; distro?: string; runtimeId?: string } | null>(null);
   const activeAuth = auth?.scope === authScope ? auth : null;
 
   useEffect(() => {
-    if (!authProvider) return;
-    /** 回到应用或切换 Codex 登录后，重新确认引擎的鉴权方式。 */
-    const refresh = async () => {
+    /** 设置页完成登录后重查鉴权，仅重载选中引擎，跳过普通任务完成时的冷却。 */
+    const refresh = async (event?: Event) => {
+      const requested = event?.type === ACCOUNT_USAGE_REFRESH;
+      const changed = requested ? (event as CustomEvent).detail?.providerId : event?.type === CODEX_AUTH_CHANGED_EVENT ? "codex" : null;
+      if (changed === "codex") clearCodexUsageCache();
+      if (changed === "claude") clearClaudeUsageCache();
+      if (changed === "gemini") clearGeminiUsageCache();
+      if (changed === "antigravity") clearAntigravityUsageCache();
+      if (changed && changed !== activeId) return;
       const isCurrent = beginAuthRequest();
       let detected: boolean | undefined;
-      try {
-        const result = await window.host.providers.getUsageAuth(authProvider);
-        if (result.ok) detected = result.apiKey;
-      } catch {}
+      let resolvedDistro: string | undefined;
+      let runtimeId: string | undefined;
+      if (authProvider) {
+        try {
+          const result = await window.host.providers.getUsageAuth(authProvider);
+          if (result.ok) {
+            resolvedDistro = result.distro?.trim();
+            runtimeId = result.runtimeId;
+            detected = result.apiKey;
+          }
+        } catch {}
+      }
       if (!isCurrent()) return;
       setAuth((previous) => {
         const current = previous?.scope === authScope ? previous : null;
+        // 目录或默认发行版无法确认时隐藏旧额度，已确认的密钥模式仍保持隐藏订阅。
+        if (authProvider && detected === undefined && (!current || ((followsDefault || current.runtimeId) && !current.apiKey))) return null;
         const apiKey = detected ?? current?.apiKey ?? false;
-        return { scope: authScope, apiKey, refreshUsage: Boolean(current?.refreshUsage || (current?.apiKey && !apiKey)) };
+        const verified = detected === false || !authProvider;
+        const force = verified && (requested || current?.apiKey || (followsDefault && current?.distro !== resolvedDistro)
+          || codexRuntimeChanged(current?.runtimeId, runtimeId));
+        return { scope: authScope, apiKey, distro: resolvedDistro, runtimeId, revision: (current?.revision ?? 0) + (force ? 1 : 0) };
       });
     };
-    void refresh();
-    window.addEventListener("focus", refresh);
-    if (authProvider === "codex") window.addEventListener(CODEX_AUTH_CHANGED_EVENT, refresh);
+    if (authProvider) {
+      void refresh();
+      window.addEventListener("focus", refresh);
+    }
+    window.addEventListener(ACCOUNT_USAGE_REFRESH, refresh);
+    window.addEventListener(CODEX_AUTH_CHANGED_EVENT, refresh);
     return () => {
       window.removeEventListener("focus", refresh);
+      window.removeEventListener(ACCOUNT_USAGE_REFRESH, refresh);
       window.removeEventListener(CODEX_AUTH_CHANGED_EVENT, refresh);
     };
-  }, [authProvider, authScope, beginAuthRequest]);
+  }, [activeId, authProvider, authScope, beginAuthRequest, followsDefault]);
 
   const byId = useMemo(() => {
     const map = new Map<string, ProviderItem>();
@@ -134,11 +162,13 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
         const providerEnv = providerEnvs?.[id];
         const providerTerminalMode = providerEnv?.terminal ?? terminalMode;
         const providerDistro = typeof providerEnv?.distro === "string" ? providerEnv.distro.trim() || undefined : distro;
-        const runtime = { terminalMode: providerTerminalMode, distro: providerTerminalMode === "wsl" ? providerDistro : undefined };
+        // 用主进程确认的实际名称区分缓存，避免所有默认发行版共用空名称。
+        const resolvedDistro = selected ? activeAuth?.distro ?? providerDistro : providerDistro;
+        const runtime = { terminalMode: providerTerminalMode, distro: providerTerminalMode === "wsl" ? resolvedDistro : undefined };
         const waitingForAuth = selected && id === authProvider && !activeAuth;
         const apiKeyMode = selected && id === authProvider && activeAuth?.apiKey === true;
         const authSummary = apiKeyMode ? t("common:apiKeyMode", "API Key 模式") : undefined;
-        const loadPolicy = activeAuth?.refreshUsage ? "always" : "ifMissing";
+        const loadPolicy = previewRevision != null || activeAuth?.revision ? "always" : "ifMissing";
 
         /** 保持各引擎的选中底板一致，切换时立即更新背景。 */
         const renderButton = ({ percentLabel, summaryLabel, error, badge }: ProviderButtonStatus = {}) => {
@@ -187,6 +217,8 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
         } else if (selected && id === "codex" && (codexUltrafast || (!waitingForAuth && !apiKeyMode))) {
           content = <CodexUsageHoverCard
             {...runtime}
+            key={activeAuth?.runtimeId}
+            runtimeId={activeAuth?.runtimeId}
             showUsage={!waitingForAuth && !apiKeyMode}
             ultrafast={codexUltrafast}
             loadPolicy={loadPolicy}
@@ -227,8 +259,8 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
             case "antigravity":
               content = <>
                 <AntigravityUsageHoverCard
-                  loadPolicy="ifMissing"
-                  runtimeApiKey={waitingForAuth ? null : apiKeyMode}
+                  loadPolicy={loadPolicy}
+                  runtimeApiKey={waitingForAuth || (providerTerminalMode === "wsl" && !apiKeyMode) ? null : apiKeyMode}
                   footer={<AntigravityKeySection />}
                   renderTrigger={({ percentLabel, summaryLabel, usageState }) => renderButton({
                     percentLabel,
@@ -244,7 +276,8 @@ export const ProviderSwitcher: React.FC<ProviderSwitcherProps> = ({ activeId, pr
               content = renderButton();
           }
         }
-        return <div key={id} className="flex items-center" ref={node => {
+        const revision = selected ? activeAuth?.revision : 0;
+        return <div key={JSON.stringify([id, previewRevision, revision || 0])} className="flex shrink-0 items-center" ref={node => {
           if (node) installer.anchors.current.set(id, node);
           else installer.anchors.current.delete(id);
         }}>{content}</div>;

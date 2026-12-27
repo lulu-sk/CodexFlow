@@ -6,6 +6,7 @@ import { normalizeTerminalCapabilitySettings, type TerminalCapabilitySettings } 
 import { CONTROL_PERMISSIONS, DEFAULT_CONTROL_AUTO_ALLOW, type ControlAutoAllow } from "../../../../electron/aiControl/permissions";
 import { EditorSettingsButton } from "./editor-picker";
 import { confirmAction, showNotice } from "@/lib/message-dialog";
+import { useLatestRequest } from "@/lib/use-latest-request";
 import React, {
   useCallback,
   useEffect,
@@ -28,7 +29,6 @@ import type { TraySettings } from "../../../../electron/trayState";
 import { DEFAULT_CAPTURE, mergeCapture, type CapturePatch, type CaptureSettings } from "../../../../electron/captureSettings";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
-import { Separator } from "@/components/ui/separator";
 import { EngineFiles, loadEngineRoots, type EngineRoots } from "./engine-files";
 import { cn, formatBytes } from "@/lib/utils";
 import { HistoryCacheSection } from "./history-cache-section";
@@ -37,8 +37,8 @@ import { DEFAULT_EFFORT_APPEARANCE, type EffortAppearance } from "@/lib/effort-a
 import type { MessageSendShortcut } from "@/types/host";
 import { listAvailableLanguages, previewAppLanguage } from "@/i18n/setup";
 import { joinNativePath } from "@/lib/engine-rules";
-import { CodexAccountInline } from "@/components/topbar/codex-status";
-import { CodexAuthSwitch } from "./codex-auth-switch";
+import { AccountUsage } from "./account-usage";
+import type { InstallGate } from "@/features/engine-install/use-engine-install";
 import {
   Trash2,
   Power,
@@ -48,6 +48,7 @@ import {
   Image as ImageIcon,
   Star,
   Settings2,
+  Users,
   Cpu,
   Terminal as TerminalIcon,
   GitBranch,
@@ -135,6 +136,7 @@ export type SettingsDialogProps = {
   open: boolean;
   captureFocus?: string;
   networkFocus?: boolean;
+  installGate?: React.RefObject<InstallGate | null>;
   onOpenChange: (v: boolean) => void;
   onPreviewColors?: (colors: { theme: ThemeSetting; terminalTheme: TerminalThemeId }) => void;
   values: {
@@ -245,9 +247,15 @@ type AutoProfilesInfo = {
 
 type WorktreeProfilesInfo = AutoProfilesInfo;
 
-type SectionKey = "basic" | "providers" | "gitWorktree" | "notifications" | "terminal" | "capture" | "networkAccount" | "data";
+// 浏览器可以复用正式页面，只有早期方案对比才提供独立演示面板。
+type AccountPreview = { Panel?: React.ComponentType<{ theme: ThemeMode }>; save(): void; cancel(): void };
+const accountPreview = (import.meta as any).env.DEV && typeof window !== "undefined"
+  ? (window.host as typeof window.host & { accountPreview?: AccountPreview })?.accountPreview : undefined;
 
-const NAV_ORDER: SectionKey[] = ["basic", "providers", "gitWorktree", "terminal", "capture", "notifications", "networkAccount", "data"];
+type SectionKey = "basic" | "providers" | "accounts" | "gitWorktree" | "notifications" | "terminal" | "capture" | "networkAccount" | "data";
+
+const NAV_ORDER: SectionKey[] = ["basic", "providers", "accounts", "gitWorktree", "terminal", "capture", "notifications", "networkAccount", "data"];
+const ACCOUNTS_NOTICE_OPT_OUT_ID = "experimentalAccountsDontRemind";
 
 const DEFAULT_LANGS = ["zh", "en"];
 // 移除推荐逻辑：仅保留纯字母序
@@ -329,12 +337,17 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   onOpenChange,
   captureFocus,
   networkFocus,
+  installGate,
   onPreviewColors,
   values,
   onSave,
 }) => {
   const { t } = useTranslation(["settings", "common", "providers"]);
   const [activeSection, setActiveSection] = useState<SectionKey>("basic");
+  const beginNavigation = useLatestRequest(String(open));
+  const accountsEntryPending = useRef(false);
+  /** 安装卡片跳转到当前设置窗口内的网络页，保留未保存的编辑。 */
+  const openInstallProxy = useCallback(() => setActiveSection("networkAccount"), []);
   const [tray, setTray] = useState<Partial<TraySettings>>({});
   const [captureDraft, setCapture] = useState<CapturePatch>({});
   const [savedRecording, setSavedRecording] = useState<CaptureSettings["recording"]>();
@@ -755,6 +768,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setCapture({});
     if (captureFocus) setActiveSection("capture");
     else if (networkFocus) setActiveSection("networkAccount");
+    else if (accountPreview) setActiveSection("accounts");
 
     const activeId = String(values.providers?.activeId || "codex").trim() || "codex";
     setProvidersActiveId(activeId);
@@ -2480,15 +2494,32 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
           ),
         };
       }
+      if (key === "accounts") {
+        return {
+          key,
+          title: t("settings:sections.accounts.title"),
+          description: t(accountPreview ? "settings:accountPreview.description" : "settings:sections.accounts.desc"),
+          content: accountPreview?.Panel ? <accountPreview.Panel theme={theme === "system" ? systemTheme : theme} /> : (
+            <AccountUsage
+              initialProvider={values.providers?.activeId || "codex"}
+              environments={values.providers?.env ?? {}}
+              installGate={installGate}
+              openProxy={openInstallProxy}
+              theme={theme === "system" ? systemTheme : theme}
+              recordEnabled={codexAccount.recordEnabled}
+              onRecordEnabledChange={(recordEnabled) => setCodexAccount({ recordEnabled })}
+            />
+          ),
+        };
+      }
       if (key === "networkAccount") {
         return {
           key,
-          title: t("settings:sections.networkAccount.title"),
-          description: t("settings:sections.networkAccount.desc"),
+          title: t("settings:network.label"),
+          description: t("settings:network.desc"),
           content: (
             <div className="space-y-3">
               <section className="settings-group">
-                <h3 className="settings-heading">{t("settings:network.label")}</h3>
                 <div className="settings-body">
                   <p className="text-sm text-slate-500 dark:text-[var(--cf-text-secondary)]">{t("settings:network.desc")}</p>
                   <div className="settings-tools">
@@ -2556,25 +2587,6 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       />
                     </div>
                   </div>
-                </div>
-              </section>
-              <section className="settings-group">
-                <h3 className="settings-heading">{t("settings:codexAccount.label")}</h3>
-                <div className="settings-body">
-                  <p className="text-sm text-slate-500">{t("settings:codexAccount.help")}</p>
-                  <CodexAccountInline
-                    className="settings-inset w-full"
-                    auto={open}
-                    terminalMode={providerEnvMap["codex"]?.terminal || "wsl"}
-                    distro={(providerEnvMap["codex"]?.terminal || "wsl") === "wsl" ? (providerEnvMap["codex"]?.distro || "Ubuntu-24.04") : undefined}
-                    expanded
-                  />
-                  <Separator className="my-4" />
-                  <CodexAuthSwitch
-                    open={open}
-                    recordEnabled={codexAccount.recordEnabled}
-                    onRecordEnabledChange={(enabled) => setCodexAccount({ recordEnabled: enabled })}
-                  />
                 </div>
               </section>
             </div>
@@ -2929,6 +2941,10 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     tray, values.tray, open,
     capture,
     captureFocus,
+    installGate,
+    openInstallProxy,
+    values.providers?.activeId,
+    values.providers?.env,
     terminalFontFamily,
     terminalTheme,
     terminalCapabilities,
@@ -2984,11 +3000,48 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     }
   }, [activeSection, open]);
 
+  /** 首次进入账号页前先确认风险。取消时保留原栏目和未保存的设置。 */
+  async function selectSection(section: SectionKey) {
+    if (section !== "accounts" || accountPreview) {
+      beginNavigation();
+      setActiveSection(section);
+      return;
+    }
+    if (activeSection === "accounts" || accountsEntryPending.current) return;
+    const isCurrent = beginNavigation();
+    accountsEntryPending.current = true;
+    try {
+      const settings = window.host?.settings;
+      const saved = await settings?.get?.().catch(() => undefined);
+      if (!isCurrent()) return;
+      if (!saved?.confirmedStartupOptions?.includes(ACCOUNTS_NOTICE_OPT_OUT_ID)) {
+        let remember = false;
+        const accepted = await confirmAction({
+          title: t("settings:accounts.experimentalTitle"),
+          message: t("settings:accounts.experimentalNotice"),
+          confirmLabel: t("settings:accounts.experimentalConfirm"),
+          confirmDelaySeconds: 3,
+          checks: [{
+            label: t("settings:accounts.experimentalDontRemind"),
+            // 共用弹窗仅在勾选且确认时调用。
+            onConfirm: () => { remember = true; },
+          }],
+        });
+        if (!accepted || !isCurrent()) return;
+        if (remember) await settings?.update?.({ confirmedStartupOptions: [ACCOUNTS_NOTICE_OPT_OUT_ID] }).catch(() => undefined);
+      }
+      if (isCurrent()) setActiveSection("accounts");
+    } finally {
+      accountsEntryPending.current = false;
+    }
+  }
+
   /** 侧栏只保留栏目名称，完整说明通过悬停提示提供。 */
   const renderNavigation = () => {
     const sectionIcons: Record<SectionKey, React.ReactNode> = {
       basic: <Settings2 />,
       providers: <Cpu />,
+      accounts: <Users />,
       gitWorktree: <GitBranch />,
       terminal: <TerminalIcon />,
       capture: <Crop />,
@@ -3005,7 +3058,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             type="button"
             title={section.description}
             aria-current={activeSection === section.key ? "page" : undefined}
-            onClick={() => setActiveSection(section.key)}
+            onClick={() => void selectSection(section.key)}
           >
             {sectionIcons[section.key as SectionKey]}
             {section.title}
@@ -3018,6 +3071,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const active = sections.find((section) => section.key === activeSection) ?? sections[0];
   /** 取消、点击遮罩和按 Esc 都撤销本窗口的语言预览。 */
   const cancelSettings = () => {
+    accountPreview?.cancel();
     if (lang !== values.locale) void previewAppLanguage(values.locale);
     onOpenChange(false);
   };
@@ -3037,7 +3091,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
             <footer className="flex shrink-0 items-center justify-between gap-4 border-t border-[var(--cf-border)] px-5 py-2.5">
                 <div className="flex items-center gap-2 text-xs text-[var(--cf-text-secondary)]">
                   <Info className="h-3.5 w-3.5 shrink-0" />
-                  {t("settings:footer.note")}
+                  {t(activeSection !== "accounts" ? "settings:footer.note" : accountPreview ? "settings:accountPreview.footer" : "settings:accounts.footer")}
                 </div>
                 <div className="flex shrink-0 items-center gap-2">
                   <Button
@@ -3060,6 +3114,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                       })) return;
                       const enabling = codexUltrafastMenu && !values.codexUltrafastMenu;
                       if (enabling) setPreparingUltrafast(true);
+                      accountPreview?.save();
 	                      const saved = onSave({
 	                        providers: {
 	                          activeId: providersActiveId,

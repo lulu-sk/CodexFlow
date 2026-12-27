@@ -7,7 +7,16 @@ import { getNonYoloStartupCmd } from "@/lib/providers/yolo";
 import type { ResolvedProvider } from "@/lib/providers/resolve";
 import { installPlan, isInstallDistro, type EngineId, type InstallError, type InstallItem, type InstallProgress, type InstallRequest, type InstallResult, type Inventory } from "../../../../electron/providers/installPlan";
 
-export type InstallGate = (id: string, anchor?: HTMLElement, admin?: boolean) => boolean | Promise<boolean>;
+export type AccountInstallStatus = "present" | "missing" | "distroMissing" | "unknown";
+type AccountTarget = {
+  id: EngineId; container: HTMLElement; openProxy: () => void;
+  setNative: (native: boolean) => void;
+  update: (status: AccountInstallStatus) => void;
+};
+export type InstallGate = {
+  (id: string, anchor?: HTMLElement, admin?: boolean): boolean | Promise<boolean>;
+  watchAccount: (target: AccountTarget) => () => void;
+};
 export type InstallOptions = {
   gate: MutableRefObject<InstallGate | null>;
   useEnvironment: (id: EngineId, env: Required<ProviderEnv>) => void;
@@ -16,7 +25,7 @@ export type InstallOptions = {
   proxy: "custom" | "system" | "direct";
 };
 // 空字符串是本机，null 表示已选择 WSL，但还没有确定发行版。
-type Card = { id: EngineId; anchor?: HTMLElement; distro: string | null; admin: boolean; done?: boolean; pwsh?: boolean };
+type Card = { id: EngineId; anchor?: HTMLElement; distro: string | null; admin: boolean; done?: boolean; pwsh?: boolean; account?: AccountTarget };
 type Job = {
   id: EngineId; inventory: Inventory; request: InstallRequest; items: InstallItem[]; admin: boolean;
   progress?: InstallProgress; error?: InstallError;
@@ -41,8 +50,9 @@ function supported(id: string, providers: ResolvedProvider[]): id is EngineId {
 }
 
 /** 两个入口共用安装状态。浮层关闭时保留正在执行的任务和失败日志。 */
-export function useEngineInstall(providers: ResolvedProvider[], envs: Record<string, ProviderEnv> | undefined, options?: InstallOptions) {
-  const api = options && typeof window.host?.providers?.inspectInstall === "function" ? window.host.providers : undefined;
+export function useEngineInstall(providers: ResolvedProvider[], envs: Record<string, ProviderEnv> | undefined, control?: InstallOptions | Pick<InstallOptions, "gate" | "proxy">) {
+  const options = control && "newAgent" in control ? control : undefined;
+  const api = control && typeof window.host?.providers?.inspectInstall === "function" ? window.host.providers : undefined;
   const [checks, setChecks] = useState<Record<string, InstallResult>>({});
   const [distros, setDistros] = useState<string[] | null>([]);
   const [card, setCard] = useState<Card>();
@@ -52,6 +62,7 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
   const [checking, setChecking] = useState(false);
   const anchors = useRef(new Map<string, HTMLElement>());
   const pending = useRef(new Map<string, Promise<InstallResult>>());
+  const account = useRef<AccountTarget>();
   const sequence = useRef(0);
   const latestEnvs = useRef(envs);
   useLayoutEffect(() => { latestEnvs.current = envs; }, [envs]);
@@ -82,7 +93,8 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
 
   useEffect(() => {
     if (!api) return;
-    void inspect("");
+    // 分离窗口没有引擎顶栏，进入账号页时再检查本机。
+    if (options) void inspect("");
     return api.onInstallProgress(progress => setJob(prev => prev?.id === progress.id ? { ...prev, progress } : prev));
   }, [api]);
   useEffect(() => {
@@ -143,7 +155,7 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
   }
   /** 两个入口共享安装进度，浏览顶栏或 Windows 卡片不会启动 WSL。 */
   function open(id: string, anchor?: HTMLElement, admin = false, launch = true) {
-    if (!api || !supported(id, providers)) return false;
+    if (!options || !api || !supported(id, providers)) return false;
     const seq = ++sequence.current;
     const env = envs?.[id];
     const configured = env?.terminal === "wsl" && host?.platform !== "native" ? env.distro?.trim() || null : "";
@@ -172,7 +184,49 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
     };
     return checks[""] ? show(checks[""]) : inspect("").then(show);
   }
-  useImperativeHandle(options?.gate, () => open);
+  /** 账号页只检查当前已保存的环境。复用安装任务，离开页面时不取消后台安装。 */
+  function watchAccount(target: AccountTarget) {
+    account.current = target;
+    const { id } = target;
+    /** 本机清单不能代替 WSL 中的检测，发行版不明确时也不擅自切换。 */
+    async function check(): Promise<AccountInstallStatus> {
+      if (!api) return "unknown";
+      const builtin = supported(id, providers);
+      const local = checks[""]?.ok ? checks[""] : await inspect("");
+      if (!local.ok || account.current !== target) return "unknown";
+      target.setNative(local.inventory.platform === "native");
+      let result = local;
+      if (local.inventory.platform === "windows" && envs?.[id]?.terminal === "wsl") {
+        const configured = envs[id].distro?.trim();
+        if (!configured || !isInstallDistro(configured)) return "unknown";
+        const available = await listDistros();
+        if (!available || account.current !== target) return "unknown";
+        setDistros(available);
+        const distro = preferred(id, available);
+        // 已移除的指定发行版不能回退到默认发行版登录，自定义命令也遵守此限制。
+        if (!distro) return "distroMissing";
+        if (!builtin) return "unknown";
+        const wsl = await inspect(distro);
+        if (!wsl.ok) return wsl.error === "invalid" ? "distroMissing" : "unknown";
+        if (account.current !== target) return "unknown";
+        result = wsl;
+      }
+      if (!builtin) return "unknown";
+      if (result.inventory.versions[id]) return "present";
+      setChecking(false);
+      setCard({ id, distro: result.inventory.distro, admin: false, account: target });
+      return "missing";
+    }
+    void check().catch((): AccountInstallStatus => "unknown").then(status => {
+      if (account.current === target) target.update(status);
+    });
+    return () => {
+      if (account.current !== target) return;
+      account.current = undefined;
+      setCard(prev => prev?.account === target ? undefined : prev);
+    };
+  }
+  useImperativeHandle(control?.gate, () => Object.assign(open, { watchAccount }));
 
   /** 再点同一个胶囊收起，选中已安装引擎则交还用量面板。 */
   function pick(id: string) {
@@ -196,8 +250,21 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
     pending.current.delete(distro);
     setChecks(prev => ({ ...prev, [distro]: { ok: true, inventory } }));
     setJob(prev => matchesTarget(prev, id, distro) ? undefined : prev);
+    // 设置页使用当前终端安装，成功后直接回到账户，不改默认终端或创建代理。
+    const target = account.current;
+    const sameEnv = areProviderEnvironmentsEqual(previous, latestEnvs.current?.[id]);
+    if (target?.id === id && sameEnv) {
+      const configured = platform !== "native" && previous?.terminal === "wsl" ? previous.distro?.trim() : "";
+      if (configured?.toLowerCase() === distro.toLowerCase()) {
+        // 使重新打开设置时仍在途的旧清单失效，防止安装成功后又显示缺失。
+        account.current = undefined;
+        target.update("present");
+        setCard(prev => prev?.account === target ? undefined : prev);
+      }
+    }
+    if (origin.account) return;
     // 后台安装期间用户改了终端或发行版，只刷新清单，不覆盖新选择或弹出旧目标的新建按钮。
-    if (!areProviderEnvironmentsEqual(previous, latestEnvs.current?.[id])) return;
+    if (!sameEnv) return;
     const local = previous?.terminal === "cmd" || previous?.terminal === "windows" ? previous.terminal : versions.pwsh ? "pwsh" : "windows";
     const terminal = distro ? "wsl" : pwsh ? "pwsh" : local;
     if (platform !== "native") options!.useEnvironment(id, { terminal, distro: distro || previous?.distro || "" });
@@ -213,8 +280,14 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
     const result = await inspect(card.distro);
     if (sequence.current !== seq) return;
     setChecking(false);
+    // 安装失败后复检也超时，仍可查看日志和重试，不要把它当作已经可以登录。
+    if (cardJob?.error && !result.ok && result.error === "probe") return;
     setJob(prev => matchesTarget(prev, card.id, card.distro) ? undefined : prev);
-    if (result.ok && result.inventory.versions[card.id] && (!card.distro || cardJob)) finish(card, result.inventory);
+    if (result.ok && result.inventory.versions[card.id] && (!card.distro || cardJob || card.account)) finish(card, result.inventory);
+    else if (!result.ok && card.account && card.account === account.current) {
+      card.account.update(card.distro && result.error === "invalid" ? "distroMissing" : "unknown");
+      setCard(undefined);
+    }
   }
   /** 只发送明确勾选的依赖标志，不传递任何待执行文本。 */
   async function start(inventory: Inventory, items: InstallItem[]) {
@@ -243,7 +316,7 @@ export function useEngineInstall(providers: ResolvedProvider[], envs: Record<str
     return installPlan(id, inventory).map(step => ({ ...step, off: !!step.optional && (!inventory.winget || off.includes(step.id)) }));
   }
   return {
-    options, card, job, cardJob, ready, busy, checking, anchors, checks, host, stepsFor, missing, pick, close, target,
+    options, proxy: control?.proxy, card, job, cardJob, ready, busy, checking, anchors, checks, host, stepsFor, missing, pick, close, target,
     distros: distros ?? [], distroListFailed: distros === null,
     configuredDistro: card && envs?.[card.id]?.terminal === "wsl" ? envs[card.id].distro : undefined,
     recheck, start, finish, cancel: () => api?.cancelInstall(), dismiss: () => setReady(undefined),

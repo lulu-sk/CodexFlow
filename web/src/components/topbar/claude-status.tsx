@@ -87,6 +87,11 @@ type ClaudeUsageCacheEntry = {
 
 const CLAUDE_USAGE_CACHE = new Map<string, ClaudeUsageCacheEntry>();
 
+/** 设置页换号时顶栏可能未选中本引擎，清掉旧账号的读数。 */
+export function clearClaudeUsageCache() {
+  CLAUDE_USAGE_CACHE.clear();
+}
+
 function readClaudeUsageCache(envKey: string): ClaudeUsageCacheEntry {
   const cached = CLAUDE_USAGE_CACHE.get(envKey);
   if (cached) return cached;
@@ -115,6 +120,12 @@ function useClaudeUsageCached(envKey: string): [FetchState<ClaudeUsageSnapshot>,
     try {
       const res = await window.host.claude.getUsage();
       if (!isCurrent()) return;
+      // 鉴权与额度之间切换了发行版，不能把新读数写入旧环境的缓存。
+      if (res.distro && resolveClaudeEnvKey("wsl", res.distro).toLowerCase() !== envKey.toLowerCase()) {
+        CLAUDE_USAGE_CACHE.delete(envKey);
+        setState({ loading: false, error: null, data: null });
+        return;
+      }
       if (res.ok) {
         const entry: ClaudeUsageCacheEntry = { attemptedAt: now, error: null, data: res.snapshot ?? null };
         CLAUDE_USAGE_CACHE.set(envKey, entry);

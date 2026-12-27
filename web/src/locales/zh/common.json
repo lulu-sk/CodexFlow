@@ -56,6 +56,7 @@
   "delete": "删除",
   "discard": "放弃更改",
   "continue": "继续",
+  "confirmCountdown": "{label}（{seconds} 秒）",
   "save": "保存",
   "saving": "保存中…",
   "open": "打开",

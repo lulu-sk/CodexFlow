@@ -8,6 +8,8 @@ import fsSync from "node:fs";
 import { createHash } from "node:crypto";
 import { execFile } from "node:child_process";
 import { perfLogger } from "../log";
+import { readNativeUsageEnv } from "../providers/usageAuth";
+import { probeWslLogin } from "../providers/wslLogin";
 import { winToWslAsync } from "../wsl";
 
 export type ClaudeUsageWindow = {
@@ -23,6 +25,8 @@ export type ClaudeUsageWindow = {
 
 export type ClaudeUsageSnapshot = {
   providerId: "claude";
+  accountEmail?: string;
+  planName?: string;
   /** 数据来源：优先官方接口，缓存与 WSL 终端抓取用于兜底。 */
   source: "oauth-api" | "oauth-api-cache" | "ccline-cache" | "tmux-capture";
   /** 抓取时间（ms）。 */
@@ -42,6 +46,7 @@ export type ClaudeUsageSnapshot = {
 type ProviderRuntimeEnv = { terminal: "wsl" | "windows" | "pwsh" | "cmd"; distro?: string };
 
 let lastVerifiedUsage: { identity: string; snapshot: ClaudeUsageSnapshot } | null = null;
+let latestUsageRequest = 0;
 
 /** 解析有效百分比，缺失值保留未知，不能当作零消耗。 */
 function clampPercent(value: unknown): number | null {
@@ -89,28 +94,22 @@ function shEscape(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** 定位当前 Windows 环境使用的 Claude 配置目录。 */
-function resolveClaudeConfigDirWindows(): string {
-  const base = String(process.env.CLAUDE_CONFIG_DIR || process.env.CLAUDE_HOME || "").trim();
-  return base || path.join(os.homedir(), ".claude");
-}
-
 /** 从当前终端环境读取 Claude OAuth 身份，不跨环境读取或修改凭据。 */
 async function readClaudeOAuthTokenAsync(env: ProviderRuntimeEnv): Promise<{ token: string; expired: boolean } | null> {
   let raw: string;
   if (env.terminal === "wsl") {
-    const script = 'if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then printf "%s" "$CLAUDE_CODE_OAUTH_TOKEN"; else cat "${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/.credentials.json" 2>/dev/null || true; fi';
-    const args = [...(env.distro ? ["-d", env.distro] : []), "--", "sh", "-lc", script];
-    raw = (await execWslWithTimeoutAsync(args, 5000)).stdout;
+    const script = 'if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]; then printf "token=%s" "$CLAUDE_CODE_OAUTH_TOKEN"; else cat "${CLAUDE_CONFIG_DIR:-${CLAUDE_HOME:-$HOME/.claude}}/.credentials.json" 2>/dev/null || true; fi';
+    raw = await probeWslLogin(env.distro, script) ?? "";
+    if (/^token=\S+$/.test(raw)) return { token: raw.slice(6), expired: false };
   } else {
-    const token = String(process.env.CLAUDE_CODE_OAUTH_TOKEN || "").trim();
+    const readEnv = await readNativeUsageEnv();
+    const token = readEnv("CLAUDE_CODE_OAUTH_TOKEN");
     if (token) return { token, expired: false };
-    const configDir = resolveClaudeConfigDirWindows();
+    const configDir = readEnv("CLAUDE_CONFIG_DIR") || readEnv("CLAUDE_HOME") || path.join(os.homedir(), ".claude");
     raw = await fs.readFile(path.join(configDir, ".credentials.json"), "utf8").catch(() => "");
   }
   const text = raw.replace(/^\uFEFF/, "").trim();
-  if (!text) return null;
-  if (!text.startsWith("{")) return { token: text, expired: false };
+  if (!text.startsWith("{")) return null;
   try {
     const oauth = JSON.parse(text)?.claudeAiOauth;
     if (typeof oauth?.accessToken !== "string" || !oauth.accessToken.trim()) return null;
@@ -130,8 +129,24 @@ function parseClaudeApiWindow(value: any): ClaudeUsageWindow {
   };
 }
 
+/** 只用本次额度请求的同一令牌核对邮箱，失败时不从独立配置文件猜测归属。 */
+async function readClaudeProfile(token: string): Promise<Pick<ClaudeUsageSnapshot, "accountEmail" | "planName">> {
+  try {
+    const response = await fetch("https://api.anthropic.com/api/oauth/profile", {
+      headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", Accept: "application/json" },
+      redirect: "error", signal: AbortSignal.timeout(2500),
+    });
+    if (!response.ok) return {};
+    const { account } = await response.json() as any;
+    const email = typeof account?.email === "string" ? account.email.trim() : "";
+    if (!/^[^@\s]+@[^@\s]+$/.test(email)) return {};
+    const planName = account.has_claude_max === true ? "Max" : account.has_claude_pro === true ? "Pro" : undefined;
+    return { accountEmail: email, planName };
+  } catch { return {}; }
+}
+
 /** 使用官方 OAuth 用量接口读取当前账号的实时额度。 */
-async function fetchClaudeUsageAsync(token: string): Promise<ClaudeUsageSnapshot> {
+async function fetchClaudeUsageAsync(token: string, collectedAt: number): Promise<ClaudeUsageSnapshot> {
   const response = await fetch("https://api.anthropic.com/api/oauth/usage", {
     headers: { Authorization: `Bearer ${token}`, "anthropic-beta": "oauth-2025-04-20", Accept: "application/json" },
     signal: AbortSignal.timeout(12_000),
@@ -143,7 +158,7 @@ async function fetchClaudeUsageAsync(token: string): Promise<ClaudeUsageSnapshot
   const weekOpus = data?.seven_day_opus ? parseClaudeApiWindow(data.seven_day_opus) : null;
   if (fiveHour.usedPercent == null && sevenDay.usedPercent == null && weekOpus?.usedPercent == null)
     throw new Error("Claude 用量接口未返回有效额度");
-  return { providerId: "claude", source: "oauth-api", collectedAt: Date.now(), windows: { fiveHour, sevenDay, weekOpus } };
+  return { providerId: "claude", source: "oauth-api", collectedAt, windows: { fiveHour, sevenDay, weekOpus } };
 }
 
 /** 定位随应用打包的 Claude 终端抓取脚本。 */
@@ -198,6 +213,8 @@ async function runClaudeUsageCaptureWslAsync(
   if (obj.ok === false) {
     const hint = String(obj.hint ?? "").trim();
     const code = String(obj.error ?? "").trim();
+    // 没有抓取工具时沿用接口或登录错误，不让安装提示掩盖真实原因。
+    if (code === "tmux_not_found") return null;
     throw new Error(hint ? `${code}: ${hint}` : (code || "Claude usage capture failed"));
   }
   const sessionLeft = clampPercent(obj?.session_5h?.pct_left);
@@ -237,47 +254,48 @@ async function runClaudeUsageCaptureWslAsync(
 /**
  * 优先读取官方实时用量，仅复用相同凭据的短时成功缓存；WSL 下保留终端抓取兜底。
  */
-export async function getClaudeUsageSnapshotAsync(env: ProviderRuntimeEnv, prepareLaunch?: PrepareUsageLaunch): Promise<ClaudeUsageSnapshot> {
+export async function getClaudeUsageSnapshotAsync(env: ProviderRuntimeEnv, prepareLaunch?: PrepareUsageLaunch, includeAccountEmail = false): Promise<ClaudeUsageSnapshot> {
   return perfLogger.time("[claude] usage snapshot", async () => {
+    // 仅最新请求可改动共享缓存，历史记录也按发起时间排序，避免晚到的响应覆盖新读数。
+    const request = ++latestUsageRequest;
+    const collectedAt = Date.now();
     const terminal = env.terminal;
     let apiError: unknown = null;
     const credential = await readClaudeOAuthTokenAsync(env).catch(() => null);
     if (credential && !credential.expired) {
       const identity = createHash("sha256").update(`${terminal}:${env.distro || ""}\0${credential.token}`).digest("hex");
-      if (lastVerifiedUsage?.identity !== identity) lastVerifiedUsage = null;
+      if (request === latestUsageRequest && lastVerifiedUsage?.identity !== identity) lastVerifiedUsage = null;
+      let snapshot: ClaudeUsageSnapshot | undefined;
       try {
-        const snapshot = await fetchClaudeUsageAsync(credential.token);
-        lastVerifiedUsage = { identity, snapshot };
-        return snapshot;
+        snapshot = await fetchClaudeUsageAsync(credential.token, collectedAt);
       }
       catch (error) {
         if ([401, 403].includes(Number((error as { status?: number })?.status))) {
-          lastVerifiedUsage = null;
+          if (request === latestUsageRequest) lastVerifiedUsage = null;
           throw error;
         }
         const cached = lastVerifiedUsage?.identity === identity ? lastVerifiedUsage.snapshot : null;
         if (cached && Date.now() - cached.collectedAt >= 0 && Date.now() - cached.collectedAt <= 5 * 60_000)
-          return { ...cached, source: "oauth-api-cache", cachedAt: cached.collectedAt, collectedAt: Date.now() };
+          snapshot = { ...cached, source: "oauth-api-cache", cachedAt: cached.collectedAt, collectedAt: Date.now() };
         apiError = error;
       }
-    } else lastVerifiedUsage = null;
+      if (snapshot) {
+        const profile = includeAccountEmail && snapshot.source === "oauth-api" ? await readClaudeProfile(credential.token) : undefined;
+        // 浏览器授权可能在请求途中完成，旧响应和缓存都不能再代表当前登录。
+        const current = await readClaudeOAuthTokenAsync(env);
+        if (current?.token !== credential.token || current.expired) throw new Error("Claude 登录已变化，请刷新额度");
+        if (request === latestUsageRequest && snapshot.source === "oauth-api") lastVerifiedUsage = { identity, snapshot };
+        return profile ? { ...snapshot, ...profile } : snapshot;
+      }
+    } else if (request === latestUsageRequest) lastVerifiedUsage = null;
     if (terminal === "wsl") {
-      const viaScript = await runClaudeUsageCaptureWslAsync(env.distro, prepareLaunch).catch((e) => {
-        // 脚本错误直接向上抛（用于 UI 显示）
-        throw e;
-      });
+      const viaScript = await runClaudeUsageCaptureWslAsync(env.distro, prepareLaunch);
       if (viaScript) return viaScript;
-      if (apiError) throw apiError;
-      throw new Error("Claude 用量信息不可用（未找到缓存，且 WSL 抓取失败）");
     }
 
-    if (terminal === "windows" || terminal === "pwsh" || terminal === "cmd") {
-      if (apiError) throw apiError;
-      if (credential?.expired) throw new Error("Claude 登录凭据已过期，请先在当前运行环境重新登录 Claude Code");
-      throw new Error("Claude 用量信息不可用，请先在当前运行环境登录 Claude Code");
-    }
-
-    throw new Error("Claude 用量信息不可用：未知运行环境");
+    if (apiError) throw apiError;
+    if (credential?.expired) throw new Error("Claude 登录凭据已过期，请先在当前运行环境重新登录 Claude Code");
+    throw new Error("Claude 用量信息不可用，请先在当前运行环境登录 Claude Code");
   });
 }
 

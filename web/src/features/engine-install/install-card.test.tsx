@@ -219,6 +219,23 @@ it("枚举发行版过程中换了引擎，旧请求不能继续启动或改写�
   expect(document.querySelector("[data-cf-install]")?.textContent).toContain("Codex CLI");
 });
 
+it("失败后复检超时保留日志与重试，再次检测到已安装时不重复安装", async () => {
+  await act(async () => { await options.gate.current!("codex"); });
+  await click("start");
+  await act(async () => progress({ id: "codex", item: "codex", progress: 40, log: "network failure" }));
+  await act(async () => complete({ ok: false, error: "failed" }));
+  inspectInstall.mockResolvedValueOnce({ ok: false, error: "probe" });
+  await click("recheck");
+  expect(document.querySelector("[data-cf-install] [role=alert]")?.textContent).toContain("errors.probe");
+  expect(document.body.textContent).toContain("retry");
+  await click("log");
+  expect(document.body.textContent).toContain("network failure");
+  inspectInstall.mockResolvedValueOnce({ ok: true, inventory: { ...inventory, versions: { codex: "yes" } } });
+  await click("recheck");
+  expect(document.body.textContent).toContain("ready");
+  expect(install).toHaveBeenCalledTimes(1);
+});
+
 it("失败和多次重试都保留已完成的依赖、总进度和终端选择", async () => {
   await act(async () => { await options.gate.current!("codex"); });
   await click("start");

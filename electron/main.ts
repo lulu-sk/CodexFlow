@@ -101,7 +101,11 @@ import { createCodexModelReader } from "./codex/modelReceipt";
 import { clearModelCatalogs, listModels } from "./providers/modelDiscovery";
 import type { ModelListRequest, ModelListResult } from "./providers/modelCatalog";
 import { resolveActiveProviderId, resolveProviderRuntimeEnvFromSettings, resolveProviderStartupCmdFromSettings, type ProviderRuntimeEnv } from "./providers/runtime";
-import { isUsageAuthProvider, usesProviderApiKey } from "./providers/usageAuth";
+import { inspectOfficialLogin, isUsageAuthProvider, usesProviderApiKey } from "./providers/usageAuth";
+import { isUsageRuntimeCurrent, readSubscriptionUsage, resolveUsageRuntime, usageHistory } from "./providers/usageHistory";
+import { grokAccounts, type GrokLogin } from "./grok/accounts";
+import { getCodexAuthBackupUsageAsync, getCodexLoginSignature, readCodexLoginForChange } from "./codex/authBackups";
+import { codexLoginSource, createIsolatedCodexLogin, type CodexLoginSource } from "./codex/isolatedLogin";
 import { inspectInstall, installEngine } from "./providers/install";
 import i18n from "./i18n";
 import wsl from "./wsl";
@@ -116,8 +120,10 @@ import { installInputContextMenu } from "./contextMenu";
 import { installRendererResponseSecurityHeaders } from "./security/rendererHeaders";
 import { getQuitConfirmDialogTextForLocale } from "./locales/quitConfirm";
 import { registerQuitConfirmIPC, requestQuitConfirmFromRenderer } from "./quitConfirmBridge";
-import { CodexBridge, type CodexBridgeOptions } from "./codex/bridge";
-import { applyCodexAuthBackupAsync, deleteCodexAuthBackupAsync, isSafeAuthBackupId, listCodexAuthBackupsAsync, preserveCodexAuthBeforeSwitchAsync, readCodexAuthBackupMetaAsync, resolveCodexAccountSignature, resolveCodexAuthJsonPathAsync, upsertCodexAuthBackupAsync, upsertCodexAuthBackupMetaOnlyAsync } from "./codex/authBackups";
+import { CodexBridge, type CodexAccountInfo } from "./codex/bridge";
+import type { CodexActionRuntime, CodexRuntime as CodexBridgeDescriptor } from "./codex/authPath";
+import { accountId } from "./providers/accountStore";
+import { applyCodexAuthBackupAsync, beforeCodexLoginAsync, deleteCodexAuthBackupAsync, isSafeAuthBackupId, listCodexAuthBackupsAsync, preserveCodexAuthBeforeSwitchAsync, readCodexAuthBackupMetaAsync, resolveCodexAccountSignature, resolveCodexAuthJsonPathAsync, upsertCodexAuthBackupAsync, type CodexBeforeLoginRequest, type CodexSwitchRequest } from "./codex/authBackups";
 import { codexLegacyNotifyEnvironment, ensureAllCodexNotifications, ensureStartedWslCodexNotifications, probeCodexTranscriptJump } from "./codex/config";
 import { startCodexNotificationBridge, stopCodexNotificationBridge } from "./codex/notifications";
 import { createWslExternalConsole } from "./wslExternalConsole";
@@ -132,7 +138,6 @@ import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./wi
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
 import { ensureAllAntigravityNotifications, startAntigravityNotificationBridge, stopAntigravityNotificationBridge } from "./antigravity/notifications";
 import { ensureAllGrokNotifications, startGrokNotificationBridge, stopGrokNotificationBridge } from "./grok/notifications";
-import { getGrokUsageSnapshotAsync } from "./grok/usage";
 import { getAntigravityUsageSnapshotAsync } from "./antigravity/usage";
 import { prepareAntigravityKeyDirectory, type AgyProfile } from "./antigravity/keyDirectory";
 import {
@@ -1098,6 +1103,7 @@ for (const method of ["claim", "valid", "finish", "attach", "needsHint", "signal
   });
 }
 const wslPtySessions = new Map<string, Set<string>>();
+let defaultWslPtyDistro: string | undefined;
 const wslExternalSessions = new Map<string, Set<() => boolean>>();
 const wslProviderNotifications = {
   claude: {
@@ -1125,12 +1131,14 @@ const wslProviderNotifications = {
 /** 只有正在使用的内置 WSL 终端才允许自动查询账号、用量和通知。 */
 function canQueryWslRuntime(terminal: string, distro?: string): boolean {
   if (terminal !== "wsl" || process.platform !== "win32") return true;
-  const key = distro?.trim().toLowerCase();
-  for (const [name, sessions] of wslPtySessions) {
-    if (key && name !== key) continue;
-    if ([...sessions].some((id) => ptyManager.hasSession(id))) return true;
-    wslPtySessions.delete(name);
-  }
+  // 其他发行版有终端，不代表默认发行版也在使用。
+  const key = distro?.trim().toLowerCase() || defaultWslPtyDistro;
+  if (!key) return false;
+  const sessions = wslPtySessions.get(key);
+  if (!sessions) return false;
+  if ([...sessions].some((id) => ptyManager.hasSession(id))) return true;
+  wslPtySessions.delete(key);
+  if (key === defaultWslPtyDistro) defaultWslPtyDistro = undefined;
   return false;
 }
 
@@ -1189,6 +1197,7 @@ async function prepareStartedWslSession(
     if (await wsl.isWslDistroRunningAsync(name)) {
       if (!ptyManager.hasSession(id)) return;
       const key = name.toLowerCase();
+      if (!distro.trim()) defaultWslPtyDistro = key;
       const sessions = wslPtySessions.get(key) ?? new Set<string>();
       sessions.add(id);
       wslPtySessions.set(key, sessions);
@@ -1761,8 +1770,6 @@ function buildAutoProfileCandidates(): string[] {
 // Windows Terminal 启动参数：禁用隐藏，适度延长超时以兼容冷启动
 const WT_VISIBLE_SPAWN_OPTS: SpawnDetachedSafeOptions = { windowsHide: false, timeoutMs: 3000, minAliveMs: 400 };
 
-type CodexBridgeDescriptor = { key: string; options: CodexBridgeOptions };
-
 function deriveCodexBridgeDescriptor(cfg: AppSettings): CodexBridgeDescriptor {
   try {
     const { terminal, distro: raw } = resolveProviderRuntimeEnvFromSettings(cfg, "codex");
@@ -1888,103 +1895,91 @@ function resolveCodexBridgeTarget(): CodexBridgeDescriptor {
 }
 
 /** 按请求开始时确定的环境获取查询进程，避免异步操作中途串环境。 */
-function ensureCodexBridge(runtime: CodexBridgeDescriptor = resolveCodexBridgeTarget()): CodexBridge {
+function ensureCodexBridge(runtime: CodexActionRuntime): CodexBridge {
   const { key, options } = runtime;
   let bridge = codexBridges.get(key);
-  if (!bridge) {
-    bridge = new CodexBridge(options);
+  if (!bridge || bridge.expectedAuthPath !== runtime.authJsonPath || bridge.expectedWslAuth !== runtime.wslAuth) {
+    if (bridge) void bridge.dispose();
+    bridge = new CodexBridge(options, runtime.authJsonPath, runtime.wslAuth);
     codexBridges.set(key, bridge);
   }
   return bridge;
 }
 
-/**
- * 启用“记录账号”时：在刷新账号信息的同时检测账号签名变化，并自动备份当前环境的 `.codex/auth.json`。
- */
-async function maybeAutoBackupCodexAuthJsonOnAccountRefresh(info: any, runtime: CodexBridgeDescriptor): Promise<void> {
+/** 固定本次操作的实际发行版和登录文件，后续检查不得切到另一份登录。 */
+async function resolveCodexActionRuntime(runtime = resolveCodexBridgeTarget(), nativeEnv?: NodeJS.ProcessEnv): Promise<CodexActionRuntime> {
+  if (runtime.key === "wsl:" && !runtime.options.wslDistro)
+    runtime.options.wslDistro = (await resolveUsageRuntime({ terminal: "wsl" })).distro;
+  const result = await resolveCodexAuthJsonPathAsync(runtime, nativeEnv);
+  if (!result.ok || runtime.key !== resolveCodexBridgeTarget().key) throw new Error("无法确认 Codex 运行环境");
+  // 界面只拿到来源标识，不能传入或获知本机路径。
+  const runtimeId = accountId("codex", runtime.key, runtime.options.wslDistro || "", result.authJsonPath);
+  return { ...runtime, runtimeId, authJsonPath: result.authJsonPath, wslAuth: result.wslAuth };
+}
+
+/** 顶栏只查询已在使用的发行版，默认值改变时不能自动唤醒另一套环境。 */
+async function resolveCodexQueryRuntime(allowInactive = false) {
+  const target = resolveCodexBridgeTarget();
+  if (!allowInactive && !canQueryWslRuntime(target.options.mode ?? "native", target.options.wslDistro)) return null;
+  if (target.key === "wsl:") {
+    target.options.wslDistro = (await resolveUsageRuntime({ terminal: "wsl" })).distro;
+    if (!allowInactive && !canQueryWslRuntime("wsl", target.options.wslDistro)) return null;
+  }
+  return resolveCodexActionRuntime(target);
+}
+
+/** 配置、默认发行版和 Windows 用户环境都可能在等待期间改变。 */
+async function isCurrentCodexRuntime(runtime: CodexActionRuntime): Promise<boolean> {
   try {
-    if (runtime.key !== resolveCodexBridgeTarget().key) return;
-    const cfg = settings.getSettings() as any;
-    const recordEnabled = !!cfg?.codexAccount?.recordEnabled;
-    if (!recordEnabled) return;
+    if (runtime.key !== resolveCodexBridgeTarget().key) return false;
+    if (runtime.key === "wsl:" && (await resolveUsageRuntime({ terminal: "wsl" })).distro !== runtime.options.wslDistro) return false;
+    const result = await resolveCodexAuthJsonPathAsync(runtime);
+    return result.ok && runtime.authJsonPath === result.authJsonPath && runtime.wslAuth === result.wslAuth
+      && runtime.key === resolveCodexBridgeTarget().key;
+  }
+  catch { return false; }
+}
 
-    const runtimeKey = String(runtime?.key || "").trim() || "native";
-    const { status, accountId, signature } = resolveCodexAccountSignature(info);
+/** 账号页由用户主动打开，不要求先新建终端。顶栏自动查询仍限已在使用的发行版。 */
+function canReadAccount(event: Electron.IpcMainInvokeEvent, source: unknown, terminal: string, distro?: string): boolean {
+  return canQueryWslRuntime(terminal, distro) || (source === "settings" && isAppWindowRequest(event));
+}
 
-    const lastMapRaw = cfg?.codexAccount?.lastSeenSignatureByRuntime;
-    const lastMap = (lastMapRaw && typeof lastMapRaw === "object") ? (lastMapRaw as Record<string, string>) : {};
-    const lastSig = String(lastMap[runtimeKey] || "").trim();
+/** 未打开内置 WSL 终端时，查询结束就释放临时进程，避免让发行版常驻。 */
+async function queryCodex<T>(runtime: CodexActionRuntime, query: (bridge: CodexBridge) => Promise<T>): Promise<T> {
+  const temporary = runtime.key === "wsl:" || !canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro);
+  const bridge = temporary ? new CodexBridge(runtime.options, runtime.authJsonPath, runtime.wslAuth) : ensureCodexBridge(runtime);
+  try {
+    const result = await query(bridge);
+    if (!await isCurrentCodexRuntime(runtime)) throw new Error("运行环境已变更");
+    return result;
+  } finally { if (temporary) await bridge.dispose(); }
+}
 
-    /** 仅更新仍启用记录的当前环境，保留等待期间保存的其他设置。 */
-    const recordSignature = () => {
-      const latest = settings.getSettings() as any;
-      if (!latest?.codexAccount?.recordEnabled || runtime.key !== resolveCodexBridgeTarget().key) return;
-      const latestMap = latest.codexAccount.lastSeenSignatureByRuntime || {};
-      settings.updateSettings({ codexAccount: { ...latest.codexAccount, lastSeenSignatureByRuntime: { ...latestMap, [runtimeKey]: signature } } as any });
-    };
+/** 订阅操作和用量面板使用同一鉴权判断，探测异常时由调用方停止操作。 */
+async function canUseCodexSubscription(runtime: CodexActionRuntime, nativeEnv?: NodeJS.ProcessEnv): Promise<boolean> {
+  if (runtime.wslAuth || runtime.key !== resolveCodexBridgeTarget().key) return false;
+  const env = await resolveUsageRuntime(resolveProviderRuntimeEnv("codex"));
+  if (runtime.options.mode === "wsl" && env.distro !== runtime.options.wslDistro) return false;
+  return !await usesProviderApiKey("codex", env, true, runtime.authJsonPath, nativeEnv) && runtime.key === resolveCodexBridgeTarget().key;
+}
 
-    const normalizeOptionalField = (value: any): string | undefined => {
-      const s = String(value ?? "").trim();
-      return s ? s : undefined;
-    };
-    const userId = normalizeOptionalField(info?.userId);
-    const email = normalizeOptionalField(info?.email);
-    const plan = normalizeOptionalField(info?.plan);
-
-    // 未登录：仅记录签名，避免反复尝试备份
-    if (status === "signed_out") {
-      recordSignature();
-      return;
-    }
-
-    const authRes = await resolveCodexAuthJsonPathAsync({ key: runtimeKey, options: runtime.options });
-    if (!authRes.ok) return;
-
-    // 同一签名：优先补齐备份 meta（例如套餐/邮箱还没拿到时），若备份被删除则降级为重建。
-    if (lastSig && lastSig === signature) {
-      const metaRes = await upsertCodexAuthBackupMetaOnlyAsync({
-        runtimeKey,
-        signature,
-        status,
-        accountId,
-        userId,
-        email,
-        plan,
-      });
-      if (!metaRes.ok) {
-        const backupRes = await upsertCodexAuthBackupAsync({
-          runtimeKey,
-          authJsonPath: authRes.authJsonPath,
-          signature,
-          status,
-          accountId,
-          userId: userId ?? null,
-          email: email ?? null,
-          plan: plan ?? null,
-          reason: "auto-record",
-        });
-        if (!backupRes.ok) return;
-      }
-      recordSignature();
-      return;
-    }
-
-    const reason = lastSig ? "auto-record" : "auto-record-init";
-    const backupRes = await upsertCodexAuthBackupAsync({
-      runtimeKey,
-      authJsonPath: authRes.authJsonPath,
-      signature,
-      status,
-      accountId,
-      userId: userId ?? null,
-      email: email ?? null,
-      plan: plan ?? null,
-      reason,
-    });
-    if (!backupRes.ok) return;
-
-    recordSignature();
-  } catch {}
+/** 关闭自动记录时只同步已有备份，凭据相同不重复写盘，也无需持久保存最近登录签名。 */
+async function maybeAutoBackupCodexAuthJsonOnAccountRefresh(info: CodexAccountInfo, runtime: CodexActionRuntime): Promise<void> {
+  if (runtime.key !== resolveCodexBridgeTarget().key || (info.authMode !== undefined && info.authMode !== "chatgpt")) return;
+  const identity = resolveCodexAccountSignature(info);
+  if (identity.status !== "signed_in" || !await canUseCodexSubscription(runtime)) return;
+  await upsertCodexAuthBackupAsync({
+    runtimeKey: runtime.key,
+    authJsonPath: runtime.authJsonPath,
+    isCurrentRuntime: () => isCurrentCodexRuntime(runtime),
+    ...identity,
+    userId: info.userId,
+    email: info.email,
+    plan: info.plan,
+    reason: "auto-record",
+    autoRecord: () => settings.getSettings().codexAccount?.recordEnabled === true && runtime.key === resolveCodexBridgeTarget().key,
+  });
 }
 
 /**
@@ -2057,10 +2052,9 @@ async function flushSettingsMaintenance(): Promise<void> {
       }
       if (request.refreshCodexAccount && !settingsMaintenanceStopping) {
         try {
-          const runtime = deriveCodexBridgeDescriptor(settings.getSettings());
-          if (canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) {
-            const bridge = ensureCodexBridge(runtime);
-            const info = await bridge.getAccountInfo();
+          const runtime = await resolveCodexQueryRuntime();
+          if (runtime) {
+            const info = await queryCodex(runtime, bridge => bridge.getAccountInfo());
             await maybeAutoBackupCodexAuthJsonOnAccountRefresh(info, runtime);
           }
         } catch {}
@@ -3899,17 +3893,30 @@ ipcMain.handle('fileIndex.ensure', async (_e, { root, excludes }: { root: string
 });
 
 /** 为外部终端准备 Claude 的单次启动，避免从当前引擎猜测恢复会话的类型。 */
-async function prepareExternalClaudeLaunch(command: string, terminal: TerminalMode, cfg: AppSettings) {
+async function prepareExternalClaudeLaunch(command: string, terminal: TerminalMode, cfg: AppSettings, required = false) {
   const base = restoreClaudeProxyEnvironment(process.env);
   return await prepareClaudeLaunch({
-    command, terminal, env: terminal === "wsl" ? base : await refreshWindowsEnvironment(base),
+    command, terminal, env: terminal === "wsl" ? base : await refreshWindowsEnvironment(base, required),
     network: cfg.network, privacy: cfg.claudeCode?.disableNonessentialTraffic !== false,
     resolveSystemProxy: resolveSystemProxySpec,
   });
 }
 
+/** 页面只持有来源标识，实际登录目录及密钥探测结果留在主进程。 */
+async function officialLoginSource(provider: "claude" | "gemini" | "antigravity", env: ProviderRuntimeEnv, nativeEnv?: NodeJS.ProcessEnv) {
+  const { home, guard, apiKey } = await inspectOfficialLogin(provider, env, nativeEnv);
+  if (!await isUsageRuntimeCurrent(env, resolveProviderRuntimeEnv(provider))) throw new Error("登录环境已变更");
+  const runtimeId = accountId(provider, env.terminal, env.terminal === "wsl" ? env.distro || "" : "", home);
+  return { runtimeId, guard, apiKey: apiKey || (provider === "antigravity" && !!listAntigravityKeyProfiles().activeId) };
+}
+
+// 每个设置窗口只保留最近一次登录确认，页面只拿到随机的一次性凭证。
+const preparedGrokLogins = new WeakMap<Electron.WebContents, GrokLogin & { ticket: string; expiresAt: number }>();
+
 // 打开外部控制台（根据设置选择 WSL 或 Windows 终端）
-ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
+ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string; source?: "accountLogin"; loginHint?: string; loginTicket?: string; runtimeId?: string }) => {
+  let disposeUnopened: (() => Promise<void>) | undefined;
+  let isolated: Awaited<ReturnType<typeof createIsolatedCodexLogin>> | undefined;
   try {
     const platform = process.platform;
     const cfg = settings.getSettings();
@@ -3918,8 +3925,46 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
     const defaultStartupCmd = resolveProviderStartupCmdFromSettings(cfg, activeProviderId);
 
     const terminal = normalizeTerminal((args as any)?.terminal ?? activeEnv.terminal ?? cfg.terminal ?? "wsl");
-    const rawStartupCmd = String((typeof args?.startupCmd === "string" ? args.startupCmd : defaultStartupCmd) ?? "").trim();
+    const command = String((typeof args?.startupCmd === "string" ? args.startupCmd : defaultStartupCmd) ?? "").trim();
+    const codexLogin = args?.source === "accountLogin" && activeProviderId === "codex";
+    const prepared = codexLogin ? preparedCodexLogin : undefined;
+    if (codexLogin) {
+      if (!prepared || prepared.consumed || !isAppWindowRequest(_e) || prepared.senderId !== _e.sender.id
+        || prepared.expiresAt <= Date.now() || codexActionBusy || terminal !== activeEnv.terminal
+        || (platform === "win32" && terminal !== prepared.terminal) || command !== "codex login" || args.admin) return { ok: false };
+      // 同步占用一次性授权，等待期间新备份或换号会替换它。
+      prepared.consumed = true;
+    }
+    const grokLogin = args?.source === "accountLogin" && activeProviderId === "grok";
+    const grok = grokLogin ? preparedGrokLogins.get(_e.sender) : undefined;
+    if (grokLogin) {
+      if (!isAppWindowRequest(_e) || !grok || grok.ticket !== args.loginTicket) return { ok: false };
+      preparedGrokLogins.delete(_e.sender);
+      if (grok.expiresAt <= Date.now() || command !== "grok login" || args.admin || args.winPath || args.wslPath || args.distro
+        || (platform === "win32" && (terminal !== grok.env.terminal || !await isUsageRuntimeCurrent(grok.env, activeEnv)))) return { ok: false };
+    }
+    // 只信任主进程解析的发行版，页面传回的名称仅用于发现跨环境的旧操作。
+    const official = args?.source === "accountLogin" && (activeProviderId === "claude" || activeProviderId === "gemini" || activeProviderId === "antigravity")
+      ? activeProviderId : undefined;
+    const bound = official && await resolveUsageRuntime(resolveProviderRuntimeEnv(official));
+    const loginDistro = bound?.terminal === "wsl" ? bound.distro : grok?.env.terminal === "wsl" ? grok.env.distro : prepared?.runtime.options.wslDistro;
+    if (official && bound && (!isAppWindowRequest(_e) || args.admin || args.winPath || args.wslPath || !args.runtimeId
+      || command !== { claude: "claude auth login", gemini: "gemini", antigravity: "agy login" }[official]
+      || loginDistro !== args.distro || (platform === "win32" && terminal !== bound.terminal))) return { ok: false };
+
+    /** 每次启动、回退和 WSL 放行都检查页面所见来源，失败直接中止。 */
+    async function checkOfficialLogin(snapshot?: NodeJS.ProcessEnv) {
+      if (!official || !bound) return;
+      const source = await officialLoginSource(official, bound, snapshot);
+      if (source.apiKey || source.runtimeId !== args.runtimeId || !isAppWindowRequest(_e)) throw new Error("登录环境已变更");
+      return source.guard;
+    }
+    // 仅对官方 Claude 登录预填普通邮箱，特殊字符地址留给用户在登录页输入。
+    const rawStartupCmd = args?.source === "accountLogin" && activeProviderId === "claude" && command === "claude auth login"
+      && typeof args.loginHint === "string" && args.loginHint.length <= 254 && /^[a-zA-Z0-9][a-zA-Z0-9._+-]*@[a-zA-Z0-9.-]+$/.test(args.loginHint)
+      ? command + " --email " + args.loginHint : command;
     const requestedDistro = (() => {
+      if (args?.source === "accountLogin") return loginDistro || activeEnv.distro || "";
       const raw = (typeof args?.distro === "string" && args.distro.trim().length > 0)
         ? args.distro
         : (activeEnv.distro || cfg.distro || "Ubuntu-24.04");
@@ -3957,20 +4002,94 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       String(args?.winPath || ''),
       title,
       rawStartupCmd,
+      prepared?.runtime.runtimeId,
     ].join("|");
-    if (shouldSkipExternalConsoleLaunch(guardKey)) return { ok: true, skipped: true } as const;
+    if (!prepared && !grok && !official && shouldSkipExternalConsoleLaunch(guardKey)) return { ok: true, skipped: true } as const;
     const launch = activeProviderId === "claude" && rawStartupCmd
-      ? await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg) : undefined;
-    const startupCmd = activeProviderId === "gemini" && (terminal === "windows" || terminal === "pwsh")
-      ? geminiPowerShellCommand(rawStartupCmd) : launch?.startupCmd ?? rawStartupCmd;
+      ? await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg, !!official) : undefined;
+    // Linux 官方登录始终交给 Bash，即使旧设置里仍选了 PowerShell。
+    if (prepared) {
+      await checkCodexLogin(prepared);
+      const shell = platform !== "win32" ? "linux" : terminal === "wsl" || terminal === "cmd" ? terminal : "windows";
+      isolated = await createIsolatedCodexLogin(prepared.runtime, prepared.source, shell);
+    }
+    const startupCmd = isolated?.command ?? (activeProviderId === "gemini" && (terminal === "windows" || terminal === "pwsh") && !(official && platform === "linux")
+      ? geminiPowerShellCommand(rawStartupCmd) : launch?.startupCmd ?? rawStartupCmd);
     // 外部终端也要能找到本次新装的引擎，保留 Claude 已准备好的环境。
-    const environment = launch?.env ?? (platform === "win32" && terminal !== "wsl" && rawStartupCmd && isBuiltInAgentProviderId(activeProviderId)
-      ? await refreshWindowsEnvironment(process.env) : undefined);
+    const environment = launch?.env ?? (!prepared && !grok && platform === "win32" && terminal !== "wsl" && rawStartupCmd && isBuiltInAgentProviderId(activeProviderId)
+      ? await refreshWindowsEnvironment(process.env, !!official) : undefined);
+    const loginGuard = official && await checkOfficialLogin(environment);
     const wtOptions = environment ? { ...WT_VISIBLE_SPAWN_OPTS, environment } : WT_VISIBLE_SPAWN_OPTS;
+    /** 登录目录、密钥探测和子进程共用本次启动的环境，文件读取后再检查授权是否仍有效。 */
+    async function checkCodexLogin(login: NonNullable<typeof prepared>, completing = false) {
+      const env = platform === "win32" && terminal !== "wsl" ? await refreshWindowsEnvironment(process.env, true) : undefined;
+      const runtime = await resolveCodexActionRuntime(deriveCodexBridgeDescriptor(cfg), env);
+      if (runtime.runtimeId !== login.runtime.runtimeId || !await canUseCodexSubscription(runtime, env))
+        throw new Error("登录环境已变更");
+      const source = await codexLoginSource(runtime.authJsonPath);
+      if (source.fingerprint !== login.source.fingerprint || source.configHash !== login.source.configHash
+        || preparedCodexLogin !== login || (!completing && (codexActionBusy || login.expiresAt <= Date.now())) || !isAppWindowRequest(_e)
+        || resolveProviderRuntimeEnv("codex").terminal !== login.terminal || resolveCodexBridgeTarget().key !== runtime.key)
+        throw new Error("登录授权或运行环境已变更");
+      return env;
+    }
+    let attempted = false;
+    /** 只有启动器失败才允许回退，授权失效时直接结束整个请求。 */
+    const spawnConsole: typeof spawnDetachedSafe = async (file, argv, options) => {
+      /** Bash -c 仍会读取 BASH_ENV，只从本次登录的最终环境副本中移除它。 */
+      function spawnLogin(env?: NodeJS.ProcessEnv) {
+        if (platform === "linux") {
+          env = { ...(env ?? process.env) };
+          delete env.BASH_ENV;
+        }
+        return spawnDetachedSafe(file, argv, { ...options, environment: env });
+      }
+      if (grok) return grok.run(env => {
+        if (grok.expiresAt <= Date.now()) throw new Error("GROK_ACCOUNT_UNAVAILABLE");
+        return spawnLogin(env);
+      });
+      if (prepared) {
+        const env = await checkCodexLogin(prepared);
+        if (!attempted && shouldSkipExternalConsoleLaunch(guardKey)) throw new Error("请勿重复打开登录窗口");
+        attempted = true;
+        return spawnLogin(env);
+      }
+      if (official) {
+        const env = loginGuard ? environment : official === "claude"
+          ? (await prepareExternalClaudeLaunch(rawStartupCmd, terminal, cfg, true)).env
+          : await refreshWindowsEnvironment(process.env, true);
+        await checkOfficialLogin(env);
+        if (!attempted && shouldSkipExternalConsoleLaunch(guardKey)) throw new Error("请勿重复打开登录窗口");
+        attempted = true;
+        return spawnLogin(env);
+      }
+      return spawnDetachedSafe(file, argv, options);
+    };
     let launchedDistro: string | undefined;
     /** 仅在成功打开终端后，登记这一套 Claude 安装。 */
     const opened = () => {
       if (launch) rememberClaudeRuntime({ terminal, distro: launchedDistro });
+      if (prepared && isolated) {
+        const session = isolated;
+        isolated = undefined;
+        // 浏览器授权期间不占用账号操作锁。新的登录、切换或关闭窗口都会取消本次提交。
+        void (async () => {
+          if (!await session.wait(() => preparedCodexLogin === prepared && !_e.sender.isDestroyed()) || codexActionBusy) return;
+          codexActionBusy = true;
+          try {
+            if (!await session.commit(() => checkCodexLogin(prepared, true))) return;
+            resetCodexAccountBridge(prepared.runtime);
+            inspectedCodexDaemons = new WeakMap();
+            pendingDaemonChecks.add(prepared.runtime.runtimeId);
+          } finally { codexActionBusy = false; }
+          // 只有主进程确认新登录已生效，才通知界面更新。
+          try { _e.sender.send("codex:loginComplete"); } catch {}
+          await session.acknowledge();
+        })().finally(async () => {
+          if (preparedCodexLogin === prepared) preparedCodexLogin = undefined;
+          await session.dispose();
+        }).catch(() => {});
+      }
       return { ok: true } as const;
     };
 
@@ -3997,18 +4116,18 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
         }
         const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...cmdArgs];
         {
-          const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
+          const ok = await spawnConsole('wt.exe', wtArgs, wtOptions);
           extLog(`[external] launch wt.exe(cmd) ok=${ok ? 1 : 0}`);
           if (ok) return opened();
         }
         {
-          const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
+          const ok = await spawnConsole('WindowsTerminal.exe', wtArgs, wtOptions);
           extLog(`[external] launch WindowsTerminal.exe(cmd) ok=${ok ? 1 : 0}`);
           if (ok) return opened();
         }
         {
           const cmdExe = resolveSystemBinary('cmd.exe');
-          const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, ...cmdArgs], { windowsHide: false, cwd, environment });
+          const ok = await spawnConsole(cmdExe, ['/c', 'start', '', resolvedShell.command, ...cmdArgs], { windowsHide: false, cwd, environment });
           extLog(`[external] launch cmd.exe(start cmd.exe) ok=${ok ? 1 : 0}`);
           if (ok) return opened();
         }
@@ -4031,12 +4150,12 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       }
       const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--startingDirectory', cwd, '--', resolvedShell.command, ...shellArgs];
       {
-        const ok = await spawnDetachedSafe('wt.exe', wtArgs, wtOptions);
+        const ok = await spawnConsole('wt.exe', wtArgs, wtOptions);
         extLog(`[external] launch wt.exe ok=${ok ? 1 : 0}`);
         if (ok) return opened();
       }
       {
-        const ok = await spawnDetachedSafe('WindowsTerminal.exe', wtArgs, wtOptions);
+        const ok = await spawnConsole('WindowsTerminal.exe', wtArgs, wtOptions);
         extLog(`[external] launch WindowsTerminal.exe ok=${ok ? 1 : 0}`);
         if (ok) return opened();
       }
@@ -4049,7 +4168,7 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       // 例如：start Codex wsl.exe ... 会错误地执行 codex，并把后续参数（含 -d）传给 codex。
       {
         const cmdExe = resolveSystemBinary('cmd.exe');
-        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', resolvedShell.command, '-NoExit', '-NoProfile', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
+        const ok = await spawnConsole(cmdExe, ['/c', 'start', '', resolvedShell.command, '-NoExit', '-NoProfile', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
         extLog(`[external] launch cmd.exe(start ${resolvedShell.command}) ok=${ok ? 1 : 0}`);
         if (ok) return opened();
       }
@@ -4106,7 +4225,9 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
     extLog(`[external] wsl-shell cwd='${wslCwd}' source=${wslCwdSource}`);
 
     if (platform === 'win32') {
-      const hasDistro = (() => { try { return wsl.distroExists(requestedDistro); } catch { return false; } })();
+      const hasDistro = requestedDistro && (() => { try { return wsl.distroExists(requestedDistro); } catch { return false; } })();
+      if (args?.source === "accountLogin" && requestedDistro && !hasDistro)
+        return { ok: false, error: "WSL 发行版不可用" } as const;
       launchedDistro = hasDistro ? requestedDistro : undefined;
       const distroArgv = hasDistro ? ['-d', requestedDistro] as string[] : [];
       // 若 Windows 侧目录不存在，则不传 --cd，避免 WSL 输出 chdir failed 噪声；目录切换由 bashScript 兜底
@@ -4124,12 +4245,35 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       const cdArgv = shouldUseCdArgv ? ['--cd', wslCwd] as string[] : [];
       const wslExe = resolveSystemBinary('wsl.exe');
       const powershellExe = resolveSystemBinary('powershell.exe');
-      const codexCommand = activeProviderId === "codex" ? startupCmd : "";
-      const external = await createWslExternalConsole(wslExe, [...distroArgv, ...cdArgv], cdCmd, startupCmd, !!codexCommand);
+      // 官方登录不安装会修改原 config.toml 的会话通知，仍使用发行版和登录环境握手。
+      const codexCommand = activeProviderId === "codex" && !prepared ? startupCmd : "";
+      const external = await createWslExternalConsole(wslExe, [...distroArgv, ...cdArgv], cdCmd, startupCmd, !!codexCommand, prepared?.runtime.authJsonPath, grok, loginGuard);
+      if (grok || prepared || official) disposeUnopened = external.dispose;
       /** 终端提供运行中的进程和发行版后，注册历史与通知并放行首条命令。 */
-      const openedWsl = () => {
+      const openedWsl = async () => {
+        const handshake = external.waitUntilReady();
+        if (grok || loginGuard || prepared) {
+          try {
+            const distro = await handshake;
+            if (distro.toLowerCase() !== loginDistro?.toLowerCase() || !external.isActive()) throw new Error();
+            /** 只给仍在等待本次登录的进程放行。 */
+            const release = async () => {
+              if (!external.isActive() || (grok && grok.expiresAt <= Date.now())) throw new Error();
+              await external.release("0");
+            };
+            if (grok) await grok.run(release);
+            else {
+              if (prepared) await checkCodexLogin(prepared);
+              else await checkOfficialLogin();
+              await release();
+            }
+          } catch {
+            await external.release(null);
+            return { ok: false } as const;
+          }
+        }
         void (async () => {
-          const distro = await external.waitUntilReady();
+          const distro = await handshake;
           if (!distro || !external.isActive()) return;
           const key = distro.toLowerCase();
           const sessions = wslExternalSessions.get(key) ?? new Set<() => boolean>();
@@ -4150,9 +4294,9 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       // 同理：禁用 windowsHide，避免 WT 在 GUI 场景下被隐藏
       const wtArgs = ['-w', '0', 'new-tab', '--title', title, '--', powershellExe, ...external.launcherArgs];
       for (const terminalExe of ['wt.exe', 'WindowsTerminal.exe']) {
-        const ok = await spawnDetachedSafe(terminalExe, wtArgs, wtOptions);
+        const ok = await spawnConsole(terminalExe, wtArgs, wtOptions);
         extLog(`[external] launch ${terminalExe}(wsl) ok=${ok ? 1 : 0}`);
-        if (ok) return openedWsl();
+        if (ok) return await openedWsl();
       }
       const psArgumentLine = external.launcherArgs
         .map(quoteWindowsNativeArgument).join(" ").replace(/'/g, "''");
@@ -4160,33 +4304,39 @@ ipcMain.handle('utils.openExternalConsole', async (_e, args: { admin?: boolean; 
       const psCmd = `Start-Process -FilePath '${psExe}' -ArgumentList '${psArgumentLine}' -WindowStyle Normal`;
       {
         const psEncoded = Buffer.from(psCmd, 'utf16le').toString('base64');
-        const ok = await spawnDetachedSafe(powershellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
+        const ok = await spawnConsole(powershellExe, ['-NoProfile', '-NonInteractive', '-EncodedCommand', psEncoded], { windowsHide: false, environment });
         extLog(`[external] launch powershell.exe(Start-Process wsl) ok=${ok ? 1 : 0}`);
-        if (ok) return openedWsl();
+        if (ok) return await openedWsl();
       }
       // cmd start 同样需要显式传入空标题 `""`，避免把第一个参数当作命令执行
       {
         const cmdExe = resolveSystemBinary('cmd.exe');
-        const ok = await spawnDetachedSafe(cmdExe, ['/c', 'start', '', powershellExe, ...external.launcherArgs], { windowsHide: false, environment });
+        const ok = await spawnConsole(cmdExe, ['/c', 'start', '', powershellExe, ...external.launcherArgs], { windowsHide: false, environment });
         extLog(`[external] launch cmd.exe(start wsl.exe) ok=${ok ? 1 : 0}`);
-        if (ok) return openedWsl();
+        if (ok) return await openedWsl();
       }
       await external.dispose();
       return { ok: false, error: 'failed to launch external WSL console' } as const;
     }
 
+    // 官方登录沿用已核对的环境，避免登录脚本再次覆盖目录或加载密钥。
+    const shellMode = prepared || grok || official ? "-c" : "-lc";
     const candidates: Array<{ cmd: string; args: string[] }> = [
-      { cmd: 'x-terminal-emulator', args: ['-e', 'bash', '-lc', bashScript] },
-      { cmd: 'gnome-terminal', args: ['--', 'bash', '-lc', bashScript] },
-      { cmd: 'konsole', args: ['-e', 'bash', '-lc', bashScript] },
-      { cmd: 'xterm', args: ['-e', 'bash', '-lc', bashScript] },
+      { cmd: 'x-terminal-emulator', args: ['-e', 'bash', shellMode, bashScript] },
+      { cmd: 'gnome-terminal', args: ['--', 'bash', shellMode, bashScript] },
+      { cmd: 'konsole', args: ['-e', 'bash', shellMode, bashScript] },
+      { cmd: 'xterm', args: ['-e', 'bash', shellMode, bashScript] },
     ];
     for (const c of candidates) {
-      if (await spawnDetachedSafe(c.cmd, c.args, { cwd: process.env.HOME, environment })) return opened();
+      if (await spawnConsole(c.cmd, c.args, { cwd: process.env.HOME, environment })) return opened();
     }
     return { ok: false, error: 'no terminal available' } as const;
   } catch (e: any) {
+    await disposeUnopened?.();
+    if (args?.source === "accountLogin" && (args.providerId === "grok" || args.providerId === "codex")) return { ok: false } as const;
     return { ok: false, error: String(e?.message || e) } as const;
+  } finally {
+    await isolated?.dispose().catch(() => {});
   }
 });
 ipcMain.handle('fileIndex.candidates', async (_e, { root }: { root: string }) => {
@@ -7908,14 +8058,21 @@ ipcMain.handle('utils.pathExists', async (_e, args: { path: string; dirOnly?: bo
   }
 });
 
-ipcMain.handle("codex.accountInfo", async () => {
+ipcMain.handle("codex.accountInfo", async (event, source: unknown) => {
   try {
-    const runtime = resolveCodexBridgeTarget();
-    if (!canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) return { ok: true };
-    const bridge = ensureCodexBridge(runtime);
-    const info = await bridge.getAccountInfo();
+    const fromSettings = source === "settings" && isAppWindowRequest(event);
+    const runtime = await resolveCodexQueryRuntime(fromSettings);
+    if (!runtime) return { ok: true };
+    // 顶栏和自动记录只接受官方查询结果，设置页单独接收可用于保护原文件的身份。
+    const query = () => queryCodex(runtime, bridge => bridge.getAccountInfo());
+    const { info, localOnly } = fromSettings ? await readCodexLoginForChange(runtime.authJsonPath, query) : { info: await query(), localOnly: false };
+    if (localOnly) {
+      if (!await canUseCodexSubscription(runtime) || !await isCurrentCodexRuntime(runtime)) return { ok: false };
+      return { ok: true, recovery: info, runtimeId: runtime.runtimeId };
+    }
     try { await maybeAutoBackupCodexAuthJsonOnAccountRefresh(info, runtime); } catch {}
-    return { ok: true, info };
+    if (!await isCurrentCodexRuntime(runtime)) return { ok: false };
+    return { ok: true, info, runtimeId: runtime.runtimeId, checkDaemon: source === "settings" && pendingDaemonChecks.has(runtime.runtimeId) };
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }
@@ -7957,6 +8114,80 @@ async function warmConfiguredCodexUltrafastCatalog(args: {
 }
 ipcMain.handle("codex.warmUltrafastCatalog", (_e, args: Parameters<typeof warmConfiguredCodexUltrafastCatalog>[0]) => warmConfiguredCodexUltrafastCatalog(args));
 
+// 用户可能先关闭设置去保存任务，本次运行期间保留尚未处理的后台提醒。
+const pendingDaemonChecks = new Set<string>();
+// 每个窗口只能重启自己刚检查过的环境，多个窗口不能同时重启。
+type CodexDaemonCheck = { ticket: string; runtimeId: string; terminal: TerminalMode; signature: string; expiresAt: number };
+// 只允许刚完成备份的窗口发起一次隔离登录，换号后立即作废。
+let preparedCodexLogin: { senderId: number; terminal: TerminalMode; runtime: CodexActionRuntime; source: CodexLoginSource; expiresAt: number; consumed: boolean } | undefined;
+let inspectedCodexDaemons = new WeakMap<Electron.WebContents, CodexDaemonCheck>();
+// 账号写入和共享后台重启互斥，防止重启过程中又切到另一个账号。
+let codexActionBusy = false;
+
+/** 只列出本应用已知的 Codex 终端，无法断定每个终端是否连接了共享服务。 */
+ipcMain.handle("codex.daemon.inspect", async (event, runtimeId: unknown) => {
+  if (!isAppWindowRequest(event) || codexActionBusy) return { ok: false };
+  const checks = inspectedCodexDaemons;
+  checks.delete(event.sender);
+  try {
+    const terminal = resolveProviderRuntimeEnv("codex").terminal;
+    const runtime = await resolveCodexActionRuntime();
+    if (runtimeId !== runtime.runtimeId || !await canUseCodexSubscription(runtime)) return { ok: false };
+    const info = await queryCodex(runtime, async bridge => await bridge.checkDaemon() ? bridge.getAccountInfo() : null);
+    const signature = await getCodexLoginSignature(runtime.authJsonPath, info);
+    if (!signature || !await canUseCodexSubscription(runtime) || codexActionBusy || checks !== inspectedCodexDaemons
+      || terminal !== resolveProviderRuntimeEnv("codex").terminal
+      || runtime.key !== resolveCodexBridgeTarget().key) return { ok: false };
+    const terminals = ownership.tasks().filter(task => task.provider === "codex")
+      .map(task => [task.project, task.name].filter(Boolean).join(" · ")).filter(Boolean);
+    const ticket = randomUUID();
+    const distro = runtime.options.wslDistro;
+    inspectedCodexDaemons.set(event.sender, { ticket, runtimeId: runtime.runtimeId, terminal, signature, expiresAt: Date.now() + 300_000 });
+    return { ok: true, ticket, runtime: distro || runtime.key, terminals };
+  } catch { return { ok: false }; }
+});
+
+/** 用户确认后再次检查当前环境和登录方式，不接收界面传入的程序或命令。 */
+ipcMain.handle("codex.daemon.restart", async (event, ticket: unknown) => {
+  const check = inspectedCodexDaemons.get(event.sender);
+  if (!isAppWindowRequest(event) || codexActionBusy || !check
+    || check.ticket !== ticket || check.expiresAt <= Date.now()) return { ok: false };
+  // 一次重启让所有窗口之前的确认失效。
+  inspectedCodexDaemons = new WeakMap();
+  pendingDaemonChecks.add(check.runtimeId);
+  codexActionBusy = true;
+  try {
+    const runtime = await resolveCodexActionRuntime();
+    if (check.runtimeId !== runtime.runtimeId || !await canUseCodexSubscription(runtime)) return { ok: false };
+    /** 重启前、最终启动环境和重启后的查询均须与用户确认的同一份身份匹配。 */
+    const matches = async (info: CodexAccountInfo, env?: NodeJS.ProcessEnv) =>
+      await canUseCodexSubscription(runtime, env) && await getCodexLoginSignature(runtime.authJsonPath, info) === check.signature
+      && resolveProviderRuntimeEnv("codex").terminal === check.terminal && runtime.key === resolveCodexBridgeTarget().key
+      && !event.sender.isDestroyed() && check.expiresAt > Date.now();
+    const after = await queryCodex(runtime, async bridge => {
+      const info = await bridge.getAccountInfo();
+      if (!await bridge.checkDaemon(env => matches(info, env))) return null;
+      return bridge.getAccountInfo();
+    });
+    if (!after || !await matches(after)) return { ok: false };
+    pendingDaemonChecks.delete(runtime.runtimeId);
+    return { ok: true };
+  } catch { return { ok: false }; }
+  finally { codexActionBusy = false; }
+});
+
+/** 查询指定备份时只读取额度，不启动或替换终端使用的账号。 */
+ipcMain.handle("codex.authBackups.usage", async (event, id: unknown) => {
+  if (!isAppWindowRequest(event) || typeof id !== "string" || !/^[a-f0-9]{12,64}$/.test(id)) return { ok: false };
+  try {
+    const runtime = await resolveCodexActionRuntime();
+    if (!await canUseCodexSubscription(runtime)) return { ok: false };
+    const result = await getCodexAuthBackupUsageAsync(runtime.key, id);
+    if (!await canUseCodexSubscription(runtime)) return { ok: false };
+    return { ok: true, ...result };
+  } catch { return { ok: false }; }
+});
+
 ipcMain.handle("codex.authBackups.list", async () => {
   try {
     const runtime = resolveCodexBridgeTarget();
@@ -7967,102 +8198,111 @@ ipcMain.handle("codex.authBackups.list", async () => {
   }
 });
 
-ipcMain.handle("codex.authBackups.apply", async (_e, args: { id: string }) => {
+/** 每次替换后只重建当前环境的查询进程。 */
+function resetCodexAccountBridge(runtime: CodexActionRuntime) {
+  const bridge = codexBridges.get(runtime.key);
+  codexBridges.delete(runtime.key);
+  if (bridge) void bridge.dispose().catch(() => {});
+  clearCodexUltrafastCatalogCache();
+  clearModelCatalogs();
+}
+
+/** 官方登录和恢复已保存账号共用同一套界面身份校验与切换前备份。 */
+async function handleCodexAuthChange(event: Electron.IpcMainInvokeEvent, args: CodexBeforeLoginRequest, backupId: string | null) {
+  if (!isAppWindowRequest(event)) return { ok: false, error: "forbidden" };
+  if (codexActionBusy) return { ok: false, error: "CODEX_SWITCH_BUSY" };
+  codexActionBusy = true;
   try {
-    const runtime = resolveCodexBridgeTarget();
-    const backupId = String(args?.id || "").trim().toLowerCase();
-    if (!isSafeAuthBackupId(backupId)) return { ok: false, error: "invalid backup id" };
-
-    const authRes = await resolveCodexAuthJsonPathAsync(runtime);
-    if (!authRes.ok) return { ok: false, error: authRes.error };
-
-    const cfg = settings.getSettings() as any;
-    const recordEnabled = !!cfg?.codexAccount?.recordEnabled;
-
-    // 若启用了“记录账号”，切换前先备份一次当前 auth.json，避免覆盖丢失
-    if (recordEnabled) {
-      const preserved = await preserveCodexAuthBeforeSwitchAsync({
-        runtimeKey: runtime.key,
-        authJsonPath: authRes.authJsonPath,
-        getAccountInfo: () => ensureCodexBridge(runtime).getAccountInfo(),
-      });
-      if (!preserved.ok) return preserved;
-    }
-
-    if (runtime.key !== resolveCodexBridgeTarget().key)
+    const expected = args?.expected;
+    if (expected !== null && (!expected || typeof expected !== "object" || Array.isArray(expected)
+      || (expected.authMode !== undefined && expected.authMode !== "chatgpt")
+      || [expected.accountId, expected.userId, expected.email].some(value => value != null && typeof value !== "string")
+      || resolveCodexAccountSignature(expected).status !== "signed_in"))
+      return { ok: false, error: "CODEX_SWITCH_ACCOUNT_CHANGED" };
+    if (backupId !== null && !isSafeAuthBackupId(backupId)) return { ok: false, error: "invalid backup id" };
+    inspectedCodexDaemons = new WeakMap();
+    preparedCodexLogin = undefined;
+    const terminal = resolveProviderRuntimeEnv("codex").terminal;
+    const runtime = await resolveCodexActionRuntime();
+    if (args.runtimeId !== runtime.runtimeId)
       return { ok: false, error: "运行环境已变更，请重新切换账号" };
-
-    const applyRes = await applyCodexAuthBackupAsync({
+    const guard = {
       runtimeKey: runtime.key,
-      backupId,
-      targetAuthJsonPath: authRes.authJsonPath,
-    });
-    if (!applyRes.ok) return { ok: false, error: applyRes.error };
-
-    clearCodexUltrafastCatalogCache();
-    clearModelCatalogs();
-    // 切换后强制重启 bridge，避免旧 token 缓存影响账号识别/用量拉取
-    try { disposeCodexBridges(); } catch {}
-
-    // 同步更新“最近识别签名”，避免下一次刷新重复触发备份
-    if (recordEnabled) {
-      try {
-        const meta = await readCodexAuthBackupMetaAsync(runtime.key, backupId);
-        if (meta && meta.signature) {
-          const latest = settings.getSettings() as any;
-          if (!latest?.codexAccount?.recordEnabled) return { ok: true };
-          const lastMapRaw = latest.codexAccount.lastSeenSignatureByRuntime;
-          const lastMap = (lastMapRaw && typeof lastMapRaw === "object") ? (lastMapRaw as Record<string, string>) : {};
-          const nextMap = { ...lastMap, [runtime.key]: String(meta.signature || "").trim() };
-          settings.updateSettings({ codexAccount: { ...latest.codexAccount, lastSeenSignatureByRuntime: nextMap } as any });
-        }
-      } catch {}
+      expected,
+      targetAuthJsonPath: runtime.authJsonPath,
+      isCurrentRuntime: () => isCurrentCodexRuntime(runtime),
+      canUseSubscription: () => canUseCodexSubscription(runtime),
+      getAccountInfo: (refreshToken = false) => queryCodex(runtime, bridge => bridge.getAccountInfo(refreshToken)),
+      // 手动登录或切换前总是保存当前账号，保存失败时不得继续。
+      preserveCurrent: (info: CodexAccountInfo, localOnly: boolean) => preserveCodexAuthBeforeSwitchAsync({
+        localOnly,
+        runtimeKey: runtime.key,
+        authJsonPath: runtime.authJsonPath,
+        isCurrentRuntime: () => isCurrentCodexRuntime(runtime),
+        getAccountInfo: async () => info,
+      }),
+    };
+    if (backupId === null) {
+      const source = await codexLoginSource(runtime.authJsonPath);
+      const result = await beforeCodexLoginAsync(guard);
+      if (result.ok) {
+        if (resolveProviderRuntimeEnv("codex").terminal !== terminal) return { ok: false, error: "运行环境已变更" };
+        source.recoveryId = result.recoveryId;
+        preparedCodexLogin = { senderId: event.sender.id, terminal, runtime, source, expiresAt: Date.now() + 30_000, consumed: false };
+        return { ok: true };
+      }
+      return result;
     }
+    const result = await applyCodexAuthBackupAsync({
+      ...guard,
+      backupId,
+      resetBridge: () => resetCodexAccountBridge(runtime),
+    });
+    if (result.ok) pendingDaemonChecks.add(runtime.runtimeId);
+    return result;
+  } catch (error) {
+    return { ok: false, error: error instanceof Error && error.message === "CODEX_SWITCH_POLICY" ? error.message : "切换账号失败" };
+  } finally { codexActionBusy = false; }
+}
 
-    return { ok: true };
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
+ipcMain.handle("codex.authBackups.beforeLogin", (event, args: CodexBeforeLoginRequest) => handleCodexAuthChange(event, args, null));
+ipcMain.handle("codex.authBackups.apply", (event, args: CodexSwitchRequest) =>
+  handleCodexAuthChange(event, args, String(args?.id || "").trim().toLowerCase()));
 
-ipcMain.handle("codex.authBackups.delete", async (_e, args: { id: string }) => {
+ipcMain.handle("codex.authBackups.delete", async (event, args: { id: string }) => {
+  if (!isAppWindowRequest(event)) return { ok: false, error: "forbidden" };
   try {
     const runtime = resolveCodexBridgeTarget();
     const backupId = String(args?.id || "").trim().toLowerCase();
     if (!isSafeAuthBackupId(backupId)) return { ok: false, error: "invalid backup id" };
-
-    const cfg = settings.getSettings() as any;
-    const recordEnabled = !!cfg?.codexAccount?.recordEnabled;
-
-    const delRes = await deleteCodexAuthBackupAsync({ runtimeKey: runtime.key, backupId });
-    if (!delRes.ok) return delRes;
-
-    // 用户手动删除后：强制清空该运行环境的“最近识别签名”，保证下次刷新可重新备份/补齐 meta。
-    if (recordEnabled) {
-      try {
-        const lastMapRaw = cfg?.codexAccount?.lastSeenSignatureByRuntime;
-        const lastMap = (lastMapRaw && typeof lastMapRaw === "object") ? (lastMapRaw as Record<string, string>) : {};
-        if (lastMap[runtime.key]) {
-          const nextMap = { ...lastMap };
-          delete nextMap[runtime.key];
-          settings.updateSettings({ codexAccount: { ...cfg?.codexAccount, recordEnabled: true, lastSeenSignatureByRuntime: nextMap } as any });
-        }
-      } catch {}
+    const meta = await readCodexAuthBackupMetaAsync(runtime.key, backupId);
+    const removed = await deleteCodexAuthBackupAsync({ runtimeKey: runtime.key, backupId });
+    // 旧版本可能保留过此账号的签名，删除时同步清理，不改用户的记录开关。
+    const cfg = settings.getSettings().codexAccount;
+    if (removed.ok && meta?.signature && cfg?.lastSeenSignatureByRuntime) {
+      const cleared = Object.fromEntries(Object.entries(cfg.lastSeenSignatureByRuntime)
+        .filter(([, signature]) => signature === meta.signature).map(([key]) => [key, ""]));
+      if (Object.keys(cleared).length) settings.updateSettings({ codexAccount: { ...cfg, lastSeenSignatureByRuntime: cleared } });
     }
-
-    return { ok: true };
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
+    return removed;
+  } catch {
+    return { ok: false, error: "删除账号备份失败" };
   }
 });
 
-ipcMain.handle("codex.rateLimit", async () => {
+ipcMain.handle("codex.rateLimit", async (event, source: unknown) => {
   try {
-    const runtime = resolveCodexBridgeTarget();
-    if (!canQueryWslRuntime(runtime.options.mode ?? "native", runtime.options.wslDistro)) return { ok: true };
-    const bridge = ensureCodexBridge(runtime);
-    const snapshot = await bridge.getRateLimit();
-    return { ok: true, snapshot };
+    const runtime = await resolveCodexQueryRuntime(source === "settings" && isAppWindowRequest(event));
+    if (!runtime) return { ok: true };
+    return await queryCodex(runtime, async bridge => {
+      const snapshot = await bridge.getRateLimit();
+      // 设置页先读身份，再读额度。防止两次请求之间官方登录已切到另一个工作区。
+      if (source === "settings" && isAppWindowRequest(event)) {
+        const info = await bridge.getAccountInfo();
+        return { ok: true, snapshot, info, runtimeId: runtime.runtimeId };
+      }
+      return { ok: true, snapshot, runtimeId: runtime.runtimeId };
+    });
   } catch (e: any) {
     return { ok: false, error: String(e) };
   }
@@ -8071,8 +8311,10 @@ ipcMain.handle("codex.rateLimit", async () => {
 /**
  * 读取设置中的 Provider 环境（若缺失则回退到全局 terminal/distro）。
  */
-function resolveProviderRuntimeEnv(providerId: "claude" | "gemini" | "grok"): { terminal: TerminalMode; distro?: string } {
+function resolveProviderRuntimeEnv(providerId: "codex" | "claude" | "gemini" | "grok" | "antigravity"): { terminal: TerminalMode; distro?: string } {
   const cfg = settings.getSettings();
+  // 旧设置在非 Windows 也可能保存了 WSL，额度始终按本机凭据读取。
+  if (process.platform !== "win32") return { terminal: "windows" };
   return resolveProviderRuntimeEnvFromSettings(cfg, providerId);
 }
 
@@ -8146,48 +8388,101 @@ ipcMain.handle("providers.cancelInstall", event => {
   return { ok: true };
 });
 
-ipcMain.handle("providers.usageAuth", async (_e, providerId: unknown) => {
+ipcMain.handle("providers.usageAuth", async (event, providerId: unknown, source: unknown) => {
   if (!isUsageAuthProvider(providerId)) return { ok: false };
   try {
-    const runtime = resolveProviderRuntimeEnvFromSettings(settings.getSettings(), providerId);
-    if (!canQueryWslRuntime(runtime.terminal, runtime.distro)) return { ok: false };
-    return { ok: true, apiKey: await usesProviderApiKey(providerId, runtime) };
+    const configured = resolveProviderRuntimeEnv(providerId);
+    if (!canReadAccount(event, source, configured.terminal, configured.distro)) return { ok: false };
+    const env = await resolveUsageRuntime(configured);
+    if (!canReadAccount(event, source, env.terminal, env.distro)) return { ok: false };
+    const runtime = providerId === "codex" ? await resolveCodexQueryRuntime(source === "settings" && isAppWindowRequest(event)) : null;
+    if (providerId === "codex" && !runtime) return { ok: false };
+    const official = providerId !== "codex" && source === "settings" ? await officialLoginSource(providerId, env) : undefined;
+    const apiKey = official?.apiKey ?? await usesProviderApiKey(providerId, env, false, runtime?.authJsonPath);
+    if ((!official && !await isUsageRuntimeCurrent(env, resolveProviderRuntimeEnv(providerId)))
+      || (runtime && !await isCurrentCodexRuntime(runtime))) return { ok: false };
+    return { ok: true, apiKey, runtimeId: runtime?.runtimeId ?? official?.runtimeId, distro: env.terminal === "wsl" ? env.distro : undefined };
   } catch {
     return { ok: false };
   }
 });
 
-ipcMain.handle("claude.usage", async () => {
+/** 除 Grok 外只提供历史用量，绝不接受界面传来的登录路径、命令或凭据。 */
+ipcMain.handle("providers.accounts", async (event, request: unknown) => {
+  if (!isAppWindowRequest(event) || !request || typeof request !== "object") return { ok: false };
+  const { providerId, action, id, expected, runtimeId } = request as Record<string, unknown>;
+  if (providerId !== "claude" && providerId !== "gemini" && providerId !== "antigravity" && providerId !== "grok") return { ok: false };
+  // 只接受由主进程生成的账号标识。
+  const valid = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{32}$/.test(value);
   try {
-    const cfg = settings.getSettings();
-    const env = resolveProviderRuntimeEnvFromSettings(cfg, "claude");
-    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
-    const snapshot = await getClaudeUsageSnapshotAsync(env, (command) => prepareExternalClaudeLaunch(command, "wsl", cfg));
-    return { ok: true, snapshot };
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
+    const env = await resolveUsageRuntime(resolveProviderRuntimeEnv(providerId));
+    /** 等待网络或系统鉴权后，再次核对当前设置和默认发行版。 */
+    const isCurrent = () => isUsageRuntimeCurrent(env, resolveProviderRuntimeEnv(providerId));
+    if (providerId === "grok") {
+      const accounts = grokAccounts(env, isCurrent);
+      if (action === "list") return { ok: true, ...await accounts.list(), distro: env.terminal === "wsl" ? env.distro : undefined };
+      if (!valid(runtimeId) || (expected !== null && !valid(expected))) return { ok: false };
+      if (action === "remove" && valid(id)) await accounts.remove(id, expected, runtimeId);
+      else if (action === "beforeLogin") {
+        preparedGrokLogins.delete(event.sender);
+        const login = await accounts.beforeLogin(expected, runtimeId);
+        const ticket = randomUUID();
+        preparedGrokLogins.set(event.sender, { ...login, ticket, expiresAt: Date.now() + 30_000 });
+        return { ok: true, loginTicket: ticket };
+      }
+      else if (action === "apply" && valid(id)) {
+        await accounts.apply(id, expected, runtimeId);
+        clearModelCatalogs();
+      }
+      else return { ok: false };
+      return { ok: true };
+    }
+    if (await usesProviderApiKey(providerId, env) || !await isCurrent()
+      || (providerId === "antigravity" && listAntigravityKeyProfiles().activeId)) return { ok: false };
+    const store = usageHistory(providerId, env);
+    if (action === "remove" && valid(id)) {
+      store.remove(id);
+      return { ok: true };
+    }
+    if (action !== "list") return { ok: false };
+    const items = store.list().map(({ id, value }) => ({ id, email: value.accountEmail, snapshot: value, observedAt: value.collectedAt }));
+    return { ok: true, items, distro: env.terminal === "wsl" ? env.distro : undefined };
+  } catch (error) {
+    if (providerId === "grok" && error instanceof Error) {
+      if (["GROK_ACCOUNT_REAUTH", "GROK_USAGE_AUTH_EXPIRED"].includes(error.message)) return { ok: false, error: "GROK_ACCOUNT_REAUTH" };
+      if (["GROK_USAGE_FORBIDDEN", "GROK_ACCOUNT_RESTORED"].includes(error.message)) return { ok: false, error: error.message };
+    }
+    return { ok: false };
   }
 });
 
-ipcMain.handle("gemini.usage", async () => {
-  try {
-    const env = resolveProviderRuntimeEnv("gemini");
-    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
-    const snapshot = await getGeminiQuotaSnapshotAsync(env);
-    return { ok: true, snapshot };
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
-
-ipcMain.handle("antigravity.usage", async () => {
-  try {
-    const snapshot = await getAntigravityUsageSnapshotAsync();
-    return { ok: true, snapshot };
-  } catch (e: any) {
-    return { ok: false, error: String(e) };
-  }
-});
+for (const provider of ["claude", "gemini", "antigravity"] as const) {
+  ipcMain.handle(provider + ".usage", async (event, source: unknown) => {
+    try {
+      const configured = resolveProviderRuntimeEnv(provider);
+      // 本机服务可能属于另一个账号，不能用它来展示 WSL 登录后的额度。
+      if (provider === "antigravity" && configured.terminal === "wsl") return { ok: false };
+      if (!canReadAccount(event, source, configured.terminal, configured.distro)) return { ok: true };
+      const env = await resolveUsageRuntime(configured);
+      if (!canReadAccount(event, source, env.terminal, env.distro)) return { ok: true };
+      const settingsView = source === "settings" && isAppWindowRequest(event);
+      /** 等待查询期间用户可能已切到其他发行版或密钥档案。 */
+      async function isCurrent() {
+        return await isUsageRuntimeCurrent(env, resolveProviderRuntimeEnv(provider))
+          && (provider !== "antigravity" || !listAntigravityKeyProfiles().activeId);
+      }
+      const result = await readSubscriptionUsage(provider, env, settingsView, isCurrent, () => {
+        if (provider === "gemini") return getGeminiQuotaSnapshotAsync(env, settingsView);
+        if (provider === "antigravity") return getAntigravityUsageSnapshotAsync(settingsView);
+        const cfg = settings.getSettings();
+        return getClaudeUsageSnapshotAsync(env, command => prepareExternalClaudeLaunch(command, "wsl", cfg), settingsView);
+      });
+      return { ...result, distro: env.terminal === "wsl" ? env.distro : undefined };
+    } catch (e: any) {
+      return { ok: false, error: String(e) };
+    }
+  });
+}
 
 /**
  * 包装 Antigravity Key 配置操作，统一返回 `{ ok, state }` / `{ ok, error }`。
@@ -8208,15 +8503,18 @@ ipcMain.handle("antigravity.keys.remove", (_e, args: { id?: string }) =>
 ipcMain.handle("antigravity.keys.setActive", (_e, args: { id?: string }) =>
   runAntigravityKeyAction(() => setActiveAntigravityKeyProfile(String(args?.id || ""))));
 
-ipcMain.handle("grok.usage", async () => {
+ipcMain.handle("grok.usage", async (event, source: unknown) => {
   try {
-    const env = resolveProviderRuntimeEnv("grok");
-    if (!canQueryWslRuntime(env.terminal, env.distro)) return { ok: true };
-    const snapshot = await getGrokUsageSnapshotAsync(env);
-    return { ok: true, snapshot };
+    const configured = resolveProviderRuntimeEnv("grok");
+    if (!canReadAccount(event, source, configured.terminal, configured.distro)) return { ok: true };
+    const env = await resolveUsageRuntime(configured);
+    if (!canReadAccount(event, source, env.terminal, env.distro)) return { ok: true };
+    const { runtimeId, ...snapshot } = await grokAccounts(env, () => isUsageRuntimeCurrent(env, resolveProviderRuntimeEnv("grok"))).usage();
+    return { ok: true, snapshot, runtimeId, distro: env.terminal === "wsl" ? env.distro : undefined };
   } catch (e: any) {
     if (e instanceof Error && e.message === "GROK_USAGE_API_KEY_UNSUPPORTED") return { ok: true, apiKey: true };
-    return { ok: false, error: String(e) };
+    const error = e instanceof Error && /^GROK_USAGE_[A-Z_]+(?::\d{3})?$/.test(e.message) ? e.message : "GROK_USAGE_REQUEST_FAILED";
+    return { ok: false, error };
   }
 });
 

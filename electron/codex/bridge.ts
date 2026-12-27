@@ -5,17 +5,31 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import readline from "node:readline";
-import { spawn, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn, execFile, execFileSync, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { perfLogger } from "../log";
 import { getDebugConfig } from "../debugConfig";
 import { winToWsl } from "../wsl";
-import { resolveCodexAuthJsonPathAsync } from "./authPath";
+import { resolveCodexAuthJsonPathAsync, type CodexAuthPath } from "./authPath";
+import { CODEX_AUTH_VARIABLES, wslEnvProbe } from "../providers/usageAuth";
+import { buildWslLoginProbe } from "../providers/wslLogin";
+import { refreshWindowsEnvironment } from "../windowsPathEnvironment";
 
 type PendingRequest = {
   resolve: (value: unknown) => void;
   reject: (reason: Error) => void;
 };
+
+/** 区分账号请求失败与环境变化、响应损坏或身份冲突，后者不能回退到本地身份。 */
+export class CodexAccountReadError extends Error {
+  /** 新版服务读取空登录对象时会报告缺少套餐，其他错误不能当作退出。 */
+  get missingPlan(): boolean {
+    try {
+      const reply = JSON.parse(this.message);
+      return reply?.code === -32600 && reply.message === "plan type is required for chatgpt authentication";
+    } catch { return false; }
+  }
+}
 
 export type CodexAccountInfo = {
   authMode?: string | null;
@@ -46,6 +60,8 @@ export type CodexBridgeOptions = {
   mode?: "native" | "wsl";
   wslDistro?: string;
 };
+
+type CodexProcessEnvironment = CodexAuthPath & { env: NodeJS.ProcessEnv };
 
 type AuthPayload = {
   email?: string;
@@ -90,12 +106,13 @@ function compareSemver(a: string, b: string): number {
 /**
  * 通过 where.exe 查找 npm 全局安装的 codex，解析脚本定位 vendor 目录
  */
-function findCodexViaWhereExe(mode: "native" | "wsl"): string | null {
+function findCodexViaWhereExe(mode: "native" | "wsl", env: NodeJS.ProcessEnv): string | null {
   if (process.platform !== "win32") return null;
   
   try {
     // 使用 where.exe 查找 codex（极快，C 实现）
     const output = execFileSync("where.exe", ["codex"], {
+      env,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
       timeout: 5000,
@@ -263,7 +280,7 @@ function findCodexInExtensions(mode: "native" | "wsl"): string | null {
   return null;
 }
 
-function resolveBinaryPath(mode: "native" | "wsl"): string {
+function resolveBinaryPath(mode: "native" | "wsl", env: NodeJS.ProcessEnv): string {
   // 1. 优先使用环境变量指定的路径
   const hint = process.env.CODEXFLOW_CODEX_BIN;
   if (hint && fs.existsSync(hint)) {
@@ -282,7 +299,7 @@ function resolveBinaryPath(mode: "native" | "wsl"): string {
   }
 
   // 2. 尝试通过 where.exe 查找 npm 全局安装的版本（优先）
-  const npmGlobal = findCodexViaWhereExe(mode);
+  const npmGlobal = findCodexViaWhereExe(mode, env);
   if (npmGlobal) return npmGlobal;
 
   // 3. 降级到插件目录查找（后备方案）
@@ -314,6 +331,45 @@ function escapeForDoubleQuotes(value: string): string {
   return value.replace(/(["\\$`])/g, "\\$1");
 }
 
+/** 统一新旧额度窗口的单位，并保留绝对重置时间。 */
+function mapWindow(raw: any, modern = false): CodexRateLimitWindow | null {
+  if (!raw || typeof raw !== "object") return null;
+  const used = modern ? raw.usedPercent : raw.used_percent;
+  const duration = modern ? raw.windowDurationMins : raw.limit_window_seconds;
+  const resetsAt = modern ? raw.resetsAt : raw.reset_at;
+  const resetAfter = Number.isFinite(resetsAt)
+    ? Math.max(0, resetsAt - Math.floor(Date.now() / 1000)) : raw.reset_after_seconds;
+  return {
+    usedPercent: Number.isFinite(used) ? Number(used) : null,
+    limitWindowSeconds: Number.isFinite(duration) ? Number(duration) * (modern ? 60 : 1) : null,
+    resetAfterSeconds: Number.isFinite(resetAfter) ? Number(resetAfter) : null,
+    resetsAt: Number.isFinite(resetsAt) ? Number(resetsAt) : null,
+  };
+}
+
+/** 单次只读查询，不接触运行中的 CLI 和刷新令牌。401 由调用方区分当前登录与备份。 */
+export async function fetchCodexUsageWithToken(token: string, accountId: string | null, userAgent?: string | null): Promise<CodexRateLimitSnapshot | null> {
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${token}`,
+    originator: ORIGINATOR,
+    Accept: "application/json",
+    Origin: "https://chatgpt.com",
+    Referer: "https://chatgpt.com/",
+  };
+  if (userAgent) headers["User-Agent"] = userAgent;
+  if (accountId) headers["ChatGPT-Account-Id"] = accountId;
+  const res = await fetch("https://chatgpt.com/backend-api/wham/usage", {
+    method: "GET", headers, redirect: "error", credentials: "omit", signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+  });
+  if (res.status === 401) return null;
+  if (!res.ok) throw new Error(`HTTP ${res.status}`);
+  const payload: any = await res.json().catch(() => null);
+  const rate = payload?.rate_limit;
+  if (!rate || typeof rate !== "object" || (accountId && payload.account_id && payload.account_id !== accountId))
+    throw new Error("Codex rate limits unavailable");
+  return { primary: mapWindow(rate.primary_window), secondary: mapWindow(rate.secondary_window) };
+}
+
 export class CodexBridge {
   private proc: ChildProcessWithoutNullStreams | null = null;
   private rl: readline.Interface | null = null;
@@ -322,12 +378,12 @@ export class CodexBridge {
   private disposed = false;
   private userAgent: string | null = null;
   private requestTimers = new Map<string, ReturnType<typeof setTimeout>>();
-  private authPathPromise: Promise<string | null> | null = null;
+  private authPath?: string;
   private authFingerprint: string | undefined;
   private readonly mode: "native" | "wsl";
   private readonly wslDistro?: string;
 
-  constructor(options: CodexBridgeOptions = {}) {
+  constructor(options: CodexBridgeOptions = {}, readonly expectedAuthPath?: string, readonly expectedWslAuth?: string) {
     this.mode = options.mode ?? "native";
     this.wslDistro = options.wslDistro;
   }
@@ -342,15 +398,19 @@ export class CodexBridge {
     try {
       response = await this.sendRequest("account", "account/read", { refreshToken: forceRefresh });
     } catch (error) {
-      if (!this.isUnsupportedMethod(error)) throw error;
+      if (!this.isUnsupportedMethod(error)) throw new CodexAccountReadError(error instanceof Error ? error.message : String(error));
       return this.decodeAccount(await this.ensureToken(forceRefresh));
     }
     const account = response?.account;
-    if (!account) return { authMode: null, accountId: null, userId: null, email: null, plan: null };
+    if (account === null) return { authMode: null, accountId: null, userId: null, email: null, plan: null };
+    if (typeof account?.type !== "string" || !account.type.trim()) throw new Error("无法确认 Codex 登录状态");
     if (account.type !== "chatgpt")
       return { authMode: account.type, accountId: null, userId: null, email: null, plan: null };
     // 账号接口负责登录状态和展示信息；旧接口仅补充备份去重需要的身份 ID。
     const decoded = this.decodeAccount(await this.ensureToken(false, false).catch(() => null));
+    // 两次查询之间可能发生换号，不能把旧邮箱与新账号编号组合成一次成功的查询。
+    if (account.email && decoded.email && account.email.trim().toLowerCase() !== decoded.email.trim().toLowerCase())
+      throw new Error("无法确认 Codex 登录状态");
     return {
       ...decoded,
       authMode: "chatgpt",
@@ -366,13 +426,10 @@ export class CodexBridge {
       const payload = await this.sendRequest("usage", "account/rateLimits/read", {});
       const rate = payload?.rateLimitsByLimitId?.codex ?? payload?.rateLimits;
       if (!rate || typeof rate !== "object") throw new Error("Codex rate limits unavailable");
-      return { primary: this.mapWindow(rate.primary, true), secondary: this.mapWindow(rate.secondary, true) };
+      return { primary: mapWindow(rate.primary, true), secondary: mapWindow(rate.secondary, true) };
     } catch (error) {
       if (!this.isUnsupportedMethod(error)) throw error;
-      const payload = await this.requestJson("/wham/usage");
-      const rate = payload?.rate_limit;
-      if (!rate || typeof rate !== "object") throw new Error("Codex rate limits unavailable");
-      return { primary: this.mapWindow(rate.primary_window), secondary: this.mapWindow(rate.secondary_window) };
+      return this.getLegacyRateLimit();
     }
   }
 
@@ -391,27 +448,6 @@ export class CodexBridge {
     }
     this.proc = null;
     this.initPromise = null;
-  }
-
-  /** 统一新旧额度窗口的单位，并保留绝对重置时间。 */
-  private mapWindow(raw: any, modern = false): CodexRateLimitWindow | null {
-    if (!raw || typeof raw !== "object") return null;
-    // 保留原始字段，UI 层负责单位转换与展示
-    const used = modern ? raw.usedPercent : raw.used_percent;
-    const duration = modern ? raw.windowDurationMins : raw.limit_window_seconds;
-    const resetsAt = modern ? raw.resetsAt : raw.reset_at;
-    const resetAfter = Number.isFinite(resetsAt)
-      ? Math.max(0, resetsAt - Math.floor(Date.now() / 1000)) : raw.reset_after_seconds;
-    return {
-      usedPercent: Number.isFinite(used) ? Number(used) : null,
-      limitWindowSeconds: Number.isFinite(duration)
-        ? Number(duration) * (modern ? 60 : 1)
-        : null,
-      resetAfterSeconds: Number.isFinite(resetAfter)
-        ? Number(resetAfter)
-        : null,
-      resetsAt: Number.isFinite(resetsAt) ? Number(resetsAt) : null,
-    };
   }
 
   private decodeAccount(token: string | null): CodexAccountInfo {
@@ -436,64 +472,15 @@ export class CodexBridge {
     }
   }
 
-  private async requestJson(endpoint: string): Promise<any> {
-    await this.ensureProcess();
-    let token = await this.ensureToken(false);
-    if (!token) throw new Error("Not signed in to ChatGPT, unable to fetch rate limit");
-    const maxRetry = 2;
-    let attempt = 0;
-    let lastErr: unknown = null;
-    while (attempt < maxRetry) {
-      try {
-        const url = this.normalizeEndpoint(endpoint);
-        const currentToken = token;
-        if (!currentToken) throw new Error("Not signed in to ChatGPT, unable to fetch rate limit");
-        const headers = this.buildHeaders(currentToken);
-        const res = await fetch(url, { method: "GET", headers, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
-        if (res.status === 401 && attempt === 0) {
-          token = await this.ensureToken(true);
-          if (!token) throw new Error("Unable to refresh ChatGPT login status");
-          attempt += 1;
-          continue;
-        }
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        const text = await res.text();
-        return text ? JSON.parse(text) : null;
-      } catch (err) {
-        lastErr = err;
-        perfLogger.log(
-          `[codex] fetch ${endpoint} error: ${
-            err instanceof Error ? err.stack ?? err.message : String(err)
-          }`,
-        );
-        break;
-      }
+  /** 旧版 CLI 只对当前登录的 401 保留一次刷新和重试，已保存账号不经过此处。 */
+  private async getLegacyRateLimit(): Promise<CodexRateLimitSnapshot> {
+    for (const refresh of [false, true]) {
+      const token = await this.ensureToken(refresh);
+      if (!token) throw new Error(refresh ? "Unable to refresh ChatGPT login status" : "Not signed in to ChatGPT, unable to fetch rate limit");
+      const snapshot = await fetchCodexUsageWithToken(token, this.decodeAccount(token).accountId, this.userAgent);
+      if (snapshot) return snapshot;
     }
-    throw new Error(
-      `Rate limit request failed: ${
-        lastErr instanceof Error ? lastErr.message : String(lastErr ?? "unknown")
-      }`,
-    );
-  }
-
-  private normalizeEndpoint(endpoint: string): string {
-    if (/^https?:\/\//i.test(endpoint)) return endpoint;
-    const suffix = endpoint.startsWith("/") ? endpoint : `/${endpoint}`;
-    return `https://chatgpt.com/backend-api${suffix}`;
-  }
-
-  private buildHeaders(token: string): Record<string, string> {
-    const info = this.decodeAccount(token);
-    const headers: Record<string, string> = {
-      Authorization: `Bearer ${token}`,
-      originator: ORIGINATOR,
-      Accept: "application/json",
-      Origin: "https://chatgpt.com",
-      Referer: "https://chatgpt.com/",
-    };
-    if (this.userAgent) headers["User-Agent"] = this.userAgent;
-    if (info.accountId) headers["ChatGPT-Account-Id"] = info.accountId;
-    return headers;
+    throw new Error("Rate limit request failed: HTTP 401");
   }
 
   private async ensureToken(force: boolean, checkProcess = true): Promise<string | null> {
@@ -516,31 +503,52 @@ export class CodexBridge {
 
   private async ensureProcess(): Promise<void> {
     if (this.disposed) throw new Error("CodexBridge disposed");
-    await this.checkAuthFileChanged();
+    const target = await this.checkAuthFileChanged();
     if (this.disposed) throw new Error("CodexBridge disposed");
     if (this.initPromise) return this.initPromise;
-    this.initPromise = this.startProcess().catch((err) => {
+    this.initPromise = this.startProcess(target).catch((err) => {
       this.initPromise = null;
       throw err;
     });
     return this.initPromise;
   }
 
-  /** 凭据文件变化后重启空闲查询进程，让外部登录、退出和账号切换及时生效。 */
-  private async checkAuthFileChanged(): Promise<void> {
-    this.authPathPromise ??= resolveCodexAuthJsonPathAsync({
+  /** 从同一份环境解析路径并启动进程，拒绝跨目录复用已确认的操作。 */
+  private async processEnvironment(): Promise<CodexProcessEnvironment> {
+    const env = this.mode === "native" ? { ...await refreshWindowsEnvironment(process.env, true) } : process.env;
+    const result = await resolveCodexAuthJsonPathAsync({
       key: this.mode, options: { mode: this.mode, wslDistro: this.wslDistro },
-    }).then((result) => result.ok ? result.authJsonPath : null);
-    const authPath = await this.authPathPromise;
-    if (!authPath) {
-      this.authPathPromise = null;
-      return;
+    }, env);
+    if (!result.ok) throw new Error("无法定位 CODEX_HOME");
+    const authPath = result.authJsonPath;
+    if (this.expectedAuthPath && this.expectedAuthPath !== authPath) throw new Error("运行环境已变更");
+    if (this.expectedWslAuth !== undefined && this.expectedWslAuth !== result.wslAuth) throw new Error("运行环境已变更");
+    if (this.mode === "native") {
+      // Windows 变量名不区分大小写，防止子进程沿用旧键。
+      if (os.platform() === "win32") {
+        for (const key of Object.keys(env)) {
+          if (key.toUpperCase() === "CODEX_HOME") delete env[key];
+          if (key.toUpperCase() === "PATH" && key !== "PATH") {
+            env.PATH = env[key];
+            delete env[key];
+          }
+        }
+      }
+      env.CODEX_HOME = path.dirname(authPath);
     }
+    return { authJsonPath: authPath, wslAuth: result.wslAuth, env };
+  }
+
+  /** 凭据文件变化后重启空闲查询进程，让外部登录、退出和账号切换及时生效。 */
+  private async checkAuthFileChanged(): Promise<CodexProcessEnvironment> {
+    const target = await this.processEnvironment();
+    const authPath = target.authJsonPath;
     const stat = await fs.promises.stat(authPath).catch(() => null);
-    const fingerprint = stat ? `${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : "missing";
-    if (this.authFingerprint === fingerprint) return;
-    // 已发出的请求先按原身份完成，下次空闲查询再重载，避免打断并发的账号/额度请求。
-    if (this.pending.size > 0) return;
+    const file = stat ? `${stat.ino}:${stat.mtimeMs}:${stat.ctimeMs}:${stat.size}` : "missing";
+    const fingerprint = file + ":" + (target.wslAuth ?? "");
+    if (this.authFingerprint === fingerprint && this.authPath === authPath) return target;
+    // 旧请求尚在执行时保留它，但不能把换号后的查询再交给持有旧身份的进程。
+    if (this.pending.size > 0) throw new Error("Codex 登录已变化，请稍后刷新");
     if (this.authFingerprint !== undefined && this.proc) {
       const previous = this.proc;
       this.proc = null;
@@ -549,11 +557,14 @@ export class CodexBridge {
       this.initPromise = null;
       previous.kill();
     }
+    this.authPath = authPath;
     this.authFingerprint = fingerprint;
+    return target;
   }
 
-  private async startProcess(): Promise<void> {
-    const binary = this.mode === "wsl" ? "" : resolveBinaryPath(this.mode);
+  private async startProcess(target: CodexProcessEnvironment): Promise<void> {
+    const { env } = target;
+    const binary = this.mode === "wsl" ? "" : resolveBinaryPath(this.mode, env);
     if (this.mode !== "wsl" && !fs.existsSync(binary)) {
       throw new Error(`Codex CLI not found: ${binary}`);
     }
@@ -563,15 +574,15 @@ export class CodexBridge {
     const binDir = path.dirname(binary);
     let child: ChildProcessWithoutNullStreams;
     if (this.mode === "wsl") {
-      child = this.spawnWslProcess();
+      child = this.spawnWslProcess(target);
     } else {
       child = spawn(binary, ["app-server"], {
         stdio: ["pipe", "pipe", "pipe"],
         windowsHide: true,
         env: {
-          ...process.env,
-          PATH: process.env.PATH
-            ? `${process.env.PATH}${path.delimiter}${binDir}`
+          ...env,
+          PATH: env.PATH
+            ? `${env.PATH}${path.delimiter}${binDir}`
             : binDir,
           CODEX_INTERNAL_ORIGINATOR_OVERRIDE: ORIGINATOR,
         },
@@ -721,7 +732,37 @@ export class CodexBridge {
     this.proc.stdin.write(serialized);
   }
 
-  private spawnWslProcess(): ChildProcessWithoutNullStreams {
+  /** 只探测现有后台。重启前再次核对服务及运行环境，避免无意启动或重启另一套环境。 */
+  async checkDaemon(restartIf?: (env: NodeJS.ProcessEnv) => Promise<boolean>): Promise<boolean> {
+    if (this.disposed) return false;
+    const wsl = this.mode === "wsl";
+    const initial = await this.processEnvironment();
+    const file = wsl ? "wsl.exe" : resolveBinaryPath("native", initial.env);
+    /** 命令由主进程固定，错误输出可能包含本地路径，不传给界面。 */
+    const run = (action: "version" | "restart", target: CodexProcessEnvironment) => new Promise<boolean>((resolve) => {
+      if (target.wslAuth) return resolve(false);
+      const { env } = target;
+      const args = wsl ? this.wslAppServerArgs(target, action) : ["app-server", "daemon", action];
+      execFile(file, args, { env, windowsHide: true, timeout: action === "version" ? 6000 : 30000, encoding: "utf8" }, (error, stdout) => {
+        if (error) return resolve(false);
+        try {
+          const result = JSON.parse(stdout.trim());
+          resolve(result?.status === (action === "version" ? "running" : "restarted"));
+        } catch { resolve(false); }
+      });
+    });
+    if (!await run("version", initial)) return false;
+    if (restartIf && !await restartIf(initial.env)) return false;
+    const current = await this.processEnvironment().catch(() => null);
+    if (this.disposed || current?.authJsonPath !== initial.authJsonPath || current.wslAuth !== initial.wslAuth) return false;
+    if (!restartIf) return true;
+    // 账号查询可能耗时，必须将最终核验过的环境原样交给重启和复查命令。
+    if (!await restartIf(current.env) || this.disposed) return false;
+    return await run("restart", current) && await run("version", current);
+  }
+
+  /** 后台管理与独立账号查询使用相同的发行版、程序和登录环境。 */
+  private wslAppServerArgs(target: CodexAuthPath, action?: "version" | "restart"): string[] {
     if (process.platform !== "win32") {
       throw new Error("WSL mode not supported on this platform");
     }
@@ -733,6 +774,8 @@ export class CodexBridge {
     }
     const escapedBin = wslPath ? shEscape(wslPath) : "codex";
     const exports: string[] = [
+      // 非交互登录外壳可能没有加载用户安装目录。
+      'export PATH="$PATH:$HOME/.local/bin"',
       `export CODEX_INTERNAL_ORIGINATOR_OVERRIDE=${shEscape(ORIGINATOR)}`,
     ];
     const proxyVars = ["CODEXFLOW_PROXY", "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY"];
@@ -744,12 +787,20 @@ export class CodexBridge {
     if (binDir && binDir !== "/") {
       exports.unshift(`export PATH="$PATH:${escapeForDoubleQuotes(binDir)}"`);
     }
-    const script = [
-      ...exports,
-      `exec ${escapedBin} app-server`,
-    ].join("; ");
-    const args = [...distroArg, "--", "sh", "-lc", script];
-    return spawn("wsl.exe", args, {
+    // .profile 可能在确认后变化。在同一非登录子进程里核对实际继承的目录和鉴权变量，再直接执行。
+    const checked = buildWslLoginProbe([
+      'dir=$(wslpath -w "${CODEX_HOME:-$HOME/.codex}") || exit 1',
+      `[ "$dir" = ${shEscape(path.dirname(target.authJsonPath))} ] || exit 1`,
+      `[ "$(${CODEX_AUTH_VARIABLES.map(wslEnvProbe).join("\n")})" = ${shEscape(target.wslAuth ?? "")} ] || exit 1`,
+      `exec ${escapedBin} app-server` + (action ? " daemon " + action : ""),
+    ].join("\n"));
+    const script = [...exports, "exec " + checked].join("; ");
+    return [...distroArg, "--exec", "sh", "-lc", script];
+  }
+
+  /** 账号和额度查询使用独立进程，不能替代共享后台的状态检查。 */
+  private spawnWslProcess(target: CodexAuthPath): ChildProcessWithoutNullStreams {
+    return spawn("wsl.exe", this.wslAppServerArgs(target), {
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });

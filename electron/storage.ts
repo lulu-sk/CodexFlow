@@ -779,8 +779,9 @@ async function clearAppData(options: ClearOptions = {}): Promise<ClearResult> {
   if (options.preserveSettings !== false) {
     preserveNames.add(SETTINGS_FILE);
     preserveNames.add('onboarding.json');
-    // 账号记录：Codex 登录备份（用于“记录账号/切换账号”等场景）
+    // 账号记录包括 Codex 和 Grok 的登录备份，以及其他引擎的历史额度。
     preserveNames.add('codex-auth-backups');
+    preserveNames.add('subscription-accounts');
   }
   await flushElectronSessions();
   const { errors, removedEntries, skippedEntries } = await clearChildren(root, preserveNames, { skipKnownLocks: true });

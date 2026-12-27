@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>CodexFlow · 账号与额度预览</title>
+  <style>
+    :root { color-scheme: dark; font: 14px/1.45 system-ui, sans-serif; background: #17191b; color: #f4f5f6; }
+    body { margin: 0; height: 100dvh; display: grid; grid-template-rows: auto minmax(0, 1fr); }
+    header { padding: 12px 20px; border-bottom: 1px solid #3d4045; }
+    .controls { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 18px; }
+    h1 { margin: 0; font-size: 17px; }
+    label { display: inline-flex; align-items: center; gap: 7px; }
+    select, button { font: inherit; color: inherit; background: #24272a; border: 1px solid #555b62; border-radius: 6px; padding: 5px 9px; }
+    button { cursor: pointer; }
+    :focus-visible { outline: 2px solid #98c5ff; outline-offset: 2px; }
+    p { margin: 6px 0 0; color: #bac0c7; }
+    iframe { display: block; border: 0; width: 100%; height: 100%; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="controls">
+      <h1>账号与额度预览</h1>
+      <label>引擎 <select id="engine">
+        <option value="codex">Codex</option>
+        <option value="claude">Claude Code</option>
+        <option value="gemini">Gemini CLI</option>
+        <option value="antigravity">Antigravity</option>
+        <option value="grok">Grok Build</option>
+      </select></label>
+      <label>情景 <select id="scenario"></select></label>
+      <button id="reset" type="button">重置示例</button>
+    </div>
+    <p id="hint" role="status"></p>
+  </header>
+  <iframe id="preview" title="CodexFlow 设置页模拟预览"></iframe>
+  <script type="module">
+    const choices = [
+      ["multiple", "多个订阅账号"],
+      ["single", "只有一个订阅账号"],
+      ["signedOut", "退出登录后恢复", "codex"],
+      ["cursor", "新版 Cursor 登录", "grok"],
+      ["empty", "订阅额度用尽"],
+      ["limited", "额度查询限流"],
+      ["key", "API Key（接口密钥）"],
+      ["missing", "引擎未安装"],
+      ["installFailed", "安装失败后重试"],
+      ["notice", "首次进入的风险弹窗"],
+      ["clearCache", "清理缓存与账号记录"],
+    ];
+    const engine = document.querySelector("#engine");
+    const scenario = document.querySelector("#scenario");
+    const preview = document.querySelector("#preview");
+    const hint = document.querySelector("#hint");
+    const url = new URL(location.href);
+
+    /** 只列出当前引擎支持的示例。 */
+    function showChoices(selected) {
+      scenario.replaceChildren(...choices.filter(([, , only]) => !only || only === engine.value)
+        .map(([id, label]) => new Option(label, id, false, id === selected)));
+    }
+
+    /** 每次选择都重新加载独立的示例数据，并保留可分享的当前地址。 */
+    function openExample() {
+      const name = scenario.value;
+      const target = new URL("../", location.href);
+      target.searchParams.set("accounts", engine.value);
+      target.searchParams.set("v1", "");
+      if (name === "installFailed") target.searchParams.set("missing", "fail");
+      else if (name !== "multiple") target.searchParams.set(name, "");
+      hint.textContent = name === "notice"
+        ? "在下方设置侧栏点「账号与额度」，可测试倒计时、取消和不再提醒。重置示例会清除本次模拟选择。"
+        : "使用真实设置界面和模拟数据。切换、登录、安装及重启后台只在预览中演示。";
+      if (name === "clearCache")
+        hint.textContent = "打开「设置 → 数据与存储」，点「清理当前实例缓存」。确认时可勾选或取消「保留设置记录」，然后到「账号与额度」查看结果。重置示例可重新体验。";
+      url.searchParams.set("engine", engine.value);
+      url.searchParams.set("scenario", name);
+      history.replaceState(null, "", url);
+      preview.src = target.href;
+    }
+
+    const initialEngine = url.searchParams.get("engine");
+    if (Array.from(engine.options).some(option => option.value === initialEngine)) engine.value = initialEngine;
+    showChoices(url.searchParams.get("scenario"));
+    engine.addEventListener("change", () => { showChoices(scenario.value); openExample(); });
+    scenario.addEventListener("change", openExample);
+    document.querySelector("#reset").addEventListener("click", openExample);
+    openExample();
+  </script>
+</body>
+</html>

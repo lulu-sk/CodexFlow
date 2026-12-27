@@ -937,24 +937,31 @@ contextBridge.exposeInMainWorld('host', {
     modelReceipt: (id: string) => ipcRenderer.invoke("providers.modelReceipt", id),
     /** 查询内置引擎的模型和推理档位。 */
     listModels: (args: import("./providers/modelCatalog").ModelListRequest) => ipcRenderer.invoke("providers.models", args),
-    getUsageAuth: async (providerId: string) => await ipcRenderer.invoke("providers.usageAuth", providerId),
+    getUsageAuth: (providerId: string, source?: "settings") => ipcRenderer.invoke("providers.usageAuth", providerId, source),
+    accounts: (request: unknown) => ipcRenderer.invoke("providers.accounts", request),
   }
   , codex: {
-    getAccountInfo: async () => {
-      return await ipcRenderer.invoke('codex.accountInfo');
-    },
-    getRateLimit: async () => {
-      return await ipcRenderer.invoke('codex.rateLimit');
-    }
-    ,
+    getAccountInfo: (source?: "settings") => ipcRenderer.invoke("codex.accountInfo", source),
+    getRateLimit: (source?: "settings") => ipcRenderer.invoke("codex.rateLimit", source),
     /** 在后台准备当前项目的 Ultrafast 清单。 */
     warmUltrafastCatalog: async (args: { wslPath?: string; winPath?: string; enabling?: boolean; terminal?: string; distro?: string; startupCmd?: string; terminalProxyEnabled?: boolean }) => {
       return await ipcRenderer.invoke('codex.warmUltrafastCatalog', args);
     },
+    // 只允许检查已保存环境的后台，重启前主进程会再核对一次。
+    inspectDaemon: (runtimeId?: string) => ipcRenderer.invoke("codex.daemon.inspect", runtimeId),
+    restartDaemon: (ticket: string) => ipcRenderer.invoke("codex.daemon.restart", ticket),
+    beforeLogin: (args: import("./codex/authBackups").CodexBeforeLoginRequest) => ipcRenderer.invoke("codex.authBackups.beforeLogin", args),
+    /** 订阅已生效的官方登录，不转发身份或凭据。 */
+    onLoginComplete(callback: () => void) {
+      const listener = () => callback();
+      ipcRenderer.on("codex:loginComplete", listener);
+      return () => ipcRenderer.removeListener("codex:loginComplete", listener);
+    },
+    getBackupUsage: (id: string) => ipcRenderer.invoke("codex.authBackups.usage", id),
     listAuthBackups: async () => {
       return await ipcRenderer.invoke('codex.authBackups.list');
     },
-    applyAuthBackup: async (args: { id: string }) => {
+    applyAuthBackup: async (args: import("./codex/authBackups").CodexSwitchRequest) => {
       return await ipcRenderer.invoke('codex.authBackups.apply', args);
     },
     deleteAuthBackup: async (args: { id: string }) => {
@@ -962,19 +969,13 @@ contextBridge.exposeInMainWorld('host', {
     }
   }
   , claude: {
-    getUsage: async () => {
-      return await ipcRenderer.invoke('claude.usage');
-    }
+    getUsage: (source?: "settings") => ipcRenderer.invoke("claude.usage", source),
   }
   , gemini: {
-    getUsage: async () => {
-      return await ipcRenderer.invoke('gemini.usage');
-    }
+    getUsage: (source?: "settings") => ipcRenderer.invoke("gemini.usage", source),
   }
   , antigravity: {
-    getUsage: async () => {
-      return await ipcRenderer.invoke('antigravity.usage');
-    },
+    getUsage: (source?: "settings") => ipcRenderer.invoke("antigravity.usage", source),
     keys: {
       list: async () => await ipcRenderer.invoke('antigravity.keys.list'),
       save: async (input: { id?: string; name: string; apiKey?: string; baseUrl?: string; model?: string }) => await ipcRenderer.invoke('antigravity.keys.save', input),
@@ -983,9 +984,7 @@ contextBridge.exposeInMainWorld('host', {
     },
   }
   , grok: {
-    getUsage: async () => {
-      return await ipcRenderer.invoke('grok.usage');
-    }
+    getUsage: (source?: "settings") => ipcRenderer.invoke("grok.usage", source),
   }
   , notifications: {
     // 轮次上报与联动功能无关，完成前由主进程确认只消费一次。
@@ -1138,7 +1137,7 @@ contextBridge.exposeInMainWorld('host', {
     openExternalUrl: async (url: string) => {
       return await ipcRenderer.invoke('utils.openExternalUrl', { url });
     },
-    openExternalConsole: async (args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string }) => {
+    openExternalConsole: async (args: { admin?: boolean; terminal?: TerminalMode; wslPath?: string; winPath?: string; distro?: string; startupCmd?: string; title?: string; providerId?: string; source?: "accountLogin"; loginHint?: string; loginTicket?: string; runtimeId?: string }) => {
       return await ipcRenderer.invoke('utils.openExternalConsole', args);
     },
     // 兼容旧调用名

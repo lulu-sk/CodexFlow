@@ -81,7 +81,6 @@ export const AntigravityKeyIndicator: React.FC = () => {
  * 用量悬停面板底部的登录方式切换，只影响之后新开的 Antigravity 终端。
  */
 export const AntigravityKeySection: React.FC = () => {
-  const { t } = useTranslation(["common"]);
   const { keys } = useAntigravityKeyStore();
   const [error, setError] = useState("");
 
@@ -93,6 +92,17 @@ export const AntigravityKeySection: React.FC = () => {
   /** 切换启用的 Key；空串表示跟随 CLI 配置。 */
   const select = async (id: string) => setError(await runAntigravityKeyAction(() => window.host.antigravity.keys.setActive({ id })));
 
+  return <AntigravityKeyOptions keys={keys} select={select} error={error} allowManage={Boolean(window.host.antigravity?.keys?.save)} />;
+};
+
+/** 顶栏和设置预览共用选择列表，预览只传入脱敏档案和草稿操作。 */
+export function AntigravityKeyOptions({ keys, select, error, allowManage }: {
+  keys: AntigravityKeyProfilesState;
+  select: (id: string) => void;
+  error?: string;
+  allowManage?: boolean;
+}) {
+  const { t } = useTranslation(["common"]);
   const options = [
     { id: "", name: t("common:antigravityKeys.cliDefault", "跟随 CLI 配置"), hint: "" },
     ...keys.profiles.map((p) => ({ id: p.id, name: p.name, hint: p.keyHint })),
@@ -101,13 +111,13 @@ export const AntigravityKeySection: React.FC = () => {
     <div className="flex flex-col gap-1">
       <div className="flex items-center justify-between text-xs text-[var(--cf-text-secondary)]">
         <span className="font-apple-medium">{t("common:antigravityKeys.sectionTitle", "新开终端的登录方式")}</span>
-        <button
+        {allowManage && <button
           type="button"
           className="rounded-apple-sm px-1.5 py-0.5 text-[var(--cf-accent)] hover:bg-[var(--cf-surface-hover)]"
           onClick={() => setStore({ manageOpen: true })}
         >
           {t("common:antigravityKeys.manage", "管理")}
-        </button>
+        </button>}
       </div>
       {options.map((option) => {
         const selected = option.id === keys.activeId;
@@ -132,7 +142,7 @@ export const AntigravityKeySection: React.FC = () => {
       {error ? <div className="text-xs text-[var(--cf-red)]">{error}</div> : null}
     </div>
   );
-};
+}
 
 /**
  * Key 管理弹窗：增删改 Key，由悬停面板里的“管理”打开。

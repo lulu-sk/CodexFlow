@@ -43,9 +43,14 @@ function normalizeUsageErrorText(raw: unknown): string {
   return text.replace(/^error:\s*/i, "").trim();
 }
 
-/**
- * 将 Claude 用量错误翻译为“标题 + 提示”两行文案（避免将技术细节直接暴露给用户）。
- */
+/** 账号页和顶栏共用同一套登录与限流判断，过期提示也含有“请先登录”。 */
+export function claudeUsageIssue(message: string) {
+  if (/\b429\b|too many requests/i.test(message)) return "limited";
+  if (message.includes("Claude 登录凭据已过期")) return "expired";
+  if (CLAUDE_AUTH_REQUIRED_PATTERNS.some(p => p.test(message))) return "signedOut";
+}
+
+/** 将 Claude 用量错误翻译为标题和提示，不暴露底层响应。 */
 export function formatClaudeUsageErrorText(raw: unknown, t: TFunction): string {
   const message = normalizeUsageErrorText(raw);
 
@@ -66,8 +71,11 @@ export function formatClaudeUsageErrorText(raw: unknown, t: TFunction): string {
     return `${title}\n${hint}`;
   }
 
-  if (CLAUDE_AUTH_REQUIRED_PATTERNS.some((p) => p.test(message))) {
-    const title = t("common:claudeUsage.errors.authRequired.title", "Claude 未登录");
+  const issue = claudeUsageIssue(message);
+  if (issue === "limited") return t("settings:accounts.status.limited", "请求暂时受限，请稍后刷新。");
+  if (issue) {
+    const title = issue === "expired" ? t("settings:accounts.expired", "登录已过期")
+      : t("common:claudeUsage.errors.authRequired.title", "Claude 未登录");
     const hint = t("common:claudeUsage.errors.authRequired.hint", "请先在终端完成登录，然后重试");
     return `${title}\n${hint}`;
   }

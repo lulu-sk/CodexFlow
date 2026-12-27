@@ -189,6 +189,64 @@ describe.each(cases)("$id 用量请求顺序", ({ id, component: Component, even
   });
 });
 
+it.each(["codex", "claude", "gemini"] as const)("%s 默认发行版变化时不显示上个环境的额度，探测失败也不回退", async id => {
+  const first = { ok: true, apiKey: false, distro: `TestLinux-${++serial}` };
+  const second = { ...first, distro: `TestLinux-${++serial}` };
+  const pending = deferred();
+  usageAuth.mockResolvedValue(first);
+  await render(<ProviderSwitcher activeId={id} providers={[]} onChange={vi.fn()} terminalMode="wsl" />);
+  expectPercentOnly("20%");
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(query[id]).toHaveBeenCalledTimes(1);
+  usageAuth.mockResolvedValue(second);
+  query[id].mockReturnValueOnce(pending.promise);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expectPercentOnly("");
+  await act(async () => pending.resolve(quotaResult(id, 75)));
+  expectPercentOnly("75%");
+  usageAuth.mockResolvedValueOnce({ ok: false });
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expectPercentOnly("");
+  expect(query[id]).toHaveBeenCalledTimes(2);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expectPercentOnly("20%");
+  expect(query[id]).toHaveBeenCalledTimes(3);
+});
+
+it.each(["claude", "gemini"] as const)("%s 额度来自其他发行版时不显示也不写入顶栏缓存", async id => {
+  const distro = "TestLinux-" + ++serial;
+  const Card = id === "claude" ? ClaudeUsageHoverCard : GeminiUsageHoverCard;
+  query[id].mockResolvedValueOnce({ ...quotaResult(id, 75), distro: "OtherLinux" });
+  await render(<Card terminalMode="wsl" distro={distro} loadPolicy="always" renderTrigger={renderState} />);
+  expect(readState().data).toBeNull();
+  await render(<span />);
+  await render(<Card terminalMode="wsl" distro={distro} loadPolicy="ifMissing" renderTrigger={renderState} />);
+  expect(query[id]).toHaveBeenCalledTimes(2);
+  expect(readState().data).not.toBeNull();
+});
+
+it("Grok 默认发行版重新聚焦时立即清除旧额度，连续切换不受任务刷新冷却影响", async () => {
+  await render(<ProviderSwitcher activeId="grok" providers={[]} onChange={vi.fn()} terminalMode="wsl" />);
+  expectPercentOnly("20%");
+  await act(async () => window.dispatchEvent(new Event(GROK_USAGE_REFRESH_EVENT)));
+  const pending = deferred();
+  query.grok.mockReturnValueOnce(pending.promise);
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expectPercentOnly("");
+  await act(async () => pending.resolve(quotaResult("grok", 75)));
+  expectPercentOnly("75%");
+  expect(query.grok).toHaveBeenCalledTimes(3);
+});
+
+it.each(["codex", "claude", "gemini"] as const)("%s 首次无法确认登录方式时不查订阅，重新聚焦后重试", async id => {
+  usageAuth.mockResolvedValueOnce({ ok: false });
+  await render(<ProviderSwitcher activeId={id} providers={[]} onChange={vi.fn()} terminalMode="wsl" distro={`TestLinux-${++serial}`} />);
+  expect(query[id]).not.toHaveBeenCalled();
+  expect(account).not.toHaveBeenCalled();
+  await act(async () => window.dispatchEvent(new Event("focus")));
+  expect(query[id]).toHaveBeenCalledTimes(1);
+});
+
 it.each(["codex", "claude", "gemini"] as const)("%s 的 API Key 模式隐藏用量，切回账号后恢复", async (id) => {
   hover.open = true;
   usageAuth.mockResolvedValueOnce({ ok: true, apiKey: true });
@@ -316,6 +374,39 @@ it("API Key 引擎和终端共用 Grok 的选中样式，快速切换时只高�
 });
 
 describe("Codex 账号信息请求顺序", () => {
+  it("同一终端切换登录目录时同时隔离账号和额度，旧目录的迟到读数无效", async () => {
+    hover.open = true;
+    const pending = deferred();
+    const first = "first-" + ++serial;
+    const second = "second-" + ++serial;
+    usageAuth.mockResolvedValue({ ok: true, apiKey: false, runtimeId: first });
+    account.mockResolvedValue({ ok: true, runtimeId: first, info: { email: "one@example.test" } });
+    query.codex.mockResolvedValue({ ...quotaResult("codex", 20), runtimeId: first });
+    await render(<ProviderSwitcher activeId="codex" providers={[]} onChange={vi.fn()} terminalMode="pwsh" />);
+    expect(container.textContent).toContain("one@example.test");
+    expect(container.textContent).toContain("20%");
+    usageAuth.mockResolvedValue({ ok: true, apiKey: false, runtimeId: second });
+    account.mockResolvedValue({ ok: true, runtimeId: second, info: { email: "two@example.test" } });
+    query.codex.mockReturnValueOnce(pending.promise);
+    await act(async () => window.dispatchEvent(new Event("focus")));
+    expect(container.textContent).not.toContain("one@example.test");
+    expect(container.textContent).not.toContain("20%");
+    expect(container.textContent).toContain("two@example.test");
+    await act(async () => pending.resolve({ ...quotaResult("codex", 80), runtimeId: first }));
+    expect(container.textContent).not.toContain("80%");
+    expect(query.codex).toHaveBeenCalledTimes(2);
+    expect(account).toHaveBeenCalledTimes(2);
+  });
+
+  it("顶栏不接受其他登录目录返回的 Codex 身份", async () => {
+    hover.open = true;
+    usageAuth.mockResolvedValue({ ok: true, apiKey: false, runtimeId: "active-" + ++serial });
+    account.mockResolvedValue({ ok: true, runtimeId: "another", info: { email: "other@example.test" } });
+    await render(<ProviderSwitcher activeId="codex" providers={[]} onChange={vi.fn()} terminalMode="pwsh" />);
+    expect(account).toHaveBeenCalledTimes(1);
+    expect(container.textContent).not.toContain("other@example.test");
+  });
+
   it("认证变化会清除其他 Windows 终端模式保存的账号和用量", async () => {
     hover.open = true;
     query.codex.mockResolvedValue(quotaResult("codex", 80));
@@ -366,6 +457,18 @@ describe("Codex 账号信息请求顺序", () => {
   });
 });
 
+it.each([
+  ["Claude 用量信息不可用，请先在当前运行环境登录 Claude Code", "Claude 未登录"],
+  ["Claude 登录凭据已过期，请先在当前运行环境重新登录 Claude Code", "登录已过期"],
+  ["Claude 用量请求失败：HTTP 429", "请求暂时受限"],
+])("Claude 顶栏区分登录和限流提示 %s", async (error, expected) => {
+  hover.open = true;
+  query.claude.mockResolvedValue({ ok: false, error });
+  await render(<ClaudeUsageHoverCard terminalMode="wsl" distro={"TestLinux-" + ++serial} loadPolicy="always" renderTrigger={renderState} />);
+  expect(container.textContent).toContain(expected);
+  expect(container.textContent).not.toContain("tmux");
+});
+
 it("Claude 内存兜底用量标记为缓存", async () => {
   hover.open = true;
   const result = quotaResult("claude", 20);
@@ -373,4 +476,92 @@ it("Claude 内存兜底用量标记为缓存", async () => {
   query.claude.mockResolvedValue(result);
   await render(<ClaudeUsageHoverCard terminalMode="wsl" distro={`TestLinux-${++serial}`} loadPolicy="always" renderTrigger={renderState} />);
   expect(container.textContent).toContain('common:claudeUsage.source:{"source":"缓存"}');
+});
+
+/** 与设置页登录成功后发送的刷新事件一致。 */
+async function refreshAccount(providerId: string) {
+  await act(async () => {
+    window.dispatchEvent(new CustomEvent("cf:account-usage-refresh", { detail: { providerId } }));
+  });
+}
+
+/** 浮窗关闭时顶栏保留读数，不插入额外的提示文字或按钮。 */
+function expectPercentOnly(percent: string) {
+  const active = container.querySelector('button[aria-pressed="true"]');
+  expect(active?.textContent).toBe(percent);
+  expect(active?.parentElement?.textContent).toBe(percent);
+  expect(container.querySelector('button:not([aria-pressed]), [role="alert"]')).toBeNull();
+}
+
+it.each([
+  ["codex", { primary: { usedPercent: 100, limitWindowSeconds: 18000 }, secondary: null }],
+  ["claude", { source: "oauth-api", windows: { fiveHour: { usedPercent: 100, remainingPercent: 0 }, sevenDay: { usedPercent: 70, remainingPercent: 30 } } }],
+  ["gemini", { buckets: [{ remainingFraction: 0 }, { remainingFraction: 0.5 }] }],
+  ["grok", { source: "billing-api", quota: { usedPercent: 100, onDemandEnabled: true, onDemandCapCents: 1000, onDemandUsedCents: 50 } }],
+] as const)("%s 额度或部分模型用尽、可能额外扣费时只显示读数，登录后仅刷新选中项", async (id, data) => {
+  const snapshot = id === "codex" ? data : { ...data, providerId: id, collectedAt: Date.now() };
+  query[id].mockResolvedValueOnce({ ok: true, snapshot });
+  await render(<ProviderSwitcher activeId={id} providers={[]} onChange={vi.fn()}
+    terminalMode="wsl" distro={`TestLinux-${++serial}`} />);
+  expectPercentOnly("100%");
+  await refreshAccount("antigravity");
+  expect(query[id]).toHaveBeenCalledTimes(1);
+  await refreshAccount(id);
+  await refreshAccount(id);
+  expect(query[id]).toHaveBeenCalledTimes(3);
+  expectPercentOnly("20%");
+});
+
+it("设置页换了未选中的引擎账号，等再次选中才重新查询", async () => {
+  const distro = "TestLinux-" + ++serial;
+  /** 保持同一运行环境，确认缓存仅因登录事件失效。 */
+  const show = (activeId: string) => render(<ProviderSwitcher activeId={activeId} providers={[]} onChange={vi.fn()} terminalMode="wsl" distro={distro} />);
+  await show("gemini");
+  await show("terminal");
+  await refreshAccount("gemini");
+  expect(query.gemini).toHaveBeenCalledTimes(1);
+  await show("gemini");
+  expect(query.gemini).toHaveBeenCalledTimes(2);
+});
+
+it("Codex 在设置中切到密钥模式后隐藏读数，不再查询订阅", async () => {
+  await render(<ProviderSwitcher activeId="codex" providers={[]} onChange={vi.fn()}
+    terminalMode="wsl" distro={`TestLinux-${++serial}`} />);
+  expectPercentOnly("20%");
+  usageAuth.mockResolvedValue({ ok: true, apiKey: true });
+  await refreshAccount("codex");
+  expect(query.codex).toHaveBeenCalledTimes(1);
+  expect(container.querySelector('button[title$="API Key 模式"]')?.textContent).toBe("");
+});
+
+it("Antigravity 切到 WSL 后不沿用本机额度缓存，也不探测 Windows 服务", async () => {
+  vi.resetModules();
+  const { ProviderSwitcher: Switcher } = await import("./provider-switcher");
+  const getUsage = vi.fn().mockResolvedValue({ ok: true, snapshot: { providerId: "antigravity", windows: [{ usedPercent: 73 }] } });
+  (window as any).host.antigravity = {
+    getUsage, keys: { list: vi.fn().mockResolvedValue({ ok: true, state: { activeId: "", profiles: [] } }) },
+  };
+  await render(<Switcher activeId="antigravity" providers={[]} onChange={vi.fn()} terminalMode="windows" />);
+  expectPercentOnly("73%");
+  await render(<Switcher activeId="antigravity" providers={[]} onChange={vi.fn()} terminalMode="wsl" />);
+  expect(container.textContent).not.toContain("73%");
+  await refreshAccount("antigravity");
+  expect(getUsage).toHaveBeenCalledTimes(1);
+});
+
+it("Antigravity 主动刷新后只显示新账号读数，不受旧请求影响", async () => {
+  vi.resetModules();
+  const { ProviderSwitcher: Switcher } = await import("./provider-switcher");
+  const old = deferred();
+  const snapshot = { providerId: "antigravity", windows: [{ label: "Gemini", usageKnown: true, remainingPercent: 0, usedPercent: 100 }] };
+  const getUsage = vi.fn().mockReturnValueOnce(old.promise)
+    .mockResolvedValue({ ok: true, snapshot: { ...snapshot, collectedAt: Date.now() } });
+  (window as any).host.antigravity = {
+    getUsage, keys: { list: vi.fn().mockResolvedValue({ ok: true, state: { activeId: "", profiles: [] } }) },
+  };
+  await render(<Switcher activeId="antigravity" providers={[]} onChange={vi.fn()} />);
+  await refreshAccount("antigravity");
+  await act(async () => old.resolve({ ok: false, error: "429" }));
+  expect(getUsage).toHaveBeenCalledTimes(2);
+  expectPercentOnly("100%");
 });
