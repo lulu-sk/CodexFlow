@@ -1001,6 +1001,8 @@ contextBridge.exposeInMainWorld('host', {
     showAgentCompletion: (payload: { tabId: string; turn?: number; provider?: string; session?: string; tabName?: string; projectName?: string; preview?: string; title: string; body: string; appTitle?: string }) => {
       ipcRenderer.send('notifications:agentComplete', payload);
     },
+    /** 查看联动回复的原标签，窗口归属由主进程核对。 */
+    focusTab: (tabId: string) => ipcRenderer.send("notifications.focusTab", tabId),
     // 监听外部完成及等待输入通知（各引擎 hook -> JSONL 桥接）。
     onExternalAgentComplete: (handler: (payload: any) => void) => {
       const listener = (_: unknown, payload: any) => handler(payload);

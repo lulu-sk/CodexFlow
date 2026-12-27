@@ -77,9 +77,9 @@ export function claudeReplyReady(lines: string[], kind: "approval" | "question",
 }
 
 /** 快速响应正常回显，慢终端逐步降低检查频率。只等待，不重发按键。 */
-export async function* modelResponseChecks(timeout = 8000) {
+export async function* modelResponseChecks(timeout = 8000, firstDelay = 60) {
   const deadline = Date.now() + timeout;
-  for (let delay = 60; Date.now() < deadline; delay = Math.min(400, delay + 40)) {
+  for (let delay = firstDelay; Date.now() < deadline; delay = Math.min(400, delay + 40)) {
     await new Promise(resolve => setTimeout(resolve, delay));
     if (Date.now() <= deadline) yield;
   }
@@ -182,6 +182,24 @@ export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderI
       && !(duringTurn && screen.lines[row + 2]?.trimStart().startsWith("esc to cancel"))))) return false;
   if (provider === "codex" && /^\s*[>❯]\s*$/.test(line) && !readCodexStatus(screen.lines.slice(row + 1).join("\n"))) return false;
   return modelPromptReady(line, screen.lines.slice(Math.max(0, row - 4)).join("\n"), provider, duringTurn);
+}
+
+/** 空框核验失败后，只在原生输入区有正文时提示，菜单和未画完的界面继续静候。 */
+export function agentPromptHasText(screen: Screen, provider: BuiltInAgentProviderId): boolean {
+  if (screen.cursorTailDim || activeSelection(screen.lines, provider)) return false;
+  const cursor = screen.cursorAbsY - screen.startAbsY;
+  let row = inputRow(screen, provider);
+  // 多行输入时光标在续行，向上只跨过缩进的正文。
+  if (row < 0) row = cursor;
+  while (row > 0 && /^\s{2,}[^\s│>❯›»*]/.test(screen.lines[row])) row--;
+  const line = screen.lines[row] ?? "";
+  const match = /^(\s*(?:│\s*)?[>❯›»*])\s*(.+?)\s*$/.exec(line);
+  if (!match || !match[2].replace(/│$/, "").trim()) return false;
+  const lines = screen.lines.slice();
+  const empty = provider === "gemini" ? match[1] + " Type your message or @path/to/file"
+    : provider === "grok" && line.includes("│") ? match[1] + " │" : match[1];
+  lines.splice(row, row < cursor && /^\s{2,}\S/.test(lines[row + 1]) ? cursor - row + 1 : 1, empty);
+  return agentPromptReady({ ...screen, lines, cursorAbsY: screen.startAbsY + row, cursorX: 2 }, provider);
 }
 
 /** 反向边框的旧界面不输出同步绘制结束信号，只能在操作前选兼容粘贴。 */

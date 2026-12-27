@@ -20,6 +20,7 @@ type Binding = {
   ended?: { at: number; state: "done" | "failed" | "interrupted"; text: string };
   latest?: { startedAt: number; completedAt: number; preview: string | null };
   queue?: (Delivery | QueuedSend)[];
+  retry?: NodeJS.Timeout;
   sending?: boolean;
   last?: { key: string; result: ControlResult; until: number };
   removalReviews?: Map<string, string>;
@@ -220,7 +221,10 @@ export class ControlBridge {
   private dispatch(ptyId: string, request: ControlRequest, origin?: string) {
     return new Promise<ControlResult>(resolve => {
       const id = randomUUID();
-      const timer = setTimeout(() => finish({ ok: false, error: "No active owner window" }), 5000);
+      // 领取前超时肯定没有写入，只有完成回传可留在原队首等窗口就绪。
+      const { action } = request;
+      const timer = setTimeout(() => finish(action.op === "deliver" && action.mode === "reply" && action.replyId
+        ? { ok: false, deferred: true } : { ok: false, error: "No active owner window" }), 5000);
       /** 超时、撤权及页面回报共用一个完成入口。 */
       const finish = (result: ControlResult) => {
         if (!this.pending.delete(id)) return;
@@ -339,6 +343,7 @@ export class ControlBridge {
     action.fromTabId = row.tabId;
     if (action.mode === "notify") void this.dispatch(row.source.ptyId, { action, child: true });
     else {
+      if (action.event !== "question" && action.event !== "approval") action.replyId = randomUUID();
       (row.source.queue ??= []).push(action);
       void this.flush(row.source);
     }
@@ -354,20 +359,30 @@ export class ControlBridge {
   }
 
   /** 纯提醒没有题号，也要按来源与目标撤回。任务结束时保留已经排队的结果。 */
-  private discardDeliveries(source: Binding, tabId: string, inputsOnly: boolean) {
-    /** 取消订阅时撤回全部消息，换题或结束时只撤回等待输入的消息。 */
-    const expired = (item: Delivery) => item.fromTabId === tabId && (!inputsOnly || item.event === "question" || item.event === "approval");
+  private discardDeliveries(source: Binding, expired: (item: Delivery) => boolean) {
+    const head = source.queue?.[0];
+    const removed = head?.op === "deliver" && !!head.replyId && expired(head);
+    if (removed) this.clearRetry(source, head);
     if (source.queue?.length) source.queue = source.queue.filter(item => item.op !== "deliver" || !expired(item));
     for (const pending of this.pending.values()) {
       const action = pending.request.action;
       if (pending.ptyId === source.ptyId && action.op === "deliver" && expired(action))
         pending.finish({ ok: false, error: "Cancelled" });
     }
+    if (removed) void this.flush(source);
+  }
+
+  /** 移除队首时撤掉同一条回复的计时和提示，不影响下一条。 */
+  private clearRetry(session: Binding, action: Delivery) {
+    clearTimeout(session.retry);
+    session.retry = undefined;
+    if (action.replyId) this.offer({ ptyId: session.ptyId, id: action.replyId, clearReply: true });
   }
 
   /** 人工处理、关闭或换题时同步撤回排队中和正在等待投递的旧题。 */
   private clearInput(target: Binding, response?: unknown) {
-    for (const row of this.watches) if (row.target === target) this.discardDeliveries(row.source, row.tabId, true);
+    for (const row of this.watches) if (row.target === target)
+      this.discardDeliveries(row.source, item => item.fromTabId === row.tabId && (item.event === "question" || item.event === "approval"));
     const input = target.input;
     if (!input) return;
     target.input = undefined;
@@ -442,7 +457,7 @@ export class ControlBridge {
       if (row.target.input && inputMode(row, row.target.input.kind) === "reply") this.clearInput(row.target);
       this.watches.delete(row);
     }
-    this.discardDeliveries(source, tabId, false);
+    this.discardDeliveries(source, item => item.fromTabId === tabId);
     this.discardSends(source, tabId);
     for (const row of this.pending.values()) {
       const action = row.request.action;
@@ -516,20 +531,22 @@ export class ControlBridge {
           pending.finish({ ok: false, error: "Target stopped" });
         if (action.op !== "deliver" || action.mode !== "reply") continue;
         pending.finish({ ok: false, error: "Source stopped" });
-        if (!action.requestId) (session.queue ??= []).unshift(action);
+        if (!action.requestId && !action.replyId) (session.queue ??= []).unshift(action);
       }
       this.discardSends(session);
+      const head = session.queue?.[0];
+      if (head?.op === "deliver" && head.replyId) this.clearRetry(session, head);
       for (const item of session.queue ?? []) {
         if (item.op === "deliver") item.mode = "notify";
         else this.notifyUnsent(item);
       }
       session.queue = session.queue?.filter(item => item.op === "deliver");
       for (const row of this.watches) if (row.source === session) {
+        if (row.target.input && inputMode(row, row.target.input.kind) === "reply") this.clearInput(row.target);
         if (row.continuous) {
-          this.cancel(session, row.tabId);
+          this.watches.delete(row);
           continue;
         }
-        if (row.target.input && inputMode(row, row.target.input.kind) === "reply") this.clearInput(row.target);
         for (const key of ["onComplete", "onError", "onQuestion", "onApproval"] as const)
           if (row[key] === "reply") row[key] = "notify";
       }
@@ -553,18 +570,37 @@ export class ControlBridge {
 
   /** 写入串行化。工作中只取能立即补充的消息，普通任务和回传保持原顺序。 */
   private async flush(session: Binding) {
-    if (session.sending || !session.queue?.length || this.binding(session.ptyId) !== session) return;
+    if (session.sending || session.retry || !session.queue?.length || this.binding(session.ptyId) !== session) return;
     const index = session.turn ? session.queue.findIndex(item => item.op === "queuedSend" && busyInput(session, item.action)) : 0;
     if (index < 0) return;
     session.sending = true;
     try {
-      const [action] = session.queue.splice(index, 1);
+      const action = session.queue[index];
+      // 等回执期间保留队首，取消或撤权直接移除，迟到的回执不能把它加回来。
+      const reply = action.op === "deliver" && action.mode === "reply" && action.replyId;
+      if (!reply) session.queue.splice(index, 1);
       if (action.op === "queuedSend") {
         const sent = await this.route(action.source, action.action, action.result, action.requested, true);
         if (!sent.ok && sent.state !== "unknown") this.notifyUnsent(action);
         return;
       }
       const sent = await this.dispatch(session.ptyId, { action, child: true });
+      if (reply) {
+        if (session.queue[0] !== action || action.mode !== "reply" || this.binding(session.ptyId) !== session) return;
+        if (!sent.ok && sent.deferred === true && sent.state !== "unknown") {
+          if (typeof sent.tabId === "string") action.tabId ??= sent.tabId;
+          if (sent.reminded === true) action.reminded = true;
+          session.retry = setTimeout(() => {
+            session.retry = undefined;
+            void this.flush(session);
+          }, 1200);
+          session.retry.unref();
+        } else {
+          session.queue.shift();
+          if (action.tabId && sent.state !== "unknown") this.clearRetry(session, action);
+        }
+        return;
+      }
       if (!sent.ok && action.requestId) for (const row of this.watches) {
         if (row.source === session && row.target.input?.id === action.requestId && row.target.input.finish)
           this.clearInput(row.target);
@@ -590,6 +626,8 @@ export class ControlBridge {
       this.late.set(id, { owner, result });
       setTimeout(() => this.late.delete(id), 60_000).unref();
       row.finish(result);
+      // 窗口已领取但没有回执时，原写入授权已失效，只补发核对提示。
+      if (action.replyId) void this.dispatch(row.ptyId, { child: true, action: { ...action, mode: "notify", event: "partial" } });
     }, timeout);
     return row.request;
   }
@@ -629,8 +667,14 @@ export class ControlBridge {
 
   /** 终端退出时销毁凭据，即便其子进程仍在运行。 */
   revoke(ptyId: string) {
-    for (const row of this.watches) if (row.source.ptyId === ptyId || row.target.ptyId === ptyId) this.cancel(row.source, row.tabId);
     for (const [key, session] of this.sessions) if (session.ptyId === ptyId) {
+      // 来源退出只结束订阅和未决交互，已经完成的回复归接收方队列所有。
+      this.clearInput(session);
+      for (const row of this.watches) {
+        if (row.target === session) this.watches.delete(row);
+        else if (row.source === session) this.cancel(session, row.tabId);
+      }
+      clearTimeout(session.retry);
       this.discardSends(session);
       for (const item of session.queue ?? []) if (item.op === "queuedSend") this.notifyUnsent(item);
       this.sessions.delete(key);
@@ -649,7 +693,10 @@ export class ControlBridge {
   stop() {
     this.server?.close();
     this.server = this.address = undefined;
-    for (const session of this.sessions.values()) this.clearInput(session);
+    for (const session of this.sessions.values()) {
+      clearTimeout(session.retry);
+      this.clearInput(session);
+    }
     if (this.sessions.size) {
       this.sessions.clear();
       this.linksChanged?.([]);

@@ -1,6 +1,31 @@
 import { expect, it, vi } from "vitest";
 import { canRestoreModel, chooseModel, modelCommand, modelLaunchCommand, modelPromptReady, readCodexStatus, readModelStatus } from "./model-selection";
-import { agentPromptReady, sendNativeModelCommand } from "./model-terminal";
+import { agentPromptHasText, agentPromptReady, sendNativeModelCommand } from "./model-terminal";
+
+it.each([
+  ["codex", ["──────", "› 还没写完", "──────"], 1],
+  ["gemini", ["▄▄▄▄▄", " >   还没写完", "▀▀▀▀▀", "sandbox /model"], 1],
+  ["claude", ["──────", "❯ 还没写完", "  续行", "──────", "? for shortcuts"], 2],
+  ["grok", ["╭──────╮", "│ ❯ 还没写完 │", "╰── Demo (low) ──╯"], 1],
+  ["antigravity", ["──────", "> 还没写完", "──────", "? for shortcuts"], 1],
+] as const)("%s 可识别终端中没写完的正文", (provider, lines, cursorAbsY) => {
+  const screen = { lines: [...lines], cursorAbsY, startAbsY: 0, cursorX: lines[cursorAbsY].length };
+  expect(agentPromptReady(screen, provider)).toBe(false);
+  expect(agentPromptHasText(screen, provider)).toBe(true);
+  expect(agentPromptHasText({ ...screen, lines: [...lines, "Enter to confirm"] }, provider)).toBe(false);
+});
+
+it("Codex 和 Gemini 的原生示例仍按画面判空，不要求光标停在开头", () => {
+  const pos = { startAbsY: 0, cursorAbsY: 1, cursorX: 8 };
+  expect(agentPromptReady({ ...pos, lines: ["──────", "› Build anything", "──────"] }, "codex")).toBe(true);
+  expect(agentPromptReady({ ...pos, lines: ["▄▄▄▄▄", " >   Type your message or @path/to/file", "▀▀▀▀▀", "sandbox /model"] }, "gemini")).toBe(true);
+});
+
+it("菜单、暗色建议和未绘制完的提示符不会误报为用户输入", () => {
+  for (const lines of [["──────", "❯ 1. Yes", "2. No", "enter to confirm · esc to cancel"], ["", "❯"], ["", "PS >"]])
+    expect(agentPromptHasText({ lines, startAbsY: 0, cursorAbsY: 1 }, "claude")).toBe(false);
+  expect(agentPromptHasText({ lines: ["──────", "❯ 示例", "──────"], cursorTailDim: true, startAbsY: 0, cursorAbsY: 1 }, "claude")).toBe(false);
+});
 
 it.each([true, false])("Claude 隐藏光标时仍须核对空框和原生页脚，全屏 %s", full => {
   const screen = { bufferType: full ? "alternate" : "normal", cursorAbsY: 0, startAbsY: 0,

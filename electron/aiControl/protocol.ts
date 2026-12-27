@@ -43,10 +43,11 @@ export type ControlAction =
   | { op: "reset" | "merge"; target: string }
   | BuildRunActionRequest;
 export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
-export type ControlOffer = { id: string; ptyId: string };
+export type ControlOffer = { id: string; ptyId: string; clearReply?: boolean };
 // 仅主进程能生成投递操作，命令行无法指定终端编号或伪造回执。
 export type Delivery = { op: "deliver"; mode: "send" | "notify" | "reply"; tabId?: string; text: string; label: string; followUp?: string; failed?: boolean;
-  event?: InputKind | "done" | "failed" | "interrupted" | "unsent"; requestId?: string; fromTabId?: string; activeTurn?: number };
+  event?: InputKind | "done" | "failed" | "interrupted" | "unsent" | "partial"; requestId?: string; fromTabId?: string; activeTurn?: number;
+  replyId?: string; reminded?: boolean };
 export type TerminalAction = { op: "respond"; startedAt: number; kind: InputKind; prompt: string; answer: Answer }
   | { op: "editTab"; tabId: string; name?: string }
   | { op: "stopTurn"; startedAt: number };

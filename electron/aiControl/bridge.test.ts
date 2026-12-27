@@ -27,6 +27,10 @@ async function setupAgents(provider = "codex", claudeHook = true) {
   const deliveries: Array<Delivery & { window: number }> = [];
   const bridge = new ControlBridge(() => true, offer => {
     const owner = offer.ptyId === "a" ? 1 : 2;
+    if (offer.clearReply) {
+      expect(bridge.claim(offer.id, owner)).toBeUndefined();
+      return;
+    }
     const request = bridge.claim(offer.id, owner)!;
     const action = request.action;
     if (action.op === "deliver") {
@@ -45,6 +49,164 @@ async function setupAgents(provider = "codex", claudeHook = true) {
 }
 
 describe("跨终端联动", () => {
+  /** 走真实订阅和窗口领取，按用例决定每次回执。 */
+  async function waitingReply(continuous = false) {
+    const attempts: Delivery[] = [], notices: Delivery[] = [], cleared: string[] = [];
+    const window = { available: true, missed: "" };
+    const live = new Set(["a", "b"]);
+    let pending = "";
+    const bridge = new ControlBridge(id => live.has(id), offer => {
+      if (offer.clearReply) { cleared.push(offer.id); return; }
+      if (!window.available) { window.missed = offer.id; return; }
+      const action = bridge.claim(offer.id, 1)!.action;
+      if (action.op === "deliver" && action.mode === "reply") {
+        attempts.push({ ...action });
+        pending = offer.id;
+      } else {
+        if (action.op === "deliver") notices.push(action);
+        bridge.finish(offer.id, 1, { ok: true, recipient: "b", tabId: "tab-b", label: "审查" });
+      }
+    });
+    const receiver = await bridge.prepare(false, "codex");
+    receiver.bind("a");
+    (await bridge.prepare(false, "claude")).bind("b");
+    /** 同时覆盖发布后已消费的单轮订阅和仍在监听的持续订阅。 */
+    async function complete(turn: number) {
+      if (!continuous || turn === 1)
+        expect(await send(receiver.link, "watch", JSON.stringify({ tabId: "tab-b", onComplete: "reply", continuous }))).toMatchObject({ ok: true });
+      bridge.signal("b", { state: "working", startedAt: turn });
+      bridge.signal("b", { state: "done", startedAt: turn, preview: "正文" + turn });
+    }
+    await complete(1);
+    return { bridge, attempts, notices, cleared, complete, receiver, window, live, id: () => pending,
+      finish: (result: ControlResult) => bridge.finish(pending, 1, result) };
+  }
+
+  it("回复留在队首，重复回执无效，忙时不插队，恢复后按原序各送一次", async () => {
+    const h = await waitingReply();
+    try {
+      vi.useFakeTimers();
+      const old = h.id();
+      h.finish({ ok: false, deferred: true, reminded: true, tabId: "receiver" });
+      await h.complete(2);
+      expect(h.attempts).toHaveLength(1);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(h.attempts[1]).toMatchObject({ replyId: h.attempts[0].replyId, tabId: "receiver", text: "正文1", reminded: true });
+      expect(h.id()).not.toBe(old);
+      h.bridge.finish(old, 1, { ok: true });
+      h.bridge.signal("a", { state: "working", startedAt: 3 });
+      h.finish({ ok: false, deferred: true });
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(h.attempts).toHaveLength(2);
+      h.bridge.signal("a", { state: "done", startedAt: 3 });
+      expect(h.attempts[2]).toMatchObject({ text: "正文1", reminded: true });
+      h.finish({ ok: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.cleared).toEqual([h.attempts[0].replyId]);
+      expect(h.attempts[3]).toMatchObject({ text: "正文2" });
+      expect(h.attempts[3].replyId).not.toBe(h.attempts[0].replyId);
+      h.finish({ ok: false, state: "unknown", deferred: true });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(4);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
+  it("已领取的重试超时后只提示检查，迟到的未写入回执也不能补发", async () => {
+    const h = await waitingReply();
+    try {
+      vi.useFakeTimers();
+      h.finish({ ok: false, deferred: true, reminded: true });
+      await vi.advanceTimersByTimeAsync(62000);
+      expect(h.bridge.valid(h.id(), 1)).toBe(false);
+      h.finish({ ok: false, deferred: true });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(2);
+      expect(h.notices).toMatchObject([{ mode: "notify", event: "partial", reminded: true, replyId: h.attempts[0].replyId }]);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
+  it.each(["source", "source-interrupt", "continuous-source"])("来源退出或中断下一轮后，已完成的回复仍会送达 %s", async reason => {
+    const h = await waitingReply(reason === "continuous-source");
+    try {
+      vi.useFakeTimers();
+      h.finish({ ok: false, deferred: true, tabId: "receiver" });
+      await vi.advanceTimersByTimeAsync(1);
+      if (reason === "source-interrupt") {
+        h.bridge.signal("b", { state: "working", startedAt: 2 });
+        h.bridge.signal("b", { state: "interrupted", startedAt: 2 });
+      } else {
+        h.live.delete("b");
+        h.bridge.revoke("b");
+      }
+      expect(h.cleared).toEqual([]);
+      await vi.advanceTimersByTimeAsync(1500);
+      expect(h.bridge.valid(h.id(), 1)).toBe(true);
+      expect(h.attempts[1]).toEqual({ ...h.attempts[0], tabId: "receiver" });
+      h.finish({ ok: true });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(2);
+      expect(h.cleared).toEqual([h.attempts[0].replyId]);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
+  it.each([false, true])("接收方中断时收起等待提示，队首和后续回复都只提醒一次，持续订阅 %s", async continuous => {
+    const h = await waitingReply(continuous);
+    try {
+      vi.useFakeTimers();
+      h.finish({ ok: false, deferred: true, reminded: continuous, tabId: "receiver" });
+      await h.complete(2);
+      h.bridge.signal("a", { state: "working", startedAt: 3 });
+      h.bridge.signal("a", { state: "interrupted", startedAt: 3 });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.cleared).toEqual([h.attempts[0].replyId]);
+      expect(h.notices).toMatchObject([{ mode: "notify", text: "正文1" }, { mode: "notify", text: "正文2" }]);
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(1);
+      expect(h.notices).toHaveLength(2);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
+  it("重载期间无人领取时保留原队首，旧请求失效，窗口恢复后只送一次", async () => {
+    const h = await waitingReply();
+    try {
+      vi.useFakeTimers();
+      h.finish({ ok: false, deferred: true, tabId: "receiver", reminded: true });
+      await h.complete(2);
+      h.window.available = false;
+      await vi.advanceTimersByTimeAsync(6300);
+      expect(h.window.missed).toBeTruthy();
+      expect(h.bridge.claim(h.window.missed, 2)).toBeUndefined();
+      expect(h.cleared).toEqual([]);
+      h.window.available = true;
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(h.attempts[1]).toMatchObject({ text: "正文1", replyId: h.attempts[0].replyId, reminded: true });
+      h.finish({ ok: true });
+      await vi.advanceTimersByTimeAsync(1);
+      expect(h.attempts[2].text).toBe("正文2");
+      h.finish({ ok: true });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(3);
+      expect(h.notices).toEqual([]);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
+  it.each(["cancel", "target", "stop", "inflight"])("排队后 %s 撤权，计时和迟到回执均不能恢复投递", async reason => {
+    const h = await waitingReply();
+    try {
+      vi.useFakeTimers();
+      h.finish({ ok: false, deferred: true });
+      await vi.advanceTimersByTimeAsync(reason === "inflight" ? 1500 : 1);
+      if (reason === "cancel" || reason === "inflight") expect(await send(h.receiver.link, "cancel", '{"tabId":"tab-b"}')).toMatchObject({ state: "cancelled" });
+      else if (reason === "stop") h.bridge.stop();
+      else h.bridge.revoke("a");
+      expect(h.bridge.valid(h.id(), 1)).toBe(false);
+      h.finish({ ok: false, deferred: true });
+      await vi.advanceTimersByTimeAsync(60000);
+      expect(h.attempts).toHaveLength(reason === "inflight" ? 2 : 1);
+      expect(h.notices).toHaveLength(0);
+    } finally { h.bridge.stop(); vi.useRealTimers(); }
+  });
+
   it.each([59999, 60000, 60001])("联动在 %i 毫秒返回只投递一次", async delay => {
     vi.useFakeTimers();
     const offer = vi.fn(({ id }: ControlOffer) => {
@@ -183,10 +345,11 @@ describe("跨终端联动", () => {
     } finally { bridge.stop(); }
   });
 
-  it("来源中断时，已经领取但还未写入的回传立即失效，只保留通知", async () => {
+  it("接收方中断时，已经领取但还未写入的回传立即失效，只保留通知", async () => {
     let pending = "";
     const noticed = vi.fn();
     const bridge = new ControlBridge(() => true, offer => {
+      if (offer.clearReply) return;
       const action = bridge.claim(offer.id, 1)!.action;
       if (action.op === "deliver" && action.mode === "reply") { pending = offer.id; return; }
       if (action.op === "deliver") noticed(action.mode);
