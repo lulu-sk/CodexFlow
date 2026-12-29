@@ -1,6 +1,6 @@
 import { stripAnsiForCodexErrorScan } from "./codex-cli-error-classifier";
 
-const COMPOSER_LINE_PATTERN = /^[^\S\n]*›[^\S\n]+[^\n]*$/gmu;
+const COMPOSER_LINE_PATTERN = /^[^\S\n]*[›»][^\S\n]+[^\n]*$/gmu;
 const FOLLOW_CONTROL_PATTERN = /^(?:New(?: activity)? · )?↓(?: (?:Back to bottom|Bottom)(?: · esc)?)?$/u;
 const HISTORY_FOOTER_PATTERN = /(?:^|\s)(?:enter\/)?esc latest\s*$/u;
 const SELECTION_FOOTER_PATTERN = /(?:^|\s)enter copy & follow · esc clear\s*$/u;
@@ -28,8 +28,8 @@ export function isCodexOwnedTranscriptScreen(
 ): boolean {
   if (bufferType !== "alternate" || supportsTranscriptJump === false) return false;
   const text = stripAnsiForCodexErrorScan(screenText);
-  const defaultComposer = /^[^\S\n]*›[^\S\n]+Ask Codex to do\b/mu.test(text);
-  const cursorInComposer = /^[^\S\n]*›[^\S\n]+\S/u.test(cursorLineText);
+  const defaultComposer = /^[^\S\n]*[›»][^\S\n]+Ask Codex to do\b/mu.test(text);
+  const cursorInComposer = /^[^\S\n]*[›»][^\S\n]+\S/u.test(cursorLineText);
   if (mouseTrackingMode !== "none" && (defaultComposer || cursorInComposer)) return true;
   const composer = Array.from(text.matchAll(COMPOSER_LINE_PATTERN)).at(-1);
   if (!composer) return false;

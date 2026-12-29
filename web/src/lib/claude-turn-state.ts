@@ -6,7 +6,28 @@ import type { TerminalProgramStatus } from "./terminal-program-status";
 
 const IDLE_CONFIRM_MS = 2500;
 const COMPOSER_PATTERN = /^\s*[❯>]\s?.*$/u;
-const FOOTER_PATTERN = /\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permissions on|accept edits on|plan mode on|esc to interrupt/iu;
+const FOOTER_PATTERN = /bypass permissions on|accept edits on|plan mode on/iu;
+
+/** 上方动画和页脚可能同时截断，任何取消或关闭提示都优先按菜单处理。 */
+export function claudeTruncatedEscape(text: string) {
+  let found = false;
+  // 只读独立快捷键，动画里的任务名称也可能以 Esc key… 结尾。
+  for (const [, hint] of text.matchAll(/(?:^|[·(])[ \t]*(esc(?: [a-z]*){0,2}…)/gim)) {
+    if (!"esc to interrupt".startsWith(hint.slice(0, -1).toLowerCase())) return "menu";
+    found = true;
+  }
+  if (found) return "possible-interrupt";
+}
+
+/** 后台任务会替换快捷键。只认原生导航，明确插话时也可用中断提示定位输入框。 */
+export function isClaudePromptFooter(text: string, duringTurn = false): boolean {
+  if (/\? for shortcuts|shift\s*\+\s*tab to cycle/i.test(text)) return true;
+  if (duringTurn && (/\besc to interrupt\b/i.test(text) || claudeTruncatedEscape(text) === "possible-interrupt")) return true;
+  const nav = /· \d+ [^·\r\n]+ · ([←↓][^·…\r\n]*…?)/.exec(text)?.[1].trimEnd().toLowerCase();
+  if (!nav) return false;
+  return ["← for agents", "↓ to manage"].some(full => nav === full || nav.startsWith(full + " ")
+    || nav.endsWith("…") && full.startsWith(nav.slice(0, -1)));
+}
 
 export type ClaudeTurnProbe = {
   idleScreen?: string;
@@ -59,13 +80,13 @@ export function readClaudeTurnPhase(screenText: string): "working" | "idle" | "u
   if (composerIndex < 0) return "unknown";
   const footer = lines.slice(composerIndex + 1).filter((line) => line.trim());
   // 对话框、缺失页脚或只读历史画面都不能证明完成。
-  if (footer.length > 6 || !footer.some((line) => FOOTER_PATTERN.test(line))
-    || /esc to cancel|enter to (?:select|confirm)/iu.test(footer.join("\n"))) return "unknown";
+  if (footer.length > 6 || !footer.some((line) => isClaudePromptFooter(line, true) || FOOTER_PATTERN.test(line))
+    || footer.some(line => claudeTruncatedEscape(line) === "menu" || /esc to cancel|enter to (?:select|confirm)/iu.test(line))) return "unknown";
   const beforeComposer = lines.slice(Math.max(0, composerIndex - 8), composerIndex).join("\n");
   if (beforeComposer.includes("running UserPromptSubmit hook")) return "unknown";
   if (/esc to interrupt/iu.test(footer.join("\n"))) return "working";
   if (/^\s*[✢✳✶✻✽*·]\s+[^\n]*(?:…|\.\.\.)\s*\(/mu.test(beforeComposer)) return "working";
-  return "idle";
+  return footer.some(claudeTruncatedEscape) ? "unknown" : "idle";
 }
 
 /** Stop 只提供候选；终端明确空闲且持续稳定后，才允许结束计时及发送通知。 */

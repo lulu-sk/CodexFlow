@@ -152,6 +152,7 @@ export type TerminalCursorTextSnapshotOptions = {
 export type TerminalCursorTextSnapshot = {
   cursorX?: number;
   cursorTailDim?: boolean;
+  cursorTailGray?: boolean;
   bufferType: string;
   cursorAbsY: number;
   startAbsY: number;
@@ -2538,16 +2539,32 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       }
 
       // 只核对提示符后当前可见行。光标也能被移到真草稿开头，不能单看位置。
-      let cursorTailDim = false;
-      if (options?.physicalLines && buf.cursorX === 2 && /^[>❯›]\s\S/.test(current.text)) {
+      let tailStyle: "dim" | "gray" | undefined;
+      const boxed = buf.cursorX === 6 && /^  │ [>❯] \S.*│\s*$/.test(current.text);
+      if (options?.physicalLines && (boxed || buf.cursorX === 2 && /^[>❯›»]\s\S/.test(current.text))) {
         const row = buf.getLine(cursorAbsY);
         for (let x = buf.cursorX; x < term.cols; x++) {
           const cell = row.getCell(x);
           if (!cell?.getChars().trim()) continue;
+          // Grok 全屏建议全为灰色斜体，右边框不属于正文。
+          if (boxed) {
+            if (x === term.cols - 3 && cell.getChars() === "│") break;
+            if (!cell.isItalic() || !cell.isFgRGB() || cell.getFgColor() !== 0x808080) {
+              tailStyle = undefined;
+              break;
+            }
+            tailStyle = "gray";
+            continue;
+          }
           // Claude 重绘时反色光标会覆盖首字的暗色，余下仍须有可见灰字。
           if (x === buf.cursorX && cell.isInverse()) continue;
-          cursorTailDim = !!cell.isDim();
-          if (!cursorTailDim) break;
+          // Antigravity 使用色板 8，不能与 Claude、Codex 的暗色建议混用。
+          const style = cell.isDim() ? "dim" : cell.isFgPalette() && cell.getFgColor() === 8 ? "gray" : undefined;
+          if (!style || tailStyle && tailStyle !== style) {
+            tailStyle = undefined;
+            break;
+          }
+          tailStyle = style;
         }
       }
       const lines = entries.map((entry) => entry.text);
@@ -2556,7 +2573,8 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       return {
         bufferType: String(buf.type || ""),
         cursorX: buf.cursorX,
-        cursorTailDim,
+        cursorTailDim: tailStyle === "dim",
+        cursorTailGray: tailStyle === "gray",
         cursorAbsY,
         startAbsY: entries[0]?.startAbsY ?? current.startAbsY,
         endAbsY: entries[entries.length - 1]?.endAbsY ?? current.endAbsY,

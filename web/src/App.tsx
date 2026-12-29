@@ -4154,7 +4154,8 @@ export default function CodexFlowManagerUI() {
         // 已接通协议时，执行中、弹窗、错误和中断状态不能被旧 Stop 或历史画面覆盖。
         continue;
       }
-      const snapshot = blocked ? null : tm.readTerminalCursorTextSnapshot(id, { linesBefore: 16, linesAfter: 8, maxChars: 12_000 });
+      // 全屏时隐藏光标可能停在正文，收到停止候选后要读到下方的输入框和页脚。
+      const snapshot = blocked ? null : tm.readTerminalCursorTextSnapshot(id, { linesBefore: 16, linesAfter: candidate ? 160 : 8, maxChars: 12_000 });
       const result = inspectClaudeTurnState(claudeTurnProbeByTabRef.current[id] || {}, snapshot?.text || "", candidate !== undefined, blocked);
       claudeTurnProbeByTabRef.current[id] = submittedAt === undefined ? result.probe : { ...result.probe, submittedAt };
       if (!snapshot) continue;
@@ -4207,7 +4208,7 @@ export default function CodexFlowManagerUI() {
       if (!pid || !window.host.notifications?.turn || event.isComposing || event.shiftKey || event.altKey || event.ctrlKey || event.metaKey
         || !shouldEnableAgentTimerForProvider(resolveTabProviderId(tabId))) return;
       const screen = tm.readTerminalCursorTextSnapshot(tabId, { linesBefore: 0, linesAfter: 0, maxChars: 4096 });
-      const prompt = screen?.lines[screen.cursorAbsY - screen.startAbsY]?.match(/^\s*[›❯>]\s+(.+)$/u)?.[1]?.trim();
+      const prompt = screen?.lines[screen.cursorAbsY - screen.startAbsY]?.match(/^\s*[›»❯>]\s+(.+)$/u)?.[1]?.trim();
       if (!prompt || prompt.length >= 4090) return;
       const timer = agentTurnTimerByTabRef.current[tabId];
       if (timer?.status === "working" && !timer.manual)

@@ -478,6 +478,7 @@ describe("应用内联动入口", () => {
   it.each([
     ["codex", ["Working (esc to interrupt)", "──────", "› Build anything", "──────"]],
     ["claude", ["", "──────", "❯", "──────", "shift+tab to cycle · esc to interrupt"]],
+    ["claude", ["✻ Thinking… (12s…)", "──────", ">", "──────", "⏵⏵ bypass permissions on · 1 shell · esc to…"]],
     ["gemini", ["(esc to cancel, 5s)", "▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀", "sandbox /model"]],
     ["grok", ["esc to stop", "╭──────╮", "│ ❯  │", "╰── Demo (low) ──╯"]],
   ] as const)("%s 只在原轮次允许补充，菜单、草稿、换轮和自动回传不插话", async (provider, lines) => {
@@ -2173,7 +2174,7 @@ describe("自动发送期间引擎状态变化", () => {
     };
     // Codex 的粘贴直接写入终端，Claude 的经适配器转交。回车后输入框清空。
     h.write.mockImplementation((_id: string, data: string) => {
-      const pasted = /^\x1b\[200~(.*)\x1b\[201~$/.exec(data)?.[1];
+      const pasted = /^\x1b\[200~(.*)\x1b\[201~$/s.exec(data)?.[1];
       if (pasted) fill(pasted);
       if (data === "\r") {
         lines = working ?? empty;
@@ -2252,6 +2253,29 @@ describe("自动发送期间引擎状态变化", () => {
     } finally { tm.disposeAll(false); }
   });
 
+  it.each([
+    ["claude", ["完成", "──────", "❯", "──────", "⏵⏵ bypass permissions on · 2 background tasks · ↓ to manage"], 0, 2],
+    ["gemini", [" Shift+Tab to accept edits", "", "▄▄▄▄▄", " > Type your message or @path/to/file", "▀▀▀▀▀", "workspace (/directory)  sandbox", "demo  no sandbox  …"], 6, 47],
+    ["grok", ["  ┌─────────────┐", "  │ > Local t…  │", "  └─ Grok 4.6…─┘"], 1, 6],
+    ["antigravity", ["─".repeat(48), "> Accept-edits mode: file edits auto-approve...", "─".repeat(48), "? for shortcuts"], 1, 2],
+  ] as const)("%s 后台任务或窄屏提示下，主对话结束即可接收一次回信，无需用户再次输入", async (provider, rows, cursorAbsY, cursorX) => {
+    const { app, tm, setState, enters, readDraft } = createStatusHarness(provider);
+    const lines = [...rows];
+    vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockReturnValue({ lines, text: lines.join("\n"), cursorAbsY, cursorX,
+      startAbsY: 0, endAbsY: lines.length - 1, cursorTailGray: provider === "grok" || provider === "antigravity", bufferType: "alternate" });
+    try {
+      for (const state of ["working", "done"]) {
+        setState(state);
+        const sent = app.deliverControl("pty-example", { op: "deliver", mode: "reply", event: "done", replyId: "r",
+          label: "示例", text: "交接报告\n已经完成" }, async () => true);
+        await vi.advanceTimersByTimeAsync(10000);
+        expect(await sent).toMatchObject(state === "working" ? { deferred: true } : { state: "submitted" });
+        expect(enters()).toBe(state === "working" ? 0 : 1);
+      }
+      expect(readDraft()).toBe("待发送正文");
+    } finally { tm.disposeAll(false); }
+  });
+
   it.each(["send", "reply"])("Codex 换窗或刷新后仅靠终端快照投递一次 %s", async mode => {
     const { app, tm, emit, enters } = createStatusHarness("codex", []);
     const lines = [">_ OpenAI Codex (v0.180.0)", "project", "", "──────", "› Ask Codex to do anything", "──────", "? for shortcuts"];
@@ -2313,9 +2337,9 @@ describe("自动发送期间引擎状态变化", () => {
     } finally { tm.disposeAll(false); }
   });
 
-  it.each(["灰色示例", "空行", "手动草稿", "新标签同名草稿", "加载中", "没有页脚", "审批"])("Codex 旧式界面没有就绪信号，只在完整空框投递（%s）", async scene => {
+  it.each(["灰色示例", "双箭头", "空行", "手动草稿", "新标签同名草稿", "加载中", "没有页脚", "审批"])("Codex 旧式界面没有就绪信号，只在完整空框投递（%s）", async scene => {
     const { app, tm, draft, enters, readDraft } = createStatusHarness("codex", []);
-    const prompt = scene === "空行" ? "›" : scene === "新标签同名草稿" ? "› Build anything" : "› Explain this codebase";
+    const prompt = scene === "空行" ? "›" : scene === "新标签同名草稿" ? "› Build anything" : scene === "双箭头" ? "» Explain this codebase" : "› Explain this codebase";
     const lines = ["╭─────────╮", "│ >_ OpenAI Codex (v0.115.0-alpha.27) │", "│    │", "│ model: gpt-5.4  /model to change │",
       scene === "加载中" ? "│ loading │" : "│ directory: ~ │", "╰─────────╯", "", prompt, "",
       scene === "没有页脚" ? "" : "  gpt-5.4 default · 100% left · ~"];
@@ -2325,7 +2349,7 @@ describe("自动发送期间引擎状态变化", () => {
     try {
       const sent = app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", text: "任务\n核对", label: "" }, async () => true, scene !== "新标签同名草稿");
       await vi.advanceTimersByTimeAsync(31000);
-      const ok = scene === "灰色示例" || scene === "空行";
+      const ok = scene === "灰色示例" || scene === "双箭头" || scene === "空行";
       expect(await sent).toMatchObject({ ok });
       expect(draft.mock.calls.filter(([, req]) => req.op === "write")).toHaveLength(ok ? 1 : 0);
       expect(enters()).toBe(ok ? 1 : 0);

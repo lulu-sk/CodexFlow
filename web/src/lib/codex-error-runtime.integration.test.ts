@@ -90,6 +90,18 @@ function readRuntimeSource(): string {
 const runtimeSource = readRuntimeSource();
 
 describe("外部开始钩子实际调用链", () => {
+  it.each(["›", "»"])("Codex 直接回车时登记 %s 后的本轮输入", prefix => {
+    const ctx = createRuntime();
+    delete ctx.timers.current.tab;
+    const turn = vi.fn(async () => true);
+    Object.assign(ctx.bindings.window.host, { notifications: { turn } });
+    const text = prefix + " 新问题";
+    const screen = { text, lines: [text], cursorAbsY: 0, startAbsY: 0 };
+    ctx.readScreen.mockReturnValueOnce(screen);
+    ctx.runtime.onKeyDownCapture({ key: "Enter" });
+    expect(turn).toHaveBeenCalledWith("pty", "prepare", expect.any(Number), "新问题");
+  });
+
   it.each(["pwsh", "cmd"])("%s 启动首条参数本身不能证明引擎工作中", async (terminal) => {
     const ctx = createRuntime();
     delete ctx.timers.current.tab;
@@ -1300,6 +1312,21 @@ describe("Claude 完成与 goal 续跑实际调用链", () => {
     expect(ctx.histories.current.tab).toHaveLength(2);
     expect(ctx.histories.current.tab.reduce((total: number, turn: { elapsedMs: number }) => total + turn.elapsedMs, 0)).toBe(12_000);
     expect(ctx.notify).toHaveBeenCalledTimes(2);
+  });
+
+  it("Claude 全屏光标停在正文时，停止候选仍要核对底部的后台任务栏", async () => {
+    const ctx = createRuntime("claude");
+    const lines = ["完成", ...Array(40).fill(""), "──────", "❯", "──────", "⏸ manual mode on · 1 shell · ↓ to manage"];
+    ctx.readScreen.mockImplementation((_id?: string, options?: { linesAfter: number }) => {
+      const visible = lines.slice(0, 1 + (options?.linesAfter ?? 0));
+      return { lines: visible, text: visible.join("\n") };
+    });
+    ctx.runtime.handleAgentCompletion("tab", "最终回复", "external");
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.notify).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(3000);
+    ctx.runtime.checkClaudeTurnState();
+    expect(ctx.bindings.window.host.aiControl.signal).toHaveBeenCalledWith("pty", expect.objectContaining({ state: "done", preview: "最终回复" }));
   });
 
   it("新输入清理上一轮停止候选，迟到的旧 Stop 不得结束新轮次", async () => {

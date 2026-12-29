@@ -113,11 +113,15 @@ describe("Codex 完成画面计时兜底", () => {
     expect(confirmScreen(screen, screen)).toBe(false);
     expect(confirmScreen(screen.replace(COMPOSER, `• Working (1s • esc to interrupt)\n${COMPOSER}`))).toBe(false);
     expect(confirmScreen(screen.replace(COMPOSER, `› 下一轮\n${COMPOSER}`))).toBe(false);
+    expect(confirmScreen(screen.replace(COMPOSER, `» 下一轮\n${COMPOSER}`))).toBe(false);
   });
 
-  it("带后台终端栏和普通 warning 页脚的完成画面仍可结束计时", () => {
-    const screen = `› ${PROMPT}\n• 已完成检查。\nWorked for 12s • 02:48\n1 background terminal running · /ps to view · /stop to close\n${COMPOSER}\n⚠ 1 warning · f2 to view`;
+  it.each([["›", "›"], ["›", "»"], ["»", "›"], ["»", "»"]])("用户行 %s 和输入框 %s 带后台终端栏、警告页脚时仍可确认本轮完成", (user, composer) => {
+    const input = COMPOSER.replace("›", composer);
+    const screen = `${user} ${PROMPT}\n• 已完成检查。\nWorked for 12s • 02:48\n1 background terminal running · /ps to view · /stop to close\n${input}\n⚠ 1 warning · f2 to view`;
     expect(confirmScreen(screen)).toBe(true);
+    expect(confirmScreen(screen, screen)).toBe(false);
+    expect(confirmScreen(`${screen}\nenter/esc latest`)).toBe(false);
   });
 
   it("没有明确完成标记时，可输入框不能结束计时", () => {

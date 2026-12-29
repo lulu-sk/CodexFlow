@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { BuiltInAgentProviderId } from "./ids";
+import { geminiFooter, geminiPromptMode, isGeminiEmptyPrompt } from "./gemini-footer";
 
 const enter = { kind: "trust", keys: "\r" } as const;
 const manual = { kind: "manual" } as const;
@@ -16,23 +17,21 @@ export function projectTrust(provider: BuiltInAgentProviderId, lines: string[], 
 
   if (provider === "gemini") {
     // 重启后旧弹窗和旧输入框可能同时留在上方，只看最后出现的原生界面。
-    const prompt = /^[>*]\s*Type your message or @path\/to\/file$/;
     let top = rows.length - 1;
-    while (top >= 0 && !/^╭─+╮$/.test(rows[top]) && !prompt.test(rows[top])) top--;
-    if (prompt.test(rows[top] ?? "")) {
+    while (top >= 0 && !/^╭─+╮$/.test(rows[top]) && !geminiPromptMode(rows[top])) top--;
+    if (top >= 0 && geminiPromptMode(rows[top])) {
       // 列可隐藏、重排或追加额度等信息。窄屏末尾的省略号没有对应表头。
       const border = /^[▀▄─]{5,}$/;
       const framed = border.test(rows[top + 1] ?? "");
       const footer = rows.slice(top + (framed ? 2 : 1));
-      const headings = (footer[0] ?? "").split(/\s{2,}/);
-      const values = (footer[1] ?? "").replace(/\s{2,}…$/, "").split(/\s{2,}/);
-      const index = headings.indexOf("sandbox");
-      if (footer.length === 2 && headings.length === values.length && headings.includes("/model")
-        && index >= 0 && headings.lastIndexOf("sandbox") === index) {
-        if (values[index] === "untrusted") return restricted;
-        if (["no sandbox", "current process", "all tools"].includes(values[index])) return;
+      const status = geminiFooter(footer[0], footer[1]);
+      if (!isGeminiEmptyPrompt(rows[top], status?.vim)) return { kind: "unknown" } as const;
+      if (footer.length === 2 && status?.sandbox && (status.model || status.compact)) {
+        if (status.sandbox === "untrusted") return restricted;
+        if (["no sandbox", "current process", "all tools"].includes(status.sandbox)) return;
       }
-      if (headings.includes("/model") || (framed && border.test(rows[top - 1] ?? "")) || /^(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(rows[top - 1] ?? ""))
+      if (footer[0]?.includes("/model") || status?.compact || (framed && border.test(rows[top - 1] ?? ""))
+        || /^(?:(?:(?:auto-)?accept edits|plan) +)?(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(rows[top - 1] ?? ""))
         return { kind: "unknown" } as const;
       return;
     }

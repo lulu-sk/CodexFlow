@@ -228,6 +228,13 @@ describe("codex-cli-error-classifier（Codex TUI 错误识别）", () => {
     expect(detectCodexCliRuntimeStatusOnScreen(screen)?.reconnectAttempt).toBe(2);
   });
 
+  it("Ultra 输入框可识别活动栏，后续用户行会隔开旧状态", () => {
+    const active = "• Working (45s • esc to interrupt)";
+    const composer = "» Ask Codex to do anything";
+    expect(detectCodexCliRuntimeStatusOnScreen(`${active}\n${composer}`)?.phase).toBe("working");
+    expect(detectCodexCliRuntimeStatusOnScreen(`${active}\n» 下一轮\n${composer}`)).toBeNull();
+  });
+
   it("没有换行的光标定位更新仍能识别独立状态栏", () => {
     const chunk = "\u001b[?2026h\u001b[3;1H• 正在检查代码\u001b[20;1H◦ Reconnecting... 2/5 (45s • esc to interrupt)\u001b[?2026l";
     expect(detectCodexCliRuntimeStatusText(chunk)?.reconnectAttempt).toBe(2);

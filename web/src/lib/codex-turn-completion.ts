@@ -2,7 +2,7 @@ import { isCodexFinalHistoryLine, stripAnsiForCodexErrorScan } from "./codex-cli
 import { hasCodexCurrentTurnBoundary, isCodexTextAfterCurrentTurnBoundary, readCodexFinalErrorBlock } from "./codex-error-replay-guard";
 import { isCodexHistoryBrowsingScreen } from "./codex-tui-screen";
 
-const COMPOSER_PATTERN = /^\s*›\s+Ask Codex to do\b.*$/gmu;
+const COMPOSER_PATTERN = /^\s*[›»]\s+Ask Codex to do\b.*$/gmu;
 const DURATION_PATTERN = "(?:<1s|(?:\\d+h\\s+)?(?:\\d+m\\s+)?\\d+s)";
 const LEGACY_COMPLETION_PATTERN = new RegExp(`^\\s*─+\\s*Worked for ${DURATION_PATTERN}\\s*─+\\s*$`, "u");
 const CURRENT_COMPLETION_PATTERN = new RegExp(`^\\s*Worked for ${DURATION_PATTERN}(?:\\s*[•·]\\s*.+)?\\s*$`, "u");
@@ -53,7 +53,7 @@ function readTurnEndSection(screenText: string): { text: string; marker: string;
     return null;
   const section = lines.slice(markerIndex).join("\n").trim();
   if (ACTIVE_STATUS_PATTERN.test(text.slice(beforeComposer.lastIndexOf(lines[markerIndex])))) return null;
-  if (followingLines.some((line) => /^\s*›\s/u.test(line) || isCodexFinalHistoryLine(line))) return null;
+  if (followingLines.some((line) => /^\s*[›»]\s/u.test(line) || isCodexFinalHistoryLine(line))) return null;
   return { text: section, marker: lines[markerIndex].trim() };
 }
 

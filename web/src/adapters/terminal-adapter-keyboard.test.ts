@@ -616,6 +616,20 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     }
   });
 
+  it("Antigravity 的灰色模式提示与行首的同名草稿、其他引擎的暗色建议分开识别", async () => {
+    for (const color of ["90", "37", "0", "2"]) {
+      await renderTerminal("\r\x1b[2K> \x1b[" + color + "mPlan mode: research...\x1b[0m\x1b[3G");
+      expect(adapter.readCursorTextSnapshot!({ physicalLines: true })).toMatchObject({ cursorTailGray: color === "90", cursorTailDim: color === "2" });
+    }
+  });
+
+  it("Grok 只将整段灰色斜体识别为建议，忽略最右侧的边框", async () => {
+    for (const color of ["3;38;2;128;128;128", "38;2;128;128;128", "3", "0"]) {
+      await renderTerminal("\r\x1b[2K  │ > \x1b[" + color + "mreply\x1b[0m" + " ".repeat(term.cols - 14) + "│\x1b[7G");
+      expect(adapter.readCursorTextSnapshot!({ physicalLines: true })?.cursorTailGray).toBe(color.startsWith("3;"));
+    }
+  });
+
   it("读取输入行时可排除自动折行的全宽分隔线", async () => {
     await renderTerminal("─".repeat(term.cols) + "› Build anything");
     expect(adapter.readCursorTextSnapshot?.()?.text).toContain("─");

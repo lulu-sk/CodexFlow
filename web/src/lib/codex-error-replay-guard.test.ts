@@ -545,6 +545,13 @@ describe("codex-error-replay-guard（Codex 历史错误重放防护）", () => {
     )).toBe(true);
   });
 
+  it("Ultra 档折行的用户输入与空框能界定本轮错误", () => {
+    const screen = `»\n  continue\n■ ${RATE_LIMIT_TEXT}\n» Ask Codex to do anything`;
+    expect(hasCodexCurrentTurnBoundary(screen, "continue")).toBe(true);
+    expect(hasCodexComposerPrompt(screen)).toBe(true);
+    expect(classifyCodexFinalErrorOnIdleScreen(screen, "continue")).not.toBeNull();
+  });
+
   it("错误后出现运行状态时，输入框不能把它确认成最终错误", () => {
     const finalLine = "■ " + RATE_LIMIT_TEXT;
     const workingScreen = [
@@ -571,6 +578,7 @@ describe("codex-error-replay-guard（Codex 历史错误重放防护）", () => {
   it.each([
     "\n• 已恢复并完成检查。",
     "\n› 新任务",
+    "\n» 新任务",
     "\nWorking (1s  esc to interrupt)",
     "\nReconnecting... 2/5 (1s  esc to interrupt)",
     "\n⚠ MCP startup incomplete",

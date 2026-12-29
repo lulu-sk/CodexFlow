@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSessionCommand } from "./input-actions";
+import { isClaudePromptFooter } from "../claude-turn-state";
 import { createClaudeFoldCheck, isClaudeLargePaste, stripEcho } from "../send-echo";
 import { codexSpeedId, isModelIdForProvider, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { BuiltInAgentProviderId } from "./ids";
-import { modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
+import { geminiFooter, geminiPromptMode, isGeminiFooterModel } from "./gemini-footer";
+import { AGY_MODE_HINTS, GROK_INPUT_BORDER, GROK_MINIMAL_FOOTER, modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
 
-type Screen = { bufferType?: string; cursorX?: number; cursorTailDim?: boolean; lines: string[]; startAbsY: number; cursorAbsY: number };
+type Screen = { bufferType?: string; cursorX?: number; cursorTailDim?: boolean; cursorTailGray?: boolean; lines: string[]; startAbsY: number; cursorAbsY: number };
 
 /** 按当前引擎和菜单末尾区分纯选择、可排队的审批和可填写的提问。 */
 export function activeSelection(lines: string[], provider?: string) {
@@ -85,6 +87,10 @@ export async function* modelResponseChecks(timeout = 8000, firstDelay = 60) {
   }
 }
 
+// Grok 从全屏切回或在 JetBrains 下启动时会加说明，窄屏按窗口宽度省略后半句。
+const GROK_MINIMAL_TIPS = ["minimal", "minimal · auto-set on JetBrains/Windows due to JetBrains mouse reporting issues"]
+  .flatMap(prefix => [prefix + " · /help", prefix + " · /fullscreen to go back · /help"]);
+
 /** 失焦后光标可能停在页脚，只有完整的单行输入框才允许继续。 */
 function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn = false) {
   const cursor = snapshot.cursorAbsY - snapshot.startAbsY;
@@ -99,14 +105,14 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn
       while (end >= 0 && !lines[end].trim()) end--;
       for (let i = end - 2; i >= Math.max(1, end - 3); i--) {
         if (/^\s*[>❯]\s*$/.test(lines[i]) && rule.test(lines[i - 1]) && rule.test(lines[i + 1])
-          && /\? for shortcuts|shift\+tab to cycle/.test(lines.slice(i + 2).join(" "))) return i;
+          && isClaudePromptFooter(lines.slice(i + 2).join(" "), duringTurn)) return i;
       }
     }
     for (let i = cursor; i >= Math.max(1, cursor - 3); i--) {
       if (!/^\s*[>❯]/.test(lines[i]) || !rule.test(lines[i - 1]) || !rule.test(lines[i + 1])) continue;
       const footer = lines.slice(i + 2).filter(line => line.trim());
-      if (cursor > i + 1 && lines[cursor].trim() && !/\? for shortcuts|shift\+tab to cycle/.test(lines[cursor])) continue;
-      if (footer.length <= 2 && /\? for shortcuts|shift\+tab to cycle/.test(footer.join(" "))) return i;
+      if (cursor > i + 1 && lines[cursor].trim() && !isClaudePromptFooter(lines[cursor], duringTurn)) continue;
+      if (footer.length <= 2 && isClaudePromptFooter(footer.join(" "), duringTurn)) return i;
     }
   }
   // 后台启动后重绘可能把标题接到页脚后方。只接受两条边线包住的原生输入行。
@@ -123,10 +129,13 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn
     return -1;
   }
   if (provider === "grok") {
-    if (snapshot.bufferType === "normal" && /^>\s*$/.test(lines[cursor]) && snapshot.cursorX === 2
-      && /ctrl\+o transcript/i.test(lines[cursor + 1] ?? "")) return cursor;
+    const tip = lines[cursor - 1]?.trim() ?? "";
+    if (snapshot.bufferType === "normal" && /^>(?:\s|$)/.test(lines[cursor]) && snapshot.cursorX === 2
+      && (duringTurn || GROK_MINIMAL_TIPS.some(full => tip === full
+        || tip.startsWith("minimal · ") && tip.endsWith("…") && tip.length < full.length && full.startsWith(tip.slice(0, -1))))
+      && GROK_MINIMAL_FOOTER.test(lines[cursor + 1] ?? "") && !lines.slice(cursor + 2).some(line => line.trim())) return cursor;
     for (let i = lines.length - 1; i >= 2; i--) {
-      if (!/^\s*[╰└]─+ .+ ─+[╯┘]\s*$/.test(lines[i])) continue;
+      if (!GROK_INPUT_BORDER.test(lines[i])) continue;
       if (cursor !== i - 1 && (cursor < i || lines[cursor]?.trim())) return -1;
       return /^\s*[╭┌]─+[╮┐]\s*$/.test(lines[i - 2]) ? i - 1 : -1;
     }
@@ -134,8 +143,11 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn
   }
   if (provider !== "gemini") return cursor;
   /** 点菜单失焦后，光标可能停在模型栏。必须紧跟原生表头，不能误认退出后的 shell。 */
-  const onFooter = (row: number) => /\bsandbox\s+\/model\b/.test(lines[row - 1] ?? "")
-    && /\s{2,}(?:auto|gemini-[\w.-]+)(?:\s|$)/i.test(lines[row]) && !lines.slice(row + 1).some(line => line.trim());
+  const onFooter = (row: number) => {
+    const status = geminiFooter(lines[row - 1], lines[row]);
+    return !!(status?.compact || status?.sandbox && isGeminiFooterModel(status.model))
+      && !lines.slice(row + 1).some(line => line.trim());
+  };
   if (!onFooter(cursor) && lines[cursor].trim() && !/^\s*[>*]|\/model\b/.test(lines[cursor])) {
     // WSL Gemini 重绘后光标可能留在启动提示。仅认底部完整的单行空框和模型栏。
     const tip = /^([1-4])\. /.exec(lines[cursor]);
@@ -149,14 +161,16 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn
   }
   for (let i = lines.length - 1; i >= 0; i--) {
     if (i >= 2 && /^\s*─{5,}\s*$/.test(lines[i]) && /^\s*─{5,}\s*$/.test(lines[i - 2]) && /^\s*[>*]/.test(lines[i - 1])
-      && lines.slice(i + 1).some(line => line.includes("/model"))) return i - 1;
+      && (onFooter(i + 2) || lines.slice(i + 1).some(line => line.includes("/model")))) return i - 1;
     // 旧版 Gemini 上下边线相反，仍须是完整单行框，紧跟原生模型栏。
     if (i >= 2 && /^\s*▄{5,}\s*$/.test(lines[i]) && /^\s*▀{5,}\s*$/.test(lines[i - 2])
       && /\bsandbox\s+\/model\b/.test(lines[i + 1] ?? "")) return i - 1;
     if (/^\s*▀{5}/.test(lines[i])) return i >= 2 && /^\s*▄{5}/.test(lines[i - 2]) ? i - 1 : -1;
     // WSL 无真彩时边框是空行，仍需核对快捷键和单行输入框。
-    if (/^\s*(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(snapshot.lines[i]))
-      return !snapshot.lines[i + 1]?.trim() && !snapshot.lines[i + 3]?.trim() && /^\s*[>*]/.test(snapshot.lines[i + 2]) ? i + 2 : -1;
+    if (/^\s*(?:(?:(?:auto-)?accept edits|plan) +)?(?:Shift\+Tab to |YOLO Ctrl\+Y)/i.test(lines[i])) {
+      const row = lines[i + 2]?.trim() ? i + 2 : i + 3;
+      return !lines[i + 1]?.trim() && !lines[row + 1]?.trim() && /^\s*[>*]/.test(lines[row]) ? row : -1;
+    }
   }
   return -1;
 }
@@ -166,7 +180,7 @@ export function isClassicCodexPrompt(screen: Screen): boolean {
   const row = screen.cursorAbsY - screen.startAbsY;
   const { lines } = screen;
   const line = lines[row] ?? "";
-  if (screen.cursorX !== 2 || !(line.trimEnd() === "›" || screen.cursorTailDim && /^›\s\S/.test(line))) return false;
+  if (screen.cursorX !== 2 || !(/^[›»]\s*$/.test(line) || screen.cursorTailDim && /^[›»]\s\S/.test(line))) return false;
   const header = lines.findIndex(line => /^\s*│\s*>_ OpenAI Codex \(v[\w.-]+\)\s*│\s*$/.test(line));
   if (header < 0 || header + 4 >= row || !/^\s*│\s*model:\s+\S.*│\s*$/.test(lines[header + 2])
     || !/^\s*│\s*directory:\s+\S.*│\s*$/.test(lines[header + 3]) || !/^\s*╰─+╯\s*$/.test(lines[header + 4])) return false;
@@ -189,8 +203,16 @@ export function codexSpeedMatches(screen: Screen, { choice, models }: CodexSpeed
 export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
   const row = inputRow(screen, provider, duringTurn);
   if (row < 0 || !screen.lines[row]) return false;
-  const line = screen.lines[row];
+  let line = screen.lines[row];
   if (provider === "codex" && isClassicCodexPrompt(screen)) return true;
+  if (provider === "grok") {
+    if (!duringTurn && line.includes("│") && /\[stop\]\s*$/i.test(screen.lines[row - 3] ?? "")) return false;
+    // 简约模式用暗字，全屏用灰色斜体。必须由同一输入行上的光标证实。
+    if (row === screen.cursorAbsY - screen.startAbsY) {
+      if (screen.cursorX === 2 && screen.cursorTailDim && /^> \S/.test(line)) line = ">";
+      if (screen.cursorX === 6 && screen.cursorTailGray && /^  │ [>❯] \S.*│\s*$/.test(line)) line = "│ > │";
+    }
+  }
   // Claude 示例和下一句建议均为暗色。按空框复核边框、页脚及审批状态，不能仅凭示例文案放行。
   if (provider === "claude" && row === screen.cursorAbsY - screen.startAbsY && screen.cursorX === 2
     && screen.cursorTailDim && /^[>❯]\s\S/.test(line)) {
@@ -198,15 +220,42 @@ export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderI
     lines[row] = ">";
     return agentPromptReady({ ...screen, lines }, provider, duringTurn);
   }
-  // 只有光标仍在提示符后时，模式说明才是占位符。
-  if (provider === "antigravity" && screen.cursorX !== 2 && line.trim() !== ">") return false;
-  if (provider === "gemini" && row !== screen.cursorAbsY - screen.startAbsY && /^\s*[>*]/.test(screen.lines[screen.cursorAbsY - screen.startAbsY])) return false;
+  // 窄屏下仅接受色板、截断位置和上下边框都吻合的原生模式提示。
+  if (provider === "antigravity" && line.trim() !== ">") {
+    if (screen.cursorX !== 2 || screen.cursorTailGray === false) return false;
+    const hint = line.trimEnd();
+    if (hint.endsWith("...")) {
+      if (!screen.cursorTailGray || hint.length + 1 !== screen.lines[row - 1]?.trim().length
+        || hint.length + 1 !== screen.lines[row + 1]?.trim().length
+        || !AGY_MODE_HINTS.some(full => hint.length < full.length && full.startsWith(hint.slice(0, -3)))) return false;
+      line = ">";
+    }
+  }
+  if (provider === "gemini") {
+    const cursor = screen.cursorAbsY - screen.startAbsY;
+    if (row !== cursor && /^\s*[>*]/.test(screen.lines[cursor])) return false;
+    if (row === cursor && geminiPromptMode(line) === "INSERT" && screen.cursorX !== 3) return false;
+  }
   if (provider === "antigravity" && (!/^\s*─{5,}\s*$/.test(screen.lines[row - 1] ?? "")
     || !/^\s*─{5,}\s*$/.test(screen.lines[row + 1] ?? "")
+    || /⚑ \d+ needs? you/i.test(screen.lines[row + 2] ?? "")
     || (!screen.lines[row + 2]?.trimStart().startsWith("? for shortcuts")
       && !(duringTurn && screen.lines[row + 2]?.trimStart().startsWith("esc to cancel"))))) return false;
   if (provider === "codex" && /^\s*[>❯]\s*$/.test(line) && !readCodexStatus(screen.lines.slice(row + 1).join("\n"))) return false;
-  return modelPromptReady(line, screen.lines.slice(Math.max(0, row - 4)).join("\n"), provider, duringTurn);
+  const before = provider === "gemini" ? 6 : provider === "grok" && line.startsWith(">") ? 1 : 4;
+  const start = Math.max(0, row - before);
+  const lines = screen.lines.slice(start);
+  // Gemini 窄屏会把状态推高两行。远处和 Claude、Antigravity 上框外只看独立提示，忽略上轮正文中的举例。
+  const near = provider === "antigravity" || provider === "claude" ? 1 : 4;
+  for (let i = 0; i < row - start - near; i++) {
+    const hint = lines[i].trim().replace(/^(?:│\s*)?(?:[❯>●]\s*)?(?:\d+\.\s*)?/, "");
+    if (!/^(?:allow once|do you (?:trust|want to proceed)|确认执行|accept changes\?|正在运行[….]*$|press enter to |[✢✳✶✻✽*·] )|[(·] *esc to /i.test(hint)
+      && !/^(?:enter to (?:confirm|select)|esc to (?:interrupt|stop|cancel))(?:$|\s*[·│])/i.test(hint))
+      lines[i] = "";
+  }
+  // 灰字也可能提到审批或快捷键，不能再把已核实的建议当作界面提示。
+  lines[row - start] = line;
+  return modelPromptReady(line, lines.join("\n"), provider, duringTurn);
 }
 
 /** 空框核验失败后，只在原生输入区有正文时提示，菜单和未画完的界面继续静候。 */
@@ -218,13 +267,15 @@ export function agentPromptHasText(screen: Screen, provider: BuiltInAgentProvide
   if (row < 0) row = cursor;
   while (row > 0 && /^\s{2,}[^\s│>❯›»*]/.test(screen.lines[row])) row--;
   const line = screen.lines[row] ?? "";
+  if (provider === "gemini" && geminiPromptMode(line)) return false;
   const match = /^(\s*(?:│\s*)?[>❯›»*])\s*(.+?)\s*$/.exec(line);
   if (!match || !match[2].replace(/│$/, "").trim()) return false;
   const lines = screen.lines.slice();
-  const empty = provider === "gemini" ? match[1] + " Type your message or @path/to/file"
+  const insert = provider === "gemini" && lines.slice(row + 1).some(value => /^\s*\[INSERT\]\s{2,}/.test(value));
+  const empty = provider === "gemini" ? match[1] + (insert ? "   Press 'Esc' for NORMAL mode." : " Type your message or @path/to/file")
     : provider === "grok" && line.includes("│") ? match[1] + " │" : match[1];
   lines.splice(row, row < cursor && /^\s{2,}\S/.test(lines[row + 1]) ? cursor - row + 1 : 1, empty);
-  return agentPromptReady({ ...screen, lines, cursorAbsY: screen.startAbsY + row, cursorX: 2 }, provider);
+  return agentPromptReady({ ...screen, lines, cursorAbsY: screen.startAbsY + row, cursorX: insert ? 3 : 2 }, provider);
 }
 
 /** 反向边框的旧界面不输出同步绘制结束信号，只能在操作前选兼容粘贴。 */
@@ -247,9 +298,9 @@ export function readPlanMode(screen: Screen | null | undefined, provider: BuiltI
     if (/auto mode on/i.test(footer)) return "auto";
     if (/\? for shortcuts|accept edits on|bypass permissions on/i.test(footer)) return "normal";
   } else if (provider === "gemini") {
-    const bar = lines[row - 2] || "";
+    const bar = lines[row - 2]?.trim() || lines[row - 3] || "";
     if (/^\s*plan\s+Shift\+Tab to manual/i.test(bar)) return "plan";
-    if (/^\s*(?:accept edits\s+)?Shift\+Tab to (?:accept edits|plan)/i.test(bar)) return "normal";
+    if (/^\s*(?:(?:auto-)?accept edits\s+)?Shift\+Tab to (?:accept edits|plan)/i.test(bar)) return "normal";
   } else if (provider === "antigravity") {
     if (/^> Plan mode:/.test(lines[row])) return "plan";
     if (/^> Auto mode:/.test(lines[row])) return "auto";
