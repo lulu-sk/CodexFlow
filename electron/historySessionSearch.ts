@@ -8,8 +8,9 @@ import type { ProviderId } from "./history";
 export type SessionSearchStatus = "ready" | "indexing" | "unavailable" | "partial" | "lowDisk";
 export type SessionSearchSource = { providerId: ProviderId; filePath: string; revision?: string; offline?: boolean };
 export type SessionSearchProgress = { processed: number; total: number; upgrading?: boolean; initial?: boolean };
-export type SessionBodySearchResult = { positions: number[]; status: SessionSearchStatus; progress?: SessionSearchProgress; stale?: number[] };
-export type SessionSearchTask = { dbPath: string; query: string; sources?: SessionSearchSource[] };
+export type SessionBodySearchResult = { positions: number[]; status: SessionSearchStatus; progress?: SessionSearchProgress; stale?: number[]; snippets?: Record<number, string> };
+// 界面传原始短语，联动查询按词匹配，部分词已命中摘要的会话只需补查其余词。
+export type SessionSearchTask = { dbPath: string; query: string | { terms: string[]; missing: Record<number, string[]> }; sources?: SessionSearchSource[] };
 export type SessionIndexTask = { dbPath: string; sources: SessionSearchSource[]; catalogue?: string[] };
 export type SessionIndexBatch = {
   processed: number; written: number; failed: number[]; inherited: { index: number; parents: string[] }[]; lowDisk?: boolean;
@@ -17,7 +18,7 @@ export type SessionIndexBatch = {
 
 type Request = {
   dbPath: string;
-  query: string;
+  query: SessionSearchTask["query"];
   sources: SessionSearchSource[];
   resolve: (result: SessionBodySearchResult) => void;
 };
@@ -112,7 +113,7 @@ function dispatch(): void {
 
 /** 只查已经提交的正文，不等待写入进程。 */
 export async function searchHistoryBodies(
-  dbPath: string, query: string, sources: SessionSearchSource[],
+  dbPath: string, query: SessionSearchTask["query"], sources: SessionSearchSource[],
 ): Promise<SessionBodySearchResult> {
   if (worker && workerDbPath !== dbPath) closeWorker();
   return new Promise((resolve) => {

@@ -9,6 +9,7 @@ export const DEFAULT_CONTROL_AUTO_ALLOW = {
   crossMessage: true,
   crossCreate: true,
   read: true,
+  history: false,
   continuous: true,
   answer: true,
   approve: true,

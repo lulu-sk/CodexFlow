@@ -396,6 +396,9 @@ export type HistorySummary = {
   providerId: "codex" | "claude" | "gemini" | "antigravity" | "grok";
   id: string;
   title: string;
+  /** 仅联动查询返回界面标题和少量独有正文命中片段。 */
+  controlTitle?: string;
+  controlSnippet?: string;
   agentTitle?: string;
   date: number | string; // 主进程用 mtimeMs（number），前端常转成 ISO string
   filePath: string;
@@ -914,6 +917,9 @@ export interface HistoryAPI {
     query?: string;
     /** 正文独立查询，摘要结果先返回。 */
     contentSearch?: boolean;
+    /** 联动按显示标题或会话编号精确查询，关键词模式按设置补查正文。 */
+    controlSearch?: "query" | "title" | "id";
+    controlProvider?: HistorySummary["providerId"];
   }): Promise<{ ok: boolean; sessions?: HistorySummary[]; matchedSession?: HistorySummary | null;
     matchedInput?: { at: number; text: string; turnId?: string };
     /** 本页子代理需要的页外父会话，不占用分页名额。 */

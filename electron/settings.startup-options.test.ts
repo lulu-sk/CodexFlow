@@ -7,6 +7,7 @@ import path from "node:path";
 import { app } from "electron";
 import { expect, it, vi } from "vitest";
 import { getSettings, updateSettings } from "./settings";
+import { CONTROL_PERMISSIONS } from "./aiControl/permissions";
 
 vi.mock("./wsl.js", () => ({ listDistrosAsync: async () => [] }));
 
@@ -63,7 +64,7 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
   try {
     expect(getSettings().aiControlAutoAllow).toEqual({
       create: true, local: true, readSettings: true, save: true, crossMessage: true, crossCreate: true,
-      read: true, continuous: true, answer: true, approve: true,
+      read: true, history: false, continuous: true, answer: true, approve: true,
       addProject: false, command: false, manageSetup: false, admin: false, remove: false, forceRemove: false, interrupt: false,
     });
     for (const [legacy, create, readSettings] of [
@@ -76,8 +77,8 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
       const aiControlAutoAllow = { ...legacy, remark: false, followUp: false, setup: true, close: true };
       fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow }), "utf8");
       const permissions = getSettings().aiControlAutoAllow!;
-      expect(permissions).toMatchObject({ create, readSettings, manageSetup: false });
-      expect(Object.keys(permissions)).toHaveLength(17);
+      expect(permissions).toMatchObject({ create, readSettings, manageSetup: false, history: false });
+      expect(Object.keys(permissions)).toEqual(CONTROL_PERMISSIONS);
     }
     updateSettings({ aiControlAutoAllow: { create: true, readSettings: true } });
     expect(getSettings().aiControlAutoAllow).toMatchObject({ create: true, readSettings: true, manageSetup: false });

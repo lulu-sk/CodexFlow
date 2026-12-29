@@ -54,7 +54,7 @@ import { deleteAntigravityConversation } from "./antigravity/deleteConversation"
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { isEmptyHistoryTarget } from "./historyEmptyCheck";
 import { readAgentSessionTitles } from "./agentSessions/titles";
-import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
+import { historyCustomTitleKey, historySessionLabel } from "./agentSessions/shared/sessionLabel";
 import { createHistoryCustomTitleStore, HISTORY_CUSTOM_TITLES_FILE } from "./historyCustomTitles";
 import { normalizeDirKeyScopeValue } from "./agentSessions/shared/path";
 import { expandHistoryDeleteCandidates } from "./historyDelete";
@@ -5665,9 +5665,15 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
   recoveryHint?: HistoryListRecoveryHint;
   query?: string;
   contentSearch?: boolean;
+  controlSearch?: "query" | "title" | "id";
+  controlProvider?: SessionSearchSource["providerId"];
 }) => {
-  const bodyRevision = args?.contentSearch === true ? historyBodySearchRevision : undefined;
+  const mode = args?.controlSearch;
+  const bodyRevision = args?.contentSearch === true || mode === "query" ? historyBodySearchRevision : undefined;
   try {
+    const input = typeof args?.query === "string" ? args.query.trim() : "";
+    if (mode !== undefined && (!["query", "title", "id"].includes(mode) || !input || input.length > 512))
+      return { ok: false, error: "Invalid history search" };
     // 首次列表请求只等待持久化摘要索引，不等待后台目录扫描。
     // 这样应用重开后可立即显示上次缓存，再由索引器增量修正。
     await ensureHistoryIndexLoaded();
@@ -5885,45 +5891,70 @@ ipcMain.handle('history.list', async (_e, args: TrayHistoryScope & {
       ]);
       return [...codexItems, ...claudeItems, ...geminiItems, ...antigravityItems, ...grokItems];
     };
+    // 精确续聊须先拿到别名再核对当前索引，不能在别名读取失败时退回旧标题。
+    const titles = mode ? await historyCustomTitles.read() : undefined;
     const all = getIndexedSummaries();
     const indexComplete = isHistoryInitialSweepComplete();
-    const filtered = scope === 'all_sessions' && !favoriteMatcher
+    const provider = mode && args.controlProvider;
+    const filtered = scope === 'all_sessions' && !favoriteMatcher && !provider
       ? all
-      : all.filter((summary) => belongsToScope(summary));
-    const query = typeof args?.query === "string" ? args.query.trim().slice(0, 512).toLowerCase().slice(0, 512) : "";
+      : all.filter((summary) => (!provider || provider === summary.providerId) && belongsToScope(summary));
+    const query = input.slice(0, 512).toLowerCase().slice(0, 512);
     if (query) {
-      if (args.contentSearch === true) {
-        if (!historyBodyEnabled || historyBodySearchPauseCount > 0 || bodyRevision !== historyBodySearchRevision)
-          return { ok: true, sessions: [], bodyStatus: "partial" };
-        await historyBodyStopping;
-        if (bodyRevision !== historyBodySearchRevision) return { ok: true, sessions: [], bodyStatus: "partial" };
-        startHistoryBodyIndex();
-        const sources = filtered.map(historyBodySource);
-        const body = sources.length ? await searchHistoryBodies(historyBodyIndexPath, query, sources) : undefined;
-        if (body && bodyRevision === historyBodySearchRevision) historyBodyIndexer?.reconcile(sources, body);
-        let matches = (body?.positions ?? []).map((position) => filtered[position]);
-        const latest = getIndexedSummaries();
-        // 正文核验期间，同一 Codex 会话可能已经换成另一份文件。
-        if (latest !== all && matches.length) {
-          const bySource = new Map(latest.map((session) => [getHistoryPageCursor(session).key, session]));
-          matches = matches.flatMap((match) => {
-            const session = bySource.get(getHistoryPageCursor(match).key);
-            return session && session.id === match.id && belongsToScope(session) ? [session] : [];
-          });
+      const terms = mode === "query" ? [...new Set(query.trim().replace(/\0/g, "\uFFFD").split(/\s+/))].sort((a, b) => b.length - a.length) : [];
+      const missing: Record<number, string[]> = {};
+      const remaining: typeof all = [];
+      const matches: (typeof all[number] & { controlTitle?: string; controlSnippet?: string })[] = [];
+      const exact = mode === "id" || mode === "title";
+      if (mode || args.contentSearch !== true) {
+        const customTitles = titles ?? await historyCustomTitles.read().catch(() => undefined);
+        for (const summary of filtered) {
+          const customTitle = customTitles?.size ? customTitles.get(historyCustomTitleKey(summary)) : undefined;
+          const controlTitle = mode ? historySessionLabel(summary, customTitle).trim() : undefined;
+          if (mode === "title" && controlTitle !== input) continue;
+          if (mode === "id" && summary.id !== input && summary.resumeId !== input) continue;
+          if (!mode && !matchesHistorySessionSummary(summary, query, customTitle)) continue;
+          if (mode === "query") {
+            // 摘要已命中的会话不再搜正文；只有部分词命中时，只补查缺失的词。
+            const rest = terms.filter(term => !matchesHistorySessionSummary(summary, term, customTitle));
+            if (rest.length) {
+              if (rest.length !== terms.length) missing[remaining.length] = rest;
+              remaining.push(summary);
+              continue;
+            }
+          }
+          matches.push(mode ? { ...summary, controlTitle } : summary);
+          if (!exact && matches.length > HISTORY_SESSION_SEARCH_LIMIT) break;
         }
-        return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT),
-          searchLimited: indexComplete && body?.status === "ready" && matches.length > HISTORY_SESSION_SEARCH_LIMIT,
-          bodyStatus: body?.status ?? "ready", bodyProgress: body?.progress };
+        const includeBody = mode === "query" && historyBodyEnabled && args.contentSearch !== false;
+        if (!includeBody || matches.length > HISTORY_SESSION_SEARCH_LIMIT)
+          return { ok: true, sessions: exact ? matches : matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT),
+            searchLimited: !exact && matches.length > HISTORY_SESSION_SEARCH_LIMIT, summaryPending: !indexComplete,
+            ...(includeBody && { bodyStatus: "partial" }) };
       }
-      const customTitles = await historyCustomTitles.read().catch(() => undefined);
-      const matches = [];
-      for (const summary of filtered) {
-        const customTitle = customTitles?.size ? customTitles.get(historyCustomTitleKey(summary)) : undefined;
-        if (matchesHistorySessionSummary(summary, query, customTitle)) matches.push(summary);
-        if (matches.length > HISTORY_SESSION_SEARCH_LIMIT) break;
+      const pending = mode ? { summaryPending: !indexComplete } : {};
+      if (historyBodyEnabled && !historyBodySearchPauseCount && bodyRevision === historyBodySearchRevision) await historyBodyStopping;
+      if (!historyBodyEnabled || historyBodySearchPauseCount > 0 || bodyRevision !== historyBodySearchRevision)
+        return { ok: true, sessions: matches, bodyStatus: "partial", ...pending };
+      startHistoryBodyIndex();
+      const candidates = mode ? remaining : filtered;
+      const sources = candidates.map(historyBodySource);
+      const body = sources.length ? await searchHistoryBodies(historyBodyIndexPath, mode ? { terms, missing } : query, sources) : undefined;
+      if (bodyRevision !== historyBodySearchRevision) return { ok: true, sessions: matches, bodyStatus: "partial", ...pending };
+      if (body) historyBodyIndexer?.reconcile(sources, body);
+      const latest = getIndexedSummaries();
+      // 正文核验期间，同一 Codex 会话可能已经换成另一份文件。
+      const bySource = latest !== all && body?.positions.length ? new Map(latest.map(item => [getHistoryPageCursor(item).key, item])) : undefined;
+      for (const position of body?.positions ?? []) {
+        const match = candidates[position];
+        const session = bySource ? bySource.get(getHistoryPageCursor(match).key) : match;
+        if (!session || session.id !== match.id || (bySource && !belongsToScope(session))) continue;
+        matches.push(mode ? { ...session, controlTitle: historySessionLabel(session, titles?.get(historyCustomTitleKey(session))).trim(),
+          controlSnippet: body?.snippets?.[position] } : session);
       }
-      return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT), searchLimited: matches.length > HISTORY_SESSION_SEARCH_LIMIT,
-        summaryPending: !indexComplete };
+      return { ok: true, sessions: matches.slice(0, HISTORY_SESSION_SEARCH_LIMIT), ...pending,
+        searchLimited: (!!mode || indexComplete && body?.status === "ready") && matches.length > HISTORY_SESSION_SEARCH_LIMIT,
+        bodyStatus: body?.status ?? "ready", bodyProgress: body?.progress };
     }
     if (scope === "current_project" && args.recoveryHint?.startedAt)
       void ownership.observe(filtered, readHistoryTurnInput).catch(() => {});

@@ -36,6 +36,14 @@ async function setupAgents(provider = "codex", claudeHook = true) {
     if (action.op === "deliver") {
       deliveries.push({ ...action, window: owner });
       bridge.finish(offer.id, owner, { ok: action.text !== "拒收" });
+    } else if (action.op === "resume") {
+      const state = action.query || action.title === "重名" ? "candidates" : action.read ? "read" : action.id ? "reused" : "opened";
+      bridge.finish(offer.id, owner, { ok: true, state, recipient: "b", tabId: "tab-b", label: "review",
+        expectedSessionId: action.id === "失效" ? undefined : action.id === "已退出" ? "exited" : "session-b" });
+    } else if (action.op === "verifyResume") {
+      expect(owner).toBe(2);
+      expect(action.tabId).toBe("tab-b");
+      bridge.finish(offer.id, owner, action.expectedSessionId === "session-b" ? { ok: true } : { ok: false, error: "Agent not ready" });
     } else {
       const recipient = action.op === "session" ? "b" : "tabId" in action ? action.tabId : undefined;
       bridge.finish(offer.id, owner, { ok: true, recipient, tabId: recipient, label: "review" });
@@ -456,6 +464,54 @@ describe("跨终端联动", () => {
         expect(await waiting).toEqual({ ok: true });
         expect(deliveries).toHaveLength(0);
       }
+    } finally { bridge.stop(); }
+  });
+
+  it("续聊只能选一个目标，搜索、只读和仅打开均不允许订阅或夹带命令", () => {
+    expect(parseControl(["resume", '{"query":" 输入 框 ","scope":"group","provider":"claude"}'])).toMatchObject({ query: "输入 框", scope: "group", provider: "claude" });
+    expect(parseControl(["resume", '{"title":"校对","dir":"示例","task":"请检查"}'])).toMatchObject({ dir: "示例", task: "请检查", onComplete: "none" });
+    expect(parseControl(["resume", '{"id":"h1","read":"last"}'])).toMatchObject({ id: "h1", read: "last" });
+    for (const input of [{}, { query: " " }, { query: "找", id: "h1" }, { id: "h1", title: "标题" }, { query: "找", task: "发" },
+      { query: "找", onComplete: "reply" }, { query: "找", read: "last" }, { id: "h1", read: true }, { id: "h1", read: "last", task: "发" },
+      { title: "标题", onComplete: "notify" }, { id: "h1", dir: "示例", scope: "all" }, { id: "h1", scope: "others" },
+      { id: "h1", task: "\n/exit" }, { id: "h1", task: " !命令" }, { id: "h1", task: "\x1b[2J" }, { id: "h1", expectedSessionId: "伪造" }])
+      expect(() => parseControl(["resume", JSON.stringify(input)])).toThrow();
+  });
+
+  it("查找、只读、重名和单独恢复不投递，重复查询不回放，续聊成功后才投递一次", async () => {
+    const { bridge, deliveries, a } = await setupAgents();
+    try {
+      for (const [args, state] of [[{ query: "找" }, "candidates"], [{ id: "h1", read: "last" }, "read"],
+        [{ title: "重名", task: "不要发" }, "candidates"], [{ title: "校对" }, "opened"], [{ id: "h1" }, "reused"]] as const) {
+        const result = await send(a, "resume", JSON.stringify(args));
+        expect(result).toEqual({ ok: true, state, tabId: "tab-b" });
+        if (state === "candidates" || state === "read") expect(await send(a, "resume", JSON.stringify(args))).toEqual(result);
+      }
+      expect(await send(a, "resume", '{"id":"失效","task":"不要发"}')).toMatchObject({ ok: false });
+      expect(await send(a, "resume", '{"id":"已退出"}')).toEqual({ ok: false, tabId: "tab-b", error: "Agent not ready" });
+      expect(deliveries).toEqual([]);
+      expect(await send(a, "resume", '{"id":"h1","task":"拒收"}')).toMatchObject({ ok: false, tabId: "tab-b" });
+      deliveries.length = 0;
+      const input = '{"title":"校对","task":"检查原文"}';
+      expect(await send(a, "resume", input)).toMatchObject({ state: "submitted", tabId: "tab-b" });
+      expect(await send(a, "resume", input)).toMatchObject({ replay: true });
+      expect(deliveries).toMatchObject([{ mode: "send", text: "检查原文", initial: true, expectedSessionId: "session-b" }]);
+    } finally { bridge.stop(); }
+  });
+
+  it("复用忙碌会话时排队保留原会话编号，只回传续聊任务的回复", async () => {
+    const { bridge, deliveries, a } = await setupAgents();
+    try {
+      bridge.signal("b", { state: "working", startedAt: 1 });
+      const input = '{"id":"h1","task":"复核","onComplete":"reply"}';
+      expect(await send(a, "resume", input)).toMatchObject({ state: "queued", tabId: "tab-b" });
+      expect(await send(a, "resume", input)).toMatchObject({ replay: true });
+      expect(deliveries).toEqual([]);
+      bridge.signal("b", { state: "done", startedAt: 1, preview: "旧结果" });
+      expect(deliveries).toMatchObject([{ mode: "send", text: "复核", expectedSessionId: "session-b", initial: false }]);
+      bridge.signal("b", { state: "working", startedAt: 2 });
+      bridge.signal("b", { state: "done", startedAt: 2, preview: "新结果" });
+      expect(deliveries.map(item => item.text)).toEqual(["复核", "新结果"]);
     } finally { bridge.stop(); }
   });
 
@@ -1118,6 +1174,7 @@ describe("应用内联动", () => {
     expect(brief).toContain("CodexFlow instance hosting this chat");
     expect(brief).toContain("unsupported/denied CodexFlow commands without bypassing them");
     expect(brief).toContain("New AI tab: session [provider]");
+    expect(brief).toContain("help resume");
     expect(brief).toContain("send, tabs if unclear");
     expect(brief).toContain("remark");
     expect(brief).toContain("从左数第二个=index 2");
@@ -1133,7 +1190,7 @@ describe("应用内联动", () => {
     expect(brief).toContain("Never resend queued/submitted");
     expect(brief).toContain("& $env:CFCTL <command>. Never chain calls.");
     expect(brief).toContain("setup");
-    for (const command of ["status", "models", "terminal", "session", "workspace", "remark", "setup", "tabs", "send", "watch", "latest",
+    for (const command of ["status", "models", "terminal", "session", "resume", "workspace", "remark", "setup", "tabs", "send", "watch", "latest",
       "answer", "cancel", "interrupt", "rename", "close", "build", "run", "delete", "reset", "merge"]) {
       expect(hint).toContain(command);
       expect(parseControl(["help", command])).not.toBe(parseControl(["help"]));
