@@ -127,7 +127,7 @@ import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
 import { composeInputText, isSessionCommand } from "@/lib/providers/input-actions";
-import { agentPromptHasText, agentPromptReady, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
+import { agentPromptHasText, agentPromptReady, isClassicCodexPrompt, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
 import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
@@ -11352,9 +11352,14 @@ export default function CodexFlowManagerUI() {
     modelInputRevision.current.delete(pid);
   }
 
-  /** Codex 的状态只记录在应用层，其他引擎由终端读取。 */
+  /** 终端先于输出裁剪记录状态。忙碌、审批等不能被页面上一次空闲放行。 */
   function readEngineState(tabId: string, provider?: string) {
-    return (provider === "codex" ? codexProgramByTabRef.current[tabId] : tm.readTerminalProgramStatus(tabId))?.state;
+    if (provider !== "codex") return tm.readTerminalProgramStatus(tabId)?.state;
+    const state = tm.readCodexState(tabId);
+    if (state === "clear") return;
+    if (state === "working" || state === "blocked" || state === "error") return state;
+    // 页面还会保留本轮完成和失败状态，重接后才需要用终端记录补齐。
+    return codexProgramByTabRef.current[tabId]?.state ?? state;
   }
 
   /**
@@ -11501,7 +11506,8 @@ export default function CodexFlowManagerUI() {
     } catch (error) {
       if (ptyByTabRef.current[targetTab.id] !== pid) return false;
       const reason = error instanceof TerminalPasteError ? error.message : "";
-      const specific = reason === "codex-limit" ? "codexLimit" : reason === "grok-picture" ? "grokPicture" : reason === "editor-timeout" ? "draftTimeout" : undefined;
+      const timeout = reason === "editor-timeout" || linked === "send" && (reason === "paste-timeout" || reason === "native-paste-timeout");
+      const specific = reason === "codex-limit" ? "codexLimit" : reason === "grok-picture" ? "grokPicture" : timeout ? "draftTimeout" : undefined;
       const message = specific ? "terminal:" + specific : reason === "clipboard-format-unavailable" ? "terminal:sendFailedClipboardFormat"
         : reason === "grok-offload" ? "terminal:grokOffload"
         : reason === "agy-lines" ? "terminal:agyLines" : reason === "agy-bytes" ? "terminal:agyBytes"
@@ -11510,10 +11516,10 @@ export default function CodexFlowManagerUI() {
       const clean = error instanceof TerminalPasteError && error.unsent;
       if (linkedWrite && !clean) linkedWrite.result = "partial";
       held?.(specific ?? (linked === "reply" && message ? "sendFailed" : undefined), clean);
-      // 回传失败由联动入口展示来源和原文，避免再弹一条要求用户改稿的提示。
-      if (!scheduled || (linked === "send" && specific)) {
+      // 联动填写超时由目标标签保留原文，不用全局弹窗打断其他会话。
+      if (!scheduled || (linked === "send" && specific && specific !== "draftTimeout")) {
         const unsent = error instanceof TerminalPasteError && (error.unsent || reason === "terminal-unavailable" || reason === "clipboard-format-unavailable");
-        if (!message || (!scheduled && reason === "editor-timeout")) {
+        if (!message || reason === "editor-timeout") {
           sendRecovery.block(targetTab.id, pid, unsent || reason === "different" ? reason : "partial");
         } else showNotice({ title: t(unsent ? "terminal:sendFailedTitle" : "terminal:sendHeldTitle"), message: t(message) });
       }
@@ -11525,6 +11531,8 @@ export default function CodexFlowManagerUI() {
     if (original && !preview) sendRecovery.submitted(targetTab.id, pid, targetTab.providerId, original, submittedAt ?? Date.now(), duringTurn, before);
     // 回车只代表已提交。处理计时由终端工作状态或执行事件启动，忙时补充不重开轮次。
     if (effectiveSendMode === "write_and_enter") {
+      // 同一终端后来提交了相同正文，才收起这条未发送提示。
+      clearReply(targetTab.id, held => held.action.mode === "send" && held.pid === pid && held.action.text === text);
       if (claudeBlockedByTabRef.current[targetTab.id]) {
         delete claudeBlockedByTabRef.current[targetTab.id];
         refreshClaudeBlock();
@@ -14275,13 +14283,14 @@ export default function CodexFlowManagerUI() {
 
   const controlBusy = useRef(false);
   const resumeRefs = useRef(new Map<string, ResumeRef>());
-  type HeldReply = { pid: string; action: Delivery; kind: "replyWaiting" | "replyPartial"; hidden?: boolean };
+  type HeldReply = { pid: string; action: Delivery; kind: "replyWaiting" | "replyPartial" | "sendUnsent" | "sendPartial"; hidden?: boolean };
   const [heldReplies, setHeldReplies] = useState<Record<string, HeldReply>>({});
 
-  /** 只清除对应的回复，迟到的回执不能清掉下一条。 */
-  function clearReply(tabId: string, replyId?: string) {
+  /** 只清除对应的提示，迟到的回执不能清掉下一条。 */
+  function clearReply(tabId: string, match: string | ((held: HeldReply) => boolean)) {
     setHeldReplies(all => {
-      if (!all[tabId] || all[tabId].action.replyId !== replyId) return all;
+      const current = all[tabId];
+      if (!current || !(typeof match === "string" ? current.action.replyId === match : match(current))) return all;
       const next = { ...all };
       delete next[tabId];
       return next;
@@ -14289,7 +14298,8 @@ export default function CodexFlowManagerUI() {
   }
   useEffect(() => {
     for (const [id, reply] of Object.entries(heldReplies)) {
-      if (!aiControl || ptyByTab[id] !== reply.pid || agentTurnTimerByTab[id]?.status === "working") clearReply(id, reply.action.replyId);
+      const expired = reply.action.mode === "send" ? reply.hidden : !aiControl || agentTurnTimerByTab[id]?.status === "working";
+      if (expired || ptyByTab[id] !== reply.pid) clearReply(id, current => current === reply);
     }
   }, [heldReplies, aiControl, ptyByTab, agentTurnTimerByTab]);
 
@@ -14297,9 +14307,9 @@ export default function CodexFlowManagerUI() {
   function holdReply(tabId: string, pid: string, action: Delivery, kind: HeldReply["kind"]) {
     setHeldReplies(all => {
       const current = all[tabId];
-      if (current?.action.replyId === action.replyId && current?.kind === kind) return all;
+      if (action.replyId && current?.action.replyId === action.replyId && current.kind === kind) return all;
       // 后一条还在等输入时，先让用户核对上一条可能没写全的内容。
-      if (kind === "replyWaiting" && current?.kind === "replyPartial" && !current.hidden) return all;
+      if (kind === "replyWaiting" && current && current.kind !== "replyWaiting" && !current.hidden) return all;
       return { ...all, [tabId]: { pid, action, kind } };
     });
     if (action.reminded || isTabMuted(action.fromTabId) || (isAppForeground() && activeTabIdRef.current === tabId && centerMode === "console")) return false;
@@ -14308,8 +14318,9 @@ export default function CodexFlowManagerUI() {
     return true;
   }
 
-  /** 标签还在时切回原窗口，只有来源已关才展示保留的原文。 */
+  /** 主动投递的原文只在目标标签查看，回信则优先打开来源窗口。 */
   function viewReply(action: Delivery) {
+    if (action.mode === "send") return showNotice({ title: action.label, message: action.text });
     const tab = Object.values(tabsByProjectRef.current).flat().find(item => item.id === action.fromTabId);
     if (!tab) showNotice({ title: t("terminal:recovery.replyTitle", { name: action.label }), message: action.text.trim() ? action.text : t("projects:aiControlNoMessage", { name: action.label }) });
     else if (isTabOwnedByWindow(tab, currentWindowId)) focusTabFromNotification(tab.id, false);
@@ -14367,6 +14378,8 @@ export default function CodexFlowManagerUI() {
     const text = action.event === "done" && action.followUp ? body + "\n" + action.followUp : body;
     let interrupted = false;
     let typed = false;
+    let blankScreen = false;
+    let waitingForCodex = false;
     let reason: ScheduledMessage["error"];
     const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
     try {
@@ -14386,9 +14399,17 @@ export default function CodexFlowManagerUI() {
         }
         const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
         if (!screen || !agentPromptReady(screen, provider, duringTurn)) {
-          if (!reply) continue;
+          if (!reply) {
+            blankScreen = !screen || !screen.lines.some(line => line.trim());
+            continue;
+          }
           typed = !!screen && agentPromptHasText(screen, provider);
           break;
+        }
+        // Codex 会提前画出空框。除旧式界面外，必须等当前终端的主会话状态。
+        if (provider === "codex" && !state && !duringTurn && !isClassicCodexPrompt(screen)) {
+          waitingForCodex = true;
+          continue;
         }
         if (interrupted || !tm.isPtyBound(tab.id, ptyId)) break;
         let unsent = false;
@@ -14396,6 +14417,7 @@ export default function CodexFlowManagerUI() {
           projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial, authorized }, reply ? "reply" : "send",
         (error, clean) => { reason = error; unsent = clean; });
         if (sent) return { ok: true, state: "submitted" };
+        if (action.mode === "send" && reason === "draftTimeout") await holdSend(unsent);
         if (reply && !unsent) {
           if (await authorized()) holdReply(tab.id, ptyId, action, "replyPartial");
           return { ok: false, state: "unknown" };
@@ -14407,6 +14429,11 @@ export default function CodexFlowManagerUI() {
         break;
       }
     } finally { stop?.(); }
+    // 引擎可能已报告空闲，终端却一直没有可写的输入框。忙时排队和用户接手不提示重发。
+    if (action.mode === "send" && !interrupted && !action.activeTurn && (initial || waitingForCodex || blankScreen && !tm.hasSubmitted(tab.id))) {
+      const state = readEngineState(tab.id, provider);
+      if (state !== "working" && state !== "blocked" && state !== "error" && agentTurnTimerByTabRef.current[tab.id]?.status !== "working") await holdSend(true);
+    }
     if (reply && !reason) {
       if (!await authorized() || !tm.isPtyBound(tab.id, ptyId)) return { ok: false, error: "Session ended" };
       return { ok: false, tabId: tab.id, deferred: true, reminded: typed && holdReply(tab.id, ptyId, action, "replyWaiting") };
@@ -14414,6 +14441,13 @@ export default function CodexFlowManagerUI() {
     if (action.mode === "reply" && await authorized()) showNotice({ title: t("projects:aiControlUnsent"), message });
     return { ok: false, deferred: action.mode === "send" && !initial && !interrupted && tm.isPtyBound(tab.id, ptyId),
       error: reason ?? "Agent busy or terminal input not ready. Check the tab before retrying" };
+
+    /** 仅在原目标仍有效时保留任务，通知只显示目标和处理办法。 */
+    async function holdSend(unsent: boolean) {
+      if (!await authorized() || !tm.isPtyBound(tab.id, ptyId)) return;
+      const label = [getDirNodeLabel(project), getProviderLabel(provider), tab.tabNumber && "#" + tab.tabNumber, tab.name].filter(Boolean).join(" · ");
+      holdReply(tab.id, ptyId, { ...action, label }, unsent ? "sendUnsent" : "sendPartial");
+    }
   }
 
   /** 记住用户勾选的联动权限，没存上时提醒。 */
@@ -16570,7 +16604,7 @@ export default function CodexFlowManagerUI() {
             };
             const held = heldReplies[tab.id];
             const scheduledList = <>
-              {held && held.pid === pid && !held.hidden && agentTurnTimerByTab[tab.id]?.status !== "working" &&
+              {held && held.pid === pid && !held.hidden && (held.action.mode === "send" || agentTurnTimerByTab[tab.id]?.status !== "working") &&
                 <SendNotice kind={held.kind} name={held.action.label} fullscreen={isInputFullscreen} onAction={() => viewReply(held.action)}
                   onClose={() => setHeldReplies(all => all[tab.id] === held ? { ...all, [tab.id]: { ...held, hidden: true } } : all)} />}
               {Recovery && previewPid ? <Recovery.Notice pid={previewPid} onDraft={onDraft} fullscreen={isInputFullscreen} onTerminal={viewLatest} />

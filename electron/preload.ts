@@ -5,6 +5,7 @@ const { contextBridge, ipcRenderer, webUtils } = require('electron');
 // preload 层：集中做 IPC 分发与安全封装
 
 import type { BuiltinIdeId, ProjectIdePreference } from "./editorPreferences";
+import type { CodexProgramState } from "./terminalProgramStatus";
 import type { WorktreePostSetupConfig } from "./projects/worktreePostSetupConfig";
 type TerminalMode = 'wsl' | 'windows' | 'pwsh' | 'cmd';
 type BuiltInSessionProviderId = import("./providers/engineRules").BuiltInSessionProviderId;
@@ -12,7 +13,8 @@ type OpenArgs = { admin?: boolean; terminal?: TerminalMode; distro?: string; wsl
 type OpenResult = { id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string };
 type TerminalPaletteColors = { foreground: string; background: string };
 
-type PtyDataPayload = { id: string; data: string };
+type PtyDataPayload = { id: string; data: string; codexState?: CodexProgramState };
+type PtyDataHandler = (data: string, snapshot?: boolean, codexState?: CodexProgramState) => void;
 type PtyExitPayload = { id: string; exitCode?: number };
 
 const PRELOAD_SLOW_INVOKE_WARN_MS = 700;
@@ -108,7 +110,7 @@ const SYM_PTY_DATA_LISTENER = Symbol.for("codexflow:ptyDataListener");
 const SYM_PTY_EXIT_LISTENER = Symbol.for("codexflow:ptyExitListener");
 
 const gProc: any = process as any;
-const ptyDataHandlersById: Map<string, Set<(data: string) => void>> = (gProc[SYM_PTY_DATA_HANDLERS] as any) || new Map();
+const ptyDataHandlersById: Map<string, Set<PtyDataHandler>> = (gProc[SYM_PTY_DATA_HANDLERS] as any) || new Map();
 gProc[SYM_PTY_DATA_HANDLERS] = ptyDataHandlersById;
 try { ptyDataHandlersById.clear(); } catch {}
 
@@ -126,13 +128,13 @@ function ensurePtyDataDispatcher(): void {
     try {
       const id = String(payload?.id || '');
       if (!id) return;
-      const map: Map<string, Set<(data: string) => void>> = (gProc as any)[SYM_PTY_DATA_HANDLERS] || ptyDataHandlersById;
+      const map: Map<string, Set<PtyDataHandler>> = (gProc as any)[SYM_PTY_DATA_HANDLERS] || ptyDataHandlersById;
       const set = map.get(id);
       if (!set || set.size === 0) return;
       const data = typeof payload?.data === 'string' ? payload.data : String(payload?.data ?? '');
       // 对 Set 做快照迭代，避免回调内部增删订阅导致迭代语义不稳定。
       for (const cb of Array.from(set)) {
-        try { cb(data); } catch {}
+        try { if (payload.codexState) cb(data, false, payload.codexState); else cb(data); } catch {}
       }
     } catch {}
   };
@@ -449,18 +451,21 @@ contextBridge.exposeInMainWorld('host', {
     pause: (id: string) => { ipcRenderer.send('pty:pause', { id }); },
     resume: (id: string) => { ipcRenderer.send('pty:resume', { id }); },
     clear: (id: string) => { ipcRenderer.send('pty:clear', { id }); },
-    onData: (id: string, handler: (data: string, snapshot?: boolean) => void, includeBacklog = false) => {
+    onData: (id: string, handler: PtyDataHandler, includeBacklog = false) => {
       ensurePtyDataDispatcher();
       const key = String(id || '');
       if (!key) return () => {};
       let disposed = false;
       /** 旧片段已包含在快照中，从这个消息之后再接实时输出，不影响通知等现有订阅者。 */
-      const subscribe = (_event?: unknown, snapshot?: string) => {
+      const subscribe = (_event?: unknown, snapshot?: string, codexState?: CodexProgramState) => {
         if (disposed) return;
         let set = ptyDataHandlersById.get(key);
         if (!set) ptyDataHandlersById.set(key, set = new Set());
         set.add(handler);
-        if (snapshot) { try { handler(snapshot, true); } catch {} }
+        try {
+          if (codexState) handler(snapshot ?? "", true, codexState);
+          else if (snapshot) handler(snapshot, true);
+        } catch {}
       };
       let channel = "";
       if (includeBacklog) {

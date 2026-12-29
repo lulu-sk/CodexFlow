@@ -3849,7 +3849,7 @@ ipcMain.handle('pty:attach', (event, args: { id?: unknown; ticket?: unknown }) =
   if (typeof args?.ticket !== "string" || !/^\d{1,10}(?:-\d{1,10}){3}$/.test(args.ticket) || typeof args.id !== "string" || !args.id || args.id.length > 128)
     throw new Error("invalid terminal subscription");
   if (!event.senderFrame) throw new Error("terminal frame unavailable");
-  event.senderFrame.send("pty:snapshot:" + args.ticket, ptyManager.snapshotForAttach(args.id));
+  event.senderFrame.send("pty:snapshot:" + args.ticket, ptyManager.snapshotForAttach(args.id), ptyManager.getCodexState(args.id));
 });
 
 ipcMain.on('pty:write', (_e, { id, data }: { id: string; data: string }) => {

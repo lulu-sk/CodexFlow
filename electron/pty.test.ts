@@ -357,6 +357,33 @@ describe('PTYManager', () => {
     } finally { manager.disposeAll(); }
   });
 
+  it("Codex 主会话状态跨分片和回放裁剪保留，清除和关闭后失效", async () => {
+    const { win, send } = createWindowStub();
+    const manager = new PTYManager(() => [win as any]);
+    const proc = createPtyStub();
+    vi.mocked(pty.spawn).mockReset().mockReturnValue(proc as any);
+    const { id } = await manager.openWSLConsole({ terminal: "cmd", modelProvider: "codex" });
+    const [output] = proc.onData.mock.calls[0];
+    try {
+      output("\x1b]7501;state=idle:app=codex:id=child\x07\x1b]7501;state=idle:app=claude-code\x07");
+      expect(manager.getCodexState(id)).toBeUndefined();
+      for (const char of "\x1b]7501;app=codex:state=idle\x1b") output(char);
+      expect(manager.getCodexState(id)).toBeUndefined();
+      output("\\");
+      output("x".repeat(1_300_000));
+      expect(manager.snapshotForAttach(id).includes("7501")).toBe(false);
+      expect(manager.getCodexState(id)).toBe("idle");
+      expect(send.mock.lastCall?.[1].codexState).toBe("idle");
+      output("\x1b]7501;state=working:app=codex\x07\x1b]7501;state=blocked:app=codex\x07");
+      output("\x1b]7501;state=clear:id=child\x07\x1b]7501;state=idle:app=codex:msg=%%%\x07");
+      expect(manager.getCodexState(id)).toBe("blocked");
+      output("\x1b]7501;state=clear\x07");
+      expect(manager.getCodexState(id)).toBe("clear");
+      manager.close(id);
+      expect(manager.getCodexState(id)).toBeUndefined();
+    } finally { manager.disposeAll(); }
+  });
+
   it.each([350_000, 950_000, 1_300_000])("Codex 在 %i 字符后接手，保留全屏、输入模式和画面，不重发旧查询", async (length) => {
     const manager = new PTYManager(() => []);
     const proc = createPtyStub();

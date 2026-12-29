@@ -22,9 +22,9 @@ function createBridge() {
     require: () => ({ ipcRenderer: ipc, contextBridge: { exposeInMainWorld: (_name: string, host: { pty: typeof pty }) => { pty = host.pty; } } }),
   });
   /** 只向发起本次订阅的视图回复，不向通知或已经关闭的视图广播历史。 */
-  function reply(index: number, data: string) {
+  function reply(index: number, data: string, state?: string) {
     const request = invoke.mock.calls.filter(([channel]) => channel === "pty:attach")[index][1] as { ticket: string };
-    ipc.emit("pty:snapshot:" + request.ticket, {}, data);
+    ipc.emit("pty:snapshot:" + request.ticket, {}, data, state);
   }
   return { ipc, pty, reply, invoke };
 }
@@ -45,6 +45,17 @@ describe("终端首屏与实时输出的交接", () => {
     expect(screen.mock.calls).toEqual([["提示符>", true], ["第一段回显"]]);
     expect(notify.mock.calls.flat()).toEqual(["提示符", ">", "第一段回显"]);
     expect(abandoned).not.toHaveBeenCalled();
+  });
+
+  it("接手时只给终端恢复 Codex 状态，之后按实时顺序更新", () => {
+    const { ipc, pty, reply } = createBridge();
+    const screen = vi.fn(), notify = vi.fn();
+    pty.onData("shell", notify);
+    pty.onData("shell", screen, true);
+    reply(0, "画面", "idle");
+    expect(notify).not.toHaveBeenCalled();
+    ipc.emit("pty:data", {}, { id: "shell", data: "更新", codexState: "blocked" });
+    expect(screen.mock.calls).toEqual([["画面", true, "idle"], ["更新", false, "blocked"]]);
   });
 
   it("快照请求失败仍接收后续输出", async () => {

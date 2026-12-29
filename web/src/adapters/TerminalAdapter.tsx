@@ -2539,7 +2539,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
 
       // 只核对提示符后当前可见行。光标也能被移到真草稿开头，不能单看位置。
       let cursorTailDim = false;
-      if (options?.physicalLines && buf.cursorX === 2 && /^[>❯]\s\S/.test(current.text)) {
+      if (options?.physicalLines && buf.cursorX === 2 && /^[>❯›]\s\S/.test(current.text)) {
         const row = buf.getLine(cursorAbsY);
         for (let x = buf.cursorX; x < term.cols; x++) {
           const cell = row.getCell(x);
