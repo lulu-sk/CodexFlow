@@ -2656,6 +2656,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
       const setOption = (term as any).setOption;
       if (typeof setOption === "function") {
         setOption.call(term, "fontFamily", appearance.fontFamily);
+        setOption.call(term, "fontSize", appearance.fontSize);
         fontApplied = true;
       }
     } catch {}
@@ -2664,6 +2665,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         const opts: any = (term as any).options;
         if (opts && typeof opts === "object") {
           opts.fontFamily = appearance.fontFamily;
+          opts.fontSize = appearance.fontSize;
         }
       } catch {}
     }
@@ -2683,7 +2685,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         }
       } catch {}
     }
-    try { fitAndPin(true); } catch {}
+    // 字体或字号变化后的行列由 TerminalManager 统一提交，避免本地先于 PTY 重排。
     try { term.refresh(0, term.rows - 1); } catch {}
   };
   const logFocus = (state: "focus" | "blur") => {
@@ -2876,7 +2878,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
         theme: themePalette,
         // 与容器 UI 的等宽字体保持一致
         fontFamily: appearance.fontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
-        fontSize: 13,
+        fontSize: appearance.fontSize,
         // 严格网格：行高与字距保持 1，减少测量误差
         lineHeight: 1,
         letterSpacing: 0,
@@ -3761,8 +3763,7 @@ export function createTerminalAdapter(options?: TerminalAdapterOptions): Termina
     },
     setAppearance: (partial) => {
       const next = normalizeTerminalAppearance(partial, appearance);
-      // 仅当字体与主题都未变化时才跳过，保证主题切换能即时落地
-      if (next.fontFamily === appearance.fontFamily && next.theme === appearance.theme) return;
+      if (next.fontFamily === appearance.fontFamily && next.fontSize === appearance.fontSize && next.theme === appearance.theme) return;
       applyAppearanceToTerminal(next);
     },
     setCodexTranscriptJump: (supported) => { codexTranscriptJump = supported; },

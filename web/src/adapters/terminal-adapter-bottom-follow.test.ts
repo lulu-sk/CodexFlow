@@ -272,6 +272,20 @@ describe("TerminalAdapter（持续底部跟随）", () => {
     adapter.dispose();
   });
 
+  it("挂载时使用已保存字号，单独调整字号不重建终端", () => {
+    const adapter = createTerminalAdapter({ appearance: { fontSize: 15 } });
+    try {
+      adapter.mount(document.createElement("div"));
+      const terminal = xtermHarness.instances[0];
+      expect(terminal.__constructorOptions.fontSize).toBe(15);
+      adapter.setAppearance({ fontSize: 18 });
+      expect(terminal.options.fontSize).toBe(18);
+      adapter.setAppearance({ theme: "dracula" });
+      expect(terminal.options.fontSize).toBe(18);
+      expect(xtermHarness.instances).toHaveLength(1);
+    } finally { adapter.dispose(); }
+  });
+
   it("挂载前的跟随请求会待命，并在终端可见后自动滚到底部", async () => {
     const adapter = createTerminalAdapter();
     adapter.scrollToBottom({ followOutput: true, source: "notification-focus" });

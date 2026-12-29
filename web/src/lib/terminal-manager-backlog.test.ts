@@ -70,6 +70,55 @@ describe("TerminalManager（PTY 尾部回放）", () => {
     manager.disposeAll(false);
   });
 
+  it("只改字号时同步当前终端行列，新标签继承字号", () => {
+    vi.useFakeTimers();
+    const adapter = createAdapterStub();
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValueOnce(adapter).mockImplementation(createAdapterStub);
+    const manager = new TerminalManager(tab => tab === "tab-a" ? "pty-a" : undefined, host, {});
+    try {
+      manager.setPty("tab-a", "pty-a");
+      adapter.resize.mockReturnValue({ cols: 60, rows: 18 });
+      manager.setAppearance({ fontSize: 18 });
+      expect(adapter.setAppearance).toHaveBeenLastCalledWith(expect.objectContaining({ fontSize: 18 }));
+      vi.runOnlyPendingTimers();
+      expect(host.resize).toHaveBeenLastCalledWith("pty-a", 60, 18);
+      manager.ensurePersistentContainer("tab-b");
+      expect(createTerminalAdapterMock.mock.lastCall![0].appearance.fontSize).toBe(18);
+    } finally { manager.disposeAll(false); }
+  });
+
+  it("进程退出后改字号只在可见时重排本地输出，不再通知 PTY", () => {
+    vi.useFakeTimers();
+    const adapter = { ...createAdapterStub(), measureResize: vi.fn(() => ({ cols: 80, rows: 24 })), resizeTo: vi.fn() };
+    const host = createHostPtyStub();
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    let ptyId: string | undefined = "pty-a";
+    const manager = new TerminalManager(() => ptyId, host, {});
+    const el = document.body.appendChild(document.createElement("div"));
+    el.getBoundingClientRect = () => new DOMRect(0, 0, 800, 480);
+    try {
+      (manager as any).hostElByTab["tab-a"] = el;
+      manager.setPty("tab-a", ptyId);
+      expect(adapter.resize).not.toHaveBeenCalled();
+      expect(adapter.resizeTo).toHaveBeenCalledOnce();
+      ptyId = undefined;
+      host.resize.mockClear();
+      manager.setAppearance({ fontSize: 18 });
+      expect(adapter.resize).toHaveBeenCalledOnce();
+      el.style.display = "none";
+      manager.setAppearance({ fontSize: 20 });
+      expect(adapter.resize).toHaveBeenCalledOnce();
+      el.style.display = "block";
+      manager.onTabActivated("tab-a");
+      expect(adapter.resize).toHaveBeenCalledTimes(2);
+      expect(host.resize).not.toHaveBeenCalled();
+    } finally {
+      manager.disposeAll(false);
+      el.remove();
+    }
+  });
+
   it("首次绑定和切换主题时都应同步当前终端前景色与背景色", () => {
     const adapter: any = createAdapterStub();
     const hostPty = createHostPtyStub();

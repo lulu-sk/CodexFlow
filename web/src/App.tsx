@@ -171,6 +171,7 @@ import HistoryCopyButton, { HistoryBlockHeader } from "@/components/history/hist
 import { useHistoryImageContextMenu } from "@/components/history/history-image-context-menu";
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../electron/editorPreferences";
 import { DEFAULT_TERMINAL_CAPABILITIES, normalizeTerminalCapabilitySettings } from "../../electron/terminalCapabilities";
+import { DEFAULT_TERMINAL_FONT_SIZE, normalizeTerminalFontSize } from "../../electron/terminalFont";
 import { EditorChanged } from "@/features/settings/editor-picker";
 import { normalizeHistoryImageContent } from "../../electron/agentSessions/shared/historyImagePath";
 import { HISTORY_SESSION_SEARCH_LIMIT, matchesHistorySessionSummary } from "../../electron/agentSessions/shared/sessionSearch";
@@ -1926,6 +1927,7 @@ export default function CodexFlowManagerUI() {
   // Terminal adapters 与 PTY 状态
   const [terminalMode, setTerminalMode] = useState<TerminalMode>(() => /^win/i.test(navigator.platform) ? "pwsh" : "wsl");
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(DEFAULT_TERMINAL_FONT_FAMILY);
+  const [terminalFontSize, setTerminalFontSize] = useState(DEFAULT_TERMINAL_FONT_SIZE);
   const [trayPrefs, setTrayPrefs] = useState(() => traySettings({ shortcutsDisabled: true }));
 
   useEffect(() => {
@@ -2006,7 +2008,7 @@ export default function CodexFlowManagerUI() {
     terminalManagerRef.current = new TerminalManager(
       (tabId: string) => ptyByTabRef.current[tabId],
       undefined,
-      { fontFamily: terminalFontFamily, theme: terminalTheme },
+      { fontFamily: terminalFontFamily, fontSize: terminalFontSize, theme: terminalTheme },
       (tabId: string) => resolveTabProviderId(tabId),
       (tabId: string) => tabExecEnvByTabRef.current[tabId]?.terminal,
     );
@@ -2543,8 +2545,8 @@ export default function CodexFlowManagerUI() {
   }, [selectedProjectId, tabsByProject, activeTabByProject, ptyByTab, appBootId, currentWindowId, showHistoryPanel]);
   useEffect(() => {
     if (!terminalManagerRef.current) return;
-    try { terminalManagerRef.current.setAppearance({ fontFamily: terminalFontFamily, theme: visibleTerminalTheme }); } catch {}
-  }, [terminalFontFamily, visibleTerminalTheme]);
+    try { terminalManagerRef.current.setAppearance({ fontFamily: terminalFontFamily, fontSize: terminalFontSize, theme: visibleTerminalTheme }); } catch {}
+  }, [terminalFontFamily, terminalFontSize, visibleTerminalTheme]);
 
   const injectTraceEnv = React.useCallback((cmd: string | null | undefined) => {
     return injectCodexTraceEnv({ cmd, traceEnabled: codexTraceEnabled, terminalMode });
@@ -9626,6 +9628,7 @@ export default function CodexFlowManagerUI() {
           setNotificationPrefs(normalizeCompletionPrefs((s as any).notifications));
           setCodexErrorHandlingPrefs(normalizeCodexErrorHandlingPrefs((s as any).codexErrorHandling));
           setTerminalFontFamily(normalizeTerminalFontFamily((s as any).terminalFontFamily));
+          setTerminalFontSize(normalizeTerminalFontSize(s.terminalFontSize));
           if (!trayBroadcastReceived.current) {
             setTrayPrefs(traySettings(s));
             setCaptureSettings(normalizeCapture(s.capture));
@@ -20910,6 +20913,7 @@ export default function CodexFlowManagerUI() {
           tray: trayPrefs,
           capture: captureSettings,
           terminalFontFamily,
+          terminalFontSize,
           terminalTheme,
           terminalCapabilities,
           claudeCodeReadAgentHistory,
@@ -21003,6 +21007,7 @@ export default function CodexFlowManagerUI() {
               ...v.tray,
               ...(v.capture ? { capture: v.capture } : {}),
               terminalFontFamily: nextFontFamily,
+              terminalFontSize: v.terminalFontSize,
               terminalTheme: nextTerminalTheme,
               terminalCapabilities: nextTerminalCapabilities,
               defaultYoloForNewEngines: v.defaultYoloForNewEngines,
@@ -21021,6 +21026,7 @@ export default function CodexFlowManagerUI() {
               },
             });
             confirmedStartupOptionsRef.current = saved.confirmedStartupOptions ?? [];
+            setTerminalFontSize(normalizeTerminalFontSize(saved.terminalFontSize));
             setIncludeWslHistory(saved.history?.includeWslRoots === true);
             setWslHistoryPromptAnswered(saved.history?.wslStartupPromptAnswered === true);
             if (v.aiControlAutoAllow && Object.entries(v.aiControlAutoAllow).some(([key, value]) => saved.aiControlAutoAllow?.[key as ControlPermission] !== value))

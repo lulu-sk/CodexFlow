@@ -3,6 +3,7 @@
 
 import { normalizeIdeOpenPrefs, type IdeOpenPrefs } from "../../../../electron/editorPreferences";
 import { normalizeTerminalCapabilitySettings, type TerminalCapabilitySettings } from "../../../../electron/terminalCapabilities";
+import { DEFAULT_TERMINAL_FONT_SIZE, MAX_TERMINAL_FONT_SIZE, MIN_TERMINAL_FONT_SIZE, normalizeTerminalFontSize } from "../../../../electron/terminalFont";
 import { CONTROL_PERMISSIONS, DEFAULT_CONTROL_AUTO_ALLOW, type ControlAutoAllow } from "../../../../electron/aiControl/permissions";
 import { EditorSettingsButton } from "./editor-picker";
 import { confirmAction, showNotice } from "@/lib/message-dialog";
@@ -42,6 +43,7 @@ import type { InstallGate } from "@/features/engine-install/use-engine-install";
 import {
   Trash2,
   Power,
+  RotateCcw,
   ChevronUp,
   ChevronDown,
   Plus,
@@ -160,6 +162,7 @@ export type SettingsDialogProps = {
     tray?: Partial<TraySettings>;
     capture?: CaptureSettings;
     terminalFontFamily: string;
+    terminalFontSize: number;
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
@@ -194,6 +197,7 @@ export type SettingsDialogProps = {
     tray?: Partial<TraySettings>;
     capture?: CapturePatch;
     terminalFontFamily: string;
+    terminalFontSize: number;
     terminalTheme: TerminalThemeId;
     terminalCapabilities: TerminalCapabilitiesPrefs;
     claudeCodeReadAgentHistory: boolean;
@@ -662,6 +666,9 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
   const [systemTheme, setSystemTheme] = useState<ThemeMode>(() => resolveSystemTheme());
   const [availableDistros, setAvailableDistros] = useState<string[]>([]);
   const [terminalFontFamily, setTerminalFontFamily] = useState<string>(normalizeTerminalFontFamily(values.terminalFontFamily));
+  // 保留编辑中的空值和首位数字，避免输入 18 时把 1 立即改成最小字号。
+  const [fontSizeInput, setFontSizeInput] = useState(() => String(normalizeTerminalFontSize(values.terminalFontSize)));
+  const terminalFontSize = normalizeTerminalFontSize(fontSizeInput ? Number(fontSizeInput) : values.terminalFontSize);
   const [installedFonts, setInstalledFonts] = useState<string[]>([]);
   const [installedLoading, setInstalledLoading] = useState<boolean>(false);
   const [monospaceFonts, setMonospaceFonts] = useState<string[]>([]);
@@ -808,6 +815,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     setGitWorktreeAutoCommitEnabled(values.gitWorktree?.autoCommitEnabled !== false);
     setGitWorktreeCopyRulesOnCreate(values.gitWorktree?.copyRulesOnCreate !== false);
     setTerminalFontFamily(normalizeTerminalFontFamily(values.terminalFontFamily));
+    setFontSizeInput(String(normalizeTerminalFontSize(values.terminalFontSize)));
     setTerminalTheme(normalizeTerminalTheme(values.terminalTheme));
     setTerminalCapabilities(normalizeTerminalCapabilitySettings(values.terminalCapabilities));
   }, [open]);
@@ -2294,116 +2302,145 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
               <section className="settings-group">
                 <h3 className="settings-heading">{t("settings:terminalFont.label")}</h3>
                 <div className="settings-body">
-                  <p className="text-sm text-slate-500">{t("settings:terminalFont.help")}</p>
+                  <p className="pb-1 text-sm text-slate-500">{t("settings:terminalFont.help")}</p>
+                  <SettingsRow
+                    label={t("settings:terminalFont.installedLabel")}
+                    help={t(`settings:terminalFont.${resolvedPreviewFont.isFallback ? "fallback" : "effective"}`, { name: resolvedPreviewFont.name })}
+                  >
+                    {installedFonts.length > 0 ? (
+                      <div className="flex min-w-0 items-stretch gap-2">
+                        <Select
+                          value={currentPrimaryFont || ""}
+                          onValueChange={(name) => {
+                            const stack = buildTerminalFontStack(name);
+                            setTerminalFontFamily(stack);
+                          }}
+                        >
+                          <SelectTrigger className="flex-1" aria-label={t("settings:terminalFont.installedLabel")}>
+                            <span className="truncate text-left">{currentPrimaryFont || (t("settings:terminalFont.installedPlaceholder") as string)}</span>
+                          </SelectTrigger>
+                          <SelectContent fitContent>
+                            {visibleFontList.map((name) => (
+                              <SelectItem key={name} value={name}>{name}</SelectItem>
+                            ))}
+                          </SelectContent>
+                        </Select>
+                        <div className="settings-stepper">
+                          <button
+                            type="button"
+                            aria-label={t('settings:terminalFont.prev') as string}
+                            title={t('settings:terminalFont.prev') as string}
+                            disabled={visibleFontList.length === 0 || currentFontIndex <= 0}
+                            onClick={() => {
+                              try {
+                                const list = visibleFontList;
+                                if (list.length === 0) return;
+                                const curIdx = currentFontIndex >= 0 ? currentFontIndex : 0;
+                                if (curIdx <= 0) return;
+                                const next = list[curIdx - 1];
+                                if (next) setTerminalFontFamily(buildTerminalFontStack(next));
+                              } catch { }
+                            }}
+                          >
+                            <ChevronUp className="h-4 w-4" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={t('settings:terminalFont.next') as string}
+                            title={t('settings:terminalFont.next') as string}
+                            disabled={
+                              visibleFontList.length === 0 ||
+                              (currentFontIndex !== -1 && currentFontIndex >= visibleFontList.length - 1)
+                            }
+                            onClick={() => {
+                              try {
+                                const list = visibleFontList;
+                                if (list.length === 0) return;
+                                const curIdx = currentFontIndex;
+                                if (curIdx === -1) {
+                                  const first = list[0];
+                                  if (first) setTerminalFontFamily(buildTerminalFontStack(first));
+                                  return;
+                                }
+                                if (curIdx >= list.length - 1) return;
+                                const next = list[curIdx + 1];
+                                if (next) setTerminalFontFamily(buildTerminalFontStack(next));
+                              } catch { }
+                            }}
+                          >
+                            <ChevronDown className="h-4 w-4" />
+                          </button>
+                        </div>
+                      </div>
+                    ) : (
+                      <p>{installedLoading ? t("settings:loading") : t("settings:terminalFont.installedNone")}</p>
+                    )}
+                  </SettingsRow>
+                  {installedFonts.length > 0 && (
+                    <label className="settings-toggle">
+                      <input
+                        type="checkbox"
+                        role="switch"
+                        checked={showAllFonts}
+                        onChange={(e) => setShowAllFonts(e.target.checked)}
+                      />
+                      <div>
+                        <div className="text-sm font-medium">{t("settings:terminalFont.showAll")}</div>
+                        <p>{t("settings:terminalFont.showAllHint")}</p>
+                      </div>
+                    </label>
+                  )}
+                  <SettingsRow
+                    label={t("settings:terminalFont.size")}
+                    help={t("settings:terminalFont.sizeRange", { min: MIN_TERMINAL_FONT_SIZE, max: MAX_TERMINAL_FONT_SIZE })}
+                  >
+                    <div className="flex min-w-0 items-stretch gap-2">
+                      <div className="relative min-w-0 flex-1">
+                        <Input
+                          type="number"
+                          aria-label={t("settings:terminalFont.size")}
+                          className="!pr-8 tabular-nums"
+                          min={MIN_TERMINAL_FONT_SIZE}
+                          max={MAX_TERMINAL_FONT_SIZE}
+                          step={1}
+                          value={fontSizeInput}
+                          onChange={(event) => setFontSizeInput(event.target.value)}
+                          onBlur={() => setFontSizeInput(String(terminalFontSize))}
+                        />
+                        <span className="pointer-events-none absolute inset-y-0 right-2.5 flex items-center text-xs text-[var(--cf-panel-secondary)]">px</span>
+                      </div>
+                      <div className="settings-stepper">
+                        {/* 与上方两个字体切换按钮等宽，让两行输入框左右对齐 */}
+                        <button
+                          type="button"
+                          className="!w-[60px]"
+                          aria-label={t("settings:terminalFont.resetSize", { size: DEFAULT_TERMINAL_FONT_SIZE })}
+                          title={t("settings:terminalFont.resetSize", { size: DEFAULT_TERMINAL_FONT_SIZE })}
+                          disabled={fontSizeInput === String(DEFAULT_TERMINAL_FONT_SIZE)}
+                          onClick={() => setFontSizeInput(String(DEFAULT_TERMINAL_FONT_SIZE))}
+                        >
+                          <RotateCcw className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
+                    </div>
+                  </SettingsRow>
 
-                  {/* 统一预览区域 */}
-                  <div>
-                    <div className="text-xs font-medium text-slate-600 mb-2">{t("settings:terminalFont.previewTitle")}</div>
+                  <div className="pt-1">
+                    <div className="mb-1.5 flex flex-wrap items-baseline justify-between gap-x-4">
+                      <div className="font-medium">{t("settings:terminalFont.previewTitle")}</div>
+                      <p>{t("settings:terminalTheme.previewNote", { theme: t(`settings:terminalTheme.options.${terminalTheme}`) })}</p>
+                    </div>
                     <div
-                      className="rounded-lg border border-slate-200 px-4 py-3 font-mono text-xs overflow-x-auto dark:border-[var(--cf-border)]"
+                      className="rounded-[7px] border border-[var(--cf-border)] px-4 py-3 font-mono whitespace-nowrap overflow-x-auto"
                       style={{
                         fontFamily: terminalFontFamily || DEFAULT_TERMINAL_FONT_FAMILY,
+                        fontSize: terminalFontSize,
                         backgroundColor: previewTheme.palette.background,
                         color: previewTheme.palette.foreground,
                       }}
                     >
                       {t("settings:terminalFont.preview")}
                     </div>
-                    <div className="mt-1 text-[11px] text-slate-500">
-                      {resolvedPreviewFont.isFallback
-                        ? t("settings:terminalFont.fallback", { name: resolvedPreviewFont.name })
-                        : t("settings:terminalFont.effective", { name: resolvedPreviewFont.name })}
-                    </div>
-                    <div className="text-[11px] text-slate-500">
-                      {t("settings:terminalTheme.previewNote", { theme: t(`settings:terminalTheme.options.${terminalTheme}`) })}
-                    </div>
-                  </div>
-
-                  {/* 单一选择器：仅显示“已安装”字体；推荐项置顶并标注“推荐” */}
-                  <div className="max-w-xs space-y-2 text-slate-700 dark:text-slate-200">
-                    <div className="text-xs font-medium text-slate-600">{t("settings:terminalFont.installedLabel")}</div>
-                    {installedFonts.length > 0 ? (
-                      <>
-                        <div className="flex items-stretch gap-2">
-                          <Select
-                            value={currentPrimaryFont || ""}
-                            onValueChange={(name) => {
-                              const stack = buildTerminalFontStack(name);
-                              setTerminalFontFamily(stack);
-                            }}
-                          >
-                            <SelectTrigger className="flex-1">
-                              <span className="truncate text-left">{currentPrimaryFont || (t("settings:terminalFont.installedPlaceholder") as string)}</span>
-                            </SelectTrigger>
-                            <SelectContent>
-                              {visibleFontList.map((name) => (
-                                <SelectItem key={name} value={name}>{name}</SelectItem>
-                              ))}
-                            </SelectContent>
-                          </Select>
-                          <div className="settings-stepper">
-                            <button
-                              type="button"
-                              aria-label={t('settings:terminalFont.prev') as string}
-                              title={t('settings:terminalFont.prev') as string}
-                              disabled={visibleFontList.length === 0 || currentFontIndex <= 0}
-                              onClick={() => {
-                                try {
-                                  const list = visibleFontList;
-                                  if (list.length === 0) return;
-                                  const curIdx = currentFontIndex >= 0 ? currentFontIndex : 0;
-                                  if (curIdx <= 0) return;
-                                  const next = list[curIdx - 1];
-                                  if (next) setTerminalFontFamily(buildTerminalFontStack(next));
-                                } catch { }
-                              }}
-                            >
-                              <ChevronUp className="h-4 w-4" />
-                            </button>
-                            <button
-                              type="button"
-                              aria-label={t('settings:terminalFont.next') as string}
-                              title={t('settings:terminalFont.next') as string}
-                              disabled={
-                                visibleFontList.length === 0 ||
-                                (currentFontIndex !== -1 && currentFontIndex >= visibleFontList.length - 1)
-                              }
-                              onClick={() => {
-                                try {
-                                  const list = visibleFontList;
-                                  if (list.length === 0) return;
-                                  const curIdx = currentFontIndex;
-                                  if (curIdx === -1) {
-                                    const first = list[0];
-                                    if (first) setTerminalFontFamily(buildTerminalFontStack(first));
-                                    return;
-                                  }
-                                  if (curIdx >= list.length - 1) return;
-                                  const next = list[curIdx + 1];
-                                  if (next) setTerminalFontFamily(buildTerminalFontStack(next));
-                                } catch { }
-                              }}
-                            >
-                              <ChevronDown className="h-4 w-4" />
-                            </button>
-                          </div>
-                        </div>
-                        <label
-                          className="flex items-center gap-2 text-xs text-slate-700"
-                          title={t("settings:terminalFont.showAllHint") as string}
-                        >
-                          <input
-                            type="checkbox"
-                            className="h-3.5 w-3.5"
-                            checked={showAllFonts}
-                            onChange={(e) => setShowAllFonts(e.target.checked)}
-                          />
-                          <span>{t("settings:terminalFont.showAll")}</span>
-                        </label>
-                      </>
-                    ) : (
-                      <div className="text-xs text-slate-400 mt-1">{installedLoading ? t("settings:loading") : t("settings:terminalFont.installedNone")}</div>
-                    )}
                   </div>
                 </div>
               </section>
@@ -2946,6 +2983,8 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
     values.providers?.activeId,
     values.providers?.env,
     terminalFontFamily,
+    fontSizeInput,
+    terminalFontSize,
     terminalTheme,
     terminalCapabilities,
     themeLabel,
@@ -3144,6 +3183,7 @@ export const SettingsDialog: React.FC<SettingsDialogProps> = ({
                           },
                           tray, ...(Object.keys(captureDraft).length ? { capture: captureDraft } : {}),
 	                        terminalFontFamily: normalizeTerminalFontFamily(terminalFontFamily),
+	                        terminalFontSize,
 	                        terminalTheme,
                           terminalCapabilities,
 	                        claudeCodeReadAgentHistory,

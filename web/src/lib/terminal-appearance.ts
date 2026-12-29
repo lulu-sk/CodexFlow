@@ -2,6 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { parseFontFamilyList } from "@/lib/font-utils";
+import { normalizeTerminalFontSize } from "../../../electron/terminalFont";
 import { hexToRgba, mixHexColors, shiftHexLuminance } from "@/lib/color-utils";
 import type { TerminalThemeId, TerminalThemeTone } from "@/types/terminal-theme";
 
@@ -136,6 +137,7 @@ export const TERMINAL_THEME_OPTIONS = TERMINAL_THEME_LIST;
 
 export type TerminalAppearance = {
   fontFamily: string;
+  fontSize: number;
   theme: TerminalThemeId;
 };
 
@@ -173,6 +175,7 @@ export function normalizeTerminalAppearance(
   const themeInput = partial?.theme ?? base?.theme;
   return {
     fontFamily: normalizeTerminalFontFamily(fontInput),
+    fontSize: normalizeTerminalFontSize(partial?.fontSize ?? base?.fontSize),
     theme: normalizeTerminalTheme(themeInput),
   };
 }

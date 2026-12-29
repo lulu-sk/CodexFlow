@@ -139,6 +139,8 @@ export type AppSettings = Partial<TraySettings> & {
   codexErrorHandling?: CodexErrorHandlingSettings;
   /** 终端字体栈 */
   terminalFontFamily?: string;
+  /** 终端字号，单位为像素。 */
+  terminalFontSize?: number;
   /** 实验性功能开关（全局共享，不随 profile 隔离） */
   experimental?: {
     /** 是否启用多实例（Profile）（实验性） */

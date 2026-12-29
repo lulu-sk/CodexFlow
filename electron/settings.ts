@@ -22,6 +22,7 @@ import {
   normalizeTerminalCapabilitySettings,
   type TerminalCapabilitySettings,
 } from './terminalCapabilities';
+import { normalizeTerminalFontSize } from './terminalFont';
 
 export type NotificationSettings = {
   /** 任务完成时是否在任务栏显示徽标计数 */
@@ -183,6 +184,8 @@ export type AppSettings = Partial<TraySettings> & {
   codexErrorHandling?: CodexErrorHandlingSettings;
   /** 终端字体栈（CSS font-family 字符串） */
   terminalFontFamily?: string;
+  /** 终端字号，单位为像素。 */
+  terminalFontSize?: number;
   /** Claude Code 本地会话读取策略（仅影响索引/预览，不影响 CLI 本身）。 */
   claudeCode?: ClaudeCodeSettings;
   /** 已确认的启动选项标识；选项影响范围扩大时使用新的标识。 */
@@ -627,6 +630,7 @@ function mergeWithDefaults(raw: Partial<AppSettings>): AppSettings {
   merged.distro = normalizeDistro(merged.distro);
   merged.theme = normalizeTheme((raw as any)?.theme ?? merged.theme);
   merged.terminalTheme = normalizeTerminalTheme((raw as any)?.terminalTheme ?? merged.terminalTheme);
+  merged.terminalFontSize = normalizeTerminalFontSize(raw.terminalFontSize);
   merged.terminalCapabilities = normalizeTerminalCapabilitySettings((raw as any)?.terminalCapabilities);
   merged.defaultYoloForNewEngines = resolveDefaultYoloForNewEngines(raw);
   // 合并旧权限时，任一项要求确认就保留确认。早期版本的初始化设置共用读写开关。

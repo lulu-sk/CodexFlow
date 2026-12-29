@@ -42,6 +42,23 @@ it("录屏旧偏好随设置迁移，后续面板写入不受旧文件影响", (
   }
 });
 
+it("旧设置保留 13 像素字号，保存后按整数读取并限制范围", () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "terminal-font-"));
+  const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
+  try {
+    expect(getSettings().terminalFontSize).toBe(13);
+    updateSettings({ terminalFontSize: 17.6 });
+    updateSettings({ terminalTheme: "dracula" });
+    expect(getSettings().terminalFontSize).toBe(18);
+    expect(updateSettings({ terminalFontSize: 1 }).terminalFontSize).toBe(6);
+    expect(updateSettings({ terminalFontSize: 101 }).terminalFontSize).toBe(100);
+    expect(updateSettings({ terminalFontSize: NaN }).terminalFontSize).toBe(13);
+  } finally {
+    getPath.mockRestore();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 it("保存发送快捷键，旧设置或无效值沿用 Ctrl+Enter", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "codexflow-message-shortcut-"));
   const getPath = vi.spyOn(app, "getPath").mockReturnValue(dir);
