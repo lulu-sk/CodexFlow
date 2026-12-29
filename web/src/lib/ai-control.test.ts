@@ -30,6 +30,14 @@ it("找不到指定工作区或模型时整批拒绝，按模型目录选用真�
     async () => [{ id: "demo", name: "Demo", efforts: ["high"], variants: { high: "demo-high" } }])).toEqual({ id: "demo-high", effort: "high" });
 });
 
+it("Claude 新会话能按目录指定长上下文模型，也能继承已有选择", async () => {
+  const id = "opus[1m]";
+  const choice = await controlModel({ model: id }, "claude", undefined, async () => [{ id, name: "Opus (1M context)", efforts: [] }]);
+  expect(choice).toMatchObject({ id });
+  expect(await controlModel({}, "claude", choice, load)).toEqual(choice);
+  expect(await controlModel({}, "codex", choice, load)).toBeUndefined();
+});
+
 it("不在普通消息和原生命令上附加提示", () => {
   expect(needsControlHint("gemini", "新开 3 个工作区")).toBe(true);
   expect(needsControlHint("gemini", "源码工作区的备注改成验收")).toBe(true);

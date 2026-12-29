@@ -132,7 +132,7 @@ export function resolveControlTab(tabs: ReturnType<typeof controlTabs>, action: 
 /** 按目标目录校验显式选择。未指定模型时，同引擎优先继承会话已知的选择。 */
 export async function controlModel(item: AgentPlan, provider: BuiltInAgentProviderId, inherited: ModelChoice | undefined,
   load: () => Promise<AgentModel[]>): Promise<ModelChoice | undefined> {
-  const previous = parseModelChoice(inherited);
+  const previous = parseModelChoice(inherited, provider);
   if (!item.model && !item.effort) return previous;
   const models = await load();
   const model = item.model ? models.find(m => m.id === item.model)
@@ -140,7 +140,7 @@ export async function controlModel(item: AgentPlan, provider: BuiltInAgentProvid
   if (!model || (item.effort && (!model.efforts.includes(item.effort) || provider === "gemini"
     || (provider === "antigravity" && !model.variants?.[item.effort]))))
     throw new Error("Unsupported model or effort. Check models " + provider);
-  const choice = parseModelChoice(chooseModel(model, item.effort ?? (model.id === previous?.id ? previous.effort : undefined)));
+  const choice = parseModelChoice(chooseModel(model, item.effort ?? (model.id === previous?.id ? previous.effort : undefined)), provider);
   if (!choice) throw new Error("Invalid model ID");
   return choice;
 }

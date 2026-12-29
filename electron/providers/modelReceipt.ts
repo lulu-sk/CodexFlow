@@ -11,6 +11,7 @@ export type ModelReceipt = {
   effort?: string;
   speed?: string;
   followsDefault?: boolean;
+  longContext?: boolean;
   resumedModel?: string;
 };
 export type ModelReceiptReader = () => Promise<ModelReceipt | undefined>;

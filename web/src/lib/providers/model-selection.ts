@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { EFFORT_ORDER, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
+import { CLAUDE_LONG_CONTEXT, EFFORT_ORDER, isModelIdForProvider, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
 import type { BuiltInAgentProviderId } from "./ids";
 import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
@@ -18,25 +18,27 @@ export function modelPreferenceKey(projectId: string, provider: string, terminal
 }
 
 /** 项目书签和工作区草稿都只接受安全的模型编号和档位。 */
-export function parseModelChoice(value: unknown): ModelChoice | undefined {
+export function parseModelChoice(value: unknown, provider: string): ModelChoice | undefined {
   if (!value || typeof value !== "object" || !("id" in value)) return;
   const effort = "effort" in value ? value.effort : undefined;
-  if (typeof value.id === "string" && validId.test(value.id)
+  if (isModelIdForProvider(provider, value.id)
     && (effort === undefined || (typeof effort === "string" && /^[a-z]{1,20}$/.test(effort))))
     return { id: value.id, effort };
 }
 
 /** 旧版本或损坏的本地选项不能破坏终端启动。 */
-export function readModelChoice(key: string): ModelChoice | undefined {
+export function readModelChoice(key: string, provider: string): ModelChoice | undefined {
   try {
-    return parseModelChoice(JSON.parse(localStorage.getItem(key) || "null"));
+    return parseModelChoice(JSON.parse(localStorage.getItem(key) || "null"), provider);
   } catch {}
 }
 
 /** 新会话用进程参数，既不修改全局配置也不向历史恢复命令追加选项。 */
 export function modelLaunchCommand(provider: string, command: string, choice?: ModelChoice): string {
-  if (!choice || !canChooseModel(provider, command) || !validId.test(choice.id)) return command;
-  let result = command + " --model " + choice.id;
+  if (!choice || !canChooseModel(provider, command) || !isModelIdForProvider(provider, choice.id)) return command;
+  // 防止 WSL 等终端将方括号展开成当前目录里的文件名。
+  const id = choice.id.endsWith("[1m]") ? '"' + choice.id + '"' : choice.id;
+  let result = command + " --model " + id;
   if (choice.effort && /^[a-z]{1,20}$/.test(choice.effort) && provider !== "gemini" && provider !== "antigravity")
     result += (provider === "codex" ? " -c model_reasoning_effort=" : " --effort ") + choice.effort;
   return result;
@@ -58,7 +60,7 @@ export function canRestoreModel(provider: BuiltInAgentProviderId, model: AgentMo
 /** 每次只提交一条原生指令，避免第二条落入交互确认框。 */
 export function modelCommand(provider: BuiltInAgentProviderId, choice: ModelChoice, effortOnly: boolean): string {
   const { id, effort } = choice;
-  if (!validId.test(id) || (effort && !/^[a-z]{1,20}$/.test(effort))) return "";
+  if (!isModelIdForProvider(provider, id) || (effort && !/^[a-z]{1,20}$/.test(effort))) return "";
   if (provider === "gemini") return "/model set " + id;
   if (provider === "codex") return "/model" + (effortOnly && effort ? "" : " " + id) + (effort ? " --reasoning=" + effort : "");
   if (provider === "grok" && effort) return "/model " + id + " " + effort;
@@ -98,8 +100,25 @@ function agyChoice(models: AgentModel[], name: string, effort?: string) {
   if (matches.length === 1) return chooseModel(matches[0], effort);
 }
 
+/** 只在比对 Claude 的显示版本时忽略云平台前缀、发布日期和部署版本，实际切换保留原编号。 */
+function claudeDisplayVersion(id: string) {
+  return id.replace(/\[1m\]$/, "").replace(/^(?:[a-z0-9-]+\.)?anthropic[./](?=claude-)/i, "")
+    .replace(/(?:-\d{8})?(?:-v\d+(?::\d+)?)?$/, "");
+}
+
+/** 长上下文回执可能对应完整型号或别名。请求值只能在引擎已确认的候选中消歧。 */
+function claudeLongModel(models: AgentModel[], name: string, version?: string, preferred?: string) {
+  const full = version && /^\d+(?:\.\d+)?$/.test(version) ? `claude-${name}-${version.replace(".", "-")}` : name;
+  const target = claudeDisplayVersion(full);
+  const matches = models.filter(m => m.id.endsWith("[1m]") && (claudeDisplayVersion(m.id) === target
+    || (m.resolvedModel && claudeDisplayVersion(m.resolvedModel) === target) || (!m.resolvedModel && m.id === name + "[1m]")));
+  const exact = matches.find(m => m.id === full + "[1m]");
+  if (full === name && exact) return exact;
+  return matches.find(m => m.id === preferred) ?? exact ?? matches[0];
+}
+
 /** 用引擎状态栏和确认消息识别会话，不能用刚发出的命令证明切换成功。 */
-export function readModelStatus(provider: BuiltInAgentProviderId, screen: string, models: AgentModel[], previous?: ModelStatus, receipt?: ModelReceipt, resumed = false): ModelStatus | undefined {
+export function readModelStatus(provider: BuiltInAgentProviderId, screen: string, models: AgentModel[], previous?: ModelStatus, receipt?: ModelReceipt, resumed = false, requestedId?: string): ModelStatus | undefined {
   // 各引擎可能返回编号、显示名或带档位的变体，只接受本终端目录里能唯一匹配的结果。
   if (receipt?.provider) {
     if (provider !== receipt.provider) return;
@@ -125,8 +144,10 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
     const liveEffort = /\b([a-z]+)\s*·\s*\/effort\b/i.exec(tail)?.[1]?.toLowerCase();
     // 恢复时终端会重放旧命令。只用目录精确匹配最近回复，不能把它当成本次切换回执。
     if (receipt?.resumedModel) {
-      const matches = models.filter(m => m.resolvedModel === receipt.resumedModel || m.id === receipt.resumedModel);
-      const model = matches.find(m => m.id !== "default") ?? matches[0];
+      const matches = models.filter(m => m.resolvedModel === receipt.resumedModel || m.id === receipt.resumedModel || m.id === receipt.resumedModel + "[1m]");
+      const same = matches.filter(m => m.id.endsWith("[1m]") === !!receipt.longContext);
+      const candidates = same.length ? same : matches;
+      const model = candidates.find(m => m.id !== "default") ?? candidates[0];
       if (!model) return;
       return { ...chooseModel(model, liveEffort), inferred: true,
         displayName: model.id === "default" ? receipt.resumedModel : undefined };
@@ -139,8 +160,11 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
     const result = lines.reverse().find(line => /^\s*⎿\s*Set model to /i.test(line));
     const header = result ?? lines.find(line => /[█▀▛▜].+ · /.test(line));
     // 启动横幅有时只展示系列名，默认项的真实目标由当前引擎提供。
-    const title = receipt?.model ?? header?.replace(/^.*?(?:Set model to |[▀█]\s+)/i, "").split(/\s+/)[0];
+    const label = receipt?.model ?? header?.replace(/^.*?(?:Set model to |[▀█]\s+)/i, "");
+    const [title, version] = label?.replace(/^`/, "").replace(/\[1m\]/i, "").split(/\s+/, 2) ?? [];
     const name = title?.toLowerCase();
+    const longContext = receipt?.longContext || CLAUDE_LONG_CONTEXT.test(label ?? "");
+    const extended = longContext && name ? claudeLongModel(models, name, version, requestedId ?? previous?.id) : undefined;
     const alias = models.find(m => m.id === "default");
     const resolved = alias?.resolvedModel?.toLowerCase().replace(/^claude-/, "");
     const followsDefault = receipt?.followsDefault ?? (result ? /\(default\)/i.test(result) : previous?.id === "default");
@@ -148,7 +172,7 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
       && previous.displayName !== title && previous.displayName !== "Default (" + title + ")") return;
     const model = followsDefault ? alias
       : !title ? models.find(m => m.id === previous?.id)
-      : models.find(m => m.id !== "default" && (m.id === name || m.name.toLowerCase() === name))
+      : extended ?? models.find(m => m.id !== "default" && (m.id === name || m.name.toLowerCase() === name))
         ?? (name && (resolved === name || resolved?.startsWith(name + "-")) ? alias : undefined);
     if (!model) return;
     // 切换后模型名可能先于档位刷新，不能把上一个模型的确认消息当成新档位。

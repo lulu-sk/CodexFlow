@@ -10,6 +10,16 @@ describe("模型目录", () => {
     ] });
     expect(models.map(m => m.resolvedModel)).toEqual(["claude-sonnet-5-5", "claude-sonnet-5-5", undefined]);
   });
+  it("仅 Claude 目录允许单个 [1m] 后缀，按原样保留并区分同系列的普通模型", () => {
+    const models = ["default", "sonnet", "sonnet[1m]", "opus[1m]", "haiku", "[1m]", "opus[1m][1m]", "opus[other]",
+      "opus[1m]\nexit", "opus[1m] --help", "a".repeat(125) + "[1m]"].map(value => ({ value }));
+    expect(parseCatalog("claude", { models }).models.map(m => m.id)).toEqual(["default", "sonnet", "sonnet[1m]", "opus[1m]", "haiku"]);
+    for (const provider of ["codex", "grok", "gemini", "antigravity"] as const) {
+      const raw = provider === "gemini" ? models : provider === "antigravity" ? "default\tDefault\nsonnet[1m]\tSonnet\nsonnet\tSonnet\nhaiku\tHaiku"
+        : { models, availableModels: models };
+      expect(parseCatalog(provider, raw).models.map(m => m.id)).toEqual(["default", "sonnet", "haiku"]);
+    }
+  });
   it("速度只认当前模型的原生档位，不把 Ultra 推理或其他服务当成 Ultrafast", () => {
     const { models } = parseCatalog("codex", { data: [
       { model: "one", serviceTiers: [{ id: "priority" }], supportedReasoningEfforts: ["ultra"] },

@@ -32,8 +32,16 @@ export type ModelListResult = { ok: true; catalog: ModelCatalog } | { ok: false;
 
 // CLI 返回的标识还会用于终端输入，只接受单个安全参数。
 export const MODEL_ID = /^[a-zA-Z0-9][a-zA-Z0-9_.:/+-]{0,127}$/;
+// Claude 切换回执和启动横幅可能显示型号原文，也可能显示易读的上下文长度。
+export const CLAUDE_LONG_CONTEXT = /\[1m\]|\(1M context\)/i;
 // 终端状态栏也按这份档位区分型号名和强度，引擎新增档位时在这里补上。
 export const EFFORT_ORDER = ["none", "off", "minimal", "low", "medium", "high", "xhigh", "persistent", "max", "ultra"];
+
+/** 只有 Claude 允许单个长上下文后缀，完整编号仍须满足长度限制。 */
+export function isModelIdForProvider(provider: string, id: unknown): id is string {
+  if (typeof id !== "string" || id.length > 128) return false;
+  return MODEL_ID.test(provider === "claude" && id.endsWith("[1m]") ? id.slice(0, -4) : id);
+}
 
 /** Claude 的同一型号在目录与会话里可能带有不同的上下文长度后缀。 */
 export function claudeModelId(value: unknown): string | undefined {
@@ -99,7 +107,7 @@ export function parseCatalog(provider: BuiltInAgentProviderId, raw: any, bundled
     if (Array.isArray(rows)) for (const row of rows) {
       if (!row || row.hidden || (bundled && row.visibility !== "list")) continue;
       const id = row.modelId ?? row.model ?? row.value ?? row.slug ?? row.id;
-      if (typeof id !== "string" || !MODEL_ID.test(id)) continue;
+      if (!isModelIdForProvider(provider, id)) continue;
       const name = String(row.displayName || row.display_name || row.name || id).slice(0, 100);
       const meta = row._meta ?? row.meta;
       const efforts = levels(row.supportedReasoningEfforts ?? row.supportedEffortLevels ?? meta?.reasoningEfforts ?? row.supported_reasoning_levels);

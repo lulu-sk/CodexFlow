@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { isSessionCommand } from "./input-actions";
 import { createClaudeFoldCheck, isClaudeLargePaste, stripEcho } from "../send-echo";
-import { codexSpeedId, type AgentModel } from "../../../../electron/providers/modelCatalog";
+import { codexSpeedId, isModelIdForProvider, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { BuiltInAgentProviderId } from "./ids";
 import { modelPromptReady, readCodexStatus, type ModelChoice } from "./model-selection";
 
@@ -262,7 +262,8 @@ export async function sendNativeModelCommand(
   const session = isSessionCommand(provider, command);
   if (command === "/plan" && !toggleFrom) return false;
   const speed = provider === "codex" && command.startsWith("/model --speed=") && codexSpeedId(command.slice("/model --speed=".length));
-  if (!session && !speed && !/^\/(?:model|effort)(?: [a-zA-Z0-9_.:/+-]+){0,2}(?: --reasoning=[a-z]+)?$/.test(command)) return false;
+  const claudeModel = provider === "claude" && command.startsWith("/model ") && isModelIdForProvider(provider, command.slice("/model ".length));
+  if (!session && !speed && !claudeModel && !/^\/(?:model|effort)(?: [a-zA-Z0-9_.:/+-]+){0,2}(?: --reasoning=[a-z]+)?$/.test(command)) return false;
   // undefined 表示正在解析输出，null 表示已离开可操作的会话。
   /** 目录可能先于引擎启动。只等空白光标下的首屏，出现输入行或确认页后立即按正常规则核验。 */
   function waitingForPrompt(screen: Screen | null | undefined) {

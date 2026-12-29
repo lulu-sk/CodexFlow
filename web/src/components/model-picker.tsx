@@ -89,7 +89,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   const [current, setCurrent] = useState<ModelStatus | undefined>(restored?.current ?? initial);
   const [previous, setPrevious] = useState(restored?.previous);
   const [waitingForStatus, setWaitingForStatus] = useState(!current && providerId !== "antigravity" && providerId !== "gemini");
-  const [saved, setSaved] = useState(() => readModelChoice(key));
+  const [saved, setSaved] = useState(() => readModelChoice(key, providerId));
   const [list, showList] = useState(false);
   const [loading, setLoading] = useState(false);
   const [message, setMessage] = useState("");
@@ -111,7 +111,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
   }
   /** 切换后优先使用会话回执，恢复时忽略重放的旧命令。 */
   function readStatus(models: AgentModel[], before?: ModelStatus, receipt?: ModelReceipt) {
-    return readModelStatus(providerId, receipt?.provider || receipt?.effort ? "" : latestScreen.current(), models, before, receipt, resumedClaude);
+    return readModelStatus(providerId, receipt?.provider || receipt?.effort ? "" : latestScreen.current(), models, before, receipt, resumedClaude, pending?.id);
   }
   // 已发出的命令和之后的改选可以同时存在，切走时分别保留。
   useLayoutEffect(() => {
@@ -243,7 +243,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
       if (status) setCurrent(status);
       setCatalog(next);
       showList(refresh || (!catalog && providerId === "antigravity" && !!panel.current?.matches(":popover-open")));
-      setSaved(readModelChoice(key));
+      setSaved(readModelChoice(key, providerId));
     } catch {
       if (valid()) setMessage(t("modelPicker.unavailable"));
     } finally {
@@ -272,7 +272,7 @@ export function ModelPicker({ providerId, projectId, terminal, distro, ptyId, in
     else if (current && status?.speed && sameChoice(status, current) && status.speed !== current.speed)
       setCurrent({ ...current, speed: status.speed });
     showList(false);
-    setSaved(readModelChoice(key));
+    setSaved(readModelChoice(key, providerId));
     setMessage("");
     if (Date.now() - loadedAt.current >= 300_000) void load();
   }

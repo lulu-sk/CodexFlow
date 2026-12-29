@@ -959,6 +959,14 @@ describe("应用内联动", () => {
     }
   });
 
+  it("仅向显式指定或继承的 Claude 传递长上下文模型", () => {
+    const model = "sonnet[1m]";
+    expect(parseControl(["session", "claude", JSON.stringify({ model })], "codex")).toMatchObject({ agent: { model } });
+    expect(parseControl(["workspace", JSON.stringify({ model })], "claude")).toMatchObject({ items: [{ model }] });
+    expect(() => parseControl(["session", "codex", JSON.stringify({ model })], "claude")).toThrow("Invalid model");
+    expect(() => parseControl(["session", '{"model":"opus[1m]&echo"}'], "claude")).toThrow("Invalid model");
+  });
+
   it("只解析白名单操作和字段，拒绝歧义与越权选项", () => {
     for (const args of [["rename", '{"tabId":"a","name":" "}'], ["close", '{"index":1}'], ["editTab"], ["latest", '{"tabId":"a","text":"no"}'],
       ["watch", '{"tabId":"b","continuous":"yes"}'], ["session", '{"continuous":true}'], ["build", '{"command":"build","save":1}'],

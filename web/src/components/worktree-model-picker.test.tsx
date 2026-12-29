@@ -9,6 +9,31 @@ import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from 
 
 vi.mock("react-i18next", () => ({ useTranslation: () => ({ t: (key: string) => key }) }));
 
+it("Claude 工作区同时恢复项目书签和各实例草稿中的长上下文选择", async () => {
+  const key = modelPreferenceKey("demo", "claude", "wsl");
+  const home = { id: "opus[1m]" };
+  const second = { id: "sonnet[1m]" };
+  const models = [home, second].map(({ id }) => ({ id, name: id, efforts: [] }));
+  const listModels = vi.fn().mockResolvedValue({ ok: true, catalog: { models } });
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  vi.stubGlobal("host", { providers: { listModels } });
+  const plan: WorktreeModelPlan = new Map();
+  const root = createRoot(document.createElement("div"));
+  try {
+    localStorage.setItem(key, JSON.stringify(home));
+    localStorage.setItem("worktree." + key, JSON.stringify([null, second]));
+    await act(async () => root.render(<WorktreeModelPicker name="Claude" projectId="demo" providerId="claude" terminal="wsl"
+      appearance={DEFAULT_EFFORT_APPEARANCE} count={2} plan={plan}/>));
+    expect(plan.get("claude")).toEqual([home, second]);
+    expect(readModelChoice(key, "claude")).toEqual(home);
+  } finally {
+    await act(async () => root.unmount());
+    localStorage.removeItem(key);
+    localStorage.removeItem("worktree." + key);
+    vi.unstubAllGlobals();
+  }
+});
+
 it("逐个调档、统一覆盖和恢复书签，复用后新建的实例保留原队列的模型", async () => {
   const key = modelPreferenceKey("demo", "codex", "pwsh");
   const home = { id: "gpt-5", effort: "high" };
@@ -47,7 +72,7 @@ it("逐个调档、统一覆盖和恢复书签，复用后新建的实例保留�
     const second = { id: "gpt-6", effort: "high" };
     expect(plan.get("codex")).toEqual([home, second]);
     expect(parent.querySelector("[popovertarget]")?.textContent).toBe("modelPicker.mixed");
-    expect(readModelChoice(key)).toEqual(home);
+    expect(readModelChoice(key, "codex")).toEqual(home);
     const queue = worktreeModelQueue(["codex", "codex", "claude"], plan);
     await render("wsl");
     expect(plan.get("codex")).toEqual([undefined, undefined]);
@@ -62,7 +87,7 @@ it("逐个调档、统一覆盖和恢复书签，复用后新建的实例保留�
     expect(plan.get("codex")).toEqual([home, home]);
     await click("6");
     await act(async () => parent.querySelector<HTMLInputElement>('input[type="checkbox"]')!.click());
-    expect(readModelChoice(key)).toEqual(both);
+    expect(readModelChoice(key, "codex")).toEqual(both);
     expect(toggle).not.toHaveBeenCalled();
     listModels.mockRejectedValueOnce(new Error("offline"));
     await render("wsl");

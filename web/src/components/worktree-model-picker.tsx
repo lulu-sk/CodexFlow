@@ -25,10 +25,10 @@ export function worktreeModelQueue(providers: Provider[], plan: WorktreeModelPla
 }
 
 /** 单项表示统一设置，多项按实例编号保存；空位始终跟随项目书签。 */
-function readOverrides(key: string): (ModelChoice | undefined)[] {
+function readOverrides(key: string, provider: Provider): (ModelChoice | undefined)[] {
   try {
     const values = JSON.parse(localStorage.getItem(key) || "[]");
-    if (Array.isArray(values)) return values.slice(0, 8).map(parseModelChoice);
+    if (Array.isArray(values)) return values.slice(0, 8).map(value => parseModelChoice(value, provider));
   } catch {}
   return [];
 }
@@ -41,8 +41,8 @@ export function WorktreeModelPicker({ providerId, projectId, terminal, distro, c
   const panelId = useId();
   const panel = useRef<HTMLDivElement>(null);
   const [catalog, setCatalog] = useState<ModelCatalog>();
-  const [saved, setSaved] = useState(() => readModelChoice(key));
-  const [overrides, setOverrides] = useState(() => readOverrides(draftKey));
+  const [saved, setSaved] = useState(() => readModelChoice(key, providerId));
+  const [overrides, setOverrides] = useState(() => readOverrides(draftKey, providerId));
   const [slot, setSlot] = useState(0);
   const [preview, setPreview] = useState<string>();
   const [error, setError] = useState<"unsupported" | "unavailable" | "login">();
@@ -125,7 +125,7 @@ export function WorktreeModelPicker({ providerId, projectId, terminal, distro, c
     popup.style.top = above ? "auto" : rect.bottom + 14 + "px";
     popup.style.bottom = above ? window.innerHeight - rect.top + 7 + "px" : "auto";
     popup.style.maxHeight = Math.max(80, (above ? rect.top : below) - 22) + "px";
-    setSaved(readModelChoice(key));
+    setSaved(readModelChoice(key, providerId));
     setSlot(0);
     setPreview(undefined);
   }

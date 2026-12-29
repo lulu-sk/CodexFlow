@@ -2,7 +2,7 @@
 import { randomUUID } from "node:crypto";
 import os from "node:os";
 import path from "node:path";
-import { claudeModelId } from "../providers/modelCatalog";
+import { CLAUDE_LONG_CONTEXT, claudeModelId, isModelIdForProvider } from "../providers/modelCatalog";
 import { execInWslAsync } from "../wsl";
 import { readModelTail, type ModelReceipt, type ModelReceiptReader } from "../providers/modelReceipt";
 
@@ -18,7 +18,7 @@ export function parseClaudeReceipt(tail: string, sessionId: string, resumedAt?: 
     // 继续对话时，旧的 /model 输出不代表恢复值。只把主会话最后的回复型号用作初始线索。
     if (resumedAt && entry.type === "assistant" && entry.message?.role === "assistant") {
       const model = claudeModelId(entry.message.model);
-      if (model) return { at: 0, resumedModel: model };
+      if (model) return { at: 0, resumedModel: model, longContext: entry.message.model.endsWith("[1m]") };
       continue;
     }
     if (entry.type !== "user" || entry.message?.role !== "user") continue;
@@ -35,8 +35,13 @@ export function parseClaudeReceipt(tail: string, sessionId: string, resumedAt?: 
     if (!Number.isFinite(at) || (resumedAt && at < resumedAt) || typeof text !== "string") continue;
     const effort = /^<local-command-stdout>Set effort level to ([a-z]{1,20})\b/.exec(text);
     if (effort) return { at, effort: effort[1] };
-    const model = /^<local-command-stdout>Set model to `?([A-Za-z0-9_.-]{1,80})\b/.exec(text);
-    if (model) return { at, model: model[1], followsDefault: text.includes("(default)") };
+    // 同一系列可同时列出多个版本，只保留型号和紧随其后的版本号。
+    const model = /^<local-command-stdout>Set model to `?([A-Za-z0-9_.:/+-]{1,128}\b(?: \d+(?:\.\d+)?\b)?)/.exec(text);
+    if (model) {
+      const receipt: ModelReceipt = { at, model: model[1], followsDefault: text.includes("(default)") };
+      if (!receipt.followsDefault && CLAUDE_LONG_CONTEXT.test(text)) receipt.longContext = true;
+      return receipt;
+    }
   }
 }
 
@@ -46,7 +51,10 @@ export function createClaudeModelSession(command: string, cwd: string | undefine
   if (resumeId !== undefined) {
     if (typeof resumeId !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(resumeId)
       || /(?:^|\s)['"]?--resume['"]?\s+['"]?([a-f0-9-]+)['"]?(?=[\s;]|$)/i.exec(command)?.[1] !== resumeId) return;
-  } else if (!/^claude(?: --dangerously-skip-permissions)?(?: --model [\w.:/+\-]+)?(?: --effort [a-z]+)?$/.test(command)) return;
+  } else {
+    const launch = /^claude(?: --dangerously-skip-permissions)?(?: --model (?:[\w.:/+\-]+|"(\S+\[1m\])"))?(?: --effort [a-z]+)?$/.exec(command);
+    if (!launch || (launch[1] && !isModelIdForProvider("claude", launch[1]))) return;
+  }
   const id = resumeId ?? randomUUID();
   const resumedAt = resumeId ? Date.now() : undefined;
   // 只在首次恢复时扩大窗口，容纳较长的最后一条回复。切换只查末尾的短回执。
