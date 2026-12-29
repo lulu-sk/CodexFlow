@@ -127,13 +127,17 @@ async function waitForFrame(context: DraftContext, token: string, op: "write" | 
 /** 只认当前命令面板内唯一、完整的编辑命令。搜索框和选项分开核对。 */
 function grokPanelReady(lines: string[], filtered: boolean) {
   const title = lines.findIndex(line => /[┌╭]─+ Commands ─/.test(line));
-  const end = lines.findIndex((line, index) => index > title && /Enter select\s*\|\s*Esc close/i.test(line));
+  const end = lines.findIndex((line, index) => index > title && (/Enter select\s*\|\s*Esc close/i.test(line)
+    || /Enter select\s*│\s*$/.test(line) && /^\s*│\s*Esc close\s*│/.test(lines[index + 1] ?? "")));
   if (title < 0 || end < 0) return false;
   const menu = lines.slice(title + 1, end);
   if (!filtered) return menu.some(line => /│\s*search:\s*│/i.test(line));
   const commands = menu.filter(line => line.includes("♦"));
-  return menu.some(line => /│\s*search:\s*external editor\s*│/i.test(line)) && commands.length === 1
-    && /│\s*♦\s+Edit Prompt in External Editor\s+\/edit-prompt\s*│/.test(commands[0]);
+  if (commands.length !== 1 || !menu.some(line => /│\s*search:\s*external editor\s*│/i.test(line))) return false;
+  // 窄屏会省略标题尾部，命令名仍须完整，省略号前的文字必须逐字匹配。
+  const label = /│\s*♦\s+(Edit Prompt in [^│]+?)\s+\/edit-prompt\s*│/.exec(commands[0])?.[1];
+  const full = "Edit Prompt in External Editor";
+  return label === full || !!label && label.endsWith("…") && full.startsWith(label.slice(0, -1));
 }
 
 /** 每步必须看到按键后的真实回显和已解析的面板，超时不再输入。 */
