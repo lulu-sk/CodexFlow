@@ -488,7 +488,7 @@ export interface PtyAPI {
   codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean; maxPromptPoints?: number }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
-  write(id: string, data: string): void;
+  write(id: string, data: string, user?: boolean): void;
   /** 准备 Windows 终端原生整段粘贴。 */
   draft?: import("../../../electron/promptEditor").DraftTransport;
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;

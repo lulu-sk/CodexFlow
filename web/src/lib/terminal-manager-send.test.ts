@@ -139,8 +139,12 @@ describe("TerminalManager（长文本发送策略）", () => {
     expect(host.write).not.toHaveBeenCalled();
     expect(options.onSubmitted).not.toHaveBeenCalled();
     lines.push("──────", "❯", "──────", "? for shortcuts");
+    const interrupt = vi.fn();
+    const stop = tm.watchTerminalInput("tab", interrupt);
     expect(await tm.sendTextAndEnter("tab", "继续", options)).toBe(true);
     expect(adapter.paste).toHaveBeenCalledOnce();
+    expect(interrupt).not.toHaveBeenCalled();
+    stop?.();
     expect(options.onSubmitted).toHaveBeenCalledOnce();
     tm.disposeAll(false);
   });
@@ -878,7 +882,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     expect(await sending).toMatchObject({ message: "terminal-changed", unsent: true });
     expect(written()).toEqual(["\x07", "\x1b[0n", ...(rest ? [rest] : [])]);
     input("\x03");
-    expect(host.write).toHaveBeenLastCalledWith("tty", "\x03");
+    expect(host.write).toHaveBeenLastCalledWith("tty", "\x03", true);
     expect(adapter.paste).not.toHaveBeenCalled();
     finish();
   });

@@ -367,8 +367,12 @@ describe('PTYManager', () => {
     try {
       output("\x1b]7501;state=idle:app=codex:id=child\x07\x1b]7501;state=idle:app=claude-code\x07");
       expect(manager.getCodexState(id)).toBeUndefined();
+      output("\x1b]7501;state=blocked:app=codex:kind=permission:id=startup/trust\x07");
+      expect(manager.getCodexState(id)).toBe("trust");
+      output("\x1b]7501;state=clear:id=startup/trust\x07");
+      expect(manager.getCodexState(id)).toBe("clear");
       for (const char of "\x1b]7501;app=codex:state=idle\x1b") output(char);
-      expect(manager.getCodexState(id)).toBeUndefined();
+      expect(manager.getCodexState(id)).toBe("clear");
       output("\\");
       output("x".repeat(1_300_000));
       expect(manager.snapshotForAttach(id).includes("7501")).toBe(false);

@@ -89,7 +89,7 @@ export function MessageDialogHost() {
         <div className="mt-5 flex flex-wrap justify-end gap-2">
           <Button ref={cancel} data-cf-dialog-cancel="true" variant={confirmLabel ? "outline" : "default"}
             className="h-9 min-w-20" onClick={() => messageDialogs.finish(request, false)}>
-            {confirmLabel ? t("cancel") : t("close")}
+            {confirmLabel ? request.cancelLabel ?? t("cancel") : t("close")}
           </Button>
           {request.alternative && <Button variant="outline" className="h-9 min-w-20" disabled={request.alternative.disabled || remaining > 0}
             onClick={() => { request.alternative?.choose(); messageDialogs.finish(request, true, checked); }}>{request.alternative.label}</Button>}

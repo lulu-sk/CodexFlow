@@ -99,6 +99,10 @@ class PtyBacklogBuffer {
     if (!data.includes("\x1b")) return;
     for (const match of data.matchAll(/\x1b\]7501;([^\x07\x1b]{1,8192})(?:\x07|\x1b\\)/g)) {
       const status = parseTerminalProgramStatus(match[1]);
+      // 目录信任带专用编号，只用于启动检查，不能当成主轮次的工具审批。
+      if (status?.id === "startup/trust" && status.app === "codex" && status.state === "blocked" && status.kind === "permission")
+        this.codexState = "trust";
+      if (status?.id === "startup/trust" && status.state === "clear" && this.codexState === "trust") this.codexState = "clear";
       if (!status || status.id) continue;
       if (status.state === "clear" || status.app === "codex") this.codexState = status.state;
     }

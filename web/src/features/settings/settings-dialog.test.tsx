@@ -464,6 +464,11 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("continuous")).toBe(true);
     expect(checked("crossMessage")).toBe(false);
     expect(checked("approve")).toBe(false);
+    expect(checked("trustProject")).toBe(false);
+    await click("controlPermissions.items.trustProject");
+    expect(checked("trustProject")).toBe(true);
+    expect(checked("approve")).toBe(false);
+    expect(checked("addProject")).toBe(false);
     expect(checked("remove")).toBe(false);
     expect(checked("forceRemove")).toBe(false);
     await click("controlPermissions.items.remove");
@@ -486,6 +491,7 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
     expect(checked("crossMessage")).toBe(true);
     expect(checked("answer")).toBe(true);
     expect(checked("approve")).toBe(true);
+    expect(checked("trustProject")).toBe(false);
     expect(checked("read")).toBe(true);
     expect(checked("readSettings")).toBe(true);
     expect(checked("create")).toBe(true);

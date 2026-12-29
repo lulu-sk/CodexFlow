@@ -4,6 +4,8 @@ type Notice = { title?: string; message?: string };
 type Confirmation = Notice & {
   title: string;
   confirmLabel: string;
+  cancelLabel?: string;
+  signal?: AbortSignal;
   confirmDelaySeconds?: number;
   alternative?: { label: string; disabled?: boolean; choose: () => void };
   details?: { label: string; text: string; expanded?: boolean; hidePreview?: boolean }[];
@@ -28,7 +30,25 @@ export function showNotice(notice: string | Notice) {
 
 /** 只有用户点了明确的操作按钮才允许继续。 */
 export function confirmAction(options: Confirmation): Promise<boolean> {
-  return new Promise((resolve) => enqueue({ ...options, resolve }));
+  return new Promise((resolve) => {
+    const { signal } = options;
+    if (signal?.aborted) return resolve(false);
+    const request: Request = { ...options, resolve: accepted => {
+      signal?.removeEventListener("abort", cancel);
+      resolve(accepted);
+    } };
+    /** 失效请求可能还在排队，不能顺带关闭前面的弹窗。 */
+    const cancel = () => {
+      const index = queue.indexOf(request);
+      if (index === 0) messageDialogs.finish(request, false);
+      else if (index > 0) {
+        queue.splice(index, 1);
+        resolve(false);
+      }
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
+    enqueue(request);
+  });
 }
 
 export const messageDialogs = {

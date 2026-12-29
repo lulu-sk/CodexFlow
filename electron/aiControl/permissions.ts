@@ -14,6 +14,7 @@ export const DEFAULT_CONTROL_AUTO_ALLOW = {
   answer: true,
   approve: true,
   addProject: false,
+  trustProject: false,
   command: false,
   manageSetup: false,
   admin: false,

@@ -431,8 +431,8 @@ contextBridge.exposeInMainWorld('host', {
     backlog: async (id: string, args?: { maxChars?: number }): Promise<{ ok: boolean; data?: string; error?: string }> => {
       try { return await ipcRenderer.invoke('pty:backlog', { id, maxChars: args?.maxChars }); } catch (e) { return { ok: false, error: String(e) } as any; }
     },
-    write: (id: string, data: string) => {
-      ipcRenderer.send('pty:write', { id, data });
+    write: (id: string, data: string, user?: boolean) => {
+      ipcRenderer.send('pty:write', { id, data, user });
     },
     /** 为指定终端准备原生粘贴，正文不会拆成控制台按键。 */
     beginNativePaste: (id: string, text: string) => ipcRenderer.invoke("pty:beginNativePaste", { id, text }),

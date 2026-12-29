@@ -149,7 +149,7 @@ export interface HostPtyAPI {
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
   onData: (id: string, handler: (data: string, snapshot?: boolean, codexState?: CodexProgramState) => void, includeBacklog?: boolean) => (() => void);
-  write: (id: string, data: string) => void;
+  write: (id: string, data: string, user?: boolean) => void;
   /** 通知主进程 xterm.js 已完成双向绑定，并同步当前终端主题色。 */
   ready?: (id: string, colors?: { foreground: string; background: string }) => void;
   resize: (id: string, cols: number, rows: number) => void;
@@ -609,10 +609,15 @@ export default class TerminalManager {
     return true;
   }
 
-  /** xterm 也把鼠标移动报告标为用户输入，自动命令无需为此中断。 */
+  /** xterm 也把应用自身的同步粘贴和鼠标移动报告为用户输入。 */
+  private isUserInput(ptyId: string | null | undefined, data: string): boolean {
+    return (!ptyId || !this.pasting.has(ptyId)) && !/^\x1b\[<35;\d+;\d+M$/.test(data);
+  }
+
+  /** 检测用户接手终端，及时停止自动命令。 */
   watchTerminalInput(tabId: string, interrupt: () => void): (() => void) | undefined {
-    return this.adapters[tabId]?.onData(data => {
-      if (!/^\x1b\[<35;\d+;\d+M$/.test(data)) interrupt();
+    return this.adapters[tabId]?.onData?.(data => {
+      if (this.isUserInput(this.getPtyId(tabId), data)) interrupt();
     }, true);
   }
 
@@ -2395,6 +2400,7 @@ export default class TerminalManager {
     this.inputUnsubByTab[tabId] = adapter.onData((data, user) => {
       const held = user ? this.heldInput.get(ptyId) : undefined;
       if (held) held.push(data);
+      else if (user && this.isUserInput(ptyId, data)) this.hostPty.write(ptyId, data, true);
       else this.hostPty.write(ptyId, data);
     });
     this.boundPtyByTab[tabId] = ptyId;
@@ -2525,9 +2531,7 @@ export default class TerminalManager {
     if (!ptyId || this.sending.has(ptyId)) return false;
     const adapter = this.adapters[tabId];
     const interruption = new AbortController();
-    const stop = adapter?.onData ? this.watchTerminalInput(tabId, () => {
-      if (!this.pasting.has(ptyId)) interruption.abort();
-    }) : undefined;
+    const stop = this.watchTerminalInput(tabId, () => interruption.abort());
     // 中途换绑、用户接手或标签归属变化后，禁止继续输入。
     const check = () => {
       if (interruption.signal.aborted || this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter || options?.valid?.() === false)

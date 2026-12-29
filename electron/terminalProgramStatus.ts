@@ -13,7 +13,7 @@ export type TerminalProgramStatus = {
 
 export const PROGRAM_STATUS_CAPABILITY_REPLY = "\x1b]7501;?:states=idle,working,done,blocked,error:kinds=permission,question,auth\x1b\\";
 
-export type CodexProgramState = TerminalProgramStatus["state"];
+export type CodexProgramState = TerminalProgramStatus["state"] | "trust";
 
 /** 主进程和页面共用 OSC 7501 校验，未知状态、重复字段和无效消息不能伪造完成。 */
 export function parseTerminalProgramStatus(payload: string, now = Date.now()): TerminalProgramStatus | null {
