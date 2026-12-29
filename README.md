@@ -53,6 +53,8 @@
 2. **AI That Works Together and Runs CodexFlow for You**
    AI sessions can ask each other questions, hand off work and continue when a reply comes back. You can also tell an AI to open sessions, create worktrees, rename tabs or check on other sessions. Try "Ask Codex to review this change, then fix what it finds."
 
+   You can also ask AI to find a past chat by title or keywords, read the last reply without reopening it, or resume the conversation in the background. CodexFlow asks for permission by default. Enable **Search message text** to include message content.
+
    Turn on **Allow AI to control CodexFlow** in Settings → Engines & rules, then open a new session. Risky actions such as deleting a worktree ask first by default.
 3. **Cross-Engine History Center**
    Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting), **in-page search highlighting**, and formula and diagram previews. You can also open files delivered by Codex. Select multiple sessions to favorite them, copy their paths or reference them together.
