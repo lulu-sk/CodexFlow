@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { inspectWorktreeRemovalPathAsync } from "../git/worktreeMetaResolve";
 import { claudeDecision, claudeInput, type Interaction } from "./interaction";
-import type { Answer, CompletionPlan, InputKind, SessionInfo, WorkspaceAgent } from "./protocol";
+import type { Answer, CompletionPlan, InputKind, SessionInfo, StartupCheck, WorkspaceAgent } from "./protocol";
 import { hasEvents, parseControl, type ControlAction, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type TurnSignal } from "./protocol";
 
 type Binding = {
@@ -22,12 +22,13 @@ type Binding = {
   queue?: (Delivery | QueuedSend)[];
   retry?: NodeJS.Timeout;
   sending?: boolean;
+  startup?: StartupCheck;
   last?: { key: string; result: ControlResult; until: number };
   removalReviews?: Map<string, string>;
   removal?: { target: string; turn?: number; path: string; result: ControlResult; until: number };
 };
 type Pending = ControlOffer & { request: ControlRequest; origin?: string; owner?: number; attached?: Set<number>; timer: NodeJS.Timeout; finish: (result: ControlResult) => void };
-type Watch = CompletionPlan & { source: Binding; target: Binding; tabId: string; label: string };
+type Watch = CompletionPlan & { source: Binding; target: Binding; tabId: string; label: string; reserved?: number };
 type QueuedSend = { op: "queuedSend"; source: Binding; action: Extract<ControlAction, { op: "send" }>; result: ControlResult; requested: number };
 
 /** 普通回车由引擎处理。新订阅必须等下一轮，才不会把旧任务的结果当成新答复。 */
@@ -108,8 +109,9 @@ export class ControlBridge {
         session.hinted = true;
         if (provider === "claude" && claudeHook) session.support = "claude-hook";
       },
-      bind: (ptyId: string) => {
+      bind: (ptyId: string, directory?: string) => {
         session.ptyId = ptyId;
+        if (child && directory !== undefined) session.startup = { directory };
         if (!server || server !== this.server || !this.live(ptyId)) return;
         this.sessions.set(secret, session);
         this.linksChanged?.(this.linkedPtyIds());
@@ -170,10 +172,11 @@ export class ControlBridge {
         session.removal = undefined;
       }
       const ptyId = session.ptyId;
-      if ([...this.pending.values()].some(p => p.ptyId === ptyId || p.origin === ptyId)) return { ok: false, error: "Request in progress" };
+      if ([...this.pending.values()].some(p => p.ptyId === ptyId || p.origin === ptyId && !(p.request.action.op === "deliver" && p.request.action.startup)))
+        return { ok: false, error: "Request in progress" };
       const requested = Date.now();
       const approved = action.op === "send" && !hasEvents(action) || action.op === "latest"
-        ? [...this.watches].filter(row => row.source === session && row.continuous && (action.op === "latest" ? row.onComplete === "reply" : hasEvents(row, "reply"))) : [];
+        ? [...this.watches].filter(row => !row.reserved && row.source === session && row.continuous && (action.op === "latest" ? row.onComplete === "reply" : hasEvents(row, "reply"))) : [];
       const reviewedRemoval = action.op === "delete" && action.force && session.removalReviews?.get(action.target);
       let result = await this.dispatch(ptyId, { action, child: session.child, approvedTabs: approved.map(row => row.tabId),
         ...(reviewedRemoval && { reviewedRemoval }) });
@@ -229,7 +232,7 @@ export class ControlBridge {
           result = receipt;
         }
       }
-      if (result.ok && (action.op === "send" || action.op === "watch" || action.op === "session" && result.recipient))
+      if (result.ok && (action.op === "send" || action.op === "watch" || action.op === "session" && (result.recipient || action.agent.task)))
         result = await this.route(session, action, result, requested);
       if (mutation && (result.ok || result.state === "unknown" || "sessions" in result || "reused" in result))
         session.last = { key, result, until: Date.now() + 60000 };
@@ -264,6 +267,12 @@ export class ControlBridge {
     if (this.live(ptyId)) for (const item of this.sessions.values()) if (item.ptyId === ptyId) return item;
   }
 
+  /** 从创建终端起记录人工接手，即使首条任务稍后才到、窗口已换也不代按。 */
+  userInput(ptyId: string) {
+    const session = this.binding(ptyId);
+    if (session?.startup) session.startup.manual = true;
+  }
+
   /** 按实际启动方式返回能力和轮次，拖出窗口时无需复制对话文本。 */
   sessionInfo(ptyId: string): SessionInfo | undefined {
     const session = this.binding(ptyId);
@@ -284,7 +293,8 @@ export class ControlBridge {
     const plan = action.items[agent.index];
     if (plan.provider && plan.provider !== target.provider) return { ok: false, error: "Unexpected agent" };
     (row.attached ??= new Set()).add(agent.index);
-    return this.route(source, { op: "session", agent: plan, ...plan }, { ok: true, ...agent }, Date.now());
+    return this.route(source, { op: "session", agent: plan, ...plan },
+      { ok: true, ...agent, batch: id, total: action.items.filter(item => item.task).length }, Date.now());
   }
 
   /** 只检查会唤醒其他引擎的边，阻止多方回传形成闭环。 */
@@ -302,13 +312,19 @@ export class ControlBridge {
     const { recipient, tabId, label } = result;
     const target = typeof recipient === "string" && this.binding(recipient);
     if (!target || source === target || this.binding(source.ptyId) !== source || typeof tabId !== "string" || typeof label !== "string")
-      return { ok: false, error: "Expected a different live CodexFlow agent with control enabled" };
+      return { ok: false, tabId, error: "Expected a different live CodexFlow agent with control enabled" };
+    if (action.op === "session" && action.agent.task) {
+      if (!target.startup) return { ok: false, tabId, error: "Missing startup target" };
+      const { agent, ...plan } = action;
+      action = { ...plan, op: "send", tabId, text: agent.task!, timing: "idle" };
+    }
     if (dequeued && result.reusedConsent && ![...this.watches].some(row => row.source === source && row.target === target
       && row.tabId === tabId && row.continuous && hasEvents(row, "reply"))) return { ok: false, error: "Subscription ended" };
     if (action.op === "watch" && !action.continuous && target.ended && target.ended.at > requested)
       return { ok: false, error: "Turn ended during confirmation. No subscription created" };
-    const native = action.op === "send" && target.turn && busyInput(target, action);
-    if (action.op === "send" && !dequeued && (target.sending || !native && (target.turn || target.queue?.length))) {
+    const startup = action.op === "send" && target.startup;
+    const native = action.op === "send" && !startup && target.turn && busyInput(target, action);
+    if (action.op === "send" && !dequeued && (target.sending || !native && (target.turn || target.queue?.length || target.retry))) {
       return this.enqueue(target, { op: "queuedSend", source, action, result, requested });
     }
     const { onComplete, onError, followUp, continuous } = action;
@@ -324,13 +340,22 @@ export class ControlBridge {
         if (input !== "events-only" && row.target === target && (input !== "gemini-menu" && row.onApproval === "reply" && onApproval === "reply" || row.onQuestion === "reply" && onQuestion === "reply"))
           return { ok: false, error: "Responder already subscribed" };
       }
-      watch = { source, target, tabId, label: label.slice(0, 256), onComplete, onQuestion, onApproval, onError, followUp, continuous };
+      watch = { source, target, tabId, label: label.slice(0, 256), onComplete, onQuestion, onApproval, onError, followUp, continuous,
+        reserved: startup ? Infinity : undefined };
       this.watches.add(watch);
       if (action.op === "session" && target.ended && !target.turn) this.publishEnd(watch, target.ended);
       else if (target.input) this.publishInput(watch);
     } else if (action.op === "watch") return { ok: false, input, error: "No supported events for this agent" };
     if (action.op === "send") {
       target.sending = true;
+      if (startup) {
+        const item: QueuedSend = { op: "queuedSend", source, action, result, requested };
+        const pending = this.sendFirst(target, item, { ...startup, batch: result.batch as string | undefined, total: result.total as number | undefined,
+          verifySpeed: result.verifySpeed as StartupCheck["verifySpeed"] }, dequeued, watch);
+        // 队列里的首发也必须持有发送锁，直到用户完成确认。
+        if (dequeued) await pending;
+        return { ok: true, tabId, state: "queued", onComplete, project: result.project, provider: result.provider };
+      }
       try {
         const activeTurn = native ? target.turn : undefined;
         const sent = await this.dispatch(target.ptyId, { child: true, action: { op: "deliver", mode: "send", tabId, text: action.text, label: "", activeTurn,
@@ -352,8 +377,45 @@ export class ControlBridge {
     return { ok: true, tabId, state: action.op === "send" ? "submitted" : action.op === "watch" ? "subscribed" : "opened", input, onComplete, onQuestion, onApproval, onError, continuous: watch?.continuous };
   }
 
+  /** 等待用户期间只占目标队首。先保留订阅名额，首条真正提交后才允许回传。 */
+  private async sendFirst(target: Binding, item: QueuedSend, startup: StartupCheck, dequeued: boolean, watch?: Watch) {
+    const { source, action, result } = item;
+    const delivery: Delivery = { op: "deliver", mode: "send", text: action.text, tabId: String(result.tabId), label: String(result.label),
+      initial: true, startup, expectedSessionId: typeof result.expectedSessionId === "string" ? result.expectedSessionId : undefined };
+    const sent = await this.dispatch(target.ptyId, { action: delivery, child: true }, source.ptyId);
+    if (!sent.ok) {
+      if (watch) this.watches.delete(watch);
+      // 确认失败、撤权或部分写入后，后续任务不能跳过首条继续执行。
+      if (target.startup) target.startup.manual = true;
+      if (!sent.cancelled && sent.state !== "unknown") this.notifyUnsent(item);
+      for (const queued of target.queue ?? []) if (queued.op === "queuedSend") this.notifyUnsent(queued);
+      target.queue = target.queue?.filter(queued => queued.op !== "queuedSend");
+    } else {
+      delete target.startup;
+      if (watch && this.watches.has(watch)) {
+        // 回车前开始的人工轮次即使晚到也不能回传。
+        watch.reserved = (target.turn ?? target.lastTurn ?? 0) < Number(sent.submittedAt) ? Number(sent.submittedAt) : undefined;
+        if (target.input && !watch.reserved) this.publishInput(watch);
+        else if (!target.turn && target.ended && target.lastTurn && target.lastTurn >= Number(sent.submittedAt)) this.publishEnd(watch, target.ended);
+      }
+    }
+    if (sent.ok && !target.turn && !(target.lastTurn && target.lastTurn >= Number(sent.submittedAt))) {
+      // 回车后工作信号稍晚到达，不能让紧随其后的消息抢在新一轮之前。
+      target.retry = setTimeout(() => {
+        target.retry = undefined;
+        void this.flush(target);
+      }, 600);
+      target.retry.unref();
+    }
+    if (!dequeued) {
+      target.sending = false;
+      void this.flush(target);
+    }
+  }
+
   /** 快速结束和正常结束共用同一套回传规则，只消费单轮订阅。 */
   private publishEnd(row: Watch, end: NonNullable<Binding["ended"]>) {
+    if (row.reserved) return;
     if (!row.continuous) this.watches.delete(row);
     const failed = end.state !== "done";
     const mode = failed ? row.onError ?? (row.onComplete !== "none" ? "notify" : "none") : row.onComplete;
@@ -363,6 +425,7 @@ export class ControlBridge {
 
   /** 只给本次订阅的来源发事件。来源忙时沿用原有队列。 */
   private publish(row: Watch, action: Delivery) {
+    if (row.reserved) return;
     action.fromTabId = row.tabId;
     if (action.mode === "notify") void this.dispatch(row.source.ptyId, { action, child: true });
     else {
@@ -421,7 +484,7 @@ export class ControlBridge {
   private waitForClaude(target: Binding, raw: string, socket: Socket): Promise<ControlResult> | ControlResult {
     const input = claudeInput(raw);
     if (!input || target.input) return { ok: true };
-    const listeners = [...this.watches].filter(row => row.target === target);
+    const listeners = [...this.watches].filter(row => !row.reserved && row.target === target);
     const wait = listeners.some(row => inputMode(row, input.kind) === "reply");
     if (!wait) {
       for (const row of listeners) if (inputMode(row, input.kind) === "notify")
@@ -445,7 +508,7 @@ export class ControlBridge {
 
   /** 回答权绑定来源、目标和本题。Claude 回到原钩子，原生菜单在目标窗口再次核对题面。 */
   private async answer(source: Binding, answer: Answer): Promise<ControlResult> {
-    const row = [...this.watches].find(item => item.source === source && item.target.input?.id === answer.requestId);
+    const row = [...this.watches].find(item => !item.reserved && item.source === source && item.target.input?.id === answer.requestId);
     const input = row?.target.input;
     if (!row || !input || inputMode(row, input.kind) !== "reply" || this.binding(row.target.ptyId) !== row.target)
       return { ok: false, error: "No matching live request" };
@@ -503,7 +566,12 @@ export class ControlBridge {
     const session = this.binding(ptyId);
     if (!session || !event || !Number.isSafeInteger(event.startedAt) || event.startedAt <= 0) return;
     if (event.state === "working") {
-      if (event.startedAt > (session.lastTurn ?? 0) && !session.turn) session.turn = event.startedAt;
+      if (session.startup) session.startup.manual = true;
+      if (event.startedAt > (session.lastTurn ?? 0) && !session.turn) {
+        session.turn = event.startedAt;
+        for (const row of this.watches) if (row.target === session && row.reserved && event.startedAt >= row.reserved)
+          row.reserved = undefined;
+      }
       return;
     }
     if (session.turn !== event.startedAt) return;
@@ -594,7 +662,7 @@ export class ControlBridge {
   /** 写入串行化。工作中只取能立即补充的消息，普通任务和回传保持原顺序。 */
   private async flush(session: Binding) {
     if (session.sending || session.retry || !session.queue?.length || this.binding(session.ptyId) !== session) return;
-    const index = session.turn ? session.queue.findIndex(item => item.op === "queuedSend" && busyInput(session, item.action)) : 0;
+    const index = session.turn ? session.queue.findIndex(item => !session.startup && item.op === "queuedSend" && busyInput(session, item.action)) : 0;
     if (index < 0) return;
     session.sending = true;
     try {
@@ -640,8 +708,9 @@ export class ControlBridge {
     if (!row || row.owner !== undefined || !this.live(row.ptyId)) return;
     row.owner = owner;
     clearTimeout(row.timer);
-    const op = row.request.action.op;
-    const timeout = op === "editTab" ? 5000 : op === "deliver" || op === "verifyResume" ? 60000 : 41 * 60000;
+    const { action } = row.request;
+    if (action.op === "deliver" && action.startup && this.binding(row.ptyId)?.startup?.manual) action.startup.manual = true;
+    const timeout = action.op === "editTab" ? 5000 : action.op === "deliver" && !action.startup || action.op === "verifyResume" ? 60000 : 41 * 60000;
     row.timer = setTimeout(() => {
       const action = row.request.action;
       if (action.op !== "deliver" || action.mode === "notify") return row.finish({ ok: false, error: "Timed out" });

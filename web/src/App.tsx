@@ -8,6 +8,7 @@ import { controlHint } from "../../electron/aiControl/hint";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference, type ResumeRef } from "@/lib/ai-resume";
 import { readLastHistoryReply } from "@/lib/ai-resume-read";
 import { codexInput, geminiInput, menuAnswerKey, controlAttentionKind } from "@/lib/ai-control-input";
+import { waitForStartup, type StartupHold } from "@/lib/ai-control-startup";
 import { readClaudeTurnPhase, readClaudeHookRejection } from "@/lib/claude-turn-state";
 import { hasEvents, type CompletionPlan, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type SessionInfo, type TurnSignal } from "../../electron/aiControl/protocol";
 import { filterHistoryMessages as filterIndexedHistoryMessages } from "@/features/history/detail-query";
@@ -11359,6 +11360,7 @@ export default function CodexFlowManagerUI() {
   function readEngineState(tabId: string, provider?: string) {
     if (provider !== "codex") return tm.readTerminalProgramStatus(tabId)?.state;
     const state = tm.readCodexState(tabId);
+    if (state === "trust") return "blocked";
     if (state === "clear") return;
     if (state === "working" || state === "blocked" || state === "error") return state;
     // 页面还会保留本轮完成和失败状态，重接后才需要用终端记录补齐。
@@ -11370,7 +11372,7 @@ export default function CodexFlowManagerUI() {
    */
   async function sendCommand(
     scheduled?: Pick<ScheduledMessage, "projectId" | "tabId" | "ptyId" | "providerId" | "text" | "attachmentPaths" | "projectWinRoot" | "projectWslRoot" | "projectName" | "hasInputBlocks">
-      & { imagePaths?: string[]; initial?: boolean; authorized?: () => Promise<boolean> },
+      & { imagePaths?: string[]; initial?: boolean; authorized?: () => Promise<boolean>; onSubmitted?: (at: number) => void },
     linked: false | "send" | "reply" = false,
     held?: (reason: ScheduledMessage["error"], unsent: boolean) => void,
   ): Promise<boolean> {
@@ -11471,7 +11473,7 @@ export default function CodexFlowManagerUI() {
     try {
       const sendOptions = {
         // 取真正发出回车的时刻，排除长文填写和异步返回的耗时。
-        onSubmitted: (at: number) => { submittedAt = at; },
+        onSubmitted: (at: number) => { submittedAt = at; scheduled?.onSubmitted?.(at); },
         // 自动发送遇到审批就停，否则回车会替用户确认。
         valid: () => {
           const state = scheduled && readEngineState(targetTab.id, targetTab.providerId);
@@ -12702,7 +12704,7 @@ export default function CodexFlowManagerUI() {
     authorized?: () => Promise<boolean>;
     promptSource?: WorktreePromptSource;
     useYolo?: boolean;
-  }): Promise<{ ok: boolean; tabId?: string; error?: string }> => {
+  }): Promise<{ ok: boolean; tabId?: string; error?: string; verifySpeed?: CodexSpeedCheck }> => {
     try {
       const project = args.project;
       const providerId = args.providerId;
@@ -12752,11 +12754,10 @@ export default function CodexFlowManagerUI() {
         envOverride: prepared.env,
       });
       const sendGrokPromptAfterStartup = providerId === "grok" && attachmentPaths.length > 0;
-      // 长文和多行消息不能放进启动命令，避免命令行长度限制及换行丢失。
-      const sendLinkedPrompt = args.authorized && (prompt.length > 2048 || /[\n\t]/.test(prompt));
+      // 联动正文由主进程排队，信任界面关闭前不能交给启动命令。
       const sendLongPrompt = (isWindowsLike(prepared.env.terminal) || (prepared.env.terminal === "wsl" && providerId === "gemini")) && isBuiltInSessionProviderId(providerId)
         && !args.promptSource?.chips.length && prompt.length >= 1000 && !/^\s*[/!]/.test(prompt);
-      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt || sendLongPrompt || !!verifySpeed;
+      const sendAfterStartup = !!args.authorized || sendGrokPromptAfterStartup || sendLongPrompt || !!verifySpeed;
       // 启动参数和会话核对使用同一份正文，CMD 的命令行会把换行替换为空格。
       const initialPrompt = !sendAfterStartup && isCmdTerminal(prepared.env.terminal) ? prompt.replace(/\r\n?|\n/g, " ").trim() : prompt;
       const startupCmd = sendAfterStartup
@@ -12768,6 +12769,7 @@ export default function CodexFlowManagerUI() {
         codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
       });
       const tabId = String(started.tabId || "").trim();
+      if (args.authorized && (prompt || !verifySpeed)) return { ...started, verifySpeed };
       if (started.ok && tabId && !sendGrokPromptAfterStartup && sendAfterStartup) {
         const pid = ptyByTabRef.current[tabId];
         const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized ?? (async () => true), true, verifySpeed);
@@ -13057,7 +13059,7 @@ export default function CodexFlowManagerUI() {
         });
         if (started.ok && started.tabId) {
           if (!firstTabId) firstTabId = started.tabId;
-          const subscription = await plan?.attach?.(wtProject, started.tabId);
+          const subscription = await plan?.attach?.(wtProject, started.tabId, started.verifySpeed);
           sessions[index] = { project: wtProject.id, tab: started.tabId, item: plan && plan.index + 1, subscription };
           if (args.resetTransientPrefsOnSuccess && !transientRecordReset) {
             transientRecordReset = true;
@@ -14297,6 +14299,7 @@ export default function CodexFlowManagerUI() {
   const resumeRefs = useRef(new Map<string, ResumeRef>());
   type HeldReply = { pid: string; action: Delivery; kind: "replyWaiting" | "replyPartial" | "sendUnsent" | "sendPartial"; hidden?: boolean };
   const [heldReplies, setHeldReplies] = useState<Record<string, HeldReply>>({});
+  const [startupHolds, setStartupHolds] = useState<Record<string, StartupHold | undefined>>({});
 
   /** 只清除对应的提示，迟到的回执不能清掉下一条。 */
   function clearReply(tabId: string, match: string | ((held: HeldReply) => boolean)) {
@@ -14398,6 +14401,68 @@ export default function CodexFlowManagerUI() {
     /** 发送和超时诊断只看当前输入区及其页脚。 */
     const readScreen = () => tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
     try {
+      if (action.startup) {
+        const startup = action.startup;
+        const wsl = tabExecEnvByTabRef.current[tab.id]?.terminal === "wsl";
+        const directory = wsl ? project.wslPath : project.winPath;
+        let reminded = false;
+        /** 启动授权只能作用于原窗口、原项目的原始终端。 */
+        const valid = async () => {
+          if (!await authorized() || !tm.isPtyBound(tab.id, ptyId)) return false;
+          const current = controlOwner(ptyId);
+          return current?.provider === provider && current.project.id === project.id && !current.tab.engineExitCode
+            && current.project.winPath === project.winPath && current.project.wslPath === project.wslPath && directory === startup.directory;
+        };
+        const result = await waitForStartup({
+          pid: ptyId, startup, provider, valid, t, label: getProviderLabel(provider) + " · " + directory,
+          automatic: () => (liveControlPermissions.current ?? aiControlAutoAllow)?.trustProject === true,
+          remember: () => rememberControl({ trustProject: true }),
+          write: keys => window.host.pty.write(ptyId, keys),
+          // Claude 的外置工作树要求信任主仓库。只接受 Git 和已登记项目双重核对的路径。
+          repository: async () => {
+            const info = (await window.host.gitWorktree?.statusBatch([project.winPath]))?.items?.[0];
+            if (!info?.isRepoRoot || !info.mainWorktree || !info.worktrees?.slice(1).some(entry => !entry.prune
+              && toDirKeyForCache(entry.worktree) === toDirKeyForCache(project.winPath))) return;
+            const main = projectsRef.current.find(p => toDirKeyForCache(p.winPath) === toDirKeyForCache(info.mainWorktree!));
+            if (main && main.id !== project.id) return wsl ? main.wslPath : main.winPath;
+          },
+          hold: item => {
+            setStartupHolds(all => {
+              const next = { ...all };
+              if (item) next[tab.id] = item;
+              else delete next[tab.id];
+              return next;
+            });
+            if (item && !reminded && !(isAppForeground() && activeTabIdRef.current === tab.id && centerMode === "console"))
+              showCompletionNotification(tab.id, t(item.restricted ? "projects:aiControlRestricted" : "projects:aiControlStartupWaiting"), true);
+            reminded = true;
+          },
+          read: () => {
+            const draft = hasPendingPromptInputForTab(tab.id);
+            // Claude 同样把首次信任报告为审批。仅此题可进入目录核对，其他审批仍会阻止自动按键。
+            const status = provider === "claude" && tm.readTerminalProgramStatus(tab.id);
+            const trusting = provider === "codex" && tm.readCodexState(tab.id) === "trust"
+              || status && status.app === "claude-code" && status.state === "blocked" && status.kind === "permission"
+                && /^trust this (?:folder|repository)\??$/i.test(status.message);
+            const state = trusting ? "trust" : readEngineState(tab.id, provider);
+            return { screen: readScreen(), state, manual: interrupted || draft || tm.hasSubmitted(tab.id),
+              busy: draft || tm.hasPendingTerminalOutput(tab.id) || tm.isPtyResizeReplayWindowActive(tab.id)
+                || pendingCommandSendByTabRef.current.has(tab.id) || waitingToSend.current.has(ptyId) || !!modelSendState(tab.id, ptyId)
+                || agentTurnTimerByTabRef.current[tab.id]?.status === "working" };
+          },
+        });
+        if (result !== "ready") return { ok: false, cancelled: result === "cancelled", error: result };
+        interrupted = false;
+        let submittedAt: number | undefined;
+        let clean = false;
+        const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
+          projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial: true,
+          authorized: async () => await valid() && !interrupted && !hasPendingPromptInputForTab(tab.id),
+          onSubmitted: at => { submittedAt = at; } }, "send", (_, unsent) => { clean = unsent; });
+        if (sent) return { ok: true, state: "submitted", submittedAt };
+        if (!clean) await holdSend(false);
+        return clean ? { ok: false, error: "Not sent" } : { ok: false, state: "unknown" };
+      }
       // 每次回传先留一段安静时间给键盘和回显，后续重试只由主进程安排。
       for await (const _ of modelResponseChecks(initial ? 30_000 : 8000, reply ? 400 : 60)) {
         if (!tm.isPtyBound(tab.id, ptyId) || interrupted && !reply) break;
@@ -14900,7 +14965,7 @@ export default function CodexFlowManagerUI() {
       if (result.ok && launch && isWslSharePath(target.winPath) && !gitInfoByProjectId[target.id]?.isDirectory) void probeGitInfoForProject(target);
       if (result.ok && result.tabId && action.op === "terminal") focusTabFromNotification(result.tabId, false);
       if (result.ok && launch && result.tabId) return { ...result, state: "opened", provider: launch.providerId, project: target.id,
-        ...(completion && { recipient: ptyByTabRef.current[result.tabId], label: getDirNodeLabel(target) + " · " + launch.providerId }) };
+        ...((completion || launch.prompt) && { recipient: ptyByTabRef.current[result.tabId], label: getDirNodeLabel(target) + " · " + launch.providerId }) };
       return result;
     }
     if (action.op === "build" || action.op === "run") {
@@ -14989,16 +15054,17 @@ export default function CodexFlowManagerUI() {
     const reused = [];
     for (const plan of plans) {
       // 复用与新建分开执行，回执和策略始终按原始列表对应。
-      if (hasEvents(action.items[plan.index])) plan.attach = async (project, tabId) => {
+      if (plan.prompt || hasEvents(action.items[plan.index])) plan.attach = async (project, tabId, verifySpeed) => {
         const recipient = ptyByTabRef.current[tabId];
         if (!recipient) return { ok: false, error: "Agent not linked" };
-        return window.host.aiControl.attach(id, { index: plan.index, recipient, tabId, label: getDirNodeLabel(project) + " · " + plan.providerId });
+        return window.host.aiControl.attach(id, { index: plan.index, recipient, tabId, verifySpeed, label: getDirNodeLabel(project) + " · " + plan.providerId });
       };
       if (!plan.reuse) continue;
       const result = await startProviderInstanceInProject({ project: plan.reuse, ...plan });
       if (result.ok) unhideProject(plan.reuse);
-      const subscription = result.ok && result.tabId ? await plan.attach?.(plan.reuse, result.tabId) : undefined;
-      reused.push({ project: plan.reuse.id, item: plan.index + 1, ...result, subscription });
+      const { verifySpeed, ...receipt } = result;
+      const subscription = result.ok && result.tabId ? await plan.attach?.(plan.reuse, result.tabId, verifySpeed) : undefined;
+      reused.push({ project: plan.reuse.id, item: plan.index + 1, ...receipt, subscription });
     }
     const created = fresh.length && await authorized() ? await createWorktreesAndStartAgents({ repoProject: target, baseBranch, reviewedPostSetup,
       instances: fresh.map(p => ({ providerId: p.providerId, count: 1 })), controlQueue: fresh,
@@ -15011,7 +15077,14 @@ export default function CodexFlowManagerUI() {
   useEffect(() => { controlHandler.current = applyControl; });
   /** 一次只处理一个变更，防止不同终端覆盖同一个确认框或草稿。 */
   useEffect(() => window.host.aiControl?.onOffer(async offer => {
-    const owner = controlOwner(offer.ptyId);
+    let owner = controlOwner(offer.ptyId);
+    // 联动创建后，主进程可能比首次渲染更早发来首条投递。
+    if (!owner && Object.values(ptyByTabRef.current).includes(offer.ptyId)) {
+      for await (const _ of modelResponseChecks(3000)) {
+        owner = controlOwner(offer.ptyId);
+        if (owner) break;
+      }
+    }
     if (!owner) return;
     if (offer.clearReply) return clearReply(owner.tab.id, offer.id);
     const request = await window.host.aiControl.claim(offer.id);
@@ -16628,7 +16701,13 @@ export default function CodexFlowManagerUI() {
               });
             };
             const held = heldReplies[tab.id];
+            const startup = startupHolds[tab.id];
             const scheduledList = <>
+              {startup && startup.pid === pid && <div role="status" className="flex flex-wrap items-center gap-2 px-2 py-1 text-xs">
+                <span className="min-w-0 flex-1">{t(startup.restricted ? "projects:aiControlRestricted" : "projects:aiControlStartupWaiting")}</span>
+                <Button size="sm" variant="secondary" onClick={() => startup.decide(false)}>{t("projects:aiControlCancelSend")}</Button>
+                <Button size="sm" disabled={!startup.ready} onClick={() => startup.decide(true)}>{t("projects:aiControlContinueSend")}</Button>
+              </div>}
               {held && held.pid === pid && !held.hidden && (held.action.mode === "send" || agentTurnTimerByTab[tab.id]?.status !== "working") &&
                 <SendNotice kind={held.kind} name={held.action.label} fullscreen={isInputFullscreen} onAction={() => viewReply(held.action)}
                   onClose={() => setHeldReplies(all => all[tab.id] === held ? { ...all, [tab.id]: { ...held, hidden: true } } : all)} />}

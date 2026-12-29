@@ -21,6 +21,7 @@ import { controlDirectory, controlProject, controlReviews, controlTabs, findCont
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference } from "./ai-resume";
 import type { confirmAction } from "./message-dialog";
+import { waitForStartup } from "./ai-control-startup";
 import { agentPromptHasText, agentPromptReady, codexSpeedMatches, isClassicCodexPrompt, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
 import { composeInputText, isSessionCommand } from "./providers/input-actions";
 import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "./gemini-attachments";
@@ -80,6 +81,7 @@ function createControlHarness(t = (key: string) => key) {
   const projects = [{ id: "source", winPath: "source" }, { id: "child", winPath: "child" }, { id: "other", winPath: "/other" }];
   const other = ["terminal", "codex", "claude"].map((providerId, i) => ({ providerId, windowId: "other-window", id: "tab" + i, tabNumber: i + 1 }));
   const valid = vi.fn(async () => true);
+  const attach = vi.fn(async () => ({ ok: true, state: "queued" }));
   const add = vi.fn(async ({ winPath }) => ({ ok: true, project: { id: "added", winPath } }));
   const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
   const sessionInfo = vi.fn(async (id: string): Promise<{ input: string; interrupt: boolean; busy?: boolean; startedAt?: number } | undefined> => ({ input: id === "third" ? "claude-hook" : "codex-menu", interrupt: true }));
@@ -96,9 +98,10 @@ function createControlHarness(t = (key: string) => key) {
   const list = vi.fn(async () => ({ ok: true, projects: [stored] }));
   const notifications = { showAgentCompletion: vi.fn(), focusTab: vi.fn() };
   let held: Record<string, { action: Delivery; kind: string; hidden?: boolean }> = {};
-  (window as any).host = { notifications, settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
+  (window as any).host = { notifications, settings: { update }, aiControl: { valid, sessionInfo, attach }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
-    agentPromptHasText, codexSpeedMatches, isClassicCodexPrompt,
+    agentPromptHasText, codexSpeedMatches, isClassicCodexPrompt, waitForStartup, attach,
+    setStartupHolds: vi.fn(),
     setHeldReplies: (update: (all: typeof held) => typeof held) => { held = update(held); },
     isAppForeground: vi.fn(() => true), activeTabIdRef: { current: "agent" }, centerMode: "console",
     notificationPrefsRef: { current: { system: true } }, trayTurns: { current: { agent: 7 } }, agentSessionIdByTabRef: { current: { agent: "session" } }, notifyLog: vi.fn(),
@@ -551,6 +554,54 @@ describe("应用内联动入口", () => {
     await expect(run(action)).resolves.toMatchObject({ ok: true, recipient: "new", tabId: "created" });
     expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "added", winPath: action.dir }, prompt: "核对" }));
     expect(deps.upsertProjectInList).toHaveBeenCalledOnce();
+  });
+
+  it("联动首发复核原项目，目录不符停止，匹配时只交给发送入口一次", async () => {
+    const { deps, run } = createControlHarness();
+    deps.tm.hasSubmitted = () => false;
+    const action = { op: "deliver", mode: "send", initial: true, tabId: "agent", label: "", text: "任务" } as const;
+    expect(await run({ ...action, startup: { directory: "other" } })).toMatchObject({ ok: false });
+    expect(await run({ ...action, startup: { directory: "source" } })).toMatchObject({ state: "submitted" });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+  });
+
+  it.each(["trust this folder", "run command"])("Claude 只在原生信任审批和完整菜单吻合时代按（%s）", async message => {
+    vi.useFakeTimers();
+    try {
+      const { deps, run, tab, valid } = createControlHarness();
+      tab.providerId = "claude";
+      const directory = deps.projectsRef.current[0].winPath = "/sample/project";
+      deps.aiControlAutoAllow.trustProject = true;
+      deps.tm.hasSubmitted = () => false;
+      deps.tm.readTerminalProgramStatus.mockReturnValue({ app: "claude-code", state: "blocked", kind: "permission", message });
+      deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ cursorAbsY: 0, startAbsY: 0, lines: ["─────", "Trust this folder?", directory,
+        "Files here can run code without asking. Learn\u00a0more", "❯ No, exit", "Yes, I trust this folder", "enter to confirm · esc to cancel"] });
+      const write = vi.fn();
+      Object.assign(window.host, { pty: { write } });
+      const task = run({ op: "deliver", mode: "send", initial: true, tabId: "agent", label: "", text: "正文", startup: { directory } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(write.mock.calls).toEqual(message === "trust this folder" ? [["pty", "\x1b[B\r"]] : []);
+      valid.mockResolvedValue(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await task).toMatchObject({ ok: false });
+      expect(deps.sendCommand).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it("后台标签转人工只提醒一次，不透露待发正文，撤权后结束等待", async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, run, notifications, valid } = createControlHarness();
+      deps.activeTabIdRef.current = "other";
+      const task = run({ op: "deliver", mode: "send", tabId: "agent", label: "", text: "待发正文", startup: { directory: "source", manual: true } });
+      await vi.advanceTimersByTimeAsync(2000);
+      expect(notifications.showAgentCompletion).toHaveBeenCalledOnce();
+      expect(notifications.showAgentCompletion).toHaveBeenCalledWith(expect.objectContaining({ tabId: "agent", preview: "projects:aiControlStartupWaiting" }));
+      valid.mockResolvedValue(false);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await task).toMatchObject({ ok: false });
+      expect(deps.sendCommand).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
   });
 
   it("管理员空终端不带启动指令，管理员会话强制本地环境并显示确认", async () => {
@@ -1073,6 +1124,7 @@ describe("应用内联动入口", () => {
     await run({ op: "workspace", base: "child", items: [{ remark: "A", task: "first" }, { reuse: "child", task: "second" }] });
     expect(deps.confirmAction).not.toHaveBeenCalled();
     expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" } }]);
+    expect(deps.attach).toHaveBeenCalledWith("request", expect.objectContaining({ recipient: "new", tabId: "created", index: 1 }));
     expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A" }] }]);
   });
 

@@ -23,8 +23,9 @@ async function send(link: string, ...args: string[]): Promise<ControlResult | un
 }
 
 /** 通过真实管道模拟两扇窗口各自领取本窗口的请求。 */
-async function setupAgents(provider = "codex", claudeHook = true) {
+async function setupAgents(provider = "codex", claudeHook = true, startupDirectory?: string) {
   const deliveries: Array<Delivery & { window: number }> = [];
+  let startupId = "";
   const bridge = new ControlBridge(() => true, offer => {
     const owner = offer.ptyId === "a" ? 1 : 2;
     if (offer.clearReply) {
@@ -35,6 +36,7 @@ async function setupAgents(provider = "codex", claudeHook = true) {
     const action = request.action;
     if (action.op === "deliver") {
       deliveries.push({ ...action, window: owner });
+      if (action.startup) { startupId = offer.id; return; }
       bridge.finish(offer.id, owner, { ok: action.text !== "拒收" });
     } else if (action.op === "resume") {
       const state = action.query || action.title === "重名" ? "candidates" : action.read ? "read" : action.id ? "reused" : "opened";
@@ -52,8 +54,14 @@ async function setupAgents(provider = "codex", claudeHook = true) {
   const a = await bridge.prepare(false);
   const b = await bridge.prepare(true, provider);
   if (provider === "claude") b.markHinted(claudeHook);
-  a.bind("a"); b.bind("b");
-  return { bridge, deliveries, a: a.link, b: b.link };
+  a.bind("a"); b.bind("b", startupDirectory);
+  /** 由用例决定首次提交或拒绝的时间，模拟用户处理信任弹窗。 */
+  async function finishStartup(result: ControlResult) {
+    expect(bridge.valid(startupId, 2)).toBe(true);
+    bridge.finish(startupId, 2, result);
+    await Promise.resolve();
+  }
+  return { bridge, deliveries, a: a.link, b: b.link, finishStartup };
 }
 
 describe("跨终端联动", () => {
@@ -726,17 +734,71 @@ describe("跨终端联动", () => {
   });
 
   it("拒绝自发、无授权、重复和双向回传，关闭后订阅不复活", async () => {
-    const { bridge, deliveries, a, b } = await setupAgents();
+    const { bridge, deliveries, a, b, finishStartup } = await setupAgents("codex", true, "/sample");
     try {
       for (const tabId of ["a", "other"]) expect(await send(a, "watch", JSON.stringify({ tabId }))).toMatchObject({ ok: false });
-      expect(await send(a, "session", '{"dir":"示例","task":"检查","onComplete":"reply"}')).toMatchObject({ ok: true, state: "opened" });
+      expect(await send(a, "session", '{"dir":"示例","task":"检查","onComplete":"reply"}')).toMatchObject({ ok: true, state: "queued" });
+      await finishStartup({ ok: true, submittedAt: 1 });
       expect(await send(b, "watch", '{"tabId":"a","onComplete":"reply"}')).toMatchObject({ ok: false });
       expect(await send(a, "watch", '{"tabId":"b"}')).toMatchObject({ ok: false });
       bridge.revoke("b");
       (await bridge.prepare(false)).bind("b");
       bridge.signal("b", { state: "working", startedAt: 2 });
       bridge.signal("b", { state: "done", startedAt: 2 });
-      expect(deliveries).toEqual([]);
+      expect(deliveries).toMatchObject([{ mode: "send", text: "检查" }]);
+    } finally { bridge.stop(); }
+  });
+
+  it("首条任务只领取一次，等待信任时允许来源继续操作，拒绝后撤销订阅和后续发送", async () => {
+    const { bridge, deliveries, a, finishStartup } = await setupAgents("codex", true, "/sample");
+    try {
+      const task = '{"task":"检查","onComplete":"reply"}';
+      expect(await send(a, "session", task)).toMatchObject({ ok: true, state: "queued", tabId: "b", onComplete: "reply" });
+      expect(await send(a, "session", task)).toMatchObject({ state: "queued", replay: true });
+      expect(await send(a, "send", '{"tabId":"b","text":"补充","timing":"now"}')).toMatchObject({ state: "queued" });
+      expect(deliveries).toMatchObject([{ mode: "send", text: "检查", window: 2, initial: true, startup: { directory: "/sample" } }]);
+      await finishStartup({ ok: false, cancelled: true });
+      bridge.signal("b", { state: "working", startedAt: 1 });
+      bridge.signal("b", { state: "done", startedAt: 1, preview: "用户对话" });
+      expect(deliveries).toMatchObject([{ mode: "send", text: "检查" }, { mode: "notify", event: "unsent", text: "补充", window: 1 }]);
+    } finally { bridge.stop(); }
+  });
+
+  it("先开再发保留人工接手状态，人工轮结束后仍须等首条提交才能发送补充", async () => {
+    const { bridge, deliveries, a, finishStartup } = await setupAgents("codex", true, "/sample");
+    try {
+      expect(await send(a, "session")).toMatchObject({ state: "opened", tabId: "b" });
+      bridge.userInput("b");
+      bridge.signal("b", { state: "working", startedAt: 1 });
+      for (const text of ["检查", "补充"])
+        expect(await send(a, "send", JSON.stringify({ tabId: "b", text, timing: "now" }))).toMatchObject({ state: "queued" });
+      expect(deliveries).toHaveLength(0);
+      bridge.signal("b", { state: "done", startedAt: 1 });
+      expect(await send(a, "status")).toMatchObject({ ok: true });
+      expect(deliveries).toMatchObject([{ text: "检查", initial: true, startup: { directory: "/sample", manual: true } }]);
+      await finishStartup({ ok: true, submittedAt: 10 });
+      await vi.waitFor(() => expect(deliveries).toHaveLength(2));
+      expect(deliveries[1]).toMatchObject({ mode: "send", text: "补充" });
+      expect(deliveries[1].startup).toBeUndefined();
+    } finally { bridge.stop(); }
+  });
+
+  it.each(["人工提问时", "任务结束后"])("%s收到首发回执，只回传任务结果", async timing => {
+    const { bridge, deliveries, a, finishStartup } = await setupAgents("codex", true, "/sample");
+    try {
+      expect(await send(a, "session", '{"task":"检查","onComplete":"reply","onQuestion":"reply"}')).toMatchObject({ state: "queued" });
+      bridge.signal("b", { state: "working", startedAt: 1 });
+      bridge.signal("b", { state: "input", startedAt: 1, kind: "question", prompt: "人工问题" });
+      if (timing === "人工提问时") await finishStartup({ ok: true, submittedAt: 10 });
+      bridge.signal("b", { state: "done", startedAt: 1, preview: "用户对话" });
+      expect(deliveries).toHaveLength(1);
+      bridge.signal("b", { state: "working", startedAt: 11 });
+      bridge.signal("b", { state: "done", startedAt: 11, preview: "任务结果" });
+      if (timing === "任务结束后") {
+        expect(deliveries).toHaveLength(1);
+        await finishStartup({ ok: true, submittedAt: 10 });
+      }
+      expect(deliveries).toMatchObject([{ mode: "send" }, { mode: "reply", text: "任务结果" }]);
     } finally { bridge.stop(); }
   });
 
@@ -810,6 +872,37 @@ describe("应用内联动", () => {
       bridge.stop();
       expect(bridge.valid(offer.id, 1)).toBe(false);
       expect(await task).toMatchObject({ ok: false });
+    } finally { bridge.stop(); }
+  });
+
+  it("工作树倒序就绪时各自并行等待首发，批次数量排除空任务", async () => {
+    let pending = "";
+    const requests: { id: string; action: Delivery }[] = [];
+    const bridge = new ControlBridge(() => true, offer => {
+      const { action } = bridge.claim(offer.id, 1)!;
+      if (action.op === "workspace") pending = offer.id;
+      if (action.op === "deliver") requests.push({ id: offer.id, action });
+    });
+    try {
+      const source = await bridge.prepare(false, "codex");
+      source.bind("a");
+      (await bridge.prepare(true, "gemini")).bind("b", "/sample/one");
+      (await bridge.prepare(true, "claude")).bind("c", "/sample/two");
+      (await bridge.prepare(true, "codex")).bind("d", "/sample/empty");
+      const request = send(source.link, "workspace", '{"items":[{"provider":"gemini","task":"检查"},{"provider":"claude","task":"复核"},{}]}');
+      await vi.waitFor(() => expect(pending).toBeTruthy());
+      for (const [index, recipient] of [[2, "d"], [1, "c"], [0, "b"]] as const) {
+        const tabId = recipient.toUpperCase();
+        expect(await bridge.attach(pending, 1, { index, recipient, tabId, label: tabId }))
+          .toMatchObject({ ok: true, tabId, state: index === 2 ? "opened" : "queued" });
+      }
+      bridge.finish(pending, 1, { ok: true });
+      expect(await request).toMatchObject({ ok: true });
+      expect(requests.map(item => item.action)).toMatchObject([
+        { tabId: "C", text: "复核", startup: { directory: "/sample/two", batch: pending, total: 2 } },
+        { tabId: "B", text: "检查", startup: { directory: "/sample/one", batch: pending, total: 2 } },
+      ]);
+      for (const item of requests) bridge.finish(item.id, 1, { ok: true, submittedAt: 1 });
     } finally { bridge.stop(); }
   });
 

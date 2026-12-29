@@ -8,10 +8,11 @@ import { canChooseModel, canRestoreModel, chooseModel, parseModelChoice, type Mo
 import { resolveTabWindowId } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
 import type { ConsoleTab } from "@/app/app-shared";
+import type { CodexSpeedCheck } from "./providers/model-terminal";
 
 export type ControlLaunch = {
   index: number;
-  attach?: (project: Project, tabId: string) => Promise<ControlResult>;
+  attach?: (project: Project, tabId: string, verifySpeed?: CodexSpeedCheck) => Promise<ControlResult>;
   providerId: BuiltInAgentProviderId;
   envOverride: Required<ProviderEnv>;
   launchModel?: ModelChoice;

@@ -113,7 +113,18 @@ describe("外部开始钩子实际调用链", () => {
     expect(result).toMatchObject({ ok: true });
     expect(ctx.bindings.openProviderConsoleInProject).toHaveBeenCalledWith(expect.objectContaining({ startupCmd: "codex" }));
     expect(ctx.bindings.deliverControl).toHaveBeenCalledOnce();
-    expect(ctx.bindings.deliverControl).toHaveBeenCalledWith("pty", expect.objectContaining({ text: prompt, tabId: "tab" }), expect.any(Function), true);
+    expect(ctx.bindings.deliverControl).toHaveBeenCalledWith("pty", expect.objectContaining({ text: prompt, tabId: "tab" }), expect.any(Function), true, undefined);
+  });
+
+  it.each(["codex", "gemini", "claude", "grok", "antigravity"])("联动 %s 空启动，首条任务只留给主进程排队", async providerId => {
+    const ctx = createRuntime();
+    for (const prompt of ["短任务", "长任务\n" + "文".repeat(2048)]) {
+      const result = await ctx.runtime.startProviderInstanceInProject({ project: { id: "project" }, providerId, prompt,
+        authorized: async () => true, envOverride: { terminal: "pwsh", distro: "" } });
+      expect(result).toMatchObject({ ok: true, tabId: "tab" });
+      expect(ctx.bindings.openProviderConsoleInProject).toHaveBeenLastCalledWith(expect.objectContaining({ aiChild: true, startupCmd: "codex" }));
+    }
+    expect(ctx.bindings.deliverControl).not.toHaveBeenCalled();
   });
 
   it("只在主会话明确等待提问且菜单稳定时发送题面，恢复时撤销旧题", async () => {

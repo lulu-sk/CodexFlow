@@ -76,6 +76,30 @@ it("勾选后取消不授权，下一条默认不勾选，确认时只记住选�
   }
 });
 
+it("项目确认默认聚焦否，请求失效后自动关闭且不记住勾选", async () => {
+  vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+  const root = createRoot(document.createElement("div"));
+  const controller = new AbortController();
+  const remember = vi.fn();
+  const options = { title: "信任项目？", confirmLabel: "是", cancelLabel: "否", signal: controller.signal,
+    checks: [{ label: "以后自动信任", onConfirm: remember }] };
+  try {
+    await act(async () => root.render(<MessageDialogHost />));
+    let result!: Promise<boolean>;
+    await act(async () => { result = confirmAction(options); });
+    expect(document.activeElement?.textContent).toBe("否");
+    await act(async () => document.querySelector<HTMLInputElement>('[role="alertdialog"] input')!.click());
+    await act(async () => controller.abort());
+    expect(await result).toBe(false);
+    expect(remember).not.toHaveBeenCalled();
+    expect(await confirmAction(options)).toBe(false);
+    expect(document.querySelector('[role="alertdialog"]')).toBeNull();
+  } finally {
+    act(() => root.unmount());
+    vi.unstubAllGlobals();
+  }
+});
+
 it("长消息可用键盘展开查看，下一条请求重新折叠", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const root = createRoot(document.createElement("div"));

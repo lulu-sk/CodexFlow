@@ -82,8 +82,15 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
     expect(getSettings().aiControlAutoAllow).toEqual({
       create: true, local: true, readSettings: true, save: true, crossMessage: true, crossCreate: true,
       read: true, history: false, continuous: true, answer: true, approve: true,
-      addProject: false, command: false, manageSetup: false, admin: false, remove: false, forceRemove: false, interrupt: false,
+      addProject: false, trustProject: false, command: false, manageSetup: false, admin: false, remove: false, forceRemove: false, interrupt: false,
     });
+    updateSettings({ aiControlAutoAllow: { addProject: true, approve: true } });
+    expect(getSettings().aiControlAutoAllow?.trustProject).toBe(false);
+    updateSettings({ aiControlAutoAllow: { trustProject: true } });
+    updateSettings({ aiControlAutoAllow: { approve: false } });
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ addProject: true, approve: false, trustProject: true });
+    updateSettings({ aiControlAutoAllow: { trustProject: false } });
+    expect(getSettings().aiControlAutoAllow).toMatchObject({ addProject: true, approve: false, trustProject: false });
     for (const [legacy, create, readSettings] of [
       [{ create: true, nested: false, readCommand: true, readSetup: false }, false, false],
       [{ create: false, nested: true, readCommand: true, readSetup: true }, false, true],
@@ -113,9 +120,9 @@ it("联动默认允许跨项目交流、持续回传和代答，已有手动选�
     expect(getSettings().aiControlAutoAllow).toMatchObject({ local: false, continuous: true, crossMessage: true, answer: false, approve: false });
     updateSettings({ aiControlAutoAllow: { continuous: false } });
     expect(getSettings().aiControlAutoAllow).toMatchObject({ continuous: false, crossMessage: true });
-    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { approve: "true", admin: 1, unknown: true } }), "utf8");
+    fs.writeFileSync(path.join(dir, "settings.json"), JSON.stringify({ aiControlAutoAllow: { approve: "true", trustProject: "true", admin: 1, unknown: true } }), "utf8");
     const saved = getSettings().aiControlAutoAllow;
-    expect(saved).toMatchObject({ approve: false, admin: false });
+    expect(saved).toMatchObject({ approve: false, trustProject: false, admin: false });
     expect(saved).not.toHaveProperty("unknown");
   } finally {
     getPath.mockRestore();

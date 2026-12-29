@@ -47,15 +47,17 @@ export type ControlAction =
 export type ControlResult = { ok: boolean; error?: string; [key: string]: unknown };
 export type ControlOffer = { id: string; ptyId: string; clearReply?: boolean };
 // 仅主进程能生成投递操作，命令行无法指定终端编号或伪造回执。
+export type StartupCheck = { directory: string; manual?: boolean; batch?: string; total?: number;
+  verifySpeed?: { choice: { id: string; speed?: string; effort?: string }; models: import("../providers/modelCatalog").AgentModel[] } };
 export type Delivery = { op: "deliver"; mode: "send" | "notify" | "reply"; tabId?: string; text: string; label: string; followUp?: string; failed?: boolean;
   event?: InputKind | "done" | "failed" | "interrupted" | "unsent" | "partial"; requestId?: string; fromTabId?: string; activeTurn?: number;
-  replyId?: string; reminded?: boolean; expectedSessionId?: string; initial?: boolean };
+  replyId?: string; reminded?: boolean; expectedSessionId?: string; initial?: boolean; startup?: StartupCheck };
 export type TerminalAction = { op: "respond"; startedAt: number; kind: InputKind; prompt: string; answer: Answer }
   | { op: "verifyResume"; tabId: string; expectedSessionId: string; initial: boolean }
   | { op: "editTab"; tabId: string; name?: string }
   | { op: "stopTurn"; startedAt: number };
 export type ControlRequest = { action: ControlAction | Delivery | TerminalAction; child: boolean; approvedTabs?: string[]; reviewedRemoval?: string };
-export type WorkspaceAgent = { index: number; recipient: string; tabId: string; label: string };
+export type WorkspaceAgent = { index: number; recipient: string; tabId: string; label: string; verifySpeed?: StartupCheck["verifySpeed"] };
 export type TurnSignal = { state: "working" | "done" | "failed" | "interrupted" | "input" | "resumed"; startedAt: number; preview?: string; kind?: InputKind; prompt?: string };
 
 const speedHelp = " Codex speed only if requested: standard or a tier from models codex. Faster tiers may cost more.";

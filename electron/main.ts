@@ -3809,7 +3809,7 @@ ipcMain.handle('pty:open', async (_event, args: {
       claudeSession?.id ?? grokSession?.id, provider === "gemini" ? paths.flatMap(deriveGeminiProjectHashCandidatesFromPath) : []);
   }
   if (editor && ptyManager.hasSession(opened.id)) promptEditors.set(opened.id, editor);
-  control?.bind(opened.id);
+  control?.bind(opened.id, ((opened.terminal || requestedTerminal) === "wsl" ? args.wslPath : args.winPath) || "");
   if (isClaude) rememberClaudeRuntime({ terminal: opened.terminal, distro: opened.distro });
   return {
     id: opened.id,
@@ -3852,7 +3852,8 @@ ipcMain.handle('pty:attach', (event, args: { id?: unknown; ticket?: unknown }) =
   event.senderFrame.send("pty:snapshot:" + args.ticket, ptyManager.snapshotForAttach(args.id), ptyManager.getCodexState(args.id));
 });
 
-ipcMain.on('pty:write', (_e, { id, data }: { id: string; data: string }) => {
+ipcMain.on('pty:write', (_e, { id, data, user }: { id: string; data: string; user?: boolean }) => {
+  if (user) aiBridge.userInput(id);
   ptyManager.write(id, data);
 });
 

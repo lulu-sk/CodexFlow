@@ -111,6 +111,7 @@
       "crossMessage": "Send messages to or manage sessions in other projects",
       "crossCreate": "Open sessions or terminals in another project group",
       "addProject": "Add a new project and open a session or terminal",
+      "trustProject": "Automatically trust all current and future projects and worktrees in every built-in engine. Project scripts may run. Turning this off leaves existing trust decisions in place.",
       "read": "Read the last or next reply from another session",
       "history": "Find and resume past chats, including viewing titles and matching excerpts",
       "continuous": "Keep following a session and message it directly",
