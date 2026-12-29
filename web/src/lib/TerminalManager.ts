@@ -14,7 +14,7 @@ import { activeSelection, agentPromptReady, claudeReplyReady, isLegacyGeminiProm
 import { CODEX_MENU_TAIL, fillPrompt, planWindowsDraft, wantsEditor } from "./prompt-editor";
 import { readClaudeTurnPhase } from "./claude-turn-state";
 import { isWindowsLikeTerminal, type TerminalMode } from '@/lib/shell';
-import type { TerminalProgramStatus } from '@/lib/terminal-program-status';
+import type { CodexProgramState, TerminalProgramStatus } from '@/lib/terminal-program-status';
 import {
   getTerminalTheme,
   normalizeTerminalAppearance,
@@ -148,7 +148,7 @@ export interface HostPtyAPI {
   /** 为整段原生粘贴准备和释放剪贴板租借。 */
   beginNativePaste?: (id: string, text: string) => Promise<{ ok: boolean; token?: string; error?: string }>;
   finishNativePaste?: (id: string, token: string) => Promise<{ ok: boolean; error?: string }>;
-  onData: (id: string, handler: (data: string, snapshot?: boolean) => void, includeBacklog?: boolean) => (() => void);
+  onData: (id: string, handler: (data: string, snapshot?: boolean, codexState?: CodexProgramState) => void, includeBacklog?: boolean) => (() => void);
   write: (id: string, data: string) => void;
   /** 通知主进程 xterm.js 已完成双向绑定，并同步当前终端主题色。 */
   ready?: (id: string, colors?: { foreground: string; background: string }) => void;
@@ -322,6 +322,7 @@ export default class TerminalManager {
   private adapterResizeReadyUnsubByTab: Record<string, (() => void) | null> = {};
   private hostElByTab: Record<string, HTMLElement | null> = {};
   private boundPtyByTab: Record<string, string | undefined> = {};
+  private codexStateByTab: Record<string, CodexProgramState | undefined> = {};
   private lastResumeAllPtyAt = 0;
   private windowResizeStableSampleByTab: Record<string, WindowResizeStableSample | undefined> = {};
   private getPtyId: (tabId: string) => string | undefined;
@@ -643,6 +644,11 @@ export default class TerminalManager {
   /** 读取指定标签页的主任务状态；状态随终端适配器释放，不跨标签复用。 */
   readTerminalProgramStatus(tabId: string): TerminalProgramStatus | null {
     return this.adapters[tabId]?.readProgramStatus?.() || null;
+  }
+
+  /** 只读当前终端的主会话状态，不能把重接前的完成或审批当成新事件。 */
+  readCodexState(tabId: string): CodexProgramState | undefined {
+    return this.getPtyId(tabId) === this.boundPtyByTab[tabId] ? this.codexStateByTab[tabId] : undefined;
   }
 
   /**
@@ -2374,7 +2380,12 @@ export default class TerminalManager {
     if (!adapter) return;
     try { this.unsubByTab[tabId]?.(); } catch {}
     try { this.inputUnsubByTab[tabId]?.(); } catch {}
-    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, adapter.write, true);
+    delete this.codexStateByTab[tabId];
+    this.unsubByTab[tabId] = this.hostPty.onData(ptyId, (data, snapshot, state) => {
+      if (state) this.codexStateByTab[tabId] = state;
+      if (snapshot) adapter.write(data, true);
+      else adapter.write(data);
+    }, true);
     this.inputUnsubByTab[tabId] = adapter.onData((data, user) => {
       const held = user ? this.heldInput.get(ptyId) : undefined;
       if (held) held.push(data);
@@ -3033,6 +3044,7 @@ export default class TerminalManager {
     delete this.containers[tabId];
     delete this.scrollSnapshotByTab[tabId];
     delete this.boundPtyByTab[tabId];
+    delete this.codexStateByTab[tabId];
 
     if (alsoClosePty) {
       const pid = this.getPtyId(tabId);

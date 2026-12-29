@@ -12,7 +12,7 @@ import ts from "typescript";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { TerminalPasteError } from "./terminal-send";
 import TerminalManager from "./TerminalManager";
-import { parseTerminalProgramStatus } from "./terminal-program-status";
+import { parseTerminalProgramStatus, type CodexProgramState } from "./terminal-program-status";
 import { useScheduledMessages } from "../features/scheduled-messages/use-scheduled-messages";
 import { ScheduledMessageQueue } from "../../../electron/scheduledMessages";
 import { createPathChipsHistory, recordPathChipsHistoryChange } from "../components/ui/path-chips-input";
@@ -21,7 +21,7 @@ import { controlDirectory, controlProject, controlReviews, controlTabs, findCont
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference } from "./ai-resume";
 import type { confirmAction } from "./message-dialog";
-import { agentPromptHasText, agentPromptReady, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
+import { agentPromptHasText, agentPromptReady, isClassicCodexPrompt, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
 import { composeInputText, isSessionCommand } from "./providers/input-actions";
 import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "./gemini-attachments";
 import { isWindowsLikeTerminal } from "./shell";
@@ -29,7 +29,7 @@ import { toWSLForInsert } from "./wsl";
 import { menuAnswerKey, codexInput, geminiInput } from "./ai-control-input";
 import { isTabOwnedByWindow, reorderTabsWithinWindowByInsertIndex } from "./tab-window";
 import { normalizePathScopeKey } from "./path-scope";
-import { isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./providers/ids";
+import { BUILT_IN_AGENT_PROVIDER_IDS, isBuiltInAgentProviderId, type BuiltInAgentProviderId } from "./providers/ids";
 import { applyBuildRunChange, cloneBuildRunCommandConfig, createEmptyBuildRunCommandConfig, hasBuildRunCommand, normalizeBuildRunCommandDraft, readBuildRunCommand } from "./build-run-config";
 import { hasEvents, type ControlAction, type Delivery, type TerminalAction } from "../../../electron/aiControl/protocol";
 import type { DirTreeStore, GitDirInfo, Project, ScheduledMessage, WorktreePostSetupConfig } from "@/types/host";
@@ -67,7 +67,7 @@ function readAppFunction(name: string): string {
 }
 
 const sendSource = readAppFunction("readEngineState") + readAppFunction("compileTextFromChipsAndDraft") + readAppFunction("modelSendState")
-  + readAppFunction("prepareClaudeTurn") + readAppFunction("sendCommand");
+  + readAppFunction("prepareClaudeTurn") + readAppFunction("clearReply") + readAppFunction("sendCommand");
 const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("tabCloseState") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
@@ -98,7 +98,7 @@ function createControlHarness(t = (key: string) => key) {
   let held: Record<string, { action: Delivery; kind: string; hidden?: boolean }> = {};
   (window as any).host = { notifications, settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
-    agentPromptHasText,
+    agentPromptHasText, isClassicCodexPrompt,
     setHeldReplies: (update: (all: typeof held) => typeof held) => { held = update(held); },
     isAppForeground: vi.fn(() => true), activeTabIdRef: { current: "agent" }, centerMode: "console",
     notificationPrefsRef: { current: { system: true } }, trayTurns: { current: { agent: 7 } }, agentSessionIdByTabRef: { current: { agent: "session" } }, notifyLog: vi.fn(),
@@ -138,7 +138,7 @@ function createControlHarness(t = (key: string) => key) {
     /** 单次读取真实输入框判定逻辑，不在测试中等待界面重绘。 */
     async *modelResponseChecks() { yield; },
     scheduledMessageTasks: [],
-    tm: { watchTerminalInput: vi.fn(), isPtyBound: () => true, readTerminalProgramStatus: vi.fn(), hasPendingTerminalOutput: () => false,
+    tm: { watchTerminalInput: vi.fn(), isPtyBound: () => true, hasSubmitted: () => true, readCodexState: () => "idle", readTerminalProgramStatus: vi.fn(), hasPendingTerminalOutput: () => false,
       isPtyResizeReplayWindowActive: () => false, readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› Build anything"], cursorAbsY: 1, startAbsY: 0 })) },
     createWorktreesAndStartAgents: vi.fn(async () => ({ ok: true })), readWorktreePostSetup, applySetupChange,
     persistWorktreePostSetup: vi.fn(async (_id: string, config: WorktreePostSetupConfig) => { stored.worktreePostSetup = config; }),
@@ -326,6 +326,7 @@ describe("应用内联动入口", () => {
 
   it("新会话延迟登记时整段提交一次，换绑后不投递", async () => {
     const { deps, deliver, valid } = createControlHarness();
+    deps.codexProgramByTabRef.current.created = { state: "idle" };
     const action = { op: "deliver", mode: "send", tabId: "created", label: "", text: "第一行\n" + "长文".repeat(3000) };
     valid.mockImplementationOnce(async () => {
       deps.tabsByProjectRef.current.source.push({ id: "created", providerId: "codex", windowId: "main" });
@@ -532,6 +533,29 @@ describe("应用内联动入口", () => {
     expect(result).not.toHaveProperty("deferred");
     expect(deps.sendCommand).toHaveBeenCalledWith(expect.objectContaining({ authorized: expect.any(Function) }), "send", expect.any(Function));
     if (clean) expect(result).not.toHaveProperty("state");
+  });
+
+  it.each([true, false])("联动填写超时只在目标标签保留原文，后台通知可定位且不含正文，确定未写入为 %s", async clean => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { terminal } } });
+    const { deps, run, tab, held, notifications, viewReply } = createControlHarness(language.t.bind(language));
+    Object.assign(tab, { name: "测试", tabNumber: 7 });
+    deps.activeTabIdRef.current = "another";
+    deps.sendCommand.mockImplementation(async (...args: unknown[]) => { (args[2] as Function)("draftTimeout", clean); return false; });
+    const action = { op: "deliver", mode: "send", tabId: tab.id, label: "", text: "第一行\n第二行" } as const;
+    const result = await run(action);
+    expect(result).toMatchObject(clean ? { ok: false, error: expect.stringContaining("Not sent") } : { ok: false, state: "unknown" });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+    expect(deps.showNotice).not.toHaveBeenCalled();
+    expect(held().kind).toBe(clean ? "sendUnsent" : "sendPartial");
+    const label = "source · codex · #7 · 测试";
+    expect(notifications.showAgentCompletion).toHaveBeenCalledWith(expect.objectContaining({ tabId: tab.id, body: expect.stringContaining(label) }));
+    expect(JSON.stringify(notifications.showAgentCompletion.mock.calls)).not.toContain("第一行");
+    viewReply(held().action);
+    expect(deps.showNotice).toHaveBeenCalledWith({ title: label, message: action.text });
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValueOnce({ lines: ["──────", "› 草稿", "──────"], startAbsY: 0, cursorAbsY: 1 });
+    await run({ ...action, mode: "reply", event: "done", text: "另一条回复", replyId: "next" });
+    expect(held().action.text).toBe(action.text);
   });
 
   it("联动只看终端输入区，底部有草稿仍投递，普通命令行、忙碌、审批均不回车", async () => {
@@ -1517,6 +1541,7 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
   const activeTab = { id: "example", providerId: "codex", windowId: "main" };
   const deps = {
     activeTab, tabs: [activeTab],
+    setHeldReplies: vi.fn(),
     Recovery: undefined,
     sendRecovery: { block: vi.fn(), clear: vi.fn(), submitted: vi.fn(), baseline: vi.fn(() => []) },
     controlHint, needsControlHint,
@@ -1526,7 +1551,7 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
     pendingCommandSendByTabRef,
     activeTabIdRef: { current: "example" },
     modelSessions: { current: new Map() }, modelInputRevision: { current: new Map() }, waitingToSend: { current: new Set() },
-    resolveTabProviderId: () => "codex", isBuiltInSessionProviderId: () => true, agentPromptReady,
+    resolveTabProviderId: () => "codex", isBuiltInSessionProviderId: () => true, agentPromptReady, isClassicCodexPrompt,
     /** 模拟等待期间前后两次检查切换结果。 */
     async *modelResponseChecks() { yield; yield; },
     getTabExecEnv: () => ({ terminal: "pwsh" }), isWindowsLike: isWindowsLikeTerminal, toWSLForInsert,
@@ -1549,7 +1574,7 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
     geminiWslEditorReadyByTabRef: { current: {} },
     geminiExternalEditorShortcutByTabRef: { current: {} },
     sendMode,
-    tm: { sendTextAndEnter: vi.fn(send), isPtyBound: () => true, hasPendingTerminalOutput: () => false,
+    tm: { sendTextAndEnter: vi.fn(send), isPtyBound: () => true, readCodexState: () => "idle", hasPendingTerminalOutput: () => false,
       isPtyResizeReplayWindowActive: () => false, getTerminalScreenRevision: () => 2,
       readTerminalCursorTextSnapshot: vi.fn(() => ({ lines: ["──────", "› /model demo"], cursorAbsY: 1, startAbsY: 0 })) },
     TerminalPasteError,
@@ -1564,7 +1589,8 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
     userInputCountByTabIdRef: { current: {} },
     enqueueAutoCommit: vi.fn(),
   };
-  const sendCommand = new Function(...Object.keys(deps), `${sendSource}\nreturn sendCommand;`)(...Object.values(deps)) as (task?: ScheduledMessage, linked?: false | "send" | "reply") => Promise<boolean>;
+  const sendCommand = new Function(...Object.keys(deps), `${sendSource}\nreturn sendCommand;`)(...Object.values(deps)) as
+    (task?: ScheduledMessage, linked?: false | "send" | "reply", held?: (reason: ScheduledMessage["error"], unsent: boolean) => void) => Promise<boolean>;
   return { deps, write, sendCommand, readDraft: () => drafts.example, editDraft: (text: string) => { drafts = { example: text }; } };
 }
 
@@ -1752,10 +1778,32 @@ describe("应用发送入口的失败与并发处理", () => {
     expect(h.readDraft()).toBe("待发送正文");
   });
 
-  it.each(["codex-limit", "grok-picture", "editor-timeout"])("AI 主动发送保留原有的 %s 专项提示", async reason => {
+  it.each(["codex-limit", "grok-picture"])("AI 主动发送保留原有的 %s 专项提示", async reason => {
     const h = createSendHarness(async () => { throw new TerminalPasteError(reason); });
     expect(await h.sendCommand(scheduledTask(), "send")).toBe(false);
     expect(h.deps.showNotice).toHaveBeenCalledOnce();
+  });
+
+  it.each(["editor-timeout", "paste-timeout", "native-paste-timeout"])("联动 %s 由目标标签提示，不弹全局对话框或覆盖手动草稿", async reason => {
+    const h = createSendHarness(async () => { throw new TerminalPasteError(reason); });
+    const held = vi.fn();
+    expect(await h.sendCommand(scheduledTask(), "send", held)).toBe(false);
+    expect(held).toHaveBeenCalledWith("draftTimeout", false);
+    expect(h.deps.showNotice).not.toHaveBeenCalled();
+    expect(h.readDraft()).toBe("待发送正文");
+  });
+
+  it("只有同一终端成功提交相同正文才收起未发送提示", async () => {
+    const h = createSendHarness(async () => true);
+    const task = scheduledTask();
+    expect(await h.sendCommand(task, "send")).toBe(true);
+    const clear = h.deps.setHeldReplies.mock.calls[0][0];
+    const held = { pid: task.ptyId, action: { mode: "send", text: task.text } };
+    expect(clear({ example: held })).toEqual({});
+    for (const other of [{ ...held, pid: "other" }, { ...held, action: { mode: "send", text: "另一条" } },
+      { ...held, action: { ...held.action, mode: "reply" } }]) {
+      expect(clear({ example: other })).toEqual({ example: other });
+    }
   });
 
   it("发送中引擎退出时保留草稿，重连前拒绝再次发送", async () => {
@@ -2009,14 +2057,15 @@ describe("取消预约后的草稿恢复", () => {
 describe("自动发送期间引擎状态变化", () => {
   afterEach(() => { vi.useRealTimers(); createTerminalAdapter.mockReset(); delete (window as any).host; });
 
-  /** 用真实的投递、领取、发送入口和终端管理器搭建，适配器和线上一样只提供 Claude 的状态。 */
-  function createStatusHarness(provider: BuiltInAgentProviderId = "codex", working?: string[]) {
+  /** 使用真实投递入口和终端管理器，Codex 的重接状态随终端快照送达。 */
+  function createStatusHarness(provider: BuiltInAgentProviderId = "codex", working?: string[], withEditor = true) {
     vi.useFakeTimers();
     const h = createSendHarness(async () => true);
     h.deps.activeTab.providerId = h.deps.tabsByProjectRef.current.project[0].providerId = provider;
-    const listeners = new Set<(data: string) => void>();
+    type Listener = (data: string, snapshot?: boolean, state?: CodexProgramState) => void;
+    const listeners = new Set<Listener>();
     const outputs = new Set<(data: string) => void>();
-    const emit = (data: string) => listeners.forEach(listener => listener(data));
+    const emit = (data: string, snapshot?: boolean, state?: CodexProgramState) => listeners.forEach(listener => listener(data, snapshot, state));
     const empty = provider === "gemini" ? ["▄▄▄▄▄", "> Type your message or @path/to/file", "▀▀▀▀▀", "sandbox /model"]
       : provider === "grok" ? ["╭──────╮", "│ ❯  │", "╰── Demo (low) ──╯"]
       : ["──────", provider === "codex" ? "› Build anything" : provider === "claude" ? "❯" : ">", "──────", "? for shortcuts"];
@@ -2046,22 +2095,23 @@ describe("自动发送期间引擎状态变化", () => {
       readCursorTextSnapshot: () => ({ lines, text: lines.join("\n"), startAbsY: 0, cursorAbsY: lines === working ? 2 : 1, cursorX: 2 }),
     });
     const draft = vi.fn(async (_id: string, req: { op: string }) => {
-      if (req.op === "release") {
-        emit("\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l");
+      if (req.op === "release" && !events.skipEcho) {
+        emit("\x1b[?2004h\x1b[?1004h" + "x".repeat(100) + "\x1b[?2026l\x1b[?25h");
         fill();
       }
-      return { ok: true, token: "token", match: "exact" };
+      return { ok: true, token: "token", match: "exact", shortcut: "ctrlG" };
     });
-    // Antigravity 只有在没有编辑助手、必须直接粘贴时才拒收表情。
-    const tm = new TerminalManager(() => "pty-example", { write: h.write, draft: provider === "antigravity" ? undefined : draft, resize: vi.fn(), close: vi.fn(),
-      onData: (_id: string, listener: (data: string) => void) => { listeners.add(listener); return () => { listeners.delete(listener); }; } } as any, {});
+    const tm = new TerminalManager(() => "pty-example", { write: h.write, draft: withEditor ? draft : undefined, resize: vi.fn(), close: vi.fn(),
+      onData: (_id: string, listener: Listener) => { listeners.add(listener); return () => { listeners.delete(listener); }; } } as any, {});
     tm.ensurePersistentContainer("example");
     tm.setPty("example", "pty-example");
     vi.spyOn(tm, "isPtyResizeReplayWindowActive").mockReturnValue(false);
     const deps = { ...h.deps, tm, modelResponseChecks, agentPromptHasText, projectsRef: { current: [{ id: "project" }] }, isBuiltInAgentProviderId, hasPendingPromptInputForTab: () => false, useScheduledMessages,
       agentTurnTimerByTabRef: { current: provider === "codex" && !working ? { example: { status: "working", startedAt: 1 } } : {} }, codexProgramByTabRef: { current: {} },
       parseTerminalProgramStatus, pendingOscCompletionTimersRef: { current: {} }, codexIdleEvent: vi.fn(), clearPendingOscCompletion: vi.fn(),
-      signalControlTurn: vi.fn(), sendTrayEvent: vi.fn(), captureControlInput: vi.fn(), prepareClaudeTurn: vi.fn() };
+      completionSnapshotRef: { current: {} }, clearPendingForTab: vi.fn(),
+      signalControlTurn: vi.fn(), sendTrayEvent: vi.fn(), captureControlInput: vi.fn(), prepareClaudeTurn: vi.fn(),
+      getDirNodeLabel: () => "project", getProviderLabel: () => provider, holdReply: vi.fn() };
     const app = new Function(...Object.keys(deps), sendSource + readAppFunction("controlOwner") + readAppFunction("deliverControl")
       + readAppFunction("processCodexProgramStatus") + "\nfunction Subscriber() {" + readAppFunction("scheduledMessageTasks") + "return null; }"
       + "\nreturn { sendCommand, deliverControl, processCodexProgramStatus, Subscriber };")(...Object.values(deps));
@@ -2072,12 +2122,160 @@ describe("自动发送期间引擎状态变化", () => {
     };
     if (provider === "codex" && !working) setState("working");
     if (provider === "claude") setState("done");
-    return { app, tm, setState, events, showNotice: h.deps.showNotice, readDraft: h.readDraft,
+    return { app, tm, setState, emit, events, draft, type: () => outputs.forEach(listener => listener("a")), holdReply: deps.holdReply, showNotice: h.deps.showNotice, readDraft: h.readDraft,
       filled: () => filled, enters: () => h.write.mock.calls.filter(([, key]) => key === "\r").length };
   }
 
+  it.each(["空闲", "慢启动", "审批", "撤权", "仍在加载", "新标签直接发", "新标签超时"])("Codex 启动先画空框，收到主会话就绪信号后才填首条（%s）", async scene => {
+    const { app, tm, draft, setState, enters, readDraft, holdReply } = createStatusHarness("codex", []);
+    const initial = !scene.startsWith("新标签");
+    const title = scene === "慢启动" ? "" : scene === "新标签超时" ? ">_ OpenAI Codex" : ">_ OpenAI Codex (v0.180.0)";
+    const lines = [title, "loading", "", "──────", "› Ask Codex to do anything", "──────", "? for shortcuts"];
+    vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockImplementation(() => ({
+      lines, text: lines.join("\n"), cursorAbsY: 4, startAbsY: 0, endAbsY: lines.length - 1, cursorX: 2, bufferType: "normal",
+    }));
+    let allowed = true;
+    const text = "任务\n\n核对原文";
+    try {
+      const sent = app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", label: "", text }, async () => allowed, initial);
+      await vi.advanceTimersByTimeAsync(100);
+      if (scene !== "仍在加载") lines[1] = "project";
+      if (scene === "新标签超时") lines[0] = "";
+      app.processCodexProgramStatus("example", "state=idle:app=codex:id=child");
+      await vi.advanceTimersByTimeAsync(scene === "慢启动" ? 4500 : 400);
+      expect(draft).not.toHaveBeenCalled();
+      if (scene === "撤权") allowed = false;
+      const timeout = scene === "仍在加载" || scene === "新标签超时";
+      if (!timeout) setState(scene === "审批" ? "blocked" : "idle");
+      const ok = ["空闲", "慢启动", "新标签直接发"].includes(scene);
+      await vi.advanceTimersByTimeAsync(timeout ? 31000 : 700);
+      expect(await sent).toMatchObject({ ok });
+      expect(draft.mock.calls.filter(([, req]) => req.op === "write")).toHaveLength(ok ? 1 : 0);
+      expect(draft.mock.calls.filter(([, req]) => req.op === "read")).toHaveLength(ok ? 1 : 0);
+      expect(enters()).toBe(ok ? 1 : 0);
+      if (timeout) expect(holdReply).toHaveBeenCalledWith("example", "pty-example", expect.objectContaining({ text }), "sendUnsent");
+      else expect(holdReply).not.toHaveBeenCalled();
+      expect(readDraft()).toBe("待发送正文");
+    } finally { tm.disposeAll(false); }
+  });
+
+  it.each(["send", "reply"])("Codex 换窗或刷新后仅靠终端快照投递一次 %s", async mode => {
+    const { app, tm, emit, enters } = createStatusHarness("codex", []);
+    const lines = [">_ OpenAI Codex (v0.180.0)", "project", "", "──────", "› Ask Codex to do anything", "──────", "? for shortcuts"];
+    emit(lines.join("\n"), true, "idle");
+    vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockReturnValue({ lines, text: lines.join("\n"), cursorAbsY: 4,
+      startAbsY: 0, endAbsY: 6, cursorX: 2, bufferType: "normal" });
+    try {
+      const sent = app.deliverControl("pty-example", { op: "deliver", mode, event: mode === "reply" ? "done" : undefined,
+        replyId: "r", tabId: "example", label: "x", text: "任务" }, async () => true);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(await sent).toMatchObject({ ok: true, state: "submitted" });
+      expect(enters()).toBe(1);
+    } finally { tm.disposeAll(false); }
+  });
+
+  it.each(["working", "blocked", "error", "clear"] as const)("Codex 输出裁剪后页面仍是空闲，终端报告 %s 时不能放行", async state => {
+    const { app, tm, emit, draft, enters, setState } = createStatusHarness("codex", []);
+    try {
+      setState("idle");
+      emit("更新", false, state);
+      const sent = app.deliverControl("pty-example", { op: "deliver", mode: "reply", event: "done", label: "", text: "结果" }, async () => true);
+      await vi.advanceTimersByTimeAsync(10000);
+      expect(await sent).toMatchObject({ ok: false, deferred: true });
+      expect(draft).not.toHaveBeenCalled();
+      expect(enters()).toBe(0);
+    } finally { tm.disposeAll(false); }
+  });
+
+  it("Codex 换绑终端后不能继承上一个终端的空闲状态", () => {
+    const { tm, emit } = createStatusHarness("codex", []);
+    try {
+      emit("画面", true, "idle");
+      expect(tm.readCodexState("example")).toBe("idle");
+      tm.setPty("example", "replacement");
+      expect(tm.readCodexState("example")).toBeUndefined();
+    } finally { tm.disposeAll(false); }
+  });
+
+  it.each([30, 45])("Codex 新标签直接发，%i 行窗口只在主会话空闲后写入一次", async rows => {
+    const { app, tm, draft, enters, setState } = createStatusHarness("codex", []);
+    const all = [">_ OpenAI Codex (v0.180.0)", ...Array(rows - 7).fill(""), "──────", "› Ask Codex to do anything",
+      "──────", "  GPT-6 xhigh · Context 100% left", "? for shortcuts", ""];
+    const cursorAbsY = rows - 5;
+    vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockImplementation((_id, options) => {
+      const startAbsY = Math.max(0, cursorAbsY - (options?.linesBefore ?? 0));
+      const lines = all.slice(startAbsY);
+      return { lines, text: lines.join("\n"), cursorAbsY, startAbsY, endAbsY: rows - 1, cursorX: 2, bufferType: "alternate" };
+    });
+    try {
+      const sent = app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", label: "", text: "任务\n核对" }, async () => true);
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(draft).not.toHaveBeenCalled();
+      expect(enters()).toBe(0);
+      setState("idle");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(await sent).toMatchObject({ ok: true, state: "submitted" });
+      expect(draft.mock.calls.filter(([, req]) => req.op === "write")).toHaveLength(1);
+      expect(enters()).toBe(1);
+    } finally { tm.disposeAll(false); }
+  });
+
+  it.each(["灰色示例", "空行", "手动草稿", "新标签同名草稿", "加载中", "没有页脚", "审批"])("Codex 旧式界面没有就绪信号，只在完整空框投递（%s）", async scene => {
+    const { app, tm, draft, enters, readDraft } = createStatusHarness("codex", []);
+    const prompt = scene === "空行" ? "›" : scene === "新标签同名草稿" ? "› Build anything" : "› Explain this codebase";
+    const lines = ["╭─────────╮", "│ >_ OpenAI Codex (v0.115.0-alpha.27) │", "│    │", "│ model: gpt-5.4  /model to change │",
+      scene === "加载中" ? "│ loading │" : "│ directory: ~ │", "╰─────────╯", "", prompt, "",
+      scene === "没有页脚" ? "" : "  gpt-5.4 default · 100% left · ~"];
+    if (scene === "审批") lines.push("Enter to confirm");
+    vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockReturnValue({ lines, text: lines.join("\n"), startAbsY: 0, endAbsY: lines.length - 1,
+      cursorAbsY: 7, cursorX: 2, cursorTailDim: !scene.endsWith("草稿") && scene !== "空行", bufferType: "normal" });
+    try {
+      const sent = app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", text: "任务\n核对", label: "" }, async () => true, scene !== "新标签同名草稿");
+      await vi.advanceTimersByTimeAsync(31000);
+      const ok = scene === "灰色示例" || scene === "空行";
+      expect(await sent).toMatchObject({ ok });
+      expect(draft.mock.calls.filter(([, req]) => req.op === "write")).toHaveLength(ok ? 1 : 0);
+      expect(enters()).toBe(ok ? 1 : 0);
+      expect(readDraft()).toBe("待发送正文");
+    } finally { tm.disposeAll(false); }
+  });
+
+  describe.each(BUILT_IN_AGENT_PROVIDER_IDS)("%s 首条联动", provider => {
+    it.each(["正常", "启动超时", "新标签超时", "填写超时", "用户接手", "撤权", "换绑", "忙碌", "审批", "报错"])("%s时保护原文和手动草稿，不重复提交", async scene => {
+      const { app, tm, setState, type, draft, enters, holdReply, readDraft, showNotice, events } = createStatusHarness(provider, []);
+      const text = "第一行\n" + "核对".repeat(520);
+      const screen = vi.spyOn(tm, "readTerminalCursorTextSnapshot").mockReturnValue(null);
+      let allowed = true;
+      try {
+        const sent = app.deliverControl("pty-example", { op: "deliver", mode: "send", tabId: "example", text, label: "" }, async () => allowed, scene !== "新标签超时");
+        await vi.advanceTimersByTimeAsync(500);
+        expect(draft).not.toHaveBeenCalled();
+        if (scene === "撤权") allowed = false;
+        if (scene === "换绑") tm.setPty("example", "new");
+        if (scene === "用户接手") type();
+        if (scene === "报错") setState("error");
+        else if (scene === "忙碌" || scene === "审批") setState(scene === "忙碌" ? "working" : "blocked");
+        else if (provider === "codex") setState("idle");
+        if (scene !== "启动超时" && scene !== "新标签超时") screen.mockRestore();
+        events.skipEcho = scene === "填写超时";
+        await vi.advanceTimersByTimeAsync(31000);
+        const ok = scene === "正常";
+        expect(await sent).toMatchObject({ ok });
+        expect(draft.mock.calls.filter(([, req]) => req.op === "write")).toHaveLength(ok || events.skipEcho ? 1 : 0);
+        expect(draft.mock.calls.filter(([, req]) => req.op === "read")).toHaveLength(ok && provider !== "claude" ? 1 : 0);
+        expect(enters()).toBe(ok ? 1 : 0);
+        if (scene.endsWith("超时")) {
+          expect(holdReply).toHaveBeenCalledOnce();
+          expect(holdReply).toHaveBeenCalledWith("example", "pty-example", expect.objectContaining({ text }), events.skipEcho ? "sendPartial" : "sendUnsent");
+        } else expect(holdReply).not.toHaveBeenCalled();
+        expect(showNotice).not.toHaveBeenCalled();
+        expect(readDraft()).toBe("待发送正文");
+      } finally { tm.disposeAll(false); }
+    });
+  });
+
   it.each(["表情", "超长"])("Antigravity 拒收%s时仅提示一次来源和原文，不重试、不触碰草稿", async reason => {
-    const { app, tm, showNotice, readDraft, filled, enters } = createStatusHarness("antigravity");
+    const { app, tm, showNotice, readDraft, filled, enters } = createStatusHarness("antigravity", undefined, false);
     const text = reason === "表情" ? "结果🌸\n第二行" : "文".repeat(64000);
     try {
       const result = app.deliverControl("pty-example", { op: "deliver", mode: "reply", event: "done", label: "审查", text }, async () => true);
@@ -2099,7 +2297,8 @@ describe("自动发送期间引擎状态变化", () => {
     ["claude", ["esc to interrupt", "──────", "❯ 已有文字", "──────", "? for shortcuts"], false],
     ["claude", ["Enter to confirm", "──────", "❯", "──────", "? for shortcuts"], false],
   ] as const)("%s 联动回车后画面先于计时器进入工作状态，手动跟发只认空框 %j", async (provider, screen, ready) => {
-    const { app, tm, events, readDraft, enters } = createStatusHarness(provider, [...screen]);
+    const { app, tm, events, readDraft, enters, setState } = createStatusHarness(provider, [...screen]);
+    if (provider === "codex") setState("idle");
     let manual: Promise<boolean> | undefined;
     events.filled = count => { if (count === 1) manual = app.sendCommand(); };
     try {

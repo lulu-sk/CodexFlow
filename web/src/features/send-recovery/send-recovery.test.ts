@@ -22,7 +22,7 @@ afterEach(() => {
   expire();
 });
 
-it("回复提示共用发送结果栏，普通和全屏都能看原文，收起不会触发查看", async () => {
+it("联动提示共用发送结果栏，普通和全屏都能看原文，收起不会触发查看", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const i18n = createInstance();
   await i18n.use(ICU).init({ lng: "zh", resources: { zh: { terminal } } });
@@ -31,6 +31,8 @@ it("回复提示共用发送结果栏，普通和全屏都能看原文，收起�
     for (const [kind, fullscreen, title, detail] of [
       ["replyWaiting", false, "「示例」的回复到了", "终端里有没发出的文字，发出或清空后自动送达。"],
       ["replyPartial", true, "「示例」的回复可能没发全", "请看一下终端，不会自动重发。"],
+      ["sendUnsent", false, "「示例」未收到消息", "这次没能填入正文。请先对照原文和最新消息，确认仍未收到再发送。"],
+      ["sendPartial", true, "「示例」的消息可能已填入", "未能核对完整正文。请先查看终端输入区，避免重复发送。"],
     ] as const) {
       const onAction = vi.fn(), onClose = vi.fn();
       await act(() => root.render(createElement(I18nextProvider, { i18n }, createElement(SendNotice, { kind, name: "示例", fullscreen, onAction, onClose }))));

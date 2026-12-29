@@ -607,11 +607,11 @@ describe("TerminalAdapter（真实 xterm 键盘输入）", () => {
     expect(copy).toHaveBeenCalledWith(url, { preferBrowser: true });
   });
 
-  it("仅将光标后全部灰显的提示识别为建议，保留行首光标后的真草稿", async () => {
+  it.each(["❯\u00a0", "› "])("%s 仅将光标后全部灰显的提示识别为建议，保留行首光标后的真草稿", async prefix => {
     for (const [tail, dim] of [["\x1b[2mTry \"test\"", true], ["\x1b[2m运行 测试", true], ["运行 测试", false],
       ["\x1b[2m建议\x1b[0m字", false], ['Try "test"', false], ['\x1b[7mT\x1b[0;2mry "test"', true],
       ["\x1b[7m字", false], ["\x1b[7m首\x1b[0m字", false], ["\x1b[2m建\x1b[0;7m议", false]] as const) {
-      await renderTerminal("\r\x1b[2K❯\u00a0" + tail + "\x1b[0m\x1b[3G");
+      await renderTerminal("\r\x1b[2K" + prefix + tail + "\x1b[0m\x1b[3G");
       expect(adapter.readCursorTextSnapshot!({ physicalLines: true })?.cursorTailDim).toBe(dim);
     }
   });

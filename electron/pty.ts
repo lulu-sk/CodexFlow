@@ -3,6 +3,7 @@
 
 import os from 'node:os';
 import { CodexReplayModes, createCodexReplaySnapshot } from './codex/terminalReplay';
+import { parseTerminalProgramStatus, type CodexProgramState } from './terminalProgramStatus';
 import { parseModelOutput, type ModelReceiptReader } from './providers/modelReceipt';
 import type { AgyProfile } from "./antigravity/keyDirectory";
 import type { BuiltInAgentProviderId } from './providers/ids';
@@ -87,6 +88,29 @@ class PtyBacklogBuffer {
   private afterEnter = 0;
   private enteredAt = 0;
   private discardedModes?: CodexReplayModes;
+  private pendingStatus = "";
+  codexState?: CodexProgramState;
+
+  /** 状态可能跨输出块，且会早于画面被裁掉。只留主会话状态，不重播旧通知和正文。 */
+  private trackCodexStatus(chunk: string): void {
+    const data = this.pendingStatus + chunk;
+    const prefix = "\x1b]7501;";
+    this.pendingStatus = "";
+    if (!data.includes("\x1b")) return;
+    for (const match of data.matchAll(/\x1b\]7501;([^\x07\x1b]{1,8192})(?:\x07|\x1b\\)/g)) {
+      const status = parseTerminalProgramStatus(match[1]);
+      if (!status || status.id) continue;
+      if (status.state === "clear" || status.app === "codex") this.codexState = status.state;
+    }
+    // 最后一个 ESC 也可能是跨块结束符的前半段。
+    const start = data.lastIndexOf(prefix);
+    if (start >= 0 && data.length - start <= prefix.length + 8193 && /^[^\x07\x1b]*\x1b?$/.test(data.slice(start + prefix.length)))
+      this.pendingStatus = data.slice(start);
+    else {
+      const tail = data.slice(data.lastIndexOf("\x1b"));
+      if (prefix.startsWith(tail)) this.pendingStatus = tail;
+    }
+  }
 
   /** 只记本次提交的边界，不保存按键或另存终端输出。 */
   markEnter(): void {
@@ -131,6 +155,7 @@ class PtyBacklogBuffer {
     if (!this.maxChars) return;
     const s = String(data || "");
     if (!s) return;
+    if (this.provider === "codex") this.trackCodexStatus(s);
     this.chunks.push(s);
     this.afterEnter += s.length;
     this.totalChars += s.length;
@@ -175,6 +200,8 @@ class PtyBacklogBuffer {
   clear(): void {
     this.chunks = [];
     this.discardedModes = undefined;
+    this.pendingStatus = "";
+    this.codexState = undefined;
     this.afterEnter = this.enteredAt = 0;
     this.totalChars = 0;
   }
@@ -450,7 +477,8 @@ export class PTYManager {
       // 中文说明：不把提示字样注入到终端输出流，避免破坏 TUI 的屏幕状态；仅在调试时记录。
       try { dlog(`[pty] ipc.drop id=${id} dropped=${dropped}`); } catch {}
     }
-    this.sendToRenderer('pty:data', { id, data });
+    const codexState = this.getCodexState(id);
+    this.sendToRenderer('pty:data', codexState ? { id, data, codexState } : { id, data });
   }
 
   /**
@@ -599,6 +627,11 @@ export class PTYManager {
     const buf = this.backlogs.get(id);
     if (!buf) return "";
     return buf.readTail(maxChars);
+  }
+
+  /** 与终端同生共灭，窗口重接时无需等待下一次状态上报。 */
+  getCodexState(id: string): CodexProgramState | undefined {
+    return this.backlogs.get(id)?.codexState;
   }
 
   /** 先分发已合并的输出，再取同一时刻的屏幕快照；此后到达的片段只属于实时流。 */

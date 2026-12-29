@@ -161,11 +161,26 @@ function inputRow(snapshot: Screen, provider: BuiltInAgentProviderId, duringTurn
   return -1;
 }
 
+/** 旧式 Codex 不报告空闲。核对带框的启动信息、空输入行和上下文余量，灰色示例按空行处理。 */
+export function isClassicCodexPrompt(screen: Screen): boolean {
+  const row = screen.cursorAbsY - screen.startAbsY;
+  const { lines } = screen;
+  const line = lines[row] ?? "";
+  if (screen.cursorX !== 2 || !(line.trimEnd() === "›" || screen.cursorTailDim && /^›\s\S/.test(line))) return false;
+  const header = lines.findIndex(line => /^\s*│\s*>_ OpenAI Codex \(v[\w.-]+\)\s*│\s*$/.test(line));
+  if (header < 0 || header + 4 >= row || !/^\s*│\s*model:\s+\S.*│\s*$/.test(lines[header + 2])
+    || !/^\s*│\s*directory:\s+\S.*│\s*$/.test(lines[header + 3]) || !/^\s*╰─+╯\s*$/.test(lines[header + 4])) return false;
+  const footer = lines.slice(row + 1).filter(line => line.trim());
+  return footer.length === 1 && /^\s*gpt-\S+ .*· \d+% left · /.test(footer[0])
+    && modelPromptReady("›", lines.slice(header).join("\n"), "codex");
+}
+
 /** 联动投递与切换模型共用空输入框识别，禁止在普通命令行或授权页回车。 */
 export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
   const row = inputRow(screen, provider, duringTurn);
   if (row < 0 || !screen.lines[row]) return false;
   const line = screen.lines[row];
+  if (provider === "codex" && isClassicCodexPrompt(screen)) return true;
   // Claude 示例和下一句建议均为暗色。按空框复核边框、页脚及审批状态，不能仅凭示例文案放行。
   if (provider === "claude" && row === screen.cursorAbsY - screen.startAbsY && screen.cursorX === 2
     && screen.cursorTailDim && /^[>❯]\s\S/.test(line)) {
