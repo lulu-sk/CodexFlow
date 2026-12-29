@@ -1,5 +1,8 @@
 import { expect, it, vi } from "vitest";
-import { applyVolume, exportBitrate, visibleEvents } from "./recording-media";
+import { EncodedPacket, EncodedPacketSink, InputVideoTrack, type Input } from "mediabunny";
+import { exportBitrate, safeCuts, visibleEvents } from "./recording-media";
+import { accelerate, applyVolume } from "./recording-audio";
+import { arrange, continuousRuns, outputTime, segmentAt, sourceAt, speeds, splitClip, trimClip } from "./recording-edits";
 import { activeHints, cueText, isTyping } from "./recording-hints";
 import { recordingBitrate } from "../../../../electron/recording/encoding";
 import { pinAnchor } from "../../../../electron/captureGeometry";
@@ -18,8 +21,109 @@ it("录前估算遵守上下限，导出按实测帧率独立选档", () => {
 it("只保留启用且位于裁剪区间内的提示", () => {
   const style = { color: "red", size: 20, bottom: 10, duration: 500, clicks: false, keys: true };
   const events = ["L", "Ctrl+C", "Ctrl+V"].map((label, time) => ({ label, time, x: 0, y: 0 }));
-  expect(visibleEvents(events, { start: 0.001, end: 0.002 }, style)).toEqual([events[1]]);
-  expect(visibleEvents(events, null, { ...style, keys: false })).toEqual([]);
+  expect(visibleEvents(events, [{ start: 0.001, end: 0.002 }], style)).toEqual([events[1]]);
+  expect(visibleEvents(events, [{ start: 0, end: 1 }], { ...style, keys: false })).toEqual([]);
+  expect(visibleEvents(events, [{ start: 0, end: 0.001 }, { start: 0.002, end: 1 }], { ...style, clicks: true })).toEqual([events[0], events[2]]);
+});
+
+it("切开不丢帧，移除后接缝定位到右段，只有跟随整体的片段一起变速", () => {
+  const clips = [{ start: 1, end: 3 }, { start: 3, end: 6, speed: 1.5 }, { start: 8, end: 10 }];
+  const parts = arrange(clips, 2);
+  expect(parts.map(p => [p.offset, p.speed, p.runStart])).toEqual([[0, 2, 1], [1, 1.5, 1], [3, 2, 8]]);
+  expect(continuousRuns(parts).map(p => [p.start, p.end])).toEqual([[1, 6], [8, 10]]);
+  expect(outputTime(parts[0])).toBe(1);
+  expect(outputTime(parts[2])).toBe(4);
+  expect(arrange(clips, 4).map(p => p.speed)).toEqual([4, 1.5, 4]);
+  expect(segmentAt(parts, 7)).toBe(2);
+  expect(sourceAt(parts, -1)).toEqual({ index: 0, time: 1 });
+  expect(sourceAt(parts, 3)).toEqual({ index: 2, time: 8 });
+  expect(sourceAt(parts, 5)).toEqual({ index: 2, time: 10 });
+  for (const time of [1, 1.5, 3, 4.5, 8, 9, 10]) {
+    const index = segmentAt(parts, time);
+    expect(sourceAt(parts, outputTime(parts[index], time))).toEqual({ index, time });
+  }
+});
+
+it("连续调整两端可拖回原片，切开后各自保留范围和倍速，最短一帧", () => {
+  const original = { start: 0, end: 6, speed: 2 };
+  const clip = trimClip(trimClip(original, 1, false, 60), 5, true, 60);
+  expect(clip.bounds).toEqual({ start: 0, end: 6 });
+  expect(trimClip(trimClip(clip, 0, false, 60), 6, true, 60)).toMatchObject(original);
+  const [left, right] = splitClip(clip, 3);
+  expect(trimClip(left, 6, true, 60)).toMatchObject({ start: 1, end: 3, speed: 2, bounds: { start: 0, end: 3 } });
+  expect(trimClip(right, 0, false, 60)).toMatchObject({ start: 3, end: 5, speed: 2, bounds: { start: 3, end: 6 } });
+  expect(trimClip(left, 3, false, 60).start).toBeCloseTo(3 - 1 / 60);
+  expect(trimClip(right, 3, true, 60).end).toBeCloseTo(3 + 1 / 60);
+});
+
+it("普通录屏可精剪到两个独立帧之间，连续切开不重复编码，靠近独立帧时仍可无损裁剪", async () => {
+  const movie = { getPrimaryVideoTrack: async () => Object.create(InputVideoTrack.prototype) } as Input;
+  const key = vi.spyOn(EncodedPacketSink.prototype, "getKeyPacket").mockResolvedValue(new EncodedPacket(new Uint8Array(1), "key", 0, 1 / 60));
+  const next = vi.spyOn(EncodedPacketSink.prototype, "getNextKeyPacket").mockResolvedValue(new EncodedPacket(new Uint8Array(1), "key", 1, 1 / 60));
+  const packet = vi.spyOn(EncodedPacketSink.prototype, "getPacket").mockImplementation(async time =>
+    new EncodedPacket(new Uint8Array(1), "delta", Math.floor(time * 60) / 60, 1 / 60));
+  const signal = new AbortController().signal;
+  try {
+    expect(await safeCuts(movie, [{ start: 0.3, end: 0.4 }, { start: 0.4, end: 0.5 }], signal, true))
+      .toEqual([{ start: 0.3, end: 0.4, encode: true }, { start: 0.4, end: 0.5 }]);
+    expect(key).toHaveBeenCalledOnce();
+    expect(await safeCuts(movie, [{ start: 59 / 60, end: 2, snap: 0.02 }], signal, true)).toEqual([{ start: 1, end: 2 }]);
+    expect(await safeCuts(movie, [{ start: 59 / 60, end: 1, snap: 0.02 }], signal, true))
+      .toEqual([{ start: 59 / 60, end: 1, encode: true }]);
+    // 分片时间戳比标称帧号少一个刻度时，拖回接缝仍应连续。
+    expect(await safeCuts(movie, [{ start: 0, end: 0.5 - 1 / 60000 }, { start: 0.5, end: 1 }], signal, true))
+      .toEqual([{ start: 0, end: 0.5 }, { start: 0.5, end: 1 }]);
+  } finally {
+    key.mockRestore();
+    next.mockRestore();
+    packet.mockRestore();
+  }
+});
+
+it("无安全切点时不裁掉相连后段，恢复后两段共用一个真实帧边界", async () => {
+  const movie = { getPrimaryVideoTrack: async () => Object.create(InputVideoTrack.prototype) } as Input;
+  const key = vi.spyOn(EncodedPacketSink.prototype, "getKeyPacket").mockResolvedValueOnce(null)
+    .mockResolvedValue(new EncodedPacket(new Uint8Array(1), "key", 1, 0.25));
+  const packet = vi.spyOn(EncodedPacketSink.prototype, "getPacket").mockImplementation(async time =>
+    new EncodedPacket(new Uint8Array(1), "delta", Math.floor(time * 4) / 4, 0.25));
+  const signal = new AbortController().signal;
+  const clips = [{ start: 1.3, end: 1.6 }, { start: 1.6, end: 3 }];
+  try {
+    expect(await safeCuts(movie, clips, signal)).toEqual([null, null]);
+    clips[0].start = 1;
+    expect(await safeCuts(movie, clips, signal)).toEqual([{ start: 1, end: 1.5 }, { start: 1.5, end: 3 }]);
+    expect(key).toHaveBeenCalledTimes(2);
+  } finally {
+    key.mockRestore();
+    packet.mockRestore();
+  }
+});
+
+it.each(speeds)("%s 倍速按目标采样数收尾，左右声道保留音高和相位", async speed => {
+  const samples = 48037, frames = Math.round(samples / speed);
+  /** 以录屏音频包的大小生成左右反相的 440 赫兹测试音。 */
+  async function* tone() {
+    for (let i = 0; i < samples; i += 1024) {
+      const data = new Float32Array(Math.min(samples - i, 1024) * 2);
+      for (let j = 0; j < data.length; j += 2) {
+        data[j] = Math.sin((i + j / 2) * 2 * Math.PI * 440 / 48000);
+        data[j + 1] = -data[j];
+      }
+      yield data;
+    }
+  }
+  let written = 0, crossings = 0, last = 0, error = 0;
+  for await (const block of accelerate(tone(), speed, frames)) {
+    written += block.length / 2;
+    for (let j = 0; j < block.length; j += 2) {
+      if (last <= 0 && block[j] > 0) crossings++;
+      last = block[j];
+      error = Math.max(error, Math.abs(block[j] + block[j + 1]));
+    }
+  }
+  expect(written).toBe(frames);
+  expect(error).toBe(0);
+  expect(Math.abs(crossings - 440 * frames / 48000)).toBeLessThan(2);
 });
 
 it("快捷键和滚轮只显示最新一条并合并连续次数，点击各自显示", () => {

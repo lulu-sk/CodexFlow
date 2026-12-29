@@ -14,10 +14,13 @@ function call<T = void>(op: string, value?: unknown) {
 self.onmessage = ({ data }) => {
   if (data.abort) return abort.abort();
   if (data.op === "start") {
-    const { url, cut, events, style, gains, solo, mixed } = data;
-    void render({ call }, url, cut, events, style, gains, solo, abort.signal, (progress) =>
-      self.postMessage({ progress }), "source", mixed, data.share,
-    )
+    const { url, parts, events, style, gains, solo, mixed } = data;
+    let last = -1;
+    void render({ call }, url, parts, events, style, gains, solo, abort.signal, (progress) => {
+      const percent = Math.floor(progress * 100);
+      if (percent !== last) self.postMessage({ progress });
+      last = percent;
+    }, "source", mixed, data.share, data.encode)
       .then((path) => self.postMessage({ path }))
       .catch(() => self.postMessage({ failed: true }));
     return;

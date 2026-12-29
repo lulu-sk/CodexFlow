@@ -4,7 +4,8 @@ import { Check, Copy, Download, FolderOpen, Headphones, Link2, Loader2, MoreHori
 import type { Config } from "../../../../electron/recording/region";
 import type { Status } from "./recorder";
 import { useRecorderShape } from "./recorder-shape";
-import { audition, input, overlay, safeCut, visibleEvents, type Cut, type Style } from "./recording-media";
+import { audition, input, overlay, safeCuts, visibleEvents, type Style } from "./recording-media";
+import { arrange, outputTime, segmentAt, speeds, splitClip, trimClip, type Clip } from "./recording-edits";
 
 import { Btn, Confirm, Pop, Slider, Switch, Tip } from "./recorder-controls";
 import { isTyping } from "./recording-hints";
@@ -12,9 +13,12 @@ import Timeline, { clock } from "./recording-timeline";
 
 // 空值表示左键、右键和滚轮各用一种颜色。
 const swatches = ["", "#ff5533", "#ffd60a", "#30d158", "#0a84ff", "#ffffff"];
+// 播放器按微秒取整，向选区内偏移 0.1 毫秒，避免落在前一帧并反复跳回起点。
+const previewInset = 0.0001;
 const button = "flex items-center justify-center gap-1.5 rounded-apple-sm bg-white/[0.08] py-1.5 text-xs hover:bg-white/15";
 const section = "border-t border-white/[0.07] px-4 py-3";
 const heading = "mb-2 flex items-center gap-2 text-[12px] font-apple-semibold text-white/85";
+const selectClass = "rounded-apple-sm bg-white/[0.08] px-1.5 py-1 text-xs hover:bg-white/15";
 const check = <span className="flex size-5 items-center justify-center rounded-full bg-[#30d158]"><Check size={13} strokeWidth={3} className="text-black" /></span>;
 
 /** 主片与导出副本始终是不同的文件。 */
@@ -32,13 +36,27 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   const [time, at] = useState(0), [playing, play] = useState(false);
   const [menu, open] = useState(false), [confirming, setConfirming] = useState<false | "delete" | "trash">(false);
   const [hasMix, foundMix] = useState(false);
-  const duration = s.elapsed / 1000, aspect = c.box.w / c.box.h;
+  const duration = s.elapsed / 1000, aspect = c.box.w / c.box.h, fps = s.fps || c.fps;
   const mixed = !s.tracks.length && hasMix && !s.stemsFailed && s.warning !== "stems";
   const tracks = useMemo(() => mixed ? [-1] : s.tracks, [s.tracks, mixed]);
   const audio = s.url + (mixed ? "video" : "tracks");
-  const [range, select] = useState([0, s.elapsed / 1000]),
-    [cut, setCut] = useState<Cut | null>(null),
+  const full = { start: 0, end: duration };
+  const [clips, setClips] = useState<Clip[]>([{ ...full, bounds: full }]),
+    [cuts, setCuts] = useState<Awaited<ReturnType<typeof safeCuts>>>(),
+    [selected, select] = useState(0), [speed, setSpeed] = useState(1),
+    [dragging, setDragging] = useState(false),
     [mix, adjust] = useState<(number | undefined)[]>();
+  const invalid = cuts?.indexOf(null) ?? -1, ready = !!cuts && invalid < 0;
+  const encode = cuts?.some(cut => cut?.encode);
+  const aligned = useMemo(() => clips.map((clip, i) => {
+    const cut = cuts?.[i];
+    return cut ? { ...clip, start: cut.start, end: cut.end, snap: 0 } : clip;
+  }), [clips, cuts]);
+  // 刻度保留被裁掉的画面，成片时长和导出只计算保留的部分。
+  const view = useMemo(() => arrange(clips.map(clip => ({ ...clip, ...clip.bounds })), speed), [clips, speed]);
+  const span = outputTime(view.at(-1)!);
+  const parts = useMemo(() => arrange(aligned, speed), [aligned, speed]);
+  const part = parts[selected], last = parts.at(-1)!, len = outputTime(last);
   // 仅覆盖实际调过的轨道，其余轨道沿用录制时的音量曲线。
   const curves = useMemo(() => tracks.map((source, i) => {
     if (mix?.[i] !== undefined) return [[0, mix[i]]];
@@ -50,6 +68,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     [saved, save] = useState({ key: "", path: "", bytes: 0 });
   const video = useRef<HTMLVideoElement>(null),
     canvas = useRef<HTMLCanvasElement>(null),
+    playhead = useRef<HTMLDivElement>(null),
     controller = useRef<AbortController>();
   const movie = useMemo(() => input(s.url + "video"), [s.url]);
   const [solo, listen] = useState<number>();
@@ -80,7 +99,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   }, [s.tracks, movie]);
   useEffect(() => {
     const v = video.current;
-    if (!editing || !v || !cut || !tracks.length || (!mix && solo === undefined)) return;
+    if (!editing || !v || !ready || !tracks.length || (!mix && solo === undefined)) return;
     const gains = solo === undefined ? curves : tracks.map((_, i) => [[0, solo === i ? 100 : 0]]);
     let abort: AbortController | undefined;
     const stop = () => abort?.abort();
@@ -89,7 +108,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       stop();
       if (v!.paused) return;
       abort = new AbortController();
-      void audition(v!, audio, gains, cut!.end, abort.signal).catch(() => notify("audio"));
+      void audition(v!, audio, gains, parts, abort.signal).catch(() => notify("audio"));
     }
     v.muted = true;
     v.addEventListener("playing", play);
@@ -103,7 +122,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       v.removeEventListener("seeking", stop);
       v.removeEventListener("pause", stop);
     };
-  }, [mix, solo, editing, cut, tracks, curves, audio]);
+  }, [mix, solo, editing, ready, parts, tracks, curves, audio]);
   useEffect(() => () => movie.dispose(), [movie]);
   useEffect(() => {
     if (!tracks.length) {
@@ -112,35 +131,45 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     }
   }, [tracks.length]);
   useEffect(() => {
-    let active = true;
-    setCut(null);
-    const timer = setTimeout(() => void safeCut(movie, range[0], range[1])
-      .then((value) => {
-        if (active) setCut(value);
-      })
-      .catch(() => { if (active) notify("failed"); }), 30);
-    return () => {
-      clearTimeout(timer);
-      active = false;
-    };
-  }, [movie, range]);
-  useEffect(() => {
-    const v = video.current;
-    if (!v || !cut || !editing) return;
-    if (v.currentTime < cut.start || v.currentTime > cut.end) v.currentTime = cut.start;
-  }, [cut, editing]);
+    if (cuts || dragging) return;
+    const abort = new AbortController();
+    void safeCuts(movie, clips, abort.signal, !s.hdr).then(value => {
+      if (!abort.signal.aborted) setCuts(value);
+    }).catch(() => { if (!abort.signal.aborted) notify("failed"); });
+    return () => abort.abort();
+  }, [movie, clips, dragging, cuts, s.hdr]);
   useEffect(() => {
     const v = video.current, ctx = canvas.current?.getContext("2d");
     if (!v || !ctx || !editing) return;
-    let id = 0;
-    /** 仅在播放或跳转时重绘，不在暂停时持续刷新 4K 画布。 */
+    let id = 0, held = false;
+    /** 连续切点只切换倍速，遇到空隙才跳转，暂停时不持续刷新画布。 */
     function paint() {
       cancelAnimationFrame(id);
-      if (cut && v!.currentTime >= cut.end) v!.pause();
-      ctx!.clearRect(0, 0, c.box.w, c.box.h);
-      if (cut) overlay(ctx!, events, style, v!.currentTime, cut.start);
+      const i = v!.paused ? selected : segmentAt(parts, v!.currentTime);
+      const current = parts[i];
+      if (ready && !v!.paused) {
+        if (i !== selected) select(i);
+        if (v!.playbackRate !== current.speed) v!.playbackRate = current.speed;
+        if (v!.currentTime < current.start) v!.currentTime = current.start + previewInset;
+        else if (v!.currentTime >= current.end) {
+          v!.pause();
+          v!.currentTime = current.end - previewInset;
+        }
+        // 只移动播放头，不让音轨和整个面板跟着每帧重绘。
+        if (playhead.current) playhead.current.style.left = outputTime(view[i], v!.currentTime) / span * 100 + "%";
+      }
+      // 播放器会提前合成后续画面。只在跳切前用现有提示层保留一帧，声音和时钟继续走到切点。
+      const cut = current.end < (parts[i + 1]?.start ?? duration) - 0.001;
+      const hold = ready && cut && !v!.paused && v!.readyState >= 2 && current.end - v!.currentTime <= current.speed * 0.05;
+      if (!v!.seeking && !(held && hold)) {
+        if (events.length || held) ctx!.clearRect(0, 0, c.box.w, c.box.h);
+        if (hold) ctx!.drawImage(v!, 0, 0, c.box.w, c.box.h);
+        if (events.length) overlay(ctx!, events, style, v!.currentTime, current.runStart);
+        held = hold;
+      }
       if (!v!.paused) id = requestAnimationFrame(paint);
     }
+    if (!events.length) ctx.clearRect(0, 0, c.box.w, c.box.h);
     paint();
     v.addEventListener("seeked", paint);
     v.addEventListener("play", paint);
@@ -149,14 +178,13 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       v.removeEventListener("seeked", paint);
       v.removeEventListener("play", paint);
     };
-  }, [editing, events, style, cut, c.box]);
-  const visible = useMemo(
-    () => visibleEvents(events, cut, style),
-    [events, cut, style],
-  );
-  const changed = !!mix || range[0] > 0 || range[1] < s.elapsed / 1000;
-  const key = useMemo(() => JSON.stringify({ cut, visible, style, mix }), [cut, visible, style, mix]),
-    version = saved.key === key ? saved.path : "",
+  }, [editing, events, style, ready, parts, selected, c.box, view, span, duration]);
+  const visible = useMemo(() => ready ? visibleEvents(events, parts, style) : [], [events, ready, parts, style]);
+  // 主进程将原片时长向上取整到毫秒。仅切开、不改内容时可直接使用原片。
+  const trimmed = parts[0].start > 0 || duration - last.end >= 0.001 || parts.some((p, i) => i && p.start !== parts[i - 1].end);
+  const changed = !!mix || trimmed || parts.some(p => p.speed !== 1);
+  const key = useMemo(() => ready ? JSON.stringify({ parts, visible, style, mix }) : "", [ready, parts, visible, style, mix]),
+    version = key && saved.key === key ? saved.path : "",
     needsExport = !version && (visible.length > 0 || changed);
   /** 文件丢失和剪贴板被占用均明确提示。 */
   async function action(op: string, value?: string | number) {
@@ -170,7 +198,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   }
   /** 导出前固定编辑快照，取消后保留原片。 */
   async function generate(solo?: number, after = "copy", share = false) {
-    if (!cut || controller.current) return;
+    if (!ready || controller.current) return;
     video.current?.pause();
     setProgress(0);
     notify("");
@@ -196,11 +224,11 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
         job.postMessage({
           op: "start",
           url: s.url,
-          cut,
+          parts,
           events: visible,
           style,
           gains: solo === undefined && mix ? curves : undefined,
-          solo, mixed, share,
+          solo, mixed, share, encode,
         });
       });
       if (solo !== undefined) notify("saved");
@@ -218,46 +246,89 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
       setProgress(undefined);
     }
   }
-  const trimmed = range[0] > 0 || range[1] < duration;
-  const len = cut ? cut.end - cut.start : 0;
   const source = version || s.file;
   const name = source.split(/[\\/]/).pop();
   const folder = s.file.slice(0, Math.max(s.file.lastIndexOf("/"), s.file.lastIndexOf("\\")));
   const bytes = version ? saved.bytes : s.fileBytes;
   const info = <>{s.hdr && (version && visible.length ? "SDR · H.264 · " : "HDR · HEVC Main 10 · ")}{c.box.w} × {c.box.h}{s.fps && <> · {s.fps} {t("reviewA.frames")}</>}{!!bytes && <> · {(bytes / 1048576).toFixed(1)} MB</>}</>;
-  const lanes = tracks.map((id, i) => {
+  const lanes = useMemo(() => tracks.map((id, i) => {
     const active = c.gains.flatMap((g, j) => g >= 0 ? [j] : []);
     const sourceId = id === -1 && active.length === 1 ? active[0] : id;
     return {
-      name: sourceId < 0 ? t("reviewA.mix") : label([active.includes(1) ? "other" : "system", "appSound", "mic"][sourceId]),
+      name: sourceId < 0 ? t("reviewA.mix") : t("rec." + [active.includes(1) ? "other" : "system", "appSound", "mic"][sourceId]),
       gain: curves[i][0][1], curve: curves[i], muted: solo !== undefined && solo !== i,
     };
-  });
+  }), [tracks, curves, c.gains, solo, t]);
   /** 只在用户实际修改音量时改写录制曲线。 */
   function gain(i: number, value: number) {
     adjust(tracks.map((_, k) => k === i ? value : mix?.[k]));
   }
-  /** 选区拖动期间预览实际拖到的帧，松开后再校正为安全切点。 */
-  function seek(time: number) {
+  /** 只有定位操作改变预览帧，裁剪手柄和播放头互不牵动。 */
+  function position(time: number, index: number) {
     const v = video.current;
-    if (!v || busy) return;
-    v.pause();
-    v.currentTime = time;
-    at(time);
-  }
-  /** 修改端点时阻止旧的安全切点被用于导出。 */
-  function trim(next: number[], end = false) {
     if (busy) return;
-    setCut(null);
-    select(next);
-    seek(next[end ? 1 : 0]);
+    v?.pause();
+    if (v && Math.abs(v.currentTime - time) > 1e-6) v.currentTime = time;
+    at(time);
+    select(index);
   }
-  /** 播放只在实际可导出的完整帧区间内循环起播。 */
+  /** 端点变动即停用旧导出，松手后再读取真实帧边界。 */
+  function update(next: Clip[], index: number, time?: number) {
+    if (busy) return;
+    setCuts(undefined);
+    setClips(next);
+    if (time !== undefined) position(time, index);
+    else video.current?.pause();
+  }
+  /** 只改当前段，保留其他片段和倍速。 */
+  function trim(value: number, end: boolean, snap = 0) {
+    const next = aligned.slice();
+    const clip = trimClip(next[selected], value, end, fps, snap);
+    if (Math.round(clip.start * fps) === Math.round(part.start * fps) && Math.round(clip.end * fps) === Math.round(part.end * fps)) return;
+    next[selected] = clip;
+    update(next, selected);
+  }
+  /** 切开后两侧至少各留一帧。 */
+  function canSplit(at: number) {
+    const frame = Math.round(at * fps);
+    return ready && frame > Math.round(part.start * fps) && frame < Math.round(part.end * fps);
+  }
+  /** 新片段继承原片段的倍速设置。播放中按实时位置切开。 */
+  function split() {
+    const point = Math.round((video.current?.currentTime ?? time) * fps) / fps;
+    if (!canSplit(point)) return;
+    const next = aligned.slice(), clip = next[selected];
+    next.splice(selected, 1, ...splitClip(clip, point));
+    update(next, selected + 1, point);
+  }
+  /** 只移除剪辑列表中的片段，不修改原文件。 */
+  function removePart() {
+    if (parts.length < 2) return;
+    const next = aligned.filter((_, i) => i !== selected);
+    const index = Math.min(selected, next.length - 1);
+    // 只剩一段时让唯一的倍速控件接管现有速度。
+    if (next.length === 1 && next[0].speed !== undefined) {
+      setSpeed(next[0].speed);
+      next[0] = { ...next[0], speed: undefined };
+    }
+    update(next, index, index === selected ? next[index].start : next[index].end);
+  }
+  /** 还原时间轴，不影响独立调音和键鼠提示。 */
+  function reset() {
+    setSpeed(1);
+    update([{ ...full, bounds: full }], 0, 0);
+  }
+  /** 从当前播放头继续，到成片末尾后从首段重播。 */
   function toggle() {
     const v = video.current;
-    if (!v || !cut || busy) return;
+    if (!v || !ready || busy) return;
     if (!v.paused) return v.pause();
-    if (v.currentTime >= cut.end - 0.001 || v.currentTime < cut.start) v.currentTime = cut.start;
+    const current = v.currentTime >= last.end - 0.001 ? parts[0] : parts[segmentAt(parts, v.currentTime)];
+    // 单帧直接显示保留画面，等待下一次屏幕刷新再暂停会越过终点。
+    if (current === last && current.end - current.start <= 1 / fps + previewInset)
+      return position(current.end - previewInset, parts.length - 1);
+    if (v.currentTime >= last.end - 0.001 || v.currentTime < current.start) v.currentTime = current.start + previewInset;
+    v.playbackRate = current.speed;
     void v.play().catch(() => notify("failed"));
   }
   /** 卡片与剪辑窗口共用修改和导出状态，关闭剪辑只停止播放。 */
@@ -266,7 +337,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
     play(false);
     listen(undefined);
     open(false);
-    at(cut?.start ?? 0);
+    setDragging(false);
     edit(on);
   }
   useEffect(() => {
@@ -277,9 +348,12 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
         else if (menu) open(false);
         else if (editing) review(false);
         else void action("close");
-      } else if (e.code === "Space" && editing && !confirming && !(e.target instanceof HTMLInputElement)) {
-        e.preventDefault();
-        if (!e.repeat) toggle();
+      } else if (editing && !busy && !dragging && !confirming && !(e.target instanceof HTMLInputElement || e.target instanceof HTMLSelectElement)) {
+        const command = e.code === "Space" ? toggle : e.code === "Delete" ? removePart : e.ctrlKey && e.code === "KeyB" ? split : undefined;
+        if (command) {
+          e.preventDefault();
+          if (!e.repeat) command();
+        }
       }
     }
     window.addEventListener("keydown", key);
@@ -288,11 +362,11 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
   /** 原片始终保留。需要提示或剪辑时先生成，再把实际发布的文件交给复制或另存。 */
   function output(op: "copy" | "saveAs" | "path") {
     open(false);
-    if (busy || !cut) return;
+    if (busy || !ready) return;
     if (needsExport) void generate(undefined, op);
     else void action(op, version);
   }
-  const copy = <button data-rec="copy" disabled={busy || !cut} onClick={() => output("copy")}
+  const copy = <button data-rec="copy" disabled={busy || !ready} onClick={() => output("copy")}
     className={"primary relative flex items-center justify-center overflow-hidden bg-[var(--cf-accent)] font-apple-medium text-white hover:bg-[var(--cf-accent-hover)] disabled:cursor-default " + (editing ? "h-10 w-full gap-2 rounded-apple text-[14px]" : "h-8 flex-1 gap-1.5 rounded-apple-sm text-[13px]")}>
     {busy ? <><span className="absolute inset-y-0 left-0 bg-white/20" style={{ width: progress * 100 + "%" }} /><Loader2 size={14} className="animate-spin" />{t("reviewA.exporting")} {Math.round(progress * 100)}%</>
       : <><Copy size={editing ? 15 : 14} />{editing && needsExport ? t(changed ? "reviewA.cutCopy" : "reviewA.effectsCopy") : label("copy")}</>}
@@ -312,7 +386,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
         <button className="group relative block w-full overflow-hidden bg-black" onClick={() => review(true)} aria-label={label("preview")}>
           <div className="w-[340px] max-w-[calc(100vw-40px)]" style={{ aspectRatio: Math.max(aspect, 1.3) }}>
           {!editing && duration <= 600 && <video muted src={s.url + "video"} className="block size-full object-cover"
-            onLoadedMetadata={e => { e.currentTarget.currentTime = cut ? (cut.start + cut.end) / 2 : duration / 2; }} />}
+            onLoadedMetadata={e => { e.currentTarget.currentTime = (part.start + part.end) / 2; }} />}
           </div>
           <span className="absolute inset-0 flex items-center justify-center bg-black/10 transition-colors group-hover:bg-black/35">
             <span className="flex size-11 items-center justify-center rounded-full bg-black/55 text-white ring-1 ring-white/20 backdrop-blur transition-transform group-hover:scale-110"><Play size={18} fill="currentColor" className="ml-0.5" /></span>
@@ -327,7 +401,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
           <div className="mt-1.5 truncate select-text text-xs text-white/75" title={source}>{name}</div>
           <div className="mt-0.5 text-[11px] tabular-nums text-white/45">{info}</div>
           {warnings}
-          {s.hdr && !visible.length && <button data-rec="share-copy" className="mt-2 text-xs text-[#4da3ff]" disabled={busy || !cut}
+          {s.hdr && !visible.length && <button data-rec="share-copy" className="mt-2 text-xs text-[#4da3ff]" disabled={busy || !ready}
             onClick={() => void generate(undefined, "copy", true)}>{t("barA.share")} · SDR / H.264</button>}
           {needsExport && <div className="mt-2.5 flex items-center gap-1.5 rounded-apple-sm bg-white/[0.05] px-2 py-1.5 text-[11px] text-white/65">
             <MousePointerClick size={13} className="text-[#4da3ff]" />{changed ? t("reviewA.cardChanges") : t("reviewA.cardHints", { total: visible.length })}
@@ -343,7 +417,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                 {([[Copy, s.burned ? label("clean") : t("reviewA.original"), "copy"], [Link2, t("reviewA.filePath"), "path"],
                   [Download, t("reviewA.saveAs"), "saveAs"], [Trash2, t("reviewA.removeData"), "delete"],
                   [Trash2, t("reviewA.trash"), "trash"]] as const).map(([Icon, text, op]) =>
-                  <button key={op} data-rec={"menu-" + op} disabled={op === "delete" ? !s.bytes : (op === "saveAs" || op === "path") && !cut} onClick={() => {
+                  <button key={op} data-rec={"menu-" + op} disabled={op === "delete" ? !s.bytes : (op === "saveAs" || op === "path") && !ready} onClick={() => {
                     open(false);
                     if (op === "delete" || op === "trash") setConfirming(op);
                     else if (op === "saveAs" || op === "path") output(op);
@@ -368,40 +442,78 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
             <div ref={stage} className="flex min-h-0 flex-1 items-center justify-center">
               <button className="group relative cursor-pointer overflow-hidden rounded-apple bg-black shadow-apple-dark" aria-label={playing ? label("pause") : t("reviewA.play")} onClick={toggle} style={{ width: stageWidth, aspectRatio: aspect }}>
                 <video className="block size-full" ref={video} src={s.url + "video"} onError={() => notify("failed")}
-                  onPlay={() => play(true)} onPause={() => play(false)} onTimeUpdate={e => at(e.currentTarget.currentTime)}
-                  onLoadedMetadata={e => { e.currentTarget.currentTime = cut?.start ?? 0; }} />
+                  onPlay={() => play(true)} onPause={e => { play(false); at(e.currentTarget.currentTime); }} onTimeUpdate={e => at(e.currentTarget.currentTime)}
+                  onLoadedMetadata={e => { e.currentTarget.currentTime = time; }} />
                 <canvas className="pointer-events-none absolute inset-0 size-full" width={c.box.w} height={c.box.h} ref={canvas} />
                 {!playing && <span className="absolute inset-0 flex items-center justify-center"><span className="flex size-14 items-center justify-center rounded-full bg-black/55 ring-1 ring-white/20 backdrop-blur transition-transform group-hover:scale-105"><Play size={24} fill="currentColor" className="ml-1" /></span></span>}
               </button>
             </div>
             <div className="mt-3 flex flex-wrap items-center gap-2 text-xs">
-              <Btn data-rec="play" tip={playing ? label("pause") : t("reviewA.play")} kbd={t("reviewA.space")} onClick={toggle} disabled={!cut} className="!rounded-full bg-white/10">{playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}</Btn>
-              <span className="tabular-nums text-white/80">{clock(Math.max(0, time - (cut?.start ?? 0)), true)}<span className="text-white/40"> / {clock(len, true)}</span></span>
-              <span className="ml-auto flex items-center gap-1">
-                <button onClick={() => trim([Math.min(time, range[1]), range[1]])} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 hover:text-white">[ {t("reviewA.startHere")}</button>
-                <button onClick={() => trim([range[0], Math.max(range[0], Math.min(duration, time))], true)} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 hover:text-white">{t("reviewA.endHere")} ]</button>
-                {trimmed && <button onClick={() => trim([0, duration])} className="rounded-apple-sm px-2 py-1 text-[#4da3ff] hover:bg-white/10">{t("reviewA.reset")}</button>}
+              <Btn data-rec="play" tip={playing ? label("pause") : t("reviewA.play")} kbd={t("reviewA.space")} onClick={toggle} disabled={!ready} className="!rounded-full bg-white/10">{playing ? <Pause size={15} fill="currentColor" /> : <Play size={15} fill="currentColor" />}</Btn>
+              <span className="tabular-nums text-white/80">{t("reviewA.sourceTime")} {clock(time, true)}<span className="text-white/50"> · {t("reviewA.outputDuration")} {clock(len, true)}</span></span>
+              <span className="mx-1 h-4 w-px bg-white/15" />
+              <Btn data-rec="split" tip={t("reviewA.split")} kbd="Ctrl+B" onClick={split} disabled={!canSplit(time)} className="!h-7 bg-white/10"><Scissors size={14} />{t("reviewA.split")}</Btn>
+              {parts.length > 1 && <Btn data-rec="remove-part" tip={t("reviewA.removePart")} kbd="Delete" className="!h-7 hover:text-[#ff6961]" onClick={removePart}><Trash2 size={14} />{t("reviewA.removePart")}</Btn>}
+              <span className="ml-auto flex flex-wrap items-center gap-1">
+                <button onClick={() => trim(time, false)} disabled={time === part.start || time >= part.end} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 disabled:opacity-40">[ {t("reviewA.startHere")}</button>
+                <button onClick={() => trim(time, true)} disabled={time <= part.start || time === part.end} className="rounded-apple-sm px-2 py-1 text-white/70 hover:bg-white/10 disabled:opacity-40">{t("reviewA.endHere")} ]</button>
+                <button data-rec="reset" onClick={reset} disabled={!trimmed && parts.length === 1 && speed === 1 && invalid < 0} className="rounded-apple-sm px-2 py-1 text-[#4da3ff] hover:bg-white/10 disabled:opacity-40">{t("reviewA.reset")}</button>
               </span>
             </div>
             <div className="mt-2 rounded-apple bg-black/25 p-3">
-              <Timeline movie={movie} duration={duration} range={range} aspect={aspect} time={time} trim={trim} seek={seek} audio={audio} lanes={lanes} events={events} style={style} remove={i => action("removeCue", i)} />
-              {(trimmed || !cut) && <div className="mt-2 text-[11px] text-white/60">{cut ? label("actual") + " " + cut.start.toFixed(3) + " – " + cut.end.toFixed(3) + "s" : label("short")}</div>}
+              <Timeline movie={movie} view={view} parts={parts} fps={fps} selected={selected} aspect={aspect} time={time} trim={trim} playhead={playhead}
+                dragging={active => { if (active) video.current?.pause(); setDragging(active); }} seek={position} audio={audio} lanes={lanes} events={events} style={style} remove={i => action("removeCue", i)} />
+              <div className="mt-2 flex flex-wrap items-center gap-2 text-xs text-white/70">
+                <label className="flex items-center gap-1.5">{t("reviewA.speed")}
+                  <select data-rec="speed" className={selectClass} value={speed} onChange={e => setSpeed(+e.target.value)}>
+                    {speeds.map(v => <option key={v} value={v}>{v}×</option>)}
+                  </select>
+                </label>
+                {parts.length > 1 && <label className="ml-1 flex items-center gap-1.5 border-l border-white/15 pl-3">
+                  {t("reviewA.partSpeed", { index: selected + 1 })}
+                  <select data-rec="part-speed" className={selectClass} value={clips[selected].speed ?? ""} onChange={e => {
+                    const rate = e.target.value;
+                    setClips(clips.map((clip, i) => i === selected ? { ...clip, speed: rate ? +rate : undefined } : clip));
+                  }}>
+                    <option value="">{t("reviewA.inherit")}</option>
+                    {speeds.map(v => <option key={v} value={v}>{v}×</option>)}
+                  </select>
+                </label>}
+                <span className="ml-auto flex items-center gap-2 tabular-nums text-white/70">
+                  {[part.start, part.end].map((value, i) => <label key={i} className="flex items-center gap-1">
+                    {label(i ? "end" : "from")}
+                    <input key={selected + ":" + value} data-rec={i ? "end-time" : "from-time"} defaultValue={value.toFixed(3)} inputMode="decimal"
+                      className="w-[11ch] rounded bg-white/[0.08] px-1 py-1 text-right text-white" onFocus={e => e.currentTarget.select()}
+                      onKeyDown={e => {
+                        if (e.key !== "Enter" && e.key !== "Escape") return;
+                        e.stopPropagation();
+                        if (e.key === "Escape") e.currentTarget.value = value.toFixed(3);
+                        e.currentTarget.blur();
+                      }} onBlur={e => {
+                        const raw = e.currentTarget.value.trim().replace(",", ".");
+                        e.currentTarget.value = value.toFixed(3);
+                        if (raw && Number.isFinite(+raw) && raw !== value.toFixed(3)) trim(+raw, !!i);
+                      }} />s
+                  </label>)}
+                </span>
+                {invalid >= 0 && <span role="alert" className="text-[#ffb098]">{parts.length > 1 ? t("reviewA.invalidPart", { index: invalid + 1 }) : label("short")}</span>}
+              </div>
             </div>
           </fieldset>
           <aside className="flex w-[300px] shrink-0 flex-col border-l border-white/[0.07] bg-black/15 max-[700px]:w-full">
             <div className="min-h-0 flex-1 overflow-y-auto">
               <div className="space-y-2 p-4">
-                <div className="text-[11px] tabular-nums text-white/45">{clock(version ? len : duration)} · {info}</div>
+                <div className="text-[11px] tabular-nums text-white/45">{clock(len)} · {info}</div>
                 {copy}
                 {busy ? cancel : <div className="grid grid-cols-2 gap-1.5">
                   <button onClick={() => action("reveal", version)} className={button}><FolderOpen size={13} />{t("reviewA.folder")}</button>
-                  <button data-rec="path" disabled={!cut} onClick={() => output("path")} className={button}><Link2 size={13} />{label("path")}</button>
+                  <button data-rec="path" disabled={!ready} onClick={() => output("path")} className={button}><Link2 size={13} />{label("path")}</button>
                 </div>}
                 {(!!events.length || changed) && <button disabled={busy} onClick={() => action("copy")} className="w-full text-center text-[11px] text-white/45 hover:text-white/80">{events.length ? t("reviewA.clean") : label("clean")}</button>}
                 {needsExport && !busy && <div className="rounded-apple-sm bg-[var(--cf-accent)]/10 px-2.5 py-2 text-[11px] leading-4 text-[#8cc4ff]">
-                  {t(changed ? "reviewA.changed" : "reviewA.hints")}
+                  {t(encode ? "reviewA.preciseCut" : changed ? "reviewA.changed" : "reviewA.hints")}
                   {(changed || !!s.removed || style !== originalStyle) && <button onClick={() => {
-                    trim([0, duration]); adjust(undefined); listen(undefined); setStyle(originalStyle);
+                    reset(); adjust(undefined); listen(undefined); setStyle(originalStyle);
                     if (s.removed) void action("restoreCues");
                   }} className="ml-1 underline">{t("reviewA.discard")}</button>}
                 </div>}
@@ -433,7 +545,7 @@ export default function Result({ s, c }: { s: Status; c: Config }) {
                       <span className="flex-1 truncate">{lane.name}</span>
                       <Btn tip={t("reviewA.solo")} active={solo === i} onClick={() => { listen(solo === i ? undefined : i); if (!playing) toggle(); }}><Headphones size={14} /></Btn>
                       <Btn tip={lane.gain ? label("mute") : t("reviewA.unmute")} onClick={() => gain(i, lane.gain ? 0 : 100)}>{lane.gain ? <Volume2 size={14} /> : <VolumeX size={14} className="text-[#ff6961]" />}</Btn>
-                      <Btn data-rec={"audio-" + i} tip={label("audioOnly")} disabled={!cut} onClick={() => generate(i)}><Download size={14} /></Btn>
+                      <Btn data-rec={"audio-" + i} tip={label("audioOnly")} disabled={!ready} onClick={() => generate(i)}><Download size={14} /></Btn>
                     </div>
                     <div className="flex items-center gap-2"><Slider id={"track-" + i} className="min-w-0 flex-1" value={lane.gain} max={200} onChange={v => gain(i, v)} label={lane.name} />
                       <span className="w-9 text-right text-[11px] tabular-nums text-white/45">{lane.gain}%</span></div>

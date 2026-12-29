@@ -11,15 +11,22 @@ async function seekTable(file: fs.FileHandle, size: number, prefix: Buffer, firs
   const at = size - footer.readUInt32BE(12);
   if (at <= first || at > size - 24) return;
   const result = [Buffer.from("000000006d667261", "hex")];
-  let cursor = at + 8, track = first;
+  let cursor = at + 8, track = first, trackHeader = 0, ordinal = 0;
   const page = Buffer.alloc(64000);
   while (cursor < size - 16) {
     const header = Buffer.alloc(24);
     if ((await file.read(header, 0, 24, cursor)).bytesRead !== 24 || header.toString("ascii", 4, 8) !== "tfra" ||
         header.readUInt32BE(8) !== 0x1000000 || header.readUInt32BE(16) !== 1) return { at, data: Buffer.alloc(0) };
     const count = header.readUInt32BE(20), step = Math.max(1, Math.ceil(count / 16384));
-    if (header.readUInt32BE(0) !== 24 + count * 20 || cursor + 24 + count * 20 > size - 16 || result.length > 5)
+    ordinal++;
+    if (header.readUInt32BE(0) !== 24 + count * 20 || cursor + 24 + count * 20 > size - 16 || ordinal > 3)
       return { at, data: Buffer.alloc(0) };
+    // 纯分轨文件的跳转表按 1、2、3 编号，实际轨号从 2 开始。只修正读取视图。
+    trackHeader = prefix.indexOf("tkhd", trackHeader + 4);
+    if (trackHeader < 0 || trackHeader + 20 > first || prefix[trackHeader + 4] !== 0) return { at, data: Buffer.alloc(0) };
+    const id = prefix.readUInt32BE(trackHeader + 16);
+    if (header.readUInt32BE(12) === ordinal) header.writeUInt32BE(id, 12);
+    if (!id || header.readUInt32BE(12) !== id) return { at, data: Buffer.alloc(0) };
     // 系统写入器的首个分片按轨排列，trun 第一项给出固定包时长。
     const run = prefix.indexOf("trun", track);
     if (run < 0 || run + 20 > prefix.length || prefix.readUInt32BE(run + 4) !== 0x01000f01) return { at, data: Buffer.alloc(0) };
