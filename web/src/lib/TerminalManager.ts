@@ -2111,7 +2111,13 @@ export default class TerminalManager {
     const adapter = this.adapters[tabId];
     if (!adapter) return;
     const ptyId = this.getPtyId(tabId);
-    if (!ptyId) return;
+    if (!ptyId) {
+      // 进程退出后仍需重排可见输出；没有独立测量接口时，调度阶段已调用 resize。
+      if (adapter.measureResize && this.hostElByTab[tabId] && !this.isHostInactive(tabId)) {
+        try { adapter.resize(); } catch {}
+      }
+      return;
+    }
     const flushSeq = this.nextResizeFlushSeq(tabId);
     this.logScrollDiagnostic(`flush.start tab=${tabId} seq=${flushSeq} force=${force ? "1" : "0"} pty=${ptyId} ${this.formatResizeDebugState(tabId)} ${this.formatHostRect(tabId)}`);
 
@@ -2343,7 +2349,7 @@ export default class TerminalManager {
 
   setAppearance(appearance: Partial<TerminalAppearance>): void {
     const next = normalizeTerminalAppearance(appearance, this.appearance);
-    const fontChanged = next.fontFamily !== this.appearance.fontFamily;
+    const fontChanged = next.fontFamily !== this.appearance.fontFamily || next.fontSize !== this.appearance.fontSize;
     const themeChanged = next.theme !== this.appearance.theme;
     if (!fontChanged && !themeChanged) return;
     this.appearance = next;

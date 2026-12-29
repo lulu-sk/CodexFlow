@@ -514,13 +514,21 @@ it("联动审批可全部询问、恢复默认或只改一项，取消不写入�
   }
 });
 
-it("界面语言与配色即时预览，取消还原，保存保留所选项", async () => {
+it("界面语言、配色和终端字号即时预览，取消还原，保存保留所选项", async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
   const root = createRoot(document.createElement("div"));
   const onPreviewColors = vi.fn();
   const onSave = vi.fn();
   const onOpenChange = vi.fn();
   const values = { theme: "dark", terminalTheme: "campbell", locale: "en" } as SettingsDialogProps["values"];
+  /** 通过原生输入事件验证字号草稿和预览，不依赖本机字体列表。 */
+  const editSize = (value: string) => act(async () => {
+    const field = document.querySelector<HTMLInputElement>('[aria-label="settings:terminalFont.size"]')!;
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value")!.set!.call(field, value);
+    field.dispatchEvent(new Event("input", { bubbles: true }));
+  });
+  /** 读取预览区的实际字号。 */
+  const previewSize = () => Array.from(document.querySelectorAll("div")).find(item => item.textContent === "settings:terminalFont.preview")?.style.fontSize;
   /** 用同一份已保存设置模拟关闭和重开。 */
   const render = (open: boolean) => act(async () => root.render(
     <SettingsDialog {...{ open, values, onPreviewColors, onSave, onOpenChange }} />,
@@ -544,6 +552,9 @@ it("界面语言与配色即时预览，取消还原，保存保留所选项", a
     await click("settings:sections.terminal.title");
     await click("settings:terminalTheme.options.dracula");
     expect(onPreviewColors).toHaveBeenLastCalledWith({ theme: "light", terminalTheme: "dracula" });
+    expect(previewSize()).toBe("13px");
+    await editSize("18");
+    expect(previewSize()).toBe("18px");
     await click("common:cancel");
     expect(previewAppLanguage).toHaveBeenLastCalledWith("en");
     expect(onOpenChange).toHaveBeenCalledWith(false);
@@ -553,8 +564,14 @@ it("界面语言与配色即时预览，取消还原，保存保留所选项", a
     expect(document.querySelector('[aria-label="settings:appearance.theme.label"]')?.textContent).toContain("settings:appearance.theme.dark");
     await click("settings:sections.terminal.title");
     await click("settings:terminalTheme.options.catppuccin-latte");
+    expect(previewSize()).toBe("13px");
+    await editSize("120");
+    expect(previewSize()).toBe("100px");
+    await act(async () => document.querySelector<HTMLButtonElement>('[aria-label="settings:terminalFont.resetSize"]')!.click());
+    expect(previewSize()).toBe("13px");
+    await editSize("16");
     await click("common:save");
-    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ theme: "dark", terminalTheme: "catppuccin-latte" }));
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ theme: "dark", terminalTheme: "catppuccin-latte", terminalFontSize: 16 }));
   } finally {
     await act(async () => root.unmount());
     vi.unstubAllGlobals();
