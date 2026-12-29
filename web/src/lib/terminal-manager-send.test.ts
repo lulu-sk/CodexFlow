@@ -508,7 +508,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     tm.disposeAll(false);
   });
 
-  it.each(["codex", "gemini", "gemini-old", "gemini-restored", "gemini-busy"])("Windows %s 分两轮写入与核对，回放和旧绘制不能提交", async engine => {
+  it.each(["codex", "gemini", "gemini-old", "gemini-restored", "gemini-busy", "gemini-full"])("Windows %s 分两轮写入与核对，回放和旧绘制不能提交", async engine => {
     const providerId = engine === "codex" ? engine : "gemini";
     const host = createHostPtyStub();
     const adapter: any = createAdapterStub();
@@ -524,7 +524,9 @@ describe("TerminalManager（长文本发送策略）", () => {
         expect(req).toMatchObject({ needShortcut: true });
         return { ok: true, shortcut: "ctrlG" };
       }
-      if (req.op === "release") {
+      if (req.op === "release" && engine === "gemini-full" && ops.at(-3) === "read") {
+        host.emitData("tty", "\x1b[?1049h\x1b[2J\x1b[?2026h\x1b[?2026l\x1b[?2004h\x1b[H短文\r\n▀▀▀▀▀\r\n workspace (/directory)   sandbox  /model");
+      } else if (req.op === "release") {
         host.emitData("tty", "\x1b[?2026l\x1b[?20");
         host.emitData("tty", "04h\x1b[?202");
         host.emitData("tty", "6l");
