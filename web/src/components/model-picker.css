@@ -96,6 +96,10 @@
 .cf-model-header > button:last-child:not(.cf-model-name) { justify-self: end; }
 .cf-model-actions, .cf-speed-badge { display: flex; }
 .cf-speed-trigger[data-speed]:not([data-speed=standard]) { color: #368cff; }
+.cf-model-controls[data-level=ultra] .cf-speed-trigger[data-speed]:not([data-speed=standard]) { color: var(--tone); }
+/* 星点按 --flow 加速，光晕和流星按较缓的 --sweep 加速，避免高速时频闪。 */
+.cf-model-controls:has(.cf-speed-trigger[data-speed=fast]) { --flow: 4; --sweep: 1.5; }
+.cf-model-controls:has(.cf-speed-trigger[data-speed=ultrafast]) { --flow: 8; --sweep: 2; }
 .cf-model-panel.cf-speed-menu {
   width: min(224px, calc(100vw - 16px));
   max-height: calc(100vh - 16px);
@@ -253,9 +257,12 @@
     radial-gradient(1.8px at 59px 18px, white, transparent) 0 0 / 64px 24px;
 }
 .cf-model-panel:popover-open .cf-model-slider, .cf-model-slider:is(:hover,:active) { --play: running; }
-.cf-model-fill::before { animation: cf-model-aurora 5s ease-in-out infinite alternate var(--play, paused); }
-.cf-model-sky::before { animation: cf-model-drift 3.5s linear infinite var(--play, paused); }
-.cf-model-sky::after { animation: cf-model-glints 1.8s linear infinite var(--play, paused); }
+.cf-model-fill::before { animation: cf-model-aurora calc(5s / var(--sweep, 1)) ease-in-out infinite alternate var(--play, paused); }
+.cf-model-sky::before { animation: cf-model-drift calc(3.5s / var(--flow, 1)) linear infinite var(--play, paused); }
+.cf-model-sky::after {
+  animation: cf-model-stream calc(1.8s / var(--flow, 1)) linear infinite var(--play, paused),
+    cf-model-glints 1.8s linear infinite var(--play, paused);
+}
 .cf-model-slider[data-meteor=true] .cf-model-meteor {
   position: absolute;
   top: 2px;
@@ -264,7 +271,7 @@
   height: 2px;
   border-radius: 50%;
   background: linear-gradient(90deg, white, #fff7 15%, transparent);
-  animation: cf-model-shoot 3.6s ease-out infinite var(--play, paused);
+  animation: cf-model-shoot calc(3.6s / var(--sweep, 1)) ease-out infinite var(--play, paused);
 }
 [data-peak=true][data-burst=true] .cf-model-thumb::before {
   content: "";
@@ -282,7 +289,8 @@
 @keyframes cf-model-glow { 40% { text-shadow: 0 0 9px #9460ff88; } }
 @keyframes cf-model-aurora { from { transform: translateX(-25%); } to { transform: translateX(25%); } }
 @keyframes cf-model-drift { to { transform: translateX(-80px); } }
-@keyframes cf-model-glints { 0%,100% { opacity: .8; } 40% { opacity: .36; } 76% { opacity: 1; } to { transform: translateX(-64px); } }
+@keyframes cf-model-stream { to { transform: translateX(-64px); } }
+@keyframes cf-model-glints { 0%,100% { opacity: .8; } 40% { opacity: .36; } 76% { opacity: 1; } }
 @keyframes cf-model-shoot {
   0% { opacity: 0; transform: rotate(-6deg); }
   8% { opacity: 1; }
