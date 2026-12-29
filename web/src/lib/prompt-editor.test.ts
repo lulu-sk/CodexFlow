@@ -71,6 +71,19 @@ describe("原生草稿编辑器", () => {
     const next = restoration("gemini", "read");
     for (const c of full.slice(0, -1)) expect(next(c)).toBe(false);
     expect(next("l")).toBe(true);
+    const compact = full.replace("sandbox     /model", "sandbox\x1b[K\x1b[m\r\n demo\x1b[23X\x1b[23Cno sandbox      \x1b[38;2;175;175;175m… ");
+    expect(restoration("gemini", "read")(compact)).toBe(true);
+    const cursor = "\x1b[34;9H\x1b[?25h";
+    expect(restoration("gemini", "read")(compact.replace(" demo", " [INSERT]   demo") + cursor)).toBe(true);
+    expect(restoration("gemini", "read")(compact + "draft" + cursor)).toBe(false);
+    expect(restoration("gemini", "read")(full.replace("sandbox     /model", "sandbox /model"))).toBe(true);
+    expect(restoration("gemini", "read")(full.replace("sandbox     /model", "sandbox /model test"))).toBe(false);
+    expect(restoration("gemini", "read")(compact.replace("…", ""))).toBe(false);
+    const late = restoration("gemini", "read");
+    expect(late(compact.replace(paste, "\x1b[K\r\n").replace(edge.repeat(84), "\x1b[K"))).toBe(false);
+    expect(late(paste)).toBe(true);
+    expect(restoration("gemini", "read")(full.replace("sandbox     /model", "/model     sandbox"))).toBe(true);
+    expect(restoration("gemini", "read")(full.replace("workspace (/directory)    sandbox", "sandbox  context  workspace (/directory)"))).toBe(true);
     expect(restoration("gemini", "write")(full)).toBe(false);
     expect(restoration("codex", "read")(full)).toBe(false);
     for (const missing of [screen, frame, paste, edge.repeat(84), "sandbox", "/model"])

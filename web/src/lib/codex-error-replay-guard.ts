@@ -1,5 +1,6 @@
 import {
   classifyCodexCliErrorText,
+  CODEX_COMPOSER_PROMPT_PATTERN,
   detectCodexCliRuntimeStatusText,
   isCodexFinalHistoryLine,
   joinCodexFinalHistoryContinuationLines,
@@ -18,7 +19,6 @@ const SYNCHRONIZED_UPDATE_END = "\u001b[?2026l";
 const CLEAR_SCROLLBACK_PATTERN = /(?:\u001b\[|\u009b)3J/;
 const CLEAR_SCROLLBACK_CSI = "\u001b[3J";
 const CLEAR_SCROLLBACK_C1 = "\u009b3J";
-const CODEX_COMPOSER_PROMPT_PATTERN = /(?:^|\n)[^\S\n]*›[^\S\n]+Ask Codex to do\b/giu;
 const CODEX_BACKGROUND_TERMINALS_FOOTER_PATTERN = /^[^\S\n]*[1-9]\d* background terminals? running · \/ps to view · \/stop to close[^\S\n]*$/u;
 
 type CodexErrorReplayCandidate = Pick<CodexCliErrorClassification, "kind" | "matchedText" | "replayFingerprint">;
@@ -356,7 +356,7 @@ function findLastUserPromptIndex(text: string, currentPrompt: string): number {
     const lineStart = Math.max(0, text.lastIndexOf("\n", Math.max(0, index - 1)) + 1);
     const prefix = text.slice(lineStart, index);
     const precedingText = text.slice(Math.max(0, lineStart - 32), index);
-    return /^\s*›\s*$/u.test(prefix) || /(?:^|\n)\s*›\s*\n\s*$/u.test(precedingText);
+    return /^\s*[›»]\s*$/u.test(prefix) || /(?:^|\n)\s*[›»]\s*\n\s*$/u.test(precedingText);
   })?.index ?? -1;
 }
 

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { DraftTransport } from "../../../electron/promptEditor";
 import { modelResponseChecks } from "./providers/model-terminal";
+import { geminiFooter, geminiFooterColumns } from "./providers/gemini-footer";
 import { TerminalPasteError } from "./terminal-send";
 
 import { isBuiltInAgentProviderId, type BuiltInAgentProviderId as EditorProvider } from "./providers/ids";
@@ -51,7 +52,7 @@ export function planWindowsDraft(provider: string | null | undefined, raw: strin
   return text;
 }
 
-/** Gemini 全屏回读后先结束同步帧，再启用粘贴并重画页脚。首次写入时该帧仍是空框，不能放行。 */
+/** Gemini 全屏回读后先结束同步帧，启用粘贴与重画页脚的先后不固定。首次写入仍是空框，不能放行。 */
 function geminiReadFrame() {
   const order = ["1049h", "2026h", "2026l", "2004h"];
   let step = 0, tail = "";
@@ -60,14 +61,28 @@ function geminiReadFrame() {
     let start = 0;
     for (const match of data.matchAll(/\x1b\[\?(1049[hl]|2004[hl]|2026[hl])/g)) {
       const code = match[1];
-      if (code === order[step]) step++;
-      else step = code === order[0] ? 1 : 0;
+      if (code === order[step]) {
+        step++;
+        if (code === "2004h") continue;
+      } else step = code === order[0] ? 1 : 0;
       start = match.index + match[0].length;
     }
-    const after = data.slice(start);
-    // 只保留跨块的控制序列或末尾一行页脚，长正文不累计。
-    tail = after.slice(step === order.length ? -1024 : -7);
-    return step === order.length && /[▀─]{5}(?:\x1b\[[\d;]*m)?\r?\n[^\n]*\bsandbox\s+\/model\b/.test(after);
+    const after = data.slice(start).replace(/\x1b\[\?2004h/g, "");
+    // 只保留跨块的控制序列或末尾两行页脚，长正文不累计。
+    tail = after.slice(step >= 3 ? -1024 : -7);
+    if (step !== order.length) return false;
+    // 无真彩时底边是清行指令，窄屏还需等带省略号的值行，不能仅凭半个表头放行。
+    const rows = tail.replace(/\x1b\[[\d;]*[mX]/g, "").replace(/\x1b\[\d+C/g, "  ").split(/\r?\n/);
+    for (let i = rows.length - 1; i > 0; i--) {
+      if (!/(?:[▀─]{5}|\x1b\[K)$/.test(rows[i - 1])) continue;
+      const heading = rows[i].replace(/\x1b\[K/g, "").trim();
+      const columns = geminiFooterColumns(heading);
+      if (columns.includes("sandbox") && columns.includes("/model")) return true;
+      // 全屏重绘可能在省略号后直接定位和显示光标，不再换行。
+      const value = rows[i + 1]?.trimEnd().replace(/(?:\x1b\[(?:[\d;]*[HfGK]|\?25[hl]))+$/, "");
+      if (geminiFooter(heading, value)?.compact) return true;
+    }
+    return false;
   };
 }
 

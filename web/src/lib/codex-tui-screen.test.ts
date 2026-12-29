@@ -36,6 +36,12 @@ describe("新版 Codex 历史界面识别", () => {
     expect(isCodexHistoryBrowsingScreen("普通输出：esc latest")).toBe(false);
   });
 
+  it("Ultra 档的空框和光标所在草稿仍可识别自管历史", () => {
+    expect(isCodexOwnedTranscriptScreen("alternate", "any", "» Ask Codex to do anything")).toBe(true);
+    expect(isCodexOwnedTranscriptScreen("alternate", "drag", "» 草稿", "» 草稿")).toBe(true);
+    expect(isCodexHistoryBrowsingScreen("» 草稿\nesc latest")).toBe(true);
+  });
+
   it("按实际模式识别自管历史，并排除普通缓冲区和没有输入框的弹窗", () => {
     expect(isCodexOwnedTranscriptScreen("alternate", "any", COMPOSER)).toBe(true);
     expect(isCodexOwnedTranscriptScreen("alternate", "drag", "› 尚未发送的草稿", "› 尚未发送的草稿")).toBe(true);

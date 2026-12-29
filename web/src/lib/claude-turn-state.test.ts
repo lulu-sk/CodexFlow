@@ -11,6 +11,18 @@ describe("Claude 运行状态与停止候选确认", () => {
     expect(readClaudeTurnPhase(`* Noodling… (45m 50s · ↓ 210.0k tokens)\n◎ /goal active (45m)\n${IDLE}`)).toBe("working");
   });
 
+  it("手动模式下后台任务不挡住完成，窄屏只凭截断提示不能推断主任务状态", () => {
+    const frame = "──────\n❯\n──────\n⏸ manual mode on · 1 background agent · ";
+    expect(readClaudeTurnPhase(frame + "↓ to manage")).toBe("idle");
+    expect(readClaudeTurnPhase(frame + "↓ to mana…")).toBe("idle");
+    expect(readClaudeTurnPhase(frame + "esc to…")).toBe("unknown");
+    expect(readClaudeTurnPhase(frame + "esc t…")).toBe("unknown");
+    expect(readClaudeTurnPhase("✻ Thinking… (12s…)\n" + frame + "esc to…")).toBe("working");
+    expect(readClaudeTurnPhase("✻ Thinking… (12s…)\n" + IDLE + " · esc to…")).toBe("working");
+    expect(readClaudeTurnPhase("✻ Thinking… (12s…)\n" + IDLE + " · esc to ca…")).toBe("unknown");
+    expect(readClaudeTurnPhase("✻ Thinking… (12s…)\n" + IDLE + " · Enter to confirm · esc to…")).toBe("unknown");
+  });
+
   it("提交钩子尚未放行时不计工作，拦截原因只取自新的原生空闲帧", () => {
     expect(readClaudeTurnPhase("✻ Working… (running UserPromptSubmit hook · 1s)\n" + WORKING)).toBe("unknown");
     const marker = "∷ UserPromptSubmit operation blocked by hook:\r  [example]: blocked\r\r  Original prompt: private";
@@ -55,6 +67,8 @@ describe("Claude 运行状态与停止候选确认", () => {
   });
 
   it("权限选择等对话框不是空闲完成画面", () => {
+    const narrow = "──────\n❯\n──────\n⏵⏵ bypass permissions on · 1 shell · esc to…";
+    expect(readClaudeTurnPhase(narrow)).toBe("unknown");
     const dialog = "❯ \nDo you want to proceed?\n❯ 1. Yes\n2. No\nesc to cancel";
     expect(readClaudeTurnPhase(dialog)).toBe("unknown");
     expect(readClaudeTurnPhase(`${dialog}\n⏵⏵ bypass permissions on (shift+tab to cycle)`)).toBe("unknown");

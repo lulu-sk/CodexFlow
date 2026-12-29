@@ -39,6 +39,78 @@ it.each([true, false])("Claude 隐藏光标时仍须核对空框和原生页脚�
   expect(agentPromptReady(screen, "claude", !full)).toBe(false);
 });
 
+it.each([
+  ["alternate", 0, "❯", "⏵⏵ bypass permissions on · 2 background tasks · ↓ to manage"],
+  ["alternate", 4, "❯", "⏵⏵ bypass permissions on · 2 shells · ← for agents · ↓ to manage"],
+  ["alternate", 0, "❯", "⏵⏵ bypass permissions on · 1 background agent · ↓ to manage"],
+  ["alternate", 0, ">", "⏸ manual mode on · 2 monitors · ← for agents"],
+  ["alternate", 0, "❯", "⏸ manual mode on · 1 MCP task · ↓ to manage"],
+  ["alternate", 0, "❯", "⏸ manual mode on · 1 background dynamic workflow · ↓ to manage"],
+  ["alternate", 0, ">", "⏸ manual mode on · 2 cloud dynamic workflows · ← for agents"],
+  ["alternate", 0, "❯", "⏸ manual mode on · 1 Artifact comment monitor · ↓ to manage"],
+  ["normal", 4, ">", "⏸ manual mode on · 1 shell · ← for …"],
+] as const)("Claude 后台任务不占用空框，光标在 %s 第 %i 行", (bufferType, cursorAbsY, prompt, footer) => {
+  const lines = ["完成", "──────", prompt, "──────", footer];
+  const screen = { lines, bufferType, cursorAbsY, startAbsY: 0 };
+  expect(agentPromptReady(screen, "claude")).toBe(true);
+  for (const [row, text] of [[1, ""], [2, prompt + " 草稿"], [3, ""], [4, "↓ to manage"],
+    [4, "⏵⏵ bypass permissions on · 1 shell · esc to…"], [4, footer + " · esc to interrupt"], [4, footer + " · Enter to confirm"]] as const) {
+    const copy = lines.slice();
+    copy[row] = text;
+    expect(agentPromptReady({ ...screen, lines: copy }, "claude")).toBe(false);
+  }
+});
+
+it("Claude 后台任务的导航提示逐列截断时仍能收信，不能把其他操作当作导航", () => {
+  const lines = ["完成", "──────", "❯", "──────", ""];
+  const screen = { lines, bufferType: "alternate", cursorAbsY: 0, startAbsY: 0 };
+  const prefix = "⏵⏵ bypass permissions on · 1 shell · ";
+  lines[4] = prefix + "↓ to mana…      ◯ IDE connected";
+  expect(agentPromptReady(screen, "claude")).toBe(true);
+  for (const nav of ["↓ to manage", "← for agents"]) {
+    for (let end = 1; end < nav.length; end++) {
+      lines[4] = prefix + nav.slice(0, end) + "…";
+      expect(agentPromptReady(screen, "claude")).toBe(true);
+    }
+  }
+  for (const hint of ["…", "↓ to delete…", "←", "esc t…", "esc to interrupt · ↓ to mana…"]) {
+    lines[4] = prefix + hint;
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+  }
+});
+
+it.each(["❯", ">"])("Claude 隐藏光标和窄屏中断提示仅允许明确插话，提示符 %s", prompt => {
+  for (const footer of ["(shift+tab to cycle) · esc to…", "1 shell · esc to interrupt", "1 shell · esc to…", "1 shell · esc to i…"]) {
+    const lines = ["✻ Thinking… (12s…)", "──────", prompt, "──────", "⏵⏵ bypass permissions on · " + footer];
+    const screen = { lines, bufferType: "alternate", cursorAbsY: 0, startAbsY: 0 };
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+    expect(agentPromptReady(screen, "claude", true)).toBe(true);
+    lines[0] = "✻ Fixing Esc key… (12s)";
+    expect(agentPromptReady(screen, "claude", true)).toBe(true);
+    lines[4] += " · Enter to confirm";
+    expect(agentPromptReady(screen, "claude", true)).toBe(false);
+    lines[4] = "(shift+tab to cycle) · esc to ca…";
+    expect(agentPromptReady(screen, "claude", true)).toBe(false);
+    lines[0] = "✻ Thinking… (5s · esc to…";
+    expect(agentPromptReady(screen, "claude", true)).toBe(false);
+  }
+});
+
+it("Claude 上轮解释快捷键不影响回信，真正的工作状态和审批仍需等待", () => {
+  const lines = ["说明 esc to interrupt 的用法", "──────", "❯", "──────", "⏵⏵ bypass permissions on · 1 shell · ↓ to manage"];
+  const screen = { lines, bufferType: "alternate", cursorAbsY: 0, startAbsY: 0 };
+  expect(agentPromptReady(screen, "claude")).toBe(true);
+  for (const hint of ["✻ Working… (esc to interrupt)", "❯ 1. Allow once", "Enter to confirm"]) {
+    lines[0] = hint;
+    expect(agentPromptReady(screen, "claude")).toBe(false);
+  }
+});
+
+it("Claude 光标在输入行时也不能把截断的取消提示当成空闲", () => {
+  const lines = ["──────", "❯", "──────", "⏵⏵ bypass permissions on · 1 shell · esc to…"];
+  expect(agentPromptReady({ lines, cursorAbsY: 1, startAbsY: 0 }, "claude")).toBe(false);
+});
+
 it("WSL Claude 刚粘贴过长文时，灰字下方的展开提示仍属于空框", () => {
   const lines = ["──────", "❯\u00a0ok", "──────", "  paste again to expand"];
   const screen = { lines, bufferType: "alternate", startAbsY: 0, cursorAbsY: 1, cursorX: 2, cursorTailDim: true };
@@ -67,10 +139,91 @@ it("WSL Gemini 光标留在启动提示时，仍严格核对底部输入框、�
   }
 });
 
+it.each(["└─ Grok 4.6 (high) · auto-review─┘", "╰─ Grok 4.6 (high) · auto-revi…─╯"])("Grok 窄屏底框 %s 不挡住空输入行", border => {
+  const lines = ["┌──────┐", "│ >   │", border];
+  const screen = { lines, cursorAbsY: 1, startAbsY: 0, cursorX: 6 };
+  expect(agentPromptReady(screen, "grok")).toBe(true);
+  lines[1] = "│ > 草稿 │";
+  expect(agentPromptReady(screen, "grok")).toBe(false);
+  expect(agentPromptHasText(screen, "grok")).toBe(true);
+});
+
+it.each(["Grok 4.6 (high) · auto-…", "grok-4.6 · auto-review · 15 / 500k (0%) · ctrl+…", "auto-review · ctrl+o transcript"])("Grok 简约模式仅在原生空闲提示下接收回信 %s", footer => {
+  const lines = ["Press Enter to select an option.", "Worked for 3.8s", "minimal · /help", ">", footer, ""];
+  const screen = { lines, bufferType: "normal", cursorAbsY: 3, startAbsY: 0, cursorX: 2 };
+  expect(agentPromptReady(screen, "grok")).toBe(true);
+  lines[3] = "> Press Enter to select an option.";
+  expect(agentPromptReady({ ...screen, cursorTailDim: true }, "grok")).toBe(true);
+  expect(agentPromptReady(screen, "grok")).toBe(false);
+  lines[3] = ">";
+  lines[2] = "- Waiting for response… 0.5s";
+  expect(agentPromptReady(screen, "grok")).toBe(false);
+  expect(agentPromptReady(screen, "grok", true)).toBe(true);
+});
+
+it.each([
+  ["minimal · /fullscreen to go back · /help", "Grok 4.6 (high) · auto-review · ctrl+o transcript"],
+  ["minimal · /fullsc…", "Grok 4.6 (high) ·…"],
+  ["minimal · auto-set on JetBrains/Windows due to JetBrains mouse reporting is…", "auto-review · ctrl+o transcript"],
+])("Grok 从全屏切回或自动进入简约模式后仍认原生提示 %s", (tip, footer) => {
+  const lines = [tip, ">", footer];
+  const screen = { lines, bufferType: "normal", cursorAbsY: 1, startAbsY: 0, cursorX: 2 };
+  expect(agentPromptReady(screen, "grok")).toBe(true);
+  lines[0] = "minimal · Waiting for response…";
+  expect(agentPromptReady(screen, "grok")).toBe(false);
+});
+
+it("Grok 灰色建议允许接收回信，真实草稿和运行中的停止按钮都必须拦截", () => {
+  const lines = ["", "", "  ┌─────────────┐", "  │ > Local t…  │", "  └─ Grok 4.6…─┘"];
+  const screen = { lines, cursorAbsY: 3, startAbsY: 0, cursorX: 6, cursorTailGray: true };
+  expect(agentPromptReady(screen, "grok")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorTailGray: false }, "grok")).toBe(false);
+  lines[0] = "- Waiting for response… 0.4s [stop]";
+  expect(agentPromptReady(screen, "grok")).toBe(false);
+  expect(agentPromptReady(screen, "grok", true)).toBe(true);
+});
+
+it("Antigravity 只认与边框宽度吻合的灰色省略提示，保留移回行首的同名草稿", () => {
+  const rule = "─".repeat(48);
+  const lines = [rule, "> Accept-edits mode: file edits auto-approve...", rule, "? for shortcuts"];
+  const screen = { lines, cursorAbsY: 1, startAbsY: 0, cursorX: 2, cursorTailGray: true };
+  expect(agentPromptReady(screen, "antigravity")).toBe(true);
+  for (const change of [{ cursorX: 3 }, { cursorTailGray: false }, { lines: [rule, "> Accept-edits mode: ...", rule, lines[3]] },
+    { lines: [rule, lines[1], rule + "─", lines[3]] }, { lines: [...lines, "Allow once"] }])
+    expect(agentPromptReady({ ...screen, ...change }, "antigravity")).toBe(false);
+  expect(agentPromptHasText({ ...screen, cursorTailGray: false }, "antigravity")).toBe(true);
+});
+
+it("原生输入框上方的历史警告不等于正在执行，实际运行提示仍阻止回信", () => {
+  const lines = ['⎿  "正在运行" is no longer available.', "", "──────", ">", "──────", "? for shortcuts"];
+  const screen = { lines, cursorAbsY: 3, startAbsY: 0, cursorX: 2 };
+  expect(agentPromptReady(screen, "antigravity")).toBe(true);
+  lines[0] = "可以按 esc to cancel 中断操作。";
+  expect(agentPromptReady(screen, "antigravity")).toBe(true);
+  lines[0] = "Enter to select is a menu shortcut.";
+  expect(agentPromptReady(screen, "antigravity")).toBe(true);
+  lines[0] = "正在运行 2 个进程。";
+  expect(agentPromptReady(screen, "antigravity")).toBe(true);
+  for (const status of ["正在运行…", "Allow once", "Do you trust this folder?", "esc to cancel"]) {
+    lines[0] = status;
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+    lines[0] = "";
+    lines[5] = status;
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+    lines[5] = "? for shortcuts";
+  }
+});
+
 it("Antigravity 忙时仅在同一轮次的原生空框允许追加", () => {
   const screen = { cursorAbsY: 1, startAbsY: 0, cursorX: 2, lines: ["──────", ">", "──────", "esc to cancel   Gemini"] };
   expect(agentPromptReady(screen, "antigravity")).toBe(false);
   expect(agentPromptReady(screen, "antigravity", true)).toBe(true);
+  for (const flag of ["⚑ 1 needs you", "⚑ 2 need you"]) {
+    screen.lines[3] = "esc to cancel   Gemini · " + flag + " · alt+[ agents";
+    expect(agentPromptReady(screen, "antigravity", true)).toBe(false);
+    screen.lines[3] = "? for shortcuts · " + flag;
+    expect(agentPromptReady(screen, "antigravity")).toBe(false);
+  }
   screen.lines[3] = "Enter to confirm · Esc to cancel";
   expect(agentPromptReady(screen, "antigravity", true)).toBe(false);
 });
@@ -285,6 +438,74 @@ it("旧版 Gemini 反向边框只接受原生页脚上方的单行空框", () =>
     expect(agentPromptReady({ ...screen, lines: copy }, "gemini")).toBe(false);
   }
   lines.splice(3, 0, "draft");
+  expect(agentPromptReady(screen, "gemini")).toBe(false);
+});
+
+it.each(["▄", "─"])("Gemini 窄屏隐藏模型列时，框线 %s 必须配齐模式栏与沙箱值", edge => {
+  const lines = ["完成", "─".repeat(48), " plan Shift+Tab to manual", "", edge.repeat(48), " >   Type your message or @path/to/file",
+    (edge === "▄" ? "▀" : edge).repeat(48), " workspace (/directory)       sandbox", " demo                       no sandbox      …", ""];
+  for (const cursorAbsY of [5, 8, 9]) {
+    const screen = { lines, startAbsY: 0, cursorAbsY };
+    expect(agentPromptReady(screen, "gemini")).toBe(true);
+    for (const [row, value] of [[0, "Thinking... (esc to cancel, 12s)"], [0, "⠏ Busy (esc to cancel)"], [0, "│ ● 1. Allow once   │"],
+      [0, "Enter to confirm"], [2, ""], [4, ""], [5, "> draft"],
+      [7, "sandbox"], [8, "demo  other  …"], [9, "PS >"]] as const) {
+      const copy = lines.slice();
+      copy[row] = value;
+      expect(agentPromptReady({ ...screen, lines: copy }, "gemini")).toBe(false);
+    }
+  }
+});
+
+it("Gemini 只从框下读取模型栏，历史里的状态说明不影响空闲判断", () => {
+  const lines = ["之前显示正在运行，现在已完成", "使用 /model", "──────", " Shift+Tab to accept edits", "", "▄▄▄▄▄",
+    " >   Type your message or @path/to/file", "▀▀▀▀▀", "workspace  sandbox  /model", "demo  no sandbox  Auto (Gemini 3)"];
+  const screen = { lines, startAbsY: 0, cursorAbsY: 9 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  lines[9] = "demo  no sandbox  my-tuned-model";
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  lines.splice(8);
+  expect(agentPromptReady({ ...screen, cursorAbsY: 6 }, "gemini")).toBe(false);
+});
+
+it("Gemini Vim 必须同时处于插入模式并显示空框，命令模式和同名草稿不自动回车", () => {
+  const lines = [" Shift+Tab to accept edits", "▄▄▄▄▄", " >   Press 'Esc' for NORMAL mode.", "▀▀▀▀▀",
+    " workspace (/directory)   sandbox    /model", " [INSERT]    demo    no sandbox    Auto (Gemini 3)"];
+  const screen = { lines, startAbsY: 0, cursorAbsY: 5 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorAbsY: 2, cursorX: 3 }, "gemini")).toBe(true);
+  expect(agentPromptReady({ ...screen, cursorAbsY: 2, cursorX: 20 }, "gemini")).toBe(false);
+  lines[2] = " > Press 'Esc' for NORMAL mode.";
+  expect(agentPromptReady(screen, "gemini")).toBe(false);
+  expect(agentPromptHasText(screen, "gemini")).toBe(true);
+  lines[2] = " >   Press 'i' for INSERT mode.";
+  lines[5] = " [NORMAL]    demo    no sandbox    Auto (Gemini 3)";
+  expect(agentPromptReady(screen, "gemini", true)).toBe(false);
+  expect(agentPromptHasText(screen, "gemini")).toBe(false);
+});
+
+it("Gemini 模型列重排后可失焦，窄屏上移的忙碌状态仍须拦截", () => {
+  const lines = ["", "──────", " Shift+Tab to accept edits", "", "▄▄▄▄▄", " >   Type your message or @path/to/file", "▀▀▀▀▀",
+    " workspace (/directory)    /model    sandbox    context", " demo    gemini-2.5-pro    no sandbox    0% used"];
+  const screen = { lines, startAbsY: 0, cursorAbsY: 8 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  lines[0] = "Thinking... (esc to cancel, 12s)";
+  expect(agentPromptReady({ ...screen, cursorAbsY: 5 }, "gemini")).toBe(false);
+  lines[0] = "";
+  lines[8] = " gemini-2.5-pro    other    no sandbox    0% used";
+  expect(agentPromptReady(screen, "gemini")).toBe(false);
+});
+
+it.each([
+  [" workspace (/directory)    branch", " demo    main    …"],
+  [" workspace (/directory)    sandbox    context", " demo    no sandbox    0%    …"],
+  [" workspace    branch    /model", " demo    main    Auto    …"],
+])("Gemini 无真彩时识别空白边框和窄屏 %s，但不能忽略草稿", (header, value) => {
+  const lines = ["──────", " auto-accept edits Shift+Tab to plan", "", "", " >   Type your message or @path/to/file", "",
+    header, value];
+  const screen = { lines, startAbsY: 0, cursorAbsY: 7 };
+  expect(agentPromptReady(screen, "gemini")).toBe(true);
+  lines[4] = "> draft";
   expect(agentPromptReady(screen, "gemini")).toBe(false);
 });
 

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from "vitest";
+import { isGeminiEmptyPrompt } from "./gemini-footer";
 import { projectTrust } from "./project-trust";
 import type { BuiltInAgentProviderId } from "./ids";
 
@@ -76,15 +77,50 @@ it("Gemini 重启后不再确认旧菜单，受限页脚不能因出现空框而
 
 const geminiPrompt = ["▄▄▄▄▄", ">   Type your message or @path/to/file", "▀▀▀▀▀"];
 
+it("Gemini 的 Vim 状态没有表头，模式不符或缺列时不能把目录名当成沙箱状态", () => {
+  const insert = " >   Press 'Esc' for NORMAL mode.";
+  const normal = " >   Press 'i' for INSERT mode.";
+  const lines = ["▄▄▄▄▄", insert, "▀▀▀▀▀", "         workspace (/directory)  sandbox  /model"];
+  const trusted = "[INSERT]  demo  no sandbox  Auto (Gemini 3)";
+  expect(projectTrust("gemini", [...lines, trusted], directory)).toBeUndefined();
+  expect(projectTrust("gemini", [...lines, "[INSERT]  no sandbox  untrusted  Auto (Gemini 2.5)"], directory)?.kind).toBe("restricted");
+  for (const value of ["[INSERT]  no sandbox  untrusted", "[NORMAL]  demo  no sandbox  Auto", "demo  no sandbox  Auto"])
+    expect(projectTrust("gemini", [...lines, value], directory)?.kind).toBe("unknown");
+  expect(projectTrust("gemini", [...menus.gemini, normal, "sandbox /model", "[NORMAL]  no sandbox  Auto"], directory)?.kind).toBe("unknown");
+  expect(isGeminiEmptyPrompt(normal, "NORMAL")).toBe(false);
+  expect(isGeminiEmptyPrompt(" > Press 'Esc' for NORMAL mode.", "INSERT")).toBe(false);
+});
+
 it("Gemini 只按沙箱列判断是否受限，忽略目录、分支、额外列和末尾省略号", () => {
   const lines = [...geminiPrompt, "workspace (/directory)   branch   sandbox   /model   context   quota   memory"];
   expect(projectTrust("gemini", [...lines, "demo   main   untrusted   Auto   0% used   1%   100 MB   …"], directory)?.kind).toBe("restricted");
   for (const state of ["no sandbox", "current process", "all tools"])
     expect(projectTrust("gemini", [...lines, "untrusted   untrusted   " + state + "   Auto   0% used   1%   100 MB"], directory)).toBeUndefined();
   expect(projectTrust("gemini", [...geminiPrompt, "/model   sandbox", "Auto   untrusted"], directory)?.kind).toBe("restricted");
+  expect(projectTrust("gemini", [...geminiPrompt, "sandbox /model", "untrusted  Auto (Gemini 3)"], directory)?.kind).toBe("restricted");
+  expect(projectTrust("gemini", [...geminiPrompt, "sandbox /model", "untrusted  gemma-4-31b-it"], directory)?.kind).toBe("restricted");
+  for (const model of ["my-tuned-model", "Auto (other)"]) {
+    expect(projectTrust("gemini", [...geminiPrompt, "sandbox /model", "no sandbox  " + model], directory)).toBeUndefined();
+    expect(projectTrust("gemini", [...geminiPrompt, "sandbox /model", "untrusted  " + model], directory)?.kind).toBe("restricted");
+  }
+});
+
+it("Gemini 无真彩时空行分隔的模式栏仍需核对沙箱，缺列、错位或未绘制时转人工", () => {
+  for (const mode of ["auto-accept edits Shift+Tab to plan", "plan Shift+Tab to manual"]) {
+    const lines = ["──────", mode, "  ", "", geminiPrompt[1], "  "];
+    for (const footer of [[], ["workspace  branch", "demo  main  …"], ["workspace  sandbox", "no sandbox  other  …"],
+      ["workspace  sandbox", "no sandbox  …"], ["workspace  sandbox", "demo  no sandbox"]])
+      expect(projectTrust("gemini", [...lines, ...footer], directory)?.kind).toBe("unknown");
+    expect(projectTrust("gemini", [...lines, "workspace  sandbox", "demo  untrusted  …"], directory)?.kind).toBe("restricted");
+    expect(projectTrust("gemini", [...lines, "workspace  sandbox", "demo  no sandbox  …"], directory)).toBeUndefined();
+  }
 });
 
 it("Gemini 只有当前空框的页脚不明确时转人工，旧空框不影响新菜单", () => {
+  const narrow = [...geminiPrompt, "workspace (/directory)  branch  sandbox"];
+  expect(projectTrust("gemini", [...narrow, "demo  main  untrusted  …"], directory)?.kind).toBe("restricted");
+  expect(projectTrust("gemini", [...narrow, "demo  main  no sandbox  …"], directory)).toBeUndefined();
+  expect(projectTrust("gemini", [...geminiPrompt, "workspace (/directory)  branch", "demo  main  …"], directory)?.kind).toBe("unknown");
   for (const footer of [[], ["sandbox   /model"], ["/model", "Auto"], ["sandbox   /model", "other   Auto"],
     ["workspace   sandbox   /model", "no sandbox   Auto"], ["sandbox   sandbox   /model", "no sandbox   untrusted   Auto"]])
     expect(projectTrust("gemini", [...geminiPrompt, ...footer], directory)?.kind).toBe("unknown");

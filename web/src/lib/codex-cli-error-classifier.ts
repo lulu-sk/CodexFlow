@@ -149,7 +149,8 @@ const MAX_REPLAY_FINGERPRINT_DETAIL_LENGTH = 160;
 const RECONNECTING_STATUS_PATTERN = /^[^\S\n]*(?:[•●◦][^\S\n]*)?Reconnecting\.\.\.[^\S\n]+(\d+)\/(\d+)\b/gimu;
 const WORKING_STATUS_PATTERN = /^[^\S\n]*(?:[•●◦][^\S\n]*)?(Working|Compacting context)[^\S\n]*\(/gimu;
 const RUNTIME_CURSOR_POSITION_PATTERN = /(?:\u001b\[|\u009b)\d*(?:;\d*)?[HfG]/gu;
-const CODEX_COMPOSER_PROMPT_PATTERN = /(?:^|\n)[^\S\n]*›[^\S\n]+Ask Codex to do\b/giu;
+// Ultra 档使用 »，切换档位后历史用户行和当前输入框可能使用不同箭头。
+export const CODEX_COMPOSER_PROMPT_PATTERN = /(?:^|\n)[^\S\n]*[›»][^\S\n]+Ask Codex to do\b/giu;
 const CODEX_FINAL_HISTORY_LINE_PATTERN =
   /^(?:unexpected status\s+\d{3}|exceeded retry limit|stream disconnected before completion|Conversation interrupted|Goal budget reached|you['’]ve hit your usage limit|usage limit(?:\s+has been)?\s+reached|you['’]re\s+out\s+of\s+credits|your(?:\s+workspace)?\s+is\s+out\s+of\s+credits|you\s+hit\s+your\s+spend\s+cap|spend\s+cap\s+set\s+(?:in|by)\s+(?:your|the\s+owner)|selected model is at capacity|model is at capacity|(?:we['’]re\s+|codex\s+is\s+)?currently experiencing high (?:demand|load)|server overloaded|rate limit exceeded|connection failed|Error while reading the server response|Transport error|network error|error decoding response body|stream closed before response\.completed|concurrency limit exceeded|429\s+Too Many Requests|Too Many Requests|502\s+Bad Gateway|503\s+Service Unavailable|400\s+Bad Request|403\s+Forbidden|413\s+(?:Payload Too Large|Request Entity Too Large)|sign in with ChatGPT)\b/i;
 const CODEX_SERVER_OVERLOADED_HISTORY_LINE_PATTERN =
@@ -161,7 +162,7 @@ const EXPLICIT_FINAL_ERROR_PATTERN =
 const SOURCE_LOCATION_LINE_PATTERN = /^(?:(?:[A-Za-z]:)?[./\\\w@ -]+\.(?:ts|tsx|js|jsx|json|cjs|mjs|md|css|scss|html|yml|yaml|txt|cs|shader|uxml|uss):\d+(?::\d+)?:)/i;
 const SOURCE_LITERAL_LINE_PATTERN = /\b(?:pattern|text|kind|matchedText|label|expect|toBe|toContain)\s*[:(=]/i;
 const CODEX_ADDITIONAL_FINAL_HISTORY_LINE_PATTERN = /^(?:Quota exceeded|To use Codex with your ChatGPT plan, upgrade to Plus|shared rollout token budget exhausted|Flex capacity unavailable|request timed out|Codex ran out of room in the model['’]s context window|Your access token could not be refreshed|Your refresh token has already been used to generate a new access token|Failed to refresh token|401\s+Unauthorized|internal error; agent loop died unexpectedly|Fatal error:|turn aborted\. Something went wrong\?)/i;
-const CODEX_TRANSCRIPT_EVENT_LINE_PATTERN = /^[^\S\n]*(?:[›•●◦■▪⚠─]|Worked for\b|(?:Working|Compacting context)\s*\(|Reconnecting\.\.\.\s+\d+\/\d+)/iu;
+const CODEX_TRANSCRIPT_EVENT_LINE_PATTERN = /^[^\S\n]*(?:[›»•●◦■▪⚠─]|Worked for\b|(?:Working|Compacting context)\s*\(|Reconnecting\.\.\.\s+\d+\/\d+)/iu;
 const CODEX_BACKGROUND_TERMINALS_FOOTER_PATTERN = /^[^\S\n]*[1-9]\d* background terminals? running · \/ps to view · \/stop to close[^\S\n]*$/u;
 const CODEX_PRIMARY_BLOCKING_ERROR_PATTERN = new RegExp(
   "^(?:[■▪⚠][\\ufe0e\\ufe0f]?\\s*)?(?:Error running remote compact task:\\s*)?(?:"

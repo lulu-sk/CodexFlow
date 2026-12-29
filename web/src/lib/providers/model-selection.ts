@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { CLAUDE_LONG_CONTEXT, EFFORT_ORDER, codexSpeedId, isModelIdForProvider, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
+import { claudeTruncatedEscape, isClaudePromptFooter } from "../claude-turn-state";
 import type { BuiltInAgentProviderId } from "./ids";
+import { geminiFooter, isGeminiEmptyPrompt } from "./gemini-footer";
 import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
 
 export type ModelChoice = { id: string; effort?: string; speed?: string };
@@ -200,11 +202,8 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
     const column = heading.indexOf("/model");
     if (column < 0) return;
     const footer = lines.at(-1)!.trimEnd();
-    const columns = heading.trim().split(/\s{2,}/);
-    const values = footer.trim().split(/\s{2,}/);
-    const name = (columns.length === values.length && columns.includes("/model")
-      ? values[columns.indexOf("/model")]
-      : /\/model\s*$/.test(heading) ? values.at(-1) : footer.slice(column).trimStart().split(/\s{2,}/)[0])?.trim();
+    const name = geminiFooter(heading, footer)?.model ?? (/\/model\s*$/.test(heading)
+      ? footer.trim().split(/\s{2,}/).at(-1) : footer.slice(column).trimStart().split(/\s{2,}/)[0]);
     if (!name) return;
     const model = models.find(m => [m.id, m.name].some(value => name.toLowerCase() === value.toLowerCase()));
     if (model) return { id: model.id };
@@ -230,6 +229,12 @@ export function readModelStatus(provider: BuiltInAgentProviderId, screen: string
   if (model) return chooseModel(model, match[2]?.toLowerCase());
 }
 
+// Grok 窄屏会省掉底框右侧的空格，简约模式则截断整个快捷键栏。
+export const GROK_INPUT_BORDER = /^\s*[╰└]─+ .+─+[╯┘]\s*$/m;
+export const GROK_MINIMAL_FOOTER = /ctrl\+o transcript|^grok[ -][^·\n]+ ·(?: .*)?…\s*$/im;
+export const AGY_MODE_HINTS = ["Auto mode: edits & safe commands auto-approved", "Accept-edits mode: file edits auto-approved",
+  "Plan mode: research & plan only"].map(hint => "> " + hint + " (shift+tab to cycle)");
+
 /** 保守识别终端输入区，普通 shell、确认页、非空草稿和忙碌状态不允许自动回车。 */
 export function modelPromptReady(line: string, screen: string, provider: BuiltInAgentProviderId = "codex", duringTurn = false): boolean {
   if (/allow once|do you (?:trust|want to proceed)|enter to (?:confirm|select)|\baccept changes\?|确认执行/i.test(screen)) return false;
@@ -237,14 +242,27 @@ export function modelPromptReady(line: string, screen: string, provider: BuiltIn
   // 只接受正在执行中的原生取消页脚，不能在菜单内输入。
   const agyBusy = duringTurn && provider === "antigravity" && /^\s*─{5,}\s*\n\s*esc to cancel\b/im.test(screen);
   if (/esc to cancel/i.test(screen) && !agyBusy && !(duringTurn && provider === "gemini" && /esc to cancel, \d/i.test(screen))) return false;
-  if (provider === "grok" && /^>\s*$/.test(line)) return /ctrl\+o transcript/i.test(screen);
-  if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && /[╰└]─+ .+ ─+[╯┘]/.test(screen);
-  if (provider === "gemini") return /^\s*[>*]\s*Type your message or @path\/to\/file\s*$/.test(line)
-    && /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && /\/model\b/.test(screen);
-  if (provider === "antigravity") return /^\s*>(?: +(?:Auto mode: edits & safe commands auto-approved|Accept-edits mode: file edits auto-approved|Plan mode: research & plan only) \(shift\+tab to cycle\))?\s*$/.test(line)
+  if (provider === "grok" && /^>\s*$/.test(line)) return GROK_MINIMAL_FOOTER.test(screen);
+  if (provider === "grok") return /^\s*│\s*[>❯]\s*│\s*$/.test(line) && GROK_INPUT_BORDER.test(screen);
+  if (provider === "gemini") {
+    const rows = screen.trimEnd().split("\n");
+    const status = geminiFooter(rows.at(-2), rows.at(-1));
+    if (!isGeminiEmptyPrompt(line, status?.vim)) return false;
+    const input = rows.lastIndexOf(line);
+    if (input < 0) return false;
+    if (rows.slice(input + 1).some(row => /\/model\b/.test(row))) return /▀{5}|Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen);
+    return /Shift\+Tab to |YOLO Ctrl\+Y/i.test(screen) && !!status?.compact;
+  }
+  if (provider === "antigravity") return (line.trim() === ">" || AGY_MODE_HINTS.includes(line.trim()))
     && (agyBusy || /\? for shortcuts/.test(screen));
-  if (provider === "claude") return /^\s*❯\s*$/.test(line) && /─{5}/.test(screen)
-    || /^\s*>\s*$/.test(line) && /^ *─{5,} *\n *>\s*\n *─{5,} *\n(?:[^\n]*(?:\? for shortcuts|shift\+tab to cycle)| *paste again to expand *$)/m.test(screen);
+  if (provider === "claude") {
+    const escape = claudeTruncatedEscape(screen);
+    if (escape === "menu" || escape && !duringTurn) return false;
+    if (/^\s*❯\s*$/.test(line)) return /─{5}/.test(screen);
+    if (!/^\s*>\s*$/.test(line)) return false;
+    const footer = /^ *─{5,} *\n *>\s*\n *─{5,} *\n([^\n]+)/m.exec(screen)?.[1];
+    return !!footer && (isClaudePromptFooter(footer, duringTurn) || footer.trim() === "paste again to expand");
+  }
   // Codex 在 Ultra 档位使用双箭头 »，其余档位使用 ›。
   if (!/^\s*[›»❯>]\s*(?:Ask Codex to do anything|Build anything|Type your message or @path\/to\/file|Type a message\.\.\.|Try "[^"\r\n]{1,100}"|Ask anything)?\s*$/i.test(line)) return false;
   return /[─━]{5}|\? for shortcuts|shift\s*\+\s*tab to cycle|bypass permissions on|accept edits on|plan mode on|context left|grok-/i.test(screen);
