@@ -11,7 +11,7 @@ import { isDeepStrictEqual, promisify } from "node:util";
 import { app } from "electron";
 import { resolveWindowsShell, type TerminalMode } from "../shells";
 import { wslToUNC } from "../wsl";
-import { quoteShArg } from "./config";
+import { codexCatalogArg, quoteShArg } from "./config";
 
 const ULTRAFAST_MODEL_SLUGS: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]);
 const ULTRAFAST_TIER = { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." };
@@ -80,10 +80,11 @@ function matchCodexLaunch(command: string) {
 /** 仅在实际命令位置插入会话参数，保留原有参数和空格。 */
 export function injectCodexCatalogArg(command: string, catalogPath: string, modelIds?: string[]): string {
   const launch = matchCodexLaunch(command);
-  if (!launch || !catalogPath || /['"$%\x60!\r\n]/.test(catalogPath)) return command;
+  const arg = codexCatalogArg(catalogPath);
+  if (!launch || !arg) return command;
   // 新会话可能指定了服务商刚上线的模型，不能用旧副本挡住它。
   if (launch.model && modelIds && !modelIds.includes(launch.model)) return command;
-  return `${launch.prefix}${launch.token} -c "model_catalog_json='${catalogPath}'"${launch.suffix}`;
+  return `${launch.prefix}${launch.token} -c "${arg}"${launch.suffix}`;
 }
 
 /** 从初始化响应提取版本，预览版也按主、次版本划分。 */

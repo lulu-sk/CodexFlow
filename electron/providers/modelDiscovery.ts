@@ -7,7 +7,7 @@ import { createInterface } from "node:readline";
 import { createHash } from "node:crypto";
 import { parse } from "smol-toml";
 import type { AgyProfile } from "../antigravity/keyDirectory";
-import { quoteShArg } from "../codex/config";
+import { codexCatalogArg, quoteShArg } from "../codex/config";
 import { execInWslAsync } from "../wsl";
 import { readUsageAuthConfig } from "./usageAuth";
 import { MODEL_ID, parseCatalog, type ModelCatalog, type ModelListRequest, type ModelListResult } from "./modelCatalog";
@@ -18,6 +18,7 @@ const cache = new Map<string, Entry>();
 const names = { codex: "codex", claude: "claude", gemini: "gemini", antigravity: "agy", grok: "grok" };
 const clientInfo = { name: "codexflow", version: "1.0.0" };
 const agySettings = '{"modelProvider":"gemini"}';
+const claudeSettings = '{"disableAllHooks":true}';
 
 /** 显式切换登录时立即丢弃上个账号的列表。 */
 export function clearModelCatalogs() {
@@ -64,7 +65,8 @@ async function locate(runtime: Runtime): Promise<string> {
 
 /** 只运行固定的查询参数。协议进程完成初始化后即退出，不创建对话、不提交输入。 */
 function query(runtime: Runtime, file: string, args: string[], protocol = false): Promise<any> {
-  const { providerId, distro, env } = runtime;
+  const { providerId, distro } = runtime;
+  let env = runtime.env;
   let cwd = runtime.cwd;
   const wsl = process.platform === "win32" && runtime.terminal === "wsl";
   const batch = !wsl && file.endsWith(".cmd");
@@ -76,15 +78,19 @@ function query(runtime: Runtime, file: string, args: string[], protocol = false)
     file = "wsl.exe";
     cwd = process.cwd();
   } else if (batch) {
-    // 只允许 Agy 的固定配置含引号。批处理透传给原生程序时需保留 JSON 内部的双引号。
+    // 仅转义引擎的固定配置、空工具列表及已校验的会话清单，其他参数仍走白名单。
     args = args.map(arg => {
+      if (providerId === "claude" && (arg === claudeSettings || arg === "")) return JSON.stringify(arg);
+      if (providerId === "codex" && runtime.codexCatalog && arg === codexCatalogArg(runtime.codexCatalog)) return `"${arg}"`;
       if (providerId === "antigravity" && arg === runtime.agy?.dir) return '"%CODEXFLOW_AGY_DIR%"';
       if (providerId === "antigravity" && arg === agySettings) return JSON.stringify(arg);
       if (!/^[\w.-]+$/.test(arg)) throw new Error("unsupported");
       return arg;
     });
     args = ["/d", "/v:off", "/s", "/c", `""${file}" ${args.join(" ")}"`];
-    file = "cmd.exe";
+    // npm 启动脚本可能按名称查找 node，不能让项目目录里的同名程序优先执行。
+    env = { ...env, NoDefaultCurrentDirectoryInExePath: "1" };
+    file = path.join(process.env.SystemRoot!, "System32", "cmd.exe");
   }
   return new Promise((resolve, reject) => {
     const child = spawn(file, args, { cwd, env, windowsHide: true, windowsVerbatimArguments: batch });
@@ -209,12 +215,16 @@ async function discover(runtime: Runtime, file: string): Promise<ModelCatalog> {
   if (id === "gemini") return parseCatalog(id, JSON.parse(await query(runtime, file, ["models", "list", "--output-format", "json"])));
   if (id === "grok") return grokModels(runtime, file);
   if (id === "claude") return parseCatalog(id, await query(runtime, file, [
-    "-p", "--settings", '{"disableAllHooks":true}', "--input-format", "stream-json", "--output-format", "stream-json",
+    "-p", "--settings", claudeSettings, "--input-format", "stream-json", "--output-format", "stream-json",
     "--verbose", "--no-session-persistence", "--strict-mcp-config", "--tools", "",
   ], true));
   // 会话固定了清单时，内置目录可能包含该终端无法切换的模型。
   const args = ["app-server", "--stdio"];
-  if (runtime.codexCatalog) args.unshift("-c", `model_catalog_json='${runtime.codexCatalog}'`);
+  if (runtime.codexCatalog) {
+    const arg = codexCatalogArg(runtime.codexCatalog);
+    if (!arg) throw new Error("unsupported");
+    args.unshift("-c", arg);
+  }
   try {
     return parseCatalog(id, await query(runtime, file, args, true));
   } catch (error) {

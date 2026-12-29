@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { BUILT_IN_AGENT_PROVIDER_IDS, type BuiltInAgentProviderId } from "../providers/ids";
-import { MODEL_ID } from "../providers/modelCatalog";
+import { isModelIdForProvider } from "../providers/modelCatalog";
 
 export type AgentPlan = {
   provider?: BuiltInAgentProviderId;
@@ -120,14 +120,15 @@ function provider(value: unknown): BuiltInAgentProviderId | undefined {
 
 const agentFields = ["provider", "model", "effort", "task"];
 /** 模型与强度的组合稍后再按目标引擎的实际目录校验。 */
-function agent(input: Record<string, unknown>): AgentPlan {
+function agent(input: Record<string, unknown>, sourceProvider: string): AgentPlan {
+  const id = provider(input.provider);
   const model = str(input.model, "model");
   const effort = str(input.effort, "effort");
-  if ((model && !MODEL_ID.test(model)) || (effort && !/^[a-z]{1,20}$/.test(effort))) throw new Error("Invalid model or effort");
+  if ((model && !isModelIdForProvider(id ?? sourceProvider, model)) || (effort && !/^[a-z]{1,20}$/.test(effort))) throw new Error("Invalid model or effort");
   const reuse = str(input.reuse, "reuse");
   const remark = str(input.remark, "remark", 60);
   if (reuse && remark) throw new Error("Cannot rename reused worktrees here. Use help remark");
-  return { provider: provider(input.provider), model, effort, reuse, remark, task: message(input.task) };
+  return { provider: id, model, effort, reuse, remark, task: message(input.task) };
 }
 
 const events = ["onComplete", "onQuestion", "onApproval", "onError"] as const;
@@ -171,7 +172,7 @@ function parseAnswer(body: unknown): Answer {
 }
 
 /** 命令只映射到固定的应用操作，不接受脚本或通用 IPC 方法名作为操作。 */
-export function parseControl(args: unknown): ControlAction | string {
+export function parseControl(args: unknown, sourceProvider = ""): ControlAction | string {
   if (!Array.isArray(args) || args.length > 3 || args.some(x => typeof x !== "string")) throw new Error("Invalid arguments");
   const [op = "help", input, engine] = args as string[];
   const counted = op === "workspace" && /^\d+$/.test(input);
@@ -281,7 +282,7 @@ export function parseControl(args: unknown): ControlAction | string {
     }
     if (data.admin !== undefined && typeof data.admin !== "boolean") throw new Error("Expected boolean admin");
     if (data.dir !== undefined && data.target !== undefined) throw new Error("Use dir or target");
-    return { op, target: str(data.target, "target"), dir: str(data.dir, "dir", 1024), admin: data.admin, agent: agent(data), ...completion(data) };
+    return { op, target: str(data.target, "target"), dir: str(data.dir, "dir", 1024), admin: data.admin, agent: agent(data, sourceProvider), ...completion(data) };
   }
   if (op === "workspace") {
     const data = fields(body, ["base", "branch", "items", "count", "remarkBase", ...agentFields, ...eventFields]);
@@ -293,7 +294,7 @@ export function parseControl(args: unknown): ControlAction | string {
     const entries = Array.isArray(data.items)
       ? data.items.map(x => fields(x, [...agentFields, ...eventFields, "reuse", "remark"]))
       : Array.from({ length: count }, () => data);
-    const items = entries.map(item => ({ ...agent(item), ...completion(item) }));
+    const items = entries.map(item => ({ ...agent(item, sourceProvider), ...completion(item) }));
     const ids = items.filter(x => x.reuse).map(x => x.reuse);
     if (new Set(ids).size !== ids.length) throw new Error("Duplicate reuse ID");
     return { op, items, base: str(data.base, "base"), branch: str(data.branch, "branch", 512), remarkBase: typeof data.remarkBase === "boolean" ? data.remarkBase : str(data.remarkBase, "remarkBase", 60) };

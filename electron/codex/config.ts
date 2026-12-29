@@ -750,6 +750,12 @@ function resolveCodexVersionCommand(startupCmd?: string | null): CodexVersionCom
   return { command: "codex", args: ["--version"], assumed: true };
 }
 
+/** 启动与查询共用清单参数，拒绝能打断引号或触发命令行展开的路径。 */
+export function codexCatalogArg(file: string): string | undefined {
+  if (!file || /['"$%\x60!\r\n\0]/.test(file)) return;
+  return `model_catalog_json='${file}'`;
+}
+
 /**
  * 中文说明：将参数转为 cmd.exe 可安全传递的字符串。
  */

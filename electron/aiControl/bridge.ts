@@ -150,7 +150,7 @@ export class ControlBridge {
       const args = JSON.parse(body);
       if (session.support === "claude-hook" && Array.isArray(args) && args[0] === "claude-input")
         return this.waitForClaude(session, args[1], socket);
-      const action = parseControl(args);
+      const action = parseControl(args, session.provider);
       if (typeof action === "string") return { ok: true, help: action };
       if (action.op === "cancel") return this.cancel(session, action.tabId);
       if (action.op === "answer") return this.answer(session, action);

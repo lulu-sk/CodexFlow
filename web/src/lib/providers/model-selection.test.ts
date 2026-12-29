@@ -1,5 +1,5 @@
 import { expect, it, vi } from "vitest";
-import { canRestoreModel, chooseModel, modelCommand, modelLaunchCommand, modelPromptReady, readCodexStatus, readModelStatus } from "./model-selection";
+import { canRestoreModel, chooseModel, modelCommand, modelLaunchCommand, modelPromptReady, parseModelChoice, readCodexStatus, readModelStatus } from "./model-selection";
 import { agentPromptHasText, agentPromptReady, sendNativeModelCommand } from "./model-terminal";
 
 it.each([
@@ -96,6 +96,24 @@ it("新建应用模型和强度，保留已有参数、自定义命令和历史�
   expect(modelLaunchCommand("gemini", "gemini", { id: "a;exit" })).toBe("gemini");
 });
 
+it("Claude 新建会话保护方括号，交互切换原样发送，其他引擎保持校验", () => {
+  const pick = { id: "opus[1m]", effort: "high" };
+  expect(parseModelChoice(pick, "claude")).toEqual(pick);
+  expect(modelLaunchCommand("claude", "claude", pick)).toBe('claude --model "opus[1m]" --effort high');
+  expect(modelCommand("claude", pick, false)).toBe("/model opus[1m]");
+  for (const provider of ["codex", "grok", "gemini", "antigravity"] as const) {
+    const base = provider === "antigravity" ? "agy" : provider;
+    expect(parseModelChoice(pick, provider)).toBeUndefined();
+    expect(modelLaunchCommand(provider, base, pick)).toBe(base);
+    expect(modelCommand(provider, pick, false)).toBe("");
+  }
+  for (const id of ["opus[1m][1m]", "opus[1m]\r/exit", "opus[other]", 'opus"[1m]']) {
+    expect(parseModelChoice({ id }, "claude")).toBeUndefined();
+    expect(modelLaunchCommand("claude", "claude", { id })).toBe("claude");
+    expect(modelCommand("claude", { id }, false)).toBe("");
+  }
+});
+
 it("每次只生成一条操作，不将模型名误作提问", () => {
   const pick = { id: "test", effort: "high" };
   expect(modelCommand("codex", pick, true)).toBe("/model --reasoning=high");
@@ -129,6 +147,56 @@ it("按引擎识别状态，忽略历史里的指令和草稿", () => {
   expect(readModelStatus("gemini", "sandbox /model\nno sandbox   Auto\n\n", [{ ...model, id: "auto", name: "Auto" }])).toEqual({ id: "auto" });
   expect(modelPromptReady("│ > draft │", "╰──── Grok 4.5 (low) ─╯", "grok")).toBe(false);
   expect(modelPromptReady("> draft", "? for shortcuts", "antigravity")).toBe(false);
+});
+
+it("Claude 按回执和横幅区分长上下文、普通及跟随默认，兼容没有单独长上下文选项的版本", () => {
+  const models = ["default", "sonnet", "sonnet[1m]"].map(id => ({ id, name: id, efforts: [] }));
+  const result = "⎿ Set model to Sonnet 4.6 (1M context)";
+  const receipt = { at: 1, model: "Sonnet", followsDefault: false, longContext: true };
+  expect(readModelStatus("claude", "", models, undefined, receipt)?.id).toBe("sonnet[1m]");
+  expect(readModelStatus("claude", "▝▜██▀ Sonnet 4.6 (1M context) · API Usage Billing", models)?.id).toBe("sonnet[1m]");
+  expect(readModelStatus("claude", result, models)?.id).toBe("sonnet[1m]");
+  expect(readModelStatus("claude", result + " (default)", models)?.id).toBe("default");
+  expect(readModelStatus("claude", result, models, undefined, { at: 2, model: "Sonnet" })?.id).toBe("sonnet");
+  expect(readModelStatus("claude", result, models.slice(0, 2))?.id).toBe("sonnet");
+});
+
+it("Claude 长上下文回执按完整型号和版本匹配，只在同款候选中优先选本次请求", () => {
+  const full = "claude-sonnet-4-6[1m]";
+  const models = ["sonnet", "claude-sonnet-4-5[1m]", full].map(id => ({ id, name: id, efforts: [] }));
+  const receipt = { at: 1, model: "Sonnet 4.6", longContext: true };
+  const header = "▝▜██▀ Sonnet 4.6 (1M context) · API Usage Billing";
+  expect(readModelStatus("claude", header, models)?.id).toBe(full);
+  expect(readModelStatus("claude", "", models, undefined, receipt)?.id).toBe(full);
+  expect(readModelStatus("claude", "⎿ Set model to claude-sonnet-4-6[1m]", models)?.id).toBe(full);
+  const alias = { id: "sonnet[1m]", name: "Sonnet (1M context)", resolvedModel: "claude-sonnet-4-6", efforts: [] };
+  expect(readModelStatus("claude", header, [alias, ...models], { id: full })?.id).toBe(full);
+  expect(readModelStatus("claude", "", [...models, alias], undefined, receipt, false, alias.id)?.id).toBe(alias.id);
+  expect(readModelStatus("claude", "", [...models, alias], undefined, receipt, false, models[1].id)?.id).toBe(full);
+  expect(readModelStatus("claude", header, [{ ...alias, id: "custom[1m]" }])?.id).toBe("custom[1m]");
+});
+
+it.each([
+  ["4.5", "claude-sonnet-4-5-20250929"], ["4.6", "us.anthropic.claude-sonnet-4-6"],
+  ["4.5", "anthropic.claude-sonnet-4-5-20250929-v1:0"],
+])("Claude %s 长上下文回执识别带日期和云平台标记的 %s，保留原编号", (version, resolvedModel) => {
+  const regular = { id: "sonnet", name: "Sonnet", efforts: [] };
+  const receipt = { at: 1, model: "Sonnet " + version, longContext: true };
+  for (const option of [{ id: resolvedModel + "[1m]" }, { id: "sonnet[1m]", resolvedModel }]) {
+    const models = [regular, { ...regular, ...option }];
+    expect(readModelStatus("claude", "", models, undefined, receipt)?.id).toBe(option.id);
+    expect(readModelStatus("claude", `▝▜██▀ Sonnet ${version} (1M context) · API Usage Billing`, models)?.id).toBe(option.id);
+  }
+});
+
+it("Claude 恢复同一实际型号时尊重长上下文标记，没有标记时优先普通项", () => {
+  const resumedModel = "claude-sonnet-4-6";
+  const models = ["sonnet[1m]", "sonnet"].map(id => ({ id, name: id, resolvedModel: resumedModel, efforts: [] }));
+  expect(readModelStatus("claude", "", models, undefined, { at: 0, resumedModel })?.id).toBe("sonnet");
+  expect(readModelStatus("claude", "", [models[1], models[0]], undefined, { at: 0, resumedModel, longContext: true })?.id).toBe("sonnet[1m]");
+  const defaults = [models[0], { id: "default", name: "Default", resolvedModel: resumedModel, efforts: [] }];
+  expect(readModelStatus("claude", "", defaults, undefined, { at: 0, resumedModel })?.id).toBe("default");
+  expect(readModelStatus("claude", "", defaults, undefined, { at: 0, resumedModel, longContext: true })?.id).toBe("sonnet[1m]");
 });
 
 it("Claude 默认目标随引擎变化，缺少解析信息时不猜测", () => {
@@ -365,11 +433,20 @@ it("保护终端草稿、审批和运行中的任务", () => {
   expect(modelPromptReady("PS >", "")).toBe(false);
 });
 
-it("Claude 落盘快于界面时，等输入区清掉旧命令再接下一次点击", async () => {
+it("终端仅允许 Claude 单个模型参数携带长上下文后缀，拒绝附加指令", async () => {
+  const read = vi.fn(() => null);
+  const write = vi.fn();
+  for (const command of ["/model opus[1m][1m]", "/model opus[1m]\r/exit", "/effort opus[1m]", "/model opus[1m] high"])
+    expect(await sendNativeModelCommand("claude", command, read, write)).toBe(false);
+  expect(await sendNativeModelCommand("codex", "/model opus[1m]", read, write)).toBe(false);
+  expect(read).not.toHaveBeenCalled();
+  expect(write).not.toHaveBeenCalled();
+});
+
+it.each(["/model default", "/model sonnet[1m]"])("Claude 落盘快于界面时，等输入区清掉 %s 再接下一次点击", async command => {
   vi.useFakeTimers();
   try {
     const keys: string[] = [];
-    const command = "/model default";
     const start = Date.now();
     /** 已提交的命令在慢终端上仍会停留一段时间。 */
     const read = () => ({

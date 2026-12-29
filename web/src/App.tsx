@@ -10370,7 +10370,7 @@ export default function CodexFlowManagerUI() {
     // 普通新建终端是点击热路径，直接使用已保存环境；环境修复由设置加载/显式切换/PTY 启动兜底承担。
     const env = getProviderEnv(providerId);
     const launchModel = canChooseModel(providerId, buildProviderBaseStartupCmdFromItems(providerId, providerItemsRef.current))
-      ? readModelChoice(modelPreferenceKey(project.id, providerId, env.terminal, env.distro)) : undefined;
+      ? readModelChoice(modelPreferenceKey(project.id, providerId, env.terminal, env.distro), providerId) : undefined;
     const startupCmd = buildProviderStartupCmdFromItems(providerId, env, providerItemsRef.current, launchModel);
     const tabName = buildConsoleTabNameForEnv(env, project.id);
     const tab: ConsoleTab = {
