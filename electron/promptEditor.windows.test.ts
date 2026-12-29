@@ -9,7 +9,7 @@ import { preparePromptEditor, type DraftRequest } from "./promptEditor";
 
 const compiler = path.join(process.env.SystemRoot || "", "Microsoft.NET/Framework/v4.0.30319/csc.exe");
 describe.runIf(process.platform === "win32" && fs.existsSync(compiler))("Windows 真实编辑器助手", () => {
-  let root: string, helper: string, codex: string;
+  let root: string, helper: string, codex: string, agy: string;
   beforeAll(() => {
     root = fs.mkdtempSync(path.join(fs.realpathSync.native(os.tmpdir()), "draft long name "));
     helper = path.join(root, "cf-prompt-editor.exe");
@@ -17,6 +17,8 @@ describe.runIf(process.platform === "win32" && fs.existsSync(compiler))("Windows
     // 只模拟引擎的启动动作和父进程名，服务端、客户端、管道及文件校验全部使用本次编译的助手。
     codex = path.join(root, "codex.exe");
     fs.copyFileSync(process.execPath, codex);
+    agy = path.join(root, "agy.exe");
+    fs.copyFileSync(process.execPath, agy);
   }, 35000);
   afterAll(() => { if (root) fs.rmSync(root, { recursive: true, force: true, maxRetries: 3 }); });
 
@@ -79,12 +81,12 @@ describe.runIf(process.platform === "win32" && fs.existsSync(compiler))("Windows
   }, 15000);
 
   /** 经真实客户端领取，再检查每次写入及重新导出的结果。 */
-  async function edit(provider: "gemini" | "codex", env: NodeJS.ProcessEnv, file: string, text: string, read = false) {
+  async function edit(provider: "gemini" | "codex" | "antigravity", env: NodeJS.ProcessEnv, file: string, text: string, read = false) {
     const editor = preparePromptEditor(provider, env, "unused", helper)!;
     const request = (req: DraftRequest) => editor.request(req, process.pid, 1, () => true);
     const { token } = await request({ op: read ? "read" : "write", text });
     expect(token).toBeTruthy();
-    const program = provider === "gemini" ? helper : codex;
+    const program = provider === "gemini" ? helper : provider === "antigravity" ? agy : codex;
     const args = provider === "gemini" ? [file] : ["-e", "require('node:child_process').execFileSync(process.argv[1],[process.argv[2]],{windowsHide:true})", helper, file];
     const exit = new Promise(resolve => execFile(program, args, { windowsHide: true, timeout: 10000, env: {
       SystemRoot: process.env.SystemRoot, CF_DRAFT_PIPE: env.CF_DRAFT_PIPE,
@@ -96,6 +98,22 @@ describe.runIf(process.platform === "win32" && fs.existsSync(compiler))("Windows
     await request({ op: result.ok ? "release" : "cancel", token: token! });
     return { ...result, exit: await exit };
   }
+
+  it.each(["jetski", "antigravity"])("Antigravity 的 %s 草稿只在临时目录下写入和回读", async prefix => {
+    const temp = fs.mkdtempSync(path.join(root, "agy-"));
+    const name = prefix + "-prompt-12345.txt";
+    const file = path.join(temp, name);
+    const text = "第一行\n第二行🌸";
+    fs.writeFileSync(file, "");
+    for (const read of [false, true]) {
+      expect(await edit("antigravity", manualEnv(temp), file, text, read)).toMatchObject({ ok: true, match: "exact", exit: 0 });
+      expect(fs.readFileSync(file, "utf8")).toBe(text);
+    }
+    const outside = path.join(root, name);
+    fs.writeFileSync(outside, "");
+    expect((await edit("antigravity", manualEnv(temp), outside, text)).ok).toBe(false);
+    expect(fs.readFileSync(outside, "utf8")).toBe("");
+  }, 15000);
 
   it.each([true, false])("取消时快捷键已发出为 %s，已发出则拒绝迟到的引擎，不打开用户的编辑器", async keyed => {
     const dir = fs.mkdtempSync(path.join(root, "cancel "));
