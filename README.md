@@ -56,6 +56,7 @@
    You can also ask AI to find a past chat by title or keywords, read the last reply without reopening it, or resume the conversation in the background. CodexFlow asks for permission by default. Enable **Search message text** to include message content.
 
    Turn on **Allow AI to control CodexFlow** in Settings → Engines & rules, then open a new session. Risky actions such as deleting a worktree ask first by default.
+   If a new AI-controlled session asks for folder trust, the first task waits. You can approve once or opt in to automatic trust for all current and future projects and worktrees across built-in engines. Trusted folders can run project scripts. Turning this off in AI control permissions leaves existing engine trust records intact.
 3. **Cross-Engine History Center**
    Read-only incremental indexing of native session records across multiple engines (Codex / Claude / Gemini / Antigravity CLI / Grok Build) with full support for both Windows and WSL paths. Sessions are aggregated by project directory with one-click creation of new sessions. Features include filtering, **summary and full-text search, favorites and renaming**, and time-grouped previews. The detail view supports **Markdown rendering** (with syntax highlighting), **in-page search highlighting**, and formula and diagram previews. You can also open files delivered by Codex. Select multiple sessions to favorite them, copy their paths or reference them together.
 4. **Native Git Worktree Parallel Workflow (Designed for Parallel Agents, Recommended)**
