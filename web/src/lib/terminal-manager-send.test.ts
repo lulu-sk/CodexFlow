@@ -647,7 +647,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     expect(tm.hasSubmitted("tab")).toBe(false);
   });
 
-  it.each(["full", "minimal", "other", "late", "moved", "different"])("Grok 分开核对面板和正文提交，场景 %s", async scenario => {
+  it.each(["full", "minimal", "narrow", "wrapped", "wrong-title", "wrong-id", "ambiguous", "other", "late", "moved", "different"])("Grok 分开核对面板和正文提交，场景 %s", async scenario => {
     vi.useFakeTimers();
     const host = createHostPtyStub();
     const adapter: any = createAdapterStub();
@@ -657,12 +657,18 @@ describe("TerminalManager（长文本发送策略）", () => {
     adapter.readCursorTextSnapshot.mockImplementation(() => ({ lines, bufferType: full ? "alternate" : "normal", startAbsY: 0, cursorAbsY: 1, cursorX: 2 }));
     createTerminalAdapterMock.mockReturnValue(adapter);
     const menu = ["┌─ Commands ─┐", "│ search:  │", "│ ♦ Open │", "│ Enter select | Esc close │"];
+    if (scenario === "wrapped") menu.splice(3, 1, "│ ↑/↓ nav  |  Enter select  │", "│ Esc close │");
     host.write.mockImplementation((_: string, key: string) => {
       if (key === "\x10") lines = menu;
       if (key === "external editor") {
         lines = [...menu];
         lines[1] = "│ search: external editor │";
         if (scenario !== "other") lines[2] = "│ ♦ Edit Prompt in External Editor  /edit-prompt │";
+        if (scenario === "narrow") lines[2] = "│ ♦ Edit Prompt in External Edit…  /edit-prompt  │";
+        if (scenario === "wrapped") lines[2] = "│ ♦ Edit Prompt in Ext…  /edit-prompt │";
+        if (scenario === "wrong-title") lines[2] = "│ ♦ Edit Prompt in Other…  /edit-prompt │";
+        if (scenario === "wrong-id") lines[2] = "│ ♦ Edit Prompt in Exter…  /edit-other │";
+        if (scenario === "ambiguous") lines.splice(3, 0, "│ ♦ Other command │");
         if (scenario === "moved") valid = false;
       }
       if (scenario !== "late") host.emitData("tty", "frame");
@@ -686,7 +692,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     host.emitData("tty", "late");
     const keys = host.write.mock.calls.map(call => call[1]);
     const panel = ["\x10", "external editor", "\r"];
-    if (scenario === "full" || scenario === "minimal") {
+    if (["full", "minimal", "narrow", "wrapped"].includes(scenario)) {
       expect(await sending).toBe(true);
       expect(keys).toEqual(full ? [...panel, ...panel, "\r"] : ["\x07", "\x07", "\r"]);
     } else {
