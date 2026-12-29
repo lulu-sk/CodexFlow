@@ -75,7 +75,7 @@
 10. **Usage & Account Management**
    Real-time monitoring of quotas and usage for each engine in the top bar. Supports multi-account configuration and quick switching (independent management of history and sessions per engine).
 11. **Polished Experience & Deep Customization**
-   Supports Light/Dark/System-matching themes. Customizable terminal fonts, themes, scrollbars, and overall appearance. Project management includes sorting, hiding, drag-and-drop grouping, and custom nicknames. Full network proxy support is included, with a switch to decide whether new terminals inherit the proxy.
+   Supports Light/Dark/System-matching themes. Preview and adjust the terminal font and size, and customize themes and scrollbars. Project management includes sorting, hiding, drag-and-drop grouping, and custom nicknames. Full network proxy support is included, with a switch to decide whether new terminals inherit the proxy.
 
 ------
 
