@@ -175,6 +175,16 @@ export function isClassicCodexPrompt(screen: Screen): boolean {
     && modelPromptReady("›", lines.slice(header).join("\n"), "codex");
 }
 
+export type CodexSpeedCheck = { choice: ModelChoice; models: AgentModel[] };
+
+/** 只认输入框下方的原生页脚，启动命令或历史输出不能证明速度生效。 */
+export function codexSpeedMatches(screen: Screen, { choice, models }: CodexSpeedCheck): boolean {
+  const row = inputRow(screen, "codex");
+  if (row < 0 || !/^\s*[›»❯>]/.test(screen.lines[row])) return false;
+  const actual = readCodexStatus(screen.lines.slice(row + 1).join("\n"), models);
+  return actual?.id === choice.id && actual.speed === choice.speed && (!choice.effort || choice.effort === actual.effort);
+}
+
 /** 联动投递与切换模型共用空输入框识别，禁止在普通命令行或授权页回车。 */
 export function agentPromptReady(screen: Screen, provider: BuiltInAgentProviderId, duringTurn = false): boolean {
   const row = inputRow(screen, provider, duringTurn);

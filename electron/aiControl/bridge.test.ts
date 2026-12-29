@@ -967,6 +967,21 @@ describe("应用内联动", () => {
     expect(() => parseControl(["session", '{"model":"opus[1m]&echo"}'], "claude")).toThrow("Invalid model");
   });
 
+  it("仅允许 Codex 显式指定速度，单个会话和工作区共用档位校验", () => {
+    expect(parseControl(["session", "codex", '{"speed":"priority"}'], "claude")).toMatchObject({ agent: { speed: "fast" } });
+    expect(parseControl(["workspace", '{"count":2,"speed":"ultrafast"}'], "codex")).toMatchObject({
+      items: [{ speed: "ultrafast" }, { speed: "ultrafast" }],
+    });
+    expect(parseControl(["workspace", '{"items":[{"speed":"default"},{"speed":"custom-tier"}]}'], "codex"))
+      .toMatchObject({ items: [{ speed: "standard" }, { speed: "custom-tier" }] });
+    expect(() => parseControl(["session", '{"speed":"fast"}'], "claude")).toThrow("Invalid speed");
+    expect(() => parseControl(["workspace", '{"items":[{},{"provider":"grok","speed":"fast"}]}'], "codex")).toThrow("Invalid speed");
+    for (const speed of [null, true, "", "--fast", "fast & echo", "x".repeat(33)])
+      expect(() => parseControl(["session", JSON.stringify({ speed })], "codex")).toThrow("Invalid speed");
+    for (const op of ["session", "workspace"]) expect(parseControl(["help", op])).toContain("Codex speed only if requested");
+    expect(parseControl(["help", "models"])).toContain("extra speeds");
+  });
+
   it("只解析白名单操作和字段，拒绝歧义与越权选项", () => {
     for (const args of [["rename", '{"tabId":"a","name":" "}'], ["close", '{"index":1}'], ["editTab"], ["latest", '{"tabId":"a","text":"no"}'],
       ["watch", '{"tabId":"b","continuous":"yes"}'], ["session", '{"continuous":true}'], ["build", '{"command":"build","save":1}'],
@@ -1180,6 +1195,7 @@ describe("应用内联动", () => {
     const hint = controlHint(true, "pwsh");
     expect(hint).toContain("& $env:CFCTL");
     expect(hint.length).toBeLessThan(850);
+    expect(hint).toContain("model?,effort?,speed? only if asked");
     expect(hint).toContain("help [command]");
     expect(hint).toContain("session [provider]");
     expect(hint).toContain("Relay verbatim");

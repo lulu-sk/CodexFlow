@@ -8,7 +8,7 @@ import path from "node:path";
 import { PassThrough } from "node:stream";
 import { app } from "electron";
 import { describe, expect, it, vi } from "vitest";
-import { buildUltrafastCatalog, clearCodexUltrafastCatalogCache, getUltrafastCatalogSource, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
+import { buildUltrafastCatalog, clearCodexUltrafastCatalogCache, getCodexLaunchCatalog, getUltrafastCatalogSource, injectCodexCatalogArg, prepareCodexUltrafastStartupCommand, readUltrafastCliVersion, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./ultrafastCatalog";
 
 const child = vi.hoisted(() => ({ spawn: vi.fn(), execFile: vi.fn() }));
 vi.mock("node:child_process", async (importOriginal) => {
@@ -165,6 +165,16 @@ it.runIf(process.platform === "win32")("WSL 协作变量及转发标记不影响
   }
 });
 
+it("同时预热八个工作区时，发起项目、目标和工作区不会互相挤掉", () => {
+  const batch = Array.from({ length: 10 }, (_, i) => ({ cwd: path.join(os.tmpdir(), "project-" + i), terminal: "cmd" as const, startupCmd: "codex" }));
+  try {
+    const pending = batch.map(warmCodexUltrafastCatalog);
+    batch.forEach((runtime, i) => expect(warmCodexUltrafastCatalog(runtime)).toBe(pending[i]));
+  } finally {
+    clearCodexUltrafastCatalogCache();
+  }
+});
+
 it("首个和后续终端直接使用预热清单，未就绪或失效时立即启动", async () => {
   const root = await fs.mkdtemp(path.join(os.tmpdir(), "ultrafast-catalog-"));
   const configFile = path.join(root, "config.toml");
@@ -172,7 +182,7 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
   const exe = path.join(root, "bin", "codex.exe");
   const runtime = { cwd: root, terminal: process.platform === "win32" ? "windows" as const : "cmd" as const, startupCmd: "codex --yolo", env: { CODEX_HOME: root } };
   const first = { ...runtime, env: { ...runtime.env, CFCTL: "client", CF_LINK: "first" } };
-  const second = { ...runtime, env: { ...first.env, CF_LINK: "second" } };
+  const second = { ...runtime, env: { ...first.env, CF_LINK: "second", CF_DRAFT_PIPE: "pipe", CF_DRAFT_MANUAL: "editor", EDITOR: "helper", VISUAL: "helper" } };
   const appPath = vi.spyOn(app, "getPath").mockReturnValue(root);
   let finishConfigRead!: () => void;
   const configRead = new Promise<void>(resolve => { finishConfigRead = resolve; });
@@ -237,6 +247,11 @@ it("首个和后续终端直接使用预热清单，未就绪或失效时立即�
         .toContain("Start-Process -FilePath $codex -ArgumentList 'app-server --stdio' -NoNewWindow");
     }
     expect(duringWarmup()).toContain("model_catalog_json=");
+    const speedy = { ...runtime, startupCmd: "codex --yolo -c model_reasoning_effort=high -c service_tier=ultrafast" };
+    const launchCatalog = await getCodexLaunchCatalog(speedy);
+    expect(launchCatalog).toBeTruthy();
+    expect(prepareCodexUltrafastStartupCommand(speedy)()).toContain(launchCatalog!);
+    expect(injectCodexCatalogArg("codex -c service_tier=fast;exit", "/data/c.json")).toBe("codex -c service_tier=fast;exit");
     let count = child.spawn.mock.calls.length;
     const lookups = child.execFile.mock.calls.length;
     expect(prepareCodexUltrafastStartupCommand(first)()).toBe(duringWarmup());

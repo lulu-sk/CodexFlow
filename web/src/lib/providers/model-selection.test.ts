@@ -91,6 +91,10 @@ it("新建应用模型和强度，保留已有参数、自定义命令和历史�
   const pick = { id: "test", effort: "high" };
   expect(modelLaunchCommand("codex", "codex --yolo", pick)).toBe("codex --yolo --model test -c model_reasoning_effort=high");
   expect(modelLaunchCommand("grok", "grok", pick)).toBe("grok --model test --effort high");
+  expect(modelLaunchCommand("codex", "codex", { ...pick, speed: "ultrafast" }))
+    .toBe("codex --model test -c model_reasoning_effort=high -c service_tier=ultrafast");
+  expect(modelLaunchCommand("codex", "codex", { id: "test", speed: "standard" })).toBe("codex --model test -c service_tier=default");
+  expect(() => modelLaunchCommand("codex", "codex", { ...pick, speed: "fast; exit" })).toThrow();
   expect(modelLaunchCommand("codex", "codex resume", pick)).toBe("codex resume");
   expect(modelLaunchCommand("claude", "custom", pick)).toBe("custom");
   expect(modelLaunchCommand("gemini", "gemini", { id: "a;exit" })).toBe("gemini");

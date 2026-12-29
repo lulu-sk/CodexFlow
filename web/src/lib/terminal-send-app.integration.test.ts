@@ -21,7 +21,7 @@ import { controlDirectory, controlProject, controlReviews, controlTabs, findCont
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference } from "./ai-resume";
 import type { confirmAction } from "./message-dialog";
-import { agentPromptHasText, agentPromptReady, isClassicCodexPrompt, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
+import { agentPromptHasText, agentPromptReady, codexSpeedMatches, isClassicCodexPrompt, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
 import { composeInputText, isSessionCommand } from "./providers/input-actions";
 import { buildGeminiImageAttachmentToken, isGeminiImageChip } from "./gemini-attachments";
 import { isWindowsLikeTerminal } from "./shell";
@@ -98,7 +98,7 @@ function createControlHarness(t = (key: string) => key) {
   let held: Record<string, { action: Delivery; kind: string; hidden?: boolean }> = {};
   (window as any).host = { notifications, settings: { update }, aiControl: { valid, sessionInfo }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
-    agentPromptHasText, isClassicCodexPrompt,
+    agentPromptHasText, codexSpeedMatches, isClassicCodexPrompt,
     setHeldReplies: (update: (all: typeof held) => typeof held) => { held = update(held); },
     isAppForeground: vi.fn(() => true), activeTabIdRef: { current: "agent" }, centerMode: "console",
     notificationPrefsRef: { current: { system: true } }, trayTurns: { current: { agent: 7 } }, agentSessionIdByTabRef: { current: { agent: "session" } }, notifyLog: vi.fn(),
@@ -153,6 +153,47 @@ function createControlHarness(t = (key: string) => key) {
 
 describe("应用内联动入口", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("查询和新会话按目标环境列速度，不复用发起终端的清单", async () => {
+    const { deps, run } = createControlHarness();
+    const listModels = vi.fn(async () => ({ ok: true, catalog: { models: [
+      { id: "gpt-test", efforts: ["high"], speeds: ["fast"] }, { id: "demo", efforts: [] },
+    ] } }));
+    (window as any).host.providers = { listModels };
+    expect(await run({ op: "models" })).toEqual({ ok: true, models: [["gpt-test", ["high"], ["fast"]], ["demo", []]] });
+    expect(listModels).toHaveBeenCalledWith(expect.objectContaining({ projectId: "source", forLaunch: true, ptyId: undefined }));
+    deps.aiControlAutoAllow.create = false;
+    deps.confirmAction.mockResolvedValue(true);
+    await run({ op: "session", target: "child", agent: { model: "gpt-test", speed: "fast" } });
+    expect(listModels).toHaveBeenLastCalledWith(expect.objectContaining({ projectId: "child", forLaunch: true }));
+    expect(deps.confirmAction).toHaveBeenCalledWith(expect.objectContaining({ message: expect.stringContaining("fast") }));
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ launchModel: { id: "gpt-test", speed: "fast" } }));
+  });
+
+  it("启动档位核实后才发一次首条任务，错速、错模型和无回执不会误发或留待重试", async () => {
+    const { deps, deliver, valid, held } = createControlHarness();
+    const verify = { choice: { id: "gpt-test", speed: "fast", effort: "high" }, models: [] };
+    const action = { op: "deliver", mode: "send", text: "测试", tabId: "agent", label: "" };
+    for (const footer of ["", "gpt-test high · demo", "gpt-other high fast · demo", "gpt-test low fast · demo", "gpt-test high fast · demo"]) {
+      deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["gpt-test high fast · old", "──────", "› Build anything", "──────", footer], cursorAbsY: 2, startAbsY: 0 });
+      expect((await deliver("pty", action, valid, true, verify)).ok).toBe(footer === "gpt-test high fast · demo");
+    }
+    expect(await deliver("pty", { ...action, text: "" }, valid, true, verify)).toEqual({ ok: true });
+    expect(deps.sendCommand).toHaveBeenCalledOnce();
+    expect(held()).toBeUndefined();
+  });
+
+  it("速度已核对但启动超时时，只保留未发任务供查看，不自动重发", async () => {
+    const { deps, deliver, valid, held } = createControlHarness();
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["Starting MCP (esc to interrupt)", "──────", "› ", "──────", "gpt-test high fast · demo"], cursorAbsY: 2, startAbsY: 0 });
+    const verify = { choice: { id: "gpt-test", speed: "fast" }, models: [] };
+    const action = { op: "deliver", mode: "send", text: "测试", tabId: "agent", label: "" };
+    expect((await deliver("pty", { ...action, text: "" }, valid, true, verify)).error).toContain("not ready");
+    expect(held()).toBeUndefined();
+    expect((await deliver("pty", action, valid, true, verify)).error).toContain("not ready");
+    expect(held()).toMatchObject({ kind: "sendUnsent", action: { text: "测试" } });
+    expect(deps.sendCommand).not.toHaveBeenCalled();
+  });
 
   it("Claude 调档只在提交后等待短暂忙碌，不重复回车，也不在忙碌或审批时开始发送", async () => {
     const { deps, tab } = createControlHarness();

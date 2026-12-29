@@ -22,6 +22,7 @@ export type ModelCatalog = {
 };
 export type ModelListRequest = {
   ptyId?: string;
+  forLaunch?: boolean;
   providerId: BuiltInAgentProviderId;
   projectId: string;
   terminal: string;

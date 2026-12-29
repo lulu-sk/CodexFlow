@@ -2,7 +2,7 @@
 // Copyright (c) 2025 Lulu (GitHub: lulu-sk, https://github.com/lulu-sk)
 
 import { confirmAction, showNotice } from "@/lib/message-dialog";
-import { resolveControlPlan, controlProject, controlReviews, needsControlHint, controlDirectory, findControlProject, controlTabs, resolveControlTab, type ControlLaunch } from "@/lib/ai-control";
+import { controlModel, resolveControlPlan, controlProject, controlReviews, needsControlHint, controlDirectory, findControlProject, controlTabs, resolveControlTab, type ControlLaunch } from "@/lib/ai-control";
 import { controlAutoAllow, type ControlAutoAllow, type ControlPermission } from "../../electron/aiControl/permissions";
 import { controlHint } from "../../electron/aiControl/hint";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference, type ResumeRef } from "@/lib/ai-resume";
@@ -127,8 +127,8 @@ import { ModelPicker, type ModelSession } from "@/components/model-picker";
 import { WorktreeModelPicker, worktreeModelQueue, type WorktreeModelPlan } from "@/components/worktree-model-picker";
 import { DEFAULT_EFFORT_APPEARANCE, normalizeEffortAppearance } from "@/lib/effort-appearance";
 import { composeInputText, isSessionCommand } from "@/lib/providers/input-actions";
-import { agentPromptHasText, agentPromptReady, isClassicCodexPrompt, modelResponseChecks, readPlanMode, sendNativeModelCommand } from "@/lib/providers/model-terminal";
-import { canChooseModel, modelLaunchCommand, modelPreferenceKey, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
+import { agentPromptHasText, agentPromptReady, codexSpeedMatches, isClassicCodexPrompt, modelResponseChecks, readPlanMode, sendNativeModelCommand, type CodexSpeedCheck } from "@/lib/providers/model-terminal";
+import { canChooseModel, modelLaunchCommand, modelPreferenceKey, parseModelChoice, readModelChoice, type ModelChoice } from "@/lib/providers/model-selection";
 import { resolveAgentCompletionTab } from "@/lib/agent-completion-routing";
 import { inspectClaudeProgramStatus, inspectClaudeTurnState, type ClaudeTurnProbe } from "@/lib/claude-turn-state";
 import { createCodexTurnCompletionProbe, inspectCodexTurnCompletion, observeCodexTurnCompletionBoundary, type CodexTurnCompletionProbe } from "@/lib/codex-turn-completion";
@@ -12728,6 +12728,15 @@ export default function CodexFlowManagerUI() {
       if (args.admin && prepared.env.terminal !== requestedEnv.terminal) return { ok: false, error: "Administrator shell changed" };
       if (args.authorized && (!await args.authorized() || (args.launchModel && !launchModel)))
         return { ok: false, error: "Session or environment changed" };
+      // 新工作树和刚添加的目录可能有自己的配置，启动前按实际目录再核对一次。
+      let verifySpeed: CodexSpeedCheck | undefined;
+      if (launchModel?.speed) {
+        const result = await window.host.providers.listModels({ providerId, projectId: project.id, ...prepared.env, forLaunch: true });
+        if (!result.ok) return { ok: false, error: result.error };
+        const models = result.catalog.models;
+        await controlModel({ model: launchModel.id, effort: launchModel.effort, speed: launchModel.speed }, providerId, undefined, async () => models);
+        verifySpeed = { choice: launchModel, models };
+      }
       const attachmentPaths = providerId === "grok" && args.promptSource
         ? resolveGrokAttachmentPaths({
             chips: args.promptSource.chips,
@@ -12747,21 +12756,21 @@ export default function CodexFlowManagerUI() {
       const sendLinkedPrompt = args.authorized && (prompt.length > 2048 || /[\n\t]/.test(prompt));
       const sendLongPrompt = (isWindowsLike(prepared.env.terminal) || (prepared.env.terminal === "wsl" && providerId === "gemini")) && isBuiltInSessionProviderId(providerId)
         && !args.promptSource?.chips.length && prompt.length >= 1000 && !/^\s*[/!]/.test(prompt);
-      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt || sendLongPrompt;
+      const sendAfterStartup = sendGrokPromptAfterStartup || sendLinkedPrompt || sendLongPrompt || !!verifySpeed;
       // 启动参数和会话核对使用同一份正文，CMD 的命令行会把换行替换为空格。
       const initialPrompt = !sendAfterStartup && isCmdTerminal(prepared.env.terminal) ? prompt.replace(/\r\n?|\n/g, " ").trim() : prompt;
       const startupCmd = sendAfterStartup
         ? prepared.startupCmd
         : buildProviderStartupCmdWithInitialPrompt({ providerId, terminalMode: prepared.env.terminal, baseCmd: prepared.startupCmd, prompt: initialPrompt });
       const started = await openProviderConsoleInProject({
-        project, providerId, startupCmd, launchModel, envOverride: prepared.env,
+        project, providerId, startupCmd, launchModel: verifySpeed ? parseModelChoice(launchModel, providerId) : launchModel, envOverride: prepared.env,
         aiChild: !!args.authorized, admin: args.admin, authorized: args.authorized,
         codexPrimaryCmd: providerId === "codex" ? prepared.startupCmd : undefined,
       });
       const tabId = String(started.tabId || "").trim();
-      if (started.ok && tabId && !sendGrokPromptAfterStartup && (sendLinkedPrompt || sendLongPrompt)) {
+      if (started.ok && tabId && !sendGrokPromptAfterStartup && sendAfterStartup) {
         const pid = ptyByTabRef.current[tabId];
-        const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized ?? (async () => true), true);
+        const result = await deliverControl(pid, { op: "deliver", mode: "send", tabId, label: "", text: prompt }, args.authorized ?? (async () => true), true, verifySpeed);
         if (!result.ok && !args.authorized && !tm.hasSubmitted(tabId)) setDraftByTab(prev => prev[tabId] ? prev : { ...prev, [tabId]: prompt });
         return result.ok ? started : { ok: false, tabId, error: result.error };
       }
@@ -14340,7 +14349,8 @@ export default function CodexFlowManagerUI() {
   }
 
   /** 等原生输入区恢复空闲后只发送一次，不能把通知或预览当作命令行执行。 */
-  async function deliverControl(ptyId: string, action: Delivery, authorized: () => Promise<boolean>, initial = false): Promise<ControlResult> {
+  async function deliverControl(ptyId: string, action: Delivery, authorized: () => Promise<boolean>, initial = false,
+    verifySpeed?: CodexSpeedCheck): Promise<ControlResult> {
     if (!ptyId) return { ok: false, error: "Missing terminal" };
     let owner = controlOwner(ptyId);
     // 新终端可能早于标签列表就绪。只等待原终端登记，期间换绑立即停止。
@@ -14385,6 +14395,8 @@ export default function CodexFlowManagerUI() {
     let waitingForCodex = false;
     let reason: ScheduledMessage["error"];
     const stop = tm.watchTerminalInput(tab.id, () => { interrupted = true; });
+    /** 发送和超时诊断只看当前输入区及其页脚。 */
+    const readScreen = () => tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
     try {
       // 每次回传先留一段安静时间给键盘和回显，后续重试只由主进程安排。
       for await (const _ of modelResponseChecks(initial ? 30_000 : 8000, reply ? 400 : 60)) {
@@ -14400,8 +14412,8 @@ export default function CodexFlowManagerUI() {
           if (reply) break;
           continue;
         }
-        const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
-        if (!screen || !agentPromptReady(screen, provider, duringTurn)) {
+        const screen = readScreen();
+        if (!screen || !agentPromptReady(screen, provider, duringTurn) || (verifySpeed && (provider !== "codex" || !codexSpeedMatches(screen, verifySpeed)))) {
           if (!reply) {
             blankScreen = !screen || !screen.lines.some(line => line.trim());
             continue;
@@ -14415,6 +14427,7 @@ export default function CodexFlowManagerUI() {
           continue;
         }
         if (interrupted || !tm.isPtyBound(tab.id, ptyId)) break;
+        if (verifySpeed && !text) return { ok: true };
         let unsent = false;
         const sent = await sendCommand({ tabId: tab.id, providerId: provider, projectId: project.id, projectName: project.name,
           projectWinRoot: project.winPath, projectWslRoot: project.wslPath, ptyId, text, attachmentPaths: [], initial, authorized }, reply ? "reply" : "send",
@@ -14432,6 +14445,13 @@ export default function CodexFlowManagerUI() {
         break;
       }
     } finally { stop?.(); }
+    if (verifySpeed) {
+      const screen = readScreen();
+      if (!screen || provider !== "codex" || !codexSpeedMatches(screen, verifySpeed))
+        return { ok: false, error: "Codex speed not confirmed: " + verifySpeed.choice.speed + ". Task not sent. Check the tab" };
+      if (text && !interrupted) await holdSend(true);
+      return { ok: false, error: "Codex not ready. Task not sent. Check the tab" };
+    }
     // 引擎可能已报告空闲，终端却一直没有可写的输入框。忙时排队和用户接手不提示重发。
     if (action.mode === "send" && !interrupted && !action.activeTurn && (initial || waitingForCodex || blankScreen && !tm.hasSubmitted(tab.id))) {
       const state = readEngineState(tab.id, provider);
@@ -14801,15 +14821,16 @@ export default function CodexFlowManagerUI() {
       return { ok: true, project: target.id, previous: previous ?? "", name: action.name || target.name, state: action.name ? "updated" : "cleared" };
     }
     /** 只向引擎返回确实可用的模型和档位。 */
-    const load = async (providerId: GitWorktreeProviderId) => {
+    const load = async (providerId: GitWorktreeProviderId, projectId = project.id) => {
       // 新会话按目标环境校验模型，不能受发起终端启动时的旧清单限制。
-      const same = action.op === "models" && providerId === provider && !admin && !directory;
-      const result = await window.host.providers.listModels({ providerId, projectId: directory?.id ?? project.id, ptyId: same ? ptyId : undefined,
+      const same = action.op === "models" && providerId !== "codex" && providerId === provider && !admin && !directory;
+      const result = await window.host.providers.listModels({ providerId, projectId, ptyId: same ? ptyId : undefined, forLaunch: true,
         ...(providerId === provider || admin ? env : getProviderEnv(providerId)) });
       if (!result.ok) throw new Error(result.error);
       return result.catalog.models;
     };
-    if (action.op === "models") return { ok: true, models: (await load(action.provider ?? provider)).map(m => [m.id, m.efforts]) };
+    if (action.op === "models") return { ok: true, models: (await load(action.provider ?? provider)).map(m =>
+      m.speeds?.length ? [m.id, m.efforts, m.speeds] : [m.id, m.efforts]) };
     if (action.op === "setup") {
       const { owner, config } = await readWorktreePostSetup(parentId);
       const next = action.change ? applySetupChange(config, action.change) : config;
@@ -14842,7 +14863,7 @@ export default function CodexFlowManagerUI() {
     let target = directory ?? controlProject(group, (action.op === "workspace" ? action.base : action.op === "terminal" ? undefined : action.target) ?? project.id);
     if (action.op === "terminal" || action.op === "session") {
       const launch = action.op === "session" ? (await resolveControlPlan(action, { provider, model: admin ? undefined : model, env }, children,
-        admin ? () => adminEnv : getProviderEnv, buildProviderBaseStartupCmd, load, authorized))[0] : undefined;
+        admin ? () => adminEnv : getProviderEnv, buildProviderBaseStartupCmd, id => load(id, target.id), authorized))[0] : undefined;
       const winPath = action.dir && !directory ? controlDirectory(action.dir, launch?.envOverride ?? env, /^win/i.test(navigator.platform)) : target.winPath;
       const completion = action.op === "session" && launch ? launchNotice(action, launch.providerId) : "";
       const distro = /^\\\\wsl(?:\.localhost|\$)\\([^\\]+)/i.exec(winPath)?.[1];
@@ -14852,7 +14873,7 @@ export default function CodexFlowManagerUI() {
       const adding = !!action.dir && !directory;
       const keys = controlReviews(action, allowed, { child, adding, outside: !group.includes(target) });
       if (keys.length) {
-        const destination = [t("projects:aiControlTarget"), launch && getProviderLabel(launch.providerId), launch?.launchModel?.id, launch?.launchModel?.effort, winPath].filter(Boolean).join(" · ");
+        const destination = [t("projects:aiControlTarget"), launch && getProviderLabel(launch.providerId), launch?.launchModel?.id, launch?.launchModel?.effort, launch?.launchModel?.speed, winPath].filter(Boolean).join(" · ");
         const message = [sourceLabel, destination, adding && t("projects:aiControlAdd"), admin && t("projects:aiControlAdmin"), completion].filter(Boolean).join("\n");
         const canDelegate = launch && !adding && !admin && !tab.admin && !/^\s*[/!]/.test(launch.prompt ?? "")
           && (launch.providerId === "codex" || launch.providerId === "claude");
@@ -14943,7 +14964,8 @@ export default function CodexFlowManagerUI() {
       else if (!await opening) return { ok: false, error: "Canceled or busy" };
       return { ok: true, state: "Review pending. Continue other work" };
     }
-    const plans = await resolveControlPlan(action, { provider, model, env }, children, getProviderEnv, buildProviderBaseStartupCmd, load, authorized);
+    const plans = await resolveControlPlan(action, { provider, model, env }, children, getProviderEnv, buildProviderBaseStartupCmd,
+      (id, projectId) => load(id, projectId ?? target.id), authorized);
     const fresh = plans.filter(p => !p.reuse);
     let baseBranch = "";
     if (fresh.length) {
@@ -14957,7 +14979,7 @@ export default function CodexFlowManagerUI() {
     const keys = controlReviews(action, allowed, { child });
     if (keys.length) {
       const message = plans.map(p => [p.index + 1, getDirNodeLabel(p.reuse ?? target), !p.reuse && baseBranch, p.remark,
-        getProviderLabel(p.providerId), p.launchModel?.id, p.launchModel?.effort].filter(Boolean).join(" · ")
+        getProviderLabel(p.providerId), p.launchModel?.id, p.launchModel?.effort, p.launchModel?.speed].filter(Boolean).join(" · ")
         + "\n" + launchNotice(action.items[p.index], p.providerId)).join("\n");
       const details = plans.flatMap(p => taskDetails(p.prompt, action.items[p.index].followUp, (p.index + 1) + " · "));
       if (!await review(keys, t("projects:aiControlConfirm", { source }), [sourceLabel, setup && t("projects:aiControlSetup", { command: setup }), message].filter(Boolean).join("\n"), details))
