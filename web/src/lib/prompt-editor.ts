@@ -51,10 +51,32 @@ export function planWindowsDraft(provider: string | null | undefined, raw: strin
   return text;
 }
 
+/** Gemini 全屏回读后先结束同步帧，再启用粘贴并重画页脚。首次写入时该帧仍是空框，不能放行。 */
+function geminiReadFrame() {
+  const order = ["1049h", "2026h", "2026l", "2004h"];
+  let step = 0, tail = "";
+  return (chunk: string) => {
+    const data = tail + chunk;
+    let start = 0;
+    for (const match of data.matchAll(/\x1b\[\?(1049[hl]|2004[hl]|2026[hl])/g)) {
+      const code = match[1];
+      if (code === order[step]) step++;
+      else step = code === order[0] ? 1 : 0;
+      start = match.index + match[0].length;
+    }
+    const after = data.slice(start);
+    // 只保留跨块的控制序列或末尾一行页脚，长正文不累计。
+    tail = after.slice(step === order.length ? -1024 : -7);
+    return step === order.length && /[▀─]{5}(?:\x1b\[[\d;]*m)?\r?\n[^\n]*\bsandbox\s+\/model\b/.test(after);
+  };
+}
+
 /** 仅接收本次释放助手后的实时输出，跨块保留未完成的控制序列。 */
-export function restoration(provider: EditorProvider) {
+export function restoration(provider: EditorProvider, op: "write" | "read" = "write") {
+  const fullScreen = provider === "gemini" && op === "read" ? geminiReadFrame() : undefined;
   let paste = false, tail = "", painted = -1;
   return (chunk: string) => {
+    if (fullScreen?.(chunk)) return true;
     const data = tail + chunk;
     const start = data.lastIndexOf("\x1b[?2004h");
     if (start >= 0) {
@@ -75,8 +97,8 @@ export function restoration(provider: EditorProvider) {
 }
 
 /** 超时只拒绝本次等待；释放和撤销都不能发出终端按键。 */
-async function waitForFrame(context: DraftContext, token: string) {
-  const restored = restoration(context.provider);
+async function waitForFrame(context: DraftContext, token: string, op: "write" | "read") {
+  const restored = restoration(context.provider, op);
   let stop: (() => void) | undefined, timer: number | undefined;
   let abort: (() => void) | undefined;
   try {
@@ -133,7 +155,7 @@ async function openGrokPanel(context: DraftContext) {
 }
 
 /** 从按下快捷键起跟踪引擎让出终端的状态。失败后先等它恢复再交还按键，否则按键会丢失或结束引擎。 */
-function yieldTerminal(context: DraftContext) {
+function yieldTerminal(context: DraftContext, op: "write" | "read") {
   const started = Date.now();
   let restored: ReturnType<typeof restoration> | undefined, back = false, tail = "";
   const stop = context.subscribe((data, snapshot) => {
@@ -142,7 +164,7 @@ function yieldTerminal(context: DraftContext) {
     tail = live.slice(-7);
     // 只认最后一次让出之后的恢复，按键前积压的旧画面不算。
     if (left >= 0) {
-      restored = restoration(context.provider);
+      restored = restoration(context.provider, op);
       back = false;
     }
     back ||= !!restored?.(left >= 0 ? live.slice(left + 8) : data);
@@ -180,14 +202,14 @@ export async function fillPrompt(context: DraftContext, text: string, key: strin
       check();
       if (context.panel) await openGrokPanel(context);
       check();
-      yielded = yieldTerminal(context);
+      yielded = yieldTerminal(context, op);
       context.write(context.panel ? "\r" : key); // 面板内只是选择命令，正文仍由发送器在二次核对后统一提交。
       const result = await draft(id, { op: "result", token });
       check();
       if (!result.ok) throw new TerminalPasteError(result.error || "different");
       if (result.match === "formatted") match = "formatted";
       await context.accept?.();
-      await waitForFrame(context, token);
+      await waitForFrame(context, token, op);
       // Claude 再次打开会给正文添加粘贴标签，写盘核对通过后只等恢复。
       if (context.provider === "claude") break;
     } catch (error) {

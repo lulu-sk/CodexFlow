@@ -61,6 +61,27 @@ describe("原生草稿编辑器", () => {
     expect(restoration("gemini")("\x1b[?2026l")).toBe(false);
   });
 
+  it.each(["▀", "─"])("Gemini 全屏回读后以本次完整页脚确认恢复，边框 %s", edge => {
+    const screen = "\x1b[?1049h\x1b[?1002h\x1b[?1006h\x1b[2J";
+    const frame = "\x1b[?2026h\x1b[?2026l";
+    const paste = "\x1b[?2004h";
+    const footer = edge.repeat(84) + "\x1b[m\r\n \x1b[38;2;175;175;175mworkspace (/directory)    sandbox     /model";
+    const full = screen + frame + paste + "\x1b[H正文" + footer;
+    expect(restoration("gemini", "read")(full)).toBe(true);
+    const next = restoration("gemini", "read");
+    for (const c of full.slice(0, -1)) expect(next(c)).toBe(false);
+    expect(next("l")).toBe(true);
+    expect(restoration("gemini", "write")(full)).toBe(false);
+    expect(restoration("codex", "read")(full)).toBe(false);
+    for (const missing of [screen, frame, paste, edge.repeat(84), "sandbox", "/model"])
+      expect(restoration("gemini", "read")(full.replace(missing, ""))).toBe(false);
+    for (const reset of [screen, paste, "\x1b[?1049l", "\x1b[?2004l"]) {
+      const interrupted = restoration("gemini", "read");
+      expect(interrupted(screen + frame + paste)).toBe(false);
+      expect(interrupted(reset + footer)).toBe(false);
+    }
+  });
+
   it.each(["", "\x1b[?1049h"])("Claude 两种界面只计本次焦点恢复后的新字符 %j", mode => {
     const next = restoration("claude");
     expect(next("\x1b[?1004h" + "x".repeat(100) + mode + "\x1b[?20")).toBe(false);
