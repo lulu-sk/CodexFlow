@@ -294,7 +294,7 @@ it.skipIf(process.platform !== "win32" || !existsSync(helper))(
   "合成编码、分轨、残片、重复收尾和超过 4 GB 的索引",
   async () => {
     const cwd = mkdtempSync(join(tmpdir(), "recording-"));
-    const { Input, MP4, FilePathSource, EncodedPacketSink } = await import("mediabunny");
+    const { Input, MP4, FilePathSource, BufferSource, EncodedPacketSink } = await import("mediabunny");
     try {
       const options = { cwd, windowsHide: true, timeout: 20000 };
       execFileSync(helper, ["test"], {
@@ -329,7 +329,27 @@ it.skipIf(process.platform !== "win32" || !existsSync(helper))(
         writeFileSync(broken, bytes);
         expect(() => finalize(broken)).toThrow("timeline");
       }
-      expect(finalize(join(cwd, "tracks.mp4")).tracks.map((t) => t.id)).toEqual([2, 3, 4]);
+      const stems = join(cwd, "tracks.mp4");
+      const stemTracks = finalize(stems).tracks;
+      expect(stemTracks.map(t => t.id)).toEqual([2, 3, 4]);
+      // 编辑器按分片跳转时，三路独立录音都必须能连续读到最后一个包。
+      const response = await mediaResponse(new Request("https://example.invalid/tracks"), stems, await fragmentView(stems));
+      const audio = new Input({ formats: [MP4], source: new BufferSource(await response.arrayBuffer()) });
+      try {
+        const tracks = await audio.getAudioTracks();
+        expect(tracks).toHaveLength(3);
+        for (const [i, track] of tracks.entries()) {
+          const sink = new EncodedPacketSink(track);
+          for (const from of [0, 1.25]) {
+            const first = await sink.getPacket(from);
+            expect(first).toBeTruthy();
+            let index = Math.floor(from * 48000 / 1024);
+            for await (const packet of sink.packets(first!))
+              expect(packet.timestamp).toBeCloseTo(index++ * 1024 / 48000, 6);
+            expect(index).toBe(stemTracks[i].count);
+          }
+        }
+      } finally { audio.dispose(); }
       execFileSync(helper, ["verify-stems", join(cwd, "tracks.mp4")], options);
       writeFileSync(broken, raw.subarray(0, Math.floor(raw.length * 0.8)));
       const recovered = finalize(broken);

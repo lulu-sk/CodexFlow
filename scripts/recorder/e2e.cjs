@@ -1388,15 +1388,66 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
         );
       }
     }
+    const original = fs.readdirSync(dir).find((a) => a.endsWith(".mp4"));
+    const { Input, FilePathSource, MP4, EncodedPacketSink } = require("mediabunny");
+    if (trim) {
+      // 真正按住手柄再松手，才能发现选区被铺满、播放头跟随的问题。
+      const readTrim = () => js(`(() => {
+        const box = selector => document.querySelector(selector).getBoundingClientRect();
+        const track = document.querySelector('[data-part]').parentElement.getBoundingClientRect();
+        return { x: track.x, y: track.y + 20, width: track.width, head: box('[data-rec=playhead]').x,
+          left: box('[data-handle="0"]').x + 6, right: box('[data-handle="1"]').x + 6,
+          time: document.querySelector('video').currentTime };
+      })()`);
+      /** 通过窗口输入队列保持按下状态，无须移动系统鼠标。 */
+      async function drag(x, to, y) {
+        for (const [type, at] of [["mouseMove", x], ["mouseDown", x], ["mouseMove", to], ["mouseUp", to]]) {
+          win.webContents.sendInputEvent({ type, x: Math.round(at), y: Math.round(y), button: "left", clickCount: 1,
+            modifiers: type === "mouseMove" && at !== x ? ["leftButtonDown"] : [] });
+          await sleep(35);
+        }
+        await control("copy");
+        return readTrim();
+      }
+      const { x, width, y } = await readTrim(), center = x + width / 2;
+      const mid = await drag(center, center, y);
+      assert(Math.abs(mid.head + 1 - center) < 2);
+      const left = await drag(mid.left, mid.left + width / 10, y);
+      const both = await drag(left.right, left.right - width / 10, y);
+      assert(left.left > mid.left + width / 20 && both.right < mid.right - width / 20);
+      const back = await drag(both.left, x, y);
+      assert(Math.abs(back.left - mid.left) < 1 && Math.abs(back.right - both.right) < 1);
+      for (const state of [left, both, back]) {
+        assert(Math.abs(state.head - mid.head) < 0.1);
+        assert(Math.abs(state.time - mid.time) < 0.0001);
+      }
+    }
     await adjust("end", 2.2);
     if (trim) {
-      await adjust("from", 2.19);
-      await sleep(250);
-      await wait("没有安全切点");
-      assert(await js('document.querySelector("[data-rec=copy]").disabled'));
-      await adjust("from", 0.3);
-      await sleep(300);
-      await wait("实际保留");
+      if (hdr) {
+        await adjust("from", 2.19);
+        await wait("没有安全切点");
+        assert(await js('document.querySelector("[data-rec=copy]").disabled'));
+        await adjust("from", 0.3);
+      } else {
+        // 单帧和多帧都要停在选区末尾，不能因起点取整反复跳回同一帧。
+        for (const from of [2.19, 1.85]) {
+          await adjust("from", from);
+          await press("play");
+          assert(await js('+document.querySelector("[data-rec=from-time]").value < 2.2'));
+          const stopped = 'document.querySelector("video").paused && !document.querySelector("video").seeking';
+          for (let i = 0; i < 40 && !await js(stopped); i++) await sleep(50);
+          assert(await js(stopped + ' && Math.abs(document.querySelector("video").currentTime - document.querySelector("[data-rec=end-time]").value) < 0.001'));
+        }
+        // 选回独立帧，后面仍逐包核对无损输出。
+        const media = new Input({ formats: [MP4], source: new FilePathSource(path.join(dir, original)) });
+        try {
+          const packets = new EncodedPacketSink(await media.getPrimaryVideoTrack());
+          const key = await packets.getNextKeyPacket(await packets.getPacket(0.3), { verifyKeyPackets: true });
+          await adjust("from", key.timestamp);
+        } finally { media.dispose(); }
+      }
+      await control("copy");
     }
     if (fixture) {
       assert.equal(await js('document.querySelector("[data-rec=remove-cue-0]").title'), "0.4s Ctrl+C");
@@ -1416,7 +1467,6 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
       }
       await adjust("track-1", 0);
     }
-    const original = fs.readdirSync(dir).find((a) => a.endsWith(".mp4"));
     if (fixture) {
       await assert.rejects(js('window.recorder.call("path","unknown.mp4")'));
       await assert.rejects(js('window.recorder.call("publish")'));
@@ -1469,7 +1519,6 @@ ${args.map(([x,y]) => '[HitTest]::Root(' + x + ',' + y + ')').join('\n')}`;
     for (let i = 0; i < 20 && !copied; i++) await sleep(50);
     assert.equal(copied, path.join(dir, files.find((f) => f !== original)));
     assert.equal(copiedVideo, copied);
-    const { Input, FilePathSource, MP4, EncodedPacketSink } = require("mediabunny");
     const source = new Input({ formats: [MP4], source: new FilePathSource(path.join(dir, original)) });
     const output = new Input({
       formats: [MP4],

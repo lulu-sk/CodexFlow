@@ -1,4 +1,5 @@
 import { input, overlay, render, visibleEvents } from "../../web/src/features/capture/recording-media";
+import { arrange } from "../../web/src/features/capture/recording-edits";
 import { VideoSampleSink } from "mediabunny";
 
 const canvas = document.createElement("canvas");
@@ -210,7 +211,7 @@ export async function textRegions(source) {
 }
 // 固定点击、滚轮和快捷键，调用与结果页相同的导出和首尾解码路径。
 export async function copy(mode, end) {
-  const cut = { start: 0, end },
+  const cut = arrange([{ start: 0, end }], 1),
     style = { color: "#ff563d", size: 20, bottom: 36, duration: 1000, clicks: mode !== "trim", keys: mode !== "trim" };
   const events = visibleEvents(
     ["L", "↑", "Ctrl+C"].map((label, i) => ({ label, x: 960, y: 540, time: 500 + i * 500 })),
