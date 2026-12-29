@@ -18,6 +18,8 @@ internal static class PromptEditor
     [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] static extern SafeFileHandle CreateFile(string name, uint access, FileShare share, IntPtr security, FileMode mode, uint flags, IntPtr template);
     const uint GenericRead = 0x80000000, GenericWrite = 0x40000000;
     const uint BackupSemantics = 0x02000000, OpenReparsePoint = 0x00200000;
+    // 新旧版使用不同前缀，客户端识别和服务端校验必须一致。
+    const string AntigravityDraft = @"(?:jetski|antigravity)-prompt-\d+\.txt";
     static readonly UTF8Encoding Utf8 = new UTF8Encoding(false, true);
 
     // 仅接受本轮启动的同一助手，父链必须经过目标引擎，且回到原终端。
@@ -60,7 +62,7 @@ internal static class PromptEditor
         if (provider == "codex") return Regex.IsMatch(relative, @"^editor\\[.\w-]+\.md$");
         if (provider == "claude") return Regex.IsMatch(relative, @"^claude\\claude-prompt-[a-fA-F0-9-]+\.md$");
         if (provider == "grok") return Regex.IsMatch(relative, @"^grok-prompt-[a-fA-F0-9-]+\.md$");
-        if (provider == "antigravity") return Regex.IsMatch(relative, @"^jetski-prompt-\d+\.txt$");
+        if (provider == "antigravity") return Regex.IsMatch(relative, "^" + AntigravityDraft + "$");
         return provider == "gemini" && Regex.IsMatch(relative, @"^gemini-edit-[\w-]+\\buffer\.txt$");
     }
 
@@ -226,7 +228,7 @@ internal static class PromptEditor
             string name = Environment.GetEnvironmentVariable("CF_DRAFT_PIPE");
             if (String.IsNullOrEmpty(name) || args.Length == 0) return 1;
             string file = args[args.Length - 1];
-            if (Regex.IsMatch(file, @"(?:[\\/]editor[\\/][.\w-]+\.md|[\\/]claude[\\/]claude-prompt-[a-fA-F0-9-]+\.md|[\\/]grok-prompt-[a-fA-F0-9-]+\.md|[\\/]jetski-prompt-\d+\.txt|[\\/]gemini-edit-[\w-]+[\\/]buffer\.txt)$")) {
+            if (Regex.IsMatch(file, @"(?:[\\/]editor[\\/][.\w-]+\.md|[\\/]claude[\\/]claude-prompt-[a-fA-F0-9-]+\.md|[\\/]grok-prompt-[a-fA-F0-9-]+\.md|[\\/]" + AntigravityDraft + @"|[\\/]gemini-edit-[\w-]+[\\/]buffer\.txt)$")) {
                 using (var pipe = new NamedPipeClientStream(".", name, PipeDirection.InOut)) {
                     try { pipe.Connect(120); } catch (TimeoutException) { return Manual(args); }
                     int pid;

@@ -550,6 +550,20 @@ describe("跨终端联动", () => {
       } finally { bridge.stop(); }
     });
 
+  it("Antigravity 忙时立即补充也要等空闲，重复请求只投递一次", async () => {
+    const { bridge, deliveries, a } = await setupAgents("antigravity");
+    try {
+      bridge.signal("b", { state: "working", startedAt: 1 });
+      const input = '{"tabId":"b","text":"补充说明","timing":"now"}';
+      expect(await send(a, "send", input)).toMatchObject({ ok: true, state: "queued" });
+      expect(await send(a, "send", input)).toMatchObject({ replay: true });
+      expect(deliveries).toHaveLength(0);
+      bridge.signal("b", { state: "done", startedAt: 1 });
+      await vi.waitFor(() => expect(bridge.sessionInfo("b")?.busy).toBeFalsy());
+      expect(deliveries).toMatchObject([{ mode: "send", text: "补充说明", activeTurn: undefined }]);
+    } finally { bridge.stop(); }
+  });
+
   it("有审批或请求单独回复时等待，不能用插话代答或取到旧结果", async () => {
     const { bridge, deliveries, a } = await setupAgents();
     try {
