@@ -19,6 +19,7 @@ import { createPathChipsHistory, recordPathChipsHistoryChange } from "../compone
 import { controlHint } from "../../../electron/aiControl/hint";
 import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
+import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference } from "./ai-resume";
 import type { confirmAction } from "./message-dialog";
 import { agentPromptHasText, agentPromptReady, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
 import { composeInputText, isSessionCommand } from "./providers/input-actions";
@@ -71,7 +72,7 @@ const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("tabCloseState") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
   + readAppFunction("holdReply") + readAppFunction("clearReply") + readAppFunction("viewReply") + readAppFunction("showCompletionNotification")
-  + readAppFunction("withDirLabel") + readAppFunction("rememberControl") + readAppFunction("liveTabCloseState") + readAppFunction("removeWorktreeForControl") + readAppFunction("applyControl");
+  + readAppFunction("withDirLabel") + readAppFunction("rememberControl") + readAppFunction("liveTabCloseState") + readAppFunction("removeWorktreeForControl") + readAppFunction("historyScopeArgs") + readAppFunction("applyControl");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
 function createControlHarness(t = (key: string) => key) {
@@ -102,6 +103,10 @@ function createControlHarness(t = (key: string) => key) {
     isAppForeground: vi.fn(() => true), activeTabIdRef: { current: "agent" }, centerMode: "console",
     notificationPrefsRef: { current: { system: true } }, trayTurns: { current: { agent: 7 } }, agentSessionIdByTabRef: { current: { agent: "session" } }, notifyLog: vi.fn(),
     aiControlAutoAllow, controlReviews, getProviderLabel: (id: string) => id,
+    boundResumeTab, findResumeHistory, resumeCandidates, resumeReference, resumeRefs: { current: new Map() },
+    resolveHistoryScopeProjectIds: () => ["source", "child"], mapHistoryListItemToSession: (row: unknown) => row,
+    resolveHistoryActionTargetAsync: vi.fn(async () => ({ project: projects[0] })), uid: () => "created", canChooseModel: vi.fn(() => true),
+    requestResume: vi.fn(async () => "ok"), readLastHistoryReply: vi.fn(async () => ({ text: "上次的结论" })),
     dirTreeStoreRef, projectsHydrated: true, dirTreeHydrated: true, isDetachedTabWindow: false, editingDirLabelIdRef: { current: "" },
     /** 立即应用真实目录树更新，供下一条命令回读。 */
     setDirTreeStore: vi.fn((update: (prev: typeof dirTreeStoreRef.current) => typeof dirTreeStoreRef.current) => { dirTreeStoreRef.current = update(dirTreeStoreRef.current); }),
@@ -636,6 +641,83 @@ describe("应用内联动入口", () => {
     expect(result).toMatchObject({ ok: false, deferred: false });
     expect(held()).toBeUndefined();
     expect(deps.showNotice).toHaveBeenCalledOnce();
+    expect(deps.sendCommand).not.toHaveBeenCalled();
+  });
+
+  const historical = { providerId: "claude", resumeId: "11111111-2222-3333-4444-555555555555", id: "first", title: "界面", filePath: "example.jsonl", date: 1 };
+
+  it("查询需授权，候选短编号绑定来源和文件；只读不启动，精确恢复只带原任务", async () => {
+    const { run, deps } = createControlHarness();
+    const list = vi.fn().mockResolvedValue({ ok: true, sessions: [historical] });
+    (window as any).host.history = { list };
+    const search = { op: "resume", query: "界面" } as const;
+    await expect(run(search)).rejects.toThrow("canceled");
+    deps.aiControlAutoAllow.history = true;
+    const candidates = await run(search);
+    expect(candidates).toMatchObject({ state: "candidates", candidates: [{ title: "界面" }] });
+    expect(JSON.stringify(candidates)).not.toContain(historical.filePath);
+    const id = candidates.candidates[0].id;
+    expect(() => resumeReference(deps.resumeRefs.current, "another", id)).toThrow("expired");
+    list.mockResolvedValue({ ok: true, sessions: [historical], summaryPending: true });
+    expect(await run({ op: "resume", id: historical.resumeId })).toMatchObject({ state: "candidates", incomplete: true });
+    expect(await run({ op: "resume", id, read: "last" })).toEqual({ ok: true, state: "read", text: "上次的结论" });
+    list.mockResolvedValueOnce({ ok: true, sessions: [{ ...historical, filePath: "changed.jsonl" }] });
+    expect(await run({ op: "resume", id, task: "原文" })).toMatchObject({ state: "candidates", candidates: [] });
+    expect(deps.requestResume).not.toHaveBeenCalled();
+    expect(await run({ op: "resume", id, task: "原文" })).toMatchObject({ state: "opened", tabId: "created", recipient: "new", expectedSessionId: historical.resumeId });
+    expect(deps.requestResume).toHaveBeenCalledOnce();
+    expect(deps.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it("重名、索引未完成、跨范围标题、缺编号和不可恢复会话只能返回候选", async () => {
+    const { run, deps } = createControlHarness();
+    deps.aiControlAutoAllow.history = true;
+    const list = vi.fn().mockResolvedValue({ ok: true, sessions: [historical] });
+    (window as any).host.history = { list };
+    const exact = { op: "resume", title: "界面", task: "继续" } as const;
+    for (const response of [
+      { sessions: [historical, { ...historical, id: "second" }] }, { sessions: [historical], summaryPending: true },
+      { sessions: [{ ...historical, resumeId: "" }] }, { sessions: [{ ...historical, codexRelationship: { kind: "subagent" } }] },
+    ]) {
+      list.mockResolvedValueOnce({ ok: true, ...response });
+      expect(await run(exact)).toMatchObject({ state: "candidates" });
+    }
+    expect(await run({ ...exact, scope: "all" })).toMatchObject({ state: "candidates" });
+    deps.canChooseModel.mockReturnValueOnce(false);
+    await expect(run(exact)).rejects.toThrow("Custom launch");
+    expect(deps.requestResume).not.toHaveBeenCalled();
+    expect(await run({ op: "resume", title: "界面" })).toMatchObject({ ok: true, state: "opened", tabId: "created", recipient: "new", expectedSessionId: historical.resumeId });
+  });
+
+  it("无任务续聊由接收窗口核对引擎，不能把退出后留下的命令行误判为可用", async () => {
+    const { deps, run } = createControlHarness();
+    const check = { op: "verifyResume", tabId: "agent", expectedSessionId: "session", initial: false } as const;
+    expect(await run(check)).toEqual({ ok: true });
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["──────", "› 半句"], startAbsY: 0, cursorAbsY: 1 });
+    expect(await run(check)).toEqual({ ok: true });
+    deps.tm.readTerminalCursorTextSnapshot.mockReturnValue({ lines: ["› 旧提示", "PS example> "], startAbsY: 0, cursorAbsY: 1 });
+    expect(await run(check)).toMatchObject({ ok: false });
+    deps.agentTurnTimerByTabRef.current.agent = { status: "working", startedAt: 1 };
+    expect(await run(check)).toEqual({ ok: true });
+    await expect(run({ ...check, expectedSessionId: "old" })).rejects.toThrow("changed");
+    expect(deps.sendCommand).not.toHaveBeenCalled();
+  });
+
+  it("跨项目短编号复用唯一已联动标签，换绑和未联动不重开或投递", async () => {
+    const { run, deps, sessionInfo } = createControlHarness();
+    deps.aiControlAutoAllow.history = true;
+    (window as any).host.history = { list: async () => ({ ok: true, sessions: [historical] }) };
+    deps.resolveHistoryActionTargetAsync.mockResolvedValue({ project: deps.projectsRef.current[2] });
+    Object.assign(deps.tabsByProjectRef.current.other[2], { historySessionId: historical.resumeId });
+    const { candidates } = await run({ op: "resume", query: "界面", scope: "all" });
+    const resume = { op: "resume", id: candidates[0].id, task: "继续" } as const;
+    expect(await run(resume)).toMatchObject({ state: "reused", tabId: "tab2", recipient: "third" });
+    sessionInfo.mockResolvedValueOnce(undefined);
+    await expect(run(resume)).rejects.toThrow("not available");
+    Object.assign(deps.agentSessionIdByTabRef.current, { tab2: "changed" });
+    await expect(run(resume)).rejects.toThrow("changed");
+    expect(deps.requestResume).not.toHaveBeenCalled();
+    expect(await run({ op: "deliver", mode: "send", tabId: "agent", label: "", text: "继续", expectedSessionId: "old" })).toMatchObject({ ok: false });
     expect(deps.sendCommand).not.toHaveBeenCalled();
   });
 

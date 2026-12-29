@@ -483,7 +483,8 @@ async function parseGeminiJsonlSessionFile(filePath: string, stat: Stats, opts?:
     date,
     filePath,
     messages,
-    skippedLines,
+    // 超出上限时只解析了前缀，不能把最后一条可见消息当作最新回复。
+    skippedLines: skippedLines + Number(!summaryOnly && !readWholeFile),
     rawDate,
     cwd,
     dirKey,

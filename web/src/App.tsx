@@ -5,6 +5,8 @@ import { confirmAction, showNotice } from "@/lib/message-dialog";
 import { resolveControlPlan, controlProject, controlReviews, needsControlHint, controlDirectory, findControlProject, controlTabs, resolveControlTab, type ControlLaunch } from "@/lib/ai-control";
 import { controlAutoAllow, type ControlAutoAllow, type ControlPermission } from "../../electron/aiControl/permissions";
 import { controlHint } from "../../electron/aiControl/hint";
+import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference, type ResumeRef } from "@/lib/ai-resume";
+import { readLastHistoryReply } from "@/lib/ai-resume-read";
 import { codexInput, geminiInput, menuAnswerKey, controlAttentionKind } from "@/lib/ai-control-input";
 import { readClaudeTurnPhase, readClaudeHookRejection } from "@/lib/claude-turn-state";
 import { hasEvents, type CompletionPlan, type ControlOffer, type ControlRequest, type ControlResult, type Delivery, type SessionInfo, type TurnSignal } from "../../electron/aiControl/protocol";
@@ -534,7 +536,7 @@ type HistoryScopeOption = {
 };
 
 /** 历史分页和托盘使用同一组范围参数。 */
-function historyScopeArgs(descriptor: HistoryScopeDescriptor) {
+function historyScopeArgs(descriptor: Pick<HistoryScopeDescriptor, "effectiveScope" | "primaryProject" | "scopeProjects" | "favoritesOnly">) {
   return {
     scope: descriptor.effectiveScope,
     projectWslPath: descriptor.primaryProject?.wslPath,
@@ -14272,6 +14274,7 @@ export default function CodexFlowManagerUI() {
 	  }, [confirmWorktreeDeleteAndResetByTerminalAgents, loadWorktreeDeleteBranches, resolveWorktreeDeletePrefsKey, t]);
 
   const controlBusy = useRef(false);
+  const resumeRefs = useRef(new Map<string, ResumeRef>());
   type HeldReply = { pid: string; action: Delivery; kind: "replyWaiting" | "replyPartial"; hidden?: boolean };
   const [heldReplies, setHeldReplies] = useState<Record<string, HeldReply>>({});
 
@@ -14515,8 +14518,20 @@ export default function CodexFlowManagerUI() {
     const owner = controlOwner(ptyId);
     if (!owner) throw new Error("Session moved");
     const { project, tab, provider } = owner;
-    const authorized = async () => await window.host.aiControl.valid(id) && controlOwner(ptyId)?.tab.id === tab.id;
-    if (action.op === "deliver") return deliverControl(ptyId, action, authorized);
+    const authorized = async () => await window.host.aiControl.valid(id) && controlOwner(ptyId)?.tab.id === tab.id
+      && (!("expectedSessionId" in action) || !action.expectedSessionId || (agentSessionIdByTabRef.current[tab.id] || controlOwner(ptyId)?.tab.historySessionId) === action.expectedSessionId);
+    if (action.op === "deliver") return deliverControl(ptyId, action, authorized, action.initial);
+    if (action.op === "verifyResume") {
+      for await (const _ of modelResponseChecks(action.initial ? 30_000 : 1500, 60)) {
+        if (tab.id !== action.tabId || !await authorized() || !tm.isPtyBound(tab.id, ptyId)) throw new Error("Session changed");
+        const timer = agentTurnTimerByTabRef.current[tab.id];
+        if (timer?.status === "working" && !timer.manual) return { ok: true };
+        if (tm.hasPendingTerminalOutput(tab.id) || tm.isPtyResizeReplayWindowActive(tab.id)) continue;
+        const screen = tm.readTerminalCursorTextSnapshot(tab.id, { physicalLines: true, linesBefore: 32, linesAfter: provider === "claude" ? 160 : 24 });
+        if (screen && (agentPromptReady(screen, provider) || agentPromptHasText(screen, provider))) return { ok: true };
+      }
+      return { ok: false, error: "Agent not ready. Check the tab or close it if the agent exited" };
+    }
     if (action.op === "answer" || action.op === "cancel") throw new Error("Bridge only");
     if (action.op === "editTab") {
       if (tab.id !== action.tabId || !await authorized() || editingTabIdRef.current === tab.id) throw new Error("Tab moved or being edited");
@@ -14605,7 +14620,7 @@ export default function CodexFlowManagerUI() {
           text: [message, ...(details ?? []).map(item => item.label + "\n" + item.text)].join("\n\n") }],
       } : { title, message, details, checksLabel: t("settings:controlPermissions.remember") };
       if (!await confirmAction({ ...summary, checks,
-        confirmLabel: t(action.op === "send" ? "projects:aiControlAllowSend" : "projects:aiControlAllow") })) return false;
+        confirmLabel: t(action.op === "send" || action.op === "resume" && action.task && details?.length ? "projects:aiControlAllowSend" : "projects:aiControlAllow") })) return false;
       if (keys.some(key => remember[key])) {
         if (!await authorized() || options?.targetValid?.() === false) throw new Error("Session ended");
         await rememberControl(remember);
@@ -14614,6 +14629,69 @@ export default function CodexFlowManagerUI() {
     };
     const allowed = liveControlPermissions.current ?? aiControlAutoAllow ?? {};
     const directory = "dir" in action && action.dir ? findControlProject(projectsRef.current, action.dir, getDirNodeLabel) : undefined;
+    if (action.op === "resume") {
+      const ref = resumeReference(resumeRefs.current, ptyId, action.id);
+      const primary = action.dir ? directory : ref ? projectsRef.current.find(p => p.id === ref.projectId) : project;
+      if (!primary || ref && primary.id !== ref.projectId) throw new Error("Unknown or changed project");
+      const effectiveScope = action.scope === "all" ? "all_sessions" : action.scope === "group" ? "project_group" : "current_project";
+      const groupIds = resolveHistoryScopeProjectIds(project.id, "project_group");
+      const scopeProjects = projectsRef.current.filter(p => groupIds.includes(p.id));
+      const scope = historyScopeArgs({ effectiveScope, scopeProjects, primaryProject: primary, favoritesOnly: false });
+      const self = { provider, id: agentSessionIdByTabRef.current[tab.id] || tab.historySessionId || externalTurnByTabRef.current[tab.id]?.threadId };
+      /** 只认历史所属的真实项目，父目录匹配不能把子项目当成当前项目。 */
+      const lookup = () => findResumeHistory(window.host.history, action, scope, ref, self, async row => {
+        const { project: match } = await resolveHistoryActionTargetAsync(row.filePath, mapHistoryListItemToSession(row));
+        if (!match || (action.scope === "group" && !groupIds.includes(match.id)) || (!action.scope && match.id !== primary.id)) return;
+        return match;
+      });
+      const result = await lookup();
+      const target = result.target;
+      if (!target) {
+        const keys = controlReviews(action, allowed, { outside: !!action.scope || primary.id !== project.id });
+        const range = action.scope === "all" ? t("history:scopeAllSessions") : action.scope === "group" ? t("history:scopeProjectGroup") : primary.winPath;
+        if (!await review(keys, t("projects:aiControlFindHistory", { source }), [sourceLabel, range, action.query || action.title || action.id].join("\n"))
+          || !await authorized()) throw new Error("History search canceled");
+        return resumeCandidates(result, resumeRefs.current, ptyId, project, getDirNodeLabel);
+      }
+      const { row, project: destination } = target;
+      /** 复核跨窗口标签归属，确认期间若关掉原标签，不得换成新终端。 */
+      const linked = () => boundResumeTab(target, tabsByProjectRef.current, agentSessionIdByTabRef.current);
+      const existing = action.read ? undefined : linked();
+      const pid = existing && ptyByTabRef.current[existing.id];
+      if (existing && (existing.id === tab.id || !pid || !await window.host.aiControl.sessionInfo(pid)))
+        throw new Error("Session already open but not available for control. Recover or close the tab");
+      const keys = controlReviews(action, allowed, { outside: destination.id !== project.id, child,
+        resume: action.read ? "read" : existing ? "reuse" : "open", crossGroup: !groupIds.includes(destination.id),
+        admin: existing?.admin || !!action.task && tab.admin });
+      const label = [getDirNodeLabel(destination), getProviderLabel(row.providerId), existing?.admin && t("terminal:admin")].filter(Boolean).join(" · ");
+      const message = [sourceLabel, label, destination.winPath, row.controlTitle, launchNotice(action, row.providerId)].filter(Boolean).join("\n");
+      /** 打开前及启动过程中都检查原请求、目标项目和绑定。 */
+      const valid = async () => await authorized() && projectsRef.current.some(p => p.id === destination.id && p.winPath === destination.winPath && p.wslPath === destination.wslPath)
+        && (!!action.read || linked()?.id === existing?.id && (!existing || ptyByTabRef.current[existing.id] === pid));
+      if (!await review(keys, t(action.read ? "projects:aiControlLatest" : "projects:aiControlResume", { source }), message, taskDetails(action.task, action.followUp)))
+        throw new Error("Canceled by user");
+      if (keys.length) {
+        const current = (await lookup()).target;
+        if (!current || current.row.filePath !== row.filePath || current.row.resumeId !== row.resumeId || current.project.id !== destination.id)
+          throw new Error("History changed. Search again");
+      }
+      if (!await valid()) throw new Error("Session changed");
+      if (action.read) {
+        const reply = await readLastHistoryReply(window.host.history, row);
+        if (!await valid()) throw new Error("Session changed");
+        return { ok: true, state: "read", ...reply };
+      }
+      const tabId = existing?.id ?? uid();
+      if (!existing) {
+        if (!canChooseModel(row.providerId, buildProviderBaseStartupCmd(row.providerId))) throw new Error("Custom launch command: " + row.providerId);
+        const status = await requestResume(mapHistoryListItemToSession(row), "internal", { control: { projectId: destination.id, tabId, valid } });
+        if (status !== "ok") throw new Error("Cannot restore exact session: " + status);
+        unhideProject(destination);
+      }
+      const recipient = ptyByTabRef.current[tabId];
+      if (!recipient || !await authorized() || !await window.host.aiControl.sessionInfo(recipient)) throw new Error("Session unavailable for control");
+      return { ok: true, tabId, state: existing ? "reused" : "opened", recipient, label, expectedSessionId: row.resumeId };
+    }
     if (action.op === "tabs" || action.op === "send" || action.op === "watch" || action.op === "interrupt"
       || action.op === "latest" || action.op === "rename" || action.op === "close") {
       const byId = action.op !== "tabs" && action.tabId && !directory ? action.tabId : undefined;
@@ -14879,7 +14957,7 @@ export default function CodexFlowManagerUI() {
     if (offer.clearReply) return clearReply(owner.tab.id, offer.id);
     const request = await window.host.aiControl.claim(offer.id);
     if (!request) return;
-    const write = !["status", "models", "tabs", "deliver", "respond", "stopTurn"].includes(request.action.op);
+    const write = !["status", "models", "tabs", "deliver", "verifyResume", "respond", "stopTurn"].includes(request.action.op);
     if (write && controlBusy.current) return window.host.aiControl.finish(offer.id, { ok: false, error: "Busy" });
     if (write) controlBusy.current = true;
     let result: ControlResult;
@@ -16870,10 +16948,12 @@ export default function CodexFlowManagerUI() {
       && isTabOwnedByWindow(current.tab, currentWindowId) && !ptyByTabRef.current[context.tabId];
   };
 
+  type ControlResume = { projectId: string; tabId: string; valid: () => Promise<boolean> };
+
   /** 复用历史续聊的启动流程，异常恢复时只替换原标签的终端。 */
   const executeResume = async (
     session: HistorySession, filePath: string, mode: ResumeExecutionMode, execEnv: Required<ProviderEnv>,
-    forceLegacyCli: boolean, targetProject: Project, admin: boolean, recovery?: HistoryTabLookupContext,
+    forceLegacyCli: boolean, targetProject: Project, admin: boolean, recovery?: HistoryTabLookupContext, control?: ControlResume,
   ): Promise<'ok' | 'blocked-directory' | 'cancelled' | 'error'> => {
 	    try {
 	      if (!filePath || !targetProject) return 'error';
@@ -16882,7 +16962,7 @@ export default function CodexFlowManagerUI() {
           distro: String(execEnv.distro || wslDistro || "").trim(),
         };
         const resumeProviderId = resolveHistoryProviderId(session);
-        const visibleExecEnv = await resolveVisibleProviderEnv(resumeProviderId, requestedExecEnv, { persist: true });
+        const visibleExecEnv = await resolveVisibleProviderEnv(resumeProviderId, requestedExecEnv, { persist: !control, updateState: !control });
         const winPath = targetProject.winPath?.trim();
         if (isWindowsLike(visibleExecEnv.terminal) && winPath) {
           const directory = await window.host.utils.pathExists(winPath, true, mode).catch(() => null);
@@ -16896,6 +16976,7 @@ export default function CodexFlowManagerUI() {
         }
         const envChanged = visibleExecEnv.terminal !== requestedExecEnv.terminal
           || String(visibleExecEnv.distro || "").toLowerCase() !== String(requestedExecEnv.distro || "").toLowerCase();
+        if (control && envChanged) return 'cancelled';
         if (envChanged)
           await notifyRuntimeEnvFallback({ providerId: resumeProviderId, from: requestedExecEnv, to: visibleExecEnv, source: "historyResume" });
 	      const { providerId, startupCmd, sessionId, resumeLabel, strategy, resumeHint, forceLegacyCli: finalForceLegacy } = buildResumeStartup(session, filePath, visibleExecEnv.terminal, { forceLegacyCli });
@@ -16910,7 +16991,7 @@ export default function CodexFlowManagerUI() {
 	      } catch {}
 	      if (mode === 'internal') {
         const tab: ConsoleTab = recovery?.tab ?? {
-          id: uid(),
+          id: control?.tabId ?? uid(),
           name: buildConsoleTabNameForEnv(visibleExecEnv, targetProject.id),
           admin,
           nameSource: "default",
@@ -16927,6 +17008,7 @@ export default function CodexFlowManagerUI() {
 	        try {
           const launchEnv = await buildProviderLaunchEnv(tab.id, tab.providerId, tab.name, visibleExecEnv, startupCmd);
           if (recovery && !canRecoverTab(recovery)) return 'cancelled';
+          if (control && !await control.valid()) return 'cancelled';
           const openRes = await window.host.pty.openWSLConsole({
             admin,
             terminal: visibleExecEnv.terminal as any,
@@ -16935,13 +17017,14 @@ export default function CodexFlowManagerUI() {
             winPath: targetProject.winPath,
             cols: 80,
             rows: 24,
-            aiSession: canChooseModel(providerId, buildProviderBaseStartupCmd(providerId)) ? "user" : undefined,
+            aiSession: control ? "child" : canChooseModel(providerId, buildProviderBaseStartupCmd(providerId)) ? "user" : undefined,
             startupCmd,
             codexResumeFile: strategy === "resume" ? filePath : undefined,
             claudeResumeId: providerId === "claude" ? sessionId || undefined : undefined,
             env: launchEnv.env,
           });
-          if (recovery && !canRecoverTab(recovery)) {
+          if (recovery && !canRecoverTab(recovery) || control && (openRes.fallbackReason || openRes.launchSessionId && openRes.launchSessionId !== session.resumeId
+            || !await control.valid().catch(() => false))) {
             window.host.pty.close(openRes.id);
             return 'cancelled';
           }
@@ -16985,12 +17068,17 @@ export default function CodexFlowManagerUI() {
           // 部分引擎缺少恢复标识时会打开最近的对话，不能让它领回旧号。
           tab.tabNumber = await allocateTabNumber(targetProject.id, sessionId || session.resumeId ? tab : undefined);
           registerTabProject(tab.id, targetProject.id);
-          setTabsByProject((m) => ({ ...m, [targetProject.id]: [...(m[targetProject.id] || []), tab] }));
-          setActiveTab(tab.id, { projectId: targetProject.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
-          setCenterMode('console', targetProject.id);
-          requestAnimationFrame(() => {
-            try { scheduleFocusForTab(tab.id, { immediate: true, allowDuringRename: true }); } catch {}
-          });
+          /** 先登记标签，确保主进程收到回执后立即投递时能找到持有窗口。 */
+          const appendTab = (m: Record<string, ConsoleTab[]>) => ({ ...m, [targetProject.id]: [...(m[targetProject.id] || []), tab] });
+          tabsByProjectRef.current = appendTab(tabsByProjectRef.current);
+          setTabsByProject(appendTab);
+          if (!control) {
+            setActiveTab(tab.id, { projectId: targetProject.id, focusMode: 'immediate', allowDuringRename: true, delay: 0 });
+            setCenterMode('console', targetProject.id);
+            requestAnimationFrame(() => {
+              try { scheduleFocusForTab(tab.id, { immediate: true, allowDuringRename: true }); } catch {}
+            });
+          }
         }
         if (ptyId) {
           ptyByTabRef.current[tab.id] = ptyId;
@@ -17061,18 +17149,18 @@ export default function CodexFlowManagerUI() {
     }
   };
 
-	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { admin?: boolean; skipPrompt?: boolean; forceLegacyCli?: boolean }): Promise<'cancelled' | 'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
+	  const requestResume = async (session: HistorySession, mode: ResumeExecutionMode = 'internal', options?: { admin?: boolean; skipPrompt?: boolean; forceLegacyCli?: boolean; control?: ControlResume }): Promise<'cancelled' | 'prompt' | 'ok' | 'blocked-shell' | 'blocked-directory' | 'error'> => {
 	    const filePath = session.filePath;
 	    if (!filePath) return 'error';
       if (!canResumeHistorySession(session)) return 'cancelled';
       const resumeRequestKey = `${mode}:${!!options?.admin}:${options?.forceLegacyCli ? "legacy" : "normal"}:${filePath}`;
       if (pendingResumeRequestKeysRef.current.has(resumeRequestKey))
-        return 'ok';
+        return options?.control ? 'cancelled' : 'ok';
       pendingResumeRequestKeysRef.current.add(resumeRequestKey);
       try {
 	    const env = resolveResumeEnv(session);
 	    const isLegacy = session.resumeMode === 'legacy';
-	    const allowSelectedProjectFallback = historyScopeDescriptor.effectiveScope === 'current_project';
+	    const allowSelectedProjectFallback = !options?.control && historyScopeDescriptor.effectiveScope === 'current_project';
 	    const enforceShell = !isLegacy && !options?.forceLegacyCli;
 	    if (enforceShell) {
 	      const sessionShell = session?.runtimeShell === 'windows' ? 'windows' : (session?.runtimeShell === 'wsl' ? 'wsl' : null);
@@ -17087,6 +17175,7 @@ export default function CodexFlowManagerUI() {
 	      }
 	    }
 	    const needPrompt = !options?.forceLegacyCli && !options?.skipPrompt && isLegacy;
+	    if (options?.control && needPrompt) return 'cancelled';
 	    if (needPrompt) {
 	      setLegacyResumePrompt({ session, mode, admin: options?.admin });
 	      return 'prompt';
@@ -17102,9 +17191,10 @@ export default function CodexFlowManagerUI() {
 	        showNotice(String(t('history:resumeFailed', { error: t('history:resumeTargetProjectMissing', '无法定位该会话所属项目') })));
 	        return 'error';
 	      }
+	    if (options?.control && project.id !== options.control.projectId) return 'cancelled';
 	    const useLegacy = !!options?.forceLegacyCli || isLegacy;
-      const status = await executeResume(session, filePath, mode, env, useLegacy, project, !!options?.admin);
-      if (status === "ok" && mode === "internal" && projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
+      const status = await executeResume(session, filePath, mode, env, useLegacy, project, !!options?.admin, undefined, options?.control);
+      if (!options?.control && status === "ok" && mode === "internal" && projectMatch) syncHistoryTargetProjectSelection(project, projectMatch);
       return status;
       } finally {
         pendingResumeRequestKeysRef.current.delete(resumeRequestKey);

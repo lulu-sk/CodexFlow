@@ -23,7 +23,7 @@ export type ControlLaunch = {
 
 /** 一次请求可能涉及多项授权，批量创建也只问一次。范围由实际匹配到的项目和终端决定。 */
 export function controlReviews(action: ControlAction, allowed: ControlAutoAllow,
-  context: { outside?: boolean; adding?: boolean; admin?: boolean; child?: boolean } = {}) {
+  context: { outside?: boolean; adding?: boolean; admin?: boolean; child?: boolean; resume?: "open" | "reuse" | "read"; crossGroup?: boolean } = {}) {
   const pending = new Set<ControlPermission>();
   /** 单项放行不能连带授权同一请求中的其他操作。 */
   const check = (key: ControlPermission) => {
@@ -38,7 +38,19 @@ export function controlReviews(action: ControlAction, allowed: ControlAutoAllow,
     if (plan.onApproval === "reply") check("approve");
   };
   if (context.admin || (action.op === "session" || action.op === "terminal") && action.admin) check("admin");
-  if (action.op === "session" || action.op === "terminal" || action.op === "workspace") {
+  if (action.op === "resume") {
+    check("history");
+    if (context.outside) check("crossMessage");
+    if (context.resume === "read") check("read");
+    if (context.resume === "open") {
+      if (context.child || !context.crossGroup) check("create");
+      if (context.crossGroup) check("crossCreate");
+    }
+    if (context.resume && action.task) {
+      if (!context.outside) check("local");
+      reviewPlan(action, action.task);
+    }
+  } else if (action.op === "session" || action.op === "terminal" || action.op === "workspace") {
     if (context.child || (!context.adding && !context.outside && action.op !== "terminal")) check("create");
     if (context.adding) check("addProject");
     else if (context.outside) check("crossCreate");

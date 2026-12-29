@@ -165,6 +165,8 @@
   "aiControlRename": "Allow {source} to rename this session tab?",
   "aiControlClose": "Allow {source} to close this session?",
   "aiControlLatest": "Allow {source} to read this session’s last full reply?",
+  "aiControlFindHistory": "Allow {source} to search past chats and see matching excerpts?",
+  "aiControlResume": "Allow {source} to resume this past chat?",
   "aiControlAllow": "Allow",
   "aiControlAdd": "This folder will be added to your projects.",
   "aiControlAdmin": "Opens Windows PowerShell as administrator. Windows may ask you to confirm.",

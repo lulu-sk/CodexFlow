@@ -758,6 +758,8 @@ contextBridge.exposeInMainWorld('host', {
       favoritesOnly?: boolean;
       query?: string;
       contentSearch?: boolean;
+      controlSearch?: "query" | "title" | "id";
+      controlProvider?: import("./history").ProviderId;
     }) => {
       return await ipcRenderer.invoke('history.list', args);
     },

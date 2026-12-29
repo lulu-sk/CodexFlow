@@ -150,7 +150,7 @@ export class HistoryBodyIndex {
   }
 
   /** 只读连接按数据库提交版本复用来源表，范围变化不会清空已建索引。 */
-  private find(query: string): SessionBodySearchResult {
+  private find(input: SessionSearchTask["query"]): SessionBodySearchResult {
     const version = this.db.pragma("data_version", { simple: true });
     if (this.dataVersion !== version) {
       this.entries.clear();
@@ -175,36 +175,48 @@ export class HistoryBodyIndex {
       if (entry.partial) incomplete = true;
       return { source, entry };
     });
-    query = query.replace(/\0/g, "\uFFFD");
+    // 先用最长词缩小范围，其余词允许分布在同一会话的不同消息中。
+    const [query, ...rest] = typeof input === "string" ? [input.replace(/\0/g, "\uFFFD")] : input.terms;
+    const snippets: Record<number, string> | undefined = typeof input === "string" ? undefined : {};
     const stale: number[] = [];
     let deadline = performance.now() + 700;
     const useTrigram = Array.from(query).length >= 3 && !/\[|\*|\?/.test(query);
     const pattern = `*${query}*`;
     const positions: number[] = [];
-    let found: Set<number> | undefined;
+    let found: Map<number, number> | undefined;
     if (useTrigram && scope.length > 64) {
-      found = new Set();
+      found = new Map();
       const allowed = new Set(scope.flatMap(({ entry }) => entry ? [entry.id] : []));
       const rows = this.statement("SELECT rowid FROM body_text WHERE text GLOB ?").pluck();
       for (const rowid of rows.iterate(pattern)) {
         const id = Math.floor(rowid / ROWS_PER_SOURCE);
-        if (allowed.has(id)) found.add(id);
+        if (allowed.has(id) && !found.has(id)) found.set(id, rowid);
         if (found.size === allowed.size) break;
         if (performance.now() > deadline) { incomplete = true; break; }
       }
       if (performance.now() > deadline) deadline = performance.now() + 250;
     }
-    const inSource = this.statement(useTrigram
-      ? "SELECT rowid FROM body_text WHERE rowid>=? AND rowid<? AND text GLOB ? LIMIT 1"
-      : "SELECT id FROM body_text_content WHERE id>=? AND id<? AND instr(c0,?)>0 LIMIT 1");
+    const literal = this.statement("SELECT id FROM body_text_content WHERE id>=? AND id<? AND instr(c0,?)>0 LIMIT 1").pluck();
+    const inSource = useTrigram
+      ? this.statement("SELECT rowid FROM body_text WHERE rowid>=? AND rowid<? AND text GLOB ? LIMIT 1").pluck()
+      : literal;
     for (let position = 0; position < scope.length; position++) {
       const { source, entry } = scope[position];
       if (!entry) continue;
       if (performance.now() > deadline) { incomplete = true; break; }
       const { id } = entry;
-      if (!(found ? found.has(id) : inSource.get(id * ROWS_PER_SOURCE, (id + 1) * ROWS_PER_SOURCE, useTrigram ? pattern : query))) continue;
+      const start = id * ROWS_PER_SOURCE, end = (id + 1) * ROWS_PER_SOURCE;
+      const missing = typeof input === "string" ? undefined : input.missing[position];
+      const rowid = missing ? literal.get(start, end, missing[0])
+        : found ? found.get(id) : inSource.get(start, end, useTrigram ? pattern : query);
+      if (!rowid || !(missing ? missing.slice(1) : rest).every(term => literal.get(start, end, term))) continue;
       try {
         if (this.current(source, entry)) {
+          if (snippets && positions.length < 10) {
+            const text: string = this.statement("SELECT c0 FROM body_text_content WHERE id=?").pluck().get(rowid);
+            const offset = Math.max(0, text.indexOf(missing?.[0] ?? query) - 20);
+            snippets[position] = text.slice(offset, offset + 64).replace(/\s+/g, " ").trim();
+          }
           positions.push(position);
           if (positions.length > HISTORY_SESSION_SEARCH_LIMIT) break;
           continue;
@@ -215,6 +227,7 @@ export class HistoryBodyIndex {
     }
     const total = scope.reduce((count, item) => count + Number(!item.source.offline), 0);
     const result: SessionBodySearchResult = { positions, status: incomplete ? "partial" : "ready" };
+    if (snippets) result.snippets = snippets;
     if (stale.length) result.stale = stale;
     if (processed < total) {
       result.status = "indexing";

@@ -165,6 +165,8 @@
   "aiControlRename": "允许 {source} 改这个会话的标签名吗？",
   "aiControlClose": "允许 {source} 关闭这个会话吗？",
   "aiControlLatest": "允许 {source} 读取这个会话的上一条完整回复吗？",
+  "aiControlFindHistory": "允许 {source} 搜索历史会话并查看匹配片段吗？",
+  "aiControlResume": "允许 {source} 继续这个历史会话吗？",
   "aiControlAllow": "允许",
   "aiControlAdd": "这个目录会被加入项目列表。",
   "aiControlAdmin": "会以管理员身份打开 Windows PowerShell，Windows 可能弹窗确认。",

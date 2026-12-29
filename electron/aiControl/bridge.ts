@@ -155,7 +155,7 @@ export class ControlBridge {
       if (action.op === "cancel") return this.cancel(session, action.tabId);
       if (action.op === "answer") return this.answer(session, action);
       // 同一轮内重试才复用回执，下一轮可以立刻再建一个或再次发送相同消息。
-      const mutation = ["session", "workspace", "send", "terminal"].includes(action.op);
+      const mutation = action.op === "resume" ? !action.query && !action.read : ["session", "workspace", "send", "terminal"].includes(action.op);
       const turn = session.turn ?? session.lastTurn;
       const key = mutation ? JSON.stringify([turn, action]) : "";
       if (mutation && session.last?.key === key && session.last.until > Date.now()) return { ...session.last.result, replay: true };
@@ -206,6 +206,28 @@ export class ControlBridge {
         if (!target || target === session || !target.turn || target.turn > requested || target.turn !== result.startedAt)
           return { ok: false, error: "Turn changed or inactive" };
         return this.dispatch(target.ptyId, { child: true, action: { op: "stopTurn", startedAt: target.turn } }, ptyId);
+      }
+      if (action.op === "resume") {
+        const { recipient, label, expectedSessionId, ...receipt } = result;
+        if (!result.ok || !mutation || result.state === "candidates") return receipt;
+        if ((result.state !== "opened" && result.state !== "reused") || typeof result.tabId !== "string" || action.title && action.scope)
+          return { ok: false, error: "No unique session" };
+        const tabId = result.tabId;
+        if (typeof expectedSessionId !== "string" || !expectedSessionId.trim()) return { ok: false, error: "Missing session identity" };
+        if (action.task) {
+          // 与普通发消息共用空闲队列和订阅，不能把恢复前的上一轮当成任务回复。
+          result = await this.route(session, { ...action, op: "send", tabId, text: action.task, timing: "idle" }, result, requested);
+          if (!result.ok) result.tabId = tabId;
+        } else {
+          // 引擎退出后外层终端可能仍在运行，只有持有它的窗口能核对输入区。
+          const target = typeof recipient === "string" && this.binding(recipient);
+          if (!target || target === session || this.binding(ptyId) !== session) return { ok: false, tabId, error: "Session ended" };
+          const verified = await this.dispatch(target.ptyId, { child: true, action: {
+            op: "verifyResume", tabId, expectedSessionId, initial: result.state === "opened",
+          } }, ptyId);
+          if (!verified.ok) return { ok: false, tabId, error: verified.error };
+          result = receipt;
+        }
       }
       if (result.ok && (action.op === "send" || action.op === "watch" || action.op === "session" && result.recipient))
         result = await this.route(session, action, result, requested);
@@ -311,7 +333,8 @@ export class ControlBridge {
       target.sending = true;
       try {
         const activeTurn = native ? target.turn : undefined;
-        const sent = await this.dispatch(target.ptyId, { child: true, action: { op: "deliver", mode: "send", tabId, text: action.text, label: "", activeTurn } }, source.ptyId);
+        const sent = await this.dispatch(target.ptyId, { child: true, action: { op: "deliver", mode: "send", tabId, text: action.text, label: "", activeTurn,
+          ...(typeof result.expectedSessionId === "string" && { expectedSessionId: result.expectedSessionId, initial: result.state === "opened" }) } }, source.ptyId);
         if (native && sent.ok) return { ok: true, tabId, state: "submitted", busyInput: native };
         if (!sent.ok) {
           if (watch) this.watches.delete(watch);
@@ -523,7 +546,7 @@ export class ControlBridge {
           pending.finish({ ok: false, state: "unknown", error: "Source stopped" });
           continue;
         }
-        if (action.op === "watch" || action.op === "workspace" || action.op === "session" || action.op === "send") {
+        if (action.op === "watch" || action.op === "workspace" || action.op === "session" || action.op === "resume" || action.op === "send") {
           pending.finish({ ok: false, error: "Source stopped" });
           continue;
         }
@@ -617,7 +640,8 @@ export class ControlBridge {
     if (!row || row.owner !== undefined || !this.live(row.ptyId)) return;
     row.owner = owner;
     clearTimeout(row.timer);
-    const timeout = row.request.action.op === "editTab" ? 5000 : row.request.action.op === "deliver" ? 60000 : 41 * 60000;
+    const op = row.request.action.op;
+    const timeout = op === "editTab" ? 5000 : op === "deliver" || op === "verifyResume" ? 60000 : 41 * 60000;
     row.timer = setTimeout(() => {
       const action = row.request.action;
       if (action.op !== "deliver" || action.mode === "notify") return row.finish({ ok: false, error: "Timed out" });

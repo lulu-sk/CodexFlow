@@ -270,6 +270,15 @@ describe("parseGeminiSessionFile（超大文件 summaryOnly 预览兜底）", ()
     expect((await parseGeminiSessionFile(filePath, await fs.promises.stat(filePath), { summaryOnly: true })).geminiContextOnly).toBe(false);
   });
 
+  it("读取上限截断的正文会标记不完整", async () => {
+    const fp = await writeTempJsonlAtRelPath([
+      { type: "gemini", id: "old", content: "旧回复" },
+      { type: "gemini", id: "new", content: "x".repeat(66000) },
+    ], "project/chats/session-long.jsonl");
+    const details = await parseGeminiSessionFile(fp, await fs.promises.stat(fp), { maxBytes: 65536, summaryOnly: false });
+    expect(details.skippedLines).toBeGreaterThan(0);
+  });
+
   it("新版 Gemini JSONL 优先使用 metadata directories 推断项目目录", async () => {
     const projectHash = "dd35853372e4f7a5c2e087618846f7ebfd533cd583db14715116a10828980c1a";
     const fp = await writeTempJsonlAtRelPath(

@@ -102,7 +102,7 @@ it.each(["pwsh", "windows", "cmd", "wsl"] as const)("%s 下 Claude 崩溃后不�
   expect(buildClaudeResumeStartupCmd({ cmd: "claude", terminalMode, sessionId: null })).toContain("--continue");
 });
 
-/** 在原标签内运行实际的续聊入口，模拟宿主返回新终端。 */
+/** 运行真实续聊和崩溃恢复入口，模拟宿主返回新终端。 */
 function setupRecovery(providerId = "codex") {
   const { deps: base, input } = setup();
   const resumeId = "12345678-1234-1234-1234-123456789abc";
@@ -121,7 +121,10 @@ function setupRecovery(providerId = "codex") {
     buildClaudeResumeStartupCmd, buildGeminiResumeStartupCmd, buildAntigravityResumeStartupCmd, buildGrokResumeStartupCmd,
     setRecoveringTabs: vi.fn(), agentSessionIdByTabRef: { current: {} }, tabsByProjectRef: { current: { original: [tab] } },
     setTabsByProject: vi.fn(), normalizeTerminalMode: (mode: string) => mode, wslDistro: "example",
-    resolveVisibleProviderEnv: async (_id: string, env: unknown) => env, checkProviderCliBeforeLaunch: async () => true,
+    resolveResumeEnv: () => ({ terminal: "pwsh", distro: "" }),
+    resolveVisibleProviderEnv: vi.fn(async (_id: string, env: unknown) => env), checkProviderCliBeforeLaunch: async () => true,
+    buildConsoleTabNameForEnv: () => "终端", historyTabTitle: vi.fn(), historyCustomTitlesRef: { current: new Map() },
+    historyCustomTitleKey: vi.fn(), allocateTabNumber: vi.fn().mockResolvedValue(2), registerTabProject: vi.fn(),
     buildProviderBaseStartupCmd: () => "codex", buildProviderLaunchEnv: async () => ({}), canChooseModel: () => true,
     notifyPtyFallbackIfNeeded: async () => {}, tabExecEnvByTabRef: { current: {} }, geminiWindowsEditorReadyByTabRef: { current: {} },
     geminiWslEditorReadyByTabRef: { current: {} }, geminiExternalEditorShortcutByTabRef: { current: {} },
@@ -130,9 +133,37 @@ function setupRecovery(providerId = "codex") {
     armResumeCompletionGuard: vi.fn(), markProjectUsed: vi.fn(),
   };
   const resume = ts.transpileModule(resumeSource, { compilerOptions: { target: ts.ScriptTarget.ES2022 } }).outputText;
-  const recover = new Function(...Object.keys(deps), `${code}\n${resume}\nreturn recoverEngineTab;`)(...Object.values(deps));
-  return { recover, deps, input, openWSLConsole, close, tab };
+  const { recoverEngineTab, requestResume } = new Function(...Object.keys(deps), `${code}\n${resume}\nreturn { recoverEngineTab, requestResume };`)(...Object.values(deps));
+  return { recover: recoverEngineTab, requestResume, deps, input, openWSLConsole, close, tab };
 }
+
+it("AI 后台续聊立即绑定目标，保留前台项目、焦点和环境偏好", async () => {
+  const { requestResume, deps, openWSLConsole } = setupRecovery();
+  const resumeId = "abcdef12-1234-1234-1234-123456789abc";
+  const control = { projectId: "target", tabId: "background", valid: async () => true };
+  expect(await requestResume({ ...session, resumeId, resumeMode: "modern" }, "internal", { control })).toBe("ok");
+  expect(openWSLConsole).toHaveBeenCalledWith(expect.objectContaining({ aiSession: "child", startupCmd: expect.stringContaining(resumeId) }));
+  expect(deps.resolveVisibleProviderEnv).toHaveBeenCalledWith("codex", expect.anything(), { persist: false, updateState: false });
+  expect(deps.tabsByProjectRef.current).toMatchObject({ target: [{ id: control.tabId, historySessionId: resumeId }] });
+  expect(deps.ptyByTabRef.current).toEqual({ background: "new" });
+  expect(deps.registerPtyForTab).toHaveBeenCalledWith(control.tabId, "new");
+  for (const change of [deps.setActiveTab, deps.setCenterMode, deps.scheduleFocusForTab, deps.syncHistoryTargetProjectSelection])
+    expect(change).not.toHaveBeenCalled();
+});
+
+it("AI 续聊启动期间失去授权时关闭新终端，不留下标签", async () => {
+  const { requestResume, deps, openWSLConsole, close, tab } = setupRecovery();
+  let allowed = true;
+  const control = { projectId: "target", tabId: "background", valid: async () => allowed };
+  openWSLConsole.mockImplementationOnce(async () => {
+    allowed = false;
+    return { id: "abandoned" };
+  });
+  expect(await requestResume({ ...session, resumeId: tab.historySessionId, resumeMode: "modern" }, "internal", { control })).toBe("cancelled");
+  expect(close).toHaveBeenCalledWith("abandoned");
+  expect(deps.setTabsByProject).not.toHaveBeenCalled();
+  expect(deps.registerPtyForTab).not.toHaveBeenCalled();
+});
 
 it.each(["codex", "claude", "gemini", "antigravity", "grok"])("%s 连续点恢复只在原标签启动一次，保留项目、环境、名称与草稿", async providerId => {
   const { recover, deps, input, openWSLConsole, tab } = setupRecovery(providerId);

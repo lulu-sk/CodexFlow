@@ -112,6 +112,7 @@
       "crossCreate": "Open sessions or terminals in another project group",
       "addProject": "Add a new project and open a session or terminal",
       "read": "Read the last or next reply from another session",
+      "history": "Find and resume past chats, including viewing titles and matching excerpts",
       "continuous": "Keep following a session and message it directly",
       "answer": "Let AI answer questions for me",
       "approve": "Let AI choose Allow or Deny for me",

@@ -71,6 +71,18 @@ it("在空白应用档案自行建索引，按字面匹配长短词、符号和�
   expect(await search("other-scope", { sources: [scope[1]] })).toEqual({ positions: [], status: "ready" });
 });
 
+it("联动多词只在同一会话内跨消息匹配，返回围绕命中词的短片段", async () => {
+  const sources: SessionSearchSource[] = [
+    { providerId: "codex", filePath: records("first.jsonl", [message("输入法")]) },
+    { providerId: "codex", filePath: records("second.jsonl", [message("遮挡")]) },
+    { providerId: "codex", filePath: records("both.jsonl", [message("遮挡"), message("前".repeat(90) + "输入法" + "后".repeat(90))]) },
+  ];
+  expect(await search("遮挡 输入法", { sources })).toEqual({ positions: [], status: "ready" });
+  const result = index.search({ dbPath, query: { terms: ["输入法", "遮挡"], missing: { 1: ["遮挡"] } } });
+  expect(result).toMatchObject({ positions: [1, 2], status: "ready", snippets: { 1: "遮挡", 2: expect.stringContaining("输入法") } });
+  expect(result.snippets?.[2].length).toBeLessThanOrEqual(64);
+});
+
 it("Codex 超大记录之后的正文仍可搜索，并提示结果不完整", async () => {
   const filePath = records("large.jsonl", [message("前文")]);
   fs.appendFileSync(filePath, Buffer.alloc(32 * 1024 * 1024 + 1, "x"));
@@ -286,4 +298,7 @@ it("跨批次保留进度和最近会话顺序，最多返回上限加一个命�
     positions: Array.from({ length: HISTORY_SESSION_SEARCH_LIMIT + 1 }, (_, position) => position),
     status: "ready",
   });
+  const result = index.search({ dbPath, query: { terms: ["needle", "common"], missing: {} } });
+  expect(result.positions).toHaveLength(HISTORY_SESSION_SEARCH_LIMIT + 1);
+  expect(Object.values(result.snippets!)).toEqual(Array(10).fill("common needle"));
 }, 20000);

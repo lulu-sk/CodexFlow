@@ -18,7 +18,7 @@ import { parseClaudeSessionFile } from "./agentSessions/claude/parser";
 import { getSqliteDatabaseConstructor, readAntigravityIndexedDate } from "./agentSessions/antigravity/transcript";
 import { parseGrokSessionFile, readGrokSummaryDate } from "./agentSessions/grok/parser";
 import { observeHistoryFile } from "./indexer";
-import { historyCustomTitleKey } from "./agentSessions/shared/sessionLabel";
+import { historyCustomTitleKey, historySessionLabel } from "./agentSessions/shared/sessionLabel";
 import { isWslSharePath } from "./wslAccessPolicy";
 
 /** 提取真实 IPC 注册语句，在隔离依赖中执行，避免测试启动 Electron 或访问本机历史。 */
@@ -61,6 +61,7 @@ function createListHandler(indexed: boolean, overrides: Record<string, unknown> 
     getIndexedDisplaySummary: (item: typeof sessions[number]) => indexedSessions.find((indexed) =>
       indexed.filePath === item.filePath && indexed.id === item.id && indexed.date === item.date),
     historyCustomTitleKey,
+    historySessionLabel,
     historyCustomTitles: { read: async () => new Map() },
     isHistoryInitialSweepComplete: () => indexComplete,
     projects: { listProjectsFromStore: () => [{ wslPath: "/workspace/project" }] },
@@ -472,6 +473,52 @@ describe("历史收藏 IPC 集成", () => {
     const result = await handler(null, { scope: "all_sessions", limit: 1, query: "SESSION 680" });
     expect(result.sessions.map((session: any) => session.id)).toEqual(["session-680"]);
     expect(listHistory).not.toHaveBeenCalled();
+    expect(searchHistoryBodies).not.toHaveBeenCalled();
+  });
+
+  it("联动精确查询按界面标题和原生编号判重，不受分页和关键词上限影响", async () => {
+    const { handler, sessions, searchHistoryBodies } = createListHandler(true, {
+      historyCustomTitles: { read: async () => new Map([["codex:session-680", "自定义标题"]]) },
+    });
+    const args = { scope: "all_sessions", controlSearch: "title", limit: 1 };
+    for (const session of sessions) Object.assign(session, { agentTitle: "同名", preview: "预览" });
+    Object.assign(sessions[680], { resumeId: "native-id" });
+    expect((await handler(null, { ...args, query: "同名" })).sessions).toHaveLength(sessions.length - 1);
+    expect((await handler(null, { ...args, query: "预览" })).sessions).toEqual([]);
+    expect((await handler(null, { ...args, query: "自定义标题" })).sessions)
+      .toMatchObject([{ id: "session-680", controlTitle: "自定义标题" }]);
+    for (const query of ["native-id", "session-680"])
+      expect((await handler(null, { ...args, controlSearch: "id", query })).sessions).toMatchObject([{ id: "session-680" }]);
+    expect(searchHistoryBodies).not.toHaveBeenCalled();
+  });
+
+  it("联动关键词先搜摘要，再按相同范围补查正文，保留不完整状态和短片段", async () => {
+    const { handler, sessions, publishIndex, searchHistoryBodies } = createListHandler(true);
+    Object.assign(sessions[0], { agentTitle: "输入法", preview: "候选框遮挡" });
+    Object.assign(sessions[1], { agentTitle: "遮挡" });
+    Object.assign(sessions[2], { providerId: "claude" });
+    Object.assign(sessions[3], { dirKey: "/other/project" });
+    publishIndex(sessions.slice(0, 4), false);
+    const args = { scope: "current_project", projectWslPath: "/workspace/project", controlProvider: "codex",
+      query: "遮挡   输入法", controlSearch: "query" };
+    const result = { positions: [0], status: "partial", snippets: { 0: "输入法弹窗" } };
+    searchHistoryBodies.mockResolvedValueOnce(result);
+    expect(await handler(null, args)).toMatchObject({ summaryPending: true, bodyStatus: "partial", sessions: [
+      { id: "session-0", controlTitle: "输入法" }, { id: "session-1", controlTitle: "遮挡", controlSnippet: "输入法弹窗" },
+    ] });
+    expect(searchHistoryBodies).toHaveBeenCalledWith(expect.any(String), { terms: ["输入法", "遮挡"], missing: { 0: ["输入法"] } },
+      [expect.objectContaining({ filePath: sessions[1].filePath })]);
+    expect((await handler(null, { ...args, scope: "all_sessions", query: "Session", contentSearch: false })).sessions)
+      .toMatchObject([{ id: "session-0" }, { id: "session-1" }, { id: "session-3" }]);
+  });
+
+  it("正文关闭时联动只搜摘要，界面仍保留字面短语", async () => {
+    const { handler, searchHistoryBodies } = createListHandler(true, { historyBodyEnabled: false });
+    const args = { scope: "all_sessions", query: "680 Session" };
+    expect((await handler(null, args)).sessions).toEqual([]);
+    const result = await handler(null, { ...args, controlSearch: "query" });
+    expect(result.sessions).toMatchObject([{ id: "session-680" }]);
+    expect(result.bodyStatus).toBeUndefined();
     expect(searchHistoryBodies).not.toHaveBeenCalled();
   });
 
