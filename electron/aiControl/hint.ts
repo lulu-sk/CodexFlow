@@ -10,7 +10,7 @@ export function controlHint(windows: boolean, terminal?: string, provider?: stri
     + " send, tabs if unclear. 2号/#2=tabNumber 2, 从左数第二个=index 2. Reuse tabId for 刚才那个, never substitute. Relay verbatim."
     + " Never resend queued/submitted. Set onComplete=reply only if asked for the answer, then end turn. Steer: send timing=now without events (reply? help send first).";
   if (brief) return guide;
-  return guide + " When drafting for another tab: current step only, no IDs, headers or progress. session JSON: provider,task,model?,effort?. Also status, models, terminal (admin), delete/reset/merge, rename/close/interrupt, latest/watch/answer/cancel.";
+  return guide + " When drafting for another tab: current step only, no IDs/headers/progress. session JSON: provider,task,model?,effort?,speed? only if asked. status/models/terminal(admin), delete/reset/merge, rename/close/interrupt, latest/watch/answer/cancel.";
 }
 
 /** 在直接启动命令的程序名后插入静态参数，避免拼到初始任务或恢复参数内。 */

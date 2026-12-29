@@ -16,7 +16,8 @@ import { codexCatalogArg, quoteShArg } from "./config";
 const ULTRAFAST_MODEL_SLUGS: ReadonlySet<string> = new Set(["gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.3-astra"]);
 const ULTRAFAST_TIER = { id: "ultrafast", name: "Ultrafast", description: "The fastest available responses for latency-sensitive work." };
 const EXEC_TIMEOUT_MS = 3_000;
-const CACHE_LIMIT = 4;
+// 批量创建最多八个工作区，另给发起会话和目标主项目留位。
+const CACHE_LIMIT = 10;
 const RETRY_MS = 10_000;
 const REMOTE_CATALOG_REFRESH_MS = 5 * 60_000;
 const SAVE_RETRY_MS = 50;
@@ -25,7 +26,7 @@ const CATALOG_INPUTS_CHANGED = Symbol("清单核对期间输入变化");
 const SYNC_CONFIG_LIMIT = 256 * 1024;
 const execFileAsync = promisify(execFile);
 const CODEX_LAUNCH = /^([ \t]*(?:(?:RUST_LOG=codex_tui=trace|\$env:RUST_LOG='codex_tui=trace';|set "RUST_LOG=codex_tui=trace" &&)[ \t]+)?(?:&[ \t]+)?)("[^"\r\n]+"|'[^'\r\n]+'|[^\s"';&|()]+)([ \t].*)?$/i;
-const CODEX_ARGS = /^(?:[ \t]+(?:--(?:yolo|full-auto|dangerously-bypass-approvals-and-sandbox)|(?:-m|--model)[ \t]+[\w.-]+|-c[ \t]+model_reasoning_effort=[a-z]+))*(?:[ \t]+resume[ \t]+[\da-f-]{36})?[ \t]*$/i;
+const CODEX_ARGS = /^(?:[ \t]+(?:--(?:yolo|full-auto|dangerously-bypass-approvals-and-sandbox)|(?:-m|--model)[ \t]+[\w.-]+|-c[ \t]+(?:model_reasoning_effort=[a-z]+|service_tier=[a-z][a-z0-9_-]{0,31})))*(?:[ \t]+resume[ \t]+[\da-f-]{36})?[ \t]*$/i;
 
 type Runtime = { terminal: TerminalMode; distro?: string; cwd?: string; env?: NodeJS.ProcessEnv; startupCmd: string };
 type Cli = {
@@ -251,9 +252,9 @@ function runtimeKey(runtime: Runtime, shared = false): string | null {
   return createHash("sha256").update(JSON.stringify([runtime.terminal, wsl ? runtime.distro || "" : "", cwd, launch.executable, entries])).digest("hex");
 }
 
-/** 排除通知、协作和终端颜色相关变量，保留会改变 Codex 运行环境的变量。 */
+/** 通知、协作、草稿编辑器和颜色变量随终端变化，不影响可用模型。 */
 function isSessionEnv(name: string): boolean {
-  return /^(?:CODEXFLOW_|CF_LINK$|CFCTL$|TERM$|COLORTERM$|FORCE_COLOR$|NO_COLOR$|CLICOLOR(?:_FORCE)?$)/i.test(name);
+  return /^(?:CODEXFLOW_|CF_LINK$|CFCTL$|CF_DRAFT_|EDITOR$|VISUAL$|TERM$|COLORTERM$|FORCE_COLOR$|NO_COLOR$|CLICOLOR(?:_FORCE)?$)/i.test(name);
 }
 
 /** 收集 Codex 返回的配置来源以及管理员配置。 */
@@ -762,6 +763,13 @@ export function warmCodexUltrafastCatalog(runtime: Runtime): Promise<boolean> {
     }
   });
   return entry.done;
+}
+
+/** 新建前按目标环境等清单核对完成，不能借用发起会话的旧副本。 */
+export async function getCodexLaunchCatalog(runtime: Runtime): Promise<string | undefined> {
+  const key = runtimeKey(runtime);
+  if (!key || !await warmCodexUltrafastCatalog(runtime)) return;
+  return catalogCache.get(key)?.record?.launchFile;
 }
 
 /** 远程文件与 shell 并行核对，发送命令前轻量确认本机文件。 */

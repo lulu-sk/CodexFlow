@@ -133,7 +133,8 @@ export function resolveControlTab(tabs: ReturnType<typeof controlTabs>, action: 
 export async function controlModel(item: AgentPlan, provider: BuiltInAgentProviderId, inherited: ModelChoice | undefined,
   load: () => Promise<AgentModel[]>): Promise<ModelChoice | undefined> {
   const previous = parseModelChoice(inherited, provider);
-  if (!item.model && !item.effort) return previous;
+  if (!item.model && !item.effort && !item.speed) return previous;
+  if (item.speed && !item.model && !previous) throw new Error("Specify a model with speed");
   const models = await load();
   const model = item.model ? models.find(m => m.id === item.model)
     : previous && models.find(m => canRestoreModel(provider, m, previous));
@@ -142,17 +143,23 @@ export async function controlModel(item: AgentPlan, provider: BuiltInAgentProvid
     throw new Error("Unsupported model or effort. Check models " + provider);
   const choice = parseModelChoice(chooseModel(model, item.effort ?? (model.id === previous?.id ? previous.effort : undefined)), provider);
   if (!choice) throw new Error("Invalid model ID");
+  if (item.speed) {
+    if (provider !== "codex") throw new Error("Speed requires Codex");
+    if (item.speed !== "standard" && !model.speeds?.includes(item.speed))
+      throw new Error("Unsupported speed for " + model.id + ". Use " + ["standard", ...(model.speeds ?? [])].join(", "));
+    choice.speed = item.speed;
+  }
   return choice;
 }
 
-/** 在产生任何副作用前校验整份计划，同一引擎只读取一次模型目录。 */
+/** 在产生任何副作用前校验整份计划，同一引擎和目录共用一次查询。 */
 export async function resolveControlPlan(
   action: Extract<ControlAction, { op: "session" | "workspace" }>,
   source: { provider: BuiltInAgentProviderId; model?: ModelChoice; env: Required<ProviderEnv> },
   children: Project[],
   getEnv: (provider: string) => Required<ProviderEnv>,
   command: (provider: string) => string,
-  load: (provider: BuiltInAgentProviderId) => Promise<AgentModel[]>,
+  load: (provider: BuiltInAgentProviderId, projectId?: string) => Promise<AgentModel[]>,
   authorized: ControlLaunch["authorized"],
 ): Promise<ControlLaunch[]> {
   const catalogs = new Map<string, Promise<AgentModel[]>>();
@@ -165,8 +172,9 @@ export async function resolveControlPlan(
     if (item.task?.trimStart().startsWith("-")) throw new Error("Task must not start with an option");
     const reuse = item.reuse ? controlProject(children, item.reuse) : undefined;
     const launchModel = await controlModel(item, providerId, same ? source.model : undefined, () => {
-      if (!catalogs.has(providerId)) catalogs.set(providerId, load(providerId));
-      return catalogs.get(providerId)!;
+      const key = providerId + ":" + (reuse?.id ?? "");
+      if (!catalogs.has(key)) catalogs.set(key, load(providerId, reuse?.id));
+      return catalogs.get(key)!;
     });
     return { index, providerId, envOverride, launchModel, prompt: item.task, remark: item.remark, reuse, authorized };
   }));

@@ -132,7 +132,7 @@ import type { CleanupWorkerTask } from "./codexStateCleanupWorker";
 import { ensureAllClaudeNotifications, startClaudeNotificationBridge, stopClaudeNotificationBridge } from "./claude/notifications";
 import { getClaudeUsageSnapshotAsync } from "./claude/usage";
 import { prepareClaudeLaunch, restoreClaudeProxyEnvironment } from "./claude/launch";
-import { clearCodexUltrafastCatalogCache, prepareCodexUltrafastStartupCommand, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
+import { clearCodexUltrafastCatalogCache, getCodexLaunchCatalog, prepareCodexUltrafastStartupCommand, refreshDueUltrafastCatalogs, warmCodexUltrafastCatalog } from "./codex/ultrafastCatalog";
 import { createClaudeUpdateScheduler, getClaudeUpdateRuntimeKey, runClaudeUpdate } from "./claude/update";
 import { inspectWindowsDirectoryUseAsync, refreshWindowsEnvironment } from "./windowsPathEnvironment";
 import { ensureAllGeminiNotifications, startGeminiNotificationBridge, stopGeminiNotificationBridge } from "./gemini/notifications";
@@ -8424,8 +8424,13 @@ ipcMain.handle("providers.models", async (_e, args: ModelListRequest): Promise<M
       }
     }
     // 只使用主进程实际注入的清单，不接受渲染进程指定文件。
-    const codexCatalog = providerId === "codex" && typeof args.ptyId === "string"
-      ? await ptyManager.getUltrafastCatalog(args.ptyId) : undefined;
+    let codexCatalog: string | undefined;
+    if (providerId === "codex") {
+      if (typeof args.ptyId === "string") codexCatalog = await ptyManager.getUltrafastCatalog(args.ptyId);
+      else if (args.forLaunch === true && cfg.codexUltrafastMenu === true)
+        codexCatalog = await getCodexLaunchCatalog({ terminal, distro, env, cwd: process.platform === "win32" ? cwd : process.cwd(),
+          startupCmd: resolveProviderStartupCmdFromSettings(cfg, "codex") });
+    }
     return await listModels({ providerId, projectId: args.projectId, terminal, distro, cwd, env, agy, codexCatalog, refresh: args.refresh === true });
   } catch {
     return { ok: false, error: "unavailable" };

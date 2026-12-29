@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { CLAUDE_LONG_CONTEXT, EFFORT_ORDER, isModelIdForProvider, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
+import { CLAUDE_LONG_CONTEXT, EFFORT_ORDER, codexSpeedId, isModelIdForProvider, MODEL_ID as validId, type AgentModel } from "../../../../electron/providers/modelCatalog";
 import type { ModelReceipt } from "../../../../electron/providers/modelReceipt";
 import type { BuiltInAgentProviderId } from "./ids";
 import { getNonYoloStartupCmd, isYoloPresetEnabled } from "./yolo";
 
-export type ModelChoice = { id: string; effort?: string };
-export type ModelStatus = ModelChoice & { speed?: string; displayName?: string; inferred?: boolean };
+export type ModelChoice = { id: string; effort?: string; speed?: string };
+export type ModelStatus = ModelChoice & { displayName?: string; inferred?: boolean };
 
 /** 只对内置直接启动命令追加参数，保留自定义脚本及已有的模型选项。 */
 export function canChooseModel(provider: string, command: string): boolean {
@@ -17,7 +17,7 @@ export function modelPreferenceKey(projectId: string, provider: string, terminal
   return "cf.model." + JSON.stringify([projectId, provider, terminal, terminal === "wsl" ? distro : ""]);
 }
 
-/** 项目书签和工作区草稿都只接受安全的模型编号和档位。 */
+/** 书签、草稿和父会话只继承模型与强度，额外计费的速度必须单独指定。 */
 export function parseModelChoice(value: unknown, provider: string): ModelChoice | undefined {
   if (!value || typeof value !== "object" || !("id" in value)) return;
   const effort = "effort" in value ? value.effort : undefined;
@@ -41,6 +41,11 @@ export function modelLaunchCommand(provider: string, command: string, choice?: M
   let result = command + " --model " + id;
   if (choice.effort && /^[a-z]{1,20}$/.test(choice.effort) && provider !== "gemini" && provider !== "antigravity")
     result += (provider === "codex" ? " -c model_reasoning_effort=" : " --effort ") + choice.effort;
+  if (provider === "codex" && choice.speed) {
+    const speed = codexSpeedId(choice.speed);
+    if (!speed) throw new Error("Invalid Codex speed");
+    result += " -c service_tier=" + (speed === "standard" ? "default" : speed);
+  }
   return result;
 }
 

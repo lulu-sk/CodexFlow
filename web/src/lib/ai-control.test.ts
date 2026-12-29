@@ -16,7 +16,26 @@ it("批量计划按请求顺序保留引擎、模型、任务、备注与复用�
   expect(plans[1]).toMatchObject({ reuse: child, providerId: "claude", launchModel: { id: "demo", effort: "low" }, prompt: "B" });
   expect(plans[2].prompt).toBe("C");
   expect(plans.filter(plan => !plan.reuse).map(plan => plan.index)).toEqual([0, 2]);
-  expect(load).toHaveBeenCalledTimes(1);
+  expect(load).toHaveBeenCalledTimes(2);
+  expect(load).toHaveBeenCalledWith("claude", child.id);
+  expect(load).toHaveBeenCalledWith("claude", undefined);
+});
+
+it("只为明确指定的 Codex 会话加速，模型、强度与速度分别校验", async () => {
+  const previous = { ...source.model, speed: "ultrafast" };
+  const catalog = vi.fn(async () => [{ id: "demo", name: "Demo", efforts: ["high", "low"], speeds: ["fast", "custom"] }]);
+  expect(await controlModel({}, "codex", previous, catalog)).toEqual(source.model);
+  await expect(controlModel({ speed: "fast" }, "codex", undefined, catalog)).rejects.toThrow("Specify a model with speed");
+  expect(catalog).not.toHaveBeenCalled();
+  expect(await controlModel({ effort: "low" }, "codex", previous, catalog)).toEqual({ id: "demo", effort: "low" });
+  expect(await controlModel({ speed: "standard" }, "codex", previous, load)).toEqual({ ...source.model, speed: "standard" });
+  await expect(controlModel({ speed: "fast" }, "grok", previous, catalog)).rejects.toThrow("Codex");
+  await expect(controlModel({ speed: "ultrafast" }, "codex", previous, catalog)).rejects.toThrow("standard, fast, custom");
+  catalog.mockClear();
+  const plans = await resolveControlPlan({ op: "workspace", items: [{ speed: "fast" }, { speed: "custom" }, {}] },
+    { ...source, model: previous }, [], () => source.env, id => id, catalog, async () => true);
+  expect(plans.map(p => p.launchModel?.speed)).toEqual(["fast", "custom", undefined]);
+  expect(catalog).toHaveBeenCalledOnce();
 });
 
 it("找不到指定工作区或模型时整批拒绝，按模型目录选用真实档位", async () => {
@@ -26,6 +45,7 @@ it("找不到指定工作区或模型时整批拒绝，按模型目录选用真�
     id => id, load, async () => true)).rejects.toThrow("Unknown project");
   await expect(controlModel({ effort: "max" }, "codex", source.model, load)).rejects.toThrow();
   await expect(controlModel({ model: "demo", effort: "high" }, "gemini", undefined, load)).rejects.toThrow();
+  await expect(controlModel({ model: "demo", effort: "high" }, "antigravity", undefined, load)).rejects.toThrow();
   expect(await controlModel({ model: "demo", effort: "high" }, "antigravity", undefined,
     async () => [{ id: "demo", name: "Demo", efforts: ["high"], variants: { high: "demo-high" } }])).toEqual({ id: "demo-high", effort: "high" });
 });
