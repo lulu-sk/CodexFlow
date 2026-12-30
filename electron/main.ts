@@ -2800,7 +2800,7 @@ function createWindow(options?: CreateWindowOptions): void {
     if (isMainAppWindow) deliverProject();
     flushTrayFocus();
   });
-  installWindowInputFocusRecovery(win);
+  installWindowInputFocusRecovery(win, desktopHelper);
   try {
     win.on("maximize", () => sendWindowStateChanged(win));
     win.on("unmaximize", () => sendWindowStateChanged(win));

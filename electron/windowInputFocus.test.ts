@@ -6,8 +6,13 @@ import type { BrowserWindow } from "electron";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { installWindowInputFocusRecovery, recoverWindowInputFocus } from "./windowInputFocus";
 
+const execFile = vi.hoisted(() => vi.fn());
+vi.mock("node:child_process", () => ({ execFile }));
+vi.mock("./log", () => ({ perfLogger: { logAlways: vi.fn(), log: vi.fn() } }));
+
 /** 构造窗口与页面焦点独立的宿主，模拟鼠标可用但键盘焦点丢失。 */
 function createWindow() {
+  const messages = new Map<number, (next: Buffer) => void>();
   const contents = {
     isDestroyed: vi.fn(() => false),
     isDevToolsFocused: vi.fn(() => false),
@@ -19,12 +24,15 @@ function createWindow() {
     isFocused: vi.fn(() => true),
     isVisible: vi.fn(() => true),
     isEnabled: vi.fn(() => true),
-    blurWebView: vi.fn(() => { contents.isFocused.mockReturnValue(false); }),
+    focusOnWebView: vi.fn(),
+    getNativeWindowHandle: () => Buffer.from([42, 0, 0, 0]),
+    hookWindowMessage: (id: number, fn: (next: Buffer) => void) => messages.set(id, fn),
+    message: (id: number, next = 0) => messages.get(id)?.(Buffer.from([next, next >>> 8, 0, 0])),
     webContents: contents,
   });
 }
 
-afterEach(() => { vi.useRealTimers(); });
+afterEach(() => { vi.useRealTimers(); execFile.mockReset(); });
 
 describe("页面键盘焦点恢复", () => {
   it("窗口仍在前台而页面失焦时，恢复页面的键盘焦点", () => {
@@ -38,15 +46,15 @@ describe("页面键盘焦点恢复", () => {
     const win = createWindow();
     win.webContents.isFocused.mockReturnValue(true);
     expect(recoverWindowInputFocus(win as unknown as BrowserWindow, true)).toBe(true);
-    expect(win.blurWebView).toHaveBeenCalledOnce();
-    expect(win.blurWebView.mock.invocationCallOrder[0]).toBeLessThan(win.webContents.focus.mock.invocationCallOrder[0]);
+    expect(win.focusOnWebView).toHaveBeenCalledOnce();
+    expect(win.webContents.focus).not.toHaveBeenCalled();
   });
 
   it("正常激活窗口或页面确实失焦时，不额外打断输入法", () => {
     const win = createWindow();
     recoverWindowInputFocus(win as unknown as BrowserWindow, true);
     recoverWindowInputFocus(win as unknown as BrowserWindow);
-    expect(win.blurWebView).not.toHaveBeenCalled();
+    expect(win.focusOnWebView).not.toHaveBeenCalled();
   });
 
   it.each(["destroyed", "background", "hidden", "native-dialog", "contents-destroyed", "devtools"])(
@@ -59,7 +67,7 @@ describe("页面键盘焦点恢复", () => {
       if (state === "contents-destroyed") win.webContents.isDestroyed.mockReturnValue(true);
       if (state === "devtools") win.webContents.isDevToolsFocused.mockReturnValue(true);
       expect(recoverWindowInputFocus(win as unknown as BrowserWindow, true)).toBe(false);
-      expect(win.blurWebView).not.toHaveBeenCalled();
+      expect(win.focusOnWebView).not.toHaveBeenCalled();
       expect(win.webContents.focus).not.toHaveBeenCalled();
     },
   );
@@ -73,7 +81,7 @@ describe("页面键盘焦点恢复", () => {
   it("窗口激活后在下一轮事件中恢复页面，重复事件合并执行", () => {
     vi.useFakeTimers();
     const win = createWindow();
-    installWindowInputFocusRecovery(win as unknown as BrowserWindow);
+    installWindowInputFocusRecovery(win as unknown as BrowserWindow, "helper");
     win.emit("focus");
     win.emit("focus");
     expect(win.webContents.focus).not.toHaveBeenCalled();
@@ -84,7 +92,7 @@ describe("页面键盘焦点恢复", () => {
   it("延迟恢复前切换到其他窗口时，不能重新抢焦点", () => {
     vi.useFakeTimers();
     const win = createWindow();
-    installWindowInputFocusRecovery(win as unknown as BrowserWindow);
+    installWindowInputFocusRecovery(win as unknown as BrowserWindow, "helper");
     win.emit("focus");
     win.isFocused.mockReturnValue(false);
     vi.runAllTimers();
@@ -94,11 +102,59 @@ describe("页面键盘焦点恢复", () => {
   it("关闭窗口后取消未执行的恢复并移除监听", () => {
     vi.useFakeTimers();
     const win = createWindow();
-    installWindowInputFocusRecovery(win as unknown as BrowserWindow);
+    installWindowInputFocusRecovery(win as unknown as BrowserWindow, "helper");
     win.emit("focus");
     win.emit("closed");
     vi.runAllTimers();
     expect(win.webContents.focus).not.toHaveBeenCalled();
     expect(win.listenerCount("focus")).toBe(0);
+  });
+
+  it.runIf(process.platform === "win32")("系统焦点清空时只检查一次，助手失败后点击网页子窗口可重试", async () => {
+    vi.useFakeTimers();
+    const win = createWindow();
+    win.webContents.isFocused.mockReturnValue(true);
+    installWindowInputFocusRecovery(win as unknown as BrowserWindow, "helper");
+    win.message(0x0008); // WM_KILLFOCUS
+    vi.runAllTimers();
+    expect(execFile).toHaveBeenCalledWith("helper", ["restore-focus", "42", String(process.pid)],
+      expect.objectContaining({ windowsHide: true, timeout: 2000 }), expect.any(Function));
+    win.message(0x0201); // WM_LBUTTONDOWN
+    vi.runAllTimers();
+    expect(execFile).toHaveBeenCalledOnce();
+    execFile.mock.calls[0][3](new Error("unavailable"));
+    await vi.runAllTimersAsync();
+    win.message(0x0210, 0x0204); // 子窗口右键不干预
+    await vi.runAllTimersAsync();
+    expect(execFile).toHaveBeenCalledOnce();
+    execFile.mockImplementationOnce(() => { throw new Error("spawn failed"); });
+    win.message(0x0210, 0x0201); // WM_PARENTNOTIFY 转发网页左键
+    await vi.runAllTimersAsync();
+    expect(execFile).toHaveBeenCalledTimes(2);
+    win.message(0x0210, 0x0201);
+    vi.runAllTimers();
+    expect(execFile).toHaveBeenCalledTimes(3);
+    win.message(0x0007); // WM_SETFOCUS
+    execFile.mock.calls[2][3](null, { stdout: "restored" });
+    await vi.runAllTimersAsync();
+    win.message(0x0201);
+    vi.runAllTimers();
+    expect(execFile).toHaveBeenCalledTimes(3);
+    expect(win.focusOnWebView).not.toHaveBeenCalled();
+  });
+
+  it.runIf(process.platform === "win32")("正常移交焦点、已自行恢复或窗口转到后台时都不启动助手", () => {
+    vi.useFakeTimers();
+    const win = createWindow();
+    installWindowInputFocusRecovery(win as unknown as BrowserWindow, "helper");
+    win.message(0x0008, 12);
+    vi.runAllTimers();
+    win.message(0x0008);
+    win.message(0x0007);
+    vi.runAllTimers();
+    win.message(0x0008);
+    win.isFocused.mockReturnValue(false);
+    vi.runAllTimers();
+    expect(execFile).not.toHaveBeenCalled();
   });
 });
