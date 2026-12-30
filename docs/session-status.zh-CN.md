@@ -16,7 +16,7 @@
 - **把回答带回来**　只把这轮回答发回原会话。
 - **持续回传**　继续转发后续各轮的回复，并允许原会话继续发消息给同一个 AI。勾选审批设置只是允许这项操作，需要发起联动才会开始。
 
-想来回两次，可以说「在当前项目新开一个 Claude 会话，让它给登录页起个标题。你看完后再请它缩到六个字以内，最后只给我定稿。」这样由当前会话收到回复后再追问。不要让两边互相自动回传，CodexFlow 会[阻止循环唤醒](../electron/aiControl/bridge.ts#L264-L272)。
+想来回两次，可以说「在当前项目新开一个 Claude 会话，让它给登录页起个标题。你看完后再请它缩到六个字以内，最后只给我定稿。」这样由当前会话收到回复后再追问。不要让两边互相自动回传，CodexFlow 会[阻止循环唤醒](../electron/aiControl/bridge.ts#L370-L377)。
 
 ## 怎样继续历史会话
 
@@ -36,9 +36,11 @@ AI 用 `resume`（查找和继续会话）一次最多拿到 5 个候选。标�
 | Grok Build | 引擎排队 | 两者都只提醒 |
 | Antigravity | CodexFlow 等它空闲 | 不转发提问和审批 |
 
-**已排队**表示还在等。**已提交**表示已交给引擎，无法据此判断对方已读。两种情况都不用重复发。联动队列已有 [32 条待处理项](../electron/aiControl/bridge.ts#L549)时，新的排队请求会被拒绝。这个限制按条数计算，联动层没有给普通消息正文设固定字数上限。
+**已排队**表示还在等。**已提交**表示已交给引擎，无法据此判断对方已读。两种情况都不用重复发。不同会话可以并行收发消息。发往同一会话的普通任务依次投递。该会话已有 [32 条待处理项](../electron/aiControl/bridge.ts#L794)时，新的排队请求会被拒绝。这个限制按条数计算，联动层没有给普通消息正文设固定字数上限。
 
-[传话规则](../electron/aiControl/hint.ts) · [正文校验](../electron/aiControl/protocol.ts#L95-L100) · [忙时处理](../electron/aiControl/bridge.ts#L32-L41) · [排队和回传测试](../electron/aiControl/bridge.test.ts)
+如果联动消息提交后 [30 秒](../electron/aiControl/bridge.ts#L656)仍未收到引擎开始工作的信号，CodexFlow 会停止等待这条消息的回信，并提示哪些排队任务还没发出。已提交的任务可能仍在运行，请先查看目标标签，只重发确认没有送达的消息。
+
+[传话规则](../electron/aiControl/hint.ts) · [正文校验](../electron/aiControl/protocol.ts#L102-L108) · [忙时处理](../electron/aiControl/bridge.ts#L46-L54) · [排队和回传测试](../electron/aiControl/bridge.test.ts)
 
 ## 如何让 AI 调整工作区、构建和运行设置
 
@@ -81,7 +83,7 @@ AI 新开会话的首条任务会先排队。遇到引擎的目录信任提示�
 
 修改审批只影响新授权。要停止已有回传或代审批，取消对应联动或关闭联动总开关。系统、引擎以及重置、合并工作区仍有自己的确认。
 
-[默认值](../electron/aiControl/permissions.ts#L4-L22) · [哪些操作要问](../web/src/lib/ai-control.ts#L25-L59) · [记住选择](../web/src/App.tsx#L14314-L14319) · [输入框与审批测试](../web/src/lib/terminal-send-app.integration.test.ts)
+[默认值](../electron/aiControl/permissions.ts#L4-L22) · [哪些操作要问](../web/src/lib/ai-control.ts#L25-L59) · [记住选择](../web/src/App.tsx#L14589) · [输入框与审批测试](../web/src/lib/terminal-send-app.integration.test.ts)
 
 ## 为什么还在计时或提前显示完成
 
@@ -104,4 +106,4 @@ Codex、Claude 和 Gemini 把开始事件单独写进 `codexflow_start_notify.js
 - **完成通知落在错误标签**。先核实会话编号、标签绑定和事件来源。子任务完成不能结束主任务计时。见[通知归属测试](../electron/codex/notifications.test.ts)和[完成判断](../web/src/lib/codex-turn-completion.ts)。
 - **看旧记录又提示失败**。终端缩放、历史翻页或局部重绘会再次输出旧错误。核对当前轮次、屏幕状态和同轮去重，下一轮新错误仍应生效。见[回放判断](../web/src/lib/codex-error-replay-guard.ts)和[屏幕测试](../web/src/lib/codex-error-screen.integration.test.ts)。
 - **一直显示重连**。检查最新画面是否已恢复工作、压缩上下文或真正失败。恢复时保留本轮起始时间。见[终端画面](../web/src/lib/codex-tui-screen.ts)和[运行测试](../web/src/lib/codex-error-runtime.integration.test.ts)。
-- **收到通知却没自动回传**。先确认请求了回传，联动仍有效。原会话忙时会等，输入框有草稿时不会替你按回车。空回复或以 `/`、`!` 开头的回复只提醒。见[回传与输入框检查](../web/src/App.tsx#L13499-L13540)。
+- **收到通知却没自动回传**。先确认请求了回传，联动仍有效。原会话忙时会等，输入框有草稿时不会替你按回车。空回复或以 `/`、`!` 开头的回复只提醒。见[回传与输入框检查](../web/src/App.tsx#L14396)。
