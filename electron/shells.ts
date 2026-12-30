@@ -3,6 +3,7 @@
 
 import fs from "node:fs";
 import { execFile } from "node:child_process";
+import { withProbeTimeout } from "./probeTimeout.js";
 
 export type TerminalMode = "wsl" | "windows" | "pwsh" | "cmd";
 
@@ -67,18 +68,20 @@ let cachedPwshCheckedAt = 0;
 let pwshRefreshPromise: Promise<string | null> | null = null;
 let lastPwshFailure: { error: unknown; retryAt: number } | null = null;
 
-async function execFileAsync(file: string, args: string[]): Promise<string> {
-  return await new Promise((resolve, reject) => {
+/** 进程终止与查询等待使用同一时限。 */
+function execFileAsync(file: string, args: string[]): Promise<string> {
+  const timeout = 1_500;
+  return withProbeTimeout(new Promise<string>((resolve, reject) => {
     execFile(
       file,
       args,
-      { encoding: "utf8", windowsHide: true, timeout: 1_500 },
+      { encoding: "utf8", windowsHide: true, timeout },
       (err, stdout) => {
         if (err) return reject(err);
         resolve(String(stdout || ""));
       },
     );
-  });
+  }), timeout);
 }
 
 function setPwshCache(value: string | null): string | null {

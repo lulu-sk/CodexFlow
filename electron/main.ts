@@ -172,6 +172,7 @@ import { installWindowInputFocusRecovery, recoverWindowInputFocus } from "./wind
 import { dispatchGitFeatureAction, gitFeatureRequestKey } from "./git/featureService";
 import { installMainEventLoopDiagnostics, installMainIpcTimingDiagnostics } from "./runtimeDiagnostics";
 import { autoCommitWorktreeIfDirtyAsync, createWorktreesAsync, listLocalBranchesAsync, recycleWorktreeAsync, removeWorktreeAsync } from "./git/worktreeOps";
+import { releaseTerminalAccess, reserveTerminalOpen, reserveWorktreeChange } from "./git/worktreeAccess";
 import { applyWorktreePostSetupAsync, normalizeWorktreePostSetupConfig } from "./git/worktreePostSetup";
 import { isWorktreeAlignedToMainAsync, resetWorktreeAsync } from "./git/worktreeReset";
 import { resolveWorktreeForkPointAsync, searchForkPointCommitsAsync, validateForkPointRefAsync } from "./git/worktreeForkPoint";
@@ -1061,6 +1062,7 @@ sessionEvents.indexed = (item, titleOnly) => {
 const promptEditors = new Map<string, PromptEditor>();
 // 终端输出只发给应用窗口，截图、贴图、录屏和拖动预览窗口用不到。
 const ptyManager: PTYManager = new PTYManager(() => BrowserWindow.getAllWindows().filter((win) => !win.isDestroyed() && appWindowMetaByWindow.has(win)), id => {
+  releaseTerminalAccess(id);
   ownership.close(id);
   aiBridge.revoke(id);
   promptEditors.get(id)?.close();
@@ -1109,12 +1111,12 @@ for (const method of ["claim", "valid", "finish", "attach", "needsHint", "signal
   ipcMain.handle("aiControl." + method, (event, id, result) => {
     const win = BrowserWindow.fromWebContents(event.sender);
     if (!win || !appWindowMetaByWindow.has(win) || event.senderFrame !== event.sender.mainFrame || typeof id !== "string") return;
-    if (method === "signal") return aiBridge.signal(id, result);
+    if (method === "signal") return aiBridge.signal(id, result, event.sender.id);
     if (method === "sessionInfo") return aiBridge.sessionInfo(id);
     if (method === "needsHint") return aiBridge.needsHint(id);
     if (method === "attach") return aiBridge.attach(id, event.sender.id, result);
     if (method === "finish") return aiBridge.finish(id, event.sender.id, result);
-    return aiBridge[method](id, event.sender.id);
+    return method === "valid" ? aiBridge.valid(id, event.sender.id, result) : aiBridge.claim(id, event.sender.id);
   });
 }
 const wslPtySessions = new Map<string, Set<string>>();
@@ -1222,7 +1224,7 @@ async function prepareStartedWslSession(
     if (attempt < 3) await new Promise<void>((resolve) => setTimeout(resolve, 250));
   }
 }
-const terminalClipboardPaste = new TerminalClipboardPasteManager(clipboard);
+const terminalClipboardPaste = new TerminalClipboardPasteManager(clipboard, id => ptyManager.hasSession(id));
 app.once("will-quit", (event) => {
   const restoring = terminalClipboardPaste.dispose();
   if (!restoring) return;
@@ -2898,7 +2900,11 @@ function createWindow(options?: CreateWindowOptions): void {
   } catch {}
   try {
     const wc = win.webContents;
+    const ownerId = wc.id;
+    wc.on("render-process-gone", () => aiBridge.releaseOwner(ownerId));
+    wc.once("destroyed", () => aiBridge.releaseOwner(ownerId));
     wc.on("did-start-navigation", ({ url, isSameDocument: isInPlace, isMainFrame }) => {
+      if (isMainFrame && !isInPlace) aiBridge.releaseOwner(ownerId);
       if (!isMainFrame) return;
       logWhiteScreenDiagnostic(`[WC] did-start-navigation url=${url} inPlace=${isInPlace ? 1 : 0}`);
     });
@@ -3687,7 +3693,13 @@ ipcMain.handle('pty:open', async (_event, args: {
   terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>;
   codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string;
   aiSession?: "user" | "child";
+  controlId?: string; controlResumeId?: string;
 }) => {
+  const { controlId, controlResumeId } = args;
+  /** 只接受原页面领取、仍由活动终端发起的联动启动。 */
+  const authorized = controlId === undefined ? undefined : () => typeof controlId === "string"
+    && !_event.sender.isDestroyed() && isAppWindowRequest(_event) && aiBridge.valid(controlId, _event.sender.id);
+  if (authorized && !authorized()) return { ok: false, error: "Session ended" };
   // 直接按请求环境启动，Codex 只读取已在后台准备好的清单。
   const requestedTerminal = args?.terminal ? normalizeTerminal(args.terminal) : undefined;
   const requestedDistro = String(args?.distro || "").trim();
@@ -3710,6 +3722,14 @@ ipcMain.handle('pty:open', async (_event, args: {
     ? Object.entries(wslProviderNotifications).find(([id, { env }]) => launch.env?.[env] === id) : undefined;
   const wslNotify = notification?.[1];
   const provider = isCodex ? "codex" : notification?.[0];
+  if (controlResumeId !== undefined) {
+    if (!authorized || !isBuiltInAgentProviderId(provider) || typeof controlResumeId !== "string"
+      || !/^[a-z0-9][a-z0-9_-]{0,159}$/i.test(controlResumeId)) return { ok: false, error: "Invalid resume target" };
+    if (ownership.tasks().some(task => task.provider === provider && task.session === controlResumeId))
+      return { ok: false, error: "Session already open" };
+  }
+  using access = reserveTerminalOpen(args.winPath || "", controlResumeId && provider + ":" + controlResumeId, authorized);
+  if (!access) return { ok: false, error: controlResumeId ? "Session or directory in use" : "WORKTREE_DIRECTORY_IN_USE" };
   const grokWsl = process.platform === "win32" && requestedTerminal === "wsl";
   const grokSession = provider === "grok" ? createGrokModelSession(launch.startupCmd,
     grokWsl ? args.wslPath : args.winPath, grokWsl, requestedDistro) : undefined;
@@ -3737,6 +3757,7 @@ ipcMain.handle('pty:open', async (_event, args: {
   let editor: PromptEditor | undefined;
   const opened = await ptyManager.openWSLConsole({
     admin,
+    authorized,
     prepareEditor: windows && !admin && source && isBuiltInAgentProviderId(provider) ? async env => {
       const manual = env.VISUAL || env.EDITOR ? "" : await manualPromptEditor(args.winPath || "").catch(() => "");
       editor = preparePromptEditor(provider, env, manual);
@@ -3798,10 +3819,11 @@ ipcMain.handle('pty:open', async (_event, args: {
     } : undefined,
   }).catch((error: Error) => ({ ok: false as const, error: error.message }));
   if ("ok" in opened) return opened;
-  if (admin && (_event.sender.isDestroyed() || frame !== _event.sender.mainFrame)) {
+  if (authorized && !authorized() || admin && (_event.sender.isDestroyed() || frame !== _event.sender.mainFrame)) {
     ptyManager.close(opened.id);
-    return { ok: false, error: "Window closed" };
+    return { ok: false, error: authorized ? "Session ended" : "Window closed" };
   }
+  if (ptyManager.hasSession(opened.id)) access.bind(opened.id);
   if (provider && source && isBuiltInAgentProviderId(provider) && ptyManager.hasSession(opened.id)) {
     const key = provider === "codex" ? "CODEXFLOW_NOTIFY_TAB_ID" : wslProviderNotifications[provider].env.replace(/PROVIDER_ID$/, "TAB_ID");
     const paths = [args.winPath || "", args.wslPath || ""];
@@ -3853,7 +3875,7 @@ ipcMain.handle('pty:attach', (event, args: { id?: unknown; ticket?: unknown }) =
 });
 
 ipcMain.on('pty:write', (_e, { id, data, user }: { id: string; data: string; user?: boolean }) => {
-  if (user) aiBridge.userInput(id);
+  if (user) aiBridge.userInput(id, data);
   ptyManager.write(id, data);
 });
 
@@ -5210,6 +5232,8 @@ ipcMain.handle("gitWorktree.applyPostSetup", async (_e, args: any) => {
     const sourceDir = String(args?.sourceDir || "").trim();
     const targetDir = String(args?.targetDir || "").trim();
     if (!sourceDir || !targetDir) return { ok: false, error: "missing sourceDir or targetDir" };
+    using reservation = reserveWorktreeChange(targetDir);
+    if (!reservation) return { ok: false, error: "WORKTREE_DIRECTORY_IN_USE" };
     const cfg = settings.getSettings() as any;
     const gitPath = String(cfg?.gitWorktree?.gitPath || "").trim() || "git";
     return await applyWorktreePostSetupAsync({
@@ -8633,7 +8657,7 @@ ipcMain.handle('settings.checkRuntimeCli', async (_e, input: { terminal?: Termin
   try {
     const result = await checkRuntimeCli(input || {});
     try {
-      if (!result.ok)
+      if (result.reason === "cli_missing")
         perfLogger.log(`[runtime-env] cli missing terminal=${result.terminal} distro=${result.distro || ""} cli=${result.cli || ""} reason=${result.reason || ""}`);
     } catch {}
     return {

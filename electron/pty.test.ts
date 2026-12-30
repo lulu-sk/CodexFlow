@@ -99,6 +99,22 @@ describe('PTYManager', () => {
     expect(spawn).toHaveBeenCalledTimes(1);
   });
 
+  it("准备环境时失去联动授权，不能再创建普通终端或请求提权", async () => {
+    const manager = new PTYManager(() => []);
+    const spawn = vi.mocked(pty.spawn).mockReset();
+    const elevated = vi.mocked(spawnAdminPty).mockReset();
+    for (const admin of [false, true]) {
+      let valid = true;
+      await expect(manager.openWSLConsole({
+        terminal: "cmd", admin, authorized: () => valid,
+        prepareEditor: async () => { valid = false; },
+      })).rejects.toThrow("Session ended");
+    }
+    expect(spawn).not.toHaveBeenCalled();
+    expect(elevated).not.toHaveBeenCalled();
+    expect(manager.getActiveSessionCount()).toBe(0);
+  });
+
   it("管理员终端沿用会话输入、尺寸与关闭流程", async () => {
     const manager = new PTYManager(() => []);
     const proc = createPtyStub();

@@ -366,6 +366,37 @@ describe("TerminalManager（长文本发送策略）", () => {
     tm.disposeAll(false);
   });
 
+  it.each(["排队超时", "授权撤销", "授权超时", "终端换绑", "人工接管", "光标变化"])("原生粘贴前%s，释放已借剪贴板且标为未发送", async failure => {
+    vi.useFakeTimers();
+    const adapter: any = createAdapterStub();
+    adapter.readNativePasteSequence = vi.fn(() => "native-right-click");
+    let ptyId = "pty";
+    const host = {
+      ...createHostPtyStub(),
+      beginNativePaste: vi.fn(async () => {
+        if (failure === "排队超时") return { ok: false, error: "clipboard-busy" };
+        if (failure === "终端换绑") ptyId = "replacement";
+        if (failure === "人工接管") adapter.onData.mock.lastCall[0]("a");
+        if (failure === "光标变化") adapter.readNativePasteSequence.mockReturnValue("moved");
+        return { ok: true, token: "lease" };
+      }),
+      finishNativePaste: vi.fn().mockResolvedValue({ ok: true }),
+    };
+    const authorized = vi.fn().mockResolvedValueOnce(true).mockResolvedValue(failure !== "授权撤销");
+    if (failure === "授权超时") authorized.mockReturnValueOnce(new Promise<boolean>(() => {}));
+    createTerminalAdapterMock.mockReturnValue(adapter);
+    const tm = new TerminalManager(() => ptyId, host as any, {});
+    tm.ensurePersistentContainer("tab");
+    const pending = expect(tm.sendTextAndEnter("tab", "x".repeat(5000), { providerId: "codex", terminalMode: "pwsh", authorized }))
+      .rejects.toMatchObject({ unsent: true });
+    await vi.advanceTimersByTimeAsync(2100);
+    await pending;
+    expect(host.beginNativePaste).toHaveBeenCalledOnce();
+    expect(host.finishNativePaste.mock.calls).toEqual(failure === "排队超时" ? [] : [["pty", "lease"]]);
+    expect(host.write).not.toHaveBeenCalled();
+    tm.disposeAll(false);
+  });
+
   it("原生粘贴超时释放剪贴板，禁止兜底回车或逐键重发", async () => {
     vi.useFakeTimers();
     const adapter: any = createAdapterStub();
@@ -374,7 +405,7 @@ describe("TerminalManager（长文本发送策略）", () => {
     createTerminalAdapterMock.mockReturnValue(adapter);
     const tm = new TerminalManager(() => "pty-native", hostPty as any, {});
     tm.ensurePersistentContainer("tab-native");
-    const pending = expect(tm.sendTextAndEnter("tab-native", "日志".repeat(100000), { providerId: "codex", terminalMode: "pwsh" })).rejects.toBeInstanceOf(TerminalPasteError);
+    const pending = expect(tm.sendTextAndEnter("tab-native", "日志".repeat(100000), { providerId: "codex", terminalMode: "pwsh" })).rejects.toMatchObject({ message: "native-paste-timeout", unsent: false });
     await vi.advanceTimersByTimeAsync(4500);
     await pending;
     expect(hostPty.finishNativePaste).toHaveBeenCalledTimes(1);

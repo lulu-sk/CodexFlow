@@ -5,6 +5,7 @@ import { execFileSync, execFile } from 'node:child_process';
 import { promises as fsp } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
+import { withProbeTimeout } from './probeTimeout.js';
 
 // WSL 辅助工具: 发行版探测, 路径转换, UNC 映射
 
@@ -115,6 +116,11 @@ function execFilePromise(cmd: string, args: string[], opts?: ExecFilePromiseOpti
 
 export type WslProbeFailure = (error: unknown) => void;
 
+/** 仅对枚举、路径转换等只读查询限制等待，不提前结束可能写入的脚本。 */
+function probeFile(cmd: string, args: string[], opts?: Pick<ExecFilePromiseOptions, "encoding" | "maxBuffer">) {
+  return withProbeTimeout(execFilePromise(cmd, args, opts), DEFAULT_WSL_EXEC_TIMEOUT_MS);
+}
+
 /** 只把明确未安装 WSL 或没有发行版的情况视为正常空列表。 */
 function isWslListUnavailable(error: unknown): boolean {
   const failure = error as { code?: string | number; stdout?: Buffer; stderr?: Buffer; killed?: boolean };
@@ -128,7 +134,7 @@ function isWslListUnavailable(error: unknown): boolean {
 export async function listDistrosAsync(onFailure?: WslProbeFailure): Promise<DistroInfo[]> {
   if (os.platform() !== 'win32') return [];
   try {
-    const { stdout } = await execFilePromise('wsl.exe', ['-l', '-v'], { encoding: 'buffer' });
+    const { stdout } = await probeFile('wsl.exe', ['-l', '-v'], { encoding: 'buffer' });
     return parseListDistrosOutput(decodeDistroList(stdout));
   } catch (e) {
     if (onFailure && !isWslListUnavailable(e)) onFailure(e);
@@ -140,7 +146,7 @@ export async function listDistrosAsync(onFailure?: WslProbeFailure): Promise<Dis
 export async function listRegisteredWslDistrosAsync(): Promise<string[]> {
   if (os.platform() !== 'win32') return [];
   try {
-    const { stdout } = await execFilePromise('reg.exe', [
+    const { stdout } = await probeFile('reg.exe', [
       'query', 'HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Lxss', '/s', '/v', 'DistributionName', '/z',
     ]);
     const names = stdout.toString('utf8').split(/\r?\n/).flatMap((line) => {
@@ -165,7 +171,7 @@ export async function listRegisteredWslDistrosAsync(): Promise<string[]> {
     "} }",
     "[Console]::WriteLine('cf:end')",
   ].join("\n");
-  const { stdout } = await execFilePromise(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
+  const { stdout } = await probeFile(shell, ["-NoLogo", "-NoProfile", "-NonInteractive", "-Command", script]);
   const names = stdout.toString("utf8").trim().split(/\r?\n/);
   if (names.pop() !== "cf:end") throw new Error("probe");
   return names.filter(Boolean);
@@ -174,7 +180,7 @@ export async function listRegisteredWslDistrosAsync(): Promise<string[]> {
 /** 检查已经运行的发行版，避免一次会话启动唤醒其他发行版。 */
 export async function isWslDistroRunningAsync(distro: string): Promise<boolean> {
   try {
-    const { stdout } = await execFilePromise('wsl.exe', ['--list', '--running', '--quiet'], { encoding: 'buffer' });
+    const { stdout } = await probeFile('wsl.exe', ['--list', '--running', '--quiet'], { encoding: 'buffer' });
     return decodeDistroList(stdout).split(/\r?\n/)
       .some((name) => name.trim().toLowerCase() === distro.toLowerCase());
   } catch { return false; }
@@ -276,7 +282,7 @@ export async function winToWslAsync(winPath: string, preferredDistro?: string): 
     // 关键：必须使用 `-e/--exec`，避免默认 shell 解析反斜杠导致 `C:\Users` 变成 `C:Users`（从而刷屏输出 wslpath 错误）。
     const distroArg = preferredDistro ? ['-d', preferredDistro] : [];
     const cmdArgs = [...distroArg, '-e', 'wslpath', '-a', normalizedWinPath];
-    const { stdout } = await execFilePromise('wsl.exe', cmdArgs);
+    const { stdout } = await probeFile('wsl.exe', cmdArgs);
     const out = (stdout?.toString('utf8') || '').trim();
     if (out) return out;
   } catch {}
@@ -294,7 +300,7 @@ export async function getDistroHomeAsync(distro?: string): Promise<string | null
   if (os.platform() !== 'win32') return null;
   try {
     const args = distro ? ['-d', distro, '--', 'sh', '-lc', 'echo $HOME'] : ['--', 'sh', '-lc', 'echo $HOME'];
-    const { stdout } = await execFilePromise('wsl.exe', args);
+    const { stdout } = await probeFile('wsl.exe', args);
     const out = decodeBuffer(stdout).trim();
     return out || null;
   } catch {
@@ -576,7 +582,7 @@ export async function getDistroHomeSubPathUNCAsync(distro: string, subPath: stri
     if (!safeSub) return "";
     const target = `$HOME/${safeSub}`;
     const args = ["-d", distro, "--", "sh", "-lc", `wslpath -w "${target}"`];
-    const { stdout } = await execFilePromise("wsl.exe", args, { maxBuffer: 8 * 1024 * 1024 });
+    const { stdout } = await probeFile("wsl.exe", args, { maxBuffer: 8 * 1024 * 1024 });
     const raw = decodeBuffer(stdout).trim();
     if (!raw) throw new Error(`WSL 未返回 ${distro} 的历史目录`);
     return normalizeUNC(raw);

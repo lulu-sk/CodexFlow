@@ -4,6 +4,7 @@
 import wsl, { type DistroInfo } from "./wsl.js";
 import { hasPwsh, normalizeTerminal, pickVisibleWindowsTerminalMode, type TerminalMode } from "./shells.js";
 import { refreshWindowsEnvironment } from "./windowsPathEnvironment.js";
+import { withProbeTimeout } from "./probeTimeout.js";
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 
@@ -25,7 +26,7 @@ export type RuntimeCliCheckResult = {
   cli: string;
   terminal: TerminalMode;
   distro: string;
-  reason?: "empty_command" | "cli_missing";
+  reason?: "empty_command" | "cli_missing" | "probe_failed";
   error?: string;
 };
 
@@ -40,9 +41,9 @@ const CLI_EXISTS_NEGATIVE_CACHE_TTL_MS = 2_000;
 const runtimeDistroCache = new Map<string, TimedCacheEntry<DistroInfo[]>>();
 const runtimeDistroPending = new Map<string, Promise<DistroInfo[]>>();
 const hostCliCache = new Map<string, TimedCacheEntry<boolean>>();
-const hostCliPending = new Map<string, Promise<boolean>>();
+const hostCliPending = new Map<string, Promise<boolean | null>>();
 const wslCliCache = new Map<string, TimedCacheEntry<boolean>>();
-const wslCliPending = new Map<string, Promise<boolean>>();
+const wslCliPending = new Map<string, Promise<boolean | null>>();
 
 /**
  * 读取仍在有效期内的探测缓存，过期项会被同步清理。
@@ -88,7 +89,8 @@ async function listRuntimeDistrosCached(): Promise<DistroInfo[]> {
   const pending = runtimeDistroPending.get(key);
   if (pending) return cloneDistroList(await pending);
 
-  const next = wsl.listDistrosAsync()
+  // 只有明确未安装时才允许缓存空列表并切换终端。
+  const next = wsl.listDistrosAsync(error => { throw error; })
     .then((items) => {
       const list = Array.isArray(items) ? cloneDistroList(items) : [];
       writeTimedCache(runtimeDistroCache, key, list, RUNTIME_DISTRO_CACHE_TTL_MS);
@@ -264,17 +266,18 @@ function bashSingleQuote(value: string): string {
  * @param env 探测命令使用的环境，默认继承主进程
  */
 function execFileExitCode(file: string, args: string[], env?: NodeJS.ProcessEnv): Promise<number | null> {
-  return new Promise((resolve) => {
+  const timeout = 2_500;
+  return withProbeTimeout(new Promise<number | null>((resolve) => {
     execFile(
       file,
       args,
-      { encoding: "utf8", timeout: 2_500, windowsHide: true, env },
+      { encoding: "utf8", timeout, windowsHide: true, env },
       (error) => {
         if (!error) return resolve(0);
         resolve(!error.killed && !error.signal && typeof error.code === "number" ? error.code : null);
       },
     );
-  });
+  }), timeout).catch(() => null);
 }
 
 /**
@@ -296,7 +299,7 @@ function hasExecutablePath(command: string): boolean {
  * 判断宿主系统当前 PATH 中是否存在指定 CLI。
  * @param cli CLI 名称或可执行文件路径
  */
-async function hasHostCli(cli: string): Promise<boolean> {
+async function hasHostCli(cli: string): Promise<boolean | null> {
   const command = String(cli || "").trim();
   if (!command) return false;
   if (/[\\/]/.test(command))
@@ -315,6 +318,7 @@ async function hasHostCli(cli: string): Promise<boolean> {
     // 仅在 where 确认找不到命令时，补入应用启动后新增的路径并重试一次。
     if (windows && code === 1)
       code = await execFileExitCode("where.exe", [command], await refreshWindowsEnvironment(process.env));
+    if (code !== 0 && code !== 1 && (windows || code !== 127)) return null;
     const exists = code === 0;
     return writeTimedCache(hostCliCache, key, exists, cliExistsCacheTtl(exists));
   })().finally(() => {
@@ -329,7 +333,7 @@ async function hasHostCli(cli: string): Promise<boolean> {
  * @param distro WSL 发行版
  * @param cli CLI 名称或可执行文件路径
  */
-async function hasWslCli(distro: string, cli: string): Promise<boolean> {
+async function hasWslCli(distro: string, cli: string): Promise<boolean | null> {
   const command = String(cli || "").trim();
   if (!command) return false;
   const key = wslCliCacheKey(distro, command);
@@ -342,9 +346,13 @@ async function hasWslCli(distro: string, cli: string): Promise<boolean> {
   const script = command.includes("/")
     ? `test -x ${quoted} && echo yes || echo no`
     : `command -v -- ${quoted} >/dev/null 2>&1 && echo yes || echo no`;
-  const next = wsl.execInWslAsync(distro, script, { timeoutMs: 3_000 })
+  const timeoutMs = 3_000;
+  const next = withProbeTimeout(wsl.execInWslAsync(distro, script, { timeoutMs }), timeoutMs)
+    .catch(() => null)
     .then((out) => {
-      const exists = String(out || "").trim().toLowerCase() === "yes";
+      const answer = out?.trim().toLowerCase();
+      if (answer !== "yes" && answer !== "no") return null;
+      const exists = answer === "yes";
       return writeTimedCache(wslCliCache, key, exists, cliExistsCacheTtl(exists));
     })
     .finally(() => {
@@ -405,7 +413,8 @@ export async function resolveVisibleRuntimeEnv(input: RuntimeEnvInput): Promise<
   }
 
   if (requestedTerminal === "wsl") {
-    const distros = await listRuntimeDistrosCached();
+    const distros = await listRuntimeDistrosCached().catch(() => null);
+    if (!distros) return { terminal: requestedTerminal, distro: requestedDistro, changed: false, availableDistros: [] };
     const availableDistros = distros.map((item) => String(item?.name || "").trim()).filter(Boolean);
     if (distros.length <= 0) {
       return {
@@ -467,6 +476,7 @@ export async function checkRuntimeCli(input: RuntimeEnvInput & { startupCmd?: st
   const exists = process.platform === "win32" && resolved.terminal === "wsl"
     ? await hasWslCli(resolved.distro, cli)
     : await hasHostCli(cli);
+  if (exists === null) return { ok: false, cli, terminal: resolved.terminal, distro: resolved.distro, reason: "probe_failed" };
   if (exists) {
     return {
       ok: true,
