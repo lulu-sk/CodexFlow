@@ -119,6 +119,26 @@ describe("Windows 子进程环境刷新", () => {
     expect(execFile).toHaveBeenCalledTimes(1);
   });
 
+  it("助手和 PowerShell 都不回调时，三秒后释放共享查询，下一批仍能刷新", async () => {
+    vi.useFakeTimers();
+    try {
+      const env = { KEEP: "original" };
+      const terminal = refreshWindowsEnvironment(env);
+      const required = expect(refreshWindowsEnvironment(env, true)).rejects.toThrow("无法确认 Windows 运行环境");
+      await vi.advanceTimersByTimeAsync(750);
+      expect(execFile).toHaveBeenCalledTimes(2);
+      expect(vi.mocked(execFile).mock.calls[1][2]).toMatchObject({ timeout: 2250 });
+      await vi.advanceTimersByTimeAsync(2250);
+      expect(await terminal).toBe(env);
+      await required;
+      mockPaths({ machine: {}, user: { ADDED: "new" } });
+      expect(await refreshWindowsEnvironment(env)).toEqual({ ...env, ADDED: "new" });
+      expect(execFile).toHaveBeenCalledTimes(3);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("按 Windows 路径规则去重，不调整原来的命令优先级", async () => {
     mockPaths(["x:/TOOLS/;\"X:\\Apps\\CLI\"", "X:\\New;X:/new/;;"]);
     const next = await refreshWindowsEnvironment({ PATH: "X:\\Tools;X:\\Apps\\CLI" });
