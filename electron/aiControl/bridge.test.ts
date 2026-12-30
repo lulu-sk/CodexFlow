@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { canHintCodex } from "./codex";
 import { describe, expect, it, vi } from "vitest";
+import { BUILT_IN_AGENT_PROVIDER_IDS } from "../providers/ids";
 import { SessionOwnership } from "../sessionOwnership";
 import { ControlBridge } from "./bridge";
 import { parseControl, type ControlOffer, type ControlResult, type Delivery } from "./protocol";
@@ -396,7 +397,7 @@ describe("跨终端联动", () => {
     for (const fields of [{ onApproval: "yes" }, { onQuestion: true }, { name: "also" }, { manage: true }])
       expect(() => parseControl(["watch", JSON.stringify({ tabId: "b", ...fields })])).toThrow();
     expect(withControlHint("claude", "claude", true, "pwsh")).toContain('$env:CFCTL.json');
-    expect(withControlHint("claude", "claude", true, "pwsh")).toContain('in Bash use "$CFCTL" <command>');
+    expect(withControlHint("claude", "claude", true, "pwsh")).toContain('in Bash use "$CFCTL" <cmd>');
     expect(withControlHint("claude", "claude", true, "wsl")).toContain('$CFCTL.json');
     expect(withControlHint("claude --settings custom", "claude", true, "cmd")).not.toContain("CFCTL%.json");
   });
@@ -1284,12 +1285,22 @@ describe("应用内联动", () => {
     } finally { await rm(dir, { recursive: true, force: true }); }
   });
 
+  it.each(BUILT_IN_AGENT_PROVIDER_IDS)("%s 的完整和简短提示都只在明确要求时允许通过引擎命令行委派任务", (provider) => {
+    for (const [windows, terminal] of [[true, "pwsh"], [true, "cmd"], [true, "wsl"], [false, undefined]] as const) {
+      const hint = controlHint(windows, terminal, provider);
+      const brief = controlHint(windows, terminal, provider, true);
+      expect(brief).toContain("Engine CLI delegation only on CLI request.");
+      expect(hint.startsWith(brief)).toBe(true);
+      expect(brief.length).toBeLessThan(600);
+      expect(hint.length).toBeLessThan(850);
+    }
+  });
+
   it("追加提示保留模型、任务和恢复参数，不修改脚本", () => {
     const hint = controlHint(true, "pwsh");
     expect(hint).toContain("& $env:CFCTL");
-    expect(hint.length).toBeLessThan(850);
     expect(hint).toContain("model?,effort?,speed? only if asked");
-    expect(hint).toContain("help [command]");
+    expect(hint).toContain("help [cmd]");
     expect(hint).toContain("session [provider]");
     expect(hint).toContain("Relay verbatim");
     expect(hint).toContain("no IDs");
@@ -1300,11 +1311,9 @@ describe("应用内联动", () => {
     expect(hint).toContain("setup (保留项");
     expect(hint).toContain("build/run");
     const brief = controlHint(true, "pwsh", "gemini", true);
-    expect(brief.length).toBeLessThan(600);
-    expect(hint.startsWith(brief)).toBe(true);
-    expect(brief).toContain("CodexFlow instance hosting this chat");
-    expect(brief).toContain("unsupported/denied CodexFlow commands without bypassing them");
-    expect(brief).toContain("New AI tab: session [provider]");
+    expect(brief).toContain("CodexFlow for this chat");
+    expect(brief).toContain("unsupported/denied CFCTL calls, no bypass");
+    expect(brief).toContain("New tab: session [provider]");
     expect(brief).toContain("help resume");
     expect(brief).toContain("send, tabs if unclear");
     expect(brief).toContain("remark");
@@ -1319,7 +1328,7 @@ describe("应用内联动", () => {
     expect(sendHelp).toContain('first watch {"tabNumber":3,"onComplete":"reply"}');
     expect(sendHelp).toContain("use idle with onComplete=reply");
     expect(brief).toContain("Never resend queued/submitted");
-    expect(brief).toContain("& $env:CFCTL <command>. Never chain calls.");
+    expect(brief).toContain("& $env:CFCTL <cmd>. No chaining.");
     expect(brief).toContain("setup");
     for (const command of ["status", "models", "terminal", "session", "resume", "workspace", "remark", "setup", "tabs", "send", "watch", "latest",
       "answer", "cancel", "interrupt", "rename", "close", "build", "run", "delete", "reset", "merge"]) {
