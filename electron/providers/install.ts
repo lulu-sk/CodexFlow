@@ -4,7 +4,7 @@ import os from "node:os";
 import path from "node:path";
 import { promisify } from "node:util";
 import { refreshWindowsEnvironment } from "../windowsPathEnvironment";
-import { stripTerminalProxyEnvironment } from "../proxyEnvironment";
+import { stripTerminalProxyEnvironment, wingetProxyArgs } from "../proxyEnvironment";
 import type { NetworkSettings } from "../settings";
 import { invalidateRuntimeCli } from "../runtimeEnv";
 import { invalidatePwshCache } from "../shells";
@@ -180,11 +180,7 @@ const windowsProxy = [
 async function runStep(distro: string, command: string, signal: AbortSignal, network: NetworkSettings | undefined, output: (text: string) => void): Promise<void> {
   const env = await installEnvironment(network);
   const direct = env.NO_PROXY === "*";
-  // WinGet 只接受整次下载的代理参数。沿用更新流程，不将带口令的地址放入进程参数。
-  if (command.startsWith("winget.exe ")) {
-    if (direct) command += " --no-proxy";
-    else if (env.HTTPS_PROXY && !env.NO_PROXY && !env.HTTPS_PROXY.includes("@")) command += " --proxy $env:HTTPS_PROXY";
-  }
+  if (command.startsWith("winget.exe ")) command = wingetProxyArgs("winget.exe") + "\n" + command + " @proxyArgs";
   // 5.1 的网页解析可能弹出交互提示，安装器只需要原始内容。
   const script = windows && !distro ? [
     "$PSDefaultParameterValues['Invoke-WebRequest:UseBasicParsing']=$true",

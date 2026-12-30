@@ -4,6 +4,7 @@
 import { execFile } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
+import { wingetProxyArgs } from "../proxyEnvironment";
 import type { ProviderRuntimeEnv } from "../providers/runtime";
 import type { NetworkSettings } from "../settings";
 import { refreshWindowsEnvironment } from "../windowsPathEnvironment";
@@ -32,9 +33,7 @@ const WINDOWS_UPDATE = [
   "if ((@($claude.Source) + @($target) -join ' ') -match '[\\\\/]WinGet[\\\\/]Packages[\\\\/]Anthropic\\.ClaudeCode_(?:Microsoft\\.)?WinGet\\.Source_') {",
   "  $winget = Get-Command winget.exe -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1",
   "  if (!$winget) { exit 127 }",
-  "  $proxyArgs = @()",
-  "  if ($env:NO_PROXY -eq '*') { $proxyArgs = @('--no-proxy') }",
-  "  elseif (!$env:NO_PROXY -and $env:HTTPS_PROXY -and !([uri]$env:HTTPS_PROXY).UserInfo) { $proxyArgs = @('--proxy', $env:HTTPS_PROXY) }",
+  wingetProxyArgs("& $winget.Source"),
   "  & $winget.Source upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity @proxyArgs",
   "  if ($LASTEXITCODE -eq -1978335189) { exit 0 }", // WinGet：没有适用的升级。
   "} else {",

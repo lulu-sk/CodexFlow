@@ -7,6 +7,25 @@ export const PROXY_ENV_KEYS = new Set([
   "git_http_proxy", "git_https_proxy", "git_proxy_command",
 ]);
 
+/** WinGet 只能整次指定代理。仅在管理员允许时传参，带凭据的地址不进命令行。 */
+export function wingetProxyArgs(executable: "winget.exe" | "& $winget.Source"): string {
+  return [
+    "$proxyArgs = @()",
+    "if ($env:NO_PROXY -eq '*') { $proxyArgs = @('--no-proxy') }",
+    "elseif (!$env:NO_PROXY -and $env:HTTPS_PROXY -and !$env:HTTPS_PROXY.Contains('@')) { $proxyArgs = @('--proxy', $env:HTTPS_PROXY) }",
+    "if ($proxyArgs.Count) {",
+    "  try {",
+    "    $settings = " + executable + " settings export 2>$null | ConvertFrom-Json",
+    "    $enabled = $LASTEXITCODE -eq 0 -and [object]::Equals($settings.adminSettings.ProxyCommandLineOptions, $true)",
+    "  } catch { $enabled = $false }",
+    "  if (!$enabled) {",
+    "    $proxyArgs = @()",
+    "    Write-Output 'WinGet: ProxyCommandLineOptions unavailable. Using WinGet network settings.'",
+    "  }",
+    "}",
+  ].join("\n");
+}
+
 /** 刷新系统环境后清除继承的代理和转发规则，默认让子进程直连。 */
 export function stripTerminalProxyEnvironment(env: NodeJS.ProcessEnv, noProxy = "*"): Record<string, string> {
   const next: Record<string, string> = {};
