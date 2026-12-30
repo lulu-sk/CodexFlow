@@ -213,10 +213,25 @@ export async function fillPrompt(context: DraftContext, text: string, key: strin
       await draft(id, { op: "cancel", token });
       throw new TerminalPasteError("terminal-changed");
     }
-    // 真实按键到达即撤销尚未领取的正文。
+    // 写入时按键立即撤销正文。Codex 回读不改文件，强行终止会让它误报打开编辑器失败。
+    const codexRead = context.provider === "codex" && op === "read";
+    let releaseOnError = false, cancelled = false;
     let yielded: ReturnType<typeof yieldTerminal> | undefined;
-    const cancel = () => draft(id, { op: "cancel", token, keyed: !!yielded }).catch(() => {});
-    context.signal.addEventListener("abort", cancel, { once: true });
+    // 用户接手和异常收尾都可能要求撤销，同一次请求只撤销一次。
+    const cancel = () => {
+      if (cancelled) return;
+      cancelled = true;
+      return draft(id, { op: "cancel", token, keyed: !!yielded }).catch(() => {});
+    };
+    // 回读快捷键一直没响应时，沿用终端原有的三秒等待，避免按键滞留到助手超时。
+    const onAbort = async () => {
+      if (codexRead) {
+        await yielded?.returned();
+        if (releaseOnError) return;
+      }
+      await cancel();
+    };
+    context.signal.addEventListener("abort", onAbort, { once: true });
     try {
       check();
       if (context.panel) await openGrokPanel(context);
@@ -224,20 +239,28 @@ export async function fillPrompt(context: DraftContext, text: string, key: strin
       yielded = yieldTerminal(context, op);
       context.write(context.panel ? "\r" : key); // 面板内只是选择命令，正文仍由发送器在二次核对后统一提交。
       const result = await draft(id, { op: "result", token });
+      releaseOnError = codexRead && result.ok && !cancelled;
       check();
       if (!result.ok) throw new TerminalPasteError(result.error || "different");
       if (result.match === "formatted") match = "formatted";
       await context.accept?.();
+      releaseOnError = false;
       await waitForFrame(context, token, op);
       // Claude 再次打开会给正文添加粘贴标签，写盘核对通过后只等恢复。
       if (context.provider === "claude") break;
     } catch (error) {
-      if (!context.signal.aborted) await cancel();
+      // 只让已核对一致的只读助手正常退出，发送仍中止，等终端恢复再交还按键。
+      if (releaseOnError) await draft(id, { op: "release", token }).catch(() => {});
+      else await cancel();
+      if (context.provider === "codex") {
+        const reason = context.signal.aborted ? "input" : error instanceof TerminalPasteError ? error.message : "unknown";
+        void window.host?.utils?.perfLogCritical?.(`[tm.send codex] draft=${op} stopped=${reason}`);
+      }
       await yielded?.returned();
       throw error;
     } finally {
       yielded?.end();
-      context.signal.removeEventListener("abort", cancel);
+      context.signal.removeEventListener("abort", onAbort);
     }
   }
   return match;
