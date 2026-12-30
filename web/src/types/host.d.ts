@@ -484,7 +484,7 @@ export type HistoryMessage = {
 
 // ---- Host API 声明 ----
 export interface PtyAPI {
-  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string }>;
+  openWSLConsole(args: { admin?: boolean; terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number; startupCmd?: string; env?: Record<string, string>; codexPrimaryCmd?: string; codexResumeFile?: string; claudeResumeId?: string; controlId?: string; controlResumeId?: string; aiSession?: "user" | "child" }): Promise<{ id: string; terminal?: TerminalMode; distro?: string; fallbackReason?: string; launchSessionId?: string }>;
   codexTranscriptJump?(id: string): Promise<{ ok: boolean; supported?: boolean; maxPromptPoints?: number }>;
   /** 读取 PTY 的尾部输出缓存（用于渲染进程 reload/HMR 后恢复终端滚动区）。 */
   backlog?: (id: string, args?: { maxChars?: number }) => Promise<{ ok: boolean; data?: string; error?: string }>;
@@ -1499,7 +1499,7 @@ declare global {
         signal(ptyId: string, event: import("../../../electron/aiControl/protocol").TurnSignal): Promise<void>;
         attach(id: string, agent: import("../../../electron/aiControl/protocol").WorkspaceAgent): Promise<import("../../../electron/aiControl/protocol").ControlResult>;
         claim(id: string): Promise<import("../../../electron/aiControl/protocol").ControlRequest | undefined>;
-        valid(id: string): Promise<boolean>;
+        valid(id: string, selectedTabId?: string): Promise<boolean>;
         finish(id: string, result: import("../../../electron/aiControl/protocol").ControlResult): Promise<void>;
       };
       scheduledMessages: {

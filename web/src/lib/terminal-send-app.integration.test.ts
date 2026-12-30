@@ -5,6 +5,7 @@ import { act, createElement } from "react";
 import { createRoot } from "react-dom/client";
 import { createInstance } from "i18next";
 import ICU from "i18next-icu";
+import common from "../locales/zh/common.json";
 import projects from "../locales/zh/projects.json";
 import terminal from "../locales/zh/terminal.json";
 import settings from "../locales/zh/settings.json";
@@ -20,7 +21,7 @@ import { controlHint } from "../../../electron/aiControl/hint";
 import { controlDirectory, controlProject, controlReviews, controlTabs, findControlProject, needsControlHint, resolveControlPlan, resolveControlTab } from "./ai-control";
 import { controlAutoAllow, type ControlAutoAllow } from "../../../electron/aiControl/permissions";
 import { boundResumeTab, findResumeHistory, resumeCandidates, resumeReference } from "./ai-resume";
-import type { confirmAction } from "./message-dialog";
+import { confirmAction, messageDialogs } from "./message-dialog";
 import { waitForStartup } from "./ai-control-startup";
 import { agentPromptHasText, agentPromptReady, codexSpeedMatches, isClassicCodexPrompt, modelResponseChecks, sendNativeModelCommand } from "./providers/model-terminal";
 import { composeInputText, isSessionCommand } from "./providers/input-actions";
@@ -73,14 +74,16 @@ const nativeSource = readAppFunction("sendNative");
 
 const controlSource = readAppFunction("readEngineState") + readAppFunction("isTabMuted") + readAppFunction("tabCloseState") + readAppFunction("requestCloseTab") + readAppFunction("controlOwner") + readAppFunction("deliverControl")
   + readAppFunction("holdReply") + readAppFunction("clearReply") + readAppFunction("viewReply") + readAppFunction("showCompletionNotification")
-  + readAppFunction("withDirLabel") + readAppFunction("rememberControl") + readAppFunction("liveTabCloseState") + readAppFunction("removeWorktreeForControl") + readAppFunction("historyScopeArgs") + readAppFunction("applyControl");
+  + readAppFunction("controlDialogs") + readAppFunction("liveControlDialogs") + readAppFunction("worktreeReviewOpen")
+  + readAppFunction("withDirLabel") + readAppFunction("rememberControl") + readAppFunction("liveTabCloseState") + readAppFunction("removeWorktreeForControl") + readAppFunction("historyScopeArgs") + readAppFunction("applyControl")
+  + readAppFunction("controlHandler") + readAppFunction("handleControlOffer");
 
 /** 用真实的终端归属检查和应用分发函数验证内部操作，不启动用户的引擎。 */
 function createControlHarness(t = (key: string) => key) {
   const tab = { id: "agent", providerId: "codex", windowId: "main" };
   const projects = [{ id: "source", winPath: "source" }, { id: "child", winPath: "child" }, { id: "other", winPath: "/other" }];
   const other = ["terminal", "codex", "claude"].map((providerId, i) => ({ providerId, windowId: "other-window", id: "tab" + i, tabNumber: i + 1 }));
-  const valid = vi.fn(async () => true);
+  const valid = vi.fn(async (_id: string, _selectedTabId?: string) => true);
   const attach = vi.fn(async () => ({ ok: true, state: "queued" }));
   const add = vi.fn(async ({ winPath }) => ({ ok: true, project: { id: "added", winPath } }));
   const pathExists = vi.fn(async () => ({ ok: true, isDirectory: true }));
@@ -100,6 +103,7 @@ function createControlHarness(t = (key: string) => key) {
   let held: Record<string, { action: Delivery; kind: string; hidden?: boolean }> = {};
   (window as any).host = { notifications, settings: { update }, aiControl: { valid, sessionInfo, attach }, projects: { add, list }, utils: { pathExists }, gitWorktree: { remove, inspectDirectoryUse, listBranches: async () => ({ ok: true, current: "main", branches: ["main"] }) } };
   const deps = {
+    flushSync: (fn: () => unknown) => fn(),
     agentPromptHasText, codexSpeedMatches, isClassicCodexPrompt, waitForStartup, attach,
     setStartupHolds: vi.fn(),
     setHeldReplies: (update: (all: typeof held) => typeof held) => { held = update(held); },
@@ -122,7 +126,7 @@ function createControlHarness(t = (key: string) => key) {
     currentWindowId: "main", projectsRef: { current: projects }, tabsByProjectRef: { current: { source: [tab], other } },
     ptyByTabRef: { current: { agent: "pty", tab1: "second", tab2: "third", created: "new" } }, tabExecEnvByTabRef: { current: {} }, modelSessions: { current: new Map() },
     getProviderEnv: () => ({ terminal: "pwsh" }), buildProviderBaseStartupCmd: (id: string) => id,
-    resolveWorktreeManagementParentProjectId: () => "source", listManagedWorktreeChildIds: vi.fn(() => ["child"]),
+    resolveWorktreeManagementParentProjectId: (id: string) => id === "other" ? id : "source", listManagedWorktreeChildIds: vi.fn(() => ["child"]),
     buildRunDialog: {}, worktreeDeleteDialog: { open: false }, worktreeBlockedDialog: {}, worktreeRecycleDialog: {}, worktreeCreateDialog: {},
     worktreeDeleteInFlightByProjectIdRef: { current: {} }, worktreeRecycleRunningTaskIdByProjectIdRef: { current: {} }, setWorktreeDeleteInFlight: vi.fn(),
     worktreeBlockedDialogResolverRef: { current: undefined as unknown }, loadGitInfoBatch: vi.fn(), setHiddenProjects: vi.fn(),
@@ -134,7 +138,7 @@ function createControlHarness(t = (key: string) => key) {
     isWslSharePath, gitInfoByProjectId: {} as Record<string, GitDirInfo>, probeGitInfoForProject: vi.fn(),
     unhideProject: vi.fn(), startProviderInstanceInProject: vi.fn(async () => ({ ok: true, tabId: "created" })),
     openProviderConsoleInProject: vi.fn(async () => ({ ok: true, tabId: "empty" })), focusTabFromNotification: vi.fn(),
-    sendCommand: vi.fn(async (_message: { text: string }) => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
+    sendCommand: vi.fn(async (_message: { text: string; deliveryId?: string; onSubmitted?: (at: number) => void }) => true), showNotice: vi.fn(), hasPendingPromptInputForTab: vi.fn(() => false),
     modelSendState: vi.fn(), waitingToSend: { current: new Set() },
     agentTurnTimerByTabRef: { current: {} as Record<string, { status: string; startedAt?: number }> },
     menuAnswerKey, codexInput, geminiInput, captureControlInput: vi.fn(), codexProgramByTabRef: { current: {} as Record<string, unknown> },
@@ -147,15 +151,133 @@ function createControlHarness(t = (key: string) => key) {
     persistWorktreePostSetup: vi.fn(async (_id: string, config: WorktreePostSetupConfig) => { stored.worktreePostSetup = config; }),
     confirmAction: vi.fn<typeof confirmAction>(async () => false), getDirNodeLabel: (p: { id: string }) => dirTreeStoreRef.current.labelById[p.id] || p.id, t,
   };
-  const { applyControl: apply, deliverControl: deliver, viewReply, clearReply } = new Function(...Object.keys(deps),
-    controlSource + "\nreturn { applyControl, deliverControl, viewReply, clearReply };")(...Object.values(deps));
+  const { applyControl: apply, deliverControl: deliver, viewReply, clearReply, liveControlDialogs, handleControlOffer } = new Function(...Object.keys(deps),
+    controlSource + "\nreturn { applyControl, deliverControl, viewReply, clearReply, liveControlDialogs, handleControlOffer };")(...Object.values(deps));
+  deps.setBuildRunDialog.mockImplementation(update => {
+    liveControlDialogs.current.buildRunDialog = typeof update === "function" ? update(liveControlDialogs.current.buildRunDialog) : update;
+  });
   const run = (action: ControlAction | Delivery | TerminalAction, child = false, approvedTabs?: string[], reviewedRemoval?: string) =>
     apply({ id: "request", ptyId: "pty" }, { action, child, approvedTabs, reviewedRemoval });
-  return { deps, run, tab, valid, remove, inspectDirectoryUse, add, pathExists, sessionInfo, deliver, update, stored, list, viewReply, clearReply, notifications, held: () => held.agent };
+  return { deps, run, liveControlDialogs, handleControlOffer, tab, valid, remove, inspectDirectoryUse, add, pathExists, sessionInfo, deliver, update, stored, list, viewReply, clearReply, notifications, held: () => held.agent };
 }
 
 describe("应用内联动入口", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it("同一窗口等待授权不挡其他请求，排队中的目标换绑后只撤自己", async () => {
+    vi.useFakeTimers();
+    try {
+      const { deps, handleControlOffer } = createControlHarness();
+      deps.aiControlAutoAllow.crossMessage = false;
+      deps.confirmAction.mockImplementation(confirmAction);
+      const actions = new Map<string, ControlAction>([
+        ["first", { op: "send", tabId: "tab1", text: "第一条" }],
+        ["queued", { op: "send", tabId: "tab2", text: "第二条" }],
+        ["launch", { op: "session", agent: {} }], ["read", { op: "status" }],
+      ]);
+      const finish = vi.fn();
+      Object.assign(window.host.aiControl, { finish, claim: async (id: string) => ({ action: actions.get(id) }) });
+      const requests = Array.from(actions.keys(), id => handleControlOffer({ id, ptyId: "pty" }));
+      await vi.advanceTimersByTimeAsync(0);
+      const first = messageDialogs.current()!;
+      expect(first.details?.[0].text).toBe("第一条");
+      expect(deps.confirmAction).toHaveBeenCalledTimes(2);
+      expect(finish).toHaveBeenCalledWith("launch", expect.objectContaining({ ok: true }));
+      expect(finish).toHaveBeenCalledWith("read", expect.objectContaining({ ok: true }));
+      deps.ptyByTabRef.current.tab2 = "replacement";
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(finish).toHaveBeenCalledWith("queued", expect.objectContaining({ ok: false }));
+      expect(messageDialogs.current()).toBe(first);
+      messageDialogs.finish(first, true);
+      await Promise.all(requests);
+      expect(finish).toHaveBeenCalledWith("first", expect.objectContaining({ ok: true, recipient: "second" }));
+      expect(finish).toHaveBeenCalledTimes(4);
+      expect(messageDialogs.current()).toBeUndefined();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      while (messageDialogs.current()) messageDialogs.finish(messageDialogs.current()!, false);
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["send", "watch"] as const)("%s 按编号或名称选中后按真实标签核对，取消时撤回授权框", async op => {
+    vi.useFakeTimers();
+    try {
+      const { run, deps, valid, update } = createControlHarness();
+      Object.assign(deps.tabsByProjectRef.current.other[2], { name: "目标" });
+      deps.aiControlAutoAllow.crossMessage = false;
+      deps.confirmAction.mockImplementation(confirmAction);
+      const pending = op === "send" ? run({ op, dir: "other", tabNumber: 3, text: "检查" }) : run({ op, dir: "other", name: "目标" });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(messageDialogs.current()).toBeDefined();
+      valid.mockImplementation(async (_, tabId) => tabId !== "tab2");
+      await vi.advanceTimersByTimeAsync(1000);
+      expect(valid).toHaveBeenCalledWith("request", "tab2");
+      expect(messageDialogs.current()).toBeUndefined();
+      expect(await pending).toMatchObject({ ok: false });
+      expect(update).not.toHaveBeenCalled();
+    } finally {
+      while (messageDialogs.current()) messageDialogs.finish(messageDialogs.current()!, false);
+      vi.useRealTimers();
+    }
+  });
+
+  it("同一帧只接受一份命令草稿，其他操作和无关弹窗可以共存", async () => {
+    const { run, deps, liveControlDialogs } = createControlHarness();
+    const [first, second] = await Promise.allSettled([run({ op: "run", command: "one" }), run({ op: "build", command: "two" })]);
+    expect(first).toMatchObject({ status: "fulfilled", value: { ok: true } });
+    expect(second).toMatchObject({ status: "rejected", reason: expect.objectContaining({ message: expect.stringContaining("current dialog") }) });
+    deps.aiControlAutoAllow.admin = true;
+    deps.worktreeDeleteDialog.open = true;
+    deps.closeWorkingTabConfirm.open = true;
+    for (const action of [{ op: "build", read: true }, { op: "build", command: "save", save: true },
+      { op: "send", tabId: "tab2", text: "消息" }, { op: "session", agent: {} }, { op: "terminal", admin: true }] as const)
+      await expect(run(action)).resolves.toMatchObject({ ok: true });
+    expect(liveControlDialogs.current.buildRunDialog).toMatchObject({ action: "run", draft: { commandText: "one" } });
+  });
+
+  it("工作树创建草稿只与同仓库新建互斥，不挡复用和其他仓库", async () => {
+    const { run, deps } = createControlHarness();
+    Object.assign(deps.worktreeCreateDialog, { open: true, repoProjectId: "child" });
+    await expect(run({ op: "workspace", items: [{}] })).rejects.toThrow("being edited");
+    await expect(run({ op: "workspace", items: [{ reuse: "child" }] })).resolves.toMatchObject({ ok: true });
+    expect(deps.createWorktreesAndStartAgents).not.toHaveBeenCalled();
+    Object.assign(deps.worktreeCreateDialog, { repoProjectId: "other" });
+    await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: true });
+    expect(deps.createWorktreesAndStartAgents).toHaveBeenCalledOnce();
+  });
+
+  it.each(["send", "reply"] as const)("%s 投递只在回车后记录本次请求的提交时间", async mode => {
+    const { deps, run } = createControlHarness();
+    deps.sendCommand.mockImplementationOnce(async message => { message.onSubmitted?.(123); return true; });
+    const result = await run({ op: "deliver", mode, tabId: "agent", event: "done", label: "", text: "检查" });
+    expect(result).toMatchObject({ ok: true, state: "submitted", submittedAt: 123 });
+    expect(deps.sendCommand.mock.calls[0][0].deliveryId).toBe("request");
+  });
+
+  it("探测超时时允许继续启动，只有确实缺少命令才提示未安装", async () => {
+    const { deps } = createControlHarness();
+    const checkRuntimeCli = vi.fn().mockResolvedValueOnce({ ok: false, reason: "probe_failed" }).mockResolvedValueOnce({ ok: false, reason: "cli_missing" });
+    Object.assign(window.host.settings, { checkRuntimeCli });
+    const context = { ...deps, useCallback: (fn: unknown) => fn, isBuiltInSessionProviderId: isBuiltInAgentProviderId, formatProviderEnvLabel: () => "terminal" };
+    const check = new Function(...Object.keys(context), readAppFunction("checkProviderCliBeforeLaunch") + "return checkProviderCliBeforeLaunch;")(...Object.values(context));
+    expect(await check("codex", { terminal: "windows" })).toBe(true);
+    expect(deps.showNotice).not.toHaveBeenCalled();
+    expect(await check("codex", { terminal: "windows" })).toBe(false);
+    expect(deps.showNotice).toHaveBeenCalledWith(expect.objectContaining({ title: "terminal:cliMissingTitle" }));
+  });
+
+  it("其他标签已等待关闭，草稿标签不能覆盖确认，空闲标签仍可关闭", async () => {
+    const { deps, run } = createControlHarness();
+    Object.assign(deps.closeWorkingTabConfirm, { open: true, tabId: "other" });
+    deps.hasPendingPromptInputForTab.mockReturnValueOnce(true);
+    await expect(run({ op: "editTab", tabId: "agent" })).rejects.toThrow("Close dialog busy");
+    expect(deps.setCloseWorkingTabConfirm).not.toHaveBeenCalled();
+    await expect(run({ op: "editTab", tabId: "agent" })).resolves.toMatchObject({ state: "closed" });
+    Object.assign(deps.closeWorkingTabConfirm, { tabId: "agent" });
+    await expect(run({ op: "editTab", tabId: "agent" })).rejects.toThrow("Close dialog busy");
+    expect(deps.closeTab).toHaveBeenCalledOnce();
+  });
 
   it("查询和新会话按目标环境列速度，不复用发起终端的清单", async () => {
     const { deps, run } = createControlHarness();
@@ -431,6 +553,9 @@ describe("应用内联动入口", () => {
     expect(deps.sendCommand).toHaveBeenCalledOnce();
     await run({ ...event, event: "unsent" });
     expect(deps.showNotice).toHaveBeenCalledTimes(2);
+    await run({ ...event, event: "unconfirmed" });
+    expect(deps.showNotice).toHaveBeenCalledTimes(3);
+    expect(deps.showNotice).toHaveBeenLastCalledWith(expect.objectContaining({ message: expect.stringContaining("正文") }));
   });
 
   it("等待授权期间切换静音，按最新状态决定是否弹窗", async () => {
@@ -553,7 +678,7 @@ describe("应用内联动入口", () => {
     await expect(run(action)).rejects.toThrow("Directory");
     expect(add).not.toHaveBeenCalled();
     await expect(run(action)).resolves.toMatchObject({ ok: true, recipient: "new", tabId: "created" });
-    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "added", winPath: action.dir }, prompt: "核对" }));
+    expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ project: { id: "added", winPath: action.dir }, prompt: "核对", controlId: "request" }));
     expect(deps.upsertProjectInList).toHaveBeenCalledOnce();
   });
 
@@ -562,7 +687,9 @@ describe("应用内联动入口", () => {
     deps.tm.hasSubmitted = () => false;
     const action = { op: "deliver", mode: "send", initial: true, tabId: "agent", label: "", text: "任务" } as const;
     expect(await run({ ...action, startup: { directory: "other" } })).toMatchObject({ ok: false });
-    expect(await run({ ...action, startup: { directory: "source" } })).toMatchObject({ state: "submitted" });
+    deps.sendCommand.mockImplementationOnce(async message => { message.onSubmitted?.(456); return true; });
+    expect(await run({ ...action, startup: { directory: "source" } })).toMatchObject({ state: "submitted", submittedAt: 456 });
+    expect(deps.sendCommand.mock.calls[0][0].deliveryId).toBe("request");
     expect(deps.sendCommand).toHaveBeenCalledOnce();
   });
 
@@ -611,7 +738,7 @@ describe("应用内联动入口", () => {
     expect(deps.openProviderConsoleInProject).not.toHaveBeenCalled();
     deps.confirmAction.mockResolvedValue(true);
     await run({ op: "terminal", admin: true });
-    expect(deps.openProviderConsoleInProject).toHaveBeenCalledWith(expect.objectContaining({ providerId: "terminal", admin: true, startupCmd: "" }));
+    expect(deps.openProviderConsoleInProject).toHaveBeenCalledWith(expect.objectContaining({ providerId: "terminal", admin: true, startupCmd: "", controlId: "request" }));
     expect(deps.focusTabFromNotification).toHaveBeenCalledWith("empty", false);
     await run({ op: "session", dir: "other", admin: true, agent: { task: "检查" } });
     expect(deps.startProviderInstanceInProject).toHaveBeenCalledWith(expect.objectContaining({ admin: true, envOverride: { terminal: "windows", distro: "" }, prompt: "检查" }));
@@ -783,6 +910,7 @@ describe("应用内联动入口", () => {
     expect(deps.requestResume).not.toHaveBeenCalled();
     expect(await run({ op: "resume", id, task: "原文" })).toMatchObject({ state: "opened", tabId: "created", recipient: "new", expectedSessionId: historical.resumeId });
     expect(deps.requestResume).toHaveBeenCalledOnce();
+    expect(deps.requestResume.mock.calls[0]).toMatchObject([expect.anything(), "internal", { control: { controlId: "request" } }]);
     expect(deps.sendCommand).not.toHaveBeenCalled();
   });
 
@@ -1124,9 +1252,59 @@ describe("应用内联动入口", () => {
     const { run, deps } = createControlHarness();
     await run({ op: "workspace", base: "child", items: [{ remark: "A", task: "first" }, { reuse: "child", task: "second" }] });
     expect(deps.confirmAction).not.toHaveBeenCalled();
-    expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" } }]);
+    expect(deps.startProviderInstanceInProject.mock.calls[0]).toMatchObject([{ prompt: "second", project: { id: "child" }, controlId: "request" }]);
     expect(deps.attach).toHaveBeenCalledWith("request", expect.objectContaining({ recipient: "new", tabId: "created", index: 1 }));
-    expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A" }] }]);
+    expect(deps.createWorktreesAndStartAgents.mock.calls[0]).toMatchObject([{ repoProject: { id: "child" }, baseBranch: "main", controlQueue: [{ prompt: "first", remark: "A", controlId: "request" }] }]);
+  });
+
+  it("目录占用时手动启动显示本地化提示，联动启动只回传给发起方", async () => {
+    const language = createInstance();
+    await language.use(ICU).init({ lng: "zh", resources: { zh: { common, terminal } } });
+    const { deps } = createControlHarness(language.t.bind(language));
+    const { openProviderConsoleInProject: _mock, ...rest } = deps;
+    const openWSLConsole = vi.fn().mockRejectedValue(new Error("WORKTREE_DIRECTORY_IN_USE"));
+    Object.assign(window.host, { pty: { openWSLConsole } });
+    const context = {
+      ...rest, useCallback: (fn: unknown) => fn, buildConsoleTabNameForEnv: () => "终端", buildProviderLaunchEnv: async () => ({}),
+      notifyPtyFallbackIfNeeded: vi.fn(), recordCustomProviderDirIfNeeded: vi.fn(), resolveVisibleProviderEnv: vi.fn(), markProjectUsed: vi.fn(),
+      activeProviderIdRef: { current: "codex" }, installGate: { current: null }, providerItemsRef: { current: [] }, allocateTabNumber: async () => 1,
+      buildProviderBaseStartupCmdFromItems: () => "codex", buildProviderStartupCmdFromItems: () => "codex", uiLog: vi.fn(),
+      canChooseModel: () => false, console: { error: vi.fn() },
+    };
+    const code = ["terminalOpenError", "openConsoleForProject", "openProviderConsoleInProject"].map(readAppFunction).join("\n");
+    const app = new Function(...Object.keys(context), code + "return { openConsoleForProject, openProviderConsoleInProject };")(...Object.values(context));
+    const project = deps.projectsRef.current[0];
+    await app.openConsoleForProject(project, true);
+    expect(deps.showNotice).toHaveBeenCalledWith(expect.stringContaining(common.worktreeDirectoryUse.title));
+    const args = { project, providerId: "codex", envOverride: { terminal: "pwsh" }, controlId: "request", authorized: async () => true };
+    await expect(app.openProviderConsoleInProject(args)).resolves.toEqual({ ok: false, error: common.worktreeDirectoryUse.title });
+    openWSLConsole.mockRejectedValueOnce(new Error("other failure"));
+    await expect(app.openProviderConsoleInProject(args)).resolves.toEqual({ ok: false, error: "other failure" });
+    expect(deps.showNotice).toHaveBeenCalledOnce();
+  });
+
+  it("同仓库并发创建只向联动发起人报错，手动创建仍提示失败", async () => {
+    const { deps, run } = createControlHarness();
+    const { createWorktreesAndStartAgents, ...rest } = deps;
+    const scope = {
+      ...rest, useCallback: (fn: unknown) => fn, gitWorktreeCopyRulesOnCreate: [], worktreeCreateRunningTaskIdByScopeIdRef: { current: {} },
+      setWorktreeCreateProgress: vi.fn(), setWorktreeCreateDialog: vi.fn(), attachDirChildToParent: vi.fn(),
+      resetWorktreeCreateTransientRecord: vi.fn(), setActiveTab: vi.fn(),
+    };
+    const code = readAppFunction("createWorktreesAndStartAgents") + "return createWorktreesAndStartAgents;";
+    const create = new Function(...Object.keys(scope), code)(...Object.values(scope));
+    createWorktreesAndStartAgents.mockImplementation(create);
+    const createTaskStart = vi.fn().mockResolvedValue({ ok: true, taskId: "existing", reused: true });
+    Object.assign(window.host.gitWorktree!, { createTaskStart });
+    await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: false, error: "projects:worktreeCreateBusy" });
+    createTaskStart.mockResolvedValueOnce({ ok: false, error: "cannot start" });
+    await expect(run({ op: "workspace", items: [{}] })).resolves.toMatchObject({ ok: false, error: "cannot start" });
+    expect(deps.showNotice).not.toHaveBeenCalled();
+    expect(scope.setWorktreeCreateDialog).not.toHaveBeenCalled();
+    expect(scope.setWorktreeCreateProgress).not.toHaveBeenCalled();
+    await create({ repoProject: deps.projectsRef.current[0], baseBranch: "main", instances: [{ providerId: "codex", count: 1 }] });
+    expect(deps.showNotice).toHaveBeenCalledOnce();
+    expect(scope.setWorktreeCreateDialog).toHaveBeenCalledOnce();
   });
 
   it("按需模式下联动新建 WSL 工作树后，无需选中即可复用、管理并接续编号", async () => {
@@ -1356,12 +1534,18 @@ describe("应用内联动入口", () => {
 
   it("未授权的删除交给用户确认，里面有终端时也不让 AI 等待", async () => {
     const { run, deps, remove } = createControlHarness();
-    deps.openWorktreeDeleteDialog.mockImplementation(() => new Promise(resolve => { deps.worktreeBlockedDialogResolverRef.current = resolve; }));
+    deps.openWorktreeDeleteDialog.mockImplementation(() => new Promise(resolve => { deps.worktreeBlockedDialogResolverRef.current = { projectId: "child", resolve }; }));
     await expect(run({ op: "delete", target: "child", force: true })).resolves.toMatchObject({ ok: true, state: expect.stringContaining("Review pending") });
-    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledWith(deps.projectsRef.current[1], false, "delete", undefined, { source: expect.stringContaining("source") });
+    expect(deps.openWorktreeDeleteDialog).toHaveBeenCalledWith(deps.projectsRef.current[1], false, "delete", undefined, expect.objectContaining({ source: expect.stringContaining("source"), valid: expect.any(Function) }));
     expect(remove).not.toHaveBeenCalled();
     await expect(run({ op: "status" })).resolves.toMatchObject({ ok: true });
     await expect(run({ op: "delete", target: "child" })).rejects.toThrow("current dialog");
+    await expect(run({ op: "merge", target: "child" })).rejects.toThrow("current dialog");
+    deps.aiControlAutoAllow.remove = true;
+    await expect(run({ op: "delete", target: "child" })).resolves.toMatchObject({ ok: false, error: "Worktree in use" });
+    expect(remove).not.toHaveBeenCalled();
+    deps.listManagedWorktreeChildIds.mockReturnValue(["child", "other"]);
+    await expect(run({ op: "merge", target: "other" })).resolves.toMatchObject({ ok: true });
   });
 
   it("未授权也不能向用户申请删除自身工作区或同一路径的别名", async () => {
@@ -1623,7 +1807,7 @@ describe("应用内联动入口", () => {
 });
 
 /** 为真实发送入口提供独立状态与宿主桩，观察草稿、计时和兜底写入。 */
-function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_enter") {
+function createSendHarness(send: (tabId: string, text: string, options: { onSubmitted: (at: number) => void }) => Promise<boolean>, sendMode = "write_and_enter") {
   const history = createPathChipsHistory();
   const draftByTab = { example: "待发送正文" };
   const chipsByTab = { example: [] as { winPath: string; type?: string }[] };
@@ -1645,7 +1829,7 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
     pendingCommandSendByTabRef,
     activeTabIdRef: { current: "example" },
     modelSessions: { current: new Map() }, modelInputRevision: { current: new Map() }, waitingToSend: { current: new Set() },
-    resolveTabProviderId: () => "codex", isBuiltInSessionProviderId: () => true, agentPromptReady, isClassicCodexPrompt,
+    resolveTabProviderId: () => "codex", isBuiltInAgentProviderId, isBuiltInSessionProviderId: () => true, agentPromptReady, isClassicCodexPrompt,
     /** 模拟等待期间前后两次检查切换结果。 */
     async *modelResponseChecks() { yield; yield; },
     getTabExecEnv: () => ({ terminal: "pwsh" }), isWindowsLike: isWindowsLikeTerminal, toWSLForInsert,
@@ -1690,6 +1874,24 @@ function createSendHarness(send: () => Promise<boolean>, sendMode = "write_and_e
 
 describe("应用发送入口的失败与并发处理", () => {
   afterEach(() => { delete (window as any).host; });
+
+  it.each(["手动", "联动", "补充", "普通终端"])("%s 发送仅在开启新一轮时为回车登记来源", async kind => {
+    const signal = vi.fn(async () => {});
+    const h = createSendHarness(async (_, __, options) => {
+      expect(signal).not.toHaveBeenCalled();
+      options.onSubmitted(123);
+      return true;
+    });
+    Object.assign(window.host, { aiControl: { signal, needsHint: async () => false } });
+    if (kind === "补充") h.deps.agentTurnTimerByTabRef.current.example = { status: "working" };
+    if (kind === "普通终端") h.deps.activeTab.providerId = "terminal";
+    const task = { ...scheduledTask(), deliveryId: "delivery" };
+    expect(await (kind === "联动" ? h.sendCommand(task, "send") : h.sendCommand())).toBe(true);
+    if (kind === "手动" || kind === "联动") {
+      expect(signal).toHaveBeenCalledOnce();
+      expect(signal).toHaveBeenCalledWith("pty-example", { state: "submitted", startedAt: 123, requestId: kind === "联动" ? "delivery" : undefined });
+    } else expect(signal).not.toHaveBeenCalled();
+  });
 
   it("普通发送保留原文和输入框撤销记录，关闭空闲标签无需再确认", async () => {
     const h = createSendHarness(async () => true);

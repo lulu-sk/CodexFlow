@@ -19,6 +19,7 @@ export type ControlLaunch = {
   prompt?: string;
   remark?: string;
   reuse?: Project;
+  controlId?: string;
   authorized: () => Promise<boolean>;
 };
 
@@ -162,6 +163,7 @@ export async function resolveControlPlan(
   command: (provider: string) => string,
   load: (provider: BuiltInAgentProviderId, projectId?: string) => Promise<AgentModel[]>,
   authorized: ControlLaunch["authorized"],
+  controlId?: string,
 ): Promise<ControlLaunch[]> {
   const catalogs = new Map<string, Promise<AgentModel[]>>();
   const items = action.op === "session" ? [action.agent] : action.items;
@@ -177,7 +179,7 @@ export async function resolveControlPlan(
       if (!catalogs.has(key)) catalogs.set(key, load(providerId, reuse?.id));
       return catalogs.get(key)!;
     });
-    return { index, providerId, envOverride, launchModel, prompt: item.task, remark: item.remark, reuse, authorized };
+    return { index, providerId, envOverride, launchModel, prompt: item.task, remark: item.remark, reuse, authorized, controlId };
   }));
 }
 

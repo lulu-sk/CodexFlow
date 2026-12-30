@@ -66,6 +66,17 @@ describe("resolveVisibleRuntimeEnv", () => {
     expect(result.reason).toBe("wsl_unavailable");
   });
 
+  it("发行版探测失败保留用户选择，下一次重新查询", async () => {
+    mockedWsl.listDistrosAsync.mockImplementationOnce(async onFailure => {
+      onFailure?.(new Error("timeout"));
+      return [];
+    }).mockResolvedValueOnce([{ name: "Example" }]);
+    const input = { terminal: "wsl" as const, distro: "Example" };
+    expect(await resolveVisibleRuntimeEnv(input)).toMatchObject({ ...input, changed: false });
+    expect(await resolveVisibleRuntimeEnv(input)).toMatchObject({ availableDistros: ["Example"] });
+    expect(mockedPickVisibleWindowsTerminalMode).not.toHaveBeenCalled();
+  });
+
   it("请求的 WSL 发行版不存在时选择可用 Ubuntu 发行版", async () => {
     mockedWsl.listDistrosAsync.mockResolvedValue([
       { name: "Ubuntu-22.04" },
@@ -145,7 +156,24 @@ describe("checkRuntimeCli", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     Object.defineProperty(process, "platform", { value: originalPlatform });
+  });
+
+  it.each(["pwsh", "wsl"] as const)("%s 探测不回调时释放所有等待者，不缓存未安装", async terminal => {
+    vi.useFakeTimers();
+    Object.defineProperty(process, "platform", { value: "win32" });
+    const input = { terminal, distro: "Example", startupCmd: "codex" };
+    mockedWsl.listDistrosAsync.mockResolvedValue([{ name: input.distro }]);
+    if (terminal === "wsl")
+      mockedWsl.execInWslAsync.mockReturnValueOnce(new Promise<string | null>(() => {})).mockResolvedValueOnce("yes");
+    else
+      mockedExecFile.mockImplementationOnce(() => {});
+    const checks = Promise.all([checkRuntimeCli(input), checkRuntimeCli(input)]);
+    await vi.advanceTimersByTimeAsync(terminal === "wsl" ? 3000 : 2500);
+    for (const result of await checks) expect(result).toMatchObject({ ok: false, reason: "probe_failed" });
+    expect(await checkRuntimeCli(input)).toMatchObject({ ok: true });
+    expect(terminal === "wsl" ? mockedWsl.execInWslAsync : mockedExecFile).toHaveBeenCalledTimes(2);
   });
 
   it("非 Windows 宿主检测 CLI 时使用 POSIX command -v", async () => {

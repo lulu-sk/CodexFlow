@@ -227,7 +227,7 @@ contextBridge.exposeInMainWorld('host', {
     /** 仅允许领取批量请求的页面绑定刚启动的会话。 */
     attach: (id: string, agent: import("./aiControl/protocol").WorkspaceAgent) => ipcRenderer.invoke("aiControl.attach", id, agent),
     claim: (id: string) => ipcRenderer.invoke("aiControl.claim", id),
-    valid: (id: string) => ipcRenderer.invoke("aiControl.valid", id),
+    valid: (id: string, tabId?: string) => ipcRenderer.invoke("aiControl.valid", id, tabId),
     finish: (id: string, result: import("./aiControl/protocol").ControlResult) => ipcRenderer.invoke("aiControl.finish", id, result),
   },
   scheduledMessages: {

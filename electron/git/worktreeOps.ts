@@ -11,6 +11,7 @@ import { stripVTControlCharacters } from "node:util";
 import { execGitAsync, isGitExecutableUnavailable, spawnGitAsync, spawnGitStdoutToFileAsync, type GitExecResult } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
 import { withIndexTransaction } from "./indexWriteLock";
+import { reserveWorktreeChange } from "./worktreeAccess";
 import { parseWorktreeListPorcelain } from "./worktreeList";
 import { inspectWorktreeRemovalPathAsync, pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, readWorktreeListSnapshotAsync } from "./worktreeMetaResolve";
 import { cleanupWorktreeStateSnapshotAsync, createWorktreeStateSnapshotAsync, type WorktreeStateSnapshot } from "./worktreeStateSnapshot";
@@ -1677,10 +1678,14 @@ export async function recycleWorktreeAsync(req: RecycleWorktreeRequest): Promise
   if (!baseBranch || !wtBranch) return { ok: false, errorCode: "INVALID_ARGS", details: { repoMainPath: undefined, baseBranch, wtBranch } };
 
   // 1) 从登记的工作树中选择基分支所在目录。
+  using source = reserveWorktreeChange(wt, "merge");
+  if (!source) return { ok: false, errorCode: "BASE_WORKTREE_LOCKED" };
   const linked = await readLinkedWorktreeSnapshotAsync({ dir: wt, gitPath, timeoutMs: 12_000 });
   if (!linked.ok) return { ok: false, errorCode: "META_MISSING", details: { baseBranch, wtBranch, error: linked.error } };
   let meta: WorktreeMeta | null = getWorktreeMeta(wt);
   const { repoMainPath } = pickRepoMainPathFromSnapshot({ snapshot: linked.snapshot, branch: baseBranch, fallbackPath: meta?.repoMainPath });
+  using base = reserveWorktreeChange(repoMainPath, "merge");
+  if (!base) return { ok: false, errorCode: "BASE_WORKTREE_LOCKED" };
 
   // 2) 记录/更新 base/wt 选择（用于下次默认值，以及 delete/reset 等后续操作）
   try {
@@ -1980,6 +1985,9 @@ export async function removeWorktreeAsync(req: RemoveWorktreeRequest): Promise<R
   const existing = removeWorktreeTaskByPathKey.get(key);
   if (existing && control) return { ...changed, error: "WORKTREE_DIRECTORY_IN_USE" };
   if (existing && !readOnly) return await existing;
+  // 预检时允许尚未关闭的终端，真正删除前再跨窗口核对目录占用。
+  using reservation = readOnly ? undefined : reserveWorktreeChange(wt, control ? "autoRemove" : "change");
+  if (!readOnly && !reservation) return { ...changed, error: "WORKTREE_DIRECTORY_IN_USE" };
 
   const task = (async (): Promise<RemoveWorktreeResult> => {
     const gitPath = req.gitPath;

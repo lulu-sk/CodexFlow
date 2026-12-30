@@ -382,10 +382,12 @@ export class PTYManager {
   }
 
   /** 按会话选择随包 ConPTY，加载失败时回退到系统宿主。 */
-  private async spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, env?: Record<string, string>, admin = false): Promise<IPty> {
+  private async spawnWindowsPty(file: string, args: string[], options: pty.IWindowsPtyForkOptions, env: Record<string, string> | undefined,
+    admin: boolean, checkLaunch: () => void): Promise<IPty> {
     const isClaude = String(env?.CLAUDE_CODEXFLOW_PROVIDER_ID || '').toLowerCase() === 'claude';
     const isWindows10Codex = !isClaude && env?.CODEXFLOW_NOTIFY_PROVIDER_ID === 'codex'
       && await readWindowsDesktopVersion() === 'win10';
+    checkLaunch();
     if (admin) {
       const proc = await spawnAdminPty({ file, args, ptyOptions: { ...options, useConptyDll: isClaude || isWindows10Codex } });
       if (isWindows10Codex && proc.backend === "bundled") this.bundledWindowsCodexPtys.add(proc);
@@ -650,6 +652,7 @@ export class PTYManager {
    */
   async openWSLConsole(opts: {
     admin?: boolean;
+    authorized?: () => boolean;
     terminal?: TerminalMode; distro?: string; wslPath?: string; winPath?: string; cols?: number; rows?: number;
     startupCmd?: string; env?: Record<string, string>; baseEnvironment?: NodeJS.ProcessEnv;
     probeCodexTranscriptJump?: (target: { terminal: TerminalMode; distro?: string; cwd?: string; env: NodeJS.ProcessEnv }) => Promise<CodexTerminalCapabilities | undefined>;
@@ -673,6 +676,11 @@ export class PTYManager {
     let fallbackReason: string | undefined;
 
     const id = uid();
+
+    /** 环境探测、提权与回退都可能跨过授权时限，不能再启动过期任务。 */
+    const checkLaunch = () => {
+      if (opts.authorized && !opts.authorized()) throw new Error("Session ended");
+    };
 
     const terminalProxyEnabled = typeof (settings as any).getTerminalProxyEnabled === "function"
       ? (settings as any).getTerminalProxyEnabled() !== false
@@ -720,6 +728,7 @@ export class PTYManager {
       // 联动指定的项目路径经过宿主路径规范化，在本地 POSIX 终端还原分隔符。
       const projectPath = winPath.replace(/\\/g, "/");
       selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
+      checkLaunch();
       proc = pty.spawn(shell, args, {
         name: 'xterm-256color',
         cols,
@@ -742,7 +751,7 @@ export class PTYManager {
         cwd,
         env,
         conoutShare: terminalCapabilities.terminalsPerChannel
-      }, opts.env, opts.admin);
+      }, opts.env, !!opts.admin, checkLaunch);
     } else {
       // WSL 模式
       let shell = 'wsl.exe';
@@ -764,6 +773,7 @@ export class PTYManager {
         if (keys.length > 0) env.WSLENV = appendWslEnv(env.WSLENV, keys);
       }
       selectStartupCmd = opts.prepareStartupCommand?.(termMode, env, markUltrafast);
+      checkLaunch();
       try {
         const wslPty = await spawnIsolatedWslConpty({
           file: shell,
@@ -796,7 +806,7 @@ export class PTYManager {
           cwd: winPath || undefined,
           env,
           conoutShare: terminalCapabilities.terminalsPerChannel
-        }, opts.env);
+        }, opts.env, false, checkLaunch);
       }
     }
 

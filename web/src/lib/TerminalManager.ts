@@ -1461,12 +1461,25 @@ export default class TerminalManager {
     });
   }
 
+  /** 写入前限时确认授权，超时后即使收到许可也不再写入。 */
+  private async checkSendAuthorization(authorized: () => Promise<boolean>, timeoutMs = TERMINAL_OUTPUT_TIMEOUT_MS): Promise<void> {
+    let timer: number | undefined;
+    const expired = new Promise<false>(resolve => {
+      timer = window.setTimeout(() => resolve(false), timeoutMs);
+    });
+    try {
+      if (!await Promise.race([authorized(), expired])) throw new TerminalPasteError("terminal-changed");
+    } finally { window.clearTimeout(timer); }
+  }
+
   /** 大文本复用 Codex 原生右键粘贴；完整占位符稳定后才提交，失败不发送正文或兜底回车。 */
   private async sendCodexWindowsNativePaste(
     tabId: string,
     ptyId: string,
     text: string,
     adapter: TerminalAdapterAPI | null,
+    beforePaste: () => void,
+    authorized?: () => Promise<boolean>,
     traceId?: string | null,
   ): Promise<void> {
     let token: string | undefined;
@@ -1482,14 +1495,19 @@ export default class TerminalManager {
       };
       if (readMarker())
         throw new TerminalPasteError("native-paste-existing-input");
+      const prepareDeadline = Date.now() + TERMINAL_OUTPUT_TIMEOUT_MS;
       const prepared = await this.hostPty.beginNativePaste(ptyId, text);
       token = prepared.token;
       if (!prepared.ok || !token)
         throw new TerminalPasteError(prepared.error || "native-paste-prepare-failed");
-      if (this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter)
+      // 等待其他窗口让出剪贴板后，授权、目标和输入框都可能已经变化。
+      // 租期内还需核对完整回显并恢复用户内容，避免等待授权耗尽租期。
+      if (authorized) await this.checkSendAuthorization(authorized, Math.min(2000, prepareDeadline - Date.now()));
+      if (Date.now() >= prepareDeadline || this.getPtyId(tabId) !== ptyId || this.adapters[tabId] !== adapter
+        || adapter.readNativePasteSequence?.() !== sequence || readMarker())
         throw new TerminalPasteError("native-paste-terminal-changed");
       this.logSendDiagnostic(traceId, `trigger.mode=codex.native-paste chars=${text.length}`);
-      this.sending.get(ptyId)?.();
+      beforePaste();
       this.hostPty.write(ptyId, sequence);
       const deadline = Date.now() + CODEX_WINDOWS_NATIVE_PASTE_TIMEOUT_MS;
       let readyAt: number | null = null;
@@ -2712,7 +2730,7 @@ export default class TerminalManager {
                   return this.holdInput(ptyId, options);
                 },
                 accept: async () => {
-                  if (options?.authorized && !await options.authorized()) throw new TerminalPasteError("terminal-changed");
+                  if (options?.authorized) await this.checkSendAuthorization(options.authorized);
                   current();
                   touched = true;
                 },
@@ -2735,7 +2753,7 @@ export default class TerminalManager {
           }
         }
       }
-      if (options?.authorized && !await options.authorized()) throw new TerminalPasteError("terminal-changed");
+      if (options?.authorized) await this.checkSendAuthorization(options.authorized);
       if (!manual) {
         checkReady();
         if (!options?.requireEmptyPrompt) checkMenu();
@@ -2743,15 +2761,22 @@ export default class TerminalManager {
       if (options?.requireEmptyPrompt && isBuiltInAgentProviderId(provider)) requirePrompt(provider);
       if (windows && provider === "antigravity" && /[\u{10000}-\u{10ffff}]/u.test(raw))
         throw new TerminalPasteError("agy-paste");
+      const codex = this.shouldUseCodexWindowsSubmitStrategy(provider, mode);
+      if (codex && text.length > CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD) {
+        await this.sendCodexWindowsNativePaste(tabId, ptyId, text, adapter, () => {
+          checkReady();
+          if (options?.requireEmptyPrompt) requirePrompt("codex");
+          else checkMenu();
+          touched = true;
+        }, options?.authorized, traceId);
+        return await finish();
+      }
       touched = true;
       if (isGrokProvider(provider)) {
         await this.sendGrokAttachments(ptyId, adapter, options?.attachmentPaths, traceId);
         check();
       }
-      const codex = this.shouldUseCodexWindowsSubmitStrategy(provider, mode);
-      if (text && codex && text.length > CODEX_WINDOWS_NATIVE_PASTE_CHAR_THRESHOLD) {
-        await this.sendCodexWindowsNativePaste(tabId, ptyId, text, adapter, traceId);
-      } else if (text && !submit) {
+      if (text && !submit) {
         if (isGeminiLikeProvider(provider)) await this.pasteGeminiChunks(ptyId, this.createGeminiPasteChunkPlan(text, options).chunks, adapter, mode);
         else if (this.shouldForceCodexWindowsBracketedPaste(provider, mode, text)) this.hostPty.write(ptyId, buildBracketedPastePayload(text, options));
         else if (text) this.pasteOnce(ptyId, adapter, text);

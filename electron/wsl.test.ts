@@ -65,8 +65,25 @@ describe("wsl 路径工具（UNC 兼容）", () => {
 
 describe("历史 WSL 根目录发现", () => {
   afterEach(() => {
+    vi.useRealTimers();
     vi.restoreAllMocks();
     execFile.mockReset();
+  });
+
+  it("只读查询到期即报告失败，通用脚本仍等待真实退出", async () => {
+    vi.useFakeTimers();
+    vi.spyOn(os, "platform").mockReturnValue("win32");
+    const failed = vi.fn();
+    const list = listDistrosAsync(failed);
+    const done = vi.fn();
+    const script = execInWslAsync("example", "echo ok").then(done);
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await list).toEqual([]);
+    expect(failed).toHaveBeenCalledOnce();
+    expect(done).not.toHaveBeenCalled();
+    execFile.mock.lastCall![3](null, "ok", "");
+    await script;
+    expect(done).toHaveBeenCalledWith("ok");
   });
 
   it("区分无发行版、拒绝访问和超时，非英文名称用 UTF-8 读取，全程不运行 wsl.exe", async () => {

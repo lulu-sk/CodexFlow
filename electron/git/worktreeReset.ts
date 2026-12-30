@@ -3,6 +3,7 @@
 
 import { execGitAsync, spawnGitAsync } from "./exec";
 import { toFsPathAbs, toFsPathKey } from "./pathKey";
+import { reserveWorktreeChange } from "./worktreeAccess";
 import { pickRepoMainPathFromSnapshot, readLinkedWorktreeSnapshotAsync, resolveRepoMainPathForBranchAsync, resolveRepoMainPathFromWorktreeAsync } from "./worktreeMetaResolve";
 import { buildNextWorktreeMeta, getWorktreeMeta, setWorktreeMeta, type WorktreeMeta } from "../stores/worktreeMetaStore";
 
@@ -66,6 +67,8 @@ export async function resetWorktreeAsync(req: {
 
   const existing = resetWorktreeTaskByPathKey.get(key);
   if (existing) return await existing;
+  using reservation = reserveWorktreeChange(wt);
+  if (!reservation) return { ok: false, needsForce: false, error: "WORKTREE_DIRECTORY_IN_USE" };
 
   const task = (async (): Promise<ResetWorktreeResult> => {
     const gitPath = req.gitPath;

@@ -14,7 +14,7 @@ vi.mock("electron", () => ({
 }));
 
 /** 使用独立剪贴板桩验证恢复、并发和用户复制，不接触系统剪贴板。 */
-function createClipboard() {
+function createClipboard(live?: (id: string) => boolean) {
   let text = "原有文本";
   const original = new ClipboardItem({ "text/plain": new Blob([text]), "text/html": new Blob(["<b>原有文本</b>"]), "image/png": new Blob(["png"]) });
   const clipboard = {
@@ -25,7 +25,7 @@ function createClipboard() {
     clear: vi.fn(async () => { text = ""; }),
     write: vi.fn(async ([item]: ClipboardItem[]) => { text = await (await item.getType("text/plain")).text(); }),
   };
-  return { clipboard, original, manager: new TerminalClipboardPasteManager(clipboard) };
+  return { clipboard, original, manager: new TerminalClipboardPasteManager(clipboard, live) };
 }
 
 describe("终端原生粘贴的剪贴板租借", () => {
@@ -45,14 +45,63 @@ describe("终端原生粘贴的剪贴板租借", () => {
     expect(await clipboard.readText()).toBe("原有文本");
   });
 
-  it("并发请求与错误终端或令牌不能抢占租借", async () => {
+  it("并发终端依次借用，重复请求与错误终端或令牌不能抢占租借", async () => {
     const { clipboard, manager } = createClipboard();
     const first = manager.begin("pty-first", "待粘贴正文");
-    expect((await manager.begin("pty-second", "另一段正文")).ok).toBe(false);
+    const second = manager.begin("pty-second", "另一段正文");
+    expect((await manager.begin("pty-first", "重复")).ok).toBe(false);
+    expect((await manager.begin("pty-second", "重复")).ok).toBe(false);
     const lease = await first;
     expect((await manager.finish("pty-second", lease.token!)).ok).toBe(false);
     expect((await manager.finish("pty-first", "wrong-token")).ok).toBe(false);
     expect(await clipboard.readText()).toBe("待粘贴正文");
+    expect((await manager.finish("pty-first", lease.token!)).ok).toBe(true);
+    const next = await second;
+    expect(next.ok).toBe(true);
+    expect(await clipboard.readText()).toBe("另一段正文");
+    expect((await manager.finish("pty-second", next.token!)).ok).toBe(true);
+    expect(await clipboard.readText()).toBe("原有文本");
+  });
+
+  it("等待超时或应用退出时移除排队请求，之后不再粘贴", async () => {
+    vi.useFakeTimers();
+    const { clipboard, manager } = createClipboard();
+    await manager.begin("first", "第一条");
+    const second = manager.begin("second", "第二条");
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(await second).toEqual({ ok: false, error: "clipboard-busy" });
+    const third = manager.begin("third", "第三条");
+    await manager.dispose();
+    expect((await third).ok).toBe(false);
+    expect(clipboard.writeText).toHaveBeenCalledOnce();
+    expect(await clipboard.readText()).toBe("原有文本");
+  });
+
+  it("只读快照超时后放行下一终端，迟到的快照不再写入", async () => {
+    vi.useFakeTimers();
+    const { clipboard, manager, original } = createClipboard();
+    let complete!: (items: ClipboardItem[]) => void;
+    clipboard.read.mockReturnValueOnce(new Promise(resolve => { complete = resolve; }));
+    const first = manager.begin("first", "过期");
+    const second = manager.begin("second", "下一条");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect((await first).ok).toBe(false);
+    expect((await second).ok).toBe(true);
+    complete([original]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(clipboard.writeText.mock.calls).toEqual([["下一条"]]);
+    await manager.dispose();
+  });
+
+  it("跳过排队中已关闭的终端且继续唤醒下一项", async () => {
+    const { clipboard, manager } = createClipboard(id => id !== "closed");
+    const first = await manager.begin("first", "第一条");
+    const closed = manager.begin("closed", "过期");
+    const third = manager.begin("third", "第三条");
+    await manager.finish("first", first.token!);
+    expect(await closed).toEqual({ ok: false, error: "invalid-terminal" });
+    expect((await third).ok).toBe(true);
+    expect(clipboard.writeText.mock.calls).toEqual([["第一条"], ["第三条"]]);
     await manager.dispose();
     expect(await clipboard.readText()).toBe("原有文本");
   });
@@ -63,6 +112,17 @@ describe("终端原生粘贴的剪贴板租借", () => {
     await clipboard.writeText("用户新复制内容");
     expect(await manager.finish("pty-example", lease.token!)).toEqual({ ok: false, error: "clipboard-changed" });
     expect(await clipboard.readText()).toBe("用户新复制内容");
+    expect(clipboard.write).not.toHaveBeenCalled();
+  });
+
+  it("快照读取期间用户复制新文本时放弃租借，保留用户内容", async () => {
+    const { clipboard, manager, original } = createClipboard();
+    clipboard.read.mockImplementationOnce(async () => {
+      await clipboard.writeText("新文本");
+      return [original];
+    });
+    expect((await manager.begin("example", "正文")).ok).toBe(false);
+    expect(await clipboard.readText()).toBe("新文本");
     expect(clipboard.write).not.toHaveBeenCalled();
   });
 

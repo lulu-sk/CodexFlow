@@ -18,6 +18,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   vi.restoreAllMocks();
   Object.defineProperty(process, "platform", { value: originalPlatform });
 });
@@ -70,6 +71,18 @@ it("超时后立即启动不会重复查找，稍后可以重新查到 PowerShel
   mockWhere(null, command + "\r\n");
   expect(await resolveWindowsShell("pwsh")).toEqual({ command, kind: "pwsh" });
   expect(await detectPwshExecutable()).toBe(command);
+  expect(execFile).toHaveBeenCalledTimes(2);
+});
+
+it("where 不退出时也按时保留所选终端，冷却后允许重新探测", async () => {
+  const { resolveWindowsShell } = await import("./shells");
+  vi.useFakeTimers();
+  const pending = resolveWindowsShell("pwsh");
+  await vi.advanceTimersByTimeAsync(1500);
+  expect(await pending).toEqual({ command: "pwsh.exe", kind: "pwsh" });
+  await vi.advanceTimersByTimeAsync(2000);
+  mockWhere(null, "fixture-pwsh.exe");
+  expect(await resolveWindowsShell("pwsh")).toEqual({ command: "fixture-pwsh.exe", kind: "pwsh" });
   expect(execFile).toHaveBeenCalledTimes(2);
 });
 

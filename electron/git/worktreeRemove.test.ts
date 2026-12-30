@@ -25,6 +25,7 @@ vi.mock("../windowsPathEnvironment", () => ({
 import { execGitAsync, spawnGitAsync } from "./exec";
 import { dispatchGitFeatureAction } from "./featureService";
 import { recycleWorktreeAsync, removeWorktreeAsync } from "./worktreeOps";
+import { releaseTerminalAccess, reserveTerminalOpen, reserveWorktreeChange } from "./worktreeAccess";
 import { WorktreeCreateTaskManager } from "./worktreeCreateTasks";
 import { resetWorktreeAsync } from "./worktreeReset";
 import { setWorktreeMeta } from "../stores/worktreeMetaStore";
@@ -98,6 +99,39 @@ afterEach(async () => {
 });
 
 describe("removeWorktreeAsync（删除预检与兜底）", () => {
+  it("子目录终端启动中阻止删除和重置，交付后仍阻止自动删除，预检可继续", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-launch-");
+    try {
+      using opening = reserveTerminalOpen(path.join(fixture.wtDir, "child"));
+      expect(opening).toBeDefined();
+      const request = { worktreePath: fixture.wtDir };
+      const conflict = { ok: false, error: "WORKTREE_DIRECTORY_IN_USE" };
+      expect(await removeWorktreeAsync(request)).toMatchObject(conflict);
+      expect(await resetWorktreeAsync(request)).toMatchObject(conflict);
+      const check = await removeWorktreeAsync({ ...request, checkOnly: true });
+      expect(check).toMatchObject({ ok: true, worktreeIdentity: expect.any(String) });
+      opening!.bind("pending-terminal");
+      expect(await removeWorktreeAsync({ ...request, worktreeIdentity: check.worktreeIdentity })).toMatchObject(conflict);
+      releaseTerminalAccess("pending-terminal");
+      expect(await resetWorktreeAsync(request)).toMatchObject({ ok: true, alreadyAligned: true });
+    } finally {
+      releaseTerminalAccess("pending-terminal");
+      await cleanupFixtureAsync(fixture);
+    }
+  });
+
+  it("合并前核对源目录和基底，两者均不能正在重置或删除", async () => {
+    const fixture = await createWorktreeFixtureAsync("codexflow-wt-merge-");
+    try {
+      for (const dir of [fixture.repo, fixture.wtDir]) {
+        using reservation = reserveWorktreeChange(dir);
+        expect(reservation).toBeDefined();
+        expect(await recycleWorktreeAsync({ worktreePath: fixture.wtDir, baseBranch: "main", wtBranch: "wt", mode: "rebase", range: "full" }))
+          .toMatchObject({ ok: false, errorCode: "BASE_WORKTREE_LOCKED" });
+      }
+    } finally { await cleanupFixtureAsync(fixture); }
+  });
+
   it.each([true, false])("目录已消失时仅清理目标并保留分支（仍登记：%s）", async (registered) => {
     const fixture = await createWorktreeFixtureAsync("codexflow-wt-remove-missing-");
     const other = path.join(fixture.wtParent, "other");
