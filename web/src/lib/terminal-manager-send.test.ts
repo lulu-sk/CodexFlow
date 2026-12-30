@@ -887,6 +887,70 @@ describe("TerminalManager（长文本发送策略）", () => {
     finish();
   });
 
+  it.each(["接手输入", "终端缩放", "接手且正文不符", "正文不符"])("Codex 回读时%s，只正常结束核对通过的助手，不提交", async change => {
+    const { host, draft, tm, input, send, written, finish } = holdHarness("codex", true);
+    const perfLogCritical = vi.fn();
+    (window as any).host = { utils: { perfLogCritical } };
+    const original = draft.getMockImplementation()!;
+    let reading = false;
+    const resize = change === "终端缩放";
+    const matches = !change.includes("正文不符");
+    const takeover = change.startsWith("接手");
+    draft.mockImplementation((id, req) => {
+      if (req.op === "read") reading = true;
+      if (reading && req.op === "result") {
+        host.emitData("tty", "\x1b[?2004l");
+        if (resize) vi.mocked(tm.isPtyResizeReplayWindowActive).mockReturnValue(true);
+        else if (takeover) {
+          input("甲");
+          input("\r");
+        }
+        if (!matches) return Promise.resolve({ ok: false, error: "different" });
+      }
+      if (reading && req.op === "cancel") host.emitData("tty", "\x1b[?2004h\x1b[?2026l");
+      return original(id, req);
+    });
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(500);
+    const reason = resize ? "editor-busy" : takeover ? "terminal-changed" : "different";
+    expect(await sending).toMatchObject({ message: reason, unsent: false });
+    expect(draft.mock.calls.map(([, req]) => req.op)).toEqual([
+      "capability", "write", "result", "release", "read", "result", matches ? "release" : "cancel",
+    ]);
+    expect(written()).toEqual(takeover ? ["\x07", "\x07", "甲"] : ["\x07", "\x07"]);
+    expect(perfLogCritical).toHaveBeenCalledWith("[tm.send codex] draft=read stopped=" + (takeover ? "input" : reason));
+    finish();
+  });
+
+  it.each([false, true])("Codex 回读时用户接手，只有三秒内一直没让出终端才撤销（迟到响应为 %s）", async late => {
+    const { host, draft, input, send, written, finish } = holdHarness("codex", true);
+    const original = draft.getMockImplementation()!;
+    let reading = false, complete: (result: { ok: boolean }) => void;
+    draft.mockImplementation((id, req) => {
+      if (req.op === "read") reading = true;
+      if (reading && req.op === "result") return new Promise(resolve => { complete = resolve; });
+      if (reading && req.op === "cancel") complete({ ok: false });
+      return original(id, req);
+    });
+    const sending = send();
+    await vi.advanceTimersByTimeAsync(200);
+    input("甲");
+    input("\r");
+    await vi.advanceTimersByTimeAsync(2000);
+    expect(draft).not.toHaveBeenCalledWith("tty", expect.objectContaining({ op: "cancel" }));
+    if (late) host.emitData("tty", "\x1b[?2004l");
+    await vi.advanceTimersByTimeAsync(1500);
+    if (late) {
+      expect(written()).toEqual(["\x07", "\x07"]);
+      complete!({ ok: true });
+      await vi.advanceTimersByTimeAsync(500);
+    }
+    expect(written()).toEqual(["\x07", "\x07", "甲"]);
+    expect(await sending).toMatchObject({ message: "terminal-changed", unsent: false });
+    expect(draft.mock.calls.map(([, req]) => req.op).slice(5)).toEqual(["result", late ? "release" : "cancel"]);
+    finish();
+  });
+
   it.each([[false, 3600, "甲\x1b乙"], [true, 20500, "甲乙"]] as const)("引擎迟迟不恢复（已让出为 %s），到时才交还，已让出则只还普通文字", async (away, limit, rest) => {
     const { host, input, send, written, finish } = holdHarness("claude");
     const sending = send();
@@ -1024,10 +1088,11 @@ describe("TerminalManager（长文本发送策略）", () => {
     finish();
   });
 
-  it.each(["放行前", "回车前", "粘贴后"])("联动来源在%s撤销，不再提交，放行前撤销则正文不进输入框", async stage => {
+  it.each(["放行前", "回读时", "回车前", "粘贴后"])("联动来源在%s撤销，不再提交，放行前撤销则正文不进输入框", async stage => {
     const { host, adapter, draft, send, written, finish } = holdHarness("codex", stage !== "粘贴后");
     let allowed = 0;
     const authorized = vi.fn(async () => allowed-- > 0);
+    if (stage === "回读时") allowed = 1;
     if (stage === "回车前") allowed = 2;
     if (stage === "粘贴后") allowed = 1;
     if (stage === "粘贴后") adapter.paste.mockImplementation(() => {});
@@ -1039,8 +1104,8 @@ describe("TerminalManager（长文本发送策略）", () => {
     }
     await vi.advanceTimersByTimeAsync(20000);
     expect(await sending).toMatchObject({ message: "terminal-changed", unsent: stage === "放行前" });
-    expect(authorized).toHaveBeenCalledTimes(stage === "回车前" ? 3 : stage === "粘贴后" ? 2 : 1);
-    expect(draft.mock.calls.filter(([, req]) => req.op === "release")).toHaveLength(stage === "回车前" ? 2 : 0);
+    expect(authorized).toHaveBeenCalledTimes(stage === "回车前" ? 3 : stage === "放行前" ? 1 : 2);
+    expect(draft.mock.calls.filter(([, req]) => req.op === "release")).toHaveLength(stage === "回车前" || stage === "回读时" ? 2 : 0);
     expect(written()).not.toContain("\r");
     finish();
   });
