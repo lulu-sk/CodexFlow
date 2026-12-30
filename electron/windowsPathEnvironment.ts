@@ -96,12 +96,15 @@ function readWindowsEnvironment(): Promise<WindowsEnvironmentSnapshot | null> {
 /** 只读查询系统与用户环境；结果仅用于子进程，不写入文件或日志。 */
 function queryWindowsEnvironment(file: string, args: string[], timeout: number): Promise<WindowsEnvironmentSnapshot | null> {
   return new Promise<WindowsEnvironmentSnapshot | null>((resolve) => {
+    // execFile 超时只会请求终止进程，不能让所有新终端一直等它退出。
+    const timer = setTimeout(resolve, timeout, null);
     execFile(file, args, {
       encoding: "utf8",
       windowsHide: true,
       timeout,
       maxBuffer: 1024 * 1024,
     }, (error, stdout) => {
+      clearTimeout(timer);
       if (error) return resolve(null);
       try {
         const values = JSON.parse(stdout.replace(/^\uFEFF/, ""));
