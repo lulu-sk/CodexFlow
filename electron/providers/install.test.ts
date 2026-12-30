@@ -128,7 +128,7 @@ it.runIf(process.platform === "win32").each(["", "Linux"])("检测、安装和�
   expect(restored.HTTPS_PROXY).toBe(system);
 });
 
-it.runIf(process.platform === "win32")("PowerShell 下载按目标绕过代理，通配符同时关闭依赖下载代理", async () => {
+it.runIf(process.platform === "win32")("PowerShell 下载按目标绕过代理，通配符关闭下载代理", async () => {
   mockSuccess();
   const { execFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
   const proxyUrl = "http://proxy.example:8080";
@@ -146,17 +146,49 @@ it.runIf(process.platform === "win32")("PowerShell 下载按目标绕过代理�
   expect(output.trim().split(/\s+/)).toEqual(["True", "True", "False", "False"]);
   probes.push("cf:winget=yes\ncf:end", "cf:pwsh=yes\ncf:end", "cf:codex=yes\ncf:end");
   await installEngine({ ...request, pwsh: true }, new AbortController().signal, vi.fn(), { proxyMode: "custom", proxyUrl, noProxy: "*" });
-  const [, winget, install] = vi.mocked(spawn).mock.calls;
-  expect(Buffer.from(winget[1].at(-1)!, "base64").toString("utf16le")).toContain(" --no-proxy");
+  const [, , install] = vi.mocked(spawn).mock.calls;
   expect(install[2].env?.HTTPS_PROXY).toBeUndefined();
   expect(Buffer.from(install[1].at(-1)!, "base64").toString("utf16le")).toContain("DefaultWebProxy = $null");
-  for (const url of [proxyUrl, "http://user:example@proxy.example:8080"]) {
-    probes.push("cf:winget=yes\ncf:end", "cf:pwsh=yes\ncf:codex=yes\ncf:end");
-    await installEngine({ ...request, pwsh: true }, new AbortController().signal, vi.fn(), { proxyMode: "custom", proxyUrl: url });
-    const command = Buffer.from(vi.mocked(spawn).mock.calls.at(-1)![1].at(-1)!, "base64").toString("utf16le");
-    expect(command.includes(" --proxy $env:HTTPS_PROXY")).toBe(url === proxyUrl);
-    expect(command).not.toContain(url);
-  }
+  expect(Buffer.from(install[1].at(-1)!, "base64").toString("utf16le")).not.toContain("settings export");
+});
+
+const proxyUrl = "http://proxy.example:8080";
+const custom = { proxyMode: "custom" as const, proxyUrl };
+it.runIf(process.platform === "win32").each([
+  ["codex", "pwsh", { proxyEnabled: false }, false, ""],
+  ["antigravity", "pwsh", { ...custom, noProxy: "*" }, true, " --no-proxy"],
+  ["grok", "pwsh", custom, false, ""],
+  ["claude", "git", custom, true, " --proxy " + proxyUrl],
+  ["gemini", "node", custom, "invalid", ""],
+  ["claude", "git", { ...custom, proxyUrl: "http://user:example@proxy.example:8080" }, true, ""],
+  ["gemini", "node", { ...custom, noProxy: "local.example" }, true, ""],
+] as const)("%s 安装 %s 时按 WinGet 管理设置传代理参数 %#", async (id, item, network, setting, expected) => {
+  mockSuccess();
+  probes.push("cf:winget=yes\ncf:end", "cf:pwsh=yes\ncf:git=yes\ncf:node=22.0.0\ncf:npm.cmd=yes\ncf:end",
+    "cf:" + (id === "antigravity" ? "agy" : id) + "=yes\ncf:end");
+  const result = await installEngine({ ...request, id, [item]: true }, new AbortController().signal, vi.fn(), network);
+  expect(result.ok).toBe(true);
+  const [file, args, options] = vi.mocked(spawn).mock.calls[0];
+  const command = installPlan(id, windows).find(step => step.id === item)!.command;
+  const script = Buffer.from(args.at(-1)!, "base64").toString("utf16le");
+  expect(script).toContain(command);
+  expect(script).not.toContain("proxy.example");
+  // 用 PowerShell 函数截获实际参数，不调用真实安装器。
+  const settings = setting === "invalid" ? "invalid" : JSON.stringify({ adminSettings: { ProxyCommandLineOptions: setting } });
+  const stub = [
+    "function winget.exe {",
+    "  $global:LASTEXITCODE = 0",
+    "  if (($args -join ' ') -eq 'settings export') { return '" + settings + "' }",
+    "  $args -join ' '",
+    "}",
+  ].join("\n");
+  const { execFileSync } = await vi.importActual<typeof import("node:child_process")>("node:child_process");
+  const output = execFileSync(file, [...args.slice(0, -1), Buffer.from(stub + "\n" + script, "utf16le").toString("base64")], {
+    windowsHide: true, encoding: "utf8", timeout: 10000, env: { SystemRoot: process.env.SystemRoot, ...options.env },
+  });
+  const lines = output.trim().split(/\r?\n/);
+  expect(lines.filter(line => line.startsWith("install "))).toEqual([command.slice("winget.exe ".length) + expected]);
+  expect(output.includes("ProxyCommandLineOptions")).toBe(setting !== true);
 });
 
 it.runIf(process.platform === "win32")("安装后保留已确认的发行版版本，下个引擎不用再查一次", async () => {

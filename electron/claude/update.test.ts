@@ -32,7 +32,7 @@ describe("Claude 自动更新", () => {
     expect(options.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC).toBe(process.env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC);
   });
 
-  it.skipIf(process.platform !== "win32")("WinGet 的便携链接指向官方安装时，使用包管理器而不是原生更新", async () => {
+  it.skipIf(process.platform !== "win32").each([true, false])("WinGet 便携链接按代理权限更新，允许参数为 %s", async enabled => {
     execute.mockClear();
     execute.mockImplementationOnce((_file, _args, _options, done) => done(null));
     expect(await runClaudeUpdate({ terminal: "windows" }, { proxyEnabled: false }, async () => null)).toBe("done");
@@ -42,7 +42,14 @@ describe("Claude 自动更新", () => {
       "function Get-Process { }",
       "function Get-Command { if ($args[0] -eq 'winget.exe') { @{ Source = 'Test-WinGet' } } else { @{ Source = 'Test-Native' } } }",
       "function Get-Item { @{ Target = '\\example\\WinGet\\Packages\\Anthropic.ClaudeCode_Microsoft.Winget.Source_example\\claude.exe' } }",
-      "function Test-WinGet { Write-Output ($args -join ' '); $global:LASTEXITCODE = 0 }",
+      "function Test-WinGet {",
+      "  if (($args -join ' ') -eq 'settings export') {",
+      "    $global:LASTEXITCODE = 0",
+      "    return '{\"adminSettings\":{\"ProxyCommandLineOptions\":" + enabled + "}}'",
+      "  }",
+      "  $args -join ' '",
+      "  $global:LASTEXITCODE = -1978335189",
+      "}",
       "function Test-Native { throw 'wrong update channel' }",
     ].join("\n");
     const script = setup + "\n" + Buffer.from(args.at(-1), "base64").toString("utf16le");
@@ -50,7 +57,7 @@ describe("Claude 自动更新", () => {
     const output = execFileSync(file, [...args.slice(0, -1), Buffer.from(script, "utf16le").toString("base64")], {
       env: options.env, encoding: "utf8", timeout: 10_000,
     });
-    expect(output.trim()).toBe("upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity --no-proxy");
+    expect(output.trim().split(/\r?\n/).at(-1)).toBe("upgrade --id Anthropic.ClaudeCode --exact --source winget --scope user --silent --disable-interactivity" + (enabled ? " --no-proxy" : ""));
   });
 
   it("更新完成后限频，遇到正在运行的会话则较快重试", async () => {
