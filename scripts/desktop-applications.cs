@@ -26,6 +26,39 @@ internal static partial class DesktopCapture {
   [DllImport("user32.dll")] static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll")] static extern int GetSystemMetrics(int index);
 
+  [StructLayout(LayoutKind.Sequential)]
+  struct GuiThreadInfo {
+    public int Size, Flags;
+    public IntPtr Active, Focus, Capture, MenuOwner, MoveSize, Caret;
+    public Bounds CaretRect;
+  }
+  [DllImport("user32.dll")] static extern bool GetGUIThreadInfo(uint thread, ref GuiThreadInfo info);
+  [DllImport("user32.dll")] static extern bool IsWindowEnabled(IntPtr window);
+  [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
+  [DllImport("user32.dll")] static extern bool AttachThreadInput(uint from, uint to, bool attach);
+  [DllImport("user32.dll")] static extern IntPtr GetFocus();
+  [DllImport("user32.dll")] static extern IntPtr SetFocus(IntPtr window);
+
+  // 只补回前台窗口空缺的键盘焦点，不切换前台应用，也不打断菜单或其他控件。
+  static int RestoreKeyboardFocus(IntPtr window, int ownerPid) {
+    int pid;
+    uint thread = GetWindowThreadProcessId(window, out pid);
+    var info = new GuiThreadInfo { Size = Marshal.SizeOf(typeof(GuiThreadInfo)) };
+    if (thread == 0 || pid != ownerPid || GetForegroundWindow() != window || !IsWindowVisible(window) || IsIconic(window) ||
+        !IsWindowEnabled(window) || !GetGUIThreadInfo(thread, ref info) || info.Active != window || info.Focus != IntPtr.Zero ||
+        info.MenuOwner != IntPtr.Zero || info.MoveSize != IntPtr.Zero) return 0;
+    uint self = GetCurrentThreadId();
+    if (!AttachThreadInput(self, thread, true)) return 1;
+    try {
+      if (GetForegroundWindow() != window || GetFocus() != IntPtr.Zero || !IsWindowEnabled(window) ||
+          GetWindowThreadProcessId(window, out pid) != thread || pid != ownerPid) return 0;
+      SetFocus(window);
+      if (GetFocus() != window) return 1;
+    } finally { AttachThreadInput(self, thread, false); }
+    Console.Write("restored");
+    return 0;
+  }
+
   // 一次快照保留受保护进程的名称，避免逐窗口查询所有模块。
   static Dictionary<int,string> ProcessNames() {
     var names = new Dictionary<int,string>();

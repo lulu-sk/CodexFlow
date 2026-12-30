@@ -198,6 +198,7 @@ internal static partial class DesktopCapture {
   static int Main(string[] args) {
     try {
       if (args.Length == 1 && args[0] == "applications") { ListApplications(); return 0; }
+      if (args.Length == 3 && args[0] == "restore-focus") return RestoreKeyboardFocus(new IntPtr(long.Parse(args[1])), int.Parse(args[2]));
       if (args.Length == 1 && args[0] == "ocr") return DesktopOcr.Run();
       SetThreadDpiAwarenessContext(new IntPtr(-4));
       if (args.Length == 3 && args[0] == "pick-window") return PickWindow(new IntPtr(long.Parse(args[1])), int.Parse(args[2]));
